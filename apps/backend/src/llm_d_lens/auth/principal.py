@@ -10,6 +10,7 @@ from __future__ import annotations
 from llm_d_lens.auth.contracts import Principal, RoleBinding, ScopeType
 from llm_d_lens.auth.permissions import BUILTIN_ROLE_PERMISSIONS, role_self_scoped
 from llm_d_lens.auth.records import UserRecord
+from llm_d_lens.db.dao.base import read_only_scope
 from llm_d_lens.db.dao.group import GroupDao, GroupRoleBindingDao, UserGroupDao
 from llm_d_lens.db.dao.role import RoleDao, RolePermissionDao, UserRoleBindingDao
 
@@ -42,25 +43,27 @@ def build_principal(
     role_dao = role_dao or RoleDao()
     role_permission_dao = role_permission_dao or RolePermissionDao()
 
-    memberships = user_group_dao.list_for_user(user.id)
-    group_ids = frozenset(membership.group_id for membership in memberships)
+    with read_only_scope():
+        memberships = user_group_dao.list_for_user(user.id)
+        group_ids = frozenset(membership.group_id for membership in memberships)
 
-    raw_bindings = list(user_binding_dao.list_for_user(user.id))
-    authz_versions = [user.principal_version]
-    for group_id in group_ids:
-        raw_bindings.extend(group_binding_dao.list_for_group(group_id))
-        group = group_dao.get(group_id)
-        if group is not None:
-            authz_versions.append(group.authz_version)
+        raw_bindings = list(user_binding_dao.list_for_user(user.id))
+        authz_versions = [user.principal_version]
+        if group_ids:
+            raw_bindings.extend(group_binding_dao.list_for_groups(group_ids))
+            for group in group_dao.list_by_ids(group_ids):
+                authz_versions.append(group.authz_version)
 
-    role_names: dict[str, str] = {}
-    for binding in raw_bindings:
-        if binding.role_id not in role_names:
-            role = role_dao.get(binding.role_id)
-            role_names[binding.role_id] = role.name if role is not None else binding.role_id
-
-    role_ids = {binding.role_id for binding in raw_bindings}
-    permissions_by_role_id = role_permission_dao.permissions_for_roles(role_ids)
+        role_ids = {binding.role_id for binding in raw_bindings}
+        if role_ids:
+            roles_by_id = {role.id: role for role in role_dao.list_by_ids(role_ids)}
+            role_names = {
+                role_id: roles_by_id[role_id].name if role_id in roles_by_id else role_id for role_id in role_ids
+            }
+            permissions_by_role_id = role_permission_dao.permissions_for_roles(role_ids)
+        else:
+            role_names = {}
+            permissions_by_role_id = {}
 
     bindings = tuple(_to_binding(binding, role_names[binding.role_id]) for binding in raw_bindings)
     role_permissions: dict[str, frozenset[str]] = {}

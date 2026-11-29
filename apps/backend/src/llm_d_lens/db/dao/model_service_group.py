@@ -55,6 +55,17 @@ class ModelServiceGroupDao(BaseDao):
             row = session.scalars(stmt).first()
             return row.to_dto() if row else None
 
+    def list_active_by_name(self, name: str, *, cluster_id: str | None = None) -> list[ModelServiceGroup]:
+        with self._read_only() as session:
+            stmt = select(ModelServiceGroupRow).where(
+                ModelServiceGroupRow.name == name,
+                ModelServiceGroupRow.status == "active",
+            )
+            if cluster_id is not None:
+                stmt = stmt.where(ModelServiceGroupRow.cluster_id == cluster_id)
+            stmt = stmt.order_by(ModelServiceGroupRow.created_at, ModelServiceGroupRow.id)
+            return [row.to_dto() for row in session.scalars(stmt)]
+
     def list(self) -> list[ModelServiceGroup]:
         with self._read_only() as session:
             stmt = select(ModelServiceGroupRow).order_by(ModelServiceGroupRow.created_at, ModelServiceGroupRow.id)

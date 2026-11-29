@@ -364,3 +364,151 @@ def test_automatic_orm_audit_before_flush_clamps_all_fields_and_preserves_target
     assert row.detail["truncatedFields"]["path"] == ctx.path
     assert row.detail["truncatedFields"]["actor_username"] == ctx.actor_username
     assert row.detail["requiredPermissions"] == oversized_perm.split(" | ")
+
+
+def test_read_only_scope_reuses_same_thread_session_isolates_threads_and_keeps_writes_independent():
+    import contextvars
+    from concurrent.futures import ThreadPoolExecutor
+
+    from llm_d_lens.db.dao.base import BaseDao, read_only_scope
+    from llm_d_lens.db.engine import get_session_factory
+
+    dao = BaseDao()
+    factory = get_session_factory()
+    opened = 0
+
+    def counting_factory():
+        nonlocal opened
+        opened += 1
+        return factory()
+
+    counting_dao = BaseDao(session_factory=counting_factory)
+
+    with read_only_scope(counting_factory) as outer:
+        with read_only_scope(counting_factory) as inner:
+            assert inner is outer
+        with counting_dao._read_only() as dao_session:
+            assert dao_session is outer
+
+        # A copied ContextVar on another thread must not share the parent thread's Session.
+        ctx = contextvars.copy_context()
+
+        def worker():
+            with read_only_scope(counting_factory) as child, counting_dao._read_only() as child_dao:
+                return child is outer, child is child_dao
+
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            same_as_outer, same_inside_child = pool.submit(ctx.run, worker).result()
+        assert same_as_outer is False
+        assert same_inside_child is True
+
+    assert opened == 2
+
+    # Write transactions remain strictly independent of an active read_only_scope.
+    with read_only_scope() as read_session:
+        with dao._transaction() as write_session:
+            assert write_session is not read_session
+        created = UserDao().create(UserRecord(username="scope-writer"))
+    assert UserDao().get(created.id) is not None
+
+
+def test_batch_daos_and_indexed_model_service_group_lookup():
+    groups = GroupDao()
+    g1 = groups.create(GroupRecord(name="batch-g1"))
+    g2 = groups.create(GroupRecord(name="batch-g2"))
+    assert groups.list_by_ids([]) == []
+    assert {g.id for g in groups.list_by_ids([g1.id, g2.id, g1.id])} == {g1.id, g2.id}
+
+    roles = RoleDao()
+    r1 = roles.create(RoleRecord(name="batch-r1"))
+    r2 = roles.create(RoleRecord(name="batch-r2"))
+    assert roles.list_by_ids([]) == []
+    assert {r.id for r in roles.list_by_ids([r1.id, r2.id, r1.id])} == {r1.id, r2.id}
+
+    bindings = GroupRoleBindingDao()
+    assert bindings.list_for_groups([]) == []
+    cluster_id = _cluster()
+    b1 = bindings.create(
+        GroupRoleBindingRecord(group_id=g1.id, role_id=r1.id, scope_type="cluster", scope_cluster_id=cluster_id)
+    )
+    b2 = bindings.create(
+        GroupRoleBindingRecord(group_id=g2.id, role_id=r2.id, scope_type="cluster", scope_cluster_id=cluster_id)
+    )
+    assert [b.id for b in bindings.list_for_groups([g1.id, g2.id])] == [b1.id, b2.id]
+
+    from llm_d_lens.db.dao.model_service_group import ModelServiceGroupDao
+    from llm_d_lens.model_service.contracts import ModelServiceGroup
+
+    msg_dao = ModelServiceGroupDao()
+    active_a = msg_dao.create(
+        ModelServiceGroup(name="shared-model", modelRef="Qwen/Qwen3", clusterId="c-a", status="active")
+    )
+    active_b = msg_dao.create(
+        ModelServiceGroup(name="shared-model", modelRef="Qwen/Qwen3", clusterId="c-b", status="active")
+    )
+    msg_dao.create(
+        ModelServiceGroup(name="shared-model", modelRef="Qwen/Qwen3", clusterId="c-disabled", status="disabled")
+    )
+    assert [g.id for g in msg_dao.list_active_by_name("shared-model")] == [active_a.id, active_b.id]
+    assert [g.id for g in msg_dao.list_active_by_name("shared-model", cluster_id="c-b")] == [active_b.id]
+
+
+def test_model_access_token_touch_is_atomic_preserves_ip_and_skips_audit():
+    from llm_d_lens.auth.context import AuditContext, _audit_context
+    from llm_d_lens.db.dao.model_access_token import ModelAccessTokenDao
+    from llm_d_lens.model_service.contracts import ModelAccessToken
+
+    user = UserDao().create(UserRecord(username="token-touch-user"))
+    dao = ModelAccessTokenDao()
+    t1 = utcnow()
+    active = dao.create(
+        ModelAccessToken(userId=user.id, name="t1", tokenHash="h" * 64, tokenHint="1234", lastUsedIp="10.0.0.1")
+    )
+    revoked = dao.create(
+        ModelAccessToken(
+            userId=user.id,
+            name="t2",
+            tokenHash="j" * 64,
+            tokenHint="5678",
+            status="revoked",
+            lastUsedIp="10.0.0.2",
+        )
+    )
+
+    ctx = AuditContext(
+        request_id="req-touch-audit",
+        trace_id=None,
+        actor_user_id=user.id,
+        actor_username=user.username,
+        source="api",
+        method="POST",
+        path="/api/v1/internal/model-gateway/authorize",
+        ip="127.0.0.1",
+        user_agent="pytest",
+    )
+    audit_token = _audit_context.set(ctx)
+    try:
+        # ip=None preserves existing last_used_ip and emits no audit row.
+        dao.touch(active.id, when=t1, ip=None)
+        reloaded = dao.get(active.id)
+        assert reloaded is not None
+        assert reloaded.last_used_at is not None
+        assert reloaded.last_used_ip == "10.0.0.1"
+
+        # Non-empty ip updates last_used_ip.
+        t2 = t1 + timedelta(minutes=2)
+        dao.touch(active.id, when=t2, ip="10.0.0.9")
+        reloaded2 = dao.get(active.id)
+        assert reloaded2 is not None
+        assert reloaded2.last_used_ip == "10.0.0.9"
+
+        # Revoked token is untouched.
+        dao.touch(revoked.id, when=t2, ip="10.0.0.9")
+        reloaded_revoked = dao.get(revoked.id)
+        assert reloaded_revoked is not None
+        assert reloaded_revoked.last_used_at is None
+        assert reloaded_revoked.last_used_ip == "10.0.0.2"
+    finally:
+        _audit_context.reset(audit_token)
+
+    assert AuditLogDao().list(request_id="req-touch-audit") == []

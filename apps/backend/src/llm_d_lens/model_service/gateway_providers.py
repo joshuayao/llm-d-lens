@@ -601,6 +601,7 @@ def render_gateway_ext_auth(
                         "host": service,
                         "trafficPolicy": {
                             "tls": {"mode": "SIMPLE", "insecureSkipVerify": True},
+                            "connectionPool": {"http": {"idleTimeout": "90s"}},
                         },
                     },
                 }

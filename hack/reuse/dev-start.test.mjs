@@ -75,7 +75,15 @@ printf '%s\\n' "$PRISM_MCP_URL" "$PRISM_MCP_CA_FILE" "$@"
     assert.deepEqual(lines.slice(0, 2), ['https://127.0.0.1:4100/api/assistant/mcp', customCa || '/cert with spaces.pem']);
     assert.equal(lines[lines.indexOf('--ssl-certfile') + 1], '/cert with spaces.pem');
     assert.equal(lines[lines.indexOf('--port') + 1], '4100');
+    assert.equal(lines[lines.indexOf('--timeout-keep-alive') + 1], '120');
   }
+  const customKeepAlive = spawnSync('bash', [join(root, 'hack/run-backend.sh')], {
+    encoding: 'utf8',
+    env: { ...process.env, ...storageEnv, PYTHON_BIN: join(root, 'bin/python'), BACKEND_KEEP_ALIVE_TIMEOUT: '95' },
+  });
+  assert.equal(customKeepAlive.status, 0, customKeepAlive.stderr);
+  const customLines = customKeepAlive.stdout.trim().split('\n');
+  assert.equal(customLines[customLines.indexOf('--timeout-keep-alive') + 1], '95');
   const failed = spawnSync('bash', [join(root, 'hack/run-backend.sh')], {
     encoding: 'utf8',
     env: { ...process.env, ...storageEnv, PYTHON_BIN: join(root, 'bin/python'), LENS_TEST_BOOTSTRAP_EXIT: '42' },

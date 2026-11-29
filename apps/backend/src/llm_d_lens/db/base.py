@@ -479,6 +479,8 @@ def _audit_before_flush(session: Session, flush_context: Any, instances: Any) ->
 def _audit_bulk_dml(orm_execute_state: Any) -> Any:
     if not (orm_execute_state.is_update or orm_execute_state.is_delete):
         return None
+    if orm_execute_state.execution_options.get("skip_audit"):
+        return None
     from llm_d_lens.auth.context import current_audit_context  # noqa: PLC0415
 
     context = current_audit_context()

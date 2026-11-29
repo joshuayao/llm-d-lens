@@ -13,4 +13,4 @@ ENV LENS_LOG_DIR=/var/log/lens
 VOLUME ["/var/lib/lens", "/var/cache/lens", "/var/log/lens"]
 EXPOSE 8081
 
-CMD ["python", "-m", "uvicorn", "llm_d_lens.api:app", "--host", "0.0.0.0", "--port", "8081"]
+CMD ["python", "-m", "uvicorn", "llm_d_lens.api:app", "--host", "0.0.0.0", "--port", "8081", "--timeout-keep-alive", "120"]

@@ -384,9 +384,11 @@ async def public_list_models(request: Request) -> Response:
     visibility rule as ext_authz).
     """
     token = _request_token(request)
-    record = _service.tokens.validate(token, ip=request.client.host if request.client else None)
+    client_ip = request.client.host if request.client else None
+    record = await asyncio.to_thread(_service.tokens.validate, token, ip=client_ip)
     if record is None:
         return problem(401, "Invalid token", "token is missing, expired or revoked", "token_invalid")
+    groups = await asyncio.to_thread(_service.list_models_for_user, record.user_id)
     data = [
         {
             "id": group.name,
@@ -394,7 +396,7 @@ async def public_list_models(request: Request) -> Response:
             "created": int(group.created_at.timestamp()),
             "owned_by": "lens",
         }
-        for group in _service.list_models_for_user(record.user_id)
+        for group in groups
     ]
     return JSONResponse({"object": "list", "data": data})
 
@@ -1436,12 +1438,17 @@ async def _authorize(request: Request, rest: str | None) -> Response:
     upstream. ``/v1/models`` has no model and is only token-checked; Edge routes
     it to the control plane.
     """
-    try:
-        payload = await request.json()
-    except Exception:  # noqa: BLE001 - body may be empty/non-JSON
-        payload = {}
-    if not isinstance(payload, dict):
-        payload = {}
+    payload: dict[str, Any] = {}
+    content_length = (request.headers.get("content-length") or "").strip()
+    if content_length != "0" or request.headers.get("transfer-encoding"):
+        raw_body = await request.body()
+        if raw_body:
+            try:
+                parsed = json.loads(raw_body)
+            except Exception:  # noqa: BLE001 - body may be empty/non-JSON
+                parsed = {}
+            if isinstance(parsed, dict):
+                payload = parsed
     authorization = request.headers.get("authorization", "")
     header_token = authorization[7:].strip() if authorization.lower().startswith("bearer ") else ""
     token = str(payload.get("token") or header_token or request.headers.get("x-api-key", "") or "")
@@ -1455,8 +1462,9 @@ async def _authorize(request: Request, rest: str | None) -> Response:
     # The Gateway's ext_authz path carries its cluster id (".../authorize/cluster/<id>/...").
     cluster_match = re.search(r"(?:^|/)cluster/([A-Za-z0-9_-]+)", target)
     cluster_id = cluster_match.group(1) if cluster_match else None
+    client_ip = request.client.host if request.client else None
     if target.endswith("v1/models"):
-        record = _service.tokens.validate(token)
+        record = await asyncio.to_thread(_service.tokens.validate, token, ip=client_ip)
         if record is None:
             return problem(
                 401,
@@ -1477,10 +1485,11 @@ async def _authorize(request: Request, rest: str | None) -> Response:
             "token_invalid",
             headers={"x-lens-error": "missing token or model"},
         )
-    client_ip = request.client.host if request.client else None
     try:
-        result = _service.authorize_request(
-            AuthorizeRequest(token=token, model=model, client_ip=client_ip), cluster_id=cluster_id
+        result = await asyncio.to_thread(
+            _service.authorize_request,
+            AuthorizeRequest(token=token, model=model, client_ip=client_ip),
+            cluster_id=cluster_id,
         )
     except ModelServiceUnauthorizedError as error:
         return problem(401, "Invalid token", str(error), "token_invalid", headers={"x-lens-error": "invalid token"})
@@ -1507,10 +1516,11 @@ async def _authorize(request: Request, rest: str | None) -> Response:
 
 @internal_router.post("/record-usage", summary="Record a completed inference's token usage (idempotent).")
 async def internal_record_usage(body: UsageRecordRequest) -> dict:
-    record = _service.record_usage(body)
+    record = await asyncio.to_thread(_service.record_usage, body)
     return {"recorded": True, "id": record.id}
 
 
 @internal_router.get("/models", summary="Model names a specific user may call (for /v1/models).")
 async def internal_models(user_id: str) -> dict:
-    return {"items": [group.api_payload() for group in _service.list_models_for_user(user_id)]}
+    groups = await asyncio.to_thread(_service.list_models_for_user, user_id)
+    return {"items": [group.api_payload() for group in groups]}

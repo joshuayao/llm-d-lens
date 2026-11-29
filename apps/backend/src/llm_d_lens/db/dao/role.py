@@ -5,6 +5,8 @@ See docs/design/auth-rbac-design.md sections 4.2.4-4.2.6.
 
 from __future__ import annotations
 
+from collections.abc import Iterable
+
 from sqlalchemy import delete as sa_delete
 from sqlalchemy import func, select
 
@@ -61,6 +63,14 @@ class RoleDao(BaseDao):
         with self._read_only() as session:
             row = session.get(RoleRow, role_id)
             return _role_to_record(row) if row else None
+
+    def list_by_ids(self, role_ids: Iterable[str]) -> list[RoleRecord]:
+        ids = list(dict.fromkeys(role_ids))
+        if not ids:
+            return []
+        with self._read_only() as session:
+            stmt = select(RoleRow).where(RoleRow.id.in_(ids))
+            return [_role_to_record(row) for row in session.scalars(stmt)]
 
     def get_by_name(self, name: str) -> RoleRecord | None:
         with self._read_only() as session:

@@ -69,8 +69,6 @@ def _resource_share_allows(principal: Principal, required: str, resource: Resour
     # Resource grants only convey model inference, never management or cluster access.
     if resource.resource_type != "model_service_group" or required != "model-service:inference:use":
         return False
-    if not role_has_permission(principal, required, resource=resource):
-        return False
     for binding in principal.bindings:
         if binding.scope_type is not ScopeType.RESOURCE:
             continue
@@ -96,10 +94,10 @@ def authorize(
     """Decide whether ``principal`` may perform ``required`` on the target."""
     if principal.is_global_admin():
         return Decision(True, "global_admin")
-    if resource is not None and _resource_share_allows(principal, required, resource):
-        return Decision(True, "resource_share")
     if not role_has_permission(principal, required, resource=resource, target_cluster_id=target_cluster_id):
         return Decision(False, "action_not_granted")
+    if resource is not None and _resource_share_allows(principal, required, resource):
+        return Decision(True, "resource_share")
     if resource is None:
         # List/global/create: the action gate is sufficient; callers apply
         # accessible_cluster_ids when querying and pass target_cluster_id on create.

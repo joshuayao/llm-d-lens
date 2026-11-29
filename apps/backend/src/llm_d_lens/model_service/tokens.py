@@ -92,7 +92,7 @@ class ModelTokenService:
         self._dao.delete(token_id)
         return True
 
-    def validate(self, raw_token: str, *, ip: str | None = None) -> ModelAccessToken | None:
+    def validate(self, raw_token: str, *, ip: str | None = None, touch: bool = True) -> ModelAccessToken | None:
         """Return the active token for ``raw_token``, or ``None`` if unusable."""
         if not raw_token:
             return None
@@ -102,14 +102,20 @@ class ModelTokenService:
         now = utcnow()
         if token.expires_at is not None and now >= token.expires_at:
             return None
-        self._touch(token, now=now, ip=ip)
+        if touch:
+            self.touch_if_stale(token, now=now, ip=ip)
         return token
 
-    def _touch(self, token: ModelAccessToken, *, now: datetime, ip: str | None) -> None:
-        stale = token.last_used_at is None or (now - token.last_used_at) > timedelta(seconds=LAST_USED_TOUCH_SECONDS)
+    def touch_if_stale(
+        self, token: ModelAccessToken, *, now: datetime | None = None, ip: str | None = None
+    ) -> None:
+        current = now or utcnow()
+        stale = token.last_used_at is None or (current - token.last_used_at) > timedelta(
+            seconds=LAST_USED_TOUCH_SECONDS
+        )
         if not stale:
             return
-        token.last_used_at = now
+        self._dao.touch(token.id, when=current, ip=ip)
+        token.last_used_at = current
         if ip:
             token.last_used_ip = ip
-        self._dao.save(token)

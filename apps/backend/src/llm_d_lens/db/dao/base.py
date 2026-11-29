@@ -11,13 +11,37 @@ guarantees for free.
 
 from __future__ import annotations
 
+import threading
 from collections.abc import Iterator
 from contextlib import contextmanager
+from contextvars import ContextVar
+from typing import Any
 
 from sqlalchemy.orm import Session, sessionmaker
 from sqlalchemy.orm.exc import StaleDataError
 
 from llm_d_lens.db.engine import get_session_factory
+
+_active_read_session: ContextVar[tuple[Any, int, Session] | None] = ContextVar(
+    "lens_active_read_session", default=None
+)
+
+
+@contextmanager
+def read_only_scope(session_factory: sessionmaker[Session] | None = None) -> Iterator[Session]:
+    """Reuse one read-only Session across nested DAO reads on the same thread and factory."""
+    factory = session_factory or get_session_factory()
+    thread_id = threading.get_ident()
+    active = _active_read_session.get()
+    if active is not None and active[0] is factory and active[1] == thread_id:
+        yield active[2]
+        return
+    with factory() as session:
+        token = _active_read_session.set((factory, thread_id, session))
+        try:
+            yield session
+        finally:
+            _active_read_session.reset(token)
 
 
 class ConcurrentUpdateError(Exception):
@@ -64,6 +88,11 @@ class BaseDao:
 
     @contextmanager
     def _read_only(self) -> Iterator[Session]:
-        """Open a Session for read-only queries; no explicit write transaction."""
-        with self._get_session_factory()() as session:
+        """Open a Session for read-only queries; reuse an active same-thread scope when matching."""
+        factory = self._get_session_factory()
+        active = _active_read_session.get()
+        if active is not None and active[0] is factory and active[1] == threading.get_ident():
+            yield active[2]
+            return
+        with factory() as session:
             yield session

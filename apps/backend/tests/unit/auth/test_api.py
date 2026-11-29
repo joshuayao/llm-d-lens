@@ -1031,3 +1031,72 @@ def test_matrix_artifact_names_with_a_slash_are_routed_through_authorization():
         run_id = "00000000-0000-4000-8000-000000000000"
         # 404 comes from the handler; an unregistered route would be refused here with 403.
         assert client.get(f"/api/v1/evaluate/runs/{run_id}/artifacts/matrix-0/config.yaml").status_code == 404
+
+
+def test_auth_middleware_skips_validate_on_ext_authz_and_model_tokens_without_internal_fallback(monkeypatch):
+    import time
+
+    from llm_d_lens.auth.context import _is_ext_authz_path
+    from llm_d_lens.auth.records import UserRecord
+    from llm_d_lens.auth.security import sign_internal
+    from llm_d_lens.auth.service import AuthService
+    from llm_d_lens.db.dao.user import UserDao
+
+    assert _is_ext_authz_path("/api/v1/internal/model-gateway/authorize") is True
+    assert _is_ext_authz_path("/api/v1/internal/model-gateway/authorize/cluster/c1/v1/chat/completions") is True
+    assert _is_ext_authz_path("/api/v1/internal/model-gateway/authorize-evil") is False
+    assert _is_ext_authz_path("/api/v1/internal/model-gateway/authorize2/v1/models") is False
+
+    validate_calls: list[str] = []
+
+    def spy_validate(_self, raw_token: str):
+        validate_calls.append(raw_token)
+
+    monkeypatch.setattr(AuthService, "validate", spy_validate)
+
+    internal_secret = "internal-secret-for-test"  # noqa: S105 - test fixture
+    set_settings_for_testing(
+        AuthSettings(
+            auth_mode="local",
+            internal_auth_secret=internal_secret,
+            auto_seed_admin=False,
+        )
+    )
+    admin = UserDao().create(UserRecord(username="internal-admin", status="active"))
+    ts = int(time.time())
+    protected_path = "/api/v1/users"
+    sig = sign_internal(internal_secret, timestamp=ts, method="GET", path=protected_path, principal_id=admin.id)
+
+    with _client() as client:
+        # 1. ext_authz route skips AuthService.validate even with a session-shaped Bearer token.
+        ext_resp = client.post(
+            "/api/v1/internal/model-gateway/authorize/v1/chat/completions",
+            headers={"authorization": "Bearer some-session-token", "x-request-id": "req-ext-1"},
+        )
+        assert ext_resp.status_code == 401
+        assert ext_resp.headers.get("x-request-id") == "req-ext-1"
+        assert validate_calls == []
+
+        # 2. lens-mk-* model token skips AuthService.validate on protected routes and never falls through
+        #    to x-prism-internal-* headers, returning 401 immediately.
+        protected_resp = client.get(
+            protected_path,
+            headers={
+                "authorization": "Bearer lens-mk-test-token",
+                "x-prism-principal-id": admin.id,
+                "x-prism-internal-ts": str(ts),
+                "x-prism-internal-sig": sig,
+                "x-request-id": "req-mk-1",
+            },
+        )
+        assert protected_resp.status_code == 401
+        assert protected_resp.headers.get("x-request-id") == "req-mk-1"
+        assert validate_calls == []
+
+        # 3. Non-model Bearer token still invokes AuthService.validate on sibling non-ext_authz paths.
+        sibling_resp = client.get(
+            "/api/v1/internal/model-gateway/authorize-evil",
+            headers={"authorization": "Bearer real-session-token"},
+        )
+        assert sibling_resp.status_code == 404
+        assert validate_calls == ["real-session-token"]

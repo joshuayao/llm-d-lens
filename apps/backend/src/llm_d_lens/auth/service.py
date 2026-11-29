@@ -54,6 +54,7 @@ from llm_d_lens.core.exceptions import (
     UnauthenticatedError,
 )
 from llm_d_lens.db.dao.audit_log import AuditLogDao
+from llm_d_lens.db.dao.base import read_only_scope
 from llm_d_lens.db.dao.group import GroupDao, GroupRoleBindingDao, UserGroupDao
 from llm_d_lens.db.dao.identity_provider import IdentityGroupMappingDao, IdentityProviderDao
 from llm_d_lens.db.dao.model_service_group import ModelServiceGroupDao
@@ -531,17 +532,19 @@ class AuthService:
             return None
         if raw_token.startswith("lens-pat-"):
             return self.validate_personal_token(raw_token)
-        session = self.session_dao.get_by_token_hash(hash_session_token(raw_token))
-        if session is None or session.revoked_at is not None:
-            return None
         now = utcnow()
-        if session.expires_at is None or session.idle_expires_at is None:
-            return None
-        if now >= session.expires_at or now >= session.idle_expires_at:
-            return None
-        user = self.user_dao.get(session.user_id)
-        if user is None or user.status != "active":
-            return None
+        with read_only_scope():
+            session = self.session_dao.get_by_token_hash(hash_session_token(raw_token))
+            if session is None or session.revoked_at is not None:
+                return None
+            if session.expires_at is None or session.idle_expires_at is None:
+                return None
+            if now >= session.expires_at or now >= session.idle_expires_at:
+                return None
+            user = self.user_dao.get(session.user_id)
+            if user is None or user.status != "active":
+                return None
+            principal = self.principal_for(user)
         stale = (
             session.last_seen_at is None
             or (now - session.last_seen_at).total_seconds() > self.settings.session_touch_interval_seconds
@@ -552,7 +555,7 @@ class AuthService:
                 idle_expires_at=now + timedelta(seconds=self.settings.session_idle_seconds),
                 last_seen_at=now,
             )
-        return self.principal_for(user)
+        return principal
 
     def principal_from_token(self, raw_token: str) -> Principal:
         principal = self.validate(raw_token)
@@ -611,18 +614,20 @@ class AuthService:
         return record, raw
 
     def validate_personal_token(self, raw: str) -> Principal | None:
-        record = self.personal_token_dao.get_by_hash(hash_session_token(raw))
         now = utcnow()
-        if record is None or record.revoked_at is not None or record.expires_at <= now:
-            return None
-        user = self.user_dao.get(record.user_id)
-        if user is None or user.status != "active" or user.must_change_password:
-            return None
-        if user.password_changed_at and record.created_at <= user.password_changed_at:
-            return None
+        with read_only_scope():
+            record = self.personal_token_dao.get_by_hash(hash_session_token(raw))
+            if record is None or record.revoked_at is not None or record.expires_at <= now:
+                return None
+            user = self.user_dao.get(record.user_id)
+            if user is None or user.status != "active" or user.must_change_password:
+                return None
+            if user.password_changed_at and record.created_at <= user.password_changed_at:
+                return None
+            principal = replace(self.principal_for(user), credential_type="personal_access_token")
         if record.last_used_at is None or (now - record.last_used_at).total_seconds() >= 60:
             self.personal_token_dao.touch(record.id, now)
-        return replace(self.principal_for(user), credential_type="personal_access_token")
+        return principal
 
     def revoke_personal_token(self, principal: Principal, token_id: str) -> None:
         if principal.credential_type != "session":

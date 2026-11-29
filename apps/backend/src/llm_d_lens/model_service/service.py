@@ -10,6 +10,7 @@ from llm_d_lens.auth.contracts import Principal, ResourceRef
 from llm_d_lens.auth.policy import authorize
 from llm_d_lens.auth.service import default_service as default_auth_service
 from llm_d_lens.core.exceptions import ForbiddenError, NotFoundError
+from llm_d_lens.db.dao.base import read_only_scope
 from llm_d_lens.db.dao.model_service_group import ModelServiceGroupDao, ModelServiceGroupDaoError
 from llm_d_lens.db.dao.model_service_member import ModelServiceMemberDao, ModelServiceMemberDaoError
 from llm_d_lens.db.dao.usage_record import UsageRecordDao
@@ -555,7 +556,7 @@ class ModelService:
     def authorized_members(self, group: ModelServiceGroup, principal) -> list[ModelServiceMember]:
         if not self.group_authorized(group, principal):
             return []
-        published = self.members.list_by_group(group.id)
+        published = self.members.list_by_group(group.id, status="active")
         return [
             member
             for member in published
@@ -609,27 +610,23 @@ class ModelService:
         return entries
 
     def authorize_request(self, request: AuthorizeRequest, *, cluster_id: str | None = None) -> AuthorizeResult:
-        token = self.tokens.validate(request.token, ip=request.client_ip)
-        if token is None:
-            raise ModelServiceUnauthorizedError("token is missing, expired or revoked")
-        user, principal = self._principal_for_token(token)
-        # A model service is scoped to one cluster, so the request's cluster
-        # selects the group. Decision D2: never reveal that a model exists but is
-        # forbidden.
-        groups = [
-            group
-            for group in self.groups.list()
-            if group.name == request.model
-            and group.status == "active"
-            and (cluster_id is None or group.cluster_id == cluster_id)
-        ]
-        group = None
-        candidates: list = []
-        for candidate in groups:
-            accessible = self.authorized_members(candidate, principal)
-            if accessible:
-                group, candidates = candidate, accessible
-                break
+        with read_only_scope():
+            token = self.tokens.validate(request.token, ip=request.client_ip, touch=False)
+            if token is None:
+                raise ModelServiceUnauthorizedError("token is missing, expired or revoked")
+            user, principal = self._principal_for_token(token)
+            # A model service is scoped to one cluster, so the request's cluster
+            # selects the group. Decision D2: never reveal that a model exists but is
+            # forbidden.
+            groups = self.groups.list_active_by_name(request.model, cluster_id=cluster_id)
+            group = None
+            candidates: list = []
+            for candidate in groups:
+                accessible = self.authorized_members(candidate, principal)
+                if accessible:
+                    group, candidates = candidate, accessible
+                    break
+        self.tokens.touch_if_stale(token, ip=request.client_ip)
         if group is None:
             raise ModelServiceNotFoundError(f"no model service for '{request.model}'")
         selected = select_member(candidates, group.selection_policy, user_id=user.id, group_id=group.id)

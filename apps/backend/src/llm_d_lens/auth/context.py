@@ -7,6 +7,7 @@ raises); the dependency makes the allow/deny decision for the matched route.
 
 from __future__ import annotations
 
+import asyncio
 import contextvars
 import uuid
 from dataclasses import dataclass, replace
@@ -31,6 +32,12 @@ from llm_d_lens.core.exceptions import (
 SESSION_COOKIE = "prism_session"
 CSRF_COOKIE = "prism_csrf"
 CSRF_HEADER = "x-prism-csrf"
+_EXT_AUTHZ_PATH_PREFIX = "/api/v1/internal/model-gateway/authorize"
+_MODEL_TOKEN_PREFIX = "lens-mk-"  # noqa: S105 - public token prefix, not a secret
+
+
+def _is_ext_authz_path(path: str) -> bool:
+    return path == _EXT_AUTHZ_PATH_PREFIX or path.startswith(_EXT_AUTHZ_PATH_PREFIX + "/")
 
 
 @dataclass
@@ -248,15 +255,23 @@ class AuthContextMiddleware(BaseHTTPMiddleware):
 
     async def dispatch(self, request: Request, call_next):
         principal: Principal | None = None
+        token = token_from_request(request)
         if get_settings().disabled:
             principal = _disabled_principal()
-        else:
-            token = token_from_request(request)
+        elif not _is_ext_authz_path(request.url.path):
             # Forwarded credentials remain authoritative even when an internal
-            # adapter also signs the request. Never upgrade a PAT to a session.
-            principal = default_service().validate(token) if token else _internal_principal(request)
+            # adapter also signs the request. Never upgrade a PAT or model token.
+            if token:
+                if not token.startswith(_MODEL_TOKEN_PREFIX):
+                    principal = await asyncio.to_thread(default_service().validate, token)
+            elif (
+                request.headers.get("x-prism-principal-id")
+                and request.headers.get("x-prism-internal-ts")
+                and request.headers.get("x-prism-internal-sig")
+            ):
+                principal = await asyncio.to_thread(_internal_principal, request)
         request.state.principal = principal
-        request.state.principal_token = token_from_request(request)
+        request.state.principal_token = token
         found, permission = resolve_route_permission(request.method, request.url.path)
         audit_permission, required_permissions = _resolve_audit_permission(
             found=found,
@@ -277,13 +292,13 @@ class AuthContextMiddleware(BaseHTTPMiddleware):
             parent_request_id=request.headers.get("x-audit-parent-request-id"),
             required_permissions=required_permissions,
         )
-        token = _audit_context.set(context)
+        audit_token = _audit_context.set(context)
         try:
             response = await call_next(request)
             response.headers["x-request-id"] = context.request_id
             return response
         finally:
-            _audit_context.reset(token)
+            _audit_context.reset(audit_token)
 
 
 async def require_route_permission(request: Request) -> None:
@@ -318,7 +333,8 @@ async def require_route_permission(request: Request) -> None:
         if context is not None:
             context.permission = compact
             context.required_permissions = permissions if compacted else None
-        default_service().audit(
+        await asyncio.to_thread(
+            default_service().audit,
             "access_denied",
             result="deny",
             actor_username=principal.username,

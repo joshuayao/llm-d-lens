@@ -20,6 +20,7 @@ from llm_d_lens.model_service.contracts import (
     GroupUpdateRequest,
     MemberCreateRequest,
     MemberUpdateRequest,
+    ModelGrantRequest,
     UsageRecord,
     UsageRecordRequest,
 )
@@ -1592,3 +1593,262 @@ def test_model_service_connection_handles_malformed_ipv6_public_url_without_500(
     entry = conn["clusters"][0]
     assert entry["address"] is None
     assert entry["baseUrl"] == ""
+
+
+def test_ext_authz_empty_body_fast_path_and_json_body_precedence(monkeypatch):
+    import asyncio
+
+    from starlette.requests import Request
+
+    from llm_d_lens.model_service import router as router_module
+
+    _patch_target(monkeypatch)
+    user = _create_user("fast-path-user")
+    service = _service()
+    group = service.create_group(
+        GroupCreateRequest(name="fast-model", model_ref="Qwen/Fast", clusterId="cluster-a"), created_by=user.id
+    )
+    service.create_member(MemberCreateRequest(group_id=group.id, execution_id="exec-1"), published_by=user.id)
+    _, header_tok = service.tokens.create(user.id, name="header")
+    _, body_tok = service.tokens.create(user.id, name="body")
+    monkeypatch.setattr(router_module, "_service", service)
+
+    # 1. content-length: 0 without transfer-encoding skips request.body() / json.loads().
+    async def fail_body():
+        raise AssertionError("request.body() must not be awaited for content-length: 0")
+
+    empty_scope = {
+        "type": "http",
+        "method": "POST",
+        "path": "/api/v1/internal/model-gateway/authorize",
+        "headers": [
+            (b"content-length", b"0"),
+            (b"authorization", f"Bearer {header_tok}".encode()),
+            (b"x-lens-model", b"fast-model"),
+        ],
+        "client": ("127.0.0.1", 12345),
+    }
+    req = Request(empty_scope)
+    monkeypatch.setattr(req, "body", fail_body)
+    resp = asyncio.run(router_module._authorize(req, None))
+    assert resp.status_code == 200
+    assert resp.headers["x-lens-group"] == group.id
+
+    # 2. JSON body takes precedence over Authorization / x-lens-model headers; empty/non-JSON falls back.
+    client = TestClient(app)
+    precedence = client.post(
+        "/api/v1/internal/model-gateway/authorize",
+        json={"token": body_tok, "model": "fast-model"},
+        headers={"authorization": f"Bearer {header_tok}", "x-lens-model": "wrong-model"},
+    )
+    assert precedence.status_code == 200
+    assert precedence.headers["x-lens-token"] != ""
+
+    fallback = client.post(
+        "/api/v1/internal/model-gateway/authorize",
+        content=b"not-json",
+        headers={"authorization": f"Bearer {header_tok}", "x-lens-model": "fast-model"},
+    )
+    assert fallback.status_code == 200
+
+
+def test_ext_authz_concurrent_touch_boundary_race_free(monkeypatch, tmp_path):
+    import asyncio
+    from datetime import timedelta
+
+    import httpx
+    from sqlalchemy import create_engine, event
+
+    from llm_d_lens.db import engine as db_engine
+    from llm_d_lens.db.base import Base
+    from llm_d_lens.db.dao.audit_log import AuditLogDao
+    from llm_d_lens.db.dao.model_access_token import ModelAccessTokenDao
+    from llm_d_lens.model_service import router as router_module
+    from llm_d_lens.model_service.contracts import utcnow
+
+    prev_engine = db_engine.get_engine()
+    wal_engine = create_engine(
+        f"sqlite:///{tmp_path / 'concurrent.db'}",
+        connect_args={"check_same_thread": False, "timeout": 30},
+        pool_size=10,
+        max_overflow=5,
+        isolation_level="SERIALIZABLE",
+    )
+
+    @event.listens_for(wal_engine, "connect")
+    def _wal_pragmas(dbapi_connection, _connection_record):
+        cursor = dbapi_connection.cursor()
+        cursor.execute("PRAGMA journal_mode=WAL")
+        cursor.execute("PRAGMA synchronous=NORMAL")
+        cursor.execute("PRAGMA busy_timeout=30000")
+        cursor.execute("PRAGMA foreign_keys=ON")
+        cursor.close()
+
+    Base.metadata.create_all(wal_engine)
+    db_engine.reset_engine_for_testing(wal_engine)
+    try:
+        _patch_target(monkeypatch)
+        user = _create_user("concurrent-user")
+        service = _service()
+        monkeypatch.setattr(router_module, "_service", service)
+        group = service.create_group(
+            GroupCreateRequest(name="concurrent-model", model_ref="Qwen/Concurrent", clusterId="cluster-a"),
+            created_by=user.id,
+        )
+        service.create_member(MemberCreateRequest(group_id=group.id, execution_id="exec-1"), published_by=user.id)
+        token_record, raw = service.tokens.create(user.id)
+        stale_time = utcnow() - timedelta(seconds=120)
+        ModelAccessTokenDao().touch(token_record.id, when=stale_time, ip="10.0.0.1")
+
+        async def run_burst():
+            transport = httpx.ASGITransport(app=app)
+            async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
+                return await asyncio.gather(
+                    *(
+                        client.post(
+                            "/api/v1/internal/model-gateway/authorize/cluster/cluster-a/v1/chat/completions",
+                            headers={
+                                "authorization": f"Bearer {raw}",
+                                "x-gateway-base-model-name": "concurrent-model",
+                                "content-length": "0",
+                            },
+                        )
+                        for _ in range(16)
+                    )
+                )
+
+        responses = asyncio.run(run_burst())
+        assert all(resp.status_code == 200 for resp in responses), [(r.status_code, r.text) for r in responses]
+        updated = ModelAccessTokenDao().get(token_record.id)
+        assert updated is not None and updated.last_used_at is not None and updated.last_used_at > stale_time
+        # Atomic touch skips bulk-DML audit rows on model_access_tokens.
+        token_audits = [
+            row for row in AuditLogDao().list(limit=50) if row.target_type == "model_access_tokens" and row.action == "update"
+        ]
+        assert token_audits == []
+    finally:
+        db_engine.reset_engine_for_testing(prev_engine)
+        wal_engine.dispose()
+
+
+def test_ext_authz_does_not_block_event_loop(monkeypatch):
+    import asyncio
+    import time
+
+    import httpx
+
+    from llm_d_lens.model_service import router as router_module
+    from llm_d_lens.model_service.contracts import AuthorizeResult
+
+    def slow_authorize(_req, *, cluster_id=None):
+        time.sleep(0.15)
+        return AuthorizeResult(
+            user_id="u1",
+            token_id="t1",  # noqa: S106 - test fixture id
+            group_id="g1",
+            group_name="m1",
+            model_ref="M1",
+            cluster_id=cluster_id or "c1",
+            execution_id="e1",
+            target_namespace="ns",
+            target_service="svc",
+            target_port=8000,
+            endpoint_kind="llm-d-epp",
+        )
+
+    monkeypatch.setattr(router_module._service, "authorize_request", slow_authorize)
+
+    async def run_concurrent():
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
+            async def timed_get(path: str, headers: dict[str, str] | None = None):
+                resp = await client.post(path, headers=headers) if headers else await client.get(path)
+                return resp, time.monotonic()
+
+            (auth_resp, auth_done), (health_resp, health_done) = await asyncio.gather(
+                timed_get(
+                    "/api/v1/internal/model-gateway/authorize",
+                    headers={"authorization": "Bearer lens-mk-test", "x-lens-model": "m1", "content-length": "0"},
+                ),
+                timed_get("/api/health"),
+            )
+            return auth_resp, health_resp, auth_done, health_done
+
+    auth_resp, health_resp, auth_done, health_done = asyncio.run(run_concurrent())
+    assert auth_resp.status_code == 200
+    assert health_resp.status_code == 200
+    assert health_done < auth_done
+
+
+def test_ext_authz_immediate_revocation_across_token_user_group_member_and_grant(monkeypatch):
+    from llm_d_lens.auth.permissions import BUILTIN_ROLE_PERMISSIONS, BUILTIN_ROLE_SELF_SCOPED
+    from llm_d_lens.auth.service import default_service
+    from llm_d_lens.db.dao.cluster import ClusterDao
+    from llm_d_lens.model_service import router as router_module
+
+    auth = default_service()
+    auth.ensure_builtin_roles()
+    cluster = ClusterDao().create("revocation-cluster", "", "apiVersion: v1\nkind: Config").id
+    _patch_target(monkeypatch, execution_id="exec-rev", cluster_id=cluster)
+    service = ModelService(auth_service=auth)
+    monkeypatch.setattr(router_module, "_service", service)
+
+    consumer = _create_user("revocation-consumer")
+    op_user = _create_user("rev-op")
+    end_user_role = auth.require_role("end-user")
+    auth.add_user_binding(consumer.id, end_user_role.id, scope_type="cluster", scope_cluster_id=cluster)
+    operator = Principal(
+        user_id=op_user.id,
+        username=op_user.username,
+        bindings=(RoleBinding(role="maintainer", scope_type=ScopeType.CLUSTER, scope_cluster_id=cluster),),
+        role_permissions=BUILTIN_ROLE_PERMISSIONS,
+        role_self_scoped=BUILTIN_ROLE_SELF_SCOPED,
+    )
+
+    group = service.create_group(GroupCreateRequest(name="rev-model", clusterId=cluster), created_by=None)
+    member = service.create_member(MemberCreateRequest(group_id=group.id, execution_id="exec-rev"), published_by=None)
+    grant = service.grant_access(
+        group.id, ModelGrantRequest(subjectType="user", subjectId=consumer.id), principal=operator
+    )
+    token1, raw1 = service.tokens.create(consumer.id, name="t1")
+    _, raw2 = service.tokens.create(consumer.id, name="t2")
+
+    client = TestClient(app)
+
+    def call_authz(raw_token: str):
+        return client.post(
+            f"/api/v1/internal/model-gateway/authorize/cluster/{cluster}/v1/chat/completions",
+            headers={"authorization": f"Bearer {raw_token}", "x-lens-model": "rev-model", "content-length": "0"},
+        )
+
+    assert call_authz(raw1).status_code == 200
+
+    # 1. Grant removed -> immediate 404.
+    service.revoke_access(group.id, grant["id"], principal=operator)
+    assert call_authz(raw1).status_code == 404
+    service.grant_access(group.id, ModelGrantRequest(subjectType="user", subjectId=consumer.id), principal=operator)
+    assert call_authz(raw1).status_code == 200
+
+    # 2. Member disabled -> immediate 404.
+    service.update_member(member.id, MemberUpdateRequest(status="disabled"))
+    assert call_authz(raw1).status_code == 404
+    service.update_member(member.id, MemberUpdateRequest(status="active"))
+    assert call_authz(raw1).status_code == 200
+
+    # 3. Group disabled -> immediate 404.
+    service.update_group(group.id, GroupUpdateRequest(status="disabled"))
+    assert call_authz(raw1).status_code == 404
+    service.update_group(group.id, GroupUpdateRequest(status="active"))
+    assert call_authz(raw1).status_code == 200
+
+    # 4. Token revoked -> immediate 401 (other token still works).
+    assert service.tokens.revoke(consumer.id, token1.id) is True
+    assert call_authz(raw1).status_code == 401
+    assert call_authz(raw2).status_code == 200
+
+    # 5. User disabled -> immediate 401.
+    stored = auth.user_dao.get(consumer.id)
+    assert stored is not None
+    stored.status = "disabled"
+    auth.user_dao.save(stored)
+    assert call_authz(raw2).status_code == 401

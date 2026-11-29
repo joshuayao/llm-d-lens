@@ -293,6 +293,7 @@ def test_istio_authz_tls_insecure_renders_destination_rule():
     assert rule["metadata"]["name"] == "lens-authz-tls"
     assert rule["spec"]["host"] == "lens-authz.lens-gateway.svc.cluster.local"
     assert rule["spec"]["trafficPolicy"]["tls"] == {"mode": "SIMPLE", "insecureSkipVerify": True}
+    assert rule["spec"]["trafficPolicy"]["connectionPool"] == {"http": {"idleTimeout": "90s"}}
 
 
 def test_istio_authz_tls_verification_is_on_by_default():

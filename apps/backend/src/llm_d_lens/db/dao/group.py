@@ -5,6 +5,8 @@ See docs/design/auth-rbac-design.md sections 4.2.2, 4.2.3 and 4.2.7.
 
 from __future__ import annotations
 
+from collections.abc import Iterable
+
 from sqlalchemy import delete as sa_delete
 from sqlalchemy import func, select
 
@@ -67,6 +69,14 @@ class GroupDao(BaseDao):
         with self._read_only() as session:
             row = session.get(GroupRow, group_id)
             return _group_to_record(row) if row else None
+
+    def list_by_ids(self, group_ids: Iterable[str]) -> list[GroupRecord]:
+        ids = list(dict.fromkeys(group_ids))
+        if not ids:
+            return []
+        with self._read_only() as session:
+            stmt = select(GroupRow).where(GroupRow.id.in_(ids))
+            return [_group_to_record(row) for row in session.scalars(stmt)]
 
     def get_by_name(self, name: str) -> GroupRecord | None:
         with self._read_only() as session:
@@ -204,6 +214,18 @@ class GroupRoleBindingDao(BaseDao):
             stmt = (
                 select(GroupRoleBindingRow)
                 .where(GroupRoleBindingRow.group_id == group_id)
+                .order_by(GroupRoleBindingRow.created_at, GroupRoleBindingRow.id)
+            )
+            return [_binding_to_record(row) for row in session.scalars(stmt)]
+
+    def list_for_groups(self, group_ids: Iterable[str]) -> list[GroupRoleBindingRecord]:
+        ids = list(dict.fromkeys(group_ids))
+        if not ids:
+            return []
+        with self._read_only() as session:
+            stmt = (
+                select(GroupRoleBindingRow)
+                .where(GroupRoleBindingRow.group_id.in_(ids))
                 .order_by(GroupRoleBindingRow.created_at, GroupRoleBindingRow.id)
             )
             return [_binding_to_record(row) for row in session.scalars(stmt)]

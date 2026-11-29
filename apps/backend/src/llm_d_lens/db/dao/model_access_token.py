@@ -5,7 +5,9 @@ Design reference: docs/design/model-service-design.md#6-domain-model
 
 from __future__ import annotations
 
-from sqlalchemy import select
+from datetime import datetime
+
+from sqlalchemy import select, update
 
 from llm_d_lens.db.dao.base import BaseDao
 from llm_d_lens.db.models.model_access_token import ModelAccessTokenRow
@@ -53,6 +55,18 @@ class ModelAccessTokenDao(BaseDao):
             row.sync_from_dto(token)
             session.flush()
             return row.to_dto()
+
+    def touch(self, token_id: str, *, when: datetime, ip: str | None = None) -> None:
+        values: dict[str, object] = {"last_used_at": when}
+        if ip:
+            values["last_used_ip"] = ip
+        with self._transaction() as session:
+            session.execute(
+                update(ModelAccessTokenRow)
+                .where(ModelAccessTokenRow.id == token_id, ModelAccessTokenRow.status == "active")
+                .values(**values)
+                .execution_options(skip_audit=True)
+            )
 
     def delete(self, token_id: str) -> None:
         with self._transaction() as session:
