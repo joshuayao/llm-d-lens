@@ -386,6 +386,9 @@ CAPABILITY_UNITS: dict[str, CapabilityUnit] = {
                 "namespace",
             ),
             *_verb_checks(("get", "create", "update", "patch"), "", ("services",), "namespace"),
+            *_verb_checks(("get", "list"), "apps", ("deployments", "daemonsets"), "cluster"),
+            *_checks("get", "apiextensions.k8s.io", ("customresourcedefinitions",), "cluster"),
+            *_verb_checks(("get", "create", "update", "patch"), "nfd.k8s-sigs.io", ("nodefeaturerules",), "cluster"),
             *_checks("get", "node.k8s.io", ("runtimeclasses",), "cluster"),
             *_verb_checks(
                 ("get", "create", "update", "patch"),

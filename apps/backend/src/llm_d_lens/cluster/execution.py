@@ -22,6 +22,15 @@ from typing import Any, NoReturn
 from uuid import uuid4
 
 from llm_d_lens.db.dao.cluster import ClusterDao
+from llm_d_lens.hardware.service import (
+    NfdAccessError,
+    NfdPermissionError,
+    NfdState,
+    NfdUnauthorizedError,
+    apply_nfd_feature_rules,
+    detect_nfd_state,
+    merge_helm_values,
+)
 from llm_d_lens.infrastructure.process import CommandResult
 from llm_d_lens.model_service import gateway_providers as _gateway_providers
 
@@ -972,12 +981,59 @@ async def _resolve_command_argv(operation_id: str, apply: Any) -> list[str]:
     return argv
 
 
+async def _detect_operation_nfd_state(
+    runner: Any,
+    *,
+    operation_id: str,
+    coexistence: Any,
+) -> NfdState:
+    try:
+        return await detect_nfd_state(
+            runner,
+            release_name=coexistence.release_name,
+            release_namespace=coexistence.release_namespace,
+        )
+    except NfdUnauthorizedError as error:
+        raise OperationUnauthorizedError(operation_id) from error
+    except NfdPermissionError as error:
+        raise OperationPermissionError(operation_id) from error
+    except NfdAccessError as error:
+        raise OperationExecutionError(
+            str(error),
+            status_code=502,
+            code="operation_failed",
+            operation_id=operation_id,
+        ) from error
+
+
+async def _apply_operation_nfd_rules(
+    runner: Any,
+    *,
+    operation_id: str,
+    feature_rules: tuple[Mapping[str, Any], ...],
+) -> None:
+    try:
+        await apply_nfd_feature_rules(runner, feature_rules)
+    except NfdUnauthorizedError as error:
+        raise OperationUnauthorizedError(operation_id) from error
+    except NfdPermissionError as error:
+        raise OperationPermissionError(operation_id) from error
+    except NfdAccessError as error:
+        raise OperationExecutionError(
+            str(error),
+            status_code=502,
+            code="operation_failed",
+            operation_id=operation_id,
+        ) from error
+
+
 async def _execute_operation_apply(
     cluster_id: str,
     operation: Any,
     *,
     runner: Any,
     secret_values: dict[str, str],
+    nfd_state: NfdState | None = None,
 ) -> None:
     import copy  # noqa: PLC0415
 
@@ -1012,11 +1068,28 @@ async def _execute_operation_apply(
             else None
         )
         timeout = configured_timeout or 900
+        stdin_values = apply.stdin
+        nfd_coexistence = getattr(apply, "nfd_coexistence", None)
+        if nfd_coexistence is not None:
+            active_nfd_state = nfd_state or await _detect_operation_nfd_state(
+                runner,
+                operation_id=operation.id,
+                coexistence=nfd_coexistence,
+            )
+            if active_nfd_state.external_nfd:
+                if nfd_coexistence.feature_rules:
+                    await _apply_operation_nfd_rules(
+                        runner,
+                        operation_id=operation.id,
+                        feature_rules=nfd_coexistence.feature_rules,
+                    )
+                if nfd_coexistence.disable_values:
+                    stdin_values = merge_helm_values(stdin_values, nfd_coexistence.disable_values)
         await _run_operation_command(
             runner,
             argv,
             operation_id=operation.id,
-            input=apply.stdin,
+            input=stdin_values,
             timeout=timeout,
         )
         return
@@ -1171,6 +1244,8 @@ async def execute_user_operation(
 ) -> None:
     """Apply one user operation and wait for its readiness checks."""
     active_runner = runner or _operation_runner(cluster_id)
+    nfd_coexistence = getattr(operation.apply, "nfd_coexistence", None)
+    cached_nfd_state: NfdState | None = None
     skip_target = getattr(operation.apply, "skip_if_driver_ready", None)
     if skip_target and await _check_driver_ready(
         active_runner,
@@ -1179,13 +1254,29 @@ async def execute_user_operation(
         timeout=30,
         allow_forbidden=True,
     ):
-        return
+        should_skip = True
+        if nfd_coexistence is not None and nfd_coexistence.disable_values:
+            cached_nfd_state = await _detect_operation_nfd_state(
+                active_runner,
+                operation_id=operation.id,
+                coexistence=nfd_coexistence,
+            )
+            if cached_nfd_state.dual_nfd:
+                should_skip = False
+        if should_skip:
+            return
     should_invalidate_discovery = operation.apply.kind == "manifests_from_chart" or any(
         getattr(wait, "kind", None) == "crd-established" for wait in (operation.apply.wait or ())
     )
     values = dict(secret_values or {})
     try:
-        await _execute_operation_apply(cluster_id, operation, runner=active_runner, secret_values=values)
+        await _execute_operation_apply(
+            cluster_id,
+            operation,
+            runner=active_runner,
+            secret_values=values,
+            nfd_state=cached_nfd_state,
+        )
         for wait in operation.apply.wait:
             await _wait_for_operation(active_runner, operation, wait)
     finally:

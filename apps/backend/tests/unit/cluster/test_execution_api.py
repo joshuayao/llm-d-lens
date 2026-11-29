@@ -3824,3 +3824,152 @@ def test_ensure_istioctl_concurrent_downloads_succeed_cleanly(monkeypatch, tmp_p
     assert first.read_bytes() == payload
     assert os.access(first, os.X_OK)
     assert [entry.name for entry in first.parent.iterdir()] == [expected_name]
+
+
+@pytest.mark.asyncio
+async def test_execute_user_operation_nfd_coexistence_scenarios():
+    import yaml
+
+    from llm_d_lens.cluster.operations import build_operations
+    from llm_d_lens.cluster.plan import normalize_plan
+
+    cluster = _cluster("executor-nfd-coexistence")
+    plan = normalize_plan(
+        {
+            "gateway": {"provider": "gke", "namespace": "lens-gateway", "name": "lens-gateway"},
+            "accelerators": [{"vendor": "nvidia", "mode": "plugin"}],
+            "storage": {"kind": "none"},
+            "hfTokenSecret": {"tokenSource": "existing-secret:hf", "secretNamespace": "lens-gateway"},
+            "modelCache": {"enabled": False},
+            "stack": {"lwsEnabled": False, "crdsEnabled": False, "imagePrepullEnabled": False},
+            "runtime": {"inotifyEnabled": False},
+        },
+        cluster_id=cluster.id,
+    )
+    nvidia_op = next(
+        op for op in build_operations(plan, cluster_id=cluster.id) if op.id == "accelerator.nvidia.plugin.0"
+    )
+
+    class _NfdExecRunner:
+        def __init__(self, *, deployments=None, daemonsets=None, crd_present=True, scan_error=None):
+            self.deployments = list(deployments or [])
+            self.daemonsets = list(daemonsets or [])
+            self.crd_present = crd_present
+            self.scan_error = scan_error
+            self.calls: list[dict] = []
+
+        async def run(self, argv, *, input=None, timeout=None, env=None, **_kwargs):  # noqa: A002
+            self.calls.append({"argv": tuple(argv), "input": input, "timeout": timeout})
+            if tuple(argv[:3]) == ("kubectl", "get", "deployments"):
+                if self.scan_error is not None:
+                    return self.scan_error
+                return CommandResult(tuple(argv), 0, json.dumps({"items": self.deployments}), "")
+            if tuple(argv[:3]) == ("kubectl", "get", "daemonsets"):
+                if self.scan_error is not None:
+                    return self.scan_error
+                return CommandResult(tuple(argv), 0, json.dumps({"items": self.daemonsets}), "")
+            if tuple(argv[:3]) == ("kubectl", "get", "customresourcedefinitions.apiextensions.k8s.io"):
+                stdout = (
+                    "customresourcedefinition.apiextensions.k8s.io/nodefeaturerules.nfd.k8s-sigs.io\n"
+                    if self.crd_present
+                    else ""
+                )
+                return CommandResult(tuple(argv), 0, stdout, "")
+            return CommandResult(tuple(argv), 0, "", "")
+
+    # (a) Bare cluster: keeps nfd.enabled: true and never applies NodeFeatureRule.
+    bare_runner = _NfdExecRunner()
+    await execution.execute_user_operation(cluster.id, nvidia_op, runner=bare_runner)
+    assert not any(call["argv"][:2] == ("kubectl", "apply") for call in bare_runner.calls)
+    bare_helm = next(call for call in bare_runner.calls if call["argv"][0] == "helm")
+    assert yaml.safe_load(bare_helm["input"]) == {
+        "nfd": {"enabled": True},
+        "gfd": {"enabled": True},
+        "runtimeClassName": "nvidia",
+    }
+
+    # (b) Standalone NFD: applies rule and merges nfd.enabled: false while preserving gfd/runtimeClassName.
+    ext_runner = _NfdExecRunner(
+        deployments=[
+            {"metadata": {"name": "nfd-master", "namespace": "node-feature-discovery", "labels": {"app": "nfd"}}}
+        ]
+    )
+    await execution.execute_user_operation(cluster.id, nvidia_op, runner=ext_runner)
+    apply_calls = [call for call in ext_runner.calls if call["argv"][:2] == ("kubectl", "apply")]
+    assert len(apply_calls) == 1
+    assert "lens-nvidia-pci-present" in (apply_calls[0]["input"] or "")
+    ext_helm = next(call for call in ext_runner.calls if call["argv"][0] == "helm")
+    assert yaml.safe_load(ext_helm["input"]) == {
+        "nfd": {"enabled": False},
+        "gfd": {"enabled": True},
+        "runtimeClassName": "nvidia",
+    }
+
+    # (c) Dual-NFD with ready plugin DaemonSet: bypasses skip_if_driver_ready to reconcile!
+    dual_runner = _NfdExecRunner(
+        deployments=[
+            {"metadata": {"name": "nfd-master", "namespace": "node-feature-discovery", "labels": {"app": "nfd"}}},
+            {
+                "metadata": {
+                    "name": "nvidia-device-plugin-node-feature-discovery-master",
+                    "namespace": "kube-system",
+                    "annotations": {"meta.helm.sh/release-name": "nvidia-device-plugin"},
+                }
+            },
+        ],
+        daemonsets=[
+            {
+                "metadata": {"name": "nvidia-device-plugin", "namespace": "kube-system"},
+                "status": {"desiredNumberScheduled": 1, "numberReady": 1},
+            }
+        ],
+    )
+    await execution.execute_user_operation(cluster.id, nvidia_op, runner=dual_runner)
+    assert any(call["argv"][:2] == ("kubectl", "apply") for call in dual_runner.calls)
+    dual_helm = next(call for call in dual_runner.calls if call["argv"][0] == "helm")
+    assert yaml.safe_load(dual_helm["input"])["nfd"] == {"enabled": False}
+
+    # (d) Bundled-only NFD with ready plugin DaemonSet skips cleanly; unready keeps nfd.enabled: true.
+    bundled_ready_runner = _NfdExecRunner(
+        deployments=[
+            {
+                "metadata": {
+                    "name": "nvidia-device-plugin-node-feature-discovery-master",
+                    "namespace": "kube-system",
+                    "annotations": {"meta.helm.sh/release-name": "nvidia-device-plugin"},
+                }
+            }
+        ],
+        daemonsets=[
+            {
+                "metadata": {"name": "nvidia-device-plugin", "namespace": "kube-system"},
+                "status": {"desiredNumberScheduled": 1, "numberReady": 1},
+            }
+        ],
+    )
+    await execution.execute_user_operation(cluster.id, nvidia_op, runner=bundled_ready_runner)
+    assert not any(call["argv"][0] == "helm" for call in bundled_ready_runner.calls)
+
+    bundled_unready_runner = _NfdExecRunner(
+        deployments=[
+            {
+                "metadata": {
+                    "name": "nvidia-device-plugin-node-feature-discovery-master",
+                    "namespace": "kube-system",
+                    "annotations": {"meta.helm.sh/release-name": "nvidia-device-plugin"},
+                }
+            }
+        ],
+    )
+    await execution.execute_user_operation(cluster.id, nvidia_op, runner=bundled_unready_runner)
+    bundled_helm = next(call for call in bundled_unready_runner.calls if call["argv"][0] == "helm")
+    assert yaml.safe_load(bundled_helm["input"])["nfd"] == {"enabled": True}
+
+    # (e) 403 Forbidden during NFD scan fails closed as OperationPermissionError.
+    forbidden_runner = _NfdExecRunner(
+        scan_error=CommandResult(
+            ("kubectl", "get", "deployments"), 1, "", "Kubernetes get failed (Forbidden, HTTP 403)"
+        ),
+    )
+    with pytest.raises(execution.OperationPermissionError):
+        await execution.execute_user_operation(cluster.id, nvidia_op, runner=forbidden_runner)

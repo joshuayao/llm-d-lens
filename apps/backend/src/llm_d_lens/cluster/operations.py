@@ -20,7 +20,8 @@ import json
 import os
 import re
 import shlex
-from dataclasses import dataclass
+from collections.abc import Mapping
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -99,6 +100,7 @@ __all__ = [
     "ApplyOptions",
     "ChartCRDSource",
     "HF_TOKEN_PLACEHOLDER",
+    "NfdCoexistence",
     "Operation",
     "OperationApply",
     "OperationDependencyError",
@@ -164,6 +166,16 @@ class SecretCopy:
 
 
 @dataclass(frozen=True)
+class NfdCoexistence:
+    """Runtime NFD coexistence and ``NodeFeatureRule`` configuration for Helm driver installs."""
+
+    release_name: str
+    release_namespace: str
+    feature_rules: tuple[dict[str, Any], ...] = ()
+    disable_values: Mapping[str, Any] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
 class OperationApply:
     kind: str  # "manifests", "manifests_from_chart", "helm", "command", or "lens"
     manifests: tuple[dict[str, Any], ...] = ()  # kind == "manifests"
@@ -189,6 +201,8 @@ class OperationApply:
     #: Skip both apply and readiness waits when a matching DaemonSet across
     #: namespaces is already installed and ready (serialized like driver-status).
     skip_if_driver_ready: str | None = None
+    #: Runtime NFD detection, NodeFeatureRule application, and Helm value overrides.
+    nfd_coexistence: NfdCoexistence | None = None
 
 
 @dataclass(frozen=True)
@@ -1595,6 +1609,8 @@ def _nvidia_driver_operation(
     plan: ProvisioningPlan,
     accelerator: AcceleratorPlan,
     index: int,
+    *,
+    depends_on: tuple[str, ...] = (),
 ) -> Operation | None:
     profile = _accelerator_profile(accelerator)
     driver = profile.driver if profile is not None else None
@@ -1622,6 +1638,19 @@ def _nvidia_driver_operation(
         argv += ["--version", mode.chart_version]
     argv += ["--values", "-"]
     skip_target = _driver_status_target(mode.daemonset_matchers) if mode.daemonset_matchers else None
+    options = dict(mode.options or {})
+    feature_rules = tuple(rule.to_manifest() for rule in (driver.nfd_feature_rules if driver is not None else ()))
+    disable_values: dict[str, Any] = {"nfd": {"enabled": False}} if options.get("nfd_enabled") else {}
+    nfd_coexistence = (
+        NfdCoexistence(
+            release_name=release,
+            release_namespace=namespace,
+            feature_rules=feature_rules,
+            disable_values=disable_values,
+        )
+        if (feature_rules or disable_values)
+        else None
+    )
 
     return Operation(
         id=f"accelerator.nvidia.{accelerator.mode}.{index}",
@@ -1642,6 +1671,7 @@ def _nvidia_driver_operation(
                 ),
             ),
             skip_if_driver_ready=skip_target,
+            nfd_coexistence=nfd_coexistence,
         ),
         requirement=OperationRequirement(
             checks=_combine_checks(
@@ -1655,6 +1685,7 @@ def _nvidia_driver_operation(
                 _read_checks(resources=("daemonsets",), scope="namespace"),
             )
         ),
+        depends_on=depends_on,
     )
 
 
@@ -1791,6 +1822,7 @@ def _accelerator_operations(plan: ProvisioningPlan) -> list[Operation]:
     nfd_ids = tuple(operation.id for operation in nfd_operations)
 
     operations = list(nfd_operations)
+    nvidia_depends_on = ("accelerator.nfd",) if any(op.id == "accelerator.nfd" for op in nfd_operations) else ()
     counts: dict[tuple[str, str], int] = {}
     for accelerator in plan.accelerators:
         key = (accelerator.vendor, accelerator.mode)
@@ -1798,7 +1830,7 @@ def _accelerator_operations(plan: ProvisioningPlan) -> list[Operation]:
         counts[key] = index + 1
         operation: Operation | None = None
         if accelerator.vendor == "nvidia":
-            operation = _nvidia_driver_operation(plan, accelerator, index)
+            operation = _nvidia_driver_operation(plan, accelerator, index, depends_on=nvidia_depends_on)
         elif accelerator.vendor == "intel":
             operation = _intel_driver_operation(plan, accelerator, index, nfd_ids)
         if operation is not None:

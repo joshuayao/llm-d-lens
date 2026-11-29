@@ -20,6 +20,14 @@ from llm_d_lens.infrastructure.process import CommandTimeoutError
 
 from ..models import HardwareProfile
 from ..registry import get_profile
+from ..service import (
+    NfdAccessError,
+    NfdPermissionError,
+    NfdState,
+    NfdUnauthorizedError,
+    apply_nfd_feature_rules,
+    detect_nfd_state,
+)
 from ..version import access_mode_version_message, server_kubernetes_version
 
 if TYPE_CHECKING:
@@ -220,8 +228,27 @@ class NvidiaProvider:
         # without which the plugin container cannot see NVML and fails with
         # "invalid device discovery strategy".
         options = dict(mode.options or {})
+        feature_rules = tuple(rule.to_manifest() for rule in driver.nfd_feature_rules)
+        runner = k8s.scoped_runner(cluster_id)
+        nfd_state: NfdState | None = None
+        if options.get("nfd_enabled") or feature_rules:
+            try:
+                nfd_state = await detect_nfd_state(
+                    runner,
+                    release_name=release,
+                    release_namespace=namespace,
+                )
+                if nfd_state.external_nfd and feature_rules:
+                    await apply_nfd_feature_rules(runner, feature_rules)
+            except NfdUnauthorizedError as error:
+                raise GpuDriverError(str(error), status_code=401) from error
+            except NfdPermissionError as error:
+                raise GpuDriverError(str(error), status_code=403) from error
+            except NfdAccessError as error:
+                raise GpuDriverError(str(error), status_code=502) from error
         if options.get("nfd_enabled"):
-            argv += ["--set", "nfd.enabled=true"]
+            nfd_enabled_value = "false" if (nfd_state is not None and nfd_state.external_nfd) else "true"
+            argv += ["--set", f"nfd.enabled={nfd_enabled_value}"]
         if options.get("gfd_enabled"):
             argv += ["--set", "gfd.enabled=true"]
         if options.get("device_plugin_all_nodes"):
@@ -230,7 +257,7 @@ class NvidiaProvider:
         if runtime_class:
             argv += ["--set", f"runtimeClassName={runtime_class}"]
         try:
-            result = await k8s.scoped_runner(cluster_id).run(argv, timeout=_APPLY_TIMEOUT_SECONDS)
+            result = await runner.run(argv, timeout=_APPLY_TIMEOUT_SECONDS)
         except (CommandTimeoutError, TimeoutError) as error:
             raise GpuDriverError(
                 f"NVIDIA {access_mode} install timed out after {_APPLY_TIMEOUT_SECONDS:.0f}s "

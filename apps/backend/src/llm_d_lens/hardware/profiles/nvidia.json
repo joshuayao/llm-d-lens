@@ -16,6 +16,24 @@
   "driver": {
     "installer": "helm",
     "rbac": ["escalation"],
+    "nfd_feature_rules": [
+      {
+        "name": "lens-nvidia-pci-present",
+        "rule_name": "nvidia-pci-device-present",
+        "labels": {
+          "feature.node.kubernetes.io/pci-10de.present": "true"
+        },
+        "match_features": [
+          {
+            "feature": "pci.device",
+            "match_expressions": {
+              "vendor": { "op": "In", "value": ["10de"] },
+              "class": { "op": "In", "value": ["0300", "0302", "0380"] }
+            }
+          }
+        ]
+      }
+    ],
     "modes": {
       "plugin": {
         "manifest_ref": "nvidia-device-plugin",

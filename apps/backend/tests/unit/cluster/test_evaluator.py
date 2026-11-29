@@ -2519,3 +2519,41 @@ async def test_evaluate_operations_defers_storage_rbac_pre_handoff_and_enforces_
     assert post_report.marker["verified"] is True
     assert post_report.status == "blocked"
     assert {e["id"] for e in post_report.blocked_operations} == {"model-cache.token-secret", "model-cache.job"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("denied_group", "denied_resource", "denied_verb"),
+    [
+        ("apps", "deployments", "list"),
+        ("nfd.k8s-sigs.io", "nodefeaturerules", "create"),
+    ],
+)
+async def test_nvidia_driver_escalates_when_nfd_coexistence_permissions_are_denied(
+    denied_group: str,
+    denied_resource: str,
+    denied_verb: str,
+):
+    from llm_d_lens.cluster.evaluator import evaluate_operations
+    from llm_d_lens.cluster.operations import build_operations
+
+    plan = _minimal_plan(accelerators=[{"vendor": "nvidia", "mode": "plugin"}])
+    operations = build_operations(plan, cluster_id=CLUSTER_ID)
+    runner = FakeRunner(
+        deny=lambda spec: (
+            _resource_attributes(spec).get("group", "") == denied_group
+            and _resource_attributes(spec).get("resource", "") == denied_resource
+            and _resource_attributes(spec).get("verb", "") == denied_verb
+            and not _resource_attributes(spec).get("namespace")
+        )
+    )
+    report = await evaluate_operations(
+        CLUSTER_ID,
+        operations,
+        plan_hash="plan-hash-nfd-escalation",
+        runner=runner,
+        use_cache=False,
+    )
+    assert report.status == "admin_required"
+    assert "accelerator.nvidia.plugin.0" in {op["id"] for op in report.admin_operations}
+    assert "accelerator.nvidia.plugin.0" not in {op["id"] for op in report.user_operations}

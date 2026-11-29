@@ -61,10 +61,66 @@
           "additionalProperties": { "$ref": "#/$defs/accessModeDriver" }
         },
         "nfd_manifest_refs": { "$ref": "#/$defs/string_list" },
+        "nfd_feature_rules": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/nfdFeatureRule" }
+        },
         "rbac": {
           "type": "array",
           "items": { "enum": ["namespaced", "cluster", "escalation"] },
           "uniqueItems": true
+        }
+      }
+    },
+    "nfdMatchExpression": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["op"],
+      "properties": {
+        "op": {
+          "type": "string",
+          "enum": ["In", "NotIn", "InRegexp", "Exists", "DoesNotExist", "Gt", "Lt", "GtLt", "IsTrue", "IsFalse"]
+        },
+        "value": {
+          "type": "array",
+          "items": { "type": "string" }
+        }
+      }
+    },
+    "nfdMatchFeature": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["feature", "match_expressions"],
+      "properties": {
+        "feature": { "type": "string", "minLength": 1 },
+        "match_expressions": {
+          "type": "object",
+          "minProperties": 1,
+          "additionalProperties": { "$ref": "#/$defs/nfdMatchExpression" }
+        }
+      }
+    },
+    "nfdFeatureRule": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["name", "rule_name", "labels", "match_features"],
+      "properties": {
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 253,
+          "pattern": "^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$"
+        },
+        "rule_name": { "type": "string", "minLength": 1 },
+        "labels": {
+          "type": "object",
+          "minProperties": 1,
+          "additionalProperties": { "type": "string" }
+        },
+        "match_features": {
+          "type": "array",
+          "minItems": 1,
+          "items": { "$ref": "#/$defs/nfdMatchFeature" }
         }
       }
     },

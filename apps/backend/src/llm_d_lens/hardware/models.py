@@ -84,6 +84,112 @@ class AccessModeDriver:
 
 
 @dataclass(frozen=True)
+class NfdMatchExpression:
+    """One NFD ``matchExpressions`` predicate inside a ``NodeFeatureRule``."""
+
+    op: str
+    value: tuple[str, ...] = ()
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> NfdMatchExpression:
+        return cls(
+            op=str(data.get("op") or ""),
+            value=_tuple_of_str(data.get("value")),
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        payload: dict[str, Any] = {"op": self.op}
+        if self.value:
+            payload["value"] = list(self.value)
+        return payload
+
+    def to_manifest(self) -> dict[str, Any]:
+        """Render the camelCase NFD ``NodeFeatureRule`` matchExpression."""
+        payload: dict[str, Any] = {"op": self.op}
+        if self.value:
+            payload["value"] = list(self.value)
+        return payload
+
+
+@dataclass(frozen=True)
+class NfdMatchFeature:
+    """One NFD ``matchFeatures`` entry binding a feature name to expressions."""
+
+    feature: str
+    match_expressions: Mapping[str, NfdMatchExpression] = field(default_factory=dict)
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> NfdMatchFeature:
+        return cls(
+            feature=str(data.get("feature") or ""),
+            match_expressions={
+                str(key): NfdMatchExpression.from_dict(expr)
+                for key, expr in (data.get("match_expressions") or {}).items()
+            },
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "feature": self.feature,
+            "match_expressions": {key: expr.to_dict() for key, expr in self.match_expressions.items()},
+        }
+
+    def to_manifest(self) -> dict[str, Any]:
+        """Render the camelCase NFD ``NodeFeatureRule`` matchFeature."""
+        return {
+            "feature": self.feature,
+            "matchExpressions": {key: expr.to_manifest() for key, expr in self.match_expressions.items()},
+        }
+
+
+@dataclass(frozen=True)
+class NfdFeatureRule:
+    """Declarative NFD ``NodeFeatureRule`` contributed by a hardware profile."""
+
+    name: str
+    rule_name: str
+    labels: Mapping[str, str] = field(default_factory=dict)
+    match_features: tuple[NfdMatchFeature, ...] = ()
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> NfdFeatureRule:
+        return cls(
+            name=str(data.get("name") or ""),
+            rule_name=str(data.get("rule_name") or ""),
+            labels=_str_map(data.get("labels")),
+            match_features=tuple(NfdMatchFeature.from_dict(item) for item in (data.get("match_features") or ())),
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "name": self.name,
+            "rule_name": self.rule_name,
+            "labels": dict(self.labels),
+            "match_features": [item.to_dict() for item in self.match_features],
+        }
+
+    def to_manifest(self) -> dict[str, Any]:
+        """Render a cluster-scoped ``nfd.k8s-sigs.io/v1alpha1`` ``NodeFeatureRule`` manifest."""
+        return {
+            "apiVersion": "nfd.k8s-sigs.io/v1alpha1",
+            "kind": "NodeFeatureRule",
+            "metadata": {
+                "name": self.name,
+                "labels": {"app.kubernetes.io/managed-by": "lens"},
+            },
+            "spec": {
+                "rules": [
+                    {
+                        "name": self.rule_name,
+                        "labels": dict(self.labels),
+                        "matchFeatures": [item.to_manifest() for item in self.match_features],
+                    }
+                ]
+            },
+        }
+
+
+@dataclass(frozen=True)
 class DriverContribution:
     """How to install the hardware's driver / device plugin.
 
@@ -95,6 +201,7 @@ class DriverContribution:
     installer: str
     modes: Mapping[str, AccessModeDriver] = field(default_factory=dict)
     nfd_manifest_refs: tuple[str, ...] = ()
+    nfd_feature_rules: tuple[NfdFeatureRule, ...] = ()
     # RBAC scopes the driver install needs: namespaced, cluster, escalation.
     # The provisioning plan snapshots this at save time (design D21).
     rbac: tuple[str, ...] = ()
@@ -110,6 +217,7 @@ class DriverContribution:
                 str(name): AccessModeDriver.from_dict(payload) for name, payload in (data.get("modes") or {}).items()
             },
             nfd_manifest_refs=_tuple_of_str(data.get("nfd_manifest_refs")),
+            nfd_feature_rules=tuple(NfdFeatureRule.from_dict(item) for item in (data.get("nfd_feature_rules") or ())),
             rbac=_tuple_of_str(data.get("rbac")),
         )
 
@@ -118,6 +226,7 @@ class DriverContribution:
             "installer": self.installer,
             "modes": {name: mode.to_dict() for name, mode in self.modes.items()},
             "nfd_manifest_refs": list(self.nfd_manifest_refs),
+            "nfd_feature_rules": [rule.to_dict() for rule in self.nfd_feature_rules],
             "rbac": list(self.rbac),
         }
 

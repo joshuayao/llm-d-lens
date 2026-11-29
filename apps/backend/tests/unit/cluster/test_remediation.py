@@ -1664,3 +1664,217 @@ def test_gateway_ipp_renders_and_executes_in_admin_remediation_script(
         "kubectl rollout status deployment/lens-ipp --namespace lens-gateway --timeout=180s" in cmds
     )
     assert "gateway.ipp" in marker.read_text()
+
+
+def _run_nvidia_nfd_remediation_scenario(
+    tmp_path: Path,
+    *,
+    deployments_tsv: str = "",
+    daemonsets_tsv: str = "",
+    driver_ready: bool = False,
+    crd_present: bool = True,
+    scan_exit: int = 0,
+    crd_exit: int = 0,
+):
+    import yaml
+
+    plan = _plan(accelerators=[{"vendor": "nvidia", "mode": "plugin", "rbac": ["escalation"]}])
+    generated = _render(plan, ["accelerator.nvidia.plugin.0"])
+    assert "--set" not in generated.script
+    syntax = subprocess.run(["bash", "-n"], input=generated.script, capture_output=True, text=True, check=False)
+    assert syntax.returncode == 0, syntax.stderr
+
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    record = tmp_path / "record"
+    record.mkdir()
+    cmd_log = tmp_path / "commands.log"
+    marker = tmp_path / "marker.yaml"
+
+    (tmp_path / "deploy.tsv").write_text(deployments_tsv)
+    (tmp_path / "ds.tsv").write_text(daemonsets_tsv)
+    ready_tsv = "nvidia-device-plugin\t1\t1\n" if driver_ready else ""
+    (tmp_path / "ready.tsv").write_text(ready_tsv)
+
+    kubectl = bindir / "kubectl"
+    kubectl.write_text(
+        "#!/usr/bin/env bash\n"
+        "set -e\n"
+        'printf "kubectl %s\\n" "$*" >> "$CMD_LOG"\n'
+        'if [[ "$1" == "get" && "$2" == "deployments" ]]; then\n'
+        f"  if (( {scan_exit} != 0 )); then echo 'Forbidden' >&2; exit {scan_exit}; fi\n"
+        '  cat "$DEPLOY_TSV"\n'
+        "  exit 0\n"
+        "fi\n"
+        'if [[ "$1" == "get" && "$2" == "daemonsets" ]]; then\n'
+        '  if [[ "$*" == *"--all-namespaces"* && "$*" == *"spec.replicas"* ]]; then\n'
+        f"    if (( {scan_exit} != 0 )); then echo 'Forbidden' >&2; exit {scan_exit}; fi\n"
+        '    cat "$DS_TSV"\n'
+        "  else\n"
+        '    cat "$READY_TSV"\n'
+        "  fi\n"
+        "  exit 0\n"
+        "fi\n"
+        'if [[ "$1" == "get" && "$2" == "customresourcedefinitions.apiextensions.k8s.io" ]]; then\n'
+        f"  if (( {crd_exit} != 0 )); then echo 'Forbidden' >&2; exit {crd_exit}; fi\n"
+        f"  if (( {1 if crd_present else 0} )); then echo 'customresourcedefinition.apiextensions.k8s.io/nodefeaturerules.nfd.k8s-sigs.io'; fi\n"
+        "  exit 0\n"
+        "fi\n"
+        'if [[ "$1" == "apply" ]]; then\n'
+        '  file=""\n'
+        '  prev=""\n'
+        '  for arg in "$@"; do\n'
+        '    if [[ "$prev" == "-f" ]]; then file="$arg"; fi\n'
+        '    prev="$arg"\n'
+        "  done\n"
+        '  if [[ "$file" == "-" ]]; then cat >> "$MARKER_OUT"; echo >> "$MARKER_OUT"; exit 0; fi\n'
+        '  stat -c "%a" "$file" > "$RECORD_DIR/rule_mode"\n'
+        '  cp "$file" "$RECORD_DIR/rule.yaml"\n'
+        "  exit 0\n"
+        "fi\n"
+        "exit 0\n"
+    )
+    kubectl.chmod(0o755)
+
+    helm = bindir / "helm"
+    helm.write_text(
+        "#!/usr/bin/env bash\n"
+        "set -e\n"
+        'printf "helm %s\\n" "$*" >> "$CMD_LOG"\n'
+        "idx=0\n"
+        'prev=""\n'
+        'for arg in "$@"; do\n'
+        '  if [[ "$prev" == "--values" ]]; then\n'
+        "    idx=$((idx + 1))\n"
+        '    stat -c "%a" "$arg" > "$RECORD_DIR/values_${idx}_mode"\n'
+        '    cp "$arg" "$RECORD_DIR/values_${idx}.yaml"\n'
+        "  fi\n"
+        '  prev="$arg"\n'
+        "done\n"
+        'printf "%s" "$idx" > "$RECORD_DIR/values_count"\n'
+        "exit 0\n"
+    )
+    helm.chmod(0o755)
+
+    script_path = tmp_path / "admin.sh"
+    script_path.write_text(generated.script)
+    res = subprocess.run(
+        ["bash", str(script_path)],
+        env={
+            **os.environ,
+            "PATH": f"{bindir}:{os.environ['PATH']}",
+            "CMD_LOG": str(cmd_log),
+            "MARKER_OUT": str(marker),
+            "RECORD_DIR": str(record),
+            "DEPLOY_TSV": str(tmp_path / "deploy.tsv"),
+            "DS_TSV": str(tmp_path / "ds.tsv"),
+            "READY_TSV": str(tmp_path / "ready.tsv"),
+        },
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
+    merged_values = {}
+    if (record / "values_count").exists():
+        count = int((record / "values_count").read_text())
+        for idx in range(1, count + 1):
+            merged_values.update(yaml.safe_load((record / f"values_{idx}.yaml").read_text()) or {})
+    return res, record, marker, merged_values, cmd_log.read_text() if cmd_log.exists() else ""
+
+
+def test_nvidia_admin_script_nfd_coexistence_bare_and_standalone(tmp_path):
+    import yaml
+
+    # (a) Bare cluster
+    bare_dir = tmp_path / "bare"
+    bare_dir.mkdir()
+    res, record, _, merged, _ = _run_nvidia_nfd_remediation_scenario(bare_dir)
+    assert res.returncode == 0, res.stderr
+    assert (record / "values_count").read_text() == "1"
+    assert merged == {"nfd": {"enabled": True}, "gfd": {"enabled": True}, "runtimeClassName": "nvidia"}
+    assert not (record / "rule.yaml").exists()
+
+    # (b) Standalone NFD (node-feature-discovery/nfd-master with app=nfd) + CRD
+    ext_dir = tmp_path / "ext"
+    ext_dir.mkdir()
+    standalone_row = "node-feature-discovery\tnfd-master\t1\t\t\tnfd\t\t\t\t\t\n"
+    res, record, _, merged, _ = _run_nvidia_nfd_remediation_scenario(ext_dir, deployments_tsv=standalone_row)
+    assert res.returncode == 0, res.stderr
+    assert (record / "rule_mode").read_text().strip() == "600"
+    rule_doc = yaml.safe_load((record / "rule.yaml").read_text())
+    assert rule_doc["metadata"]["name"] == "lens-nvidia-pci-present"
+    assert "0302" in rule_doc["spec"]["rules"][0]["matchFeatures"][0]["matchExpressions"]["class"]["value"]
+    assert (record / "values_count").read_text() == "2"
+    assert (record / "values_2_mode").read_text().strip() == "600"
+    assert merged["nfd"] == {"enabled": False}
+    assert merged["gfd"] == {"enabled": True}
+
+
+def test_nvidia_admin_script_nfd_coexistence_no_crd_dual_bundled_and_fail_closed(tmp_path):
+    # (b2) Standalone NFD without CRD: warns, skips apply, still passes disable values.
+    no_crd_dir = tmp_path / "nocrd"
+    no_crd_dir.mkdir()
+    standalone_row = "node-feature-discovery\tnfd-master\t1\t\t\tnfd\t\t\t\t\t\n"
+    res, record, _, merged, _ = _run_nvidia_nfd_remediation_scenario(
+        no_crd_dir, deployments_tsv=standalone_row, crd_present=False
+    )
+    assert res.returncode == 0, res.stderr
+    assert not (record / "rule.yaml").exists()
+    assert "nodefeaturerules.nfd.k8s-sigs.io" in res.stderr
+    assert merged["nfd"] == {"enabled": False}
+
+    # (c) Dual-NFD with ready plugin DaemonSet: bypasses skip_if_driver_ready!
+    dual_dir = tmp_path / "dual"
+    dual_dir.mkdir()
+    bundled_row = (
+        "kube-system\tnvidia-device-plugin-node-feature-discovery-master\t1\t\t\t\t\t\t\tnvidia-device-plugin\t\n"
+    )
+    res, record, _, merged, _ = _run_nvidia_nfd_remediation_scenario(
+        dual_dir, deployments_tsv=standalone_row + bundled_row, driver_ready=True
+    )
+    assert res.returncode == 0, res.stderr
+    assert (record / "rule.yaml").exists()
+    assert merged["nfd"] == {"enabled": False}
+
+    # (d) Bundled-only NFD: skips when ready; keeps nfd.enabled=true when not ready.
+    bun_ready_dir = tmp_path / "bun-ready"
+    bun_ready_dir.mkdir()
+    res, record, _, _, cmds = _run_nvidia_nfd_remediation_scenario(
+        bun_ready_dir, deployments_tsv=bundled_row, driver_ready=True
+    )
+    assert res.returncode == 0, res.stderr
+    assert "helm upgrade" not in cmds
+
+    bun_unready_dir = tmp_path / "bun-unready"
+    bun_unready_dir.mkdir()
+    res, record, _, merged, _ = _run_nvidia_nfd_remediation_scenario(
+        bun_unready_dir, deployments_tsv=bundled_row, driver_ready=False
+    )
+    assert res.returncode == 0, res.stderr
+    assert (record / "values_count").read_text() == "1"
+    assert merged["nfd"] == {"enabled": True}
+
+    # (e) Scaled-to-0 external ignored + explicit Helm marker overrides name prefix
+    prec_dir = tmp_path / "prec"
+    prec_dir.mkdir()
+    scaled_zero = "node-feature-discovery\tnfd-master\t0\t\t\tnfd\t\t\t\t\t\n"
+    other_release = "kube-system\tnvidia-device-plugin-extra-nfd-master\t1\t\t\t\t\t\t\tother-release\t\n"
+    res, record, _, merged, _ = _run_nvidia_nfd_remediation_scenario(
+        prec_dir, deployments_tsv=scaled_zero + other_release
+    )
+    assert res.returncode == 0, res.stderr
+    assert (record / "rule.yaml").exists()
+    assert merged["nfd"] == {"enabled": False}
+
+    # (f) Fail-closed on 403 during NFD scan or CRD probe
+    err_dir = tmp_path / "err"
+    err_dir.mkdir()
+    res, _, marker, _, _ = _run_nvidia_nfd_remediation_scenario(err_dir, scan_exit=1)
+    assert res.returncode != 0
+    assert 'status: "partial"' in marker.read_text()
+
+    crd_err_dir = tmp_path / "crd-err"
+    crd_err_dir.mkdir()
+    res, _, marker, _, _ = _run_nvidia_nfd_remediation_scenario(crd_err_dir, deployments_tsv=standalone_row, crd_exit=1)
+    assert res.returncode != 0
+    assert 'status: "partial"' in marker.read_text()

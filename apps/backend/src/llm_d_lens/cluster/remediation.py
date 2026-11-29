@@ -27,7 +27,9 @@ from typing import Any
 
 import yaml
 
-from .operations import ChartCRDSource, Operation, OperationApply, OperationWait
+from llm_d_lens.hardware.service import NFD_FEATURE_RULES_CRD
+
+from .operations import ChartCRDSource, NfdCoexistence, Operation, OperationApply, OperationWait
 from .plan import ProvisioningPlan, plan_hash, plan_hash16
 
 __all__ = [
@@ -586,6 +588,138 @@ def _render_wait(wait: OperationWait) -> list[str]:
     raise AdminScriptValidationError(f"unsupported admin wait kind {kind!r}")
 
 
+_NFD_SCAN_JSONPATH = (
+    r'{range .items[*]}{.metadata.namespace}{"\t"}{.metadata.name}{"\t"}{.spec.replicas}{"\t"}'
+    r'{.metadata.labels.app\.kubernetes\.io/name}{"\t"}{.metadata.labels.role}{"\t"}{.metadata.labels.app}{"\t"}'
+    r'{.metadata.labels.app\.kubernetes\.io/component}{"\t"}{.metadata.labels.app\.kubernetes\.io/instance}{"\t"}'
+    r'{.metadata.labels.release}{"\t"}{.metadata.annotations.meta\.helm\.sh/release-name}{"\t"}'
+    r'{.metadata.annotations.meta\.helm\.sh/release-namespace}{"\n"}{end}'
+)
+_NFD_DETECT_AWK = (
+    "BEGIN { ext=0; bun=0 } "
+    "{ ns=$1; name=tolower($2); rep=$3; "
+    "app_name=tolower($4); role=tolower($5); app=tolower($6); comp=tolower($7); "
+    "inst=$8; rel=$9; helm_rel=$10; helm_ns=$11; "
+    'if (rep=="0") next; '
+    'is_master=((app_name=="node-feature-discovery" && role=="master") || '
+    'app=="nfd-master" || '
+    '(comp=="master" && (index(name,"nfd")>0 || index(name,"node-feature-discovery")>0 || '
+    'app_name=="node-feature-discovery")) || '
+    "name ~ /^(.*-)?(nfd|node-feature-discovery)-master$/); "
+    "if (!is_master) next; "
+    "owned=0; "
+    "if (ns==rel_ns) { "
+    'if (helm_rel!="") { owned=(helm_rel==rel_name && (helm_ns=="" || helm_ns==rel_ns)) } '
+    'else if (inst!="") { owned=(inst==rel_name) } '
+    'else if (rel!="") { owned=(rel==rel_name) } '
+    'else if (rel_name!="" && index(name, tolower(rel_name) "-") == 1) { owned=1 } '
+    "} "
+    "if (owned) bun=1; else ext=1 } "
+    'END { printf "%d %d\\n", ext, bun }'
+)
+
+
+def _validate_helm_values_mapping(values: Mapping[str, Any], operation_id: str) -> str:
+    if not isinstance(values, Mapping) or not values:
+        raise AdminScriptValidationError(f"admin operation {operation_id!r} has empty Helm values override")
+    rendered = yaml.safe_dump(dict(values), sort_keys=False, default_flow_style=False)
+    _text_stripped(rendered, f"{operation_id} Helm values override")
+    parsed = yaml.safe_load(rendered)
+    if not isinstance(parsed, Mapping):
+        raise AdminScriptValidationError(f"admin operation {operation_id!r} Helm values override must be a mapping")
+    return rendered
+
+
+def _render_nfd_detection(
+    lines: list[str],
+    *,
+    operation_id: str,
+    coexistence: NfdCoexistence,
+) -> tuple[str, str]:
+    release_name = _validate_resource_name(coexistence.release_name, "nfd coexistence release_name")
+    release_namespace = _validate_namespace(coexistence.release_namespace, "nfd coexistence release_namespace")
+    safe_id = hashlib.sha256(operation_id.encode("utf-8")).hexdigest()[:12]
+    upper_id = safe_id.upper()
+    scan_var = f"LENS_NFD_SCAN_{upper_id}"
+    state_var = f"LENS_NFD_STATE_{upper_id}"
+    ext_var = f"LENS_EXT_NFD_{upper_id}"
+    bun_var = f"LENS_BUN_NFD_{upper_id}"
+    jsonpath = _quote(_NFD_SCAN_JSONPATH, "nfd jsonpath")
+    lines.append(f'{scan_var}="$TMP_DIR/nfd-scan-{safe_id}.tsv"')
+    lines.append(f'kubectl get deployments --all-namespaces -o jsonpath={jsonpath} > "${{{scan_var}}}"')
+    lines.append(f'kubectl get daemonsets --all-namespaces -o jsonpath={jsonpath} >> "${{{scan_var}}}"')
+    lines.append(
+        f"{state_var}=\"$(awk -F '\\t' -v rel_name={_quote(release_name, 'release name')} "
+        f"-v rel_ns={_quote(release_namespace, 'release namespace')} "
+        f'{_quote(_NFD_DETECT_AWK, "nfd awk")} "${{{scan_var}}}")"'
+    )
+    lines.append(f'read -r {ext_var} {bun_var} <<< "${{{state_var}}}"')
+    return ext_var, bun_var
+
+
+def _render_helm_command_with_nfd_coexistence(
+    apply: OperationApply,
+    operation_id: str,
+    *,
+    ext_var: str,
+    coexistence: NfdCoexistence,
+) -> list[str]:
+    base_lines = _render_command(apply, operation_id)
+    if len(base_lines) < 2:
+        raise AdminScriptValidationError(f"admin helm operation {operation_id!r} must use values stdin")
+    setup_lines = base_lines[:-1]
+    base_helm_cmd = base_lines[-1]
+
+    safe_id = hashlib.sha256(operation_id.encode("utf-8")).hexdigest()[:12]
+    upper_id = safe_id.upper()
+    rules_var = f"LENS_NFD_RULES_{upper_id}"
+    disable_var = f"LENS_NFD_DISABLE_{upper_id}"
+    crd_var = f"LENS_NFD_CRD_{upper_id}"
+
+    lines = list(setup_lines)
+    if coexistence.feature_rules:
+        rules_yaml = _yaml_documents(coexistence.feature_rules, operation_id)
+        _base64_file(
+            lines,
+            variable=rules_var,
+            filename=f"nfd-rules-{safe_id}.yaml",
+            content=rules_yaml,
+            operation_id=f"{operation_id}:nfd-rules",
+        )
+    if coexistence.disable_values:
+        disable_yaml = _validate_helm_values_mapping(coexistence.disable_values, operation_id)
+        _base64_file(
+            lines,
+            variable=disable_var,
+            filename=f"nfd-disable-{safe_id}.yaml",
+            content=disable_yaml,
+            operation_id=f"{operation_id}:nfd-disable",
+        )
+    if coexistence.feature_rules:
+        lines.append(f"if (( {ext_var} )); then")
+        lines.append(
+            f'  {crd_var}="$(kubectl get customresourcedefinitions.apiextensions.k8s.io '
+            f'{NFD_FEATURE_RULES_CRD} --ignore-not-found -o name)"'
+        )
+        lines.append(f'  if [[ -n "${{{crd_var}}}" ]]; then')
+        lines.append(f'    kubectl apply -f "${{{rules_var}}}"')
+        lines.append("  else")
+        lines.append(
+            f"    printf 'Warning: CRD {NFD_FEATURE_RULES_CRD} not found; skipping NodeFeatureRule apply.\\n' >&2"
+        )
+        lines.append("  fi")
+        lines.append("fi")
+    if coexistence.disable_values:
+        lines.append(f"if (( {ext_var} )); then")
+        lines.append(f'  {base_helm_cmd} --values "${{{disable_var}}}"')
+        lines.append("else")
+        lines.append(f"  {base_helm_cmd}")
+        lines.append("fi")
+    else:
+        lines.append(base_helm_cmd)
+    return lines
+
+
 def _render_command(apply: OperationApply, operation_id: str) -> list[str]:
     if not apply.argv:
         raise AdminScriptValidationError(f"admin command operation {operation_id!r} has no argv")
@@ -888,6 +1022,19 @@ def render_admin_operations_script(
         if operation.depends_on:
             lines.append(f"# depends on: {','.join(operation.depends_on)}")
         op_lines: list[str] = []
+        ext_var: str | None = None
+        bun_var: str | None = None
+        coexistence = apply.nfd_coexistence
+        if coexistence is not None:
+            if apply.kind != "helm":
+                raise AdminScriptValidationError(
+                    f"admin operation {operation.id!r} cannot use nfd_coexistence with apply kind {apply.kind!r}"
+                )
+            ext_var, bun_var = _render_nfd_detection(
+                lines,
+                operation_id=operation.id,
+                coexistence=coexistence,
+            )
         if apply.kind == "manifests":
             _render_yaml_apply(
                 op_lines,
@@ -913,6 +1060,15 @@ def render_admin_operations_script(
                 apply=apply,
                 field_manager=source.field_manager,
             )
+        elif apply.kind == "helm" and coexistence is not None and ext_var is not None:
+            op_lines.extend(
+                _render_helm_command_with_nfd_coexistence(
+                    apply,
+                    operation.id,
+                    ext_var=ext_var,
+                    coexistence=coexistence,
+                )
+            )
         elif apply.kind in {"helm", "command"}:
             op_lines.extend(_render_command(apply, operation.id))
         else:
@@ -925,7 +1081,11 @@ def render_admin_operations_script(
             else:
                 op_lines.extend(_render_wait(wait))
         if apply.skip_if_driver_ready:
-            skip_condition = " || ".join(_driver_ready_clauses(apply.skip_if_driver_ready))
+            skip_clauses = " || ".join(_driver_ready_clauses(apply.skip_if_driver_ready))
+            if coexistence is not None and coexistence.disable_values and ext_var is not None and bun_var is not None:
+                skip_condition = f"(( !({ext_var} && {bun_var}) )) && {{ {skip_clauses}; }}"
+            else:
+                skip_condition = skip_clauses
             quoted_id = _quote(operation.id, "operation id")
             lines.append(f"if {skip_condition}; then")
             lines.append(f"  printf 'Driver already ready for %s; skipping install.\\n' {quoted_id} >&2")

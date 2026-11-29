@@ -12,7 +12,7 @@ from llm_d_lens.hardware.errors import (
     HardwareProfileNotFoundError,
     HardwareRegistrationError,
 )
-from llm_d_lens.hardware.models import HardwareProfile
+from llm_d_lens.hardware.models import HardwareProfile, NfdFeatureRule, NfdMatchExpression, NfdMatchFeature
 from llm_d_lens.hardware.providers.intel_xpu import IntelXpuProvider
 from llm_d_lens.hardware.registry import (
     all_profiles,
@@ -127,6 +127,58 @@ def test_bundled_nvidia_profile_declares_escalation_rbac():
     assert HardwareProfile.from_dict(profile.to_dict()).driver.rbac == ("escalation",)
 
 
+def test_nfd_feature_rules_round_trip_manifest_and_intel_compatibility():
+    nvidia = get_profile("nvidia")
+    assert nvidia.driver is not None
+    assert len(nvidia.driver.nfd_feature_rules) == 1
+    rule = nvidia.driver.nfd_feature_rules[0]
+    assert rule.to_manifest() == {
+        "apiVersion": "nfd.k8s-sigs.io/v1alpha1",
+        "kind": "NodeFeatureRule",
+        "metadata": {
+            "name": "lens-nvidia-pci-present",
+            "labels": {"app.kubernetes.io/managed-by": "lens"},
+        },
+        "spec": {
+            "rules": [
+                {
+                    "name": "nvidia-pci-device-present",
+                    "labels": {"feature.node.kubernetes.io/pci-10de.present": "true"},
+                    "matchFeatures": [
+                        {
+                            "feature": "pci.device",
+                            "matchExpressions": {
+                                "vendor": {"op": "In", "value": ["10de"]},
+                                "class": {"op": "In", "value": ["0300", "0302", "0380"]},
+                            },
+                        }
+                    ],
+                }
+            ]
+        },
+    }
+    round_tripped = HardwareProfile.from_dict(nvidia.to_dict())
+    assert round_tripped.driver is not None
+    assert round_tripped.driver.nfd_feature_rules == nvidia.driver.nfd_feature_rules
+
+    unary = NfdFeatureRule(
+        name="unary-rule",
+        rule_name="check-exists",
+        labels={"example.io/present": "true"},
+        match_features=(
+            NfdMatchFeature(
+                feature="cpu.cpuid",
+                match_expressions={"AVX2": NfdMatchExpression(op="Exists")},
+            ),
+        ),
+    )
+    assert unary.to_manifest()["spec"]["rules"][0]["matchFeatures"][0]["matchExpressions"]["AVX2"] == {"op": "Exists"}
+
+    intel = get_profile("intel-xpu")
+    assert intel.driver is not None
+    assert intel.driver.nfd_feature_rules == ()
+
+
 def test_node_memory_label_contract_round_trips():
     profile = get_profile("nvidia")
     expected = {
@@ -168,6 +220,49 @@ def test_placement_contribution_round_trips_and_is_optional():
             }
         ),
         _payload(planning={"model_label_patterns": [{"label_pattern": "^gpu\\.example/id$"}]}),
+        _payload(
+            driver={
+                "installer": "helm",
+                "nfd_feature_rules": [
+                    {
+                        "name": "INVALID_UPPERCASE",
+                        "rule_name": "r",
+                        "labels": {"a": "b"},
+                        "match_features": [
+                            {"feature": "pci.device", "match_expressions": {"vendor": {"op": "Exists"}}}
+                        ],
+                    }
+                ],
+            }
+        ),
+        _payload(
+            driver={
+                "installer": "helm",
+                "nfd_feature_rules": [
+                    {
+                        "name": "valid-name",
+                        "rule_name": "r",
+                        "labels": {"a": "b"},
+                        "match_features": [{"feature": "pci.device", "match_expressions": {"vendor": {"op": "Bogus"}}}],
+                    }
+                ],
+            }
+        ),
+        _payload(
+            driver={
+                "installer": "helm",
+                "nfd_feature_rules": [
+                    {
+                        "name": "valid-name",
+                        "rule_name": "r",
+                        "labels": {},
+                        "match_features": [
+                            {"feature": "pci.device", "match_expressions": {"vendor": {"op": "Exists"}}}
+                        ],
+                    }
+                ],
+            }
+        ),
     ],
 )
 def test_invalid_profile_payloads_are_rejected(payload):

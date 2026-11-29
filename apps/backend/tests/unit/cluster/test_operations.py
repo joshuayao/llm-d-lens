@@ -1028,6 +1028,15 @@ _NVIDIA_EXPECTED_CHECKS = {
     ("update", "resource.k8s.io", "resourceslices", None, "cluster"),
     ("patch", "resource.k8s.io", "resourceslices", None, "cluster"),
     ("get", "nvidia.com", "clusterpolicies", None, "cluster"),
+    ("get", "apps", "deployments", None, "cluster"),
+    ("list", "apps", "deployments", None, "cluster"),
+    ("get", "apps", "daemonsets", None, "cluster"),
+    ("list", "apps", "daemonsets", None, "cluster"),
+    ("get", "apiextensions.k8s.io", "customresourcedefinitions", None, "cluster"),
+    ("get", "nfd.k8s-sigs.io", "nodefeaturerules", None, "cluster"),
+    ("create", "nfd.k8s-sigs.io", "nodefeaturerules", None, "cluster"),
+    ("update", "nfd.k8s-sigs.io", "nodefeaturerules", None, "cluster"),
+    ("patch", "nfd.k8s-sigs.io", "nodefeaturerules", None, "cluster"),
 }
 _NVIDIA_DRA_ADMISSION_CHECKS = (
     {
@@ -1087,6 +1096,13 @@ def test_nvidia_plugin_uses_helm_values_and_a_daemonset_rollout():
         operation.apply.skip_if_driver_ready
         == "name_contains=nvidia-device-plugin;label=app.kubernetes.io/name=nvidia-device-plugin"
     )
+    assert operation.depends_on == ()
+    assert operation.apply.nfd_coexistence is not None
+    assert operation.apply.nfd_coexistence.release_name == "nvidia-device-plugin"
+    assert operation.apply.nfd_coexistence.release_namespace == "kube-system"
+    assert operation.apply.nfd_coexistence.disable_values == {"nfd": {"enabled": False}}
+    assert len(operation.apply.nfd_coexistence.feature_rules) == 1
+    assert operation.apply.nfd_coexistence.feature_rules[0]["metadata"]["name"] == "lens-nvidia-pci-present"
     assert _check_tuples(operation) == _NVIDIA_EXPECTED_CHECKS
     assert not any(check.verb == "delete" for check in operation.requirement.checks)
 
@@ -1100,6 +1116,12 @@ def test_nvidia_dra_uses_helm_values_and_the_dra_daemonset_rollout():
     assert "--set" not in operation.apply.argv
     assert operation.apply.argv[3:5] == ("nvidia-dra-driver-gpu", "nvidia-dra-driver-gpu")
     assert yaml.safe_load(operation.apply.stdin) == {"gpuResourcesEnabledOverride": True}
+    assert operation.depends_on == ()
+    assert operation.apply.nfd_coexistence is not None
+    assert operation.apply.nfd_coexistence.release_name == "nvidia-dra-driver-gpu"
+    assert operation.apply.nfd_coexistence.release_namespace == "nvidia-dra-driver-gpu"
+    assert operation.apply.nfd_coexistence.disable_values == {}
+    assert len(operation.apply.nfd_coexistence.feature_rules) == 1
     assert operation.apply.wait == (
         OperationWait(
             kind="rollout",
@@ -1279,6 +1301,8 @@ def test_mixed_accelerators_install_nfd_once_and_keep_dependency_order():
     assert ids.count("accelerator.nfd.rules") == 1
     assert "accelerator.nvidia.plugin.0" in ids
     assert "accelerator.intel.plugin.0" in ids
+    by_id = _by_id(operations)
+    assert by_id["accelerator.nvidia.plugin.0"].depends_on == ("accelerator.nfd",)
     _assert_dependency_order(operations)
 
 
