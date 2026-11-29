@@ -106,9 +106,7 @@ class ModelTokenService:
             self.touch_if_stale(token, now=now, ip=ip)
         return token
 
-    def touch_if_stale(
-        self, token: ModelAccessToken, *, now: datetime | None = None, ip: str | None = None
-    ) -> None:
+    def touch_if_stale(self, token: ModelAccessToken, *, now: datetime | None = None, ip: str | None = None) -> None:
         current = now or utcnow()
         stale = token.last_used_at is None or (current - token.last_used_at) > timedelta(
             seconds=LAST_USED_TOUCH_SECONDS

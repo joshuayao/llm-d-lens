@@ -22,9 +22,7 @@ from sqlalchemy.orm.exc import StaleDataError
 
 from llm_d_lens.db.engine import get_session_factory
 
-_active_read_session: ContextVar[tuple[Any, int, Session] | None] = ContextVar(
-    "lens_active_read_session", default=None
-)
+_active_read_session: ContextVar[tuple[Any, int, Session] | None] = ContextVar("lens_active_read_session", default=None)
 
 
 @contextmanager

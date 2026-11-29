@@ -1723,7 +1723,9 @@ def test_ext_authz_concurrent_touch_boundary_race_free(monkeypatch, tmp_path):
         assert updated is not None and updated.last_used_at is not None and updated.last_used_at > stale_time
         # Atomic touch skips bulk-DML audit rows on model_access_tokens.
         token_audits = [
-            row for row in AuditLogDao().list(limit=50) if row.target_type == "model_access_tokens" and row.action == "update"
+            row
+            for row in AuditLogDao().list(limit=50)
+            if row.target_type == "model_access_tokens" and row.action == "update"
         ]
         assert token_audits == []
     finally:
@@ -1761,6 +1763,7 @@ def test_ext_authz_does_not_block_event_loop(monkeypatch):
     async def run_concurrent():
         transport = httpx.ASGITransport(app=app)
         async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
+
             async def timed_get(path: str, headers: dict[str, str] | None = None):
                 resp = await client.post(path, headers=headers) if headers else await client.get(path)
                 return resp, time.monotonic()
