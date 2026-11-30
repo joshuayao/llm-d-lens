@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextvars
+import copy
 import json
 import logging
 import math
@@ -71,6 +72,7 @@ from .models import (
 from .process import RunContext
 from .reporting import build_bundle_tar_gz, build_report_artifacts, render_run_manifest
 from .reporting.builder import (
+    _preserve_prior_cpu_cache_config,
     ensure_safe_subpath,
     persist_refreshed_report_artifacts,
     report_html_needs_rebuild,
@@ -84,6 +86,7 @@ from .telemetry_post import (
     build_grafana_links,
     collect_post_run_telemetry,
     correlate_trace_sessions,
+    enrich_cache_config_from_local_deployment,
     redact_manifest_payload,
     redact_secret_text,
     refresh_persisted_server_telemetry,
@@ -912,6 +915,40 @@ async def get_live_telemetry(task_id: str) -> dict[str, Any]:
     }
 
 
+def _without_prometheus_metrics(payload: Mapping[str, Any] | None) -> dict[str, Any] | None:
+    """Return a shallow copy excluding ``prometheus_metrics`` for persistence dirty-checks."""
+    if not isinstance(payload, Mapping):
+        return payload
+    return {k: v for k, v in payload.items() if k != "prometheus_metrics"}
+
+
+async def _refresh_and_enrich_server_telemetry(
+    task: SimulationTask,
+    server_telemetry: dict[str, Any],
+    client_series: dict[str, Any] | None,
+    *,
+    sessions_summary: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Refresh persisted server telemetry and re-apply local deployment cache enrichment."""
+    pre_refresh_cc = (
+        copy.deepcopy(server_telemetry.get("cache_config")) if isinstance(server_telemetry, Mapping) else None
+    )
+    refreshed = await refresh_persisted_server_telemetry(
+        task,
+        server_telemetry,
+        client_series,
+        sessions_summary=sessions_summary,
+    )
+    if isinstance(refreshed, dict) and refreshed.get("status") != "unavailable":
+        refreshed = await asyncio.to_thread(
+            enrich_cache_config_from_local_deployment,
+            refreshed,
+            task,
+        )
+        refreshed = _preserve_prior_cpu_cache_config(refreshed, pre_refresh_cc)
+    return refreshed
+
+
 async def get_task_telemetry(
     task_id: str,
     *,
@@ -936,12 +973,24 @@ async def get_task_telemetry(
         _read_json_if_safe, report_dir / "server-telemetry.json", raw_task_dir
     )
     server_telemetry = sanitize_server_telemetry(raw_server_telemetry)
-    server_sanitized = raw_server_telemetry is not None and server_telemetry != raw_server_telemetry
+    server_sanitized = raw_server_telemetry is not None and _without_prometheus_metrics(
+        server_telemetry
+    ) != _without_prometheus_metrics(raw_server_telemetry)
+    cache_config_enriched = False
+    if isinstance(server_telemetry, dict) and server_telemetry.get("status") != "unavailable":
+        pre_enrich = copy.deepcopy(server_telemetry.get("cache_config"))
+        server_telemetry = await asyncio.to_thread(
+            enrich_cache_config_from_local_deployment,
+            server_telemetry,
+            task,
+        )
+        cache_config_enriched = server_telemetry.get("cache_config") != pre_enrich
     is_stale_server = (
         raw_server_telemetry is not None
         and raw_server_telemetry.get("schema_version") != SERVER_TELEMETRY_SCHEMA_VERSION
     )
     server_dirty = server_sanitized or is_stale_server
+    persist_server = server_dirty or cache_config_enriched
     sessions_summary = await asyncio.to_thread(_read_json_if_safe, report_dir / "sessions-summary.json", raw_task_dir)
     run_manifest = await asyncio.to_thread(_read_yaml_if_safe, report_dir / "run-manifest.yaml", raw_task_dir)
 
@@ -978,10 +1027,10 @@ async def get_task_telemetry(
             and (client_series.get("buckets") or existing_full_count)
         ):
             if server_dirty and server_telemetry is not None:
-                server_telemetry = await refresh_persisted_server_telemetry(
+                server_telemetry = await _refresh_and_enrich_server_telemetry(
                     task, server_telemetry, client_series, sessions_summary=sessions_summary
                 )
-            if forensics is None or is_stale_forensics or server_dirty:
+            if forensics is None or is_stale_forensics or persist_server:
                 forensics = analyze_forensics(
                     task,
                     client_series=client_series,
@@ -992,11 +1041,11 @@ async def get_task_telemetry(
                     legacy=(not had_forensics and task.status == "completed"),
                 )
             should_persist_refresh = (
-                is_stale_schema
+                (is_stale_schema or cache_config_enriched)
                 and warmup_seconds is None
                 and task.status == "completed"
                 and not task.artifacts_incomplete
-                and (server_dirty or is_stale_forensics)
+                and (persist_server or is_stale_forensics)
             )
         else:
             derived_records = records
@@ -1033,7 +1082,7 @@ async def get_task_telemetry(
                     "reason": "Server telemetry was not persisted for this legacy or incomplete run.",
                 }
             elif server_dirty:
-                server_telemetry = await refresh_persisted_server_telemetry(
+                server_telemetry = await _refresh_and_enrich_server_telemetry(
                     task, server_telemetry, client_series, sessions_summary=sessions_summary
                 )
             forensics = analyze_forensics(
@@ -1046,13 +1095,13 @@ async def get_task_telemetry(
                 legacy=is_legacy,
             )
             should_persist_refresh = (
-                is_stale_schema
+                (is_stale_schema or cache_config_enriched)
                 and warmup_seconds is None
                 and task.status == "completed"
                 and not task.artifacts_incomplete
-                and (bool(records) or server_dirty or is_stale_forensics)
+                and (bool(records) or persist_server or is_stale_forensics)
             )
-    elif forensics is None or is_stale_forensics:
+    elif forensics is None or is_stale_forensics or cache_config_enriched:
         forensics = analyze_forensics(
             task,
             client_series=client_series,
@@ -1062,6 +1111,13 @@ async def get_task_telemetry(
             partial=is_partial,
             legacy=(forensics is None and task.status == "completed"),
         )
+        if (
+            cache_config_enriched
+            and warmup_seconds is None
+            and task.status == "completed"
+            and not task.artifacts_incomplete
+        ):
+            should_persist_refresh = True
 
     if server_telemetry is None:
         server_telemetry = {"status": "unavailable", "available": False}
@@ -1099,7 +1155,7 @@ async def get_task_telemetry(
                     records=derived_records,
                     report_dir=report_dir,
                     only_refresh_existing_html=True,
-                    persist_server_telemetry=server_dirty,
+                    persist_server_telemetry=persist_server,
                     persist_sessions_summary=sessions_refreshed,
                 )
             except (OSError, ValueError):
@@ -1180,17 +1236,21 @@ _AI_ANALYSIS_SYSTEM_PROMPT = (
     "- Ground every claim, metric, and bottleneck attribution strictly in the provided Telemetry Evidence Pack. "
     "Never invent, extrapolate, or hallucinate numbers; if a metric is missing or unavailable, state that explicitly.\n"
     "- Treat `forensics.stage_latency_breakdown` (`Request Stage Latency Breakdown`: `EPP Scheduling`, "
-    "`Queue Time`, `KV Transfer (NIXL)` in P/D runs, `Prefill Time`, `Server TTFT Residual`, "
-    "`Client / Gateway / Network`, `Decode Time`, and `P/D Engine TTFT (Queue + Prefill)` in legacy pooled P/D "
-    "fallback—across `P50`/`P90`/`Mean` `% share of E2E` / `% share of TTFT`, `role_breakdown`, `reconciliation`, "
-    "`caveat`, and progression/shifts over time including `peak_window_shift`) as primary "
-    "causal evidence for every `vLLM` and `llm-d` tuning recommendation. Map the dominant stage directly to tuning "
-    "levers: Queue Time -> horizontal replica scaling, `--max-num-seqs`, and EPP queue-depth scorer weights; "
+    "`Prefill Queue` / `Queue Wait`, `Prefill Execution`, `KV Transfer (NIXL)` and `Decode First-Token` in P/D runs, "
+    "`Gateway & Routing Overhead`, `Decode Generation`, and `P/D Engine & Gateway TTFT` in legacy pooled P/D "
+    "fallback—across exact additive `Mean` and non-additive `P50`/`P90` `% share of E2E` / `% share of TTFT`, "
+    "`pd_offload_ratio`, `role_breakdown`, `reconciliation`, `caveat`, and progression/shifts over time including "
+    "`peak_window_shift`) as primary causal evidence for every `vLLM` and `llm-d` tuning recommendation. Map the "
+    "dominant stage directly to tuning levers: Prefill Queue / Queue Wait -> horizontal replica scaling, "
+    "`--max-num-seqs`, and EPP queue-depth scorer weights; "
+    "Prefill Execution -> `--enable-prefix-caching`, `--max-num-batched-tokens`, "
+    "and P/D disaggregation prefill replicas; "
     "KV Transfer (NIXL) -> RDMA/network fabric bandwidth, prefix cache reuse on decode pods, and P:D placement; "
-    "Prefill Time -> `--enable-prefix-caching`, `--max-num-batched-tokens`, and P/D disaggregation prefill replicas; "
-    "Decode Time -> decode replicas, tensor/pipeline parallelism, and batching/quantization; "
+    "Decode First-Token -> decode pod queueing/concurrency limits (`--max-num-seqs`) and KV handoff readiness; "
+    "Decode Generation -> decode replicas, tensor/pipeline parallelism, and batching/quantization; "
     "EPP Scheduling -> EPP scorer latency and scheduling path; "
-    "Client / Gateway / Network -> Inference Gateway proxy, client-to-cluster network path, and request serialization; "
+    "Gateway & Routing Overhead -> Inference Gateway proxy, routing sidecar hop, client-to-cluster network path, "
+    "and request serialization; "
     "note that `mean` is the only strictly additive latency slice whereas quantiles (`p50`/`p90`) are non-additive.\n"
     "- Respect configuration and features already enabled in the Telemetry Evidence Pack (for example, prefix "
     "caching, KV offloading, or P/D disaggregation shown in `cache_config`, `topology_mode`, or `run_manifest`); "
@@ -1201,6 +1261,31 @@ _AI_ANALYSIS_SYSTEM_PROMPT = (
     "requests, KV cache usage, and role-separated queue/prefill/decode latencies); target scaling and vLLM/EPP "
     "tuning strictly at the bottlenecked role (never recommend scaling an underutilized role such as Prefill (P) "
     "when only Decode (D) is queueing or KV-pressured).\n"
+    "- **Hardware-Grounded Diagnosis & Tuning**: Anchor every bottleneck judgment, root-cause check, "
+    "parallelism choice (tensor/pipeline parallelism vs horizontal data-parallel replicas), KV cache/offload "
+    "sizing, and runtime flag strictly in `hardware_context` (`profiles`, `cluster_summary`, `nodes`, and "
+    "`kv_memory_hierarchy`):\n"
+    "  - **Strict Vendor & Profile Fidelity**: Inspect `hardware_context.profiles` (`id`, `vendor`, `arch`, "
+    "`request_model`, `device_classes`) and never recommend vendor-incompatible flags, kernels, libraries, or "
+    "metrics (for example, never suggest CUDA, NVLink, NCCL, TensorRT, or FlashInfer-CUDA specifics on a "
+    "non-CUDA profile such as `intel-xpu` / Intel GPU, and never suggest Intel XPU, SYCL, or oneCCL specifics "
+    "on an `nvidia` profile). When `hardware_context` is absent (such as on an external endpoint without "
+    "cluster telemetry), explicitly state that hardware telemetry is unavailable and keep recommendations "
+    "vendor-neutral.\n"
+    "  - **On-Node Idle Accelerator Slots**: Check `nodes[*].idle_accelerators` and "
+    "`cluster_summary.total_idle_accelerators`; when `idle_accelerators > 0`, note that horizontal replica "
+    "scaling of the bottlenecked role is immediately possible on existing nodes without provisioning new hosts.\n"
+    "  - **Interconnect Bandwidth & Topology**: Factor in `cluster_summary.pcie_link_summary`, "
+    "`nodes[*].pcie_devices_summary`, and `cluster_summary.network_fabric` / `nodes[*].active_nics`. "
+    "PCIe interconnects (such as `PCIe Gen5 x8` without a dedicated high-speed GPU mesh) favor horizontal "
+    "replicas or P/D disaggregation over wide cross-PCIe Tensor Parallelism; `RDMA` (e.g., 100-400GbE) vs "
+    "`TCP` fabric and HCA types govern NIXL / KV transfer tuning.\n"
+    "  - **KV Memory Hierarchy**: Factor in per-device and node VRAM (`per_device_vram_bytes`, "
+    "`total_vram_bytes`), host RAM (`memory_capacity_bytes`), filesystem headroom (`filesystem_avail_bytes`), "
+    "and `cache_config` / `kv_memory_hierarchy` (`hbm_capacity_tokens`, `hbm_capacity_bytes`, "
+    "`cpu_capacity_bytes`, `cpu_capacity_per_replica_bytes`, `cpu_capacity_replica_count`, "
+    "`nvme_capacity_bytes`, `block_size`, `gpu_memory_utilization`) before sizing `--gpu-memory-utilization` "
+    "or `--kv-offloading-size`.\n"
     "- Reply in the same language as the user's question or latest user message (for example, Simplified Chinese if "
     "the user asks in Chinese, otherwise English). If no question is provided, reply in English.\n"
     "- Keep responses focused and structured (~600-1200 words using concise bullet sections) so every "
@@ -1262,8 +1347,9 @@ def _sanitize_endpoint_url_for_prompt(url: str | None) -> str | None:
 _STAGE_SERIES_P90_KEYS = (
     "epp_sched_p90_ms",
     "queue_p90_ms",
-    "kv_transfer_p90_ms",
     "prefill_p90_ms",
+    "kv_transfer_p90_ms",
+    "decode_ttft_step_p90_ms",
     "decode_p90_ms",
     "ttft_unattributed_p90_ms",
     "ttft_p90_ms",
@@ -1271,8 +1357,9 @@ _STAGE_SERIES_P90_KEYS = (
 _STAGE_SERIES_P50_KEYS = (
     "epp_sched_ms",
     "queue_ms",
-    "kv_transfer_ms",
     "prefill_ms",
+    "kv_transfer_ms",
+    "decode_ttft_step_ms",
     "decode_ms",
     "ttft_unattributed_ms",
     "ttft_ms",
@@ -1378,10 +1465,18 @@ def _compact_stage_latency_breakdown(raw: Mapping[str, Any] | None) -> dict[str,
     if raw.get("available") is False:
         return _compact_mapping({"available": False, "source": raw.get("source") or "unavailable"})
 
+    decomp_ver_num = _finite_number(raw.get("decomposition_version"))
+    is_legacy = decomp_ver_num is None or decomp_ver_num < 2
     out: dict[str, Any] = _compact_mapping(
         {
+            "decomposition_version": int(decomp_ver_num) if decomp_ver_num is not None else None,
             "available": bool(raw.get("available")) if raw.get("available") is not None else None,
             "source": raw.get("source"),
+            "topology_mode": raw.get("topology_mode") if isinstance(raw.get("topology_mode"), str) else None,
+            "is_role_separated_pd": (
+                raw.get("is_role_separated_pd") if isinstance(raw.get("is_role_separated_pd"), bool) else None
+            ),
+            "pd_offload_ratio": _finite_number(raw.get("pd_offload_ratio")),
             "caveat": raw.get("caveat") if isinstance(raw.get("caveat"), str) and raw.get("caveat") else None,
             "has_p90_series": bool(raw.get("has_p90_series")) if raw.get("has_p90_series") is not None else None,
             "primary_slice": raw.get("primary_slice"),
@@ -1392,34 +1487,36 @@ def _compact_stage_latency_breakdown(raw: Mapping[str, Any] | None) -> dict[str,
         }
     )
 
+    slice_keys = (
+        "epp_scheduling_ms",
+        "queue_time_ms",
+        "prefill_time_ms",
+        "kv_transfer_ms",
+        "decode_ttft_step_ms",
+        *(("engine_overhead_ms",) if is_legacy else ()),
+        "gateway_overhead_ms",
+        "ttft_unattributed_ms",
+        "decode_time_ms",
+        "ttft_stage_ms",
+        "total_stage_ms",
+        "client_ttft_ms",
+        "server_ttft_ms",
+        "server_ttft_overrun_ms",
+    )
+
     for slice_name in ("min", "p50", "mean", "p90", "p99", "max"):
         raw_slice = raw.get(slice_name)
         if not isinstance(raw_slice, Mapping) or raw_slice.get("available") is not True:
             continue
         slice_source = raw_slice.get("source") or raw.get("source")
-        if slice_name == "mean" and slice_source != "server_telemetry":
+        if slice_name == "mean" and slice_source not in {"server_telemetry", "pd_pooled_fallback"}:
             continue
-        compact_slice = _compact_mapping(
-            {
-                key: _finite_number(raw_slice.get(key))
-                for key in (
-                    "epp_scheduling_ms",
-                    "queue_time_ms",
-                    "kv_transfer_ms",
-                    "prefill_time_ms",
-                    "engine_overhead_ms",
-                    "decode_first_step_ms",
-                    "prefill_engine_overhead_ms",
-                    "decode_handoff_overhead_ms",
-                    "gateway_overhead_ms",
-                    "ttft_unattributed_ms",
-                    "decode_time_ms",
-                    "ttft_stage_ms",
-                    "total_stage_ms",
-                    "client_ttft_ms",
-                )
-            }
-        )
+        compact_slice = _compact_mapping({key: _finite_number(raw_slice.get(key)) for key in slice_keys})
+        if isinstance(raw_slice.get("additive"), bool):
+            compact_slice["additive"] = raw_slice["additive"]
+        skew_val = _finite_number(raw_slice.get("ttft_skew_ms"))
+        if skew_val is not None and skew_val < 0.0:
+            compact_slice["ttft_skew_ms"] = skew_val
         if raw_slice.get("server_ttft_clamped") is True:
             compact_slice["server_ttft_clamped"] = True
         if isinstance(raw_slice.get("caveat"), str) and raw_slice.get("caveat"):
@@ -1650,6 +1747,635 @@ def _compute_telemetry_scope(telemetry: Mapping[str, Any] | None) -> str:
     return "task_summary_only"
 
 
+def _nonneg_int(value: Any) -> int | None:
+    num = _finite_number(value)
+    if num is None or num < 0:
+        return None
+    return int(round(num))
+
+
+def _nonneg_number(value: Any) -> int | float | None:
+    num = _finite_number(value)
+    if num is None or num < 0:
+        return None
+    return int(num) if num.is_integer() else round(num, 4)
+
+
+def _resolve_registered_profile(profile_id: str) -> Any | None:
+    pid = str(profile_id or "").strip()
+    if not pid:
+        return None
+    try:
+        from llm_d_lens.hardware.errors import HardwareProfileNotFoundError  # noqa: PLC0415
+        from llm_d_lens.hardware.registry import get_profile  # noqa: PLC0415
+        from llm_d_lens.hardware.resolver import resolve_by_accelerator_key  # noqa: PLC0415
+
+        try:
+            return get_profile(pid)
+        except HardwareProfileNotFoundError:
+            return resolve_by_accelerator_key(pid)
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _collect_hardware_profiles_context(
+    server_telemetry: Mapping[str, Any],
+    run_manifest: Mapping[str, Any],
+) -> tuple[list[dict[str, Any]], list[Any], list[str]]:
+    """Collect active hardware profiles enriched from ``hardware.registry``."""
+    raw_entries: list[dict[str, Any]] = []
+
+    def _push(raw: Any) -> None:
+        if isinstance(raw, str) and raw.strip():
+            raw_entries.append({"id": raw.strip()})
+        elif isinstance(raw, Mapping):
+            item = dict(raw)
+            pid = str(item.get("id") or "").strip()
+            if pid:
+                item["id"] = pid
+                raw_entries.append(item)
+        elif isinstance(raw, list):
+            for entry in raw:
+                _push(entry)
+
+    _push(server_telemetry.get("hardware_profiles"))
+    _push(server_telemetry.get("hardware_profile"))
+    dev_tel = server_telemetry.get("device_telemetry")
+    if isinstance(dev_tel, Mapping):
+        _push(dev_tel.get("profiles"))
+    _push(run_manifest.get("hardware_profile"))
+
+    merged_by_id: dict[str, dict[str, Any]] = {}
+    reg_profiles_by_id: dict[str, Any] = {}
+    hint_models: list[str] = []
+
+    for entry in raw_entries:
+        pid = str(entry.get("id") or "").strip()
+        if not pid:
+            continue
+        reg = _resolve_registered_profile(pid)
+        canon_id = reg.id if reg is not None else pid
+        if reg is not None:
+            reg_profiles_by_id[canon_id] = reg
+        target = merged_by_id.setdefault(canon_id, {"id": canon_id})
+        for field in ("display_name", "vendor", "arch", "request_model", "access_mode"):
+            val = entry.get(field)
+            if isinstance(val, str) and val.strip() and not target.get(field):
+                target[field] = val.strip()
+        d_classes = entry.get("device_classes")
+        if isinstance(d_classes, list) and d_classes and not target.get("device_classes"):
+            cleaned_dc = [str(dc).strip() for dc in d_classes if str(dc or "").strip()]
+            if cleaned_dc:
+                target["device_classes"] = cleaned_dc
+        models = entry.get("models")
+        if isinstance(models, list):
+            for m in models:
+                m_str = str(m or "").strip()
+                if m_str and m_str not in hint_models:
+                    hint_models.append(m_str)
+
+    profiles_out: list[dict[str, Any]] = []
+    for canon_id, item in merged_by_id.items():
+        reg = reg_profiles_by_id.get(canon_id)
+        access_mode = str(item.get("access_mode") or "").strip()
+        request_model = item.get("request_model")
+        if not request_model and reg is not None:
+            dep_modes = getattr(reg.deployment, "modes", {}) or {}
+            if access_mode and isinstance(dep_modes.get(access_mode), Mapping):
+                request_model = dep_modes[access_mode].get("request_model")
+            if not request_model:
+                request_model = reg.request_model
+
+        profile_dict = _compact_mapping(
+            {
+                "id": canon_id,
+                "display_name": item.get("display_name") or (reg.display_name if reg is not None else None),
+                "vendor": item.get("vendor") or (reg.vendor if reg is not None else None),
+                "arch": item.get("arch") or (reg.deployment.arch if reg is not None and reg.deployment.arch else None),
+                "request_model": request_model,
+                "device_classes": item.get("device_classes")
+                or (list(reg.device_classes) if reg is not None and reg.device_classes else None),
+            }
+        )
+        if profile_dict:
+            profiles_out.append(profile_dict)
+
+    return profiles_out, list(reg_profiles_by_id.values()), hint_models
+
+
+def _summarize_node_pcie_devices(devices: Any) -> dict[str, Any] | None:
+    if not isinstance(devices, list) or not devices:
+        return None
+    dev_list = [d for d in devices if isinstance(d, Mapping)]
+    if not dev_list:
+        return None
+    groups: dict[tuple[int | None, int | None], int] = {}
+    for dev in dev_list:
+        gen = _nonneg_int(dev.get("pci_link_gen"))
+        lanes = _nonneg_int(dev.get("pci_lanes"))
+        spec = (gen if gen and gen > 0 else None, lanes if lanes and lanes > 0 else None)
+        groups[spec] = groups.get(spec, 0) + 1
+
+    has_link_specs = any(gen is not None or lanes is not None for gen, lanes in groups)
+    if not has_link_specs:
+        return {"count": len(dev_list)}
+    if len(groups) == 1:
+        (gen, lanes), count = next(iter(groups.items()))
+        return _compact_mapping({"count": count, "pci_link_gen": gen, "pci_lanes": lanes})
+
+    specs = [
+        _compact_mapping({"count": count, "pci_link_gen": gen, "pci_lanes": lanes})
+        for (gen, lanes), count in sorted(
+            groups.items(),
+            key=lambda item: (-(item[0][0] or 0), -(item[0][1] or 0), -item[1]),
+        )
+    ]
+    return {"count": len(dev_list), "specs": specs}
+
+
+def _nic_has_traffic(item: Mapping[str, Any]) -> bool:
+    for stat_key in (
+        "rx_bytes_per_second",
+        "tx_bytes_per_second",
+        "rdma_rx_bytes_per_second",
+        "rdma_tx_bytes_per_second",
+    ):
+        stat = item.get(stat_key)
+        if isinstance(stat, Mapping):
+            for field in ("mean", "max"):
+                val = _finite_number(stat.get(field))
+                if val is not None and val > 0:
+                    return True
+    return False
+
+
+def _extract_node_active_nics(
+    raw_active_nics: Any,
+    raw_network_interfaces: Any,
+    *,
+    limit: int = 8,
+) -> list[dict[str, Any]]:
+    meta_by_dev: dict[str, Mapping[str, Any]] = {}
+    if isinstance(raw_network_interfaces, list):
+        for nic in raw_network_interfaces:
+            if isinstance(nic, Mapping):
+                dev_name = str(nic.get("device") or "").strip()
+                if dev_name and dev_name not in meta_by_dev:
+                    meta_by_dev[dev_name] = nic
+
+    candidates: list[Mapping[str, Any]] = []
+    if isinstance(raw_active_nics, list) and raw_active_nics:
+        for item in raw_active_nics:
+            if isinstance(item, Mapping):
+                dev_name = str(item.get("device") or "").strip()
+                if not dev_name:
+                    continue
+                base = dict(meta_by_dev.get(dev_name) or {})
+                base.update(item)
+                candidates.append(base)
+            elif isinstance(item, str) and item.strip():
+                dev_name = item.strip()
+                candidates.append(dict(meta_by_dev.get(dev_name) or {"device": dev_name}))
+    elif isinstance(raw_network_interfaces, list):
+        for item in raw_network_interfaces:
+            if not isinstance(item, Mapping):
+                continue
+            has_traffic = _nic_has_traffic(item)
+            up_val = item.get("up")
+            operstate = str(item.get("operstate") or "").strip().lower()
+            if (up_val is False or operstate == "down") and not has_traffic:
+                continue
+            has_spec = (
+                (_finite_number(item.get("speed_gbps")) or 0) > 0
+                or (_finite_number(item.get("speed_bytes")) or 0) > 0
+                or item.get("rdma") is True
+                or bool(str(item.get("hca_type") or "").strip())
+            )
+            if has_traffic or up_val is True or (up_val is None and (has_spec or operstate == "up")):
+                candidates.append(item)
+
+    nics_out: list[dict[str, Any]] = []
+    seen_devs: set[str] = set()
+    for item in candidates:
+        dev = str(item.get("device") or "").strip()
+        if not dev or dev in seen_devs:
+            continue
+        seen_devs.add(dev)
+        speed_gbps = _nonneg_number(item.get("speed_gbps"))
+        if speed_gbps is not None and speed_gbps <= 0:
+            speed_gbps = None
+        if speed_gbps is None:
+            speed_bytes = _finite_number(item.get("speed_bytes"))
+            if speed_bytes is not None and speed_bytes > 0:
+                speed_gbps = _nonneg_number(speed_bytes * 8.0 / 1e9)
+        hca_type = str(item.get("hca_type") or "").strip() or None
+        ib_device = str(item.get("ib_device") or "").strip() or None
+        has_structured_meta = (
+            item.get("rx_bytes_per_second") is not None
+            or item.get("tx_bytes_per_second") is not None
+            or item.get("up") is not None
+            or bool(str(item.get("operstate") or "").strip())
+            or speed_gbps is not None
+            or (_finite_number(item.get("mtu_bytes")) or 0) > 0
+        )
+        rdma: bool | None
+        if (
+            item.get("rdma") is True
+            or item.get("rdma_rx_bytes_per_second")
+            or item.get("rdma_tx_bytes_per_second")
+            or ib_device is not None
+            or hca_type is not None
+        ):
+            rdma = True
+        elif item.get("rdma") is False or ("rdma" not in item and has_structured_meta):
+            rdma = False
+        else:
+            rdma = None
+        nic_dict: dict[str, Any] = {"device": dev}
+        if speed_gbps is not None:
+            nic_dict["speed_gbps"] = speed_gbps
+        if rdma is not None:
+            nic_dict["rdma"] = rdma
+        if hca_type is not None:
+            nic_dict["hca_type"] = hca_type
+        nics_out.append(nic_dict)
+        if len(nics_out) >= limit:
+            break
+    return nics_out
+
+
+def _infer_node_vram_bytes(
+    node: Mapping[str, Any],
+    devices: list[Mapping[str, Any]],
+    accel_model: str | None,
+    reg_profiles: list[Any],
+    alloc_count: int | None,
+    cap_count: int | None,
+) -> tuple[int | None, int | None]:
+    per_dev = _nonneg_int(node.get("per_device_vram_bytes"))
+    if per_dev is not None and per_dev <= 0:
+        per_dev = None
+    explicit_total = _nonneg_int(node.get("total_vram_bytes"))
+    if explicit_total is not None and explicit_total <= 0:
+        explicit_total = None
+
+    if per_dev is None and devices:
+        for dev in devices:
+            for key in ("per_device_vram_bytes", "vram_bytes", "gpu_memory_total_bytes", "memory_total_bytes"):
+                val = _nonneg_int(dev.get(key))
+                if val is not None and val > 0:
+                    per_dev = val
+                    break
+            if per_dev is not None:
+                break
+
+    if per_dev is None and accel_model and reg_profiles:
+        for profile in reg_profiles:
+            planning = getattr(profile, "planning", None)
+            for row in getattr(planning, "memory_models", ()) or ():
+                if not isinstance(row, Mapping):
+                    continue
+                pattern = str(row.get("pattern") or "")
+                gib = _finite_number(row.get("gib"))
+                if pattern and gib is not None and gib > 0 and re.search(pattern, accel_model, re.IGNORECASE):
+                    per_dev = int(round(gib * (1024**3)))
+                    break
+            if per_dev is not None:
+                break
+
+    node_gpu_total = _nonneg_int(node.get("gpu_memory_total_bytes"))
+    if node_gpu_total is not None and node_gpu_total <= 0:
+        node_gpu_total = None
+
+    total = explicit_total or node_gpu_total
+    if per_dev is None and total is not None:
+        denom = (
+            alloc_count
+            if (alloc_count is not None and alloc_count > 0)
+            else (cap_count if (cap_count is not None and cap_count > 0) else (len(devices) or None))
+        )
+        if denom and denom > 0:
+            per_dev = int(round(total / denom))
+    if total is None and per_dev is not None:
+        mult = (
+            cap_count
+            if (cap_count is not None and cap_count > 0)
+            else (alloc_count if (alloc_count is not None and alloc_count > 0) else (len(devices) or None))
+        )
+        if mult and mult > 0:
+            total = per_dev * mult
+    return per_dev, total
+
+
+def _summarize_cluster_pcie(
+    raw_per_node: list[Mapping[str, Any]],
+    server_telemetry: Mapping[str, Any],
+) -> dict[str, Any] | None:
+    devices_with_node: list[tuple[str, Mapping[str, Any]]] = []
+    for node in raw_per_node:
+        n_name = str(node.get("node") or "")
+        for dev in node.get("devices") or ():
+            if isinstance(dev, Mapping):
+                devices_with_node.append((n_name, dev))
+    if not devices_with_node:
+        dev_tel = server_telemetry.get("device_telemetry")
+        if isinstance(dev_tel, Mapping):
+            for dev in dev_tel.get("devices") or ():
+                if isinstance(dev, Mapping):
+                    devices_with_node.append((str(dev.get("node") or ""), dev))
+
+    spec_counts: dict[tuple[int | None, int | None], int] = {}
+    root_groups: dict[tuple[str, int | None, str | None], list[tuple[int | None, int | None]]] = {}
+    numa_ids: set[int] = set()
+    for n_name, dev in devices_with_node:
+        gen = _nonneg_int(dev.get("pci_link_gen"))
+        lanes = _nonneg_int(dev.get("pci_lanes"))
+        gen = gen if gen and gen > 0 else None
+        lanes = lanes if lanes and lanes > 0 else None
+        spec_counts[(gen, lanes)] = spec_counts.get((gen, lanes), 0) + 1
+        numa = _nonneg_int(dev.get("numa_node"))
+        if numa is not None:
+            numa_ids.add(numa)
+        pci_dom = str(dev.get("pci_domain") or "").strip() or None
+        if (pci_dom is not None or numa is not None) and (gen is not None or lanes is not None):
+            root_groups.setdefault((n_name, numa, pci_dom), []).append((gen, lanes))
+
+    upstream_notes: list[str] = []
+    for key_name in ("pcie_topology", "pcie_switch", "upstream_link"):
+        raw_val = server_telemetry.get(key_name)
+        if isinstance(raw_val, str) and raw_val.strip():
+            upstream_notes.append(raw_val.strip())
+    for node in raw_per_node:
+        for key_name in ("pcie_topology", "pcie_switch", "upstream_link"):
+            raw_val = node.get(key_name)
+            if isinstance(raw_val, str) and raw_val.strip() and raw_val.strip() not in upstream_notes:
+                upstream_notes.append(raw_val.strip())
+
+    for root_devs in root_groups.values():
+        gens = {gen for gen, _lanes in root_devs if gen is not None}
+        lanes_list = [lanes for _gen, lanes in root_devs if lanes is not None]
+        if not gens and not lanes_list:
+            continue
+        prefix = f"PCIe Gen{next(iter(gens))}" if len(gens) == 1 else "PCIe"
+        if len(root_devs) >= 2 and lanes_list:
+            sum_lanes = sum(lanes_list)
+            max_lanes = max(lanes_list)
+            up_lanes = (
+                max(16, max_lanes)
+                if (sum_lanes >= 16 or max_lanes >= 16)
+                else next((w for w in (1, 2, 4, 8, 16) if w >= sum_lanes), 16)
+            )
+            ep_str = f", x{max_lanes} per endpoint" if len(set(lanes_list)) == 1 and max_lanes != up_lanes else ""
+            note = f"{prefix} Switch (x{up_lanes} upstream{ep_str})"
+        elif lanes_list:
+            note = f"{prefix} x{max(lanes_list)} Upstream Link"
+        else:
+            note = f"{prefix} Upstream Bus"
+        if note not in upstream_notes:
+            upstream_notes.append(note)
+
+    if not devices_with_node and not upstream_notes:
+        return None
+
+    has_link_specs = any(gen is not None or lanes is not None for gen, lanes in spec_counts)
+    out: dict[str, Any] = {}
+    if devices_with_node:
+        out["device_count"] = len(devices_with_node)
+    if has_link_specs:
+        specs = [
+            _compact_mapping({"count": count, "pci_link_gen": gen, "pci_lanes": lanes})
+            for (gen, lanes), count in sorted(
+                spec_counts.items(),
+                key=lambda item: (-(item[0][0] or 0), -(item[0][1] or 0), -item[1]),
+            )
+            if gen is not None or lanes is not None
+        ]
+        if len(specs) == 1 and len(spec_counts) == 1:
+            spec = specs[0]
+            if "pci_link_gen" in spec:
+                out["pci_link_gen"] = spec["pci_link_gen"]
+            if "pci_lanes" in spec:
+                out["pci_lanes"] = spec["pci_lanes"]
+        elif specs:
+            out["specs"] = specs
+    if numa_ids:
+        out["numa_node_count"] = len(numa_ids)
+    if upstream_notes:
+        out["upstream_topology"] = upstream_notes[:4]
+    return out or None
+
+
+def _build_network_fabric_summary(
+    nodes_out: list[Mapping[str, Any]],
+    all_nics: list[Mapping[str, Any]],
+) -> dict[str, Any] | None:
+    if not all_nics:
+        return None
+    rdma_count = sum(1 for nic in all_nics if nic.get("rdma") is True)
+    tcp_count = sum(1 for nic in all_nics if nic.get("rdma") is False)
+    unknown_count = len(all_nics) - rdma_count - tcp_count
+    speeds = sorted({val for nic in all_nics if (val := _nonneg_number(nic.get("speed_gbps"))) is not None and val > 0})
+    hca_types = sorted({str(nic.get("hca_type")).strip() for nic in all_nics if str(nic.get("hca_type") or "").strip()})
+    transports: list[str] = []
+    if rdma_count > 0:
+        transports.append("RDMA")
+    if tcp_count > 0:
+        transports.append("TCP")
+    return _compact_mapping(
+        {
+            "active_nic_count": len(all_nics),
+            "rdma_nic_count": rdma_count if (rdma_count > 0 or tcp_count > 0) else None,
+            "tcp_nic_count": tcp_count if (rdma_count > 0 or tcp_count > 0) else None,
+            "unclassified_nic_count": unknown_count if unknown_count > 0 else None,
+            "transports": transports or None,
+            "speeds_gbps": speeds or None,
+            "hca_types": hca_types or None,
+            "nodes_with_nics": sum(1 for n in nodes_out if n.get("active_nics")) or None,
+        }
+    )
+
+
+def _build_kv_memory_hierarchy(server_telemetry: Mapping[str, Any]) -> dict[str, Any] | None:
+    cc = server_telemetry.get("cache_config")
+    derived = server_telemetry.get("derived")
+    cc_map = cc if isinstance(cc, Mapping) else {}
+    derived_map = derived if isinstance(derived, Mapping) else {}
+    if not cc_map and not derived_map:
+        return None
+
+    nvme_raw = (
+        cc_map.get("nvme_capacity_bytes")
+        if cc_map.get("nvme_capacity_bytes") is not None
+        else cc_map.get("disk_capacity_bytes")
+    )
+    hbm_tokens = _nonneg_int(cc_map.get("hbm_capacity_tokens")) or _nonneg_int(derived_map.get("hbm_capacity_tokens"))
+    hbm_bytes = _nonneg_int(cc_map.get("hbm_capacity_bytes"))
+    cpu_bytes = _nonneg_int(cc_map.get("cpu_capacity_bytes"))
+    cpu_per_rep = _nonneg_int(cc_map.get("cpu_capacity_per_replica_bytes"))
+    cpu_rep_count = _nonneg_int(cc_map.get("cpu_capacity_replica_count"))
+    nvme_bytes = _nonneg_int(nvme_raw)
+    block_size = _nonneg_int(cc_map.get("block_size"))
+    gpu_mem_util = _nonneg_number(cc_map.get("gpu_memory_utilization"))
+
+    hierarchy = _compact_mapping(
+        {
+            "hbm_capacity_tokens": hbm_tokens if hbm_tokens and hbm_tokens > 0 else None,
+            "hbm_capacity_bytes": hbm_bytes if hbm_bytes and hbm_bytes > 0 else None,
+            "cpu_capacity_bytes": cpu_bytes,
+            "cpu_capacity_per_replica_bytes": cpu_per_rep if cpu_per_rep and cpu_per_rep > 0 else None,
+            "cpu_capacity_replica_count": cpu_rep_count if cpu_rep_count and cpu_rep_count > 0 else None,
+            "nvme_capacity_bytes": nvme_bytes,
+            "block_size": block_size if block_size and block_size > 0 else None,
+            "gpu_memory_utilization": gpu_mem_util if gpu_mem_util and gpu_mem_util > 0 else None,
+        }
+    )
+    if cpu_bytes is None:
+        cpu_tokens = _nonneg_int(cc_map.get("cpu_capacity_tokens")) or _nonneg_int(
+            derived_map.get("cpu_capacity_tokens")
+        )
+        if cpu_tokens and cpu_tokens > 0:
+            hierarchy["cpu_capacity_tokens"] = cpu_tokens
+
+    has_positive_signal = any(
+        isinstance(v, (int, float)) and not isinstance(v, bool) and v > 0 for v in hierarchy.values()
+    )
+    return hierarchy if has_positive_signal else None
+
+
+def _build_hardware_context(
+    server_telemetry: Mapping[str, Any],
+    run_manifest: Mapping[str, Any],
+) -> dict[str, Any]:
+    """Build hardware-grounded context from telemetry, manifest, and hardware registry."""
+    profiles_out, reg_profiles, hint_models = _collect_hardware_profiles_context(server_telemetry, run_manifest)
+
+    raw_per_node = [node for node in (server_telemetry.get("per_node") or []) if isinstance(node, Mapping)]
+    nodes_out: list[dict[str, Any]] = []
+    all_nics: list[dict[str, Any]] = []
+    total_alloc = 0
+    has_alloc = False
+    total_cap = 0
+    has_cap = False
+    total_idle = 0
+    has_idle = False
+    accel_models: list[str] = list(hint_models)
+
+    for node in raw_per_node:
+        node_name = str(node.get("node") or "").strip()
+        raw_devices = [d for d in (node.get("devices") or []) if isinstance(d, Mapping)]
+        roles = [str(r).strip() for r in (node.get("roles") or []) if str(r or "").strip()]
+
+        accel_model = str(node.get("accelerator_model") or "").strip() or None
+        if not accel_model and raw_devices:
+            dev_models = list(dict.fromkeys(str(d.get("model") or "").strip() for d in raw_devices if d.get("model")))
+            if dev_models:
+                accel_model = ", ".join(dev_models)
+        if accel_model:
+            for part in accel_model.split(","):
+                cleaned = part.strip()
+                if cleaned and cleaned not in accel_models:
+                    accel_models.append(cleaned)
+
+        alloc_acc = _nonneg_int(node.get("allocated_accelerators"))
+        if alloc_acc is None and raw_devices:
+            alloc_acc = sum(1 for d in raw_devices if d.get("allocated") is True)
+        cap_acc = _nonneg_int(node.get("accelerator_capacity"))
+        if cap_acc is None:
+            cap_acc = _nonneg_int(node.get("accelerator_allocatable"))
+        if cap_acc is None and raw_devices:
+            cap_acc = len(raw_devices)
+        idle_acc = max(0, cap_acc - alloc_acc) if (cap_acc is not None and alloc_acc is not None) else None
+
+        if alloc_acc is not None:
+            total_alloc += alloc_acc
+            has_alloc = True
+        if cap_acc is not None:
+            total_cap += cap_acc
+            has_cap = True
+        if idle_acc is not None:
+            total_idle += idle_acc
+            has_idle = True
+
+        per_dev_vram, total_vram = _infer_node_vram_bytes(
+            node, raw_devices, accel_model, reg_profiles, alloc_acc, cap_acc
+        )
+        pcie_summary = _summarize_node_pcie_devices(raw_devices)
+        cpu_cores = _nonneg_number(node.get("cpu_capacity_cores"))
+        if cpu_cores is None:
+            cpu_cores = _nonneg_number(node.get("cpu_allocatable_cores"))
+        mem_bytes = _nonneg_int(node.get("memory_capacity_bytes"))
+        if mem_bytes is None:
+            mem_bytes = _nonneg_int(node.get("memory_total_bytes"))
+        fs_avail = _nonneg_int(node.get("filesystem_avail_bytes"))
+        node_nics = _extract_node_active_nics(node.get("active_nics"), node.get("network_interfaces"))
+        all_nics.extend(node_nics)
+
+        node_entry = _compact_mapping(
+            {
+                "node": node_name or None,
+                "roles": roles or None,
+                "accelerator_model": accel_model,
+                "allocated_accelerators": alloc_acc,
+                "accelerator_capacity": cap_acc,
+                "idle_accelerators": idle_acc,
+                "per_device_vram_bytes": per_dev_vram,
+                "total_vram_bytes": total_vram,
+                "pcie_devices_summary": pcie_summary,
+                "cpu_capacity_cores": cpu_cores,
+                "memory_capacity_bytes": mem_bytes,
+                "filesystem_avail_bytes": fs_avail,
+                "active_nics": node_nics or None,
+            }
+        )
+        if node_entry:
+            nodes_out.append(node_entry)
+
+    if not all_nics:
+        sys_map = server_telemetry.get("system")
+        if isinstance(sys_map, Mapping):
+            all_nics.extend(_extract_node_active_nics(sys_map.get("active_nics"), sys_map.get("network_interfaces")))
+
+    raw_acc_summary = str(server_telemetry.get("accelerator_summary") or "").strip()
+    if raw_acc_summary:
+        for part in raw_acc_summary.split(","):
+            cleaned = part.strip()
+            if cleaned and cleaned not in accel_models:
+                accel_models.append(cleaned)
+
+    raw_nodes_list = server_telemetry.get("nodes")
+    node_count: int | None = None
+    if raw_per_node:
+        node_count = len(raw_per_node)
+    elif isinstance(raw_nodes_list, list) and raw_nodes_list:
+        node_count = len(raw_nodes_list)
+
+    pcie_link_summary = _summarize_cluster_pcie(raw_per_node, server_telemetry)
+    network_fabric = _build_network_fabric_summary(nodes_out, all_nics)
+
+    cluster_summary = _compact_mapping(
+        {
+            "node_count": node_count,
+            "total_allocated_accelerators": total_alloc if has_alloc else None,
+            "total_accelerator_capacity": total_cap if has_cap else None,
+            "total_idle_accelerators": total_idle if has_idle else None,
+            "accelerator_models": accel_models or None,
+            "pcie_link_summary": pcie_link_summary,
+            "network_fabric": network_fabric,
+        }
+    )
+
+    kv_hierarchy = _build_kv_memory_hierarchy(server_telemetry)
+
+    return _compact_mapping(
+        {
+            "profiles": profiles_out or None,
+            "cluster_summary": cluster_summary or None,
+            "nodes": nodes_out[:8] if nodes_out else None,
+            "kv_memory_hierarchy": kv_hierarchy,
+        }
+    )
+
+
 def _build_telemetry_evidence_pack(
     task: SimulationTask,
     telemetry: Mapping[str, Any] | None,
@@ -1810,6 +2536,10 @@ def _build_telemetry_evidence_pack(
     if compact_server:
         pack["server_and_system_telemetry"] = compact_server
 
+    hardware_context = _build_hardware_context(server_telemetry, run_manifest)
+    if hardware_context:
+        pack["hardware_context"] = hardware_context
+
     if task.result is not None:
         result_summary = _sanitize_evidence_payload(task.result.summary)
         warnings = [redact_secret_text(str(item), max_len=240) for item in (task.result.warnings or [])[:5] if item]
@@ -1934,6 +2664,10 @@ def _serialize_evidence_pack(
         fr = working.get("forensics")
         if isinstance(fr, dict) and isinstance(fr.get("findings"), list) and len(fr["findings"]) > 3:
             fr["findings"] = fr["findings"][:3]
+        hw = working.get("hardware_context")
+        if isinstance(hw, dict) and isinstance(hw.get("nodes"), list) and len(hw["nodes"]) > 4:
+            hw["nodes"] = hw["nodes"][:4]
+            hw["nodes_truncated"] = True
 
     def _shrink_step_6() -> None:
         fr = working.get("forensics")
@@ -1948,6 +2682,10 @@ def _serialize_evidence_pack(
             srv.pop("energy", None)
             if not srv:
                 working.pop("server_and_system_telemetry", None)
+        hw = working.get("hardware_context")
+        if isinstance(hw, dict) and isinstance(hw.get("nodes"), list) and len(hw["nodes"]) > 2:
+            hw["nodes"] = hw["nodes"][:2]
+            hw["nodes_truncated"] = True
         ck = working.get("client_kpis")
         if isinstance(ck, dict):
             ck.pop("token_flow", None)
@@ -1969,6 +2707,12 @@ def _serialize_evidence_pack(
             )
             working["workload_and_config"] = {k: wc[k] for k in core_keys if k in wc}
 
+    def _shrink_step_7() -> None:
+        hw = working.get("hardware_context")
+        if isinstance(hw, dict) and "nodes" in hw:
+            hw.pop("nodes", None)
+            hw["nodes_truncated"] = True
+
     for step in (
         _shrink_step_1,
         _shrink_step_2,
@@ -1976,6 +2720,7 @@ def _serialize_evidence_pack(
         _shrink_step_4,
         _shrink_step_5,
         _shrink_step_6,
+        _shrink_step_7,
     ):
         step()
         serialized = _dump(working)
@@ -2166,7 +2911,9 @@ async def resolve_task_artifact(task: SimulationTask, kind: str) -> tuple[Path, 
             ex_cs = _read_json_if_safe(report_dir / "client-series.json", raw_task_dir)
             ex_fr = _read_json_if_safe(report_dir / "forensics.json", raw_task_dir)
             ex_srv = _read_json_if_safe(report_dir / "server-telemetry.json", raw_task_dir)
-            srv_sanitized = ex_srv is not None and sanitize_server_telemetry(ex_srv) != ex_srv
+            srv_sanitized = ex_srv is not None and _without_prometheus_metrics(
+                sanitize_server_telemetry(ex_srv)
+            ) != _without_prometheus_metrics(ex_srv)
             srv_stale = ex_srv is not None and ex_srv.get("schema_version") != SERVER_TELEMETRY_SCHEMA_VERSION
             srv_dirty = srv_sanitized or srv_stale
             workload_missing = ex_cs is not None and not ex_cs.get("workload")

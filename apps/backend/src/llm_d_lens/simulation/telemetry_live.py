@@ -15,21 +15,33 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
-from llm_d_lens.hardware.telemetry import DEVICE_RESULT_KEYS, workload_telemetry_profiles
-from llm_d_lens.infrastructure.kubernetes import list_resources, validate_namespace
+from llm_d_lens.hardware.telemetry import (
+    DEVICE_RESULT_KEYS,
+    build_prometheus_metrics_descriptor,
+    escape_promql_string,
+    validate_promql_aggregation,
+    validate_promql_label,
+    validate_promql_metric,
+    validate_promql_scale,
+)
+from llm_d_lens.infrastructure.kubernetes import validate_namespace
 from llm_d_lens.monitoring.profiling.service import (
     FAIL_REASONS,
+    _aggregate_node_device_samples,
     _device_queries,
     _direct_profiles,
     _discover_components,
+    _discover_prometheus_live_profiles,
     _hardware_profiles,
     _prometheus_endpoint,
     _re2_escape,
     _safe_promql_namespace,
     _scalar,
     _scalar_map,
+    clamp_bounded_metric,
+    prometheus_only_observability,
 )
-from llm_d_lens.monitoring.profiling.xpu_metrics import aggregate_xpum, device_allocations, xpum_queries
+from llm_d_lens.monitoring.profiling.xpu_metrics import aggregate_xpum, xpum_queries
 from llm_d_lens.monitoring.prometheus import create_prometheus_client
 from llm_d_lens.monitoring.prometheus import query_vector as _prom_query
 from llm_d_lens.monitoring.service_links import redact_monitoring_error
@@ -91,37 +103,54 @@ def _direct_device_queries(
         return {}
     if len(scoped_ns) == 1 and not serving_pod_re:
         return _device_queries(profiles, scoped_ns[0])
+    if serving_pod_re and re.search(r'(?:^|[^\\])(?:\\\\)*"|[\r\n]', serving_pod_re):
+        raise ValueError("Invalid serving_pod_re for PromQL regex literal")
     queries: dict[str, str] = {}
     for profile in _direct_profiles(profiles):
         telemetry = getattr(profile, "telemetry", None)
         if telemetry is None:
             continue
         labels = telemetry.label_schema or {}
-        namespace_label = labels.get("namespace")
-        if not namespace_label:
+        raw_ns_label = labels.get("namespace")
+        if not raw_ns_label:
             continue
-        pod_label = labels.get("pod")
+        namespace_label = validate_promql_label(str(raw_ns_label))
+        raw_pod_label = labels.get("pod")
+        pod_label = validate_promql_label(str(raw_pod_label)) if raw_pod_label else None
         for semantic in ("utilization", "power"):
             source = (telemetry.device_metric_sources or {}).get(semantic)
             if not source or not source.metric:
                 continue
+            metric = validate_promql_metric(source.metric)
+            agg = validate_promql_aggregation(source.aggregation or "avg")
+            scale = validate_promql_scale(source.scale)
             key = DEVICE_RESULT_KEYS.get(semantic, semantic)
-            exact_match = {str(k): str(v) for k, v in (source.match or {}).items() if v}
+            exact_match: dict[str, str] = {}
+            for k, v in (source.match or {}).items():
+                if v:
+                    exact_match[validate_promql_label(str(k))] = str(v)
             exact_match.pop(namespace_label, None)
             if pod_label:
                 exact_match.pop(pod_label, None)
-            match_parts = [f'{k}="{v}"' for k, v in exact_match.items()]
+            match_parts = [f'{k}="{escape_promql_string(v)}"' for k, v in exact_match.items()]
             if len(scoped_ns) == 1:
-                match_parts.append(f'{namespace_label}="{scoped_ns[0]}"')
+                match_parts.append(f'{namespace_label}="{escape_promql_string(scoped_ns[0])}"')
             else:
                 ns_re = "|".join(_re2_escape(ns) for ns in scoped_ns)
                 match_parts.append(f'{namespace_label}=~"{ns_re}"')
+            overridden_keys = set(exact_match) | {namespace_label}
             if serving_pod_re and pod_label:
                 match_parts.append(f'{pod_label}=~"{serving_pod_re}"')
+                overridden_keys.add(pod_label)
+            for pref_key, pref_val in (source.preferred_match or {}).items():
+                if pref_val:
+                    pref_key_str = validate_promql_label(str(pref_key))
+                    if pref_key_str not in overridden_keys:
+                        match_parts.append(f'{pref_key_str}=~"{_re2_escape(str(pref_val))}|"')
             selector = "{" + ",".join(match_parts) + "}"
-            query = f"{source.aggregation}({source.metric}{selector})"
-            if source.scale != 1.0:
-                query += f" * {source.scale:g}"
+            query = f"{agg}({metric}{selector})"
+            if scale != 1.0:
+                query += f" * {scale:g}"
             queries[key] = f"({queries[key]}) or ({query})" if key in queries else query
     return queries
 
@@ -167,6 +196,92 @@ def _latest_matrix_scalar(matrix: list[dict[str, Any]]) -> float | None:
     if not values:
         return None
     return _finite_float(values[-1][1])
+
+
+def _agg_tier2_device_values(vals: list[float], agg_mode: str, metric_key: str) -> float:
+    """Aggregate selected physical device values according to ``source.aggregation``."""
+    if agg_mode == "sum":
+        raw = sum(vals)
+    elif agg_mode == "max":
+        raw = max(vals)
+    else:
+        raw = sum(vals) / len(vals)
+    return clamp_bounded_metric(metric_key, raw)
+
+
+def _apply_tier2_device_samples(
+    sample: dict[str, Any],
+    tier2_bundles: list[tuple[Any, dict[str, Any], dict[str, Any]]],
+    serving_nodes: Sequence[str],
+    node_aliases: dict[str, Any],
+    alloc_by_node: dict[str, int],
+) -> None:
+    """Apply Tier 2 node-level device telemetry fallback when Tier 1 values are absent."""
+    serving_nodes_set = set(serving_nodes)
+    if not serving_nodes_set:
+        return
+    for profile, sources_by_key, prof_rows in tier2_bundles:
+        dev_maps: dict[str, dict[str, dict[str, float]]] = {}
+        for dev_key, rows in prof_rows.items():
+            if isinstance(rows, Exception) or not isinstance(rows, list) or not rows:
+                continue
+            src = sources_by_key.get(dev_key)
+            if src is None:
+                continue
+            raw_map = _aggregate_node_device_samples(
+                rows,
+                profile,
+                src,
+                dev_key,
+                serving_nodes_set,
+                node_aliases,
+            )
+            collapsed: dict[str, dict[str, float]] = {}
+            for node_name, devs in raw_map.items():
+                node_devs = {dev_id: max(ts_map.values()) for dev_id, ts_map in devs.items() if ts_map}
+                if node_devs:
+                    collapsed[node_name] = node_devs
+            if collapsed:
+                dev_maps[dev_key] = collapsed
+
+        if not dev_maps:
+            continue
+
+        util_by_node = dev_maps.get("gpu_utilization_percent") or {}
+        power_by_node = dev_maps.get("gpu_power_watts") or {}
+        selected_util_vals: list[float] = []
+        selected_power_vals: list[float] = []
+        for node_name in serving_nodes:
+            u_devs = util_by_node.get(node_name) or {}
+            p_devs = power_by_node.get(node_name) or {}
+            all_devs = sorted(set(u_devs) | set(p_devs))
+            if not all_devs:
+                continue
+            alloc_cnt = alloc_by_node.get(node_name, 0)
+            if 0 < alloc_cnt < len(all_devs):
+                selected_devs = sorted(
+                    all_devs,
+                    key=lambda dev_id: (-u_devs.get(dev_id, 0.0), -p_devs.get(dev_id, 0.0), dev_id),
+                )[:alloc_cnt]
+            else:
+                selected_devs = all_devs
+            for dev_id in selected_devs:
+                if dev_id in u_devs:
+                    selected_util_vals.append(u_devs[dev_id])
+                if dev_id in p_devs:
+                    selected_power_vals.append(p_devs[dev_id])
+
+        for dev_key, sample_key, selected_vals in (
+            ("gpu_utilization_percent", "accelerator_util_pct", selected_util_vals),
+            ("gpu_power_watts", "accelerator_power_watts", selected_power_vals),
+        ):
+            if sample.get(sample_key) is not None or not selected_vals:
+                continue
+            src = sources_by_key.get(dev_key)
+            if src is None:
+                continue
+            agg_mode = str(getattr(src, "aggregation", "avg") or "avg")
+            sample[sample_key] = round(_agg_tier2_device_values(selected_vals, agg_mode, dev_key), 4)
 
 
 def redact_secret_text(text: str | None, *, max_len: int = 2000) -> str | None:
@@ -419,6 +534,9 @@ class LiveTelemetryCollector:
         self._components_by_ns: dict[str, dict[str, list[str]]] = {}
         self._hw_profiles: list = []
         self._device_allocations: dict[str, tuple[Any, dict[tuple[str, str], dict[str, Any]]]] = {}
+        self._serving_nodes: list[str] = []
+        self._node_aliases: dict[str, Any] = {}
+        self._alloc_by_node: dict[str, int] = {}
 
         self._client_task: asyncio.Task[None] | None = None
         self._server_task: asyncio.Task[None] | None = None
@@ -886,14 +1004,16 @@ class LiveTelemetryCollector:
         ns_matcher = f"{{{ns_filter}}}"
 
         now_mono = time.monotonic()
-        if self._last_discovery_mono <= 0.0 or now_mono - self._last_discovery_mono >= 30.0:
+        needs_discovery_refresh = self._last_discovery_mono <= 0.0 or now_mono - self._last_discovery_mono >= 30.0
+        if needs_discovery_refresh:
             self._last_discovery_mono = max(now_mono, 1e-6)
             scoped_namespaces = target_namespaces[:8]
             with contextlib.suppress(Exception):
-                comp_results = await asyncio.gather(
-                    *(_discover_components(ns, cluster_id) for ns in scoped_namespaces),
-                    return_exceptions=True,
-                )
+                with prometheus_only_observability():
+                    comp_results = await asyncio.gather(
+                        *(_discover_components(ns, cluster_id) for ns in scoped_namespaces),
+                        return_exceptions=True,
+                    )
                 merged: dict[str, list[str]] = {"epp": [], "prefill": [], "decode": []}
                 next_by_ns: dict[str, dict[str, list[str]]] = {}
                 any_comp = False
@@ -911,81 +1031,6 @@ class LiveTelemetryCollector:
                     self._components_by_ns = next_by_ns
                     has_prefill = bool(self._components.get("prefill"))
                     self._topology_mode = "disaggregated" if has_prefill else "aggregated"
-            with contextlib.suppress(Exception):
-                all_profiles = _hardware_profiles()
-                resource_calls = []
-                for ns in scoped_namespaces:
-                    resource_calls.append(
-                        asyncio.wait_for(list_resources("pods", namespace=ns, cluster_id=cluster_id), timeout=5.0)
-                    )
-                    resource_calls.append(
-                        asyncio.wait_for(
-                            list_resources("resourceclaims.resource.k8s.io", namespace=ns, cluster_id=cluster_id),
-                            timeout=5.0,
-                        )
-                    )
-                slice_call_idx = len(resource_calls)
-                resource_calls.append(
-                    asyncio.wait_for(
-                        list_resources("resourceslices.resource.k8s.io", cluster_id=cluster_id),
-                        timeout=5.0,
-                    )
-                )
-                res_results = await asyncio.gather(*resource_calls, return_exceptions=True)
-                pods_by_ns: dict[str, list[Any]] = {}
-                claims_by_ns: dict[str, list[Any]] = {}
-                safe_pods: list[Any] = []
-                safe_claims: list[Any] = []
-                for ns_idx, ns in enumerate(scoped_namespaces):
-                    pods_item = res_results[2 * ns_idx]
-                    if isinstance(pods_item, list):
-                        pods_by_ns[ns] = pods_item
-                        safe_pods.extend(pods_item)
-                    claims_item = res_results[2 * ns_idx + 1]
-                    if isinstance(claims_item, list):
-                        claims_by_ns[ns] = claims_item
-                        safe_claims.extend(claims_item)
-                slices_item = res_results[slice_call_idx]
-                safe_slices: list[Any] = slices_item if isinstance(slices_item, list) else []
-
-                selected = workload_telemetry_profiles(all_profiles, safe_pods, safe_claims)
-                if selected:
-                    self._hw_profiles = selected
-                    first = selected[0]
-                    label = (first.ui.labels or {}).get("metric_group") if first.ui else None
-                    if label:
-                        self._accelerator_label = label
-
-                new_allocations: dict[str, tuple[Any, dict[tuple[str, str], dict[str, Any]]]] = {}
-                for profile in self._hw_profiles:
-                    telemetry = getattr(profile, "telemetry", None)
-                    if telemetry is None or telemetry.allocation_join not in {"dra", "pod-status"}:
-                        continue
-                    if not (telemetry.label_schema or {}).get("pci"):
-                        continue
-                    merged_allocs: dict[tuple[str, str], dict[str, Any]] = {}
-                    for ns in scoped_namespaces:
-                        ns_allocs = device_allocations(
-                            pods_by_ns.get(ns, []),
-                            claims_by_ns.get(ns, []),
-                            safe_slices,
-                            ns,
-                            profile,
-                        )
-                        ns_comp = self._components_by_ns.get(ns) or {}
-                        ns_serving = set((ns_comp.get("prefill") or []) + (ns_comp.get("decode") or []))
-                        if ns_serving:
-                            ns_allocs = {
-                                identity: entry
-                                for identity, entry in ns_allocs.items()
-                                if entry.get("pod") in ns_serving
-                            }
-                        elif ns_comp.get("epp"):
-                            ns_allocs = {}
-                        merged_allocs.update(ns_allocs)
-                    if merged_allocs:
-                        new_allocations[profile.id] = (profile, merged_allocs)
-                self._device_allocations = new_allocations
 
         prefill_pods = list(self._components.get("prefill") or [])
         decode_pods = list(self._components.get("decode") or [])
@@ -1051,6 +1096,9 @@ class LiveTelemetryCollector:
             "srv_e2e_p90_ms": _histogram_quantile_promql(
                 "vllm:e2e_request_latency_seconds", 0.90, cb_labels, _PROM_RATE_WINDOW
             ),
+            "nixl_transfer_bytes_per_second": (
+                f"sum(rate(vllm:nixl_bytes_transferred_sum{engine_matcher}[{_PROM_RATE_WINDOW}]))"
+            ),
         }
         if self._topology_mode == "disaggregated":
             for role in ("prefill", "decode"):
@@ -1076,69 +1124,150 @@ class LiveTelemetryCollector:
                     "vllm:e2e_request_latency_seconds", 0.90, prefill_labels, _PROM_RATE_WINDOW
                 )
 
-        # Profile-driven accelerator queries (never hardcoded vendor names or unscoped cluster-wide fallbacks)
-        dev_queries = _direct_device_queries(
-            self._hw_profiles,
-            safe_namespaces[:8],
-            serving_pod_re=serving_pod_re,
-        )
-
-        if "gpu_utilization_percent" in dev_queries:
-            queries["accelerator_util_pct"] = dev_queries["gpu_utilization_percent"]
-        if "gpu_power_watts" in dev_queries:
-            queries["accelerator_power_watts"] = dev_queries["gpu_power_watts"]
-
-        pci_query_specs: list[tuple[str, str, Any, dict[tuple[str, str], dict[str, Any]], str]] = []
-        for profile, allocations in self._device_allocations.values():
-            x_queries = xpum_queries(profile)
-            if not x_queries:
-                continue
-            telemetry = getattr(profile, "telemetry", None)
-            pci_label = (telemetry.label_schema or {}).get("pci") if telemetry else None
-            pci_values = sorted({pci for (_node, pci) in allocations if pci})
-            pci_matcher = (
-                f'{pci_label}=~"(?i)(?:{"|".join(_re2_escape(pci) for pci in pci_values)})"'
-                if pci_label and pci_values
-                else None
-            )
-            if not pci_matcher:
-                continue
-            for dev_key, sample_key in (
-                ("gpu_utilization_percent", "accelerator_util_pct"),
-                ("gpu_power_watts", "accelerator_power_watts"),
-            ):
-                if dev_key in x_queries:
-                    pci_query_specs.append(
-                        (
-                            sample_key,
-                            dev_key,
-                            profile,
-                            allocations,
-                            _inject_promql_matcher(x_queries[dev_key], pci_matcher),
-                        )
-                    )
-
-        keys = list(queries)
         try:
             async with create_prometheus_client(self._prom_endpoint, timeout=5.0) as client:
+                if needs_discovery_refresh:
+                    with contextlib.suppress(Exception):
+                        all_profiles = _hardware_profiles()
+                        selected, new_allocations, node_context = await _discover_prometheus_live_profiles(
+                            client,
+                            safe_namespaces[:8],
+                            serving_pods,
+                            all_profiles,
+                            query_fn=_prom_query,
+                            include_node_context=True,
+                        )
+                        if selected:
+                            self._hw_profiles = selected
+                            first = selected[0]
+                            label = (first.ui.labels or {}).get("metric_group") if first.ui else None
+                            if label:
+                                self._accelerator_label = label
+                        self._device_allocations = new_allocations
+                        self._serving_nodes = list(node_context.get("serving_nodes") or [])
+                        self._node_aliases = dict(node_context.get("node_aliases") or {})
+                        self._alloc_by_node = dict(node_context.get("alloc_by_node") or {})
+
+                # Profile-driven accelerator queries (never hardcoded vendor names or unscoped cluster-wide fallbacks)
+                dev_queries = _direct_device_queries(
+                    self._hw_profiles,
+                    safe_namespaces[:8],
+                    serving_pod_re=serving_pod_re,
+                )
+
+                if "gpu_utilization_percent" in dev_queries:
+                    queries["accelerator_util_pct"] = dev_queries["gpu_utilization_percent"]
+                if "gpu_power_watts" in dev_queries:
+                    queries["accelerator_power_watts"] = dev_queries["gpu_power_watts"]
+
+                pci_query_specs: list[tuple[str, str, Any, dict[tuple[str, str], dict[str, Any]], str]] = []
+                for profile, allocations in self._device_allocations.values():
+                    x_queries = xpum_queries(profile)
+                    if not x_queries:
+                        continue
+                    telemetry = getattr(profile, "telemetry", None)
+                    pci_label = (telemetry.label_schema or {}).get("pci") if telemetry else None
+                    pci_values = sorted({pci for (_node, pci) in allocations if pci})
+                    pci_matcher = (
+                        f'{pci_label}=~"(?i)(?:{"|".join(_re2_escape(pci) for pci in pci_values)})"'
+                        if pci_label and pci_values
+                        else None
+                    )
+                    if not pci_matcher:
+                        continue
+                    for dev_key, sample_key in (
+                        ("gpu_utilization_percent", "accelerator_util_pct"),
+                        ("gpu_power_watts", "accelerator_power_watts"),
+                    ):
+                        if dev_key in x_queries:
+                            pci_query_specs.append(
+                                (
+                                    sample_key,
+                                    dev_key,
+                                    profile,
+                                    allocations,
+                                    _inject_promql_matcher(x_queries[dev_key], pci_matcher),
+                                )
+                            )
+
+                keys = list(queries)
                 coros = [_prom_query(client, queries[k]) for k in keys]
                 coros.extend(_prom_query(client, spec[4]) for spec in pci_query_specs)
                 all_results = await asyncio.gather(*coros, return_exceptions=True)
+
+                results = all_results[: len(keys)]
+                pci_results = all_results[len(keys) :]
+
+                sample: dict[str, Any] = {"t": round(self._elapsed_seconds(), 2)}
+                for key, rows in zip(keys, results, strict=True):
+                    if isinstance(rows, Exception) or not isinstance(rows, list):
+                        sample[key] = None
+                        continue
+                    val = _scalar(rows)
+                    if val is not None and (
+                        key.startswith(("srv_", "prefill_ttft_", "prefill_e2e_"))
+                        or key == "nixl_transfer_bytes_per_second"
+                    ):
+                        val = max(0.0, val)
+                    sample[key] = round(val, 4) if val is not None else None
+
+                for (sample_key, dev_key, profile, allocations, _expr), rows in zip(
+                    pci_query_specs, pci_results, strict=True
+                ):
+                    if sample.get(sample_key) is not None:
+                        continue
+                    if isinstance(rows, Exception) or not isinstance(rows, list):
+                        sample.setdefault(sample_key, None)
+                        continue
+                    matrix_samples = _instant_rows_to_matrix(rows)
+                    if not matrix_samples:
+                        sample.setdefault(sample_key, None)
+                        continue
+                    deployment_matrix, _ = aggregate_xpum(matrix_samples, allocations, dev_key, profile)
+                    agg_val = _latest_matrix_scalar(deployment_matrix)
+                    if agg_val is not None:
+                        sample[sample_key] = round(agg_val, 4)
+                    else:
+                        sample.setdefault(sample_key, None)
+
+                tier2_bundles: list[tuple[Any, dict[str, Any], dict[str, Any]]] = []
+                if self._serving_nodes and (
+                    sample.get("accelerator_util_pct") is None or sample.get("accelerator_power_watts") is None
+                ):
+                    tier2_specs: list[tuple[int, str, str]] = []
+                    tier2_meta: list[tuple[Any, dict[str, Any]]] = []
+                    for profile in self._hw_profiles:
+                        telemetry = getattr(profile, "telemetry", None)
+                        if telemetry is None or getattr(profile, "id", "") in self._device_allocations:
+                            continue
+                        x_queries = xpum_queries(profile)
+                        if not x_queries:
+                            continue
+                        sources_by_key = {
+                            DEVICE_RESULT_KEYS.get(sem, sem): src
+                            for sem, src in (telemetry.device_metric_sources or {}).items()
+                            if src and src.metric
+                        }
+                        prof_idx = len(tier2_meta)
+                        added = False
+                        for dev_key in ("gpu_utilization_percent", "gpu_power_watts"):
+                            if dev_key in x_queries and dev_key in sources_by_key:
+                                tier2_specs.append((prof_idx, dev_key, x_queries[dev_key]))
+                                added = True
+                        if added:
+                            tier2_meta.append((profile, sources_by_key))
+                    if tier2_specs:
+                        tier2_results = await asyncio.gather(
+                            *(_prom_query(client, spec[2]) for spec in tier2_specs),
+                            return_exceptions=True,
+                        )
+                        rows_by_prof: list[dict[str, Any]] = [{} for _ in tier2_meta]
+                        for (prof_idx, dev_key, _expr), rows in zip(tier2_specs, tier2_results, strict=True):
+                            rows_by_prof[prof_idx][dev_key] = rows
+                        for (profile, sources_by_key), prof_rows in zip(tier2_meta, rows_by_prof, strict=True):
+                            tier2_bundles.append((profile, sources_by_key, prof_rows))
         except Exception:
             return
-
-        results = all_results[: len(keys)]
-        pci_results = all_results[len(keys) :]
-
-        sample: dict[str, Any] = {"t": round(self._elapsed_seconds(), 2)}
-        for key, rows in zip(keys, results, strict=True):
-            if isinstance(rows, Exception) or not isinstance(rows, list):
-                sample[key] = None
-                continue
-            val = _scalar(rows)
-            if val is not None and key.startswith(("srv_", "prefill_ttft_", "prefill_e2e_")):
-                val = max(0.0, val)
-            sample[key] = round(val, 4) if val is not None else None
 
         if self._topology_mode == "disaggregated" and prefill_pods and decode_pods:
             for p_key, d_key, s_key in (
@@ -1159,22 +1288,14 @@ class LiveTelemetryCollector:
                 ):
                     sample[s_key] = round(float(p_val) + float(d_val), 4)
 
-        for (sample_key, dev_key, profile, allocations, _expr), rows in zip(pci_query_specs, pci_results, strict=True):
-            if sample.get(sample_key) is not None:
-                continue
-            if isinstance(rows, Exception) or not isinstance(rows, list):
-                sample.setdefault(sample_key, None)
-                continue
-            matrix_samples = _instant_rows_to_matrix(rows)
-            if not matrix_samples:
-                sample.setdefault(sample_key, None)
-                continue
-            deployment_matrix, _ = aggregate_xpum(matrix_samples, allocations, dev_key, profile)
-            agg_val = _latest_matrix_scalar(deployment_matrix)
-            if agg_val is not None:
-                sample[sample_key] = round(agg_val, 4)
-            else:
-                sample.setdefault(sample_key, None)
+        if tier2_bundles:
+            _apply_tier2_device_samples(
+                sample,
+                tier2_bundles,
+                self._serving_nodes,
+                self._node_aliases,
+                self._alloc_by_node,
+            )
 
         # Keep running/waiting as 0.0 when vLLM is reporting other metrics, and track availability
         self._prometheus_available = any(
@@ -1511,6 +1632,7 @@ class LiveTelemetryCollector:
                 "prefix_cache_hit_pct": item.get("prefix_cache_hit_pct"),
                 "accelerator_util_pct": item.get("accelerator_util_pct"),
                 "accelerator_power_watts": item.get("accelerator_power_watts"),
+                "nixl_transfer_bytes_per_second": item.get("nixl_transfer_bytes_per_second"),
             }
             for item in items
         ]
@@ -1718,6 +1840,7 @@ class LiveTelemetryCollector:
                 "accelerator_util_pct": latest_srv.get("accelerator_util_pct"),
                 "accelerator_power_watts": latest_srv.get("accelerator_power_watts"),
                 "accelerator_label": self._accelerator_label,
+                "nixl_transfer_bytes_per_second": latest_srv.get("nixl_transfer_bytes_per_second"),
             },
             "series": {
                 "client_throughput": client_throughput,
@@ -1737,6 +1860,7 @@ class LiveTelemetryCollector:
                 "warnings": list(self._warnings),
             },
             "target_deployments": list(self._target_deployments),
+            "prometheus_metrics": build_prometheus_metrics_descriptor(self._hw_profiles),
             "recent_logs": list(self._recent_logs)[-50:],
         }
 

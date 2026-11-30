@@ -293,8 +293,8 @@ def test_html_report_help_badges_and_csp_safety(sim_env: Path) -> None:
         forensics={"verdict": {"code": "healthy", "label": "Healthy"}},
     )
 
-    assert report_builder.REPORT_TEMPLATE_VERSION_MARKER == "<!-- lens-report-v42 -->"
-    assert "<!-- lens-report-v42 -->" in html_text
+    assert report_builder.REPORT_TEMPLATE_VERSION_MARKER == "<!-- lens-report-v79 -->"
+    assert "<!-- lens-report-v79 -->" in html_text
     assert _EXPECTED_CSP in html_text
     assert ".help-icon" in html_text
     assert ".tooltip.help-tip" in html_text
@@ -323,6 +323,7 @@ def test_html_report_help_badges_and_csp_safety(sim_env: Path) -> None:
         "TTFT (P50 / P90 / P99)",
         "TPOT (P50 / P90 / P99)",
         "Peak KV Cache Usage",
+        "Cached Input Token Share",
         "o-thr",
         "b-stage-breakdown",
         "Stage Share Summary",
@@ -1084,7 +1085,7 @@ async def test_legacy_html_without_v3_marker_triggers_rebuild(
     from llm_d_lens.simulation.reporting import builder as report_builder
     from llm_d_lens.simulation.telemetry_post import CLIENT_SERIES_SCHEMA_VERSION, FORENSICS_SCHEMA_VERSION
 
-    assert report_builder.REPORT_TEMPLATE_VERSION_MARKER == "<!-- lens-report-v42 -->"
+    assert report_builder.REPORT_TEMPLATE_VERSION_MARKER == "<!-- lens-report-v79 -->"
     task = _make_task("00000010")
     report_dir = Path(task.task_dir) / "artifacts" / "report"
     report_dir.mkdir(parents=True, exist_ok=True)
@@ -1429,8 +1430,8 @@ def test_html_report_v7_preserves_kv_block_eviction_and_residency_telemetry(sim_
         forensics={"verdict": {"code": "healthy", "label": "Healthy"}},
     )
 
-    assert report_builder.REPORT_TEMPLATE_VERSION_MARKER == "<!-- lens-report-v42 -->"
-    assert "<!-- lens-report-v42 -->" in html_text
+    assert report_builder.REPORT_TEMPLATE_VERSION_MARKER == "<!-- lens-report-v79 -->"
+    assert "<!-- lens-report-v79 -->" in html_text
     embedded = _extract_embedded_report_json(html_text)
     st = embedded["server_telemetry"]
     assert st["cache_config"]["kv_cache_metrics_enabled"] is True
@@ -1527,8 +1528,8 @@ def test_html_report_stacked_area_charts_and_prefill_decode_naming(sim_env: Path
         forensics={"verdict": {"code": "healthy", "label": "Healthy"}},
     )
 
-    assert report_builder.REPORT_TEMPLATE_VERSION_MARKER == "<!-- lens-report-v42 -->"
-    assert "<!-- lens-report-v42 -->" in html_text
+    assert report_builder.REPORT_TEMPLATE_VERSION_MARKER == "<!-- lens-report-v79 -->"
+    assert "<!-- lens-report-v79 -->" in html_text
     assert _EXPECTED_CSP in html_text
     assert ".tooltip.stack-tip" in html_text
     for forbidden in ("innerHTML", "outerHTML", "insertAdjacentHTML", "eval(", "fetch("):
@@ -1553,7 +1554,7 @@ def test_html_report_stacked_area_charts_and_prefill_decode_naming(sim_env: Path
 
     # All 4 charts wired to StackedAreaChart in bottom-to-top logical stacking order
     stage_layers_match = re.search(
-        r"function offlineStageAreaLayers\(source,\s*hasKvTransfer\)\s*\{(?P<body>.*?)\n  \}",
+        r"function offlineStageAreaLayers\(source,\s*hasKvTransfer,\s*options\)\s*\{(?P<body>.*?)\n  \}",
         charts_js,
         re.DOTALL,
     )
@@ -1561,11 +1562,12 @@ def test_html_report_stacked_area_charts_and_prefill_decode_naming(sim_env: Path
     stage_body = stage_layers_match.group("body")
     assert "function buildOfflineStageLatencyView(" in charts_js
     assert "StackedAreaChart(stageHost," in charts_js
-    stage_labels = re.findall(r'label:\s*"([^"]+)"', stage_body)
+    stage_labels = re.findall(r'label:\s*(?:"([^"]+)"|[^,}]+)', stage_body)
     assert "EPP Scheduling" in stage_labels
-    assert "Queue Time" in stage_labels
-    assert "Prefill Time" in stage_labels
-    assert "Decode Time" in stage_labels
+    assert "Prefill Queue" in stage_body and "Queue Wait" in stage_body
+    assert "Prefill Execution" in stage_labels
+    assert "Decode First-Token" in stage_labels
+    assert "Decode Generation" in stage_labels
     assert 'chartCard("Request Stage Latency Breakdown", stageWrap' in charts_js
 
     split_match = re.search(
@@ -1602,7 +1604,7 @@ def test_html_report_stacked_area_charts_and_prefill_decode_naming(sim_env: Path
     assert "Recomputed Prefix (%)" in html_text
 
     src_match = re.search(
-        r"StackedAreaChart\(srcTokHost,\s*\{(?P<body>.*?)\}\);\s*pageNode\.appendChild",
+        r"StackedAreaChart\(srcTokHost,\s*\{(?P<body>.*?)\}\);\s*(?://\s*#s-cache-turns|pageNode\.appendChild)",
         charts_js,
         re.DOTALL,
     )
@@ -1690,8 +1692,8 @@ def test_html_report_v9_token_flow_charts_full_width_and_csp(sim_env: Path) -> N
         forensics={"verdict": {"code": "healthy", "label": "Healthy"}},
     )
 
-    assert report_builder.REPORT_TEMPLATE_VERSION_MARKER == "<!-- lens-report-v42 -->"
-    assert "<!-- lens-report-v42 -->" in html_text
+    assert report_builder.REPORT_TEMPLATE_VERSION_MARKER == "<!-- lens-report-v79 -->"
+    assert "<!-- lens-report-v79 -->" in html_text
     assert _EXPECTED_CSP in html_text
     for forbidden in ("innerHTML", "outerHTML", "insertAdjacentHTML", "eval(", "fetch("):
         assert forbidden not in html_text
@@ -1947,8 +1949,8 @@ def test_html_report_v10_system_page_per_node_and_trimming(sim_env: Path) -> Non
         forensics={"verdict": {"code": "healthy", "label": "Healthy"}},
     )
 
-    assert report_builder.REPORT_TEMPLATE_VERSION_MARKER == "<!-- lens-report-v42 -->"
-    assert "<!-- lens-report-v42 -->" in html_text
+    assert report_builder.REPORT_TEMPLATE_VERSION_MARKER == "<!-- lens-report-v79 -->"
+    assert "<!-- lens-report-v79 -->" in html_text
     assert _EXPECTED_CSP in html_text
     for forbidden in ("innerHTML", "outerHTML", "insertAdjacentHTML", "eval(", "fetch("):
         assert forbidden not in html_text
@@ -2424,8 +2426,8 @@ def test_html_report_v11_slot_lanes_and_requests_swimlane(sim_env: Path) -> None
         server_telemetry=_sample_server_telemetry(),
         forensics={"verdict": {"code": "healthy", "label": "Healthy"}},
     )
-    assert report_builder.REPORT_TEMPLATE_VERSION_MARKER == "<!-- lens-report-v42 -->"
-    assert "<!-- lens-report-v42 -->" in html_text
+    assert report_builder.REPORT_TEMPLATE_VERSION_MARKER == "<!-- lens-report-v79 -->"
+    assert "<!-- lens-report-v79 -->" in html_text
     assert _EXPECTED_CSP in html_text
     for forbidden in ("innerHTML", "outerHTML", "insertAdjacentHTML", "eval(", "fetch("):
         assert forbidden not in html_text
@@ -2478,7 +2480,6 @@ def test_html_report_v11_slot_lanes_and_requests_swimlane(sim_env: Path) -> None
     for snippet in (
         '"Sessions over Time":',
         "One row per concurrent session slot · Requests packed into slots · a slot is reused once its last request finished",
-        "shaded span = warmup",
         "cold (<10%)",
         "partial (10–70%)",
         "warm (≥70%)",
@@ -2575,7 +2576,7 @@ function runCase(casePayload) {
   const res1 = await runCase(payload);
   for (const needle of [
     "Sessions over Time",
-    "One row per concurrent session slot · Requests packed into slots · a slot is reused once its last request finished · shaded span = warmup",
+    "One row per concurrent session slot · Requests packed into slots · a slot is reused once its last request finished",
     "2 slots at peak · 3 requests · 2 sessions",
     "cold (<10%)",
     "partial (10–70%)",
@@ -2739,8 +2740,8 @@ def test_html_report_v12_unified_fine_grained_svg_heatmap(sim_env: Path) -> None
         server_telemetry=_sample_server_telemetry(),
         forensics={"verdict": {"code": "healthy", "label": "Healthy"}},
     )
-    assert report_builder.REPORT_TEMPLATE_VERSION_MARKER == "<!-- lens-report-v42 -->"
-    assert "<!-- lens-report-v42 -->" in html_text
+    assert report_builder.REPORT_TEMPLATE_VERSION_MARKER == "<!-- lens-report-v79 -->"
+    assert "<!-- lens-report-v79 -->" in html_text
     assert _EXPECTED_CSP in html_text
     for forbidden in ("innerHTML", "outerHTML", "insertAdjacentHTML", "eval(", "fetch("):
         assert forbidden not in html_text
@@ -2950,11 +2951,15 @@ def test_html_report_v14_bottlenecks_stage_latency_breakdown(sim_env: Path) -> N
     charts_js = assets_dir.joinpath("report_charts.js").read_text(encoding="utf-8")
 
     # 1. Template version, subnav order, and valid CSS theme variables
-    assert report_builder.REPORT_TEMPLATE_VERSION_MARKER == "<!-- lens-report-v42 -->"
-    assert "<!-- lens-report-v42 -->" in template_html
-    b_stage_pos = template_html.find('<a href="#b-stage-breakdown" data-page="bottlenecks">Stage Latency</a>')
-    b_ttft_pos = template_html.find('<a href="#b-ttft-decomp" data-page="bottlenecks">TTFT Decomposition</a>')
-    assert b_stage_pos != -1 and b_ttft_pos != -1 and b_stage_pos < b_ttft_pos
+    assert report_builder.REPORT_TEMPLATE_VERSION_MARKER == "<!-- lens-report-v79 -->"
+    assert "<!-- lens-report-v79 -->" in template_html
+    b_verdict_pos = template_html.find('<a href="#b-verdict" data-page="bottlenecks">Verdict &amp; Findings</a>')
+    s_lat_pos = template_html.find('<a href="#s-latency" data-page="serving">Latency &amp; Stage Breakdown</a>')
+    s_ttft_pos = template_html.find('<a href="#s-ttft-decomp" data-page="serving">TTFT Decomposition</a>')
+    s_sat_pos = template_html.find('<a href="#s-saturation" data-page="serving">Saturation Timeline</a>')
+    assert b_verdict_pos != -1
+    assert "#b-stage-breakdown" not in template_html
+    assert s_lat_pos != -1 and s_ttft_pos != -1 and s_sat_pos != -1 and s_lat_pos < s_ttft_pos < s_sat_pos
     for css_cls in (".stage-controls", ".stage-share-grid", ".stage-share-card", ".stage-shift-note"):
         assert css_cls in template_html
     assert "var(--card)" not in template_html
@@ -2988,7 +2993,7 @@ def test_html_report_v14_bottlenecks_stage_latency_breakdown(sim_env: Path) -> N
             "severity": "info",
             "reason": "Decode dominates E2E latency.",
             "evidence": [
-                "Elevated TPOT (tpot_p90_ms: 48.0 ms/tok)",
+                "Elevated TPOT (tpot_p90_ms: 48.0 ms)",
                 "Stage Breakdown (P50): Decode Time 82.4% of E2E (820 ms)",
             ],
         },
@@ -2999,7 +3004,7 @@ def test_html_report_v14_bottlenecks_stage_latency_breakdown(sim_env: Path) -> N
                 "category": "Decode",
                 "title": "Elevated TPOT",
                 "metric": "tpot_p90_ms",
-                "value": "48.0 ms/tok",
+                "value": "48.0 ms",
                 "evidence": [{"metric": "Decode Share", "value": "82.4%"}],
                 "tab": "serving",
             }
@@ -3103,7 +3108,7 @@ def test_html_report_v14_bottlenecks_stage_latency_breakdown(sim_env: Path) -> N
         server_telemetry=_sample_server_telemetry(),
         forensics=forensics_payload,
     )
-    assert "<!-- lens-report-v42 -->" in html_text
+    assert "<!-- lens-report-v79 -->" in html_text
     assert _EXPECTED_CSP in html_text
     for forbidden in ("innerHTML", "outerHTML", "insertAdjacentHTML", "eval(", "fetch("):
         assert forbidden not in html_text
@@ -3224,48 +3229,50 @@ function findAll(root, pred) {
   return res;
 }
 (async () => {
-  // Server-telemetry case
+  // Server-telemetry case (consolidated into Serving #s-latency)
   const res1 = await runCase(payload);
   const bPage = res1.root.children.find((n) => n.getAttribute("data-page") === "bottlenecks");
   const sPage = res1.root.children.find((n) => n.getAttribute("data-page") === "serving");
   const oPage = res1.root.children.find((n) => n.getAttribute("data-page") === "overview");
-  const stageSec = findAll(bPage, (n) => n.getAttribute("id") === "b-stage-breakdown")[0];
-  if (!stageSec) throw new Error("Missing #b-stage-breakdown section");
+  const stageSec = findAll(sPage, (n) => n.getAttribute("id") === "s-latency")[0];
+  if (!stageSec) throw new Error("Missing #s-latency section");
+  if (findAll(bPage, (n) => n.getAttribute("id") === "b-stage-breakdown")[0]) {
+    throw new Error("#b-stage-breakdown must not render in pure bottlenecks page");
+  }
   const secText1 = res1.findText(stageSec);
   if (res1.findText(bPage).includes("[object Object]")) throw new Error("Array finding.evidence rendered [object Object]");
   for (const needle of [
     "Request Stage Latency Breakdown",
-    "Dominant E2E: Decode Time · 82.40%",
-    "Dominant TTFT: Prefill Time · 80%",
+    "Dominant E2E: Decode Generation · 82.40%",
+    "Dominant TTFT: Prefill Execution · 80%",
     "Peak Shift",
     "Peak window at t=145s shifted dominant stage from Decode Time to Queue Time",
     "Stage Share Summary",
     "82.40% of E2E",
-    "Serving · Latency ->",
   ]) {
     if (!secText1.includes(needle)) throw new Error("Missing P50 stage text: " + needle);
+  }
+  if (secText1.includes("Serving · Latency ->")) {
+    throw new Error("Redundant Serving · Latency -> button must be dropped after consolidation");
   }
   const p90Btn = findAll(stageSec, (n) => n.tagName === "BUTTON" && n.textContent === "P90")[0];
   if (!p90Btn) throw new Error("Missing P90 toggle button");
   p90Btn.dispatchEvent("click", {});
   const secTextP90 = res1.findText(stageSec);
-  if (!secTextP90.includes("Dominant E2E: Queue Time · 50%")) {
+  if (!secTextP90.includes("Dominant E2E: Queue Wait · 50%")) {
     throw new Error("Expected P90 toggle to update Dominant E2E badge, got:\n" + secTextP90);
   }
   if (!secTextP90.includes("80% of TTFT")) {
-    throw new Error("Expected P90 toggle to update Queue Time TTFT share, got:\n" + secTextP90);
+    throw new Error("Expected P90 toggle to update Queue Wait TTFT share, got:\n" + secTextP90);
   }
-  const jumpBtn = findAll(stageSec, (n) => n.tagName === "BUTTON" && n.textContent === "Serving · Latency ->")[0];
-  jumpBtn.dispatchEvent("click", {});
-  if (!sPage.className.includes("active")) throw new Error("Expected Serving · Latency -> button to activate serving page");
 
-  // Overview evidence bullet fallback (idx=1 has no findings[1]) jumps to bottlenecks
+  // Overview Stage Breakdown evidence bullet jumps to serving#s-latency
   const evBtns = findAll(oPage, (n) => n.className === "evidence-btn");
   if (evBtns.length < 2) throw new Error("Expected 2 overview evidence buttons");
   evBtns[1].dispatchEvent("click", {});
-  if (!bPage.className.includes("active")) throw new Error("Expected Stage Breakdown evidence bullet to activate bottlenecks page");
+  if (!sPage.className.includes("active")) throw new Error("Expected Stage Breakdown evidence bullet to activate serving page");
 
-  // Client-fallback case (server unavailable -> hides Serving · Latency -> button, and P90 null dominant hides badge)
+  // Client-fallback case (server unavailable -> renders #s-latency client fallback, and P90 null dominant hides badge)
   const clientPayload = JSON.parse(JSON.stringify(payload));
   clientPayload.server_telemetry = { status: "unavailable", available: false, series: [], summary: {} };
   clientPayload.forensics.stage_latency_breakdown = {
@@ -3298,16 +3305,16 @@ function findAll(root, pred) {
     series: [{ t: 5.0, ttft_ms: 180.0, decode_ms: 720.0, ttft_p90_ms: 900.0, decode_p90_ms: 600.0 }],
   };
   const resClient = await runCase(clientPayload);
-  const bClient = resClient.root.children.find((n) => n.getAttribute("data-page") === "bottlenecks");
-  const stageClient = findAll(bClient, (n) => n.getAttribute("id") === "b-stage-breakdown")[0];
+  const sClient = resClient.root.children.find((n) => n.getAttribute("data-page") === "serving");
+  const stageClient = findAll(sClient, (n) => n.getAttribute("id") === "s-latency")[0];
   const clientText = resClient.findText(stageClient);
   if (clientText.includes("Serving · Latency ->")) {
     throw new Error("Client-only report must not show Serving · Latency -> button");
   }
-  if (!clientText.includes("Dominant E2E: Decode Time · 80%")) {
-    throw new Error("Expected P50 Dominant E2E badge on client-fallback before P90 toggle");
+  if (!clientText.includes("Dominant E2E: Decode Generation (Est.) · 80%")) {
+    throw new Error("Expected P50 Dominant E2E badge on client-fallback before P90 toggle, got:\n" + clientText);
   }
-  if (!clientText.includes("Client TTFT (Unattributed)") || !clientText.includes("Decode Time (Est.)")) {
+  if (!clientText.includes("Client TTFT (Unattributed)") || !clientText.includes("Decode Generation (Est.)")) {
     throw new Error("Expected client-fallback labels in stage share summary");
   }
   const clientP90Btn = findAll(stageClient, (n) => n.tagName === "BUTTON" && n.textContent === "P90")[0];
@@ -3351,8 +3358,8 @@ def test_html_report_v15_help_formulas_engine_agnostic_and_dom_safety(sim_env: P
     charts_js = assets_dir.joinpath("report_charts.js").read_text(encoding="utf-8")
 
     # 1. Version marker, CSS classes, widened tooltip max-width, and zero unsafe DOM sinks
-    assert report_builder.REPORT_TEMPLATE_VERSION_MARKER == "<!-- lens-report-v42 -->"
-    assert "<!-- lens-report-v42 -->" in template_html
+    assert report_builder.REPORT_TEMPLATE_VERSION_MARKER == "<!-- lens-report-v79 -->"
+    assert "<!-- lens-report-v79 -->" in template_html
     assert "max-width: 360px" in template_html
     for css_cls in (".help-tip-formula-wrap", ".help-tip-formula-label", ".help-tip-formula"):
         assert css_cls in template_html
@@ -3413,6 +3420,10 @@ process.stdout.write(JSON.stringify({ texts: ctx.HELP_TEXTS, formulas: ctx.HELP_
 
     assert len(help_texts) >= 120
     forbidden_re = re.compile(r"(vllm:|sglang:|trtllm:|--kv-cache-metrics-sample|\bvllm\b)", re.IGNORECASE)
+    formula_forbidden_re = re.compile(
+        r"(sglang:|trtllm:|--kv-cache-metrics-sample|\bGPU\b|DCGM_FI_|hw_gpu_|hw_memory_|hw_power_|hw_temperature_|xpum_|rocm_smi_|habana_)",
+        re.IGNORECASE,
+    )
     for key, prose in help_texts.items():
         assert isinstance(prose, str) and prose.strip(), f"Empty HELP_TEXTS[{key!r}]"
         assert not forbidden_re.search(prose), f"Forbidden engine-specific term in HELP_TEXTS[{key!r}]: {prose!r}"
@@ -3420,8 +3431,8 @@ process.stdout.write(JSON.stringify({ texts: ctx.HELP_TEXTS, formulas: ctx.HELP_
     for key, formula in help_formulas.items():
         assert key in help_texts, f"Orphaned HELP_FORMULAS key not in HELP_TEXTS: {key!r}"
         assert isinstance(formula, str) and formula.strip(), f"Empty HELP_FORMULAS[{key!r}]"
-        assert not forbidden_re.search(formula), (
-            f"Forbidden engine-specific term in HELP_FORMULAS[{key!r}]: {formula!r}"
+        assert not formula_forbidden_re.search(formula), (
+            f"Forbidden term or hardcoded device metric in HELP_FORMULAS[{key!r}]: {formula!r}"
         )
 
     missing_formulas = [k for k in help_texts if k not in static_metadata_allowlist and k not in help_formulas]
@@ -3448,7 +3459,7 @@ process.stdout.write(JSON.stringify({ texts: ctx.HELP_TEXTS, formulas: ctx.HELP_
             "routing_vs_cache": {"epp_expected_hit_pct": 85.0, "vllm_actual_hit_pct": 70.0, "gap_pct": 15.0},
         },
     )
-    assert "<!-- lens-report-v42 -->" in html_text
+    assert "<!-- lens-report-v79 -->" in html_text
     embedded = _extract_embedded_report_json(html_text)
     charts_js_path = Path(str(assets_dir.joinpath("report_charts.js")))
 
@@ -3619,10 +3630,11 @@ const src = fs.readFileSync(process.argv[1], "utf8").replace(
     throw new Error("makeSection('o-thr') failed to render o-thr formula");
   }
 
-  // Trigger every rendered .help-icon across all 6 pages and verify zero hardcoded engine metric names
+  // Trigger every rendered .help-icon across all 6 pages and verify neutral prose and zero hardcoded vendor metrics
   const allIcons = findAll(ids["report-root"], (n) => n.className === "help-icon");
   if (allIcons.length < 30) throw new Error("Expected >= 30 rendered help icons across report, got " + allIcons.length);
   const forbiddenRe = /(vllm:|sglang:|trtllm:|--kv-cache-metrics-sample|\bvllm\b)/i;
+  const formulaForbiddenRe = /(sglang:|trtllm:|--kv-cache-metrics-sample|\bGPU\b|DCGM_FI_|hw_gpu_|hw_memory_|hw_power_|hw_temperature_|xpum_|rocm_smi_|habana_)/i;
   let formulaCount = 0;
   for (const icon of allIcons) {
     icon.dispatchEvent("mouseenter", { clientX: 50, clientY: 50 });
@@ -3636,8 +3648,8 @@ const src = fs.readFileSync(process.argv[1], "utf8").replace(
     }
     if (formEl) {
       formulaCount += 1;
-      if (forbiddenRe.test(formEl.textContent)) {
-        throw new Error("Forbidden engine term in rendered formula for " + icon.getAttribute("aria-label") + ": " + formEl.textContent);
+      if (formulaForbiddenRe.test(formEl.textContent)) {
+        throw new Error("Forbidden term in rendered formula for " + icon.getAttribute("aria-label") + ": " + formEl.textContent);
       }
     }
   }
@@ -3708,8 +3720,8 @@ def test_render_html_report_log_severity_classifier_and_highlighting(sim_env: Pa
         forensics={"verdict": {"code": "healthy", "label": "Healthy", "severity": "info"}},
     )
     assert "supersecret-indented-token" not in html_text
-    assert report_builder.REPORT_TEMPLATE_VERSION_MARKER == "<!-- lens-report-v42 -->"
-    assert "<!-- lens-report-v42 -->" in html_text
+    assert report_builder.REPORT_TEMPLATE_VERSION_MARKER == "<!-- lens-report-v79 -->"
+    assert "<!-- lens-report-v79 -->" in html_text
     assert ".log-line-err { color: var(--crit); }" in html_text
     assert ".log-line-warn { color: var(--warn); }" in html_text
     for forbidden in ("innerHTML", "outerHTML", "insertAdjacentHTML", "eval(", "fetch("):
@@ -4088,8 +4100,8 @@ def test_render_html_report_warmup_and_drain_boundary_labels(sim_env: Path) -> N
         server_telemetry=_sample_server_telemetry(),
         forensics={"verdict": {"code": "healthy", "label": "Healthy"}},
     )
-    assert report_builder.REPORT_TEMPLATE_VERSION_MARKER == "<!-- lens-report-v42 -->"
-    assert "<!-- lens-report-v42 -->" in html_text
+    assert report_builder.REPORT_TEMPLATE_VERSION_MARKER == "<!-- lens-report-v79 -->"
+    assert "<!-- lens-report-v79 -->" in html_text
     for forbidden in ("innerHTML", "outerHTML", "insertAdjacentHTML", "eval(", "document.write"):
         assert forbidden not in html_text
 
@@ -4452,8 +4464,8 @@ def test_html_report_v20_serving_flow_banner_and_grafana_subtitle_cleanup(sim_en
         server_telemetry=server_with_pods,
         forensics={"verdict": {"code": "healthy", "label": "Healthy"}},
     )
-    assert report_builder.REPORT_TEMPLATE_VERSION_MARKER == "<!-- lens-report-v42 -->"
-    assert "<!-- lens-report-v42 -->" in html_with_pods
+    assert report_builder.REPORT_TEMPLATE_VERSION_MARKER == "<!-- lens-report-v79 -->"
+    assert "<!-- lens-report-v79 -->" in html_with_pods
 
     html_no_pods = render_html_report(
         task,
@@ -4646,8 +4658,8 @@ def test_html_report_v21_configured_concurrency_reference_line(sim_env: Path) ->
         server_telemetry=_sample_server_telemetry(),
         forensics={"verdict": {"code": "healthy", "label": "Healthy"}},
     )
-    assert report_builder.REPORT_TEMPLATE_VERSION_MARKER == "<!-- lens-report-v42 -->"
-    assert "<!-- lens-report-v42 -->" in html_conc
+    assert report_builder.REPORT_TEMPLATE_VERSION_MARKER == "<!-- lens-report-v79 -->"
+    assert "<!-- lens-report-v79 -->" in html_conc
     for forbidden in ("innerHTML", "outerHTML", "insertAdjacentHTML", "eval(", "document.write"):
         assert forbidden not in html_conc
 
@@ -4888,11 +4900,11 @@ def test_html_report_v22_saturation_timeline_and_cache_routing_grid(sim_env: Pat
 
     from llm_d_lens.simulation.reporting import builder as report_builder
 
-    assert report_builder.REPORT_TEMPLATE_VERSION_MARKER == "<!-- lens-report-v42 -->"
+    assert report_builder.REPORT_TEMPLATE_VERSION_MARKER == "<!-- lens-report-v79 -->"
     assets_dir = importlib.resources.files("llm_d_lens.simulation.reporting").joinpath("assets")
     template_html = assets_dir.joinpath("report_template.html").read_text(encoding="utf-8")
     charts_js = assets_dir.joinpath("report_charts.js").read_text(encoding="utf-8")
-    assert "<!-- lens-report-v42 -->" in template_html
+    assert "<!-- lens-report-v79 -->" in template_html
     for css_cls in (
         ".sat-role-card",
         ".sat-state-bar",
@@ -4902,10 +4914,10 @@ def test_html_report_v22_saturation_timeline_and_cache_routing_grid(sim_env: Pat
     ):
         assert css_cls in template_html
 
-    # Engine-agnostic check for b-timeline HELP_TEXTS / HELP_FORMULAS
-    b_tl_text = re.search(r'"b-timeline":\s*"([^"]+)"', charts_js)
-    assert b_tl_text is not None
-    assert not re.search(r"(vllm:|sglang:|trtllm:|\bvllm\b|\bGPU\b)", b_tl_text.group(1), re.IGNORECASE)
+    # Engine-agnostic check for s-saturation / b-timeline HELP_TEXTS
+    s_sat_text = re.search(r'"s-saturation":\s*"([^"]+)"', charts_js)
+    assert s_sat_text is not None
+    assert not re.search(r"(vllm:|sglang:|trtllm:|\bvllm\b|\bGPU\b)", s_sat_text.group(1), re.IGNORECASE)
 
     # Case 1: Disaggregated P/D + EPP (flat timeline_buckets), Warmup + Drain boundaries
     task_disagg = _make_task(
@@ -5044,7 +5056,7 @@ def test_html_report_v22_saturation_timeline_and_cache_routing_grid(sim_env: Pat
         server_telemetry=_sample_server_telemetry(),
         forensics=forensics_disagg,
     )
-    assert "<!-- lens-report-v42 -->" in html_disagg
+    assert "<!-- lens-report-v79 -->" in html_disagg
     for forbidden in ("innerHTML", "outerHTML", "insertAdjacentHTML", "eval(", "document.write"):
         assert forbidden not in html_disagg
 
@@ -5332,22 +5344,20 @@ function hasClass(n, cls) {
 }
 
 (async () => {
-  // 1. Disaggregated P/D + EPP + side-by-side #b-cache-turns / #b-routing
+  // 1. Disaggregated P/D + EPP + migrated #s-saturation / #s-routing / #s-cache-turns on Serving
   const { root: r1, tooltip: tip1 } = await runCase(cases.disagg);
-  const bPage1 = r1.children.find((n) => n.getAttribute("data-page") === "bottlenecks");
-  assert(bPage1, "Missing bottlenecks page");
+  const sPage1 = r1.children.find((n) => n.getAttribute("data-page") === "serving");
+  assert(sPage1, "Missing serving page");
 
-  // Task t80: #b-cache-turns and #b-routing share a single .grid-2 parent
-  const grids1 = findAll(bPage1, (n) => hasClass(n, "grid-2"));
-  const cacheRoutingGrid = grids1.find((g) => {
-    const childIds = (g.children || []).map((c) => c.getAttribute("id"));
-    return childIds.includes("b-cache-turns") && childIds.includes("b-routing");
-  });
-  assert(cacheRoutingGrid, "Expected #b-cache-turns and #b-routing inside a single .grid-2 container");
+  const sKvReuse1 = findAll(sPage1, (n) => n.getAttribute("id") === "s-kvreuse")[0];
+  const sCacheTurns1 = findAll(sKvReuse1, (n) => n.getAttribute("id") === "s-cache-turns")[0];
+  const sRouting1 = findAll(sPage1, (n) => n.getAttribute("id") === "s-routing")[0];
+  assert(sCacheTurns1, "Expected #s-cache-turns inside #s-kvreuse");
+  assert(sRouting1, "Expected #s-routing on serving page");
 
-  // Task t79: #b-timeline disaggregated P/D + EPP
-  const tlSec1 = findAll(bPage1, (n) => n.getAttribute("id") === "b-timeline")[0];
-  assert(tlSec1, "Missing #b-timeline section");
+  // Task t79: #s-saturation disaggregated P/D + EPP
+  const tlSec1 = findAll(sPage1, (n) => n.getAttribute("id") === "s-saturation")[0];
+  assert(tlSec1, "Missing #s-saturation section");
   const eppBadge1 = findAll(tlSec1, (n) => n.getAttribute("data-epp-health") != null)[0];
   assert(eppBadge1 && nodeText(eppBadge1) === "EPP Router: Healthy", `Expected EPP Router: Healthy chip, got ${eppBadge1 && nodeText(eppBadge1)}`);
 
@@ -5360,6 +5370,7 @@ function hasClass(n, cls) {
   const decodeCard = roleCards1[1];
   const decodeText = nodeText(decodeCard);
   assert(decodeText.includes("Evicting"), "Decode worst-state badge should be Evicting");
+  assert(decodeText.includes("Peak Running:") && decodeText.includes("8 reqs"), `Missing Peak Running KPI in decode card: ${decodeText}`);
   assert(decodeText.includes("Peak Waiting:") && decodeText.includes("4 reqs"), `Missing Peak Waiting KPI in decode card: ${decodeText}`);
   assert(decodeText.includes("Peak KV Cache:") && decodeText.includes("96%"), `Missing Peak KV Cache KPI in decode card: ${decodeText}`);
   assert(decodeText.includes("Preemptions:") && decodeText.includes("2"), `Missing Preemptions KPI in decode card: ${decodeText}`);
@@ -5386,16 +5397,19 @@ function hasClass(n, cls) {
   assert(overlay, "Missing hover overlay rect");
   overlay.dispatchEvent("mousemove", { clientX: 320, clientY: 100 });
   assert(tip1.style.display === "block", "Tooltip must display on hover");
-  assert(tip1.textContent.includes("Decode") && tip1.textContent.includes("Status:") && tip1.textContent.includes("KV Cache:"), `Unexpected hover tooltip: ${tip1.textContent}`);
+  assert(tip1.textContent.includes("Decode") && tip1.textContent.includes("Status:") && tip1.textContent.includes("Peak Running:") && tip1.textContent.includes("Peak Waiting:") && tip1.textContent.includes("KV Cache:"), `Unexpected hover tooltip: ${tip1.textContent}`);
   overlay.dispatchEvent("mouseleave", {});
   assert(tip1.style.display === "none", "Tooltip must hide on mouseleave");
 
-  // 2. Nested { roles } single worker role + EPP failed
+  // 2. Nested { roles } single worker role + legacy EPP error with 2% run error rate heals to Healthy
   const { root: r2 } = await runCase(cases.worker);
-  const bPage2 = r2.children.find((n) => n.getAttribute("data-page") === "bottlenecks");
-  const tlSec2 = findAll(bPage2, (n) => n.getAttribute("id") === "b-timeline")[0];
+  const sPage2 = r2.children.find((n) => n.getAttribute("data-page") === "serving");
+  const tlSec2 = findAll(sPage2, (n) => n.getAttribute("id") === "s-saturation")[0];
   const eppBadge2 = findAll(tlSec2, (n) => n.getAttribute("data-epp-health") != null)[0];
-  assert(eppBadge2 && nodeText(eppBadge2) === "EPP Router: 3 failed", `Expected EPP Router: 3 failed, got ${eppBadge2 && nodeText(eppBadge2)}`);
+  assert(eppBadge2 && nodeText(eppBadge2) === "EPP Router: Healthy", `Expected EPP Router: Healthy after self-healing, got ${eppBadge2 && nodeText(eppBadge2)}`);
+  const clientFailed2 = findAll(tlSec2, (n) => n.getAttribute("data-client-failed") === "true");
+  assert(clientFailed2.length === 1 && nodeText(clientFailed2[0]) === "Client Failed: 2 / 100 (2%)",
+    `Expected Client Failed: 2 / 100 (2%), got ${clientFailed2[0] && nodeText(clientFailed2[0])}`);
   const roleCards2 = findAll(tlSec2, (n) => hasClass(n, "sat-role-card"));
   assert(roleCards2.length === 1 && roleCards2[0].getAttribute("data-role") === "worker", "Expected single full-width worker card");
   const workerGrid = findAll(tlSec2, (n) => hasClass(n, "grid-2"));
@@ -5403,8 +5417,8 @@ function hasClass(n, cls) {
 
   // 3. Client-only fallback
   const { root: r3 } = await runCase(cases.clientOnly);
-  const bPage3 = r3.children.find((n) => n.getAttribute("data-page") === "bottlenecks");
-  const tlSec3 = findAll(bPage3, (n) => n.getAttribute("id") === "b-timeline")[0];
+  const sPage3 = r3.children.find((n) => n.getAttribute("data-page") === "serving");
+  const tlSec3 = findAll(sPage3, (n) => n.getAttribute("id") === "s-saturation")[0];
   const fallbackNotice = findAll(tlSec3, (n) => n.getAttribute("data-client-fallback") === "true")[0];
   assert(fallbackNotice, "Expected client-only fallback notice");
   assert(nodeText(fallbackNotice).includes("Failed Requests: 4"), "Expected failed request count in client fallback");
@@ -5413,8 +5427,8 @@ function hasClass(n, cls) {
 
   // 4. Sparse role + single-bucket start === end + non-numeric bucket_index + all-null KV
   const { root: r4 } = await runCase(cases.edge);
-  const bPage4 = r4.children.find((n) => n.getAttribute("data-page") === "bottlenecks");
-  const tlSec4 = findAll(bPage4, (n) => n.getAttribute("id") === "b-timeline")[0];
+  const sPage4 = r4.children.find((n) => n.getAttribute("data-page") === "serving");
+  const tlSec4 = findAll(sPage4, (n) => n.getAttribute("id") === "s-saturation")[0];
   const prefillCard4 = findAll(tlSec4, (n) => n.getAttribute("data-role") === "prefill")[0];
   const decodeCard4 = findAll(tlSec4, (n) => n.getAttribute("data-role") === "decode")[0];
   assert(prefillCard4 && decodeCard4, "Expected both prefill and decode cards in sparse-role edge case");
@@ -5474,8 +5488,8 @@ function hasClass(n, cls) {
 
   // 5. EPP-only fallback: both header controls and fallback notice retain separate EPP badges (no DOM node detach)
   const { root: r5 } = await runCase(cases.eppOnly);
-  const bPage5 = r5.children.find((n) => n.getAttribute("data-page") === "bottlenecks");
-  const tlSec5 = findAll(bPage5, (n) => n.getAttribute("id") === "b-timeline")[0];
+  const sPage5 = r5.children.find((n) => n.getAttribute("data-page") === "serving");
+  const tlSec5 = findAll(sPage5, (n) => n.getAttribute("id") === "s-saturation")[0];
   const eppBadges5 = findAll(tlSec5, (n) => n.getAttribute("data-epp-health") != null);
   assert(eppBadges5.length === 2, `Expected 2 distinct EPP badges (header + fallback notice), got ${eppBadges5.length}`);
   const eppNotice5 = findAll(tlSec5, (n) => n.getAttribute("data-epp-only") === "true")[0];
@@ -5514,11 +5528,11 @@ def test_html_report_v23_serving_slo_and_kv_tier_share(sim_env: Path) -> None:
 
     from llm_d_lens.simulation.reporting import builder as report_builder
 
-    assert report_builder.REPORT_TEMPLATE_VERSION_MARKER == "<!-- lens-report-v42 -->"
+    assert report_builder.REPORT_TEMPLATE_VERSION_MARKER == "<!-- lens-report-v79 -->"
     assets_dir = importlib.resources.files("llm_d_lens.simulation.reporting").joinpath("assets")
     template_html = assets_dir.joinpath("report_template.html").read_text(encoding="utf-8")
     charts_js = assets_dir.joinpath("report_charts.js").read_text(encoding="utf-8")
-    assert "<!-- lens-report-v42 -->" in template_html
+    assert "<!-- lens-report-v79 -->" in template_html
     for css_cls in (".kv-tier-grid", ".kv-tier-pill", ".kv-tier-head", ".kv-tier-val", ".kv-tier-sub"):
         assert css_cls in template_html
     for token in (
@@ -5534,10 +5548,14 @@ def test_html_report_v23_serving_slo_and_kv_tier_share(sim_env: Path) -> None:
         assert len(matches) == 2, (
             f"Expected both HELP_TEXTS and HELP_FORMULAS entries for {help_title}, got {len(matches)}"
         )
-        for entry in matches:
-            assert not re.search(r"(vllm:|sglang:|trtllm:|\bvllm\b)", entry, re.IGNORECASE), (
-                f"Help entry for {help_title} must be engine-agnostic: {entry!r}"
-            )
+        prose_entry, formula_entry = matches[0], matches[1]
+        assert not re.search(r"(vllm:|sglang:|trtllm:|\bvllm\b)", prose_entry, re.IGNORECASE), (
+            f"HELP_TEXTS entry for {help_title} must be engine-agnostic: {prose_entry!r}"
+        )
+        assert "vllm:kv_cache_usage_perc" in formula_entry, (
+            f"HELP_FORMULAS entry for {help_title} must reference vllm:kv_cache_usage_perc: {formula_entry!r}"
+        )
+        assert not re.search(r"(sglang:|trtllm:)", formula_entry, re.IGNORECASE)
 
     def _base_server(series, *, cache_config=None, summary=None):
         return {
@@ -5631,7 +5649,7 @@ def test_html_report_v23_serving_slo_and_kv_tier_share(sim_env: Path) -> None:
             }
         },
     )
-    assert "<!-- lens-report-v42 -->" in html_slo
+    assert "<!-- lens-report-v79 -->" in html_slo
     for forbidden in ("innerHTML", "outerHTML", "insertAdjacentHTML", "eval(", "document.write"):
         assert forbidden not in html_slo
     embedded_slo = json.loads(
@@ -5812,7 +5830,7 @@ async function runCase(payload) {
   const sLat = findAll(sPage, (n) => n.getAttribute("id") === "s-latency")[0];
   assert(sLat, "Missing #s-latency");
   const sLatCard = findAll(sLat, (n) => nodeText(n).includes("Server Latency Percentiles over Time"))
-    .find((n) => findAll(n, (c) => c.tagName === "BUTTON").length === 3);
+    .find((n) => findAll(n, (c) => c.tagName === "BUTTON" && !hasClass(c, "chart-zoom-btn")).length === 3);
   assert(sLatCard, "Missing Server Latency Percentiles over Time card with 3 mode buttons");
 
   function verifySloCard(card, expectedTab, expectedSloText, expectedLegendSub) {
@@ -5853,7 +5871,7 @@ async function runCase(payload) {
   const { root: rNoSlo } = await runCase(cases.noSlo);
   const sPageNo = rNoSlo.children.find((n) => n.getAttribute("data-page") === "serving");
   const sLatNo = findAll(sPageNo, (n) => n.getAttribute("id") === "s-latency")[0];
-  const sLatCardNo = findAll(sLatNo, (n) => findAll(n, (c) => c.tagName === "BUTTON").length === 3)[0];
+  const sLatCardNo = findAll(sLatNo, (n) => findAll(n, (c) => c.tagName === "BUTTON" && !hasClass(c, "chart-zoom-btn")).length === 3)[0];
   for (const tab of ["TTFT", "TPOT", "E2E"]) {
     const btn = findAll(sLatCardNo, (c) => c.tagName === "BUTTON" && nodeText(c) === tab)[0];
     btn.dispatchEvent("click", {});
@@ -5993,9 +6011,9 @@ def test_html_report_v25_pd_stage_latency_ttft_decomp_and_client_fallback(sim_en
 
     assert REPORT_SCHEMA_VERSION >= 9
     assert CLIENT_SERIES_SCHEMA_VERSION >= 9
-    assert FORENSICS_SCHEMA_VERSION == 8
+    assert FORENSICS_SCHEMA_VERSION >= 8
     assert SERVER_TELEMETRY_SCHEMA_VERSION >= 8
-    assert report_builder.REPORT_TEMPLATE_VERSION_MARKER == "<!-- lens-report-v42 -->"
+    assert report_builder.REPORT_TEMPLATE_VERSION_MARKER == "<!-- lens-report-v79 -->"
 
     node_bin = shutil.which("node")
     if not node_bin:
@@ -6005,7 +6023,7 @@ def test_html_report_v25_pd_stage_latency_ttft_decomp_and_client_fallback(sim_en
     charts_js = assets_dir.joinpath("report_charts.js").read_text(encoding="utf-8")
     charts_js_path = Path(str(assets_dir.joinpath("report_charts.js")))
 
-    # Verify all HELP_TEXTS / HELP_FORMULAS values are engine-agnostic and required keys exist
+    # Verify HELP_TEXTS prose is engine-agnostic while HELP_FORMULAS cites Prometheus metrics with zero vendor leaks
     for block_name in ("HELP_TEXTS", "HELP_FORMULAS"):
         m = re.search(rf"const {block_name} = \{{(?P<body>.*?)\n  \}};", charts_js, re.DOTALL)
         assert m is not None, f"Could not locate {block_name} in report_charts.js"
@@ -6013,9 +6031,16 @@ def test_html_report_v25_pd_stage_latency_ttft_decomp_and_client_fallback(sim_en
             if ":" not in line:
                 continue
             _, val_part = line.split(":", 1)
-            assert not re.search(r"\b(vllm|sglang|trtllm)\b", val_part, re.IGNORECASE), (
-                f"{block_name} entry value must be engine-agnostic: {line!r}"
-            )
+            if block_name == "HELP_TEXTS":
+                assert not re.search(r"\b(vllm|sglang|trtllm)\b", val_part, re.IGNORECASE), (
+                    f"{block_name} entry value must be engine-agnostic: {line!r}"
+                )
+            else:
+                assert not re.search(
+                    r"(sglang:|trtllm:|--kv-cache-metrics-sample|DCGM_FI_|hw_gpu_|hw_memory_|hw_power_|hw_temperature_|xpum_|rocm_smi_|habana_)",
+                    val_part,
+                    re.IGNORECASE,
+                ), f"{block_name} entry leaked forbidden term: {line!r}"
     for required_help in (
         "Stage P50 (KV Transfer / P/D TTFT / Decode Est.)",
         "Stage P50 (Queue / Prefill / Decode)",
@@ -6090,19 +6115,34 @@ def test_html_report_v25_pd_stage_latency_ttft_decomp_and_client_fallback(sim_en
         "schema_version": FORENSICS_SCHEMA_VERSION,
         "verdict": {"code": "healthy", "label": "Healthy"},
         "stage_latency_breakdown": {
+            "decomposition_version": 2,
+            "is_role_separated_pd": True,
+            "pd_offload_ratio": 1.0,
+            "primary_slice": "mean",
             "available": True,
             "source": "server_telemetry",
             "has_kv_transfer_series": True,
             "has_p90_series": True,
+            "min": {
+                "available": True,
+                "source": "client_fallback",
+                "additive": False,
+                "client_ttft_ms": 95.0,
+                "client_e2e_ms": 380.0,
+                "ttft_unattributed_ms": 95.0,
+                "decode_time_ms": 285.0,
+            },
             "p50": {
                 "available": True,
+                "source": "server_telemetry",
+                "additive": False,
                 "epp_scheduling_ms": 4.0,
                 "queue_time_ms": 25.0,
-                "kv_transfer_ms": 18.0,
                 "prefill_time_ms": 110.0,
-                "decode_time_ms": 500.0,
-                "engine_overhead_ms": 12.0,
+                "kv_transfer_ms": 18.0,
+                "decode_ttft_step_ms": 12.0,
                 "gateway_overhead_ms": 11.0,
+                "decode_time_ms": 500.0,
                 "ttft_stage_ms": 180.0,
                 "total_stage_ms": 680.0,
                 "share_of_e2e_pct": {
@@ -6110,7 +6150,7 @@ def test_html_report_v25_pd_stage_latency_ttft_decomp_and_client_fallback(sim_en
                     "prefill_time": 16.2,
                     "queue_time": 3.7,
                     "kv_transfer": 2.6,
-                    "engine_overhead": 1.8,
+                    "decode_ttft_step": 1.8,
                     "gateway_overhead": 1.6,
                     "epp_scheduling": 0.6,
                 },
@@ -6118,20 +6158,22 @@ def test_html_report_v25_pd_stage_latency_ttft_decomp_and_client_fallback(sim_en
                     "prefill_time": 61.1,
                     "queue_time": 13.9,
                     "kv_transfer": 10.0,
-                    "engine_overhead": 6.7,
+                    "decode_ttft_step": 6.7,
                     "gateway_overhead": 6.1,
                     "epp_scheduling": 2.2,
                 },
             },
             "p90": {
                 "available": True,
+                "source": "server_telemetry",
+                "additive": False,
                 "epp_scheduling_ms": 8.0,
                 "queue_time_ms": 45.0,
-                "kv_transfer_ms": 32.0,
                 "prefill_time_ms": 190.0,
-                "decode_time_ms": 750.0,
-                "engine_overhead_ms": 35.0,
+                "kv_transfer_ms": 32.0,
+                "decode_ttft_step_ms": 35.0,
                 "gateway_overhead_ms": 30.0,
+                "decode_time_ms": 750.0,
                 "ttft_stage_ms": 340.0,
                 "total_stage_ms": 1090.0,
                 "share_of_e2e_pct": {"decode_time": 68.8},
@@ -6139,68 +6181,137 @@ def test_html_report_v25_pd_stage_latency_ttft_decomp_and_client_fallback(sim_en
             },
             "mean": {
                 "available": True,
+                "source": "server_telemetry",
+                "additive": True,
                 "epp_scheduling_ms": 5.0,
                 "queue_time_ms": 30.0,
-                "kv_transfer_ms": 20.0,
                 "prefill_time_ms": 120.0,
-                "decode_time_ms": 510.0,
-                "engine_overhead_ms": 14.0,
+                "kv_transfer_ms": 20.0,
+                "decode_ttft_step_ms": 14.0,
                 "gateway_overhead_ms": 11.0,
+                "decode_time_ms": 510.0,
+                "client_ttft_ms": 200.0,
                 "ttft_stage_ms": 200.0,
                 "total_stage_ms": 710.0,
-                "share_of_e2e_pct": {"decode_time": 71.8},
-                "share_of_ttft_pct": {"prefill_time": 60.0},
+                "share_of_e2e_pct": {
+                    "decode_time": 71.8,
+                    "prefill_time": 16.9,
+                    "queue_time": 4.2,
+                    "kv_transfer": 2.8,
+                    "decode_ttft_step": 2.0,
+                    "gateway_overhead": 1.5,
+                    "epp_scheduling": 0.7,
+                },
+                "share_of_ttft_pct": {
+                    "prefill_time": 60.0,
+                    "queue_time": 15.0,
+                    "kv_transfer": 10.0,
+                    "decode_ttft_step": 7.0,
+                    "gateway_overhead": 5.5,
+                    "epp_scheduling": 2.5,
+                },
             },
             "series": [
                 {
                     "t": 0.0,
                     "epp_sched_ms": 4.0,
                     "queue_ms": 25.0,
-                    "kv_transfer_ms": 18.0,
                     "prefill_ms": 110.0,
+                    "kv_transfer_ms": 18.0,
+                    "decode_ttft_step_ms": 12.0,
                     "decode_ms": 500.0,
                 },
                 {
                     "t": 5.0,
                     "epp_sched_ms": 4.0,
                     "queue_ms": 28.0,
-                    "kv_transfer_ms": 20.0,
                     "prefill_ms": 115.0,
+                    "kv_transfer_ms": 20.0,
+                    "decode_ttft_step_ms": 13.0,
                     "decode_ms": 510.0,
                 },
             ],
         },
         "ttft_decomposition": {
+            "decomposition_version": 2,
+            "is_role_separated_pd": True,
+            "pd_offload_ratio": 1.0,
+            "primary_slice": "mean",
             "available": True,
             "source": "server_telemetry",
-            "p50": {
-                "prefill_ms": 110.0,
-                "queue_ms": 25.0,
-                "kv_transfer_ms": 18.0,
-                "epp_scheduling_ms": 4.0,
-                "engine_overhead_ms": 12.0,
-                "gateway_overhead_ms": 11.0,
-            },
-            "p90": {
-                "prefill_ms": 190.0,
-                "queue_ms": 45.0,
-                "kv_transfer_ms": 32.0,
-                "epp_scheduling_ms": 8.0,
-                "engine_overhead_ms": 35.0,
-                "gateway_overhead_ms": 30.0,
-            },
             "mean": {
-                "prefill_ms": 120.0,
-                "queue_ms": 30.0,
-                "kv_transfer_ms": 20.0,
+                "available": True,
+                "source": "server_telemetry",
+                "additive": True,
                 "epp_scheduling_ms": 5.0,
-                "engine_overhead_ms": 14.0,
+                "queue_time_ms": 30.0,
+                "prefill_time_ms": 120.0,
+                "kv_transfer_ms": 20.0,
+                "decode_ttft_step_ms": 14.0,
                 "gateway_overhead_ms": 11.0,
+                "client_ttft_ms": 200.0,
             },
+            "marginal_quantiles": [
+                {
+                    "id": "client_ttft",
+                    "label": "Client TTFT",
+                    "conditional_offload": False,
+                    "min_ms": 95.0,
+                    "p50_ms": 180.0,
+                    "mean_ms": 200.0,
+                    "p90_ms": 340.0,
+                    "p99_ms": 400.0,
+                    "max_ms": 460.0,
+                },
+                {
+                    "id": "epp_scheduling",
+                    "label": "EPP Scheduling",
+                    "conditional_offload": False,
+                    "min_ms": None,
+                    "p50_ms": 4.0,
+                    "mean_ms": 5.0,
+                    "p90_ms": 8.0,
+                    "p99_ms": 12.0,
+                    "max_ms": None,
+                },
+                {
+                    "id": "prefill_pod_ttft",
+                    "label": "Prefill Pod TTFT",
+                    "conditional_offload": False,
+                    "min_ms": None,
+                    "p50_ms": 135.0,
+                    "mean_ms": 150.0,
+                    "p90_ms": 235.0,
+                    "p99_ms": 290.0,
+                    "max_ms": None,
+                },
+                {
+                    "id": "kv_transfer",
+                    "label": "KV Transfer (NIXL)",
+                    "conditional_offload": False,
+                    "min_ms": None,
+                    "p50_ms": 18.0,
+                    "mean_ms": 20.0,
+                    "p90_ms": 32.0,
+                    "p99_ms": 48.0,
+                    "max_ms": None,
+                },
+                {
+                    "id": "decode_pod_ttft",
+                    "label": "Decode Pod TTFT",
+                    "conditional_offload": False,
+                    "min_ms": None,
+                    "p50_ms": 30.0,
+                    "mean_ms": 34.0,
+                    "p90_ms": 67.0,
+                    "p99_ms": 95.0,
+                    "max_ms": None,
+                },
+            ],
         },
     }
     html_pd = render_html_report(t_pd, client_series=cs_pd, server_telemetry=st_pd, forensics=forensics_pd)
-    assert "<!-- lens-report-v42 -->" in html_pd
+    assert "<!-- lens-report-v79 -->" in html_pd
     emb_pd = _extract_embedded_report_json(html_pd)
 
     # 2. Legacy pooled P/D with NIXL
@@ -6414,24 +6525,26 @@ async function runCase(payload) {
 (async () => {
   // 1. Fresh role-separated P/D
   const { root: rPd } = await runCase(cases.pd);
-  const bPagePd = rPd.children.find((n) => n.getAttribute("data-page") === "bottlenecks");
-  const bDecomp = findAll(bPagePd, (n) => n.getAttribute("id") === "b-ttft-decomp")[0];
-  assert(bDecomp, `Missing #b-ttft-decomp. Root text: ${nodeText(rPd).slice(0, 300)}`);
-  const decompTxt = nodeText(bDecomp);
-  assert(decompTxt.includes("TTFT MEAN"), `Expected TTFT MEAN slice in #b-ttft-decomp, got: ${decompTxt.slice(0, 400)}`);
-  assert(decompTxt.includes("KV Transfer (NIXL)"), "Expected KV Transfer (NIXL) in #b-ttft-decomp");
-  assert(decompTxt.includes("Engine / API Overhead"), "Expected granular Engine / API Overhead pill");
-  assert(decompTxt.includes("Client / Gateway / Network"), "Expected granular Client / Gateway / Network pill");
-  const decompLegends = findAll(bDecomp, (n) => hasClass(n, "legend-item"));
-  assert(decompLegends.length <= 6, `Expected <=6 TTFT bar legend series when unsplit, got ${decompLegends.length}`);
-
   const sPagePd = rPd.children.find((n) => n.getAttribute("data-page") === "serving");
+  const bDecomp = findAll(sPagePd, (n) => n.getAttribute("id") === "s-ttft-decomp")[0];
+  assert(bDecomp, `Missing #s-ttft-decomp. Root text: ${nodeText(rPd).slice(0, 300)}`);
+  const decompTxt = nodeText(bDecomp);
+  assert(decompTxt.includes("Mean TTFT Attribution"), `Expected additive Mean TTFT bar in #b-ttft-decomp, got: ${decompTxt.slice(0, 400)}`);
+  assert(decompTxt.includes("Prefill Queue"), "Expected Prefill Queue in #b-ttft-decomp");
+  assert(decompTxt.includes("Prefill Execution"), "Expected Prefill Execution in #b-ttft-decomp");
+  assert(decompTxt.includes("KV Transfer (NIXL)"), "Expected KV Transfer (NIXL) in #b-ttft-decomp");
+  assert(decompTxt.includes("Decode First-Token"), "Expected Decode First-Token in #b-ttft-decomp");
+  assert(decompTxt.includes("Gateway & Routing Overhead"), "Expected Gateway & Routing Overhead in #b-ttft-decomp");
+  assert(decompTxt.includes("Measured Component Quantiles (Non-Additive Reference)"), "Expected marginal quantiles table in #b-ttft-decomp");
+  const decompLegends = findAll(bDecomp, (n) => hasClass(n, "legend-item"));
+  assert(decompLegends.length <= 6, `Expected <=6 TTFT bar legend series, got ${decompLegends.length}`);
+
   const sLatPd = findAll(sPagePd, (n) => n.getAttribute("id") === "s-latency")[0];
   assert(sLatPd, "Missing #s-latency");
   const sStageCardPd = findAll(sLatPd, (n) => n.tagName === "DIV" && (n.children || []).some((ch) => hasClass(ch, "chart-head") && nodeText(ch).includes("Request Stage Latency Breakdown")))[0];
   assert(sStageCardPd, "Missing Request Stage Latency Breakdown in #s-latency");
   const sStageLegendsPd = findAll(sStageCardPd, (n) => hasClass(n, "legend-item"));
-  assert(sStageLegendsPd.length <= 5, `Expected <=5 area layers in #s-latency, got ${sStageLegendsPd.length}`);
+  assert(sStageLegendsPd.length <= 6, `Expected <=6 area layers in #s-latency, got ${sStageLegendsPd.length}`);
 
   // 2. Legacy pooled P/D with NIXL
   const { root: rPoolNixl } = await runCase(cases.pooledNixl);
@@ -6446,6 +6559,9 @@ async function runCase(payload) {
   assert(stageKpi, "Legacy pooled P/D must switch Stage P50 KPI title");
   assert(nodeText(sLatPoolNixl).includes("Legacy P/D server telemetry pooled Prefill and Decode histograms"), "Missing legacy pooled P/D caveat banner");
   assert(nodeText(sLatPoolNixl).includes("KV Transfer (NIXL)"), "Expected KV Transfer (NIXL) in pooled P/D with NIXL");
+  const bDecompPoolNixl = findAll(sPagePoolNixl, (n) => n.getAttribute("id") === "s-ttft-decomp")[0];
+  const poolQRows = findAll(bDecompPoolNixl, (n) => n.tagName === "TR").map((n) => nodeText(n));
+  assert(poolQRows.some((r) => r.includes("KV Transfer (NIXL)")), `Expected KV Transfer (NIXL) in pooled P/D marginal quantiles, got: ${poolQRows}`);
 
   // 3. Legacy pooled P/D without NIXL
   const { root: rPoolNoNixl } = await runCase(cases.pooledNoNixl);
@@ -6490,7 +6606,7 @@ def test_html_report_v26_swimlane_height_parity(sim_env: Path) -> None:
     """v26 offline HTML report: SwimlaneCanvas matches sibling .chart-box height at low concurrency and caps scroll at 360px."""
     from llm_d_lens.simulation.reporting import builder as report_builder
 
-    assert report_builder.REPORT_TEMPLATE_VERSION_MARKER == "<!-- lens-report-v42 -->"
+    assert report_builder.REPORT_TEMPLATE_VERSION_MARKER == "<!-- lens-report-v79 -->"
 
     node_bin = shutil.which("node")
     if not node_bin:
@@ -6527,7 +6643,7 @@ def test_html_report_v26_swimlane_height_parity(sim_env: Path) -> None:
         forensics={"verdict": {"code": "healthy", "title": "Healthy"}, "findings": []},
         client_series=cs,
     )
-    assert "<!-- lens-report-v42 -->" in html_text
+    assert "<!-- lens-report-v79 -->" in html_text
     embedded = _extract_embedded_report_json(html_text)
 
     assets_dir = importlib.resources.files("llm_d_lens.simulation.reporting").joinpath("assets")
@@ -6777,7 +6893,7 @@ def test_historical_trace_replayer_bundle_and_stale_refresh_succeeds(sim_env: Pa
     _refresh_stale_report_for_bundle(task, raw_task_dir, report_dir, simulation_service.task_root())
     refreshed_forensics = json.loads((report_dir / "forensics.json").read_text(encoding="utf-8"))
     assert refreshed_forensics["schema_version"] == FORENSICS_SCHEMA_VERSION
-    assert "<!-- lens-report-v42 -->" in (report_dir / "index.html").read_text(encoding="utf-8")
+    assert "<!-- lens-report-v79 -->" in (report_dir / "index.html").read_text(encoding="utf-8")
 
     bundle = build_bundle_tar_gz(task)
     assert bundle.is_file()
@@ -6787,7 +6903,7 @@ def test_html_report_v27_offload_multi_tier_usage_and_split_charts(sim_env: Path
     """v27 offline HTML report: #s-offload shows VRAM/CPU/NVMe tier usage KPIs and separates % tier usage from MiB/s throughput."""
     from llm_d_lens.simulation.reporting import builder as report_builder
 
-    assert report_builder.REPORT_TEMPLATE_VERSION_MARKER == "<!-- lens-report-v42 -->"
+    assert report_builder.REPORT_TEMPLATE_VERSION_MARKER == "<!-- lens-report-v79 -->"
 
     node_bin = shutil.which("node")
     if not node_bin:
@@ -6813,9 +6929,16 @@ def test_html_report_v27_offload_multi_tier_usage_and_split_charts(sim_env: Path
         for key in required_keys:
             entry_m = re.search(rf'"{re.escape(key)}":\s*"([^"]*)"', body)
             assert entry_m is not None, f"Missing {block_name} entry for {key!r}"
-            assert not re.search(r"\b(vllm|sglang|trtllm)\b", entry_m.group(1), re.IGNORECASE), (
-                f"{block_name}[{key!r}] must be engine-agnostic: {entry_m.group(1)!r}"
-            )
+            if block_name == "HELP_TEXTS":
+                assert not re.search(r"\b(vllm|sglang|trtllm)\b", entry_m.group(1), re.IGNORECASE), (
+                    f"{block_name}[{key!r}] must be engine-agnostic: {entry_m.group(1)!r}"
+                )
+            else:
+                assert not re.search(
+                    r"(sglang:|trtllm:|DCGM_FI_|hw_gpu_|hw_memory_|hw_power_|hw_temperature_|xpum_|rocm_smi_|habana_)",
+                    entry_m.group(1),
+                    re.IGNORECASE,
+                ), f"{block_name}[{key!r}] leaked forbidden term: {entry_m.group(1)!r}"
             assert "right axis" not in entry_m.group(1).lower(), (
                 f"{block_name}[{key!r}] must not reference a dual-axis right axis: {entry_m.group(1)!r}"
             )
@@ -6854,7 +6977,7 @@ def test_html_report_v27_offload_multi_tier_usage_and_split_charts(sim_env: Path
         client_series=_sample_client_series(),
         server_telemetry=srv_agg,
     )
-    assert "<!-- lens-report-v42 -->" in html_agg
+    assert "<!-- lens-report-v79 -->" in html_agg
 
     # Case B: Disaggregated / NIXL topology with missing CPU & NVMe tiers
     task_nixl = _make_task("00000041", name="Disagg NIXL Offload")
@@ -6888,7 +7011,7 @@ def test_html_report_v27_offload_multi_tier_usage_and_split_charts(sim_env: Path
         client_series=_sample_client_series(),
         server_telemetry=srv_nixl,
     )
-    assert "<!-- lens-report-v42 -->" in html_nixl
+    assert "<!-- lens-report-v79 -->" in html_nixl
 
     vm_harness = r"""
 const fs = require("fs");
@@ -6962,9 +7085,11 @@ function nodeText(node) {
 }
 
 async function runPayload(payload) {
+  const scrolledAnchors = [];
+  const rootNode = makeNode("main");
   const ids = {
     "chart-tooltip": makeNode("div"),
-    "report-root": makeNode("main"),
+    "report-root": rootNode,
     "report-title": makeNode("span"),
     "report-meta": makeNode("div"),
     "status-badges": makeNode("span"),
@@ -6982,7 +7107,15 @@ async function runPayload(payload) {
     createElement: (t) => makeNode(t),
     createElementNS: (_ns, t) => makeNode(t),
     createTextNode: (t) => { const n = makeNode("#text"); n.textContent = String(t); return n; },
-    getElementById: (id) => ids[id] || makeNode("div"),
+    getElementById: (id) => {
+      if (ids[id]) return ids[id];
+      const found = findAll(rootNode, (n) => n.getAttribute && n.getAttribute("id") === id)[0];
+      if (found) {
+        found.scrollIntoView = () => { scrolledAnchors.push(id); };
+        return found;
+      }
+      return makeNode("div");
+    },
     querySelectorAll: () => [],
   };
   const context = {
@@ -7003,20 +7136,27 @@ async function runPayload(payload) {
   context.window.document = doc;
   vm.runInNewContext(src, context);
   await new Promise((r) => setTimeout(r, 20));
-  return { root: ids["report-root"], tip: ids["chart-tooltip"] };
+  return { root: rootNode, tip: ids["chart-tooltip"], scrolledAnchors };
 }
 
 (async () => {
-// Case A assertions
+// Case A assertions: #s-offload keeps 3 tier-usage KPIs + single-axis % chart + compact transfer summary & jump link
 const agg = await runPayload(cases.agg);
 const aggOffload = findAll(agg.root, (n) => n.getAttribute && n.getAttribute("id") === "s-offload")[0];
 assert(aggOffload, "Missing #s-offload in aggregated report");
 const aggText = nodeText(aggOffload);
-assert(aggText.includes("KV Offload · Multi-Tier Usage & Offload"), `Unexpected section title: ${aggText}`);
-assert(aggText.includes("P/D NIXL: N/A (Aggregated)"), "Missing aggregated NIXL badge");
+assert(aggText.includes("KV Offload · Multi-Tier Usage"), `Unexpected section title: ${aggText}`);
+assert(!aggText.includes("P/D NIXL: N/A (Aggregated)"), `Removed aggregated NIXL badge must be absent: ${aggText}`);
+assert.strictEqual(
+  findAll(aggOffload, (n) => (n.className || "").split(/\s+/).includes("badge")).length,
+  0,
+  "Aggregated #s-offload must not render decorative .badge elements"
+);
 assert(!aggText.includes("NaN"), `Unexpected NaN in #s-offload: ${aggText}`);
+assert(!aggText.includes("Not enabled"), `Aggregated #s-offload must not show Not enabled: ${aggText}`);
 
 const aggKpis = findAll(aggOffload, (n) => n.className === "kpi");
+assert.strictEqual(aggKpis.length, 3, "Expected 3 tier-usage KPIs in #s-offload");
 const kpiMap = Object.fromEntries(aggKpis.map((k) => {
   const lbl = nodeText(findAll(k, (c) => c.className === "kpi-label")[0]).replace(/\?$/, "");
   const val = nodeText(findAll(k, (c) => c.className === "kpi-val")[0]);
@@ -7030,49 +7170,39 @@ assert.strictEqual(kpiMap["CPU KV Cache Usage"].sub, "Peak: 50%");
 assert.strictEqual(kpiMap["NVMe KV Cache Usage"].val, "15%");
 assert.strictEqual(kpiMap["NVMe KV Cache Usage"].sub, "Peak: 20%");
 
-const aggGrid2 = findAll(aggOffload, (n) => n.className === "grid-2")[0];
-assert(aggGrid2 && aggGrid2.children.length === 2, "Expected 2 side-by-side chart cards inside .grid-2");
-const [usageCard, thrCard] = aggGrid2.children;
-assert(nodeText(usageCard).includes("KV Cache Usage by Tier"), "First chart must be KV Cache Usage by Tier");
-assert(nodeText(thrCard).includes("KV Offload & Restore Throughput"), "Second chart must be KV Offload & Restore Throughput");
-
-const usageLegends = findAll(usageCard, (n) => n.className === "legend-item").map(nodeText);
+const usageLegends = findAll(aggOffload, (n) => n.className === "legend-item").map(nodeText);
 assert.deepStrictEqual(usageLegends, [
   "VRAM KV Cache Usage (%)",
   "CPU KV Cache Usage (%)",
   "NVMe KV Cache Usage (%)",
 ]);
-const thrLegends = findAll(thrCard, (n) => n.className === "legend-item").map(nodeText);
-assert.deepStrictEqual(thrLegends, [
-  "KV Offload (MiB/s)",
-  "KV Restore (MiB/s)",
-]);
-assert(!thrLegends.includes("CPU KV Cache Usage (%)"), "Throughput chart must NOT include CPU KV Cache Usage (%)");
+const rightAxisTexts = findAll(aggOffload, (n) => n.tagName === "TEXT" && n.getAttribute("text-anchor") === "start");
+assert.strictEqual(rightAxisTexts.length, 0, "KV Cache Usage by Tier chart must remain strictly single-axis");
 
-for (const card of [usageCard, thrCard]) {
-  const rightAxisTexts = findAll(card, (n) => n.tagName === "TEXT" && n.getAttribute("text-anchor") === "start");
-  assert.strictEqual(rightAxisTexts.length, 0, "Separated charts must remain strictly single-axis (no right Y-axis)");
-}
-
-// Verify tooltip formatting for both charts
-const usageOverlay = findAll(usageCard, (n) => n.tagName === "RECT" && n.listeners && n.listeners.mousemove)[0];
+const usageOverlay = findAll(aggOffload, (n) => n.tagName === "RECT" && n.listeners && n.listeners.mousemove)[0];
 usageOverlay.dispatchEvent("mousemove", { clientX: 360, clientY: 100 });
 assert(agg.tip.textContent.includes("VRAM KV Cache Usage (%): ") && agg.tip.textContent.includes("%"),
   `Usage tooltip must format with %, got: ${agg.tip.textContent}`);
 assert(!agg.tip.textContent.includes("MiB/s"), `Usage tooltip must not mix MiB/s: ${agg.tip.textContent}`);
 
-const thrOverlay = findAll(thrCard, (n) => n.tagName === "RECT" && n.listeners && n.listeners.mousemove)[0];
-thrOverlay.dispatchEvent("mousemove", { clientX: 360, clientY: 100 });
-assert(agg.tip.textContent.includes("KV Offload (MiB/s): ") && agg.tip.textContent.includes("MiB/s"),
-  `Throughput tooltip must format with MiB/s, got: ${agg.tip.textContent}`);
-assert(!agg.tip.textContent.includes("CPU KV Cache Usage"), `Throughput tooltip must not mix CPU KV Cache Usage: ${agg.tip.textContent}`);
+// Compact summary strip + jump link to transfer#dt-offload
+const aggStrip = findAll(aggOffload, (n) => n.className === "compact-summary-strip")[0];
+assert(aggStrip, "Missing compact transfer summary strip in #s-offload");
+const aggStripTxt = nodeText(aggStrip);
+assert(aggStripTxt.includes("Offload:") && aggStripTxt.includes("Restore:"), `Missing Offload/Restore in summary strip: ${aggStripTxt}`);
+assert(aggStripTxt.includes("MiB/s") && aggStripTxt.includes("GB/s"), `Expected MiB/s and GB/s in summary strip: ${aggStripTxt}`);
+assert(aggStripTxt.includes("Lookup Sync P95:"), `Expected Lookup Sync P95 in aggregated strip: ${aggStripTxt}`);
+const aggJumpBtn = findAll(aggStrip, (n) => n.tagName === "BUTTON" && n.textContent.includes("Inspect KV Offload & Restore"))[0];
+assert(aggJumpBtn, "Missing Inspect KV Offload & Restore jump button");
+aggJumpBtn.dispatchEvent("click", { target: aggJumpBtn });
+assert.deepStrictEqual(agg.scrolledAnchors, ["dt-offload"]);
 
-// Case B assertions: NIXL topology with missing CPU & NVMe tiers
+// Case B assertions: NIXL topology with missing CPU & NVMe tiers + NIXL jump link
 const nixl = await runPayload(cases.nixl);
 const nixlOffload = findAll(nixl.root, (n) => n.getAttribute && n.getAttribute("id") === "s-offload")[0];
 assert(nixlOffload, "Missing #s-offload in NIXL report");
 const nixlText = nodeText(nixlOffload);
-assert(nixlText.includes("KV Offload · Multi-Tier Usage & NIXL Transfer"), `Unexpected NIXL section title: ${nixlText}`);
+assert(nixlText.includes("KV Offload · Multi-Tier Usage"), `Unexpected NIXL section title: ${nixlText}`);
 assert(!nixlText.includes("NaN"), `Unexpected NaN in NIXL #s-offload: ${nixlText}`);
 
 const nixlKpiMap = Object.fromEntries(findAll(nixlOffload, (n) => n.className === "kpi").map((k) => {
@@ -7087,18 +7217,27 @@ assert.strictEqual(nixlKpiMap["CPU KV Cache Usage"].sub, "Peak: N/A");
 assert.strictEqual(nixlKpiMap["NVMe KV Cache Usage"].val, "Not enabled");
 assert.strictEqual(nixlKpiMap["NVMe KV Cache Usage"].sub, "Peak: N/A");
 
-const nixlGrid2 = findAll(nixlOffload, (n) => n.className === "grid-2")[0];
-assert(nixlGrid2 && nixlGrid2.children.length === 2, "Expected 2 side-by-side chart cards in NIXL #s-offload");
-const [nixlUsageCard, nixlThrCard] = nixlGrid2.children;
 assert.deepStrictEqual(
-  findAll(nixlUsageCard, (n) => n.className === "legend-item").map(nodeText),
+  findAll(nixlOffload, (n) => n.className === "legend-item").map(nodeText),
   ["VRAM KV Cache Usage (%)"]
 );
-assert(nodeText(nixlThrCard).includes("KV Offload, Restore & NIXL Transfer Throughput"));
-assert.deepStrictEqual(
-  findAll(nixlThrCard, (n) => n.className === "legend-item").map(nodeText),
-  ["KV Offload (MiB/s)", "NIXL KV Transfer (MiB/s)"]
+const nixlStrip = findAll(nixlOffload, (n) => n.className === "compact-summary-strip")[0];
+assert(nixlStrip, "Missing compact transfer summary strip in NIXL #s-offload");
+const nixlStripTxt = nodeText(nixlStrip);
+assert(nixlStripTxt.includes("NIXL:") && nixlStripTxt.includes("MiB/s") && nixlStripTxt.includes("Gb/s"),
+  `Expected NIXL MiB/s and Gb/s in compact strip: ${nixlStripTxt}`);
+assert(nixlStripTxt.includes("Offload:") && nixlStripTxt.includes("GB/s"),
+  `Expected Offload GB/s preserved in compact strip: ${nixlStripTxt}`);
+assert(nixlStripTxt.includes("Failures:"), `Expected Failures in compact strip: ${nixlStripTxt}`);
+assert.strictEqual(
+  findAll(nixlOffload, (n) => (n.className || "").split(/\s+/).includes("badge")).length,
+  0,
+  "NIXL #s-offload must not render decorative .badge elements"
 );
+const nixlJumpBtn = findAll(nixlStrip, (n) => n.tagName === "BUTTON" && n.textContent.includes("Inspect NIXL Transfer"))[0];
+assert(nixlJumpBtn, "Missing Inspect NIXL Transfer jump button");
+nixlJumpBtn.dispatchEvent("click", { target: nixlJumpBtn });
+assert.deepStrictEqual(nixl.scrolledAnchors, ["dt-nixl"]);
 })().catch((err) => {
   console.error(err);
   process.exit(1);
@@ -7122,13 +7261,13 @@ assert.deepStrictEqual(
 
 
 def test_v28_summary_csv_tpot_unit_pd_peak_kv_and_template_css(sim_env: Path) -> None:
-    """Verify B13c summary.csv TPOT ms/tok unit, P/D peak KV max, and v28 template CSS classes."""
+    """Verify B13c summary.csv TPOT ms unit, P/D peak KV max, and v28 template CSS classes."""
     from llm_d_lens.simulation.reporting import builder as report_builder
 
     assets_dir = importlib.resources.files("llm_d_lens.simulation.reporting").joinpath("assets")
     template_html = assets_dir.joinpath("report_template.html").read_text(encoding="utf-8")
-    assert report_builder.REPORT_TEMPLATE_VERSION_MARKER == "<!-- lens-report-v42 -->"
-    assert template_html.splitlines()[1].strip() == "<!-- lens-report-v42 -->"
+    assert report_builder.REPORT_TEMPLATE_VERSION_MARKER == "<!-- lens-report-v79 -->"
+    assert template_html.splitlines()[1].strip() == "<!-- lens-report-v79 -->"
     for css_token in (".badge.violet", ".finding-evidence-row", ".finding-evidence-chip", ".turn-analysis-card"):
         assert css_token in template_html
 
@@ -7160,10 +7299,10 @@ def test_v28_summary_csv_tpot_unit_pd_peak_kv_and_template_css(sim_env: Path) ->
     )
     rows = list(csv.reader(io.StringIO(csv_text)))
     by_metric = {(r[0], r[2]): (r[3], float(r[4])) for r in rows[1:]}
-    assert by_metric[("profiling", "tpot_mean_ms")][0] == "ms/tok"
-    assert by_metric[("profiling", "tpot_p50_ms")][0] == "ms/tok"
-    assert by_metric[("profiling", "tpot_p95_ms")][0] == "ms/tok"
-    assert by_metric[("profiling", "tpot_p99_ms")][0] == "ms/tok"
+    assert by_metric[("profiling", "tpot_mean_ms")][0] == "ms"
+    assert by_metric[("profiling", "tpot_p50_ms")][0] == "ms"
+    assert by_metric[("profiling", "tpot_p95_ms")][0] == "ms"
+    assert by_metric[("profiling", "tpot_p99_ms")][0] == "ms"
     assert by_metric[("profiling", "ttft_mean_ms")][0] == "ms"
     assert by_metric[("profiling", "e2e_mean_ms")][0] == "ms"
     assert by_metric[("profiling", "peak_kv_cache_pct")] == ("%", 97.5)
@@ -7264,10 +7403,10 @@ def test_v28_forensics_pd_routing_vs_cache_prefill_scope(sim_env: Path) -> None:
 
 
 def test_html_report_v29_granular_ttft_decomp_and_opacity(sim_env: Path) -> None:
-    """v29 offline HTML report: granular P/D TTFT bars, role_breakdown fallback, v6 normalization, opacity swatches, and engine-neutral help."""
+    """v29 offline HTML report: v2 non-overlapping TTFT bar, sub-300ms bucket guard, legacy read-only fallback, and engine-neutral help."""
     from llm_d_lens.simulation.reporting import builder as report_builder
 
-    assert report_builder.REPORT_TEMPLATE_VERSION_MARKER == "<!-- lens-report-v42 -->"
+    assert report_builder.REPORT_TEMPLATE_VERSION_MARKER == "<!-- lens-report-v79 -->"
 
     node_bin = shutil.which("node")
     if not node_bin:
@@ -7277,14 +7416,23 @@ def test_html_report_v29_granular_ttft_decomp_and_opacity(sim_env: Path) -> None
     charts_js = assets_dir.joinpath("report_charts.js").read_text(encoding="utf-8")
     charts_js_path = Path(str(assets_dir.joinpath("report_charts.js")))
 
-    # 1. Verify all new HELP_TEXTS / HELP_FORMULAS entries exist and contain zero GPU or engine names
+    # 1. Verify all v2 HELP_TEXTS / HELP_FORMULAS entries exist and contain zero GPU or engine names
     for required_help in (
-        "Decode First-Step Compute",
-        "Prefill Engine / API Overhead",
-        "Decode Handoff / SSE Overhead",
-        "Engine / API Overhead",
+        "Prefill Queue",
+        "Queue Wait",
+        "Prefill Execution",
+        "KV Transfer (NIXL)",
+        "Decode First-Token",
+        "Gateway & Routing Overhead",
+        "Decode Generation",
+        "Decode Generation (Est.)",
+        "P/D Engine & Gateway TTFT",
+        "Legacy Server Residual",
+        "Measured Component Quantiles",
     ):
-        assert f'"{required_help}":' in charts_js, f"Missing HELP_TEXTS/HELP_FORMULAS entry for {required_help}"
+        assert charts_js.count(f'"{required_help}":') == 2, (
+            f"Missing HELP_TEXTS/HELP_FORMULAS entry for {required_help}"
+        )
     for block_name in ("HELP_TEXTS", "HELP_FORMULAS"):
         m = re.search(rf"const {block_name} = \{{(?P<body>.*?)\n  \}};", charts_js, re.DOTALL)
         assert m is not None
@@ -7292,9 +7440,16 @@ def test_html_report_v29_granular_ttft_decomp_and_opacity(sim_env: Path) -> None
             if ":" not in line:
                 continue
             _, val_part = line.split(":", 1)
-            assert not re.search(r"\b(vllm|sglang|trtllm|gpu)\b", val_part, re.IGNORECASE), (
-                f"{block_name} value leaked engine/GPU wording: {line!r}"
-            )
+            if block_name == "HELP_TEXTS":
+                assert not re.search(r"\b(vllm|sglang|trtllm|gpu)\b", val_part, re.IGNORECASE), (
+                    f"{block_name} value leaked engine/GPU wording: {line!r}"
+                )
+            else:
+                assert not re.search(
+                    r"(sglang:|trtllm:|\bgpu\b|DCGM_FI_|hw_gpu_|hw_memory_|hw_power_|hw_temperature_|xpum_|rocm_smi_|habana_)",
+                    val_part,
+                    re.IGNORECASE,
+                ), f"{block_name} value leaked forbidden term: {line!r}"
     assert "TTFT stage breakdown requires serving engine stage histograms." in charts_js
     assert "TTFT stage breakdown requires vLLM stage histograms." not in charts_js
 
@@ -7314,163 +7469,193 @@ def test_html_report_v29_granular_ttft_decomp_and_opacity(sim_env: Path) -> None
         "series": [],
     }
 
-    # Case A: Explicit P/D sub-fields (P50 has gateway_overhead_ms=0, P90 has 115.502 -> canonical legend order + zero-suppressed P50 pills)
-    t_explicit = _make_task("00000029", name="Granular PD Explicit")
+    # Case A: Explicit v2 P/D payload with alpha=0.75, zero queue, and negative ttft_skew_ms (preserved unscaled)
+    t_explicit = _make_task("00000029", name="v2 PD Explicit Skew")
     f_explicit = {
-        "schema_version": 8,
+        "schema_version": 9,
         "verdict": {"code": "healthy", "label": "Healthy"},
         "stage_latency_breakdown": {
+            "decomposition_version": 2,
+            "is_role_separated_pd": True,
+            "pd_offload_ratio": 0.75,
+            "primary_slice": "mean",
             "available": True,
             "source": "server_telemetry",
             "has_kv_transfer_series": True,
+            "mean": {
+                "available": True,
+                "source": "server_telemetry",
+                "additive": True,
+                "epp_scheduling_ms": 0.5,
+                "queue_time_ms": 0.0,
+                "prefill_time_ms": 210.0,
+                "kv_transfer_ms": 150.0,
+                "decode_ttft_step_ms": 42.0,
+                "gateway_overhead_ms": 0.0,
+                "decode_time_ms": 1200.0,
+                "client_ttft_ms": 390.0,
+                "server_ttft_ms": 402.0,
+                "ttft_skew_ms": -12.5,
+                "ttft_stage_ms": 402.5,
+                "total_stage_ms": 1602.5,
+            },
             "p50": {
                 "available": True,
-                "epp_scheduling_ms": 0.25,
+                "source": "server_telemetry",
+                "additive": False,
+                "epp_scheduling_ms": 0.3,
                 "queue_time_ms": 0.0,
-                "kv_transfer_ms": 393.896,
-                "prefill_time_ms": 366.359,
-                "decode_first_step_ms": 38.491,
-                "prefill_engine_overhead_ms": 131.055,
-                "decode_handoff_overhead_ms": 133.883,
-                "engine_overhead_ms": 303.429,
-                "gateway_overhead_ms": 0.0,
-                "decode_time_ms": 5552.356,
-                "ttft_stage_ms": 1063.959,
-                "total_stage_ms": 6616.315,
-            },
-            "p90": {
-                "available": True,
-                "epp_scheduling_ms": 0.446,
-                "queue_time_ms": 0.0,
-                "kv_transfer_ms": 1777.468,
-                "prefill_time_ms": 2143.608,
-                "decode_first_step_ms": 270.0,
-                "prefill_engine_overhead_ms": 644.258,
-                "decode_handoff_overhead_ms": 750.528,
-                "engine_overhead_ms": 1664.786,
-                "gateway_overhead_ms": 115.502,
-                "decode_time_ms": 11349.861,
-                "ttft_stage_ms": 5701.829,
-                "total_stage_ms": 17051.69,
+                "prefill_time_ms": 180.0,
+                "kv_transfer_ms": 130.0,
+                "decode_ttft_step_ms": 35.0,
+                "gateway_overhead_ms": 14.7,
+                "decode_time_ms": 1100.0,
+                "client_ttft_ms": 360.0,
+                "server_ttft_ms": 345.0,
+                "ttft_stage_ms": 360.0,
+                "total_stage_ms": 1460.0,
             },
         },
         "ttft_decomposition": {
+            "decomposition_version": 2,
+            "is_role_separated_pd": True,
+            "pd_offload_ratio": 0.75,
+            "primary_slice": "mean",
             "available": True,
             "source": "server_telemetry",
-            "p50": {
-                "prefill_ms": 366.359,
-                "decode_first_step_ms": 38.491,
-                "queue_ms": 0.0,
-                "kv_transfer_ms": 393.896,
-                "prefill_engine_overhead_ms": 131.055,
-                "decode_handoff_overhead_ms": 133.883,
-                "epp_scheduling_ms": 0.25,
-                "engine_overhead_ms": 303.429,
+            "mean": {
+                "available": True,
+                "source": "server_telemetry",
+                "additive": True,
+                "epp_scheduling_ms": 0.5,
+                "queue_time_ms": 0.0,
+                "prefill_time_ms": 210.0,
+                "kv_transfer_ms": 150.0,
+                "decode_ttft_step_ms": 42.0,
                 "gateway_overhead_ms": 0.0,
+                "client_ttft_ms": 390.0,
+                "ttft_skew_ms": -12.5,
             },
-            "p90": {
-                "prefill_ms": 2143.608,
-                "decode_first_step_ms": 270.0,
-                "queue_ms": 0.0,
-                "kv_transfer_ms": 1777.468,
-                "prefill_engine_overhead_ms": 644.258,
-                "decode_handoff_overhead_ms": 750.528,
-                "epp_scheduling_ms": 0.446,
-                "engine_overhead_ms": 1664.786,
-                "gateway_overhead_ms": 115.502,
-            },
+            "marginal_quantiles": [
+                {
+                    "id": "client_ttft",
+                    "label": "Client TTFT",
+                    "conditional_offload": False,
+                    "min_ms": 110.0,
+                    "p50_ms": 360.0,
+                    "mean_ms": 390.0,
+                    "p90_ms": 620.0,
+                    "p99_ms": 880.0,
+                    "max_ms": 950.0,
+                },
+                {
+                    "id": "prefill_pod_ttft",
+                    "label": "Prefill Pod TTFT",
+                    "conditional_offload": True,
+                    "min_ms": None,
+                    "p50_ms": 240.0,
+                    "mean_ms": 280.0,
+                    "p90_ms": 420.0,
+                    "p99_ms": 600.0,
+                    "max_ms": None,
+                },
+                {
+                    "id": "kv_transfer",
+                    "label": "KV Transfer (NIXL)",
+                    "conditional_offload": True,
+                    "min_ms": None,
+                    "p50_ms": 173.3,
+                    "mean_ms": 200.0,
+                    "p90_ms": 310.0,
+                    "p99_ms": 450.0,
+                    "max_ms": None,
+                },
+                {
+                    "id": "decode_pod_ttft",
+                    "label": "Decode Pod TTFT",
+                    "conditional_offload": False,
+                    "min_ms": None,
+                    "p50_ms": 165.0,
+                    "mean_ms": 192.0,
+                    "p90_ms": 310.0,
+                    "p99_ms": 460.0,
+                    "max_ms": None,
+                },
+            ],
         },
     }
     html_explicit = render_html_report(t_explicit, client_series=cs, server_telemetry=st_pd, forensics=f_explicit)
-    assert "<!-- lens-report-v42 -->" in html_explicit
+    assert "<!-- lens-report-v79 -->" in html_explicit
     emb_explicit = _extract_embedded_report_json(html_explicit)
 
-    # Case B: Historical v7/v8 role_breakdown fallback (with 270ms floor bypass on prefill.queue_p90_ms)
-    t_hist = _make_task("00000030", name="Historical PD Role Fallback")
-    f_hist = {
-        "schema_version": 8,
-        "verdict": {"code": "healthy", "label": "Healthy"},
-        "stage_latency_breakdown": {
-            "available": True,
-            "source": "server_telemetry",
-            "has_kv_transfer_series": True,
-            "role_breakdown": {
-                "prefill": {
-                    "ttft_p50_ms": 877.253,
-                    "queue_p50_ms": 150.0,
-                    "prefill_p50_ms": 366.359,
-                    "ttft_p90_ms": 2787.885,
-                    "queue_p90_ms": 270.0,
-                    "prefill_p90_ms": 2143.608,
-                    "ttft_mean_ms": 1141.335,
-                    "queue_mean_ms": 0.019,
-                    "prefill_mean_ms": 680.037,
-                },
-                "decode": {
-                    "ttft_p50_ms": 794.254,
-                    "queue_raw_p50_ms": 393.896,
-                    "prefill_p50_ms": 150.0,
-                    "ttft_p90_ms": 2797.997,
-                    "queue_raw_p90_ms": 1777.468,
-                    "prefill_p90_ms": 270.0,
-                    "ttft_mean_ms": 1040.473,
-                    "queue_raw_mean_ms": 614.656,
-                    "prefill_mean_ms": 26.966,
-                },
-            },
-            "p50": {
-                "available": True,
-                "epp_scheduling_ms": 0.25,
-                "queue_time_ms": 0.019,
-                "kv_transfer_ms": 393.896,
-                "prefill_time_ms": 366.359,
-                "engine_overhead_ms": 303.429,
-                "gateway_overhead_ms": 0.0,
-                "decode_time_ms": 5552.356,
-                "server_ttft_clamped": False,
-            },
-            "p90": {
-                "available": True,
-                "epp_scheduling_ms": 0.446,
-                "queue_time_ms": 0.019,
-                "kv_transfer_ms": 1777.468,
-                "prefill_time_ms": 2143.608,
-                "engine_overhead_ms": 1664.786,
-                "gateway_overhead_ms": 115.502,
-                "decode_time_ms": 11349.861,
-                "server_ttft_clamped": False,
-            },
-        },
-        "ttft_decomposition": {
-            "available": True,
-            "source": "server_telemetry",
-            "p50": {
-                "prefill_ms": 366.359,
-                "queue_ms": 0.019,
-                "kv_transfer_ms": 393.896,
-                "epp_scheduling_ms": 0.25,
-                "engine_overhead_ms": 303.429,
-                "gateway_overhead_ms": 0.0,
-                "server_ttft_clamped": False,
-            },
-            "p90": {
-                "prefill_ms": 2143.608,
-                "queue_ms": 0.019,
-                "kv_transfer_ms": 1777.468,
-                "epp_scheduling_ms": 0.446,
-                "engine_overhead_ms": 1664.786,
-                "gateway_overhead_ms": 115.502,
-                "server_ttft_clamped": False,
-            },
+    # Case B: v2 synthesis from summary_by_role without forensics.stage_latency_breakdown
+    # Tests: vllm_ttft_mean_ms detection + sub-300ms queue bucket guard (25 <= mean=35 < 300, p90_raw=270, p_ttft_p90=180, p_ttft_mean=120)
+    t_synth = _make_task("00000030", name="v2 Role Synthesis Bucket Guard")
+    cs_synth = {
+        "schema_version": 1,
+        "warmup_seconds": 0.0,
+        "origin_epoch": 1795700000.0,
+        "windows": {
+            "full": {
+                "ttft_ms": {"min": 60.0, "p50": 180.0, "avg": 210.0, "p90": 320.0, "p99": 480.0, "max": 550.0},
+                "e2e_ms": {"min": 250.0, "p50": 600.0, "avg": 710.0, "p90": 1100.0, "p99": 1500.0, "max": 1800.0},
+            }
         },
     }
-    html_hist = render_html_report(t_hist, client_series=cs, server_telemetry=st_pd, forensics=f_hist)
-    emb_hist = _extract_embedded_report_json(html_hist)
+    st_synth = {
+        "available": True,
+        "status": "available",
+        "topology_mode": "disaggregated",
+        "metric_sources": {"vllm_stage_latencies": "role_separated"},
+        "step_seconds": 5,
+        "pods": ["prefill-0", "decode-0"],
+        "per_pod": [
+            {"pod": "prefill-0", "role": "prefill", "request_rate_rps": {"mean": 4.0}},
+            {"pod": "decode-0", "role": "decode", "request_rate_rps": {"mean": 4.0}},
+        ],
+        "router": {
+            "scheduler_latency_mean_ms": {"mean": 2.0},
+            "scheduler_latency_p50_ms": {"mean": 1.5},
+            "scheduler_latency_p90_ms": {"mean": 4.0},
+        },
+        "summary": {
+            "nixl_transfer_latency_mean_ms": {"mean": 25.0},
+            "nixl_transfer_latency_p50_ms": {"mean": 20.0},
+            "nixl_transfer_latency_p90_ms": {"mean": 45.0},
+        },
+        "summary_by_role": {
+            "prefill": {
+                "vllm_ttft_mean_ms": {"mean": 120.0},
+                "vllm_ttft_p50_ms": {"mean": 100.0},
+                "vllm_ttft_p90_ms": {"mean": 180.0},
+                "vllm_queue_time_mean_ms": {"mean": 35.0},
+                "vllm_queue_time_p50_ms": {"mean": 150.0},
+                "vllm_queue_time_p90_ms": {"mean": 270.0},
+            },
+            "decode": {
+                "vllm_ttft_mean_ms": {"mean": 70.0},
+                "vllm_ttft_p50_ms": {"mean": 60.0},
+                "vllm_ttft_p90_ms": {"mean": 110.0},
+                "vllm_decode_time_mean_ms": {"mean": 500.0},
+                "vllm_decode_time_p50_ms": {"mean": 420.0},
+                "vllm_decode_time_p90_ms": {"mean": 780.0},
+            },
+        },
+        "series": [],
+        "role_series": [],
+    }
+    html_synth = render_html_report(
+        t_synth,
+        client_series=cs_synth,
+        server_telemetry=st_synth,
+        forensics={"schema_version": 9, "verdict": {"code": "healthy", "label": "Healthy"}},
+    )
+    emb_synth = _extract_embedded_report_json(html_synth)
 
-    # Case C: v6 slice normalization (P50 unclamped + P90 10s-clamped)
-    t_v6 = _make_task("00000031", name="v6 Normalized")
-    f_v6 = {
-        "schema_version": 6,
+    # Case C: Legacy saved-run fallback (persisted P50/P90 with engine_overhead_ms and no server Mean histograms)
+    t_legacy = _make_task("00000031", name="Legacy Read-Only Fallback")
+    f_legacy = {
+        "schema_version": 8,
         "verdict": {"code": "healthy", "label": "Healthy"},
         "stage_latency_breakdown": {
             "available": True,
@@ -7479,43 +7664,51 @@ def test_html_report_v29_granular_ttft_decomp_and_opacity(sim_env: Path) -> None
                 "available": True,
                 "source": "server_telemetry",
                 "epp_scheduling_ms": 1.0,
-                "queue_time_ms": 100.0,
-                "prefill_time_ms": 400.0,
-                "decode_time_ms": 900.0,
-                "gateway_overhead_ms": 500.0,
-                "server_ttft_ms": 834.5,
-                "client_ttft_ms": 1001.0,
-                "ttft_stage_ms": 1001.0,
-                "total_stage_ms": 1901.0,
-                "share_of_e2e_pct": {},
-                "share_of_ttft_pct": {},
+                "queue_time_ms": 10.0,
+                "prefill_time_ms": 90.0,
+                "engine_overhead_ms": 34.5,
+                "gateway_overhead_ms": 14.5,
+                "decode_time_ms": 400.0,
+                "client_ttft_ms": 150.0,
+                "ttft_stage_ms": 150.0,
+                "total_stage_ms": 550.0,
+                "share_of_e2e_pct": {"decode_time": 72.7},
+                "share_of_ttft_pct": {"prefill_time": 60.0},
             },
             "p90": {
                 "available": True,
                 "source": "server_telemetry",
                 "epp_scheduling_ms": 2.0,
-                "queue_time_ms": 500.0,
-                "prefill_time_ms": 900.0,
-                "decode_time_ms": 2000.0,
-                "gateway_overhead_ms": 12000.0,
-                "server_ttft_ms": 9800.0,
-                "client_ttft_ms": 13402.0,
-                "ttft_stage_ms": 13402.0,
-                "total_stage_ms": 15402.0,
-                "share_of_e2e_pct": {},
-                "share_of_ttft_pct": {},
+                "queue_time_ms": 20.0,
+                "prefill_time_ms": 180.0,
+                "engine_overhead_ms": 60.0,
+                "gateway_overhead_ms": 38.0,
+                "decode_time_ms": 700.0,
+                "client_ttft_ms": 300.0,
+                "ttft_stage_ms": 300.0,
+                "total_stage_ms": 1000.0,
+                "share_of_e2e_pct": {"decode_time": 70.0},
+                "share_of_ttft_pct": {"prefill_time": 60.0},
             },
         },
         "ttft_decomposition": {
-            "vllm_prefill_p50_ms": 999.0,
-            "vllm_queue_p50_ms": 999.0,
-            "overhead_p50_ms": 999.0,
+            "available": True,
+            "source": "server_telemetry",
+            "p50": {
+                "available": True,
+                "epp_scheduling_ms": 1.0,
+                "queue_ms": 10.0,
+                "prefill_ms": 90.0,
+                "engine_overhead_ms": 34.5,
+                "gateway_overhead_ms": 14.5,
+                "client_ttft_ms": 150.0,
+            },
         },
     }
-    html_v6 = render_html_report(
-        t_v6, client_series=cs, server_telemetry={"available": True, "status": "available"}, forensics=f_v6
+    html_legacy = render_html_report(
+        t_legacy, client_series=cs, server_telemetry={"available": True, "status": "available"}, forensics=f_legacy
     )
-    emb_v6 = _extract_embedded_report_json(html_v6)
+    emb_legacy = _extract_embedded_report_json(html_legacy)
 
     vm_harness = r"""
 const fs = require("fs");
@@ -7617,16 +7810,13 @@ async function runCase(payload) {
     window: { devicePixelRatio: 1, innerWidth: 1280, innerHeight: 800, scrollY: 0, addEventListener() {}, print() {} },
     getComputedStyle: () => ({ getPropertyValue: () => "#93a4bd" }),
     navigator: {},
-    TextDecoder,
-    Uint8Array,
+    TextDecoder, Uint8Array,
     atob: (s) => Buffer.from(s, "base64").toString("binary"),
     URL, Blob, Response,
     DecompressionStream: globalThis.DecompressionStream,
     ResizeObserver: undefined,
     requestAnimationFrame: (fn) => fn(),
-    setTimeout,
-    clearTimeout,
-    console,
+    setTimeout, clearTimeout, console,
     Math, Number, String, Array, Object, JSON, Set, Map, RegExp, Date, Error, Promise,
     isFinite, parseFloat, parseInt,
   };
@@ -7637,61 +7827,64 @@ async function runCase(payload) {
 }
 
 (async () => {
-  // Case A: Explicit P/D + canonical legend order + opacity + tooltip zero-filter + pill zero-filter
+  // Case A: Explicit v2 P/D + sequential legend + zero-suppression + skew + offload notice + marginal_quantiles
   const { root: rExp, tooltip: tipExp } = await runCase(cases.explicit);
-  const bExp = rExp.children.find((n) => n.getAttribute("data-page") === "bottlenecks");
-  const decompExp = findAll(bExp, (n) => n.getAttribute("id") === "b-ttft-decomp")[0];
+  const sExp = rExp.children.find((n) => n.getAttribute("data-page") === "serving");
+  const decompExp = findAll(sExp, (n) => n.getAttribute("id") === "s-ttft-decomp")[0];
+  const stageExp = findAll(sExp, (n) => n.getAttribute("id") === "s-latency")[0];
   const legendsExp = findAll(decompExp, (n) => hasClass(n, "legend-item")).map((n) => nodeText(n));
   assert.deepStrictEqual(legendsExp, [
-    "Prefill Time",
-    "Decode First-Step Compute",
-    "KV Transfer (NIXL)",
-    "Prefill Engine / API Overhead",
-    "Decode Handoff / SSE Overhead",
     "EPP Scheduling",
-    "Client / Gateway / Network",
+    "Prefill Execution",
+    "KV Transfer (NIXL)",
+    "Decode First-Token",
   ]);
-  const gwSwatch = findAll(decompExp, (n) => hasClass(n, "legend-swatch")).at(-1);
-  assert(String(gwSwatch.attributes.style || "").includes("opacity:0.48"), `Expected 0.48 legend opacity, got ${gwSwatch.attributes.style}`);
-  const rectOpacities = findAll(decompExp, (n) => n.tagName === "RECT" && n.attributes["fill-opacity"] !== undefined);
-  assert(rectOpacities.length > 0, "Expected fill-opacity on semi-transparent bar rect");
-  // Summary pills from P50 must omit Queue Time (0) and Client / Gateway / Network (0)
   const pillsExp = findAll(decompExp, (n) => hasClass(n, "stage-share-card")).map((n) => nodeText(n));
-  assert(!pillsExp.some((p) => p.includes("Queue Time")), "Zero Queue Time must not appear in pills");
-  assert(!pillsExp.some((p) => p.includes("Client / Gateway / Network")), "Zero P50 gateway must not appear in pills");
-  assert(pillsExp.some((p) => p.includes("Decode First-Step Compute")));
-  assert(pillsExp.some((p) => p.includes("Prefill Engine / API Overhead")));
-  assert(pillsExp.some((p) => p.includes("Decode Handoff / SSE Overhead")));
-  // Hover first rect (P50 bar): tooltip must exclude Client / Gateway / Network (0 ms on P50) and show dot opacity on P90
-  const rectsExp = findAll(decompExp, (n) => n.tagName === "RECT");
-  rectsExp[0].dispatchEvent("mousemove", { clientX: 10, clientY: 10 });
-  const p50TipText = nodeText(tipExp);
-  assert(!p50TipText.includes("Client / Gateway / Network"), `P50 tooltip must omit 0ms segment, got: ${p50TipText}`);
-  rectsExp.at(-1).dispatchEvent("mousemove", { clientX: 10, clientY: 10 });
-  const p90TipText = nodeText(tipExp);
-  assert(p90TipText.includes("Client / Gateway / Network"), `P90 tooltip must include 115.50ms segment, got: ${p90TipText}`);
-  const tipDots = findAll(tipExp, (n) => hasClass(n, "stack-tip-dot"));
-  assert(tipDots.some((d) => String(d.attributes.style || "").includes("opacity:0.48")), "Expected tooltip dot opacity 0.48");
+  assert(!pillsExp.some((p) => p.includes("Prefill Queue")), "Zero Prefill Queue must not appear in pills");
+  assert(!pillsExp.some((p) => p.includes("Gateway & Routing Overhead")), "Zero Gateway must not appear in pills");
+  assert(pillsExp.some((p) => p.includes("Decode First-Token") && p.includes("42 ms")));
+  const decompExpTxt = nodeText(decompExp);
+  assert(decompExpTxt.includes("offload ratio α = 75%"), `Expected alpha=75% notice, got: ${decompExpTxt}`);
+  assert(decompExpTxt.includes("exceeds Client TTFT (390 ms) by 12.50 ms"), `Expected negative skew notice, got: ${decompExpTxt}`);
+  assert(decompExpTxt.includes("(offloaded reqs)"), "Expected conditional_offload tag in quantiles table");
+  assert(decompExpTxt.includes("Measured Component Quantiles (Non-Additive Reference)"), "Expected quantiles table");
+  // Short-circuit verification: normalizeOfflineV6StageSlice must NOT invent Legacy Server Residual on v2 P50 slice
+  findAll(stageExp, (n) => n.tagName === "BUTTON" && n.textContent === "P50").forEach((btn) => btn.dispatchEvent("click", {}));
+  assert(!nodeText(stageExp).includes("Legacy Server Residual"), "v2 P50 must short-circuit legacy normalization");
+  assert(nodeText(stageExp).includes("14.70 ms"), "v2 P50 must preserve exact 14.70 ms gateway_overhead_ms");
 
-  // Case B: Historical role_breakdown fallback with 270ms floor bypass on P90
-  const { root: rHist, tooltip: tipHist } = await runCase(cases.hist);
-  const bHist = rHist.children.find((n) => n.getAttribute("data-page") === "bottlenecks");
-  const decompHist = findAll(bHist, (n) => n.getAttribute("id") === "b-ttft-decomp")[0];
-  const rectsHist = findAll(decompHist, (n) => n.tagName === "RECT");
-  rectsHist.at(-1).dispatchEvent("mousemove", { clientX: 10, clientY: 10 });
-  const histP90Tip = nodeText(tipHist);
-  assert(histP90Tip.includes("Prefill Engine / API Overhead") && histP90Tip.includes("644.26 ms"), `Expected 644.26 ms Prefill Engine overhead in P90 tip, got: ${histP90Tip}`);
-  assert(histP90Tip.includes("Decode Handoff / SSE Overhead") && histP90Tip.includes("750.53 ms"), `Expected 750.53 ms Decode Handoff overhead in P90 tip, got: ${histP90Tip}`);
+  // Hover horizontal stacked bar track -> tooltip omits 0ms stages and includes skew note
+  const hbarTrack = findAll(decompExp, (n) => hasClass(n, "hbar-track"))[0];
+  assert(hbarTrack, "Expected horizontal stacked bar track");
+  hbarTrack.dispatchEvent("mousemove", { clientX: 10, clientY: 10 });
+  const tipTxt = nodeText(tipExp);
+  assert(!tipTxt.includes("Gateway & Routing Overhead"), `Tooltip must omit 0ms gateway, got: ${tipTxt}`);
+  assert(tipTxt.includes("Decode First-Token") && tipTxt.includes("42 ms"), `Tooltip missing Decode First-Token: ${tipTxt}`);
 
-  // Case C: v6 slice normalization (Stage Share Summary & TTFT Decomposition agree on Engine / API Overhead vs Server TTFT Residual)
-  const { root: rV6 } = await runCase(cases.v6);
-  const bV6 = rV6.children.find((n) => n.getAttribute("data-page") === "bottlenecks");
-  const stageV6 = findAll(bV6, (n) => n.getAttribute("id") === "b-stage-breakdown")[0];
-  const decompV6 = findAll(bV6, (n) => n.getAttribute("id") === "b-ttft-decomp")[0];
-  assert(nodeText(stageV6).includes("334.50 ms"), `Expected normalized v6 engine_overhead_ms 334.50 ms in Stage Share Summary, got: ${nodeText(stageV6)}`);
-  assert(nodeText(stageV6).includes("165.50 ms"), `Expected normalized v6 gateway_overhead_ms 165.50 ms in Stage Share Summary, got: ${nodeText(stageV6)}`);
-  assert(nodeText(decompV6).includes("Server TTFT Residual"), "Expected Server TTFT Residual when v6 P90 is 10s-clamped");
-  assert(nodeText(decompV6).includes("334.50 ms"), "Expected TTFT Decomp to agree with normalized Stage Share Summary");
+  // Case B: v2 role_separated synthesis with sub-300ms queue guard & vllm_ttft_mean_ms
+  const { root: rSynth } = await runCase(cases.synth);
+  const sSynth = rSynth.children.find((n) => n.getAttribute("data-page") === "serving");
+  const stageSynth = findAll(sSynth, (n) => n.getAttribute("id") === "s-latency")[0];
+  const decompSynth = findAll(sSynth, (n) => n.getAttribute("id") === "s-ttft-decomp")[0];
+  const decompSynthTxt = nodeText(decompSynth);
+  // Mean: EPP=2, Prefill Queue=35, Prefill Execution=85, KV=25, Decode First-Token=45, Gateway=210-192=18
+  assert(decompSynthTxt.includes("Prefill Queue") && decompSynthTxt.includes("35 ms"), `Expected Mean Prefill Queue 35 ms, got: ${decompSynthTxt}`);
+  assert(decompSynthTxt.includes("Prefill Execution") && decompSynthTxt.includes("85 ms"), `Expected Mean Prefill Execution 85 ms, got: ${decompSynthTxt}`);
+  assert(decompSynthTxt.includes("Decode First-Token") && decompSynthTxt.includes("45 ms"), `Expected Mean Decode First-Token 45 ms, got: ${decompSynthTxt}`);
+  // Click P90 in Stage Share Summary -> sub-300ms guard keeps Prefill Queue <= 180*(35/120)=52.5ms, so Prefill Execution = 127.5ms (never 0!)
+  const p90ShareBtns = findAll(stageSynth, (n) => n.tagName === "BUTTON" && n.textContent === "P90");
+  assert(p90ShareBtns.length >= 1, "Expected P90 share selector button");
+  p90ShareBtns[0].dispatchEvent("click", {});
+  const synthP90Txt = nodeText(stageSynth);
+  assert(synthP90Txt.includes("52.50 ms") && synthP90Txt.includes("127.50 ms"), `Expected sub-300ms guard P90 split 52.50 / 127.50 ms, got: ${synthP90Txt}`);
+
+  // Case C: Legacy read-only fallback without server Mean histograms
+  const { root: rLeg } = await runCase(cases.legacy);
+  const sLeg = rLeg.children.find((n) => n.getAttribute("data-page") === "serving");
+  const decompLeg = findAll(sLeg, (n) => n.getAttribute("id") === "s-ttft-decomp")[0];
+  const legTxt = nodeText(decompLeg);
+  assert(legTxt.includes("Legacy run without server Mean histograms; showing persisted non-additive P50 stage estimates."), `Expected legacy notice, got: ${legTxt}`);
+  assert(legTxt.includes("Legacy Server Residual") && legTxt.includes("34.50 ms"), `Expected read-only Legacy Server Residual 34.50 ms, got: ${legTxt}`);
 })().catch((err) => {
   console.error(err);
   process.exit(1);
@@ -7699,13 +7892,13 @@ async function runCase(payload) {
 """
     proc = subprocess.run(
         [node_bin, "-e", vm_harness, str(charts_js_path)],
-        input=json.dumps({"explicit": emb_explicit, "hist": emb_hist, "v6": emb_v6}),
+        input=json.dumps({"explicit": emb_explicit, "synth": emb_synth, "legacy": emb_legacy}),
         capture_output=True,
         text=True,
         check=False,
     )
     assert proc.returncode == 0, (
-        f"Node v29 granular TTFT decomp check failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+        f"Node v29 v2 TTFT decomp check failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
     )
 
 
@@ -7935,9 +8128,10 @@ vm.runInNewContext(instrumented, ctx);
   assert.strictEqual(ex.msFmt(1000), "1 s");
   assert.strictEqual(ex.msFmt(1500.5), "1.50 s");
 
-  assert.strictEqual(ex.tpotFmt(18), "18 ms/tok");
-  assert.strictEqual(ex.tpotFmt(11.2), "11.20 ms/tok");
-  assert.strictEqual(ex.tpotFmt(0.004), "0.00 ms/tok");
+  assert.strictEqual(ex.tpotFmt(18), "18 ms");
+  assert.strictEqual(ex.tpotFmt(11.2), "11.20 ms");
+  assert.strictEqual(ex.tpotFmt(0.004), "0.00 ms");
+  assert.strictEqual(ex.tpotFmt(1500), "1,500 ms");
 
   assert.strictEqual(ex.axisNum(100, 100), "100");
   assert.strictEqual(ex.axisNum(0.05, 0.1), "0.05");
@@ -7969,7 +8163,7 @@ vm.runInNewContext(instrumented, ctx);
   assert(overviewText.includes("12.50 / 12.35 req/s"), `Expected 2-decimal throughput/goodput, got: ${overviewText}`);
   assert(overviewText.includes("500 tok/s"), `Expected clean integer 500 tok/s, got: ${overviewText}`);
   assert(overviewText.includes("0.70 ms / 1.50 s"), `Expected 0.70 ms / 1.50 s TTFT, got: ${overviewText}`);
-  assert(overviewText.includes("11.20 ms/tok / 18 ms/tok"), `Expected 11.20 ms/tok / 18 ms/tok TPOT, got: ${overviewText}`);
+  assert(overviewText.includes("11.20 ms / 18 ms"), `Expected 11.20 ms / 18 ms TPOT, got: ${overviewText}`);
   assert(overviewText.includes("0.05%"), `Expected 0.05% error rate, got: ${overviewText}`);
   assert(!overviewText.includes("-0.00"), "Must never render negative zero");
 })().catch((err) => {
@@ -7988,10 +8182,10 @@ vm.runInNewContext(instrumented, ctx);
 
 
 def test_html_report_v30_six_slice_ttft_decomp_and_historical_synthesis(sim_env: Path) -> None:
-    """v30 offline HTML report: 6-slice TTFT decomposition (Min..Max), primaryRow P50 anchor, historical synthesis, EmptyState guard, and XSS-safe tooltips."""
+    """v30 offline HTML report: additive Mean TTFT bar, non-additive marginal quantiles, unfabricated Min/Max, EmptyState guard, and XSS-safe tooltips."""
     from llm_d_lens.simulation.reporting import builder as report_builder
 
-    assert report_builder.REPORT_TEMPLATE_VERSION_MARKER == "<!-- lens-report-v42 -->"
+    assert report_builder.REPORT_TEMPLATE_VERSION_MARKER == "<!-- lens-report-v79 -->"
 
     node_bin = shutil.which("node")
     if not node_bin:
@@ -8002,10 +8196,11 @@ def test_html_report_v30_six_slice_ttft_decomp_and_historical_synthesis(sim_env:
     charts_js = assets_dir.joinpath("report_charts.js").read_text(encoding="utf-8")
     charts_js_path = Path(str(assets_dir.joinpath("report_charts.js")))
 
-    assert template_html.splitlines()[1].strip() == "<!-- lens-report-v42 -->"
+    assert template_html.splitlines()[1].strip() == "<!-- lens-report-v79 -->"
     assert ".stack-tip-note" in template_html
+    assert ".ttft-quantiles-table" in template_html
+    assert '"Measured Component Quantiles":' in charts_js
     assert '"Unattributed TTFT":' in charts_js
-    assert "Min, P50, Mean, P90, P99, and Max" in charts_js
     for block_name in ("HELP_TEXTS", "HELP_FORMULAS"):
         m = re.search(rf"const {block_name} = \{{(?P<body>.*?)\n  \}};", charts_js, re.DOTALL)
         assert m is not None
@@ -8013,12 +8208,19 @@ def test_html_report_v30_six_slice_ttft_decomp_and_historical_synthesis(sim_env:
             if ":" not in line:
                 continue
             _, val_part = line.split(":", 1)
-            assert not re.search(r"\b(vllm|sglang|trtllm|gpu)\b", val_part, re.IGNORECASE), (
-                f"{block_name} value leaked engine/GPU wording: {line!r}"
-            )
+            if block_name == "HELP_TEXTS":
+                assert not re.search(r"\b(vllm|sglang|trtllm|gpu)\b", val_part, re.IGNORECASE), (
+                    f"{block_name} value leaked engine/GPU wording: {line!r}"
+                )
+            else:
+                assert not re.search(
+                    r"(sglang:|trtllm:|\bgpu\b|DCGM_FI_|hw_gpu_|hw_memory_|hw_power_|hw_temperature_|xpum_|rocm_smi_|habana_)",
+                    val_part,
+                    re.IGNORECASE,
+                ), f"{block_name} value leaked forbidden term: {line!r}"
 
-    # Case A: Explicit 6-slice v30 payload + XSS probe in slice_note + primaryRow anchored to P50
-    xss_probe = "<img src=x onerror=alert(1)> Server stage histograms do not expose single-request minimums."
+    # Case A: Explicit v2 6-slice payload + XSS probe in slice_note + exact additive Mean bar + marginal_quantiles table
+    xss_probe = "<img src=x onerror=alert(1)> Independent mean attribution."
     cs_explicit = _sample_client_series()
     st_stub = {
         "available": True,
@@ -8035,33 +8237,35 @@ def test_html_report_v30_six_slice_ttft_decomp_and_historical_synthesis(sim_env:
         "series": [],
     }
     f_explicit = {
-        "schema_version": 8,
+        "schema_version": 9,
         "verdict": {"code": "healthy", "label": "Healthy"},
         "stage_latency_breakdown": {
+            "decomposition_version": 2,
+            "is_role_separated_pd": True,
+            "pd_offload_ratio": 1.0,
+            "primary_slice": "mean",
             "available": True,
             "source": "server_telemetry",
             "has_kv_transfer_series": True,
             "min": {
                 "available": True,
-                "source": "server_telemetry",
+                "source": "client_fallback",
+                "additive": False,
                 "ttft_unattributed_ms": 120.25,
                 "decode_time_ms": 400.0,
                 "ttft_stage_ms": 120.25,
                 "total_stage_ms": 520.25,
                 "client_ttft_ms": 120.25,
-                "slice_note": xss_probe,
             },
             "p50": {
                 "available": True,
                 "source": "server_telemetry",
+                "additive": False,
                 "epp_scheduling_ms": 0.25,
                 "queue_time_ms": 0.0,
-                "kv_transfer_ms": 110.0,
                 "prefill_time_ms": 220.0,
-                "decode_first_step_ms": 25.0,
-                "prefill_engine_overhead_ms": 60.0,
-                "decode_handoff_overhead_ms": 80.0,
-                "engine_overhead_ms": 165.0,
+                "kv_transfer_ms": 110.0,
+                "decode_ttft_step_ms": 165.0,
                 "gateway_overhead_ms": 0.0,
                 "decode_time_ms": 1000.0,
                 "ttft_stage_ms": 495.25,
@@ -8071,31 +8275,30 @@ def test_html_report_v30_six_slice_ttft_decomp_and_historical_synthesis(sim_env:
             "mean": {
                 "available": True,
                 "source": "server_telemetry",
+                "additive": True,
                 "epp_scheduling_ms": 0.3,
                 "queue_time_ms": 10.0,
-                "kv_transfer_ms": 130.0,
                 "prefill_time_ms": 260.0,
-                "decode_first_step_ms": 30.0,
-                "prefill_engine_overhead_ms": 70.0,
-                "decode_handoff_overhead_ms": 90.0,
-                "engine_overhead_ms": 190.0,
+                "kv_transfer_ms": 130.0,
+                "decode_ttft_step_ms": 190.0,
                 "gateway_overhead_ms": 12.0,
                 "decode_time_ms": 1100.0,
                 "ttft_stage_ms": 602.3,
                 "total_stage_ms": 1702.3,
                 "client_ttft_ms": 602.3,
+                "slice_note": xss_probe,
+                "share_of_e2e_pct": {"decode_time": 64.6, "prefill_time": 15.3},
+                "share_of_ttft_pct": {"prefill_time": 43.2, "decode_ttft_step": 31.5},
             },
             "p90": {
                 "available": True,
                 "source": "server_telemetry",
+                "additive": False,
                 "epp_scheduling_ms": 0.5,
                 "queue_time_ms": 25.0,
-                "kv_transfer_ms": 200.0,
                 "prefill_time_ms": 410.0,
-                "decode_first_step_ms": 45.0,
-                "prefill_engine_overhead_ms": 110.0,
-                "decode_handoff_overhead_ms": 140.0,
-                "engine_overhead_ms": 295.0,
+                "kv_transfer_ms": 200.0,
+                "decode_ttft_step_ms": 295.0,
                 "gateway_overhead_ms": 30.0,
                 "decode_time_ms": 1400.0,
                 "ttft_stage_ms": 960.5,
@@ -8105,14 +8308,12 @@ def test_html_report_v30_six_slice_ttft_decomp_and_historical_synthesis(sim_env:
             "p99": {
                 "available": True,
                 "source": "server_telemetry",
+                "additive": False,
                 "epp_scheduling_ms": 0.9,
                 "queue_time_ms": 45.0,
-                "kv_transfer_ms": 290.0,
                 "prefill_time_ms": 610.0,
-                "decode_first_step_ms": 60.0,
-                "prefill_engine_overhead_ms": 160.0,
-                "decode_handoff_overhead_ms": 190.0,
-                "engine_overhead_ms": 410.0,
+                "kv_transfer_ms": 290.0,
+                "decode_ttft_step_ms": 410.0,
                 "gateway_overhead_ms": 40.0,
                 "decode_time_ms": 1800.0,
                 "ttft_stage_ms": 1395.9,
@@ -8121,110 +8322,111 @@ def test_html_report_v30_six_slice_ttft_decomp_and_historical_synthesis(sim_env:
             },
             "max": {
                 "available": True,
-                "source": "server_telemetry",
-                "epp_scheduling_ms": 1.2,
-                "queue_time_ms": 50.0,
-                "kv_transfer_ms": 320.0,
-                "prefill_time_ms": 680.0,
-                "engine_overhead_ms": 548.8,
-                "gateway_overhead_ms": None,
+                "source": "client_fallback",
+                "additive": False,
+                "ttft_unattributed_ms": 1600.0,
                 "decode_time_ms": 2000.0,
                 "ttft_stage_ms": 1600.0,
                 "total_stage_ms": 3600.0,
                 "client_ttft_ms": 1600.0,
-                "slice_note": "Server histograms do not report per-request max; stages reflect peak-window P99 bounds reconciled to exact client Max TTFT.",
             },
         },
         "ttft_decomposition": {
+            "decomposition_version": 2,
+            "is_role_separated_pd": True,
+            "pd_offload_ratio": 1.0,
+            "primary_slice": "mean",
             "available": True,
             "source": "server_telemetry",
-            "min": {
-                "available": True,
-                "ttft_unattributed_ms": 120.25,
-                "client_ttft_ms": 120.25,
-                "slice_note": xss_probe,
-            },
-            "p50": {
-                "available": True,
-                "prefill_ms": 220.0,
-                "decode_first_step_ms": 25.0,
-                "queue_ms": 0.0,
-                "kv_transfer_ms": 110.0,
-                "prefill_engine_overhead_ms": 60.0,
-                "decode_handoff_overhead_ms": 80.0,
-                "epp_scheduling_ms": 0.25,
-                "engine_overhead_ms": 165.0,
-                "gateway_overhead_ms": 0.0,
-                "client_ttft_ms": 495.25,
-            },
             "mean": {
                 "available": True,
-                "prefill_ms": 260.0,
-                "decode_first_step_ms": 30.0,
-                "queue_ms": 10.0,
-                "kv_transfer_ms": 130.0,
-                "prefill_engine_overhead_ms": 70.0,
-                "decode_handoff_overhead_ms": 90.0,
+                "source": "server_telemetry",
+                "additive": True,
                 "epp_scheduling_ms": 0.3,
-                "engine_overhead_ms": 190.0,
+                "queue_time_ms": 10.0,
+                "prefill_time_ms": 260.0,
+                "kv_transfer_ms": 130.0,
+                "decode_ttft_step_ms": 190.0,
                 "gateway_overhead_ms": 12.0,
                 "client_ttft_ms": 602.3,
+                "slice_note": xss_probe,
             },
-            "p90": {
-                "available": True,
-                "prefill_ms": 410.0,
-                "decode_first_step_ms": 45.0,
-                "queue_ms": 25.0,
-                "kv_transfer_ms": 200.0,
-                "prefill_engine_overhead_ms": 110.0,
-                "decode_handoff_overhead_ms": 140.0,
-                "epp_scheduling_ms": 0.5,
-                "engine_overhead_ms": 295.0,
-                "gateway_overhead_ms": 30.0,
-                "client_ttft_ms": 960.5,
-            },
-            "p99": {
-                "available": True,
-                "prefill_ms": 610.0,
-                "decode_first_step_ms": 60.0,
-                "queue_ms": 45.0,
-                "kv_transfer_ms": 290.0,
-                "prefill_engine_overhead_ms": 160.0,
-                "decode_handoff_overhead_ms": 190.0,
-                "epp_scheduling_ms": 0.9,
-                "engine_overhead_ms": 410.0,
-                "gateway_overhead_ms": 40.0,
-                "client_ttft_ms": 1395.9,
-            },
-            "max": {
-                "available": True,
-                "prefill_ms": 680.0,
-                "queue_ms": 50.0,
-                "kv_transfer_ms": 320.0,
-                "epp_scheduling_ms": 1.2,
-                "engine_overhead_ms": 548.8,
-                "gateway_overhead_ms": None,
-                "client_ttft_ms": 1600.0,
-                "slice_note": "Server histograms do not report per-request max; stages reflect peak-window P99 bounds reconciled to exact client Max TTFT.",
-            },
+            "marginal_quantiles": [
+                {
+                    "id": "client_ttft",
+                    "label": "Client TTFT",
+                    "conditional_offload": False,
+                    "min_ms": 120.25,
+                    "p50_ms": 495.25,
+                    "mean_ms": 602.3,
+                    "p90_ms": 960.5,
+                    "p99_ms": 1395.9,
+                    "max_ms": 1600.0,
+                },
+                {
+                    "id": "epp_scheduling",
+                    "label": "EPP Scheduling",
+                    "conditional_offload": False,
+                    "min_ms": None,
+                    "p50_ms": 0.25,
+                    "mean_ms": 0.3,
+                    "p90_ms": 0.5,
+                    "p99_ms": 0.9,
+                    "max_ms": None,
+                },
+                {
+                    "id": "prefill_pod_ttft",
+                    "label": "Prefill Pod TTFT",
+                    "conditional_offload": False,
+                    "min_ms": None,
+                    "p50_ms": 220.0,
+                    "mean_ms": 270.0,
+                    "p90_ms": 435.0,
+                    "p99_ms": 655.0,
+                    "max_ms": None,
+                },
+                {
+                    "id": "kv_transfer",
+                    "label": "KV Transfer (NIXL)",
+                    "conditional_offload": False,
+                    "min_ms": None,
+                    "p50_ms": 110.0,
+                    "mean_ms": 130.0,
+                    "p90_ms": 200.0,
+                    "p99_ms": 290.0,
+                    "max_ms": None,
+                },
+                {
+                    "id": "decode_pod_ttft",
+                    "label": "Decode Pod TTFT",
+                    "conditional_offload": False,
+                    "min_ms": None,
+                    "p50_ms": 275.0,
+                    "mean_ms": 320.0,
+                    "p90_ms": 495.0,
+                    "p99_ms": 700.0,
+                    "max_ms": None,
+                },
+            ],
         },
     }
     html_explicit = render_html_report(
-        _make_task("0000003c", name="v30 Explicit 6-Slice"),
+        _make_task("0000003c", name="v30 Explicit v2 6-Slice"),
         client_series=cs_explicit,
         server_telemetry=st_stub,
         forensics=f_explicit,
     )
-    assert "<!-- lens-report-v42 -->" in html_explicit
+    assert "<!-- lens-report-v79 -->" in html_explicit
     emb_explicit = _extract_embedded_report_json(html_explicit)
 
-    # Case B: Historical v8 P/D run with only p50/p90/mean on disk -> live synthesis of min/p99/max with PD sub-split + 305ms floor bypass
+    # Case B: Historical synthesis when forensics.stage_latency_breakdown is absent
+    # Verifies Min/Max are NEVER fabricated with server splits, Mean additive bar is synthesized, and marginal_quantiles fallback works
     cs_hist = {
         "schema_version": 1,
-        "warmup_seconds": 5.0,
+        "warmup_seconds": 0.0,
         "origin_epoch": 1795700000.0,
         "windows": {
-            "profiling": {
+            "full": {
                 "ttft_ms": {"min": 140.0, "p50": 500.0, "avg": 750.0, "p90": 1500.0, "p99": 2500.0, "max": 2800.0},
                 "e2e_ms": {"min": 400.0, "p50": 1200.0, "avg": 1600.0, "p90": 3000.0, "p99": 4500.0, "max": 5000.0},
             },
@@ -8242,168 +8444,55 @@ def test_html_report_v30_six_slice_ttft_decomp_and_historical_synthesis(sim_env:
             {"pod": "decode-0", "role": "decode", "request_rate_rps": {"mean": 4.0}},
         ],
         "router": {
-            "scheduler_latency_p95_ms": {"mean": 0.4, "p99": 1.0, "max": 1.5},
+            "scheduler_latency_mean_ms": {"mean": 0.5},
+            "scheduler_latency_p50_ms": {"mean": 0.3},
+            "scheduler_latency_p90_ms": {"mean": 0.8},
+            "scheduler_latency_p95_ms": {"mean": 1.0, "p99": 1.2},
         },
         "summary": {
-            "nixl_transfer_latency_p99_ms": {"mean": 600.0, "p99": 800.0, "max": 900.0},
-            "vllm_ttft_p99_ms": {"mean": 2000.0, "p99": 2400.0, "max": 2700.0},
-            "vllm_e2e_p99_ms": {"mean": 3500.0, "p99": 4200.0, "max": 4800.0},
-            "vllm_prefill_time_p90_ms": {"mean": 800.0, "p99": 1000.0, "max": 1100.0},
-            "vllm_queue_time_p90_ms": {"mean": 300.0, "p99": 310.0, "max": 320.0},
-            "vllm_decode_time_p90_ms": {"mean": 1500.0, "p99": 1900.0, "max": 2100.0},
+            "nixl_transfer_latency_mean_ms": {"mean": 200.0},
+            "nixl_transfer_latency_p50_ms": {"mean": 150.0},
+            "nixl_transfer_latency_p90_ms": {"mean": 400.0},
+            "nixl_transfer_latency_p99_ms": {"mean": 600.0, "p99": 750.0},
         },
         "summary_by_role": {
             "prefill": {
-                "vllm_ttft_p99_ms": {"mean": 1200.0, "p99": 1500.0, "max": 1650.0},
-                "vllm_queue_time_mean_ms": {"mean": 0.5, "p99": 0.5, "max": 0.5},
-                "vllm_queue_time_p90_ms": {"mean": 270.0, "p99": 297.0, "max": 297.0},
-                "vllm_prefill_time_p90_ms": {"mean": 800.0, "p99": 1000.0, "max": 1100.0},
+                "vllm_ttft_mean_ms": {"mean": 310.0},
+                "vllm_ttft_p50_ms": {"mean": 210.0},
+                "vllm_ttft_p90_ms": {"mean": 620.0},
+                "vllm_ttft_p99_ms": {"mean": 900.0, "p99": 1100.0},
+                "vllm_queue_time_mean_ms": {"mean": 10.0},
+                "vllm_queue_time_p50_ms": {"mean": 150.0},
+                "vllm_queue_time_p90_ms": {"mean": 270.0},
             },
             "decode": {
-                "vllm_ttft_p99_ms": {"mean": 1100.0, "p99": 1350.0, "max": 1450.0},
-                "vllm_queue_time_mean_ms": {"mean": 500.0, "p99": 650.0, "max": 700.0},
-                "vllm_queue_time_p90_ms": {"mean": 650.0, "p99": 850.0, "max": 920.0},
-                "vllm_prefill_time_p90_ms": {"mean": 250.0, "p99": 297.0, "max": 297.0},
-                "vllm_decode_time_p90_ms": {"mean": 1500.0, "p99": 1900.0, "max": 2100.0},
+                "vllm_ttft_mean_ms": {"mean": 390.0},
+                "vllm_ttft_p50_ms": {"mean": 260.0},
+                "vllm_ttft_p90_ms": {"mean": 750.0},
+                "vllm_ttft_p99_ms": {"mean": 1100.0, "p99": 1350.0},
+                "vllm_decode_time_mean_ms": {"mean": 850.0},
+                "vllm_decode_time_p50_ms": {"mean": 700.0},
+                "vllm_decode_time_p90_ms": {"mean": 1500.0},
+                "vllm_decode_time_p99_ms": {"mean": 1900.0, "p99": 2100.0},
             },
         },
         "series": [],
         "role_series": [],
     }
-    f_hist = {
-        "schema_version": 8,
-        "verdict": {"code": "healthy", "label": "Healthy"},
-        "stage_latency_breakdown": {
-            "available": True,
-            "source": "server_telemetry",
-            "has_kv_transfer_series": True,
-            "role_breakdown": {
-                "prefill": {
-                    "ttft_p50_ms": 300.0,
-                    "queue_p50_ms": 150.0,
-                    "queue_mean_ms": 0.5,
-                    "prefill_p50_ms": 200.0,
-                    "ttft_p90_ms": 900.0,
-                    "queue_p90_ms": 270.0,
-                    "prefill_p90_ms": 600.0,
-                    "ttft_mean_ms": 450.0,
-                    "prefill_mean_ms": 300.0,
-                },
-                "decode": {
-                    "ttft_p50_ms": 250.0,
-                    "queue_raw_p50_ms": 150.0,
-                    "queue_raw_mean_ms": 200.0,
-                    "prefill_p50_ms": 40.0,
-                    "ttft_p90_ms": 700.0,
-                    "queue_raw_p90_ms": 400.0,
-                    "prefill_p90_ms": 90.0,
-                    "ttft_mean_ms": 350.0,
-                    "prefill_mean_ms": 50.0,
-                },
-            },
-            "p50": {
-                "available": True,
-                "source": "server_telemetry",
-                "epp_scheduling_ms": 0.2,
-                "queue_time_ms": 0.5,
-                "kv_transfer_ms": 150.0,
-                "prefill_time_ms": 200.0,
-                "decode_first_step_ms": 30.0,
-                "prefill_engine_overhead_ms": 50.0,
-                "decode_handoff_overhead_ms": 69.3,
-                "engine_overhead_ms": 149.3,
-                "gateway_overhead_ms": 0.0,
-                "decode_time_ms": 700.0,
-                "client_ttft_ms": 500.0,
-            },
-            "mean": {
-                "available": True,
-                "source": "server_telemetry",
-                "epp_scheduling_ms": 0.3,
-                "queue_time_ms": 2.0,
-                "kv_transfer_ms": 200.0,
-                "prefill_time_ms": 300.0,
-                "decode_first_step_ms": 40.0,
-                "prefill_engine_overhead_ms": 80.0,
-                "decode_handoff_overhead_ms": 90.0,
-                "engine_overhead_ms": 210.0,
-                "gateway_overhead_ms": 37.7,
-                "decode_time_ms": 850.0,
-                "client_ttft_ms": 750.0,
-            },
-            "p90": {
-                "available": True,
-                "source": "server_telemetry",
-                "epp_scheduling_ms": 0.4,
-                "queue_time_ms": 10.0,
-                "kv_transfer_ms": 400.0,
-                "prefill_time_ms": 600.0,
-                "decode_first_step_ms": 80.0,
-                "prefill_engine_overhead_ms": 160.0,
-                "decode_handoff_overhead_ms": 190.0,
-                "engine_overhead_ms": 430.0,
-                "gateway_overhead_ms": 59.6,
-                "decode_time_ms": 1500.0,
-                "client_ttft_ms": 1500.0,
-            },
-        },
-        "ttft_decomposition": {
-            "available": True,
-            "source": "server_telemetry",
-            "p50": {
-                "available": True,
-                "prefill_ms": 200.0,
-                "decode_first_step_ms": 30.0,
-                "queue_ms": 0.5,
-                "kv_transfer_ms": 150.0,
-                "prefill_engine_overhead_ms": 50.0,
-                "decode_handoff_overhead_ms": 69.3,
-                "epp_scheduling_ms": 0.2,
-                "engine_overhead_ms": 149.3,
-                "gateway_overhead_ms": 0.0,
-                "client_ttft_ms": 500.0,
-            },
-            "mean": {
-                "available": True,
-                "prefill_ms": 300.0,
-                "decode_first_step_ms": 40.0,
-                "queue_ms": 2.0,
-                "kv_transfer_ms": 200.0,
-                "prefill_engine_overhead_ms": 80.0,
-                "decode_handoff_overhead_ms": 90.0,
-                "epp_scheduling_ms": 0.3,
-                "engine_overhead_ms": 210.0,
-                "gateway_overhead_ms": 37.7,
-                "client_ttft_ms": 750.0,
-            },
-            "p90": {
-                "available": True,
-                "prefill_ms": 600.0,
-                "decode_first_step_ms": 80.0,
-                "queue_ms": 10.0,
-                "kv_transfer_ms": 400.0,
-                "prefill_engine_overhead_ms": 160.0,
-                "decode_handoff_overhead_ms": 190.0,
-                "epp_scheduling_ms": 0.4,
-                "engine_overhead_ms": 430.0,
-                "gateway_overhead_ms": 59.6,
-                "client_ttft_ms": 1500.0,
-            },
-        },
-    }
     html_hist = render_html_report(
         _make_task("0000003d", name="v30 Historical PD Synthesis"),
         client_series=cs_hist,
         server_telemetry=st_hist,
-        forensics=f_hist,
+        forensics={"schema_version": 8, "verdict": {"code": "healthy", "label": "Healthy"}},
     )
     emb_hist = _extract_embedded_report_json(html_hist)
 
-    # Case C: client_fallback EmptyState guard (decomp.available === false must render 0 bars)
+    # Case C: client_fallback EmptyState guard (decomp.available === false must render 0 bar tracks)
     f_client = {
-        "schema_version": 8,
+        "schema_version": 9,
         "verdict": {"code": "healthy", "label": "Healthy"},
         "stage_latency_breakdown": {
+            "decomposition_version": 2,
             "available": True,
             "source": "client_fallback",
             "p50": {
@@ -8429,6 +8518,7 @@ def test_html_report_v30_six_slice_ttft_decomp_and_historical_synthesis(sim_env:
             },
         },
         "ttft_decomposition": {
+            "decomposition_version": 2,
             "available": False,
             "source": "client_fallback",
             "reason": "TTFT stage breakdown requires serving engine stage histograms.",
@@ -8442,85 +8532,108 @@ def test_html_report_v30_six_slice_ttft_decomp_and_historical_synthesis(sim_env:
     )
     emb_client = _extract_embedded_report_json(html_client)
 
-    # Case D: Schema-6 disaggregated run with P99 10s-clamping + NIXL deduction + unbounded MAX tail + mean client_fallback
-    cs_s6 = {
-        "schema_version": 1,
-        "warmup_seconds": 10.0,
-        "origin_epoch": 1795700000.0,
-        "windows": {
-            "profiling": {
-                "ttft_ms": {"min": 250.0, "p50": 2000.0, "avg": 4000.0, "p90": 8000.0, "p99": 15000.0, "max": 18000.0},
-                "e2e_ms": {"min": 600.0, "p50": 4000.0, "avg": 6500.0, "p90": 12000.0, "p99": 20000.0, "max": 24000.0},
-            },
-        },
-    }
-    st_s6 = {
-        "available": True,
-        "status": "available",
-        "topology_mode": "disaggregated",
-        "pods": ["prefill-0", "decode-0"],
-        "per_pod": [
-            {"pod": "prefill-0", "role": "prefill", "request_rate_rps": {"mean": 4.0}},
-            {"pod": "decode-0", "role": "decode", "request_rate_rps": {"mean": 4.0}},
-        ],
-        "step_seconds": 5,
-        "router": {"scheduler_latency_p95_ms": {"mean": 0.2, "p99": 0.4, "max": 0.5}},
-        "summary": {
-            "vllm_ttft_p99_ms": {"mean": 7000.0, "p99": 9850.0, "max": 9900.0},
-            "vllm_prefill_time_p90_ms": {"mean": 1500.0, "p99": 3000.0, "max": 3200.0},
-            "vllm_queue_time_p90_ms": {"mean": 2000.0, "p99": 5000.0, "max": 5500.0},
-            "vllm_decode_time_p90_ms": {"mean": 2500.0, "p99": 4000.0, "max": 4500.0},
-            "nixl_transfer_latency_p99_ms": {"mean": 800.0, "p99": 1200.0, "max": 1300.0},
-        },
-        "series": [],
-    }
-    f_s6 = {
-        "schema_version": 6,
+    # Case D: v2 P90 10s-clamping caveat + Mean additive bar unaffected
+    f_clamped = {
+        "schema_version": 9,
         "verdict": {"code": "healthy", "label": "Healthy"},
         "stage_latency_breakdown": {
+            "decomposition_version": 2,
+            "is_role_separated_pd": False,
+            "primary_slice": "mean",
             "available": True,
             "source": "server_telemetry",
-            "p50": {
-                "available": True,
-                "source": "server_telemetry",
-                "epp_scheduling_ms": 0.2,
-                "queue_time_ms": 300.0,
-                "prefill_time_ms": 400.0,
-                "decode_time_ms": 2000.0,
-                "gateway_overhead_ms": 1299.8,
-                "server_ttft_ms": 1800.0,
-                "client_ttft_ms": 2000.0,
-            },
             "mean": {
                 "available": True,
-                "source": "client_fallback",
-                "client_ttft_ms": 4000.0,
-                "ttft_stage_ms": 4000.0,
-                "decode_time_ms": 2500.0,
+                "source": "server_telemetry",
+                "additive": True,
+                "epp_scheduling_ms": 1.0,
+                "queue_time_ms": 120.0,
+                "prefill_time_ms": 380.0,
+                "gateway_overhead_ms": 49.0,
+                "decode_time_ms": 900.0,
+                "client_ttft_ms": 550.0,
+                "server_ttft_ms": 500.0,
+                "ttft_stage_ms": 550.0,
+                "total_stage_ms": 1450.0,
+                "share_of_e2e_pct": {
+                    "decode_time": 62.1,
+                    "prefill_time": 26.2,
+                    "queue_time": 8.3,
+                    "gateway_overhead": 3.4,
+                },
+                "share_of_ttft_pct": {"prefill_time": 69.1, "queue_time": 21.8, "gateway_overhead": 8.9},
             },
             "p90": {
                 "available": True,
                 "source": "server_telemetry",
-                "epp_scheduling_ms": 0.3,
-                "queue_time_ms": 1800.0,
-                "prefill_time_ms": 1600.0,
-                "decode_time_ms": 4000.0,
-                "gateway_overhead_ms": 4599.7,
-                "server_ttft_ms": 7200.0,
-                "client_ttft_ms": 8000.0,
+                "additive": False,
+                "epp_scheduling_ms": 2.0,
+                "queue_time_ms": 4000.0,
+                "prefill_time_ms": 5850.0,
+                "gateway_overhead_ms": None,
+                "decode_time_ms": 2500.0,
+                "server_ttft_ms": 9850.0,
+                "client_ttft_ms": 12500.0,
+                "server_ttft_clamped": True,
+                "caveat": "Server TTFT quantile hit the 10 s Prometheus histogram ceiling; see Mean slice for unclamped exact additive attribution.",
+                "share_of_e2e_pct": {"prefill_time": 47.4, "queue_time": 32.4, "decode_time": 20.2},
+                "share_of_ttft_pct": {"prefill_time": 59.4, "queue_time": 40.6},
             },
         },
         "ttft_decomposition": {
+            "decomposition_version": 2,
+            "is_role_separated_pd": False,
+            "primary_slice": "mean",
             "available": True,
-            "vllm_prefill_p50_ms": 400.0,
-            "vllm_queue_p50_ms": 300.0,
-            "overhead_p50_ms": 1300.0,
+            "source": "server_telemetry",
+            "mean": {
+                "available": True,
+                "source": "server_telemetry",
+                "additive": True,
+                "epp_scheduling_ms": 1.0,
+                "queue_time_ms": 120.0,
+                "prefill_time_ms": 380.0,
+                "gateway_overhead_ms": 49.0,
+                "client_ttft_ms": 550.0,
+            },
+            "marginal_quantiles": [
+                {
+                    "id": "client_ttft",
+                    "label": "Client TTFT",
+                    "conditional_offload": False,
+                    "min_ms": 80.0,
+                    "p50_ms": 410.0,
+                    "mean_ms": 550.0,
+                    "p90_ms": 12500.0,
+                    "p99_ms": 15000.0,
+                    "max_ms": 18000.0,
+                },
+                {
+                    "id": "server_ttft",
+                    "label": "Server TTFT",
+                    "conditional_offload": False,
+                    "min_ms": None,
+                    "p50_ms": 380.0,
+                    "mean_ms": 500.0,
+                    "p90_ms": 9850.0,
+                    "p99_ms": 9900.0,
+                    "max_ms": None,
+                },
+            ],
         },
     }
-    html_s6 = render_html_report(
-        _make_task("0000003f", name="v30 Schema-6 Clamped"), client_series=cs_s6, server_telemetry=st_s6, forensics=f_s6
+    html_clamped = render_html_report(
+        _make_task("0000003f", name="v30 Clamped P90"),
+        client_series=cs_explicit,
+        server_telemetry={
+            "available": True,
+            "status": "available",
+            "pods": ["w-0"],
+            "per_pod": [{"pod": "w-0", "role": "worker"}],
+        },
+        forensics=f_clamped,
     )
-    emb_s6 = _extract_embedded_report_json(html_s6)
+    emb_clamped = _extract_embedded_report_json(html_clamped)
 
     vm_harness = r"""
 const fs = require("fs");
@@ -8639,74 +8752,68 @@ async function runCase(payload) {
 }
 
 (async () => {
-  // Case A: Explicit 6-slice order, Unattributed TTFT swatch, primaryRow=P50, XSS-safe tooltip note
+  // Case A: Explicit v2 6-slice -> Mean horizontal stacked bar + XSS-safe tooltip + marginal_quantiles table
   const { root: rExp, tooltip: tipExp } = await runCase(cases.explicit);
-  const bExp = rExp.children.find((n) => n.getAttribute("data-page") === "bottlenecks");
-  const decompExp = findAll(bExp, (n) => n.getAttribute("id") === "b-ttft-decomp")[0];
-  const xLabelsExp = findAll(decompExp, (n) => n.tagName === "TEXT" && nodeText(n).startsWith("TTFT ")).map((n) => nodeText(n));
-  assert.strictEqual(
-    JSON.stringify(xLabelsExp),
-    JSON.stringify(["TTFT MIN", "TTFT P50", "TTFT MEAN", "TTFT P90", "TTFT P99", "TTFT MAX"]),
-    `Expected canonical 6-slice order, got ${xLabelsExp}`
-  );
+  const sExp = rExp.children.find((n) => n.getAttribute("data-page") === "serving");
+  const decompExp = findAll(sExp, (n) => n.getAttribute("id") === "s-ttft-decomp")[0];
   const legendsExp = findAll(decompExp, (n) => hasClass(n, "legend-item")).map((n) => nodeText(n));
-  assert(legendsExp.includes("Unattributed TTFT"), "Expected Unattributed TTFT legend item");
-  const unattrSwatch = findAll(decompExp, (n) => hasClass(n, "legend-item") && nodeText(n) === "Unattributed TTFT")[0];
-  const swatchEl = findAll(unattrSwatch, (n) => hasClass(n, "legend-swatch"))[0];
-  assert(String(swatchEl.attributes.style || "").includes("opacity:0.38") && String(swatchEl.attributes.style || "").includes("#f5a623"), `Expected amber 0.38 swatch, got ${swatchEl.attributes.style}`);
+  assert.deepStrictEqual(legendsExp, [
+    "EPP Scheduling",
+    "Prefill Queue",
+    "Prefill Execution",
+    "KV Transfer (NIXL)",
+    "Decode First-Token",
+    "Gateway & Routing Overhead",
+  ]);
   const pillsExp = findAll(decompExp, (n) => hasClass(n, "stage-share-card")).map((n) => nodeText(n));
-  assert(!pillsExp.some((p) => p.includes("Unattributed TTFT")), `primaryRow must anchor to P50, not Min! pills=${pillsExp}`);
-  assert(pillsExp.some((p) => p.includes("Prefill Time") && p.includes("220 ms")), `Expected P50 Prefill Time pill, got ${pillsExp}`);
-  // Hover first rect (TTFT MIN): check fmtDec client_ttft_ms and XSS-safe slice_note
-  const rectsExp = findAll(decompExp, (n) => n.tagName === "RECT");
-  const minRect = rectsExp.find((r) => Number(r.attributes.height || 0) > 0);
-  minRect.dispatchEvent("mousemove", { clientX: 10, clientY: 10 });
-  const minTipTxt = nodeText(tipExp);
-  assert(minTipTxt.includes("Client TTFT: 120.25 ms"), `Expected 2-decimal Client TTFT in tooltip, got: ${minTipTxt}`);
-  assert(minTipTxt.includes("<img src=x onerror=alert(1)>"), `Expected escaped XSS text in slice_note, got: ${minTipTxt}`);
+  assert(pillsExp.some((p) => p.includes("Prefill Execution") && p.includes("260 ms")), `Expected Mean Prefill Execution pill, got ${pillsExp}`);
+  assert(pillsExp.some((p) => p.includes("Decode First-Token") && p.includes("190 ms")), `Expected Mean Decode First-Token pill, got ${pillsExp}`);
+  const hbarExp = findAll(decompExp, (n) => hasClass(n, "hbar-track"))[0];
+  hbarExp.dispatchEvent("mousemove", { clientX: 10, clientY: 10 });
+  const tipExpTxt = nodeText(tipExp);
+  assert(tipExpTxt.includes("Total: 602.30 ms"), `Expected 602.30 ms tooltip total, got: ${tipExpTxt}`);
+  assert(tipExpTxt.includes("<img src=x onerror=alert(1)>"), `Expected escaped XSS text in tooltip note, got: ${tipExpTxt}`);
   assert(findAll(tipExp, (n) => n.tagName === "IMG").length === 0, "XSS probe must NOT create an <img> element inside tooltip!");
+  const qRowsExp = findAll(decompExp, (n) => n.tagName === "TR");
+  assert.strictEqual(qRowsExp.length, 6, `Expected header + 5 quantile rows, got ${qRowsExp.length}`);
+  assert(nodeText(qRowsExp[1]).includes("Client TTFT") && nodeText(qRowsExp[1]).includes("120.25 ms") && nodeText(qRowsExp[1]).includes("1.60 s"));
+  assert(nodeText(qRowsExp[3]).includes("Prefill Pod TTFT") && nodeText(qRowsExp[3]).includes("—"), "Server component row must show — for Min/Max");
 
-  // Case B: Historical P/D synthesis of Min, P99, Max with PD sub-split & 305ms queue floor bypass
-  const { root: rHist, tooltip: tipHist } = await runCase(cases.hist);
-  const bHist = rHist.children.find((n) => n.getAttribute("data-page") === "bottlenecks");
-  const decompHist = findAll(bHist, (n) => n.getAttribute("id") === "b-ttft-decomp")[0];
-  const xLabelsHist = findAll(decompHist, (n) => n.tagName === "TEXT" && nodeText(n).startsWith("TTFT ")).map((n) => nodeText(n));
-  assert.strictEqual(
-    JSON.stringify(xLabelsHist),
-    JSON.stringify(["TTFT MIN", "TTFT P50", "TTFT MEAN", "TTFT P90", "TTFT P99", "TTFT MAX"]),
-    `Expected synthesized 6 slices on historical PD run, got ${xLabelsHist}`
-  );
-  const legendsHist = findAll(decompHist, (n) => hasClass(n, "legend-item")).map((n) => nodeText(n));
-  assert(!legendsHist.includes("Engine / API Overhead"), `P99/Max PD sub-split must avoid redundant Engine / API Overhead legend, got ${legendsHist}`);
-  const pillsHist = findAll(decompHist, (n) => hasClass(n, "stage-share-card")).map((n) => nodeText(n));
-  assert(pillsHist.some((p) => p.includes("Prefill Time") && p.includes("200 ms")), `Historical primaryRow must anchor to P50, got ${pillsHist}`);
-  const rectsHist = findAll(decompHist, (n) => n.tagName === "RECT");
-  rectsHist.at(-1).dispatchEvent("mousemove", { clientX: 10, clientY: 10 });
-  const maxTipHist = nodeText(tipHist);
-  assert(maxTipHist.includes("Client TTFT: 2.80 s"), `Expected Client TTFT: 2.80 s in Max tooltip, got: ${maxTipHist}`);
-  assert(maxTipHist.includes("Server histograms do not report per-request max"), `Expected Max slice_note in tooltip, got: ${maxTipHist}`);
+  // Case B: Historical P/D synthesis -> additive Mean bar + fallback marginal_quantiles + zero fabricated Min/Max
+  const { root: rHist } = await runCase(cases.hist);
+  const sHist = rHist.children.find((n) => n.getAttribute("data-page") === "serving");
+  const stageHist = findAll(sHist, (n) => n.getAttribute("id") === "s-latency")[0];
+  const decompHist = findAll(sHist, (n) => n.getAttribute("id") === "s-ttft-decomp")[0];
+  const histTxt = nodeText(decompHist);
+  assert(histTxt.includes("Mean TTFT Attribution"), `Expected synthesized Mean bar, got: ${histTxt}`);
+  assert(histTxt.includes("Prefill Queue") && histTxt.includes("10 ms"), `Expected Mean Prefill Queue 10 ms, got: ${histTxt}`);
+  assert(histTxt.includes("Prefill Execution") && histTxt.includes("300 ms"), `Expected Mean Prefill Execution 300 ms, got: ${histTxt}`);
+  assert(histTxt.includes("KV Transfer (NIXL)") && histTxt.includes("200 ms"), `Expected Mean KV Transfer 200 ms, got: ${histTxt}`);
+  assert(histTxt.includes("Decode First-Token") && histTxt.includes("190 ms"), `Expected Mean Decode First-Token 190 ms, got: ${histTxt}`);
+  assert(histTxt.includes("Ingress, AuthZ & Proxy Residual") && histTxt.includes("49.50 ms"), `Expected Mean Ingress, AuthZ & Proxy Residual 49.50 ms, got: ${histTxt}`);
+  assert(histTxt.includes("Prefill Pod TTFT") && histTxt.includes("Decode Pod TTFT"), "Expected fallback marginal_quantiles synthesis from summary_by_role");
+  assert(nodeText(stageHist).includes("Stage Share Summary (MEAN)"), "Stage Share Summary must default to MEAN when mean server slice is available");
 
-  // Case C: client_fallback EmptyState guard -> 0 bars
+  // Case C: client_fallback EmptyState guard -> 0 horizontal bar tracks
   const { root: rCli } = await runCase(cases.client);
-  const bCli = rCli.children.find((n) => n.getAttribute("data-page") === "bottlenecks");
-  const decompCli = findAll(bCli, (n) => n.getAttribute("id") === "b-ttft-decomp")[0];
-  assert.strictEqual(findAll(decompCli, (n) => n.tagName === "RECT").length, 0, "client_fallback must render 0 TTFT bars");
+  const sCli = rCli.children.find((n) => n.getAttribute("data-page") === "serving");
+  const decompCli = findAll(sCli, (n) => n.getAttribute("id") === "s-ttft-decomp")[0];
+  assert.strictEqual(findAll(decompCli, (n) => hasClass(n, "hbar-track")).length, 0, "client_fallback must render 0 TTFT bars");
   assert(nodeText(decompCli).includes("TTFT stage breakdown requires serving engine stage histograms."), "Expected empty-state text");
 
-  // Case D: Schema-6 10s clamping on P99 (when P90 unclamped) + NIXL deduction + schema-6 mean client_fallback
-  const { root: rS6 } = await runCase(cases.schema6);
-  const bS6 = rS6.children.find((n) => n.getAttribute("data-page") === "bottlenecks");
-  const decompS6 = findAll(bS6, (n) => n.getAttribute("id") === "b-ttft-decomp")[0];
-  const xLabelsS6 = findAll(decompS6, (n) => n.tagName === "TEXT" && nodeText(n).startsWith("TTFT ")).map((n) => nodeText(n));
-  assert.strictEqual(
-    JSON.stringify(xLabelsS6),
-    JSON.stringify(["TTFT MIN", "TTFT P50", "TTFT MEAN", "TTFT P90", "TTFT P99", "TTFT MAX"]),
-    `Expected 6 slices on schema-6 run, got ${xLabelsS6}`
-  );
-  const s6Txt = nodeText(decompS6);
-  assert(s6Txt.includes("Server TTFT quantile hit the 10 s histogram ceiling"), `Expected hoisted P99 10s clamping caveat, got: ${s6Txt}`);
-  assert(s6Txt.includes("Server TTFT Residual"), "Expected Server TTFT Residual label when P99 hits 10s ceiling");
-  assert(s6Txt.includes("KV Transfer (NIXL)"), "Expected NIXL deduction on schema-6 disaggregated P99/Max");
+  // Case D: 10s clamping on P90 triggers caveat in Stage Share Summary while Mean TTFT bar stays unclamped
+  const { root: rClamped } = await runCase(cases.clamped);
+  const sClamped = rClamped.children.find((n) => n.getAttribute("data-page") === "serving");
+  const stageClamped = findAll(sClamped, (n) => n.getAttribute("id") === "s-latency")[0];
+  const decompClamped = findAll(sClamped, (n) => n.getAttribute("id") === "s-ttft-decomp")[0];
+  assert(nodeText(decompClamped).includes("Queue Wait") && nodeText(decompClamped).includes("120 ms"));
+  assert(nodeText(decompClamped).includes("Server TTFT") && nodeText(decompClamped).includes("9.85 s"));
+  const p90ShareBtn = findAll(stageClamped, (n) => n.tagName === "BUTTON" && n.textContent === "P90")[0];
+  assert(p90ShareBtn, "Expected P90 selector in Stage Share Summary");
+  p90ShareBtn.dispatchEvent("click", {});
+  const clampedP90Txt = nodeText(stageClamped);
+  assert(clampedP90Txt.includes("Server TTFT quantile hit the 10 s Prometheus histogram ceiling"), `Expected 10s clamping caveat on P90, got: ${clampedP90Txt}`);
+  assert(!clampedP90Txt.includes("Gateway & Routing Overhead"), "Clamped P90 must omit Gateway & Routing Overhead");
 })().catch((err) => {
   console.error(err);
   process.exit(1);
@@ -8714,13 +8821,13 @@ async function runCase(payload) {
 """
     proc = subprocess.run(
         [node_bin, "-e", vm_harness, str(charts_js_path)],
-        input=json.dumps({"explicit": emb_explicit, "hist": emb_hist, "client": emb_client, "schema6": emb_s6}),
+        input=json.dumps({"explicit": emb_explicit, "hist": emb_hist, "client": emb_client, "clamped": emb_clamped}),
         capture_output=True,
         text=True,
         check=False,
     )
     assert proc.returncode == 0, (
-        f"Node v30 6-slice TTFT decomp check failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+        f"Node v30 v2 TTFT decomp check failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
     )
 
 
@@ -8730,7 +8837,7 @@ def test_html_report_v31_latency_over_time_6_stat_selector(sim_env: Path) -> Non
     from llm_d_lens.simulation.reporting import builder as report_builder
     from llm_d_lens.simulation.telemetry_post import build_client_series
 
-    assert report_builder.REPORT_TEMPLATE_VERSION_MARKER == "<!-- lens-report-v42 -->"
+    assert report_builder.REPORT_TEMPLATE_VERSION_MARKER == "<!-- lens-report-v79 -->"
 
     node_bin = shutil.which("node")
     if not node_bin:
@@ -8741,7 +8848,7 @@ def test_html_report_v31_latency_over_time_6_stat_selector(sim_env: Path) -> Non
     charts_js = assets_dir.joinpath("report_charts.js").read_text(encoding="utf-8")
     charts_js_path = Path(str(assets_dir.joinpath("report_charts.js")))
 
-    assert template_html.splitlines()[1].strip() == "<!-- lens-report-v42 -->"
+    assert template_html.splitlines()[1].strip() == "<!-- lens-report-v79 -->"
     assert ".pill-btn:disabled, .pill-btn.muted" in template_html
     assert ".perf-controls" in template_html
     for forbidden in ("innerHTML", "outerHTML", "insertAdjacentHTML", "eval(", "fetch("):
@@ -8791,7 +8898,7 @@ def test_html_report_v31_latency_over_time_6_stat_selector(sim_env: Path) -> Non
         server_telemetry=_sample_server_telemetry(),
         forensics={"verdict": {"code": "healthy", "label": "Healthy"}},
     )
-    assert "<!-- lens-report-v42 -->" in html_full
+    assert "<!-- lens-report-v79 -->" in html_full
     for forbidden in ("innerHTML", "outerHTML", "insertAdjacentHTML", "eval(", "fetch("):
         assert forbidden not in html_full
     emb_full = _extract_embedded_report_json(html_full)
@@ -9091,7 +9198,7 @@ def test_html_report_v32_warmup_vs_steady_state_6_stat_chart(sim_env: Path) -> N
     from llm_d_lens.simulation.service import _build_telemetry_evidence_pack
     from llm_d_lens.simulation.telemetry_post import build_client_series
 
-    assert report_builder.REPORT_TEMPLATE_VERSION_MARKER == "<!-- lens-report-v42 -->"
+    assert report_builder.REPORT_TEMPLATE_VERSION_MARKER == "<!-- lens-report-v79 -->"
 
     node_bin = shutil.which("node")
     if not node_bin:
@@ -9102,7 +9209,7 @@ def test_html_report_v32_warmup_vs_steady_state_6_stat_chart(sim_env: Path) -> N
     charts_js = assets_dir.joinpath("report_charts.js").read_text(encoding="utf-8")
     charts_js_path = Path(str(assets_dir.joinpath("report_charts.js")))
 
-    assert template_html.splitlines()[1].strip() == "<!-- lens-report-v42 -->"
+    assert template_html.splitlines()[1].strip() == "<!-- lens-report-v79 -->"
     for forbidden in ("innerHTML", "outerHTML", "insertAdjacentHTML", "eval(", "fetch("):
         assert forbidden not in charts_js
     for help_key in (
@@ -9213,7 +9320,7 @@ def test_html_report_v32_warmup_vs_steady_state_6_stat_chart(sim_env: Path) -> N
         server_telemetry=_sample_server_telemetry(),
         forensics={"verdict": {"code": "healthy", "label": "Healthy"}},
     )
-    assert "<!-- lens-report-v42 -->" in html_full
+    assert "<!-- lens-report-v79 -->" in html_full
     for forbidden in ("innerHTML", "outerHTML", "insertAdjacentHTML", "eval(", "fetch("):
         assert forbidden not in html_full
     emb_full = _extract_embedded_report_json(html_full)
@@ -9425,7 +9532,7 @@ async function runCase(payload) {
   const ttftSubText = nodeText(kpiCards[0]);
   assert(ttftSubText.includes("n=5") && ttftSubText.includes("Warmup / Steady-State:") && ttftSubText.includes("TTFT Min:") && ttftSubText.includes("Max:"));
 
-  // Switch to TPOT pill -> Y-axis updates to ms/tok, tooltip uses tpotFmt, summary cards update
+  // Switch to TPOT pill -> Y-axis updates to ms, tooltip uses tpotFmt, summary cards update
   const tpotBtn = metricPills.find((b) => b.getAttribute("data-cold-metric") === "tpot");
   tpotBtn.dispatchEvent("click", {});
   assert.strictEqual(tpotBtn.getAttribute("aria-pressed"), "true");
@@ -9434,9 +9541,9 @@ async function runCase(payload) {
   const tpotBars = findAll(tpotSvg, (n) => n.tagName === "RECT");
   assert.strictEqual(tpotBars.length, 12);
   const tpotTexts = findAll(tpotSvg, (n) => n.tagName === "TEXT").map(nodeText);
-  assert(tpotTexts.includes("ms/tok"), `Expected ms/tok Y-axis label on TPOT, got ${JSON.stringify(tpotTexts)}`);
+  assert(tpotTexts.includes("ms"), `Expected ms Y-axis label on TPOT, got ${JSON.stringify(tpotTexts)}`);
   tpotBars[2].dispatchEvent("mousemove", { clientX: 120, clientY: 120 });
-  assert(nodeText(tooltip).includes("ms/tok"), `Unexpected TPOT tooltip: ${nodeText(tooltip)}`);
+  assert(nodeText(tooltip).includes("ms") && !nodeText(tooltip).includes("ms/tok"), `Unexpected TPOT tooltip: ${nodeText(tooltip)}`);
   assert(nodeText(findAll(oCold, (n) => hasClass(n, "kpi"))[0]).includes("TPOT Min:"));
 
   // Switch to E2E pill -> Y-axis updates to ms, tooltip uses msFmt, summary cards update
@@ -9682,7 +9789,7 @@ def test_html_report_v33_workload_page_and_node_dom(sim_env: Path) -> None:
     """v33 offline report renders the Workload tab across profiling/full windows, multi-turn/single-turn, and legacy fallbacks."""
     from llm_d_lens.simulation.reporting import builder as report_builder
 
-    assert report_builder.REPORT_TEMPLATE_VERSION_MARKER == "<!-- lens-report-v42 -->"
+    assert report_builder.REPORT_TEMPLATE_VERSION_MARKER == "<!-- lens-report-v79 -->"
 
     node_bin = shutil.which("node")
     if not node_bin:
@@ -9693,15 +9800,16 @@ def test_html_report_v33_workload_page_and_node_dom(sim_env: Path) -> None:
     charts_js = assets_dir.joinpath("report_charts.js").read_text(encoding="utf-8")
     charts_js_path = Path(str(assets_dir.joinpath("report_charts.js")))
 
-    assert template_html.splitlines()[1].strip() == "<!-- lens-report-v42 -->"
+    assert template_html.splitlines()[1].strip() == "<!-- lens-report-v79 -->"
     for forbidden in ("innerHTML", "outerHTML", "insertAdjacentHTML", "eval(", "fetch("):
         assert forbidden not in charts_js
 
-    # Navigation button & subnav links appear right after Overview and before Bottlenecks
+    # Navigation button & subnav links appear right after System and before Hardware
     ov_pos = template_html.find('data-page="overview"')
+    sys_pos = template_html.find('data-page="system"')
     wl_pos = template_html.find('data-page="workload"')
-    bn_pos = template_html.find('data-page="bottlenecks"')
-    assert 0 < ov_pos < wl_pos < bn_pos
+    hw_pos = template_html.find('data-page="hardware"')
+    assert 0 < ov_pos < sys_pos < wl_pos < hw_pos
     for anchor, subnav_label in (
         ("#w-config", "Configuration"),
         ("#w-kpis", "Summary"),
@@ -9831,7 +9939,7 @@ def test_html_report_v33_workload_page_and_node_dom(sim_env: Path) -> None:
         server_telemetry=_sample_server_telemetry(),
         forensics={"verdict": {"code": "healthy", "label": "Healthy"}},
     )
-    assert "<!-- lens-report-v42 -->" in html_rich
+    assert "<!-- lens-report-v79 -->" in html_rich
     emb_rich = _extract_embedded_report_json(html_rich)
 
     # 2. Single-turn fallback-to-full payload
@@ -10063,7 +10171,7 @@ async function runCase(payload) {
   const pageIds = resRich.root.children.map((n) => n.getAttribute("data-page"));
   assert.strictEqual(
     JSON.stringify(pageIds),
-    JSON.stringify(["overview", "workload", "bottlenecks", "serving", "requests", "system", "hardware", "config"]),
+    JSON.stringify(["overview", "bottlenecks", "serving", "transfer", "requests", "system", "workload", "hardware", "config"]),
     `Unexpected report page ordering: ${JSON.stringify(pageIds)}`
   );
   const wPage = resRich.root.children.find((n) => n.getAttribute("data-page") === "workload");
@@ -10222,7 +10330,7 @@ def test_html_report_v34_per_node_and_per_nic_system_page(sim_env: Path) -> None
     """v34 offline report supports synchronized per-node System charts, per-NIC Network RX/TX, select persistence, and legacy fallback."""
     from llm_d_lens.simulation.reporting import builder as report_builder
 
-    assert report_builder.REPORT_TEMPLATE_VERSION_MARKER == "<!-- lens-report-v42 -->"
+    assert report_builder.REPORT_TEMPLATE_VERSION_MARKER == "<!-- lens-report-v79 -->"
 
     node_bin = shutil.which("node")
     if not node_bin:
@@ -10233,7 +10341,7 @@ def test_html_report_v34_per_node_and_per_nic_system_page(sim_env: Path) -> None
     charts_js = assets_dir.joinpath("report_charts.js").read_text(encoding="utf-8")
     charts_js_path = Path(str(assets_dir.joinpath("report_charts.js")))
 
-    assert template_html.splitlines()[1].strip() == "<!-- lens-report-v42 -->"
+    assert template_html.splitlines()[1].strip() == "<!-- lens-report-v79 -->"
     for forbidden in ("innerHTML", "outerHTML", "insertAdjacentHTML", "eval(", "fetch("):
         assert forbidden not in charts_js
         assert forbidden not in template_html
@@ -10257,9 +10365,16 @@ def test_html_report_v34_per_node_and_per_nic_system_page(sim_env: Path) -> None
                 continue
             key_part, val_part = line.split(":", 1)
             assert "GPU" not in key_part, f"Forbidden GPU in help key: {line!r}"
-            assert not re.search(r"\b(vllm|sglang|trtllm|gpu)\b", val_part, re.IGNORECASE), (
-                f"{block_name} value leaked engine/GPU wording: {line!r}"
-            )
+            if block_name == "HELP_TEXTS":
+                assert not re.search(r"\b(vllm|sglang|trtllm|gpu)\b", val_part, re.IGNORECASE), (
+                    f"{block_name} value leaked engine/GPU wording: {line!r}"
+                )
+            else:
+                assert not re.search(
+                    r"(sglang:|trtllm:|\bgpu\b|DCGM_FI_|hw_gpu_|hw_memory_|hw_power_|hw_temperature_|xpum_|rocm_smi_|habana_)",
+                    val_part,
+                    re.IGNORECASE,
+                ), f"{block_name} value leaked forbidden term: {line!r}"
 
     # _compact_report_payload preserves and caps network_interfaces (<=16 NICs, <=240 pts)
     oversized_nics_summary = [
@@ -10857,7 +10972,7 @@ async function runCase(payload) {
   // Case 2: 6 nodes (>5 -> <select> for Scope & Charts Scope, clickable Target Nodes pills preserved) & 7 NICs (>3 -> <select>, >5 -> top 4 + Other)
   const r2 = await runCase(cases.many);
   const sys2 = () => r2.root.children.find((n) => n.getAttribute("data-page") === "system");
-  const targetPillsMany = findAll(sys2(), (n) => n.tagName === "BUTTON" && n.getAttribute("aria-pressed") !== null);
+  const targetPillsMany = findAll(sys2(), (n) => n.tagName === "BUTTON" && n.getAttribute("aria-pressed") !== null && !hasClass(n, "chart-zoom-btn"));
   assert.strictEqual(targetPillsMany.length, 6, "Expected 6 clickable Target Nodes pills even when >5 nodes");
   const chartsScopeSelect = findAll(sys2(), (n) => n.tagName === "SELECT" && n.getAttribute("aria-label") === "Charts node scope")[0];
   assert(chartsScopeSelect, "Expected Charts node scope <select> for >5 nodes");
@@ -10893,7 +11008,7 @@ async function runCase(payload) {
   const r3 = await runCase(cases.legacy);
   const sys3 = r3.root.children.find((n) => n.getAttribute("data-page") === "system");
   const yNetLegacy = findAll(sys3, (n) => n.getAttribute("id") === "y-net")[0];
-  assert.strictEqual(findAll(yNetLegacy, (n) => n.tagName === "SELECT" || n.tagName === "BUTTON").length, 0, "Legacy snapshot should not render NIC selector controls");
+  assert.strictEqual(findAll(yNetLegacy, (n) => n.tagName === "SELECT" || (n.tagName === "BUTTON" && !hasClass(n, "chart-zoom-btn"))).length, 0, "Legacy snapshot should not render NIC selector controls");
   const legacyText = nodeText(yNetLegacy);
   assert(legacyText.includes("Network RX (MiB/s)") && legacyText.includes("Network TX (MiB/s)"), "Legacy aggregate RX/TX series missing");
   assert(legacyText.includes("Per-interface breakdown is unavailable for this telemetry snapshot"), "Legacy fallback hint missing");
@@ -10937,7 +11052,7 @@ def test_html_report_v35_adaptive_system_units(sim_env: Path) -> None:
     """v35 offline report scales System bytes & byte-rates adaptively across B..PiB and B/s..PiB/s."""
     from llm_d_lens.simulation.reporting import builder as report_builder
 
-    assert report_builder.REPORT_TEMPLATE_VERSION_MARKER == "<!-- lens-report-v42 -->"
+    assert report_builder.REPORT_TEMPLATE_VERSION_MARKER == "<!-- lens-report-v79 -->"
 
     node_bin = shutil.which("node")
     if not node_bin:
@@ -10948,7 +11063,7 @@ def test_html_report_v35_adaptive_system_units(sim_env: Path) -> None:
     charts_js = assets_dir.joinpath("report_charts.js").read_text(encoding="utf-8")
     charts_js_path = Path(str(assets_dir.joinpath("report_charts.js")))
 
-    assert template_html.splitlines()[1].strip() == "<!-- lens-report-v42 -->"
+    assert template_html.splitlines()[1].strip() == "<!-- lens-report-v79 -->"
     for key in (
         "Host Memory Usage",
         "Disk I/O & Capacity",
@@ -11435,8 +11550,8 @@ def test_html_report_v38_per_request_scatter_and_window_toggle(sim_env: Path) ->
     charts_js_path = Path(str(assets_dir.joinpath("report_charts.js")))
     charts_js = charts_js_path.read_text(encoding="utf-8")
 
-    assert report_builder.REPORT_TEMPLATE_VERSION_MARKER == "<!-- lens-report-v42 -->"
-    assert template_html.splitlines()[1].strip() == "<!-- lens-report-v42 -->"
+    assert report_builder.REPORT_TEMPLATE_VERSION_MARKER == "<!-- lens-report-v79 -->"
+    assert template_html.splitlines()[1].strip() == "<!-- lens-report-v79 -->"
     assert '<a href="#r-buckets" data-page="requests">Buckets &amp; Scatter</a>' in template_html
 
     for key in (
@@ -11611,7 +11726,7 @@ def test_html_report_v38_per_request_scatter_and_window_toggle(sim_env: Path) ->
         server_telemetry=_sample_server_telemetry(),
         forensics={"verdict": {"code": "healthy", "label": "Healthy"}},
     )
-    assert "<!-- lens-report-v42 -->" in html_text
+    assert "<!-- lens-report-v79 -->" in html_text
     for forbidden in ("innerHTML", "outerHTML", "insertAdjacentHTML", "eval(", "fetch("):
         assert forbidden not in html_text
 
@@ -11776,7 +11891,7 @@ function inspectRequestsPage(root) {
   assert.strictEqual(snap.legacyRects.length, 0, "Expected scatter mode to take priority over legacy cells");
   assert(snap.text.includes("Latency by Input Sequence Length, Cache-Hit & Request Scatter"));
   assert(snap.text.includes("Color: TTFT (ms)"));
-  assert(snap.text.includes("Color: TPOT (ms/tok)"));
+  assert(snap.text.includes("Color: TPOT (ms)"));
   assert(snap.text.includes("Requested output sequence length (tokens)"));
   assert(snap.text.includes("1 request"), "Expected singular '1 request' for 1-point TPOT");
   assert(snap.text.includes("2 requests"), "Expected '2 requests' for TTFT");
@@ -11821,7 +11936,7 @@ function inspectRequestsPage(root) {
   const tpotCircles = snap.findCircles(tpotSvg);
   assert.strictEqual(tpotCircles.length, 2); // 1 dot + 1 hover ring
   assert.strictEqual(tpotCircles[0].getAttribute("fill"), "rgb(14, 165, 233)");
-  assert(snap.text.includes("Uniform (11.50 ms/tok)"), snap.text);
+  assert(snap.text.includes("Uniform (11.50 ms)"), snap.text);
   const tpotSvgTexts = snap.findTexts(tpotSvg);
   // First 5 X-axis ticks (fmtDec(tick)s), next 5 Y-axis ticks (strictly increasing integers)
   const yTickNums = tpotSvgTexts.slice(5, 10).map((s) => Number(String(s).replace(/,/g, "")));
@@ -11831,7 +11946,7 @@ function inspectRequestsPage(root) {
   }
   tpotCircles[0].dispatchEvent("mouseenter", { clientX: 250, clientY: 120 });
   assert(booted.tipNode.textContent.includes("Requested output sequence length: 1 tok"), booted.tipNode.textContent);
-  assert(booted.tipNode.textContent.includes("TPOT: 11.50 ms/tok"), booted.tipNode.textContent);
+  assert(booted.tipNode.textContent.includes("TPOT: 11.50 ms"), booted.tipNode.textContent);
 
   // Case 2: Toggle window to Full Run -> renders 4 TTFT dots + sampling caption
   booted.winToggle.dispatchEvent("click", { target: booted.winFullBtn });
@@ -11873,8 +11988,8 @@ def test_html_report_v39_responsive_charts_and_reflow(sim_env: Path) -> None:
     template_html = Path(str(assets_dir.joinpath("report_template.html"))).read_text(encoding="utf-8")
     charts_js_path = Path(str(assets_dir.joinpath("report_charts.js")))
 
-    assert report_builder.REPORT_TEMPLATE_VERSION_MARKER == "<!-- lens-report-v42 -->"
-    assert template_html.splitlines()[1].strip() == "<!-- lens-report-v42 -->"
+    assert report_builder.REPORT_TEMPLATE_VERSION_MARKER == "<!-- lens-report-v79 -->"
+    assert template_html.splitlines()[1].strip() == "<!-- lens-report-v79 -->"
     for css_snippet in (
         ".grid-2 > :last-child:nth-child(odd)",
         ".chart-box svg, .sat-chart-wrap svg, .report-page svg",
@@ -12346,7 +12461,7 @@ function runScenario(payload, opts = {}) {
   const navList = makeNode("nav");
   const navBtns = {};
   const navGroups = {};
-  for (const pid of ["overview", "workload", "bottlenecks", "serving", "requests", "system", "hardware", "config"]) {
+  for (const pid of ["overview", "bottlenecks", "serving", "transfer", "requests", "system", "workload", "hardware", "config"]) {
     const grp = makeNode("div");
     grp.classList.add("nav-group");
     grp.setAttribute("data-page", pid);
@@ -12473,8 +12588,8 @@ function runScenario(payload, opts = {}) {
   app.flushRaf();
   app.assertPageChartsClean("overview", 1244, 615);
 
-  // Switch to every hidden page (previously 0px -> fallback) and confirm immediate reflow to 1244 / 615
-  for (const pid of ["workload", "bottlenecks", "serving", "requests", "system"]) {
+  // Switch to every hidden chart page (previously 0px -> fallback) and confirm immediate reflow to 1244 / 615
+  for (const pid of ["workload", "serving", "requests", "system"]) {
     app.navList.dispatchEvent("click", { target: app.navBtns[pid] });
     app.flushRaf();
     const svgs = app.assertPageChartsClean(pid, 1244, 615);
@@ -12565,18 +12680,19 @@ function runScenario(payload, opts = {}) {
   assert.strictEqual(statsAfterFull.active, statsBeforeToggle.active, "Full window toggle leaked ResizeObservers");
   assert.strictEqual(statsAfterProf.active, statsBeforeToggle.active, "Profiling window toggle leaked ResizeObservers");
 
-  // 8. Client-only saturation timeline fallback (renderClientOnlyTimeline) also reflows cleanly
+  // 8. Client-only saturation timeline fallback (renderClientOnlyTimeline) also reflows cleanly on Serving (#s-saturation)
   const co = runScenario(input.clientOnly, { initialViewport: 1280 });
   await new Promise((r) => setTimeout(r, 20));
   co.flushRaf();
-  co.navList.dispatchEvent("click", { target: co.navBtns.bottlenecks });
+  co.navList.dispatchEvent("click", { target: co.navBtns.serving });
   co.flushRaf();
-  const bPage = co.reportRoot.children.find((n) => n.getAttribute("data-page") === "bottlenecks");
-  const coSvg = co.findAll(bPage, (n) => n.tagName === "SVG")[0];
+  const sSatPage = co.reportRoot.children.find((n) => n.getAttribute("id") === "s-saturation") || co.reportRoot.children.find((n) => n.getAttribute("data-page") === "serving");
+  const coSatSec = co.findAll(sSatPage, (n) => n.getAttribute("id") === "s-saturation")[0] || sSatPage;
+  const coSvg = co.findAll(coSatSec, (n) => n.tagName === "SVG")[0];
   assert(coSvg, "Missing client-only timeline SVG");
   assert.strictEqual(co.svgViewBoxWidth(coSvg), 1084);
   for (const ro of co.observerInstances) ro.trigger(1320);
-  const coSvgResized = co.findAll(bPage, (n) => n.tagName === "SVG")[0];
+  const coSvgResized = co.findAll(coSatSec, (n) => n.tagName === "SVG")[0];
   assert.strictEqual(co.svgViewBoxWidth(coSvgResized), 1320);
 })().catch((err) => {
   console.error(err);
@@ -12607,8 +12723,8 @@ def test_v40_swimlane_session_highlighting_node_vm() -> None:
     template_html = Path(str(assets_dir.joinpath("report_template.html"))).read_text(encoding="utf-8")
     charts_js_path = Path(str(assets_dir.joinpath("report_charts.js")))
 
-    assert report_builder.REPORT_TEMPLATE_VERSION_MARKER == "<!-- lens-report-v42 -->"
-    assert template_html.splitlines()[1].strip() == "<!-- lens-report-v42 -->"
+    assert report_builder.REPORT_TEMPLATE_VERSION_MARKER == "<!-- lens-report-v79 -->"
+    assert template_html.splitlines()[1].strip() == "<!-- lens-report-v79 -->"
 
     vm_harness = r"""
 const fs = require("fs");
@@ -13049,7 +13165,7 @@ def test_v41_workload_config_section_and_node_dom(sim_env: Path) -> None:
     """v41 Workload page renders #w-config parity summary across concurrency, fixed-schedule, unbounded, and summary-only runs."""
     from llm_d_lens.simulation.reporting import builder as report_builder
 
-    assert report_builder.REPORT_TEMPLATE_VERSION_MARKER == "<!-- lens-report-v42 -->"
+    assert report_builder.REPORT_TEMPLATE_VERSION_MARKER == "<!-- lens-report-v79 -->"
 
     node_bin = shutil.which("node")
     if not node_bin:
@@ -13060,7 +13176,7 @@ def test_v41_workload_config_section_and_node_dom(sim_env: Path) -> None:
     charts_js = assets_dir.joinpath("report_charts.js").read_text(encoding="utf-8")
     charts_js_path = Path(str(assets_dir.joinpath("report_charts.js")))
 
-    assert template_html.splitlines()[1].strip() == "<!-- lens-report-v42 -->"
+    assert template_html.splitlines()[1].strip() == "<!-- lens-report-v79 -->"
     w_cfg_pos = template_html.find('href="#w-config" data-page="workload">Configuration</a>')
     w_kpi_pos = template_html.find('href="#w-kpis" data-page="workload">Summary</a>')
     assert 0 < w_cfg_pos < w_kpi_pos
@@ -13164,7 +13280,7 @@ def test_v41_workload_config_section_and_node_dom(sim_env: Path) -> None:
             server_telemetry=_sample_server_telemetry(),
             forensics={"verdict": {"code": "healthy", "label": "Healthy"}},
         )
-        assert "<!-- lens-report-v42 -->" in html_text
+        assert "<!-- lens-report-v79 -->" in html_text
         return _extract_embedded_report_json(html_text)
 
     emb_conc = _build_payload("00000047")
@@ -13501,8 +13617,8 @@ def test_v42_hardware_page_and_node_dom(sim_env: Path) -> None:
     charts_js_path = Path(str(assets_dir.joinpath("report_charts.js")))
 
     # 1. Template version marker, sidebar nav-group order, and zero unsafe DOM sinks
-    assert report_builder.REPORT_TEMPLATE_VERSION_MARKER == "<!-- lens-report-v42 -->"
-    assert "<!-- lens-report-v42 -->" in template_html
+    assert report_builder.REPORT_TEMPLATE_VERSION_MARKER == "<!-- lens-report-v79 -->"
+    assert "<!-- lens-report-v79 -->" in template_html
     for forbidden in (
         "innerHTML",
         "outerHTML",
@@ -13516,9 +13632,29 @@ def test_v42_hardware_page_and_node_dom(sim_env: Path) -> None:
         assert forbidden not in template_html, f"Forbidden DOM/eval sink {forbidden!r} in report_template.html"
 
     nav_pages = re.findall(r'<div class="nav-group[^"]*" data-page="([^"]+)">', template_html)
-    assert nav_pages == ["overview", "workload", "bottlenecks", "serving", "requests", "system", "hardware", "config"]
+    assert nav_pages == [
+        "overview",
+        "bottlenecks",
+        "serving",
+        "transfer",
+        "requests",
+        "system",
+        "workload",
+        "hardware",
+        "config",
+    ]
+    for sub_id in ("#dt-nixl", "#dt-offload", "#dt-network"):
+        assert f'href="{sub_id}" data-page="transfer"' in template_html
     for sub_id in ("#h-overview", "#h-nodes", "#h-pods", "#h-cache"):
         assert f'href="{sub_id}" data-page="hardware"' in template_html
+
+    assert "status.capacity" not in charts_js
+    hw_overview_src = charts_js[
+        charts_js.index("function renderHardware(") : charts_js.index('makeSection(\n        "h-overview"')
+    ]
+    assert hw_overview_src.index('kpiTile("Serving Nodes & Pods"') < hw_overview_src.index(
+        'kpiTile("Accelerator Profile"'
+    )
 
     # 2. All 13 Hardware HELP_TEXTS + HELP_FORMULAS keys registered 1:1 with zero GPU/brand leaks
     hw_help_keys = (
@@ -13667,7 +13803,7 @@ def test_v42_hardware_page_and_node_dom(sim_env: Path) -> None:
         server_telemetry=server_full,
         run_manifest=manifest_full,
     )
-    assert "<!-- lens-report-v42 -->" in html_full
+    assert "<!-- lens-report-v79 -->" in html_full
     emb_full = _extract_embedded_report_json(html_full)
     assert emb_full["task"]["hardware"] == "8xH100-SXM5-80GB"
 
@@ -13857,7 +13993,7 @@ async function runCase(payload) {
   const navList = makeNode("nav");
   const navBtns = {};
   const navGroups = {};
-  for (const pid of ["overview", "workload", "bottlenecks", "serving", "requests", "system", "hardware", "config"]) {
+  for (const pid of ["overview", "bottlenecks", "serving", "transfer", "requests", "system", "workload", "hardware", "config"]) {
     const grp = makeNode("div");
     grp.className = "nav-group";
     grp.setAttribute("data-page", pid);
@@ -13930,7 +14066,7 @@ async function runCase(payload) {
   const pageIds = resFull.root.children.map((n) => n.getAttribute("data-page"));
   assert.strictEqual(
     JSON.stringify(pageIds),
-    JSON.stringify(["overview", "workload", "bottlenecks", "serving", "requests", "system", "hardware", "config"])
+    JSON.stringify(["overview", "bottlenecks", "serving", "transfer", "requests", "system", "workload", "hardware", "config"])
   );
 
   const hwPage = resFull.root.children.find((n) => n.getAttribute("data-page") === "hardware");
@@ -13939,14 +14075,30 @@ async function runCase(payload) {
   for (const secId of ["h-overview", "h-nodes", "h-pods", "h-cache"]) {
     assert.strictEqual(findAll(hwPage, (n) => n.getAttribute("id") === secId).length, 1, `Missing #${secId}`);
   }
+  const hOverviewSec = findAll(hwPage, (n) => n.getAttribute("id") === "h-overview")[0];
+  const hOverviewLabels = findAll(hOverviewSec, (n) => hasClass(n, "kpi-label")).map((lbl) =>
+    nodeText(lbl).replace(/\\?$/, "").trim()
+  );
+  assert.deepStrictEqual(hOverviewLabels, [
+    "Target Environment",
+    "Serving Nodes & Pods",
+    "Accelerator Profile",
+    "Allocated Accelerators & Device Memory",
+    "Host Compute & Memory",
+  ]);
+  assert(
+    hOverviewLabels.indexOf("Serving Nodes & Pods") < hOverviewLabels.indexOf("Accelerator Profile"),
+    `Serving Nodes & Pods must appear before Accelerator Profile: ${JSON.stringify(hOverviewLabels)}`
+  );
   assert(hwText.includes("Cluster A / llm-d") && hwText.includes("P/D Disaggregation"), hwText);
   assert(hwText.includes("H100-SXM5-80GB") && hwText.includes("2 nodes · 3 pods"), hwText);
   assert(hwText.includes("8 · 640 GiB") && hwText.includes("128 vCPU · 1 TiB RAM"), hwText);
   assert(hwText.includes("Ubuntu 22.04.4 LTS") && hwText.includes("v1.30.2"), hwText);
   assert(hwText.includes("250,000 tok") && hwText.includes("500,000 tok") && hwText.includes("1,000,000 tok") && hwText.includes("1,750,000 tok"), hwText);
 
-  // Every .help-icon on Hardware page has non-empty prose + formula and zero forbidden terms
+  // Every .help-icon on Hardware page has non-empty neutral prose + Prometheus-backed formula and zero hardcoded vendor leaks
   const forbiddenRe = /(\\bvllm\\b|\\bsglang\\b|\\btrt-?llm\\b|\\btgi\\b|\\btriton\\b|\\bnvidia\\b|\\bdcgm\\b|\\bnccl\\b|\\baiperf\\b|\\bprometheus\\b|\\bGPU\\b)/i;
+  const formulaForbiddenRe = /(\\bsglang\\b|\\btrt-?llm\\b|\\btgi\\b|\\btriton\\b|\\baiperf\\b|\\bprometheus\\b|\\bGPU\\b|DCGM_FI_|hw_gpu_|hw_memory_|hw_power_|hw_temperature_|xpum_|rocm_smi_|habana_)/i;
   const hwIcons = findAll(hwPage, (n) => hasClass(n, "help-icon"));
   assert(hwIcons.length >= 20, `Expected >= 20 help icons on Hardware page, got ${hwIcons.length}`);
   for (const icon of hwIcons) {
@@ -13956,7 +14108,7 @@ async function runCase(payload) {
     assert(bodyEl && nodeText(bodyEl).length > 0, `Empty help prose for ${icon.getAttribute("aria-label")}`);
     assert(formEl && nodeText(formEl).length > 0, `Empty help formula for ${icon.getAttribute("aria-label")}`);
     assert(!forbiddenRe.test(nodeText(bodyEl)), `Forbidden term in help prose: ${nodeText(bodyEl)}`);
-    assert(!forbiddenRe.test(nodeText(formEl)), `Forbidden term in help formula: ${nodeText(formEl)}`);
+    assert(!formulaForbiddenRe.test(nodeText(formEl)), `Forbidden term in help formula: ${nodeText(formEl)}`);
   }
 
   // Click node-b row in #h-nodes -> jumpToSystemNode("node-b") switches to system page scoped to node-b
@@ -14011,3 +14163,13588 @@ async function runCase(payload) {
         check=False,
     )
     assert proc.returncode == 0, f"Node v42 Hardware DOM check failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+
+
+def test_v43_throughput_over_time_area_and_arrived_node_dom(sim_env: Path) -> None:
+    """Offline v43 report validates LineBandChart opt-in area fills, #o-thr series order/colors, and Arrived req/s fallback."""
+    from llm_d_lens.simulation.reporting import builder as report_builder
+
+    assets_dir = importlib.resources.files("llm_d_lens.simulation.reporting").joinpath("assets")
+    template_html = assets_dir.joinpath("report_template.html").read_text(encoding="utf-8")
+    charts_js_path = Path(str(assets_dir.joinpath("report_charts.js")))
+
+    assert report_builder.REPORT_TEMPLATE_VERSION_MARKER == "<!-- lens-report-v79 -->"
+    assert "<!-- lens-report-v79 -->" in template_html
+
+    node_bin = shutil.which("node")
+    assert node_bin is not None, "Node.js is required to validate report_charts.js"
+
+    syntax_proc = subprocess.run(
+        [node_bin, "--check", str(charts_js_path)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert syntax_proc.returncode == 0, f"node --check failed:\n{syntax_proc.stderr}"
+
+    task = _make_task("00000043")
+
+    def _build_payload(buckets: list[dict], *, bucket_seconds: float | None = 5.0) -> dict:
+        cs = {
+            "schema_version": 1,
+            "warmup_seconds": 0.0,
+            "duration_seconds": 30.0,
+            "buckets": buckets,
+            "windows": {
+                "profiling": {
+                    "total_requests": 100,
+                    "successful_requests": 98,
+                    "failed_requests": 2,
+                    "good_requests": 90,
+                    "error_rate_pct": 2.0,
+                    "throughput_rps": 10.0,
+                    "goodput_rps": 8.0,
+                    "output_tok_per_s": 400.0,
+                },
+                "full": {
+                    "total_requests": 100,
+                    "successful_requests": 98,
+                    "failed_requests": 2,
+                    "good_requests": 90,
+                    "error_rate_pct": 2.0,
+                    "throughput_rps": 10.0,
+                    "goodput_rps": 8.0,
+                    "output_tok_per_s": 400.0,
+                },
+            },
+        }
+        if bucket_seconds is not None:
+            cs["bucket_seconds"] = bucket_seconds
+        html_out = render_html_report(task, client_series=cs, server_telemetry=_sample_server_telemetry())
+        assert "<!-- lens-report-v79 -->" in html_out
+        return _extract_embedded_report_json(html_out)
+
+    emb_full = _build_payload(
+        [
+            {
+                "mid_seconds": 2.5,
+                "arrived_rps": 12.0,
+                "throughput_rps": 10.0,
+                "goodput_rps": 8.0,
+                "output_tok_per_s": 320.0,
+            },
+            {
+                "mid_seconds": 7.5,
+                "arrived_rps": 14.0,
+                "throughput_rps": 11.0,
+                "goodput_rps": 9.0,
+                "output_tok_per_s": 360.0,
+            },
+            {
+                "mid_seconds": 12.5,
+                "arrived_rps": 13.0,
+                "throughput_rps": 12.0,
+                "goodput_rps": 10.0,
+                "output_tok_per_s": 400.0,
+            },
+        ]
+    )
+    emb_fallbacks = _build_payload(
+        [
+            {
+                "mid_seconds": 2.5,
+                "arrived_rps": 9.0,
+                "throughput_rps": 8.0,
+                "goodput_rps": 7.0,
+                "output_tok_per_s": 200.0,
+            },
+            {
+                "mid_seconds": 7.5,
+                "request_arrival_rps": 11.0,
+                "throughput_rps": 9.0,
+                "goodput_rps": 8.0,
+                "output_tok_per_s": 220.0,
+            },
+            {
+                "mid_seconds": 12.5,
+                "target_arrival_rps": 13.0,
+                "throughput_rps": 10.0,
+                "goodput_rps": 9.0,
+                "output_tok_per_s": 240.0,
+            },
+            {
+                "mid_seconds": 17.5,
+                "arrived_requests": 30,
+                "duration_seconds": 2.0,
+                "throughput_rps": 11.0,
+                "goodput_rps": 10.0,
+                "output_tok_per_s": 260.0,
+            },
+            {
+                "mid_seconds": 22.5,
+                "arrived_requests": 40,
+                "bucket_seconds": 2.0,
+                "throughput_rps": 12.0,
+                "goodput_rps": 11.0,
+                "output_tok_per_s": 280.0,
+            },
+            {
+                "start_seconds": 25.0,
+                "end_seconds": 27.5,
+                "mid_seconds": 26.25,
+                "arrived_requests": 50,
+                "throughput_rps": 13.0,
+                "goodput_rps": 12.0,
+                "output_tok_per_s": 300.0,
+            },
+        ],
+        bucket_seconds=None,
+    )
+    emb_no_arrived = _build_payload(
+        [
+            {
+                "mid_seconds": 2.5,
+                "completed_rps": 6.0,
+                "goodput_rps": 5.0,
+                "arrived_requests": 10,
+                "duration_seconds": 0,
+            },
+            {"mid_seconds": 7.5, "completed_rps": 7.0, "goodput_rps": 6.0},
+        ],
+        bucket_seconds=None,
+    )
+
+    vm_harness = """
+const fs = require("fs");
+const vm = require("vm");
+const assert = require("assert");
+const chartsSrc = fs.readFileSync(process.argv[1], "utf8").replace(
+  /\\}\\)\\(\\);\\s*$/,
+  "\\nglobalThis.__testExports = { LineBandChart };\\n})();\\n"
+);
+const cases = JSON.parse(fs.readFileSync(0, "utf8"));
+
+function makeNode(tag) {
+  const node = {
+    tagName: tag.toUpperCase(),
+    children: [],
+    attributes: {},
+    listeners: {},
+    style: {},
+    textContent: "",
+    className: "",
+    parentNode: null,
+    classList: {
+      _owner: null,
+      add(c) {
+        const s = new Set((this._owner.className || "").split(/\\s+/).filter(Boolean));
+        s.add(c);
+        this._owner.className = [...s].join(" ");
+      },
+      remove(...cs) {
+        const rm = new Set(cs);
+        this._owner.className = (this._owner.className || "").split(/\\s+/).filter((c) => c && !rm.has(c)).join(" ");
+      },
+      toggle(c, force) {
+        const s = new Set((this._owner.className || "").split(/\\s+/).filter(Boolean));
+        const has = s.has(c);
+        const on = force === undefined ? !has : Boolean(force);
+        if (on) s.add(c);
+        else s.delete(c);
+        this._owner.className = [...s].join(" ");
+        return on;
+      },
+      contains(c) { return (this._owner.className || "").split(/\\s+/).includes(c); },
+    },
+    setAttribute(k, v) {
+      this.attributes[k] = String(v);
+      if (k === "class") this.className = String(v);
+    },
+    getAttribute(k) {
+      if (k === "class" && this.className) return String(this.className);
+      return Object.prototype.hasOwnProperty.call(this.attributes, k) ? this.attributes[k] : null;
+    },
+    appendChild(child) {
+      if (child != null) {
+        if (typeof child === "string") {
+          const t = makeNode("#text");
+          t.textContent = child;
+          t.parentNode = this;
+          this.children.push(t);
+        } else {
+          child.parentNode = this;
+          this.children.push(child);
+        }
+      }
+      return child;
+    },
+    append(...items) { for (const i of items) if (i != null) this.appendChild(i); },
+    replaceChildren(...items) { this.children = []; this.append(...items); },
+    addEventListener(evt, fn) { (this.listeners[evt] = this.listeners[evt] || []).push(fn); },
+    dispatchEvent(evt, evtObj) {
+      const payload = Object.assign({ target: this, stopPropagation() {}, preventDefault() {} }, evtObj || {});
+      for (const fn of this.listeners[evt] || []) fn(payload);
+    },
+    closest() { return null; },
+    querySelectorAll() { return []; },
+    querySelector() { return null; },
+    scrollIntoView() {},
+    getBoundingClientRect() { return { left: 0, top: 0, width: 640, height: 220, right: 640, bottom: 220 }; },
+  };
+  node.classList._owner = node;
+  return node;
+}
+function findAll(root, pred, out = []) {
+  if (!root || typeof root !== "object") return out;
+  if (pred(root)) out.push(root);
+  for (const ch of root.children || []) findAll(ch, pred, out);
+  return out;
+}
+function hasClass(node, cls) {
+  const cn = node.className || node.getAttribute("class") || "";
+  return cn.split(/\\s+/).includes(cls);
+}
+function nodeText(node) {
+  if (!node || typeof node !== "object") return "";
+  const self = node.textContent ? [node.textContent] : [];
+  return self.concat((node.children || []).map(nodeText)).join(" ").replace(/\\s+/g, " ").trim();
+}
+
+async function runCase(payload) {
+  const tooltipNode = makeNode("div");
+  const reportRoot = makeNode("main");
+  const dataScript = makeNode("script");
+  dataScript.textContent = JSON.stringify(payload);
+  const ids = {
+    "chart-tooltip": tooltipNode,
+    "report-root": reportRoot,
+    "report-title": makeNode("span"),
+    "report-meta": makeNode("div"),
+    "status-badges": makeNode("span"),
+    "lens-report-data": dataScript,
+    "sidebar-toggle": makeNode("button"),
+    "sidebar": makeNode("aside"),
+    "theme-toggle": makeNode("button"),
+    "print-btn": makeNode("button"),
+    "window-toggle": makeNode("div"),
+    "nav-list": makeNode("nav"),
+  };
+  const doc = {
+    documentElement: makeNode("html"),
+    body: makeNode("body"),
+    createElement: (t) => makeNode(t),
+    createElementNS: (_ns, t) => makeNode(t),
+    createTextNode: (t) => { const n = makeNode("#text"); n.textContent = String(t); return n; },
+    getElementById: (id) => ids[id] || makeNode("div"),
+    querySelectorAll: () => [],
+  };
+  const ctx = {
+    document: doc,
+    window: { devicePixelRatio: 1, innerWidth: 1280, innerHeight: 800, scrollY: 0, addEventListener() {}, print() {} },
+    getComputedStyle: () => ({ getPropertyValue: () => "#93a4bd" }),
+    navigator: {},
+    TextDecoder, Uint8Array,
+    atob: (s) => Buffer.from(s, "base64").toString("binary"),
+    URL, Blob, Response,
+    DecompressionStream: globalThis.DecompressionStream,
+    ResizeObserver: undefined,
+    requestAnimationFrame: (fn) => fn(),
+    setTimeout, clearTimeout, console,
+    Math, Number, String, Array, Object, JSON, Set, Map, RegExp, Date, Error, Promise,
+    isFinite, parseFloat, parseInt,
+  };
+  ctx.window.document = doc;
+  vm.runInNewContext(chartsSrc, ctx);
+  await new Promise((r) => setTimeout(r, 20));
+  return { root: reportRoot, tooltip: tooltipNode, LineBandChart: ctx.__testExports.LineBandChart, doc };
+}
+
+(async () => {
+  // 1. #o-thr area fills, colors, SVG z-order, legend, and tooltip
+  const resFull = await runCase(cases.full);
+  const thrSec = findAll(resFull.root, (n) => n.getAttribute("id") === "o-thr")[0];
+  assert(thrSec, "Missing #o-thr section");
+  const svg = findAll(thrSec, (n) => n.tagName === "SVG")[0];
+  assert(svg, "Missing SVG in #o-thr");
+
+  const paths = svg.children.filter((n) => n.tagName === "PATH");
+  const areaPaths = paths.filter((p) => p.getAttribute("stroke") === "none" && p.getAttribute("fill") !== "none");
+  const linePaths = paths.filter((p) => p.getAttribute("fill") === "none" && p.getAttribute("stroke") !== "none");
+
+  assert.strictEqual(areaPaths.length, 2, `Expected 2 area paths (Completed + Goodput), got ${areaPaths.length}`);
+  assert.strictEqual(areaPaths[0].getAttribute("fill"), "#d97706", "First area must be orange Completed req/s (#d97706)");
+  assert.strictEqual(areaPaths[1].getAttribute("fill"), "#059669", "Second area must be green Goodput req/s (#059669)");
+  for (const ap of areaPaths) {
+    assert(ap.getAttribute("d").trim().endsWith("Z"), `Area path must close with Z: ${ap.getAttribute("d")}`);
+    assert(Number(ap.getAttribute("fill-opacity")) > 0 && Number(ap.getAttribute("fill-opacity")) < 1, "Area fill-opacity must be semi-transparent");
+    // Baseline y=0 sits at plot bottom (height 220 - pad.b 28 = 192.0)
+    assert(ap.getAttribute("d").includes(",192.0 "), `Area path must close to baseline y=192.0: ${ap.getAttribute("d")}`);
+  }
+
+  assert.strictEqual(linePaths.length, 4, `Expected 4 stroke paths, got ${linePaths.length}`);
+  assert.deepStrictEqual(
+    linePaths.map((p) => p.getAttribute("stroke")),
+    ["#d97706", "#059669", "#7c3aed", "#0284c7"],
+    "Stroke order must draw Completed, Goodput, Output Throughput, then Arrived req/s last"
+  );
+
+  const completedAreaIdx = svg.children.indexOf(areaPaths[0]);
+  const goodputAreaIdx = svg.children.indexOf(areaPaths[1]);
+  const arrivedLineIdx = svg.children.indexOf(linePaths[3]);
+  assert(completedAreaIdx < goodputAreaIdx, "Completed area must precede Goodput area in SVG child order");
+  assert(goodputAreaIdx < arrivedLineIdx, "Arrived req/s line must come after both areas in SVG child order");
+  assert(svg.children.indexOf(linePaths[2]) < arrivedLineIdx, "Arrived req/s line must be highest z-order among series paths");
+
+  const legendItems = findAll(thrSec, (n) => hasClass(n, "legend-item"));
+  assert.deepStrictEqual(
+    legendItems.map((li) => nodeText(li)),
+    ["Completed req/s", "Goodput req/s", "Output Throughput (tok/s)", "Arrived req/s"]
+  );
+  const expectedColors = ["#d97706", "#059669", "#7c3aed", "#0284c7"];
+  legendItems.forEach((li, i) => {
+    const sw = findAll(li, (n) => hasClass(n, "legend-swatch"))[0];
+    assert(sw && sw.getAttribute("style").includes(expectedColors[i]), `Legend swatch ${i} must use ${expectedColors[i]}`);
+  });
+
+  // 2. Arrived req/s fallback derivation across all bucket field variants
+  const resFb = await runCase(cases.fallbacks);
+  const thrFb = findAll(resFb.root, (n) => n.getAttribute("id") === "o-thr")[0];
+  const svgFb = findAll(thrFb, (n) => n.tagName === "SVG")[0];
+  const overlayFb = svgFb.children.find((n) => n.tagName === "RECT" && n.listeners && n.listeners.mousemove);
+  assert(overlayFb, "Missing hover overlay in #o-thr");
+  const expectedArrived = [
+    [2.5, "9"],
+    [7.5, "11"],
+    [12.5, "13"],
+    [17.5, "15"],
+    [22.5, "20"],
+    [26.25, "20"],
+  ];
+  for (const [tVal, rateStr] of expectedArrived) {
+    const ratio = (tVal - 2.5) / (26.25 - 2.5);
+    const clientX = 54 + ratio * (640 - 54 - 54);
+    overlayFb.dispatchEvent("mousemove", { clientX, clientY: 100 });
+    assert(
+      resFb.tooltip.textContent.includes(`Arrived req/s: ${rateStr}`),
+      `Expected Arrived req/s: ${rateStr} at t=${tVal}, got:\\n${resFb.tooltip.textContent}`
+    );
+  }
+
+  // 3. Omit Arrived req/s cleanly when no bucket has valid arrived rate
+  const resNoArr = await runCase(cases.noArrived);
+  const thrNoArr = findAll(resNoArr.root, (n) => n.getAttribute("id") === "o-thr")[0];
+  const legendNoArr = findAll(thrNoArr, (n) => hasClass(n, "legend-item")).map(nodeText);
+  assert.deepStrictEqual(legendNoArr, ["Completed req/s", "Goodput req/s"]);
+  const svgNoArr = findAll(thrNoArr, (n) => n.tagName === "SVG")[0];
+  const bluePaths = findAll(svgNoArr, (n) => n.tagName === "PATH" && n.getAttribute("stroke") === "#0284c7");
+  assert.strictEqual(bluePaths.length, 0, "Arrived req/s must not render when no arrived metric exists");
+
+  // 4. Backward compatibility (non-area LineBandChart) and null-gap area segmentation
+  const plainHost = makeNode("div");
+  resFull.LineBandChart(plainHost, {
+    series: [
+      { label: "S1", color: "#111111", points: [{ x: 0, y: 2 }, { x: 5, y: 4 }, { x: 10, y: 6 }] },
+      { label: "S2", color: "#222222", points: [{ x: 0, y: 1 }, { x: 5, y: 3 }, { x: 10, y: 5 }] },
+    ],
+  });
+  const plainSvg = findAll(plainHost, (n) => n.tagName === "SVG")[0];
+  const plainAreas = findAll(plainSvg, (n) => n.tagName === "PATH" && n.getAttribute("stroke") === "none");
+  assert.strictEqual(plainAreas.length, 0, "Non-area LineBandChart must render zero area fill paths");
+
+  const gapHost = makeNode("div");
+  resFull.LineBandChart(gapHost, {
+    series: [
+      {
+        label: "GappedArea",
+        color: "#d97706",
+        area: true,
+        points: [
+          { x: 0, y: 2 },
+          { x: 5, y: 4 },
+          { x: 10, y: null },
+          { x: 15, y: 3 },
+          { x: 20, y: 6 },
+        ],
+      },
+    ],
+  });
+  const gapSvg = findAll(gapHost, (n) => n.tagName === "SVG")[0];
+  const gapAreas = findAll(gapSvg, (n) => n.tagName === "PATH" && n.getAttribute("stroke") === "none");
+  assert.strictEqual(gapAreas.length, 2, "Gapped area series must produce 2 separate closed polygons");
+  const gapStrokes = findAll(gapSvg, (n) => n.tagName === "PATH" && n.getAttribute("fill") === "none");
+  assert.strictEqual(gapStrokes.length, 1, "Gapped area series stroke must render as one broken path");
+  assert.strictEqual((gapStrokes[0].getAttribute("d").match(/M/g) || []).length, 2, "Gapped stroke must have 2 M segments");
+})().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});
+"""
+    proc = subprocess.run(
+        [node_bin, "-e", vm_harness, str(charts_js_path)],
+        input=json.dumps({"full": emb_full, "fallbacks": emb_fallbacks, "noArrived": emb_no_arrived}),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, (
+        f"Node v43 Throughput DOM check failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+    )
+
+
+def test_v44_latency_stat_dots_and_light_mode_pills_node_dom(sim_env: Path) -> None:
+    """Offline v44 report validates Light Mode pill contrast CSS and #o-perf stat-dot rendering/persistence."""
+    from llm_d_lens.simulation.reporting import builder as report_builder
+
+    assets_dir = importlib.resources.files("llm_d_lens.simulation.reporting").joinpath("assets")
+    template_html = assets_dir.joinpath("report_template.html").read_text(encoding="utf-8")
+    charts_js_path = Path(str(assets_dir.joinpath("report_charts.js")))
+
+    assert report_builder.REPORT_TEMPLATE_VERSION_MARKER == "<!-- lens-report-v79 -->"
+    assert template_html.splitlines()[1].strip() == "<!-- lens-report-v79 -->"
+
+    task = _make_task("00000044")
+    cs = {
+        "schema_version": 1,
+        "warmup_seconds": 0.0,
+        "duration_seconds": 20.0,
+        "bucket_seconds": 5.0,
+        "buckets": [
+            {
+                "mid_seconds": 2.5,
+                "throughput_rps": 10.0,
+                "ttft": {"min": 8.0, "p50": 18.0, "mean": 20.0, "p90": 35.0, "p99": 55.0, "max": 70.0},
+                "tpot": {"min": 4.0, "p50": 10.0, "mean": 11.0, "p90": 16.0, "p99": 22.0, "max": 28.0},
+                "e2e": {"min": 120.0, "p50": 240.0, "mean": 260.0, "p90": 390.0, "p99": 510.0, "max": 640.0},
+            },
+            {
+                "mid_seconds": 7.5,
+                "throughput_rps": 11.0,
+                "ttft": {"min": 9.0, "p50": 19.0, "mean": 21.0, "p90": 36.0, "p99": 58.0, "max": 74.0},
+                "tpot": {"min": 4.5, "p50": 10.5, "mean": 11.5, "p90": 17.0, "p99": 23.0, "max": 29.0},
+                "e2e": {"min": 130.0, "p50": 250.0, "mean": 270.0, "p90": 400.0, "p99": 520.0, "max": 650.0},
+            },
+        ],
+        "windows": {
+            "profiling": {
+                "total_requests": 80,
+                "successful_requests": 80,
+                "failed_requests": 0,
+                "good_requests": 78,
+                "error_rate_pct": 0.0,
+                "throughput_rps": 10.5,
+                "goodput_rps": 9.8,
+                "output_tok_per_s": 420.0,
+            },
+            "full": {
+                "total_requests": 80,
+                "successful_requests": 80,
+                "failed_requests": 0,
+                "good_requests": 78,
+                "error_rate_pct": 0.0,
+                "throughput_rps": 10.5,
+                "goodput_rps": 9.8,
+                "output_tok_per_s": 420.0,
+            },
+        },
+    }
+    html_out = render_html_report(task, client_series=cs, server_telemetry=_sample_server_telemetry())
+    assert "<!-- lens-report-v79 -->" in html_out
+
+    # Light Mode pill contrast and stat-dot CSS assertions in rendered HTML
+    assert "display: inline-flex; align-items: center; gap: 5px;" in html_out
+    assert 'html[data-theme="light"] .pill-btn {' in html_out
+    assert "background: #EEF2F6; border-color: #D5DCE6; color: #253746;" in html_out
+    assert 'html[data-theme="light"] .pill-btn.active {' in html_out
+    assert "background: #EBF0FF;" in html_out
+    assert "border-color: #2251FF;" in html_out
+    assert "color: #1939B7;" in html_out
+    assert 'html[data-theme="light"] .pill-btn.active:hover:not(:disabled):not(.muted) {' in html_out
+    assert "background: #DCE5FF; border-color: #1F40E6; color: #122B8C;" in html_out
+    assert 'html[data-theme="light"] .pill-btn:disabled, html[data-theme="light"] .pill-btn.muted {' in html_out
+    assert ".stat-dot {" in html_out
+    assert 'html[data-theme="light"] .stat-dot {' in html_out
+    assert "box-shadow: 0 0 0 1px rgba(5, 28, 44, 0.28);" in html_out
+
+    emb_payload = _extract_embedded_report_json(html_out)
+    node_bin = shutil.which("node")
+    assert node_bin is not None, "Node.js is required to validate report_charts.js"
+
+    vm_harness = """
+const fs = require("fs");
+const vm = require("vm");
+const assert = require("assert");
+const chartsSrc = fs.readFileSync(process.argv[1], "utf8");
+const payload = JSON.parse(fs.readFileSync(0, "utf8"));
+
+function makeNode(tag) {
+  const node = {
+    tagName: tag.toUpperCase(),
+    children: [],
+    attributes: {},
+    listeners: {},
+    style: {},
+    textContent: "",
+    className: "",
+    parentNode: null,
+    setAttribute(k, v) {
+      this.attributes[k] = String(v);
+      if (k === "class") this.className = String(v);
+    },
+    getAttribute(k) {
+      if (k === "class" && this.className) return String(this.className);
+      return Object.prototype.hasOwnProperty.call(this.attributes, k) ? this.attributes[k] : null;
+    },
+    removeAttribute(k) {
+      delete this.attributes[k];
+    },
+    appendChild(child) {
+      if (child != null) {
+        if (typeof child === "string") {
+          const t = makeNode("#text");
+          t.textContent = child;
+          t.parentNode = this;
+          this.children.push(t);
+        } else {
+          child.parentNode = this;
+          this.children.push(child);
+        }
+      }
+      return child;
+    },
+    append(...items) { for (const i of items) if (i != null) this.appendChild(i); },
+    replaceChildren(...items) { this.children = []; this.append(...items); },
+    addEventListener(evt, fn) { (this.listeners[evt] = this.listeners[evt] || []).push(fn); },
+    dispatchEvent(evt, evtObj) {
+      const payloadEvt = Object.assign({ target: this, stopPropagation() {}, preventDefault() {} }, evtObj || {});
+      for (const fn of this.listeners[evt] || []) fn(payloadEvt);
+    },
+    closest() { return null; },
+    querySelectorAll() { return []; },
+    querySelector() { return null; },
+    scrollIntoView() {},
+    getBoundingClientRect() { return { left: 0, top: 0, width: 640, height: 220, right: 640, bottom: 220 }; },
+  };
+  node.classList = {
+    add(c) {
+      const s = new Set((node.className || "").split(/\\s+/).filter(Boolean));
+      s.add(c);
+      node.className = [...s].join(" ");
+    },
+    remove(...cs) {
+      const rm = new Set(cs);
+      node.className = (node.className || "").split(/\\s+/).filter((c) => c && !rm.has(c)).join(" ");
+    },
+    toggle(c, force) {
+      const s = new Set((node.className || "").split(/\\s+/).filter(Boolean));
+      const has = s.has(c);
+      const on = force === undefined ? !has : Boolean(force);
+      if (on) s.add(c);
+      else s.delete(c);
+      node.className = [...s].join(" ");
+      return on;
+    },
+    contains(c) { return (node.className || "").split(/\\s+/).includes(c); },
+  };
+  return node;
+}
+function findAll(root, pred, out = []) {
+  if (!root || typeof root !== "object") return out;
+  if (pred(root)) out.push(root);
+  for (const ch of root.children || []) findAll(ch, pred, out);
+  return out;
+}
+function hasClass(node, cls) {
+  const cn = node.className || node.getAttribute("class") || "";
+  return cn.split(/\\s+/).includes(cls);
+}
+function domTextContent(node) {
+  if (!node || typeof node !== "object") return "";
+  if (node.tagName === "#TEXT") return String(node.textContent || "");
+  if (node.children && node.children.length > 0) {
+    return node.children.map(domTextContent).join("");
+  }
+  return String(node.textContent || "");
+}
+
+(async () => {
+  const tooltipNode = makeNode("div");
+  const reportRoot = makeNode("main");
+  const themeToggleBtn = makeNode("button");
+  themeToggleBtn.textContent = "Light Mode";
+  const dataScript = makeNode("script");
+  dataScript.textContent = JSON.stringify(payload);
+  const ids = {
+    "chart-tooltip": tooltipNode,
+    "report-root": reportRoot,
+    "report-title": makeNode("span"),
+    "report-meta": makeNode("div"),
+    "status-badges": makeNode("span"),
+    "lens-report-data": dataScript,
+    "sidebar-toggle": makeNode("button"),
+    "sidebar": makeNode("aside"),
+    "theme-toggle": themeToggleBtn,
+    "print-btn": makeNode("button"),
+    "window-toggle": makeNode("div"),
+    "nav-list": makeNode("nav"),
+  };
+  const doc = {
+    documentElement: makeNode("html"),
+    body: makeNode("body"),
+    createElement: (t) => makeNode(t),
+    createElementNS: (_ns, t) => makeNode(t),
+    createTextNode: (t) => { const n = makeNode("#text"); n.textContent = String(t); return n; },
+    getElementById: (id) => ids[id] || makeNode("div"),
+    querySelectorAll: () => [],
+  };
+  doc.documentElement.setAttribute("data-theme", "dark");
+  const ctx = {
+    document: doc,
+    window: { devicePixelRatio: 1, innerWidth: 1280, innerHeight: 800, scrollY: 0, addEventListener() {}, print() {} },
+    getComputedStyle: () => ({ getPropertyValue: () => "#93a4bd" }),
+    navigator: {},
+    TextDecoder, Uint8Array,
+    atob: (s) => Buffer.from(s, "base64").toString("binary"),
+    URL, Blob, Response,
+    DecompressionStream: globalThis.DecompressionStream,
+    ResizeObserver: undefined,
+    requestAnimationFrame: (fn) => fn(),
+    setTimeout, clearTimeout, console,
+    Math, Number, String, Array, Object, JSON, Set, Map, RegExp, Date, Error, Promise,
+    isFinite, parseFloat, parseInt,
+  };
+  ctx.window.document = doc;
+  vm.runInNewContext(chartsSrc, ctx);
+  await new Promise((r) => setTimeout(r, 20));
+
+  const expectedDarkDots = [
+    { key: "min", label: "Min", color: "#38bdf8", opacity: "0.82", active: false },
+    { key: "p50", label: "P50", color: "#4c9aff", opacity: "1", active: true },
+    { key: "mean", label: "Mean", color: "#2ec27e", opacity: "0.92", active: true },
+    { key: "p90", label: "P90", color: "#a78bfa", opacity: "0.92", active: true },
+    { key: "p99", label: "P99", color: "#f472b6", opacity: "0.9", active: false },
+    { key: "max", label: "Max", color: "#ef5350", opacity: "0.85", active: false },
+  ];
+  const expectedLightDots = [
+    { key: "min", label: "Min", color: "#64748B", opacity: "0.82", active: false },
+    { key: "p50", label: "P50", color: "#0095D9", opacity: "1", active: true },
+    { key: "mean", label: "Mean", color: "#2251FF", opacity: "0.92", active: true },
+    { key: "p90", label: "P90", color: "#16325C", opacity: "0.92", active: true },
+    { key: "p99", label: "P99", color: "#111827", opacity: "0.9", active: false },
+    { key: "max", label: "Max", color: "#5E60CE", opacity: "0.85", active: false },
+  ];
+
+  function assertStatDots(rootEl, phase, expectedDots = expectedDarkDots) {
+    const oPerf = findAll(rootEl, (n) => n.getAttribute("id") === "o-perf")[0];
+    assert(oPerf, `Missing #o-perf during ${phase}`);
+    const statBtns = findAll(oPerf, (n) => n.tagName === "BUTTON" && n.getAttribute("data-stat") !== null);
+    assert.strictEqual(statBtns.length, 6, `Expected 6 stat buttons during ${phase}`);
+    expectedDots.forEach((exp, idx) => {
+      const btn = statBtns[idx];
+      assert.strictEqual(btn.getAttribute("data-stat"), exp.key);
+      assert.strictEqual(domTextContent(btn), exp.label, `Exact textContent mismatch for ${exp.key} (${phase})`);
+      assert.strictEqual(btn.children.length, 2, `Expected dot + text node inside ${exp.key} (${phase})`);
+      const dot = btn.children[0];
+      assert.strictEqual(dot.tagName, "SPAN");
+      assert(hasClass(dot, "stat-dot"), `Missing .stat-dot class on ${exp.key} (${phase})`);
+      assert.strictEqual(dot.getAttribute("aria-hidden"), "true");
+      assert.strictEqual(domTextContent(dot), "", "stat-dot must contain no text");
+      const styleStr = dot.getAttribute("style") || "";
+      assert(styleStr.includes(`background-color:${exp.color}`), `Missing color ${exp.color} on ${exp.key}: ${styleStr}`);
+      assert(styleStr.includes(`opacity:${exp.opacity}`), `Missing opacity ${exp.opacity} on ${exp.key}: ${styleStr}`);
+    });
+    return oPerf;
+  }
+
+  // 1. Initial Dark Mode check
+  let oPerf = assertStatDots(reportRoot, "initial dark mode");
+  let minBtn = findAll(oPerf, (n) => n.getAttribute("data-stat") === "min")[0];
+  minBtn.dispatchEvent("click", {});
+  assert.strictEqual(minBtn.getAttribute("aria-pressed"), "true");
+  assert(hasClass(minBtn, "active"), "Clicked Min pill must gain .active class");
+  assertStatDots(reportRoot, "after toggling Min");
+
+  // 2. Mode switch + All/Default toggle preserve dots
+  const ttftBtn = findAll(oPerf, (n) => n.tagName === "BUTTON" && domTextContent(n) === "TTFT")[0];
+  ttftBtn.dispatchEvent("click", {});
+  assert(hasClass(ttftBtn, "active"), "TTFT mode pill must be active");
+  const allBtn = findAll(oPerf, (n) => n.getAttribute("data-stat-action") === "toggle-all-default")[0];
+  allBtn.dispatchEvent("click", {});
+  assert.strictEqual(domTextContent(allBtn), "Default");
+  assert(hasClass(allBtn, "active"), "All/Default button must become active when showing Default");
+  assertStatDots(reportRoot, "after TTFT + All toggle");
+
+  // 3. Switch to Light Mode via #theme-toggle -> re-renders all pages with McKinsey Light Mode stat-dots preserved
+  themeToggleBtn.dispatchEvent("click", {});
+  assert.strictEqual(doc.documentElement.getAttribute("data-theme"), "light");
+  assert.strictEqual(themeToggleBtn.textContent, "Dark Mode");
+  oPerf = assertStatDots(reportRoot, "after switching to Light Mode", expectedLightDots);
+  const lightStatBtns = findAll(oPerf, (n) => n.tagName === "BUTTON" && n.getAttribute("data-stat") !== null);
+  assert(lightStatBtns.every((b) => hasClass(b, "active") && b.getAttribute("aria-pressed") === "true"), "All 6 stat pills must remain active after Light Mode re-render");
+  const lightDefaultBtn = findAll(oPerf, (n) => n.getAttribute("data-stat-action") === "toggle-all-default")[0];
+  assert(hasClass(lightDefaultBtn, "active") && domTextContent(lightDefaultBtn) === "Default");
+  lightDefaultBtn.dispatchEvent("click", {});
+  assert(!hasClass(lightDefaultBtn, "active") && domTextContent(lightDefaultBtn) === "All");
+  assertStatDots(reportRoot, "after clicking Default in Light Mode", expectedLightDots);
+})().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});
+"""
+    proc = subprocess.run(
+        [node_bin, "-e", vm_harness, str(charts_js_path)],
+        input=json.dumps(emb_payload),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, (
+        f"Node v44 Light Mode pill & stat-dot DOM check failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+    )
+
+
+def _wcag_contrast_ratio(fg_hex: str, bg_hex: str) -> float:
+    """Compute WCAG 2.1 contrast ratio between two #RRGGBB hex colors."""
+
+    def _rel_lum(hex_color: str) -> float:
+        h = hex_color.lstrip("#")
+        channels = [int(h[i : i + 2], 16) / 255.0 for i in (0, 2, 4)]
+        lin = [c / 12.92 if c <= 0.03928 else ((c + 0.055) / 1.055) ** 2.4 for c in channels]
+        return 0.2126 * lin[0] + 0.7152 * lin[1] + 0.0722 * lin[2]
+
+    l1, l2 = _rel_lum(fg_hex), _rel_lum(bg_hex)
+    lighter, darker = max(l1, l2), min(l1, l2)
+    return (lighter + 0.05) / (darker + 0.05)
+
+
+def test_v45_mckinsey_light_mode_report_tokens_contrast_and_invariance(sim_env: Path) -> None:
+    """Offline v45 report enforces McKinsey Light Mode tokens/WCAG AA while preserving Dark Mode and chart PALETTE."""
+    from llm_d_lens.simulation.reporting import builder as report_builder
+
+    assets_dir = importlib.resources.files("llm_d_lens.simulation.reporting").joinpath("assets")
+    template_html = assets_dir.joinpath("report_template.html").read_text(encoding="utf-8")
+    charts_js = assets_dir.joinpath("report_charts.js").read_text(encoding="utf-8")
+
+    assert report_builder.REPORT_TEMPLATE_VERSION_MARKER == "<!-- lens-report-v79 -->"
+    assert template_html.splitlines()[1].strip() == "<!-- lens-report-v79 -->"
+
+    # 1. Verify Dark Mode :root block is 100% preserved
+    root_match = re.search(r":root\s*\{([^}]*)\}", template_html, re.DOTALL)
+    assert root_match is not None
+    root_block = root_match.group(1)
+    for dark_token in (
+        "--bg: #0c1017;",
+        "--bg-elev: #131923;",
+        "--bg-card: #171f2c;",
+        "--bg-hover: #1e2838;",
+        "--border: #273244;",
+        "--text: #e6edf6;",
+        "--text-muted: #93a4bd;",
+        "--accent: #4c9aff;",
+        "--good: #2ec27e;",
+        "--warn: #f5a623;",
+        "--crit: #ef5350;",
+        "--purple: #a78bfa;",
+        "--cyan: #38bdf8;",
+        "--shadow: 0 2px 10px rgba(0, 0, 0, 0.25);",
+    ):
+        assert dark_token in root_block
+
+    # 2. Verify html[data-theme="light"] McKinsey token declarations
+    light_match = re.search(r'html\[data-theme="light"\]\s*\{([^}]*)\}', template_html, re.DOTALL)
+    assert light_match is not None
+    light_block = light_match.group(1)
+    for light_token in (
+        "--bg: #F4F6F9;",
+        "--bg-elev: #FFFFFF;",
+        "--bg-well: #EEF2F6;",
+        "--bg-card: #FFFFFF;",
+        "--bg-hover: #E6ECF2;",
+        "--border: #D5DCE6;",
+        "--text: #051C2C;",
+        "--text-secondary: #253746;",
+        "--text-muted: #5A6B7C;",
+        "--accent: #2251FF;",
+        "--accent-hover: #1F40E6;",
+        "--accent-ink: #1939B7;",
+        "--accent-tint: #EBF0FF;",
+        "--accent-tint-hover: #DCE5FF;",
+        "--good: #047857;",
+        "--warn: #92400E;",
+        "--crit: #B91C1C;",
+        "--purple: #6D28D9;",
+        "--cyan: #0369A1;",
+    ):
+        assert light_token in light_block
+
+    # 3. Render an HTML report and assert Light Mode component overrides & @media print
+    task = _make_task("00000045")
+    html_out = render_html_report(task, server_telemetry=_sample_server_telemetry())
+    assert "<!-- lens-report-v79 -->" in html_out
+    for expected_css in (
+        'html[data-theme="light"] .nav-btn.active {',
+        "background: #EBF0FF; color: #1939B7; box-shadow: inset 3px 0 0 0 #2251FF;",
+        'html[data-theme="light"] .seg button.active {',
+        "background: #2251FF; color: #FFFFFF;",
+        'html[data-theme="light"] .hero {',
+        "background: #FFFFFF; border: 1px solid #D5DCE6; border-left: 4px solid #2251FF;",
+        'html[data-theme="light"] .hero.good { border-left-color: #047857; }',
+        'html[data-theme="light"] .hero.warn { border-left-color: #B45309; }',
+        'html[data-theme="light"] .hero.crit { border-left-color: #B91C1C; }',
+        'html[data-theme="light"] .section {',
+        'html[data-theme="light"] .kpi,',
+        'html[data-theme="light"] .badge.info {',
+        'html[data-theme="light"] .badge.good {',
+        'html[data-theme="light"] .badge.warn {',
+        'html[data-theme="light"] .badge.crit {',
+        'html[data-theme="light"] .badge.pressure {',
+        'html[data-theme="light"] .badge.violet {',
+        'html[data-theme="light"] th {',
+        'html[data-theme="light"] td {',
+        'html[data-theme="light"] .node-row:hover { background: #F4F6F9; }',
+        'html[data-theme="light"] .node-row.selected { background: #EBF0FF; }',
+        'html[data-theme="light"] .pill-btn:disabled, html[data-theme="light"] .pill-btn.muted {',
+        'html[data-theme="light"] .stat-dot {',
+        'html[data-theme="light"] .stage-info-note {',
+        'html[data-theme="light"] .stage-shift-note {',
+        'html[data-theme="light"] .sat-fallback-notice {',
+        'html[data-theme="light"] .log-box,',
+        'html[data-theme="light"] .tooltip {',
+        "html, body { background: #FFFFFF !important; color: #051C2C !important; }",
+    ):
+        assert expected_css in html_out
+
+    # 4. Programmatic WCAG 2.1 AA contrast check (>= 4.5:1) for all Light Mode fg/bg pairs
+    wcag_pairs = [
+        ("#051C2C", "#FFFFFF"),
+        ("#051C2C", "#F4F6F9"),
+        ("#051C2C", "#EEF2F6"),
+        ("#051C2C", "#E6ECF2"),
+        ("#051C2C", "#EBF0FF"),
+        ("#051C2C", "#FFF7ED"),
+        ("#253746", "#FFFFFF"),
+        ("#253746", "#F4F6F9"),
+        ("#253746", "#EEF2F6"),
+        ("#253746", "#E6ECF2"),
+        ("#5A6B7C", "#FFFFFF"),
+        ("#5A6B7C", "#F4F6F9"),
+        ("#5A6B7C", "#EEF2F6"),
+        ("#5A6B7C", "#E6ECF2"),
+        ("#FFFFFF", "#2251FF"),
+        ("#2251FF", "#FFFFFF"),
+        ("#1F40E6", "#FFFFFF"),
+        ("#1F40E6", "#F4F6F9"),
+        ("#1939B7", "#FFFFFF"),
+        ("#1939B7", "#EBF0FF"),
+        ("#122B8C", "#DCE5FF"),
+        ("#047857", "#FFFFFF"),
+        ("#047857", "#ECFDF5"),
+        ("#92400E", "#FFFFFF"),
+        ("#92400E", "#F4F6F9"),
+        ("#92400E", "#FFF7ED"),
+        ("#B91C1C", "#FFFFFF"),
+        ("#B91C1C", "#F4F6F9"),
+        ("#B91C1C", "#FEF2F2"),
+        ("#9A3412", "#FFF7ED"),
+        ("#6D28D9", "#F5F3FF"),
+        ("#0369A1", "#FFFFFF"),
+        ("#0369A1", "#F4F6F9"),
+    ]
+    for fg, bg in wcag_pairs:
+        ratio = _wcag_contrast_ratio(fg, bg)
+        assert ratio >= 4.5, f"WCAG AA contrast failure for {fg} on {bg}: {ratio:.2f}:1"
+
+    # 5. Verify report_charts.js Dark PALETTE & THROUGHPUT_QPS_COLORS_DARK remain preserved alongside McKinsey Light definitions
+    assert (
+        'const PALETTE = ["#4c9aff", "#2ec27e", "#f5a623", "#a78bfa", "#ef5350", "#38bdf8", "#f472b6", "#14b8a6", "#94a3b8"];'
+        in charts_js
+    )
+    assert (
+        'const PALETTE_LINE_LIGHT = ["#0095D9", "#2251FF", "#16325C", "#111827", "#5E60CE", "#64748B", "#007A87", "#B45309"];'
+        in charts_js
+    )
+    assert (
+        'const PALETTE_AREA_LIGHT = ["#0095D9", "#2251FF", "#16325C", "#5E60CE", "#64748B", "#0284C7", "#007A87", "#111827", "#B45309"];'
+        in charts_js
+    )
+    assert "const PALETTE_LIGHT = PALETTE_AREA_LIGHT;" in charts_js
+    for thr_dark in (
+        'completed: "#d97706"',
+        'goodput: "#059669"',
+        'outputTps: "#7c3aed"',
+        'arrived: "#0284c7"',
+    ):
+        assert thr_dark in charts_js
+    for thr_light in (
+        'completed: "#0095D9"',
+        'goodput: "#2251FF"',
+        'outputTps: "#16325C"',
+        'arrived: "#111827"',
+    ):
+        assert thr_light in charts_js
+
+
+def test_v46_mckinsey_light_mode_chart_series_colors_and_live_toggle(sim_env: Path) -> None:
+    """Offline v50 report switches all charts to pure chromatic Light Mode on #theme-toggle and restores Dark Mode cleanly."""
+    from llm_d_lens.simulation.reporting import builder as report_builder
+
+    assets_dir = importlib.resources.files("llm_d_lens.simulation.reporting").joinpath("assets")
+    template_html = assets_dir.joinpath("report_template.html").read_text(encoding="utf-8")
+    charts_js_path = Path(str(assets_dir.joinpath("report_charts.js")))
+
+    assert report_builder.REPORT_TEMPLATE_VERSION_MARKER == "<!-- lens-report-v79 -->"
+    assert template_html.splitlines()[1].strip() == "<!-- lens-report-v79 -->"
+
+    # Programmatic WCAG 2.1 checks for Light Mode chart palette & label ink
+    for fg in ("#0369A1", "#2251FF", "#007A87", "#64748B", "#5E60CE", "#B45309", "#B91C1C"):
+        assert _wcag_contrast_ratio(fg, "#FFFFFF") >= 4.5, f"Expected >= 4.5:1 text contrast for {fg} on #FFFFFF"
+    for label_ink in ("#0369A1", "#5E60CE", "#007A87", "#2251FF", "#B45309", "#B91C1C"):
+        assert _wcag_contrast_ratio(label_ink, "#FFFFFF") >= 4.5
+        assert _wcag_contrast_ratio(label_ink, "#F4F6F9") >= 4.5
+    for non_text in ("#2251FF", "#0095D9", "#5E60CE", "#0284C7", "#64748B", "#007A87", "#B45309", "#B91C1C"):
+        assert _wcag_contrast_ratio(non_text, "#FFFFFF") >= 3.0, f"Non-text graphical contrast >= 3.0:1 for {non_text}"
+    for r, g, b in ((0, 149, 217), (59, 111, 216), (34, 81, 255), (25, 57, 183)):
+        stop_hex = f"#{r:02x}{g:02x}{b:02x}"
+        assert _wcag_contrast_ratio(stop_hex, "#FFFFFF") >= 3.0
+
+    task = _make_task(
+        "00000046",
+        backend_options={
+            "warmup_seconds": 5.0,
+            "ttft_slo": 0.05,
+            "e2e_slo": 2.0,
+            "concurrency": 16,
+            "collect_server_telemetry": True,
+        },
+    )
+    cs = {
+        "schema_version": 1,
+        "warmup_seconds": 5.0,
+        "duration_seconds": 20.0,
+        "bucket_seconds": 5.0,
+        "buckets": [
+            {
+                "mid_seconds": 2.5,
+                "arrived_rps": 12.0,
+                "throughput_rps": 10.0,
+                "goodput_rps": 9.0,
+                "output_tok_per_s": 360.0,
+                "in_flight_concurrency": 10.0,
+                "ttft": {"min": 8.0, "p50": 18.0, "mean": 20.0, "p90": 35.0, "p99": 55.0, "max": 70.0},
+                "tpot": {"min": 4.0, "p50": 10.0, "mean": 11.0, "p90": 16.0, "p99": 22.0, "max": 28.0},
+            },
+            {
+                "mid_seconds": 7.5,
+                "arrived_rps": 14.0,
+                "throughput_rps": 12.0,
+                "goodput_rps": 11.0,
+                "output_tok_per_s": 420.0,
+                "in_flight_concurrency": 14.0,
+                "ttft": {"min": 9.0, "p50": 19.0, "mean": 21.0, "p90": 36.0, "p99": 58.0, "max": 74.0},
+                "tpot": {"min": 4.5, "p50": 10.5, "mean": 11.5, "p90": 17.0, "p99": 23.0, "max": 29.0},
+            },
+        ],
+        "slot_lanes": {
+            "peak_slots": 2,
+            "total_requests": 3,
+            "session_count": 2,
+            "items": [
+                {"slot": 0, "start_s": 1.0, "end_s": 4.0, "tier": "cold", "cache_hit_pct": 5.0, "session_id": "s1"},
+                {"slot": 1, "start_s": 6.0, "end_s": 9.0, "tier": "partial", "cache_hit_pct": 40.0, "session_id": "s2"},
+                {"slot": 0, "start_s": 10.0, "end_s": 14.0, "tier": "warm", "cache_hit_pct": 90.0, "session_id": "s1"},
+            ],
+        },
+        "heatmap": {
+            "ttft": {
+                "points": [
+                    {"t": 2.0, "seq": 128, "ms": 20.0},
+                    {"t": 8.0, "seq": 512, "ms": 60.0},
+                ]
+            }
+        },
+        "workload": {
+            "windows": {
+                "profiling": {
+                    "summary": {
+                        "counts": {"total": 20, "completed": 20, "failed": 0},
+                        "isl": {"min": 64, "p50": 256, "mean": 260, "p90": 512, "p99": 600, "max": 640},
+                        "osl": {"min": 16, "p50": 64, "mean": 70, "p90": 128, "p99": 150, "max": 160},
+                        "osl_isl_ratio": {"p50": 0.25, "mean": 0.27, "p90": 0.5},
+                    },
+                    "isl_cdf": [
+                        {"percentile": 0, "value": 64},
+                        {"percentile": 50, "value": 256},
+                        {"percentile": 90, "value": 512},
+                        {"percentile": 100, "value": 640},
+                    ],
+                    "osl_cdf": [
+                        {"percentile": 0, "value": 16},
+                        {"percentile": 50, "value": 64},
+                        {"percentile": 90, "value": 128},
+                        {"percentile": 100, "value": 160},
+                    ],
+                }
+            }
+        },
+        "windows": {
+            "profiling": {
+                "total_requests": 80,
+                "successful_requests": 80,
+                "failed_requests": 0,
+                "good_requests": 78,
+                "error_rate_pct": 0.0,
+                "throughput_rps": 11.0,
+                "goodput_rps": 10.0,
+                "output_tok_per_s": 390.0,
+            },
+            "full": {
+                "total_requests": 80,
+                "successful_requests": 80,
+                "failed_requests": 0,
+                "good_requests": 78,
+                "error_rate_pct": 0.0,
+                "throughput_rps": 11.0,
+                "goodput_rps": 10.0,
+                "output_tok_per_s": 390.0,
+            },
+        },
+    }
+    st = {
+        "available": True,
+        "topology_mode": "aggregated",
+        "pods": ["vllm-pod-0"],
+        "hardware_profile": {
+            "id": "nvidia-h100",
+            "display_name": "NVIDIA H100",
+            "vendor": "nvidia",
+            "metric_group": "gpu",
+            "device_count": 8,
+        },
+        "summary": {
+            "kv_cache_usage_percent": {"mean": 62.5, "max": 92.0},
+            "running_requests": {"mean": 10.0, "max": 14.0},
+            "waiting_requests": {"mean": 2.0, "max": 5.0},
+        },
+        "series": [
+            {
+                "t": 2.5,
+                "running_requests": 10.0,
+                "waiting_requests": 1.0,
+                "kv_cache_usage_percent": 55.0,
+                "vllm_ttft_p50_ms": 18.0,
+                "vllm_ttft_p90_ms": 34.0,
+                "gpu_power_watts": 310.0,
+            },
+            {
+                "t": 7.5,
+                "running_requests": 14.0,
+                "waiting_requests": 4.0,
+                "kv_cache_usage_percent": 92.0,
+                "vllm_ttft_p50_ms": 22.0,
+                "vllm_ttft_p90_ms": 40.0,
+                "gpu_power_watts": 340.0,
+            },
+        ],
+        "system": {
+            "available": True,
+            "series": [
+                {
+                    "t": 2.5,
+                    "host_cpu_usage_percent": 45.0,
+                    "host_memory_used_bytes": 32 * (1024**3),
+                    "host_network_receive_bytes_per_second": 1024**2,
+                    "host_network_transmit_bytes_per_second": 512 * 1024,
+                    "host_power_watts": 420.0,
+                },
+                {
+                    "t": 7.5,
+                    "host_cpu_usage_percent": 65.0,
+                    "host_memory_used_bytes": 34 * (1024**3),
+                    "host_network_receive_bytes_per_second": 2 * (1024**2),
+                    "host_network_transmit_bytes_per_second": 1024**2,
+                    "host_power_watts": 460.0,
+                },
+            ],
+        },
+    }
+    forensics = {
+        "schema_version": 1,
+        "telemetry_scope": "server_and_client",
+        "verdict": {"severity": "warning", "code": "KV_PRESSURE", "label": "KV Pressure"},
+        "timeline_buckets": [
+            {
+                "bucket_index": 0,
+                "start_seconds": 0.0,
+                "end_seconds": 5.0,
+                "roles": {
+                    "worker": {
+                        "status": "queueing",
+                        "running": 10,
+                        "waiting": 2,
+                        "kv_cache_pct": 55.0,
+                        "preemptions": 0,
+                        "failed_requests": 0,
+                    }
+                },
+            },
+            {
+                "bucket_index": 1,
+                "start_seconds": 5.0,
+                "end_seconds": 10.0,
+                "roles": {
+                    "worker": {
+                        "status": "kv_pressure",
+                        "running": 14,
+                        "waiting": 4,
+                        "kv_cache_pct": 92.0,
+                        "preemptions": 1,
+                        "failed_requests": 0,
+                    }
+                },
+            },
+            {
+                "bucket_index": 2,
+                "start_seconds": 10.0,
+                "end_seconds": 15.0,
+                "roles": {
+                    "worker": {
+                        "status": "evicting",
+                        "running": 12,
+                        "waiting": 3,
+                        "kv_cache_pct": 95.0,
+                        "preemptions": 2,
+                        "failed_requests": 1,
+                    }
+                },
+            },
+        ],
+    }
+
+    html_out = render_html_report(task, client_series=cs, server_telemetry=st, forensics=forensics)
+    assert "<!-- lens-report-v79 -->" in html_out
+    emb_payload = _extract_embedded_report_json(html_out)
+
+    node_bin = shutil.which("node")
+    assert node_bin is not None, "Node.js is required to validate report_charts.js"
+
+    vm_harness = """
+const fs = require("fs");
+const vm = require("vm");
+const assert = require("assert");
+const chartsSrc = fs.readFileSync(process.argv[1], "utf8");
+const payload = JSON.parse(fs.readFileSync(0, "utf8"));
+
+function makeNode(tag) {
+  const node = {
+    tagName: tag.toUpperCase(),
+    children: [],
+    attributes: {},
+    listeners: {},
+    style: {},
+    textContent: "",
+    className: "",
+    parentNode: null,
+    setAttribute(k, v) {
+      this.attributes[k] = String(v);
+      if (k === "class") this.className = String(v);
+    },
+    getAttribute(k) {
+      if (k === "class" && this.className) return String(this.className);
+      return Object.prototype.hasOwnProperty.call(this.attributes, k) ? this.attributes[k] : null;
+    },
+    removeAttribute(k) { delete this.attributes[k]; },
+    appendChild(child) {
+      if (child != null) {
+        if (typeof child === "string") {
+          const t = makeNode("#text");
+          t.textContent = child;
+          t.parentNode = this;
+          this.children.push(t);
+        } else {
+          child.parentNode = this;
+          this.children.push(child);
+        }
+      }
+      return child;
+    },
+    append(...items) { for (const i of items) if (i != null) this.appendChild(i); },
+    replaceChildren(...items) { this.children = []; this.append(...items); },
+    addEventListener(evt, fn) { (this.listeners[evt] = this.listeners[evt] || []).push(fn); },
+    dispatchEvent(evt, evtObj) {
+      const payloadEvt = Object.assign({ target: this, stopPropagation() {}, preventDefault() {} }, evtObj || {});
+      for (const fn of this.listeners[evt] || []) fn(payloadEvt);
+    },
+    closest() { return null; },
+    querySelectorAll() { return []; },
+    querySelector() { return null; },
+    scrollIntoView() {},
+    getBoundingClientRect() { return { left: 0, top: 0, width: 640, height: 220, right: 640, bottom: 220 }; },
+  };
+  node.classList = {
+    add(c) { const s = new Set((node.className || "").split(/\\s+/).filter(Boolean)); s.add(c); node.className = [...s].join(" "); },
+    remove(...cs) { const rm = new Set(cs); node.className = (node.className || "").split(/\\s+/).filter((c) => c && !rm.has(c)).join(" "); },
+    toggle(c, force) {
+      const s = new Set((node.className || "").split(/\\s+/).filter(Boolean));
+      const has = s.has(c);
+      const on = force === undefined ? !has : Boolean(force);
+      if (on) s.add(c); else s.delete(c);
+      node.className = [...s].join(" ");
+      return on;
+    },
+    contains(c) { return (node.className || "").split(/\\s+/).includes(c); },
+  };
+  return node;
+}
+function findAll(root, pred, out = []) {
+  if (!root || typeof root !== "object") return out;
+  if (pred(root)) out.push(root);
+  for (const ch of root.children || []) findAll(ch, pred, out);
+  return out;
+}
+function hasClass(node, cls) {
+  const cn = node.className || node.getAttribute("class") || "";
+  return cn.split(/\\s+/).includes(cls);
+}
+function domTextContent(node) {
+  if (!node || typeof node !== "object") return "";
+  if (node.tagName === "#TEXT") return String(node.textContent || "");
+  if (node.children && node.children.length > 0) return node.children.map(domTextContent).join("");
+  return String(node.textContent || "");
+}
+
+(async () => {
+  const tooltipNode = makeNode("div");
+  const reportRoot = makeNode("main");
+  const themeToggleBtn = makeNode("button");
+  themeToggleBtn.textContent = "Light Mode";
+  const dataScript = makeNode("script");
+  dataScript.textContent = JSON.stringify(payload);
+  const ids = {
+    "chart-tooltip": tooltipNode,
+    "report-root": reportRoot,
+    "report-title": makeNode("span"),
+    "report-meta": makeNode("div"),
+    "status-badges": makeNode("span"),
+    "lens-report-data": dataScript,
+    "sidebar-toggle": makeNode("button"),
+    "sidebar": makeNode("aside"),
+    "theme-toggle": themeToggleBtn,
+    "print-btn": makeNode("button"),
+    "window-toggle": makeNode("div"),
+    "nav-list": makeNode("nav"),
+  };
+  const doc = {
+    documentElement: makeNode("html"),
+    body: makeNode("body"),
+    createElement: (t) => makeNode(t),
+    createElementNS: (_ns, t) => makeNode(t),
+    createTextNode: (t) => { const n = makeNode("#text"); n.textContent = String(t); return n; },
+    getElementById: (id) => ids[id] || makeNode("div"),
+    querySelectorAll: () => [],
+  };
+  doc.documentElement.setAttribute("data-theme", "dark");
+  const ctx = {
+    document: doc,
+    window: { devicePixelRatio: 1, innerWidth: 1280, innerHeight: 800, scrollY: 0, addEventListener() {}, print() {} },
+    getComputedStyle: () => ({
+      getPropertyValue: (name) => {
+        const isLight = doc.documentElement.getAttribute("data-theme") === "light";
+        if (name === "--bg-card") return isLight ? "#FFFFFF" : "#171f2c";
+        if (name === "--border") return isLight ? "#D5DCE6" : "#273244";
+        if (name === "--text-muted") return isLight ? "#5A6B7C" : "#93a4bd";
+        if (name === "--text") return isLight ? "#051C2C" : "#e6edf6";
+        return "";
+      },
+    }),
+    navigator: {},
+    TextDecoder, Uint8Array,
+    atob: (s) => Buffer.from(s, "base64").toString("binary"),
+    URL, Blob, Response,
+    DecompressionStream: globalThis.DecompressionStream,
+    ResizeObserver: undefined,
+    requestAnimationFrame: (fn) => fn(),
+    setTimeout, clearTimeout, console,
+    Math, Number, String, Array, Object, JSON, Set, Map, RegExp, Date, Error, Promise,
+    isFinite, parseFloat, parseInt,
+  };
+  ctx.window.document = doc;
+  vm.runInNewContext(chartsSrc, ctx);
+  await new Promise((r) => setTimeout(r, 20));
+
+  function checkState(mode) {
+    const isLight = mode === "light";
+    // 1. Overview #o-thr: preserve Completed area -> Goodput area -> Output Throughput -> Arrived line LAST on top
+    const thrSec = findAll(reportRoot, (n) => n.getAttribute("id") === "o-thr")[0];
+    assert(thrSec, `Missing #o-thr in ${mode}`);
+    const thrSvg = findAll(thrSec, (n) => n.tagName === "SVG")[0];
+    const thrPaths = thrSvg.children.filter((n) => n.tagName === "PATH");
+    const thrAreas = thrPaths.filter((p) => p.getAttribute("stroke") === "none" && p.getAttribute("fill") !== "none");
+    const thrLines = thrPaths.filter((p) => p.getAttribute("fill") === "none" && p.getAttribute("stroke") !== "none");
+    assert.strictEqual(thrAreas.length, 2, `Expected 2 #o-thr area paths in ${mode}`);
+    assert.deepStrictEqual(
+      thrAreas.map((p) => p.getAttribute("fill")),
+      isLight ? ["#0095D9", "#2251FF"] : ["#d97706", "#059669"],
+      `#o-thr area fills mismatch in ${mode}`
+    );
+    assert.deepStrictEqual(
+      thrLines.map((p) => p.getAttribute("stroke")),
+      isLight ? ["#0095D9", "#2251FF", "#16325C", "#111827"] : ["#d97706", "#059669", "#7c3aed", "#0284c7"],
+      `#o-thr line strokes/order mismatch in ${mode}`
+    );
+    assert(thrSvg.children.indexOf(thrAreas[1]) < thrSvg.children.indexOf(thrLines[3]), `Arrived line must be on top in ${mode}`);
+
+    // 2. Overview #o-perf: SLO line + 6 .stat-dot colors
+    const perfSec = findAll(reportRoot, (n) => n.getAttribute("id") === "o-perf")[0];
+    const sloLine = findAll(perfSec, (n) => n.tagName === "LINE" && n.getAttribute("data-slo-line") === "true")[0];
+    assert(sloLine, `Missing SLO line in #o-perf in ${mode}`);
+    assert.strictEqual(sloLine.getAttribute("stroke"), isLight ? "#475569" : "#94a3b8", `SLO stroke mismatch in ${mode}`);
+
+    const dotExpected = isLight
+      ? { min: "#64748B", p50: "#0095D9", mean: "#2251FF", p90: "#16325C", p99: "#111827", max: "#5E60CE" }
+      : { min: "#38bdf8", p50: "#4c9aff", mean: "#2ec27e", p90: "#a78bfa", p99: "#f472b6", max: "#ef5350" };
+    const statBtns = findAll(perfSec, (n) => n.tagName === "BUTTON" && n.getAttribute("data-stat") !== null);
+    assert.strictEqual(statBtns.length, 6);
+    for (const btn of statBtns) {
+      const k = btn.getAttribute("data-stat");
+      const dotStyle = btn.children[0].getAttribute("style") || "";
+      assert(dotStyle.includes(`background-color:${dotExpected[k]}`), `Dot ${k} mismatch in ${mode}: ${dotStyle}`);
+    }
+
+    // 3. Overview #o-conc: Configured Concurrency refLine stroke & label ink (dark gray)
+    const concSec = findAll(reportRoot, (n) => n.getAttribute("id") === "o-conc")[0];
+    const refLine = findAll(concSec, (n) => n.tagName === "LINE" && n.getAttribute("data-ref-line") === "configured-concurrency")[0];
+    assert(refLine, `Missing configured concurrency refLine in ${mode}`);
+    assert.strictEqual(refLine.getAttribute("stroke"), isLight ? "#475569" : "#94a3b8", `RefLine stroke mismatch in ${mode}`);
+    const refText = findAll(concSec, (n) => n.tagName === "TEXT" && domTextContent(n).startsWith("Configured:"))[0];
+    assert(refText, `Missing configured concurrency label in ${mode}`);
+    assert.strictEqual(refText.getAttribute("fill"), isLight ? "#475569" : "#94a3b8", `RefLine label fill mismatch in ${mode}`);
+
+    // 4. Workload single CDF P50/P90 refLine strokes & label ink (sequential [1], [2] after curve [0])
+    const islSec = findAll(reportRoot, (n) => n.getAttribute("id") === "w-isl")[0];
+    const p50Label = findAll(islSec, (n) => n.tagName === "TEXT" && domTextContent(n) === "P50")[0];
+    assert(p50Label, `Missing P50 ref label in #w-isl in ${mode}`);
+    assert.strictEqual(p50Label.getAttribute("fill"), isLight ? "#2251FF" : "#2ec27e", `CDF P50 label fill mismatch in ${mode}`);
+    const p90Label = findAll(islSec, (n) => n.tagName === "TEXT" && domTextContent(n) === "P90")[0];
+    assert(p90Label, `Missing P90 ref label in #w-isl in ${mode}`);
+    assert.strictEqual(p90Label.getAttribute("fill"), isLight ? "#16325C" : "#f5a623", `CDF P90 label fill mismatch in ${mode}`);
+
+    // 5. Serving (#s-saturation) saturation zones, chips, and KV 90% threshold
+    const btlPage = findAll(reportRoot, (n) => n.getAttribute("id") === "s-saturation")[0];
+    const queueZone = findAll(btlPage, (n) => n.getAttribute("data-saturation-zone") === "queueing")[0];
+    const evictZone = findAll(btlPage, (n) => n.getAttribute("data-saturation-zone") === "evicting")[0];
+    assert(queueZone && evictZone, `Missing saturation zones in ${mode}`);
+    assert.strictEqual(queueZone.getAttribute("fill"), isLight ? "#2251FF" : "#f5a623");
+    assert.strictEqual(evictZone.getAttribute("fill"), isLight ? "#B91C1C" : "#ef5350");
+    const kv90Line = findAll(btlPage, (n) => n.getAttribute("data-ref-line") === "kv-90-threshold")[0];
+    assert(kv90Line, `Missing KV 90% threshold line in ${mode}`);
+    assert.strictEqual(kv90Line.getAttribute("stroke"), isLight ? "#475569" : "#94a3b8");
+    const warmupLine = findAll(btlPage, (n) => n.tagName === "LINE" && n.getAttribute("stroke-dasharray") === "4 3")[0];
+    assert(warmupLine, `Missing warmup phase boundary line in ${mode}`);
+    assert.strictEqual(warmupLine.getAttribute("stroke"), isLight ? "#B45309" : "#f5a623", `Warmup stroke mismatch in ${mode}`);
+
+    // 6. Requests swimlane tier fills, legend swatches, warmup stroke, and heatmap legend gradient
+    const lanesSec = findAll(reportRoot, (n) => n.getAttribute("id") === "r-lanes")[0];
+    const laneRects = findAll(lanesSec, (n) => n.tagName === "RECT" && n.getAttribute("data-session-id") !== null);
+    const laneFills = new Set(laneRects.map((r) => r.getAttribute("fill")));
+    const expectedTierColors = isLight ? ["#16325C", "#2251FF", "#0095D9"] : ["#f85149", "#f59e0b", "#10b981"];
+    for (const expFill of expectedTierColors) {
+      assert(laneFills.has(expFill), `Missing swimlane tier fill ${expFill} in ${mode}: ${[...laneFills]}`);
+    }
+    const laneSwatches = findAll(lanesSec, (n) => hasClass(n, "legend-swatch"));
+    for (const expFill of expectedTierColors) {
+      assert(
+        laneSwatches.some((sw) => String(sw.getAttribute("style") || "").includes(`background:${expFill}`)),
+        `Missing swimlane legend swatch ${expFill} in ${mode}`
+      );
+    }
+    const swimWarmLine = findAll(lanesSec, (n) => n.tagName === "LINE" && n.getAttribute("stroke-dasharray") === "4 3")[0];
+    assert(swimWarmLine, `Missing swimlane warmup line in ${mode}`);
+    assert.strictEqual(swimWarmLine.getAttribute("stroke"), isLight ? "#B45309" : "#f59e0b");
+
+    const bucketsSec = findAll(reportRoot, (n) => n.getAttribute("id") === "r-buckets")[0];
+    const gradNodes = findAll(bucketsSec, (n) => String(n.getAttribute("style") || "").includes("linear-gradient(90deg,"));
+    assert(gradNodes.length >= 1, `Missing heatmap gradient bar in ${mode}`);
+    const expectedGradPrefix = isLight
+      ? "linear-gradient(90deg, rgb(0, 149, 217), rgb(34, 81, 255), rgb(25, 57, 183), rgb(22, 50, 92))"
+      : "linear-gradient(90deg, rgb(14, 165, 233), rgb(16, 185, 129), rgb(245, 158, 11), rgb(244, 63, 94))";
+    assert(gradNodes[0].getAttribute("style").includes(expectedGradPrefix), `Heatmap gradient mismatch in ${mode}: ${gradNodes[0].getAttribute("style")}`);
+
+    // 7. Serving & System primary series strokes
+    const srvPage = findAll(reportRoot, (n) => n.getAttribute("data-page") === "serving")[0];
+    const srvLatPath = findAll(srvPage, (n) => n.tagName === "PATH" && n.getAttribute("fill") === "none" && n.getAttribute("stroke") !== "none")[0];
+    assert(srvLatPath, `Missing serving latency path in ${mode}`);
+    assert.strictEqual(srvLatPath.getAttribute("stroke"), isLight ? "#0095D9" : "#4c9aff");
+
+    const sysPage = findAll(reportRoot, (n) => n.getAttribute("data-page") === "system")[0];
+    const sysCpuPath = findAll(sysPage, (n) => n.tagName === "PATH" && n.getAttribute("fill") === "none" && n.getAttribute("stroke") !== "none")[0];
+    assert(sysCpuPath, `Missing system CPU path in ${mode}`);
+    assert.strictEqual(sysCpuPath.getAttribute("stroke"), isLight ? "#0095D9" : "#4c9aff");
+  }
+
+  // Initial Dark Mode
+  checkState("dark");
+
+  // Toggle -> Light Mode
+  themeToggleBtn.dispatchEvent("click", {});
+  assert.strictEqual(doc.documentElement.getAttribute("data-theme"), "light");
+  checkState("light");
+
+  // Toggle back -> Dark Mode
+  themeToggleBtn.dispatchEvent("click", {});
+  assert.strictEqual(doc.documentElement.getAttribute("data-theme"), "dark");
+  checkState("dark");
+})().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});
+"""
+    proc = subprocess.run(
+        [node_bin, "-e", vm_harness, str(charts_js_path)],
+        input=json.dumps(emb_payload),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, (
+        f"Node v46 Light Mode chart series & live toggle check failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+    )
+
+
+def test_v47_mckinsey_pure_chromatic_light_mode_regression() -> None:
+    """Offline v53 palette constants enforce Light Mode line vs area/bar scales while preserving Dark Mode."""
+    from llm_d_lens.simulation.reporting import builder as report_builder
+
+    assets_dir = importlib.resources.files("llm_d_lens.simulation.reporting").joinpath("assets")
+    template_html = assets_dir.joinpath("report_template.html").read_text(encoding="utf-8")
+    charts_js = assets_dir.joinpath("report_charts.js").read_text(encoding="utf-8")
+
+    assert report_builder.REPORT_TEMPLATE_VERSION_MARKER == "<!-- lens-report-v79 -->"
+    assert template_html.splitlines()[1].strip() == "<!-- lens-report-v79 -->"
+    assert "--text: #051C2C;" in template_html
+
+    light_const_patterns = {
+        "PALETTE_LINE_LIGHT": r"const\s+PALETTE_LINE_LIGHT\s*=\s*\[[^\]]*\];",
+        "PALETTE_AREA_LIGHT": r"const\s+PALETTE_AREA_LIGHT\s*=\s*\[[^\]]*\];",
+        "PALETTE_LIGHT": r"const\s+PALETTE_LIGHT\s*=\s*[^;]+;",
+        "STATUS_COLORS_LIGHT": r"const\s+STATUS_COLORS_LIGHT\s*=\s*\{[^}]*\};",
+        "THROUGHPUT_QPS_COLORS_LIGHT": r"const\s+THROUGHPUT_QPS_COLORS_LIGHT\s*=\s*\{[^}]*\};",
+        "LATENCY_STAT_COLORS_LIGHT": r"const\s+LATENCY_STAT_COLORS_LIGHT\s*=\s*\{[^}]*\};",
+        "SLOT_TIER_COLORS_LIGHT": r"const\s+SLOT_TIER_COLORS_LIGHT\s*=\s*\{[^}]*\};",
+        "HEATMAP_STOPS_LIGHT": r"const\s+HEATMAP_STOPS_LIGHT\s*=\s*\[.*?\];",
+    }
+    for name in (
+        "PALETTE_LINE_LIGHT",
+        "PALETTE_AREA_LIGHT",
+        "PALETTE_LIGHT",
+        "STATUS_COLORS_LIGHT",
+        "THROUGHPUT_QPS_COLORS_LIGHT",
+        "LATENCY_STAT_COLORS_LIGHT",
+        "SLOT_TIER_COLORS_LIGHT",
+        "HEATMAP_STOPS_LIGHT",
+    ):
+        match = re.search(light_const_patterns[name], charts_js, re.DOTALL)
+        assert match is not None, f"Missing {name} in report_charts.js"
+        block = match.group(0)
+        assert not re.search(r"#051c2c|#06263d", block, re.IGNORECASE), (
+            f"Near-black #051C2C/#06263D leaked into {name}: {block}"
+        )
+        assert not re.search(r"\[\s*5\s*,\s*28\s*,\s*44\s*\]|\[\s*6\s*,\s*38\s*,\s*61\s*\]", block), (
+            f"Near-black RGB leaked into {name}: {block}"
+        )
+
+    for excluded_black_name in ("STATUS_COLORS_LIGHT", "SLOT_TIER_COLORS_LIGHT", "HEATMAP_STOPS_LIGHT"):
+        block = re.search(light_const_patterns[excluded_black_name], charts_js, re.DOTALL).group(0)
+        assert not re.search(r"#111827", block, re.IGNORECASE), (
+            f"#111827 must not appear in {excluded_black_name}: {block}"
+        )
+
+    thr_light_block = re.search(light_const_patterns["THROUGHPUT_QPS_COLORS_LIGHT"], charts_js, re.DOTALL).group(0)
+    for thr_key, expected_hex in (
+        ("completed", "#0095D9"),
+        ("goodput", "#2251FF"),
+        ("outputTps", "#16325C"),
+        ("arrived", "#111827"),
+    ):
+        thr_m = re.search(rf'{thr_key}:\s*"(#[0-9A-Fa-f]{{6}})"', thr_light_block)
+        assert thr_m is not None, f"Missing {thr_key} in THROUGHPUT_QPS_COLORS_LIGHT: {thr_light_block}"
+        assert thr_m.group(1).upper() == expected_hex, (
+            f"THROUGHPUT_QPS_COLORS_LIGHT.{thr_key} mismatch: {thr_m.group(1)} != {expected_hex}"
+        )
+
+    for expected_snippet in (
+        'const PALETTE_LINE_LIGHT = ["#0095D9", "#2251FF", "#16325C", "#111827", "#5E60CE", "#64748B", "#007A87", "#B45309"];',
+        'const PALETTE_AREA_LIGHT = ["#0095D9", "#2251FF", "#16325C", "#5E60CE", "#64748B", "#0284C7", "#007A87", "#111827", "#B45309"];',
+        "const PALETTE_LIGHT = PALETTE_AREA_LIGHT;",
+        "function activePalette() { return isLightTheme() ? PALETTE_LIGHT : PALETTE; }",
+        "function activeLinePalette() { return isLightTheme() ? PALETTE_LINE_LIGHT : PALETTE; }",
+        'const SLOT_TIER_COLORS_LIGHT = { cold: "#16325C", partial: "#2251FF", warm: "#0095D9" };',
+        'healthy: "#0095D9"',
+        'queueing: "#2251FF"',
+        'kv_pressure: "#16325C"',
+        'evicting: "#B91C1C"',
+        'error: "#B91C1C"',
+        'unknown: "#64748B"',
+        'slo: "#475569"',
+        'const THRESHOLD_COLOR_LIGHT = "#475569";',
+        'const THRESHOLD_COLOR_DARK = "#94a3b8";',
+        "function activeThresholdColor() { return isLightTheme() ? THRESHOLD_COLOR_LIGHT : THRESHOLD_COLOR_DARK; }",
+        'min: "#64748B"',
+        'p50: "#0095D9"',
+        'mean: "#2251FF"',
+        'p90: "#16325C"',
+        'p99: "#111827"',
+        'max: "#5E60CE"',
+        'function svgLabelInk(color) { return isLightTheme() && (color === "#0095D9" || color === "#0284C7") ? "#0369A1" : color; }',
+        "[0, 149, 217]",
+        "[34, 81, 255]",
+        "[25, 57, 183]",
+        "[22, 50, 92]",
+    ):
+        assert expected_snippet in charts_js, f"Missing expected v53 Light Mode palette snippet: {expected_snippet}"
+
+    # Line scale places #111827 at index 3 (after sky blue, blue-purple, blue-black)
+    line_match = re.search(light_const_patterns["PALETTE_LINE_LIGHT"], charts_js, re.DOTALL)
+    line_hexes = [h.upper() for h in re.findall(r"#[0-9A-Fa-f]{6}", line_match.group(0))]
+    assert line_hexes == ["#0095D9", "#2251FF", "#16325C", "#111827", "#5E60CE", "#64748B", "#007A87", "#B45309"]
+    assert line_hexes[3] == "#111827"
+
+    # Area/Bar scale pushes #111827 to index 7, keeping slots 0..6 purely chromatic/slate
+    area_match = re.search(light_const_patterns["PALETTE_AREA_LIGHT"], charts_js, re.DOTALL)
+    area_hexes = [h.upper() for h in re.findall(r"#[0-9A-Fa-f]{6}", area_match.group(0))]
+    assert area_hexes == [
+        "#0095D9",
+        "#2251FF",
+        "#16325C",
+        "#5E60CE",
+        "#64748B",
+        "#0284C7",
+        "#007A87",
+        "#111827",
+        "#B45309",
+    ]
+    assert "#111827" not in area_hexes[:7]
+    assert area_hexes[7] == "#111827"
+
+    # #007A87 appears only at PALETTE_LINE_LIGHT[6] and PALETTE_AREA_LIGHT[6], never in semantic Light Mode maps
+    for excluded_name in (
+        "STATUS_COLORS_LIGHT",
+        "THROUGHPUT_QPS_COLORS_LIGHT",
+        "SLOT_TIER_COLORS_LIGHT",
+        "LATENCY_STAT_COLORS_LIGHT",
+    ):
+        block = re.search(light_const_patterns[excluded_name], charts_js, re.DOTALL).group(0)
+        assert not re.search(r"#007a87", block, re.IGNORECASE), f"#007A87 must not appear in {excluded_name}: {block}"
+        assert not re.search(r"#0088cc|#4a78b5", block, re.IGNORECASE), (
+            f"Legacy #0088CC/#4A78B5 leaked into {excluded_name}: {block}"
+        )
+
+    # WCAG 1.4.11 >= 3.0:1 non-text contrast on #FFFFFF for every color in both Light Mode scales & semantic maps
+    all_light_colors = set(line_hexes) | set(area_hexes) | {"#B91C1C", "#475569"}
+    for color_hex in sorted(all_light_colors):
+        assert _wcag_contrast_ratio(color_hex, "#FFFFFF") >= 3.0, f"Contrast < 3.0 for {color_hex}"
+    for label_ink in ("#0369A1", "#16325C", "#5E60CE"):
+        assert _wcag_contrast_ratio(label_ink, "#FFFFFF") >= 4.5
+        assert _wcag_contrast_ratio(label_ink, "#F4F6F9") >= 4.5
+
+    # Dark Mode 100% invariance
+    for dark_snippet in (
+        'const PALETTE = ["#4c9aff", "#2ec27e", "#f5a623", "#a78bfa", "#ef5350", "#38bdf8", "#f472b6", "#14b8a6", "#94a3b8"];',
+        'const SLOT_TIER_COLORS_DARK = { cold: "#f85149", partial: "#f59e0b", warm: "#10b981" };',
+        'completed: "#d97706"',
+        'goodput: "#059669"',
+        'outputTps: "#7c3aed"',
+        'arrived: "#0284c7"',
+        "[14, 165, 233]",
+        "[16, 185, 129]",
+        "[245, 158, 11]",
+        "[244, 63, 94]",
+        'warmupStroke: "#f5a623"',
+        'swimlaneWarmupStroke: "#f59e0b"',
+    ):
+        assert dark_snippet in charts_js, f"Dark Mode invariant snippet altered: {dark_snippet}"
+
+
+def test_html_report_v48_ttft_full_stage_reconciliation_and_decode_label() -> None:
+    """Offline v62 report enforces v2 non-overlapping TTFT decomposition, α offload weighting, skew protection, and legacy residual."""
+    from llm_d_lens.simulation.reporting import builder as report_builder
+    from llm_d_lens.simulation.reporting.builder import render_html_report
+
+    assert report_builder.REPORT_TEMPLATE_VERSION_MARKER == "<!-- lens-report-v79 -->"
+
+    node_bin = shutil.which("node")
+    if not node_bin:
+        pytest.skip("node binary not available")
+
+    assets_dir = importlib.resources.files("llm_d_lens.simulation.reporting").joinpath("assets")
+    template_html = assets_dir.joinpath("report_template.html").read_text(encoding="utf-8")
+    charts_js = assets_dir.joinpath("report_charts.js").read_text(encoding="utf-8")
+    charts_js_path = Path(str(assets_dir.joinpath("report_charts.js")))
+
+    assert template_html.splitlines()[1].strip() == "<!-- lens-report-v79 -->"
+    for obsolete_sym in (
+        "Decode First-Step Compute",
+        "Decode_First_Step",
+        "decode first-step compute",
+        "Decode-Side First-Token Step",
+        "Decode_First_Token_Step",
+        "Prefill Engine / API Overhead",
+        "Decode Handoff / SSE Overhead",
+        "reconcileOffline",
+        "Server TTFT Residual",
+    ):
+        assert obsolete_sym not in charts_js
+    assert (
+        '"Decode First-Token": "Decode_First_Token = max(0, D_TTFT(vllm:time_to_first_token_seconds{role=\\"decode\\"} * 1000) − KV_Transfer)"'
+        in charts_js
+    )
+    assert (
+        '"Prefill Queue": "Prefill_Queue = min(α · (vllm:request_queue_time_seconds_sum / vllm:request_queue_time_seconds_count), α · (vllm:time_to_first_token_seconds_sum / vllm:time_to_first_token_seconds_count)) * 1000"'
+        in charts_js
+    )
+    assert (
+        '"Gateway & Routing Overhead": "Gateway_Routing_Overhead = max(0, Client_TTFT − Measured_Engine_TTFT_Sum)"'
+        in charts_js
+    )
+
+    cs = {
+        "schema_version": 1,
+        "warmup_seconds": 5.0,
+        "origin_epoch": 1795700000.0,
+        "windows": {
+            "profiling": {
+                "ttft_ms": {"min": 110.0, "p50": 480.25, "avg": 720.0, "p90": 1100.0, "p99": 1200.0, "max": 2500.0},
+                "e2e_ms": {"min": 400.0, "p50": 1200.0, "avg": 1800.0, "p90": 1500.0, "p99": 2500.0, "max": 4500.0},
+            },
+        },
+    }
+    st_pd = {
+        "available": True,
+        "status": "available",
+        "topology_mode": "disaggregated",
+        "metric_sources": {"vllm_stage_latencies": "role_separated"},
+        "step_seconds": 5,
+        "pods": ["prefill-0", "decode-0"],
+        "per_pod": [
+            {"pod": "prefill-0", "role": "prefill", "request_rate_rps": {"mean": 2.0}},
+            {"pod": "decode-0", "role": "decode", "request_rate_rps": {"mean": 4.0}},
+        ],
+        "summary": {
+            "kv_cache_usage_percent": {"mean": 40.0, "max": 55.0},
+            "pd_offload_ratio": 0.5,
+        },
+        "series": [],
+    }
+    f_pd_v2 = {
+        "schema_version": 9,
+        "verdict": {"code": "healthy", "label": "Healthy"},
+        "stage_latency_breakdown": {
+            "available": True,
+            "decomposition_version": 2,
+            "is_role_separated_pd": True,
+            "source": "server_telemetry",
+            "has_kv_transfer_series": True,
+            "pd_offload_ratio": 0.5,
+            "mean": {
+                "available": True,
+                "decomposition_version": 2,
+                "additive": True,
+                "source": "server_telemetry",
+                "epp_scheduling_ms": 4.0,
+                "queue_time_ms": 20.0,
+                "prefill_time_ms": 180.0,
+                "kv_transfer_ms": 60.0,
+                "decode_ttft_step_ms": 50.0,
+                "gateway_overhead_ms": 406.0,
+                "decode_time_ms": 1080.0,
+                "client_ttft_ms": 720.0,
+                "pd_offload_ratio": 0.5,
+            },
+            "p50": {
+                "available": True,
+                "decomposition_version": 2,
+                "source": "server_telemetry",
+                "epp_scheduling_ms": 3.0,
+                "queue_time_ms": 12.0,
+                "prefill_time_ms": 150.0,
+                "kv_transfer_ms": 45.0,
+                "decode_ttft_step_ms": 40.0,
+                "gateway_overhead_ms": 230.25,
+                "decode_time_ms": 720.0,
+                "client_ttft_ms": 480.25,
+                "pd_offload_ratio": 0.5,
+            },
+            "p90": {
+                "available": True,
+                "decomposition_version": 2,
+                "source": "server_telemetry",
+                "epp_scheduling_ms": 6.0,
+                "queue_time_ms": 35.0,
+                "prefill_time_ms": 300.0,
+                "kv_transfer_ms": 100.0,
+                "decode_ttft_step_ms": 80.0,
+                "gateway_overhead_ms": 579.0,
+                "decode_time_ms": 1400.0,
+                "client_ttft_ms": 1100.0,
+                "pd_offload_ratio": 0.5,
+            },
+        },
+        "ttft_decomposition": {
+            "available": True,
+            "decomposition_version": 2,
+            "is_role_separated_pd": True,
+            "source": "server_telemetry",
+            "pd_offload_ratio": 0.5,
+            "mean": {
+                "available": True,
+                "decomposition_version": 2,
+                "additive": True,
+                "epp_ms": 4.0,
+                "queue_ms": 20.0,
+                "prefill_ms": 180.0,
+                "kv_transfer_ms": 60.0,
+                "decode_ttft_step_ms": 50.0,
+                "gateway_overhead_ms": 406.0,
+                "client_ttft_ms": 720.0,
+                "pd_offload_ratio": 0.5,
+            },
+            "marginal_quantiles": [
+                {
+                    "id": "client_ttft",
+                    "label": "Client TTFT",
+                    "conditional_offload": False,
+                    "min_ms": 110.0,
+                    "p50_ms": 480.25,
+                    "mean_ms": 720.0,
+                    "p90_ms": 1100.0,
+                    "p99_ms": 1200.0,
+                    "max_ms": 2500.0,
+                },
+                {
+                    "id": "epp_scheduling",
+                    "label": "EPP Scheduling",
+                    "conditional_offload": False,
+                    "min_ms": 1.0,
+                    "p50_ms": 3.0,
+                    "mean_ms": 4.0,
+                    "p90_ms": 6.0,
+                    "p99_ms": 8.0,
+                    "max_ms": 12.0,
+                },
+                {
+                    "id": "kv_transfer",
+                    "label": "KV Transfer (NIXL)",
+                    "conditional_offload": True,
+                    "min_ms": 15.0,
+                    "p50_ms": 90.0,
+                    "mean_ms": 120.0,
+                    "p90_ms": 200.0,
+                    "p99_ms": 250.0,
+                    "max_ms": 400.0,
+                },
+                {
+                    "id": "prefill_pod_ttft",
+                    "label": "Prefill Pod TTFT",
+                    "conditional_offload": True,
+                    "min_ms": 50.0,
+                    "p50_ms": 324.0,
+                    "mean_ms": 400.0,
+                    "p90_ms": 670.0,
+                    "p99_ms": 740.0,
+                    "max_ms": 950.0,
+                },
+                {
+                    "id": "decode_pod_ttft",
+                    "label": "Decode Pod TTFT",
+                    "conditional_offload": False,
+                    "min_ms": 35.0,
+                    "p50_ms": 170.0,
+                    "mean_ms": 220.0,
+                    "p90_ms": 360.0,
+                    "p99_ms": 420.0,
+                    "max_ms": 620.0,
+                },
+            ],
+        },
+    }
+    html_pd = render_html_report(
+        _make_task("00000048", name="v62 PD v2 Decomposition"),
+        client_series=cs,
+        server_telemetry=st_pd,
+        forensics=f_pd_v2,
+    )
+    assert "<!-- lens-report-v79 -->" in html_pd
+    emb_pd = _extract_embedded_report_json(html_pd)
+
+    # Case 2: Aggregated Single-Pool v2 with negative ttft_skew_ms (engine sum > Client TTFT)
+    f_agg_v2_skew = {
+        "schema_version": 9,
+        "verdict": {"code": "healthy", "label": "Healthy"},
+        "stage_latency_breakdown": {
+            "available": True,
+            "decomposition_version": 2,
+            "source": "server_telemetry",
+            "mean": {
+                "available": True,
+                "decomposition_version": 2,
+                "additive": True,
+                "source": "server_telemetry",
+                "epp_scheduling_ms": 5.0,
+                "queue_time_ms": 120.0,
+                "prefill_time_ms": 650.0,
+                "gateway_overhead_ms": 0.0,
+                "ttft_skew_ms": -55.0,
+                "decode_time_ms": 900.0,
+                "client_ttft_ms": 720.0,
+            },
+        },
+        "ttft_decomposition": {
+            "available": True,
+            "decomposition_version": 2,
+            "source": "server_telemetry",
+            "mean": {
+                "available": True,
+                "decomposition_version": 2,
+                "additive": True,
+                "epp_ms": 5.0,
+                "queue_ms": 120.0,
+                "prefill_ms": 650.0,
+                "gateway_overhead_ms": 0.0,
+                "ttft_skew_ms": -55.0,
+                "client_ttft_ms": 720.0,
+            },
+            "marginal_quantiles": [
+                {
+                    "id": "client_ttft",
+                    "label": "Client TTFT",
+                    "conditional_offload": False,
+                    "min_ms": 110.0,
+                    "p50_ms": 480.25,
+                    "mean_ms": 720.0,
+                    "p90_ms": 1100.0,
+                    "p99_ms": 1200.0,
+                    "max_ms": 2500.0,
+                },
+                {
+                    "id": "epp_scheduling",
+                    "label": "EPP Scheduling",
+                    "conditional_offload": False,
+                    "min_ms": 1.0,
+                    "p50_ms": 4.0,
+                    "mean_ms": 5.0,
+                    "p90_ms": 9.0,
+                    "p99_ms": 11.0,
+                    "max_ms": 18.0,
+                },
+                {
+                    "id": "server_ttft",
+                    "label": "Server TTFT",
+                    "conditional_offload": False,
+                    "min_ms": 80.0,
+                    "p50_ms": 470.0,
+                    "mean_ms": 770.0,
+                    "p90_ms": 1150.0,
+                    "p99_ms": 1300.0,
+                    "max_ms": 2400.0,
+                },
+            ],
+        },
+    }
+    html_agg_skew = render_html_report(
+        _make_task("00000050", name="v62 Aggregated v2 Skew"),
+        client_series=cs,
+        server_telemetry={
+            "available": True,
+            "status": "available",
+            "pods": ["w-0"],
+            "per_pod": [{"pod": "w-0", "role": "worker"}],
+        },
+        forensics=f_agg_v2_skew,
+    )
+    emb_agg_skew = _extract_embedded_report_json(html_agg_skew)
+
+    # Case 3: Legacy aggregated clamped run retains Legacy Server Residual (read-only)
+    f_agg_clamped = {
+        "schema_version": 8,
+        "verdict": {"code": "healthy", "label": "Healthy"},
+        "stage_latency_breakdown": {
+            "available": True,
+            "source": "server_telemetry",
+            "p50": {
+                "available": True,
+                "source": "server_telemetry",
+                "epp_scheduling_ms": 0.5,
+                "queue_time_ms": 50.0,
+                "prefill_time_ms": 200.0,
+                "engine_overhead_ms": 80.0,
+                "gateway_overhead_ms": 20.0,
+                "decode_time_ms": 500.0,
+                "client_ttft_ms": 350.5,
+            },
+            "p90": {
+                "available": True,
+                "source": "server_telemetry",
+                "epp_scheduling_ms": 1.0,
+                "queue_time_ms": 500.0,
+                "prefill_time_ms": 1000.0,
+                "engine_overhead_ms": 10000.0,
+                "gateway_overhead_ms": None,
+                "server_ttft_clamped": True,
+                "decode_time_ms": 2000.0,
+                "client_ttft_ms": 11501.0,
+            },
+        },
+        "ttft_decomposition": {
+            "available": True,
+            "source": "server_telemetry",
+            "p50": {
+                "available": True,
+                "prefill_ms": 200.0,
+                "queue_ms": 50.0,
+                "epp_scheduling_ms": 0.5,
+                "engine_overhead_ms": 80.0,
+                "gateway_overhead_ms": 20.0,
+                "client_ttft_ms": 350.5,
+            },
+            "p90": {
+                "available": True,
+                "prefill_ms": 1000.0,
+                "queue_ms": 500.0,
+                "epp_scheduling_ms": 1.0,
+                "engine_overhead_ms": 10000.0,
+                "gateway_overhead_ms": None,
+                "server_ttft_clamped": True,
+                "client_ttft_ms": 11501.0,
+            },
+        },
+    }
+    html_agg = render_html_report(
+        _make_task("00000049", name="v62 Legacy Aggregated Clamped"),
+        client_series=cs,
+        server_telemetry={
+            "available": True,
+            "status": "available",
+            "pods": ["w-0"],
+            "per_pod": [{"pod": "w-0", "role": "worker"}],
+        },
+        forensics=f_agg_clamped,
+    )
+    emb_agg = _extract_embedded_report_json(html_agg)
+
+    # Case 4: Partial-mean server_telemetry (mean is client_fallback, p50 has NO p50 EPP so p90 EPP must not leak into p50)
+    html_partial_mean = render_html_report(
+        _make_task("00000051", name="v62 Partial Mean Client Fallback"),
+        client_series=cs,
+        server_telemetry={
+            "available": True,
+            "status": "available",
+            "pods": ["w-0"],
+            "per_pod": [{"pod": "w-0", "role": "worker"}],
+            "router": {"scheduler_latency_p90_ms": {"mean": 99.0}},
+            "summary": {
+                "vllm_queue_time_p50_ms": {"mean": 30.0},
+                "vllm_prefill_time_p50_ms": {"mean": 120.0},
+                "vllm_ttft_p50_ms": {"mean": 150.0},
+                "vllm_decode_time_p50_ms": {"mean": 400.0},
+            },
+            "series": [],
+        },
+        forensics={"schema_version": 8, "verdict": {"code": "healthy", "label": "Healthy"}},
+    )
+    emb_partial_mean = _extract_embedded_report_json(html_partial_mean)
+
+    vm_harness = r"""
+const fs = require("fs");
+const vm = require("vm");
+const assert = require("assert");
+const chartsJs = fs.readFileSync(process.argv[1], "utf8");
+const cases = JSON.parse(fs.readFileSync(0, "utf8"));
+
+function makeNode(tag) {
+  return {
+    nodeType: tag === "#text" ? 3 : 1,
+    tagName: String(tag).toUpperCase(),
+    attributes: {},
+    children: [],
+    style: {},
+    className: "",
+    classList: { add() {}, remove() {}, toggle() {}, contains() { return false; } },
+    textContent: "",
+    innerText: "",
+    parentNode: null,
+    listeners: {},
+    setAttribute(k, v) {
+      this.attributes[k] = String(v);
+      if (k === "class") this.className = String(v);
+    },
+    getAttribute(k) {
+      if (k === "id" && this.id) return String(this.id);
+      if (k === "class" && this.className) return String(this.className);
+      return Object.prototype.hasOwnProperty.call(this.attributes, k) ? this.attributes[k] : null;
+    },
+    appendChild(child) {
+      if (child != null) {
+        if (typeof child === "string") {
+          const t = makeNode("#text");
+          t.textContent = child;
+          t.parentNode = this;
+          this.children.push(t);
+        } else {
+          child.parentNode = this;
+          this.children.push(child);
+        }
+      }
+      return child;
+    },
+    append(...items) { for (const i of items) if (i != null) this.appendChild(i); },
+    replaceChildren(...items) { this.children = []; this.append(...items); },
+    addEventListener(evt, fn) { (this.listeners[evt] = this.listeners[evt] || []).push(fn); },
+    dispatchEvent(evt, evtObj) { for (const fn of this.listeners[evt] || []) fn(evtObj || { target: this }); },
+    remove() { if (this.parentNode) this.parentNode.children = this.parentNode.children.filter((c) => c !== this); },
+    querySelectorAll() { return []; },
+    querySelector() { return null; },
+    scrollIntoView() {},
+    getBoundingClientRect() { return { left: 0, top: 0, width: 640, height: 280, right: 640, bottom: 280 }; },
+  };
+}
+function findAll(root, pred, out = []) {
+  if (!root || typeof root !== "object") return out;
+  if (pred(root)) out.push(root);
+  for (const ch of root.children || []) findAll(ch, pred, out);
+  return out;
+}
+function hasClass(node, cls) {
+  const cn = node.className || node.getAttribute("class") || "";
+  return cn.split(/\s+/).includes(cls);
+}
+function nodeText(node) {
+  if (!node || typeof node !== "object") return "";
+  const self = node.textContent ? [node.textContent] : [];
+  return self.concat((node.children || []).map(nodeText)).join(" ").replace(/\s+/g, " ").trim();
+}
+
+async function runCase(payload) {
+  const tooltipNode = makeNode("div");
+  const ids = {
+    "chart-tooltip": tooltipNode,
+    "report-root": makeNode("main"),
+    "report-title": makeNode("span"),
+    "report-meta": makeNode("div"),
+    "status-badges": makeNode("span"),
+    "lens-report-data": (() => { const s = makeNode("script"); s.textContent = JSON.stringify(payload); return s; })(),
+    "sidebar-toggle": makeNode("button"),
+    "sidebar": makeNode("aside"),
+    "theme-toggle": makeNode("button"),
+    "print-btn": makeNode("button"),
+    "window-toggle": makeNode("div"),
+    "nav-list": makeNode("nav"),
+  };
+  const doc = {
+    documentElement: makeNode("html"),
+    body: makeNode("body"),
+    createElement: (t) => makeNode(t),
+    createElementNS: (_ns, t) => makeNode(t),
+    createTextNode: (t) => { const n = makeNode("#text"); n.textContent = String(t); return n; },
+    getElementById: (id) => ids[id] || makeNode("div"),
+    querySelectorAll: () => [],
+  };
+  const ctx = {
+    document: doc,
+    window: { devicePixelRatio: 1, innerWidth: 1280, innerHeight: 800, scrollY: 0, addEventListener() {}, print() {} },
+    getComputedStyle: () => ({ getPropertyValue: () => "#93a4bd" }),
+    navigator: {},
+    TextDecoder, Uint8Array,
+    atob: (s) => Buffer.from(s, "base64").toString("binary"),
+    URL, Blob, Response,
+    DecompressionStream: globalThis.DecompressionStream,
+    ResizeObserver: undefined,
+    requestAnimationFrame: (fn) => fn(),
+    setTimeout, clearTimeout, console,
+    Math, Number, String, Array, Object, JSON, Set, Map, RegExp, Date, Error, Promise,
+    isFinite, parseFloat, parseInt,
+  };
+  ctx.window.document = doc;
+  vm.runInNewContext(chartsJs, ctx);
+  await new Promise((r) => setTimeout(r, 20));
+  return { root: ids["report-root"], tooltip: tooltipNode };
+}
+
+(async () => {
+  // Case 1: v2 Disaggregated P/D with offload alpha = 0.5
+  const { root: rPd, tooltip: tipPd } = await runCase(cases.pd_v2);
+  const sPd = rPd.children.find((n) => n.getAttribute("data-page") === "serving");
+  const decompPd = findAll(sPd, (n) => n.getAttribute("id") === "s-ttft-decomp")[0];
+  const pdTxt = nodeText(decompPd);
+  assert(!pdTxt.includes("TTFT MIN") && !pdTxt.includes("TTFT P99"), "Must render single additive Mean bar, not multi-quantile bars");
+  assert(findAll(decompPd, (n) => hasClass(n, "hbar-wrap")).length === 1, "Expected 1 additive Mean horizontal stacked bar");
+  const legends = findAll(decompPd, (n) => hasClass(n, "legend-item")).map((n) => nodeText(n));
+  assert.deepStrictEqual(legends, [
+    "EPP Scheduling",
+    "Prefill Queue",
+    "Prefill Execution",
+    "KV Transfer (NIXL)",
+    "Decode First-Token",
+    "Gateway & Routing Overhead",
+  ]);
+  assert(!legends.includes("Legacy Server Residual"));
+  assert(pdTxt.includes("α = 50%"), `Expected offload ratio notice in PD card, got: ${pdTxt}`);
+  assert(pdTxt.includes("Measured Component Quantiles (Non-Additive Reference)"), "Missing Marginal Quantiles card");
+  const qRows = findAll(decompPd, (n) => n.tagName === "TR");
+  assert(qRows.length >= 4, `Expected marginal quantile table rows, got ${qRows.length}`);
+
+  // Case 2: v2 Aggregated Single-Pool with scrape-window skew (engine stages > client TTFT)
+  const { root: rAggSkew } = await runCase(cases.agg_v2_skew);
+  const sAggSkew = rAggSkew.children.find((n) => n.getAttribute("data-page") === "serving");
+  const decompSkew = findAll(sAggSkew, (n) => n.getAttribute("id") === "s-ttft-decomp")[0];
+  const skewTxt = nodeText(decompSkew);
+  const skewLegends = findAll(decompSkew, (n) => hasClass(n, "legend-item")).map((n) => nodeText(n));
+  assert.deepStrictEqual(skewLegends, [
+    "EPP Scheduling",
+    "Queue Wait",
+    "Prefill Execution",
+  ]);
+  assert(!skewLegends.includes("Gateway & Routing Overhead"), "Zero-ms skewed Gateway Overhead must be omitted from bar segments");
+  assert(skewTxt.includes("Gateway & Routing Overhead is set to 0 ms without rescaling"), `Expected skew notice, got: ${skewTxt}`);
+
+  // Case 3: Legacy aggregated clamped run retains Legacy Server Residual (read-only)
+  const { root: rAgg } = await runCase(cases.agg_legacy);
+  const sAgg = rAgg.children.find((n) => n.getAttribute("data-page") === "serving");
+  const decompAgg = findAll(sAgg, (n) => n.getAttribute("id") === "s-ttft-decomp")[0];
+  const aggTxt = nodeText(decompAgg);
+  assert(aggTxt.includes("Legacy Server Residual"), "Legacy aggregated clamped run must retain Legacy Server Residual");
+  assert(!aggTxt.includes("Server TTFT Residual"), "Obsolete label must never appear");
+
+  // Case 4: Partial-mean server_telemetry: Mean shows Client TTFT (Unattributed) + Decode Generation (Est.); P50 does not leak 99 ms P90 EPP
+  const { root: rPart } = await runCase(cases.partial_mean);
+  const sPart = rPart.children.find((n) => n.getAttribute("data-page") === "serving");
+  const stagePart = findAll(sPart, (n) => n.getAttribute("id") === "s-latency")[0];
+  const meanBtn = findAll(stagePart, (n) => n.tagName === "BUTTON" && n.textContent === "Mean")[0];
+  assert(meanBtn, "Expected Mean selector button for client_fallback Mean slice");
+  meanBtn.dispatchEvent("click", {});
+  const partMeanTxt = nodeText(stagePart);
+  assert(partMeanTxt.includes("Client TTFT (Unattributed)"), `Expected Client TTFT (Unattributed), got: ${partMeanTxt}`);
+  assert(partMeanTxt.includes("Decode Generation (Est.)"), `Expected Decode Generation (Est.), got: ${partMeanTxt}`);
+  const p50PartBtn = findAll(stagePart, (n) => n.tagName === "BUTTON" && n.textContent === "P50").pop();
+  assert(p50PartBtn, "Expected P50 selector button");
+  p50PartBtn.dispatchEvent("click", {});
+  assert(!nodeText(stagePart).includes("99 ms"), `P50 must NOT leak 99 ms P90 EPP latency: ${nodeText(stagePart)}`);
+})().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});
+"""
+    proc = subprocess.run(
+        [node_bin, "-e", vm_harness, str(charts_js_path)],
+        input=json.dumps(
+            {
+                "pd_v2": emb_pd,
+                "agg_v2_skew": emb_agg_skew,
+                "agg_legacy": emb_agg,
+                "partial_mean": emb_partial_mean,
+            }
+        ),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, (
+        f"Node v62 TTFT v2 decomposition check failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+    )
+
+
+def test_html_report_v49_nixl_bandwidth_and_fallback(sim_env: Path) -> None:
+    """Offline v51 HTML report renders Data Transfer (#dt-nixl, #dt-offload, #dt-network), #b-nixl-summary, legacy b-nixl-bandwidth routing, and Light/Dark parity."""
+    from llm_d_lens.simulation.reporting import builder as report_builder
+    from llm_d_lens.simulation.reporting.builder import _compact_report_payload, render_html_report
+
+    assert report_builder.REPORT_TEMPLATE_VERSION_MARKER == "<!-- lens-report-v79 -->"
+
+    node_bin = shutil.which("node")
+    if not node_bin:
+        pytest.skip("node binary not available")
+
+    assets_dir = importlib.resources.files("llm_d_lens.simulation.reporting").joinpath("assets")
+    template_html = assets_dir.joinpath("report_template.html").read_text(encoding="utf-8")
+    charts_js = assets_dir.joinpath("report_charts.js").read_text(encoding="utf-8")
+    charts_js_path = Path(str(assets_dir.joinpath("report_charts.js")))
+
+    assert template_html.splitlines()[1].strip() == "<!-- lens-report-v79 -->"
+    assert '<a href="#b-nixl-bandwidth" data-page="bottlenecks">NIXL Bandwidth</a>' not in template_html
+    for sub_id in ("#dt-nixl", "#dt-offload", "#dt-network"):
+        assert f'href="{sub_id}" data-page="transfer"' in template_html
+
+    transfer_help_keys = (
+        "dt-nixl",
+        "dt-offload",
+        "dt-network",
+        "Aggregate NIXL Bandwidth",
+        "Effective Transfer Bandwidth",
+        "Avg KV Payload / Transfer",
+        "NIXL Latency & TTFT Share",
+        "Reliability & Backpressure",
+        "NIXL Bandwidth over Time",
+        "NIXL Transfer Latency over Time",
+        "NIXL Bandwidth vs Transfer Latency Coupling",
+        "Per-Pod NIXL Bandwidth",
+        "Transport & Reliability Diagnostics",
+        "Offload / Restore Duty Cycle",
+        "External KV Lookup P95",
+        "External KV Token Rate",
+        "KV Offload vs Restore Throughput over Time",
+        "Offload / Restore Duty Cycle over Time",
+        "Engine / Container Net TX",
+        "Engine / Container Net RX",
+        "App Transfer (NIXL + KV Tier)",
+        "Kernel Net / NIXL Ratio",
+        "Application Transfer vs Kernel Network Data Plane over Time",
+        "Per-Node & NIC Transfer Summary",
+    )
+    for key in transfer_help_keys:
+        assert charts_js.count(f'"{key}":') == 2, f"Expected 1:1 HELP_TEXTS + HELP_FORMULAS for {key!r}"
+        assert "GPU" not in key
+    assert "variable KV payload sizes" in charts_js
+    lat_help_line = next(
+        line for line in charts_js.splitlines() if '"NIXL Latency & TTFT Share":' in line and "Median (P50)" in line
+    )
+    coupling_help_line = next(
+        line
+        for line in charts_js.splitlines()
+        if '"NIXL Bandwidth vs Transfer Latency Coupling":' in line and "Bins active" in line
+    )
+    assert "variable KV payload sizes" in lat_help_line
+    assert "variable KV payload sizes" in coupling_help_line
+    assert "falling effective bandwidth" in coupling_help_line
+
+    # Compaction bounds series & per_pod.pods while retaining summary, coupling_buckets, transport_signal, diagnosis, recommendations
+    large_nixl = {
+        "available": True,
+        "status": "bandwidth_saturated",
+        "severity": "warning",
+        "summary": {"agg_bw_mean_gbps": 12.5, "effective_bw_gbps": 18.0},
+        "summary_full": {"agg_bw_mean_gbps": 11.2, "effective_bw_gbps": 17.1},
+        "series": [{"t": float(i), "agg_bw_gbps": 10.0 + (i % 5)} for i in range(500)],
+        "coupling_buckets": [
+            {
+                "bucket_index": 0,
+                "label": "8.0–12.0 GB/s",
+                "sample_count": 20,
+                "latency_p50_ms": 2.0,
+                "latency_p99_ms": 6.5,
+            }
+        ],
+        "transport_signal": {"classification": "kernel_bypass_confirmed", "kernel_net_to_nixl_ratio": 0.04},
+        "per_pod": {
+            "available": True,
+            "skew_ratio": 1.35,
+            "hotspot_pod": "decode-0",
+            "pods": [{"pod": f"decode-{i}", "role": "decode", "mean_gbps": 6.0} for i in range(50)],
+        },
+        "diagnosis": "NIXL fabric saturation on peak load.",
+        "recommendations": ["Increase prefix cache hit rate."],
+    }
+    compacted = _compact_report_payload({"forensics": {"nixl_bandwidth": large_nixl}})
+    comp_nb = compacted["forensics"]["nixl_bandwidth"]
+    assert len(comp_nb["series"]) <= 240
+    assert len(comp_nb["per_pod"]["pods"]) <= 32
+    assert comp_nb["summary"] == large_nixl["summary"]
+    assert comp_nb["summary_full"] == large_nixl["summary_full"]
+    assert comp_nb["coupling_buckets"] == large_nixl["coupling_buckets"]
+    assert comp_nb["transport_signal"] == large_nixl["transport_signal"]
+    assert comp_nb["diagnosis"] == large_nixl["diagnosis"]
+    assert comp_nb["recommendations"] == large_nixl["recommendations"]
+
+    # Case A: Fresh t147 forensics.nixl_bandwidth + KV offload + per_node NICs + evidence jump-links
+    cs_pd = _sample_client_series()
+    st_pd = {
+        "available": True,
+        "status": "available",
+        "topology_mode": "disaggregated",
+        "step_seconds": 5,
+        "pods": ["prefill-0", "decode-0", "decode-1"],
+        "per_pod": [
+            {
+                "pod": "prefill-0",
+                "role": "prefill",
+                "request_rate_rps": {"mean": 6.0},
+                "network_transmit_bytes_per_second": {"mean": 2.1e8},
+                "network_receive_bytes_per_second": {"mean": 1.2e8},
+            },
+            {
+                "pod": "decode-0",
+                "role": "decode",
+                "request_rate_rps": {"mean": 3.5},
+                "network_transmit_bytes_per_second": {"mean": 1.0e8},
+                "network_receive_bytes_per_second": {"mean": 1.9e8},
+            },
+            {
+                "pod": "decode-1",
+                "role": "decode",
+                "request_rate_rps": {"mean": 2.5},
+                "network_transmit_bytes_per_second": {"mean": 1.0e8},
+                "network_receive_bytes_per_second": {"mean": 1.0e8},
+            },
+        ],
+        "per_node": [
+            {
+                "node": "gpu-node-0",
+                "network_receive_bytes_per_second": {"mean": 1.2e9, "max": 2.4e9},
+                "network_transmit_bytes_per_second": {"mean": 1.5e9, "max": 3.0e9},
+                "network_interfaces": [
+                    {
+                        "device": "mlx5_0",
+                        "rx_bytes_per_second": {"mean": 1.0e9},
+                        "tx_bytes_per_second": {"mean": 1.2e9},
+                    },
+                    {"device": "eth0", "rx_bytes_per_second": {"mean": 0.2e9}, "tx_bytes_per_second": {"mean": 0.3e9}},
+                ],
+            }
+        ],
+        "summary": {
+            "kv_cache_usage_percent": {"mean": 45.0, "max": 60.0},
+            "nixl_transfer_bytes_per_second": {"mean": 14.25e9, "p50": 13.8e9, "p95": 21.4e9, "max": 23.1e9},
+            "nixl_transfer_rate_rps": {"mean": 320.0, "max": 500.0},
+            "nixl_transfer_latency_mean_ms": {"mean": 2.4},
+            "nixl_transfer_latency_p95_ms": {"mean": 4.9},
+            "nixl_failed_transfer_rate_rps": {"mean": 0.0},
+            "nixl_expired_request_rate_rps": {"mean": 0.0},
+            "kv_offload_bytes_per_second": {"mean": 40 * 1024**2, "max": 80 * 1024**2},
+            "kv_restore_bytes_per_second": {"mean": 20 * 1024**2, "max": 35 * 1024**2},
+            "kv_offload_time_seconds_per_second": {"mean": 0.12, "max": 0.25},
+            "kv_restore_time_seconds_per_second": {"mean": 0.08, "max": 0.15},
+            "kv_offload_lookup_latency_p95_ms": {"mean": 2.1, "max": 3.4},
+            "engine_prompt_external_tps": {"mean": 450.0, "max": 620.0},
+        },
+        "derived": {"offloaded_bytes": 1024 * 1024 * 600, "restored_bytes": 1024 * 1024 * 300},
+        "series": [
+            {
+                "t": 0.0,
+                "kv_cache_usage_percent": 40.0,
+                "nixl_transfer_bytes_per_second": 12.0e9,
+                "nixl_transfer_rate_rps": 300.0,
+                "nixl_transfer_latency_mean_ms": 2.2,
+                "nixl_transfer_latency_p50_ms": 1.9,
+                "nixl_transfer_latency_p95_ms": 4.5,
+                "nixl_transfer_latency_p99_ms": 7.0,
+                "kv_offload_bytes_per_second": 30 * 1024**2,
+                "kv_restore_bytes_per_second": 15 * 1024**2,
+                "kv_offload_time_seconds_per_second": 0.10,
+                "kv_restore_time_seconds_per_second": 0.06,
+                "kv_offload_lookup_latency_p95_ms": 1.8,
+                "engine_prompt_external_tps": 400.0,
+                "network_transmit_bytes_per_second": 4.1e8,
+                "network_receive_bytes_per_second": 4.1e8,
+            },
+            {
+                "t": 10.0,
+                "kv_cache_usage_percent": 50.0,
+                "nixl_transfer_bytes_per_second": 16.0e9,
+                "nixl_transfer_rate_rps": 360.0,
+                "nixl_transfer_latency_mean_ms": 2.5,
+                "nixl_transfer_latency_p50_ms": 2.1,
+                "nixl_transfer_latency_p95_ms": 5.2,
+                "nixl_transfer_latency_p99_ms": 8.4,
+                "kv_offload_bytes_per_second": 50 * 1024**2,
+                "kv_restore_bytes_per_second": 25 * 1024**2,
+                "kv_offload_time_seconds_per_second": 0.14,
+                "kv_restore_time_seconds_per_second": 0.10,
+                "kv_offload_lookup_latency_p95_ms": 2.4,
+                "engine_prompt_external_tps": 500.0,
+                "network_transmit_bytes_per_second": 4.5e8,
+                "network_receive_bytes_per_second": 4.3e8,
+            },
+        ],
+    }
+    f_pd = {
+        "schema_version": 11,
+        "verdict": {
+            "code": "nixl_bandwidth_saturation",
+            "label": "NIXL Saturation",
+            "severity": "warning",
+            "reason": "Elevated NIXL tail amplification.",
+            "evidence": [
+                "Stage Breakdown: prefill 40% / kv_transfer 25%",
+                "NIXL tail amplification reached 4.0x under peak bandwidth",
+                {"summary": "Legacy pre-v10 NIXL finding link", "tab": "bottlenecks", "anchor": "b-nixl-bandwidth"},
+            ],
+        },
+        "findings": [
+            {
+                "code": "stage_info",
+                "severity": "info",
+                "category": "latency",
+                "tab": "bottlenecks",
+                "anchor": "b-pods",
+                "title": "Unrelated first finding",
+                "description": "Should not hijack Stage Breakdown jump link.",
+            },
+            {
+                "code": "nixl_bandwidth_saturation",
+                "severity": "warning",
+                "category": "interconnect",
+                "role": "both",
+                "tab": "transfer",
+                "anchor": "dt-nixl",
+                "title": "NIXL interconnect bandwidth saturation",
+                "description": "P99 NIXL latency spiked with aggregate bandwidth.",
+                "recommendation": "Increase prefix cache hit rate.",
+            },
+        ],
+        "nixl_bandwidth": {
+            "available": True,
+            "bw_unit": "Gb/s",
+            "status": "bandwidth_saturated",
+            "severity": "warning",
+            "summary": {
+                "agg_bw_mean_gbps": 114.0,
+                "agg_bw_p50_gbps": 110.4,
+                "agg_bw_p95_gbps": 171.2,
+                "agg_bw_max_gbps": 184.8,
+                "effective_bw_gbps": 148.8,
+                "effective_bw_latency_source": "mean",
+                "concurrent_transfers_mean": 0.77,
+                "avg_payload_mb": 44.5,
+                "transfer_rate_mean_rps": 320.0,
+                "transfer_rate_peak_rps": 500.0,
+                "latency_p50_ms": 2.0,
+                "latency_p99_ms": 8.0,
+                "kv_transfer_share_ttft_pct": 22.5,
+                "tail_amplification": 4.0,
+                "bw_latency_slope_ratio": 2.1,
+                "failed_transfers_total": 0.0,
+                "failed_notifications_total": 0.0,
+                "expired_requests_total": 0.0,
+                "transfer_success_rate_pct": 100.0,
+            },
+            "series": [
+                {
+                    "t": 10.0,
+                    "agg_bw_gbps": 96.0,
+                    "effective_bw_gbps": 144.0,
+                    "container_net_dir_gbps": 2.8,
+                    "latency_p50_ms": 1.8,
+                    "latency_p99_ms": 5.2,
+                },
+                {
+                    "t": 15.0,
+                    "agg_bw_gbps": 132.0,
+                    "effective_bw_gbps": 153.6,
+                    "container_net_dir_gbps": 3.36,
+                    "latency_p50_ms": 2.2,
+                    "latency_p99_ms": 8.4,
+                },
+                {
+                    "t": 20.0,
+                    "agg_bw_gbps": 168.0,
+                    "effective_bw_gbps": 140.0,
+                    "container_net_dir_gbps": 3.84,
+                    "latency_p50_ms": 2.6,
+                    "latency_p99_ms": 10.4,
+                },
+            ],
+            "coupling_buckets": [
+                {
+                    "bucket_index": 0,
+                    "label": "80.0–120.0 Gb/s",
+                    "sample_count": 10,
+                    "latency_p50_ms": 1.8,
+                    "latency_p99_ms": 5.2,
+                    "effective_bw_gbps": 148.0,
+                },
+                {
+                    "bucket_index": 1,
+                    "label": "120.0–168.0 Gb/s",
+                    "sample_count": 12,
+                    "latency_p50_ms": 2.4,
+                    "latency_p99_ms": 9.4,
+                    "effective_bw_gbps": 142.4,
+                },
+            ],
+            "transport_signal": {
+                "classification": "kernel_bypass_confirmed",
+                "scope": "engine_pods",
+                "nixl_mean_gbps": 114.0,
+                "container_dir_mean_gbps": 3.28,
+                "kernel_net_to_nixl_ratio": 0.029,
+            },
+            "per_pod": {
+                "available": True,
+                "skew_ratio": 1.4,
+                "skew_scope": "decode",
+                "hotspot_pod": "decode-0",
+                "pods": [
+                    {"pod": "decode-0", "role": "decode", "mean_gbps": 67.2, "peak_gbps": 104.0, "share_pct": 58.3},
+                    {"pod": "decode-1", "role": "decode", "mean_gbps": 48.0, "peak_gbps": 80.8, "share_pct": 41.7},
+                ],
+            },
+            "diagnosis": "NIXL interconnect saturation with 4.0x tail amplification.",
+            "recommendations": ["Increase prefix cache hit rate or rebalance P:D ratio."],
+        },
+    }
+    html_fresh = render_html_report(
+        _make_task("00000049", name="v54 Fresh NIXL"), client_series=cs_pd, server_telemetry=st_pd, forensics=f_pd
+    )
+    assert "<!-- lens-report-v79 -->" in html_fresh
+
+    # Case D: Legacy v10 forensics payload (byte-scaled GB/s without bw_unit) -> scaled * 8 to Gb/s without double-multiplying v11
+    f_legacy_v10 = {
+        "schema_version": 10,
+        "verdict": f_pd["verdict"],
+        "findings": f_pd["findings"],
+        "nixl_bandwidth": {
+            "available": True,
+            "status": "bandwidth_saturated",
+            "severity": "warning",
+            "summary": {
+                "agg_bw_mean_gbps": 14.25,
+                "agg_bw_p50_gbps": 13.8,
+                "agg_bw_p95_gbps": 21.4,
+                "agg_bw_max_gbps": 23.1,
+                "effective_bw_gbps": 18.6,
+                "effective_bw_latency_source": "mean",
+                "concurrent_transfers_mean": 0.77,
+                "avg_payload_mb": 44.5,
+                "transfer_rate_mean_rps": 320.0,
+                "transfer_rate_peak_rps": 500.0,
+                "latency_p50_ms": 2.0,
+                "latency_p99_ms": 8.0,
+                "kv_transfer_share_ttft_pct": 22.5,
+                "tail_amplification": 4.0,
+                "bw_latency_slope_ratio": 2.1,
+                "failed_transfers_total": 0.0,
+                "failed_notifications_total": 0.0,
+                "expired_requests_total": 0.0,
+                "transfer_success_rate_pct": 100.0,
+            },
+            "series": [
+                {
+                    "t": 10.0,
+                    "agg_bw_gbps": 12.0,
+                    "effective_bw_gbps": 18.0,
+                    "container_net_dir_gbps": 0.35,
+                    "latency_p50_ms": 1.8,
+                    "latency_p99_ms": 5.2,
+                },
+            ],
+            "coupling_buckets": [
+                {
+                    "bucket_index": 0,
+                    "label": "10.0–15.0 GB/s",
+                    "sample_count": 10,
+                    "latency_p50_ms": 1.8,
+                    "latency_p99_ms": 5.2,
+                    "effective_bw_gbps": 18.5,
+                },
+            ],
+            "transport_signal": {
+                "classification": "kernel_bypass_confirmed",
+                "scope": "engine_pods",
+                "nixl_mean_gbps": 14.25,
+                "container_dir_mean_gbps": 0.41,
+                "kernel_net_to_nixl_ratio": 0.029,
+            },
+            "per_pod": {
+                "available": True,
+                "skew_ratio": 1.4,
+                "skew_scope": "decode",
+                "hotspot_pod": "decode-0",
+                "pods": [
+                    {"pod": "decode-0", "role": "decode", "mean_gbps": 8.4, "peak_gbps": 13.0, "share_pct": 58.3},
+                ],
+            },
+            "diagnosis": "NIXL running at 14.25 GB/s with saturation.",
+            "recommendations": [],
+        },
+    }
+    html_legacy_v10 = render_html_report(
+        _make_task("00000052", name="v54 Legacy v10 NIXL"),
+        client_series=cs_pd,
+        server_telemetry=st_pd,
+        forensics=f_legacy_v10,
+    )
+
+    # Case B: Legacy pre-t145 forensics (no nixl_bandwidth key) with server_telemetry NIXL series -> client fallback
+    st_legacy_pd = {
+        "available": True,
+        "status": "available",
+        "topology_mode": "disaggregated",
+        "step_seconds": 5,
+        "pods": ["prefill-0", "decode-0"],
+        "per_pod": [
+            {
+                "pod": "prefill-0",
+                "role": "prefill",
+                "network_transmit_bytes_per_second": {"mean": 900e6},
+                "network_receive_bytes_per_second": {"mean": 50e6},
+            },
+            {
+                "pod": "decode-0",
+                "role": "decode",
+                "network_transmit_bytes_per_second": {"mean": 40e6},
+                "network_receive_bytes_per_second": {"mean": 880e6},
+            },
+        ],
+        "series": [
+            {
+                "t": 10.0,
+                "nixl_transfer_bytes_per_second": 950e6,
+                "nixl_transfer_rate_rps": 20.0,
+                "nixl_transfer_latency_mean_ms": 38.0,
+                "nixl_transfer_latency_p50_ms": 34.0,
+                "nixl_transfer_latency_p99_ms": 40.0,
+                "nixl_failed_transfer_rate_rps": 0.0,
+                "nixl_expired_request_rate_rps": 0.0,
+            },
+            {
+                "t": 15.0,
+                "nixl_transfer_bytes_per_second": 1000e6,
+                "nixl_transfer_rate_rps": 20.0,
+                "nixl_transfer_latency_mean_ms": 39.0,
+                "nixl_transfer_latency_p50_ms": 35.0,
+                "nixl_transfer_latency_p99_ms": 41.0,
+                "nixl_failed_transfer_rate_rps": 0.0,
+                "nixl_expired_request_rate_rps": 0.0,
+            },
+            {
+                "t": 20.0,
+                "nixl_transfer_bytes_per_second": 1100e6,
+                "nixl_transfer_rate_rps": 22.0,
+                "nixl_transfer_latency_mean_ms": 40.0,
+                "nixl_transfer_latency_p50_ms": 36.0,
+                "nixl_transfer_latency_p99_ms": 42.0,
+                "nixl_failed_transfer_rate_rps": 0.0,
+                "nixl_expired_request_rate_rps": 0.0,
+            },
+            {
+                "t": 25.0,
+                "nixl_transfer_bytes_per_second": 1200e6,
+                "nixl_transfer_rate_rps": 24.0,
+                "nixl_transfer_latency_mean_ms": 41.0,
+                "nixl_transfer_latency_p50_ms": 37.0,
+                "nixl_transfer_latency_p99_ms": 43.0,
+                "nixl_failed_transfer_rate_rps": 0.0,
+                "nixl_expired_request_rate_rps": 0.0,
+            },
+        ],
+        "summary": {"kv_cache_usage_percent": {"mean": 42.0, "max": 55.0}},
+    }
+    html_fallback = render_html_report(
+        _make_task("00000050", name="v51 Fallback NIXL"),
+        client_series=cs_pd,
+        server_telemetry=st_legacy_pd,
+        forensics={"schema_version": 8, "verdict": {"code": "healthy", "label": "Healthy"}},
+    )
+
+    # Case C: Aggregated run without NIXL telemetry -> omits #b-nixl-summary cleanly and shows neutral empty state on #dt-nixl
+    st_agg = {
+        "available": True,
+        "status": "available",
+        "topology_mode": "aggregated",
+        "pods": ["worker-0"],
+        "per_pod": [{"pod": "worker-0", "role": "worker", "request_rate_rps": {"mean": 5.0}}],
+        "summary": {"kv_cache_usage_percent": {"mean": 30.0, "max": 45.0}},
+        "series": [{"t": 10.0, "kv_cache_usage_percent": 30.0}],
+    }
+    html_agg = render_html_report(
+        _make_task("00000051", name="v51 Aggregated"),
+        client_series=cs_pd,
+        server_telemetry=st_agg,
+        forensics={"schema_version": 10, "verdict": {"code": "healthy", "label": "Healthy"}},
+    )
+
+    # Case E: Payload-variance healthy fallback (modeled on c8329df1: rising eff_bw, low conc, high tail_amp/slope, low kv_share)
+    cs_pv = {
+        **cs_pd,
+        "windows": {
+            **cs_pd["windows"],
+            "profiling": {
+                **cs_pd["windows"]["profiling"],
+                "ttft_ms": {"mean_ms": 420.0, "p50_ms": 400.0, "p90_ms": 800.0, "p99_ms": 1200.0},
+            },
+        },
+    }
+    pv_series = []
+    for i in range(12):
+        frac = i / 11.0
+        bps = (100e6) + frac * (562.5e6)
+        lat_mean = 2.3 + frac * 5.9
+        lat_p50 = 2.0 + frac * 17.0
+        lat_p99 = 25.0 + frac * 170.0
+        pv_series.append(
+            {
+                "t": 10.0 + i * 5.0,
+                "nixl_transfer_bytes_per_second": bps,
+                "nixl_transfer_rate_rps": 4.0,
+                "nixl_transfer_latency_mean_ms": lat_mean,
+                "nixl_transfer_latency_p50_ms": lat_p50,
+                "nixl_transfer_latency_p99_ms": lat_p99,
+                "nixl_failed_transfer_rate_rps": 0.0,
+                "nixl_expired_request_rate_rps": 0.0,
+                "network_transmit_bytes_per_second": 5.0e6,
+                "network_receive_bytes_per_second": 5.0e6,
+            }
+        )
+    st_pv = {
+        "available": True,
+        "status": "available",
+        "topology_mode": "disaggregated",
+        "step_seconds": 5,
+        "pods": ["prefill-0", "decode-0"],
+        "per_pod": [
+            {
+                "pod": "prefill-0",
+                "role": "prefill",
+                "node": "node-a",
+                "nixl_transfer_bytes_per_second": {"mean": 330e6, "max": 662.5e6},
+                "network_transmit_bytes_per_second": {"mean": 5e6},
+                "network_receive_bytes_per_second": {"mean": 4e6},
+            },
+            {
+                "pod": "decode-0",
+                "role": "decode",
+                "node": "node-a",
+                "nixl_transfer_bytes_per_second": {"mean": 330e6, "max": 662.5e6},
+                "network_transmit_bytes_per_second": {"mean": 4e6},
+                "network_receive_bytes_per_second": {"mean": 5e6},
+            },
+        ],
+        "series": pv_series,
+        "summary": {"kv_cache_usage_percent": {"mean": 35.0, "max": 50.0}},
+    }
+    html_pv_healthy = render_html_report(
+        _make_task("00000053", name="v70 Payload Variance Healthy"),
+        client_series=cs_pv,
+        server_telemetry=st_pv,
+        forensics={"schema_version": 8, "verdict": {"code": "healthy", "label": "Healthy"}},
+    )
+
+    # Case F: True RDMA ramp saturation fallback (eff_bw degrades under higher aggregate load)
+    sat_series = []
+    for i in range(12):
+        is_high = i >= 6
+        bps = (16.0e9 + (i - 6) * 0.4e9) if is_high else (5.0e9 + i * 0.4e9)
+        rps = 400.0 if is_high else 120.0
+        lat_mean = 9.0 if is_high else 2.1
+        lat_p50 = 8.0 if is_high else 1.9
+        lat_p99 = 300.0 if is_high else 5.0
+        sat_series.append(
+            {
+                "t": 10.0 + i * 5.0,
+                "nixl_transfer_bytes_per_second": bps,
+                "nixl_transfer_rate_rps": rps,
+                "nixl_transfer_latency_mean_ms": lat_mean,
+                "nixl_transfer_latency_p50_ms": lat_p50,
+                "nixl_transfer_latency_p99_ms": lat_p99,
+                "nixl_failed_transfer_rate_rps": 0.0,
+                "nixl_expired_request_rate_rps": 0.0,
+                "network_transmit_bytes_per_second": 20e6,
+                "network_receive_bytes_per_second": 20e6,
+            }
+        )
+    st_true_sat = {
+        "available": True,
+        "status": "available",
+        "topology_mode": "disaggregated",
+        "step_seconds": 5,
+        "pods": ["prefill-0", "decode-0"],
+        "per_pod": [
+            {
+                "pod": "prefill-0",
+                "role": "prefill",
+                "node": "node-a",
+                "nixl_transfer_bytes_per_second": {"mean": 11.0e9, "max": 18.0e9},
+                "network_transmit_bytes_per_second": {"mean": 20e6},
+                "network_receive_bytes_per_second": {"mean": 15e6},
+            },
+            {
+                "pod": "decode-0",
+                "role": "decode",
+                "node": "node-a",
+                "nixl_transfer_bytes_per_second": {"mean": 11.0e9, "max": 18.0e9},
+                "network_transmit_bytes_per_second": {"mean": 15e6},
+                "network_receive_bytes_per_second": {"mean": 20e6},
+            },
+        ],
+        "series": sat_series,
+        "summary": {"kv_cache_usage_percent": {"mean": 60.0, "max": 82.0}},
+    }
+    html_true_sat = render_html_report(
+        _make_task("00000054", name="v70 True Saturation"),
+        client_series=cs_pd,
+        server_telemetry=st_true_sat,
+        forensics={"schema_version": 8, "verdict": {"code": "nixl_bandwidth_saturation", "label": "NIXL Saturation"}},
+    )
+
+    # Case G: Legacy v15 forensics payload false-positive heals to healthy in offline report
+    f_v15_false_pos = {
+        "schema_version": 15,
+        "verdict": {"code": "nixl_bandwidth_saturation", "label": "NIXL Saturation"},
+        "findings": [],
+        "nixl_bandwidth": {
+            "available": True,
+            "bw_unit": "Gb/s",
+            "status": "bandwidth_saturated",
+            "severity": "critical",
+            "summary": {
+                "agg_bw_mean_gbps": 2.1,
+                "agg_bw_p50_gbps": 1.8,
+                "agg_bw_p95_gbps": 4.8,
+                "agg_bw_max_gbps": 5.3,
+                "effective_bw_gbps": 135.0,
+                "concurrent_transfers_mean": 0.01,
+                "avg_payload_mb": 42.0,
+                "transfer_rate_mean_rps": 4.2,
+                "transfer_rate_peak_rps": 8.0,
+                "latency_p50_ms": 19.4,
+                "latency_p99_ms": 194.5,
+                "kv_transfer_share_ttft_pct": 4.7,
+                "tail_amplification": 10.04,
+                "bw_latency_slope_ratio": 4.03,
+                "failed_transfers_total": 0.0,
+                "failed_notifications_total": 0.0,
+                "expired_requests_total": 0.0,
+                "transfer_success_rate_pct": 100.0,
+                "active_sample_count": 18,
+            },
+            "series": [
+                {
+                    "t": 10.0,
+                    "agg_bw_gbps": 0.8,
+                    "effective_bw_gbps": 87.0,
+                    "latency_p50_ms": 10.0,
+                    "latency_p99_ms": 48.0,
+                },
+                {
+                    "t": 15.0,
+                    "agg_bw_gbps": 5.3,
+                    "effective_bw_gbps": 162.0,
+                    "latency_p50_ms": 22.0,
+                    "latency_p99_ms": 194.5,
+                },
+            ],
+            "coupling_buckets": [
+                {
+                    "bucket_index": 0,
+                    "label": "0.8–2.5 Gb/s",
+                    "sample_count": 9,
+                    "latency_p50_ms": 10.0,
+                    "latency_p99_ms": 48.0,
+                    "effective_bw_gbps": 87.0,
+                },
+                {
+                    "bucket_index": 1,
+                    "label": "2.5–5.3 Gb/s",
+                    "sample_count": 9,
+                    "latency_p50_ms": 22.0,
+                    "latency_p99_ms": 194.5,
+                    "effective_bw_gbps": 162.0,
+                },
+            ],
+            "transport_signal": {"classification": "kernel_bypass_confirmed", "kernel_net_to_nixl_ratio": 0.02},
+            "per_pod": {
+                "available": True,
+                "skew_ratio": 1.1,
+                "hotspot_pod": "decode-0",
+                "pods": [
+                    {
+                        "pod": "decode-0",
+                        "role": "decode",
+                        "node": "node-a",
+                        "mean_gbps": 2.1,
+                        "peak_gbps": 5.3,
+                        "share_pct": 100.0,
+                    }
+                ],
+            },
+            "diagnosis": "NIXL KV transfer bandwidth saturated (stale v15).",
+            "recommendations": ["Stale v15 recommendation."],
+        },
+    }
+    html_v15_self_heal = render_html_report(
+        _make_task("00000055", name="v70 Legacy v15 Self-Heal"),
+        client_series=cs_pv,
+        server_telemetry=st_pv,
+        forensics=f_v15_false_pos,
+    )
+
+    # Case H: Legacy v15 forensics payload true saturation remains bandwidth_saturated
+    f_v15_true_sat = {
+        "schema_version": 15,
+        "verdict": {"code": "nixl_bandwidth_saturation", "label": "NIXL Saturation"},
+        "findings": [],
+        "nixl_bandwidth": {
+            "available": True,
+            "bw_unit": "Gb/s",
+            "status": "bandwidth_saturated",
+            "severity": "warning",
+            "summary": {
+                "agg_bw_mean_gbps": 120.0,
+                "agg_bw_p50_gbps": 115.0,
+                "agg_bw_p95_gbps": 171.2,
+                "agg_bw_max_gbps": 184.8,
+                "effective_bw_gbps": 148.8,
+                "concurrent_transfers_mean": 0.80,
+                "avg_payload_mb": 44.5,
+                "transfer_rate_mean_rps": 320.0,
+                "transfer_rate_peak_rps": 500.0,
+                "latency_p50_ms": 2.0,
+                "latency_p99_ms": 8.0,
+                "kv_transfer_share_ttft_pct": 22.5,
+                "tail_amplification": 4.0,
+                "bw_latency_slope_ratio": 2.1,
+                "failed_transfers_total": 0.0,
+                "failed_notifications_total": 0.0,
+                "expired_requests_total": 0.0,
+                "transfer_success_rate_pct": 100.0,
+                "active_sample_count": 22,
+            },
+            "series": [
+                {
+                    "t": 10.0,
+                    "agg_bw_gbps": 96.0,
+                    "effective_bw_gbps": 155.0,
+                    "latency_p50_ms": 1.8,
+                    "latency_p99_ms": 5.2,
+                },
+                {
+                    "t": 15.0,
+                    "agg_bw_gbps": 168.0,
+                    "effective_bw_gbps": 105.0,
+                    "latency_p50_ms": 2.6,
+                    "latency_p99_ms": 10.4,
+                },
+            ],
+            "coupling_buckets": [
+                {
+                    "bucket_index": 0,
+                    "label": "80.0–120.0 Gb/s",
+                    "sample_count": 10,
+                    "latency_p50_ms": 1.8,
+                    "latency_p99_ms": 5.2,
+                    "effective_bw_gbps": 148.0,
+                },
+                {
+                    "bucket_index": 1,
+                    "label": "120.0–168.0 Gb/s",
+                    "sample_count": 12,
+                    "latency_p50_ms": 2.4,
+                    "latency_p99_ms": 9.4,
+                    "effective_bw_gbps": 105.0,
+                },
+            ],
+            "transport_signal": {"classification": "kernel_bypass_confirmed", "kernel_net_to_nixl_ratio": 0.03},
+            "per_pod": {
+                "available": True,
+                "skew_ratio": 1.2,
+                "hotspot_pod": "decode-0",
+                "pods": [
+                    {
+                        "pod": "decode-0",
+                        "role": "decode",
+                        "node": "node-a",
+                        "mean_gbps": 120.0,
+                        "peak_gbps": 184.8,
+                        "share_pct": 100.0,
+                    }
+                ],
+            },
+            "diagnosis": "v15 true saturation preserved.",
+            "recommendations": ["Increase prefix cache hit rate."],
+        },
+    }
+    html_v15_true_sat = render_html_report(
+        _make_task("00000056", name="v70 Legacy v15 True Sat"),
+        client_series=cs_pd,
+        server_telemetry=st_pd,
+        forensics=f_v15_true_sat,
+    )
+
+    vm_harness = r"""
+const fs = require("fs");
+const vm = require("vm");
+const assert = require("assert");
+const chartsJs = fs.readFileSync(process.argv[1], "utf8");
+const cases = JSON.parse(fs.readFileSync(0, "utf8"));
+
+function makeNode(tag) {
+  const node = {
+    nodeType: tag === "#text" ? 3 : 1,
+    tagName: String(tag).toUpperCase(),
+    attributes: {},
+    children: [],
+    style: {},
+    className: "",
+    classList: {
+      add(c) {
+        const s = new Set(String(node.className || "").split(/\s+/).filter(Boolean));
+        s.add(c);
+        node.className = Array.from(s).join(" ");
+      },
+      remove(c) {
+        const s = new Set(String(node.className || "").split(/\s+/).filter(Boolean));
+        s.delete(c);
+        node.className = Array.from(s).join(" ");
+      },
+      toggle(c, force) {
+        const s = new Set(String(node.className || "").split(/\s+/).filter(Boolean));
+        const next = force === undefined ? !s.has(c) : Boolean(force);
+        if (next) s.add(c);
+        else s.delete(c);
+        node.className = Array.from(s).join(" ");
+      },
+      contains(c) {
+        return String(node.className || "").split(/\s+/).includes(c);
+      },
+    },
+    textContent: "",
+    innerText: "",
+    parentNode: null,
+    listeners: {},
+    setAttribute(k, v) {
+      this.attributes[k] = String(v);
+      if (k === "class") this.className = String(v);
+      if (k === "id") this.id = String(v);
+    },
+    getAttribute(k) {
+      if (k === "id" && this.id) return String(this.id);
+      if (k === "class" && this.className) return String(this.className);
+      return Object.prototype.hasOwnProperty.call(this.attributes, k) ? this.attributes[k] : null;
+    },
+    appendChild(child) {
+      if (child != null) {
+        if (typeof child === "string") {
+          const t = makeNode("#text");
+          t.textContent = child;
+          t.parentNode = this;
+          this.children.push(t);
+        } else {
+          child.parentNode = this;
+          this.children.push(child);
+        }
+      }
+      return child;
+    },
+    append(...items) { for (const i of items) if (i != null) this.appendChild(i); },
+    replaceChildren(...items) { this.children = []; this.append(...items); },
+    addEventListener(evt, fn) { (this.listeners[evt] = this.listeners[evt] || []).push(fn); },
+    dispatchEvent(evt, evtObj) { for (const fn of this.listeners[evt] || []) fn(evtObj || { target: this }); },
+    remove() { if (this.parentNode) this.parentNode.children = this.parentNode.children.filter((c) => c !== this); },
+    querySelectorAll() { return []; },
+    querySelector() { return null; },
+    scrollIntoView() {},
+    getBoundingClientRect() { return { left: 0, top: 0, width: 640, height: 280, right: 640, bottom: 280 }; },
+  };
+  return node;
+}
+function findAll(root, pred, out = []) {
+  if (!root || typeof root !== "object") return out;
+  if (pred(root)) out.push(root);
+  for (const ch of root.children || []) findAll(ch, pred, out);
+  return out;
+}
+function nodeText(node) {
+  if (!node || typeof node !== "object") return "";
+  const self = node.textContent ? [node.textContent] : [];
+  return self.concat((node.children || []).map(nodeText)).join(" ").replace(/\s+/g, " ").trim();
+}
+
+async function runCase(payload) {
+  const tooltipNode = makeNode("div");
+  const scrolledAnchors = [];
+  const rootNode = makeNode("main");
+  const ids = {
+    "chart-tooltip": tooltipNode,
+    "report-root": rootNode,
+    "report-title": makeNode("span"),
+    "report-meta": makeNode("div"),
+    "status-badges": makeNode("span"),
+    "lens-report-data": (() => { const s = makeNode("script"); s.textContent = JSON.stringify(payload); return s; })(),
+    "sidebar-toggle": makeNode("button"),
+    "sidebar": makeNode("aside"),
+    "theme-toggle": makeNode("button"),
+    "print-btn": makeNode("button"),
+    "window-toggle": makeNode("div"),
+    "nav-list": makeNode("nav"),
+  };
+  const doc = {
+    documentElement: makeNode("html"),
+    body: makeNode("body"),
+    createElement: (t) => makeNode(t),
+    createElementNS: (_ns, t) => makeNode(t),
+    createTextNode: (t) => { const n = makeNode("#text"); n.textContent = String(t); return n; },
+    getElementById: (id) => {
+      if (ids[id]) return ids[id];
+      const found = findAll(rootNode, (n) => n.getAttribute && n.getAttribute("id") === id)[0];
+      if (found) {
+        found.scrollIntoView = () => { scrolledAnchors.push(id); };
+        return found;
+      }
+      return makeNode("div");
+    },
+    querySelectorAll: (sel) => {
+      if (sel === ".report-page") return rootNode.children.slice();
+      return [];
+    },
+  };
+  const ctx = {
+    document: doc,
+    window: { devicePixelRatio: 1, innerWidth: 1280, innerHeight: 800, scrollY: 0, addEventListener() {}, print() {} },
+    getComputedStyle: () => ({ getPropertyValue: () => "#93a4bd" }),
+    navigator: {},
+    TextDecoder, Uint8Array,
+    atob: (s) => Buffer.from(s, "base64").toString("binary"),
+    URL, Blob, Response,
+    DecompressionStream: globalThis.DecompressionStream,
+    ResizeObserver: undefined,
+    requestAnimationFrame: (fn) => fn(),
+    setTimeout, clearTimeout, console,
+    Math, Number, String, Array, Object, JSON, Set, Map, RegExp, Date, Error, Promise,
+    isFinite, parseFloat, parseInt,
+  };
+  ctx.window.document = doc;
+  vm.runInNewContext(chartsJs, ctx);
+  await new Promise((r) => setTimeout(r, 20));
+  return { root: rootNode, themeBtn: ids["theme-toggle"], doc, scrolledAnchors };
+}
+
+(async () => {
+  const hasBadgeClass = (n) => (n.className || "").split(/\s+/).includes("badge");
+
+  // Case A: Fresh v11 NIXL (bw_unit="Gb/s") + Data Transfer (#dt-nixl, #dt-offload, #dt-network) + #b-nixl-summary + Evidence Jump Links + Dark/Light Palette Parity
+  const fresh = await runCase(cases.fresh);
+  const pageIds = fresh.root.children.map((n) => n.getAttribute("data-page"));
+  assert.deepStrictEqual(pageIds, ["overview", "bottlenecks", "serving", "transfer", "requests", "system", "workload", "hardware", "config"]);
+
+  const tFresh = fresh.root.children.find((n) => n.getAttribute("data-page") === "transfer");
+  assert(tFresh, "Missing data-page='transfer'");
+
+  const nixlSec = findAll(tFresh, (n) => n.getAttribute("id") === "dt-nixl")[0];
+  assert(nixlSec, "Missing #dt-nixl in transfer page");
+  const nixlTxt = nodeText(nixlSec);
+  assert.strictEqual(findAll(nixlSec, hasBadgeClass).length, 0, "Expected zero decorative .badge elements in #dt-nixl");
+  for (const removedBadge of ["Bandwidth Saturated", "Kernel-Bypass RDMA Confirmed", "Derived Fallback", "Skew: 1.40x", "Hotspot:", "Kernel Net / NIXL:"]) {
+    assert(!nixlTxt.includes(removedBadge), `Removed decorative badge text ${removedBadge} must not appear in #dt-nixl: ${nixlTxt}`);
+  }
+  assert(nixlTxt.includes("114 Gb/s"), `Missing Gb/s Agg BW KPI (no double-multiply): ${nixlTxt}`);
+  assert(nixlTxt.includes("148.80 Gb/s"), `Missing Gb/s Eff BW KPI: ${nixlTxt}`);
+  assert(!nixlTxt.includes("912") && !nixlTxt.includes("GB/s"), `Unexpected double-multiply or GB/s in #dt-nixl: ${nixlTxt}`);
+  assert(nixlTxt.includes("44.50 MB"), `Missing Avg Payload KPI: ${nixlTxt}`);
+  assert(nixlTxt.includes("Per-Pod NIXL Bandwidth"), `Missing Per-Pod card: ${nixlTxt}`);
+  assert(nixlTxt.includes("decode-0") && nixlTxt.includes("67.20 Gb/s"), `Missing per-pod Gb/s row: ${nixlTxt}`);
+
+  // #dt-offload assertions (profiling window excludes t=0 warmup and averages steady-state t=10 -> 50 MiB/s offload, 25 MiB/s restore; storage stays MiB/s & GB/s)
+  const offloadSec = findAll(tFresh, (n) => n.getAttribute("id") === "dt-offload")[0];
+  assert(offloadSec, "Missing #dt-offload in transfer page");
+  assert.strictEqual(findAll(offloadSec, hasBadgeClass).length, 0, "Expected zero decorative .badge elements in #dt-offload");
+  const offloadSecTxt = nodeText(offloadSec);
+  assert(!offloadSecTxt.includes("Active") && !offloadSecTxt.includes("Inactive"), `Removed Active/Inactive badge must not appear in #dt-offload: ${offloadSecTxt}`);
+  assert(offloadSecTxt.includes("50 MiB/s") && offloadSecTxt.includes("25 MiB/s"), `Missing offload/restore throughput in #dt-offload: ${offloadSecTxt}`);
+  assert(offloadSecTxt.includes("GB/s"), `Expected GB/s storage throughput preserved in #dt-offload: ${offloadSecTxt}`);
+  assert(offloadSecTxt.includes("600 MiB") && offloadSecTxt.includes("300 MiB"), `Missing offloaded/restored totals in #dt-offload: ${offloadSecTxt}`);
+  assert(offloadSecTxt.includes("Offload / Restore Duty Cycle"), `Missing duty cycle KPI in #dt-offload: ${offloadSecTxt}`);
+  assert(offloadSecTxt.includes("External KV Lookup P95"), `Missing lookup P95 KPI in #dt-offload: ${offloadSecTxt}`);
+  assert(offloadSecTxt.includes("External KV Token Rate"), `Missing external KV token rate KPI in #dt-offload: ${offloadSecTxt}`);
+
+  // #dt-network assertions + jumpToSystemNode (Gb/s + zero decorative badges)
+  const netSec = findAll(tFresh, (n) => n.getAttribute("id") === "dt-network")[0];
+  assert(netSec, "Missing #dt-network in transfer page");
+  assert.strictEqual(findAll(netSec, hasBadgeClass).length, 0, "Expected zero decorative .badge elements in #dt-network");
+  const netTxt = nodeText(netSec);
+  assert(!netTxt.includes("engine_pods"), `Removed scope badge must not appear in #dt-network: ${netTxt}`);
+  assert(netTxt.includes("Kernel-Bypass RDMA"), `Expected Kernel-Bypass RDMA classification in #dt-network: ${netTxt}`);
+  assert(netTxt.includes("Gb/s") && !netTxt.includes("GB/s"), `Expected Gb/s (and zero GB/s) in #dt-network: ${netTxt}`);
+  assert(netTxt.includes("Per-Node & NIC Transfer Summary"), `Missing Per-Node & NIC table: ${netTxt}`);
+  assert(netTxt.includes("gpu-node-0") && netTxt.includes("mlx5_0"), `Missing node/NIC row: ${netTxt}`);
+  const sysNicJumpBtn = findAll(netSec, (n) => n.tagName === "BUTTON" && n.textContent.includes("View Host NICs in System"))[0];
+  assert(sysNicJumpBtn, "Missing View Host NICs in System button in #dt-network");
+
+  // Sub-category filter pills hide/show subsections, and anchor jump resets filter to All
+  const tabBar = findAll(tFresh, (n) => n.getAttribute("aria-label") === "Data transfer sub-categories")[0];
+  assert(tabBar, "Missing Data transfer sub-categories tablist");
+  const offloadPill = findAll(tabBar, (n) => n.tagName === "BUTTON" && n.textContent === "KV Tier Offload & Restore")[0];
+  assert(offloadPill, "Missing KV Tier Offload & Restore pill");
+  offloadPill.dispatchEvent("click", { target: offloadPill });
+  assert.strictEqual(nixlSec.style.display, "none", "Filtering to offload should hide #dt-nixl");
+  assert.strictEqual(offloadSec.style.display, "", "Filtering to offload should keep #dt-offload visible");
+
+  // Pure Bottlenecks omits both #b-nixl-bandwidth and #b-nixl-summary (full NIXL lives on Data Transfer -> #dt-nixl)
+  const bFresh = fresh.root.children.find((n) => n.getAttribute("data-page") === "bottlenecks");
+  assert(!findAll(bFresh, (n) => n.getAttribute("id") === "b-nixl-bandwidth")[0], "Bottlenecks must NOT render #b-nixl-bandwidth");
+  assert(!findAll(bFresh, (n) => n.getAttribute("id") === "b-nixl-summary")[0], "Pure Bottlenecks must NOT render #b-nixl-summary");
+
+  // Dark mode SVG strokes use strict 0-based sequential PALETTE on each split NIXL timeline card
+  assert(!nixlTxt.includes("NIXL Bandwidth & Transfer Latency over Time"), "Old dual-axis title must be removed");
+  const findNixlCard = (sec, title) => {
+    const head = findAll(sec, (n) => (n.className || "").split(/\s+/).includes("chart-head") && nodeText(n).includes(title))[0];
+    return head && head.parentNode ? head.parentNode : null;
+  };
+  const bwCardDark = findNixlCard(nixlSec, "NIXL Bandwidth over Time");
+  const latCardDark = findNixlCard(nixlSec, "NIXL Transfer Latency over Time");
+  assert(bwCardDark && latCardDark, "Missing split NIXL Bandwidth or Transfer Latency cards in dark mode");
+  assert(bwCardDark.parentNode === latCardDark.parentNode && (bwCardDark.parentNode.className || "").split(/\s+/).includes("grid-2"), "Split NIXL charts must sit in a .grid-2 row");
+  const darkBwStrokes = findAll(bwCardDark, (n) => n.tagName === "PATH").map((p) => p.getAttribute("stroke")).filter((s) => s && s !== "none");
+  const darkLatStrokes = findAll(latCardDark, (n) => n.tagName === "PATH").map((p) => p.getAttribute("stroke")).filter((s) => s && s !== "none");
+  assert.deepStrictEqual(darkBwStrokes, ["#4c9aff", "#2ec27e", "#f5a623"], `Dark NIXL Bandwidth strokes mismatch: ${darkBwStrokes}`);
+  assert.deepStrictEqual(darkLatStrokes, ["#4c9aff", "#2ec27e"], `Dark NIXL Latency strokes mismatch: ${darkLatStrokes}`);
+
+  // Switch to Light Mode and verify sequential PALETTE[0] + PALETTE_LINE_LIGHT[1..2] on BW and [0..1] on Latency, area fill, & zero #051C2C
+  fresh.themeBtn.dispatchEvent("click", { target: fresh.themeBtn });
+  const tLight = fresh.root.children.find((n) => n.getAttribute("data-page") === "transfer");
+  const nixlLight = findAll(tLight, (n) => n.getAttribute("id") === "dt-nixl")[0];
+  const bwCardLight = findNixlCard(nixlLight, "NIXL Bandwidth over Time");
+  const latCardLight = findNixlCard(nixlLight, "NIXL Transfer Latency over Time");
+  assert(bwCardLight && latCardLight, "Missing split NIXL Bandwidth or Transfer Latency cards in light mode");
+  const lightBwPaths = findAll(bwCardLight, (n) => n.tagName === "PATH");
+  const lightBwStrokes = lightBwPaths.map((p) => p.getAttribute("stroke")).filter((s) => s && s !== "none");
+  const lightBwFills = lightBwPaths.map((p) => p.getAttribute("fill")).filter((f) => f && f !== "none");
+  const lightLatStrokes = findAll(latCardLight, (n) => n.tagName === "PATH").map((p) => p.getAttribute("stroke")).filter((s) => s && s !== "none");
+  assert.deepStrictEqual(lightBwStrokes, ["#0095D9", "#2251FF", "#16325C"], `Light NIXL Bandwidth strokes mismatch: ${lightBwStrokes}`);
+  assert.deepStrictEqual(lightLatStrokes, ["#0095D9", "#2251FF"], `Light NIXL Latency strokes mismatch: ${lightLatStrokes}`);
+  assert(lightBwFills.includes("#0095D9") && !lightBwFills.includes("#111827"), `Light Agg BW area fill must be #0095D9 (not #111827), got: ${lightBwFills}`);
+  for (const col of lightBwStrokes.concat(lightBwFills, lightLatStrokes)) {
+    assert(!/#051c2c/i.test(col), `Forbidden #051C2C in Light Mode NIXL chart: ${col}`);
+  }
+
+  // #s-offload retains MiB/s + GB/s on offload/restore and uses Gb/s on NIXL row with zero badges
+  const sFresh = fresh.root.children.find((n) => n.getAttribute("data-page") === "serving");
+  const offloadFresh = findAll(sFresh, (n) => n.getAttribute("id") === "s-offload")[0];
+  assert.strictEqual(findAll(offloadFresh, hasBadgeClass).length, 0, "Expected zero decorative .badge elements in #s-offload");
+  const offloadTxt = nodeText(offloadFresh);
+  assert(offloadTxt.includes("MiB/s") && offloadTxt.includes("GB/s") && offloadTxt.includes("Gb/s"), `Expected MiB/s, GB/s (offload), and Gb/s (NIXL) in #s-offload: ${offloadTxt}`);
+  assert(offloadTxt.includes("Payload:"), `Expected Payload in #s-offload: ${offloadTxt}`);
+
+  // Overview evidence jump-links: Stage Breakdown -> s-latency, NIXL string & legacy b-nixl-bandwidth -> dt-nixl
+  fresh.scrolledAnchors.length = 0;
+  const ovFresh = fresh.root.children.find((n) => n.getAttribute("data-page") === "overview");
+  const evBtns = findAll(ovFresh, (n) => n.className === "evidence-btn");
+  assert.strictEqual(evBtns.length, 3);
+  evBtns[0].dispatchEvent("click", { target: evBtns[0] });
+  evBtns[1].dispatchEvent("click", { target: evBtns[1] });
+  evBtns[2].dispatchEvent("click", { target: evBtns[2] });
+  assert.deepStrictEqual(fresh.scrolledAnchors, ["s-latency", "dt-nixl", "dt-nixl"]);
+  const transferPageAfterOv = fresh.root.children.find((n) => n.getAttribute("data-page") === "transfer");
+  assert(transferPageAfterOv.className.includes("active"), "Legacy b-nixl-bandwidth evidence click must activate transfer page");
+
+  // Node drill-down from #dt-network jumps to system#y-net
+  fresh.scrolledAnchors.length = 0;
+  const netLight = findAll(tLight, (n) => n.getAttribute("id") === "dt-network")[0];
+  const nodeSysBtn = findAll(netLight, (n) => n.tagName === "BUTTON" && n.textContent.includes("View Host NICs in System"))[0];
+  nodeSysBtn.dispatchEvent("click", { target: nodeSysBtn });
+  assert(fresh.scrolledAnchors.includes("y-net"), `Expected y-net scroll on System drill-down, got: ${fresh.scrolledAnchors}`);
+
+  // Case B: Legacy pre-t145 fallback derivation on #dt-nixl (Gb/s, zero badges) + Kernel TCP/Socket Path parity on #dt-network
+  const fb = await runCase(cases.fallback);
+  const tFb = fb.root.children.find((n) => n.getAttribute("data-page") === "transfer");
+  const nixlFb = findAll(tFb, (n) => n.getAttribute("id") === "dt-nixl")[0];
+  assert(nixlFb, "Missing #dt-nixl in fallback report");
+  assert.strictEqual(findAll(nixlFb, hasBadgeClass).length, 0, "Expected zero decorative .badge elements in fallback #dt-nixl");
+  const fbTxt = nodeText(nixlFb);
+  assert(!fbTxt.includes("Derived Fallback"), `Removed Derived Fallback badge must not appear: ${fbTxt}`);
+  assert(!fbTxt.includes("TCP Fallback Suspected"), `Removed TCP Fallback Suspected badge must not appear: ${fbTxt}`);
+  assert(fbTxt.includes("slow transport path or TCP fallback") && fbTxt.includes("Gb/s"), `Expected slow_path_suspected Gb/s diagnosis: ${fbTxt}`);
+  assert(fbTxt.includes("Transport & Reliability Diagnostics"), `Expected Transport card on legacy run: ${fbTxt}`);
+  assert(fbTxt.includes("Per-pod NIXL metrics were not collected"), `Expected per-pod legacy note: ${fbTxt}`);
+  const netFb = findAll(tFb, (n) => n.getAttribute("id") === "dt-network")[0];
+  assert.strictEqual(findAll(netFb, hasBadgeClass).length, 0, "Expected zero decorative .badge elements in fallback #dt-network");
+  assert(nodeText(netFb).includes("Kernel TCP/Socket Path"), `Expected Kernel TCP/Socket Path parity in #dt-network: ${nodeText(netFb)}`);
+
+  // Case C: Aggregated run omits #b-nixl-summary and renders neutral empty state in #dt-nixl without Aggregated Topology badge
+  const agg = await runCase(cases.agg);
+  const bAgg = agg.root.children.find((n) => n.getAttribute("data-page") === "bottlenecks");
+  assert(!findAll(bAgg, (n) => n.getAttribute("id") === "b-nixl-summary")[0], "Aggregated run without NIXL must omit #b-nixl-summary");
+  const tAgg = agg.root.children.find((n) => n.getAttribute("data-page") === "transfer");
+  const nixlAgg = findAll(tAgg, (n) => n.getAttribute("id") === "dt-nixl")[0];
+  assert(nixlAgg, "Missing #dt-nixl in aggregated run");
+  assert.strictEqual(findAll(nixlAgg, hasBadgeClass).length, 0, "Expected zero decorative .badge elements in aggregated #dt-nixl");
+  const nixlAggTxt = nodeText(nixlAgg);
+  assert(!nixlAggTxt.includes("Aggregated Topology"), `Removed Aggregated Topology badge must not appear: ${nixlAggTxt}`);
+  assert(nixlAggTxt.includes("not active on aggregated deployments"), `Expected neutral aggregated empty state in #dt-nixl: ${nixlAggTxt}`);
+  const offloadAgg = findAll(tAgg, (n) => n.getAttribute("id") === "dt-offload")[0];
+  assert.strictEqual(findAll(offloadAgg, hasBadgeClass).length, 0, "Expected zero decorative .badge elements in inactive #dt-offload");
+
+  // Case D: Legacy v10 forensics payload (schema_version=10, byte-scaled GB/s without bw_unit) scales * 8 to Gb/s
+  const legacyV10 = await runCase(cases.legacy_v10);
+  const tLegacyV10 = legacyV10.root.children.find((n) => n.getAttribute("data-page") === "transfer");
+  const nixlLegacyV10 = findAll(tLegacyV10, (n) => n.getAttribute("id") === "dt-nixl")[0];
+  const v10Txt = nodeText(nixlLegacyV10);
+  assert(v10Txt.includes("114 Gb/s"), `Legacy v10 14.25 GB/s must scale * 8 to 114 Gb/s: ${v10Txt}`);
+  assert(v10Txt.includes("148.80 Gb/s"), `Legacy v10 18.6 GB/s must scale * 8 to 148.80 Gb/s: ${v10Txt}`);
+  assert(v10Txt.includes("67.20 Gb/s"), `Legacy v10 per-pod 8.4 GB/s must scale * 8 to 67.20 Gb/s: ${v10Txt}`);
+  assert(!v10Txt.includes("GB/s"), `Legacy v10 scaled output must not retain GB/s: ${v10Txt}`);
+
+  // Case E: Payload-variance healthy fallback (rising eff_bw across buckets, low concurrency, low kv_share)
+  const pvHealthy = await runCase(cases.pv_healthy);
+  const tPv = pvHealthy.root.children.find((n) => n.getAttribute("data-page") === "transfer");
+  const nixlPv = findAll(tPv, (n) => n.getAttribute("id") === "dt-nixl")[0];
+  const pvHero = findAll(nixlPv, (n) => (n.className || "").split(/\s+/).includes("hero"))[0];
+  assert(pvHero && (pvHero.className || "").includes("good"), `Payload-variance healthy must render .hero.good, got: ${pvHero && pvHero.className}`);
+  const pvTxt = nodeText(nixlPv);
+  assert(pvTxt.includes("without interconnect saturation") && pvTxt.includes("variable KV payload sizes"), `Expected payload-variance healthy narrative: ${pvTxt}`);
+  assert(pvTxt.includes("Decode prefix cache hit rate"), `Expected Decode prefix-cache recommendation: ${pvTxt}`);
+  assert(!pvTxt.includes("NIXL interconnect bandwidth saturation detected"), `Must not report saturation on payload-variance healthy: ${pvTxt}`);
+
+  // Case F: True RDMA ramp saturation fallback (degrading eff_bw across buckets)
+  const trueSat = await runCase(cases.true_sat);
+  const tSat = trueSat.root.children.find((n) => n.getAttribute("data-page") === "transfer");
+  const nixlSat = findAll(tSat, (n) => n.getAttribute("id") === "dt-nixl")[0];
+  const satHero = findAll(nixlSat, (n) => (n.className || "").split(/\s+/).includes("hero"))[0];
+  assert(satHero && (satHero.className || "").includes("crit"), `True ramp saturation must render .hero.crit, got: ${satHero && satHero.className}`);
+  const satTxt = nodeText(nixlSat);
+  assert(satTxt.includes("NIXL interconnect bandwidth saturation detected"), `Expected saturation diagnosis: ${satTxt}`);
+  assert(satTxt.includes("effective BW dropped"), `Expected effective BW drop percentage in saturation diagnosis: ${satTxt}`);
+
+  // Case G: Legacy v15 forensics payload false positive heals to healthy
+  const v15Heal = await runCase(cases.v15_self_heal);
+  const tHeal = v15Heal.root.children.find((n) => n.getAttribute("data-page") === "transfer");
+  const nixlHeal = findAll(tHeal, (n) => n.getAttribute("id") === "dt-nixl")[0];
+  const healHero = findAll(nixlHeal, (n) => (n.className || "").split(/\s+/).includes("hero"))[0];
+  assert(healHero && (healHero.className || "").includes("good"), `v15 self-heal must render .hero.good, got: ${healHero && healHero.className}`);
+  const healTxt = nodeText(nixlHeal);
+  assert(healTxt.includes("without interconnect saturation") && healTxt.includes("variable KV payload sizes"), `Expected healed payload-variance narrative: ${healTxt}`);
+  assert(healTxt.includes("Kernel-bypass RDMA transport is confirmed"), `Expected kernel-bypass note in healed narrative: ${healTxt}`);
+  assert(!healTxt.includes("stale v15"), `Stale v15 diagnosis must be replaced on self-heal: ${healTxt}`);
+
+  // Case H: Legacy v15 forensics payload true saturation stays bandwidth_saturated
+  const v15Sat = await runCase(cases.v15_true_sat);
+  const tV15Sat = v15Sat.root.children.find((n) => n.getAttribute("data-page") === "transfer");
+  const nixlV15Sat = findAll(tV15Sat, (n) => n.getAttribute("id") === "dt-nixl")[0];
+  const v15SatHero = findAll(nixlV15Sat, (n) => (n.className || "").split(/\s+/).includes("hero"))[0];
+  assert(v15SatHero && (v15SatHero.className || "").includes("warn"), `v15 true saturation must remain .hero.warn, got: ${v15SatHero && v15SatHero.className}`);
+  const v15SatTxt = nodeText(nixlV15Sat);
+  assert(v15SatTxt.includes("v15 true saturation preserved."), `Expected preserved v15 true saturation diagnosis: ${v15SatTxt}`);
+})().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});
+"""
+    proc = subprocess.run(
+        [node_bin, "-e", vm_harness, str(charts_js_path)],
+        input=json.dumps(
+            {
+                "fresh": _extract_embedded_report_json(html_fresh),
+                "fallback": _extract_embedded_report_json(html_fallback),
+                "agg": _extract_embedded_report_json(html_agg),
+                "legacy_v10": _extract_embedded_report_json(html_legacy_v10),
+                "pv_healthy": _extract_embedded_report_json(html_pv_healthy),
+                "true_sat": _extract_embedded_report_json(html_true_sat),
+                "v15_self_heal": _extract_embedded_report_json(html_v15_self_heal),
+                "v15_true_sat": _extract_embedded_report_json(html_v15_true_sat),
+            }
+        ),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, (
+        f"Node v55 Data Transfer / NIXL check failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+    )
+
+
+def test_v55_sequential_mckinsey_chart_colors_all_8_user_named(sim_env: Path) -> None:
+    """Offline v55 HTML report assigns 0-based sequential McKinsey palette colors to all 8 user-named charts in Light and Dark modes."""
+    from llm_d_lens.simulation.reporting import builder as report_builder
+    from llm_d_lens.simulation.reporting.builder import render_html_report
+
+    assert report_builder.REPORT_TEMPLATE_VERSION_MARKER == "<!-- lens-report-v79 -->"
+
+    node_bin = shutil.which("node")
+    if not node_bin:
+        pytest.skip("node binary not available")
+
+    assets_dir = importlib.resources.files("llm_d_lens.simulation.reporting").joinpath("assets")
+    charts_js_path = Path(str(assets_dir.joinpath("report_charts.js")))
+
+    task = _make_task("00000055")
+    client_series = {
+        "duration_seconds": 30.0,
+        "warmup_seconds": 5.0,
+        "bucket_seconds": 5.0,
+        "buckets": [
+            {
+                "start_seconds": 5.0,
+                "end_seconds": 10.0,
+                "mid_seconds": 7.5,
+                "throughput_rps": 10.0,
+                "goodput_rps": 9.8,
+                "output_tok_per_s": 500.0,
+                "in_flight_concurrency": 8.0,
+                "reusable_prefix_pct": 65.0,
+                "ttft_ms": {"p50": 45.0, "mean": 50.0, "p90": 80.0},
+                "tpot_ms": {"p50": 15.0, "mean": 16.0, "p90": 22.0},
+            },
+            {
+                "start_seconds": 10.0,
+                "end_seconds": 15.0,
+                "mid_seconds": 12.5,
+                "throughput_rps": 11.0,
+                "goodput_rps": 10.8,
+                "output_tok_per_s": 550.0,
+                "in_flight_concurrency": 9.0,
+                "reusable_prefix_pct": 70.0,
+                "ttft_ms": {"p50": 42.0, "mean": 48.0, "p90": 75.0},
+                "tpot_ms": {"p50": 14.0, "mean": 15.5, "p90": 21.0},
+            },
+        ],
+        "drift_histogram": [
+            {"label": "0-5ms", "count": 40},
+            {"label": "5-10ms", "count": 12},
+        ],
+        "windows": {
+            "profiling": {
+                "duration_seconds": 25.0,
+                "isl": {"p50": 512, "mean": 540, "p90": 1024},
+                "osl": {"p50": 128, "mean": 140, "p90": 256},
+            },
+        },
+        "workload": {
+            "windows": {
+                "profiling": {
+                    "summary": {
+                        "isl": {"p50": 512, "mean": 540, "p90": 1024},
+                        "osl": {"p50": 128, "mean": 140, "p90": 256},
+                    },
+                    "isl_vs_osl_buckets": [
+                        {
+                            "label": "256-512",
+                            "count": 20,
+                            "share_pct": 40.0,
+                            "osl_p50": 120.0,
+                            "osl_mean": 130.0,
+                            "osl_p90": 220.0,
+                            "ratio_p50": 0.30,
+                            "ratio_mean": 0.34,
+                        },
+                        {
+                            "label": "512-1024",
+                            "count": 30,
+                            "share_pct": 60.0,
+                            "osl_p50": 150.0,
+                            "osl_mean": 165.0,
+                            "osl_p90": 260.0,
+                            "ratio_p50": 0.22,
+                            "ratio_mean": 0.25,
+                        },
+                    ],
+                    "multi_turn": {
+                        "is_multi_turn": True,
+                        "session_count": 12,
+                        "turns_per_session_mean": 2.5,
+                        "max_turns": 4,
+                        "reusable_prefix_pct": 60.0,
+                        "reusable_prefix_tokens": 12000,
+                        "turns_distribution": [
+                            {"turns": 1, "sessions": 4, "share_pct": 33.3},
+                            {"turns": 2, "sessions": 8, "share_pct": 66.7},
+                        ],
+                        "isl_by_turn": [
+                            {"label": "Turn 1", "request_count": 12, "isl_p50": 400, "isl_mean": 420, "isl_p90": 600},
+                            {"label": "Turn 2", "request_count": 8, "isl_p50": 800, "isl_mean": 820, "isl_p90": 1000},
+                        ],
+                    },
+                },
+            },
+        },
+    }
+    sessions_summary = {
+        "available": True,
+        "correlation": {"matched_count": 12, "total_count": 12},
+        "turn_distribution": [
+            {"turns": 1, "sessions": 4},
+            {"turns": 2, "sessions": 8},
+        ],
+        "tree_depth_distribution": [
+            {"depth": 1, "sessions": 4},
+            {"depth": 2, "sessions": 8},
+        ],
+    }
+    server_telemetry = {
+        "available": True,
+        "topology_mode": "disaggregated",
+        "hardware_profiles": [{"accelerator_label": "GPU"}],
+        "per_pod": [
+            {"pod": "decode-0", "role": "decode", "gpu_power_watts": {"mean": 210.0, "max": 280.0}},
+        ],
+        "summary": {
+            "gpu_power_watts": {"mean": 210.0, "max": 280.0},
+            "engine_prompt_local_cache_tps": {"mean": 320.0},
+            "engine_prompt_external_tps": {"mean": 80.0},
+            "engine_prompt_local_compute_tps": {"mean": 600.0},
+            "engine_prompt_recomputed_tps": {"mean": 40.0},
+            "prefix_cache_hit_percent": {"mean": 32.0, "max": 45.0},
+        },
+        "series": [
+            {
+                "t": 7.5,
+                "running_requests": 8.0,
+                "waiting_requests": 1.0,
+                "input_token_rate_tps": 1040.0,
+                "output_token_rate_tps": 500.0,
+                "prefix_cache_hit_percent": 31.0,
+                "external_prefix_cache_hit_percent": 8.0,
+                "engine_prompt_local_cache_tps": 320.0,
+                "engine_prompt_external_tps": 80.0,
+                "engine_prompt_local_compute_tps": 600.0,
+                "engine_prompt_recomputed_tps": 40.0,
+                "gpu_power_watts": 205.0,
+                "gpu_utilization_percent": 78.0,
+                "kv_cache_usage_percent": 42.0,
+            },
+            {
+                "t": 12.5,
+                "running_requests": 9.0,
+                "waiting_requests": 1.0,
+                "input_token_rate_tps": 1100.0,
+                "output_token_rate_tps": 550.0,
+                "prefix_cache_hit_percent": 34.0,
+                "external_prefix_cache_hit_percent": 9.0,
+                "engine_prompt_local_cache_tps": 360.0,
+                "engine_prompt_external_tps": 90.0,
+                "engine_prompt_local_compute_tps": 610.0,
+                "engine_prompt_recomputed_tps": 40.0,
+                "gpu_power_watts": 225.0,
+                "gpu_utilization_percent": 82.0,
+                "kv_cache_usage_percent": 46.0,
+            },
+        ],
+        "system": {
+            "available": True,
+            "series": [
+                {"t": 7.5, "host_cpu_usage_percent": 40.0, "host_power_watts": 410.0, "gpu_power_watts": 205.0},
+                {"t": 12.5, "host_cpu_usage_percent": 45.0, "host_power_watts": 435.0, "gpu_power_watts": 225.0},
+            ],
+        },
+    }
+    forensics = {
+        "schema_version": 11,
+        "routing_vs_cache": {
+            "engine_cached_tok_s": 400.0,
+            "engine_fresh_tok_s": 600.0,
+            "engine_recomputed_tok_s": 40.0,
+            "epp_expected_hit_pct": 35.0,
+            "vllm_actual_hit_pct": 32.5,
+        },
+        "nixl_bandwidth": {
+            "available": True,
+            "bw_unit": "Gb/s",
+            "status": "nominal",
+            "severity": "info",
+            "summary": {
+                "agg_bw_mean_gbps": 96.0,
+                "agg_bw_peak_gbps": 120.0,
+                "effective_bw_gbps": 110.0,
+                "latency_p50_ms": 1.5,
+                "latency_p99_ms": 4.2,
+                "transfer_success_rate_pct": 100.0,
+            },
+            "series": [
+                {
+                    "t": 7.5,
+                    "agg_bw_gbps": 90.0,
+                    "effective_bw_gbps": 104.0,
+                    "container_net_dir_gbps": 3.0,
+                    "latency_p50_ms": 1.4,
+                    "latency_p99_ms": 3.9,
+                },
+                {
+                    "t": 12.5,
+                    "agg_bw_gbps": 102.0,
+                    "effective_bw_gbps": 116.0,
+                    "container_net_dir_gbps": 3.5,
+                    "latency_p50_ms": 1.6,
+                    "latency_p99_ms": 4.5,
+                },
+            ],
+            "coupling_buckets": [
+                {
+                    "label": "80-100 Gb/s",
+                    "sample_count": 10,
+                    "latency_p50_ms": 1.4,
+                    "latency_p99_ms": 3.9,
+                    "effective_bw_gbps": 104.0,
+                },
+                {
+                    "label": "100-120 Gb/s",
+                    "sample_count": 12,
+                    "latency_p50_ms": 1.6,
+                    "latency_p99_ms": 4.5,
+                    "effective_bw_gbps": 116.0,
+                },
+            ],
+            "transport_signal": {"classification": "kernel_bypass_confirmed", "kernel_net_to_nixl_ratio": 0.03},
+        },
+    }
+
+    html_out = render_html_report(
+        task,
+        client_series=client_series,
+        server_telemetry=server_telemetry,
+        sessions_summary=sessions_summary,
+        forensics=forensics,
+    )
+    assert "<!-- lens-report-v79 -->" in html_out
+    emb_payload = _extract_embedded_report_json(html_out)
+
+    vm_harness = """
+const fs = require("fs");
+const vm = require("vm");
+const assert = require("assert");
+const chartsSrc = fs.readFileSync(process.argv[1], "utf8");
+const payload = JSON.parse(fs.readFileSync(0, "utf8"));
+
+function makeNode(tag) {
+  const node = {
+    tagName: tag.toUpperCase(),
+    children: [],
+    attributes: {},
+    listeners: {},
+    style: {},
+    textContent: "",
+    className: "",
+    parentNode: null,
+    setAttribute(k, v) {
+      this.attributes[k] = String(v);
+      if (k === "class") this.className = String(v);
+    },
+    getAttribute(k) {
+      if (k === "class" && this.className) return String(this.className);
+      return Object.prototype.hasOwnProperty.call(this.attributes, k) ? this.attributes[k] : null;
+    },
+    removeAttribute(k) { delete this.attributes[k]; },
+    appendChild(child) {
+      if (child != null) {
+        if (typeof child === "string") {
+          const t = makeNode("#text");
+          t.textContent = child;
+          t.parentNode = this;
+          this.children.push(t);
+        } else {
+          child.parentNode = this;
+          this.children.push(child);
+        }
+      }
+      return child;
+    },
+    append(...items) { for (const i of items) if (i != null) this.appendChild(i); },
+    replaceChildren(...items) { this.children = []; this.append(...items); },
+    addEventListener(evt, fn) { (this.listeners[evt] = this.listeners[evt] || []).push(fn); },
+    dispatchEvent(evt, evtObj) {
+      const payloadEvt = Object.assign({ target: this, stopPropagation() {}, preventDefault() {} }, evtObj || {});
+      for (const fn of this.listeners[evt] || []) fn(payloadEvt);
+    },
+    closest() { return null; },
+    querySelectorAll() { return []; },
+    querySelector() { return null; },
+    scrollIntoView() {},
+    getBoundingClientRect() { return { left: 0, top: 0, width: 640, height: 220, right: 640, bottom: 220 }; },
+  };
+  node.classList = {
+    add(c) { const s = new Set((node.className || "").split(/\\s+/).filter(Boolean)); s.add(c); node.className = [...s].join(" "); },
+    remove(...cs) { const rm = new Set(cs); node.className = (node.className || "").split(/\\s+/).filter((c) => c && !rm.has(c)).join(" "); },
+    toggle(c, force) {
+      const s = new Set((node.className || "").split(/\\s+/).filter(Boolean));
+      const has = s.has(c);
+      const on = force === undefined ? !has : Boolean(force);
+      if (on) s.add(c); else s.delete(c);
+      node.className = [...s].join(" ");
+      return on;
+    },
+    contains(c) { return (node.className || "").split(/\\s+/).includes(c); },
+  };
+  return node;
+}
+function findAll(root, pred, out = []) {
+  if (!root || typeof root !== "object") return out;
+  if (pred(root)) out.push(root);
+  for (const ch of root.children || []) findAll(ch, pred, out);
+  return out;
+}
+function hasClass(node, cls) {
+  const cn = node.className || node.getAttribute("class") || "";
+  return cn.split(/\\s+/).includes(cls);
+}
+function domTextContent(node) {
+  if (!node || typeof node !== "object") return "";
+  if (node.tagName === "#TEXT") return String(node.textContent || "");
+  if (node.children && node.children.length > 0) return node.children.map(domTextContent).join("");
+  return String(node.textContent || "");
+}
+function findCard(root, titlePrefix) {
+  const heads = findAll(root, (n) => hasClass(n, "chart-head") && domTextContent(n).includes(titlePrefix));
+  assert(heads.length > 0 && heads[0].parentNode, `Missing chart card: ${titlePrefix}`);
+  return heads[0].parentNode;
+}
+function legendColors(container) {
+  return findAll(container, (n) => hasClass(n, "legend-swatch")).map((sw) => {
+    const st = String(sw.getAttribute("style") || "");
+    const m = st.match(/background:(#[0-9A-Fa-f]{6})/i) || st.match(/border-top:[^;]*?(#[0-9A-Fa-f]{6})/i);
+    return m ? m[1] : st;
+  });
+}
+
+(async () => {
+  const reportRoot = makeNode("main");
+  const themeToggleBtn = makeNode("button");
+  const dataScript = makeNode("script");
+  dataScript.textContent = JSON.stringify(payload);
+  const ids = {
+    "chart-tooltip": makeNode("div"),
+    "report-root": reportRoot,
+    "report-title": makeNode("span"),
+    "report-meta": makeNode("div"),
+    "status-badges": makeNode("span"),
+    "lens-report-data": dataScript,
+    "sidebar-toggle": makeNode("button"),
+    "sidebar": makeNode("aside"),
+    "theme-toggle": themeToggleBtn,
+    "print-btn": makeNode("button"),
+    "window-toggle": makeNode("div"),
+    "nav-list": makeNode("nav"),
+  };
+  const doc = {
+    documentElement: makeNode("html"),
+    body: makeNode("body"),
+    createElement: (t) => makeNode(t),
+    createElementNS: (_ns, t) => makeNode(t),
+    createTextNode: (t) => { const n = makeNode("#text"); n.textContent = String(t); return n; },
+    getElementById: (id) => ids[id] || makeNode("div"),
+    querySelectorAll: () => [],
+  };
+  doc.documentElement.setAttribute("data-theme", "dark");
+  const ctx = {
+    document: doc,
+    window: { devicePixelRatio: 1, innerWidth: 1280, innerHeight: 800, scrollY: 0, addEventListener() {}, print() {} },
+    getComputedStyle: () => ({
+      getPropertyValue: (name) => {
+        const isLight = doc.documentElement.getAttribute("data-theme") === "light";
+        if (name === "--bg-card") return isLight ? "#FFFFFF" : "#171f2c";
+        if (name === "--border") return isLight ? "#D5DCE6" : "#273244";
+        if (name === "--text-muted") return isLight ? "#5A6B7C" : "#93a4bd";
+        if (name === "--text") return isLight ? "#051C2C" : "#e6edf6";
+        return "";
+      },
+    }),
+    navigator: {},
+    TextDecoder, Uint8Array,
+    atob: (s) => Buffer.from(s, "base64").toString("binary"),
+    URL, Blob, Response,
+    DecompressionStream: globalThis.DecompressionStream,
+    ResizeObserver: undefined,
+    requestAnimationFrame: (fn) => fn(),
+    setTimeout, clearTimeout, console,
+    Math, Number, String, Array, Object, JSON, Set, Map, RegExp, Date, Error, Promise,
+    isFinite, parseFloat, parseInt,
+  };
+  ctx.window.document = doc;
+  vm.runInNewContext(chartsSrc, ctx);
+  await new Promise((r) => setTimeout(r, 20));
+
+  const DARK_PAL = ["#4c9aff", "#2ec27e", "#f5a623", "#a78bfa", "#ef5350"];
+  const LIGHT_AREA_PAL = ["#0095D9", "#2251FF", "#16325C", "#5E60CE", "#64748B"];
+  const LIGHT_LINE_PAL = ["#0095D9", "#2251FF", "#16325C", "#111827", "#5E60CE"];
+
+  function verifyAll8(mode) {
+    const areaPal = mode === "light" ? LIGHT_AREA_PAL : DARK_PAL;
+    const linePal = mode === "light" ? LIGHT_LINE_PAL : DARK_PAL;
+
+    // #1 Decode Intensity (OSL / ISL Ratio) by ISL
+    const ratioCard = findCard(reportRoot, "Decode Intensity (OSL / ISL Ratio)");
+    const ratioRects = findAll(ratioCard, (n) => n.tagName === "RECT").slice(0, 2).map((r) => r.getAttribute("fill"));
+    assert.deepStrictEqual(ratioRects, areaPal.slice(0, 2), `#1 ratio bars mismatch in ${mode}: ${ratioRects}`);
+    assert.deepStrictEqual(legendColors(ratioCard), areaPal.slice(0, 2), `#1 ratio legend mismatch in ${mode}`);
+
+    // #2 Turns per Session Distribution (Workload), Turns per Session & Conversation Tree Depth (Requests)
+    const turnsDistCard = findCard(reportRoot, "Turns per Session Distribution");
+    assert.strictEqual(findAll(turnsDistCard, (n) => n.tagName === "RECT")[0].getAttribute("fill"), areaPal[0]);
+    assert.deepStrictEqual(legendColors(turnsDistCard), [areaPal[0]]);
+
+    const rConv = findAll(reportRoot, (n) => n.getAttribute("id") === "r-conv")[0];
+    const turnsCard = findCard(rConv, "Turns per Session");
+    assert.strictEqual(findAll(turnsCard, (n) => n.tagName === "RECT")[0].getAttribute("fill"), areaPal[0]);
+    assert.deepStrictEqual(legendColors(turnsCard), [areaPal[0]]);
+
+    const depthCard = findCard(rConv, "Conversation Tree Depth");
+    assert.strictEqual(findAll(depthCard, (n) => n.tagName === "RECT")[0].getAttribute("fill"), areaPal[0]);
+    assert.deepStrictEqual(legendColors(depthCard), [areaPal[0]]);
+
+    // #3 Prompt Token Throughput: Prefix Cache vs Prefill Compute (Serving #s-latency + deduplicated #s-cache-turns summary strip inside #s-kvreuse)
+    const sCacheTurns = findAll(reportRoot, (n) => n.getAttribute("id") === "s-cache-turns")[0];
+    assert(sCacheTurns, `Missing #s-cache-turns inside #s-kvreuse in ${mode}`);
+    const promptStrip = findAll(sCacheTurns, (n) => n.getAttribute("data-prompt-summary-strip") === "true")[0];
+    assert(promptStrip, `Expected compact Prefix Cache vs Prefill Compute summary strip when #s-kvreuse time-series is present in ${mode}`);
+    assert.strictEqual(findAll(sCacheTurns, (n) => n.tagName === "SVG").length, 0, `#s-cache-turns must suppress duplicate bar chart when time-series is present in ${mode}`);
+
+    const sLat = findAll(reportRoot, (n) => n.getAttribute("id") === "s-latency")[0];
+    const sPromptCard = findCard(sLat, "Prompt Token Throughput: Prefix Cache vs Prefill Compute");
+    const sPromptFills = findAll(sPromptCard, (n) => n.tagName === "PATH" && n.getAttribute("stroke") === "none").map((p) => p.getAttribute("fill"));
+    assert.deepStrictEqual(sPromptFills, areaPal.slice(0, 2), `#3 serving areas mismatch in ${mode}: ${sPromptFills}`);
+    assert.deepStrictEqual(legendColors(sPromptCard), areaPal.slice(0, 2));
+
+    // #4 Prefix Cache Hit Rate over Time
+    const hitCard = findCard(reportRoot, "Prefix Cache Hit Rate over Time");
+    const hitFills = findAll(hitCard, (n) => n.tagName === "PATH" && n.getAttribute("stroke") === "none").map((p) => p.getAttribute("fill"));
+    assert.deepStrictEqual(hitFills, areaPal.slice(0, 4), `#4 hit rate areas mismatch in ${mode}: ${hitFills}`);
+    assert.deepStrictEqual(legendColors(hitCard), areaPal.slice(0, 4));
+
+    // #5 Prompt Token Sources over Time
+    const srcCard = findCard(reportRoot, "Prompt Token Sources over Time");
+    const srcFills = findAll(srcCard, (n) => n.tagName === "PATH" && n.getAttribute("stroke") === "none").map((p) => p.getAttribute("fill"));
+    assert.deepStrictEqual(srcFills, areaPal.slice(0, 3), `#5 token sources areas mismatch in ${mode}: ${srcFills}`);
+    assert.deepStrictEqual(legendColors(srcCard), areaPal.slice(0, 3));
+
+    // #6 Power charts (Overview Avg vs Peak, Serving Power, System Host & GPU Power)
+    const oPower = findAll(reportRoot, (n) => n.getAttribute("id") === "o-power")[0];
+    const oPowerRects = findAll(oPower, (n) => n.tagName === "RECT").slice(0, 2).map((r) => r.getAttribute("fill"));
+    assert.deepStrictEqual(oPowerRects, areaPal.slice(0, 2), `#6 overview power bars mismatch in ${mode}`);
+    assert.deepStrictEqual(legendColors(oPower), areaPal.slice(0, 2));
+
+    const sPower = findAll(reportRoot, (n) => n.getAttribute("id") === "s-power")[0];
+    const sPowerCard = findCard(sPower, "Power Draw over Time");
+    const sPowerStrokes = findAll(sPowerCard, (n) => n.tagName === "PATH").map((p) => p.getAttribute("stroke")).filter((s) => s && s !== "none");
+    assert.deepStrictEqual(sPowerStrokes, [linePal[0]], `#6 serving power stroke mismatch in ${mode}`);
+    assert.deepStrictEqual(legendColors(sPowerCard), [linePal[0]]);
+
+    const yPower = findAll(reportRoot, (n) => n.getAttribute("id") === "y-power")[0];
+    const yPowerStrokes = findAll(yPower, (n) => n.tagName === "PATH").map((p) => p.getAttribute("stroke")).filter((s) => s && s !== "none");
+    assert.deepStrictEqual(yPowerStrokes, linePal.slice(0, 2), `#6 system power strokes mismatch in ${mode}`);
+    assert.deepStrictEqual(legendColors(yPower), linePal.slice(0, 2));
+
+    // #7 NIXL Bandwidth over Time + NIXL Transfer Latency over Time + NIXL BW vs Transfer Latency Coupling
+    const nixlBwCard = findCard(reportRoot, "NIXL Bandwidth over Time");
+    const nixlBwAreaFills = findAll(nixlBwCard, (n) => n.tagName === "PATH" && n.getAttribute("stroke") === "none").map((p) => p.getAttribute("fill"));
+    const nixlBwStrokes = findAll(nixlBwCard, (n) => n.tagName === "PATH").map((p) => p.getAttribute("stroke")).filter((s) => s && s !== "none");
+    assert.deepStrictEqual(nixlBwAreaFills, [areaPal[0]], `#7 nixl bw area fill mismatch in ${mode}`);
+    assert.deepStrictEqual(nixlBwStrokes, [areaPal[0], ...linePal.slice(1, 3)], `#7 nixl bw strokes mismatch in ${mode}`);
+    assert.deepStrictEqual(legendColors(nixlBwCard), [areaPal[0], ...linePal.slice(1, 3)]);
+
+    const nixlLatCard = findCard(reportRoot, "NIXL Transfer Latency over Time");
+    const nixlLatStrokes = findAll(nixlLatCard, (n) => n.tagName === "PATH").map((p) => p.getAttribute("stroke")).filter((s) => s && s !== "none");
+    assert.deepStrictEqual(nixlLatStrokes, linePal.slice(0, 2), `#7 nixl latency strokes mismatch in ${mode}`);
+    assert.deepStrictEqual(legendColors(nixlLatCard), linePal.slice(0, 2));
+
+    const couplingCard = findCard(reportRoot, "NIXL Bandwidth vs Transfer Latency Coupling");
+    const couplingRects = findAll(couplingCard, (n) => n.tagName === "RECT").slice(0, 2).map((r) => r.getAttribute("fill"));
+    assert.deepStrictEqual(couplingRects, areaPal.slice(0, 2), `#7 coupling bars mismatch in ${mode}`);
+    assert.deepStrictEqual(legendColors(couplingCard), areaPal.slice(0, 2));
+
+    // #8 Schedule Drift Distribution
+    const driftSec = findAll(reportRoot, (n) => n.getAttribute("id") === "r-drift-hist")[0];
+    assert.strictEqual(findAll(driftSec, (n) => n.tagName === "RECT")[0].getAttribute("fill"), areaPal[0]);
+    assert.deepStrictEqual(legendColors(driftSec), [areaPal[0]]);
+  }
+
+  verifyAll8("dark");
+  themeToggleBtn.dispatchEvent("click", {});
+  assert.strictEqual(doc.documentElement.getAttribute("data-theme"), "light");
+  verifyAll8("light");
+})().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});
+"""
+    proc = subprocess.run(
+        [node_bin, "-e", vm_harness, str(charts_js_path)],
+        input=json.dumps(emb_payload),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, (
+        f"Node v55 8-chart sequential color check failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+    )
+
+
+def test_tpot_ms_unit_unification_and_slo_formatting_v56(sim_env: Path) -> None:
+    """Verify v56 offline HTML report, report_charts.js, and summary.csv unify all TPOT units to ms."""
+    from llm_d_lens.simulation.reporting import builder as report_builder
+
+    assets_dir = importlib.resources.files("llm_d_lens.simulation.reporting").joinpath("assets")
+    charts_js_path = Path(str(assets_dir.joinpath("report_charts.js")))
+    charts_js = charts_js_path.read_text(encoding="utf-8")
+    assert "ms/tok" not in charts_js
+    assert '"TPOT (ms)"' in charts_js
+
+    cs = _sample_client_series()
+    cs["buckets"] = [
+        {
+            "mid_seconds": 5.0,
+            "ttft_p50_ms": 40.0,
+            "ttft_p90_ms": 80.0,
+            "tpot_p50_ms": 11.0,
+            "tpot_p90_ms": 15.0,
+            "e2e_p50_ms": 200.0,
+            "e2e_p90_ms": 300.0,
+            "throughput_rps": 10.0,
+            "goodput_rps": 10.0,
+            "output_tok_per_s": 400.0,
+        },
+        {
+            "mid_seconds": 10.0,
+            "ttft_p50_ms": 45.0,
+            "ttft_p90_ms": 85.0,
+            "tpot_p50_ms": 12.0,
+            "tpot_p90_ms": 16.0,
+            "e2e_p50_ms": 210.0,
+            "e2e_p90_ms": 310.0,
+            "throughput_rps": 12.5,
+            "goodput_rps": 12.0,
+            "output_tok_per_s": 420.0,
+        },
+    ]
+    srv = {
+        "status": "available",
+        "available": True,
+        "topology_mode": "aggregated",
+        "step_seconds": 5,
+        "series": [
+            {
+                "timestamp": "2026-09-02T10:00:00Z",
+                "t": 0,
+                "vllm_tpot_p50_ms": 11.0,
+                "vllm_tpot_p90_ms": 15.0,
+                "vllm_ttft_p50_ms": 40.0,
+                "vllm_ttft_p90_ms": 60.0,
+                "vllm_e2e_p50_ms": 220.0,
+                "vllm_e2e_p90_ms": 310.0,
+            },
+            {
+                "timestamp": "2026-09-02T10:00:05Z",
+                "t": 5,
+                "vllm_tpot_p50_ms": 12.0,
+                "vllm_tpot_p90_ms": 16.0,
+                "vllm_ttft_p50_ms": 45.0,
+                "vllm_ttft_p90_ms": 65.0,
+                "vllm_e2e_p50_ms": 230.0,
+                "vllm_e2e_p90_ms": 320.0,
+            },
+        ],
+        "summary": {
+            "vllm_tpot_p50_ms": {"mean": 11.5},
+            "vllm_tpot_p90_ms": {"mean": 15.5},
+            "vllm_ttft_p50_ms": {"mean": 42.5},
+            "vllm_ttft_p90_ms": {"mean": 62.5},
+        },
+    }
+    csv_text = report_builder.render_summary_csv(
+        _make_task("00000056", backend_options={"tpot_slo": 0.05}),
+        client_series=cs,
+        server_telemetry=srv,
+        forensics=None,
+    )
+    rows = list(csv.reader(io.StringIO(csv_text)))
+    tpot_units = {r[3] for r in rows[1:] if r[2].startswith("tpot_")}
+    assert tpot_units == {"ms"}
+    assert "ms/tok" not in csv_text
+
+    html_50ms = render_html_report(
+        _make_task("00000057", backend_options={"ttft_slo": 0.5, "tpot_slo": 0.05, "e2e_slo": 2.0}),
+        client_series=cs,
+        server_telemetry=srv,
+        forensics={"verdict": {"code": "healthy", "label": "Healthy", "severity": "info"}},
+    )
+    html_1500ms = render_html_report(
+        _make_task("00000058", backend_options={"ttft_slo": 0.5, "tpot_slo": 1.5, "e2e_slo": 2.0}),
+        client_series=cs,
+        server_telemetry=srv,
+        forensics={"verdict": {"code": "healthy", "label": "Healthy", "severity": "info"}},
+    )
+    for html_doc in (html_50ms, html_1500ms):
+        assert report_builder.REPORT_TEMPLATE_VERSION_MARKER == "<!-- lens-report-v79 -->"
+        assert "<!-- lens-report-v79 -->" in html_doc
+        assert "ms/tok" not in html_doc
+
+    emb_50 = _extract_embedded_report_json(html_50ms)
+    emb_1500 = _extract_embedded_report_json(html_1500ms)
+    node_bin = shutil.which("node")
+    assert node_bin is not None, "Node.js is required to verify report_charts.js TPOT SLO formatting"
+
+    vm_harness = r"""
+const fs = require("fs");
+const vm = require("vm");
+const assert = require("assert");
+const cases = JSON.parse(fs.readFileSync(0, "utf8"));
+const rawSrc = fs.readFileSync(process.argv[1], "utf8").replace(
+  /\}\)\(\);\s*$/,
+  "\nglobalThis.__testExports = { tpotFmt, HELP_TEXTS, HELP_FORMULAS };\n})();\n"
+);
+
+function findAll(root, pred, out = []) {
+  if (!root) return out;
+  if (pred(root)) out.push(root);
+  for (const c of root.children || []) findAll(c, pred, out);
+  return out;
+}
+function nodeText(n) {
+  if (!n) return "";
+  if (n.tagName === "#TEXT") return n.textContent || "";
+  if (n.children && n.children.length) return n.children.map(nodeText).join("");
+  return n.textContent || "";
+}
+function makeNode(tag, text) {
+  const listeners = {};
+  const attrs = {};
+  const node = {
+    tagName: String(tag || "div").toUpperCase(),
+    parentNode: null,
+    children: [],
+    style: {},
+    className: "",
+    textContent: text || "",
+    clientWidth: 640,
+    classList: {
+      add(c) { node.className = Array.from(new Set([...(node.className || "").split(/\s+/).filter(Boolean), c])).join(" "); },
+      remove(c) { node.className = (node.className || "").split(/\s+/).filter((x) => x && x !== c).join(" "); },
+      toggle(c, f) { if (f) node.classList.add(c); else node.classList.remove(c); },
+    },
+    setAttribute(k, v) { attrs[k] = String(v); if (k === "class") node.className = String(v); },
+    getAttribute(k) {
+      if (k === "class") return node.className;
+      if (k === "id") return attrs.id ?? null;
+      return attrs[k] ?? null;
+    },
+    removeAttribute(k) { delete attrs[k]; },
+    appendChild(c) {
+      if (c != null) {
+        if (typeof c === "string") {
+          const t = makeNode("#text", c);
+          t.parentNode = node;
+          node.children.push(t);
+        } else {
+          c.parentNode = node;
+          node.children.push(c);
+        }
+      }
+      return c;
+    },
+    append(...items) { for (const i of items) if (i != null) node.appendChild(i); },
+    replaceChildren(...items) { node.children = []; node.append(...items); },
+    addEventListener(ev, fn) { (listeners[ev] = listeners[ev] || []).push(fn); },
+    dispatchEvent(ev, evtObj) { for (const fn of listeners[ev] || []) fn(evtObj || { target: node }); },
+    closest() { return null; },
+    querySelectorAll(sel) {
+      const targetTag = String(sel || "").toUpperCase();
+      return findAll(node, (c) => c !== node && c.tagName === targetTag);
+    },
+    getBoundingClientRect() { return { left: 0, top: 0, bottom: 10, width: 640, height: 220 }; },
+  };
+  return node;
+}
+
+async function runCase(payload) {
+  const ids = {
+    "chart-tooltip": makeNode("div"),
+    "report-root": makeNode("main"),
+    "report-title": makeNode("span"),
+    "report-meta": makeNode("div"),
+    "status-badges": makeNode("span"),
+    "lens-report-data": makeNode("script", JSON.stringify(payload)),
+    "sidebar-toggle": makeNode("button"),
+    "sidebar": makeNode("aside"),
+    "theme-toggle": makeNode("button"),
+    "print-btn": makeNode("button"),
+    "window-toggle": makeNode("div"),
+    "nav-list": makeNode("nav"),
+  };
+  const document = {
+    documentElement: makeNode("html"),
+    getElementById(id) { return ids[id] || makeNode("div"); },
+    createElement(tag) { return makeNode(tag); },
+    createElementNS(_ns, tag) { return makeNode(tag); },
+    createTextNode(txt) { return makeNode("#text", txt); },
+    querySelectorAll() { return []; },
+  };
+  const context = {
+    console,
+    document,
+    window: { devicePixelRatio: 1, innerWidth: 1280, innerHeight: 800, print() {} },
+    getComputedStyle: () => ({ getPropertyValue: () => "#93a4bd" }),
+    URL, Blob, Response, DecompressionStream: globalThis.DecompressionStream, atob,
+  };
+  vm.runInNewContext(rawSrc, context);
+  await new Promise((r) => setTimeout(r, 20));
+  return { root: ids["report-root"], ex: context.__testExports };
+}
+
+(async () => {
+  const r50 = await runCase(cases.slo50);
+  assert(r50.ex.HELP_TEXTS["TPOT (ms)"] && !r50.ex.HELP_TEXTS["TPOT (ms/tok)"]);
+  assert(r50.ex.HELP_FORMULAS["TPOT (ms)"] && !r50.ex.HELP_FORMULAS["TPOT (ms/tok)"]);
+  assert.strictEqual(r50.ex.tpotFmt(1500), "1,500 ms");
+
+  function checkTpotSlo(root, expectedLabel, expectedLegend) {
+    const oPerf = findAll(root, (n) => n.getAttribute("id") === "o-perf")[0];
+    const sLat = findAll(root, (n) => n.getAttribute("id") === "s-latency")[0];
+    const sLatCard = findAll(sLat, (n) => nodeText(n).includes("Server Latency Percentiles over Time"))
+      .find((n) => findAll(n, (c) => c.tagName === "BUTTON" && !(c.className || "").split(/\s+/).includes("chart-zoom-btn")).length === 3);
+    for (const card of [oPerf, sLatCard]) {
+      const tpotBtn = findAll(card, (c) => c.tagName === "BUTTON" && nodeText(c) === "TPOT")[0];
+      tpotBtn.dispatchEvent("click", {});
+      const texts = findAll(card, (c) => c.tagName === "TEXT").map(nodeText);
+      assert(texts.includes(expectedLabel), `Expected ${expectedLabel} in ${JSON.stringify(texts)}`);
+      const legends = findAll(card, (c) => (c.className || "").split(/\s+/).includes("legend-item")).map(nodeText);
+      assert(legends.some((l) => l.includes(expectedLegend)), `Expected ${expectedLegend} in ${JSON.stringify(legends)}`);
+    }
+    const allText = nodeText(root);
+    assert(!allText.includes("ms/tok"), "Rendered DOM must not contain ms/tok");
+  }
+
+  checkTpotSlo(r50.root, "SLO: 50 ms", "TPOT SLO (50 ms)");
+  const r1500 = await runCase(cases.slo1500);
+  checkTpotSlo(r1500.root, "SLO: 1,500 ms", "TPOT SLO (1,500 ms)");
+})().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});
+"""
+    proc = subprocess.run(
+        [node_bin, "-e", vm_harness, str(charts_js_path)],
+        input=json.dumps({"slo50": emb_50, "slo1500": emb_1500}),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, (
+        f"Node v56 TPOT ms unification check failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+    )
+
+
+def test_v57_threshold_lines_dark_gray_regression() -> None:
+    """Offline v57 report renders all threshold/SLO/configured/KV-90% lines, inline labels, and legend swatches in dark gray."""
+    from llm_d_lens.simulation.reporting import builder as report_builder
+    from llm_d_lens.simulation.reporting.builder import render_html_report
+
+    assert report_builder.REPORT_TEMPLATE_VERSION_MARKER == "<!-- lens-report-v79 -->"
+
+    node_bin = shutil.which("node")
+    assert node_bin is not None, "Node.js is required to validate report_charts.js threshold styling"
+
+    assets_dir = importlib.resources.files("llm_d_lens.simulation.reporting").joinpath("assets")
+    charts_js_path = Path(str(assets_dir.joinpath("report_charts.js")))
+
+    task = _make_task(
+        "00000057",
+        backend_options={
+            "warmup_seconds": 5.0,
+            "ttft_slo": 0.5,
+            "tpot_slo": 0.05,
+            "e2e_slo": 2.0,
+            "concurrency": 16,
+            "collect_server_telemetry": True,
+        },
+    )
+    cs = {
+        "schema_version": 1,
+        "warmup_seconds": 5.0,
+        "duration_seconds": 20.0,
+        "bucket_seconds": 5.0,
+        "buckets": [
+            {
+                "mid_seconds": 2.5,
+                "arrived_rps": 10.0,
+                "throughput_rps": 9.0,
+                "goodput_rps": 8.0,
+                "output_tok_per_s": 320.0,
+                "in_flight_concurrency": 10.0,
+                "ttft": {"min": 80.0, "p50": 180.0, "mean": 200.0, "p90": 350.0, "p99": 480.0, "max": 600.0},
+                "tpot": {"min": 10.0, "p50": 25.0, "mean": 28.0, "p90": 42.0, "p99": 60.0, "max": 75.0},
+            },
+            {
+                "mid_seconds": 7.5,
+                "arrived_rps": 12.0,
+                "throughput_rps": 11.0,
+                "goodput_rps": 10.0,
+                "output_tok_per_s": 380.0,
+                "in_flight_concurrency": 14.0,
+                "ttft": {"min": 90.0, "p50": 190.0, "mean": 210.0, "p90": 360.0, "p99": 510.0, "max": 640.0},
+                "tpot": {"min": 12.0, "p50": 28.0, "mean": 30.0, "p90": 45.0, "p99": 65.0, "max": 80.0},
+            },
+        ],
+        "cdf": {
+            "quantiles": [0, 50, 90, 100],
+            "ttft_ms": [80.0, 185.0, 355.0, 640.0],
+            "tpot_ms": [10.0, 26.5, 43.5, 80.0],
+            "e2e_ms": [250.0, 750.0, 1450.0, 2200.0],
+        },
+        "windows": {
+            "profiling": {
+                "total_requests": 80,
+                "successful_requests": 80,
+                "failed_requests": 0,
+                "good_requests": 75,
+                "error_rate_pct": 0.0,
+                "throughput_rps": 10.0,
+                "goodput_rps": 9.0,
+                "output_tok_per_s": 350.0,
+            },
+            "full": {
+                "total_requests": 80,
+                "successful_requests": 80,
+                "failed_requests": 0,
+                "good_requests": 75,
+                "error_rate_pct": 0.0,
+                "throughput_rps": 10.0,
+                "goodput_rps": 9.0,
+                "output_tok_per_s": 350.0,
+            },
+        },
+    }
+    st = {
+        "available": True,
+        "topology_mode": "aggregated",
+        "pods": ["vllm-pod-0"],
+        "summary": {
+            "kv_cache_usage_percent": {"mean": 72.5, "max": 94.0},
+            "running_requests": {"mean": 10.0, "max": 14.0},
+            "waiting_requests": {"mean": 2.0, "max": 4.0},
+        },
+        "series": [
+            {
+                "t": 2.5,
+                "running_requests": 10.0,
+                "waiting_requests": 1.0,
+                "kv_cache_usage_percent": 55.0,
+                "vllm_ttft_p50_ms": 180.0,
+                "vllm_ttft_p90_ms": 340.0,
+            },
+            {
+                "t": 7.5,
+                "running_requests": 14.0,
+                "waiting_requests": 4.0,
+                "kv_cache_usage_percent": 94.0,
+                "vllm_ttft_p50_ms": 220.0,
+                "vllm_ttft_p90_ms": 400.0,
+            },
+        ],
+    }
+    forensics = {
+        "schema_version": 1,
+        "telemetry_scope": "server_and_client",
+        "verdict": {
+            "severity": "warning",
+            "code": "KV_PRESSURE",
+            "label": "KV Pressure",
+            "slo": {"ttft_s": 0.5, "tpot_ms": 50.0, "e2e_s": 2.0},
+        },
+        "timeline_buckets": [
+            {
+                "bucket_index": 0,
+                "start_seconds": 0.0,
+                "end_seconds": 5.0,
+                "roles": {
+                    "worker": {
+                        "status": "queueing",
+                        "running": 10,
+                        "waiting": 2,
+                        "kv_cache_pct": 55.0,
+                        "preemptions": 0,
+                        "failed_requests": 0,
+                    }
+                },
+            },
+            {
+                "bucket_index": 1,
+                "start_seconds": 5.0,
+                "end_seconds": 10.0,
+                "roles": {
+                    "worker": {
+                        "status": "kv_pressure",
+                        "running": 14,
+                        "waiting": 4,
+                        "kv_cache_pct": 94.0,
+                        "preemptions": 1,
+                        "failed_requests": 0,
+                    }
+                },
+            },
+        ],
+    }
+
+    html_out = render_html_report(task, client_series=cs, server_telemetry=st, forensics=forensics)
+    assert "<!-- lens-report-v79 -->" in html_out
+    emb_payload = _extract_embedded_report_json(html_out)
+
+    vm_harness = r"""
+const fs = require("fs");
+const vm = require("vm");
+const assert = require("assert");
+const payload = JSON.parse(fs.readFileSync(0, "utf8"));
+const chartsSrc = fs.readFileSync(process.argv[1], "utf8").replace(
+  /\}\)\(\);\s*$/,
+  "\nglobalThis.__testExports = { HELP_TEXTS, activeThresholdColor, activeStatusColors };\n})();\n"
+);
+
+function makeNode(tag) {
+  const node = {
+    tagName: tag.toUpperCase(),
+    children: [],
+    attributes: {},
+    listeners: {},
+    style: {},
+    textContent: "",
+    className: "",
+    parentNode: null,
+    setAttribute(k, v) {
+      this.attributes[k] = String(v);
+      if (k === "class") this.className = String(v);
+    },
+    getAttribute(k) {
+      if (k === "class" && this.className) return String(this.className);
+      return Object.prototype.hasOwnProperty.call(this.attributes, k) ? this.attributes[k] : null;
+    },
+    removeAttribute(k) { delete this.attributes[k]; },
+    appendChild(child) {
+      if (child != null) {
+        if (typeof child === "string") {
+          const t = makeNode("#text");
+          t.textContent = child;
+          t.parentNode = this;
+          this.children.push(t);
+        } else {
+          child.parentNode = this;
+          this.children.push(child);
+        }
+      }
+      return child;
+    },
+    append(...items) { for (const i of items) if (i != null) this.appendChild(i); },
+    replaceChildren(...items) { this.children = []; this.append(...items); },
+    addEventListener(evt, fn) { (this.listeners[evt] = this.listeners[evt] || []).push(fn); },
+    dispatchEvent(evt, evtObj) {
+      const ev = Object.assign({ target: this, stopPropagation() {}, preventDefault() {} }, evtObj || {});
+      for (const fn of this.listeners[evt] || []) fn(ev);
+    },
+    closest() { return null; },
+    querySelectorAll() { return []; },
+    querySelector() { return null; },
+    scrollIntoView() {},
+    getBoundingClientRect() { return { left: 0, top: 0, width: 640, height: 220, right: 640, bottom: 220 }; },
+  };
+  node.classList = {
+    add(c) { const s = new Set((node.className || "").split(/\s+/).filter(Boolean)); s.add(c); node.className = [...s].join(" "); },
+    remove(...cs) { const rm = new Set(cs); node.className = (node.className || "").split(/\s+/).filter((c) => c && !rm.has(c)).join(" "); },
+    toggle(c, force) {
+      const s = new Set((node.className || "").split(/\s+/).filter(Boolean));
+      const has = s.has(c);
+      const on = force === undefined ? !has : Boolean(force);
+      if (on) s.add(c); else s.delete(c);
+      node.className = [...s].join(" ");
+      return on;
+    },
+    contains(c) { return (node.className || "").split(/\s+/).includes(c); },
+  };
+  return node;
+}
+function findAll(root, pred, out = []) {
+  if (!root || typeof root !== "object") return out;
+  if (pred(root)) out.push(root);
+  for (const ch of root.children || []) findAll(ch, pred, out);
+  return out;
+}
+function hasClass(node, cls) {
+  const cn = node.className || node.getAttribute("class") || "";
+  return cn.split(/\s+/).includes(cls);
+}
+function domTextContent(node) {
+  if (!node || typeof node !== "object") return "";
+  if (node.tagName === "#TEXT") return String(node.textContent || "");
+  if (node.children && node.children.length > 0) return node.children.map(domTextContent).join("");
+  return String(node.textContent || "");
+}
+
+(async () => {
+  const reportRoot = makeNode("main");
+  const themeToggleBtn = makeNode("button");
+  const dataScript = makeNode("script");
+  dataScript.textContent = JSON.stringify(payload);
+  const ids = {
+    "chart-tooltip": makeNode("div"),
+    "report-root": reportRoot,
+    "report-title": makeNode("span"),
+    "report-meta": makeNode("div"),
+    "status-badges": makeNode("span"),
+    "lens-report-data": dataScript,
+    "sidebar-toggle": makeNode("button"),
+    "sidebar": makeNode("aside"),
+    "theme-toggle": themeToggleBtn,
+    "print-btn": makeNode("button"),
+    "window-toggle": makeNode("div"),
+    "nav-list": makeNode("nav"),
+  };
+  const doc = {
+    documentElement: makeNode("html"),
+    body: makeNode("body"),
+    createElement: (t) => makeNode(t),
+    createElementNS: (_ns, t) => makeNode(t),
+    createTextNode: (t) => { const n = makeNode("#text"); n.textContent = String(t); return n; },
+    getElementById: (id) => ids[id] || makeNode("div"),
+    querySelectorAll: () => [],
+  };
+  doc.documentElement.setAttribute("data-theme", "dark");
+  const ctx = {
+    document: doc,
+    window: { devicePixelRatio: 1, innerWidth: 1280, innerHeight: 800, scrollY: 0, addEventListener() {}, print() {} },
+    getComputedStyle: () => ({
+      getPropertyValue: (name) => {
+        const isLight = doc.documentElement.getAttribute("data-theme") === "light";
+        if (name === "--bg-card") return isLight ? "#FFFFFF" : "#171f2c";
+        if (name === "--border") return isLight ? "#D5DCE6" : "#273244";
+        if (name === "--text-muted") return isLight ? "#5A6B7C" : "#93a4bd";
+        if (name === "--text") return isLight ? "#051C2C" : "#e6edf6";
+        return "";
+      },
+    }),
+    navigator: {},
+    TextDecoder, Uint8Array,
+    atob: (s) => Buffer.from(s, "base64").toString("binary"),
+    URL, Blob, Response,
+    DecompressionStream: globalThis.DecompressionStream,
+    ResizeObserver: undefined,
+    requestAnimationFrame: (fn) => fn(),
+    setTimeout, clearTimeout, console,
+    Math, Number, String, Array, Object, JSON, Set, Map, RegExp, Date, Error, Promise,
+    isFinite, parseFloat, parseInt,
+  };
+  ctx.window.document = doc;
+  vm.runInNewContext(chartsSrc, ctx);
+  await new Promise((r) => setTimeout(r, 20));
+  const ex = ctx.__testExports;
+
+  // Verify updated help text no longer refers to red lines
+  assert(ex.HELP_TEXTS["HBM KV Cache Usage over Time"].includes("dark gray dashed threshold line"));
+  assert(!ex.HELP_TEXTS["HBM KV Cache Usage over Time"].includes("red line"));
+  assert(ex.HELP_TEXTS["r-cdf"].includes("dark gray dashed SLO line"));
+  assert(!ex.HELP_TEXTS["r-cdf"].includes("red SLO line"));
+  assert(ex.HELP_TEXTS["TTFT (ms)"].includes("dark gray dashed SLO line"));
+  assert(!ex.HELP_TEXTS["TTFT (ms)"].includes("dashed red line"));
+
+  function findLegendSwatchStyle(section, labelSub) {
+    const items = findAll(section, (n) => hasClass(n, "legend-item") && domTextContent(n).includes(labelSub));
+    assert(items.length >= 1, `Missing legend item containing '${labelSub}'`);
+    const sw = findAll(items[0], (n) => hasClass(n, "legend-swatch"))[0];
+    assert(sw, `Missing legend-swatch for '${labelSub}'`);
+    return String(sw.getAttribute("style") || "");
+  }
+
+  function verifyMode(mode) {
+    const isLight = mode === "light";
+    const expected = isLight ? "#475569" : "#94a3b8";
+    assert.strictEqual(ex.activeThresholdColor(), expected, `activeThresholdColor mismatch in ${mode}`);
+    assert.strictEqual(ex.activeStatusColors().slo, expected, `statusColors.slo mismatch in ${mode}`);
+    assert.strictEqual(ex.activeStatusColors().kv_pressure, isLight ? "#16325C" : "#fb923c", `kv_pressure state color must stay unchanged in ${mode}`);
+
+    // 1. Overview #o-perf SLO line + inline label + legend dashed swatch
+    const perfSec = findAll(reportRoot, (n) => n.getAttribute("id") === "o-perf")[0];
+    const perfSloLine = findAll(perfSec, (n) => n.tagName === "LINE" && n.getAttribute("data-slo-line") === "true")[0];
+    assert(perfSloLine, `Missing #o-perf SLO line in ${mode}`);
+    assert.strictEqual(perfSloLine.getAttribute("stroke"), expected, `#o-perf SLO stroke mismatch in ${mode}`);
+    const perfSloLbl = findAll(perfSec, (n) => n.tagName === "TEXT" && domTextContent(n).startsWith("SLO:"))[0];
+    assert(perfSloLbl, `Missing #o-perf SLO inline label in ${mode}`);
+    assert.strictEqual(perfSloLbl.getAttribute("fill"), expected, `#o-perf SLO label fill mismatch in ${mode}`);
+    assert(findLegendSwatchStyle(perfSec, "SLO (").includes(`border-top:2px dashed ${expected}`), `#o-perf SLO legend swatch mismatch in ${mode}`);
+
+    // 2. Overview #o-conc Configured Concurrency refLine + inline label + legend dashed swatch
+    const concSec = findAll(reportRoot, (n) => n.getAttribute("id") === "o-conc")[0];
+    const concRefLine = findAll(concSec, (n) => n.tagName === "LINE" && n.getAttribute("data-ref-line") === "configured-concurrency")[0];
+    assert(concRefLine, `Missing #o-conc refLine in ${mode}`);
+    assert.strictEqual(concRefLine.getAttribute("stroke"), expected, `#o-conc refLine stroke mismatch in ${mode}`);
+    const concRefLbl = findAll(concSec, (n) => n.tagName === "TEXT" && domTextContent(n).startsWith("Configured:"))[0];
+    assert(concRefLbl, `Missing #o-conc refLine inline label in ${mode}`);
+    assert.strictEqual(concRefLbl.getAttribute("fill"), expected, `#o-conc refLine label fill mismatch in ${mode}`);
+    assert(findLegendSwatchStyle(concSec, "Configured Concurrency").includes(`border-top:2px dashed ${expected}`), `#o-conc legend swatch mismatch in ${mode}`);
+
+    // 3. Serving (#s-saturation) RoleSaturationChartSVG kv-90-threshold line + label + legend dashed swatch
+    const btlPage = findAll(reportRoot, (n) => n.getAttribute("id") === "s-saturation")[0];
+    const kv90Line = findAll(btlPage, (n) => n.tagName === "LINE" && n.getAttribute("data-ref-line") === "kv-90-threshold")[0];
+    assert(kv90Line, `Missing kv-90-threshold line in ${mode}`);
+    assert.strictEqual(kv90Line.getAttribute("stroke"), expected, `kv-90-threshold stroke mismatch in ${mode}`);
+    const kv90Lbl = findAll(btlPage, (n) => n.tagName === "TEXT" && domTextContent(n) === "KV 90%")[0];
+    assert(kv90Lbl, `Missing KV 90% inline label in ${mode}`);
+    assert.strictEqual(kv90Lbl.getAttribute("fill"), expected, `KV 90% label fill mismatch in ${mode}`);
+    assert(findLegendSwatchStyle(btlPage, "KV 90% Threshold").includes(`border-top:2px dashed ${expected}`), `KV 90% Threshold legend swatch mismatch in ${mode}`);
+
+    // 4. Serving HBM KV Cache Usage 90% threshold line + inline label + legend dashed swatch
+    const sCache = findAll(reportRoot, (n) => n.getAttribute("id") === "s-cache")[0];
+    assert(sCache, `Missing #s-cache in ${mode}`);
+    const cacheSloLine = findAll(sCache, (n) => n.tagName === "LINE" && n.getAttribute("data-slo-line") === "true")[0];
+    assert(cacheSloLine, `Missing #s-cache 90% threshold line in ${mode}`);
+    assert.strictEqual(cacheSloLine.getAttribute("stroke"), expected, `#s-cache threshold stroke mismatch in ${mode}`);
+    const cacheLbl = findAll(sCache, (n) => n.tagName === "TEXT" && domTextContent(n) === "Threshold: 90%")[0];
+    assert(cacheLbl, `Missing #s-cache Threshold: 90% label in ${mode}`);
+    assert.strictEqual(cacheLbl.getAttribute("fill"), expected, `#s-cache threshold label fill mismatch in ${mode}`);
+    assert(findLegendSwatchStyle(sCache, "Pressure Threshold (90%)").includes(`border-top:2px dashed ${expected}`), `#s-cache threshold legend swatch mismatch in ${mode}`);
+
+    // 5. Requests CdfChart xSlo lines (TTFT, TPOT, E2E)
+    const rCdf = findAll(reportRoot, (n) => n.getAttribute("id") === "r-cdf")[0];
+    assert(rCdf, `Missing #r-cdf in ${mode}`);
+    const cdfSloLines = findAll(rCdf, (n) => n.tagName === "LINE" && n.getAttribute("data-slo-line") === "true");
+    assert.strictEqual(cdfSloLines.length, 3, `Expected 3 CdfChart xSlo lines in ${mode}, got ${cdfSloLines.length}`);
+    for (const ln of cdfSloLines) {
+      assert.strictEqual(ln.getAttribute("stroke"), expected, `CdfChart xSlo stroke mismatch in ${mode}`);
+    }
+  }
+
+  verifyMode("dark");
+  themeToggleBtn.dispatchEvent("click", {});
+  assert.strictEqual(doc.documentElement.getAttribute("data-theme"), "light");
+  verifyMode("light");
+  themeToggleBtn.dispatchEvent("click", {});
+  assert.strictEqual(doc.documentElement.getAttribute("data-theme"), "dark");
+  verifyMode("dark");
+})().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});
+"""
+    proc = subprocess.run(
+        [node_bin, "-e", vm_harness, str(charts_js_path)],
+        input=json.dumps(emb_payload),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, (
+        f"Node v57 dark-gray threshold check failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+    )
+
+
+def test_v58_overview_kpis_goodput_and_cached_input_token_share() -> None:
+    """Offline v58 report renders 8 KPI cards in #o-kpis with active-window Goodput and window/PD-aware Cached Input Token Share."""
+    from llm_d_lens.simulation.reporting import builder as report_builder
+    from llm_d_lens.simulation.reporting.builder import render_html_report
+
+    assert report_builder.REPORT_TEMPLATE_VERSION_MARKER == "<!-- lens-report-v79 -->"
+
+    node_bin = shutil.which("node")
+    assert node_bin is not None, "Node.js is required to validate report_charts.js #o-kpis behavior"
+
+    assets_dir = importlib.resources.files("llm_d_lens.simulation.reporting").joinpath("assets")
+    charts_js_path = Path(str(assets_dir.joinpath("report_charts.js")))
+    charts_js = charts_js_path.read_text(encoding="utf-8")
+    o_kpis_src = charts_js[charts_js.index("function renderOverview(") : charts_js.index('makeSection("o-kpis"')]
+    assert o_kpis_src.index('kpiTile("Cached Input Token Share"') < o_kpis_src.index('kpiTile("Peak KV Cache Usage"')
+
+    task = _make_task(
+        "00000058",
+        backend_options={
+            "warmup_seconds": 5.0,
+            "ttft_slo": 0.5,
+            "tpot_slo": 0.05,
+            "e2e_slo": 2.0,
+            "collect_server_telemetry": True,
+        },
+    )
+    cs_agg = {
+        "schema_version": 1,
+        "warmup_seconds": 5.0,
+        "drain_start_seconds": 15.0,
+        "duration_seconds": 20.0,
+        "bucket_seconds": 5.0,
+        "buckets": [
+            {"mid_seconds": 2.5, "throughput_rps": 6.0, "goodput_rps": 5.0, "output_tok_per_s": 200.0},
+            {"mid_seconds": 7.5, "throughput_rps": 12.0, "goodput_rps": 11.5, "output_tok_per_s": 480.0},
+            {"mid_seconds": 12.5, "throughput_rps": 12.0, "goodput_rps": 11.5, "output_tok_per_s": 480.0},
+        ],
+        "windows": {
+            "profiling": {
+                "duration_seconds": 10.0,
+                "total_requests": 120,
+                "good_requests": 115,
+                "failed_requests": 0,
+                "error_rate_pct": 0.0,
+                "throughput_rps": 12.0,
+                "goodput_rps": 11.5,
+                "output_tok_per_s": 480.0,
+                "ttft_ms": {"p50_ms": 120.0, "p90_ms": 240.0, "p99_ms": 310.0},
+                "tpot_ms": {"p50_ms": 22.0, "p90_ms": 35.0, "p99_ms": 48.0},
+            },
+            "full": {
+                "duration_seconds": 20.0,
+                "total_requests": 180,
+                "good_requests": 160,
+                "failed_requests": 2,
+                "error_rate_pct": 1.11,
+                "throughput_rps": 9.0,
+                "goodput_rps": 8.0,
+                "output_tok_per_s": 360.0,
+                "ttft_ms": {"p50_ms": 180.0, "p90_ms": 410.0, "p99_ms": 590.0},
+                "tpot_ms": {"p50_ms": 25.0, "p90_ms": 40.0, "p99_ms": 55.0},
+            },
+        },
+    }
+    st_agg = {
+        "available": True,
+        "topology_mode": "aggregated",
+        "step_seconds": 5.0,
+        "pods": ["vllm-worker-0"],
+        "summary": {
+            "kv_cache_usage_percent": {"mean": 55.0, "max": 72.0},
+            "prefix_cache_hit_percent": {"mean": 50.0, "max": 80.0},
+        },
+        "series": [
+            {
+                "t": 2.5,
+                "engine_prompt_local_cache_tps": 0.0,
+                "engine_prompt_external_tps": 0.0,
+                "engine_prompt_local_compute_tps": 100.0,
+                "prefix_cache_hit_percent": 0.0,
+                "kv_cache_usage_percent": 30.0,
+            },
+            {
+                "t": 7.5,
+                "engine_prompt_local_cache_tps": 60.0,
+                "engine_prompt_external_tps": 20.0,
+                "engine_prompt_local_compute_tps": 20.0,
+                "prefix_cache_hit_percent": 60.0,
+                "kv_cache_usage_percent": 60.0,
+            },
+            {
+                "t": 12.5,
+                "engine_prompt_local_cache_tps": 60.0,
+                "engine_prompt_external_tps": 20.0,
+                "engine_prompt_local_compute_tps": 20.0,
+                "prefix_cache_hit_percent": 60.0,
+                "kv_cache_usage_percent": 72.0,
+            },
+            {
+                "t": 17.5,
+                "engine_prompt_local_cache_tps": 0.0,
+                "engine_prompt_external_tps": 0.0,
+                "engine_prompt_local_compute_tps": 100.0,
+                "prefix_cache_hit_percent": 0.0,
+                "kv_cache_usage_percent": 20.0,
+            },
+        ],
+    }
+    forensics = {
+        "schema_version": 12,
+        "telemetry_scope": "server_and_client",
+        "verdict": {
+            "severity": "info",
+            "code": "HEALTHY",
+            "label": "Healthy",
+            "attainment_pct": 95.8,
+            "goodput_rps": 11.5,
+            "goodput_per_hr": 41400,
+        },
+    }
+
+    html_out = render_html_report(task, client_series=cs_agg, server_telemetry=st_agg, forensics=forensics)
+    assert "<!-- lens-report-v79 -->" in html_out
+    assert "grid-kpis.grid-kpis-4" in html_out
+    emb_agg = _extract_embedded_report_json(html_out)
+
+    vm_harness = r"""
+const fs = require("fs");
+const vm = require("vm");
+const assert = require("assert");
+const chartsSrc = fs.readFileSync(process.argv[1], "utf8").replace(
+  /\}\)\(\);\s*$/,
+  "\nglobalThis.__testExports = { HELP_TEXTS, HELP_FORMULAS, resolveCachedInputTokenShare };\n})();\n"
+);
+const aggPayload = JSON.parse(fs.readFileSync(0, "utf8"));
+
+function makeNode(tag) {
+  const node = {
+    tagName: tag.toUpperCase(),
+    children: [],
+    attributes: {},
+    listeners: {},
+    style: {},
+    textContent: "",
+    className: "",
+    parentNode: null,
+    setAttribute(k, v) {
+      this.attributes[k] = String(v);
+      if (k === "class") this.className = String(v);
+    },
+    getAttribute(k) {
+      if (k === "class" && this.className) return String(this.className);
+      return Object.prototype.hasOwnProperty.call(this.attributes, k) ? this.attributes[k] : null;
+    },
+    removeAttribute(k) { delete this.attributes[k]; },
+    appendChild(child) {
+      if (child != null) {
+        if (typeof child === "string") {
+          const t = makeNode("#text");
+          t.textContent = child;
+          t.parentNode = this;
+          this.children.push(t);
+        } else {
+          child.parentNode = this;
+          this.children.push(child);
+        }
+      }
+      return child;
+    },
+    append(...items) { for (const i of items) if (i != null) this.appendChild(i); },
+    replaceChildren(...items) { this.children = []; this.append(...items); },
+    addEventListener(evt, fn) { (this.listeners[evt] = this.listeners[evt] || []).push(fn); },
+    dispatchEvent(evt, evtObj) {
+      const ev = Object.assign({ target: this, stopPropagation() {}, preventDefault() {} }, evtObj || {});
+      for (const fn of this.listeners[evt] || []) fn(ev);
+    },
+    closest() { return null; },
+    querySelectorAll() { return []; },
+    querySelector() { return null; },
+    scrollIntoView() {},
+    getBoundingClientRect() { return { left: 0, top: 0, width: 640, height: 220, right: 640, bottom: 220 }; },
+  };
+  node.classList = {
+    add(c) { const s = new Set((node.className || "").split(/\s+/).filter(Boolean)); s.add(c); node.className = [...s].join(" "); },
+    remove(...cs) { const rm = new Set(cs); node.className = (node.className || "").split(/\s+/).filter((c) => c && !rm.has(c)).join(" "); },
+    toggle(c, force) {
+      const s = new Set((node.className || "").split(/\s+/).filter(Boolean));
+      const has = s.has(c);
+      const on = force === undefined ? !has : Boolean(force);
+      if (on) s.add(c); else s.delete(c);
+      node.className = [...s].join(" ");
+      return on;
+    },
+    contains(c) { return (node.className || "").split(/\s+/).includes(c); },
+  };
+  return node;
+}
+function findAll(root, pred, out = []) {
+  if (!root || typeof root !== "object") return out;
+  if (pred(root)) out.push(root);
+  for (const ch of root.children || []) findAll(ch, pred, out);
+  return out;
+}
+function hasClass(node, cls) {
+  const cn = node.className || node.getAttribute("class") || "";
+  return cn.split(/\s+/).includes(cls);
+}
+function domTextContent(node) {
+  if (!node || typeof node !== "object") return "";
+  if (node.tagName === "#TEXT") return String(node.textContent || "");
+  if (node.children && node.children.length > 0) return node.children.map(domTextContent).join("");
+  return String(node.textContent || "");
+}
+
+(async () => {
+  const reportRoot = makeNode("main");
+  const windowToggle = makeNode("div");
+  const profBtn = makeNode("button");
+  profBtn.setAttribute("data-window", "profiling");
+  const fullBtn = makeNode("button");
+  fullBtn.setAttribute("data-window", "full");
+  const dataScript = makeNode("script");
+  dataScript.textContent = JSON.stringify(aggPayload);
+
+  const ids = {
+    "chart-tooltip": makeNode("div"),
+    "report-root": reportRoot,
+    "report-title": makeNode("span"),
+    "report-meta": makeNode("div"),
+    "status-badges": makeNode("span"),
+    "lens-report-data": dataScript,
+    "sidebar-toggle": makeNode("button"),
+    "sidebar": makeNode("aside"),
+    "theme-toggle": makeNode("button"),
+    "print-btn": makeNode("button"),
+    "window-toggle": windowToggle,
+    "nav-list": makeNode("nav"),
+  };
+  const doc = {
+    documentElement: makeNode("html"),
+    body: makeNode("body"),
+    createElement: (t) => makeNode(t),
+    createElementNS: (_ns, t) => makeNode(t),
+    createTextNode: (t) => { const n = makeNode("#text"); n.textContent = String(t); return n; },
+    getElementById: (id) => ids[id] || makeNode("div"),
+    querySelectorAll: (sel) => (sel === "#window-toggle button" ? [profBtn, fullBtn] : []),
+  };
+  doc.documentElement.setAttribute("data-theme", "dark");
+  const ctx = {
+    document: doc,
+    window: { devicePixelRatio: 1, innerWidth: 1280, innerHeight: 800, scrollY: 0, addEventListener() {}, print() {} },
+    getComputedStyle: () => ({ getPropertyValue: () => "#93a4bd" }),
+    navigator: {},
+    TextDecoder, Uint8Array,
+    atob: (s) => Buffer.from(s, "base64").toString("binary"),
+    URL, Blob, Response,
+    DecompressionStream: globalThis.DecompressionStream,
+    ResizeObserver: undefined,
+    requestAnimationFrame: (fn) => fn(),
+    setTimeout, clearTimeout, console,
+    Math, Number, String, Array, Object, JSON, Set, Map, RegExp, Date, Error, Promise,
+    isFinite, parseFloat, parseInt,
+  };
+  ctx.window.document = doc;
+  vm.runInNewContext(chartsSrc, ctx);
+  await new Promise((r) => setTimeout(r, 20));
+  const ex = ctx.__testExports;
+
+  assert(ex.HELP_TEXTS["Cached Input Token Share"], "Missing HELP_TEXTS['Cached Input Token Share']");
+  assert(ex.HELP_FORMULAS["Cached Input Token Share"], "Missing HELP_FORMULAS['Cached Input Token Share']");
+  assert(ex.HELP_TEXTS["o-kpis"].toLowerCase().includes("cached input token share"), "HELP_TEXTS['o-kpis'] should mention cached input token share");
+
+  function getKpiTiles() {
+    const kpisSec = findAll(reportRoot, (n) => n.getAttribute("id") === "o-kpis")[0];
+    assert(kpisSec, "Missing #o-kpis section");
+    const grid = findAll(kpisSec, (n) => hasClass(n, "grid-kpis"))[0];
+    assert(grid && hasClass(grid, "grid-kpis-4"), "#o-kpis grid must include grid-kpis-4");
+    const tiles = findAll(kpisSec, (n) => hasClass(n, "kpi"));
+    assert.strictEqual(tiles.length, 8, `Expected 8 KPI tiles in #o-kpis, got ${tiles.length}`);
+    return tiles.map((tile) => {
+      const label = domTextContent(findAll(tile, (n) => hasClass(n, "kpi-label"))[0]).replace(/\?$/, "").trim();
+      const val = domTextContent(findAll(tile, (n) => hasClass(n, "kpi-val"))[0]).trim();
+      const sub = domTextContent(findAll(tile, (n) => hasClass(n, "kpi-sub"))[0]).trim();
+      return { label, val, sub };
+    });
+  }
+
+  // 1. Profiling Steady-State window: Request Throughput / Goodput + Cached Input Token Share (80%)
+  const profTiles = getKpiTiles();
+  const profLabels = profTiles.map((t) => t.label);
+  assert.deepStrictEqual(profLabels.slice(0, 7), [
+    "Completed / SLO-Compliant Requests",
+    "Request Throughput / Goodput",
+    "TTFT (P50 / P90 / P99)",
+    "TPOT (P50 / P90 / P99)",
+    "Error Rate",
+    "Cached Input Token Share",
+    "Peak KV Cache Usage",
+  ]);
+  assert(profLabels[7].endsWith("Power (Avg / Peak)"), `Unexpected 8th KPI tile label: ${profLabels[7]}`);
+  assert.strictEqual(
+    profLabels.indexOf("Cached Input Token Share") + 1,
+    profLabels.indexOf("Peak KV Cache Usage"),
+    `Cached Input Token Share must appear immediately before Peak KV Cache Usage: ${JSON.stringify(profLabels)}`
+  );
+  assert(
+    profLabels.indexOf("Cached Input Token Share") < profLabels.indexOf("Peak KV Cache Usage"),
+    `Cached Input Token Share must precede Peak KV Cache Usage: ${JSON.stringify(profLabels)}`
+  );
+  const profThr = profTiles.find((t) => t.label === "Request Throughput / Goodput");
+  assert(profThr, "Missing Request Throughput / Goodput tile in profiling");
+  assert.strictEqual(profThr.val, "12 / 11.50 req/s");
+  assert(profThr.sub.includes("Goodput: 11.50 req/s"), `Unexpected Goodput sub in profiling: ${profThr.sub}`);
+  assert(profThr.sub.includes("Output Throughput: 480 tok/s"), `Unexpected Output Throughput sub in profiling: ${profThr.sub}`);
+  assert(!profThr.sub.includes("Full Run"), `Must not show Full Run in Request Throughput sub: ${profThr.sub}`);
+
+  const profCached = profTiles.find((t) => t.label === "Cached Input Token Share");
+  assert(profCached, "Missing Cached Input Token Share tile in profiling");
+  assert.strictEqual(profCached.val, "80%");
+  assert(profCached.sub.includes("Cached / Total: 400 / 500 tok"), `Unexpected profiling cached sub: ${profCached.sub}`);
+  assert(profCached.sub.includes("Uncached: 20%"), `Unexpected profiling uncached sub: ${profCached.sub}`);
+
+  // 2. Toggle to Full Run window: includes warmup (t=2.5) and drain (t=17.5) => 800 / 1500 = 53.33%
+  windowToggle.dispatchEvent("click", { target: { closest: () => fullBtn } });
+  const fullTiles = getKpiTiles();
+  const fullThr = fullTiles.find((t) => t.label === "Request Throughput / Goodput");
+  assert.strictEqual(fullThr.val, "9 / 8 req/s");
+  assert(fullThr.sub.includes("Goodput: 8 req/s"), `Unexpected Goodput sub in full: ${fullThr.sub}`);
+  assert(fullThr.sub.includes("Output Throughput: 360 tok/s"), `Unexpected Output Throughput sub in full: ${fullThr.sub}`);
+  assert(!fullThr.sub.includes("Full Run"), `Must not show Full Run in Request Throughput sub: ${fullThr.sub}`);
+
+  const fullCached = fullTiles.find((t) => t.label === "Cached Input Token Share");
+  assert.strictEqual(fullCached.val, "53.33%");
+  assert(fullCached.sub.includes("Cached / Total: 800 / 1,500 tok"), `Unexpected full cached sub: ${fullCached.sub}`);
+  assert(fullCached.sub.includes("Uncached: 46.67%"), `Unexpected full uncached sub: ${fullCached.sub}`);
+
+  // 3. Disaggregated P/D deduplication (role_series & series_by_role.prefill: Decode must NOT double-count/dilute Prefill)
+  const pdData = {
+    task: { warmup_seconds: 5.0 },
+    client_series: { warmup_seconds: 5.0, duration_seconds: 15.0, windows: { profiling: {}, full: {} } },
+    server_telemetry: {
+      topology_mode: "disaggregated",
+      step_seconds: 5.0,
+      per_pod: [
+        { pod: "prefill-0", role: "prefill" },
+        { pod: "decode-0", role: "decode" },
+      ],
+      role_series: [
+        { t: 2.5, prefill_engine_prompt_local_cache_tps: 0.0, prefill_engine_prompt_external_tps: 0.0, prefill_engine_prompt_local_compute_tps: 100.0, decode_engine_prompt_local_cache_tps: 0.0, decode_engine_prompt_local_compute_tps: 500.0 },
+        { t: 7.5, prefill_engine_prompt_local_cache_tps: 60.0, prefill_engine_prompt_external_tps: 15.0, prefill_engine_prompt_local_compute_tps: 25.0, decode_engine_prompt_local_cache_tps: 0.0, decode_engine_prompt_local_compute_tps: 500.0 },
+        { t: 12.5, prefill_engine_prompt_local_cache_tps: 60.0, prefill_engine_prompt_external_tps: 15.0, prefill_engine_prompt_local_compute_tps: 25.0, decode_engine_prompt_local_cache_tps: 0.0, decode_engine_prompt_local_compute_tps: 500.0 },
+      ],
+    },
+  };
+  const pdProf = ex.resolveCachedInputTokenShare(pdData, {}, "profiling");
+  assert.strictEqual(pdProf.sharePct, 75);
+  assert.strictEqual(pdProf.cachedTokens, 375);
+  assert.strictEqual(pdProf.totalInputTokens, 500);
+  const pdFull = ex.resolveCachedInputTokenShare(pdData, {}, "full");
+  assert.strictEqual(pdFull.cachedTokens, 563);
+  assert.strictEqual(pdFull.totalInputTokens, 1001);
+  assert(Math.abs(pdFull.sharePct - (563 / 1001) * 100) < 0.01, `Expected 56.24% on P/D full, got ${pdFull.sharePct}`);
+
+  // Also check series_by_role.prefill
+  const pdSbrSeriesData = {
+    task: { warmup_seconds: 5.0 },
+    client_series: { warmup_seconds: 5.0, windows: { profiling: {}, full: {} } },
+    server_telemetry: {
+      topology_mode: "disaggregated",
+      step_seconds: 5.0,
+      series_by_role: {
+        prefill: [
+          { t: 2.5, engine_prompt_local_cache_tps: 0.0, engine_prompt_local_compute_tps: 100.0 },
+          { t: 7.5, engine_prompt_local_cache_tps: 80.0, engine_prompt_local_compute_tps: 20.0 },
+        ],
+        decode: [
+          { t: 2.5, engine_prompt_local_cache_tps: 0.0, engine_prompt_local_compute_tps: 400.0 },
+          { t: 7.5, engine_prompt_local_cache_tps: 0.0, engine_prompt_local_compute_tps: 400.0 },
+        ],
+      },
+    },
+  };
+  assert.strictEqual(ex.resolveCachedInputTokenShare(pdSbrSeriesData, {}, "profiling").sharePct, 80);
+
+  // 4. Tier 2a (prefix_cache_hit_percent series) in profiling vs Tier 2a/derived.prompt_tokens_by_role_source in full
+  const hitSeriesData = {
+    task: { warmup_seconds: 5.0 },
+    client_series: { warmup_seconds: 5.0, windows: { profiling: {}, full: {} } },
+    server_telemetry: {
+      topology_mode: "disaggregated",
+      step_seconds: 5.0,
+      role_series: [
+        { t: 2.5, prefill_prefix_cache_hit_percent: 0.0, decode_prefix_cache_hit_percent: 0.0 },
+        { t: 7.5, prefill_prefix_cache_hit_percent: 80.0, decode_prefix_cache_hit_percent: 0.0 },
+      ],
+      derived: {
+        prompt_tokens_by_role_source: [
+          { role: "Prefill", local_cache_tokens: 400, external_kv_tokens: 200, local_compute_tokens: 400, total_tokens: 1000 },
+          { role: "Decode", local_cache_tokens: 0, external_kv_tokens: 0, local_compute_tokens: 2000, total_tokens: 2000 },
+        ],
+      },
+    },
+  };
+  const hitProf = ex.resolveCachedInputTokenShare(hitSeriesData, {}, "profiling");
+  assert.strictEqual(hitProf.sharePct, 80);
+  assert.strictEqual(hitProf.cachedTokens, null);
+  const hitFull = ex.resolveCachedInputTokenShare(hitSeriesData, {}, "full");
+  assert.strictEqual(hitFull.sharePct, 60);
+  assert.strictEqual(hitFull.cachedTokens, 600);
+  assert.strictEqual(hitFull.totalInputTokens, 1000);
+
+  // 5. Tier 2b fallback: summary_by_role.prefill rates & prefix_cache_hit_percent.mean
+  const summaryRatesData = {
+    client_series: { duration_seconds: 10.0, windows: { profiling: { duration_seconds: 10.0 } } },
+    server_telemetry: {
+      topology_mode: "disaggregated",
+      summary_by_role: {
+        prefill: {
+          engine_prompt_local_cache_tps: { mean: 30.0 },
+          engine_prompt_external_tps: { mean: 10.0 },
+          engine_prompt_local_compute_tps: { mean: 60.0 },
+        },
+        decode: {
+          engine_prompt_local_cache_tps: { mean: 0.0 },
+          engine_prompt_local_compute_tps: { mean: 900.0 },
+        },
+      },
+    },
+  };
+  const sumRes = ex.resolveCachedInputTokenShare(summaryRatesData, summaryRatesData.client_series.windows.profiling, "profiling");
+  assert.strictEqual(sumRes.sharePct, 40);
+  assert.strictEqual(sumRes.cachedTokens, 400);
+  assert.strictEqual(sumRes.totalInputTokens, 1000);
+
+  // 6. Tier 3 client-only fallback
+  const clientWinData = {
+    client_series: {
+      windows: {
+        profiling: { cached_tokens: 300, total_input_tokens: 1000 },
+        full: { cached_tokens: 250, total_input_tokens: 1000 },
+      },
+    },
+    server_telemetry: { available: false },
+  };
+  assert.strictEqual(ex.resolveCachedInputTokenShare(clientWinData, clientWinData.client_series.windows.profiling, "profiling").sharePct, 30);
+  assert.strictEqual(ex.resolveCachedInputTokenShare(clientWinData, clientWinData.client_series.windows.full, "full").sharePct, 25);
+
+  const tokenFlowOnlyData = {
+    client_series: {
+      windows: { profiling: {}, full: {} },
+      token_flow: { cached_tokens: 450, sent_tokens: 1000 },
+    },
+    server_telemetry: { available: false },
+  };
+  const tfRes = ex.resolveCachedInputTokenShare(tokenFlowOnlyData, {}, "profiling");
+  assert.strictEqual(tfRes.sharePct, 45);
+  assert.strictEqual(tfRes.cachedTokens, 450);
+  assert.strictEqual(tfRes.totalInputTokens, 1000);
+
+  // 7. Unavailable fallback: missing cached metrics must return null / Unavailable (never fake 0%)
+  const unavailData = {
+    client_series: {
+      windows: { profiling: { total_input_tokens: 1000 }, full: { total_input_tokens: 1200 } },
+      token_flow: { sent_tokens: 1200 },
+    },
+    server_telemetry: {
+      topology_mode: "aggregated",
+      series: [{ t: 5.0, engine_prompt_local_compute_tps: 100.0, input_token_rate_tps: 100.0 }],
+    },
+  };
+  const unavailRes = ex.resolveCachedInputTokenShare(unavailData, unavailData.client_series.windows.profiling, "profiling");
+  assert.strictEqual(unavailRes.sharePct, null);
+  assert.strictEqual(unavailRes.cachedTokens, null);
+  assert.strictEqual(unavailRes.totalInputTokens, null);
+
+  // 8a. Non-canonical P/D missing prefill hit mean must NOT leak aggregate summary.prefix_cache_hit_percent
+  const nonCanonicalPdNoPrefillHit = {
+    client_series: { windows: { profiling: {}, full: {} } },
+    server_telemetry: {
+      topology_mode: "disaggregated",
+      metric_sources: { pd_canonical_metrics: "legacy" },
+      per_pod: [{ pod: "prefill-0", role: "prefill" }, { pod: "decode-0", role: "decode" }],
+      summary: { prefix_cache_hit_percent: { mean: 42.0 } },
+      summary_by_role: { decode: { prefix_cache_hit_percent: { mean: 0.0 } } },
+    },
+  };
+  const leakCheck = ex.resolveCachedInputTokenShare(nonCanonicalPdNoPrefillHit, {}, "profiling");
+  assert.strictEqual(leakCheck.sharePct, null);
+  assert.strictEqual(leakCheck.source, "unavailable");
+
+  // 8b. ISO timestamps in series_by_role.prefill without st.series / origin_epoch / window.start
+  const isoSbrData = {
+    client_series: { windows: { profiling: {}, full: {} } },
+    server_telemetry: {
+      step_seconds: 5.0,
+      series_by_role: {
+        prefill: [
+          { timestamp: "2026-11-28T12:00:00Z", engine_prompt_local_cache_tps: 0.0, engine_prompt_local_compute_tps: 100.0 },
+          { timestamp: "2026-11-28T12:00:05Z", engine_prompt_local_cache_tps: 80.0, engine_prompt_local_compute_tps: 20.0 },
+          { timestamp: "2026-11-28T12:00:10Z", engine_prompt_local_cache_tps: 80.0, engine_prompt_local_compute_tps: 20.0 },
+        ],
+      },
+    },
+  };
+  // Omitted warmup_seconds falls back to cs.windows.warmup.duration_seconds (5s)
+  isoSbrData.client_series.windows.warmup = { duration_seconds: 5.0 };
+  const isoProf = ex.resolveCachedInputTokenShare(isoSbrData, {}, "profiling");
+  assert.strictEqual(isoProf.sharePct, 80);
+  const isoFull = ex.resolveCachedInputTokenShare(isoSbrData, {}, "full");
+  assert.strictEqual(isoFull.sharePct, 60);
+
+  // 8c. Empty profiling slice falls back to full series (also verifies boolean / blank-string rejection)
+  const emptyProfSliceData = {
+    task: { warmup_seconds: 100.0 },
+    client_series: { warmup_seconds: 100.0, windows: { profiling: {}, full: {} } },
+    server_telemetry: {
+      topology_mode: "aggregated",
+      step_seconds: 5.0,
+      series: [
+        { t: 5.0, engine_prompt_local_cache_tps: 40.0, engine_prompt_local_compute_tps: 60.0 },
+        { t: 10.0, engine_prompt_local_cache_tps: 40.0, engine_prompt_local_compute_tps: 60.0 },
+      ],
+    },
+  };
+  assert.strictEqual(ex.resolveCachedInputTokenShare(emptyProfSliceData, {}, "profiling").sharePct, 40);
+
+  const booleanBlankData = {
+    client_series: {
+      windows: { profiling: { cached_tokens: false, total_input_tokens: "   " } },
+      token_flow: { cached_tokens: "   ", sent_tokens: 1000 },
+    },
+    server_telemetry: {
+      topology_mode: "aggregated",
+      series: [{ t: 5.0, engine_prompt_local_cache_tps: false, engine_prompt_local_compute_tps: 100.0 }],
+    },
+  };
+  assert.strictEqual(ex.resolveCachedInputTokenShare(booleanBlankData, booleanBlankData.client_series.windows.profiling, "profiling").sharePct, null);
+
+  // 8d. [0, 100] clamping (over-100% cached vs total and negative values)
+  const clampHighData = {
+    client_series: { windows: { profiling: { cached_tokens: 1500, total_input_tokens: 1000 } } },
+    server_telemetry: { available: false },
+  };
+  assert.strictEqual(ex.resolveCachedInputTokenShare(clampHighData, clampHighData.client_series.windows.profiling, "profiling").sharePct, 100);
+  const clampHitData = {
+    client_series: { windows: { profiling: {} } },
+    server_telemetry: { topology_mode: "aggregated", series: [{ t: 5.0, prefix_cache_hit_percent: 125.0 }] },
+  };
+  assert.strictEqual(ex.resolveCachedInputTokenShare(clampHitData, {}, "profiling").sharePct, 100);
+  const clampLowHitData = {
+    client_series: { windows: { profiling: {} } },
+    server_telemetry: { topology_mode: "aggregated", series: [{ t: 5.0, prefix_cache_hit_percent: -12.0 }] },
+  };
+  assert.strictEqual(ex.resolveCachedInputTokenShare(clampLowHitData, {}, "profiling").sharePct, 0);
+
+  // Also verify DOM renders "Unavailable" and "Cached / Total: — | Uncached: —" when unavailable
+  const unavailPayload = Object.assign({}, aggPayload, {
+    client_series: Object.assign({}, aggPayload.client_series, {
+      token_flow: { sent_tokens: 1200 },
+    }),
+    server_telemetry: { available: false },
+  });
+  dataScript.textContent = JSON.stringify(unavailPayload);
+  vm.runInNewContext(chartsSrc, ctx);
+  await new Promise((r) => setTimeout(r, 20));
+  const unavailTiles = getKpiTiles();
+  const unavailCached = unavailTiles.find((t) => t.label === "Cached Input Token Share");
+  assert.strictEqual(unavailCached.val, "Unavailable");
+  assert.strictEqual(unavailCached.sub, "Cached / Total: — | Uncached: —");
+})().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});
+"""
+    proc = subprocess.run(
+        [node_bin, "-e", vm_harness, str(charts_js_path)],
+        input=json.dumps(emb_agg),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, f"Node v58 #o-kpis check failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+
+
+def test_v59_overview_tpot_mean_and_window_toggle() -> None:
+    """Offline v59 report displays Mean TPOT in ms on #o-kpis across profiling and full windows with safe fallbacks."""
+    from llm_d_lens.simulation.reporting import builder as report_builder
+    from llm_d_lens.simulation.reporting.builder import render_html_report
+
+    assert report_builder.REPORT_TEMPLATE_VERSION_MARKER == "<!-- lens-report-v79 -->"
+
+    node_bin = shutil.which("node")
+    assert node_bin is not None, "Node.js is required to validate report_charts.js #o-kpis TPOT behavior"
+
+    assets_dir = importlib.resources.files("llm_d_lens.simulation.reporting").joinpath("assets")
+    charts_js_path = Path(str(assets_dir.joinpath("report_charts.js")))
+
+    task = _make_task(
+        "00000059",
+        backend_options={
+            "warmup_seconds": 5.0,
+            "ttft_slo": 0.5,
+            "tpot_slo": 0.05,
+            "e2e_slo": 2.0,
+            "collect_server_telemetry": False,
+        },
+    )
+    cs_payload = {
+        "schema_version": 1,
+        "warmup_seconds": 5.0,
+        "duration_seconds": 20.0,
+        "bucket_seconds": 5.0,
+        "buckets": [
+            {"mid_seconds": 7.5, "throughput_rps": 10.0, "goodput_rps": 9.5, "output_tok_per_s": 400.0},
+        ],
+        "windows": {
+            "profiling": {
+                "duration_seconds": 10.0,
+                "request_count": 100,
+                "good_requests": 95,
+                "failed_requests": 0,
+                "error_rate_pct": 0.0,
+                "throughput_rps": 10.0,
+                "goodput_rps": 9.5,
+                "output_tok_per_s": 400.0,
+                "ttft_ms": {"p50_ms": 110.0, "p90_ms": 210.0, "p99_ms": 290.0},
+                "tpot_ms": {"avg": 23.45, "p50_ms": 21.0, "p90_ms": 34.0, "p99_ms": 46.0},
+            },
+            "full": {
+                "duration_seconds": 20.0,
+                "request_count": 160,
+                "good_requests": 140,
+                "failed_requests": 1,
+                "error_rate_pct": 0.625,
+                "throughput_rps": 8.0,
+                "goodput_rps": 7.0,
+                "output_tok_per_s": 320.0,
+                "ttft_ms": {"p50_ms": 150.0, "p90_ms": 350.0, "p99_ms": 510.0},
+                "tpot_ms": {"mean": 1500.0, "p50_ms": 26.0, "p90_ms": 42.0, "p99_ms": 58.0},
+            },
+        },
+    }
+    forensics = {
+        "schema_version": 12,
+        "telemetry_scope": "client_only",
+        "verdict": {
+            "severity": "info",
+            "code": "HEALTHY",
+            "label": "Healthy",
+            "attainment_pct": 95.0,
+            "goodput_rps": 9.5,
+            "goodput_per_hr": 34200,
+        },
+    }
+
+    html_out = render_html_report(task, client_series=cs_payload, forensics=forensics)
+    assert "<!-- lens-report-v79 -->" in html_out
+    embedded = _extract_embedded_report_json(html_out)
+
+    vm_harness = r"""
+const fs = require("fs");
+const vm = require("vm");
+const assert = require("assert");
+const chartsSrc = fs.readFileSync(process.argv[1], "utf8").replace(
+  /\}\)\(\);\s*$/,
+  "\nglobalThis.__testExports = { HELP_TEXTS, HELP_FORMULAS, getActiveWindowStats, resolveWindowTpotMean, resolveTpotMeanFromContainer, state, renderAllPages };\n})();\n"
+);
+const basePayload = JSON.parse(fs.readFileSync(0, "utf8"));
+
+function makeNode(tag) {
+  const node = {
+    tagName: tag.toUpperCase(),
+    children: [],
+    attributes: {},
+    listeners: {},
+    style: {},
+    textContent: "",
+    className: "",
+    parentNode: null,
+    setAttribute(k, v) {
+      this.attributes[k] = String(v);
+      if (k === "class") this.className = String(v);
+    },
+    getAttribute(k) {
+      if (k === "class" && this.className) return String(this.className);
+      return Object.prototype.hasOwnProperty.call(this.attributes, k) ? this.attributes[k] : null;
+    },
+    removeAttribute(k) { delete this.attributes[k]; },
+    appendChild(child) {
+      if (child != null) {
+        if (typeof child === "string") {
+          const t = makeNode("#text");
+          t.textContent = child;
+          t.parentNode = this;
+          this.children.push(t);
+        } else {
+          child.parentNode = this;
+          this.children.push(child);
+        }
+      }
+      return child;
+    },
+    append(...items) { for (const i of items) if (i != null) this.appendChild(i); },
+    replaceChildren(...items) { this.children = []; this.append(...items); },
+    addEventListener(evt, fn) { (this.listeners[evt] = this.listeners[evt] || []).push(fn); },
+    dispatchEvent(evt, evtObj) {
+      const ev = Object.assign({ target: this, stopPropagation() {}, preventDefault() {} }, evtObj || {});
+      for (const fn of this.listeners[evt] || []) fn(ev);
+    },
+    closest() { return null; },
+    querySelectorAll() { return []; },
+    querySelector() { return null; },
+    scrollIntoView() {},
+    getBoundingClientRect() { return { left: 0, top: 0, width: 640, height: 220, right: 640, bottom: 220 }; },
+  };
+  node.classList = {
+    add(c) { const s = new Set((node.className || "").split(/\s+/).filter(Boolean)); s.add(c); node.className = [...s].join(" "); },
+    remove(...cs) { const rm = new Set(cs); node.className = (node.className || "").split(/\s+/).filter((c) => c && !rm.has(c)).join(" "); },
+    toggle(c, force) {
+      const s = new Set((node.className || "").split(/\s+/).filter(Boolean));
+      const has = s.has(c);
+      const on = force === undefined ? !has : Boolean(force);
+      if (on) s.add(c); else s.delete(c);
+      node.className = [...s].join(" ");
+      return on;
+    },
+    contains(c) { return (node.className || "").split(/\s+/).includes(c); },
+  };
+  return node;
+}
+function findAll(root, pred, out = []) {
+  if (!root || typeof root !== "object") return out;
+  if (pred(root)) out.push(root);
+  for (const ch of root.children || []) findAll(ch, pred, out);
+  return out;
+}
+function hasClass(node, cls) {
+  const cn = node.className || node.getAttribute("class") || "";
+  return cn.split(/\s+/).includes(cls);
+}
+function domTextContent(node) {
+  if (!node || typeof node !== "object") return "";
+  if (node.tagName === "#TEXT") return String(node.textContent || "");
+  if (node.children && node.children.length > 0) return node.children.map(domTextContent).join("");
+  return String(node.textContent || "");
+}
+
+(async () => {
+  const reportRoot = makeNode("main");
+  const windowToggle = makeNode("div");
+  const profBtn = makeNode("button");
+  profBtn.setAttribute("data-window", "profiling");
+  const fullBtn = makeNode("button");
+  fullBtn.setAttribute("data-window", "full");
+  const dataScript = makeNode("script");
+  dataScript.textContent = JSON.stringify(basePayload);
+
+  const ids = {
+    "chart-tooltip": makeNode("div"),
+    "report-root": reportRoot,
+    "report-title": makeNode("span"),
+    "report-meta": makeNode("div"),
+    "status-badges": makeNode("span"),
+    "lens-report-data": dataScript,
+    "sidebar-toggle": makeNode("button"),
+    "sidebar": makeNode("aside"),
+    "theme-toggle": makeNode("button"),
+    "print-btn": makeNode("button"),
+    "window-toggle": windowToggle,
+    "nav-list": makeNode("nav"),
+  };
+  const doc = {
+    documentElement: makeNode("html"),
+    body: makeNode("body"),
+    createElement: (t) => makeNode(t),
+    createElementNS: (_ns, t) => makeNode(t),
+    createTextNode: (t) => { const n = makeNode("#text"); n.textContent = String(t); return n; },
+    getElementById: (id) => ids[id] || makeNode("div"),
+    querySelectorAll: (sel) => (sel === "#window-toggle button" ? [profBtn, fullBtn] : []),
+  };
+  doc.documentElement.setAttribute("data-theme", "dark");
+  const ctx = {
+    document: doc,
+    window: { devicePixelRatio: 1, innerWidth: 1280, innerHeight: 800, scrollY: 0, addEventListener() {}, print() {} },
+    getComputedStyle: () => ({ getPropertyValue: () => "#93a4bd" }),
+    navigator: {},
+    TextDecoder, Uint8Array,
+    atob: (s) => Buffer.from(s, "base64").toString("binary"),
+    URL, Blob, Response,
+    DecompressionStream: globalThis.DecompressionStream,
+    ResizeObserver: undefined,
+    requestAnimationFrame: (fn) => fn(),
+    setTimeout, clearTimeout, console,
+    Math, Number, String, Array, Object, JSON, Set, Map, RegExp, Date, Error, Promise,
+    isFinite, parseFloat, parseInt,
+  };
+  ctx.window.document = doc;
+  vm.runInNewContext(chartsSrc, ctx);
+  await new Promise((r) => setTimeout(r, 20));
+  const ex = ctx.__testExports;
+
+  // 1. Help text and formula document Mean TPOT consistently
+  assert(
+    ex.HELP_TEXTS["TPOT (P50 / P90 / P99)"].includes("Mean TPOT"),
+    `HELP_TEXTS must document Mean TPOT: ${ex.HELP_TEXTS["TPOT (P50 / P90 / P99)"]}`
+  );
+  assert(
+    ex.HELP_FORMULAS["TPOT (P50 / P90 / P99)"].includes("Mean_TPOT = (1 / N) Σ_i TPOT_i"),
+    `HELP_FORMULAS must document Mean_TPOT formula: ${ex.HELP_FORMULAS["TPOT (P50 / P90 / P99)"]}`
+  );
+
+  function getTpotTile() {
+    const kpisSec = findAll(reportRoot, (n) => n.getAttribute("id") === "o-kpis")[0];
+    assert(kpisSec, "Missing #o-kpis section");
+    const tiles = findAll(kpisSec, (n) => hasClass(n, "kpi"));
+    const tpotTile = tiles.find(
+      (t) => domTextContent(findAll(t, (n) => hasClass(n, "kpi-label"))[0]).replace(/\?$/, "").trim() === "TPOT (P50 / P90 / P99)"
+    );
+    assert(tpotTile, "Missing TPOT (P50 / P90 / P99) tile in #o-kpis");
+    return {
+      val: domTextContent(findAll(tpotTile, (n) => hasClass(n, "kpi-val"))[0]).trim(),
+      sub: domTextContent(findAll(tpotTile, (n) => hasClass(n, "kpi-sub"))[0]).trim(),
+    };
+  }
+
+  // 2. Profiling window: Mean TPOT in ms, no Source / Measured text, state.data not mutated
+  const profTile = getTpotTile();
+  assert.strictEqual(profTile.val, "21 ms / 34 ms");
+  assert.strictEqual(profTile.sub, "P99: 46 ms | Mean TPOT: 23.45 ms");
+  assert(!/source|measured/i.test(profTile.sub), `Unexpected Source/Measured text: ${profTile.sub}`);
+  assert.strictEqual(Object.prototype.hasOwnProperty.call(ex.state.data.client_series.windows.profiling, "tpot_mean"), false);
+  assert.strictEqual(ex.getActiveWindowStats().tpot_mean, 23.45);
+
+  // 3. Toggle to Full window: Mean TPOT renders in ms (even >= 1000ms) and state.data not mutated
+  windowToggle.dispatchEvent("click", { target: { closest: () => fullBtn } });
+  const fullTile = getTpotTile();
+  assert.strictEqual(fullTile.val, "26 ms / 42 ms");
+  assert.strictEqual(fullTile.sub, "P99: 58 ms | Mean TPOT: 1,500 ms");
+  assert(!/source|measured/i.test(fullTile.sub), `Unexpected Source/Measured text: ${fullTile.sub}`);
+  assert.strictEqual(Object.prototype.hasOwnProperty.call(ex.state.data.client_series.windows.full, "tpot_mean"), false);
+  assert.strictEqual(ex.getActiveWindowStats().tpot_mean, 1500);
+
+  // 4. Schema variants, summary fallback across both windows, 0 preservation, null/blank non-conversion
+  const variants = [
+    [{ tpot_ms: { mean: 11.1 } }, 11.1],
+    [{ tpot_ms: { avg: 12.2 } }, 12.2],
+    [{ tpot: { mean_ms: 13.3 } }, 13.3],
+    [{ tpot: { avg_ms: 14.4 } }, 14.4],
+    [{ tpot: { mean: 15.5 } }, 15.5],
+    [{ tpot: { avg: 16.6 } }, 16.6],
+    [{ inter_token_latency: { avg: 17.7 } }, 17.7],
+    [{ tpot_mean_ms: 18.8 }, 18.8],
+    [{ tpot_ms: { mean: 0 } }, 0],
+    [{ tpot_mean_ms: 0 }, 0],
+  ];
+  for (const [winObj, expected] of variants) {
+    assert.strictEqual(ex.resolveWindowTpotMean(winObj, { summary: { tpot_ms: { avg: 99 } } }), expected);
+  }
+
+  // Fallback to client_series.summary / summary when window lacks mean/avg (both profiling and full)
+  ex.state.data = {
+    client_series: {
+      summary: { tpot: { avg_ms: 29.5 } },
+      windows: {
+        profiling: { tpot_ms: { p50_ms: 20, p90_ms: 30, p99_ms: 40 } },
+        full: { tpot_ms: { p50_ms: 22, p90_ms: 33, p99_ms: 44 } },
+      },
+    },
+  };
+  ex.state.windowMode = "profiling";
+  ex.renderAllPages();
+  assert.strictEqual(ex.getActiveWindowStats().tpot_mean, 29.5);
+  assert.strictEqual(getTpotTile().sub, "P99: 40 ms | Mean TPOT: 29.50 ms");
+
+  ex.state.windowMode = "full";
+  ex.renderAllPages();
+  assert.strictEqual(ex.getActiveWindowStats().tpot_mean, 29.5);
+  assert.strictEqual(getTpotTile().sub, "P99: 44 ms | Mean TPOT: 29.50 ms");
+
+  // Top-level summary inter_token_latency.avg fallback + zero preservation + null/undefined/blank non-conversion
+  ex.state.data = {
+    summary: { inter_token_latency: { avg: 0 } },
+    client_series: {
+      windows: {
+        profiling: { tpot_ms: { mean: null, avg: "", p50_ms: 10, p90_ms: 20, p99_ms: 30 } },
+        full: { tpot_ms: { mean: false, avg: undefined, p50_ms: 15, p90_ms: 25, p99_ms: 35 } },
+      },
+    },
+  };
+  ex.state.windowMode = "profiling";
+  ex.renderAllPages();
+  assert.strictEqual(ex.getActiveWindowStats().tpot_mean, 0);
+  assert.strictEqual(getTpotTile().sub, "P99: 30 ms | Mean TPOT: 0 ms");
+
+  ex.state.windowMode = "full";
+  ex.renderAllPages();
+  assert.strictEqual(ex.getActiveWindowStats().tpot_mean, 0);
+  assert.strictEqual(getTpotTile().sub, "P99: 35 ms | Mean TPOT: 0 ms");
+
+  // Absent everywhere -> null -> N/A (never converted to 0 ms)
+  ex.state.data = {
+    client_series: {
+      windows: {
+        profiling: { tpot_ms: { mean: null, avg: "  ", p50_ms: 10, p90_ms: 20, p99_ms: 30 } },
+        full: { tpot_ms: { mean: false, p50_ms: 15, p90_ms: 25, p99_ms: 35 } },
+      },
+    },
+  };
+  ex.state.windowMode = "profiling";
+  ex.renderAllPages();
+  assert.strictEqual(ex.getActiveWindowStats().tpot_mean, null);
+  assert.strictEqual(getTpotTile().sub, "P99: 30 ms | Mean TPOT: N/A");
+
+  ex.state.windowMode = "full";
+  ex.renderAllPages();
+  assert.strictEqual(ex.getActiveWindowStats().tpot_mean, null);
+  assert.strictEqual(getTpotTile().sub, "P99: 35 ms | Mean TPOT: N/A");
+})().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});
+"""
+    proc = subprocess.run(
+        [node_bin, "-e", vm_harness, str(charts_js_path)],
+        input=json.dumps(embedded),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, (
+        f"Node v59 #o-kpis TPOT Mean check failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+    )
+
+
+def test_nixl_split_single_axis_charts_v60(sim_env: Path) -> None:
+    """Verify v60 splits NIXL Bandwidth & Transfer Latency into two single-axis .grid-2 charts with crosshair sync, tooltips, and Light/Dark parity."""
+    from llm_d_lens.simulation.reporting import builder as report_builder
+    from llm_d_lens.simulation.reporting.builder import render_html_report
+
+    assert report_builder.REPORT_TEMPLATE_VERSION_MARKER == "<!-- lens-report-v79 -->"
+
+    node_bin = shutil.which("node")
+    if not node_bin:
+        pytest.skip("node binary not available")
+
+    assets_dir = importlib.resources.files("llm_d_lens.simulation.reporting").joinpath("assets")
+    template_html = assets_dir.joinpath("report_template.html").read_text(encoding="utf-8")
+    charts_js_path = Path(str(assets_dir.joinpath("report_charts.js")))
+    charts_js = charts_js_path.read_text(encoding="utf-8")
+    assert template_html.splitlines()[1].strip() == "<!-- lens-report-v79 -->"
+    assert "DualAxisBandwidthLatencySVG" not in charts_js
+    assert '"NIXL Bandwidth & Transfer Latency over Time"' not in charts_js
+
+    cs = _sample_client_series()
+    cs["warmup_seconds"] = 5.0
+    cs["dispatch_duration_seconds"] = 25.0
+    cs["duration_seconds"] = 30.0
+    st = _sample_server_telemetry()
+    st["topology_mode"] = "disaggregated"
+
+    f_full = {
+        "schema_version": 11,
+        "verdict": {"code": "healthy", "label": "Healthy", "severity": "info", "reason": "Nominal."},
+        "nixl_bandwidth": {
+            "available": True,
+            "bw_unit": "Gb/s",
+            "status": "healthy",
+            "severity": "info",
+            "summary": {
+                "agg_bw_mean_gbps": 120.0,
+                "effective_bw_gbps": 150.0,
+                "latency_p50_ms": 2.0,
+                "latency_p99_ms": 6.0,
+                "transfer_rate_mean_rps": 300.0,
+                "transfer_rate_peak_rps": 420.0,
+            },
+            "series": [
+                {
+                    "t": 2.0,
+                    "agg_bw_gbps": 60.0,
+                    "effective_bw_gbps": 90.0,
+                    "container_net_dir_gbps": 1.2,
+                    "latency_p50_ms": 1.4,
+                    "latency_p99_ms": 3.5,
+                    "transfer_rate_rps": 180.0,
+                },
+                {
+                    "t": 10.0,
+                    "agg_bw_gbps": 120.0,
+                    "effective_bw_gbps": 150.0,
+                    "container_net_dir_gbps": 2.5,
+                    "latency_p50_ms": 2.0,
+                    "latency_p99_ms": 6.0,
+                    "transfer_rate_rps": 300.0,
+                },
+                {
+                    "t": 28.0,
+                    "agg_bw_gbps": 80.0,
+                    "effective_bw_gbps": 110.0,
+                    "container_net_dir_gbps": 1.8,
+                    "latency_p50_ms": 1.7,
+                    "latency_p99_ms": 4.8,
+                    "transfer_rate_rps": 210.0,
+                },
+            ],
+            "coupling_buckets": [],
+            "transport_signal": {"classification": "kernel_bypass_confirmed", "kernel_net_to_nixl_ratio": 0.02},
+            "per_pod": {"available": False, "pods": []},
+        },
+    }
+    f_no_lat = {
+        "schema_version": 11,
+        "verdict": {"code": "healthy", "label": "Healthy", "severity": "info", "reason": "Nominal."},
+        "nixl_bandwidth": {
+            "available": True,
+            "bw_unit": "Gb/s",
+            "status": "healthy",
+            "severity": "info",
+            "summary": {"agg_bw_mean_gbps": 80.0},
+            "series": [
+                {"t": 10.0, "agg_bw_gbps": 80.0, "effective_bw_gbps": 100.0},
+                {"t": 20.0, "agg_bw_gbps": 90.0, "effective_bw_gbps": 110.0},
+            ],
+            "coupling_buckets": [],
+            "transport_signal": {"classification": "unavailable"},
+            "per_pod": {"available": False, "pods": []},
+        },
+    }
+
+    html_full = render_html_report(
+        _make_task("00000060", name="v60 Split NIXL"), client_series=cs, server_telemetry=st, forensics=f_full
+    )
+    html_no_lat = render_html_report(
+        _make_task("00000061", name="v60 NIXL No Latency"), client_series=cs, server_telemetry=st, forensics=f_no_lat
+    )
+    assert "<!-- lens-report-v79 -->" in html_full
+    assert "<!-- lens-report-v79 -->" in html_no_lat
+
+    vm_harness = r"""
+const fs = require("fs");
+const vm = require("vm");
+const assert = require("assert");
+const rawCharts = fs.readFileSync(process.argv[1], "utf8");
+const marker = "\n})();\n";
+const idx = rawCharts.lastIndexOf(marker);
+assert(idx > 0);
+const chartsJs = rawCharts.slice(0, idx) + "\nglobalThis.__testExports = { HELP_TEXTS, HELP_FORMULAS, state, renderAllPages };\n})();\n";
+const cases = JSON.parse(fs.readFileSync(0, "utf8"));
+
+function makeNode(tag) {
+  return {
+    nodeType: tag === "#text" ? 3 : 1,
+    tagName: String(tag).toUpperCase(),
+    attributes: {},
+    children: [],
+    style: {},
+    className: "",
+    classList: {
+      add(c) { const s = new Set(String(this.className || "").split(/\s+/).filter(Boolean)); s.add(c); this.className = Array.from(s).join(" "); },
+      remove(c) { const s = new Set(String(this.className || "").split(/\s+/).filter(Boolean)); s.delete(c); this.className = Array.from(s).join(" "); },
+      toggle(c, f) { const s = new Set(String(this.className || "").split(/\s+/).filter(Boolean)); const n = f === undefined ? !s.has(c) : Boolean(f); if (n) s.add(c); else s.delete(c); this.className = Array.from(s).join(" "); },
+      contains(c) { return String(this.className || "").split(/\s+/).includes(c); },
+    },
+    textContent: "",
+    parentNode: null,
+    isConnected: true,
+    listeners: {},
+    setAttribute(k, v) { this.attributes[k] = String(v); if (k === "class") this.className = String(v); if (k === "id") this.id = String(v); },
+    getAttribute(k) { if (k === "id" && this.id) return String(this.id); if (k === "class" && this.className) return String(this.className); return Object.prototype.hasOwnProperty.call(this.attributes, k) ? this.attributes[k] : null; },
+    appendChild(child) {
+      if (child != null) {
+        if (typeof child === "string") { const t = makeNode("#text"); t.textContent = child; t.parentNode = this; this.children.push(t); }
+        else { child.parentNode = this; this.children.push(child); }
+      }
+      return child;
+    },
+    append(...items) { for (const i of items) if (i != null) this.appendChild(i); },
+    replaceChildren(...items) { this.children = []; this.append(...items); },
+    addEventListener(evt, fn) { (this.listeners[evt] = this.listeners[evt] || []).push(fn); },
+    dispatchEvent(evt, evtObj) { for (const fn of this.listeners[evt] || []) fn(evtObj || { target: this }); },
+    remove() { if (this.parentNode) this.parentNode.children = this.parentNode.children.filter((c) => c !== this); },
+    querySelectorAll() { return []; },
+    querySelector() { return null; },
+    scrollIntoView() {},
+    getBoundingClientRect() { return { left: 0, top: 0, width: 640, height: 220, right: 640, bottom: 220 }; },
+  };
+}
+function findAll(root, pred, out = []) {
+  if (!root || typeof root !== "object") return out;
+  if (pred(root)) out.push(root);
+  for (const ch of root.children || []) findAll(ch, pred, out);
+  return out;
+}
+function hasClass(n, cls) { return String(n.className || n.getAttribute("class") || "").split(/\s+/).includes(cls); }
+function domText(n) {
+  if (!n || typeof n !== "object") return "";
+  if (n.tagName === "#TEXT") return String(n.textContent || "");
+  if (n.children && n.children.length > 0) return n.children.map(domText).join("");
+  return String(n.textContent || "");
+}
+function findCard(root, title) {
+  const heads = findAll(root, (n) => hasClass(n, "chart-head") && domText(n).includes(title));
+  assert(heads.length > 0 && heads[0].parentNode, `Missing chart card: ${title}`);
+  return heads[0].parentNode;
+}
+function legendColors(container) {
+  return findAll(container, (n) => hasClass(n, "legend-swatch")).map((sw) => {
+    const st = String(sw.getAttribute("style") || "");
+    const m = st.match(/background:(#[0-9A-Fa-f]{6})/i) || st.match(/border-top:[^;]*?(#[0-9A-Fa-f]{6})/i);
+    return m ? m[1] : st;
+  });
+}
+
+async function runCase(payload) {
+  const tipNode = makeNode("div");
+  const rootNode = makeNode("main");
+  const themeBtn = makeNode("button");
+  const winToggle = makeNode("div");
+  const ids = {
+    "chart-tooltip": tipNode,
+    "report-root": rootNode,
+    "report-title": makeNode("span"),
+    "report-meta": makeNode("div"),
+    "status-badges": makeNode("span"),
+    "lens-report-data": (() => { const s = makeNode("script"); s.textContent = JSON.stringify(payload); return s; })(),
+    "sidebar-toggle": makeNode("button"),
+    "sidebar": makeNode("aside"),
+    "theme-toggle": themeBtn,
+    "print-btn": makeNode("button"),
+    "window-toggle": winToggle,
+    "nav-list": makeNode("nav"),
+  };
+  const doc = {
+    documentElement: makeNode("html"),
+    body: makeNode("body"),
+    createElement: (t) => makeNode(t),
+    createElementNS: (_ns, t) => makeNode(t),
+    createTextNode: (t) => { const n = makeNode("#text"); n.textContent = String(t); return n; },
+    getElementById: (id) => ids[id] || makeNode("div"),
+    querySelectorAll: () => [],
+  };
+  doc.documentElement.setAttribute("data-theme", "dark");
+  const ctx = {
+    document: doc,
+    window: { devicePixelRatio: 1, innerWidth: 1280, innerHeight: 800, scrollY: 0, addEventListener() {}, print() {} },
+    getComputedStyle: () => ({
+      getPropertyValue: (name) => {
+        const isLight = doc.documentElement.getAttribute("data-theme") === "light";
+        if (name === "--bg-card") return isLight ? "#FFFFFF" : "#171f2c";
+        if (name === "--border") return isLight ? "#D5DCE6" : "#273244";
+        if (name === "--text-muted") return isLight ? "#5A6B7C" : "#93a4bd";
+        if (name === "--accent") return isLight ? "#0095D9" : "#4c9aff";
+        return "";
+      },
+    }),
+    navigator: {},
+    TextDecoder, Uint8Array,
+    atob: (s) => Buffer.from(s, "base64").toString("binary"),
+    URL, Blob, Response,
+    DecompressionStream: globalThis.DecompressionStream,
+    ResizeObserver: undefined,
+    requestAnimationFrame: (fn) => fn(),
+    setTimeout, clearTimeout, console,
+    Math, Number, String, Array, Object, JSON, Set, Map, RegExp, Date, Error, Promise,
+    isFinite, parseFloat, parseInt,
+  };
+  ctx.window.document = doc;
+  vm.runInNewContext(chartsJs, ctx);
+  await new Promise((r) => setTimeout(r, 20));
+  return { root: rootNode, tip: tipNode, themeBtn, doc, ex: ctx.__testExports };
+}
+
+(async () => {
+  const full = await runCase(cases.full);
+  const { HELP_TEXTS, HELP_FORMULAS } = full.ex;
+
+  // 1. HELP_TEXTS and HELP_FORMULAS coverage & removal of obsolete dual-axis key
+  assert(!HELP_TEXTS["NIXL Bandwidth & Transfer Latency over Time"], "Obsolete HELP_TEXTS key must be removed");
+  assert(!HELP_FORMULAS["NIXL Bandwidth & Transfer Latency over Time"], "Obsolete HELP_FORMULAS key must be removed");
+  for (const title of ["NIXL Bandwidth over Time", "NIXL Transfer Latency over Time"]) {
+    assert(HELP_TEXTS[title] && HELP_TEXTS[title].length > 10, `Missing HELP_TEXTS for ${title}`);
+    assert(HELP_FORMULAS[title] && HELP_FORMULAS[title].length > 5, `Missing HELP_FORMULAS for ${title}`);
+  }
+
+  function checkPalettes(root, mode) {
+    const nixl = findAll(root, (n) => n.getAttribute("id") === "dt-nixl")[0];
+    assert(nixl, "Missing #dt-nixl");
+    const bwCard = findCard(nixl, "NIXL Bandwidth over Time");
+    const latCard = findCard(nixl, "NIXL Transfer Latency over Time");
+    assert(bwCard.parentNode === latCard.parentNode && hasClass(bwCard.parentNode, "grid-2"), "Both cards must sit in a .grid-2 row");
+    assert(!domText(nixl).includes("NIXL Bandwidth & Transfer Latency over Time"), "Old dual-axis title must not appear");
+
+    // Verify single-axis (zero right-hand Y-axis ticks; phase boundary labels Warmup/Drain excluded)
+    for (const card of [bwCard, latCard]) {
+      const rightTicks = findAll(
+        card,
+        (n) => n.tagName === "TEXT" && n.getAttribute("text-anchor") === "start" && !["Warmup", "Drain"].includes(domText(n).trim())
+      );
+      assert.strictEqual(rightTicks.length, 0, `Single-axis card must have zero right-hand Y ticks, got ${rightTicks.length}`);
+    }
+
+    const expBw = mode === "light" ? ["#0095D9", "#2251FF", "#16325C"] : ["#4c9aff", "#2ec27e", "#f5a623"];
+    const expLat = mode === "light" ? ["#0095D9", "#2251FF"] : ["#4c9aff", "#2ec27e"];
+
+    const bwPaths = findAll(bwCard, (n) => n.tagName === "PATH");
+    const bwFills = bwPaths.map((p) => p.getAttribute("fill")).filter((f) => f && f !== "none");
+    const bwStrokes = bwPaths.map((p) => p.getAttribute("stroke")).filter((s) => s && s !== "none");
+    assert.deepStrictEqual(bwFills, [expBw[0]], `Bandwidth area fill mismatch in ${mode}`);
+    assert.deepStrictEqual(bwStrokes, expBw, `Bandwidth strokes mismatch in ${mode}`);
+    assert.deepStrictEqual(legendColors(bwCard), expBw, `Bandwidth legend mismatch in ${mode}`);
+    const bwLegText = domText(bwCard);
+    assert(bwLegText.includes("Aggregate NIXL Bandwidth (Gb/s)") && bwLegText.includes("Effective Transfer Bandwidth (Gb/s)") && bwLegText.includes("Container Net max(TX,RX) (Gb/s)"));
+
+    const latStrokes = findAll(latCard, (n) => n.tagName === "PATH").map((p) => p.getAttribute("stroke")).filter((s) => s && s !== "none");
+    assert.deepStrictEqual(latStrokes, expLat, `Latency strokes mismatch in ${mode}`);
+    assert.deepStrictEqual(legendColors(latCard), expLat, `Latency legend mismatch in ${mode}`);
+    const latLegText = domText(latCard);
+    assert(latLegText.includes("NIXL Latency P50 (ms)") && latLegText.includes("NIXL Latency P99 (ms)"));
+  }
+
+  checkPalettes(full.root, "dark");
+
+  // 2. Crosshair synchronization & latency tooltip with transfer rate + phase shading in full window
+  full.ex.state.windowMode = "full";
+  full.ex.renderAllPages();
+  const nixlFullWin = findAll(full.root, (n) => n.getAttribute("id") === "dt-nixl")[0];
+  const bwCard = findCard(nixlFullWin, "NIXL Bandwidth over Time");
+  const latCard = findCard(nixlFullWin, "NIXL Transfer Latency over Time");
+
+  for (const card of [bwCard, latCard]) {
+    const phaseTexts = findAll(card, (n) => n.tagName === "TEXT").map(domText);
+    assert(phaseTexts.includes("Warmup") && phaseTexts.includes("Drain"), `Missing Warmup/Drain shading in full mode: ${phaseTexts}`);
+  }
+
+  const bwOverlay = findAll(bwCard, (n) => n.tagName === "RECT" && n.getAttribute("fill") === "transparent")[0];
+  const latOverlay = findAll(latCard, (n) => n.tagName === "RECT" && n.getAttribute("fill") === "transparent")[0];
+  const bwCrosshair = findAll(bwCard, (n) => n.tagName === "LINE" && n.getAttribute("stroke-dasharray") === "3 3")[0];
+  const latCrosshair = findAll(latCard, (n) => n.tagName === "LINE" && n.getAttribute("stroke-dasharray") === "3 3")[0];
+  assert(bwOverlay && latOverlay && bwCrosshair && latCrosshair, "Missing overlay or crosshair lines");
+
+  bwOverlay.dispatchEvent("mousemove", { clientX: 250, clientY: 100 });
+  assert.strictEqual(bwCrosshair.getAttribute("visibility"), "visible", "Bandwidth crosshair must be visible on hover");
+  assert.strictEqual(latCrosshair.getAttribute("visibility"), "visible", "Latency crosshair must sync on Bandwidth hover");
+
+  latOverlay.dispatchEvent("mousemove", { clientX: 250, clientY: 100 });
+  const tipTxt = full.tip.textContent;
+  assert(tipTxt.includes("NIXL Latency P50 (ms):") && tipTxt.includes("NIXL Latency P99 (ms):") && tipTxt.includes("Transfer Rate:") && tipTxt.includes("xfer/s"), `Latency tooltip missing P50/P99/transfer rate: ${tipTxt}`);
+
+  latOverlay.dispatchEvent("mouseleave", {});
+  assert.strictEqual(bwCrosshair.getAttribute("visibility"), "hidden", "Bandwidth crosshair must hide on mouseleave");
+  assert.strictEqual(latCrosshair.getAttribute("visibility"), "hidden", "Latency crosshair must hide on mouseleave");
+
+  // 3. Light mode check
+  full.themeBtn.dispatchEvent("click", { target: full.themeBtn });
+  assert.strictEqual(full.doc.documentElement.getAttribute("data-theme"), "light");
+  checkPalettes(full.root, "light");
+
+  // 4. Empty state when latency samples are absent (bandwidth still renders cleanly with 2 series)
+  const noLat = await runCase(cases.no_lat);
+  const nixlNoLat = findAll(noLat.root, (n) => n.getAttribute("id") === "dt-nixl")[0];
+  const bwOnlyCard = findCard(nixlNoLat, "NIXL Bandwidth over Time");
+  const latEmptyCard = findCard(nixlNoLat, "NIXL Transfer Latency over Time");
+  assert.deepStrictEqual(legendColors(bwOnlyCard), ["#4c9aff", "#2ec27e"]);
+  assert(domText(latEmptyCard).includes("No NIXL transfer latency time-series samples available."), `Expected latency empty state: ${domText(latEmptyCard)}`);
+})().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});
+"""
+    proc = subprocess.run(
+        [node_bin, "-e", vm_harness, str(charts_js_path)],
+        input=json.dumps(
+            {
+                "full": _extract_embedded_report_json(html_full),
+                "no_lat": _extract_embedded_report_json(html_no_lat),
+            }
+        ),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, (
+        f"Node v60 NIXL split charts check failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+    )
+
+
+def test_v62_hardware_topology_and_active_nics(sim_env: Path) -> None:
+    """Offline v62 HTML report validates #h-topology, homogeneous node merging, active NIC filtering, and RDMA/TCP fabric."""
+    from llm_d_lens.simulation.reporting import builder as report_builder
+    from llm_d_lens.simulation.reporting.builder import _compact_report_payload, _nic_activity_sort_key
+
+    assets_dir = importlib.resources.files("llm_d_lens.simulation.reporting").joinpath("assets")
+    template_html = assets_dir.joinpath("report_template.html").read_text(encoding="utf-8")
+    charts_js = assets_dir.joinpath("report_charts.js").read_text(encoding="utf-8")
+    charts_js_path = Path(str(assets_dir.joinpath("report_charts.js")))
+
+    # 1. Version marker & zero v61 remnants + --topo-* light/dark CSS tokens + sidebar subnav
+    assert report_builder.REPORT_TEMPLATE_VERSION_MARKER == "<!-- lens-report-v79 -->"
+    assert "<!-- lens-report-v79 -->" in template_html
+    stale_marker = "lens-report-v" + "61"
+    assert stale_marker not in template_html
+    assert stale_marker not in Path(report_builder.__file__).read_text(encoding="utf-8")
+    assert 'href="#h-topology" data-page="hardware"' in template_html
+    for css_tok in (
+        "--topo-canvas-bg:",
+        "--topo-card-bg:",
+        "--topo-cpu-bg:",
+        "--topo-memory-bg:",
+        "--topo-pci-bar-bg:",
+        "--topo-accel-alloc-bg:",
+        "--topo-accel-idle-bg:",
+        "--topo-nic-rdma-bg:",
+        "--topo-nic-tcp-bg:",
+        "--topo-nic-mixed-bg:",
+        "--topo-fabric-rdma-bg:",
+        "--topo-fabric-tcp-bg:",
+        "--topo-fabric-mixed-bg:",
+        "--topo-control-bg:",
+        "--topo-control-border:",
+        "--topo-control-text:",
+        "--topo-control-sub-text:",
+        "--topo-control-link-stroke:",
+        "--topo-numa-domain-bg:",
+        "--topo-rc-header-bg:",
+        "--topo-rc-header-border:",
+        "--topo-rc-header-text:",
+    ):
+        assert template_html.count(css_tok) >= 2, f"Missing dark/light CSS var {css_tok}"
+
+    # 2. HELP_TEXTS / HELP_FORMULAS parity for #h-topology & Active NICs with zero forbidden terms
+    for help_key in ("h-topology", "Hardware Architecture & Interconnect Topology", "Active NICs"):
+        assert charts_js.count(f'"{help_key}":') == 2, f"Expected 1:1 HELP_TEXTS+HELP_FORMULAS for {help_key!r}"
+
+    # 3. builder.py _nic_activity_sort_key + _compact_report_payload preserves enriched topology & prioritizes active RDMA / bypass NICs
+    idle_nics = [
+        {
+            "device": f"eth_idle_{i}",
+            "up": False,
+            "rx_bytes_per_second": {"mean": 0.0, "max": 0.0},
+            "tx_bytes_per_second": {"mean": 0.0, "max": 0.0},
+        }
+        for i in range(18)
+    ]
+    rdma_nic = {
+        "device": "mlx5_0",
+        "up": True,
+        "rdma": True,
+        "speed_gbps": 400.0,
+        "mtu_bytes": 9000,
+        "rdma_rx_bytes_per_second": {"mean": 8.0e9, "max": 12.0e9},
+        "rdma_tx_bytes_per_second": {"mean": 7.5e9, "max": 11.0e9},
+    }
+    bypass_nic = {
+        "device": "roce0",
+        "up": True,
+        "speed_gbps": 200.0,
+        "mtu_bytes": 9000,
+        "rx_bytes_per_second": {"mean": 0.0, "max": 0.0},
+        "tx_bytes_per_second": {"mean": 0.0, "max": 0.0},
+    }
+    assert _nic_activity_sort_key(rdma_nic) < _nic_activity_sort_key(bypass_nic)
+    assert _nic_activity_sort_key(bypass_nic) < _nic_activity_sort_key(idle_nics[0])
+
+    sample_devices = [
+        {
+            "device_id": "xpu-0",
+            "pci_bdf": "0000:1a:00.0",
+            "pci_domain": "0000:1a",
+            "model": "Custom-XPU-128G",
+            "allocated": True,
+            "pod": "w-0",
+            "role": "worker",
+        },
+        {
+            "device_id": "xpu-1",
+            "pci_bdf": "0000:1a:00.1",
+            "pci_domain": "0000:1a",
+            "model": "Custom-XPU-128G",
+            "allocated": False,
+        },
+    ]
+    compacted = _compact_report_payload(
+        {
+            "server_telemetry": {
+                "per_node": [
+                    {
+                        "node": "worker-0",
+                        "cpu_sockets": 2,
+                        "cpu_model": "EPYC-9654",
+                        "cpu_cores_per_socket": 96,
+                        "numa_nodes": 2,
+                        "numa_memory_bytes": [512 * 1024**3, 512 * 1024**3],
+                        "devices": sample_devices,
+                        "network_interfaces": idle_nics + [bypass_nic, rdma_nic],
+                    }
+                ]
+            }
+        }
+    )
+    cn = compacted["server_telemetry"]["per_node"][0]
+    assert cn["cpu_sockets"] == 2
+    assert cn["cpu_model"] == "EPYC-9654"
+    assert cn["cpu_cores_per_socket"] == 96
+    assert cn["numa_nodes"] == 2
+    assert len(cn["numa_memory_bytes"]) == 2
+    assert len(cn["devices"]) == 2
+    assert len(cn["network_interfaces"]) == 16
+    kept_devs = [x["device"] for x in cn["network_interfaces"]]
+    assert kept_devs[0] == "mlx5_0"
+    assert "roce0" in kept_devs
+
+    # 4. Node VM DOM checks for #h-topology:
+    #    (a) 4 identical nodes merge into 1 card + RDMA IB counters + active-only NIC filtering + allocated/idle PCI slots + custom XPU label
+    #    (b) Heterogeneous Prefill vs Decode nodes render 2 cards + TCP fallback solid banner + legacy bare NIC table preservation
+    #    (c) >6 identical nodes truncate cleanly with (+2 more) and Tier 4 synthetic fallback
+    node_bin = shutil.which("node")
+    assert node_bin is not None, "Node.js is required to validate report_charts.js #h-topology"
+
+    def _mk_homogeneous_node(name: str, scale: float) -> dict[str, object]:
+        return {
+            "node": name,
+            "roles": ["worker"],
+            "pod_count": 1,
+            "pods": [f"{name}-pod"],
+            "allocated_accelerators": 2,
+            "accelerator_capacity": 4,
+            "accelerator_model": "Custom-XPU-128G",
+            "cpu_sockets": 2,
+            "cpu_model": "Custom-Host-CPU",
+            "cpu_cores_per_socket": 64,
+            "cpu_capacity_cores": 128,
+            "cpu_allocatable_cores": 124,
+            "numa_nodes": 2,
+            "numa_memory_bytes": [512 * 1024**3, 512 * 1024**3],
+            "memory_capacity_bytes": 1024 * 1024**3,
+            "gpu_memory_total_bytes": 256 * 1024**3,
+            "architecture": "amd64",
+            "devices": [
+                {
+                    "device_id": "xpu-0",
+                    "pci_bdf": "0000:1a:00.0",
+                    "pci_domain": "0000:1a",
+                    "model": "Custom-XPU-128G",
+                    "allocated": True,
+                    "pod": f"{name}-pod",
+                    "role": "worker",
+                },
+                {
+                    "device_id": "xpu-1",
+                    "pci_bdf": "0000:1a:00.1",
+                    "pci_domain": "0000:1a",
+                    "model": "Custom-XPU-128G",
+                    "allocated": True,
+                    "pod": f"{name}-pod",
+                    "role": "worker",
+                },
+                {
+                    "device_id": "xpu-2",
+                    "pci_bdf": "0000:8a:00.0",
+                    "pci_domain": "0000:8a",
+                    "model": "Custom-XPU-128G",
+                    "allocated": False,
+                },
+                {
+                    "device_id": "xpu-3",
+                    "pci_bdf": "0000:8a:00.1",
+                    "pci_domain": "0000:8a",
+                    "model": "Custom-XPU-128G",
+                    "allocated": False,
+                },
+            ],
+            "network_interfaces": [
+                {
+                    "device": "lo",
+                    "up": True,
+                    "rx_bytes_per_second": {"mean": 5.0e6, "max": 8.0e6},
+                    "tx_bytes_per_second": {"mean": 5.0e6, "max": 8.0e6},
+                },
+                {
+                    "device": "cali0",
+                    "up": True,
+                    "rx_bytes_per_second": {"mean": 4.0e6, "max": 6.0e6},
+                    "tx_bytes_per_second": {"mean": 4.0e6, "max": 6.0e6},
+                },
+                {
+                    "device": "eno1",
+                    "up": True,
+                    "speed_gbps": 10.0,
+                    "mtu_bytes": 1500,
+                    "rx_bytes_per_second": {"mean": 1000.0, "max": 2000.0},
+                    "tx_bytes_per_second": {"mean": 1000.0, "max": 2000.0},
+                },
+                {
+                    "device": "ens2f1",
+                    "up": False,
+                    "operstate": "down",
+                    "speed_gbps": 400.0,
+                    "mtu_bytes": 9000,
+                    "rdma": True,
+                    "rdma_rx_bytes_per_second": {"mean": 5.0e9, "max": 6.0e9},
+                },
+                {
+                    "device": "mlx5_0",
+                    "up": True,
+                    "rdma": True,
+                    "speed_gbps": 400.0,
+                    "mtu_bytes": 9000,
+                    "rdma_rx_bytes_per_second": {"mean": 4.0e9 * scale, "max": 6.0e9 * scale},
+                    "rdma_tx_bytes_per_second": {"mean": 3.5e9 * scale, "max": 5.0e9 * scale},
+                },
+            ],
+        }
+
+    payload_homo_rdma = {
+        "schema_version": 1,
+        "task": {"id": "t-homo", "name": "Homogeneous RDMA", "endpoint_mode": "deployment"},
+        "forensics": {
+            "schema_version": 12,
+            "nixl_bandwidth": {
+                "available": True,
+                "bw_unit": "Gb/s",
+                "summary": {"agg_bw_mean_gbps": 180.0},
+                "transport_signal": {
+                    "classification": "kernel_bypass_confirmed",
+                    "nixl_mean_gbps": 180.0,
+                    "kernel_net_to_nixl_ratio": 0.04,
+                },
+            },
+        },
+        "client_series": {"buckets": [], "windows": {"profiling": {}, "full": {}}},
+        "server_telemetry": {
+            "available": True,
+            "status": "available",
+            "topology_mode": "aggregated",
+            "hardware_profile": {
+                "id": "custom-xpu",
+                "display_name": "Custom XPU",
+                "vendor": "custom",
+                "ui": {"labels": {"metric_group": "XPU"}},
+            },
+            "per_node": [
+                _mk_homogeneous_node("smc-18", 1.0),
+                _mk_homogeneous_node("smc-19", 1.15),
+                _mk_homogeneous_node("smc-20", 0.92),
+                _mk_homogeneous_node("smc-22", 1.05),
+            ],
+            "per_pod": [],
+            "series": [{"t": 0.0, "kv_cache_pct": 30.0}],
+        },
+    }
+
+    payload_hetero_tcp = {
+        "schema_version": 1,
+        "task": {"id": "t-hetero", "name": "Heterogeneous TCP", "endpoint_mode": "deployment"},
+        "forensics": {
+            "schema_version": 12,
+            "nixl_bandwidth": {
+                "available": True,
+                "bw_unit": "Gb/s",
+                "summary": {"agg_bw_mean_gbps": 8.5},
+                "transport_signal": {
+                    "classification": "tcp_fallback_suspected",
+                    "nixl_mean_gbps": 8.5,
+                    "kernel_net_to_nixl_ratio": 1.02,
+                },
+            },
+        },
+        "client_series": {"buckets": [], "windows": {"profiling": {}, "full": {}}},
+        "server_telemetry": {
+            "available": True,
+            "status": "available",
+            "topology_mode": "disaggregated",
+            "hardware_profile": {
+                "id": "custom-accel",
+                "display_name": "Custom Accel",
+                "vendor": "custom",
+                "metric_group": "NPU",
+            },
+            "per_node": [
+                {
+                    "node": "p-node-0",
+                    "roles": ["prefill"],
+                    "allocated_accelerators": 4,
+                    "accelerator_capacity": 4,
+                    "accelerator_model": "NPU-900",
+                    "cpu_capacity_cores": 64,
+                    "memory_capacity_bytes": 256 * 1024**3,
+                    "network_interfaces": [
+                        {
+                            "device": "eth0",
+                            "up": True,
+                            "speed_gbps": 100.0,
+                            "rx_bytes_per_second": {"mean": 1.2e9, "max": 2.0e9},
+                            "tx_bytes_per_second": {"mean": 1.1e9, "max": 1.8e9},
+                        },
+                        {
+                            "device": "eno2",
+                            "up": True,
+                            "rx_bytes_per_second": {"mean": 500.0, "max": 1000.0},
+                            "tx_bytes_per_second": {"mean": 500.0, "max": 1000.0},
+                        },
+                    ],
+                },
+                {
+                    "node": "d-node-0",
+                    "roles": ["decode"],
+                    "allocated_accelerators": 2,
+                    "accelerator_capacity": 4,
+                    "accelerator_model": "NPU-900",
+                    "cpu_capacity_cores": 64,
+                    "memory_capacity_bytes": 256 * 1024**3,
+                    "network_interfaces": ["nic0", "nic1", "nic2", "nic3", "nic4"],
+                },
+            ],
+            "per_pod": [],
+            "series": [{"t": 0.0, "kv_cache_pct": 30.0}],
+        },
+    }
+
+    payload_many_nodes = {
+        "schema_version": 1,
+        "task": {"id": "t-many", "name": "8-Node Truncation", "endpoint_mode": "deployment"},
+        "forensics": {},
+        "client_series": {"buckets": [], "windows": {"profiling": {}, "full": {}}},
+        "server_telemetry": {
+            "available": True,
+            "status": "available",
+            "topology_mode": "aggregated",
+            "per_node": [
+                {
+                    "node": f"wk-{i}",
+                    "roles": ["worker"],
+                    "allocated_accelerators": 2,
+                    "accelerator_capacity": 2,
+                    "cpu_capacity_cores": 32,
+                    "memory_capacity_bytes": 128 * 1024**3,
+                    "network_interfaces": [
+                        {"device": "eno1", "up": True, "rx_bytes_per_second": {"mean": 100.0, "max": 200.0}},
+                    ],
+                }
+                for i in range(8)
+            ],
+            "per_pod": [],
+            "series": [{"t": 0.0, "kv_cache_pct": 25.0}],
+        },
+    }
+
+    vm_harness = """
+const fs = require("fs");
+const vm = require("vm");
+const assert = require("assert");
+const rawCharts = fs.readFileSync(process.argv[1], "utf8");
+const idx = rawCharts.lastIndexOf("})();");
+assert(idx > 0, "Could not locate IIFE end in report_charts.js");
+const chartsJs = rawCharts.slice(0, idx) + "\\nglobalThis.__testExports = { HELP_TEXTS, HELP_FORMULAS, buildHardwareTopologyModel, state, renderAllPages };\\n})();\\n";
+const cases = JSON.parse(fs.readFileSync(0, "utf8"));
+
+function makeNode(tag) {
+  const node = {
+    tagName: tag.toUpperCase(),
+    children: [],
+    attributes: {},
+    listeners: {},
+    style: {},
+    textContent: "",
+    className: "",
+    parentNode: null,
+    classList: {
+      _owner: null,
+      add(c) { const s = new Set((this._owner.className || "").split(/\\s+/).filter(Boolean)); s.add(c); this._owner.className = [...s].join(" "); },
+      remove(...cs) { const rm = new Set(cs); this._owner.className = (this._owner.className || "").split(/\\s+/).filter((c) => c && !rm.has(c)).join(" "); },
+      toggle(c, force) { const s = new Set((this._owner.className || "").split(/\\s+/).filter(Boolean)); const has = s.has(c); const on = force === undefined ? !has : Boolean(force); if (on) s.add(c); else s.delete(c); this._owner.className = [...s].join(" "); return on; },
+      contains(c) { return (this._owner.className || "").split(/\\s+/).includes(c); },
+    },
+    setAttribute(k, v) { this.attributes[k] = String(v); if (k === "class") this.className = String(v); },
+    getAttribute(k) { if (k === "class" && this.className) return String(this.className); return Object.prototype.hasOwnProperty.call(this.attributes, k) ? this.attributes[k] : null; },
+    appendChild(child) {
+      if (child != null) {
+        if (typeof child === "string") { const t = makeNode("#text"); t.textContent = child; t.parentNode = this; this.children.push(t); }
+        else { child.parentNode = this; this.children.push(child); }
+      }
+      return child;
+    },
+    append(...items) { for (const i of items) if (i != null) this.appendChild(i); },
+    replaceChildren(...items) { this.children = []; this.append(...items); },
+    addEventListener(evt, fn) { (this.listeners[evt] = this.listeners[evt] || []).push(fn); },
+    dispatchEvent(evt, evtObj) { const p = Object.assign({ target: this, stopPropagation() {}, preventDefault() {} }, evtObj || {}); for (const fn of this.listeners[evt] || []) fn(p); },
+    closest() { return null; },
+    querySelectorAll() { return []; },
+    querySelector() { return null; },
+    scrollIntoView() {},
+    getBoundingClientRect() { return { left: 0, top: 0, width: 640, height: 280, right: 640, bottom: 280 }; },
+  };
+  node.classList._owner = node;
+  return node;
+}
+function findAll(root, pred, out = []) {
+  if (!root || typeof root !== "object") return out;
+  if (pred(root)) out.push(root);
+  for (const ch of root.children || []) findAll(ch, pred, out);
+  return out;
+}
+function hasClass(node, cls) {
+  const cn = node.className || node.getAttribute("class") || "";
+  return cn.split(/\\s+/).includes(cls);
+}
+function nodeText(node) {
+  if (!node || typeof node !== "object") return "";
+  const self = node.textContent ? [node.textContent] : [];
+  return self.concat((node.children || []).map(nodeText)).join(" ").replace(/\\s+/g, " ").trim();
+}
+
+async function runCase(payload) {
+  const reportRoot = makeNode("main");
+  const dataScript = makeNode("script");
+  dataScript.textContent = JSON.stringify(payload);
+  const navList = makeNode("nav");
+  const ids = {
+    "chart-tooltip": makeNode("div"),
+    "report-root": reportRoot,
+    "report-title": makeNode("span"),
+    "report-meta": makeNode("div"),
+    "status-badges": makeNode("span"),
+    "lens-report-data": dataScript,
+    "sidebar-toggle": makeNode("button"),
+    "sidebar": makeNode("aside"),
+    "theme-toggle": makeNode("button"),
+    "print-btn": makeNode("button"),
+    "window-toggle": makeNode("div"),
+    "nav-list": navList,
+  };
+  const doc = {
+    documentElement: makeNode("html"),
+    body: makeNode("body"),
+    createElement: (t) => makeNode(t),
+    createElementNS: (_ns, t) => makeNode(t),
+    createTextNode: (t) => { const n = makeNode("#text"); n.textContent = String(t); return n; },
+    getElementById: (id) => ids[id] || makeNode("div"),
+    querySelectorAll: () => [],
+  };
+  const ctx = {
+    document: doc,
+    window: { devicePixelRatio: 1, innerWidth: 1280, innerHeight: 800, scrollY: 0, addEventListener() {}, print() {} },
+    getComputedStyle: () => ({ getPropertyValue: () => "#93a4bd" }),
+    navigator: {},
+    TextDecoder, Uint8Array,
+    atob: (s) => Buffer.from(s, "base64").toString("binary"),
+    URL, Blob, Response,
+    DecompressionStream: globalThis.DecompressionStream,
+    ResizeObserver: undefined,
+    requestAnimationFrame: (fn) => fn(),
+    setTimeout, clearTimeout, console,
+    Math, Number, String, Array, Object, JSON, Set, Map, RegExp, Date, Error, Promise,
+    isFinite, parseFloat, parseInt,
+  };
+  ctx.window.document = doc;
+  vm.runInNewContext(chartsJs, ctx);
+  await new Promise((r) => setTimeout(r, 20));
+  return { root: reportRoot, ex: ctx.__testExports };
+}
+
+(async () => {
+  // (a) Homogeneous 4-node RDMA IB cluster merges into 1 card with active-only NICs & custom XPU profile
+  const resHomo = await runCase(cases.homo_rdma);
+  const hwHomo = resHomo.root.children.find((n) => n.getAttribute("data-page") === "hardware");
+  const hTopoHomo = findAll(hwHomo, (n) => n.getAttribute("id") === "h-topology")[0];
+  assert(hTopoHomo, "Expected #h-topology section");
+  const topoCardsHomo = findAll(hTopoHomo, (n) => hasClass(n, "topo-card"));
+  assert.strictEqual(topoCardsHomo.length, 1, `Expected 4 identical nodes to merge into 1 card, got ${topoCardsHomo.length}`);
+  const homoText = nodeText(hTopoHomo);
+  assert(homoText.includes("4× Worker Nodes — smc-18, smc-19, smc-20, smc-22"), `Missing merged header: ${homoText}`);
+  assert(homoText.includes("NUMA 0") && homoText.includes("NUMA 1"), "Missing NUMA domains");
+  assert(homoText.includes("CPU 0: Custom-Host-CPU") && homoText.includes("CPU 1: Custom-Host-CPU"), "Missing CPU sockets");
+  assert(homoText.includes("PCIe Root Complex 1 (Bus 0x1a)") && homoText.includes("PCIe Root Complex 2 (Bus 0x8a)"), `Missing PCIe Root Complexes: ${homoText}`);
+  assert(homoText.includes("XPU 0") && homoText.includes("XPU 3"), "Missing profile-driven XPU tiles");
+  assert(!homoText.includes("GPU") && !homoText.includes("Xeon") && !homoText.includes("ConnectX") && !homoText.includes("Broadcom"), `Hardcoded vendor string leaked: ${homoText}`);
+  assert(homoText.includes("mlx5_0") && !homoText.includes("eno1") && !homoText.includes("ens2f1") && !homoText.includes("cali0") && !homoText.includes("lo "), `Inactive/virtual NIC leaked: ${homoText}`);
+  const rdmaBanner = findAll(hTopoHomo, (n) => hasClass(n, "topo-fabric-banner") && hasClass(n, "rdma"))[0];
+  assert(rdmaBanner && nodeText(rdmaBanner).includes("RDMA Data Plane Fabric"), "Expected RDMA fabric banner");
+  const allocTiles = findAll(hTopoHomo, (n) => hasClass(n, "topo-accel-tile") && hasClass(n, "alloc"));
+  const idleTiles = findAll(hTopoHomo, (n) => hasClass(n, "topo-accel-tile") && hasClass(n, "idle"));
+  assert.strictEqual(allocTiles.length, 2);
+  assert.strictEqual(idleTiles.length, 2);
+
+  // (b) Heterogeneous Prefill vs Decode TCP fallback cluster renders 2 cards + solid TCP banner + #h-nodes alignment
+  const resHetero = await runCase(cases.hetero_tcp);
+  const hwHetero = resHetero.root.children.find((n) => n.getAttribute("data-page") === "hardware");
+  const hTopoHetero = findAll(hwHetero, (n) => n.getAttribute("id") === "h-topology")[0];
+  const topoCardsHetero = findAll(hTopoHetero, (n) => hasClass(n, "topo-card"));
+  assert.strictEqual(topoCardsHetero.length, 2, "Expected 2 cards for heterogeneous Prefill vs Decode nodes");
+  const heteroText = nodeText(hTopoHetero);
+  assert(heteroText.includes("p-node-0 — Prefill Node") && heteroText.includes("d-node-0 — Decode Node"), heteroText);
+  assert(heteroText.includes("eth0") && !heteroText.includes("eno2"), `Idle eno2 leaked: ${heteroText}`);
+  assert(!heteroText.includes("RDMA"), `TCP fallback must not be labeled RDMA: ${heteroText}`);
+  const tcpBanner = findAll(hTopoHetero, (n) => hasClass(n, "topo-fabric-banner") && hasClass(n, "tcp"))[0];
+  assert(tcpBanner && nodeText(tcpBanner).includes("TCP / Ethernet Data Plane"), "Expected TCP fabric banner");
+  const hNodesHetero = findAll(hwHetero, (n) => n.getAttribute("id") === "h-nodes")[0];
+  const hNodesText = nodeText(hNodesHetero);
+  assert(hNodesText.includes("Active NICs") && hNodesText.includes("+1"), "Expected Active NICs column with legacy +1 overflow for d-node-0");
+  assert(!hNodesText.includes("eno2"), "Idle eno2 must be excluded from #h-nodes Active NICs when metadata exists");
+
+  // (c) >6 identical nodes truncate cleanly (+2 more) and Tier 4 synthetic fallback appears when all NICs are idle
+  const resMany = await runCase(cases.many_nodes);
+  const hwMany = resMany.root.children.find((n) => n.getAttribute("data-page") === "hardware");
+  const hTopoMany = findAll(hwMany, (n) => n.getAttribute("id") === "h-topology")[0];
+  const manyText = nodeText(hTopoMany);
+  assert(manyText.includes("8× Worker Nodes — wk-0, wk-1, wk-2, wk-3, wk-4, wk-5 (+2 more)"), `Unexpected truncation header: ${manyText}`);
+  assert(manyText.includes("Active Data Plane Interface"), "Expected Tier 4 synthetic fallback NIC");
+  assert(!manyText.includes("eno1"), "Idle eno1 must not appear in diagram");
+  const hNodesMany = findAll(hwMany, (n) => n.getAttribute("id") === "h-nodes")[0];
+  assert(!nodeText(hNodesMany).includes("eno1"), "Idle eno1 must not appear in #h-nodes when traffic metadata exists");
+})().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});
+"""
+    proc = subprocess.run(
+        [node_bin, "-e", vm_harness, str(charts_js_path)],
+        input=json.dumps(
+            {
+                "homo_rdma": payload_homo_rdma,
+                "hetero_tcp": payload_hetero_tcp,
+                "many_nodes": payload_many_nodes,
+            }
+        ),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, (
+        f"Node v62 Hardware Topology DOM check failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+    )
+
+
+def test_v63_flow_per_pod_cache_hit_and_replay_series(sim_env: Path) -> None:
+    """Offline v63 HTML report preserves per_pod_series and renders distinct per-pod metrics in #s-flow Summary and Replay."""
+    import importlib.resources
+    import shutil
+    import subprocess
+
+    from llm_d_lens.simulation.reporting import builder as report_builder
+
+    assets_dir = importlib.resources.files("llm_d_lens.simulation.reporting").joinpath("assets")
+    template_html = assets_dir.joinpath("report_template.html").read_text(encoding="utf-8")
+    charts_js_path = Path(str(assets_dir.joinpath("report_charts.js")))
+
+    assert report_builder.REPORT_TEMPLATE_VERSION_MARKER == "<!-- lens-report-v79 -->"
+    assert "<!-- lens-report-v79 -->" in template_html
+    stale_marker = "lens-report-v" + "62"
+    assert stale_marker not in template_html
+
+    task = _make_task("00000063", model_name="Qwen/Qwen3-32B")
+    server_with_per_pod_series = _sample_server_telemetry()
+    server_with_per_pod_series.update(
+        {
+            "source": "prometheus",
+            "namespace": "llm-d-sim",
+            "topology_mode": "disaggregated",
+            "step_seconds": 5,
+            "window": {"start": "2026-11-28T15:00:00Z", "end": "2026-11-28T15:00:15Z"},
+            "router": {"request_rate_rps": {"mean": 10.0}, "inflight_requests": {"mean": 8.0}},
+            "per_pod": [
+                {
+                    "pod": "prefill-0",
+                    "role": "prefill",
+                    "request_rate_rps": {"mean": 3.5},
+                    "failed_request_rate_rps": {"mean": 0.1},
+                    "input_token_rate_tps": {"mean": 1400.0},
+                    "output_token_rate_tps": {"mean": 20.0},
+                    "running_requests": {"mean": 4.0},
+                    "waiting_requests": {"mean": 2.0},
+                    "kv_cache_usage_percent": {"mean": 60.0},
+                    "prefix_cache_hit_percent": {"mean": 82.0},
+                    "external_prefix_cache_hit_percent": {"mean": 24.0},
+                },
+                {
+                    "pod": "prefill-1",
+                    "role": "prefill",
+                    "request_rate_rps": {"mean": 1.5},
+                    "failed_request_rate_rps": {"mean": 0.0},
+                    "input_token_rate_tps": {"mean": 600.0},
+                    "output_token_rate_tps": {"mean": 10.0},
+                    "running_requests": {"mean": 1.0},
+                    "waiting_requests": {"mean": 0.0},
+                    "kv_cache_usage_percent": {"mean": 30.0},
+                    "prefix_cache_hit_percent": {"mean": 31.0},
+                    "external_prefix_cache_hit_percent": {"mean": 6.0},
+                },
+                {
+                    "pod": "decode-0",
+                    "role": "decode",
+                    "request_rate_rps": {"mean": 3.0},
+                    "failed_request_rate_rps": {"mean": 0.2},
+                    "input_token_rate_tps": {"mean": 150.0},
+                    "output_token_rate_tps": {"mean": 900.0},
+                    "running_requests": {"mean": 6.0},
+                    "waiting_requests": {"mean": 4.0},
+                    "kv_cache_usage_percent": {"mean": 70.0},
+                    "prefix_cache_hit_percent": {"mean": 64.0},
+                    "external_prefix_cache_hit_percent": {"mean": 45.0},
+                },
+                {
+                    "pod": "decode-1",
+                    "role": "decode",
+                    "request_rate_rps": {"mean": 2.0},
+                    "failed_request_rate_rps": {"mean": 0.0},
+                    "input_token_rate_tps": {"mean": 100.0},
+                    "output_token_rate_tps": {"mean": 400.0},
+                    "running_requests": {"mean": 2.0},
+                    "waiting_requests": {"mean": 1.0},
+                    "kv_cache_usage_percent": {"mean": 35.0},
+                    "prefix_cache_hit_percent": {"mean": 19.0},
+                    "external_prefix_cache_hit_percent": {"mean": 12.0},
+                },
+            ],
+            "series": [
+                {
+                    "timestamp": "2026-11-28T15:00:00Z",
+                    "request_rate_rps": 5.0,
+                    "output_token_rate_tps": 1200.0,
+                    "running_requests": 6.0,
+                },
+                {
+                    "timestamp": "2026-11-28T15:00:05Z",
+                    "request_rate_rps": 7.0,
+                    "output_token_rate_tps": 1600.0,
+                    "running_requests": 10.0,
+                },
+            ],
+            "role_series": [
+                {
+                    "timestamp": "2026-11-28T15:00:00Z",
+                    "prefill_request_rate_rps": 5.0,
+                    "prefill_input_token_rate_tps": 1900.0,
+                    "prefill_output_token_rate_tps": 33.0,
+                    "decode_request_rate_rps": 5.0,
+                    "decode_output_token_rate_tps": 1200.0,
+                },
+                {
+                    "timestamp": "2026-11-28T15:00:05Z",
+                    "prefill_request_rate_rps": 7.0,
+                    "decode_request_rate_rps": 7.0,
+                },
+            ],
+            "per_pod_series": [
+                {
+                    "timestamp": "2026-11-28T15:00:00+00:00",
+                    "pods": {
+                        "prefill-0": {
+                            "request_rate_rps": 4.1,
+                            "input_token_rate_tps": 1500.0,
+                            "output_token_rate_tps": 25.0,
+                            "waiting_requests": 3.0,
+                            "kv_cache_usage_percent": 68.0,
+                            "prefix_cache_hit_percent": 88.0,
+                            "external_prefix_cache_hit_percent": 29.0,
+                        },
+                        "prefill-1": {
+                            "request_rate_rps": 0.9,
+                            "input_token_rate_tps": 400.0,
+                            "output_token_rate_tps": 8.0,
+                            "waiting_requests": 0.0,
+                            "kv_cache_usage_percent": 22.0,
+                            "prefix_cache_hit_percent": 18.0,
+                            "external_prefix_cache_hit_percent": 4.0,
+                        },
+                        "decode-0": {
+                            "request_rate_rps": 3.8,
+                            "input_token_rate_tps": 180.0,
+                            "output_token_rate_tps": 1000.0,
+                            "waiting_requests": 5.0,
+                            "kv_cache_usage_percent": 76.0,
+                            "prefix_cache_hit_percent": 71.0,
+                            "external_prefix_cache_hit_percent": 52.0,
+                        },
+                        "decode-1": {
+                            "request_rate_rps": 1.2,
+                            "input_token_rate_tps": 60.0,
+                            "output_token_rate_tps": 200.0,
+                            "waiting_requests": 1.0,
+                            "kv_cache_usage_percent": 24.0,
+                            "prefix_cache_hit_percent": 14.0,
+                            "external_prefix_cache_hit_percent": 9.0,
+                        },
+                    },
+                },
+                {
+                    "timestamp": "2026-11-28T15:00:05Z",
+                    "pods": {
+                        "prefill-0": {
+                            "request_rate_rps": 5.2,
+                            "prefix_cache_hit_percent": 75.0,
+                            "external_prefix_cache_hit_percent": 20.0,
+                            "kv_cache_usage_percent": 55.0,
+                        },
+                        "prefill-1": {
+                            "request_rate_rps": 1.8,
+                            "prefix_cache_hit_percent": 35.0,
+                            "external_prefix_cache_hit_percent": 10.0,
+                            "kv_cache_usage_percent": 25.0,
+                        },
+                        "decode-0": {
+                            "request_rate_rps": 4.5,
+                            "prefix_cache_hit_percent": 60.0,
+                            "external_prefix_cache_hit_percent": 40.0,
+                            "kv_cache_usage_percent": 80.0,
+                        },
+                        "decode-1": {
+                            "request_rate_rps": 2.5,
+                            "prefix_cache_hit_percent": 20.0,
+                            "external_prefix_cache_hit_percent": 10.0,
+                            "kv_cache_usage_percent": 40.0,
+                        },
+                    },
+                },
+            ],
+        }
+    )
+
+    html_out = render_html_report(
+        task,
+        client_series=_sample_client_series(),
+        server_telemetry=server_with_per_pod_series,
+        forensics={"verdict": {"code": "healthy", "label": "Healthy"}},
+    )
+    assert "<!-- lens-report-v79 -->" in html_out
+    embedded = _extract_embedded_report_json(html_out)
+    assert len(embedded["server_telemetry"].get("per_pod_series") or []) == 2
+
+    legacy_payload = {
+        "schema_version": 1,
+        "task": {"id": "t-legacy-flow", "name": "Legacy Flow", "endpoint_mode": "deployment"},
+        "forensics": {},
+        "client_series": {"buckets": [], "windows": {"profiling": {}, "full": {}}},
+        "server_telemetry": {
+            "available": True,
+            "status": "available",
+            "topology_mode": "disaggregated",
+            "step_seconds": 5,
+            "per_pod": server_with_per_pod_series["per_pod"],
+            "series": [
+                {"t": 0.0, "request_rate_rps": 5.0, "output_token_rate_tps": 1000.0},
+                {"t": 5.0, "request_rate_rps": 8.0, "output_token_rate_tps": 1400.0},
+            ],
+            "role_series": [
+                {
+                    "prefill_request_rate_rps": 5.0,
+                    "prefill_prefix_cache_hit_percent": 0.0,
+                    "prefill_external_prefix_cache_hit_percent": 0.0,
+                    "prefill_kv_cache_usage_percent": 0.0,
+                },
+                {
+                    "prefill_request_rate_rps": 8.0,
+                    "prefill_prefix_cache_hit_percent": 28.25,
+                    "prefill_external_prefix_cache_hit_percent": 100.0,
+                    "prefill_kv_cache_usage_percent": 90.0,
+                    "decode_request_rate_rps": 8.0,
+                },
+            ],
+        },
+    }
+
+    node_bin = shutil.which("node")
+    assert node_bin is not None, "Node.js is required to validate report_charts.js #s-flow"
+
+    vm_harness = """
+const fs = require("fs");
+const vm = require("vm");
+const assert = require("assert");
+const rawCharts = fs.readFileSync(process.argv[1], "utf8");
+const idx = rawCharts.lastIndexOf("})();");
+assert(idx > 0, "Could not locate IIFE end in report_charts.js");
+const chartsJs = rawCharts.slice(0, idx) + "\\nglobalThis.__testExports = { buildReportFlowStage, buildReportFlowStages, state, renderAllPages };\\n})();\\n";
+const cases = JSON.parse(fs.readFileSync(0, "utf8"));
+
+function makeNode(tag) {
+  const node = {
+    tagName: tag.toUpperCase(),
+    children: [],
+    attributes: {},
+    listeners: {},
+    style: {},
+    textContent: "",
+    className: "",
+    value: "",
+    parentNode: null,
+    classList: {
+      _owner: null,
+      add(c) { const s = new Set((this._owner.className || "").split(/\\s+/).filter(Boolean)); s.add(c); this._owner.className = [...s].join(" "); },
+      remove(...cs) { const rm = new Set(cs); this._owner.className = (this._owner.className || "").split(/\\s+/).filter((c) => c && !rm.has(c)).join(" "); },
+      toggle(c, force) { const s = new Set((this._owner.className || "").split(/\\s+/).filter(Boolean)); const has = s.has(c); const on = force === undefined ? !has : Boolean(force); if (on) s.add(c); else s.delete(c); this._owner.className = [...s].join(" "); return on; },
+      contains(c) { return (this._owner.className || "").split(/\\s+/).includes(c); },
+    },
+    setAttribute(k, v) { this.attributes[k] = String(v); if (k === "class") this.className = String(v); if (k === "value") this.value = String(v); },
+    getAttribute(k) { if (k === "class" && this.className) return String(this.className); return Object.prototype.hasOwnProperty.call(this.attributes, k) ? this.attributes[k] : null; },
+    appendChild(child) {
+      if (child != null) {
+        if (typeof child === "string") { const t = makeNode("#text"); t.textContent = child; t.parentNode = this; this.children.push(t); }
+        else { child.parentNode = this; this.children.push(child); }
+      }
+      return child;
+    },
+    append(...items) { for (const i of items) if (i != null) this.appendChild(i); },
+    replaceChildren(...items) { this.children = []; this.append(...items); },
+    addEventListener(evt, fn) { (this.listeners[evt] = this.listeners[evt] || []).push(fn); },
+    dispatchEvent(evt, evtObj) { const p = Object.assign({ target: this, stopPropagation() {}, preventDefault() {} }, evtObj || {}); for (const fn of this.listeners[evt] || []) fn(p); },
+    closest() { return null; },
+    querySelectorAll() { return []; },
+    querySelector() { return null; },
+    scrollIntoView() {},
+    getBoundingClientRect() { return { left: 0, top: 0, width: 640, height: 280, right: 640, bottom: 280 }; },
+  };
+  node.classList._owner = node;
+  return node;
+}
+function findAll(root, pred, out = []) {
+  if (!root || typeof root !== "object") return out;
+  if (pred(root)) out.push(root);
+  for (const ch of root.children || []) findAll(ch, pred, out);
+  return out;
+}
+function hasClass(node, cls) {
+  const cn = node.className || node.getAttribute("class") || "";
+  return cn.split(/\\s+/).includes(cls);
+}
+function nodeText(node) {
+  if (!node || typeof node !== "object") return "";
+  const self = node.textContent ? [node.textContent] : [];
+  return self.concat((node.children || []).map(nodeText)).join(" ").replace(/\\s+/g, " ").trim();
+}
+
+async function runCase(payload) {
+  const reportRoot = makeNode("main");
+  const dataScript = makeNode("script");
+  dataScript.textContent = JSON.stringify(payload);
+  const ids = {
+    "chart-tooltip": makeNode("div"),
+    "report-root": reportRoot,
+    "report-title": makeNode("span"),
+    "report-meta": makeNode("div"),
+    "status-badges": makeNode("span"),
+    "lens-report-data": dataScript,
+    "sidebar-toggle": makeNode("button"),
+    "sidebar": makeNode("aside"),
+    "theme-toggle": makeNode("button"),
+    "print-btn": makeNode("button"),
+    "window-toggle": makeNode("div"),
+    "nav-list": makeNode("nav"),
+  };
+  const doc = {
+    documentElement: makeNode("html"),
+    body: makeNode("body"),
+    createElement: (t) => makeNode(t),
+    createElementNS: (_ns, t) => makeNode(t),
+    createTextNode: (t) => { const n = makeNode("#text"); n.textContent = String(t); return n; },
+    getElementById: (id) => ids[id] || makeNode("div"),
+    querySelectorAll: () => [],
+  };
+  const ctx = {
+    document: doc,
+    window: { devicePixelRatio: 1, innerWidth: 1280, innerHeight: 800, scrollY: 0, addEventListener() {}, print() {} },
+    getComputedStyle: () => ({ getPropertyValue: () => "#93a4bd" }),
+    navigator: {},
+    TextDecoder, Uint8Array,
+    atob: (s) => Buffer.from(s, "base64").toString("binary"),
+    URL, Blob, Response,
+    DecompressionStream: globalThis.DecompressionStream,
+    ResizeObserver: undefined,
+    requestAnimationFrame: (fn) => fn(),
+    setTimeout, clearTimeout, setInterval: () => 1, clearInterval() {}, console,
+    Math, Number, String, Array, Object, JSON, Set, Map, RegExp, Date, Error, Promise,
+    isFinite, parseFloat, parseInt,
+  };
+  ctx.window.document = doc;
+  vm.runInNewContext(chartsJs, ctx);
+  await new Promise((r) => setTimeout(r, 20));
+  return { root: reportRoot, ex: ctx.__testExports };
+}
+
+(async () => {
+  // 1. With per_pod_series: verify buildReportFlowStages + Replay + scrub + Summary
+  const res = await runCase(cases.withSeries);
+  const stages = res.ex.buildReportFlowStages(cases.withSeries.server_telemetry);
+  const prefillStage = stages.find((s) => s.role === "prefill");
+  const decodeStage = stages.find((s) => s.role === "decode");
+  assert(prefillStage && prefillStage.instances.length === 2, "Expected 2 prefill instances");
+  assert.strictEqual(prefillStage.instances[0].prefix_hit_pct, 82);
+  assert.strictEqual(prefillStage.instances[0].ext_prefix_hit_pct, 24);
+  assert.strictEqual(prefillStage.instances[1].prefix_hit_pct, 31);
+  assert.strictEqual(prefillStage.instances[1].ext_prefix_hit_pct, 6);
+  assert.strictEqual(prefillStage.ext_prefix_hit_pct, 15);
+  assert.strictEqual(decodeStage.instances[0].prefix_hit_pct, 64);
+  assert.strictEqual(decodeStage.instances[0].ext_prefix_hit_pct, 45);
+  assert.strictEqual(decodeStage.instances[1].prefix_hit_pct, 19);
+  assert.strictEqual(decodeStage.instances[1].ext_prefix_hit_pct, 12);
+
+  const serving = res.root.children.find((n) => n.getAttribute("data-page") === "serving");
+  const flowSec = findAll(serving, (n) => n.getAttribute("id") === "s-flow")[0];
+  assert(flowSec, "Missing #s-flow");
+  const badFilterBars = findAll(
+    flowSec,
+    (n) => hasClass(n, "filter-bar") && findAll(n, (c) => hasClass(c, "badge")).length > 0
+  );
+  assert.strictEqual(badFilterBars.length, 0, "Unexpected badge filter-bar in #s-flow");
+
+  // Initial Replay frame 0 (t=0, first active frame)
+  const podTextMap = () => {
+    const out = {};
+    for (const row of findAll(flowSec, (n) => hasClass(n, "flow-pod-row"))) {
+      out[row.getAttribute("data-pod")] = nodeText(row);
+    }
+    return out;
+  };
+  let pods = podTextMap();
+  assert(pods["prefill-0"].includes("Prefix Hit: 88%") && pods["prefill-0"].includes("Ext Hit: 29%") && pods["prefill-0"].includes("KV: 68%"), pods["prefill-0"]);
+  assert(pods["prefill-1"].includes("Prefix Hit: 18%") && pods["prefill-1"].includes("Ext Hit: 4%") && pods["prefill-1"].includes("KV: 22%"), pods["prefill-1"]);
+  assert(pods["decode-0"].includes("Prefix Hit: 71%") && pods["decode-0"].includes("Ext Hit: 52%"), pods["decode-0"]);
+  assert(pods["decode-1"].includes("Prefix Hit: 14%") && pods["decode-1"].includes("Ext Hit: 9%"), pods["decode-1"]);
+  assert(nodeText(flowSec).includes("Prefix Hit: 53%") && nodeText(flowSec).includes("Ext Hit: 16.50%"), nodeText(flowSec));
+
+  // Scrub to frame 1
+  const slider = findAll(flowSec, (n) => n.tagName === "INPUT" && n.getAttribute("type") === "range")[0];
+  assert(slider, "Missing replay scrubber slider");
+  slider.dispatchEvent("input", { target: { value: "1" } });
+  pods = podTextMap();
+  assert(pods["prefill-0"].includes("Prefix Hit: 75%") && pods["prefill-0"].includes("Ext Hit: 20%"), pods["prefill-0"]);
+  assert(pods["prefill-1"].includes("Prefix Hit: 35%") && pods["prefill-1"].includes("Ext Hit: 10%"), pods["prefill-1"]);
+  assert(pods["decode-0"].includes("Prefix Hit: 60%") && pods["decode-0"].includes("Ext Hit: 40%"), pods["decode-0"]);
+  assert(pods["decode-1"].includes("Prefix Hit: 20%") && pods["decode-1"].includes("Ext Hit: 10%"), pods["decode-1"]);
+
+  // Switch to Summary mode
+  const summaryBtn = findAll(flowSec, (n) => n.tagName === "BUTTON" && n.textContent === "Summary")[0];
+  assert(summaryBtn, "Missing Summary button");
+  summaryBtn.dispatchEvent("click");
+  pods = podTextMap();
+  assert(pods["prefill-0"].includes("Prefix Hit: 82%") && pods["prefill-0"].includes("Ext Hit: 24%"), pods["prefill-0"]);
+  assert(pods["prefill-1"].includes("Prefix Hit: 31%") && pods["prefill-1"].includes("Ext Hit: 6%"), pods["prefill-1"]);
+  assert(pods["decode-0"].includes("Prefix Hit: 64%") && pods["decode-0"].includes("Ext Hit: 45%"), pods["decode-0"]);
+  assert(pods["decode-1"].includes("Prefix Hit: 19%") && pods["decode-1"].includes("Ext Hit: 12%"), pods["decode-1"]);
+
+  // 2. Legacy fallback without per_pod_series preserves per-pod differentiation via roleMean scaling
+  const leg = await runCase(cases.legacy);
+  const legServing = leg.root.children.find((n) => n.getAttribute("data-page") === "serving");
+  const legFlow = findAll(legServing, (n) => n.getAttribute("id") === "s-flow")[0];
+  const legSlider = findAll(legFlow, (n) => n.tagName === "INPUT" && n.getAttribute("type") === "range")[0];
+  assert(legSlider, "Missing legacy replay slider");
+  legSlider.dispatchEvent("input", { target: { value: "1" } });
+  const legPods = {};
+  for (const row of findAll(legFlow, (n) => hasClass(n, "flow-pod-row"))) {
+    legPods[row.getAttribute("data-pod")] = nodeText(row);
+  }
+  // prefill-0: 82 * (28.25 / 56.5) = 41%, prefill-1: 31 * (28.25 / 56.5) = 15.50%
+  assert(legPods["prefill-0"].includes("Prefix Hit: 41%") && legPods["prefill-0"].includes("KV: 100%"), legPods["prefill-0"]);
+  assert(legPods["prefill-1"].includes("Prefix Hit: 15.50%") && legPods["prefill-1"].includes("KV: 60%"), legPods["prefill-1"]);
+  // decode had no rolePt -> keeps summary 64% vs 19%
+  assert(legPods["decode-0"].includes("Prefix Hit: 64%") && legPods["decode-1"].includes("Prefix Hit: 19%"), JSON.stringify(legPods));
+})().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});
+"""
+    proc = subprocess.run(
+        [node_bin, "-e", vm_harness, str(charts_js_path)],
+        input=json.dumps({"withSeries": embedded, "legacy": legacy_payload}),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, (
+        f"Node v63 #s-flow per-pod check failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+    )
+
+
+def test_v64_overview_power_per_pod_per_node_and_summary_fallback(sim_env: Path) -> None:
+    """Offline v64 HTML report handles per-pod, per-node fallback, summary fallback, and empty state in #o-power."""
+    import importlib.resources
+    import shutil
+    import subprocess
+
+    from llm_d_lens.simulation.reporting import builder as report_builder
+
+    assets_dir = importlib.resources.files("llm_d_lens.simulation.reporting").joinpath("assets")
+    template_html = assets_dir.joinpath("report_template.html").read_text(encoding="utf-8")
+    charts_js_path = Path(str(assets_dir.joinpath("report_charts.js")))
+
+    assert report_builder.REPORT_TEMPLATE_VERSION_MARKER == "<!-- lens-report-v79 -->"
+    assert "<!-- lens-report-v79 -->" in template_html
+    stale_marker = "lens-report-v" + "63"
+    assert stale_marker not in template_html
+    assert stale_marker not in Path(report_builder.__file__).read_text(encoding="utf-8")
+
+    task = _make_task("00000064", model_name="Qwen/Qwen3-32B")
+
+    def build_embedded(server_tel: dict[str, object]) -> dict[str, object]:
+        html_out = render_html_report(
+            task,
+            client_series=_sample_client_series(),
+            server_telemetry=server_tel,
+            forensics={"verdict": {"code": "healthy", "label": "Healthy"}},
+        )
+        assert "<!-- lens-report-v79 -->" in html_out
+        return _extract_embedded_report_json(html_out)
+
+    pod_payload = build_embedded(
+        {
+            "available": True,
+            "status": "available",
+            "per_pod": [
+                {"pod": "worker-0", "role": "worker", "gpu_power_watts": {"mean": 280.0, "max": 350.0}},
+                {"pod": "worker-1", "role": "worker", "gpu_power_watts": {"mean": 310.0, "max": 420.0}},
+            ],
+            "per_node": [{"node": "node-0", "gpu_power_watts": {"mean": 590.0, "max": 770.0}}],
+        }
+    )
+    node_payload = build_embedded(
+        {
+            "available": True,
+            "status": "available",
+            "per_pod": [{"pod": "worker-0", "role": "worker"}],
+            "per_node": [
+                {"node": "gpu-node-0", "gpu_power_watts": {"mean": 240.0, "max": 320.0}},
+                {"node": "gpu-node-1", "power_watts": {"mean": 260.0, "max": 340.0}},
+            ],
+        }
+    )
+    summary_payload = build_embedded(
+        {
+            "available": True,
+            "status": "available",
+            "per_pod": [{"pod": "worker-0", "role": "worker"}],
+            "per_node": [{"node": "gpu-node-0"}],
+            "energy": {
+                "accelerator_avg_power_watts": 415.0,
+                "accelerator_peak_power_watts": 520.0,
+                "accelerator_energy_wh": 4.5,
+                "output_tokens_per_wh": 120.0,
+            },
+        }
+    )
+    empty_payload = build_embedded(
+        {
+            "available": True,
+            "status": "available",
+            "per_pod": [{"pod": "worker-0", "role": "worker"}],
+            "per_node": [{"node": "gpu-node-0"}],
+        }
+    )
+
+    node_bin = shutil.which("node")
+    assert node_bin is not None, "Node.js is required to validate report_charts.js #o-power"
+
+    vm_harness = """
+const fs = require("fs");
+const vm = require("vm");
+const assert = require("assert");
+const rawCharts = fs.readFileSync(process.argv[1], "utf8");
+const idx = rawCharts.lastIndexOf("})();");
+assert(idx > 0, "Could not locate IIFE end in report_charts.js");
+const chartsJs = rawCharts.slice(0, idx) + "\\nglobalThis.__testExports = { renderAllPages };\\n})();\\n";
+const cases = JSON.parse(fs.readFileSync(0, "utf8"));
+
+function makeNode(tag) {
+  const node = {
+    tagName: tag.toUpperCase(),
+    children: [],
+    attributes: {},
+    listeners: {},
+    style: {},
+    textContent: "",
+    className: "",
+    value: "",
+    parentNode: null,
+    classList: {
+      _owner: null,
+      add(c) { const s = new Set((this._owner.className || "").split(/\\s+/).filter(Boolean)); s.add(c); this._owner.className = [...s].join(" "); },
+      remove(...cs) { const rm = new Set(cs); this._owner.className = (this._owner.className || "").split(/\\s+/).filter((c) => c && !rm.has(c)).join(" "); },
+      toggle(c, force) { const s = new Set((this._owner.className || "").split(/\\s+/).filter(Boolean)); const has = s.has(c); const on = force === undefined ? !has : Boolean(force); if (on) s.add(c); else s.delete(c); this._owner.className = [...s].join(" "); return on; },
+      contains(c) { return (this._owner.className || "").split(/\\s+/).includes(c); },
+    },
+    setAttribute(k, v) { this.attributes[k] = String(v); if (k === "class") this.className = String(v); if (k === "value") this.value = String(v); },
+    getAttribute(k) { if (k === "class" && this.className) return String(this.className); return Object.prototype.hasOwnProperty.call(this.attributes, k) ? this.attributes[k] : null; },
+    appendChild(child) {
+      if (child != null) {
+        if (typeof child === "string") { const t = makeNode("#text"); t.textContent = child; t.parentNode = this; this.children.push(t); }
+        else { child.parentNode = this; this.children.push(child); }
+      }
+      return child;
+    },
+    append(...items) { for (const i of items) if (i != null) this.appendChild(i); },
+    replaceChildren(...items) { this.children = []; this.append(...items); },
+    addEventListener(evt, fn) { (this.listeners[evt] = this.listeners[evt] || []).push(fn); },
+    dispatchEvent(evt, evtObj) { const p = Object.assign({ target: this, stopPropagation() {}, preventDefault() {} }, evtObj || {}); for (const fn of this.listeners[evt] || []) fn(p); },
+    closest() { return null; },
+    querySelectorAll() { return []; },
+    querySelector() { return null; },
+    scrollIntoView() {},
+    getBoundingClientRect() { return { left: 0, top: 0, width: 640, height: 280, right: 640, bottom: 280 }; },
+  };
+  node.classList._owner = node;
+  return node;
+}
+function findAll(root, pred, out = []) {
+  if (!root || typeof root !== "object") return out;
+  if (pred(root)) out.push(root);
+  for (const ch of root.children || []) findAll(ch, pred, out);
+  return out;
+}
+function nodeText(node) {
+  if (!node || typeof node !== "object") return "";
+  const self = node.textContent ? [node.textContent] : [];
+  return self.concat((node.children || []).map(nodeText)).join(" ").replace(/\\s+/g, " ").trim();
+}
+
+async function runCase(payload) {
+  const reportRoot = makeNode("main");
+  const dataScript = makeNode("script");
+  dataScript.textContent = JSON.stringify(payload);
+  const ids = {
+    "chart-tooltip": makeNode("div"),
+    "report-root": reportRoot,
+    "report-title": makeNode("span"),
+    "report-meta": makeNode("div"),
+    "status-badges": makeNode("span"),
+    "lens-report-data": dataScript,
+    "sidebar-toggle": makeNode("button"),
+    "sidebar": makeNode("aside"),
+    "theme-toggle": makeNode("button"),
+    "print-btn": makeNode("button"),
+    "window-toggle": makeNode("div"),
+    "nav-list": makeNode("nav"),
+  };
+  const doc = {
+    documentElement: makeNode("html"),
+    body: makeNode("body"),
+    getElementById(id) { return ids[id] || null; },
+    createElement(tag) { return makeNode(tag); },
+    createElementNS(ns, tag) { return makeNode(tag); },
+    createTextNode(txt) { const n = makeNode("#text"); n.textContent = String(txt); return n; },
+    querySelectorAll() { return []; },
+    querySelector() { return null; },
+  };
+  const win = {
+    location: { hash: "#overview" },
+    addEventListener() {},
+    requestAnimationFrame(fn) { return setTimeout(() => fn(0), 0); },
+    cancelAnimationFrame(id) { clearTimeout(id); },
+    getComputedStyle() { return { getPropertyValue() { return "#93a4bd"; } }; },
+    ResizeObserver: class { observe() {} disconnect() {} },
+  };
+  const ctx = vm.createContext({
+    window: win,
+    document: doc,
+    navigator: {},
+    ResizeObserver: win.ResizeObserver,
+    requestAnimationFrame: win.requestAnimationFrame,
+    cancelAnimationFrame: win.cancelAnimationFrame,
+    getComputedStyle: win.getComputedStyle,
+    console,
+    Math,
+    Number,
+    String,
+    Array,
+    Object,
+    Map,
+    Set,
+    Date,
+    JSON,
+    URL,
+    setTimeout,
+    clearTimeout,
+  });
+  vm.runInContext(chartsJs, ctx);
+  await new Promise((resolve) => setTimeout(resolve, 25));
+  const ov = reportRoot.children.find((n) => n.getAttribute("data-page") === "overview");
+  const oPower = findAll(ov, (n) => n.getAttribute("id") === "o-power")[0];
+  const oKpis = findAll(ov, (n) => n.getAttribute("id") === "o-kpis")[0];
+  return { oPower, oKpis, text: nodeText(oPower), kpiText: nodeText(oKpis) };
+}
+
+(async () => {
+  const pod = await runCase(cases.pod);
+  assert(pod.text.includes("Per-pod average vs peak power (W) and total energy"), pod.text);
+  assert(pod.text.includes("worker-0") && pod.text.includes("worker-1"), pod.text);
+  assert(findAll(pod.oPower, (n) => n.tagName === "RECT").length >= 4, "Expected per-pod power rects");
+  assert(!pod.text.includes("power telemetry collected"), pod.text);
+  assert(pod.kpiText.includes("590 W / 770 W"), pod.kpiText);
+
+  const node = await runCase(cases.node);
+  assert(node.text.includes("Per-node average vs peak power (W) and total energy"), node.text);
+  assert(node.text.includes("gpu-node-0") && node.text.includes("gpu-node-1"), node.text);
+  assert(findAll(node.oPower, (n) => n.tagName === "RECT").length >= 4, "Expected per-node power rects");
+  assert(!node.text.includes("power telemetry collected"), node.text);
+  assert(node.kpiText.includes("500 W / 660 W"), node.kpiText);
+
+  const sum = await runCase(cases.summary);
+  assert(sum.text.includes("Cluster total average vs peak power (W) and total energy"), sum.text);
+  assert(sum.text.includes("Cluster Total"), sum.text);
+  assert(findAll(sum.oPower, (n) => n.tagName === "RECT").length >= 2, "Expected summary power rects");
+  assert(!sum.text.includes("power telemetry collected"), sum.text);
+  assert(sum.kpiText.includes("415 W / 520 W"), sum.kpiText);
+
+  const emp = await runCase(cases.empty);
+  assert(emp.text.includes("power telemetry collected for this run"), emp.text);
+  assert.strictEqual(findAll(emp.oPower, (n) => n.tagName === "RECT").length, 0);
+})().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});
+"""
+    proc = subprocess.run(
+        [node_bin, "-e", vm_harness, str(charts_js_path)],
+        input=json.dumps(
+            {
+                "pod": pod_payload,
+                "node": node_payload,
+                "summary": summary_payload,
+                "empty": empty_payload,
+            }
+        ),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, (
+        f"Node v64 #o-power fallback check failed:\\nSTDOUT:\\n{proc.stdout}\\nSTDERR:\\n{proc.stderr}"
+    )
+
+
+def test_v65_honest_saturation_timeline_and_self_healing(sim_env: Path) -> None:
+    """Offline v65 self-heals isolated client error buckets and displays honest run-level failure rates."""
+    import llm_d_lens.simulation.reporting.builder as report_builder
+
+    assert report_builder.REPORT_TEMPLATE_VERSION_MARKER == "<!-- lens-report-v79 -->"
+    assets_dir = importlib.resources.files("llm_d_lens.simulation.reporting").joinpath("assets")
+    charts_js_path = Path(str(assets_dir.joinpath("report_charts.js")))
+    charts_js = charts_js_path.read_text(encoding="utf-8")
+    assert '"b-timeline":' in charts_js
+
+    node_bin = shutil.which("node")
+    assert node_bin is not None, "Node.js is required to validate report_charts.js v65 saturation timeline"
+
+    # Build 24 buckets totaling 1,265 requests (17 * 53 + 7 * 52 = 901 + 364 = 1,265)
+    # and 8 failed requests spread across 5 buckets (2, 2, 2, 1, 1 => 0.6324% error rate).
+    failed_by_bucket = {2: 2, 5: 2, 10: 2, 15: 1, 20: 1}
+    v13_buckets: list[dict] = []
+    legacy_buckets: list[dict] = []
+    for idx in range(24):
+        b_total = 53 if idx < 17 else 52
+        b_fail = failed_by_bucket.get(idx, 0)
+        b_err_pct = round(100.0 * b_fail / b_total, 2) if b_total > 0 else 0.0
+        start_s = idx * 5.0
+        end_s = (idx + 1) * 5.0
+
+        prefill_wait = 2.0 if idx in {2, 5} else 0.0
+        prefill_true_state = "queueing" if prefill_wait > 0 else "healthy"
+        decode_kv = 92.5 if idx in {5, 10} else 55.0
+        decode_wait = 3.0 if idx == 2 else 0.0
+        decode_true_state = "kv_pressure" if decode_kv >= 90.0 else ("queueing" if decode_wait > 0 else "healthy")
+
+        # New v13 buckets (honest state + per-bucket total_requests / error_rate_pct)
+        v13_buckets.extend(
+            [
+                {
+                    "bucket_index": idx,
+                    "start_seconds": start_s,
+                    "end_seconds": end_s,
+                    "role": "epp",
+                    "state": "healthy",
+                    "running": 4.0,
+                    "waiting": 0.0,
+                    "failed_requests": b_fail,
+                    "total_requests": b_total,
+                    "error_rate_pct": b_err_pct,
+                },
+                {
+                    "bucket_index": idx,
+                    "start_seconds": start_s,
+                    "end_seconds": end_s,
+                    "role": "prefill",
+                    "state": prefill_true_state,
+                    "running": 3.0,
+                    "waiting": prefill_wait,
+                    "kv_cache_pct": 48.0,
+                    "prefix_hit_pct": 60.0,
+                    "preemptions": 0,
+                    "failed_requests": b_fail,
+                    "total_requests": b_total,
+                    "error_rate_pct": b_err_pct,
+                },
+                {
+                    "bucket_index": idx,
+                    "start_seconds": start_s,
+                    "end_seconds": end_s,
+                    "role": "decode",
+                    "state": decode_true_state,
+                    "running": 6.0,
+                    "waiting": decode_wait,
+                    "kv_cache_pct": decode_kv,
+                    "prefix_hit_pct": 52.0,
+                    "preemptions": 0,
+                    "failed_requests": b_fail,
+                    "total_requests": b_total,
+                    "error_rate_pct": b_err_pct,
+                },
+            ]
+        )
+
+        # Legacy cached buckets: state="error" was stamped whenever b_fail > 0, lacking total_requests/error_rate_pct
+        legacy_state_override = "error" if b_fail > 0 else None
+        legacy_buckets.extend(
+            [
+                {
+                    "bucket_index": idx,
+                    "start_seconds": start_s,
+                    "end_seconds": end_s,
+                    "role": "epp",
+                    "state": legacy_state_override or "healthy",
+                    "running": 4.0,
+                    "waiting": 0.0,
+                    "failed_requests": b_fail,
+                },
+                {
+                    "bucket_index": idx,
+                    "start_seconds": start_s,
+                    "end_seconds": end_s,
+                    "role": "prefill",
+                    "state": legacy_state_override or prefill_true_state,
+                    "running": 3.0,
+                    "waiting": prefill_wait,
+                    "kv_cache_pct": 48.0,
+                    "prefix_hit_pct": 60.0,
+                    "preemptions": 0,
+                    "failed_requests": b_fail,
+                },
+                {
+                    "bucket_index": idx,
+                    "start_seconds": start_s,
+                    "end_seconds": end_s,
+                    "role": "decode",
+                    "state": legacy_state_override or decode_true_state,
+                    "running": 6.0,
+                    "waiting": decode_wait,
+                    "kv_cache_pct": decode_kv,
+                    "prefix_hit_pct": 52.0,
+                    "preemptions": 0,
+                    "failed_requests": b_fail,
+                },
+            ]
+        )
+
+    cs_1265 = _sample_client_series()
+    cs_1265["duration_seconds"] = 120.0
+    cs_1265["windows"]["full"] = {
+        "request_count": 1265,
+        "total_requests": 1265,
+        "successful_requests": 1257,
+        "failed_requests": 8,
+        "error_rate_pct": round(100.0 * 8 / 1265, 2),
+        "throughput_rps": 10.5,
+    }
+
+    html_v13 = render_html_report(
+        _make_task("00000065", backend_options={"warmup_seconds": 0.0}),
+        client_series=cs_1265,
+        server_telemetry=_sample_server_telemetry(),
+        forensics={
+            "verdict": {"code": "healthy", "label": "Healthy", "severity": "info"},
+            "timeline_buckets": v13_buckets,
+        },
+    )
+    html_legacy = render_html_report(
+        _make_task("00000066", backend_options={"warmup_seconds": 0.0}),
+        client_series=cs_1265,
+        server_telemetry=_sample_server_telemetry(),
+        forensics={
+            "verdict": {"code": "healthy", "label": "Healthy", "severity": "info"},
+            "timeline_buckets": legacy_buckets,
+        },
+    )
+    # Fallback when client_series lacks windows.full request counts -> single-role sum from timeline_buckets
+    html_bucket_fallback = render_html_report(
+        _make_task("00000067", backend_options={"warmup_seconds": 0.0}),
+        client_series={"schema_version": 1, "warmup_seconds": 0.0, "duration_seconds": 120.0, "buckets": []},
+        server_telemetry=_sample_server_telemetry(),
+        forensics={
+            "verdict": {"code": "healthy", "label": "Healthy", "severity": "info"},
+            "timeline_buckets": v13_buckets,
+        },
+    )
+    # Genuine >= 50% outage bucket (30 / 40 failed = 75%) plus non-outage 1 / 2 failed (failed < 2)
+    outage_buckets = [
+        {
+            "bucket_index": 0,
+            "start_seconds": 0.0,
+            "end_seconds": 5.0,
+            "role": "epp",
+            "state": "error",
+            "running": 2.0,
+            "waiting": 0.0,
+            "failed_requests": 30,
+            "total_requests": 40,
+            "error_rate_pct": 75.0,
+        },
+        {
+            "bucket_index": 0,
+            "start_seconds": 0.0,
+            "end_seconds": 5.0,
+            "role": "worker",
+            "state": "error",
+            "running": 4.0,
+            "waiting": 1.0,
+            "kv_cache_pct": 50.0,
+            "preemptions": 0,
+            "failed_requests": 30,
+            "total_requests": 40,
+            "error_rate_pct": 75.0,
+        },
+        {
+            "bucket_index": 1,
+            "start_seconds": 5.0,
+            "end_seconds": 10.0,
+            "role": "epp",
+            "state": "error",
+            "running": 1.0,
+            "waiting": 0.0,
+            "failed_requests": 1,
+            "total_requests": 2,
+            "error_rate_pct": 50.0,
+        },
+        {
+            "bucket_index": 1,
+            "start_seconds": 5.0,
+            "end_seconds": 10.0,
+            "role": "worker",
+            "state": "error",
+            "running": 2.0,
+            "waiting": 3.0,
+            "kv_cache_pct": 60.0,
+            "preemptions": 0,
+            "failed_requests": 1,
+            "total_requests": 2,
+            "error_rate_pct": 50.0,
+        },
+    ]
+    cs_outage = _sample_client_series()
+    cs_outage["windows"]["full"] = {
+        "request_count": 42,
+        "total_requests": 42,
+        "successful_requests": 11,
+        "failed_requests": 31,
+        "error_rate_pct": 73.81,
+    }
+    html_outage = render_html_report(
+        _make_task("00000068", backend_options={"warmup_seconds": 0.0}),
+        client_series=cs_outage,
+        server_telemetry=_sample_server_telemetry(),
+        forensics={
+            "verdict": {"code": "error_saturation", "label": "Error Saturation", "severity": "critical"},
+            "timeline_buckets": outage_buckets,
+        },
+    )
+
+    # Client-only fallback (Prometheus unavailable) with 1,265 total / 8 failed across 5 of 24 buckets
+    client_only_1265_buckets = [
+        {
+            "bucket_index": idx,
+            "start_seconds": idx * 5.0,
+            "end_seconds": (idx + 1) * 5.0,
+            "role": "client",
+            "state": "error" if failed_by_bucket.get(idx, 0) > 0 else "healthy",
+            "running": None,
+            "waiting": None,
+            "kv_cache_pct": None,
+            "preemptions": 0,
+            "client_failed_requests": failed_by_bucket.get(idx, 0),
+            "total_requests": 53 if idx < 17 else 52,
+            "error_rate_pct": round(100.0 * failed_by_bucket.get(idx, 0) / (53 if idx < 17 else 52), 2),
+        }
+        for idx in range(24)
+    ]
+    html_client_only_1265 = render_html_report(
+        _make_task("00000069", backend_options={"warmup_seconds": 0.0}),
+        client_series=cs_1265,
+        server_telemetry={"available": False, "status": "unavailable"},
+        forensics={
+            "verdict": {"code": "healthy", "label": "Healthy", "severity": "info"},
+            "timeline_buckets": client_only_1265_buckets,
+        },
+    )
+
+    # Engine roles without EPP (prefill + decode only) + isolated client failures
+    no_epp_buckets = [c for c in v13_buckets if c["role"] != "epp"]
+    html_no_epp = render_html_report(
+        _make_task("0000006a", backend_options={"warmup_seconds": 0.0}),
+        client_series=cs_1265,
+        server_telemetry=_sample_server_telemetry(),
+        forensics={
+            "verdict": {"code": "healthy", "label": "Healthy", "severity": "info"},
+            "timeline_buckets": no_epp_buckets,
+        },
+    )
+
+    assert "<!-- lens-report-v79 -->" in html_v13
+    assert "<!-- lens-report-v79 -->" in html_legacy
+
+    vm_harness = r"""
+const fs = require("fs");
+const vm = require("vm");
+const assert = require("assert");
+const cases = JSON.parse(fs.readFileSync(0, "utf8"));
+const rawSrc = fs.readFileSync(process.argv[1], "utf8").replace(
+  /\}\)\(\);\s*$/,
+  "\nglobalThis.__testExports = { HELP_TEXTS, HELP_FORMULAS, normalizeTimelineBuckets, ForensicsTimelineSVG };\n})();\n"
+);
+
+function makeNode(tag, text) {
+  const listeners = {};
+  const attrs = {};
+  const node = {
+    tagName: String(tag || "div").toUpperCase(),
+    parentNode: null,
+    children: [],
+    style: {},
+    className: "",
+    textContent: text || "",
+    clientWidth: 640,
+    classList: {
+      add(c) { node.className = Array.from(new Set([...(node.className || "").split(/\s+/).filter(Boolean), c])).join(" "); },
+      remove(c) { node.className = (node.className || "").split(/\s+/).filter((x) => x && x !== c).join(" "); },
+      toggle(c, f) { if (f) node.classList.add(c); else node.classList.remove(c); },
+    },
+    setAttribute(k, v) { attrs[k] = String(v); if (k === "class") node.className = String(v); },
+    getAttribute(k) {
+      if (k === "class") return node.className;
+      if (k === "id") return attrs.id ?? null;
+      return attrs[k] ?? null;
+    },
+    appendChild(c) {
+      if (c != null) {
+        if (typeof c === "string") {
+          const t = makeNode("#text", c);
+          t.parentNode = node;
+          node.children.push(t);
+        } else {
+          if (c.parentNode && Array.isArray(c.parentNode.children)) {
+            const idx = c.parentNode.children.indexOf(c);
+            if (idx !== -1) c.parentNode.children.splice(idx, 1);
+          }
+          c.parentNode = node;
+          node.children.push(c);
+        }
+      }
+      return c;
+    },
+    append(...items) { for (const i of items) if (i != null) node.appendChild(i); },
+    replaceChildren(...items) {
+      for (const old of node.children) old.parentNode = null;
+      node.children = [];
+      node.append(...items);
+    },
+    addEventListener(ev, fn) { (listeners[ev] = listeners[ev] || []).push(fn); },
+    dispatchEvent(ev, evtObj) { for (const fn of listeners[ev] || []) fn(evtObj || { target: node }); },
+    closest() { return null; },
+    querySelectorAll() { return []; },
+    getBoundingClientRect() { return { left: 0, top: 0, bottom: 10, width: 640, height: 220 }; },
+  };
+  return node;
+}
+
+function findAll(root, pred, out = []) {
+  if (!root) return out;
+  if (pred(root)) out.push(root);
+  for (const c of root.children || []) findAll(c, pred, out);
+  return out;
+}
+function nodeText(n) {
+  if (!n) return "";
+  if (n.tagName === "#TEXT") return n.textContent || "";
+  if (n.children && n.children.length) return n.children.map(nodeText).join("");
+  return n.textContent || "";
+}
+function hasClass(n, cls) {
+  return (n.className || "").split(/\s+/).includes(cls);
+}
+
+async function runCase(payload) {
+  const ids = {
+    "chart-tooltip": makeNode("div"),
+    "report-root": makeNode("main"),
+    "report-title": makeNode("span"),
+    "report-meta": makeNode("div"),
+    "status-badges": makeNode("span"),
+    "lens-report-data": makeNode("script", JSON.stringify(payload)),
+    "sidebar-toggle": makeNode("button"),
+    "sidebar": makeNode("aside"),
+    "theme-toggle": makeNode("button"),
+    "print-btn": makeNode("button"),
+    "window-toggle": makeNode("div"),
+    "nav-list": makeNode("nav"),
+  };
+  const doc = {
+    documentElement: makeNode("html"),
+    getElementById(id) { return ids[id] || makeNode("div"); },
+    createElement(tag) { return makeNode(tag); },
+    createElementNS(_ns, tag) { return makeNode(tag); },
+    createTextNode(txt) { return makeNode("#text", txt); },
+    querySelectorAll() { return []; },
+  };
+  const ctx = {
+    console,
+    document: doc,
+    window: { devicePixelRatio: 1, innerWidth: 1280, innerHeight: 800, print() {} },
+    getComputedStyle: () => ({ getPropertyValue: () => "#93a4bd" }),
+    URL, Blob, Response, DecompressionStream: globalThis.DecompressionStream, atob,
+  };
+  vm.runInNewContext(rawSrc, ctx);
+  await new Promise((r) => setTimeout(r, 20));
+  return { root: ids["report-root"], tooltip: ids["chart-tooltip"], ex: ctx.__testExports };
+}
+
+function assertHonest1265(res, label, expectBucketTotalInTip) {
+  const sPage = res.root.children.find((n) => n.getAttribute("data-page") === "serving");
+  assert(sPage, `${label}: missing serving page`);
+  const tlSec = findAll(sPage, (n) => n.getAttribute("id") === "s-saturation")[0];
+  assert(tlSec, `${label}: missing #s-saturation`);
+
+  // Header badges: EPP Router: Healthy (good) + ONE Client Failed: 8 / 1,265 (0.63%) (warn)
+  const eppBadge = findAll(tlSec, (n) => n.getAttribute("data-epp-health") != null);
+  assert.strictEqual(eppBadge.length, 1, `${label}: expected 1 EPP badge`);
+  assert.strictEqual(nodeText(eppBadge[0]), "EPP Router: Healthy", `${label}: EPP badge text`);
+  assert(hasClass(eppBadge[0], "good"), `${label}: EPP badge must be good tone`);
+
+  const failBadges = findAll(tlSec, (n) => n.getAttribute("data-client-failed") === "true");
+  assert.strictEqual(failBadges.length, 1, `${label}: expected 1 header client failed badge`);
+  assert.strictEqual(nodeText(failBadges[0]), "Client Failed: 8 / 1,265 (0.63%)", `${label}: client failed text`);
+  assert(hasClass(failBadges[0], "warn"), `${label}: 0.63% must use warn tone`);
+
+  // Role cards: 0% Error, preserved Queueing / KV Pressure, NO per-role Failed: 8
+  const cards = findAll(tlSec, (n) => hasClass(n, "sat-role-card"));
+  assert.strictEqual(cards.length, 2, `${label}: expected prefill and decode cards`);
+  for (const card of cards) {
+    const errChip = findAll(card, (n) => n.getAttribute("data-state-chip") === "error")[0];
+    assert(errChip && nodeText(errChip).includes("0%"), `${label}: Error chip must be 0%, got ${errChip && nodeText(errChip)}`);
+    assert(!nodeText(errChip).includes("20.83%"), `${label}: must not show 20.83%`);
+    const errSegs = findAll(card, (n) => n.getAttribute("data-saturation-zone") === "error" || n.getAttribute("data-state") === "error");
+    assert.strictEqual(errSegs.length, 0, `${label}: must not render error segments/zones`);
+    const kpiNodes = findAll(card, (n) => hasClass(n, "sat-role-kpis"));
+    assert.strictEqual(kpiNodes.length, 1);
+    assert(!nodeText(kpiNodes[0]).includes("Failed:"), `${label}: role card must not stamp Failed: KPI`);
+  }
+
+  // Underlying saturation states preserved: prefill has Queueing (2/24 = 8.33%), decode has KV Pressure (2/24 = 8.33%) & Queueing (1/24 = 4.17%)
+  const prefillCard = cards.find((c) => c.getAttribute("data-role") === "prefill");
+  const decodeCard = cards.find((c) => c.getAttribute("data-role") === "decode");
+  const prefillQueueChip = findAll(prefillCard, (n) => n.getAttribute("data-state-chip") === "queueing")[0];
+  assert(prefillQueueChip && !hasClass(prefillQueueChip, "zero"), `${label}: prefill Queueing must be preserved`);
+  const decodeKvChip = findAll(decodeCard, (n) => n.getAttribute("data-state-chip") === "kv_pressure")[0];
+  assert(decodeKvChip && !hasClass(decodeKvChip, "zero"), `${label}: decode KV Pressure must be preserved`);
+
+  // Hover tooltip on bucket 2 (t = 10..15s out of 120s -> ratio = (12.5 - 0)/120 = 0.104 -> relX = 54 + 0.104*(640 - 54 - 54) = 109.3)
+  const prefillSvg = findAll(prefillCard, (n) => n.tagName === "SVG")[0];
+  const overlay = findAll(prefillSvg, (n) => n.tagName === "RECT" && n.getAttribute("fill") === "transparent")[0];
+  overlay.dispatchEvent("mousemove", { clientX: 110, clientY: 100 });
+  assert.strictEqual(res.tooltip.style.display, "block");
+  if (expectBucketTotalInTip) {
+    assert(res.tooltip.textContent.includes("Client Failed in Bucket: 2 / 53 (3.77%)"),
+      `${label}: expected bucket failed rate in tooltip, got: ${res.tooltip.textContent}`);
+  } else {
+    assert(res.tooltip.textContent.includes("Client Failed in Bucket: 2") && !res.tooltip.textContent.includes("Client Failed in Bucket: 2 /"),
+      `${label}: expected bucket failed count without total in tooltip, got: ${res.tooltip.textContent}`);
+  }
+  overlay.dispatchEvent("mouseleave", {});
+}
+
+(async () => {
+  const rV13 = await runCase(cases.v13);
+  assert(rV13.ex.HELP_TEXTS["s-saturation"].includes("50%") && rV13.ex.HELP_TEXTS["s-saturation"].includes("isolated"),
+    "HELP_TEXTS['s-saturation'] must document >=50% outage threshold and isolated errors");
+  assert(rV13.ex.HELP_FORMULAS["s-saturation"].includes("50%"),
+    "HELP_FORMULAS['s-saturation'] must document >=50% bucket error rate threshold");
+  assertHonest1265(rV13, "v13", true);
+
+  const rLegacy = await runCase(cases.legacy);
+  assertHonest1265(rLegacy, "legacy", false);
+
+  const rFallback = await runCase(cases.fallback);
+  assertHonest1265(rFallback, "bucketFallback", true);
+
+  // Genuine >=50% outage bucket (30/40 failed = 75%) renders Error state, while 1/2 (failed < 2) heals to Queueing
+  const rOut = await runCase(cases.outage);
+  const sPageOut = rOut.root.children.find((n) => n.getAttribute("data-page") === "serving");
+  const tlSecOut = findAll(sPageOut, (n) => n.getAttribute("id") === "s-saturation")[0];
+  const eppOut = findAll(tlSecOut, (n) => n.getAttribute("data-epp-health") != null)[0];
+  assert(eppOut && eppOut.getAttribute("data-epp-health") === "error" && hasClass(eppOut, "crit"),
+    `Expected EPP Router error badge on genuine outage, got ${eppOut && nodeText(eppOut)}`);
+  const failOut = findAll(tlSecOut, (n) => n.getAttribute("data-client-failed") === "true")[0];
+  assert(failOut && hasClass(failOut, "crit") && nodeText(failOut).includes("31 / 42"),
+    `Expected crit Client Failed badge on 73.81% run error rate, got ${failOut && nodeText(failOut)}`);
+  const workerOut = findAll(tlSecOut, (n) => n.getAttribute("data-role") === "worker")[0];
+  const workerErrZones = findAll(workerOut, (n) => n.getAttribute("data-saturation-zone") === "error");
+  assert.strictEqual(workerErrZones.length, 1, "Only the 30/40 bucket (>=50% and >=2 failed) must render error zone");
+  const workerQueueZones = findAll(workerOut, (n) => n.getAttribute("data-saturation-zone") === "queueing");
+  assert.strictEqual(workerQueueZones.length, 1, "The 1/2 bucket (failed < 2) must heal to queueing");
+  const workerErrChip = findAll(workerOut, (n) => n.getAttribute("data-state-chip") === "error")[0];
+  assert(workerErrChip && nodeText(workerErrChip).includes("50%"), `Expected 50% Error chip (1/2 buckets), got ${workerErrChip && nodeText(workerErrChip)}`);
+
+  // Client-only fallback with isolated 8 / 1,265 failures: Error Buckets 0 / 24, no red bars, header Client Failed badge, honest tooltip
+  const rClient = await runCase(cases.clientOnly1265);
+  const sPageClient = rClient.root.children.find((n) => n.getAttribute("data-page") === "serving");
+  const tlSecClient = findAll(sPageClient, (n) => n.getAttribute("id") === "s-saturation")[0];
+  const clientFailBadge = findAll(tlSecClient, (n) => n.getAttribute("data-client-failed") === "true");
+  assert.strictEqual(clientFailBadge.length, 1, "Client-only mode must render header Client Failed badge");
+  assert.strictEqual(nodeText(clientFailBadge[0]), "Client Failed: 8 / 1,265 (0.63%)");
+  assert(hasClass(clientFailBadge[0], "warn"), "Client-only 0.63% badge must use warn tone");
+  const clientNotice = findAll(tlSecClient, (n) => n.getAttribute("data-client-fallback") === "true")[0];
+  assert(clientNotice && nodeText(clientNotice).includes("Error Buckets: 0 / 24") && nodeText(clientNotice).includes("Healthy Buckets: 24 / 24"),
+    `Expected 0 / 24 Error Buckets after self-healing, got: ${clientNotice && nodeText(clientNotice)}`);
+  const clientSvg = findAll(tlSecClient, (n) => n.tagName === "SVG")[0];
+  const clientRects = findAll(clientSvg, (n) => n.tagName === "RECT" && n.getAttribute("fill"));
+  assert.strictEqual(clientRects.length, 24, "Expected 24 client bucket rects");
+  assert(clientRects.every((r) => r.getAttribute("fill") === "#2ec27e"), "All isolated client buckets must render healthy green fill");
+  assert(nodeText(tlSecClient).includes("Error (>= 50% failed, >= 2)"), "Client-only legend must document >=50% / >=2 outage threshold");
+  clientRects[2].dispatchEvent("mousemove", { clientX: 110, clientY: 100 });
+  assert(rClient.tooltip.textContent.includes("Status: Healthy") && rClient.tooltip.textContent.includes("Client Failed in Bucket: 2 / 53 (3.77%)"),
+    `Unexpected client-only tooltip: ${rClient.tooltip.textContent}`);
+  clientRects[2].dispatchEvent("mouseleave", {});
+
+  // Client-only direct call without controlsHost still renders inline Client Failed badge
+  const clientDirectHost = makeNode("div");
+  rClient.ex.ForensicsTimelineSVG(clientDirectHost, cases.clientOnly1265.forensics.timeline_buckets);
+  const directClientBadges = findAll(clientDirectHost, (n) => n.getAttribute("data-client-failed") === "true");
+  assert.strictEqual(directClientBadges.length, 1, "Direct ForensicsTimelineSVG client-only call must render inline Client Failed badge");
+  assert.strictEqual(nodeText(directClientBadges[0]), "Client Failed: 8 / 1,265 (0.63%)");
+
+  // Engine roles without EPP + runFailedRequests > 0 (both with controlsHost and without controlsHost)
+  const rNoEpp = await runCase(cases.noEpp);
+  const sPageNoEpp = rNoEpp.root.children.find((n) => n.getAttribute("data-page") === "serving");
+  const tlSecNoEpp = findAll(sPageNoEpp, (n) => n.getAttribute("id") === "s-saturation")[0];
+  assert.strictEqual(findAll(tlSecNoEpp, (n) => n.getAttribute("data-epp-health") != null).length, 0, "Expected 0 EPP badges when EPP is absent");
+  const noEppFailBadge = findAll(tlSecNoEpp, (n) => n.getAttribute("data-client-failed") === "true");
+  assert.strictEqual(noEppFailBadge.length, 1, "Expected header Client Failed badge when EPP is absent");
+  assert.strictEqual(nodeText(noEppFailBadge[0]), "Client Failed: 8 / 1,265 (0.63%)");
+
+  const noEppDirectHost = makeNode("div");
+  rNoEpp.ex.ForensicsTimelineSVG(noEppDirectHost, cases.noEpp.forensics.timeline_buckets);
+  const directNoEppBadges = findAll(noEppDirectHost, (n) => n.getAttribute("data-client-failed") === "true");
+  assert.strictEqual(directNoEppBadges.length, 1, "Direct ForensicsTimelineSVG without EPP or controlsHost must render Client Failed badge");
+
+  // EPP-only without controlsHost still renders inline Client Failed badge alongside EPP Router: Healthy
+  const eppOnlyDirectHost = makeNode("div");
+  rNoEpp.ex.ForensicsTimelineSVG(eppOnlyDirectHost, [
+    { bucket_index: 0, start_seconds: 0, end_seconds: 5, role: "epp", state: "error", failed_requests: 2, total_requests: 100 },
+  ]);
+  const eppOnlyBadge = findAll(eppOnlyDirectHost, (n) => n.getAttribute("data-epp-health") != null);
+  const eppOnlyFail = findAll(eppOnlyDirectHost, (n) => n.getAttribute("data-client-failed") === "true");
+  assert.strictEqual(eppOnlyBadge.length, 1);
+  assert.strictEqual(nodeText(eppOnlyBadge[0]), "EPP Router: Healthy");
+  assert.strictEqual(eppOnlyFail.length, 1);
+  assert.strictEqual(nodeText(eppOnlyFail[0]), "Client Failed: 2 / 100 (2%)");
+})().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});
+"""
+    proc = subprocess.run(
+        [node_bin, "-e", vm_harness, str(charts_js_path)],
+        input=json.dumps(
+            {
+                "v13": _extract_embedded_report_json(html_v13),
+                "legacy": _extract_embedded_report_json(html_legacy),
+                "fallback": _extract_embedded_report_json(html_bucket_fallback),
+                "outage": _extract_embedded_report_json(html_outage),
+                "clientOnly1265": _extract_embedded_report_json(html_client_only_1265),
+                "noEpp": _extract_embedded_report_json(html_no_epp),
+            }
+        ),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, (
+        f"Node v65 honest timeline check failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+    )
+
+
+def test_v66_hardware_topology_v2_and_v16_compaction(sim_env: Path) -> None:
+    """Offline v66 preserves schema v16 topology fields, places workload before hardware, and renders NUMA + 4-RC + co-located NICs."""
+    from llm_d_lens.simulation.reporting import builder as report_builder
+    from llm_d_lens.simulation.reporting.builder import (
+        _compact_report_payload,
+        _nic_activity_sort_key,
+        render_html_report,
+    )
+
+    assert report_builder.REPORT_TEMPLATE_VERSION_MARKER == "<!-- lens-report-v79 -->"
+    assets_dir = importlib.resources.files("llm_d_lens.simulation.reporting").joinpath("assets")
+    template_html = assets_dir.joinpath("report_template.html").read_text(encoding="utf-8")
+    assert template_html.splitlines()[1].strip() == "<!-- lens-report-v79 -->"
+    nav_pages = re.findall(r'<div class="nav-group[^"]*" data-page="([^"]+)">', template_html)
+    assert nav_pages == [
+        "overview",
+        "bottlenecks",
+        "serving",
+        "transfer",
+        "requests",
+        "system",
+        "workload",
+        "hardware",
+        "config",
+    ]
+    charts_js_path = Path(str(assets_dir.joinpath("report_charts.js")))
+    charts_js = charts_js_path.read_text(encoding="utf-8")
+
+    # 1. Zero forbidden vendor/brand/GPU leaks in topology JS
+    topo_src = charts_js[
+        charts_js.index("function buildHardwareTopologyModel(") : charts_js.index("function renderHardware(")
+    ]
+    for forbidden in ("NVIDIA", "Intel", "AMD", "Xeon", "EPYC", "ConnectX", "Broadcom", "Mellanox", "PLX", "GPU"):
+        assert re.search(rf"\b{forbidden}\b", topo_src, re.IGNORECASE) is None, (
+            f"Hardcoded vendor/brand string {forbidden!r} in report_charts.js topology"
+        )
+
+    # 2. _compact_report_payload preserves v16 per_node, device, and NIC fields and prioritizes up RDMA HCAs
+    idle_mgmt = [
+        {"device": f"eth_idle_{i}", "up": True, "speed_gbps": 1.0, "rx_bytes_per_second": {"mean": 0.0, "max": 0.0}}
+        for i in range(18)
+    ]
+    hca_zero_kernel = {
+        "device": "mlx5_0",
+        "ib_device": "mlx5_0",
+        "hca_type": "MT4129",
+        "rdma": True,
+        "up": True,
+        "speed_gbps": 400.0,
+        "pci_bdf": "0000:2c:00.0",
+        "numa_node": 0,
+        "rx_bytes_per_second": {"mean": 0.0, "max": 0.0},
+    }
+    assert _nic_activity_sort_key(hca_zero_kernel) < _nic_activity_sort_key(idle_mgmt[0])
+
+    compacted = _compact_report_payload(
+        {
+            "server_telemetry": {
+                "per_node": [
+                    {
+                        "node": "smc-18",
+                        "cpu_logical_threads": 224,
+                        "devices": [
+                            {
+                                "device_id": "xpu-0",
+                                "pci_bdf": "0000:2b:00.0",
+                                "pci_link_gen": 5,
+                                "pci_lanes": 8,
+                                "numa_node": 0,
+                                "allocated": True,
+                            }
+                        ],
+                        "network_interfaces": idle_mgmt + [hca_zero_kernel],
+                    }
+                ]
+            }
+        }
+    )
+    cn = compacted["server_telemetry"]["per_node"][0]
+    assert cn["cpu_logical_threads"] == 224
+    assert cn["devices"][0]["pci_link_gen"] == 5
+    assert cn["devices"][0]["pci_lanes"] == 8
+    assert cn["devices"][0]["numa_node"] == 0
+    kept_hcas = [x for x in cn["network_interfaces"] if x["device"] == "mlx5_0"]
+    assert len(kept_hcas) == 1
+    assert kept_hcas[0]["pci_bdf"] == "0000:2c:00.0"
+    assert kept_hcas[0]["numa_node"] == 0
+    assert kept_hcas[0]["ib_device"] == "mlx5_0"
+    assert kept_hcas[0]["hca_type"] == "MT4129"
+    assert kept_hcas[0]["rdma"] is True
+
+    # 3. Render smc-18..22-shaped 4-node cluster (8 devices across 4 RCs on 2 NUMAs, standalone mlx5 + paired ens*np0, mixed MTU, mgmt NIC exclusion, EPP router)
+    def _mk_smc_devices(allocated_count: int) -> list[dict[str, object]]:
+        buses = ["2b", "2f", "3c", "40", "ac", "b0", "bd", "c1"]
+        return [
+            {
+                "device_id": f"card{i}",
+                "pci_bdf": f"0000:{bus}:00.0",
+                "pci_domain": f"0000:{bus}",
+                "pci_link_gen": 5,
+                "pci_lanes": 8,
+                "model": "Custom-XPU-60",
+                "allocated": i < allocated_count,
+            }
+            for i, bus in enumerate(buses)
+        ]
+
+    smc_nodes = [
+        {
+            "node": "smc-18",
+            "roles": ["worker"],
+            "cpu_logical_threads": 224,
+            "cpu_model": "Host-Server-CPU",
+            "memory_capacity_bytes": 1024 * 1024**3,
+            "allocated_accelerators": 8,
+            "accelerator_capacity": 8,
+            "devices": _mk_smc_devices(8),
+            "network_interfaces": [
+                {
+                    "device": "enp3s0f0np0",
+                    "up": True,
+                    "speed_gbps": 1.0,
+                    "mtu_bytes": 1500,
+                    "rx_bytes_per_second": {"mean": 2.0e6},
+                },
+                {
+                    "device": "enp3s0f1np1",
+                    "up": True,
+                    "speed_gbps": 10.0,
+                    "mtu_bytes": 1500,
+                    "rx_bytes_per_second": {"mean": 3.0e6},
+                },
+                *[
+                    {
+                        "device": f"mlx5_{i}",
+                        "ib_device": f"mlx5_{i}",
+                        "hca_type": "MT4129",
+                        "rdma": True,
+                        "up": True,
+                        "speed_gbps": 400.0,
+                    }
+                    for i in range(4)
+                ],
+            ],
+        },
+        *[
+            {
+                "node": node_name,
+                "roles": ["worker"],
+                "cpu_logical_threads": 224,
+                "cpu_model": "Host-Server-CPU",
+                "memory_capacity_bytes": 1024 * 1024**3,
+                "allocated_accelerators": 8,
+                "accelerator_capacity": 8,
+                "devices": _mk_smc_devices(8),
+                "network_interfaces": [
+                    {
+                        "device": "enp3s0f0np0",
+                        "up": True,
+                        "speed_gbps": 1.0,
+                        "mtu_bytes": 1500,
+                        "rx_bytes_per_second": {"mean": 2.0e6},
+                    },
+                    {
+                        "device": "enp3s0f1np1",
+                        "up": True,
+                        "speed_gbps": 10.0,
+                        "mtu_bytes": 1500,
+                        "rx_bytes_per_second": {"mean": 3.0e6},
+                    },
+                    *[
+                        {
+                            "device": f"ens{(i + 1) * 1000}np0",
+                            "ib_device": f"mlx5_{i}",
+                            "hca_type": "MT4129",
+                            "rdma": True,
+                            "up": True,
+                            "speed_gbps": 400.0,
+                            "mtu_bytes": 1500 if idx == 0 else 9000,
+                            "rdma_rx_bytes_per_second": {"mean": 5.0e9, "max": 8.0e9},
+                            "rdma_tx_bytes_per_second": {"mean": 4.5e9, "max": 7.5e9},
+                        }
+                        for i in range(4)
+                    ],
+                ],
+            }
+            for idx, node_name in enumerate(("smc-19", "smc-20", "smc-22"))
+        ],
+    ]
+
+    smc_task = _make_task("00000066", name="v66 Topology v2")
+    smc_task.endpoint_mode = "deployment"
+    smc_task.endpoint_cluster_name = "test-cluster"
+    smc_task.endpoint_namespace = "llm-d"
+    html_smc = render_html_report(
+        smc_task,
+        client_series=_sample_client_series(),
+        server_telemetry={
+            "available": True,
+            "status": "available",
+            "topology_mode": "disaggregated",
+            "hardware_profile": {"id": "custom-xpu", "display_name": "Custom XPU", "metric_group": "XPU"},
+            "per_node": smc_nodes,
+            "per_pod": [{"pod": "epp-router-0", "role": "epp", "node": "control-plane-0"}],
+            "series": [{"t": 0.0, "kv_cache_pct": 20.0}],
+        },
+        forensics={
+            "schema_version": 12,
+            "nixl_bandwidth": {
+                "available": True,
+                "bw_unit": "Gb/s",
+                "summary": {"agg_bw_mean_gbps": 240.0},
+                "transport_signal": {
+                    "classification": "kernel_bypass_confirmed",
+                    "nixl_mean_gbps": 240.0,
+                    "kernel_net_to_nixl_ratio": 0.02,
+                },
+            },
+        },
+    )
+    assert "<!-- lens-report-v79 -->" in html_smc
+
+    # Rule A explicit pci_bdf NIC placement + mixed unassigned idle slots + 0-device NIC-only node
+    html_edge = render_html_report(
+        _make_task("00000067", name="v66 Edge Cases"),
+        client_series=_sample_client_series(),
+        server_telemetry={
+            "available": True,
+            "status": "available",
+            "topology_mode": "disaggregated",
+            "hardware_profile": {"id": "custom-xpu", "display_name": "Custom XPU", "metric_group": "XPU"},
+            "per_node": [
+                {
+                    "node": "edge-mixed-0",
+                    "roles": ["prefill"],
+                    "numa_nodes": 2,
+                    "allocated_accelerators": 2,
+                    "accelerator_capacity": 4,
+                    "devices": [
+                        {
+                            "device_id": "x0",
+                            "pci_bdf": "0000:1a:00.0",
+                            "pci_link_gen": 4,
+                            "pci_lanes": 16,
+                            "allocated": True,
+                        },
+                        {
+                            "device_id": "x1",
+                            "pci_bdf": "0000:3b:00.0",
+                            "pci_link_gen": 4,
+                            "pci_lanes": 16,
+                            "allocated": True,
+                        },
+                        {"device_id": "x2", "allocated": False},
+                    ],
+                    "network_interfaces": [
+                        {
+                            "device": "eth_b",
+                            "pci_bdf": "0000:3c:00.0",
+                            "up": True,
+                            "speed_gbps": 100.0,
+                            "rx_bytes_per_second": {"mean": 2.0e9},
+                        },
+                    ],
+                },
+                {
+                    "node": "nic-only-0",
+                    "roles": ["decode"],
+                    "network_interfaces": [
+                        {"device": "eth0", "up": True, "speed_gbps": 100.0, "rx_bytes_per_second": {"mean": 1.0e9}},
+                    ],
+                },
+            ],
+            "per_pod": [
+                {"pod": "p-0", "role": "prefill", "node": "edge-mixed-0", "allocated_accelerators": 2},
+                {"pod": "d-0", "role": "decode", "node": "nic-only-0"},
+            ],
+            "series": [{"t": 0.0, "kv_cache_pct": 15.0}],
+        },
+        forensics={"verdict": {"code": "healthy", "label": "Healthy"}},
+    )
+
+    node_bin = shutil.which("node")
+    assert node_bin is not None
+    vm_harness = r"""
+const fs = require("fs");
+const vm = require("vm");
+const assert = require("assert");
+const rawCharts = fs.readFileSync(process.argv[1], "utf8");
+const idx = rawCharts.lastIndexOf("})();");
+const chartsJs = rawCharts.slice(0, idx) + "\nglobalThis.__testExports = { buildHardwareTopologyModel, renderAllPages };\n})();\n";
+const cases = JSON.parse(fs.readFileSync(0, "utf8"));
+
+function makeNode(tag) {
+  const node = {
+    tagName: tag.toUpperCase(),
+    children: [],
+    attributes: {},
+    listeners: {},
+    style: {},
+    textContent: "",
+    className: "",
+    parentNode: null,
+    classList: {
+      _owner: null,
+      add(c) { const s = new Set((this._owner.className || "").split(/\s+/).filter(Boolean)); s.add(c); this._owner.className = [...s].join(" "); },
+      remove(...cs) { const rm = new Set(cs); this._owner.className = (this._owner.className || "").split(/\s+/).filter((c) => c && !rm.has(c)).join(" "); },
+      toggle(c, f) { const s = new Set((this._owner.className || "").split(/\s+/).filter(Boolean)); const on = f === undefined ? !s.has(c) : Boolean(f); if (on) s.add(c); else s.delete(c); this._owner.className = [...s].join(" "); return on; },
+      contains(c) { return (this._owner.className || "").split(/\s+/).includes(c); },
+    },
+    setAttribute(k, v) { this.attributes[k] = String(v); if (k === "class") this.className = String(v); },
+    getAttribute(k) { if (k === "class" && this.className) return String(this.className); return Object.prototype.hasOwnProperty.call(this.attributes, k) ? this.attributes[k] : null; },
+    appendChild(child) {
+      if (child != null) {
+        if (typeof child === "string") { const t = makeNode("#text"); t.textContent = child; t.parentNode = this; this.children.push(t); }
+        else { child.parentNode = this; this.children.push(child); }
+      }
+      return child;
+    },
+    append(...items) { for (const i of items) if (i != null) this.appendChild(i); },
+    replaceChildren(...items) { this.children = []; this.append(...items); },
+    addEventListener(evt, fn) { (this.listeners[evt] = this.listeners[evt] || []).push(fn); },
+    dispatchEvent() {},
+    closest() { return null; },
+    querySelectorAll() { return []; },
+    querySelector() { return null; },
+    scrollIntoView() {},
+    getBoundingClientRect() { return { left: 0, top: 0, width: 640, height: 280, right: 640, bottom: 280 }; },
+  };
+  node.classList._owner = node;
+  return node;
+}
+function findAll(root, pred, out = []) {
+  if (!root || typeof root !== "object") return out;
+  if (pred(root)) out.push(root);
+  for (const ch of root.children || []) findAll(ch, pred, out);
+  return out;
+}
+function nodeText(node) {
+  if (!node || typeof node !== "object") return "";
+  const self = node.textContent ? [node.textContent] : [];
+  return self.concat((node.children || []).map(nodeText)).join(" ").replace(/\s+/g, " ").trim();
+}
+
+async function runCase(payload) {
+  const reportRoot = makeNode("main");
+  const dataScript = makeNode("script");
+  dataScript.textContent = JSON.stringify(payload);
+  const ids = {
+    "chart-tooltip": makeNode("div"),
+    "report-root": reportRoot,
+    "report-title": makeNode("span"),
+    "report-meta": makeNode("div"),
+    "status-badges": makeNode("span"),
+    "lens-report-data": dataScript,
+    "sidebar-toggle": makeNode("button"),
+    "sidebar": makeNode("aside"),
+    "theme-toggle": makeNode("button"),
+    "print-btn": makeNode("button"),
+    "window-toggle": makeNode("div"),
+    "nav-list": makeNode("nav"),
+  };
+  const doc = {
+    documentElement: makeNode("html"),
+    body: makeNode("body"),
+    createElement: (t) => makeNode(t),
+    createElementNS: (_ns, t) => makeNode(t),
+    createTextNode: (t) => { const n = makeNode("#text"); n.textContent = String(t); return n; },
+    getElementById: (id) => ids[id] || makeNode("div"),
+    querySelectorAll: () => [],
+  };
+  const ctx = {
+    document: doc,
+    window: { devicePixelRatio: 1, innerWidth: 1280, innerHeight: 800, scrollY: 0, addEventListener() {}, print() {} },
+    getComputedStyle: () => ({ getPropertyValue: () => "#93a4bd" }),
+    navigator: {}, TextDecoder, Uint8Array,
+    atob: (s) => Buffer.from(s, "base64").toString("binary"),
+    URL, Blob, Response, DecompressionStream: globalThis.DecompressionStream,
+    ResizeObserver: undefined, requestAnimationFrame: (fn) => fn(),
+    setTimeout, clearTimeout, console,
+    Math, Number, String, Array, Object, JSON, Set, Map, RegExp, Date, Error, Promise,
+    isFinite, parseFloat, parseInt,
+  };
+  ctx.window.document = doc;
+  vm.runInNewContext(chartsJs, ctx);
+  await new Promise((r) => setTimeout(r, 20));
+  return { root: reportRoot, ex: ctx.__testExports };
+}
+
+(async () => {
+  // 1. smc-18..22 topology v2 parity
+  const resSmc = await runCase(cases.smc);
+  const pageOrder = resSmc.root.children.map((n) => n.getAttribute("data-page"));
+  assert.deepStrictEqual(pageOrder, ["overview", "bottlenecks", "serving", "transfer", "requests", "system", "workload", "hardware", "config"]);
+  const hwSmc = resSmc.root.children.find((n) => n.getAttribute("data-page") === "hardware");
+  const topoSmc = findAll(hwSmc, (n) => n.getAttribute("id") === "h-topology")[0];
+  assert(topoSmc, "Missing #h-topology");
+
+  const cpCard = findAll(topoSmc, (n) => n.getAttribute("data-testid") === "topology-control-plane")[0];
+  assert(cpCard && nodeText(cpCard).includes("control-plane-0 — Control / Routing Plane"), `Unexpected control plane card: ${cpCard && nodeText(cpCard)}`);
+
+  const numaCols = findAll(topoSmc, (n) => n.getAttribute("data-testid") === "topology-numa-domain");
+  assert.strictEqual(numaCols.length, 2, `Expected 2 NUMA domains, got ${numaCols.length}`);
+
+  const rcs = findAll(topoSmc, (n) => n.getAttribute("data-testid") === "topology-pcie-rc");
+  assert.strictEqual(rcs.length, 4, `Expected 4 PCIe Root Complexes, got ${rcs.length}`);
+  const rcTexts = rcs.map(nodeText);
+  assert(rcTexts[0].includes("PCIe Root Complex 1 (Bus 0x2b–0x2f)") && rcTexts[0].includes("PCIe Gen5 Switch (×16)") && rcTexts[0].includes("mlx5_0"));
+  const rc0Bar = findAll(rcs[0], (n) => n.classList.contains("topo-pci-bar"))[0];
+  assert(rc0Bar && rc0Bar.getAttribute("title") === "PCIe Gen5 Switch (×16 upstream · ×8 per endpoint)", `Unexpected RC0 switch title: ${rc0Bar && rc0Bar.getAttribute("title")}`);
+  const rc0Subs = findAll(rcs[0], (n) => n.classList.contains("topo-accel-sub")).map(nodeText);
+  assert(rc0Subs.includes("0000:2b:00.0 · Gen5 ×8"), `Expected compact endpoint BDF + link spec, got: ${rc0Subs}`);
+  assert(rcTexts[1].includes("PCIe Root Complex 2 (Bus 0x3c–0x40)") && rcTexts[1].includes("mlx5_1"));
+  assert(rcTexts[2].includes("PCIe Root Complex 3 (Bus 0xac–0xb0)") && rcTexts[2].includes("mlx5_2"));
+  assert(rcTexts[3].includes("PCIe Root Complex 4 (Bus 0xbd–0xc1)") && rcTexts[3].includes("mlx5_3"));
+
+  const fullText = nodeText(topoSmc);
+  assert(fullText.includes("4× Worker Nodes — smc-18, smc-19, smc-20, smc-22"), `4 heterogeneous-netdev nodes must merge cleanly: ${fullText}`);
+  assert(fullText.includes("112 vCPU · NUMA 0") && fullText.includes("112 vCPU · NUMA 1"), `Missing split logical thread labels: ${fullText}`);
+  assert(!fullText.includes("enp3s0f0np0") && !fullText.includes("enp3s0f1np1"), `Management NICs must be excluded: ${fullText}`);
+
+  const svgs = findAll(topoSmc, (n) => n.tagName === "SVG");
+  assert(svgs.length >= 6, `Expected SVG connectors for trunk + NUMA trunks + RC branches, got ${svgs.length}`);
+
+  // 2. Edge cases: Rule A pci_bdf NIC placement + Unassigned Slots + 0-device NIC-only node
+  const resEdge = await runCase(cases.edge);
+  const hwEdge = resEdge.root.children.find((n) => n.getAttribute("data-page") === "hardware");
+  const topoEdge = findAll(hwEdge, (n) => n.getAttribute("id") === "h-topology")[0];
+  const edgeText = nodeText(topoEdge);
+  assert(edgeText.includes("Unassigned Slots (2)"), `Expected Unassigned Slots (2) for BDF-less + capacity slots: ${edgeText}`);
+  assert(edgeText.includes("nic-only-0 — Decode Node"), `Expected NIC-only decode node: ${edgeText}`);
+  const edgeRcs = findAll(topoEdge, (n) => n.getAttribute("data-testid") === "topology-pcie-rc");
+  const rc2 = edgeRcs.find((r) => nodeText(r).includes("Bus 0x3b"));
+  assert(rc2 && nodeText(rc2).includes("eth_b"), `Rule A must attach eth_b (0000:3c:00.0) to nearest RC (0x3b): ${rc2 && nodeText(rc2)}`);
+})().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});
+"""
+    proc = subprocess.run(
+        [node_bin, "-e", vm_harness, str(charts_js_path)],
+        input=json.dumps(
+            {
+                "smc": _extract_embedded_report_json(html_smc),
+                "edge": _extract_embedded_report_json(html_edge),
+            }
+        ),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, f"Node v66 topology v2 check failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+
+
+def test_html_report_v67_svg_time_zoom_and_crosshair(sim_env: Path) -> None:
+    """v67 offline report wires time-axis zoom/pan/reset/syncGroup/crosshair across all 6 SVG primitives and excludes non-time charts."""
+    from llm_d_lens.simulation.reporting import builder as report_builder
+
+    assert report_builder.REPORT_TEMPLATE_VERSION_MARKER == "<!-- lens-report-v79 -->"
+
+    node_bin = shutil.which("node")
+    if not node_bin:
+        pytest.skip("node not installed")
+
+    assets_dir = importlib.resources.files("llm_d_lens.simulation.reporting").joinpath("assets")
+    charts_js_path = Path(str(assets_dir.joinpath("report_charts.js")))
+
+    buckets_20 = [
+        {
+            "t": float(i),
+            "rps": 10.0 + (i % 5),
+            "goodput_rps": 9.5 + (i % 5),
+            "concurrency": 4.0 + (i % 4),
+            "in_flight_concurrency": 4.0 + (i % 4),
+            "ttft_p50_ms": 35.0 + i * 0.5,
+            "ttft_p90_ms": 65.0 + i,
+            "tpot_p50_ms": 11.0 + i * 0.2,
+            "tpot_p90_ms": 18.0 + i * 0.3,
+            "e2e_p50_ms": 220.0 + i * 2.0,
+            "e2e_p90_ms": 380.0 + i * 3.0,
+            "itl_p50_ms": 10.5 + i * 0.1,
+            "queue_ms": 12.0 + i * 0.3,
+            "prefill_ms": 28.0 + i * 0.4,
+            "decode_ms": 180.0 + i * 1.2,
+        }
+        for i in range(21)
+    ]
+
+    full_client_series = {
+        "schema_version": 1,
+        "duration_seconds": 20.0,
+        "warmup_seconds": 2.0,
+        "drain_start_seconds": 18.0,
+        "buckets": buckets_20,
+        "slot_lanes": {
+            "peak_slots": 1,
+            "session_count": 2,
+            "total_requests": 3,
+            "items": [
+                {
+                    "slot": 0,
+                    "start_s": 1.0,
+                    "end_s": 4.0,
+                    "session_id": "sess-1",
+                    "turn": 1,
+                    "cache_hit_pct": 80.0,
+                    "ttft_ms": 30.0,
+                    "input_tokens": 128,
+                    "output_tokens": 64,
+                },
+                {
+                    "slot": 0,
+                    "start_s": 6.0,
+                    "end_s": 10.0,
+                    "session_id": "sess-1",
+                    "turn": 2,
+                    "cache_hit_pct": 90.0,
+                    "ttft_ms": 25.0,
+                    "input_tokens": 128,
+                    "output_tokens": 64,
+                },
+                {
+                    "slot": 0,
+                    "start_s": 12.0,
+                    "end_s": 18.0,
+                    "session_id": "sess-2",
+                    "turn": 1,
+                    "cache_hit_pct": 25.0,
+                    "ttft_ms": 48.0,
+                    "input_tokens": 256,
+                    "output_tokens": 128,
+                },
+            ],
+        },
+        "sessions_summary": {"total_sessions": 2, "multi_turn_sessions": 1},
+        "ttft_heatmap": {"points": [{"t": float(i), "seq": 100 + i * 10, "ms": 30.0 + i} for i in range(21)]},
+        "tpot_heatmap": {"points": [{"t": float(i), "seq": 100 + i * 10, "ms": 10.0 + i * 0.5} for i in range(21)]},
+        "cdf": {
+            "ttft_ms": [{"p": 10, "v": 20.0}, {"p": 50, "v": 38.0}, {"p": 90, "v": 75.0}, {"p": 99, "v": 95.0}],
+            "tpot_ms": [{"p": 10, "v": 8.0}, {"p": 50, "v": 11.0}, {"p": 90, "v": 18.0}, {"p": 99, "v": 24.0}],
+        },
+        "isl_histogram": [{"label": "0-256", "count": 50}, {"label": "256-512", "count": 40}],
+        "osl_histogram": [{"label": "0-128", "count": 60}, {"label": "128-256", "count": 30}],
+        "isl_osl_scatter": [
+            {"isl": 128, "osl": 64, "ttft_ms": 30.0, "count": 10},
+            {"isl": 256, "osl": 128, "ttft_ms": 45.0, "count": 8},
+        ],
+        "windows": _sample_client_series()["windows"],
+    }
+
+    full_server_telemetry = {
+        "available": True,
+        "status": "available",
+        "topology_mode": "disaggregated",
+        "pods": ["prefill-0", "decode-0"],
+        "per_pod": [
+            {"pod": "prefill-0", "role": "prefill", "node": "node-0"},
+            {"pod": "decode-0", "role": "decode", "node": "node-0"},
+        ],
+        "hardware_profile": {
+            "id": "nvidia-h100",
+            "display_name": "NVIDIA H100",
+            "vendor": "nvidia",
+            "metric_group": "gpu",
+            "device_count": 8,
+        },
+        "summary": {
+            "kv_cache_usage_percent": {"mean": 45.0, "max": 72.0},
+            "prefix_cache_hit_percent": {"mean": 55.0},
+        },
+        "series": [
+            {
+                "t": float(i),
+                "role": "decode",
+                "kv_cache_pct": 35.0 + i,
+                "requests_running": 4 + (i % 5),
+                "requests_waiting": i % 3,
+            }
+            for i in range(21)
+        ],
+    }
+
+    full_forensics = {
+        "schema_version": 12,
+        "timeline_buckets": [
+            {
+                "bucket_index": idx,
+                "start_seconds": float(idx * 2),
+                "end_seconds": float((idx + 1) * 2),
+                "role": "decode",
+                "state": "queueing" if idx % 3 == 1 else "healthy",
+                "running": 4.0 + (idx % 4),
+                "waiting": float(idx % 3),
+                "kv_cache_pct": 40.0 + idx * 4.0,
+                "prefix_hit_pct": 60.0,
+                "preemptions": 0,
+                "failed_requests": 0,
+            }
+            for idx in range(10)
+        ],
+        "nixl_bandwidth": {
+            "available": True,
+            "bw_unit": "Gb/s",
+            "summary": {"agg_bw_mean_gbps": 200.0},
+            "series": [
+                {
+                    "t": float(i),
+                    "agg_bw_gbps": 150.0 + i * 5.0,
+                    "latency_p50_ms": 1.2 + i * 0.1,
+                    "latency_p99_ms": 2.5 + i * 0.2,
+                }
+                for i in range(21)
+            ],
+        },
+    }
+
+    html_full = render_html_report(
+        _make_task("00000167", name="v67 Time Zoom Full"),
+        client_series=full_client_series,
+        server_telemetry=full_server_telemetry,
+        forensics=full_forensics,
+    )
+    assert "<!-- lens-report-v79 -->" in html_full
+    assert ".chart-zoom-btn:disabled { opacity: 0.4; cursor: not-allowed; }" in html_full
+    assert ".chart-zoom-bar { display: none !important; }" in html_full
+
+    html_client_only = render_html_report(
+        _make_task("00000168", name="v67 Time Zoom Client Only"),
+        client_series={
+            "schema_version": 1,
+            "duration_seconds": 20.0,
+            "warmup_seconds": 2.0,
+            "drain_start_seconds": 18.0,
+            "buckets": buckets_20,
+            "windows": _sample_client_series()["windows"],
+        },
+        server_telemetry=None,
+        forensics={
+            "schema_version": 12,
+            "timeline_buckets": [
+                {
+                    "bucket_index": idx,
+                    "start_seconds": float(idx * 2),
+                    "end_seconds": float((idx + 1) * 2),
+                    "role": "client",
+                    "state": "degraded" if idx % 4 == 2 else "healthy",
+                    "rps": 10.0 + idx,
+                    "ttft_p90_ms": 50.0 + idx * 5.0,
+                    "tpot_p90_ms": 15.0 + idx,
+                    "failed_requests": 0,
+                }
+                for idx in range(10)
+            ],
+        },
+    )
+    assert "<!-- lens-report-v79 -->" in html_client_only
+
+    vm_harness = r"""
+const fs = require("fs");
+const vm = require("vm");
+const assert = require("assert");
+
+const chartsJsPath = process.argv[1];
+const chartsJs = fs.readFileSync(chartsJsPath, "utf8");
+const cases = JSON.parse(fs.readFileSync(0, "utf8"));
+
+function makeClassList(node) {
+  const getSet = () => new Set(String(node.className || "").split(/\s+/).filter(Boolean));
+  const sync = (s) => { node.className = Array.from(s).join(" "); };
+  return {
+    add(...cls) { const s = getSet(); for (const c of cls) if (c) s.add(c); sync(s); },
+    remove(...cls) { const s = getSet(); for (const c of cls) s.delete(c); sync(s); },
+    toggle(c, force) { const s = getSet(); const on = force !== undefined ? Boolean(force) : !s.has(c); if (on) s.add(c); else s.delete(c); sync(s); return on; },
+    contains(c) { return getSet().has(c); },
+  };
+}
+
+function makeNode(tag) {
+  const node = {
+    tagName: String(tag || "div").toUpperCase(),
+    id: "",
+    className: "",
+    style: {},
+    attributes: {},
+    children: [],
+    listeners: {},
+    textContent: "",
+    value: "",
+    parentNode: null,
+    isConnected: true,
+    _rectOverride: null,
+    setAttribute(k, v) {
+      const sv = String(v);
+      this.attributes[k] = sv;
+      if (k === "id") this.id = sv;
+      if (k === "class") this.className = sv;
+    },
+    getAttribute(k) {
+      if (k === "id" && this.id) return String(this.id);
+      if (k === "class") return this.className || this.attributes[k] || null;
+      return Object.prototype.hasOwnProperty.call(this.attributes, k) ? this.attributes[k] : null;
+    },
+    appendChild(child) {
+      if (child != null) {
+        if (typeof child === "string") {
+          const t = makeNode("#text");
+          t.textContent = child;
+          t.parentNode = this;
+          this.children.push(t);
+        } else {
+          child.parentNode = this;
+          this.children.push(child);
+        }
+      }
+      return child;
+    },
+    append(...items) { for (const i of items) if (i != null) this.appendChild(i); },
+    replaceChildren(...items) { this.children = []; this.append(...items); },
+    remove() {
+      if (this.parentNode && Array.isArray(this.parentNode.children)) {
+        const idx = this.parentNode.children.indexOf(this);
+        if (idx !== -1) this.parentNode.children.splice(idx, 1);
+        this.parentNode = null;
+      }
+    },
+    removeChild(child) {
+      const idx = this.children.indexOf(child);
+      if (idx !== -1) {
+        this.children.splice(idx, 1);
+        child.parentNode = null;
+      }
+      return child;
+    },
+    addEventListener(evt, fn) { (this.listeners[evt] = this.listeners[evt] || []).push(fn); },
+    removeEventListener(evt, fn) {
+      if (!this.listeners[evt]) return;
+      this.listeners[evt] = this.listeners[evt].filter((f) => f !== fn);
+    },
+    dispatchEvent(evt, evtObj = {}) {
+      const payload = { target: this, ...evtObj };
+      for (const fn of (this.listeners[evt] || []).slice()) fn(payload);
+    },
+    closest() { return null; },
+    querySelectorAll() { return []; },
+    querySelector() { return null; },
+    scrollIntoView() {},
+    getBoundingClientRect() {
+      if (this._rectOverride) return this._rectOverride;
+      const w = Number(this.getAttribute("width")) || 640;
+      const h = Number(this.getAttribute("height")) || 220;
+      return { left: 0, top: 0, width: w, height: h, right: w, bottom: h };
+    },
+  };
+  node.classList = makeClassList(node);
+  return node;
+}
+
+function findAll(root, pred, out = []) {
+  if (!root || typeof root !== "object") return out;
+  if (pred(root)) out.push(root);
+  for (const ch of root.children || []) findAll(ch, pred, out);
+  return out;
+}
+
+function hasClass(n, cls) {
+  return String(n.className || (n.getAttribute && n.getAttribute("class")) || "").split(/\s+/).includes(cls);
+}
+
+function nodeText(node) {
+  if (!node || typeof node !== "object") return "";
+  const self = node.textContent ? [node.textContent] : [];
+  return self.concat((node.children || []).map(nodeText)).join(" ").replace(/\s+/g, " ").trim();
+}
+
+async function runCase(payload) {
+  const reportRoot = makeNode("main");
+  const dataScript = makeNode("script");
+  dataScript.textContent = JSON.stringify(payload);
+  const winListeners = {};
+  const win = {
+    devicePixelRatio: 1,
+    innerWidth: 1280,
+    innerHeight: 800,
+    scrollY: 0,
+    addEventListener(evt, fn) { (winListeners[evt] = winListeners[evt] || []).push(fn); },
+    removeEventListener(evt, fn) {
+      if (!winListeners[evt]) return;
+      winListeners[evt] = winListeners[evt].filter((f) => f !== fn);
+    },
+    dispatchEvent(evt, evtObj = {}) {
+      for (const fn of (winListeners[evt] || []).slice()) fn(evtObj);
+    },
+    print() {},
+  };
+  const ids = {
+    "chart-tooltip": makeNode("div"),
+    "report-root": reportRoot,
+    "report-title": makeNode("span"),
+    "report-meta": makeNode("div"),
+    "status-badges": makeNode("span"),
+    "lens-report-data": dataScript,
+    "sidebar-toggle": makeNode("button"),
+    "sidebar": makeNode("aside"),
+    "theme-toggle": makeNode("button"),
+    "print-btn": makeNode("button"),
+    "window-toggle": makeNode("div"),
+    "nav-list": makeNode("nav"),
+  };
+  const doc = {
+    documentElement: makeNode("html"),
+    body: makeNode("body"),
+    createElement: (t) => makeNode(t),
+    createElementNS: (_ns, t) => makeNode(t),
+    createTextNode: (t) => { const n = makeNode("#text"); n.textContent = String(t); return n; },
+    getElementById: (id) => ids[id] || makeNode("div"),
+    querySelectorAll: () => [],
+  };
+  win.document = doc;
+  const ctx = {
+    document: doc,
+    window: win,
+    getComputedStyle: () => ({ getPropertyValue: () => "#93a4bd" }),
+    navigator: {},
+    TextDecoder, Uint8Array,
+    atob: (s) => Buffer.from(s, "base64").toString("binary"),
+    URL, Blob, Response, DecompressionStream: globalThis.DecompressionStream,
+    ResizeObserver: undefined,
+    requestAnimationFrame: (fn) => fn(),
+    setTimeout, clearTimeout, console,
+    Math, Number, String, Array, Object, JSON, Set, Map, RegExp, Date, Error, Promise,
+    isFinite, parseFloat, parseInt,
+  };
+  vm.runInNewContext(chartsJs, ctx);
+  await new Promise((r) => setTimeout(r, 25));
+  return { root: reportRoot, win };
+}
+
+function getZoomBar(host) {
+  return findAll(host, (n) => hasClass(n, "chart-zoom-bar"))[0] || null;
+}
+function getResetBtn(host) {
+  return findAll(host, (n) => n.tagName === "BUTTON" && hasClass(n, "chart-zoom-reset"))[0] || null;
+}
+function getZoomModeGroup(host) {
+  return findAll(host, (n) => n.getAttribute("role") === "group" && n.getAttribute("aria-label") === "Time axis zoom mode")[0] || null;
+}
+function getZoomModeBtn(host, label) {
+  return findAll(host, (n) => n.tagName === "BUTTON" && hasClass(n, "chart-zoom-btn") && nodeText(n) === label)[0] || null;
+}
+function getZoomInBtn(host) {
+  return findAll(host, (n) => n.tagName === "BUTTON" && n.getAttribute("aria-label") === "Zoom in time axis")[0] || null;
+}
+function getZoomOutBtn(host) {
+  return findAll(host, (n) => n.tagName === "BUTTON" && n.getAttribute("aria-label") === "Zoom out time axis")[0] || null;
+}
+function getSvg(host) {
+  return findAll(host, (n) => n.tagName === "SVG")[0] || null;
+}
+
+function extractTimeTicks(svg) {
+  return findAll(svg, (n) => n.tagName === "TEXT")
+    .map(nodeText)
+    .filter((t) => /^\d+(\.\d+)?s$/.test(t))
+    .map((t) => parseFloat(t));
+}
+
+function assertUnzoomedControls(host, label) {
+  const bar = getZoomBar(host);
+  assert(bar, `${label}: missing .chart-zoom-bar`);
+  const outBtn = getZoomOutBtn(host);
+  const inBtn = getZoomInBtn(host);
+  assert(outBtn, `${label}: missing Zoom out button`);
+  assert.strictEqual(nodeText(outBtn), "\u2212", `${label}: Zoom out label`);
+  assert.strictEqual(outBtn.getAttribute("title"), "Zoom out time axis", `${label}: Zoom out title`);
+  assert.strictEqual(outBtn.disabled, true, `${label}: Zoom out must be disabled when unzoomed`);
+  assert.strictEqual(outBtn.getAttribute("disabled"), "disabled", `${label}: Zoom out disabled attr`);
+  assert(inBtn, `${label}: missing Zoom in button`);
+  assert.strictEqual(nodeText(inBtn), "+", `${label}: Zoom in label`);
+  assert.strictEqual(inBtn.getAttribute("title"), "Zoom in time axis", `${label}: Zoom in title`);
+  assert(!inBtn.disabled && inBtn.getAttribute("disabled") === null, `${label}: Zoom in must be enabled when unzoomed`);
+  assert.strictEqual(getZoomModeGroup(host), null, `${label}: Box/Pan group must be hidden when unzoomed`);
+  assert.strictEqual(getZoomModeBtn(host, "Box"), null, `${label}: Box button must be hidden when unzoomed`);
+  assert.strictEqual(getZoomModeBtn(host, "Pan"), null, `${label}: Pan button must be hidden when unzoomed`);
+  assert.strictEqual(getResetBtn(host), null, `${label}: Reset button must be hidden when unzoomed`);
+  assert.strictEqual(getSvg(host).style.cursor, "crosshair", `${label}: unzoomed SVG cursor must be crosshair`);
+}
+
+function assertZoomedControls(host, label, expectedMode) {
+  const outBtn = getZoomOutBtn(host);
+  const inBtn = getZoomInBtn(host);
+  assert(outBtn && !outBtn.disabled && outBtn.getAttribute("disabled") === null, `${label}: Zoom out must be enabled when zoomed`);
+  assert(inBtn && !inBtn.disabled, `${label}: Zoom in must remain enabled when zoomed`);
+  assert(getZoomModeGroup(host), `${label}: Time axis zoom mode group must appear when zoomed`);
+  const boxBtn = getZoomModeBtn(host, "Box");
+  const panBtn = getZoomModeBtn(host, "Pan");
+  assert(boxBtn && panBtn, `${label}: Box and Pan buttons must appear when zoomed`);
+  assert.strictEqual(boxBtn.getAttribute("title"), "Drag on chart to zoom into selected time range", `${label}: Box tooltip`);
+  assert.strictEqual(panBtn.getAttribute("title"), "Drag on chart to pan left/right across timeline", `${label}: Pan tooltip`);
+  assert.strictEqual(boxBtn.getAttribute("aria-pressed"), expectedMode === "box" ? "true" : "false", `${label}: Box aria-pressed`);
+  assert.strictEqual(panBtn.getAttribute("aria-pressed"), expectedMode === "pan" ? "true" : "false", `${label}: Pan aria-pressed`);
+  assert(getResetBtn(host), `${label}: Reset button must appear when zoomed`);
+  assert.strictEqual(
+    getSvg(host).style.cursor,
+    expectedMode === "pan" ? "grab" : "crosshair",
+    `${label}: zoomed SVG cursor for mode=${expectedMode}`
+  );
+}
+
+function exerciseZoomPrimitive(name, getHost, win) {
+  const host0 = getHost();
+  assert(host0, `${name}: missing host`);
+  assertUnzoomedControls(host0, `${name} initial`);
+
+  // Clicking disabled Zoom out when unzoomed is a no-op
+  getZoomOutBtn(host0).dispatchEvent("click", { stopPropagation() {} });
+  assertUnzoomedControls(getHost(), `${name} disabled zoom-out noop`);
+
+  // 0. Zoom in (+) & Zoom out (-) buttons
+  const fullTicks = extractTimeTicks(getSvg(getHost()));
+  const fullTickSpan = fullTicks.length >= 2 ? Math.max(...fullTicks) - Math.min(...fullTicks) : null;
+  getZoomInBtn(getHost()).dispatchEvent("click", { stopPropagation() {} });
+  assertZoomedControls(getHost(), `${name} after +`, "box");
+  const zoomedInTicks = extractTimeTicks(getSvg(getHost()));
+  if (fullTickSpan !== null && zoomedInTicks.length >= 2) {
+    const zoomedInSpan = Math.max(...zoomedInTicks) - Math.min(...zoomedInTicks);
+    assert(zoomedInSpan < fullTickSpan, `${name}: + click must narrow time span (${zoomedInSpan} vs ${fullTickSpan})`);
+  }
+  getZoomOutBtn(getHost()).dispatchEvent("click", { stopPropagation() {} });
+  assertUnzoomedControls(getHost(), `${name} after single - snap-back`);
+
+  // 1. Wheel zoom: preventDefault(), cursor anchor, min span, zoom-out snap
+  const svg0 = getSvg(getHost());
+  assert(svg0, `${name}: missing SVG`);
+  const rect0 = svg0.getBoundingClientRect();
+  const midX = rect0.width * 0.5;
+  const midY = rect0.height * 0.5;
+  let prevented = false;
+  svg0.dispatchEvent("wheel", {
+    clientX: midX,
+    clientY: midY,
+    deltaY: -120,
+    preventDefault() { prevented = true; },
+  });
+  assert(prevented, `${name}: wheel inside plot must call preventDefault()`);
+  assertZoomedControls(getHost(), `${name} after wheel zoom-in`, "box");
+
+  // Repeated wheel-in hits min span cleanly without collapsing or throwing
+  for (let i = 0; i < 40; i++) {
+    const s = getSvg(getHost());
+    const r = s.getBoundingClientRect();
+    s.dispatchEvent("wheel", { clientX: r.width * 0.5, clientY: r.height * 0.5, deltaY: -120, preventDefault() {} });
+  }
+  const zoomedTicks = extractTimeTicks(getSvg(getHost()));
+  assert(zoomedTicks.length >= 2, `${name}: expected time ticks while zoomed, got ${JSON.stringify(zoomedTicks)}`);
+  const minSpanTicks = Math.max(...zoomedTicks) - Math.min(...zoomedTicks);
+  assert(minSpanTicks > 0 && Number.isFinite(minSpanTicks), `${name}: min span must stay finite & positive, got ${minSpanTicks}`);
+
+  // Repeated wheel-out snaps back to unzoomed (Reset & Box/Pan hidden, mode reset)
+  for (let i = 0; i < 60; i++) {
+    const s = getSvg(getHost());
+    const r = s.getBoundingClientRect();
+    s.dispatchEvent("wheel", { clientX: r.width * 0.5, clientY: r.height * 0.5, deltaY: 120, preventDefault() {} });
+  }
+  assertUnzoomedControls(getHost(), `${name} after wheel zoom-out`);
+
+  // 2. Box-select zoom: transient data-zoom-selection rect with NO rx, zooms on mouseup
+  const svgBox = getSvg(getHost());
+  const rBox = svgBox.getBoundingClientRect();
+  svgBox.dispatchEvent("mousedown", { button: 0, clientX: rBox.width * 0.25, clientY: rBox.height * 0.4, preventDefault() {} });
+  win.dispatchEvent("mousemove", { clientX: rBox.width * 0.65, clientY: rBox.height * 0.4 });
+  const selRects = findAll(svgBox, (n) => n.tagName === "RECT" && n.getAttribute("data-zoom-selection") === "true");
+  assert.strictEqual(selRects.length, 1, `${name}: expected transient data-zoom-selection="true" rect during box drag`);
+  assert.strictEqual(selRects[0].getAttribute("rx"), null, `${name}: selection rect must NOT have rx`);
+  win.dispatchEvent("mouseup", { clientX: rBox.width * 0.65, clientY: rBox.height * 0.4 });
+  assert.strictEqual(
+    findAll(svgBox, (n) => n.tagName === "RECT" && n.getAttribute("data-zoom-selection") === "true").length,
+    0,
+    `${name}: transient selection rect must be removed on mouseup`
+  );
+  assertZoomedControls(getHost(), `${name} after box zoom`, "box");
+
+  // 3. Mode toggle (Box -> Pan) & multi-step pan with detached old SVG returning {width: 0, height: 0}
+  const panBtn = getZoomModeBtn(getHost(), "Pan");
+  assert(panBtn, `${name}: missing Pan button`);
+  panBtn.dispatchEvent("click", { stopPropagation() {} });
+  assertZoomedControls(getHost(), `${name} in Pan mode`, "pan");
+
+  const svgPan = getSvg(getHost());
+  const rPan = svgPan.getBoundingClientRect();
+  svgPan.dispatchEvent("mousedown", { button: 0, clientX: rPan.width * 0.6, clientY: rPan.height * 0.4, preventDefault() {} });
+  assert.strictEqual(svgPan.style.cursor, "grabbing", `${name}: Pan mousedown must set grabbing cursor`);
+  // Step 1 triggers re-render (replacing svgPan); simulate detached old svgPan returning { width: 0, height: 0 }
+  win.dispatchEvent("mousemove", { clientX: rPan.width * 0.5, clientY: rPan.height * 0.4 });
+  assert.strictEqual(getSvg(getHost()).style.cursor, "grabbing", `${name}: active pan drag must keep grabbing cursor across re-renders`);
+  svgPan._rectOverride = { left: 0, top: 0, width: 0, height: 0, right: 0, bottom: 0 };
+  win.dispatchEvent("mousemove", { clientX: rPan.width * 0.4, clientY: rPan.height * 0.4 });
+  win.dispatchEvent("mouseup", { clientX: rPan.width * 0.4, clientY: rPan.height * 0.4 });
+  assertZoomedControls(getHost(), `${name} after pan mouseup`, "pan");
+
+  // 4. Reset button restores full timeline and resets mode back to "box"
+  getResetBtn(getHost()).dispatchEvent("click", { stopPropagation() {} });
+  assertUnzoomedControls(getHost(), `${name} after Reset`);
+  getZoomInBtn(getHost()).dispatchEvent("click", { stopPropagation() {} });
+  assertZoomedControls(getHost(), `${name} re-zoom after Reset`, "box");
+
+  // 5. Zoom out (-) from Pan mode snaps back and resets mode to "box"
+  getZoomModeBtn(getHost(), "Pan").dispatchEvent("click", { stopPropagation() {} });
+  assertZoomedControls(getHost(), `${name} switched to Pan before -`, "pan");
+  getZoomOutBtn(getHost()).dispatchEvent("click", { stopPropagation() {} });
+  assertUnzoomedControls(getHost(), `${name} after - from Pan`);
+  getZoomInBtn(getHost()).dispatchEvent("click", { stopPropagation() {} });
+  assertZoomedControls(getHost(), `${name} re-zoom after - from Pan`, "box");
+  getResetBtn(getHost()).dispatchEvent("click", { stopPropagation() {} });
+
+  // 6. Box-zoom again, switch to Pan, and verify dblclick reset restores unzoomed + mode="box"
+  const svgDbl = getSvg(getHost());
+  const rDbl = svgDbl.getBoundingClientRect();
+  svgDbl.dispatchEvent("mousedown", { button: 0, clientX: rDbl.width * 0.3, clientY: rDbl.height * 0.4, preventDefault() {} });
+  win.dispatchEvent("mousemove", { clientX: rDbl.width * 0.7, clientY: rDbl.height * 0.4 });
+  win.dispatchEvent("mouseup", { clientX: rDbl.width * 0.7, clientY: rDbl.height * 0.4 });
+  assertZoomedControls(getHost(), `${name} before dblclick`, "box");
+  getZoomModeBtn(getHost(), "Pan").dispatchEvent("click", { stopPropagation() {} });
+  getSvg(getHost()).dispatchEvent("dblclick", {});
+  assertUnzoomedControls(getHost(), `${name} after dblclick`);
+}
+
+(async () => {
+  // === Part A: Full report (LineBandChart, StackedAreaChart, RoleSaturationChartSVG, SwimlaneCanvas, HeatmapCanvas, dt-nixl, Crosshair, Non-time charts) ===
+  const { root, win } = await runCase(cases.full);
+
+  // 1. LineBandChart (#o-perf)
+  const oPerf = findAll(root, (n) => n.getAttribute("id") === "o-perf")[0];
+  assert(oPerf, `Missing #o-perf (root children=${root.children.length}, text=${nodeText(root).slice(0, 300)})`);
+  exerciseZoomPrimitive("LineBandChart(#o-perf)", () => findAll(oPerf, (n) => hasClass(n, "chart-zoom-host"))[0], win);
+
+  // 2. StackedAreaChart (#s-latency stage breakdown)
+  const sLat = findAll(root, (n) => n.getAttribute("id") === "s-latency")[0];
+  assert(sLat, "Missing #s-latency");
+  exerciseZoomPrimitive("StackedAreaChart(#s-latency)", () => findAll(sLat, (n) => hasClass(n, "chart-zoom-host"))[0], win);
+
+  // 3. RoleSaturationChartSVG (#s-saturation)
+  const sSat = findAll(root, (n) => n.getAttribute("id") === "s-saturation")[0];
+  assert(sSat, "Missing #s-saturation");
+  exerciseZoomPrimitive("RoleSaturationChartSVG", () => findAll(sSat, (n) => hasClass(n, "sat-chart-wrap"))[0], win);
+
+  // 4. SwimlaneCanvas (#r-lanes) + suppressClickRef check
+  const rLanes = findAll(root, (n) => n.getAttribute("id") === "r-lanes")[0];
+  const getSwimHost = () => findAll(rLanes, (n) => n.children.length === 2 && getSvg(n) !== null && getZoomBar(n) !== null)[0];
+  exerciseZoomPrimitive("SwimlaneCanvas", getSwimHost, win);
+
+  // Verify box-select in SwimlaneCanvas suppresses accidental session click, while normal click highlights
+  const swimHost = getSwimHost;
+  const swimSvg = getSvg(swimHost());
+  const swimRect = swimSvg.getBoundingClientRect();
+  const swimBars = findAll(swimSvg, (n) => n.tagName === "RECT" && Array.isArray(n.listeners.click) && n.listeners.click.length > 0);
+  assert(swimBars.length > 0, "SwimlaneCanvas: expected clickable session rect");
+  swimSvg.dispatchEvent("mousedown", { button: 0, clientX: swimRect.width * 0.2, clientY: swimRect.height * 0.4, preventDefault() {} });
+  win.dispatchEvent("mousemove", { clientX: swimRect.width * 0.7, clientY: swimRect.height * 0.4 });
+  win.dispatchEvent("mouseup", { clientX: swimRect.width * 0.7, clientY: swimRect.height * 0.4 });
+  // Simulate browser click right after mouseup on a session bar (while suppressClickRef.current === true)
+  const postDragBars = findAll(getSvg(swimHost()), (n) => n.tagName === "RECT" && Array.isArray(n.listeners.click) && n.listeners.click.length > 0);
+  if (postDragBars.length > 0) postDragBars[0].dispatchEvent("click", {});
+  assert.strictEqual(
+    findAll(rLanes, (n) => n.tagName === "BUTTON" && nodeText(n).includes("Clear highlight")).length,
+    0,
+    "SwimlaneCanvas: box-select drag must suppress accidental session click"
+  );
+  // Wait for setTimeout(..., 0) to clear suppressClickRef, then click normally -> highlights session
+  await new Promise((r) => setTimeout(r, 10));
+  const normalBars = findAll(getSvg(swimHost()), (n) => n.tagName === "RECT" && Array.isArray(n.listeners.click) && n.listeners.click.length > 0);
+  normalBars[0].dispatchEvent("click", {});
+  assert(
+    findAll(rLanes, (n) => n.tagName === "BUTTON" && nodeText(n).includes("Clear")).length >= 1,
+    "SwimlaneCanvas: normal click after drag cooldown must highlight session"
+  );
+  getResetBtn(swimHost()).dispatchEvent("click", { stopPropagation() {} });
+
+  // 5. HeatmapCanvas (#r-buckets)
+  const rHeat = findAll(root, (n) => n.getAttribute("id") === "r-buckets")[0];
+  assert(rHeat, "Missing #r-buckets");
+  exerciseZoomPrimitive("HeatmapCanvas", () => findAll(rHeat, (n) => hasClass(n, "chart-zoom-host"))[0], win);
+
+  // 6. Synchronized #dt-nixl (syncGroup: "dt-nixl") across NIXL Bandwidth & NIXL Latency
+  const dtNixl = findAll(root, (n) => n.getAttribute("id") === "dt-nixl")[0];
+  assert(dtNixl, "Missing #dt-nixl");
+  const nixlZoomHosts = () => findAll(dtNixl, (n) => hasClass(n, "chart-box") && getZoomBar(n) !== null);
+  assert.strictEqual(nixlZoomHosts().length, 2, `Expected 2 zoomed NIXL timeline hosts in #dt-nixl, got ${nixlZoomHosts().length}`);
+  const bwHost = () => nixlZoomHosts()[0];
+  const latHost = () => nixlZoomHosts()[1];
+
+  // Zoom BW -> Latency zooms in lockstep
+  assertUnzoomedControls(bwHost(), "dt-nixl BW initial");
+  assertUnzoomedControls(latHost(), "dt-nixl Latency initial");
+  const bwSvg0 = getSvg(bwHost());
+  const bwRect0 = bwSvg0.getBoundingClientRect();
+  bwSvg0.dispatchEvent("mousedown", { button: 0, clientX: bwRect0.width * 0.25, clientY: bwRect0.height * 0.4, preventDefault() {} });
+  win.dispatchEvent("mousemove", { clientX: bwRect0.width * 0.75, clientY: bwRect0.height * 0.4 });
+  win.dispatchEvent("mouseup", { clientX: bwRect0.width * 0.75, clientY: bwRect0.height * 0.4 });
+  assertZoomedControls(bwHost(), "dt-nixl BW zoomed", "box");
+  assertZoomedControls(latHost(), "dt-nixl Latency zoomed in lockstep", "box");
+
+  // Mode toggle on BW syncs Latency
+  getZoomModeBtn(bwHost(), "Pan").dispatchEvent("click", { stopPropagation() {} });
+  assertZoomedControls(latHost(), "dt-nixl Latency Pan synced", "pan");
+
+  // Reset on Latency resets both AND resets mode to "box" on both
+  getResetBtn(latHost()).dispatchEvent("click", { stopPropagation() {} });
+  assertUnzoomedControls(bwHost(), "dt-nixl BW after Reset");
+  assertUnzoomedControls(latHost(), "dt-nixl Latency after Reset");
+  getZoomInBtn(bwHost()).dispatchEvent("click", { stopPropagation() {} });
+  assertZoomedControls(bwHost(), "dt-nixl BW + after Reset", "box");
+  assertZoomedControls(latHost(), "dt-nixl Latency + synced after Reset", "box");
+  getZoomModeBtn(bwHost(), "Pan").dispatchEvent("click", { stopPropagation() {} });
+  getZoomOutBtn(latHost()).dispatchEvent("click", { stopPropagation() {} });
+  assertUnzoomedControls(bwHost(), "dt-nixl BW after - snap-back");
+  assertUnzoomedControls(latHost(), "dt-nixl Latency after - snap-back");
+
+  // 7. Time-aware broadcastCrosshair(ratio, t) across differently zoomed charts
+  const oConc = findAll(root, (n) => n.getAttribute("id") === "o-conc")[0];
+  const perfHost = () => findAll(oPerf, (n) => hasClass(n, "chart-zoom-host"))[0];
+  const concHost = () => findAll(oConc, (n) => hasClass(n, "chart-zoom-host"))[0];
+
+  // Zoom #o-perf to [4s, 12s] approx via boxZoom (20%..60% of [0, 20]) while #o-conc stays unzoomed [0, 20]
+  const pSvg = getSvg(perfHost());
+  const pOverlay0 = findAll(pSvg, (n) => n.tagName === "RECT" && n.getAttribute("fill") === "transparent")[0];
+  const pPadL = Number(pOverlay0.getAttribute("x"));
+  const pIw = Number(pOverlay0.getAttribute("width"));
+  pSvg.dispatchEvent("mousedown", { button: 0, clientX: pPadL + 0.2 * pIw, clientY: 100, preventDefault() {} });
+  win.dispatchEvent("mousemove", { clientX: pPadL + 0.6 * pIw, clientY: 100 });
+  win.dispatchEvent("mouseup", { clientX: pPadL + 0.6 * pIw, clientY: 100 });
+  assert(getResetBtn(perfHost()), "#o-perf must be zoomed for crosshair test");
+  assert.strictEqual(getResetBtn(concHost()), null, "#o-conc must remain unzoomed for crosshair test");
+
+  // Hover #o-perf at midpoint (localRatio = 0.5 -> t = 8s), verify #o-conc crosshair sits at (8-0)/20 = 0.4, NOT 0.5!
+  const pSvgZoomed = getSvg(perfHost());
+  const pOverlay = findAll(pSvgZoomed, (n) => n.tagName === "RECT" && n.getAttribute("fill") === "transparent")[0];
+  assert(pOverlay, "#o-perf missing transparent mousemove overlay");
+  const pzPadL = Number(pOverlay.getAttribute("x"));
+  const pzIw = Number(pOverlay.getAttribute("width"));
+  pOverlay.dispatchEvent("mousemove", { clientX: pzPadL + 0.5 * pzIw, clientY: 100 });
+  const cSvg = getSvg(concHost());
+  const cOverlay = findAll(cSvg, (n) => n.tagName === "RECT" && n.getAttribute("fill") === "transparent")[0];
+  const cPadL = Number(cOverlay.getAttribute("x"));
+  const cIw = Number(cOverlay.getAttribute("width"));
+  const cCrosshair = findAll(cSvg, (n) => n.tagName === "LINE" && n.getAttribute("stroke-dasharray") === "3 3" && n.getAttribute("visibility") !== null)[0];
+  assert(cCrosshair && cCrosshair.getAttribute("visibility") === "visible", `#o-conc crosshair must be visible when t=8s is in [0, 20], got ${cCrosshair && cCrosshair.getAttribute("visibility")}`);
+  const cX1 = Number(cCrosshair.getAttribute("x1"));
+  const expectedConcX = cPadL + 0.4 * cIw;
+  assert(Math.abs(cX1 - expectedConcX) < 3.0, `#o-conc crosshair x1=${cX1} must map to t=8s (~${expectedConcX}), not 0.5`);
+
+  // Zoom #o-conc to [12s, 18s] (60%..90%) so t=8s is out of range -> #o-conc crosshair hides!
+  cSvg.dispatchEvent("mousedown", { button: 0, clientX: cPadL + 0.6 * cIw, clientY: 100, preventDefault() {} });
+  win.dispatchEvent("mousemove", { clientX: cPadL + 0.9 * cIw, clientY: 100 });
+  win.dispatchEvent("mouseup", { clientX: cPadL + 0.9 * cIw, clientY: 100 });
+  pOverlay.dispatchEvent("mousemove", { clientX: pzPadL + 0.5 * pzIw, clientY: 100 });
+  const cCrosshairZoomed = findAll(getSvg(concHost()), (n) => n.tagName === "LINE" && n.getAttribute("stroke-dasharray") === "3 3" && n.getAttribute("visibility") !== null)[0];
+  assert.strictEqual(cCrosshairZoomed.getAttribute("visibility"), "hidden", "#o-conc crosshair must hide when t=8s is outside [12s, 18s]");
+
+  // 8. Non-time charts (CDF, IslOslScatter, Histograms, StackedBarAreaChart) render ZERO .chart-zoom-bar
+  const nonTimeIds = ["w-isl", "w-osl", "w-scatter", "o-cdf", "s-cdf"];
+  for (const secId of nonTimeIds) {
+    const sec = findAll(root, (n) => n.getAttribute("id") === secId)[0];
+    if (sec) {
+      assert.strictEqual(findAll(sec, (n) => hasClass(n, "chart-zoom-bar")).length, 0, `Non-time section #${secId} must not render .chart-zoom-bar`);
+    }
+  }
+  // Also check StackedBarAreaChart couplingHost in #dt-nixl has no zoom bar
+  const nixlNonTimeBoxes = findAll(dtNixl, (n) => hasClass(n, "chart-box") && getZoomBar(n) === null);
+  assert(nixlNonTimeBoxes.length >= 1, "Expected non-time StackedBarAreaChart in #dt-nixl with 0 .chart-zoom-bar");
+
+  // === Part B: Client-only report (renderClientOnlyTimeline) ===
+  const { root: rootCo, win: winCo } = await runCase(cases.clientOnly);
+  const sSatCo = findAll(rootCo, (n) => n.getAttribute("id") === "s-saturation")[0];
+  assert(sSatCo, "Missing #s-saturation in clientOnly case");
+  exerciseZoomPrimitive("renderClientOnlyTimeline", () => findAll(sSatCo, (n) => hasClass(n, "chart-zoom-host"))[0], winCo);
+})().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});
+"""
+    proc = subprocess.run(
+        [node_bin, "-e", vm_harness, str(charts_js_path)],
+        input=json.dumps(
+            {
+                "full": _extract_embedded_report_json(html_full),
+                "clientOnly": _extract_embedded_report_json(html_client_only),
+            }
+        ),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, (
+        f"Node v67 SVG time zoom & crosshair check failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+    )
+
+
+def test_v68_peak_running_kpi_tooltip_y_axis_and_legacy_healing() -> None:
+    """Offline v68 report renders Peak Running KPI + inline helpBadge, tooltip provenance/means, integer Y ticks, and legacy 0.11 self-healing."""
+    from llm_d_lens.simulation.reporting import builder as report_builder
+    from llm_d_lens.simulation.reporting.builder import render_html_report
+
+    assert report_builder.REPORT_TEMPLATE_VERSION_MARKER == "<!-- lens-report-v79 -->"
+
+    node_bin = shutil.which("node")
+    assert node_bin is not None, "Node.js is required to validate report_charts.js v68 behavior"
+
+    assets_dir = importlib.resources.files("llm_d_lens.simulation.reporting").joinpath("assets")
+    charts_js_path = Path(str(assets_dir.joinpath("report_charts.js")))
+
+    v14_task = _make_task("00000169", name="v68 Peak Running Test")
+    v14_cs = {
+        "schema_version": 1,
+        "duration_seconds": 150.0,
+        "windows": _sample_client_series()["windows"],
+    }
+    v14_st = {
+        "schema_version": 16,
+        "available": True,
+        "status": "available",
+        "topology_mode": "disaggregated",
+        "roles": ["prefill", "decode"],
+    }
+    v14_forensics = {
+        "schema_version": 14,
+        "timeline_buckets": [
+            {
+                "bucket_index": 0,
+                "start_seconds": 0.0,
+                "end_seconds": 75.0,
+                "role": "epp",
+                "state": "healthy",
+                "running": 0.72,
+                "running_mean": 0.72,
+                "waiting": 0.0,
+                "waiting_mean": 0.0,
+                "running_source": "router_metric",
+            },
+            {
+                "bucket_index": 1,
+                "start_seconds": 75.0,
+                "end_seconds": 150.0,
+                "role": "epp",
+                "state": "healthy",
+                "running": 0.68,
+                "running_mean": 0.68,
+                "waiting": 0.0,
+                "waiting_mean": 0.0,
+                "running_source": "router_metric",
+            },
+            {
+                "bucket_index": 0,
+                "start_seconds": 0.0,
+                "end_seconds": 75.0,
+                "role": "prefill",
+                "state": "healthy",
+                "running": 4.0,
+                "running_mean": 0.04,
+                "waiting": 0.0,
+                "waiting_mean": 0.0,
+                "running_source": "burst_reconciled",
+                "kv_cache_pct": 14.0,
+                "prefix_hit_pct": 40.0,
+                "preemptions": 0,
+            },
+            {
+                "bucket_index": 1,
+                "start_seconds": 75.0,
+                "end_seconds": 150.0,
+                "role": "prefill",
+                "state": "healthy",
+                "running": 1.0,
+                "running_mean": 0.03,
+                "waiting": 0.0,
+                "waiting_mean": 0.0,
+                "running_source": "counter_reconciled",
+                "kv_cache_pct": 10.0,
+                "prefix_hit_pct": 42.0,
+                "preemptions": 0,
+            },
+            {
+                "bucket_index": 0,
+                "start_seconds": 0.0,
+                "end_seconds": 75.0,
+                "role": "decode",
+                "state": "queueing",
+                "running": 8.0,
+                "running_mean": 6.20,
+                "waiting": 1.0,
+                "waiting_mean": 0.11,
+                "running_source": "gauge",
+                "kv_cache_pct": 64.0,
+                "prefix_hit_pct": 55.0,
+                "preemptions": 0,
+            },
+            {
+                "bucket_index": 1,
+                "start_seconds": 75.0,
+                "end_seconds": 150.0,
+                "role": "decode",
+                "state": "healthy",
+                "running": 6.0,
+                "running_mean": 5.97,
+                "waiting": 0.0,
+                "waiting_mean": 0.0,
+                "running_source": "gauge",
+                "kv_cache_pct": 60.0,
+                "prefix_hit_pct": 58.0,
+                "preemptions": 0,
+            },
+        ],
+    }
+    html_v14 = render_html_report(v14_task, client_series=v14_cs, server_telemetry=v14_st, forensics=v14_forensics)
+    assert "<!-- lens-report-v79 -->" in html_v14
+
+    legacy_forensics = {
+        "schema_version": 13,
+        "timeline_buckets": [
+            {
+                "bucket_index": 0,
+                "start_seconds": 0.0,
+                "end_seconds": 75.0,
+                "role": "epp",
+                "state": "healthy",
+                "running": 0.64,
+                "waiting": 0.0,
+                "failed_requests": 0,
+            },
+            {
+                "bucket_index": 0,
+                "start_seconds": 0.0,
+                "end_seconds": 75.0,
+                "role": "prefill",
+                "state": "error",
+                "running": 0.11,
+                "waiting": 0.11,
+                "kv_cache_pct": 14.0,
+                "preemptions": 0,
+                "failed_requests": 1,
+                "total_requests": 50,
+            },
+        ],
+    }
+    html_legacy = render_html_report(
+        _make_task("00000170", name="v68 Legacy Healing Test"),
+        client_series={
+            "schema_version": 1,
+            "duration_seconds": 75.0,
+            "windows": {
+                "full": {"total_requests": 50, "successful_requests": 49, "failed_requests": 1, "error_rate_pct": 2.0}
+            },
+        },
+        server_telemetry=v14_st,
+        forensics=legacy_forensics,
+    )
+
+    vm_harness = r"""
+const fs = require("fs");
+const vm = require("vm");
+const assert = require("assert");
+
+const chartsPath = process.argv[1];
+const rawSrc = fs.readFileSync(chartsPath, "utf8").replace(
+  /\}\)\(\);\s*$/,
+  "\nglobalThis.__testExports = { HELP_TEXTS, HELP_FORMULAS };\n})();\n"
+);
+const cases = JSON.parse(fs.readFileSync(0, "utf8"));
+
+function makeNode(tag, text) {
+  const listeners = {};
+  const attrs = {};
+  const node = {
+    tagName: String(tag || "div").toUpperCase(),
+    parentNode: null,
+    children: [],
+    style: {},
+    className: "",
+    textContent: text !== undefined ? String(text) : "",
+    clientWidth: 640,
+    listeners,
+    classList: {
+      add(c) { node.className = Array.from(new Set([...(node.className || "").split(/\s+/).filter(Boolean), c])).join(" "); },
+      remove(c) { node.className = (node.className || "").split(/\s+/).filter((x) => x && x !== c).join(" "); },
+      toggle(c, f) { if (f) node.classList.add(c); else node.classList.remove(c); },
+    },
+    setAttribute(k, v) { attrs[k] = String(v); if (k === "class") node.className = String(v); },
+    getAttribute(k) {
+      if (k === "class") return node.className;
+      if (k === "id") return attrs.id ?? null;
+      return attrs[k] ?? null;
+    },
+    appendChild(c) {
+      if (c != null) {
+        if (typeof c === "string") {
+          const t = makeNode("#text", c);
+          t.parentNode = node;
+          node.children.push(t);
+        } else {
+          c.parentNode = node;
+          node.children.push(c);
+        }
+      }
+      return c;
+    },
+    append(...items) { for (const i of items) if (i != null) node.appendChild(i); },
+    replaceChildren(...cs) { this.children = []; cs.forEach((c) => this.appendChild(c)); },
+    addEventListener(t, fn) { (listeners[t] = listeners[t] || []).push(fn); },
+    removeEventListener() {},
+    dispatchEvent(t, evt) { for (const fn of listeners[t] || []) fn(evt || {}); },
+    getBoundingClientRect() { return { left: 0, top: 0, width: 640, height: 220, right: 640, bottom: 220 }; },
+    querySelectorAll() { return []; },
+    contains(target) {
+      if (target === this) return true;
+      return this.children.some((c) => c.contains && c.contains(target));
+    },
+    blur() {},
+  };
+  return node;
+}
+function findAll(root, pred, out = []) {
+  if (!root) return out;
+  if (pred(root)) out.push(root);
+  for (const c of root.children || []) findAll(c, pred, out);
+  return out;
+}
+function nodeText(n) {
+  if (!n) return "";
+  if (n.tagName === "#TEXT") return n.textContent || "";
+  if (n.children && n.children.length) return n.children.map(nodeText).join("");
+  return n.textContent || "";
+}
+function hasClass(n, cls) {
+  return (n.className || "").split(/\s+/).includes(cls);
+}
+async function runCase(payload) {
+  const ids = {
+    "chart-tooltip": makeNode("div"),
+    "report-root": makeNode("main"),
+    "report-title": makeNode("span"),
+    "report-meta": makeNode("div"),
+    "status-badges": makeNode("span"),
+    "lens-report-data": makeNode("script", JSON.stringify(payload)),
+    "sidebar-toggle": makeNode("button"),
+    "sidebar": makeNode("aside"),
+    "theme-toggle": makeNode("button"),
+    "print-btn": makeNode("button"),
+    "window-toggle": makeNode("div"),
+    "nav-list": makeNode("nav"),
+  };
+  const doc = {
+    documentElement: makeNode("html"),
+    body: makeNode("body"),
+    getElementById(id) { return ids[id] || makeNode("div"); },
+    createElement(tag) { return makeNode(tag); },
+    createElementNS(_ns, tag) { return makeNode(tag); },
+    createTextNode(txt) { return makeNode("#text", txt); },
+    querySelectorAll() { return []; },
+  };
+  doc.documentElement.setAttribute("data-theme", "dark");
+  const ctx = {
+    console,
+    document: doc,
+    window: { devicePixelRatio: 1, innerWidth: 1280, innerHeight: 800, addEventListener() {}, removeEventListener() {}, print() {} },
+    getComputedStyle: () => ({ getPropertyValue: () => "#93a4bd" }),
+    URL, Blob, Response, DecompressionStream: globalThis.DecompressionStream, atob,
+  };
+  vm.runInNewContext(rawSrc, ctx);
+  await new Promise((r) => setTimeout(r, 20));
+  return { root: ids["report-root"], tooltip: ids["chart-tooltip"], ex: ctx.__testExports };
+}
+
+(async () => {
+  const engineLeakRe = /vllm:|sglang:|trtllm:|--kv-cache-metrics-sample|\bvllm\b/i;
+  const formulaLeakRe = /sglang:|trtllm:|--kv-cache-metrics-sample|\bGPU\b|DCGM_FI_|hw_gpu_|hw_memory_|hw_power_|hw_temperature_|xpum_|rocm_smi_|habana_/i;
+
+  const rV14 = await runCase(cases.v14);
+  assert(rV14.ex.HELP_TEXTS["Peak Running"] && !engineLeakRe.test(rV14.ex.HELP_TEXTS["Peak Running"]));
+  assert(
+    rV14.ex.HELP_FORMULAS["Peak Running"]
+      && rV14.ex.HELP_FORMULAS["Peak Running"].includes("vllm:num_requests_running")
+      && rV14.ex.HELP_FORMULAS["Peak Running"].includes("vllm:request_success_total")
+      && !formulaLeakRe.test(rV14.ex.HELP_FORMULAS["Peak Running"])
+  );
+
+  const sSat = findAll(rV14.root, (n) => n.getAttribute("id") === "s-saturation")[0];
+  const prefillCard = findAll(sSat, (n) => hasClass(n, "sat-role-card") && n.getAttribute("data-role") === "prefill")[0];
+  const decodeCard = findAll(sSat, (n) => hasClass(n, "sat-role-card") && n.getAttribute("data-role") === "decode")[0];
+  assert(prefillCard && decodeCard, "Expected prefill and decode cards");
+
+  // Peak Running KPI first inside .sat-role-kpis with inline helpBadge inside the Peak Running <span>
+  const prefillKpis = findAll(prefillCard, (n) => hasClass(n, "sat-role-kpis"))[0];
+  const firstKpiSpan = prefillKpis.children[0];
+  assert(nodeText(firstKpiSpan).includes("Peak Running:") && nodeText(firstKpiSpan).includes("4 reqs"), `Expected Peak Running: 4 reqs first, got ${nodeText(firstKpiSpan)}`);
+  const helpIcons = findAll(firstKpiSpan, (n) => hasClass(n, "help-icon") && n.getAttribute("aria-label") === "Help: Peak Running");
+  assert.strictEqual(helpIcons.length, 1, "Expected inline Help: Peak Running badge inside Peak Running span");
+  const prefillText = nodeText(prefillKpis);
+  assert(prefillText.indexOf("Peak Running:") < prefillText.indexOf("Peak Waiting:"));
+
+  // Integer Y-axis ticks aligned to multiples of 4 (Peak=4 -> 0,2,4,6,8; Peak=8 -> 0,3,6,9,12)
+  const prefillSvg = findAll(prefillCard, (n) => n.tagName === "SVG")[0];
+  const prefillLeftTicks = findAll(prefillSvg, (n) => n.tagName === "TEXT" && n.getAttribute("text-anchor") === "end" && n.getAttribute("x") !== null && Number(n.getAttribute("x")) < 54 && nodeText(n) !== "KV 90%").map(nodeText);
+  assert.deepStrictEqual(prefillLeftTicks, ["0", "2", "4", "6", "8"]);
+
+  const decodeSvg = findAll(decodeCard, (n) => n.tagName === "SVG")[0];
+  const decodeLeftTicks = findAll(decodeSvg, (n) => n.tagName === "TEXT" && n.getAttribute("text-anchor") === "end" && n.getAttribute("x") !== null && Number(n.getAttribute("x")) < 54 && nodeText(n) !== "KV 90%").map(nodeText);
+  assert.deepStrictEqual(decodeLeftTicks, ["0", "3", "6", "9", "12"]);
+
+  // Tooltip assertions: burst_reconciled vs counter_reconciled vs gauge
+  const prefillOverlay = findAll(prefillSvg, (n) => n.tagName === "RECT" && n.getAttribute("fill") === "transparent")[0];
+  prefillOverlay.dispatchEvent("mousemove", { clientX: 180, clientY: 100 });
+  assert(rV14.tooltip.textContent.includes("Peak Running: 4 (Avg Active: 0.04)"), rV14.tooltip.textContent);
+  assert(rV14.tooltip.textContent.includes("Peak Source: Arrival burst × server duration"), rV14.tooltip.textContent);
+  assert(!rV14.tooltip.textContent.includes("Avg Waiting"), rV14.tooltip.textContent);
+
+  prefillOverlay.dispatchEvent("mousemove", { clientX: 460, clientY: 100 });
+  assert(rV14.tooltip.textContent.includes("Peak Running: 1 (Avg Active: 0.03)"), rV14.tooltip.textContent);
+  assert(rV14.tooltip.textContent.includes("Peak Source: Server counter lower bound"), rV14.tooltip.textContent);
+
+  const decodeOverlay = findAll(decodeSvg, (n) => n.tagName === "RECT" && n.getAttribute("fill") === "transparent")[0];
+  decodeOverlay.dispatchEvent("mousemove", { clientX: 180, clientY: 100 });
+  assert(rV14.tooltip.textContent.includes("Peak Running: 8 (Avg Active: 6.20)"), rV14.tooltip.textContent);
+  assert(rV14.tooltip.textContent.includes("Peak Waiting: 1 (Avg Waiting: 0.11)"), rV14.tooltip.textContent);
+  assert(!rV14.tooltip.textContent.includes("Peak Source:"), rV14.tooltip.textContent);
+
+  decodeOverlay.dispatchEvent("mousemove", { clientX: 460, clientY: 100 });
+  assert(rV14.tooltip.textContent.includes("Peak Running: 6 |") && !rV14.tooltip.textContent.includes("Avg Active"), rV14.tooltip.textContent);
+
+  // Legacy 0.11 self-healing
+  const rLeg = await runCase(cases.legacy);
+  const legCard = findAll(rLeg.root, (n) => hasClass(n, "sat-role-card") && n.getAttribute("data-role") === "prefill")[0];
+  const legText = nodeText(legCard);
+  assert(legText.includes("Peak Running: 1 reqs"), legText);
+  assert(legText.includes("Peak Waiting: 1 reqs"), legText);
+  assert(legText.includes("Queueing"), `Non-outage error should heal to Queueing: ${legText}`);
+  const legSvg = findAll(legCard, (n) => n.tagName === "SVG")[0];
+  const legOverlay = findAll(legSvg, (n) => n.tagName === "RECT" && n.getAttribute("fill") === "transparent")[0];
+  legOverlay.dispatchEvent("mousemove", { clientX: 250, clientY: 100 });
+  assert(rLeg.tooltip.textContent.includes("Peak Running: 1 (Avg Active: 0.11)"), rLeg.tooltip.textContent);
+  assert(rLeg.tooltip.textContent.includes("Peak Waiting: 1 (Avg Waiting: 0.11)"), rLeg.tooltip.textContent);
+  assert(!rLeg.tooltip.textContent.includes("Peak Source:"), rLeg.tooltip.textContent);
+})().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});
+"""
+    proc = subprocess.run(
+        [node_bin, "-e", vm_harness, str(charts_js_path)],
+        input=json.dumps(
+            {
+                "v14": _extract_embedded_report_json(html_v14),
+                "legacy": _extract_embedded_report_json(html_legacy),
+            }
+        ),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, f"Node v68 Peak Running check failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+
+
+def test_v69_ttft_v3_epp_bounded_unbounded_residual_legacy_and_aggregated() -> None:
+    """Offline v69 report enforces v3 TTFT decomposition, 9-color palette, single EPP stage, and fallback guardrails."""
+    from llm_d_lens.simulation.reporting import builder as report_builder
+    from llm_d_lens.simulation.reporting.builder import render_html_report
+
+    assert report_builder.REPORT_TEMPLATE_VERSION_MARKER == "<!-- lens-report-v79 -->"
+
+    node_bin = shutil.which("node")
+    assert node_bin is not None, "Node.js is required to validate report_charts.js v69 behavior"
+
+    assets_dir = importlib.resources.files("llm_d_lens.simulation.reporting").joinpath("assets")
+    template_html = assets_dir.joinpath("report_template.html").read_text(encoding="utf-8")
+    charts_js = assets_dir.joinpath("report_charts.js").read_text(encoding="utf-8")
+    charts_js_path = Path(str(assets_dir.joinpath("report_charts.js")))
+
+    assert template_html.splitlines()[1].strip() == "<!-- lens-report-v79 -->"
+    syntax_proc = subprocess.run(
+        [node_bin, "--check", str(charts_js_path)], capture_output=True, text=True, check=False
+    )
+    assert syntax_proc.returncode == 0, f"node --check failed:\n{syntax_proc.stderr}"
+
+    # 9-color Dark PALETTE & 1:1 HELP_TEXTS / HELP_FORMULAS parity with zero engine/GPU leaks
+    assert (
+        'const PALETTE = ["#4c9aff", "#2ec27e", "#f5a623", "#a78bfa", "#ef5350", "#38bdf8", "#f472b6", "#14b8a6", "#94a3b8"];'
+        in charts_js
+    )
+    for help_key in (
+        "EPP Processing",
+        "EPP Scheduling",
+        "Prefill API & HTTP Overhead",
+        "Engine API & Tokenization",
+        "In-Cluster P/D Routing & Sidecar",
+        "In-Cluster Routing",
+        "External Gateway, AuthZ & Network",
+        "Ingress, AuthZ & Proxy Residual",
+        "Gateway & Routing Overhead",
+    ):
+        assert charts_js.count(f'"{help_key}":') == 2, f"Expected 1:1 HELP_TEXTS+HELP_FORMULAS for {help_key!r}"
+    for block_name in ("HELP_TEXTS", "HELP_FORMULAS"):
+        m = re.search(rf"const {block_name} = \{{(?P<body>.*?)\n  \}};", charts_js, re.DOTALL)
+        assert m is not None
+        for line in m.group("body").splitlines():
+            if ":" not in line:
+                continue
+            _, val_part = line.split(":", 1)
+            if block_name == "HELP_TEXTS":
+                assert not re.search(
+                    r"vllm:|sglang:|trtllm:|--kv-cache-metrics-sample|\b(vllm|sglang|trtllm|gpu)\b",
+                    val_part,
+                    re.IGNORECASE,
+                ), f"{block_name} entry leaked engine/GPU term: {line!r}"
+            else:
+                assert not re.search(
+                    r"sglang:|trtllm:|--kv-cache-metrics-sample|\b(sglang|trtllm|gpu)\b|DCGM_FI_|hw_gpu_|hw_memory_|hw_power_|hw_temperature_|xpum_|rocm_smi_|habana_",
+                    val_part,
+                    re.IGNORECASE,
+                ), f"{block_name} entry leaked forbidden term: {line!r}"
+
+    cs_base = _sample_client_series()
+    cs_base["windows"]["profiling"].update(
+        {
+            "ttft_ms": {"min": 95.0, "p50": 280.0, "avg": 309.439, "p90": 460.0, "p99": 590.0, "max": 720.0},
+            "e2e_ms": {"min": 420.0, "p50": 1120.0, "avg": 1209.439, "p90": 1620.0, "p99": 2100.0, "max": 2500.0},
+        }
+    )
+    st_pd = {
+        "available": True,
+        "status": "available",
+        "topology_mode": "disaggregated",
+        "metric_sources": {"vllm_stage_latencies": "role_separated"},
+        "step_seconds": 5,
+        "pods": ["prefill-0", "decode-0"],
+        "per_pod": [
+            {"pod": "prefill-0", "role": "prefill", "request_rate_rps": {"mean": 4.0}},
+            {"pod": "decode-0", "role": "decode", "request_rate_rps": {"mean": 4.0}},
+        ],
+        "summary": {"kv_cache_usage_percent": {"mean": 35.0, "max": 50.0}},
+        "series": [],
+    }
+    st_agg = {
+        "available": True,
+        "status": "available",
+        "topology_mode": "aggregated",
+        "step_seconds": 5,
+        "pods": ["worker-0"],
+        "per_pod": [{"pod": "worker-0", "role": "worker", "request_rate_rps": {"mean": 4.0}}],
+        "summary": {"kv_cache_usage_percent": {"mean": 35.0, "max": 50.0}},
+        "series": [],
+    }
+
+    # Case 1: v17 epp_bounded (8-stage P/D matching 1a88e5f0 numbers)
+    f_v17 = {
+        "schema_version": 15,
+        "verdict": {"code": "healthy", "label": "Healthy"},
+        "stage_latency_breakdown": {
+            "decomposition_version": 3,
+            "gateway_attribution_mode": "epp_bounded",
+            "is_role_separated_pd": True,
+            "pd_offload_ratio": 1.0,
+            "primary_slice": "mean",
+            "available": True,
+            "source": "server_telemetry",
+            "has_kv_transfer_series": True,
+            "mean": {
+                "available": True,
+                "source": "server_telemetry",
+                "additive": True,
+                "epp_stage_source": "epp_processing",
+                "gateway_attribution_mode": "epp_bounded",
+                "epp_processing_ms": 14.400,
+                "epp_scheduling_ms": 0.214,
+                "queue_time_ms": 0.015,
+                "prefill_time_ms": 75.850,
+                "prefill_api_overhead_ms": 14.195,
+                "in_cluster_routing_ms": 6.950,
+                "kv_transfer_ms": 16.080,
+                "decode_ttft_step_ms": 63.300,
+                "gateway_overhead_ms": 118.649,
+                "decode_time_ms": 900.0,
+                "client_ttft_ms": 309.439,
+                "ttft_stage_ms": 309.439,
+                "total_stage_ms": 1209.439,
+                "share_of_e2e_pct": {
+                    "epp_processing": 1.2,
+                    "epp_scheduling": None,
+                    "queue_time": 0.0,
+                    "prefill_time": 6.3,
+                    "prefill_api_overhead": 1.2,
+                    "in_cluster_routing": 0.6,
+                    "kv_transfer": 1.3,
+                    "decode_ttft_step": 5.2,
+                    "gateway_overhead": 9.8,
+                    "decode_time": 74.4,
+                },
+                "share_of_ttft_pct": {
+                    "epp_processing": 4.7,
+                    "epp_scheduling": None,
+                    "queue_time": 0.0,
+                    "prefill_time": 24.5,
+                    "prefill_api_overhead": 4.6,
+                    "in_cluster_routing": 2.2,
+                    "kv_transfer": 5.2,
+                    "decode_ttft_step": 20.5,
+                    "gateway_overhead": 38.3,
+                },
+            },
+        },
+        "ttft_decomposition": {
+            "decomposition_version": 3,
+            "gateway_attribution_mode": "epp_bounded",
+            "is_role_separated_pd": True,
+            "pd_offload_ratio": 1.0,
+            "primary_slice": "mean",
+            "available": True,
+            "source": "server_telemetry",
+            "mean": {
+                "available": True,
+                "source": "server_telemetry",
+                "additive": True,
+                "epp_stage_source": "epp_processing",
+                "gateway_attribution_mode": "epp_bounded",
+                "epp_processing_ms": 14.400,
+                "epp_scheduling_ms": 0.214,
+                "queue_time_ms": 0.015,
+                "prefill_time_ms": 75.850,
+                "prefill_api_overhead_ms": 14.195,
+                "in_cluster_routing_ms": 6.950,
+                "kv_transfer_ms": 16.080,
+                "decode_ttft_step_ms": 63.300,
+                "gateway_overhead_ms": 118.649,
+                "client_ttft_ms": 309.439,
+            },
+            "marginal_quantiles": [
+                {
+                    "id": "client_ttft",
+                    "label": "Client TTFT",
+                    "conditional_offload": False,
+                    "min_ms": 95.0,
+                    "p50_ms": 280.0,
+                    "mean_ms": 309.439,
+                    "p90_ms": 460.0,
+                    "p99_ms": 590.0,
+                    "max_ms": 720.0,
+                },
+                {
+                    "id": "epp_ttft",
+                    "label": "EPP Request TTFT",
+                    "conditional_offload": False,
+                    "min_ms": None,
+                    "p50_ms": 175.0,
+                    "mean_ms": 190.79,
+                    "p90_ms": 285.0,
+                    "p99_ms": 390.0,
+                    "max_ms": None,
+                },
+                {
+                    "id": "epp_processing",
+                    "label": "EPP Processing",
+                    "conditional_offload": False,
+                    "min_ms": None,
+                    "p50_ms": 11.2,
+                    "mean_ms": 14.40,
+                    "p90_ms": 22.0,
+                    "p99_ms": 31.0,
+                    "max_ms": None,
+                },
+                {
+                    "id": "prefill_pod_http",
+                    "label": "Prefill Pod HTTP",
+                    "conditional_offload": False,
+                    "min_ms": None,
+                    "p50_ms": 82.0,
+                    "mean_ms": 90.06,
+                    "p90_ms": 140.0,
+                    "p99_ms": 185.0,
+                    "max_ms": None,
+                },
+                {
+                    "id": "prefill_pod_ttft",
+                    "label": "Prefill Pod TTFT",
+                    "conditional_offload": False,
+                    "min_ms": None,
+                    "p50_ms": 79.0,
+                    "mean_ms": 87.47,
+                    "p90_ms": 135.0,
+                    "p99_ms": 180.0,
+                    "max_ms": None,
+                },
+                {
+                    "id": "kv_transfer",
+                    "label": "KV Transfer (NIXL)",
+                    "conditional_offload": False,
+                    "min_ms": None,
+                    "p50_ms": 14.5,
+                    "mean_ms": 16.08,
+                    "p90_ms": 26.0,
+                    "p99_ms": 38.0,
+                    "max_ms": None,
+                },
+                {
+                    "id": "decode_pod_ttft",
+                    "label": "Decode Pod TTFT",
+                    "conditional_offload": False,
+                    "min_ms": None,
+                    "p50_ms": 72.0,
+                    "mean_ms": 79.38,
+                    "p90_ms": 122.0,
+                    "p99_ms": 160.0,
+                    "max_ms": None,
+                },
+            ],
+        },
+    }
+    html_v17 = render_html_report(
+        _make_task("00000171", name="v69 EPP Bounded"), client_series=cs_base, server_telemetry=st_pd, forensics=f_v17
+    )
+    assert "<!-- lens-report-v79 -->" in html_v17
+
+    # Case 2: v16 unbounded_residual (7-stage P/D + honest caveat)
+    v16_caveat = (
+        "EPP request TTFT and EPP processing duration were not collected in this snapshot; "
+        "Ingress, AuthZ & Proxy Residual bundles external gateway, authentication, and network latency "
+        "together with EPP processing, Prefill HTTP overhead, and in-cluster routing sidecar hops. "
+        "Refresh telemetry or re-run to separate them."
+    )
+    f_v16 = {
+        "schema_version": 15,
+        "verdict": {"code": "healthy", "label": "Healthy"},
+        "stage_latency_breakdown": {
+            "decomposition_version": 3,
+            "gateway_attribution_mode": "unbounded_residual",
+            "is_role_separated_pd": True,
+            "pd_offload_ratio": 1.0,
+            "primary_slice": "mean",
+            "available": True,
+            "source": "server_telemetry",
+            "has_kv_transfer_series": True,
+            "caveat": v16_caveat,
+            "mean": {
+                "available": True,
+                "source": "server_telemetry",
+                "additive": True,
+                "epp_stage_source": "epp_scheduling",
+                "gateway_attribution_mode": "unbounded_residual",
+                "epp_processing_ms": None,
+                "epp_scheduling_ms": 0.214,
+                "queue_time_ms": 0.015,
+                "prefill_time_ms": 76.373,
+                "prefill_api_overhead_ms": 10.517,
+                "in_cluster_routing_ms": None,
+                "kv_transfer_ms": 16.028,
+                "decode_ttft_step_ms": 63.223,
+                "gateway_overhead_ms": 143.069,
+                "decode_time_ms": 900.0,
+                "client_ttft_ms": 309.439,
+                "ttft_stage_ms": 309.439,
+                "total_stage_ms": 1209.439,
+                "caveat": v16_caveat,
+                "share_of_e2e_pct": {
+                    "epp_processing": None,
+                    "epp_scheduling": 0.0,
+                    "queue_time": 0.0,
+                    "prefill_time": 6.3,
+                    "prefill_api_overhead": 0.9,
+                    "in_cluster_routing": None,
+                    "kv_transfer": 1.3,
+                    "decode_ttft_step": 5.2,
+                    "gateway_overhead": 11.8,
+                    "decode_time": 74.4,
+                },
+                "share_of_ttft_pct": {
+                    "epp_processing": None,
+                    "epp_scheduling": 0.1,
+                    "queue_time": 0.0,
+                    "prefill_time": 24.7,
+                    "prefill_api_overhead": 3.4,
+                    "in_cluster_routing": None,
+                    "kv_transfer": 5.2,
+                    "decode_ttft_step": 20.4,
+                    "gateway_overhead": 46.2,
+                },
+            },
+        },
+        "ttft_decomposition": {
+            "decomposition_version": 3,
+            "gateway_attribution_mode": "unbounded_residual",
+            "is_role_separated_pd": True,
+            "pd_offload_ratio": 1.0,
+            "primary_slice": "mean",
+            "available": True,
+            "source": "server_telemetry",
+            "caveat": v16_caveat,
+            "mean": {
+                "available": True,
+                "source": "server_telemetry",
+                "additive": True,
+                "epp_stage_source": "epp_scheduling",
+                "gateway_attribution_mode": "unbounded_residual",
+                "epp_scheduling_ms": 0.214,
+                "queue_time_ms": 0.015,
+                "prefill_time_ms": 76.373,
+                "prefill_api_overhead_ms": 10.517,
+                "kv_transfer_ms": 16.028,
+                "decode_ttft_step_ms": 63.223,
+                "gateway_overhead_ms": 143.069,
+                "client_ttft_ms": 309.439,
+            },
+        },
+    }
+    html_v16 = render_html_report(
+        _make_task("00000172", name="v69 Unbounded Residual"),
+        client_series=cs_base,
+        server_telemetry=st_pd,
+        forensics=f_v16,
+    )
+
+    # Case 3: Legacy v2 compatibility (decomposition_version=2, no gateway_attribution_mode)
+    f_legacy_v2 = {
+        "schema_version": 14,
+        "verdict": {"code": "healthy", "label": "Healthy"},
+        "stage_latency_breakdown": {
+            "decomposition_version": 2,
+            "is_role_separated_pd": False,
+            "primary_slice": "mean",
+            "available": True,
+            "source": "server_telemetry",
+            "mean": {
+                "available": True,
+                "source": "server_telemetry",
+                "additive": True,
+                "epp_scheduling_ms": 2.0,
+                "queue_time_ms": 15.0,
+                "prefill_time_ms": 80.0,
+                "gateway_overhead_ms": 120.0,
+                "decode_time_ms": 500.0,
+                "client_ttft_ms": 217.0,
+                "ttft_stage_ms": 217.0,
+                "total_stage_ms": 717.0,
+                "share_of_e2e_pct": {
+                    "decode_time": 69.7,
+                    "gateway_overhead": 16.7,
+                    "prefill_time": 11.2,
+                    "queue_time": 2.1,
+                    "epp_scheduling": 0.3,
+                },
+                "share_of_ttft_pct": {
+                    "gateway_overhead": 55.3,
+                    "prefill_time": 36.9,
+                    "queue_time": 6.9,
+                    "epp_scheduling": 0.9,
+                },
+            },
+        },
+        "ttft_decomposition": {
+            "decomposition_version": 2,
+            "is_role_separated_pd": False,
+            "primary_slice": "mean",
+            "available": True,
+            "source": "server_telemetry",
+            "mean": {
+                "available": True,
+                "source": "server_telemetry",
+                "additive": True,
+                "epp_scheduling_ms": 2.0,
+                "queue_time_ms": 15.0,
+                "prefill_time_ms": 80.0,
+                "gateway_overhead_ms": 120.0,
+                "client_ttft_ms": 217.0,
+            },
+        },
+    }
+    html_leg_v2 = render_html_report(
+        _make_task("00000173", name="v69 Legacy v2"),
+        client_series=cs_base,
+        server_telemetry=st_agg,
+        forensics=f_legacy_v2,
+    )
+
+    # Case 4: Aggregated topology (epp_bounded 6-stage & unbounded_residual 5-stage + skew)
+    f_agg_bounded = {
+        "schema_version": 15,
+        "verdict": {"code": "healthy", "label": "Healthy"},
+        "stage_latency_breakdown": {
+            "decomposition_version": 3,
+            "gateway_attribution_mode": "epp_bounded",
+            "is_role_separated_pd": False,
+            "primary_slice": "mean",
+            "available": True,
+            "source": "server_telemetry",
+            "mean": {
+                "available": True,
+                "source": "server_telemetry",
+                "additive": True,
+                "epp_stage_source": "epp_processing",
+                "gateway_attribution_mode": "epp_bounded",
+                "epp_processing_ms": 12.0,
+                "epp_scheduling_ms": 0.3,
+                "queue_time_ms": 18.0,
+                "prefill_time_ms": 70.0,
+                "prefill_api_overhead_ms": 9.0,
+                "in_cluster_routing_ms": 6.0,
+                "gateway_overhead_ms": 85.0,
+                "decode_time_ms": 500.0,
+                "client_ttft_ms": 200.0,
+                "ttft_stage_ms": 200.0,
+                "total_stage_ms": 700.0,
+                "share_of_e2e_pct": {
+                    "decode_time": 71.4,
+                    "gateway_overhead": 12.1,
+                    "prefill_time": 10.0,
+                    "queue_time": 2.6,
+                    "epp_processing": 1.7,
+                    "prefill_api_overhead": 1.3,
+                    "in_cluster_routing": 0.9,
+                },
+                "share_of_ttft_pct": {
+                    "gateway_overhead": 42.5,
+                    "prefill_time": 35.0,
+                    "queue_time": 9.0,
+                    "epp_processing": 6.0,
+                    "prefill_api_overhead": 4.5,
+                    "in_cluster_routing": 3.0,
+                },
+            },
+        },
+        "ttft_decomposition": {
+            "decomposition_version": 3,
+            "gateway_attribution_mode": "epp_bounded",
+            "is_role_separated_pd": False,
+            "primary_slice": "mean",
+            "available": True,
+            "source": "server_telemetry",
+            "mean": {
+                "available": True,
+                "source": "server_telemetry",
+                "additive": True,
+                "epp_stage_source": "epp_processing",
+                "gateway_attribution_mode": "epp_bounded",
+                "epp_processing_ms": 12.0,
+                "epp_scheduling_ms": 0.3,
+                "queue_time_ms": 18.0,
+                "prefill_time_ms": 70.0,
+                "prefill_api_overhead_ms": 9.0,
+                "in_cluster_routing_ms": 6.0,
+                "gateway_overhead_ms": 85.0,
+                "client_ttft_ms": 200.0,
+            },
+        },
+    }
+    html_agg_bounded = render_html_report(
+        _make_task("00000174", name="v69 Aggregated Bounded"),
+        client_series=cs_base,
+        server_telemetry=st_agg,
+        forensics=f_agg_bounded,
+    )
+
+    f_agg_skew = {
+        "schema_version": 15,
+        "verdict": {"code": "healthy", "label": "Healthy"},
+        "stage_latency_breakdown": {
+            "decomposition_version": 3,
+            "gateway_attribution_mode": "unbounded_residual",
+            "is_role_separated_pd": False,
+            "primary_slice": "mean",
+            "available": True,
+            "source": "server_telemetry",
+            "mean": {
+                "available": True,
+                "source": "server_telemetry",
+                "additive": True,
+                "epp_stage_source": "epp_scheduling",
+                "gateway_attribution_mode": "unbounded_residual",
+                "epp_scheduling_ms": 0.5,
+                "queue_time_ms": 40.0,
+                "prefill_time_ms": 200.0,
+                "prefill_api_overhead_ms": 15.0,
+                "gateway_overhead_ms": 0.0,
+                "ttft_skew_ms": -25.5,
+                "decode_time_ms": 500.0,
+                "client_ttft_ms": 230.0,
+                "ttft_stage_ms": 255.5,
+                "total_stage_ms": 755.5,
+                "share_of_e2e_pct": {
+                    "decode_time": 66.2,
+                    "prefill_time": 26.5,
+                    "queue_time": 5.3,
+                    "prefill_api_overhead": 2.0,
+                    "epp_scheduling": 0.1,
+                    "gateway_overhead": 0.0,
+                },
+                "share_of_ttft_pct": {
+                    "prefill_time": 78.3,
+                    "queue_time": 15.7,
+                    "prefill_api_overhead": 5.9,
+                    "epp_scheduling": 0.2,
+                    "gateway_overhead": 0.0,
+                },
+            },
+        },
+        "ttft_decomposition": {
+            "decomposition_version": 3,
+            "gateway_attribution_mode": "unbounded_residual",
+            "is_role_separated_pd": False,
+            "primary_slice": "mean",
+            "available": True,
+            "source": "server_telemetry",
+            "mean": {
+                "available": True,
+                "source": "server_telemetry",
+                "additive": True,
+                "epp_stage_source": "epp_scheduling",
+                "gateway_attribution_mode": "unbounded_residual",
+                "epp_scheduling_ms": 0.5,
+                "queue_time_ms": 40.0,
+                "prefill_time_ms": 200.0,
+                "prefill_api_overhead_ms": 15.0,
+                "gateway_overhead_ms": 0.0,
+                "ttft_skew_ms": -25.5,
+                "client_ttft_ms": 230.0,
+            },
+        },
+    }
+    html_agg_skew = render_html_report(
+        _make_task("00000175", name="v69 Aggregated Skew"),
+        client_series=cs_base,
+        server_telemetry=st_agg,
+        forensics=f_agg_skew,
+    )
+
+    # Case 5: JS fallback slice synthesis directly from v17 serverTelemetry (plus corrupt epp_ttft guard)
+    st_synth_v17 = {
+        "schema_version": 17,
+        "available": True,
+        "status": "available",
+        "topology_mode": "disaggregated",
+        "metric_sources": {"vllm_stage_latencies": "role_separated"},
+        "step_seconds": 5,
+        "pods": ["prefill-0", "decode-0"],
+        "per_pod": [
+            {"pod": "prefill-0", "role": "prefill", "request_rate_rps": {"mean": 4.0}},
+            {"pod": "decode-0", "role": "decode", "request_rate_rps": {"mean": 4.0}},
+        ],
+        "router": {
+            "scheduler_latency_mean_ms": {"mean": 0.214},
+            "epp_processing_latency_mean_ms": {"mean": 14.400},
+            "epp_ttft_mean_ms": {"mean": 190.790},
+        },
+        "ttft_window_summary": {
+            "source": "prometheus_counter_delta",
+            "window": {"warmup_seconds": cs_base.get("warmup_seconds", 5.0), "duration_seconds": 1643.0},
+            "alpha": 1.0,
+            "means_ms": {
+                "epp_ttft": 190.790,
+                "epp_processing": 14.400,
+                "epp_scheduler": 0.214,
+                "prefill_queue": 0.015,
+                "prefill_exec": 75.850,
+                "prefill_ttft": 87.470,
+                "prefill_http": 90.060,
+                "decode_ttft": 79.380,
+                "nixl_xfer": 16.080,
+            },
+            "quantiles_ms": {
+                "epp_ttft": {"p50": 175.0, "p90": 285.0, "p99": 390.0},
+                "epp_processing": {"p50": 11.2, "p90": 22.0, "p99": 31.0},
+                "prefill_http": {"p50": 82.0, "p90": 140.0, "p99": 185.0},
+                "prefill_ttft": {"p50": 79.0, "p90": 135.0, "p99": 180.0},
+                "nixl_xfer": {"p50": 14.5, "p90": 26.0, "p99": 38.0},
+                "decode_ttft": {"p50": 72.0, "p90": 122.0, "p99": 160.0},
+            },
+        },
+        "summary": {"nixl_transfer_latency_mean_ms": {"mean": 16.080}},
+        "summary_by_role": {
+            "prefill": {
+                "vllm_ttft_mean_ms": {"mean": 87.470},
+                "vllm_queue_time_mean_ms": {"mean": 0.015},
+                "vllm_prefill_time_mean_ms": {"mean": 75.850},
+                "http_request_latency_mean_ms": {"mean": 90.060},
+            },
+            "decode": {
+                "vllm_ttft_mean_ms": {"mean": 79.380},
+                "vllm_decode_time_mean_ms": {"mean": 900.0},
+            },
+        },
+        "series": [],
+        "role_series": [],
+    }
+    html_synth_v17 = render_html_report(
+        _make_task("00000176", name="v69 JS Fallback v17"),
+        client_series=cs_base,
+        server_telemetry=st_synth_v17,
+        forensics={"schema_version": 15, "verdict": {"code": "healthy", "label": "Healthy"}},
+    )
+
+    # Corrupt epp_ttft (> 600_000 ms) must be rejected and fall back to unbounded_residual
+    st_corrupt_epp = {
+        "schema_version": 17,
+        "available": True,
+        "status": "available",
+        "topology_mode": "disaggregated",
+        "metric_sources": {"vllm_stage_latencies": "role_separated"},
+        "step_seconds": 5,
+        "pods": ["prefill-0", "decode-0"],
+        "per_pod": [
+            {"pod": "prefill-0", "role": "prefill", "request_rate_rps": {"mean": 4.0}},
+            {"pod": "decode-0", "role": "decode", "request_rate_rps": {"mean": 4.0}},
+        ],
+        "router": {
+            "scheduler_latency_mean_ms": {"mean": 0.214},
+            "epp_ttft_mean_ms": {"mean": 1.34e15},
+        },
+        "summary": {"nixl_transfer_latency_mean_ms": {"mean": 16.028}},
+        "summary_by_role": {
+            "prefill": {
+                "vllm_ttft_mean_ms": {"mean": 86.905},
+                "vllm_queue_time_mean_ms": {"mean": 0.015},
+                "vllm_prefill_time_mean_ms": {"mean": 76.373},
+            },
+            "decode": {
+                "vllm_ttft_mean_ms": {"mean": 79.251},
+                "vllm_decode_time_mean_ms": {"mean": 900.0},
+            },
+        },
+        "series": [],
+        "role_series": [],
+    }
+    html_corrupt_epp = render_html_report(
+        _make_task("00000177", name="v69 Corrupt EPP TTFT Guard"),
+        client_series=cs_base,
+        server_telemetry=st_corrupt_epp,
+        forensics={"schema_version": 15, "verdict": {"code": "healthy", "label": "Healthy"}},
+    )
+
+    # Case 7: Corrupt tws.means_ms.epp_ttft masked fallback check (valid router.epp_ttft_mean_ms = 190.79)
+    st_corrupt_tws = {
+        **st_synth_v17,
+        "ttft_window_summary": {
+            **st_synth_v17["ttft_window_summary"],
+            "means_ms": {
+                **st_synth_v17["ttft_window_summary"]["means_ms"],
+                "epp_ttft": 1.34e15,
+            },
+        },
+    }
+    html_corrupt_tws = render_html_report(
+        _make_task("00000178", name="v69 Corrupt TWS EPP Fallback"),
+        client_series=cs_base,
+        server_telemetry=st_corrupt_tws,
+        forensics={"schema_version": 15, "verdict": {"code": "healthy", "label": "Healthy"}},
+    )
+
+    # Case 8: Mismatched tws.window.warmup_seconds must be skipped by both bar and marginal_quantiles
+    st_mismatched_tws = {
+        **st_synth_v17,
+        "ttft_window_summary": {
+            "source": "prometheus_counter_delta",
+            "window": {"warmup_seconds": 999.0, "duration_seconds": 600.0},
+            "alpha": 1.0,
+            "means_ms": {
+                **st_synth_v17["ttft_window_summary"]["means_ms"],
+                "epp_ttft": 777.0,
+                "epp_processing": 555.0,
+            },
+        },
+    }
+    html_mismatched_tws = render_html_report(
+        _make_task("00000179", name="v69 Mismatched TWS Warmup"),
+        client_series=cs_base,
+        server_telemetry=st_mismatched_tws,
+        forensics={"schema_version": 15, "verdict": {"code": "healthy", "label": "Healthy"}},
+    )
+
+    # Case 9: Negative corrupt epp_ttft (-500.0) must be rejected, never clamped to 0
+    st_neg_epp = {
+        **st_corrupt_epp,
+        "router": {
+            "scheduler_latency_mean_ms": {"mean": 0.214},
+            "epp_ttft_mean_ms": {"mean": -500.0},
+        },
+    }
+    html_neg_epp = render_html_report(
+        _make_task("0000017a", name="v69 Negative EPP TTFT Guard"),
+        client_series=cs_base,
+        server_telemetry=st_neg_epp,
+        forensics={"schema_version": 15, "verdict": {"code": "healthy", "label": "Healthy"}},
+    )
+
+    vm_harness = r"""
+const fs = require("fs");
+const vm = require("vm");
+const assert = require("assert");
+const chartsJs = fs.readFileSync(process.argv[1], "utf8");
+const cases = JSON.parse(fs.readFileSync(0, "utf8"));
+
+function makeNode(tag) {
+  return {
+    nodeType: tag === "#text" ? 3 : 1,
+    tagName: String(tag).toUpperCase(),
+    attributes: {},
+    children: [],
+    style: {},
+    className: "",
+    classList: { add() {}, remove() {}, toggle() {}, contains() { return false; } },
+    textContent: "",
+    innerText: "",
+    parentNode: null,
+    listeners: {},
+    setAttribute(k, v) {
+      this.attributes[k] = String(v);
+      if (k === "class") this.className = String(v);
+    },
+    getAttribute(k) {
+      if (k === "id" && this.id) return String(this.id);
+      if (k === "class" && this.className) return String(this.className);
+      return Object.prototype.hasOwnProperty.call(this.attributes, k) ? this.attributes[k] : null;
+    },
+    appendChild(child) {
+      if (child != null) {
+        if (typeof child === "string") {
+          const t = makeNode("#text");
+          t.textContent = child;
+          t.parentNode = this;
+          this.children.push(t);
+        } else {
+          child.parentNode = this;
+          this.children.push(child);
+        }
+      }
+      return child;
+    },
+    append(...items) { for (const i of items) if (i != null) this.appendChild(i); },
+    replaceChildren(...items) { this.children = []; this.append(...items); },
+    addEventListener(evt, fn) { (this.listeners[evt] = this.listeners[evt] || []).push(fn); },
+    dispatchEvent(evt, evtObj) { for (const fn of this.listeners[evt] || []) fn(evtObj || { target: this }); },
+    remove() { if (this.parentNode) this.parentNode.children = this.parentNode.children.filter((c) => c !== this); },
+    querySelectorAll() { return []; },
+    querySelector() { return null; },
+    scrollIntoView() {},
+    getBoundingClientRect() { return { left: 0, top: 0, width: 640, height: 280, right: 640, bottom: 280 }; },
+  };
+}
+function findAll(root, pred, out = []) {
+  if (!root || typeof root !== "object") return out;
+  if (pred(root)) out.push(root);
+  for (const ch of root.children || []) findAll(ch, pred, out);
+  return out;
+}
+function hasClass(node, cls) {
+  const cn = node.className || node.getAttribute("class") || "";
+  return cn.split(/\s+/).includes(cls);
+}
+function nodeText(node) {
+  if (!node || typeof node !== "object") return "";
+  const self = node.textContent ? [node.textContent] : [];
+  return self.concat((node.children || []).map(nodeText)).join(" ").replace(/\s+/g, " ").trim();
+}
+
+async function runCase(payload) {
+  const ids = {
+    "chart-tooltip": makeNode("div"),
+    "report-root": makeNode("main"),
+    "report-title": makeNode("span"),
+    "report-meta": makeNode("div"),
+    "status-badges": makeNode("span"),
+    "lens-report-data": (() => { const s = makeNode("script"); s.textContent = JSON.stringify(payload); return s; })(),
+    "sidebar-toggle": makeNode("button"),
+    "sidebar": makeNode("aside"),
+    "theme-toggle": makeNode("button"),
+    "print-btn": makeNode("button"),
+    "window-toggle": makeNode("div"),
+    "nav-list": makeNode("nav"),
+  };
+  const doc = {
+    documentElement: makeNode("html"),
+    body: makeNode("body"),
+    createElement: (t) => makeNode(t),
+    createElementNS: (_ns, t) => makeNode(t),
+    createTextNode: (t) => { const n = makeNode("#text"); n.textContent = String(t); return n; },
+    getElementById: (id) => ids[id] || makeNode("div"),
+    querySelectorAll: () => [],
+  };
+  doc.documentElement.setAttribute("data-theme", "dark");
+  const ctx = {
+    document: doc,
+    window: { devicePixelRatio: 1, innerWidth: 1280, innerHeight: 800, scrollY: 0, addEventListener() {}, print() {} },
+    getComputedStyle: () => ({ getPropertyValue: () => "#93a4bd" }),
+    navigator: {},
+    TextDecoder, Uint8Array,
+    atob: (s) => Buffer.from(s, "base64").toString("binary"),
+    URL, Blob, Response,
+    DecompressionStream: globalThis.DecompressionStream,
+    ResizeObserver: undefined,
+    requestAnimationFrame: (fn) => fn(),
+    setTimeout, clearTimeout, console,
+    Math, Number, String, Array, Object, JSON, Set, Map, RegExp, Date, Error, Promise,
+    isFinite, parseFloat, parseInt,
+  };
+  ctx.window.document = doc;
+  vm.runInNewContext(chartsJs, ctx);
+  await new Promise((r) => setTimeout(r, 20));
+  return { root: ids["report-root"] };
+}
+
+(async () => {
+  // 1. v17 epp_bounded (8-stage P/D, single EPP stage, 8 distinct swatch colors, badges & Stage Share Summary)
+  const { root: r17 } = await runCase(cases.v17);
+  const s17 = r17.children.find((n) => n.getAttribute("data-page") === "serving");
+  const stage17 = findAll(s17, (n) => n.getAttribute("id") === "s-latency")[0];
+  const decomp17 = findAll(s17, (n) => n.getAttribute("id") === "s-ttft-decomp")[0];
+  const legends17 = findAll(decomp17, (n) => hasClass(n, "legend-item")).map(nodeText);
+  assert.deepStrictEqual(legends17, [
+    "EPP Processing",
+    "Prefill Queue",
+    "Prefill Execution",
+    "Prefill API & HTTP Overhead",
+    "In-Cluster P/D Routing & Sidecar",
+    "KV Transfer (NIXL)",
+    "Decode First-Token",
+    "External Gateway, AuthZ & Network",
+  ]);
+  const swatchColors17 = findAll(decomp17, (n) => hasClass(n, "legend-item"))
+    .map((item) => {
+      const sw = findAll(item, (n) => hasClass(n, "legend-swatch"))[0];
+      const stStr = sw ? (sw.getAttribute("style") || "") : "";
+      const m = stStr.match(/background:\s*(#[0-9a-fA-F]{6})/);
+      return m ? m[1].toLowerCase() : null;
+    })
+    .filter(Boolean);
+  assert.strictEqual(new Set(swatchColors17).size, 8, `Expected 8 distinct dark palette colors, got ${swatchColors17}`);
+  assert(!nodeText(decomp17).includes("EPP Scheduling"), "Must never double-count EPP Scheduling when EPP Processing is active");
+  assert(!nodeText(stage17).includes("EPP Scheduling"), "Stage Share Summary must omit inactive EPP Scheduling");
+  assert(nodeText(stage17).includes("Dominant E2E: Decode Generation"), nodeText(stage17));
+  assert(nodeText(stage17).includes("Dominant TTFT: External Gateway, AuthZ & Network"), nodeText(stage17));
+  assert(nodeText(stage17).includes("In-Cluster P/D Routing & Sidecar"), nodeText(stage17));
+  assert(nodeText(stage17).includes("Prefill API & HTTP Overhead"), nodeText(stage17));
+  const qRows17 = findAll(decomp17, (n) => n.tagName === "TR").map(nodeText);
+  assert(qRows17.some((r) => r.includes("EPP Request TTFT") && r.includes("190.79 ms")));
+  assert(qRows17.some((r) => r.includes("EPP Processing") && r.includes("14.40 ms")));
+  assert(qRows17.some((r) => r.includes("Prefill Pod HTTP") && r.includes("90.06 ms")));
+
+  // 2. v16 unbounded_residual (7-stage P/D + honest caveat)
+  const { root: r16 } = await runCase(cases.v16);
+  const s16 = r16.children.find((n) => n.getAttribute("data-page") === "serving");
+  const stage16 = findAll(s16, (n) => n.getAttribute("id") === "s-latency")[0];
+  const decomp16 = findAll(s16, (n) => n.getAttribute("id") === "s-ttft-decomp")[0];
+  const legends16 = findAll(decomp16, (n) => hasClass(n, "legend-item")).map(nodeText);
+  assert.deepStrictEqual(legends16, [
+    "EPP Scheduling",
+    "Prefill Queue",
+    "Prefill Execution",
+    "Prefill API & HTTP Overhead",
+    "KV Transfer (NIXL)",
+    "Decode First-Token",
+    "Ingress, AuthZ & Proxy Residual",
+  ]);
+  assert(!nodeText(decomp16).includes("Gateway & Routing Overhead"));
+  assert(!nodeText(decomp16).includes("In-Cluster P/D Routing & Sidecar"));
+  assert(nodeText(decomp16).includes("EPP request TTFT and EPP processing duration were not collected"));
+  assert(nodeText(stage16).includes("Dominant TTFT: Ingress, AuthZ & Proxy Residual"), nodeText(stage16));
+
+  // 3. Legacy v2 compatibility
+  const { root: rLeg2 } = await runCase(cases.legacyV2);
+  const sLeg2 = rLeg2.children.find((n) => n.getAttribute("data-page") === "serving");
+  const stageLeg2 = findAll(sLeg2, (n) => n.getAttribute("id") === "s-latency")[0];
+  const decompLeg2 = findAll(sLeg2, (n) => n.getAttribute("id") === "s-ttft-decomp")[0];
+  assert(nodeText(decompLeg2).includes("Gateway & Routing Overhead"), "Legacy v2 must preserve Gateway & Routing Overhead");
+  assert(nodeText(stageLeg2).includes("Dominant TTFT: Gateway & Routing Overhead"), nodeText(stageLeg2));
+
+  // 4. Aggregated topology (epp_bounded 6-stage + unbounded_residual skew)
+  const { root: rAggB } = await runCase(cases.aggBounded);
+  const sAggB = rAggB.children.find((n) => n.getAttribute("data-page") === "serving");
+  const decompAggB = findAll(sAggB, (n) => n.getAttribute("id") === "s-ttft-decomp")[0];
+  assert.deepStrictEqual(findAll(decompAggB, (n) => hasClass(n, "legend-item")).map(nodeText), [
+    "EPP Processing",
+    "Queue Wait",
+    "Prefill Execution",
+    "Engine API & Tokenization",
+    "In-Cluster Routing",
+    "External Gateway, AuthZ & Network",
+  ]);
+  const { root: rAggS } = await runCase(cases.aggSkew);
+  const sAggS = rAggS.children.find((n) => n.getAttribute("data-page") === "serving");
+  const stageAggS = findAll(sAggS, (n) => n.getAttribute("id") === "s-latency")[0];
+  const decompAggS = findAll(sAggS, (n) => n.getAttribute("id") === "s-ttft-decomp")[0];
+  assert(nodeText(decompAggS).includes("Ingress, AuthZ & Proxy Residual is set to 0 ms without rescaling"), nodeText(decompAggS));
+  assert(nodeText(stageAggS).includes("Ingress, AuthZ & Proxy Residual is 0 ms and engine values remain unscaled"), nodeText(stageAggS));
+
+  // 5. JS fallback synthesis from v17 serverTelemetry (8 stages + marginal quantiles)
+  const { root: rSynth17 } = await runCase(cases.synthV17);
+  const sSynth17 = rSynth17.children.find((n) => n.getAttribute("data-page") === "serving");
+  const decompSynth17 = findAll(sSynth17, (n) => n.getAttribute("id") === "s-ttft-decomp")[0];
+  assert.deepStrictEqual(findAll(decompSynth17, (n) => hasClass(n, "legend-item")).map(nodeText), [
+    "EPP Processing",
+    "Prefill Queue",
+    "Prefill Execution",
+    "Prefill API & HTTP Overhead",
+    "In-Cluster P/D Routing & Sidecar",
+    "KV Transfer (NIXL)",
+    "Decode First-Token",
+    "External Gateway, AuthZ & Network",
+  ]);
+  assert(nodeText(decompSynth17).includes("EPP Request TTFT") && nodeText(decompSynth17).includes("Prefill Pod HTTP"));
+
+  // 6. Corrupt epp_ttft (> 600_000 ms) guard falls back to unbounded_residual
+  const { root: rCorrupt } = await runCase(cases.corruptEpp);
+  const sCorrupt = rCorrupt.children.find((n) => n.getAttribute("data-page") === "serving");
+  const decompCorrupt = findAll(sCorrupt, (n) => n.getAttribute("id") === "s-ttft-decomp")[0];
+  const legendsCorrupt = findAll(decompCorrupt, (n) => hasClass(n, "legend-item")).map(nodeText);
+  assert(legendsCorrupt.includes("Ingress, AuthZ & Proxy Residual"), `Expected unbounded_residual fallback, got: ${legendsCorrupt}`);
+  assert(!legendsCorrupt.includes("In-Cluster P/D Routing & Sidecar"));
+
+  // 7. Corrupt tws.means_ms.epp_ttft must not mask valid router.epp_ttft_mean_ms (190.79 ms) in marginal_quantiles
+  const { root: rCorruptTws } = await runCase(cases.corruptTws);
+  const sCorruptTws = rCorruptTws.children.find((n) => n.getAttribute("data-page") === "serving");
+  const decompCorruptTws = findAll(sCorruptTws, (n) => n.getAttribute("id") === "s-ttft-decomp")[0];
+  const qRowsCorruptTws = findAll(decompCorruptTws, (n) => n.tagName === "TR").map(nodeText);
+  assert(
+    qRowsCorruptTws.some((r) => r.includes("EPP Request TTFT") && r.includes("190.79 ms")),
+    `Expected fallback to valid 190.79 ms in marginal_quantiles, got: ${qRowsCorruptTws}`
+  );
+
+  // 8. Mismatched tws.window.warmup_seconds must be skipped by both bar and marginal_quantiles
+  const { root: rMisTws } = await runCase(cases.mismatchedTws);
+  const sMisTws = rMisTws.children.find((n) => n.getAttribute("data-page") === "serving");
+  const decompMisTws = findAll(sMisTws, (n) => n.getAttribute("id") === "s-ttft-decomp")[0];
+  const misTxt = nodeText(decompMisTws);
+  assert(!misTxt.includes("777 ms") && !misTxt.includes("555 ms"), `Mismatched tws leaked into report: ${misTxt}`);
+  assert(misTxt.includes("14.40 ms") && misTxt.includes("190.79 ms"), `Expected router fallback 14.40 / 190.79 ms: ${misTxt}`);
+
+  // 9. Negative corrupt epp_ttft (-500) must be rejected, never clamped to 0
+  const { root: rNeg } = await runCase(cases.negEpp);
+  const sNeg = rNeg.children.find((n) => n.getAttribute("data-page") === "serving");
+  const decompNeg = findAll(sNeg, (n) => n.getAttribute("id") === "s-ttft-decomp")[0];
+  const legendsNeg = findAll(decompNeg, (n) => hasClass(n, "legend-item")).map(nodeText);
+  assert(legendsNeg.includes("Ingress, AuthZ & Proxy Residual"), `Negative epp_ttft must fall back to unbounded_residual: ${legendsNeg}`);
+  assert(!legendsNeg.includes("In-Cluster P/D Routing & Sidecar"));
+})().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});
+"""
+    proc = subprocess.run(
+        [node_bin, "-e", vm_harness, str(charts_js_path)],
+        input=json.dumps(
+            {
+                "v17": _extract_embedded_report_json(html_v17),
+                "v16": _extract_embedded_report_json(html_v16),
+                "legacyV2": _extract_embedded_report_json(html_leg_v2),
+                "aggBounded": _extract_embedded_report_json(html_agg_bounded),
+                "aggSkew": _extract_embedded_report_json(html_agg_skew),
+                "synthV17": _extract_embedded_report_json(html_synth_v17),
+                "corruptEpp": _extract_embedded_report_json(html_corrupt_epp),
+                "corruptTws": _extract_embedded_report_json(html_corrupt_tws),
+                "mismatchedTws": _extract_embedded_report_json(html_mismatched_tws),
+                "negEpp": _extract_embedded_report_json(html_neg_epp),
+            }
+        ),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, f"Node v69 TTFT v3 check failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+
+
+def test_v71_pcie_switch_width_and_endpoint_tile_spec(sim_env: Path) -> None:
+    """v71 offline report derives upstream PCIe switch width from child lanes/NIC speeds and shows compact endpoint BDF + Gen×Lanes."""
+    from llm_d_lens.simulation.reporting import builder as report_builder
+    from llm_d_lens.simulation.reporting.builder import render_html_report
+
+    assert report_builder.REPORT_TEMPLATE_VERSION_MARKER == "<!-- lens-report-v79 -->"
+    assets_dir = importlib.resources.files("llm_d_lens.simulation.reporting").joinpath("assets")
+    template_html = assets_dir.joinpath("report_template.html").read_text(encoding="utf-8")
+    assert template_html.splitlines()[1].strip() == "<!-- lens-report-v79 -->"
+    assert (
+        ".topo-accel-sub {\n  font-size: 10px;\n  font-family: var(--mono);\n  overflow: hidden;\n  text-overflow: ellipsis;\n  white-space: nowrap;\n}"
+        in template_html
+    )
+
+    charts_js_path = Path(str(assets_dir.joinpath("report_charts.js")))
+
+    # Case 1: smc-18-like 2x Gen5 x8 + 400GbE NIC -> Switch (x16) with tooltip x16 upstream · x8 per endpoint; tiles show 0000:2b:00.0 · Gen5 ×8
+    html_smc18 = render_html_report(
+        _make_task("00000071", name="v71 smc-18 Switch Width"),
+        client_series=_sample_client_series(),
+        server_telemetry={
+            "available": True,
+            "status": "available",
+            "topology_mode": "disaggregated",
+            "hardware_profile": {"id": "custom-xpu", "display_name": "Custom XPU", "metric_group": "XPU"},
+            "per_node": [
+                {
+                    "node": "smc-18",
+                    "roles": ["worker"],
+                    "numa_nodes": 1,
+                    "allocated_accelerators": 2,
+                    "accelerator_capacity": 2,
+                    "devices": [
+                        {
+                            "device_id": "card0",
+                            "pci_bdf": "0000:2b:00.0",
+                            "pci_link_gen": 5,
+                            "pci_lanes": 8,
+                            "allocated": True,
+                        },
+                        {
+                            "device_id": "card1",
+                            "pci_bdf": "0000:2f:00.0",
+                            "pci_link_gen": 5,
+                            "pci_lanes": 8,
+                            "allocated": True,
+                        },
+                    ],
+                    "network_interfaces": [
+                        {
+                            "device": "mlx5_0",
+                            "ib_device": "mlx5_0",
+                            "rdma": True,
+                            "up": True,
+                            "speed_gbps": 400.0,
+                            "pci_bdf": "0000:2c:00.0",
+                        },
+                    ],
+                }
+            ],
+            "series": [{"t": 0.0, "kv_cache_pct": 10.0}],
+        },
+        forensics={"verdict": {"code": "healthy", "label": "Healthy"}},
+    )
+    assert "<!-- lens-report-v79 -->" in html_smc18
+
+    # Case 2: Single endpoint (Gen5 x8) + Case 3: 2x x4 -> x8 + Case 4: 2x x16 -> x16 + Case 5: BDF-less Gen5 x8
+    html_variants = render_html_report(
+        _make_task("00000072", name="v71 Switch Width Variants"),
+        client_series=_sample_client_series(),
+        server_telemetry={
+            "available": True,
+            "status": "available",
+            "topology_mode": "aggregated",
+            "hardware_profile": {"id": "custom-xpu", "display_name": "Custom XPU", "metric_group": "XPU"},
+            "per_node": [
+                {
+                    "node": "node-single",
+                    "roles": ["worker"],
+                    "numa_nodes": 1,
+                    "allocated_accelerators": 2,
+                    "accelerator_capacity": 2,
+                    "devices": [
+                        {
+                            "device_id": "s0",
+                            "pci_bdf": "0000:1a:00.0",
+                            "pci_link_gen": 5,
+                            "pci_lanes": 8,
+                            "allocated": True,
+                        },
+                        {
+                            "device_id": "s1",
+                            "pci_bdf": "0000:3a:00.0",
+                            "pci_link_gen": 5,
+                            "pci_lanes": 8,
+                            "allocated": True,
+                        },
+                    ],
+                    "network_interfaces": [
+                        {
+                            "device": "eth_fast",
+                            "pci_bdf": "0000:3b:00.0",
+                            "up": True,
+                            "speed_gbps": 100.0,
+                            "rx_bytes_per_second": {"mean": 2.0e9},
+                        },
+                    ],
+                },
+                {
+                    "node": "node-x4-pair",
+                    "roles": ["worker"],
+                    "numa_nodes": 1,
+                    "allocated_accelerators": 2,
+                    "accelerator_capacity": 2,
+                    "devices": [
+                        {
+                            "device_id": "q0",
+                            "pci_bdf": "0000:21:00.0",
+                            "pci_link_gen": 5,
+                            "pci_lanes": 4,
+                            "allocated": True,
+                        },
+                        {
+                            "device_id": "q1",
+                            "pci_bdf": "0000:22:00.0",
+                            "pci_link_gen": 5,
+                            "pci_lanes": 4,
+                            "allocated": True,
+                        },
+                    ],
+                    "network_interfaces": [],
+                },
+                {
+                    "node": "node-x16-pair",
+                    "roles": ["worker"],
+                    "numa_nodes": 1,
+                    "allocated_accelerators": 2,
+                    "accelerator_capacity": 2,
+                    "devices": [
+                        {
+                            "device_id": "w0",
+                            "pci_bdf": "0000:41:00.0",
+                            "pci_link_gen": 5,
+                            "pci_lanes": 16,
+                            "allocated": True,
+                        },
+                        {
+                            "device_id": "w1",
+                            "pci_bdf": "0000:42:00.0",
+                            "pci_link_gen": 5,
+                            "pci_lanes": 16,
+                            "allocated": True,
+                        },
+                    ],
+                    "network_interfaces": [],
+                },
+                {
+                    "node": "node-nobdf",
+                    "roles": ["worker"],
+                    "numa_nodes": 1,
+                    "allocated_accelerators": 1,
+                    "accelerator_capacity": 1,
+                    "devices": [
+                        {"device_id": "nb0", "pci_link_gen": 5, "pci_lanes": 8, "allocated": True},
+                    ],
+                    "network_interfaces": [],
+                },
+            ],
+            "series": [{"t": 0.0, "kv_cache_pct": 10.0}],
+        },
+        forensics={"verdict": {"code": "healthy", "label": "Healthy"}},
+    )
+    assert "<!-- lens-report-v79 -->" in html_variants
+
+    node_bin = shutil.which("node")
+    if not node_bin:
+        pytest.skip("node not installed")
+
+    vm_harness = r"""
+const fs = require("fs");
+const vm = require("vm");
+const assert = require("assert");
+const rawCharts = fs.readFileSync(process.argv[1], "utf8");
+const idx = rawCharts.lastIndexOf("})();");
+const chartsJs = rawCharts.slice(0, idx) + "\nglobalThis.__testExports = { buildHardwareTopologyModel };\n})();\n";
+const cases = JSON.parse(fs.readFileSync(0, "utf8"));
+
+function makeNode(tag) {
+  const node = {
+    tagName: tag.toUpperCase(),
+    children: [],
+    attributes: {},
+    listeners: {},
+    style: {},
+    textContent: "",
+    className: "",
+    parentNode: null,
+    classList: {
+      _owner: null,
+      add(c) { const s = new Set((this._owner.className || "").split(/\s+/).filter(Boolean)); s.add(c); this._owner.className = [...s].join(" "); },
+      remove(...cs) { const rm = new Set(cs); this._owner.className = (this._owner.className || "").split(/\s+/).filter((c) => c && !rm.has(c)).join(" "); },
+      toggle(c, f) { const s = new Set((this._owner.className || "").split(/\s+/).filter(Boolean)); const on = f === undefined ? !s.has(c) : Boolean(f); if (on) s.add(c); else s.delete(c); this._owner.className = [...s].join(" "); return on; },
+      contains(c) { return (this._owner.className || "").split(/\s+/).includes(c); },
+    },
+    setAttribute(k, v) { this.attributes[k] = String(v); if (k === "class") this.className = String(v); },
+    getAttribute(k) { if (k === "class" && this.className) return String(this.className); return Object.prototype.hasOwnProperty.call(this.attributes, k) ? this.attributes[k] : null; },
+    appendChild(child) {
+      if (child != null) {
+        if (typeof child === "string") { const t = makeNode("#text"); t.textContent = child; t.parentNode = this; this.children.push(t); }
+        else { child.parentNode = this; this.children.push(child); }
+      }
+      return child;
+    },
+    append(...items) { for (const i of items) if (i != null) this.appendChild(i); },
+    replaceChildren(...items) { this.children = []; this.append(...items); },
+    addEventListener(evt, fn) { (this.listeners[evt] = this.listeners[evt] || []).push(fn); },
+    dispatchEvent() {},
+    closest() { return null; },
+    querySelectorAll() { return []; },
+    querySelector() { return null; },
+    scrollIntoView() {},
+    getBoundingClientRect() { return { left: 0, top: 0, width: 640, height: 280, right: 640, bottom: 280 }; },
+  };
+  node.classList._owner = node;
+  return node;
+}
+function hasClass(node, cls) { return Boolean(node && typeof node.className === "string" && node.className.split(/\s+/).includes(cls)); }
+function findAll(root, pred, out = []) {
+  if (!root || typeof root !== "object") return out;
+  if (pred(root)) out.push(root);
+  for (const ch of root.children || []) findAll(ch, pred, out);
+  return out;
+}
+function nodeText(node) {
+  if (!node || typeof node !== "object") return "";
+  const self = node.textContent ? [node.textContent] : [];
+  return self.concat((node.children || []).map(nodeText)).join(" ").replace(/\s+/g, " ").trim();
+}
+async function runCase(payload) {
+  const reportRoot = makeNode("main");
+  const dataScript = makeNode("script");
+  dataScript.textContent = JSON.stringify(payload);
+  const ids = {
+    "chart-tooltip": makeNode("div"),
+    "report-root": reportRoot,
+    "report-title": makeNode("span"),
+    "report-meta": makeNode("div"),
+    "status-badges": makeNode("span"),
+    "lens-report-data": dataScript,
+    "sidebar-toggle": makeNode("button"),
+    "sidebar": makeNode("aside"),
+    "theme-toggle": makeNode("button"),
+    "print-btn": makeNode("button"),
+    "window-toggle": makeNode("div"),
+    "nav-list": makeNode("nav"),
+  };
+  const doc = {
+    documentElement: makeNode("html"),
+    body: makeNode("body"),
+    createElement: (t) => makeNode(t),
+    createElementNS: (_ns, t) => makeNode(t),
+    createTextNode: (t) => { const n = makeNode("#text"); n.textContent = String(t); return n; },
+    getElementById: (id) => ids[id] || makeNode("div"),
+    querySelectorAll: () => [],
+  };
+  const ctx = {
+    document: doc,
+    window: { devicePixelRatio: 1, innerWidth: 1280, innerHeight: 800, scrollY: 0, addEventListener() {}, print() {} },
+    getComputedStyle: () => ({ getPropertyValue: () => "#93a4bd" }),
+    navigator: {}, TextDecoder, Uint8Array,
+    atob: (s) => Buffer.from(s, "base64").toString("binary"),
+    URL, Blob, Response, DecompressionStream: globalThis.DecompressionStream,
+    ResizeObserver: undefined, requestAnimationFrame: (fn) => fn(),
+    setTimeout, clearTimeout, console,
+    Math, Number, String, Array, Object, JSON, Set, Map, RegExp, Date, Error, Promise,
+    isFinite, parseFloat, parseInt,
+  };
+  ctx.window.document = doc;
+  vm.runInNewContext(chartsJs, ctx);
+  await new Promise((r) => setTimeout(r, 20));
+  return { root: reportRoot, ex: ctx.__testExports };
+}
+
+(async () => {
+  // 1. smc-18: 2x Gen5 x8 + 400GbE NIC -> Switch (x16), tooltip, and compact tile BDF · Gen5 ×8
+  const resSmc = await runCase(cases.smc18);
+  const hwSmc = resSmc.root.children.find((n) => n.getAttribute("data-page") === "hardware");
+  const topoSmc = findAll(hwSmc, (n) => n.getAttribute("id") === "h-topology")[0];
+  const barSmc = findAll(topoSmc, (n) => hasClass(n, "topo-pci-bar"))[0];
+  assert.strictEqual(nodeText(barSmc), "PCIe Gen5 Switch (×16)");
+  assert.strictEqual(barSmc.getAttribute("title"), "PCIe Gen5 Switch (×16 upstream · ×8 per endpoint)");
+  const subsSmc = findAll(topoSmc, (n) => hasClass(n, "topo-accel-sub")).map(nodeText);
+  assert.deepStrictEqual(subsSmc, ["0000:2b:00.0 · Gen5 ×8", "0000:2f:00.0 · Gen5 ×8"]);
+
+  // 2. Variants: single endpoint, 2x x4 -> x8, 2x x16 -> x16, BDF-less Gen5 x8
+  const resVar = await runCase(cases.variants);
+  const hwVar = resVar.root.children.find((n) => n.getAttribute("data-page") === "hardware");
+  const topoVar = findAll(hwVar, (n) => n.getAttribute("id") === "h-topology")[0];
+  const cards = findAll(topoVar, (n) => hasClass(n, "topo-card"));
+  const cardByNode = (name) => cards.find((c) => nodeText(c).includes(name));
+
+  const singleModel = resVar.ex.buildHardwareTopologyModel(cases.variants);
+  const findGroup = (nodeName) => singleModel.groups.find((g) => g.nodeNames.includes(nodeName));
+
+  // node-single: RC1 has 1 device (Gen5 x8, no NIC -> childCount === 1) -> Upstream Link; RC2 has 1 device (Gen5 x8) + 100GbE NIC -> Switch (x16)
+  const gSingle = findGroup("node-single");
+  const rcSingle0 = gSingle.numaDomains[0].rootComplexes[0];
+  assert.strictEqual(rcSingle0.upstreamLanes, 8);
+  assert.strictEqual(rcSingle0.switchLabel, "PCIe Gen5 ×8 Upstream Link");
+  assert.strictEqual(rcSingle0.switchTooltip, "PCIe Gen5 ×8 Upstream Link");
+  const rcSingle1 = gSingle.numaDomains[0].rootComplexes[1];
+  assert.strictEqual(rcSingle1.upstreamLanes, 16);
+  assert.strictEqual(rcSingle1.switchLabel, "PCIe Gen5 Switch (×16)");
+  assert.strictEqual(rcSingle1.switchTooltip, "PCIe Gen5 Switch (×16 upstream · ×8 per endpoint)");
+  const cSingle = cardByNode("node-single");
+  const barsSingle = findAll(cSingle, (n) => hasClass(n, "topo-pci-bar"));
+  assert.strictEqual(nodeText(barsSingle[0]), "PCIe Gen5 ×8 Upstream Link");
+  assert.strictEqual(barsSingle[0].getAttribute("title"), "PCIe Gen5 ×8 Upstream Link");
+  assert.strictEqual(nodeText(barsSingle[1]), "PCIe Gen5 Switch (×16)");
+  assert.strictEqual(barsSingle[1].getAttribute("title"), "PCIe Gen5 Switch (×16 upstream · ×8 per endpoint)");
+  assert.deepStrictEqual(findAll(cSingle, (n) => hasClass(n, "topo-accel-sub")).map(nodeText), ["0000:1a:00.0 · Gen5 ×8", "0000:3a:00.0 · Gen5 ×8"]);
+
+  // node-x4-pair (2 x x4) -> Switch (x8)
+  const gX4 = findGroup("node-x4-pair");
+  const rcX4 = gX4.numaDomains[0].rootComplexes[0];
+  assert.strictEqual(rcX4.upstreamLanes, 8);
+  assert.strictEqual(rcX4.switchLabel, "PCIe Gen5 Switch (×8)");
+  assert.strictEqual(rcX4.switchTooltip, "PCIe Gen5 Switch (×8 upstream · ×4 per endpoint)");
+
+  // node-x16-pair (2 x x16) -> Switch (x16) capped at 16, tooltip equals label
+  const gX16 = findGroup("node-x16-pair");
+  const rcX16 = gX16.numaDomains[0].rootComplexes[0];
+  assert.strictEqual(rcX16.upstreamLanes, 16);
+  assert.strictEqual(rcX16.switchLabel, "PCIe Gen5 Switch (×16)");
+  assert.strictEqual(rcX16.switchTooltip, "PCIe Gen5 Switch (×16)");
+
+  // node-nobdf (1 device, no BDF, Gen5 x8) -> tile shows Gen5 ×8 without BDF
+  const cNoBdf = cardByNode("node-nobdf");
+  const subsNoBdf = findAll(cNoBdf, (n) => hasClass(n, "topo-accel-sub")).map(nodeText);
+  assert.deepStrictEqual(subsNoBdf, ["Gen5 ×8"]);
+
+  const cX4 = cardByNode("node-x4-pair");
+  const barX4 = findAll(cX4, (n) => hasClass(n, "topo-pci-bar"))[0];
+  assert.strictEqual(nodeText(barX4), "PCIe Gen5 Switch (×8)");
+  assert.strictEqual(barX4.getAttribute("title"), "PCIe Gen5 Switch (×8 upstream · ×4 per endpoint)");
+
+  const cX16 = cardByNode("node-x16-pair");
+  const barX16 = findAll(cX16, (n) => hasClass(n, "topo-pci-bar"))[0];
+  assert.strictEqual(nodeText(barX16), "PCIe Gen5 Switch (×16)");
+  assert.strictEqual(barX16.getAttribute("title"), "PCIe Gen5 Switch (×16)");
+})().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});
+"""
+    proc = subprocess.run(
+        [node_bin, "-e", vm_harness, str(charts_js_path)],
+        input=json.dumps(
+            {
+                "smc18": _extract_embedded_report_json(html_smc18),
+                "variants": _extract_embedded_report_json(html_variants),
+            }
+        ),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, (
+        f"Node v71 PCIe switch width check failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+    )
+
+
+def test_v72_dynamic_prometheus_formulas_and_zero_hardcode(sim_env: Path) -> None:
+    """v72 report uses real Prometheus formulas, zero hardcoded GPU metrics, and dynamic profile resolution."""
+    import importlib.resources
+    import shutil
+    import subprocess
+
+    from llm_d_lens.simulation.reporting import builder as report_builder
+    from llm_d_lens.simulation.reporting.builder import build_report_artifacts, render_html_report
+
+    assert report_builder.REPORT_TEMPLATE_VERSION_MARKER == "<!-- lens-report-v79 -->"
+
+    node_bin = shutil.which("node")
+    assert node_bin is not None, "Node.js is required to validate report_charts.js v72 dynamic formulas"
+
+    assets_dir = importlib.resources.files("llm_d_lens.simulation.reporting").joinpath("assets")
+    template_html = assets_dir.joinpath("report_template.html").read_text(encoding="utf-8")
+    charts_js = assets_dir.joinpath("report_charts.js").read_text(encoding="utf-8")
+    charts_js_path = Path(str(assets_dir.joinpath("report_charts.js")))
+
+    assert template_html.splitlines()[1].strip() == "<!-- lens-report-v79 -->"
+    syntax_proc = subprocess.run(
+        [node_bin, "--check", str(charts_js_path)], capture_output=True, text=True, check=False
+    )
+    assert syntax_proc.returncode == 0, f"node --check failed:\n{syntax_proc.stderr}"
+
+    # 1. Static zero-hardcode scan on report_charts.js
+    hardcoded_device_re = re.compile(r"DCGM_FI_|hw_gpu_|hw_memory_|hw_power_|hw_temperature_|xpum_|rocm_smi_|habana_")
+    assert not hardcoded_device_re.search(charts_js), "Found hardcoded GPU vendor metric name in report_charts.js"
+
+    # 2. Verify real Prometheus metric families appear in HELP_FORMULAS and b-timeline retains 50%
+    for expected_prom in (
+        "vllm:kv_cache_usage_perc",
+        "vllm:num_requests_running",
+        "vllm:num_requests_waiting",
+        "vllm:num_preemptions_total",
+        "vllm:time_to_first_token_seconds_bucket",
+        "vllm:nixl_bytes_transferred_sum",
+        "llm_d_epp_request_processing_duration_seconds_sum",
+        "llm_d_epp_scheduler_e2e_duration_seconds_bucket",
+        "container_network_transmit_bytes_total",
+        "node_cpu_seconds_total",
+        "node_hwmon_power_average_watt",
+        "kube_node_status_capacity",
+        "vllm:cache_config_info",
+    ):
+        assert expected_prom in charts_js, f"Expected verified Prometheus metric {expected_prom!r} in report_charts.js"
+
+    # 3. Verify explicit prometheus_metrics payloads + build_report_artifacts wiring + c8329df1 auto-enrichment hook
+    intel_pm = {
+        "profiles": ["intel-xpu"],
+        "device": {
+            "utilization": 'hw_gpu_utilization_ratio{hw_gpu_task="compute-all"} * 100',
+            "framebuffer_used": 'hw_memory_usage_bytes{hw_memory_location="device"}',
+            "framebuffer_free": "<device_fb_free_metric>",
+            "vram": "hw_memory_size_bytes",
+            "memory_bandwidth_utilization": "hw_memory_bandwidth_utilization_ratio * 100",
+            "memory_utilization": "hw_memory_utilization_ratio",
+            "memory_io_throughput": "hw_memory_io_rate_bytes_per_second",
+            "power": 'hw_power_watts{hw_sensor_location=~"card|"}',
+            "temperature": 'hw_temperature_celsius{hw_sensor_location=~"gpu|"}',
+            "device_info": "hw_gpu_info",
+        },
+        "device_aggregated": {
+            "utilization": 'avg(hw_gpu_utilization_ratio{hw_gpu_task="compute-all"}) * 100',
+            "framebuffer_used": 'sum(hw_memory_usage_bytes{hw_memory_location="device"})',
+            "framebuffer_free": "sum(<device_fb_free_metric>)",
+            "vram": "sum(hw_memory_size_bytes)",
+            "memory_bandwidth_utilization": "avg(hw_memory_bandwidth_utilization_ratio) * 100",
+            "memory_utilization": "avg(hw_memory_utilization_ratio)",
+            "memory_io_throughput": "sum(hw_memory_io_rate_bytes_per_second)",
+            "power": 'sum(hw_power_watts{hw_sensor_location=~"card|"})',
+            "temperature": 'avg(hw_temperature_celsius{hw_sensor_location=~"gpu|"})',
+            "device_info": "count(hw_gpu_info)",
+        },
+        "pod": {},
+    }
+    nvidia_pm = {
+        "profiles": ["nvidia"],
+        "device": {
+            "utilization": "DCGM_FI_DEV_GPU_UTIL",
+            "framebuffer_used": "DCGM_FI_DEV_FB_USED * 1048576",
+            "framebuffer_free": "DCGM_FI_DEV_FB_FREE * 1048576",
+            "vram": "(DCGM_FI_DEV_FB_USED + DCGM_FI_DEV_FB_FREE) * 1048576",
+            "memory_bandwidth_utilization": "DCGM_FI_PROF_DRAM_ACTIVE * 100",
+            "memory_utilization": "<device_memory_utilization_metric>",
+            "memory_io_throughput": "<device_memory_io_metric>",
+            "power": "DCGM_FI_DEV_POWER_USAGE",
+            "temperature": "DCGM_FI_DEV_GPU_TEMP",
+            "device_info": "DCGM_FI_DEV_GPU_UTIL",
+        },
+        "device_aggregated": {
+            "utilization": "avg(DCGM_FI_DEV_GPU_UTIL)",
+            "framebuffer_used": "sum(DCGM_FI_DEV_FB_USED) * 1048576",
+            "framebuffer_free": "sum(DCGM_FI_DEV_FB_FREE) * 1048576",
+            "vram": "sum(DCGM_FI_DEV_FB_USED + DCGM_FI_DEV_FB_FREE) * 1048576",
+            "memory_bandwidth_utilization": "avg(DCGM_FI_PROF_DRAM_ACTIVE) * 100",
+            "memory_utilization": "avg(<device_memory_utilization_metric>)",
+            "memory_io_throughput": "sum(<device_memory_io_metric>)",
+            "power": "sum(DCGM_FI_DEV_POWER_USAGE)",
+            "temperature": "avg(DCGM_FI_DEV_GPU_TEMP)",
+            "device_info": "count(DCGM_FI_DEV_GPU_UTIL)",
+        },
+        "pod": {
+            "gpu_cache_usage": "vllm:gpu_cache_usage_perc",
+            "gpu_memory_usage": "vllm:gpu_memory_usage_bytes",
+        },
+    }
+    mixed_pm = {
+        "profiles": ["intel-xpu", "nvidia"],
+        "device": {
+            "power": 'hw_power_watts{hw_sensor_location=~"card|"} | DCGM_FI_DEV_POWER_USAGE',
+            "device_info": "hw_gpu_info | DCGM_FI_DEV_GPU_UTIL",
+        },
+        "device_aggregated": {
+            "power": 'sum(hw_power_watts{hw_sensor_location=~"card|"}) | sum(DCGM_FI_DEV_POWER_USAGE)',
+            "utilization": 'avg(hw_gpu_utilization_ratio{hw_gpu_task="compute-all"}) * 100 | avg(DCGM_FI_DEV_GPU_UTIL)',
+        },
+        "pod": {"gpu_cache_usage": "vllm:gpu_cache_usage_perc"},
+    }
+
+    def _server_with_pm(pm: dict | None, *, include_profiles: bool = False) -> dict:
+        srv = _sample_server_telemetry()
+        srv["pods"] = ["worker-0"]
+        srv["per_pod"] = [{"pod": "worker-0", "role": "worker", "node": "node-0", "allocated_accelerators": 1}]
+        srv["per_node"] = [{"node": "node-0", "roles": ["worker"], "pod_count": 1, "allocated_accelerators": 1}]
+        if pm is not None:
+            srv["prometheus_metrics"] = pm
+        if include_profiles:
+            srv["hardware_profiles"] = [{"id": "intel-xpu", "vendor": "intel", "display_name": "Intel XPU"}]
+        return srv
+
+    cs = _sample_client_series()
+    task_intel = _make_task("00000073", name="v72 Intel XPU")
+    html_intel = render_html_report(task_intel, client_series=cs, server_telemetry=_server_with_pm(intel_pm))
+    assert "<!-- lens-report-v79 -->" in html_intel
+
+    task_nvidia = _make_task("00000074", name="v72 NVIDIA")
+    html_nvidia = render_html_report(task_nvidia, client_series=cs, server_telemetry=_server_with_pm(nvidia_pm))
+    assert "<!-- lens-report-v79 -->" in html_nvidia
+
+    task_mixed = _make_task("00000075", name="v72 Mixed")
+    html_mixed = render_html_report(task_mixed, client_series=cs, server_telemetry=_server_with_pm(mixed_pm))
+    assert "<!-- lens-report-v79 -->" in html_mixed
+
+    task_neutral = _make_task("00000076", name="v72 Neutral")
+    html_neutral = render_html_report(task_neutral, client_series=cs, server_telemetry=_server_with_pm(None))
+    assert "<!-- lens-report-v79 -->" in html_neutral
+
+    # c8329df1-style legacy payload (hardware_profiles without prometheus_metrics) via build_report_artifacts
+    task_legacy = _make_task("00000077", name="v72 Legacy c8329df1")
+    written = build_report_artifacts(
+        task_legacy,
+        client_series=cs,
+        server_telemetry=_server_with_pm(None, include_profiles=True),
+    )
+    persisted_srv = json.loads(written["server_telemetry"].read_text(encoding="utf-8"))
+    html_legacy = written["report_html"].read_text(encoding="utf-8")
+    assert "<!-- lens-report-v79 -->" in html_legacy
+    legacy_embedded = _extract_embedded_report_json(html_legacy)
+    legacy_auto_enriched = bool(
+        isinstance(persisted_srv.get("prometheus_metrics"), dict)
+        and persisted_srv["prometheus_metrics"].get("profiles") == ["intel-xpu"]
+    )
+
+    vm_harness = r"""
+const fs = require("fs");
+const vm = require("vm");
+const assert = require("assert");
+const cases = JSON.parse(fs.readFileSync(0, "utf8"));
+
+function makeNode(tag, text) {
+  const listeners = {};
+  const attrs = {};
+  const node = {
+    tagName: String(tag || "div").toUpperCase(),
+    children: [],
+    style: {},
+    className: "",
+    textContent: text || "",
+    clientWidth: 640,
+    offsetWidth: 340,
+    offsetHeight: 120,
+    classList: {
+      add(c) { const s = new Set(node.className.split(/\s+/).filter(Boolean)); s.add(c); node.className = Array.from(s).join(" "); },
+      remove(...cs) { const d = new Set(cs); node.className = node.className.split(/\s+/).filter((x) => x && !d.has(x)).join(" "); },
+      toggle(c, force) { const s = new Set(node.className.split(/\s+/).filter(Boolean)); const on = force !== undefined ? Boolean(force) : !s.has(c); if (on) s.add(c); else s.delete(c); node.className = Array.from(s).join(" "); },
+    },
+    setAttribute(k, v) { attrs[k] = String(v); if (k === "class") node.className = String(v); if (k === "id") ids[String(v)] = node; },
+    getAttribute(k) { return k === "class" ? node.className : (attrs[k] ?? null); },
+    appendChild(c) { if (c != null) node.children.push(typeof c === "string" ? makeNode("#text", c) : c); return c; },
+    append(...items) { for (const i of items) if (i != null) node.appendChild(i); },
+    replaceChildren(...items) { node.children = []; node.append(...items); },
+    addEventListener(ev, fn) { (listeners[ev] = listeners[ev] || []).push(fn); },
+    dispatchEvent(ev, evtObj) { for (const fn of listeners[ev] || []) fn(evtObj || {}); },
+    closest() { return null; },
+    querySelectorAll(sel) {
+      const out = [];
+      (function walk(n) {
+        if (!n) return;
+        if (sel === ".report-page" && String(n.className).split(/\s+/).includes("report-page")) out.push(n);
+        for (const c of n.children || []) walk(c);
+      })(ids["report-root"]);
+      return out;
+    },
+    getContext() { return { scale() {}, fillRect() {}, fillText() {}, clearRect() {}, beginPath() {}, moveTo() {}, lineTo() {}, stroke() {} }; },
+    getBoundingClientRect() { return { left: 20, top: 20, bottom: 40, width: 640, height: 220 }; },
+  };
+  return node;
+}
+
+let ids = {};
+const rawSrc = fs.readFileSync(process.argv[1], "utf8").replace(
+  /\}\)\(\);\s*$/,
+  "\nglobalThis.__testExports = { HELP_TEXTS, HELP_FORMULAS, NEUTRAL_DEVICE_METRICS, resolveDeviceMetric, resolvePodMetric, resolveHelpFormula, state, renderAllPages };\n})();\n"
+);
+
+async function runCase(payload) {
+  ids = {
+    "chart-tooltip": makeNode("div"),
+    "report-root": makeNode("main"),
+    "report-title": makeNode("span"),
+    "report-meta": makeNode("div"),
+    "status-badges": makeNode("span"),
+    "lens-report-data": makeNode("script", JSON.stringify(payload)),
+    "sidebar-toggle": makeNode("button"),
+    "sidebar": makeNode("aside"),
+    "theme-toggle": makeNode("button"),
+    "print-btn": makeNode("button"),
+    "window-toggle": makeNode("div"),
+    "nav-list": makeNode("nav"),
+  };
+  const doc = {
+    documentElement: makeNode("html"),
+    getElementById(id) { return ids[id] || makeNode("div"); },
+    createElement(tag) { return makeNode(tag); },
+    createElementNS(_ns, tag) { return makeNode(tag); },
+    createTextNode(txt) { return makeNode("#text", txt); },
+    querySelectorAll(sel) { return ids["report-root"].querySelectorAll(sel); },
+  };
+  const ctx = {
+    console, document: doc,
+    window: { devicePixelRatio: 1, innerWidth: 1280, innerHeight: 800, print() {} },
+    getComputedStyle: () => ({ getPropertyValue: () => "#93a4bd" }),
+    URL, Blob, Response, DecompressionStream: globalThis.DecompressionStream, atob,
+  };
+  vm.runInNewContext(rawSrc, ctx);
+  await new Promise((r) => setTimeout(r, 20));
+  return { root: ids["report-root"], tip: ids["chart-tooltip"], ex: ctx.__testExports };
+}
+
+function findAll(root, pred) {
+  const res = [];
+  (function walk(n) {
+    if (!n) return;
+    if (pred(n)) res.push(n);
+    for (const c of n.children || []) walk(c);
+  })(root);
+  return res;
+}
+
+(async () => {
+  // Intel XPU
+  const rIntel = await runCase(cases.intel);
+  assert.strictEqual(rIntel.ex.HELP_FORMULAS["s-saturation"].includes("50%"), true);
+  assert.strictEqual(rIntel.ex.HELP_FORMULAS["b-timeline"].includes("50%"), true);
+  assert(rIntel.ex.resolveHelpFormula("Accelerator Power (Avg / Peak)").includes('sum(hw_power_watts{hw_sensor_location=~"card|"})'));
+  assert(rIntel.ex.resolveHelpFormula("Accelerator Utilization").includes('avg(hw_gpu_utilization_ratio{hw_gpu_task="compute-all"}) * 100'));
+  assert(rIntel.ex.resolveHelpFormula("Accelerator Memory").includes('sum(hw_memory_usage_bytes{hw_memory_location="device"})'));
+  assert(rIntel.ex.resolveHelpFormula("Accelerator Memory").includes("sum(hw_memory_size_bytes)"));
+  assert(rIntel.ex.resolveHelpFormula("Accelerator Memory").includes("avg(hw_memory_bandwidth_utilization_ratio) * 100"));
+  assert(rIntel.ex.resolveHelpFormula("Accelerator Temperature").includes('avg(hw_temperature_celsius{hw_sensor_location=~"gpu|"})'));
+  assert(rIntel.ex.resolveHelpFormula("o-power").includes('sum by (pod) (hw_power_watts{hw_sensor_location=~"card|"})'));
+  assert(rIntel.ex.resolveHelpFormula("Accelerator Profile").includes("count(hw_gpu_info)"));
+  const intelTipIcon = findAll(rIntel.root, (n) => n.className === "help-icon" && /Power \(Avg \/ Peak\)$/.test(n.getAttribute("aria-label") || ""))[0];
+  assert(intelTipIcon, "Missing Accelerator Power tooltip icon");
+  intelTipIcon.dispatchEvent("mouseenter", { clientX: 40, clientY: 40 });
+  const intelFormulaEl = findAll(rIntel.tip, (n) => n.className === "help-tip-formula")[0];
+  assert(intelFormulaEl && intelFormulaEl.textContent.includes("hw_power_watts"));
+
+  // NVIDIA
+  const rNvidia = await runCase(cases.nvidia);
+  assert(rNvidia.ex.resolveHelpFormula("Accelerator Power (Avg / Peak)").includes("sum(DCGM_FI_DEV_POWER_USAGE)"));
+  assert(rNvidia.ex.resolveHelpFormula("Accelerator Utilization").includes("avg(DCGM_FI_DEV_GPU_UTIL)"));
+  assert(rNvidia.ex.resolveHelpFormula("Accelerator Memory").includes("sum(DCGM_FI_DEV_FB_USED) * 1048576"));
+  assert(rNvidia.ex.resolveHelpFormula("Accelerator Memory").includes("sum(DCGM_FI_DEV_FB_USED + DCGM_FI_DEV_FB_FREE) * 1048576"));
+  assert(rNvidia.ex.resolveHelpFormula("Accelerator Memory").includes("avg(DCGM_FI_PROF_DRAM_ACTIVE) * 100"));
+  assert(rNvidia.ex.resolveHelpFormula("Accelerator Temperature").includes("avg(DCGM_FI_DEV_GPU_TEMP)"));
+  assert.strictEqual(rNvidia.ex.resolvePodMetric(cases.nvidia.server_telemetry.prometheus_metrics, "gpu_cache_usage"), "vllm:gpu_cache_usage_perc");
+
+  // Multi-profile (intel-xpu + nvidia)
+  const rMixed = await runCase(cases.mixed);
+  const mixedPower = rMixed.ex.resolveHelpFormula("Accelerator Power (Avg / Peak)");
+  assert(mixedPower.includes('sum(hw_power_watts{hw_sensor_location=~"card|"}) | sum(DCGM_FI_DEV_POWER_USAGE)'), mixedPower);
+  assert(rMixed.ex.resolveHelpFormula("Accelerator Profile").includes("count(hw_gpu_info | DCGM_FI_DEV_GPU_UTIL)"));
+
+  // Neutral / unattributed fallback & safe textContent rendering
+  const rNeutral = await runCase(cases.neutral);
+  const neutralPower = rNeutral.ex.resolveHelpFormula("Accelerator Power (Avg / Peak)");
+  assert(neutralPower.includes("sum(<device_power_metric>)"), neutralPower);
+  assert(!/DCGM_|hw_/.test(neutralPower));
+  const neutralTipIcon = findAll(rNeutral.root, (n) => n.className === "help-icon" && /Power \(Avg \/ Peak\)$/.test(n.getAttribute("aria-label") || ""))[0];
+  neutralTipIcon.dispatchEvent("mouseenter", { clientX: 40, clientY: 40 });
+  const neutralFormulaEl = findAll(rNeutral.tip, (n) => n.className === "help-tip-formula")[0];
+  assert(neutralFormulaEl && neutralFormulaEl.textContent.includes("<device_power_metric>"));
+  assert.strictEqual(neutralFormulaEl.children.length, 0, "Placeholder angle brackets must remain plain textContent");
+
+  // c8329df1-style legacy payload (auto-enriched post-Wave-1 merge when Shard A sanitize_server_telemetry lands)
+  const rLegacy = await runCase(cases.legacy);
+  const legPower = rLegacy.ex.resolveHelpFormula("Accelerator Power (Avg / Peak)");
+  if (cases.legacyAutoEnriched) {
+    assert(legPower.includes("hw_power_watts"), legPower);
+  } else {
+    assert(legPower.includes("<device_power_metric>"), legPower);
+  }
+})().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});
+"""
+    proc = subprocess.run(
+        [node_bin, "-e", vm_harness, str(charts_js_path)],
+        input=json.dumps(
+            {
+                "intel": _extract_embedded_report_json(html_intel),
+                "nvidia": _extract_embedded_report_json(html_nvidia),
+                "mixed": _extract_embedded_report_json(html_mixed),
+                "neutral": _extract_embedded_report_json(html_neutral),
+                "legacy": legacy_embedded,
+                "legacyAutoEnriched": legacy_auto_enriched,
+            }
+        ),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, (
+        f"Node v72 dynamic formula check failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+    )
+
+
+def test_bundle_export_dirty_check_skips_rescrape_for_v17_without_prometheus_metrics(
+    sim_env: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from llm_d_lens.simulation.reporting import builder as report_builder
+
+    task = _make_task("00000078", name="v17 Bundle No Rescrape")
+    report_dir = Path(task.task_dir) / "artifacts" / "report"
+    report_dir.mkdir(parents=True, exist_ok=True)
+    saved_srv = {
+        "schema_version": report_builder.SERVER_TELEMETRY_SCHEMA_VERSION,
+        "status": "available",
+        "topology_mode": "aggregated",
+        "hardware_profiles": [{"id": "intel-xpu", "allocated_accelerators": 1}],
+        "series": [],
+        "summary": {},
+    }
+    srv_file = report_dir / "server-telemetry.json"
+    raw_srv_text = json.dumps(saved_srv)
+    srv_file.write_text(raw_srv_text, encoding="utf-8")
+    (report_dir / "client-series.json").write_text(
+        json.dumps(
+            {
+                "schema_version": report_builder.CLIENT_SERIES_SCHEMA_VERSION,
+                "warmup_seconds": 0.0,
+                "workload": {"total_requests": 2},
+                "buckets": [{"t": 0.0, "rps": 1.0}],
+                "windows": {"full": {"request_count": 2}},
+            }
+        ),
+        encoding="utf-8",
+    )
+    (report_dir / "forensics.json").write_text(
+        json.dumps(
+            {
+                "schema_version": report_builder.FORENSICS_SCHEMA_VERSION,
+                "verdict": {"code": "healthy"},
+                "telemetry_scope": "full",
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    async def _forbid_rescrape(*_args, **_kwargs):
+        raise AssertionError("refresh_persisted_server_telemetry must not run for prometheus_metrics enrichment")
+
+    monkeypatch.setattr(report_builder, "refresh_persisted_server_telemetry", _forbid_rescrape)
+
+    # 1. With up-to-date HTML marker, neither rescrape nor HTML/server rewrite occurs
+    html_file = report_dir / "index.html"
+    current_html = f"<html>{report_builder.REPORT_TEMPLATE_VERSION_MARKER}</html>"
+    html_file.write_text(current_html, encoding="utf-8")
+    bundle_path = build_bundle_tar_gz(task)
+    assert bundle_path.is_file()
+    assert srv_file.read_text(encoding="utf-8") == raw_srv_text
+    assert html_file.read_text(encoding="utf-8") == current_html
+
+    # 2. Even when HTML is stale and gets rebuilt, server-telemetry.json is not rescraped or rewritten
+    html_file.write_text("<html><!-- lens-report-v71 --></html>", encoding="utf-8")
+    bundle_path = build_bundle_tar_gz(task)
+    assert bundle_path.is_file()
+    assert srv_file.read_text(encoding="utf-8") == raw_srv_text
+    embedded = _extract_embedded_report_json(html_file.read_text(encoding="utf-8"))
+    assert embedded["server_telemetry"]["prometheus_metrics"]["profiles"] == ["intel-xpu"]
+
+
+def test_js_prototype_chain_hardening_report_charts_and_presentation() -> None:
+    node_bin = shutil.which("node")
+    assert node_bin, "node is required"
+    charts_js_path = (
+        Path(__file__).resolve().parents[3]
+        / "src"
+        / "llm_d_lens"
+        / "simulation"
+        / "reporting"
+        / "assets"
+        / "report_charts.js"
+    )
+    presentation_js_path = (
+        Path(__file__).resolve().parents[4] / "frontend" / "src" / "pages" / "simulation" / "model" / "presentation.js"
+    )
+
+    script = r"""
+const fs = require("fs");
+const vm = require("vm");
+const assert = require("assert");
+const { pathToFileURL } = require("url");
+
+const [chartsPath, presentationPath] = process.argv.slice(1);
+
+function makeNode(tag, text) {
+  const attrs = {};
+  const node = {
+    tagName: String(tag || "div").toUpperCase(),
+    children: [], style: {}, className: "", textContent: text || "",
+    clientWidth: 640, offsetWidth: 340, offsetHeight: 120,
+    classList: { add() {}, remove() {}, toggle() {} },
+    setAttribute(k, v) { attrs[k] = String(v); },
+    getAttribute(k) { return attrs[k] ?? null; },
+    appendChild(c) { if (c != null) node.children.push(c); return c; },
+    append(...items) { for (const i of items) node.appendChild(i); },
+    replaceChildren() { node.children = []; },
+    addEventListener() {}, closest() { return null; }, querySelectorAll() { return []; },
+    getContext() { return { scale() {}, fillRect() {}, fillText() {}, clearRect() {}, beginPath() {}, moveTo() {}, lineTo() {}, stroke() {} }; },
+    getBoundingClientRect() { return { left: 20, top: 20, bottom: 40, width: 640, height: 220 }; },
+  };
+  return node;
+}
+
+const rawCharts = fs.readFileSync(chartsPath, "utf8").replace(
+  /\}\)\(\);\s*$/,
+  "\nglobalThis.__secExports = { HELP_TEXTS, resolveDeviceMetric, resolvePodMetric, resolveHelpFromMap };\n})();\n"
+);
+const ids = {
+  "chart-tooltip": makeNode("div"),
+  "report-root": makeNode("main"),
+  "report-title": makeNode("span"),
+  "report-meta": makeNode("div"),
+  "status-badges": makeNode("span"),
+  "lens-report-data": makeNode("script", JSON.stringify({})),
+  "sidebar-toggle": makeNode("button"),
+  "sidebar": makeNode("aside"),
+  "theme-toggle": makeNode("button"),
+  "print-btn": makeNode("button"),
+  "window-toggle": makeNode("div"),
+  "nav-list": makeNode("nav"),
+};
+const ctx = {
+  console,
+  document: {
+    documentElement: makeNode("html"),
+    getElementById: (id) => ids[id] || makeNode("div"),
+    createElement: (tag) => makeNode(tag),
+    createElementNS: (_ns, tag) => makeNode(tag),
+    createTextNode: (t) => makeNode("#text", t),
+    querySelectorAll: () => [],
+  },
+  window: { devicePixelRatio: 1, innerWidth: 1280, innerHeight: 800, print() {} },
+  getComputedStyle: () => ({ getPropertyValue: () => "#93a4bd" }),
+  URL, Blob, Response, atob,
+};
+vm.runInNewContext(rawCharts, ctx);
+const ex = ctx.__secExports;
+assert.strictEqual(ex.resolveHelpFromMap({}, "toString", null), null);
+assert.strictEqual(ex.resolveHelpFromMap(ex.HELP_TEXTS, "constructor", null), null);
+const craftedPm = JSON.parse('{"device":{"constructor":"   ","toString":"<device_power_metric>","__proto__":"evil"},"pod":{"toString":"bad","constructor":"bad"}}');
+assert.strictEqual(ex.resolveDeviceMetric(craftedPm, "constructor", false), "<device_constructor_metric>");
+assert.strictEqual(ex.resolveDeviceMetric(craftedPm, "toString", true), "avg(<device_toString_metric>)");
+assert.strictEqual(ex.resolvePodMetric(craftedPm, "toString", "fb"), "fb");
+
+(async () => {
+  const presSrc = fs.readFileSync(presentationPath, "utf8").replace(/^import\s+\{[^}]*\}\s+from\s+['"][^'"]+['"];\s*/m, "const BINARY_UNITS = []; const scaleBytes = (v) => String(v);\n");
+  const mod = await import("data:text/javascript;base64," + Buffer.from(presSrc, "utf8").toString("base64"));
+  const merged = mod.mergePrometheusMetrics([{ prometheus_metrics: craftedPm }]);
+  assert.strictEqual(typeof merged.device.constructor, "function");
+  assert.strictEqual(Object.prototype.hasOwnProperty.call(merged.device, "constructor"), false);
+  assert.strictEqual(Object.prototype.hasOwnProperty.call(merged.device_aggregated, "toString"), false);
+  assert.strictEqual(typeof String(merged.device_aggregated), "string");
+  assert.strictEqual(mod.resolveDeviceMetric(craftedPm, "constructor", { aggregated: true }), "avg(<device_constructor_metric>)");
+  assert.strictEqual(mod.resolvePodMetric(craftedPm, "toString", null), null);
+})().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});
+"""
+    proc = subprocess.run(
+        [node_bin, "-e", script, str(charts_js_path), str(presentation_js_path)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, f"JS prototype hardening check failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+
+
+def test_v73_pure_bottlenecks_serving_migration_navigation_and_overview_link(sim_env: Path) -> None:
+    """v73: Pure #page-bottlenecks, migrated #s-* sections, deduplication, normalizePageAndAnchor, hash routing, and #o-verdict -> Bottlenecks link."""
+    from llm_d_lens.simulation.reporting import builder as report_builder
+    from llm_d_lens.simulation.reporting.builder import render_html_report
+
+    assert report_builder.REPORT_TEMPLATE_VERSION_MARKER == "<!-- lens-report-v79 -->"
+
+    node_bin = shutil.which("node")
+    assert node_bin is not None, "Node.js is required to validate report_charts.js v73"
+
+    assets_dir = importlib.resources.files("llm_d_lens.simulation.reporting").joinpath("assets")
+    template_html = assets_dir.joinpath("report_template.html").read_text(encoding="utf-8")
+    charts_js = assets_dir.joinpath("report_charts.js").read_text(encoding="utf-8")
+    charts_js_path = Path(str(assets_dir.joinpath("report_charts.js")))
+
+    assert template_html.splitlines()[1].strip() == "<!-- lens-report-v79 -->"
+    assert ".anchor-highlight" in template_html
+
+    # Sidebar #nav-list structure: bottlenecks has ONLY #b-verdict; serving has all migrated anchors + updated labels
+    b_nav_match = re.search(
+        r'<div class="nav-group" data-page="bottlenecks">.*?<div class="subnav">(.*?)</div>',
+        template_html,
+        re.DOTALL,
+    )
+    assert b_nav_match is not None
+    b_links = re.findall(r'href="([^"]+)"', b_nav_match.group(1))
+    assert b_links == ["#b-verdict"], f"Expected only #b-verdict in bottlenecks subnav, got {b_links}"
+    assert "Verdict &amp; Findings" in b_nav_match.group(1)
+
+    s_nav_match = re.search(
+        r'<div class="nav-group" data-page="serving">.*?<div class="subnav">(.*?)</div>',
+        template_html,
+        re.DOTALL,
+    )
+    assert s_nav_match is not None
+    s_subnav_html = s_nav_match.group(1)
+    for expected_href in ("#s-latency", "#s-ttft-decomp", "#s-saturation", "#s-routing", "#s-pods", "#s-kvreuse"):
+        assert f'href="{expected_href}"' in s_subnav_html
+    assert "Latency &amp; Stage Breakdown" in s_subnav_html
+    assert "KV Reuse &amp; Multi-Turn" in s_subnav_html
+
+    # Zero chart builders inside renderBottlenecks
+    rb_match = re.search(r"  function renderBottlenecks\(pageNode\) \{(.*?)\n  \}\n", charts_js, re.DOTALL)
+    assert rb_match is not None
+    rb_body = rb_match.group(1)
+    for chart_fn in (
+        "ForensicsTimelineSVG",
+        "StackedAreaChart",
+        "HorizontalStackedBar",
+        "LineBandChart",
+        "StackedBarAreaChart",
+        "makeSortableTable",
+    ):
+        assert chart_fn not in rb_body, f"renderBottlenecks must not invoke {chart_fn}"
+
+    # Case 1: Mixed v17 + legacy v<=16 findings, full server telemetry with prompt time-series + multi-turn stats
+    cs = _sample_client_series()
+    cs["duration_seconds"] = 30.0
+    st = _sample_server_telemetry()
+    st["status"] = "available"
+    st["topology_mode"] = "disaggregated"
+    st["series"] = [
+        {
+            "t": 5.0,
+            "kv_cache_usage_percent": 45.0,
+            "engine_prompt_local_cache_tps": 120.0,
+            "engine_prompt_external_tps": 20.0,
+            "engine_prompt_local_compute_tps": 80.0,
+            "router_input_token_rate_tps": 220.0,
+            "router_cached_token_rate_tps": 180.0,
+        },
+        {
+            "t": 10.0,
+            "kv_cache_usage_percent": 55.0,
+            "engine_prompt_local_cache_tps": 140.0,
+            "engine_prompt_external_tps": 25.0,
+            "engine_prompt_local_compute_tps": 90.0,
+            "router_input_token_rate_tps": 255.0,
+            "router_cached_token_rate_tps": 210.0,
+        },
+    ]
+    st["summary"] = {
+        **st["summary"],
+        "engine_prompt_local_cache_tps": {"mean": 130.0},
+        "engine_prompt_external_tps": {"mean": 22.5},
+        "engine_prompt_local_compute_tps": {"mean": 85.0},
+    }
+    st["per_pod"] = [
+        {
+            "pod": "prefill-0",
+            "role": "prefill",
+            "request_rate_rps": {"mean": 0.65},
+            "running_requests": {"mean": 2.0},
+            "waiting_requests": {"max": 1.0},
+            "kv_cache_usage_percent": {"max": 30.0},
+            "prefix_cache_hit_percent": {"mean": 48.0},
+        },
+        {
+            "pod": "prefill-1",
+            "role": "prefill",
+            "request_rate_rps": {"mean": 0.12},
+            "running_requests": {"mean": 0.4},
+            "waiting_requests": {"max": 0.0},
+            "kv_cache_usage_percent": {"max": 18.0},
+            "prefix_cache_hit_percent": {"mean": 45.0},
+        },
+    ]
+    forensics_v17 = {
+        "schema_version": 17,
+        "telemetry_scope": "full",
+        "verdict": {
+            "code": "ttft_gateway_overhead",
+            "label": "Gateway & Network Bound",
+            "severity": "critical",
+            "role": "prefill",
+            "reason": "External Gateway accounted for 38.3% of TTFT.",
+            "attainment_pct": 88.5,
+            "goodput_rps": 11.1,
+            "goodput_per_hr": 39960,
+            "evidence": [
+                {
+                    "summary": "Gateway Overhead: 38.3% of TTFT",
+                    "tab": "serving",
+                    "anchor": "s-ttft-decomp",
+                    "code": "ttft_gateway_overhead",
+                },
+                "Stage Breakdown: Decode Generation 90.0%",
+            ],
+        },
+        "findings": [
+            {
+                "code": "pod_skew",
+                "severity": "warning",
+                "role": "prefill",
+                "category": "Routing",
+                "title": "Legacy Pod Skew Finding",
+                "description": "Legacy v16 finding without anchor.",
+                "tab": "bottlenecks",
+                "anchor": None,
+            },
+            {
+                "code": "ttft_gateway_overhead",
+                "severity": "critical",
+                "role": "prefill",
+                "category": "TTFT",
+                "title": "External Gateway, AuthZ & Network accounted for 38.3% of TTFT",
+                "description": "Gateway overhead dominated TTFT.",
+                "evidence": [{"metric": "Gateway TTFT Share", "value": "38.3% (119 ms)"}],
+                "recommendation": "Inspect gateway authz/TLS latency.",
+                "tab": "serving",
+                "anchor": "s-ttft-decomp",
+            },
+            {
+                "code": "stage_dominance",
+                "severity": "info",
+                "role": "decode",
+                "category": "Latency",
+                "title": "Decode Generation dominates E2E",
+                "description": "Decode accounts for 90% of E2E.",
+                "tab": "serving",
+                "anchor": "s-latency",
+            },
+        ],
+        "timeline_buckets": [
+            {
+                "bucket_index": 0,
+                "start_seconds": 0.0,
+                "end_seconds": 15.0,
+                "role": "prefill",
+                "state": "healthy",
+                "running": 2,
+                "waiting": 0,
+                "kv_cache_pct": 30.0,
+            },
+            {
+                "bucket_index": 1,
+                "start_seconds": 15.0,
+                "end_seconds": 30.0,
+                "role": "prefill",
+                "state": "queueing",
+                "running": 3,
+                "waiting": 1,
+                "kv_cache_pct": 42.0,
+            },
+        ],
+        "routing_vs_cache": {"epp_expected_hit_pct": 85.0, "vllm_actual_hit_pct": 48.0, "gap_pct": 37.0},
+        "cache_behavior": {
+            "follow_up_turns": {
+                "followup_count": 24,
+                "followup_regression_pct": 12.5,
+                "first_turn_ttft_p50_ms": 80.0,
+                "followup_ttft_p50_ms": 95.0,
+            }
+        },
+        "pod_skew": {"skew_ratio": 1.69, "pods": st["per_pod"]},
+        "stage_latency_breakdown": {
+            "available": True,
+            "source": "server_telemetry",
+            "primary_slice": "mean",
+            "dominant_e2e_stage": "decode_time",
+            "dominant_ttft_stage": "gateway_overhead",
+            "mean": {
+                "available": True,
+                "source": "server_telemetry",
+                "gateway_attribution_mode": "epp_bounded",
+                "epp_processing_ms": 14.4,
+                "queue_time_ms": 1.0,
+                "prefill_time_ms": 75.8,
+                "prefill_api_overhead_ms": 14.2,
+                "in_cluster_routing_ms": 7.0,
+                "kv_transfer_ms": 16.1,
+                "decode_ttft_step_ms": 63.3,
+                "gateway_overhead_ms": 118.6,
+                "decode_time_ms": 2000.0,
+                "client_ttft_ms": 310.4,
+                "ttft_stage_ms": 310.4,
+                "total_stage_ms": 2310.4,
+                "share_of_e2e_pct": {"gateway_overhead": 5.1, "decode_time": 86.6},
+                "share_of_ttft_pct": {"gateway_overhead": 38.2, "prefill_time": 24.4},
+            },
+            "series": [{"t": 5.0, "queue_ms": 1.0, "prefill_ms": 75.8, "decode_ms": 2000.0}],
+        },
+    }
+    html_v17 = render_html_report(
+        _make_task("00000173", name="v73 Bottleneck Report"),
+        client_series=cs,
+        server_telemetry=st,
+        sessions_summary={"available": True},
+        forensics=forensics_v17,
+    )
+    assert "<!-- lens-report-v79 -->" in html_v17
+
+    # Case 2: Healthy run (info-only finding, 0 critical/warning) -> omits Bottlenecks link on #o-verdict
+    forensics_healthy = {
+        "schema_version": 17,
+        "telemetry_scope": "full",
+        "verdict": {
+            "code": "healthy",
+            "label": "Healthy",
+            "severity": "healthy",
+            "reason": "All checks within SLO.",
+            "attainment_pct": 100.0,
+            "goodput_rps": 12.5,
+            "goodput_per_hr": 45000,
+        },
+        "findings": [
+            {
+                "code": "healthy",
+                "severity": "healthy",
+                "category": "Summary",
+                "title": "Healthy Run",
+                "tab": "overview",
+                "anchor": "o-verdict",
+            },
+            {
+                "code": "stage_dominance",
+                "severity": "info",
+                "category": "Latency",
+                "title": "Decode dominates",
+                "tab": "serving",
+                "anchor": "s-latency",
+            },
+        ],
+    }
+    html_healthy = render_html_report(
+        _make_task("00000174", name="v73 Healthy"), client_series=cs, server_telemetry=st, forensics=forensics_healthy
+    )
+
+    # Case 3: Empty findings + Client-only (!avail) + no prompt time-series -> healthy empty state + client fallback #s-latency/#s-ttft-decomp/#s-saturation + bar chart fallback in #s-cache-turns
+    forensics_client = {
+        "schema_version": 16,
+        "telemetry_scope": "client_only",
+        "verdict": {"code": "healthy", "label": "Healthy", "severity": "healthy"},
+        "findings": [],
+        "timeline_buckets": [
+            {
+                "bucket_index": 0,
+                "start_seconds": 0.0,
+                "end_seconds": 15.0,
+                "role": "client",
+                "state": "healthy",
+                "failed_requests": 0,
+                "total_requests": 50,
+            },
+        ],
+        "cache_behavior": {
+            "cached_tps": 90.0,
+            "fresh_tps": 110.0,
+            "follow_up_turns": {"followup_count": 10, "followup_regression_pct": 5.0},
+        },
+        "stage_latency_breakdown": {
+            "available": True,
+            "source": "client_fallback",
+            "primary_slice": "p50",
+            "p50": {
+                "available": True,
+                "source": "client_fallback",
+                "ttft_stage_ms": 40.0,
+                "decode_time_ms": 240.0,
+                "total_stage_ms": 280.0,
+                "share_of_e2e_pct": {"ttft_unattributed": 14.3, "decode_time": 85.7},
+            },
+            "series": [{"t": 5.0, "ttft_ms": 40.0, "decode_ms": 240.0}],
+        },
+    }
+    html_client = render_html_report(
+        _make_task("00000175", name="v73 Client Fallback"),
+        client_series=cs,
+        server_telemetry={"status": "unavailable", "available": False, "series": [], "summary": {}},
+        sessions_summary={"available": True},
+        forensics=forensics_client,
+    )
+
+    vm_harness = r"""
+const fs = require("fs");
+const vm = require("vm");
+const assert = require("assert");
+const cases = JSON.parse(fs.readFileSync(0, "utf8"));
+const chartsSrc = fs.readFileSync(process.argv[1], "utf8").replace(
+  /\}\)\(\);\s*$/,
+  "\nglobalThis.__v73Exports = { normalizePageAndAnchor, switchPage, state };\n})();\n"
+);
+
+function makeNode(tag, text) {
+  const listeners = {};
+  const attrs = {};
+  const node = {
+    tagName: String(tag || "div").toUpperCase(),
+    parentNode: null,
+    children: [],
+    style: {},
+    className: "",
+    textContent: text !== undefined ? String(text) : "",
+    clientWidth: 640,
+    offsetWidth: 640,
+    listeners,
+    setAttribute(k, v) { attrs[k] = String(v); if (k === "class") node.className = String(v); },
+    getAttribute(k) { return k === "class" ? node.className : (attrs[k] ?? null); },
+    appendChild(c) {
+      if (c != null) {
+        const ch = typeof c === "string" ? makeNode("#text", c) : c;
+        ch.parentNode = node;
+        node.children.push(ch);
+      }
+      return c;
+    },
+    append(...items) { for (const i of items) if (i != null) node.appendChild(i); },
+    replaceChildren(...items) { node.children = []; node.append(...items); },
+    addEventListener(ev, fn) { (listeners[ev] = listeners[ev] || []).push(fn); },
+    dispatchEvent(ev, evtObj) { for (const fn of listeners[ev] || []) fn(evtObj || { target: node }); },
+    closest() { return null; },
+    scrollIntoView() { scrolled.push(attrs.id || node.className); },
+    getContext() { return { scale() {}, fillRect() {}, fillText() {}, clearRect() {}, beginPath() {}, moveTo() {}, lineTo() {}, stroke() {} }; },
+    getBoundingClientRect() { return { left: 0, top: 0, bottom: 20, width: 640, height: 220 }; },
+  };
+  node.classList = {
+    add(c) { node.className = Array.from(new Set([...(node.className || "").split(/\s+/).filter(Boolean), c])).join(" "); },
+    remove(...cs) { const d = new Set(cs); node.className = (node.className || "").split(/\s+/).filter((x) => x && !d.has(x)).join(" "); },
+    toggle(c, force) { const s = new Set((node.className || "").split(/\s+/).filter(Boolean)); const on = force !== undefined ? Boolean(force) : !s.has(c); if (on) s.add(c); else s.delete(c); node.className = Array.from(s).join(" "); },
+    contains(c) { return (node.className || "").split(/\s+/).includes(c); },
+  };
+  return node;
+}
+
+let scrolled = [];
+function findAll(root, pred, out = []) {
+  if (!root || typeof root !== "object") return out;
+  if (pred(root)) out.push(root);
+  for (const c of root.children || []) findAll(c, pred, out);
+  return out;
+}
+function nodeText(n) {
+  if (!n) return "";
+  if (n.tagName === "#TEXT") return n.textContent || "";
+  if (n.children && n.children.length) return n.children.map(nodeText).join("");
+  return n.textContent || "";
+}
+
+async function runCase(payload, hash = "") {
+  scrolled = [];
+  const ids = {
+    "chart-tooltip": makeNode("div"),
+    "report-root": makeNode("main"),
+    "report-title": makeNode("span"),
+    "report-meta": makeNode("div"),
+    "status-badges": makeNode("span"),
+    "lens-report-data": makeNode("script", JSON.stringify(payload)),
+    "sidebar-toggle": makeNode("button"),
+    "sidebar": makeNode("aside"),
+    "theme-toggle": makeNode("button"),
+    "print-btn": makeNode("button"),
+    "window-toggle": makeNode("div"),
+    "nav-list": makeNode("nav"),
+  };
+  const doc = {
+    documentElement: makeNode("html"),
+    getElementById(id) {
+      if (ids[id]) return ids[id];
+      return findAll(ids["report-root"], (n) => n.getAttribute("id") === id)[0] || makeNode("div");
+    },
+    createElement(tag) { return makeNode(tag); },
+    createElementNS(_ns, tag) { return makeNode(tag); },
+    createTextNode(txt) { return makeNode("#text", txt); },
+    querySelectorAll(sel) {
+      if (sel === ".report-page") return findAll(ids["report-root"], (n) => n.classList.contains("report-page"));
+      return [];
+    },
+  };
+  const ctx = {
+    console, document: doc,
+    window: { devicePixelRatio: 1, innerWidth: 1280, innerHeight: 800, location: { hash }, print() {} },
+    getComputedStyle: () => ({ getPropertyValue: () => "#93a4bd" }),
+    URL, Blob, Response, DecompressionStream: globalThis.DecompressionStream, atob,
+    setTimeout, clearTimeout,
+  };
+  vm.runInNewContext(chartsSrc, ctx);
+  await new Promise((r) => setTimeout(r, 20));
+  return { root: ids["report-root"], ex: ctx.__v73Exports, getScrolled: () => scrolled };
+}
+
+(async () => {
+  // 1. v17 report: pure #page-bottlenecks, migrated #s-*, deduplicated #s-cache-turns, and #o-verdict -> Bottlenecks link
+  const r1 = await runCase(cases.v17);
+  const bPage = r1.root.children.find((n) => n.getAttribute("data-page") === "bottlenecks");
+  const sPage = r1.root.children.find((n) => n.getAttribute("data-page") === "serving");
+  const oPage = r1.root.children.find((n) => n.getAttribute("data-page") === "overview");
+  const bSections = findAll(bPage, (n) => n.tagName === "SECTION").map((n) => n.getAttribute("id"));
+  assert.deepStrictEqual(bSections, ["b-verdict"], `Pure bottlenecks must only have #b-verdict, got: ${bSections}`);
+  assert.strictEqual(findAll(bPage, (n) => n.tagName === "SVG").length, 0, "Pure bottlenecks must have zero SVG charts");
+  assert(findAll(bPage, (n) => n.getAttribute("data-verdict-summary") === "true").length === 1, "Missing verdict summary banner in #b-verdict");
+
+  // Findings sorted critical -> warning -> info and title-case jump buttons (never bottlenecks)
+  const findingTitles = findAll(bPage, (n) => n.classList.contains("finding")).map((f) => nodeText(f));
+  assert(findingTitles[0].includes("CRITICAL") && findingTitles[0].includes("External Gateway"), "Critical finding must sort first");
+  assert(findingTitles[1].includes("WARNING") && findingTitles[1].includes("Legacy Pod Skew"), "Warning finding must sort second");
+  assert(findingTitles[2].includes("INFO") && findingTitles[2].includes("Decode Generation"), "Info finding must sort third");
+  const jumpTexts = findAll(bPage, (n) => n.classList.contains("nav-jump-btn")).map((b) => b.textContent);
+  assert(jumpTexts.every((t) => /^Open (Serving|Data Transfer|Requests|Overview)/.test(t) && !t.includes("bottlenecks")), `Unexpected jump labels: ${jumpTexts}`);
+
+  // Legacy v16 finding with tab="bottlenecks", anchor=null, code="pod_skew" jumps to serving#s-pods
+  const legSkewBtn = findAll(findAll(bPage, (n) => n.classList.contains("finding"))[1], (n) => n.classList.contains("nav-jump-btn"))[0];
+  legSkewBtn.dispatchEvent("click");
+  assert(sPage.classList.contains("active"), "Legacy pod_skew button must activate serving");
+  assert(r1.getScrolled().includes("s-pods"), `Expected s-pods scroll, got ${r1.getScrolled()}`);
+
+  // Serving has #s-latency, #s-ttft-decomp, #s-saturation, #s-routing, #s-pods, and #s-cache-turns inside #s-kvreuse
+  for (const sid of ["s-latency", "s-ttft-decomp", "s-saturation", "s-routing", "s-pods", "s-kvreuse"]) {
+    assert(findAll(sPage, (n) => n.getAttribute("id") === sid).length === 1, `Missing #${sid} on serving`);
+  }
+  const kvReuseSec = findAll(sPage, (n) => n.getAttribute("id") === "s-kvreuse")[0];
+  const cacheTurns = findAll(kvReuseSec, (n) => n.getAttribute("id") === "s-cache-turns")[0];
+  assert(cacheTurns, "#s-cache-turns must live inside #s-kvreuse");
+  assert(findAll(cacheTurns, (n) => n.getAttribute("data-prompt-summary-strip") === "true").length === 1, "Expected deduplicated summary strip when time-series is present");
+  assert.strictEqual(findAll(cacheTurns, (n) => n.tagName === "SVG").length, 0, "Duplicate bar chart must be suppressed when time-series is present");
+  assert(nodeText(cacheTurns).includes("Follow-up turns") && nodeText(cacheTurns).includes("24"));
+
+  // #o-verdict renders Bottlenecks link when bottlenecks exist and navigates to bottlenecks#b-verdict
+  const oVerdict = findAll(oPage, (n) => n.getAttribute("id") === "o-verdict")[0];
+  const ovBottleneckBtn = findAll(oVerdict, (n) => n.getAttribute("data-nav-target") === "bottlenecks")[0];
+  assert(ovBottleneckBtn && ovBottleneckBtn.textContent.includes("Open Bottlenecks (2)"), `Expected Open Bottlenecks (2) button, got ${ovBottleneckBtn && ovBottleneckBtn.textContent}`);
+  ovBottleneckBtn.dispatchEvent("click");
+  assert(bPage.classList.contains("active"), "Overview Bottlenecks button must activate bottlenecks page");
+  assert(r1.getScrolled().includes("b-verdict"), "Overview Bottlenecks button must scroll to #b-verdict");
+
+  // normalizePageAndAnchor full parity
+  const norm = (a, b, c) => JSON.parse(JSON.stringify(r1.ex.normalizePageAndAnchor(a, b, c)));
+  assert.deepStrictEqual(norm("bottlenecks", "b-timeline"), { pageId: "serving", anchorId: "s-saturation" });
+  assert.deepStrictEqual(norm("bottlenecks", "b-stage-breakdown"), { pageId: "serving", anchorId: "s-latency" });
+  assert.deepStrictEqual(norm("bottlenecks", "b-ttft-decomp"), { pageId: "serving", anchorId: "s-ttft-decomp" });
+  assert.deepStrictEqual(norm("bottlenecks", "b-nixl-summary"), { pageId: "transfer", anchorId: "dt-nixl" });
+  assert.deepStrictEqual(norm("bottlenecks", "b-nixl-bandwidth"), { pageId: "transfer", anchorId: "dt-nixl" });
+  assert.deepStrictEqual(norm("bottlenecks", "b-cache-turns"), { pageId: "serving", anchorId: "s-cache-turns" });
+  assert.deepStrictEqual(norm("bottlenecks", "b-routing"), { pageId: "serving", anchorId: "s-routing" });
+  assert.deepStrictEqual(norm("bottlenecks", "b-pods"), { pageId: "serving", anchorId: "s-pods" });
+  assert.deepStrictEqual(norm("bottlenecks", null, "queue_wait"), { pageId: "serving", anchorId: "s-saturation" });
+  assert.deepStrictEqual(norm("bottlenecks", null, "high_ttft"), { pageId: "serving", anchorId: "s-ttft-decomp" });
+  assert.deepStrictEqual(norm("bottlenecks", null, "pod_skew"), { pageId: "serving", anchorId: "s-pods" });
+  assert.deepStrictEqual(norm("bottlenecks", null, "cache_miss_gap"), { pageId: "serving", anchorId: "s-routing" });
+  assert.deepStrictEqual(norm("bottlenecks", null, "stage_shift"), { pageId: "serving", anchorId: "s-latency" });
+  assert.deepStrictEqual(norm("bottlenecks", null, "stage_dominance"), { pageId: "serving", anchorId: "s-latency" });
+  assert.deepStrictEqual(norm("bottlenecks", "b-verdict"), { pageId: "bottlenecks", anchorId: "b-verdict" });
+
+  // 2. Healthy run -> omits Bottlenecks button on #o-verdict
+  const r2 = await runCase(cases.healthy);
+  const oVerdictHealthy = findAll(r2.root, (n) => n.getAttribute("id") === "o-verdict")[0];
+  assert.strictEqual(findAll(oVerdictHealthy, (n) => n.getAttribute("data-nav-target") === "bottlenecks").length, 0, "Healthy run must omit Bottlenecks button in #o-verdict");
+
+  // 3. Client-fallback + empty findings + bar fallback in #s-cache-turns + hash routing (#b-timeline -> serving#s-saturation)
+  const r3 = await runCase(cases.client, "#b-timeline");
+  const bClient = r3.root.children.find((n) => n.getAttribute("data-page") === "bottlenecks");
+  const sClient = r3.root.children.find((n) => n.getAttribute("data-page") === "serving");
+  assert(findAll(bClient, (n) => n.getAttribute("data-healthy-empty") === "true").length === 1, "Empty findings must render healthy empty state");
+  assert(sClient.classList.contains("active"), "Hash #b-timeline must route to serving");
+  assert(r3.getScrolled().includes("s-saturation"), `Hash #b-timeline must scroll to #s-saturation, got ${r3.getScrolled()}`);
+  const sSatClient = findAll(sClient, (n) => n.getAttribute("id") === "s-saturation")[0];
+  assert(sSatClient.classList.contains("anchor-highlight"), "Scrolled anchor must receive .anchor-highlight");
+  assert(findAll(sClient, (n) => n.getAttribute("id") === "s-latency").length === 1, "Client fallback must render #s-latency");
+  assert(findAll(sClient, (n) => n.getAttribute("id") === "s-ttft-decomp").length === 1, "Client fallback must render #s-ttft-decomp");
+  const sCacheFallback = findAll(sClient, (n) => n.getAttribute("id") === "s-cache-turns")[0];
+  assert(findAll(sCacheFallback, (n) => n.tagName === "SVG").length === 1, "Absent time-series must fall back to Prompt Token Throughput bar chart in #s-cache-turns");
+})().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});
+"""
+    proc = subprocess.run(
+        [node_bin, "-e", vm_harness, str(charts_js_path)],
+        input=json.dumps(
+            {
+                "v17": _extract_embedded_report_json(html_v17),
+                "healthy": _extract_embedded_report_json(html_healthy),
+                "client": _extract_embedded_report_json(html_client),
+            }
+        ),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, f"Node v73 validation failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+
+
+def test_html_report_v75_no_phase_window_subtitle_clutter(sim_env: Path) -> None:
+    """v75 offline report strips phase-window subtitle clutter while preserving boundary markers."""
+    from llm_d_lens.simulation.reporting import builder as report_builder
+
+    assert report_builder.REPORT_TEMPLATE_VERSION_MARKER == "<!-- lens-report-v79 -->"
+    assets_dir = importlib.resources.files("llm_d_lens.simulation.reporting").joinpath("assets")
+    template_html = assets_dir.joinpath("report_template.html").read_text(encoding="utf-8")
+    charts_js_path = Path(str(assets_dir.joinpath("report_charts.js")))
+    charts_js = charts_js_path.read_text(encoding="utf-8")
+    assert template_html.splitlines()[1].strip() == "<!-- lens-report-v79 -->"
+
+    for forbidden in (
+        "Drain starts at",
+        "Shaded warmup",
+        "shaded warmup",
+        "shaded span = warmup",
+        "Grace drain:",
+        "Auto 10% warmup",
+    ):
+        assert forbidden not in charts_js, f"Unexpected subtitle clutter in report_charts.js: {forbidden}"
+
+    node_bin = shutil.which("node")
+    if not node_bin:
+        pytest.skip("node not installed")
+
+    task_populated = _make_task(
+        "00000075",
+        name="v75 Clean Subtitles Populated",
+        backend_options={"warmup_seconds": 60.0},
+    )
+    cs_populated = {
+        "warmup_seconds": 60.0,
+        "dispatch_duration_seconds": 120.0,
+        "duration_seconds": 150.0,
+        "bucket_seconds": 30.0,
+        "buckets": [
+            {
+                "start_seconds": 0.0,
+                "end_seconds": 30.0,
+                "mid_seconds": 15.0,
+                "arrived_requests": 30,
+                "target_arrival_rps": 1.0,
+                "actual_send_rps": 1.0,
+                "throughput_rps": 0.9,
+                "goodput_rps": 0.9,
+                "output_tok_per_s": 120.0,
+                "in_flight_concurrency": 2.0,
+                "ttft_ms": {"min": 80.0, "p50": 120.0, "avg": 130.0, "p90": 180.0, "p99": 210.0, "max": 230.0},
+            },
+            {
+                "start_seconds": 60.0,
+                "end_seconds": 90.0,
+                "mid_seconds": 75.0,
+                "arrived_requests": 30,
+                "target_arrival_rps": 1.0,
+                "actual_send_rps": 1.0,
+                "throughput_rps": 1.0,
+                "goodput_rps": 1.0,
+                "output_tok_per_s": 140.0,
+                "in_flight_concurrency": 3.0,
+                "ttft_ms": {"min": 60.0, "p50": 90.0, "avg": 95.0, "p90": 130.0, "p99": 150.0, "max": 170.0},
+            },
+            {
+                "start_seconds": 120.0,
+                "end_seconds": 150.0,
+                "mid_seconds": 135.0,
+                "arrived_requests": 0,
+                "target_arrival_rps": 0.0,
+                "actual_send_rps": 0.0,
+                "throughput_rps": 0.5,
+                "goodput_rps": 0.5,
+                "output_tok_per_s": 70.0,
+                "in_flight_concurrency": 1.0,
+                "ttft_ms": {"min": 50.0, "p50": 80.0, "avg": 85.0, "p90": 110.0, "p99": 120.0, "max": 130.0},
+            },
+        ],
+        "cold_start_comparison": {
+            "mode": "configured_warmup",
+            "note": "Configured 1.0 min warmup: first 60s had elevated TTFT",
+            "cold_to_steady_ratio": 1.33,
+            "warmup": {
+                "request_count": 30,
+                "ttft_ms": {"min": 80.0, "p50": 120.0, "avg": 130.0, "p90": 180.0, "p99": 210.0, "max": 230.0},
+            },
+            "steady_state": {
+                "request_count": 60,
+                "ttft_ms": {"min": 60.0, "p50": 90.0, "avg": 95.0, "p90": 130.0, "p99": 150.0, "max": 170.0},
+            },
+        },
+        "slot_lanes": {
+            "peak_slots": 1,
+            "total_requests": 2,
+            "session_count": 1,
+            "sample_stride": 1,
+            "items": [
+                {
+                    "slot": 0,
+                    "session_id": "s1",
+                    "turn": 1,
+                    "start_s": 5.0,
+                    "end_s": 25.0,
+                    "cache_hit_pct": 10.0,
+                    "ttft_ms": 120.0,
+                },
+                {
+                    "slot": 0,
+                    "session_id": "s1",
+                    "turn": 2,
+                    "start_s": 70.0,
+                    "end_s": 90.0,
+                    "cache_hit_pct": 80.0,
+                    "ttft_ms": 90.0,
+                },
+            ],
+        },
+        "windows": {
+            "full": {"duration_seconds": 150.0, "request_count": 90, "successful_requests": 90, "error_rate_pct": 0.0},
+            "profiling": {
+                "duration_seconds": 90.0,
+                "request_count": 60,
+                "successful_requests": 60,
+                "error_rate_pct": 0.0,
+            },
+        },
+    }
+    html_populated = render_html_report(
+        task_populated,
+        client_series=cs_populated,
+        server_telemetry={"available": False},
+        forensics={"verdict": {"code": "healthy", "label": "Healthy"}},
+    )
+    assert "<!-- lens-report-v79 -->" in html_populated
+
+    task_unavail = _make_task("00000076", name="v75 Clean Subtitles Unavailable")
+    cs_unavail = {
+        "warmup_seconds": 0.0,
+        "dispatch_duration_seconds": 100.0,
+        "duration_seconds": 120.0,
+        "buckets": cs_populated["buckets"],
+        "cold_start_comparison": {
+            "mode": "auto_10_percent",
+            "note": "Auto 10% cold-start check unavailable: too few requests",
+        },
+        "windows": cs_populated["windows"],
+    }
+    html_unavail = render_html_report(
+        task_unavail,
+        client_series=cs_unavail,
+        server_telemetry={"available": False},
+        forensics={"verdict": {"code": "healthy", "label": "Healthy"}},
+    )
+    assert "<!-- lens-report-v79 -->" in html_unavail
+
+    vm_harness = r"""
+const fs = require("fs");
+const vm = require("vm");
+const assert = require("assert");
+const chartsJs = fs.readFileSync(process.argv[1], "utf8");
+const cases = JSON.parse(fs.readFileSync(0, "utf8"));
+
+function makeNode(tag) {
+  return {
+    tagName: tag.toUpperCase(),
+    id: "",
+    children: [],
+    attributes: {},
+    style: {},
+    className: "",
+    classList: { add() {}, remove() {}, toggle() {}, contains(c) { return (this.className || "").split(/\s+/).includes(c); } },
+    textContent: "",
+    parentNode: null,
+    listeners: {},
+    setAttribute(k, v) { this.attributes[k] = String(v); if (k === "class") this.className = String(v); },
+    getAttribute(k) {
+      if (k === "id" && this.id) return String(this.id);
+      if (k === "class" && this.className) return String(this.className);
+      return Object.prototype.hasOwnProperty.call(this.attributes, k) ? this.attributes[k] : null;
+    },
+    appendChild(child) {
+      if (child != null) {
+        if (typeof child === "string") {
+          const t = makeNode("#text");
+          t.textContent = child;
+          t.parentNode = this;
+          this.children.push(t);
+        } else {
+          child.parentNode = this;
+          this.children.push(child);
+        }
+      }
+      return child;
+    },
+    append(...items) { for (const i of items) if (i != null) this.appendChild(i); },
+    replaceChildren(...items) { this.children = []; this.append(...items); },
+    addEventListener(evt, fn) { (this.listeners[evt] = this.listeners[evt] || []).push(fn); },
+    querySelectorAll() { return []; },
+    querySelector() { return null; },
+    getBoundingClientRect() { return { left: 0, top: 0, width: 640, height: 280, right: 640, bottom: 280 }; },
+  };
+}
+function findAll(root, pred, out = []) {
+  if (!root || typeof root !== "object") return out;
+  if (pred(root)) out.push(root);
+  for (const ch of root.children || []) findAll(ch, pred, out);
+  return out;
+}
+function hasClass(node, cls) {
+  const cn = node.className || node.getAttribute("class") || "";
+  return cn.split(/\s+/).includes(cls);
+}
+function nodeText(node) {
+  if (!node || typeof node !== "object") return "";
+  const self = node.textContent ? [node.textContent] : [];
+  return self.concat((node.children || []).map(nodeText)).join(" ").replace(/\s+/g, " ").trim();
+}
+function sectionSub(root, id) {
+  const sec = findAll(root, (n) => n.getAttribute("id") === id)[0];
+  assert(sec, `Missing section #${id}`);
+  const sub = findAll(sec, (n) => hasClass(n, "section-sub"))[0];
+  assert(sub, `Missing .section-sub in #${id}`);
+  return { sec, sub: nodeText(sub) };
+}
+
+async function runCase(payload) {
+  const ids = {
+    "chart-tooltip": makeNode("div"),
+    "report-root": makeNode("main"),
+    "report-title": makeNode("span"),
+    "report-meta": makeNode("div"),
+    "status-badges": makeNode("span"),
+    "lens-report-data": (() => { const s = makeNode("script"); s.textContent = JSON.stringify(payload); return s; })(),
+    "sidebar-toggle": makeNode("button"),
+    "sidebar": makeNode("aside"),
+    "theme-toggle": makeNode("button"),
+    "print-btn": makeNode("button"),
+    "window-toggle": makeNode("div"),
+    "nav-list": makeNode("nav"),
+  };
+  const doc = {
+    documentElement: makeNode("html"),
+    body: makeNode("body"),
+    createElement: (t) => makeNode(t),
+    createElementNS: (_ns, t) => makeNode(t),
+    createTextNode: (t) => { const n = makeNode("#text"); n.textContent = String(t); return n; },
+    getElementById: (id) => ids[id] || makeNode("div"),
+    querySelectorAll: () => [],
+  };
+  const ctx = {
+    document: doc,
+    window: { devicePixelRatio: 1, innerWidth: 1280, innerHeight: 800, scrollY: 0, addEventListener() {}, print() {} },
+    getComputedStyle: () => ({ getPropertyValue: () => "#93a4bd" }),
+    navigator: {},
+    TextDecoder, Uint8Array,
+    atob: (s) => Buffer.from(s, "base64").toString("binary"),
+    URL, Blob, Response,
+    DecompressionStream: globalThis.DecompressionStream,
+    ResizeObserver: undefined,
+    requestAnimationFrame: (fn) => fn(),
+    setTimeout, clearTimeout, console,
+    Math, Number, String, Array, Object, JSON, Set, Map, RegExp, Date, Error, Promise,
+    isFinite, parseFloat, parseInt,
+  };
+  ctx.window.document = doc;
+  vm.runInNewContext(chartsJs, ctx);
+  await new Promise((r) => setTimeout(r, 20));
+  const dispatchClick = (id, target) => {
+    for (const fn of ids[id].listeners.click || []) fn({ target });
+  };
+  return { root: ids["report-root"], dispatchClick };
+}
+
+(async () => {
+  const forbiddenRe = /Drain starts at|Shaded warmup|shaded span = warmup|Grace drain:|Auto 10% warmup|Auto 10% cold-start|Configured .*warmup/i;
+
+  const { root: root1, dispatchClick } = await runCase(cases.populated);
+  assert.strictEqual(sectionSub(root1, "o-thr").sub, "Arrived vs Completed vs Goodput (req/s) & Output Throughput (tok/s)");
+  assert.strictEqual(sectionSub(root1, "o-perf").sub, "Selectable Min / P50 / Mean / P90 / P99 / Max (completed-request buckets, P50–P90 band)");
+  assert.strictEqual(sectionSub(root1, "o-conc").sub, "Client in-flight requests vs vLLM running requests");
+  assert.strictEqual(sectionSub(root1, "o-cold").sub, "Warmup phase vs steady-state latency percentiles (Min, P50, Mean, P90, P99, Max)");
+  assert.strictEqual(sectionSub(root1, "r-fidelity").sub, "Target arrival rate vs actual send rate and schedule drift (ms)");
+  assert.strictEqual(sectionSub(root1, "r-lanes").sub, "One row per concurrent session slot · Requests packed into slots · a slot is reused once its last request finished");
+
+  // Preserve single-word Warmup and Drain boundary labels inside charts (check Full Run mode for Warmup+Drain in o-thr)
+  const fullBtn = { closest: () => ({ getAttribute: (k) => (k === "data-window" ? "full" : null) }) };
+  dispatchClick("window-toggle", fullBtn);
+  const thrSvg = findAll(sectionSub(root1, "o-thr").sec, (n) => n.tagName === "SVG")[0];
+  assert(thrSvg, "Missing SVG in #o-thr");
+  const thrLabels = findAll(thrSvg, (n) => n.tagName === "TEXT").map(nodeText);
+  assert(thrLabels.includes("Warmup"), `Expected Warmup boundary label in #o-thr, got ${JSON.stringify(thrLabels)}`);
+  assert(thrLabels.includes("Drain"), `Expected Drain boundary label in #o-thr, got ${JSON.stringify(thrLabels)}`);
+
+  for (const el of findAll(root1, (n) => hasClass(n, "section-sub") || hasClass(n, "chart-subtitle") || hasClass(n, "empty-note") || hasClass(n, "badge"))) {
+    const txt = nodeText(el);
+    assert(!forbiddenRe.test(txt), `Forbidden phase-window clutter in rendered node: ${txt}`);
+  }
+
+  const { root: root2 } = await runCase(cases.unavail);
+  const coldUnavail = sectionSub(root2, "o-cold");
+  assert.strictEqual(coldUnavail.sub, "Warmup phase vs steady-state latency percentiles (Min, P50, Mean, P90, P99, Max)");
+  const emptyNote = findAll(coldUnavail.sec, (n) => hasClass(n, "empty-note"))[0];
+  assert(emptyNote, "Missing .empty-note in unavailable #o-cold");
+  assert.strictEqual(nodeText(emptyNote), "Warmup vs steady-state comparison unavailable.");
+  assert(!nodeText(coldUnavail.sec).includes("Auto 10% cold-start"), "Unavailable #o-cold must not leak cold.note");
+})().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});
+"""
+    proc = subprocess.run(
+        [node_bin, "-e", vm_harness, str(charts_js_path)],
+        input=json.dumps(
+            {
+                "populated": _extract_embedded_report_json(html_populated),
+                "unavail": _extract_embedded_report_json(html_unavail),
+            }
+        ),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, (
+        f"Node v75 clean-subtitle check failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+    )
+
+
+def test_html_report_v76_section_issue_badges_and_anomalies(sim_env: Path) -> None:
+    """v76 offline report renders critical/warning exclamation badges for bottlenecks and data sanity anomalies."""
+    from llm_d_lens.simulation.reporting import builder as report_builder
+
+    assert report_builder.REPORT_TEMPLATE_VERSION_MARKER == "<!-- lens-report-v79 -->"
+    assets_dir = importlib.resources.files("llm_d_lens.simulation.reporting").joinpath("assets")
+    template_html = assets_dir.joinpath("report_template.html").read_text(encoding="utf-8")
+    charts_js_path = Path(str(assets_dir.joinpath("report_charts.js")))
+    charts_js = charts_js_path.read_text(encoding="utf-8")
+    assert template_html.splitlines()[1].strip() == "<!-- lens-report-v79 -->"
+
+    for css_tok in (
+        ".issue-badge",
+        ".issue-badge.critical",
+        ".issue-badge.warning",
+        ".tooltip.issue-tip",
+        ".issue-tip-title",
+        ".issue-tip-list",
+        ".issue-tip-dot",
+        'html[data-theme="light"] .issue-badge.critical',
+        'html[data-theme="light"] .issue-badge.warning',
+    ):
+        assert css_tok in template_html, f"Missing CSS selector {css_tok} in report_template.html"
+    assert ".issue-badge, .tooltip { display: none !important; }" in template_html
+
+    for js_fn in (
+        "normalizeSectionAlerts",
+        "buildReportSectionAlerts",
+        "resolveSectionAlerts",
+        "showIssueTip",
+        "issueBadge",
+    ):
+        assert js_fn in charts_js, f"Missing JS helper {js_fn} in report_charts.js"
+
+    node_bin = shutil.which("node")
+    if not node_bin:
+        pytest.skip("node not installed")
+
+    # 1. Bottleneck findings + t165 healed saturation + h-topology->h-overview fallback + explicit error_rate_slo
+    task_bottleneck = _make_task(
+        "00000077",
+        name="v76 Bottleneck Badges",
+        backend_options={"warmup_seconds": 10.0, "error_rate_slo": 1.0},
+    )
+    task_bottleneck.endpoint_mode = "deployment"
+    task_bottleneck.endpoint_deployment_name = "pd-deploy"
+    cs_bottleneck = {
+        "warmup_seconds": 10.0,
+        "duration_seconds": 60.0,
+        "buckets": [
+            {
+                "start_seconds": 10.0,
+                "end_seconds": 30.0,
+                "mid_seconds": 20.0,
+                "throughput_rps": 5.0,
+                "goodput_rps": 4.9,
+                "ttft_ms": {"p50": 150.0, "mean": 180.0, "p90": 320.0},
+            }
+        ],
+        "windows": {
+            "full": {
+                "duration_seconds": 60.0,
+                "request_count": 300,
+                "successful_requests": 295,
+                "error_rate_pct": 1.71,
+                "slo_attainment_pct": 95.0,
+            },
+            "profiling": {
+                "duration_seconds": 50.0,
+                "request_count": 250,
+                "successful_requests": 246,
+                "error_rate_pct": 1.71,
+                "slo_attainment_pct": 95.0,
+            },
+        },
+    }
+    st_bottleneck = {
+        "available": True,
+        "status": "available",
+        "summary": {
+            "host_cpu_usage_percent": {"mean": 72.0, "max": 92.4},
+            "kv_offload_lookup_latency_p95_ms": {"mean": 31.2, "p95": 31.2},
+        },
+        "series": [{"t": 15.0, "kv_cache_usage_percent": 35.0}],
+    }
+    forensics_bottleneck = {
+        "verdict": {
+            "code": "gateway_overhead",
+            "severity": "critical",
+            "label": "External Gateway Overhead",
+            "attainment_pct": 95.0,
+        },
+        "routing_vs_cache": {"epp_expected_hit_pct": 88.9, "vllm_actual_hit_pct": 38.7, "gap_pct": 50.2},
+        "timeline_buckets": [
+            {
+                "bucket_index": 0,
+                "start_seconds": 10.0,
+                "end_seconds": 20.0,
+                "role": "prefill",
+                "state": "error",
+                "failed_requests": 1,
+                "total_requests": 40,
+                "running": 2,
+                "waiting": 0,
+                "running_source": "burst_reconciled",
+            },
+            {
+                "bucket_index": 0,
+                "start_seconds": 10.0,
+                "end_seconds": 20.0,
+                "role": "decode",
+                "state": "healthy",
+                "failed_requests": 0,
+                "total_requests": 40,
+                "running": 4,
+                "waiting": 0,
+            },
+        ],
+        "findings": [
+            {
+                "severity": "critical",
+                "code": "ttft_gateway_overhead",
+                "title": "External Gateway accounted for 40.4% of TTFT",
+                "anchor": "s-ttft-decomp",
+                "value": "40.4% (162 ms)",
+            },
+            {
+                "severity": "warning",
+                "code": "stage_dominance",
+                "title": "Decode (D) Time accounted for 96.0% of E2E latency",
+                "anchor": "s-latency",
+                "metric": "decode_share_of_e2e_pct",
+                "role": "decode",
+                "value": "96.0% (9644 ms)",
+            },
+            {
+                "severity": "warning",
+                "code": "cache_miss_gap",
+                "title": "EPP predicted prefix cache hit rate exceeded vLLM actual prefix cache hit rate",
+                "anchor": "s-routing",
+                "value": "50.2%",
+            },
+            {
+                "severity": "warning",
+                "code": "pod_skew",
+                "title": "Uneven request distribution across Prefill (P) pods",
+                "anchor": "s-pods",
+                "role": "prefill",
+                "value": "1.69x",
+                "evidence": ["Prefill split (N=2): 84%/16% (1.69x max/min)"],
+            },
+            {
+                "severity": "warning",
+                "code": "error_rate",
+                "title": "Failed or timed-out requests observed",
+                "anchor": "r-errors",
+                "value": "1.71%",
+            },
+        ],
+    }
+    html_bottleneck = render_html_report(
+        task_bottleneck,
+        client_series=cs_bottleneck,
+        server_telemetry=st_bottleneck,
+        forensics=forensics_bottleneck,
+    )
+    assert "<!-- lens-report-v79 -->" in html_bottleneck
+
+    # 2. Pure data sanity anomalies (zero critical/warning findings)
+    task_sanity = _make_task("00000078", name="v76 Data Sanity Anomalies")
+    cs_sanity = {
+        "warmup_seconds": 10.0,
+        "duration_seconds": 60.0,
+        "buckets": cs_bottleneck["buckets"],
+        "windows": {
+            "warmup": {"duration_seconds": 10.0, "ttft_ms": {"p50": 500.0}},
+            "profiling": {
+                "duration_seconds": 50.0,
+                "request_count": 200,
+                "successful_requests": 200,
+                "error_rate_pct": 0.0,
+                "slo_attainment_pct": 62.4,
+                "drift_ms": {"p95": 320.0},
+                "ttft_ms": {"p50": 200.0},
+            },
+            "full": {
+                "duration_seconds": 60.0,
+                "request_count": 220,
+                "successful_requests": 220,
+                "error_rate_pct": 0.0,
+                "slo_attainment_pct": 62.4,
+                "drift_ms": {"p95": 320.0},
+            },
+        },
+    }
+    st_sanity = {
+        "available": True,
+        "status": "available",
+        "skipped_metrics": ["vllm:e2e_request_latency_seconds"],
+        "summary": {
+            "kv_cache_usage_percent": {"mean": 75.0, "max": 96.2},
+            "vllm_preemptions_total": {"max": 3},
+            "host_memory_usage_percent": {"mean": 81.0, "max": 96.5},
+            "gpu_temperature_celsius": {"mean": 78.0, "max": 93.0},
+        },
+        "derived": {"token_flow": {"recomputed_pct": 22.5}},
+        "series": [{"t": 15.0, "kv_cache_usage_percent": 96.2}],
+    }
+    forensics_sanity = {
+        "verdict": {"code": "healthy", "severity": "healthy", "label": "Healthy", "attainment_pct": 62.4},
+        "ttft_decomposition": {"mean": {"ttft_skew_ms": -24.0, "server_ttft_clamped": True}},
+        "stage_latency_breakdown": {"mean": {"server_ttft_ms": 420.0, "server_e2e_ms": 380.0}},
+        "pod_skew": {
+            "skew_ratio": 2.0,
+            "pods": [
+                {"pod": "worker-0", "role": "worker", "request_rate_rps": 4.0, "running_mean": 2.0},
+                {"pod": "worker-1", "role": "worker", "request_rate_rps": 0.0, "running_mean": 0.0},
+            ],
+        },
+        "nixl_bandwidth": {
+            "available": True,
+            "summary": {"failed_transfers_total": 2, "failed_notifications_total": 0, "expired_requests_total": 0},
+            "transport_signal": {"kernel_net_to_nixl_ratio": 0.72, "nixl_mean_gbps": 1.2},
+        },
+        "findings": [],
+    }
+    html_sanity = render_html_report(
+        task_sanity,
+        client_series=cs_sanity,
+        server_telemetry=st_sanity,
+        forensics=forensics_sanity,
+    )
+
+    # 3. Healthy scenario -> ZERO issue badges anywhere
+    task_healthy = _make_task("00000079", name="v76 Healthy Baseline")
+    cs_healthy = {
+        "warmup_seconds": 10.0,
+        "duration_seconds": 60.0,
+        "buckets": cs_bottleneck["buckets"],
+        "windows": {
+            "warmup": {"duration_seconds": 10.0, "ttft_ms": {"p50": 110.0}},
+            "profiling": {
+                "duration_seconds": 50.0,
+                "request_count": 200,
+                "successful_requests": 200,
+                "error_rate_pct": 0.0,
+                "slo_attainment_pct": 99.5,
+                "drift_ms": {"p95": 12.0},
+                "ttft_ms": {"p50": 100.0},
+            },
+            "full": {
+                "duration_seconds": 60.0,
+                "request_count": 220,
+                "successful_requests": 220,
+                "error_rate_pct": 0.0,
+                "slo_attainment_pct": 99.5,
+                "drift_ms": {"p95": 12.0},
+            },
+        },
+    }
+    st_healthy = {
+        "available": True,
+        "status": "available",
+        "summary": {
+            "kv_cache_usage_percent": {"mean": 42.0, "max": 58.0},
+            "host_cpu_usage_percent": {"mean": 35.0, "max": 48.0},
+            "host_memory_usage_percent": {"mean": 40.0, "max": 52.0},
+            "gpu_utilization_percent": {"mean": 65.0, "max": 82.0},
+            "gpu_temperature_celsius": {"mean": 62.0, "max": 68.0},
+        },
+        "series": [{"t": 15.0, "kv_cache_usage_percent": 42.0}],
+    }
+    forensics_healthy = {
+        "verdict": {"code": "healthy", "severity": "healthy", "label": "Healthy", "attainment_pct": 99.5},
+        "findings": [
+            {
+                "severity": "healthy",
+                "code": "healthy",
+                "title": "No significant bottlenecks detected",
+                "anchor": "o-verdict",
+            }
+        ],
+    }
+    html_healthy = render_html_report(
+        task_healthy,
+        client_series=cs_healthy,
+        server_telemetry=st_healthy,
+        forensics=forensics_healthy,
+    )
+
+    vm_harness = r"""
+const fs = require("fs");
+const vm = require("vm");
+const assert = require("assert");
+const chartsJs = fs.readFileSync(process.argv[1], "utf8");
+const cases = JSON.parse(fs.readFileSync(0, "utf8"));
+
+function makeNode(tag) {
+  const node = {
+    tagName: tag.toUpperCase(),
+    id: "",
+    children: [],
+    attributes: {},
+    style: {},
+    className: "",
+    textContent: "",
+    parentNode: null,
+    listeners: {},
+    classList: {
+      add(...clsList) {
+        const cur = new Set((node.className || "").split(/\s+/).filter(Boolean));
+        for (const c of clsList) if (c) cur.add(c);
+        node.className = Array.from(cur).join(" ");
+      },
+      remove(...clsList) {
+        const rm = new Set(clsList);
+        node.className = (node.className || "").split(/\s+/).filter((c) => c && !rm.has(c)).join(" ");
+      },
+      toggle(c, force) {
+        const cur = new Set((node.className || "").split(/\s+/).filter(Boolean));
+        const has = cur.has(c);
+        const next = force === undefined ? !has : Boolean(force);
+        if (next) cur.add(c);
+        else cur.delete(c);
+        node.className = Array.from(cur).join(" ");
+        return next;
+      },
+      contains(c) { return (node.className || "").split(/\s+/).includes(c); },
+    },
+    setAttribute(k, v) {
+      this.attributes[k] = String(v);
+      if (k === "class") this.className = String(v);
+      if (k === "id") this.id = String(v);
+    },
+    getAttribute(k) {
+      if (k === "id" && this.id) return String(this.id);
+      if (k === "class" && this.className) return String(this.className);
+      return Object.prototype.hasOwnProperty.call(this.attributes, k) ? this.attributes[k] : null;
+    },
+    appendChild(child) {
+      if (child != null) {
+        if (typeof child === "string") {
+          const t = makeNode("#text");
+          t.textContent = child;
+          t.parentNode = this;
+          this.children.push(t);
+        } else {
+          child.parentNode = this;
+          this.children.push(child);
+        }
+      }
+      return child;
+    },
+    append(...items) { for (const i of items) if (i != null) this.appendChild(i); },
+    replaceChildren(...items) { this.children = []; this.append(...items); },
+    addEventListener(evt, fn) { (this.listeners[evt] = this.listeners[evt] || []).push(fn); },
+    dispatch(evt, evObj) {
+      for (const fn of this.listeners[evt] || []) fn(evObj || { target: this, stopPropagation() {}, preventDefault() {} });
+    },
+    blur() {},
+    querySelectorAll() { return []; },
+    querySelector() { return null; },
+    getBoundingClientRect() { return { left: 100, top: 100, width: 16, height: 16, right: 116, bottom: 116 }; },
+  };
+  return node;
+}
+function findAll(root, pred, out = []) {
+  if (!root || typeof root !== "object") return out;
+  if (pred(root)) out.push(root);
+  for (const ch of root.children || []) findAll(ch, pred, out);
+  return out;
+}
+function hasClass(node, cls) {
+  const cn = node.className || node.getAttribute("class") || "";
+  return cn.split(/\s+/).includes(cls);
+}
+function nodeText(node) {
+  if (!node || typeof node !== "object") return "";
+  const self = node.textContent ? [node.textContent] : [];
+  return self.concat((node.children || []).map(nodeText)).join(" ").replace(/\s+/g, " ").trim();
+}
+function sectionBadge(root, secId) {
+  const sec = findAll(root, (n) => n.getAttribute("id") === secId)[0];
+  assert(sec, `Missing section #${secId}`);
+  const titleEl = findAll(sec, (n) => hasClass(n, "section-title"))[0];
+  assert(titleEl, `Missing .section-title in #${secId}`);
+  return findAll(titleEl, (n) => n.getAttribute("data-chart-alert") !== null)[0] || null;
+}
+
+async function runCase(payload) {
+  const ids = {
+    "chart-tooltip": makeNode("div"),
+    "report-root": makeNode("main"),
+    "report-title": makeNode("span"),
+    "report-meta": makeNode("div"),
+    "status-badges": makeNode("span"),
+    "lens-report-data": (() => { const s = makeNode("script"); s.textContent = JSON.stringify(payload); return s; })(),
+    "sidebar-toggle": makeNode("button"),
+    "sidebar": makeNode("aside"),
+    "theme-toggle": makeNode("button"),
+    "print-btn": makeNode("button"),
+    "window-toggle": makeNode("div"),
+    "nav-list": makeNode("nav"),
+  };
+  const doc = {
+    documentElement: makeNode("html"),
+    body: makeNode("body"),
+    createElement: (t) => makeNode(t),
+    createElementNS: (_ns, t) => makeNode(t),
+    createTextNode: (t) => { const n = makeNode("#text"); n.textContent = String(t); return n; },
+    getElementById: (id) => ids[id] || makeNode("div"),
+    querySelectorAll: () => [],
+  };
+  const ctx = {
+    document: doc,
+    window: { devicePixelRatio: 1, innerWidth: 1280, innerHeight: 800, scrollY: 0, addEventListener() {}, print() {} },
+    getComputedStyle: () => ({ getPropertyValue: () => "#93a4bd" }),
+    navigator: {},
+    TextDecoder, Uint8Array,
+    atob: (s) => Buffer.from(s, "base64").toString("binary"),
+    URL, Blob, Response,
+    DecompressionStream: globalThis.DecompressionStream,
+    ResizeObserver: undefined,
+    requestAnimationFrame: (fn) => fn(),
+    setTimeout, clearTimeout, console,
+    Math, Number, String, Array, Object, JSON, Set, Map, RegExp, Date, Error, Promise,
+    isFinite, parseFloat, parseInt,
+  };
+  ctx.window.document = doc;
+  vm.runInNewContext(chartsJs, ctx);
+  await new Promise((r) => setTimeout(r, 20));
+  return { root: ids["report-root"], tooltip: ids["chart-tooltip"] };
+}
+
+(async () => {
+  // 1. Bottleneck scenario
+  const { root: r1, tooltip: t1 } = await runCase(cases.bottleneck);
+  const expectedBottleneck = {
+    "o-perf": "critical",
+    "o-thr": "warning",
+    "s-ttft-decomp": "critical",
+    "s-latency": "warning",
+    "s-saturation": "warning",
+    "s-routing": "warning",
+    "s-pods": "warning",
+    "dt-offload": "warning",
+    "r-errors": "warning",
+    "y-cpu": "warning",
+    "h-overview": "warning",
+  };
+  for (const [secId, sev] of Object.entries(expectedBottleneck)) {
+    const b = sectionBadge(r1, secId);
+    assert(b, `Expected alert badge on #${secId}`);
+    assert.strictEqual(b.getAttribute("data-chart-alert"), sev, `Unexpected severity on #${secId}`);
+    assert(hasClass(b, "issue-badge") && hasClass(b, sev), `Missing issue-badge classes on #${secId}`);
+  }
+  assert.strictEqual(sectionBadge(r1, "o-conc"), null, "Healthy #o-conc should have no badge");
+  assert.strictEqual(sectionBadge(r1, "s-cache"), null, "Healthy #s-cache should have no badge");
+
+  // Hover + Escape tooltip assertions (including engine-neutrality and concise bullets)
+  const decompBadge = sectionBadge(r1, "s-ttft-decomp");
+  decompBadge.dispatch("mouseenter", { clientX: 200, clientY: 160 });
+  assert.strictEqual(t1.style.display, "block");
+  assert(hasClass(t1, "issue-tip"), "Tooltip should carry .issue-tip");
+  const tipItems = findAll(t1, (n) => hasClass(n, "issue-tip-item")).map(nodeText);
+  assert.deepStrictEqual(tipItems, ["External Gateway: 40.4% of TTFT (162 ms)"]);
+  decompBadge.dispatch("keydown", { key: "Escape" });
+  assert.strictEqual(t1.style.display, "none");
+
+  const satBadge = sectionBadge(r1, "s-saturation");
+  satBadge.dispatch("focus", {});
+  const satItems = findAll(t1, (n) => hasClass(n, "issue-tip-item")).map(nodeText);
+  assert.deepStrictEqual(satItems, ["Scrape gauge missed short prefill bursts; peak reconciled"]);
+
+  const routingBadge = sectionBadge(r1, "s-routing");
+  routingBadge.dispatch("focus", {});
+  const routingItems = findAll(t1, (n) => hasClass(n, "issue-tip-item")).map(nodeText);
+  assert.deepStrictEqual(routingItems, ["Cache hit gap: 50.2% (EPP 88.9% vs actual 38.7%)"]);
+
+  const errBadge = sectionBadge(r1, "r-errors");
+  errBadge.dispatch("focus", {});
+  const errItems = findAll(t1, (n) => hasClass(n, "issue-tip-item")).map(nodeText);
+  assert.deepStrictEqual(errItems, ["Error rate: 1.71% (exceeds 1.0% SLO)"]);
+
+  // Verify every rendered badge tooltip has <= 5 bullets, <= 90 chars, and zero engine-name leaks
+  for (const badge of findAll(r1, (n) => n.getAttribute("data-chart-alert") !== null)) {
+    badge.dispatch("focus", {});
+    const items = findAll(t1, (n) => hasClass(n, "issue-tip-item")).map(nodeText);
+    assert(items.length >= 1 && items.length <= 5, `Unexpected item count ${items.length}`);
+    for (const msg of items) {
+      assert(msg.length <= 90, `Bullet exceeds 90 chars: ${msg}`);
+      assert(!/\bvllm\b/i.test(msg), `Engine-name leak in bullet: ${msg}`);
+    }
+  }
+
+  // 2. Data sanity anomalies scenario
+  const { root: r2 } = await runCase(cases.sanity);
+  const expectedSanity = {
+    "s-ttft-decomp": "warning",
+    "s-latency": "critical",
+    "s-pods": "critical",
+    "s-cache": "critical",
+    "s-evict": "warning",
+    "s-kvreuse": "warning",
+    "dt-nixl": "critical",
+    "dt-network": "warning",
+    "o-thr": "warning",
+    "o-cold": "warning",
+    "o-power": "critical",
+    "s-power": "critical",
+    "y-power": "critical",
+    "y-mem-disk": "critical",
+    "r-fidelity": "warning",
+    "w-conc": "warning",
+  };
+  for (const [secId, sev] of Object.entries(expectedSanity)) {
+    const b = sectionBadge(r2, secId);
+    assert(b, `Expected sanity alert badge on #${secId}`);
+    assert.strictEqual(b.getAttribute("data-chart-alert"), sev, `Unexpected sanity severity on #${secId}`);
+  }
+
+  // 3. Healthy scenario -> ZERO alert badges anywhere
+  const { root: r3 } = await runCase(cases.healthy);
+  const healthyBadges = findAll(r3, (n) => n.getAttribute("data-chart-alert") !== null);
+  assert.strictEqual(healthyBadges.length, 0, `Healthy report must emit 0 alert badges, got ${healthyBadges.length}`);
+
+  // 4. Direct helper unit checks: dedup + severity upgrade + cap 5 + <= 90 chars + vLLM scrub + chartCard 6th arg
+  const directHarness = chartsJs.replace(
+    /\}\)\(\);\s*$/,
+    `
+    const norm = normalizeSectionAlerts([
+      { severity: "warning", message: "vLLM cache hit gap: 45%", key: "dup_k" },
+      { severity: "critical", message: "Duplicate should upgrade severity only", key: "dup_k" },
+      { severity: "warning", message: "W1" },
+      { severity: "warning", message: "W2" },
+      { severity: "warning", message: "W3" },
+      { severity: "critical", message: "Very long bullet " + "x".repeat(120) },
+      { severity: "warning", message: "Dropped 6th item" },
+    ]);
+    assert.strictEqual(norm.length, 5);
+    assert.strictEqual(norm[0].severity, "critical");
+    assert.strictEqual(norm[0].message, "engine cache hit gap: 45%");
+    assert.strictEqual(norm[1].severity, "critical");
+    assert(norm[1].message.length <= 90 && norm[1].message.endsWith("..."));
+
+    const cardNode = chartCard("Sub-Chart", makeNode("div"), null, null, null, [
+      { severity: "warning", message: "vLLM queue spike" },
+    ]);
+    const cardBadge = findAll(cardNode, (n) => n.getAttribute("data-chart-alert") !== null)[0];
+    assert(cardBadge, "chartCard 6th arg should render .issue-badge");
+    assert.strictEqual(cardBadge.getAttribute("data-chart-alert"), "warning");
+    cardBadge.dispatch("focus", {});
+    const cardTipItems = findAll(tooltip, (n) => hasClass(n, "issue-tip-item")).map(nodeText);
+    assert.strictEqual(cardTipItems.length, 1);
+    assert.strictEqual(cardTipItems[0], "engine queue spike");
+
+    // Edge cases: empty server_telemetry must not trigger h-topology; allocated_accelerators alone without GPU metrics still triggers h-topology;
+    // stage_dominance non-prefill labels; error_rate fallback + SLO; pod_skew role-aware split + both; scrubAlertText; tab fallback; dt-offload series lookupP95; slb p90 clamped
+    const clientOnlyAlerts = buildReportSectionAlerts({
+      task: { endpoint_mode: "deployment", endpoint_deployment_name: "dep-1" },
+      server_telemetry: {},
+      forensics: {
+        stage_latency_breakdown: { p90: { server_ttft_clamped: true } },
+        findings: [
+          { severity: "warning", code: "stage_dominance", title: "Queue Wait dominated", metric: "queue_share_of_e2e_pct", value: "55.0% (400 ms)" },
+          { severity: "warning", code: "pod_skew", role: "decode", value: "2.1x", evidence: ["Prefill split: 52%/48%", "Decode split (N=2): 80%/20%"] },
+          { severity: "warning", code: "custom_unmapped_issue", tab: "workload", title: "sglang: --kv-cache-metrics-sample=0.1 active", value: "trtllm" },
+        ],
+      },
+      client_series: {
+        windows: { profiling: { request_count: 100, failed_requests: 3 } },
+      },
+    }, "profiling");
+    assert.strictEqual(clientOnlyAlerts["h-topology"], undefined);
+    assert.strictEqual(clientOnlyAlerts["s-ttft-decomp"][0].message, "Server TTFT histogram hit 10 s ceiling; tail clamped");
+    assert.strictEqual(clientOnlyAlerts["s-latency"][0].message, "Queue Wait: 55.0% of E2E (400 ms)");
+    assert.strictEqual(clientOnlyAlerts["s-pods"][0].message, "Decode pod skew: 2.1x (80% vs 20%)");
+    assert.strictEqual(clientOnlyAlerts["w-conc"][0].message, "KV sample flag active (engine)");
+    assert.strictEqual(clientOnlyAlerts["r-errors"][0].message, "Error rate: 3.00% of requests");
+
+    const allocOnlyAlerts = buildReportSectionAlerts({
+      task: { endpoint_mode: "deployment", endpoint_deployment_name: "dep-1", backend_options: { error_rate_slo: 1.0 } },
+      server_telemetry: {
+        available: true,
+        status: "available",
+        per_node: [{ node: "n0", allocated_accelerators: 4 }],
+        series: [{ t: 10, kv_offload_lookup_latency_p95_ms: 40 }],
+      },
+      client_series: {
+        windows: { profiling: { request_count: 100, failed_requests: 3 } },
+      },
+      forensics: {},
+    }, "profiling");
+    assert.strictEqual(allocOnlyAlerts["h-topology"][0].message, "Accelerator telemetry unavailable");
+    assert.strictEqual(allocOnlyAlerts["dt-offload"][0].message, "KV offload lookup latency P95: 40.0 ms");
+    assert.strictEqual(allocOnlyAlerts["r-errors"][0].message, "Error rate: 3.00% (exceeds 1.0% SLO)");
+  })();`
+  );
+  const directIds = {
+    "chart-tooltip": makeNode("div"),
+    "report-root": makeNode("main"),
+    "report-title": makeNode("span"),
+    "report-meta": makeNode("div"),
+    "status-badges": makeNode("span"),
+    "lens-report-data": (() => { const s = makeNode("script"); s.textContent = JSON.stringify(cases.bottleneck); return s; })(),
+    "sidebar-toggle": makeNode("button"),
+    "sidebar": makeNode("aside"),
+    "theme-toggle": makeNode("button"),
+    "print-btn": makeNode("button"),
+    "window-toggle": makeNode("div"),
+    "nav-list": makeNode("nav"),
+  };
+  const directDoc = {
+    documentElement: makeNode("html"),
+    body: makeNode("body"),
+    createElement: (t) => makeNode(t),
+    createElementNS: (_ns, t) => makeNode(t),
+    createTextNode: (t) => { const n = makeNode("#text"); n.textContent = String(t); return n; },
+    getElementById: (id) => directIds[id] || makeNode("div"),
+    querySelectorAll: () => [],
+  };
+  const directCtx = {
+    document: directDoc,
+    window: { devicePixelRatio: 1, innerWidth: 1280, innerHeight: 800, scrollY: 0, addEventListener() {}, print() {} },
+    getComputedStyle: () => ({ getPropertyValue: () => "#93a4bd" }),
+    navigator: {},
+    TextDecoder, Uint8Array,
+    atob: (s) => Buffer.from(s, "base64").toString("binary"),
+    URL, Blob, Response,
+    DecompressionStream: globalThis.DecompressionStream,
+    ResizeObserver: undefined,
+    requestAnimationFrame: (fn) => fn(),
+    setTimeout, clearTimeout, console,
+    Math, Number, String, Array, Object, JSON, Set, Map, RegExp, Date, Error, Promise,
+    isFinite, parseFloat, parseInt,
+    assert, makeNode, findAll, hasClass, nodeText,
+    tooltip: directIds["chart-tooltip"],
+  };
+  directCtx.window.document = directDoc;
+  vm.runInNewContext(directHarness, directCtx);
+})().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});
+"""
+    proc = subprocess.run(
+        [node_bin, "-e", vm_harness, str(charts_js_path)],
+        input=json.dumps(
+            {
+                "bottleneck": _extract_embedded_report_json(html_bottleneck),
+                "sanity": _extract_embedded_report_json(html_sanity),
+                "healthy": _extract_embedded_report_json(html_healthy),
+            }
+        ),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, (
+        f"Node v76 alert-badge validation failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+    )
+
+
+def test_html_report_v77_hardware_topology_layout_and_tiles(sim_env: Path) -> None:
+    """v77 offline report aligns topology trunks/grids/drops, adds RC box & connectors, and renders 3-row device/NIC tiles."""
+    import importlib.resources
+    import shutil
+    import subprocess
+
+    from llm_d_lens.simulation.reporting import builder as report_builder
+    from llm_d_lens.simulation.reporting.builder import render_html_report
+
+    assert report_builder.REPORT_TEMPLATE_VERSION_MARKER == "<!-- lens-report-v79 -->"
+    assets_dir = importlib.resources.files("llm_d_lens.simulation.reporting").joinpath("assets")
+    template_html = assets_dir.joinpath("report_template.html").read_text(encoding="utf-8")
+    charts_js_path = Path(str(assets_dir.joinpath("report_charts.js")))
+    assert template_html.splitlines()[1].strip() == "<!-- lens-report-v79 -->"
+
+    # 1. CSS checks: RC box card, centered RC header, CSS Grid children (no cols-wrap flex), 1180px media query, fabric drop grid, dark/light tokens
+    for css_tok in ("--topo-pci-box-bg:", "--topo-pci-box-border:"):
+        assert template_html.count(css_tok) >= 2, f"Missing dark/light CSS var {css_tok}"
+    rc_block_match = re.search(r"\.topo-rc-block\s*\{([^}]*)\}", template_html, re.DOTALL)
+    assert rc_block_match is not None
+    rc_block_css = rc_block_match.group(1)
+    for expected_prop in (
+        "background: var(--topo-pci-box-bg);",
+        "border: 1px solid var(--topo-pci-box-border);",
+        "border-radius: 7px;",
+        "padding: 9px;",
+    ):
+        assert expected_prop in rc_block_css, f"Missing {expected_prop} in .topo-rc-block"
+    assert ".topo-rc-children.cols-wrap" not in template_html
+    assert ".topo-fabric-drop-row.cols-2" in template_html
+    drop_row_match = re.search(r"\.topo-fabric-drop-row\s*\{([^}]*)\}", template_html, re.DOTALL)
+    assert drop_row_match is not None and "overflow: hidden;" in drop_row_match.group(1)
+    assert "@media (max-width: 1180px)" in template_html
+
+    # 2. Case A: 2-NUMA node with 2 stacked RCs in NUMA 0, 3 children in RC0 (2 GPUs + 1 NIC), 5 children in RC1 -> capped at 2 cols
+    html_dual_numa = render_html_report(
+        _make_task("00000077", name="v77 Dual NUMA Topology"),
+        client_series=_sample_client_series(),
+        server_telemetry={
+            "available": True,
+            "status": "available",
+            "topology_mode": "disaggregated",
+            "hardware_profile": {"id": "custom-xpu", "display_name": "Custom XPU", "metric_group": "XPU"},
+            "per_node": [
+                {
+                    "node": "dual-numa-0",
+                    "roles": ["prefill"],
+                    "numa_nodes": 2,
+                    "allocated_accelerators": 6,
+                    "accelerator_capacity": 7,
+                    "accelerator_model": "Custom-XPU-128G",
+                    "devices": [
+                        {
+                            "device_id": "xpu-0",
+                            "pci_bdf": "0000:1a:00.0",
+                            "pci_link_gen": 5,
+                            "pci_lanes": 8,
+                            "numa_node": 0,
+                            "model": "Custom-XPU-128G",
+                            "allocated": True,
+                            "role": "prefill",
+                        },
+                        {
+                            "device_id": "xpu-1",
+                            "pci_bdf": "0000:1b:00.0",
+                            "pci_link_gen": 5,
+                            "pci_lanes": 8,
+                            "numa_node": 0,
+                            "model": "Custom-XPU-128G",
+                            "allocated": True,
+                            "role": "prefill",
+                        },
+                        {
+                            "device_id": "xpu-2",
+                            "pci_bdf": "0000:3a:00.0",
+                            "pci_link_gen": 5,
+                            "pci_lanes": 8,
+                            "numa_node": 0,
+                            "model": "Custom-XPU-128G",
+                            "allocated": True,
+                            "role": "prefill",
+                        },
+                        {
+                            "device_id": "xpu-3",
+                            "pci_bdf": "0000:3b:00.0",
+                            "pci_link_gen": 5,
+                            "pci_lanes": 8,
+                            "numa_node": 0,
+                            "model": "Custom-XPU-128G",
+                            "allocated": True,
+                            "role": "prefill",
+                        },
+                        {
+                            "device_id": "xpu-4",
+                            "pci_bdf": "0000:3c:00.0",
+                            "pci_link_gen": 5,
+                            "pci_lanes": 8,
+                            "numa_node": 0,
+                            "model": "Custom-XPU-128G",
+                            "allocated": True,
+                            "role": "prefill",
+                        },
+                        {
+                            "device_id": "xpu-5",
+                            "pci_bdf": "0000:3d:00.0",
+                            "pci_link_gen": 5,
+                            "pci_lanes": 8,
+                            "numa_node": 0,
+                            "model": "Custom-XPU-128G",
+                            "allocated": True,
+                            "role": "prefill",
+                        },
+                        {
+                            "device_id": "xpu-6",
+                            "pci_bdf": "0000:9a:00.0",
+                            "pci_link_gen": 5,
+                            "pci_lanes": 8,
+                            "numa_node": 1,
+                            "model": "Custom-XPU-128G",
+                            "allocated": False,
+                        },
+                    ],
+                    "network_interfaces": [
+                        {
+                            "device": "mlx5_0",
+                            "ib_device": "mlx5_0",
+                            "hca_type": "MT4129",
+                            "rdma": True,
+                            "up": True,
+                            "speed_gbps": 400.0,
+                            "mtu_bytes": 9000,
+                            "pci_bdf": "0000:1c:00.0",
+                            "numa_node": 0,
+                            "rdma_rx_bytes_per_second": {"mean": 1.15e8, "max": 2.0e8},
+                        },
+                        {
+                            "device": "mlx5_1",
+                            "ib_device": "mlx5_1",
+                            "hca_type": "MT4129",
+                            "rdma": True,
+                            "up": True,
+                            "speed_gbps": 400.0,
+                            "mtu_bytes": 9000,
+                            "pci_bdf": "0000:3e:00.0",
+                            "numa_node": 0,
+                            "rdma_rx_bytes_per_second": {"mean": 1.15e8, "max": 2.0e8},
+                        },
+                    ],
+                }
+            ],
+            "series": [{"t": 0.0, "kv_cache_pct": 20.0}],
+        },
+        forensics={
+            "verdict": {"code": "healthy", "label": "Healthy"},
+            "nixl_bandwidth": {
+                "available": True,
+                "transport_signal": {"classification": "kernel_bypass_confirmed", "nixl_mean_gbps": 50.0},
+            },
+        },
+    )
+
+    # Case B: 1-NUMA multi-group (>3 groups) with >4 children in an RC -> up to 4 cols + visualCols=3 trunk
+    html_single_numa_multi_group = render_html_report(
+        _make_task("00000078", name="v77 Single NUMA & Multi Group"),
+        client_series=_sample_client_series(),
+        server_telemetry={
+            "available": True,
+            "status": "available",
+            "topology_mode": "aggregated",
+            "hardware_profile": {"id": "custom-xpu", "display_name": "Custom XPU", "metric_group": "XPU"},
+            "per_node": [
+                {
+                    "node": "single-5child",
+                    "roles": ["worker"],
+                    "numa_nodes": 1,
+                    "allocated_accelerators": 4,
+                    "accelerator_capacity": 4,
+                    "accelerator_model": "Custom-XPU-256G",
+                    "devices": [
+                        {
+                            "device_id": f"d{i}",
+                            "pci_bdf": f"0000:1{i}:00.0",
+                            "pci_link_gen": 5,
+                            "pci_lanes": 16,
+                            "model": "Custom-XPU-256G",
+                            "allocated": True,
+                            "role": "model-server",
+                        }
+                        for i in range(4)
+                    ],
+                    "network_interfaces": [
+                        {
+                            "device": "eth0",
+                            "up": True,
+                            "speed_gbps": 100.0,
+                            "mtu_bytes": 1500,
+                            "pci_bdf": "0000:15:00.0",
+                            "rx_bytes_per_second": {"mean": 5.0e8, "max": 8.0e8},
+                        },
+                    ],
+                },
+                {
+                    "node": "grp-2",
+                    "roles": ["prefill"],
+                    "numa_nodes": 1,
+                    "allocated_accelerators": 1,
+                    "accelerator_capacity": 1,
+                    "devices": [{"device_id": "p0", "allocated": True, "role": "prefill"}],
+                    "network_interfaces": [{"device": "eth0", "up": True, "rx_bytes_per_second": {"mean": 1.0e8}}],
+                },
+                {
+                    "node": "grp-3",
+                    "roles": ["decode"],
+                    "numa_nodes": 1,
+                    "allocated_accelerators": 1,
+                    "accelerator_capacity": 1,
+                    "devices": [{"device_id": "d0", "allocated": True, "role": "decode"}],
+                    "network_interfaces": [{"device": "eth0", "up": True, "rx_bytes_per_second": {"mean": 1.0e8}}],
+                },
+                {
+                    "node": "grp-4",
+                    "roles": ["worker"],
+                    "numa_nodes": 1,
+                    "allocated_accelerators": 2,
+                    "accelerator_capacity": 2,
+                    "devices": [{"device_id": "w0", "allocated": True}, {"device_id": "w1", "allocated": False}],
+                    "network_interfaces": [{"device": "eth0", "up": True, "rx_bytes_per_second": {"mean": 1.0e8}}],
+                },
+            ],
+            "series": [{"t": 0.0, "kv_cache_pct": 25.0}],
+        },
+        forensics={"verdict": {"code": "healthy", "label": "Healthy"}},
+    )
+
+    node_bin = shutil.which("node")
+    if not node_bin:
+        pytest.skip("node not installed")
+
+    vm_harness = r"""
+const fs = require("fs");
+const vm = require("vm");
+const assert = require("assert");
+const rawCharts = fs.readFileSync(process.argv[1], "utf8");
+const idx = rawCharts.lastIndexOf("})();");
+const chartsJs = rawCharts.slice(0, idx) + "\nglobalThis.__testExports = { buildHardwareTopologyModel };\n})();\n";
+const cases = JSON.parse(fs.readFileSync(0, "utf8"));
+
+function makeNode(tag) {
+  const node = {
+    tagName: tag.toUpperCase(),
+    children: [],
+    attributes: {},
+    listeners: {},
+    style: {},
+    textContent: "",
+    className: "",
+    parentNode: null,
+    classList: {
+      _owner: null,
+      add(c) { const s = new Set((this._owner.className || "").split(/\s+/).filter(Boolean)); s.add(c); this._owner.className = [...s].join(" "); },
+      remove(...cs) { const rm = new Set(cs); this._owner.className = (this._owner.className || "").split(/\s+/).filter((c) => c && !rm.has(c)).join(" "); },
+      toggle(c, f) { const s = new Set((this._owner.className || "").split(/\s+/).filter(Boolean)); const on = f === undefined ? !s.has(c) : Boolean(f); if (on) s.add(c); else s.delete(c); this._owner.className = [...s].join(" "); return on; },
+      contains(c) { return (this._owner.className || "").split(/\s+/).includes(c); },
+    },
+    setAttribute(k, v) { this.attributes[k] = String(v); if (k === "class") this.className = String(v); },
+    getAttribute(k) { if (k === "class" && this.className) return String(this.className); return Object.prototype.hasOwnProperty.call(this.attributes, k) ? this.attributes[k] : null; },
+    appendChild(child) {
+      if (child != null) {
+        if (typeof child === "string") { const t = makeNode("#text"); t.textContent = child; t.parentNode = this; this.children.push(t); }
+        else { child.parentNode = this; this.children.push(child); }
+      }
+      return child;
+    },
+    append(...items) { for (const i of items) if (i != null) this.appendChild(i); },
+    replaceChildren(...items) { this.children = []; this.append(...items); },
+    addEventListener(evt, fn) { (this.listeners[evt] = this.listeners[evt] || []).push(fn); },
+    dispatchEvent() {},
+    closest() { return null; },
+    querySelectorAll() { return []; },
+    querySelector() { return null; },
+    scrollIntoView() {},
+    getBoundingClientRect() { return { left: 0, top: 0, width: 640, height: 280, right: 640, bottom: 280 }; },
+  };
+  node.classList._owner = node;
+  return node;
+}
+function hasClass(node, cls) { return Boolean(node && typeof node.className === "string" && node.className.split(/\s+/).includes(cls)); }
+function findAll(root, pred, out = []) {
+  if (!root || typeof root !== "object") return out;
+  if (pred(root)) out.push(root);
+  for (const ch of root.children || []) findAll(ch, pred, out);
+  return out;
+}
+function nodeText(node) {
+  if (!node || typeof node !== "object") return "";
+  const self = node.textContent ? [node.textContent] : [];
+  return self.concat((node.children || []).map(nodeText)).join(" ").replace(/\s+/g, " ").trim();
+}
+async function runCase(payload) {
+  const reportRoot = makeNode("main");
+  const dataScript = makeNode("script");
+  dataScript.textContent = JSON.stringify(payload);
+  const ids = {
+    "chart-tooltip": makeNode("div"),
+    "report-root": reportRoot,
+    "report-title": makeNode("span"),
+    "report-meta": makeNode("div"),
+    "status-badges": makeNode("span"),
+    "lens-report-data": dataScript,
+    "sidebar-toggle": makeNode("button"),
+    "sidebar": makeNode("aside"),
+    "theme-toggle": makeNode("button"),
+    "print-btn": makeNode("button"),
+    "window-toggle": makeNode("div"),
+    "nav-list": makeNode("nav"),
+  };
+  const doc = {
+    documentElement: makeNode("html"),
+    body: makeNode("body"),
+    createElement: (t) => makeNode(t),
+    createElementNS: (_ns, t) => makeNode(t),
+    createTextNode: (t) => { const n = makeNode("#text"); n.textContent = String(t); return n; },
+    getElementById: (id) => ids[id] || makeNode("div"),
+    querySelectorAll: () => [],
+  };
+  const ctx = {
+    document: doc,
+    window: { devicePixelRatio: 1, innerWidth: 1280, innerHeight: 800, scrollY: 0, addEventListener() {}, print() {} },
+    getComputedStyle: () => ({ getPropertyValue: () => "#93a4bd" }),
+    navigator: {}, TextDecoder, Uint8Array,
+    atob: (s) => Buffer.from(s, "base64").toString("binary"),
+    URL, Blob, Response, DecompressionStream: globalThis.DecompressionStream,
+    ResizeObserver: undefined, requestAnimationFrame: (fn) => fn(),
+    setTimeout, clearTimeout, console,
+    Math, Number, String, Array, Object, JSON, Set, Map, RegExp, Date, Error, Promise,
+    isFinite, parseFloat, parseInt,
+  };
+  ctx.window.document = doc;
+  vm.runInNewContext(chartsJs, ctx);
+  await new Promise((r) => setTimeout(r, 20));
+  return { root: reportRoot, ex: ctx.__testExports };
+}
+
+(async () => {
+  // Case A: Dual-NUMA layout, centered trunk, inter-RC connector, 2-col cap, 3-row device & NIC tiles, dashed fabric drops
+  const resDual = await runCase(cases.dual);
+  const hwDual = resDual.root.children.find((n) => n.getAttribute("data-page") === "hardware");
+  const topoDual = findAll(hwDual, (n) => n.getAttribute("id") === "h-topology")[0];
+
+  // Centered control trunk (x1="50", y1="0", x2="50", y2="10") + class attribute properly set on SVG
+  const trunkSvg = findAll(topoDual, (n) => hasClass(n, "topo-control-trunk"))[0];
+  assert(trunkSvg, "Expected .topo-control-trunk with real class attribute");
+  const trunkLines = findAll(trunkSvg, (n) => n.tagName === "LINE");
+  assert.strictEqual(trunkLines[0].getAttribute("x1"), "50");
+  assert.strictEqual(trunkLines[0].getAttribute("x2"), "50");
+  assert.strictEqual(trunkLines[0].getAttribute("y2"), "10");
+  assert.strictEqual(trunkLines.length, 2, "1 group -> top stem + single drop");
+
+  // Inter-RC 8px connector inside NUMA 0 + vertical stems inside RCs
+  const connectors = findAll(topoDual, (n) => hasClass(n, "topo-rc-connector-svg"));
+  assert.strictEqual(connectors.length, 1, "Expected 1 inter-RC connector between stacked RC0 and RC1 in NUMA 0");
+  assert.strictEqual(connectors[0].getAttribute("height"), "8");
+  const stems = findAll(topoDual, (n) => hasClass(n, "topo-rc-stem-svg"));
+  assert.strictEqual(stems.length, 3, "Expected stem SVG in all 3 RCs");
+
+  // 2-NUMA caps .topo-rc-children at cols-2 and matches renderBranchSvg prong count
+  const rcsDual = findAll(topoDual, (n) => hasClass(n, "topo-rc-block"));
+  assert.strictEqual(rcsDual.length, 3);
+  const rc0Grid = findAll(rcsDual[0], (n) => hasClass(n, "topo-rc-children"))[0];
+  const rc1Grid = findAll(rcsDual[1], (n) => hasClass(n, "topo-rc-children"))[0];
+  const rc2Grid = findAll(rcsDual[2], (n) => hasClass(n, "topo-rc-children"))[0];
+  assert(hasClass(rc0Grid, "cols-2") && !hasClass(rc0Grid, "cols-wrap"), "3 children in 2-NUMA must cap at cols-2");
+  assert(hasClass(rc1Grid, "cols-2") && !hasClass(rc1Grid, "cols-wrap"), "5 children in 2-NUMA must cap at cols-2");
+  assert(hasClass(rc2Grid, "cols-1"), "1 child in 2-NUMA must use cols-1");
+
+  const rc0BranchDrops = findAll(findAll(rcsDual[0], (n) => hasClass(n, "topo-rc-branch-svg"))[0], (n) => n.tagName === "LINE").filter((l) => l.getAttribute("y2") === "18");
+  const rc1BranchDrops = findAll(findAll(rcsDual[1], (n) => hasClass(n, "topo-rc-branch-svg"))[0], (n) => n.tagName === "LINE").filter((l) => l.getAttribute("y2") === "18");
+  const rc2BranchDrops = findAll(findAll(rcsDual[2], (n) => hasClass(n, "topo-rc-branch-svg"))[0], (n) => n.tagName === "LINE").filter((l) => l.getAttribute("y2") === "18");
+  assert.deepStrictEqual(rc0BranchDrops.map((l) => l.getAttribute("x1")), ["25", "75"]);
+  assert.deepStrictEqual(rc1BranchDrops.map((l) => l.getAttribute("x1")), ["25", "75"]);
+  assert.deepStrictEqual(rc2BranchDrops.map((l) => l.getAttribute("x1")), ["50"]);
+
+  // 3-row device tile preserves BOTH dev.model AND pci_bdf · linkSpec + role pill
+  const allocTile0 = findAll(rcsDual[0], (n) => hasClass(n, "topo-accel-tile") && hasClass(n, "alloc"))[0];
+  assert.strictEqual(nodeText(findAll(allocTile0, (n) => hasClass(n, "topo-role-pill"))[0]), "P");
+  assert.strictEqual(nodeText(findAll(allocTile0, (n) => hasClass(n, "topo-accel-model"))[0]), "Custom-XPU-128G");
+  assert.strictEqual(nodeText(findAll(allocTile0, (n) => hasClass(n, "topo-accel-sub"))[0]), "0000:1a:00.0 · Gen5 ×8");
+
+  // 3-row NIC tile (head + meta + sub)
+  const nicTile0 = findAll(rcsDual[0], (n) => hasClass(n, "topo-nic-tile"))[0];
+  assert(nodeText(findAll(nicTile0, (n) => hasClass(n, "topo-nic-head"))[0]).includes("mlx5_0"));
+  assert.strictEqual(nodeText(findAll(nicTile0, (n) => hasClass(n, "topo-nic-meta"))[0]), "MT4129 · 400GbE · MTU 9,000");
+  assert.strictEqual(nodeText(findAll(nicTile0, (n) => hasClass(n, "topo-nic-sub"))[0]), "0.92 Gb/s");
+
+  // Grid-aligned .topo-fabric-drop-row matching .topo-numa-grid cols-2 with dashed SVG drop lines
+  const dropRow = findAll(topoDual, (n) => hasClass(n, "topo-fabric-drop-row"))[0];
+  assert(hasClass(dropRow, "cols-2"), "Expected .topo-fabric-drop-row.cols-2 matching 2 NUMA columns");
+  const dropSvgs = findAll(dropRow, (n) => hasClass(n, "topo-fabric-drop-svg"));
+  assert.strictEqual(dropSvgs.length, 2);
+  assert.strictEqual(findAll(dropSvgs[0], (n) => n.tagName === "LINE")[0].getAttribute("stroke-dasharray"), "5 3");
+
+  // Case B: 1-NUMA 5 children -> cols-4 + 4 prongs, and 4 groups -> visualCols=3 symmetric trunk
+  const resSingle = await runCase(cases.single);
+  const hwSingle = resSingle.root.children.find((n) => n.getAttribute("data-page") === "hardware");
+  const topoSingle = findAll(hwSingle, (n) => n.getAttribute("id") === "h-topology")[0];
+  const trunkMulti = findAll(topoSingle, (n) => hasClass(n, "topo-control-trunk"))[0];
+  const trunkMultiDrops = findAll(trunkMulti, (n) => n.tagName === "LINE").filter((l) => l.getAttribute("y2") === "20");
+  assert.strictEqual(trunkMultiDrops.length, 3, "4 groups must cap trunk drops at visualCols=3");
+  assert.deepStrictEqual(trunkMultiDrops.map((l) => l.getAttribute("x1")), ["16.67", "50", "83.33"]);
+
+  const single5Card = findAll(topoSingle, (n) => hasClass(n, "topo-card")).find((c) => nodeText(c).includes("single-5child"));
+  const rcGrid5 = findAll(single5Card, (n) => hasClass(n, "topo-rc-children"))[0];
+  assert(hasClass(rcGrid5, "cols-4") && !hasClass(rcGrid5, "cols-wrap"), "5 children in 1-NUMA must use cols-4 grid");
+  const rc5Drops = findAll(findAll(single5Card, (n) => hasClass(n, "topo-rc-branch-svg"))[0], (n) => n.tagName === "LINE").filter((l) => l.getAttribute("y2") === "18");
+  assert.deepStrictEqual(rc5Drops.map((l) => l.getAttribute("x1")), ["12.5", "37.5", "62.5", "87.5"]);
+  const wPill = findAll(single5Card, (n) => hasClass(n, "topo-role-pill"))[0];
+  assert.strictEqual(nodeText(wPill), "W");
+})().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});
+"""
+    proc = subprocess.run(
+        [node_bin, "-e", vm_harness, str(charts_js_path)],
+        input=json.dumps(
+            {
+                "dual": _extract_embedded_report_json(html_dual_numa),
+                "single": _extract_embedded_report_json(html_single_numa_multi_group),
+            }
+        ),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, f"Node v77 topology check failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+
+
+def test_html_report_v78_hardware_kv_capacity_numeric_rendering(sim_env: Path) -> None:
+    """v78 Hardware #h-cache renders numeric capacities, peak activity, and 0 B + node disk instead of Not configured."""
+    import importlib.resources
+    import shutil
+    import subprocess
+
+    from llm_d_lens.simulation.reporting import builder as report_builder
+    from llm_d_lens.simulation.reporting.builder import render_html_report
+
+    assert report_builder.REPORT_TEMPLATE_VERSION_MARKER == "<!-- lens-report-v79 -->"
+    assets_dir = importlib.resources.files("llm_d_lens.simulation.reporting").joinpath("assets")
+    template_html = assets_dir.joinpath("report_template.html").read_text(encoding="utf-8")
+    charts_js_path = Path(str(assets_dir.joinpath("report_charts.js")))
+    assert template_html.splitlines()[1].strip() == "<!-- lens-report-v79 -->"
+
+    gib = 1024**3
+    tib = 1024**4
+
+    html_enriched = render_html_report(
+        _make_task("00000079", name="v78 Enriched CPU KV + 0 B Disk"),
+        client_series=_sample_client_series(),
+        server_telemetry={
+            "available": True,
+            "status": "available",
+            "topology_mode": "disaggregated",
+            "per_node": [
+                {
+                    "node": "smc-18",
+                    "roles": ["prefill", "decode"],
+                    "filesystem_size_bytes": 4 * tib,
+                    "filesystem_avail_bytes": 2 * tib,
+                }
+            ],
+            "summary": {"cpu_cache_usage_percent": {"mean": 0.14, "max": 5.96}},
+            "cache_config": {
+                "hbm_capacity_tokens": 693504,
+                "effective_capacity_tokens": 693504,
+                "cpu_capacity_bytes": 32 * gib,
+                "cpu_capacity_per_replica_bytes": 8 * gib,
+                "cpu_capacity_replica_count": 4,
+                "cpu_capacity_source": "local_deployment_manifest",
+                "host_kv_configured": True,
+                "nvme_capacity_bytes": 0,
+                "disk_capacity_bytes": 0,
+                "nvme_kv_configured": False,
+            },
+            "series": [{"t": 0.0, "kv_cache_pct": 12.0}],
+        },
+    )
+    html_active_only = render_html_report(
+        _make_task("00000080", name="v78 Active Peak Fallback"),
+        client_series=_sample_client_series(),
+        server_telemetry={
+            "available": True,
+            "status": "available",
+            "summary": {"cpu_cache_usage_percent": {"mean": 1.5, "max": 9.679487}},
+            "cache_config": {
+                "hbm_capacity_tokens": 693504,
+                "effective_capacity_tokens": 693504,
+                "host_kv_configured": True,
+            },
+            "series": [{"t": 0.0, "kv_cache_pct": 15.0}],
+        },
+    )
+    html_disabled = render_html_report(
+        _make_task("00000081", name="v78 Both Disabled 0 B"),
+        client_series=_sample_client_series(),
+        server_telemetry={
+            "available": True,
+            "status": "available",
+            "cache_config": {
+                "hbm_capacity_tokens": 693504,
+                "effective_capacity_tokens": 693504,
+                "cpu_capacity_bytes": 0,
+                "nvme_capacity_bytes": 0,
+                "host_kv_configured": False,
+                "nvme_kv_configured": False,
+            },
+            "series": [{"t": 0.0, "kv_cache_pct": 10.0}],
+        },
+    )
+    html_disk = render_html_report(
+        _make_task("00000082", name="v78 Disk Bytes & Tokens"),
+        client_series=_sample_client_series(),
+        server_telemetry={
+            "available": True,
+            "status": "available",
+            "cache_config": {
+                "hbm_capacity_tokens": 100000,
+                "nvme_capacity_bytes": 0,
+                "disk_capacity_bytes": 64 * gib,
+                "nvme_capacity_tokens": 0,
+                "disk_capacity_tokens": 120000,
+                "nvme_kv_configured": True,
+            },
+            "series": [{"t": 0.0, "kv_cache_pct": 10.0}],
+        },
+    )
+    html_active_zero = render_html_report(
+        _make_task("00000083", name="v78 Active Zero Peak & Unreconciled Offload"),
+        client_series=_sample_client_series(),
+        server_telemetry={
+            "available": True,
+            "status": "available",
+            "summary": {"cpu_cache_usage_percent": {"mean": 0.0, "max": 0.0}},
+            "cache_config": {"hbm_capacity_tokens": 100000, "host_kv_configured": True},
+            "series": [{"t": 0.0, "kv_cache_pct": 10.0}],
+        },
+    )
+    html_unreconciled_offload = render_html_report(
+        _make_task("00000084", name="v78 Unreconciled Offload Rate"),
+        client_series=_sample_client_series(),
+        server_telemetry={
+            "available": True,
+            "status": "available",
+            "summary": {"kv_offload_bytes_per_second": {"mean": 512000.0, "max": 1048576.0}},
+            "cache_config": {"hbm_capacity_tokens": 100000},
+            "series": [{"t": 0.0, "kv_cache_pct": 10.0}],
+        },
+    )
+
+    node_bin = shutil.which("node")
+    if not node_bin:
+        pytest.skip("node not installed")
+
+    vm_harness = r"""
+const fs = require("fs");
+const vm = require("vm");
+const assert = require("assert");
+const chartsJs = fs.readFileSync(process.argv[1], "utf8");
+const cases = JSON.parse(fs.readFileSync(0, "utf8"));
+
+function makeNode(tag) {
+  const node = {
+    tagName: tag.toUpperCase(),
+    children: [],
+    attributes: {},
+    listeners: {},
+    style: {},
+    textContent: "",
+    className: "",
+    parentNode: null,
+    classList: {
+      _owner: null,
+      add(c) { const s = new Set((this._owner.className || "").split(/\s+/).filter(Boolean)); s.add(c); this._owner.className = [...s].join(" "); },
+      remove(...cs) { const rm = new Set(cs); this._owner.className = (this._owner.className || "").split(/\s+/).filter((c) => c && !rm.has(c)).join(" "); },
+      toggle(c, f) { const s = new Set((this._owner.className || "").split(/\s+/).filter(Boolean)); const on = f === undefined ? !s.has(c) : Boolean(f); if (on) s.add(c); else s.delete(c); this._owner.className = [...s].join(" "); return on; },
+      contains(c) { return (this._owner.className || "").split(/\s+/).includes(c); },
+    },
+    setAttribute(k, v) { this.attributes[k] = String(v); if (k === "class") this.className = String(v); },
+    getAttribute(k) { if (k === "class" && this.className) return String(this.className); return Object.prototype.hasOwnProperty.call(this.attributes, k) ? this.attributes[k] : null; },
+    appendChild(child) {
+      if (child != null) {
+        if (typeof child === "string") { const t = makeNode("#text"); t.textContent = child; t.parentNode = this; this.children.push(t); }
+        else { child.parentNode = this; this.children.push(child); }
+      }
+      return child;
+    },
+    append(...items) { for (const i of items) if (i != null) this.appendChild(i); },
+    replaceChildren(...items) { this.children = []; this.append(...items); },
+    addEventListener(evt, fn) { (this.listeners[evt] = this.listeners[evt] || []).push(fn); },
+    dispatchEvent() {},
+    closest() { return null; },
+    querySelectorAll() { return []; },
+    querySelector() { return null; },
+    scrollIntoView() {},
+    getBoundingClientRect() { return { left: 0, top: 0, width: 640, height: 280, right: 640, bottom: 280 }; },
+  };
+  node.classList._owner = node;
+  return node;
+}
+function hasClass(node, cls) { return Boolean(node && typeof node.className === "string" && node.className.split(/\s+/).includes(cls)); }
+function findAll(root, pred, out = []) {
+  if (!root || typeof root !== "object") return out;
+  if (pred(root)) out.push(root);
+  for (const ch of root.children || []) findAll(ch, pred, out);
+  return out;
+}
+function nodeText(node) {
+  if (!node || typeof node !== "object") return "";
+  const self = node.textContent ? [node.textContent] : [];
+  return self.concat((node.children || []).map(nodeText)).join(" ").replace(/\s+/g, " ").trim();
+}
+async function getHCacheTiles(payload) {
+  const reportRoot = makeNode("main");
+  const dataScript = makeNode("script");
+  dataScript.textContent = JSON.stringify(payload);
+  const ids = {
+    "chart-tooltip": makeNode("div"),
+    "report-root": reportRoot,
+    "report-title": makeNode("span"),
+    "report-meta": makeNode("div"),
+    "status-badges": makeNode("span"),
+    "lens-report-data": dataScript,
+    "sidebar-toggle": makeNode("button"),
+    "sidebar": makeNode("aside"),
+    "theme-toggle": makeNode("button"),
+    "print-btn": makeNode("button"),
+    "window-toggle": makeNode("div"),
+    "nav-list": makeNode("nav"),
+  };
+  const doc = {
+    documentElement: makeNode("html"),
+    body: makeNode("body"),
+    createElement: (t) => makeNode(t),
+    createElementNS: (_ns, t) => makeNode(t),
+    createTextNode: (t) => { const n = makeNode("#text"); n.textContent = String(t); return n; },
+    getElementById: (id) => ids[id] || makeNode("div"),
+    querySelectorAll: () => [],
+  };
+  const ctx = {
+    document: doc,
+    window: { devicePixelRatio: 1, innerWidth: 1280, innerHeight: 800, scrollY: 0, addEventListener() {}, print() {} },
+    getComputedStyle: () => ({ getPropertyValue: () => "#93a4bd" }),
+    navigator: {}, TextDecoder, Uint8Array,
+    atob: (s) => Buffer.from(s, "base64").toString("binary"),
+    URL, Blob, Response, DecompressionStream: globalThis.DecompressionStream,
+    ResizeObserver: undefined, requestAnimationFrame: (fn) => fn(),
+    setTimeout, clearTimeout, console,
+    Math, Number, String, Array, Object, JSON, Set, Map, RegExp, Date, Error, Promise,
+    isFinite, parseFloat, parseInt,
+  };
+  ctx.window.document = doc;
+  vm.runInNewContext(chartsJs, ctx);
+  await new Promise((r) => setTimeout(r, 20));
+  const hwPage = reportRoot.children.find((n) => n.getAttribute("data-page") === "hardware");
+  const hCache = findAll(hwPage, (n) => n.getAttribute("id") === "h-cache")[0];
+  assert(hCache, "Missing #h-cache");
+  const tiles = findAll(hCache, (n) => hasClass(n, "kpi"));
+  const byLabel = {};
+  for (const tile of tiles) {
+    const lbl = nodeText(findAll(tile, (n) => hasClass(n, "kpi-label"))[0]).replace(/\?$/, "").trim();
+    const val = nodeText(findAll(tile, (n) => hasClass(n, "kpi-val"))[0]);
+    const sub = nodeText(findAll(tile, (n) => hasClass(n, "kpi-sub"))[0]);
+    byLabel[lbl] = { val, sub };
+  }
+  return { byLabel, text: nodeText(hCache) };
+}
+
+(async () => {
+  const enr = await getHCacheTiles(cases.enriched);
+  assert.strictEqual(enr.byLabel["Host CPU KV Offload Capacity"].val, "32 GiB");
+  assert(enr.byLabel["Host CPU KV Offload Capacity"].sub.includes("8 GiB × 4 engines"), enr.byLabel["Host CPU KV Offload Capacity"].sub);
+  assert(enr.byLabel["Host CPU KV Offload Capacity"].sub.includes("Peak usage: 6.0%"), enr.byLabel["Host CPU KV Offload Capacity"].sub);
+  assert.strictEqual(enr.byLabel["Local Storage KV Capacity"].val, "0 B");
+  assert(enr.byLabel["Local Storage KV Capacity"].sub.includes("Disabled (0 B)"), enr.byLabel["Local Storage KV Capacity"].sub);
+  assert(enr.byLabel["Local Storage KV Capacity"].sub.includes("Node disk: 2 TiB free / 4 TiB"), enr.byLabel["Local Storage KV Capacity"].sub);
+  assert(!enr.text.includes("Not configured"), enr.text);
+
+  const act = await getHCacheTiles(cases.active);
+  assert.strictEqual(act.byLabel["Host CPU KV Offload Capacity"].val, "Active");
+  assert.strictEqual(act.byLabel["Host CPU KV Offload Capacity"].sub, "Peak CPU KV Usage: 9.7%");
+  assert(!act.text.includes("Not configured"), act.text);
+
+  const act55 = await getHCacheTiles(cases.active55);
+  assert.strictEqual(act55.byLabel["Host CPU KV Offload Capacity"].val, "Active");
+  assert.strictEqual(act55.byLabel["Host CPU KV Offload Capacity"].sub, "Peak CPU KV Usage: 5.5%");
+  assert.strictEqual(act55.text.split("5.5%").length - 1, 1, `Expected 5.5% once in #h-cache, got: ${act55.text}`);
+
+  const actMeanOnly = await getHCacheTiles(cases.activeMeanOnly);
+  assert.strictEqual(actMeanOnly.byLabel["Host CPU KV Offload Capacity"].val, "Active");
+  assert.strictEqual(actMeanOnly.byLabel["Host CPU KV Offload Capacity"].sub, "Mean CPU KV Usage: 3.2%");
+  assert.strictEqual(actMeanOnly.text.split("3.2%").length - 1, 1, `Expected 3.2% once in #h-cache, got: ${actMeanOnly.text}`);
+
+  const cpuTokPeak = await getHCacheTiles(cases.cpuTokensPeak);
+  assert.strictEqual(cpuTokPeak.byLabel["Host CPU KV Offload Capacity"].val, "120,000 tok");
+  assert.strictEqual(cpuTokPeak.byLabel["Host CPU KV Offload Capacity"].sub, "Peak CPU KV Usage: 4.2%");
+  assert.strictEqual(cpuTokPeak.text.split("120,000").length - 1, 1, `Expected 120,000 once in #h-cache, got: ${cpuTokPeak.text}`);
+
+  const cpuTokMean = await getHCacheTiles(cases.cpuTokensMean);
+  assert.strictEqual(cpuTokMean.byLabel["Host CPU KV Offload Capacity"].val, "120,000 tok");
+  assert.strictEqual(cpuTokMean.byLabel["Host CPU KV Offload Capacity"].sub, "Mean CPU KV Usage: 2.8%");
+  assert.strictEqual(cpuTokMean.text.split("120,000").length - 1, 1, `Expected 120,000 once in #h-cache, got: ${cpuTokMean.text}`);
+
+  const cpuTokNoUsage = await getHCacheTiles(cases.cpuTokensNoUsage);
+  assert.strictEqual(cpuTokNoUsage.byLabel["Host CPU KV Offload Capacity"].val, "120,000 tok");
+  assert.strictEqual(cpuTokNoUsage.byLabel["Host CPU KV Offload Capacity"].sub, "Configured (byte capacity unreported)");
+  assert.strictEqual(cpuTokNoUsage.text.split("120,000").length - 1, 1, `Expected 120,000 once in #h-cache, got: ${cpuTokNoUsage.text}`);
+
+  const dis = await getHCacheTiles(cases.disabled);
+  assert.strictEqual(dis.byLabel["Host CPU KV Offload Capacity"].val, "0 B");
+  assert.strictEqual(dis.byLabel["Host CPU KV Offload Capacity"].sub, "Disabled (0 B)");
+  assert.strictEqual(dis.byLabel["Local Storage KV Capacity"].val, "0 B");
+  assert.strictEqual(dis.byLabel["Local Storage KV Capacity"].sub, "Disabled (0 B)");
+  assert(!dis.text.includes("Not configured"), dis.text);
+
+  const dsk = await getHCacheTiles(cases.disk);
+  assert.strictEqual(dsk.byLabel["Local Storage KV Capacity"].val, "64 GiB");
+  assert(dsk.byLabel["Local Storage KV Capacity"].sub.includes("120,000 tok"), dsk.byLabel["Local Storage KV Capacity"].sub);
+
+  const actZero = await getHCacheTiles(cases.activeZero);
+  assert.strictEqual(actZero.byLabel["Host CPU KV Offload Capacity"].val, "Active");
+  assert.strictEqual(actZero.byLabel["Host CPU KV Offload Capacity"].sub, "Configured (capacity unreported)");
+
+  const unrec = await getHCacheTiles(cases.unreconciled);
+  assert.strictEqual(unrec.byLabel["Host CPU KV Offload Capacity"].val, "Active");
+
+  const rawUnreconciled = await getHCacheTiles({
+    task: { id: "00000085", name: "Raw Unreconciled JS" },
+    server_telemetry: {
+      available: true,
+      status: "available",
+      summary: { kv_offload_bytes_per_second: { max: 1048576 } },
+      cache_config: { hbm_capacity_tokens: 100000 },
+    },
+  });
+  assert.strictEqual(rawUnreconciled.byLabel["Host CPU KV Offload Capacity"].val, "Active");
+})().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});
+"""
+    html_active_55 = render_html_report(
+        _make_task("00000086", name="v79 Active 5.5 Peak No Dup"),
+        client_series=_sample_client_series(),
+        server_telemetry={
+            "available": True,
+            "status": "available",
+            "summary": {"cpu_cache_usage_percent": {"mean": 5.5, "max": 5.5}},
+            "cache_config": {
+                "hbm_capacity_tokens": 693504,
+                "effective_capacity_tokens": 693504,
+                "host_kv_configured": True,
+            },
+            "series": [{"t": 0.0, "kv_cache_pct": 15.0}],
+        },
+    )
+    html_active_mean_only = render_html_report(
+        _make_task("00000087", name="v79 Active Mean Only"),
+        client_series=_sample_client_series(),
+        server_telemetry={
+            "available": True,
+            "status": "available",
+            "summary": {"cpu_cache_usage_percent": {"mean": 3.2, "max": 0.0}},
+            "cache_config": {
+                "hbm_capacity_tokens": 693504,
+                "effective_capacity_tokens": 693504,
+                "host_kv_configured": True,
+            },
+            "series": [{"t": 0.0, "kv_cache_pct": 15.0}],
+        },
+    )
+    html_cpu_tokens_peak = render_html_report(
+        _make_task("00000088", name="v79 CPU Tokens With Peak"),
+        client_series=_sample_client_series(),
+        server_telemetry={
+            "available": True,
+            "status": "available",
+            "summary": {"cpu_cache_usage_percent": {"mean": 1.1, "max": 4.2}},
+            "cache_config": {
+                "hbm_capacity_tokens": 693504,
+                "cpu_capacity_tokens": 120000,
+                "host_kv_configured": True,
+            },
+            "series": [{"t": 0.0, "kv_cache_pct": 15.0}],
+        },
+    )
+    html_cpu_tokens_mean = render_html_report(
+        _make_task("00000089", name="v79 CPU Tokens With Mean"),
+        client_series=_sample_client_series(),
+        server_telemetry={
+            "available": True,
+            "status": "available",
+            "summary": {"cpu_cache_usage_percent": {"mean": 2.8, "max": 0.0}},
+            "cache_config": {
+                "hbm_capacity_tokens": 693504,
+                "cpu_capacity_tokens": 120000,
+                "host_kv_configured": True,
+            },
+            "series": [{"t": 0.0, "kv_cache_pct": 15.0}],
+        },
+    )
+    html_cpu_tokens_no_usage = render_html_report(
+        _make_task("00000090", name="v79 CPU Tokens No Usage"),
+        client_series=_sample_client_series(),
+        server_telemetry={
+            "available": True,
+            "status": "available",
+            "cache_config": {
+                "hbm_capacity_tokens": 693504,
+                "cpu_capacity_tokens": 120000,
+                "host_kv_configured": True,
+            },
+            "series": [{"t": 0.0, "kv_cache_pct": 15.0}],
+        },
+    )
+    proc = subprocess.run(
+        [node_bin, "-e", vm_harness, str(charts_js_path)],
+        input=json.dumps(
+            {
+                "enriched": _extract_embedded_report_json(html_enriched),
+                "active": _extract_embedded_report_json(html_active_only),
+                "active55": _extract_embedded_report_json(html_active_55),
+                "activeMeanOnly": _extract_embedded_report_json(html_active_mean_only),
+                "cpuTokensPeak": _extract_embedded_report_json(html_cpu_tokens_peak),
+                "cpuTokensMean": _extract_embedded_report_json(html_cpu_tokens_mean),
+                "cpuTokensNoUsage": _extract_embedded_report_json(html_cpu_tokens_no_usage),
+                "disabled": _extract_embedded_report_json(html_disabled),
+                "disk": _extract_embedded_report_json(html_disk),
+                "activeZero": _extract_embedded_report_json(html_active_zero),
+                "unreconciled": _extract_embedded_report_json(html_unreconciled_offload),
+            }
+        ),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, (
+        f"Node v79 KV capacity rendering failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+    )
+
+
+def test_v79_refresh_persisted_server_telemetry_preserves_cache_config_enrichment(
+    sim_env: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Both service.py and builder.py re-apply enrich_cache_config_from_local_deployment after refresh."""
+    import asyncio
+
+    from llm_d_lens.simulation import service as sim_service
+    from llm_d_lens.simulation.reporting import builder as report_builder
+
+    gib = 1024**3
+    enriched_fields = {
+        "cpu_capacity_bytes": 32 * gib,
+        "cpu_capacity_per_replica_bytes": 8 * gib,
+        "cpu_capacity_replica_count": 4,
+        "cpu_capacity_source": "local_deployment_manifest",
+        "host_kv_configured": True,
+    }
+
+    def _make_fake_enrich(call_log: list[str]):
+        def _fake_enrich(srv: dict, _task: object = None, **_kwargs: object) -> dict:
+            call_log.append("enrich")
+            if not isinstance(srv, dict) or srv.get("status") == "unavailable":
+                return srv
+            updated = dict(srv)
+            cc = dict(updated.get("cache_config") or {})
+            cc.update(enriched_fields)
+            updated["cache_config"] = cc
+            return updated
+
+        return _fake_enrich
+
+    def _make_fake_refresh(call_log: list[str]):
+        async def _fake_refresh(_task: object, srv: dict, *_args: object, **_kwargs: object) -> dict:
+            call_log.append("refresh")
+            stripped = dict(srv)
+            cc = dict(stripped.get("cache_config") or {})
+            for key in (
+                "cpu_capacity_bytes",
+                "cpu_capacity_per_replica_bytes",
+                "cpu_capacity_replica_count",
+                "cpu_capacity_source",
+            ):
+                cc.pop(key, None)
+            stripped["cache_config"] = cc
+            stripped["schema_version"] = report_builder.SERVER_TELEMETRY_SCHEMA_VERSION
+            return stripped
+
+        return _fake_refresh
+
+    def _write_stale_artifacts(task: SimulationTask, *, with_records: bool) -> Path:
+        report_dir = Path(task.task_dir) / "artifacts" / "report"
+        report_dir.mkdir(parents=True, exist_ok=True)
+        (report_dir / "client-series.json").write_text(
+            json.dumps(
+                {
+                    "schema_version": 1,
+                    "warmup_seconds": 0.0,
+                    "workload": {"total_requests": 1},
+                    "buckets": [{"t": 0.0, "rps": 1.0}],
+                    "windows": {"full": {"request_count": 1}},
+                }
+            ),
+            encoding="utf-8",
+        )
+        (report_dir / "server-telemetry.json").write_text(
+            json.dumps(
+                {
+                    "schema_version": 1,
+                    "status": "available",
+                    "cache_config": {"hbm_capacity_tokens": 693504, "host_kv_configured": True},
+                    "summary": {"cpu_cache_usage_percent": {"mean": 0.2, "max": 5.5}},
+                    "series": [{"t": 0.0, "kv_cache_pct": 12.0}],
+                }
+            ),
+            encoding="utf-8",
+        )
+        (report_dir / "index.html").write_text("<html><!-- lens-report-v71 --></html>", encoding="utf-8")
+        if with_records:
+            aiperf_dir = Path(task.task_dir) / "artifacts" / "aiperf"
+            aiperf_dir.mkdir(parents=True, exist_ok=True)
+            (aiperf_dir / "profile_export.jsonl").write_text(
+                json.dumps(
+                    {
+                        "metadata": {
+                            "x_request_id": "req-1",
+                            "request_start_ns": 1_000_000_000,
+                            "request_end_ns": 1_500_000_000,
+                        },
+                        "metrics": {
+                            "input_sequence_length": {"value": 64},
+                            "output_sequence_length": {"value": 16},
+                            "time_to_first_token": {"value": 100.0},
+                            "inter_token_latency": {"value": 10.0},
+                            "request_latency": {"value": 500.0},
+                        },
+                    }
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+        return report_dir
+
+    # 1. builder.py _refresh_stale_report_for_bundle (both no-records and with-records paths)
+    for idx, with_records in enumerate((False, True)):
+        calls: list[str] = []
+        monkeypatch.setattr(report_builder, "enrich_cache_config_from_local_deployment", _make_fake_enrich(calls))
+        monkeypatch.setattr(report_builder, "refresh_persisted_server_telemetry", _make_fake_refresh(calls))
+        task = _make_task(f"000009a{idx}", name=f"Builder Refresh {with_records}")
+        report_dir = _write_stale_artifacts(task, with_records=with_records)
+        report_builder._refresh_stale_report_for_bundle(
+            task, Path(task.task_dir), report_dir, report_builder._task_root()
+        )
+        assert "refresh" in calls
+        assert calls.index("refresh") < len(calls) - 1
+        assert calls[-1] == "enrich"
+        persisted_srv = json.loads((report_dir / "server-telemetry.json").read_text(encoding="utf-8"))
+        assert persisted_srv["cache_config"]["cpu_capacity_bytes"] == 32 * gib
+        assert persisted_srv["cache_config"]["cpu_capacity_per_replica_bytes"] == 8 * gib
+        assert persisted_srv["cache_config"]["cpu_capacity_replica_count"] == 4
+        embedded = _extract_embedded_report_json((report_dir / "index.html").read_text(encoding="utf-8"))
+        assert embedded["server_telemetry"]["cache_config"]["cpu_capacity_bytes"] == 32 * gib
+
+    # 2. service.py get_task_telemetry (both no-records and with-records) and resolve_task_artifact
+    for idx, with_records in enumerate((False, True)):
+        calls = []
+        monkeypatch.setattr(sim_service, "enrich_cache_config_from_local_deployment", _make_fake_enrich(calls))
+        monkeypatch.setattr(sim_service, "refresh_persisted_server_telemetry", _make_fake_refresh(calls))
+        monkeypatch.setattr(report_builder, "enrich_cache_config_from_local_deployment", _make_fake_enrich(calls))
+        task = _make_task(f"000009b{idx}", name=f"Service Refresh {with_records}")
+        sim_service.tasks[task.id] = task
+
+        async def _fake_load_task(_tid: str, target_task: SimulationTask = task) -> SimulationTask:
+            return target_task
+
+        monkeypatch.setattr(sim_service, "load_task", _fake_load_task)
+        report_dir = _write_stale_artifacts(task, with_records=with_records)
+
+        async def _run_service_checks(target_task: SimulationTask = task) -> tuple[dict, Path]:
+            tel = await sim_service.get_task_telemetry(target_task.id, section="all")
+            html_path, _mt, _fn = await sim_service.resolve_task_artifact(target_task, "report_html")
+            return tel, html_path
+
+        telemetry, html_path = asyncio.run(_run_service_checks())
+        assert "refresh" in calls
+        refresh_idx = calls.index("refresh")
+        assert "enrich" in calls[refresh_idx + 1 :]
+        assert telemetry["server_telemetry"]["cache_config"]["cpu_capacity_bytes"] == 32 * gib
+        persisted_srv = json.loads((report_dir / "server-telemetry.json").read_text(encoding="utf-8"))
+        assert persisted_srv["cache_config"]["cpu_capacity_bytes"] == 32 * gib
+        embedded = _extract_embedded_report_json(html_path.read_text(encoding="utf-8"))
+        assert embedded["server_telemetry"]["cache_config"]["cpu_capacity_bytes"] == 32 * gib

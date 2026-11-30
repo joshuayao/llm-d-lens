@@ -309,3 +309,45 @@ def test_maintainer_cluster_scope_confers_delete_without_relying_on_retired_shar
     )
     resource = _deployment(cluster="c1", owner="creator")
     assert authorize(grantee, "deployment:execution:delete", resource=resource).allowed
+
+
+def test_casbin_cache_preserves_keymatch_colon_safety_and_hits_cache():
+    from llm_d_lens.auth import casbin_adapter
+
+    casbin_adapter._casbin_enforce_cached.cache_clear()
+    agentic_creator = Principal(
+        user_id="u-agentic",
+        username="u-agentic",
+        bindings=(RoleBinding("agentic-only", ScopeType.CLUSTER, scope_cluster_id="c1"),),
+        role_permissions={"agentic-only": frozenset({"deployment:agentic:create"})},
+        role_self_scoped={},
+    )
+    # keyMatch must NOT treat ":" as a wildcard parameter (unlike keyMatch2).
+    assert casbin_adapter.role_has_permission(agentic_creator, "deployment:agentic:create", domain="c1") is True
+    assert casbin_adapter.role_has_permission(agentic_creator, "deployment:run:create", domain="c1") is False
+
+    # Same role+permissions from another user/domain hits the cache without rebuilding Casbin.
+    before = casbin_adapter._casbin_enforce_cached.cache_info()
+    other_user_same_role = Principal(
+        user_id="u-agentic-2",
+        username="u-agentic-2",
+        bindings=(RoleBinding("agentic-only", ScopeType.CLUSTER, scope_cluster_id="c2"),),
+        role_permissions={"agentic-only": frozenset({"deployment:agentic:create"})},
+        role_self_scoped={},
+    )
+    assert casbin_adapter.role_has_permission(other_user_same_role, "deployment:agentic:create", domain="c2") is True
+    assert casbin_adapter.role_has_permission(other_user_same_role, "deployment:run:create", domain="c2") is False
+    after = casbin_adapter._casbin_enforce_cached.cache_info()
+    assert after.hits == before.hits + 2
+    assert after.misses == before.misses
+
+    # Changing role permissions immediately yields the updated decision (no stale cache).
+    upgraded = Principal(
+        user_id="u-agentic-2",
+        username="u-agentic-2",
+        bindings=(RoleBinding("agentic-only", ScopeType.CLUSTER, scope_cluster_id="c2"),),
+        role_permissions={"agentic-only": frozenset({"deployment:agentic:create", "deployment:run:create"})},
+        role_self_scoped={},
+    )
+    assert casbin_adapter.role_has_permission(upgraded, "deployment:run:create", domain="c2") is True
+    assert casbin_adapter.role_has_permission(upgraded, "deployment:run:create", domain="c1") is False

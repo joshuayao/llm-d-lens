@@ -25,6 +25,7 @@ import json
 import logging
 import os
 import secrets
+import threading
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Protocol
@@ -39,6 +40,10 @@ logger = logging.getLogger(__name__)
 
 MASTER_KEY_FILENAME = "master_key.json"
 _KEY_BYTES = 48
+
+_STORE_CACHE_LOCK = threading.Lock()
+_StoreCacheKey = tuple[str, int, int, int, int]
+_store_cache: tuple[_StoreCacheKey, MasterKey] | None = None
 
 
 class ProviderSecretDao(Protocol):
@@ -71,22 +76,39 @@ def fingerprint(key: str) -> str:
 
 
 def _read_store() -> MasterKey | None:
+    global _store_cache
     path = master_key_path()
-    if not path.exists():
+    try:
+        st = os.stat(path)
+    except OSError:
+        with _STORE_CACHE_LOCK:
+            _store_cache = None
         return None
+    cache_key: _StoreCacheKey = (str(path), st.st_mtime_ns, st.st_ctime_ns, st.st_size, st.st_ino)
+    with _STORE_CACHE_LOCK:
+        if _store_cache is not None and _store_cache[0] == cache_key:
+            return _store_cache[1]
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         logger.warning("master key file %s is unreadable; ignoring it", path, exc_info=True)
+        with _STORE_CACHE_LOCK:
+            _store_cache = None
         return None
     primary = str(data.get("primary") or "").strip()
     if not primary:
+        with _STORE_CACHE_LOCK:
+            _store_cache = None
         return None
     old = tuple(str(item).strip() for item in (data.get("old") or []) if str(item).strip())
-    return MasterKey(primary=primary, old=old, source="file")
+    key = MasterKey(primary=primary, old=old, source="file")
+    with _STORE_CACHE_LOCK:
+        _store_cache = (cache_key, key)
+    return key
 
 
 def _write_store(primary: str, old: tuple[str, ...]) -> MasterKey:
+    global _store_cache
     path = master_key_path()
     path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     payload = {"primary": primary, "old": list(old)}
@@ -95,6 +117,8 @@ def _write_store(primary: str, old: tuple[str, ...]) -> MasterKey:
     current_host().restrict_to_owner(tmp)
     os.replace(tmp, path)
     current_host().restrict_to_owner(path)
+    with _STORE_CACHE_LOCK:
+        _store_cache = None
     return MasterKey(primary=primary, old=old, source="file")
 
 

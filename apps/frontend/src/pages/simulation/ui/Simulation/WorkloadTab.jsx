@@ -43,7 +43,6 @@ import {
 import { cn } from '../../../../shared/lib/cn';
 import {
     Badge,
-    CHART_SERIES,
     ChartContainer,
     ChartLegend,
     ChartTooltip,
@@ -53,9 +52,16 @@ import {
     Panel,
     SectionLabel,
     StatCard,
+    TimeAxisZoomViewport,
     ToggleGroup,
+    computeTimeExtent,
+    getSimulationChartPalette,
+    readSimulationTheme,
+    useSimulationChartPalette,
+    useTimeAxisZoom,
 } from '../../../../shared/ui';
 import {
+    buildSimulationSectionAlerts,
     clampPercent,
     formatCount,
     formatDecimal,
@@ -472,11 +478,11 @@ export function resolveWorkloadWindowData(task, telemetry, analysisWindow = 'pro
     };
 }
 
-function TokenHistogramTooltip({ active, payload }) {
+function TokenHistogramTooltip({ active, payload, palette = getSimulationChartPalette(readSimulationTheme()) }) {
     if (!active || !payload?.length) return null;
     const row = payload[0]?.payload;
     if (!row) return null;
-    const color = payload[0]?.color || CHART_SERIES[0];
+    const color = payload[0]?.color || palette.series[0];
     return (
         <ChartTooltip title={`${row.label} tok`}>
             <ChartTooltipRow color={color} label="Requests" value={formatCount(row.count)} />
@@ -485,11 +491,11 @@ function TokenHistogramTooltip({ active, payload }) {
     );
 }
 
-function TokenCdfTooltip({ active, payload, unitLabel = 'Tokens' }) {
+function TokenCdfTooltip({ active, payload, unitLabel = 'Tokens', palette = getSimulationChartPalette(readSimulationTheme()) }) {
     if (!active || !payload?.length) return null;
     const row = payload[0]?.payload;
     if (!row) return null;
-    const color = payload[0]?.color || CHART_SERIES[0];
+    const color = payload[0]?.color || palette.series[0];
     return (
         <ChartTooltip title={`P${formatDecimal(row.percentile)}`}>
             <ChartTooltipRow color={color} label={unitLabel} value={fmtExactTok(row.value)} />
@@ -544,16 +550,17 @@ function PromptJointRatioTooltip({ active, payload, label }) {
     );
 }
 
-function IslOslScatterTooltip({ active, payload }) {
+function IslOslScatterTooltip({ active, payload, palette = getSimulationChartPalette(readSimulationTheme()) }) {
     if (!active || !payload?.length) return null;
     const row = payload[0]?.payload;
     if (!row) return null;
+    const chartSeries = palette.series;
     const color = payload[0]?.color || payload[0]?.fill || (
         row.regime === 'prefill_heavy'
-            ? CHART_SERIES[1]
+            ? chartSeries[0]
             : row.regime === 'decode_heavy'
-                ? CHART_SERIES[2]
-                : CHART_SERIES[0]
+                ? chartSeries[2]
+                : chartSeries[1]
     );
     const ratioText = row.ratio === null
         ? (row.isl === 0 && row.osl > 0 ? '∞' : '—')
@@ -568,11 +575,11 @@ function IslOslScatterTooltip({ active, payload }) {
     );
 }
 
-function ConcurrencyResidencyTooltip({ active, payload }) {
+function ConcurrencyResidencyTooltip({ active, payload, palette = getSimulationChartPalette(readSimulationTheme()) }) {
     if (!active || !payload?.length) return null;
     const row = payload[0]?.payload;
     if (!row) return null;
-    const color = payload[0]?.color || CHART_SERIES[0];
+    const color = payload[0]?.color || palette.series[0];
     return (
         <ChartTooltip title={`In-Flight: ${row.label}`}>
             <ChartTooltipRow color={color} label="Window Share" value={fmtPct(row.share_pct)} />
@@ -619,11 +626,11 @@ function ArrivalRateTooltip({ active, payload, label }) {
     );
 }
 
-function TurnsDistTooltip({ active, payload }) {
+function TurnsDistTooltip({ active, payload, palette = getSimulationChartPalette(readSimulationTheme()) }) {
     if (!active || !payload?.length) return null;
     const row = payload[0]?.payload;
     if (!row) return null;
-    const color = payload[0]?.color || CHART_SERIES[3];
+    const color = payload[0]?.color || palette.series[0];
     return (
         <ChartTooltip title={row.label}>
             <ChartTooltipRow color={color} label="Sessions" value={formatCount(row.sessions)} />
@@ -655,7 +662,7 @@ function TurnIslTooltip({ active, payload, label }) {
     );
 }
 
-function StatStrip({ title, stats, help, helpFormula }) {
+function StatStrip({ title, stats, help, helpFormula, computing = false, computingLabel = 'Computing…' }) {
     const items = [
         ['Min', stats?.min],
         ['P50', stats?.p50],
@@ -665,15 +672,14 @@ function StatStrip({ title, stats, help, helpFormula }) {
         ['Max', stats?.max],
     ];
     return (
-        <div className="rounded-xl border border-theme-border bg-theme-card px-4 py-3">
-            <div className="mb-2 flex items-center gap-1.5">
-                <span className="text-[11px] font-semibold uppercase tracking-wider text-theme-muted">{title}</span>
-                {help && (
-                    <HelpTooltip label={`${title} help`} align="start" iconSize={12} formula={helpFormula}>
-                        {help}
-                    </HelpTooltip>
-                )}
-            </div>
+        <Panel
+            title={title}
+            help={help}
+            helpFormula={helpFormula}
+            padding="sm"
+            computing={computing}
+            computingLabel={computingLabel}
+        >
             <div className="grid grid-cols-3 gap-3 sm:grid-cols-6">
                 {items.map(([label, val]) => (
                     <div key={label} className="min-w-0">
@@ -684,7 +690,7 @@ function StatStrip({ title, stats, help, helpFormula }) {
                     </div>
                 ))}
             </div>
-        </div>
+        </Panel>
     );
 }
 
@@ -986,7 +992,42 @@ function WorkloadReplayConfigCard({ config }) {
     );
 }
 
-export function WorkloadTab({ task, telemetry, analysisWindow = 'profiling' }) {
+function renderWorkloadWarmupOverlays(zoom, showWarmupOverlay, warmupSeconds) {
+    if (!showWarmupOverlay) return null;
+    const warmupArea = zoom.clampArea(0, warmupSeconds);
+    return (
+        <>
+            {warmupArea && (
+                <ReferenceArea x1={warmupArea.x1} x2={warmupArea.x2} fill="var(--text-muted)" fillOpacity={0.08} ifOverflow="hidden" />
+            )}
+            {zoom.isLineVisible(warmupSeconds) && (
+                <ReferenceLine
+                    x={warmupSeconds}
+                    stroke="var(--text-muted)"
+                    strokeDasharray="4 4"
+                    ifOverflow="hidden"
+                    label={{
+                        value: 'Warmup',
+                        position: 'insideTopRight',
+                        fill: 'var(--text-muted)',
+                        fontSize: 10,
+                        dy: -18,
+                    }}
+                />
+            )}
+        </>
+    );
+}
+
+export function WorkloadTab({ task, telemetry, analysisWindow = 'profiling', computing = false, telemetryLoading = false }) {
+    const isComputing = Boolean(computing || telemetryLoading);
+    const sectionAlerts = useMemo(
+        () => (isComputing ? {} : buildSimulationSectionAlerts(task, telemetry, analysisWindow)),
+        [isComputing, task, telemetry, analysisWindow],
+    );
+    const palette = useSimulationChartPalette();
+    const chartSeries = palette.series;
+    const lineSeries = palette.lineSeries;
     const [activeCategory, setActiveCategory] = useState('all');
     const [islHistMode, setIslHistMode] = useState('count');
     const [oslHistMode, setOslHistMode] = useState('count');
@@ -1009,9 +1050,43 @@ export function WorkloadTab({ task, telemetry, analysisWindow = 'profiling' }) {
     const showSection = (id) => activeCategory === 'all' || activeCategory === id;
 
     const warmupSeconds = replayConfig.warmupSeconds ?? 0;
+    const timeline = Array.isArray(resolved?.windowData?.timeline) ? resolved.windowData.timeline : EMPTY_ARR;
+    const winKeyEarly = resolved?.winKey ?? analysisWindow;
+    const showWarmupOverlay = winKeyEarly === 'full' && warmupSeconds > 0 && timeline.length > 0;
+    const timelineDomain = useMemo(
+        () => computeNumericDomain(timeline, 't', showWarmupOverlay ? 0 : null),
+        [timeline, showWarmupOverlay],
+    );
+    const timelineFullDomain = useMemo(
+        () => computeTimeExtent(timeline, 't', showWarmupOverlay ? timelineDomain : null),
+        [timeline, showWarmupOverlay, timelineDomain],
+    );
+    const concTimelineZoom = useTimeAxisZoom({
+        fullDomain: timelineFullDomain,
+        defaultDomain: timelineDomain,
+        resetKey: analysisWindow,
+    });
+    const rateTimelineZoom = useTimeAxisZoom({
+        fullDomain: timelineFullDomain,
+        defaultDomain: timelineDomain,
+        resetKey: analysisWindow,
+    });
+    const concChartData = concTimelineZoom.sliceData(timeline, 't');
+    const rateChartData = rateTimelineZoom.sliceData(timeline, 't');
 
     if (!resolved) {
         if (!replayConfig.hasRunContext) {
+            if (isComputing) {
+                return (
+                    <Panel
+                        title="Workload Profile"
+                        computing
+                        computingLabel="Computing workload profile…"
+                    >
+                        <div className="min-h-[160px]" />
+                    </Panel>
+                );
+            }
             return (
                 <Panel>
                     <EmptyState
@@ -1025,13 +1100,23 @@ export function WorkloadTab({ task, telemetry, analysisWindow = 'profiling' }) {
         return (
             <div className="space-y-6">
                 <WorkloadReplayConfigCard config={replayConfig} />
-                <Panel>
-                    <EmptyState
-                        icon={<BarChart3 className="h-6 w-6" />}
-                        title="Workload profile unavailable"
-                        message="Per-request token lengths, arrival timestamps, and concurrency intervals were not recorded for this run."
-                    />
-                </Panel>
+                {isComputing ? (
+                    <Panel
+                        title="Workload Profile"
+                        computing
+                        computingLabel="Computing workload profile…"
+                    >
+                        <div className="min-h-[160px]" />
+                    </Panel>
+                ) : (
+                    <Panel>
+                        <EmptyState
+                            icon={<BarChart3 className="h-6 w-6" />}
+                            title="Workload profile unavailable"
+                            message="Per-request token lengths, arrival timestamps, and concurrency intervals were not recorded for this run."
+                        />
+                    </Panel>
+                )}
             </div>
         );
     }
@@ -1053,7 +1138,6 @@ export function WorkloadTab({ task, telemetry, analysisWindow = 'profiling' }) {
     const oslCdf = Array.isArray(windowData.osl_cdf) ? windowData.osl_cdf : EMPTY_ARR;
     const islVsOslBuckets = Array.isArray(windowData.isl_vs_osl_buckets) ? windowData.isl_vs_osl_buckets : EMPTY_ARR;
     const concurrencyResidency = Array.isArray(windowData.concurrency_residency) ? windowData.concurrency_residency : EMPTY_ARR;
-    const timeline = Array.isArray(windowData.timeline) ? windowData.timeline : EMPTY_ARR;
     const multiTurn = windowData.multi_turn ?? EMPTY_OBJ;
 
     const islCdfDomain = computeNumericDomain(islCdf, 'value');
@@ -1064,8 +1148,6 @@ export function WorkloadTab({ task, telemetry, analysisWindow = 'profiling' }) {
     const scatterTotal = finiteNum(windowData.request_points_total) ?? scatterData.allPoints.length;
     const scatterSampled = finiteNum(windowData.request_points_sampled) ?? scatterData.allPoints.length;
     const isScatterDownsampled = scatterTotal > 0 && scatterSampled > 0 && scatterSampled < scatterTotal;
-    const showWarmupOverlay = winKey === 'full' && warmupSeconds > 0 && timeline.length > 0;
-    const timelineDomain = computeNumericDomain(timeline, 't', showWarmupOverlay ? 0 : null);
 
     const hasOslJointData = islVsOslBuckets.some(
         (b) => finiteNum(b?.osl_p50) !== null || finiteNum(b?.osl_mean) !== null || finiteNum(b?.osl_p90) !== null,
@@ -1139,12 +1221,12 @@ export function WorkloadTab({ task, telemetry, analysisWindow = 'profiling' }) {
                         >
                             Characterizes offered request input/output token distributions, prefill-vs-decode balance, in-flight concurrency residency, arrival dynamics, and multi-turn prefix context growth in the active window.
                         </HelpTooltip>
-                        {fallbackToFull && (
+                        {!isComputing && fallbackToFull && (
                             <Badge tone="info" size="xs">
                                 Full Run fallback (no warmup split)
                             </Badge>
                         )}
-                        {(fallbackSynthesized || isClientFallback) && (
+                        {!isComputing && (fallbackSynthesized || isClientFallback) && (
                             <Badge tone="neutral" size="xs">
                                 Summary fallback (no raw request export)
                             </Badge>
@@ -1384,6 +1466,8 @@ export function WorkloadTab({ task, telemetry, analysisWindow = 'profiling' }) {
                     stats={isl}
                     help="Exact Input Sequence Length (tokens) summary statistics for the active window."
                     helpFormula="Min, P50, Mean, P90, P99, Max over Input_Tokens"
+                    computing={isComputing}
+                    computingLabel="Computing ISL statistics…"
                 />
                 <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
                     <ChartContainer
@@ -1392,6 +1476,8 @@ export function WorkloadTab({ task, telemetry, analysisWindow = 'profiling' }) {
                         help="Distribution of request Input Sequence Lengths binned into adaptive token ranges. Toggle between absolute request counts and percentage share."
                         helpFormula="Bin_Share (%) = (Bin_Count / Total_Valid_ISL_Requests) × 100"
                         helpAlign="start"
+                        computing={isComputing}
+                        computingLabel="Computing ISL distribution…"
                         actions={(
                             <ToggleGroup
                                 size="xs"
@@ -1428,11 +1514,11 @@ export function WorkloadTab({ task, telemetry, analysisWindow = 'profiling' }) {
                                                 fontSize: 10,
                                             }}
                                         />
-                                        <Tooltip cursor={BAR_TOOLTIP_CURSOR} content={<TokenHistogramTooltip />} />
+                                        <Tooltip cursor={BAR_TOOLTIP_CURSOR} content={<TokenHistogramTooltip palette={palette} />} />
                                         <Bar
                                             dataKey={islHistMode}
                                             name={islHistMode === 'count' ? 'Requests' : 'Share %'}
-                                            fill={CHART_SERIES[0]}
+                                            fill={chartSeries[0]}
                                             radius={[6, 6, 0, 0]}
                                             maxBarSize={80}
                                             isAnimationActive={false}
@@ -1440,6 +1526,8 @@ export function WorkloadTab({ task, telemetry, analysisWindow = 'profiling' }) {
                                     </BarChart>
                                 </ResponsiveContainer>
                             </div>
+                        ) : isComputing ? (
+                            <div className="min-h-[160px]" />
                         ) : (
                             <EmptyState
                                 title="ISL histogram unavailable"
@@ -1454,6 +1542,8 @@ export function WorkloadTab({ task, telemetry, analysisWindow = 'profiling' }) {
                         help="Cumulative percentage of requests with Input Sequence Length at or below a given token threshold. Dashed markers highlight P50 and P90."
                         helpFormula="F_ISL(x) = (1 / N) Σ 1[Input_Tokens_i ≤ x] × 100%"
                         helpAlign="end"
+                        computing={isComputing}
+                        computingLabel="Computing ISL CDF…"
                     >
                         {islCdf.length > 0 ? (
                             <div className="h-60 w-full">
@@ -1476,16 +1566,16 @@ export function WorkloadTab({ task, telemetry, analysisWindow = 'profiling' }) {
                                             stroke="var(--border-color)"
                                             label={{ value: '%', angle: -90, position: 'insideLeft', fill: 'var(--text-muted)', fontSize: 10 }}
                                         />
-                                        <Tooltip cursor={LINE_TOOLTIP_CURSOR} content={<TokenCdfTooltip unitLabel="Input Tokens" />} />
+                                        <Tooltip cursor={LINE_TOOLTIP_CURSOR} content={<TokenCdfTooltip unitLabel="Input Tokens" palette={palette} />} />
                                         {islP50 !== null && (
                                             <ReferenceLine
                                                 x={islP50}
-                                                stroke={CHART_SERIES[2]}
+                                                stroke={lineSeries[1]}
                                                 strokeDasharray="4 3"
                                                 label={{
                                                     value: islP50 === islP90 ? 'P50 / P90' : 'P50',
                                                     position: 'insideTopRight',
-                                                    fill: CHART_SERIES[2],
+                                                    fill: lineSeries[1],
                                                     fontSize: 10,
                                                 }}
                                             />
@@ -1493,12 +1583,12 @@ export function WorkloadTab({ task, telemetry, analysisWindow = 'profiling' }) {
                                         {islP90 !== null && islP90 !== islP50 && (
                                             <ReferenceLine
                                                 x={islP90}
-                                                stroke={CHART_SERIES[3]}
+                                                stroke={islP50 !== null ? lineSeries[2] : lineSeries[1]}
                                                 strokeDasharray="4 3"
                                                 label={{
                                                     value: 'P90',
                                                     position: 'insideTopLeft',
-                                                    fill: CHART_SERIES[3],
+                                                    fill: islP50 !== null ? lineSeries[2] : lineSeries[1],
                                                     fontSize: 10,
                                                 }}
                                             />
@@ -1507,8 +1597,8 @@ export function WorkloadTab({ task, telemetry, analysisWindow = 'profiling' }) {
                                             type="monotone"
                                             dataKey="percentile"
                                             name="Cumulative %"
-                                            stroke={CHART_SERIES[0]}
-                                            fill={CHART_SERIES[0]}
+                                            stroke={chartSeries[0]}
+                                            fill={chartSeries[0]}
                                             fillOpacity={0.16}
                                             strokeWidth={2}
                                             isAnimationActive={false}
@@ -1516,6 +1606,8 @@ export function WorkloadTab({ task, telemetry, analysisWindow = 'profiling' }) {
                                     </AreaChart>
                                 </ResponsiveContainer>
                             </div>
+                        ) : isComputing ? (
+                            <div className="min-h-[160px]" />
                         ) : (
                             <EmptyState
                                 title="ISL CDF unavailable"
@@ -1546,6 +1638,8 @@ export function WorkloadTab({ task, telemetry, analysisWindow = 'profiling' }) {
                     stats={osl}
                     help="Exact Output Sequence Length (tokens) summary statistics for the active window."
                     helpFormula="Min, P50, Mean, P90, P99, Max over Output_Tokens"
+                    computing={isComputing}
+                    computingLabel="Computing OSL statistics…"
                 />
                 <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
                     <ChartContainer
@@ -1554,6 +1648,8 @@ export function WorkloadTab({ task, telemetry, analysisWindow = 'profiling' }) {
                         help="Distribution of Output Sequence Lengths binned into adaptive token ranges. Toggle between absolute request counts and percentage share."
                         helpFormula="Bin_Share (%) = (Bin_Count / Total_Valid_OSL_Requests) × 100"
                         helpAlign="start"
+                        computing={isComputing}
+                        computingLabel="Computing OSL distribution…"
                         actions={(
                             <ToggleGroup
                                 size="xs"
@@ -1590,11 +1686,11 @@ export function WorkloadTab({ task, telemetry, analysisWindow = 'profiling' }) {
                                                 fontSize: 10,
                                             }}
                                         />
-                                        <Tooltip cursor={BAR_TOOLTIP_CURSOR} content={<TokenHistogramTooltip />} />
+                                        <Tooltip cursor={BAR_TOOLTIP_CURSOR} content={<TokenHistogramTooltip palette={palette} />} />
                                         <Bar
                                             dataKey={oslHistMode}
                                             name={oslHistMode === 'count' ? 'Requests' : 'Share %'}
-                                            fill={CHART_SERIES[1]}
+                                            fill={chartSeries[0]}
                                             radius={[6, 6, 0, 0]}
                                             maxBarSize={80}
                                             isAnimationActive={false}
@@ -1602,6 +1698,8 @@ export function WorkloadTab({ task, telemetry, analysisWindow = 'profiling' }) {
                                     </BarChart>
                                 </ResponsiveContainer>
                             </div>
+                        ) : isComputing ? (
+                            <div className="min-h-[160px]" />
                         ) : (
                             <EmptyState
                                 title="OSL histogram unavailable"
@@ -1616,6 +1714,8 @@ export function WorkloadTab({ task, telemetry, analysisWindow = 'profiling' }) {
                         help="Cumulative percentage of requests generating at most a given number of output tokens. Dashed markers highlight P50 and P90."
                         helpFormula="F_OSL(x) = (1 / N) Σ 1[Output_Tokens_i ≤ x] × 100%"
                         helpAlign="end"
+                        computing={isComputing}
+                        computingLabel="Computing OSL CDF…"
                     >
                         {oslCdf.length > 0 ? (
                             <div className="h-60 w-full">
@@ -1638,16 +1738,16 @@ export function WorkloadTab({ task, telemetry, analysisWindow = 'profiling' }) {
                                             stroke="var(--border-color)"
                                             label={{ value: '%', angle: -90, position: 'insideLeft', fill: 'var(--text-muted)', fontSize: 10 }}
                                         />
-                                        <Tooltip cursor={LINE_TOOLTIP_CURSOR} content={<TokenCdfTooltip unitLabel="Output Tokens" />} />
+                                        <Tooltip cursor={LINE_TOOLTIP_CURSOR} content={<TokenCdfTooltip unitLabel="Output Tokens" palette={palette} />} />
                                         {oslP50 !== null && (
                                             <ReferenceLine
                                                 x={oslP50}
-                                                stroke={CHART_SERIES[2]}
+                                                stroke={lineSeries[1]}
                                                 strokeDasharray="4 3"
                                                 label={{
                                                     value: oslP50 === oslP90 ? 'P50 / P90' : 'P50',
                                                     position: 'insideTopRight',
-                                                    fill: CHART_SERIES[2],
+                                                    fill: lineSeries[1],
                                                     fontSize: 10,
                                                 }}
                                             />
@@ -1655,12 +1755,12 @@ export function WorkloadTab({ task, telemetry, analysisWindow = 'profiling' }) {
                                         {oslP90 !== null && oslP90 !== oslP50 && (
                                             <ReferenceLine
                                                 x={oslP90}
-                                                stroke={CHART_SERIES[3]}
+                                                stroke={oslP50 !== null ? lineSeries[2] : lineSeries[1]}
                                                 strokeDasharray="4 3"
                                                 label={{
                                                     value: 'P90',
                                                     position: 'insideTopLeft',
-                                                    fill: CHART_SERIES[3],
+                                                    fill: oslP50 !== null ? lineSeries[2] : lineSeries[1],
                                                     fontSize: 10,
                                                 }}
                                             />
@@ -1669,8 +1769,8 @@ export function WorkloadTab({ task, telemetry, analysisWindow = 'profiling' }) {
                                             type="monotone"
                                             dataKey="percentile"
                                             name="Cumulative %"
-                                            stroke={CHART_SERIES[1]}
-                                            fill={CHART_SERIES[1]}
+                                            stroke={chartSeries[0]}
+                                            fill={chartSeries[0]}
                                             fillOpacity={0.16}
                                             strokeWidth={2}
                                             isAnimationActive={false}
@@ -1678,6 +1778,8 @@ export function WorkloadTab({ task, telemetry, analysisWindow = 'profiling' }) {
                                     </AreaChart>
                                 </ResponsiveContainer>
                             </div>
+                        ) : isComputing ? (
+                            <div className="min-h-[160px]" />
                         ) : (
                             <EmptyState
                                 title="OSL CDF unavailable"
@@ -1712,6 +1814,8 @@ export function WorkloadTab({ task, telemetry, analysisWindow = 'profiling' }) {
                     help="Plots each request's Input Sequence Length (x-axis) against its Output Sequence Length (y-axis), colored by decode-to-prefill regime. The dashed diagonal marks equal input and output sequence lengths (OSL = ISL)."
                     helpFormula="Point_i = (Input_Tokens_i, Output_Tokens_i);  Ratio_i = Output_Tokens_i / Input_Tokens_i  (Input_Tokens_i > 0)"
                     helpAlign="start"
+                    computing={isComputing}
+                    computingLabel="Computing ISL vs OSL profile…"
                 >
                     {scatterData.allPoints.length > 0 ? (
                         <>
@@ -1743,7 +1847,7 @@ export function WorkloadTab({ task, telemetry, analysisWindow = 'profiling' }) {
                                         <ZAxis range={[28, 28]} />
                                         <Tooltip
                                             cursor={{ strokeDasharray: '3 3', stroke: 'var(--chart-cursor-stroke, rgba(148, 163, 184, 0.28))' }}
-                                            content={<IslOslScatterTooltip />}
+                                            content={<IslOslScatterTooltip palette={palette} />}
                                         />
                                         {scatterDiagEnd > 0 && (
                                             <ReferenceLine
@@ -1762,21 +1866,21 @@ export function WorkloadTab({ task, telemetry, analysisWindow = 'profiling' }) {
                                         <Scatter
                                             name="Prefill-Heavy (<0.25×)"
                                             data={scatterData.prefillHeavy}
-                                            fill={CHART_SERIES[1]}
+                                            fill={chartSeries[0]}
                                             fillOpacity={0.65}
                                             isAnimationActive={false}
                                         />
                                         <Scatter
                                             name="Balanced (0.25–1.0×)"
                                             data={scatterData.balanced}
-                                            fill={CHART_SERIES[0]}
+                                            fill={chartSeries[1]}
                                             fillOpacity={0.65}
                                             isAnimationActive={false}
                                         />
                                         <Scatter
                                             name="Decode-Heavy (>1.0×)"
                                             data={scatterData.decodeHeavy}
-                                            fill={CHART_SERIES[2]}
+                                            fill={chartSeries[2]}
                                             fillOpacity={0.65}
                                             isAnimationActive={false}
                                         />
@@ -1786,12 +1890,14 @@ export function WorkloadTab({ task, telemetry, analysisWindow = 'profiling' }) {
                             <ChartLegend
                                 className="mt-3"
                                 entries={[
-                                    { label: 'Prefill-Heavy (<0.25×)', color: CHART_SERIES[1] },
-                                    { label: 'Balanced (0.25–1.0×)', color: CHART_SERIES[0] },
-                                    { label: 'Decode-Heavy (>1.0×)', color: CHART_SERIES[2] },
+                                    { label: 'Prefill-Heavy (<0.25×)', color: chartSeries[0] },
+                                    { label: 'Balanced (0.25–1.0×)', color: chartSeries[1] },
+                                    { label: 'Decode-Heavy (>1.0×)', color: chartSeries[2] },
                                 ]}
                             />
                         </>
+                    ) : isComputing ? (
+                        <div className="min-h-[160px]" />
                     ) : (
                         <EmptyState
                             title="Input Sequence Length vs Output Sequence Length unavailable"
@@ -1807,6 +1913,8 @@ export function WorkloadTab({ task, telemetry, analysisWindow = 'profiling' }) {
                     help="Shows how Output Sequence Length scales with Input Sequence Length across canonical ISL buckets (<512 to >32K tokens)."
                     helpFormula="OSL_Stat_bucket = Stat(Output_Tokens | Input_Tokens ∈ Bucket)"
                     helpAlign="start"
+                    computing={isComputing}
+                    computingLabel="Computing joint OSL profile…"
                 >
                     {hasOslJointData ? (
                         <>
@@ -1827,21 +1935,23 @@ export function WorkloadTab({ task, telemetry, analysisWindow = 'profiling' }) {
                                             label={{ value: 'Output Tokens', angle: -90, position: 'insideLeft', fill: 'var(--text-muted)', fontSize: 10 }}
                                         />
                                         <Tooltip cursor={BAR_TOOLTIP_CURSOR} content={<PromptJointOslTooltip />} />
-                                        <Bar dataKey="osl_p50" name="OSL P50" fill={CHART_SERIES[0]} radius={[6, 6, 0, 0]} maxBarSize={50} isAnimationActive={false} />
-                                        <Bar dataKey="osl_mean" name="OSL Mean" fill={CHART_SERIES[1]} radius={[6, 6, 0, 0]} maxBarSize={50} isAnimationActive={false} />
-                                        <Bar dataKey="osl_p90" name="OSL P90" fill={CHART_SERIES[2]} radius={[6, 6, 0, 0]} maxBarSize={50} isAnimationActive={false} />
+                                        <Bar dataKey="osl_p50" name="OSL P50" fill={chartSeries[0]} radius={[6, 6, 0, 0]} maxBarSize={50} isAnimationActive={false} />
+                                        <Bar dataKey="osl_mean" name="OSL Mean" fill={chartSeries[1]} radius={[6, 6, 0, 0]} maxBarSize={50} isAnimationActive={false} />
+                                        <Bar dataKey="osl_p90" name="OSL P90" fill={chartSeries[2]} radius={[6, 6, 0, 0]} maxBarSize={50} isAnimationActive={false} />
                                     </BarChart>
                                 </ResponsiveContainer>
                             </div>
                             <ChartLegend
                                 className="mt-3"
                                 entries={[
-                                    { label: 'OSL P50', color: CHART_SERIES[0] },
-                                    { label: 'OSL Mean', color: CHART_SERIES[1] },
-                                    { label: 'OSL P90', color: CHART_SERIES[2] },
+                                    { label: 'OSL P50', color: chartSeries[0] },
+                                    { label: 'OSL Mean', color: chartSeries[1] },
+                                    { label: 'OSL P90', color: chartSeries[2] },
                                 ]}
                             />
                         </>
+                    ) : isComputing ? (
+                        <div className="min-h-[160px]" />
                     ) : (
                         <EmptyState
                             title="Joint OSL profile unavailable"
@@ -1856,6 +1966,8 @@ export function WorkloadTab({ task, telemetry, analysisWindow = 'profiling' }) {
                     help="Reveals whether short inputs trigger long generations (decode-heavy) or long contexts yield concise answers (prefill-heavy)."
                     helpFormula="Ratio_bucket = Stat(Output_Tokens_i / Input_Tokens_i | Input_Tokens_i ∈ Bucket ∧ Input_Tokens_i > 0)"
                     helpAlign="end"
+                    computing={isComputing}
+                    computingLabel="Computing decode intensity…"
                 >
                     {hasRatioJointData ? (
                         <>
@@ -1878,29 +1990,31 @@ export function WorkloadTab({ task, telemetry, analysisWindow = 'profiling' }) {
                                         <Tooltip cursor={BAR_TOOLTIP_CURSOR} content={<PromptJointRatioTooltip />} />
                                         <ReferenceLine
                                             y={0.25}
-                                            stroke="var(--text-muted)"
+                                            stroke={palette.thresholdStroke}
                                             strokeDasharray="4 3"
-                                            label={{ value: '0.25× (Prefill)', position: 'insideTopRight', fill: 'var(--text-muted)', fontSize: 10 }}
+                                            label={{ value: '0.25× (Prefill)', position: 'insideTopRight', fill: palette.thresholdStroke, fontSize: 10 }}
                                         />
                                         <ReferenceLine
                                             y={1.0}
-                                            stroke="var(--text-muted)"
+                                            stroke={palette.thresholdStroke}
                                             strokeDasharray="4 3"
-                                            label={{ value: '1.0× (Decode)', position: 'insideTopRight', fill: 'var(--text-muted)', fontSize: 10 }}
+                                            label={{ value: '1.0× (Decode)', position: 'insideTopRight', fill: palette.thresholdStroke, fontSize: 10 }}
                                         />
-                                        <Bar dataKey="ratio_p50" name="Ratio P50" fill={CHART_SERIES[3]} radius={[6, 6, 0, 0]} maxBarSize={50} isAnimationActive={false} />
-                                        <Bar dataKey="ratio_mean" name="Ratio Mean" fill={CHART_SERIES[4]} radius={[6, 6, 0, 0]} maxBarSize={50} isAnimationActive={false} />
+                                        <Bar dataKey="ratio_p50" name="Ratio P50" fill={chartSeries[0]} radius={[6, 6, 0, 0]} maxBarSize={50} isAnimationActive={false} />
+                                        <Bar dataKey="ratio_mean" name="Ratio Mean" fill={chartSeries[1]} radius={[6, 6, 0, 0]} maxBarSize={50} isAnimationActive={false} />
                                     </BarChart>
                                 </ResponsiveContainer>
                             </div>
                             <ChartLegend
                                 className="mt-3"
                                 entries={[
-                                    { label: 'Ratio P50', color: CHART_SERIES[3] },
-                                    { label: 'Ratio Mean', color: CHART_SERIES[4] },
+                                    { label: 'Ratio P50', color: chartSeries[0] },
+                                    { label: 'Ratio Mean', color: chartSeries[1] },
                                 ]}
                             />
                         </>
+                    ) : isComputing ? (
+                        <div className="min-h-[160px]" />
                     ) : (
                         <EmptyState
                             title="Decode intensity profile unavailable"
@@ -1932,6 +2046,8 @@ export function WorkloadTab({ task, telemetry, analysisWindow = 'profiling' }) {
                     help="Exact event-sweep distribution showing how much of the active window elapsed at each simultaneous request concurrency level."
                     helpFormula="Residency_Share(B) = (Σ_{c ∈ B} Duration(N_active = c) / W) × 100%"
                     helpAlign="start"
+                    computing={isComputing}
+                    computingLabel="Computing concurrency residency…"
                 >
                     {concurrencyResidency.length > 0 ? (
                         <div className="h-56 w-full">
@@ -1950,11 +2066,11 @@ export function WorkloadTab({ task, telemetry, analysisWindow = 'profiling' }) {
                                         stroke="var(--border-color)"
                                         label={{ value: '% of Window', angle: -90, position: 'insideLeft', fill: 'var(--text-muted)', fontSize: 10 }}
                                     />
-                                    <Tooltip cursor={BAR_TOOLTIP_CURSOR} content={<ConcurrencyResidencyTooltip />} />
+                                    <Tooltip cursor={BAR_TOOLTIP_CURSOR} content={<ConcurrencyResidencyTooltip palette={palette} />} />
                                     <Bar
                                         dataKey="share_pct"
                                         name="% of Window"
-                                        fill={CHART_SERIES[0]}
+                                        fill={chartSeries[0]}
                                         radius={[6, 6, 0, 0]}
                                         maxBarSize={80}
                                         isAnimationActive={false}
@@ -1962,6 +2078,8 @@ export function WorkloadTab({ task, telemetry, analysisWindow = 'profiling' }) {
                                 </BarChart>
                             </ResponsiveContainer>
                         </div>
+                    ) : isComputing ? (
+                        <div className="min-h-[160px]" />
                     ) : (
                         <EmptyState
                             title="Concurrency residency unavailable"
@@ -1973,23 +2091,26 @@ export function WorkloadTab({ task, telemetry, analysisWindow = 'profiling' }) {
                 <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
                     <ChartContainer
                         title="In-Flight Concurrency over Time"
-                        subtitle={showWarmupOverlay
-                            ? `Time-weighted average and peak simultaneous requests (shaded warmup: 0–${fmtSec(warmupSeconds)})`
-                            : 'Time-weighted average and peak simultaneous in-flight requests per bucket'}
+                        alerts={sectionAlerts['w-conc']}
+                        subtitle="Time-weighted average and peak simultaneous in-flight requests per bucket"
                         help="Tracks average and instantaneous peak concurrent requests across elapsed buckets. Diverging peak vs average highlights short microbursts."
                         helpFormula="InFlight_Avg_b = (1 / Δt_b) ∫_{t_b0}^{t_b1} N_active(t) dt;  InFlight_Max_b = max_{t ∈ b} N_active(t)"
                         helpAlign="start"
+                        zoom={hasConcTimeline ? concTimelineZoom : undefined}
+                        computing={isComputing}
+                        computingLabel="Computing concurrency timeline…"
                     >
                         {hasConcTimeline ? (
                             <>
-                                <div className="h-60 w-full">
+                                <TimeAxisZoomViewport zoom={concTimelineZoom} className="h-60 w-full">
                                     <ResponsiveContainer width="100%" height="100%">
-                                        <LineChart data={timeline} margin={{ top: 22, right: 16, left: 0, bottom: 8 }}>
+                                        <LineChart data={concChartData} margin={{ top: 22, right: 16, left: 0, bottom: 8 }}>
                                             <CartesianGrid stroke="var(--border-color)" strokeDasharray="3 3" vertical={false} />
                                             <XAxis
                                                 dataKey="t"
                                                 type="number"
-                                                domain={timelineDomain}
+                                                domain={concTimelineZoom.xDomain}
+                                                allowDataOverflow={concTimelineZoom.isZoomed}
                                                 tickFormatter={(v) => `${formatNumber(v)}s`}
                                                 tick={AXIS_TICK}
                                                 stroke="var(--border-color)"
@@ -2002,55 +2123,41 @@ export function WorkloadTab({ task, telemetry, analysisWindow = 'profiling' }) {
                                                 label={{ value: 'Requests', angle: -90, position: 'insideLeft', fill: 'var(--text-muted)', fontSize: 10 }}
                                             />
                                             <Tooltip cursor={LINE_TOOLTIP_CURSOR} content={<ConcurrencyTimelineTooltip />} />
-                                            {showWarmupOverlay && (
-                                                <ReferenceArea x1={0} x2={warmupSeconds} fill="var(--text-muted)" fillOpacity={0.08} />
-                                            )}
-                                            {showWarmupOverlay && (
-                                                <ReferenceLine
-                                                    x={warmupSeconds}
-                                                    stroke="var(--text-muted)"
-                                                    strokeDasharray="4 4"
-                                                    label={{
-                                                        value: 'Warmup',
-                                                        position: 'insideTopRight',
-                                                        fill: 'var(--text-muted)',
-                                                        fontSize: 10,
-                                                        dy: -18,
-                                                    }}
-                                                />
-                                            )}
+                                            {renderWorkloadWarmupOverlays(concTimelineZoom, showWarmupOverlay, warmupSeconds)}
                                             <Line
                                                 type="monotone"
                                                 dataKey="in_flight_avg"
                                                 name="In-Flight Avg"
-                                                stroke={CHART_SERIES[0]}
+                                                stroke={lineSeries[0]}
                                                 strokeWidth={2}
                                                 connectNulls
-                                                dot={sparseDotProp(timeline, 'in_flight_avg', CHART_SERIES[0])}
+                                                dot={sparseDotProp(concChartData, 'in_flight_avg', lineSeries[0])}
                                                 isAnimationActive={false}
                                             />
                                             <Line
                                                 type="monotone"
                                                 dataKey="in_flight_max"
                                                 name="In-Flight Max"
-                                                stroke={CHART_SERIES[2]}
+                                                stroke={lineSeries[1]}
                                                 strokeWidth={1.75}
                                                 strokeDasharray="4 3"
                                                 connectNulls
-                                                dot={sparseDotProp(timeline, 'in_flight_max', CHART_SERIES[2])}
+                                                dot={sparseDotProp(concChartData, 'in_flight_max', lineSeries[1])}
                                                 isAnimationActive={false}
                                             />
                                         </LineChart>
                                     </ResponsiveContainer>
-                                </div>
+                                </TimeAxisZoomViewport>
                                 <ChartLegend
                                     className="mt-3"
                                     entries={[
-                                        { label: 'In-Flight Avg', color: CHART_SERIES[0] },
-                                        { label: 'In-Flight Max', color: CHART_SERIES[2] },
+                                        { label: 'In-Flight Avg', color: lineSeries[0] },
+                                        { label: 'In-Flight Max', color: lineSeries[1] },
                                     ]}
                                 />
                             </>
+                        ) : isComputing ? (
+                            <div className="min-h-[160px]" />
                         ) : (
                             <EmptyState
                                 title="Concurrency timeline unavailable"
@@ -2061,23 +2168,25 @@ export function WorkloadTab({ task, telemetry, analysisWindow = 'profiling' }) {
 
                     <ChartContainer
                         title="Arrival vs Completion Rate over Time"
-                        subtitle={showWarmupOverlay
-                            ? `Offered arrival rate vs completed throughput (shaded warmup: 0–${fmtSec(warmupSeconds)})`
-                            : 'Offered arrival rate vs completed request throughput per bucket'}
+                        subtitle="Offered arrival rate vs completed request throughput per bucket"
                         help="Compares incoming request arrival rate against completion rate. Sustained arrival excess over completion indicates queueing accumulation."
                         helpFormula="Arrival_RPS_b = Arrivals_b / Δt_b;  Completed_RPS_b = Completed_b / Δt_b"
                         helpAlign="end"
+                        zoom={hasRateTimeline ? rateTimelineZoom : undefined}
+                        computing={isComputing}
+                        computingLabel="Computing arrival vs completion rate…"
                     >
                         {hasRateTimeline ? (
                             <>
-                                <div className="h-60 w-full">
+                                <TimeAxisZoomViewport zoom={rateTimelineZoom} className="h-60 w-full">
                                     <ResponsiveContainer width="100%" height="100%">
-                                        <LineChart data={timeline} margin={{ top: 22, right: 16, left: 0, bottom: 8 }}>
+                                        <LineChart data={rateChartData} margin={{ top: 22, right: 16, left: 0, bottom: 8 }}>
                                             <CartesianGrid stroke="var(--border-color)" strokeDasharray="3 3" vertical={false} />
                                             <XAxis
                                                 dataKey="t"
                                                 type="number"
-                                                domain={timelineDomain}
+                                                domain={rateTimelineZoom.xDomain}
+                                                allowDataOverflow={rateTimelineZoom.isZoomed}
                                                 tickFormatter={(v) => `${formatNumber(v)}s`}
                                                 tick={AXIS_TICK}
                                                 stroke="var(--border-color)"
@@ -2089,54 +2198,40 @@ export function WorkloadTab({ task, telemetry, analysisWindow = 'profiling' }) {
                                                 label={{ value: 'req/s', angle: -90, position: 'insideLeft', fill: 'var(--text-muted)', fontSize: 10 }}
                                             />
                                             <Tooltip cursor={LINE_TOOLTIP_CURSOR} content={<ArrivalRateTooltip />} />
-                                            {showWarmupOverlay && (
-                                                <ReferenceArea x1={0} x2={warmupSeconds} fill="var(--text-muted)" fillOpacity={0.08} />
-                                            )}
-                                            {showWarmupOverlay && (
-                                                <ReferenceLine
-                                                    x={warmupSeconds}
-                                                    stroke="var(--text-muted)"
-                                                    strokeDasharray="4 4"
-                                                    label={{
-                                                        value: 'Warmup',
-                                                        position: 'insideTopRight',
-                                                        fill: 'var(--text-muted)',
-                                                        fontSize: 10,
-                                                        dy: -18,
-                                                    }}
-                                                />
-                                            )}
+                                            {renderWorkloadWarmupOverlays(rateTimelineZoom, showWarmupOverlay, warmupSeconds)}
                                             <Line
                                                 type="monotone"
                                                 dataKey="arrival_rps"
                                                 name="Arrival Rate"
-                                                stroke={CHART_SERIES[1]}
+                                                stroke={lineSeries[0]}
                                                 strokeWidth={2}
                                                 connectNulls
-                                                dot={sparseDotProp(timeline, 'arrival_rps', CHART_SERIES[1])}
+                                                dot={sparseDotProp(rateChartData, 'arrival_rps', lineSeries[0])}
                                                 isAnimationActive={false}
                                             />
                                             <Line
                                                 type="monotone"
                                                 dataKey="completed_rps"
                                                 name="Completion Rate"
-                                                stroke={CHART_SERIES[0]}
+                                                stroke={lineSeries[1]}
                                                 strokeWidth={2}
                                                 connectNulls
-                                                dot={sparseDotProp(timeline, 'completed_rps', CHART_SERIES[0])}
+                                                dot={sparseDotProp(rateChartData, 'completed_rps', lineSeries[1])}
                                                 isAnimationActive={false}
                                             />
                                         </LineChart>
                                     </ResponsiveContainer>
-                                </div>
+                                </TimeAxisZoomViewport>
                                 <ChartLegend
                                     className="mt-3"
                                     entries={[
-                                        { label: 'Arrival Rate (req/s)', color: CHART_SERIES[1] },
-                                        { label: 'Completion Rate (req/s)', color: CHART_SERIES[0] },
+                                        { label: 'Arrival Rate (req/s)', color: lineSeries[0] },
+                                        { label: 'Completion Rate (req/s)', color: lineSeries[1] },
                                     ]}
                                 />
                             </>
+                        ) : isComputing ? (
+                            <div className="min-h-[160px]" />
                         ) : (
                             <EmptyState
                                 title="Arrival vs completion timeline unavailable"
@@ -2196,6 +2291,8 @@ export function WorkloadTab({ task, telemetry, analysisWindow = 'profiling' }) {
                             help="Shows how many sessions contain 1, 2, or more turns. Multi-turn sessions accumulate context across turns."
                             helpFormula="Sessions_k = Count(Sessions with Turn_Count = k)"
                             helpAlign="start"
+                            computing={isComputing}
+                            computingLabel="Computing turns per session…"
                         >
                             {turnsDistribution.length > 0 ? (
                                 <div className="h-60 w-full">
@@ -2215,11 +2312,11 @@ export function WorkloadTab({ task, telemetry, analysisWindow = 'profiling' }) {
                                                 stroke="var(--border-color)"
                                                 label={{ value: 'Sessions', angle: -90, position: 'insideLeft', fill: 'var(--text-muted)', fontSize: 10 }}
                                             />
-                                            <Tooltip cursor={BAR_TOOLTIP_CURSOR} content={<TurnsDistTooltip />} />
+                                            <Tooltip cursor={BAR_TOOLTIP_CURSOR} content={<TurnsDistTooltip palette={palette} />} />
                                             <Bar
                                                 dataKey="sessions"
                                                 name="Sessions"
-                                                fill={CHART_SERIES[3]}
+                                                fill={chartSeries[0]}
                                                 radius={[6, 6, 0, 0]}
                                                 maxBarSize={80}
                                                 isAnimationActive={false}
@@ -2227,6 +2324,8 @@ export function WorkloadTab({ task, telemetry, analysisWindow = 'profiling' }) {
                                         </BarChart>
                                     </ResponsiveContainer>
                                 </div>
+                            ) : isComputing ? (
+                                <div className="min-h-[160px]" />
                             ) : (
                                 <EmptyState
                                     title="Turn distribution unavailable"
@@ -2241,6 +2340,8 @@ export function WorkloadTab({ task, telemetry, analysisWindow = 'profiling' }) {
                             help="Tracks how Input Sequence Length expands with each conversation turn as prior history accumulates."
                             helpFormula="ISL_Turn_Stat = Stat(Input_Tokens | Turn_Depth = d)"
                             helpAlign="end"
+                            computing={isComputing}
+                            computingLabel="Computing ISL growth by turn…"
                         >
                             {islByTurn.length > 0 ? (
                                 <>
@@ -2261,21 +2362,23 @@ export function WorkloadTab({ task, telemetry, analysisWindow = 'profiling' }) {
                                                     label={{ value: 'Input Tokens', angle: -90, position: 'insideLeft', fill: 'var(--text-muted)', fontSize: 10 }}
                                                 />
                                                 <Tooltip cursor={BAR_TOOLTIP_CURSOR} content={<TurnIslTooltip />} />
-                                                <Bar dataKey="isl_p50" name="ISL P50" fill={CHART_SERIES[0]} radius={[6, 6, 0, 0]} maxBarSize={50} isAnimationActive={false} />
-                                                <Bar dataKey="isl_mean" name="ISL Mean" fill={CHART_SERIES[1]} radius={[6, 6, 0, 0]} maxBarSize={50} isAnimationActive={false} />
-                                                <Bar dataKey="isl_p90" name="ISL P90" fill={CHART_SERIES[2]} radius={[6, 6, 0, 0]} maxBarSize={50} isAnimationActive={false} />
+                                                <Bar dataKey="isl_p50" name="ISL P50" fill={chartSeries[0]} radius={[6, 6, 0, 0]} maxBarSize={50} isAnimationActive={false} />
+                                                <Bar dataKey="isl_mean" name="ISL Mean" fill={chartSeries[1]} radius={[6, 6, 0, 0]} maxBarSize={50} isAnimationActive={false} />
+                                                <Bar dataKey="isl_p90" name="ISL P90" fill={chartSeries[2]} radius={[6, 6, 0, 0]} maxBarSize={50} isAnimationActive={false} />
                                             </BarChart>
                                         </ResponsiveContainer>
                                     </div>
                                     <ChartLegend
                                         className="mt-3"
                                         entries={[
-                                            { label: 'ISL P50', color: CHART_SERIES[0] },
-                                            { label: 'ISL Mean', color: CHART_SERIES[1] },
-                                            { label: 'ISL P90', color: CHART_SERIES[2] },
+                                            { label: 'ISL P50', color: chartSeries[0] },
+                                            { label: 'ISL Mean', color: chartSeries[1] },
+                                            { label: 'ISL P90', color: chartSeries[2] },
                                         ]}
                                     />
                                 </>
+                            ) : isComputing ? (
+                                <div className="min-h-[160px]" />
                             ) : (
                                 <EmptyState
                                     title="Turn-depth ISL unavailable"
@@ -2284,6 +2387,14 @@ export function WorkloadTab({ task, telemetry, analysisWindow = 'profiling' }) {
                             )}
                         </ChartContainer>
                     </div>
+                ) : isComputing ? (
+                    <Panel
+                        title="Multi-Turn & Prefix Context Profile"
+                        computing
+                        computingLabel="Analyzing multi-turn sessions…"
+                    >
+                        <div className="min-h-[160px]" />
+                    </Panel>
                 ) : (
                     <Panel className="space-y-3">
                         <div className="flex flex-wrap items-center justify-between gap-2">

@@ -74,8 +74,8 @@
       "memory_io_throughput": { "metric": "hw_memory_io_rate_bytes_per_second", "unit": "bytes_per_second", "output_unit": "bytes_per_second", "aggregation": "sum", "tile_aggregation": "sum" },
       "memory_bandwidth_utilization": { "metric": "hw_memory_bandwidth_utilization_ratio", "unit": "ratio", "scale": 100, "output_unit": "percent", "aggregation": "avg", "tile_aggregation": "avg" },
       "memory_utilization": { "metric": "hw_memory_utilization_ratio", "unit": "ratio", "output_unit": "ratio", "aggregation": "avg", "tile_aggregation": "avg" },
-      "power": { "metric": "hw_power_watts", "unit": "watt", "output_unit": "watt", "aggregation": "sum", "tile_aggregation": "sum" },
-      "temperature": { "metric": "hw_temperature_celsius", "unit": "celsius", "output_unit": "celsius", "aggregation": "avg", "tile_aggregation": "avg" }
+      "power": { "metric": "hw_power_watts", "unit": "watt", "output_unit": "watt", "aggregation": "sum", "tile_aggregation": "sum", "preferred_match": { "hw_sensor_location": "card" } },
+      "temperature": { "metric": "hw_temperature_celsius", "unit": "celsius", "output_unit": "celsius", "aggregation": "avg", "tile_aggregation": "avg", "preferred_match": { "hw_sensor_location": "gpu" } }
     },
     "label_schema": {
       "node": "node",

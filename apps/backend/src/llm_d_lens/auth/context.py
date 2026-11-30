@@ -10,10 +10,11 @@ from __future__ import annotations
 import asyncio
 import contextvars
 import uuid
+from collections.abc import Sequence
 from dataclasses import dataclass, replace
 
-from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.requests import Request
+from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from llm_d_lens.auth.contracts import Principal, RoleBinding, ScopeType
 from llm_d_lens.auth.permissions import ALL_PERMISSIONS
@@ -40,8 +41,27 @@ def _is_model_token(token: str) -> bool:
     return token.startswith(_MODEL_TOKEN_PREFIXES)
 
 
-def _is_ext_authz_path(path: str) -> bool:
+def is_ext_authz_path(path: str, raw_path: bytes | None = None, *, root_path: str | bytes = "") -> bool:
+    """Return True only for canonical Envoy ext_authz paths, failing closed on traversal/encoding tricks."""
+    if bool(root_path):
+        return False
+    if not path or "\x00" in path or "\\" in path or ".." in path.split("/"):
+        return False
+    if raw_path is not None:
+        lowered = raw_path.lower()
+        if (
+            b"\x00" in raw_path
+            or b".." in raw_path
+            or b"\\" in raw_path
+            or b"%2e" in lowered
+            or b"%5c" in lowered
+            or b"%00" in lowered
+        ):
+            return False
     return path == _EXT_AUTHZ_PATH_PREFIX or path.startswith(_EXT_AUTHZ_PATH_PREFIX + "/")
+
+
+_is_ext_authz_path = is_ext_authz_path
 
 
 @dataclass
@@ -254,26 +274,71 @@ def _resolve_audit_permission(
     return compact, (permission,)
 
 
-class AuthContextMiddleware(BaseHTTPMiddleware):
-    """Attach the resolved principal (or ``None``) to ``request.state``."""
+def _extract_request_id_bytes(headers: Sequence[tuple[bytes, bytes]]) -> bytes:
+    """Extract non-empty x-request-id or x-prism-request-id from raw ASGI headers, else generate a UUID."""
+    prism_req_id: bytes | None = None
+    for key, value in headers:
+        lowered = key.lower()
+        if lowered == b"x-request-id" and value:
+            return value
+        if lowered == b"x-prism-request-id" and value and prism_req_id is None:
+            prism_req_id = value
+    if prism_req_id is not None:
+        return prism_req_id
+    return uuid.uuid4().hex.encode("ascii")
 
-    async def dispatch(self, request: Request, call_next):
+
+def _wrap_send_with_request_id(send: Send, req_id_bytes: bytes) -> Send:
+    """Wrap ASGI send to set x-request-id on http.response.start without modifying streaming body frames."""
+
+    async def send_with_request_id(message: Message) -> None:
+        if message["type"] == "http.response.start":
+            filtered = [(k, v) for k, v in message.get("headers", ()) if k.lower() != b"x-request-id"]
+            filtered.append((b"x-request-id", req_id_bytes))
+            message = {**message, "headers": filtered}
+        await send(message)
+
+    return send_with_request_id
+
+
+class AuthContextMiddleware:
+    """Pure-ASGI middleware that attaches the resolved principal (or ``None``) to ``scope["state"]``."""
+
+    def __init__(self, app: ASGIApp) -> None:
+        self.app = app
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+
+        path = scope.get("path", "")
+        raw_path = scope.get("raw_path")
+        if not scope.get("root_path") and is_ext_authz_path(path, raw_path, root_path=scope.get("root_path") or ""):
+            state = scope.setdefault("state", {})
+            state["principal"] = _disabled_principal() if get_settings().disabled else None
+            state["principal_token"] = None
+            state["auth_mode"] = "ext_authz"
+            req_id_bytes = _extract_request_id_bytes(scope.get("headers", ()))
+            await self.app(scope, receive, _wrap_send_with_request_id(send, req_id_bytes))
+            return
+
+        request = Request(scope)
         principal: Principal | None = None
         token = token_from_request(request)
         if get_settings().disabled:
             principal = _disabled_principal()
-        elif not _is_ext_authz_path(request.url.path):
+        elif token:
             # Forwarded credentials remain authoritative even when an internal
             # adapter also signs the request. Never upgrade a PAT or model token.
-            if token:
-                if not _is_model_token(token):
-                    principal = await asyncio.to_thread(default_service().validate, token)
-            elif (
-                request.headers.get("x-prism-principal-id")
-                and request.headers.get("x-prism-internal-ts")
-                and request.headers.get("x-prism-internal-sig")
-            ):
-                principal = await asyncio.to_thread(_internal_principal, request)
+            if not _is_model_token(token):
+                principal = await asyncio.to_thread(default_service().validate, token)
+        elif (
+            request.headers.get("x-prism-principal-id")
+            and request.headers.get("x-prism-internal-ts")
+            and request.headers.get("x-prism-internal-sig")
+        ):
+            principal = await asyncio.to_thread(_internal_principal, request)
         request.state.principal = principal
         request.state.principal_token = token
         found, permission = resolve_route_permission(request.method, request.url.path)
@@ -298,9 +363,11 @@ class AuthContextMiddleware(BaseHTTPMiddleware):
         )
         audit_token = _audit_context.set(context)
         try:
-            response = await call_next(request)
-            response.headers["x-request-id"] = context.request_id
-            return response
+            await self.app(
+                scope,
+                receive,
+                _wrap_send_with_request_id(send, context.request_id.encode("latin-1")),
+            )
         finally:
             _audit_context.reset(audit_token)
 

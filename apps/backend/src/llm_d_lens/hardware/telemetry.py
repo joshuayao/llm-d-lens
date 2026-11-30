@@ -9,11 +9,60 @@ hardware does not report that metric, so callers skip it (empty == disabled).
 
 from __future__ import annotations
 
+import math
+import re
 from collections.abc import Iterable, Mapping
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
     from .models import DeviceMetricSource, HardwareProfile
+
+_RE2_META = re.compile(r"([\\.+\*?()|\[\]{}^$])")
+_PROMQL_METRIC_RE = re.compile(r"^[a-zA-Z_:][a-zA-Z0-9_:]*$")
+_PROMQL_LABEL_RE = re.compile(r"^[a-zA-Z_][a-zA-Z0-9_]*$")
+_ALLOWED_PROMQL_AGGREGATIONS = frozenset({"avg", "sum", "max", "min", "count"})
+_POD_METRIC_KEY_RE = re.compile(r"^[a-zA-Z0-9_]+$")
+_DISALLOWED_JS_KEYS = frozenset({"__proto__", "constructor", "prototype", "toString", "valueOf", "hasOwnProperty"})
+_MAX_POD_METRIC_KEY_LEN = 64
+_MAX_POD_METRIC_ENTRIES = 64
+_MAX_FALLBACK_METRIC_LEN = 1024
+
+
+def escape_promql_string(value: str) -> str:
+    """Escape a string literal for embedding inside PromQL double quotes."""
+    return value.replace("\\", "\\\\").replace('"', '\\"').replace("\n", "\\n").replace("\r", "\\r")
+
+
+def _escape_promql_re2(value: str) -> str:
+    return escape_promql_string(_RE2_META.sub(r"\\\1", value))
+
+
+def validate_promql_metric(metric: str) -> str:
+    """Validate and return a PromQL metric identifier."""
+    if not isinstance(metric, str) or not _PROMQL_METRIC_RE.match(metric):
+        raise ValueError(f"Invalid PromQL metric identifier: {metric!r}")
+    return metric
+
+
+def validate_promql_label(label: str) -> str:
+    """Validate and return a PromQL label identifier."""
+    if not isinstance(label, str) or not _PROMQL_LABEL_RE.match(label):
+        raise ValueError(f"Invalid PromQL label identifier: {label!r}")
+    return label
+
+
+def validate_promql_aggregation(aggregation: str) -> str:
+    """Validate and return an allowed PromQL aggregation operator."""
+    if not isinstance(aggregation, str) or aggregation not in _ALLOWED_PROMQL_AGGREGATIONS:
+        raise ValueError(f"Unsupported PromQL aggregation: {aggregation!r}")
+    return aggregation
+
+
+def validate_promql_scale(scale: float) -> float:
+    """Validate that a PromQL scale multiplier is a finite number."""
+    if not isinstance(scale, (int, float)) or isinstance(scale, bool) or not math.isfinite(scale):
+        raise ValueError(f"Invalid PromQL scale multiplier: {scale!r}")
+    return float(scale)
 
 
 def device_metric_source(profile: HardwareProfile | None, name: str) -> DeviceMetricSource | None:
@@ -26,15 +75,34 @@ def device_metric_source(profile: HardwareProfile | None, name: str) -> DeviceMe
     return source
 
 
-def _selector(*matcher_maps: Mapping[str, str] | None) -> str:
+def matches_device_metric_source(labels: Mapping[str, object], source: DeviceMetricSource) -> bool:
+    """Return whether sample labels satisfy exact ``match`` and non-empty ``preferred_match``."""
+    for key, expected in (source.match or {}).items():
+        if labels.get(key) != expected:
+            return False
+    for key, expected in (source.preferred_match or {}).items():
+        actual = labels.get(key)
+        if actual is not None and str(actual) != "" and str(actual) != expected:
+            return False
+    return True
+
+
+def _selector(*matcher_maps: Mapping[str, str] | None, preferred_match: Mapping[str, str] | None = None) -> str:
     items: dict[str, str] = {}
     for matchers in matcher_maps:
         for key, value in (matchers or {}).items():
             if value:
-                items[str(key)] = str(value)
-    if not items:
+                items[validate_promql_label(str(key))] = str(value)
+    clauses = [f'{key}="{escape_promql_string(value)}"' for key, value in items.items()]
+    for key, value in (preferred_match or {}).items():
+        if value:
+            k_str = validate_promql_label(str(key))
+            if k_str not in items:
+                escaped_val = _escape_promql_re2(str(value))
+                clauses.append(f'{k_str}=~"{escaped_val}|"')
+    if not clauses:
         return ""
-    return "{" + ",".join(f'{key}="{value}"' for key, value in items.items()) + "}"
+    return "{" + ",".join(clauses) + "}"
 
 
 def scoped_device_query(
@@ -45,11 +113,16 @@ def scoped_device_query(
     by: str | None = None,
 ) -> str:
     """``<aggregation>(<metric>{<match>}) [by (<by>)] [* <scale>]``."""
-    expression = f"{aggregation}({source.metric}{_selector(source.match, match)})"
-    if by:
-        expression += f" by ({by})"
-    if source.scale != 1.0:
-        expression += f" * {source.scale:g}"
+    metric = validate_promql_metric(source.metric)
+    agg = validate_promql_aggregation(aggregation)
+    scale = validate_promql_scale(source.scale)
+    by_label = validate_promql_label(by) if by else None
+    selector = _selector(source.match, match, preferred_match=source.preferred_match)
+    expression = f"{agg}({metric}{selector})"
+    if by_label:
+        expression += f" by ({by_label})"
+    if scale != 1.0:
+        expression += f" * {scale:g}"
     return expression
 
 
@@ -94,8 +167,6 @@ DEVICE_RESULT_KEYS = {
 def parse_device_metrics(payload: str | None, profile: HardwareProfile | None) -> dict | None:
     """Normalize a direct exporter snapshot using every declared metric source."""
     import json
-    import math
-    import re
     from datetime import UTC, datetime
 
     if not payload or profile is None or profile.telemetry is None:
@@ -127,7 +198,7 @@ def parse_device_metrics(payload: str | None, profile: HardwareProfile | None) -
             continue
         node = labels.get(labels_schema.get("node", ""), "")
         for semantic, source in telemetry.device_metric_sources.items():
-            if source.metric != sample[1] or any(labels.get(key) != expected for key, expected in source.match.items()):
+            if source.metric != sample[1] or not matches_device_metric_source(labels, source):
                 continue
             device = devices.setdefault(
                 (node, identity),
@@ -224,3 +295,228 @@ def workload_telemetry_profiles(profiles, pods, claims):
                 )
             )
     return selected
+
+
+NEUTRAL_DEVICE_METRIC_PLACEHOLDERS: dict[str, str] = {
+    "utilization": "<device_utilization_metric>",
+    "framebuffer_used": "<device_fb_used_metric>",
+    "framebuffer_free": "<device_fb_free_metric>",
+    "vram": "<device_vram_metric>",
+    "memory_bandwidth_utilization": "<device_memory_bandwidth_utilization_metric>",
+    "memory_utilization": "<device_memory_utilization_metric>",
+    "memory_io_throughput": "<device_memory_io_metric>",
+    "power": "<device_power_metric>",
+    "temperature": "<device_temperature_metric>",
+    "device_info": "<device_info_metric>",
+}
+
+_DEFAULT_DEVICE_AGGREGATIONS: dict[str, str] = {
+    "utilization": "avg",
+    "framebuffer_used": "sum",
+    "framebuffer_free": "sum",
+    "vram": "sum",
+    "memory_bandwidth_utilization": "avg",
+    "memory_utilization": "avg",
+    "memory_io_throughput": "sum",
+    "power": "sum",
+    "temperature": "avg",
+    "device_info": "count",
+}
+
+_STANDARD_DEVICE_SEMANTICS = (
+    "utilization",
+    "framebuffer_used",
+    "framebuffer_free",
+    "memory_bandwidth_utilization",
+    "memory_utilization",
+    "memory_io_throughput",
+    "power",
+    "temperature",
+)
+
+
+def _format_scale(scale: float) -> str:
+    validated = validate_promql_scale(scale)
+    return str(int(validated)) if validated.is_integer() else f"{validated:g}"
+
+
+def format_device_metric_source(source: DeviceMetricSource, *, aggregated: bool = False) -> str:
+    """Format a ``DeviceMetricSource`` as a PromQL expression with optional aggregation."""
+    metric = validate_promql_metric(source.metric)
+    scale = validate_promql_scale(source.scale)
+    selector = _selector(source.match, preferred_match=source.preferred_match)
+    base = f"{metric}{selector}"
+    if aggregated:
+        agg = validate_promql_aggregation(source.aggregation or "avg")
+        expr = f"{agg}({base})"
+    else:
+        expr = base
+    if scale != 1.0:
+        expr = f"{expr} * {_format_scale(scale)}"
+    return expr
+
+
+def _is_neutral_placeholder_expr(value: str) -> bool:
+    return "<device_" in value or (value.startswith("<") and value.endswith(">"))
+
+
+def _valid_pod_metric_key(raw_key: Any) -> str | None:
+    if not isinstance(raw_key, str):
+        return None
+    key = raw_key.strip()
+    if not key or len(key) > _MAX_POD_METRIC_KEY_LEN or key in _DISALLOWED_JS_KEYS or not _POD_METRIC_KEY_RE.match(key):
+        return None
+    return key
+
+
+def _valid_fallback_metric(value: Any) -> str | None:
+    if not isinstance(value, str) or len(value) > _MAX_FALLBACK_METRIC_LEN:
+        return None
+    parts = [
+        part.strip() for part in value.split(" | ") if part.strip() and not _is_neutral_placeholder_expr(part.strip())
+    ]
+    if not parts:
+        return None
+    return " | ".join(dict.fromkeys(parts))
+
+
+def _profile_vram_expressions(profile: HardwareProfile) -> tuple[str, str] | None:
+    """Derive unaggregated and aggregated VRAM PromQL expressions for a profile."""
+    if profile.telemetry is None:
+        return None
+    if (src := device_metric_source(profile, "vram")) is not None:
+        return format_device_metric_source(src), format_device_metric_source(src, aggregated=True)
+    used = device_metric_source(profile, "framebuffer_used")
+    free = device_metric_source(profile, "framebuffer_free")
+    if used is not None and free is not None:
+        used_metric = validate_promql_metric(used.metric)
+        free_metric = validate_promql_metric(free.metric)
+        used_scale = validate_promql_scale(used.scale)
+        free_scale = validate_promql_scale(free.scale)
+        used_sel = f"{used_metric}{_selector(used.match, preferred_match=used.preferred_match)}"
+        free_sel = f"{free_metric}{_selector(free.match, preferred_match=free.preferred_match)}"
+        if used_scale == free_scale:
+            summed = f"{used_sel} + {free_sel}"
+            if used_scale != 1.0:
+                scale_str = _format_scale(used_scale)
+                return f"({summed}) * {scale_str}", f"sum({summed}) * {scale_str}"
+            return summed, f"sum({summed})"
+        used_term = format_device_metric_source(used)
+        free_term = format_device_metric_source(free)
+        return f"{used_term} + {free_term}", f"sum({used_term} + {free_term})"
+    raw_vram = (profile.telemetry.device_metrics or {}).get("vram")
+    if isinstance(raw_vram, str) and raw_vram.strip():
+        vram_expr = raw_vram.strip()
+        return vram_expr, f"sum({vram_expr})"
+    return None
+
+
+def _profile_device_info_expression(profile: HardwareProfile) -> str | None:
+    """Resolve the device-info / capacity-probe PromQL expression for a profile."""
+    if profile.telemetry is None:
+        return None
+    device_metrics = profile.telemetry.device_metrics or {}
+    info_expr = device_metrics.get("device_info") or device_metrics.get("gpu_info")
+    if isinstance(info_expr, str) and info_expr.strip():
+        return info_expr.strip()
+    first_source = next(
+        (src for src in (profile.telemetry.device_metric_sources or {}).values() if src.metric),
+        None,
+    )
+    if first_source is None:
+        return None
+    first_metric = validate_promql_metric(first_source.metric)
+    return f"{first_metric}{_selector(first_source.match, preferred_match=first_source.preferred_match)}"
+
+
+def build_prometheus_metrics_descriptor(
+    profiles: Iterable[HardwareProfile],
+    *,
+    fallback: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Build a profile-driven ``prometheus_metrics`` descriptor for telemetry payloads."""
+    active_profiles: list[HardwareProfile] = []
+    seen_profile_ids: set[str] = set()
+    for profile in profiles:
+        if profile is None:
+            continue
+        pid = str(getattr(profile, "id", "") or "").strip()
+        if pid and pid in seen_profile_ids:
+            continue
+        if pid:
+            seen_profile_ids.add(pid)
+        active_profiles.append(profile)
+
+    device_exprs: dict[str, list[str]] = {key: [] for key in NEUTRAL_DEVICE_METRIC_PLACEHOLDERS}
+    agg_exprs: dict[str, list[str]] = {key: [] for key in NEUTRAL_DEVICE_METRIC_PLACEHOLDERS}
+    pod_by_key: dict[str, list[str]] = {}
+
+    for profile in active_profiles:
+        for semantic in _STANDARD_DEVICE_SEMANTICS:
+            if (src := device_metric_source(profile, semantic)) is not None:
+                device_exprs[semantic].append(format_device_metric_source(src))
+                agg_exprs[semantic].append(format_device_metric_source(src, aggregated=True))
+        if (vram_pair := _profile_vram_expressions(profile)) is not None:
+            device_exprs["vram"].append(vram_pair[0])
+            agg_exprs["vram"].append(vram_pair[1])
+        if (info_expr := _profile_device_info_expression(profile)) is not None:
+            device_exprs["device_info"].append(info_expr)
+            agg_exprs["device_info"].append(f"count({info_expr})")
+        if profile.telemetry is not None:
+            for k, metric_name in (profile.telemetry.pod_metrics or {}).items():
+                k_str = _valid_pod_metric_key(k)
+                m_str = str(metric_name).strip() if metric_name is not None else ""
+                if k_str and m_str:
+                    pod_by_key.setdefault(k_str, []).append(m_str)
+
+    fb_device = (
+        fallback.get("device") if isinstance(fallback, Mapping) and isinstance(fallback.get("device"), Mapping) else {}
+    )
+    fb_agg = (
+        fallback.get("device_aggregated")
+        if isinstance(fallback, Mapping) and isinstance(fallback.get("device_aggregated"), Mapping)
+        else {}
+    )
+
+    device: dict[str, str] = {}
+    device_aggregated: dict[str, str] = {}
+    for key, placeholder in NEUTRAL_DEVICE_METRIC_PLACEHOLDERS.items():
+        default_agg = _DEFAULT_DEVICE_AGGREGATIONS[key]
+        dedup_dev = list(dict.fromkeys(device_exprs[key]))
+        dedup_agg = list(dict.fromkeys(agg_exprs[key]))
+        if dedup_dev:
+            device[key] = " | ".join(dedup_dev)
+            device_aggregated[key] = " | ".join(dedup_agg) if dedup_agg else f"{default_agg}({device[key]})"
+            continue
+        fb_dev_val = _valid_fallback_metric(fb_device.get(key))
+        fb_agg_val = _valid_fallback_metric(fb_agg.get(key))
+        device[key] = fb_dev_val if fb_dev_val is not None else placeholder
+        if fb_agg_val is not None:
+            device_aggregated[key] = fb_agg_val
+        elif fb_dev_val is not None:
+            device_aggregated[key] = f"{default_agg}({fb_dev_val})"
+        else:
+            device_aggregated[key] = f"{default_agg}({placeholder})"
+
+    pod: dict[str, str] = {key: " | ".join(dict.fromkeys(vals)) for key, vals in pod_by_key.items()}
+    if not active_profiles and isinstance(fallback, Mapping) and isinstance(fallback.get("pod"), Mapping):
+        for raw_key, raw_val in fallback["pod"].items():
+            k_str = _valid_pod_metric_key(raw_key)
+            if k_str is None:
+                continue
+            if k_str not in pod and len(pod) >= _MAX_POD_METRIC_ENTRIES:
+                continue
+            v_str = _valid_fallback_metric(raw_val)
+            if v_str is not None:
+                pod[k_str] = v_str
+
+    profile_ids = [profile.id for profile in active_profiles if profile.id]
+    if not active_profiles and isinstance(fallback, Mapping) and isinstance(fallback.get("profiles"), list):
+        profile_ids = [pid.strip() for pid in fallback["profiles"] if isinstance(pid, str) and pid.strip()]
+
+    return {
+        "profiles": profile_ids,
+        "device": device,
+        "device_aggregated": device_aggregated,
+        "pod": pod,
+    }

@@ -156,6 +156,7 @@
         "unit": { "type": "string" },
         "scale": { "type": "number" },
         "match": { "$ref": "#/$defs/string_map" },
+        "preferred_match": { "$ref": "#/$defs/string_map" },
         "output_unit": { "type": "string" },
         "aggregation": {
           "enum": ["avg", "sum", "max"]

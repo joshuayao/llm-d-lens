@@ -277,6 +277,7 @@ class DeviceMetricSource:
     unit: str = ""
     scale: float = 1.0
     match: Mapping[str, str] = field(default_factory=dict)
+    preferred_match: Mapping[str, str] = field(default_factory=dict)
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> DeviceMetricSource:
@@ -292,10 +293,11 @@ class DeviceMetricSource:
             unit=str(data.get("unit") or ""),
             scale=scale,
             match=_str_map(data.get("match")),
+            preferred_match=_str_map(data.get("preferred_match")),
         )
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        payload: dict[str, Any] = {
             "output_unit": self.output_unit,
             "aggregation": self.aggregation,
             "tile_aggregation": self.tile_aggregation,
@@ -304,6 +306,9 @@ class DeviceMetricSource:
             "scale": self.scale,
             "match": dict(self.match),
         }
+        if self.preferred_match:
+            payload["preferred_match"] = dict(self.preferred_match)
+        return payload
 
 
 @dataclass(frozen=True)

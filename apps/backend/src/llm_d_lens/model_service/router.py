@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import itertools
 import json
 import logging
 import os
@@ -20,8 +21,11 @@ from contextlib import suppress
 from datetime import datetime, timedelta
 from typing import Annotated, Any
 
+import pydantic_core
 from fastapi import APIRouter, BackgroundTasks, HTTPException, Query, Request
 from fastapi.responses import JSONResponse, Response, StreamingResponse
+from starlette.background import BackgroundTask
+from starlette.requests import ClientDisconnect
 
 from llm_d_lens.api.problems import problem
 from llm_d_lens.auth.access import (
@@ -41,6 +45,7 @@ from llm_d_lens.db.dao.base import read_only_scope
 from llm_d_lens.deploy.usage import register_usage_probe
 from llm_d_lens.model_service.contracts import (
     AuthorizeRequest,
+    AuthorizeResult,
     GroupCreateRequest,
     GroupPublishRequest,
     GroupStatusRequest,
@@ -75,6 +80,7 @@ from llm_d_lens.model_service.gateway_ops import (
     local_public_ip,
 )
 from llm_d_lens.model_service.service import (
+    ModelService,
     ModelServiceConflictError,
     ModelServiceNotFoundError,
     ModelServiceUnauthorizedError,
@@ -1475,6 +1481,92 @@ async def internal_authorize_rest(request: Request, rest: str) -> Response:
     return await _authorize(request, rest)
 
 
+MAX_EXT_AUTHZ_BODY_BYTES = 50 * 1024 * 1024
+
+_MODEL_KEY_VARIANTS = tuple(
+    "".join(chars) for chars in itertools.product(*(("m", "M"), ("o", "O"), ("d", "D"), ("e", "E"), ("l", "L")))
+)
+
+_AUTHZ_BODY_VALIDATOR = pydantic_core.SchemaValidator(
+    pydantic_core.core_schema.typed_dict_schema(
+        {
+            "token": pydantic_core.core_schema.typed_dict_field(pydantic_core.core_schema.str_schema(), required=False),
+            **{
+                variant: pydantic_core.core_schema.typed_dict_field(
+                    pydantic_core.core_schema.str_schema(), required=False
+                )
+                for variant in _MODEL_KEY_VARIANTS
+            },
+        },
+        extra_behavior="ignore",
+    )
+)
+
+
+def _normalize_authz_body_fields(parsed: object) -> dict[str, str]:
+    if not isinstance(parsed, dict):
+        return {}
+    fields: dict[str, str] = {}
+    if "token" in parsed:
+        fields["token"] = parsed["token"].strip()
+    model_values = {value.strip() for key, value in parsed.items() if key != "token"}
+    if len(model_values) > 1:
+        raise ModelServiceUnauthorizedError("conflicting model fields in authorization body")
+    if len(model_values) == 1:
+        fields["model"] = next(iter(model_values))
+    return fields
+
+
+def _extract_authz_body_fields(raw_body: bytes) -> dict[str, str]:
+    if not raw_body:
+        return {}
+    if raw_body.startswith(b"\xef\xbb\xbf"):
+        raw_body = raw_body[3:]
+    if not raw_body:
+        return {}
+    try:
+        parsed = _AUTHZ_BODY_VALIDATOR.validate_json(raw_body)
+    except pydantic_core.ValidationError as exc:
+        active_exc = exc
+        try:
+            raw_body.decode("utf-8")
+        except UnicodeDecodeError:
+            decoded = raw_body.decode("utf-8", errors="replace")
+            try:
+                parsed = _AUTHZ_BODY_VALIDATOR.validate_json(decoded)
+            except pydantic_core.ValidationError as retry_exc:
+                active_exc = retry_exc
+            else:
+                return _normalize_authz_body_fields(parsed)
+        if all(
+            err.get("loc") == () and err.get("type") in {"json_invalid", "dict_type"} for err in active_exc.errors()
+        ):
+            return {}
+        raise ModelServiceUnauthorizedError("invalid authorization request body") from active_exc
+    return _normalize_authz_body_fields(parsed)
+
+
+def _serialize_authorize_result(result: AuthorizeResult) -> bytes:
+    return json.dumps(
+        {
+            "userId": result.user_id,
+            "tokenId": result.token_id,
+            "groupId": result.group_id,
+            "groupName": result.group_name,
+            "modelRef": result.model_ref,
+            "clusterId": result.cluster_id,
+            "executionId": result.execution_id,
+            "targetNamespace": result.target_namespace,
+            "targetService": result.target_service,
+            "targetPort": result.target_port,
+            "endpointKind": result.endpoint_kind,
+        },
+        ensure_ascii=False,
+        allow_nan=False,
+        separators=(",", ":"),
+    ).encode("utf-8")
+
+
 async def _authorize(request: Request, rest: str | None) -> Response:
     """Envoy ext_authz entry point.
 
@@ -1488,29 +1580,66 @@ async def _authorize(request: Request, rest: str | None) -> Response:
     """
     payload: dict[str, Any] = {}
     content_length = (request.headers.get("content-length") or "").strip()
-    if content_length != "0" or request.headers.get("transfer-encoding"):
-        raw_body = await request.body()
+    has_transfer_encoding = bool(request.headers.get("transfer-encoding"))
+    if content_length != "0" or has_transfer_encoding:
+        if content_length.isdigit() and int(content_length) > MAX_EXT_AUTHZ_BODY_BYTES:
+            return JSONResponse({"error": "request entity too large"}, status_code=413)
+        try:
+            if "body" in request.__dict__:
+                raw_body = await request.body()
+                if len(raw_body) > MAX_EXT_AUTHZ_BODY_BYTES:
+                    return JSONResponse({"error": "request entity too large"}, status_code=413)
+            else:
+                chunks: list[bytes] = []
+                size = 0
+                async for chunk in request.stream():
+                    if not chunk:
+                        continue
+                    size += len(chunk)
+                    if size > MAX_EXT_AUTHZ_BODY_BYTES:
+                        return JSONResponse({"error": "request entity too large"}, status_code=413)
+                    chunks.append(chunk)
+                if not chunks:
+                    raw_body = b""
+                elif len(chunks) == 1:
+                    raw_body = chunks[0]
+                else:
+                    raw_body = b"".join(chunks)
+        except ClientDisconnect:
+            return Response(status_code=499)
         if raw_body:
             try:
-                parsed = json.loads(raw_body)
-            except Exception:  # noqa: BLE001 - body may be empty/non-JSON
-                parsed = {}
-            if isinstance(parsed, dict):
-                payload = parsed
+                payload = _extract_authz_body_fields(raw_body)
+            except ModelServiceUnauthorizedError as error:
+                return problem(
+                    401,
+                    "Invalid token",
+                    str(error),
+                    "token_invalid",
+                    headers={"x-lens-error": "invalid token"},
+                )
     authorization = request.headers.get("authorization", "")
     header_token = authorization[7:].strip() if authorization.lower().startswith("bearer ") else ""
-    token = str(payload.get("token") or header_token or request.headers.get("x-api-key", "") or "")
-    model = str(
-        payload.get("model")
-        or request.headers.get("x-lens-model", "")
-        or request.headers.get("x-gateway-base-model-name", "")
-        or ""
-    )
+    token = (payload.get("token") or header_token or request.headers.get("x-api-key", "") or "").strip()
+    if "model" in payload:
+        model = payload["model"]
+    else:
+        gateway_model = (request.headers.get("x-gateway-base-model-name") or "").strip()
+        lens_model = (request.headers.get("x-lens-model") or "").strip()
+        if gateway_model and lens_model and gateway_model != lens_model:
+            return problem(
+                401,
+                "Invalid token",
+                "conflicting model headers",
+                "token_invalid",
+                headers={"x-lens-error": "invalid token"},
+            )
+        model = gateway_model or lens_model
     target = (rest or "").strip("/")
     # The Gateway's ext_authz path carries its cluster id (".../authorize/cluster/<id>/...").
     cluster_match = re.search(r"(?:^|/)cluster/([A-Za-z0-9_-]+)", target)
     cluster_id = cluster_match.group(1) if cluster_match else None
-    client_ip = request.client.host if request.client else None
+    client_ip = (request.client.host.strip() or None) if request.client and request.client.host else None
     if target.endswith("v1/models"):
         record = await asyncio.to_thread(_service.tokens.validate, token, ip=client_ip)
         if record is None:
@@ -1533,12 +1662,38 @@ async def _authorize(request: Request, rest: str | None) -> Response:
             "token_invalid",
             headers={"x-lens-error": "missing token or model"},
         )
+    use_fast_path = isinstance(_service, ModelService) and "authorize_request" not in _service.__dict__
+    pending_touch = None
+    user_id_hash = ""
+    authz_request = AuthorizeRequest.model_construct(
+        token=token,
+        model=model,
+        request_id=None,
+        client_ip=client_ip,
+    )
     try:
-        result = await asyncio.to_thread(
-            _service.authorize_request,
-            AuthorizeRequest(token=token, model=model, client_ip=client_ip),
-            cluster_id=cluster_id,
-        )
+        if use_fast_path:
+            fast_hit = _service.try_authorize_cached(
+                raw_token=token,
+                model=model,
+                cluster_id=cluster_id,
+                client_ip=client_ip,
+            )
+            if fast_hit is not None:
+                result, user_id_hash, pending_touch = fast_hit
+            else:
+                result, user_id_hash, pending_touch = await asyncio.to_thread(
+                    _service.authorize_request_for_http,
+                    authz_request,
+                    cluster_id=cluster_id,
+                )
+        else:
+            result = await asyncio.to_thread(
+                _service.authorize_request,
+                authz_request,
+                cluster_id=cluster_id,
+            )
+            user_id_hash = hashlib.sha256(result.user_id.encode()).hexdigest()[:32]
     except ModelServiceUnauthorizedError as error:
         return problem(401, "Invalid token", str(error), "token_invalid", headers={"x-lens-error": "invalid token"})
     except ModelServiceNotFoundError as error:
@@ -1546,7 +1701,7 @@ async def _authorize(request: Request, rest: str | None) -> Response:
             404, "Model not found", str(error), "model_not_found", headers={"x-lens-error": "model not found"}
         )
     headers = {
-        "x-lens-user-id": hashlib.sha256(result.user_id.encode()).hexdigest()[:32],
+        "x-lens-user-id": user_id_hash,
         "x-lens-token": result.token_id,
         "x-lens-group": result.group_id,
         "x-lens-group-name": result.group_name,
@@ -1559,7 +1714,22 @@ async def _authorize(request: Request, rest: str | None) -> Response:
         # the usage sync maps back to this token/user (see usage_sync.py).
         "x-llm-d-inference-fairness-id": result.token_id,
     }
-    return JSONResponse(content=result.model_dump(mode="json", by_alias=True), headers=headers)
+    bg_task = (
+        BackgroundTask(
+            _service.tokens.execute_claimed_touch,
+            pending_touch[0],
+            when=pending_touch[1],
+            ip=pending_touch[2],
+        )
+        if pending_touch is not None
+        else None
+    )
+    return Response(
+        content=_serialize_authorize_result(result),
+        media_type="application/json",
+        headers=headers,
+        background=bg_task,
+    )
 
 
 @internal_router.post("/record-usage", summary="Record a completed inference's token usage (idempotent).")

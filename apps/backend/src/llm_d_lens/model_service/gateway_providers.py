@@ -592,7 +592,19 @@ def render_gateway_ext_auth(
             }
         )
         traffic_policy: dict[str, Any] = {
-            "connectionPool": {"http": {"idleTimeout": "90s"}},
+            "connectionPool": {
+                "tcp": {
+                    "maxConnections": 1024,
+                    "connectTimeout": "2s",
+                    "tcpKeepalive": {"time": "60s", "interval": "15s", "probes": 4},
+                },
+                "http": {
+                    "idleTimeout": "90s",
+                    "http1MaxPendingRequests": 1024,
+                    "http2MaxRequests": 1024,
+                    "maxRequestsPerConnection": 0,
+                },
+            },
         }
         if authz_tls_insecure:
             traffic_policy["tls"] = {"mode": "SIMPLE", "insecureSkipVerify": True}

@@ -1,7 +1,7 @@
 (function () {
   "use strict";
 
-  const PALETTE = ["#4c9aff", "#2ec27e", "#f5a623", "#a78bfa", "#ef5350", "#38bdf8", "#f472b6"];
+  const PALETTE = ["#4c9aff", "#2ec27e", "#f5a623", "#a78bfa", "#ef5350", "#38bdf8", "#f472b6", "#14b8a6", "#94a3b8"];
   const STATUS_COLORS = {
     healthy: "#2ec27e",
     queueing: "#f5a623",
@@ -10,6 +10,80 @@
     error: "#dc2626",
     unknown: "#64748b",
   };
+  const PALETTE_LINE_LIGHT = ["#0095D9", "#2251FF", "#16325C", "#111827", "#5E60CE", "#64748B", "#007A87", "#B45309"];
+  const PALETTE_AREA_LIGHT = ["#0095D9", "#2251FF", "#16325C", "#5E60CE", "#64748B", "#0284C7", "#007A87", "#111827", "#B45309"];
+  const PALETTE_LIGHT = PALETTE_AREA_LIGHT;
+  const STATUS_COLORS_LIGHT = {
+    healthy: "#0095D9",
+    queueing: "#2251FF",
+    kv_pressure: "#16325C",
+    evicting: "#B91C1C",
+    error: "#B91C1C",
+    unknown: "#64748B",
+    slo: "#475569",
+  };
+  const THRESHOLD_COLOR_LIGHT = "#475569";
+  const THRESHOLD_COLOR_DARK = "#94a3b8";
+  const STATUS_COLORS_DARK_EXT = Object.assign({}, STATUS_COLORS, { slo: "#94a3b8" });
+  const THROUGHPUT_QPS_COLORS_DARK = {
+    completed: "#d97706",
+    goodput: "#059669",
+    outputTps: "#7c3aed",
+    arrived: "#0284c7",
+  };
+  const THROUGHPUT_QPS_COLORS_LIGHT = {
+    completed: "#0095D9",
+    goodput: "#2251FF",
+    outputTps: "#16325C",
+    arrived: "#111827",
+  };
+  const LATENCY_STAT_COLORS_LIGHT = {
+    min: "#64748B",
+    p50: "#0095D9",
+    mean: "#2251FF",
+    p90: "#16325C",
+    p99: "#111827",
+    max: "#5E60CE",
+  };
+  const SLOT_TIER_COLORS_DARK = { cold: "#f85149", partial: "#f59e0b", warm: "#10b981" };
+  const SLOT_TIER_COLORS_LIGHT = { cold: "#16325C", partial: "#2251FF", warm: "#0095D9" };
+  const HEATMAP_STOPS_LIGHT = [
+    [0, 149, 217],
+    [34, 81, 255],
+    [25, 57, 183],
+    [22, 50, 92],
+  ];
+  const PHASE_COLORS_DARK = {
+    warmupFill: "rgba(245, 166, 35, 0.10)",
+    warmupStroke: "#f5a623",
+    drainFill: "rgba(148, 163, 184, 0.10)",
+    swimlaneWarmupFill: "rgba(245, 158, 11, 0.12)",
+    swimlaneWarmupSwatchBg: "rgba(245, 158, 11, 0.18)",
+    swimlaneWarmupStroke: "#f59e0b",
+    swimlaneStripe: "rgba(148, 163, 184, 0.04)",
+  };
+  const PHASE_COLORS_LIGHT = {
+    warmupFill: "rgba(180, 83, 9, 0.09)",
+    warmupStroke: "#B45309",
+    drainFill: "rgba(90, 107, 124, 0.09)",
+    swimlaneWarmupFill: "rgba(180, 83, 9, 0.10)",
+    swimlaneWarmupSwatchBg: "rgba(180, 83, 9, 0.14)",
+    swimlaneWarmupStroke: "#B45309",
+    swimlaneStripe: "rgba(5, 28, 44, 0.03)",
+  };
+  function isLightTheme() { return state.theme === "light"; }
+  function activePalette() { return isLightTheme() ? PALETTE_LIGHT : PALETTE; }
+  function activeLinePalette() { return isLightTheme() ? PALETTE_LINE_LIGHT : PALETTE; }
+  function activeStatusColors() { return isLightTheme() ? STATUS_COLORS_LIGHT : STATUS_COLORS_DARK_EXT; }
+  function activeThresholdColor() { return isLightTheme() ? THRESHOLD_COLOR_LIGHT : THRESHOLD_COLOR_DARK; }
+  function activeThroughputQpsColors() { return isLightTheme() ? THROUGHPUT_QPS_COLORS_LIGHT : THROUGHPUT_QPS_COLORS_DARK; }
+  function activeSlotTierColors() { return isLightTheme() ? SLOT_TIER_COLORS_LIGHT : SLOT_TIER_COLORS_DARK; }
+  function activeHeatmapStops() { return isLightTheme() ? HEATMAP_STOPS_LIGHT : HEATMAP_STOPS; }
+  function activePhaseColors() { return isLightTheme() ? PHASE_COLORS_LIGHT : PHASE_COLORS_DARK; }
+  function activeCardBg() {
+    return getComputedStyle(document.documentElement).getPropertyValue("--bg-card").trim() || (isLightTheme() ? "#FFFFFF" : "#171f2c");
+  }
+  function svgLabelInk(color) { return isLightTheme() && (color === "#0095D9" || color === "#0284C7") ? "#0369A1" : color; }
   const SVG_NS = "http://www.w3.org/2000/svg";
 
   let state = {
@@ -27,7 +101,10 @@
     workloadOslHistMode: "count",
     systemNode: null,
     systemNic: null,
+    transferCategory: "all",
+    offloadRightChartMode: "duty",
     crosshairXRatio: null,
+    crosshairTime: null,
     crosshairSubscribers: [],
   };
 
@@ -38,7 +115,10 @@
         if (v === undefined || v === null) continue;
         if (k === "className") node.className = v;
         else if (k === "textContent") node.textContent = String(v);
-        else if (k.startsWith("on") && typeof v === "function") node.addEventListener(k.slice(2).toLowerCase(), v);
+        else if (k === "disabled") {
+          node.disabled = Boolean(v);
+          if (v) node.setAttribute("disabled", "disabled");
+        } else if (k.startsWith("on") && typeof v === "function") node.addEventListener(k.slice(2).toLowerCase(), v);
         else node.setAttribute(k, String(v));
       }
     }
@@ -76,7 +156,9 @@
     const node = document.createElementNS(SVG_NS, tag);
     if (attrs) {
       for (const [k, v] of Object.entries(attrs)) {
-        if (v !== undefined && v !== null) node.setAttribute(k, String(v));
+        if (v !== undefined && v !== null) {
+          node.setAttribute(k === "className" ? "class" : k, String(v));
+        }
       }
     }
     if (children) {
@@ -136,7 +218,7 @@
 
   function tpotFmt(v) {
     if (v === null || v === undefined || typeof v === "boolean" || (typeof v === "string" && v.trim() === "") || !Number.isFinite(Number(v))) return "N/A";
-    return fmtDec(Number(v)) + " ms/tok";
+    return fmtDec(Number(v)) + " ms";
   }
 
   function clampPct(v) {
@@ -159,7 +241,7 @@
     const candidates = [key];
     if (key.endsWith("_ms")) candidates.push(key.slice(0, -3));
     else candidates.push(key + "_ms");
-    if (key === "mean_ms" || key === "mean") candidates.push("avg", "mean", "mean_ms");
+    if (key === "mean_ms" || key === "mean") candidates.push("avg_ms", "avg", "mean", "mean_ms");
     for (const c of candidates) {
       if (dist[c] !== undefined && dist[c] !== null) return dist[c];
     }
@@ -167,7 +249,7 @@
   }
 
   function cssVar(name) {
-    return getComputedStyle(document.documentElement).getPropertyValue(name).trim() || "#93a4bd";
+    return getComputedStyle(document.documentElement).getPropertyValue(name).trim() || (isLightTheme() ? "#5A6B7C" : "#93a4bd");
   }
 
   const tooltip = document.getElementById("chart-tooltip");
@@ -188,14 +270,14 @@
   }
   function showTip(evt, text) {
     if (!text) return hideTip();
-    tooltip.classList.remove("help-tip", "stack-tip");
+    tooltip.classList.remove("help-tip", "stack-tip", "issue-tip");
     tooltip.textContent = text;
     tooltip.style.display = "block";
     placeTooltip(evt.clientX, evt.clientY);
   }
   function showStackedTip(evt, headerText, items, totalText, noteText) {
     if (!items || !items.length) return hideTip();
-    tooltip.classList.remove("help-tip");
+    tooltip.classList.remove("help-tip", "issue-tip");
     tooltip.classList.add("stack-tip");
     const rowNodes = items.map((item) => {
       const opSuffix = isFiniteMetric(item.opacity) && Number(item.opacity) < 1 ? `;opacity:${Number(item.opacity)}` : "";
@@ -226,7 +308,7 @@
     if (!text && !formula) return hideTip();
     const formulaText = typeof formula === "string" ? formula.trim() : "";
     if (!text && !formulaText) return hideTip();
-    tooltip.classList.remove("stack-tip");
+    tooltip.classList.remove("stack-tip", "issue-tip");
     tooltip.classList.add("help-tip");
     const children = [
       el("div", { className: "help-tip-title", textContent: title || "Metric Help" }),
@@ -247,9 +329,35 @@
       placeTooltip(r.left, r.bottom);
     }
   }
+  function showIssueTip(evtOrEl, issuesOrTitle, maybeIssues) {
+    const rawIssues = Array.isArray(issuesOrTitle)
+      ? issuesOrTitle
+      : (Array.isArray(maybeIssues) ? maybeIssues : []);
+    const items = normalizeSectionAlerts(rawIssues);
+    if (!items.length) return hideTip();
+    tooltip.classList.remove("help-tip", "stack-tip");
+    tooltip.classList.add("issue-tip");
+    const listItems = items.map((item) =>
+      el("li", { className: "issue-tip-item" }, [
+        el("span", { className: `issue-tip-dot ${item.severity}` }),
+        el("span", { textContent: item.message }),
+      ])
+    );
+    tooltip.replaceChildren(
+      el("div", { className: "issue-tip-title", textContent: `Issues (${items.length})` }),
+      el("ul", { className: "issue-tip-list" }, listItems)
+    );
+    tooltip.style.display = "block";
+    if (evtOrEl && typeof evtOrEl.clientX === "number" && typeof evtOrEl.clientY === "number") {
+      placeTooltip(evtOrEl.clientX, evtOrEl.clientY);
+    } else if (evtOrEl && typeof evtOrEl.getBoundingClientRect === "function") {
+      const r = evtOrEl.getBoundingClientRect();
+      placeTooltip(r.left, r.bottom);
+    }
+  }
   function hideTip() {
     tooltip.style.display = "none";
-    tooltip.classList.remove("help-tip", "stack-tip");
+    tooltip.classList.remove("help-tip", "stack-tip", "issue-tip");
   }
 
   const HELP_TEXTS = {
@@ -259,18 +367,19 @@
     "SLO Attainment": "Percentage of requests that met all configured latency SLO targets (TTFT, TPOT, and E2E). Higher is better; drops below 95-99% indicate overload, queueing, or cache contention.",
     "Goodput": "Rate of completed requests per second (and per hour) that satisfied every latency SLO target. Higher goodput means more useful capacity delivered within quality bounds.",
     "Completed / SLO-Compliant Requests": "Count of completed requests versus SLO-compliant requests in the active analysis window. A wide gap between completed and SLO-compliant counts indicates latency SLO violations or failed requests.",
-    "Request Throughput / Goodput": "Total completed request rate alongside SLO-compliant goodput (req/s) and output throughput (tok/s). Higher is better; goodput lagging throughput signals tail-latency degradation.",
+    "Request Throughput / Goodput": "Total completed request rate alongside SLO-compliant goodput (req/s) and output throughput (tok/s) for the active analysis window. Higher is better; goodput lagging throughput signals tail-latency degradation.",
     "TTFT (P50 / P90 / P99)": "Time to First Token measures how long clients wait from sending a request until receiving the first output token. Lower is better; high P90/P99 values point to queueing, long prompts, or low prefix cache hit rates.",
-    "TPOT (P50 / P90 / P99)": "Time per Output Token (ms/tok) measures mean per-request decode latency per generated token after TTFT (distinct from per-step ITL). Lower is faster streaming; spikes indicate batch contention, memory-bandwidth saturation, or KV preemption.",
+    "TPOT (P50 / P90 / P99)": "Time per Output Token (ms) measures per-request decode latency per generated token after TTFT (distinct from per-step ITL), reporting P50, P90, P99, and Mean TPOT across requests in the active window. Lower is faster streaming; spikes indicate batch contention, memory-bandwidth saturation, or KV preemption.",
     "Error Rate": "Percentage of requests that failed with HTTP errors, timeouts, or connection drops during the window. Should stay near 0%; elevated rates indicate saturation or upstream routing failures.",
     "Peak KV Cache Usage": "Maximum HBM KV-cache usage observed across serving pods, paired with mean prefix cache hit rate. Approaching 90-100% triggers request queueing or KV preemption; higher prefix cache hit rate reduces prefill work.",
     "Accelerator Power (Avg / Peak)": "Mean and peak accelerator power draw (Watts) along with total energy consumed (Wh) and output tokens per Wh. Higher tokens/Wh indicates better serving energy efficiency.",
+    "Cached Input Token Share": "Percentage of input (prompt) tokens served from local prefix cache or external KV cache in the active analysis window (deduplicated to Prefill workers on disaggregated P/D runs, with client-telemetry fallback when server prompt counters are unavailable).",
     "Warmup Phase (Auto 10%)": "Latency statistics (Min, P50, Mean, P90, P99, Max) during the initial 10% warmup window before caches and JIT kernels warm up. Much higher latency than steady state reveals warmup or cold-cache overhead.",
     "Warmup Phase": "Latency statistics (Min, P50, Mean, P90, P99, Max) measured during the configured warmup phase at the start of the run. Compare against steady state to verify warmup duration isolated startup effects.",
     "Steady-State Profiling Window": "Latency statistics (Min, P50, Mean, P90, P99, Max) after warmup completes, paired with the warmup-to-steady-state P50 ratio. Ratios well above 1.0x indicate significant warmup latency penalties relative to steady-state serving.",
     "Warmup vs Steady-State Latency": "Grouped bar comparison across all six canonical latency statistics (Min, P50, Mean, P90, P99, Max) between the initial warmup phase and steady-state serving for TTFT, TPOT, and E2E.",
     "o-verdict": "Summarizes the automated root-cause verdict, overall SLO attainment, and SLO-compliant goodput for the simulation run. Click any evidence bullet to jump directly to the supporting diagnostic page.",
-    "o-kpis": "Top-level client throughput, latency percentiles, reliability, KV cache pressure, and energy efficiency for the selected analysis window. Toggle between Profiling Steady-State and Full Run in the top bar.",
+    "o-kpis": "Top-level client throughput, goodput, latency percentiles, reliability, cached input token share, KV cache pressure, and energy efficiency for the selected analysis window. Toggle between Profiling Steady-State and Full Run in the top bar.",
     "o-thr": "Tracks completed req/s, SLO-compliant goodput (req/s), and output throughput (tok/s) over the run timeline. Divergence between Completed req/s and Goodput req/s highlights periods of SLO violation.",
     "o-perf": "Plots selectable latency statistics (Min, P50, Mean, P90, P99, Max) over time with a P50-to-P90 shaded band when both P50 and P90 are active, relative to the SLO threshold. Wide bands or crossings above the SLO line indicate tail-latency instability.",
     "o-conc": "Compares client-side in-flight requests against serving engine running requests over time. Client in-flight exceeding engine running requests indicates Inference Gateway/EPP buffering or an engine waiting queue.",
@@ -279,28 +388,70 @@
 
     // Bottlenecks page
     "b-verdict": "Lists prioritized diagnostic findings ranked by severity along with supporting metrics and tuning recommendations. Address critical findings first, as they represent the primary throughput or latency ceiling.",
-    "b-timeline": "Tracks each serving engine role's quantitative saturation over time—running and waiting requests, KV cache usage (%) against the 90% threshold, and time-in-state distribution (Healthy, Queueing, KV Pressure, Evicting, Error). Hover any interval to inspect exact counts, cache hit rate, preemptions, and failures.",
-    "b-stage-breakdown": "End-to-end request stage latency breakdown over time (EPP Scheduling, Queue Time, optional KV Transfer (NIXL), Prefill Time, Decode Time) with P50/P90 toggle, E2E and TTFT share attribution, dominant stage badge, and peak-window shift detection.",
+    "Primary Limit": "Top-ranked bottleneck or primary limiting factor identified by automated forensics across latency, queueing, KV cache, transfer, and routing checks.",
+    "Finding Severity": "Highest severity level across all detected bottleneck findings (Critical > Warning > Info > Healthy).",
+    "b-timeline": "Tracks each serving engine role's quantitative saturation over time—running and waiting requests, KV cache usage (%) against the 90% threshold, and time-in-state distribution (Healthy, Queueing, KV Pressure, Evicting, Error). Error marks severe bucket failure saturation (>= 50% bucket request failure rate with >= 2 failed requests), while isolated request errors are reported by exact count and % of total requests without masking underlying engine saturation. Hover any interval to inspect exact counts, cache hit rate, preemptions, and bucket client failures.",
+    "b-stage-breakdown": "End-to-end request stage latency breakdown over time (EPP Processing or EPP Scheduling, Prefill Queue or Queue Wait, Prefill Execution, Prefill API & HTTP Overhead or Engine API & Tokenization, optional In-Cluster Routing, optional KV Transfer (NIXL), optional Decode First-Token, External Gateway, AuthZ & Network or Ingress, AuthZ & Proxy Residual, and Decode Generation) with P50/P90 chart toggle, Mean/P50/P90 share attribution, dominant stage badge, and peak-window shift detection.",
     "Stage Share Summary": "Per-stage duration (ms), share of E2E total (Stage / Total Stage Time), and share of TTFT (Stage / TTFT Stage Time) for the selected slice.",
+    "EPP Processing": "Total Endpoint Picker (EPP) request processing duration before backend dispatch (including prompt rendering, target-pod scheduling, and request framing).",
     "EPP Scheduling": "Time spent in Endpoint Picker (EPP) routing and target-pod selection before request dispatch.",
-    "Queue Time": "Time spent waiting in the engine scheduler queue before prompt prefill or decode execution begins (excluding NIXL KV transfer wait).",
-    "KV Transfer (NIXL)": "Disaggregated Prefill-to-Decode KV cache transfer duration over NIXL while waiting for remote KVs.",
+    "Prefill Queue": "Time requests waited in the Prefill worker scheduler queue before prompt execution, scaled by remote prefill offload ratio α and capped at Prefill pod TTFT.",
+    "Queue Wait": "Time requests waited in the serving engine scheduler queue before prompt prefill execution, capped at server TTFT.",
+    "Queue Time": "Time spent waiting in the serving engine scheduler queue before prompt prefill execution.",
+    "Prefill Execution": "Time spent executing prompt prefill inside the serving engine (exact prefill execution mean when recorded, bounded by Prefill pod TTFT minus Prefill Queue in disaggregated P/D, or server TTFT minus Queue Wait in aggregated mode).",
+    "Prefill API & HTTP Overhead": "Prefill pod API server, HTTP/ASGI request handling, tokenization, and IPC latency outside Prefill Queue and Prefill Execution (scaled by α in Mean).",
+    "Engine API & Tokenization": "Serving engine API frontend, tokenization, and IPC overhead inside Server TTFT outside Queue Wait and Prefill Execution.",
+    "In-Cluster P/D Routing & Sidecar": "In-cluster routing and P/D sidecar hops bounded by EPP Request TTFT outside EPP Processing, Prefill HTTP, and Decode TTFT.",
+    "In-Cluster Routing": "In-cluster routing and proxy hops bounded by EPP Request TTFT outside EPP Processing and Server TTFT.",
+    "KV Transfer (NIXL)": "Disaggregated Prefill-to-Decode KV cache transfer duration over NIXL inside the Decode worker first-token window, scaled by remote prefill offload ratio α.",
+    "Decode First-Token": "Remaining Decode worker first-token wall-clock after KV transfer arrives: Decode admission queue wait, first-token forward step, sampling, NIXL post-transfer handoff, and first SSE chunk.",
+    "External Gateway, AuthZ & Network": "External client, network, TLS, Inference Gateway, and AuthZ latency outside EPP Request TTFT (set to zero without mutating engine metrics when measured stages exceed Client TTFT).",
+    "Ingress, AuthZ & Proxy Residual": "Unbounded residual outside measured serving engine stages when EPP Request TTFT and EPP Processing were unavailable; bundles external gateway, AuthZ, network, EPP processing, Prefill HTTP overhead, and in-cluster routing sidecar hops.",
+    "Gateway & Routing Overhead": "External client, network, Inference Gateway, and routing sidecar latency outside serving engine TTFT (set to zero without mutating engine metrics when measured stages exceed Client TTFT).",
     "Prefill Time": "Time spent executing prompt prefill computation to populate initial KV state.",
+    "Decode Generation": "Time spent generating output tokens after the first token during the decode phase (last token minus first token, strictly disjoint from Decode First-Token).",
+    "Decode Generation (Est.)": "Estimated decode generation duration = max(0, Client E2E − Client TTFT) when serving engine stage histograms are unavailable or pooled.",
     "Decode Time": "Time spent generating output tokens during the decode phase. In client-only fallback mode, estimated as max(0, Client E2E - Client TTFT).",
-    "Decode First-Step Compute": "Decode pod's local first-step forward pass after receiving transferred KV cache from the Prefill pod (reconciled within server TTFT).",
-    "Prefill Engine / API Overhead": "Internal Prefill pod overhead beyond Queue and Prefill compute: API tokenization, chat template formatting, engine IPC, scheduler overhead, and KV handshake.",
-    "Decode Handoff / SSE Overhead": "Decode pod handoff and first-token overhead: P-to-D routing sidecar handoff, Decode scheduler wake-up after KV arrival, first-token sampling, and SSE flush.",
-    "Engine / API Overhead": "Internal serving engine and API server overhead inside server TTFT beyond measured Queue, KV Transfer, and Prefill stages (tokenization, chat template, engine IPC, scheduling, and first-token SSE flush).",
-    "Server TTFT Residual": "Server-side TTFT residual inside engine TTFT beyond measured Queue, KV Transfer, and Prefill stages (in P/D disaggregation, decomposed into Decode First-Step Compute + Prefill Engine / API Overhead + Decode Handoff / SSE Overhead in TTFT Stage Decomposition).",
+    "P/D Engine & Gateway TTFT": "Combined Prefill and Decode engine and gateway TTFT when legacy telemetry pooled disaggregated stage histograms across roles.",
+    "Legacy Server Residual": "Read-only engine TTFT residual preserved from legacy persisted runs that did not separate Decode First-Token.",
+    "Measured Component Quantiles": "Independent marginal quantiles (Min, P50, Mean, P90, P99, Max) measured directly per fine-bucketed component. Marginal quantiles are non-additive across stages and are shown separately from the additive Mean stacked bar.",
     "Client / Gateway / Network": "Residual client, network, and Inference Gateway latency beyond EPP Scheduling and engine TTFT.",
-    "Server & Gateway Residual": "Combined EPP Scheduling, Server TTFT Residual, and Client / Gateway / Network latency inside TTFT (hover bar or inspect summary cards for granular breakdown).",
-    "Client / Gateway / Routing": "Combined EPP Scheduling and Client / Gateway / Network latency inside TTFT (hover bar or inspect summary cards for granular breakdown).",
     "P/D Engine TTFT (Queue + Prefill)": "Combined Prefill and Decode engine TTFT (queue wait, prompt prefill, and residual) when legacy telemetry pooled disaggregated stage histograms.",
-    "Gateway / EPP Overhead": "Residual client, network, and Inference Gateway overhead inside TTFT after subtracting EPP Scheduling, Queue Time, and Prefill Time.",
-    "Client TTFT (Unattributed)": "Observed client Time to First Token when engine stage histograms are unavailable to split EPP Scheduling, Queue Time, Prefill Time, and residual overhead.",
-    "Unattributed TTFT": "Observed client TTFT when stage histograms are unavailable or do not expose that statistic (such as single-request Min or legacy runs without server mean stage histograms).",
+    "Gateway / EPP Overhead": "Residual client, network, and Inference Gateway overhead inside TTFT after subtracting EPP Scheduling, Queue Wait, and Prefill Execution.",
+    "Client TTFT (Unattributed)": "Observed client Time to First Token when engine stage histograms are unavailable to split EPP Scheduling, Queue Wait, Prefill Execution, and routing overhead.",
+    "Unattributed TTFT": "Observed client TTFT when stage histograms are unavailable or do not expose that statistic.",
     "Decode Time (Est.)": "Estimated Decode Time = max(0, Client E2E - Client TTFT) when engine stage histograms are unavailable.",
-    "b-ttft-decomp": "Decomposes client Min, P50, Mean, P90, P99, and Max TTFT into serving engine prefill and decode first-step compute, queue wait, optional NIXL KV transfer, engine/API and handoff overhead, EPP scheduling, client/gateway/network latency, and unattributed client TTFT. The tallest bar segment identifies where to focus optimization.",
+    "b-ttft-decomp": "Decomposes Mean TTFT using exact additive _sum/_count stage means into sequential, non-overlapping wall-clock stages (EPP Processing or EPP Scheduling, Prefill Queue or Queue Wait, Prefill Execution, Prefill API & HTTP Overhead or Engine API & Tokenization, optional In-Cluster Routing, optional NIXL KV Transfer and Decode First-Token, and External Gateway, AuthZ & Network or Ingress, AuthZ & Proxy Residual), paired with a separate non-additive table of measured component quantiles.",
+    "b-nixl-bandwidth": "Diagnostics for disaggregated Prefill-to-Decode KV cache transfers over NIXL: aggregate and effective single-transfer bandwidth (Gb/s), transfer payload size, latency tail amplification, bandwidth-latency coupling, kernel-bypass vs container TCP transport signal, expired/failed backpressure, and per-pod bandwidth skew.",
+    "Aggregate NIXL Bandwidth": "Cluster-wide NIXL KV transfer throughput in decimal Gb/s (Bytes/s × 8 / 10^9) across the active analysis window, showing mean and peak aggregate bandwidth.",
+    "Effective Transfer Bandwidth": "Volume-weighted goodput of an individual active NIXL KV transfer (Gb/s), derived from (bytes/s × 8) divided by concurrent in-flight transfers. Low effective bandwidth alongside high latency indicates slow transport or contention.",
+    "Avg KV Payload / Transfer": "Average KV cache payload size transferred per NIXL operation in decimal MB (10^6 B), paired with mean and peak transfer rates (xfer/s). Very small payloads (< 8 MB) suffer higher per-transfer protocol overhead.",
+    "NIXL Latency & TTFT Share": "Median (P50) and tail (P99) NIXL KV transfer latency, share of client TTFT spent in KV transfer, and P99/P50 tail amplification ratio. High amplification (>= 2.5x) without effective-bandwidth degradation reflects variable KV payload sizes across prompt lengths rather than link contention.",
+    "Reliability & Backpressure": "Step-integrated expired KV buffer requests, failed NIXL transfers, and failed notifications across the analysis window, with overall transfer success rate. Any non-zero count indicates backpressure, KV buffer TTL expiration, or transport errors.",
+    "NIXL Bandwidth over Time": "Single-axis timeline (Gb/s) comparing Aggregate NIXL Bandwidth, Effective Transfer Bandwidth, and optional single-direction container kernel network traffic max(TX, RX) over time.",
+    "NIXL Transfer Latency over Time": "Single-axis timeline (ms) tracking NIXL P50 and P99 KV transfer latency over time, synchronized via crosshair with the NIXL Bandwidth timeline.",
+    "NIXL Bandwidth vs Transfer Latency Coupling": "Bins active steady-state samples by aggregate NIXL bandwidth (Gb/s) and compares median (P50) vs tail (P99) transfer latency in each load bucket. Rising latency paired with falling effective bandwidth indicates fabric saturation; rising latency with rising effective bandwidth reflects variable KV payload sizes.",
+    "Per-Pod NIXL Bandwidth": "Mean and peak NIXL KV transfer bandwidth (Gb/s) per serving pod, highlighting the hotspot pod and max/min skew ratio across pods in the dominant NIXL-reporting role.",
+    "Transport & Reliability Diagnostics": "Compares NIXL transfer bandwidth against single-direction container kernel network traffic max(TX, RX) to detect kernel-bypass RDMA vs container TCP fallback, alongside transfer success, expiration, and failure counts.",
+    "b-nixl-summary": "Compact summary of disaggregated Prefill-to-Decode NIXL KV transfer bandwidth (Gb/s), effective transfer rate, and TTFT share, with a direct link to full NIXL diagnostics on the Data Transfer page.",
+    "dt-nixl": "Diagnostics for disaggregated Prefill-to-Decode KV cache transfers over NIXL: aggregate and effective single-transfer bandwidth (Gb/s), transfer payload size, latency tail amplification, bandwidth-latency coupling, kernel-bypass vs container TCP transport signal, expired/failed backpressure, and per-pod bandwidth skew.",
+    "dt-offload": "Tracks hierarchical KV cache tier offload and restore throughput (MiB/s and GB/s), cumulative offloaded and restored bytes, worker duty cycle (%), external KV token rate, and optional lookup latency.",
+    "dt-network": "Compares application-layer KV transfers (NIXL and hierarchical KV tier offload/restore) against container kernel network TX/RX and host NIC traffic in Gb/s to verify RDMA kernel bypass versus TCP fallback.",
+    "Offload / Restore Duty Cycle": "Mean and peak fraction of time (%) spent actively offloading KV blocks to secondary storage/memory or restoring KV blocks back into device memory.",
+    "External KV Lookup P95": "95th-percentile lookup latency (ms) when querying external or offloaded KV cache tiers.",
+    "External KV Token Rate": "Mean and peak prompt token rate (tok/s) satisfied from external or offloaded KV cache tiers.",
+    "KV Offload vs Restore Throughput over Time": "Single-axis timeline of hierarchical KV offload and restore throughput (MiB/s) across the run.",
+    "Offload / Restore Duty Cycle over Time": "Single-axis timeline of KV offload and restore active duty cycle (%) across the run.",
+    "Engine / Container Net TX": "Mean and peak container-level kernel network transmit throughput (Gb/s) across serving engine pods.",
+    "Engine / Container Net RX": "Mean and peak container-level kernel network receive throughput (Gb/s) across serving engine pods.",
+    "App Transfer (NIXL + KV Tier)": "Combined application-layer KV transfer throughput (Gb/s) across disaggregated NIXL transfers and hierarchical KV offload/restore.",
+    "Kernel Net / NIXL Ratio": "Ratio of single-direction container kernel network throughput max(TX, RX) to NIXL application transfer throughput. Values below 0.35x indicate kernel-bypass RDMA; values >= 0.80x indicate kernel TCP traffic.",
+    "Application Transfer vs Kernel Network Data Plane over Time": "Single-axis comparison (Gb/s) of NIXL application transfer, container kernel TX/RX, KV tier offload/restore, and host NIC traffic over time.",
+    "Per-Node & NIC Transfer Summary": "Per-node host network RX/TX throughput (Gb/s) and top physical/fabric NICs, with direct drill-down to the System page Network RX / TX view.",
+    "Host RX (Mean / Peak)": "Mean and peak host network receive throughput (Gb/s) measured on this node.",
+    "Host TX (Mean / Peak)": "Mean and peak host network transmit throughput (Gb/s) measured on this node.",
+    "Top NICs": "Highest-throughput physical or fabric network interfaces observed on this node.",
+    "System Drill-Down": "Opens the System page Network RX / TX section pre-scoped to this node.",
     "b-cache-turns": "Shows the share of prompt tokens served from prefix cache versus prefill compute, plus multi-turn follow-up latency stats. Higher prefix cache share lowers prefill compute and speeds up multi-turn chats.",
     "b-routing": "Compares the EPP predicted prefix cache hit rate against actual serving engine prefix cache hit rate over time. A large positive gap means EPP expects cache affinity that pods are evicting or missing.",
     "b-pods": "Measures load balance across serving pods via max-to-mean utilization skew and per-pod concurrency, waiting requests, KV cache usage, and prefix cache hit rate. High skew ratios (>1.3x) indicate hot-spotting or suboptimal routing.",
@@ -308,6 +459,7 @@
     "Pod": "Kubernetes pod or engine instance identifier in the serving pool.",
     "Role": "Serving role assigned to this pod (worker, prefill, decode, or epp).",
     "Running": "Mean concurrent running requests on this pod. Should be balanced across pods with identical hardware; consistently higher values on one pod indicate routing imbalance.",
+    "Peak Running": "Maximum concurrent requests executing inside serving engine batches across all buckets for this role, reconciling Prometheus gauge peaks with server request/latency counters and arrival bursts when short bursts fall between scrapes.",
     "Waiting": "Mean or peak requests queued waiting for KV blocks or scheduler slots on this pod. Sustained values above zero signal pod-level saturation.",
     "Peak KV Cache (%)": "Highest HBM KV-cache usage percentage reached on this pod. Values near 90-100% risk preemption and queueing.",
     "Prefix Cache Hit Rate (%)": "Percentage of prompt tokens hitting this pod's local prefix cache. Higher values reflect stronger cache affinity and reduced prefill compute.",
@@ -319,14 +471,16 @@
     "Prefill": "Disaggregated prefill workers processing input prompts and populating KV cache. High waiting counts or KV cache usage here indicate prompt-processing saturation.",
     "Decode": "Disaggregated decode workers generating output tokens from transferred KV state. High running counts or KV cache usage here limit decode concurrency.",
 
-    "s-latency": "Server-side latency histograms and stage breakdowns directly from serving engine and EPP metrics. Compare against client latency to separate engine execution from network and Inference Gateway overhead.",
+    "s-latency": "Server-side latency histograms and end-to-end request stage latency breakdown over time (EPP Processing or EPP Scheduling, Prefill Queue or Queue Wait, Prefill Execution, Prefill API & HTTP Overhead or Engine API & Tokenization, optional In-Cluster Routing, optional KV Transfer (NIXL), optional Decode First-Token, External Gateway, AuthZ & Network or Ingress, AuthZ & Proxy Residual, and Decode Generation) with P50/P90 chart toggle, Mean/P50/P90 share attribution, dominant stage badge, and peak-window shift detection.",
+    "s-ttft-decomp": "Decomposes Mean TTFT using exact additive _sum/_count stage means into sequential, non-overlapping wall-clock stages (EPP Processing or EPP Scheduling, Prefill Queue or Queue Wait, Prefill Execution, Prefill API & HTTP Overhead or Engine API & Tokenization, optional In-Cluster Routing, optional NIXL KV Transfer and Decode First-Token, and External Gateway, AuthZ & Network or Ingress, AuthZ & Proxy Residual), paired with a separate non-additive table of measured component quantiles.",
+    "s-saturation": "Tracks each serving engine role's quantitative saturation over time—running and waiting requests, KV cache usage (%) against the 90% threshold, and time-in-state distribution (Healthy, Queueing, KV Pressure, Evicting, Error). Error marks severe bucket failure saturation (>= 50% bucket request failure rate with >= 2 failed requests), while isolated request errors are reported by exact count and % of total requests without masking underlying engine saturation. Hover any interval to inspect exact counts, cache hit rate, preemptions, and bucket client failures.",
     "Server TTFT (P50)": "Engine-measured median (with P90/P99) time to first token inside the serving engine. Lower is better; gaps versus client TTFT reflect Inference Gateway, EPP, and network latency.",
-    "Server TPOT (P50)": "Engine-measured median (with P90/P99) time per output token (ms/tok) during decode; falls back to engine Inter-Token Latency (ITL) when the TPOT histogram is absent. Lower values mean faster per-token generation under load.",
+    "Server TPOT (P50)": "Engine-measured median (with P90/P99) time per output token (ms) during decode; falls back to engine Inter-Token Latency (ITL) when the TPOT histogram is absent. Lower values mean faster per-token generation under load.",
     "Server E2E (P50)": "Engine-measured median (with P90/P99) total request execution time from admission to final token. Tracks overall server-side serving latency.",
     "Stage P50 (Queue / Prefill / Decode)": "Median time spent in engine scheduler queue (Queue), prompt prefill (Prefill), and token decode (Decode). Identifies which execution phase dominates request latency.",
     "Stage P50 (KV Transfer / P/D TTFT / Decode Est.)": "Median P/D stage attribution derived from measured NIXL KV transfer and client TTFT/E2E split when legacy telemetry pooled P/D engine histograms.",
     "Server Latency Percentiles over Time": "Plots server-reported P50 latency (solid line) and P50-to-P90 spread (shaded band) for TTFT, TPOT, or E2E. Rising bands indicate growing engine contention.",
-    "Request Stage Latency Breakdown": "Stacked area chart of P50 or P90 EPP Scheduling, Engine Queue Time, optional KV Transfer (NIXL), Prefill Time, and Decode Time over elapsed time (or P/D pooled / client fallback when role histograms are unavailable). Total stacked height shows combined stage duration and each layer reveals which stage dominates.",
+    "Request Stage Latency Breakdown": "Stacked area chart of P50 or P90 EPP Scheduling, Prefill Queue or Queue Wait, Prefill Execution, optional KV Transfer (NIXL), optional Decode First-Token, and Decode Generation over elapsed time (or P/D pooled / client fallback when role histograms are unavailable). Total stacked height shows combined stage duration and each layer reveals which stage dominates.",
     "Prompt Token Throughput: Prefix Cache vs Prefill Compute": "Stacked area chart of prompt tokens/s satisfied from prefix cache versus prefill compute on accelerators. Total height equals total prompt token processing rate; higher prefix cache share reduces prefill compute.",
 
     "s-engine": "Serving engine concurrency, waiting requests, prefill and decode token throughput, decode speed, and per-pod serving statistics. Use this section to inspect engine saturation and pod balance.",
@@ -336,7 +490,7 @@
     "Decode Throughput": "Mean and peak rate of output tokens decoded (generated) per second across the pool. Higher values measure total decode serving capacity.",
     "Running vs Waiting Requests over Time": "Tracks active running and queued waiting requests per engine role (or aggregated serving engine vs EPP in-flight) over time. Rising waiting curves signal overload.",
     "Prefill vs Decode Token Throughput": "Plots input prefill tokens/s alongside output decode tokens/s across the run. Drops during steady load often indicate queueing or preemptions.",
-    "vLLM TPOT over Time": "Tracks server-side median (P50) and tail (P90) time per output token (ms/tok) across the run; falls back to engine Inter-Token Latency (ITL) when the TPOT histogram is absent. Upward drift signals batch-size contention or memory bandwidth limits.",
+    "vLLM TPOT over Time": "Tracks server-side median (P50) and tail (P90) time per output token (ms) across the run; falls back to engine Inter-Token Latency (ITL) when the TPOT histogram is absent. Upward drift signals batch-size contention or memory bandwidth limits.",
     "Prompt Token Breakdown": "Total sent prompt tokens split into local prefix cache, shared-prefix tokens recomputed despite prior turns, and uncached prompt tokens; the vertical marker indicates the theoretical hit ceiling with an infinite cache and ideal routing.",
     "Prompt Tokens per Request": "Average prompt tokens per request split between prefix cache and prefill compute tokens, alongside P50 and P90 request input sequence lengths.",
     "Prompt Token Sources by Role": "Total prompt tokens processed per serving role broken down by engine source: local HBM prefix cache, external/CPU KV transfer, and prefill compute.",
@@ -363,7 +517,7 @@
     "HBM Capacity": "Total token capacity available in accelerator HBM for KV caching across the configured block pool. Larger capacity supports higher concurrency and longer contexts.",
     "Effective Capacity": "Usable KV-cache token capacity and maximum theoretical concurrency at target sequence lengths. Higher values allow more concurrent sessions before queueing.",
     "Block Size & Device KV Blocks": "Tokens stored per KV cache block and total allocated accelerator blocks per engine. Determines memory granularity and total KV pool size.",
-    "HBM KV Cache Usage over Time": "Plots HBM KV-cache usage % over time against the 90% pressure threshold line. Sustained readings near or above the red line trigger preemption.",
+    "HBM KV Cache Usage over Time": "Plots HBM KV-cache usage % over time against the 90% pressure threshold line. Sustained readings near or above the dark gray dashed threshold line trigger preemption.",
     "KV Cache Tier Share (HBM · Host Memory · NVMe)": "Proportional distribution (%) of active cached KV state across Accelerator HBM, Host Memory (CPU RAM offload), and NVMe (local disk offload) over time.",
     "Engine": "Engine worker index within the pod.",
     "Block Size": "Number of tokens stored per paged KV-cache block.",
@@ -371,7 +525,22 @@
     "KV Tokens": "Total token slots backed by the allocated accelerator KV blocks.",
     "Max Concurrency": "Maximum concurrent requests sustainable in KV cache at the reference context length.",
 
-    "s-kvreuse": "Measures prefix cache effectiveness and breaks down prompt tokens by local prefix cache, external KV transfer, or prefill compute. Higher reuse cuts TTFT and saves prefill compute.",
+    "s-kvreuse": "Measures prefix cache effectiveness, prompt token sources over time, and multi-turn follow-up reuse. Higher reuse cuts TTFT and saves prefill compute.",
+    "s-cache-turns": "Shows the share of prompt tokens served from prefix cache versus prefill compute, plus multi-turn follow-up latency stats. Higher prefix cache share lowers prefill compute and speeds up multi-turn chats.",
+    "Multi-Turn Prefix Cache Reuse": "Shows the share of prompt tokens served from prefix cache versus prefill compute, plus multi-turn follow-up latency stats. Higher prefix cache share lowers prefill compute and speeds up multi-turn chats.",
+    "Prefix Cache vs Prefill Compute": "Mean prompt token rate (tok/s) served from prefix cache versus computed during prefill across the run.",
+    "Multi-Turn Follow-up Analysis (turn > 1)": "Evaluates whether subsequent turns in multi-turn sessions reuse KV prefix cache or suffer TTFT regressions from cache misses.",
+    "Follow-up turns": "Total number of requests occurring at turn 2 or later within correlated multi-turn sessions.",
+    "Follow-up regression rate": "Share of follow-up turns experiencing unexpected cache misses or elevated TTFT compared to warm-cache expectations.",
+    "Turn 1 TTFT P50": "Median TTFT (ms) for initial session turns (cold prefix cache baseline).",
+    "Follow-up TTFT P50": "Median TTFT (ms) on subsequent turns; values near or above Turn 1 TTFT signal poor prefix cache retention.",
+    "s-routing": "Compares the EPP predicted prefix cache hit rate against actual serving engine prefix cache hit rate over time. A large positive gap means EPP expects cache affinity that pods are evicting or missing.",
+    "EPP Predicted vs vLLM Actual Prefix Cache Hit Rate": "Compares Endpoint Picker (EPP)'s predicted prefix cache hit rate (%) with the serving engine's actual prefix cache hit rate (%) over time. Large positive gaps suggest stale EPP prefix cache indices or worker KV evictions.",
+    "EPP Predicted": "Prefix cache hit rate (%) predicted by Endpoint Picker (EPP) from its in-memory prefix index.",
+    "vLLM Actual": "Actual prefix cache hit rate (%) reported by serving engine metrics during prompt processing.",
+    "Prediction Gap": "Percentage-point discrepancy between EPP predicted hit rate (%) and serving engine actual hit rate (%). Large gaps indicate cache eviction or routing drift.",
+    "s-pods": "Measures load balance across serving pods via max-to-mean utilization skew and per-pod concurrency, waiting requests, KV cache usage, and prefix cache hit rate. High skew ratios (>1.3x) indicate hot-spotting or suboptimal routing.",
+    "Per-Pod Request Rate": "Mean completed request throughput (req/s) handled by each serving pod over the telemetry window.",
     "Prefix Cache Hit Rate": "Mean and peak percentage of prompt tokens served from the serving engine's automatic prefix cache. Higher values reduce prefill latency and accelerator compute.",
     "External Prefix Cache Hit Rate": "Mean percentage of prompt tokens served from an external or offloaded KV tier, plus avoided prefill ratio. Zero when external KV sharing is inactive.",
     "Decode External KV Share (NIXL)": "Mean percentage of Decode-pool prompt tokens fulfilled via disaggregated external KV transfer (NIXL). Tracked separately from Prefill local prefix cache hits to avoid double-counting.",
@@ -380,13 +549,13 @@
     "Prefix Cache Hit Rate over Time": "0–100% stacked area chart splitting prompt tokens into Local Prefix Cache (%), External KV Transfer (%), Recomputed Prefix (%) (prior-turn shared prefixes missed and recomputed), and Uncached Prompt (%) (first-time unseen prompt tokens).",
     "Prompt Token Sources over Time": "Stacked area chart of prompt tokens/s served from local prefix cache, external KV transfer, and prefill compute over time. Total height reflects total prompt throughput; larger prefix cache layers indicate strong KV reuse.",
 
-    "s-offload": "Tracks multi-tier KV cache usage across VRAM, CPU host memory, and NVMe storage alongside offload, restore, and disaggregated NIXL KV transfer throughput.",
+    "s-offload": "Tracks multi-tier KV cache usage across VRAM, CPU host memory, and NVMe storage alongside offload/restore (MiB/s, GB/s) and disaggregated NIXL KV transfer bandwidth (Gb/s).",
     "VRAM KV Cache Usage": "Mean and peak percentage of allocated accelerator VRAM KV-cache blocks currently in use across serving pods.",
     "CPU KV Cache Usage": "Mean and peak percentage of CPU host-memory KV offload capacity currently in use. High usage indicates active KV spilling from accelerator memory.",
     "NVMe KV Cache Usage": "Mean and peak percentage of NVMe/disk KV offload capacity currently in use across serving pods.",
     "KV Offload Throughput": "Total bytes (or mean/peak MiB/s) offloaded from accelerator memory to secondary host or NVMe tiers. Non-zero values confirm KV blocks are spilling.",
     "KV Restore Throughput": "Total bytes (or mean/peak MiB/s) restored from secondary offload tiers back to accelerator memory for reuse. High restore throughput can add latency if host-to-device bandwidth saturates.",
-    "NIXL KV Transfer Throughput": "Mean NIXL KV-transfer bandwidth (MiB/s), P95 transfer latency, and failed transfer count in P/D Disaggregation mode. Lower latency and zero failures indicate healthy KV transfer.",
+    "NIXL KV Transfer Throughput": "Mean NIXL KV-transfer bandwidth (Gb/s), P95 transfer latency, and failed transfer count in P/D Disaggregation mode. Lower latency and zero failures indicate healthy KV transfer.",
     "KV Offload Lookup Sync Delay (P95)": "95th-percentile lookup synchronization delay (ms) when checking offloaded KV cache entries. Lower values keep cache lookup overhead minimal.",
     "KV Cache Usage by Tier": "Plots VRAM, CPU host-memory, and NVMe KV cache usage (%) over time on a shared 0–100% axis.",
     "KV Offload, Restore & NIXL Transfer Throughput": "Plots KV offload, restore, and NIXL KV transfer throughput (MiB/s) over time.",
@@ -430,17 +599,17 @@
     "TTFT by Input Sequence Length Bucket": "Median (P50) and tail (P90) TTFT across input sequence length ranges. Rising bars confirm prefill compute scaling with input sequence length.",
     "TTFT by Prefix Cache Hit Bucket": "Median (P50) and tail (P90) TTFT grouped by prefix cache hit rate bucket. Lower bars in high-hit buckets quantify the speedup from KV reuse.",
     "TTFT by Time and Input Sequence Length": "Per-request scatter plot of TTFT (ms) across elapsed run time (x-axis) and input sequence length (y-axis). Each dot is one request colored by its TTFT; warmer colors highlight when and at what input lengths latency degraded.",
-    "TPOT by Time and Output Sequence Length": "Per-request scatter plot of TPOT (ms/tok) across elapsed run time (x-axis) and output sequence length (y-axis). Each dot is one request colored by its TPOT; warmer colors show decode slowdowns under longer contexts or contention.",
+    "TPOT by Time and Output Sequence Length": "Per-request scatter plot of TPOT (ms) across elapsed run time (x-axis) and output sequence length (y-axis). Each dot is one request colored by its TPOT; warmer colors show decode slowdowns under longer contexts or contention.",
     "r-conv": "Summarizes multi-turn session structure by turn count and conversation tree depth. Deeper or multi-turn sessions rely heavily on prefix cache persistence across turns.",
     "Turns per Session": "Histogram of session counts grouped by number of user turns. Multi-turn workloads benefit most from sticky cache-aware routing.",
     "Conversation Tree Depth": "Histogram of sessions by branching conversation tree depth. Greater depth indicates branching or long-horizon agentic workflows.",
-    "r-cdf": "Cumulative Distribution Function (CDF) curves and full statistical percentiles for TTFT, TPOT, E2E, and schedule drift. Steep curves left of the red SLO line indicate strong compliance.",
-    "TTFT (ms)": "Cumulative distribution of Time to First Token across all requests in the active window. Values to the left of the dashed red line meet the TTFT SLO.",
-    "TPOT (ms/tok)": "Cumulative distribution of Time per Output Token (ms/tok) across all requests. Steep vertical curves indicate consistent token streaming speed.",
+    "r-cdf": "Cumulative Distribution Function (CDF) curves and full statistical percentiles for TTFT, TPOT, E2E, and schedule drift. Steep curves left of the dark gray dashed SLO line indicate strong compliance.",
+    "TTFT (ms)": "Cumulative distribution of Time to First Token across all requests in the active window. Values to the left of the dark gray dashed SLO line meet the TTFT SLO.",
+    "TPOT (ms)": "Cumulative distribution of Time per Output Token (ms) across all requests. Steep vertical curves indicate consistent token streaming speed.",
     "E2E (ms)": "Cumulative distribution of End-to-End request completion latency. Combines queueing, TTFT, and total decode time.",
     "Schedule Drift (ms)": "Cumulative distribution of client launch delay relative to the trace target schedule. Values near 0 ms confirm accurate replay pacing.",
     "TTFT": "Time to First Token from request dispatch until the first response token arrives. Lower is better.",
-    "TPOT": "Mean per-request Time per Output Token (ms/tok) during decode after TTFT (distinct from per-step ITL). Lower values mean faster token streaming.",
+    "TPOT": "Mean per-request Time per Output Token (ms) during decode after TTFT (distinct from per-step ITL). Lower values mean faster token streaming.",
     "E2E": "Total End-to-End latency from request send until final token completion. Lower is better.",
     "Schedule Drift": "Schedule drift: delay between scheduled trace arrival time and actual client dispatch (ms). Values near 0 ms indicate accurate replay.",
     "Avg": "Arithmetic mean across requests in the active window (sensitive to extreme outliers).",
@@ -529,8 +698,11 @@
     "ISL Growth by Turn Depth": "Input sequence length percentiles (P50, Mean, P90) grouped by conversation turn depth, showing context accumulation across turns.",
 
     // Hardware page
-    "h-overview": "Target environment, accelerator profile, participating node and pod counts, allocated device memory, and aggregate host compute capacity for the simulation run.",
-    "h-nodes": "Per-node hardware specifications across participating serving nodes, including roles, pod counts, accelerator models and capacities, device memory, CPU cores, host RAM, and OS/runtime versions. Click any node row to inspect its host and device telemetry.",
+    "h-overview": "Target environment, participating node and pod counts, accelerator profile, allocated device memory, and aggregate host compute capacity for the simulation run.",
+    "h-topology": "Cluster hardware architecture and interconnect topology grouped by identical node specifications, showing the control/routing plane, per-NUMA domain memory and CPU sockets, PCIe Root Complex and switch/bus affinity with allocated vs idle accelerator slots and co-located active network interfaces, and evidence-driven data-plane transport (RDMA vs TCP).",
+    "Hardware Architecture & Interconnect Topology": "Cluster hardware architecture and interconnect topology grouped by identical node specifications, showing the control/routing plane, per-NUMA domain memory and CPU sockets, PCIe Root Complex and switch/bus affinity with allocated vs idle accelerator slots and co-located active network interfaces, and evidence-driven data-plane transport (RDMA vs TCP).",
+    "h-nodes": "Per-node hardware specifications across participating serving nodes, including roles, pod counts, accelerator models and capacities, device memory, CPU cores, host RAM, OS/runtime versions, and deployment-active NICs. Click any node row to inspect its host and device telemetry.",
+    "Active NICs": "Deployment-active physical or RDMA network interfaces observed on each node (virtual, loopback, down, and idle management interfaces excluded when telemetry or link metadata is present).",
     "h-pods": "Per-pod accelerator, CPU, and host memory allocations across target serving and routing pods. Click a pod's node link to inspect host and device telemetry for that node.",
     "h-cache": "Configured KV cache memory hierarchy across device HBM, host CPU memory offload, and local storage offload, along with combined effective token capacity.",
     "Target Environment": "Target deployment cluster and namespace (or external endpoint URL) along with serving topology mode and deployment guide type.",
@@ -551,12 +723,13 @@
     "SLO Attainment": "SLO_Attainment (%) = (Good_Requests / Total_Window_Requests) × 100",
     "Goodput": "Goodput (req/s) = Good_Requests / Effective_Window_s  (× 3600 for req/hr)",
     "Completed / SLO-Compliant Requests": "Good_Requests = count(Successful ∧ TTFT ≤ SLO_TTFT ∧ TPOT ≤ SLO_TPOT ∧ E2E ≤ SLO_E2E)",
-    "Request Throughput / Goodput": "Throughput = Total_Window_Requests / Effective_Window_s;  Goodput = Good_Requests / Effective_Window_s;  Output_Rate = Σ Output_Tokens / Effective_Window_s",
+    "Request Throughput / Goodput": "Throughput = Total_Window_Requests / Effective_Window_s;  Goodput = Good_Window_Requests / Effective_Window_s;  Output_Rate = Σ Output_Tokens / Effective_Window_s",
     "TTFT (P50 / P90 / P99)": "TTFT = t_first_token − t_request_start;  Pq = Quantile_q(sorted(TTFT))",
-    "TPOT (P50 / P90 / P99)": "TPOT (ms/tok) = (t_last_token − t_first_token) / max(1, Output_Tokens − 1);  Pq = Quantile_q(sorted(TPOT))",
+    "TPOT (P50 / P90 / P99)": "TPOT (ms) = (t_last_token − t_first_token) / max(1, Output_Tokens − 1);  Pq = Quantile_q(sorted(TPOT));  Mean_TPOT = (1 / N) Σ_i TPOT_i",
     "Error Rate": "Error_Rate (%) = (Failed_Requests / Total_Window_Requests) × 100",
-    "Peak KV Cache Usage": "Peak_KV (%) = max_t((Used_Device_KV_Blocks / Total_Device_KV_Blocks) × 100);  Hit (%) = (ΔCached_Prompt_Tokens / ΔTotal_Prompt_Tokens) × 100",
-    "Accelerator Power (Avg / Peak)": "Avg = mean_t(P_device);  Peak = max_t(P_device);  Energy_Wh = (1 / 3600) Σ 0.5 × (P_i + P_{i+1}) × Δt_i;  Eff = Total_Output_Tokens / Energy_Wh",
+    "Peak KV Cache Usage": "Peak_KV (%) = max_t(avg(vllm:kv_cache_usage_perc) * 100)  (legacy: vllm:gpu_cache_usage_perc * 100);  Hit (%) = sum(rate(vllm:prefix_cache_hits_total[30s])) / sum(rate(vllm:prefix_cache_queries_total[30s])) * 100",
+    "Accelerator Power (Avg / Peak)": "Mean = mean_t({{device_agg.power}});  Peak = max_t({{device_agg.power}});  Energy_Wh = (1 / 3600) Σ 0.5 × (P_i + P_{i+1}) × Δt_i;  Eff = Total_Output_Tokens / Energy_Wh",
+    "Cached Input Token Share": "Cached_Input_Share (%) = (sum(rate(vllm:prompt_tokens_by_source_total{source=~\"local_cache_hit|external_kv_transfer\"}[30s])) / sum(rate(vllm:prompt_tokens_total[30s]))) * 100  (Prefill-only on P/D;  client fallback: Cached_Input_Tokens / Total_Input_Tokens)",
     "Warmup Phase (Auto 10%)": "Warmup_Window = [0, 0.10 × Run_Duration];  Stat_s(metric) for s ∈ {Min, P50, Mean, P90, P99, Max}",
     "Warmup Phase": "Warmup_Window = [0, Warmup_Seconds];  Stat_s(metric) for s ∈ {Min, P50, Mean, P90, P99, Max}",
     "Steady-State Profiling Window": "Steady_State_Window = [Warmup_End, Run_End];  Warmup_Ratio = Warmup_P50 / Steady_State_P50",
@@ -565,135 +738,195 @@
     "o-kpis": "Effective_Window_s = max(Configured_Window_s, max(t_complete) − min(t_arrival));  Throughput = Total_Window_Requests / Effective_Window_s",
     "o-thr": "Bucket_Throughput = Bucket_Completed / Δt_bucket;  Bucket_Goodput = Bucket_Good / Δt_bucket;  Output_Rate = Σ Bucket_Output_Tokens / Δt_bucket",
     "o-perf": "Bucket_Stat(metric) = Stat(completed requests in bucket) for Min, P50, Mean, P90, P99, Max;  Shaded_Band = [P50, P90]",
-    "o-conc": "Client_InFlight(t) = Σ 1[t_start ≤ t < t_complete]  vs  Engine_Running(t) = Σ_pods Active_Running(t)",
+    "o-conc": "Client_InFlight(t) = Σ 1[t_start ≤ t < t_complete]  vs  Engine_Running(t) = sum(vllm:num_requests_running)",
     "o-cold": "Stat_s(slice) for s ∈ {Min, P50, Mean, P90, P99, Max};  Warmup_Ratio = Warmup_P50 / Steady_State_P50",
-    "o-power": "Pod_Avg_Power = mean_t(P_pod);  Pod_Peak_Power = max_t(P_pod);  Energy_Wh = (1 / 3600) Σ 0.5 × (P_i + P_{i+1}) × Δt_i",
+    "o-power": "Pod_Avg_Power = mean_t(sum by (pod) ({{device.power}}));  Pod_Peak_Power = max_t(sum by (pod) ({{device.power}}));  Energy_Wh = (1 / 3600) Σ 0.5 × (P_i + P_{i+1}) × Δt_i",
 
     // Bottlenecks page
     "b-verdict": "Findings ranked by max(Severity, Evidence_Impact) across Latency, Queue, KV Cache, Routing & Skew checks",
-    "b-timeline": "State(role, t) = Error (Failed > 0) | Evicting (Preempts > 0) | KV Pressure (KV ≥ 90%) | Queueing (Waiting > 0) | Healthy;  Time_in_State (%) = (Buckets_in_State / Total_Buckets) × 100",
-    "b-stage-breakdown": "Total_Stage = EPP_Scheduling + Queue_Time + KV_Transfer + Prefill_Time + Server_TTFT_Residual + Client_Gateway_Network + Decode_Time",
+    "Primary Limit": "Primary_Limit = TopRankedFinding(Bottleneck_Rules) | 'Healthy'",
+    "Finding Severity": "Severity = max_i Severity(Finding_i) ∈ {Healthy, Warning, Critical}",
+    "b-timeline": "State(role, t) = Error (Failed ≥ 2 ∧ Bucket_Error_Rate ≥ 50%) | Evicting (sum(rate(vllm:num_preemptions_total[30s])) > 0) | KV Pressure (avg(vllm:kv_cache_usage_perc) * 100 ≥ 90%) | Queueing (sum(vllm:num_requests_waiting) > 0) | Healthy;  Isolated_Errors = Client Failed / Total (%) ;  Time_in_State (%) = (Buckets_in_State / Total_Buckets) × 100",
+    "b-stage-breakdown": "Total_Stage = EPP_Active(llm_d_epp_request_processing_duration_seconds) + Queue(vllm:request_queue_time_seconds) + Prefill_Execution(vllm:request_prefill_time_seconds) + API_HTTP_Overhead(http_request_duration_seconds) + [In_Cluster_Routing(llm_d_epp_request_ttft_seconds)] + KV_Transfer(vllm:nixl_xfer_time_seconds) + Decode_First_Token(vllm:time_to_first_token_seconds) + Gateway_or_Residual + Decode_Generation(vllm:request_decode_time_seconds)",
     "Stage Share Summary": "E2E_Share (%) = (Stage_ms / Total_Stage_ms) × 100;  TTFT_Share (%) = (Stage_ms / TTFT_Stage_ms) × 100",
-    "EPP Scheduling": "EPP_Scheduling = HistogramQuantile(q, ΔEPP_Scheduler_Buckets / Δt)",
-    "Queue Time": "Queue_Time = P_Queue_Eff + max(0, D_Queue_Raw − KV_Transfer)",
-    "KV Transfer (NIXL)": "KV_Transfer = min(NIXL_Xfer_Latency, D_Queue_Raw)",
-    "Prefill Time": "Prefill_Time = HistogramQuantile(q, ΔEngine_Prefill_Buckets / Δt)",
-    "Decode Time": "Decode_Time = HistogramQuantile(q, ΔEngine_Decode_Buckets / Δt)  (client fallback: max(0, Client_E2E − Client_TTFT))",
-    "Decode First-Step Compute": "Decode_First_Step = Reconciled(D_Prefill)",
-    "Prefill Engine / API Overhead": "Prefill_Engine_Overhead = Reconciled(max(0, P_TTFT − P_Queue_Eff − P_Prefill))",
-    "Decode Handoff / SSE Overhead": "Decode_Handoff_Overhead = Reconciled(max(0, D_TTFT − D_Queue_Raw − D_Prefill))",
-    "Engine / API Overhead": "Engine_API_Overhead = min(Total_Residual, max(0, Server_TTFT − (Queue + KV_Transfer + Prefill)))",
-    "Server TTFT Residual": "Server_TTFT_Residual = min(Total_Residual, max(0, Server_TTFT − (Queue + KV_Transfer + Prefill)))",
+    "EPP Processing": "EPP_Processing = (rate(llm_d_epp_request_processing_duration_seconds_sum[30s]) / rate(llm_d_epp_request_processing_duration_seconds_count[30s])) * 1000  (sub-stages: llm_d_epp_token_producer_render_duration_seconds + llm_d_epp_scheduler_e2e_duration_seconds)",
+    "EPP Scheduling": "EPP_Scheduling = (rate(llm_d_epp_scheduler_e2e_duration_seconds_sum[30s]) / rate(llm_d_epp_scheduler_e2e_duration_seconds_count[30s])) * 1000",
+    "Prefill Queue": "Prefill_Queue = min(α · (vllm:request_queue_time_seconds_sum / vllm:request_queue_time_seconds_count), α · (vllm:time_to_first_token_seconds_sum / vllm:time_to_first_token_seconds_count)) * 1000",
+    "Queue Wait": "Queue_Wait = min(vllm:request_queue_time_seconds_sum / vllm:request_queue_time_seconds_count, vllm:time_to_first_token_seconds_sum / vllm:time_to_first_token_seconds_count) * 1000",
+    "Queue Time": "Queue_Time = min(vllm:request_queue_time_seconds, vllm:time_to_first_token_seconds) * 1000",
+    "Prefill Execution": "Prefill_Execution = min(α · vllm:request_prefill_time_seconds * 1000, max(0, α · vllm:time_to_first_token_seconds * 1000 − Prefill_Queue))  [Aggregated: min(vllm:request_prefill_time_seconds * 1000, max(0, Server_TTFT − Queue_Wait))]",
+    "Prefill API & HTTP Overhead": "Prefill_API_HTTP = max(0, α · max(http_request_duration_seconds{handler=~\"/v1/(chat/)?completions\"}, vllm:time_to_first_token_seconds) * 1000 − Prefill_Queue − Prefill_Execution)",
+    "Engine API & Tokenization": "Engine_API_Tokenization = max(0, vllm:time_to_first_token_seconds * 1000 − Queue_Wait − Prefill_Execution)",
+    "In-Cluster P/D Routing & Sidecar": "In_Cluster_PD_Routing = max(0, llm_d_epp_request_ttft_seconds{streaming=\"true\"} * 1000 − (EPP_Processing + Prefill_Queue + Prefill_Execution + Prefill_API_HTTP + KV_Transfer + Decode_First_Token))",
+    "In-Cluster Routing": "In_Cluster_Routing = max(0, llm_d_epp_request_ttft_seconds{streaming=\"true\"} * 1000 − (EPP_Processing + Queue_Wait + Prefill_Execution + Engine_API_Tokenization))",
+    "KV Transfer (NIXL)": "KV_Transfer = min(α · (rate(vllm:nixl_xfer_time_seconds_sum[30s]) / rate(vllm:nixl_xfer_time_seconds_count[30s])) * 1000, D_TTFT)",
+    "Decode First-Token": "Decode_First_Token = max(0, D_TTFT(vllm:time_to_first_token_seconds{role=\"decode\"} * 1000) − KV_Transfer)",
+    "External Gateway, AuthZ & Network": "External_Gateway = max(0, Client_TTFT − max(llm_d_epp_request_ttft_seconds{streaming=\"true\"} * 1000, Inner_Stage_Sum))",
+    "Ingress, AuthZ & Proxy Residual": "Ingress_Proxy_Residual = max(0, Client_TTFT − Measured_Engine_TTFT_Sum)",
+    "Gateway & Routing Overhead": "Gateway_Routing_Overhead = max(0, Client_TTFT − Measured_Engine_TTFT_Sum)",
+    "Prefill Time": "Prefill_Time = max(0, vllm:time_to_first_token_seconds * 1000 − Queue_Time)",
+    "Decode Generation": "Decode_Generation = (rate(vllm:request_decode_time_seconds_sum[1m]) / rate(vllm:request_decode_time_seconds_count[1m])) * 1000  (t_last_token − t_first_token)",
+    "Decode Generation (Est.)": "Decode_Est = max(0, Client_E2E − Client_TTFT)",
+    "Decode Time": "Decode_Time = vllm:request_decode_time_seconds * 1000  (client fallback: max(0, Client_E2E − Client_TTFT))",
+    "P/D Engine & Gateway TTFT": "PD_Engine_Gateway_TTFT = max(0, Client_TTFT − (EPP_Scheduling + KV_Transfer))",
+    "Legacy Server Residual": "Legacy_Server_Residual = persisted legacy engine_overhead_ms",
+    "Measured Component Quantiles": "Component_q = histogram_quantile(q, sum by (le) (rate(<component>_bucket[W]))) * 1000  (llm_d_epp_*, vllm:time_to_first_token_seconds, vllm:nixl_xfer_time_seconds)",
     "Client / Gateway / Network": "Client_Gateway_Network = max(0, Client_TTFT − (EPP_Scheduling + Server_TTFT_Accounted))",
-    "Server & Gateway Residual": "Residual = EPP_Scheduling + Server_TTFT_Residual + Client_Gateway_Network",
-    "Client / Gateway / Routing": "Residual = EPP_Scheduling + Client_Gateway_Network",
     "P/D Engine TTFT (Queue + Prefill)": "PD_Engine_TTFT = max(0, Client_TTFT − (EPP_Scheduling + KV_Transfer))",
     "Gateway / EPP Overhead": "Gateway_Overhead = max(0, Client_TTFT − (EPP_Scheduling + Queue_Time + Prefill_Time))",
     "Client TTFT (Unattributed)": "Client_TTFT = Quantile_q(t_first_token − t_request_start)",
     "Unattributed TTFT": "Unattributed_TTFT = Client_TTFT  (exact client observation when stage attribution is unavailable)",
     "Decode Time (Est.)": "Decode_Est = max(0, Client_E2E − Client_TTFT)",
-    "b-ttft-decomp": "Client_TTFT = Prefill + Decode_First_Step + Queue + KV_Transfer + Prefill_Engine_Overhead + Decode_Handoff_Overhead + EPP_Scheduling + Client_Gateway_Network  (or Unattributed_TTFT)",
-    "b-cache-turns": "Avoided_Prefill (%) = (Cached_Prompt_Tokens / Total_Prompt_Tokens) × 100;  Followup_Regression_Rate (%) = (Count(Followup_TTFT > 1.5 × Turn1_TTFT_P50) / Followup_Turns) × 100",
-    "b-routing": "Gap_pp = EPP_Predicted_Hit_% − Engine_Actual_Hit_%",
-    "b-pods": "Skew_Ratio = max_pod(Pod_Load) / mean_pod(Pod_Load)  (engine pods, N ≥ 2, mean > 0)",
-    "Load skew ratio (max / mean)": "Skew_Ratio = max_pod(Pod_Load) / mean_pod(Pod_Load)  (engine pods, N ≥ 2, mean > 0)",
-    "Running": "Pod_Running_Mean = mean_t(Active_Running_Requests_pod(t))",
-    "Waiting": "Pod_Waiting_Peak = max_t(Queued_Waiting_Requests_pod(t))  (or mean_t)",
-    "Peak KV Cache (%)": "Peak_KV (%) = max_t((Used_Device_KV_Blocks / Total_Device_KV_Blocks) × 100)",
-    "Prefix Cache Hit Rate (%)": "Prefix_Hit (%) = (ΔCached_Prompt_Tokens / ΔTotal_Prompt_Tokens) × 100",
+    "b-ttft-decomp": "Mean_TTFT: P/D = EPP_Active(llm_d_epp_request_processing_duration_seconds) + Prefill_Queue(vllm:request_queue_time_seconds) + Prefill_Execution(vllm:request_prefill_time_seconds) + Prefill_API_HTTP(http_request_duration_seconds) + [In_Cluster_PD_Routing(llm_d_epp_request_ttft_seconds)] + KV_Transfer(vllm:nixl_xfer_time_seconds) + Decode_First_Token(vllm:time_to_first_token_seconds) + Gateway_or_Residual;  Aggregated = EPP_Active + Queue_Wait + Prefill_Execution + Engine_API_Tokenization + [In_Cluster_Routing] + Gateway_or_Residual",
+    "b-nixl-bandwidth": "Agg_BW (Gb/s) = sum(rate(vllm:nixl_bytes_transferred_sum[30s])) * 8 / 10^9;  Effective_BW (Gb/s) = (Σ rate(vllm:nixl_bytes_transferred_sum[30s]) * 8) / Σ (rate(vllm:nixl_xfer_time_seconds_count[30s]) * latency_s) / 10^9",
+    "Aggregate NIXL Bandwidth": "Agg_BW_Mean = mean_t(sum(rate(vllm:nixl_bytes_transferred_sum[30s])) * 8 / 10^9);  Peak = max_t(sum(rate(vllm:nixl_bytes_transferred_sum[30s])) * 8 / 10^9)",
+    "Effective Transfer Bandwidth": "Effective_BW (Gb/s) = (Σ rate(vllm:nixl_bytes_transferred_sum[30s]) * 8) / Σ (rate(vllm:nixl_xfer_time_seconds_count[30s]) * (latency_ms / 1000)) / 10^9  (bps > 0, rps ≥ 0.01, latency ≥ 0.05 ms)",
+    "Avg KV Payload / Transfer": "Avg_Payload (MB) = (Σ rate(vllm:nixl_bytes_transferred_sum[30s]) / Σ rate(vllm:nixl_xfer_time_seconds_count[30s])) / 10^6  (rps ≥ 0.01)",
+    "NIXL Latency & TTFT Share": "NIXL_Pq = histogram_quantile(q, sum by (le) (rate(vllm:nixl_xfer_time_seconds_bucket[30s]))) * 1000;  Tail_Amp = NIXL_P99_ms / NIXL_P50_ms;  TTFT_Share (%) = (KV_Transfer_ms / Client_TTFT_ms) × 100",
+    "Reliability & Backpressure": "Total = Σ rate_i × Δt_i (vllm:nixl_num_kv_expired_reqs[30s], vllm:nixl_num_failed_transfers[30s], vllm:nixl_num_failed_notifications[30s]);  Success_Rate (%) = 100 × transfer_rps / (transfer_rps + failed_transfer_rps)",
+    "NIXL Bandwidth over Time": "Agg_BW(t) = sum(rate(vllm:nixl_bytes_transferred_sum[30s])) * 8 / 10^9, Effective_BW(t), Container_Net_max(container_network_{transmit|receive}_bytes_total)(t) in Gb/s",
+    "NIXL Transfer Latency over Time": "NIXL_Latency_Pq(t) = histogram_quantile(q, sum by (le) (rate(vllm:nixl_xfer_time_seconds_bucket[30s]))) * 1000  (q ∈ {0.50, 0.99}; tooltip includes rate(vllm:nixl_xfer_time_seconds_count[30s]))",
+    "NIXL Bandwidth vs Transfer Latency Coupling": "Slope_Ratio = Highest_Bucket_Latency_ms / Lowest_Bucket_Latency_ms  (vllm:nixl_bytes_transferred_sum vs vllm:nixl_xfer_time_seconds_bucket; ≥ 3 buckets, base ≥ 0.1 ms)",
+    "Per-Pod NIXL Bandwidth": "Pod_BW = sum by (pod) (rate(vllm:nixl_bytes_transferred_sum[30s])) * 8 / 10^9;  Skew_Ratio = max_pod(mean_gbps) / min_pod(mean_gbps);  Pod_Share (%) = (Pod_Mean_Gbps / Σ Mean_Gbps) × 100",
+    "Transport & Reliability Diagnostics": "Kernel_Net_Ratio = mean(max(rate(container_network_transmit_bytes_total[30s]), rate(container_network_receive_bytes_total[30s]))) / mean(rate(vllm:nixl_bytes_transferred_sum[30s]));  Bypass < 0.35, TCP ≥ 0.80 (with NIXL ≥ 50 MB/s)",
+    "b-nixl-summary": "Agg_BW (Gb/s) = mean_t(sum(rate(vllm:nixl_bytes_transferred_sum[30s])) * 8 / 10^9);  Effective_BW (Gb/s) = (Σ rate(vllm:nixl_bytes_transferred_sum[30s]) * 8) / Σ (rate(vllm:nixl_xfer_time_seconds_count[30s]) * latency_s) / 10^9",
+    "dt-nixl": "Agg_BW (Gb/s) = sum(rate(vllm:nixl_bytes_transferred_sum[30s])) * 8 / 10^9;  Effective_BW (Gb/s) = (Σ rate(vllm:nixl_bytes_transferred_sum[30s]) * 8) / Σ (rate(vllm:nixl_xfer_time_seconds_count[30s]) * latency_s) / 10^9",
+    "dt-offload": "Rate (MiB/s) = sum(rate(vllm:kv_offload_total_bytes_total[1m])) / 2^20;  Rate (GB/s) = sum(rate(vllm:kv_offload_total_bytes_total[1m])) / 10^9;  Duty (%) = sum(rate(vllm:kv_offload_total_time_total[1m])) * 100",
+    "dt-network": "Kernel_Net_Ratio = max(sum(rate(container_network_transmit_bytes_total[30s])), sum(rate(container_network_receive_bytes_total[30s]))) / sum(rate(vllm:nixl_bytes_transferred_sum[30s]));  Bypass < 0.35, TCP ≥ 0.80 (with NIXL ≥ 50 MB/s)",
+    "Offload / Restore Duty Cycle": "Duty_Cycle (%) = sum(rate(vllm:kv_offload_total_time_total{transfer_type=~\"GPU_to_.*|.*_to_GPU\"}[1m])) * 100  (fallback: vllm:kv_offload_{store|load}_time_total)",
+    "External KV Lookup P95": "Lookup_P95 (ms) = histogram_quantile(0.95, sum by (le) (rate(vllm:kv_offload_lookup_sync_delay_seconds_bucket[1m]))) * 1000",
+    "External KV Token Rate": "External_KV_TPS = sum(rate(vllm:prompt_tokens_by_source_total{source=\"external_kv_transfer\"}[30s]))",
+    "KV Offload vs Restore Throughput over Time": "Offload_MiBs(t) = sum(rate(vllm:kv_offload_total_bytes_total{transfer_type=~\"GPU_to_.*\"}[1m])) / 2^20;  Restore_MiBs(t) = sum(rate(vllm:kv_offload_total_bytes_total{transfer_type=~\".*_to_GPU\"}[1m])) / 2^20  (fallback: vllm:kv_offload_{store|load}_bytes_total)",
+    "Offload / Restore Duty Cycle over Time": "Duty_Pct(t) = sum(rate(vllm:kv_offload_total_time_total{transfer_type=~\"GPU_to_.*|.*_to_GPU\"}[1m])) * 100  (fallback: vllm:kv_offload_{store|load}_time_total)",
+    "Engine / Container Net TX": "Container_TX (Gb/s) = sum(rate(container_network_transmit_bytes_total[30s])) * 8 / 10^9  (fallback: namespace_aggregate)",
+    "Engine / Container Net RX": "Container_RX (Gb/s) = sum(rate(container_network_receive_bytes_total[30s])) * 8 / 10^9  (fallback: namespace_aggregate)",
+    "App Transfer (NIXL + KV Tier)": "App_Transfer (Gb/s) = (sum(rate(vllm:nixl_bytes_transferred_sum[30s])) + sum(rate(vllm:kv_offload_total_bytes_total[1m]))) * 8 / 10^9",
+    "Kernel Net / NIXL Ratio": "Ratio = max(sum(rate(container_network_transmit_bytes_total[30s])), sum(rate(container_network_receive_bytes_total[30s]))) / sum(rate(vllm:nixl_bytes_transferred_sum[30s]))  (< 0.35x RDMA bypass, ≥ 0.80x TCP path)",
+    "Application Transfer vs Kernel Network Data Plane over Time": "Series(t) in Gb/s = (Rate_Bps(t) × 8) / 10^9 for vllm:nixl_bytes_transferred_sum, container_network_{transmit|receive}_bytes_total, vllm:kv_offload_total_bytes_total, and node_network_{receive|transmit}_bytes_total",
+    "Per-Node & NIC Transfer Summary": "Node_Rate (Gb/s) = sum by (instance) (rate(node_network_{receive|transmit}_bytes_total[1m])) * 8 / 10^9;  Top_NICs = top 3 devices sorted by (RX_Mean + TX_Mean)",
+    "Host RX (Mean / Peak)": "Host_RX (Gb/s) = sum(rate(node_network_receive_bytes_total[1m])) * 8 / 10^9",
+    "Host TX (Mean / Peak)": "Host_TX (Gb/s) = sum(rate(node_network_transmit_bytes_total[1m])) * 8 / 10^9",
+    "Top NICs": "Top_NICs = top 3 node devices by mean(rate(node_network_receive_bytes_total[1m]) + rate(node_network_transmit_bytes_total[1m]))",
+    "System Drill-Down": "Opens System page scoped to selected node at #y-net",
+    "b-cache-turns": "Avoided_Prefill (%) = sum(rate(vllm:prefix_cache_hits_total[30s])) / sum(rate(vllm:prefix_cache_queries_total[30s])) * 100;  Followup_Regression_Rate (%) = (Count(Followup_TTFT > 1.5 × Turn1_TTFT_P50) / Followup_Turns) × 100",
+    "b-routing": "Gap_pp = (sum(rate(llm_d_epp_request_cached_tokens_sum[30s])) / sum(rate(llm_d_epp_request_input_tokens_sum[30s])) * 100) − (sum(rate(vllm:prefix_cache_hits_total[30s])) / sum(rate(vllm:prefix_cache_queries_total[30s])) * 100)",
+    "b-pods": "Skew_Ratio = max_pod(Pod_Load) / mean_pod(Pod_Load)  (from vllm:num_requests_running, vllm:num_requests_waiting, vllm:kv_cache_usage_perc; N ≥ 2, mean > 0)",
+    "Load skew ratio (max / mean)": "Skew_Ratio = max_pod(Pod_Load) / mean_pod(Pod_Load)  (across vllm:num_requests_running, vllm:kv_cache_usage_perc; N ≥ 2, mean > 0)",
+    "Running": "Pod_Running_Mean = mean_t(sum by (pod) (vllm:num_requests_running))",
+    "Peak Running": "Peak_Running = max_t(max(sum(vllm:num_requests_running), ceil(sum(rate(vllm:request_success_total[30s])) × mean_service_s), Client_Arrival_Burst_Peak))",
+    "Waiting": "Pod_Waiting_Peak = max_t(sum by (pod) (vllm:num_requests_waiting))  (or mean_t)",
+    "Peak KV Cache (%)": "Peak_KV (%) = max_t(avg by (pod) (vllm:kv_cache_usage_perc) * 100)",
+    "Prefix Cache Hit Rate (%)": "Prefix_Hit (%) = sum by (pod) (rate(vllm:prefix_cache_hits_total[30s])) / sum by (pod) (rate(vllm:prefix_cache_queries_total[30s])) * 100",
 
     // Serving page
-    "s-flow": "Per-Stage Frame(t) = mean/sum across role pods at timestamp t (or run-window mean in Summary mode)",
-    "Endpoint Picker (EPP)": "EPP_Rate = ΔEPP_Requests / Δt;  InFlight = Active_Tracked_Requests(t)",
-    "Workers": "Worker_Rate = Σ ΔCompleted_Requests / Δt;  KV (%) = (Used_KV_Blocks / Total_KV_Blocks) × 100",
-    "Prefill": "Prefill_TokS = Σ_prefill (ΔPrompt_Tokens / Δt);  KV (%) = (Used_KV_Blocks / Total_KV_Blocks) × 100",
-    "Decode": "Decode_TokS = Σ_decode (ΔGenerated_Tokens / Δt);  KV (%) = (Used_KV_Blocks / Total_KV_Blocks) × 100",
-    "s-latency": "Server_Pq = HistogramQuantile(q, ΔEngine_Latency_Buckets / Δt)",
-    "Server TTFT (P50)": "Server_TTFT_Pq = HistogramQuantile(q, ΔEngine_TTFT_Buckets / Δt)",
-    "Server TPOT (P50)": "Server_TPOT_Pq = HistogramQuantile(q, ΔEngine_TPOT_Buckets / Δt)  (fallback: ΔEngine_ITL_Buckets)",
-    "Server E2E (P50)": "Server_E2E_Pq = HistogramQuantile(q, ΔEngine_E2E_Buckets / Δt)",
-    "Stage P50 (Queue / Prefill / Decode)": "Stage_P50 = HistogramQuantile(0.50, ΔEngine_Stage_Buckets / Δt)",
-    "Stage P50 (KV Transfer / P/D TTFT / Decode Est.)": "KV_Transfer = NIXL_P50;  PD_Engine_TTFT = max(0, Client_TTFT − (EPP + KV_Transfer));  Decode_Est = max(0, Client_E2E − Client_TTFT)",
-    "Server Latency Percentiles over Time": "Bucket_Pq(t) = HistogramQuantile(q, ΔEngine_Metric_Buckets / Δt);  Band = [P50, P90]",
-    "Request Stage Latency Breakdown": "Total_Stage(t) = EPP_Scheduling(t) + Queue_Time(t) + [KV_Transfer(t)] + Prefill_Time(t) + Decode_Time(t)",
-    "Prompt Token Throughput: Prefix Cache vs Prefill Compute": "Total_Prompt_TokS = (Local_Cache_TokS + External_KV_TokS) + Prefill_Compute_TokS",
-    "s-engine": "Pool_Running(t) = Σ_pods Running(t);  Pool_Waiting(t) = Σ_pods Waiting(t);  TokS = Σ_pods (ΔTokens / Δt)",
-    "Running Requests": "Running_Mean = mean_t(Σ_pods Active_Running(t));  Peak = max_t(Σ_pods Active_Running(t))",
-    "Waiting Requests": "Waiting_Mean = mean_t(Σ_pods Queued_Waiting(t));  Peak = max_t(Σ_pods Queued_Waiting(t))",
-    "Prefill Throughput": "Prefill_TokS = Σ_pods (ΔPrompt_Tokens / Δt)",
-    "Decode Throughput": "Decode_TokS = Σ_pods (ΔGenerated_Tokens / Δt)",
-    "Running vs Waiting Requests over Time": "Running(t) = Σ_role Active_Running(t);  Waiting(t) = Σ_role Queued_Waiting(t)",
-    "Prefill vs Decode Token Throughput": "Prefill_TokS(t) = Σ_pods (ΔPrompt_Tokens / Δt);  Decode_TokS(t) = Σ_pods (ΔGenerated_Tokens / Δt)",
-    "vLLM TPOT over Time": "Server_TPOT_Pq(t) = HistogramQuantile(q, ΔEngine_TPOT_Buckets / Δt)  (fallback: ΔEngine_ITL_Buckets)",
-    "Prompt Token Breakdown": "Sent_Prompt = Local_Prefix_Cache + Recomputed_Prefix + Uncached_Prompt;  Ceiling (%) = (Theoretical_Reusable / Sent_Prompt) × 100",
-    "Prompt Tokens per Request": "Mean_Prompt = Mean_Cached + Mean_Computed;  Cached (%) = (Mean_Cached / Mean_Prompt) × 100",
-    "Prompt Token Sources by Role": "Role_Prompt_Tokens = Local_Prefix_Cache + External_KV_Transfer + Prefill_Compute",
-    "Req/s": "Pod_RPS = mean_t(ΔCompleted_Requests_pod / Δt)",
-    "Prefill (tok/s)": "Pod_Prefill_TokS = mean_t(ΔPrompt_Tokens_pod / Δt)",
-    "Decode (tok/s)": "Pod_Decode_TokS = mean_t(ΔGenerated_Tokens_pod / Δt)",
-    "KV Cache (%)": "Pod_KV (%) = max_t((Used_Device_KV_Blocks / Total_Device_KV_Blocks) × 100)",
-    "s-load": "EPP_Rate = ΔEPP_Requests / Δt;  Sched_Pq = HistogramQuantile(q, ΔEPP_Sched_Buckets / Δt)",
-    "EPP In-Flight Requests": "EPP_InFlight = mean_t(Active_EPP_Requests(t));  Peak = max_t(Active_EPP_Requests(t))",
-    "EPP Scheduling Latency": "EPP_Sched_Pq = HistogramQuantile(q, ΔEPP_Scheduler_Buckets / Δt)",
-    "EPP Plugin Latency": "EPP_Plugin_Pq = HistogramQuantile(q, ΔEPP_Plugin_Buckets / Δt)",
-    "P/D Routing Ratio": "PD_Ratio (%) = (Disaggregated_PD_Requests / Total_Routed_Requests) × 100",
-    "EPP Predicted Prefix Cache Hit Rate": "EPP_Predicted_Hit (%) = (ΔEPP_Matched_Prompt_Tokens / ΔEPP_Total_Prompt_Tokens) × 100",
-    "EPP Load · In-Flight & Request Rate": "EPP_Rate(t) = ΔEPP_Requests / Δt  vs  Engine_Rate(t) = Σ_pods (ΔRequests / Δt)",
-    "EPP Scheduling & Plugin Latency": "Sched_Pq(t) = HistogramQuantile(q, ΔEPP_Sched_Buckets / Δt);  Plugin_Pq(t) = HistogramQuantile(q, ΔEPP_Plugin_Buckets / Δt)",
+    "s-flow": "Per-Stage Frame(t) = sum/avg across role pods at t (llm_d_epp_request_total, llm_d_epp_request_running, vllm:request_success_total, vllm:num_requests_running, vllm:num_requests_waiting, vllm:kv_cache_usage_perc * 100)",
+    "Endpoint Picker (EPP)": "EPP_Rate = sum(rate(llm_d_epp_request_total[30s]));  InFlight = sum(llm_d_epp_request_running)",
+    "Workers": "Worker_Rate = sum(rate(vllm:request_success_total[30s]));  KV (%) = avg(vllm:kv_cache_usage_perc) * 100",
+    "Prefill": "Prefill_TokS = sum(rate(vllm:prompt_tokens_total{role=\"prefill\"}[30s]));  KV (%) = avg(vllm:kv_cache_usage_perc{role=\"prefill\"}) * 100",
+    "Decode": "Decode_TokS = sum(rate(vllm:generation_tokens_total{role=\"decode\"}[30s]));  KV (%) = avg(vllm:kv_cache_usage_perc{role=\"decode\"}) * 100",
+    "s-latency": "Server_Pq = histogram_quantile(q, sum by (le) (rate(<metric>_bucket[30s]))) * 1000  (vllm:time_to_first_token_seconds, vllm:time_per_output_token_seconds, vllm:e2e_request_latency_seconds);  Total_Stage = EPP_Active(llm_d_epp_request_processing_duration_seconds) + Queue(vllm:request_queue_time_seconds) + Prefill_Execution(vllm:request_prefill_time_seconds) + API_HTTP_Overhead(http_request_duration_seconds) + [In_Cluster_Routing(llm_d_epp_request_ttft_seconds)] + KV_Transfer(vllm:nixl_xfer_time_seconds) + Decode_First_Token(vllm:time_to_first_token_seconds) + Gateway_or_Residual + Decode_Generation(vllm:request_decode_time_seconds)",
+    "s-ttft-decomp": "Mean_TTFT: P/D = EPP_Active(llm_d_epp_request_processing_duration_seconds) + Prefill_Queue(vllm:request_queue_time_seconds) + Prefill_Execution(vllm:request_prefill_time_seconds) + Prefill_API_HTTP(http_request_duration_seconds) + [In_Cluster_PD_Routing(llm_d_epp_request_ttft_seconds)] + KV_Transfer(vllm:nixl_xfer_time_seconds) + Decode_First_Token(vllm:time_to_first_token_seconds) + Gateway_or_Residual;  Aggregated = EPP_Active + Queue_Wait + Prefill_Execution + Engine_API_Tokenization + [In_Cluster_Routing] + Gateway_or_Residual",
+    "s-saturation": "State(role, t) = Error (Failed ≥ 2 ∧ Bucket_Error_Rate ≥ 50%) | Evicting (sum(rate(vllm:num_preemptions_total[30s])) > 0) | KV Pressure (avg(vllm:kv_cache_usage_perc) * 100 ≥ 90%) | Queueing (sum(vllm:num_requests_waiting) > 0) | Healthy;  Isolated_Errors = Client Failed / Total (%) ;  Time_in_State (%) = (Buckets_in_State / Total_Buckets) × 100",
+    "Server TTFT (P50)": "Server_TTFT_Pq = histogram_quantile(q, sum by (le) (rate(vllm:time_to_first_token_seconds_bucket[30s]))) * 1000",
+    "Server TPOT (P50)": "Server_TPOT_Pq = histogram_quantile(q, sum by (le) (rate(vllm:time_per_output_token_seconds_bucket[30s]))) * 1000  (fallback: vllm:inter_token_latency_seconds_bucket)",
+    "Server E2E (P50)": "Server_E2E_Pq = histogram_quantile(q, sum by (le) (rate(vllm:e2e_request_latency_seconds_bucket[30s]))) * 1000",
+    "Stage P50 (Queue / Prefill / Decode)": "Stage_P50 = histogram_quantile(0.50, sum by (le) (rate(vllm:request_{queue|prefill|decode}_time_seconds_bucket[1m]))) * 1000",
+    "Stage P50 (KV Transfer / P/D TTFT / Decode Est.)": "KV_Transfer = histogram_quantile(0.50, sum by (le) (rate(vllm:nixl_xfer_time_seconds_bucket[30s]))) * 1000;  PD_Engine_TTFT = max(0, Client_TTFT − (EPP + KV_Transfer));  Decode_Est = max(0, Client_E2E − Client_TTFT)",
+    "Server Latency Percentiles over Time": "Bucket_Pq(t) = histogram_quantile(q, sum by (le) (rate(vllm:{time_to_first_token|time_per_output_token|e2e_request_latency}_seconds_bucket[30s]))) * 1000;  Band = [P50, P90]",
+    "Request Stage Latency Breakdown": "Total_Stage = EPP_Active(llm_d_epp_request_processing_duration_seconds) + Queue(vllm:request_queue_time_seconds) + Prefill_Execution(vllm:request_prefill_time_seconds) + API_HTTP_Overhead(http_request_duration_seconds) + [In_Cluster_Routing(llm_d_epp_request_ttft_seconds)] + KV_Transfer(vllm:nixl_xfer_time_seconds) + Decode_First_Token(vllm:time_to_first_token_seconds) + Gateway_or_Residual + Decode_Generation(vllm:request_decode_time_seconds)",
+    "Prompt Token Throughput: Prefix Cache vs Prefill Compute": "Total_Prompt_TokS = sum(rate(vllm:prompt_tokens_by_source_total{source=~\"local_cache_hit|external_kv_transfer\"}[30s])) + sum(rate(vllm:prompt_tokens_by_source_total{source=\"local_compute\"}[30s]))",
+    "s-engine": "Pool_Running(t) = sum(vllm:num_requests_running);  Pool_Waiting(t) = sum(vllm:num_requests_waiting);  TokS = sum(rate(vllm:{prompt|generation}_tokens_total[30s]))",
+    "Running Requests": "Running_Mean = mean_t(sum(vllm:num_requests_running));  Peak = max_t(sum(vllm:num_requests_running))",
+    "Waiting Requests": "Waiting_Mean = mean_t(sum(vllm:num_requests_waiting));  Peak = max_t(sum(vllm:num_requests_waiting))",
+    "Prefill Throughput": "Prefill_TokS = sum(rate(vllm:prompt_tokens_total[30s]))",
+    "Decode Throughput": "Decode_TokS = sum(rate(vllm:generation_tokens_total[30s]))",
+    "Running vs Waiting Requests over Time": "Running(t) = sum by (role) (vllm:num_requests_running);  Waiting(t) = sum by (role) (vllm:num_requests_waiting)",
+    "Prefill vs Decode Token Throughput": "Prefill_TokS(t) = sum(rate(vllm:prompt_tokens_total[30s]));  Decode_TokS(t) = sum(rate(vllm:generation_tokens_total[30s]))",
+    "vLLM TPOT over Time": "Server_TPOT_Pq(t) = histogram_quantile(q, sum by (le) (rate(vllm:time_per_output_token_seconds_bucket[30s]))) * 1000  (fallback: vllm:inter_token_latency_seconds_bucket)",
+    "Prompt Token Breakdown": "Sent_Prompt = sum(rate(vllm:prompt_tokens_by_source_total{source=\"local_cache_hit\"}[30s])) + sum(rate(vllm:prompt_tokens_recomputed_total[30s])) + Uncached_Prompt;  Ceiling (%) = (Theoretical_Reusable / Sent_Prompt) × 100",
+    "Prompt Tokens per Request": "Mean_Prompt = increase(vllm:request_prompt_tokens_sum[W]) / increase(vllm:request_prompt_tokens_count[W]);  Mean_Computed = increase(vllm:request_prefill_kv_computed_tokens_sum[W]) / increase(vllm:request_prefill_kv_computed_tokens_count[W])",
+    "Prompt Token Sources by Role": "Role_Prompt_Tokens = sum by (role, source) (rate(vllm:prompt_tokens_by_source_total{source=~\"local_cache_hit|external_kv_transfer|local_compute\"}[30s]))",
+    "Req/s": "Pod_RPS = mean_t(sum by (pod) (rate(vllm:request_success_total[30s])))",
+    "Prefill (tok/s)": "Pod_Prefill_TokS = mean_t(sum by (pod) (rate(vllm:prompt_tokens_total[30s])))",
+    "Decode (tok/s)": "Pod_Decode_TokS = mean_t(sum by (pod) (rate(vllm:generation_tokens_total[30s])))",
+    "KV Cache (%)": "Pod_KV (%) = max_t(avg by (pod) (vllm:kv_cache_usage_perc) * 100)",
+    "s-load": "EPP_Rate = sum(rate(llm_d_epp_request_total[30s]));  Sched_Pq = histogram_quantile(q, sum by (le) (rate(llm_d_epp_scheduler_e2e_duration_seconds_bucket[30s]))) * 1000",
+    "EPP In-Flight Requests": "EPP_InFlight = mean_t(sum(llm_d_epp_request_running));  Peak = max_t(sum(llm_d_epp_request_running));  Ready = avg(llm_d_epp_ready_endpoints)",
+    "EPP Scheduling Latency": "EPP_Sched_Pq = histogram_quantile(q, sum by (le) (rate(llm_d_epp_scheduler_e2e_duration_seconds_bucket[30s]))) * 1000",
+    "EPP Plugin Latency": "EPP_Plugin_Pq = histogram_quantile(q, sum by (le) (rate(llm_d_epp_plugin_duration_seconds_bucket[30s]))) * 1000;  Gateway_P90 = histogram_quantile(0.90, sum by (le) (rate(istio_request_duration_milliseconds_bucket[30s])))",
+    "P/D Routing Ratio": "PD_Ratio (%) = sum(rate(llm_d_epp_disagg_decision_total{decision_type=~\"prefill-decode|encode-prefill-decode\"}[30s])) / sum(rate(llm_d_epp_request_total[30s])) * 100  (fallback: llm_d_epp_pd_decision_total)",
+    "EPP Predicted Prefix Cache Hit Rate": "EPP_Predicted_Hit (%) = sum(rate(llm_d_epp_request_cached_tokens_sum[30s])) / sum(rate(llm_d_epp_request_input_tokens_sum[30s])) * 100  (fallback: llm_d_epp_prefix_predicted_cached_tokens_sum / llm_d_epp_prefix_prompt_tokens_sum;  Index = sum(kvcache_index_entry_count or llm_d_epp_prefix_indexer_size))",
+    "EPP Load · In-Flight & Request Rate": "EPP_Rate(t) = sum(rate(llm_d_epp_request_total[30s]))  vs  Engine_Rate(t) = sum(rate(vllm:request_success_total[30s]))  vs  InFlight(t) = sum(llm_d_epp_request_running)",
+    "EPP Scheduling & Plugin Latency": "Sched_Pq(t) = histogram_quantile(q, sum by (le) (rate(llm_d_epp_scheduler_e2e_duration_seconds_bucket[30s]))) * 1000;  Plugin_Pq(t) = histogram_quantile(q, sum by (le) (rate(llm_d_epp_plugin_duration_seconds_bucket[30s]))) * 1000",
     "Share %": "Endpoint_Share (%) = (Endpoint_Request_Rate / Σ_endpoints Endpoint_Request_Rate) × 100",
-    "Rate (req/s)": "Endpoint_Rate = mean_t(ΔRouted_Requests_endpoint / Δt)",
-    "In-Flight Token Load": "InFlight_Token_Load = mean_t(Active_Prompt_And_Decode_Tokens_endpoint(t))",
-    "s-cache": "KV_Usage (%) = (Used_Device_KV_Blocks / Total_Device_KV_Blocks) × 100;  Tokens = Device_KV_Blocks × Block_Size",
-    "KV Cache Usage (Peak / Mean)": "KV_Usage (%) = (Used_Device_KV_Blocks / Total_Device_KV_Blocks) × 100  (Peak = max_t, Mean = mean_t)",
-    "HBM Capacity": "HBM_Capacity_Tokens = Σ_engines (Device_KV_Blocks × Block_Size_Tokens)",
-    "Effective Capacity": "Effective_Capacity = Usable_Device_KV_Tokens;  Max_Concurrency = Effective_Capacity / Reference_Context_Tokens",
-    "Block Size & Device KV Blocks": "Block_Size = Tokens_Per_KV_Block;  Device_KV_Blocks = Allocated_Accelerator_KV_Blocks",
-    "HBM KV Cache Usage over Time": "KV_Usage(t) (%) = (Used_Device_KV_Blocks(t) / Total_Device_KV_Blocks(t)) × 100  (Threshold = 90%)",
-    "KV Cache Tier Share (HBM · Host Memory · NVMe)": "Tier_Share_i(t) (%) = Active_KV_i(t) / (Active_KV_HBM(t) + Active_KV_Host(t) + Active_KV_NVMe(t)) × 100",
-    "Block Size": "Block_Size = Tokens_Per_Paged_KV_Block",
-    "Device KV Blocks": "Device_KV_Blocks = Total_Allocated_Accelerator_KV_Blocks",
-    "KV Tokens": "KV_Tokens = Device_KV_Blocks × Block_Size",
-    "Max Concurrency": "Max_Concurrency = KV_Tokens / Reference_Context_Tokens",
-    "s-kvreuse": "Prefix_Hit (%) = (ΔCached_Prompt_Tokens / ΔTotal_Prompt_Tokens) × 100",
-    "Prefix Cache Hit Rate": "Prefix_Hit (%) = (ΔCached_Prompt_Tokens / ΔTotal_Prompt_Tokens) × 100",
-    "External Prefix Cache Hit Rate": "External_Hit (%) = (ΔExternal_Cached_Prompt_Tokens / ΔTotal_Prompt_Tokens) × 100",
-    "Decode External KV Share (NIXL)": "Decode_External_KV_Share (%) = (ΔDecode_External_KV_Tokens / ΔDecode_Prompt_Tokens) × 100",
-    "Local Prefix Cache Throughput": "Local_Cache_TokS = Σ_pods (ΔLocal_Cached_Prompt_Tokens / Δt)",
-    "Prefill Compute Throughput": "Prefill_Compute_TokS = Σ_pods (ΔComputed_Prompt_Tokens / Δt);  Recomputed = max(0, Reusable − Cached)",
-    "Prefix Cache Hit Rate over Time": "Local_Prefix_Cache + External_KV_Transfer + Recomputed_Prefix + Uncached_Prompt = 100%",
-    "Prompt Token Sources over Time": "Total_Prompt_TokS(t) = Local_Prefix_Cache(t) + External_KV_Transfer(t) + Prefill_Compute(t)",
-    "s-offload": "Tier_Usage (%) = (Used_Tier_KV / Total_Tier_KV) × 100;  Rate (MiB/s) = (ΔTransferred_Bytes / Δt) / 2^20",
-    "VRAM KV Cache Usage": "VRAM_KV (%) = (Used_Device_KV_Blocks / Total_Device_KV_Blocks) × 100",
-    "CPU KV Cache Usage": "CPU_KV (%) = (Used_Host_KV_Blocks / Total_Host_KV_Blocks) × 100",
-    "NVMe KV Cache Usage": "NVMe_KV (%) = (Used_Disk_KV_Blocks / Total_Disk_KV_Blocks) × 100",
-    "KV Offload Throughput": "Offload_Rate (MiB/s) = (ΔOffloaded_Bytes / Δt) / 2^20;  Total = ∫ Offload_Rate(t) dt",
-    "KV Restore Throughput": "Restore_Rate (MiB/s) = (ΔRestored_Bytes / Δt) / 2^20;  Total = ∫ Restore_Rate(t) dt",
-    "NIXL KV Transfer Throughput": "NIXL_Rate (MiB/s) = (ΔTransferred_Bytes / Δt) / 2^20;  P95 = HistogramQuantile(0.95, ΔNIXL_Latency_Buckets / Δt)",
-    "KV Offload Lookup Sync Delay (P95)": "Lookup_Sync_P95 = HistogramQuantile(0.95, ΔKV_Lookup_Sync_Buckets / Δt)",
-    "KV Cache Usage by Tier": "Tier_KV(t) (%) = (Used_Tier_KV(t) / Total_Tier_KV(t)) × 100  (tiers: VRAM, CPU, NVMe)",
-    "KV Offload, Restore & NIXL Transfer Throughput": "Rate(t) (MiB/s) = (ΔTransferred_Bytes / Δt) / 2^20",
-    "KV Offload & Restore Throughput": "Rate(t) (MiB/s) = (ΔTransferred_Bytes / Δt) / 2^20",
-    "s-evict": "Eviction_Rate (blocks/min) = (ΔEvicted_KV_Blocks / Δt_s) × 60 ÷ Sampling_Fraction;  Preempt_Rate = ΔPreemptions / Δt",
-    "KV Eviction · Block Churn, Residency & Preemptions": "Eviction_Rate (blocks/min) = (ΔEvicted_KV_Blocks / Δt_s) × 60 ÷ Sampling_Fraction;  Preempt_Rate = ΔPreemptions / Δt",
-    "Total Preemptions": "Total_Preemptions = max(0, Preemptions(t_end) − Preemptions(t_start))",
-    "Peak Preemption Rate": "Peak_Preempt_Rate (/s) = max_t(ΔPreempted_Requests / Δt)",
-    "KV Cache Pressure": "Pressure_Detected iff Peak_KV ≥ 90% ∨ Total_Preemptions > 0",
-    "KV Block Eviction Rate": "Eviction_Rate (blocks/min) = (ΔEvicted_KV_Blocks / Δt_s) × 60 ÷ Sampling_Fraction;  Total = ∫ (Rate / 60) dt",
-    "KV Block Idle Time Before Eviction (P50 / P90)": "Idle_Before_Evict_Pq = HistogramQuantile(q, ΔKV_Block_Idle_Before_Evict_Buckets / Δt)",
-    "KV Block Lifetime (P50 / P90)": "Lifetime_Pq = HistogramQuantile(q, ΔKV_Block_Lifetime_Buckets / Δt)",
-    "KV Block Reuse Gap (P50 / P90)": "Reuse_Gap_Pq = HistogramQuantile(q, ΔKV_Block_Reuse_Gap_Buckets / Δt)",
-    "Request Preemption Rate over Time": "Preempt_Rate(t) (/s) = ΔPreempted_Requests / Δt",
-    "KV Block Eviction Rate (blocks/min)": "Eviction_Rate(t) (blocks/min) = (ΔEvicted_KV_Blocks / Δt_s) × 60 ÷ Sampling_Fraction",
-    "KV Block Idle Time Before Eviction (s)": "Idle_Before_Evict_Pq(t) = HistogramQuantile(q, ΔKV_Block_Idle_Before_Evict_Buckets / Δt)",
-    "KV Block Lifetime (s)": "Lifetime_Pq(t) = HistogramQuantile(q, ΔKV_Block_Lifetime_Buckets / Δt)",
-    "KV Block Reuse Gap (s)": "Reuse_Gap_Pq(t) = HistogramQuantile(q, ΔKV_Block_Reuse_Gap_Buckets / Δt)",
-    "s-power": "Energy_Wh = (1 / 3600) Σ 0.5 × (P_i + P_{i+1}) × Δt_i;  Eff = Total_Output_Tokens / Energy_Wh",
-    "Accelerator Power": "Power_Mean = mean_t(P_device);  Peak = max_t(P_device);  Energy_Wh = (1 / 3600) Σ 0.5 × (P_i + P_{i+1}) × Δt_i",
-    "Accelerator Utilization": "Util_Mean (%) = mean_t(Device_Compute_Util(t));  Peak = max_t(Device_Compute_Util(t))",
-    "Accelerator Memory": "Mem_Used / Mem_Total = mean_t(Used_Device_Mem) / Total_Device_Mem;  Mem_BW (%) = mean_t(Device_Mem_BW_Util)",
-    "Accelerator Temperature": "Temp_Mean (°C) = mean_t(Device_Temp(t));  Peak = max_t(Device_Temp(t));  Eff = Total_Output_Tokens / Energy_Wh",
-    "Accelerator Power Draw over Time": "Power(t) (W) = Σ_or_mean_devices Device_Power_Watts(t)",
-    "Accelerator Compute & Memory Bandwidth Utilization": "Compute_Util(t) (%) vs Mem_BW_Util(t) (%) sampled over run window",
+    "Rate (req/s)": "Endpoint_Rate = mean_t(sum by (endpoint) (rate(llm_d_epp_request_total[30s])))",
+    "In-Flight Token Load": "InFlight_Token_Load = mean_t(sum by (endpoint) (llm_d_epp_inflight_tokens))",
+    "s-cache": "KV_Usage (%) = avg(vllm:kv_cache_usage_perc) * 100;  Tokens = vllm:cache_config_info{num_gpu_blocks × block_size}",
+    "KV Cache Usage (Peak / Mean)": "KV_Usage (%) = avg(vllm:kv_cache_usage_perc) * 100  (Peak = max_t, Mean = mean_t)",
+    "HBM Capacity": "HBM_Capacity_Tokens = Σ_engines (num_gpu_blocks × block_size) from vllm:cache_config_info",
+    "Effective Capacity": "Effective_Capacity = Usable_Device_KV_Tokens (vllm:cache_config_info);  Max_Concurrency = Effective_Capacity / Max_Model_Length",
+    "Block Size & Device KV Blocks": "Block_Size = block_size, Device_KV_Blocks = num_gpu_blocks from vllm:cache_config_info",
+    "HBM KV Cache Usage over Time": "KV_Usage(t) (%) = avg(vllm:kv_cache_usage_perc) * 100  (Threshold = 90%)",
+    "KV Cache Tier Share (HBM · Host Memory · NVMe)": "Tier_Share_i(t) (%) = Active_KV_i(t) / (Active_KV_HBM(t) + Active_KV_Host(t) + Active_KV_NVMe(t)) × 100  (vllm:kv_cache_usage_perc, vllm:cpu_cache_usage_perc, vllm:disk_cache_usage_perc)",
+    "Block Size": "Block_Size = block_size from vllm:cache_config_info",
+    "Device KV Blocks": "Device_KV_Blocks = num_gpu_blocks from vllm:cache_config_info",
+    "KV Tokens": "KV_Tokens = num_gpu_blocks × block_size from vllm:cache_config_info",
+    "Max Concurrency": "Max_Concurrency = KV_Tokens / Max_Model_Length",
+    "s-kvreuse": "Prefix_Hit (%) = sum(rate(vllm:prefix_cache_hits_total[30s])) / sum(rate(vllm:prefix_cache_queries_total[30s])) * 100",
+    "s-cache-turns": "Avoided_Prefill (%) = sum(rate(vllm:prefix_cache_hits_total[30s])) / sum(rate(vllm:prefix_cache_queries_total[30s])) * 100;  Followup_Regression_Rate (%) = (Count(Followup_TTFT > 1.5 × Turn1_TTFT_P50) / Followup_Turns) × 100",
+    "Multi-Turn Prefix Cache Reuse": "Avoided_Prefill (%) = sum(rate(vllm:prefix_cache_hits_total[30s])) / sum(rate(vllm:prefix_cache_queries_total[30s])) * 100;  Followup_Regression_Rate (%) = (Count(Followup_TTFT > 1.5 × Turn1_TTFT_P50) / Followup_Turns) × 100",
+    "Prefix Cache vs Prefill Compute": "Total_Prompt_TokS = sum(rate(vllm:prompt_tokens_by_source_total{source=~\"local_cache_hit|external_kv_transfer\"}[30s])) + sum(rate(vllm:prompt_tokens_by_source_total{source=\"local_compute\"}[30s]))",
+    "Multi-Turn Follow-up Analysis (turn > 1)": "Followup_TTFT_Ratio = Followup_TTFT_P50 / Turn1_TTFT_P50",
+    "Follow-up turns": "Followup_Turns = Count(Requests where Session_Turn ≥ 2)",
+    "Follow-up regression rate": "Followup_Regression_Rate (%) = (Count(Followup_TTFT > 1.5 × Turn1_TTFT_P50) / Followup_Turns) × 100",
+    "Turn 1 TTFT P50": "Turn1_TTFT_P50 = Quantile_0.50(TTFT | Session_Turn = 1)",
+    "Follow-up TTFT P50": "Followup_TTFT_P50 = Quantile_0.50(TTFT | Session_Turn ≥ 2)",
+    "s-routing": "Gap_pp = (sum(rate(llm_d_epp_request_cached_tokens_sum[30s])) / sum(rate(llm_d_epp_request_input_tokens_sum[30s])) * 100) − (sum(rate(vllm:prefix_cache_hits_total[30s])) / sum(rate(vllm:prefix_cache_queries_total[30s])) * 100)",
+    "EPP Predicted vs vLLM Actual Prefix Cache Hit Rate": "Gap_pp = EPP_Predicted_Hit_% − Engine_Actual_Hit_%;  EPP = sum(rate(llm_d_epp_request_cached_tokens_sum[30s])) / sum(rate(llm_d_epp_request_input_tokens_sum[30s])) * 100;  Engine = sum(rate(vllm:prefix_cache_hits_total[30s])) / sum(rate(vllm:prefix_cache_queries_total[30s])) * 100",
+    "EPP Predicted": "EPP_Predicted_Hit (%) = sum(rate(llm_d_epp_request_cached_tokens_sum[30s])) / sum(rate(llm_d_epp_request_input_tokens_sum[30s])) * 100  [fallback: llm_d_epp_prefix_predicted_cached_tokens_sum / llm_d_epp_prefix_prompt_tokens_sum]",
+    "vLLM Actual": "Engine_Actual_Hit (%) = sum(rate(vllm:prefix_cache_hits_total[30s])) / sum(rate(vllm:prefix_cache_queries_total[30s])) * 100",
+    "Prediction Gap": "Prediction_Gap (pp) = (sum(rate(llm_d_epp_request_cached_tokens_sum[30s])) / sum(rate(llm_d_epp_request_input_tokens_sum[30s])) − sum(rate(vllm:prefix_cache_hits_total[30s])) / sum(rate(vllm:prefix_cache_queries_total[30s]))) * 100",
+    "s-pods": "Skew_Ratio = max_pod(Pod_Load) / mean_pod(Pod_Load)  (from vllm:num_requests_running, vllm:num_requests_waiting, vllm:kv_cache_usage_perc; N ≥ 2, mean > 0)",
+    "Per-Pod Request Rate": "Pod_RPS = mean_t(sum by (pod) (rate(vllm:request_success_total[30s])))",
+    "Prefix Cache Hit Rate": "Prefix_Hit (%) = sum(rate(vllm:prefix_cache_hits_total[30s])) / sum(rate(vllm:prefix_cache_queries_total[30s])) * 100",
+    "External Prefix Cache Hit Rate": "External_Hit (%) = sum(rate(vllm:external_prefix_cache_hits_total[30s])) / sum(rate(vllm:external_prefix_cache_queries_total[30s])) * 100",
+    "Decode External KV Share (NIXL)": "Decode_External_KV_Share (%) = sum(rate(vllm:prompt_tokens_by_source_total{role=\"decode\",source=\"external_kv_transfer\"}[30s])) / sum(rate(vllm:prompt_tokens_total{role=\"decode\"}[30s])) * 100",
+    "Local Prefix Cache Throughput": "Local_Cache_TokS = sum(rate(vllm:prompt_tokens_by_source_total{source=\"local_cache_hit\"}[30s]))",
+    "Prefill Compute Throughput": "Prefill_Compute_TokS = sum(rate(vllm:prompt_tokens_by_source_total{source=\"local_compute\"}[30s]));  Recomputed = sum(rate(vllm:prompt_tokens_recomputed_total[30s]))",
+    "Prefix Cache Hit Rate over Time": "Local_Prefix_Cache(vllm:prompt_tokens_by_source_total{source=\"local_cache_hit\"}) + External_KV_Transfer(source=\"external_kv_transfer\") + Recomputed_Prefix(vllm:prompt_tokens_recomputed_total) + Uncached_Prompt = 100%",
+    "Prompt Token Sources over Time": "Total_Prompt_TokS(t) = sum by (source) (rate(vllm:prompt_tokens_by_source_total{source=~\"local_cache_hit|external_kv_transfer|local_compute\"}[30s]))",
+    "s-offload": "VRAM_KV (%) = avg(vllm:kv_cache_usage_perc) * 100;  CPU_KV (%) = avg(vllm:cpu_cache_usage_perc) * 100;  NVMe_KV (%) = avg(vllm:disk_cache_usage_perc) * 100;  Offload_Rate (MiB/s) = sum(rate(vllm:kv_offload_total_bytes_total[1m])) / 2^20;  NIXL_BW (Gb/s) = sum(rate(vllm:nixl_bytes_transferred_sum[30s])) * 8 / 10^9",
+    "VRAM KV Cache Usage": "VRAM_KV (%) = avg(vllm:kv_cache_usage_perc) * 100  (legacy: vllm:gpu_cache_usage_perc * 100)",
+    "CPU KV Cache Usage": "CPU_KV (%) = avg(vllm:cpu_cache_usage_perc) * 100  (or vllm:kv_offload_cpu_cache_usage_perc * 100 / lmcache:local_cpu_usage_perc * 100)",
+    "NVMe KV Cache Usage": "NVMe_KV (%) = avg(vllm:disk_cache_usage_perc) * 100  (or vllm:kv_offload_disk_cache_usage_perc * 100 / lmcache:local_disk_usage_perc * 100)",
+    "KV Offload Throughput": "Offload_Rate (MiB/s) = sum(rate(vllm:kv_offload_total_bytes_total{transfer_type=~\"GPU_to_.*\"}[1m])) / 2^20  (fallback: vllm:kv_offload_store_bytes_total)",
+    "KV Restore Throughput": "Restore_Rate (MiB/s) = sum(rate(vllm:kv_offload_total_bytes_total{transfer_type=~\".*_to_GPU\"}[1m])) / 2^20  (fallback: vllm:kv_offload_load_bytes_total)",
+    "NIXL KV Transfer Throughput": "NIXL_BW (Gb/s) = sum(rate(vllm:nixl_bytes_transferred_sum[30s])) * 8 / 10^9;  P95 = histogram_quantile(0.95, sum by (le) (rate(vllm:nixl_xfer_time_seconds_bucket[30s]))) * 1000",
+    "KV Offload Lookup Sync Delay (P95)": "Lookup_Sync_P95 = histogram_quantile(0.95, sum by (le) (rate(vllm:kv_offload_lookup_sync_delay_seconds_bucket[1m]))) * 1000",
+    "KV Cache Usage by Tier": "Tier_KV(t) (%) = avg(vllm:kv_cache_usage_perc | vllm:cpu_cache_usage_perc | vllm:disk_cache_usage_perc) * 100  (tiers: VRAM, CPU, NVMe)",
+    "KV Offload, Restore & NIXL Transfer Throughput": "Offload/Restore(t) (MiB/s) = sum(rate(vllm:kv_offload_total_bytes_total[1m])) / 2^20;  NIXL(t) (MiB/s) = sum(rate(vllm:nixl_bytes_transferred_sum[30s])) / 2^20",
+    "KV Offload & Restore Throughput": "Offload/Restore(t) (MiB/s) = sum(rate(vllm:kv_offload_total_bytes_total{transfer_type=~\"GPU_to_.*|.*_to_GPU\"}[1m])) / 2^20",
+    "s-evict": "Eviction_Rate (blocks/min) = sum(rate(vllm:kv_block_idle_before_evict_seconds_count[1m])) * 60 / Sampling_Fraction;  Preempt_Rate = sum(rate(vllm:num_preemptions_total[30s]))",
+    "KV Eviction · Block Churn, Residency & Preemptions": "Eviction_Rate (blocks/min) = sum(rate(vllm:kv_block_idle_before_evict_seconds_count[1m])) * 60 / Sampling_Fraction;  Preempt_Rate = sum(rate(vllm:num_preemptions_total[30s]))",
+    "Total Preemptions": "Total_Preemptions = max(0, sum(vllm:num_preemptions_total)(t_end) − sum(vllm:num_preemptions_total)(t_start))",
+    "Peak Preemption Rate": "Peak_Preempt_Rate (/s) = max_t(sum(rate(vllm:num_preemptions_total[30s])))",
+    "KV Cache Pressure": "Pressure_Detected iff Peak_KV(avg(vllm:kv_cache_usage_perc) * 100) ≥ 90% ∨ Total_Preemptions(Δ sum(vllm:num_preemptions_total)) > 0",
+    "KV Block Eviction Rate": "Eviction_Rate (blocks/min) = sum(rate(vllm:kv_block_idle_before_evict_seconds_count[1m])) * 60 / Sampling_Fraction;  Total = sum(increase(vllm:kv_block_idle_before_evict_seconds_count[W])) / Sampling_Fraction",
+    "KV Block Idle Time Before Eviction (P50 / P90)": "Idle_Before_Evict_Pq = histogram_quantile(q, sum by (le) (rate(vllm:kv_block_idle_before_evict_seconds_bucket[1m])))",
+    "KV Block Lifetime (P50 / P90)": "Lifetime_Pq = histogram_quantile(q, sum by (le) (rate(vllm:kv_block_lifetime_seconds_bucket[1m])))",
+    "KV Block Reuse Gap (P50 / P90)": "Reuse_Gap_Pq = histogram_quantile(q, sum by (le) (rate(vllm:kv_block_reuse_gap_seconds_bucket[1m])))",
+    "Request Preemption Rate over Time": "Preempt_Rate(t) (/s) = sum(rate(vllm:num_preemptions_total[30s]))",
+    "KV Block Eviction Rate (blocks/min)": "Eviction_Rate(t) (blocks/min) = sum(rate(vllm:kv_block_idle_before_evict_seconds_count[1m])) * 60 / Sampling_Fraction",
+    "KV Block Idle Time Before Eviction (s)": "Idle_Before_Evict_Pq(t) = histogram_quantile(q, sum by (le) (rate(vllm:kv_block_idle_before_evict_seconds_bucket[1m])))",
+    "KV Block Lifetime (s)": "Lifetime_Pq(t) = histogram_quantile(q, sum by (le) (rate(vllm:kv_block_lifetime_seconds_bucket[1m])))",
+    "KV Block Reuse Gap (s)": "Reuse_Gap_Pq(t) = histogram_quantile(q, sum by (le) (rate(vllm:kv_block_reuse_gap_seconds_bucket[1m])))",
+    "s-power": "Power = {{device_agg.power}};  Energy_Wh = (1 / 3600) Σ 0.5 × (P_i + P_{i+1}) × Δt_i;  Eff = Total_Output_Tokens / Energy_Wh",
+    "Accelerator Power": "Power_Mean = mean_t({{device_agg.power}});  Peak = max_t({{device_agg.power}});  Energy_Wh = (1 / 3600) Σ 0.5 × (P_i + P_{i+1}) × Δt_i",
+    "Accelerator Utilization": "Util_Mean (%) = mean_t({{device_agg.utilization}});  Peak = max_t({{device_agg.utilization}})",
+    "Accelerator Memory": "Mem_Used / Mem_Total = mean_t({{device_agg.framebuffer_used}}) / {{device_agg.vram}};  Mem_BW (%) = mean_t({{device_agg.memory_bandwidth_utilization}})",
+    "Accelerator Temperature": "Temp_Mean (°C) = mean_t({{device_agg.temperature}});  Peak = max_t({{device_agg.temperature}});  Eff = Total_Output_Tokens / Energy_Wh",
+    "Accelerator Power Draw over Time": "Power(t) (W) = {{device_agg.power}}",
+    "Accelerator Compute & Memory Bandwidth Utilization": "Compute_Util(t) (%) = {{device_agg.utilization}} vs Mem_BW_Util(t) (%) = {{device_agg.memory_bandwidth_utilization}}",
 
     // Requests page
     "r-fidelity": "Drift (ms) = (t_actual_send − t_target_schedule) × 1000;  Actual_Send_RPS = Bucket_Arrived / Δt_bucket",
@@ -710,11 +943,11 @@
     "Conversation Tree Depth": "Session_Count(d) = count(sessions with Tree_Depth == d)",
     "r-cdf": "F(x) = (1 / N) Σ 1[x_i ≤ x] × 100%",
     "TTFT (ms)": "F(x) = (1 / N) Σ 1[TTFT_i ≤ x] × 100%  where TTFT = t_first_token − t_request_start",
-    "TPOT (ms/tok)": "F(x) = (1 / N) Σ 1[TPOT_i ≤ x] × 100%  where TPOT = (t_last_token − t_first_token) / max(1, Output_Tokens − 1)",
+    "TPOT (ms)": "F(x) = (1 / N) Σ 1[TPOT_i ≤ x] × 100%  where TPOT = (t_last_token − t_first_token) / max(1, Output_Tokens − 1)",
     "E2E (ms)": "F(x) = (1 / N) Σ 1[E2E_i ≤ x] × 100%  where E2E = t_request_complete − t_request_start",
     "Schedule Drift (ms)": "F(x) = (1 / N) Σ 1[Drift_i ≤ x] × 100%  where Drift = (t_actual_send − t_target_schedule) × 1000",
     "TTFT": "TTFT = t_first_token − t_request_start",
-    "TPOT": "TPOT (ms/tok) = (t_last_token − t_first_token) / max(1, Output_Tokens − 1)",
+    "TPOT": "TPOT (ms) = (t_last_token − t_first_token) / max(1, Output_Tokens − 1)",
     "E2E": "E2E = t_request_complete − t_request_start ≈ TTFT + TPOT × max(0, Output_Tokens − 1)",
     "Schedule Drift": "Drift (ms) = (t_actual_send − t_target_schedule) × 1000",
     "Avg": "Avg = (1 / N) Σ x_i",
@@ -728,36 +961,36 @@
     "Latency": "Failure_Latency = t_error_or_timeout − t_request_start",
 
     // System page
-    "y-kpis": "CPU = (1 − ΔIdle / ΔTotal) × 100;  Mem = ((Total − Avail) / Total) × 100;  IO_Rate = (ΔBytes / Δt) / 1024^k",
-    "Host CPU %": "Host_CPU (%) = (1 − ΔIdle_CPU_Time / ΔTotal_CPU_Time) × 100",
-    "Host Memory Avail": "Mem_Avail = Available_RAM  (out of Total_RAM)",
-    "Disk Available": "Disk_Avail = Available_FS_Bytes / Total_FS_Bytes;  IO_Rate = (ΔDisk_Bytes / Δt) / 1024^k",
-    "Host Power & Energy": "Host_Energy_Wh = (1 / 3600) Σ 0.5 × (P_i + P_{i+1}) × Δt_i",
-    "Host CPU Utilization": "Host_CPU (%) = (1 − ΔIdle_CPU_Time / ΔTotal_CPU_Time) × 100",
-    "Host Memory Usage": "Host_Mem_Used (%) = ((Total_RAM − Available_RAM) / Total_RAM) × 100;  Display = Bytes / 1024^k",
-    "Disk I/O & Capacity": "Disk_IO = (ΔDisk_Bytes / Δt) / 1024^k;  Free_Ratio = Available_FS_Bytes / Total_FS_Bytes",
-    "Network Throughput": "Net_RX_TX = (ΔNetwork_Bytes / Δt) / 1024^k",
-    "Host Power": "Host_Power_Mean = mean_t(P_host);  Energy_Wh = (1 / 3600) Σ 0.5 × (P_i + P_{i+1}) × Δt_i",
-    "Accelerator Power & Thermal": "Accel_Power_Mean = mean_t(P_device);  Peak_Temp = max_t(Device_Temp)",
-    "y-nodes": "Per-node window Mean / Peak aggregated across host & device samples on each node",
-    "Per-Node Summary": "Per-node window Mean / Peak aggregated across host & device samples on each node",
-    "Roles & Pods": "Pod_Count = count(target serving pods scheduled on node)",
-    "CPU (Mean / Peak)": "Node_CPU (%) = (1 − ΔIdle_CPU_Time / ΔTotal_CPU_Time) × 100  (Mean = mean_t, Peak = max_t)",
-    "Memory (Used / Total · Peak %)": "Used = Total_RAM − Available_RAM;  Peak (%) = max_t((Used / Total_RAM) × 100)",
-    "Disk I/O (R / W)": "Disk_R_W = mean_t(ΔDisk_Bytes / Δt) / 1024^k",
-    "Free Disk": "Free_Disk = Available_FS_Bytes / Total_FS_Bytes",
-    "Network (RX / TX)": "Net_RX_TX = mean_t(ΔNetwork_Bytes / Δt) / 1024^k",
-    "Host Power (Mean / Peak)": "Host_Power_Mean = mean_t(P_host);  Peak = max_t(P_host)",
-    "Accelerator (Count · Util · Power · Temp)": "Util = mean_t(Compute_Util);  Power = mean_t(P_device);  Peak_Temp = max_t(Device_Temp)",
-    "y-cpu": "Host_CPU(t) (%) = (1 − ΔIdle_CPU_Time / ΔTotal_CPU_Time) × 100",
+    "y-kpis": "CPU = (1 − avg(rate(node_cpu_seconds_total{mode=\"idle\"}[1m]))) * 100;  Mem = sum(node_memory_MemTotal_bytes) − sum(node_memory_MemAvailable_bytes);  Disk_IO = sum(rate(node_disk_{read|written}_bytes_total[1m]))",
+    "Host CPU %": "Host_CPU (%) = (1 − avg(rate(node_cpu_seconds_total{mode=\"idle\"}[1m]))) * 100",
+    "Host Memory Avail": "Mem_Avail = sum(node_memory_MemAvailable_bytes)  (out of sum(node_memory_MemTotal_bytes))",
+    "Disk Available": "Disk_Avail = sum(node_filesystem_avail_bytes{mountpoint=\"/\", fstype!=\"tmpfs\"}) / sum(node_filesystem_size_bytes{mountpoint=\"/\", fstype!=\"tmpfs\"});  IO_Rate = sum(rate(node_disk_{read|written}_bytes_total[1m]))",
+    "Host Power & Energy": "Host_Power = sum(node_hwmon_power_average_watt)  (fallback: ipmi_power_watts / rate(kepler_node_platform_joules_total[1m]));  Energy_Wh = (1 / 3600) Σ 0.5 × (P_i + P_{i+1}) × Δt_i",
+    "Host CPU Utilization": "Host_CPU (%) = (1 − avg(rate(node_cpu_seconds_total{mode=\"idle\"}[1m]))) * 100",
+    "Host Memory Usage": "Host_Mem_Used = sum(node_memory_MemTotal_bytes) − sum(node_memory_MemAvailable_bytes);  Usage (%) = Host_Mem_Used / sum(node_memory_MemTotal_bytes) * 100",
+    "Disk I/O & Capacity": "Disk_IO = sum(rate(node_disk_{read|written}_bytes_total[1m]));  Free_Ratio = sum(node_filesystem_avail_bytes{mountpoint=\"/\", fstype!=\"tmpfs\"}) / sum(node_filesystem_size_bytes{mountpoint=\"/\", fstype!=\"tmpfs\"})",
+    "Network Throughput": "Net_RX_TX = sum(rate(node_network_{receive|transmit}_bytes_total[1m]))",
+    "Host Power": "Host_Power_Mean = mean_t(sum(node_hwmon_power_average_watt))  (fallback: ipmi_power_watts / kepler_node_platform_joules_total);  Energy_Wh = (1 / 3600) Σ 0.5 × (P_i + P_{i+1}) × Δt_i",
+    "Accelerator Power & Thermal": "Accel_Power_Mean = mean_t({{device_agg.power}});  Peak_Temp = max_t({{device_agg.temperature}})",
+    "y-nodes": "Per-node window Mean / Peak aggregated across node_exporter (node_cpu_seconds_total, node_memory_MemTotal_bytes, node_disk_*, node_network_*, node_hwmon_power_average_watt) & {{device_agg.power}}",
+    "Per-Node Summary": "Per-node window Mean / Peak aggregated across node_exporter & {{device_agg.power}}",
+    "Roles & Pods": "Pod_Count = count(kube_pod_info / target serving pods scheduled on node)",
+    "CPU (Mean / Peak)": "Node_CPU (%) = (1 − avg by (instance) (rate(node_cpu_seconds_total{mode=\"idle\"}[1m]))) * 100  (Mean = mean_t, Peak = max_t)",
+    "Memory (Used / Total · Peak %)": "Used = node_memory_MemTotal_bytes − node_memory_MemAvailable_bytes;  Peak (%) = max_t((Used / node_memory_MemTotal_bytes) * 100)",
+    "Disk I/O (R / W)": "Disk_R_W = mean_t(sum by (instance) (rate(node_disk_{read|written}_bytes_total[1m])))",
+    "Free Disk": "Free_Disk = node_filesystem_avail_bytes{mountpoint=\"/\", fstype!=\"tmpfs\"} / node_filesystem_size_bytes{mountpoint=\"/\", fstype!=\"tmpfs\"}",
+    "Network (RX / TX)": "Net_RX_TX = mean_t(sum by (instance) (rate(node_network_{receive|transmit}_bytes_total[1m])))",
+    "Host Power (Mean / Peak)": "Host_Power_Mean = mean_t(sum by (instance) (node_hwmon_power_average_watt));  Peak = max_t(sum by (instance) (node_hwmon_power_average_watt))",
+    "Accelerator (Count · Util · Power · Temp)": "Count = count({{device.device_info}});  Util = mean_t({{device_agg.utilization}});  Power = mean_t({{device_agg.power}});  Peak_Temp = max_t({{device_agg.temperature}})",
+    "y-cpu": "Host_CPU(t) (%) = (1 − avg(rate(node_cpu_seconds_total{mode=\"idle\"}[1m]))) * 100",
     "Charts Node Scope": "Scope ∈ {All Nodes (Aggregate)} ∪ Target_Nodes",
-    "y-mem-disk": "Mem = Bytes / 1024^k;  Disk_IO = (ΔDisk_Bytes / Δt) / 1024^k",
-    "Host Memory & Disk I/O": "Mem = Bytes / 1024^k;  Disk_IO = (ΔDisk_Bytes / Δt) / 1024^k",
-    "y-net": "Net_RX_TX(t) = (ΔNetwork_Bytes / Δt) / 1024^k  (aggregate or per physical/fabric device)",
-    "Network RX / TX Throughput": "Net_RX_TX(t) = (ΔNetwork_Bytes / Δt) / 1024^k  (aggregate or per physical/fabric device)",
-    "Network Interface": "All_NICs(t) = Σ_d Rate(d, t);  By_NIC = top 4 active interfaces + Other (virtual interfaces excluded)",
-    "y-power": "Host_Overhead_W(t) = Host_Power(t) − Σ_node_devices Accelerator_Power(t)",
-    "Host & Accelerator Power": "Host_Overhead_W(t) = Host_Power(t) − Σ_node_devices Accelerator_Power(t)",
+    "y-mem-disk": "Mem_Used = sum(node_memory_MemTotal_bytes) − sum(node_memory_MemAvailable_bytes);  Mem_Avail = sum(node_memory_MemAvailable_bytes);  Disk_IO = sum(rate(node_disk_{read|written}_bytes_total[1m]))",
+    "Host Memory & Disk I/O": "Mem_Used = sum(node_memory_MemTotal_bytes) − sum(node_memory_MemAvailable_bytes);  Mem_Avail = sum(node_memory_MemAvailable_bytes);  Disk_IO = sum(rate(node_disk_{read|written}_bytes_total[1m]))",
+    "y-net": "Net_RX_TX(t) = sum(rate(node_network_{receive|transmit}_bytes_total[1m]))  (RDMA: node_infiniband_port_data_{received|transmitted}_bytes_total)",
+    "Network RX / TX Throughput": "Net_RX_TX(t) = sum(rate(node_network_{receive|transmit}_bytes_total[1m]))  (RDMA: node_infiniband_port_data_{received|transmitted}_bytes_total)",
+    "Network Interface": "All_NICs(t) = sum(rate(node_network_{receive|transmit}_bytes_total[1m]));  By_NIC = top 4 active interfaces + Other (virtual interfaces excluded)",
+    "y-power": "Host_Overhead_W(t) = sum(node_hwmon_power_average_watt) − {{device_agg.power}}",
+    "Host & Accelerator Power": "Host_Overhead_W(t) = sum(node_hwmon_power_average_watt) − {{device_agg.power}}",
 
     // Workload page
     "w-config": "Replay_End = End_s ?? (Start_s + Duration_s × Scale_Factor);  Effective_Window = [0, Duration_s + Grace_s]",
@@ -794,20 +1027,111 @@
     "ISL Growth by Turn Depth": "ISL_Pq(turn) = Quantile_q(Input_Tokens | Turn ∈ bucket);  Prefix (%) = (Σ Reusable / Σ ISL) × 100",
 
     // Hardware page
-    "h-overview": "Cluster_Totals = Σ_nodes (Allocated_Accelerators, Device_Memory, CPU_Cores, Host_RAM)",
-    "h-nodes": "Node_Spec = {Roles, Pods, Accelerator_Model, Alloc / Cap_Devices, Device_Memory, CPU_Alloc / Cap, Host_RAM, Arch & OS}",
-    "h-pods": "Pod_Alloc = {Pod, Role, Node, Allocated_Devices, Device_Memory, Σ_containers CPU_Req/Lim, Σ_containers Mem_Req/Lim}",
-    "h-cache": "Effective_KV_Capacity = Usable(HBM_KV + Host_CPU_KV + Local_Storage_KV)",
+    "h-overview": "Cluster_Totals = sum(kube_node_status_capacity{resource=~\"cpu|memory\"}), count({{device.device_info}}), {{device_agg.vram}}",
+    "h-topology": "NUMA = f(node_memory_numa_MemTotal_bytes, device.numa_node, node_cpu_info, PCI_bus_bimodal);  Devices = {{device.device_info}};  NIC_Affinity = RuleA(pci_bdf|numa_node) -> RuleB(hw_index);  Transport = f(vllm:nixl_bytes_transferred_sum, node_infiniband_port_data_{received|transmitted}_bytes_total, container_network_{transmit|receive}_bytes_total)",
+    "Hardware Architecture & Interconnect Topology": "NUMA = f(node_memory_numa_MemTotal_bytes, device.numa_node, node_cpu_info, PCI_bus_bimodal);  Devices = {{device.device_info}};  NIC_Affinity = RuleA(pci_bdf|numa_node) -> RuleB(hw_index);  Transport = f(vllm:nixl_bytes_transferred_sum, node_infiniband_port_data_{received|transmitted}_bytes_total, container_network_{transmit|receive}_bytes_total)",
+    "h-nodes": "Node_Spec = {kube_node_info, node_uname_info, count({{device.device_info}}), {{device_agg.vram}}, kube_node_status_{allocatable|capacity}{resource=~\"cpu|memory\"}, node_network_up}",
+    "Active NICs": "Active_NICs = node_network_up == 1 filtered by Tier1(node_infiniband_port_data_{received|transmitted}_bytes_total) -> Tier2(node_network_speed_bytes, node_network_mtu_bytes) -> Tier3(rate(node_network_{receive|transmit}_bytes_total[1m]))",
+    "h-pods": "Pod_Alloc = {Pod, Role, Node, sum by (pod) (kube_pod_container_resource_{requests|limits}), {{device_agg.vram}}, sum by (pod) (kube_pod_container_resource_{requests|limits}{resource=~\"cpu|memory\"})}",
+    "h-cache": "Effective_KV_Capacity = Usable(vllm:cache_config_info{num_gpu_blocks × block_size} + Host_CPU_KV + Local_Storage_KV)",
     "Target Environment": "Target = (Endpoint_Mode == deployment) ? (Cluster / Namespace · Topology) : Sanitized_Endpoint_URL",
-    "Accelerator Profile": "Profile = Server_Accelerator_Summary ?? Hardware_Profiles[0].models ?? Task_Hardware",
-    "Serving Nodes & Pods": "Nodes = count(per_node);  Pods = count(target_serving_pods_by_role)",
-    "Allocated Accelerators & Device Memory": "Total_Devices = Σ_nodes Allocated_Accelerators;  Total_Dev_Mem = Σ_nodes Device_Memory_Total_Bytes",
-    "Host Compute & Memory": "CPU_Cap = Σ_nodes status.capacity.cpu;  Host_RAM = Σ_nodes (capacity.memory ?? Host_Memory_Total_Bytes)",
-    "Device HBM KV Capacity": "HBM_Capacity_Tokens = Σ_engines (Device_KV_Blocks × Block_Size_Tokens)",
+    "Accelerator Profile": "Profile = count({{device.device_info}}) ?? Hardware_Profiles[0].models ?? Task_Hardware",
+    "Serving Nodes & Pods": "Nodes = count(kube_node_info);  Pods = count(kube_pod_info / target_serving_pods_by_role)",
+    "Allocated Accelerators & Device Memory": "Total_Devices = sum(kube_pod_container_resource_limits) ?? count({{device.device_info}});  Total_Dev_Mem = {{device_agg.vram}}",
+    "Host Compute & Memory": "CPU_Cap = sum(kube_node_status_capacity{resource=\"cpu\"}) (fallback: count(node_cpu_seconds_total{mode=\"idle\"}));  Host_RAM = sum(kube_node_status_capacity{resource=\"memory\"}) (fallback: sum(node_memory_MemTotal_bytes) / sum(machine_memory_bytes))",
+    "Device HBM KV Capacity": "HBM_Capacity_Tokens = Σ_engines (num_gpu_blocks × block_size) from vllm:cache_config_info",
     "Host CPU KV Offload Capacity": "Host_CPU_KV_Capacity = Configured_Host_RAM_KV_Tokens / Bytes",
     "Local Storage KV Capacity": "Local_Storage_KV_Capacity = Configured_Local_Disk_KV_Tokens / Bytes",
-    "Effective KV Cache Capacity": "Effective_Capacity = Usable_KV_Tokens;  Max_Concurrency = Effective_Capacity / Reference_Context_Tokens",
+    "Effective KV Cache Capacity": "Effective_Capacity = Usable_KV_Tokens (vllm:cache_config_info);  Max_Concurrency = Effective_Capacity / Reference_Context_Tokens",
   };
+
+  const NEUTRAL_DEVICE_METRICS = {
+    utilization: "<device_utilization_metric>",
+    framebuffer_used: "<device_fb_used_metric>",
+    framebuffer_free: "<device_fb_free_metric>",
+    vram: "<device_vram_metric>",
+    memory_bandwidth_utilization: "<device_memory_bandwidth_utilization_metric>",
+    memory_utilization: "<device_memory_utilization_metric>",
+    memory_io_throughput: "<device_memory_io_metric>",
+    power: "<device_power_metric>",
+    temperature: "<device_temperature_metric>",
+    device_info: "<device_info_metric>",
+  };
+
+  const NEUTRAL_DEVICE_AGGREGATIONS = {
+    utilization: "avg",
+    framebuffer_used: "sum",
+    framebuffer_free: "sum",
+    vram: "sum",
+    memory_bandwidth_utilization: "avg",
+    memory_utilization: "avg",
+    memory_io_throughput: "sum",
+    power: "sum",
+    temperature: "avg",
+    device_info: "count",
+  };
+
+  function activePrometheusMetrics(pmOverride) {
+    if (pmOverride && typeof pmOverride === "object") return pmOverride;
+    return state.data && state.data.server_telemetry && state.data.server_telemetry.prometheus_metrics
+      ? state.data.server_telemetry.prometheus_metrics
+      : null;
+  }
+
+  const UNSAFE_OBJECT_KEYS = new Set(["__proto__", "constructor", "prototype"]);
+
+  function isSafeMetricKey(key) {
+    return (
+      typeof key === "string" &&
+      key.length > 0 &&
+      !UNSAFE_OBJECT_KEYS.has(key) &&
+      !Object.prototype.hasOwnProperty.call(Object.prototype, key)
+    );
+  }
+
+  function ownStringValue(map, key) {
+    if (!map || typeof map !== "object" || !isSafeMetricKey(key)) return null;
+    if (!Object.prototype.hasOwnProperty.call(map, key)) return null;
+    const val = map[key];
+    return typeof val === "string" && val.trim() ? val.trim() : null;
+  }
+
+  function resolveDeviceMetric(pm, key, aggregated = false) {
+    const desc = pm && typeof pm === "object"
+      ? (pm.prometheus_metrics || (pm.server_telemetry && pm.server_telemetry.prometheus_metrics) || pm)
+      : null;
+    const agg = ownStringValue(NEUTRAL_DEVICE_AGGREGATIONS, key) || "avg";
+    if (desc && typeof desc === "object") {
+      if (aggregated) {
+        const directAgg = ownStringValue(desc.device_aggregated, key);
+        if (directAgg) return directAgg;
+      }
+      const rawBase = ownStringValue(desc.device, key);
+      if (rawBase) {
+        return aggregated ? `${agg}(${rawBase})` : rawBase;
+      }
+    }
+    const placeholder = ownStringValue(NEUTRAL_DEVICE_METRICS, key) || `<device_${key}_metric>`;
+    return aggregated ? `${agg}(${placeholder})` : placeholder;
+  }
+
+  function resolvePodMetric(pm, key, fallback = null) {
+    const desc = pm && typeof pm === "object"
+      ? (pm.prometheus_metrics || (pm.server_telemetry && pm.server_telemetry.prometheus_metrics) || pm)
+      : null;
+    const direct = desc ? ownStringValue(desc.pod, key) : null;
+    if (direct) return direct;
+    return fallback || `<pod_${key}_metric>`;
+  }
+
+  function interpolateHelpFormula(raw, pmOverride) {
+    if (typeof raw !== "string" || !raw) return raw;
+    const pm = activePrometheusMetrics(pmOverride);
+    return raw
+      .replace(/\{\{device_agg\.([a-zA-Z0-9_]+)\}\}/g, (_, k) => resolveDeviceMetric(pm, k, true))
+      .replace(/\{\{device\.([a-zA-Z0-9_]+)\}\}/g, (_, k) => resolveDeviceMetric(pm, k, false))
+      .replace(/\{\{pod\.([a-zA-Z0-9_]+)\}\}/g, (_, k) => resolvePodMetric(pm, k));
+  }
 
   function normalizeHelpKey(raw) {
     return String(raw)
@@ -819,24 +1143,35 @@
 
   function resolveHelpFromMap(map, key, explicitValue) {
     if (explicitValue) return explicitValue;
-    if (!key) return null;
+    if (!map || typeof map !== "object" || !key) return null;
     const raw = String(key);
-    if (map[raw]) return map[raw];
+    const ownLookup = (candidate) => {
+      if (!isSafeMetricKey(candidate) || !Object.prototype.hasOwnProperty.call(map, candidate)) return null;
+      return map[candidate] || null;
+    };
+    const direct = ownLookup(raw);
+    if (direct) return direct;
     const normalized = normalizeHelpKey(raw);
-    if (map[normalized]) return map[normalized];
+    const normHit = ownLookup(normalized);
+    if (normHit) return normHit;
     const baseLabel = raw.replace(/\s*\(\d+\)\s*$/, "");
-    if (map[baseLabel]) return map[baseLabel];
+    const baseHit = ownLookup(baseLabel);
+    if (baseHit) return baseHit;
     const normalizedBase = normalizeHelpKey(baseLabel);
-    if (map[normalizedBase]) return map[normalizedBase];
-    return null;
+    return ownLookup(normalizedBase);
   }
 
   function resolveHelpText(key, explicitText) {
     return resolveHelpFromMap(HELP_TEXTS, key, explicitText);
   }
 
-  function resolveHelpFormula(key, explicitFormula) {
-    return resolveHelpFromMap(HELP_FORMULAS, key, explicitFormula);
+  function resolveHelpFormula(key, explicitOrPm, pmOverride) {
+    const explicitFormula = typeof explicitOrPm === "string" ? explicitOrPm : null;
+    const pm = pmOverride && typeof pmOverride === "object"
+      ? pmOverride
+      : (explicitOrPm && typeof explicitOrPm === "object" ? explicitOrPm : null);
+    const raw = resolveHelpFromMap(HELP_FORMULAS, key, explicitFormula);
+    return raw ? interpolateHelpFormula(raw, pm) : raw;
   }
 
   function helpBadge(title, text, formula) {
@@ -868,6 +1203,806 @@
         evt.preventDefault();
         evt.stopPropagation();
         showHelpTip(icon, label, resolved, resolvedFormula);
+      }
+    });
+    return icon;
+  }
+
+  const ALERT_ENGINE_PREFIX_RE = new RegExp(`\\b(?:vllm|${"sg"}lang|${"trt"}llm):\\s*`, "gi");
+  const ALERT_ENGINE_NAME_RE = new RegExp(`\\b(?:vllm|${"sg"}lang|${"trt"}llm)\\b`, "gi");
+
+  function scrubAlertText(text) {
+    if (typeof text !== "string") return "";
+    return text
+      .replace(ALERT_ENGINE_PREFIX_RE, "")
+      .replace(ALERT_ENGINE_NAME_RE, "engine")
+      .replace(/--kv-cache-metrics-sample\S*/gi, "KV sample flag")
+      .replace(/\s+/g, " ")
+      .trim();
+  }
+
+  function formatShareValue(val, scope) {
+    const clean = scrubAlertText(String(val == null ? "" : val));
+    if (!clean) return "";
+    const m = clean.match(/^(.+?)\s*\(([^()]+)\)\s*$/);
+    if (m) {
+      const head = m[1].trim();
+      const detail = m[2].trim();
+      return /\bof\b/i.test(head) ? `${head} (${detail})` : `${head} of ${scope} (${detail})`;
+    }
+    return /\bof\b/i.test(clean) ? clean : `${clean} of ${scope}`;
+  }
+
+  function normalizeSectionAlerts(alerts, maxItems = 5) {
+    if (!Array.isArray(alerts) || !alerts.length) return [];
+    const byKey = new Map();
+    const order = [];
+    for (const raw of alerts) {
+      if (!raw || typeof raw !== "object") continue;
+      const sev = String(raw.severity || "").toLowerCase();
+      if (sev !== "critical" && sev !== "warning") continue;
+      let msg = scrubAlertText(typeof raw.message === "string" ? raw.message : "");
+      if (!msg) continue;
+      if (msg.length > 90) {
+        msg = `${msg.slice(0, 87).trimEnd()}...`;
+      }
+      const dedupKey = raw.key ? String(raw.key) : msg.toLowerCase();
+      if (byKey.has(dedupKey)) {
+        const existing = byKey.get(dedupKey);
+        if (sev === "critical" && existing.severity !== "critical") {
+          existing.severity = "critical";
+        }
+        continue;
+      }
+      const entry = { severity: sev, message: msg, key: dedupKey };
+      byKey.set(dedupKey, entry);
+      order.push(entry);
+    }
+    const criticals = order.filter((a) => a.severity === "critical");
+    const warnings = order.filter((a) => a.severity !== "critical");
+    return criticals.concat(warnings).slice(0, Math.max(1, Number(maxItems) || 5));
+  }
+
+  const ALERT_ANCHOR_REMAP = {
+    "s-cache-turns": "s-kvreuse",
+    "b-timeline": "s-saturation",
+    "b-stage-breakdown": "s-latency",
+    "b-ttft-decomp": "s-ttft-decomp",
+    "b-nixl-summary": "dt-nixl",
+    "b-nixl-bandwidth": "dt-nixl",
+    "b-cache-turns": "s-kvreuse",
+    "b-routing": "s-routing",
+    "b-pods": "s-pods",
+  };
+
+  const ALERT_TAB_FALLBACK_ANCHORS = {
+    overview: "o-perf",
+    serving: "s-latency",
+    transfer: "dt-nixl",
+    workload: "w-conc",
+    requests: "r-errors",
+    system: "y-cpu",
+    hardware: "h-topology",
+  };
+
+  function resolveAlertAnchor(finding, defaultAnchor = "o-perf") {
+    const rawAnchor = finding && finding.anchor ? String(finding.anchor).replace(/^#/, "").trim() : "";
+    if (rawAnchor) {
+      return Object.prototype.hasOwnProperty.call(ALERT_ANCHOR_REMAP, rawAnchor)
+        ? ALERT_ANCHOR_REMAP[rawAnchor]
+        : rawAnchor;
+    }
+    const code = String((finding && finding.code) || "").trim();
+    if (/kv_pressure|kv_cache/i.test(code)) return "s-cache";
+    if (/queue/i.test(code)) return "s-saturation";
+    if (/error_rate/i.test(code)) return "r-errors";
+    if (/pod_skew/i.test(code)) return "s-pods";
+    if (/cache_miss|cache_gap/i.test(code)) return "s-routing";
+    if (/ttft/i.test(code)) return "s-ttft-decomp";
+    if (/tpot|stage_dominance|stage_shift|e2e_/i.test(code)) return "s-latency";
+    if (/nixl/i.test(code)) return "dt-nixl";
+    if (/kv_offload/i.test(code)) return "dt-offload";
+    if (/schedule_drift/i.test(code)) return "r-fidelity";
+    if (/recomputed_prefix/i.test(code)) return "s-kvreuse";
+    const tab = String((finding && finding.tab) || "").trim().toLowerCase();
+    return ALERT_TAB_FALLBACK_ANCHORS[tab] || defaultAnchor;
+  }
+
+  function resolveDominantStageLabel(item) {
+    const metricAndTitle = `${(item && item.metric) || ""} ${(item && item.title) || ""}`.toLowerCase();
+    const role = String((item && item.role) || "").trim().toLowerCase();
+    if (metricAndTitle.includes("decode")) return role === "decode" ? "Decode (D) Time" : "Decode Time";
+    if (metricAndTitle.includes("prefill")) return role === "prefill" ? "Prefill (P) Time" : "Prefill Time";
+    if (metricAndTitle.includes("queue")) return "Queue Wait";
+    if (metricAndTitle.includes("kv_transfer")) return "KV Transfer (NIXL)";
+    return "Dominant stage";
+  }
+
+  function formatErrorRateBullet(displayVal, numericErrPct, configuredErrSlo) {
+    if (
+      configuredErrSlo !== null
+      && configuredErrSlo >= 0
+      && numericErrPct !== null
+      && numericErrPct > configuredErrSlo
+    ) {
+      const sloLabel = Number.isInteger(configuredErrSlo * 10)
+        ? configuredErrSlo.toFixed(1)
+        : String(configuredErrSlo);
+      return `Error rate: ${displayVal} (exceeds ${sloLabel}% SLO)`;
+    }
+    return `Error rate: ${displayVal} of requests`;
+  }
+
+  function extractPodSplitSuffix(item) {
+    const ev = Array.isArray(item && item.evidence) ? item.evidence : [];
+    const role = String((item && item.role) || "").trim().toLowerCase();
+    let candidate = null;
+    if (role === "prefill" || role === "decode") {
+      candidate = ev.find((line) => typeof line === "string" && line.toLowerCase().includes(`${role} split`));
+    }
+    if (!candidate) {
+      candidate = ev.find((line) => typeof line === "string" && /\bsplit\b/i.test(line))
+        || ev.find((line) => typeof line === "string" && /\d+(?:\.\d+)?%\s*\/\s*\d+(?:\.\d+)?%/.test(line));
+    }
+    if (!candidate) return "";
+    const m = candidate.match(/(\d+(?:\.\d+)?%)\s*\/\s*(\d+(?:\.\d+)?%)/);
+    return m ? ` (${m[1]} vs ${m[2]})` : "";
+  }
+
+  function buildReportSectionAlerts(d, windowMode = state.windowMode) {
+    const data = d && typeof d === "object" ? d : {};
+    const f = data.forensics || {};
+    const cs = data.client_series || {};
+    const rawSt = data.server_telemetry && typeof data.server_telemetry === "object"
+      ? data.server_telemetry
+      : null;
+    const st = rawSt || {};
+    const task = data.task || {};
+    const runManifest = data.run_manifest || {};
+    const mode = windowMode === "full" ? "full" : "profiling";
+    const winClient = (mode === "full" ? cs.windows && cs.windows.full : cs.windows && cs.windows.profiling)
+      || (cs.windows && cs.windows.profiling)
+      || (cs.windows && cs.windows.full)
+      || null;
+    const srvSummary = st.summary || {};
+    const srvAvailable = Boolean(
+      rawSt
+      && Object.keys(rawSt).length > 0
+      && rawSt.available !== false
+      && rawSt.status !== "unavailable"
+    );
+    const raw = Object.create(null);
+    const pushAlert = (sectionId, severity, message, key) => {
+      if (!sectionId || (severity !== "critical" && severity !== "warning")) return;
+      const msg = scrubAlertText(message);
+      if (!msg) return;
+      if (!raw[sectionId]) raw[sectionId] = [];
+      raw[sectionId].push({ severity, message: msg, key });
+    };
+
+    const configuredErrSlo = firstFinite(
+      task.simulation && task.simulation.backend_options && task.simulation.backend_options.error_rate_slo,
+      task.backend_options && task.backend_options.error_rate_slo,
+      runManifest.replay && runManifest.replay.backend_options && runManifest.replay.backend_options.error_rate_slo,
+      runManifest.slo && runManifest.slo.error_rate_pct
+    );
+    const rvc = f.routing_vs_cache || null;
+
+    // (A) Forensics bottleneck findings -> canonical section + Overview mirrors
+    for (const item of Array.isArray(f.findings) ? f.findings : []) {
+      if (!item || typeof item !== "object") continue;
+      const sev = String(item.severity || "").toLowerCase();
+      if (sev !== "critical" && sev !== "warning") continue;
+      const code = String(item.code || "").trim();
+      const rawVal = item.value;
+      const valStr = (rawVal !== null && rawVal !== undefined && String(rawVal).trim() !== "" && String(rawVal).trim().toUpperCase() !== "N/A")
+        ? scrubAlertText(String(rawVal))
+        : "";
+      const role = String(item.role || "").toLowerCase();
+      const rolePrefix = role === "prefill" ? "Prefill " : (role === "decode" ? "Decode " : (role === "both" ? "P/D " : ""));
+      const anchor = resolveAlertAnchor(item);
+
+      const addMapped = (primary, mirrors, msg, key, mirrorKey) => {
+        if (primary) pushAlert(primary, sev, msg, key);
+        for (const m of mirrors || []) {
+          pushAlert(m, sev, msg, mirrorKey || key);
+        }
+      };
+
+      switch (code) {
+        case "ttft_gateway_overhead":
+          addMapped("s-ttft-decomp", ["o-perf"], valStr ? `External Gateway: ${formatShareValue(valStr, "TTFT")}` : "High external gateway TTFT overhead", "ttft_gateway");
+          break;
+        case "ttft_epp_overhead":
+          addMapped("s-ttft-decomp", ["o-perf"], valStr ? `EPP overhead: ${formatShareValue(valStr, "TTFT")}` : "High EPP TTFT overhead", "ttft_epp");
+          break;
+        case "ttft_in_cluster_routing":
+          addMapped("s-ttft-decomp", ["o-perf"], valStr ? `In-cluster P/D routing: ${formatShareValue(valStr, "TTFT")}` : "High in-cluster P/D routing overhead", "ttft_routing");
+          break;
+        case "ttft_prefill_api_overhead":
+          addMapped("s-ttft-decomp", ["o-perf"], valStr ? `Prefill API overhead: ${formatShareValue(valStr, "TTFT")}` : "High prefill API overhead", "ttft_prefill_api");
+          break;
+        case "ttft_queue_share": {
+          const qHead = rolePrefix ? `${rolePrefix}queue wait` : "Queue wait";
+          addMapped("s-ttft-decomp", ["o-perf", "o-conc"], valStr ? `${qHead}: ${formatShareValue(valStr, "TTFT")}` : `${qHead} elevated`, "ttft_queue");
+          break;
+        }
+        case "ttft_decode_handoff":
+          addMapped("s-ttft-decomp", ["o-perf"], valStr ? `Decode handoff: ${formatShareValue(valStr, "TTFT")}` : "High decode handoff latency", "ttft_handoff");
+          break;
+        case "ttft_kv_transfer_share":
+          addMapped("dt-nixl", ["o-perf"], valStr ? `KV transfer (NIXL): ${formatShareValue(valStr, "TTFT")}` : "High KV transfer TTFT share", "ttft_kv_xfer");
+          break;
+        case "high_ttft":
+          addMapped(anchor || "s-ttft-decomp", ["o-perf"], valStr ? `High TTFT: ${valStr}` : "High TTFT latency", "high_ttft");
+          break;
+        case "high_tpot":
+          addMapped("s-latency", ["o-perf"], valStr ? `High TPOT: ${valStr}` : "High TPOT latency", "high_tpot");
+          break;
+        case "e2e_client_gateway_overhead":
+          addMapped("s-latency", ["o-perf"], valStr ? `Client/gateway overhead: ${formatShareValue(valStr, "E2E")}` : "High client/gateway E2E overhead", "e2e_gateway");
+          break;
+        case "e2e_non_compute_overhead":
+          addMapped("s-latency", ["o-perf"], valStr ? `Non-compute overhead: ${formatShareValue(valStr, "E2E")}` : "High non-compute E2E overhead", "e2e_non_compute");
+          break;
+        case "stage_dominance": {
+          const stageLabel = resolveDominantStageLabel(item);
+          addMapped(anchor || "s-latency", [], valStr ? `${stageLabel}: ${formatShareValue(valStr, "E2E")}` : `${stageLabel} dominates E2E`, "stage_dominance");
+          break;
+        }
+        case "stage_shift":
+          addMapped("s-latency", [], valStr ? `Peak-window bottleneck shift: ${valStr}` : "Peak-window bottleneck shift detected", "stage_shift");
+          break;
+        case "queue_wait": {
+          const qwHead = rolePrefix ? `${rolePrefix}queue wait` : "Queue wait";
+          addMapped(anchor || "s-saturation", ["o-conc"], valStr ? `${qwHead}: ${valStr}` : `${qwHead} detected`, "queue_wait");
+          break;
+        }
+        case "kv_pressure": {
+          const primaryKv = anchor || "s-cache";
+          const primaryKey = primaryKv === "s-evict" ? "kv_preemptions" : "kv_pressure";
+          addMapped(primaryKv, ["o-conc"], valStr ? `KV cache pressure: ${valStr}` : "KV cache pressure detected", primaryKey, "kv_pressure");
+          break;
+        }
+        case "pod_skew": {
+          const splitSuffix = extractPodSplitSuffix(item);
+          const skewHead = rolePrefix ? `${rolePrefix}pod skew` : "Pod skew";
+          addMapped("s-pods", [], valStr ? `${skewHead}: ${valStr}${splitSuffix}` : `${skewHead} detected`, "pod_skew");
+          break;
+        }
+        case "cache_miss_gap": {
+          const eppHit = firstFinite(rvc && rvc.epp_expected_hit_pct);
+          const actHit = firstFinite(rvc && rvc.vllm_actual_hit_pct);
+          const gapMsg = (eppHit !== null && actHit !== null)
+            ? `Cache hit gap: ${valStr || `${Math.abs(eppHit - actHit).toFixed(1)}%`} (EPP ${eppHit.toFixed(1)}% vs actual ${actHit.toFixed(1)}%)`
+            : `Cache hit gap: ${valStr || "elevated"} (EPP vs actual)`;
+          addMapped("s-routing", [], gapMsg, "cache_gap");
+          break;
+        }
+        case "recomputed_prefix_waste":
+          addMapped("s-kvreuse", [], valStr ? `Recomputed prefix waste: ${valStr}` : "Recomputed prefix waste detected", "recomputed_prefix");
+          break;
+        case "nixl_backpressure":
+          addMapped("dt-nixl", [], valStr ? `NIXL transfer errors/expired: ${valStr}` : "NIXL transfer errors/expired", "nixl_failed");
+          break;
+        case "nixl_bandwidth_saturation":
+          addMapped("dt-nixl", [], valStr ? `NIXL bandwidth saturated (P99 ${valStr})` : "NIXL bandwidth saturated", "nixl_bw_sat");
+          break;
+        case "nixl_slow_transport":
+          addMapped("dt-nixl", [], valStr ? `Low NIXL effective bandwidth: ${valStr}` : "Low NIXL effective bandwidth", "nixl_slow");
+          break;
+        case "kv_offload_overhead":
+          addMapped("dt-offload", [], valStr ? `KV offload overhead: ${valStr}` : "KV offload overhead detected", "kv_offload");
+          break;
+        case "error_rate": {
+          const parsedPct = valStr ? parseFloat(valStr) : NaN;
+          const errPct = firstFinite(winClient && winClient.error_rate_pct, Number.isFinite(parsedPct) ? parsedPct : null);
+          const displayVal = valStr || `${(errPct ?? 0).toFixed(2)}%`;
+          const errMsg = formatErrorRateBullet(displayVal, errPct, configuredErrSlo);
+          addMapped("r-errors", ["o-thr"], errMsg, "error_rate");
+          break;
+        }
+        case "schedule_drift":
+          addMapped("r-fidelity", [], valStr ? `High dispatch drift: ${valStr}` : "High dispatch drift", "schedule_drift");
+          break;
+        default: {
+          if (anchor) {
+            const titleTxt = scrubAlertText(String(item.title || code || "Bottleneck detected"));
+            const fallbackMsg = valStr ? `${titleTxt} (${valStr})` : titleTxt;
+            pushAlert(anchor, sev, fallbackMsg, `finding:${code || anchor}`);
+          }
+          break;
+        }
+      }
+    }
+
+    // (B) Data Sanity Checks
+    // 1. TTFT Stage Decomposition (#s-ttft-decomp)
+    const tdMean = (f.ttft_decomposition && f.ttft_decomposition.mean)
+      || (f.stage_latency_breakdown && f.stage_latency_breakdown.mean)
+      || null;
+    const tdOverrun = firstFinite(
+      tdMean && tdMean.server_ttft_overrun_ms,
+      tdMean && isFiniteMetric(tdMean.ttft_skew_ms) && Number(tdMean.ttft_skew_ms) < 0 ? Math.abs(Number(tdMean.ttft_skew_ms)) : null
+    );
+    if (tdOverrun !== null && tdOverrun > 10) {
+      pushAlert(
+        "s-ttft-decomp",
+        tdOverrun > 100 ? "critical" : "warning",
+        `Server stages exceed Client TTFT by ${Math.round(tdOverrun)} ms (window skew)`,
+        "ttft_skew"
+      );
+    }
+    if (
+      (tdMean && tdMean.server_ttft_clamped === true)
+      || (f.ttft_decomposition && f.ttft_decomposition.p90 && f.ttft_decomposition.p90.server_ttft_clamped === true)
+      || (f.stage_latency_breakdown && f.stage_latency_breakdown.p90 && f.stage_latency_breakdown.p90.server_ttft_clamped === true)
+    ) {
+      pushAlert("s-ttft-decomp", "warning", "Server TTFT histogram hit 10 s ceiling; tail clamped", "ttft_clamped");
+    }
+    const unattrMs = firstFinite(tdMean && tdMean.ttft_unattributed_ms);
+    const unattrPct = firstFinite(tdMean && tdMean.share_of_ttft_pct && tdMean.share_of_ttft_pct.ttft_unattributed);
+    if (unattrMs !== null && unattrMs > 50 && unattrPct !== null && unattrPct >= 50) {
+      pushAlert(
+        "s-ttft-decomp",
+        "warning",
+        `Unattributed TTFT: ${unattrPct.toFixed(0)}% (${Math.round(unattrMs)} ms; missing stage histograms)`,
+        "ttft_unattributed"
+      );
+    }
+    const skippedMetrics = Array.isArray(st.skipped_metrics) ? st.skipped_metrics : [];
+    const tdCaveat = String((f.ttft_decomposition && f.ttft_decomposition.caveat) || "");
+    if (skippedMetrics.length > 0 || /skipped|corrupt/i.test(tdCaveat)) {
+      const skipTxt = skippedMetrics.length > 0
+        ? `Skipped ${skippedMetrics.length} corrupt telemetry metric(s)`
+        : "Skipped corrupt telemetry metric(s)";
+      pushAlert("s-ttft-decomp", "warning", skipTxt, "ttft_skipped_metric");
+    }
+
+    // 2. Request Stage Latency Breakdown (#s-latency)
+    const sbMean = (f.stage_latency_breakdown && f.stage_latency_breakdown.mean) || null;
+    const sbRec = (sbMean && sbMean.reconciliation) || null;
+    const clientE2e = firstFinite(sbRec && sbRec.client_e2e_ms, sbMean && sbMean.client_e2e_ms);
+    const totalStage = firstFinite(sbRec && sbRec.total_stage_ms, sbMean && sbMean.total_stage_ms);
+    if (clientE2e !== null && clientE2e > 0 && totalStage !== null && totalStage > clientE2e) {
+      const excessMs = totalStage - clientE2e;
+      const excessPct = (excessMs / clientE2e) * 100;
+      if (excessPct > 10 && excessMs > 25) {
+        pushAlert(
+          "s-latency",
+          "warning",
+          `Server stages exceed Client E2E by ${excessPct.toFixed(1)}% (${Math.round(excessMs)} ms)`,
+          "e2e_stage_overrun"
+        );
+      }
+    }
+    const srvTtftMs = firstFinite(sbMean && sbMean.server_ttft_ms);
+    const srvE2eMs = firstFinite(sbMean && sbMean.server_e2e_ms);
+    if (srvTtftMs !== null && srvTtftMs > 0 && srvE2eMs !== null && srvE2eMs > 0 && srvTtftMs > srvE2eMs + 5) {
+      pushAlert(
+        "s-latency",
+        "critical",
+        `Server TTFT (${Math.round(srvTtftMs)} ms) exceeds Server E2E (${Math.round(srvE2eMs)} ms)`,
+        "server_ttft_gt_e2e"
+      );
+    }
+
+    // 3. Per-Role Saturation Timeline (#s-saturation, t165 outage healing + time-slice counting)
+    const rawTimeline = Array.isArray(f.timeline_buckets) ? f.timeline_buckets : [];
+    if (rawTimeline.length > 0) {
+      const { runTotalRequests, runFailedRequests } = resolveTimelineRunCounts(data, rawTimeline);
+      const normSlices = normalizeTimelineBuckets(rawTimeline, { runTotalRequests, runFailedRequests });
+      let errorSlices = 0;
+      let evictingSlices = 0;
+      const reconciledRoles = new Set();
+      for (const slice of normSlices) {
+        let sliceHasErr = false;
+        let sliceHasEvict = false;
+        for (const [roleName, info] of Object.entries((slice && slice.roles) || {})) {
+          const rLow = String(roleName || "").toLowerCase();
+          if (!rLow || rLow === "epp" || rLow === "client" || rLow === "runner" || !info || typeof info !== "object") continue;
+          if (info.status === "error") sliceHasErr = true;
+          if (info.status === "evicting") sliceHasEvict = true;
+          if (info.running_source === "burst_reconciled" || info.running_source === "counter_reconciled") {
+            reconciledRoles.add(rLow);
+          }
+        }
+        if (sliceHasErr) errorSlices += 1;
+        if (sliceHasEvict) evictingSlices += 1;
+      }
+      const totalSlices = normSlices.length;
+      if (errorSlices > 0) {
+        pushAlert("s-saturation", "critical", `Error state in ${errorSlices}/${totalSlices} saturation buckets`, "sat_error");
+      }
+      if (evictingSlices > 0) {
+        pushAlert("s-saturation", "critical", `KV eviction in ${evictingSlices}/${totalSlices} saturation buckets`, "sat_evicting");
+      }
+      if (reconciledRoles.size > 0) {
+        const rolesArr = Array.from(reconciledRoles);
+        const roleWord = rolesArr.length === 1 && rolesArr[0] !== "worker" ? `${rolesArr[0]} ` : "";
+        pushAlert("s-saturation", "warning", `Scrape gauge missed short ${roleWord}bursts; peak reconciled`, "sat_reconciled");
+      }
+    }
+
+    // 4. EPP Predicted vs Actual Prefix Cache Hit Rate (#s-routing)
+    if (rvc && typeof rvc === "object") {
+      const eppHit = firstFinite(rvc.epp_expected_hit_pct);
+      const actualHit = firstFinite(rvc.vllm_actual_hit_pct);
+      if ((eppHit !== null && (eppHit < 0 || eppHit > 100)) || (actualHit !== null && (actualHit < 0 || actualHit > 100))) {
+        pushAlert("s-routing", "warning", "Prefix cache hit rate out of 0-100% bounds", "cache_oob");
+      }
+      const gapPct = firstFinite(
+        rvc.gap_pct,
+        eppHit !== null && actualHit !== null ? Math.abs(eppHit - actualHit) : null
+      );
+      if (gapPct !== null && gapPct >= 20) {
+        const gapDetail = (eppHit !== null && actualHit !== null)
+          ? ` (EPP ${eppHit.toFixed(1)}% vs actual ${actualHit.toFixed(1)}%)`
+          : " (EPP vs actual)";
+        pushAlert(
+          "s-routing",
+          gapPct >= 60 ? "critical" : "warning",
+          `Cache hit gap: ${gapPct.toFixed(1)}%${gapDetail}`,
+          "cache_gap"
+        );
+      }
+    }
+
+    // 5. Per-Pod Load Skew (#s-pods)
+    const skewPods = Array.isArray(f.pod_skew && f.pod_skew.pods) && f.pod_skew.pods.length
+      ? f.pod_skew.pods
+      : (Array.isArray(st.per_pod)
+          ? st.per_pod.filter((p) => p && effectiveReportPodRole(p) !== "runner" && effectiveReportPodRole(p) !== "epp")
+          : []);
+    if (skewPods.length >= 2) {
+      const podsByRole = new Map();
+      for (const p of skewPods) {
+        if (!p || typeof p !== "object") continue;
+        const pRole = effectiveReportPodRole(p) || String(p.role || "worker").toLowerCase();
+        if (pRole === "epp" || pRole === "runner" || pRole === "client") continue;
+        if (!podsByRole.has(pRole)) podsByRole.set(pRole, []);
+        podsByRole.get(pRole).push(p);
+      }
+      let hasIdleWorker = false;
+      for (const grp of podsByRole.values()) {
+        if (grp.length < 2) continue;
+        let hasActive = false;
+        let hasZero = false;
+        for (const p of grp) {
+          const rps = firstFinite(podStatMean(p, "request_rate_rps"), p.avg_request_rate_rps);
+          const runM = firstFinite(p.running_mean, p.avg_running, podStatMean(p, "running_requests"));
+          if ((rps !== null && rps > 0.05) || (runM !== null && runM > 0.05)) hasActive = true;
+          if ((rps ?? 0) === 0 && (runM ?? 0) === 0) hasZero = true;
+        }
+        if (hasActive && hasZero) {
+          hasIdleWorker = true;
+          break;
+        }
+      }
+      if (hasIdleWorker) {
+        pushAlert("s-pods", "critical", "Idle active worker pod: 0 requests routed", "pod_idle");
+      }
+    }
+    const skewRatio = firstFinite(f.pod_skew && f.pod_skew.skew_ratio);
+    if (skewRatio !== null && skewRatio >= 1.5) {
+      pushAlert(
+        "s-pods",
+        skewRatio >= 2.5 ? "critical" : "warning",
+        `Pod load skew: ${skewRatio.toFixed(2)}x across replicas`,
+        "pod_skew"
+      );
+    }
+
+    // 6. KV Cache & Evictions (#s-cache, #s-evict, #s-kvreuse)
+    const podKvPeaks = (Array.isArray(f.pod_skew && f.pod_skew.pods) ? f.pod_skew.pods : [])
+      .map((p) => firstFinite(p && p.kv_cache_peak_pct, p && p.peak_kv_pct))
+      .filter((v) => v !== null);
+    const kvPeakPct = firstFinite(
+      srvSummary.kv_cache_usage_percent && srvSummary.kv_cache_usage_percent.max,
+      podKvPeaks.length ? Math.max(...podKvPeaks) : null
+    );
+    if (kvPeakPct !== null && kvPeakPct >= 90) {
+      pushAlert(
+        "s-cache",
+        kvPeakPct >= 95 ? "critical" : "warning",
+        `Peak KV cache usage: ${kvPeakPct.toFixed(1)}%`,
+        "kv_pressure"
+      );
+    }
+    const preemptTot = firstFinite(
+      srvSummary.vllm_preemptions_total && srvSummary.vllm_preemptions_total.max,
+      srvSummary.preemptions_total && srvSummary.preemptions_total.max,
+      srvSummary.num_preemptions_total && srvSummary.num_preemptions_total.max,
+      st.total_preemptions
+    );
+    const preemptRate = firstFinite(
+      srvSummary.vllm_preemptions_per_second && srvSummary.vllm_preemptions_per_second.max,
+      srvSummary.preemptions_per_second && srvSummary.preemptions_per_second.max
+    );
+    if ((preemptTot !== null && preemptTot > 0) || (preemptRate !== null && preemptRate > 0)) {
+      const pSev = preemptTot !== null && preemptTot >= 10 ? "critical" : "warning";
+      const pMsg = (preemptTot !== null && preemptTot > 0)
+        ? `Request preemptions detected (${Math.round(preemptTot)} total)`
+        : `Request preemptions detected (${preemptRate.toFixed(2)}/s peak)`;
+      pushAlert("s-evict", pSev, pMsg, "kv_preemptions");
+    }
+    const recompPct = firstFinite(
+      st.derived && st.derived.token_flow && st.derived.token_flow.recomputed_pct,
+      rvc && isFiniteMetric(rvc.engine_recomputed_tok_s) && isFiniteMetric(rvc.engine_sent_tok_s) && Number(rvc.engine_sent_tok_s) > 0
+        ? (Number(rvc.engine_recomputed_tok_s) / Number(rvc.engine_sent_tok_s)) * 100
+        : null
+    );
+    if (recompPct !== null && recompPct >= 15) {
+      pushAlert(
+        "s-kvreuse",
+        recompPct >= 30 ? "critical" : "warning",
+        `Recomputed prefix waste: ${recompPct.toFixed(1)}% of prompt tokens`,
+        "recomputed_prefix"
+      );
+    }
+
+    // 7. Data Transfer (#dt-nixl, #dt-offload, #dt-network)
+    const nb = f.nixl_bandwidth || null;
+    const nbSum = nb
+      ? ((mode === "full" && nb.summary_full && Object.keys(nb.summary_full).length ? nb.summary_full : nb.summary) || nb.summary || null)
+      : null;
+    if (nbSum) {
+      const failedNixl = (firstFinite(nbSum.failed_transfers_total) ?? 0)
+        + (firstFinite(nbSum.failed_notifications_total) ?? 0)
+        + (firstFinite(nbSum.expired_requests_total) ?? 0);
+      if (failedNixl > 0) {
+        pushAlert("dt-nixl", "critical", `Failed/expired NIXL transfers: ${Math.round(failedNixl)}`, "nixl_failed");
+      }
+    }
+    const ts = (nb && nb.transport_signal) || null;
+    const tcpRatio = firstFinite(ts && ts.kernel_net_to_nixl_ratio);
+    const nixlMean = firstFinite(ts && ts.nixl_mean_gbps);
+    if (tcpRatio !== null && tcpRatio > 0.5 && nixlMean !== null && nixlMean > 0.01) {
+      pushAlert(
+        "dt-network",
+        tcpRatio >= 0.9 ? "critical" : "warning",
+        `High kernel TCP traffic vs NIXL (ratio ${tcpRatio.toFixed(2)}x)`,
+        "dt_tcp_ratio"
+      );
+    }
+    const offloadView = buildKvOffloadTransferView(st, cs, mode);
+    const lookupP95 = firstFinite(
+      srvSummary.kv_offload_lookup_latency_p95_ms && srvSummary.kv_offload_lookup_latency_p95_ms.p95,
+      srvSummary.kv_offload_lookup_latency_p95_ms && srvSummary.kv_offload_lookup_latency_p95_ms.mean,
+      offloadView && offloadView.summary && offloadView.summary.lookup_latency_p95_ms
+    );
+    if (lookupP95 !== null && lookupP95 >= 25) {
+      pushAlert(
+        "dt-offload",
+        lookupP95 >= 100 ? "critical" : "warning",
+        `KV offload lookup latency P95: ${lookupP95.toFixed(1)} ms`,
+        "kv_offload_lookup"
+      );
+    }
+
+    // 8. Overview, Workload & Requests (#o-thr, #o-cold, #w-conc, #r-fidelity, #r-errors)
+    const sloAtt = firstFinite(winClient && winClient.slo_attainment_pct, f.verdict && f.verdict.attainment_pct);
+    if (sloAtt !== null && sloAtt < 80) {
+      pushAlert(
+        "o-thr",
+        sloAtt < 50 ? "critical" : "warning",
+        `SLO attainment ${sloAtt.toFixed(1)}% (goodput gap)`,
+        "slo_attainment"
+      );
+    }
+    const driftP95 = firstFinite(winClient && winClient.drift_ms && winClient.drift_ms.p95);
+    if (driftP95 !== null && driftP95 >= 100) {
+      const driftSev = driftP95 >= 500 ? "critical" : "warning";
+      const driftMsg = `High client dispatch drift (P95 ${Math.round(driftP95)} ms)`;
+      pushAlert("r-fidelity", driftSev, driftMsg, "schedule_drift");
+      if (driftP95 >= 250) {
+        pushAlert("w-conc", driftSev, driftMsg, "schedule_drift");
+      }
+    }
+    const warmupS = firstFinite(
+      cs.warmup_seconds,
+      f.windows && f.windows.warmup_seconds,
+      task.warmup_seconds,
+      task.simulation && task.simulation.backend_options && task.simulation.backend_options.warmup_seconds,
+      runManifest.replay && runManifest.replay.warmup_seconds
+    );
+    const durS = firstFinite(
+      cs.duration_seconds,
+      cs.dispatch_duration_seconds,
+      task.duration_seconds,
+      task.simulation && task.simulation.duration_seconds,
+      runManifest.replay && runManifest.replay.duration_seconds
+    );
+    if (
+      (warmupS !== null && warmupS > 0 && durS !== null && durS > 0 && warmupS >= durS)
+      || (warmupS !== null && warmupS > 0 && cs.windows && cs.windows.profiling && cs.windows.profiling.fallback_to_full === true)
+    ) {
+      pushAlert("o-cold", "warning", "Warmup window covers entire run", "cold_warmup_full");
+    }
+    const wTtft = firstFinite(
+      cs.windows && cs.windows.warmup && cs.windows.warmup.ttft_ms && cs.windows.warmup.ttft_ms.p50,
+      cs.cold_start_comparison && cs.cold_start_comparison.warmup && cs.cold_start_comparison.warmup.ttft_ms && cs.cold_start_comparison.warmup.ttft_ms.p50
+    );
+    const sTtft = firstFinite(
+      cs.windows && cs.windows.profiling && cs.windows.profiling.ttft_ms && cs.windows.profiling.ttft_ms.p50,
+      cs.cold_start_comparison && cs.cold_start_comparison.steady_state && cs.cold_start_comparison.steady_state.ttft_ms && cs.cold_start_comparison.steady_state.ttft_ms.p50
+    );
+    if (wTtft !== null && wTtft > 0 && sTtft !== null && sTtft > 0) {
+      const ratio = wTtft / sTtft;
+      if (ratio >= 2.0 && (wTtft - sTtft) >= 50) {
+        pushAlert(
+          "o-cold",
+          ratio >= 3.0 ? "critical" : "warning",
+          `Cold-start TTFT ${ratio.toFixed(1)}x steady-state (${Math.round(wTtft)} vs ${Math.round(sTtft)} ms)`,
+          "cold_ttft_spike"
+        );
+      } else if (ratio < 0.5 && (sTtft - wTtft) >= 100) {
+        pushAlert(
+          "o-cold",
+          "warning",
+          `Steady-state TTFT ${(sTtft / wTtft).toFixed(1)}x warmup (${Math.round(sTtft)} vs ${Math.round(wTtft)} ms)`,
+          "cold_steady_regression"
+        );
+      }
+    }
+    const winReqTotal = firstFinite(winClient && winClient.request_count, winClient && winClient.total_requests);
+    const winReqFailed = firstFinite(
+      winClient && winClient.failed_requests,
+      (winReqTotal !== null && winClient && isFiniteMetric(winClient.successful_requests))
+        ? Math.max(0, winReqTotal - Number(winClient.successful_requests))
+        : null
+    );
+    const errRatePct = firstFinite(
+      winClient && winClient.error_rate_pct,
+      (winReqTotal !== null && winReqTotal > 0 && winReqFailed !== null && winReqFailed > 0)
+        ? (100 * winReqFailed / winReqTotal)
+        : null
+    );
+    if (errRatePct !== null && errRatePct > 0) {
+      const errSev = errRatePct >= 5 ? "critical" : "warning";
+      const errMsg = formatErrorRateBullet(`${errRatePct.toFixed(2)}%`, errRatePct, configuredErrSlo);
+      pushAlert("r-errors", errSev, errMsg, "error_rate");
+      pushAlert("o-thr", errSev, errMsg, "error_rate");
+    }
+
+    // 9. System & Hardware (#y-cpu, #y-mem-disk, #y-power, #s-power, #o-power, #h-topology)
+    const cpuPeak = firstFinite(
+      st.system && st.system.cpu_peak_pct,
+      srvSummary.host_cpu_usage_percent && srvSummary.host_cpu_usage_percent.max,
+      st.host_metrics && st.host_metrics.summary && st.host_metrics.summary.cpu_usage_percent && st.host_metrics.summary.cpu_usage_percent.max,
+      st.host_metrics && st.host_metrics.cpu_usage_percent && st.host_metrics.cpu_usage_percent.max
+    );
+    if (cpuPeak !== null && cpuPeak >= 90) {
+      pushAlert("y-cpu", cpuPeak >= 95 ? "critical" : "warning", `Peak host CPU: ${cpuPeak.toFixed(1)}%`, "host_cpu");
+    }
+    const memPeak = firstFinite(
+      st.system && st.system.mem_peak_pct,
+      srvSummary.host_memory_usage_percent && srvSummary.host_memory_usage_percent.max,
+      st.host_metrics && st.host_metrics.summary && st.host_metrics.summary.memory_usage_percent && st.host_metrics.summary.memory_usage_percent.max,
+      st.host_metrics && st.host_metrics.memory_usage_percent && st.host_metrics.memory_usage_percent.max
+    );
+    if (memPeak !== null && memPeak >= 90) {
+      pushAlert("y-mem-disk", memPeak >= 95 ? "critical" : "warning", `Peak host memory: ${memPeak.toFixed(1)}%`, "host_ram");
+    }
+    const tempPeak = firstFinite(
+      st.system && st.system.gpu_temp_peak_c,
+      srvSummary.gpu_temperature_celsius && srvSummary.gpu_temperature_celsius.max,
+      st.host_metrics && st.host_metrics.summary && st.host_metrics.summary.gpu_temperature_celsius && st.host_metrics.summary.gpu_temperature_celsius.max
+    );
+    if (tempPeak !== null && tempPeak >= 85) {
+      const tSev = tempPeak >= 92 ? "critical" : "warning";
+      const tMsg = `Peak device temperature: ${tempPeak.toFixed(1)} C`;
+      pushAlert("y-power", tSev, tMsg, "device_temp");
+      pushAlert("s-power", tSev, tMsg, "device_temp");
+      pushAlert("o-power", tSev, tMsg, "device_temp");
+    }
+    const endpointMode = String(task.endpoint_mode || (runManifest.target && runManifest.target.endpoint_mode) || "").toLowerCase();
+    const isClusterDeployment = endpointMode === "deployment" || (
+      endpointMode !== "external" && Boolean(
+        task.endpoint_deployment_name
+        || task.deployment_name
+        || task.model_service_group_id
+        || task.endpoint_cluster_id
+        || (runManifest.target && (
+          runManifest.target.deployment_name
+          || runManifest.target.model_service_group_id
+          || runManifest.target.cluster_id
+        ))
+      )
+    );
+    const hasAccelTelemetry = [
+      srvSummary.gpu_utilization_percent && srvSummary.gpu_utilization_percent.max,
+      srvSummary.gpu_power_watts && srvSummary.gpu_power_watts.max,
+      srvSummary.gpu_temperature_celsius && srvSummary.gpu_temperature_celsius.max,
+      srvSummary.gpu_framebuffer_used_bytes && srvSummary.gpu_framebuffer_used_bytes.max,
+      st.system && st.system.gpu_power_avg_watts,
+      st.system && st.system.gpu_temp_peak_c,
+      st.energy && st.energy.accelerator_avg_power_watts,
+      st.energy && st.energy.accelerator_peak_power_watts,
+      st.host_metrics && st.host_metrics.summary && st.host_metrics.summary.gpu_power_watts && st.host_metrics.summary.gpu_power_watts.max,
+      st.host_metrics && st.host_metrics.summary && st.host_metrics.summary.gpu_temperature_celsius && st.host_metrics.summary.gpu_temperature_celsius.max,
+    ].some((v) => isFiniteMetric(v))
+      || (Array.isArray(st.device_telemetry && st.device_telemetry.devices) && st.device_telemetry.devices.length > 0)
+      || (Array.isArray(st.device_telemetry && st.device_telemetry.profiles) && st.device_telemetry.profiles.some((p) => p && p.status === "available"))
+      || (Array.isArray(st.series) && st.series.some((pt) => pt && [
+        pt.gpu_utilization_percent,
+        pt.gpu_power_watts,
+        pt.gpu_temperature_celsius,
+        pt.gpu_memory_used_bytes,
+      ].some((v) => isFiniteMetric(v))))
+      || (Array.isArray(st.per_node) && st.per_node.some((n) => n && [
+        n.gpu_utilization_percent && n.gpu_utilization_percent.mean,
+        n.gpu_utilization_percent && n.gpu_utilization_percent.max,
+        n.gpu_power_watts && n.gpu_power_watts.mean,
+        n.gpu_power_watts && n.gpu_power_watts.max,
+        n.gpu_temperature_celsius && n.gpu_temperature_celsius.mean,
+        n.gpu_temperature_celsius && n.gpu_temperature_celsius.max,
+        n.gpu_memory_used_bytes && n.gpu_memory_used_bytes.mean,
+      ].some((v) => isFiniteMetric(v))));
+    if (isClusterDeployment && srvAvailable && !hasAccelTelemetry) {
+      pushAlert("h-topology", "warning", "Accelerator telemetry unavailable", "accel_telemetry_missing");
+    }
+
+    const out = Object.create(null);
+    for (const [secId, items] of Object.entries(raw)) {
+      const normalized = normalizeSectionAlerts(items);
+      if (normalized.length) out[secId] = normalized;
+    }
+    return out;
+  }
+
+  let _sectionAlertCache = null;
+  function resolveSectionAlerts(id) {
+    if (!id) return [];
+    const dataRef = state.data;
+    const mode = state.windowMode;
+    if (!_sectionAlertCache || _sectionAlertCache.dataRef !== dataRef || _sectionAlertCache.mode !== mode) {
+      _sectionAlertCache = {
+        dataRef,
+        mode,
+        bySection: buildReportSectionAlerts(dataRef, mode),
+      };
+    }
+    return _sectionAlertCache.bySection[id] || [];
+  }
+
+  function issueBadge(issues, label) {
+    const items = normalizeSectionAlerts(issues);
+    if (!items.length) return null;
+    const hasCritical = items.some((a) => a.severity === "critical");
+    const topSeverity = hasCritical ? "critical" : "warning";
+    const cleanLabel = scrubAlertText(String(label || ""));
+    const issueNoun = items.length === 1 ? "issue" : "issues";
+    const sevWord = topSeverity === "critical" ? "critical " : "";
+    const ariaLabel = cleanLabel
+      ? `${cleanLabel}: ${items.length} ${sevWord}${issueNoun}`
+      : `${items.length} ${sevWord}${issueNoun}`;
+    const icon = el("span", {
+      className: `issue-badge ${topSeverity}`,
+      "data-chart-alert": topSeverity,
+      "data-chart-alert-count": String(items.length),
+      tabindex: "0",
+      role: "button",
+      "aria-label": ariaLabel,
+      textContent: "!",
+    });
+    icon.addEventListener("mouseenter", (evt) => showIssueTip(evt, items));
+    icon.addEventListener("mousemove", (evt) => showIssueTip(evt, items));
+    icon.addEventListener("mouseleave", hideTip);
+    icon.addEventListener("focus", () => showIssueTip(icon, items));
+    icon.addEventListener("blur", hideTip);
+    icon.addEventListener("click", (evt) => {
+      evt.stopPropagation();
+      showIssueTip(icon, items);
+    });
+    icon.addEventListener("keydown", (evt) => {
+      if (evt.key === "Escape") {
+        hideTip();
+        icon.blur();
+      } else if (evt.key === "Enter" || evt.key === " ") {
+        evt.preventDefault();
+        evt.stopPropagation();
+        showIssueTip(icon, items);
       }
     });
     return icon;
@@ -920,12 +2055,12 @@
     state.crosshairSubscribers.push(fn);
   }
 
-  function cleanupChartContainer(container) {
+  function cleanupChartContainer(container, keepZoomCtrl) {
     if (!container) return;
     if (typeof container._chartResizeCleanup === "function") {
       const fn = container._chartResizeCleanup;
       container._chartResizeCleanup = null;
-      fn();
+      fn(keepZoomCtrl);
     }
     if (container._hmResizeObserver && typeof container._hmResizeObserver.disconnect === "function") {
       container._hmResizeObserver.disconnect();
@@ -934,6 +2069,15 @@
     if (container._swimlaneKeydownHandler && typeof container.removeEventListener === "function") {
       container.removeEventListener("keydown", container._swimlaneKeydownHandler);
       container._swimlaneKeydownHandler = null;
+    }
+    if (container._svgTimeZoom && container._svgTimeZoom !== keepZoomCtrl) {
+      if (typeof container._svgTimeZoom.destroy === "function") {
+        container._svgTimeZoom.destroy();
+      }
+      container._svgTimeZoom = null;
+    }
+    if (!keepZoomCtrl && container.classList && typeof container.classList.remove === "function") {
+      container.classList.remove("chart-zoom-host");
     }
     removeContainerCrosshairSubscribers(container);
   }
@@ -988,8 +2132,9 @@
     const opts = options || {};
     const minWidth = Math.max(240, Number(opts.minWidth || 280));
     const fallbackWidth = Math.max(minWidth, Number(opts.fallbackWidth || 560));
+    const zoomCtrl = opts.zoomCtrl || null;
 
-    cleanupChartContainer(container);
+    cleanupChartContainer(container, zoomCtrl);
 
     if (container && container.isConnected === true) {
       container._wasConnected = true;
@@ -1007,6 +2152,9 @@
     let ro = null;
     const entry = {
       container,
+      render() {
+        invokeRender(lastRenderedWidth);
+      },
       reflow() {
         if (container && container.isConnected === false && container._wasConnected) {
           entry.cleanup();
@@ -1028,12 +2176,18 @@
         }
         return false;
       },
-      cleanup() {
+      cleanup(keepZoomCtrl) {
         activeChartMounts.delete(entry);
         if (ro && typeof ro.disconnect === "function") {
           ro.disconnect();
         }
         removeContainerCrosshairSubscribers(container);
+        if (container && container._svgTimeZoom && container._svgTimeZoom !== keepZoomCtrl) {
+          if (typeof container._svgTimeZoom.destroy === "function") {
+            container._svgTimeZoom.destroy();
+          }
+          container._svgTimeZoom = null;
+        }
         if (container && container._chartResizeCleanup === entry.cleanup) {
           container._chartResizeCleanup = null;
         }
@@ -1078,8 +2232,9 @@
     return entry;
   }
 
-  function broadcastCrosshair(ratio) {
+  function broadcastCrosshair(ratio, t) {
     state.crosshairXRatio = ratio;
+    state.crosshairTime = Number.isFinite(t) ? t : null;
     const alive = [];
     for (const fn of state.crosshairSubscribers) {
       const host = fn && fn._chartContainer;
@@ -1089,12 +2244,581 @@
       if (host && host.isConnected === true) {
         host._wasConnected = true;
       }
-      fn(ratio);
+      fn(ratio, state.crosshairTime);
       alive.push(fn);
     }
     if (alive.length !== state.crosshairSubscribers.length) {
       state.crosshairSubscribers = alive;
     }
+  }
+
+  let svgClipSeq = 0;
+  const syncGroups = new Map();
+
+  function resolveMinTimeSpan(fullMin, fullMax) {
+    const fullSpan = fullMax - fullMin;
+    if (!(fullSpan > 0)) return 0;
+    return Math.min(fullSpan, Math.max(fullSpan / 500, 0.05));
+  }
+
+  function clampTimeViewDomain(nextMin, nextMax, fullMin, fullMax) {
+    const fullSpan = fullMax - fullMin;
+    if (!(fullSpan > 0)) return null;
+    const minSpan = resolveMinTimeSpan(fullMin, fullMax);
+    let lo = Number(nextMin);
+    let hi = Number(nextMax);
+    if (!Number.isFinite(lo) || !Number.isFinite(hi)) return null;
+    if (lo > hi) {
+      const tmp = lo;
+      lo = hi;
+      hi = tmp;
+    }
+    let span = hi - lo;
+    if (span < minSpan) {
+      const mid = (lo + hi) / 2;
+      lo = mid - minSpan / 2;
+      hi = mid + minSpan / 2;
+      span = minSpan;
+    }
+    if (span >= fullSpan * 0.98) return null;
+    if (lo < fullMin) {
+      lo = fullMin;
+      hi = Math.min(fullMax, fullMin + span);
+    }
+    if (hi > fullMax) {
+      hi = fullMax;
+      lo = Math.max(fullMin, fullMax - span);
+    }
+    if (hi - lo >= fullSpan * 0.98) return null;
+    return [lo, hi];
+  }
+
+  function zoomTimeDomainByFactor(currentDomain, fullDomain, anchorFraction, factor) {
+    if (!fullDomain || !(fullDomain[1] > fullDomain[0])) return null;
+    const fullMin = fullDomain[0];
+    const fullMax = fullDomain[1];
+    const fullSpan = fullMax - fullMin;
+    const curMin = currentDomain ? currentDomain[0] : fullMin;
+    const curMax = currentDomain ? currentDomain[1] : fullMax;
+    const curSpan = curMax - curMin;
+    const u = Math.min(1, Math.max(0, Number.isFinite(anchorFraction) ? anchorFraction : 0.5));
+    const minSpan = resolveMinTimeSpan(fullMin, fullMax);
+    const nextSpan = Math.min(fullSpan, Math.max(minSpan, curSpan * factor));
+    if (nextSpan >= fullSpan * 0.98) return null;
+    const anchorT = curMin + u * curSpan;
+    return clampTimeViewDomain(anchorT - u * nextSpan, anchorT + (1 - u) * nextSpan, fullMin, fullMax);
+  }
+
+  function zoomTimeDomainAtAnchor(currentDomain, fullDomain, anchorFraction, deltaY) {
+    const dy = Math.min(120, Math.max(-120, Number.isFinite(deltaY) ? deltaY : 0));
+    const factor = Math.exp(dy * 0.0025);
+    return zoomTimeDomainByFactor(currentDomain, fullDomain, anchorFraction, factor);
+  }
+
+  function panTimeDomainByFraction(viewDomain, fullDomain, deltaFraction) {
+    if (!viewDomain || !fullDomain || !(fullDomain[1] > fullDomain[0])) return null;
+    const fullMin = fullDomain[0];
+    const fullMax = fullDomain[1];
+    const vMin = viewDomain[0];
+    const vMax = viewDomain[1];
+    const span = vMax - vMin;
+    const df = Number.isFinite(deltaFraction) ? deltaFraction : 0;
+    return clampTimeViewDomain(vMin - df * span, vMax - df * span, fullMin, fullMax);
+  }
+
+  function boxZoomTimeDomain(currentDomain, fullDomain, fracA, fracB) {
+    if (!fullDomain || !(fullDomain[1] > fullDomain[0])) return null;
+    const curMin = currentDomain ? currentDomain[0] : fullDomain[0];
+    const curMax = currentDomain ? currentDomain[1] : fullDomain[1];
+    const curSpan = curMax - curMin;
+    const f1 = Math.min(1, Math.max(0, Math.min(fracA, fracB)));
+    const f2 = Math.min(1, Math.max(0, Math.max(fracA, fracB)));
+    const nextMin = curMin + f1 * curSpan;
+    const nextMax = curMin + f2 * curSpan;
+    return clampTimeViewDomain(nextMin, nextMax, fullDomain[0], fullDomain[1]);
+  }
+
+  function slicePointsWithPadding(items, vMin, vMax, getX) {
+    if (!Array.isArray(items) || !items.length) return [];
+    let bestBefore = null;
+    let bestBeforeX = -Infinity;
+    let bestAfter = null;
+    let bestAfterX = Infinity;
+    const inside = [];
+    for (const item of items) {
+      const x = getX(item);
+      if (!Number.isFinite(x)) continue;
+      if (x < vMin) {
+        if (x >= bestBeforeX) {
+          bestBeforeX = x;
+          bestBefore = item;
+        }
+      } else if (x > vMax) {
+        if (x < bestAfterX) {
+          bestAfterX = x;
+          bestAfter = item;
+        }
+      } else {
+        inside.push(item);
+      }
+    }
+    const out = [];
+    if (bestBefore !== null) out.push(bestBefore);
+    for (const item of inside) out.push(item);
+    if (bestAfter !== null) out.push(bestAfter);
+    return out;
+  }
+
+  function createSvgTimeZoom(container, opts) {
+    const cfg = opts || {};
+    const fullMin = Number(cfg.fullMin);
+    const fullMax = Number(cfg.fullMax);
+    const canZoom = Number.isFinite(fullMin) && Number.isFinite(fullMax) && fullMax > fullMin;
+    const fullDomain = canZoom ? [fullMin, fullMax] : null;
+    const syncGroup = typeof cfg.syncGroup === "string" && cfg.syncGroup ? cfg.syncGroup : null;
+    const onChange = typeof cfg.onChange === "function" ? cfg.onChange : null;
+
+    let viewDomain = null;
+    let mode = "box";
+    let destroyed = false;
+    let activeDragCleanup = null;
+
+    const notify = () => {
+      if (!destroyed && onChange) onChange(ctrl);
+    };
+
+    const syncPeers = (nextDomain, nextMode, updateDomain, updateMode) => {
+      if (!syncGroup) return;
+      const grp = syncGroups.get(syncGroup);
+      if (!grp) return;
+      for (const peer of Array.from(grp)) {
+        if (peer === ctrl) continue;
+        peer._applySync(nextDomain, nextMode, updateDomain, updateMode);
+      }
+    };
+
+    const ctrl = {
+      container,
+      fullMin,
+      fullMax,
+      fullDomain,
+      canZoom,
+      syncGroup,
+      isDragging: false,
+      dragAction: null,
+      _applyCursor: null,
+      get viewDomain() { return viewDomain; },
+      get isZoomed() { return viewDomain !== null; },
+      get mode() { return viewDomain !== null ? mode : "box"; },
+      get activeMin() { return viewDomain ? viewDomain[0] : fullMin; },
+      get activeMax() { return viewDomain ? viewDomain[1] : fullMax; },
+      setMode(nextMode) {
+        if (destroyed) return;
+        const m = nextMode === "pan" && viewDomain !== null ? "pan" : "box";
+        if (m === mode) return;
+        mode = m;
+        syncPeers(viewDomain, mode, false, true);
+        notify();
+      },
+      setViewDomain(nextDomain) {
+        if (destroyed || !canZoom) return;
+        const clamped = nextDomain ? clampTimeViewDomain(nextDomain[0], nextDomain[1], fullMin, fullMax) : null;
+        const changed = (clamped === null && viewDomain !== null)
+          || (clamped !== null && (viewDomain === null || clamped[0] !== viewDomain[0] || clamped[1] !== viewDomain[1]));
+        if (!changed) return;
+        viewDomain = clamped;
+        const unzoomed = viewDomain === null;
+        if (unzoomed) mode = "box";
+        syncPeers(viewDomain, mode, true, unzoomed);
+        notify();
+      },
+      zoomAt(anchorFraction, deltaY) {
+        if (destroyed || !canZoom) return;
+        ctrl.setViewDomain(zoomTimeDomainAtAnchor(viewDomain, fullDomain, anchorFraction, deltaY));
+      },
+      zoomIn() {
+        if (destroyed || !canZoom) return;
+        ctrl.setViewDomain(zoomTimeDomainByFactor(viewDomain, fullDomain, 0.5, 0.6));
+      },
+      zoomOut() {
+        if (destroyed || !canZoom || !viewDomain) return;
+        ctrl.setViewDomain(zoomTimeDomainByFactor(viewDomain, fullDomain, 0.5, 1 / 0.6));
+      },
+      panBy(deltaFraction) {
+        if (destroyed || !canZoom || !viewDomain) return;
+        ctrl.setViewDomain(panTimeDomainByFraction(viewDomain, fullDomain, deltaFraction));
+      },
+      boxZoom(fracA, fracB) {
+        if (destroyed || !canZoom) return;
+        ctrl.setViewDomain(boxZoomTimeDomain(viewDomain, fullDomain, fracA, fracB));
+      },
+      reset() {
+        if (destroyed) return;
+        if (viewDomain === null && mode === "box") return;
+        const hadDomain = viewDomain !== null;
+        viewDomain = null;
+        mode = "box";
+        syncPeers(null, "box", hadDomain, true);
+        notify();
+      },
+      _applySync(nextDomain, nextMode, updateDomain, updateMode) {
+        if (destroyed) return;
+        let changed = false;
+        if (updateDomain && canZoom) {
+          const clamped = nextDomain ? clampTimeViewDomain(nextDomain[0], nextDomain[1], fullMin, fullMax) : null;
+          if ((clamped === null && viewDomain !== null)
+            || (clamped !== null && (viewDomain === null || clamped[0] !== viewDomain[0] || clamped[1] !== viewDomain[1]))) {
+            viewDomain = clamped;
+            changed = true;
+          }
+        }
+        if (viewDomain === null && mode !== "box") {
+          mode = "box";
+          changed = true;
+        } else if (updateMode) {
+          const m = nextMode === "pan" && viewDomain !== null ? "pan" : "box";
+          if (m !== mode) {
+            mode = m;
+            changed = true;
+          }
+        }
+        if (changed) notify();
+      },
+      setActiveDragCleanup(fn) {
+        if (activeDragCleanup && activeDragCleanup !== fn) {
+          const prev = activeDragCleanup;
+          activeDragCleanup = null;
+          prev();
+        }
+        activeDragCleanup = typeof fn === "function" ? fn : null;
+      },
+      destroy() {
+        if (destroyed) return;
+        destroyed = true;
+        ctrl.isDragging = false;
+        ctrl.dragAction = null;
+        ctrl._applyCursor = null;
+        if (activeDragCleanup) {
+          const fn = activeDragCleanup;
+          activeDragCleanup = null;
+          fn();
+        }
+        if (syncGroup) {
+          const grp = syncGroups.get(syncGroup);
+          if (grp) {
+            grp.delete(ctrl);
+            if (grp.size === 0) syncGroups.delete(syncGroup);
+          }
+        }
+        if (container && container._svgTimeZoom === ctrl) {
+          container._svgTimeZoom = null;
+        }
+      },
+    };
+
+    if (container) {
+      if (container._svgTimeZoom && container._svgTimeZoom !== ctrl && typeof container._svgTimeZoom.destroy === "function") {
+        container._svgTimeZoom.destroy();
+      }
+      container._svgTimeZoom = ctrl;
+    }
+    if (syncGroup) {
+      if (!syncGroups.has(syncGroup)) syncGroups.set(syncGroup, new Set());
+      syncGroups.get(syncGroup).add(ctrl);
+    }
+    return ctrl;
+  }
+
+  function removeSvgNodeSafe(node, parent) {
+    if (!node) return;
+    if (typeof node.remove === "function") {
+      node.remove();
+    } else if (node.parentNode && typeof node.parentNode.removeChild === "function") {
+      node.parentNode.removeChild(node);
+    } else if (parent && Array.isArray(parent.children)) {
+      const idx = parent.children.indexOf(node);
+      if (idx !== -1) parent.children.splice(idx, 1);
+    }
+  }
+
+  function appendPlotClipPath(svg, clipId, x, y, w, h) {
+    svg.appendChild(svgEl("defs", null, [
+      svgEl("clipPath", { id: clipId }, [
+        svgEl("rect", {
+          x: Number(x).toFixed(1),
+          y: Number(y).toFixed(1),
+          width: Math.max(0, Number(w)).toFixed(1),
+          height: Math.max(0, Number(h)).toFixed(1),
+        }),
+      ]),
+    ]));
+  }
+
+  function buildZoomBar(ctrl, extraStyle) {
+    if (!ctrl || !ctrl.canZoom) return null;
+    const isZoomed = Boolean(ctrl.isZoomed);
+    const zoomOutBtn = el("button", {
+      type: "button",
+      className: "chart-zoom-btn chart-zoom-step",
+      "aria-label": "Zoom out time axis",
+      title: "Zoom out time axis",
+      disabled: !isZoomed,
+      textContent: "\u2212",
+      onClick: (evt) => {
+        if (evt && typeof evt.stopPropagation === "function") evt.stopPropagation();
+        if (!ctrl.isZoomed) return;
+        ctrl.zoomOut();
+      },
+    });
+    const zoomInBtn = el("button", {
+      type: "button",
+      className: "chart-zoom-btn chart-zoom-step",
+      "aria-label": "Zoom in time axis",
+      title: "Zoom in time axis",
+      textContent: "+",
+      onClick: (evt) => {
+        if (evt && typeof evt.stopPropagation === "function") evt.stopPropagation();
+        ctrl.zoomIn();
+      },
+    });
+    const stepSeg = el("div", {
+      className: "chart-zoom-seg",
+    }, [zoomOutBtn, zoomInBtn]);
+    const children = [stepSeg];
+    if (isZoomed) {
+      const boxBtn = el("button", {
+        type: "button",
+        className: "chart-zoom-btn" + (ctrl.mode === "box" ? " active" : ""),
+        "aria-pressed": ctrl.mode === "box" ? "true" : "false",
+        title: "Drag on chart to zoom into selected time range",
+        textContent: "Box",
+        onClick: (evt) => {
+          if (evt && typeof evt.stopPropagation === "function") evt.stopPropagation();
+          ctrl.setMode("box");
+        },
+      });
+      const panBtn = el("button", {
+        type: "button",
+        className: "chart-zoom-btn" + (ctrl.mode === "pan" ? " active" : ""),
+        "aria-pressed": ctrl.mode === "pan" ? "true" : "false",
+        title: "Drag on chart to pan left/right across timeline",
+        textContent: "Pan",
+        onClick: (evt) => {
+          if (evt && typeof evt.stopPropagation === "function") evt.stopPropagation();
+          ctrl.setMode("pan");
+        },
+      });
+      const seg = el("div", {
+        className: "chart-zoom-seg",
+        role: "group",
+        "aria-label": "Time axis zoom mode",
+      }, [boxBtn, panBtn]);
+      children.push(seg);
+      children.push(el("button", {
+        type: "button",
+        className: "chart-zoom-reset",
+        "aria-label": "Reset time axis zoom",
+        title: "Reset to full timeline (or double-click chart)",
+        textContent: "Reset",
+        onClick: (evt) => {
+          if (evt && typeof evt.stopPropagation === "function") evt.stopPropagation();
+          ctrl.reset();
+        },
+      }));
+    }
+    return el("div", {
+      className: "chart-zoom-bar",
+      style: extraStyle || undefined,
+    }, children);
+  }
+
+  function mountZoomChartNodes(host, svg, legend, zoomBar) {
+    if (zoomBar) {
+      if (host.classList && typeof host.classList.add === "function") {
+        host.classList.add("chart-zoom-host");
+      }
+      host.replaceChildren(svg, legend, zoomBar);
+    } else {
+      if (host.classList && typeof host.classList.remove === "function") {
+        host.classList.remove("chart-zoom-host");
+      }
+      host.replaceChildren(svg, legend);
+    }
+  }
+
+  function resolvePlotZoomCursor(ctrl, activeAction) {
+    if (!ctrl || !ctrl.canZoom) return "crosshair";
+    if (activeAction === "pan") return "grabbing";
+    if (activeAction === "box") return "crosshair";
+    if (!ctrl.isZoomed) return "crosshair";
+    if (ctrl.mode === "pan") return ctrl.isDragging ? "grabbing" : "grab";
+    return "crosshair";
+  }
+
+  function attachPlotZoom(svg, opts) {
+    if (!svg || !opts || !opts.ctrl || !opts.ctrl.canZoom) return;
+    if (typeof svg.addEventListener !== "function") return;
+    const { pad, iw, ih, height, width, ctrl, suppressClickRef } = opts;
+    if (!(iw > 0) || !(ih > 0)) return;
+
+    const applyCursor = (cursor) => {
+      if (svg && svg.style) svg.style.cursor = cursor;
+    };
+    ctrl._applyCursor = applyCursor;
+    applyCursor(resolvePlotZoomCursor(ctrl, ctrl.isDragging ? ctrl.dragAction : null));
+
+    const toSvgXY = (evt, snapshotRect) => {
+      if (!evt || typeof evt.clientX !== "number") return null;
+      const liveRect = typeof svg.getBoundingClientRect === "function" ? svg.getBoundingClientRect() : null;
+      const rect = (snapshotRect && Number.isFinite(snapshotRect.width) && snapshotRect.width > 0)
+        ? snapshotRect
+        : liveRect;
+      if (rect && Number.isFinite(rect.width) && rect.width > 0) {
+        const mx = ((evt.clientX - rect.left) / rect.width) * width;
+        const my = (Number.isFinite(rect.height) && rect.height > 0 && typeof evt.clientY === "number")
+          ? ((evt.clientY - rect.top) / rect.height) * height
+          : pad.t + ih / 2;
+        return { mx, my };
+      }
+      return { mx: evt.clientX, my: typeof evt.clientY === "number" ? evt.clientY : pad.t + ih / 2 };
+    };
+
+    svg.addEventListener("wheel", (evt) => {
+      if (!ctrl.canZoom) return;
+      const coords = toSvgXY(evt);
+      if (!coords) return;
+      if (coords.mx < pad.l - 8 || coords.mx > pad.l + iw + 8) return;
+      if (coords.my < Math.max(0, pad.t - 8) || coords.my > Math.min(height, pad.t + ih + 8)) return;
+      const u = Math.min(1, Math.max(0, (coords.mx - pad.l) / iw));
+      if (typeof evt.preventDefault === "function") evt.preventDefault();
+      ctrl.zoomAt(u, evt.deltaY);
+    }, { passive: false });
+
+    svg.addEventListener("dblclick", () => {
+      if (ctrl.isZoomed) ctrl.reset();
+    });
+
+    svg.addEventListener("mousedown", (evt) => {
+      if (!ctrl.canZoom) return;
+      const dragRect = typeof svg.getBoundingClientRect === "function" ? svg.getBoundingClientRect() : null;
+      const coords = toSvgXY(evt, dragRect);
+      if (!coords) return;
+      const btn = typeof evt.button === "number" ? evt.button : 0;
+      if (coords.mx < pad.l - 8 || coords.mx > pad.l + iw + 8) return;
+      const inPlotY = coords.my >= pad.t - 4 && coords.my <= pad.t + ih + 2;
+      const inAxisStrip = coords.my > pad.t + ih + 2 && coords.my <= height;
+      if (!inPlotY && !inAxisStrip) return;
+
+      let action = null;
+      if (btn === 1 || inAxisStrip) {
+        action = "pan";
+      } else if (btn === 0) {
+        action = ctrl.mode === "pan" ? (evt.shiftKey ? "box" : "pan") : (evt.shiftKey ? "pan" : "box");
+      }
+      if (!action) return;
+      if (action === "pan" && !ctrl.isZoomed) return;
+      if (typeof evt.preventDefault === "function") evt.preventDefault();
+
+      hideTip();
+      ctrl.isDragging = true;
+      ctrl.dragAction = action;
+      if (typeof ctrl._applyCursor === "function") {
+        ctrl._applyCursor(resolvePlotZoomCursor(ctrl, action));
+      }
+
+      const startMx = Math.min(pad.l + iw, Math.max(pad.l, coords.mx));
+      let lastMx = startMx;
+      let curMx = startMx;
+      let movedPx = 0;
+      let selRect = null;
+      let finished = false;
+
+      const useWin = typeof window !== "undefined" && typeof window.addEventListener === "function";
+      const target = useWin ? window : svg;
+
+      const detach = () => {
+        ctrl.isDragging = false;
+        ctrl.dragAction = null;
+        if (typeof ctrl._applyCursor === "function") {
+          ctrl._applyCursor(resolvePlotZoomCursor(ctrl, null));
+        }
+        removeSvgNodeSafe(selRect, svg);
+        selRect = null;
+        if (target && typeof target.removeEventListener === "function") {
+          target.removeEventListener("mousemove", onMouseMove);
+          target.removeEventListener("mouseup", onMouseUp);
+        }
+      };
+
+      const onMouseMove = (moveEvt) => {
+        if (finished) return;
+        const mc = toSvgXY(moveEvt, dragRect);
+        if (!mc) return;
+        const clampedMx = Math.min(pad.l + iw, Math.max(pad.l, mc.mx));
+        movedPx = Math.max(movedPx, Math.abs(clampedMx - startMx));
+        if (action === "box") {
+          curMx = clampedMx;
+          if (!selRect) {
+            selRect = svgEl("rect", {
+              x: Math.min(startMx, curMx).toFixed(1),
+              y: pad.t.toFixed(1),
+              width: Math.abs(curMx - startMx).toFixed(1),
+              height: ih.toFixed(1),
+              fill: "var(--accent)",
+              "fill-opacity": "0.18",
+              stroke: "var(--accent)",
+              "stroke-width": "1",
+              "data-zoom-selection": "true",
+              style: "pointer-events:none",
+            });
+            svg.appendChild(selRect);
+          } else {
+            selRect.setAttribute("x", Math.min(startMx, curMx).toFixed(1));
+            selRect.setAttribute("width", Math.abs(curMx - startMx).toFixed(1));
+          }
+        } else {
+          const dx = clampedMx - lastMx;
+          lastMx = clampedMx;
+          if (dx !== 0) ctrl.panBy(dx / iw);
+        }
+      };
+
+      const onMouseUp = (upEvt) => {
+        if (finished) return;
+        finished = true;
+        const uc = toSvgXY(upEvt, dragRect);
+        if (uc) {
+          const clampedMx = Math.min(pad.l + iw, Math.max(pad.l, uc.mx));
+          movedPx = Math.max(movedPx, Math.abs(clampedMx - startMx));
+          if (action === "box") curMx = clampedMx;
+        }
+        ctrl.setActiveDragCleanup(null);
+        detach();
+        if (movedPx >= 6) {
+          if (suppressClickRef) {
+            suppressClickRef.current = true;
+            if (typeof setTimeout === "function") {
+              setTimeout(() => { suppressClickRef.current = false; }, 0);
+            }
+          }
+          if (action === "box") {
+            const u1 = (startMx - pad.l) / iw;
+            const u2 = (curMx - pad.l) / iw;
+            ctrl.boxZoom(u1, u2);
+          }
+        }
+      };
+
+      ctrl.setActiveDragCleanup(() => {
+        finished = true;
+        detach();
+      });
+
+      if (target && typeof target.addEventListener === "function") {
+        target.addEventListener("mousemove", onMouseMove);
+        target.addEventListener("mouseup", onMouseUp);
+      }
+    });
   }
 
   function resolveServerOriginEpoch(serverTelemetry, clientSeries) {
@@ -1215,7 +2939,7 @@
   }
 
   function renderPhaseBoundaries(svg, opts) {
-    const { pad, iw, ih, minX, maxX, sx, muted, warmupEnd, drainStart, windowMode } = opts;
+    const { pad, iw, ih, minX, maxX, sx, muted, warmupEnd, drainStart, windowMode, clipId } = opts;
     const plotLeft = pad.l;
     const plotRight = pad.l + iw;
     const svgWidth = opts.width || (plotRight + pad.r);
@@ -1225,23 +2949,33 @@
     const baseY = pad.t - 8;
     const staggerY = pad.t + 11;
     const { hasWarmup, hasDrain } = hasPhaseBoundaries(warmupEnd, drainStart, minX, maxX, windowMode);
+    const clipUrl = clipId ? `url(#${clipId})` : null;
 
+    const phaseColors = activePhaseColors();
     let wx = null;
+    const warmupNum = Number(warmupEnd);
+    const warmupLineInView = hasWarmup && warmupNum >= minX && warmupNum <= maxX;
     if (hasWarmup) {
-      wx = Math.min(plotRight, Math.max(plotLeft, sx(Number(warmupEnd))));
-      svg.appendChild(svgEl("rect", { x: plotLeft, y: pad.t, width: wx - plotLeft, height: ih, fill: "rgba(245, 166, 35, 0.10)" }));
-      svg.appendChild(svgEl("line", { x1: wx, y1: pad.t, x2: wx, y2: pad.t + ih, stroke: "#f5a623", "stroke-dasharray": "4 3", "stroke-width": 1.2 }));
+      wx = Math.min(plotRight, Math.max(plotLeft, sx(warmupNum)));
+      svg.appendChild(svgEl("rect", { x: plotLeft, y: pad.t, width: Math.max(0, wx - plotLeft), height: ih, fill: phaseColors.warmupFill, "clip-path": clipUrl }));
+      if (warmupLineInView) {
+        svg.appendChild(svgEl("line", { x1: wx, y1: pad.t, x2: wx, y2: pad.t + ih, stroke: phaseColors.warmupStroke, "stroke-dasharray": "4 3", "stroke-width": 1.2, "clip-path": clipUrl }));
+      }
     }
 
     let dx = null;
+    const drainNum = Number(drainStart);
+    const drainLineInView = hasDrain && drainNum >= minX && drainNum <= maxX;
     if (hasDrain) {
-      dx = Math.min(plotRight, Math.max(plotLeft, sx(Number(drainStart))));
-      svg.appendChild(svgEl("rect", { x: dx, y: pad.t, width: Math.max(0, plotRight - dx), height: ih, fill: "rgba(148, 163, 184, 0.10)" }));
-      svg.appendChild(svgEl("line", { x1: dx, y1: pad.t, x2: dx, y2: pad.t + ih, stroke: muted, "stroke-dasharray": "4 3", "stroke-width": 1.2 }));
+      dx = Math.min(plotRight, Math.max(plotLeft, sx(drainNum)));
+      svg.appendChild(svgEl("rect", { x: dx, y: pad.t, width: Math.max(0, plotRight - dx), height: ih, fill: phaseColors.drainFill, "clip-path": clipUrl }));
+      if (drainLineInView) {
+        svg.appendChild(svgEl("line", { x1: dx, y1: pad.t, x2: dx, y2: pad.t + ih, stroke: muted, "stroke-dasharray": "4 3", "stroke-width": 1.2, "clip-path": clipUrl }));
+      }
     }
 
-    const warmupPos = wx !== null ? placeBoundaryLabel(wx, BOUNDARY_LABEL_WIDTHS.Warmup, svgLeft, svgRight, "left") : null;
-    const drainPos = dx !== null ? placeBoundaryLabel(dx, BOUNDARY_LABEL_WIDTHS.Drain, svgLeft, svgRight, "right") : null;
+    const warmupPos = warmupLineInView ? placeBoundaryLabel(wx, BOUNDARY_LABEL_WIDTHS.Warmup, svgLeft, svgRight, "left") : null;
+    const drainPos = drainLineInView ? placeBoundaryLabel(dx, BOUNDARY_LABEL_WIDTHS.Drain, svgLeft, svgRight, "right") : null;
     let drainY = baseY;
 
     if (warmupPos && drainPos && boundaryLabelsOverlap(warmupPos, drainPos)) {
@@ -1443,83 +3177,196 @@
     const rawMaxR = rightY.length ? Math.max(...rightY) : 1;
     const maxR = config.rightYMax !== undefined ? Math.max(minR + 1e-6, config.rightYMax) : Math.max(1e-6, rawMaxR * 1.12);
 
-    const syL = (y) => {
-      const clampedY = config.yMax !== undefined ? Math.min(maxL, Math.max(minL, y)) : y;
-      return pad.t + ih - ((clampedY - minL) / (maxL - minL)) * ih;
-    };
-    const syR = (y) => {
-      const clampedY = config.rightYMax !== undefined ? Math.min(maxR, Math.max(minR, y)) : y;
-      return pad.t + ih - ((clampedY - minR) / (maxR - minR)) * ih;
-    };
+    cleanupChartContainer(container);
+    let mountHandle = null;
+    const ctrl = createSvgTimeZoom(container, {
+      fullMin: minX,
+      fullMax: maxX,
+      syncGroup: config.syncGroup,
+      onChange: () => {
+        if (mountHandle && typeof mountHandle.render === "function") mountHandle.render();
+      },
+    });
 
-    return mountResponsiveChart(container, { minWidth: 280, fallbackWidth: 560 }, (width) => {
+    mountHandle = mountResponsiveChart(container, { minWidth: 280, fallbackWidth: 560, zoomCtrl: ctrl }, (width) => {
       const iw = width - pad.l - pad.r;
-      const sx = (x) => pad.l + ((x - minX) / (maxX - minX)) * iw;
+      const vMin = ctrl.activeMin;
+      const vMax = ctrl.activeMax;
+      const isZoomed = ctrl.isZoomed;
+
+      const activeSeriesRaw = (config.series || []).map((s) => ({
+        s,
+        rawPts: isZoomed
+          ? slicePointsWithPadding(s.points || [], vMin, vMax, (p) => (p && isFiniteMetric(p.x) ? Number(p.x) : NaN))
+          : (s.points || []),
+      }));
+
+      let curMaxL = maxL;
+      let curMaxR = maxR;
+      if (isZoomed) {
+        const zLeftY = [];
+        const zRightY = [];
+        for (const item of activeSeriesRaw) {
+          const target = item.s.axis === "right" ? zRightY : zLeftY;
+          for (const pt of item.rawPts) {
+            if (!pt || !isFiniteMetric(pt.x)) continue;
+            if (isFiniteMetric(pt.y)) target.push(Number(pt.y));
+            if (isFiniteMetric(pt.hi)) target.push(Number(pt.hi));
+            if (isFiniteMetric(pt.lo)) target.push(Number(pt.lo));
+          }
+        }
+        if (sloVal !== null) zLeftY.push(sloVal);
+        if (refLine) zLeftY.push(Number(refLine.value));
+        if (zLeftY.length) {
+          const rMaxL = Math.max(...zLeftY);
+          const defMaxL = rMaxL > minL ? rMaxL * 1.12 : minL + 1;
+          curMaxL = config.yMax !== undefined
+            ? Math.max(minL + 1e-6, config.yMax)
+            : (refLine ? Math.max(defMaxL, Number(refLine.value) + 1) : defMaxL);
+        }
+        if (zRightY.length) {
+          const rMaxR = Math.max(...zRightY);
+          curMaxR = config.rightYMax !== undefined ? Math.max(minR + 1e-6, config.rightYMax) : Math.max(1e-6, rMaxR * 1.12);
+        }
+      }
+
+      const syL = (y) => {
+        const clampedY = config.yMax !== undefined ? Math.min(curMaxL, Math.max(minL, y)) : y;
+        return pad.t + ih - ((clampedY - minL) / (curMaxL - minL)) * ih;
+      };
+      const syR = (y) => {
+        const clampedY = config.rightYMax !== undefined ? Math.min(curMaxR, Math.max(minR, y)) : y;
+        return pad.t + ih - ((clampedY - minR) / (curMaxR - minR)) * ih;
+      };
+      const sx = (x) => pad.l + ((x - vMin) / (vMax - vMin)) * iw;
       const svg = svgEl("svg", { viewBox: `0 0 ${width} ${height}`, width: "100%", height, style: "display:block" });
+      const clipId = "lens-clip-" + (++svgClipSeq);
+      const clipUrl = `url(#${clipId})`;
+      appendPlotClipPath(svg, clipId, pad.l, pad.t, iw, ih);
     const gridColor = cssVar("--border");
     const muted = cssVar("--text-muted");
-    const cardBg = cssVar("--bg-card") || "#171f2c";
+    const cardBg = activeCardBg();
+    const pal = activeLinePalette();
+    const thresholdColor = activeThresholdColor();
 
     renderPhaseBoundaries(svg, {
       width,
       pad,
       iw,
       ih,
-      minX,
-      maxX,
+      minX: vMin,
+      maxX: vMax,
       sx,
       muted,
       warmupEnd: config.warmupEnd,
       drainStart: config.drainStart,
       windowMode: state.windowMode,
+      clipId,
     });
 
     for (let i = 0; i <= 4; i++) {
-      const yVal = minL + ((maxL - minL) * i) / 4;
+      const yVal = minL + ((curMaxL - minL) * i) / 4;
       const y = syL(yVal);
       svg.appendChild(svgEl("line", { x1: pad.l, y1: y, x2: pad.l + iw, y2: y, stroke: gridColor, "stroke-width": 0.8 }));
-      svg.appendChild(svgEl("text", { x: pad.l - 6, y: y + 4, fill: muted, "font-size": 10, "text-anchor": "end" }, [document.createTextNode(axisNum(yVal, maxL))]));
+      svg.appendChild(svgEl("text", { x: pad.l - 6, y: y + 4, fill: muted, "font-size": 10, "text-anchor": "end" }, [document.createTextNode(axisNum(yVal, curMaxL))]));
     }
     for (let i = 0; i <= 4; i++) {
-      const xVal = minX + ((maxX - minX) * i) / 4;
+      const xVal = vMin + ((vMax - vMin) * i) / 4;
       const x = sx(xVal);
-      svg.appendChild(svgEl("text", { x, y: height - 8, fill: muted, "font-size": 10, "text-anchor": "middle" }, [document.createTextNode(Math.round(xVal) + "s")]));
+      const xLabel = isZoomed && (vMax - vMin) < 10 ? fmtDec(xVal) + "s" : Math.round(xVal) + "s";
+      svg.appendChild(svgEl("text", { x, y: height - 8, fill: muted, "font-size": 10, "text-anchor": "middle" }, [document.createTextNode(xLabel)]));
     }
     if (config.rightLabel && rightY.length) {
       for (let i = 0; i <= 4; i += 2) {
-        const yVal = minR + ((maxR - minR) * i) / 4;
+        const yVal = minR + ((curMaxR - minR) * i) / 4;
         const y = syR(yVal);
-        svg.appendChild(svgEl("text", { x: pad.l + iw + 6, y: y + 4, fill: muted, "font-size": 10, "text-anchor": "start" }, [document.createTextNode(axisNum(yVal, maxR))]));
+        svg.appendChild(svgEl("text", { x: pad.l + iw + 6, y: y + 4, fill: muted, "font-size": 10, "text-anchor": "start" }, [document.createTextNode(axisNum(yVal, curMaxR))]));
       }
     }
 
     const legend = el("div", { className: "chart-legend" });
-    (config.series || []).forEach((s, idx) => {
-      const color = s.color || PALETTE[idx % PALETTE.length];
+    const seriesEntries = activeSeriesRaw.map((item) => {
+      const s = item.s;
       const sy = s.axis === "right" ? syR : syL;
-      const rawPts = s.points || [];
+      const rawPts = item.rawPts;
       const pts = rawPts.filter(isFiniteChartPoint).map((p) => ({
         x: Number(p.x),
         y: Number(p.y),
         lo: isFiniteMetric(p.lo) ? Number(p.lo) : null,
         hi: isFiniteMetric(p.hi) ? Number(p.hi) : null,
       }));
-      if (!pts.length) return;
-      const bandPts = pts.filter((p) => p.lo !== null && p.hi !== null);
+      const runs = [];
+      if (s.area) {
+        let curRun = [];
+        for (const pt of rawPts) {
+          if (isFiniteChartPoint(pt)) {
+            curRun.push({ x: Number(pt.x), y: Number(pt.y) });
+          } else if (curRun.length) {
+            runs.push(curRun);
+            curRun = [];
+          }
+        }
+        if (curRun.length) runs.push(curRun);
+      }
+      return { s, sy, rawPts, pts, runs };
+    }).filter((entry) => entry.pts.length > 0).map((entry, visibleIdx) => ({
+      ...entry,
+      color: entry.s.color || pal[visibleIdx % pal.length],
+    }));
+
+    const hasAreaSeries = seriesEntries.some((entry) => Boolean(entry.s.area));
+
+    const appendBand = (entry) => {
+      const bandPts = entry.pts.filter((p) => p.lo !== null && p.hi !== null);
       if (bandPts.length > 1) {
-        const upper = bandPts.map((p, i) => `${i === 0 ? "M" : "L"}${sx(p.x).toFixed(1)},${sy(p.hi).toFixed(1)}`).join(" ");
-        const lower = bandPts.slice().reverse().map((p) => `L${sx(p.x).toFixed(1)},${sy(p.lo).toFixed(1)}`).join(" ");
-        svg.appendChild(svgEl("path", { d: `${upper} ${lower} Z`, fill: color, opacity: 0.16 }));
+        const upper = bandPts.map((p, i) => `${i === 0 ? "M" : "L"}${sx(p.x).toFixed(1)},${entry.sy(p.hi).toFixed(1)}`).join(" ");
+        const lower = bandPts.slice().reverse().map((p) => `L${sx(p.x).toFixed(1)},${entry.sy(p.lo).toFixed(1)}`).join(" ");
+        svg.appendChild(svgEl("path", { d: `${upper} ${lower} Z`, fill: entry.color, opacity: 0.16, "clip-path": clipUrl }));
       } else if (bandPts.length === 1 && bandPts[0].hi > bandPts[0].lo) {
         const bx = sx(bandPts[0].x).toFixed(1);
-        svg.appendChild(svgEl("line", { x1: bx, y1: sy(bandPts[0].hi).toFixed(1), x2: bx, y2: sy(bandPts[0].lo).toFixed(1), stroke: color, "stroke-width": 4, "stroke-linecap": "round", opacity: 0.28 }));
+        svg.appendChild(svgEl("line", { x1: bx, y1: entry.sy(bandPts[0].hi).toFixed(1), x2: bx, y2: entry.sy(bandPts[0].lo).toFixed(1), stroke: entry.color, "stroke-width": 4, "stroke-linecap": "round", opacity: 0.28, "clip-path": clipUrl }));
       }
+    };
+
+    const appendArea = (entry) => {
+      if (!entry.s.area) return;
+      const baseY = Math.min(pad.t + ih, Math.max(pad.t, entry.sy(0)));
+      const areaOpacity = isFiniteMetric(entry.s.areaOpacity)
+        ? Number(entry.s.areaOpacity)
+        : (isFiniteMetric(entry.s.fillOpacity)
+            ? Number(entry.s.fillOpacity)
+            : (isFiniteMetric(config.areaOpacity)
+                ? Number(config.areaOpacity)
+                : (isFiniteMetric(config.fillOpacity) ? Number(config.fillOpacity) : 0.22)));
+      for (const run of entry.runs) {
+        if (run.length <= 1) continue;
+        const topD = run.map((p, i) => `${i === 0 ? "M" : "L"}${sx(p.x).toFixed(1)},${entry.sy(p.y).toFixed(1)}`).join(" ");
+        const areaD = `${topD} L${sx(run[run.length - 1].x).toFixed(1)},${baseY.toFixed(1)} L${sx(run[0].x).toFixed(1)},${baseY.toFixed(1)} Z`;
+        svg.appendChild(svgEl("path", {
+          d: areaD,
+          fill: entry.color,
+          "fill-opacity": areaOpacity,
+          stroke: "none",
+          "clip-path": clipUrl,
+        }));
+      }
+    };
+
+    const appendStrokeAndLegend = (entry) => {
+      const { s, color, sy, rawPts, pts, runs } = entry;
       const dash = s.strokeDasharray !== undefined ? s.strokeDasharray : (s.dashed ? "4 3" : null);
       const sw = s.strokeWidth !== undefined ? s.strokeWidth : (s.dashed ? 1.5 : 2);
       const op = s.opacity !== undefined && s.opacity !== null ? Number(s.opacity) : null;
-      if (pts.length > 1) {
+      if (s.area) {
+        const segPaths = runs
+          .filter((r) => r.length > 1)
+          .map((r) => r.map((p, i) => `${i === 0 ? "M" : "L"}${sx(p.x).toFixed(1)},${sy(p.y).toFixed(1)}`).join(" "));
+        if (segPaths.length) {
+          svg.appendChild(svgEl("path", { d: segPaths.join(" "), fill: "none", stroke: color, "stroke-width": sw, "stroke-dasharray": dash, opacity: op, "clip-path": clipUrl }));
+        }
+      } else if (pts.length > 1) {
         const d = pts.map((p, i) => `${i === 0 ? "M" : "L"}${sx(p.x).toFixed(1)},${sy(p.y).toFixed(1)}`).join(" ");
-        svg.appendChild(svgEl("path", { d, fill: "none", stroke: color, "stroke-width": sw, "stroke-dasharray": dash, opacity: op }));
+        svg.appendChild(svgEl("path", { d, fill: "none", stroke: color, "stroke-width": sw, "stroke-dasharray": dash, opacity: op, "clip-path": clipUrl }));
       }
       rawPts.forEach((pt, pIdx) => {
         if (!isFiniteChartPoint(pt)) return;
@@ -1533,23 +3380,39 @@
           stroke: cardBg,
           "stroke-width": 1.5,
           opacity: op,
+          "clip-path": clipUrl,
         }));
       });
       const swatchStyle = dash
         ? `width:14px;height:0;border-top:2px ${dash.startsWith("2 ") || dash.startsWith("1.") ? "dotted" : "dashed"} ${color};background:transparent;border-radius:0${op !== null ? `;opacity:${op}` : ""}`
         : `background:${color}${op !== null ? `;opacity:${op}` : ""}`;
       legend.appendChild(el("span", { className: "legend-item" }, [el("span", { className: "legend-swatch", style: swatchStyle }), s.label]));
-    });
+    };
+
+    if (hasAreaSeries) {
+      seriesEntries.forEach((entry) => {
+        appendBand(entry);
+        appendArea(entry);
+      });
+      seriesEntries.forEach(appendStrokeAndLegend);
+    } else {
+      seriesEntries.forEach((entry) => {
+        appendBand(entry);
+        appendStrokeAndLegend(entry);
+      });
+    }
 
     if (sloVal !== null) {
-      const sloColor = (rawSloCfg && rawSloCfg.color) || "#ef5350";
+      const sloColor = (rawSloCfg && rawSloCfg.color) || thresholdColor;
       const sy = syL(sloVal);
+      const sloFmt = (rawSloCfg && typeof rawSloCfg.formatValue === "function" ? rawSloCfg.formatValue : null)
+        || (typeof config.sloFormatValue === "function" ? config.sloFormatValue : msFmt);
       const sloText = config.sloLabel !== undefined
         ? config.sloLabel
-        : (rawSloCfg && rawSloCfg.label !== undefined ? rawSloCfg.label : `SLO: ${msFmt(sloVal)}`);
+        : (rawSloCfg && rawSloCfg.label !== undefined ? rawSloCfg.label : `SLO: ${sloFmt(sloVal)}`);
       const sloLegend = config.sloLegendLabel !== undefined
         ? config.sloLegendLabel
-        : (rawSloCfg && rawSloCfg.legendLabel !== undefined ? rawSloCfg.legendLabel : `SLO (${msFmt(sloVal)})`);
+        : (rawSloCfg && rawSloCfg.legendLabel !== undefined ? rawSloCfg.legendLabel : `SLO (${sloFmt(sloVal)})`);
       svg.appendChild(
         svgEl("line", {
           x1: pad.l,
@@ -1569,7 +3432,7 @@
             {
               x: pad.l + iw - 4,
               y: Math.max(pad.t + 11, sy - 5),
-              fill: sloColor,
+              fill: svgLabelInk(sloColor),
               "font-size": 10,
               "font-weight": 600,
               "text-anchor": "end",
@@ -1592,7 +3455,7 @@
     }
 
     if (refLine) {
-      const refColor = refLine.color || PALETTE[2];
+      const refColor = refLine.color || thresholdColor;
       const sy = syL(Number(refLine.value));
       svg.appendChild(
         svgEl("line", {
@@ -1613,7 +3476,7 @@
             {
               x: pad.l + iw - 4,
               y: Math.max(pad.t + 11, sy - 5),
-              fill: refColor,
+              fill: svgLabelInk(refColor),
               "font-size": 10,
               "font-weight": 600,
               "text-anchor": "end",
@@ -1636,27 +3499,34 @@
     const crosshair = svgEl("line", { x1: pad.l, y1: pad.t, x2: pad.l, y2: pad.t + ih, stroke: cssVar("--accent"), "stroke-width": 1, "stroke-dasharray": "3 3", visibility: "hidden" });
     svg.appendChild(crosshair);
 
-    const updateCrosshair = (ratio) => {
-      if (ratio === null || ratio < 0 || ratio > 1) {
+    const updateCrosshair = (ratio, t) => {
+      if (ratio === null || ratio === undefined) {
         crosshair.setAttribute("visibility", "hidden");
         return;
       }
-      const cx = pad.l + ratio * iw;
+      const span = vMax - vMin;
+      const localRatio = Number.isFinite(t) && span > 0 ? (t - vMin) / span : ratio;
+      if (!Number.isFinite(localRatio) || localRatio < 0 || localRatio > 1) {
+        crosshair.setAttribute("visibility", "hidden");
+        return;
+      }
+      const cx = pad.l + localRatio * iw;
       crosshair.setAttribute("x1", cx.toFixed(1));
       crosshair.setAttribute("x2", cx.toFixed(1));
       crosshair.setAttribute("visibility", "visible");
     };
     registerCrosshairSubscriber(container, updateCrosshair);
-    if (state.crosshairXRatio !== null) updateCrosshair(state.crosshairXRatio);
+    if (state.crosshairXRatio !== null) updateCrosshair(state.crosshairXRatio, state.crosshairTime);
 
-    const overlay = svgEl("rect", { x: pad.l, y: pad.t, width: iw, height: ih, fill: "transparent", style: "cursor:crosshair" });
+    const overlay = svgEl("rect", { x: pad.l, y: pad.t, width: iw, height: ih, fill: "transparent", style: "cursor:inherit" });
     overlay.addEventListener("mousemove", (evt) => {
+      if (ctrl.isDragging) return;
       const rect = svg.getBoundingClientRect();
       if (!rect || !rect.width) return;
       const relX = ((evt.clientX - rect.left) / rect.width) * width;
       const ratio = Math.min(1, Math.max(0, (relX - pad.l) / iw));
-      broadcastCrosshair(ratio);
-      const t = minX + ratio * (maxX - minX);
+      const t = vMin + ratio * (vMax - vMin);
+      broadcastCrosshair(ratio, t);
       const lines = [`t = ${fmtDec(t)}s`];
       for (const s of config.series || []) {
         const pts = (s.points || []).filter(isFiniteChartPoint);
@@ -1681,15 +3551,25 @@
           lines.push(`${s.label}: ${formattedY}${band}`);
         }
       }
+      if (typeof config.extraTooltipLines === "function") {
+        const extra = config.extraTooltipLines(t);
+        if (Array.isArray(extra)) {
+          for (const line of extra) {
+            if (line) lines.push(String(line));
+          }
+        }
+      }
       showTip(evt, lines.join("\n"));
     });
     overlay.addEventListener("mouseleave", () => {
-      broadcastCrosshair(null);
+      broadcastCrosshair(null, null);
       hideTip();
     });
     svg.appendChild(overlay);
-    container.replaceChildren(svg, legend);
+    attachPlotZoom(svg, { pad, iw, ih, height, width, ctrl });
+    mountZoomChartNodes(container, svg, legend, buildZoomBar(ctrl));
     });
+    return mountHandle;
   }
 
   function StackedAreaChart(host, opts) {
@@ -1752,57 +3632,90 @@
     }
     const maxL = config.yMax !== undefined ? Math.max(minL + 1e-6, config.yMax) : (rawMaxL > minL ? rawMaxL * 1.12 : minL + 1);
 
-    const sy = (y) => {
-      const clampedY = config.yMax !== undefined ? Math.min(maxL, Math.max(minL, y)) : Math.max(minL, y);
-      return pad.t + ih - ((clampedY - minL) / (maxL - minL)) * ih;
-    };
+    cleanupChartContainer(host);
+    let mountHandle = null;
+    const ctrl = createSvgTimeZoom(host, {
+      fullMin: minX,
+      fullMax: maxX,
+      syncGroup: config.syncGroup,
+      onChange: () => {
+        if (mountHandle && typeof mountHandle.render === "function") mountHandle.render();
+      },
+    });
 
-    return mountResponsiveChart(host, { minWidth: 280, fallbackWidth: 560 }, (width) => {
+    mountHandle = mountResponsiveChart(host, { minWidth: 280, fallbackWidth: 560, zoomCtrl: ctrl }, (width) => {
       const iw = width - pad.l - pad.r;
-      const sx = (x) => pad.l + ((x - minX) / (maxX - minX)) * iw;
+      const vMin = ctrl.activeMin;
+      const vMax = ctrl.activeMax;
+      const isZoomed = ctrl.isZoomed;
+
+      const activeTimeline = isZoomed
+        ? slicePointsWithPadding(timeline, vMin, vMax, (r) => r.x)
+        : timeline;
+      const activeValidRows = isZoomed ? activeTimeline.filter((r) => !r.isGap) : validRows;
+      let curMaxL = maxL;
+      if (isZoomed && config.yMax === undefined && activeValidRows.length) {
+        let zRawMaxL = Math.max(0, ...activeValidRows.map((r) => r.total));
+        if (isFiniteMetric(config.sloLine)) zRawMaxL = Math.max(zRawMaxL, Number(config.sloLine));
+        curMaxL = zRawMaxL > minL ? zRawMaxL * 1.12 : minL + 1;
+      }
+
+      const sy = (y) => {
+        const clampedY = config.yMax !== undefined ? Math.min(curMaxL, Math.max(minL, y)) : Math.max(minL, y);
+        return pad.t + ih - ((clampedY - minL) / (curMaxL - minL)) * ih;
+      };
+      const sx = (x) => pad.l + ((x - vMin) / (vMax - vMin)) * iw;
       const svg = svgEl("svg", { viewBox: `0 0 ${width} ${height}`, width: "100%", height, style: "display:block" });
+      const clipId = "lens-clip-" + (++svgClipSeq);
+      const clipUrl = `url(#${clipId})`;
+      appendPlotClipPath(svg, clipId, pad.l, pad.t, iw, ih);
     const gridColor = cssVar("--border");
     const muted = cssVar("--text-muted");
-    const cardBg = cssVar("--bg-card") || "#171f2c";
+    const cardBg = activeCardBg();
+    const pal = activePalette();
+    const thresholdColor = activeThresholdColor();
 
     renderPhaseBoundaries(svg, {
       width,
       pad,
       iw,
       ih,
-      minX,
-      maxX,
+      minX: vMin,
+      maxX: vMax,
       sx,
       muted,
       warmupEnd: config.warmupEnd,
       drainStart: config.drainStart,
       windowMode: state.windowMode,
+      clipId,
     });
 
     const yTicks = Array.isArray(config.yTicks) && config.yTicks.length
       ? config.yTicks
-      : [0, 1, 2, 3, 4].map((i) => minL + ((maxL - minL) * i) / 4);
+      : [0, 1, 2, 3, 4].map((i) => minL + ((curMaxL - minL) * i) / 4);
     for (const yVal of yTicks) {
       const y = sy(yVal);
-      const yLabel = typeof config.yAxisFormat === "function" ? config.yAxisFormat(yVal, maxL) : axisNum(yVal, maxL);
+      const yLabel = typeof config.yAxisFormat === "function" ? config.yAxisFormat(yVal, curMaxL) : axisNum(yVal, curMaxL);
       svg.appendChild(svgEl("line", { x1: pad.l, y1: y, x2: pad.l + iw, y2: y, stroke: gridColor, "stroke-width": 0.8 }));
       svg.appendChild(svgEl("text", { x: pad.l - 6, y: y + 4, fill: muted, "font-size": 10, "text-anchor": "end" }, [document.createTextNode(yLabel)]));
     }
     for (let i = 0; i <= 4; i++) {
-      const xVal = minX + ((maxX - minX) * i) / 4;
+      const xVal = vMin + ((vMax - vMin) * i) / 4;
       const x = sx(xVal);
-      const xTick = typeof config.xFormat === "function" ? config.xFormat(xVal) : `${Math.round(xVal)}s`;
+      const xTick = typeof config.xFormat === "function"
+        ? config.xFormat(xVal)
+        : (isZoomed && (vMax - vMin) < 10 ? `${fmtDec(xVal)}s` : `${Math.round(xVal)}s`);
       svg.appendChild(svgEl("text", { x, y: height - 8, fill: muted, "font-size": 10, "text-anchor": "middle" }, [document.createTextNode(xTick)]));
     }
 
     if (isFiniteMetric(config.sloLine)) {
       const sySlo = sy(Number(config.sloLine));
-      svg.appendChild(svgEl("line", { x1: pad.l, y1: sySlo, x2: pad.l + iw, y2: sySlo, stroke: "#ef5350", "stroke-dasharray": "5 4", "stroke-width": 1.2 }));
+      svg.appendChild(svgEl("line", { x1: pad.l, y1: sySlo, x2: pad.l + iw, y2: sySlo, stroke: thresholdColor, "stroke-dasharray": "5 4", "stroke-width": 1.2, "data-slo-line": "true" }));
     }
 
     const segments = [];
     let currentSeg = [];
-    for (const row of timeline) {
+    for (const row of activeTimeline) {
       if (row.isGap) {
         if (currentSeg.length) {
           segments.push(currentSeg);
@@ -1823,7 +3736,7 @@
         const barX = Math.min(pad.l + iw - barW, Math.max(pad.l, cx - barW / 2));
         const dotX = barX + barW / 2;
         seriesList.forEach((s, sIdx) => {
-          const color = s.color || PALETTE[sIdx % PALETTE.length];
+          const color = s.color || pal[sIdx % pal.length];
           const layer = row.layers[sIdx];
           const yTop = sy(layer.y1);
           const yBot = sy(layer.y0);
@@ -1838,6 +3751,7 @@
               "fill-opacity": fillOpacity,
               stroke: color,
               "stroke-width": 1.25,
+              "clip-path": clipUrl,
             }));
           }
           if (layer.val > 0 || (sIdx === 0 && row.total === 0)) {
@@ -1848,6 +3762,7 @@
               fill: color,
               stroke: cardBg,
               "stroke-width": 1.5,
+              "clip-path": clipUrl,
             }));
           }
         });
@@ -1856,7 +3771,7 @@
         seriesList.forEach((s, sIdx) => {
           const layerHasData = seg.some((r) => r.layers[sIdx].val > 0);
           if (!layerHasData && !(sIdx === 0 && segAllZero)) return;
-          const color = s.color || PALETTE[sIdx % PALETTE.length];
+          const color = s.color || pal[sIdx % pal.length];
           const topD = seg.map((r, i) => `${i === 0 ? "M" : "L"}${sx(r.x).toFixed(1)},${sy(r.layers[sIdx].y1).toFixed(1)}`).join(" ");
           const botD = seg.slice().reverse().map((r) => `L${sx(r.x).toFixed(1)},${sy(r.layers[sIdx].y0).toFixed(1)}`).join(" ");
           svg.appendChild(svgEl("path", {
@@ -1864,6 +3779,7 @@
             fill: color,
             "fill-opacity": fillOpacity,
             stroke: "none",
+            "clip-path": clipUrl,
           }));
           svg.appendChild(svgEl("path", {
             d: topD,
@@ -1873,6 +3789,7 @@
             "stroke-linejoin": "round",
             "stroke-linecap": "round",
             "stroke-dasharray": s.dashed ? "4 3" : null,
+            "clip-path": clipUrl,
           }));
         });
       }
@@ -1880,25 +3797,31 @@
 
     const legend = el("div", { className: "chart-legend" });
     seriesList.forEach((s, idx) => {
-      const color = s.color || PALETTE[idx % PALETTE.length];
+      const color = s.color || pal[idx % pal.length];
       legend.appendChild(el("span", { className: "legend-item" }, [el("span", { className: "legend-swatch", style: `background:${color}` }), s.label]));
     });
 
     const crosshair = svgEl("line", { x1: pad.l, y1: pad.t, x2: pad.l, y2: pad.t + ih, stroke: cssVar("--accent"), "stroke-width": 1, "stroke-dasharray": "3 3", visibility: "hidden" });
     svg.appendChild(crosshair);
 
-    const updateCrosshair = (ratio) => {
-      if (ratio === null || ratio < 0 || ratio > 1) {
+    const updateCrosshair = (ratio, t) => {
+      if (ratio === null || ratio === undefined) {
         crosshair.setAttribute("visibility", "hidden");
         return;
       }
-      const cx = pad.l + ratio * iw;
+      const span = vMax - vMin;
+      const localRatio = Number.isFinite(t) && span > 0 ? (t - vMin) / span : ratio;
+      if (!Number.isFinite(localRatio) || localRatio < 0 || localRatio > 1) {
+        crosshair.setAttribute("visibility", "hidden");
+        return;
+      }
+      const cx = pad.l + localRatio * iw;
       crosshair.setAttribute("x1", cx.toFixed(1));
       crosshair.setAttribute("x2", cx.toFixed(1));
       crosshair.setAttribute("visibility", "visible");
     };
     registerCrosshairSubscriber(host, updateCrosshair);
-    if (state.crosshairXRatio !== null) updateCrosshair(state.crosshairXRatio);
+    if (state.crosshairXRatio !== null) updateCrosshair(state.crosshairXRatio, state.crosshairTime);
 
     const formatStackedValue = (v) => {
       if (typeof config.yFormat === "function") return config.yFormat(v);
@@ -1907,14 +3830,15 @@
       return config.yUnit ? `${fmtDec(v)} ${config.yUnit}` : fmtDec(v);
     };
 
-    const overlay = svgEl("rect", { x: pad.l, y: pad.t, width: iw, height: ih, fill: "transparent", style: "cursor:crosshair" });
+    const overlay = svgEl("rect", { x: pad.l, y: pad.t, width: iw, height: ih, fill: "transparent", style: "cursor:inherit" });
     overlay.addEventListener("mousemove", (evt) => {
+      if (ctrl.isDragging) return;
       const rect = svg.getBoundingClientRect();
       if (!rect || !rect.width) return;
       const relX = ((evt.clientX - rect.left) / rect.width) * width;
       const ratio = Math.min(1, Math.max(0, (relX - pad.l) / iw));
-      broadcastCrosshair(ratio);
-      const t = minX + ratio * (maxX - minX);
+      const t = vMin + ratio * (vMax - vMin);
+      broadcastCrosshair(ratio, t);
       let best = null;
       let bestDist = Infinity;
       for (const row of validRows) {
@@ -1928,18 +3852,20 @@
       const headerText = typeof config.xFormat === "function" ? config.xFormat(best.x) : `t = ${fmtDec(best.x)}s`;
       const items = seriesList.map((s, sIdx) => ({
         label: s.label,
-        color: s.color || PALETTE[sIdx % PALETTE.length],
+        color: s.color || pal[sIdx % pal.length],
         valueText: formatStackedValue(best.layers[sIdx].val),
       }));
       showStackedTip(evt, headerText, items, formatStackedValue(best.total));
     });
     overlay.addEventListener("mouseleave", () => {
-      broadcastCrosshair(null);
+      broadcastCrosshair(null, null);
       hideTip();
     });
     svg.appendChild(overlay);
-    host.replaceChildren(svg, legend);
+    attachPlotZoom(svg, { pad, iw, ih, height, width, ctrl });
+    mountZoomChartNodes(host, svg, legend, buildZoomBar(ctrl));
     });
+    return mountHandle;
   }
 
   function StackedBarAreaChart(container, config) {
@@ -1975,6 +3901,7 @@
       const svg = svgEl("svg", { viewBox: `0 0 ${width} ${height}`, width: "100%", height, style: "display:block" });
     const gridColor = cssVar("--border");
     const muted = cssVar("--text-muted");
+    const pal = activePalette();
 
     for (let i = 0; i <= 4; i++) {
       const yVal = (maxVal * i) / 4;
@@ -1996,7 +3923,7 @@
         const subW = Math.max(6, Math.min(28, (slotW * 0.72) / Math.max(1, segs.length)));
         const startX = cx - (subW * segs.length) / 2;
         segs.forEach((seg, sIdx) => {
-          const color = seg.color || PALETTE[sIdx % PALETTE.length];
+          const color = seg.color || pal[sIdx % pal.length];
           const opacity = isFiniteMetric(seg.opacity) ? Number(seg.opacity) : 1;
           if (!seenLegend.has(seg.label)) seenLegend.set(seg.label, { color, opacity });
           if (!isFiniteMetric(seg.value)) return;
@@ -2014,7 +3941,7 @@
         const barW = Math.max(10, Math.min(54, slotW * 0.58));
         let acc = 0;
         segs.forEach((seg, sIdx) => {
-          const color = seg.color || PALETTE[sIdx % PALETTE.length];
+          const color = seg.color || pal[sIdx % pal.length];
           const opacity = isFiniteMetric(seg.opacity) ? Number(seg.opacity) : 1;
           if (!seenLegend.has(seg.label)) seenLegend.set(seg.label, { color, opacity });
           if (!isFiniteMetric(seg.value)) return;
@@ -2079,6 +4006,7 @@
       return {
         label: s.label,
         color: s.color,
+        ...(isFiniteMetric(s.opacity) && Number(s.opacity) < 1 ? { opacity: Number(s.opacity) } : {}),
         valueText: `${fmtVal(val)}${unitSuffix} (${pct(p)})`,
       };
     });
@@ -2090,15 +4018,16 @@
       const val = Math.max(0, Number(s.value || 0));
       if (val <= 0 || total <= 0) return;
       const pctW = Math.min(100, Math.max(0, (val / total) * 100));
+      const opCss = isFiniteMetric(s.opacity) && Number(s.opacity) < 1 ? `;opacity:${Number(s.opacity)}` : "";
       const segNode = el("div", {
         className: "hbar-seg",
-        style: `width:${pctW.toFixed(3)}%;background:${s.color}`,
+        style: `width:${pctW.toFixed(3)}%;background:${s.color}${opCss}`,
       });
       track.appendChild(segNode);
     });
 
     track.addEventListener("mousemove", (evt) => {
-      showStackedTip(evt, (opts && opts.headerText) || "Breakdown", tipItems, (opts && opts.totalText) || `${fmtVal(total)}${unitSuffix}`);
+      showStackedTip(evt, (opts && opts.headerText) || "Breakdown", tipItems, (opts && opts.totalText) || `${fmtVal(total)}${unitSuffix}`, opts && opts.noteText ? opts.noteText : undefined);
     });
     track.addEventListener("mouseleave", hideTip);
     wrap.appendChild(track);
@@ -2119,12 +4048,13 @@
     return el(
       "div",
       { className: "chart-legend" },
-      (segments || []).map((s) =>
-        el("span", { className: "legend-item" }, [
-          el("span", { className: "legend-swatch", style: `background:${s.color}` }),
+      (segments || []).map((s) => {
+        const opCss = isFiniteMetric(s.opacity) && Number(s.opacity) < 1 ? `;opacity:${Number(s.opacity)}` : "";
+        return el("span", { className: "legend-item" }, [
+          el("span", { className: "legend-swatch", style: `background:${s.color}${opCss}` }),
           s.label,
-        ])
-      )
+        ]);
+      })
     );
   }
 
@@ -2956,13 +4886,20 @@
 
   const SATURATION_STATES = ["healthy", "queueing", "kv_pressure", "evicting", "error"];
   const SATURATION_STATE_META = {
-    healthy: { label: "Healthy", color: STATUS_COLORS.healthy, badgeClass: "good", rank: 0 },
-    queueing: { label: "Queueing", color: STATUS_COLORS.queueing, badgeClass: "warn", rank: 1 },
-    kv_pressure: { label: "KV Pressure", color: STATUS_COLORS.kv_pressure, badgeClass: "pressure", rank: 2 },
-    evicting: { label: "Evicting", color: STATUS_COLORS.evicting, badgeClass: "crit", rank: 3 },
-    error: { label: "Error", color: STATUS_COLORS.error, badgeClass: "crit", rank: 4 },
-    unknown: { label: "Unknown", color: STATUS_COLORS.unknown, badgeClass: "", rank: -1 },
+    healthy: { label: "Healthy", badgeClass: "good", rank: 0 },
+    queueing: { label: "Queueing", badgeClass: "warn", rank: 1 },
+    kv_pressure: { label: "KV Pressure", badgeClass: "pressure", rank: 2 },
+    evicting: { label: "Evicting", badgeClass: "crit", rank: 3 },
+    error: { label: "Error", badgeClass: "crit", rank: 4 },
+    unknown: { label: "Unknown", badgeClass: "", rank: -1 },
   };
+  function saturationStateMeta(statusKey) {
+    const key = SATURATION_STATE_META[statusKey] ? statusKey : "unknown";
+    const statusColors = activeStatusColors();
+    return Object.assign({}, SATURATION_STATE_META[key], {
+      color: statusColors[key] || statusColors.unknown,
+    });
+  }
   const ENGINE_ROLE_ORDER = ["prefill", "decode", "worker", "workers"];
 
   function normalizeSaturationStatus(raw) {
@@ -2998,26 +4935,131 @@
     return `${fmtDec(s)}–${fmtDec(e)}s`;
   }
 
-  function normalizeTimelineBuckets(raw) {
+  function formatBucketClientFailedLine(failed, totalRequests, errorRatePct) {
+    const f = isFiniteMetric(failed) ? Math.max(0, Number(failed)) : 0;
+    const hasTotal = isFiniteMetric(totalRequests) && Number(totalRequests) > 0;
+    if (hasTotal) {
+      const tot = Number(totalRequests);
+      const ratePct = isFiniteMetric(errorRatePct) ? Number(errorRatePct) : (100 * f / tot);
+      return `Client Failed in Bucket: ${intFmt(f)} / ${intFmt(tot)} (${pct(ratePct)})`;
+    }
+    return `Client Failed in Bucket: ${intFmt(f)}`;
+  }
+
+  function summarizeNormalizedBucketCounts(buckets) {
+    let totalRequests = 0;
+    let failedRequests = 0;
+    let hasTotal = false;
+    let hasFailed = false;
+    for (const b of buckets || []) {
+      const roles = (b && b.roles) || {};
+      let bucketTotal = null;
+      let bucketFailed = null;
+      for (const info of Object.values(roles)) {
+        if (!info || typeof info !== "object") continue;
+        if (isFiniteMetric(info.total_requests)) {
+          const t = Math.max(0, Number(info.total_requests));
+          bucketTotal = bucketTotal === null ? t : Math.max(bucketTotal, t);
+          hasTotal = true;
+        }
+        if (isFiniteMetric(info.failed_requests)) {
+          const f = Math.max(0, Number(info.failed_requests));
+          bucketFailed = bucketFailed === null ? f : Math.max(bucketFailed, f);
+          hasFailed = true;
+        }
+      }
+      if (bucketTotal !== null) totalRequests += bucketTotal;
+      if (bucketFailed !== null) failedRequests += bucketFailed;
+    }
+    return {
+      totalRequests: hasTotal ? totalRequests : 0,
+      failedRequests: hasFailed ? failedRequests : 0,
+      hasTotal,
+      hasFailed,
+    };
+  }
+
+  function isGenuineBucketErrorSaturation(info, runErrorRatePct) {
+    if (!info || typeof info !== "object") return false;
+    const failed = isFiniteMetric(info.failed_requests) ? Math.max(0, Number(info.failed_requests)) : 0;
+    if (failed < 2) return false;
+    if (info.error_rate_pct !== null && info.error_rate_pct !== undefined && isFiniteMetric(info.error_rate_pct)) {
+      return Number(info.error_rate_pct) >= 50;
+    }
+    if (info.total_requests !== null && info.total_requests !== undefined && isFiniteMetric(info.total_requests) && Number(info.total_requests) > 0) {
+      return (failed / Number(info.total_requests)) >= 0.5;
+    }
+    return runErrorRatePct >= 50;
+  }
+
+  function healNonOutageStatus(role, info) {
+    const low = String(role || "").toLowerCase();
+    if (low === "epp" || low === "client" || low === "runner") {
+      return "healthy";
+    }
+    const preemptions = isFiniteMetric(info.preemptions) ? Math.max(0, Number(info.preemptions)) : 0;
+    if (preemptions > 0) return "evicting";
+    const kvPct = clampPct(info.kv_cache_pct);
+    if (kvPct !== null && kvPct >= 90) return "kv_pressure";
+    const waiting = isFiniteMetric(info.waiting) ? Math.max(0, Number(info.waiting)) : 0;
+    if (waiting > 0) return "queueing";
+    return "healthy";
+  }
+
+  function buildNormalizedBucketCell(info, bucket, role) {
+    const rawTotal = info.total_requests ?? info.requests ?? (bucket && (bucket.total_requests ?? bucket.requests)) ?? null;
+    const rawErrRate = info.error_rate_pct ?? (bucket && bucket.error_rate_pct) ?? null;
+    const roleLow = String(role || info.role || "").toLowerCase();
+    const isEngineRole = roleLow !== "" && !["epp", "client", "runner"].includes(roleLow);
+    let running = isFiniteMetric(info.running) ? Number(info.running) : null;
+    let waiting = isFiniteMetric(info.waiting) ? Number(info.waiting) : null;
+    let runningMean = isFiniteMetric(info.running_mean) ? Number(info.running_mean) : null;
+    let waitingMean = isFiniteMetric(info.waiting_mean) ? Number(info.waiting_mean) : null;
+    let runningSource = typeof info.running_source === "string" && info.running_source ? info.running_source : null;
+    const isLegacyUnversioned = isEngineRole
+      && info.running_mean == null
+      && info.waiting_mean == null
+      && info.running_source == null;
+    if (isLegacyUnversioned) {
+      if (running !== null && running > 0 && running < 1) {
+        runningMean = running;
+        running = Math.ceil(running);
+        runningSource = "legacy_healed";
+      }
+      if (waiting !== null && waiting > 0 && waiting < 1) {
+        waitingMean = waiting;
+        waiting = Math.ceil(waiting);
+      }
+    }
+    return {
+      status: normalizeSaturationStatus(info.status ?? info.state),
+      running,
+      waiting,
+      running_mean: runningMean,
+      waiting_mean: waitingMean,
+      running_source: runningSource,
+      kv_cache_pct: info.kv_cache_pct ?? info.kv_pct ?? null,
+      prefix_hit_pct: info.prefix_hit_pct ?? null,
+      preemptions: info.preemptions ?? 0,
+      failed_requests: info.failed_requests ?? info.client_failed_requests ?? info.failed ?? 0,
+      total_requests: isFiniteMetric(rawTotal) ? Math.max(0, Number(rawTotal)) : null,
+      error_rate_pct: isFiniteMetric(rawErrRate) ? Math.max(0, Number(rawErrRate)) : null,
+    };
+  }
+
+  function normalizeTimelineBuckets(raw, opts) {
     if (!Array.isArray(raw) || !raw.length) return [];
     const first = raw.find((item) => item && typeof item === "object");
     if (!first) return [];
+    let buckets;
     if (first.roles && typeof first.roles === "object") {
-      return raw
+      buckets = raw
         .filter((b) => b && typeof b === "object" && b.roles && typeof b.roles === "object")
         .map((b, idx) => {
           const normRoles = {};
           for (const [role, info] of Object.entries(b.roles)) {
             if (!info || typeof info !== "object") continue;
-            normRoles[role] = {
-              status: normalizeSaturationStatus(info.status ?? info.state),
-              running: info.running ?? null,
-              waiting: info.waiting ?? null,
-              kv_cache_pct: info.kv_cache_pct ?? info.kv_pct ?? null,
-              prefix_hit_pct: info.prefix_hit_pct ?? null,
-              preemptions: info.preemptions ?? 0,
-              failed_requests: info.failed_requests ?? info.failed ?? 0,
-            };
+            normRoles[role] = buildNormalizedBucketCell(info, b, role);
           }
           const bIdx = isFiniteMetric(b.bucket_index) ? Number(b.bucket_index) : idx;
           const startS = isFiniteMetric(b.start_seconds) ? Number(b.start_seconds) : bIdx * 5;
@@ -3030,59 +5072,89 @@
           };
         })
         .sort((a, b) => (a.bucket_index - b.bucket_index) || (a.start_seconds - b.start_seconds));
+    } else {
+      const byIdx = new Map();
+      raw.forEach((cell, idx) => {
+        if (!cell || typeof cell !== "object") return;
+        const bIdx = isFiniteMetric(cell.bucket_index) ? Number(cell.bucket_index) : idx;
+        const key = cell.bucket_index !== undefined && cell.bucket_index !== null
+          ? String(cell.bucket_index)
+          : `${isFiniteMetric(cell.start_seconds) ? Number(cell.start_seconds) : idx}:${isFiniteMetric(cell.end_seconds) ? Number(cell.end_seconds) : idx}`;
+        if (!byIdx.has(key)) {
+          const startS = isFiniteMetric(cell.start_seconds) ? Number(cell.start_seconds) : bIdx * 5;
+          const endS = isFiniteMetric(cell.end_seconds) ? Math.max(startS, Number(cell.end_seconds)) : startS + 5;
+          byIdx.set(key, {
+            bucket_index: bIdx,
+            start_seconds: startS,
+            end_seconds: endS,
+            roles: {},
+          });
+        }
+        const entry = byIdx.get(key);
+        const role = cell.role || "worker";
+        entry.roles[role] = buildNormalizedBucketCell(cell, null, role);
+      });
+      buckets = Array.from(byIdx.values()).sort((a, b) => (a.bucket_index - b.bucket_index) || (a.start_seconds - b.start_seconds));
     }
 
-    const byIdx = new Map();
-    raw.forEach((cell, idx) => {
-      if (!cell || typeof cell !== "object") return;
-      const bIdx = isFiniteMetric(cell.bucket_index) ? Number(cell.bucket_index) : idx;
-      const key = cell.bucket_index !== undefined && cell.bucket_index !== null
-        ? String(cell.bucket_index)
-        : `${isFiniteMetric(cell.start_seconds) ? Number(cell.start_seconds) : idx}:${isFiniteMetric(cell.end_seconds) ? Number(cell.end_seconds) : idx}`;
-      if (!byIdx.has(key)) {
-        const startS = isFiniteMetric(cell.start_seconds) ? Number(cell.start_seconds) : bIdx * 5;
-        const endS = isFiniteMetric(cell.end_seconds) ? Math.max(startS, Number(cell.end_seconds)) : startS + 5;
-        byIdx.set(key, {
-          bucket_index: bIdx,
-          start_seconds: startS,
-          end_seconds: endS,
-          roles: {},
-        });
+    const config = opts || {};
+    const bucketCounts = summarizeNormalizedBucketCounts(buckets);
+    const runTotalRequests = isFiniteMetric(config.runTotalRequests)
+      ? Math.max(0, Number(config.runTotalRequests))
+      : bucketCounts.totalRequests;
+    const runFailedRequests = isFiniteMetric(config.runFailedRequests)
+      ? Math.max(0, Number(config.runFailedRequests))
+      : bucketCounts.failedRequests;
+    const runErrorRatePct = runTotalRequests > 0
+      ? (100 * runFailedRequests) / runTotalRequests
+      : (runFailedRequests > 0 ? 100 : 0);
+
+    for (const b of buckets) {
+      for (const [role, info] of Object.entries(b.roles || {})) {
+        if (!info || typeof info !== "object") continue;
+        if (info.status === "error" && !isGenuineBucketErrorSaturation(info, runErrorRatePct)) {
+          info.status = healNonOutageStatus(role, info);
+        }
       }
-      const entry = byIdx.get(key);
-      const role = cell.role || "worker";
-      entry.roles[role] = {
-        status: normalizeSaturationStatus(cell.state ?? cell.status),
-        running: cell.running ?? null,
-        waiting: cell.waiting ?? null,
-        kv_cache_pct: cell.kv_cache_pct ?? cell.kv_pct ?? null,
-        prefix_hit_pct: cell.prefix_hit_pct ?? null,
-        preemptions: cell.preemptions ?? 0,
-        failed_requests: cell.failed_requests ?? cell.failed ?? 0,
-      };
-    });
-    return Array.from(byIdx.values()).sort((a, b) => (a.bucket_index - b.bucket_index) || (a.start_seconds - b.start_seconds));
+    }
+    return buckets;
   }
 
   function summarizeEppHealth(buckets, eppRole) {
-    let totalFailed = 0;
     let errBuckets = 0;
+    let errBucketFailed = 0;
     for (const b of buckets) {
       const info = (b.roles || {})[eppRole];
       if (!info) continue;
-      const failed = isFiniteMetric(info.failed_requests) ? Math.max(0, Number(info.failed_requests)) : 0;
-      totalFailed += failed;
-      if (normalizeSaturationStatus(info.status ?? info.state) === "error" || failed > 0) {
+      if (normalizeSaturationStatus(info.status ?? info.state) === "error") {
         errBuckets += 1;
+        const failed = isFiniteMetric(info.failed_requests) ? Math.max(0, Number(info.failed_requests)) : 0;
+        errBucketFailed += failed;
       }
     }
-    if (totalFailed > 0) {
-      return el("span", { className: "badge crit", "data-epp-health": "failed", textContent: `EPP Router: ${intFmt(totalFailed)} failed` });
-    }
     if (errBuckets > 0) {
-      return el("span", { className: "badge crit", "data-epp-health": "error", textContent: `EPP Router: ${intFmt(errBuckets)} error` });
+      const text = errBucketFailed > 0
+        ? `EPP Router: ${intFmt(errBuckets)} error (${intFmt(errBucketFailed)} failed)`
+        : `EPP Router: ${intFmt(errBuckets)} error`;
+      return el("span", { className: "badge crit", "data-epp-health": "error", textContent: text });
     }
     return el("span", { className: "badge good", "data-epp-health": "healthy", textContent: "EPP Router: Healthy" });
+  }
+
+  function buildClientFailedBadge(runFailedRequests, runTotalRequests, runErrorRatePct) {
+    if (runTotalRequests > 0) {
+      const toneCls = runErrorRatePct >= 5 ? "crit" : "warn";
+      return el("span", {
+        className: `badge ${toneCls}`,
+        "data-client-failed": "true",
+        textContent: `Client Failed: ${intFmt(runFailedRequests)} / ${intFmt(runTotalRequests)} (${pct(runErrorRatePct)})`,
+      });
+    }
+    return el("span", {
+      className: "badge crit",
+      "data-client-failed": "true",
+      textContent: `Client Failed: ${intFmt(runFailedRequests)}`,
+    });
   }
 
   function RoleSaturationChartSVG(container, role, buckets, opts) {
@@ -3103,10 +5175,15 @@
         status,
         running: isFiniteMetric(info.running) ? Math.max(0, Number(info.running)) : null,
         waiting: isFiniteMetric(info.waiting) ? Math.max(0, Number(info.waiting)) : null,
+        running_mean: isFiniteMetric(info.running_mean) ? Math.max(0, Number(info.running_mean)) : null,
+        waiting_mean: isFiniteMetric(info.waiting_mean) ? Math.max(0, Number(info.waiting_mean)) : null,
+        running_source: typeof info.running_source === "string" && info.running_source ? info.running_source : null,
         kv_cache_pct: clampPct(info.kv_cache_pct ?? info.kv_pct),
         prefix_hit_pct: clampPct(info.prefix_hit_pct),
         preemptions: isFiniteMetric(info.preemptions) ? Math.max(0, Number(info.preemptions)) : 0,
         failed_requests: isFiniteMetric(info.failed_requests) ? Math.max(0, Number(info.failed_requests)) : 0,
+        total_requests: isFiniteMetric(info.total_requests) ? Math.max(0, Number(info.total_requests)) : null,
+        error_rate_pct: isFiniteMetric(info.error_rate_pct) ? Math.max(0, Number(info.error_rate_pct)) : null,
       };
     });
 
@@ -3121,7 +5198,7 @@
     }
     const rawMaxReq = reqVals.length ? Math.max(...reqVals) : 0;
     const minL = 0;
-    const maxL = rawMaxReq > 0 ? Math.max(1, rawMaxReq * 1.15) : 4;
+    const maxL = rawMaxReq > 0 ? Math.max(4, Math.ceil((rawMaxReq * 1.15) / 4) * 4) : 4;
     const minR = 0;
     const maxR = 100;
 
@@ -3129,24 +5206,57 @@
     const pad = phaseBoundaryPad(54, warmupEnd, drainStart, minX, maxX, "full");
     const ih = height - pad.t - pad.b;
 
-    const syL = (y) => pad.t + ih - ((Math.max(minL, y) - minL) / (maxL - minL)) * ih;
     const syR = (y) => pad.t + ih - ((Math.min(maxR, Math.max(minR, y)) - minR) / (maxR - minR)) * ih;
 
-    return mountResponsiveChart(container, { minWidth: 280, fallbackWidth: 560 }, (width) => {
+    cleanupChartContainer(container);
+    let mountHandle = null;
+    const ctrl = createSvgTimeZoom(container, {
+      fullMin: minX,
+      fullMax: maxX,
+      syncGroup: config.syncGroup,
+      onChange: () => {
+        if (mountHandle && typeof mountHandle.render === "function") mountHandle.render();
+      },
+    });
+
+    mountHandle = mountResponsiveChart(container, { minWidth: 280, fallbackWidth: 560, zoomCtrl: ctrl }, (width) => {
       const iw = width - pad.l - pad.r;
-      const sx = (x) => pad.l + ((x - minX) / (maxX - minX)) * iw;
+      const vMin = ctrl.activeMin;
+      const vMax = ctrl.activeMax;
+      const isZoomed = ctrl.isZoomed;
+      const activeRows = isZoomed ? slicePointsWithPadding(rows, vMin, vMax, (r) => r.mid) : rows;
+      const zoneRows = isZoomed ? rows.filter((r) => r.end >= vMin && r.start <= vMax) : rows;
+      let curMaxL = maxL;
+      if (isZoomed) {
+        const zReqVals = [];
+        for (const r of activeRows) {
+          if (r.running !== null) zReqVals.push(r.running);
+          if (r.waiting !== null) zReqVals.push(r.waiting);
+        }
+        const zRawMaxReq = zReqVals.length ? Math.max(...zReqVals) : 0;
+        curMaxL = zRawMaxReq > 0 ? Math.max(4, Math.ceil((zRawMaxReq * 1.15) / 4) * 4) : 4;
+      }
+      const syL = (y) => pad.t + ih - ((Math.max(minL, y) - minL) / (curMaxL - minL)) * ih;
+      const sx = (x) => pad.l + ((x - vMin) / (vMax - vMin)) * iw;
       const svg = svgEl("svg", { viewBox: `0 0 ${width} ${height}`, width: "100%", height, style: "display:block" });
+      const clipId = "lens-clip-" + (++svgClipSeq);
+      const clipUrl = `url(#${clipId})`;
+      appendPlotClipPath(svg, clipId, pad.l, pad.t, iw, ih);
     const gridColor = cssVar("--border");
     const muted = cssVar("--text-muted");
-    const cardBg = cssVar("--bg-card") || "#171f2c";
+    const cardBg = activeCardBg();
+    const pal = activePalette();
+    const linePal = activeLinePalette();
+    const statusColors = activeStatusColors();
+    const thresholdColor = activeThresholdColor();
 
     // Shaded saturation zone rectangles for non-healthy buckets behind curves
-    for (const r of rows) {
+    for (const r of zoneRows) {
       if (r.status === "healthy" || r.status === "unknown") continue;
       const x1 = sx(r.start);
       const x2 = sx(r.end);
       const zoneW = Math.max(2, x2 - x1);
-      const zoneColor = STATUS_COLORS[r.status] || STATUS_COLORS.unknown;
+      const zoneColor = statusColors[r.status] || statusColors.unknown;
       svg.appendChild(svgEl("rect", {
         x: x1.toFixed(1),
         y: pad.t,
@@ -3155,6 +5265,7 @@
         fill: zoneColor,
         opacity: 0.14,
         "data-saturation-zone": r.status,
+        "clip-path": clipUrl,
       }));
     }
 
@@ -3163,21 +5274,22 @@
       pad,
       iw,
       ih,
-      minX,
-      maxX,
+      minX: vMin,
+      maxX: vMax,
       sx,
       muted,
       warmupEnd,
       drainStart,
       windowMode: "full",
+      clipId,
     });
 
     // Left Y-axis gridlines & ticks (Requests)
     for (let i = 0; i <= 4; i++) {
-      const yVal = minL + ((maxL - minL) * i) / 4;
+      const yVal = minL + ((curMaxL - minL) * i) / 4;
       const y = syL(yVal);
       svg.appendChild(svgEl("line", { x1: pad.l, y1: y.toFixed(1), x2: pad.l + iw, y2: y.toFixed(1), stroke: gridColor, "stroke-width": 0.8 }));
-      svg.appendChild(svgEl("text", { x: pad.l - 6, y: (y + 4).toFixed(1), fill: muted, "font-size": 10, "text-anchor": "end" }, [document.createTextNode(axisNum(yVal, maxL))]));
+      svg.appendChild(svgEl("text", { x: pad.l - 6, y: (y + 4).toFixed(1), fill: muted, "font-size": 10, "text-anchor": "end" }, [document.createTextNode(axisNum(yVal, curMaxL))]));
     }
     svg.appendChild(svgEl("text", {
       transform: `translate(12 ${(pad.t + ih / 2).toFixed(1)}) rotate(-90)`,
@@ -3200,9 +5312,10 @@
 
     // X-axis ticks (Elapsed seconds)
     for (let i = 0; i <= 4; i++) {
-      const xVal = minX + ((maxX - minX) * i) / 4;
+      const xVal = vMin + ((vMax - vMin) * i) / 4;
       const x = sx(xVal);
-      svg.appendChild(svgEl("text", { x: x.toFixed(1), y: height - 8, fill: muted, "font-size": 10, "text-anchor": "middle" }, [document.createTextNode(Math.round(xVal) + "s")]));
+      const xLabel = isZoomed && (vMax - vMin) < 10 ? fmtDec(xVal) + "s" : Math.round(xVal) + "s";
+      svg.appendChild(svgEl("text", { x: x.toFixed(1), y: height - 8, fill: muted, "font-size": 10, "text-anchor": "middle" }, [document.createTextNode(xLabel)]));
     }
 
     // Horizontal dashed KV 90% threshold reference line on right axis
@@ -3212,7 +5325,7 @@
       y1: kv90Y.toFixed(1),
       x2: pad.l + iw,
       y2: kv90Y.toFixed(1),
-      stroke: STATUS_COLORS.kv_pressure,
+      stroke: thresholdColor,
       "stroke-dasharray": "5 4",
       "stroke-width": 1.3,
       "data-ref-line": "kv-90-threshold",
@@ -3220,7 +5333,7 @@
     svg.appendChild(svgEl("text", {
       x: pad.l + iw - 4,
       y: (kv90Y + 11).toFixed(1),
-      fill: STATUS_COLORS.kv_pressure,
+      fill: svgLabelInk(thresholdColor),
       "font-size": 10,
       "font-weight": 600,
       "text-anchor": "end",
@@ -3244,9 +5357,9 @@
           const lineD = s.map((p, idx) => `${idx === 0 ? "M" : "L"}${sx(p.x).toFixed(1)},${syFn(p.y).toFixed(1)}`).join(" ");
           if (withArea) {
             const areaD = `${lineD} L${sx(s[s.length - 1].x).toFixed(1)},${baseY.toFixed(1)} L${sx(s[0].x).toFixed(1)},${baseY.toFixed(1)} Z`;
-            svg.appendChild(svgEl("path", { d: areaD, fill: color, "fill-opacity": 0.16, stroke: "none" }));
+            svg.appendChild(svgEl("path", { d: areaD, fill: color, "fill-opacity": 0.16, stroke: "none", "clip-path": clipUrl }));
           }
-          svg.appendChild(svgEl("path", { d: lineD, fill: "none", stroke: color, "stroke-width": 2 }));
+          svg.appendChild(svgEl("path", { d: lineD, fill: "none", stroke: color, "stroke-width": 2, "clip-path": clipUrl }));
         } else {
           const p = s[0];
           const px = sx(p.x);
@@ -3260,6 +5373,7 @@
               fill: color,
               "fill-opacity": 0.16,
               stroke: "none",
+              "clip-path": clipUrl,
             }));
           }
           svg.appendChild(svgEl("circle", {
@@ -3269,14 +5383,15 @@
             fill: color,
             stroke: cardBg,
             "stroke-width": 1.5,
+            "clip-path": clipUrl,
           }));
         }
       }
     }
 
-    drawSeries(rows.map((r) => ({ x: r.mid, y: r.running })), syL, PALETTE[0], true);
-    drawSeries(rows.map((r) => ({ x: r.mid, y: r.waiting })), syL, PALETTE[1], true);
-    drawSeries(rows.map((r) => ({ x: r.mid, y: r.kv_cache_pct })), syR, PALETTE[2], false);
+    drawSeries(activeRows.map((r) => ({ x: r.mid, y: r.running })), syL, pal[0], true);
+    drawSeries(activeRows.map((r) => ({ x: r.mid, y: r.waiting })), syL, pal[1], true);
+    drawSeries(activeRows.map((r) => ({ x: r.mid, y: r.kv_cache_pct })), syR, linePal[2], false);
 
     const crosshair = svgEl("line", {
       x1: pad.l,
@@ -3290,18 +5405,20 @@
     });
     svg.appendChild(crosshair);
 
-    const overlay = svgEl("rect", { x: pad.l, y: pad.t, width: iw, height: ih, fill: "transparent", style: "cursor:crosshair" });
+    const overlay = svgEl("rect", { x: pad.l, y: pad.t, width: iw, height: ih, fill: "transparent", style: "cursor:inherit" });
     overlay.addEventListener("mousemove", (evt) => {
+      if (ctrl.isDragging) return;
       const rect = svg.getBoundingClientRect();
       if (!rect || !rect.width || !rows.length) return;
       const relX = ((evt.clientX - rect.left) / rect.width) * width;
       const ratio = Math.min(1, Math.max(0, (relX - pad.l) / iw));
-      const t = minX + ratio * (maxX - minX);
-      let active = rows.find((r) => t >= r.start && t <= r.end);
+      const t = vMin + ratio * (vMax - vMin);
+      const searchRows = activeRows.length ? activeRows : rows;
+      let active = searchRows.find((r) => t >= r.start && t <= r.end);
       if (!active) {
-        active = rows[0];
+        active = searchRows[0];
         let bestDist = Infinity;
-        for (const r of rows) {
+        for (const r of searchRows) {
           const d = Math.abs(r.mid - t);
           if (d < bestDist) {
             bestDist = d;
@@ -3312,16 +5429,39 @@
       const cx = sx(active.mid);
       crosshair.setAttribute("x1", cx.toFixed(1));
       crosshair.setAttribute("x2", cx.toFixed(1));
-      crosshair.setAttribute("visibility", "visible");
+      crosshair.setAttribute("visibility", cx >= pad.l && cx <= pad.l + iw ? "visible" : "hidden");
 
-      const meta = SATURATION_STATE_META[active.status] || SATURATION_STATE_META.unknown;
+      const meta = saturationStateMeta(active.status);
+      const showAvgActive = active.running !== null
+        && active.running_mean !== null
+        && Math.abs(active.running - active.running_mean) >= 0.05;
+      const showAvgWaiting = active.waiting !== null
+        && active.waiting_mean !== null
+        && Math.abs(active.waiting - active.waiting_mean) >= 0.05;
+      const runPart = showAvgActive
+        ? `Peak Running: ${num(active.running)} (Avg Active: ${num(active.running_mean)})`
+        : `Peak Running: ${num(active.running)}`;
+      const waitPart = showAvgWaiting
+        ? `Peak Waiting: ${num(active.waiting)} (Avg Waiting: ${num(active.waiting_mean)})`
+        : `Peak Waiting: ${num(active.waiting)}`;
+      const peakSourceLabel = active.running_source === "counter_reconciled"
+        ? "Server counter lower bound"
+        : (active.running_source === "burst_reconciled" ? "Arrival burst × server duration" : null);
       const tipLines = [
         `${formatRoleTitle(role)} · ${formatSecRange(active.start, active.end)}`,
         `Status: ${meta.label}`,
-        `Running: ${num(active.running, 1)} | Waiting: ${num(active.waiting, 1)}`,
-        `KV Cache: ${pct(active.kv_cache_pct)} | Prefix Cache Hit Rate: ${pct(active.prefix_hit_pct)}`,
-        `Preemptions: ${formatPreemptions(active.preemptions)} | Failed: ${intFmt(active.failed_requests)}`,
+        `${runPart} | ${waitPart}`,
       ];
+      if (peakSourceLabel) {
+        tipLines.push(`Peak Source: ${peakSourceLabel}`);
+      }
+      tipLines.push(
+        `KV Cache: ${pct(active.kv_cache_pct)} | Prefix Cache Hit Rate: ${pct(active.prefix_hit_pct)}`,
+        `Preemptions: ${formatPreemptions(active.preemptions)}`,
+      );
+      if (active.failed_requests > 0) {
+        tipLines.push(formatBucketClientFailedLine(active.failed_requests, active.total_requests, active.error_rate_pct));
+      }
       showTip(evt, tipLines.join("\n"));
     });
     overlay.addEventListener("mouseleave", () => {
@@ -3331,18 +5471,18 @@
     svg.appendChild(overlay);
 
     const legend = el("div", { className: "chart-legend" }, [
-      el("span", { className: "legend-item" }, [el("span", { className: "legend-swatch", style: `background:${PALETTE[0]}` }), "Running Requests"]),
-      el("span", { className: "legend-item" }, [el("span", { className: "legend-swatch", style: `background:${PALETTE[1]}` }), "Waiting Requests"]),
-      el("span", { className: "legend-item" }, [el("span", { className: "legend-swatch", style: `background:${PALETTE[2]}` }), "KV Cache Usage (%)"]),
+      el("span", { className: "legend-item" }, [el("span", { className: "legend-swatch", style: `background:${pal[0]}` }), "Running Requests"]),
+      el("span", { className: "legend-item" }, [el("span", { className: "legend-swatch", style: `background:${pal[1]}` }), "Waiting Requests"]),
+      el("span", { className: "legend-item" }, [el("span", { className: "legend-swatch", style: `background:${linePal[2]}` }), "KV Cache Usage (%)"]),
       el("span", { className: "legend-item" }, [
         el("span", {
           className: "legend-swatch",
-          style: `width:14px;height:0;border-top:2px dashed ${STATUS_COLORS.kv_pressure};background:transparent;border-radius:0`,
+          style: `width:14px;height:0;border-top:2px dashed ${thresholdColor};background:transparent;border-radius:0`,
         }),
         "KV 90% Threshold",
       ]),
       ...SATURATION_STATES.filter((stKey) => stKey !== "healthy").map((stKey) => {
-        const meta = SATURATION_STATE_META[stKey];
+        const meta = saturationStateMeta(stKey);
         return el("span", { className: "legend-item" }, [
           el("span", {
             className: "legend-swatch",
@@ -3353,28 +5493,34 @@
       }),
     ]);
 
-    container.replaceChildren(svg, legend);
+    attachPlotZoom(svg, { pad, iw, ih, height, width, ctrl });
+    mountZoomChartNodes(container, svg, legend, buildZoomBar(ctrl));
     });
+    return mountHandle;
   }
 
   function buildRoleSaturationCard(role, buckets, opts) {
     const counts = { healthy: 0, queueing: 0, kv_pressure: 0, evicting: 0, error: 0 };
     let worstStatus = "healthy";
     let worstRank = -1;
+    let peakRunning = null;
     let peakWaiting = null;
     let peakKv = null;
     let totalPreemptions = 0;
-    let totalFailed = 0;
 
     const roleBuckets = (buckets || []).filter((b) => b && b.roles && Object.prototype.hasOwnProperty.call(b.roles, role) && b.roles[role]);
     for (const b of roleBuckets) {
       const info = b.roles[role];
       const stKey = normalizeSaturationStatus(info.status ?? info.state);
       if (counts[stKey] !== undefined) counts[stKey] += 1;
-      const meta = SATURATION_STATE_META[stKey] || SATURATION_STATE_META.unknown;
+      const meta = saturationStateMeta(stKey);
       if (meta.rank > worstRank) {
         worstRank = meta.rank;
         worstStatus = stKey;
+      }
+      if (isFiniteMetric(info.running)) {
+        const r = Math.max(0, Number(info.running));
+        peakRunning = peakRunning === null ? r : Math.max(peakRunning, r);
       }
       if (isFiniteMetric(info.waiting)) {
         const w = Math.max(0, Number(info.waiting));
@@ -3387,23 +5533,23 @@
       if (isFiniteMetric(info.preemptions)) {
         totalPreemptions += Math.max(0, Number(info.preemptions));
       }
-      if (isFiniteMetric(info.failed_requests)) {
-        totalFailed += Math.max(0, Number(info.failed_requests));
-      }
     }
 
-    const worstMeta = SATURATION_STATE_META[worstStatus] || SATURATION_STATE_META.healthy;
+    const worstMeta = saturationStateMeta(worstStatus);
     const knownTotal = SATURATION_STATES.reduce((acc, stKey) => acc + (counts[stKey] || 0), 0);
     const totalBuckets = knownTotal > 0 ? knownTotal : Math.max(1, roleBuckets.length);
 
     const kpiItems = [
+      el("span", null, [
+        "Peak Running: ",
+        el("strong", { textContent: peakRunning !== null ? `${num(peakRunning)} reqs` : "N/A" }),
+        " ",
+        helpBadge("Peak Running"),
+      ].filter(Boolean)),
       el("span", null, ["Peak Waiting: ", el("strong", { textContent: peakWaiting !== null ? `${num(peakWaiting, 1)} reqs` : "N/A" })]),
       el("span", null, ["Peak KV Cache: ", el("strong", { textContent: peakKv !== null ? pct(peakKv) : "N/A" })]),
       el("span", null, ["Preemptions: ", el("strong", { textContent: formatPreemptions(totalPreemptions) })]),
     ];
-    if (totalFailed > 0) {
-      kpiItems.push(el("span", null, ["Failed: ", el("strong", { textContent: intFmt(totalFailed) })]));
-    }
 
     const segBar = el(
       "div",
@@ -3411,7 +5557,7 @@
       SATURATION_STATES.map((stKey) => {
         const count = counts[stKey] || 0;
         if (count <= 0) return null;
-        const meta = SATURATION_STATE_META[stKey];
+        const meta = saturationStateMeta(stKey);
         const sharePct = (count / totalBuckets) * 100;
         const seg = el("div", {
           className: "sat-state-seg",
@@ -3431,7 +5577,7 @@
       { className: "sat-state-chips" },
       SATURATION_STATES.map((stKey) => {
         const count = counts[stKey] || 0;
-        const meta = SATURATION_STATE_META[stKey];
+        const meta = saturationStateMeta(stKey);
         const sharePct = (count / totalBuckets) * 100;
         return el("span", { className: `sat-state-chip${count === 0 ? " zero" : ""}`, "data-state-chip": stKey }, [
           el("span", { className: "sat-state-dot", style: `background:${meta.color}` }),
@@ -3467,7 +5613,7 @@
       const info = b.roles[clientRole];
       const failed = isFiniteMetric(info.failed_requests) ? Math.max(0, Number(info.failed_requests)) : 0;
       const stKey = normalizeSaturationStatus(info.status ?? info.state);
-      const isErr = stKey === "error" || failed > 0;
+      const isErr = stKey === "error";
       totalFailed += failed;
       if (isErr) errBuckets += 1;
       else healthyBuckets += 1;
@@ -3478,6 +5624,8 @@
         end,
         status: isErr ? "error" : "healthy",
         failed,
+        total_requests: isFiniteMetric(info.total_requests) ? Math.max(0, Number(info.total_requests)) : null,
+        error_rate_pct: isFiniteMetric(info.error_rate_pct) ? Math.max(0, Number(info.error_rate_pct)) : null,
       };
     });
 
@@ -3506,12 +5654,33 @@
 
     const chartHost = el("div", { className: "sat-chart-wrap" });
     const card = el("div", { className: "sat-role-card", "data-role": clientRole }, [chartHost]);
-    container.replaceChildren(notice, card);
+    const outNodes = [];
+    if (config.headerBadge) {
+      outNodes.push(el("div", { className: "stage-controls" }, [config.headerBadge]));
+    }
+    outNodes.push(notice, card);
+    container.replaceChildren(...outNodes);
 
-    return mountResponsiveChart(chartHost, { minWidth: 280, fallbackWidth: 640 }, (width) => {
+    cleanupChartContainer(chartHost);
+    let mountHandle = null;
+    const ctrl = createSvgTimeZoom(chartHost, {
+      fullMin: minX,
+      fullMax: maxX,
+      onChange: () => {
+        if (mountHandle && typeof mountHandle.render === "function") mountHandle.render();
+      },
+    });
+
+    mountHandle = mountResponsiveChart(chartHost, { minWidth: 280, fallbackWidth: 640, zoomCtrl: ctrl }, (width) => {
       const iw = width - pad.l - pad.r;
-      const sx = (x) => pad.l + ((x - minX) / (maxX - minX)) * iw;
+      const vMin = ctrl.activeMin;
+      const vMax = ctrl.activeMax;
+      const isZoomed = ctrl.isZoomed;
+      const sx = (x) => pad.l + ((x - vMin) / (vMax - vMin)) * iw;
       const svg = svgEl("svg", { viewBox: `0 0 ${width} ${height}`, width: "100%", height, style: "display:block" });
+      const clipId = "lens-clip-" + (++svgClipSeq);
+      const clipUrl = `url(#${clipId})`;
+      appendPlotClipPath(svg, clipId, pad.l, pad.t, iw, ih);
       const muted = cssVar("--text-muted");
 
       renderPhaseBoundaries(svg, {
@@ -3519,20 +5688,23 @@
         pad,
         iw,
         ih,
-        minX,
-        maxX,
+        minX: vMin,
+        maxX: vMax,
         sx,
         muted,
         warmupEnd,
         drainStart,
         windowMode: "full",
+        clipId,
       });
 
+      const statusColors = activeStatusColors();
       rows.forEach((r) => {
+        if (isZoomed && (r.end < vMin || r.start > vMax)) return;
         const x1 = sx(r.start);
         const x2 = sx(r.end);
         const cellW = Math.max(3, x2 - x1 - 2);
-        const color = r.status === "error" ? STATUS_COLORS.error : STATUS_COLORS.healthy;
+        const color = r.status === "error" ? statusColors.error : statusColors.healthy;
         const rect = svgEl("rect", {
           x: (x1 + 1).toFixed(1),
           y: (pad.t + 4).toFixed(1),
@@ -3541,32 +5713,97 @@
           rx: 3,
           fill: color,
           opacity: 0.85,
+          "clip-path": clipUrl,
         });
         rect.addEventListener("mousemove", (evt) => {
-          showTip(evt, `Client · ${formatSecRange(r.start, r.end)}\nStatus: ${r.status === "error" ? "Error" : "Healthy"}\nFailed Requests: ${intFmt(r.failed)}`);
+          if (ctrl.isDragging) return;
+          const tipLines = [
+            `Client · ${formatSecRange(r.start, r.end)}`,
+            `Status: ${r.status === "error" ? "Error" : "Healthy"}`,
+          ];
+          if (r.failed > 0) {
+            tipLines.push(formatBucketClientFailedLine(r.failed, r.total_requests, r.error_rate_pct));
+          }
+          showTip(evt, tipLines.join("\n"));
         });
         rect.addEventListener("mouseleave", hideTip);
         svg.appendChild(rect);
       });
 
       for (let i = 0; i <= 4; i++) {
-        const xVal = minX + ((maxX - minX) * i) / 4;
-        svg.appendChild(svgEl("text", { x: sx(xVal).toFixed(1), y: height - 8, fill: muted, "font-size": 10, "text-anchor": "middle" }, [document.createTextNode(Math.round(xVal) + "s")]));
+        const xVal = vMin + ((vMax - vMin) * i) / 4;
+        const xLabel = isZoomed && (vMax - vMin) < 10 ? fmtDec(xVal) + "s" : Math.round(xVal) + "s";
+        svg.appendChild(svgEl("text", { x: sx(xVal).toFixed(1), y: height - 8, fill: muted, "font-size": 10, "text-anchor": "middle" }, [document.createTextNode(xLabel)]));
       }
 
       const legend = el("div", { className: "chart-legend" }, [
-        el("span", { className: "legend-item" }, [el("span", { className: "legend-swatch", style: `background:${STATUS_COLORS.healthy}` }), "Healthy (0 failed)"]),
-        el("span", { className: "legend-item" }, [el("span", { className: "legend-swatch", style: `background:${STATUS_COLORS.error}` }), "Error (failed > 0)"]),
+        el("span", { className: "legend-item" }, [el("span", { className: "legend-swatch", style: `background:${statusColors.healthy}` }), "Healthy"]),
+        el("span", { className: "legend-item" }, [el("span", { className: "legend-swatch", style: `background:${statusColors.error}` }), "Error (>= 50% failed, >= 2)"]),
       ]);
 
-      chartHost.replaceChildren(svg, legend);
+      attachPlotZoom(svg, { pad, iw, ih, height, width, ctrl });
+      mountZoomChartNodes(chartHost, svg, legend, buildZoomBar(ctrl));
     });
+    return mountHandle;
+  }
+
+  function resolveTimelineRunCounts(data, rawBuckets) {
+    const d = data || {};
+    const cs = d.client_series || {};
+    const f = d.forensics || {};
+    const sources = [
+      d.client_summary,
+      cs.windows && cs.windows.full,
+      cs.summary,
+      d.summary,
+      cs,
+      f.windows && f.windows.full,
+      f.summary,
+      f,
+      cs.windows && cs.windows.profiling,
+      d.sessions_summary,
+    ];
+    let runTotalRequests = null;
+    let runFailedRequests = null;
+    for (const src of sources) {
+      if (!src || typeof src !== "object") continue;
+      const tot = firstFinite(src.total_requests, src.request_count);
+      const fail = firstFinite(src.failed_requests, src.failed);
+      if (tot !== null && fail !== null) {
+        runTotalRequests = Math.max(0, Number(tot));
+        runFailedRequests = Math.max(0, Number(fail));
+        break;
+      }
+    }
+    if (runTotalRequests === null || runFailedRequests === null) {
+      for (const src of sources) {
+        if (!src || typeof src !== "object") continue;
+        if (runTotalRequests === null) {
+          const tot = firstFinite(src.total_requests, src.request_count);
+          if (tot !== null) runTotalRequests = Math.max(0, Number(tot));
+        }
+        if (runFailedRequests === null) {
+          const fail = firstFinite(src.failed_requests, src.failed);
+          if (fail !== null) runFailedRequests = Math.max(0, Number(fail));
+        }
+        if (runTotalRequests !== null && runFailedRequests !== null) break;
+      }
+    }
+    if (runTotalRequests === null || runFailedRequests === null) {
+      const bucketCounts = summarizeNormalizedBucketCounts(normalizeTimelineBuckets(rawBuckets));
+      if (runTotalRequests === null) runTotalRequests = bucketCounts.totalRequests;
+      if (runFailedRequests === null) runFailedRequests = bucketCounts.failedRequests;
+    }
+    return { runTotalRequests, runFailedRequests };
   }
 
   function ForensicsTimelineSVG(container, rawBuckets, opts) {
     cleanupChartMountsIn(container);
     const config = opts || {};
-    const buckets = normalizeTimelineBuckets(rawBuckets);
+    const buckets = normalizeTimelineBuckets(rawBuckets, {
+      runTotalRequests: config.runTotalRequests,
+      runFailedRequests: config.runFailedRequests,
+    });
     const controlsHost = config.controlsHost || null;
     if (controlsHost) controlsHost.replaceChildren();
 
@@ -3584,6 +5821,17 @@
       container.replaceChildren(el("div", { className: "empty-note", textContent: "No role status buckets recorded." }));
       return;
     }
+
+    const bucketCounts = summarizeNormalizedBucketCounts(buckets);
+    const runTotalRequests = isFiniteMetric(config.runTotalRequests)
+      ? Math.max(0, Number(config.runTotalRequests))
+      : bucketCounts.totalRequests;
+    const runFailedRequests = isFiniteMetric(config.runFailedRequests)
+      ? Math.max(0, Number(config.runFailedRequests))
+      : bucketCounts.failedRequests;
+    const runErrorRatePct = runTotalRequests > 0
+      ? (100 * runFailedRequests) / runTotalRequests
+      : (runFailedRequests > 0 ? 100 : 0);
 
     const eppRole = allRoles.find((r) => r.toLowerCase() === "epp") || null;
     const clientRole = allRoles.find((r) => r.toLowerCase() === "client" || r.toLowerCase() === "runner") || null;
@@ -3611,11 +5859,18 @@
       maxX,
     };
 
+    const headerBadges = [];
+    if (eppRole) headerBadges.push(summarizeEppHealth(buckets, eppRole));
+    if (runFailedRequests > 0) headerBadges.push(buildClientFailedBadge(runFailedRequests, runTotalRequests, runErrorRatePct));
+
     if (engineRoles.length) {
       const outNodes = [];
-      if (eppRole) {
-        if (controlsHost) controlsHost.appendChild(summarizeEppHealth(buckets, eppRole));
-        else outNodes.push(el("div", { className: "stage-controls" }, [summarizeEppHealth(buckets, eppRole)]));
+      if (headerBadges.length) {
+        if (controlsHost) {
+          for (const badge of headerBadges) controlsHost.appendChild(badge);
+        } else {
+          outNodes.push(el("div", { className: "stage-controls" }, headerBadges));
+        }
       }
       const cards = engineRoles.map((role) => buildRoleSaturationCard(role, buckets, chartOpts));
       if (cards.length >= 2) {
@@ -3628,15 +5883,26 @@
     }
 
     if (clientRole) {
-      renderClientOnlyTimeline(container, buckets, clientRole, chartOpts);
+      let inlineBadge = null;
+      if (runFailedRequests > 0) {
+        const badge = buildClientFailedBadge(runFailedRequests, runTotalRequests, runErrorRatePct);
+        if (controlsHost) controlsHost.appendChild(badge);
+        else inlineBadge = badge;
+      }
+      renderClientOnlyTimeline(container, buckets, clientRole, { ...chartOpts, headerBadge: inlineBadge });
       return;
     }
 
     if (eppRole) {
-      if (controlsHost) controlsHost.appendChild(summarizeEppHealth(buckets, eppRole));
+      const noticeBadges = [summarizeEppHealth(buckets, eppRole)];
+      if (controlsHost) {
+        for (const badge of headerBadges) controlsHost.appendChild(badge);
+      } else if (runFailedRequests > 0) {
+        noticeBadges.push(buildClientFailedBadge(runFailedRequests, runTotalRequests, runErrorRatePct));
+      }
       container.replaceChildren(
         el("div", { className: "sat-fallback-notice", "data-epp-only": "true" }, [
-          el("div", { className: "title-row" }, [summarizeEppHealth(buckets, eppRole)]),
+          el("div", { className: "title-row" }, noticeBadges),
           el("div", { className: "section-sub", textContent: "No serving engine role saturation buckets recorded for this run." }),
         ])
       );
@@ -3806,11 +6072,8 @@
       return null;
     }
 
-    const TIER_COLORS = {
-      cold: "#f85149",
-      partial: "#f59e0b",
-      warm: "#10b981",
-    };
+    const TIER_COLORS = activeSlotTierColors();
+    const phaseColors = activePhaseColors();
     const effWarmup = Math.max(0, Number(warmupSeconds || 0) || 0);
 
     const sessionTurnCounts = new Map();
@@ -3832,7 +6095,7 @@
     if (effWarmup > 0) {
       legendItems.push(
         el("span", { className: "legend-item" }, [
-          el("span", { className: "legend-swatch", style: "background:rgba(245, 158, 11, 0.18);border:1px dashed #f59e0b" }),
+          el("span", { className: "legend-swatch", style: `background:${phaseColors.swimlaneWarmupSwatchBg};border:1px dashed ${phaseColors.swimlaneWarmupStroke}` }),
           "warmup",
         ])
       );
@@ -3852,6 +6115,18 @@
 
     const maxItemT = Math.max(0, ...slotData.items.map((it) => Number(it.end_s || 0)));
     const maxT = Math.max(0.1, Number((clientSeries && clientSeries.duration_seconds) || 0), effWarmup, maxItemT);
+
+    cleanupChartContainer(container);
+    const suppressClickRef = { current: false };
+    let handle = null;
+    const ctrl = createSvgTimeZoom(container, {
+      fullMin: 0,
+      fullMax: maxT,
+      onChange: () => {
+        if (handle && typeof handle.render === "function") handle.render();
+        else renderSwimlane(currentWidth);
+      },
+    });
 
     const buildTooltipText = (it, slotIdx, startS, endS, tier, sid) => {
       const durMs = Math.max(0, (endS - startS) * 1000);
@@ -3881,7 +6156,11 @@
     const renderSwimlane = (width, opts) => {
       currentWidth = width;
       const iw = width - pad.l - pad.r;
-      const sx = (t) => pad.l + (Math.max(0, Math.min(maxT, t)) / maxT) * iw;
+      const vMin = ctrl.activeMin;
+      const vMax = ctrl.activeMax;
+      const isZoomed = ctrl.isZoomed;
+      const spanT = Math.max(1e-6, vMax - vMin);
+      const sx = (t) => pad.l + ((t - vMin) / spanT) * iw;
 
       const gridColor = cssVar("--border");
       const muted = cssVar("--text-muted");
@@ -3901,8 +6180,16 @@
         tabindex: "0",
         style: "display:block;outline:none;",
       });
+      const clipId = "lens-clip-" + (++svgClipSeq);
+      const clipUrl = `url(#${clipId})`;
+      appendPlotClipPath(svg, clipId, pad.l, pad.t, iw, ih);
 
-      svg.addEventListener("click", () => {
+      svg.addEventListener("click", (evt) => {
+        if (suppressClickRef.current) {
+          suppressClickRef.current = false;
+          if (evt && typeof evt.stopPropagation === "function") evt.stopPropagation();
+          return;
+        }
         if (selectedSessionId !== null) {
           selectedSessionId = null;
           hideTip();
@@ -3933,7 +6220,7 @@
         for (let s = 0; s < peakSlots; s++) {
           const ry = pad.t + s * rowH;
           if (s % 2 === 1) {
-            svg.appendChild(svgEl("rect", { x: pad.l, y: ry.toFixed(2), width: iw, height: rowH.toFixed(2), fill: "rgba(148, 163, 184, 0.04)" }));
+            svg.appendChild(svgEl("rect", { x: pad.l, y: ry.toFixed(2), width: iw, height: rowH.toFixed(2), fill: phaseColors.swimlaneStripe }));
           }
           svg.appendChild(svgEl("line", { x1: pad.l, y1: ry.toFixed(2), x2: pad.l + iw, y2: ry.toFixed(2), stroke: gridColor, "stroke-width": 0.4, opacity: 0.45 }));
         }
@@ -3941,18 +6228,20 @@
       }
 
       let swimWarmupX = null;
-      if (effWarmup > 0) {
-        const wx = sx(Math.min(effWarmup, maxT));
-        swimWarmupX = wx;
-        svg.appendChild(svgEl("rect", { x: pad.l, y: pad.t, width: Math.max(0, wx - pad.l).toFixed(2), height: ih.toFixed(2), fill: "rgba(245, 158, 11, 0.12)" }));
-        svg.appendChild(svgEl("line", { x1: wx.toFixed(2), y1: pad.t, x2: wx.toFixed(2), y2: (pad.t + ih).toFixed(2), stroke: "#f59e0b", "stroke-dasharray": "4 3", "stroke-width": 1.2 }));
+      if (effWarmup > 0 && effWarmup > vMin) {
+        const wx = Math.min(pad.l + iw, Math.max(pad.l, sx(Math.min(effWarmup, vMax))));
+        svg.appendChild(svgEl("rect", { x: pad.l, y: pad.t, width: Math.max(0, wx - pad.l).toFixed(2), height: ih.toFixed(2), fill: phaseColors.swimlaneWarmupFill, "clip-path": clipUrl }));
+        if (effWarmup <= vMax) {
+          swimWarmupX = wx;
+          svg.appendChild(svgEl("line", { x1: wx.toFixed(2), y1: pad.t, x2: wx.toFixed(2), y2: (pad.t + ih).toFixed(2), stroke: phaseColors.swimlaneWarmupStroke, "stroke-dasharray": "4 3", "stroke-width": 1.2, "clip-path": clipUrl }));
+        }
       }
 
       for (let i = 0; i <= 4; i++) {
-        const tVal = (maxT * i) / 4;
+        const tVal = vMin + (spanT * i) / 4;
         const gx = sx(tVal);
         svg.appendChild(svgEl("line", { x1: gx.toFixed(2), y1: pad.t, x2: gx.toFixed(2), y2: (pad.t + ih).toFixed(2), stroke: gridColor, "stroke-width": 0.6, opacity: 0.6 }));
-        const tLabel = maxT < 10 ? fmtDec(tVal) + "s" : Math.round(tVal) + "s";
+        const tLabel = spanT < 10 ? fmtDec(tVal) + "s" : Math.round(tVal) + "s";
         svg.appendChild(svgEl("text", { x: gx.toFixed(2), y: (height - 7).toFixed(1), fill: muted, "font-size": 10, "text-anchor": "middle" }, [document.createTextNode(tLabel)]));
       }
 
@@ -3972,15 +6261,24 @@
 
       const attachBarHandlers = (rect, tipText, sid, baseFillOpacity, hoverFillOpacity) => {
         rect.addEventListener("mouseenter", (evt) => {
+          if (ctrl.isDragging) return;
           rect.setAttribute("fill-opacity", hoverFillOpacity);
           showTip(evt, tipText);
         });
-        rect.addEventListener("mousemove", (evt) => showTip(evt, tipText));
+        rect.addEventListener("mousemove", (evt) => {
+          if (ctrl.isDragging) return;
+          showTip(evt, tipText);
+        });
         rect.addEventListener("mouseleave", () => {
           rect.setAttribute("fill-opacity", baseFillOpacity);
           hideTip();
         });
         rect.addEventListener("click", (evt) => {
+          if (suppressClickRef.current) {
+            suppressClickRef.current = false;
+            if (evt && typeof evt.stopPropagation === "function") evt.stopPropagation();
+            return;
+          }
           if (evt && typeof evt.stopPropagation === "function") evt.stopPropagation();
           if (!sid) {
             if (selectedSessionId !== null) {
@@ -4001,6 +6299,7 @@
         const slotIdx = Math.max(0, Math.min(peakSlots - 1, Number(it.slot || 0)));
         const startS = Math.max(0, Number(it.start_s || 0));
         const endS = Math.max(startS, Number(it.end_s ?? startS));
+        if (isZoomed && (endS < vMin || startS > vMax)) continue;
         const x1 = sx(startS);
         const x2 = sx(endS);
         const y = pad.t + slotIdx * rowH + (rowH - barH) / 2;
@@ -4039,6 +6338,7 @@
           fill,
           "fill-opacity": baseOp,
           "data-session-id": sid || null,
+          "clip-path": clipUrl,
           style: "cursor:pointer",
         });
         attachBarHandlers(rect, tipText, sid, baseOp, hoverOp);
@@ -4058,6 +6358,7 @@
           const connGroup = svgEl("g", {
             "data-session-connectors": selectedSessionId,
             "pointer-events": "none",
+            "clip-path": clipUrl,
           });
           for (let i = 0; i < activeSessionTurns.length - 1; i++) {
             const cur = activeSessionTurns[i];
@@ -4077,7 +6378,7 @@
           svg.appendChild(connGroup);
         }
 
-        const selGroup = svgEl("g", { "data-selected-session": selectedSessionId });
+        const selGroup = svgEl("g", { "data-selected-session": selectedSessionId, "clip-path": clipUrl });
         for (const t of activeSessionTurns) {
           const rect = svgEl("rect", {
             x: t.x1.toFixed(2),
@@ -4141,6 +6442,8 @@
         );
         rightNodes.push(pill);
       }
+      const zoomBar = buildZoomBar(ctrl, "order:0;align-self:center;margin-bottom:0;");
+      if (zoomBar) rightNodes.push(zoomBar);
       rightNodes.push(summaryNode);
 
       const rightWrap = el(
@@ -4159,6 +6462,8 @@
         appendBoundaryLabel(svg, "Warmup", warmupPos, pad.t - 6, muted);
       }
 
+      attachPlotZoom(svg, { pad, iw, ih, height, width, ctrl, suppressClickRef });
+
       const svgWrap = el("div", { style: height > 360 ? "max-height:360px;overflow-y:auto;" : "" }, [svg]);
       container.replaceChildren(topStrip, svgWrap);
       if (opts && opts.focusSvg && typeof svg.focus === "function") {
@@ -4166,7 +6471,7 @@
       }
     };
 
-    const handle = mountResponsiveChart(container, { minWidth: 300, fallbackWidth: 720 }, (width) => {
+    handle = mountResponsiveChart(container, { minWidth: 300, fallbackWidth: 720, zoomCtrl: ctrl }, (width) => {
       renderSwimlane(width);
     });
 
@@ -4193,12 +6498,13 @@
   ];
 
   function heatmapColor(ratio) {
+    const stops = activeHeatmapStops();
     const clamped = Math.max(0, Math.min(1, Number.isFinite(ratio) ? ratio : 0));
-    const scaled = clamped * (HEATMAP_STOPS.length - 1);
-    const idx = Math.min(Math.floor(scaled), HEATMAP_STOPS.length - 2);
+    const scaled = clamped * (stops.length - 1);
+    const idx = Math.min(Math.floor(scaled), stops.length - 2);
     const t = scaled - idx;
-    const a = HEATMAP_STOPS[idx];
-    const b = HEATMAP_STOPS[idx + 1];
+    const a = stops[idx];
+    const b = stops[idx + 1];
     const r = Math.round(a[0] + (b[0] - a[0]) * t);
     const g = Math.round(a[1] + (b[1] - a[1]) * t);
     const bl = Math.round(a[2] + (b[2] - a[2]) * t);
@@ -4279,7 +6585,7 @@
 
     const isTpotMetric = String(title || "").toUpperCase().includes("TPOT");
     const metricLabel = String(title || "Latency").trim() || "Latency";
-    const unitLabel = isTpotMetric ? "ms/tok" : "ms";
+    const unitLabel = "ms";
     const valFmt = isTpotMetric ? tpotFmt : msFmt;
     const isInputSeq = (heatmap && heatmap.sequence_length === "input")
       || (!(heatmap && heatmap.sequence_length) && String(title || "").toUpperCase().includes("TTFT"));
@@ -4308,8 +6614,9 @@
           el("span", { textContent: `Uniform (${valFmt(minV)})` })
         );
       } else {
+        const gradientStops = activeHeatmapStops().map((rgb) => `rgb(${rgb[0]}, ${rgb[1]}, ${rgb[2]})`).join(", ");
         const gradientBar = el("span", {
-          style: "position:relative;display:inline-block;width:112px;height:8px;border-radius:4px;overflow:hidden;border:1px solid var(--border);background:linear-gradient(90deg, rgb(14, 165, 233), rgb(16, 185, 129), rgb(245, 158, 11), rgb(244, 63, 94));",
+          style: `position:relative;display:inline-block;width:112px;height:8px;border-radius:4px;overflow:hidden;border:1px solid var(--border);background:linear-gradient(90deg, ${gradientStops});`,
           "aria-hidden": "true",
         }, [
           el("span", { style: "position:absolute;top:0;bottom:0;left:33.333%;width:1px;background:var(--bg-card);opacity:0.65;" }),
@@ -4324,15 +6631,15 @@
       return nodes;
     };
 
-    return mountResponsiveChart(container, { minWidth: 300, fallbackWidth: 560 }, (width) => {
-      const iw = width - pad.l - pad.r;
-      if (validPoints.length > 0) {
+    let fullMinT = 0;
+    let fullMaxT = 1;
+    let minPtS = Infinity;
+    let maxPtS = -Infinity;
+    let ptMinV = Infinity;
+    let ptMaxV = -Infinity;
+    if (validPoints.length > 0) {
       let minPtT = Infinity;
       let maxPtT = -Infinity;
-      let minPtS = Infinity;
-      let maxPtS = -Infinity;
-      let ptMinV = Infinity;
-      let ptMaxV = -Infinity;
       for (const p of validPoints) {
         if (p.t < minPtT) minPtT = p.t;
         if (p.t > maxPtT) maxPtT = p.t;
@@ -4341,13 +6648,35 @@
         if (p.ms < ptMinV) ptMinV = p.ms;
         if (p.ms > ptMaxV) ptMaxV = p.ms;
       }
-
       const winStart = isValidNonNeg(heatmap.window_start_seconds) ? Number(heatmap.window_start_seconds) : 0;
       const durSec = isValidNonNeg(heatmap.duration_seconds) ? Number(heatmap.duration_seconds) : 0;
-      const minT = winStart > 0 ? Math.min(winStart, minPtT) : Math.min(0, minPtT);
+      fullMinT = winStart > 0 ? Math.min(winStart, minPtT) : Math.min(0, minPtT);
       const rawMaxT = Math.max(maxPtT, durSec);
-      const maxT = rawMaxT > minT ? rawMaxT : minT + 1;
+      fullMaxT = rawMaxT > fullMinT ? rawMaxT : fullMinT + 1;
+    } else {
+      fullMinT = Math.min(0, ...cells.map((c) => c.start_seconds));
+      fullMaxT = Math.max(fullMinT + 0.001, ...cells.map((c) => c.end_seconds));
+    }
 
+    cleanupChartContainer(container);
+    let mountHandle = null;
+    const ctrl = createSvgTimeZoom(container, {
+      fullMin: fullMinT,
+      fullMax: fullMaxT,
+      onChange: () => {
+        if (mountHandle && typeof mountHandle.render === "function") mountHandle.render();
+      },
+    });
+
+    mountHandle = mountResponsiveChart(container, { minWidth: 300, fallbackWidth: 560, zoomCtrl: ctrl }, (width) => {
+      const iw = width - pad.l - pad.r;
+      const minT = ctrl.activeMin;
+      const maxT = ctrl.activeMax;
+      const isZoomed = ctrl.isZoomed;
+      const clipId = "lens-clip-" + (++svgClipSeq);
+      const clipUrl = `url(#${clipId})`;
+
+      if (validPoints.length > 0) {
       const padS = maxPtS > minPtS ? Math.max(1, (maxPtS - minPtS) * 0.05) : Math.max(1, Math.round(minPtS * 0.1));
       const minS = Math.max(0, Math.floor(minPtS - padS));
       const rawMaxS = Math.ceil(maxPtS + padS);
@@ -4372,6 +6701,7 @@
         role: "img",
         "aria-label": `${title} per-request scatter plot by elapsed time and ${seqLabel.toLowerCase()}`,
       });
+      appendPlotClipPath(svg, clipId, pad.l, pad.t, iw, ih);
 
       const plotBg = svgEl("rect", {
         x: pad.l,
@@ -4382,7 +6712,7 @@
         fill: "var(--bg)",
         stroke: "var(--border)",
         "stroke-width": 1,
-        style: "cursor:crosshair",
+        style: "cursor:inherit",
       });
       svg.appendChild(plotBg);
 
@@ -4435,8 +6765,9 @@
       }
 
       const sortedPoints = validPoints.slice().sort((a, b) => a.ms - b.ms);
+      const visiblePoints = isZoomed ? sortedPoints.filter((pt) => pt.t >= minT && pt.t <= maxT) : sortedPoints;
       const dotRadius = sortedPoints.length > 800 ? 3.0 : sortedPoints.length > 200 ? 3.5 : 4.2;
-      const dotsGroup = svgEl("g");
+      const dotsGroup = svgEl("g", { "clip-path": clipUrl });
       const renderedDots = [];
 
       const hoverRing = svgEl("circle", {
@@ -4447,10 +6778,12 @@
         stroke: "var(--text)",
         "stroke-width": "1.75",
         visibility: "hidden",
+        "clip-path": clipUrl,
         style: "pointer-events:none",
       });
 
       const activateHover = (pt, cx, cy, evt) => {
+        if (ctrl.isDragging) return;
         hoverRing.setAttribute("cx", cx.toFixed(2));
         hoverRing.setAttribute("cy", cy.toFixed(2));
         hoverRing.setAttribute("visibility", "visible");
@@ -4497,7 +6830,7 @@
         };
       };
 
-      for (const pt of sortedPoints) {
+      for (const pt of visiblePoints) {
         const cx = sx(pt.t);
         const cy = sy(pt.seq);
         const ratio = metricRange > 0 ? Math.min(1, Math.max(0, (pt.ms - minV) / metricRange)) : 0;
@@ -4516,6 +6849,7 @@
       }
 
       plotBg.addEventListener("mousemove", (evt) => {
+        if (ctrl.isDragging) return;
         const coords = clientToSvgCoords(evt);
         if (!coords) return;
         let best = null;
@@ -4571,12 +6905,11 @@
         ]
       );
 
-      container.replaceChildren(svg, legendStrip);
+      attachPlotZoom(svg, { pad, iw, ih, height, width, ctrl });
+      mountZoomChartNodes(container, svg, legendStrip, buildZoomBar(ctrl));
       return;
     }
 
-    const minT = Math.min(0, ...cells.map((c) => c.start_seconds));
-    const maxT = Math.max(minT + 0.001, ...cells.map((c) => c.end_seconds));
     const minS = Math.min(...cells.map((c) => c.seq_start));
     const maxS = Math.max(minS + 1, ...cells.map((c) => c.seq_end));
     const cellAvgs = cells.map((c) => c.avg_ms);
@@ -4597,6 +6930,7 @@
       role: "img",
       "aria-label": `${title} legacy binned heatmap by elapsed time and ${seqLabel.toLowerCase()}`,
     });
+    appendPlotClipPath(svg, clipId, pad.l, pad.t, iw, ih);
 
     svg.appendChild(svgEl("rect", {
       x: pad.l,
@@ -4656,8 +6990,9 @@
       }, [document.createTextNode(intFmt(sVal))]));
     }
 
-    const cellsGroup = svgEl("g");
-    for (const c of cells) {
+    const visibleCells = isZoomed ? cells.filter((c) => c.end_seconds >= minT && c.start_seconds <= maxT) : cells;
+    const cellsGroup = svgEl("g", { "clip-path": clipUrl });
+    for (const c of visibleCells) {
       const x1 = sx(c.start_seconds);
       const x2 = sx(c.end_seconds);
       const yTop = sy(c.seq_end);
@@ -4689,11 +7024,15 @@
       const tipText = tipLines.join("\n");
 
       rect.addEventListener("mouseenter", (evt) => {
+        if (ctrl.isDragging) return;
         rect.setAttribute("stroke", "var(--text)");
         rect.setAttribute("stroke-width", "1.5");
         showTip(evt, tipText);
       });
-      rect.addEventListener("mousemove", (evt) => showTip(evt, tipText));
+      rect.addEventListener("mousemove", (evt) => {
+        if (ctrl.isDragging) return;
+        showTip(evt, tipText);
+      });
       rect.addEventListener("mouseleave", () => {
         rect.setAttribute("stroke", "var(--bg-card)");
         rect.setAttribute("stroke-width", "0.75");
@@ -4741,19 +7080,22 @@
       ]
     );
 
-    container.replaceChildren(svg, legendStrip);
+    attachPlotZoom(svg, { pad, iw, ih, height, width, ctrl });
+    mountZoomChartNodes(container, svg, legendStrip, buildZoomBar(ctrl));
     });
+    return mountHandle;
   }
 
   function CdfChart(container, cdfMap, sloMap) {
     cleanupChartMountsIn(container);
+    const pal = activeLinePalette();
     const quantiles = Array.isArray(cdfMap && cdfMap.quantiles) ? cdfMap.quantiles : null;
     const tpotSloMs = sloMap && (sloMap.tpot_ms ?? (sloMap.tpot_s ? sloMap.tpot_s * 1000 : null));
     const defs = [
-      { key: "ttft_ms", label: "TTFT (ms)", unit: "ms", color: PALETTE[0], slo: sloMap && sloMap.ttft_s ? sloMap.ttft_s * 1000 : null },
-      { key: "tpot_ms", label: "TPOT (ms/tok)", unit: "ms/tok", color: PALETTE[1], slo: tpotSloMs },
-      { key: "e2e_ms", label: "E2E (ms)", unit: "ms", color: PALETTE[2], slo: sloMap && sloMap.e2e_s ? sloMap.e2e_s * 1000 : null },
-      { key: "drift_ms", label: "Schedule Drift (ms)", unit: "ms", color: PALETTE[3], slo: null },
+      { key: "ttft_ms", label: "TTFT (ms)", unit: "ms", color: pal[0], slo: sloMap && sloMap.ttft_s ? sloMap.ttft_s * 1000 : null },
+      { key: "tpot_ms", label: "TPOT (ms)", unit: "ms", color: pal[0], slo: tpotSloMs },
+      { key: "e2e_ms", label: "E2E (ms)", unit: "ms", color: pal[0], slo: sloMap && sloMap.e2e_s ? sloMap.e2e_s * 1000 : null },
+      { key: "drift_ms", label: "Schedule Drift (ms)", unit: "ms", color: pal[0], slo: null },
     ];
     const entries = defs
       .map((d) => {
@@ -4801,7 +7143,7 @@
         });
         if (entry.slo) {
           const xSlo = sx(entry.slo);
-          svg.appendChild(svgEl("line", { x1: xSlo, y1: pad.t, x2: xSlo, y2: pad.t + ih, stroke: "#ef5350", "stroke-dasharray": "4 3", "stroke-width": 1.2 }));
+          svg.appendChild(svgEl("line", { x1: xSlo, y1: pad.t, x2: xSlo, y2: pad.t + ih, stroke: activeThresholdColor(), "stroke-dasharray": "4 3", "stroke-width": 1.2, "data-slo-line": "true" }));
         }
         if (pts.length > 1) {
           const d = pts.map((pt, i) => `${i === 0 ? "M" : "L"}${sx(pt.value).toFixed(1)},${sy(pt.percentile).toFixed(1)}`).join(" ");
@@ -4828,13 +7170,26 @@
     container.replaceChildren(wrap);
   }
 
-  function makeSection(id, title, subtitle, bodyNode, rightNodeOrHelp, maybeHelpText, maybeFormula) {
+  function makeSection(id, title, subtitle, bodyNode, rightNodeOrHelp, maybeHelpText, maybeFormula, extraAlertIds) {
     const isHelpStr = typeof rightNodeOrHelp === "string";
     const rightNode = isHelpStr ? null : rightNodeOrHelp;
     const explicitHelp = isHelpStr ? rightNodeOrHelp : maybeHelpText;
     const explicitFormula = isHelpStr ? maybeHelpText : maybeFormula;
     const resolvedHelp = resolveHelpText(id, explicitHelp) || resolveHelpText(title, null);
     const resolvedFormula = resolveHelpFormula(id, explicitFormula) || resolveHelpFormula(title, null);
+    let sectionAlerts = resolveSectionAlerts(id);
+    const fallbackIds = Array.isArray(extraAlertIds)
+      ? extraAlertIds
+      : (id === "h-overview" && !(buildHardwareTopologyModel(state.data || {}).groups || []).length
+          ? ["h-topology"]
+          : []);
+    if (fallbackIds.length) {
+      const merged = sectionAlerts.slice();
+      for (const fid of fallbackIds) {
+        for (const item of resolveSectionAlerts(fid)) merged.push(item);
+      }
+      sectionAlerts = normalizeSectionAlerts(merged);
+    }
     const subWrap = el("div", { className: "title-row" }, [
       subtitle ? el("span", { className: "section-sub", textContent: subtitle }) : null,
       rightNode || null,
@@ -4844,6 +7199,7 @@
         el("h2", { className: "section-title" }, [
           el("span", { textContent: title }),
           helpBadge(title, resolvedHelp, resolvedFormula),
+          issueBadge(sectionAlerts, title),
         ]),
         subtitle || rightNode ? subWrap : null,
       ]),
@@ -4851,13 +7207,19 @@
     ]);
   }
 
-  function chartCard(title, chartNode, helpText, rightNode, helpFormula) {
+  function chartCard(title, chartNode, helpText, rightNode, helpFormula, alertIdOrIssues) {
     const resolved = resolveHelpText(title, helpText);
     const resolvedFormula = resolveHelpFormula(title, helpFormula);
+    const cardAlerts = Array.isArray(alertIdOrIssues)
+      ? normalizeSectionAlerts(alertIdOrIssues)
+      : (typeof alertIdOrIssues === "string" && alertIdOrIssues.trim()
+          ? resolveSectionAlerts(alertIdOrIssues.trim())
+          : []);
     const head = el("div", { className: "chart-head" }, [
       el("span", { className: "chart-title" }, [
         el("span", { textContent: title }),
         helpBadge(title, resolved, resolvedFormula),
+        issueBadge(cardAlerts, title),
       ]),
       rightNode || null,
     ]);
@@ -4946,11 +7308,58 @@
     return wrap;
   }
 
+  function resolveTpotMeanFromContainer(obj) {
+    if (!obj || typeof obj !== "object") return null;
+    const tpotMs = obj.tpot_ms && typeof obj.tpot_ms === "object" ? obj.tpot_ms : null;
+    const tpot = obj.tpot && typeof obj.tpot === "object" ? obj.tpot : null;
+    const itl = obj.inter_token_latency && typeof obj.inter_token_latency === "object" ? obj.inter_token_latency : null;
+    return strictFirstFinite(
+      obj.tpot_mean,
+      obj.tpot_mean_ms,
+      tpotMs && tpotMs.mean_ms,
+      tpotMs && tpotMs.mean,
+      tpotMs && tpotMs.avg_ms,
+      tpotMs && tpotMs.avg,
+      tpot && tpot.mean_ms,
+      tpot && tpot.avg_ms,
+      tpot && tpot.mean,
+      tpot && tpot.avg,
+      itl && itl.mean_ms,
+      itl && itl.avg_ms,
+      itl && itl.mean,
+      itl && itl.avg
+    );
+  }
+
+  function resolveWindowTpotMean(win, data) {
+    const fromWin = resolveTpotMeanFromContainer(win);
+    if (fromWin !== null) return fromWin;
+    const d = data || state.data || {};
+    const cs = d.client_series || {};
+    const fallbacks = [
+      cs.summary,
+      cs,
+      d.summary,
+      d.task && d.task.summary,
+      d.task && d.task.result && d.task.result.summary,
+      d.forensics && d.forensics.summary,
+    ];
+    for (const src of fallbacks) {
+      const val = resolveTpotMeanFromContainer(src);
+      if (val !== null) return val;
+    }
+    return null;
+  }
+
   function getActiveWindowStats() {
-    const cs = state.data.client_series || {};
+    const d = state.data || {};
+    const cs = d.client_series || {};
     const windows = cs.windows || {};
-    if (state.windowMode === "full") return windows.full || windows.profiling || {};
-    return windows.profiling || windows.full || {};
+    const rawWin = state.windowMode === "full"
+      ? (windows.full || windows.profiling || {})
+      : (windows.profiling || windows.full || {});
+    const baseWin = rawWin && typeof rawWin === "object" ? rawWin : {};
+    return { ...baseWin, tpot_mean: resolveWindowTpotMean(baseWin, d) };
   }
 
   function getHwLabel(st) {
@@ -4967,7 +7376,420 @@
     );
   }
 
+  function isStrictFiniteMetric(v) {
+    if (v === null || v === undefined || typeof v === "boolean" || Array.isArray(v)) return false;
+    if (typeof v === "string" && v.trim() === "") return false;
+    return Number.isFinite(Number(v));
+  }
+
+  function strictFirstFinite(...vals) {
+    for (const v of vals) {
+      if (isStrictFiniteMetric(v)) return Number(v);
+    }
+    return null;
+  }
+
+  function strictPodStatMean(obj, key) {
+    if (!obj || typeof obj !== "object") return null;
+    const raw = obj[key];
+    if (isStrictFiniteMetric(raw)) return Number(raw);
+    if (raw && typeof raw === "object" && isStrictFiniteMetric(raw.mean)) return Number(raw.mean);
+    return null;
+  }
+
+  function normalizeSeriesPointsForWindow(rawSeries, st, cs, fallbackPts) {
+    let base = resolveServerOriginEpoch(st, cs);
+    const seriesList = Array.isArray(rawSeries) ? rawSeries : [];
+    if (!(base > 1e9)) {
+      let minTs = Infinity;
+      for (const pt of seriesList) {
+        if (pt && typeof pt.timestamp === "string") {
+          const ms = Date.parse(pt.timestamp);
+          if (Number.isFinite(ms)) {
+            minTs = Math.min(minTs, ms / 1000);
+          }
+        }
+      }
+      if (Number.isFinite(minTs)) base = minTs;
+    }
+    const rawStep = strictFirstFinite(st && st.step_seconds);
+    const stepSec = Math.max(1, rawStep !== null && rawStep > 0 ? rawStep : 5);
+    return seriesList
+      .filter((pt) => pt && typeof pt === "object")
+      .map((pt, idx) => {
+        let t = idx * stepSec;
+        if (typeof pt.timestamp === "string") {
+          const ms = Date.parse(pt.timestamp);
+          if (Number.isFinite(ms)) {
+            const sec = ms / 1000;
+            t = base > 1e9 ? Math.max(0, sec - base) : sec;
+          }
+        } else {
+          const explicitT = strictFirstFinite(pt.t, pt.elapsed_seconds, pt.time_seconds);
+          if (explicitT !== null) {
+            t = explicitT;
+          } else if (fallbackPts && fallbackPts[idx] && isStrictFiniteMetric(fallbackPts[idx]._t)) {
+            t = Number(fallbackPts[idx]._t);
+          }
+        }
+        return { ...pt, _t: t };
+      })
+      .sort((a, b) => a._t - b._t);
+  }
+
+  function slicePointsByWindowMode(pts, windowMode, warmupEnd, drainStart) {
+    if (!Array.isArray(pts) || !pts.length) return [];
+    if (windowMode === "full") return pts;
+    const wEnd = isStrictFiniteMetric(warmupEnd) && Number(warmupEnd) > 0 ? Number(warmupEnd) : 0;
+    const dStart = isStrictFiniteMetric(drainStart) && Number(drainStart) > wEnd ? Number(drainStart) : null;
+    if (wEnd <= 0 && dStart === null) return pts;
+    const sliced = pts.filter((pt) => {
+      const t = pt && pt._t;
+      if (!isStrictFiniteMetric(t)) return false;
+      const numT = Number(t);
+      if (wEnd > 0 && numT < wEnd) return false;
+      if (dStart !== null && numT > dStart) return false;
+      return true;
+    });
+    return sliced.length ? sliced : pts;
+  }
+
+  function integrateFirstMatchingRateKey(pts, keys, stepSec) {
+    for (const key of keys) {
+      const validPts = pts.filter((p) => p && isStrictFiniteMetric(p[key]) && Number(p[key]) >= 0);
+      if (validPts.length) {
+        return integrateRatePoints(validPts, key, stepSec, null, null);
+      }
+    }
+    return null;
+  }
+
+  function resolvePromptRateSeriesShare(pts, keySpec, stepSec) {
+    if (!Array.isArray(pts) || !pts.length) return null;
+    const lcTok = integrateFirstMatchingRateKey(pts, keySpec.localCache, stepSec);
+    const ekTok = integrateFirstMatchingRateKey(pts, keySpec.externalKv, stepSec);
+    if (lcTok === null && ekTok === null) return null;
+    const fcTok = integrateFirstMatchingRateKey(pts, keySpec.localCompute, stepSec);
+    const totPromptTok = integrateFirstMatchingRateKey(pts, keySpec.totalPrompt, stepSec);
+    const cachedTokens = Math.max(0, lcTok || 0) + Math.max(0, ekTok || 0);
+    const hasCompute = fcTok !== null;
+    const totalInputTokens = hasCompute
+      ? cachedTokens + Math.max(0, fcTok)
+      : Math.max(cachedTokens, Math.max(0, totPromptTok || 0));
+    if (!(totalInputTokens > 0)) return null;
+    const sharePct = clampPct((cachedTokens / totalInputTokens) * 100);
+    return {
+      sharePct,
+      uncachedSharePct: clampPct(100 - sharePct),
+      cachedTokens: Math.round(cachedTokens),
+      totalInputTokens: Math.round(totalInputTokens),
+      source: "server_prompt_rates",
+    };
+  }
+
+  function extractDerivedRoleSourceShare(derived, isDisagg) {
+    const rawRows = derived && derived.prompt_tokens_by_role_source;
+    if (!Array.isArray(rawRows) || !rawRows.length) return null;
+    const servingRows = rawRows.filter((row) => {
+      if (!row || typeof row !== "object") return false;
+      const r = String(row.role || "").trim().toLowerCase();
+      return r && r !== "epp" && r !== "router" && r !== "runner" && r !== "client";
+    });
+    if (!servingRows.length) return null;
+    const targetRows = isDisagg
+      ? servingRows.filter((row) => String(row.role || "").trim().toLowerCase() === "prefill")
+      : servingRows;
+    if (!targetRows.length) return null;
+    let lc = 0;
+    let ek = 0;
+    let fc = 0;
+    let explicitTot = 0;
+    let hasCachedField = false;
+    for (const row of targetRows) {
+      if (isStrictFiniteMetric(row.local_cache_tokens) && Number(row.local_cache_tokens) >= 0) {
+        lc += Number(row.local_cache_tokens);
+        hasCachedField = true;
+      }
+      if (isStrictFiniteMetric(row.external_kv_tokens) && Number(row.external_kv_tokens) >= 0) {
+        ek += Number(row.external_kv_tokens);
+        hasCachedField = true;
+      }
+      if (isStrictFiniteMetric(row.local_compute_tokens) && Number(row.local_compute_tokens) >= 0) {
+        fc += Number(row.local_compute_tokens);
+      }
+      if (isStrictFiniteMetric(row.total_tokens) && Number(row.total_tokens) > 0) {
+        explicitTot += Number(row.total_tokens);
+      }
+    }
+    if (!hasCachedField) return null;
+    const cachedTokens = Math.round(lc + ek);
+    const totalInputTokens = Math.round(Math.max(lc + ek + fc, explicitTot));
+    if (!(totalInputTokens > 0)) return null;
+    const sharePct = clampPct((cachedTokens / totalInputTokens) * 100);
+    return {
+      sharePct,
+      uncachedSharePct: clampPct(100 - sharePct),
+      cachedTokens,
+      totalInputTokens,
+      source: "prompt_tokens_by_role_source",
+    };
+  }
+
+  function meanHitPctFromPoints(pts, pctKey, ratioKey) {
+    if (!Array.isArray(pts) || !pts.length) return null;
+    const vals = [];
+    for (const p of pts) {
+      if (!p || typeof p !== "object") continue;
+      if (isStrictFiniteMetric(p[pctKey])) {
+        vals.push(Number(p[pctKey]));
+      } else if (ratioKey && isStrictFiniteMetric(p[ratioKey])) {
+        vals.push(Number(p[ratioKey]) * 100);
+      }
+    }
+    if (!vals.length) return null;
+    const meanVal = vals.reduce((a, b) => a + b, 0) / vals.length;
+    const sharePct = clampPct(meanVal);
+    return {
+      sharePct,
+      uncachedSharePct: clampPct(100 - sharePct),
+      cachedTokens: null,
+      totalInputTokens: null,
+      source: "prefix_cache_hit_series",
+    };
+  }
+
+  function resolveCachedInputTokenShare(d, win, windowMode) {
+    const data = d || {};
+    const cs = data.client_series || {};
+    const st = data.server_telemetry || {};
+    const derived = st.derived || {};
+    const summary = st.summary || {};
+    const sbr = st.summary_by_role || {};
+    const roleSum = derived.role_summary || {};
+    const mode = windowMode === "full" ? "full" : "profiling";
+
+    const manifest = data.run_manifest || data.manifest || {};
+    const explicitWarmup = strictFirstFinite(
+      data.task && data.task.warmup_seconds,
+      manifest.replay && manifest.replay.warmup_seconds,
+      manifest.warmup_seconds,
+      cs.warmup_seconds
+    );
+    const warmupFallback = explicitWarmup === null
+      ? strictFirstFinite(cs.windows && cs.windows.warmup && cs.windows.warmup.duration_seconds)
+      : null;
+    const { warmupEnd: baseWarmupEnd, drainStart } = resolveRunPhaseBoundaries(data);
+    const warmupEnd = explicitWarmup !== null
+      ? baseWarmupEnd
+      : (warmupFallback !== null ? Math.max(0, warmupFallback) : baseWarmupEnd);
+
+    const rawStep = strictFirstFinite(st.step_seconds);
+    const stepSec = Math.max(1, rawStep !== null && rawStep > 0 ? rawStep : 5);
+
+    const sbrPrefillSeries = st.series_by_role && Array.isArray(st.series_by_role.prefill) ? st.series_by_role.prefill : [];
+    const explicitTopo = String(
+      (st && st.topology_mode)
+      || (st && st.topology && st.topology.mode)
+      || (typeof (st && st.topology) === "string" ? st.topology : "")
+      || (data && data.run_manifest && data.run_manifest.target && data.run_manifest.target.topology_mode)
+      || ""
+    ).trim().toLowerCase();
+    const hasPrefillEvidence = hasPrefillTelemetryEvidence(st) || sbrPrefillSeries.length > 0;
+    const isDisagg = explicitTopo !== "aggregated" && hasPrefillEvidence;
+
+    const rawSrvSeries = Array.isArray(st.series) ? st.series : [];
+    const srvPts = normalizeSeriesPointsForWindow(rawSrvSeries, st, cs, null);
+    const slicedSrvPts = slicePointsByWindowMode(srvPts, mode, warmupEnd, drainStart);
+
+    const prefillPts = isDisagg && sbrPrefillSeries.length
+      ? slicePointsByWindowMode(normalizeSeriesPointsForWindow(sbrPrefillSeries, st, cs, srvPts), mode, warmupEnd, drainStart)
+      : [];
+    const rawRoleSeries = Array.isArray(st.role_series) ? st.role_series : [];
+    const rolePts = isDisagg && rawRoleSeries.length
+      ? slicePointsByWindowMode(normalizeSeriesPointsForWindow(rawRoleSeries, st, cs, srvPts), mode, warmupEnd, drainStart)
+      : [];
+
+    const unprefixedKeys = {
+      localCache: ["engine_prompt_local_cache_tps", "prompt_local_cache_tps", "raw_prompt_local_cache_tps"],
+      externalKv: ["engine_prompt_external_tps", "prompt_external_tps", "raw_prompt_external_tps"],
+      localCompute: ["engine_prompt_local_compute_tps", "prompt_fresh_tps", "raw_prompt_fresh_tps"],
+      totalPrompt: ["input_token_rate_tps", "prompt_tokens_tps"],
+    };
+    const prefillRoleKeys = {
+      localCache: ["prefill_engine_prompt_local_cache_tps"],
+      externalKv: ["prefill_engine_prompt_external_tps"],
+      localCompute: ["prefill_engine_prompt_local_compute_tps"],
+      totalPrompt: ["prefill_input_token_rate_tps", "prefill_prompt_tokens_tps"],
+    };
+
+    // Tier 1: Window-sliced server prompt token rate series (Prefill-only on P/D)
+    if (isDisagg) {
+      const fromSbrSeries = resolvePromptRateSeriesShare(prefillPts, unprefixedKeys, stepSec);
+      if (fromSbrSeries) return fromSbrSeries;
+      const fromRoleSeries = resolvePromptRateSeriesShare(rolePts, prefillRoleKeys, stepSec);
+      if (fromRoleSeries) return fromRoleSeries;
+    } else {
+      const fromAggSeries = resolvePromptRateSeriesShare(slicedSrvPts, unprefixedKeys, stepSec);
+      if (fromAggSeries) return fromAggSeries;
+    }
+
+    // In "full" mode, prefer exact token-weighted ratio from derived.prompt_tokens_by_role_source
+    // (which includes external_kv_tokens) over unweighted prefix_cache_hit_percent series mean.
+    const derivedRoleShare = extractDerivedRoleSourceShare(derived, isDisagg);
+    if (mode === "full" && derivedRoleShare) {
+      return derivedRoleShare;
+    }
+
+    // Tier 2a: Window-sliced prefix_cache_hit_percent series
+    if (isDisagg) {
+      const hitFromSbrSeries = meanHitPctFromPoints(prefillPts, "prefix_cache_hit_percent", "prefix_cache_hit_ratio");
+      if (hitFromSbrSeries) return hitFromSbrSeries;
+      const hitFromRoleSeries = meanHitPctFromPoints(rolePts, "prefill_prefix_cache_hit_percent", "prefill_prefix_cache_hit_ratio");
+      if (hitFromRoleSeries) return hitFromRoleSeries;
+    } else {
+      const hitFromAggSeries = meanHitPctFromPoints(slicedSrvPts, "prefix_cache_hit_percent", "prefix_cache_hit_ratio");
+      if (hitFromAggSeries) return hitFromAggSeries;
+    }
+
+    // Tier 2b: Server summary / derived fallback
+    if (derivedRoleShare) {
+      return derivedRoleShare;
+    }
+
+    const activeWin = win || ((cs.windows && (mode === "full" ? (cs.windows.full || cs.windows.profiling) : (cs.windows.profiling || cs.windows.full))) || {});
+    const fullWin = (cs.windows && cs.windows.full) || {};
+    const durSec = strictFirstFinite(activeWin.duration_seconds, cs.duration_seconds, fullWin.duration_seconds);
+
+    const rateSummaryObj = isDisagg ? (sbr.prefill || roleSum.prefill || null) : summary;
+    if (rateSummaryObj && typeof rateSummaryObj === "object") {
+      const lcMean = strictPodStatMean(rateSummaryObj, "engine_prompt_local_cache_tps");
+      const ekMean = strictPodStatMean(rateSummaryObj, "engine_prompt_external_tps");
+      if (lcMean !== null || ekMean !== null) {
+        const fcMean = strictPodStatMean(rateSummaryObj, "engine_prompt_local_compute_tps");
+        const inMean = strictFirstFinite(
+          strictPodStatMean(rateSummaryObj, "input_token_rate_tps"),
+          strictPodStatMean(rateSummaryObj, "prompt_tokens_tps")
+        );
+        const cachedRate = Math.max(0, lcMean || 0) + Math.max(0, ekMean || 0);
+        const totalRate = fcMean !== null
+          ? cachedRate + Math.max(0, fcMean)
+          : Math.max(cachedRate, Math.max(0, inMean || 0));
+        if (totalRate > 0) {
+          const sharePct = clampPct((cachedRate / totalRate) * 100);
+          const hasDur = durSec !== null && durSec > 0;
+          return {
+            sharePct,
+            uncachedSharePct: clampPct(100 - sharePct),
+            cachedTokens: hasDur ? Math.round(cachedRate * durSec) : null,
+            totalInputTokens: hasDur ? Math.round(totalRate * durSec) : null,
+            source: "server_summary_rates",
+          };
+        }
+      }
+    }
+
+    const isPdCanonical = Boolean(st.metric_sources && st.metric_sources.pd_canonical_metrics === "role_separated");
+    const aggSummaryHit = strictFirstFinite(
+      strictPodStatMean(summary, "prefix_cache_hit_percent"),
+      strictPodStatMean(summary, "prefix_cache_hit_ratio") !== null
+        ? strictPodStatMean(summary, "prefix_cache_hit_ratio") * 100
+        : null,
+      summary && summary.prefix_cache_hit_pct
+    );
+    const hitMean = isDisagg
+      ? strictFirstFinite(
+          strictPodStatMean(sbr.prefill, "prefix_cache_hit_percent"),
+          roleSum.prefill && roleSum.prefill.prefix_cache_hit_percent,
+          sbr.prefill && strictPodStatMean(sbr.prefill, "prefix_cache_hit_ratio") !== null
+            ? strictPodStatMean(sbr.prefill, "prefix_cache_hit_ratio") * 100
+            : null,
+          roleSum.prefill && isStrictFiniteMetric(roleSum.prefill.prefix_cache_hit_ratio)
+            ? Number(roleSum.prefill.prefix_cache_hit_ratio) * 100
+            : null,
+          isPdCanonical ? aggSummaryHit : null
+        )
+      : aggSummaryHit;
+    if (hitMean !== null) {
+      const sharePct = clampPct(hitMean);
+      return {
+        sharePct,
+        uncachedSharePct: clampPct(100 - sharePct),
+        cachedTokens: null,
+        totalInputTokens: null,
+        source: "prefix_cache_hit_mean",
+      };
+    }
+
+    // Tier 3: Client-only fallback (only when cached tokens are explicitly reported and total > 0)
+    const winCached = strictFirstFinite(
+      activeWin.cached_tokens,
+      activeWin.client_cached_tokens,
+      activeWin.cached_input_tokens,
+      activeWin.token_flow && activeWin.token_flow.cached_tokens
+    );
+    const winReqCount = strictFirstFinite(activeWin.request_count, activeWin.total_requests);
+    const winInputMean = strictFirstFinite(
+      activeWin.input_tokens && activeWin.input_tokens.mean,
+      activeWin.input_tokens && activeWin.input_tokens.avg
+    );
+    const winTotal = strictFirstFinite(
+      activeWin.total_input_tokens,
+      activeWin.input_tokens,
+      activeWin.prompt_tokens,
+      activeWin.total_prompt_tokens,
+      activeWin.sent_tokens,
+      activeWin.token_flow && activeWin.token_flow.sent_tokens,
+      activeWin.input_tokens && activeWin.input_tokens.sum,
+      activeWin.input_tokens && activeWin.input_tokens.total,
+      winInputMean !== null && winReqCount !== null && winReqCount > 0 ? Math.round(winInputMean * winReqCount) : null
+    );
+    if (winCached !== null && winCached >= 0 && winTotal !== null && winTotal > 0) {
+      const cachedTokens = Math.round(winCached);
+      const totalInputTokens = Math.round(winTotal);
+      const sharePct = clampPct((cachedTokens / totalInputTokens) * 100);
+      return {
+        sharePct,
+        uncachedSharePct: clampPct(100 - sharePct),
+        cachedTokens,
+        totalInputTokens,
+        source: "client_window",
+      };
+    }
+
+    const tfCandidates = mode === "profiling"
+      ? [cs.token_flow_profiling, cs.token_flow, derived.token_flow]
+      : [cs.token_flow, derived.token_flow];
+    for (const tf of tfCandidates) {
+      if (!tf || typeof tf !== "object") continue;
+      const tfCached = strictFirstFinite(tf.cached_tokens, tf.client_cached_tokens, tf.cached_input_tokens);
+      const tfTotal = strictFirstFinite(tf.total_input_tokens, tf.input_tokens, tf.prompt_tokens, tf.sent_tokens);
+      if (tfCached !== null && tfCached >= 0 && tfTotal !== null && tfTotal > 0) {
+        const cachedTokens = Math.round(tfCached);
+        const totalInputTokens = Math.round(tfTotal);
+        const sharePct = clampPct((cachedTokens / totalInputTokens) * 100);
+        return {
+          sharePct,
+          uncachedSharePct: clampPct(100 - sharePct),
+          cachedTokens,
+          totalInputTokens,
+          source: "token_flow",
+        };
+      }
+    }
+
+    return {
+      sharePct: null,
+      uncachedSharePct: null,
+      cachedTokens: null,
+      totalInputTokens: null,
+      source: "unavailable",
+    };
+  }
+
   function renderOverview(pageNode) {
+    const pal = activePalette();
+    const linePal = activeLinePalette();
+    const thrColors = activeThroughputQpsColors();
     const d = state.data;
     const f = d.forensics || {};
     const verdict = f.verdict || {};
@@ -4977,6 +7799,21 @@
     const fullWin = (cs.windows && cs.windows.full) || {};
     const { warmupEnd } = resolveRunPhaseBoundaries(d);
     const sevClass = verdict.severity === "critical" ? "crit" : verdict.severity === "warning" ? "warn" : "good";
+
+    const rawFindings = Array.isArray(f.findings) ? f.findings : [];
+    const issueFindings = rawFindings.filter((item) => {
+      if (!item || typeof item !== "object") return false;
+      const sev = String(item.severity || "").toLowerCase();
+      const code = String(item.code || "").toLowerCase();
+      return (sev === "critical" || sev === "warning") && code !== "healthy";
+    });
+    const bottlenecksCount = issueFindings.length;
+    const hasVerdictIssue = Boolean(
+      verdict.severity === "critical"
+      || verdict.severity === "warning"
+      || (verdict.code && String(verdict.code).toLowerCase() !== "healthy")
+    );
+    const showBottlenecksLink = bottlenecksCount > 0 || hasVerdictIssue;
 
     const hero = el("div", { className: `hero ${sevClass}` }, [
       el("div", { className: "hero-top" }, [
@@ -5000,6 +7837,15 @@
             el("span", { textContent: `Goodput: ${num(verdict.goodput_rps)} req/s (${intFmt(verdict.goodput_per_hr)} / hr)` }),
             helpBadge("Goodput"),
           ]),
+          showBottlenecksLink
+            ? el("button", {
+                type: "button",
+                className: "nav-jump-btn",
+                "data-nav-target": "bottlenecks",
+                textContent: bottlenecksCount > 0 ? `Open Bottlenecks (${bottlenecksCount}) →` : "Open Bottlenecks →",
+                onClick: () => switchPage("bottlenecks", "b-verdict"),
+              })
+            : null,
         ]),
       ]),
       el("div", { textContent: verdict.reason || "No bottleneck verdict summary recorded." }),
@@ -5014,18 +7860,26 @@
                   className: "evidence-btn",
                   textContent: typeof item === "string" ? item : item.summary || item.message || JSON.stringify(item),
                   onClick: () => {
-                    const target = (item && (item.tab || item.target_tab)) || (f.findings && f.findings[idx] && f.findings[idx].tab) || "bottlenecks";
-                    if (target) {
-                      switchPage(target);
-                      const anchor = (item && item.anchor)
-                        || (f.findings && f.findings[idx] && f.findings[idx].anchor)
-                        || (typeof item === "string" && item.startsWith("Stage Breakdown") ? "b-stage-breakdown" : null);
-                      if (anchor) {
-                        const anchorEl = document.getElementById(anchor);
-                        if (anchorEl && typeof anchorEl.scrollIntoView === "function") {
-                          anchorEl.scrollIntoView({ behavior: "smooth" });
-                        }
-                      }
+                    const isStageBreakdownStr = typeof item === "string" && item.startsWith("Stage Breakdown");
+                    const isNixlStr = typeof item === "string" && item.startsWith("NIXL ");
+                    const pairedFinding = !isStageBreakdownStr && !isNixlStr && f.findings && f.findings[idx] ? f.findings[idx] : null;
+                    const rawTarget = isStageBreakdownStr
+                      ? "serving"
+                      : isNixlStr
+                        ? "transfer"
+                        : ((item && typeof item === "object" && (item.tab || item.target_tab))
+                            || (pairedFinding && (pairedFinding.tab || pairedFinding.target_tab))
+                            || "bottlenecks");
+                    const rawAnchor = (item && typeof item === "object" && (item.anchor || item.target_anchor))
+                      || (isStageBreakdownStr ? "s-latency" : null)
+                      || (isNixlStr ? "dt-nixl" : null)
+                      || (pairedFinding && (pairedFinding.anchor || pairedFinding.target_anchor))
+                      || null;
+                    const itemCode = (item && typeof item === "object" && item.code)
+                      || (pairedFinding && pairedFinding.code)
+                      || null;
+                    if (rawTarget || rawAnchor || itemCode) {
+                      switchPage(rawTarget, rawAnchor, itemCode);
                     }
                   },
                 }),
@@ -5059,32 +7913,148 @@
     const totalReq = win.request_count !== undefined ? win.request_count : win.total_requests;
     const fullReq = fullWin.request_count !== undefined ? fullWin.request_count : fullWin.total_requests;
 
-    const kpiGrid = el("div", { className: "grid-kpis" }, [
+    const cachedInputInfo = resolveCachedInputTokenShare(d, win, state.windowMode);
+    const cachedInputVal = cachedInputInfo.sharePct !== null ? pct(cachedInputInfo.sharePct) : "Unavailable";
+    const cachedInputSub = cachedInputInfo.sharePct !== null
+      ? (cachedInputInfo.cachedTokens !== null && cachedInputInfo.totalInputTokens !== null
+          ? `Cached / Total: ${intFmt(cachedInputInfo.cachedTokens)} / ${intFmt(cachedInputInfo.totalInputTokens)} tok | Uncached: ${pct(cachedInputInfo.uncachedSharePct)}`
+          : `Uncached Compute: ${pct(cachedInputInfo.uncachedSharePct)}`)
+      : "Cached / Total: — | Uncached: —";
+
+    const ovPowerRows = [];
+    let ovPowerScope = null;
+    let ovHasRowAvg = false;
+    let ovHasRowPeak = false;
+    (st.per_pod || []).forEach((pod) => {
+      const pair = extractAccelPowerPair(pod);
+      if (pair.avgW !== null || pair.peakW !== null) {
+        if (pair.avgW !== null) ovHasRowAvg = true;
+        if (pair.peakW !== null) ovHasRowPeak = true;
+        ovPowerRows.push({
+          label: pod.pod || pod.device || "pod",
+          avgW: pair.avgW ?? 0,
+          peakW: pair.peakW ?? pair.avgW ?? 0,
+        });
+      }
+    });
+    if (ovPowerRows.length > 0) {
+      ovPowerScope = "pod";
+    } else {
+      (st.per_node || []).forEach((node) => {
+        const pair = extractAccelPowerPair(node);
+        if (pair.avgW !== null || pair.peakW !== null) {
+          if (pair.avgW !== null) ovHasRowAvg = true;
+          if (pair.peakW !== null) ovHasRowPeak = true;
+          ovPowerRows.push({
+            label: node.node || "node",
+            avgW: pair.avgW ?? 0,
+            peakW: pair.peakW ?? pair.avgW ?? 0,
+          });
+        }
+      });
+      if (ovPowerRows.length > 0) {
+        ovPowerScope = "node";
+      }
+    }
+    const ovSummaryPower = extractAccelPowerPair(summarySrv);
+    const ovLegacyPowerSummary = st.power_summary || {};
+    let ovAvgPowerW = firstFinite(
+      energy.accelerator_avg_power_watts,
+      ovSummaryPower.avgW,
+      ovLegacyPowerSummary.mean,
+      ovLegacyPowerSummary.avg,
+      st.power && st.power.avg_watts,
+      energy.avg_power_watts
+    );
+    let ovPeakPowerW = firstFinite(
+      energy.accelerator_peak_power_watts,
+      ovSummaryPower.peakW,
+      ovLegacyPowerSummary.max,
+      ovLegacyPowerSummary.peak,
+      st.power && st.power.peak_watts,
+      energy.peak_power_watts
+    );
+    if (ovAvgPowerW === null && ovPowerRows.length > 0 && ovHasRowAvg) {
+      ovAvgPowerW = ovPowerRows.reduce((sum, row) => sum + row.avgW, 0);
+    }
+    if (ovPeakPowerW === null && ovPowerRows.length > 0 && (ovHasRowPeak || ovHasRowAvg)) {
+      ovPeakPowerW = ovPowerRows.reduce((sum, row) => sum + row.peakW, 0);
+    }
+    if (ovPowerRows.length === 0 && (ovAvgPowerW !== null || ovPeakPowerW !== null)) {
+      ovPowerRows.push({
+        label: "Cluster Total",
+        avgW: ovAvgPowerW ?? 0,
+        peakW: ovPeakPowerW ?? ovAvgPowerW ?? 0,
+      });
+      ovPowerScope = "summary";
+    }
+    const ovEnergyWh = firstFinite(
+      energy.accelerator_energy_wh,
+      st.energy_wh,
+      energy.total_wh,
+      st.power && st.power.energy_wh,
+      summarySrv.energy_wh
+    );
+    const ovFullTokens = firstFinite(fullWin.total_output_tokens, fullWin.output_tokens_total);
+    const ovTokPerWh = firstFinite(
+      energy.output_tokens_per_wh,
+      ovEnergyWh !== null && ovEnergyWh > 0 && ovFullTokens !== null ? ovFullTokens / ovEnergyWh : null
+    );
+
+    const kpiGrid = el("div", { className: "grid-kpis grid-kpis-4" }, [
       kpiTile("Completed / SLO-Compliant Requests", `${intFmt(totalReq)} / ${intFmt(win.good_requests)}`, `Full: ${intFmt(fullReq)} | Failed: ${intFmt(win.failed_requests)}`),
-      kpiTile("Request Throughput / Goodput", `${num(win.throughput_rps)} / ${num(win.goodput_rps)} req/s`, `Output Throughput: ${num(win.output_tok_per_s, 1)} tok/s`),
+      kpiTile("Request Throughput / Goodput", `${num(win.throughput_rps)} / ${num(win.goodput_rps)} req/s`, `Goodput: ${num(win.goodput_rps)} req/s | Output Throughput: ${num(win.output_tok_per_s, 1)} tok/s`),
       kpiTile("TTFT (P50 / P90 / P99)", `${msFmt(statVal(ttftDist, "p50_ms"))} / ${msFmt(statVal(ttftDist, "p90_ms"))}`, `P99: ${msFmt(statVal(ttftDist, "p99_ms"))}`),
-      kpiTile("TPOT (P50 / P90 / P99)", `${tpotFmt(statVal(tpotDist, "p50_ms"))} / ${tpotFmt(statVal(tpotDist, "p90_ms"))}`, `P99: ${tpotFmt(statVal(tpotDist, "p99_ms"))}`),
+      kpiTile("TPOT (P50 / P90 / P99)", `${tpotFmt(statVal(tpotDist, "p50_ms"))} / ${tpotFmt(statVal(tpotDist, "p90_ms"))}`, `P99: ${tpotFmt(statVal(tpotDist, "p99_ms"))} | Mean TPOT: ${tpotFmt(win.tpot_mean)}`),
       kpiTile("Error Rate", pct(win.error_rate_pct), `Failed: ${intFmt(win.failed_requests)}`),
+      kpiTile("Cached Input Token Share", cachedInputVal, cachedInputSub),
       kpiTile("Peak KV Cache Usage", pct(kvPeakPct), `Prefix Cache Hit Rate: ${pct(hitPct)}`),
-      kpiTile(`${hwLabel} Power (Avg / Peak)`, `${num(energy.accelerator_avg_power_watts, 1)} W / ${num(energy.accelerator_peak_power_watts, 1)} W`, `Energy: ${num(energy.accelerator_energy_wh, 2)} Wh (${num(energy.output_tokens_per_wh, 1)} tok/Wh)`),
+      kpiTile(`${hwLabel} Power (Avg / Peak)`, `${num(ovAvgPowerW, 1)} W / ${num(ovPeakPowerW, 1)} W`, `Energy: ${num(ovEnergyWh, 2)} Wh (${num(ovTokPerWh, 1)} tok/Wh)`),
     ]);
     pageNode.appendChild(makeSection("o-kpis", "Summary KPIs", `Window: ${state.windowMode}`, kpiGrid));
 
     const buckets = cs.buckets || cs.timeseries || [];
     const bucketX = (p) => Number(p.mid_seconds ?? p.time_seconds ?? p.start_seconds ?? p.t ?? 0);
+    const defaultBucketSec = isFiniteMetric(cs.bucket_seconds) && Number(cs.bucket_seconds) > 0 ? Number(cs.bucket_seconds) : null;
+    const bucketDuration = (p) => {
+      if (!p || typeof p !== "object") return defaultBucketSec;
+      if (isFiniteMetric(p.duration_seconds) && Number(p.duration_seconds) > 0) return Number(p.duration_seconds);
+      if (isFiniteMetric(p.bucket_seconds) && Number(p.bucket_seconds) > 0) return Number(p.bucket_seconds);
+      if (isFiniteMetric(p.end_seconds) && isFiniteMetric(p.start_seconds)) {
+        const span = Number(p.end_seconds) - Number(p.start_seconds);
+        if (Number.isFinite(span) && span > 0) return span;
+      }
+      return defaultBucketSec;
+    };
+    const bucketArrivedRps = (p) => {
+      if (!p || typeof p !== "object") return null;
+      if (isFiniteMetric(p.arrived_rps)) return Number(p.arrived_rps);
+      if (isFiniteMetric(p.request_arrival_rps)) return Number(p.request_arrival_rps);
+      if (isFiniteMetric(p.target_arrival_rps)) return Number(p.target_arrival_rps);
+      const dur = bucketDuration(p);
+      if (isFiniteMetric(p.arrived_requests) && dur !== null && dur > 0) {
+        return Number(p.arrived_requests) / dur;
+      }
+      return null;
+    };
+    const arrivedPts = buckets.map((p) => ({ x: bucketX(p), y: bucketArrivedRps(p) }));
+    const hasArrivedSeries = arrivedPts.some(isFiniteChartPoint);
     const { drainStart } = resolveRunPhaseBoundaries(d);
-    const drainNote = drainStart !== null ? ` · Drain starts at ${fmtDec(drainStart)}s` : "";
 
     const thrHost = el("div", { className: "chart-box" });
-    pageNode.appendChild(makeSection("o-thr", "Throughput over Time", `Completed vs Goodput (req/s) & Output Throughput (tok/s)${drainNote}`, thrHost));
+    const thrSubtitle = hasArrivedSeries
+      ? "Arrived vs Completed vs Goodput (req/s) & Output Throughput (tok/s)"
+      : "Completed vs Goodput (req/s) & Output Throughput (tok/s)";
+    pageNode.appendChild(makeSection("o-thr", "Throughput over Time", thrSubtitle, thrHost));
     LineBandChart(thrHost, {
       warmupEnd,
       drainStart,
       rightLabel: "tok/s",
       series: [
-        { label: "Completed req/s", points: buckets.map((p) => ({ x: bucketX(p), y: p.throughput_rps ?? p.completed_rps })) },
-        { label: "Goodput req/s", points: buckets.map((p) => ({ x: bucketX(p), y: p.goodput_rps })) },
-        { label: "Output Throughput (tok/s)", axis: "right", points: buckets.map((p) => ({ x: bucketX(p), y: p.output_tok_per_s })) },
+        { label: "Completed req/s", color: thrColors.completed, area: true, points: buckets.map((p) => ({ x: bucketX(p), y: p.throughput_rps ?? p.completed_rps })) },
+        { label: "Goodput req/s", color: thrColors.goodput, area: true, points: buckets.map((p) => ({ x: bucketX(p), y: p.goodput_rps })) },
+        { label: "Output Throughput (tok/s)", axis: "right", color: thrColors.outputTps, points: buckets.map((p) => ({ x: bucketX(p), y: p.output_tok_per_s })) },
+        ...(hasArrivedSeries ? [{ label: "Arrived req/s", color: thrColors.arrived, points: arrivedPts }] : []),
       ],
     });
 
@@ -5101,12 +8071,12 @@
     ];
     const DEFAULT_LATENCY_STATS = ["p50", "mean", "p90"];
     const latencyStatDefs = [
-      { key: "min", label: "Min", color: PALETTE[5], strokeDasharray: "2 3", strokeWidth: 1.5, opacity: 0.82 },
-      { key: "p50", label: "P50", color: PALETTE[0], strokeDasharray: null, strokeWidth: 2.2, opacity: 1.0 },
-      { key: "mean", label: "Mean", color: PALETTE[1], strokeDasharray: "6 3", strokeWidth: 1.8, opacity: 0.92 },
-      { key: "p90", label: "P90", color: PALETTE[3], strokeDasharray: "4 2", strokeWidth: 1.8, opacity: 0.92 },
-      { key: "p99", label: "P99", color: PALETTE[6], strokeDasharray: "8 3 2 3", strokeWidth: 1.8, opacity: 0.9 },
-      { key: "max", label: "Max", color: PALETTE[4], strokeDasharray: "1.5 2.5", strokeWidth: 1.6, opacity: 0.85 },
+      { key: "min", label: "Min", color: isLightTheme() ? LATENCY_STAT_COLORS_LIGHT.min : pal[5], strokeDasharray: "2 3", strokeWidth: 1.5, opacity: 0.82 },
+      { key: "p50", label: "P50", color: isLightTheme() ? LATENCY_STAT_COLORS_LIGHT.p50 : pal[0], strokeDasharray: null, strokeWidth: 2.2, opacity: 1.0 },
+      { key: "mean", label: "Mean", color: isLightTheme() ? LATENCY_STAT_COLORS_LIGHT.mean : pal[1], strokeDasharray: "6 3", strokeWidth: 1.8, opacity: 0.92 },
+      { key: "p90", label: "P90", color: isLightTheme() ? LATENCY_STAT_COLORS_LIGHT.p90 : pal[3], strokeDasharray: "4 2", strokeWidth: 1.8, opacity: 0.92 },
+      { key: "p99", label: "P99", color: isLightTheme() ? LATENCY_STAT_COLORS_LIGHT.p99 : pal[6], strokeDasharray: "8 3 2 3", strokeWidth: 1.8, opacity: 0.9 },
+      { key: "max", label: "Max", color: isLightTheme() ? LATENCY_STAT_COLORS_LIGHT.max : pal[4], strokeDasharray: "1.5 2.5", strokeWidth: 1.6, opacity: 0.85 },
     ];
     function bucketLatencyStat(bucket, metricKey, statKey) {
       if (!bucket || typeof bucket !== "object") return null;
@@ -5120,12 +8090,12 @@
       return null;
     }
     function activeMetricsForMode(mode) {
-      if (mode === "ttft") return [{ key: "ttft", label: "TTFT", unit: "ms", formatValue: msFmt, baseColor: PALETTE[0] }];
-      if (mode === "tpot") return [{ key: "tpot", label: "TPOT", unit: "ms/tok", formatValue: tpotFmt, baseColor: PALETTE[1] }];
-      if (mode === "e2e") return [{ key: "e2e", label: "E2E", unit: "ms", formatValue: msFmt, baseColor: PALETTE[3] }];
+      if (mode === "ttft") return [{ key: "ttft", label: "TTFT", unit: "ms", formatValue: msFmt, baseColor: linePal[0] }];
+      if (mode === "tpot") return [{ key: "tpot", label: "TPOT", unit: "ms", formatValue: tpotFmt, baseColor: linePal[1] }];
+      if (mode === "e2e") return [{ key: "e2e", label: "E2E", unit: "ms", formatValue: msFmt, baseColor: linePal[3] }];
       return [
-        { key: "ttft", label: "TTFT", unit: "ms", formatValue: msFmt, baseColor: PALETTE[0] },
-        { key: "tpot", label: "TPOT", unit: "ms/tok", formatValue: tpotFmt, baseColor: PALETTE[1] },
+        { key: "ttft", label: "TTFT", unit: "ms", formatValue: msFmt, baseColor: linePal[0] },
+        { key: "tpot", label: "TPOT", unit: "ms", formatValue: tpotFmt, baseColor: linePal[1] },
       ];
     }
     function isLatencyStatAvailable(statKey, metrics) {
@@ -5227,8 +8197,9 @@
           ? slos.e2e_ms
           : slos.ttft_ms;
       const sloMetric = mode === "tpot" ? "TPOT" : mode === "e2e" ? "E2E" : "TTFT";
-      const sloLabel = sloLine !== null ? `SLO: ${msFmt(sloLine)}` : null;
-      const sloLegendLabel = sloLine !== null ? `${sloMetric} SLO (${msFmt(sloLine)})` : null;
+      const sloFmt = mode === "tpot" ? tpotFmt : msFmt;
+      const sloLabel = sloLine !== null ? `SLO: ${sloFmt(sloLine)}` : null;
+      const sloLegendLabel = sloLine !== null ? `${sloMetric} SLO (${sloFmt(sloLine)})` : null;
       LineBandChart(perfHost, { warmupEnd, drainStart, sloLine, sloLabel, sloLegendLabel, series });
     }
 
@@ -5249,30 +8220,38 @@
 
     latencyStatDefs.forEach((statDef) => {
       const isAct = (state.latencyStats || DEFAULT_LATENCY_STATS).includes(statDef.key);
-      const btn = el("button", {
-        type: "button",
-        className: `pill-btn${isAct ? " active" : ""}`,
-        "aria-pressed": isAct ? "true" : "false",
-        "data-stat": statDef.key,
-        textContent: statDef.label,
-        onClick: () => {
-          const mode = state.latencyMetric || "all";
-          const metrics = activeMetricsForMode(mode);
-          if (!isLatencyStatAvailable(statDef.key, metrics)) return;
-          const availKeys = latencyStatDefs.filter((s) => isLatencyStatAvailable(s.key, metrics)).map((s) => s.key);
-          const current = Array.isArray(state.latencyStats) ? state.latencyStats.slice() : DEFAULT_LATENCY_STATS.slice();
-          const idx = current.indexOf(statDef.key);
-          if (idx >= 0) {
-            const remainingAvail = current.filter((k) => k !== statDef.key && availKeys.includes(k));
-            if (!remainingAvail.length) return;
-            current.splice(idx, 1);
-          } else {
-            current.push(statDef.key);
-          }
-          state.latencyStats = latencyStatDefs.map((s) => s.key).filter((k) => current.includes(k));
-          renderLatencyChart();
-        },
+      const dot = el("span", {
+        className: "stat-dot",
+        "aria-hidden": "true",
+        style: `background-color:${statDef.color};opacity:${statDef.opacity}`,
       });
+      const btn = el(
+        "button",
+        {
+          type: "button",
+          className: `pill-btn${isAct ? " active" : ""}`,
+          "aria-pressed": isAct ? "true" : "false",
+          "data-stat": statDef.key,
+          onClick: () => {
+            const mode = state.latencyMetric || "all";
+            const metrics = activeMetricsForMode(mode);
+            if (!isLatencyStatAvailable(statDef.key, metrics)) return;
+            const availKeys = latencyStatDefs.filter((s) => isLatencyStatAvailable(s.key, metrics)).map((s) => s.key);
+            const current = Array.isArray(state.latencyStats) ? state.latencyStats.slice() : DEFAULT_LATENCY_STATS.slice();
+            const idx = current.indexOf(statDef.key);
+            if (idx >= 0) {
+              const remainingAvail = current.filter((k) => k !== statDef.key && availKeys.includes(k));
+              if (!remainingAvail.length) return;
+              current.splice(idx, 1);
+            } else {
+              current.push(statDef.key);
+            }
+            state.latencyStats = latencyStatDefs.map((s) => s.key).filter((k) => current.includes(k));
+            renderLatencyChart();
+          },
+        },
+        [dot, statDef.label]
+      );
       statButtons.push({ def: statDef, btn });
       perfStatBar.appendChild(btn);
     });
@@ -5302,13 +8281,22 @@
 
     perfControls.append(perfTabs, perfStatBar);
     perfWrap.append(perfControls, perfHost);
-    pageNode.appendChild(makeSection("o-perf", "Latency over Time", `Selectable Min / P50 / Mean / P90 / P99 / Max (completed-request buckets, P50–P90 band)${drainNote}`, perfWrap));
+    pageNode.appendChild(makeSection("o-perf", "Latency over Time", "Selectable Min / P50 / Mean / P90 / P99 / Max (completed-request buckets, P50–P90 band)", perfWrap));
     renderLatencyChart();
 
     const concHost = el("div", { className: "chart-box" });
     const srvPts = serverSeriesPoints(st, cs);
     const configuredConcurrency = resolveConfiguredConcurrency(d);
-    pageNode.appendChild(makeSection("o-conc", "In-Flight Concurrency", `Client in-flight requests vs vLLM running requests${drainNote}`, concHost));
+    pageNode.appendChild(makeSection("o-conc", "In-Flight Concurrency", "Client in-flight requests vs vLLM running requests", concHost));
+    const concClientPts = buckets.map((p) => ({ x: bucketX(p), y: p.in_flight_concurrency ?? p.in_flight }));
+    const concRunningPts = srvPts.map((p) => ({ x: p._t, y: p.running_requests ?? p.running }));
+    const concSeries = [];
+    if (concClientPts.some(isFiniteChartPoint)) {
+      concSeries.push({ label: "Client In-Flight Requests", color: linePal[concSeries.length % linePal.length], points: concClientPts });
+    }
+    if (concRunningPts.some(isFiniteChartPoint)) {
+      concSeries.push({ label: "vLLM Running Requests", color: linePal[concSeries.length % linePal.length], points: concRunningPts });
+    }
     LineBandChart(concHost, {
       warmupEnd,
       drainStart,
@@ -5318,13 +8306,10 @@
               value: configuredConcurrency,
               label: `Configured: ${intFmt(configuredConcurrency)}`,
               legendLabel: `Configured Concurrency (${intFmt(configuredConcurrency)})`,
-              color: PALETTE[2],
+              color: activeThresholdColor(),
             }
           : null,
-      series: [
-        { label: "Client In-Flight Requests", points: buckets.map((p) => ({ x: bucketX(p), y: p.in_flight_concurrency ?? p.in_flight })) },
-        { label: "vLLM Running Requests", points: srvPts.map((p) => ({ x: p._t, y: p.running_requests ?? p.running })) },
-      ],
+      series: concSeries,
     });
 
     const cold = cs.cold_start_comparison || {};
@@ -5343,7 +8328,7 @@
     ];
     const COLD_METRIC_DEFS = [
       { key: "ttft", label: "TTFT", unit: "ms", formatValue: msFmt },
-      { key: "tpot", label: "TPOT", unit: "ms/tok", formatValue: tpotFmt },
+      { key: "tpot", label: "TPOT", unit: "ms", formatValue: tpotFmt },
       { key: "e2e", label: "E2E", unit: "ms", formatValue: msFmt },
     ];
     function coldWindowStat(win, compactDist, metricKey, statKey) {
@@ -5413,12 +8398,12 @@
           grouped: true,
           yLabel: activeMetric.unit,
           formatValue: activeMetric.formatValue,
-          emptyText: cold.note || "Warmup vs steady-state comparison unavailable.",
+          emptyText: "Warmup vs steady-state comparison unavailable.",
           items: rows.map((r) => ({
             label: r.statLabel,
             segments: [
-              { label: "Warmup Phase", value: r.warm, color: PALETTE[2] },
-              { label: "Steady-State", value: r.steady, color: PALETTE[0] },
+              { label: "Warmup Phase", value: r.warm, color: pal[0] },
+              { label: "Steady-State", value: r.steady, color: pal[1] },
             ],
           })),
         });
@@ -5489,32 +8474,39 @@
       renderColdComparison();
       coldNode = coldWrap;
     } else {
-      coldNode = el("div", { className: "empty-note", textContent: cold.note || "Warmup vs steady-state comparison unavailable." });
+      coldNode = el("div", { className: "empty-note", textContent: "Warmup vs steady-state comparison unavailable." });
     }
-    const coldSubtitle = cold.note || (
-      isAutoCold
-        ? "Auto 10% warmup phase vs steady-state serving (Min, P50, Mean, P90, P99, Max)"
-        : "Warmup phase latency vs steady-state profiling window (Min, P50, Mean, P90, P99, Max)"
-    );
+    const coldSubtitle = "Warmup phase vs steady-state latency percentiles (Min, P50, Mean, P90, P99, Max)";
     pageNode.appendChild(makeSection("o-cold", "Warmup vs Steady-State Latency", coldSubtitle, coldNode));
 
-    const pwrPods = (st.per_pod || []).filter((p) => p.gpu_power_watts || p.xpu_power_watts || p.power_watts);
+    const pwrSubtitle =
+      ovPowerScope === "node"
+        ? "Per-node average vs peak power (W) and total energy"
+        : ovPowerScope === "summary"
+          ? "Cluster total average vs peak power (W) and total energy"
+          : "Per-pod average vs peak power (W) and total energy";
     const pwrHost = el("div", { className: "chart-box" });
-    pageNode.appendChild(makeSection("o-power", `${hwLabel} Power & Energy`, "Per-pod average vs peak power (W) and total energy", pwrHost));
-    StackedBarAreaChart(pwrHost, {
-      grouped: true,
-      emptyText: `No ${hwLabel.toLowerCase()} power telemetry collected for this run.`,
-      items: pwrPods.map((pod) => {
-        const pwr = pod.gpu_power_watts || pod.xpu_power_watts || pod.power_watts || {};
-        return {
-          label: pod.pod || "pod",
+    pageNode.appendChild(makeSection("o-power", `${hwLabel} Power & Energy`, pwrSubtitle, pwrHost));
+    if (!ovPowerRows.length && ovEnergyWh !== null) {
+      pwrHost.replaceChildren(
+        el("div", {
+          className: "empty-note",
+          textContent: `Total ${hwLabel.toLowerCase()} energy (${num(ovEnergyWh, 2)} Wh) reported in Summary KPIs; per-device power breakdown unavailable.`,
+        })
+      );
+    } else {
+      StackedBarAreaChart(pwrHost, {
+        grouped: true,
+        emptyText: `No ${hwLabel.toLowerCase()} power telemetry collected for this run.`,
+        items: ovPowerRows.slice(0, 12).map((row) => ({
+          label: row.label,
           segments: [
-            { label: "Avg Power (W)", value: pwr.mean || 0, color: PALETTE[0] },
-            { label: "Peak Power (W)", value: pwr.max || 0, color: PALETTE[2] },
+            { label: "Avg Power (W)", value: row.avgW, color: pal[0] },
+            { label: "Peak Power (W)", value: row.peakW, color: pal[1] },
           ],
-        };
-      }),
-    });
+        })),
+      });
+    }
   }
 
   function renderSingleCdfSvg(host, pts, opts) {
@@ -5550,7 +8542,8 @@
       const svg = svgEl("svg", { viewBox: `0 0 ${width} ${height}`, width: "100%", height, style: "display:block" });
     const grid = cssVar("--border");
     const muted = cssVar("--text-muted");
-    const color = cfg.color || PALETTE[0];
+    const pal = activeLinePalette();
+    const color = cfg.color || pal[0];
     const unit = cfg.unit || "";
 
     [0, 25, 50, 75, 100].forEach((p) => {
@@ -5595,16 +8588,18 @@
     }
 
     const refDefs = [
-      { label: "P50", val: cfg.p50, color: PALETTE[2] },
-      { label: "P90", val: cfg.p90, color: PALETTE[4] },
-    ].filter((r) => isFiniteMetric(r.val) && Number(r.val) >= minX && Number(r.val) <= maxX);
+      { label: "P50", val: cfg.p50 },
+      { label: "P90", val: cfg.p90 },
+    ]
+      .filter((r) => isFiniteMetric(r.val) && Number(r.val) >= minX && Number(r.val) <= maxX)
+      .map((r, idx) => ({ ...r, color: pal[(idx + 1) % pal.length] }));
     let lastRefX = null;
     refDefs.forEach((ref, idx) => {
       const rx = sx(Number(ref.val));
       const yOffset = lastRefX !== null && Math.abs(rx - lastRefX) < 28 ? 11 * idx : 0;
       lastRefX = rx;
       svg.appendChild(svgEl("line", { x1: rx.toFixed(1), y1: pad.t, x2: rx.toFixed(1), y2: pad.t + ih, stroke: ref.color, "stroke-dasharray": "4 3", "stroke-width": 1.2 }));
-      svg.appendChild(svgEl("text", { x: Math.min(pad.l + iw - 4, rx + 3).toFixed(1), y: pad.t + 10 + yOffset, fill: ref.color, "font-size": 9.5, "font-weight": 600 }, [document.createTextNode(ref.label)]));
+      svg.appendChild(svgEl("text", { x: Math.min(pad.l + iw - 4, rx + 3).toFixed(1), y: pad.t + 10 + yOffset, fill: svgLabelInk(ref.color), "font-size": 9.5, "font-weight": 600 }, [document.createTextNode(ref.label)]));
     });
 
     const overlay = svgEl("rect", { x: pad.l, y: pad.t, width: iw, height: ih, fill: "transparent", style: "cursor:crosshair" });
@@ -5635,12 +8630,13 @@
 
   function IslOslScatterChart(host, opts) {
     const cfg = opts || {};
+    const pal = activePalette();
     const isValidNonneg = (v) =>
       v !== null && v !== undefined && typeof v !== "boolean" && isFiniteMetric(v) && Number(v) >= 0;
     const REGIMES = [
-      { key: "prefill", label: "Prefill-Heavy (OSL / ISL < 0.25)", shortLabel: "Prefill-Heavy", color: PALETTE[0] },
-      { key: "balanced", label: "Balanced (0.25 <= OSL / ISL <= 1.0)", shortLabel: "Balanced", color: PALETTE[1] },
-      { key: "decode", label: "Decode-Heavy (OSL / ISL > 1.0)", shortLabel: "Decode-Heavy", color: PALETTE[2] },
+      { key: "prefill", label: "Prefill-Heavy (OSL / ISL < 0.25)", shortLabel: "Prefill-Heavy", color: pal[0] },
+      { key: "balanced", label: "Balanced (0.25 <= OSL / ISL <= 1.0)", shortLabel: "Balanced", color: pal[1] },
+      { key: "decode", label: "Decode-Heavy (OSL / ISL > 1.0)", shortLabel: "Decode-Heavy", color: pal[2] },
     ];
     const rawPoints = Array.isArray(cfg.points) ? cfg.points : [];
     const points = [];
@@ -6071,6 +9067,8 @@
   }
 
   function renderWorkload(pageNode) {
+    const pal = activePalette();
+    const linePal = activeLinePalette();
     const d = state.data || {};
     const configSection = buildWorkloadConfigSection(d);
     if (configSection) {
@@ -6161,9 +9159,9 @@
     const regimeTotal = prefillCnt + balancedCnt + decodeCnt;
     if (regimeTotal > 0) {
       const regimeSegs = [
-        { label: `Prefill-Heavy (<0.25): ${intFmt(prefillCnt)} (${pct(regimes.prefill_heavy && regimes.prefill_heavy.share_pct)})`, value: prefillCnt, color: PALETTE[0] },
-        { label: `Balanced (0.25–1.0): ${intFmt(balancedCnt)} (${pct(regimes.balanced && regimes.balanced.share_pct)})`, value: balancedCnt, color: PALETTE[1] },
-        { label: `Decode-Heavy (>1.0): ${intFmt(decodeCnt)} (${pct(regimes.decode_heavy && regimes.decode_heavy.share_pct)})`, value: decodeCnt, color: PALETTE[2] },
+        { label: `Prefill-Heavy (<0.25): ${intFmt(prefillCnt)} (${pct(regimes.prefill_heavy && regimes.prefill_heavy.share_pct)})`, value: prefillCnt, color: pal[0] },
+        { label: `Balanced (0.25–1.0): ${intFmt(balancedCnt)} (${pct(regimes.balanced && regimes.balanced.share_pct)})`, value: balancedCnt, color: pal[1] },
+        { label: `Decode-Heavy (>1.0): ${intFmt(decodeCnt)} (${pct(regimes.decode_heavy && regimes.decode_heavy.share_pct)})`, value: decodeCnt, color: pal[2] },
       ];
       const regimePanel = el("div", { className: "hbar-panel", style: "margin-top:12px" }, [
         el("div", { className: "chart-head" }, [
@@ -6295,7 +9293,7 @@
       histTitle: "Request ISL Distribution",
       cdfTitle: "Request ISL CDF",
       xLabel: "Input Tokens",
-      color: PALETTE[1],
+      color: pal[0],
     });
 
     buildDistSection({
@@ -6310,7 +9308,7 @@
       histTitle: "Request OSL Distribution",
       cdfTitle: "Request OSL CDF",
       xLabel: "Output Tokens",
-      color: PALETTE[0],
+      color: pal[0],
     });
 
     const jointBuckets = Array.isArray(wlWin.isl_vs_osl_buckets) ? wlWin.isl_vs_osl_buckets : [];
@@ -6373,9 +9371,9 @@
             .map((b) => ({
               label: String(b.label || ""),
               segments: [
-                { label: "OSL P50", value: b.osl_p50, color: PALETTE[1], extra: `n=${intFmt(b.count)}, ${pct(b.share_pct)}` },
-                { label: "OSL Mean", value: b.osl_mean, color: PALETTE[0], extra: `n=${intFmt(b.count)}, ${pct(b.share_pct)}` },
-                { label: "OSL P90", value: b.osl_p90, color: PALETTE[2], extra: `n=${intFmt(b.count)}, ${pct(b.share_pct)}` },
+                { label: "OSL P50", value: b.osl_p50, color: pal[0], extra: `n=${intFmt(b.count)}, ${pct(b.share_pct)}` },
+                { label: "OSL Mean", value: b.osl_mean, color: pal[1], extra: `n=${intFmt(b.count)}, ${pct(b.share_pct)}` },
+                { label: "OSL P90", value: b.osl_p90, color: pal[2], extra: `n=${intFmt(b.count)}, ${pct(b.share_pct)}` },
               ],
             }))
         : [],
@@ -6393,8 +9391,8 @@
             .map((b) => ({
               label: String(b.label || ""),
               segments: [
-                { label: "Ratio P50", value: b.ratio_p50, color: PALETTE[3], extra: `n=${intFmt(b.count)}, ${pct(b.share_pct)}` },
-                { label: "Ratio Mean", value: b.ratio_mean, color: PALETTE[6], extra: `n=${intFmt(b.count)}, ${pct(b.share_pct)}` },
+                { label: "Ratio P50", value: b.ratio_p50, color: pal[0], extra: `n=${intFmt(b.count)}, ${pct(b.share_pct)}` },
+                { label: "Ratio Mean", value: b.ratio_mean, color: pal[1], extra: `n=${intFmt(b.count)}, ${pct(b.share_pct)}` },
               ],
             }))
         : [],
@@ -6434,7 +9432,7 @@
           {
             label: "Window Share",
             value: b.share_pct,
-            color: PALETTE[1],
+            color: pal[0],
             extra: isFiniteMetric(b.duration_seconds) ? secFmt(b.duration_seconds) : undefined,
           },
         ],
@@ -6450,13 +9448,13 @@
       series: [
         {
           label: "In-Flight Avg",
-          color: PALETTE[0],
+          color: linePal[0],
           formatValue: (v) => `${fmtDec(v)} req`,
           points: timeline.map((p) => ({ x: tlX(p), y: p.in_flight_avg })),
         },
         {
           label: "In-Flight Max",
-          color: PALETTE[2],
+          color: linePal[1],
           dashed: true,
           formatValue: (v) => `${intFmt(v)} req`,
           points: timeline.map((p) => ({ x: tlX(p), y: p.in_flight_max })),
@@ -6471,13 +9469,13 @@
       series: [
         {
           label: "Arrival Rate",
-          color: PALETTE[5],
+          color: linePal[0],
           formatValue: rpsFmt,
           points: timeline.map((p) => ({ x: tlX(p), y: p.arrival_rps })),
         },
         {
           label: "Completion Rate",
-          color: PALETTE[1],
+          color: linePal[1],
           formatValue: rpsFmt,
           points: timeline.map((p) => ({ x: tlX(p), y: p.completed_rps })),
         },
@@ -6532,7 +9530,7 @@
             {
               label: "Sessions",
               value: b.sessions ?? b.count ?? 0,
-              color: PALETTE[3],
+              color: pal[0],
               extra: isFiniteMetric(b.share_pct) ? pct(b.share_pct) : undefined,
             },
           ],
@@ -6552,9 +9550,9 @@
           return {
             label: String(b.label || `Turn ${b.min_turn}`),
             segments: [
-              { label: "ISL P50", value: b.isl_p50, color: PALETTE[0], extra: metaExtra },
-              { label: "ISL Mean", value: b.isl_mean, color: PALETTE[1], extra: metaExtra },
-              { label: "ISL P90", value: b.isl_p90, color: PALETTE[2], extra: metaExtra },
+              { label: "ISL P50", value: b.isl_p50, color: pal[0], extra: metaExtra },
+              { label: "ISL Mean", value: b.isl_mean, color: pal[1], extra: metaExtra },
+              { label: "ISL P90", value: b.isl_p90, color: pal[2], extra: metaExtra },
             ],
           };
         }),
@@ -6588,18 +9586,53 @@
   ];
   const OFFLINE_PD_POOLED_CAVEAT = "Legacy P/D server telemetry pooled Prefill and Decode histograms together, distorting per-stage quantiles. Showing Client E2E/TTFT split with measured EPP Scheduling and NIXL KV Transfer; refresh telemetry against Prometheus or re-run for role-separated Queue/Prefill/Decode attribution.";
 
-  function stageDisplayLabel(key, source) {
+  const MAX_EPP_TTFT_MS = 600000;
+  const UNBOUNDED_RESIDUAL_CAVEAT = "EPP request TTFT and EPP processing duration were not collected in this snapshot; Ingress, AuthZ & Proxy Residual bundles external gateway, authentication, and network latency together with EPP processing, Prefill HTTP overhead, and in-cluster routing sidecar hops. Refresh telemetry or re-run to separate them.";
+
+  function validEppTtftMs(v) {
+    const n = firstFinite(v);
+    return n !== null && n >= 0 && n <= MAX_EPP_TTFT_MS ? n : null;
+  }
+
+  function resolveGatewayLabel(gatewayAttributionMode, decompositionVersion) {
+    if (gatewayAttributionMode === "epp_bounded") {
+      return "External Gateway, AuthZ & Network";
+    }
+    if (gatewayAttributionMode === "unbounded_residual" || Number(decompositionVersion) >= 3) {
+      return "Ingress, AuthZ & Proxy Residual";
+    }
+    return "Gateway & Routing Overhead";
+  }
+
+  function stageDisplayLabel(key, source, isRoleSeparatedPd, options) {
+    const opts = options && typeof options === "object" ? options : {};
+    const gwMode = opts.gatewayAttributionMode ?? (typeof options === "string" ? options : null);
+    const decompVer = opts.decompositionVersion ?? null;
     if (key === "ttft_unattributed" && source === "pd_pooled_fallback") {
-      return "P/D Engine TTFT (Queue + Prefill)";
+      return "P/D Engine & Gateway TTFT";
+    }
+    if (key === "queue_time") {
+      return isRoleSeparatedPd ? "Prefill Queue" : "Queue Wait";
+    }
+    if (key === "prefill_api_overhead") {
+      return isRoleSeparatedPd ? "Prefill API & HTTP Overhead" : "Engine API & Tokenization";
+    }
+    if (key === "in_cluster_routing") {
+      return isRoleSeparatedPd ? "In-Cluster P/D Routing & Sidecar" : "In-Cluster Routing";
+    }
+    if (key === "gateway_overhead") {
+      return resolveGatewayLabel(gwMode, decompVer);
     }
     const labels = {
+      epp_processing: "EPP Processing",
       epp_scheduling: "EPP Scheduling",
-      queue_time: "Queue Time",
       kv_transfer: "KV Transfer (NIXL)",
-      prefill_time: "Prefill Time",
-      engine_overhead: "Server TTFT Residual",
-      gateway_overhead: "Client / Gateway / Network",
-      decode_time: "Decode Time",
+      prefill_time: "Prefill Execution",
+      decode_ttft_step: "Decode First-Token",
+      engine_overhead: "Legacy Server Residual",
+      decode_time: (source === "client_fallback" || source === "pd_pooled_fallback")
+        ? "Decode Generation (Est.)"
+        : "Decode Generation",
       ttft_unattributed: "Client TTFT (Unattributed)",
     };
     return labels[key] || String(key || "");
@@ -6615,14 +9648,19 @@
     return clean.length ? clean.reduce((a, b) => a + b, 0) / clean.length : null;
   }
 
-  function routerStatVal(router, key, fallbackKey, pctKey) {
+  function routerRawStatVal(router, key, fallbackKey, pctKey) {
     const entry = (router && router[key]) ?? (fallbackKey && router && router[fallbackKey]);
     if (entry === null || entry === undefined || typeof entry === "boolean") return null;
-    if (isFiniteMetric(entry)) return Math.max(0, Number(entry));
+    if (isFiniteMetric(entry)) return Number(entry);
     if (typeof entry === "object") {
-      return nonnegFinite(firstFinite(entry.mean, pctKey ? entry[pctKey] : null, entry.p50, entry.p90, entry.p95));
+      return firstFinite(entry.mean, pctKey ? entry[pctKey] : null, entry.p50, entry.p90, entry.p95);
     }
     return null;
+  }
+
+  function routerStatVal(router, key, fallbackKey, pctKey) {
+    const raw = routerRawStatVal(router, key, fallbackKey, pctKey);
+    return raw !== null ? Math.max(0, raw) : null;
   }
 
   function hasRoleSeparatedLatency(st) {
@@ -6690,51 +9728,131 @@
     };
   }
 
-  function computeLegacyStageSlice(opts) {
-    const { source, quantile, eppMs, queueMs, kvTransferMs, prefillMs, decodeMs, clientTtftMs, clientE2eMs, serverTtftMs, serverE2eMs } = opts;
+  function computeV2StageSlice(opts) {
+    const {
+      source,
+      quantile,
+      eppMs,
+      eppProcessingMs = null,
+      queueMs,
+      prefillMs,
+      prefillApiOverheadMs = null,
+      eppTtftMs = null,
+      kvTransferMs,
+      decodeFirstTokenMs,
+      decodeMs,
+      clientTtftMs,
+      clientE2eMs,
+      serverTtftMs,
+      serverE2eMs,
+      serverTtftClampedHint,
+      isRoleSeparatedPd = false,
+      sliceCaveat: incomingCaveat = null,
+      sliceNote,
+    } = opts;
     const round3 = (v) => Math.round(v * 1000) / 1000;
+    const isMean = quantile === "mean";
+    const eppStageSource = eppProcessingMs !== null && eppProcessingMs !== undefined
+      ? "epp_processing"
+      : (eppMs !== null && eppMs !== undefined ? "epp_scheduling" : null);
+    const eppEff = eppStageSource === "epp_processing"
+      ? nonnegFinite(eppProcessingMs)
+      : (eppStageSource === "epp_scheduling" ? nonnegFinite(eppMs) : null);
     if (source === "server_telemetry") {
-      if (eppMs === null && queueMs === null && kvTransferMs === null && prefillMs === null && decodeMs === null) {
+      if (
+        eppEff === null
+        && queueMs === null
+        && prefillMs === null
+        && prefillApiOverheadMs === null
+        && kvTransferMs === null
+        && decodeFirstTokenMs === null
+        && decodeMs === null
+      ) {
         return { available: false, source };
       }
-      const knownEngineTtft = (queueMs || 0) + (kvTransferMs || 0) + (prefillMs || 0);
-      const hasEngineTtft = queueMs !== null || kvTransferMs !== null || prefillMs !== null;
-      const totalResidual = clientTtftMs !== null && hasEngineTtft
-        ? round3(Math.max(0, clientTtftMs - ((eppMs || 0) + knownEngineTtft)))
+      const hasEngineTtft = queueMs !== null
+        || prefillMs !== null
+        || prefillApiOverheadMs !== null
+        || kvTransferMs !== null
+        || decodeFirstTokenMs !== null;
+      const boundedEppTtft = validEppTtftMs(eppTtftMs);
+      const serverTtftClamped = !isMean && (
+        Boolean(serverTtftClampedHint)
+        || (serverTtftMs !== null && serverTtftMs >= 9500 && clientTtftMs !== null && clientTtftMs > serverTtftMs + 500)
+      );
+      const innerTtftSum = round3(
+        (eppEff || 0)
+        + (queueMs || 0)
+        + (prefillMs || 0)
+        + (prefillApiOverheadMs || 0)
+        + (kvTransferMs || 0)
+        + (decodeFirstTokenMs || 0)
+      );
+      const gatewayAttributionMode = (boundedEppTtft !== null && hasEngineTtft && !serverTtftClamped)
+        ? "epp_bounded"
+        : (opts.gatewayAttributionMode || "unbounded_residual");
+      const inClusterRoutingMs = gatewayAttributionMode === "epp_bounded" && boundedEppTtft !== null
+        ? round3(Math.max(0, boundedEppTtft - innerTtftSum))
         : null;
-      const isMean = quantile === "mean";
-      const serverTtftClamped = !isMean
-        && serverTtftMs !== null
-        && serverTtftMs >= 9500
-        && clientTtftMs !== null
-        && clientTtftMs > serverTtftMs + 500;
-      let engineOvMs = null;
+      const measuredTtftSum = round3(innerTtftSum + (inClusterRoutingMs || 0));
       let gatewayMs = null;
-      let sliceCaveat = null;
-      if (totalResidual !== null) {
+      let ttftSkewMs = null;
+      let sliceCaveat = incomingCaveat || null;
+      let autoNote = sliceNote || null;
+      if (clientTtftMs !== null && hasEngineTtft) {
         if (serverTtftClamped) {
-          engineOvMs = totalResidual;
           gatewayMs = null;
-          sliceCaveat = "Server TTFT quantile hit the 10 s histogram ceiling; unmeasured engine tail is attributed to Server TTFT Residual (see Mean slice for exact additive attribution).";
-        } else if (serverTtftMs !== null) {
-          engineOvMs = round3(Math.min(totalResidual, Math.max(0, serverTtftMs - knownEngineTtft)));
-          gatewayMs = round3(Math.max(0, totalResidual - engineOvMs));
+          sliceCaveat = "Server TTFT quantile hit the 10 s Prometheus histogram ceiling; see Mean slice for unclamped exact additive attribution.";
         } else {
-          engineOvMs = null;
-          gatewayMs = totalResidual;
+          gatewayMs = round3(Math.max(0, clientTtftMs - measuredTtftSum));
+          if (measuredTtftSum > clientTtftMs) {
+            ttftSkewMs = round3(clientTtftMs - measuredTtftSum);
+            if (!autoNote && isMean && measuredTtftSum > clientTtftMs + Math.max(1.0, 0.05 * clientTtftMs)) {
+              const gwLabel = stageDisplayLabel("gateway_overhead", source, Boolean(isRoleSeparatedPd), {
+                gatewayAttributionMode,
+                decompositionVersion: 3,
+              });
+              autoNote = `Measured engine stage means exceed Client TTFT due to scrape-window skew; ${gwLabel} is set to 0 ms without rescaling.`;
+            }
+          }
         }
       }
-      const ttftParts = [eppMs, queueMs, kvTransferMs, prefillMs, engineOvMs, gatewayMs].filter((v) => v !== null);
+      if (!sliceCaveat && isMean && gatewayAttributionMode === "unbounded_residual" && gatewayMs !== null) {
+        sliceCaveat = UNBOUNDED_RESIDUAL_CAVEAT;
+      }
+      const ttftParts = [
+        eppEff,
+        queueMs,
+        prefillMs,
+        prefillApiOverheadMs,
+        inClusterRoutingMs,
+        kvTransferMs,
+        decodeFirstTokenMs,
+        gatewayMs,
+      ].filter((v) => v !== null);
       const ttftStageMs = ttftParts.length ? round3(ttftParts.reduce((a, b) => a + b, 0)) : null;
-      const totalParts = [eppMs, queueMs, kvTransferMs, prefillMs, engineOvMs, gatewayMs, decodeMs].filter((v) => v !== null);
+      const totalParts = [
+        eppEff,
+        queueMs,
+        prefillMs,
+        prefillApiOverheadMs,
+        inClusterRoutingMs,
+        kvTransferMs,
+        decodeFirstTokenMs,
+        gatewayMs,
+        decodeMs,
+      ].filter((v) => v !== null);
       const totalStageMs = totalParts.length ? round3(totalParts.reduce((a, b) => a + b, 0)) : null;
       const shareE2e = {};
       for (const [k, v] of [
-        ["epp_scheduling", eppMs],
+        ["epp_processing", eppStageSource === "epp_processing" ? eppEff : null],
+        ["epp_scheduling", eppStageSource === "epp_scheduling" ? eppEff : null],
         ["queue_time", queueMs],
-        ["kv_transfer", kvTransferMs],
         ["prefill_time", prefillMs],
-        ["engine_overhead", engineOvMs],
+        ["prefill_api_overhead", prefillApiOverheadMs],
+        ["in_cluster_routing", inClusterRoutingMs],
+        ["kv_transfer", kvTransferMs],
+        ["decode_ttft_step", decodeFirstTokenMs],
         ["gateway_overhead", gatewayMs],
         ["decode_time", decodeMs],
       ]) {
@@ -6742,11 +9860,14 @@
       }
       const shareTtft = {};
       for (const [k, v] of [
-        ["epp_scheduling", eppMs],
+        ["epp_processing", eppStageSource === "epp_processing" ? eppEff : null],
+        ["epp_scheduling", eppStageSource === "epp_scheduling" ? eppEff : null],
         ["queue_time", queueMs],
-        ["kv_transfer", kvTransferMs],
         ["prefill_time", prefillMs],
-        ["engine_overhead", engineOvMs],
+        ["prefill_api_overhead", prefillApiOverheadMs],
+        ["in_cluster_routing", inClusterRoutingMs],
+        ["kv_transfer", kvTransferMs],
+        ["decode_ttft_step", decodeFirstTokenMs],
         ["gateway_overhead", gatewayMs],
       ]) {
         shareTtft[k] = ttftStageMs !== null && ttftStageMs > 0 && v !== null ? Math.round((v / ttftStageMs) * 1000) / 10 : null;
@@ -6754,21 +9875,32 @@
       return {
         available: true,
         source,
-        epp_scheduling_ms: eppMs,
+        additive: isMean,
+        epp_stage_source: eppStageSource,
+        gateway_attribution_mode: gatewayAttributionMode,
+        epp_processing_ms: eppProcessingMs ?? null,
+        epp_scheduling_ms: eppMs ?? null,
         queue_time_ms: queueMs,
-        kv_transfer_ms: kvTransferMs ?? null,
         prefill_time_ms: prefillMs,
-        decode_time_ms: decodeMs,
-        engine_overhead_ms: engineOvMs,
+        prefill_api_overhead_ms: prefillApiOverheadMs ?? null,
+        in_cluster_routing_ms: inClusterRoutingMs,
+        kv_transfer_ms: kvTransferMs ?? null,
+        decode_ttft_step_ms: decodeFirstTokenMs ?? null,
         gateway_overhead_ms: gatewayMs,
+        ttft_unattributed_ms: null,
+        decode_time_ms: decodeMs,
         ttft_stage_ms: ttftStageMs,
         total_stage_ms: totalStageMs,
         client_ttft_ms: clientTtftMs,
         client_e2e_ms: clientE2eMs,
         server_ttft_ms: serverTtftMs ?? null,
         server_e2e_ms: serverE2eMs ?? null,
+        epp_ttft_ms: boundedEppTtft,
+        ttft_skew_ms: ttftSkewMs,
+        server_ttft_clamped: serverTtftClamped,
         caveat: sliceCaveat,
-        reconciliation: buildOfflineReconciliation(clientE2eMs, totalStageMs, quantile || "p50"),
+        slice_note: autoNote,
+        reconciliation: buildOfflineReconciliation(clientE2eMs, totalStageMs, quantile || "mean"),
         share_of_e2e_pct: shareE2e,
         share_of_ttft_pct: shareTtft,
       };
@@ -6778,10 +9910,10 @@
         return { available: false, source: "pd_pooled_fallback" };
       }
       const kvMs = kvTransferMs !== null && kvTransferMs !== undefined
-        ? (clientTtftMs !== null ? round3(Math.min(kvTransferMs, Math.max(0, clientTtftMs - (eppMs || 0)))) : round3(kvTransferMs))
+        ? (clientTtftMs !== null ? round3(Math.min(kvTransferMs, Math.max(0, clientTtftMs - (eppEff || 0)))) : round3(kvTransferMs))
         : null;
       const ttftUnattrMs = clientTtftMs !== null
-        ? round3(Math.max(0, clientTtftMs - ((eppMs || 0) + (kvMs || 0))))
+        ? round3(Math.max(0, clientTtftMs - ((eppEff || 0) + (kvMs || 0))))
         : null;
       const decMs = clientE2eMs !== null && clientTtftMs !== null ? round3(Math.max(0, clientE2eMs - clientTtftMs)) : null;
       const ttftStageMs = clientTtftMs;
@@ -6789,27 +9921,38 @@
       return {
         available: true,
         source: "pd_pooled_fallback",
-        epp_scheduling_ms: eppMs,
+        additive: isMean,
+        epp_stage_source: eppStageSource,
+        epp_processing_ms: eppProcessingMs ?? null,
+        epp_scheduling_ms: eppMs ?? null,
         queue_time_ms: null,
-        kv_transfer_ms: kvMs,
         prefill_time_ms: null,
-        decode_time_ms: decMs,
-        engine_overhead_ms: null,
+        prefill_api_overhead_ms: null,
+        in_cluster_routing_ms: null,
+        kv_transfer_ms: kvMs,
+        decode_ttft_step_ms: null,
         gateway_overhead_ms: null,
         ttft_unattributed_ms: ttftUnattrMs,
+        decode_time_ms: decMs,
         ttft_stage_ms: ttftStageMs,
         total_stage_ms: totalStageMs,
         client_ttft_ms: clientTtftMs,
         client_e2e_ms: clientE2eMs,
-        reconciliation: buildOfflineReconciliation(clientE2eMs, totalStageMs, quantile || "p50"),
+        ttft_skew_ms: null,
+        server_ttft_clamped: false,
+        caveat: null,
+        slice_note: sliceNote || null,
+        reconciliation: buildOfflineReconciliation(clientE2eMs, totalStageMs, quantile || "mean"),
         share_of_e2e_pct: {
-          epp_scheduling: totalStageMs > 0 && eppMs !== null ? Math.round((eppMs / totalStageMs) * 1000) / 10 : null,
+          epp_processing: totalStageMs > 0 && eppStageSource === "epp_processing" && eppEff !== null ? Math.round((eppEff / totalStageMs) * 1000) / 10 : null,
+          epp_scheduling: totalStageMs > 0 && eppStageSource === "epp_scheduling" && eppEff !== null ? Math.round((eppEff / totalStageMs) * 1000) / 10 : null,
           kv_transfer: totalStageMs > 0 && kvMs !== null ? Math.round((kvMs / totalStageMs) * 1000) / 10 : null,
           ttft_unattributed: totalStageMs > 0 && ttftUnattrMs !== null ? Math.round((ttftUnattrMs / totalStageMs) * 1000) / 10 : null,
           decode_time: totalStageMs > 0 && decMs !== null ? Math.round((decMs / totalStageMs) * 1000) / 10 : null,
         },
         share_of_ttft_pct: {
-          epp_scheduling: ttftStageMs > 0 && eppMs !== null ? Math.round((eppMs / ttftStageMs) * 1000) / 10 : null,
+          epp_processing: ttftStageMs > 0 && eppStageSource === "epp_processing" && eppEff !== null ? Math.round((eppEff / ttftStageMs) * 1000) / 10 : null,
+          epp_scheduling: ttftStageMs > 0 && eppStageSource === "epp_scheduling" && eppEff !== null ? Math.round((eppEff / ttftStageMs) * 1000) / 10 : null,
           kv_transfer: ttftStageMs > 0 && kvMs !== null ? Math.round((kvMs / ttftStageMs) * 1000) / 10 : null,
           ttft_unattributed: ttftStageMs > 0 && ttftUnattrMs !== null ? Math.round((ttftUnattrMs / ttftStageMs) * 1000) / 10 : null,
         },
@@ -6819,25 +9962,37 @@
       return { available: false, source: "client_fallback" };
     }
     const ttftStageMs = clientTtftMs;
-    const decMs = clientE2eMs !== null && clientTtftMs !== null ? Math.max(0, clientE2eMs - clientTtftMs) : null;
-    const totalStageMs = ttftStageMs !== null || decMs !== null ? (ttftStageMs || 0) + (decMs || 0) : null;
+    const decMs = clientE2eMs !== null && clientTtftMs !== null ? round3(Math.max(0, clientE2eMs - clientTtftMs)) : null;
+    const totalStageMs = ttftStageMs !== null || decMs !== null ? round3((ttftStageMs || 0) + (decMs || 0)) : null;
     return {
       available: true,
       source: "client_fallback",
+      additive: false,
+      epp_stage_source: null,
+      epp_processing_ms: null,
       epp_scheduling_ms: null,
       queue_time_ms: null,
-      kv_transfer_ms: null,
       prefill_time_ms: null,
-      decode_time_ms: decMs,
-      engine_overhead_ms: null,
+      prefill_api_overhead_ms: null,
+      in_cluster_routing_ms: null,
+      kv_transfer_ms: null,
+      decode_ttft_step_ms: null,
       gateway_overhead_ms: null,
+      ttft_unattributed_ms: ttftStageMs,
+      decode_time_ms: decMs,
       ttft_stage_ms: ttftStageMs,
       total_stage_ms: totalStageMs,
+      client_ttft_ms: clientTtftMs,
+      client_e2e_ms: clientE2eMs,
+      ttft_skew_ms: null,
+      server_ttft_clamped: false,
+      caveat: null,
+      slice_note: sliceNote || null,
       share_of_e2e_pct: {
         decode_time: totalStageMs !== null && totalStageMs > 0 && decMs !== null ? Math.round((decMs / totalStageMs) * 1000) / 10 : null,
         ttft_unattributed: totalStageMs !== null && totalStageMs > 0 && ttftStageMs !== null ? Math.round((ttftStageMs / totalStageMs) * 1000) / 10 : null,
       },
-      share_of_ttft_pct: { epp_scheduling: null, queue_time: null, prefill_time: null, gateway_overhead: null },
+      share_of_ttft_pct: { epp_processing: null, epp_scheduling: null, queue_time: null, prefill_time: null, prefill_api_overhead: null, in_cluster_routing: null, kv_transfer: null, decode_ttft_step: null, gateway_overhead: null },
     };
   }
 
@@ -6870,38 +10025,50 @@
     return best;
   }
 
-  function offlineStageAreaLayers(source, hasKvTransfer) {
+  function offlineStageAreaLayers(source, hasKvTransfer, options) {
+    const opts = options && typeof options === "object" ? options : {};
+    const hasDecodeFirstToken = Boolean(opts.hasDecodeFirstToken);
+    const isRoleSeparatedPd = Boolean(opts.isRoleSeparatedPd);
+    const hasEppProcessingSeries = Boolean(opts.hasEppProcessingSeries);
+    const pal = activePalette();
+    let rawLayers;
     if (source === "client_fallback") {
-      return [
-        { key: "ttft_ms", p90Key: "ttft_p90_ms", label: "Client TTFT (Unattributed)", color: PALETTE[0] },
-        { key: "decode_ms", p90Key: "decode_p90_ms", label: "Decode Time (Est.)", color: PALETTE[1] },
+      rawLayers = [
+        { key: "ttft_ms", p90Key: "ttft_p90_ms", label: "Client TTFT (Unattributed)" },
+        { key: "decode_ms", p90Key: "decode_p90_ms", label: "Decode Generation (Est.)" },
       ];
-    }
-    if (source === "pd_pooled_fallback") {
-      const pdLayers = [
-        { key: "epp_sched_ms", p90Key: "epp_sched_p90_ms", label: "EPP Scheduling", color: PALETTE[3], dashed: true },
+    } else if (source === "pd_pooled_fallback") {
+      rawLayers = [
+        hasEppProcessingSeries
+          ? { key: "epp_processing_ms", p90Key: "epp_processing_p90_ms", label: "EPP Processing", dashed: true }
+          : { key: "epp_sched_ms", p90Key: "epp_sched_p90_ms", label: "EPP Scheduling", dashed: true },
       ];
       if (hasKvTransfer) {
-        pdLayers.push({ key: "kv_transfer_ms", p90Key: "kv_transfer_p90_ms", label: "KV Transfer (NIXL)", color: PALETTE[4] });
+        rawLayers.push({ key: "kv_transfer_ms", p90Key: "kv_transfer_p90_ms", label: "KV Transfer (NIXL)" });
       }
-      pdLayers.push(
-        { key: "ttft_unattributed_ms", p90Key: "ttft_unattributed_p90_ms", fallbackKey: "ttft_ms", fallbackP90Key: "ttft_p90_ms", label: "P/D Engine TTFT (Queue + Prefill)", color: PALETTE[0] },
-        { key: "decode_ms", p90Key: "decode_p90_ms", label: "Decode Time (Est.)", color: PALETTE[1] }
+      rawLayers.push(
+        { key: "ttft_unattributed_ms", p90Key: "ttft_unattributed_p90_ms", fallbackKey: "ttft_ms", fallbackP90Key: "ttft_p90_ms", label: "P/D Engine & Gateway TTFT" },
+        { key: "decode_ms", p90Key: "decode_p90_ms", label: "Decode Generation (Est.)" }
       );
-      return pdLayers;
+    } else {
+      rawLayers = [
+        hasEppProcessingSeries
+          ? { key: "epp_processing_ms", p90Key: "epp_processing_p90_ms", label: "EPP Processing", dashed: true }
+          : { key: "epp_sched_ms", p90Key: "epp_sched_p90_ms", label: "EPP Scheduling", dashed: true },
+        { key: "queue_ms", p90Key: "queue_p90_ms", label: isRoleSeparatedPd ? "Prefill Queue" : "Queue Wait" },
+        { key: "prefill_ms", p90Key: "prefill_p90_ms", label: "Prefill Execution" },
+      ];
+      if (hasKvTransfer) {
+        rawLayers.push({ key: "kv_transfer_ms", p90Key: "kv_transfer_p90_ms", label: "KV Transfer (NIXL)" });
+      }
+      if (hasDecodeFirstToken) {
+        rawLayers.push({ key: "decode_ttft_step_ms", p90Key: "decode_ttft_step_p90_ms", label: "Decode First-Token" });
+      }
+      rawLayers.push(
+        { key: "decode_ms", p90Key: "decode_p90_ms", label: "Decode Generation" }
+      );
     }
-    const layers = [
-      { key: "epp_sched_ms", p90Key: "epp_sched_p90_ms", label: "EPP Scheduling", color: PALETTE[3], dashed: true },
-      { key: "queue_ms", p90Key: "queue_p90_ms", label: "Queue Time", color: PALETTE[2] },
-    ];
-    if (hasKvTransfer) {
-      layers.push({ key: "kv_transfer_ms", p90Key: "kv_transfer_p90_ms", label: "KV Transfer (NIXL)", color: PALETTE[4] });
-    }
-    layers.push(
-      { key: "prefill_ms", p90Key: "prefill_p90_ms", label: "Prefill Time", color: PALETTE[0] },
-      { key: "decode_ms", p90Key: "decode_p90_ms", label: "Decode Time", color: PALETTE[1] }
-    );
-    return layers;
+    return rawLayers.map((layer, idx) => ({ ...layer, color: pal[idx % pal.length] }));
   }
 
   function round3Offline(v) {
@@ -6912,87 +10079,74 @@
     return Math.round(v * 10) / 10;
   }
 
-  function effectiveOfflineRoleQueue(qVal, qMeanVal, q) {
+  function clampUnitOffline(v) {
+    if (!isFiniteMetric(v)) return null;
+    return Math.min(1, Math.max(0, Number(v)));
+  }
+
+  function resolveOfflinePdOffloadRatio(st, steadySrvPts, isRoleSeparatedPd) {
+    if (!isRoleSeparatedPd) return null;
+    const pts = Array.isArray(steadySrvPts) ? steadySrvPts : [];
+    let pdSum = 0;
+    let reqSum = 0;
+    let ptCount = 0;
+    for (const pt of pts) {
+      if (!pt || typeof pt !== "object") continue;
+      const pdRps = firstFinite(pt.router_pd_decision_rate_rps);
+      const reqRps = firstFinite(pt.router_request_rate_rps);
+      if (pdRps !== null && pdRps >= 0 && reqRps !== null && reqRps > 0) {
+        pdSum += pdRps;
+        reqSum += reqRps;
+        ptCount += 1;
+      }
+    }
+    if (ptCount > 0 && reqSum > 0) {
+      return Math.round(clampUnitOffline(pdSum / reqSum) * 10000) / 10000;
+    }
+    const router = (st && st.router) || {};
+    const rPd = routerStatVal(router, "pd_decision_rate_rps", null, "mean");
+    const rReq = routerStatVal(router, "request_rate_rps", null, "mean");
+    if (rPd !== null && rReq !== null && rReq > 0) {
+      return Math.round(clampUnitOffline(rPd / rReq) * 10000) / 10000;
+    }
+    const derived = (st && st.derived) || {};
+    if (isFiniteMetric(derived.pd_decision_ratio)) {
+      return Math.round(clampUnitOffline(Number(derived.pd_decision_ratio) / 100) * 10000) / 10000;
+    }
+    return 1.0;
+  }
+
+  function effectiveOfflineRoleQueue(qVal, qMeanVal, q, ttftQ, ttftMean) {
     const qNum = nonnegFinite(qVal);
     if (qNum === null) return null;
     const meanNum = nonnegFinite(qMeanVal);
-    if (q !== "p50" && q !== "p90" && q !== "p99" && q !== "max") {
+    if (q === "mean") {
       return meanNum !== null ? meanNum : qNum;
     }
-    const ceiling = q === "p50" ? 160 : (q === "p90" ? 280 : 305);
-    if (meanNum !== null && meanNum < 25 && qNum <= ceiling) {
-      return meanNum;
+    if (q === "p50" || q === "p90" || q === "p99") {
+      const ceiling = q === "p50" ? 160 : (q === "p90" ? 280 : 305);
+      if (meanNum !== null && qNum <= ceiling) {
+        if (meanNum < 25) return meanNum;
+        const tQ = nonnegFinite(ttftQ);
+        const tMean = nonnegFinite(ttftMean);
+        if (tQ !== null && tMean !== null && tMean > 0) {
+          return Math.min(qNum, round3Offline(tQ * Math.min(1, Math.max(0, meanNum / tMean))));
+        }
+      }
     }
     return qNum;
   }
 
-  function reconcileOfflinePdEngineOverhead(opts) {
-    const {
-      engineOverheadMs,
-      serverTtftClamped,
-      pTtft,
-      pQueueEff,
-      pPrefill,
-      dTtft,
-      dQueueEff,
-      dPrefill,
-    } = opts;
-    if (
-      !isFiniteMetric(engineOverheadMs)
-      || serverTtftClamped === true
-      || !isFiniteMetric(pTtft)
-      || !isFiniteMetric(pQueueEff)
-      || !isFiniteMetric(pPrefill)
-      || !isFiniteMetric(dTtft)
-      || !isFiniteMetric(dQueueEff)
-    ) {
-      return {
-        decode_first_step_ms: null,
-        prefill_engine_overhead_ms: null,
-        decode_handoff_overhead_ms: null,
-      };
-    }
-    const target = round3Offline(Math.max(0, Number(engineOverheadMs)));
-    if (target <= 0) {
-      return {
-        decode_first_step_ms: 0,
-        prefill_engine_overhead_ms: 0,
-        decode_handoff_overhead_ms: 0,
-      };
-    }
-    const rawDPre = Math.max(0, isFiniteMetric(dPrefill) ? Number(dPrefill) : 0);
-    const rawPOh = Math.max(0, Number(pTtft) - Number(pQueueEff) - Number(pPrefill));
-    const rawDOh = Math.max(0, Number(dTtft) - Number(dQueueEff) - rawDPre);
-    const raw = [rawDPre, rawPOh, rawDOh];
-    const rawSum = raw[0] + raw[1] + raw[2];
-    if (rawSum <= 0) {
-      return {
-        decode_first_step_ms: null,
-        prefill_engine_overhead_ms: null,
-        decode_handoff_overhead_ms: null,
-      };
-    }
-    const scale = target / rawSum;
-    const vals = raw.map((r) => round3Offline(r * scale));
-    const drift = round3Offline(target - (vals[0] + vals[1] + vals[2]));
-    if (drift !== 0) {
-      let bestIdx = 0;
-      for (let i = 1; i < raw.length; i += 1) {
-        if (raw[i] > raw[bestIdx]) bestIdx = i;
-      }
-      vals[bestIdx] = round3Offline(Math.max(0, vals[bestIdx] + drift));
-    }
-    return {
-      decode_first_step_ms: vals[0],
-      prefill_engine_overhead_ms: vals[1],
-      decode_handoff_overhead_ms: vals[2],
-    };
-  }
-
-  function normalizeOfflineV6StageSlice(slbSlice, suffix) {
+  function normalizeOfflineV6StageSlice(slbSlice, suffix, decompositionVersion) {
     if (
       !slbSlice
       || typeof slbSlice !== "object"
+      || Number(decompositionVersion) >= 2
+      || Object.prototype.hasOwnProperty.call(slbSlice, "gateway_attribution_mode")
+      || Object.prototype.hasOwnProperty.call(slbSlice, "epp_processing_ms")
+      || Object.prototype.hasOwnProperty.call(slbSlice, "decode_ttft_step_ms")
+      || Object.prototype.hasOwnProperty.call(slbSlice, "decode_first_token_ms")
+      || Object.prototype.hasOwnProperty.call(slbSlice, "additive")
       || slbSlice.available !== true
       || slbSlice.source !== "server_telemetry"
       || Object.prototype.hasOwnProperty.call(slbSlice, "engine_overhead_ms")
@@ -7096,9 +10250,9 @@
     if (hasMapLat(st.summary)) return true;
     const sbr = st.summary_by_role || {};
     if (hasMapLat(sbr.prefill) || hasMapLat(sbr.decode)) return true;
-    if (hasMapLat(st.router, ["scheduler_latency_", "scheduler_e2e_"])) return true;
+    if (hasMapLat(st.router, ["scheduler_latency_", "scheduler_e2e_", "epp_processing_latency_", "epp_ttft_"])) return true;
     const series = Array.isArray(st.series) ? st.series : [];
-    if (series.some((pt) => hasMapLat(pt, ["router_scheduler_latency_", "router_scheduler_e2e_", "prefill_time_", "queue_time_", "decode_time_"]))) {
+    if (series.some((pt) => hasMapLat(pt, ["router_scheduler_latency_", "router_scheduler_e2e_", "router_epp_processing_latency_", "router_epp_ttft_", "prefill_time_", "queue_time_", "decode_time_"]))) {
       return true;
     }
     const roleSeries = Array.isArray(st.role_series) ? st.role_series : [];
@@ -7160,34 +10314,77 @@
     return null;
   }
 
-  function srvAggVal(steadySrvPts, summary, seriesKeys, summaryKey, warmupSec, agg) {
+  function weightedMeanOffline(pairs) {
+    let num = 0;
+    let den = 0;
+    for (const [val, w] of pairs) {
+      if (isFiniteMetric(val) && isFiniteMetric(w) && Number(w) > 0) {
+        num += Number(val) * Number(w);
+        den += Number(w);
+      }
+    }
+    return den > 0 ? num / den : null;
+  }
+
+  function srvAggVal(steadySrvPts, summary, seriesKeys, summaryKey, warmupSec, agg, weightKeys, maxVal) {
     const steadyVals = [];
+    const weightedPairs = [];
+    const cap = isFiniteMetric(maxVal) ? Number(maxVal) : null;
     for (const pt of steadySrvPts) {
       if (!pt || typeof pt !== "object") continue;
       for (const sk of seriesKeys) {
         const v = nonnegFinite(pt[sk]);
-        if (v !== null) {
+        if (v !== null && (cap === null || v <= cap)) {
           steadyVals.push(v);
+          if (agg === "mean" && Array.isArray(weightKeys) && weightKeys.length) {
+            for (const wk of weightKeys) {
+              const w = nonnegFinite(pt[wk]);
+              if (w !== null && w > 0) {
+                weightedPairs.push([v, w]);
+                break;
+              }
+            }
+          }
           break;
         }
       }
+    }
+    const wMean = agg === "mean" ? weightedMeanOffline(weightedPairs) : null;
+    if (wMean !== null) {
+      return round3Offline(wMean);
     }
     if (warmupSec > 0 && steadyVals.length) {
       return round3Offline(aggregateOfflineVals(steadyVals, agg));
     }
     const sumVal = summaryStatOffline(summary && summary[summaryKey], agg);
-    if (sumVal !== null) return round3Offline(sumVal);
+    if (sumVal !== null && (cap === null || sumVal <= cap)) return round3Offline(sumVal);
     if (steadyVals.length) return round3Offline(aggregateOfflineVals(steadyVals, agg));
     return null;
   }
 
-  function roleAggVal(steadyRolePts, summaryByRole, derivedRoleSummary, role, metricKey, warmupSec, agg) {
+  function roleAggVal(steadyRolePts, summaryByRole, derivedRoleSummary, role, metricKey, warmupSec, agg, weightKeys) {
     const seriesKey = `${role}_${metricKey}`;
     const steadyVals = [];
+    const weightedPairs = [];
     for (const pt of steadyRolePts) {
       if (!pt || typeof pt !== "object") continue;
       const v = nonnegFinite(pt[seriesKey]);
-      if (v !== null) steadyVals.push(v);
+      if (v !== null) {
+        steadyVals.push(v);
+        if (agg === "mean" && Array.isArray(weightKeys) && weightKeys.length) {
+          for (const wk of weightKeys) {
+            const w = nonnegFinite(pt[wk]);
+            if (w !== null && w > 0) {
+              weightedPairs.push([v, w]);
+              break;
+            }
+          }
+        }
+      }
+    }
+    const wMean = agg === "mean" ? weightedMeanOffline(weightedPairs) : null;
+    if (wMean !== null) {
+      return round3Offline(wMean);
     }
     if (warmupSec > 0 && steadyVals.length) {
       return round3Offline(aggregateOfflineVals(steadyVals, agg));
@@ -7202,17 +10399,38 @@
     return null;
   }
 
-  function eppAggVal(steadySrvPts, router, seriesKeys, routerKeys, routerStatKeys, warmupSec, agg) {
+  function eppAggVal(steadySrvPts, router, seriesKeys, routerKeys, routerStatKeys, warmupSec, agg, weightKeys, maxVal) {
     const steadyVals = [];
+    const weightedPairs = [];
+    const cap = isFiniteMetric(maxVal) ? Number(maxVal) : null;
+    const boundedVal = (raw) => {
+      const f = firstFinite(raw);
+      if (f === null) return null;
+      if (cap !== null) return (f >= 0 && f <= cap) ? f : null;
+      return Math.max(0, f);
+    };
     for (const pt of steadySrvPts) {
       if (!pt || typeof pt !== "object") continue;
       for (const sk of seriesKeys) {
-        const v = nonnegFinite(pt[sk]);
+        const v = boundedVal(pt[sk]);
         if (v !== null) {
           steadyVals.push(v);
+          if (agg === "mean" && Array.isArray(weightKeys) && weightKeys.length) {
+            for (const wk of weightKeys) {
+              const w = nonnegFinite(pt[wk]);
+              if (w !== null && w > 0) {
+                weightedPairs.push([v, w]);
+                break;
+              }
+            }
+          }
           break;
         }
       }
+    }
+    const wMean = agg === "mean" ? weightedMeanOffline(weightedPairs) : null;
+    if (wMean !== null) {
+      return round3Offline(wMean);
     }
     if (warmupSec > 0 && steadyVals.length) {
       return round3Offline(aggregateOfflineVals(steadyVals, agg));
@@ -7220,41 +10438,20 @@
     for (const rk of routerKeys) {
       const entry = router && router[rk];
       if (entry === null || entry === undefined || typeof entry === "boolean") continue;
-      if (isFiniteMetric(entry)) return round3Offline(Math.max(0, Number(entry)));
+      if (isFiniteMetric(entry)) {
+        const val = boundedVal(entry);
+        if (val !== null) return round3Offline(val);
+        continue;
+      }
       if (typeof entry === "object") {
         for (const sk of routerStatKeys) {
-          const val = nonnegFinite(entry[sk]);
+          const val = boundedVal(entry[sk]);
           if (val !== null) return round3Offline(val);
         }
       }
     }
     if (steadyVals.length) return round3Offline(aggregateOfflineVals(steadyVals, agg));
     return null;
-  }
-
-  function normalizeNonAdditiveOverAlloc(parts, clientTtft) {
-    if (!isFiniteMetric(clientTtft) || Number(clientTtft) <= 0) return parts;
-    const keys = ["epp", "queue", "kv", "prefill"];
-    const active = keys.filter((k) => isFiniteMetric(parts[k]));
-    if (!active.length) return parts;
-    const total = active.reduce((acc, k) => acc + Number(parts[k]), 0);
-    const target = round3Offline(Number(clientTtft));
-    if (total <= target) return parts;
-    const scale = target / total;
-    const next = { ...parts };
-    for (const k of active) {
-      next[k] = round3Offline(Math.max(0, Number(parts[k]) * scale));
-    }
-    const roundedSum = active.reduce((acc, k) => acc + Number(next[k]), 0);
-    const drift = round3Offline(target - roundedSum);
-    if (drift !== 0) {
-      let bestKey = active[0];
-      for (const k of active) {
-        if (Number(parts[k]) > Number(parts[bestKey])) bestKey = k;
-      }
-      next[bestKey] = round3Offline(Math.max(0, Number(next[bestKey]) + drift));
-    }
-    return next;
   }
 
   function buildClientUnattributedSlice(source, clientTtft, clientE2e, sliceName, sliceNote) {
@@ -7265,14 +10462,16 @@
     return {
       available: true,
       source,
+      additive: false,
+      epp_stage_source: null,
+      epp_processing_ms: null,
       epp_scheduling_ms: null,
       queue_time_ms: null,
-      kv_transfer_ms: null,
       prefill_time_ms: null,
-      engine_overhead_ms: null,
-      decode_first_step_ms: null,
-      prefill_engine_overhead_ms: null,
-      decode_handoff_overhead_ms: null,
+      prefill_api_overhead_ms: null,
+      in_cluster_routing_ms: null,
+      kv_transfer_ms: null,
+      decode_ttft_step_ms: null,
       gateway_overhead_ms: null,
       ttft_unattributed_ms: ttftStageMs,
       decode_time_ms: decMs,
@@ -7282,6 +10481,7 @@
       client_e2e_ms: clientE2e,
       server_ttft_ms: null,
       server_e2e_ms: null,
+      ttft_skew_ms: null,
       server_ttft_clamped: false,
       caveat: null,
       slice_note: sliceNote || null,
@@ -7291,14 +10491,41 @@
         ttft_unattributed: totalStageMs > 0 && ttftStageMs !== null ? round1Offline((ttftStageMs / totalStageMs) * 100) : null,
       },
       share_of_ttft_pct: {
+        epp_processing: null,
         epp_scheduling: null,
         queue_time: null,
-        kv_transfer: null,
         prefill_time: null,
-        engine_overhead: null,
+        prefill_api_overhead: null,
+        in_cluster_routing: null,
+        kv_transfer: null,
+        decode_ttft_step: null,
         gateway_overhead: null,
       },
     };
+  }
+
+  function hasServerMeanHistograms(summary, steadySrvPts, isDisagg, hasRoleSep, steadyRolePts, summaryByRole, derivedRoleSummary, warmupSec) {
+    const meanKeys = ["vllm_queue_time_mean_ms", "vllm_prefill_time_mean_ms", "vllm_decode_time_mean_ms", "vllm_ttft_mean_ms"];
+    return meanKeys.some((k) => summaryStatOffline(summary && summary[k], "mean") !== null)
+      || (Array.isArray(steadySrvPts) && steadySrvPts.some((pt) => pt && meanKeys.some((k) => nonnegFinite(pt[k]) !== null)))
+      || (isDisagg && hasRoleSep && ["prefill", "decode"].some((r) =>
+        meanKeys.some((k) => roleAggVal(steadyRolePts, summaryByRole, derivedRoleSummary, r, k, warmupSec, "mean") !== null)
+      ));
+  }
+
+  function filterTtftWindowPts(steadyPts, originEpoch, drainStartSec, hasPrecomputedT) {
+    const list = Array.isArray(steadyPts) ? steadyPts : [];
+    if (!list.length || !isFiniteMetric(drainStartSec) || !(originEpoch > 1e9)) return list;
+    const cap = Number(drainStartSec);
+    const filtered = list.filter((pt) => {
+      if (!pt || typeof pt !== "object") return false;
+      const t = hasPrecomputedT && isFiniteMetric(pt._t)
+        ? Number(pt._t)
+        : (typeof pt.timestamp === "string" ? ((Date.parse(pt.timestamp) / 1000) - originEpoch) : NaN);
+      if (!Number.isFinite(t)) return true;
+      return t <= cap;
+    });
+    return filtered.length ? filtered : list;
   }
 
   function synthesizeOfflineSlice(sliceName, ctx) {
@@ -7315,57 +10542,144 @@
       isDisagg,
       hasRoleSep,
       hasKvTransfer,
+      alpha,
+      ttftWindowSummary,
+      twsMatches,
     } = ctx;
     const clientTtft = nonnegFinite(statVal(steadyWin.ttft_ms || steadyWin.ttft, `${sliceName}_ms`));
     const clientE2e = nonnegFinite(statVal(steadyWin.e2e_ms || steadyWin.e2e, `${sliceName}_ms`));
 
-    if (sliceName === "min") {
-      return buildClientUnattributedSlice(
-        src,
-        clientTtft,
-        clientE2e,
-        "min",
-        "Server stage histograms do not expose single-request minimums; showing exact client Min TTFT."
-      );
+    if (sliceName === "min" || sliceName === "max") {
+      const note = sliceName === "min"
+        ? "Server stage histograms do not expose single-request minimums; showing exact client Min TTFT."
+        : "Server histograms do not report per-request max; showing exact client Max TTFT.";
+      return buildClientUnattributedSlice("client_fallback", clientTtft, clientE2e, sliceName, note);
     }
+
+    const twsMeans = sliceName === "mean" && twsMatches && ttftWindowSummary ? (ttftWindowSummary.means_ms || null) : null;
+    const twsQuantiles = sliceName !== "mean" && twsMatches && ttftWindowSummary ? (ttftWindowSummary.quantiles_ms || null) : null;
+    const twsQVal = (compKey, qKey, maxVal) => {
+      const entry = twsQuantiles && twsQuantiles[compKey];
+      const f = entry && typeof entry === "object" ? firstFinite(entry[qKey]) : null;
+      if (f === null) return null;
+      if (isFiniteMetric(maxVal)) return (f >= 0 && f <= Number(maxVal)) ? f : null;
+      return Math.max(0, f);
+    };
+
+    const resolveEppSeriesForSlice = (qName, seriesPrefix, routerPrefix, weightKeys, maxVal, twsKey) => {
+      if (qName === "mean") {
+        const rawM = twsMeans && twsKey ? firstFinite(twsMeans[twsKey]) : null;
+        const mVal = rawM !== null
+          ? (isFiniteMetric(maxVal) ? ((rawM >= 0 && rawM <= Number(maxVal)) ? rawM : null) : Math.max(0, rawM))
+          : null;
+        if (mVal !== null) return round3Offline(mVal);
+        return eppAggVal(
+          steadySrvPts,
+          router,
+          [`router_${seriesPrefix}_mean_ms`],
+          [`${routerPrefix}_mean_ms`],
+          ["mean", "avg"],
+          warmupSec,
+          "mean",
+          weightKeys,
+          maxVal
+        );
+      }
+      const qVal = twsQVal(twsKey, qName, maxVal);
+      if (qVal !== null) return round3Offline(qVal);
+      if (qName === "p50") {
+        return eppAggVal(
+          steadySrvPts,
+          router,
+          [`router_${seriesPrefix}_p50_ms`],
+          [`${routerPrefix}_p50_ms`],
+          ["mean", "p50"],
+          warmupSec,
+          "p50",
+          null,
+          maxVal
+        );
+      }
+      if (qName === "p90") {
+        return firstFinite(
+          eppAggVal(steadySrvPts, router, [`router_${seriesPrefix}_p90_ms`], [`${routerPrefix}_p90_ms`], ["mean", "p90", "p95"], warmupSec, "p90", null, maxVal),
+          eppAggVal(steadySrvPts, router, [`router_${seriesPrefix}_p95_ms`], [`${routerPrefix}_p95_ms`], ["mean", "p90", "p95"], warmupSec, "p90", null, maxVal)
+        );
+      }
+      return firstFinite(
+        eppAggVal(steadySrvPts, router, [`router_${seriesPrefix}_p99_ms`], [`${routerPrefix}_p99_ms`], ["p99", "p95", "p90", "mean"], warmupSec, "p99", null, maxVal),
+        eppAggVal(steadySrvPts, router, [`router_${seriesPrefix}_p95_ms`], [`${routerPrefix}_p95_ms`], ["p99", "p95", "p90", "mean"], warmupSec, "p99", null, maxVal),
+        eppAggVal(steadySrvPts, router, [`router_${seriesPrefix}_p90_ms`], [`${routerPrefix}_p90_ms`], ["p99", "p95", "p90", "mean"], warmupSec, "p99", null, maxVal)
+      );
+    };
+
+    const resolveEppForSlice = (qName) => {
+      const mVal = qName === "mean" && twsMeans ? nonnegFinite(twsMeans.epp_scheduler) : null;
+      if (mVal !== null) return round3Offline(mVal);
+      const agg = qName === "mean" ? "mean" : qName;
+      if (qName === "mean") {
+        return eppAggVal(steadySrvPts, router, ["router_scheduler_latency_mean_ms", "router_scheduler_e2e_mean_ms"], ["scheduler_latency_mean_ms", "scheduler_e2e_mean_ms"], ["mean", "avg"], warmupSec, "mean", ["router_scheduler_attempt_rate_rps", "router_request_rate_rps"]);
+      }
+      if (qName === "p50") {
+        return eppAggVal(steadySrvPts, router, ["router_scheduler_latency_p50_ms", "router_scheduler_e2e_p50_ms"], ["scheduler_latency_p50_ms", "scheduler_e2e_p50_ms"], ["mean", "p50"], warmupSec, agg);
+      }
+      if (qName === "p90") {
+        return firstFinite(
+          eppAggVal(steadySrvPts, router, ["router_scheduler_latency_p90_ms", "router_scheduler_e2e_p90_ms"], ["scheduler_latency_p90_ms", "scheduler_e2e_p90_ms"], ["mean", "p90", "p95"], warmupSec, agg),
+          eppAggVal(steadySrvPts, router, ["router_scheduler_latency_p95_ms", "router_scheduler_e2e_p95_ms"], ["scheduler_latency_p95_ms", "scheduler_e2e_p95_ms"], ["mean", "p90", "p95"], warmupSec, agg)
+        );
+      }
+      return firstFinite(
+        eppAggVal(steadySrvPts, router, ["router_scheduler_latency_p99_ms", "router_scheduler_e2e_p99_ms"], ["scheduler_latency_p99_ms", "scheduler_e2e_p99_ms"], ["p99", "p95", "p90", "mean"], warmupSec, agg),
+        eppAggVal(steadySrvPts, router, ["router_scheduler_latency_p95_ms", "router_scheduler_e2e_p95_ms"], ["scheduler_latency_p95_ms", "scheduler_e2e_p95_ms"], ["p99", "p95", "p90", "mean"], warmupSec, agg),
+        eppAggVal(steadySrvPts, router, ["router_scheduler_latency_p90_ms", "router_scheduler_e2e_p90_ms"], ["scheduler_latency_p90_ms", "scheduler_e2e_p90_ms"], ["p99", "p95", "p90", "mean"], warmupSec, agg)
+      );
+    };
+
+    const eppProcessingMs = resolveEppSeriesForSlice(
+      sliceName,
+      "epp_processing_latency",
+      "epp_processing_latency",
+      ["router_epp_processing_rate_rps", "router_request_rate_rps"],
+      null,
+      "epp_processing"
+    );
+    const eppTtftMs = resolveEppSeriesForSlice(
+      sliceName,
+      "epp_ttft",
+      "epp_ttft",
+      ["router_epp_ttft_rate_rps", "router_request_rate_rps"],
+      MAX_EPP_TTFT_MS,
+      "epp_ttft"
+    );
 
     if (src === "pd_pooled_fallback") {
       const agg = sliceName === "mean" ? "mean" : sliceName;
-      const eppMs = sliceName === "mean"
-        ? eppAggVal(steadySrvPts, router, ["router_scheduler_latency_mean_ms", "router_scheduler_e2e_mean_ms"], ["scheduler_latency_mean_ms", "scheduler_e2e_mean_ms"], ["mean", "avg"], warmupSec, "mean")
-        : (() => {
-            const statKeys = sliceName === "p99" ? ["p99", "max", "mean", "p95", "p90"] : ["max", "p99", "mean", "p95", "p90"];
-            return firstFinite(
-              eppAggVal(steadySrvPts, router, ["router_scheduler_latency_p99_ms", "router_scheduler_e2e_p99_ms"], ["scheduler_latency_p99_ms", "scheduler_e2e_p99_ms"], statKeys, warmupSec, agg),
-              eppAggVal(steadySrvPts, router, ["router_scheduler_latency_p95_ms", "router_scheduler_e2e_p95_ms"], ["scheduler_latency_p95_ms", "scheduler_e2e_p95_ms"], statKeys, warmupSec, agg),
-              eppAggVal(steadySrvPts, router, ["router_scheduler_latency_p90_ms", "router_scheduler_e2e_p90_ms"], ["scheduler_latency_p90_ms", "scheduler_e2e_p90_ms"], statKeys, warmupSec, agg)
-            );
-          })();
-      const nixlKey = sliceName === "mean" ? "nixl_transfer_latency_mean_ms" : "nixl_transfer_latency_p99_ms";
-      const nixlMs = srvAggVal(steadySrvPts, summary, [nixlKey], nixlKey, warmupSec, agg);
-      const res = computeLegacyStageSlice({
+      const eppMs = resolveEppForSlice(sliceName);
+      const nixlKey = sliceName === "mean" ? "nixl_transfer_latency_mean_ms" : (sliceName === "p50" ? "nixl_transfer_latency_p50_ms" : (sliceName === "p90" ? "nixl_transfer_latency_p90_ms" : "nixl_transfer_latency_p99_ms"));
+      const rawNixl = firstFinite(
+        sliceName === "mean" && twsMeans ? nonnegFinite(twsMeans.nixl_xfer) : null,
+        sliceName !== "mean" ? twsQVal("nixl_xfer", sliceName) : null,
+        srvAggVal(steadySrvPts, summary, [nixlKey], nixlKey, warmupSec, agg, ["nixl_transfer_rate_rps"])
+      );
+      const effAlpha = isFiniteMetric(alpha) ? Number(alpha) : 1.0;
+      const nixlMs = rawNixl !== null ? round3Offline(effAlpha * rawNixl) : null;
+      const res = computeV2StageSlice({
         source: "pd_pooled_fallback",
         quantile: sliceName,
         eppMs,
+        eppProcessingMs,
         kvTransferMs: nixlMs,
         clientTtftMs: clientTtft,
         clientE2eMs: clientE2e,
       });
-      if (!res || !res.available) return null;
-      if (sliceName === "max") {
-        res.slice_note = "Server histograms do not report per-request max; stages reflect peak-window P99 bounds reconciled to exact client Max TTFT.";
-      }
-      return res;
+      return res && res.available ? res : null;
     }
 
     if (src !== "server_telemetry") return null;
 
     if (sliceName === "mean") {
-      const meanKeys = ["vllm_queue_time_mean_ms", "vllm_prefill_time_mean_ms", "vllm_decode_time_mean_ms"];
-      const hasMeanSrv = meanKeys.some((k) => summaryStatOffline(summary && summary[k], "mean") !== null)
-        || steadySrvPts.some((pt) => pt && meanKeys.some((k) => nonnegFinite(pt[k]) !== null))
-        || (isDisagg && hasRoleSep && ["prefill", "decode"].some((r) => meanKeys.some((k) => roleAggVal(steadyRolePts, summaryByRole, derivedRoleSummary, r, k, warmupSec, "mean") !== null)));
-      if (!hasMeanSrv) {
+      if (!twsMeans && !hasServerMeanHistograms(summary, steadySrvPts, isDisagg, hasRoleSep, steadyRolePts, summaryByRole, derivedRoleSummary, warmupSec)) {
         return buildClientUnattributedSlice(
           "client_fallback",
           clientTtft,
@@ -7378,250 +10692,220 @@
 
     const agg = sliceName === "mean" ? "mean" : sliceName;
     const useRolePd = isDisagg && hasRoleSep;
-    const statKeys = sliceName === "mean"
-      ? ["mean", "avg"]
-      : (sliceName === "p99" ? ["p99", "max", "mean", "p95", "p90"] : ["max", "p99", "mean", "p95", "p90"]);
-    const eppMs = sliceName === "mean"
-      ? eppAggVal(steadySrvPts, router, ["router_scheduler_latency_mean_ms", "router_scheduler_e2e_mean_ms"], ["scheduler_latency_mean_ms", "scheduler_e2e_mean_ms"], statKeys, warmupSec, "mean")
-      : firstFinite(
-          eppAggVal(steadySrvPts, router, ["router_scheduler_latency_p99_ms", "router_scheduler_e2e_p99_ms"], ["scheduler_latency_p99_ms", "scheduler_e2e_p99_ms"], statKeys, warmupSec, agg),
-          eppAggVal(steadySrvPts, router, ["router_scheduler_latency_p95_ms", "router_scheduler_e2e_p95_ms"], ["scheduler_latency_p95_ms", "scheduler_e2e_p95_ms"], statKeys, warmupSec, agg),
-          eppAggVal(steadySrvPts, router, ["router_scheduler_latency_p90_ms", "router_scheduler_e2e_p90_ms"], ["scheduler_latency_p90_ms", "scheduler_e2e_p90_ms"], statKeys, warmupSec, agg)
-        );
+    const effAlpha = useRolePd ? (isFiniteMetric(alpha) ? Number(alpha) : 1.0) : 1.0;
+    const primarySuffix = sliceName === "mean" ? "mean" : (sliceName === "p50" ? "p50" : (sliceName === "p90" ? "p90" : "p99"));
+    const fallbackSuffix = sliceName === "p99" ? "p90" : null;
+    const eppMs = resolveEppForSlice(sliceName);
 
-    const primarySuffix = sliceName === "mean" ? "mean" : "p99";
-    const fallbackSuffix = sliceName === "mean" ? null : "p90";
     let usedP90StageFallback = false;
-
-    const srvMetric = (prefix) => {
+    const srvMetric = (prefix, weightKeys) => {
       const k1 = `${prefix}_${primarySuffix}_ms`;
-      const v1 = srvAggVal(steadySrvPts, summary, [k1], k1, warmupSec, agg);
+      const v1 = srvAggVal(steadySrvPts, summary, [k1], k1, warmupSec, agg, weightKeys);
       if (v1 !== null || !fallbackSuffix) return v1;
       const k2 = `${prefix}_${fallbackSuffix}_ms`;
-      const v2 = srvAggVal(steadySrvPts, summary, [k2], k2, warmupSec, agg);
+      const v2 = srvAggVal(steadySrvPts, summary, [k2], k2, warmupSec, agg, weightKeys);
       if (v2 !== null) usedP90StageFallback = true;
       return v2;
     };
-    const roleMetric = (role, prefix) => {
+    const roleMetric = (role, prefix, weightKeys) => {
       const k1 = `${prefix}_${primarySuffix}_ms`;
-      const v1 = roleAggVal(steadyRolePts, summaryByRole, derivedRoleSummary, role, k1, warmupSec, agg);
+      const v1 = roleAggVal(steadyRolePts, summaryByRole, derivedRoleSummary, role, k1, warmupSec, agg, weightKeys);
       if (v1 !== null || !fallbackSuffix) return v1;
       const k2 = `${prefix}_${fallbackSuffix}_ms`;
-      const v2 = roleAggVal(steadyRolePts, summaryByRole, derivedRoleSummary, role, k2, warmupSec, agg);
+      const v2 = roleAggVal(steadyRolePts, summaryByRole, derivedRoleSummary, role, k2, warmupSec, agg, weightKeys);
       if (v2 !== null) usedP90StageFallback = true;
       return v2;
     };
 
     let queueMs = null;
-    let kvTransferMs = null;
     let prefillMs = null;
+    let prefillApiOverheadMs = null;
+    let kvTransferMs = null;
+    let decodeFirstTokenMs = null;
     let decodeMs = null;
     let serverTtft = null;
     let serverE2e = null;
-    let pTtft = null;
-    let dTtft = null;
-    let pQueueEff = null;
-    let dQueueEff = null;
-    let pPrefill = null;
-    let dPrefill = null;
+    let serverTtftClampedHint = false;
+    let extraNote = null;
 
     if (useRolePd) {
-      const nixlKey = `nixl_transfer_latency_${primarySuffix}_ms`;
-      const nixlMs = hasKvTransfer ? srvAggVal(steadySrvPts, summary, [nixlKey], nixlKey, warmupSec, agg) : null;
-      const pQRaw = roleMetric("prefill", "vllm_queue_time");
-      const pQMean = roleAggVal(steadyRolePts, summaryByRole, derivedRoleSummary, "prefill", "vllm_queue_time_mean_ms", warmupSec, "mean");
-      const dQRaw = roleMetric("decode", "vllm_queue_time");
-      const dQMean = roleAggVal(steadyRolePts, summaryByRole, derivedRoleSummary, "decode", "vllm_queue_time_mean_ms", warmupSec, "mean");
-      pQueueEff = sliceName === "mean" ? (pQMean !== null ? pQMean : pQRaw) : effectiveOfflineRoleQueue(pQRaw, pQMean, sliceName);
-      dQueueEff = sliceName === "mean" ? (dQMean !== null ? dQMean : dQRaw) : effectiveOfflineRoleQueue(dQRaw, dQMean, sliceName);
+      const pWeightKeys = ["prefill_engine_ttft_rate_rps", "prefill_vllm_ttft_rate_rps", "prefill_request_rate_rps"];
+      const dWeightKeys = ["decode_engine_ttft_rate_rps", "decode_vllm_ttft_rate_rps", "decode_request_rate_rps"];
+      const pHttpWeightKeys = ["prefill_http_request_rate_rps", "prefill_request_rate_rps"];
+      const pTtft = firstFinite(
+        twsMeans ? nonnegFinite(twsMeans.prefill_ttft) : null,
+        sliceName !== "mean" ? twsQVal("prefill_ttft", sliceName) : null,
+        roleMetric("prefill", "vllm_ttft", pWeightKeys)
+      );
+      const pTtftMean = firstFinite(
+        twsMatches && ttftWindowSummary && ttftWindowSummary.means_ms ? nonnegFinite(ttftWindowSummary.means_ms.prefill_ttft) : null,
+        roleAggVal(steadyRolePts, summaryByRole, derivedRoleSummary, "prefill", "vllm_ttft_mean_ms", warmupSec, "mean", pWeightKeys)
+      );
+      const pQRaw = firstFinite(
+        twsMeans ? nonnegFinite(twsMeans.prefill_queue) : null,
+        roleMetric("prefill", "vllm_queue_time", pWeightKeys)
+      );
+      const pQMean = firstFinite(
+        twsMatches && ttftWindowSummary && ttftWindowSummary.means_ms ? nonnegFinite(ttftWindowSummary.means_ms.prefill_queue) : null,
+        roleAggVal(steadyRolePts, summaryByRole, derivedRoleSummary, "prefill", "vllm_queue_time_mean_ms", warmupSec, "mean", pWeightKeys)
+      );
+      const pQueueEff = sliceName === "mean"
+        ? (pQMean !== null ? pQMean : pQRaw)
+        : effectiveOfflineRoleQueue(pQRaw, pQMean, sliceName, pTtft, pTtftMean);
+      const pPrefill = sliceName === "mean"
+        ? firstFinite(
+            twsMeans ? nonnegFinite(twsMeans.prefill_exec) : null,
+            roleMetric("prefill", "vllm_prefill_time", pWeightKeys)
+          )
+        : roleMetric("prefill", "vllm_prefill_time", pWeightKeys);
+      const pHttp = sliceName === "mean"
+        ? firstFinite(
+            twsMeans ? nonnegFinite(twsMeans.prefill_http) : null,
+            roleMetric("prefill", "http_request_latency", pHttpWeightKeys)
+          )
+        : null;
 
-      if (nixlMs !== null) {
-        if (dQueueEff !== null) {
-          kvTransferMs = round3Offline(Math.min(nixlMs, dQueueEff));
-          const dQExclKv = round3Offline(Math.max(0, dQueueEff - kvTransferMs));
-          queueMs = round3Offline((pQueueEff || 0) + dQExclKv);
-        } else {
-          const canonQ = srvMetric("vllm_queue_time");
-          if (pQueueEff !== null) {
-            kvTransferMs = round3Offline(nixlMs);
-            queueMs = round3Offline(pQueueEff);
-          } else if (canonQ !== null) {
-            kvTransferMs = round3Offline(Math.min(nixlMs, canonQ));
-            queueMs = round3Offline(Math.max(0, canonQ - kvTransferMs));
-          } else {
-            kvTransferMs = round3Offline(nixlMs);
-          }
-        }
-      } else if (pQueueEff !== null || dQueueEff !== null) {
-        queueMs = round3Offline((pQueueEff || 0) + (dQueueEff || 0));
-      } else {
-        queueMs = srvMetric("vllm_queue_time");
+      const dTtft = firstFinite(
+        twsMeans ? nonnegFinite(twsMeans.decode_ttft) : null,
+        sliceName !== "mean" ? twsQVal("decode_ttft", sliceName) : null,
+        roleMetric("decode", "vllm_ttft", dWeightKeys)
+      );
+      const nixlKey = `nixl_transfer_latency_${primarySuffix}_ms`;
+      const nixlFallbackKey = fallbackSuffix ? `nixl_transfer_latency_${fallbackSuffix}_ms` : null;
+      const rawNixl = hasKvTransfer
+        ? firstFinite(
+            twsMeans ? nonnegFinite(twsMeans.nixl_xfer) : null,
+            sliceName !== "mean" ? twsQVal("nixl_xfer", sliceName) : null,
+            srvAggVal(steadySrvPts, summary, [nixlKey], nixlKey, warmupSec, agg, ["nixl_transfer_rate_rps"]),
+            nixlFallbackKey ? srvAggVal(steadySrvPts, summary, [nixlFallbackKey], nixlFallbackKey, warmupSec, agg, ["nixl_transfer_rate_rps"]) : null
+          )
+        : null;
+
+      if (pQueueEff !== null) {
+        queueMs = pTtft !== null
+          ? round3Offline(Math.min(effAlpha * pQueueEff, effAlpha * pTtft))
+          : round3Offline(effAlpha * pQueueEff);
+      }
+      if (sliceName === "mean" && pTtft !== null && pPrefill !== null) {
+        const cap = Math.max(0, effAlpha * pTtft - (queueMs || 0));
+        prefillMs = round3Offline(Math.min(effAlpha * pPrefill, cap));
+      } else if (pTtft !== null) {
+        prefillMs = round3Offline(Math.max(0, effAlpha * pTtft - (queueMs || 0)));
+      } else if (pPrefill !== null) {
+        prefillMs = round3Offline(effAlpha * pPrefill);
       }
 
-      pPrefill = roleMetric("prefill", "vllm_prefill_time");
-      prefillMs = pPrefill !== null ? pPrefill : srvMetric("vllm_prefill_time");
-      dPrefill = roleMetric("decode", "vllm_prefill_time");
-      decodeMs = roleMetric("decode", "vllm_decode_time");
+      if (sliceName === "mean" && (pPrefill !== null || pHttp !== null)) {
+        const pTotal = pHttp !== null ? Math.max(pHttp, pTtft !== null ? pTtft : 0) : pTtft;
+        if (pTotal !== null) {
+          prefillApiOverheadMs = round3Offline(Math.max(0, effAlpha * pTotal - (queueMs || 0) - (prefillMs || 0)));
+        }
+      }
+
+      if (rawNixl !== null) {
+        const scaledNixl = round3Offline(effAlpha * rawNixl);
+        kvTransferMs = dTtft !== null ? round3Offline(Math.min(scaledNixl, dTtft)) : scaledNixl;
+      }
+      if (dTtft !== null) {
+        decodeFirstTokenMs = round3Offline(Math.max(0, dTtft - (kvTransferMs || 0)));
+      } else if (rawNixl !== null) {
+        extraNote = "Decode pod TTFT histogram unavailable; Decode First-Token is omitted.";
+      }
+
+      decodeMs = roleMetric("decode", "vllm_decode_time", dWeightKeys);
       if (decodeMs === null) decodeMs = srvMetric("vllm_decode_time");
-      pTtft = roleAggVal(steadyRolePts, summaryByRole, derivedRoleSummary, "prefill", `vllm_ttft_${primarySuffix}_ms`, warmupSec, agg);
-      dTtft = roleAggVal(steadyRolePts, summaryByRole, derivedRoleSummary, "decode", `vllm_ttft_${primarySuffix}_ms`, warmupSec, agg);
-      serverTtft = srvAggVal(steadySrvPts, summary, [`vllm_ttft_${primarySuffix}_ms`], `vllm_ttft_${primarySuffix}_ms`, warmupSec, agg);
-      if (serverTtft === null && (pTtft !== null || dTtft !== null)) {
-        serverTtft = round3Offline((pTtft || 0) + (dTtft || 0));
-      }
-      serverE2e = srvAggVal(steadySrvPts, summary, [`vllm_e2e_${primarySuffix}_ms`], `vllm_e2e_${primarySuffix}_ms`, warmupSec, agg);
-    } else {
-      const rawQ = srvMetric("vllm_queue_time");
-      const nixlKey = `nixl_transfer_latency_${primarySuffix}_ms`;
-      const nixlMs = hasKvTransfer ? srvAggVal(steadySrvPts, summary, [nixlKey], nixlKey, warmupSec, agg) : null;
-      if (hasKvTransfer && nixlMs !== null) {
-        if (rawQ !== null) {
-          kvTransferMs = round3Offline(Math.min(nixlMs, rawQ));
-          queueMs = round3Offline(Math.max(0, rawQ - kvTransferMs));
-        } else {
-          kvTransferMs = round3Offline(nixlMs);
-          queueMs = null;
+      if (pTtft !== null || dTtft !== null) {
+        serverTtft = round3Offline((pTtft !== null ? effAlpha * pTtft : 0) + (dTtft !== null ? dTtft : 0));
+        if (sliceName !== "mean" && ((effAlpha > 0 && (pTtft || 0) >= 9500) || (dTtft || 0) >= 9500) && clientTtft !== null && clientTtft > serverTtft + 500) {
+          serverTtftClampedHint = true;
         }
       } else {
-        queueMs = rawQ;
+        serverTtft = srvMetric("vllm_ttft");
       }
-      prefillMs = srvMetric("vllm_prefill_time");
+      serverE2e = srvMetric("vllm_e2e");
+    } else {
+      const aggWeightKeys = ["engine_ttft_rate_rps", "vllm_ttft_rate_rps", "request_rate_rps"];
+      const sTtft = firstFinite(
+        twsMeans ? nonnegFinite(twsMeans.engine_ttft) : null,
+        srvMetric("vllm_ttft", aggWeightKeys)
+      );
+      const sTtftMean = firstFinite(
+        twsMatches && ttftWindowSummary && ttftWindowSummary.means_ms ? nonnegFinite(ttftWindowSummary.means_ms.engine_ttft) : null,
+        srvAggVal(steadySrvPts, summary, ["vllm_ttft_mean_ms"], "vllm_ttft_mean_ms", warmupSec, "mean", aggWeightKeys)
+      );
+      const sQRaw = firstFinite(
+        twsMeans ? nonnegFinite(twsMeans.engine_queue) : null,
+        srvMetric("vllm_queue_time", aggWeightKeys)
+      );
+      const sQMean = firstFinite(
+        twsMatches && ttftWindowSummary && ttftWindowSummary.means_ms ? nonnegFinite(ttftWindowSummary.means_ms.engine_queue) : null,
+        srvAggVal(steadySrvPts, summary, ["vllm_queue_time_mean_ms"], "vllm_queue_time_mean_ms", warmupSec, "mean", aggWeightKeys)
+      );
+      const sQueueEff = sliceName === "mean"
+        ? (sQMean !== null ? sQMean : sQRaw)
+        : effectiveOfflineRoleQueue(sQRaw, sQMean, sliceName, sTtft, sTtftMean);
+      const sPrefill = sliceName === "mean"
+        ? firstFinite(
+            twsMeans ? nonnegFinite(twsMeans.engine_exec) : null,
+            srvMetric("vllm_prefill_time", aggWeightKeys)
+          )
+        : srvMetric("vllm_prefill_time", aggWeightKeys);
+
+      if (sQueueEff !== null) {
+        queueMs = sTtft !== null ? round3Offline(Math.min(sQueueEff, sTtft)) : round3Offline(sQueueEff);
+      }
+      if (sliceName === "mean" && sTtft !== null && sPrefill !== null) {
+        const cap = Math.max(0, sTtft - (queueMs || 0));
+        prefillMs = round3Offline(Math.min(sPrefill, cap));
+      } else if (sTtft !== null) {
+        prefillMs = round3Offline(Math.max(0, sTtft - (queueMs || 0)));
+      } else if (sPrefill !== null) {
+        prefillMs = round3Offline(sPrefill);
+      }
+      if (sliceName === "mean" && sTtft !== null && sPrefill !== null) {
+        prefillApiOverheadMs = round3Offline(Math.max(0, sTtft - (queueMs || 0) - (prefillMs || 0)));
+      }
       decodeMs = srvMetric("vllm_decode_time");
-      serverTtft = srvAggVal(steadySrvPts, summary, [`vllm_ttft_${primarySuffix}_ms`], `vllm_ttft_${primarySuffix}_ms`, warmupSec, agg);
-      serverE2e = srvAggVal(steadySrvPts, summary, [`vllm_e2e_${primarySuffix}_ms`], `vllm_e2e_${primarySuffix}_ms`, warmupSec, agg);
+      serverTtft = sTtft;
+      serverE2e = srvMetric("vllm_e2e");
     }
 
-    if (queueMs === null && kvTransferMs === null && prefillMs === null && decodeMs === null) {
+    if (
+      queueMs === null
+      && prefillMs === null
+      && prefillApiOverheadMs === null
+      && kvTransferMs === null
+      && decodeFirstTokenMs === null
+      && decodeMs === null
+    ) {
       return null;
     }
 
-    let effEpp = eppMs;
-    if (sliceName === "p99" || sliceName === "max") {
-      const guarded = normalizeNonAdditiveOverAlloc(
-        { epp: eppMs, queue: queueMs, kv: kvTransferMs, prefill: prefillMs },
-        clientTtft
-      );
-      effEpp = guarded.epp;
-      queueMs = guarded.queue;
-      kvTransferMs = guarded.kv;
-      prefillMs = guarded.prefill;
+    let sliceNote = extraNote;
+    if (sliceName === "p99" && usedP90StageFallback) {
+      sliceNote = sliceNote || "Prefill/Queue P99 estimated from peak-window P90 histograms (re-run to collect native P99 stage histograms).";
     }
 
-    const knownEngineTtft = (queueMs || 0) + (kvTransferMs || 0) + (prefillMs || 0);
-    const hasEngineTtft = queueMs !== null || kvTransferMs !== null || prefillMs !== null;
-    const hasRoleTtft = useRolePd && (pTtft !== null || dTtft !== null);
-    const serverTtftClamped = sliceName !== "mean"
-      && (hasRoleTtft ? ((pTtft || 0) >= 9500 || (dTtft || 0) >= 9500) : ((serverTtft || 0) >= 9500))
-      && clientTtft !== null
-      && serverTtft !== null
-      && clientTtft > serverTtft + 500;
-    const unboundedMaxTail = sliceName === "max"
-      && (serverTtftClamped || serverTtft === null || (clientTtft !== null && clientTtft > serverTtft + 500));
-
-    let engineOvMs = null;
-    let gatewayMs = null;
-    let sliceCaveat = null;
-    if (clientTtft !== null && hasEngineTtft) {
-      const totalResidual = round3Offline(Math.max(0, clientTtft - ((effEpp || 0) + knownEngineTtft)));
-      if (serverTtftClamped || unboundedMaxTail) {
-        engineOvMs = totalResidual;
-        gatewayMs = null;
-        if (serverTtftClamped) {
-          sliceCaveat = "Server TTFT quantile hit the 10 s histogram ceiling; unmeasured engine tail is attributed to Server TTFT Residual (see Mean slice for exact additive attribution).";
-        }
-      } else if (serverTtft !== null) {
-        engineOvMs = round3Offline(Math.min(totalResidual, Math.max(0, serverTtft - knownEngineTtft)));
-        gatewayMs = round3Offline(Math.max(0, totalResidual - engineOvMs));
-      } else {
-        engineOvMs = null;
-        gatewayMs = totalResidual;
-      }
-    } else if (serverTtft !== null && !serverTtftClamped && hasEngineTtft) {
-      engineOvMs = round3Offline(Math.max(0, serverTtft - knownEngineTtft));
-    }
-
-    let decodeFirstStep = null;
-    let prefillEngineOverhead = null;
-    let decodeHandoffOverhead = null;
-    if (useRolePd && !serverTtftClamped && !unboundedMaxTail) {
-      const reconciled = reconcileOfflinePdEngineOverhead({
-        engineOverheadMs: engineOvMs,
-        serverTtftClamped,
-        pTtft,
-        pQueueEff,
-        pPrefill,
-        dTtft,
-        dQueueEff,
-        dPrefill,
-      });
-      decodeFirstStep = reconciled.decode_first_step_ms;
-      prefillEngineOverhead = reconciled.prefill_engine_overhead_ms;
-      decodeHandoffOverhead = reconciled.decode_handoff_overhead_ms;
-    }
-
-    const ttftParts = [effEpp, queueMs, kvTransferMs, prefillMs, engineOvMs, gatewayMs].filter((v) => v !== null);
-    const ttftStageMs = ttftParts.length ? round3Offline(ttftParts.reduce((a, b) => a + b, 0)) : null;
-    const totalParts = [effEpp, queueMs, kvTransferMs, prefillMs, engineOvMs, gatewayMs, decodeMs].filter((v) => v !== null);
-    const totalStageMs = totalParts.length ? round3Offline(totalParts.reduce((a, b) => a + b, 0)) : null;
-
-    const shareE2e = {};
-    for (const [k, v] of [
-      ["epp_scheduling", effEpp],
-      ["queue_time", queueMs],
-      ["kv_transfer", kvTransferMs],
-      ["prefill_time", prefillMs],
-      ["engine_overhead", engineOvMs],
-      ["gateway_overhead", gatewayMs],
-      ["decode_time", decodeMs],
-    ]) {
-      shareE2e[k] = totalStageMs !== null && totalStageMs > 0 && v !== null ? round1Offline((v / totalStageMs) * 100) : null;
-    }
-    const shareTtft = {};
-    for (const [k, v] of [
-      ["epp_scheduling", effEpp],
-      ["queue_time", queueMs],
-      ["kv_transfer", kvTransferMs],
-      ["prefill_time", prefillMs],
-      ["engine_overhead", engineOvMs],
-      ["gateway_overhead", gatewayMs],
-    ]) {
-      shareTtft[k] = ttftStageMs !== null && ttftStageMs > 0 && v !== null ? round1Offline((v / ttftStageMs) * 100) : null;
-    }
-
-    let sliceNote = null;
-    if (sliceName === "max") {
-      sliceNote = "Server histograms do not report per-request max; stages reflect peak-window P99 bounds reconciled to exact client Max TTFT.";
-    } else if (sliceName === "p99" && usedP90StageFallback) {
-      sliceNote = "Prefill/Queue P99 estimated from peak-window P90 histograms (re-run to collect native P99 stage histograms).";
-    }
-
-    return {
-      available: true,
+    return computeV2StageSlice({
       source: "server_telemetry",
-      epp_scheduling_ms: effEpp,
-      queue_time_ms: queueMs,
-      kv_transfer_ms: kvTransferMs,
-      prefill_time_ms: prefillMs,
-      engine_overhead_ms: engineOvMs,
-      decode_first_step_ms: decodeFirstStep,
-      prefill_engine_overhead_ms: prefillEngineOverhead,
-      decode_handoff_overhead_ms: decodeHandoffOverhead,
-      gateway_overhead_ms: gatewayMs,
-      ttft_unattributed_ms: null,
-      decode_time_ms: decodeMs,
-      ttft_stage_ms: ttftStageMs,
-      total_stage_ms: totalStageMs,
-      client_ttft_ms: clientTtft,
-      client_e2e_ms: clientE2e,
-      server_ttft_ms: serverTtft ?? null,
-      server_e2e_ms: serverE2e ?? null,
-      server_ttft_clamped: serverTtftClamped,
-      caveat: sliceCaveat,
-      slice_note: sliceNote,
-      reconciliation: buildOfflineReconciliation(clientE2e, totalStageMs, sliceName),
-      share_of_e2e_pct: shareE2e,
-      share_of_ttft_pct: shareTtft,
-    };
+      quantile: sliceName,
+      eppMs,
+      eppProcessingMs,
+      queueMs,
+      prefillMs,
+      prefillApiOverheadMs,
+      eppTtftMs,
+      kvTransferMs,
+      decodeFirstTokenMs,
+      decodeMs,
+      clientTtftMs: clientTtft,
+      clientE2eMs: clientE2e,
+      serverTtftMs: serverTtft,
+      serverE2eMs: serverE2e,
+      serverTtftClampedHint,
+      isRoleSeparatedPd: useRolePd,
+      sliceNote,
+    });
   }
 
   function buildOfflineStageLatencyView(f, st, cs, srvPts) {
@@ -7641,15 +10925,37 @@
     const isServerAvailable = Boolean(st && st.status !== "unavailable" && st.available !== false && (st.status === "available" || st.available === true));
     const isDisagg = String((st && st.topology_mode) || "").toLowerCase() === "disaggregated";
     const hasRoleSep = hasRoleSeparatedLatency(st);
+    const e2eDominantOrder = ["epp_processing", "epp_scheduling", "queue_time", "prefill_time", "prefill_api_overhead", "in_cluster_routing", "kv_transfer", "decode_ttft_step", "engine_overhead", "gateway_overhead", "decode_time"];
+    const ttftDominantOrder = ["epp_processing", "epp_scheduling", "queue_time", "prefill_time", "prefill_api_overhead", "in_cluster_routing", "kv_transfer", "decode_ttft_step", "engine_overhead", "gateway_overhead"];
+    const stepSec = Number((st && st.step_seconds) || 5);
+    const drainStart = firstFinite(cs && cs.dispatch_duration_seconds);
+    const totalDur = firstFinite(cs && cs.duration_seconds);
+    const useDrainCap = drainStart !== null && drainStart > warmupSec + stepSec && totalDur !== null && (totalDur - drainStart) > stepSec;
+    const ttftSteadySrvPts = useDrainCap ? filterTtftWindowPts(steadySrvPts, originEpoch, drainStart, true) : steadySrvPts;
+    const ttftSteadyRolePts = useDrainCap ? filterTtftWindowPts(steadyRolePts, originEpoch, drainStart, false) : steadyRolePts;
+    const tws = st && st.ttft_window_summary && typeof st.ttft_window_summary === "object" ? st.ttft_window_summary : null;
+    const twsMatches = Boolean(
+      tws
+      && tws.source === "prometheus_counter_delta"
+      && tws.means_ms
+      && Math.abs(Number((tws.window && tws.window.warmup_seconds) ?? 0) - warmupSec) <= 1.0
+    );
 
     if (slb && slb.available !== undefined) {
       if (slb.available === false) {
         return {
           available: false,
           source: slb.source || "unavailable",
+          decompositionVersion: slb.decomposition_version ?? null,
+          gatewayAttributionMode: slb.gateway_attribution_mode || null,
+          isRoleSeparatedPd: Boolean(slb.is_role_separated_pd),
+          pdOffloadRatio: slb.pd_offload_ratio ?? null,
           isLegacyPooledPd: false,
           hasP90: false,
+          hasMean: false,
           hasKvTransfer: false,
+          hasDecodeFirstToken: false,
+          hasEppProcessingSeries: false,
           caveat: slb.caveat || null,
           roleBreakdown: null,
           primarySlice: null,
@@ -7662,16 +10968,32 @@
           series: [],
         };
       }
+      const decompVer = slb.decomposition_version ?? null;
       const slices = {
-        min: normalizeOfflineV6StageSlice(slb.min || null, "min"),
-        p50: normalizeOfflineV6StageSlice(slb.p50 || null, "p50"),
-        mean: normalizeOfflineV6StageSlice(slb.mean || null, "mean"),
-        p90: normalizeOfflineV6StageSlice(slb.p90 || null, "p90"),
-        p99: normalizeOfflineV6StageSlice(slb.p99 || null, "p99"),
-        max: normalizeOfflineV6StageSlice(slb.max || null, "max"),
+        min: normalizeOfflineV6StageSlice(slb.min || null, "min", decompVer),
+        p50: normalizeOfflineV6StageSlice(slb.p50 || null, "p50", decompVer),
+        mean: normalizeOfflineV6StageSlice(slb.mean || null, "mean", decompVer),
+        p90: normalizeOfflineV6StageSlice(slb.p90 || null, "p90", decompVer),
+        p99: normalizeOfflineV6StageSlice(slb.p99 || null, "p99", decompVer),
+        max: normalizeOfflineV6StageSlice(slb.max || null, "max", decompVer),
       };
       const series = Array.isArray(slb.series) ? slb.series : [];
       const src = slb.source || (slb.available ? "server_telemetry" : "unavailable");
+      const isRoleSeparatedPd = Boolean(
+        slb.is_role_separated_pd !== undefined
+          ? slb.is_role_separated_pd
+          : (src !== "pd_pooled_fallback"
+            && isDisagg
+            && (hasRoleSep
+              || Boolean(slb.role_breakdown)
+              || Boolean(slb.has_kv_transfer_series)
+              || isFiniteMetric(slices.mean && slices.mean.kv_transfer_ms)
+              || isFiniteMetric(slices.mean && slices.mean.decode_ttft_step_ms)
+              || isFiniteMetric(slices.p50 && slices.p50.decode_ttft_step_ms)))
+      );
+      const pdOffloadRatio = slb.pd_offload_ratio !== undefined
+        ? slb.pd_offload_ratio
+        : resolveOfflinePdOffloadRatio(st, steadySrvPts, isRoleSeparatedPd);
       if (slices.mean && slices.mean.available && slices.mean.source === "client_fallback" && !isFiniteMetric(slices.mean.ttft_unattributed_ms)) {
         const meanFallbackVal = nonnegFinite(firstFinite(slices.mean.ttft_stage_ms, slices.mean.client_ttft_ms));
         if (meanFallbackVal !== null) {
@@ -7704,43 +11026,74 @@
           summaryByRole,
           derivedRoleSummary,
           router,
-          steadySrvPts,
-          steadyRolePts,
+          steadySrvPts: ttftSteadySrvPts,
+          steadyRolePts: ttftSteadyRolePts,
           warmupSec,
           isDisagg,
           hasRoleSep,
           hasKvTransfer,
+          alpha: pdOffloadRatio !== null ? pdOffloadRatio : 1.0,
+          ttftWindowSummary: tws,
+          twsMatches,
         };
+        const hasMeanSrv = src === "pd_pooled_fallback" || twsMatches || hasServerMeanHistograms(summary, ttftSteadySrvPts, isDisagg, hasRoleSep, ttftSteadyRolePts, summaryByRole, derivedRoleSummary, warmupSec);
         for (const key of ["min", "mean", "p99", "max"]) {
           if (!slices[key] || slices[key].available === false) {
+            if (key === "mean" && !hasMeanSrv) continue;
             const synth = synthesizeOfflineSlice(key, synthCtx);
             if (synth && synth.available) slices[key] = synth;
           }
         }
       }
+      const hasDecodeFirstToken = Boolean(
+        isFiniteMetric(slices.mean && (slices.mean.decode_ttft_step_ms ?? slices.mean.decode_first_token_ms))
+        || isFiniteMetric(slices.p50 && (slices.p50.decode_ttft_step_ms ?? slices.p50.decode_first_token_ms))
+        || isFiniteMetric(slices.p90 && (slices.p90.decode_ttft_step_ms ?? slices.p90.decode_first_token_ms))
+        || isFiniteMetric(slices.p99 && (slices.p99.decode_ttft_step_ms ?? slices.p99.decode_first_token_ms))
+        || series.some((pt) => pt && (isFiniteMetric(pt.decode_ttft_step_ms ?? pt.decode_first_token_ms) || isFiniteMetric(pt.decode_ttft_step_p90_ms ?? pt.decode_first_token_p90_ms)))
+      );
+      const hasEppProcessingSeries = series.some((pt) => pt && (isFiniteMetric(pt.epp_processing_ms) || isFiniteMetric(pt.epp_processing_p90_ms)));
+      const hasMean = Boolean(slices.mean && slices.mean.available);
       const hasP90 = Boolean(slb.has_p90_series)
         || Boolean(slices.p90 && slices.p90.available)
         || series.some((pt) => pt && (
           isFiniteMetric(pt.queue_p90_ms)
           || isFiniteMetric(pt.kv_transfer_p90_ms)
           || isFiniteMetric(pt.prefill_p90_ms)
+          || isFiniteMetric(pt.decode_ttft_step_p90_ms)
+          || isFiniteMetric(pt.decode_first_token_p90_ms)
           || isFiniteMetric(pt.decode_p90_ms)
+          || isFiniteMetric(pt.epp_processing_p90_ms)
           || isFiniteMetric(pt.epp_sched_p90_ms)
           || isFiniteMetric(pt.ttft_unattributed_p90_ms)
           || isFiniteMetric(pt.ttft_p90_ms)
         ));
       const hoistedCaveat = slb.caveat
-        || (["p50", "p90", "p99", "max", "mean"].map((k) => slices[k] && slices[k].caveat).find(Boolean))
+        || (["mean", "p50", "p90", "p99", "max"].map((k) => slices[k] && slices[k].caveat).find(Boolean))
         || null;
+      const gatewayAttributionMode = slb.gateway_attribution_mode
+        || (slices.mean && slices.mean.gateway_attribution_mode)
+        || (slices.p50 && slices.p50.gateway_attribution_mode)
+        || null;
+      const defaultPrimary = (slices.mean && slices.mean.available && slices.mean.source === "server_telemetry")
+        ? "mean"
+        : (slices.p50 && slices.p50.available ? "p50" : (slices.p90 && slices.p90.available ? "p90" : (slices.mean && slices.mean.available ? "mean" : null)));
       return {
         available: Boolean(slb.available),
         source: src,
+        decompositionVersion: decompVer,
+        gatewayAttributionMode,
+        isRoleSeparatedPd,
+        pdOffloadRatio,
         isLegacyPooledPd: src === "pd_pooled_fallback" || legacyPooled,
         hasP90,
+        hasMean,
         hasKvTransfer,
+        hasDecodeFirstToken,
+        hasEppProcessingSeries,
         caveat: hoistedCaveat,
         roleBreakdown: slb.role_breakdown || null,
-        primarySlice: slb.primary_slice || (slices.p50 && slices.p50.available ? "p50" : slices.mean && slices.mean.available ? "mean" : slices.p90 && slices.p90.available ? "p90" : null),
+        primarySlice: slb.primary_slice || defaultPrimary,
         slices,
         dominantE2eStage: slb.dominant_e2e_stage || null,
         dominantTtftStage: slb.dominant_ttft_stage || null,
@@ -7759,41 +11112,57 @@
         const srv = findNearestOfflineSrvPt(srvPts, t, maxDist);
         const t50 = nonnegFinite(statVal(b.ttft || b.ttft_ms, "p50") ?? b.ttft_p50_ms);
         const e50 = nonnegFinite(statVal(b.e2e || b.e2e_ms, "p50") ?? b.e2e_p50_ms);
+        const eppProc50 = srv ? nonnegFinite(srv.router_epp_processing_latency_p50_ms) : null;
         const epp50 = srv ? nonnegFinite(firstFinite(srv.router_scheduler_latency_p50_ms, srv.router_scheduler_e2e_p50_ms)) : null;
+        const eppEff50 = eppProc50 ?? epp50;
         const rawNixl50 = srv ? nonnegFinite(srv.nixl_transfer_latency_p50_ms) : null;
-        const kv50 = rawNixl50 !== null && t50 !== null ? Math.min(rawNixl50, Math.max(0, t50 - (epp50 || 0))) : rawNixl50;
-        const ttftU50 = t50 !== null ? Math.max(0, t50 - ((epp50 || 0) + (kv50 || 0))) : null;
+        const kv50 = rawNixl50 !== null && t50 !== null ? Math.min(rawNixl50, Math.max(0, t50 - (eppEff50 || 0))) : rawNixl50;
+        const ttftU50 = t50 !== null ? Math.max(0, t50 - ((eppEff50 || 0) + (kv50 || 0))) : null;
 
         const t90 = nonnegFinite(statVal(b.ttft || b.ttft_ms, "p90") ?? b.ttft_p90_ms);
         const e90 = nonnegFinite(statVal(b.e2e || b.e2e_ms, "p90") ?? b.e2e_p90_ms);
+        const eppProc90 = srv ? nonnegFinite(srv.router_epp_processing_latency_p90_ms) : null;
         const epp90 = srv ? nonnegFinite(firstFinite(srv.router_scheduler_latency_p90_ms, srv.router_scheduler_e2e_p90_ms)) : null;
+        const eppEff90 = eppProc90 ?? epp90;
         const rawNixl90 = srv ? nonnegFinite(srv.nixl_transfer_latency_p90_ms) : null;
-        const kv90 = rawNixl90 !== null && t90 !== null ? Math.min(rawNixl90, Math.max(0, t90 - (epp90 || 0))) : rawNixl90;
-        const ttftU90 = t90 !== null ? Math.max(0, t90 - ((epp90 || 0) + (kv90 || 0))) : null;
+        const kv90 = rawNixl90 !== null && t90 !== null ? Math.min(rawNixl90, Math.max(0, t90 - (eppEff90 || 0))) : rawNixl90;
+        const ttftU90 = t90 !== null ? Math.max(0, t90 - ((eppEff90 || 0) + (kv90 || 0))) : null;
         return {
           t,
+          ...(eppProc50 !== null ? { epp_processing_ms: eppProc50 } : {}),
           epp_sched_ms: epp50,
           kv_transfer_ms: kv50,
           ttft_unattributed_ms: ttftU50,
           decode_ms: t50 !== null && e50 !== null ? Math.max(0, e50 - t50) : null,
+          ...(eppProc90 !== null ? { epp_processing_p90_ms: eppProc90 } : {}),
           epp_sched_p90_ms: epp90,
           kv_transfer_p90_ms: kv90,
           ttft_unattributed_p90_ms: ttftU90,
           decode_p90_ms: t90 !== null && e90 !== null ? Math.max(0, e90 - t90) : null,
         };
       });
-      const p50Slice = computeLegacyStageSlice({
+      const pdEppProc50 = firstFinite(
+        routerStatVal(router, "epp_processing_latency_p50_ms", null, "p50"),
+        meanFinite(pdSeries.map((pt) => pt.epp_processing_ms))
+      );
+      const pdEppProc90 = firstFinite(
+        routerStatVal(router, "epp_processing_latency_p90_ms", null, "p90"),
+        meanFinite(pdSeries.map((pt) => pt.epp_processing_p90_ms))
+      );
+      const p50Slice = computeV2StageSlice({
         source: "pd_pooled_fallback",
         quantile: "p50",
         eppMs: firstFinite(routerStatVal(router, "scheduler_latency_p50_ms", "scheduler_e2e_p50_ms", "p50"), meanFinite(pdSeries.map((pt) => pt.epp_sched_ms))),
+        eppProcessingMs: pdEppProc50,
         kvTransferMs: firstFinite(podStatMean(summary, "nixl_transfer_latency_p50_ms"), meanFinite(pdSeries.map((pt) => pt.kv_transfer_ms))),
         clientTtftMs: nonnegFinite(statVal(steadyWin.ttft_ms || steadyWin.ttft, "p50_ms")),
         clientE2eMs: nonnegFinite(statVal(steadyWin.e2e_ms || steadyWin.e2e, "p50_ms")),
       });
-      const p90Slice = computeLegacyStageSlice({
+      const p90Slice = computeV2StageSlice({
         source: "pd_pooled_fallback",
         quantile: "p90",
         eppMs: firstFinite(routerStatVal(router, "scheduler_latency_p90_ms", "scheduler_e2e_p90_ms", "p90"), routerStatVal(router, "scheduler_latency_p95_ms", null, "p95"), meanFinite(pdSeries.map((pt) => pt.epp_sched_p90_ms))),
+        eppProcessingMs: pdEppProc90,
         kvTransferMs: firstFinite(podStatMean(summary, "nixl_transfer_latency_p90_ms"), meanFinite(pdSeries.map((pt) => pt.kv_transfer_p90_ms))),
         clientTtftMs: nonnegFinite(statVal(steadyWin.ttft_ms || steadyWin.ttft, "p90_ms")),
         clientE2eMs: nonnegFinite(statVal(steadyWin.e2e_ms || steadyWin.e2e, "p90_ms")),
@@ -7805,12 +11174,15 @@
         summaryByRole,
         derivedRoleSummary,
         router,
-        steadySrvPts,
-        steadyRolePts,
+        steadySrvPts: ttftSteadySrvPts,
+        steadyRolePts: ttftSteadyRolePts,
         warmupSec,
         isDisagg,
         hasRoleSep,
         hasKvTransfer: true,
+        alpha: 1.0,
+        ttftWindowSummary: tws,
+        twsMatches,
       };
       const minSlice = synthesizeOfflineSlice("min", pdSynthCtx);
       const meanSlice = synthesizeOfflineSlice("mean", pdSynthCtx);
@@ -7827,20 +11199,25 @@
           return null;
         };
         const pdDomTtft = (sl) => (sl && sl.share_of_ttft_pct && (sl.share_of_ttft_pct.kv_transfer || 0) >= 50 ? "kv_transfer" : null);
-        const primaryKey = p50Slice.available ? "p50" : p90Slice.available ? "p90" : "mean";
-        const primaryObj = primaryKey === "p50" ? p50Slice : primaryKey === "p90" ? p90Slice : meanSlice;
+        const primaryKey = (meanSlice && meanSlice.available) ? "mean" : (p50Slice.available ? "p50" : "p90");
+        const primaryObj = primaryKey === "mean" ? meanSlice : (primaryKey === "p50" ? p50Slice : p90Slice);
         const hasPdKv = isFiniteMetric(p50Slice.kv_transfer_ms)
           || isFiniteMetric(p90Slice.kv_transfer_ms)
           || isFiniteMetric(meanSlice && meanSlice.kv_transfer_ms)
           || isFiniteMetric(p99Slice && p99Slice.kv_transfer_ms)
-          || isFiniteMetric(maxSlice && maxSlice.kv_transfer_ms)
           || pdSeries.some((pt) => pt && (isFiniteMetric(pt.kv_transfer_ms) || isFiniteMetric(pt.kv_transfer_p90_ms)));
         return {
           available: true,
           source: "pd_pooled_fallback",
+          decompositionVersion: 2,
+          isRoleSeparatedPd: false,
+          pdOffloadRatio: null,
           isLegacyPooledPd: true,
           hasP90: Boolean(p90Slice.available) || pdSeries.some((pt) => isFiniteMetric(pt.ttft_unattributed_p90_ms) || isFiniteMetric(pt.decode_p90_ms)),
+          hasMean: Boolean(meanSlice && meanSlice.available),
           hasKvTransfer: hasPdKv,
+          hasDecodeFirstToken: false,
+          hasEppProcessingSeries: pdSeries.some((pt) => pt && (isFiniteMetric(pt.epp_processing_ms) || isFiniteMetric(pt.epp_processing_p90_ms))),
           caveat: OFFLINE_PD_POOLED_CAVEAT,
           roleBreakdown: null,
           primarySlice: primaryKey,
@@ -7862,110 +11239,102 @@
       }
     }
 
+    const stageCheckKeys = [
+      "vllm_queue_time_p50_ms", "vllm_prefill_time_p50_ms", "vllm_decode_time_p50_ms", "vllm_ttft_p50_ms",
+      "vllm_queue_time_p90_ms", "vllm_prefill_time_p90_ms", "vllm_decode_time_p90_ms", "vllm_ttft_p90_ms",
+      "vllm_queue_time_mean_ms", "vllm_prefill_time_mean_ms", "vllm_decode_time_mean_ms", "vllm_ttft_mean_ms",
+    ];
     const hasServerStage = isServerAvailable && (
-      srvPts.some((p) =>
-        isFiniteMetric(p.vllm_queue_time_p50_ms)
-        || isFiniteMetric(p.vllm_prefill_time_p50_ms)
-        || isFiniteMetric(p.vllm_decode_time_p50_ms)
-        || isFiniteMetric(p.vllm_queue_time_p90_ms)
-        || isFiniteMetric(p.vllm_prefill_time_p90_ms)
-        || isFiniteMetric(p.vllm_decode_time_p90_ms)
-      )
-      || isFiniteMetric(podStatMean(summary, "vllm_queue_time_p50_ms"))
-      || isFiniteMetric(podStatMean(summary, "vllm_prefill_time_p50_ms"))
-      || isFiniteMetric(podStatMean(summary, "vllm_decode_time_p50_ms"))
-      || isFiniteMetric(podStatMean(summary, "vllm_queue_time_p90_ms"))
-      || isFiniteMetric(podStatMean(summary, "vllm_prefill_time_p90_ms"))
-      || isFiniteMetric(podStatMean(summary, "vllm_decode_time_p90_ms"))
+      hasRoleSep
+      || twsMatches
+      || srvPts.some((p) => p && stageCheckKeys.some((k) => isFiniteMetric(p[k])))
+      || stageCheckKeys.some((k) => isFiniteMetric(podStatMean(summary, k)))
     );
 
     if (hasServerStage) {
+      const useRolePd = isDisagg && hasRoleSep;
+      const alpha = useRolePd && twsMatches && isFiniteMetric(tws.alpha)
+        ? Math.round(clampUnitOffline(Number(tws.alpha)) * 10000) / 10000
+        : resolveOfflinePdOffloadRatio(st, ttftSteadySrvPts, useRolePd);
+      const effAlpha = useRolePd && alpha !== null ? alpha : 1.0;
       const hasKvTransfer = isDisagg && (
-        isFiniteMetric(podStatMean(summary, "nixl_transfer_latency_p50_ms"))
+        Boolean(twsMatches && tws.means_ms && isFiniteMetric(tws.means_ms.nixl_xfer))
+        || isFiniteMetric(podStatMean(summary, "nixl_transfer_latency_p50_ms"))
         || isFiniteMetric(podStatMean(summary, "nixl_transfer_latency_p90_ms"))
         || isFiniteMetric(podStatMean(summary, "nixl_transfer_latency_mean_ms"))
         || summaryStatOffline(summary.nixl_transfer_latency_p99_ms, "p99") !== null
         || srvPts.some((p) => isFiniteMetric(p.nixl_transfer_latency_p50_ms) || isFiniteMetric(p.nixl_transfer_latency_p90_ms))
       );
-      const series = srvPts.map((p) => {
-        const rawQ50 = nonnegFinite(p.vllm_queue_time_p50_ms);
-        const rawNixl50 = hasKvTransfer ? nonnegFinite(p.nixl_transfer_latency_p50_ms) : null;
-        const kv50 = hasKvTransfer && rawNixl50 !== null ? (rawQ50 !== null ? Math.min(rawNixl50, rawQ50) : rawNixl50) : null;
-        const q50 = hasKvTransfer && kv50 !== null && rawQ50 !== null ? Math.max(0, rawQ50 - kv50) : rawQ50;
+      const roleLookup = useRolePd ? buildRoleSeriesLookup(st && st.role_series) : null;
+      const series = srvPts.map((p, idx) => {
+        const rp = roleLookup ? roleLookup.at(p, idx) : null;
+        const eppProc50 = nonnegFinite(p.router_epp_processing_latency_p50_ms);
+        const eppProc90 = nonnegFinite(p.router_epp_processing_latency_p90_ms);
+        if (useRolePd && rp) {
+          const pTtft50 = nonnegFinite(rp.prefill_vllm_ttft_p50_ms);
+          const pTtftMean = nonnegFinite(rp.prefill_vllm_ttft_mean_ms);
+          const pQ50 = effectiveOfflineRoleQueue(rp.prefill_vllm_queue_time_p50_ms, rp.prefill_vllm_queue_time_mean_ms, "p50", pTtft50, pTtftMean);
+          const pPre50 = nonnegFinite(rp.prefill_vllm_prefill_time_p50_ms);
+          const q50 = pQ50 !== null ? (pTtft50 !== null ? round3Offline(Math.min(effAlpha * pQ50, effAlpha * pTtft50)) : round3Offline(effAlpha * pQ50)) : null;
+          const pre50 = pTtft50 !== null ? round3Offline(Math.max(0, effAlpha * pTtft50 - (q50 || 0))) : (pPre50 !== null ? round3Offline(effAlpha * pPre50) : null);
+          const dTtft50 = nonnegFinite(rp.decode_vllm_ttft_p50_ms);
+          const rawNixl50 = hasKvTransfer ? nonnegFinite(p.nixl_transfer_latency_p50_ms) : null;
+          const kv50 = rawNixl50 !== null ? (dTtft50 !== null ? round3Offline(Math.min(effAlpha * rawNixl50, dTtft50)) : round3Offline(effAlpha * rawNixl50)) : null;
+          const dft50 = dTtft50 !== null ? round3Offline(Math.max(0, dTtft50 - (kv50 || 0))) : null;
+          const dec50 = nonnegFinite(firstFinite(rp.decode_vllm_decode_time_p50_ms, p.vllm_decode_time_p50_ms));
 
-        const rawQ90 = nonnegFinite(p.vllm_queue_time_p90_ms);
-        const rawNixl90 = hasKvTransfer ? nonnegFinite(p.nixl_transfer_latency_p90_ms) : null;
-        const kv90 = hasKvTransfer && rawNixl90 !== null ? (rawQ90 !== null ? Math.min(rawNixl90, rawQ90) : rawNixl90) : null;
-        const q90 = hasKvTransfer && kv90 !== null && rawQ90 !== null ? Math.max(0, rawQ90 - kv90) : rawQ90;
+          const pTtft90 = nonnegFinite(rp.prefill_vllm_ttft_p90_ms);
+          const pQ90 = effectiveOfflineRoleQueue(rp.prefill_vllm_queue_time_p90_ms, rp.prefill_vllm_queue_time_mean_ms, "p90", pTtft90, pTtftMean);
+          const pPre90 = nonnegFinite(rp.prefill_vllm_prefill_time_p90_ms);
+          const q90 = pQ90 !== null ? (pTtft90 !== null ? round3Offline(Math.min(effAlpha * pQ90, effAlpha * pTtft90)) : round3Offline(effAlpha * pQ90)) : null;
+          const pre90 = pTtft90 !== null ? round3Offline(Math.max(0, effAlpha * pTtft90 - (q90 || 0))) : (pPre90 !== null ? round3Offline(effAlpha * pPre90) : null);
+          const dTtft90 = nonnegFinite(rp.decode_vllm_ttft_p90_ms);
+          const rawNixl90 = hasKvTransfer ? nonnegFinite(p.nixl_transfer_latency_p90_ms) : null;
+          const kv90 = rawNixl90 !== null ? (dTtft90 !== null ? round3Offline(Math.min(effAlpha * rawNixl90, dTtft90)) : round3Offline(effAlpha * rawNixl90)) : null;
+          const dft90 = dTtft90 !== null ? round3Offline(Math.max(0, dTtft90 - (kv90 || 0))) : null;
+          const dec90 = nonnegFinite(firstFinite(rp.decode_vllm_decode_time_p90_ms, p.vllm_decode_time_p90_ms));
+
+          return {
+            t: p._t,
+            ...(eppProc50 !== null ? { epp_processing_ms: eppProc50 } : {}),
+            epp_sched_ms: nonnegFinite(firstFinite(p.router_scheduler_latency_p50_ms, p.router_scheduler_e2e_p50_ms)),
+            queue_ms: q50,
+            prefill_ms: pre50,
+            ...(hasKvTransfer ? { kv_transfer_ms: kv50 } : {}),
+            ...(dft50 !== null ? { decode_ttft_step_ms: dft50 } : {}),
+            decode_ms: dec50,
+            ...(eppProc90 !== null ? { epp_processing_p90_ms: eppProc90 } : {}),
+            epp_sched_p90_ms: nonnegFinite(firstFinite(p.router_scheduler_latency_p90_ms, p.router_scheduler_e2e_p90_ms)),
+            queue_p90_ms: q90,
+            prefill_p90_ms: pre90,
+            ...(hasKvTransfer ? { kv_transfer_p90_ms: kv90 } : {}),
+            ...(dft90 !== null ? { decode_ttft_step_p90_ms: dft90 } : {}),
+            decode_p90_ms: dec90,
+          };
+        }
+        const sTtft50 = nonnegFinite(p.vllm_ttft_p50_ms);
+        const sTtftMean = nonnegFinite(p.vllm_ttft_mean_ms);
+        const q50Eff = effectiveOfflineRoleQueue(p.vllm_queue_time_p50_ms, p.vllm_queue_time_mean_ms, "p50", sTtft50, sTtftMean);
+        const q50 = q50Eff !== null && sTtft50 !== null ? round3Offline(Math.min(q50Eff, sTtft50)) : q50Eff;
+        const pre50 = sTtft50 !== null ? round3Offline(Math.max(0, sTtft50 - (q50 || 0))) : nonnegFinite(p.vllm_prefill_time_p50_ms);
+
+        const sTtft90 = nonnegFinite(p.vllm_ttft_p90_ms);
+        const q90Eff = effectiveOfflineRoleQueue(p.vllm_queue_time_p90_ms, p.vllm_queue_time_mean_ms, "p90", sTtft90, sTtftMean);
+        const q90 = q90Eff !== null && sTtft90 !== null ? round3Offline(Math.min(q90Eff, sTtft90)) : q90Eff;
+        const pre90 = sTtft90 !== null ? round3Offline(Math.max(0, sTtft90 - (q90 || 0))) : nonnegFinite(p.vllm_prefill_time_p90_ms);
         return {
           t: p._t,
+          ...(eppProc50 !== null ? { epp_processing_ms: eppProc50 } : {}),
           epp_sched_ms: nonnegFinite(firstFinite(p.router_scheduler_latency_p50_ms, p.router_scheduler_e2e_p50_ms)),
           queue_ms: q50,
-          ...(hasKvTransfer ? { kv_transfer_ms: kv50 } : {}),
-          prefill_ms: nonnegFinite(p.vllm_prefill_time_p50_ms),
+          prefill_ms: pre50,
           decode_ms: nonnegFinite(p.vllm_decode_time_p50_ms),
+          ...(eppProc90 !== null ? { epp_processing_p90_ms: eppProc90 } : {}),
           epp_sched_p90_ms: nonnegFinite(firstFinite(p.router_scheduler_latency_p90_ms, p.router_scheduler_e2e_p90_ms)),
           queue_p90_ms: q90,
-          ...(hasKvTransfer ? { kv_transfer_p90_ms: kv90 } : {}),
-          prefill_p90_ms: nonnegFinite(p.vllm_prefill_time_p90_ms),
+          prefill_p90_ms: pre90,
           decode_p90_ms: nonnegFinite(p.vllm_decode_time_p90_ms),
         };
-      });
-      const resolveSliceQueueAndKv = (suffix, rawQ, rawNixl) => {
-        if (!hasKvTransfer || rawNixl === null) return { queueMs: rawQ, kvTransferMs: null };
-        const dRaw = summaryByRole && summaryByRole.decode ? podStatMean(summaryByRole.decode, `vllm_queue_time_${suffix}_ms`) : null;
-        if (dRaw !== null) {
-          const kv = Math.min(rawNixl, dRaw);
-          const pEff = (summaryByRole && summaryByRole.prefill ? podStatMean(summaryByRole.prefill, `vllm_queue_time_${suffix}_ms`) : null) || 0;
-          return { queueMs: pEff + Math.max(0, dRaw - kv), kvTransferMs: kv };
-        }
-        if (rawQ !== null) {
-          const kv = Math.min(rawNixl, rawQ);
-          return { queueMs: Math.max(0, rawQ - kv), kvTransferMs: kv };
-        }
-        return { queueMs: null, kvTransferMs: rawNixl };
-      };
-      const cTtftP50 = nonnegFinite(statVal(steadyWin.ttft_ms || steadyWin.ttft, "p50_ms"));
-      const cE2eP50 = nonnegFinite(statVal(steadyWin.e2e_ms || steadyWin.e2e, "p50_ms"));
-      const cTtftP90 = nonnegFinite(statVal(steadyWin.ttft_ms || steadyWin.ttft, "p90_ms"));
-      const cE2eP90 = nonnegFinite(statVal(steadyWin.e2e_ms || steadyWin.e2e, "p90_ms"));
-
-      const qKv50 = resolveSliceQueueAndKv(
-        "p50",
-        firstFinite(podStatMean(summary, "vllm_queue_time_p50_ms"), meanFinite(series.map((pt) => pt.queue_ms))),
-        hasKvTransfer ? firstFinite(podStatMean(summary, "nixl_transfer_latency_p50_ms"), meanFinite(series.map((pt) => pt.kv_transfer_ms))) : null
-      );
-      const p50Slice = computeLegacyStageSlice({
-        source: "server_telemetry",
-        quantile: "p50",
-        eppMs: firstFinite(routerStatVal(router, "scheduler_latency_p50_ms", "scheduler_e2e_p50_ms", "p50"), meanFinite(series.map((pt) => pt.epp_sched_ms))),
-        queueMs: qKv50.queueMs,
-        kvTransferMs: qKv50.kvTransferMs,
-        prefillMs: firstFinite(podStatMean(summary, "vllm_prefill_time_p50_ms"), meanFinite(series.map((pt) => pt.prefill_ms))),
-        decodeMs: firstFinite(podStatMean(summary, "vllm_decode_time_p50_ms"), meanFinite(series.map((pt) => pt.decode_ms))),
-        clientTtftMs: cTtftP50,
-        clientE2eMs: cE2eP50,
-        serverTtftMs: podStatMean(summary, "vllm_ttft_p50_ms"),
-        serverE2eMs: podStatMean(summary, "vllm_e2e_p50_ms"),
-      });
-
-      const qKv90 = resolveSliceQueueAndKv(
-        "p90",
-        firstFinite(podStatMean(summary, "vllm_queue_time_p90_ms"), meanFinite(series.map((pt) => pt.queue_p90_ms))),
-        hasKvTransfer ? firstFinite(podStatMean(summary, "nixl_transfer_latency_p90_ms"), meanFinite(series.map((pt) => pt.kv_transfer_p90_ms))) : null
-      );
-      const p90Slice = computeLegacyStageSlice({
-        source: "server_telemetry",
-        quantile: "p90",
-        eppMs: firstFinite(routerStatVal(router, "scheduler_latency_p90_ms", "scheduler_e2e_p90_ms", "p90"), routerStatVal(router, "scheduler_latency_p95_ms", null, "p95"), meanFinite(series.map((pt) => pt.epp_sched_p90_ms))),
-        queueMs: qKv90.queueMs,
-        kvTransferMs: qKv90.kvTransferMs,
-        prefillMs: firstFinite(podStatMean(summary, "vllm_prefill_time_p90_ms"), meanFinite(series.map((pt) => pt.prefill_p90_ms))),
-        decodeMs: firstFinite(podStatMean(summary, "vllm_decode_time_p90_ms"), meanFinite(series.map((pt) => pt.decode_p90_ms))),
-        clientTtftMs: cTtftP90,
-        clientE2eMs: cE2eP90,
-        serverTtftMs: podStatMean(summary, "vllm_ttft_p90_ms"),
-        serverE2eMs: podStatMean(summary, "vllm_e2e_p90_ms"),
       });
 
       const srvSynthCtx = {
@@ -7975,45 +11344,68 @@
         summaryByRole,
         derivedRoleSummary,
         router,
-        steadySrvPts,
-        steadyRolePts,
+        steadySrvPts: ttftSteadySrvPts,
+        steadyRolePts: ttftSteadyRolePts,
         warmupSec,
         isDisagg,
         hasRoleSep,
         hasKvTransfer,
+        alpha: effAlpha,
+        ttftWindowSummary: tws,
+        twsMatches,
       };
       const minSlice = synthesizeOfflineSlice("min", srvSynthCtx);
+      const p50Slice = synthesizeOfflineSlice("p50", srvSynthCtx);
       const meanSlice = synthesizeOfflineSlice("mean", srvSynthCtx);
+      const p90Slice = synthesizeOfflineSlice("p90", srvSynthCtx);
       const p99Slice = synthesizeOfflineSlice("p99", srvSynthCtx);
       const maxSlice = synthesizeOfflineSlice("max", srvSynthCtx);
 
-      const primaryKey = p50Slice.available ? "p50" : p90Slice.available ? "p90" : (meanSlice && meanSlice.available ? "mean" : null);
-      const primaryObj = primaryKey ? (primaryKey === "p50" ? p50Slice : primaryKey === "p90" ? p90Slice : meanSlice) : null;
-      const e2eOrder = ["queue_time", "kv_transfer", "prefill_time", "decode_time", "engine_overhead", "gateway_overhead", "epp_scheduling"];
-      const ttftOrder = ["queue_time", "kv_transfer", "prefill_time", "engine_overhead", "gateway_overhead", "epp_scheduling"];
-      const hasP90 = Boolean(p90Slice.available) || series.some((pt) => isFiniteMetric(pt.queue_p90_ms) || isFiniteMetric(pt.kv_transfer_p90_ms) || isFiniteMetric(pt.prefill_p90_ms) || isFiniteMetric(pt.decode_p90_ms) || isFiniteMetric(pt.epp_sched_p90_ms));
-      const hoistedCaveat = (["p50", "p90", "p99", "max", "mean"].map((k) => ({ p50: p50Slice, p90: p90Slice, p99: p99Slice, max: maxSlice, mean: meanSlice }[k] && { p50: p50Slice, p90: p90Slice, p99: p99Slice, max: maxSlice, mean: meanSlice }[k].caveat)).find(Boolean)) || null;
+      const primaryKey = (meanSlice && meanSlice.available && meanSlice.source === "server_telemetry")
+        ? "mean"
+        : (p50Slice && p50Slice.available ? "p50" : (p90Slice && p90Slice.available ? "p90" : (meanSlice && meanSlice.available ? "mean" : null)));
+      const primaryObj = primaryKey ? { min: minSlice, p50: p50Slice, mean: meanSlice, p90: p90Slice, p99: p99Slice, max: maxSlice }[primaryKey] : null;
+      const hasDecodeFirstToken = Boolean(
+        isFiniteMetric(meanSlice && meanSlice.decode_ttft_step_ms)
+        || isFiniteMetric(p50Slice && p50Slice.decode_ttft_step_ms)
+        || isFiniteMetric(p90Slice && p90Slice.decode_ttft_step_ms)
+        || series.some((pt) => pt && (isFiniteMetric(pt.decode_ttft_step_ms) || isFiniteMetric(pt.decode_ttft_step_p90_ms)))
+      );
+      const hasEppProcessingSeries = series.some((pt) => pt && (isFiniteMetric(pt.epp_processing_ms) || isFiniteMetric(pt.epp_processing_p90_ms)));
+      const hasP90 = Boolean(p90Slice && p90Slice.available)
+        || series.some((pt) => isFiniteMetric(pt.queue_p90_ms) || isFiniteMetric(pt.kv_transfer_p90_ms) || isFiniteMetric(pt.prefill_p90_ms) || isFiniteMetric(pt.decode_ttft_step_p90_ms) || isFiniteMetric(pt.decode_p90_ms) || isFiniteMetric(pt.epp_processing_p90_ms) || isFiniteMetric(pt.epp_sched_p90_ms));
+      const hoistedCaveat = (["mean", "p50", "p90", "p99", "max"].map((k) => ({ p50: p50Slice, p90: p90Slice, p99: p99Slice, max: maxSlice, mean: meanSlice }[k] && { p50: p50Slice, p90: p90Slice, p99: p99Slice, max: maxSlice, mean: meanSlice }[k].caveat)).find(Boolean)) || null;
+      const gatewayAttributionMode = (meanSlice && meanSlice.gateway_attribution_mode)
+        || (p50Slice && p50Slice.gateway_attribution_mode)
+        || "unbounded_residual";
       return {
-        available: Boolean(p50Slice.available || p90Slice.available || (meanSlice && meanSlice.available)),
+        available: Boolean((meanSlice && meanSlice.available) || (p50Slice && p50Slice.available) || (p90Slice && p90Slice.available)),
         source: "server_telemetry",
+        decompositionVersion: 3,
+        gatewayAttributionMode,
+        isRoleSeparatedPd: useRolePd,
+        pdOffloadRatio: useRolePd ? alpha : null,
         isLegacyPooledPd: false,
         hasP90,
+        hasMean: Boolean(meanSlice && meanSlice.available),
         hasKvTransfer,
+        hasDecodeFirstToken,
+        hasEppProcessingSeries,
         caveat: hoistedCaveat,
         roleBreakdown: null,
         primarySlice: primaryKey,
         slices: {
           min: minSlice,
-          p50: p50Slice,
+          p50: p50Slice && p50Slice.available ? p50Slice : null,
           mean: meanSlice && meanSlice.available ? meanSlice : null,
-          p90: p90Slice,
-          p99: p99Slice,
+          p90: p90Slice && p90Slice.available ? p90Slice : null,
+          p99: p99Slice && p99Slice.available ? p99Slice : null,
           max: maxSlice,
         },
-        dominantE2eStage: primaryObj ? dominantStageFromShare(primaryObj.share_of_e2e_pct, e2eOrder) : null,
-        dominantTtftStage: primaryObj ? dominantStageFromShare(primaryObj.share_of_ttft_pct, ttftOrder) : null,
-        dominantE2eStageP90: p90Slice.available ? dominantStageFromShare(p90Slice.share_of_e2e_pct, e2eOrder) : null,
-        dominantTtftStageP90: p90Slice.available ? dominantStageFromShare(p90Slice.share_of_ttft_pct, ttftOrder) : null,
+        dominantE2eStage: primaryObj ? dominantStageFromShare(primaryObj.share_of_e2e_pct, e2eDominantOrder) : null,
+        dominantTtftStage: primaryObj ? dominantStageFromShare(primaryObj.share_of_ttft_pct, ttftDominantOrder) : null,
+        dominantE2eStageP90: (p90Slice && p90Slice.available) ? dominantStageFromShare(p90Slice.share_of_e2e_pct, e2eDominantOrder) : null,
+        dominantTtftStageP90: (p90Slice && p90Slice.available) ? dominantStageFromShare(p90Slice.share_of_ttft_pct, ttftDominantOrder) : null,
         peakWindowShift: null,
         series,
       };
@@ -8033,37 +11425,37 @@
         decode_p90_ms: t90 !== null && e90 !== null ? Math.max(0, e90 - t90) : null,
       };
     });
-    const minSlice = computeLegacyStageSlice({
+    const minSlice = computeV2StageSlice({
       source: "client_fallback",
       quantile: "min",
       clientTtftMs: nonnegFinite(statVal(steadyWin.ttft_ms || steadyWin.ttft, "min_ms")),
       clientE2eMs: nonnegFinite(statVal(steadyWin.e2e_ms || steadyWin.e2e, "min_ms")),
     });
-    const p50Slice = computeLegacyStageSlice({
+    const p50Slice = computeV2StageSlice({
       source: "client_fallback",
       quantile: "p50",
       clientTtftMs: nonnegFinite(statVal(steadyWin.ttft_ms || steadyWin.ttft, "p50_ms")),
       clientE2eMs: nonnegFinite(statVal(steadyWin.e2e_ms || steadyWin.e2e, "p50_ms")),
     });
-    const p90Slice = computeLegacyStageSlice({
+    const p90Slice = computeV2StageSlice({
       source: "client_fallback",
       quantile: "p90",
       clientTtftMs: nonnegFinite(statVal(steadyWin.ttft_ms || steadyWin.ttft, "p90_ms")),
       clientE2eMs: nonnegFinite(statVal(steadyWin.e2e_ms || steadyWin.e2e, "p90_ms")),
     });
-    const meanSlice = computeLegacyStageSlice({
+    const meanSlice = computeV2StageSlice({
       source: "client_fallback",
       quantile: "mean",
       clientTtftMs: nonnegFinite(statVal(steadyWin.ttft_ms || steadyWin.ttft, "mean_ms")),
       clientE2eMs: nonnegFinite(statVal(steadyWin.e2e_ms || steadyWin.e2e, "mean_ms")),
     });
-    const p99Slice = computeLegacyStageSlice({
+    const p99Slice = computeV2StageSlice({
       source: "client_fallback",
       quantile: "p99",
       clientTtftMs: nonnegFinite(statVal(steadyWin.ttft_ms || steadyWin.ttft, "p99_ms")),
       clientE2eMs: nonnegFinite(statVal(steadyWin.e2e_ms || steadyWin.e2e, "p99_ms")),
     });
-    const maxSlice = computeLegacyStageSlice({
+    const maxSlice = computeV2StageSlice({
       source: "client_fallback",
       quantile: "max",
       clientTtftMs: nonnegFinite(statVal(steadyWin.ttft_ms || steadyWin.ttft, "max_ms")),
@@ -8071,7 +11463,7 @@
     });
     const available = Boolean(p50Slice.available || p90Slice.available || meanSlice.available || cSeries.some((pt) => pt.ttft_ms !== null || pt.decode_ms !== null));
     if (!available) {
-      return { available: false, source: "unavailable", isLegacyPooledPd: false, hasP90: false, hasKvTransfer: false, caveat: null, primarySlice: null, slices: {}, peakWindowShift: null, series: [] };
+      return { available: false, source: "unavailable", decompositionVersion: 2, isRoleSeparatedPd: false, pdOffloadRatio: null, isLegacyPooledPd: false, hasP90: false, hasMean: false, hasKvTransfer: false, hasDecodeFirstToken: false, caveat: null, primarySlice: null, slices: {}, peakWindowShift: null, series: [] };
     }
     const primarySlice = p50Slice.available ? "p50" : p90Slice.available ? "p90" : "mean";
     const domFor = (sl) => {
@@ -8084,9 +11476,14 @@
     return {
       available: true,
       source: "client_fallback",
+      decompositionVersion: 2,
+      isRoleSeparatedPd: false,
+      pdOffloadRatio: null,
       isLegacyPooledPd: false,
       hasP90,
+      hasMean: Boolean(meanSlice.available),
       hasKvTransfer: false,
+      hasDecodeFirstToken: false,
       caveat: null,
       roleBreakdown: null,
       primarySlice,
@@ -8100,7 +11497,213 @@
     };
   }
 
-  function buildOfflineTtftDecomposition(f, slbView) {
+  function buildOfflineMarginalQuantiles(dec, slbView, st, cs, extractedByKey) {
+    if (dec && Array.isArray(dec.marginal_quantiles) && dec.marginal_quantiles.length > 0) {
+      return dec.marginal_quantiles;
+    }
+    const slices = (slbView && slbView.slices) || {};
+    const byKey = extractedByKey || {};
+    const steadyWin = resolveSteadyClientWindow(cs);
+    const summary = (st && st.summary) || {};
+    const sbr = (st && st.summary_by_role) || {};
+    const router = (st && st.router) || {};
+    const rb = (slbView && slbView.roleBreakdown) || null;
+    const warmupSec = firstFinite(cs && cs.warmup_seconds, state.data && state.data.task && state.data.task.warmup_seconds, 0) || 0;
+    const tws = st && st.ttft_window_summary && typeof st.ttft_window_summary === "object" ? st.ttft_window_summary : null;
+    const twsMatches = Boolean(
+      tws
+      && tws.source === "prometheus_counter_delta"
+      && tws.means_ms
+      && Math.abs(Number((tws.window && tws.window.warmup_seconds) ?? 0) - warmupSec) <= 1.0
+    );
+    const twsMeans = twsMatches ? (tws.means_ms || null) : null;
+    const twsQuantiles = twsMatches && tws.quantiles_ms ? tws.quantiles_ms : null;
+    const isRolePd = Boolean(
+      (slbView && slbView.isRoleSeparatedPd)
+      || (rb && (rb.prefill || rb.decode))
+      || (sbr && (sbr.prefill || sbr.decode))
+    );
+    const alpha = slbView && isFiniteMetric(slbView.pdOffloadRatio) ? Number(slbView.pdOffloadRatio) : null;
+    const condOffload = Boolean(isRolePd && alpha !== null && alpha > 0 && alpha < 0.999);
+    const statKeys = ["min", "p50", "mean", "p90", "p99", "max"];
+    const hasAnyFinite = (row) => statKeys.some((k) => isFiniteMetric(row[`${k}_ms`]));
+    const twsRawMetric = (compKey, statKey) => {
+      if (statKey === "mean") return twsMeans ? firstFinite(twsMeans[compKey]) : null;
+      const entry = twsQuantiles && twsQuantiles[compKey];
+      return entry && typeof entry === "object" ? firstFinite(entry[statKey]) : null;
+    };
+    const twsMetric = (compKey, statKey) => nonnegFinite(twsRawMetric(compKey, statKey));
+    const rows = [];
+
+    const clientRow = {
+      id: "client_ttft",
+      label: "Client TTFT",
+      conditional_offload: false,
+    };
+    for (const k of statKeys) {
+      clientRow[`${k}_ms`] = nonnegFinite(firstFinite(
+        byKey[k] && byKey[k].client_ttft_ms,
+        slices[k] && slices[k].client_ttft_ms,
+        statVal(steadyWin.ttft_ms || steadyWin.ttft, `${k}_ms`)
+      ));
+    }
+    if (hasAnyFinite(clientRow)) rows.push(clientRow);
+
+    const eppTtftRow = {
+      id: "epp_ttft",
+      label: "EPP Request TTFT",
+      conditional_offload: false,
+      min_ms: null,
+      max_ms: null,
+    };
+    for (const k of ["p50", "mean", "p90", "p99"]) {
+      eppTtftRow[`${k}_ms`] = firstFinite(
+        validEppTtftMs(twsRawMetric("epp_ttft", k)),
+        validEppTtftMs(slices[k] && slices[k].epp_ttft_ms),
+        validEppTtftMs(routerRawStatVal(router, `epp_ttft_${k}_ms`, null, k === "mean" ? "mean" : k))
+      );
+    }
+    if (hasAnyFinite(eppTtftRow)) rows.push(eppTtftRow);
+
+    const eppProcRow = {
+      id: "epp_processing",
+      label: "EPP Processing",
+      conditional_offload: false,
+      min_ms: null,
+      max_ms: null,
+    };
+    for (const k of ["p50", "mean", "p90", "p99"]) {
+      eppProcRow[`${k}_ms`] = nonnegFinite(firstFinite(
+        byKey[k] && byKey[k].epp_processing_ms,
+        slices[k] && slices[k].epp_processing_ms,
+        twsMetric("epp_processing", k),
+        routerStatVal(router, `epp_processing_latency_${k}_ms`, null, k === "mean" ? "mean" : k)
+      ));
+    }
+    if (hasAnyFinite(eppProcRow)) {
+      rows.push(eppProcRow);
+    } else {
+      const eppRow = {
+        id: "epp_scheduling",
+        label: "EPP Scheduling",
+        conditional_offload: false,
+        min_ms: null,
+        max_ms: null,
+      };
+      for (const k of ["p50", "mean", "p90", "p99"]) {
+        eppRow[`${k}_ms`] = nonnegFinite(firstFinite(
+          byKey[k] && byKey[k].epp_scheduling_ms,
+          slices[k] && slices[k].epp_scheduling_ms
+        ));
+      }
+      if (hasAnyFinite(eppRow)) rows.push(eppRow);
+    }
+
+    const readRoleTtft = (role, k) => nonnegFinite(firstFinite(
+      rb && rb[role] && rb[role][`ttft_${k}_ms`],
+      twsMetric(`${role}_ttft`, k),
+      sbr && sbr[role] && summaryStatOffline(sbr[role][`vllm_ttft_${k}_ms`], k === "mean" ? "mean" : k)
+    ));
+
+    if (isRolePd) {
+      const pHttpRow = {
+        id: "prefill_pod_http",
+        label: "Prefill Pod HTTP",
+        conditional_offload: condOffload,
+        min_ms: null,
+        max_ms: null,
+      };
+      for (const k of ["p50", "mean", "p90", "p99"]) {
+        pHttpRow[`${k}_ms`] = nonnegFinite(firstFinite(
+          rb && rb.prefill && rb.prefill[`http_${k}_ms`],
+          twsMetric("prefill_http", k),
+          sbr && sbr.prefill && summaryStatOffline(sbr.prefill[`http_request_latency_${k}_ms`], k === "mean" ? "mean" : k)
+        ));
+      }
+      if (hasAnyFinite(pHttpRow)) rows.push(pHttpRow);
+
+      const pRow = {
+        id: "prefill_pod_ttft",
+        label: "Prefill Pod TTFT",
+        conditional_offload: condOffload,
+        min_ms: null,
+        max_ms: null,
+      };
+      for (const k of ["p50", "mean", "p90", "p99"]) {
+        pRow[`${k}_ms`] = readRoleTtft("prefill", k);
+      }
+      if (hasAnyFinite(pRow)) rows.push(pRow);
+
+      const kvRow = {
+        id: "kv_transfer",
+        label: "KV Transfer (NIXL)",
+        conditional_offload: condOffload,
+        min_ms: null,
+        max_ms: null,
+      };
+      for (const k of ["p50", "mean", "p90", "p99"]) {
+        const unscaledSrv = firstFinite(
+          twsMetric("nixl_xfer", k),
+          summaryStatOffline(summary[`nixl_transfer_latency_${k}_ms`], k === "mean" ? "mean" : k)
+        );
+        const sliceKv = firstFinite(byKey[k] && byKey[k].kv_transfer_ms, slices[k] && slices[k].kv_transfer_ms);
+        kvRow[`${k}_ms`] = nonnegFinite(firstFinite(
+          unscaledSrv,
+          condOffload && alpha > 0 && isFiniteMetric(sliceKv) ? round3Offline(Number(sliceKv) / alpha) : sliceKv
+        ));
+      }
+      if (hasAnyFinite(kvRow)) rows.push(kvRow);
+
+      const dRow = {
+        id: "decode_pod_ttft",
+        label: "Decode Pod TTFT",
+        conditional_offload: false,
+        min_ms: null,
+        max_ms: null,
+      };
+      for (const k of ["p50", "mean", "p90", "p99"]) {
+        dRow[`${k}_ms`] = readRoleTtft("decode", k);
+      }
+      if (hasAnyFinite(dRow)) rows.push(dRow);
+    } else if (slbView && slbView.source === "pd_pooled_fallback") {
+      const kvRow = {
+        id: "kv_transfer",
+        label: "KV Transfer (NIXL)",
+        conditional_offload: condOffload,
+        min_ms: null,
+        max_ms: null,
+      };
+      for (const k of ["p50", "mean", "p90", "p99"]) {
+        kvRow[`${k}_ms`] = nonnegFinite(firstFinite(
+          twsMetric("nixl_xfer", k),
+          summaryStatOffline(summary[`nixl_transfer_latency_${k}_ms`], k === "mean" ? "mean" : k),
+          byKey[k] && byKey[k].kv_transfer_ms,
+          slices[k] && slices[k].kv_transfer_ms
+        ));
+      }
+      if (hasAnyFinite(kvRow)) rows.push(kvRow);
+    } else if (!slbView || slbView.source === "server_telemetry") {
+      const sRow = {
+        id: "server_ttft",
+        label: "Server TTFT",
+        conditional_offload: false,
+        min_ms: null,
+        max_ms: null,
+      };
+      for (const k of ["p50", "mean", "p90", "p99"]) {
+        sRow[`${k}_ms`] = nonnegFinite(firstFinite(
+          slices[k] && slices[k].server_ttft_ms,
+          twsMetric("engine_ttft", k),
+          summaryStatOffline(summary[`vllm_ttft_${k}_ms`], k === "mean" ? "mean" : k)
+        ));
+      }
+      if (hasAnyFinite(sRow)) rows.push(sRow);
+    }
+
+    return rows;
+  }
+
+  function buildOfflineTtftDecomposition(f, slbView, st, cs) {
     const dec = (f && f.ttft_decomposition) || {};
     const hasDecompObj = Boolean(f && f.ttft_decomposition && typeof f.ttft_decomposition === "object");
     const hasDec = Boolean(hasDecompObj && dec.available !== false);
@@ -8115,6 +11718,11 @@
         || dec.vllm_prefill_p50_ms !== undefined || dec.vllm_queue_p50_ms !== undefined || dec.overhead_p50_ms !== undefined
         || dec.vllm_prefill_p90_ms !== undefined || dec.vllm_queue_p90_ms !== undefined || dec.overhead_p90_ms !== undefined
         || dec.prefill_ms !== undefined || dec.queue_ms !== undefined || dec.overhead_ms !== undefined
+        || dec.epp_processing_mean_ms !== undefined
+        || dec.prefill_api_overhead_mean_ms !== undefined
+        || dec.in_cluster_routing_mean_ms !== undefined
+        || dec.decode_ttft_step_mean_ms !== undefined
+        || dec.decode_first_token_mean_ms !== undefined
       )
     );
     const stageSource = slbView && slbView.source;
@@ -8123,26 +11731,33 @@
       || (!hasExplicitDec && stageSource !== "server_telemetry" && stageSource !== "pd_pooled_fallback")
     ) {
       return {
+        available: false,
         source: stageSource || (hasDecompObj && dec.source) || "unavailable",
+        decompositionVersion: Number(dec.decomposition_version ?? (slbView && slbView.decompositionVersion) ?? 1),
+        gatewayAttributionMode: dec.gateway_attribution_mode || (slbView && slbView.gatewayAttributionMode) || null,
+        isRoleSeparatedPd: false,
+        pdOffloadRatio: null,
+        activeSliceKey: null,
+        activeSlice: null,
         slices: [],
-        hasKvTransfer: false,
-        hasEppBar: false,
-        hasEngineResidual: false,
-        residualLabel: "Client / Gateway / Routing",
-        unsplitEngineLabel: "Engine / API Overhead",
         segDefs: [],
+        marginalQuantiles: [],
+        legacyFallbackNotice: null,
         caveat: null,
-        reason: dec.reason,
+        reason: dec.reason || "TTFT stage breakdown requires serving engine stage histograms.",
       };
     }
 
-    const slbSource = f && f.stage_latency_breakdown && f.stage_latency_breakdown.source;
+    const slbObj = (f && f.stage_latency_breakdown) || {};
+    const slbSource = slbObj.source;
+    const decompositionVersion = Number(
+      dec.decomposition_version ?? slbObj.decomposition_version ?? (slbView && slbView.decompositionVersion) ?? 1
+    );
     const useStageFallback = slbView && slbView.source === "pd_pooled_fallback" && dec.source !== "pd_pooled_fallback"
       && (slbSource === "pd_pooled_fallback" || !hasExplicitDec);
     const source = useStageFallback
       ? "pd_pooled_fallback"
       : (dec.source || (slbView && slbView.source === "pd_pooled_fallback" && !hasExplicitDec ? "pd_pooled_fallback" : "server_telemetry"));
-    const roleBreakdown = (slbView && slbView.roleBreakdown) || (f && f.stage_latency_breakdown && f.stage_latency_breakdown.role_breakdown) || null;
 
     const extract = (k) => {
       const rawDs = !useStageFallback && hasDec && dec[k] && typeof dec[k] === "object" ? dec[k] : null;
@@ -8156,7 +11771,7 @@
       )
         ? slbView.slices[k]
         : null;
-      const ss = rawSs ? normalizeOfflineV6StageSlice(rawSs, k) : null;
+      const ss = rawSs ? normalizeOfflineV6StageSlice(rawSs, k, decompositionVersion) : null;
       const hasFlat = !ds && !ss && !useStageFallback && hasDec
         && (dec[`vllm_prefill_${k}_ms`] !== undefined
           || dec[`vllm_queue_${k}_ms`] !== undefined
@@ -8167,31 +11782,70 @@
           || dec[`ttft_unattributed_${k}_ms`] !== undefined);
       if (!ds && !ss && !hasFlat) return null;
 
-      let prefill;
-      let queue;
-      let kvTransfer;
-      let epp;
-      let engOv;
-      let gwOv;
-      let ttftUnattr;
+      let epp = null;
+      let eppProcessing = null;
+      let eppStageSource = null;
+      let queue = null;
+      let prefill = null;
+      let prefillApiOverhead = null;
+      let inClusterRouting = null;
+      let kvTransfer = null;
+      let decodeFirstToken = null;
+      let legacyResidual = null;
+      let gwOv = null;
+      let ttftUnattr = null;
+      let gwMode = (ds && ds.gateway_attribution_mode)
+        || (ss && ss.gateway_attribution_mode)
+        || dec.gateway_attribution_mode
+        || slbObj.gateway_attribution_mode
+        || (slbView && slbView.gatewayAttributionMode)
+        || null;
       let clientTtftMs = nonnegFinite(firstFinite(
         ds && ds.client_ttft_ms,
         ss && ss.client_ttft_ms,
         hasDec ? dec[`client_ttft_${k}_ms`] : null
       ));
-      let sliceNote = (ds && ds.slice_note) || (ss && ss.slice_note) || null;
+      let ttftSkewMs = firstFinite(ds && ds.ttft_skew_ms, ss && ss.ttft_skew_ms);
+      if (ttftSkewMs !== null && ttftSkewMs >= 0) ttftSkewMs = null;
+      const additive = Boolean((ds && ds.additive === true) || (ss && ss.additive === true) || (decompositionVersion >= 2 && k === "mean" && source !== "client_fallback"));
+      const sliceNote = (ds && ds.slice_note) || (ss && ss.slice_note) || null;
       let serverTtftClamped = false;
-      let decodeFirstStep = null;
-      let prefillEngineOverhead = null;
-      let decodeHandoffOverhead = null;
 
       if (ds || ss) {
-        prefill = nonnegFinite(firstFinite(ds && ds.prefill_ms, ds && ds.vllm_prefill_ms, ds && ds.prefill_time_ms, ss && ss.prefill_time_ms));
-        queue = nonnegFinite(firstFinite(ds && ds.queue_ms, ds && ds.vllm_queue_ms, ds && ds.queue_time_ms, ss && ss.queue_time_ms));
-        kvTransfer = nonnegFinite(firstFinite(ds && ds.kv_transfer_ms, ss && ss.kv_transfer_ms));
+        eppProcessing = nonnegFinite(firstFinite(
+          ds && ds.epp_processing_ms,
+          ss && ss.epp_processing_ms,
+          k === "mean" && hasDec ? dec.epp_processing_mean_ms : null
+        ));
         epp = nonnegFinite(firstFinite(ds && ds.epp_scheduling_ms, ds && ds.epp_scheduler_ms, ss && ss.epp_scheduling_ms));
-        const dsHasEng = Boolean(ds && Object.prototype.hasOwnProperty.call(ds, "engine_overhead_ms"));
-        engOv = dsHasEng ? nonnegFinite(ds.engine_overhead_ms) : nonnegFinite(ss && ss.engine_overhead_ms);
+        eppStageSource = (ds && ds.epp_stage_source)
+          || (ss && ss.epp_stage_source)
+          || (eppProcessing !== null ? "epp_processing" : (epp !== null ? "epp_scheduling" : null));
+        queue = nonnegFinite(firstFinite(ds && ds.queue_ms, ds && ds.queue_time_ms, ds && ds.vllm_queue_ms, ss && ss.queue_time_ms));
+        prefill = nonnegFinite(firstFinite(ds && ds.prefill_ms, ds && ds.prefill_time_ms, ds && ds.vllm_prefill_ms, ss && ss.prefill_time_ms));
+        prefillApiOverhead = nonnegFinite(firstFinite(
+          ds && ds.prefill_api_overhead_ms,
+          ss && ss.prefill_api_overhead_ms,
+          k === "mean" && hasDec ? dec.prefill_api_overhead_mean_ms : null
+        ));
+        inClusterRouting = nonnegFinite(firstFinite(
+          ds && ds.in_cluster_routing_ms,
+          ss && ss.in_cluster_routing_ms,
+          k === "mean" && hasDec ? dec.in_cluster_routing_mean_ms : null
+        ));
+        kvTransfer = nonnegFinite(firstFinite(ds && ds.kv_transfer_ms, ss && ss.kv_transfer_ms));
+        decodeFirstToken = nonnegFinite(firstFinite(
+          ds && ds.decode_ttft_step_ms,
+          ds && ds.decode_first_token_ms,
+          ss && ss.decode_ttft_step_ms,
+          ss && ss.decode_first_token_ms,
+          k === "mean" && hasDec ? dec.decode_ttft_step_mean_ms : null,
+          k === "mean" && hasDec ? dec.decode_first_token_mean_ms : null
+        ));
+        if (decodeFirstToken === null) {
+          const dsHasEng = Boolean(ds && Object.prototype.hasOwnProperty.call(ds, "engine_overhead_ms"));
+          legacyResidual = dsHasEng ? nonnegFinite(ds.engine_overhead_ms) : nonnegFinite(ss && ss.engine_overhead_ms);
+        }
         const dsHasGw = Boolean(
           ds && (
             Object.prototype.hasOwnProperty.call(ds, "gateway_overhead_ms")
@@ -8207,21 +11861,16 @@
           ss && ss.ttft_unattributed_ms,
           (source === "pd_pooled_fallback" || (ss && ss.source === "client_fallback")) && ss
             ? firstFinite(ss.ttft_stage_ms, ss.client_ttft_ms)
-            : null
+            : (ds && ds.source === "client_fallback" ? firstFinite(ds.ttft_stage_ms, ds.client_ttft_ms) : null)
         ));
-        if (!sliceNote && source !== "pd_pooled_fallback" && ss && ss.source === "client_fallback" && k === "mean" && isFiniteMetric(ttftUnattr)) {
-          sliceNote = "Server mean stage histograms were not recorded; showing exact client Mean TTFT.";
-        }
         serverTtftClamped = Boolean((ds && ds.server_ttft_clamped !== undefined ? ds.server_ttft_clamped : (ss && ss.server_ttft_clamped)) || false);
-        decodeFirstStep = nonnegFinite(firstFinite(ds && ds.decode_first_step_ms, ss && ss.decode_first_step_ms));
-        prefillEngineOverhead = nonnegFinite(firstFinite(ds && ds.prefill_engine_overhead_ms, ss && ss.prefill_engine_overhead_ms));
-        decodeHandoffOverhead = nonnegFinite(firstFinite(ds && ds.decode_handoff_overhead_ms, ss && ss.decode_handoff_overhead_ms));
       } else {
         prefill = nonnegFinite(dec[`vllm_prefill_${k}_ms`]);
         queue = nonnegFinite(dec[`vllm_queue_${k}_ms`]);
         kvTransfer = nonnegFinite(dec[`kv_transfer_${k}_ms`]);
         epp = nonnegFinite(dec[`epp_scheduler_${k}_ms`]);
-        engOv = nonnegFinite(dec[`engine_overhead_${k}_ms`]);
+        eppStageSource = epp !== null ? "epp_scheduling" : null;
+        legacyResidual = nonnegFinite(dec[`engine_overhead_${k}_ms`]);
         const flatOverhead = nonnegFinite(dec[`overhead_${k}_ms`]);
         gwOv = flatOverhead !== null && epp !== null
           ? round3Offline(Math.max(0, flatOverhead - epp))
@@ -8229,140 +11878,1647 @@
         ttftUnattr = nonnegFinite(dec[`ttft_unattributed_${k}_ms`]);
       }
 
-      if (source !== "pd_pooled_fallback") {
-        const hasExplicitPdSub = isFiniteMetric(decodeFirstStep)
-          && isFiniteMetric(prefillEngineOverhead)
-          && isFiniteMetric(decodeHandoffOverhead);
-        const unboundedMaxTail = k === "max" && (serverTtftClamped || gwOv === null);
-        if (!hasExplicitPdSub && isFiniteMetric(engOv) && !serverTtftClamped && !unboundedMaxTail && roleBreakdown && roleBreakdown.prefill && roleBreakdown.decode) {
-          const pRole = roleBreakdown.prefill;
-          const dRole = roleBreakdown.decode;
-          const rbSuffix = k === "max" ? (pRole.ttft_max_ms !== undefined ? "max" : "p99") : k;
-          const reconciled = reconcileOfflinePdEngineOverhead({
-            engineOverheadMs: engOv,
-            serverTtftClamped,
-            pTtft: nonnegFinite(pRole[`ttft_${rbSuffix}_ms`]),
-            pQueueEff: effectiveOfflineRoleQueue(pRole[`queue_${rbSuffix}_ms`], pRole.queue_mean_ms, k),
-            pPrefill: nonnegFinite(pRole[`prefill_${rbSuffix}_ms`]),
-            dTtft: nonnegFinite(dRole[`ttft_${rbSuffix}_ms`]),
-            dQueueEff: effectiveOfflineRoleQueue(
-              firstFinite(dRole[`queue_raw_${rbSuffix}_ms`], dRole[`queue_${rbSuffix}_ms`]),
-              firstFinite(dRole.queue_raw_mean_ms, dRole.queue_mean_ms),
-              k
-            ),
-            dPrefill: nonnegFinite(dRole[`prefill_${rbSuffix}_ms`]),
-          });
-          decodeFirstStep = reconciled.decode_first_step_ms;
-          prefillEngineOverhead = reconciled.prefill_engine_overhead_ms;
-          decodeHandoffOverhead = reconciled.decode_handoff_overhead_ms;
-        }
-      }
-
-      const hasPdSubSplit = source !== "pd_pooled_fallback"
-        && isFiniteMetric(decodeFirstStep)
-        && isFiniteMetric(prefillEngineOverhead)
-        && isFiniteMetric(decodeHandoffOverhead);
-      const hasServerComponents = prefill !== null
+      const sliceSrc = (ds && ds.source) || (ss && ss.source) || source;
+      const hasServerComponents = sliceSrc !== "client_fallback" && (
+        prefill !== null
         || queue !== null
+        || prefillApiOverhead !== null
+        || inClusterRouting !== null
         || kvTransfer !== null
-        || engOv !== null
-        || gwOv !== null;
-      const clientUnattr = source !== "pd_pooled_fallback" && !hasServerComponents
-        ? ttftUnattr
-        : null;
+        || decodeFirstToken !== null
+        || legacyResidual !== null
+        || gwOv !== null
+      );
 
       return {
         key: k,
+        source: sliceSrc,
+        additive,
         label: `TTFT ${k.toUpperCase()}`,
-        prefill_ms: prefill,
-        decode_first_step_ms: hasPdSubSplit ? decodeFirstStep : null,
-        queue_ms: queue,
-        kv_transfer_ms: kvTransfer,
-        prefill_engine_overhead_ms: hasPdSubSplit ? prefillEngineOverhead : null,
-        decode_handoff_overhead_ms: hasPdSubSplit ? decodeHandoffOverhead : null,
-        engine_overhead_unsplit_ms: hasPdSubSplit ? null : (source === "pd_pooled_fallback" ? null : engOv),
+        epp_stage_source: eppStageSource,
+        gateway_attribution_mode: gwMode,
+        epp_processing_ms: eppProcessing,
         epp_scheduling_ms: epp,
-        engine_overhead_ms: engOv,
+        queue_ms: queue,
+        prefill_ms: prefill,
+        prefill_api_overhead_ms: prefillApiOverhead,
+        in_cluster_routing_ms: inClusterRouting,
+        kv_transfer_ms: kvTransfer,
+        decode_ttft_step_ms: decodeFirstToken,
+        legacy_residual_ms: decodeFirstToken === null ? legacyResidual : null,
         gateway_overhead_ms: gwOv,
         ttft_unattributed_ms: ttftUnattr,
-        client_unattributed_ms: clientUnattr,
         client_ttft_ms: clientTtftMs,
-        has_pd_sub_split: hasPdSubSplit,
+        ttft_skew_ms: ttftSkewMs,
         server_ttft_clamped: serverTtftClamped,
+        has_server_components: hasServerComponents,
         caveat: (ds && ds.caveat) || (ss && ss.caveat) || null,
         slice_note: sliceNote,
       };
     };
 
-    const slices = ["min", "p50", "mean", "p90", "p99", "max"].map(extract).filter((s) => {
-      if (!s) return false;
-      if (source === "pd_pooled_fallback") {
-        return (s.ttft_unattributed_ms || 0) > 0 || (s.kv_transfer_ms || 0) > 0 || (s.epp_scheduling_ms || 0) > 0;
-      }
-      const res = (s.epp_scheduling_ms || 0) + (s.engine_overhead_ms || 0) + (s.gateway_overhead_ms || 0);
-      return (s.prefill_ms || 0) > 0 || (s.queue_ms || 0) > 0 || (s.kv_transfer_ms || 0) > 0 || res > 0 || (s.client_unattributed_ms || 0) > 0;
-    });
-    const hasKvTransfer = slices.some((s) => isFiniteMetric(s.kv_transfer_ms) && s.kv_transfer_ms > 0);
-    const hasEppBar = slices.some((s) => isFiniteMetric(s.epp_scheduling_ms) && s.epp_scheduling_ms > 0);
-    const hasEngineResidual = slices.some((s) => isFiniteMetric(s.engine_overhead_ms) && s.engine_overhead_ms > 0);
-    const residualLabel = hasEngineResidual ? "Server & Gateway Residual" : "Client / Gateway / Routing";
-    const unsplitEngineLabel = slices.some((s) => !s.has_pd_sub_split && s.server_ttft_clamped)
-      ? "Server TTFT Residual"
-      : "Engine / API Overhead";
+    const byKey = {};
+    for (const k of ["min", "p50", "mean", "p90", "p99", "max"]) {
+      const s = extract(k);
+      if (s) byKey[k] = s;
+    }
 
-    const candidateSegDefs = source === "pd_pooled_fallback"
+    const isUsableServerSlice = (s) => {
+      if (!s) return false;
+      if (source === "pd_pooled_fallback" || s.source === "pd_pooled_fallback") {
+        return (s.ttft_unattributed_ms || 0) > 0
+          || (s.kv_transfer_ms || 0) > 0
+          || (s.epp_processing_ms || 0) > 0
+          || (s.epp_scheduling_ms || 0) > 0;
+      }
+      return Boolean(s.has_server_components);
+    };
+
+    let activeSlice = isUsableServerSlice(byKey.mean) ? byKey.mean : null;
+    let legacyFallbackNotice = null;
+    if (!activeSlice && decompositionVersion < 2) {
+      activeSlice = ["p50", "p90", "p99"].map((k) => byKey[k]).find(isUsableServerSlice) || null;
+      if (activeSlice) {
+        legacyFallbackNotice = `Legacy run without server Mean histograms; showing persisted non-additive ${activeSlice.key.toUpperCase()} stage estimates.`;
+      }
+    }
+    if (!activeSlice) {
+      activeSlice = ["p50", "p90", "p99"].map((k) => byKey[k]).find(isUsableServerSlice) || null;
+      if (activeSlice && decompositionVersion >= 2) {
+        legacyFallbackNotice = `Server Mean stage histograms unavailable; showing ${activeSlice.key.toUpperCase()} stage estimates.`;
+      }
+    }
+
+    const marginalQuantiles = buildOfflineMarginalQuantiles(dec, slbView, st, cs, byKey);
+
+    if (!activeSlice) {
+      return {
+        available: false,
+        source: "client_fallback",
+        decompositionVersion,
+        gatewayAttributionMode: dec.gateway_attribution_mode || (slbView && slbView.gatewayAttributionMode) || null,
+        isRoleSeparatedPd: false,
+        pdOffloadRatio: null,
+        activeSliceKey: null,
+        activeSlice: null,
+        slices: [],
+        segDefs: [],
+        marginalQuantiles,
+        legacyFallbackNotice: null,
+        caveat: null,
+        reason: dec.reason || "TTFT stage breakdown requires serving engine stage histograms.",
+      };
+    }
+
+    const isRoleSeparatedPd = Boolean(
+      dec.is_role_separated_pd !== undefined
+        ? dec.is_role_separated_pd
+        : (slbView && slbView.isRoleSeparatedPd !== undefined
+            ? slbView.isRoleSeparatedPd
+            : (isFiniteMetric(activeSlice.decode_ttft_step_ms) || isFiniteMetric(activeSlice.kv_transfer_ms)))
+    );
+    const pdOffloadRatio = dec.pd_offload_ratio !== undefined
+      ? dec.pd_offload_ratio
+      : (slbView ? slbView.pdOffloadRatio : null);
+
+    const pal = activePalette();
+    const isPooled = source === "pd_pooled_fallback" || activeSlice.source === "pd_pooled_fallback";
+    const useEppProcessing = activeSlice.epp_stage_source === "epp_processing"
+      || (activeSlice.epp_stage_source !== "epp_scheduling" && isFiniteMetric(activeSlice.epp_processing_ms));
+    const activeEppSeg = useEppProcessing
+      ? { key: "epp_processing_ms", label: "EPP Processing", opacity: 1 }
+      : { key: "epp_scheduling_ms", label: "EPP Scheduling", opacity: 1 };
+    const gwMode = activeSlice.gateway_attribution_mode
+      || dec.gateway_attribution_mode
+      || slbObj.gateway_attribution_mode
+      || (slbView && slbView.gatewayAttributionMode)
+      || null;
+    const gwLabel = stageDisplayLabel("gateway_overhead", source, isRoleSeparatedPd, {
+      gatewayAttributionMode: gwMode,
+      decompositionVersion,
+    });
+    const candidateSegDefs = isPooled
       ? [
-          { key: "ttft_unattributed_ms", label: "P/D Engine TTFT (Queue + Prefill)", color: PALETTE[0], opacity: 1 },
-          { key: "kv_transfer_ms", label: "KV Transfer (NIXL)", color: PALETTE[4], opacity: 1 },
-          { key: "epp_scheduling_ms", label: "EPP Scheduling", color: PALETTE[3], opacity: 1 },
+          activeEppSeg,
+          { key: "kv_transfer_ms", label: "KV Transfer (NIXL)", opacity: 1 },
+          { key: "ttft_unattributed_ms", label: "P/D Engine & Gateway TTFT", opacity: 1 },
         ]
       : [
-          { key: "prefill_ms", label: "Prefill Time", color: PALETTE[0], opacity: 1 },
-          { key: "decode_first_step_ms", label: "Decode First-Step Compute", color: PALETTE[5], opacity: 1 },
-          { key: "queue_ms", label: "Queue Time", color: PALETTE[2], opacity: 1 },
-          { key: "kv_transfer_ms", label: "KV Transfer (NIXL)", color: PALETTE[4], opacity: 1 },
-          { key: "prefill_engine_overhead_ms", label: "Prefill Engine / API Overhead", color: PALETTE[1], opacity: 1 },
-          { key: "decode_handoff_overhead_ms", label: "Decode Handoff / SSE Overhead", color: PALETTE[6], opacity: 1 },
-          { key: "engine_overhead_unsplit_ms", label: unsplitEngineLabel, color: PALETTE[1], opacity: 1 },
-          { key: "epp_scheduling_ms", label: "EPP Scheduling", color: PALETTE[3], opacity: 1 },
-          { key: "gateway_overhead_ms", label: "Client / Gateway / Network", color: PALETTE[3], opacity: 0.48 },
-          { key: "client_unattributed_ms", label: "Unattributed TTFT", color: PALETTE[2], opacity: 0.38 },
+          activeEppSeg,
+          { key: "queue_ms", label: isRoleSeparatedPd ? "Prefill Queue" : "Queue Wait", opacity: 1 },
+          { key: "prefill_ms", label: "Prefill Execution", opacity: 1 },
+          {
+            key: "prefill_api_overhead_ms",
+            label: isRoleSeparatedPd ? "Prefill API & HTTP Overhead" : "Engine API & Tokenization",
+            opacity: 1,
+          },
+          ...(gwMode === "epp_bounded"
+            ? [{
+                key: "in_cluster_routing_ms",
+                label: isRoleSeparatedPd ? "In-Cluster P/D Routing & Sidecar" : "In-Cluster Routing",
+                opacity: 1,
+              }]
+            : []),
+          { key: "kv_transfer_ms", label: "KV Transfer (NIXL)", opacity: 1 },
+          { key: "decode_ttft_step_ms", label: "Decode First-Token", opacity: 1 },
+          ...(activeSlice.decode_ttft_step_ms === null && isFiniteMetric(activeSlice.legacy_residual_ms)
+            ? [{ key: "legacy_residual_ms", label: "Legacy Server Residual", opacity: 1 }]
+            : []),
+          { key: "gateway_overhead_ms", label: gwLabel, opacity: 0.48 },
         ];
     const nonZeroSegDefs = candidateSegDefs.filter((def) =>
-      slices.some((s) => isFiniteMetric(s[def.key]) && Number(s[def.key]) > 0)
+      isFiniteMetric(activeSlice[def.key]) && Number(activeSlice[def.key]) > 0
     );
-    const segDefs = nonZeroSegDefs.length
+    const rawSegDefs = nonZeroSegDefs.length
       ? nonZeroSegDefs
-      : candidateSegDefs.filter((def) => slices.some((s) => isFiniteMetric(s[def.key])));
+      : candidateSegDefs.filter((def) => isFiniteMetric(activeSlice[def.key]));
+    const segDefs = rawSegDefs.map((def, idx) => ({ ...def, color: pal[idx % pal.length] }));
 
-    const caveat = (useStageFallback ? (slbView && slbView.caveat) : (dec.caveat || (slbView && slbView.caveat)))
-      || (slices.find((s) => s.caveat) || {}).caveat
-      || null;
-    return { source, slices, hasKvTransfer, hasEppBar, hasEngineResidual, residualLabel, unsplitEngineLabel, segDefs, caveat, reason: dec.reason };
+    const caveat = (useStageFallback ? (slbView && slbView.caveat) : (dec.caveat || activeSlice.caveat || (slbView && slbView.caveat))) || null;
+    return {
+      available: true,
+      source: isPooled ? "pd_pooled_fallback" : source,
+      decompositionVersion,
+      gatewayAttributionMode: gwMode,
+      isRoleSeparatedPd,
+      pdOffloadRatio,
+      activeSliceKey: activeSlice.key,
+      activeSlice,
+      slices: [activeSlice],
+      segDefs,
+      marginalQuantiles,
+      legacyFallbackNotice,
+      caveat,
+      reason: dec.reason || null,
+    };
+  }
+
+  function nixlFiniteNum(v) {
+    return (v !== null && v !== undefined && typeof v !== "boolean" && v !== "" && Number.isFinite(Number(v)))
+      ? Number(v)
+      : null;
+  }
+
+  function computeNixlEffBwRetentionRatio(couplingBuckets) {
+    const effBuckets = (Array.isArray(couplingBuckets) ? couplingBuckets : []).filter((b) => {
+      if (!b || typeof b !== "object") return false;
+      const eff = nixlFiniteNum(b.effective_bw_gbps);
+      return eff !== null && eff > 0;
+    });
+    if (effBuckets.length < 2) return null;
+    const weightOf = (b) => {
+      const sc = nixlFiniteNum(b.sample_count);
+      return sc !== null && sc > 0 ? sc : 1;
+    };
+    const totalN = effBuckets.reduce((acc, b) => acc + weightOf(b), 0);
+    const useTwoHigh = effBuckets.length >= 3 && weightOf(effBuckets[effBuckets.length - 1]) < 2 && totalN >= 8;
+    const highBuckets = useTwoHigh ? effBuckets.slice(-2) : effBuckets.slice(-1);
+    const lowBuckets = useTwoHigh ? effBuckets.slice(0, -2) : effBuckets.slice(0, -1);
+    const wmean = (arr) => {
+      let wSum = 0;
+      let vSum = 0;
+      for (const b of arr) {
+        const w = weightOf(b);
+        wSum += w;
+        vSum += w * nixlFiniteNum(b.effective_bw_gbps);
+      }
+      return wSum > 0 ? vSum / wSum : null;
+    };
+    const effHigh = wmean(highBuckets);
+    const lowWmean = wmean(lowBuckets);
+    const firstLow = (totalN >= 8 ? lowBuckets.find((b) => weightOf(b) >= 2) : null) || lowBuckets[0];
+    const firstLowBw = firstLow ? nixlFiniteNum(firstLow.effective_bw_gbps) : null;
+    if (effHigh === null || lowWmean === null || firstLowBw === null) return null;
+    const effRef = Math.max(lowWmean, firstLowBw);
+    if (!(effRef > 0)) return null;
+    return Math.round((effHigh / effRef) * 1000) / 1000;
+  }
+
+  function evaluateNixlSaturation({ summary, couplingBuckets, perPod, sampleCount, hasSeries }) {
+    const s = summary || {};
+    const aggP95 = nixlFiniteNum(s.agg_bw_p95_gbps);
+    const aggMax = nixlFiniteNum(s.agg_bw_max_gbps);
+    const effBw = nixlFiniteNum(s.effective_bw_gbps);
+    const conc = nixlFiniteNum(s.concurrent_transfers_mean);
+    const kvShare = nixlFiniteNum(s.kv_transfer_share_ttft_pct);
+    const latP99 = nixlFiniteNum(s.latency_p99_ms);
+    const tailAmp = nixlFiniteNum(s.tail_amplification);
+    const slope = nixlFiniteNum(s.bw_latency_slope_ratio);
+
+    const effBwRetentionRatio = computeNixlEffBwRetentionRatio(couplingBuckets);
+
+    const pods = Array.isArray(perPod && perPod.pods) ? perPod.pods : [];
+    const nodePeaks = new Map();
+    const nodeMeans = new Map();
+    for (const p of pods) {
+      if (!p || typeof p !== "object") continue;
+      const meanG = nixlFiniteNum(p.mean_gbps);
+      const peakG = nixlFiniteNum(p.peak_gbps);
+      const isActive = (meanG !== null && meanG > 0) || (peakG !== null && peakG > 0);
+      if (!isActive) continue;
+      const node = typeof p.node === "string" ? p.node.trim() : "";
+      if (!node) continue;
+      const podPeak = peakG !== null ? peakG : (meanG !== null ? meanG : 0);
+      const podMean = meanG !== null ? meanG : 0;
+      nodePeaks.set(node, (nodePeaks.get(node) || 0) + podPeak);
+      nodeMeans.set(node, (nodeMeans.get(node) || 0) + podMean);
+    }
+
+    let peakLoad = aggMax;
+    let p95Load = aggP95 !== null ? aggP95 : aggMax;
+    let effConc = conc;
+    const maxNodePeak = nodePeaks.size >= 2 ? Math.max(...nodePeaks.values()) : 0;
+    if (nodePeaks.size >= 2 && maxNodePeak > 0) {
+      peakLoad = maxNodePeak;
+      p95Load = (aggMax !== null && aggMax > 0 && aggP95 !== null)
+        ? peakLoad * (aggP95 / aggMax)
+        : peakLoad;
+      const totalPodMean = Array.from(nodeMeans.values()).reduce((acc, v) => acc + v, 0);
+      const maxNodeMean = Math.max(...nodeMeans.values());
+      if (conc !== null) {
+        effConc = totalPodMean > 0 ? conc * (maxNodeMean / totalPodMean) : conc / nodePeaks.size;
+      }
+    }
+
+    const peakEffRatio = (effBw !== null && effBw > 0 && peakLoad !== null) ? peakLoad / effBw : null;
+    const p95EffRatio = (effBw !== null && effBw > 0 && p95Load !== null) ? p95Load / effBw : null;
+
+    const sc = nixlFiniteNum(sampleCount);
+    const hasMultiSamples = (sc !== null && sc >= 2)
+      || (!hasSeries && aggP95 !== null && aggMax !== null && aggMax > 0);
+    const hasPlateau = hasMultiSamples
+      && aggMax !== null
+      && aggMax > 0
+      && aggP95 !== null
+      && (aggP95 / aggMax) >= 0.90;
+
+    const hasLatencyImpact = (kvShare !== null && kvShare >= 20.0) || (latP99 !== null && latP99 >= 50.0);
+
+    const effBwDegraded = effBwRetentionRatio !== null && (
+      (effBwRetentionRatio <= 0.75 && ((peakEffRatio !== null && peakEffRatio >= 0.35) || (effConc !== null && effConc >= 0.25)))
+      || (
+        effBwRetentionRatio <= 0.85
+        && ((peakEffRatio !== null && peakEffRatio >= 0.85) || (effConc !== null && effConc >= 0.75))
+        && ((slope !== null && slope >= 1.8) || (tailAmp !== null && tailAmp >= 2.5))
+      )
+    );
+
+    const sustainedPlateauContention = (
+      effBw !== null && effBw > 0
+      && hasPlateau
+      && ((p95EffRatio !== null && p95EffRatio >= 0.75) || (peakEffRatio !== null && peakEffRatio >= 0.85) || (effConc !== null && effConc >= 0.75))
+      && (effBwRetentionRatio === null || effBwRetentionRatio <= 1.05)
+      && (
+        (kvShare !== null && kvShare >= 20.0 && (
+          (latP99 !== null && latP99 >= 50.0)
+          || (tailAmp !== null && tailAmp >= 2.5)
+          || (slope !== null && slope >= 1.8)
+        ))
+        || (kvShare === null && latP99 !== null && latP99 >= 50.0)
+        || (latP99 !== null && latP99 >= 50.0 && effBw < 32.0)
+      )
+    );
+
+    const collapsedEffBwContention = (
+      effBw !== null && effBw > 0 && effBw < 32.0
+      && hasMultiSamples
+      && ((effConc !== null && effConc >= 1.5) || (peakEffRatio !== null && peakEffRatio >= 1.5))
+      && (effBwRetentionRatio === null || effBwRetentionRatio <= 1.05)
+      && (latP99 !== null && latP99 >= 50.0)
+      && (kvShare === null || kvShare >= 20.0)
+    );
+
+    const noEffBwFallbackSaturated = effBw === null && (
+      (kvShare !== null && kvShare >= 20.0 && (
+        (slope !== null && slope >= 1.8 && tailAmp !== null && tailAmp >= 2.5)
+        || (hasPlateau && latP99 !== null && latP99 >= 50.0)
+      ))
+      || (kvShare === null && hasPlateau && latP99 !== null && latP99 >= 50.0 && (
+        (tailAmp !== null && tailAmp >= 2.5) || (slope !== null && slope >= 1.8)
+      ))
+    );
+
+    const isSaturated = hasLatencyImpact && (
+      effBwDegraded || sustainedPlateauContention || collapsedEffBwContention || noEffBwFallbackSaturated
+    );
+
+    return {
+      isSaturated,
+      effBwRetentionRatio,
+      peakEffRatio,
+      p95EffRatio,
+      effConc,
+      hasPlateau,
+      hasMultiSamples,
+    };
+  }
+
+  function classifyNixlNonBackpressure(summary, transportSignal, perPod) {
+    const s = summary || {};
+    const effBw = nixlFiniteNum(s.effective_bw_gbps);
+    const latMean = nixlFiniteNum(s.latency_mean_ms);
+    const latP99 = nixlFiniteNum(s.latency_p99_ms);
+    const kvShare = nixlFiniteNum(s.kv_transfer_share_ttft_pct);
+    const aggMax = nixlFiniteNum(s.agg_bw_max_gbps);
+    const rpsMean = nixlFiniteNum(s.transfer_rate_mean_rps);
+    const tClass = (transportSignal && transportSignal.classification) || "unavailable";
+    const pods = Array.isArray(perPod && perPod.pods) ? perPod.pods : [];
+    const perPodAvail = Boolean(perPod && perPod.available) && pods.length > 0;
+    const perPodMaxPeakGbps = perPodAvail
+      ? Math.max(...pods.map((r) => nixlFiniteNum(r && (r.peak_gbps ?? r.mean_gbps)) ?? 0))
+      : null;
+
+    const slowLatImpact = (latMean !== null && latMean >= 10.0)
+      || (latP99 !== null && latP99 >= 25.0)
+      || (kvShare !== null && kvShare >= 10.0);
+    const ruledOutByFastFabric = tClass === "kernel_bypass_confirmed"
+      || (perPodAvail && perPodMaxPeakGbps !== null && perPodMaxPeakGbps >= 32.0)
+      || (!perPodAvail && tClass !== "tcp_fallback_suspected" && aggMax !== null && aggMax >= 40.0);
+
+    if (effBw !== null && effBw < 16.0 && slowLatImpact && !ruledOutByFastFabric) {
+      return {
+        status: "slow_path_suspected",
+        severity: (kvShare !== null && kvShare >= 35.0) ? "critical" : "warning",
+      };
+    }
+    if ((aggMax === null || aggMax < 0.4) || (rpsMean !== null && rpsMean < 0.1)) {
+      return { status: "underutilized", severity: "info" };
+    }
+    return { status: "healthy", severity: "info" };
+  }
+
+  function buildNixlNarrative(status, summary, transportSignal, perPod, effBwRetentionRatio) {
+    const s = summary || {};
+    const aggMean = nixlFiniteNum(s.agg_bw_mean_gbps);
+    const aggMax = nixlFiniteNum(s.agg_bw_max_gbps);
+    const effBw = nixlFiniteNum(s.effective_bw_gbps);
+    const latP99 = nixlFiniteNum(s.latency_p99_ms);
+    const kvShare = nixlFiniteNum(s.kv_transfer_share_ttft_pct);
+    const tailAmp = nixlFiniteNum(s.tail_amplification);
+    const failedTotal = nixlFiniteNum(s.failed_transfers_total);
+    const failedNotifTotal = nixlFiniteNum(s.failed_notifications_total);
+    const expiredTotal = nixlFiniteNum(s.expired_requests_total);
+    const tClass = (transportSignal && transportSignal.classification) || "unavailable";
+    const skewRatio = nixlFiniteNum(perPod && perPod.skew_ratio);
+    const hotspotPod = perPod && perPod.hotspot_pod;
+
+    let diagnosis = "NIXL KV transfers are operating within healthy bandwidth and latency bounds.";
+    const recommendations = [];
+
+    if (status === "backpressure_or_errors") {
+      diagnosis = `NIXL KV transfer backpressure or errors detected (expired: ${expiredTotal ?? 0}, failed transfers: ${failedTotal ?? 0}, failed notifications: ${failedNotifTotal ?? 0}).`;
+      recommendations.push(
+        "Increase KV buffer TTL or Decode worker capacity to prevent KV buffer expiration before handoff completes.",
+        "Inspect Prefill-to-Decode transport health and verify NIXL / UCX endpoint reachability under peak concurrency."
+      );
+    } else if (status === "bandwidth_saturated") {
+      const dropNote = effBwRetentionRatio !== null && effBwRetentionRatio <= 0.85
+        ? `, effective BW dropped ${Math.round((1 - effBwRetentionRatio) * 100)}% under load`
+        : "";
+      diagnosis = `NIXL interconnect bandwidth saturation detected (${tailAmp !== null ? `${tailAmp}x P99/P50 tail amplification` : "elevated tail latency"}${kvShare !== null ? `, ${fmtDec(kvShare)}% of TTFT` : ""}${dropNote}).`;
+      recommendations.push(
+        "Increase disaggregated prefix cache hit rate or rebalance the P:D ratio to reduce cross-pod KV transfer volume.",
+        "Verify high-speed interconnect fabric capacity and pod placement across nodes."
+      );
+      if (tClass === "tcp_fallback_suspected") {
+        diagnosis += " Container kernel network traffic matches NIXL volume, suggesting TCP fallback instead of kernel-bypass RDMA.";
+        recommendations.push("Verify RDMA device allocation and UCX_NET_DEVICES / transport environment configuration so transfers use kernel-bypass RDMA.");
+      }
+    } else if (status === "slow_path_suspected") {
+      diagnosis = `Effective single-transfer NIXL bandwidth is low (${num(effBw)} Gb/s) alongside elevated transfer latency, suggesting a slow transport path or TCP fallback.`;
+      recommendations.push(
+        "Verify UCX / NIXL transport configuration (RDMA / RoCE / InfiniBand or shared memory / IPC for co-located pods) rather than standard container TCP.",
+        "Check whether small average KV payloads are inflating per-transfer handshake overhead."
+      );
+    } else if (status === "underutilized") {
+      diagnosis = "NIXL KV transfer volume is minimal during this run; interconnect bandwidth is not a limiting factor.";
+    } else {
+      const isPayloadVarianceTail = (latP99 !== null && latP99 >= 50.0)
+        || (latP99 !== null && latP99 >= 25.0 && tailAmp !== null && tailAmp >= 2.5);
+      if (isPayloadVarianceTail) {
+        const bwPart = aggMean !== null
+          ? `${fmtDec(aggMean)} Gb/s mean${aggMax !== null ? `, ${fmtDec(aggMax)} Gb/s peak` : ""}${effBw !== null ? `, ${fmtDec(effBw)} Gb/s effective` : ""}`
+          : (effBw !== null ? `${fmtDec(effBw)} Gb/s effective` : "healthy throughput");
+        const tailParts = [];
+        if (latP99 !== null) tailParts.push(`P99 ${fmtDec(latP99)} ms`);
+        if (tailAmp !== null) tailParts.push(`${fmtDec(tailAmp)}x P99/P50`);
+        const tailStr = tailParts.length ? ` (${tailParts.join(", ")})` : "";
+        diagnosis = `NIXL KV transfer bandwidth operated cleanly (${bwPart}) without interconnect saturation. Elevated tail transfer latency${tailStr} reflects variable KV payload sizes across prompt lengths rather than link contention.`;
+        if (tClass === "kernel_bypass_confirmed") {
+          diagnosis += " Kernel-bypass RDMA transport is confirmed by low container TCP network ratio.";
+        }
+        recommendations.push(
+          "Interconnect headroom is healthy; monitor NIXL P99 latency and effective bandwidth as concurrency or P:D ratio increases.",
+          "To reduce P99 transfer duration on long-context requests, improve Decode prefix cache hit rate so fewer KV blocks require cross-pod transfer."
+        );
+      } else if (tClass === "kernel_bypass_confirmed") {
+        diagnosis = `NIXL KV transfers are running over kernel-bypass RDMA (mean ${num(aggMean)} Gb/s, effective ${effBw !== null ? `${num(effBw)} Gb/s` : "N/A"}) with low latency tail.`;
+      }
+    }
+
+    if (perPod && perPod.available && skewRatio !== null && skewRatio >= 2.0 && hotspotPod) {
+      recommendations.push(
+        `Per-pod NIXL traffic is skewed ${fmtDec(skewRatio)}x toward ${hotspotPod}; inspect EPP routing balance and P:D replica placement.`
+      );
+    }
+
+    return { diagnosis, recommendations };
+  }
+
+  function resolveNixlBandwidth(forensics, serverTelemetry, clientSeries, windowMode, warmupOverride) {
+    const f = forensics || {};
+    const st = serverTelemetry || {};
+    const cs = clientSeries || {};
+    const mode = windowMode === "full" ? "full" : "profiling";
+    const emptyUnavailable = (reason) => ({
+      available: false,
+      source: "unavailable",
+      status: "unavailable",
+      severity: "info",
+      summary: {},
+      series: [],
+      coupling_buckets: [],
+      transport_signal: { classification: "unavailable", basis: "Single-direction container kernel network max(TX, RX) vs NIXL transfer bytes/s" },
+      per_pod: { available: false, skew_ratio: null, hotspot_pod: null, skew_scope: null, pods: [], reason: reason || null },
+      diagnosis: null,
+      recommendations: [],
+    });
+
+    const nb = f.nixl_bandwidth;
+    if (nb && typeof nb === "object" && nb.available === true) {
+      const isLegacyByteScaled = nb.bw_unit === "GB/s"
+        || (
+          nb.bw_unit !== "Gb/s"
+          && f
+          && f.schema_version !== null
+          && f.schema_version !== undefined
+          && Number.isFinite(Number(f.schema_version))
+          && Number(f.schema_version) < 11
+        );
+      const scaleGbpsFields = (obj) => {
+        if (!obj || typeof obj !== "object") return obj;
+        if (!isLegacyByteScaled) return obj;
+        const out = { ...obj };
+        for (const [k, v] of Object.entries(out)) {
+          if (k.endsWith("_gbps") && isFiniteMetric(v)) {
+            out[k] = Number(v) * 8;
+          }
+        }
+        return out;
+      };
+      const scaleBucketLabel = (b) => {
+        if (!isLegacyByteScaled) return b.label;
+        if (isFiniteMetric(b.bw_min_gbps) && isFiniteMetric(b.bw_max_gbps)) {
+          return `${fmtDec(Number(b.bw_min_gbps) * 8)}–${fmtDec(Number(b.bw_max_gbps) * 8)} Gb/s`;
+        }
+        if (typeof b.label === "string" && b.label.trim()) {
+          return b.label
+            .replace(/(\d+(?:\.\d+)?)/g, (m) => fmtDec(Number(m) * 8))
+            .replace(/\bGB\/s\b/g, "Gb/s");
+        }
+        return b.label;
+      };
+      const scaleText = (txt) => (
+        isLegacyByteScaled && typeof txt === "string"
+          ? txt.replace(/(\d+(?:\.\d+)?)\s*GB\/s\b/g, (_m, n) => `${num(Number(n) * 8)} Gb/s`)
+          : txt
+      );
+      const rawWinSum = mode === "full" && nb.summary_full && Object.keys(nb.summary_full).length
+        ? nb.summary_full
+        : (nb.summary || {});
+      const winSum = scaleGbpsFields(rawWinSum);
+      const rawSeries = Array.isArray(nb.series) ? nb.series : [];
+      const scaledSeries = isLegacyByteScaled ? rawSeries.map((pt) => scaleGbpsFields(pt)) : rawSeries;
+      const rawBuckets = Array.isArray(nb.coupling_buckets) ? nb.coupling_buckets : [];
+      const scaledBuckets = isLegacyByteScaled
+        ? rawBuckets.map((b) => ({ ...scaleGbpsFields(b), label: scaleBucketLabel(b) }))
+        : rawBuckets;
+      const rawTransport = nb.transport_signal || { classification: "unavailable" };
+      const scaledTransport = scaleGbpsFields(rawTransport);
+      const rawPerPod = nb.per_pod || { available: false, skew_ratio: null, hotspot_pod: null, skew_scope: null, pods: [] };
+      const scaledPerPod = isLegacyByteScaled && Array.isArray(rawPerPod.pods)
+        ? { ...rawPerPod, pods: rawPerPod.pods.map((p) => scaleGbpsFields(p)) }
+        : rawPerPod;
+
+      const profSummary = (nb.summary && typeof nb.summary === "object" && Object.keys(nb.summary).length)
+        ? scaleGbpsFields(nb.summary)
+        : winSum;
+      let status = nb.status || "healthy";
+      let severity = nb.severity || "info";
+      let diagnosis = scaleText(nb.diagnosis || null);
+      let recommendations = Array.isArray(nb.recommendations) ? nb.recommendations.map(scaleText) : [];
+
+      const rawSchemaVer = f ? f.schema_version : undefined;
+      const schemaVer = (rawSchemaVer !== null && rawSchemaVer !== undefined && rawSchemaVer !== "" && typeof rawSchemaVer !== "boolean")
+        ? Number(rawSchemaVer)
+        : NaN;
+      const profEffBw = nixlFiniteNum(profSummary.effective_bw_gbps);
+      const profAggMax = nixlFiniteNum(profSummary.agg_bw_max_gbps);
+      if (
+        Number.isFinite(schemaVer)
+        && schemaVer < 16
+        && status === "bandwidth_saturated"
+        && profEffBw !== null
+        && profEffBw > 0
+        && profAggMax !== null
+      ) {
+        const activeSeriesCount = scaledSeries.filter((pt) => {
+          const bw = nixlFiniteNum(pt && pt.agg_bw_gbps);
+          return bw !== null && bw > 0;
+        }).length;
+        const sumBucketSamples = scaledBuckets.reduce((acc, b) => {
+          const sc = nixlFiniteNum(b && b.sample_count);
+          return acc + (sc !== null && sc > 0 ? sc : 0);
+        }, 0);
+        const profActiveCount = nixlFiniteNum(profSummary.active_sample_count);
+        const sampleCount = profActiveCount !== null ? profActiveCount : Math.max(activeSeriesCount, sumBucketSamples);
+        const satEval = evaluateNixlSaturation({
+          summary: profSummary,
+          couplingBuckets: scaledBuckets,
+          perPod: scaledPerPod,
+          sampleCount,
+          hasSeries: scaledSeries.length > 0,
+        });
+        if (!satEval.isSaturated) {
+          const next = classifyNixlNonBackpressure(profSummary, scaledTransport, scaledPerPod);
+          status = next.status;
+          severity = next.severity;
+          const narrative = buildNixlNarrative(status, winSum, scaledTransport, scaledPerPod, satEval.effBwRetentionRatio);
+          diagnosis = narrative.diagnosis;
+          recommendations = narrative.recommendations;
+        }
+      }
+
+      return {
+        available: true,
+        source: "forensics",
+        bw_unit: "Gb/s",
+        status,
+        severity,
+        summary: winSum,
+        series: scaledSeries,
+        coupling_buckets: scaledBuckets,
+        transport_signal: scaledTransport,
+        per_pod: scaledPerPod,
+        diagnosis,
+        recommendations,
+      };
+    }
+
+    const isServerAvail = Boolean(
+      st
+      && st.available !== false
+      && st.status !== "unavailable"
+      && (st.available === true || st.status === "available" || (Array.isArray(st.series) && st.series.length) || (st.summary && Object.keys(st.summary).length))
+    );
+    if (!isServerAvail) {
+      return emptyUnavailable("Server telemetry is unavailable.");
+    }
+
+    const srvPts = serverSeriesPoints(st, cs);
+    const stSum = st.summary || {};
+    const NIXL_KEYS = [
+      "nixl_transfer_bytes_per_second",
+      "nixl_bytes_per_second",
+      "nixl_transfer_rate_rps",
+      "nixl_transfer_latency_mean_ms",
+      "nixl_transfer_latency_p50_ms",
+      "nixl_transfer_latency_p90_ms",
+      "nixl_transfer_latency_p95_ms",
+      "nixl_transfer_latency_p99_ms",
+      "nixl_failed_transfer_rate_rps",
+      "nixl_failed_notification_rate_rps",
+      "nixl_expired_request_rate_rps",
+      "nixl_num_failed_transfers",
+      "nixl_num_failed_notifications",
+      "nixl_num_kv_expired_reqs",
+    ];
+    const hasAnyNixl = NIXL_KEYS.some((k) => isFiniteMetric(stSum[k] && typeof stSum[k] === "object" ? stSum[k].mean : stSum[k]))
+      || srvPts.some((p) => NIXL_KEYS.some((k) => isFiniteMetric(p[k])));
+    if (!hasAnyNixl) {
+      return emptyUnavailable("No NIXL telemetry metrics were recorded for this run.");
+    }
+
+    const stepSec = isFiniteMetric(st.step_seconds) && Number(st.step_seconds) > 0 ? Number(st.step_seconds) : 5;
+    const effWarmup = isFiniteMetric(warmupOverride)
+      ? Math.max(0, Number(warmupOverride))
+      : Math.max(0, Number(cs.warmup_seconds || 0));
+
+    const derivedSeries = [];
+    for (const p of srvPts) {
+      if (!p || !isFiniteMetric(p._t)) continue;
+      const bpsRaw = firstFinite(p.nixl_transfer_bytes_per_second, p.nixl_bytes_per_second);
+      const bps = bpsRaw !== null ? Math.max(0, bpsRaw) : null;
+      const rpsRaw = firstFinite(p.nixl_transfer_rate_rps);
+      const rps = rpsRaw !== null ? Math.max(0, rpsRaw) : null;
+      const latMean = nonnegFinite(p.nixl_transfer_latency_mean_ms);
+      const latP50 = nonnegFinite(p.nixl_transfer_latency_p50_ms);
+      const latP90 = nonnegFinite(p.nixl_transfer_latency_p90_ms);
+      const latP95 = nonnegFinite(p.nixl_transfer_latency_p95_ms);
+      const latP99 = nonnegFinite(p.nixl_transfer_latency_p99_ms);
+      const failedRps = nonnegFinite(p.nixl_failed_transfer_rate_rps);
+      const failedNotifRps = nonnegFinite(p.nixl_failed_notification_rate_rps);
+      const expiredRps = nonnegFinite(p.nixl_expired_request_rate_rps);
+      const hasPointNixl = bps !== null || rps !== null || latMean !== null || latP50 !== null || latP95 !== null || latP99 !== null || failedRps !== null || failedNotifRps !== null || expiredRps !== null;
+      if (!hasPointNixl) continue;
+
+      const latForEff = latMean !== null ? latMean : latP50;
+      const aggBw = bps !== null ? (bps * 8) / 1e9 : null;
+      const effBw = (bps !== null && bps > 0 && rps !== null && rps >= 0.01 && latForEff !== null && latForEff >= 0.05)
+        ? ((bps * 8) / (rps * (latForEff / 1000.0))) / 1e9
+        : null;
+      const avgPayloadMb = (bps !== null && bps >= 0 && rps !== null && rps >= 0.01)
+        ? (bps / rps) / 1e6
+        : null;
+      const txBps = nonnegFinite(p.network_transmit_bytes_per_second);
+      const rxBps = nonnegFinite(p.network_receive_bytes_per_second);
+      const netDirBps = (txBps !== null && rxBps !== null)
+        ? Math.max(txBps, rxBps)
+        : (txBps !== null ? txBps : rxBps);
+
+      derivedSeries.push({
+        t: Number(p._t),
+        _bps: bps,
+        _tx_bps: txBps,
+        _rx_bps: rxBps,
+        _net_dir_bps: netDirBps,
+        agg_bw_gbps: aggBw,
+        effective_bw_gbps: effBw,
+        avg_payload_mb: avgPayloadMb,
+        transfer_rate_rps: rps,
+        latency_mean_ms: latMean,
+        latency_p50_ms: latP50,
+        latency_p90_ms: latP90,
+        latency_p95_ms: latP95,
+        latency_p99_ms: latP99,
+        container_net_dir_gbps: netDirBps !== null ? (netDirBps * 8) / 1e9 : null,
+        failed_transfer_rate_rps: failedRps,
+        failed_notification_rate_rps: failedNotifRps,
+        expired_request_rate_rps: expiredRps,
+      });
+    }
+    derivedSeries.sort((a, b) => a.t - b.t);
+
+    const steadySeries = derivedSeries.filter((p) => p.t >= effWarmup);
+    const steadyPts = steadySeries.length ? steadySeries : derivedSeries;
+    const winPts = mode === "full" ? derivedSeries : steadyPts;
+
+    const fullDur = firstFinite(
+      cs.duration_seconds,
+      cs.windows && cs.windows.full && cs.windows.full.duration_seconds,
+      srvPts.length > 1 ? Math.max(0, srvPts[srvPts.length - 1]._t - srvPts[0]._t) + stepSec : stepSec
+    ) || stepSec;
+    const profDur = firstFinite(
+      cs.windows && cs.windows.profiling && cs.windows.profiling.duration_seconds,
+      Math.max(stepSec, fullDur - effWarmup)
+    ) || fullDur;
+    const winDur = mode === "full" ? fullDur : profDur;
+
+    const sumStat = (key, statKey) => {
+      const entry = stSum[key];
+      if (entry === null || entry === undefined || typeof entry === "boolean") return null;
+      if (isFiniteMetric(entry)) return Math.max(0, Number(entry));
+      if (typeof entry === "object") {
+        const s = statKey || "mean";
+        return nonnegFinite(entry[s]);
+      }
+      return null;
+    };
+
+    const integrateRate = (pts, fieldKey, fallbackMean, fallbackCounterKey) => {
+      const valid = pts.filter((p) => isFiniteMetric(p[fieldKey]) && Number(p[fieldKey]) >= 0);
+      if (valid.length) {
+        let total = 0;
+        for (let i = 0; i < valid.length; i++) {
+          const dt = i === 0
+            ? stepSec
+            : Math.min(2 * stepSec, Math.max(0, valid[i].t - valid[i - 1].t));
+          total += Number(valid[i][fieldKey]) * dt;
+        }
+        return total;
+      }
+      if (fallbackCounterKey) {
+        const counterVal = sumStat(fallbackCounterKey, "max") ?? sumStat(fallbackCounterKey, "mean");
+        if (counterVal !== null) return counterVal;
+      }
+      if (isFiniteMetric(fallbackMean) && Number(fallbackMean) >= 0 && winDur > 0) {
+        return Number(fallbackMean) * winDur;
+      }
+      return null;
+    };
+
+    const round2 = (v) => (isFiniteMetric(v) ? Math.round(Number(v) * 100) / 100 : null);
+    const round3 = (v) => (isFiniteMetric(v) ? Math.round(Number(v) * 1000) / 1000 : null);
+
+    const aggVals = winPts.map((p) => p.agg_bw_gbps).filter((v) => isFiniteMetric(v));
+    const aggMean = aggVals.length ? meanFinite(aggVals) : (sumStat("nixl_transfer_bytes_per_second", "mean") !== null ? (sumStat("nixl_transfer_bytes_per_second", "mean") * 8) / 1e9 : null);
+    const aggP50 = aggVals.length ? percentileOffline(aggVals, 50) : (sumStat("nixl_transfer_bytes_per_second", "p50") !== null ? (sumStat("nixl_transfer_bytes_per_second", "p50") * 8) / 1e9 : null);
+    const aggP95 = aggVals.length ? percentileOffline(aggVals, 95) : (sumStat("nixl_transfer_bytes_per_second", "p95") !== null ? (sumStat("nixl_transfer_bytes_per_second", "p95") * 8) / 1e9 : null);
+    const aggMax = aggVals.length ? Math.max(...aggVals) : (sumStat("nixl_transfer_bytes_per_second", "max") !== null ? (sumStat("nixl_transfer_bytes_per_second", "max") * 8) / 1e9 : null);
+
+    const rpsVals = winPts.map((p) => p.transfer_rate_rps).filter((v) => isFiniteMetric(v));
+    const rpsMean = rpsVals.length ? meanFinite(rpsVals) : sumStat("nixl_transfer_rate_rps", "mean");
+    const rpsPeak = rpsVals.length ? Math.max(...rpsVals) : sumStat("nixl_transfer_rate_rps", "max");
+
+    const latMean = meanFinite(winPts.map((p) => p.latency_mean_ms)) ?? sumStat("nixl_transfer_latency_mean_ms", "mean");
+    const latP50 = meanFinite(winPts.map((p) => p.latency_p50_ms)) ?? sumStat("nixl_transfer_latency_p50_ms", "mean") ?? sumStat("nixl_transfer_latency_p50_ms", "p50");
+    const latP90 = meanFinite(winPts.map((p) => p.latency_p90_ms)) ?? sumStat("nixl_transfer_latency_p90_ms", "mean");
+    const latP95 = meanFinite(winPts.map((p) => p.latency_p95_ms)) ?? sumStat("nixl_transfer_latency_p95_ms", "mean");
+    const latP99 = meanFinite(winPts.map((p) => p.latency_p99_ms)) ?? sumStat("nixl_transfer_latency_p99_ms", "mean");
+
+    let effBw = null;
+    let effLatSrc = null;
+    const meanEffPts = winPts.filter((p) => p._bps !== null && p._bps > 0 && p.transfer_rate_rps !== null && p.transfer_rate_rps >= 0.01 && p.latency_mean_ms !== null && p.latency_mean_ms >= 0.05);
+    if (meanEffPts.length) {
+      const sumBps = meanEffPts.reduce((acc, p) => acc + p._bps, 0);
+      const sumConc = meanEffPts.reduce((acc, p) => acc + p.transfer_rate_rps * (p.latency_mean_ms / 1000.0), 0);
+      if (sumConc > 0) {
+        effBw = ((sumBps * 8) / sumConc) / 1e9;
+        effLatSrc = "mean";
+      }
+    } else {
+      const p50EffPts = winPts.filter((p) => p._bps !== null && p._bps > 0 && p.transfer_rate_rps !== null && p.transfer_rate_rps >= 0.01 && p.latency_p50_ms !== null && p.latency_p50_ms >= 0.05);
+      if (p50EffPts.length) {
+        const sumBps = p50EffPts.reduce((acc, p) => acc + p._bps, 0);
+        const sumConc = p50EffPts.reduce((acc, p) => acc + p.transfer_rate_rps * (p.latency_p50_ms / 1000.0), 0);
+        if (sumConc > 0) {
+          effBw = ((sumBps * 8) / sumConc) / 1e9;
+          effLatSrc = "p50";
+        }
+      } else {
+        const sbps = sumStat("nixl_transfer_bytes_per_second", "mean");
+        const srps = sumStat("nixl_transfer_rate_rps", "mean");
+        const slat = latMean !== null && latMean >= 0.05 ? latMean : (latP50 !== null && latP50 >= 0.05 ? latP50 : null);
+        if (sbps !== null && sbps > 0 && srps !== null && srps >= 0.01 && slat !== null) {
+          effBw = ((sbps * 8) / (srps * (slat / 1000.0))) / 1e9;
+          effLatSrc = latMean !== null && latMean >= 0.05 ? "mean" : "p50";
+        }
+      }
+    }
+
+    const effPtVals = winPts.map((p) => p.effective_bw_gbps).filter((v) => isFiniteMetric(v));
+    const effBwP50 = effPtVals.length ? percentileOffline(effPtVals, 50) : null;
+    const effLatForConc = effLatSrc === "p50" ? latP50 : (latMean !== null ? latMean : latP50);
+    const concurrentTransfersMean = (rpsMean !== null && effLatForConc !== null) ? round2(rpsMean * (effLatForConc / 1000.0)) : null;
+
+    let avgPayloadMb = null;
+    const payloadPts = winPts.filter((p) => p._bps !== null && p._bps >= 0 && p.transfer_rate_rps !== null && p.transfer_rate_rps >= 0.01);
+    if (payloadPts.length) {
+      const sumBps = payloadPts.reduce((acc, p) => acc + p._bps, 0);
+      const sumRps = payloadPts.reduce((acc, p) => acc + p.transfer_rate_rps, 0);
+      if (sumRps > 0) avgPayloadMb = (sumBps / sumRps) / 1e6;
+    } else {
+      const sbps = sumStat("nixl_transfer_bytes_per_second", "mean");
+      const srps = sumStat("nixl_transfer_rate_rps", "mean");
+      if (sbps !== null && sbps >= 0 && srps !== null && srps >= 0.01) {
+        avgPayloadMb = (sbps / srps) / 1e6;
+      }
+    }
+
+    const slb = f.stage_latency_breakdown || {};
+    const slbPrimKey = slb.primary_slice || "p50";
+    const slbPrim = slb[slbPrimKey] || slb.p50 || slb.mean || {};
+    let kvShareTtftPct = firstFinite(slbPrim.share_of_ttft_pct && slbPrim.share_of_ttft_pct.kv_transfer);
+    if (kvShareTtftPct === null) {
+      const winObj = (cs.windows && cs.windows[mode]) || (cs.windows && cs.windows.profiling) || {};
+      const ttftDist = winObj.ttft_ms || winObj.ttft || {};
+      const clientTtft = firstFinite(ttftDist.p90_ms, ttftDist.p90, ttftDist.p50_ms, ttftDist.p50, ttftDist.mean_ms, ttftDist.avg);
+      const nixlRefLat = firstFinite(latP90, latP50, latMean);
+      if (clientTtft !== null && clientTtft > 0 && nixlRefLat !== null) {
+        kvShareTtftPct = Math.min(100, Math.max(0, (nixlRefLat / clientTtft) * 100));
+      }
+    }
+
+    const tailAmp = (latP50 !== null && latP50 >= 0.1 && latP99 !== null) ? round2(latP99 / latP50) : null;
+
+    const failedRateMean = meanFinite(winPts.map((p) => p.failed_transfer_rate_rps)) ?? sumStat("nixl_failed_transfer_rate_rps", "mean");
+    const failedNotifRateMean = meanFinite(winPts.map((p) => p.failed_notification_rate_rps)) ?? sumStat("nixl_failed_notification_rate_rps", "mean");
+    const expiredRateMean = meanFinite(winPts.map((p) => p.expired_request_rate_rps)) ?? sumStat("nixl_expired_request_rate_rps", "mean");
+    const failedTotal = integrateRate(winPts, "failed_transfer_rate_rps", failedRateMean, "nixl_num_failed_transfers");
+    const failedNotifTotal = integrateRate(winPts, "failed_notification_rate_rps", failedNotifRateMean, "nixl_num_failed_notifications");
+    const expiredTotal = integrateRate(winPts, "expired_request_rate_rps", expiredRateMean, "nixl_num_kv_expired_reqs");
+    const transferSuccessPct = (rpsMean !== null && failedRateMean !== null && (rpsMean + failedRateMean) > 0)
+      ? Math.min(100, Math.max(0, (100.0 * rpsMean) / (rpsMean + failedRateMean)))
+      : (rpsMean !== null && rpsMean > 0 && failedTotal === 0 ? 100.0 : null);
+
+    // Coupling buckets on steady-state points (fallback to all points if < 3)
+    const couplingSrcBase = steadyPts.filter((p) => p.agg_bw_gbps !== null && p.agg_bw_gbps > 0 && (p.latency_p50_ms !== null || p.latency_mean_ms !== null || p.latency_p99_ms !== null));
+    const couplingSrc = couplingSrcBase.length >= 3
+      ? couplingSrcBase
+      : derivedSeries.filter((p) => p.agg_bw_gbps !== null && p.agg_bw_gbps > 0 && (p.latency_p50_ms !== null || p.latency_mean_ms !== null || p.latency_p99_ms !== null));
+    const couplingBuckets = [];
+    if (couplingSrc.length > 0) {
+      const bws = couplingSrc.map((p) => p.agg_bw_gbps);
+      const minBw = Math.min(...bws);
+      const maxBw = Math.max(...bws);
+      if (couplingSrc.length >= 4 && maxBw > minBw * 1.05) {
+        const kBins = couplingSrc.length >= 12 ? 6 : Math.min(4, couplingSrc.length);
+        const span = maxBw - minBw;
+        const binW = span / kBins;
+        for (let b = 0; b < kBins; b++) {
+          const lo = minBw + b * binW;
+          const hi = b === kBins - 1 ? maxBw : minBw + (b + 1) * binW;
+          const members = couplingSrc.filter((p) => (b === kBins - 1 ? (p.agg_bw_gbps >= lo && p.agg_bw_gbps <= hi) : (p.agg_bw_gbps >= lo && p.agg_bw_gbps < hi)));
+          if (!members.length) continue;
+          const bEffPts = members.filter((p) => p._bps !== null && p._bps > 0 && p.transfer_rate_rps !== null && p.transfer_rate_rps >= 0.01 && (p.latency_mean_ms ?? p.latency_p50_ms) >= 0.05);
+          let bEffBw = null;
+          if (bEffPts.length) {
+            const sb = bEffPts.reduce((a, p) => a + p._bps, 0);
+            const sc = bEffPts.reduce((a, p) => a + p.transfer_rate_rps * ((p.latency_mean_ms ?? p.latency_p50_ms) / 1000.0), 0);
+            if (sc > 0) bEffBw = round2(((sb * 8) / sc) / 1e9);
+          }
+          couplingBuckets.push({
+            bucket_index: couplingBuckets.length,
+            label: `${fmtDec(lo)}–${fmtDec(hi)} Gb/s`,
+            bw_min_gbps: round3(lo),
+            bw_max_gbps: round3(hi),
+            bw_mid_gbps: round3((lo + hi) / 2),
+            bw_mean_gbps: round3(meanFinite(members.map((p) => p.agg_bw_gbps))),
+            sample_count: members.length,
+            latency_p50_ms: round2(meanFinite(members.map((p) => p.latency_p50_ms))),
+            latency_mean_ms: round2(meanFinite(members.map((p) => p.latency_mean_ms))),
+            latency_p99_ms: round2(meanFinite(members.map((p) => p.latency_p99_ms))),
+            effective_bw_gbps: bEffBw,
+            transfer_rate_rps: round2(meanFinite(members.map((p) => p.transfer_rate_rps))),
+          });
+        }
+      } else {
+        const bEffPts = couplingSrc.filter((p) => p._bps !== null && p._bps > 0 && p.transfer_rate_rps !== null && p.transfer_rate_rps >= 0.01 && (p.latency_mean_ms ?? p.latency_p50_ms) >= 0.05);
+        let bEffBw = null;
+        if (bEffPts.length) {
+          const sb = bEffPts.reduce((a, p) => a + p._bps, 0);
+          const sc = bEffPts.reduce((a, p) => a + p.transfer_rate_rps * ((p.latency_mean_ms ?? p.latency_p50_ms) / 1000.0), 0);
+          if (sc > 0) bEffBw = round2(((sb * 8) / sc) / 1e9);
+        }
+        couplingBuckets.push({
+          bucket_index: 0,
+          label: `${fmtDec(minBw)}–${fmtDec(maxBw)} Gb/s`,
+          bw_min_gbps: round3(minBw),
+          bw_max_gbps: round3(maxBw),
+          bw_mid_gbps: round3((minBw + maxBw) / 2),
+          bw_mean_gbps: round3(meanFinite(couplingSrc.map((p) => p.agg_bw_gbps))),
+          sample_count: couplingSrc.length,
+          latency_p50_ms: round2(meanFinite(couplingSrc.map((p) => p.latency_p50_ms))),
+          latency_mean_ms: round2(meanFinite(couplingSrc.map((p) => p.latency_mean_ms))),
+          latency_p99_ms: round2(meanFinite(couplingSrc.map((p) => p.latency_p99_ms))),
+          effective_bw_gbps: bEffBw,
+          transfer_rate_rps: round2(meanFinite(couplingSrc.map((p) => p.transfer_rate_rps))),
+        });
+      }
+    }
+
+    let bwLatencySlopeRatio = null;
+    const bucketLats = couplingBuckets
+      .map((b) => firstFinite(b.latency_p99_ms, b.latency_p50_ms, b.latency_mean_ms))
+      .filter((v) => v !== null);
+    if (bucketLats.length >= 3 && bucketLats[0] >= 0.1) {
+      bwLatencySlopeRatio = round2(bucketLats[bucketLats.length - 1] / bucketLats[0]);
+    }
+
+    // Per-pod NIXL bandwidth
+    const enginePods = (Array.isArray(st.per_pod) ? st.per_pod : []).filter((p) => {
+      const r = effectiveReportPodRole(p);
+      return r !== "runner" && r !== "epp";
+    });
+    const nixlPodRows = [];
+    for (const p of enginePods) {
+      const meanBps = podStatMean(p, "nixl_transfer_bytes_per_second");
+      if (meanBps === null) continue;
+      const peakBps = firstFinite(statMax(p.nixl_transfer_bytes_per_second), meanBps);
+      nixlPodRows.push({
+        pod: p.pod || p.name || "pod",
+        role: effectiveReportPodRole(p),
+        node: p.node || null,
+        mean_gbps: round3((Math.max(0, meanBps) * 8) / 1e9),
+        peak_gbps: round3((Math.max(0, peakBps) * 8) / 1e9),
+        transfer_rate_rps: round2(podStatMean(p, "nixl_transfer_rate_rps")),
+        latency_mean_ms: round2(podStatMean(p, "nixl_transfer_latency_mean_ms")),
+        failed_transfer_rate_rps: round3(podStatMean(p, "nixl_failed_transfer_rate_rps")),
+        expired_request_rate_rps: round3(podStatMean(p, "nixl_expired_request_rate_rps")),
+        share_pct: 0,
+      });
+    }
+    nixlPodRows.sort((a, b) => (b.mean_gbps || 0) - (a.mean_gbps || 0));
+    const totalPodMean = nixlPodRows.reduce((acc, r) => acc + (r.mean_gbps || 0), 0);
+    for (const r of nixlPodRows) {
+      r.share_pct = totalPodMean > 0 ? round2(((r.mean_gbps || 0) / totalPodMean) * 100) : 0;
+    }
+    let perPodBlock;
+    if (nixlPodRows.length > 0) {
+      const decodeActive = nixlPodRows.filter((r) => r.role === "decode" && r.mean_gbps > 0);
+      const prefillActive = nixlPodRows.filter((r) => r.role === "prefill" && r.mean_gbps > 0);
+      const allActive = nixlPodRows.filter((r) => r.mean_gbps > 0);
+      let skewScope = null;
+      let skewCandidates = [];
+      if (decodeActive.length >= 2) {
+        skewScope = "decode";
+        skewCandidates = decodeActive;
+      } else if (prefillActive.length >= 2) {
+        skewScope = "prefill";
+        skewCandidates = prefillActive;
+      } else if (allActive.length >= 2) {
+        skewScope = "all";
+        skewCandidates = allActive;
+      }
+      const skewRatio = skewCandidates.length >= 2
+        ? round2(Math.max(...skewCandidates.map((r) => r.mean_gbps)) / Math.min(...skewCandidates.map((r) => r.mean_gbps)))
+        : null;
+      perPodBlock = {
+        available: true,
+        skew_ratio: skewRatio,
+        hotspot_pod: nixlPodRows[0].pod,
+        skew_scope: skewScope,
+        pods: nixlPodRows,
+        reason: null,
+      };
+    } else {
+      perPodBlock = {
+        available: false,
+        skew_ratio: null,
+        hotspot_pod: null,
+        skew_scope: null,
+        pods: [],
+        reason: "Per-pod NIXL metrics were not collected for this run.",
+      };
+    }
+
+    // Transport signal (engine_pods network preferred, namespace_aggregate fallback)
+    const podTxList = enginePods.map((p) => podStatMean(p, "network_transmit_bytes_per_second")).filter((v) => v !== null);
+    const podRxList = enginePods.map((p) => podStatMean(p, "network_receive_bytes_per_second")).filter((v) => v !== null);
+    let txMeanBps = null;
+    let rxMeanBps = null;
+    let netScope = "unavailable";
+    if (podTxList.length || podRxList.length) {
+      txMeanBps = podTxList.length ? podTxList.reduce((a, b) => a + Math.max(0, b), 0) : null;
+      rxMeanBps = podRxList.length ? podRxList.reduce((a, b) => a + Math.max(0, b), 0) : null;
+      netScope = "engine_pods";
+    } else {
+      const sTx = meanFinite(steadyPts.map((p) => p._tx_bps)) ?? sumStat("network_transmit_bytes_per_second", "mean");
+      const sRx = meanFinite(steadyPts.map((p) => p._rx_bps)) ?? sumStat("network_receive_bytes_per_second", "mean");
+      if (sTx !== null || sRx !== null) {
+        txMeanBps = sTx;
+        rxMeanBps = sRx;
+        netScope = "namespace_aggregate";
+      }
+    }
+    const dirMeanBps = (txMeanBps !== null && rxMeanBps !== null)
+      ? Math.max(txMeanBps, rxMeanBps)
+      : (txMeanBps !== null ? txMeanBps : rxMeanBps);
+
+    const activeNixlBps = steadyPts.map((p) => p._bps).filter((v) => v !== null && v >= 1e6);
+    const nixlMeanForTransport = activeNixlBps.length ? meanFinite(activeNixlBps) : sumStat("nixl_transfer_bytes_per_second", "mean");
+    let transportClass = "unavailable";
+    let kernelRatio = null;
+    if (nixlMeanForTransport !== null && nixlMeanForTransport >= 1e6 && dirMeanBps !== null) {
+      kernelRatio = round3(dirMeanBps / nixlMeanForTransport);
+      if (nixlMeanForTransport >= 50e6 && kernelRatio < 0.35) {
+        transportClass = "kernel_bypass_confirmed";
+      } else if (
+        nixlMeanForTransport >= 50e6
+        && kernelRatio >= 0.80
+        && effBw !== null
+        && effBw < 20.0
+        && (avgPayloadMb === null || avgPayloadMb >= 8.0 || (latMean !== null && latMean >= 10.0))
+      ) {
+        transportClass = "tcp_fallback_suspected";
+      } else {
+        transportClass = "inconclusive";
+      }
+    }
+    const transportSignal = {
+      classification: transportClass,
+      scope: netScope,
+      nixl_mean_gbps: nixlMeanForTransport !== null ? round3((nixlMeanForTransport * 8) / 1e9) : null,
+      container_tx_mean_gbps: txMeanBps !== null ? round3((txMeanBps * 8) / 1e9) : null,
+      container_rx_mean_gbps: rxMeanBps !== null ? round3((rxMeanBps * 8) / 1e9) : null,
+      container_dir_mean_gbps: dirMeanBps !== null ? round3((dirMeanBps * 8) / 1e9) : null,
+      kernel_net_to_nixl_ratio: kernelRatio,
+      basis: "Single-direction container kernel network max(TX, RX) vs NIXL transfer bytes/s",
+    };
+
+    const activeSampleCount = winPts.filter((p) => p._bps !== null && p._bps > 0).length;
+    const summaryObj = {
+      agg_bw_mean_gbps: round3(aggMean),
+      agg_bw_p50_gbps: round3(aggP50),
+      agg_bw_p95_gbps: round3(aggP95),
+      agg_bw_max_gbps: round3(aggMax),
+      effective_bw_gbps: round3(effBw),
+      effective_bw_p50_gbps: round3(effBwP50),
+      effective_bw_latency_source: effLatSrc,
+      concurrent_transfers_mean: concurrentTransfersMean,
+      avg_payload_mb: round2(avgPayloadMb),
+      transfer_rate_mean_rps: round2(rpsMean),
+      transfer_rate_peak_rps: round2(rpsPeak),
+      latency_mean_ms: round2(latMean),
+      latency_p50_ms: round2(latP50),
+      latency_p90_ms: round2(latP90),
+      latency_p95_ms: round2(latP95),
+      latency_p99_ms: round2(latP99),
+      kv_transfer_share_ttft_pct: round2(kvShareTtftPct),
+      tail_amplification: tailAmp,
+      bw_latency_slope_ratio: bwLatencySlopeRatio,
+      failed_transfer_rate_mean_rps: round3(failedRateMean),
+      failed_transfers_total: failedTotal !== null ? round2(failedTotal) : null,
+      failed_notification_rate_mean_rps: round3(failedNotifRateMean),
+      failed_notifications_total: failedNotifTotal !== null ? round2(failedNotifTotal) : null,
+      expired_request_rate_mean_rps: round3(expiredRateMean),
+      expired_requests_total: expiredTotal !== null ? round2(expiredTotal) : null,
+      transfer_success_rate_pct: round2(transferSuccessPct),
+      active_sample_count: activeSampleCount,
+    };
+
+    // Deterministic 5-rule status precedence matching forensics.py & presentation.js
+    const hasErrorsOrBackpressure = (failedTotal !== null && failedTotal > 1e-6)
+      || (failedNotifTotal !== null && failedNotifTotal > 1e-6)
+      || (expiredTotal !== null && expiredTotal > 1e-6)
+      || (failedRateMean !== null && failedRateMean > 0)
+      || (failedNotifRateMean !== null && failedNotifRateMean > 0)
+      || (expiredRateMean !== null && expiredRateMean > 0);
+    const satEval = evaluateNixlSaturation({
+      summary: summaryObj,
+      couplingBuckets,
+      perPod: perPodBlock,
+      sampleCount: activeSampleCount,
+      hasSeries: winPts.length > 0,
+    });
+
+    let status = "healthy";
+    let severity = "info";
+
+    if (hasErrorsOrBackpressure) {
+      status = "backpressure_or_errors";
+      const isCrit = (failedTotal !== null && failedTotal >= 1)
+        || (failedNotifTotal !== null && failedNotifTotal >= 1)
+        || (expiredTotal !== null && expiredTotal >= 5)
+        || (expiredRateMean !== null && expiredRateMean >= 0.1);
+      severity = isCrit ? "critical" : "warning";
+    } else if (satEval.isSaturated) {
+      status = "bandwidth_saturated";
+      severity = ((kvShareTtftPct !== null && kvShareTtftPct >= 35.0) || (latP99 !== null && latP99 >= 150.0)) ? "critical" : "warning";
+    } else {
+      const next = classifyNixlNonBackpressure(summaryObj, transportSignal, perPodBlock);
+      status = next.status;
+      severity = next.severity;
+    }
+    const { diagnosis, recommendations } = buildNixlNarrative(
+      status,
+      summaryObj,
+      transportSignal,
+      perPodBlock,
+      satEval.effBwRetentionRatio
+    );
+
+    return {
+      available: true,
+      source: "client_fallback",
+      bw_unit: "Gb/s",
+      status,
+      severity,
+      summary: summaryObj,
+      series: derivedSeries.map((p) => ({
+        t: p.t,
+        agg_bw_gbps: round3(p.agg_bw_gbps),
+        effective_bw_gbps: round3(p.effective_bw_gbps),
+        avg_payload_mb: round2(p.avg_payload_mb),
+        transfer_rate_rps: round2(p.transfer_rate_rps),
+        latency_mean_ms: round2(p.latency_mean_ms),
+        latency_p50_ms: round2(p.latency_p50_ms),
+        latency_p95_ms: round2(p.latency_p95_ms),
+        latency_p99_ms: round2(p.latency_p99_ms),
+        container_net_dir_gbps: round3(p.container_net_dir_gbps),
+        failed_transfer_rate_rps: round3(p.failed_transfer_rate_rps),
+        expired_request_rate_rps: round3(p.expired_request_rate_rps),
+      })),
+      coupling_buckets: couplingBuckets,
+      transport_signal: transportSignal,
+      per_pod: perPodBlock,
+      diagnosis,
+      recommendations,
+    };
+  }
+
+  function buildKvOffloadTransferView(serverTelemetry, clientSeries, windowMode, warmupOverride) {
+    const st = serverTelemetry || {};
+    const cs = clientSeries || {};
+    const mode = windowMode === "full" ? "full" : "profiling";
+    const isServerAvail = Boolean(
+      st
+      && st.available !== false
+      && st.status !== "unavailable"
+      && (
+        st.available === true
+        || st.status === "available"
+        || (Array.isArray(st.series) && st.series.length)
+        || (st.summary && Object.keys(st.summary).length)
+        || (st.derived && Object.keys(st.derived).length)
+      )
+    );
+    const stSum = isServerAvail && st.summary && typeof st.summary === "object" ? st.summary : {};
+    const stDerived = isServerAvail && st.derived && typeof st.derived === "object" ? st.derived : {};
+    const srvPts = isServerAvail ? serverSeriesPoints(st, cs) : [];
+    const stepSec = isFiniteMetric(st.step_seconds) && Number(st.step_seconds) > 0 ? Number(st.step_seconds) : 5;
+    const effWarmup = isFiniteMetric(warmupOverride)
+      ? Math.max(0, Number(warmupOverride))
+      : Math.max(0, Number(cs.warmup_seconds || 0));
+
+    const round2 = (v) => (isFiniteMetric(v) ? Math.round(Number(v) * 100) / 100 : null);
+    const round3 = (v) => (isFiniteMetric(v) ? Math.round(Number(v) * 1000) / 1000 : null);
+    const maxFinite = (vals) => {
+      const clean = vals.filter((v) => v !== null && typeof v !== "boolean" && isFiniteMetric(v)).map(Number);
+      return clean.length ? Math.max(...clean) : null;
+    };
+
+    const rawSeries = [];
+    for (const p of srvPts) {
+      if (!p || !isFiniteMetric(p._t)) continue;
+      const offBps = nonnegFinite(p.kv_offload_bytes_per_second);
+      const restBps = nonnegFinite(p.kv_restore_bytes_per_second);
+      const offDutyRaw = nonnegFinite(p.kv_offload_time_seconds_per_second);
+      const restDutyRaw = nonnegFinite(p.kv_restore_time_seconds_per_second);
+      const lookupP95 = nonnegFinite(p.kv_offload_lookup_latency_p95_ms);
+      const extTps = nonnegFinite(p.engine_prompt_external_tps);
+      rawSeries.push({
+        t: Number(p._t),
+        offload_mibs: offBps !== null ? round2(offBps / (1024 ** 2)) : null,
+        restore_mibs: restBps !== null ? round2(restBps / (1024 ** 2)) : null,
+        offload_gbps: offBps !== null ? round3(offBps / 1e9) : null,
+        restore_gbps: restBps !== null ? round3(restBps / 1e9) : null,
+        offload_duty_pct: offDutyRaw !== null ? round2(offDutyRaw * 100) : null,
+        restore_duty_pct: restDutyRaw !== null ? round2(restDutyRaw * 100) : null,
+        lookup_latency_p95_ms: lookupP95 !== null ? round2(lookupP95) : null,
+        external_kv_tps: extTps !== null ? round2(extTps) : null,
+        _off_bps: offBps,
+        _rest_bps: restBps,
+      });
+    }
+    rawSeries.sort((a, b) => a.t - b.t);
+
+    const steadyPts = effWarmup > 0 ? rawSeries.filter((p) => p.t >= effWarmup) : rawSeries;
+    const activePts = mode === "full" ? rawSeries : (steadyPts.length ? steadyPts : rawSeries);
+
+    const integrateBytes = (pts, fieldKey) => {
+      const valid = pts.filter((p) => isFiniteMetric(p[fieldKey]) && Number(p[fieldKey]) >= 0);
+      if (!valid.length) return null;
+      let total = 0;
+      for (let i = 0; i < valid.length; i += 1) {
+        const dt = i === 0 ? stepSec : Math.min(2 * stepSec, Math.max(0, valid[i].t - valid[i - 1].t));
+        total += Number(valid[i][fieldKey]) * dt;
+      }
+      return total;
+    };
+
+    const offMeanBps = meanFinite(activePts.map((p) => p._off_bps)) ?? podStatMean(stSum, "kv_offload_bytes_per_second");
+    const offPeakBps = maxFinite(activePts.map((p) => p._off_bps)) ?? statMax(stSum.kv_offload_bytes_per_second) ?? offMeanBps;
+    const restMeanBps = meanFinite(activePts.map((p) => p._rest_bps)) ?? podStatMean(stSum, "kv_restore_bytes_per_second");
+    const restPeakBps = maxFinite(activePts.map((p) => p._rest_bps)) ?? statMax(stSum.kv_restore_bytes_per_second) ?? restMeanBps;
+
+    const offloadedBytes = isFiniteMetric(stDerived.offloaded_bytes)
+      ? Math.max(0, Number(stDerived.offloaded_bytes))
+      : (statMax(stSum.kv_offload_bytes_total) ?? podStatMean(stSum, "kv_offload_bytes_total") ?? integrateBytes(activePts, "_off_bps"));
+    const restoredBytes = isFiniteMetric(stDerived.restored_bytes)
+      ? Math.max(0, Number(stDerived.restored_bytes))
+      : (statMax(stSum.kv_restore_bytes_total) ?? podStatMean(stSum, "kv_restore_bytes_total") ?? integrateBytes(activePts, "_rest_bps"));
+
+    const offDutyMeanRaw = podStatMean(stSum, "kv_offload_time_seconds_per_second");
+    const offDutyMaxRaw = statMax(stSum.kv_offload_time_seconds_per_second);
+    const offDutyMeanPct = meanFinite(activePts.map((p) => p.offload_duty_pct)) ?? (offDutyMeanRaw !== null ? round2(offDutyMeanRaw * 100) : null);
+    const offDutyPeakPct = maxFinite(activePts.map((p) => p.offload_duty_pct)) ?? (offDutyMaxRaw !== null ? round2(offDutyMaxRaw * 100) : offDutyMeanPct);
+
+    const restDutyMeanRaw = podStatMean(stSum, "kv_restore_time_seconds_per_second");
+    const restDutyMaxRaw = statMax(stSum.kv_restore_time_seconds_per_second);
+    const restDutyMeanPct = meanFinite(activePts.map((p) => p.restore_duty_pct)) ?? (restDutyMeanRaw !== null ? round2(restDutyMeanRaw * 100) : null);
+    const restDutyPeakPct = maxFinite(activePts.map((p) => p.restore_duty_pct)) ?? (restDutyMaxRaw !== null ? round2(restDutyMaxRaw * 100) : restDutyMeanPct);
+
+    const lookupMeanMs = meanFinite(activePts.map((p) => p.lookup_latency_p95_ms))
+      ?? podStatMean(stSum, "kv_offload_lookup_latency_p95_ms")
+      ?? statMax(stSum.kv_offload_lookup_latency_p95_ms);
+    const lookupMaxMs = maxFinite(activePts.map((p) => p.lookup_latency_p95_ms))
+      ?? statMax(stSum.kv_offload_lookup_latency_p95_ms)
+      ?? lookupMeanMs;
+
+    const extTpsMean = meanFinite(activePts.map((p) => p.external_kv_tps)) ?? podStatMean(stSum, "engine_prompt_external_tps");
+    const extTpsPeak = maxFinite(activePts.map((p) => p.external_kv_tps)) ?? statMax(stSum.engine_prompt_external_tps) ?? extTpsMean;
+
+    const hasThroughputSeries = rawSeries.some((p) => p.offload_mibs !== null || p.restore_mibs !== null);
+    const hasDutySeries = rawSeries.some((p) => p.offload_duty_pct !== null || p.restore_duty_pct !== null);
+    const hasLookupSeries = rawSeries.some((p) => p.lookup_latency_p95_ms !== null);
+    const hasExternalTpsSeries = rawSeries.some((p) => p.external_kv_tps !== null);
+
+    const available = isServerAvail && Boolean(
+      hasThroughputSeries
+      || hasDutySeries
+      || hasLookupSeries
+      || hasExternalTpsSeries
+      || offMeanBps !== null
+      || restMeanBps !== null
+      || offloadedBytes !== null
+      || restoredBytes !== null
+      || offDutyMeanPct !== null
+      || restDutyMeanPct !== null
+      || lookupMeanMs !== null
+      || extTpsMean !== null
+    );
+    const active = available && (
+      (offMeanBps || 0) > 0
+      || (restMeanBps || 0) > 0
+      || (offloadedBytes || 0) > 0
+      || (restoredBytes || 0) > 0
+      || (offDutyMeanPct || 0) > 0
+      || (restDutyMeanPct || 0) > 0
+      || (extTpsMean || 0) > 0
+    );
+
+    return {
+      available,
+      active,
+      window: mode,
+      summary: {
+        offload_mean_mibs: offMeanBps !== null ? round2(offMeanBps / (1024 ** 2)) : null,
+        offload_peak_mibs: offPeakBps !== null ? round2(offPeakBps / (1024 ** 2)) : null,
+        offload_mean_gbps: offMeanBps !== null ? round3(offMeanBps / 1e9) : null,
+        offload_peak_gbps: offPeakBps !== null ? round3(offPeakBps / 1e9) : null,
+        restore_mean_mibs: restMeanBps !== null ? round2(restMeanBps / (1024 ** 2)) : null,
+        restore_peak_mibs: restPeakBps !== null ? round2(restPeakBps / (1024 ** 2)) : null,
+        restore_mean_gbps: restMeanBps !== null ? round3(restMeanBps / 1e9) : null,
+        restore_peak_gbps: restPeakBps !== null ? round3(restPeakBps / 1e9) : null,
+        offloaded_bytes: offloadedBytes,
+        restored_bytes: restoredBytes,
+        offload_duty_mean_pct: offDutyMeanPct,
+        offload_duty_peak_pct: offDutyPeakPct,
+        restore_duty_mean_pct: restDutyMeanPct,
+        restore_duty_peak_pct: restDutyPeakPct,
+        lookup_latency_p95_ms: lookupMeanMs !== null ? round2(lookupMeanMs) : null,
+        lookup_latency_p95_max_ms: lookupMaxMs !== null ? round2(lookupMaxMs) : null,
+        external_kv_tps_mean: extTpsMean !== null ? round2(extTpsMean) : null,
+        external_kv_tps_peak: extTpsPeak !== null ? round2(extTpsPeak) : null,
+      },
+      series: rawSeries.map(({ _off_bps, _rest_bps, ...pt }) => pt),
+      hasThroughputSeries,
+      hasDutySeries,
+      hasLookupSeries,
+      hasExternalTpsSeries,
+    };
+  }
+
+  function buildNetworkDataPlaneView(forensics, serverTelemetry, clientSeries, windowMode, warmupOverride) {
+    const f = forensics || {};
+    const st = serverTelemetry || {};
+    const cs = clientSeries || {};
+    const mode = windowMode === "full" ? "full" : "profiling";
+    const nixlView = resolveNixlBandwidth(f, st, cs, mode, warmupOverride);
+    const offloadView = buildKvOffloadTransferView(st, cs, mode, warmupOverride);
+
+    const isServerAvail = Boolean(
+      st
+      && st.available !== false
+      && st.status !== "unavailable"
+      && (
+        st.available === true
+        || st.status === "available"
+        || (Array.isArray(st.series) && st.series.length)
+        || (st.summary && Object.keys(st.summary).length)
+        || (Array.isArray(st.per_node) && st.per_node.length)
+        || (Array.isArray(st.per_pod) && st.per_pod.length)
+        || Boolean((st.system || st.host_metrics || {}).available)
+      )
+    );
+    const stSum = isServerAvail && st.summary && typeof st.summary === "object" ? st.summary : {};
+    const sys = isServerAvail ? (st.system || st.host_metrics || {}) : {};
+    const srvPts = isServerAvail ? serverSeriesPoints(st, cs) : [];
+    const sysSeries = Array.isArray(sys.series) ? sys.series : [];
+    const effWarmup = isFiniteMetric(warmupOverride)
+      ? Math.max(0, Number(warmupOverride))
+      : Math.max(0, Number(cs.warmup_seconds || 0));
+
+    const round2 = (v) => (isFiniteMetric(v) ? Math.round(Number(v) * 100) / 100 : null);
+    const round3 = (v) => (isFiniteMetric(v) ? Math.round(Number(v) * 1000) / 1000 : null);
+    const maxFinite = (vals) => {
+      const clean = vals.filter((v) => v !== null && typeof v !== "boolean" && isFiniteMetric(v)).map(Number);
+      return clean.length ? Math.max(...clean) : null;
+    };
+
+    const sysHostDirByT = new Map();
+    for (const sp of sysSeries) {
+      if (!sp) continue;
+      const tVal = firstFinite(sp._t, sp.t);
+      if (tVal === null) continue;
+      const hTx = nonnegFinite(sp.host_network_transmit_bytes_per_second ?? sp.network_transmit_bytes_per_second);
+      const hRx = nonnegFinite(sp.host_network_receive_bytes_per_second ?? sp.network_receive_bytes_per_second);
+      const hDir = (hTx !== null && hRx !== null) ? Math.max(hTx, hRx) : (hTx ?? hRx);
+      if (hDir !== null) {
+        sysHostDirByT.set(Math.round(tVal * 100) / 100, hDir);
+      }
+    }
+
+    const basePts = srvPts.length ? srvPts : sysSeries.map((sp, idx) => ({
+      ...sp,
+      _t: firstFinite(sp._t, sp.t, idx * (Number(st.step_seconds) || 5)),
+    }));
+    const series = [];
+    for (const p of basePts) {
+      if (!p || !isFiniteMetric(p._t)) continue;
+      const t = Number(p._t);
+      const cTx = nonnegFinite(p.network_transmit_bytes_per_second);
+      const cRx = nonnegFinite(p.network_receive_bytes_per_second);
+      const hTx = nonnegFinite(p.host_network_transmit_bytes_per_second);
+      const hRx = nonnegFinite(p.host_network_receive_bytes_per_second);
+      const hDirRaw = (hTx !== null && hRx !== null)
+        ? Math.max(hTx, hRx)
+        : (hTx ?? hRx ?? sysHostDirByT.get(Math.round(t * 100) / 100) ?? null);
+      const nixlBps = nonnegFinite(firstFinite(p.nixl_transfer_bytes_per_second, p.nixl_bytes_per_second));
+      const offBps = nonnegFinite(p.kv_offload_bytes_per_second);
+      const restBps = nonnegFinite(p.kv_restore_bytes_per_second);
+      const kvTierBps = (offBps !== null || restBps !== null) ? ((offBps || 0) + (restBps || 0)) : null;
+
+      series.push({
+        t,
+        container_tx_gbps: cTx !== null ? round3((cTx * 8) / 1e9) : null,
+        container_rx_gbps: cRx !== null ? round3((cRx * 8) / 1e9) : null,
+        host_dir_gbps: hDirRaw !== null ? round3((hDirRaw * 8) / 1e9) : null,
+        nixl_gbps: nixlBps !== null ? round3((nixlBps * 8) / 1e9) : null,
+        kv_tier_gbps: kvTierBps !== null ? round3((kvTierBps * 8) / 1e9) : null,
+        _c_tx_bps: cTx,
+        _c_rx_bps: cRx,
+        _nixl_bps: nixlBps,
+      });
+    }
+    series.sort((a, b) => a.t - b.t);
+    const steadyPts = effWarmup > 0 ? series.filter((p) => p.t >= effWarmup) : series;
+    const activePts = mode === "full" ? series : (steadyPts.length ? steadyPts : series);
+
+    const enginePods = (Array.isArray(st.per_pod) ? st.per_pod : []).filter((p) => {
+      if (!p || typeof p !== "object") return false;
+      const r = effectiveReportPodRole(p);
+      return r !== "runner" && r !== "epp";
+    });
+    const podTxMeans = enginePods.map((p) => podStatMean(p, "network_transmit_bytes_per_second")).filter((v) => v !== null);
+    const podRxMeans = enginePods.map((p) => podStatMean(p, "network_receive_bytes_per_second")).filter((v) => v !== null);
+    const podTxSumBps = podTxMeans.length ? podTxMeans.reduce((a, b) => a + Math.max(0, b), 0) : null;
+    const podRxSumBps = podRxMeans.length ? podRxMeans.reduce((a, b) => a + Math.max(0, b), 0) : null;
+
+    const nixlTs = nixlView.available && nixlView.transport_signal ? nixlView.transport_signal : {};
+    const cTxMeanGbps = firstFinite(
+      nixlTs.container_tx_mean_gbps,
+      podTxSumBps !== null ? round3((podTxSumBps * 8) / 1e9) : null,
+      round3(meanFinite(activePts.map((p) => p.container_tx_gbps))),
+      podStatMean(stSum, "network_transmit_bytes_per_second") !== null ? round3((podStatMean(stSum, "network_transmit_bytes_per_second") * 8) / 1e9) : null
+    );
+    const cRxMeanGbps = firstFinite(
+      nixlTs.container_rx_mean_gbps,
+      podRxSumBps !== null ? round3((podRxSumBps * 8) / 1e9) : null,
+      round3(meanFinite(activePts.map((p) => p.container_rx_gbps))),
+      podStatMean(stSum, "network_receive_bytes_per_second") !== null ? round3((podStatMean(stSum, "network_receive_bytes_per_second") * 8) / 1e9) : null
+    );
+    const cTxPeakGbps = firstFinite(
+      round3(maxFinite(activePts.map((p) => p.container_tx_gbps))),
+      statMax(stSum.network_transmit_bytes_per_second) !== null ? round3((statMax(stSum.network_transmit_bytes_per_second) * 8) / 1e9) : null,
+      cTxMeanGbps
+    );
+    const cRxPeakGbps = firstFinite(
+      round3(maxFinite(activePts.map((p) => p.container_rx_gbps))),
+      statMax(stSum.network_receive_bytes_per_second) !== null ? round3((statMax(stSum.network_receive_bytes_per_second) * 8) / 1e9) : null,
+      cRxMeanGbps
+    );
+    const cDirMeanGbps = firstFinite(
+      nixlTs.container_dir_mean_gbps,
+      (cTxMeanGbps !== null && cRxMeanGbps !== null) ? round3(Math.max(cTxMeanGbps, cRxMeanGbps)) : (cTxMeanGbps ?? cRxMeanGbps)
+    );
+
+    const hTxMeanBps = firstFinite(
+      podStatMean(stSum, "host_network_transmit_bytes_per_second"),
+      sys.net_tx_bps,
+      meanFinite(sysSeries.map((sp) => nonnegFinite(sp.host_network_transmit_bytes_per_second ?? sp.network_transmit_bytes_per_second)))
+    );
+    const hRxMeanBps = firstFinite(
+      podStatMean(stSum, "host_network_receive_bytes_per_second"),
+      sys.net_rx_bps,
+      meanFinite(sysSeries.map((sp) => nonnegFinite(sp.host_network_receive_bytes_per_second ?? sp.network_receive_bytes_per_second)))
+    );
+    const hostTxMeanGbps = hTxMeanBps !== null ? round3((hTxMeanBps * 8) / 1e9) : null;
+    const hostRxMeanGbps = hRxMeanBps !== null ? round3((hRxMeanBps * 8) / 1e9) : null;
+
+    const nixlMeanGbps = firstFinite(
+      nixlTs.nixl_mean_gbps,
+      nixlView.available && nixlView.summary ? nixlView.summary.agg_bw_mean_gbps : null,
+      round3(meanFinite(activePts.map((p) => p.nixl_gbps)))
+    );
+    const kvTierMeanGbps = (offloadView.summary.offload_mean_gbps !== null || offloadView.summary.restore_mean_gbps !== null)
+      ? round3(((offloadView.summary.offload_mean_gbps || 0) + (offloadView.summary.restore_mean_gbps || 0)) * 8)
+      : null;
+    const kernelRatio = firstFinite(
+      nixlTs.kernel_net_to_nixl_ratio,
+      (nixlMeanGbps !== null && nixlMeanGbps >= 0.008 && cDirMeanGbps !== null) ? round3(cDirMeanGbps / nixlMeanGbps) : null
+    );
+
+    const nodes = (Array.isArray(st.per_node) ? st.per_node : []).map((n) => {
+      const rxMeanBps = podStatMean(n, "network_receive_bytes_per_second");
+      const rxPeakBps = firstFinite(statMax(n.network_receive_bytes_per_second), rxMeanBps);
+      const txMeanBps = podStatMean(n, "network_transmit_bytes_per_second");
+      const txPeakBps = firstFinite(statMax(n.network_transmit_bytes_per_second), txMeanBps);
+      const rawNics = Array.isArray(n.network_interfaces) ? n.network_interfaces : [];
+      const topNics = rawNics
+        .map((nic) => {
+          const nicRx = podStatMean(nic, "rx_bytes_per_second");
+          const nicTx = podStatMean(nic, "tx_bytes_per_second");
+          return {
+            device: nic.device || nic.name || "nic",
+            rx_mean_gbps: nicRx !== null ? round3((Math.max(0, nicRx) * 8) / 1e9) : null,
+            tx_mean_gbps: nicTx !== null ? round3((Math.max(0, nicTx) * 8) / 1e9) : null,
+            _score: (nicRx || 0) + (nicTx || 0),
+          };
+        })
+        .sort((a, b) => b._score - a._score)
+        .slice(0, 3)
+        .map(({ _score, ...rest }) => rest);
+      return {
+        node: n.node || n.name || "node",
+        rx_mean_gbps: rxMeanBps !== null ? round3((Math.max(0, rxMeanBps) * 8) / 1e9) : null,
+        rx_peak_gbps: rxPeakBps !== null ? round3((Math.max(0, rxPeakBps) * 8) / 1e9) : null,
+        tx_mean_gbps: txMeanBps !== null ? round3((Math.max(0, txMeanBps) * 8) / 1e9) : null,
+        tx_peak_gbps: txPeakBps !== null ? round3((Math.max(0, txPeakBps) * 8) / 1e9) : null,
+        top_nics: topNics,
+      };
+    });
+
+    const hasNetworkTelemetry = Boolean(
+      cTxMeanGbps !== null
+      || cRxMeanGbps !== null
+      || hostTxMeanGbps !== null
+      || hostRxMeanGbps !== null
+      || nodes.length > 0
+      || series.some((p) => p.container_tx_gbps !== null || p.container_rx_gbps !== null || p.host_dir_gbps !== null)
+    );
+    const hasOverlaySeries = series.some((p) =>
+      p.nixl_gbps !== null || p.container_tx_gbps !== null || p.container_rx_gbps !== null || p.kv_tier_gbps !== null || p.host_dir_gbps !== null
+    );
+    const available = isServerAvail && Boolean(
+      hasOverlaySeries || hasNetworkTelemetry || nixlMeanGbps !== null || kvTierMeanGbps !== null
+    );
+
+    const nixlMeanBps = nixlMeanGbps !== null ? (nixlMeanGbps * 1e9) / 8 : null;
+    const nixlEffBw = nixlView.available && nixlView.summary ? firstFinite(nixlView.summary.effective_bw_gbps) : null;
+    const nixlClass = nixlView.available && nixlTs.classification ? nixlTs.classification : "unavailable";
+
+    let pathClassification = "unavailable";
+    let pathLabel = "Unavailable";
+    let pathTone = "";
+    let pathExplanation = "Network data-plane telemetry is unavailable for this run.";
+
+    if (nixlClass === "kernel_bypass_confirmed") {
+      pathClassification = "kernel_bypass_rdma";
+      pathLabel = "Kernel-Bypass RDMA";
+      pathTone = "good";
+      pathExplanation = `NIXL application transfer (${nixlMeanGbps !== null ? `${num(nixlMeanGbps, 2)} Gb/s` : "active"}) bypasses container kernel networking (max(TX,RX) ${cDirMeanGbps !== null ? `${num(cDirMeanGbps, 2)} Gb/s` : "N/A"}, ratio ${kernelRatio !== null ? `${num(kernelRatio, 3)}x` : "N/A"}), confirming RDMA / IPC kernel bypass.`;
+    } else if (nixlClass === "tcp_fallback_suspected") {
+      pathClassification = "kernel_tcp_path";
+      pathLabel = "Kernel TCP/Socket Path";
+      pathTone = "warn";
+      pathExplanation = `Container kernel network traffic (${cDirMeanGbps !== null ? `${num(cDirMeanGbps, 2)} Gb/s` : "N/A"}) closely matches NIXL application transfer (${nixlMeanGbps !== null ? `${num(nixlMeanGbps, 2)} Gb/s` : "N/A"}, ratio ${kernelRatio !== null ? `${num(kernelRatio, 3)}x` : "N/A"}), indicating kernel TCP/socket path rather than RDMA bypass.`;
+    } else if (nixlClass === "inconclusive") {
+      pathClassification = "mixed_or_unclassified";
+      pathLabel = "Mixed / Unclassified";
+      pathTone = "info";
+      pathExplanation = `NIXL transfer (${nixlMeanGbps !== null ? `${num(nixlMeanGbps, 2)} Gb/s` : "N/A"}) and container kernel traffic (${cDirMeanGbps !== null ? `${num(cDirMeanGbps, 2)} Gb/s` : "N/A"}, ratio ${kernelRatio !== null ? `${num(kernelRatio, 3)}x` : "N/A"}) do not cleanly separate RDMA bypass from kernel TCP.`;
+    } else if (nixlMeanBps !== null && nixlMeanBps >= 50e6 && kernelRatio !== null && nixlEffBw === null) {
+      if (kernelRatio < 0.35) {
+        pathClassification = "kernel_bypass_rdma";
+        pathLabel = "Kernel-Bypass RDMA";
+        pathTone = "good";
+        pathExplanation = `NIXL application transfer (${num(nixlMeanGbps, 2)} Gb/s) far exceeds container kernel network traffic (${num(cDirMeanGbps, 2)} Gb/s, ratio ${num(kernelRatio, 3)}x), indicating RDMA kernel bypass.`;
+      } else if (kernelRatio >= 0.80) {
+        pathClassification = "kernel_tcp_path";
+        pathLabel = "Kernel TCP/Socket Path";
+        pathTone = "warn";
+        pathExplanation = `Container kernel network traffic (${num(cDirMeanGbps, 2)} Gb/s) closely tracks NIXL application transfer (${num(nixlMeanGbps, 2)} Gb/s, ratio ${num(kernelRatio, 3)}x), indicating a kernel TCP/socket path.`;
+      } else {
+        pathClassification = "mixed_or_unclassified";
+        pathLabel = "Mixed / Unclassified";
+        pathTone = "info";
+        pathExplanation = `Kernel Net / NIXL ratio is ${num(kernelRatio, 3)}x; transport path is mixed or unclassified.`;
+      }
+    } else if (nixlMeanBps !== null && nixlMeanBps > 0) {
+      pathClassification = "mixed_or_unclassified";
+      pathLabel = "Mixed / Unclassified";
+      pathTone = "info";
+      pathExplanation = "NIXL transfer traffic detected without sufficient container kernel network contrast to classify RDMA vs TCP.";
+    } else if (hasNetworkTelemetry || kvTierMeanGbps !== null) {
+      pathClassification = "no_rdma_app_traffic";
+      pathLabel = "Kernel Network Only";
+      pathTone = "";
+      pathExplanation = "No disaggregated NIXL RDMA application transfer detected; showing container/host kernel network and KV tier traffic.";
+    }
+
+    const scope = nixlTs.scope && nixlTs.scope !== "unavailable"
+      ? nixlTs.scope
+      : (podTxMeans.length || podRxMeans.length ? "engine_pods" : (hasNetworkTelemetry ? "namespace_aggregate" : "unavailable"));
+
+    return {
+      available,
+      pathClassification,
+      pathLabel,
+      pathTone,
+      pathExplanation,
+      scope,
+      summary: {
+        container_tx_mean_gbps: cTxMeanGbps,
+        container_tx_peak_gbps: cTxPeakGbps,
+        container_rx_mean_gbps: cRxMeanGbps,
+        container_rx_peak_gbps: cRxPeakGbps,
+        container_dir_mean_gbps: cDirMeanGbps,
+        host_tx_mean_gbps: hostTxMeanGbps,
+        host_rx_mean_gbps: hostRxMeanGbps,
+        nixl_mean_gbps: nixlMeanGbps,
+        kv_tier_mean_gbps: kvTierMeanGbps,
+        kernel_net_to_nixl_ratio: kernelRatio,
+      },
+      series: series.map(({ _c_tx_bps, _c_rx_bps, _nixl_bps, ...pt }) => pt),
+      nodes,
+      enginePods,
+      hasOverlaySeries,
+    };
   }
 
   function renderBottlenecks(pageNode) {
     const d = state.data;
     const f = d.forensics || {};
-    const cs = d.client_series || {};
-    const st = d.server_telemetry || {};
-    const srvPts = serverSeriesPoints(st, cs);
-    const bIsDisagg = isDisaggregatedReport(st, d);
-    const bRoleSeries = Array.isArray(st.role_series) ? st.role_series : [];
-    const bRoleLookup = buildRoleSeriesLookup(bRoleSeries);
-    const bCleanedPods = (Array.isArray(st.per_pod) ? st.per_pod : []).filter((p) => effectiveReportPodRole(p) !== "runner");
-    const findings = f.findings || [];
+    const verdict = f.verdict && typeof f.verdict === "object"
+      ? f.verdict
+      : (typeof f.verdict === "string" ? { code: f.verdict, label: f.verdict } : {});
+    const SEV_ORDER = { critical: 0, warning: 1, info: 2, healthy: 3 };
+    const rawFindings = Array.isArray(f.findings) ? f.findings : [];
+    const findings = [...rawFindings].sort((a, b) => {
+      const sa = SEV_ORDER[String((a && a.severity) || "info").toLowerCase()] ?? 2;
+      const sb = SEV_ORDER[String((b && b.severity) || "info").toLowerCase()] ?? 2;
+      return sa - sb;
+    });
     const ROLE_BADGE_MAP = {
       prefill: { label: "Prefill (P)", cls: "info" },
       decode: { label: "Decode (D)", cls: "violet" },
       both: { label: "P + D", cls: "" },
     };
+
+    let critCount = 0;
+    let warnCount = 0;
+    let infoCount = 0;
+    for (const item of findings) {
+      if (!item || typeof item !== "object") continue;
+      const sev = String(item.severity || "").toLowerCase();
+      const code = String(item.code || "").toLowerCase();
+      if (code === "healthy" || sev === "healthy") continue;
+      if (sev === "critical") critCount += 1;
+      else if (sev === "warning") warnCount += 1;
+      else infoCount += 1;
+    }
+    const verdictSev = String(
+      verdict.severity || (critCount > 0 ? "critical" : (warnCount > 0 ? "warning" : "healthy"))
+    ).toLowerCase();
+    const verdictSevClass = verdictSev === "critical" ? "crit" : (verdictSev === "warning" ? "warn" : "good");
+    const verdictRoleKey = verdict.role ? String(verdict.role).trim().toLowerCase() : "";
+    const verdictRoleSpec = verdictRoleKey ? ROLE_BADGE_MAP[verdictRoleKey] || null : null;
+    const isClientOnlyVerdict = f.telemetry_scope === "client_only";
+    const isPartialVerdict = Boolean(f.partial || (d.task && d.task.artifacts_incomplete));
+    const isLegacyVerdict = Boolean(f.schema_version && Number(f.schema_version) < 17);
+
+    const sevChips = [];
+    if (critCount > 0) sevChips.push(el("span", { className: "badge crit", textContent: `${critCount} Critical` }));
+    if (warnCount > 0) sevChips.push(el("span", { className: "badge warn", textContent: `${warnCount} Warning` }));
+    if (infoCount > 0) sevChips.push(el("span", { className: "badge info", textContent: `${infoCount} Info` }));
+    if (critCount === 0 && warnCount === 0) {
+      sevChips.push(el("span", { className: "badge good", textContent: "Healthy" }));
+    }
+
+    const verdictBanner = el("div", { className: `hero ${verdictSevClass}`, "data-verdict-summary": "true" }, [
+      el("div", { className: "hero-top" }, [
+        el("div", null, [
+          el("div", { className: "kpi-label" }, [
+            el("span", { textContent: `Automated Forensics Verdict · ${f.telemetry_scope || "client_only"}` }),
+            helpBadge("Primary Limit"),
+          ]),
+          el("div", { className: "hero-title", textContent: verdict.label || verdict.code || "Healthy" }),
+        ]),
+        el("div", { className: "title-row" }, [
+          el("span", { className: `badge ${verdictSevClass}` }, [
+            el("span", { textContent: verdictSev.toUpperCase() }),
+            helpBadge("Finding Severity"),
+          ]),
+          verdictRoleSpec ? el("span", { className: `badge ${verdictRoleSpec.cls}`.trim(), textContent: verdictRoleSpec.label }) : null,
+          isClientOnlyVerdict ? el("span", { className: "badge", textContent: "Client-only verdict" }) : null,
+          isPartialVerdict ? el("span", { className: "badge warn", textContent: "Partial Results" }) : null,
+          isLegacyVerdict ? el("span", { className: "badge", textContent: "Legacy run" }) : null,
+        ]),
+      ]),
+      verdict.reason ? el("div", { textContent: verdict.reason }) : null,
+      el("div", { className: "title-row" }, sevChips),
+    ]);
+
     const findingsBody = findings.length
       ? el(
           "div",
           null,
           findings.map((item) => {
-            const cls = item.severity === "critical" ? "crit" : item.severity === "warning" ? "warn" : "info";
+            const sevStr = String(item.severity || "info").toLowerCase();
+            const isHealthyCard = item.code === "healthy" || sevStr === "healthy";
+            const cls = sevStr === "critical" ? "crit" : (sevStr === "warning" ? "warn" : (isHealthyCard ? "good" : "info"));
             const metricLine = item.metric ? `${item.metric}${item.value !== undefined && item.value !== null ? `: ${item.value}` : ""}` : null;
             const roleKey = item.role ? String(item.role).trim().toLowerCase() : "";
             const roleSpec = roleKey ? ROLE_BADGE_MAP[roleKey] || null : null;
@@ -8381,13 +13537,34 @@
                   ),
                 ])
               : null;
-            return el("div", { className: "finding" }, [
+            const rawJumpTab = item.tab || item.target_tab || null;
+            const rawJumpAnchor = item.anchor || item.target_anchor || null;
+            const normalizedJump = (rawJumpTab || rawJumpAnchor || item.code)
+              ? normalizePageAndAnchor(rawJumpTab || "bottlenecks", rawJumpAnchor, item.code || null)
+              : null;
+            const showJumpBtn = Boolean(
+              normalizedJump
+              && normalizedJump.pageId
+              && normalizedJump.pageId !== "bottlenecks"
+            );
+            const jumpBtnLabel = showJumpBtn
+              ? `Open ${PAGE_LABELS[normalizedJump.pageId] || normalizedJump.pageId} →`
+              : "";
+            return el("div", { className: `finding${isHealthyCard ? " good" : ""}` }, [
               el("div", { className: "title-row" }, [
-                el("span", { className: `badge ${cls}`, textContent: String(item.severity || "info").toUpperCase() }),
+                el("span", { className: `badge ${cls}`, textContent: sevStr.toUpperCase() }),
                 el("strong", { textContent: item.title || item.code || "Finding" }),
                 item.category ? el("span", { className: "badge", textContent: item.category }) : null,
                 roleSpec ? el("span", { className: `badge ${roleSpec.cls}`.trim(), textContent: roleSpec.label }) : null,
                 !hasEvidenceList && metricLine ? el("span", { className: "badge", textContent: metricLine }) : null,
+                showJumpBtn
+                  ? el("button", {
+                      type: "button",
+                      className: "nav-jump-btn",
+                      textContent: jumpBtnLabel,
+                      onClick: () => switchPage(normalizedJump.pageId, normalizedJump.anchorId),
+                    })
+                  : null,
               ]),
               el("div", { textContent: item.description || item.message || (typeof item.evidence === "string" ? item.evidence : "") }),
               evidenceRow,
@@ -8395,537 +13572,22 @@
             ]);
           })
         )
-      : el("div", { className: "empty-note", textContent: "No bottleneck findings emitted." });
-    pageNode.appendChild(makeSection("b-verdict", "Ranked Findings", "Prioritized root-cause findings and tuning actions", findingsBody));
-
-    const tlHost = el("div", { className: "sat-timeline-host" });
-    const tlControls = el("div", { className: "stage-controls" });
-    const { warmupEnd, drainStart } = resolveRunPhaseBoundaries(d);
-    pageNode.appendChild(
-      makeSection(
-        "b-timeline",
-        "Per-Role Saturation Timeline",
-        "Quantitative per-role running/waiting requests, KV cache usage, and saturation state breakdown",
-        tlHost,
-        tlControls
-      )
-    );
-    ForensicsTimelineSVG(tlHost, f.timeline_buckets || [], { warmupEnd, drainStart, controlsHost: tlControls });
-
-    const slbView = buildOfflineStageLatencyView(f, st, cs, srvPts);
-    const isServerAvailable = Boolean(st && st.status !== "unavailable" && st.available !== false && (st.status === "available" || st.available === true));
-    const canJumpServingLatency = slbView.source === "server_telemetry"
-      && isServerAvailable
-      && Boolean(srvPts.length || Object.keys(st.summary || {}).length);
-    const stageControls = el("div", { className: "stage-controls" });
-    const domE2eBadge = el("span", { className: "badge info", style: "display:none" });
-    const domTtftBadge = el("span", { className: "badge", style: "display:none" });
-    const peakShiftBadge = slbView.peakWindowShift && slbView.peakWindowShift.detected
-      ? el("span", { className: "badge warn", textContent: "Peak Shift" })
-      : null;
-    stageControls.append(domE2eBadge, domTtftBadge);
-    if (peakShiftBadge) stageControls.appendChild(peakShiftBadge);
-
-    let stageQuantile = slbView.primarySlice === "p90" ? "p90" : "p50";
-    let stageP50Btn = null;
-    let stageP90Btn = null;
-    const bStageHost = el("div", { className: "chart-box" });
-    const stageNoticeBox = el("div");
-    const shareHead = el("div", { className: "stage-share-head" }, [
-      el("span", { textContent: "Stage Share Summary" }),
-      helpBadge("Stage Share Summary"),
-    ]);
-    const shareGrid = el("div", { className: "stage-share-grid" });
-    const stageBodyChildren = [];
-    if (slbView.peakWindowShift && slbView.peakWindowShift.detected) {
-      const pws = slbView.peakWindowShift;
-      const shiftText = pws.summary
-        || `Peak window${isFiniteMetric(pws.peak_t_seconds) ? ` at t=${Math.round(Number(pws.peak_t_seconds))}s` : ""} shifted dominant stage from ${stageDisplayLabel(pws.baseline_stage, slbView.source)} to ${stageDisplayLabel(pws.peak_stage, slbView.source)}.`;
-      stageBodyChildren.push(el("div", { className: "stage-shift-note", textContent: shiftText }));
-    }
-
-    function updateStageSection() {
-      const hasP50Slice = Boolean(slbView.slices.p50 && slbView.slices.p50.available);
-      const hasP90Slice = Boolean(slbView.slices.p90 && slbView.slices.p90.available);
-      const hasMeanSlice = Boolean(slbView.slices.mean && slbView.slices.mean.available);
-      const useP90 = stageQuantile === "p90" && slbView.hasP90;
-      if (stageP50Btn) stageP50Btn.classList.toggle("active", !useP90);
-      if (stageP90Btn) stageP90Btn.classList.toggle("active", useP90);
-
-      const activeSliceKey = useP90 && hasP90Slice
-        ? "p90"
-        : (hasP50Slice ? "p50" : (hasP90Slice ? "p90" : (hasMeanSlice ? "mean" : null)));
-      const activeSlice = activeSliceKey ? slbView.slices[activeSliceKey] : null;
-      const domE2e = activeSliceKey === "p90"
-        ? (slbView.primarySlice === "p90" ? (slbView.dominantE2eStageP90 ?? slbView.dominantE2eStage) : slbView.dominantE2eStageP90)
-        : slbView.dominantE2eStage;
-      const domTtft = activeSliceKey === "p90"
-        ? (slbView.primarySlice === "p90" ? (slbView.dominantTtftStageP90 ?? slbView.dominantTtftStage) : slbView.dominantTtftStageP90)
-        : slbView.dominantTtftStage;
-
-      if (domE2e) {
-        const e2eShare = activeSlice && activeSlice.share_of_e2e_pct ? firstFinite(activeSlice.share_of_e2e_pct[domE2e]) : null;
-        const isHotE2e = domE2e === "queue_time" || domE2e === "kv_transfer" || domE2e === "gateway_overhead" || domE2e === "engine_overhead";
-        domE2eBadge.className = `badge ${isHotE2e ? "warn" : "info"}`;
-        domE2eBadge.textContent = e2eShare !== null
-          ? `Dominant E2E: ${stageDisplayLabel(domE2e, slbView.source)} · ${pct(e2eShare)}`
-          : `Dominant E2E: ${stageDisplayLabel(domE2e, slbView.source)}`;
-        domE2eBadge.style.display = "";
-      } else {
-        domE2eBadge.style.display = "none";
-      }
-
-      if (domTtft) {
-        const ttftShare = activeSlice && activeSlice.share_of_ttft_pct ? firstFinite(activeSlice.share_of_ttft_pct[domTtft]) : null;
-        const isHotTtft = domTtft === "queue_time" || domTtft === "kv_transfer" || domTtft === "gateway_overhead" || domTtft === "engine_overhead";
-        domTtftBadge.className = `badge ${isHotTtft ? "warn" : ""}`.trim();
-        domTtftBadge.textContent = ttftShare !== null
-          ? `Dominant TTFT: ${stageDisplayLabel(domTtft, slbView.source)} · ${pct(ttftShare)}`
-          : `Dominant TTFT: ${stageDisplayLabel(domTtft, slbView.source)}`;
-        domTtftBadge.style.display = "";
-      } else {
-        domTtftBadge.style.display = "none";
-      }
-
-      const noticeNodes = [];
-      const activeCaveat = (activeSlice && activeSlice.caveat) || slbView.caveat;
-      if (activeCaveat) {
-        noticeNodes.push(el("div", { className: "stage-info-note", textContent: activeCaveat }));
-      }
-      const rec = activeSlice && activeSlice.reconciliation;
-      if (rec && isFiniteMetric(rec.e2e_gap_pct) && Math.abs(Number(rec.e2e_gap_pct)) >= 15) {
-        const sign = Number(rec.e2e_gap_ms) >= 0 ? "+" : "";
-        const pctSign = Number(rec.e2e_gap_pct) >= 0 ? "+" : "";
-        noticeNodes.push(
+      : el("div", { className: "empty-note", "data-healthy-empty": "true" }, [
+          el("strong", { style: "color:var(--good);", textContent: "No critical bottlenecks detected" }),
           el("div", {
             className: "kpi-sub",
-            style: "margin-bottom:8px",
-            textContent: `E2E reconciliation: stage sum (${msFmt(rec.total_stage_ms)}) vs Client E2E (${msFmt(rec.client_e2e_ms)}), gap ${sign}${msFmt(rec.e2e_gap_ms)} (${pctSign}${pct(rec.e2e_gap_pct)})${rec.quantile_non_additive ? " — marginal quantiles (P50/P90) are non-additive across stages." : "."}`,
-          })
-        );
-      }
-      stageNoticeBox.replaceChildren(...noticeNodes);
-
-      const pts = slbView.series || [];
-      const layers = offlineStageAreaLayers(slbView.source, slbView.hasKvTransfer);
-      const pickLayerVal = (pt, l) => {
-        if (!pt) return null;
-        const primary = useP90 ? pt[l.p90Key] : pt[l.key];
-        if (isFiniteMetric(primary)) return primary;
-        if (useP90 && l.fallbackP90Key && isFiniteMetric(pt[l.fallbackP90Key])) return pt[l.fallbackP90Key];
-        if (!useP90 && l.fallbackKey && isFiniteMetric(pt[l.fallbackKey])) return pt[l.fallbackKey];
-        return primary;
-      };
-      const hasSeries = pts.some((pt) => layers.some((l) => isFiniteMetric(pickLayerVal(pt, l))));
-      StackedAreaChart(bStageHost, {
-        emptyText: slbView.source === "client_fallback"
-          ? "Client-side stage latency time series unavailable."
-          : `Stage latency time series (${useP90 ? "P90" : "P50"}) unavailable.`,
-        yUnit: "ms",
-        yFormat: msFmt,
-        series: hasSeries
-          ? layers.map((l) => ({
-              label: l.label,
-              color: l.color,
-              ...(l.dashed ? { dashed: true } : {}),
-              points: pts.map((pt) => ({ x: pt.t, y: pickLayerVal(pt, l) })),
-            }))
-          : [],
-      });
-
-      const cards = [];
-      if (activeSlice && activeSlice.available) {
-        if (slbView.source === "server_telemetry") {
-          const specs = [
-            { key: "epp_scheduling", label: "EPP Scheduling", ms: activeSlice.epp_scheduling_ms, isTtft: true },
-            { key: "queue_time", label: "Queue Time", ms: activeSlice.queue_time_ms, isTtft: true },
-            { key: "kv_transfer", label: "KV Transfer (NIXL)", ms: activeSlice.kv_transfer_ms, isTtft: true },
-            { key: "prefill_time", label: "Prefill Time", ms: activeSlice.prefill_time_ms, isTtft: true },
-            { key: "engine_overhead", label: "Server TTFT Residual", ms: activeSlice.engine_overhead_ms, isTtft: true },
-            { key: "gateway_overhead", label: "Client / Gateway / Network", ms: activeSlice.gateway_overhead_ms, isTtft: true },
-            { key: "decode_time", label: "Decode Time", ms: activeSlice.decode_time_ms, isTtft: false },
-          ];
-          for (const spec of specs) {
-            if (!isFiniteMetric(spec.ms)) continue;
-            const e2ePct = activeSlice.share_of_e2e_pct ? firstFinite(activeSlice.share_of_e2e_pct[spec.key]) : null;
-            const ttftPct = spec.isTtft && activeSlice.share_of_ttft_pct ? firstFinite(activeSlice.share_of_ttft_pct[spec.key]) : null;
-            const metaParts = [];
-            if (e2ePct !== null) metaParts.push(`${pct(e2ePct)} of E2E`);
-            if (ttftPct !== null) metaParts.push(`${pct(ttftPct)} of TTFT`);
-            cards.push(
-              el("div", { className: "stage-share-card" }, [
-                el("div", { className: "kpi-label" }, [
-                  el("span", { textContent: spec.label }),
-                  helpBadge(spec.label),
-                ]),
-                el("div", { className: "stage-share-val", textContent: msFmt(spec.ms) }),
-                el("div", { className: "stage-share-meta", textContent: metaParts.join(" · ") || `${activeSliceKey.toUpperCase()} slice` }),
-              ])
-            );
-          }
-        } else if (slbView.source === "pd_pooled_fallback") {
-          const pdSpecs = [
-            { key: "epp_scheduling", label: "EPP Scheduling", ms: activeSlice.epp_scheduling_ms, isTtft: true },
-            { key: "kv_transfer", label: "KV Transfer (NIXL)", ms: activeSlice.kv_transfer_ms, isTtft: true },
-            { key: "ttft_unattributed", label: "P/D Engine TTFT (Queue + Prefill)", ms: activeSlice.ttft_unattributed_ms ?? activeSlice.ttft_stage_ms, isTtft: true },
-            { key: "decode_time", label: "Decode Time (Est.)", ms: activeSlice.decode_time_ms, isTtft: false },
-          ];
-          for (const spec of pdSpecs) {
-            if (!isFiniteMetric(spec.ms)) continue;
-            const e2ePct = activeSlice.share_of_e2e_pct ? firstFinite(activeSlice.share_of_e2e_pct[spec.key]) : null;
-            const ttftPct = spec.isTtft && activeSlice.share_of_ttft_pct ? firstFinite(activeSlice.share_of_ttft_pct[spec.key]) : null;
-            const metaParts = [];
-            if (e2ePct !== null) metaParts.push(`${pct(e2ePct)} of E2E`);
-            if (ttftPct !== null) metaParts.push(`${pct(ttftPct)} of TTFT`);
-            cards.push(
-              el("div", { className: "stage-share-card" }, [
-                el("div", { className: "kpi-label" }, [
-                  el("span", { textContent: spec.label }),
-                  helpBadge(spec.label),
-                ]),
-                el("div", { className: "stage-share-val", textContent: msFmt(spec.ms) }),
-                el("div", { className: "stage-share-meta", textContent: metaParts.join(" · ") || `${activeSliceKey.toUpperCase()} slice` }),
-              ])
-            );
-          }
-        } else {
-          const clientSpecs = [
-            { key: "ttft_unattributed", label: "Client TTFT (Unattributed)", ms: activeSlice.ttft_stage_ms },
-            { key: "decode_time", label: "Decode Time (Est.)", ms: activeSlice.decode_time_ms },
-          ];
-          for (const spec of clientSpecs) {
-            if (!isFiniteMetric(spec.ms)) continue;
-            const e2ePct = activeSlice.share_of_e2e_pct ? firstFinite(activeSlice.share_of_e2e_pct[spec.key]) : null;
-            cards.push(
-              el("div", { className: "stage-share-card" }, [
-                el("div", { className: "kpi-label" }, [
-                  el("span", { textContent: spec.label }),
-                  helpBadge(spec.label),
-                ]),
-                el("div", { className: "stage-share-val", textContent: msFmt(spec.ms) }),
-                el("div", { className: "stage-share-meta", textContent: e2ePct !== null ? `${pct(e2ePct)} of E2E` : `${activeSliceKey.toUpperCase()} slice` }),
-              ])
-            );
-          }
-        }
-      }
-      shareGrid.replaceChildren(...cards);
-    }
-
-    if (slbView.available) {
-      if (slbView.hasP90) {
-        stageP50Btn = el("button", {
-          type: "button",
-          className: `pill-btn${stageQuantile === "p50" ? " active" : ""}`,
-          textContent: "P50",
-          onClick: () => {
-            stageQuantile = "p50";
-            updateStageSection();
-          },
-        });
-        stageP90Btn = el("button", {
-          type: "button",
-          className: `pill-btn${stageQuantile === "p90" ? " active" : ""}`,
-          textContent: "P90",
-          onClick: () => {
-            stageQuantile = "p90";
-            updateStageSection();
-          },
-        });
-        stageControls.append(stageP50Btn, stageP90Btn);
-      }
-      if (canJumpServingLatency) {
-        stageControls.appendChild(
-          el("button", {
-            type: "button",
-            className: "pill-btn",
-            textContent: "Serving · Latency ->",
-            onClick: () => {
-              switchPage("serving");
-              const targetEl = document.getElementById("s-latency");
-              if (targetEl && typeof targetEl.scrollIntoView === "function") {
-                targetEl.scrollIntoView({ behavior: "smooth" });
-              }
-            },
-          })
-        );
-      }
-      stageBodyChildren.push(stageNoticeBox, bStageHost, shareHead, shareGrid);
-      if (slbView.source === "client_fallback" && !slbView.caveat) {
-        stageBodyChildren.push(
-          el("div", { className: "kpi-sub", style: "margin-top:8px", textContent: "Engine stage histograms unavailable — showing client TTFT vs estimated decode split." })
-        );
-      }
-    } else {
-      stageBodyChildren.push(
-        el("div", { className: "empty-note", textContent: "Request stage latency breakdown unavailable (requires server stage histograms or client TTFT/E2E telemetry)." })
-      );
-    }
-
-    const stageSub = slbView.source === "client_fallback"
-      ? "Client TTFT vs estimated decode split over time (server stage histograms unavailable)"
-      : slbView.source === "pd_pooled_fallback"
-        ? "Client E2E/TTFT split with measured EPP Scheduling and NIXL KV Transfer"
-        : "Stacked stage latencies over elapsed time with E2E and TTFT share attribution";
-    pageNode.appendChild(makeSection("b-stage-breakdown", "Request Stage Latency Breakdown", stageSub, el("div", null, stageBodyChildren), stageControls));
-    if (slbView.available) {
-      updateStageSection();
-    }
-
-    const decompHost = el("div", { className: "chart-box" });
-    const decompView = buildOfflineTtftDecomposition(f, slbView);
-    const decItems = decompView.slices.map((s) => {
-      const segs = (decompView.segDefs || []).map((def) => ({
-        label: def.label,
-        value: isFiniteMetric(s[def.key]) ? Number(s[def.key]) : 0,
-        color: def.color,
-        opacity: def.opacity,
-      }));
-      const total = segs.reduce((acc, item) => acc + Number(item.value || 0), 0);
-      const posSegs = segs.filter((seg) => seg.value > 0);
-      const tipSegs = posSegs.length ? posSegs : segs;
-      const tipNotes = [
-        isFiniteMetric(s.client_ttft_ms) ? `Client TTFT: ${msFmt(s.client_ttft_ms)}` : null,
-        s.slice_note || s.caveat || null,
-      ].filter(Boolean);
-      return {
-        label: s.label,
-        tooltipTitle: s.label,
-        tooltipItems: tipSegs.map((seg) => ({ label: seg.label, color: seg.color, opacity: seg.opacity, valueText: msFmt(seg.value) })),
-        tooltipTotal: msFmt(total),
-        tooltipNote: tipNotes,
-        segments: segs,
-      };
-    });
-    const decompChildren = [];
-    if (decompView.caveat) {
-      decompChildren.push(el("div", { className: "stage-info-note", textContent: decompView.caveat }));
-    }
-    decompChildren.push(decompHost);
-    if (decompView.slices.length) {
-      const p0 = ["p50", "mean", "p90", "p99", "min", "max"]
-        .map((k) => decompView.slices.find((s) => s.key === k))
-        .find(Boolean) || decompView.slices[0];
-      const unsplitLabel = p0.server_ttft_clamped ? "Server TTFT Residual" : "Engine / API Overhead";
-      const candidatePills = decompView.source === "pd_pooled_fallback"
-        ? [
-            { label: "P/D Engine TTFT (Queue + Prefill)", val: p0.ttft_unattributed_ms },
-            ...(isFiniteMetric(p0.kv_transfer_ms) ? [{ label: "KV Transfer (NIXL)", val: p0.kv_transfer_ms }] : []),
-            ...(isFiniteMetric(p0.epp_scheduling_ms) ? [{ label: "EPP Scheduling", val: p0.epp_scheduling_ms }] : []),
-          ]
-        : [
-            { label: "Prefill Time", val: p0.prefill_ms },
-            ...(p0.has_pd_sub_split ? [{ label: "Decode First-Step Compute", val: p0.decode_first_step_ms }] : []),
-            { label: "Queue Time", val: p0.queue_ms },
-            ...(isFiniteMetric(p0.kv_transfer_ms) ? [{ label: "KV Transfer (NIXL)", val: p0.kv_transfer_ms }] : []),
-            ...(p0.has_pd_sub_split
-              ? [
-                  { label: "Prefill Engine / API Overhead", val: p0.prefill_engine_overhead_ms },
-                  { label: "Decode Handoff / SSE Overhead", val: p0.decode_handoff_overhead_ms },
-                ]
-              : (isFiniteMetric(p0.engine_overhead_unsplit_ms)
-                  ? [{ label: unsplitLabel, val: p0.engine_overhead_unsplit_ms }]
-                  : [])),
-            ...(isFiniteMetric(p0.epp_scheduling_ms) ? [{ label: "EPP Scheduling", val: p0.epp_scheduling_ms }] : []),
-            ...(isFiniteMetric(p0.gateway_overhead_ms) ? [{ label: "Client / Gateway / Network", val: p0.gateway_overhead_ms }] : []),
-            ...(isFiniteMetric(p0.client_unattributed_ms) ? [{ label: "Unattributed TTFT", val: p0.client_unattributed_ms }] : []),
-          ];
-      const finitePills = candidatePills.filter((item) => isFiniteMetric(item.val));
-      const positivePills = finitePills.filter((item) => Number(item.val) > 0);
-      const pillSpecs = positivePills.length ? positivePills : finitePills;
-      if (pillSpecs.length) {
-        decompChildren.push(
-          el("div", { className: "stage-share-grid", style: "margin-top:10px" }, pillSpecs.map((item) =>
-            el("div", { className: "stage-share-card" }, [
-              el("div", { className: "kpi-label" }, [
-                el("span", { textContent: item.label }),
-                helpBadge(item.label),
-              ]),
-              el("div", { className: "stage-share-val", textContent: msFmt(item.val) }),
-            ])
-          ))
-        );
-      }
-    }
-    const decompSub = decompView.source === "pd_pooled_fallback"
-      ? "P/D Engine TTFT + NIXL KV Transfer + EPP Scheduling"
-      : (decompView.segDefs && decompView.segDefs.length
-          ? decompView.segDefs.map((d) => d.label).join(" + ")
-          : "Prefill, Queue, optional KV Transfer (NIXL), and engine/routing/network layers of observed client TTFT");
-    pageNode.appendChild(makeSection("b-ttft-decomp", "TTFT Stage Decomposition", decompSub, el("div", null, decompChildren)));
-    StackedBarAreaChart(decompHost, { grouped: false, emptyText: decompView.reason || "TTFT stage breakdown requires serving engine stage histograms.", items: decItems });
-
-    const turnsHost = el("div", { className: "chart-box" });
-    const rvc = f.routing_vs_cache || {};
-    const stSummary = st.summary || {};
-    const stSbr = st.summary_by_role || {};
-    const stDerived = st.derived || {};
-    const stRoleSum = stDerived.role_summary || {};
-    const stMetricSources = st.metric_sources || {};
-    const bIsPdCanonical = stMetricSources.pd_canonical_metrics === "role_separated";
-    const bDurationSec = isFiniteMetric(cs.duration_seconds)
-      ? Number(cs.duration_seconds)
-      : (isFiniteMetric(cs.windows && cs.windows.full && cs.windows.full.duration_seconds)
-          ? Number(cs.windows.full.duration_seconds)
-          : (srvPts.length > 1 ? Math.max(0, srvPts[srvPts.length - 1]._t - srvPts[0]._t) : 0));
-    const bStepSec = Number(st.step_seconds || 5);
-    const bRoleSources = deriveRoleTokenSourcesData(st, cs, srvPts, bRoleSeries, stSummary, stDerived, bCleanedPods, bDurationSec, bStepSec, bIsDisagg);
-    const { prefillAvoidedPct: bPrefillAvoidedPct, prefillLocalCacheShare: bPrefillLocalCacheShare } = resolveRoleSourceMetrics(bRoleSources);
-
-    const sessionsSummary = d.sessions_summary || {};
-    const turnCacheStats = (f.cache_behavior && f.cache_behavior.follow_up_turns)
-      || sessionsSummary.followup_turn_stats
-      || sessionsSummary.follow_up_turns
-      || sessionsSummary.turn_cache_summary
-      || null;
-
-    let bCachedTps;
-    let bFreshTps;
-    if (bIsDisagg) {
-      const pSbr = stSbr.prefill || {};
-      const pDrv = stRoleSum.prefill || {};
-      const rawPoolLocalCache = podStatMean(stSummary, "engine_prompt_local_cache_tps");
-      const pLocalCache = podStatMean(pSbr, "engine_prompt_local_cache_tps")
-        ?? firstFinite(pDrv.engine_prompt_local_cache_tps)
-        ?? meanOfRoleSeries(bRoleSeries, "prefill_engine_prompt_local_cache_tps")
-        ?? (rvc.role_scope === "prefill" ? firstFinite(rvc.engine_cached_tok_s) : null)
-        ?? (rawPoolLocalCache !== null ? (bIsPdCanonical ? rawPoolLocalCache : rawPoolLocalCache * bPrefillLocalCacheShare) : null)
-        ?? firstFinite(f.cache_behavior && f.cache_behavior.cached_tps)
-        ?? 0;
-      const pExtKv = podStatMean(pSbr, "engine_prompt_external_tps")
-        ?? firstFinite(pDrv.engine_prompt_external_tps)
-        ?? meanOfRoleSeries(bRoleSeries, "prefill_engine_prompt_external_tps")
-        ?? 0;
-      const pFresh = podStatMean(pSbr, "engine_prompt_local_compute_tps")
-        ?? firstFinite(pDrv.engine_prompt_local_compute_tps)
-        ?? meanOfRoleSeries(bRoleSeries, "prefill_engine_prompt_local_compute_tps")
-        ?? firstFinite(rvc.engine_fresh_tok_s, podStatMean(stSummary, "engine_prompt_local_compute_tps"), f.cache_behavior && f.cache_behavior.fresh_tps)
-        ?? 0;
-      const pRecomp = podStatMean(pSbr, "engine_prompt_recomputed_tps")
-        ?? firstFinite(pDrv.engine_prompt_recomputed_tps)
-        ?? meanOfRoleSeries(bRoleSeries, "prefill_engine_prompt_recomputed_tps")
-        ?? firstFinite(rvc.engine_recomputed_tok_s, podStatMean(stSummary, "engine_prompt_recomputed_tps"))
-        ?? 0;
-      bCachedTps = Math.max(0, pLocalCache) + Math.max(0, pExtKv);
-      bFreshTps = Math.max(0, pFresh) + Math.max(0, pRecomp);
-    } else {
-      bCachedTps = Math.max(0, firstFinite(rvc.engine_cached_tok_s, podStatMean(stSummary, "engine_prompt_local_cache_tps"), f.cache_behavior && f.cache_behavior.cached_tps) ?? 0)
-        + Math.max(0, firstFinite(podStatMean(stSummary, "engine_prompt_external_tps"), f.cache_behavior && f.cache_behavior.external_cached_tps) ?? 0);
-      bFreshTps = Math.max(0, firstFinite(rvc.engine_fresh_tok_s, podStatMean(stSummary, "engine_prompt_local_compute_tps"), f.cache_behavior && f.cache_behavior.fresh_tps, stDerived.recomputed_token_rate_tps) ?? 0)
-        + Math.max(0, firstFinite(rvc.engine_recomputed_tok_s) ?? 0);
-    }
-
-    const hasPromptBreakdown = bCachedTps > 0 || bFreshTps > 0;
-    const tokenItems = hasPromptBreakdown
-      ? [
-          {
-            label: "Prompt Token Throughput",
-            tooltipTitle: "Prompt Token Throughput",
-            tooltipItems: [
-              { label: "Prefix Cache", color: PALETTE[0], valueText: `${num(bCachedTps, 1)} tok/s` },
-              { label: "Prefill Compute", color: PALETTE[2], valueText: `${num(bFreshTps, 1)} tok/s` },
-            ],
-            tooltipTotal: `${num(bCachedTps + bFreshTps, 1)} tok/s`,
-            segments: [
-              { label: "Prefix Cache", value: bCachedTps, color: PALETTE[0] },
-              { label: "Prefill Compute", value: bFreshTps, color: PALETTE[2] },
-            ],
-          },
-        ]
-      : [];
-    const emptyTurnMsg = rvc.turn_cache_note || "Per-turn follow-up breakdown requires a session-bearing trace (e.g. BailianTrace).";
-    const turnAnalysisCard = sessionsSummary.available && turnCacheStats
-      ? el("div", { className: "turn-analysis-card" }, [
-          el("div", { className: "turn-analysis-title", textContent: "Multi-Turn Follow-up Analysis (turn > 1)" }),
-          renderStatStrip([
-            { label: "Follow-up turns", value: intFmt(turnCacheStats.followup_count ?? turnCacheStats.count) },
-            { label: "Follow-up regression rate", value: pct(turnCacheStats.followup_regression_pct ?? turnCacheStats.miss_rate_pct) },
-            turnCacheStats.first_turn_ttft_p50_ms != null
-              ? { label: "Turn 1 TTFT P50", value: msFmt(turnCacheStats.first_turn_ttft_p50_ms) }
-              : null,
-            (turnCacheStats.followup_ttft_p50_ms ?? turnCacheStats.p90_ttft_ms) != null
-              ? { label: "Follow-up TTFT P50", value: msFmt(turnCacheStats.followup_ttft_p50_ms ?? turnCacheStats.p90_ttft_ms) }
-              : null,
-          ]),
-        ])
-      : el("div", { className: "empty-note", style: "margin-top:8px", textContent: emptyTurnMsg });
-    const cacheSection = makeSection(
-      "b-cache-turns",
-      "Multi-Turn Prefix Cache Reuse",
-      "Prompt token throughput (Prefix Cache vs Prefill Compute) and multi-turn cache misses",
-      el("div", null, [turnsHost, turnAnalysisCard])
+            style: "margin-top:4px;",
+            textContent: "All monitored latency, queueing, KV cache, transfer, and routing checks are within normal bounds.",
+          }),
+        ]);
+    pageNode.appendChild(
+      makeSection(
+        "b-verdict",
+        "Automated Forensics Verdict & Ranked Findings",
+        "Prioritized root-cause findings and tuning actions",
+        el("div", { style: "display:flex;flex-direction:column;gap:12px;" }, [verdictBanner, findingsBody])
+      )
     );
-    StackedBarAreaChart(turnsHost, { grouped: false, yLabel: "tok/s", emptyText: emptyTurnMsg, items: tokenItems });
-
-    const rHost = el("div", { className: "chart-box" });
-    const rSeries = Array.isArray(rvc.series) && rvc.series.length
-      ? rvc.series
-      : srvPts
-          .map((p, idx) => {
-            const rp = bRoleLookup.at(p, idx);
-            const eppHit = p.router_input_token_rate_tps > 0 && Number.isFinite(p.router_cached_token_rate_tps)
-              ? Math.min(100, Math.max(0, (p.router_cached_token_rate_tps / p.router_input_token_rate_tps) * 100))
-              : null;
-            const vllmHit = bIsDisagg ? firstFinite(rp.prefill_prefix_cache_hit_percent, hitPctFromPoint(p)) : hitPctFromPoint(p);
-            return {
-              t: p._t,
-              epp_hit_pct: eppHit,
-              vllm_hit_pct: vllmHit,
-            };
-          })
-          .filter((pt) => pt.epp_hit_pct !== null || pt.vllm_hit_pct !== null);
-    const bEppExpectedHit = firstFinite(rvc.epp_expected_hit_pct, stDerived.avoided_prefill_ratio);
-    const bVllmActualHit = (bIsDisagg && rvc.role_scope !== "prefill")
-      ? (podStatMean(stSbr.prefill, "prefix_cache_hit_percent")
-          ?? (bIsPdCanonical ? hitPctFromSummary(stSummary) : bPrefillAvoidedPct)
-          ?? firstFinite(stRoleSum.prefill && stRoleSum.prefill.prefix_cache_hit_percent)
-          ?? firstFinite(rvc.vllm_actual_hit_pct))
-      : firstFinite(rvc.vllm_actual_hit_pct);
-    const bGapPct = (bIsDisagg && rvc.role_scope !== "prefill" && bEppExpectedHit !== null && bVllmActualHit !== null)
-      ? (bEppExpectedHit - bVllmActualHit)
-      : firstFinite(rvc.gap_pct);
-    const rSub = bEppExpectedHit !== null || bVllmActualHit !== null
-      ? `EPP predicted: ${pct(bEppExpectedHit)} | vLLM actual: ${pct(bVllmActualHit)} | Prediction gap: ${pct(bGapPct)}`
-      : "EPP predicted prefix cache hit rate (%) vs vLLM actual prefix cache hit rate (%)";
-    const routingSection = makeSection("b-routing", "EPP Predicted vs vLLM Actual Prefix Cache Hit Rate", rSub, rHost);
-    LineBandChart(rHost, {
-      emptyText: "EPP vs vLLM prefix-cache comparison requires EPP and vLLM cache telemetry.",
-      yMin: 0,
-      yMax: 100,
-      series: rSeries.length
-        ? [
-            { label: "EPP Predicted Prefix Cache Hit Rate (%)", points: rSeries.map((p) => ({ x: p.t, y: clampPct(p.epp_hit_pct) })) },
-            { label: "vLLM Actual Prefix Cache Hit Rate (%)", points: rSeries.map((p) => ({ x: p.t, y: clampPct(p.vllm_hit_pct) })) },
-          ]
-        : [],
-    });
-    pageNode.appendChild(el("div", { className: "grid-2" }, [cacheSection, routingSection]));
-
-    const skew = f.pod_skew || {};
-    const pods = skew.pods || (st.per_pod || []).filter((p) => {
-      const r = effectiveReportPodRole(p);
-      return r !== "runner" && r !== "epp";
-    });
-    const skewBody = pods.length
-      ? el("div", null, [
-          el("div", { className: "kpi-sub th-inner", style: "margin-bottom:8px" }, [
-            el("span", { textContent: `Load skew ratio (max / mean): ${num(skew.skew_ratio, 2)}x` }),
-            helpBadge("Load skew ratio (max / mean)"),
-          ]),
-          makeSortableTable(
-            [
-              { key: "pod", label: "Pod" },
-              { key: "role", label: "Role" },
-              { key: "avg_running", label: "Running", num: true, getter: (r) => r.running_mean ?? r.avg_running ?? (r.running_requests && r.running_requests.mean), format: (v) => num(v, 1) },
-              { key: "peak_waiting", label: "Waiting", num: true, getter: (r) => r.waiting_mean ?? r.peak_waiting ?? (r.waiting_requests && r.waiting_requests.max), format: (v) => num(v, 1) },
-              { key: "peak_kv_cache_pct", label: "Peak KV Cache (%)", num: true, getter: (r) => r.kv_cache_peak_pct ?? r.peak_kv_cache_pct ?? (r.kv_cache_usage_percent && r.kv_cache_usage_percent.max), format: pct },
-              { key: "prefix_hit_pct", label: "Prefix Cache Hit Rate (%)", num: true, getter: (r) => r.prefix_cache_hit_pct ?? r.prefix_hit_pct ?? hitPctFromSummary(r), format: pct },
-            ],
-            pods
-          ),
-        ])
-      : el("div", { className: "empty-note", textContent: "Per-pod serving breakdown unavailable." });
-    pageNode.appendChild(makeSection("b-pods", "Per-Pod Load Skew", "Pod utilization balance across pool", skewBody));
   }
 
   const RUNNER_POD_RE = /^(?:llm-d-lens-sim-|trace-replayer-|aiperf-|lens-eval-)/i;
@@ -8973,27 +13635,164 @@
     return null;
   }
 
+  function extractAccelPowerPair(source) {
+    if (!source || typeof source !== "object") return { avgW: null, peakW: null };
+    const candidates = [
+      source.gpu_power_watts,
+      source.xpu_power_watts,
+      source.power_watts,
+      source.accelerator_power_watts,
+    ];
+    let avgW = null;
+    let peakW = null;
+    for (const stat of candidates) {
+      if (stat === null || stat === undefined) continue;
+      if (typeof stat === "object") {
+        if (avgW === null) avgW = firstFinite(stat.mean, stat.avg);
+        if (peakW === null) peakW = firstFinite(stat.max, stat.peak);
+      } else {
+        if (avgW === null) avgW = firstFinite(stat);
+        if (peakW === null) peakW = firstFinite(stat);
+      }
+    }
+    return {
+      avgW: firstFinite(avgW, source.avg_power_watts),
+      peakW: firstFinite(peakW, source.peak_power_watts),
+    };
+  }
+
+  function toFiniteMetric(v) {
+    if (v === null || v === undefined || typeof v === "boolean" || Array.isArray(v)) return null;
+    if (typeof v === "string" && v.trim() === "") return null;
+    const n = Number(v);
+    return Number.isFinite(n) ? n : null;
+  }
+
+  function normalizeReportTimestampEpochMs(ts) {
+    if (typeof ts === "number" && Number.isFinite(ts)) {
+      return Math.abs(ts) < 1e11 ? Math.round(ts * 1000) : Math.round(ts);
+    }
+    if (typeof ts === "string" && ts.trim()) {
+      const parsed = Date.parse(ts);
+      if (Number.isFinite(parsed)) return parsed;
+      const numeric = toFiniteMetric(ts);
+      if (numeric !== null) {
+        return Math.abs(numeric) < 1e11 ? Math.round(numeric * 1000) : Math.round(numeric);
+      }
+    }
+    return null;
+  }
+
+  function buildPerPodSeriesLookup(perPodSeries, serverSeriesLength) {
+    const list = Array.isArray(perPodSeries) ? perPodSeries : [];
+    const byExactTs = new Map();
+    const byEpochMs = new Map();
+    let hasAnyTs = false;
+    for (const entry of list) {
+      if (!entry || typeof entry !== "object") continue;
+      const pods = entry.pods && typeof entry.pods === "object" ? entry.pods : null;
+      if (!pods) continue;
+      if (typeof entry.timestamp === "string" && entry.timestamp) {
+        hasAnyTs = true;
+        byExactTs.set(entry.timestamp, pods);
+      }
+      const ms = normalizeReportTimestampEpochMs(entry.timestamp);
+      if (ms !== null) {
+        hasAnyTs = true;
+        if (!byEpochMs.has(ms)) byEpochMs.set(ms, pods);
+      }
+    }
+    return (pt, idx) => {
+      if (!list.length) return null;
+      if (pt && typeof pt.timestamp === "string" && pt.timestamp && byExactTs.has(pt.timestamp)) {
+        return byExactTs.get(pt.timestamp);
+      }
+      const ms = normalizeReportTimestampEpochMs(pt && pt.timestamp);
+      if (ms !== null && byEpochMs.has(ms)) {
+        return byEpochMs.get(ms);
+      }
+      const ptHasTs = pt && pt.timestamp !== null && pt.timestamp !== undefined && pt.timestamp !== "";
+      if ((!ptHasTs || !hasAnyTs) && serverSeriesLength > 0 && list.length === serverSeriesLength) {
+        const entry = list[idx];
+        return entry && entry.pods && typeof entry.pods === "object" ? entry.pods : null;
+      }
+      return null;
+    };
+  }
+
+  function stageInstanceShareWeights(instances) {
+    if (!instances || !instances.length) return [];
+    const raw = instances.map((inst) => firstFinite(inst.request_rate, inst.output_tok_s, inst.input_tok_s) ?? 0);
+    const total = raw.reduce((acc, v) => acc + Math.max(0, v), 0);
+    if (total > 0) return raw.map((v) => Math.max(0, v) / total);
+    return instances.map(() => 1 / instances.length);
+  }
+
+  function resolveLegacyScaledPercent(instVal, rolePtVal, roleMean) {
+    const instNum = toFiniteMetric(instVal);
+    const roleNum = toFiniteMetric(rolePtVal);
+    if (instNum !== null) {
+      if (roleNum !== null) {
+        if (roleMean !== null && roleMean > 0) {
+          return clampPct(instNum * (roleNum / roleMean));
+        }
+        return roleNum === 0 ? 0 : clampPct(roleNum);
+      }
+      return clampPct(instNum);
+    }
+    return roleNum !== null ? clampPct(roleNum) : null;
+  }
+
   function buildReportFlowStage(role, label, pods) {
     const names = pods.map((p) => p.pod || p.name).filter(Boolean);
-    const sumField = (key) => {
-      const vals = pods.map((p) => podStatMean(p, key)).filter((v) => v !== null);
+    const podPrefixHit = (p) => {
+      const pctVal = podStatMean(p, "prefix_cache_hit_percent");
+      if (pctVal !== null) return pctVal;
+      const ratioVal = podStatMean(p, "prefix_cache_hit_ratio");
+      return ratioVal !== null ? ratioVal * 100 : null;
+    };
+    const podKvPct = (p) => firstFinite(
+      podStatMean(p, "kv_cache_usage_percent"),
+      podStatMean(p, "gpu_cache_usage_percent")
+    );
+    const instances = pods.map((p) => {
+      const waitVal = podStatMean(p, "waiting_requests");
+      return {
+        name: p.pod || p.name || "",
+        request_rate: podStatMean(p, "request_rate_rps"),
+        failed_request_rate: podStatMean(p, "failed_request_rate_rps"),
+        input_tok_s: podStatMean(p, "input_token_rate_tps"),
+        output_tok_s: podStatMean(p, "output_token_rate_tps"),
+        running: podStatMean(p, "running_requests"),
+        waiting: waitVal,
+        queue_length: waitVal,
+        kv_pct: podKvPct(p),
+        prefix_hit_pct: podPrefixHit(p),
+        ext_prefix_hit_pct: podStatMean(p, "external_prefix_cache_hit_percent"),
+      };
+    });
+    const sumInstances = (field) => {
+      const vals = instances.map((inst) => toFiniteMetric(inst[field])).filter((v) => v !== null);
       return vals.length ? vals.reduce((a, b) => a + b, 0) : null;
     };
-    const avgField = (key) => {
-      const vals = pods.map((p) => podStatMean(p, key)).filter((v) => v !== null);
+    const avgInstances = (field) => {
+      const vals = instances.map((inst) => toFiniteMetric(inst[field])).filter((v) => v !== null);
       return vals.length ? vals.reduce((a, b) => a + b, 0) / vals.length : null;
     };
     return {
       role,
       label,
       pods: names,
-      request_rate: sumField("request_rate_rps"),
-      input_tok_s: sumField("input_token_rate_tps"),
-      output_tok_s: sumField("output_token_rate_tps"),
-      running: sumField("running_requests"),
-      waiting: sumField("waiting_requests"),
-      kv_pct: avgField("kv_cache_usage_percent"),
-      prefix_hit_pct: avgField("prefix_cache_hit_percent"),
+      instances,
+      request_rate: sumInstances("request_rate"),
+      failed_request_rate: sumInstances("failed_request_rate"),
+      input_tok_s: sumInstances("input_tok_s"),
+      output_tok_s: sumInstances("output_tok_s"),
+      running: sumInstances("running"),
+      waiting: sumInstances("waiting"),
+      kv_pct: avgInstances("kv_pct"),
+      prefix_hit_pct: avgInstances("prefix_hit_pct"),
+      ext_prefix_hit_pct: avgInstances("ext_prefix_hit_pct"),
     };
   }
 
@@ -9017,6 +13816,7 @@
         role: "epp",
         label: "Endpoint Picker (EPP)",
         pods: eppPods.map((p) => p.pod || p.name).filter(Boolean),
+        instances: [],
         request_rate: eppReq,
         input_tok_s: null,
         output_tok_s: null,
@@ -9024,6 +13824,7 @@
         waiting: null,
         kv_pct: null,
         prefix_hit_pct: null,
+        ext_prefix_hit_pct: null,
       });
     }
     if (String((st && st.topology_mode) || "").toLowerCase() === "aggregated") {
@@ -9275,6 +14076,8 @@
   }
 
   function renderServing(pageNode) {
+    const pal = activePalette();
+    const linePal = activeLinePalette();
     const d = state.data;
     const st = d.server_telemetry || {};
     const cs = d.client_series || {};
@@ -9380,8 +14183,13 @@
       || isFiniteMetric(podStatMean(summary, "request_rate_rps"))
       || isFiniteMetric(podStatMean(summary, "output_token_rate_tps"));
     const engineStageCount = baseStages.filter((s) => s.role !== "epp").length;
+    const perPodLookup = buildPerPodSeriesLookup(st.per_pod_series, srvPts.length);
+    const stageSharesByRole = new Map(
+      baseStages.map((s) => [s.role, stageInstanceShareWeights(s.instances || [])])
+    );
     const flowFrames = srvPts.map((pt, idx) => {
       const rp = roleLookup.at(pt, idx);
+      const podsAtT = perPodLookup(pt, idx);
       const stageRows = baseStages.map((s) => {
         if (s.role === "epp") {
           return {
@@ -9391,22 +14199,96 @@
           };
         }
         const sole = engineStageCount === 1;
+        const rolePrefixes = s.role === "worker" ? ["worker", "model-server", "decode"] : [s.role];
         const pick = (suffix, fallbackVal) => {
-          const k = `${s.role}_${suffix}`;
-          return isFiniteMetric(rp[k]) ? Number(rp[k]) : (sole && isFiniteMetric(fallbackVal) ? Number(fallbackVal) : null);
+          for (const prefix of rolePrefixes) {
+            const k = `${prefix}_${suffix}`;
+            const val = toFiniteMetric(rp[k]);
+            if (val !== null) return val;
+          }
+          const fb = toFiniteMetric(fallbackVal);
+          return sole && fb !== null ? fb : null;
         };
+        const roleReq = pick("request_rate_rps", pt.request_rate_rps);
+        const roleFail = pick("failed_request_rate_rps", pt.failed_request_rate_rps);
+        const roleInTok = pick("input_token_rate_tps", pt.input_token_rate_tps);
+        const roleOutTok = pick("output_token_rate_tps", pt.output_token_rate_tps);
+        const roleRun = pick("running_requests", pt.running_requests);
+        const roleWait = pick("waiting_requests", pt.waiting_requests ?? pt.queue_depth);
+        const roleKv = pick("kv_cache_usage_percent", firstFinite(pt.kv_cache_usage_percent, pt.gpu_cache_usage_percent));
+        const rolePrefixHit = pick("prefix_cache_hit_percent", hitPctFromPoint(pt));
+        const roleExtHit = pick("external_prefix_cache_hit_percent", pt.external_prefix_cache_hit_percent);
+
+        const instances = Array.isArray(s.instances) ? s.instances : [];
+        const shares = stageSharesByRole.get(s.role) || [];
+        const kvMean = meanFiniteList(instances.map((inst) => inst.kv_pct));
+        const prefixMean = meanFiniteList(instances.map((inst) => inst.prefix_hit_pct));
+        const extMean = meanFiniteList(instances.map((inst) => inst.ext_prefix_hit_pct));
+
+        const frameInstances = instances.map((inst, instIdx) => {
+          const share = shares[instIdx] ?? (1 / Math.max(1, instances.length));
+          const podPt = podsAtT && inst.name ? podsAtT[inst.name] : null;
+          const instReq = firstFinite(podPt && podPt.request_rate_rps, roleReq !== null ? roleReq * share : null);
+          const instFail = firstFinite(podPt && podPt.failed_request_rate_rps, roleFail !== null ? roleFail * share : null);
+          const instInTok = firstFinite(podPt && podPt.input_token_rate_tps, roleInTok !== null ? roleInTok * share : null);
+          const instOutTok = firstFinite(podPt && podPt.output_token_rate_tps, roleOutTok !== null ? roleOutTok * share : null);
+          const instRun = firstFinite(podPt && podPt.running_requests, roleRun !== null ? roleRun * share : null);
+          const instWait = firstFinite(podPt && podPt.waiting_requests, podPt && podPt.queue_length, roleWait !== null ? roleWait * share : null);
+
+          const podKv = firstFinite(podPt && podPt.kv_cache_usage_percent, podPt && podPt.gpu_cache_usage_percent);
+          const podPrefixRatio = toFiniteMetric(podPt && podPt.prefix_cache_hit_ratio);
+          const podPrefix = firstFinite(
+            podPt && podPt.prefix_cache_hit_percent,
+            podPrefixRatio !== null ? podPrefixRatio * 100 : null
+          );
+          const podExt = firstFinite(podPt && podPt.external_prefix_cache_hit_percent);
+
+          return {
+            ...inst,
+            request_rate: instReq,
+            failed_request_rate: instFail,
+            input_tok_s: instInTok,
+            output_tok_s: instOutTok,
+            running: instRun,
+            waiting: instWait,
+            queue_length: instWait,
+            kv_pct: podKv !== null
+              ? clampPct(podKv)
+              : resolveLegacyScaledPercent(inst.kv_pct, roleKv, kvMean),
+            prefix_hit_pct: podPrefix !== null
+              ? clampPct(podPrefix)
+              : resolveLegacyScaledPercent(inst.prefix_hit_pct, rolePrefixHit, prefixMean),
+            ext_prefix_hit_pct: podExt !== null
+              ? clampPct(podExt)
+              : resolveLegacyScaledPercent(inst.ext_prefix_hit_pct, roleExtHit, extMean),
+          };
+        });
+
+        const sumFrameInstances = (field) => {
+          const vals = frameInstances.map((inst) => toFiniteMetric(inst[field])).filter((v) => v !== null);
+          return vals.length ? vals.reduce((a, b) => a + b, 0) : null;
+        };
+
         return {
           ...s,
-          request_rate: pick("request_rate_rps", pt.request_rate_rps),
-          input_tok_s: pick("input_token_rate_tps", pt.input_token_rate_tps),
-          output_tok_s: pick("output_token_rate_tps", pt.output_token_rate_tps),
-          running: pick("running_requests", pt.running_requests),
-          waiting: pick("waiting_requests", pt.waiting_requests ?? pt.queue_depth),
-          kv_pct: pick("kv_cache_usage_percent", pt.kv_cache_usage_percent),
-          prefix_hit_pct: pick("prefix_cache_hit_percent", hitPctFromPoint(pt)),
+          instances: frameInstances,
+          request_rate: roleReq !== null ? roleReq : sumFrameInstances("request_rate"),
+          failed_request_rate: roleFail !== null ? roleFail : sumFrameInstances("failed_request_rate"),
+          input_tok_s: roleInTok !== null ? roleInTok : sumFrameInstances("input_tok_s"),
+          output_tok_s: roleOutTok !== null ? roleOutTok : sumFrameInstances("output_tok_s"),
+          running: roleRun !== null ? roleRun : sumFrameInstances("running"),
+          waiting: roleWait !== null ? roleWait : sumFrameInstances("waiting"),
+          kv_pct: roleKv !== null ? clampPct(roleKv) : meanFiniteList(frameInstances.map((inst) => inst.kv_pct)),
+          prefix_hit_pct: rolePrefixHit !== null ? clampPct(rolePrefixHit) : meanFiniteList(frameInstances.map((inst) => inst.prefix_hit_pct)),
+          ext_prefix_hit_pct: roleExtHit !== null ? clampPct(roleExtHit) : meanFiniteList(frameInstances.map((inst) => inst.ext_prefix_hit_pct)),
         };
       });
-      const active = stageRows.some((s) => (s.request_rate || 0) > 0 || (s.output_tok_s || 0) > 0 || (s.running || 0) > 0);
+      const active = stageRows.some((s) => (
+        (s.request_rate || 0) > 0
+        || (s.output_tok_s || 0) > 0
+        || (s.running || 0) > 0
+        || (s.instances || []).some((inst) => (inst.request_rate || 0) > 0 || (inst.output_tok_s || 0) > 0 || (inst.running || 0) > 0)
+      ));
       return { t: pt._t, stages: stageRows, active };
     });
 
@@ -9425,21 +14307,46 @@
 
       function drawFlowStageCards() {
         const currentStages = replayMode === "replay" && flowFrames[frameIdx] ? flowFrames[frameIdx].stages : baseStages;
-        const nodes = currentStages.map((s) =>
-          el("div", { className: "kpi" }, [
+        const nodes = currentStages.map((s) => {
+          const isEpp = s.role === "epp";
+          const stageSubText = isEpp
+            ? `In-flight: ${num(s.running)}`
+            : [
+                `Prefill / Decode: ${num(s.input_tok_s)} / ${num(s.output_tok_s)} tok/s`,
+                `Run: ${num(s.running)}`,
+                `Wait: ${num(s.waiting)}`,
+                `KV: ${pct(s.kv_pct)}`,
+                `Prefix Hit: ${pct(s.prefix_hit_pct)}`,
+                ...(isFiniteMetric(s.ext_prefix_hit_pct) ? [`Ext Hit: ${pct(s.ext_prefix_hit_pct)}`] : []),
+              ].join(" | ");
+          const podRows = (!isEpp && Array.isArray(s.instances) && s.instances.length > 0)
+            ? el("div", { className: "flow-pods" }, s.instances.map((inst) => {
+                const podMetricParts = [
+                  `Prefix Hit: ${pct(inst.prefix_hit_pct)}`,
+                  ...(isFiniteMetric(inst.ext_prefix_hit_pct) ? [`Ext Hit: ${pct(inst.ext_prefix_hit_pct)}`] : []),
+                  `KV: ${pct(inst.kv_pct)}`,
+                  `In/Out: ${num(inst.input_tok_s)} / ${num(inst.output_tok_s)} tok/s`,
+                  `Wait: ${num(inst.waiting ?? inst.queue_length)}`,
+                ];
+                return el("div", { className: "flow-pod-row", "data-pod": inst.name || "" }, [
+                  el("div", { className: "flow-pod-head" }, [
+                    el("span", { className: "flow-pod-name", textContent: inst.name || "pod" }),
+                    el("span", { textContent: isFiniteMetric(inst.request_rate) ? `${num(inst.request_rate)} req/s` : "N/A" }),
+                  ]),
+                  el("div", { className: "flow-pod-metrics", textContent: podMetricParts.join(" | ") }),
+                ]);
+              }))
+            : null;
+          return el("div", { className: "kpi" }, [
             el("div", { className: "kpi-label" }, [
               el("span", { textContent: `${s.label}${s.pods && s.pods.length ? ` (${s.pods.length})` : ""}` }),
               helpBadge(s.label),
             ]),
-            el("div", { className: "kpi-val", textContent: isFiniteMetric(s.request_rate) ? `${num(s.request_rate, 2)} req/s` : (isFiniteMetric(s.running) ? `${num(s.running, 1)} req` : "N/A") }),
-            el("div", {
-              className: "kpi-sub",
-              textContent: s.role === "epp"
-                ? `In-flight: ${num(s.running, 1)}`
-                : `Prefill / Decode: ${num(s.input_tok_s, 0)} / ${num(s.output_tok_s, 0)} tok/s | Run: ${num(s.running, 1)} | Wait: ${num(s.waiting, 1)} | KV: ${pct(s.kv_pct)}`,
-            }),
-          ])
-        );
+            el("div", { className: "kpi-val", textContent: isFiniteMetric(s.request_rate) ? `${num(s.request_rate)} req/s` : (isFiniteMetric(s.running) ? `${num(s.running)} req` : "N/A") }),
+            el("div", { className: "kpi-sub", textContent: stageSubText }),
+            podRows,
+          ]);
+        });
         cardsGrid.replaceChildren(...nodes);
       }
 
@@ -9556,25 +14463,149 @@
         : null,
       srvLatHost,
     ]);
+
     const stageHost = el("div", { className: "chart-box" });
     const stageNotice = el("div");
-    const stageWrap = el("div", null, [stageNotice, stageHost]);
-    const sStageControls = el("div", { className: "stage-controls" });
+    const domE2eBadge = el("span", { className: "badge info", style: "display:none" });
+    const domTtftBadge = el("span", { className: "badge", style: "display:none" });
+    const peakShiftBadge = slbView.peakWindowShift && slbView.peakWindowShift.detected
+      ? el("span", { className: "badge warn", textContent: "Peak Shift" })
+      : null;
+    const sStageControls = el("div", { className: "stage-controls" }, [
+      domE2eBadge,
+      domTtftBadge,
+      peakShiftBadge,
+    ]);
+    const shareHeadTitle = el("span", { textContent: "Stage Share Summary" });
+    const shareSelectorBox = el("div", { className: "stage-controls" });
+    const shareHead = el("div", { className: "stage-share-head" }, [
+      el("span", { className: "stage-share-head-title" }, [
+        shareHeadTitle,
+        helpBadge("Stage Share Summary"),
+      ]),
+      shareSelectorBox,
+    ]);
+    const shareGrid = el("div", { className: "stage-share-grid" });
+    const peakShiftBanner = (slbView.peakWindowShift && slbView.peakWindowShift.detected)
+      ? (() => {
+          const pws = slbView.peakWindowShift;
+          const pwsOpts = {
+            gatewayAttributionMode: slbView.gatewayAttributionMode,
+            decompositionVersion: slbView.decompositionVersion,
+          };
+          const shiftText = pws.summary
+            || `Peak window${isFiniteMetric(pws.peak_t_seconds) ? ` at t=${Math.round(Number(pws.peak_t_seconds))}s` : ""} shifted dominant stage from ${stageDisplayLabel(pws.baseline_stage, slbView.source, slbView.isRoleSeparatedPd, pwsOpts)} to ${stageDisplayLabel(pws.peak_stage, slbView.source, slbView.isRoleSeparatedPd, pwsOpts)}.`;
+          return el("div", { className: "stage-shift-note", textContent: shiftText });
+        })()
+      : null;
+    const stageWrapChildren = [peakShiftBanner, stageNotice, stageHost];
+    if (slbView.available) {
+      stageWrapChildren.push(shareHead, shareGrid);
+      if (slbView.source === "client_fallback" && !slbView.caveat) {
+        stageWrapChildren.push(
+          el("div", { className: "kpi-sub", style: "margin-top:8px", textContent: "Engine stage histograms unavailable — showing client TTFT vs estimated decode split." })
+        );
+      }
+    } else {
+      stageWrapChildren.push(
+        el("div", { className: "empty-note", textContent: "Request stage latency breakdown unavailable (requires server stage histograms or client TTFT/E2E telemetry)." })
+      );
+    }
+    const stageWrap = el("div", null, stageWrapChildren);
+
     let sStageQuantile = slbView.primarySlice === "p90" ? "p90" : "p50";
+    let shareSliceMode = (slbView.slices.mean && slbView.slices.mean.available && slbView.slices.mean.source === "server_telemetry")
+      ? "mean"
+      : (slbView.primarySlice === "p90" ? "p90" : (slbView.slices.p50 && slbView.slices.p50.available ? "p50" : (slbView.slices.p90 && slbView.slices.p90.available ? "p90" : "mean")));
     let sP50Btn = null;
     let sP90Btn = null;
+    let shareMeanBtn = null;
+    let shareP50Btn = null;
+    let shareP90Btn = null;
 
     function drawServingStageChart() {
+      const hasP50Slice = Boolean(slbView.slices.p50 && slbView.slices.p50.available);
+      const hasP90Slice = Boolean(slbView.slices.p90 && slbView.slices.p90.available);
+      const hasMeanSlice = Boolean(slbView.slices.mean && slbView.slices.mean.available);
       const useP90 = sStageQuantile === "p90" && slbView.hasP90;
       if (sP50Btn) sP50Btn.classList.toggle("active", !useP90);
       if (sP90Btn) sP90Btn.classList.toggle("active", useP90);
-      const activeKey = useP90 && slbView.slices.p90 && slbView.slices.p90.available
-        ? "p90"
-        : (slbView.slices.p50 && slbView.slices.p50.available ? "p50" : (slbView.slices.mean && slbView.slices.mean.available ? "mean" : "p90"));
-      const activeSl = (slbView.slices && slbView.slices[activeKey]) || null;
+
+      let activeSliceKey = null;
+      if (shareSliceMode === "mean" && hasMeanSlice) activeSliceKey = "mean";
+      else if (shareSliceMode === "p90" && hasP90Slice) activeSliceKey = "p90";
+      else if (shareSliceMode === "p50" && hasP50Slice) activeSliceKey = "p50";
+      else activeSliceKey = hasMeanSlice ? "mean" : (hasP50Slice ? "p50" : (hasP90Slice ? "p90" : null));
+
+      if (shareMeanBtn) shareMeanBtn.classList.toggle("active", activeSliceKey === "mean");
+      if (shareP50Btn) shareP50Btn.classList.toggle("active", activeSliceKey === "p50");
+      if (shareP90Btn) shareP90Btn.classList.toggle("active", activeSliceKey === "p90");
+      shareHeadTitle.textContent = activeSliceKey
+        ? `Stage Share Summary (${activeSliceKey.toUpperCase()})`
+        : "Stage Share Summary";
+
+      const activeSl = activeSliceKey ? slbView.slices[activeSliceKey] : null;
+      const e2eDominantOrder = ["epp_processing", "epp_scheduling", "queue_time", "prefill_time", "prefill_api_overhead", "in_cluster_routing", "kv_transfer", "decode_ttft_step", "engine_overhead", "gateway_overhead", "decode_time"];
+      const ttftDominantOrder = ["epp_processing", "epp_scheduling", "queue_time", "prefill_time", "prefill_api_overhead", "in_cluster_routing", "kv_transfer", "decode_ttft_step", "engine_overhead", "gateway_overhead"];
+      const rawSlb = f && f.stage_latency_breakdown && typeof f.stage_latency_breakdown === "object" ? f.stage_latency_breakdown : null;
+      const explicitP90NullE2e = Boolean(rawSlb && Object.prototype.hasOwnProperty.call(rawSlb, "dominant_e2e_stage_p90") && rawSlb.dominant_e2e_stage_p90 === null);
+      const explicitP90NullTtft = Boolean(rawSlb && Object.prototype.hasOwnProperty.call(rawSlb, "dominant_ttft_stage_p90") && rawSlb.dominant_ttft_stage_p90 === null);
+      const domE2e = activeSliceKey === "p90"
+        ? (explicitP90NullE2e ? null : (slbView.dominantE2eStageP90 ?? dominantStageFromShare(activeSl && activeSl.share_of_e2e_pct, e2eDominantOrder)))
+        : (dominantStageFromShare(activeSl && activeSl.share_of_e2e_pct, e2eDominantOrder)
+            ?? (activeSliceKey === slbView.primarySlice ? slbView.dominantE2eStage : null));
+      const domTtft = activeSliceKey === "p90"
+        ? (explicitP90NullTtft ? null : (slbView.dominantTtftStageP90 ?? dominantStageFromShare(activeSl && activeSl.share_of_ttft_pct, ttftDominantOrder)))
+        : (dominantStageFromShare(activeSl && activeSl.share_of_ttft_pct, ttftDominantOrder)
+            ?? (activeSliceKey === slbView.primarySlice ? slbView.dominantTtftStage : null));
+      const sliceGwMode = (activeSl && activeSl.gateway_attribution_mode)
+        || slbView.gatewayAttributionMode
+        || (rawSlb && rawSlb.gateway_attribution_mode)
+        || null;
+      const sliceLabelOpts = {
+        gatewayAttributionMode: sliceGwMode,
+        decompositionVersion: slbView.decompositionVersion,
+      };
+      const hotStageKeys = new Set(["queue_time", "kv_transfer", "gateway_overhead", "engine_overhead", "epp_processing", "prefill_api_overhead", "in_cluster_routing"]);
+
+      if (domE2e) {
+        const e2eShare = activeSl && activeSl.share_of_e2e_pct ? firstFinite(activeSl.share_of_e2e_pct[domE2e]) : null;
+        const isHotE2e = hotStageKeys.has(domE2e);
+        const domE2eLabel = stageDisplayLabel(domE2e, slbView.source, slbView.isRoleSeparatedPd, sliceLabelOpts);
+        domE2eBadge.className = `badge ${isHotE2e ? "warn" : "info"}`;
+        domE2eBadge.textContent = e2eShare !== null
+          ? `Dominant E2E: ${domE2eLabel} · ${pct(e2eShare)}`
+          : `Dominant E2E: ${domE2eLabel}`;
+        domE2eBadge.style.display = "";
+      } else {
+        domE2eBadge.style.display = "none";
+      }
+
+      if (domTtft) {
+        const ttftShare = activeSl && activeSl.share_of_ttft_pct ? firstFinite(activeSl.share_of_ttft_pct[domTtft]) : null;
+        const isHotTtft = hotStageKeys.has(domTtft);
+        const domTtftLabel = stageDisplayLabel(domTtft, slbView.source, slbView.isRoleSeparatedPd, sliceLabelOpts);
+        domTtftBadge.className = `badge ${isHotTtft ? "warn" : ""}`.trim();
+        domTtftBadge.textContent = ttftShare !== null
+          ? `Dominant TTFT: ${domTtftLabel} · ${pct(ttftShare)}`
+          : `Dominant TTFT: ${domTtftLabel}`;
+        domTtftBadge.style.display = "";
+      } else {
+        domTtftBadge.style.display = "none";
+      }
+
       const notices = [];
       const cav = (activeSl && activeSl.caveat) || slbView.caveat;
       if (cav) notices.push(el("div", { className: "stage-info-note", textContent: cav }));
+      const sliceGwLabel = stageDisplayLabel("gateway_overhead", (activeSl && activeSl.source) || slbView.source, slbView.isRoleSeparatedPd, sliceLabelOpts);
+      if (activeSl && isFiniteMetric(activeSl.ttft_skew_ms) && activeSl.ttft_skew_ms < 0) {
+        notices.push(
+          el("div", {
+            className: "stage-shift-note",
+            textContent: `Measured TTFT stage sum (${msFmt(activeSl.ttft_stage_ms)}) exceeds Client TTFT (${msFmt(activeSl.client_ttft_ms)}) by ${msFmt(Math.abs(activeSl.ttft_skew_ms))} due to scrape-window / independent-metric skew; ${sliceGwLabel} is 0 ms and engine values remain unscaled.`,
+          })
+        );
+      }
       const rec = activeSl && activeSl.reconciliation;
       if (rec && isFiniteMetric(rec.e2e_gap_pct) && Math.abs(Number(rec.e2e_gap_pct)) >= 15) {
         const sign = Number(rec.e2e_gap_ms) >= 0 ? "+" : "";
@@ -9589,7 +14620,11 @@
       }
       stageNotice.replaceChildren(...notices);
       const pts = slbView.series || [];
-      const layers = offlineStageAreaLayers(slbView.source, slbView.hasKvTransfer);
+      const layers = offlineStageAreaLayers(slbView.source, slbView.hasKvTransfer, {
+        hasDecodeFirstToken: slbView.hasDecodeFirstToken,
+        isRoleSeparatedPd: slbView.isRoleSeparatedPd,
+        hasEppProcessingSeries: slbView.hasEppProcessingSeries,
+      });
       const pickVal = (pt, l) => {
         if (!pt) return null;
         const primary = useP90 ? pt[l.p90Key] : pt[l.key];
@@ -9600,7 +14635,9 @@
       };
       const hasSeries = pts.some((pt) => layers.some((l) => isFiniteMetric(pickVal(pt, l))));
       StackedAreaChart(stageHost, {
-        emptyText: "Stage breakdown time series (queue / prefill / decode) unavailable.",
+        emptyText: slbView.source === "client_fallback"
+          ? "Client-side stage latency time series unavailable."
+          : `Stage breakdown time series (${useP90 ? "P90" : "P50"}) unavailable.`,
         yUnit: "ms",
         yFormat: msFmt,
         series: hasSeries
@@ -9612,6 +14649,107 @@
             }))
           : [],
       });
+
+      const cards = [];
+      if (activeSl && activeSl.available) {
+        const activeSliceSource = activeSl.source || slbView.source;
+        const useEppProcCard = activeSl.epp_stage_source === "epp_processing"
+          || (activeSl.epp_stage_source !== "epp_scheduling" && isFiniteMetric(activeSl.epp_processing_ms));
+        const activeEppCardSpec = useEppProcCard
+          ? { key: "epp_processing", label: "EPP Processing", ms: activeSl.epp_processing_ms, isTtft: true }
+          : { key: "epp_scheduling", label: "EPP Scheduling", ms: activeSl.epp_scheduling_ms, isTtft: true };
+        if (activeSliceSource === "server_telemetry") {
+          const specs = [
+            activeEppCardSpec,
+            { key: "queue_time", label: slbView.isRoleSeparatedPd ? "Prefill Queue" : "Queue Wait", ms: activeSl.queue_time_ms, isTtft: true },
+            { key: "prefill_time", label: "Prefill Execution", ms: activeSl.prefill_time_ms, isTtft: true },
+            {
+              key: "prefill_api_overhead",
+              label: slbView.isRoleSeparatedPd ? "Prefill API & HTTP Overhead" : "Engine API & Tokenization",
+              ms: activeSl.prefill_api_overhead_ms,
+              isTtft: true,
+            },
+            ...(sliceGwMode === "epp_bounded"
+              ? [{
+                  key: "in_cluster_routing",
+                  label: slbView.isRoleSeparatedPd ? "In-Cluster P/D Routing & Sidecar" : "In-Cluster Routing",
+                  ms: activeSl.in_cluster_routing_ms,
+                  isTtft: true,
+                }]
+              : []),
+            { key: "kv_transfer", label: "KV Transfer (NIXL)", ms: activeSl.kv_transfer_ms, isTtft: true },
+            { key: "decode_ttft_step", label: "Decode First-Token", ms: activeSl.decode_ttft_step_ms, isTtft: true },
+            ...(!isFiniteMetric(activeSl.decode_ttft_step_ms) && isFiniteMetric(activeSl.engine_overhead_ms)
+              ? [{ key: "engine_overhead", label: "Legacy Server Residual", ms: activeSl.engine_overhead_ms, isTtft: true }]
+              : []),
+            { key: "gateway_overhead", label: sliceGwLabel, ms: activeSl.gateway_overhead_ms, isTtft: true },
+            { key: "decode_time", label: "Decode Generation", ms: activeSl.decode_time_ms, isTtft: false },
+          ];
+          for (const spec of specs) {
+            if (!isFiniteMetric(spec.ms)) continue;
+            const e2ePct = activeSl.share_of_e2e_pct ? firstFinite(activeSl.share_of_e2e_pct[spec.key]) : null;
+            const ttftPct = spec.isTtft && activeSl.share_of_ttft_pct ? firstFinite(activeSl.share_of_ttft_pct[spec.key]) : null;
+            const metaParts = [];
+            if (e2ePct !== null) metaParts.push(`${pct(e2ePct)} of E2E`);
+            if (ttftPct !== null) metaParts.push(`${pct(ttftPct)} of TTFT`);
+            cards.push(
+              el("div", { className: "stage-share-card" }, [
+                el("div", { className: "kpi-label" }, [
+                  el("span", { textContent: spec.label }),
+                  helpBadge(spec.label),
+                ]),
+                el("div", { className: "stage-share-val", textContent: msFmt(spec.ms) }),
+                el("div", { className: "stage-share-meta", textContent: metaParts.join(" · ") || `${activeSliceKey.toUpperCase()} slice` }),
+              ])
+            );
+          }
+        } else if (activeSliceSource === "pd_pooled_fallback") {
+          const pdSpecs = [
+            activeEppCardSpec,
+            { key: "kv_transfer", label: "KV Transfer (NIXL)", ms: activeSl.kv_transfer_ms, isTtft: true },
+            { key: "ttft_unattributed", label: "P/D Engine & Gateway TTFT", ms: activeSl.ttft_unattributed_ms ?? activeSl.ttft_stage_ms, isTtft: true },
+            { key: "decode_time", label: "Decode Generation (Est.)", ms: activeSl.decode_time_ms, isTtft: false },
+          ];
+          for (const spec of pdSpecs) {
+            if (!isFiniteMetric(spec.ms)) continue;
+            const e2ePct = activeSl.share_of_e2e_pct ? firstFinite(activeSl.share_of_e2e_pct[spec.key]) : null;
+            const ttftPct = spec.isTtft && activeSl.share_of_ttft_pct ? firstFinite(activeSl.share_of_ttft_pct[spec.key]) : null;
+            const metaParts = [];
+            if (e2ePct !== null) metaParts.push(`${pct(e2ePct)} of E2E`);
+            if (ttftPct !== null) metaParts.push(`${pct(ttftPct)} of TTFT`);
+            cards.push(
+              el("div", { className: "stage-share-card" }, [
+                el("div", { className: "kpi-label" }, [
+                  el("span", { textContent: spec.label }),
+                  helpBadge(spec.label),
+                ]),
+                el("div", { className: "stage-share-val", textContent: msFmt(spec.ms) }),
+                el("div", { className: "stage-share-meta", textContent: metaParts.join(" · ") || `${activeSliceKey.toUpperCase()} slice` }),
+              ])
+            );
+          }
+        } else {
+          const clientSpecs = [
+            { key: "ttft_unattributed", label: "Client TTFT (Unattributed)", ms: activeSl.ttft_stage_ms },
+            { key: "decode_time", label: "Decode Generation (Est.)", ms: activeSl.decode_time_ms },
+          ];
+          for (const spec of clientSpecs) {
+            if (!isFiniteMetric(spec.ms)) continue;
+            const e2ePct = activeSl.share_of_e2e_pct ? firstFinite(activeSl.share_of_e2e_pct[spec.key]) : null;
+            cards.push(
+              el("div", { className: "stage-share-card" }, [
+                el("div", { className: "kpi-label" }, [
+                  el("span", { textContent: spec.label }),
+                  helpBadge(spec.label),
+                ]),
+                el("div", { className: "stage-share-val", textContent: msFmt(spec.ms) }),
+                el("div", { className: "stage-share-meta", textContent: e2ePct !== null ? `${pct(e2ePct)} of E2E` : `${activeSliceKey.toUpperCase()} slice` }),
+              ])
+            );
+          }
+        }
+      }
+      shareGrid.replaceChildren(...cards);
     }
 
     function drawServerLatency() {
@@ -9623,8 +14761,9 @@
         : srvLatMode === "e2e"
           ? slos.e2e_ms
           : slos.ttft_ms;
-      const sloLabel = sloLine !== null ? `SLO: ${msFmt(sloLine)}` : null;
-      const sloLegendLabel = sloLine !== null ? `${label} SLO (${msFmt(sloLine)})` : null;
+      const sloFmt = srvLatMode === "tpot" ? tpotFmt : msFmt;
+      const sloLabel = sloLine !== null ? `SLO: ${sloFmt(sloLine)}` : null;
+      const sloLegendLabel = sloLine !== null ? `${label} SLO (${sloFmt(sloLine)})` : null;
       LineBandChart(srvLatHost, {
         emptyText: `Per-scrape vLLM ${label} histogram percentiles unavailable.`,
         sloLine,
@@ -9632,8 +14771,8 @@
         sloLegendLabel,
         series: srvPts.length
           ? [{
-              label: `Server ${label} P50 (${srvLatMode === "tpot" ? "ms/tok" : "ms"})`,
-              color: PALETTE[0],
+              label: `Server ${label} P50 (ms)`,
+              color: linePal[0],
               points: srvPts.map((p) => ({ x: p._t, y: p[`${prefix}_p50_ms`], lo: p[`${prefix}_p50_ms`], hi: p[`${prefix}_p90_ms`] })),
             }]
           : [],
@@ -9658,31 +14797,77 @@
       );
     });
     drawServerLatency();
-    if (slbView.hasP90) {
-      sP50Btn = el("button", {
-        type: "button",
-        className: `pill-btn${sStageQuantile === "p50" ? " active" : ""}`,
-        textContent: "P50",
-        onClick: () => {
-          sStageQuantile = "p50";
-          drawServingStageChart();
-        },
-      });
-      sP90Btn = el("button", {
-        type: "button",
-        className: `pill-btn${sStageQuantile === "p90" ? " active" : ""}`,
-        textContent: "P90",
-        onClick: () => {
-          sStageQuantile = "p90";
-          drawServingStageChart();
-        },
-      });
-      sStageControls.append(sP50Btn, sP90Btn);
+
+    if (slbView.available) {
+      const hasMeanSlice = Boolean(slbView.slices.mean && slbView.slices.mean.available);
+      const hasP50Slice = Boolean(slbView.slices.p50 && slbView.slices.p50.available);
+      const hasP90Slice = Boolean(slbView.slices.p90 && slbView.slices.p90.available);
+      if ((hasMeanSlice ? 1 : 0) + (hasP50Slice ? 1 : 0) + (hasP90Slice ? 1 : 0) > 1) {
+        if (hasMeanSlice) {
+          shareMeanBtn = el("button", {
+            type: "button",
+            className: `pill-btn${shareSliceMode === "mean" ? " active" : ""}`,
+            textContent: "Mean",
+            onClick: () => {
+              shareSliceMode = "mean";
+              drawServingStageChart();
+            },
+          });
+          shareSelectorBox.appendChild(shareMeanBtn);
+        }
+        if (hasP50Slice) {
+          shareP50Btn = el("button", {
+            type: "button",
+            className: `pill-btn${shareSliceMode === "p50" ? " active" : ""}`,
+            textContent: "P50",
+            onClick: () => {
+              shareSliceMode = "p50";
+              drawServingStageChart();
+            },
+          });
+          shareSelectorBox.appendChild(shareP50Btn);
+        }
+        if (hasP90Slice) {
+          shareP90Btn = el("button", {
+            type: "button",
+            className: `pill-btn${shareSliceMode === "p90" ? " active" : ""}`,
+            textContent: "P90",
+            onClick: () => {
+              shareSliceMode = "p90";
+              drawServingStageChart();
+            },
+          });
+          shareSelectorBox.appendChild(shareP90Btn);
+        }
+      }
+      if (slbView.hasP90) {
+        sP50Btn = el("button", {
+          type: "button",
+          className: `pill-btn${sStageQuantile === "p50" ? " active" : ""}`,
+          textContent: "P50",
+          onClick: () => {
+            sStageQuantile = "p50";
+            if (hasP50Slice) shareSliceMode = "p50";
+            drawServingStageChart();
+          },
+        });
+        sP90Btn = el("button", {
+          type: "button",
+          className: `pill-btn${sStageQuantile === "p90" ? " active" : ""}`,
+          textContent: "P90",
+          onClick: () => {
+            sStageQuantile = "p90";
+            if (hasP90Slice) shareSliceMode = "p90";
+            drawServingStageChart();
+          },
+        });
+        sStageControls.append(sP50Btn, sP90Btn);
+      }
     }
     drawServingStageChart();
     const latChartsGrid = el("div", { className: "grid-2" }, [
       chartCard("Server Latency Percentiles over Time", srvLatWrap, null, srvLatTabs),
-      chartCard("Request Stage Latency Breakdown", stageWrap, null, slbView.hasP90 ? sStageControls : null),
+      chartCard("Request Stage Latency Breakdown", stageWrap, null, sStageControls),
     ]);
     const promptSplitHost = el("div", { className: "chart-box" });
     const hasPromptSplitSeries = srvPts.some((p, i) =>
@@ -9697,7 +14882,7 @@
         ? [
             {
               label: "Prefix Cache (tok/s)",
-              color: PALETTE[1],
+              color: pal[0],
               points: srvPts.map((p, i) => {
                 const lc = prefillLocalCacheTps(p, i);
                 const ek = prefillExtTps(p, i);
@@ -9707,14 +14892,199 @@
                 };
               }),
             },
-            { label: "Prefill Compute (tok/s)", color: PALETTE[2], points: srvPts.map((p, i) => ({ x: p._t, y: prefillFreshTps(p, i) })) },
+            { label: "Prefill Compute (tok/s)", color: pal[1], points: srvPts.map((p, i) => ({ x: p._t, y: prefillFreshTps(p, i) })) },
           ]
         : [],
     });
     const promptSplitCard = el("div", { style: "margin-top:12px" }, [
       chartCard("Prompt Token Throughput: Prefix Cache vs Prefill Compute", promptSplitHost),
     ]);
-    pageNode.appendChild(makeSection("s-latency", "Latency · Server & Stage Breakdown", "Server-side latency percentiles, stage times, and prompt source split", el("div", null, [latKpis, latChartsGrid, promptSplitCard])));
+    const latBanner = !avail
+      ? el("div", { className: "stage-info-note", style: "margin-bottom:10px", textContent: unavailableMsg })
+      : null;
+    pageNode.appendChild(makeSection("s-latency", "Latency · Server & Stage Breakdown", "Server-side latency percentiles, stage times, and prompt source split", el("div", null, [latBanner, latKpis, latChartsGrid, promptSplitCard])));
+
+    // 2b. #s-ttft-decomp · TTFT Stage Decomposition
+    const decompView = buildOfflineTtftDecomposition(f, slbView, st, cs);
+    const decompChildren = [];
+    if (decompView.legacyFallbackNotice) {
+      decompChildren.push(el("div", { className: "stage-info-note", textContent: decompView.legacyFallbackNotice }));
+    }
+    if (decompView.caveat) {
+      decompChildren.push(el("div", { className: "stage-info-note", textContent: decompView.caveat }));
+    }
+    if (decompView.available && decompView.activeSlice) {
+      const s0 = decompView.activeSlice;
+      const barSegments = (decompView.segDefs || []).map((def) => ({
+        key: def.key,
+        label: def.label,
+        value: isFiniteMetric(s0[def.key]) ? Number(s0[def.key]) : 0,
+        color: def.color,
+        opacity: def.opacity,
+      }));
+      const stagesSum = barSegments.reduce((acc, item) => acc + Math.max(0, Number(item.value || 0)), 0);
+      const isSkewed = isFiniteMetric(s0.ttft_skew_ms) && s0.ttft_skew_ms < 0;
+      const decompGwLabel = stageDisplayLabel("gateway_overhead", decompView.source, decompView.isRoleSeparatedPd, {
+        gatewayAttributionMode: decompView.gatewayAttributionMode || s0.gateway_attribution_mode,
+        decompositionVersion: decompView.decompositionVersion,
+      });
+      if (s0.server_ttft_clamped && !String(decompView.caveat || "").includes("10 s")) {
+        decompChildren.push(
+          el("div", {
+            className: "stage-shift-note",
+            textContent: `Server TTFT quantile hit the 10 s Prometheus histogram ceiling; ${decompGwLabel} is omitted. See Mean slice for unclamped exact additive attribution.`,
+          })
+        );
+      }
+      if (isSkewed) {
+        decompChildren.push(
+          el("div", {
+            className: "stage-shift-note",
+            textContent: `Measured stage sum (${msFmt(stagesSum)}) exceeds Client TTFT (${msFmt(s0.client_ttft_ms)}) by ${msFmt(Math.abs(s0.ttft_skew_ms))} due to scrape-window skew; ${decompGwLabel} is set to 0 ms without rescaling.`,
+          })
+        );
+      }
+      if (decompView.isRoleSeparatedPd && isFiniteMetric(decompView.pdOffloadRatio) && decompView.pdOffloadRatio < 0.999) {
+        decompChildren.push(
+          el("div", {
+            className: "stage-info-note",
+            textContent: `Disaggregated remote prefill offload ratio α = ${pct(decompView.pdOffloadRatio * 100)} (${num(decompView.pdOffloadRatio)}): Prefill Queue, Prefill Execution, ${isFiniteMetric(s0.prefill_api_overhead_ms) ? "Prefill API & HTTP Overhead, " : ""}and KV Transfer (NIXL) in the additive Mean bar are weighted by α.`,
+          })
+        );
+      }
+      if (s0.slice_note) {
+        decompChildren.push(el("div", { className: "stage-info-note", textContent: s0.slice_note }));
+      }
+      const barTitleText = decompView.activeSliceKey === "mean"
+        ? "Mean TTFT Attribution (Exact Additive _sum / _count)"
+        : `${decompView.activeSliceKey.toUpperCase()} TTFT Stage Estimates (Non-Additive)`;
+      const barTotalText = isSkewed && isFiniteMetric(s0.client_ttft_ms)
+        ? `Stages Sum: ${msFmt(stagesSum)} (Client TTFT: ${msFmt(s0.client_ttft_ms)})`
+        : (isFiniteMetric(s0.client_ttft_ms) && decompView.activeSliceKey === "mean" && Math.abs(stagesSum - s0.client_ttft_ms) > 0.05
+            ? `Stages Sum: ${msFmt(stagesSum)} (Client TTFT: ${msFmt(s0.client_ttft_ms)})`
+            : `Total: ${msFmt(stagesSum)}`);
+      const barNoteText = [
+        isFiniteMetric(s0.client_ttft_ms) ? `Client TTFT: ${msFmt(s0.client_ttft_ms)}` : null,
+        isSkewed ? `Skew: ${msFmt(s0.ttft_skew_ms)} (unscaled engine means)` : null,
+        s0.slice_note || null,
+      ].filter(Boolean).join(" · ");
+      const hbarPanel = el("div", { className: "hbar-panel" }, [
+        el("div", { className: "ttft-bar-head" }, [
+          el("span", { textContent: barTitleText }),
+          el("span", { className: "ttft-bar-total", textContent: barTotalText }),
+        ]),
+        HorizontalStackedBar({
+          segments: barSegments,
+          totalValue: stagesSum,
+          formatValue: msFmt,
+          unitLabel: "",
+          headerText: s0.label || barTitleText,
+          totalText: barTotalText,
+          noteText: barNoteText,
+        }),
+        renderHbarLegend(barSegments),
+      ]);
+      decompChildren.push(hbarPanel);
+
+      const pillSpecs = barSegments.map((seg) => ({
+        key: seg.key,
+        label: seg.label,
+        val: seg.value,
+        sharePct: stagesSum > 0 ? round1Offline((seg.value / stagesSum) * 100) : null,
+      }));
+      if (pillSpecs.length) {
+        const sliceLabelUpper = decompView.activeSliceKey === "mean" ? "Mean" : decompView.activeSliceKey.toUpperCase();
+        decompChildren.push(
+          el("div", { className: "stage-share-grid", style: "margin-top:10px" }, pillSpecs.map((item) =>
+            el("div", { className: "stage-share-card" }, [
+              el("div", { className: "kpi-label" }, [
+                el("span", { textContent: item.label }),
+                helpBadge(item.label),
+              ]),
+              el("div", { className: "stage-share-val", textContent: msFmt(item.val) }),
+              el("div", {
+                className: "stage-share-meta",
+                textContent: item.sharePct !== null ? `${pct(item.sharePct)} of ${sliceLabelUpper} TTFT` : `${sliceLabelUpper} TTFT`,
+              }),
+            ])
+          ))
+        );
+      }
+
+      if (Array.isArray(decompView.marginalQuantiles) && decompView.marginalQuantiles.length > 0) {
+        const qCols = ["min", "p50", "mean", "p90", "p99", "max"];
+        const qTable = el("table", { className: "ttft-quantiles-table" }, [
+          el("thead", null, [
+            el("tr", null, [
+              el("th", null, "Component"),
+              ...qCols.map((c) => el("th", { className: "num", textContent: c.toUpperCase() })),
+            ]),
+          ]),
+          el("tbody", null, decompView.marginalQuantiles.map((row) =>
+            el("tr", null, [
+              el("td", null, [
+                el("span", { textContent: row.label || row.id || row.key || "" }),
+                row.conditional_offload
+                  ? el("span", { className: "ttft-cond-tag", textContent: "(offloaded reqs)" })
+                  : null,
+              ]),
+              ...qCols.map((c) => {
+                const v = row[`${c}_ms`];
+                return el("td", { className: "num", textContent: isFiniteMetric(v) ? msFmt(v) : "—" });
+              }),
+            ])
+          )),
+        ]);
+        decompChildren.push(
+          el("div", { className: "ttft-quantiles-card" }, [
+            el("div", { className: "ttft-quantiles-head" }, [
+              el("span", { textContent: "Measured Component Quantiles (Non-Additive Reference)" }),
+              helpBadge("Measured Component Quantiles"),
+            ]),
+            el("div", {
+              className: "ttft-quantiles-caption",
+              textContent: "Stacked bar shows exact additive Mean (_sum / _count). Marginal quantiles below are measured independently per component and are not additive across stages.",
+            }),
+            el("div", { className: "table-wrap" }, [qTable]),
+          ])
+        );
+      }
+    } else {
+      decompChildren.push(
+        el("div", {
+          className: "empty-note",
+          textContent: decompView.reason || "TTFT stage breakdown requires serving engine stage histograms.",
+        })
+      );
+    }
+    const decompSub = (decompView.segDefs && decompView.segDefs.length)
+      ? decompView.segDefs.map((d) => d.label).join(" + ")
+      : (decompView.source === "pd_pooled_fallback"
+          ? "EPP Scheduling + NIXL KV Transfer + P/D Engine & Gateway TTFT"
+          : "Sequential non-overlapping wall-clock stages of Mean TTFT");
+    pageNode.appendChild(makeSection("s-ttft-decomp", "TTFT Stage Decomposition", decompSub, el("div", null, decompChildren)));
+
+    // 2c. #s-saturation · Per-Role Saturation Timeline
+    const tlHost = el("div", { className: "sat-timeline-host" });
+    const tlControls = el("div", { className: "stage-controls" });
+    const { warmupEnd, drainStart } = resolveRunPhaseBoundaries(d);
+    pageNode.appendChild(
+      makeSection(
+        "s-saturation",
+        "Per-Role Saturation Timeline",
+        "Quantitative per-role running/waiting requests, KV cache usage, and saturation state breakdown",
+        tlHost,
+        tlControls
+      )
+    );
+    const { runTotalRequests, runFailedRequests } = resolveTimelineRunCounts(d, f.timeline_buckets || []);
+    ForensicsTimelineSVG(tlHost, f.timeline_buckets || [], {
+      warmupEnd,
+      drainStart,
+      controlsHost: tlControls,
+      runTotalRequests,
+      runFailedRequests,
+    });
 
     // 3. #s-engine · Engine · vLLM
     const engPrefillSeries = srvPts.map((p, i) => isDisaggregated
@@ -9759,15 +15129,15 @@
       series: srvPts.length
         ? (hasDisaggRoles
             ? [
-                { label: "Prefill Running", color: PALETTE[0], points: srvPts.map((p, i) => ({ x: p._t, y: roleLookup.at(p, i).prefill_running_requests })) },
-                { label: "Decode Running", color: PALETTE[1], points: srvPts.map((p, i) => ({ x: p._t, y: roleLookup.at(p, i).decode_running_requests })) },
-                { label: "Prefill Waiting", color: PALETTE[2], dashed: true, points: srvPts.map((p, i) => ({ x: p._t, y: roleLookup.at(p, i).prefill_waiting_requests })) },
-                { label: "Decode Waiting", color: PALETTE[4], dashed: true, points: srvPts.map((p, i) => ({ x: p._t, y: roleLookup.at(p, i).decode_waiting_requests })) },
+                { label: "Prefill Running", color: linePal[0], points: srvPts.map((p, i) => ({ x: p._t, y: roleLookup.at(p, i).prefill_running_requests })) },
+                { label: "Decode Running", color: linePal[1], points: srvPts.map((p, i) => ({ x: p._t, y: roleLookup.at(p, i).decode_running_requests })) },
+                { label: "Prefill Waiting", color: linePal[2], dashed: true, points: srvPts.map((p, i) => ({ x: p._t, y: roleLookup.at(p, i).prefill_waiting_requests })) },
+                { label: "Decode Waiting", color: linePal[3], dashed: true, points: srvPts.map((p, i) => ({ x: p._t, y: roleLookup.at(p, i).decode_waiting_requests })) },
               ]
             : [
-                { label: "vLLM Running Requests", color: PALETTE[0], points: srvPts.map((p) => ({ x: p._t, y: p.running_requests })) },
-                { label: "vLLM Waiting Requests", color: PALETTE[2], points: srvPts.map((p) => ({ x: p._t, y: p.waiting_requests ?? p.queue_depth })) },
-                { label: "EPP In-Flight", color: PALETTE[1], dashed: true, points: srvPts.map((p) => ({ x: p._t, y: p.epp_running_requests ?? p.epp_inflight_requests })) },
+                { label: "vLLM Running Requests", color: linePal[0], points: srvPts.map((p) => ({ x: p._t, y: p.running_requests })) },
+                { label: "vLLM Waiting Requests", color: linePal[1], points: srvPts.map((p) => ({ x: p._t, y: p.waiting_requests ?? p.queue_depth })) },
+                { label: "EPP In-Flight", color: linePal[2], dashed: true, points: srvPts.map((p) => ({ x: p._t, y: p.epp_running_requests ?? p.epp_inflight_requests })) },
               ])
         : [],
     });
@@ -9775,8 +15145,8 @@
       emptyText: unavailableMsg,
       series: srvPts.length
         ? [
-            { label: "Prefill (tok/s)", color: PALETTE[1], points: srvPts.map((p, i) => ({ x: p._t, y: engPrefillSeries[i] })) },
-            { label: "Decode (tok/s)", color: PALETTE[0], points: srvPts.map((p, i) => ({ x: p._t, y: engDecodeSeries[i] })) },
+            { label: "Prefill (tok/s)", color: linePal[0], points: srvPts.map((p, i) => ({ x: p._t, y: engPrefillSeries[i] })) },
+            { label: "Decode (tok/s)", color: linePal[1], points: srvPts.map((p, i) => ({ x: p._t, y: engDecodeSeries[i] })) },
           ]
         : [],
     });
@@ -9785,8 +15155,8 @@
       emptyText: "vLLM TPOT over time unavailable.",
       series: srvPts.some((p) => isFiniteMetric(p.vllm_tpot_p50_ms) || isFiniteMetric(p.vllm_tpot_p90_ms))
         ? [
-            { label: "TPOT P50 (ms/tok)", color: PALETTE[0], points: srvPts.map((p) => ({ x: p._t, y: p.vllm_tpot_p50_ms })) },
-            { label: "TPOT P90 (ms/tok)", color: PALETTE[1], dashed: true, points: srvPts.map((p) => ({ x: p._t, y: p.vllm_tpot_p90_ms })) },
+            { label: "TPOT P50 (ms)", color: linePal[0], points: srvPts.map((p) => ({ x: p._t, y: p.vllm_tpot_p50_ms })) },
+            { label: "TPOT P90 (ms)", color: linePal[1], dashed: true, points: srvPts.map((p) => ({ x: p._t, y: p.vllm_tpot_p90_ms })) },
           ]
         : [],
     });
@@ -9794,9 +15164,9 @@
     const tokenFlowData = deriveTokenFlowData(st, cs, d.sessions_summary || {}, srvPts, summary, derived, engDurationSec, engStepSec, isDisaggregated, roleSourcesData);
     const tokenFlowSegs = tokenFlowData
       ? [
-          { label: "Local Prefix Cache", value: tokenFlowData.cached_tokens, color: PALETTE[1] },
-          { label: "Recomputed Prefix", value: tokenFlowData.recomputed_tokens, color: PALETTE[2] },
-          { label: "Uncached Prompt", value: tokenFlowData.cold_new_tokens, color: PALETTE[0] },
+          { label: "Local Prefix Cache", value: tokenFlowData.cached_tokens, color: pal[0] },
+          { label: "Recomputed Prefix", value: tokenFlowData.recomputed_tokens, color: pal[1] },
+          { label: "Uncached Prompt", value: tokenFlowData.cold_new_tokens, color: pal[2] },
         ]
       : [];
     const tokenFlowHost = el("div", { className: "hbar-panel" }, [
@@ -9827,8 +15197,8 @@
     const promptPerReqData = derivePromptTokensPerReqData(cs, summary, derived, tokenFlowData, isDisaggregated, roleSourceMetrics.prefillAvoidedPct);
     const promptPerReqSegs = promptPerReqData
       ? [
-          { label: "Prefix Cache", value: promptPerReqData.mean_cached_tokens, color: PALETTE[1] },
-          { label: "Prefill Compute", value: promptPerReqData.mean_computed_tokens, color: PALETTE[2] },
+          { label: "Prefix Cache", value: promptPerReqData.mean_cached_tokens, color: pal[0] },
+          { label: "Prefill Compute", value: promptPerReqData.mean_computed_tokens, color: pal[1] },
         ]
       : [];
     const promptPerReqHost = el("div", { className: "hbar-panel" }, [
@@ -9857,9 +15227,9 @@
     ]);
 
     const roleSourceLegend = [
-      { label: "Local Prefix Cache", color: PALETTE[1] },
-      { label: "External KV Transfer", color: PALETTE[3] },
-      { label: "Prefill Compute", color: PALETTE[2] },
+      { label: "Local Prefix Cache", color: pal[0] },
+      { label: "External KV Transfer", color: pal[1] },
+      { label: "Prefill Compute", color: pal[2] },
     ];
     const roleSourceHost = el("div", { className: "hbar-panel" }, [
       el("div", { className: "chart-subtitle", textContent: "Local Prefix Cache · External KV Transfer · Prefill Compute" }),
@@ -9877,9 +15247,9 @@
                   totalText: `${intFmt(row.total_tokens)} tok`,
                   compact: true,
                   segments: [
-                    { label: "Local Prefix Cache", value: row.local_cache_tokens, color: PALETTE[1] },
-                    { label: "External KV Transfer", value: row.external_kv_tokens, color: PALETTE[3] },
-                    { label: "Prefill Compute", value: row.local_compute_tokens, color: PALETTE[2] },
+                    { label: "Local Prefix Cache", value: row.local_cache_tokens, color: pal[0] },
+                    { label: "External KV Transfer", value: row.external_kv_tokens, color: pal[1] },
+                    { label: "Prefill Compute", value: row.local_compute_tokens, color: pal[2] },
                   ],
                 }),
                 el("span", { className: "role-src-meta", textContent: `${intFmt(row.total_tokens)} tok · Prefill Compute ${pct(freshPct)}` }),
@@ -9922,7 +15292,7 @@
               "vLLM TPOT over Time",
               engTpotHost,
               null,
-              el("span", { className: "chart-subtitle", textContent: "Server TPOT P50 and P90 (ms/tok); falls back to vLLM ITL when TPOT histogram is absent" })
+              el("span", { className: "chart-subtitle", textContent: "Server TPOT P50 and P90 (ms); falls back to vLLM ITL when TPOT histogram is absent" })
             ),
           ]),
           el("div", { className: "grid-2", style: "margin-top:12px" }, [
@@ -9974,12 +15344,12 @@
         || (isDisaggregated && (isFiniteMetric(roleLookup.at(p, i).decode_request_rate_rps) || isFiniteMetric(roleLookup.at(p, i).prefill_request_rate_rps)))
       )
         ? [
-            { label: "EPP In-Flight (req)", color: PALETTE[3], points: srvPts.map((p) => ({ x: p._t, y: p.epp_inflight_requests ?? p.router_running_requests })) },
-            { label: "EPP Request Rate (req/s)", axis: "right", color: PALETTE[0], points: srvPts.map((p) => ({ x: p._t, y: p.router_request_rate_rps ?? p.router_scheduler_attempt_rate_rps })) },
+            { label: "EPP In-Flight (req)", color: linePal[0], points: srvPts.map((p) => ({ x: p._t, y: p.epp_inflight_requests ?? p.router_running_requests })) },
+            { label: "EPP Request Rate (req/s)", axis: "right", color: linePal[1], points: srvPts.map((p) => ({ x: p._t, y: p.router_request_rate_rps ?? p.router_scheduler_attempt_rate_rps })) },
             {
               label: "vLLM Request Rate (req/s)",
               axis: "right",
-              color: PALETTE[1],
+              color: linePal[2],
               dashed: true,
               points: srvPts.map((p, i) => ({
                 x: p._t,
@@ -10001,10 +15371,10 @@
       emptyText: "EPP scheduling & plugin latency series unavailable.",
       series: hasLoadLatSeries
         ? [
-            { label: "EPP Scheduling P50 (ms)", color: PALETTE[0], points: srvPts.map((p) => ({ x: p._t, y: p.router_scheduler_latency_p50_ms ?? p.router_scheduler_e2e_p50_ms })) },
-            { label: "EPP Scheduling P90 (ms)", color: PALETTE[1], dashed: true, points: srvPts.map((p) => ({ x: p._t, y: p.router_scheduler_latency_p90_ms ?? p.router_scheduler_e2e_p90_ms })) },
-            { label: "EPP Plugin P50 (ms)", color: PALETTE[2], points: srvPts.map((p) => ({ x: p._t, y: p.router_plugin_latency_p50_ms ?? p.plugin_duration_p50_ms })) },
-            { label: "EPP Plugin P90 (ms)", color: PALETTE[4], dashed: true, points: srvPts.map((p) => ({ x: p._t, y: p.router_plugin_latency_p90_ms ?? p.plugin_duration_p90_ms })) },
+            { label: "EPP Scheduling P50 (ms)", color: linePal[0], points: srvPts.map((p) => ({ x: p._t, y: p.router_scheduler_latency_p50_ms ?? p.router_scheduler_e2e_p50_ms })) },
+            { label: "EPP Scheduling P90 (ms)", color: linePal[1], dashed: true, points: srvPts.map((p) => ({ x: p._t, y: p.router_scheduler_latency_p90_ms ?? p.router_scheduler_e2e_p90_ms })) },
+            { label: "EPP Plugin P50 (ms)", color: linePal[2], points: srvPts.map((p) => ({ x: p._t, y: p.router_plugin_latency_p50_ms ?? p.plugin_duration_p50_ms })) },
+            { label: "EPP Plugin P90 (ms)", color: linePal[3], dashed: true, points: srvPts.map((p) => ({ x: p._t, y: p.router_plugin_latency_p90_ms ?? p.plugin_duration_p90_ms })) },
           ]
         : [],
     });
@@ -10055,6 +15425,111 @@
       )
     );
 
+    // 4b. #s-routing · EPP Predicted vs vLLM Actual Prefix Cache Hit Rate
+    const rvc = f.routing_vs_cache || {};
+    const rHost = el("div", { className: "chart-box" });
+    const rSeries = Array.isArray(rvc.series) && rvc.series.length
+      ? rvc.series
+      : srvPts
+          .map((p, idx) => {
+            const rp = roleLookup.at(p, idx);
+            const eppHit = p.router_input_token_rate_tps > 0 && Number.isFinite(p.router_cached_token_rate_tps)
+              ? Math.min(100, Math.max(0, (p.router_cached_token_rate_tps / p.router_input_token_rate_tps) * 100))
+              : null;
+            const vllmHit = isDisaggregated ? firstFinite(rp.prefill_prefix_cache_hit_percent, hitPctFromPoint(p)) : hitPctFromPoint(p);
+            return {
+              t: p._t,
+              epp_hit_pct: eppHit,
+              vllm_hit_pct: vllmHit,
+            };
+          })
+          .filter((pt) => pt.epp_hit_pct !== null || pt.vllm_hit_pct !== null);
+    const sEppExpectedHit = firstFinite(rvc.epp_expected_hit_pct, derived.avoided_prefill_ratio);
+    const sVllmActualHit = (isDisaggregated && rvc.role_scope !== "prefill")
+      ? (podStatMean(sbr.prefill, "prefix_cache_hit_percent")
+          ?? (isPdCanonical ? hitPctFromSummary(summary) : roleSourceMetrics.prefillAvoidedPct)
+          ?? firstFinite(roleSum.prefill && roleSum.prefill.prefix_cache_hit_percent)
+          ?? firstFinite(rvc.vllm_actual_hit_pct))
+      : firstFinite(rvc.vllm_actual_hit_pct);
+    const sGapPct = (isDisaggregated && rvc.role_scope !== "prefill" && sEppExpectedHit !== null && sVllmActualHit !== null)
+      ? (sEppExpectedHit - sVllmActualHit)
+      : firstFinite(rvc.gap_pct);
+    const rSub = sEppExpectedHit !== null || sVllmActualHit !== null
+      ? `EPP predicted: ${pct(sEppExpectedHit)} | vLLM actual: ${pct(sVllmActualHit)} | Prediction gap: ${pct(sGapPct)}`
+      : "EPP predicted prefix cache hit rate (%) vs vLLM actual prefix cache hit rate (%)";
+    const routingKpis = (sEppExpectedHit !== null || sVllmActualHit !== null)
+      ? el("div", { className: "grid-kpis", style: "margin-bottom:12px" }, [
+          kpiTile("EPP Predicted", pct(sEppExpectedHit)),
+          kpiTile("vLLM Actual", pct(sVllmActualHit)),
+          kpiTile("Prediction Gap", pct(sGapPct)),
+        ])
+      : null;
+    LineBandChart(rHost, {
+      emptyText: "EPP vs vLLM prefix-cache comparison requires EPP and vLLM cache telemetry.",
+      yMin: 0,
+      yMax: 100,
+      series: rSeries.length
+        ? [
+            { label: "EPP Predicted Prefix Cache Hit Rate (%)", points: rSeries.map((p) => ({ x: p.t, y: clampPct(p.epp_hit_pct) })) },
+            { label: "vLLM Actual Prefix Cache Hit Rate (%)", points: rSeries.map((p) => ({ x: p.t, y: clampPct(p.vllm_hit_pct) })) },
+          ]
+        : [],
+    });
+    pageNode.appendChild(
+      makeSection(
+        "s-routing",
+        "EPP Predicted vs vLLM Actual Prefix Cache Hit Rate",
+        rSub,
+        el("div", null, [routingKpis, rHost])
+      )
+    );
+
+    // 4c. #s-pods · Per-Pod Load Skew
+    const skew = f.pod_skew || {};
+    const pods = skew.pods || cleanedPods.filter((p) => effectiveReportPodRole(p) !== "epp");
+    const hasPodRps = pods.some((r) => isFiniteMetric(podStatMean(r, "request_rate_rps") ?? r.avg_request_rate_rps));
+    const podBarItems = hasPodRps
+      ? pods.map((r) => {
+          const rps = podStatMean(r, "request_rate_rps") ?? firstFinite(r.avg_request_rate_rps) ?? 0;
+          return {
+            label: String(r.pod || r.name || "pod"),
+            segments: [{ label: "Request Rate (req/s)", value: Math.max(0, rps), color: pal[0] }],
+          };
+        })
+      : [];
+    const podBarHost = hasPodRps ? el("div", { className: "chart-box", style: "margin-bottom:12px" }) : null;
+    if (podBarHost) {
+      StackedBarAreaChart(podBarHost, {
+        grouped: false,
+        yLabel: "req/s",
+        items: podBarItems,
+      });
+    }
+    const skewBody = pods.length
+      ? el("div", null, [
+          el("div", { className: "kpi-sub th-inner", style: "margin-bottom:8px" }, [
+            el("span", { textContent: `Load skew ratio (max / mean): ${num(skew.skew_ratio, 2)}x` }),
+            helpBadge("Load skew ratio (max / mean)"),
+          ]),
+          podBarHost ? chartCard("Per-Pod Request Rate", podBarHost) : null,
+          makeSortableTable(
+            [
+              { key: "pod", label: "Pod" },
+              { key: "role", label: "Role" },
+              ...(hasPodRps
+                ? [{ key: "request_rate_rps", label: "Req/s", num: true, getter: (r) => podStatMean(r, "request_rate_rps") ?? r.avg_request_rate_rps, format: (v) => num(v, 2) }]
+                : []),
+              { key: "avg_running", label: "Running", num: true, getter: (r) => r.running_mean ?? r.avg_running ?? (r.running_requests && r.running_requests.mean), format: (v) => num(v, 1) },
+              { key: "peak_waiting", label: "Waiting", num: true, getter: (r) => r.waiting_mean ?? r.peak_waiting ?? (r.waiting_requests && r.waiting_requests.max), format: (v) => num(v, 1) },
+              { key: "peak_kv_cache_pct", label: "Peak KV Cache (%)", num: true, getter: (r) => r.kv_cache_peak_pct ?? r.peak_kv_cache_pct ?? (r.kv_cache_usage_percent && r.kv_cache_usage_percent.max), format: pct },
+              { key: "prefix_hit_pct", label: "Prefix Cache Hit Rate (%)", num: true, getter: (r) => r.prefix_cache_hit_pct ?? r.prefix_hit_pct ?? hitPctFromSummary(r), format: pct },
+            ],
+            pods
+          ),
+        ])
+      : el("div", { className: "empty-note", textContent: "Per-pod serving breakdown unavailable." });
+    pageNode.appendChild(makeSection("s-pods", "Per-Pod Load Skew", "Pod utilization balance across pool", skewBody));
+
     // 5. #s-cache · KV Cache (Capacity & Usage)
     const eng0 = cacheEngines[0] || {};
     const hbmCap = cacheConfig.hbm_capacity_tokens ?? eng0.kv_cache_size_tokens;
@@ -10091,12 +15566,12 @@
     const kvChartSeries = srvPts.length
       ? (isDisaggregated && (hasDecodeKv || hasPrefillKv)
           ? [
-              ...(hasDecodeKv ? [{ label: "Decode HBM KV Usage (%)", color: PALETTE[2], points: srvPts.map((p, i) => ({ x: p._t, y: decodeKvPoint(p, i) })) }] : []),
-              ...(hasPrefillKv ? [{ label: "Prefill HBM KV Usage (%)", color: PALETTE[1], points: srvPts.map((p, i) => ({ x: p._t, y: prefillKvPoint(p, i) })) }] : []),
+              ...(hasDecodeKv ? [{ label: "Decode HBM KV Usage (%)", color: linePal[0], points: srvPts.map((p, i) => ({ x: p._t, y: decodeKvPoint(p, i) })) }] : []),
+              ...(hasPrefillKv ? [{ label: "Prefill HBM KV Usage (%)", color: linePal[hasDecodeKv ? 1 : 0], points: srvPts.map((p, i) => ({ x: p._t, y: prefillKvPoint(p, i) })) }] : []),
             ]
           : [{
               label: "HBM KV Cache Usage (%)",
-              color: PALETTE[2],
+              color: linePal[0],
               points: srvPts.map((p) => ({
                 x: p._t,
                 y: clampPct(isFiniteMetric(p.kv_cache_usage_percent) ? p.kv_cache_usage_percent : p.gpu_cache_usage_percent),
@@ -10140,9 +15615,9 @@
       ]);
     };
     const kvTierPills = el("div", { className: "kv-tier-grid" }, [
-      makeTierPill("HBM", PALETTE[0], tierData.meanShares.hbm, tierData.meanUsage.hbm, tierData.configured.hbm),
-      makeTierPill("Host Memory", PALETTE[1], tierData.meanShares.host, tierData.meanUsage.host, tierData.configured.host),
-      makeTierPill("NVMe", PALETTE[2], tierData.meanShares.nvme, tierData.meanUsage.nvme, tierData.configured.nvme),
+      makeTierPill("HBM", pal[0], tierData.meanShares.hbm, tierData.meanUsage.hbm, tierData.configured.hbm),
+      makeTierPill("Host Memory", pal[1], tierData.meanShares.host, tierData.meanUsage.host, tierData.configured.host),
+      makeTierPill("NVMe", pal[2], tierData.meanShares.nvme, tierData.meanUsage.nvme, tierData.configured.nvme),
     ]);
     const kvTierChartHost = el("div", { className: "chart-box" });
     StackedAreaChart(kvTierChartHost, {
@@ -10153,9 +15628,9 @@
       yUnit: "%",
       series: tierData.points.length
         ? [
-            { label: "HBM", color: PALETTE[0], points: tierData.points.map((pt) => ({ x: pt.x, y: pt.hbm_share_pct })) },
-            { label: "Host Memory (Offload)", color: PALETTE[1], points: tierData.points.map((pt) => ({ x: pt.x, y: pt.host_share_pct })) },
-            { label: "NVMe (Offload)", color: PALETTE[2], points: tierData.points.map((pt) => ({ x: pt.x, y: pt.nvme_share_pct })) },
+            { label: "HBM", color: pal[0], points: tierData.points.map((pt) => ({ x: pt.x, y: pt.hbm_share_pct })) },
+            { label: "Host Memory (Offload)", color: pal[1], points: tierData.points.map((pt) => ({ x: pt.x, y: pt.host_share_pct })) },
+            { label: "NVMe (Offload)", color: pal[2], points: tierData.points.map((pt) => ({ x: pt.x, y: pt.nvme_share_pct })) },
           ]
         : [],
     });
@@ -10317,10 +15792,10 @@
       yUnit: "%",
       series: hasHitStack
         ? [
-            { label: "Local Prefix Cache (%)", color: PALETTE[0], points: hitStackPts.map((pt) => ({ x: pt.x, y: pt.prefixHit })) },
-            { label: "External KV Transfer (%)", color: PALETTE[3], points: hitStackPts.map((pt) => ({ x: pt.x, y: pt.extHit })) },
-            { label: "Recomputed Prefix (%)", color: PALETTE[2], points: hitStackPts.map((pt) => ({ x: pt.x, y: pt.recomputedPct })) },
-            { label: "Uncached Prompt (%)", color: PALETTE[4], points: hitStackPts.map((pt) => ({ x: pt.x, y: pt.coldNewPct })) },
+            { label: "Local Prefix Cache (%)", color: pal[0], points: hitStackPts.map((pt) => ({ x: pt.x, y: pt.prefixHit })) },
+            { label: "External KV Transfer (%)", color: pal[1], points: hitStackPts.map((pt) => ({ x: pt.x, y: pt.extHit })) },
+            { label: "Recomputed Prefix (%)", color: pal[2], points: hitStackPts.map((pt) => ({ x: pt.x, y: pt.recomputedPct })) },
+            { label: "Uncached Prompt (%)", color: pal[3], points: hitStackPts.map((pt) => ({ x: pt.x, y: pt.coldNewPct })) },
           ]
         : [],
     });
@@ -10329,23 +15804,145 @@
       yUnit: "tok/s",
       series: hasSrcTokSeries
         ? [
-            { label: "Local Prefix Cache", color: PALETTE[1], points: srvPts.map((p, i) => ({ x: p._t, y: prefillLocalCacheTps(p, i) })) },
-            { label: "External KV Transfer", color: PALETTE[3], points: srvPts.map((p, i) => ({ x: p._t, y: prefillExtTps(p, i) })) },
-            { label: "Prefill Compute", color: PALETTE[2], points: srvPts.map((p, i) => ({ x: p._t, y: prefillFreshTps(p, i) })) },
+            { label: "Local Prefix Cache", color: pal[0], points: srvPts.map((p, i) => ({ x: p._t, y: prefillLocalCacheTps(p, i) })) },
+            { label: "External KV Transfer", color: pal[1], points: srvPts.map((p, i) => ({ x: p._t, y: prefillExtTps(p, i) })) },
+            { label: "Prefill Compute", color: pal[2], points: srvPts.map((p, i) => ({ x: p._t, y: prefillFreshTps(p, i) })) },
           ]
         : [],
     });
+    // #s-cache-turns inside #s-kvreuse (deduplicated against Prompt Token Sources over Time)
+    const sessionsSummary = d.sessions_summary || {};
+    const turnCacheStats = (f.cache_behavior && f.cache_behavior.follow_up_turns)
+      || sessionsSummary.followup_turn_stats
+      || sessionsSummary.follow_up_turns
+      || sessionsSummary.turn_cache_summary
+      || null;
+    let bCachedTps;
+    let bFreshTps;
+    if (isDisaggregated) {
+      const pLocalCache = localCacheTpsMean
+        ?? (rvc.role_scope === "prefill" ? firstFinite(rvc.engine_cached_tok_s) : null)
+        ?? firstFinite(f.cache_behavior && f.cache_behavior.cached_tps)
+        ?? 0;
+      const pExtKv = podStatMean(sbr.prefill, "engine_prompt_external_tps")
+        ?? firstFinite(roleSum.prefill && roleSum.prefill.engine_prompt_external_tps)
+        ?? meanOfRoleSeries(roleSeries, "prefill_engine_prompt_external_tps")
+        ?? 0;
+      const pFresh = freshComputeTpsMean
+        ?? firstFinite(rvc.engine_fresh_tok_s, f.cache_behavior && f.cache_behavior.fresh_tps)
+        ?? 0;
+      const pRecomp = recompTpsMean ?? firstFinite(rvc.engine_recomputed_tok_s) ?? 0;
+      bCachedTps = Math.max(0, pLocalCache) + Math.max(0, pExtKv);
+      bFreshTps = Math.max(0, pFresh) + Math.max(0, pRecomp);
+    } else {
+      bCachedTps = Math.max(0, firstFinite(rvc.engine_cached_tok_s, localCacheTpsMean, f.cache_behavior && f.cache_behavior.cached_tps) ?? 0)
+        + Math.max(0, firstFinite(externalCachedTpsMean, f.cache_behavior && f.cache_behavior.external_cached_tps) ?? 0);
+      bFreshTps = Math.max(0, firstFinite(rvc.engine_fresh_tok_s, freshComputeTpsMean, f.cache_behavior && f.cache_behavior.fresh_tps, derived.recomputed_token_rate_tps) ?? 0)
+        + Math.max(0, firstFinite(rvc.engine_recomputed_tok_s) ?? 0);
+    }
+    const hasPromptBreakdown = bCachedTps > 0 || bFreshTps > 0;
+    const emptyTurnMsg = rvc.turn_cache_note || "Per-turn follow-up breakdown requires a session-bearing trace (e.g. BailianTrace).";
+    let promptSummaryOrChart = null;
+    if (hasSrcTokSeries) {
+      if (hasPromptBreakdown) {
+        promptSummaryOrChart = el("div", { className: "compact-summary-strip", "data-prompt-summary-strip": "true" }, [
+          el("div", { className: "kpi-label" }, [
+            el("span", { textContent: "Prefix Cache vs Prefill Compute" }),
+            helpBadge("Prefix Cache vs Prefill Compute"),
+          ]),
+          el("div", { className: "stat-strip" }, [
+            el("span", { className: "stat-strip-item" }, ["Prefix Cache: ", el("strong", { textContent: `${num(bCachedTps, 1)} tok/s` })]),
+            el("span", { className: "stat-strip-item" }, ["Prefill Compute: ", el("strong", { textContent: `${num(bFreshTps, 1)} tok/s` })]),
+            el("span", { className: "stat-strip-item" }, ["Total: ", el("strong", { textContent: `${num(bCachedTps + bFreshTps, 1)} tok/s` })]),
+          ]),
+        ]);
+      }
+    } else {
+      const turnsHost = el("div", { className: "chart-box" });
+      const tokenItems = hasPromptBreakdown
+        ? [
+            {
+              label: "Prompt Token Throughput",
+              tooltipTitle: "Prompt Token Throughput",
+              tooltipItems: [
+                { label: "Prefix Cache", color: pal[0], valueText: `${num(bCachedTps, 1)} tok/s` },
+                { label: "Prefill Compute", color: pal[1], valueText: `${num(bFreshTps, 1)} tok/s` },
+              ],
+              tooltipTotal: `${num(bCachedTps + bFreshTps, 1)} tok/s`,
+              segments: [
+                { label: "Prefix Cache", value: bCachedTps, color: pal[0] },
+                { label: "Prefill Compute", value: bFreshTps, color: pal[1] },
+              ],
+            },
+          ]
+        : [];
+      StackedBarAreaChart(turnsHost, { grouped: false, yLabel: "tok/s", emptyText: emptyTurnMsg, items: tokenItems });
+      promptSummaryOrChart = turnsHost;
+    }
+
+    const followUpAnalysisNode = sessionsSummary.available && turnCacheStats
+      ? el("div", { style: "margin-top:4px" }, [
+          el("div", { className: "kpi-label", style: "margin-bottom:6px" }, [
+            el("span", { textContent: "Multi-Turn Follow-up Analysis (turn > 1)" }),
+            helpBadge("Multi-Turn Follow-up Analysis (turn > 1)"),
+          ]),
+          el("div", { className: "stat-strip" }, [
+            el("span", { className: "stat-strip-item" }, [
+              "Follow-up turns: ",
+              el("strong", { textContent: intFmt(turnCacheStats.followup_count ?? turnCacheStats.count) }),
+              " ",
+              helpBadge("Follow-up turns"),
+            ]),
+            el("span", { className: "stat-strip-item" }, [
+              "Follow-up regression rate: ",
+              el("strong", { textContent: pct(turnCacheStats.followup_regression_pct ?? turnCacheStats.miss_rate_pct) }),
+              " ",
+              helpBadge("Follow-up regression rate"),
+            ]),
+            turnCacheStats.first_turn_ttft_p50_ms != null
+              ? el("span", { className: "stat-strip-item" }, [
+                  "Turn 1 TTFT P50: ",
+                  el("strong", { textContent: msFmt(turnCacheStats.first_turn_ttft_p50_ms) }),
+                  " ",
+                  helpBadge("Turn 1 TTFT P50"),
+                ])
+              : null,
+            (turnCacheStats.followup_ttft_p50_ms ?? turnCacheStats.p90_ttft_ms) != null
+              ? el("span", { className: "stat-strip-item" }, [
+                  "Follow-up TTFT P50: ",
+                  el("strong", { textContent: msFmt(turnCacheStats.followup_ttft_p50_ms ?? turnCacheStats.p90_ttft_ms) }),
+                  " ",
+                  helpBadge("Follow-up TTFT P50"),
+                ])
+              : null,
+          ]),
+        ])
+      : el("div", { className: "empty-note", style: "margin-top:6px", textContent: emptyTurnMsg });
+
+    const cacheTurnsCard = el("div", { id: "s-cache-turns", className: "turn-analysis-card", style: "margin-top:12px" }, [
+      el("div", { className: "section-head", style: "margin-bottom:4px" }, [
+        el("div", { className: "kpi-label" }, [
+          el("span", { textContent: "Multi-Turn Prefix Cache Reuse" }),
+          helpBadge("Multi-Turn Prefix Cache Reuse"),
+        ]),
+        el("span", { className: "section-sub", textContent: "Prompt token throughput (Prefix Cache vs Prefill Compute) and multi-turn cache misses" }),
+      ]),
+      promptSummaryOrChart,
+      followUpAnalysisNode,
+    ]);
+
     pageNode.appendChild(
       makeSection(
         "s-kvreuse",
-        "KV Reuse · Prefix Cache & Prompt Sources",
-        "Local Prefix Cache · External KV Transfer · Recomputed Prefix · Uncached Prompt (%) and prompt token sources",
+        "KV Reuse · Prefix Cache, Prompt Sources & Multi-Turn",
+        "Local Prefix Cache · External KV Transfer · Recomputed Prefix · Uncached Prompt (%) and multi-turn reuse",
         el("div", null, [
           reuseKpis,
           el("div", { className: "grid-2" }, [
             chartCard("Prefix Cache Hit Rate over Time", hitHost, null, el("span", { className: "chart-subtitle", textContent: "Local Prefix Cache · External KV Transfer · Recomputed Prefix · Uncached Prompt (%)" })),
             chartCard("Prompt Token Sources over Time", srcTokHost),
           ]),
+          cacheTurnsCard,
         ])
       )
     );
@@ -10385,14 +15982,25 @@
     const nixlRate = podStatMean(summary, "nixl_transfer_bytes_per_second");
     const nixlP95 = podStatMean(summary, "nixl_transfer_latency_p95_ms");
     const nixlFail = podStatMean(summary, "nixl_failed_transfer_rate_rps") ?? (isFiniteMetric(summary.nixl_num_failed_transfers) ? Number(summary.nixl_num_failed_transfers) : null);
+    const nixlRps = podStatMean(summary, "nixl_transfer_rate_rps");
+    const nixlLatMean = podStatMean(summary, "nixl_transfer_latency_mean_ms") ?? podStatMean(summary, "nixl_transfer_latency_p50_ms");
+    const nixlExp = podStatMean(summary, "nixl_expired_request_rate_rps") ?? (isFiniteMetric(summary.nixl_num_kv_expired_reqs) ? Number(summary.nixl_num_kv_expired_reqs) : null);
+    const nixlEffBwGbps = (nixlRate !== null && nixlRate > 0 && nixlRps !== null && nixlRps >= 0.01 && nixlLatMean !== null && nixlLatMean >= 0.05)
+      ? ((nixlRate * 8) / (nixlRps * (nixlLatMean / 1000.0))) / 1e9
+      : null;
+    const nixlPayloadMb = (nixlRate !== null && nixlRate >= 0 && nixlRps !== null && nixlRps >= 0.01)
+      ? (nixlRate / nixlRps) / 1e6
+      : null;
     const hasNixlSeries = srvPts.some((p) => isFiniteMetric(p.nixl_transfer_bytes_per_second ?? p.nixl_bytes_per_second));
-    const hasNixlMetrics = nixlRate !== null || nixlP95 !== null || nixlFail !== null || hasNixlSeries;
+    const hasNixlMetrics = nixlRate !== null || nixlP95 !== null || nixlFail !== null || nixlExp !== null || hasNixlSeries;
     const showNixl = isDisaggTopo || hasNixlMetrics;
 
     const rateSub = (meanBps, peakBps) => {
       const m = meanBps !== null ? num(meanBps / (1024 ** 2), 1) : "N/A";
       const pk = peakBps !== null ? num(peakBps / (1024 ** 2), 1) : "N/A";
-      return `Mean / Peak: ${m} / ${pk} MiB/s`;
+      const mg = meanBps !== null ? num(meanBps / 1e9, 3) : "N/A";
+      const pkg = peakBps !== null ? num(peakBps / 1e9, 3) : "N/A";
+      return `${m} / ${pk} MiB/s (${mg} / ${pkg} GB/s)`;
     };
 
     const tierUsageKpis = el("div", { className: "grid-kpis", style: "margin-bottom:12px" }, [
@@ -10400,18 +16008,6 @@
       kpiTile("CPU KV Cache Usage", cpuKvMean != null ? pct(cpuKvMean) : (cpuKvMax != null ? pct(cpuKvMax) : (showNixl ? "Not enabled" : "N/A")), `Peak: ${pct(cpuKvMax)}`),
       kpiTile("NVMe KV Cache Usage", nvmeKvMean != null ? pct(nvmeKvMean) : (nvmeKvMax != null ? pct(nvmeKvMax) : (showNixl ? "Not enabled" : "N/A")), `Peak: ${pct(nvmeKvMax)}`),
     ]);
-
-    const offloadKpis = showNixl
-      ? el("div", { className: "grid-kpis", style: "margin-bottom:12px" }, [
-          kpiTile("KV Offload Throughput", offBytes != null ? bytesFmt(offBytes) : (offRate != null ? `${num(offRate / (1024 ** 2), 1)} MiB/s` : "Not enabled"), rateSub(offRate, offPeakRate)),
-          kpiTile("KV Restore Throughput", restBytes != null ? bytesFmt(restBytes) : (restRate != null ? `${num(restRate / (1024 ** 2), 1)} MiB/s` : "Not enabled"), rateSub(restRate, restPeakRate)),
-          kpiTile("NIXL KV Transfer Throughput", nixlRate != null ? `${num(nixlRate / (1024 ** 2), 1)} MiB/s` : "Not enabled", `P95: ${msFmt(nixlP95)} | Failures: ${nixlFail != null ? intFmt(nixlFail) : "0"}`),
-        ])
-      : el("div", { className: "grid-kpis", style: "margin-bottom:12px" }, [
-          kpiTile("KV Offload Throughput", offBytes != null ? bytesFmt(offBytes) : (offRate != null ? `${num(offRate / (1024 ** 2), 1)} MiB/s` : "N/A"), rateSub(offRate, offPeakRate)),
-          kpiTile("KV Restore Throughput", restBytes != null ? bytesFmt(restBytes) : (restRate != null ? `${num(restRate / (1024 ** 2), 1)} MiB/s` : "N/A"), rateSub(restRate, restPeakRate)),
-          kpiTile("KV Offload Lookup Sync Delay (P95)", lookupP95Ms != null ? msFmt(lookupP95Ms) : "N/A", "P/D NIXL: N/A (Aggregated)"),
-        ]);
 
     const hasTierUsageChartData = srvPts.some((p, i) =>
       effectiveKvPoint(p, i) !== null
@@ -10422,15 +16018,15 @@
     const usageSeries = hasTierUsageChartData
       ? (isDisaggregated && hasDecodeKv && hasPrefillKv
           ? [
-              { label: "Decode VRAM KV Usage (%)", color: PALETTE[0], points: srvPts.map((p, i) => ({ x: p._t, y: decodeKvPoint(p, i) })) },
-              { label: "Prefill VRAM KV Usage (%)", color: PALETTE[3], points: srvPts.map((p, i) => ({ x: p._t, y: prefillKvPoint(p, i) })) },
-              { label: "CPU KV Cache Usage (%)", color: PALETTE[1], points: srvPts.map((p) => ({ x: p._t, y: clampPct(p.cpu_cache_usage_percent) })) },
-              { label: "NVMe KV Cache Usage (%)", color: PALETTE[2], points: srvPts.map((p) => ({ x: p._t, y: clampPct(p.disk_cache_usage_percent) })) },
+              { label: "Decode VRAM KV Usage (%)", color: linePal[0], points: srvPts.map((p, i) => ({ x: p._t, y: decodeKvPoint(p, i) })) },
+              { label: "Prefill VRAM KV Usage (%)", color: linePal[1], points: srvPts.map((p, i) => ({ x: p._t, y: prefillKvPoint(p, i) })) },
+              { label: "CPU KV Cache Usage (%)", color: linePal[2], points: srvPts.map((p) => ({ x: p._t, y: clampPct(p.cpu_cache_usage_percent) })) },
+              { label: "NVMe KV Cache Usage (%)", color: linePal[3], points: srvPts.map((p) => ({ x: p._t, y: clampPct(p.disk_cache_usage_percent) })) },
             ]
           : [
-              { label: "VRAM KV Cache Usage (%)", color: PALETTE[0], points: srvPts.map((p) => ({ x: p._t, y: clampPct(isFiniteMetric(p.kv_cache_usage_percent) ? p.kv_cache_usage_percent : p.gpu_cache_usage_percent) })) },
-              { label: "CPU KV Cache Usage (%)", color: PALETTE[1], points: srvPts.map((p) => ({ x: p._t, y: clampPct(p.cpu_cache_usage_percent) })) },
-              { label: "NVMe KV Cache Usage (%)", color: PALETTE[2], points: srvPts.map((p) => ({ x: p._t, y: clampPct(p.disk_cache_usage_percent) })) },
+              { label: "VRAM KV Cache Usage (%)", color: linePal[0], points: srvPts.map((p) => ({ x: p._t, y: clampPct(isFiniteMetric(p.kv_cache_usage_percent) ? p.kv_cache_usage_percent : p.gpu_cache_usage_percent) })) },
+              { label: "CPU KV Cache Usage (%)", color: linePal[1], points: srvPts.map((p) => ({ x: p._t, y: clampPct(p.cpu_cache_usage_percent) })) },
+              { label: "NVMe KV Cache Usage (%)", color: linePal[2], points: srvPts.map((p) => ({ x: p._t, y: clampPct(p.disk_cache_usage_percent) })) },
             ])
       : [];
     LineBandChart(usageHost, {
@@ -10441,38 +16037,81 @@
       series: usageSeries,
     });
 
-    const hasOffloadThroughputData = srvPts.some((p) =>
-      isFiniteMetric(p.kv_offload_bytes_per_second)
-      || isFiniteMetric(p.kv_restore_bytes_per_second)
-      || (showNixl && isFiniteMetric(p.nixl_transfer_bytes_per_second ?? p.nixl_bytes_per_second))
-    );
-    const offHost = el("div", { className: "chart-box" });
-    LineBandChart(offHost, {
-      yUnit: "MiB/s",
-      emptyText: showNixl
-        ? "KV offload, restore, and NIXL transfer throughput metrics were not detected (feature not enabled for this deployment)."
-        : "KV offload and restore throughput metrics were not detected for this deployment.",
-      series: hasOffloadThroughputData
-        ? [
-            { label: "KV Offload (MiB/s)", color: PALETTE[0], points: srvPts.map((p) => ({ x: p._t, y: isFiniteMetric(p.kv_offload_bytes_per_second) ? p.kv_offload_bytes_per_second / (1024 ** 2) : null })) },
-            { label: "KV Restore (MiB/s)", color: PALETTE[1], points: srvPts.map((p) => ({ x: p._t, y: isFiniteMetric(p.kv_restore_bytes_per_second) ? p.kv_restore_bytes_per_second / (1024 ** 2) : null })) },
-            ...(showNixl ? [{ label: "NIXL KV Transfer (MiB/s)", color: PALETTE[3], points: srvPts.map((p) => { const b = p.nixl_transfer_bytes_per_second ?? p.nixl_bytes_per_second; return { x: p._t, y: isFiniteMetric(b) ? b / (1024 ** 2) : null }; }) }] : []),
-          ]
-        : [],
-    });
-    const offloadHeaderBadge = showNixl ? null : el("div", { style: "margin-bottom:8px" }, [el("span", { className: "badge", textContent: "P/D NIXL: N/A (Aggregated)" })]);
+    const offSummaryVal = offBytes != null
+      ? bytesFmt(offBytes)
+      : (offRate != null ? `${num(offRate / (1024 ** 2), 1)} MiB/s` : "N/A");
+    const restSummaryVal = restBytes != null
+      ? bytesFmt(restBytes)
+      : (restRate != null ? `${num(restRate / (1024 ** 2), 1)} MiB/s` : "N/A");
+
+    const transferStripItems = [
+      el("span", { className: "stat-strip-item" }, [
+        "Offload: ",
+        el("strong", { textContent: offSummaryVal }),
+        ` (${rateSub(offRate, offPeakRate)})`,
+      ]),
+      el("span", { className: "stat-strip-item" }, [
+        "Restore: ",
+        el("strong", { textContent: restSummaryVal }),
+        ` (${rateSub(restRate, restPeakRate)})`,
+      ]),
+    ];
+    if (showNixl) {
+      const nixlRateTxt = nixlRate != null
+        ? `${num(nixlRate / (1024 ** 2), 1)} MiB/s (${num((nixlRate * 8) / 1e9, 2)} Gb/s)`
+        : "N/A";
+      const nixlExtras = [
+        nixlEffBwGbps !== null ? `Eff: ${num(nixlEffBwGbps, 2)} Gb/s` : null,
+        nixlPayloadMb !== null ? `Payload: ${num(nixlPayloadMb, 1)} MB` : null,
+        `Failures: ${nixlFail != null ? intFmt(nixlFail) : "0"}`,
+        nixlExp !== null ? `Expired: ${fmtDec(nixlExp)}` : null,
+      ].filter(Boolean);
+      transferStripItems.push(
+        el("span", { className: "stat-strip-item" }, [
+          "NIXL: ",
+          el("strong", { textContent: nixlRateTxt }),
+          nixlExtras.length ? ` · ${nixlExtras.join(" | ")}` : "",
+        ])
+      );
+    } else {
+      transferStripItems.push(
+        el("span", { className: "stat-strip-item" }, [
+          "Lookup Sync P95: ",
+          el("strong", { textContent: lookupP95Ms != null ? msFmt(lookupP95Ms) : "N/A" }),
+        ])
+      );
+    }
+
+    const offloadJumpBtns = el("div", { className: "stage-controls" }, [
+      el("button", {
+        type: "button",
+        className: "nav-jump-btn",
+        textContent: "Inspect KV Offload & Restore →",
+        onClick: () => switchPage("transfer", "dt-offload"),
+      }),
+      showNixl
+        ? el("button", {
+            type: "button",
+            className: "nav-jump-btn",
+            textContent: "Inspect NIXL Transfer →",
+            onClick: () => switchPage("transfer", "dt-nixl"),
+          })
+        : null,
+    ]);
+
+    const transferSummaryStrip = el("div", { className: "compact-summary-strip", style: "margin-top:12px" }, [
+      el("div", { className: "stat-strip" }, transferStripItems),
+      offloadJumpBtns,
+    ]);
+
     pageNode.appendChild(makeSection(
       "s-offload",
-      showNixl ? "KV Offload · Multi-Tier Usage & NIXL Transfer" : "KV Offload · Multi-Tier Usage & Offload",
-      showNixl ? "VRAM, CPU, and NVMe KV cache usage alongside offload, restore, and NIXL transfers" : "VRAM, CPU, and NVMe KV cache usage alongside offload and restore throughput (Aggregated topology)",
+      "KV Offload · Multi-Tier Usage",
+      "VRAM, CPU, and NVMe KV cache usage (%) with compact transfer summary (full transfer timelines on Data Transfer page)",
       el("div", null, [
-        offloadHeaderBadge,
         tierUsageKpis,
-        offloadKpis,
-        el("div", { className: "grid-2" }, [
-          chartCard("KV Cache Usage by Tier", usageHost),
-          chartCard(showNixl ? "KV Offload, Restore & NIXL Transfer Throughput" : "KV Offload & Restore Throughput", offHost),
-        ]),
+        chartCard("KV Cache Usage by Tier", usageHost),
+        transferSummaryStrip,
       ])
     ));
 
@@ -10529,7 +16168,7 @@
     LineBandChart(evictHost, {
       emptyText: "vLLM preemption rate time series unavailable.",
       series: srvPts.some((p) => isFiniteMetric(p.vllm_preemptions_per_second ?? p.preemptions_per_second))
-        ? [{ label: "Preemptions/s", color: PALETTE[4], points: srvPts.map((p) => ({ x: p._t, y: p.vllm_preemptions_per_second ?? p.preemptions_per_second })) }]
+        ? [{ label: "Preemptions/s", color: linePal[0], points: srvPts.map((p) => ({ x: p._t, y: p.vllm_preemptions_per_second ?? p.preemptions_per_second })) }]
         : [],
     });
 
@@ -10551,7 +16190,7 @@
         series: hasKvEvictBlocksSeries
           ? [{
               label: sampleScaled ? `Blocks Evicted/min (scaled 1/${kvCacheMetricsSample})` : "Blocks Evicted/min",
-              color: PALETTE[4],
+              color: linePal[0],
               points: srvPts.map((p) => ({ x: p._t, y: p.kv_blocks_evicted_per_minute })),
             }]
           : [],
@@ -10562,8 +16201,8 @@
         emptyText: "vllm:kv_block_idle_before_evict_seconds series unavailable.",
         series: hasIdleSeries
           ? [
-              { label: "Idle Before Evict P50 (s)", color: PALETTE[0], points: srvPts.map((p) => ({ x: p._t, y: p.kv_block_idle_before_evict_p50_seconds })) },
-              { label: "Idle Before Evict P90 (s)", color: PALETTE[2], dashed: true, points: srvPts.map((p) => ({ x: p._t, y: p.kv_block_idle_before_evict_p90_seconds })) },
+              { label: "Idle Before Evict P50 (s)", color: linePal[0], points: srvPts.map((p) => ({ x: p._t, y: p.kv_block_idle_before_evict_p50_seconds })) },
+              { label: "Idle Before Evict P90 (s)", color: linePal[1], dashed: true, points: srvPts.map((p) => ({ x: p._t, y: p.kv_block_idle_before_evict_p90_seconds })) },
             ]
           : [],
       });
@@ -10573,8 +16212,8 @@
         emptyText: "vllm:kv_block_lifetime_seconds series unavailable.",
         series: hasLifeSeries
           ? [
-              { label: "Block Lifetime P50 (s)", color: PALETTE[1], points: srvPts.map((p) => ({ x: p._t, y: p.kv_block_lifetime_p50_seconds })) },
-              { label: "Block Lifetime P90 (s)", color: PALETTE[3], dashed: true, points: srvPts.map((p) => ({ x: p._t, y: p.kv_block_lifetime_p90_seconds })) },
+              { label: "Block Lifetime P50 (s)", color: linePal[0], points: srvPts.map((p) => ({ x: p._t, y: p.kv_block_lifetime_p50_seconds })) },
+              { label: "Block Lifetime P90 (s)", color: linePal[1], dashed: true, points: srvPts.map((p) => ({ x: p._t, y: p.kv_block_lifetime_p90_seconds })) },
             ]
           : [],
       });
@@ -10584,8 +16223,8 @@
         emptyText: "vllm:kv_block_reuse_gap_seconds series unavailable.",
         series: hasReuseSeries
           ? [
-              { label: "Reuse Gap P50 (s)", color: PALETTE[5], points: srvPts.map((p) => ({ x: p._t, y: p.kv_block_reuse_gap_p50_seconds })) },
-              { label: "Reuse Gap P90 (s)", color: PALETTE[4], dashed: true, points: srvPts.map((p) => ({ x: p._t, y: p.kv_block_reuse_gap_p90_seconds })) },
+              { label: "Reuse Gap P50 (s)", color: linePal[0], points: srvPts.map((p) => ({ x: p._t, y: p.kv_block_reuse_gap_p50_seconds })) },
+              { label: "Reuse Gap P90 (s)", color: linePal[1], dashed: true, points: srvPts.map((p) => ({ x: p._t, y: p.kv_block_reuse_gap_p90_seconds })) },
             ]
           : [],
       });
@@ -10633,18 +16272,22 @@
     // 9. #s-power · Accelerator Power, Utilization & Memory (Profile-Driven, 2 separate charts)
     const memUsed = podStatMean(summary, "gpu_framebuffer_used_bytes");
     const memTotal = podStatMean(summary, "gpu_memory_total_bytes");
+    const sSummaryPower = extractAccelPowerPair(summary);
+    const sPowerAvg = firstFinite(sSummaryPower.avgW, energy.accelerator_avg_power_watts);
+    const sPowerPeak = firstFinite(sSummaryPower.peakW, energy.accelerator_peak_power_watts);
     const pwrKpis = el("div", { className: "grid-kpis", style: "margin-bottom:12px" }, [
-      kpiTile(`${hwLabel} Power`, `${num(podStatMean(summary, "gpu_power_watts") ?? energy.accelerator_avg_power_watts, 1)} W`, `Peak: ${num((summary.gpu_power_watts && summary.gpu_power_watts.max) ?? energy.accelerator_peak_power_watts, 1)} W | Energy: ${num(energy.accelerator_energy_wh, 2)} Wh`),
+      kpiTile(`${hwLabel} Power`, `${num(sPowerAvg, 1)} W`, `Peak: ${num(sPowerPeak, 1)} W | Energy: ${num(energy.accelerator_energy_wh, 2)} Wh`),
       kpiTile(`${hwLabel} Utilization`, pct(clampPct(podStatMean(summary, "gpu_utilization_percent"))), `Peak: ${pct(clampPct(summary.gpu_utilization_percent && summary.gpu_utilization_percent.max))}`),
       kpiTile(`${hwLabel} Memory`, `${bytesFmt(memUsed)} / ${bytesFmt(memTotal)}`, `Mem BW: ${pct(clampPct(podStatMean(summary, "gpu_memory_bandwidth_utilization_percent")))}`),
       kpiTile(`${hwLabel} Temperature`, `${num(podStatMean(summary, "gpu_temperature_celsius"), 1)} °C`, `Peak: ${num(summary.gpu_temperature_celsius && summary.gpu_temperature_celsius.max, 1)} °C | Efficiency: ${num(energy.output_tokens_per_wh, 1)} tok/Wh`),
     ]);
     const accPwrHost = el("div", { className: "chart-box" });
     const accUtilHost = el("div", { className: "chart-box" });
+    const srvPointPower = (p) => firstFinite(p.gpu_power_watts, p.xpu_power_watts, p.power_watts, p.accelerator_power_watts);
     LineBandChart(accPwrHost, {
       emptyText: `No ${hwLabel.toLowerCase()} power series available.`,
-      series: srvPts.some((p) => isFiniteMetric(p.gpu_power_watts))
-        ? [{ label: `${hwLabel} Power (W)`, color: PALETTE[2], points: srvPts.map((p) => ({ x: p._t, y: p.gpu_power_watts })) }]
+      series: srvPts.some((p) => isFiniteMetric(srvPointPower(p)))
+        ? [{ label: `${hwLabel} Power (W)`, color: linePal[0], points: srvPts.map((p) => ({ x: p._t, y: srvPointPower(p) })) }]
         : [],
     });
     LineBandChart(accUtilHost, {
@@ -10653,8 +16296,8 @@
       yMax: 100,
       series: srvPts.some((p) => isFiniteMetric(p.gpu_utilization_percent) || isFiniteMetric(p.gpu_memory_bandwidth_utilization_percent ?? p.gpu_memory_utilization_percent))
         ? [
-            { label: `${hwLabel} Util %`, color: PALETTE[0], points: srvPts.map((p) => ({ x: p._t, y: clampPct(p.gpu_utilization_percent) })) },
-            { label: "Mem Bandwidth %", color: PALETTE[1], dashed: true, points: srvPts.map((p) => ({ x: p._t, y: clampPct(p.gpu_memory_bandwidth_utilization_percent ?? p.gpu_memory_utilization_percent) })) },
+            { label: `${hwLabel} Util %`, color: linePal[0], points: srvPts.map((p) => ({ x: p._t, y: clampPct(p.gpu_utilization_percent) })) },
+            { label: "Mem Bandwidth %", color: linePal[1], dashed: true, points: srvPts.map((p) => ({ x: p._t, y: clampPct(p.gpu_memory_bandwidth_utilization_percent ?? p.gpu_memory_utilization_percent) })) },
           ]
         : [],
     });
@@ -10717,20 +16360,598 @@
     pageNode.appendChild(makeSection("s-grafana", "Grafana Deep Links", "Cluster Grafana dashboards scoped to this simulation run", linkBody));
   }
 
+  function renderDataTransfer(pageNode) {
+    const pal = activePalette();
+    const linePal = activeLinePalette();
+    const d = state.data || {};
+    const f = d.forensics || {};
+    const cs = d.client_series || {};
+    const st = d.server_telemetry || {};
+    const isDisagg = isDisaggregatedReport(st, d);
+    const { warmupEnd, drainStart } = resolveRunPhaseBoundaries(d);
+
+    const nixlView = resolveNixlBandwidth(f, st, cs, state.windowMode, warmupEnd);
+    const offloadView = buildKvOffloadTransferView(st, cs, state.windowMode, warmupEnd);
+    const netView = buildNetworkDataPlaneView(f, st, cs, state.windowMode, warmupEnd);
+
+    const subCatDefs = [
+      { id: "all", label: "All" },
+      { id: "nixl", label: "NIXL P→D Transfer" },
+      { id: "offload", label: "KV Tier Offload & Restore" },
+      { id: "network", label: "Network Data Plane" },
+    ];
+    const catBtns = {};
+    const catBar = el(
+      "div",
+      { className: "subcat-bar", role: "tablist", "aria-label": "Data transfer sub-categories" },
+      subCatDefs.map((c) => {
+        const btn = el("button", {
+          type: "button",
+          role: "tab",
+          className: `pill-btn${state.transferCategory === c.id ? " active" : ""}`,
+          "aria-selected": state.transferCategory === c.id ? "true" : "false",
+          textContent: c.label,
+          onClick: () => applyTransferCategory(c.id),
+        });
+        catBtns[c.id] = btn;
+        return btn;
+      })
+    );
+    pageNode.appendChild(catBar);
+
+    // 1. #dt-nixl · NIXL Disaggregated KV Transfer & Interconnect Bottleneck Analysis
+    let secNixl;
+    if (nixlView.available) {
+      const ns = nixlView.summary || {};
+      const ts = nixlView.transport_signal || {};
+      const pp = nixlView.per_pod || {};
+      const STATUS_HERO = {
+        healthy: "good",
+        underutilized: "",
+        slow_path_suspected: "warn",
+        bandwidth_saturated: nixlView.severity === "critical" ? "crit" : "warn",
+        backpressure_or_errors: nixlView.severity === "critical" ? "crit" : "warn",
+      };
+      const heroTone = STATUS_HERO[nixlView.status] ?? "";
+
+      const diagChildren = [];
+      if (nixlView.diagnosis) {
+        diagChildren.push(el("div", { textContent: nixlView.diagnosis }));
+      }
+      if (Array.isArray(nixlView.recommendations) && nixlView.recommendations.length) {
+        diagChildren.push(
+          el("ul", { className: "evidence-list" }, nixlView.recommendations.map((rec) => el("li", { textContent: rec })))
+        );
+      }
+      const diagBox = diagChildren.length
+        ? el("div", { className: `hero ${heroTone}`.trim(), style: "margin-bottom:12px" }, diagChildren)
+        : null;
+
+      const failedTot = isFiniteMetric(ns.failed_transfers_total) ? Number(ns.failed_transfers_total) : null;
+      const failedNotifTot = isFiniteMetric(ns.failed_notifications_total) ? Number(ns.failed_notifications_total) : null;
+      const expiredTot = isFiniteMetric(ns.expired_requests_total) ? Number(ns.expired_requests_total) : null;
+      const hasBackpressureCount = (failedTot !== null && failedTot > 0) || (failedNotifTot !== null && failedNotifTot > 0) || (expiredTot !== null && expiredTot > 0);
+      const relTone = hasBackpressureCount
+        ? ((failedTot >= 1 || failedNotifTot >= 1 || expiredTot >= 5) ? "crit" : "warn")
+        : (isFiniteMetric(ns.transfer_success_rate_pct) ? "good" : undefined);
+
+      const nixlKpis = el("div", { className: "grid-kpis", style: "margin-bottom:12px" }, [
+        kpiTile(
+          "Aggregate NIXL Bandwidth",
+          isFiniteMetric(ns.agg_bw_mean_gbps) ? `${num(ns.agg_bw_mean_gbps, 2)} Gb/s` : "N/A",
+          `P50: ${isFiniteMetric(ns.agg_bw_p50_gbps) ? `${num(ns.agg_bw_p50_gbps, 2)} Gb/s` : "N/A"} | Peak: ${isFiniteMetric(ns.agg_bw_max_gbps) ? `${num(ns.agg_bw_max_gbps, 2)} Gb/s` : "N/A"}`
+        ),
+        kpiTile(
+          "Effective Transfer Bandwidth",
+          isFiniteMetric(ns.effective_bw_gbps) ? `${num(ns.effective_bw_gbps, 2)} Gb/s` : "N/A",
+          `Conc: ${isFiniteMetric(ns.concurrent_transfers_mean) ? num(ns.concurrent_transfers_mean, 2) : "N/A"} | Src: ${ns.effective_bw_latency_source || "N/A"}`
+        ),
+        kpiTile(
+          "Avg KV Payload / Transfer",
+          isFiniteMetric(ns.avg_payload_mb) ? `${num(ns.avg_payload_mb, 1)} MB` : "N/A",
+          `Rate: ${isFiniteMetric(ns.transfer_rate_mean_rps) ? `${num(ns.transfer_rate_mean_rps, 1)} xfer/s` : "N/A"} (Peak: ${isFiniteMetric(ns.transfer_rate_peak_rps) ? `${num(ns.transfer_rate_peak_rps, 1)}` : "N/A"})`
+        ),
+        kpiTile(
+          "NIXL Latency & TTFT Share",
+          `${msFmt(ns.latency_p50_ms)} / ${msFmt(ns.latency_p99_ms)}`,
+          `TTFT Share: ${pct(ns.kv_transfer_share_ttft_pct)} | Tail: ${isFiniteMetric(ns.tail_amplification) ? `${num(ns.tail_amplification, 2)}x` : "N/A"}`
+        ),
+        kpiTile(
+          "Reliability & Backpressure",
+          isFiniteMetric(ns.transfer_success_rate_pct) ? pct(ns.transfer_success_rate_pct) : (hasBackpressureCount ? "Backpressure" : "N/A"),
+          `Exp: ${expiredTot !== null ? fmtDec(expiredTot) : "N/A"} | Fail: ${failedTot !== null ? fmtDec(failedTot) : "N/A"} | Notif: ${failedNotifTot !== null ? fmtDec(failedNotifTot) : "N/A"}`,
+          relTone
+        ),
+      ]);
+
+      const nixlPoints = (Array.isArray(nixlView.series) ? nixlView.series : []).filter((p) => p && isFiniteMetric(p.t));
+      const bwTimelineHost = el("div", { className: "chart-box" });
+      const bwCandidates = [
+        {
+          label: "Aggregate NIXL Bandwidth (Gb/s)",
+          area: true,
+          areaOpacity: 0.18,
+          formatValue: (v) => `${num(v, 2)} Gb/s`,
+          points: nixlPoints.map((p) => ({ x: Number(p.t), y: isFiniteMetric(p.agg_bw_gbps) ? Number(p.agg_bw_gbps) : null })),
+        },
+        {
+          label: "Effective Transfer Bandwidth (Gb/s)",
+          strokeDasharray: "5 3",
+          formatValue: (v) => `${num(v, 2)} Gb/s`,
+          points: nixlPoints.map((p) => ({ x: Number(p.t), y: isFiniteMetric(p.effective_bw_gbps) ? Number(p.effective_bw_gbps) : null })),
+        },
+        {
+          label: "Container Net max(TX,RX) (Gb/s)",
+          strokeDasharray: "2 3",
+          formatValue: (v) => `${num(v, 2)} Gb/s`,
+          points: nixlPoints.map((p) => ({ x: Number(p.t), y: isFiniteMetric(p.container_net_dir_gbps) ? Number(p.container_net_dir_gbps) : null })),
+        },
+      ].filter((s) => s.points.some((pt) => isFiniteMetric(pt.y)));
+      LineBandChart(bwTimelineHost, {
+        height: 220,
+        yMin: 0,
+        yUnit: "Gb/s",
+        syncGroup: "dt-nixl",
+        warmupEnd,
+        drainStart,
+        emptyText: "No NIXL bandwidth time-series samples available.",
+        series: bwCandidates.map((s, idx) => ({
+          ...s,
+          color: idx === 0 ? pal[0] : linePal[idx % linePal.length],
+        })),
+      });
+
+      const latTimelineHost = el("div", { className: "chart-box" });
+      const latCandidates = [
+        {
+          label: "NIXL Latency P50 (ms)",
+          formatValue: (v) => msFmt(v),
+          points: nixlPoints.map((p) => ({ x: Number(p.t), y: isFiniteMetric(p.latency_p50_ms) ? Number(p.latency_p50_ms) : null })),
+        },
+        {
+          label: "NIXL Latency P99 (ms)",
+          strokeDasharray: "5 3",
+          formatValue: (v) => msFmt(v),
+          points: nixlPoints.map((p) => ({ x: Number(p.t), y: isFiniteMetric(p.latency_p99_ms) ? Number(p.latency_p99_ms) : null })),
+        },
+      ].filter((s) => s.points.some((pt) => isFiniteMetric(pt.y)));
+      const rpsPoints = nixlPoints.filter((p) => isFiniteMetric(p.transfer_rate_rps));
+      LineBandChart(latTimelineHost, {
+        height: 220,
+        yMin: 0,
+        yUnit: "ms",
+        syncGroup: "dt-nixl",
+        warmupEnd,
+        drainStart,
+        emptyText: "No NIXL transfer latency time-series samples available.",
+        series: latCandidates.map((s, idx) => ({
+          ...s,
+          color: linePal[idx % linePal.length],
+        })),
+        extraTooltipLines: rpsPoints.length
+          ? (t) => {
+              let best = null;
+              let bestDist = Infinity;
+              for (const p of rpsPoints) {
+                const dist = Math.abs(Number(p.t) - t);
+                if (dist < bestDist) {
+                  bestDist = dist;
+                  best = p;
+                }
+              }
+              return best && isFiniteMetric(best.transfer_rate_rps)
+                ? [`Transfer Rate: ${num(best.transfer_rate_rps, 1)} xfer/s`]
+                : [];
+            }
+          : undefined,
+      });
+
+      const couplingHost = el("div", { className: "chart-box" });
+      const cBuckets = Array.isArray(nixlView.coupling_buckets) ? nixlView.coupling_buckets : [];
+      StackedBarAreaChart(couplingHost, {
+        grouped: true,
+        yLabel: "ms",
+        xLabel: "Aggregate NIXL Bandwidth Bucket",
+        formatValue: msFmt,
+        emptyText: "Bandwidth-latency coupling requires active NIXL transfer bandwidth and latency samples.",
+        items: cBuckets.map((b) => ({
+          label: b.label || `${fmtDec(b.bw_min_gbps)}–${fmtDec(b.bw_max_gbps)} Gb/s`,
+          segments: [
+            {
+              label: "Latency P50 (ms)",
+              value: b.latency_p50_ms ?? b.latency_mean_ms,
+              color: pal[0],
+              extra: `n=${intFmt(b.sample_count)}${isFiniteMetric(b.effective_bw_gbps) ? `, Eff ${num(b.effective_bw_gbps, 2)} Gb/s` : ""}`,
+            },
+            {
+              label: "Latency P99 (ms)",
+              value: b.latency_p99_ms,
+              color: pal[1],
+              extra: `n=${intFmt(b.sample_count)}${isFiniteMetric(b.effective_bw_gbps) ? `, Eff ${num(b.effective_bw_gbps, 2)} Gb/s` : ""}`,
+            },
+          ],
+        })),
+      });
+
+      let rightCard;
+      if (pp.available && Array.isArray(pp.pods) && pp.pods.length > 0) {
+        const maxPodBw = Math.max(1e-6, ...pp.pods.map((r) => (isFiniteMetric(r.mean_gbps) ? Number(r.mean_gbps) : 0)));
+        const podRowsEl = el(
+          "div",
+          { className: "role-src-list" },
+          pp.pods.map((r) => {
+            const pctW = Math.min(100, Math.max(0, ((r.mean_gbps || 0) / maxPodBw) * 100));
+            return el("div", { className: "role-src-row", style: "grid-template-columns: minmax(110px, 160px) minmax(90px, 1fr) auto" }, [
+              el("div", { className: "title-row", style: "gap:6px" }, [
+                el("span", { className: "mono", style: "font-size:11.5px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap", textContent: r.pod }),
+                r.role ? el("span", { style: "font-size:11px;color:var(--text-muted)", textContent: r.role }) : null,
+              ]),
+              el("div", { className: "hbar-track compact" }, [
+                el("div", { className: "hbar-seg", style: `width:${pctW.toFixed(1)}%;background:${pal[0]}` }),
+              ]),
+              el("div", {
+                className: "role-src-meta",
+                textContent: `${num(r.mean_gbps, 2)} Gb/s (Pk ${num(r.peak_gbps, 2)} · ${pct(r.share_pct)})`,
+              }),
+            ]);
+          })
+        );
+        rightCard = chartCard("Per-Pod NIXL Bandwidth", el("div", { className: "hbar-panel" }, [podRowsEl]));
+      } else {
+        const transportRows = [
+          el("div", { className: "stat-strip" }, [
+            el("span", { className: "stat-strip-item" }, ["NIXL Mean: ", el("strong", { textContent: isFiniteMetric(ts.nixl_mean_gbps) ? `${num(ts.nixl_mean_gbps, 2)} Gb/s` : "N/A" })]),
+            el("span", { className: "stat-strip-item" }, ["Container max(TX,RX): ", el("strong", { textContent: isFiniteMetric(ts.container_dir_mean_gbps) ? `${num(ts.container_dir_mean_gbps, 2)} Gb/s` : "N/A" })]),
+            el("span", { className: "stat-strip-item" }, ["Kernel/NIXL Ratio: ", el("strong", { textContent: isFiniteMetric(ts.kernel_net_to_nixl_ratio) ? `${num(ts.kernel_net_to_nixl_ratio, 3)}x` : "N/A" })]),
+            ts.scope ? el("span", { className: "stat-strip-item" }, ["Scope: ", el("strong", { textContent: ts.scope })]) : null,
+          ]),
+          el("div", { className: "stat-strip" }, [
+            el("span", { className: "stat-strip-item" }, ["Success Rate: ", el("strong", { textContent: pct(ns.transfer_success_rate_pct) })]),
+            el("span", { className: "stat-strip-item" }, ["Expired KV: ", el("strong", { textContent: expiredTot !== null ? fmtDec(expiredTot) : "N/A" })]),
+            el("span", { className: "stat-strip-item" }, ["Failed Xfer: ", el("strong", { textContent: failedTot !== null ? fmtDec(failedTot) : "N/A" })]),
+            el("span", { className: "stat-strip-item" }, ["Failed Notif: ", el("strong", { textContent: failedNotifTot !== null ? fmtDec(failedNotifTot) : "N/A" })]),
+          ]),
+          el("div", { className: "kpi-sub", textContent: pp.reason || "Per-pod NIXL metrics were not collected for this run." }),
+        ];
+        rightCard = chartCard("Transport & Reliability Diagnostics", el("div", { className: "hbar-panel" }, transportRows));
+      }
+
+      const nixlBody = el("div", null, [
+        diagBox,
+        nixlKpis,
+        el("div", { className: "grid-2" }, [
+          chartCard("NIXL Bandwidth over Time", bwTimelineHost),
+          chartCard("NIXL Transfer Latency over Time", latTimelineHost),
+        ]),
+        el("div", { className: "grid-2", style: "margin-top:12px" }, [
+          chartCard("NIXL Bandwidth vs Transfer Latency Coupling", couplingHost),
+          rightCard,
+        ]),
+      ]);
+      secNixl = makeSection(
+        "dt-nixl",
+        "NIXL KV Transfer Bandwidth & Interconnect Diagnostics",
+        "Disaggregated Prefill-to-Decode KV transfer goodput, latency coupling, transport path, and backpressure",
+        nixlBody
+      );
+    } else if (isDisagg) {
+      secNixl = makeSection(
+        "dt-nixl",
+        "NIXL KV Transfer Bandwidth & Interconnect Diagnostics",
+        "Disaggregated Prefill-to-Decode KV transfer telemetry",
+        el("div", { className: "empty-note", textContent: "NIXL KV transfer metrics were not collected for this disaggregated run." })
+      );
+    } else {
+      secNixl = makeSection(
+        "dt-nixl",
+        "NIXL KV Transfer Bandwidth & Interconnect Diagnostics",
+        "Disaggregated Prefill-to-Decode KV transfer telemetry",
+        el("div", { className: "empty-note", textContent: "NIXL P→D KV transfer is not active on aggregated deployments (no disaggregated prefill/decode pools detected)." })
+      );
+    }
+    pageNode.appendChild(secNixl);
+
+    // 2. #dt-offload · Hierarchical KV Cache Tier Offload & Restore Transfer
+    let secOffload;
+    if (offloadView.available) {
+      const os = offloadView.summary || {};
+      const offloadKpiCards = [
+        kpiTile(
+          "KV Offload Throughput",
+          os.offload_mean_mibs !== null ? `${num(os.offload_mean_mibs, 1)} MiB/s` : "N/A",
+          `Peak: ${os.offload_peak_mibs !== null ? `${num(os.offload_peak_mibs, 1)} MiB/s` : "N/A"} (${os.offload_mean_gbps !== null ? num(os.offload_mean_gbps, 3) : "N/A"} / ${os.offload_peak_gbps !== null ? num(os.offload_peak_gbps, 3) : "N/A"} GB/s) | Total: ${os.offloaded_bytes !== null ? bytesFmt(os.offloaded_bytes) : "N/A"}`
+        ),
+        kpiTile(
+          "KV Restore Throughput",
+          os.restore_mean_mibs !== null ? `${num(os.restore_mean_mibs, 1)} MiB/s` : "N/A",
+          `Peak: ${os.restore_peak_mibs !== null ? `${num(os.restore_peak_mibs, 1)} MiB/s` : "N/A"} (${os.restore_mean_gbps !== null ? num(os.restore_mean_gbps, 3) : "N/A"} / ${os.restore_peak_gbps !== null ? num(os.restore_peak_gbps, 3) : "N/A"} GB/s) | Total: ${os.restored_bytes !== null ? bytesFmt(os.restored_bytes) : "N/A"}`
+        ),
+        kpiTile(
+          "Offload / Restore Duty Cycle",
+          `${pct(os.offload_duty_mean_pct)} / ${pct(os.restore_duty_mean_pct)}`,
+          `Peak: ${pct(os.offload_duty_peak_pct)} / ${pct(os.restore_duty_peak_pct)}`
+        ),
+        kpiTile(
+          "External KV Token Rate",
+          os.external_kv_tps_mean !== null ? `${num(os.external_kv_tps_mean, 1)} tok/s` : "N/A",
+          `Peak: ${os.external_kv_tps_peak !== null ? `${num(os.external_kv_tps_peak, 1)} tok/s` : "N/A"}`
+        ),
+      ];
+      if (os.lookup_latency_p95_ms !== null) {
+        offloadKpiCards.push(
+          kpiTile(
+            "External KV Lookup P95",
+            msFmt(os.lookup_latency_p95_ms),
+            `Peak P95: ${msFmt(os.lookup_latency_p95_max_ms)}`
+          )
+        );
+      }
+      const offloadKpiGrid = el("div", { className: "grid-kpis", style: "margin-bottom:12px" }, offloadKpiCards);
+
+      const offThrHost = el("div", { className: "chart-box" });
+      LineBandChart(offThrHost, {
+        yMin: 0,
+        yUnit: "MiB/s",
+        warmupEnd,
+        drainStart,
+        emptyText: "KV offload and restore throughput time series unavailable.",
+        series: offloadView.hasThroughputSeries
+          ? [
+              { label: "KV Offload (MiB/s)", color: linePal[0], points: offloadView.series.map((p) => ({ x: p.t, y: p.offload_mibs })) },
+              { label: "KV Restore (MiB/s)", color: linePal[1], points: offloadView.series.map((p) => ({ x: p.t, y: p.restore_mibs })) },
+            ]
+          : [],
+      });
+
+      const rightChartHost = el("div", { className: "chart-box" });
+      const bothDutyAndLookup = offloadView.hasDutySeries && offloadView.hasLookupSeries;
+      let rightChartControls = null;
+      let rightChartTitle = (!offloadView.hasDutySeries && offloadView.hasLookupSeries)
+        ? "External KV Lookup P95"
+        : "Offload / Restore Duty Cycle over Time";
+
+      const renderOffloadRightChart = () => {
+        const useLookup = (!offloadView.hasDutySeries && offloadView.hasLookupSeries)
+          || (bothDutyAndLookup && state.offloadRightChartMode === "lookup");
+        if (useLookup) {
+          LineBandChart(rightChartHost, {
+            yMin: 0,
+            yUnit: "ms",
+            warmupEnd,
+            drainStart,
+            emptyText: "External KV lookup P95 latency series unavailable.",
+            series: offloadView.hasLookupSeries
+              ? [{ label: "External KV Lookup P95 (ms)", color: linePal[0], points: offloadView.series.map((p) => ({ x: p.t, y: p.lookup_latency_p95_ms })) }]
+              : [],
+          });
+        } else {
+          LineBandChart(rightChartHost, {
+            yMin: 0,
+            yUnit: "%",
+            warmupEnd,
+            drainStart,
+            emptyText: "KV offload and restore duty cycle time series unavailable.",
+            series: offloadView.hasDutySeries
+              ? [
+                  { label: "Offload Duty (%)", color: linePal[0], points: offloadView.series.map((p) => ({ x: p.t, y: p.offload_duty_pct })) },
+                  { label: "Restore Duty (%)", color: linePal[1], points: offloadView.series.map((p) => ({ x: p.t, y: p.restore_duty_pct })) },
+                ]
+              : [],
+          });
+        }
+      };
+
+      if (bothDutyAndLookup) {
+        const dutyBtn = el("button", {
+          type: "button",
+          className: `pill-btn${state.offloadRightChartMode !== "lookup" ? " active" : ""}`,
+          textContent: "Duty Cycle (%)",
+        });
+        const lookupBtn = el("button", {
+          type: "button",
+          className: `pill-btn${state.offloadRightChartMode === "lookup" ? " active" : ""}`,
+          textContent: "Lookup P95 (ms)",
+        });
+        const syncRightToggle = (mode) => {
+          state.offloadRightChartMode = mode;
+          dutyBtn.classList.toggle("active", mode !== "lookup");
+          lookupBtn.classList.toggle("active", mode === "lookup");
+          renderOffloadRightChart();
+        };
+        dutyBtn.addEventListener("click", () => syncRightToggle("duty"));
+        lookupBtn.addEventListener("click", () => syncRightToggle("lookup"));
+        rightChartControls = el("div", { className: "stage-controls" }, [dutyBtn, lookupBtn]);
+      }
+      renderOffloadRightChart();
+
+      secOffload = makeSection(
+        "dt-offload",
+        "Hierarchical KV Cache Tier Offload & Restore",
+        "KV offload and restore throughput (MiB/s & GB/s), cumulative volume, worker duty cycle, and external KV token rate",
+        el("div", null, [
+          offloadKpiGrid,
+          el("div", { className: "grid-2" }, [
+            chartCard("KV Offload vs Restore Throughput over Time", offThrHost),
+            chartCard(rightChartTitle, rightChartHost, null, rightChartControls),
+          ]),
+        ])
+      );
+    } else {
+      secOffload = makeSection(
+        "dt-offload",
+        "Hierarchical KV Cache Tier Offload & Restore",
+        "Hierarchical KV tier offload and restore transfer telemetry",
+        el("div", { className: "empty-note", textContent: "KV tier offload and restore telemetry was not collected for this run." })
+      );
+    }
+    pageNode.appendChild(secOffload);
+
+    // 3. #dt-network · Engine & Pod Network Data Plane vs Application Transfer
+    let secNetwork;
+    const netHeaderRight = el("div", { className: "stage-controls" }, [
+      el("button", {
+        type: "button",
+        className: "nav-jump-btn",
+        textContent: "View Host NICs in System →",
+        onClick: () => switchPage("system", "y-net"),
+      }),
+    ]);
+
+    if (netView.available) {
+      const ns = netView.summary || {};
+      const heroTone = netView.pathTone === "good" ? " good" : (netView.pathTone === "warn" ? " warn" : "");
+      const pathBanner = el("div", { className: `hero${heroTone}`, style: "margin-bottom:12px" }, [
+        el("div", { textContent: netView.pathExplanation }),
+      ]);
+      const appTotalGbps = (ns.nixl_mean_gbps !== null || ns.kv_tier_mean_gbps !== null)
+        ? ((ns.nixl_mean_gbps || 0) + (ns.kv_tier_mean_gbps || 0))
+        : null;
+      const netKpis = el("div", { className: "grid-kpis", style: "margin-bottom:12px" }, [
+        kpiTile(
+          "Engine / Container Net TX",
+          ns.container_tx_mean_gbps !== null ? `${num(ns.container_tx_mean_gbps, 2)} Gb/s` : "N/A",
+          `Peak: ${ns.container_tx_peak_gbps !== null ? `${num(ns.container_tx_peak_gbps, 2)} Gb/s` : "N/A"}`
+        ),
+        kpiTile(
+          "Engine / Container Net RX",
+          ns.container_rx_mean_gbps !== null ? `${num(ns.container_rx_mean_gbps, 2)} Gb/s` : "N/A",
+          `Peak: ${ns.container_rx_peak_gbps !== null ? `${num(ns.container_rx_peak_gbps, 2)} Gb/s` : "N/A"}`
+        ),
+        kpiTile(
+          "App Transfer (NIXL + KV Tier)",
+          appTotalGbps !== null ? `${num(appTotalGbps, 2)} Gb/s` : "N/A",
+          `NIXL: ${ns.nixl_mean_gbps !== null ? `${num(ns.nixl_mean_gbps, 2)} Gb/s` : "N/A"} | KV Tier: ${ns.kv_tier_mean_gbps !== null ? `${num(ns.kv_tier_mean_gbps, 3)} Gb/s` : "N/A"}`
+        ),
+        kpiTile(
+          "Kernel Net / NIXL Ratio",
+          ns.kernel_net_to_nixl_ratio !== null ? `${num(ns.kernel_net_to_nixl_ratio, 3)}x` : "N/A",
+          `Path: ${netView.pathLabel}`,
+          netView.pathTone === "good" ? "good" : (netView.pathTone === "warn" ? "warn" : undefined)
+        ),
+      ]);
+
+      const netPts = netView.series || [];
+      const hasNixlLine = netPts.some((p) => isFiniteMetric(p.nixl_gbps));
+      const hasTxLine = netPts.some((p) => isFiniteMetric(p.container_tx_gbps));
+      const hasRxLine = netPts.some((p) => isFiniteMetric(p.container_rx_gbps));
+      const hasKvLine = netPts.some((p) => isFiniteMetric(p.kv_tier_gbps));
+      const hasHostLine = netPts.some((p) =>
+        isFiniteMetric(p.host_dir_gbps)
+        && p.host_dir_gbps !== p.container_tx_gbps
+        && p.host_dir_gbps !== p.container_rx_gbps
+      );
+      const overlaySeries = [];
+      if (hasNixlLine) overlaySeries.push({ label: "NIXL App Transfer (Gb/s)", color: linePal[overlaySeries.length % linePal.length], points: netPts.map((p) => ({ x: p.t, y: p.nixl_gbps })) });
+      if (hasTxLine) overlaySeries.push({ label: "Container Kernel TX (Gb/s)", color: linePal[overlaySeries.length % linePal.length], points: netPts.map((p) => ({ x: p.t, y: p.container_tx_gbps })) });
+      if (hasRxLine) overlaySeries.push({ label: "Container Kernel RX (Gb/s)", color: linePal[overlaySeries.length % linePal.length], dashed: true, points: netPts.map((p) => ({ x: p.t, y: p.container_rx_gbps })) });
+      if (hasKvLine) overlaySeries.push({ label: "KV Tier Offload+Restore (Gb/s)", color: linePal[overlaySeries.length % linePal.length], points: netPts.map((p) => ({ x: p.t, y: p.kv_tier_gbps })) });
+      if (hasHostLine) overlaySeries.push({ label: "Host NIC max(TX,RX) (Gb/s)", color: linePal[overlaySeries.length % linePal.length], dashed: true, points: netPts.map((p) => ({ x: p.t, y: p.host_dir_gbps })) });
+
+      const netChartHost = el("div", { className: "chart-box" });
+      LineBandChart(netChartHost, {
+        yMin: 0,
+        yUnit: "Gb/s",
+        warmupEnd,
+        drainStart,
+        emptyText: "Network data-plane overlay time series unavailable.",
+        series: overlaySeries,
+      });
+
+      const netChildren = [
+        pathBanner,
+        netKpis,
+        chartCard("Application Transfer vs Kernel Network Data Plane over Time", netChartHost),
+      ];
+
+      if (Array.isArray(netView.nodes) && netView.nodes.length > 0) {
+        const nodeTable = makeSortableTable(
+          [
+            { label: "Node", key: "node" },
+            {
+              label: "Host RX (Mean / Peak)",
+              key: "rx_mean_gbps",
+              num: true,
+              format: (_v, row) => `${row.rx_mean_gbps !== null ? `${num(row.rx_mean_gbps, 2)} Gb/s` : "N/A"} / ${row.rx_peak_gbps !== null ? `${num(row.rx_peak_gbps, 2)} Gb/s` : "N/A"}`,
+            },
+            {
+              label: "Host TX (Mean / Peak)",
+              key: "tx_mean_gbps",
+              num: true,
+              format: (_v, row) => `${row.tx_mean_gbps !== null ? `${num(row.tx_mean_gbps, 2)} Gb/s` : "N/A"} / ${row.tx_peak_gbps !== null ? `${num(row.tx_peak_gbps, 2)} Gb/s` : "N/A"}`,
+            },
+            {
+              label: "Top NICs",
+              key: "top_nics",
+              format: (nics) => (Array.isArray(nics) && nics.length
+                ? nics.map((nic) => `${nic.device} (${nic.rx_mean_gbps !== null ? num(nic.rx_mean_gbps, 2) : "0"}/${nic.tx_mean_gbps !== null ? num(nic.tx_mean_gbps, 2) : "0"} Gb/s)`).join(", ")
+                : "N/A"),
+            },
+            {
+              label: "System Drill-Down",
+              key: "node",
+              render: (_v, row) => el("button", {
+                type: "button",
+                className: "nav-jump-btn",
+                textContent: "View Host NICs in System →",
+                onClick: (e) => {
+                  if (e && typeof e.stopPropagation === "function") e.stopPropagation();
+                  jumpToSystemNode(row.node, "y-net");
+                },
+              }),
+            },
+          ],
+          netView.nodes
+        );
+        netChildren.push(
+          el("div", { style: "margin-top:12px" }, [
+            chartCard("Per-Node & NIC Transfer Summary", nodeTable),
+          ])
+        );
+      }
+
+      secNetwork = makeSection(
+        "dt-network",
+        "Engine & Pod Network Data Plane vs Application Transfer",
+        "Container kernel network TX/RX, host NIC traffic, and RDMA kernel-bypass verification",
+        el("div", null, netChildren),
+        netHeaderRight
+      );
+    } else {
+      secNetwork = makeSection(
+        "dt-network",
+        "Engine & Pod Network Data Plane vs Application Transfer",
+        "Container kernel network TX/RX and RDMA bypass telemetry",
+        el("div", { className: "empty-note", textContent: "Network data-plane telemetry was not collected for this run." }),
+        netHeaderRight
+      );
+    }
+    pageNode.appendChild(secNetwork);
+
+    function applyTransferCategory(catId) {
+      const nextCat = ["all", "nixl", "offload", "network"].includes(catId) ? catId : "all";
+      state.transferCategory = nextCat;
+      for (const [id, btn] of Object.entries(catBtns)) {
+        const active = id === nextCat;
+        btn.classList.toggle("active", active);
+        btn.setAttribute("aria-selected", active ? "true" : "false");
+      }
+      if (secNixl) secNixl.style.display = (nextCat === "all" || nextCat === "nixl") ? "" : "none";
+      if (secOffload) secOffload.style.display = (nextCat === "all" || nextCat === "offload") ? "" : "none";
+      if (secNetwork) secNetwork.style.display = (nextCat === "all" || nextCat === "network") ? "" : "none";
+      scheduleReflow(pageNode);
+    }
+    pageNode._setTransferCategory = applyTransferCategory;
+    applyTransferCategory(state.transferCategory || "all");
+  }
+
   function renderRequests(pageNode) {
+    const pal = activePalette();
     const d = state.data;
     const cs = d.client_series || {};
     const buckets = cs.buckets || cs.timeseries || [];
     const fidelityBuckets = Array.isArray(cs.fidelity_series) && cs.fidelity_series.length ? cs.fidelity_series : buckets;
-    const fullWin = (cs.windows && cs.windows.full) || {};
     const dispatchDuration = isFiniteMetric(cs.dispatch_duration_seconds) ? Number(cs.dispatch_duration_seconds) : null;
-    const fullDuration = isFiniteMetric(cs.duration_seconds)
-      ? Number(cs.duration_seconds)
-      : (isFiniteMetric(fullWin.duration_seconds) ? Number(fullWin.duration_seconds) : null);
-    const hasGraceDrain = dispatchDuration !== null && fullDuration !== null && (fullDuration - dispatchDuration) >= 3.0;
-    const fidSubtitle = hasGraceDrain
-      ? `Send window: 0–${fmtDec(dispatchDuration)}s · Grace drain: ${fmtDec(dispatchDuration)}–${fmtDec(fullDuration)}s (in-flight completion)`
-      : "Target arrival rate vs actual send rate and schedule drift (ms)";
+    const fidSubtitle = "Target arrival rate vs actual send rate and schedule drift (ms)";
     const defaultBucketSec = isFiniteMetric(cs.bucket_seconds) ? Number(cs.bucket_seconds) : null;
     const bucketX = (p) => Number(p.mid_seconds ?? p.time_seconds ?? p.start_seconds ?? p.t ?? 0);
     const bucketActualSendRps = (p) => {
@@ -10762,14 +16983,13 @@
         grouped: true,
         items: driftHist.map((b, idx) => ({
           label: String(b.label ?? b.bucket ?? b.bin ?? (b.min_ms != null && b.max_ms != null ? `${b.min_ms}-${b.max_ms}ms` : idx)),
-          segments: [{ label: "Requests", value: b.count ?? b.requests ?? b.value ?? 0, color: PALETTE[2] }],
+          segments: [{ label: "Requests", value: b.count ?? b.requests ?? b.value ?? 0, color: pal[0] }],
         })),
       });
     }
 
     const warmupSeconds = Math.max(0, Number((cs.warmup_seconds ?? (d.task && d.task.warmup_seconds)) || 0) || 0);
-    const lanesSubtitle = "One row per concurrent session slot · Requests packed into slots · a slot is reused once its last request finished"
-      + (warmupSeconds > 0 ? " · shaded span = warmup" : "");
+    const lanesSubtitle = "One row per concurrent session slot · Requests packed into slots · a slot is reused once its last request finished";
     const lanesHost = el("div", { style: "width:100%;min-width:0;" });
     pageNode.appendChild(makeSection("r-lanes", "Sessions over Time", lanesSubtitle, lanesHost));
     SwimlaneCanvas(lanesHost, cs, d.sessions_summary, warmupSeconds);
@@ -10792,8 +17012,8 @@
       items: (cs.prompt_length_buckets || cs.prompt_buckets || []).map((b) => ({
         label: b.label || b.bucket,
         segments: [
-          { label: "TTFT P50 (ms)", value: (b.ttft_ms && b.ttft_ms.p50) ?? b.ttft_p50_ms ?? b.p50_ms ?? 0, color: PALETTE[0], extra: `n=${b.count || 0}` },
-          { label: "TTFT P90 (ms)", value: (b.ttft_ms && b.ttft_ms.p90) ?? b.ttft_p90_ms ?? b.p90_ms ?? 0, color: PALETTE[2], extra: `n=${b.count || 0}` },
+          { label: "TTFT P50 (ms)", value: (b.ttft_ms && b.ttft_ms.p50) ?? b.ttft_p50_ms ?? b.p50_ms ?? 0, color: pal[0], extra: `n=${b.count || 0}` },
+          { label: "TTFT P90 (ms)", value: (b.ttft_ms && b.ttft_ms.p90) ?? b.ttft_p90_ms ?? b.p90_ms ?? 0, color: pal[1], extra: `n=${b.count || 0}` },
         ],
       })),
     });
@@ -10804,8 +17024,8 @@
       items: (ss.cache_buckets || cs.cache_hit_buckets || cs.cache_buckets || []).map((b) => ({
         label: b.label || b.bucket,
         segments: [
-          { label: "TTFT P50 (ms)", value: (b.ttft_ms && b.ttft_ms.p50) ?? b.ttft_p50_ms ?? b.p50_ms ?? 0, color: PALETTE[0], extra: `n=${b.count || 0}` },
-          { label: "TTFT P90 (ms)", value: (b.ttft_ms && b.ttft_ms.p90) ?? b.ttft_p90_ms ?? b.p90_ms ?? 0, color: PALETTE[2], extra: `n=${b.count || 0}` },
+          { label: "TTFT P50 (ms)", value: (b.ttft_ms && b.ttft_ms.p50) ?? b.ttft_p50_ms ?? b.p50_ms ?? 0, color: pal[0], extra: `n=${b.count || 0}` },
+          { label: "TTFT P90 (ms)", value: (b.ttft_ms && b.ttft_ms.p90) ?? b.ttft_p90_ms ?? b.p90_ms ?? 0, color: pal[1], extra: `n=${b.count || 0}` },
         ],
       })),
     });
@@ -10847,7 +17067,7 @@
               : `${rawText} turns`;
         return {
           label: turnLabel,
-          segments: [{ label: "Sessions", value: b.sessions ?? b.count ?? 0, color: PALETTE[3] }],
+          segments: [{ label: "Sessions", value: b.sessions ?? b.count ?? 0, color: pal[0] }],
         };
       }),
     });
@@ -10856,7 +17076,7 @@
       emptyText: ss.reason || "Conversation tree depth unavailable.",
       items: depths.map((b) => ({
         label: `depth ${b.depth ?? b.label}`,
-        segments: [{ label: "Sessions", value: b.sessions ?? b.count ?? 0, color: PALETTE[1] }],
+        segments: [{ label: "Sessions", value: b.sessions ?? b.count ?? 0, color: pal[0] }],
       })),
     });
 
@@ -11139,6 +17359,7 @@
   }
 
   function renderSystem(pageNode) {
+    const pal = activeLinePalette();
     cleanupChartMountsIn(pageNode);
     if (Array.isArray(pageNode._systemMounts) && pageNode._systemMounts.length) {
       for (const m of pageNode._systemMounts) {
@@ -11387,12 +17608,24 @@
       : firstFinite(sys.host_peak_power_watts, energy.host_peak_power_watts, statMax(summary.host_power_watts));
     const hostEnergyWh = selectedNodeObj ? null : firstFinite(energy.host_energy_wh, sys.host_energy_wh);
 
+    const sysSummaryAccelPower = extractAccelPowerPair(summary);
+    const sysNodeAccelPairs = perNode.map((n) => extractAccelPowerPair(n));
+    const sysNodeAvgList = sysNodeAccelPairs.map((p) => p.avgW).filter((v) => v !== null);
+    const sysNodePeakList = sysNodeAccelPairs.map((p) => p.peakW).filter((v) => v !== null);
     const accPowerAvg = selectedNodeObj
-      ? podStatMean(selectedNodeObj, "gpu_power_watts")
-      : firstFinite(podStatMean(summary, "gpu_power_watts"), energy.accelerator_avg_power_watts);
+      ? extractAccelPowerPair(selectedNodeObj).avgW
+      : firstFinite(
+          sysSummaryAccelPower.avgW,
+          energy.accelerator_avg_power_watts,
+          sysNodeAvgList.length > 0 ? sysNodeAvgList.reduce((s, v) => s + v, 0) : null
+        );
     const accPowerPeak = selectedNodeObj
-      ? statMax(selectedNodeObj.gpu_power_watts)
-      : firstFinite(statMax(summary.gpu_power_watts), energy.accelerator_peak_power_watts);
+      ? extractAccelPowerPair(selectedNodeObj).peakW
+      : firstFinite(
+          sysSummaryAccelPower.peakW,
+          energy.accelerator_peak_power_watts,
+          sysNodePeakList.length > 0 ? sysNodePeakList.reduce((s, v) => s + v, 0) : null
+        );
     const accTempPeak = selectedNodeObj
       ? firstFinite(statMax(selectedNodeObj.gpu_temperature_celsius), podStatMean(selectedNodeObj, "gpu_temperature_celsius"))
       : firstFinite(statMax(summary.gpu_temperature_celsius), podStatMean(summary, "gpu_temperature_celsius"));
@@ -11652,7 +17885,7 @@
         y: clampPct(p.cpu_usage_percent ?? p.host_cpu_usage_percent ?? p.host_cpu_percent ?? p.cpu_pct),
       }));
       if (pts.some(isFiniteChartPoint)) {
-        cpuSeriesList.push({ label: `${selectedNodeName} CPU %`, color: PALETTE[0], points: pts });
+        cpuSeriesList.push({ label: `${selectedNodeName} CPU %`, color: pal[0], points: pts });
       }
     } else {
       const aggPts = hostSeries.map((p) => ({
@@ -11664,7 +17897,7 @@
       if (hasSys && aggPts.some(isFiniteChartPoint)) {
         cpuSeriesList.push({
           label: isMultiNode ? "Host CPU % (Aggregate)" : "Host CPU %",
-          color: PALETTE[0],
+          color: pal[0],
           points: aggPts,
         });
       }
@@ -11677,7 +17910,7 @@
           if (mapped.some(isFiniteChartPoint)) {
             cpuSeriesList.push({
               label: `${nodeName} CPU %`,
-              color: PALETTE[(idx + 1) % PALETTE.length],
+              color: pal[cpuSeriesList.length % pal.length],
               dashed: true,
               points: mapped,
             });
@@ -11745,19 +17978,19 @@
       const fmtMemTip = (v) => `${fmtDec(v)} ${memScale.unit}`;
       const fmtDiskTip = (v) => `${fmtDec(v)} ${diskScale.unit}`;
       if (memUsedPts.some(isFiniteChartPoint)) {
-        memDiskSeries.push({ label: `Mem Used (${memScale.unit})`, color: PALETTE[0], points: memUsedPts, formatValue: fmtMemTip });
+        memDiskSeries.push({ label: `Mem Used (${memScale.unit})`, color: pal[memDiskSeries.length % pal.length], points: memUsedPts, formatValue: fmtMemTip });
         hasMemSeries = true;
       }
       if (memAvailPts.some(isFiniteChartPoint)) {
-        memDiskSeries.push({ label: `Mem Available (${memScale.unit})`, color: PALETTE[5], dashed: true, points: memAvailPts, formatValue: fmtMemTip });
+        memDiskSeries.push({ label: `Mem Available (${memScale.unit})`, color: pal[memDiskSeries.length % pal.length], dashed: true, points: memAvailPts, formatValue: fmtMemTip });
         hasMemSeries = true;
       }
       if (diskReadPts.some(isFiniteChartPoint)) {
-        memDiskSeries.push({ label: `Disk Read (${diskScale.unit})`, axis: "right", color: PALETTE[1], points: diskReadPts, formatValue: fmtDiskTip });
+        memDiskSeries.push({ label: `Disk Read (${diskScale.unit})`, axis: "right", color: pal[memDiskSeries.length % pal.length], points: diskReadPts, formatValue: fmtDiskTip });
         hasDiskSeries = true;
       }
       if (diskWritePts.some(isFiniteChartPoint)) {
-        memDiskSeries.push({ label: `Disk Write (${diskScale.unit})`, axis: "right", color: PALETTE[2], points: diskWritePts, formatValue: fmtDiskTip });
+        memDiskSeries.push({ label: `Disk Write (${diskScale.unit})`, axis: "right", color: pal[memDiskSeries.length % pal.length], points: diskWritePts, formatValue: fmtDiskTip });
         hasDiskSeries = true;
       }
     }
@@ -11794,10 +18027,10 @@
       if (activeNic === BY_NIC_SCOPE) {
         const plottedNicGroups =
           availableNics.length <= 5
-            ? availableNics.map((dev, idx) => ({ label: dev, devices: [dev], color: PALETTE[idx] }))
+            ? availableNics.map((dev, idx) => ({ label: dev, devices: [dev], color: pal[idx] }))
             : [
-                ...availableNics.slice(0, 4).map((dev, idx) => ({ label: dev, devices: [dev], color: PALETTE[idx] })),
-                { label: "Other", devices: availableNics.slice(4), color: PALETTE[4] },
+                ...availableNics.slice(0, 4).map((dev, idx) => ({ label: dev, devices: [dev], color: pal[idx] })),
+                { label: "Other", devices: availableNics.slice(4), color: pal[4] },
               ];
         for (const grp of plottedNicGroups) {
           const { rxPts, txPts } = buildNicDirectionPoints(activeNetPoints, grp.devices);
@@ -11811,10 +18044,10 @@
       } else if (activeNic) {
         const { rxPts, txPts } = buildNicDirectionPoints(activeNetPoints, [activeNic]);
         if (rxPts.some(isFiniteChartPoint)) {
-          rawNetSeries.push({ label: `${activeNic} RX`, color: PALETTE[0], points: rxPts });
+          rawNetSeries.push({ label: `${activeNic} RX`, color: pal[rawNetSeries.length % pal.length], points: rxPts });
         }
         if (txPts.some(isFiniteChartPoint)) {
-          rawNetSeries.push({ label: `${activeNic} TX`, color: PALETTE[1], points: txPts });
+          rawNetSeries.push({ label: `${activeNic} TX`, color: pal[rawNetSeries.length % pal.length], points: txPts });
         }
       } else {
         const rxPts = activeNetPoints.map((p) => {
@@ -11841,8 +18074,8 @@
           }
           return { x, y: null };
         });
-        if (rxPts.some(isFiniteChartPoint)) rawNetSeries.push({ label: "Network RX", color: PALETTE[0], points: rxPts });
-        if (txPts.some(isFiniteChartPoint)) rawNetSeries.push({ label: "Network TX", color: PALETTE[1], points: txPts });
+        if (rxPts.some(isFiniteChartPoint)) rawNetSeries.push({ label: "Network RX", color: pal[rawNetSeries.length % pal.length], points: rxPts });
+        if (txPts.some(isFiniteChartPoint)) rawNetSeries.push({ label: "Network TX", color: pal[rawNetSeries.length % pal.length], points: txPts });
       }
     }
 
@@ -11946,30 +18179,1804 @@
       x: p._t ?? p.t,
       y: firstFinite(p.host_power_watts, p.host_power_w),
     }));
-    const accelPwrSrc = activeAccelSeries.some((p) => isFiniteMetric(p.gpu_power_watts ?? p.accelerator_power_watts))
+    const accelPwrMetric = (p) => firstFinite(p.gpu_power_watts, p.xpu_power_watts, p.power_watts, p.accelerator_power_watts);
+    const accelPwrSrc = activeAccelSeries.some((p) => isFiniteMetric(accelPwrMetric(p)))
       ? activeAccelSeries
       : (!selectedNodeName ? hostSeries : []);
     const accelPwrPts = accelPwrSrc.map((p) => ({
       x: p._t ?? p.t,
-      y: firstFinite(p.gpu_power_watts, p.accelerator_power_watts),
+      y: accelPwrMetric(p),
     }));
+    const pwrSeries = [];
+    if (hostPwrPts.some(isFiniteChartPoint)) {
+      pwrSeries.push({ label: "Host Power (W)", color: pal[pwrSeries.length % pal.length], points: hostPwrPts });
+    }
+    if (accelPwrPts.some(isFiniteChartPoint)) {
+      pwrSeries.push({ label: `${accelLabel} Power (W)`, color: pal[pwrSeries.length % pal.length], points: accelPwrPts });
+    }
     const pwrMount = LineBandChart(pwrHost, {
       emptyText: note,
-      series: [
-        ...(hostPwrPts.some(isFiniteChartPoint) ? [{ label: "Host Power (W)", color: PALETTE[1], points: hostPwrPts }] : []),
-        ...(accelPwrPts.some(isFiniteChartPoint) ? [{ label: `${accelLabel} Power (W)`, color: PALETTE[2], points: accelPwrPts }] : []),
-      ],
+      series: pwrSeries,
     });
     pageNode._systemMounts = [cpuMount, memMount, netMount, pwrMount].filter(Boolean);
     pageNode._systemSubs = state.crosshairSubscribers.slice(subStart);
     scheduleReflow(pageNode);
   }
 
-  function jumpToSystemNode(nodeName) {
+  function jumpToSystemNode(nodeName, anchorId = null) {
     state.systemNode = nodeName || null;
     state.systemNic = null;
     renderAllPages();
-    switchPage("system");
+    switchPage("system", anchorId || "y-net");
+  }
+
+  const VIRTUAL_NIC_RE = /^(?:lo|veth.*|cali.*|cilium.*|flannel.*|cni.*|docker.*|virbr.*|kube-ipvs.*|tunl.*|vxlan.*|genev.*|wg.*|br-.*)$/i;
+  const TOPO_ACTIVE_FLOOR_BPS = 125000;
+
+  function topoCleanText(val) {
+    if (typeof val !== "string") return null;
+    const t = val.trim();
+    return t || null;
+  }
+
+  function topoRoleLabel(role, plural) {
+    const r = String(role || "").trim().toLowerCase();
+    if (r === "prefill") return plural ? "Prefill" : "Prefill";
+    if (r === "decode") return plural ? "Decode" : "Decode";
+    if (r === "worker" || r === "model-server") return "Worker";
+    if (r === "epp" || r === "router") return "Router";
+    return r ? r.charAt(0).toUpperCase() + r.slice(1) : "Worker";
+  }
+
+  function topoExtractPciBus(pciBdf, fallbackDomain) {
+    const s = topoCleanText(pciBdf);
+    if (s) {
+      const m = s.match(/^(?:([0-9a-fA-F]{4}):)?([0-9a-fA-F]{2}):/);
+      if (m) {
+        const pciDomain = (m[1] || "0000").toLowerCase();
+        const busHex = m[2].toLowerCase();
+        return { pciDomain, domain: `${pciDomain}:${busHex}`, bus: parseInt(busHex, 16), busHex };
+      }
+    }
+    const domStr = topoCleanText(fallbackDomain);
+    if (domStr) {
+      const dm = domStr.match(/^([0-9a-fA-F]{4}):([0-9a-fA-F]{2})$/);
+      if (dm) {
+        const pciDomain = dm[1].toLowerCase();
+        const busHex = dm[2].toLowerCase();
+        return { pciDomain, domain: `${pciDomain}:${busHex}`, bus: parseInt(busHex, 16), busHex };
+      }
+    }
+    return null;
+  }
+
+  function topoNonNegInt(val, maxVal) {
+    const num = firstFinite(val);
+    if (num === null) return null;
+    const rounded = Math.round(num);
+    if (rounded < 0 || (maxVal !== undefined && rounded > maxVal)) return null;
+    return rounded;
+  }
+
+  function topoParseBoundedInt(val, minVal, maxVal, prefixRe) {
+    if (typeof val === "string" && prefixRe) {
+      const cleaned = val.trim().replace(prefixRe, "");
+      if (!cleaned) return null;
+      const parsed = Number(cleaned);
+      if (Number.isFinite(parsed)) {
+        const r = Math.round(parsed);
+        if (r >= minVal && r <= maxVal) return r;
+      }
+      return null;
+    }
+    const num = firstFinite(val);
+    if (num === null) return null;
+    const r = Math.round(num);
+    return r >= minVal && r <= maxVal ? r : null;
+  }
+
+  function topoNaturalCompare(a, b) {
+    const sa = String(a || "");
+    const sb = String(b || "");
+    const pa = sa.match(/(\d+|\D+)/g) || [sa];
+    const pb = sb.match(/(\d+|\D+)/g) || [sb];
+    const len = Math.min(pa.length, pb.length);
+    for (let i = 0; i < len; i++) {
+      const ca = pa[i];
+      const cb = pb[i];
+      const na = /^\d+$/.test(ca) ? Number(ca) : null;
+      const nb = /^\d+$/.test(cb) ? Number(cb) : null;
+      if (na !== null && nb !== null) {
+        if (na !== nb) return na - nb;
+      } else if (ca !== cb) {
+        return ca.localeCompare(cb);
+      }
+    }
+    return pa.length - pb.length;
+  }
+
+  function topoShortModel(model) {
+    const s = topoCleanText(model);
+    if (!s) return null;
+    if (s.length <= 24) return s;
+    return `${s.slice(0, 21)}...`;
+  }
+
+  function topoFormatSpeedMtu(speedGbps, mtuBytes) {
+    const parts = [];
+    if (isFiniteMetric(speedGbps) && Number(speedGbps) > 0) {
+      parts.push(`${fmtDec(Number(speedGbps))}GbE`);
+    }
+    if (isFiniteMetric(mtuBytes) && Number(mtuBytes) > 0) {
+      parts.push(`MTU ${intFmt(Number(mtuBytes))}`);
+    }
+    return parts.join(" · ");
+  }
+
+  function topoBusDistanceToRc(bus, rc) {
+    if (bus === null || !rc || rc.minBus === null || rc.maxBus === null) return Infinity;
+    if (bus >= rc.minBus && bus <= rc.maxBus) return 0;
+    return bus < rc.minBus ? rc.minBus - bus : bus - rc.maxBus;
+  }
+
+  function buildHardwareTopologyModel(d) {
+    const data = d || {};
+    const st = data.server_telemetry || {};
+    const f = data.forensics || {};
+    const cs = data.client_series || {};
+    const sys = st.system || st.host_metrics || {};
+    const manifest = data.run_manifest || {};
+    const accelLabel = getHwLabel(st);
+    const hwProfiles = Array.isArray(st.hardware_profiles) ? st.hardware_profiles : [];
+    const primaryProfile = hwProfiles[0] || st.hardware_profile || manifest.hardware_profile || null;
+    const profileModelFallback =
+      topoCleanText(st.accelerator_summary) ||
+      (primaryProfile && Array.isArray(primaryProfile.models) ? topoCleanText(primaryProfile.models[0]) : null) ||
+      (primaryProfile ? topoCleanText(primaryProfile.display_name) : null) ||
+      topoCleanText(data.task && data.task.hardware) ||
+      null;
+
+    const rawPerNode = Array.isArray(st.per_node)
+      ? st.per_node.filter((n) => n && typeof n === "object")
+      : [];
+    const allPerPod = Array.isArray(st.per_pod) ? st.per_pod.filter((p) => p && typeof p === "object") : [];
+    const rawPerPod = allPerPod.filter(
+      (p) => effectiveReportPodRole(p) !== "runner" && effectiveReportPodRole(p) !== "epp"
+    );
+
+    let nodesList = rawPerNode.slice();
+    if (!nodesList.length && rawPerPod.length) {
+      const byNode = new Map();
+      for (const p of rawPerPod) {
+        const nName = topoCleanText(p.node);
+        if (!nName) continue;
+        if (!byNode.has(nName)) {
+          byNode.set(nName, {
+            node: nName,
+            roles: [],
+            pods: [],
+            allocated_accelerators: 0,
+            _hasAlloc: false,
+          });
+        }
+        const agg = byNode.get(nName);
+        const r = effectiveReportPodRole(p) || topoCleanText(p.role) || "worker";
+        if (r && !agg.roles.includes(r)) agg.roles.push(r);
+        if (p.pod) agg.pods.push(p.pod);
+        const pAlloc = firstFinite(p.allocated_accelerators);
+        if (pAlloc !== null) {
+          agg.allocated_accelerators += pAlloc;
+          agg._hasAlloc = true;
+        }
+      }
+      if (byNode.size > 0) {
+        nodesList = Array.from(byNode.values()).map((n) => {
+          const out = { ...n, pod_count: n.pods.length };
+          if (!n._hasAlloc) delete out.allocated_accelerators;
+          delete out._hasAlloc;
+          return out;
+        });
+      }
+    }
+    if (!nodesList.length) {
+      const fallbackNames = Array.isArray(st.nodes) ? st.nodes : (Array.isArray(sys.nodes) ? sys.nodes : []);
+      const seenNames = new Set();
+      for (const rawName of fallbackNames) {
+        const cleaned = topoCleanText(rawName);
+        if (cleaned && !seenNames.has(cleaned)) {
+          seenNames.add(cleaned);
+          nodesList.push({ node: cleaned });
+        }
+      }
+    }
+
+    const nixlView = resolveNixlBandwidth(f, st, cs, state.windowMode);
+    const ts =
+      nixlView && nixlView.available && nixlView.transport_signal
+        ? nixlView.transport_signal
+        : (f && f.nixl_bandwidth && f.nixl_bandwidth.transport_signal ? f.nixl_bandwidth.transport_signal : {});
+    const nixlMeanGbps = firstFinite(
+      ts.nixl_mean_gbps,
+      nixlView && nixlView.available && nixlView.summary ? nixlView.summary.agg_bw_mean_gbps : null,
+      f && f.nixl_bandwidth && f.nixl_bandwidth.summary ? f.nixl_bandwidth.summary.agg_bw_mean_gbps : null
+    );
+    const kernelRatio = firstFinite(ts.kernel_net_to_nixl_ratio);
+    const rawCls = String(ts && ts.classification ? ts.classification : "").trim().toLowerCase();
+
+    let hasActiveRdmaCounters = false;
+    for (const n of nodesList) {
+      const rawNics = Array.isArray(n.network_interfaces) ? n.network_interfaces : [];
+      for (const nic of rawNics) {
+        if (!nic || typeof nic !== "object") continue;
+        const dev = topoCleanText(nic.device || nic.ib_device || nic.name || nic.interface);
+        if (!dev || VIRTUAL_NIC_RE.test(dev)) continue;
+        if (nic.up === false || String(nic.operstate || "").toLowerCase() === "down") continue;
+        if (nic.rdma === true) {
+          const rRxMean = Math.max(0, podStatMean(nic, "rdma_rx_bytes_per_second") ?? 0);
+          const rTxMean = Math.max(0, podStatMean(nic, "rdma_tx_bytes_per_second") ?? 0);
+          const rRxMax = Math.max(0, firstFinite(statMax(nic.rdma_rx_bytes_per_second)) ?? 0);
+          const rTxMax = Math.max(0, firstFinite(statMax(nic.rdma_tx_bytes_per_second)) ?? 0);
+          if (rRxMean + rTxMean >= TOPO_ACTIVE_FLOOR_BPS || rRxMax + rTxMax >= TOPO_ACTIVE_FLOOR_BPS) {
+            hasActiveRdmaCounters = true;
+            break;
+          }
+        }
+      }
+      if (hasActiveRdmaCounters) break;
+    }
+
+    let transport;
+    if (
+      rawCls === "kernel_bypass_confirmed" ||
+      rawCls === "rdma_bypass" ||
+      (hasActiveRdmaCounters && !(kernelRatio !== null && kernelRatio >= 0.35)) ||
+      (nixlMeanGbps !== null && nixlMeanGbps >= 0.04 && kernelRatio !== null && kernelRatio < 0.35)
+    ) {
+      transport = {
+        mode: "rdma",
+        shortLabel: "RDMA",
+        label: "RDMA (Kernel-Bypass)",
+        linkStyle: "dashed",
+        fabricTitle: hasActiveRdmaCounters
+          ? "RDMA Data Plane Fabric — InfiniBand / RoCE"
+          : "RDMA Data Plane Fabric — Kernel-Bypass",
+      };
+    } else if (
+      rawCls === "mixed_path" ||
+      (hasActiveRdmaCounters && kernelRatio !== null && kernelRatio >= 0.35) ||
+      (nixlMeanGbps !== null && nixlMeanGbps >= 0.04 && kernelRatio !== null && kernelRatio >= 0.35 && kernelRatio < 0.80)
+    ) {
+      transport = {
+        mode: "mixed",
+        shortLabel: "Mixed",
+        label: "Mixed RDMA + TCP",
+        linkStyle: "dashed",
+        fabricTitle: "Mixed Data Plane — NIXL + Kernel Ethernet",
+      };
+    } else if (rawCls === "tcp_fallback_suspected" || rawCls === "tcp_fallback") {
+      transport = {
+        mode: "tcp",
+        shortLabel: "TCP",
+        label: "TCP / Socket (NIXL Fallback)",
+        linkStyle: "solid",
+        fabricTitle: "TCP / Ethernet Data Plane — Kernel Socket Path",
+      };
+    } else if (nixlMeanGbps !== null && nixlMeanGbps > 0 && kernelRatio !== null && kernelRatio >= 0.80) {
+      transport = {
+        mode: "tcp",
+        shortLabel: "TCP",
+        label: "TCP / Socket",
+        linkStyle: "solid",
+        fabricTitle: "TCP / Ethernet Data Plane — Kernel Socket Path",
+      };
+    } else {
+      transport = {
+        mode: "tcp",
+        shortLabel: "TCP",
+        label: "TCP / Ethernet",
+        linkStyle: "solid",
+        fabricTitle: "TCP / Ethernet Data Plane",
+      };
+    }
+
+    const totalNodes = nodesList.length;
+    if (!totalNodes) {
+      return {
+        accelLabel,
+        transport,
+        controlPlane: null,
+        groups: [],
+        totalNodes: 0,
+        totalAlloc: 0,
+        totalCap: null,
+        hasPciDomains: false,
+        hasNumaDomains: false,
+        hasControlPlane: false,
+        hasIdleSlots: false,
+        headline: "",
+        fabricMeta: "",
+        activeNicsByNode: new Map(),
+      };
+    }
+
+    const activeNicsByNode = new Map();
+    const hasMetaField = (nic) => Boolean(
+      nic &&
+      typeof nic === "object" &&
+      (
+        "rx_bytes_per_second" in nic ||
+        "tx_bytes_per_second" in nic ||
+        "rdma_rx_bytes_per_second" in nic ||
+        "rdma_tx_bytes_per_second" in nic ||
+        "speed_gbps" in nic ||
+        "speed_bytes" in nic ||
+        "mtu_bytes" in nic ||
+        "up" in nic ||
+        "operstate" in nic ||
+        "rdma" in nic ||
+        "ib_device" in nic
+      )
+    );
+
+    const processedNodes = nodesList.map((n, nodeIdx) => {
+      const nodeName = topoCleanText(n.node || n.name) || `node-${nodeIdx + 1}`;
+      const rawRoles = Array.isArray(n.roles) ? n.roles : [];
+      const roles = [];
+      for (const rr of rawRoles) {
+        const rl = String(rr || "").trim().toLowerCase();
+        if (rl && rl !== "epp" && rl !== "router" && rl !== "runner" && !roles.includes(rl)) {
+          roles.push(rl);
+        }
+      }
+      if (!roles.length) {
+        const nodePods = rawPerPod.filter((p) => topoCleanText(p.node) === nodeName);
+        for (const np of nodePods) {
+          const r = effectiveReportPodRole(np);
+          if (r && r !== "epp" && r !== "router" && r !== "runner" && !roles.includes(r)) {
+            roles.push(r);
+          }
+        }
+      }
+      if (!roles.length) roles.push("worker");
+      roles.sort();
+
+      const cpuSockets = positiveFinite(n.cpu_sockets);
+      const cpuModel = topoCleanText(n.cpu_model);
+      const cpuCoresPerSocket = positiveFinite(n.cpu_cores_per_socket);
+      const cpuLogicalThreads = positiveFinite(n.cpu_logical_threads);
+      const cpuCapCores = firstFinite(n.cpu_capacity_cores, n.cpu_allocatable_cores);
+      const arch = topoCleanText(n.architecture);
+
+      const ramBytes = positiveFinite(firstFinite(n.memory_capacity_bytes, n.memory_total_bytes));
+      const ramGib = ramBytes !== null ? ramBytes / 1073741824 : null;
+      const ramBucketGib = ramGib !== null ? (ramGib >= 64 ? Math.round(ramGib / 8) * 8 : Math.round(ramGib)) : null;
+      const rawNumaBytes = Array.isArray(n.numa_memory_bytes)
+        ? n.numa_memory_bytes.filter((b) => isFiniteMetric(b) && Number(b) > 0).map(Number)
+        : [];
+      const explicitNumaNodes = positiveFinite(n.numa_nodes);
+
+      const nodeAccelModel = topoCleanText(n.accelerator_model) || profileModelFallback;
+      const allocAccel = firstFinite(n.allocated_accelerators);
+      const capAccel = firstFinite(n.accelerator_capacity);
+
+      // Devices & allocation / idle-slot reconciliation
+      const rawDevices = Array.isArray(n.devices) ? n.devices.filter((dev) => dev && typeof dev === "object") : [];
+      const devices = rawDevices.map((dev, devIdx) => {
+        const bdf = topoCleanText(dev.pci_bdf);
+        const rawDom = topoCleanText(dev.pci_domain);
+        const pciInfo = topoExtractPciBus(bdf, rawDom);
+        return {
+          device_id: topoCleanText(dev.device_id) || bdf || `dev-${devIdx}`,
+          allocated: Boolean(dev.allocated),
+          pci_bdf: bdf ? bdf.toLowerCase() : null,
+          pci_domain: pciInfo ? pciInfo.pciDomain : (rawDom ? rawDom.split(":")[0].toLowerCase() : null),
+          pciDomBus: pciInfo ? pciInfo.domain : (rawDom ? rawDom.toLowerCase() : null),
+          pciBus: pciInfo ? pciInfo.bus : null,
+          busHex: pciInfo ? pciInfo.busHex : null,
+          pci_link_gen: topoParseBoundedInt(dev.pci_link_gen, 1, 8, /^gen/i),
+          pci_lanes: topoParseBoundedInt(dev.pci_lanes, 1, 64, /^x/i),
+          numa_node: topoNonNegInt(dev.numa_node, 15),
+          model: topoCleanText(dev.model) || nodeAccelModel,
+          pod: topoCleanText(dev.pod),
+          role: topoCleanText(dev.role),
+          syntheticIdle: false,
+        };
+      });
+
+      if (devices.length > 0 && allocAccel !== null) {
+        const explicitAlloc = devices.filter((dev) => dev.allocated).length;
+        if (explicitAlloc < allocAccel) {
+          const needed = Math.min(devices.length - explicitAlloc, Math.round(allocAccel - explicitAlloc));
+          const unallocIndices = devices
+            .map((dev, idx) => ({ dev, idx }))
+            .filter((entry) => !entry.dev.allocated)
+            .sort((a, b) => {
+              const ka = `${a.dev.pci_domain || ""}|${a.dev.pci_bdf || ""}|${a.dev.device_id || ""}`;
+              const kb = `${b.dev.pci_domain || ""}|${b.dev.pci_bdf || ""}|${b.dev.device_id || ""}`;
+              return ka.localeCompare(kb);
+            });
+          for (let i = 0; i < needed && i < unallocIndices.length; i++) {
+            devices[unallocIndices[i].idx].allocated = true;
+          }
+        }
+      }
+      if (devices.length > 0 && capAccel !== null && devices.length < capAccel) {
+        const missing = Math.round(capAccel - devices.length);
+        for (let i = 0; i < missing; i++) {
+          devices.push({
+            device_id: `idle-slot-${devices.length + 1}`,
+            allocated: false,
+            pci_bdf: null,
+            pci_domain: null,
+            pciDomBus: null,
+            pciBus: null,
+            busHex: null,
+            pci_link_gen: null,
+            pci_lanes: null,
+            numa_node: null,
+            model: nodeAccelModel,
+            pod: null,
+            role: null,
+            syntheticIdle: true,
+          });
+        }
+      } else if (!devices.length && (allocAccel !== null || capAccel !== null)) {
+        const totalSlots = Math.max(Math.round(capAccel ?? 0), Math.round(allocAccel ?? 0));
+        const allocSlots = Math.min(totalSlots, Math.round(allocAccel ?? 0));
+        for (let i = 0; i < totalSlots; i++) {
+          devices.push({
+            device_id: `slot-${i}`,
+            allocated: i < allocSlots,
+            pci_bdf: null,
+            pci_domain: null,
+            pciDomBus: null,
+            pciBus: null,
+            busHex: null,
+            pci_link_gen: null,
+            pci_lanes: null,
+            numa_node: null,
+            model: nodeAccelModel,
+            pod: null,
+            role: null,
+            syntheticIdle: i >= allocSlots,
+          });
+        }
+      }
+
+      // Active NIC filtering (4-tier + RDMA HCA & <=10G mgmt exclusion)
+      const rawNics = Array.isArray(n.network_interfaces) ? n.network_interfaces : [];
+      const nonVirtualAll = [];
+      const candidates = [];
+      let anyMetaSeen = false;
+      for (const rawNic of rawNics) {
+        const isObj = rawNic && typeof rawNic === "object";
+        const dev = typeof rawNic === "string"
+          ? topoCleanText(rawNic)
+          : (isObj ? topoCleanText(rawNic.device || rawNic.ib_device || rawNic.name || rawNic.interface) : null);
+        if (!dev || VIRTUAL_NIC_RE.test(dev)) continue;
+        nonVirtualAll.push(dev);
+        if (isObj && hasMetaField(rawNic)) anyMetaSeen = true;
+        if (isObj && (rawNic.up === false || String(rawNic.operstate || "").toLowerCase() === "down")) {
+          continue;
+        }
+        const netRxMean = isObj ? Math.max(0, podStatMean(rawNic, "rx_bytes_per_second") ?? 0) : 0;
+        const netTxMean = isObj ? Math.max(0, podStatMean(rawNic, "tx_bytes_per_second") ?? 0) : 0;
+        const netMeanBps = netRxMean + netTxMean;
+        const netPeakBps = isObj
+          ? Math.max(
+              netMeanBps,
+              Math.max(0, firstFinite(statMax(rawNic.rx_bytes_per_second)) ?? 0) +
+                Math.max(0, firstFinite(statMax(rawNic.tx_bytes_per_second)) ?? 0)
+            )
+          : 0;
+        const rdmaRxMean = isObj ? Math.max(0, podStatMean(rawNic, "rdma_rx_bytes_per_second") ?? 0) : 0;
+        const rdmaTxMean = isObj ? Math.max(0, podStatMean(rawNic, "rdma_tx_bytes_per_second") ?? 0) : 0;
+        const rdmaMeanBps = rdmaRxMean + rdmaTxMean;
+        const rdmaPeakBps = isObj
+          ? Math.max(
+              rdmaMeanBps,
+              Math.max(0, firstFinite(statMax(rawNic.rdma_rx_bytes_per_second)) ?? 0) +
+                Math.max(0, firstFinite(statMax(rawNic.rdma_tx_bytes_per_second)) ?? 0)
+            )
+          : 0;
+        const totalMeanBps = netMeanBps + rdmaMeanBps;
+        const totalPeakBps = Math.max(netPeakBps + rdmaPeakBps, totalMeanBps);
+        const speedBytes = isObj ? positiveFinite(rawNic.speed_bytes) : null;
+        const speedGbps = isObj
+          ? (positiveFinite(rawNic.speed_gbps) ?? (speedBytes !== null ? (speedBytes * 8) / 1e9 : null))
+          : null;
+        const mtuBytes = isObj ? positiveFinite(rawNic.mtu_bytes) : null;
+        const nicBdf = isObj ? topoCleanText(rawNic.pci_bdf) : null;
+        const nicPci = topoExtractPciBus(nicBdf, null);
+        candidates.push({
+          device: dev,
+          ibDevice: isObj ? topoCleanText(rawNic.ib_device) : null,
+          hcaType: isObj ? topoCleanText(rawNic.hca_type) : null,
+          rdma: Boolean(isObj && rawNic.rdma === true),
+          up: isObj && "up" in rawNic ? rawNic.up : null,
+          speedGbps,
+          mtuBytes,
+          pci_bdf: nicBdf ? nicBdf.toLowerCase() : null,
+          pciDomain: nicPci ? nicPci.pciDomain : null,
+          pciBus: nicPci ? nicPci.bus : null,
+          busHex: nicPci ? nicPci.busHex : null,
+          numaNode: isObj ? topoNonNegInt(rawNic.numa_node, 15) : null,
+          netMeanBps,
+          rdmaMeanBps,
+          rdmaPeakBps,
+          totalMeanBps,
+          totalPeakBps,
+          observedGbps: totalMeanBps > 0 ? (totalMeanBps * 8) / 1e9 : (totalPeakBps > 0 ? (totalPeakBps * 8) / 1e9 : null),
+          synthetic: false,
+        });
+      }
+
+      const nodePeakMeanBps = candidates.length ? Math.max(...candidates.map((c) => c.totalMeanBps)) : 0;
+      const activeThresholdBps = Math.max(TOPO_ACTIVE_FLOOR_BPS, nodePeakMeanBps * 0.05);
+      let selectedNics = [];
+
+      if (transport.mode === "rdma" || transport.mode === "mixed") {
+        const tier1 = candidates.filter(
+          (c) => c.rdma && (c.rdmaMeanBps >= TOPO_ACTIVE_FLOOR_BPS || c.rdmaPeakBps >= TOPO_ACTIVE_FLOOR_BPS)
+        );
+        if (tier1.length > 0) {
+          selectedNics = tier1.map((c) => ({ ...c, transportTag: "RDMA", bypassInferred: false }));
+          if (transport.mode === "mixed") {
+            const tier1Set = new Set(tier1);
+            for (const c of candidates) {
+              if (!tier1Set.has(c) && c.netMeanBps >= activeThresholdBps) {
+                selectedNics.push({ ...c, transportTag: "TCP", bypassInferred: false });
+              }
+            }
+          }
+        }
+      }
+      if (!selectedNics.length && transport.mode === "rdma") {
+        const tier1b = candidates.filter((c) => c.up !== false && c.rdma === true);
+        if (tier1b.length > 0) {
+          selectedNics = tier1b.map((c) => ({
+            ...c,
+            transportTag: "RDMA",
+            bypassInferred: c.totalMeanBps < TOPO_ACTIVE_FLOOR_BPS && c.totalPeakBps < TOPO_ACTIVE_FLOOR_BPS,
+          }));
+        }
+      }
+      if (!selectedNics.length && transport.mode === "rdma") {
+        const tier2 = candidates.filter(
+          (c) =>
+            c.up !== false &&
+            ((c.speedGbps !== null && c.speedGbps >= 25) || (c.mtuBytes !== null && c.mtuBytes >= 4000)) &&
+            !(c.speedGbps !== null && c.speedGbps <= 10 && !(c.mtuBytes !== null && c.mtuBytes >= 4000))
+        );
+        if (tier2.length > 0) {
+          selectedNics = tier2.map((c) => ({
+            ...c,
+            transportTag: "RDMA",
+            bypassInferred: c.totalMeanBps < TOPO_ACTIVE_FLOOR_BPS,
+          }));
+        }
+      }
+      if (!selectedNics.length) {
+        const tier3Mean = candidates.filter((c) => c.totalMeanBps >= activeThresholdBps);
+        const tier3 = tier3Mean.length > 0 ? tier3Mean : candidates.filter((c) => c.totalPeakBps >= TOPO_ACTIVE_FLOOR_BPS);
+        if (tier3.length > 0) {
+          selectedNics = tier3.map((c) => ({
+            ...c,
+            transportTag: c.rdma ? "RDMA" : transport.shortLabel,
+            bypassInferred: false,
+          }));
+        }
+      }
+      if (selectedNics.length > 0) {
+        const hasFastOrRdma = selectedNics.some((c) => c.rdma || (c.speedGbps !== null && c.speedGbps >= 25));
+        if (hasFastOrRdma) {
+          const nodeTotalMeanBps = candidates.reduce((acc, c) => acc + c.totalMeanBps, 0);
+          selectedNics = selectedNics.filter((c) => {
+            const isLowMgmt = !c.rdma && c.speedGbps !== null && c.speedGbps <= 10 && !(c.mtuBytes !== null && c.mtuBytes >= 4000);
+            if (!isLowMgmt) return true;
+            return transport.mode === "mixed" && nodeTotalMeanBps > 0 && c.totalMeanBps >= 0.25 * nodeTotalMeanBps;
+          });
+        }
+      }
+      if (!selectedNics.length) {
+        const tier3b = candidates.filter(
+          (c) => c.up !== false && c.rdma === true && c.speedGbps !== null && c.speedGbps >= 25
+        );
+        if (tier3b.length > 0) {
+          selectedNics = tier3b.map((c) => ({
+            ...c,
+            transportTag: "RDMA",
+            bypassInferred: true,
+          }));
+        }
+      }
+
+      // Sort real selected NICs by throughput descending for table/summary parity
+      selectedNics.sort((a, b) => {
+        const oa = a.observedGbps ?? -1;
+        const ob = b.observedGbps ?? -1;
+        if (ob !== oa) return ob - oa;
+        const sa = a.speedGbps ?? -1;
+        const sb = b.speedGbps ?? -1;
+        if (sb !== sa) return sb - sa;
+        return topoNaturalCompare(a.device, b.device);
+      });
+
+      const realSelectedNics = selectedNics.slice();
+      activeNicsByNode.set(nodeName, {
+        hasMetadata: anyMetaSeen,
+        realActiveNics: realSelectedNics,
+        legacyBareNics: anyMetaSeen ? null : Array.from(new Set(nonVirtualAll)),
+      });
+
+      if (!selectedNics.length) {
+        const nodeRxMean = podStatMean(n, "network_receive_bytes_per_second");
+        const nodeTxMean = podStatMean(n, "network_transmit_bytes_per_second");
+        const nodeAggGbps =
+          nodeRxMean !== null || nodeTxMean !== null
+            ? ((Math.max(0, nodeRxMean ?? 0) + Math.max(0, nodeTxMean ?? 0)) * 8) / 1e9
+            : null;
+        const perNodeObservedGbps =
+          (transport.mode === "rdma" || transport.mode === "mixed") && nixlMeanGbps !== null && nixlMeanGbps > 0
+            ? nixlMeanGbps / totalNodes
+            : (nodeAggGbps !== null && nodeAggGbps > 0 ? nodeAggGbps : null);
+        selectedNics = [
+          {
+            device: "Active Data Plane Interface",
+            ibDevice: null,
+            hcaType: null,
+            rdma: transport.mode === "rdma",
+            synthetic: true,
+            transportTag: transport.shortLabel,
+            observedGbps: perNodeObservedGbps,
+            speedGbps: null,
+            mtuBytes: null,
+            pci_bdf: null,
+            pciDomain: null,
+            pciBus: null,
+            busHex: null,
+            numaNode: null,
+            bypassInferred: transport.mode === "rdma",
+          },
+        ];
+      }
+
+      // NUMA count derivation (clamped 1..8)
+      const explicitDeviceNumaVals = [
+        ...devices.map((dev) => dev.numa_node).filter((v) => v !== null),
+        ...realSelectedNics.map((nic) => nic.numaNode).filter((v) => v !== null),
+      ];
+      const allPciEntries = [
+        ...devices.filter((dev) => dev.pciBus !== null).map((dev) => ({ bus: dev.pciBus, pciDomain: dev.pciDomain || "0000" })),
+        ...realSelectedNics.filter((nic) => nic.pciBus !== null).map((nic) => ({ bus: nic.pciBus, pciDomain: nic.pciDomain || "0000" })),
+      ];
+      const distinctPciDomains = Array.from(new Set(allPciEntries.map((x) => x.pciDomain))).sort();
+      const hasLowBus = allPciEntries.some((x) => x.bus < 0x80);
+      const hasHighBus = allPciEntries.some((x) => x.bus >= 0x80);
+      const hasBimodalBuses = hasLowBus && hasHighBus;
+
+      let numaCount = 1;
+      let numaDerived = false;
+      if (explicitNumaNodes !== null && explicitNumaNodes >= 1) {
+        numaCount = Math.min(8, Math.max(1, Math.round(explicitNumaNodes)));
+      } else if (rawNumaBytes.length >= 1) {
+        numaCount = Math.min(8, Math.max(1, rawNumaBytes.length));
+      } else if (explicitDeviceNumaVals.length > 0 && Math.max(...explicitDeviceNumaVals) >= 1) {
+        numaCount = Math.min(8, Math.max(...explicitDeviceNumaVals) + 1);
+      } else if (cpuSockets !== null && cpuSockets >= 1) {
+        numaCount = Math.min(8, Math.max(1, Math.round(cpuSockets)));
+      } else if (distinctPciDomains.length > 1) {
+        numaCount = Math.min(8, distinctPciDomains.length);
+        numaDerived = true;
+      } else if (hasBimodalBuses) {
+        numaCount = 2;
+        numaDerived = true;
+      }
+
+      // Whole-RC clustering BEFORE NUMA assignment (never tear a physical PCI bus across sockets)
+      const pciDevices = devices
+        .filter((dev) => dev.pciBus !== null)
+        .slice()
+        .sort((a, b) => {
+          const da = `${a.pci_domain || "0000"}|${String(a.pciBus).padStart(4, "0")}|${a.pci_bdf || ""}|${a.device_id}`;
+          const db = `${b.pci_domain || "0000"}|${String(b.pciBus).padStart(4, "0")}|${b.pci_bdf || ""}|${b.device_id}`;
+          return da.localeCompare(db);
+        });
+      const nonPciDevices = devices.filter((dev) => dev.pciBus === null);
+      const unassignedSlots = [];
+      let rawRcs = [];
+
+      if (pciDevices.length > 0) {
+        const buckets = new Map();
+        for (const dev of pciDevices) {
+          const expNuma = dev.numa_node !== null && dev.numa_node >= 0 && dev.numa_node < numaCount ? dev.numa_node : null;
+          const dom = dev.pci_domain || "0000";
+          const bKey = `${expNuma === null ? "none" : expNuma}|${dom}`;
+          if (!buckets.has(bKey)) buckets.set(bKey, { explicitNuma: expNuma, pciDomain: dom, devs: [] });
+          buckets.get(bKey).devs.push(dev);
+        }
+        for (const bucket of buckets.values()) {
+          const uniqueBuses = Array.from(new Set(bucket.devs.map((d) => d.pciBus))).sort((a, b) => a - b);
+          const busClusters = [];
+          if (uniqueBuses.length <= 1) {
+            busClusters.push(uniqueBuses);
+          } else {
+            const gaps = [];
+            for (let i = 0; i < uniqueBuses.length - 1; i++) {
+              gaps.push(uniqueBuses[i + 1] - uniqueBuses[i]);
+            }
+            const minGap = Math.min(...gaps);
+            let curCluster = [uniqueBuses[0]];
+            for (let i = 0; i < uniqueBuses.length - 1; i++) {
+              const g = gaps[i];
+              const shouldSplit = g > 8 || (g >= 6 && g >= 3 * minGap);
+              if (shouldSplit) {
+                busClusters.push(curCluster);
+                curCluster = [uniqueBuses[i + 1]];
+              } else {
+                curCluster.push(uniqueBuses[i + 1]);
+              }
+            }
+            busClusters.push(curCluster);
+          }
+          for (const clusterBuses of busClusters) {
+            const busSet = new Set(clusterBuses);
+            const clusterDevs = bucket.devs.filter((d) => busSet.has(d.pciBus));
+            const minBus = clusterBuses[0];
+            const maxBus = clusterBuses[clusterBuses.length - 1];
+            rawRcs.push({
+              explicitNuma: bucket.explicitNuma,
+              pciDomain: bucket.pciDomain,
+              minBus,
+              maxBus,
+              minHex: minBus.toString(16).padStart(2, "0"),
+              maxHex: maxBus.toString(16).padStart(2, "0"),
+              hasPciBuses: true,
+              devices: clusterDevs,
+              activeNics: [],
+            });
+          }
+        }
+        rawRcs.sort((a, b) => {
+          const na = a.explicitNuma !== null ? a.explicitNuma : 999;
+          const nb = b.explicitNuma !== null ? b.explicitNuma : 999;
+          if (na !== nb) return na - nb;
+          const dc = a.pciDomain.localeCompare(b.pciDomain);
+          if (dc !== 0) return dc;
+          return a.minBus - b.minBus;
+        });
+
+        const distinctDevDomains = Array.from(new Set(rawRcs.map((rc) => rc.pciDomain))).sort();
+        const numRcs = rawRcs.length;
+        rawRcs.forEach((rc, rcIdx) => {
+          let numaIdx = 0;
+          if (rc.explicitNuma !== null) {
+            numaIdx = rc.explicitNuma;
+          } else if (numaCount === 1) {
+            numaIdx = 0;
+          } else if (distinctDevDomains.length === numaCount) {
+            numaIdx = Math.max(0, distinctDevDomains.indexOf(rc.pciDomain));
+          } else if (numaCount === 2 && hasBimodalBuses) {
+            numaIdx = rc.minBus < 0x80 ? 0 : 1;
+          } else {
+            numaIdx = numRcs >= numaCount
+              ? Math.min(numaCount - 1, Math.floor((rcIdx * numaCount) / numRcs))
+              : Math.min(numaCount - 1, rcIdx);
+          }
+          rc.numaIdx = numaIdx;
+        });
+        for (const dev of nonPciDevices) {
+          unassignedSlots.push(dev);
+        }
+      } else if (nonPciDevices.length > 0) {
+        const totalSyn = nonPciDevices.length;
+        for (let k = 0; k < numaCount; k++) {
+          const start = Math.floor((k * totalSyn) / numaCount);
+          const end = Math.floor(((k + 1) * totalSyn) / numaCount);
+          const slice = nonPciDevices.slice(start, end);
+          if (slice.length > 0 || k === 0) {
+            rawRcs.push({
+              numaIdx: k,
+              explicitNuma: k,
+              pciDomain: null,
+              minBus: null,
+              maxBus: null,
+              minHex: null,
+              maxHex: null,
+              hasPciBuses: false,
+              devices: slice,
+              activeNics: [],
+            });
+          }
+        }
+      } else {
+        // 0 devices (NIC-only node): 1 logical I/O RC per NUMA
+        for (let k = 0; k < numaCount; k++) {
+          rawRcs.push({
+            numaIdx: k,
+            explicitNuma: k,
+            pciDomain: null,
+            minBus: null,
+            maxBus: null,
+            minHex: null,
+            maxHex: null,
+            hasPciBuses: false,
+            devices: [],
+            activeNics: [],
+          });
+        }
+      }
+
+      // Order RCs in NUMA-major order and number rcNum = 1..R
+      rawRcs.sort((a, b) => {
+        if (a.numaIdx !== b.numaIdx) return a.numaIdx - b.numaIdx;
+        const dc = (a.pciDomain || "").localeCompare(b.pciDomain || "");
+        if (dc !== 0) return dc;
+        return (a.minBus ?? 0) - (b.minBus ?? 0);
+      });
+      rawRcs.forEach((rc, idx) => {
+        rc.rcNum = idx + 1;
+        rc.rcIndex = idx;
+      });
+
+      // Place Active NICs inside RCs via Rule A (known locality) and Rule B (natural hardware-index distribution)
+      const knownNics = selectedNics.filter((nic) => nic.pciBus !== null || nic.numaNode !== null);
+      const unlabelledNics = selectedNics
+        .filter((nic) => nic.pciBus === null && nic.numaNode === null)
+        .slice()
+        .sort((a, b) => topoNaturalCompare(a.ibDevice || a.device, b.ibDevice || b.device));
+
+      for (const nic of knownNics) {
+        let targetNuma = 0;
+        if (nic.numaNode !== null && nic.numaNode >= 0 && nic.numaNode < numaCount) {
+          targetNuma = nic.numaNode;
+        } else if (numaCount === 2 && hasBimodalBuses && nic.pciBus !== null) {
+          targetNuma = nic.pciBus < 0x80 ? 0 : 1;
+        } else if (nic.pciBus !== null) {
+          const pciRcs = rawRcs.filter((rc) => rc.hasPciBuses);
+          if (pciRcs.length > 0) {
+            let bestRc = pciRcs[0];
+            let bestDist = topoBusDistanceToRc(nic.pciBus, bestRc);
+            for (let i = 1; i < pciRcs.length; i++) {
+              const dist = topoBusDistanceToRc(nic.pciBus, pciRcs[i]);
+              if (dist < bestDist) {
+                bestDist = dist;
+                bestRc = pciRcs[i];
+              }
+            }
+            targetNuma = bestRc.numaIdx;
+          }
+        }
+        const numaRcs = rawRcs.filter((rc) => rc.numaIdx === targetNuma);
+        const pool = numaRcs.length > 0 ? numaRcs : rawRcs;
+        let chosenRc = pool[0];
+        if (pool.length > 1) {
+          chosenRc = pool.slice().sort((a, b) => {
+            if (nic.pciBus !== null && a.hasPciBuses && b.hasPciBuses) {
+              const da = topoBusDistanceToRc(nic.pciBus, a);
+              const db = topoBusDistanceToRc(nic.pciBus, b);
+              if (da !== db) return da - db;
+            }
+            if (a.activeNics.length !== b.activeNics.length) {
+              return a.activeNics.length - b.activeNics.length;
+            }
+            return a.rcIndex - b.rcIndex;
+          })[0];
+        }
+        if (chosenRc) {
+          chosenRc.activeNics.push({ ...nic, placementInferred: false });
+        }
+      }
+
+      if (unlabelledNics.length > 0 && rawRcs.length > 0) {
+        const K = unlabelledNics.length;
+        const R = rawRcs.length;
+        unlabelledNics.forEach((nic, k) => {
+          const rcPos = Math.min(R - 1, Math.floor((k * R) / K));
+          rawRcs[rcPos].activeNics.push({ ...nic, placementInferred: true });
+        });
+      }
+
+      for (const rc of rawRcs) {
+        rc.activeNics.sort((a, b) => topoNaturalCompare(a.ibDevice || a.device, b.ibDevice || b.device));
+        const gens = Array.from(new Set(rc.devices.map((dev) => dev.pci_link_gen).filter((v) => v !== null)));
+        const lanes = Array.from(new Set(rc.devices.map((dev) => dev.pci_lanes).filter((v) => v !== null)));
+        rc.pciGen = gens.length === 1 ? gens[0] : null;
+        rc.pciLanes = lanes.length === 1 ? lanes[0] : null;
+      }
+
+      const rcShape = rawRcs
+        .filter((rc) => rc.devices.length > 0 || rc.activeNics.length > 0)
+        .map((rc) => {
+          const allocN = rc.devices.filter((dev) => dev.allocated).length;
+          return `${rc.numaIdx}:${allocN}/${rc.devices.length}:g${rc.pciGen ?? ""}:x${rc.pciLanes ?? ""}`;
+        })
+        .sort();
+
+      const activeNicSig = selectedNics
+        .map((nic) => ({
+          transport: nic.transportTag,
+          speed: nic.speedGbps !== null ? Math.round(nic.speedGbps * 10) / 10 : null,
+          hcaType: nic.hcaType ? nic.hcaType.toLowerCase() : null,
+          rdma: Boolean(nic.rdma),
+          synthetic: Boolean(nic.synthetic),
+        }))
+        .sort((a, b) =>
+          `${a.transport}|${a.speed ?? ""}|${a.hcaType || ""}|${a.rdma}|${a.synthetic}`.localeCompare(
+            `${b.transport}|${b.speed ?? ""}|${b.hcaType || ""}|${b.rdma}|${b.synthetic}`
+          )
+        );
+
+      const cpuThreadsFp = cpuLogicalThreads ?? cpuCapCores;
+      const fp = JSON.stringify({
+        roles,
+        cpuSockets: cpuSockets !== null ? Math.round(cpuSockets) : null,
+        cpuModel: cpuModel ? cpuModel.toLowerCase() : null,
+        cpuCoresPerSocket: cpuCoresPerSocket !== null ? Math.round(cpuCoresPerSocket) : null,
+        cpuThreads: cpuThreadsFp !== null ? Math.round(cpuThreadsFp) : null,
+        arch: arch ? arch.toLowerCase() : null,
+        ramBucketGib,
+        numaCount,
+        accelModel: nodeAccelModel ? nodeAccelModel.toLowerCase() : null,
+        allocatedAccel: allocAccel !== null ? Math.round(allocAccel) : null,
+        capacityAccel: capAccel !== null ? Math.round(capAccel) : null,
+        rcShape,
+        activeNicSig,
+      });
+
+      return {
+        nodeName,
+        roles,
+        cpuSockets,
+        cpuModel,
+        cpuCoresPerSocket,
+        cpuLogicalThreads,
+        cpuCapCores,
+        arch,
+        ramBytes,
+        numaCount,
+        numaDerived,
+        numaMemoryBytes: rawNumaBytes,
+        nodeAccelModel,
+        allocAccel,
+        capAccel,
+        devices,
+        rootComplexes: rawRcs,
+        unassignedSlots,
+        selectedNics,
+        fingerprint: fp,
+      };
+    });
+
+    const groupBuckets = new Map();
+    for (const pn of processedNodes) {
+      if (!groupBuckets.has(pn.fingerprint)) groupBuckets.set(pn.fingerprint, []);
+      groupBuckets.get(pn.fingerprint).push(pn);
+    }
+
+    const roleOrderRank = (roles) => {
+      const key = roles.join("+");
+      if (key === "prefill") return 0;
+      if (key === "decode") return 1;
+      if (roles.includes("prefill") && roles.includes("decode")) return 2;
+      if (key === "worker") return 3;
+      return 4;
+    };
+
+    const mergeNicAcrossMembers = (nic, nicIdx, members) => {
+      const canonicalKey = nic.synthetic ? "__synthetic__" : (nic.ibDevice || nic.device);
+      const matched = [];
+      for (const m of members) {
+        if (nic.synthetic) {
+          if (m.selectedNics[nicIdx]) matched.push({ nodeName: m.nodeName, nic: m.selectedNics[nicIdx] });
+        } else {
+          const found = m.selectedNics.find((x) => !x.synthetic && (x.ibDevice || x.device) === canonicalKey);
+          if (found) matched.push({ nodeName: m.nodeName, nic: found });
+        }
+      }
+      const obsVals = matched.map((x) => x.nic.observedGbps).filter((v) => isFiniteMetric(v));
+      const meanObs = obsVals.length ? obsVals.reduce((a, b) => a + b, 0) / obsVals.length : null;
+      const devNames = Array.from(new Set(matched.map((x) => x.nic.device).filter(Boolean)));
+      const ibNames = Array.from(new Set(matched.map((x) => x.nic.ibDevice).filter(Boolean)));
+      const mtus = Array.from(new Set(matched.map((x) => x.nic.mtuBytes).filter((v) => isFiniteMetric(v) && v > 0)));
+      const displayDevice = devNames.length === 1 ? devNames[0] : (ibNames.length === 1 ? ibNames[0] : nic.device);
+      const mergedMtu = mtus.length === 1 ? mtus[0] : null;
+      const memberTooltip = matched.length > 1 && (devNames.length > 1 || mtus.length > 1)
+        ? matched.map((x) => `${x.nodeName}: ${x.nic.device}${x.nic.mtuBytes ? ` (MTU ${intFmt(x.nic.mtuBytes)})` : ""}`).join(", ")
+        : null;
+      return {
+        ...nic,
+        displayDevice,
+        mtuBytes: mergedMtu,
+        mtuSummary: mtus.length > 1 ? `MTU ${mtus.map((v) => intFmt(v)).join("/")}` : null,
+        observedGbps: meanObs,
+        memberTooltip,
+      };
+    };
+
+    const groups = Array.from(groupBuckets.values()).map((members) => {
+      const rep = members[0];
+      const count = members.length;
+      const nodeNames = members.map((m) => m.nodeName);
+      const roleWord = rep.roles.map((r) => topoRoleLabel(r, count > 1)).join(" + ");
+      const visibleNames = nodeNames.slice(0, 6).join(", ");
+      const extraCount = nodeNames.length - 6;
+      const headerTitle =
+        count === 1
+          ? `${nodeNames[0]} — ${roleWord} Node`
+          : `${intFmt(count)}× ${roleWord} Nodes — ${visibleNames}${extraCount > 0 ? ` (+${intFmt(extraCount)} more)` : ""}`;
+
+      // Spec subtitle
+      const totalThreads = rep.cpuLogicalThreads ?? rep.cpuCapCores;
+      const cpuSummary = rep.cpuSockets
+        ? `${intFmt(rep.cpuSockets)}× ${rep.cpuModel || "Host CPU"}${totalThreads ? ` (${fmtDec(totalThreads)} vCPU)` : ""}`
+        : (totalThreads !== null ? `${fmtDec(totalThreads)} vCPU${rep.arch ? ` · ${rep.arch}` : ""}` : null);
+      const ramSummary = rep.ramBytes !== null ? `${bytesFmt(rep.ramBytes)} RAM` : null;
+      const allocCount = rep.devices.filter((dev) => dev.allocated).length;
+      const totalSlots = rep.devices.length;
+      const accelSummary = totalSlots > 0
+        ? (allocCount < totalSlots
+            ? `${intFmt(allocCount)}/${intFmt(totalSlots)}× ${rep.nodeAccelModel || accelLabel}`
+            : `${intFmt(allocCount)}× ${rep.nodeAccelModel || accelLabel}`)
+        : null;
+
+      // Average group-level activeNics across members (sorted by observedGbps desc)
+      const aggNics = rep.selectedNics
+        .map((nic, nicIdx) => mergeNicAcrossMembers(nic, nicIdx, members))
+        .sort((a, b) => {
+          const oa = a.observedGbps ?? -1;
+          const ob = b.observedGbps ?? -1;
+          if (ob !== oa) return ob - oa;
+          const sa = a.speedGbps ?? -1;
+          const sb = b.speedGbps ?? -1;
+          if (sb !== sa) return sb - sa;
+          return topoNaturalCompare(a.displayDevice || a.device, b.displayDevice || b.device);
+        });
+
+      const realNics = aggNics.filter((nic) => !nic.synthetic);
+      const activeNicSummary = realNics.length
+        ? `${intFmt(realNics.length)}× ${realNics.map((x) => x.displayDevice || x.device).slice(0, 3).join(", ")}${realNics.length > 3 ? ` +${realNics.length - 3}` : ""}`
+        : `${transport.shortLabel} Data Plane`;
+
+      const subtitle = [cpuSummary, ramSummary, accelSummary, activeNicSummary].filter(Boolean).join(" | ");
+
+      // Build per-NUMA domain view models + backward-compatible flattened pciDomains
+      const splitBy = rep.cpuSockets || rep.numaCount;
+      const tPerSock = totalThreads !== null ? Math.round(totalThreads / splitBy) : null;
+      const numaDomains = [];
+      const pciDomains = [];
+      let runningDevIdx = 0;
+
+      for (let k = 0; k < rep.numaCount; k++) {
+        let dimmLabel = null;
+        if (rep.numaMemoryBytes[k] !== undefined) {
+          dimmLabel = `DIMM NUMA ${k} (${bytesFmt(rep.numaMemoryBytes[k])})`;
+        } else if (rep.ramBytes !== null) {
+          dimmLabel = `DIMM NUMA ${k} (~${bytesFmt(rep.ramBytes / rep.numaCount)})`;
+        }
+
+        const cpuTitle = `CPU ${k}: ${rep.cpuModel || "Host CPU"}`;
+        let cpuSub = "";
+        if (rep.cpuCoresPerSocket !== null && tPerSock !== null && tPerSock >= rep.cpuCoresPerSocket) {
+          cpuSub = `${intFmt(rep.cpuCoresPerSocket)}C / ${intFmt(tPerSock)}T · NUMA ${k}`;
+        } else if (rep.cpuCoresPerSocket !== null) {
+          cpuSub = `${intFmt(rep.cpuCoresPerSocket)}C · NUMA ${k}`;
+        } else if (tPerSock !== null) {
+          cpuSub = `${intFmt(tPerSock)} vCPU · NUMA ${k}`;
+        } else {
+          cpuSub = [`NUMA ${k}`, rep.arch].filter(Boolean).join(" · ");
+        }
+
+        const numaRcs = rep.rootComplexes
+          .filter((rc) => rc.numaIdx === k && (rc.devices.length > 0 || rc.activeNics.length > 0))
+          .map((rc) => {
+            const rcGlobalIdx = rep.rootComplexes.indexOf(rc);
+            const allMatchRc = rc.hasPciBuses && members.every((m) => {
+              const mRc = m.rootComplexes[rcGlobalIdx];
+              return mRc && mRc.hasPciBuses && mRc.pciDomain === rc.pciDomain && mRc.minHex === rc.minHex && mRc.maxHex === rc.maxHex;
+            });
+            let rcLabel = `PCIe Root Complex ${rc.rcNum}`;
+            if (rc.hasPciBuses && allMatchRc) {
+              const domPrefix = rc.pciDomain && rc.pciDomain !== "0000" ? `${rc.pciDomain}:` : "";
+              const busRange = rc.minHex === rc.maxHex ? `0x${rc.minHex}` : `0x${rc.minHex}–0x${rc.maxHex}`;
+              rcLabel = `PCIe Root Complex ${rc.rcNum} (Bus ${domPrefix}${busRange})`;
+            }
+            const observedBusRanges = rc.hasPciBuses
+              ? members.map((m) => {
+                  const mRc = m.rootComplexes[rcGlobalIdx];
+                  if (!mRc || !mRc.hasPciBuses) return null;
+                  const rng = mRc.minHex === mRc.maxHex ? `0x${mRc.minHex}` : `0x${mRc.minHex}–0x${mRc.maxHex}`;
+                  return count > 1 ? `${m.nodeName}: ${rng}` : `Bus ${rng}`;
+                }).filter(Boolean).join(", ")
+              : "";
+
+            const indexedDevs = rc.devices.map((dev) => {
+              const devOut = { ...dev, displayIdx: runningDevIdx };
+              runningDevIdx += 1;
+              return devOut;
+            });
+            const mergedRcNics = rc.activeNics.map((nic, nIdx) => mergeNicAcrossMembers(nic, nIdx, members));
+            const childCount = indexedDevs.length + mergedRcNics.length;
+
+            let upstreamLanes = rc.pciLanes;
+            if (childCount >= 2) {
+              let sumDevLanes = 0;
+              let maxDevLanes = 0;
+              for (const d of indexedDevs) {
+                if (isFiniteMetric(d.pci_lanes) && Number(d.pci_lanes) > 0) {
+                  const lanes = Number(d.pci_lanes);
+                  sumDevLanes += lanes;
+                  if (lanes > maxDevLanes) maxDevLanes = lanes;
+                }
+              }
+              let sumNicLanes = 0;
+              let maxNicLanes = 0;
+              for (const nic of mergedRcNics) {
+                const spd = isFiniteMetric(nic.speedGbps) ? Number(nic.speedGbps) : 0;
+                const nicLanes = spd >= 200 ? 16 : (spd >= 100 ? 8 : 0);
+                if (nicLanes > 0) {
+                  sumNicLanes += nicLanes;
+                  if (nicLanes > maxNicLanes) maxNicLanes = nicLanes;
+                }
+              }
+              const totalChildLanes = sumDevLanes + sumNicLanes;
+              if (totalChildLanes >= 16 || maxDevLanes >= 16 || maxNicLanes >= 16) {
+                upstreamLanes = Math.max(16, maxDevLanes);
+              } else if (totalChildLanes > 0) {
+                upstreamLanes = [1, 2, 4, 8, 16].find((w) => w >= totalChildLanes) || 16;
+              }
+            }
+
+            let switchLabel;
+            let switchTooltip;
+            if (rc.pciGen !== null && upstreamLanes !== null) {
+              if (childCount >= 2) {
+                switchLabel = `PCIe Gen${rc.pciGen} Switch (×${upstreamLanes})`;
+                switchTooltip = rc.pciLanes !== null && rc.pciLanes !== upstreamLanes
+                  ? `PCIe Gen${rc.pciGen} Switch (×${upstreamLanes} upstream · ×${rc.pciLanes} per endpoint)`
+                  : switchLabel;
+              } else {
+                switchLabel = `PCIe Gen${rc.pciGen} ×${upstreamLanes} Upstream Link`;
+                switchTooltip = switchLabel;
+              }
+            } else if (rc.pciGen !== null) {
+              switchLabel = childCount >= 2 ? `PCIe Gen${rc.pciGen} Switch` : `PCIe Gen${rc.pciGen} Upstream Bus`;
+              switchTooltip = switchLabel;
+            } else {
+              switchLabel = childCount >= 2 ? "PCIe Switch / Upstream Bus" : "PCIe Upstream Bus";
+              switchTooltip = switchLabel;
+            }
+
+            const rcObj = {
+              rcNum: rc.rcNum,
+              label: rcLabel,
+              tooltip: observedBusRanges || rcLabel,
+              upstreamLanes,
+              switchLabel,
+              switchTooltip,
+              hasPciBuses: rc.hasPciBuses,
+              devices: indexedDevs,
+              activeNics: mergedRcNics,
+            };
+            if (rc.hasPciBuses) {
+              pciDomains.push(rcObj);
+            }
+            return rcObj;
+          });
+
+        numaDomains.push({
+          numaIdx: k,
+          dimmLabel,
+          cpuTitle,
+          cpuSub,
+          rootComplexes: numaRcs,
+        });
+      }
+
+      const unassignedSlots = rep.unassignedSlots.map((dev) => {
+        const out = { ...dev, displayIdx: runningDevIdx };
+        runningDevIdx += 1;
+        return out;
+      });
+      if (unassignedSlots.length > 0 && pciDomains.length > 0) {
+        pciDomains.push({
+          rcNum: null,
+          label: "Unassigned Slots",
+          tooltip: "Unallocated node capacity slots",
+          switchLabel: "Unassigned Capacity",
+          hasPciBuses: false,
+          devices: unassignedSlots,
+          activeNics: [],
+        });
+      }
+
+      return {
+        count,
+        roles: rep.roles,
+        nodeNames,
+        headerTitle,
+        subtitle,
+        cpuSockets: rep.cpuSockets,
+        cpuModel: rep.cpuModel,
+        cpuCoresPerSocket: rep.cpuCoresPerSocket,
+        cpuLogicalThreads: rep.cpuLogicalThreads,
+        cpuCapCores: rep.cpuCapCores,
+        arch: rep.arch,
+        ramBytes: rep.ramBytes,
+        numaNodes: rep.numaCount,
+        numaMemoryBytes: rep.numaMemoryBytes,
+        nodeAccelModel: rep.nodeAccelModel,
+        devices: rep.devices,
+        numaDomains,
+        unassignedSlots,
+        pciDomains,
+        activeNics: aggNics,
+      };
+    });
+
+    groups.sort((a, b) => {
+      const ra = roleOrderRank(a.roles);
+      const rb = roleOrderRank(b.roles);
+      if (ra !== rb) return ra - rb;
+      if (b.count !== a.count) return b.count - a.count;
+      return (a.nodeNames[0] || "").localeCompare(b.nodeNames[0] || "");
+    });
+
+    const totalAlloc = processedNodes.reduce(
+      (acc, n) => acc + n.devices.filter((dev) => dev.allocated).length,
+      0
+    );
+    const totalSlots = processedNodes.reduce((acc, n) => acc + n.devices.length, 0);
+    const hasIdleSlots = totalSlots > totalAlloc;
+    const hasPciDomains = groups.some((g) => g.pciDomains.length > 0 || g.numaDomains.some((nd) => nd.rootComplexes.length > 0));
+    const hasNumaDomains = groups.some((g) => g.numaDomains.length > 0);
+    const modelShort = topoShortModel(profileModelFallback) || accelLabel;
+    const capClause = hasIdleSlots ? ` / ${intFmt(totalSlots)}× capacity` : "";
+    const headline = `${intFmt(totalNodes)}× Serving ${totalNodes === 1 ? "Node" : "Nodes"} (${intFmt(totalAlloc)}× ${modelShort} allocated${capClause} · ${transport.label})`;
+
+    // Control / Routing Plane model (100% telemetry-derived)
+    const eppPods = allPerPod.filter((p) => {
+      const r = effectiveReportPodRole(p) || String(p.role || "").trim().toLowerCase();
+      return r === "epp" || r === "router";
+    });
+    const servingNodeSet = new Set(processedNodes.map((n) => n.nodeName));
+    const routerNodes = Array.from(
+      new Set(
+        eppPods
+          .map((p) => topoCleanText(p.node))
+          .filter((nName) => nName && !servingNodeSet.has(nName))
+      )
+    );
+    const routerNode = routerNodes.length === 1
+      ? routerNodes[0]
+      : (routerNodes.length > 1 ? `${routerNodes[0]} (+${routerNodes.length - 1})` : null);
+    const clusterName = topoCleanText(data.task && data.task.cluster_name) || topoCleanText(manifest.target && manifest.target.cluster_name);
+    const namespace = topoCleanText(data.task && data.task.namespace) || topoCleanText(manifest.target && manifest.target.namespace);
+    const clusterOrNs = clusterName || namespace;
+    const rawTopoMode = resolveRawTopologyMode(st, data);
+    const topoModeLabel =
+      rawTopoMode === "disaggregated"
+        ? "P/D Disaggregated"
+        : rawTopoMode === "aggregated"
+          ? "Aggregated"
+          : topoCleanText(st.topology_mode);
+    const controlPlane = {
+      title: routerNode
+        ? `${routerNode} — Control / Routing Plane`
+        : (clusterOrNs ? `${clusterOrNs} — Control / Routing Plane` : "Control / Routing Plane"),
+      subtitle: [
+        eppPods.length ? `EPP / Gateway (${intFmt(eppPods.length)} pod${eppPods.length === 1 ? "" : "s"})` : null,
+        topoModeLabel,
+        namespace && (routerNode || clusterName) ? namespace : null,
+      ]
+        .filter(Boolean)
+        .join(" · ") || "Cluster Scheduling & Routing",
+    };
+
+    // Bottom fabric meta summary
+    const allRealActiveNics = processedNodes.flatMap((n) => n.selectedNics.filter((nic) => !nic.synthetic));
+    const speedMtuStrings = Array.from(
+      new Set(allRealActiveNics.map((nic) => topoFormatSpeedMtu(nic.speedGbps, nic.mtuBytes)).filter(Boolean))
+    );
+    const uniformSpeedMtu = speedMtuStrings.length === 1 ? speedMtuStrings[0] : (speedMtuStrings.length > 1 ? speedMtuStrings.slice(0, 2).join(" / ") : null);
+    const activePortSummary = allRealActiveNics.length > 0
+      ? `${intFmt(allRealActiveNics.length)} active port${allRealActiveNics.length === 1 ? "" : "s"} across ${intFmt(totalNodes)} node${totalNodes === 1 ? "" : "s"}`
+      : null;
+
+    const totalHostNetGbps = processedNodes.reduce((acc, n) => {
+      const nSum = n.selectedNics.reduce((s, nic) => s + (isFiniteMetric(nic.observedGbps) ? nic.observedGbps : 0), 0);
+      return acc + nSum;
+    }, 0);
+    const throughputSummary =
+      (transport.mode === "rdma" || transport.mode === "mixed") && nixlMeanGbps !== null && nixlMeanGbps > 0
+        ? `NIXL Mean ${fmtDec(nixlMeanGbps)} Gb/s`
+        : (totalHostNetGbps > 0 ? `Observed Mean ${fmtDec(totalHostNetGbps)} Gb/s` : null);
+    const ratioEvidence =
+      kernelRatio !== null && nixlMeanGbps !== null && nixlMeanGbps > 0
+        ? `Kernel/NIXL Ratio ${fmtDec(kernelRatio)}×`
+        : null;
+
+    const fabricMeta = [uniformSpeedMtu, activePortSummary, throughputSummary, ratioEvidence]
+      .filter(Boolean)
+      .join(" · ") || `${transport.label} · ${intFmt(totalNodes)} serving node${totalNodes === 1 ? "" : "s"}`;
+
+    return {
+      accelLabel,
+      transport,
+      controlPlane,
+      groups,
+      totalNodes,
+      totalAlloc,
+      totalCap: totalSlots > 0 ? totalSlots : null,
+      hasPciDomains,
+      hasNumaDomains,
+      hasControlPlane: true,
+      hasIdleSlots,
+      headline,
+      fabricMeta,
+      activeNicsByNode,
+    };
+  }
+
+  function renderHardwareTopologySection(model) {
+    const { transport, controlPlane, groups, accelLabel, hasPciDomains, hasIdleSlots, headline, fabricMeta } = model;
+
+    const legendItems = [
+      el("span", { className: "topo-legend-item" }, [
+        el("span", { className: "topo-legend-swatch", style: "background:var(--topo-cpu-bg);border-color:var(--topo-cpu-border)" }),
+        "CPU Socket",
+      ]),
+      el("span", { className: "topo-legend-item" }, [
+        el("span", { className: "topo-legend-swatch", style: "background:var(--topo-memory-bg);border-color:var(--topo-memory-border)" }),
+        "DIMM / NUMA Memory",
+      ]),
+    ];
+    if (hasPciDomains) {
+      legendItems.push(
+        el("span", { className: "topo-legend-item" }, [
+          el("span", { className: "topo-legend-swatch", style: "background:var(--topo-pci-bar-bg);border-color:var(--topo-pci-box-border)" }),
+          "PCIe Switch / Bus",
+        ])
+      );
+    }
+    legendItems.push(
+      el("span", { className: "topo-legend-item" }, [
+        el("span", { className: "topo-legend-swatch", style: "background:var(--topo-accel-alloc-bg);border-color:var(--topo-accel-alloc-border)" }),
+        `Allocated ${accelLabel}`,
+      ])
+    );
+    if (hasIdleSlots) {
+      legendItems.push(
+        el("span", { className: "topo-legend-item" }, [
+          el("span", { className: "topo-legend-swatch", style: "background:var(--topo-accel-idle-bg);border-color:var(--topo-accel-idle-border)" }),
+          `Idle ${accelLabel} Slot`,
+        ])
+      );
+    }
+    legendItems.push(
+      el("span", { className: "topo-legend-item" }, [
+        el("span", {
+          className: "topo-legend-swatch",
+          style: `background:var(--topo-nic-${transport.mode}-bg);border-color:var(--topo-nic-${transport.mode}-border)`,
+        }),
+        `Active ${transport.shortLabel} NIC`,
+      ]),
+      el("span", { className: "topo-legend-item" }, [
+        el("span", {
+          className: "topo-legend-swatch",
+          style: "background:var(--topo-numa-domain-bg);border-color:var(--topo-numa-dashed-border);border-style:dashed",
+        }),
+        "NUMA Domain Boundary",
+      ]),
+      el("span", { className: "topo-legend-item" }, [
+        el("span", {
+          className: `topo-legend-line${transport.linkStyle === "dashed" ? " dashed" : ""}`,
+          style: `border-top-color:var(--topo-link-${transport.mode}-stroke)`,
+        }),
+        `${transport.shortLabel} Fabric Link`,
+      ]),
+      el("span", { className: "topo-legend-item" }, [
+        el("span", { className: "topo-legend-line" }),
+        "PCIe Direct Link",
+      ])
+    );
+
+    const topStrip = el("div", { className: "topo-top-strip" }, [
+      controlPlane
+        ? el("div", { className: "topo-control-card", "data-testid": "topology-control-plane" }, [
+            el("div", { className: "topo-control-title", textContent: controlPlane.title }),
+            el("div", { className: "topo-control-sub", textContent: controlPlane.subtitle }),
+          ])
+        : null,
+      el("div", { className: "topo-top-main" }, [
+        headline ? el("div", { className: "topo-headline", textContent: headline }) : null,
+        el("div", { className: "topo-legend" }, legendItems),
+      ]),
+    ]);
+
+    // SVG orthogonal control-plane trunk
+    const fmtSvgCoord = (v) => String(Math.round(v * 100) / 100);
+    const visualCols = Math.min(Math.max(1, groups.length), 3);
+    const centers = [];
+    for (let gIdx = 0; gIdx < visualCols; gIdx++) {
+      centers.push(((gIdx + 0.5) / visualCols) * 100);
+    }
+    const trunkLines = [
+      svgEl("line", {
+        x1: "50",
+        y1: "0",
+        x2: "50",
+        y2: "10",
+        stroke: "var(--topo-control-link-stroke)",
+        "stroke-width": "1.5",
+        "vector-effect": "non-scaling-stroke",
+      }),
+    ];
+    if (visualCols > 1) {
+      trunkLines.push(
+        svgEl("line", {
+          x1: fmtSvgCoord(centers[0]),
+          y1: "10",
+          x2: fmtSvgCoord(centers[centers.length - 1]),
+          y2: "10",
+          stroke: "var(--topo-control-link-stroke)",
+          "stroke-width": "1.5",
+          "vector-effect": "non-scaling-stroke",
+        })
+      );
+    }
+    for (const cx of centers) {
+      trunkLines.push(
+        svgEl("line", {
+          x1: fmtSvgCoord(cx),
+          y1: "10",
+          x2: fmtSvgCoord(cx),
+          y2: "20",
+          stroke: "var(--topo-control-link-stroke)",
+          "stroke-width": "1.5",
+          "vector-effect": "non-scaling-stroke",
+        })
+      );
+    }
+    const controlTrunkSvg = svgEl(
+      "svg",
+      { className: "topo-control-trunk", viewBox: "0 0 100 20", preserveAspectRatio: "none", "aria-hidden": "true" },
+      trunkLines
+    );
+
+    const topoRoleShortBadge = (role) => {
+      const normalized = String(role || "").trim().toLowerCase();
+      if (!normalized) return null;
+      if (normalized === "prefill") return "P";
+      if (normalized === "decode") return "D";
+      if (normalized === "worker" || normalized === "model-server") return "W";
+      if (normalized === "epp" || normalized === "router") return "R";
+      return normalized.charAt(0).toUpperCase();
+    };
+
+    const renderDeviceTile = (dev, fallbackIdx) => {
+      const idx = dev.displayIdx !== undefined ? dev.displayIdx : fallbackIdx;
+      const cls = dev.allocated ? "alloc" : "idle";
+      const shortRole = dev.allocated ? topoRoleShortBadge(dev.role) : null;
+      const roleBadge = shortRole
+        ? el("span", { className: "topo-role-pill", textContent: shortRole })
+        : null;
+      const linkSpec = dev.pci_link_gen != null && dev.pci_lanes != null
+        ? `Gen${dev.pci_link_gen} ×${dev.pci_lanes}`
+        : (dev.pci_link_gen != null
+            ? `Gen${dev.pci_link_gen}`
+            : (dev.pci_lanes != null ? `×${dev.pci_lanes}` : null));
+      const pciLine = [dev.pci_bdf, linkSpec].filter(Boolean).join(" · ");
+      const modelLine = dev.allocated ? (dev.model || "Allocated") : (dev.model || "Idle Slot");
+      return el(
+        "div",
+        {
+          className: `topo-accel-tile ${cls}`,
+          "data-testid": dev.allocated ? "topology-device-allocated" : "topology-device-idle",
+          title: [
+            dev.device_id,
+            dev.model,
+            dev.pci_bdf,
+            dev.pci_link_gen ? `PCIe Gen${dev.pci_link_gen}${dev.pci_lanes ? ` ×${dev.pci_lanes}` : ""}` : null,
+            dev.pod ? `Pod: ${dev.pod}` : null,
+            dev.allocated ? "Allocated" : "Idle",
+          ]
+            .filter(Boolean)
+            .join(" · "),
+        },
+        [
+          el("div", { className: "topo-accel-head" }, [
+            el("span", { textContent: `${accelLabel} ${idx}` }),
+            roleBadge,
+          ]),
+          el("div", { className: "topo-accel-model", textContent: modelLine }),
+          pciLine ? el("div", { className: "topo-accel-sub", textContent: pciLine }) : null,
+        ]
+      );
+    };
+
+    const renderNicTile = (nic) => {
+      const nicMode = nic.transportTag === "RDMA" ? "rdma" : (nic.transportTag === "Mixed" ? "mixed" : "tcp");
+      const linkSpec = topoFormatSpeedMtu(nic.speedGbps, nic.mtuBytes) || nic.mtuSummary || null;
+      const rateStr = isFiniteMetric(nic.observedGbps) && Number(nic.observedGbps) > 0
+        ? `${fmtDec(Number(nic.observedGbps))} Gb/s`
+        : (nic.bypassInferred ? "Kernel-Bypass" : "Active");
+      const specLine = [nic.hcaType || null, linkSpec].filter(Boolean).join(" · ");
+      const nicName = nic.displayDevice || nic.device;
+      const nicTitle = [
+        `${nicName} (${nic.transportTag})`,
+        nic.ibDevice && nic.ibDevice !== nicName ? `IB: ${nic.ibDevice}` : null,
+        nic.hcaType ? `HCA: ${nic.hcaType}` : null,
+        nic.pci_bdf,
+        specLine,
+        rateStr,
+        nic.memberTooltip,
+        nic.placementInferred ? "Topology-balanced RC affinity" : (nic.pci_bdf || nic.numaNode !== null ? "PCIe RC affinity" : null),
+      ]
+        .filter(Boolean)
+        .join(" · ");
+      return el(
+        "div",
+        {
+          className: `topo-nic-tile ${nicMode}`,
+          "data-testid": "topology-active-nic",
+          title: nicTitle,
+        },
+        [
+          el("div", { className: "topo-nic-head" }, [
+            el("span", { textContent: nicName }),
+            el("span", { className: "topo-nic-badge", textContent: nic.transportTag }),
+          ]),
+          specLine ? el("div", { className: "topo-nic-meta", textContent: specLine }) : null,
+          rateStr ? el("div", { className: "topo-nic-sub", textContent: rateStr }) : null,
+        ]
+      );
+    };
+
+    const renderBranchSvg = (colCount) => {
+      const cols = Math.min(4, Math.max(1, colCount));
+      const lines = [
+        svgEl("line", {
+          x1: "50",
+          y1: "0",
+          x2: "50",
+          y2: "9",
+          stroke: "var(--topo-link-pci-stroke)",
+          "stroke-width": "1.5",
+          "vector-effect": "non-scaling-stroke",
+        }),
+      ];
+      if (cols === 1) {
+        lines.push(
+          svgEl("line", {
+            x1: "50",
+            y1: "9",
+            x2: "50",
+            y2: "18",
+            stroke: "var(--topo-link-pci-stroke)",
+            "stroke-width": "1.5",
+            "vector-effect": "non-scaling-stroke",
+          })
+        );
+      } else {
+        const xs = [];
+        for (let i = 0; i < cols; i++) {
+          xs.push(((i + 0.5) / cols) * 100);
+        }
+        lines.push(
+          svgEl("line", {
+            x1: fmtSvgCoord(xs[0]),
+            y1: "9",
+            x2: fmtSvgCoord(xs[xs.length - 1]),
+            y2: "9",
+            stroke: "var(--topo-link-pci-stroke)",
+            "stroke-width": "1.5",
+            "vector-effect": "non-scaling-stroke",
+          })
+        );
+        for (const x of xs) {
+          lines.push(
+            svgEl("line", {
+              x1: fmtSvgCoord(x),
+              y1: "9",
+              x2: fmtSvgCoord(x),
+              y2: "18",
+              stroke: "var(--topo-link-pci-stroke)",
+              "stroke-width": "1.5",
+              "vector-effect": "non-scaling-stroke",
+            })
+          );
+        }
+      }
+      return svgEl("svg", { className: "topo-rc-branch-svg", viewBox: "0 0 100 18", preserveAspectRatio: "none", "aria-hidden": "true" }, lines);
+    };
+
+    const groupCards = groups.map((g) => {
+      const numaCount = g.numaDomains.length;
+      const cardChildren = [
+        el("div", { className: "topo-card-head" }, [
+          el("span", { className: "topo-card-title", textContent: g.headerTitle, title: g.nodeNames.join(", ") }),
+          g.subtitle ? el("div", { className: "topo-card-sub", textContent: g.subtitle }) : null,
+        ]),
+      ];
+
+      const numaCols = g.numaDomains.map((nd) => {
+        const colChildren = [];
+        if (nd.dimmLabel) {
+          colChildren.push(el("div", { className: "topo-mem-box", textContent: nd.dimmLabel }));
+        }
+        colChildren.push(
+          el("div", { className: "topo-cpu-box", title: g.cpuModel || "Host CPU" }, [
+            el("div", { className: "topo-cpu-title", textContent: nd.cpuTitle }),
+            nd.cpuSub ? el("div", { className: "topo-cpu-sub", textContent: nd.cpuSub }) : null,
+          ])
+        );
+
+        if (nd.rootComplexes.length > 0) {
+          colChildren.push(
+            svgEl("svg", { className: "topo-pci-trunk-svg", viewBox: "0 0 12 12", "aria-hidden": "true" }, [
+              svgEl("line", {
+                x1: "6",
+                y1: "0",
+                x2: "6",
+                y2: "12",
+                stroke: "var(--topo-link-pci-stroke)",
+                "stroke-width": "2",
+              }),
+            ])
+          );
+          const rcStackChildren = [];
+          nd.rootComplexes.forEach((rc, rcIdx) => {
+            if (rcIdx > 0) {
+              rcStackChildren.push(
+                svgEl(
+                  "svg",
+                  {
+                    className: "topo-rc-connector-svg",
+                    width: "12",
+                    height: "8",
+                    viewBox: "0 0 12 8",
+                    "aria-hidden": "true",
+                  },
+                  [
+                    svgEl("line", {
+                      x1: "6",
+                      y1: "0",
+                      x2: "6",
+                      y2: "8",
+                      stroke: "var(--topo-link-pci-stroke)",
+                      "stroke-width": "1.5",
+                    }),
+                  ]
+                )
+              );
+            }
+            const devTiles = [];
+            if (rc.devices.length > 16) {
+              const allocN = rc.devices.filter((x) => x.allocated).length;
+              const idleN = rc.devices.length - allocN;
+              devTiles.push(
+                el("div", { className: "topo-accel-tile alloc", "data-testid": "topology-device-allocated" }, [
+                  el("div", { className: "topo-accel-head", textContent: `${intFmt(allocN)}× ${accelLabel}` }),
+                  el("div", { className: "topo-accel-model", textContent: g.nodeAccelModel || "Allocated" }),
+                ])
+              );
+              if (idleN > 0) {
+                devTiles.push(
+                  el("div", { className: "topo-accel-tile idle", "data-testid": "topology-device-idle" }, [
+                    el("div", { className: "topo-accel-head", textContent: `${intFmt(idleN)}× Idle` }),
+                    el("div", { className: "topo-accel-model", textContent: g.nodeAccelModel || "Idle Slot" }),
+                  ])
+                );
+              }
+            } else {
+              for (let i = 0; i < rc.devices.length; i++) {
+                devTiles.push(renderDeviceTile(rc.devices[i], i));
+              }
+            }
+            const nicTiles = rc.activeNics.map((nic) => renderNicTile(nic));
+            const childTiles = [...devTiles, ...nicTiles];
+            const childCount = childTiles.length;
+            const allocInRc = rc.devices.filter((x) => x.allocated).length;
+
+            const rcParts = [
+              el("div", { className: "topo-rc-pill", title: rc.tooltip || rc.label }, [
+                el("span", { className: "topo-rc-pill-label", textContent: rc.label }),
+                rc.devices.length > 0 ? el("span", { className: "topo-rc-pill-count", textContent: `${allocInRc}/${rc.devices.length}` }) : null,
+              ]),
+            ];
+            if (rc.switchLabel) {
+              rcParts.push(
+                svgEl("svg", { className: "topo-rc-stem-svg", viewBox: "0 0 12 8", "aria-hidden": "true" }, [
+                  svgEl("line", {
+                    x1: "6",
+                    y1: "0",
+                    x2: "6",
+                    y2: "8",
+                    stroke: "var(--topo-link-pci-stroke)",
+                    "stroke-width": "2",
+                  }),
+                ]),
+                el("div", { className: "topo-pci-bar", textContent: rc.switchLabel, title: rc.switchTooltip || rc.switchLabel })
+              );
+            }
+            if (childCount > 0) {
+              const effectiveGridCols = numaCount >= 2
+                ? (childCount <= 1 ? 1 : 2)
+                : Math.min(Math.max(childCount, 1), 4);
+              rcParts.push(renderBranchSvg(effectiveGridCols));
+              rcParts.push(el("div", { className: `topo-rc-children cols-${effectiveGridCols}` }, childTiles));
+            }
+            rcStackChildren.push(el("div", { className: "topo-rc-block", "data-testid": "topology-pcie-rc" }, rcParts));
+          });
+          colChildren.push(el("div", { className: "topo-rc-stack" }, rcStackChildren));
+        }
+
+        return el("div", { className: "topo-numa-col", "data-testid": "topology-numa-domain" }, colChildren);
+      });
+
+      const numaColsCls = g.numaDomains.length <= 4 ? `cols-${Math.max(1, g.numaDomains.length)}` : "cols-wrap";
+      cardChildren.push(el("div", { className: `topo-numa-grid ${numaColsCls}` }, numaCols));
+
+      if (g.unassignedSlots.length > 0) {
+        cardChildren.push(
+          el("div", { className: "topo-unassigned-strip" }, [
+            el("div", { className: "topo-unassigned-head", textContent: `Unassigned Slots (${intFmt(g.unassignedSlots.length)})` }),
+            el("div", { className: "topo-accel-grid" }, g.unassignedSlots.map((dev, idx) => renderDeviceTile(dev, idx))),
+          ])
+        );
+      }
+
+      const dropCount = Math.max(1, g.numaDomains.length);
+      const strokeVar = `var(--topo-link-${transport.mode}-stroke)`;
+      const connectorDash = transport.linkStyle === "dashed" ? "5 3" : null;
+      const dropLines = [];
+      for (let dIdx = 0; dIdx < dropCount; dIdx++) {
+        dropLines.push(
+          el("div", { className: "topo-fabric-drop-cell" }, [
+            svgEl(
+              "svg",
+              {
+                className: `topo-fabric-drop-svg ${transport.mode}${transport.linkStyle === "dashed" ? " dashed" : ""}`,
+                width: "4",
+                height: "20",
+                viewBox: "0 0 4 20",
+                "aria-hidden": "true",
+              },
+              [
+                svgEl("line", {
+                  x1: "2",
+                  y1: "0",
+                  x2: "2",
+                  y2: "20",
+                  stroke: strokeVar,
+                  "stroke-width": "2",
+                  "stroke-dasharray": connectorDash,
+                }),
+              ]
+            ),
+          ])
+        );
+      }
+
+      return el("div", { className: "topo-card-col" }, [
+        el("div", { className: "topo-card" }, cardChildren),
+        el("div", { className: `topo-fabric-drop-row ${numaColsCls}`, "aria-hidden": "true" }, dropLines),
+      ]);
+    });
+
+    const fabricBanner = el("div", { className: `topo-fabric-banner ${transport.mode}`, "data-testid": "topology-fabric-banner" }, [
+      el("div", { className: "topo-fabric-title", textContent: transport.fabricTitle }),
+      el("div", { className: "topo-fabric-meta", textContent: fabricMeta }),
+    ]);
+
+    const groupsCls = groups.length === 1 ? "single" : (groups.length === 2 ? "two" : "multi");
+    return el("div", { className: "topo-canvas" }, [
+      topStrip,
+      controlTrunkSvg,
+      el("div", { className: `topo-groups ${groupsCls}` }, groupCards),
+      fabricBanner,
+    ]);
   }
 
   function renderHardware(pageNode) {
@@ -12163,8 +20170,8 @@
 
     const overviewKpis = el("div", { className: "grid-kpis" }, [
       kpiTile("Target Environment", targetVal, targetSub),
-      kpiTile("Accelerator Profile", profileVal, profileSub),
       kpiTile("Serving Nodes & Pods", nodesPodsVal, nodesPodsSub),
+      kpiTile("Accelerator Profile", profileVal, profileSub),
       kpiTile("Allocated Accelerators & Device Memory", accelVal, accelSub),
       kpiTile("Host Compute & Memory", hostVal, hostSub),
     ]);
@@ -12172,10 +20179,23 @@
       makeSection(
         "h-overview",
         "Hardware Overview",
-        "Target environment, accelerator profile, and cluster hardware capacity",
+        "Target environment, serving nodes and pods, accelerator profile, and cluster hardware capacity",
         overviewKpis
       )
     );
+
+    // #h-topology · Hardware Architecture & Interconnect Topology
+    const topologyModel = buildHardwareTopologyModel(d);
+    if (topologyModel.groups.length > 0) {
+      pageNode.appendChild(
+        makeSection(
+          "h-topology",
+          "Hardware Architecture & Interconnect Topology",
+          topologyModel.headline,
+          renderHardwareTopologySection(topologyModel)
+        )
+      );
+    }
 
     // #h-nodes · Node Hardware Specifications
     const fallbackNoteText =
@@ -12190,7 +20210,7 @@
             key: "node",
             label: "Node",
             helpText: resolveHelpText("Node"),
-            helpFormula: "Node = metadata.name (click row to inspect host & device telemetry)",
+            helpFormula: "Node = kube_node_info{node} (click row to inspect host & device telemetry)",
             render: (val) => el("span", { className: "mono", textContent: val || "unknown" }),
           },
           {
@@ -12217,7 +20237,7 @@
             key: "accelerator",
             label: "Accelerator",
             helpText: "Accelerator model(s) and allocated-to-capacity device count on this node.",
-            helpFormula: "Devices = Allocated_Accelerators / Node_Device_Capacity (fallback: device slice count)",
+            helpFormula: "Devices = sum by (node) (kube_pod_container_resource_limits) / kube_node_status_capacity (fallback: count({{device.device_info}}))",
             getter: (r) => firstFinite(r.allocated_accelerators, r.accelerator_capacity) ?? -1,
             render: (_raw, r) => {
               const alloc = firstFinite(r.allocated_accelerators);
@@ -12244,7 +20264,7 @@
             label: "Device Memory",
             num: true,
             helpText: "Total accelerator device memory (HBM) aggregated across serving pods on this node.",
-            helpFormula: "Device_Memory = Σ_node_pods Device_Memory_Total_Bytes",
+            helpFormula: "Device_Memory = sum by (node) ({{device.vram}})",
             getter: (r) => firstFinite(r.gpu_memory_total_bytes, podStatMean(r, "gpu_memory_total_bytes")),
             format: (v) => (v !== null ? bytesFmt(v) : "N/A"),
           },
@@ -12252,8 +20272,8 @@
             key: "cpu_cores",
             label: "CPU (Alloc / Cap)",
             num: true,
-            helpText: "Allocatable versus physical capacity CPU cores reported by the node.",
-            helpFormula: "CPU_Cores = status.allocatable.cpu / status.capacity.cpu",
+            helpText: "Allocatable versus physical capacity CPU cores reported by node telemetry.",
+            helpFormula: "CPU_Cores = kube_node_status_allocatable{resource=\"cpu\"} / kube_node_status_capacity{resource=\"cpu\"} (fallback: count(node_cpu_seconds_total{mode=\"idle\"}))",
             getter: (r) => firstFinite(r.cpu_capacity_cores, r.cpu_allocatable_cores),
             format: (_v, r) => {
               const alloc = firstFinite(r.cpu_allocatable_cores);
@@ -12267,8 +20287,8 @@
             key: "host_memory",
             label: "Host Memory",
             num: true,
-            helpText: "Physical host RAM capacity from node status (falling back to host telemetry total memory).",
-            helpFormula: "Host_Memory = status.capacity.memory ?? Host_Memory_Total_Bytes",
+            helpText: "Physical host RAM capacity from node telemetry (falling back to host memory total bytes).",
+            helpFormula: "Host_Memory = kube_node_status_capacity{resource=\"memory\"} ?? node_memory_MemTotal_bytes (fallback: machine_memory_bytes)",
             getter: (r) => firstFinite(r.memory_capacity_bytes, r.memory_total_bytes),
             format: (v) => (v !== null ? bytesFmt(v) : "N/A"),
           },
@@ -12276,7 +20296,7 @@
             key: "platform",
             label: "Arch & OS",
             helpText: "Node CPU architecture, operating system image, kernel, kubelet, and container runtime versions.",
-            helpFormula: "Platform = nodeInfo.{architecture, osImage, kernelVersion, kubeletVersion, containerRuntimeVersion}",
+            helpFormula: "Platform = kube_node_info.{architecture, os_image, kernel_version, kubelet_version, container_runtime_version} & node_uname_info",
             getter: (r) =>
               [r.architecture, r.os_image, r.kernel_version, r.kubelet_version, r.container_runtime]
                 .filter(Boolean)
@@ -12289,6 +20309,35 @@
                 el("div", { className: "mono", textContent: primary || detail }),
                 primary && detail ? el("div", { className: "kpi-sub mono", textContent: detail }) : null,
               ]);
+            },
+          },
+          {
+            key: "active_nics",
+            label: "Active NICs",
+            helpText: resolveHelpText("Active NICs"),
+            helpFormula: resolveHelpFormula("Active NICs"),
+            getter: (r) => {
+              const entry = topologyModel.activeNicsByNode.get(topoCleanText(r.node) || "");
+              if (!entry) return "";
+              if (entry.hasMetadata) {
+                return entry.realActiveNics.map((nic) => nic.device).join(", ");
+              }
+              return (entry.legacyBareNics || []).join(", ");
+            },
+            render: (_raw, r) => {
+              const entry = topologyModel.activeNicsByNode.get(topoCleanText(r.node) || "");
+              if (!entry) return el("span", { className: "mono", textContent: "—" });
+              const names = entry.hasMetadata
+                ? entry.realActiveNics.map((nic) => nic.device)
+                : (entry.legacyBareNics || []);
+              if (!names.length) return el("span", { className: "mono", textContent: "—" });
+              const visible = names.slice(0, 4);
+              const overflow = names.length - visible.length;
+              const children = visible.map((name) => el("span", { className: "badge mono", textContent: name }));
+              if (overflow > 0) {
+                children.push(el("span", { className: "badge mono", textContent: `+${intFmt(overflow)}` }));
+              }
+              return el("span", { className: "title-row", title: names.join(", ") }, children);
             },
           },
         ],
@@ -12356,7 +20405,7 @@
             label: "Allocated Accelerators",
             num: true,
             helpText: "Accelerator devices allocated to this pod from device allocations or container requests/limits.",
-            helpFormula: "Pod_Devices = Allocated_Device_Count ?? max(limits[res], requests[res])",
+            helpFormula: "Pod_Devices = max(kube_pod_container_resource_limits, kube_pod_container_resource_requests) ?? count({{device.device_info}})",
             getter: (r) => firstFinite(r.allocated_accelerators),
             format: (v) => (v !== null ? intFmt(v) : "N/A"),
           },
@@ -12365,7 +20414,7 @@
             label: "Device Memory",
             num: true,
             helpText: "Total accelerator device memory (HBM) visible to this serving pod.",
-            helpFormula: "Pod_Device_Memory = mean_t(Device_Memory_Total_Bytes_pod(t))",
+            helpFormula: "Pod_Device_Memory = mean_t(sum by (pod) ({{device.vram}}))",
             getter: (r) => firstFinite(podStatMean(r, "gpu_memory_total_bytes"), r.gpu_memory_total_bytes),
             format: (v) => (v !== null ? bytesFmt(v) : "N/A"),
           },
@@ -12374,7 +20423,7 @@
             label: "CPU (Req / Limit)",
             num: true,
             helpText: "Sum of CPU requests and limits across containers in this serving pod.",
-            helpFormula: "CPU_Req_Limit = Σ_containers requests.cpu / Σ_containers limits.cpu",
+            helpFormula: "CPU_Req_Limit = sum by (pod) (kube_pod_container_resource_requests{resource=\"cpu\"}) / sum by (pod) (kube_pod_container_resource_limits{resource=\"cpu\"})",
             getter: (r) => firstFinite(r.cpu_limit_cores, r.cpu_request_cores),
             format: (_v, r) => {
               const req = firstFinite(r.cpu_request_cores);
@@ -12388,7 +20437,7 @@
             label: "Memory (Req / Limit)",
             num: true,
             helpText: "Sum of host memory requests and limits across containers in this serving pod.",
-            helpFormula: "Mem_Req_Limit = Σ_containers requests.memory / Σ_containers limits.memory",
+            helpFormula: "Mem_Req_Limit = sum by (pod) (kube_pod_container_resource_requests{resource=\"memory\"}) / sum by (pod) (kube_pod_container_resource_limits{resource=\"memory\"})",
             getter: (r) => firstFinite(r.memory_limit_bytes, r.memory_request_bytes),
             format: (_v, r) => {
               const req = firstFinite(r.memory_request_bytes);
@@ -12421,8 +20470,8 @@
     const hbmBytes = positiveFinite(cacheConfig.hbm_capacity_bytes);
     const cpuTokens = positiveFinite(cacheConfig.cpu_capacity_tokens);
     const cpuBytes = positiveFinite(cacheConfig.cpu_capacity_bytes);
-    const diskTokens = positiveFinite(cacheConfig.nvme_capacity_tokens ?? cacheConfig.disk_capacity_tokens);
-    const diskBytes = positiveFinite(cacheConfig.nvme_capacity_bytes ?? cacheConfig.disk_capacity_bytes);
+    const diskTokens = positiveFinite(cacheConfig.nvme_capacity_tokens) ?? positiveFinite(cacheConfig.disk_capacity_tokens);
+    const diskBytes = positiveFinite(cacheConfig.nvme_capacity_bytes) ?? positiveFinite(cacheConfig.disk_capacity_bytes);
     const effTokens = positiveFinite(cacheConfig.effective_capacity_tokens ?? hbmTokens);
     const blkSize = positiveFinite(cacheConfig.block_size ?? eng0.block_size);
     const devBlocks = positiveFinite(cacheConfig.num_gpu_blocks ?? eng0.num_gpu_blocks);
@@ -12430,9 +20479,34 @@
     const prefillHbmCap = positiveFinite(cacheConfig.prefill_hbm_capacity_tokens);
     const decodeHbmCap = positiveFinite(cacheConfig.decode_hbm_capacity_tokens);
 
-    const hasCacheCaps = [hbmTokens, hbmBytes, cpuTokens, cpuBytes, diskTokens, diskBytes, effTokens].some(
-      (v) => v !== null
+    const cpuUsageSummary = summary.cpu_cache_usage_percent && typeof summary.cpu_cache_usage_percent === "object"
+      ? summary.cpu_cache_usage_percent
+      : {};
+    const offloadBpsSummary = summary.kv_offload_bytes_per_second && typeof summary.kv_offload_bytes_per_second === "object"
+      ? summary.kv_offload_bytes_per_second
+      : {};
+    const cpuUsagePeak = positiveFinite(clampPct(cpuUsageSummary.max));
+    const cpuUsageMean = positiveFinite(clampPct(cpuUsageSummary.mean));
+    const offloadBpsPeak = positiveFinite(offloadBpsSummary.max);
+    const offloadBpsMean = positiveFinite(offloadBpsSummary.mean);
+    const hostKvActive = Boolean(
+      cacheConfig.host_kv_configured ||
+      cpuUsagePeak !== null ||
+      cpuUsageMean !== null ||
+      offloadBpsPeak !== null ||
+      offloadBpsMean !== null
     );
+
+    const hasExplicitCpuCap = isFiniteMetric(cacheConfig.cpu_capacity_bytes) && Number(cacheConfig.cpu_capacity_bytes) >= 0;
+    const hasExplicitDiskCap =
+      (isFiniteMetric(cacheConfig.nvme_capacity_bytes) && Number(cacheConfig.nvme_capacity_bytes) >= 0) ||
+      (isFiniteMetric(cacheConfig.disk_capacity_bytes) && Number(cacheConfig.disk_capacity_bytes) >= 0);
+    const hasCacheCaps =
+      [hbmTokens, hbmBytes, cpuTokens, cpuBytes, diskTokens, diskBytes, effTokens].some((v) => v !== null) ||
+      hostKvActive ||
+      Boolean(cacheConfig.nvme_kv_configured) ||
+      hasExplicitCpuCap ||
+      hasExplicitDiskCap;
     let cacheBody;
     if (hasCacheCaps) {
       const hbmVal = hbmTokens !== null ? `${intFmt(hbmTokens)} tok` : hbmBytes !== null ? bytesFmt(hbmBytes) : "Not configured";
@@ -12448,35 +20522,107 @@
           .filter(Boolean)
           .join(" · ") || "Device memory KV pool";
 
-      const cpuVal =
-        cpuTokens !== null
-          ? `${intFmt(cpuTokens)} tok`
-          : cpuBytes !== null
-            ? bytesFmt(cpuBytes)
-            : cacheConfig.host_kv_configured
-              ? "Configured"
-              : "Not configured";
-      const cpuSub =
-        cpuTokens !== null && cpuBytes !== null
-          ? bytesFmt(cpuBytes)
-          : cacheConfig.host_kv_configured
-            ? "Host CPU KV offload active"
-            : "Host CPU KV offload unconfigured";
+      const cpuPerReplicaBytes = positiveFinite(cacheConfig.cpu_capacity_per_replica_bytes);
+      const cpuReplicaCount = positiveFinite(cacheConfig.cpu_capacity_replica_count);
 
-      const diskVal =
-        diskTokens !== null
-          ? `${intFmt(diskTokens)} tok`
-          : diskBytes !== null
-            ? bytesFmt(diskBytes)
-            : cacheConfig.nvme_kv_configured
-              ? "Configured"
-              : "Not configured";
-      const diskSub =
-        diskTokens !== null && diskBytes !== null
-          ? bytesFmt(diskBytes)
-          : cacheConfig.nvme_kv_configured
-            ? "Local storage KV offload active"
-            : "Local storage KV tier unconfigured";
+      const fmtPct1 = (v) =>
+        `${Number(v).toLocaleString(undefined, { minimumFractionDigits: 1, maximumFractionDigits: 1 })}%`;
+      const cpuUsageSub =
+        cpuUsagePeak !== null
+          ? `Peak CPU KV Usage: ${fmtPct1(cpuUsagePeak)}`
+          : cpuUsageMean !== null
+            ? `Mean CPU KV Usage: ${fmtPct1(cpuUsageMean)}`
+            : null;
+
+      let cpuVal;
+      let cpuSub;
+      if (cpuBytes !== null && cpuBytes > 0) {
+        cpuVal = bytesFmt(cpuBytes);
+        cpuSub =
+          [
+            cpuPerReplicaBytes !== null && cpuReplicaCount !== null
+              ? `${bytesFmt(cpuPerReplicaBytes)} × ${intFmt(cpuReplicaCount)} engine${cpuReplicaCount === 1 ? "" : "s"}`
+              : null,
+            cpuTokens !== null ? `${intFmt(cpuTokens)} tok` : null,
+            cpuUsagePeak !== null ? `Peak usage: ${fmtPct1(cpuUsagePeak)}` : null,
+          ]
+            .filter(Boolean)
+            .join(" · ") || "Host CPU KV offload tier";
+      } else if (cpuTokens !== null && cpuTokens > 0) {
+        cpuVal = `${intFmt(cpuTokens)} tok`;
+        cpuSub = cpuUsageSub || "Configured (byte capacity unreported)";
+      } else if (hostKvActive) {
+        cpuVal = "Active";
+        cpuSub =
+          cpuUsageSub ||
+          (offloadBpsPeak !== null
+            ? `Peak offload: ${byteRateFmt(offloadBpsPeak)}`
+            : offloadBpsMean !== null
+              ? `Mean offload: ${byteRateFmt(offloadBpsMean)}`
+              : "Configured (capacity unreported)");
+      } else {
+        cpuVal = "0 B";
+        cpuSub = "Disabled (0 B)";
+      }
+
+      let nodeDiskSize = 0;
+      let nodeDiskAvail = 0;
+      let hasNodeDiskSize = false;
+      let hasNodeDiskAvail = false;
+      for (const nodeRow of rawPerNode) {
+        if (!nodeRow || typeof nodeRow !== "object") continue;
+        const fsSize = positiveFinite(nodeRow.filesystem_size_bytes);
+        const fsAvail = positiveFinite(nodeRow.filesystem_avail_bytes);
+        if (fsSize !== null) {
+          nodeDiskSize += fsSize;
+          hasNodeDiskSize = true;
+        }
+        if (fsAvail !== null) {
+          nodeDiskAvail += fsAvail;
+          hasNodeDiskAvail = true;
+        }
+      }
+      if (!hasNodeDiskSize) {
+        const sysDiskTotal = positiveFinite(sys.disk_total_bytes);
+        if (sysDiskTotal !== null) {
+          nodeDiskSize = sysDiskTotal;
+          hasNodeDiskSize = true;
+        }
+      }
+      if (!hasNodeDiskAvail) {
+        const sysDiskAvail = positiveFinite(sys.disk_avail_bytes);
+        if (sysDiskAvail !== null) {
+          nodeDiskAvail = sysDiskAvail;
+          hasNodeDiskAvail = true;
+        }
+      }
+      const nodeDiskDetail =
+        hasNodeDiskSize && hasNodeDiskAvail
+          ? `Node disk: ${bytesFmt(nodeDiskAvail)} free / ${bytesFmt(nodeDiskSize)}`
+          : hasNodeDiskSize
+            ? `Node disk: ${bytesFmt(nodeDiskSize)} total`
+            : hasNodeDiskAvail
+              ? `Node disk: ${bytesFmt(nodeDiskAvail)} free`
+              : null;
+
+      let diskVal;
+      let diskSub;
+      if (diskBytes !== null && diskBytes > 0) {
+        diskVal = bytesFmt(diskBytes);
+        diskSub =
+          [diskTokens !== null ? `${intFmt(diskTokens)} tok` : null, nodeDiskDetail]
+            .filter(Boolean)
+            .join(" · ") || "Local storage KV offload tier";
+      } else if (diskTokens !== null && diskTokens > 0) {
+        diskVal = `${intFmt(diskTokens)} tok`;
+        diskSub = nodeDiskDetail || "Local storage KV offload tier";
+      } else if (cacheConfig.nvme_kv_configured) {
+        diskVal = "Active";
+        diskSub = ["Local storage KV offload active", nodeDiskDetail].filter(Boolean).join(" · ");
+      } else {
+        diskVal = "0 B";
+        diskSub = ["Disabled (0 B)", nodeDiskDetail].filter(Boolean).join(" · ");
+      }
 
       const effVal = effTokens !== null ? `${intFmt(effTokens)} tok` : "N/A";
       const effSub =
@@ -12721,16 +20867,18 @@
   }
 
   function renderAllPages() {
+    _sectionAlertCache = null;
     cleanupChartMountsIn(null);
     state.crosshairSubscribers = [];
     const root = document.getElementById("report-root");
     const pages = [
       { id: "overview", render: renderOverview },
-      { id: "workload", render: renderWorkload },
       { id: "bottlenecks", render: renderBottlenecks },
       { id: "serving", render: renderServing },
+      { id: "transfer", render: renderDataTransfer },
       { id: "requests", render: renderRequests },
       { id: "system", render: renderSystem },
+      { id: "workload", render: renderWorkload },
       { id: "hardware", render: renderHardware },
       { id: "config", render: renderConfigLogs },
     ];
@@ -12743,17 +20891,122 @@
     scheduleReflow(root);
   }
 
-  function switchPage(pageId) {
-    state.page = pageId;
+  const PAGE_LABELS = {
+    overview: "Overview",
+    bottlenecks: "Bottlenecks",
+    serving: "Serving",
+    transfer: "Data Transfer",
+    requests: "Requests",
+    system: "System",
+    workload: "Workload",
+    hardware: "Hardware",
+    config: "Logs & Configuration",
+  };
+
+  const LEGACY_BOTTLENECK_ANCHOR_REMAP = {
+    "b-timeline": { pageId: "serving", anchorId: "s-saturation" },
+    "b-stage-breakdown": { pageId: "serving", anchorId: "s-latency" },
+    "b-ttft-decomp": { pageId: "serving", anchorId: "s-ttft-decomp" },
+    "b-nixl-summary": { pageId: "transfer", anchorId: "dt-nixl" },
+    "b-nixl-bandwidth": { pageId: "transfer", anchorId: "dt-nixl" },
+    "b-cache-turns": { pageId: "serving", anchorId: "s-cache-turns" },
+    "b-routing": { pageId: "serving", anchorId: "s-routing" },
+    "b-pods": { pageId: "serving", anchorId: "s-pods" },
+  };
+
+  const LEGACY_BOTTLENECK_CODE_REMAP = {
+    queue_wait: { pageId: "serving", anchorId: "s-saturation" },
+    high_ttft: { pageId: "serving", anchorId: "s-ttft-decomp" },
+    pod_skew: { pageId: "serving", anchorId: "s-pods" },
+    cache_miss_gap: { pageId: "serving", anchorId: "s-routing" },
+    stage_shift: { pageId: "serving", anchorId: "s-latency" },
+    stage_dominance: { pageId: "serving", anchorId: "s-latency" },
+  };
+
+  const HASH_PREFIX_TO_PAGE = [
+    ["o-", "overview"],
+    ["b-", "bottlenecks"],
+    ["s-", "serving"],
+    ["dt-", "transfer"],
+    ["r-", "requests"],
+    ["y-", "system"],
+    ["w-", "workload"],
+    ["h-", "hardware"],
+    ["c-", "config"],
+  ];
+
+  function inferPageFromAnchor(anchorId) {
+    if (!anchorId || typeof anchorId !== "string") return null;
+    for (const [prefix, page] of HASH_PREFIX_TO_PAGE) {
+      if (anchorId.startsWith(prefix)) return page;
+    }
+    return null;
+  }
+
+  let activeHighlightEl = null;
+  let activeHighlightTimer = null;
+
+  function applyAnchorHighlight(anchorEl) {
+    if (!anchorEl || !anchorEl.classList) return;
+    if (activeHighlightTimer !== null && typeof clearTimeout === "function") {
+      clearTimeout(activeHighlightTimer);
+      activeHighlightTimer = null;
+    }
+    if (activeHighlightEl && activeHighlightEl !== anchorEl && activeHighlightEl.classList) {
+      activeHighlightEl.classList.remove("anchor-highlight");
+    }
+    anchorEl.classList.remove("anchor-highlight");
+    void anchorEl.offsetWidth;
+    anchorEl.classList.add("anchor-highlight");
+    activeHighlightEl = anchorEl;
+    if (typeof setTimeout === "function") {
+      activeHighlightTimer = setTimeout(() => {
+        if (anchorEl.classList) anchorEl.classList.remove("anchor-highlight");
+        if (activeHighlightEl === anchorEl) activeHighlightEl = null;
+        activeHighlightTimer = null;
+      }, 1600);
+    }
+  }
+
+  function normalizePageAndAnchor(pageId, anchorId = null, code = null) {
+    const cleanAnchor = anchorId ? String(anchorId).trim() : null;
+    const cleanCode = code ? String(code).trim() : null;
+    if (cleanAnchor && Object.prototype.hasOwnProperty.call(LEGACY_BOTTLENECK_ANCHOR_REMAP, cleanAnchor)) {
+      return { ...LEGACY_BOTTLENECK_ANCHOR_REMAP[cleanAnchor] };
+    }
+    if (pageId === "bottlenecks" && !cleanAnchor && cleanCode && Object.prototype.hasOwnProperty.call(LEGACY_BOTTLENECK_CODE_REMAP, cleanCode)) {
+      return { ...LEGACY_BOTTLENECK_CODE_REMAP[cleanCode] };
+    }
+    const cleanPage = pageId || inferPageFromAnchor(cleanAnchor) || "overview";
+    return { pageId: cleanPage, anchorId: cleanAnchor };
+  }
+
+  function switchPage(pageId, anchorId = null, code = null) {
+    const normalized = normalizePageAndAnchor(pageId, anchorId, code);
+    const targetPage = normalized.pageId;
+    const targetAnchor = normalized.anchorId;
+    state.page = targetPage;
     let activePage = null;
     document.querySelectorAll(".report-page").forEach((n) => {
-      const isTarget = n.getAttribute("data-page") === pageId;
+      const isTarget = n.getAttribute("data-page") === targetPage;
       n.classList.toggle("active", isTarget);
       if (isTarget) activePage = n;
     });
-    document.querySelectorAll(".nav-btn").forEach((b) => b.classList.toggle("active", b.getAttribute("data-page") === pageId));
-    document.querySelectorAll(".nav-group").forEach((g) => g.classList.toggle("open", g.getAttribute("data-page") === pageId));
+    if (targetPage === "transfer" && targetAnchor && activePage && typeof activePage._setTransferCategory === "function") {
+      activePage._setTransferCategory("all");
+    }
+    document.querySelectorAll(".nav-btn").forEach((b) => b.classList.toggle("active", b.getAttribute("data-page") === targetPage));
+    document.querySelectorAll(".nav-group").forEach((g) => g.classList.toggle("open", g.getAttribute("data-page") === targetPage));
     scheduleReflow(activePage || document.getElementById("report-root"));
+    if (targetAnchor) {
+      const anchorEl = document.getElementById(targetAnchor);
+      if (anchorEl) {
+        if (typeof anchorEl.scrollIntoView === "function") {
+          anchorEl.scrollIntoView({ behavior: "smooth", block: "start" });
+        }
+        applyAnchorHighlight(anchorEl);
+      }
+    }
   }
 
   function renderHeader() {
@@ -12848,9 +21101,20 @@
       }
       const link = e.target.closest(".subnav a[data-page]");
       if (link) {
-        switchPage(link.getAttribute("data-page"));
+        const href = link.getAttribute("href") || "";
+        const anchorId = href.replace(/^#/, "") || null;
+        switchPage(link.getAttribute("data-page"), anchorId);
       }
     });
+    const rawHash = (typeof window !== "undefined" && window.location && typeof window.location.hash === "string")
+      ? window.location.hash.replace(/^#/, "").trim()
+      : "";
+    if (rawHash) {
+      const inferredPage = inferPageFromAnchor(rawHash);
+      if (inferredPage) {
+        switchPage(inferredPage, rawHash);
+      }
+    }
   }
 
   init().catch((err) => {

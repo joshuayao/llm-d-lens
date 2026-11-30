@@ -12,19 +12,21 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useEffect, useId, useMemo, useRef, useState } from 'react';
 import { cn } from '../../../../shared/lib/cn';
-import { ChartContainer, ChartTooltip, ChartTooltipRow, EmptyState } from '../../../../shared/ui';
+import {
+    buildHeatmapGradient,
+    ChartContainer,
+    ChartTooltip,
+    ChartTooltipRow,
+    EmptyState,
+    interpolateHeatmapColor,
+    TimeAxisZoomViewport,
+    useSimulationChartPalette,
+    useTimeAxisZoom,
+} from '../../../../shared/ui';
 import { formatCount, formatDecimal, formatMilliseconds, formatNumber } from '../../model/presentation';
 
-const HEATMAP_STOPS = [
-    [14, 165, 233],
-    [16, 185, 129],
-    [245, 158, 11],
-    [244, 63, 94],
-];
-
-const HEATMAP_GRADIENT = `linear-gradient(90deg, ${HEATMAP_STOPS.map(([r, g, b]) => `rgb(${r}, ${g}, ${b})`).join(', ')})`;
 const SNAP_RADIUS_PX = 18;
 const SNAP_RADIUS_SQ = SNAP_RADIUS_PX * SNAP_RADIUS_PX;
 
@@ -33,19 +35,6 @@ function finiteMetric(value) {
     if (typeof value === 'string' && value.trim() === '') return null;
     const numeric = Number(value);
     return Number.isFinite(numeric) ? numeric : null;
-}
-
-function heatmapColor(value) {
-    const ratio = Number.isFinite(value) ? Math.max(0, Math.min(1, value)) : 0;
-    const position = ratio * (HEATMAP_STOPS.length - 1);
-    const startIndex = Math.min(Math.floor(position), HEATMAP_STOPS.length - 2);
-    const progress = position - startIndex;
-    const startStop = HEATMAP_STOPS[startIndex];
-    const endStop = HEATMAP_STOPS[startIndex + 1];
-    const rgb = startStop.map((channel, index) => (
-        Math.round(channel + (endStop[index] - channel) * progress)
-    ));
-    return `rgb(${rgb[0]}, ${rgb[1]}, ${rgb[2]})`;
 }
 
 function pointerToSvgCoords(event, svgEl, viewBoxWidth, viewBoxHeight) {
@@ -84,7 +73,17 @@ function pointerToSvgCoords(event, svgEl, viewBoxWidth, viewBoxHeight) {
     return null;
 }
 
-export function LatencyHeatmap({ title, subtitle, metric, data, help, helpFormula }) {
+export function LatencyHeatmap({
+    title,
+    subtitle,
+    metric,
+    data,
+    help,
+    helpFormula,
+    computing = false,
+    computingLabel = 'Computing latency distribution…',
+}) {
+    const palette = useSimulationChartPalette();
     const containerRef = useRef(null);
     const svgRef = useRef(null);
     const [hovered, setHovered] = useState(null);
@@ -111,10 +110,39 @@ export function LatencyHeatmap({ title, subtitle, metric, data, help, helpFormul
         [validPoints],
     );
 
-    const cells = Array.isArray(data?.cells) ? data.cells : [];
+    const rawCells = data?.cells;
+    const cells = useMemo(() => (Array.isArray(rawCells) ? rawCells : []), [rawCells]);
     const hasPoints = sortedPoints.length > 0;
     const hasLegacyCells = !hasPoints && cells.length > 0;
     const hasContent = hasPoints || hasLegacyCells;
+
+    const rawClipId = useId();
+    const plotClipId = `heatmap-plot-${rawClipId.replace(/[^a-zA-Z0-9_-]/g, '')}`;
+
+    const fullTimeDomain = useMemo(() => {
+        if (hasPoints) {
+            let minPtT = Infinity;
+            let maxPtT = -Infinity;
+            for (let i = 0; i < sortedPoints.length; i += 1) {
+                const t = sortedPoints[i].t;
+                if (t < minPtT) minPtT = t;
+                if (t > maxPtT) maxPtT = t;
+            }
+            const winStart = finiteMetric(data?.window_start_seconds);
+            const dur = finiteMetric(data?.duration_seconds);
+            const minT = winStart !== null && winStart > 0 ? Math.min(winStart, minPtT) : Math.min(0, minPtT);
+            const rawMaxT = Math.max(maxPtT, dur !== null && dur >= 0 ? dur : 0);
+            const maxT = rawMaxT > minT ? rawMaxT : minT + 1;
+            return [minT, maxT];
+        }
+        if (hasLegacyCells) {
+            const maximumTime = Math.max(0.001, ...cells.map((cell) => Number(cell.end_seconds) || 0));
+            return [0, maximumTime];
+        }
+        return null;
+    }, [hasPoints, hasLegacyCells, sortedPoints, cells, data?.window_start_seconds, data?.duration_seconds]);
+
+    const zoom = useTimeAxisZoom({ fullDomain: fullTimeDomain, resetKey: data });
 
     useEffect(() => {
         if (!hasContent) return undefined;
@@ -136,10 +164,7 @@ export function LatencyHeatmap({ title, subtitle, metric, data, help, helpFormul
     const upperMetric = String(metric || '').toUpperCase();
     const isTpot = upperMetric === 'TPOT';
     const isTtft = upperMetric === 'TTFT';
-    const formatLatencyValue = (value) => {
-        const base = formatMilliseconds(value);
-        return isTpot && base !== '—' ? `${base}/tok` : base;
-    };
+    const formatLatencyValue = (value) => formatMilliseconds(value);
 
     const sequenceType = String(data?.sequence_length || '').trim().toLowerCase();
     const sequenceSource = String(data?.sequence_length_source || '').trim().toLowerCase();
@@ -153,8 +178,8 @@ export function LatencyHeatmap({ title, subtitle, metric, data, help, helpFormul
 
     const panelHelp = help ?? (
         hasLegacyCells
-            ? `Bins per-request ${metric} latency (${isTpot ? 'ms/tok' : 'ms'}) by elapsed replay time (X-axis) and ${yAxisHelpLabel} in tokens (Y-axis). Warmer cells indicate higher latency hotspots.`
-            : `Plots each request's ${metric} latency (${isTpot ? 'ms/tok' : 'ms'}) by elapsed replay time (X-axis) and ${yAxisHelpLabel} in tokens (Y-axis). Warmer dots indicate higher latency.`
+            ? `Bins per-request ${metric} latency (ms) by elapsed replay time (X-axis) and ${yAxisHelpLabel} in tokens (Y-axis). Warmer cells indicate higher latency hotspots.`
+            : `Plots each request's ${metric} latency (ms) by elapsed replay time (X-axis) and ${yAxisHelpLabel} in tokens (Y-axis). Warmer dots indicate higher latency.`
     );
     const defaultFormula = hasLegacyCells
         ? (isTpot
@@ -176,11 +201,23 @@ export function LatencyHeatmap({ title, subtitle, metric, data, help, helpFormul
 
     if (!hasPoints && !hasLegacyCells) {
         return (
-            <ChartContainer title={title} subtitle={computedSubtitle} help={panelHelp} helpFormula={panelFormula} helpAlign="start">
-                <EmptyState
-                    title={`${metric} scatter plot unavailable`}
-                    message={`No per-request ${metric} and sequence-length data are available.`}
-                />
+            <ChartContainer
+                title={title}
+                subtitle={computedSubtitle}
+                help={panelHelp}
+                helpFormula={panelFormula}
+                helpAlign="start"
+                computing={computing}
+                computingLabel={computingLabel}
+            >
+                {computing ? (
+                    <div className="min-h-[160px]" />
+                ) : (
+                    <EmptyState
+                        title={`${metric} scatter plot unavailable`}
+                        message={`No per-request ${metric} and sequence-length data are available.`}
+                    />
+                )}
             </ChartContainer>
         );
     }
@@ -206,20 +243,20 @@ export function LatencyHeatmap({ title, subtitle, metric, data, help, helpFormul
         };
     };
 
-    const handlePointHover = (point, color, event) => {
+    const handlePointHover = (point, normalized, event) => {
         setHovered({
             dataRef: data,
             point,
-            color,
+            normalized,
             ...buildHoverMeta(event),
         });
     };
 
-    const handleCellHover = (cell, color, event) => {
+    const handleCellHover = (cell, normalized, event) => {
         setHovered({
             dataRef: data,
             cell,
-            color,
+            normalized,
             ...buildHoverMeta(event),
         });
     };
@@ -237,19 +274,12 @@ export function LatencyHeatmap({ title, subtitle, metric, data, help, helpFormul
     let colorLegendPrefix;
     let summaryText;
     let plottedPoints = [];
+    let visibleCells = [];
     let dotRadius = 3.5;
+    const [viewMinT, viewMaxT] = zoom.viewDomain ?? fullTimeDomain;
+    const viewTimeSpan = Math.max(1e-9, viewMaxT - viewMinT);
 
     if (hasPoints) {
-        const ptTimes = sortedPoints.map((pt) => pt.t);
-        const minPtT = Math.min(...ptTimes);
-        const maxPtT = Math.max(...ptTimes);
-        const winStart = finiteMetric(data?.window_start_seconds);
-        const dur = finiteMetric(data?.duration_seconds);
-        const minT = winStart !== null && winStart > 0 ? Math.min(winStart, minPtT) : Math.min(0, minPtT);
-        const rawMaxT = Math.max(maxPtT, dur !== null && dur >= 0 ? dur : 0);
-        const maxT = rawMaxT > minT ? rawMaxT : minT + 1;
-        const timeSpan = maxT - minT;
-
         const ptSeqs = sortedPoints.map((pt) => pt.seq);
         const minPtS = Math.min(...ptSeqs);
         const maxPtS = Math.max(...ptSeqs);
@@ -271,25 +301,29 @@ export function LatencyHeatmap({ title, subtitle, metric, data, help, helpFormul
         maximumMetric = hasValidExplicit ? Math.max(rawMaxV, ptMaxV) : ptMaxV;
         const metricRange = maximumMetric - minimumMetric;
 
-        x = (value) => margin.left + ((Number(value) - minT) / timeSpan) * plotWidth;
+        x = (value) => margin.left + ((Number(value) - viewMinT) / viewTimeSpan) * plotWidth;
         y = (value) => margin.top + ((maxS - Number(value)) / spanS) * plotHeight;
-        xTicks = Array.from({ length: 5 }, (_, index) => minT + (timeSpan * index) / 4);
+        xTicks = Array.from({ length: 5 }, (_, index) => viewMinT + (viewTimeSpan * index) / 4);
         yTicks = Array.from({ length: 5 }, (_, index) => minS + (spanS * index) / 4);
         formatXTick = (tick) => `${formatDecimal(tick)}s`;
         formatYTick = (tick) => formatCount(Math.round(tick));
         xAxisLabel = 'Elapsed time (s)';
         ariaLabel = `${metric} per-request scatter plot by elapsed time and ${sequenceLabel.toLowerCase()}`;
-        colorLegendPrefix = `Color: ${metricName} (${isTpot ? 'ms/tok' : 'ms'})`;
+        colorLegendPrefix = `Color: ${metricName} (ms)`;
 
         const renderedCount = sortedPoints.length;
         dotRadius = renderedCount > 800 ? 3.0 : renderedCount > 200 ? 3.5 : 4.2;
-        plottedPoints = sortedPoints.map((pt) => {
+        const filteredPoints = zoom.isZoomed
+            ? sortedPoints.filter((pt) => pt.t >= viewMinT && pt.t <= viewMaxT)
+            : sortedPoints;
+        plottedPoints = filteredPoints.map((pt) => {
             const normalized = metricRange > 0 ? (pt.ms - minimumMetric) / metricRange : 0;
             return {
                 pt,
                 cx: x(pt.t),
                 cy: y(pt.seq),
-                color: heatmapColor(normalized),
+                normalized,
+                color: interpolateHeatmapColor(normalized, palette.heatmapStops),
             };
         });
 
@@ -301,7 +335,6 @@ export function LatencyHeatmap({ title, subtitle, metric, data, help, helpFormul
             ? `Showing ${formatCount(renderedCount)} of ${formatCount(pointsTotal)} requests (uniformly sampled)`
             : `${formatCount(pointsTotal)} ${pointsTotal === 1 ? 'request' : 'requests'}`;
     } else {
-        const maximumTime = Math.max(0.001, ...cells.map((cell) => Number(cell.end_seconds) || 0));
         const seqStarts = cells.map((cell) => finiteMetric(cell.sequence_length_start)).filter((v) => v !== null);
         const seqEnds = cells.map((cell) => finiteMetric(cell.sequence_length_end)).filter((v) => v !== null);
         const minimumSequence = seqStarts.length ? Math.min(...seqStarts) : 0;
@@ -312,15 +345,19 @@ export function LatencyHeatmap({ title, subtitle, metric, data, help, helpFormul
         minimumMetric = finiteMetric(data?.minimum_metric_ms ?? data?.min_ms) ?? (averages.length ? Math.min(...averages) : 0);
         maximumMetric = finiteMetric(data?.maximum_metric_ms ?? data?.max_ms) ?? (averages.length ? Math.max(...averages) : 0);
 
-        x = (value) => margin.left + (Number(value) / maximumTime) * plotWidth;
+        x = (value) => margin.left + ((Number(value) - viewMinT) / viewTimeSpan) * plotWidth;
         y = (value) => margin.top + ((maximumSequence - Number(value)) / sequenceRange) * plotHeight;
-        xTicks = Array.from({ length: 5 }, (_, index) => (maximumTime * index) / 4);
+        xTicks = Array.from({ length: 5 }, (_, index) => viewMinT + (viewTimeSpan * index) / 4);
         yTicks = Array.from({ length: 5 }, (_, index) => minimumSequence + (sequenceRange * index) / 4);
         formatXTick = (tick) => `${formatNumber(tick)}s`;
         formatYTick = (tick) => formatNumber(tick);
         xAxisLabel = 'Elapsed time';
         ariaLabel = `${metric} legacy binned heatmap by elapsed time and ${sequenceLabel.toLowerCase()}`;
-        colorLegendPrefix = `Color: Avg ${metricName} (${isTpot ? 'ms/tok' : 'ms'})`;
+        colorLegendPrefix = `Color: Avg ${metricName} (ms)`;
+
+        visibleCells = zoom.isZoomed
+            ? cells.filter((cell) => Number(cell.end_seconds) >= viewMinT && Number(cell.start_seconds) <= viewMaxT)
+            : cells;
 
         const totalRequests = cells.reduce(
             (acc, cell) => acc + (finiteMetric(cell.request_count) ?? 0),
@@ -341,6 +378,10 @@ export function LatencyHeatmap({ title, subtitle, metric, data, help, helpFormul
 
     const handlePlotMouseMove = (event) => {
         if (!hasPoints) return;
+        if (event?.buttons) {
+            setHovered(null);
+            return;
+        }
         const coords = pointerToSvgCoords(event, svgRef.current, svgWidth, height);
         if (!coords) return;
         if (
@@ -365,38 +406,54 @@ export function LatencyHeatmap({ title, subtitle, metric, data, help, helpFormul
             }
         }
         if (bestItem) {
-            handlePointHover(bestItem.pt, bestItem.color, event);
+            handlePointHover(bestItem.pt, bestItem.normalized, event);
         } else {
             setHovered(null);
         }
     };
 
     return (
-        <ChartContainer title={title} subtitle={computedSubtitle} help={panelHelp} helpFormula={panelFormula} helpAlign="start">
-            <div ref={containerRef} className="relative">
-                <div className="w-full overflow-x-auto">
-                    <svg
-                        ref={svgRef}
-                        viewBox={`0 0 ${svgWidth} ${height}`}
-                        width="100%"
-                        height={height}
-                        className="block min-w-[640px] w-full select-none"
-                        role="img"
-                        aria-label={ariaLabel}
-                        onMouseLeave={() => setHovered(null)}
-                    >
-                        <rect
-                            x={margin.left}
-                            y={margin.top}
-                            width={plotWidth}
-                            height={plotHeight}
-                            rx={4}
-                            fill="var(--bg-card)"
-                            fillOpacity="0.45"
-                            stroke="var(--border-color)"
-                            strokeWidth="1"
-                            onMouseMove={hasPoints ? handlePlotMouseMove : undefined}
-                        />
+        <ChartContainer
+            title={title}
+            subtitle={computedSubtitle}
+            help={panelHelp}
+            helpFormula={panelFormula}
+            helpAlign="start"
+            zoom={zoom}
+            computing={computing}
+            computingLabel={computingLabel}
+        >
+            <div ref={containerRef} className="relative" onMouseDown={() => setHovered(null)}>
+                <TimeAxisZoomViewport zoom={zoom} fallbackMargins={margin}>
+                    <div className="w-full overflow-x-auto">
+                        <svg
+                            ref={svgRef}
+                            viewBox={`0 0 ${svgWidth} ${height}`}
+                            width="100%"
+                            height={height}
+                            className="block min-w-[640px] w-full select-none"
+                            role="img"
+                            aria-label={ariaLabel}
+                            onMouseLeave={() => setHovered(null)}
+                        >
+                            <defs>
+                                <clipPath id={plotClipId}>
+                                    <rect x={margin.left} y={margin.top} width={plotWidth} height={plotHeight} />
+                                </clipPath>
+                            </defs>
+                            <rect
+                                data-zoom-plot="true"
+                                x={margin.left}
+                                y={margin.top}
+                                width={plotWidth}
+                                height={plotHeight}
+                                rx={4}
+                                fill="var(--bg-card)"
+                                fillOpacity="0.45"
+                                stroke="var(--border-color)"
+                                strokeWidth="1"
+                                onMouseMove={hasPoints ? handlePlotMouseMove : undefined}
+                            />
                         {xTicks.map((tick, index) => (
                             <g key={`x-${index}`} pointerEvents="none">
                                 <line
@@ -442,7 +499,7 @@ export function LatencyHeatmap({ title, subtitle, metric, data, help, helpFormul
                             </g>
                         ))}
                         {hasPoints ? (
-                            <>
+                            <g clipPath={`url(#${plotClipId})`}>
                                 {plottedPoints.map((item, index) => (
                                     <circle
                                         key={`${item.pt.t}-${item.pt.seq}-${index}`}
@@ -453,16 +510,18 @@ export function LatencyHeatmap({ title, subtitle, metric, data, help, helpFormul
                                         fillOpacity={0.8}
                                         className="cursor-pointer"
                                         onMouseEnter={(event) => {
+                                            if (event?.buttons) return;
                                             event?.stopPropagation?.();
-                                            handlePointHover(item.pt, item.color, event);
+                                            handlePointHover(item.pt, item.normalized, event);
                                         }}
                                         onMouseMove={(event) => {
+                                            if (event?.buttons) return;
                                             event?.stopPropagation?.();
-                                            handlePointHover(item.pt, item.color, event);
+                                            handlePointHover(item.pt, item.normalized, event);
                                         }}
                                     />
                                 ))}
-                                {activeHovered?.point && (
+                                {activeHovered?.point && activeHovered.point.t >= viewMinT && activeHovered.point.t <= viewMaxT && (
                                     <circle
                                         cx={x(activeHovered.point.t)}
                                         cy={y(activeHovered.point.seq)}
@@ -473,38 +532,46 @@ export function LatencyHeatmap({ title, subtitle, metric, data, help, helpFormul
                                         pointerEvents="none"
                                     />
                                 )}
-                            </>
+                            </g>
                         ) : (
-                            cells.map((cell, index) => {
-                                const normalized = metricRange > 0
-                                    ? (Number(cell.average_metric_ms) - minimumMetric) / metricRange
-                                    : 0;
-                                const cellColor = heatmapColor(normalized);
-                                const cellX = x(cell.start_seconds);
-                                const cellY = y(cell.sequence_length_end);
-                                const cellWidth = Math.max(1, x(cell.end_seconds) - cellX);
-                                const cellHeight = Math.max(1, y(cell.sequence_length_start) - cellY);
-                                const isHovered = activeHovered?.cell === cell;
-                                return (
-                                    <rect
-                                        key={`${cell.start_seconds}-${cell.sequence_length_start}-${index}`}
-                                        x={cellX}
-                                        y={cellY}
-                                        width={cellWidth}
-                                        height={cellHeight}
-                                        rx={1.5}
-                                        ry={1.5}
-                                        fill={cellColor}
-                                        opacity={activeHovered ? (isHovered ? 1 : 0.8) : 1}
-                                        stroke={isHovered ? 'var(--text-primary)' : 'var(--bg-card)'}
-                                        strokeWidth={isHovered ? 1.5 : 0.75}
-                                        className={cn('cursor-pointer transition-opacity duration-75')}
-                                        onMouseEnter={(event) => handleCellHover(cell, cellColor, event)}
-                                        onMouseMove={(event) => handleCellHover(cell, cellColor, event)}
-                                        onMouseLeave={() => setHovered(null)}
-                                    />
-                                );
-                            })
+                            <g clipPath={`url(#${plotClipId})`}>
+                                {visibleCells.map((cell, index) => {
+                                    const normalized = metricRange > 0
+                                        ? (Number(cell.average_metric_ms) - minimumMetric) / metricRange
+                                        : 0;
+                                    const cellColor = interpolateHeatmapColor(normalized, palette.heatmapStops);
+                                    const cellX = x(cell.start_seconds);
+                                    const cellY = y(cell.sequence_length_end);
+                                    const cellWidth = Math.max(1, x(cell.end_seconds) - cellX);
+                                    const cellHeight = Math.max(1, y(cell.sequence_length_start) - cellY);
+                                    const isHovered = activeHovered?.cell === cell;
+                                    return (
+                                        <rect
+                                            key={`${cell.start_seconds}-${cell.sequence_length_start}-${index}`}
+                                            x={cellX}
+                                            y={cellY}
+                                            width={cellWidth}
+                                            height={cellHeight}
+                                            rx={1.5}
+                                            ry={1.5}
+                                            fill={cellColor}
+                                            opacity={activeHovered ? (isHovered ? 1 : 0.8) : 1}
+                                            stroke={isHovered ? 'var(--text-primary)' : 'var(--bg-card)'}
+                                            strokeWidth={isHovered ? 1.5 : 0.75}
+                                            className={cn('cursor-pointer transition-opacity duration-75')}
+                                            onMouseEnter={(event) => {
+                                                if (event?.buttons) return;
+                                                handleCellHover(cell, normalized, event);
+                                            }}
+                                            onMouseMove={(event) => {
+                                                if (event?.buttons) return;
+                                                handleCellHover(cell, normalized, event);
+                                            }}
+                                            onMouseLeave={() => setHovered(null)}
+                                        />
+                                    );
+                                })}
+                            </g>
                         )}
                         <text
                             x={margin.left + plotWidth / 2}
@@ -525,8 +592,9 @@ export function LatencyHeatmap({ title, subtitle, metric, data, help, helpFormul
                         >
                             {`${sequenceLabel} (tokens)`}
                         </text>
-                    </svg>
-                </div>
+                        </svg>
+                    </div>
+                </TimeAxisZoomViewport>
                 {activeHovered && (
                     <div
                         className="pointer-events-none absolute z-30"
@@ -546,7 +614,7 @@ export function LatencyHeatmap({ title, subtitle, metric, data, help, helpFormul
                                     value={`${formatCount(Math.round(activeHovered.point.seq))} tok`}
                                 />
                                 <ChartTooltipRow
-                                    color={activeHovered.color}
+                                    color={interpolateHeatmapColor(activeHovered.normalized, palette.heatmapStops)}
                                     label={metric}
                                     value={formatLatencyValue(activeHovered.point.ms)}
                                 />
@@ -558,7 +626,7 @@ export function LatencyHeatmap({ title, subtitle, metric, data, help, helpFormul
                                     value={`${formatNumber(activeHovered.cell.sequence_length_start)} – ${formatNumber(activeHovered.cell.sequence_length_end)} tok`}
                                 />
                                 <ChartTooltipRow
-                                    color={activeHovered.color}
+                                    color={interpolateHeatmapColor(activeHovered.normalized, palette.heatmapStops)}
                                     label={`Avg ${metric}`}
                                     value={formatLatencyValue(activeHovered.cell.average_metric_ms)}
                                 />
@@ -597,7 +665,7 @@ export function LatencyHeatmap({ title, subtitle, metric, data, help, helpFormul
                         <>
                             <span
                                 className="h-2.5 w-5 rounded-full border border-theme-border/60"
-                                style={{ background: heatmapColor(0) }}
+                                style={{ background: interpolateHeatmapColor(0, palette.heatmapStops) }}
                                 aria-hidden="true"
                             />
                             <span className="font-mono">{`Uniform (${formatLatencyValue(minimumMetric)})`}</span>
@@ -609,7 +677,7 @@ export function LatencyHeatmap({ title, subtitle, metric, data, help, helpFormul
                                 className="relative inline-flex h-2.5 w-28 overflow-hidden rounded-full border border-theme-border/60"
                                 aria-hidden="true"
                             >
-                                <span className="h-full w-full" style={{ background: HEATMAP_GRADIENT }} />
+                                <span className="h-full w-full" style={{ background: buildHeatmapGradient(palette.heatmapStops) }} />
                                 <span className="absolute inset-y-0 left-1/3 w-px bg-theme-card/60" />
                                 <span className="absolute inset-y-0 left-2/3 w-px bg-theme-card/60" />
                             </span>

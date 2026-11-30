@@ -13,9 +13,10 @@
 // limitations under the License.
 
 import React from 'react';
+import { Loader2 } from 'lucide-react';
 import { cn } from '../lib/cn';
 import { Button } from './Button';
-import { HelpTooltip } from './FormControls';
+import { AlertTooltip, HelpTooltip, normalizeChartAlerts } from './FormControls';
 
 const PADDING = {
     none: 'p-0',
@@ -32,8 +33,31 @@ const TONES = {
 
 // The standard card surface. Replaces hand-rolled
 // "bg-white dark:bg-slate-800 rounded-xl border border-slate-200 dark:border-slate-700" shells.
-export function Panel({ title, help, helpFormula, helpAlign = 'start', actions, padding = 'md', tone = 'neutral', className, children, ...props }) {
+export function Panel({
+    title,
+    help,
+    helpFormula,
+    helpAlign = 'start',
+    alerts,
+    actions,
+    padding = 'md',
+    tone = 'neutral',
+    computing = false,
+    loading = false,
+    computingLabel = 'Computing…',
+    className,
+    children,
+    ...props
+}) {
     const hasHelp = Boolean(help || helpFormula);
+    const isComputing = Boolean(computing || loading);
+    const resolvedAlerts = isComputing ? [] : normalizeChartAlerts(alerts);
+    const hasAlerts = resolvedAlerts.length > 0;
+    const hasHeader = Boolean(title || hasHelp || hasAlerts || actions);
+    const bodyCornerClass = padding === 'none'
+        ? (hasHeader ? 'rounded-b-xl' : 'rounded-xl')
+        : 'rounded-lg';
+
     return (
         <div
             className={cn(
@@ -43,10 +67,11 @@ export function Panel({ title, help, helpFormula, helpAlign = 'start', actions, 
                 className
             )}
             {...props}
+            aria-busy={isComputing ? 'true' : props['aria-busy']}
         >
-            {(title || hasHelp || actions) && (
+            {hasHeader && (
                 <div className={cn('flex items-center justify-between gap-4 mb-4', padding === 'none' && 'p-4 mb-0 border-b border-theme-border')}>
-                    {(title || hasHelp) && (
+                    {(title || hasHelp || hasAlerts) && (
                         <div className="flex min-w-0 items-center gap-1.5">
                             {title && <h3 className="text-sm font-bold text-theme-text">{title}</h3>}
                             {hasHelp && (
@@ -59,12 +84,35 @@ export function Panel({ title, help, helpFormula, helpAlign = 'start', actions, 
                                     {help}
                                 </HelpTooltip>
                             )}
+                            {hasAlerts && (
+                                <AlertTooltip
+                                    alerts={resolvedAlerts}
+                                    label={`${typeof title === 'string' ? title : 'Panel'} issues`}
+                                />
+                            )}
                         </div>
                     )}
                     {actions && <div className="flex items-center gap-2">{actions}</div>}
                 </div>
             )}
-            {children}
+            {isComputing ? (
+                <div className={cn('relative min-h-[140px] overflow-hidden', bodyCornerClass)}>
+                    <div aria-hidden="true" className="opacity-35 blur-[2px] pointer-events-none select-none transition-all">
+                        {children}
+                    </div>
+                    <div
+                        role="status"
+                        aria-live="polite"
+                        data-computing-overlay="true"
+                        className="absolute inset-0 z-10 flex flex-col items-center justify-center gap-2 rounded-lg bg-theme-card/70 backdrop-blur-[2px] px-4 py-6 text-center"
+                    >
+                        <Loader2 className="h-5 w-5 animate-spin text-emerald-500" aria-hidden="true" />
+                        <span className="text-xs font-medium text-theme-text">{computingLabel}</span>
+                    </div>
+                </div>
+            ) : (
+                children
+            )}
         </div>
     );
 }

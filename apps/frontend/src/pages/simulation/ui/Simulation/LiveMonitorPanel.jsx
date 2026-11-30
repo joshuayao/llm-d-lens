@@ -46,8 +46,8 @@ import {
     ChartLegend,
     ChartTooltip,
     ChartTooltipRow,
-    CHART_SERIES,
     Checkbox,
+    computeTimeExtent,
     EmptyState,
     HelpTooltip,
     Input,
@@ -58,7 +58,10 @@ import {
     Spinner,
     StatCard,
     StatusChip,
+    TimeAxisZoomViewport,
     ToggleGroup,
+    useSimulationChartPalette,
+    useTimeAxisZoom,
 } from '../../../../shared/ui';
 import { cn } from '../../../../shared/lib/cn';
 import { useClipboard } from '../../../../shared/lib/useClipboard';
@@ -87,6 +90,7 @@ import {
     formatPhase,
     formatWatts,
     numberAt,
+    resolveDeviceMetric,
     responseStatusGuidance,
     scenarioDisplayName,
     taskBackend,
@@ -349,13 +353,8 @@ function LiveChartTooltip({ active, payload, label, units = {} }) {
                 const unit = units[entry.dataKey] || '';
                 const formattedValue = unit === ' ms'
                     ? formatMilliseconds(entry.value)
-                    : unit === ' ms/tok'
-                        ? (() => {
-                            const msText = formatMilliseconds(entry.value);
-                            return msText === '—' ? '—' : `${msText}/tok`;
-                        })()
-                        : formatNumber(entry.value);
-                const displayUnit = unit === ' ms' || unit === ' ms/tok' ? '' : unit;
+                    : formatNumber(entry.value);
+                const displayUnit = unit === ' ms' ? '' : unit;
                 return (
                     <ChartTooltipRow
                         key={entry.dataKey}
@@ -467,7 +466,7 @@ export function ErrorInspectorModal({
             title="Live Error Inspector"
             subtitle={`${formatCount(total)} matching errors · ${formatErrorCategory(filterCode)}`}
             size="xl"
-            className="simulation-error-inspector-modal"
+            className="simulation-error-inspector-modal simulation-postrun-portal"
         >
             <div className="space-y-4">
                 <div className="flex flex-wrap items-center justify-between gap-3">
@@ -849,7 +848,7 @@ function LiveDeploymentFlowTab({ targetDeployments, fallbackClusterId }) {
                 <div className="flex flex-wrap items-end justify-between gap-4">
                     <div>
                         <h3 className="flex items-center gap-2 text-sm font-semibold text-theme-text">
-                            <Activity className="h-4 w-4 text-emerald-500" />
+                            <Activity className="simulation-nav-link h-4 w-4 text-emerald-500" />
                             <span>Live deployment flow</span>
                             <HelpTooltip label="Live deployment flow help" align="start" iconSize={12}>
                                 Interactive serving topology graph for cluster-managed deployments, refreshing every 5 seconds with per-pod queue and accelerator metrics.
@@ -1009,6 +1008,7 @@ function ServerFallbackNotice() {
 }
 
 function LiveChartsGrid({
+    taskId = null,
     series,
     warmupSeconds,
     ttftSloMs,
@@ -1016,35 +1016,76 @@ function LiveChartsGrid({
     prometheusAvailable,
     topologyMode,
     acceleratorLabel,
+    prometheusMetrics = null,
     clientTelemetrySource = 'none',
     configuredConcurrency = null,
     initialThroughputMode = 'rps',
+    initialPressureMode = 'pct',
+    computing = false,
 }) {
+    const palette = useSimulationChartPalette();
+    const chartSeries = palette.series;
+    const lineSeries = palette.lineSeries;
     const [throughputMode, setThroughputMode] = useState(initialThroughputMode);
     const [latencyMode, setLatencyMode] = useState('ttft');
-    const [pressureMode, setPressureMode] = useState('pct');
+    const [pressureMode, setPressureMode] = useState(initialPressureMode);
 
     const isServerFallback = clientTelemetrySource === 'server_fallback';
+    const deviceUtilAggExpr = resolveDeviceMetric(prometheusMetrics, 'utilization', { aggregated: true });
+    const devicePowerAggExpr = resolveDeviceMetric(prometheusMetrics, 'power', { aggregated: true });
     const throughputData = Array.isArray(series?.client_throughput) ? series.client_throughput : EMPTY_ARRAY;
     const latencyData = Array.isArray(series?.rolling_latency) ? series.rolling_latency : [];
     const serverData = Array.isArray(series?.server_load) ? series.server_load : [];
-    const kvData = (Array.isArray(series?.kv_and_accelerator) ? series.kv_and_accelerator : []).map((point) => ({
-        ...point,
-        kv_cache_peak_pct: clampPercent(point.kv_cache_peak_pct),
-        prefix_cache_hit_pct: clampPercent(point.prefix_cache_hit_pct),
-        accelerator_util_pct: clampPercent(point.accelerator_util_pct),
-    }));
+    const kvData = (Array.isArray(series?.kv_and_accelerator) ? series.kv_and_accelerator : []).map((point) => {
+        const rawNixlBps = numberAt(point || {}, ['nixl_transfer_bytes_per_second']);
+        return {
+            ...point,
+            kv_cache_peak_pct: clampPercent(point.kv_cache_peak_pct),
+            prefix_cache_hit_pct: clampPercent(point.prefix_cache_hit_pct),
+            accelerator_util_pct: clampPercent(point.accelerator_util_pct),
+            nixl_bw_gbps: rawNixlBps !== null ? (Math.max(0, rawNixlBps) * 8) / 1e9 : null,
+        };
+    });
+
+    const throughputZoom = useTimeAxisZoom({
+        fullDomain: computeTimeExtent(throughputData, 't'),
+        live: true,
+        resetKey: taskId,
+    });
+    const latencyZoom = useTimeAxisZoom({
+        fullDomain: computeTimeExtent(latencyData, 't'),
+        live: true,
+        resetKey: taskId,
+    });
+    const serverZoom = useTimeAxisZoom({
+        fullDomain: computeTimeExtent(serverData, 't'),
+        live: true,
+        resetKey: taskId,
+    });
+    const kvZoom = useTimeAxisZoom({
+        fullDomain: computeTimeExtent(kvData, 't'),
+        live: true,
+        resetKey: taskId,
+    });
+
+    const throughputChartData = throughputZoom.sliceData(throughputData, 't');
+    const latencyChartData = latencyZoom.sliceData(latencyData, 't');
+    const serverChartData = serverZoom.sliceData(serverData, 't');
+    const kvChartData = kvZoom.sliceData(kvData, 't');
+
+    const hasNixlBwSeries = hasFiniteSeriesValue(kvData, ['nixl_bw_gbps']);
+    const effectivePressureMode = pressureMode === 'nixl' && !hasNixlBwSeries ? 'pct' : pressureMode;
 
     const maxObservedLiveInflight = useMemo(() => {
         let maxVal = 0;
-        for (const point of throughputData) {
+        for (const point of throughputChartData) {
             const raw = point?.in_flight;
             if (raw === null || raw === undefined || raw === '' || typeof raw === 'boolean') continue;
             const val = Number(raw);
             if (Number.isFinite(val)) maxVal = Math.max(maxVal, val);
         }
         return maxVal;
-    }, [throughputData]);
+    }, [throughputChartData]);
     const showLiveConfiguredConcurrency = throughputMode === 'inflight' && configuredConcurrency !== null;
     const liveInflightYMax = showLiveConfiguredConcurrency
         ? Math.max(configuredConcurrency + 1, Math.ceil(Math.max(maxObservedLiveInflight, configuredConcurrency) * 1.12))
@@ -1056,16 +1097,16 @@ function LiveChartsGrid({
 
     const serverLegend = isDisaggregated
         ? [
-            { label: 'Prefill Running', color: CHART_SERIES[0] },
-            { label: 'Prefill Waiting', color: CHART_SERIES[2] },
-            { label: 'Decode Running', color: CHART_SERIES[1] },
-            { label: 'Decode Waiting', color: CHART_SERIES[4] },
-            { label: 'EPP In-Flight', color: CHART_SERIES[3] },
+            { label: 'Prefill Running', color: lineSeries[0] },
+            { label: 'Prefill Waiting', color: lineSeries[1] },
+            { label: 'Decode Running', color: lineSeries[2] },
+            { label: 'Decode Waiting', color: lineSeries[3] },
+            { label: 'EPP In-Flight', color: lineSeries[4] },
         ]
         : [
-            { label: 'vLLM Running Requests', color: CHART_SERIES[0] },
-            { label: 'vLLM Waiting Requests', color: CHART_SERIES[2] },
-            { label: 'EPP In-Flight', color: CHART_SERIES[1] },
+            { label: 'vLLM Running Requests', color: lineSeries[0] },
+            { label: 'vLLM Waiting Requests', color: lineSeries[1] },
+            { label: 'EPP In-Flight', color: lineSeries[2] },
         ];
 
     const hasThroughputModeSamples = throughputMode === 'rps'
@@ -1093,8 +1134,13 @@ function LiveChartsGrid({
                     ? 'Live engine telemetry (1m rate; client trace flushes on completion)'
                     : '15s rolling completion rate, token throughput, and active concurrency'}
                 help="Streams 15-second rolling request completion rate (req/s), failed request rate, output throughput (tok/s), and active client in-flight requests. Drops in completion rate with rising in-flight concurrency indicate server backpressure."
-                helpFormula="Rolling_RPS = N_15s / Window_Span_s;  Output_TokS = Σ Output_Tokens_15s / Window_Span_s;  InFlight = Client_Active(t)"
+                helpFormula={isServerFallback
+                    ? 'RPS = sum(rate(vllm:request_success_total[1m])) or sum(rate(llm_d_epp_request_total[1m]));  Output_TokS = sum(rate(vllm:generation_tokens_total[1m])) or sum(rate(llm_d_epp_request_output_tokens_sum[1m]));  InFlight = sum(vllm:num_requests_running) + sum(vllm:num_requests_waiting)'
+                    : 'Rolling_RPS = Samples_15s / Window_Span_s;  Output_TokS = Σ Output_Tokens_15s / Window_Span_s;  InFlight = Client_Active(t)'}
                 helpAlign="start"
+                zoom={hasThroughputModeSamples ? throughputZoom : undefined}
+                computing={computing}
+                computingLabel="Connecting to live telemetry…"
                 actions={(
                     <>
                         {isServerFallback && <Badge tone="info" size="xs">Live engine telemetry</Badge>}
@@ -1113,14 +1159,19 @@ function LiveChartsGrid({
             >
                 {hasThroughputModeSamples ? (
                     <>
-                        <div className="h-64 w-full">
+                        <TimeAxisZoomViewport
+                            zoom={throughputZoom}
+                            className="h-64 w-full"
+                            fallbackMargins={{ top: warmupSeconds > 0 ? 22 : 8, right: 16, left: 56, bottom: 24 }}
+                        >
                             <ResponsiveContainer width="100%" height="100%">
-                                <ComposedChart data={throughputData} margin={{ top: warmupSeconds > 0 ? 22 : 8, right: 16, left: 4, bottom: 4 }}>
+                                <ComposedChart data={throughputChartData} margin={{ top: warmupSeconds > 0 ? 22 : 8, right: 16, left: 4, bottom: 4 }}>
                                     <CartesianGrid strokeDasharray="3 3" stroke="var(--border-color)" vertical={false} />
                                     <XAxis
                                         dataKey="t"
                                         type="number"
-                                        domain={['dataMin', 'dataMax']}
+                                        domain={throughputZoom.xDomain}
+                                        allowDataOverflow={throughputZoom.isZoomed}
                                         tickFormatter={(value) => `${formatNumber(value)}s`}
                                         tick={{ fill: 'var(--text-muted)', fontSize: 10 }}
                                         stroke="var(--border-color)"
@@ -1152,11 +1203,12 @@ function LiveChartsGrid({
                                             />
                                         )}
                                     />
-                                    {warmupSeconds > 0 && (
+                                    {warmupSeconds > 0 && throughputZoom.isLineVisible(warmupSeconds) && (
                                         <ReferenceLine
                                             x={warmupSeconds}
-                                            stroke={CHART_SERIES[2]}
+                                            stroke={palette.phase.warmupStroke}
                                             strokeDasharray="4 4"
+                                            ifOverflow="hidden"
                                             label={{ value: 'Warmup', fill: 'var(--text-muted)', fontSize: 10, position: warmupLabelPosition, dy: -18 }}
                                         />
                                     )}
@@ -1166,22 +1218,22 @@ function LiveChartsGrid({
                                                 type="monotone"
                                                 dataKey="rps"
                                                 name="Completed req/s"
-                                                stroke={CHART_SERIES[0]}
-                                                fill={CHART_SERIES[0]}
+                                                stroke={chartSeries[0]}
+                                                fill={chartSeries[0]}
                                                 fillOpacity={0.18}
                                                 strokeWidth={2}
                                                 connectNulls
-                                                dot={sparseDotProp(throughputData, 'rps', CHART_SERIES[0])}
+                                                dot={sparseDotProp(throughputChartData, 'rps', chartSeries[0])}
                                                 isAnimationActive={false}
                                             />
                                             <Line
                                                 type="monotone"
                                                 dataKey="failed_rps"
                                                 name="Failed req/s"
-                                                stroke={CHART_SERIES[4]}
+                                                stroke={palette.status.error}
                                                 strokeWidth={1.75}
                                                 connectNulls
-                                                dot={sparseDotProp(throughputData, 'failed_rps', CHART_SERIES[4])}
+                                                dot={sparseDotProp(throughputChartData, 'failed_rps', palette.status.error)}
                                                 isAnimationActive={false}
                                             />
                                         </>
@@ -1191,12 +1243,12 @@ function LiveChartsGrid({
                                             type="monotone"
                                             dataKey="output_tok_s"
                                             name="Output Throughput (tok/s)"
-                                            stroke={CHART_SERIES[1]}
-                                            fill={CHART_SERIES[1]}
+                                            stroke={chartSeries[0]}
+                                            fill={chartSeries[0]}
                                             fillOpacity={0.18}
                                             strokeWidth={2}
                                             connectNulls
-                                            dot={sparseDotProp(throughputData, 'output_tok_s', CHART_SERIES[1])}
+                                            dot={sparseDotProp(throughputChartData, 'output_tok_s', chartSeries[0])}
                                             isAnimationActive={false}
                                         />
                                     )}
@@ -1205,14 +1257,14 @@ function LiveChartsGrid({
                                             {showLiveConfiguredConcurrency && (
                                                 <ReferenceLine
                                                     y={configuredConcurrency}
-                                                    stroke={CHART_SERIES[2]}
+                                                    stroke={palette.thresholdStroke}
                                                     strokeDasharray="6 4"
                                                     strokeWidth={1.5}
                                                     ifOverflow="extendDomain"
                                                     label={{
                                                         value: `Configured: ${formatCount(configuredConcurrency)}`,
                                                         position: 'insideTopRight',
-                                                        fill: CHART_SERIES[2],
+                                                        fill: palette.thresholdStroke,
                                                         fontSize: 10,
                                                         fontWeight: 600,
                                                     }}
@@ -1222,25 +1274,25 @@ function LiveChartsGrid({
                                                 type="monotone"
                                                 dataKey="in_flight"
                                                 name={isServerFallback ? 'Engine In-Flight Requests' : 'Client In-Flight Requests'}
-                                                stroke={CHART_SERIES[3]}
-                                                fill={CHART_SERIES[3]}
+                                                stroke={chartSeries[0]}
+                                                fill={chartSeries[0]}
                                                 fillOpacity={0.18}
                                                 strokeWidth={2}
                                                 connectNulls
-                                                dot={sparseDotProp(throughputData, 'in_flight', CHART_SERIES[3])}
+                                                dot={sparseDotProp(throughputChartData, 'in_flight', chartSeries[0])}
                                                 isAnimationActive={false}
                                             />
                                         </>
                                     )}
                                 </ComposedChart>
                             </ResponsiveContainer>
-                        </div>
+                        </TimeAxisZoomViewport>
                         {throughputMode === 'rps' && (
                             <ChartLegend
                                 className="mt-3"
                                 entries={[
-                                    { label: 'Completed req/s', color: CHART_SERIES[0] },
-                                    { label: 'Failed req/s', color: CHART_SERIES[4] },
+                                    { label: 'Completed req/s', color: chartSeries[0] },
+                                    { label: 'Failed req/s', color: palette.status.error },
                                 ]}
                             />
                         )}
@@ -1250,16 +1302,19 @@ function LiveChartsGrid({
                                 entries={[
                                     {
                                         label: isServerFallback ? 'Engine In-Flight Requests' : 'Client In-Flight Requests',
-                                        color: CHART_SERIES[3],
+                                        color: chartSeries[0],
                                     },
                                     {
                                         label: `Configured Concurrency (${formatCount(configuredConcurrency)})`,
-                                        color: CHART_SERIES[2],
+                                        color: palette.thresholdStroke,
+                                        dashed: true,
                                     },
                                 ]}
                             />
                         )}
                     </>
+                ) : computing ? (
+                    <div className="min-h-[160px]" />
                 ) : isServerFallback ? (
                     <EmptyState
                         title="Waiting for engine rate samples"
@@ -1278,9 +1333,14 @@ function LiveChartsGrid({
                 subtitle={isServerFallback
                     ? 'Live engine telemetry (1m P50/P90; client trace flushes on completion)'
                     : '15s rolling P50/P90 envelope and client dispatch schedule fidelity'}
-                help="Tracks 15-second rolling P50 and P90 TTFT (ms) or TPOT (ms/tok) latency against configured SLO reference lines, or P90 dispatch schedule drift (ms). High drift means the load generator is falling behind trace arrival timestamps."
-                helpFormula="Pq = Quantile_q(Window_15s);  Drift_P90 (ms) = Quantile_0.90((t_actual_send − t_target_schedule) × 1000)"
+                help="Tracks 15-second rolling P50 and P90 TTFT (ms) or TPOT (ms) latency against configured SLO reference lines, or P90 dispatch schedule drift (ms). High drift means the load generator is falling behind trace arrival timestamps."
+                helpFormula={isServerFallback
+                    ? 'TTFT_Pq = histogram_quantile(q, sum by (le) (rate(vllm:time_to_first_token_seconds_bucket[1m]))) * 1000;  TPOT_Pq = histogram_quantile(q, sum by (le) (rate(vllm:time_per_output_token_seconds_bucket[1m]))) * 1000  [fallback: vllm:inter_token_latency_seconds_bucket]'
+                    : 'Pq = Quantile_q(Window_15s);  Drift_P90 (ms) = Quantile_0.90((t_actual_send − t_target_schedule) × 1000)'}
                 helpAlign="end"
+                zoom={hasLatencyModeSamples ? latencyZoom : undefined}
+                computing={computing}
+                computingLabel="Connecting to live telemetry…"
                 actions={(
                     <>
                         {isServerFallback && <Badge tone="info" size="xs">Live engine telemetry</Badge>}
@@ -1299,14 +1359,19 @@ function LiveChartsGrid({
             >
                 {hasLatencyModeSamples ? (
                     <>
-                        <div className="h-64 w-full">
+                        <TimeAxisZoomViewport
+                            zoom={latencyZoom}
+                            className="h-64 w-full"
+                            fallbackMargins={{ top: 8, right: 16, left: 58, bottom: 24 }}
+                        >
                             <ResponsiveContainer width="100%" height="100%">
-                                <ComposedChart data={latencyData} margin={{ top: 8, right: 16, left: 4, bottom: 4 }}>
+                                <ComposedChart data={latencyChartData} margin={{ top: 8, right: 16, left: 4, bottom: 4 }}>
                                     <CartesianGrid strokeDasharray="3 3" stroke="var(--border-color)" vertical={false} />
                                     <XAxis
                                         dataKey="t"
                                         type="number"
-                                        domain={['dataMin', 'dataMax']}
+                                        domain={latencyZoom.xDomain}
+                                        allowDataOverflow={latencyZoom.isZoomed}
                                         tickFormatter={(value) => `${formatNumber(value)}s`}
                                         tick={{ fill: 'var(--text-muted)', fontSize: 10 }}
                                         stroke="var(--border-color)"
@@ -1315,7 +1380,7 @@ function LiveChartsGrid({
                                         width={54}
                                         tick={{ fill: 'var(--text-muted)', fontSize: 10 }}
                                         stroke="var(--border-color)"
-                                        label={{ value: latencyMode === 'tpot' ? 'ms/tok' : 'ms', angle: -90, position: 'insideLeft', fill: 'var(--text-muted)', fontSize: 10 }}
+                                        label={{ value: 'ms', angle: -90, position: 'insideLeft', fill: 'var(--text-muted)', fontSize: 10 }}
                                     />
                                     <Tooltip
                                         cursor={LINE_TOOLTIP_CURSOR}
@@ -1324,8 +1389,8 @@ function LiveChartsGrid({
                                                 units={{
                                                     ttft_p50_ms: ' ms',
                                                     ttft_p90_ms: ' ms',
-                                                    tpot_p50_ms: ' ms/tok',
-                                                    tpot_p90_ms: ' ms/tok',
+                                                    tpot_p50_ms: ' ms',
+                                                    tpot_p90_ms: ' ms',
                                                     drift_p90_ms: ' ms',
                                                 }}
                                             />
@@ -1334,21 +1399,21 @@ function LiveChartsGrid({
                                     {latencySlo !== null && (
                                         <ReferenceLine
                                             y={latencySlo}
-                                            stroke={CHART_SERIES[4]}
+                                            stroke={palette.thresholdStroke}
                                             strokeDasharray="4 4"
-                                            label={{ value: `SLO ${formatMilliseconds(latencySlo)}${latencyMode === 'tpot' ? '/tok' : ''}`, fill: 'var(--text-muted)', fontSize: 10, position: 'insideTopRight' }}
+                                            label={{ value: `SLO ${formatMilliseconds(latencySlo)}`, fill: palette.thresholdStroke, fontSize: 10, position: 'insideTopRight' }}
                                         />
                                     )}
                                     {latencyMode === 'ttft' && (
                                         <>
-                                            <Line type="monotone" dataKey="ttft_p50_ms" name="TTFT P50" stroke={CHART_SERIES[0]} strokeWidth={2} dot={sparseDotProp(latencyData, 'ttft_p50_ms', CHART_SERIES[0])} connectNulls isAnimationActive={false} />
-                                            <Line type="monotone" dataKey="ttft_p90_ms" name="TTFT P90" stroke={CHART_SERIES[1]} strokeWidth={1.75} strokeDasharray="4 2" dot={sparseDotProp(latencyData, 'ttft_p90_ms', CHART_SERIES[1])} connectNulls isAnimationActive={false} />
+                                            <Line type="monotone" dataKey="ttft_p50_ms" name="TTFT P50" stroke={lineSeries[0]} strokeWidth={2} dot={sparseDotProp(latencyChartData, 'ttft_p50_ms', lineSeries[0])} connectNulls isAnimationActive={false} />
+                                            <Line type="monotone" dataKey="ttft_p90_ms" name="TTFT P90" stroke={lineSeries[1]} strokeWidth={1.75} strokeDasharray="4 2" dot={sparseDotProp(latencyChartData, 'ttft_p90_ms', lineSeries[1])} connectNulls isAnimationActive={false} />
                                         </>
                                     )}
                                     {latencyMode === 'tpot' && (
                                         <>
-                                            <Line type="monotone" dataKey="tpot_p50_ms" name="TPOT P50" stroke={CHART_SERIES[0]} strokeWidth={2} dot={sparseDotProp(latencyData, 'tpot_p50_ms', CHART_SERIES[0])} connectNulls isAnimationActive={false} />
-                                            <Line type="monotone" dataKey="tpot_p90_ms" name="TPOT P90" stroke={CHART_SERIES[1]} strokeWidth={1.75} strokeDasharray="4 2" dot={sparseDotProp(latencyData, 'tpot_p90_ms', CHART_SERIES[1])} connectNulls isAnimationActive={false} />
+                                            <Line type="monotone" dataKey="tpot_p50_ms" name="TPOT P50" stroke={lineSeries[0]} strokeWidth={2} dot={sparseDotProp(latencyChartData, 'tpot_p50_ms', lineSeries[0])} connectNulls isAnimationActive={false} />
+                                            <Line type="monotone" dataKey="tpot_p90_ms" name="TPOT P90" stroke={lineSeries[1]} strokeWidth={1.75} strokeDasharray="4 2" dot={sparseDotProp(latencyChartData, 'tpot_p90_ms', lineSeries[1])} connectNulls isAnimationActive={false} />
                                         </>
                                     )}
                                     {latencyMode === 'drift' && (
@@ -1356,28 +1421,33 @@ function LiveChartsGrid({
                                             type="monotone"
                                             dataKey="drift_p90_ms"
                                             name="Schedule Drift P90"
-                                            stroke={CHART_SERIES[2]}
-                                            fill={CHART_SERIES[2]}
+                                            stroke={chartSeries[0]}
+                                            fill={chartSeries[0]}
                                             fillOpacity={0.18}
                                             strokeWidth={2}
-                                            dot={sparseDotProp(latencyData, 'drift_p90_ms', CHART_SERIES[2])}
+                                            dot={sparseDotProp(latencyChartData, 'drift_p90_ms', chartSeries[0])}
                                             connectNulls
                                             isAnimationActive={false}
                                         />
                                     )}
                                 </ComposedChart>
                             </ResponsiveContainer>
-                        </div>
+                        </TimeAxisZoomViewport>
                         {latencyMode !== 'drift' && (
                             <ChartLegend
                                 className="mt-3"
                                 entries={[
-                                    { label: `${latencyMode.toUpperCase()} P50`, color: CHART_SERIES[0] },
-                                    { label: `${latencyMode.toUpperCase()} P90`, color: CHART_SERIES[1] },
+                                    { label: `${latencyMode.toUpperCase()} P50`, color: lineSeries[0] },
+                                    { label: `${latencyMode.toUpperCase()} P90`, color: lineSeries[1] },
+                                    ...(latencySlo !== null
+                                        ? [{ label: `SLO (${formatMilliseconds(latencySlo)})`, color: palette.thresholdStroke, dashed: true }]
+                                        : []),
                                 ]}
                             />
                         )}
                     </>
+                ) : computing ? (
+                    <div className="min-h-[160px]" />
                 ) : isServerFallback && latencyMode === 'drift' ? (
                     <EmptyState
                         title="Schedule drift pending trace flush"
@@ -1397,24 +1467,32 @@ function LiveChartsGrid({
                 title="vLLM Engine & EPP Load"
                 subtitle={isDisaggregated ? 'Prefill and Decode running/waiting requests with EPP in-flight requests' : 'vLLM running/waiting requests and EPP in-flight requests'}
                 help="Plots server-side running and waiting request counts (unified engine or P/D Disaggregation Prefill/Decode pools) alongside EPP in-flight requests from 5-second Prometheus scrapes. Rising waiting requests indicate admission saturation."
-                helpFormula="Engine_Load = Running(t) + Waiting(t)  (unified or Prefill + Decode);  EPP_InFlight = Active_Routed(t)"
+                helpFormula="Engine_Load = sum(vllm:num_requests_running) + sum(vllm:num_requests_waiting);  EPP_InFlight = sum(llm_d_epp_request_running)"
                 helpAlign="start"
+                zoom={prometheusAvailable !== false && serverData.length > 0 ? serverZoom : undefined}
+                computing={computing}
+                computingLabel="Connecting to live telemetry…"
             >
-                {prometheusAvailable === false ? (
+                {prometheusAvailable === false && !computing ? (
                     <EmptyState
                         title="Server telemetry unavailable"
                         message="Prometheus metrics are not configured for this endpoint or cluster."
                     />
                 ) : serverData.length > 0 ? (
                     <>
-                        <div className="h-64 w-full">
+                        <TimeAxisZoomViewport
+                            zoom={serverZoom}
+                            className="h-64 w-full"
+                            fallbackMargins={{ top: 8, right: 16, left: 52, bottom: 24 }}
+                        >
                             <ResponsiveContainer width="100%" height="100%">
-                                <ComposedChart data={serverData} margin={{ top: 8, right: 16, left: 4, bottom: 4 }}>
+                                <ComposedChart data={serverChartData} margin={{ top: 8, right: 16, left: 4, bottom: 4 }}>
                                     <CartesianGrid strokeDasharray="3 3" stroke="var(--border-color)" vertical={false} />
                                     <XAxis
                                         dataKey="t"
                                         type="number"
-                                        domain={['dataMin', 'dataMax']}
+                                        domain={serverZoom.xDomain}
+                                        allowDataOverflow={serverZoom.isZoomed}
                                         tickFormatter={(value) => `${formatNumber(value)}s`}
                                         tick={{ fill: 'var(--text-muted)', fontSize: 10 }}
                                         stroke="var(--border-color)"
@@ -1444,24 +1522,26 @@ function LiveChartsGrid({
                                     />
                                     {isDisaggregated ? (
                                         <>
-                                            <Line type="monotone" dataKey="prefill_running" name="Prefill Running" stroke={CHART_SERIES[0]} strokeWidth={2} dot={sparseDotProp(serverData, 'prefill_running', CHART_SERIES[0])} connectNulls isAnimationActive={false} />
-                                            <Line type="monotone" dataKey="prefill_waiting" name="Prefill Waiting" stroke={CHART_SERIES[2]} strokeWidth={2} dot={sparseDotProp(serverData, 'prefill_waiting', CHART_SERIES[2])} connectNulls isAnimationActive={false} />
-                                            <Line type="monotone" dataKey="decode_running" name="Decode Running" stroke={CHART_SERIES[1]} strokeWidth={2} dot={sparseDotProp(serverData, 'decode_running', CHART_SERIES[1])} connectNulls isAnimationActive={false} />
-                                            <Line type="monotone" dataKey="decode_waiting" name="Decode Waiting" stroke={CHART_SERIES[4]} strokeWidth={2} dot={sparseDotProp(serverData, 'decode_waiting', CHART_SERIES[4])} connectNulls isAnimationActive={false} />
-                                            <Line type="monotone" dataKey="epp_running" name="EPP In-Flight" stroke={CHART_SERIES[3]} strokeWidth={1.75} strokeDasharray="4 2" dot={sparseDotProp(serverData, 'epp_running', CHART_SERIES[3])} connectNulls isAnimationActive={false} />
+                                            <Line type="monotone" dataKey="prefill_running" name="Prefill Running" stroke={lineSeries[0]} strokeWidth={2} dot={sparseDotProp(serverChartData, 'prefill_running', lineSeries[0])} connectNulls isAnimationActive={false} />
+                                            <Line type="monotone" dataKey="prefill_waiting" name="Prefill Waiting" stroke={lineSeries[1]} strokeWidth={2} dot={sparseDotProp(serverChartData, 'prefill_waiting', lineSeries[1])} connectNulls isAnimationActive={false} />
+                                            <Line type="monotone" dataKey="decode_running" name="Decode Running" stroke={lineSeries[2]} strokeWidth={2} dot={sparseDotProp(serverChartData, 'decode_running', lineSeries[2])} connectNulls isAnimationActive={false} />
+                                            <Line type="monotone" dataKey="decode_waiting" name="Decode Waiting" stroke={lineSeries[3]} strokeWidth={2} dot={sparseDotProp(serverChartData, 'decode_waiting', lineSeries[3])} connectNulls isAnimationActive={false} />
+                                            <Line type="monotone" dataKey="epp_running" name="EPP In-Flight" stroke={lineSeries[4]} strokeWidth={1.75} strokeDasharray="4 2" dot={sparseDotProp(serverChartData, 'epp_running', lineSeries[4])} connectNulls isAnimationActive={false} />
                                         </>
                                     ) : (
                                         <>
-                                            <Line type="monotone" dataKey="vllm_running" name="vLLM Running Requests" stroke={CHART_SERIES[0]} strokeWidth={2} dot={sparseDotProp(serverData, 'vllm_running', CHART_SERIES[0])} connectNulls isAnimationActive={false} />
-                                            <Line type="monotone" dataKey="vllm_waiting" name="vLLM Waiting Requests" stroke={CHART_SERIES[2]} strokeWidth={2} dot={sparseDotProp(serverData, 'vllm_waiting', CHART_SERIES[2])} connectNulls isAnimationActive={false} />
-                                            <Line type="monotone" dataKey="epp_running" name="EPP In-Flight" stroke={CHART_SERIES[1]} strokeWidth={1.75} strokeDasharray="4 2" dot={sparseDotProp(serverData, 'epp_running', CHART_SERIES[1])} connectNulls isAnimationActive={false} />
+                                            <Line type="monotone" dataKey="vllm_running" name="vLLM Running Requests" stroke={lineSeries[0]} strokeWidth={2} dot={sparseDotProp(serverChartData, 'vllm_running', lineSeries[0])} connectNulls isAnimationActive={false} />
+                                            <Line type="monotone" dataKey="vllm_waiting" name="vLLM Waiting Requests" stroke={lineSeries[1]} strokeWidth={2} dot={sparseDotProp(serverChartData, 'vllm_waiting', lineSeries[1])} connectNulls isAnimationActive={false} />
+                                            <Line type="monotone" dataKey="epp_running" name="EPP In-Flight" stroke={lineSeries[2]} strokeWidth={1.75} strokeDasharray="4 2" dot={sparseDotProp(serverChartData, 'epp_running', lineSeries[2])} connectNulls isAnimationActive={false} />
                                         </>
                                     )}
                                 </ComposedChart>
                             </ResponsiveContainer>
-                        </div>
+                        </TimeAxisZoomViewport>
                         <ChartLegend className="mt-3" entries={serverLegend} />
                     </>
+                ) : computing ? (
+                    <div className="min-h-[160px]" />
                 ) : (
                     <EmptyState
                         title="Waiting for server samples"
@@ -1474,47 +1554,62 @@ function LiveChartsGrid({
                 title={`KV Cache & ${acceleratorLabel} Pressure`}
                 subtitle={`Peak KV cache usage, prefix cache hit rate, and ${acceleratorLabel.toLowerCase()} utilization / power`}
                 help={`Displays peak KV cache usage (%, with a 90% eviction risk line), 30-second prefix cache hit rate (%), and ${acceleratorLabel} utilization (%) or power draw (W) from Prometheus.`}
-                helpFormula="Peak_KV (%) = max_pods((Used_KV_Blocks / Total_KV_Blocks) × 100);  Hit_30s (%) = (ΔCached_Prompt_30s / ΔTotal_Prompt_30s) × 100"
+                helpFormula={`Peak_KV (%) = max(vllm:kv_cache_usage_perc) * 100;  Hit (%) = sum(rate(vllm:prefix_cache_hits_total[1m])) / sum(rate(vllm:prefix_cache_queries_total[1m])) * 100;  Util = ${deviceUtilAggExpr};  Power = ${devicePowerAggExpr}`}
                 helpAlign="end"
+                zoom={prometheusAvailable !== false && kvData.length > 0 ? kvZoom : undefined}
+                computing={computing}
+                computingLabel="Connecting to live telemetry…"
                 actions={(
                     <ToggleGroup
                         size="xs"
-                        value={pressureMode}
+                        value={effectivePressureMode}
                         onChange={setPressureMode}
                         options={[
                             { value: 'pct', label: 'Cache & Util (%)' },
                             { value: 'power', label: 'Power (W)' },
+                            ...(hasNixlBwSeries ? [{ value: 'nixl', label: 'NIXL (Gb/s)' }] : []),
                         ]}
                     />
                 )}
             >
-                {prometheusAvailable === false ? (
+                {prometheusAvailable === false && !computing ? (
                     <EmptyState
                         title="Server telemetry unavailable"
                         message="KV cache and hardware telemetry require Prometheus access."
                     />
                 ) : kvData.length > 0 ? (
                     <>
-                        <div className="h-64 w-full">
+                        <TimeAxisZoomViewport
+                            zoom={kvZoom}
+                            className="h-64 w-full"
+                            fallbackMargins={{ top: 8, right: 16, left: 54, bottom: 24 }}
+                        >
                             <ResponsiveContainer width="100%" height="100%">
-                                <ComposedChart data={kvData} margin={{ top: 8, right: 16, left: 4, bottom: 4 }}>
+                                <ComposedChart data={kvChartData} margin={{ top: 8, right: 16, left: 4, bottom: 4 }}>
                                     <CartesianGrid strokeDasharray="3 3" stroke="var(--border-color)" vertical={false} />
                                     <XAxis
                                         dataKey="t"
                                         type="number"
-                                        domain={['dataMin', 'dataMax']}
+                                        domain={kvZoom.xDomain}
+                                        allowDataOverflow={kvZoom.isZoomed}
                                         tickFormatter={(value) => `${formatNumber(value)}s`}
                                         tick={{ fill: 'var(--text-muted)', fontSize: 10 }}
                                         stroke="var(--border-color)"
                                     />
                                     <YAxis
                                         width={50}
-                                        domain={pressureMode === 'pct' ? [0, 100] : [0, 'auto']}
-                                        ticks={pressureMode === 'pct' ? [0, 25, 50, 75, 100] : undefined}
-                                        allowDataOverflow={pressureMode === 'pct'}
+                                        domain={effectivePressureMode === 'pct' ? [0, 100] : [0, 'auto']}
+                                        ticks={effectivePressureMode === 'pct' ? [0, 25, 50, 75, 100] : undefined}
+                                        allowDataOverflow={effectivePressureMode === 'pct'}
                                         tick={{ fill: 'var(--text-muted)', fontSize: 10 }}
                                         stroke="var(--border-color)"
-                                        label={{ value: pressureMode === 'pct' ? '%' : 'W', angle: -90, position: 'insideLeft', fill: 'var(--text-muted)', fontSize: 10 }}
+                                        label={{
+                                            value: effectivePressureMode === 'pct' ? '%' : (effectivePressureMode === 'nixl' ? 'Gb/s' : 'W'),
+                                            angle: -90,
+                                            position: 'insideLeft',
+                                            fill: 'var(--text-muted)',
+                                            fontSize: 10,
+                                        }}
                                     />
                                     <Tooltip
                                         cursor={LINE_TOOLTIP_CURSOR}
@@ -1525,50 +1620,67 @@ function LiveChartsGrid({
                                                     prefix_cache_hit_pct: '%',
                                                     accelerator_util_pct: '%',
                                                     accelerator_power_watts: ' W',
+                                                    nixl_bw_gbps: ' Gb/s',
                                                 }}
                                             />
                                         )}
                                     />
-                                    {pressureMode === 'pct' ? (
+                                    {effectivePressureMode === 'pct' ? (
                                         <>
                                             <ReferenceLine
                                                 y={90}
-                                                stroke={CHART_SERIES[4]}
+                                                stroke={palette.thresholdStroke}
                                                 strokeDasharray="4 4"
-                                                label={{ value: '90% KV alert', fill: 'var(--text-muted)', fontSize: 10, position: 'insideTopRight' }}
+                                                label={{ value: '90% KV alert', fill: palette.thresholdStroke, fontSize: 10, position: 'insideTopRight' }}
                                             />
-                                            <Line type="monotone" dataKey="kv_cache_peak_pct" name="Peak KV Cache Usage" stroke={CHART_SERIES[2]} strokeWidth={2} dot={sparseDotProp(kvData, 'kv_cache_peak_pct', CHART_SERIES[2])} connectNulls isAnimationActive={false} />
-                                            <Line type="monotone" dataKey="prefix_cache_hit_pct" name="Prefix Cache Hit Rate" stroke={CHART_SERIES[0]} strokeWidth={2} dot={sparseDotProp(kvData, 'prefix_cache_hit_pct', CHART_SERIES[0])} connectNulls isAnimationActive={false} />
-                                            <Line type="monotone" dataKey="accelerator_util_pct" name={`${acceleratorLabel} Util`} stroke={CHART_SERIES[1]} strokeWidth={2} dot={sparseDotProp(kvData, 'accelerator_util_pct', CHART_SERIES[1])} connectNulls isAnimationActive={false} />
+                                            <Line type="monotone" dataKey="kv_cache_peak_pct" name="Peak KV Cache Usage" stroke={lineSeries[0]} strokeWidth={2} dot={sparseDotProp(kvChartData, 'kv_cache_peak_pct', lineSeries[0])} connectNulls isAnimationActive={false} />
+                                            <Line type="monotone" dataKey="prefix_cache_hit_pct" name="Prefix Cache Hit Rate" stroke={lineSeries[1]} strokeWidth={2} dot={sparseDotProp(kvChartData, 'prefix_cache_hit_pct', lineSeries[1])} connectNulls isAnimationActive={false} />
+                                            <Line type="monotone" dataKey="accelerator_util_pct" name={`${acceleratorLabel} Util`} stroke={lineSeries[2]} strokeWidth={2} dot={sparseDotProp(kvChartData, 'accelerator_util_pct', lineSeries[2])} connectNulls isAnimationActive={false} />
                                         </>
+                                    ) : effectivePressureMode === 'nixl' ? (
+                                        <Area
+                                            type="monotone"
+                                            dataKey="nixl_bw_gbps"
+                                            name="NIXL Bandwidth (Gb/s)"
+                                            stroke={chartSeries[0]}
+                                            fill={chartSeries[0]}
+                                            fillOpacity={0.18}
+                                            strokeWidth={2}
+                                            dot={sparseDotProp(kvChartData, 'nixl_bw_gbps', chartSeries[0])}
+                                            connectNulls
+                                            isAnimationActive={false}
+                                        />
                                     ) : (
                                         <Area
                                             type="monotone"
                                             dataKey="accelerator_power_watts"
                                             name={`${acceleratorLabel} Power`}
-                                            stroke={CHART_SERIES[3]}
-                                            fill={CHART_SERIES[3]}
+                                            stroke={chartSeries[0]}
+                                            fill={chartSeries[0]}
                                             fillOpacity={0.18}
                                             strokeWidth={2}
-                                            dot={sparseDotProp(kvData, 'accelerator_power_watts', CHART_SERIES[3])}
+                                            dot={sparseDotProp(kvChartData, 'accelerator_power_watts', chartSeries[0])}
                                             connectNulls
                                             isAnimationActive={false}
                                         />
                                     )}
                                 </ComposedChart>
                             </ResponsiveContainer>
-                        </div>
-                        {pressureMode === 'pct' && (
+                        </TimeAxisZoomViewport>
+                        {effectivePressureMode === 'pct' && (
                             <ChartLegend
                                 className="mt-3"
                                 entries={[
-                                    { label: 'Peak KV Cache Usage', color: CHART_SERIES[2] },
-                                    { label: 'Prefix Cache Hit Rate', color: CHART_SERIES[0] },
-                                    { label: `${acceleratorLabel} Util`, color: CHART_SERIES[1] },
+                                    { label: 'Peak KV Cache Usage', color: lineSeries[0] },
+                                    { label: 'Prefix Cache Hit Rate', color: lineSeries[1] },
+                                    { label: `${acceleratorLabel} Util`, color: lineSeries[2] },
+                                    { label: '90% KV alert', color: palette.thresholdStroke, dashed: true },
                                 ]}
                             />
                         )}
                     </>
+                ) : computing ? (
+                    <div className="min-h-[160px]" />
                 ) : (
                     <EmptyState
                         title="Waiting for pressure telemetry"
@@ -1589,6 +1701,8 @@ export function LiveMonitorPanel({
     durationClockMs = null,
     onOpenErrorInspector,
 }) {
+    const palette = useSimulationChartPalette();
+    const isLight = palette.theme === 'light';
     const [runtimeTab, setRuntimeTab] = useState('replay');
     const [internalInspectorFilter, setInternalInspectorFilter] = useState(null);
 
@@ -1608,6 +1722,8 @@ export function LiveMonitorPanel({
     const telemetryStatus = liveTelemetry?.telemetry_status || {};
     const clientTelemetrySource = telemetryStatus.client_telemetry_source || 'none';
     const isServerFallback = clientTelemetrySource === 'server_fallback';
+    const deviceUtilAggExpr = resolveDeviceMetric(liveTelemetry, 'utilization', { aggregated: true });
+    const devicePowerAggExpr = resolveDeviceMetric(liveTelemetry, 'power', { aggregated: true });
     const rawAlerts = liveTelemetry?.alerts;
     const sortedAlerts = useMemo(() => {
         const alerts = Array.isArray(rawAlerts) ? rawAlerts : [];
@@ -1690,6 +1806,7 @@ export function LiveMonitorPanel({
     }, [liveRecentLogs, taskLogList]);
 
     const configuredConcurrency = resolveConfiguredConcurrency(task, liveTelemetry?.run_manifest);
+    const liveTelemetryLoading = !liveTelemetry && !liveError;
     const trace = task?.prompt?.trace || {};
     const backendOptionEntries = Object.entries(backendOptions).filter(
         ([key]) => !['ttft_slo', 'tpot_slo', 'error_rate_slo'].includes(key),
@@ -1796,8 +1913,8 @@ export function LiveMonitorPanel({
                                 aria-valuemax="100"
                             >
                                 <div
-                                    className="h-full rounded-full bg-emerald-500 transition-all"
-                                    style={{ width: `${percent}%` }}
+                                    className={cn('h-full rounded-full transition-all', !isLight && 'bg-emerald-500')}
+                                    style={{ width: `${percent}%`, ...(isLight ? { backgroundColor: palette.series[0] } : {}) }}
                                 />
                             </div>
                         </div>
@@ -1831,7 +1948,14 @@ export function LiveMonitorPanel({
                                         </span>
                                     )}
                                 </span>
-                                <HelpTooltip label="In-flight requests help" align="start" iconSize={12} formula="Client_InFlight = max(0, Dispatched − Completed − Failed);  Server_Total = Running + Waiting">
+                                <HelpTooltip
+                                    label="In-flight requests help"
+                                    align="start"
+                                    iconSize={12}
+                                    formula={isServerFallback
+                                        ? 'Server_Total = sum(vllm:num_requests_running) + sum(vllm:num_requests_waiting)  [fallback: sum(llm_d_epp_request_running)]'
+                                        : 'Client_InFlight = max(0, Dispatched − Completed − Failed);  Server_Total = sum(vllm:num_requests_running) + sum(vllm:num_requests_waiting)'}
+                                >
                                     Requests currently awaiting completion on the client, alongside server-side running + waiting concurrency when Prometheus is active.
                                 </HelpTooltip>
                             </span>
@@ -1904,7 +2028,9 @@ export function LiveMonitorPanel({
                             compact
                             title="Throughput"
                             help="Live request completion rate (req/s) across finished requests. Higher values indicate greater serving capacity under the offered load."
-                            helpFormula="Rolling_RPS = Samples_15s / Window_Span_s"
+                            helpFormula={isServerFallback
+                                ? 'RPS = sum(rate(vllm:request_success_total[1m])) or sum(rate(llm_d_epp_request_total[1m]))'
+                                : 'Rolling_RPS = Samples_15s / Window_Span_s'}
                             helpAlign="start"
                             value={formatNumber(kpis.throughput_rps, ' req/s')}
                             details={[
@@ -1912,7 +2038,9 @@ export function LiveMonitorPanel({
                                     label: 'Output Throughput',
                                     value: formatNumber(kpis.output_tok_per_s ?? kpis.output_tok_s, ' tok/s'),
                                     help: 'Aggregate generated output tokens per second across completed responses.',
-                                    formula: 'Output_Rate (tok/s) = Σ Output_Tokens_15s / Window_Span_s',
+                                    formula: isServerFallback
+                                        ? 'Output_Rate (tok/s) = sum(rate(vllm:generation_tokens_total[1m])) or sum(rate(llm_d_epp_request_output_tokens_sum[1m]))'
+                                        : 'Output_Rate (tok/s) = Σ Output_Tokens_15s / Window_Span_s',
                                 },
                                 {
                                     label: 'Completed',
@@ -1928,7 +2056,9 @@ export function LiveMonitorPanel({
                             compact
                             title={isServerFallback ? 'Live Latency (1m)' : 'Rolling Latency (15s)'}
                             help="Median Time to First Token (TTFT P50) over the trailing 15-second window; compares P90 against configured SLO targets. Lower values mean faster responsiveness."
-                            helpFormula="TTFT_P50 = Quantile_0.50(t_first_token − t_request_start) over 15s"
+                            helpFormula={isServerFallback
+                                ? 'TTFT_P50 = histogram_quantile(0.50, sum by (le) (rate(vllm:time_to_first_token_seconds_bucket[1m]))) * 1000'
+                                : 'TTFT_P50 = Quantile_0.50(t_first_token − t_request_start) over 15s'}
                             helpAlign="start"
                             value={`TTFT ${formatMilliseconds(kpis.ttft_p50_ms)}`}
                             tone={
@@ -1941,13 +2071,17 @@ export function LiveMonitorPanel({
                                     label: 'TTFT P90',
                                     value: formatMilliseconds(kpis.ttft_p90_ms),
                                     help: '90th percentile Time to First Token (ms) in the trailing 15s window; captures tail queuing and prefill delay.',
-                                    formula: 'TTFT_P90 = Quantile_0.90(t_first_token − t_request_start) over 15s',
+                                    formula: isServerFallback
+                                        ? 'TTFT_P90 = histogram_quantile(0.90, sum by (le) (rate(vllm:time_to_first_token_seconds_bucket[1m]))) * 1000'
+                                        : 'TTFT_P90 = Quantile_0.90(t_first_token − t_request_start) over 15s',
                                 },
                                 {
                                     label: 'TPOT P50 / P90',
-                                    value: `${formatMilliseconds(kpis.tpot_p50_ms) === '—' ? '—' : `${formatMilliseconds(kpis.tpot_p50_ms)}/tok`} / ${formatMilliseconds(kpis.tpot_p90_ms) === '—' ? '—' : `${formatMilliseconds(kpis.tpot_p90_ms)}/tok`}`,
-                                    help: 'Median and 90th percentile Time per Output Token (ms/tok) in the trailing 15s window; lower values mean steadier streaming.',
-                                    formula: 'TPOT = (t_last_token − t_first_token) / max(1, Output_Tokens − 1);  P50/P90 over 15s',
+                                    value: `${formatMilliseconds(kpis.tpot_p50_ms)} / ${formatMilliseconds(kpis.tpot_p90_ms)}`,
+                                    help: 'Median and 90th percentile Time per Output Token (ms) in the trailing 15s window; lower values mean steadier streaming.',
+                                    formula: isServerFallback
+                                        ? 'TPOT_Pq = histogram_quantile(q, sum by (le) (rate(vllm:time_per_output_token_seconds_bucket[1m]))) * 1000  [fallback: vllm:inter_token_latency_seconds_bucket]'
+                                        : 'TPOT = (t_last_token − t_first_token) / max(1, Output_Tokens − 1);  P50/P90 over 15s',
                                 },
                             ]}
                         >
@@ -2024,7 +2158,7 @@ export function LiveMonitorPanel({
                             compact
                             title="Running & Waiting Requests"
                             help="Live server-side request concurrency reported by Prometheus (running / waiting). Rising waiting counts indicate admission queuing or batch saturation."
-                            helpFormula="Engine_Running = Σ_pods Running(t);  Engine_Waiting = Σ_pods Waiting(t)"
+                            helpFormula="Engine_Running = sum(vllm:num_requests_running);  Engine_Waiting = sum(vllm:num_requests_waiting)"
                             helpAlign="start"
                             value={
                                 telemetryStatus.prometheus_available === false
@@ -2036,13 +2170,13 @@ export function LiveMonitorPanel({
                                     label: 'Running / Waiting',
                                     value: `${formatCount(kpis.server_running)} / ${formatCount(kpis.server_waiting)}`,
                                     help: 'Requests currently executing on the serving engine versus queued requests waiting for batch slots.',
-                                    formula: 'Running = Σ_pods Active_Requests;  Waiting = Σ_pods Queued_Requests',
+                                    formula: 'Running = sum(vllm:num_requests_running);  Waiting = sum(vllm:num_requests_waiting)',
                                 },
                                 {
                                     label: 'EPP In-Flight Requests',
                                     value: formatCount(kpis.epp_running),
                                     help: 'Active requests currently tracked in flight by the Endpoint Picker (EPP) routing layer.',
-                                    formula: 'EPP_InFlight = Σ_routes Active_EPP_Requests(t)',
+                                    formula: 'EPP_InFlight = sum(llm_d_epp_request_running)',
                                 },
                             ]}
                         />
@@ -2050,7 +2184,7 @@ export function LiveMonitorPanel({
                             compact
                             title="KV Cache Usage & Prefix Cache Hit Rate"
                             help="Peak KV cache usage (%) across serving pods from Prometheus. Values at or above 90% risk block eviction and request preemption."
-                            helpFormula="Peak_KV_Usage (%) = max_pods((Used_KV_Blocks / Total_KV_Blocks) × 100)"
+                            helpFormula="Peak_KV_Usage (%) = max(vllm:kv_cache_usage_perc) * 100  [fallback: vllm:gpu_cache_usage_perc]"
                             helpAlign="start"
                             value={formatNumber(clampPercent(kpis.kv_cache_peak_pct), '%')}
                             tone={kpis.kv_cache_peak_pct >= 90 ? 'warning' : 'neutral'}
@@ -2059,8 +2193,17 @@ export function LiveMonitorPanel({
                                     label: 'Prefix Cache Hit Rate (30s)',
                                     value: formatNumber(clampPercent(kpis.prefix_cache_hit_pct), '%'),
                                     help: 'Share of prompt tokens served from the prefix KV cache over the trailing 30 seconds; higher means more prefill work avoided.',
-                                    formula: 'Hit_Rate_30s (%) = (ΔCached_Prompt_Tokens_30s / ΔTotal_Prompt_Tokens_30s) × 100',
+                                    formula: 'Hit_Rate (%) = sum(rate(vllm:prefix_cache_hits_total[1m])) / sum(rate(vllm:prefix_cache_queries_total[1m])) * 100',
                                 },
+                                ...(() => {
+                                    const liveNixlBps = numberAt(kpis, ['nixl_transfer_bytes_per_second']);
+                                    return liveNixlBps !== null ? [{
+                                        label: 'NIXL Bandwidth',
+                                        value: `${formatDecimal((Math.max(0, liveNixlBps) * 8) / 1e9)} Gb/s`,
+                                        help: 'Live cluster-wide NIXL KV-cache transfer bandwidth across serving pods in gigabits per second (Bytes/s × 8 / 10⁹).',
+                                        formula: 'NIXL_Bandwidth (Gb/s) = sum(rate(vllm:nixl_bytes_transferred_sum[1m])) * 8 / 10⁹',
+                                    }] : [];
+                                })(),
                                 {
                                     label: 'Telemetry',
                                     value: telemetryStatus.source || (telemetryStatus.prometheus_available ? 'Prometheus' : 'Client only'),
@@ -2072,7 +2215,7 @@ export function LiveMonitorPanel({
                             compact
                             title={`${acceleratorLabel} Util & Power`}
                             help={`Real-time ${acceleratorLabel} compute utilization (%) from cluster hardware telemetry. Sustained near-100% utilization with rising latency signals compute saturation.`}
-                            helpFormula="Avg_Util (%) = mean_devices(Device_Compute_Utilization_%)"
+                            helpFormula={`Avg_Util (%) = ${deviceUtilAggExpr}`}
                             helpAlign="end"
                             value={formatNumber(clampPercent(kpis.accelerator_util_pct), '%')}
                             details={[
@@ -2080,7 +2223,7 @@ export function LiveMonitorPanel({
                                     label: 'Serving power',
                                     value: formatWatts(kpis.accelerator_power_watts ?? kpis.accelerator_power_w),
                                     help: `Instantaneous ${acceleratorLabel} power draw in watts aggregated across serving devices.`,
-                                    formula: 'Serving_Power (W) = Σ_devices Instantaneous_Power_W',
+                                    formula: `Serving_Power (W) = ${devicePowerAggExpr}`,
                                 },
                                 {
                                     label: 'Profile',
@@ -2092,6 +2235,7 @@ export function LiveMonitorPanel({
                     </div>
 
                     <LiveChartsGrid
+                        taskId={task?.id}
                         series={liveTelemetry?.series}
                         warmupSeconds={warmupSeconds}
                         ttftSloMs={ttftSloMs}
@@ -2099,8 +2243,10 @@ export function LiveMonitorPanel({
                         prometheusAvailable={telemetryStatus.prometheus_available}
                         topologyMode={telemetryStatus.topology_mode}
                         acceleratorLabel={acceleratorLabel}
+                        prometheusMetrics={liveTelemetry?.prometheus_metrics}
                         clientTelemetrySource={clientTelemetrySource}
                         configuredConcurrency={configuredConcurrency}
+                        computing={liveTelemetryLoading}
                     />
 
                     <LiveLogPanel logs={combinedLogs} />

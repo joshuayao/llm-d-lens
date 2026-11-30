@@ -18,7 +18,7 @@ import { Panel } from '../../../../shared/ui';
 export function JsonBlock({ value }) {
     if (value === undefined || value === null) return null;
     return (
-        <pre className="overflow-auto rounded-lg border border-slate-800 bg-slate-950/70 p-3 text-[11px] leading-relaxed text-slate-300">
+        <pre className="overflow-auto rounded-lg border border-theme-border bg-theme-bg p-3 text-[11px] leading-relaxed text-theme-text dark:border-slate-800 dark:bg-slate-950/70 dark:text-slate-300">
             {JSON.stringify(value, null, 2)}
         </pre>
     );

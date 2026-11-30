@@ -10,6 +10,7 @@ Design reference: docs/design/model-service-design.md#6-domain-model
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Annotated, Any, Literal
 from uuid import uuid4
@@ -333,3 +334,68 @@ class EppUsageSnapshot(StrictModel):
 
     def api_payload(self) -> dict[str, Any]:
         return self.model_dump(mode="json", by_alias=True)
+
+
+@dataclass(frozen=True, slots=True)
+class AuthzCandidateMember:
+    """Lightweight active positive-weight provider projection for ext_authz."""
+
+    id: str
+    group_id: str
+    execution_id: str
+    cluster_id: str
+    target_namespace: str
+    target_service: str
+    target_port: int
+    endpoint_kind: EndpointKind
+    weight: int
+
+
+@dataclass(frozen=True, slots=True)
+class AuthzCandidateGroup:
+    """Lightweight active model-service group + candidate providers projection."""
+
+    id: str
+    name: str
+    model_ref: str
+    selection_policy: SelectionPolicy
+    cluster_id: str | None
+    members: tuple[AuthzCandidateMember, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class AuthzTokenUserSnapshot:
+    """Lightweight token + active user projection from Query 1."""
+
+    token_id: str
+    user_id: str
+    token_status: str
+    token_expires_at: datetime | None
+    last_used_at: datetime | None
+    last_used_ip: str | None
+    username: str
+    user_status: str
+    principal_version: int
+    must_change_password: bool
+
+
+@dataclass(frozen=True, slots=True)
+class AuthzPrincipalBindingRow:
+    """Lightweight user/group role-binding projection from Query 3."""
+
+    role_id: str
+    role_name: str | None
+    scope_type: str
+    scope_cluster_id: str | None
+    scope_resource_type: str | None
+    scope_resource_id: str | None
+
+
+@dataclass(frozen=True, slots=True)
+class AuthzLoadResult:
+    """Collapsed Layer A Core SQL snapshot for ``ModelService.authorize_request``."""
+
+    token_user: AuthzTokenUserSnapshot | None
+    groups: tuple[AuthzCandidateGroup, ...]
+    bindings: tuple[AuthzPrincipalBindingRow, ...]
+    role_permissions: dict[str, frozenset[str]]

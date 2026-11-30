@@ -17,6 +17,7 @@ from datetime import UTC, datetime
 from fastapi import Depends, FastAPI
 from fastapi.responses import JSONResponse
 from starlette.middleware.gzip import GZipMiddleware
+from starlette.types import ASGIApp, Receive, Scope, Send
 
 from llm_d_lens.agentic.router import router as agentic_deployment_router
 from llm_d_lens.ai_providers.router import router as ai_providers_router
@@ -79,22 +80,30 @@ app = FastAPI(
     openapi_url="/api/simulation/openapi.json" if auth_settings.expose_api_docs else None,
     dependencies=[Depends(require_route_permission)],
 )
+
+
+class _ServingPortMiddleware:
+    """Record the port this backend is actually listening on (from the ASGI
+    scope) so Gateway ext_authz can build the exact ``host:port`` a cluster must
+    reach Lens on, without any user-configured or env-var port."""
+
+    def __init__(self, app: ASGIApp) -> None:
+        self.app = app
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] == "http":
+            server = scope.get("server")
+            if server and len(server) > 1:
+                _hostinfo.remember_serving_port(server[1])
+                _hostinfo.remember_serving_tls(scope.get("scheme") == "https")
+        await self.app(scope, receive, send)
+
+
 install_problem_handlers(app)
 app.add_middleware(AuthContextMiddleware)
 app.add_middleware(WebEntryMiddleware)
 app.add_middleware(GZipMiddleware, minimum_size=500)
-
-
-@app.middleware("http")
-async def _remember_serving_port(request, call_next):
-    """Record the port this backend is actually listening on (from the ASGI
-    scope) so Gateway ext_authz can build the exact ``host:port`` a cluster must
-    reach Lens on, without any user-configured or env-var port."""
-    server = request.scope.get("server")
-    if server and len(server) > 1:
-        _hostinfo.remember_serving_port(server[1])
-        _hostinfo.remember_serving_tls(request.scope.get("scheme") == "https")
-    return await call_next(request)
+app.add_middleware(_ServingPortMiddleware)
 
 
 # Seed the serving port from the server's own launch args so startup/background

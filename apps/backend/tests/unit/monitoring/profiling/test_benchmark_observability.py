@@ -1503,7 +1503,8 @@ async def test_collect_namespace_observability_per_node_multi_node_join_and_fall
     )
     assert any('chip!~"(?:pci)?[0-9a-f]{4}:.*"' in q for q in per_node_qs)
     assert any(
-        'device!~"lo|veth.*|cali.*|flannel.*|cilium.*|cni.*|docker.*|virbr.*|br-.*|kube-ipvs.*|tunl.*|vxlan.*"' in q
+        'device!~"lo|veth.*|cali.*|flannel.*|cilium.*|cni.*|docker.*|virbr.*|br-.*|kube-ipvs.*|tunl.*|vxlan.*|genev.*|wg.*"'
+        in q
         for q in per_node_qs
     )
 
@@ -2867,6 +2868,8 @@ async def test_per_node_nic_collection_ranking_cap_and_exclusion(monkeypatch):
         "kube-ipvs0",
         "tunl0",
         "vxlan.calico",
+        "genev_sys_6081",
+        "wg0",
     ]
 
     async def fake_range(_client, promql, _start, _end, _step):
@@ -3430,3 +3433,2328 @@ async def test_per_node_accelerator_model_never_leaks_to_unlabeled_sibling_node(
     node_map = {n["node"]: n for n in res["per_node"]}
     assert node_map["node-a"]["accelerator_model"] == "Card A"
     assert "accelerator_model" not in node_map["node-b"]
+
+
+@pytest.mark.asyncio
+async def test_per_pod_nixl_queries_and_summary_assembly(monkeypatch):
+    """All 5 NIXL per-pod PromQL queries populate server_telemetry['per_pod'] and metric_sources."""
+    monkeypatch.setattr(
+        service,
+        "_prometheus_endpoint",
+        AsyncMock(return_value=PrometheusEndpoint(base_url="http://10.0.0.9:30090", source="explicit_url")),
+    )
+    monkeypatch.setattr(
+        service,
+        "_discover_components",
+        AsyncMock(return_value={"epp": [], "prefill": ["prefill-0"], "decode": ["decode-0", "decode-1"]}),
+    )
+    monkeypatch.setattr(service, "list_resources", AsyncMock(return_value=[]))
+    monkeypatch.setattr(service, "_query", AsyncMock(return_value=[]))
+
+    seen_queries: list[str] = []
+
+    async def fake_range(_client, promql, _start, _end, _step):
+        seen_queries.append(promql)
+        if "by (pod)" not in promql:
+            return []
+        if "vllm:nixl_bytes_transferred_sum" in promql:
+            return [
+                {"metric": {"pod": "decode-0"}, "values": [[1000, "10000000000.0"], [1005, "12000000000.0"]]},
+                {"metric": {"pod": "decode-1"}, "values": [[1000, "5000000000.0"], [1005, "6000000000.0"]]},
+            ]
+        if "vllm:nixl_xfer_time_seconds_count" in promql and "vllm:nixl_xfer_time_seconds_sum" not in promql:
+            return [
+                {"metric": {"pod": "decode-0"}, "values": [[1000, "200.0"], [1005, "240.0"]]},
+                {"metric": {"pod": "decode-1"}, "values": [[1000, "100.0"], [1005, "120.0"]]},
+            ]
+        if "vllm:nixl_xfer_time_seconds_sum" in promql:
+            return [
+                {"metric": {"pod": "decode-0"}, "values": [[1000, "2.5"], [1005, "3.1"]]},
+                {"metric": {"pod": "decode-1"}, "values": [[1000, "1.8"], [1005, "2.2"]]},
+            ]
+        if "vllm:nixl_num_failed_transfers" in promql:
+            return [
+                {"metric": {"pod": "decode-0"}, "values": [[1000, "0.0"], [1005, "0.0"]]},
+                {"metric": {"pod": "decode-1"}, "values": [[1000, "0.5"], [1005, "0.5"]]},
+            ]
+        if "vllm:nixl_num_kv_expired_reqs" in promql:
+            return [
+                {"metric": {"pod": "decode-0"}, "values": [[1000, "0.0"], [1005, "0.0"]]},
+                {"metric": {"pod": "decode-1"}, "values": [[1000, "0.2"], [1005, "0.4"]]},
+            ]
+        return []
+
+    monkeypatch.setattr(service, "_query_range", fake_range)
+
+    res = await service.collect_namespace_observability(
+        "c-nixl",
+        "ns-nixl",
+        "1970-01-01T00:16:40Z",
+        "1970-01-01T00:17:00Z",
+    )
+
+    # Verify all 5 per-pod PromQL queries were issued with by (pod) and zero-count guard on mean latency
+    assert any("vllm:nixl_bytes_transferred_sum" in q and "by (pod)" in q for q in seen_queries)
+    assert any("vllm:nixl_xfer_time_seconds_count" in q and "by (pod)" in q and "_sum" not in q for q in seen_queries)
+    assert any(
+        "vllm:nixl_xfer_time_seconds_sum" in q and "by (pod)" in q and "by (pod) > 0)" in q for q in seen_queries
+    )
+    assert any("vllm:nixl_num_failed_transfers" in q and "by (pod)" in q for q in seen_queries)
+    assert any("vllm:nixl_num_kv_expired_reqs" in q and "by (pod)" in q for q in seen_queries)
+
+    pod_map = {p["pod"]: p for p in res["per_pod"]}
+    d0 = pod_map["decode-0"]
+    d1 = pod_map["decode-1"]
+
+    # Unclamped unbounded metrics preserved
+    assert d0["nixl_transfer_bytes_per_second"]["mean"] == pytest.approx(11e9)
+    assert d0["nixl_transfer_bytes_per_second"]["max"] == pytest.approx(12e9)
+    assert d0["nixl_transfer_rate_rps"]["mean"] == pytest.approx(220.0)
+    assert d0["nixl_transfer_latency_mean_ms"]["mean"] == pytest.approx(2.8)
+    assert d0["nixl_failed_transfer_rate_rps"]["mean"] == pytest.approx(0.0)
+    assert d0["nixl_expired_request_rate_rps"]["mean"] == pytest.approx(0.0)
+
+    assert d1["nixl_transfer_bytes_per_second"]["mean"] == pytest.approx(5.5e9)
+    assert d1["nixl_failed_transfer_rate_rps"]["mean"] == pytest.approx(0.5)
+    assert d1["nixl_expired_request_rate_rps"]["mean"] == pytest.approx(0.3)
+    for k in (
+        "per_pod.nixl_transfer_bytes_per_second",
+        "per_pod.nixl_transfer_rate_rps",
+        "per_pod.nixl_transfer_latency_mean_ms",
+        "per_pod.nixl_failed_transfer_rate_rps",
+        "per_pod.nixl_expired_request_rate_rps",
+    ):
+        assert res["availability"]["metrics"].get(k) == "available"
+
+
+@pytest.mark.asyncio
+async def test_prometheus_only_observability_and_allow_k8s_api_zero_k8s_calls_and_cache_isolation(monkeypatch):
+    service._components_cache.clear()
+    monkeypatch.setattr(service, "_deployment_target", lambda *_: (object(), "ns-prom-only", "c-prom-only"))
+    monkeypatch.setattr(
+        service,
+        "_prometheus_endpoint",
+        AsyncMock(return_value=PrometheusEndpoint(base_url="http://127.0.0.1:19090", source="explicit_url")),
+    )
+
+    k8s_calls: list[str] = []
+
+    async def fail_list_resources(kind, **_kwargs):
+        k8s_calls.append(kind)
+        raise AssertionError(f"list_resources({kind}) must not be called in Prometheus-only mode")
+
+    async def fail_discover_epp(*_args, **_kwargs):
+        k8s_calls.append("epp_svc")
+        raise AssertionError("_discover_epp_service must not be called in Prometheus-only mode")
+
+    def prom_handler(request: httpx.Request) -> httpx.Response:
+        q = request.url.params.get("query", "")
+        if q == 'kube_pod_labels{namespace="ns-prom-only"}':
+            rows = [
+                {"metric": {"pod": "alpha-0", "label_llm_d_ai_role": "prefill"}, "value": [1, "1"]},
+                {"metric": {"pod": "beta-0", "label_llm_d_ai_role": "decode"}, "value": [1, "1"]},
+                {"metric": {"pod": "gamma-gw-0", "label_llm_d_ai_role": "epp"}, "value": [1, "1"]},
+                {"metric": {"pod": "llm-d-lens-sim-job", "label_llm_d_ai_role": "prefill"}, "value": [1, "1"]},
+            ]
+        elif q == 'vllm:num_requests_running{namespace="ns-prom-only"}':
+            rows = [
+                {"metric": {"pod": "alpha-0"}, "value": [1, "1"]},
+                {"metric": {"pod": "beta-0"}, "value": [1, "2"]},
+            ]
+        else:
+            rows = []
+        return httpx.Response(200, json={"status": "success", "data": {"result": rows}})
+
+    monkeypatch.setattr(service, "list_resources", fail_list_resources)
+    monkeypatch.setattr(service, "_discover_epp_service", fail_discover_epp)
+    monkeypatch.setattr(
+        service,
+        "create_prometheus_client",
+        lambda endpoint, *, timeout=5.0: httpx.AsyncClient(
+            transport=httpx.MockTransport(prom_handler),
+            base_url=endpoint.base_url,
+            timeout=timeout,
+        ),
+    )
+
+    # 1. Explicit allow_k8s_api=False skips list_resources and _discover_epp_service, uses kube_pod_labels
+    comps_explicit = await service._discover_components("ns-prom-only", "c-prom-only", allow_k8s_api=False)
+    assert comps_explicit == {"epp": ["gamma-gw-0"], "prefill": ["alpha-0"], "decode": ["beta-0"]}
+    assert k8s_calls == []
+
+    # 2. ContextVar prometheus_only_observability() isolates cache from K8s mode
+    service._components_cache.clear()
+
+    async def k8s_resources(kind, **_kwargs):
+        if kind == "pods":
+            return [{"metadata": {"name": "k8s-decode-0", "labels": {"llm-d.ai/role": "decode"}}}]
+        return []
+
+    monkeypatch.setattr(service, "list_resources", k8s_resources)
+    monkeypatch.setattr(service, "_discover_epp_service", AsyncMock(return_value={"name": "k8s-epp"}))
+    comps_k8s = await service._discover_components("ns-prom-only", "c-prom-only")
+    assert comps_k8s == {"epp": ["k8s-epp"], "prefill": [], "decode": ["k8s-decode-0"]}
+
+    monkeypatch.setattr(service, "list_resources", fail_list_resources)
+    monkeypatch.setattr(service, "_discover_epp_service", fail_discover_epp)
+    with service.prometheus_only_observability():
+        comps_prom = await service._discover_components("ns-prom-only", "c-prom-only")
+        assert comps_prom == {"epp": ["gamma-gw-0"], "prefill": ["alpha-0"], "decode": ["beta-0"]}
+
+        monkeypatch.setattr(service, "_query", AsyncMock(return_value=[]))
+        monkeypatch.setattr(service, "_query_range", AsyncMock(return_value=[]))
+        res_ns = await service.collect_namespace_observability(
+            "c-prom-only",
+            "ns-prom-only",
+            "1970-01-01T00:16:40Z",
+            "1970-01-01T00:17:00Z",
+        )
+        assert res_ns["status"] == "empty"
+
+    res_bench = await service.collect_benchmark_observability(
+        "exec-prom-only",
+        "1970-01-01T00:16:40Z",
+        "1970-01-01T00:17:00Z",
+        allow_k8s_api=False,
+    )
+    assert res_bench["status"] == "empty"
+    assert k8s_calls == []
+
+
+def test_profile_matches_resource_key_ksm_normalized_and_suffix_exclusion():
+    from llm_d_lens.hardware.models import HardwareProfile
+    from llm_d_lens.hardware.registry import get_profile
+
+    nvidia_prof = get_profile("nvidia")
+    xpu_prof = get_profile("intel-xpu")
+    custom_prof = HardwareProfile.from_dict(
+        {
+            "id": "acme-npu",
+            "display_name": "Acme NPU",
+            "vendor": "acme",
+            "request_model": "extended-resource",
+            "resource_prefixes": ["acme.example/npu"],
+            "monitor_resource_suffixes": ["monitoring"],
+            "deployment": {
+                "overlay_root": "guides/{guide}",
+                "arch": "npu",
+                "resource_name": "acme.example/npu",
+                "modes": {"plugin": {"request_model": "extended-resource", "resource_names": ["acme.example/npu"]}},
+            },
+        }
+    )
+
+    assert service._profile_matches_resource_key(nvidia_prof, "nvidia_com_gpu") is True
+    assert service._profile_matches_resource_key(nvidia_prof, "nvidia.com/gpu") is True
+    assert service._profile_matches_resource_key(nvidia_prof, "cpu") is False
+
+    assert service._profile_matches_resource_key(xpu_prof, "gpu_intel_com_i915") is True
+    assert service._profile_matches_resource_key(xpu_prof, "gpu_intel_com_xe") is True
+    assert service._profile_matches_resource_key(xpu_prof, "gpu_intel_com_monitoring") is False
+    assert service._profile_matches_resource_key(xpu_prof, "gpu.intel.com/monitoring") is False
+
+    assert service._profile_matches_resource_key(custom_prof, "acme_example_npu_mig") is True
+    assert service._profile_matches_resource_key(custom_prof, "acme_example_npu_monitoring") is False
+
+
+@pytest.mark.asyncio
+async def test_source_b_physical_device_dedup_xpu_tiles_nvidia_uuid_and_clamping(monkeypatch):
+    from llm_d_lens.hardware.registry import get_profile
+
+    monkeypatch.setattr(
+        service,
+        "_prometheus_endpoint",
+        AsyncMock(return_value=PrometheusEndpoint(base_url="http://127.0.0.1:19090", source="explicit_url")),
+    )
+    monkeypatch.setattr(service, "list_resources", AsyncMock(side_effect=AssertionError("No K8s list_resources")))
+    monkeypatch.setattr(service, "_discover_epp_service", AsyncMock(side_effect=AssertionError("No K8s EPP")))
+
+    xpu_prof = get_profile("intel-xpu")
+    nvidia_prof = get_profile("nvidia")
+
+    # 1. Intel XPU multi-tile dedup + label-only retention + <=0/NaN exclusion + other-node exclusion
+    monkeypatch.setattr(service, "_hardware_profiles", lambda: [xpu_prof])
+
+    async def fake_xpu_query(_client, promql):
+        if "kube_pod_labels" in promql:
+            return [{"metric": {"pod": "w-xpu", "label_llm_d_ai_role": "decode"}, "value": [1, "1"]}]
+        if "kube_pod_info" in promql:
+            return [{"metric": {"pod": "w-xpu", "node": "xpu-node-1"}, "value": [1, "1"]}]
+        if promql == "hw_gpu_info":
+            return [
+                {"metric": {"node": "xpu-node-1", "pci_bdf": "0000:01:00.0", "com_intel_subdevice_id": "0"}},
+                {"metric": {"node": "xpu-node-1", "pci_bdf": "0000:01:00.0", "com_intel_subdevice_id": "1"}},
+                {
+                    "metric": {"node": "xpu-node-1", "pci_bdf": "0000:01:00.0", "com_intel_subdevice_id": "0"},
+                    "value": [1000, "1"],
+                },
+                {"metric": {"node": "xpu-node-1", "pci_bdf": "0000:02:00.0"}, "value": [1000, "0"]},
+                {"metric": {"node": "xpu-node-1", "pci_bdf": "0000:03:00.0"}, "value": [1000, "NaN"]},
+                {"metric": {"node": "unrelated-node", "pci_bdf": "0000:99:00.0"}, "value": [1000, "1"]},
+            ]
+        return []
+
+    async def fake_xpu_range(_client, promql, _start, _end, _step):
+        if "vllm:num_requests_running" in promql:
+            return [{"metric": {"pod": "w-xpu"}, "values": [[1000, "1"]]}]
+        return []
+
+    monkeypatch.setattr(service, "_query", fake_xpu_query)
+    monkeypatch.setattr(service, "_query_range", fake_xpu_range)
+
+    with service.prometheus_only_observability():
+        res_xpu = await service.collect_namespace_observability(
+            "c-xpu",
+            "ns-xpu",
+            "1970-01-01T00:16:40Z",
+            "1970-01-01T00:17:00Z",
+        )
+    assert len(res_xpu["per_node"]) == 1
+    assert res_xpu["per_node"][0]["accelerator_capacity"] == 1
+    assert res_xpu["per_node"][0]["accelerator_allocatable"] == 1
+
+    # 2. NVIDIA UUID dedup + clamping when allocated_accelerators > Source B count
+    monkeypatch.setattr(service, "_hardware_profiles", lambda: [nvidia_prof])
+
+    async def fake_nv_query(_client, promql):
+        if "kube_pod_labels" in promql:
+            return [{"metric": {"pod": "w-nv", "label_llm_d_ai_role": "decode"}, "value": [1, "1"]}]
+        if "kube_pod_info" in promql:
+            return [{"metric": {"pod": "w-nv", "node": "nv-node-1"}, "value": [1, "1"]}]
+        if "kube_pod_container_resource_requests" in promql:
+            return [
+                {
+                    "metric": {"pod": "w-nv", "container": "vllm", "resource": "nvidia_com_gpu"},
+                    "value": [1000, "3"],
+                }
+            ]
+        if "DCGM_FI_DEV_GPU_UTIL" in promql:
+            return [
+                {"metric": {"Hostname": "nv-node-1", "gpu": "0", "UUID": "GPU-111"}, "value": [1000, "0"]},
+                {"metric": {"Hostname": "nv-node-1", "gpu": "1", "UUID": "GPU-222"}, "value": [1000, "45"]},
+                {
+                    "metric": {"Hostname": "nv-node-1", "gpu": "0", "UUID": "GPU-111", "job": "dup"},
+                    "value": [1000, "0"],
+                },
+            ]
+        return []
+
+    async def fake_nv_range(_client, promql, _start, _end, _step):
+        if "vllm:num_requests_running" in promql:
+            return [{"metric": {"pod": "w-nv"}, "values": [[1000, "1"]]}]
+        return []
+
+    monkeypatch.setattr(service, "_query", fake_nv_query)
+    monkeypatch.setattr(service, "_query_range", fake_nv_range)
+
+    res_nv = await service.collect_namespace_observability(
+        "c-nv",
+        "ns-nv",
+        "1970-01-01T00:16:40Z",
+        "1970-01-01T00:17:00Z",
+        allow_k8s_api=False,
+    )
+    node_nv = res_nv["per_node"][0]
+    assert node_nv["allocated_accelerators"] == 3
+    assert node_nv["accelerator_capacity"] == 3
+    assert node_nv["accelerator_allocatable"] == 3
+
+
+@pytest.mark.asyncio
+async def test_prometheus_only_missing_ksm_node_pod_host_fallbacks_and_ha_dedup(monkeypatch):
+    from llm_d_lens.hardware.registry import get_profile
+
+    monkeypatch.setattr(
+        service,
+        "_prometheus_endpoint",
+        AsyncMock(return_value=PrometheusEndpoint(base_url="http://127.0.0.1:19090", source="explicit_url")),
+    )
+    monkeypatch.setattr(service, "list_resources", AsyncMock(side_effect=AssertionError("No K8s list_resources")))
+    monkeypatch.setattr(service, "_discover_epp_service", AsyncMock(side_effect=AssertionError("No K8s EPP")))
+    monkeypatch.setattr(service, "_hardware_profiles", lambda: [get_profile("nvidia")])
+
+    async def fake_query(_client, promql):
+        if "kube_pod_labels" in promql:
+            return [{"metric": {"pod": "w-0", "label_llm_d_ai_role": "decode"}, "value": [1, "1"]}]
+        if "group by (pod, node) (container_cpu_usage_seconds_total" in promql:
+            return [{"metric": {"pod": "w-0", "node": "worker-1"}, "value": [1000, "1"]}]
+        if "container_spec_cpu_quota" in promql:
+            return [{"metric": {"pod": "w-0", "container": "vllm"}, "value": [1000, "4.0"]}]
+        if "container_spec_memory_limit_bytes" in promql:
+            return [{"metric": {"pod": "w-0", "container": "vllm"}, "value": [1000, str(16 * 1024**3)]}]
+        if "kube_pod_status_phase" in promql:
+            return [
+                {"metric": {"pod": "w-0", "phase": "Pending"}, "value": [900, "0"]},
+                {"metric": {"pod": "w-0", "phase": "Running"}, "value": [1000, "1"]},
+            ]
+        if "kube_pod_container_status_restarts_total" in promql:
+            return [
+                {"metric": {"pod": "w-0", "container": "vllm", "replica": "a"}, "value": [1000, "2"]},
+                {"metric": {"pod": "w-0", "container": "vllm", "replica": "b"}, "value": [1000, "2"]},
+                {"metric": {"pod": "w-0", "container": "sidecar"}, "value": [1000, "1"]},
+            ]
+        if "DCGM_FI_DEV_GPU_UTIL" in promql and 'namespace="ns-fb"' in promql:
+            return [
+                {
+                    "metric": {
+                        "namespace": "ns-fb",
+                        "pod": "w-0",
+                        "Hostname": "worker-1.prod.internal",
+                        "UUID": "GPU-A",
+                        "modelName": "NVIDIA L40S",
+                    },
+                    "value": [1000, "55"],
+                },
+                {
+                    "metric": {
+                        "namespace": "ns-fb",
+                        "pod": "w-0",
+                        "Hostname": "worker-1.prod.internal",
+                        "UUID": "GPU-B",
+                        "modelName": "NVIDIA L40S",
+                    },
+                    "value": [1000, "65"],
+                },
+            ]
+        if promql == "node_uname_info":
+            return [
+                {
+                    "metric": {
+                        "nodename": "worker-1.prod.internal",
+                        "instance": "10.1.2.3:9100",
+                        "release": "6.8.0-generic",
+                        "machine": "x86_64",
+                    },
+                    "value": [1000, "1"],
+                }
+            ]
+        if "kube_node_info" in promql and "node_cpu_seconds_total" not in promql:
+            return [
+                {
+                    "metric": {
+                        "node": "worker-1",
+                        "internal_ip": "10.1.2.3",
+                        "os_image": "Ubuntu 24.04 LTS",
+                        "kubelet_version": "v1.31.1",
+                        "container_runtime_version": "containerd://1.7.20",
+                    },
+                    "value": [1000, "1"],
+                }
+            ]
+        if "count by (node) (node_cpu_seconds_total" in promql:
+            return [
+                {"metric": {"nodename": "worker-1.prod.internal", "replica": "a"}, "value": [1000, "64"]},
+                {"metric": {"nodename": "worker-1.prod.internal", "replica": "b"}, "value": [1000, "64"]},
+            ]
+        if promql == "machine_memory_bytes":
+            return [{"metric": {"instance": "10.1.2.3:10250"}, "value": [1000, str(256 * 1024**3)]}]
+        return []
+
+    async def fake_range(_client, promql, _start, _end, _step):
+        if "vllm:num_requests_running" in promql:
+            return [{"metric": {"pod": "w-0"}, "values": [[1000, "1"]]}]
+        return []
+
+    monkeypatch.setattr(service, "_query", fake_query)
+    monkeypatch.setattr(service, "_query_range", fake_range)
+
+    res = await service.collect_namespace_observability(
+        "c-fb",
+        "ns-fb",
+        "1970-01-01T00:16:40Z",
+        "1970-01-01T00:17:00Z",
+        allow_k8s_api=False,
+    )
+
+    assert res["nodes"] == ["worker-1"]
+    pod_w0 = res["per_pod"][0]
+    assert pod_w0["namespace"] == "ns-fb"
+    assert pod_w0["phase"] == "Running"
+    assert pod_w0["restarts"] == 3
+    assert pod_w0["cpu_limit_cores"] == 4
+    assert pod_w0["memory_limit_bytes"] == 16 * 1024**3
+    assert pod_w0["allocated_accelerators"] == 2
+
+    node_w1 = res["per_node"][0]
+    assert node_w1["cpu_capacity_cores"] == 64
+    assert node_w1["cpu_allocatable_cores"] == 64
+    assert node_w1["memory_capacity_bytes"] == 256 * 1024**3
+    assert node_w1["architecture"] == "amd64"
+    assert node_w1["os_image"] == "Ubuntu 24.04 LTS"
+    assert node_w1["kernel_version"] == "6.8.0-generic"
+    assert node_w1["kubelet_version"] == "v1.31.1"
+    assert node_w1["container_runtime"] == "containerd://1.7.20"
+    assert node_w1["accelerator_model"] == "NVIDIA L40S"
+
+
+@pytest.mark.asyncio
+async def test_prometheus_only_historical_window_recovery_dra_labels_and_cache_config_underscore(monkeypatch):
+    from llm_d_lens.hardware.registry import get_profile
+
+    monkeypatch.setattr(
+        service,
+        "_prometheus_endpoint",
+        AsyncMock(return_value=PrometheusEndpoint(base_url="http://127.0.0.1:19090", source="explicit_url")),
+    )
+    monkeypatch.setattr(service, "list_resources", AsyncMock(side_effect=AssertionError("No K8s list_resources")))
+    monkeypatch.setattr(service, "_discover_epp_service", AsyncMock(side_effect=AssertionError("No K8s EPP")))
+    monkeypatch.setattr(service, "_hardware_profiles", lambda: [get_profile("intel-xpu")])
+    # Instant queries return empty (pods deleted after benchmark ended)
+    monkeypatch.setattr(service, "_query", AsyncMock(return_value=[]))
+
+    async def hist_range(_client, promql, _start, _end, _step):
+        if "kube_pod_info" in promql:
+            return [
+                {"metric": {"pod": "svc-a-0", "node": "xpu-h1"}, "values": [[1000, "1"]]},
+                {"metric": {"pod": "svc-b-0", "node": "xpu-h1"}, "values": [[1000, "1"]]},
+            ]
+        if "kube_pod_labels" in promql:
+            return [
+                {"metric": {"pod": "svc-a-0", "label_llm_d_ai_role": "prefill"}, "values": [[1000, "1"]]},
+                {"metric": {"pod": "svc-b-0", "label_llm_d_ai_role": "decode"}, "values": [[1000, "1"]]},
+            ]
+        if "kube_node_labels" in promql:
+            return [
+                {
+                    "metric": {
+                        "node": "xpu-h1",
+                        "label_intel_feature_node_kubernetes_io_gpu": "true",
+                        "label_intel_feature_node_kubernetes_io_gpu_product": "Intel(R) Arc(TM) Pro B60",
+                    },
+                    "values": [[1000, "1"]],
+                }
+            ]
+        if "kube_node_status_capacity" in promql:
+            return [
+                {
+                    "metric": {"node": "xpu-h1", "resource": "gpu_intel_com_i915", "replica": "1"},
+                    "values": [[1000, "4"]],
+                },
+                {
+                    "metric": {"node": "xpu-h1", "resource": "gpu_intel_com_i915", "replica": "2"},
+                    "values": [[1000, "4"]],
+                },
+            ]
+        if "vllm:num_requests_running" in promql:
+            return [
+                {"metric": {"pod": "svc-a-0"}, "values": [[1000, "1"]]},
+                {"metric": {"pod": "svc-b-0"}, "values": [[1000, "2"]]},
+            ]
+        if "vllm_cache_config_info" in promql:
+            return [
+                {
+                    "metric": {
+                        "pod": "svc-b-0",
+                        "engine": "0",
+                        "num_gpu_blocks": "200",
+                        "block_size": "16",
+                        "gpu_memory_utilization": "0.9",
+                        "kv_cache_metrics_enabled": "true",
+                        "kv_cache_metrics_sample": "0.1",
+                    },
+                    "values": [[1000, "1"]],
+                }
+            ]
+        if "rate(vllm:kv_block_idle_before_evict_seconds_count" in promql:
+            return [{"values": [[1000, "6.0"]]}]
+        if "increase(vllm:kv_block_idle_before_evict_seconds_count" in promql:
+            return [{"values": [[1000, "5.0"]]}]
+        return []
+
+    monkeypatch.setattr(service, "_query_range", hist_range)
+
+    res = await service.collect_namespace_observability(
+        "c-hist",
+        "ns-hist-prom",
+        "1970-01-01T00:16:40Z",
+        "1970-01-01T00:17:00Z",
+        allow_k8s_api=False,
+    )
+
+    assert res["topology_mode"] == "disaggregated"
+    assert res["nodes"] == ["xpu-h1"]
+    assert res["hardware_profiles"][0]["id"] == "intel-xpu"
+    assert res["hardware_profiles"][0]["models"] == ["Intel Arc Pro B60"]
+    assert res["per_node"][0]["accelerator_capacity"] == 4
+    assert res["per_node"][0]["accelerator_model"] == "Intel Arc Pro B60"
+
+    cfg = res["cache_config"]
+    assert cfg["hbm_capacity_tokens"] == 3200
+    assert cfg["num_gpu_blocks"] == 200
+    assert cfg["block_size"] == 16
+    assert cfg["gpu_memory_utilization"] == 0.9
+    assert cfg["kv_cache_metrics_enabled"] is True
+    assert cfg["kv_cache_metrics_sample"] == 0.1
+    assert res["summary"]["kv_blocks_evicted_per_minute"]["mean"] == pytest.approx(60.0)
+    assert res["derived"]["kv_blocks_evicted_total"] == 50
+
+
+@pytest.mark.asyncio
+async def test_discover_prometheus_live_profiles_and_consumer_pci_allocations():
+    from llm_d_lens.hardware.registry import get_profile
+
+    nvidia_prof = get_profile("nvidia")
+    xpu_prof = get_profile("intel-xpu")
+
+    seen_queries: list[str] = []
+
+    async def fake_query(_client, promql):
+        seen_queries.append(promql)
+        if "DCGM_FI_DEV_GPU_UTIL" in promql:
+            assert "namespace=~" in promql or 'namespace="ns-1"' in promql
+            return [{"metric": {"namespace": "ns-1", "pod": "nv-w-0", "Hostname": "n-1"}, "value": [1, "50"]}]
+        if "hw_gpu_utilization_ratio" in promql:
+            return [
+                {
+                    "metric": {
+                        "namespace": "ns-1",
+                        "pod": "xpu-w-0",
+                        "node": "n-2",
+                        "pci_bdf": "0000:01:00.0",
+                        "com_intel_subdevice_id": "0",
+                    },
+                    "value": [1, "0.4"],
+                },
+                {
+                    "metric": {
+                        "namespace": "ns-1",
+                        "pod": "xpu-w-0",
+                        "node": "n-2",
+                        "pci_bdf": "0000:01:00.0",
+                        "com_intel_subdevice_id": "1",
+                    },
+                    "value": [1, "0.6"],
+                },
+                {
+                    "metric": {
+                        "namespace": "ns-1",
+                        "pod": "xpu-w-0",
+                        "node": "n-2",
+                        "pci_bdf": "0000:02:00.0",
+                    },
+                    "value": [1, "0.5"],
+                },
+                # Shared PCI between two serving pods must be excluded
+                {
+                    "metric": {
+                        "namespace": "ns-1",
+                        "pod": "xpu-w-1",
+                        "node": "n-2",
+                        "pci_bdf": "0000:02:00.0",
+                    },
+                    "value": [1, "0.5"],
+                },
+                # Exporter-namespace row must be excluded
+                {
+                    "metric": {
+                        "namespace": "intel-xpumd",
+                        "pod": "xpu-w-0",
+                        "node": "n-2",
+                        "pci_bdf": "0000:03:00.0",
+                    },
+                    "value": [1, "0.5"],
+                },
+            ]
+        return []
+
+    async with httpx.AsyncClient() as client:
+        selected, allocs = await service._discover_prometheus_live_profiles(
+            client,
+            ["ns-1", "ns-2"],
+            {"nv-w-0", "xpu-w-0", "xpu-w-1"},
+            [nvidia_prof, xpu_prof],
+            query_fn=fake_query,
+        )
+
+    assert all("{" in q for q in seen_queries)
+    assert {p.id for p in selected} == {"nvidia", "intel-xpu"}
+    assert "intel-xpu" in allocs
+    _prof, xpu_allocs = allocs["intel-xpu"]
+    assert xpu_allocs == {("n-2", "0000:01:00.0"): {"pod": "xpu-w-0", "since": 0.0}}
+
+
+@pytest.mark.asyncio
+async def test_prometheus_only_consumer_attributed_pci_end_to_end_and_device_info_precedence(monkeypatch):
+    from llm_d_lens.hardware.registry import get_profile
+
+    monkeypatch.setattr(
+        service,
+        "_prometheus_endpoint",
+        AsyncMock(return_value=PrometheusEndpoint(base_url="http://127.0.0.1:19090", source="explicit_url")),
+    )
+    monkeypatch.setattr(service, "list_resources", AsyncMock(side_effect=AssertionError("No K8s list_resources")))
+    monkeypatch.setattr(service, "_discover_epp_service", AsyncMock(side_effect=AssertionError("No K8s EPP")))
+    monkeypatch.setattr(service, "_hardware_profiles", lambda: [get_profile("intel-xpu")])
+
+    async def fake_query(_client, promql):
+        if "kube_pod_labels" in promql:
+            return [{"metric": {"pod": "xpu-dec-0", "label_llm_d_ai_role": "decode"}, "value": [1, "1"]}]
+        if "kube_pod_info" in promql:
+            return [{"metric": {"pod": "xpu-dec-0", "node": "xpu-n1"}, "value": [1, "1"]}]
+        if promql == "hw_gpu_info":
+            # device_info reports 2 cards; utilization only has 1 allocated card -> device_info wins for capacity
+            return [
+                {"metric": {"node": "xpu-n1", "pci_bdf": "0000:01:00.0", "hw_model": "Intel(R) Arc(TM) Pro B60"}},
+                {"metric": {"node": "xpu-n1", "pci_bdf": "0000:02:00.0", "hw_model": "Intel(R) Arc(TM) Pro B60"}},
+            ]
+        if "hw_gpu_utilization_ratio" in promql and 'namespace="ns-pci"' in promql:
+            return [
+                {
+                    "metric": {
+                        "namespace": "ns-pci",
+                        "pod": "xpu-dec-0",
+                        "node": "xpu-n1.prod.internal",
+                        "pci_bdf": "0000:01:00.0",
+                    },
+                    "value": [1000, "0.4"],
+                }
+            ]
+        return []
+
+    async def fake_range(_client, promql, _start, _end, _step):
+        if "vllm:num_requests_running" in promql:
+            return [{"metric": {"pod": "xpu-dec-0"}, "values": [[1000, "1"]]}]
+        if "hw_gpu_utilization_ratio" in promql and 'namespace="ns-pci"' not in promql:
+            return [
+                {
+                    "metric": {"node": "xpu-n1.prod.internal", "pci_bdf": "0000:01:00.0", "hw_gpu_task": "compute-all"},
+                    "values": [[1000, "0.4"]],
+                }
+            ]
+        return []
+
+    monkeypatch.setattr(service, "_query", fake_query)
+    monkeypatch.setattr(service, "_query_range", fake_range)
+
+    res = await service.collect_namespace_observability(
+        "c-pci",
+        "ns-pci",
+        "1970-01-01T00:16:40Z",
+        "1970-01-01T00:17:00Z",
+        allow_k8s_api=False,
+    )
+
+    assert res["summary"]["gpu_utilization_percent"]["mean"] == pytest.approx(40.0)
+    assert res["per_pod"][0]["allocated_accelerators"] == 1
+    assert res["per_pod"][0]["gpu_utilization_percent"]["mean"] == pytest.approx(40.0)
+    node_n1 = res["per_node"][0]
+    assert node_n1["allocated_accelerators"] == 1
+    assert node_n1["accelerator_capacity"] == 2
+    assert node_n1["accelerator_model"] == "Intel Arc Pro B60"
+    assert res["device_telemetry"]["scope"] == "allocated-device"
+
+
+@pytest.mark.asyncio
+async def test_discover_prometheus_live_profiles_ksm_and_node_labels_unattributed_pci():
+    import httpx
+
+    from llm_d_lens.hardware.registry import get_profile
+
+    xpu_prof = get_profile("intel-xpu")
+    nv_prof = get_profile("nvidia")
+    seen_queries: list[str] = []
+
+    async def fake_query_ksm(_client, promql):
+        seen_queries.append(promql)
+        if promql.startswith("kube_pod_container_resource_limits"):
+            return [
+                {
+                    "metric": {"namespace": "ns-xpu", "pod": "xpu-w-0", "resource": "gpu_intel_com_i915"},
+                    "value": [1000, "1"],
+                },
+                {
+                    "metric": {"namespace": "ns-xpu", "pod": "aiperf-job-1", "resource": "nvidia_com_gpu"},
+                    "value": [1000, "1"],
+                },
+            ]
+        # Exporter only has unattributed namespace="intel-xpumd" -> scoped probe returns []
+        return []
+
+    async with httpx.AsyncClient() as client:
+        selected, allocs = await service._discover_prometheus_live_profiles(
+            client,
+            ["ns-xpu"],
+            {"xpu-w-0"},
+            [nv_prof, xpu_prof],
+            query_fn=fake_query_ksm,
+        )
+
+    assert [p.id for p in selected] == ["intel-xpu"]
+    assert selected[0].telemetry.allocation_join == "dra"
+    assert allocs == {}
+
+    seen_queries.clear()
+
+    async def fake_query_node_labels(_client, promql):
+        seen_queries.append(promql)
+        if promql.startswith("kube_pod_info"):
+            return [{"metric": {"pod": "xpu-w-0", "node": "node-xpu-1"}, "value": [1, "1"]}]
+        if promql.startswith("kube_node_labels"):
+            return [
+                {
+                    "metric": {"node": "node-xpu-1", "label_intel_feature_node_kubernetes_io_gpu": "true"},
+                    "value": [1, "1"],
+                }
+            ]
+        return []
+
+    async with httpx.AsyncClient() as client:
+        selected_lbl, allocs_lbl = await service._discover_prometheus_live_profiles(
+            client,
+            ["ns-xpu"],
+            {"xpu-w-0"},
+            [nv_prof, xpu_prof],
+            query_fn=fake_query_node_labels,
+        )
+
+    assert any(q == 'kube_node_labels{node=~"node-xpu-1"}' for q in seen_queries)
+    assert [p.id for p in selected_lbl] == ["intel-xpu"]
+    assert selected_lbl[0].telemetry.allocation_join == "dra"
+    assert allocs_lbl == {}
+
+
+@pytest.mark.asyncio
+async def test_prometheus_only_review_edge_cases_cadvisor_phase_roles_and_source_b(monkeypatch):
+    from llm_d_lens.hardware.registry import get_profile
+
+    xpu_prof = get_profile("intel-xpu")
+    monkeypatch.setattr(
+        service,
+        "_prometheus_endpoint",
+        AsyncMock(return_value=PrometheusEndpoint(base_url="http://127.0.0.1:19090", source="explicit_url")),
+    )
+    monkeypatch.setattr(service, "list_resources", AsyncMock(side_effect=AssertionError("No K8s list_resources")))
+    monkeypatch.setattr(service, "_discover_epp_service", AsyncMock(side_effect=AssertionError("No K8s EPP")))
+    monkeypatch.setattr(service, "_hardware_profiles", lambda: [xpu_prof])
+
+    # Generic fallback ONLY triggers when no profile label_schema keys exist on the series
+    assert service._physical_device_id({"UUID": "GPU-abc"}, xpu_prof.telemetry.label_schema) == "gpu-abc"
+    assert service._physical_device_id({"pci_bdf": "", "UUID": "GPU-abc"}, xpu_prof.telemetry.label_schema) is None
+
+    async def fake_query(_client, promql):
+        if "kube_pod_labels" in promql:
+            return [
+                {"metric": {"pod": "pod-a", "label_llm_d_ai_role": "decode"}, "value": [1, "1"]},
+                {"metric": {"pod": "pod-b", "label_llm_d_ai_role": "decode"}, "value": [1, "1"]},
+                {"metric": {"pod": "pod-c", "label_llm_d_ai_role": "prefill"}, "value": [1, "1"]},
+            ]
+        if "kube_pod_info" in promql:
+            return [
+                {"metric": {"pod": "pod-a", "node": "node-a"}, "value": [1, "1"]},
+                {"metric": {"pod": "pod-b", "node": "node-b"}, "value": [1, "1"]},
+                {"metric": {"pod": "pod-c", "node": "node-c"}, "value": [1, "1"]},
+            ]
+        if "kube_pod_status_phase" in promql:
+            # 0.4 must be ignored; tie at ts=1000 picks Running > Pending
+            return [
+                {"metric": {"pod": "pod-a", "phase": "Failed"}, "value": [1005, "0.4"]},
+                {"metric": {"pod": "pod-a", "phase": "Pending"}, "value": [1000, "1.0"]},
+                {"metric": {"pod": "pod-a", "phase": "Running"}, "value": [1000, "1.0"]},
+                {"metric": {"pod": "pod-b", "phase": "Pending"}, "value": [1000, "1.0"]},
+            ]
+        if "kube_pod_container_resource_limits" in promql:
+            # Only pod-a has KSM limits; pod-b should receive per-pod cAdvisor fallback
+            return [
+                {
+                    "metric": {"pod": "pod-a", "container": "vllm", "resource": "cpu"},
+                    "value": [1000, "4"],
+                },
+                {
+                    "metric": {"pod": "pod-a", "container": "vllm", "resource": "memory"},
+                    "value": [1000, str(8 * 1024**3)],
+                },
+            ]
+        if "container_spec_cpu_quota" in promql:
+            return [
+                {"metric": {"pod": "pod-a", "container": "vllm"}, "value": [1000, "99"]},
+                {"metric": {"pod": "pod-b", "container": "vllm"}, "value": [1000, "6"]},
+            ]
+        if "container_spec_memory_limit_bytes" in promql:
+            return [
+                {"metric": {"pod": "pod-a", "container": "vllm"}, "value": [1000, str(99 * 1024**3)]},
+                {"metric": {"pod": "pod-b", "container": "vllm"}, "value": [1000, str(12 * 1024**3)]},
+            ]
+        if "kube_node_status_capacity" in promql:
+            # Mixed cluster: node-a has KSM capacity, node-c is DRA (lacks KSM capacity)
+            return [
+                {"metric": {"node": "node-a", "resource": "cpu"}, "value": [1000, "32"]},
+                {"metric": {"node": "node-a", "resource": "gpu_intel_com_i915"}, "value": [1000, "2"]},
+            ]
+        if "kube_node_labels" in promql:
+            return [
+                {
+                    "metric": {
+                        "node": "node-c",
+                        "label_node_role_kubernetes_io_worker": "true",
+                        "label_node_role_kubernetes_io_control_plane": "false",
+                        "label_node_role_kubernetes_io_gpu": "0",
+                    },
+                    "value": [1, "1"],
+                }
+            ]
+        if promql == "node_uname_info":
+            return [{"metric": {"nodename": "node-c", "machine": "aarch64", "sysname": "Linux"}, "value": [1, "1"]}]
+        if promql == "hw_gpu_info":
+            # Only an unrelated non-serving node returned -> must trigger device_metric_sources fallback for node-c
+            return [{"metric": {"node": "unrelated-node", "pci_bdf": "0000:09:00.0"}, "value": [1, "1"]}]
+        if "hw_gpu_utilization_ratio" in promql:
+            # Uses fallback node key Hostname and generic UUID fallback (when pci_bdf omitted)
+            return [{"metric": {"Hostname": "node-c", "UUID": "GPU-XPU-C1"}, "value": [1000, "0.2"]}]
+        return []
+
+    async def fake_range(_client, promql, _start, _end, _step):
+        # Historical traffic on pod-a and pod-b; node-c has pod-c idle (no window traffic) -> roles from kube_node_labels
+        if "vllm:num_requests_running" in promql:
+            return [
+                {"metric": {"pod": "pod-a", "llm_d_ai_role": "decode"}, "values": [[1000, "1"]]},
+                {"metric": {"pod": "pod-b", "llm_d_ai_role": "decode"}, "values": [[1000, "1"]]},
+            ]
+        return []
+
+    monkeypatch.setattr(service, "_query", fake_query)
+    monkeypatch.setattr(service, "_query_range", fake_range)
+
+    res = await service.collect_namespace_observability(
+        "c-edge",
+        "ns-edge",
+        "1970-01-01T00:16:40Z",
+        "1970-01-01T00:17:00Z",
+        allow_k8s_api=False,
+    )
+
+    pods_map = {p["pod"]: p for p in res["per_pod"]}
+    assert pods_map["pod-a"]["phase"] == "Running"
+    assert pods_map["pod-a"]["cpu_limit_cores"] == 4
+    assert pods_map["pod-a"]["memory_limit_bytes"] == 8 * 1024**3
+    assert pods_map["pod-b"]["phase"] == "Pending"
+    assert pods_map["pod-b"]["cpu_limit_cores"] == 6
+    assert pods_map["pod-b"]["memory_limit_bytes"] == 12 * 1024**3
+
+    nodes_map = {n["node"]: n for n in res["per_node"]}
+    assert nodes_map["node-a"]["cpu_capacity_cores"] == 32
+    assert nodes_map["node-a"]["cpu_allocatable_cores"] == 32
+    assert nodes_map["node-a"]["accelerator_capacity"] == 2
+    assert nodes_map["node-c"]["architecture"] == "arm64"
+    assert nodes_map["node-c"]["os_image"] == "Linux"
+    assert nodes_map["node-c"]["accelerator_capacity"] == 1
+
+    # When a node has no serving worker pods (e.g. EPP-only node in all_node_names), roles fall back to kube_node_labels
+    async def fake_query_epp_only(_client, promql):
+        if "kube_pod_info" in promql:
+            return [{"metric": {"pod": "ns-epp-0", "node": "node-epp"}, "value": [1, "1"]}]
+        if "kube_node_labels" in promql:
+            return [
+                {
+                    "metric": {
+                        "node": "node-epp",
+                        "label_node_role_kubernetes_io_worker": "true",
+                        "label_node_role_kubernetes_io_control_plane": "false",
+                        "label_node_role_kubernetes_io_gpu": "0",
+                    },
+                    "value": [1, "1"],
+                }
+            ]
+        return []
+
+    monkeypatch.setattr(service, "_query", fake_query_epp_only)
+    monkeypatch.setattr(service, "_query_range", AsyncMock(return_value=[]))
+    res_roles = await service.collect_namespace_observability(
+        "c-roles",
+        "ns-roles",
+        "1970-01-01T00:16:40Z",
+        "1970-01-01T00:17:00Z",
+        allow_k8s_api=False,
+    )
+    assert res_roles["per_node"][0]["roles"] == ["worker"]
+
+
+@pytest.mark.asyncio
+async def test_prometheus_only_topology_enrichment_cpu_numa_devices_and_nic_rdma_metadata(monkeypatch):
+    from llm_d_lens.hardware.registry import get_profile
+
+    monkeypatch.setattr(
+        service,
+        "_prometheus_endpoint",
+        AsyncMock(return_value=PrometheusEndpoint(base_url="http://127.0.0.1:19090", source="explicit_url")),
+    )
+    monkeypatch.setattr(service, "list_resources", AsyncMock(side_effect=AssertionError("No K8s list_resources")))
+    monkeypatch.setattr(service, "_discover_epp_service", AsyncMock(side_effect=AssertionError("No K8s EPP")))
+    monkeypatch.setattr(service, "_hardware_profiles", lambda: [get_profile("intel-xpu")])
+
+    include_topology_metrics = True
+    seen_queries: list[str] = []
+
+    async def fake_query(_client, promql):
+        seen_queries.append(promql)
+        if "kube_pod_labels" in promql:
+            return [
+                {"metric": {"pod": "pf-0", "label_llm_d_ai_role": "prefill"}, "value": [1, "1"]},
+                {"metric": {"pod": "dc-0", "label_llm_d_ai_role": "decode"}, "value": [1, "1"]},
+            ]
+        if "kube_pod_info" in promql:
+            return [
+                {"metric": {"pod": "pf-0", "node": "topo-n1"}, "value": [1, "1"]},
+                {"metric": {"pod": "dc-0", "node": "topo-n2"}, "value": [1, "1"]},
+            ]
+        if "kube_pod_container_resource_requests" in promql:
+            return [
+                {"metric": {"pod": "dc-0", "container": "vllm", "resource": "gpu_intel_com_i915"}, "value": [1, "2"]},
+            ]
+        if promql == "node_uname_info":
+            return [
+                {"metric": {"nodename": "topo-n1", "instance": "10.10.0.1:9100"}, "value": [1, "1"]},
+                {"metric": {"nodename": "topo-n2", "instance": "10.10.0.2:9100"}, "value": [1, "1"]},
+            ]
+        if not include_topology_metrics:
+            return []
+        if promql == "hw_gpu_info":
+            return [
+                # topo-n1: 3 physical PCI devices across 2 domains (0000:1a and 0000:3b)
+                {
+                    "metric": {
+                        "node": "topo-n1",
+                        "pci_bdf": "0000:1a:00.0",
+                        "com_intel_subdevice_id": "0",
+                        "hw_model": "Accel Card Pro",
+                    },
+                    "value": [1000, "1"],
+                },
+                {
+                    "metric": {
+                        "node": "topo-n1",
+                        "pci_bdf": "0000:1a:00.0",
+                        "com_intel_subdevice_id": "1",
+                        "hw_model": "Accel Card Pro",
+                    },
+                    "value": [1000, "1"],
+                },
+                {
+                    "metric": {"node": "topo-n1", "pci_bdf": "0000:1a:00.1", "hw_model": "Accel Card Pro"},
+                    "value": [1000, "1"],
+                },
+                {
+                    "metric": {"node": "topo-n1", "pci_bdf": "0000:3b:00.0", "hw_model": "Accel Card Pro"},
+                    "value": [1000, "1"],
+                },
+                # topo-n2: 4 unattributed exporter devices; KSM requests = 2 -> first 2 reconciled to allocated=True
+                {"metric": {"node": "topo-n2", "pci_bdf": "0000:1a:00.0", "hw_model": "Accel Card Pro"}},
+                {"metric": {"node": "topo-n2", "pci_bdf": "0000:1a:00.1", "hw_model": "Accel Card Pro"}},
+                {"metric": {"node": "topo-n2", "pci_bdf": "0000:3b:00.0", "hw_model": "Accel Card Pro"}},
+                {"metric": {"node": "topo-n2", "pci_bdf": "0000:3b:00.1", "hw_model": "Accel Card Pro"}},
+            ]
+        if "hw_gpu_utilization_ratio" in promql and 'namespace="ns-topo"' in promql:
+            return [
+                {
+                    "metric": {
+                        "namespace": "ns-topo",
+                        "pod": "pf-0",
+                        "node": "topo-n1",
+                        "pci_bdf": "0000:1a:00.0",
+                    },
+                    "value": [1000, "0.6"],
+                }
+            ]
+        if promql == "node_cpu_info":
+            rows = []
+            for pkg in ("0", "1"):
+                for core in ("0", "1", "2", "3"):
+                    rows.append(
+                        {
+                            "metric": {
+                                "instance": "10.10.0.1:9100",
+                                "package": pkg,
+                                "core": core,
+                                "model_name": "Generic Server Processor 64C",
+                            },
+                            "value": [1000, "1"],
+                        }
+                    )
+            return rows
+        if promql == "node_memory_numa_MemTotal_bytes or node_numa_MemTotal":
+            return [
+                # node="0"/"1" must be treated as NUMA index, resolved to topo-n1 via instance
+                {
+                    "metric": {"node": "0", "instance": "10.10.0.1:9100"},
+                    "value": [1000, str(256 * 1024**3)],
+                },
+                {
+                    "metric": {"node": "1", "instance": "10.10.0.1:9100"},
+                    "value": [1000, str(256 * 1024**3)],
+                },
+                # Unmatched instance with node="0" must be ignored cleanly
+                {
+                    "metric": {"node": "0", "instance": "unrelated:9100"},
+                    "value": [1000, str(128 * 1024**3)],
+                },
+                # Direct nodename + node_id format on topo-n2
+                {
+                    "metric": {"nodename": "topo-n2", "node_id": "0"},
+                    "value": [1000, str(512 * 1024**3)],
+                },
+            ]
+        if promql.startswith("node_network_speed_bytes{"):
+            assert "genev.*|wg.*" in promql
+            return [
+                {"metric": {"nodename": "topo-n1", "device": "mlx5_0"}, "value": [1000, "50000000000"]},
+                {"metric": {"nodename": "topo-n1", "device": "roce0"}, "value": [1000, "50000000000"]},
+                {"metric": {"nodename": "topo-n1", "device": "eno1"}, "value": [1000, "125000000"]},
+                {"metric": {"nodename": "topo-n1", "device": "eno2"}, "value": [1000, "12500000000"]},
+                {"metric": {"nodename": "topo-n1", "device": "genev_sys_6081"}, "value": [1000, "12500000000"]},
+                {"metric": {"nodename": "topo-n1", "device": "eth_unknown"}, "value": [1000, "-1"]},
+            ]
+        if promql.startswith("node_network_mtu_bytes{"):
+            return [
+                {"metric": {"nodename": "topo-n1", "device": "mlx5_0"}, "value": [1000, "9000"]},
+                {"metric": {"nodename": "topo-n1", "device": "roce0"}, "value": [1000, "9000"]},
+                {"metric": {"nodename": "topo-n1", "device": "eno1"}, "value": [1000, "1500"]},
+            ]
+        if promql.startswith("node_network_up{"):
+            return [
+                {"metric": {"nodename": "topo-n1", "device": "mlx5_0"}, "value": [1000, "1"]},
+                {"metric": {"nodename": "topo-n1", "device": "roce0"}, "value": [1000, "1"]},
+                {"metric": {"nodename": "topo-n1", "device": "eno1"}, "value": [1000, "1"]},
+                {"metric": {"nodename": "topo-n1", "device": "eno2"}, "value": [1000, "0"]},
+            ]
+        if promql.startswith("node_network_info{"):
+            return [
+                {
+                    "metric": {
+                        "nodename": "topo-n1",
+                        "device": "mlx5_0",
+                        "operstate": "up",
+                        "address": "aa:bb:cc:dd:ee:ff",
+                        "broadcast": "ff:ff:ff:ff:ff:ff",
+                    },
+                    "value": [1000, "1"],
+                },
+                {"metric": {"nodename": "topo-n1", "device": "roce0", "operstate": "UP"}, "value": [1000, "1"]},
+                {"metric": {"nodename": "topo-n1", "device": "eno2", "operstate": "down"}, "value": [1000, "1"]},
+            ]
+        return []
+
+    async def fake_range(_client, promql, _start, _end, _step):
+        if "vllm:num_requests_running" in promql:
+            return [
+                {"metric": {"pod": "pf-0"}, "values": [[1000, "1"]]},
+                {"metric": {"pod": "dc-0"}, "values": [[1000, "2"]]},
+            ]
+        if not include_topology_metrics:
+            return []
+        if "node_network_receive_bytes_total" in promql and "by (nodename, device)" in promql:
+            return [
+                {"metric": {"nodename": "topo-n1", "device": "mlx5_0"}, "values": [[1000, "1000.0"]]},
+                {"metric": {"nodename": "topo-n1", "device": "genev0"}, "values": [[1000, "999999.0"]]},
+                {"metric": {"nodename": "topo-n1", "device": "wg0"}, "values": [[1000, "999999.0"]]},
+            ]
+        if "node_network_transmit_bytes_total" in promql and "by (nodename, device)" in promql:
+            return [{"metric": {"nodename": "topo-n1", "device": "mlx5_0"}, "values": [[1000, "500.0"]]}]
+        if "node_infiniband_port_data_received_bytes_total" in promql:
+            return [
+                {"metric": {"nodename": "topo-n1", "device": "mlx5_0"}, "values": [[1000, "2000000000.0"]]},
+                # Idle IB port (0 B/s) must NEVER be attached or appended
+                {"metric": {"nodename": "topo-n1", "device": "mlx5_idle"}, "values": [[1000, "0.0"]]},
+            ]
+        if "node_infiniband_port_data_transmitted_bytes_total" in promql:
+            return [
+                {"metric": {"nodename": "topo-n1", "device": "mlx5_0"}, "values": [[1000, "1000000000.0"]]},
+                {"metric": {"nodename": "topo-n1", "device": "mlx5_idle"}, "values": [[1000, "0.0"]]},
+            ]
+        return []
+
+    monkeypatch.setattr(service, "_query", fake_query)
+    monkeypatch.setattr(service, "_query_range", fake_range)
+
+    with service.prometheus_only_observability():
+        res = await service.collect_namespace_observability(
+            "c-topo",
+            "ns-topo",
+            "1970-01-01T00:16:40Z",
+            "1970-01-01T00:17:00Z",
+        )
+
+    assert "0" not in res["nodes"] and "1" not in res["nodes"]
+    node_map = {n["node"]: n for n in res["per_node"]}
+    n1 = node_map["topo-n1"]
+    n2 = node_map["topo-n2"]
+
+    # CPU & NUMA metadata on topo-n1
+    assert n1["cpu_sockets"] == 2
+    assert n1["cpu_model"] == "Generic Server Processor 64C"
+    assert n1["cpu_cores_per_socket"] == 4
+    assert n1["numa_nodes"] == 2
+    assert n1["numa_memory_bytes"] == [256 * 1024**3, 256 * 1024**3]
+
+    # topo-n2 has NUMA node_id="0" and omits absent CPU info cleanly
+    assert n2["numa_nodes"] == 1
+    assert n2["numa_memory_bytes"] == [512 * 1024**3]
+    assert "cpu_sockets" not in n2
+    assert "cpu_model" not in n2
+
+    # Physical devices + PCI domains + allocation reconciliation
+    assert n1["devices"] == [
+        {
+            "device_id": "0000:1a:00.0",
+            "allocated": True,
+            "pci_bdf": "0000:1a:00.0",
+            "pci_domain": "0000:1a",
+            "pod": "pf-0",
+            "role": "prefill",
+            "model": "Accel Card Pro",
+        },
+        {
+            "device_id": "0000:1a:00.1",
+            "allocated": False,
+            "pci_bdf": "0000:1a:00.1",
+            "pci_domain": "0000:1a",
+            "model": "Accel Card Pro",
+        },
+        {
+            "device_id": "0000:3b:00.0",
+            "allocated": False,
+            "pci_bdf": "0000:3b:00.0",
+            "pci_domain": "0000:3b",
+            "model": "Accel Card Pro",
+        },
+    ]
+    assert [d["allocated"] for d in n2["devices"]] == [True, True, False, False]
+    assert [d["pci_domain"] for d in n2["devices"]] == ["0000:1a", "0000:1a", "0000:3b", "0000:3b"]
+
+    # NICs: active IB mlx5_0 + up high-speed bypass roce0; excludes genev*, wg*, idle mlx5_idle, 1G eno1, down eno2
+    n1_nics = {n["device"]: n for n in n1["network_interfaces"]}
+    assert list(n1_nics) == ["mlx5_0", "roce0"]
+    assert n1_nics["mlx5_0"]["rdma"] is True
+    assert n1_nics["mlx5_0"]["rdma_rx_bytes_per_second"] == {"mean": 2e9, "max": 2e9}
+    assert n1_nics["mlx5_0"]["rdma_tx_bytes_per_second"] == {"mean": 1e9, "max": 1e9}
+    assert n1_nics["mlx5_0"]["speed_gbps"] == 400.0
+    assert n1_nics["mlx5_0"]["mtu_bytes"] == 9000
+    assert n1_nics["mlx5_0"]["up"] is True
+    assert n1_nics["mlx5_0"]["operstate"] == "up"
+    assert "address" not in n1_nics["mlx5_0"] and "broadcast" not in n1_nics["mlx5_0"]
+    assert n1_nics["roce0"]["speed_gbps"] == 400.0
+    assert n1_nics["roce0"]["mtu_bytes"] == 9000
+    assert n1_nics["roce0"]["up"] is True
+    assert n1_nics["roce0"]["operstate"] == "up"
+
+    # Graceful omission when topology metrics are absent
+    include_topology_metrics = False
+    service._components_cache.clear()
+    with service.prometheus_only_observability():
+        res_empty = await service.collect_namespace_observability(
+            "c-topo",
+            "ns-topo",
+            "1970-01-01T00:16:40Z",
+            "1970-01-01T00:17:00Z",
+        )
+    for node_item in res_empty["per_node"]:
+        for absent_key in (
+            "cpu_sockets",
+            "cpu_model",
+            "cpu_cores_per_socket",
+            "numa_nodes",
+            "numa_memory_bytes",
+            "devices",
+            "network_interfaces",
+        ):
+            assert absent_key not in node_item
+
+
+@pytest.mark.asyncio
+async def test_per_pod_true_window_hit_rates_and_per_pod_series_distinct_pods(monkeypatch):
+    """Verify distinct per-pod increase-based hit rates, dual vllm:/vllm_ queries, > 0 guard, and per_pod_series."""
+    monkeypatch.setattr(service, "_deployment_target", lambda *_: (object(), "ns-per-pod", "c-per-pod"))
+    monkeypatch.setattr(
+        service,
+        "_prometheus_endpoint",
+        AsyncMock(return_value=PrometheusEndpoint(base_url="http://10.0.0.9:30090", source="explicit_url")),
+    )
+    monkeypatch.setattr(
+        service,
+        "_discover_components",
+        AsyncMock(
+            return_value={
+                "epp": ["gw-epp-0"],
+                "prefill": ["p-0", "p-1"],
+                "decode": ["d-0", "d-1"],
+            }
+        ),
+    )
+    monkeypatch.setattr(service, "list_resources", AsyncMock(return_value=[]))
+    monkeypatch.setattr(service, "_query", AsyncMock(return_value=[]))
+
+    seen_queries: list[str] = []
+
+    async def fake_range(_client, promql, _start, _end, _step):
+        seen_queries.append(promql)
+        # Window-wide increase queries by (pod) for true summary hit rates
+        if "increase(" in promql and "by (pod)" in promql:
+            if "external_prefix_cache_hits_total" in promql:
+                return [
+                    {"metric": {"pod": "p-0"}, "values": [[1000, "10"], [1005, "25"]]},
+                    {"metric": {"pod": "p-1"}, "values": [[1000, "2"], [1005, "5"]]},
+                    {"metric": {"pod": "d-0"}, "values": [[1000, "30"], [1005, "72"]]},
+                    {"metric": {"pod": "d-1"}, "values": [[1000, "5"], [1005, "15"]]},
+                ]
+            if "external_prefix_cache_queries_total" in promql:
+                return [
+                    {"metric": {"pod": "p-0"}, "values": [[1000, "50"], [1005, "100"]]},  # 25%
+                    {"metric": {"pod": "p-1"}, "values": [[1000, "50"], [1005, "100"]]},  # 5%
+                    {"metric": {"pod": "d-0"}, "values": [[1000, "50"], [1005, "100"]]},  # 72%
+                    {"metric": {"pod": "d-1"}, "values": [[1000, "50"], [1005, "100"]]},  # 15%
+                ]
+            if "prefix_cache_hits_total" in promql:
+                return [
+                    {"metric": {"pod": "p-0"}, "values": [[1000, "40"], [1005, "82"]]},
+                    {"metric": {"pod": "p-1"}, "values": [[1000, "15"], [1005, "31"]]},
+                    {"metric": {"pod": "d-0"}, "values": [[1000, "32"], [1005, "64"]]},
+                    {"metric": {"pod": "d-1"}, "values": [[1000, "10"], [1005, "19"]]},
+                ]
+            if "prefix_cache_queries_total" in promql:
+                return [
+                    {"metric": {"pod": "p-0"}, "values": [[1000, "50"], [1005, "100"]]},  # 82%
+                    {"metric": {"pod": "p-1"}, "values": [[1000, "50"], [1005, "100"]]},  # 31%
+                    {"metric": {"pod": "d-0"}, "values": [[1000, "50"], [1005, "100"]]},  # 64%
+                    {"metric": {"pod": "d-1"}, "values": [[1000, "50"], [1005, "100"]]},  # 19%
+                ]
+            return []
+
+        if "by (pod)" in promql:
+            if "finished_reason" in promql:
+                return [
+                    {"metric": {"pod": "p-0"}, "values": [[1000, "0.0"], [1005, "0.1"]]},
+                    {"metric": {"pod": "d-0"}, "values": [[1000, "0.0"], [1005, "0.2"]]},
+                ]
+            if "vllm:request_success_total" in promql:
+                return [
+                    {"metric": {"pod": "p-0"}, "values": [[1000, "4.0"], [1005, "6.0"]]},
+                    {"metric": {"pod": "p-1"}, "values": [[1000, "1.0"], [1005, "2.0"]]},
+                    {"metric": {"pod": "d-0"}, "values": [[1000, "3.0"], [1005, "5.0"]]},
+                    {"metric": {"pod": "d-1"}, "values": [[1000, "2.0"], [1005, "3.0"]]},
+                    {"metric": {"pod": "gw-epp-0"}, "values": [[1000, "99.0"], [1005, "99.0"]]},
+                    {"metric": {"pod": "llm-d-lens-sim-job-1"}, "values": [[1000, "99.0"], [1005, "99.0"]]},
+                ]
+            if "vllm:prompt_tokens_total" in promql:
+                return [
+                    {"metric": {"pod": "p-0"}, "values": [[1000, "2000.0"], [1005, "2500.0"]]},
+                    {"metric": {"pod": "p-1"}, "values": [[1000, "700.0"], [1005, "900.0"]]},
+                    {"metric": {"pod": "d-0"}, "values": [[1000, "1500.0"], [1005, "1800.0"]]},
+                    {"metric": {"pod": "d-1"}, "values": [[1000, "1000.0"], [1005, "1200.0"]]},
+                ]
+            if "vllm:generation_tokens_total" in promql:
+                return [
+                    {"metric": {"pod": "d-0"}, "values": [[1000, "240.0"], [1005, "300.0"]]},
+                    {"metric": {"pod": "d-1"}, "values": [[1000, "110.0"], [1005, "140.0"]]},
+                ]
+            if "vllm:num_requests_running" in promql:
+                return [
+                    {"metric": {"pod": "p-0"}, "values": [[1000, "3"], [1005, "5"]]},
+                    {"metric": {"pod": "d-0"}, "values": [[1000, "8"], [1005, "10"]]},
+                ]
+            if "vllm:num_requests_waiting" in promql:
+                return [
+                    {"metric": {"pod": "p-0"}, "values": [[1000, "1"], [1005, "2"]]},
+                    {"metric": {"pod": "d-1"}, "values": [[1000, "4"], [1005, "6"]]},
+                ]
+            if "vllm:kv_cache_usage_perc" in promql:
+                return [
+                    {"metric": {"pod": "p-0"}, "values": [[1000, "35.0"], [1005, "45.0"]]},
+                    {"metric": {"pod": "d-0"}, "values": [[1000, "65.0"], [1005, "75.0"]]},
+                ]
+            if "external_prefix_cache_hits_total" in promql:
+                return [
+                    {"metric": {"pod": "p-0"}, "values": [[1000, "20.0"], [1005, "30.0"]]},
+                    {"metric": {"pod": "p-1"}, "values": [[1000, "4.0"], [1005, "8.0"]]},
+                    {"metric": {"pod": "d-0"}, "values": [[1000, "60.0"], [1005, "80.0"]]},
+                    {"metric": {"pod": "d-1"}, "values": [[1000, "10.0"], [1005, "20.0"]]},
+                ]
+            if "prefix_cache_hits_total" in promql:
+                # Rate samples differ slightly from true window increase (testing increase override)
+                return [
+                    {"metric": {"pod": "p-0"}, "values": [[1000, "70.0"], [1005, "90.0"]]},
+                    {"metric": {"pod": "p-1"}, "values": [[1000, "20.0"], [1005, "40.0"]]},
+                    {"metric": {"pod": "d-0"}, "values": [[1000, "55.0"], [1005, "75.0"]]},
+                    {"metric": {"pod": "d-1"}, "values": [[1000, "10.0"], [1005, "30.0"]]},
+                ]
+            if "container_cpu_usage_seconds_total" in promql:
+                return [
+                    {"metric": {"pod": "p-0"}, "values": [[1000, "2.5"], [1005, "2.5"]]},
+                ]
+        return []
+
+    monkeypatch.setattr(service, "_query_range", fake_range)
+
+    res = await service.collect_benchmark_observability(
+        "exec-per-pod",
+        "1970-01-01T00:16:40Z",
+        "1970-01-01T00:17:00Z",
+    )
+
+    # Verify per_pod_queries include > 0 denominator guard, dual vllm:/vllm_ variants, and failed_request_rate_rps
+    assert any(
+        "vllm:prefix_cache_queries_total" in q
+        and "vllm_prefix_cache_queries_total" in q
+        and "> 0)" in q
+        and "by (pod)" in q
+        for q in seen_queries
+    )
+    assert any(
+        "vllm:external_prefix_cache_queries_total" in q
+        and "vllm_external_prefix_cache_queries_total" in q
+        and "> 0)" in q
+        and "by (pod)" in q
+        for q in seen_queries
+    )
+    assert any("finished_reason" in q and "by (pod)" in q for q in seen_queries)
+
+    by_pod = {item["pod"]: item for item in res["per_pod"]}
+    assert by_pod["p-0"]["prefix_cache_hit_percent"]["mean"] == pytest.approx(82.0)
+    assert by_pod["p-0"]["prefix_cache_hit_percent"]["min"] == pytest.approx(70.0)
+    assert by_pod["p-0"]["prefix_cache_hit_percent"]["max"] == pytest.approx(90.0)
+    assert by_pod["p-1"]["prefix_cache_hit_percent"]["mean"] == pytest.approx(31.0)
+    assert by_pod["d-0"]["prefix_cache_hit_percent"]["mean"] == pytest.approx(64.0)
+    assert by_pod["d-1"]["prefix_cache_hit_percent"]["mean"] == pytest.approx(19.0)
+
+    assert by_pod["p-0"]["external_prefix_cache_hit_percent"]["mean"] == pytest.approx(25.0)
+    assert by_pod["p-1"]["external_prefix_cache_hit_percent"]["mean"] == pytest.approx(5.0)
+    assert by_pod["d-0"]["external_prefix_cache_hit_percent"]["mean"] == pytest.approx(72.0)
+    assert by_pod["d-1"]["external_prefix_cache_hit_percent"]["mean"] == pytest.approx(15.0)
+
+    # Verify per_pod_series shape, flow-only keys, distinct pod values, and runner/EPP exclusion
+    pps = res["per_pod_series"]
+    assert len(pps) == 2
+    assert [frame["timestamp"] for frame in pps] == ["1970-01-01T00:16:40Z", "1970-01-01T00:16:45Z"]
+    for frame in pps:
+        assert sorted(frame["pods"]) == ["d-0", "d-1", "p-0", "p-1"]
+        assert "gw-epp-0" not in frame["pods"]
+        assert "llm-d-lens-sim-job-1" not in frame["pods"]
+        for metrics in frame["pods"].values():
+            assert set(metrics).issubset(set(service.PER_POD_SERIES_FLOW_KEYS))
+            assert "cpu_usage_cores" not in metrics
+    assert pps[0]["pods"]["p-0"]["prefix_cache_hit_percent"] == pytest.approx(70.0)
+    assert pps[0]["pods"]["p-1"]["prefix_cache_hit_percent"] == pytest.approx(20.0)
+    assert pps[0]["pods"]["d-0"]["external_prefix_cache_hit_percent"] == pytest.approx(60.0)
+    assert pps[0]["pods"]["d-1"]["external_prefix_cache_hit_percent"] == pytest.approx(10.0)
+    assert pps[1]["pods"]["p-0"]["failed_request_rate_rps"] == pytest.approx(0.1)
+
+
+@pytest.mark.asyncio
+async def test_per_pod_hit_rate_falls_back_to_vector_summary_and_flow_map_stays_per_pod(monkeypatch):
+    """When increase() is empty, per_pod falls back to vector summary; FlowMapInstance stays per-pod."""
+    monkeypatch.setattr(service, "_deployment_target", lambda *_: (object(), "ns-fb", "c-fb"))
+    monkeypatch.setattr(
+        service,
+        "_prometheus_endpoint",
+        AsyncMock(return_value=PrometheusEndpoint(base_url="http://10.0.0.9:30090", source="explicit_url")),
+    )
+    monkeypatch.setattr(
+        service,
+        "_discover_components",
+        AsyncMock(return_value={"epp": [], "prefill": ["p-0", "p-1"], "decode": ["d-0", "d-1"]}),
+    )
+    monkeypatch.setattr(service, "list_resources", AsyncMock(return_value=[]))
+    monkeypatch.setattr(service, "_query", AsyncMock(return_value=[]))
+
+    async def fake_range(_client, promql, _start, _end, _step):
+        # Simulate increase() returning only p-extra (with no vector samples) and empty for others
+        if "increase(" in promql:
+            if "prefix_cache_hits_total" in promql and "external" not in promql:
+                return [{"metric": {"pod": "p-extra"}, "values": [[1000, "45"]]}]
+            if "prefix_cache_queries_total" in promql and "external" not in promql:
+                return [
+                    {"metric": {"pod": "p-extra"}, "values": [[1000, "100"]]},
+                    {"metric": {"pod": "p-0"}, "values": [[1000, "0"]]},  # zero increase -> fallback
+                ]
+            return []
+        if "by (pod)" in promql:
+            if "vllm:request_success_total" in promql and "finished_reason" not in promql:
+                return [
+                    {"metric": {"pod": "p-0"}, "values": [[1000, "2.0"]]},
+                    {"metric": {"pod": "p-1"}, "values": [[1000, "1.0"]]},
+                    {"metric": {"pod": "d-0"}, "values": [[1000, "1.5"]]},
+                    {"metric": {"pod": "d-1"}, "values": [[1000, "1.5"]]},
+                ]
+            if "external_prefix_cache_hits_total" in promql:
+                return [
+                    {"metric": {"pod": "p-0"}, "values": [[1000, "12.0"]]},
+                    {"metric": {"pod": "p-1"}, "values": [[1000, "6.0"]]},
+                    {"metric": {"pod": "d-0"}, "values": [[1000, "70.0"]]},
+                    {"metric": {"pod": "d-1"}, "values": [[1000, "22.0"]]},
+                ]
+            if "prefix_cache_hits_total" in promql:
+                return [
+                    {"metric": {"pod": "p-0"}, "values": [[1000, "82.0"]]},
+                    {"metric": {"pod": "p-1"}, "values": [[1000, "31.0"]]},
+                    {"metric": {"pod": "d-0"}, "values": [[1000, "64.0"]]},
+                    {"metric": {"pod": "d-1"}, "values": [[1000, "19.0"]]},
+                ]
+        return []
+
+    monkeypatch.setattr(service, "_query_range", fake_range)
+    res = await service.collect_benchmark_observability(
+        "exec-fb",
+        "1970-01-01T00:16:40Z",
+        "1970-01-01T00:17:00Z",
+    )
+    by_pod = {item["pod"]: item for item in res["per_pod"]}
+    assert by_pod["p-0"]["prefix_cache_hit_percent"]["mean"] == pytest.approx(82.0)
+    assert by_pod["p-1"]["prefix_cache_hit_percent"]["mean"] == pytest.approx(31.0)
+    assert by_pod["d-0"]["prefix_cache_hit_percent"]["mean"] == pytest.approx(64.0)
+    assert by_pod["d-1"]["prefix_cache_hit_percent"]["mean"] == pytest.approx(19.0)
+    assert by_pod["d-0"]["external_prefix_cache_hit_percent"]["mean"] == pytest.approx(70.0)
+    assert by_pod["d-1"]["external_prefix_cache_hit_percent"]["mean"] == pytest.approx(22.0)
+    # Pod with only increase() and no vector samples gets {mean, min, max} == true_hit
+    assert by_pod["p-extra"]["prefix_cache_hit_percent"] == {"mean": 45.0, "min": 45.0, "max": 45.0}
+
+    # Verify live build_flow_map keeps distinct per-pod hit rates on FlowMapInstance
+    async def fake_live_query(_client, promql):
+        if "external_prefix_cache_hits_total" in promql:
+            if 'pod=~"p-0|p-1"' in promql:
+                return [
+                    {"metric": {"pod": "p-0"}, "value": [1000, "10"]},
+                    {"metric": {"pod": "p-1"}, "value": [1000, "5"]},
+                ]
+            return [
+                {"metric": {"pod": "d-0"}, "value": [1000, "68"]},
+                {"metric": {"pod": "d-1"}, "value": [1000, "21"]},
+            ]
+        if "prefix_cache_hits_total" in promql:
+            if 'pod=~"p-0|p-1"' in promql:
+                return [
+                    {"metric": {"pod": "p-0"}, "value": [1000, "82"]},
+                    {"metric": {"pod": "p-1"}, "value": [1000, "31"]},
+                ]
+            return [
+                {"metric": {"pod": "d-0"}, "value": [1000, "64"]},
+                {"metric": {"pod": "d-1"}, "value": [1000, "19"]},
+            ]
+        return []
+
+    monkeypatch.setattr(service, "_query", fake_live_query)
+    flow_resp = await service.build_flow_map("exec-fb")
+    comps = {c.role: c for c in flow_resp.components}
+    prefill_inst = {inst.name: inst for inst in comps["prefill"].instances}
+    decode_inst = {inst.name: inst for inst in comps["decode"].instances}
+    assert prefill_inst["p-0"].prefix_cache_hit_rate == pytest.approx(82.0)
+    assert prefill_inst["p-1"].prefix_cache_hit_rate == pytest.approx(31.0)
+    assert decode_inst["d-0"].prefix_cache_hit_rate == pytest.approx(64.0)
+    assert decode_inst["d-1"].prefix_cache_hit_rate == pytest.approx(19.0)
+    assert decode_inst["d-0"].external_prefix_cache_hit_rate == pytest.approx(68.0)
+    assert decode_inst["d-1"].external_prefix_cache_hit_rate == pytest.approx(21.0)
+
+
+@pytest.mark.asyncio
+async def test_tier2_unattributed_xpum_sensor_selection_ha_and_tile_dedup(monkeypatch):
+    from llm_d_lens.hardware.registry import get_profile
+
+    xpu_prof = get_profile("intel-xpu")
+    monkeypatch.setattr(
+        service,
+        "_prometheus_endpoint",
+        AsyncMock(return_value=PrometheusEndpoint(base_url="http://127.0.0.1:19090", source="explicit_url")),
+    )
+    monkeypatch.setattr(service, "list_resources", AsyncMock(side_effect=AssertionError("Zero K8s list_resources")))
+    monkeypatch.setattr(service, "_discover_epp_service", AsyncMock(side_effect=AssertionError("Zero K8s EPP")))
+    monkeypatch.setattr(service, "_hardware_profiles", lambda: [xpu_prof])
+
+    seen_queries: list[str] = []
+
+    async def fake_query(_client, promql):
+        seen_queries.append(promql)
+        if "kube_pod_labels" in promql:
+            return [{"metric": {"pod": "xpu-w-0", "label_llm_d_ai_role": "decode"}, "value": [1000, "1"]}]
+        if "kube_pod_info" in promql:
+            if 'namespace="ns-tier2-xpu"' in promql:
+                return [
+                    {
+                        "metric": {
+                            "pod": "xpu-w-0",
+                            "namespace": "ns-tier2-xpu",
+                            "node": "smc-18",
+                            "host_ip": "10.0.0.18",
+                        },
+                        "value": [1000, "1"],
+                    }
+                ]
+            return [
+                {
+                    "metric": {"pod": "xpu-w-0", "namespace": "ns-tier2-xpu", "node": "smc-18", "host_ip": "10.0.0.18"},
+                    "value": [1000, "1"],
+                },
+                {
+                    "metric": {
+                        "pod": "xpumd-smc18",
+                        "namespace": "intel-xpumd",
+                        "node": "smc-18",
+                        "pod_ip": "10.244.1.9",
+                    },
+                    "value": [1000, "1"],
+                },
+            ]
+        if "kube_pod_container_resource_requests" in promql:
+            return [
+                {"metric": {"pod": "xpu-w-0", "container": "vllm", "resource": "gpu_intel_com_i915"}, "value": [1, "1"]}
+            ]
+        if promql == "hw_gpu_info":
+            return [{"metric": {"node": "smc-18", "pci_bdf": "0000:03:00.0", "hw_model": "Intel Arc Pro B60"}}]
+        return []
+
+    async def fake_range(_client, promql, _start, _end, _step):
+        seen_queries.append(promql)
+        if "vllm:num_requests_running" in promql:
+            return [{"metric": {"pod": "xpu-w-0"}, "values": [[1000, "1"], [1005, "1"]]}]
+        if "hw_power_watts" in promql:
+            # 4 sensor locations + HA replica + whole-card vs tile sample (whole-card "" overrides tile "0")
+            return [
+                {
+                    "metric": {
+                        "namespace": "intel-xpumd",
+                        "pod": "xpumd-smc18",
+                        "instance": "10.244.1.9:8080",
+                        "pci_bdf": "0000:03:00.0",
+                        "hw_sensor_location": "card",
+                        "prometheus_replica": "a",
+                    },
+                    "values": [[1000, "45.0"], [1005, "55.0"]],
+                },
+                {
+                    "metric": {
+                        "namespace": "intel-xpumd",
+                        "pod": "xpumd-smc18",
+                        "instance": "10.244.1.9:8080",
+                        "pci_bdf": "0000:03:00.0",
+                        "hw_sensor_location": "card",
+                        "prometheus_replica": "b",
+                    },
+                    "values": [[1000, "47.0"], [1005, "55.0"]],
+                },
+                {
+                    "metric": {
+                        "namespace": "intel-xpumd",
+                        "pod": "xpumd-smc18",
+                        "instance": "10.244.1.9:8080",
+                        "pci_bdf": "0000:03:00.0",
+                        "com_intel_subdevice_id": "0",
+                        "hw_sensor_location": "card",
+                    },
+                    "values": [[1000, "20.0"], [1005, "20.0"]],
+                },
+                {
+                    "metric": {
+                        "namespace": "intel-xpumd",
+                        "pod": "xpumd-smc18",
+                        "instance": "10.244.1.9:8080",
+                        "pci_bdf": "0000:03:00.0",
+                        "hw_sensor_location": "package",
+                    },
+                    "values": [[1000, "25.0"], [1005, "25.0"]],
+                },
+                {
+                    "metric": {
+                        "namespace": "intel-xpumd",
+                        "pod": "xpumd-smc18",
+                        "instance": "10.244.1.9:8080",
+                        "pci_bdf": "0000:03:00.0",
+                        "hw_sensor_location": "gpu",
+                    },
+                    "values": [[1000, "0.0"], [1005, "0.0"]],
+                },
+                {
+                    "metric": {
+                        "namespace": "intel-xpumd",
+                        "pod": "xpumd-smc18",
+                        "instance": "10.244.1.9:8080",
+                        "pci_bdf": "0000:03:00.0",
+                        "hw_sensor_location": "memory",
+                    },
+                    "values": [[1000, "0.0"], [1005, "0.0"]],
+                },
+            ]
+        if "hw_temperature_celsius" in promql:
+            return [
+                {
+                    "metric": {"node": "smc-18", "pci_bdf": "0000:03:00.0", "hw_sensor_location": "gpu"},
+                    "values": [[1000, "52.0"], [1005, "56.0"]],
+                },
+                {
+                    "metric": {"node": "smc-18", "pci_bdf": "0000:03:00.0", "hw_sensor_location": "global"},
+                    "values": [[1000, "49.0"], [1005, "49.0"]],
+                },
+                {
+                    "metric": {"node": "smc-18", "pci_bdf": "0000:03:00.0", "hw_sensor_location": "memory"},
+                    "values": [[1000, "41.0"], [1005, "41.0"]],
+                },
+                {
+                    "metric": {
+                        "node": "smc-18",
+                        "pci_bdf": "0000:03:00.0",
+                        "hw_sensor_location": "voltage_regulator",
+                    },
+                    "values": [[1000, "45.0"], [1005, "45.0"]],
+                },
+            ]
+        if "hw_gpu_utilization_ratio" in promql:
+            return [
+                {
+                    "metric": {
+                        "instance": "10.244.1.9:8080",
+                        "pci_bdf": "0000:03:00.0",
+                        "hw_gpu_task": "compute-all",
+                    },
+                    "values": [[1000, "0.60"], [1005, "0.80"]],
+                }
+            ]
+        return []
+
+    monkeypatch.setattr(service, "_query", fake_query)
+    monkeypatch.setattr(service, "_query_range", fake_range)
+
+    res = await service.collect_namespace_observability(
+        "c-tier2-xpu",
+        "ns-tier2-xpu",
+        "1970-01-01T00:16:40Z",
+        "1970-01-01T00:17:00Z",
+        allow_k8s_api=False,
+    )
+
+    # Only card power (HA max 47.0, 55.0 -> mean 51.0) and gpu temp (52.0, 56.0 -> mean 54.0) counted.
+    assert res["summary"]["gpu_power_watts"]["mean"] == pytest.approx(51.0)
+    assert res["summary"]["gpu_power_watts"]["max"] == pytest.approx(55.0)
+    assert res["summary"]["gpu_temperature_celsius"]["mean"] == pytest.approx(54.0)
+    assert res["summary"]["gpu_utilization_percent"]["mean"] == pytest.approx(70.0)
+    assert [pt["gpu_power_watts"] for pt in res["series"]] == pytest.approx([47.0, 55.0])
+
+    # Exporter pod must not pollute per_pod; serving pod receives the attributed metrics.
+    assert [p["pod"] for p in res["per_pod"]] == ["xpu-w-0"]
+    assert res["per_pod"][0]["gpu_power_watts"]["mean"] == pytest.approx(51.0)
+    assert res["per_pod"][0]["gpu_temperature_celsius"]["mean"] == pytest.approx(54.0)
+    assert res["per_node"][0]["gpu_power_watts"]["mean"] == pytest.approx(51.0)
+    assert [pt["gpu_power_watts"] for pt in res["per_node_series"]["smc-18"]] == pytest.approx([47.0, 55.0])
+    assert res["device_telemetry"]["scope"] == "node-exporter"
+    assert res["device_telemetry"]["profiles"][0]["status"] == "available"
+    assert res["device_telemetry"]["profiles"][0]["reason"] is None
+    assert any('hw_sensor_location=~"card|"' in q for q in seen_queries)
+    assert any('hw_sensor_location=~"gpu|"' in q for q in seen_queries)
+
+
+@pytest.mark.asyncio
+async def test_tier2_partial_node_allocation_guard_and_multipod_proportional_split(monkeypatch):
+    from llm_d_lens.hardware.registry import get_profile
+
+    xpu_prof = get_profile("intel-xpu")
+    monkeypatch.setattr(
+        service,
+        "_prometheus_endpoint",
+        AsyncMock(return_value=PrometheusEndpoint(base_url="http://127.0.0.1:19090", source="explicit_url")),
+    )
+    monkeypatch.setattr(service, "list_resources", AsyncMock(side_effect=AssertionError("Zero K8s list_resources")))
+    monkeypatch.setattr(service, "_discover_epp_service", AsyncMock(side_effect=AssertionError("Zero K8s EPP")))
+    monkeypatch.setattr(service, "_hardware_profiles", lambda: [xpu_prof])
+
+    # Part 1: 8 cards on node, pod allocated 2 cards -> selects top 2 active cards, ignores 6 idle/foreign cards.
+    async def fake_query_partial(_client, promql):
+        if "kube_pod_labels" in promql:
+            return [{"metric": {"pod": "srv-0", "label_llm_d_ai_role": "decode"}, "value": [1000, "1"]}]
+        if "kube_pod_info" in promql:
+            return [{"metric": {"pod": "srv-0", "node": "smc-20"}, "value": [1000, "1"]}]
+        if "kube_pod_container_resource_requests" in promql:
+            return [
+                {"metric": {"pod": "srv-0", "container": "vllm", "resource": "gpu_intel_com_xe"}, "value": [1, "2"]}
+            ]
+        if promql == "hw_gpu_info":
+            return [{"metric": {"node": "smc-20", "pci_bdf": f"0000:0{i}:00.0"}} for i in range(1, 9)]
+        return []
+
+    async def fake_range_partial(_client, promql, _start, _end, _step):
+        if "vllm:num_requests_running" in promql:
+            return [{"metric": {"pod": "srv-0"}, "values": [[1000, "1"]]}]
+        if "hw_gpu_utilization_ratio" in promql and 'namespace="ns-partial"' not in promql:
+            # Cards 3 and 7 are active (0.90, 0.70); other 6 cards are idle (0.0)
+            return [
+                {
+                    "metric": {"node": "smc-20", "pci_bdf": f"0000:0{i}:00.0", "hw_gpu_task": "compute-all"},
+                    "values": [[1000, "0.90" if i == 3 else "0.70" if i == 7 else "0.0"]],
+                }
+                for i in range(1, 9)
+            ]
+        if "hw_power_watts" in promql:
+            # Active cards draw 120W & 110W; 6 idle cards draw 35W each -> must sum 230W, NOT 440W!
+            return [
+                {
+                    "metric": {"node": "smc-20", "pci_bdf": f"0000:0{i}:00.0", "hw_sensor_location": "card"},
+                    "values": [[1000, "120.0" if i == 3 else "110.0" if i == 7 else "35.0"]],
+                }
+                for i in range(1, 9)
+            ]
+        return []
+
+    monkeypatch.setattr(service, "_query", fake_query_partial)
+    monkeypatch.setattr(service, "_query_range", fake_range_partial)
+
+    res_partial = await service.collect_namespace_observability(
+        "c-partial",
+        "ns-partial",
+        "1970-01-01T00:16:40Z",
+        "1970-01-01T00:17:00Z",
+        allow_k8s_api=False,
+    )
+    assert res_partial["summary"]["gpu_power_watts"]["mean"] == pytest.approx(230.0)
+    assert res_partial["summary"]["gpu_utilization_percent"]["mean"] == pytest.approx(80.0)
+    assert res_partial["per_pod"][0]["gpu_power_watts"]["mean"] == pytest.approx(230.0)
+    assert res_partial["per_node"][0]["gpu_power_watts"]["mean"] == pytest.approx(230.0)
+
+    # Part 2: Multi-pod node proportional power splitting (pod-p=1 GPU, pod-d=3 GPUs on 4-card node).
+    async def fake_query_multi(_client, promql):
+        if "kube_pod_labels" in promql:
+            return [
+                {"metric": {"pod": "pod-p", "label_llm_d_ai_role": "prefill"}, "value": [1000, "1"]},
+                {"metric": {"pod": "pod-d", "label_llm_d_ai_role": "decode"}, "value": [1000, "1"]},
+                {"metric": {"pod": "gateway-epp", "label_llm_d_ai_role": "epp"}, "value": [1000, "1"]},
+            ]
+        if "kube_pod_info" in promql:
+            return [
+                {"metric": {"pod": "pod-p", "node": "smc-22"}, "value": [1000, "1"]},
+                {"metric": {"pod": "pod-d", "node": "smc-22"}, "value": [1000, "1"]},
+                {"metric": {"pod": "gateway-epp", "node": "smc-22"}, "value": [1000, "1"]},
+            ]
+        if "kube_pod_container_resource_requests" in promql:
+            return [
+                {"metric": {"pod": "pod-p", "container": "vllm", "resource": "gpu_intel_com_xe"}, "value": [1, "1"]},
+                {"metric": {"pod": "pod-d", "container": "vllm", "resource": "gpu_intel_com_xe"}, "value": [1, "3"]},
+            ]
+        if promql == "hw_gpu_info":
+            return [{"metric": {"node": "smc-22", "pci_bdf": f"0000:0{i}:00.0"}} for i in range(1, 5)]
+        return []
+
+    async def fake_range_multi(_client, promql, _start, _end, _step):
+        if "vllm:num_requests_running" in promql:
+            return [
+                {"metric": {"pod": "pod-p", "llm_d_ai_role": "prefill"}, "values": [[1000, "1"]]},
+                {"metric": {"pod": "pod-d", "llm_d_ai_role": "decode"}, "values": [[1000, "1"]]},
+            ]
+        if "hw_power_watts" in promql:
+            # 4 cards * 100W = 400W total on smc-22 -> pod-p gets 100W (1/4), pod-d gets 300W (3/4).
+            return [
+                {
+                    "metric": {"node": "smc-22", "pci_bdf": f"0000:0{i}:00.0", "hw_sensor_location": "card"},
+                    "values": [[1000, "100.0"]],
+                }
+                for i in range(1, 5)
+            ]
+        if "hw_gpu_utilization_ratio" in promql and 'namespace="ns-multi"' not in promql:
+            return [
+                {
+                    "metric": {"node": "smc-22", "pci_bdf": f"0000:0{i}:00.0", "hw_gpu_task": "compute-all"},
+                    "values": [[1000, "0.60"]],
+                }
+                for i in range(1, 5)
+            ]
+        return []
+
+    monkeypatch.setattr(service, "_query", fake_query_multi)
+    monkeypatch.setattr(service, "_query_range", fake_range_multi)
+
+    res_multi = await service.collect_namespace_observability(
+        "c-multi",
+        "ns-multi",
+        "1970-01-01T00:16:40Z",
+        "1970-01-01T00:17:00Z",
+        allow_k8s_api=False,
+    )
+    by_pod = {p["pod"]: p for p in res_multi["per_pod"]}
+    assert "gateway-epp" not in by_pod
+    assert by_pod["pod-p"]["gpu_power_watts"]["mean"] == pytest.approx(100.0)
+    assert by_pod["pod-d"]["gpu_power_watts"]["mean"] == pytest.approx(300.0)
+    assert by_pod["pod-p"]["gpu_utilization_percent"]["mean"] == pytest.approx(60.0)
+    assert by_pod["pod-d"]["gpu_utilization_percent"]["mean"] == pytest.approx(60.0)
+    assert res_multi["per_node"][0]["gpu_power_watts"]["mean"] == pytest.approx(400.0)
+    assert res_multi["summary"]["gpu_power_watts"]["mean"] == pytest.approx(400.0)
+
+
+@pytest.mark.asyncio
+async def test_tier2_direct_profile_unattributed_fallback_and_instance_ip_resolution(monkeypatch):
+    from llm_d_lens.hardware.registry import get_profile
+
+    nvidia_prof = get_profile("nvidia")
+    monkeypatch.setattr(
+        service,
+        "_prometheus_endpoint",
+        AsyncMock(return_value=PrometheusEndpoint(base_url="http://127.0.0.1:19090", source="explicit_url")),
+    )
+    monkeypatch.setattr(service, "list_resources", AsyncMock(side_effect=AssertionError("Zero K8s list_resources")))
+    monkeypatch.setattr(service, "_discover_epp_service", AsyncMock(side_effect=AssertionError("Zero K8s EPP")))
+    monkeypatch.setattr(service, "_hardware_profiles", lambda: [nvidia_prof])
+
+    async def fake_query(_client, promql):
+        if "kube_pod_labels" in promql:
+            return [{"metric": {"pod": "nv-w-0", "label_llm_d_ai_role": "decode"}, "value": [1000, "1"]}]
+        if "kube_pod_info" in promql:
+            if 'namespace="ns-nv-t2"' in promql:
+                return [
+                    {"metric": {"pod": "nv-w-0", "namespace": "ns-nv-t2", "node": "nv-node-1"}, "value": [1000, "1"]}
+                ]
+            return [
+                {"metric": {"pod": "nv-w-0", "namespace": "ns-nv-t2", "node": "nv-node-1"}, "value": [1000, "1"]},
+                {
+                    "metric": {
+                        "pod": "dcgm-exporter-abc",
+                        "namespace": "gpu-operator",
+                        "node": "nv-node-1",
+                        "pod_ip": "10.244.8.42",
+                    },
+                    "value": [1000, "1"],
+                },
+            ]
+        if "kube_pod_container_resource_requests" in promql:
+            return [{"metric": {"pod": "nv-w-0", "container": "vllm", "resource": "nvidia_com_gpu"}, "value": [1, "1"]}]
+        if "DCGM_FI_DEV_GPU_UTIL" in promql and 'namespace="ns-nv-t2"' not in promql:
+            return [{"metric": {"instance": "10.244.8.42:9400", "UUID": "GPU-AAA"}, "value": [1000, "50"]}]
+        return []
+
+    async def fake_range(_client, promql, _start, _end, _step):
+        if "vllm:num_requests_running" in promql:
+            return [{"metric": {"pod": "nv-w-0"}, "values": [[1000, "1"]]}]
+        # Tier 1 namespace-scoped DCGM queries return [] because exporter omits namespace/pod labels.
+        if 'namespace="ns-nv-t2"' in promql:
+            return []
+        if "DCGM_FI_DEV_POWER_USAGE" in promql:
+            return [
+                {"metric": {"instance": "10.244.8.42:9400", "UUID": "GPU-AAA", "gpu": "0"}, "values": [[1000, "265.0"]]}
+            ]
+        if "DCGM_FI_DEV_GPU_UTIL" in promql:
+            return [
+                {"metric": {"instance": "10.244.8.42:9400", "UUID": "GPU-AAA", "gpu": "0"}, "values": [[1000, "75.0"]]}
+            ]
+        if "DCGM_FI_DEV_FB_USED" in promql:
+            return [
+                {"metric": {"instance": "10.244.8.42:9400", "UUID": "GPU-AAA", "gpu": "0"}, "values": [[1000, "1000"]]}
+            ]
+        if "DCGM_FI_DEV_FB_FREE" in promql:
+            return [
+                {"metric": {"instance": "10.244.8.42:9400", "UUID": "GPU-AAA", "gpu": "0"}, "values": [[1000, "500"]]}
+            ]
+        return []
+
+    monkeypatch.setattr(service, "_query", fake_query)
+    monkeypatch.setattr(service, "_query_range", fake_range)
+
+    res = await service.collect_namespace_observability(
+        "c-nv-t2",
+        "ns-nv-t2",
+        "1970-01-01T00:16:40Z",
+        "1970-01-01T00:17:00Z",
+        allow_k8s_api=False,
+    )
+    assert res["summary"]["gpu_power_watts"]["mean"] == pytest.approx(265.0)
+    assert res["summary"]["gpu_utilization_percent"]["mean"] == pytest.approx(75.0)
+    assert res["summary"]["gpu_memory_total_bytes"]["mean"] == pytest.approx(1500 * 1024 * 1024)
+    assert [p["pod"] for p in res["per_pod"]] == ["nv-w-0"]
+    assert res["per_pod"][0]["gpu_power_watts"]["mean"] == pytest.approx(265.0)
+    assert res["per_node"][0]["gpu_power_watts"]["mean"] == pytest.approx(265.0)
+    assert res["device_telemetry"]["scope"] == "node-exporter"
+    assert res["device_telemetry"]["profiles"][0]["status"] == "available"
+    assert res["metric_sources"]["gpu_power_watts"] == nvidia_prof.telemetry.source_label
+    assert res["metric_sources"]["gpu_memory_total_bytes"] == nvidia_prof.telemetry.source_label
+
+
+@pytest.mark.asyncio
+async def test_tier2_mixed_gpu_and_cpu_only_pods_on_node_excludes_zero_gpu_pod(monkeypatch):
+    from llm_d_lens.hardware.registry import get_profile
+
+    xpu_prof = get_profile("intel-xpu")
+    monkeypatch.setattr(
+        service,
+        "_prometheus_endpoint",
+        AsyncMock(return_value=PrometheusEndpoint(base_url="http://127.0.0.1:19090", source="explicit_url")),
+    )
+    monkeypatch.setattr(service, "list_resources", AsyncMock(side_effect=AssertionError("Zero K8s list_resources")))
+    monkeypatch.setattr(service, "_discover_epp_service", AsyncMock(side_effect=AssertionError("Zero K8s EPP")))
+    monkeypatch.setattr(service, "_hardware_profiles", lambda: [xpu_prof])
+
+    async def fake_query(_client, promql):
+        if "kube_pod_labels" in promql:
+            return [
+                {"metric": {"pod": "gpu-worker-0", "label_llm_d_ai_role": "decode"}, "value": [1000, "1"]},
+                {"metric": {"pod": "cpu-aux-0", "label_llm_d_ai_role": "model-server"}, "value": [1000, "1"]},
+            ]
+        if "kube_pod_info" in promql:
+            return [
+                {"metric": {"pod": "gpu-worker-0", "node": "mixed-n1"}, "value": [1000, "1"]},
+                {"metric": {"pod": "cpu-aux-0", "node": "mixed-n1"}, "value": [1000, "1"]},
+            ]
+        if "kube_pod_container_resource_requests" in promql:
+            return [
+                {
+                    "metric": {"pod": "gpu-worker-0", "container": "vllm", "resource": "gpu_intel_com_xe"},
+                    "value": [1, "2"],
+                },
+            ]
+        if promql == "hw_gpu_info":
+            return [{"metric": {"node": "mixed-n1", "pci_bdf": f"0000:0{i}:00.0"}} for i in (1, 2)]
+        return []
+
+    async def fake_range(_client, promql, _start, _end, _step):
+        if "vllm:num_requests_running" in promql:
+            return [
+                {"metric": {"pod": "gpu-worker-0"}, "values": [[1000, "1"]]},
+                {"metric": {"pod": "cpu-aux-0"}, "values": [[1000, "1"]]},
+            ]
+        if "hw_power_watts" in promql:
+            return [
+                {
+                    "metric": {"node": "mixed-n1", "pci_bdf": f"0000:0{i}:00.0", "hw_sensor_location": "card"},
+                    "values": [[1000, "120.0"]],
+                }
+                for i in (1, 2)
+            ]
+        if "hw_gpu_utilization_ratio" in promql and 'namespace="ns-mixed"' not in promql:
+            return [
+                {
+                    "metric": {"node": "mixed-n1", "pci_bdf": f"0000:0{i}:00.0", "hw_gpu_task": "compute-all"},
+                    "values": [[1000, "0.80"]],
+                }
+                for i in (1, 2)
+            ]
+        return []
+
+    monkeypatch.setattr(service, "_query", fake_query)
+    monkeypatch.setattr(service, "_query_range", fake_range)
+
+    res = await service.collect_namespace_observability(
+        "c-mixed",
+        "ns-mixed",
+        "1970-01-01T00:16:40Z",
+        "1970-01-01T00:17:00Z",
+        allow_k8s_api=False,
+    )
+    by_pod = {p["pod"]: p for p in res["per_pod"]}
+    assert by_pod["gpu-worker-0"]["gpu_power_watts"]["mean"] == pytest.approx(240.0)
+    assert by_pod["gpu-worker-0"]["gpu_utilization_percent"]["mean"] == pytest.approx(80.0)
+    assert "gpu_power_watts" not in by_pod["cpu-aux-0"]
+    assert "gpu_utilization_percent" not in by_pod["cpu-aux-0"]
+
+
+def test_predictable_systemd_netdev_pci_bdf_parsing():
+    assert service._extract_pci_bdf_from_netdev("enp3s0f0np0") == "0000:03:00.0"
+    assert service._extract_pci_bdf_from_netdev("enp26s0f0np0") == "0000:1a:00.0"
+    assert service._extract_pci_bdf_from_netdev("enP2p3s0f1") == "0002:03:00.1"
+    assert service._extract_pci_bdf_from_netdev("ibp172s0") == "0000:ac:00.0"
+    assert service._extract_pci_bdf_from_netdev("ens1006np0") is None
+    assert service._extract_pci_bdf_from_netdev("enp999s0f0") is None
+
+
+def test_3pass_eth_ib_pairing_and_standalone_hca_synthesis():
+    # 1. smc-19 style: 4x 400G ens* + 4x 400G mlx5_* + 1G/10G management NICs -> 4 paired RDMA NICs (not 8)
+    rx_smc19 = {"enp3s0f0np0": {1000.0: 500.0}, "enp3s0f1np1": {1000.0: 2000.0}}
+    tx_smc19 = {"enp3s0f0np0": {1000.0: 300.0}, "enp3s0f1np1": {1000.0: 1000.0}}
+    meta_smc19 = {
+        "enp3s0f0np0": {"speed_gbps": 1.0, "mtu_bytes": 1500, "up": True, "pci_bdf": "0000:03:00.0"},
+        "enp3s0f1np1": {"speed_gbps": 10.0, "mtu_bytes": 1500, "up": True, "pci_bdf": "0000:03:00.1"},
+        "ens1006np0": {"speed_gbps": 400.0, "mtu_bytes": 1500, "up": True, "operstate": "up"},
+        "ens2005np0": {"speed_gbps": 400.0, "mtu_bytes": 1500, "up": True, "operstate": "up"},
+        "ens4007np0": {"speed_gbps": 400.0, "mtu_bytes": 1500, "up": True, "operstate": "up"},
+        "ens5008np0": {"speed_gbps": 400.0, "mtu_bytes": 1500, "up": True, "operstate": "up"},
+    }
+    ib_meta_4x = {
+        f"mlx5_{i}": {
+            "ib_device": f"mlx5_{i}",
+            "hca_type": "MT4129",
+            "speed_bytes": 50_000_000_000.0,
+            "speed_gbps": 400.0,
+            "rdma": True,
+            "up": True,
+            "operstate": "up",
+        }
+        for i in range(4)
+    }
+    paired_smc19 = service._pair_node_network_interfaces(rx_smc19, tx_smc19, {}, {}, meta_smc19, ib_meta_4x)
+    assert len(paired_smc19) == 6
+    rdma_smc19 = [v for v in paired_smc19.values() if v.get("rdma") is True]
+    assert len(rdma_smc19) == 4
+    assert [(n["device"], n["ib_device"], n["hca_type"]) for n in rdma_smc19] == [
+        ("ens1006np0", "mlx5_0", "MT4129"),
+        ("ens2005np0", "mlx5_1", "MT4129"),
+        ("ens4007np0", "mlx5_2", "MT4129"),
+        ("ens5008np0", "mlx5_3", "MT4129"),
+    ]
+
+    # 2. smc-18 style: no high-speed ens* in root netns -> synthesizes 4 standalone mlx5_0..3 RDMA HCAs
+    meta_smc18 = {
+        "enp3s0f0np0": {"speed_gbps": 1.0, "mtu_bytes": 1500, "up": True, "pci_bdf": "0000:03:00.0"},
+        "enp3s0f1np1": {"speed_gbps": 10.0, "mtu_bytes": 1500, "up": True, "pci_bdf": "0000:03:00.1"},
+    }
+    synth_smc18 = service._pair_node_network_interfaces(rx_smc19, tx_smc19, {}, {}, meta_smc18, ib_meta_4x)
+    assert len(synth_smc18) == 6
+    rdma_smc18 = [v for v in synth_smc18.values() if v.get("rdma") is True]
+    assert [(n["device"], n["ib_device"], n["hca_type"], n["speed_gbps"]) for n in rdma_smc18] == [
+        (f"mlx5_{i}", f"mlx5_{i}", "MT4129", 400.0) for i in range(4)
+    ]
+
+    # 3. Pass 2 (exact pci_bdf) + Pass 3 non-guessing when len(rem_eth) > len(rem_ib)
+    meta_bdf = {
+        "eth_a": {"speed_gbps": 400.0, "up": True, "pci_bdf": "0000:2b:00.1"},
+        "eth_b": {"speed_gbps": 400.0, "up": True},
+        "eth_c": {"speed_gbps": 400.0, "up": True},
+    }
+    ib_bdf = {
+        "mlx5_0": {"ib_device": "mlx5_0", "speed_gbps": 400.0, "pci_bdf": "0000:2b:00.1", "rdma": True, "up": True},
+        "mlx5_1": {"ib_device": "mlx5_1", "speed_gbps": 400.0, "rdma": True, "up": True},
+    }
+    res_p2 = service._pair_node_network_interfaces({}, {}, {}, {}, meta_bdf, ib_bdf)
+    assert res_p2["eth_a"]["ib_device"] == "mlx5_0"
+    assert "mlx5_0" not in res_p2
+    # Remaining 2 eth vs 1 ib: do NOT guess subset pairing -> mlx5_1 stays distinct
+    assert "mlx5_1" in res_p2
+    assert res_p2["eth_b"].get("rdma") is None
+    assert res_p2["eth_c"].get("rdma") is None
+
+
+@pytest.mark.asyncio
+async def test_prometheus_v16_pcie_numa_cpu_threads_and_infiniband_multiport(monkeypatch):
+    """Collects device pci_link_gen/pci_lanes/numa_node, cpu_logical_threads fallback, and multi-port IB state."""
+    from llm_d_lens.hardware.registry import get_profile
+
+    xpu_prof = get_profile("intel-xpu")
+    monkeypatch.setattr(
+        service,
+        "_prometheus_endpoint",
+        AsyncMock(return_value=PrometheusEndpoint(base_url="http://127.0.0.1:19090", source="explicit_url")),
+    )
+    monkeypatch.setattr(service, "list_resources", AsyncMock(side_effect=AssertionError("Zero K8s list_resources")))
+    monkeypatch.setattr(service, "_discover_epp_service", AsyncMock(side_effect=AssertionError("Zero K8s EPP")))
+    monkeypatch.setattr(service, "_hardware_profiles", lambda: [xpu_prof])
+
+    async def fake_query(_client, promql):
+        if "kube_pod_labels" in promql:
+            return [{"metric": {"pod": "w-0", "label_llm_d_ai_role": "decode"}, "value": [1000, "1"]}]
+        if "kube_pod_info" in promql:
+            return [{"metric": {"pod": "w-0", "node": "smc-18"}, "value": [1000, "1"]}]
+        if "kube_pod_container_resource_requests" in promql:
+            return [{"metric": {"pod": "w-0", "container": "vllm", "resource": "gpu_intel_com_xe"}, "value": [1, "1"]}]
+        if promql == "hw_gpu_info":
+            return [
+                {
+                    "metric": {
+                        "node": "smc-18",
+                        "pci_bdf": "0000:2b:00.0",
+                        "hw_model": "Accel Card Pro",
+                        "pci_link_gen": "gen5",
+                        "pci_lanes": "x8",
+                        "numa_node": "0",
+                    },
+                    "value": [1000, "1"],
+                },
+                {
+                    "metric": {
+                        "node": "smc-18",
+                        "pci_bdf": "0000:ac:00.0",
+                        "hw_model": "Accel Card Pro",
+                        "pcie_link_gen": "5",
+                        "pcie_width": "16",
+                        "pci_numa_node": "1",
+                    },
+                    "value": [1000, "1"],
+                },
+            ]
+        # node_cpu_info returns 0 series (live smc-18..22 pattern); cpu_logical_threads falls back to cpu_cores_count_promql
+        if "node_cpu_seconds_total" in promql and "count by" in promql:
+            return [{"metric": {"nodename": "smc-18"}, "value": [1000, "224"]}]
+        if promql.startswith("node_network_info{"):
+            return [
+                {"metric": {"nodename": "smc-18", "device": "enp3s0f0np0", "operstate": "up", "numa_node": "0"}},
+            ]
+        if promql.startswith("node_network_up{"):
+            return [{"metric": {"nodename": "smc-18", "device": "enp3s0f0np0"}, "value": [1000, "1"]}]
+        if promql.startswith("node_network_speed_bytes{"):
+            return [{"metric": {"nodename": "smc-18", "device": "enp3s0f0np0"}, "value": [1000, "125000000"]}]
+        if promql == "node_infiniband_info":
+            return [
+                {"metric": {"nodename": "smc-18", "device": "mlx5_0", "hca_type": "MT4129", "numa_node": "0"}},
+                {"metric": {"nodename": "smc-18", "device": "mlx5_down", "hca_type": "MT4129"}},
+            ]
+        if promql == "node_infiniband_rate_bytes_per_second":
+            return [
+                {"metric": {"nodename": "smc-18", "device": "mlx5_0", "port": "1"}, "value": [1000, "50000000000"]},
+                {"metric": {"nodename": "smc-18", "device": "mlx5_0", "port": "2"}, "value": [1000, "12500000000"]},
+                {"metric": {"nodename": "smc-18", "device": "mlx5_down", "port": "1"}, "value": [1000, "50000000000"]},
+            ]
+        if promql == "node_infiniband_state_id":
+            return [
+                {"metric": {"nodename": "smc-18", "device": "mlx5_0", "port": "1"}, "value": [1000, "4"]},
+                {"metric": {"nodename": "smc-18", "device": "mlx5_0", "port": "2"}, "value": [1000, "1"]},
+                {"metric": {"nodename": "smc-18", "device": "mlx5_down", "port": "1"}, "value": [1000, "1"]},
+            ]
+        if "node_infiniband_physical_state_id" in promql:
+            return [
+                {"metric": {"nodename": "smc-18", "device": "mlx5_0", "port": "1"}, "value": [1000, "5"]},
+                {"metric": {"nodename": "smc-18", "device": "mlx5_0", "port": "2"}, "value": [1000, "3"]},
+                {"metric": {"nodename": "smc-18", "device": "mlx5_down", "port": "1"}, "value": [1000, "3"]},
+            ]
+        return []
+
+    async def fake_range(_client, promql, _start, _end, _step):
+        if "vllm:num_requests_running" in promql:
+            return [{"metric": {"pod": "w-0"}, "values": [[1000, "1"]]}]
+        if "node_network_receive_bytes_total" in promql and "by (nodename, device)" in promql:
+            return [{"metric": {"nodename": "smc-18", "device": "enp3s0f0np0"}, "values": [[1000, "500.0"]]}]
+        return []
+
+    monkeypatch.setattr(service, "_query", fake_query)
+    monkeypatch.setattr(service, "_query_range", fake_range)
+
+    res = await service.collect_namespace_observability(
+        "c-v16",
+        "ns-v16",
+        "1970-01-01T00:16:40Z",
+        "1970-01-01T00:17:00Z",
+        allow_k8s_api=False,
+    )
+    node = res["per_node"][0]
+    assert node["cpu_logical_threads"] == 224
+    assert "cpu_cores_per_socket" not in node
+
+    assert node["devices"][0]["pci_link_gen"] == 5
+    assert node["devices"][0]["pci_lanes"] == 8
+    assert node["devices"][0]["numa_node"] == 0
+    assert node["devices"][1]["pci_link_gen"] == 5
+    assert node["devices"][1]["pci_lanes"] == 16
+    assert node["devices"][1]["numa_node"] == 1
+
+    nics_by_dev = {n["device"]: n for n in node["network_interfaces"]}
+    assert "mlx5_down" not in nics_by_dev
+    assert nics_by_dev["enp3s0f0np0"]["pci_bdf"] == "0000:03:00.0"
+    assert nics_by_dev["enp3s0f0np0"]["numa_node"] == 0
+    assert nics_by_dev["mlx5_0"]["ib_device"] == "mlx5_0"
+    assert nics_by_dev["mlx5_0"]["hca_type"] == "MT4129"
+    assert nics_by_dev["mlx5_0"]["speed_gbps"] == 400.0
+    assert nics_by_dev["mlx5_0"]["numa_node"] == 0
+    assert nics_by_dev["mlx5_0"]["rdma"] is True
+    assert nics_by_dev["mlx5_0"]["up"] is True
+    assert nics_by_dev["mlx5_0"]["operstate"] == "up"
+
+    # Also verify _extract_cpu_topology_by_node emits cpu_logical_threads when node_cpu_info carries cpu label
+    cpu_topo = service._extract_cpu_topology_by_node(
+        [{"metric": {"nodename": "smc-18", "cpu": str(i)}, "value": [1000, "1"]} for i in range(4)],
+        {"smc-18"},
+        None,
+    )
+    assert cpu_topo["smc-18"] == {"cpu_logical_threads": 4}
+
+
+@pytest.mark.asyncio
+async def test_v17_profiling_window_ttft_summary_clock_offset_and_bounds(monkeypatch):
+    """Verify v17 PromQL queries, 1-point clock-offset ttft_window_summary, and 600s epp_ttft guard."""
+    monkeypatch.setattr(service, "_deployment_target", lambda *_: (object(), "ns-v17", "c-v17"))
+    monkeypatch.setattr(
+        service,
+        "_prometheus_endpoint",
+        AsyncMock(return_value=PrometheusEndpoint(base_url="http://10.0.0.10:30090", source="explicit_url")),
+    )
+    monkeypatch.setattr(
+        service,
+        "_discover_components",
+        AsyncMock(return_value={"epp": ["epp-0"], "prefill": ["p-0"], "decode": ["d-0"]}),
+    )
+
+    async def fake_clock(_client):
+        return 120.0
+
+    monkeypatch.setattr(service, "_prometheus_clock_offset", fake_clock)
+    monkeypatch.setattr(service, "list_resources", AsyncMock(return_value=[]))
+    monkeypatch.setattr(service, "_query", AsyncMock(return_value=[]))
+
+    seen_queries: list[tuple[str, str, str, int]] = []
+
+    async def fake_range(_client, promql, start, end, step):
+        seen_queries.append((promql, start, end, step))
+        is_one_point = start == end
+        if is_one_point:
+            # Must be shifted by +120s clock offset: prof_end 00:17:40Z -> 00:19:40+00:00
+            assert start.startswith("1970-01-01T00:19:40")
+            assert "[50s]" in promql
+            if "llm_d_epp_request_ttft_seconds_sum" in promql:
+                return [{"metric": {}, "values": [[1180, "14.2"]]}]  # 14.2 / 100 * 1000 = 142.0 ms
+            if "llm_d_epp_request_ttft_seconds_bucket" in promql:
+                # 0.99 quantile triggers Layer-2 >600_000 ms guard (750_000 ms)
+                if "0.99" in promql:
+                    return [{"metric": {}, "values": [[1180, "750000"]]}]
+                return [{"metric": {}, "values": [[1180, "140"]]}]
+            if "llm_d_epp_request_ttft_seconds_count" in promql:
+                return [{"metric": {}, "values": [[1180, "100"]]}]
+            if "llm_d_epp_request_processing_duration_seconds_sum" in promql:
+                return [{"metric": {}, "values": [[1180, "1.44"]]}]  # 14.4 ms
+            if "llm_d_epp_request_processing_duration_seconds_count" in promql:
+                return [{"metric": {}, "values": [[1180, "100"]]}]
+            if "llm_d_epp_token_producer_render_duration_seconds_sum" in promql:
+                return [{"metric": {}, "values": [[1180, "1.242"]]}]  # 12.42 ms
+            if "llm_d_epp_token_producer_render_duration_seconds_count" in promql:
+                return [{"metric": {}, "values": [[1180, "100"]]}]
+            if "llm_d_epp_request_total" in promql:
+                return [{"metric": {}, "values": [[1180, "100"]]}]
+            if "pd_decision_total" in promql or "disagg_decision_total" in promql:
+                return [{"metric": {}, "values": [[1180, "80"]]}]
+            return []
+
+        if "llm_d_epp_request_ttft_seconds" in promql and "histogram_quantile(0.99" in promql:
+            # First bucket corrupt (> 600_000 ms) must be rejected; second bucket valid (145 ms)
+            return [{"metric": {}, "values": [[1125, "650000.0"], [1130, "145.0"]]}]
+        if "llm_d_epp_request_ttft_seconds" in promql and "_sum" in promql:
+            return [{"metric": {}, "values": [[1125, "142.0"], [1130, "144.0"]]}]
+        if "llm_d_epp_token_producer_render_duration_seconds" in promql:
+            return [{"metric": {}, "values": [[1125, "12.42"], [1130, "12.50"]]}]
+        if (
+            "llm_d_epp_request_processing_duration_seconds_count" in promql
+            and "bucket" not in promql
+            and "_sum" not in promql
+        ):
+            return [{"metric": {}, "values": [[1125, "2.0"], [1130, "2.0"]]}]
+        if "http_request_duration_seconds_count" in promql and "_sum" not in promql:
+            return [{"metric": {}, "values": [[1125, "1.6"], [1130, "1.6"]]}]
+        if "http_request_duration_seconds" in promql and "_sum" in promql:
+            return [{"metric": {}, "values": [[1125, "14.2"], [1130, "14.2"]]}]
+        if "nixl" in promql.lower() and "post" in promql.lower():
+            return [{"metric": {}, "values": [[1125, "0.32"], [1130, "0.32"]]}]
+        if "vllm:time_to_first_token_seconds_count" in promql and 'pod=~"p-0"' in promql:
+            return [{"metric": {}, "values": [[1125, "1.6"], [1130, "1.6"]]}]
+        if "vllm:time_to_first_token_seconds_count" in promql and 'pod=~"d-0"' in promql:
+            return [{"metric": {}, "values": [[1125, "2.0"], [1130, "2.0"]]}]
+        if "vllm:time_to_first_token_seconds_count" in promql:
+            return [{"metric": {}, "values": [[1125, "2.0"], [1130, "2.0"]]}]
+        return []
+
+    monkeypatch.setattr(service, "_query_range", fake_range)
+
+    res = await service.collect_namespace_observability(
+        "c-v17",
+        "ns-v17",
+        "1970-01-01T00:16:40Z",
+        "1970-01-01T00:17:40Z",
+        profiling_start="1970-01-01T00:16:50Z",
+        profiling_end="1970-01-01T00:17:40Z",
+        allow_k8s_api=False,
+    )
+
+    # New PromQL guards & role scoping
+    promqls = [q[0] for q in seen_queries]
+    assert any("llm_d_epp_request_ttft_seconds" in q and 'streaming="true"' in q and "<= 600000" in q for q in promqls)
+    assert any("http_request_duration_seconds" in q and 'pod=~"p-0"' in q for q in promqls)
+    assert not any("http_request_duration_seconds" in q and 'pod=~"d-0"' in q for q in promqls)
+    assert any("vllm:time_to_first_token_seconds_count" in q for q in promqls)
+
+    # Layer-2 600_000 ms bound filtered corrupt 650_000 ms from series & 750_000 ms from window quantiles
+    assert res["router"]["epp_ttft_p99_ms"]["mean"] == pytest.approx(145.0)
+    assert res["router"]["epp_render_latency_mean_ms"]["mean"] == pytest.approx(12.46)
+    assert res["summary"]["engine_ttft_rate_rps"]["mean"] == pytest.approx(2.0)
+    assert res["summary"]["nixl_post_latency_mean_ms"]["mean"] == pytest.approx(0.32)
+    assert res["summary_by_role"]["prefill"]["http_request_latency_mean_ms"]["mean"] == pytest.approx(14.2)
+    assert res["summary_by_role"]["prefill"]["http_request_rate_rps"]["mean"] == pytest.approx(1.6)
+    assert "http_request_latency_mean_ms" not in res["summary_by_role"]["decode"]
+
+    tws = res["ttft_window_summary"]
+    assert tws["source"] == "prometheus_counter_delta"
+    assert tws["window"]["warmup_seconds"] == pytest.approx(10.0)
+    assert tws["window"]["duration_seconds"] == pytest.approx(50.0)
+    assert tws["alpha"] == pytest.approx(0.8)
+    assert tws["means_ms"]["epp_ttft"] == pytest.approx(142.0)
+    assert tws["means_ms"]["epp_processing"] == pytest.approx(14.4)
+    assert tws["means_ms"]["epp_render"] == pytest.approx(12.42)
+    assert tws["quantiles_ms"]["epp_ttft"]["p50"] == pytest.approx(140.0)
+    assert "p99" not in tws["quantiles_ms"]["epp_ttft"]

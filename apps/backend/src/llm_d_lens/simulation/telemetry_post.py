@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import asyncio
 import copy
+import hashlib
+import inspect
 import json
 import logging
 import math
@@ -16,12 +18,30 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
 
+import yaml
+
+from llm_d_lens.hardware import registry as hardware_registry
+from llm_d_lens.hardware.errors import HardwareProfileNotFoundError
+from llm_d_lens.hardware.models import HardwareProfile
+from llm_d_lens.hardware.telemetry import (
+    _MAX_POD_METRIC_ENTRIES,
+    NEUTRAL_DEVICE_METRIC_PLACEHOLDERS,
+    _valid_fallback_metric,
+    _valid_pod_metric_key,
+    build_prometheus_metrics_descriptor,
+)
 from llm_d_lens.infrastructure.storage.downloads import ensure_within_root
 from llm_d_lens.monitoring.profiling.service import (
+    PER_POD_SERIES_FLOW_KEYS,
+    PER_POD_SERIES_PERCENT_KEYS,
+    _inspect_kv_transfer_config,
+    _positive_number,
+    _tokenize_container_args,
     clamp_bounded_metric,
     collect_benchmark_observability,
     collect_namespace_observability,
     integrate_rate_series,
+    prometheus_only_observability,
 )
 from llm_d_lens.monitoring.service_links import resolve_direct_monitoring_links
 
@@ -56,14 +76,22 @@ _SAFE_ACCOUNTING_KEYS = frozenset(
 _PROM_TOTAL_TIMEOUT_SECONDS = 30.0
 REPORT_SCHEMA_VERSION = 15
 CLIENT_SERIES_SCHEMA_VERSION = REPORT_SCHEMA_VERSION
-FORENSICS_SCHEMA_VERSION = 8
-SERVER_TELEMETRY_SCHEMA_VERSION = 11
+FORENSICS_SCHEMA_VERSION = 17
+SERVER_TELEMETRY_SCHEMA_VERSION = 17
+_MAX_EPP_TTFT_MS = 600_000.0
 _MAX_NICS_PER_NODE = 16
+_MAX_NODES_DEVICES = 32
 _MAX_SPEC_STR_LEN = 160
+_NET_DEV_EXCL_RE = re.compile(
+    r"^(?:lo|veth.*|cali.*|cilium.*|flannel.*|cni.*|docker.*|virbr.*|br-.*|kube-ipvs.*|tunl.*|vxlan.*|genev.*|wg.*)$",
+    re.IGNORECASE,
+)
+_PCI_DOMAIN_RE = re.compile(r"^(?:([0-9a-f]{4}):)?([0-9a-f]{2}):", re.IGNORECASE)
 _PER_NODE_STRING_SPEC_KEYS = frozenset(
     {
         "accelerator_model",
         "architecture",
+        "cpu_model",
         "os_image",
         "kernel_version",
         "kubelet_version",
@@ -75,6 +103,10 @@ _PER_NODE_INT_SPEC_KEYS = frozenset(
         "allocated_accelerators",
         "accelerator_capacity",
         "accelerator_allocatable",
+        "cpu_sockets",
+        "cpu_cores_per_socket",
+        "cpu_logical_threads",
+        "numa_nodes",
         "memory_capacity_bytes",
     }
 )
@@ -89,6 +121,7 @@ _PER_POD_INT_SPEC_KEYS = frozenset(
         "allocated_accelerators",
         "memory_request_bytes",
         "memory_limit_bytes",
+        "restarts",
     }
 )
 _PER_POD_FLOAT_SPEC_KEYS = frozenset(
@@ -190,6 +223,13 @@ def _sanitize_nonneg_int(value: Any) -> int | None:
     return int(round(float(value)))
 
 
+def _sanitize_bounded_int(value: Any, min_val: int, max_val: int) -> int | None:
+    clean = _sanitize_nonneg_int(value)
+    if clean is None or clean < min_val or clean > max_val:
+        return None
+    return clean
+
+
 def _sanitize_nonneg_float(value: Any) -> int | float | None:
     if not _is_finite_nonneg(value):
         return None
@@ -197,12 +237,109 @@ def _sanitize_nonneg_float(value: Any) -> int | float | None:
     return int(rounded) if rounded.is_integer() else rounded
 
 
-def _nic_sort_key(entry: Mapping[str, Any]) -> tuple[float, float, str]:
+def _extract_pci_domain(pci_bdf: str | None) -> str | None:
+    text = str(pci_bdf or "").strip().lower()
+    if not text:
+        return None
+    m = _PCI_DOMAIN_RE.match(text)
+    if not m:
+        return None
+    return f"{m.group(1) or '0000'}:{m.group(2)}"
+
+
+def _sanitize_numa_memory_bytes(raw: Any) -> list[int]:
+    if not isinstance(raw, list):
+        return []
+    out: list[int] = []
+    for val in raw:
+        if _is_finite_nonneg(val) and float(val) > 0.0:
+            out.append(int(round(float(val))))
+            if len(out) >= 16:
+                break
+    return out
+
+
+def _sanitize_node_devices(raw: Any, topology_mode: str | None) -> list[dict[str, Any]]:
+    if not isinstance(raw, list):
+        return []
+    by_key: dict[str, dict[str, Any]] = {}
+    for item in raw:
+        if not isinstance(item, Mapping):
+            continue
+        raw_pci = _sanitize_spec_str(item.get("pci_bdf"))
+        pci_bdf = raw_pci.lower() if raw_pci else None
+        raw_dev_id = _sanitize_spec_str(item.get("device_id"))
+        device_id = (raw_dev_id.lower() if raw_dev_id else None) or pci_bdf
+        if not device_id:
+            continue
+        key = pci_bdf or device_id
+        if key in by_key:
+            continue
+        allocated = bool(item.get("allocated"))
+        raw_pod = _sanitize_spec_str(item.get("pod"))
+        raw_role = item.get("role")
+        if raw_pod and (is_client_job_pod(raw_pod) or is_epp_pod(raw_pod, str(raw_role or ""))):
+            raw_pod = None
+            raw_role = None
+            allocated = False
+        entry: dict[str, Any] = {"device_id": device_id, "allocated": allocated}
+        if pci_bdf:
+            entry["pci_bdf"] = pci_bdf
+            raw_dom = _sanitize_spec_str(item.get("pci_domain"))
+            pci_domain = (raw_dom.lower() if raw_dom else None) or _extract_pci_domain(pci_bdf)
+            if pci_domain:
+                entry["pci_domain"] = pci_domain
+        else:
+            raw_dom = _sanitize_spec_str(item.get("pci_domain"))
+            if raw_dom:
+                entry["pci_domain"] = raw_dom.lower()
+        model = _sanitize_spec_str(item.get("model"))
+        if model:
+            entry["model"] = model
+        if raw_pod:
+            entry["pod"] = raw_pod
+        norm_role = _normalize_serving_role(raw_role, topology_mode)
+        if norm_role:
+            entry["role"] = norm_role
+        for key_name, min_v, max_v in (
+            ("pci_link_gen", 1, 8),
+            ("pci_lanes", 1, 64),
+            ("numa_node", 0, 15),
+        ):
+            clean_int = _sanitize_bounded_int(item.get(key_name), min_v, max_v)
+            if clean_int is not None:
+                entry[key_name] = clean_int
+        by_key[key] = entry
+        if len(by_key) >= _MAX_NODES_DEVICES:
+            break
+    return list(by_key.values())
+
+
+def _nic_sort_key(entry: Mapping[str, Any]) -> tuple[float, float, int, int, float, str]:
     rx = entry.get("rx_bytes_per_second") if isinstance(entry.get("rx_bytes_per_second"), Mapping) else {}
     tx = entry.get("tx_bytes_per_second") if isinstance(entry.get("tx_bytes_per_second"), Mapping) else {}
-    mean_sum = float(rx.get("mean") or 0.0) + float(tx.get("mean") or 0.0)
-    max_sum = float(rx.get("max") or 0.0) + float(tx.get("max") or 0.0)
-    return (-mean_sum, -max_sum, str(entry.get("device") or ""))
+    rdma_rx = (
+        entry.get("rdma_rx_bytes_per_second") if isinstance(entry.get("rdma_rx_bytes_per_second"), Mapping) else {}
+    )
+    rdma_tx = (
+        entry.get("rdma_tx_bytes_per_second") if isinstance(entry.get("rdma_tx_bytes_per_second"), Mapping) else {}
+    )
+    mean_sum = (
+        float(rx.get("mean") or 0.0)
+        + float(tx.get("mean") or 0.0)
+        + float(rdma_rx.get("mean") or 0.0)
+        + float(rdma_tx.get("mean") or 0.0)
+    )
+    max_sum = (
+        float(rx.get("max") or 0.0)
+        + float(tx.get("max") or 0.0)
+        + float(rdma_rx.get("max") or 0.0)
+        + float(rdma_tx.get("max") or 0.0)
+    )
+    up_rank = 0 if entry.get("up") is True else 1
+    rdma_rank = 0 if entry.get("rdma") is True else 1
+    speed_gbps = float(entry.get("speed_gbps") or 0.0)
+    return (-mean_sum, -max_sum, up_rank, rdma_rank, -speed_gbps, str(entry.get("device") or ""))
 
 
 def _sanitize_nic_point_map(raw: Any, *, limit: int = _MAX_NICS_PER_NODE) -> dict[str, dict[str, float]]:
@@ -211,7 +348,7 @@ def _sanitize_nic_point_map(raw: Any, *, limit: int = _MAX_NICS_PER_NODE) -> dic
     cleaned_items: list[tuple[str, dict[str, float]]] = []
     for raw_dev, raw_vals in raw.items():
         dev = str(raw_dev or "").strip()
-        if not dev or not isinstance(raw_vals, Mapping):
+        if not dev or _NET_DEV_EXCL_RE.match(dev) or not isinstance(raw_vals, Mapping):
             continue
         entry: dict[str, float] = {}
         for dir_key in ("rx", "tx"):
@@ -239,16 +376,68 @@ def _sanitize_nic_summary_list(
         if not isinstance(item, Mapping):
             continue
         dev = str(item.get("device") or "").strip()
-        if not dev or dev in by_dev:
+        if not dev or _NET_DEV_EXCL_RE.match(dev) or dev in by_dev:
             continue
         entry: dict[str, Any] = {"device": dev}
-        for stat_key in ("rx_bytes_per_second", "tx_bytes_per_second"):
+        for stat_key in (
+            "rx_bytes_per_second",
+            "tx_bytes_per_second",
+            "rdma_rx_bytes_per_second",
+            "rdma_tx_bytes_per_second",
+        ):
             raw_stat = item.get(stat_key)
             if isinstance(raw_stat, Mapping):
                 clean_stat = {k: float(raw_stat[k]) for k in ("mean", "max") if _is_finite_nonneg(raw_stat.get(k))}
                 if clean_stat:
                     entry[stat_key] = clean_stat
-        if "rx_bytes_per_second" not in entry and "tx_bytes_per_second" not in entry:
+        if (
+            (isinstance(item.get("rdma"), bool) and item.get("rdma"))
+            or "rdma_rx_bytes_per_second" in entry
+            or "rdma_tx_bytes_per_second" in entry
+        ):
+            entry["rdma"] = True
+        raw_speed_bytes = item.get("speed_bytes")
+        if _is_finite_nonneg(raw_speed_bytes) and float(raw_speed_bytes) > 0.0:
+            entry["speed_bytes"] = float(raw_speed_bytes)
+        raw_speed_gbps = item.get("speed_gbps")
+        if _is_finite_nonneg(raw_speed_gbps) and float(raw_speed_gbps) > 0.0:
+            entry["speed_gbps"] = round(float(raw_speed_gbps), 2)
+        elif "speed_bytes" in entry:
+            entry["speed_gbps"] = round(entry["speed_bytes"] * 8.0 / 1e9, 2)
+        raw_mtu = item.get("mtu_bytes")
+        if _is_finite_nonneg(raw_mtu) and float(raw_mtu) > 0.0:
+            entry["mtu_bytes"] = int(round(float(raw_mtu)))
+        if isinstance(item.get("up"), bool):
+            entry["up"] = item["up"]
+        clean_oper = _sanitize_spec_str(item.get("operstate"))
+        if clean_oper:
+            entry["operstate"] = clean_oper.lower()
+        raw_pci = _sanitize_spec_str(item.get("pci_bdf"))
+        if raw_pci:
+            entry["pci_bdf"] = raw_pci.lower()
+        clean_numa = _sanitize_bounded_int(item.get("numa_node"), 0, 15)
+        if clean_numa is not None:
+            entry["numa_node"] = clean_numa
+        ib_device = _sanitize_spec_str(item.get("ib_device"))
+        if ib_device:
+            entry["ib_device"] = ib_device
+        hca_type = _sanitize_spec_str(item.get("hca_type"))
+        if hca_type:
+            entry["hca_type"] = hca_type
+
+        has_traffic = any(
+            k in entry
+            for k in (
+                "rx_bytes_per_second",
+                "tx_bytes_per_second",
+                "rdma_rx_bytes_per_second",
+                "rdma_tx_bytes_per_second",
+            )
+        )
+        has_up_link = entry.get("up") is True and (
+            "speed_gbps" in entry or "mtu_bytes" in entry or entry.get("rdma") is True
+        )
+        if not has_traffic and not has_up_link:
             continue
         if include_node_count:
             nc = item.get("node_count")
@@ -258,6 +447,20 @@ def _sanitize_nic_summary_list(
     if not by_dev:
         return []
     return sorted(by_dev.values(), key=_nic_sort_key)[:limit]
+
+
+def _is_valid_epp_ttft_ms(value: Any) -> bool:
+    return (
+        isinstance(value, (int, float))
+        and not isinstance(value, bool)
+        and math.isfinite(value)
+        and 0.0 <= float(value) <= _MAX_EPP_TTFT_MS
+    )
+
+
+def _is_epp_ttft_latency_key(key: str, *, router_prefix: bool = False) -> bool:
+    prefix = "router_epp_ttft_" if router_prefix else "epp_ttft_"
+    return key.startswith(prefix) and not key.endswith("_rate_rps")
 
 
 def _sanitize_series_point(pt: Any) -> Any:
@@ -270,9 +473,64 @@ def _sanitize_series_point(pt: Any) -> Any:
             clean_nics = _sanitize_nic_point_map(v)
             if clean_nics:
                 out[ks] = clean_nics
+        elif _is_epp_ttft_latency_key(ks, router_prefix=True):
+            if _is_valid_epp_ttft_ms(v):
+                out[ks] = float(v)
         else:
             out[ks] = _clamp_finite_metric(ks, v)
     return out
+
+
+_PER_POD_SERIES_FLOW_KEYS_SET = frozenset(PER_POD_SERIES_FLOW_KEYS)
+
+
+def sanitize_per_pod_series(
+    raw_per_pod_series: Any,
+    known_pod_roles: Mapping[str, str] | None = None,
+    *,
+    allowed_pods: set[str] | None = None,
+) -> list[dict[str, Any]]:
+    """Sanitize per-pod flow-metric time series frames, dropping invalid values and non-serving pods."""
+    if not isinstance(raw_per_pod_series, list):
+        return []
+    roles = known_pod_roles or {}
+    cleaned_frames: list[dict[str, Any]] = []
+    for frame in raw_per_pod_series:
+        if not isinstance(frame, Mapping):
+            continue
+        ts_raw = frame.get("timestamp")
+        if not isinstance(ts_raw, str):
+            continue
+        ts_str = ts_raw.strip()
+        if not ts_str:
+            continue
+        raw_pods = frame.get("pods")
+        if not isinstance(raw_pods, Mapping):
+            continue
+        clean_pods: dict[str, dict[str, float]] = {}
+        for raw_pod_name, raw_metrics in raw_pods.items():
+            pod_name = str(raw_pod_name or "").strip()
+            if not pod_name or is_client_job_pod(pod_name) or is_epp_pod(pod_name, roles.get(pod_name)):
+                continue
+            if allowed_pods is not None and pod_name not in allowed_pods:
+                continue
+            if not isinstance(raw_metrics, Mapping):
+                continue
+            clean_metrics: dict[str, float] = {}
+            for raw_key, raw_val in raw_metrics.items():
+                metric_key = str(raw_key)
+                if metric_key not in _PER_POD_SERIES_FLOW_KEYS_SET:
+                    continue
+                if isinstance(raw_val, (int, float)) and not isinstance(raw_val, bool) and math.isfinite(raw_val):
+                    fval = float(raw_val)
+                    clean_metrics[metric_key] = (
+                        min(100.0, max(0.0, fval)) if metric_key in PER_POD_SERIES_PERCENT_KEYS else max(0.0, fval)
+                    )
+            if clean_metrics:
+                clean_pods[pod_name] = clean_metrics
+        if clean_pods:
+            cleaned_frames.append({"timestamp": ts_str, "pods": clean_pods})
+    return cleaned_frames
 
 
 def _summarize_nic_point_maps(
@@ -288,7 +546,7 @@ def _summarize_nic_point_maps(
             continue
         for raw_dev, raw_vals in raw_map.items():
             dev = str(raw_dev or "").strip()
-            if not dev or not isinstance(raw_vals, Mapping):
+            if not dev or _NET_DEV_EXCL_RE.match(dev) or not isinstance(raw_vals, Mapping):
                 continue
             rx = raw_vals.get("rx")
             tx = raw_vals.get("tx")
@@ -359,6 +617,91 @@ def _sanitize_role_source_rows(rows: Any, topology_mode: str | None) -> list[dic
     return result
 
 
+def _resolve_hardware_profiles_from_telemetry(cleaned: Mapping[str, Any]) -> list[HardwareProfile]:
+    """Resolve active ``HardwareProfile`` objects referenced by a server telemetry payload."""
+    candidate_ids: list[str] = []
+
+    def _add_entries(raw: Any) -> None:
+        if isinstance(raw, str):
+            pid = raw.strip()
+            if pid:
+                candidate_ids.append(pid)
+        elif isinstance(raw, Mapping):
+            pid = str(raw.get("id") or "").strip()
+            if pid:
+                candidate_ids.append(pid)
+        elif isinstance(raw, (list, tuple)):
+            for item in raw:
+                if isinstance(item, Mapping):
+                    pid = str(item.get("id") or "").strip()
+                elif isinstance(item, str):
+                    pid = item.strip()
+                else:
+                    pid = ""
+                if pid:
+                    candidate_ids.append(pid)
+
+    _add_entries(cleaned.get("hardware_profiles"))
+    _add_entries(cleaned.get("hardware_profile"))
+    dev_tel = cleaned.get("device_telemetry")
+    if isinstance(dev_tel, Mapping):
+        _add_entries(dev_tel.get("profiles"))
+
+    profiles: list[HardwareProfile] = []
+    for pid in dict.fromkeys(candidate_ids):
+        try:
+            profiles.append(hardware_registry.get_profile(pid))
+        except HardwareProfileNotFoundError:
+            continue
+    return profiles
+
+
+def _merge_prometheus_metrics_fallbacks(snapshots: list[Mapping[str, Any]]) -> dict[str, Any] | None:
+    """Merge any ``prometheus_metrics`` descriptors across snapshots as fallback metadata."""
+    profile_ids: list[str] = []
+    dev_by_key: dict[str, list[str]] = {key: [] for key in NEUTRAL_DEVICE_METRIC_PLACEHOLDERS}
+    agg_by_key: dict[str, list[str]] = {key: [] for key in NEUTRAL_DEVICE_METRIC_PLACEHOLDERS}
+    pod_by_key: dict[str, list[str]] = {}
+    saw_descriptor = False
+
+    for snap in snapshots:
+        pm = snap.get("prometheus_metrics")
+        if not isinstance(pm, Mapping):
+            continue
+        saw_descriptor = True
+        raw_profiles = pm.get("profiles")
+        if isinstance(raw_profiles, list):
+            for pid in raw_profiles:
+                if isinstance(pid, str) and pid.strip():
+                    profile_ids.append(pid.strip())
+        for src_map, target in ((pm.get("device"), dev_by_key), (pm.get("device_aggregated"), agg_by_key)):
+            if isinstance(src_map, Mapping):
+                for key in NEUTRAL_DEVICE_METRIC_PLACEHOLDERS:
+                    val = _valid_fallback_metric(src_map.get(key))
+                    if val is not None:
+                        target[key].extend(val.split(" | "))
+        raw_pod = pm.get("pod")
+        if isinstance(raw_pod, Mapping):
+            for k, v in raw_pod.items():
+                k_clean = _valid_pod_metric_key(k)
+                if k_clean is None:
+                    continue
+                if k_clean not in pod_by_key and len(pod_by_key) >= _MAX_POD_METRIC_ENTRIES:
+                    continue
+                v_clean = _valid_fallback_metric(v)
+                if v_clean is not None:
+                    pod_by_key.setdefault(k_clean, []).extend(v_clean.split(" | "))
+
+    if not saw_descriptor:
+        return None
+    return {
+        "profiles": list(dict.fromkeys(profile_ids)),
+        "device": {k: " | ".join(dict.fromkeys(vals)) for k, vals in dev_by_key.items() if vals},
+        "device_aggregated": {k: " | ".join(dict.fromkeys(vals)) for k, vals in agg_by_key.items() if vals},
+        "pod": {k: " | ".join(dict.fromkeys(vals)) for k, vals in pod_by_key.items() if vals},
+    }
+
+
 def sanitize_server_telemetry(server_telemetry: dict[str, Any] | None) -> dict[str, Any] | None:
     """Remove client runner pods, classify EPP pods, and fix phantom disaggregated topology."""
     if not isinstance(server_telemetry, Mapping) or not server_telemetry:
@@ -381,6 +724,10 @@ def sanitize_server_telemetry(server_telemetry: dict[str, Any] | None) -> dict[s
                     continue
                 if key_str in {"pod", "role", "node", "namespace"}:
                     entry[key_str] = v
+                elif key_str == "phase":
+                    clean_phase = _sanitize_spec_str(v)
+                    if clean_phase is not None:
+                        entry[key_str] = clean_phase
                 elif key_str in _PER_POD_INT_SPEC_KEYS:
                     clean_int = _sanitize_nonneg_int(v)
                     if clean_int is not None:
@@ -444,6 +791,15 @@ def sanitize_server_telemetry(server_telemetry: dict[str, Any] | None) -> dict[s
     if isinstance(raw_per_pod, list):
         cleaned["per_pod"] = cleaned_per_pod
 
+    known_pod_roles = {
+        str(p.get("pod") or ""): str(p.get("role") or "")
+        for p in cleaned_per_pod
+        if isinstance(p, Mapping) and p.get("pod")
+    }
+    raw_per_pod_series = cleaned.get("per_pod_series")
+    if isinstance(raw_per_pod_series, list):
+        cleaned["per_pod_series"] = sanitize_per_pod_series(raw_per_pod_series, known_pod_roles)
+
     raw_per_node = cleaned.get("per_node")
     if isinstance(raw_per_node, list):
         cleaned_per_node: list[dict[str, Any]] = []
@@ -461,6 +817,14 @@ def sanitize_server_telemetry(server_telemetry: dict[str, Any] | None) -> dict[s
                     clean_nics = _sanitize_nic_summary_list(v)
                     if clean_nics:
                         node_entry[key_str] = clean_nics
+                elif key_str == "numa_memory_bytes":
+                    clean_numa = _sanitize_numa_memory_bytes(v)
+                    if clean_numa:
+                        node_entry[key_str] = clean_numa
+                elif key_str == "devices":
+                    clean_devs = _sanitize_node_devices(v, topology_mode if isinstance(topology_mode, str) else None)
+                    if clean_devs:
+                        node_entry[key_str] = clean_devs
                 elif key_str in _PER_NODE_STRING_SPEC_KEYS:
                     clean_str = _sanitize_spec_str(v)
                     if clean_str is not None:
@@ -527,6 +891,43 @@ def sanitize_server_telemetry(server_telemetry: dict[str, Any] | None) -> dict[s
 
     if isinstance(cleaned.get("summary"), Mapping):
         cleaned["summary"] = {str(k): _clamp_stat_dict(v, str(k)) for k, v in cleaned["summary"].items()}
+
+    if isinstance(cleaned.get("router"), Mapping):
+        sanitized_router: dict[str, Any] = {}
+        for rk, rv in cleaned["router"].items():
+            rk_str = str(rk)
+            if _is_epp_ttft_latency_key(rk_str, router_prefix=False):
+                if isinstance(rv, Mapping):
+                    clean_stat = {str(sk): float(sv) for sk, sv in rv.items() if _is_valid_epp_ttft_ms(sv)}
+                    if clean_stat:
+                        sanitized_router[rk_str] = clean_stat
+                elif _is_valid_epp_ttft_ms(rv):
+                    sanitized_router[rk_str] = float(rv)
+            else:
+                sanitized_router[rk_str] = (
+                    _clamp_stat_dict(rv, rk_str) if isinstance(rv, Mapping) else _clamp_finite_metric(rk_str, rv)
+                )
+        cleaned["router"] = sanitized_router
+
+    if isinstance(cleaned.get("ttft_window_summary"), Mapping):
+        tws = copy.deepcopy(dict(cleaned["ttft_window_summary"]))
+        means_ms = tws.get("means_ms")
+        if (
+            isinstance(means_ms, dict)
+            and "epp_ttft" in means_ms
+            and not _is_valid_epp_ttft_ms(means_ms.get("epp_ttft"))
+        ):
+            means_ms.pop("epp_ttft", None)
+        quantiles_ms = tws.get("quantiles_ms")
+        if isinstance(quantiles_ms, dict) and isinstance(quantiles_ms.get("epp_ttft"), Mapping):
+            clean_epp_q = {
+                str(qk): float(qv) for qk, qv in quantiles_ms["epp_ttft"].items() if _is_valid_epp_ttft_ms(qv)
+            }
+            if clean_epp_q:
+                quantiles_ms["epp_ttft"] = clean_epp_q
+            else:
+                quantiles_ms.pop("epp_ttft", None)
+        cleaned["ttft_window_summary"] = tws
 
     if isinstance(raw_summary_by_role, Mapping):
         sanitized_sbr: dict[str, Any] = {}
@@ -613,6 +1014,13 @@ def sanitize_server_telemetry(server_telemetry: dict[str, Any] | None) -> dict[s
                 topology_mode if isinstance(topology_mode, str) else None,
             )
         cleaned["derived"] = derived
+
+    resolved_profiles = _resolve_hardware_profiles_from_telemetry(cleaned)
+    raw_pm = cleaned.get("prometheus_metrics")
+    cleaned["prometheus_metrics"] = build_prometheus_metrics_descriptor(
+        resolved_profiles,
+        fallback=raw_pm if isinstance(raw_pm, Mapping) else None,
+    )
 
     return cleaned
 
@@ -4387,6 +4795,52 @@ def _backfill_per_node(server_telemetry: dict[str, Any]) -> None:
                 alloc_count = sum(1 for item in node_pod_items if any(k in item for k in accel_keys))
         return node_pod_names, node_pod_items, roles, alloc_count
 
+    def _backfill_node_devices(
+        node_name: str,
+        node_pod_items: list[Mapping[str, Any]],
+    ) -> list[dict[str, Any]]:
+        pod_roles = {
+            str(item.get("pod") or "").strip(): norm
+            for item in node_pod_items
+            if str(item.get("pod") or "").strip()
+            and (norm := _normalize_serving_role(item.get("role"), topology_mode)) is not None
+        }
+        raw_devs: list[dict[str, Any]] = []
+        for dev in allocated_devices:
+            if str(dev.get("node") or "").strip() != node_name:
+                continue
+            pod_name = str(dev.get("pod") or "").strip()
+            if pod_name and (is_client_job_pod(pod_name) or is_epp_pod(pod_name, str(dev.get("role") or ""))):
+                continue
+            pci_bdf = _sanitize_spec_str(dev.get("pci_bdf"))
+            pci_norm = pci_bdf.lower() if pci_bdf else None
+            dev_id = _sanitize_spec_str(dev.get("device_id"))
+            dev_id_norm = (dev_id.lower() if dev_id else None) or pci_norm
+            if not dev_id_norm:
+                continue
+            entry: dict[str, Any] = {"device_id": dev_id_norm, "allocated": True}
+            if pci_norm:
+                entry["pci_bdf"] = pci_norm
+                dom = _extract_pci_domain(pci_norm)
+                if dom:
+                    entry["pci_domain"] = dom
+            model = _sanitize_spec_str(dev.get("model"))
+            if model:
+                entry["model"] = model
+            if pod_name:
+                entry["pod"] = pod_name
+            role = _normalize_serving_role(dev.get("role"), topology_mode) or (
+                pod_roles.get(pod_name) if pod_name else None
+            )
+            if role:
+                entry["role"] = role
+            for int_field in ("pci_link_gen", "pci_lanes", "numa_node"):
+                if dev.get(int_field) is not None:
+                    entry[int_field] = dev[int_field]
+            raw_devs.append(entry)
+        sanitized = _sanitize_node_devices(raw_devs, topology_mode if isinstance(topology_mode, str) else None)
+        return sorted(sanitized, key=lambda d: (str(d.get("pci_bdf") or ""), str(d.get("device_id") or "")))
+
     if len(nodes) == 1:
         node = nodes[0]
         node_pods, node_pod_items, roles, alloc_count = _node_pod_metadata(node)
@@ -4562,6 +5016,9 @@ def _backfill_per_node(server_telemetry: dict[str, Any]) -> None:
         }
         if backfill_nics:
             per_node_single["network_interfaces"] = backfill_nics
+        single_devices = _backfill_node_devices(node, node_pod_items)
+        if single_devices:
+            per_node_single["devices"] = single_devices
         server_telemetry["per_node"] = [per_node_single]
 
         if not isinstance(server_telemetry.get("per_node_series"), Mapping) or not server_telemetry.get(
@@ -4631,32 +5088,34 @@ def _backfill_per_node(server_telemetry: dict[str, Any]) -> None:
     for node_name in nodes:
         node_pods, node_pod_items, roles, alloc_count = _node_pod_metadata(node_name)
         pod_accel = _aggregate_pod_accel_stats(node_pod_items)
-        per_node_entries.append(
-            {
-                "node": node_name,
-                "roles": roles,
-                "pod_count": len(node_pods),
-                "pods": node_pods,
-                "allocated_accelerators": alloc_count,
-                "cpu_usage_percent": None,
-                "memory_used_bytes": None,
-                "memory_available_bytes": None,
-                "memory_total_bytes": None,
-                "memory_usage_percent": None,
-                "disk_read_bytes_per_second": None,
-                "disk_written_bytes_per_second": None,
-                "filesystem_avail_bytes": None,
-                "filesystem_size_bytes": None,
-                "network_receive_bytes_per_second": None,
-                "network_transmit_bytes_per_second": None,
-                "host_power_watts": None,
-                "gpu_utilization_percent": pod_accel["gpu_utilization_percent"],
-                "gpu_power_watts": pod_accel["gpu_power_watts"],
-                "gpu_temperature_celsius": pod_accel["gpu_temperature_celsius"],
-                "gpu_memory_used_bytes": pod_accel["gpu_memory_used_bytes"],
-                "gpu_memory_total_bytes": pod_accel["gpu_memory_total_bytes"],
-            }
-        )
+        node_devices = _backfill_node_devices(node_name, node_pod_items)
+        multi_entry: dict[str, Any] = {
+            "node": node_name,
+            "roles": roles,
+            "pod_count": len(node_pods),
+            "pods": node_pods,
+            "allocated_accelerators": alloc_count,
+            "cpu_usage_percent": None,
+            "memory_used_bytes": None,
+            "memory_available_bytes": None,
+            "memory_total_bytes": None,
+            "memory_usage_percent": None,
+            "disk_read_bytes_per_second": None,
+            "disk_written_bytes_per_second": None,
+            "filesystem_avail_bytes": None,
+            "filesystem_size_bytes": None,
+            "network_receive_bytes_per_second": None,
+            "network_transmit_bytes_per_second": None,
+            "host_power_watts": None,
+            "gpu_utilization_percent": pod_accel["gpu_utilization_percent"],
+            "gpu_power_watts": pod_accel["gpu_power_watts"],
+            "gpu_temperature_celsius": pod_accel["gpu_temperature_celsius"],
+            "gpu_memory_used_bytes": pod_accel["gpu_memory_used_bytes"],
+            "gpu_memory_total_bytes": pod_accel["gpu_memory_total_bytes"],
+        }
+        if node_devices:
+            multi_entry["devices"] = node_devices
+        per_node_entries.append(multi_entry)
     server_telemetry["per_node"] = per_node_entries
     if not isinstance(server_telemetry.get("per_node_series"), Mapping):
         server_telemetry["per_node_series"] = {}
@@ -4679,6 +5138,743 @@ def _integrate_rate_or_mean(
     if duration_s > 0.0 and _is_finite_nonneg(mean_rate):
         return max(0, round(float(mean_rate) * duration_s))
     return None
+
+
+def _reconcile_cache_config_summary_and_tokens(server_telemetry: dict[str, Any]) -> None:
+    """Propagate runtime KV offload activity and idempotently reconcile CPU/effective token capacities."""
+    summary = server_telemetry.get("summary")
+    summary_map = summary if isinstance(summary, Mapping) else {}
+    cpu_usage_stat = summary_map.get("cpu_cache_usage_percent")
+    offload_bps_stat = summary_map.get("kv_offload_bytes_per_second")
+    cpu_usage_active = isinstance(cpu_usage_stat, Mapping) and _positive_number(cpu_usage_stat.get("max")) is not None
+    offload_bps_active = (
+        isinstance(offload_bps_stat, Mapping) and _positive_number(offload_bps_stat.get("max")) is not None
+    )
+
+    raw_cc = server_telemetry.get("cache_config")
+    if not isinstance(raw_cc, Mapping) and not (cpu_usage_active or offload_bps_active):
+        return
+
+    cc = dict(raw_cc) if isinstance(raw_cc, Mapping) else {}
+    if cpu_usage_active or offload_bps_active:
+        cc["host_kv_configured"] = True
+    if _positive_number(cc.get("cpu_capacity_bytes")) is not None:
+        cc["host_kv_configured"] = True
+    if _positive_number(cc.get("nvme_capacity_bytes") or cc.get("disk_capacity_bytes")) is not None:
+        cc["nvme_kv_configured"] = True
+
+    block_size = _positive_number(cc.get("block_size"))
+    num_cpu_blocks = _positive_number(cc.get("num_cpu_blocks"))
+    cpu_bytes = _positive_number(cc.get("cpu_capacity_bytes"))
+    hbm_bytes = _positive_number(cc.get("hbm_capacity_bytes"))
+    hbm_tokens = _positive_number(cc.get("hbm_capacity_tokens"))
+    kv_bytes_per_tok = _positive_number(cc.get("kv_bytes_per_token"))
+
+    if _positive_number(cc.get("cpu_capacity_tokens")) is None:
+        if num_cpu_blocks is not None and block_size is not None:
+            cc["cpu_capacity_tokens"] = round(num_cpu_blocks * block_size)
+        elif cpu_bytes is not None:
+            if hbm_bytes is not None and hbm_tokens is not None:
+                cc["cpu_capacity_tokens"] = round(cpu_bytes * (hbm_tokens / hbm_bytes))
+            elif kv_bytes_per_tok is not None:
+                cc["cpu_capacity_tokens"] = round(cpu_bytes / kv_bytes_per_tok)
+
+    cpu_tokens = _positive_number(cc.get("cpu_capacity_tokens"))
+    nvme_tokens = _positive_number(cc.get("nvme_capacity_tokens") or cc.get("disk_capacity_tokens"))
+    total_eff_tokens = (hbm_tokens or 0.0) + (cpu_tokens or 0.0) + (nvme_tokens or 0.0)
+    if total_eff_tokens > 0.0:
+        cc["effective_capacity_tokens"] = round(total_eff_tokens)
+
+    server_telemetry["cache_config"] = cc
+    derived = server_telemetry.get("derived")
+    if isinstance(derived, dict):
+        if cpu_tokens is not None:
+            derived["cpu_capacity_tokens"] = int(cpu_tokens) if cpu_tokens.is_integer() else round(cpu_tokens)
+        if total_eff_tokens > 0.0:
+            derived["effective_capacity_tokens"] = cc["effective_capacity_tokens"]
+
+
+_POD_ROLE_SUFFIX_RE = re.compile(
+    r"-(?:prefill|decode|encode|worker|model-server|serving)(?:-[a-z0-9]+)*$",
+    re.IGNORECASE,
+)
+_POD_REPLICA_HASH_RE = re.compile(r"-\d+-[0-9a-f]{6,}$", re.IGNORECASE)
+_POD_K8S_RS_HASH_RE = re.compile(r"-[a-z0-9]{4,10}-[a-z0-9]{3,6}$", re.IGNORECASE)
+_POD_STS_ORDINAL_RE = re.compile(r"-\d+$")
+_SIDECAR_CONTAINER_NAMES = frozenset({"epp", "envoy-proxy", "routing-proxy", "kube-rbac-proxy", "istio-proxy"})
+
+
+def _derive_pod_deployment_prefixes(per_pod: object) -> list[str]:
+    """Derive candidate deployment/workload names from observed non-EPP serving pod names."""
+    prefixes: list[str] = []
+    seen: set[str] = set()
+    if not isinstance(per_pod, list):
+        return prefixes
+    for item in per_pod:
+        if not isinstance(item, Mapping):
+            continue
+        pod_name = str(item.get("pod") or "").strip()
+        role = str(item.get("role") or "").strip()
+        if not pod_name or is_client_job_pod(pod_name) or is_epp_pod(pod_name, role):
+            continue
+        stripped = _POD_ROLE_SUFFIX_RE.sub("", pod_name)
+        for candidate in (
+            pod_name,
+            stripped,
+            _POD_REPLICA_HASH_RE.sub("", stripped),
+            _POD_K8S_RS_HASH_RE.sub("", stripped),
+            _POD_STS_ORDINAL_RE.sub("", stripped),
+        ):
+            clean = candidate.strip("-")
+            if clean and clean not in seen:
+                seen.add(clean)
+                prefixes.append(clean)
+    return prefixes
+
+
+def _extract_manifest_yaml_texts(payload: object) -> list[str]:
+    """Extract YAML/JSON Kubernetes manifest documents from a deployment artifact payload."""
+    texts: list[str] = []
+    if isinstance(payload, str):
+        stripped = payload.strip()
+        if not stripped:
+            return texts
+        if stripped.startswith(("{", "[")):
+            try:
+                parsed = json.loads(stripped)
+            except ValueError:
+                parsed = None
+            if isinstance(parsed, Mapping):
+                nested = _extract_manifest_yaml_texts(parsed)
+                if nested:
+                    return nested
+        texts.append(stripped)
+        return texts
+    if isinstance(payload, Mapping):
+        official_guide = payload.get("officialGuide")
+        if isinstance(official_guide, Mapping):
+            rendered = official_guide.get("renderedManifest")
+            if isinstance(rendered, str) and rendered.strip():
+                texts.append(rendered.strip())
+        for key in ("renderedManifest", "manifest", "yaml", "rendered_manifest"):
+            val = payload.get(key)
+            if isinstance(val, str) and val.strip():
+                texts.append(val.strip())
+        if payload.get("kind") and isinstance(payload.get("spec"), Mapping):
+            texts.append(yaml.safe_dump(dict(payload), sort_keys=False))
+    return texts
+
+
+def _nonneg_int_or_default(raw: object, default: int = 1) -> int:
+    if isinstance(raw, bool):
+        return default
+    if isinstance(raw, (int, float)) and math.isfinite(raw) and raw >= 0:
+        return int(raw)
+    if isinstance(raw, str):
+        try:
+            parsed = float(raw.strip())
+        except ValueError:
+            return default
+        if math.isfinite(parsed) and parsed >= 0:
+            return int(parsed)
+    return default
+
+
+def _infer_manifest_role(name: str, labels: Mapping[str, Any]) -> str:
+    label_role = str(labels.get("llm-d.ai/role") or "").strip().lower()
+    if label_role in {"prefill", "decode", "encode", "epp", "router"}:
+        return label_role
+    lowered = name.lower()
+    for role in ("prefill", "decode", "encode"):
+        if role in lowered:
+            return role
+    return "worker"
+
+
+def _iter_workload_roles_from_yaml(yaml_text: str) -> list[dict[str, Any]]:
+    """Extract serving workload role entries from Kubernetes YAML manifest text."""
+    entries: list[dict[str, Any]] = []
+    try:
+        docs = [doc for doc in yaml.safe_load_all(yaml_text) if isinstance(doc, Mapping)]
+    except yaml.YAMLError:
+        return entries
+
+    for doc in docs:
+        kind = str(doc.get("kind") or "").strip()
+        metadata = doc.get("metadata") if isinstance(doc.get("metadata"), Mapping) else {}
+        doc_name = str(metadata.get("name") or "").strip()
+        doc_labels = metadata.get("labels") if isinstance(metadata.get("labels"), Mapping) else {}
+        spec = doc.get("spec") if isinstance(doc.get("spec"), Mapping) else {}
+
+        if kind in {"Deployment", "StatefulSet", "ReplicaSet", "DaemonSet"}:
+            template = spec.get("template") if isinstance(spec.get("template"), Mapping) else {}
+            tpl_meta = template.get("metadata") if isinstance(template.get("metadata"), Mapping) else {}
+            tpl_labels = tpl_meta.get("labels") if isinstance(tpl_meta.get("labels"), Mapping) else {}
+            labels = {**doc_labels, **tpl_labels}
+            pod_spec = template.get("spec") if isinstance(template.get("spec"), Mapping) else {}
+            replicas = 1 if kind == "DaemonSet" else _nonneg_int_or_default(spec.get("replicas"), 1)
+            role = _infer_manifest_role(doc_name, labels)
+            if not (
+                is_client_job_pod(doc_name)
+                or is_epp_pod(doc_name, role)
+                or str(labels.get("llm-d.ai/igw-mode") or "").strip() == "llm-d-router-gateway"
+            ):
+                entries.append(
+                    {"name": doc_name, "role": role, "replicas": replicas, "pod_spec": pod_spec, "labels": labels}
+                )
+        elif kind == "Pod":
+            role = _infer_manifest_role(doc_name, doc_labels)
+            if not (is_client_job_pod(doc_name) or is_epp_pod(doc_name, role)):
+                entries.append({"name": doc_name, "role": role, "replicas": 1, "pod_spec": spec, "labels": doc_labels})
+        elif kind == "LeaderWorkerSet":
+            replicas = _nonneg_int_or_default(spec.get("replicas"), 1)
+            lwt = spec.get("leaderWorkerTemplate") if isinstance(spec.get("leaderWorkerTemplate"), Mapping) else {}
+            lwt_size = max(1, _nonneg_int_or_default(lwt.get("size"), 1))
+            leader_tpl = lwt.get("leaderTemplate") if isinstance(lwt.get("leaderTemplate"), Mapping) else {}
+            worker_tpl = lwt.get("workerTemplate") if isinstance(lwt.get("workerTemplate"), Mapping) else {}
+            worker_meta = worker_tpl.get("metadata") if isinstance(worker_tpl.get("metadata"), Mapping) else {}
+            worker_labels = worker_meta.get("labels") if isinstance(worker_meta.get("labels"), Mapping) else {}
+            labels = {**doc_labels, **worker_labels}
+            pod_spec = worker_tpl.get("spec") if isinstance(worker_tpl.get("spec"), Mapping) else {}
+            role = _infer_manifest_role(doc_name, labels)
+            has_leader = bool(leader_tpl.get("spec"))
+            leader_spec = leader_tpl.get("spec") if isinstance(leader_tpl.get("spec"), Mapping) else {}
+            if has_leader and leader_spec.get("containers"):
+                entries.append(
+                    {"name": doc_name, "role": role, "replicas": replicas, "pod_spec": leader_spec, "labels": labels}
+                )
+                worker_replicas = replicas * max(0, lwt_size - 1)
+            else:
+                worker_replicas = replicas * lwt_size
+            if pod_spec and worker_replicas > 0:
+                entries.append(
+                    {
+                        "name": doc_name,
+                        "role": role,
+                        "replicas": worker_replicas,
+                        "pod_spec": pod_spec,
+                        "labels": labels,
+                    }
+                )
+        elif kind == "DisaggregatedSet":
+            slices = max(1, _nonneg_int_or_default(spec.get("slices"), 1))
+            raw_roles = spec.get("roles") if isinstance(spec.get("roles"), list) else []
+            for role_entry in raw_roles:
+                if not isinstance(role_entry, Mapping):
+                    continue
+                role_name = str(role_entry.get("name") or "").strip()
+                role_meta = role_entry.get("metadata") if isinstance(role_entry.get("metadata"), Mapping) else {}
+                role_labels = role_meta.get("labels") if isinstance(role_meta.get("labels"), Mapping) else {}
+                role_spec = role_entry.get("spec") if isinstance(role_entry.get("spec"), Mapping) else {}
+                lwt = (
+                    role_spec.get("leaderWorkerTemplate")
+                    if isinstance(role_spec.get("leaderWorkerTemplate"), Mapping)
+                    else {}
+                )
+                lwt_size = max(1, _nonneg_int_or_default(lwt.get("size"), 1))
+                worker_tpl = lwt.get("workerTemplate") if isinstance(lwt.get("workerTemplate"), Mapping) else {}
+                worker_meta = worker_tpl.get("metadata") if isinstance(worker_tpl.get("metadata"), Mapping) else {}
+                worker_labels = worker_meta.get("labels") if isinstance(worker_meta.get("labels"), Mapping) else {}
+                labels = {**doc_labels, **role_labels, **worker_labels}
+                pod_spec = worker_tpl.get("spec") if isinstance(worker_tpl.get("spec"), Mapping) else {}
+                role = _infer_manifest_role(role_name or doc_name, labels)
+                replicas = _nonneg_int_or_default(role_spec.get("replicas"), 1) * slices * lwt_size
+                if pod_spec and not (is_client_job_pod(doc_name) or is_epp_pod(doc_name, role)):
+                    entries.append(
+                        {"name": doc_name, "role": role, "replicas": replicas, "pod_spec": pod_spec, "labels": labels}
+                    )
+    return entries
+
+
+def _inspect_container_kv_capacity(container: Mapping[str, Any]) -> tuple[float, float, bool, bool]:
+    """Extract per-replica (cpu_bytes, nvme_bytes, host_configured, nvme_configured) from a container spec."""
+    cpu_bytes = 0.0
+    nvme_bytes = 0.0
+    host_configured = False
+    nvme_configured = False
+
+    tokens = _tokenize_container_args(container)
+    idx = 0
+    while idx < len(tokens):
+        tok = tokens[idx]
+        kv_transfer_raw: str | None = None
+        cpu_offload_raw: str | None = None
+        swap_space_raw: str | None = None
+        kv_offload_size_raw: str | None = None
+        kv_offload_backend_raw: str | None = None
+
+        if tok == "--kv-transfer-config" and idx + 1 < len(tokens):
+            kv_transfer_raw = tokens[idx + 1]
+            idx += 1
+        elif tok.startswith("--kv-transfer-config="):
+            kv_transfer_raw = tok.split("=", 1)[1].strip()
+        elif tok == "--cpu-offload-gb" and idx + 1 < len(tokens):
+            cpu_offload_raw = tokens[idx + 1]
+            idx += 1
+        elif tok.startswith("--cpu-offload-gb="):
+            cpu_offload_raw = tok.split("=", 1)[1].strip()
+        elif tok == "--swap-space" and idx + 1 < len(tokens):
+            swap_space_raw = tokens[idx + 1]
+            idx += 1
+        elif tok.startswith("--swap-space="):
+            swap_space_raw = tok.split("=", 1)[1].strip()
+        elif tok == "--kv-offloading-size" and idx + 1 < len(tokens):
+            kv_offload_size_raw = tokens[idx + 1]
+            idx += 1
+        elif tok.startswith("--kv-offloading-size="):
+            kv_offload_size_raw = tok.split("=", 1)[1].strip()
+        elif tok == "--kv-offloading-backend" and idx + 1 < len(tokens):
+            kv_offload_backend_raw = tokens[idx + 1]
+            idx += 1
+        elif tok.startswith("--kv-offloading-backend="):
+            kv_offload_backend_raw = tok.split("=", 1)[1].strip()
+
+        if kv_transfer_raw:
+            try:
+                parsed_transfer = json.loads(kv_transfer_raw)
+            except (TypeError, ValueError):
+                parsed_transfer = None
+            if isinstance(parsed_transfer, Mapping):
+                c_bytes, d_bytes, c_cfg, d_cfg = _inspect_kv_transfer_config(parsed_transfer)
+                cpu_bytes += c_bytes
+                nvme_bytes += d_bytes
+                host_configured = host_configured or c_cfg
+                nvme_configured = nvme_configured or d_cfg
+        if cpu_offload_raw is not None:
+            gib = _positive_number(cpu_offload_raw)
+            if gib is not None:
+                cpu_bytes += round(gib * (1024**3))
+                host_configured = True
+        if swap_space_raw is not None:
+            gib = _positive_number(swap_space_raw)
+            if gib is not None:
+                cpu_bytes += round(gib * (1024**3))
+                host_configured = True
+        if kv_offload_size_raw is not None:
+            raw_size = _positive_number(kv_offload_size_raw)
+            if raw_size is not None:
+                cpu_bytes += round(raw_size * (1024**3)) if raw_size <= 1048576 else round(raw_size)
+                host_configured = True
+        if kv_offload_backend_raw is not None:
+            backend_clean = kv_offload_backend_raw.strip().lower()
+            if backend_clean and backend_clean not in {"none", "null"}:
+                host_configured = True
+        idx += 1
+
+    env_entries = container.get("env") or []
+    if isinstance(env_entries, list):
+        for env_entry in env_entries:
+            if not isinstance(env_entry, Mapping):
+                continue
+            env_name = str(env_entry.get("name") or "").strip()
+            env_val = env_entry.get("value")
+            if env_name == "LMCACHE_MAX_LOCAL_CPU_SIZE":
+                gib = _positive_number(env_val)
+                if gib is not None:
+                    cpu_bytes += round(gib * (1024**3))
+                    host_configured = True
+            elif env_name == "LMCACHE_LOCAL_DISK":
+                if isinstance(env_val, str) and env_val.strip():
+                    nvme_configured = True
+            elif env_name == "LMCACHE_MAX_LOCAL_DISK_SIZE":
+                gib = _positive_number(env_val)
+                if gib is not None:
+                    nvme_bytes += round(gib * (1024**3))
+                    nvme_configured = True
+
+    return cpu_bytes, nvme_bytes, host_configured, nvme_configured
+
+
+def _count_active_replicas_for_role(
+    doc_name: str,
+    role: str,
+    manifest_replicas: int,
+    worker_pods: list[tuple[str, str]],
+    *,
+    single_deployment: bool,
+) -> int:
+    """Count active non-EPP worker pods matching a manifest workload role, falling back to manifest replicas."""
+    if not worker_pods:
+        return manifest_replicas
+    if doc_name:
+        prefixed = [item for item in worker_pods if item[0] == doc_name or item[0].startswith(f"{doc_name}-")]
+        scoped = prefixed if prefixed else (worker_pods if single_deployment else [])
+    else:
+        scoped = worker_pods
+    if not scoped:
+        return manifest_replicas
+    if role in {"prefill", "decode", "encode"}:
+        matched = [item for item in scoped if item[1] == role]
+        if matched:
+            return len(matched)
+        if any(item[1] in {"prefill", "decode", "encode"} for item in scoped):
+            return 0
+        return manifest_replicas
+    return len(scoped)
+
+
+def _load_local_deployment_manifests(
+    task: SimulationTask | None,
+    server_telemetry: Mapping[str, Any],
+    *,
+    session_factory: Any = None,
+) -> list[str]:
+    """Read-only lookup of persisted Kubernetes deployment manifests in the local Lens database."""
+    try:
+        from sqlalchemy import select
+
+        from llm_d_lens.db.engine import get_session_factory
+        from llm_d_lens.db.models.deployment_batch import DeploymentRunRow
+        from llm_d_lens.db.models.deployment_evidence import DeploymentExecutionRow
+        from llm_d_lens.db.models.deployment_job import DeploymentCaseRow
+        from llm_d_lens.db.models.model_service_member import ModelServiceMemberRow
+    except Exception:
+        return []
+
+    factory = session_factory
+    if factory is None:
+        try:
+            factory = get_session_factory()
+        except Exception:
+            return []
+
+    exec_ids: list[str] = []
+    seen_exec: set[str] = set()
+
+    def _add_exec_id(raw_id: object) -> None:
+        val = str(raw_id or "").strip()
+        if val and val not in seen_exec:
+            seen_exec.add(val)
+            exec_ids.append(val)
+
+    cluster_id = (getattr(task, "endpoint_cluster_id", None) if task is not None else None) or server_telemetry.get(
+        "cluster_id"
+    )
+    namespace = (
+        (getattr(task, "endpoint_namespace", None) if task is not None else None)
+        or server_telemetry.get("namespace")
+        or next(
+            (
+                str(p.get("namespace")).strip()
+                for p in (server_telemetry.get("per_pod") or ())
+                if isinstance(p, Mapping) and str(p.get("namespace") or "").strip()
+            ),
+            None,
+        )
+    )
+    deployment_name = getattr(task, "endpoint_deployment_name", None) if task is not None else None
+    msg_id = getattr(task, "model_service_group_id", None) if task is not None else None
+
+    _add_exec_id(getattr(task, "endpoint_deployment_execution_id", None) if task is not None else None)
+
+    manifests: list[str] = []
+    seen_hashes: set[str] = set()
+
+    def _record_artifacts(artifacts: object, rendered_payload: object = None) -> None:
+        extracted_any = False
+        if isinstance(artifacts, list):
+            for artifact in artifacts:
+                if not isinstance(artifact, Mapping):
+                    continue
+                for text in _extract_manifest_yaml_texts(artifact.get("content")):
+                    digest = hashlib.sha256(text.encode("utf-8")).hexdigest()
+                    if digest not in seen_hashes:
+                        seen_hashes.add(digest)
+                        manifests.append(text)
+                    extracted_any = True
+        if not extracted_any and isinstance(rendered_payload, Mapping):
+            for text in _extract_manifest_yaml_texts(rendered_payload):
+                digest = hashlib.sha256(text.encode("utf-8")).hexdigest()
+                if digest not in seen_hashes:
+                    seen_hashes.add(digest)
+                    manifests.append(text)
+
+    try:
+        with factory() as session:
+            if msg_id:
+                member_rows = session.scalars(
+                    select(ModelServiceMemberRow).where(ModelServiceMemberRow.group_id == msg_id)
+                ).all()
+                cluster_rows = [
+                    row for row in member_rows if not (cluster_id and row.cluster_id and row.cluster_id != cluster_id)
+                ]
+                non_disabled = [row for row in cluster_rows if str(row.status or "").lower() != "disabled"]
+                weighted = [row for row in non_disabled if (row.weight or 0) > 0]
+                chosen = weighted or non_disabled or cluster_rows
+                for row in chosen:
+                    _add_exec_id(row.execution_id)
+
+            if not exec_ids and namespace:
+                ns_stmt = select(ModelServiceMemberRow).where(ModelServiceMemberRow.target_namespace == namespace)
+                if cluster_id:
+                    ns_stmt = ns_stmt.where(ModelServiceMemberRow.cluster_id == cluster_id)
+                for row in session.scalars(ns_stmt).all():
+                    if str(row.status or "").lower() != "disabled":
+                        _add_exec_id(row.execution_id)
+
+            if exec_ids:
+                job_rows = session.scalars(
+                    select(DeploymentCaseRow).where(
+                        DeploymentCaseRow.evidence_id.in_(exec_ids) | DeploymentCaseRow.id.in_(exec_ids)
+                    )
+                ).all()
+                seen_exec_manifests: set[str] = set()
+                for job in job_rows:
+                    before = len(manifests)
+                    _record_artifacts(job.create_request_configuration_artifacts)
+                    if len(manifests) > before and job.evidence_id:
+                        seen_exec_manifests.add(str(job.evidence_id))
+                missing_exec_ids = [eid for eid in exec_ids if eid not in seen_exec_manifests]
+                if missing_exec_ids:
+                    ev_rows = session.scalars(
+                        select(DeploymentExecutionRow).where(DeploymentExecutionRow.evidence_id.in_(missing_exec_ids))
+                    ).all()
+                    for ev in ev_rows:
+                        _record_artifacts(ev.configuration_artifacts, ev.artifact_rendered_payload_value)
+
+            if not manifests and (namespace or deployment_name):
+                pod_prefixes = set(_derive_pod_deployment_prefixes(server_telemetry.get("per_pod")))
+                if namespace:
+                    ev_fallback_rows = session.scalars(
+                        select(DeploymentExecutionRow)
+                        .where(DeploymentExecutionRow.namespace == namespace)
+                        .order_by(DeploymentExecutionRow.updated_at.desc(), DeploymentExecutionRow.created_at.desc())
+                        .limit(50)
+                    ).all()
+                    for ev in ev_fallback_rows:
+                        prov = ev.provenance if isinstance(ev.provenance, Mapping) else {}
+                        prov_name = str(prov.get("deployment_name") or "").strip()
+                        name_matches = bool(deployment_name and prov_name == deployment_name)
+                        if not name_matches and pod_prefixes:
+                            for text in (
+                                t
+                                for art in (ev.configuration_artifacts or [])
+                                if isinstance(art, Mapping)
+                                for t in _extract_manifest_yaml_texts(art.get("content"))
+                            ):
+                                roles = _iter_workload_roles_from_yaml(text)
+                                if any(r["name"] in pod_prefixes for r in roles):
+                                    name_matches = True
+                                    break
+                        if name_matches or (not pod_prefixes and not deployment_name):
+                            _record_artifacts(ev.configuration_artifacts, ev.artifact_rendered_payload_value)
+                            if manifests:
+                                break
+                if not manifests:
+                    candidate_jobs = session.scalars(
+                        select(DeploymentCaseRow)
+                        .outerjoin(DeploymentRunRow, DeploymentCaseRow.batch_id == DeploymentRunRow.id)
+                        .order_by(
+                            DeploymentRunRow.created_at.desc(),
+                            DeploymentCaseRow.ordinal.desc(),
+                            DeploymentCaseRow.attempt.desc(),
+                            DeploymentCaseRow.id.desc(),
+                        )
+                        .limit(50)
+                    ).all()
+                    for job in candidate_jobs:
+                        raw_prov = job.create_request_provenance
+                        prov = raw_prov if isinstance(raw_prov, Mapping) else {}
+                        prov_ns = str(prov.get("target_namespace") or "").strip()
+                        prov_name = str(prov.get("deployment_name") or "").strip()
+                        if namespace and prov_ns and prov_ns != namespace:
+                            continue
+                        name_matches = bool(deployment_name and prov_name == deployment_name)
+                        if not name_matches and pod_prefixes:
+                            for text in (
+                                t
+                                for art in (job.create_request_configuration_artifacts or [])
+                                if isinstance(art, Mapping)
+                                for t in _extract_manifest_yaml_texts(art.get("content"))
+                            ):
+                                roles = _iter_workload_roles_from_yaml(text)
+                                if any(r["name"] in pod_prefixes for r in roles):
+                                    name_matches = True
+                                    break
+                        if name_matches or (
+                            namespace and prov_ns == namespace and not pod_prefixes and not deployment_name
+                        ):
+                            _record_artifacts(job.create_request_configuration_artifacts)
+                            if manifests:
+                                break
+    except Exception:
+        logger.debug("Local deployment manifest lookup skipped", exc_info=True)
+        return []
+
+    return manifests
+
+
+def needs_local_cache_config_enrichment(server_telemetry: Mapping[str, Any] | None) -> bool:
+    """Return True when ``cache_config`` is missing explicit CPU or local-storage KV capacity metadata."""
+    if not isinstance(server_telemetry, Mapping) or server_telemetry.get("status") == "unavailable":
+        return False
+    cc = server_telemetry.get("cache_config")
+    if not isinstance(cc, Mapping):
+        return True
+    has_cpu_bytes = _positive_number(cc.get("cpu_capacity_bytes")) is not None
+    has_disk_explicit = "nvme_capacity_bytes" in cc or "disk_capacity_bytes" in cc
+    has_source = bool(cc.get("cpu_capacity_source"))
+    if (
+        has_source
+        and (has_cpu_bytes or cc.get("cpu_capacity_source") == "local_deployment_manifest")
+        and has_disk_explicit
+    ):
+        return False
+    return not has_cpu_bytes or not has_disk_explicit or not has_source
+
+
+def enrich_cache_config_from_local_deployment(
+    server_telemetry: dict[str, Any],
+    task: SimulationTask | None = None,
+    *,
+    session_factory: Any = None,
+) -> dict[str, Any]:
+    """Read-only enrichment of ``cache_config`` from persisted local Lens deployment manifests."""
+    if not isinstance(server_telemetry, dict) or server_telemetry.get("status") == "unavailable":
+        return server_telemetry
+
+    _reconcile_cache_config_summary_and_tokens(server_telemetry)
+    if not needs_local_cache_config_enrichment(server_telemetry):
+        return server_telemetry
+
+    manifests = _load_local_deployment_manifests(task, server_telemetry, session_factory=session_factory)
+    if not manifests:
+        return server_telemetry
+
+    workload_entries: list[dict[str, Any]] = []
+    for yaml_text in manifests:
+        workload_entries.extend(_iter_workload_roles_from_yaml(yaml_text))
+    if not workload_entries:
+        return server_telemetry
+
+    worker_pods: list[tuple[str, str]] = []
+    for pod_entry in server_telemetry.get("per_pod") or []:
+        if not isinstance(pod_entry, Mapping):
+            continue
+        pod_name = str(pod_entry.get("pod") or "").strip()
+        role = str(pod_entry.get("role") or "").strip().lower()
+        if not pod_name or is_client_job_pod(pod_name) or is_epp_pod(pod_name, role):
+            continue
+        eff_role = _infer_manifest_role(pod_name, {"llm-d.ai/role": role})
+        worker_pods.append((pod_name, eff_role))
+    if not worker_pods:
+        cc_existing = server_telemetry.get("cache_config")
+        if isinstance(cc_existing, Mapping):
+            seen_eng_pods: set[str] = set()
+            for eng in cc_existing.get("engines") or []:
+                if not isinstance(eng, Mapping):
+                    continue
+                pod_name = str(eng.get("pod") or "").strip()
+                if not pod_name or pod_name in seen_eng_pods or is_client_job_pod(pod_name) or is_epp_pod(pod_name):
+                    continue
+                seen_eng_pods.add(pod_name)
+                worker_pods.append((pod_name, _infer_manifest_role(pod_name, {})))
+
+    distinct_doc_names = {entry["name"] for entry in workload_entries if entry.get("name")}
+    single_deployment = len(distinct_doc_names) <= 1
+
+    total_cpu_bytes = 0.0
+    total_nvme_bytes = 0.0
+    total_replicas = 0
+    cpu_replicas = 0
+    positive_per_replica_cpu_values: list[int] = []
+    any_host_configured = False
+    any_nvme_configured = False
+
+    for entry in workload_entries:
+        pod_spec = entry["pod_spec"]
+        containers = pod_spec.get("containers") if isinstance(pod_spec, Mapping) else None
+        if not isinstance(containers, list):
+            continue
+        per_rep_cpu = 0.0
+        per_rep_nvme = 0.0
+        role_host_cfg = False
+        role_nvme_cfg = False
+        has_serving_container = False
+        for container in containers:
+            if not isinstance(container, Mapping):
+                continue
+            cname = str(container.get("name") or "").strip().lower()
+            if cname in _SIDECAR_CONTAINER_NAMES:
+                continue
+            has_serving_container = True
+            c_bytes, d_bytes, c_cfg, d_cfg = _inspect_container_kv_capacity(container)
+            per_rep_cpu += c_bytes
+            per_rep_nvme += d_bytes
+            role_host_cfg = role_host_cfg or c_cfg
+            role_nvme_cfg = role_nvme_cfg or d_cfg
+        if not has_serving_container:
+            continue
+
+        replicas = _count_active_replicas_for_role(
+            str(entry.get("name") or ""),
+            str(entry.get("role") or "worker"),
+            int(entry.get("replicas") or 0),
+            worker_pods,
+            single_deployment=single_deployment,
+        )
+        if replicas <= 0:
+            continue
+        total_replicas += replicas
+        total_cpu_bytes += per_rep_cpu * replicas
+        total_nvme_bytes += per_rep_nvme * replicas
+        if per_rep_cpu > 0:
+            cpu_replicas += replicas
+            positive_per_replica_cpu_values.append(round(per_rep_cpu))
+        any_host_configured = any_host_configured or role_host_cfg
+        any_nvme_configured = any_nvme_configured or role_nvme_cfg
+
+    if total_replicas <= 0:
+        return server_telemetry
+
+    raw_cc = server_telemetry.get("cache_config")
+    cc = dict(raw_cc or {}) if isinstance(raw_cc, Mapping) else {}
+    existing_cpu = _positive_number(cc.get("cpu_capacity_bytes"))
+    uniform_cpu = (
+        positive_per_replica_cpu_values[0]
+        if positive_per_replica_cpu_values
+        and all(val == positive_per_replica_cpu_values[0] for val in positive_per_replica_cpu_values)
+        else None
+    )
+
+    if existing_cpu is None:
+        cpu_total_int = round(total_cpu_bytes)
+        cc["cpu_capacity_bytes"] = cpu_total_int
+        cc["cpu_capacity_source"] = "local_deployment_manifest"
+        if cpu_total_int > 0:
+            cc["host_kv_configured"] = True
+            if (
+                uniform_cpu is not None
+                and uniform_cpu > 0
+                and cpu_replicas > 0
+                and uniform_cpu * cpu_replicas == cpu_total_int
+            ):
+                cc["cpu_capacity_per_replica_bytes"] = uniform_cpu
+                cc["cpu_capacity_replica_count"] = cpu_replicas
+        elif any_host_configured:
+            cc["host_kv_configured"] = True
+    else:
+        if not cc.get("cpu_capacity_source"):
+            cc["cpu_capacity_source"] = str(cc.get("source") or "prometheus")
+        if (
+            cc.get("cpu_capacity_per_replica_bytes") is None
+            and uniform_cpu is not None
+            and uniform_cpu > 0
+            and cpu_replicas > 0
+            and uniform_cpu * cpu_replicas == round(existing_cpu)
+        ):
+            cc["cpu_capacity_per_replica_bytes"] = uniform_cpu
+            cc["cpu_capacity_replica_count"] = cpu_replicas
+
+    if "nvme_capacity_bytes" not in cc and "disk_capacity_bytes" not in cc:
+        nvme_total_int = round(total_nvme_bytes)
+        cc["nvme_capacity_bytes"] = nvme_total_int
+        cc["disk_capacity_bytes"] = nvme_total_int
+        cc["nvme_kv_configured"] = bool(nvme_total_int > 0 or any_nvme_configured)
+
+    server_telemetry["cache_config"] = cc
+    _reconcile_cache_config_summary_and_tokens(server_telemetry)
+    return server_telemetry
 
 
 def _enrich_server_telemetry(
@@ -4712,7 +5908,7 @@ def _enrich_server_telemetry(
             ts = datetime.fromisoformat(ts_str.replace("Z", "+00:00")).timestamp()
         except ValueError:
             continue
-        if isinstance(pt.get("gpu_power_watts"), (int, float)):
+        if _is_finite_nonneg(pt.get("gpu_power_watts")):
             accel_samples.append((ts, float(pt["gpu_power_watts"])))
         if isinstance(pt.get("host_power_watts"), (int, float)):
             host_samples.append((ts, float(pt["host_power_watts"])))
@@ -4738,6 +5934,53 @@ def _enrich_server_telemetry(
         summary["kv_blocks_evicted_per_minute"] = evict_summary
         server_telemetry["summary"] = summary
 
+    if not accel_samples and isinstance(server_telemetry.get("per_node_series"), Mapping):
+        node_pwr_by_ts: dict[float, float] = {}
+        for n_pts in server_telemetry["per_node_series"].values():
+            if not isinstance(n_pts, list):
+                continue
+            for n_pt in n_pts:
+                if not isinstance(n_pt, Mapping):
+                    continue
+                n_ts_str = n_pt.get("timestamp")
+                n_pwr = n_pt.get("gpu_power_watts")
+                if not n_ts_str or not _is_finite_nonneg(n_pwr):
+                    continue
+                try:
+                    n_ts = datetime.fromisoformat(str(n_ts_str).replace("Z", "+00:00")).timestamp()
+                except ValueError:
+                    continue
+                node_pwr_by_ts[n_ts] = node_pwr_by_ts.get(n_ts, 0.0) + float(n_pwr)
+        if node_pwr_by_ts:
+            accel_samples = sorted(node_pwr_by_ts.items())
+
+    summary_gpu_power = summary.get("gpu_power_watts") if isinstance(summary.get("gpu_power_watts"), Mapping) else {}
+    accel_avg_power = _finite_float(summary_gpu_power.get("mean"))
+    accel_peak_power = _finite_float(summary_gpu_power.get("max"))
+    if accel_avg_power is None and accel_samples:
+        accel_avg_power = round(sum(w for _, w in accel_samples) / len(accel_samples), 4)
+    if accel_peak_power is None and accel_samples:
+        accel_peak_power = round(max(w for _, w in accel_samples), 4)
+    if (accel_avg_power is None or accel_peak_power is None) and isinstance(server_telemetry.get("per_node"), list):
+        node_means = [
+            float(n["gpu_power_watts"]["mean"])
+            for n in server_telemetry["per_node"]
+            if isinstance(n, Mapping)
+            and isinstance(n.get("gpu_power_watts"), Mapping)
+            and _is_finite_nonneg(n["gpu_power_watts"].get("mean"))
+        ]
+        node_maxes = [
+            float(n["gpu_power_watts"]["max"])
+            for n in server_telemetry["per_node"]
+            if isinstance(n, Mapping)
+            and isinstance(n.get("gpu_power_watts"), Mapping)
+            and _is_finite_nonneg(n["gpu_power_watts"].get("max"))
+        ]
+        if accel_avg_power is None and node_means:
+            accel_avg_power = round(sum(node_means), 4)
+        if accel_peak_power is None and node_maxes:
+            accel_peak_power = round(sum(node_maxes), 4)
+
     accel_energy_wh = compute_energy_wh(accel_samples, step_seconds=step_s)
     host_energy_wh = compute_energy_wh(host_samples, step_seconds=step_s)
     total_out_tokens = client_series.get("windows", {}).get("full", {}).get("total_output_tokens") or 0
@@ -4751,8 +5994,8 @@ def _enrich_server_telemetry(
     server_telemetry["energy"] = {
         "accelerator_energy_wh": accel_energy_wh,
         "accelerator_energy_kwh": round(accel_energy_wh / 1000.0, 6) if accel_energy_wh is not None else None,
-        "accelerator_avg_power_watts": (summary.get("gpu_power_watts") or {}).get("mean"),
-        "accelerator_peak_power_watts": (summary.get("gpu_power_watts") or {}).get("max"),
+        "accelerator_avg_power_watts": accel_avg_power,
+        "accelerator_peak_power_watts": accel_peak_power,
         "output_tokens_per_wh": tok_per_wh,
         "host_energy_wh": host_energy_wh,
         "host_avg_power_watts": (summary.get("host_power_watts") or {}).get("mean"),
@@ -4947,8 +6190,8 @@ def _enrich_server_telemetry(
         "net_tx_peak_bps": net_tx_stats.get("max") if isinstance(net_tx_stats, Mapping) else None,
         "host_power_watts": (summary.get("host_power_watts") or {}).get("mean"),
         "host_peak_power_watts": (summary.get("host_power_watts") or {}).get("max"),
-        "gpu_power_avg_watts": (summary.get("gpu_power_watts") or {}).get("mean"),
-        "gpu_power_peak_watts": (summary.get("gpu_power_watts") or {}).get("max"),
+        "gpu_power_avg_watts": accel_avg_power,
+        "gpu_power_peak_watts": accel_peak_power,
         "gpu_temp_peak_c": (summary.get("gpu_temperature_celsius") or {}).get("max"),
     }
     if system_nics:
@@ -5257,6 +6500,7 @@ def _enrich_server_telemetry(
 
     if derived:
         server_telemetry["derived"] = derived
+    _reconcile_cache_config_summary_and_tokens(server_telemetry)
     _backfill_per_node(server_telemetry)
     return server_telemetry
 
@@ -5319,6 +6563,9 @@ _ADDITIVE_SERIES_METRICS = frozenset(
         "router_kv_event_error_rate_rps",
         "router_active_subscribers",
         "router_subscriber_reconnect_rate_rps",
+        "engine_ttft_rate_rps",
+        "router_epp_ttft_rate_rps",
+        "router_epp_processing_rate_rps",
     }
 )
 
@@ -5358,6 +6605,7 @@ _ROLE_ADDITIVE_METRICS = _ADDITIVE_SERIES_METRICS | frozenset(
         "memory_working_set_bytes",
         "filesystem_read_bytes_per_second",
         "filesystem_write_bytes_per_second",
+        "http_request_rate_rps",
     }
 )
 
@@ -5577,7 +6825,15 @@ def _merge_per_node_entries(snapshots: list[Mapping[str, Any]]) -> list[dict[str
             val = next((e.get(key) for e in entries if _is_finite_num(e.get(key))), None)
             if val is not None:
                 merged[key] = val
-        for key in ("memory_capacity_bytes", "accelerator_capacity", "accelerator_allocatable"):
+        for key in (
+            "memory_capacity_bytes",
+            "accelerator_capacity",
+            "accelerator_allocatable",
+            "cpu_sockets",
+            "cpu_cores_per_socket",
+            "cpu_logical_threads",
+            "numa_nodes",
+        ):
             val = next(
                 (cleaned for e in entries if (cleaned := _sanitize_nonneg_int(e.get(key))) is not None),
                 None,
@@ -5591,13 +6847,41 @@ def _merge_per_node_entries(snapshots: list[Mapping[str, Any]]) -> list[dict[str
             )
             if val is not None:
                 merged[key] = val
-        for key in ("architecture", "os_image", "kernel_version", "kubelet_version", "container_runtime"):
+        for key in ("cpu_model", "architecture", "os_image", "kernel_version", "kubelet_version", "container_runtime"):
             val = next(
                 (cleaned for e in entries if (cleaned := _sanitize_spec_str(e.get(key))) is not None),
                 None,
             )
             if val is not None:
                 merged[key] = val
+        first_numa_mem = next(
+            (clean_numa for e in entries if (clean_numa := _sanitize_numa_memory_bytes(e.get("numa_memory_bytes")))),
+            None,
+        )
+        if first_numa_mem:
+            merged["numa_memory_bytes"] = first_numa_mem
+        merged_dev_map: dict[str, dict[str, Any]] = {}
+        for e in entries:
+            for dev_item in _sanitize_node_devices(e.get("devices"), None):
+                d_key = str(dev_item.get("pci_bdf") or dev_item.get("device_id") or "")
+                if not d_key:
+                    continue
+                existing_dev = merged_dev_map.get(d_key)
+                if existing_dev is None:
+                    merged_dev_map[d_key] = dict(dev_item)
+                else:
+                    existing_dev["allocated"] = bool(existing_dev.get("allocated")) or bool(dev_item.get("allocated"))
+                    for field in ("pci_bdf", "pci_domain", "model", "pod", "role"):
+                        if not existing_dev.get(field) and dev_item.get(field):
+                            existing_dev[field] = dev_item[field]
+                    for int_field in ("pci_link_gen", "pci_lanes", "numa_node"):
+                        if existing_dev.get(int_field) is None and dev_item.get(int_field) is not None:
+                            existing_dev[int_field] = dev_item[int_field]
+        if merged_dev_map:
+            merged["devices"] = sorted(
+                merged_dev_map.values(),
+                key=lambda d: (str(d.get("pci_bdf") or ""), str(d.get("device_id") or "")),
+            )[:_MAX_NODES_DEVICES]
         accel_models: list[str] = []
         for e in entries:
             raw_m = _sanitize_spec_str(e.get("accelerator_model"))
@@ -5744,6 +7028,116 @@ def _merge_per_node_series(snapshots: list[Mapping[str, Any]]) -> dict[str, list
         if node_points:
             merged[node_name] = node_points
     return merged
+
+
+def _merge_ttft_window_summaries(snapshots: list[Mapping[str, Any]]) -> dict[str, Any] | None:
+    """Merge ``ttft_window_summary`` dicts across snapshots via count-weighted means and quantiles."""
+    tws_list = [
+        snap["ttft_window_summary"]
+        for snap in snapshots
+        if isinstance(snap.get("ttft_window_summary"), Mapping)
+        and snap["ttft_window_summary"].get("source") == "prometheus_counter_delta"
+    ]
+    if not tws_list:
+        return None
+    if len(tws_list) == 1:
+        return copy.deepcopy(dict(tws_list[0]))
+
+    merged_counts: dict[str, float] = {}
+    count_keys = {str(k) for tws in tws_list if isinstance(tws.get("counts"), Mapping) for k in tws["counts"]}
+    for ck in sorted(count_keys):
+        vals = [
+            float(tws["counts"][ck])
+            for tws in tws_list
+            if isinstance(tws.get("counts"), Mapping) and _is_finite_nonneg(tws["counts"].get(ck))
+        ]
+        if vals:
+            merged_counts[ck] = round(sum(vals), 3)
+
+    def _weighted_tws_val(val_pairs: list[tuple[float, float | None]]) -> float | None:
+        if not val_pairs:
+            return None
+        if all(w is not None and w > 0.0 for _, w in val_pairs):
+            total_w = sum(float(w) for _, w in val_pairs if w is not None)
+            if total_w > 0.0:
+                return round(sum(v * float(w) for v, w in val_pairs if w is not None) / total_w, 4)
+        return round(statistics.fmean(v for v, _ in val_pairs), 4)
+
+    merged_means: dict[str, float] = {}
+    mean_keys = {str(k) for tws in tws_list if isinstance(tws.get("means_ms"), Mapping) for k in tws["means_ms"]}
+    for mk in sorted(mean_keys):
+        pairs: list[tuple[float, float | None]] = []
+        for tws in tws_list:
+            m_map = tws.get("means_ms")
+            if not isinstance(m_map, Mapping):
+                continue
+            mv = m_map.get(mk)
+            if not _is_finite_nonneg(mv):
+                continue
+            if mk == "epp_ttft" and not _is_valid_epp_ttft_ms(mv):
+                continue
+            c_map = tws.get("counts") if isinstance(tws.get("counts"), Mapping) else {}
+            cw = float(c_map[mk]) if _is_finite_nonneg(c_map.get(mk)) and float(c_map[mk]) > 0.0 else None
+            pairs.append((float(mv), cw))
+        merged_v = _weighted_tws_val(pairs)
+        if merged_v is not None:
+            merged_means[mk] = merged_v
+
+    merged_quantiles: dict[str, dict[str, float]] = {}
+    q_metric_keys = {
+        str(k) for tws in tws_list if isinstance(tws.get("quantiles_ms"), Mapping) for k in tws["quantiles_ms"]
+    }
+    for mk in sorted(q_metric_keys):
+        q_out: dict[str, float] = {}
+        for q_label in ("p50", "p90", "p99"):
+            q_pairs: list[tuple[float, float | None]] = []
+            for tws in tws_list:
+                q_map = tws.get("quantiles_ms")
+                if not isinstance(q_map, Mapping) or not isinstance(q_map.get(mk), Mapping):
+                    continue
+                qv = q_map[mk].get(q_label)
+                if not _is_finite_nonneg(qv):
+                    continue
+                if mk == "epp_ttft" and not _is_valid_epp_ttft_ms(qv):
+                    continue
+                c_map = tws.get("counts") if isinstance(tws.get("counts"), Mapping) else {}
+                cw = float(c_map[mk]) if _is_finite_nonneg(c_map.get(mk)) and float(c_map[mk]) > 0.0 else None
+                q_pairs.append((float(qv), cw))
+            merged_qv = _weighted_tws_val(q_pairs)
+            if merged_qv is not None:
+                q_out[q_label] = merged_qv
+        if q_out:
+            merged_quantiles[mk] = q_out
+
+    pd_cnt = merged_counts.get("pd_decision")
+    router_cnt = merged_counts.get("router_request")
+    merged_alpha: float | None = None
+    if pd_cnt is not None and router_cnt is not None and router_cnt > 0.0:
+        merged_alpha = round(min(1.0, max(0.0, pd_cnt / router_cnt)), 6)
+    else:
+        alpha_pairs: list[tuple[float, float | None]] = []
+        for tws in tws_list:
+            av = tws.get("alpha")
+            if _is_finite_nonneg(av):
+                c_map = tws.get("counts") if isinstance(tws.get("counts"), Mapping) else {}
+                raw_rc = c_map.get("router_request")
+                rc = float(raw_rc) if _is_finite_nonneg(raw_rc) and float(raw_rc) > 0.0 else None
+                alpha_pairs.append((min(1.0, max(0.0, float(av))), rc))
+        if alpha_pairs:
+            merged_alpha = _weighted_tws_val(alpha_pairs)
+
+    window_info = next(
+        (dict(tws["window"]) for tws in tws_list if isinstance(tws.get("window"), Mapping)),
+        {},
+    )
+    return {
+        "source": "prometheus_counter_delta",
+        "window": window_info,
+        **({"alpha": merged_alpha} if merged_alpha is not None else {}),
+        "means_ms": merged_means,
+        "counts": merged_counts,
+        "quantiles_ms": merged_quantiles,
+    }
 
 
 def _merge_observability_snapshots(
@@ -6108,28 +7502,61 @@ def _merge_observability_snapshots(
         "disk_capacity_bytes",
         "prefill_hbm_capacity_tokens",
         "decode_hbm_capacity_tokens",
+        "num_gpu_blocks",
+        "num_cpu_blocks",
     )
     cache_sums: dict[str, list[float]] = defaultdict(list)
     cache_flags: dict[str, bool] = {}
+    cache_source: str | None = None
+    has_kv_metrics_key = False
+    kv_metrics_enabled = False
+    kv_samples_enabled: list[float] = []
+    cache_uniforms: dict[str, list[float]] = defaultdict(list)
     for snap in snapshots:
         cc = snap.get("cache_config")
         if not isinstance(cc, Mapping):
             continue
+        if cache_source is None:
+            raw_source = cc.get("source")
+            if isinstance(raw_source, str) and raw_source.strip():
+                cache_source = raw_source.strip()
         if isinstance(cc.get("engines"), list):
             merged_cache_engines.extend(cc["engines"])
         for c_key in cache_sum_keys:
             if _is_finite_nonneg(cc.get(c_key)):
                 cache_sums[c_key].append(float(cc[c_key]))
+        for u_key in ("block_size", "gpu_memory_utilization"):
+            if _is_finite_nonneg(cc.get(u_key)):
+                cache_uniforms[u_key].append(float(cc[u_key]))
         for flag_key in ("host_kv_configured", "nvme_kv_configured"):
             if bool(cc.get(flag_key)):
                 cache_flags[flag_key] = True
+        if "kv_cache_metrics_enabled" in cc or "kv_cache_metrics_sample" in cc:
+            has_kv_metrics_key = True
+        if bool(cc.get("kv_cache_metrics_enabled")):
+            kv_metrics_enabled = True
+            raw_sample = cc.get("kv_cache_metrics_sample")
+            if _is_finite_num(raw_sample) and float(raw_sample) > 0.0:
+                kv_samples_enabled.append(float(raw_sample))
 
     merged_cache_config: dict[str, Any] = {}
+    if cache_source is not None:
+        merged_cache_config["source"] = cache_source
     if merged_cache_engines:
         merged_cache_config["engines"] = merged_cache_engines
     for c_key, vals in cache_sums.items():
         if vals:
             merged_cache_config[c_key] = round(sum(vals))
+    for u_key, u_vals in cache_uniforms.items():
+        if u_vals and all(math.isclose(v, u_vals[0], rel_tol=1e-9, abs_tol=1e-12) for v in u_vals[1:]):
+            merged_cache_config[u_key] = (
+                int(u_vals[0]) if u_key == "block_size" and u_vals[0].is_integer() else u_vals[0]
+            )
+    if has_kv_metrics_key:
+        merged_cache_config["kv_cache_metrics_enabled"] = kv_metrics_enabled
+        merged_cache_config["kv_cache_metrics_sample"] = (
+            min(kv_samples_enabled) if (kv_metrics_enabled and kv_samples_enabled) else 1.0
+        )
     for flag_key, flag_val in cache_flags.items():
         if flag_val:
             merged_cache_config[flag_key] = True
@@ -6166,6 +7593,27 @@ def _merge_observability_snapshots(
             merged_derived[scalar_key] = round(sum(vals))
 
     merged_role_series = _merge_role_series(snapshots)
+    merged_per_pod_series_by_ts: dict[str, dict[str, dict[str, float]]] = {}
+    has_per_pod_series = False
+    for snap in snapshots:
+        raw_pps = snap.get("per_pod_series")
+        if not isinstance(raw_pps, list):
+            continue
+        has_per_pod_series = True
+        snap_roles = {
+            str(p.get("pod") or ""): str(p.get("role") or "")
+            for p in (snap.get("per_pod") or ())
+            if isinstance(p, Mapping) and p.get("pod")
+        }
+        for frame in sanitize_per_pod_series(raw_pps, snap_roles):
+            ts_str = frame["timestamp"]
+            target_pods = merged_per_pod_series_by_ts.setdefault(ts_str, {})
+            for pod_name, pod_metrics in frame["pods"].items():
+                target_pods[pod_name] = dict(pod_metrics)
+    merged_per_pod_series = [
+        {"timestamp": ts_str, "pods": merged_per_pod_series_by_ts[ts_str]}
+        for ts_str in sorted(merged_per_pod_series_by_ts, key=_ts_sort_key)
+    ]
     merged_summary_by_role: dict[str, dict[str, dict[str, float]]] = {}
     for role in ("prefill", "decode"):
         role_metric_names = {
@@ -6271,6 +7719,11 @@ def _merge_observability_snapshots(
         if isinstance(snap.get("hardware"), Mapping):
             merged_hardware.update(snap["hardware"])
 
+    merged_ttft_window_summary = _merge_ttft_window_summaries(snapshots)
+
+    merged_fallback_pm = _merge_prometheus_metrics_fallbacks(snapshots)
+    merged_resolved_profiles = _resolve_hardware_profiles_from_telemetry({"hardware_profiles": merged_hw_profiles})
+
     merged: dict[str, Any] = {
         "status": "available" if merged_series else "empty",
         "clock_alignment": clock_alignment,
@@ -6284,6 +7737,10 @@ def _merge_observability_snapshots(
         "topology_mode": topology_mode,
         "nodes": merged_nodes,
         "hardware_profiles": merged_hw_profiles,
+        "prometheus_metrics": build_prometheus_metrics_descriptor(
+            merged_resolved_profiles,
+            fallback=merged_fallback_pm,
+        ),
         "accelerator_summary": ", ".join(acc_parts) if acc_parts else None,
         "namespace": ", ".join(namespaces) if namespaces else None,
         "namespaces": namespaces,
@@ -6303,12 +7760,16 @@ def _merge_observability_snapshots(
         "warnings": merged_warnings,
         "metric_sources": merged_metric_sources,
     }
+    if has_per_pod_series:
+        merged["per_pod_series"] = merged_per_pod_series
     if merged_pods:
         merged["pods"] = merged_pods
     if merged_devices:
         merged["device_telemetry"] = {"scope": "allocated-device", "devices": merged_devices}
     if merged_hardware:
         merged["hardware"] = merged_hardware
+    if merged_ttft_window_summary is not None:
+        merged["ttft_window_summary"] = merged_ttft_window_summary
     return merged
 
 
@@ -6357,6 +7818,46 @@ def _resolve_capture_targets(
     return []
 
 
+def _supports_profiling_window_kwargs(fn: Any) -> bool:
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return False
+    params = sig.parameters
+    return "profiling_start" in params or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+
+
+def _derive_profiling_window(
+    start_iso_val: str,
+    end_iso_val: str,
+    client_series_val: Mapping[str, Any] | None,
+    task_val: SimulationTask,
+) -> tuple[str | None, str | None]:
+    try:
+        start_dt = datetime.fromisoformat(start_iso_val.replace("Z", "+00:00"))
+        end_dt = datetime.fromisoformat(end_iso_val.replace("Z", "+00:00"))
+    except ValueError:
+        return None, None
+    raw_warmup = (
+        client_series_val.get("warmup_seconds")
+        if isinstance(client_series_val, Mapping) and client_series_val.get("warmup_seconds") is not None
+        else task_val.simulation.backend_options.get("warmup_seconds")
+    )
+    try:
+        warmup_s = float(raw_warmup) if raw_warmup is not None else 0.0
+    except (TypeError, ValueError):
+        warmup_s = 0.0
+    if not math.isfinite(warmup_s) or warmup_s < 0.0:
+        warmup_s = 0.0
+    start_ep = start_dt.timestamp()
+    end_ep = end_dt.timestamp()
+    if end_ep <= start_ep:
+        return start_iso_val, end_iso_val
+    prof_start_ep = min(start_ep + warmup_s, max(start_ep, end_ep - 1.0))
+    prof_start_iso = datetime.fromtimestamp(prof_start_ep, UTC).isoformat().replace("+00:00", "Z")
+    return prof_start_iso, end_iso_val
+
+
 async def capture_server_telemetry(
     task: SimulationTask,
     *,
@@ -6381,6 +7882,7 @@ async def capture_server_telemetry(
         eff_exec_id=eff_exec_id,
         target_deployments=target_deployments,
     )
+    profiling_start, profiling_end = _derive_profiling_window(start_iso, end_iso, client_series, task)
 
     server_telemetry: dict[str, Any] = {
         "status": "unavailable",
@@ -6390,84 +7892,121 @@ async def capture_server_telemetry(
         "warnings": [],
     }
     try:
-        if len(targets) == 1:
-            q_cluster, q_ns, q_exec = targets[0]
-            if q_exec:
-                server_telemetry = await asyncio.wait_for(
-                    collect_benchmark_observability(q_exec, start_iso, end_iso, cluster_id=q_cluster),
-                    timeout=_PROM_TOTAL_TIMEOUT_SECONDS,
-                )
-            elif q_ns:
-                server_telemetry = await asyncio.wait_for(
-                    collect_namespace_observability(q_cluster, q_ns, start_iso, end_iso),
-                    timeout=_PROM_TOTAL_TIMEOUT_SECONDS,
-                )
-        elif len(targets) > 1:
-
-            async def _collect_target(t_cluster: str | None, t_ns: str | None, t_exec: str | None) -> dict[str, Any]:
-                coro = (
-                    collect_benchmark_observability(t_exec, start_iso, end_iso, cluster_id=t_cluster)
-                    if t_exec
-                    else collect_namespace_observability(t_cluster, str(t_ns), start_iso, end_iso)
-                )
-                return await asyncio.wait_for(coro, timeout=_PROM_TOTAL_TIMEOUT_SECONDS)
-
-            raw_results = await asyncio.gather(
-                *(_collect_target(t_cluster, t_ns, t_exec) for t_cluster, t_ns, t_exec in targets),
-                return_exceptions=True,
-            )
-            valid_snaps: list[tuple[str, dict[str, Any]]] = []
-            partial_warnings: list[str] = []
-            first_exc: Exception | None = None
-            for (t_cluster, t_ns, t_exec), res in zip(targets, raw_results, strict=True):
-                target_label = t_ns or t_exec or t_cluster or "target"
-                if isinstance(res, TimeoutError):
-                    msg = (
-                        f"Server telemetry query timed out for {target_label} after {_PROM_TOTAL_TIMEOUT_SECONDS:.0f}s"
+        with prometheus_only_observability():
+            if len(targets) == 1:
+                q_cluster, q_ns, q_exec = targets[0]
+                if q_exec:
+                    extra_kw = (
+                        {"profiling_start": profiling_start, "profiling_end": profiling_end}
+                        if profiling_start
+                        and profiling_end
+                        and _supports_profiling_window_kwargs(collect_benchmark_observability)
+                        else {}
                     )
-                    logger.warning("%s (task %s)", msg, task.id)
-                    partial_warnings.append(msg)
-                    if first_exc is None:
-                        first_exc = res
-                elif isinstance(res, Exception):
-                    redacted = redact_secret_text(str(res)) or f"Server telemetry collection failed for {target_label}"
-                    logger.warning(
-                        "Target observability collection failed for task %s (%s): %s",
-                        task.id,
-                        target_label,
-                        redacted,
+                    server_telemetry = await asyncio.wait_for(
+                        collect_benchmark_observability(q_exec, start_iso, end_iso, cluster_id=q_cluster, **extra_kw),
+                        timeout=_PROM_TOTAL_TIMEOUT_SECONDS,
                     )
-                    partial_warnings.append(f"{target_label}: {redacted}")
-                    if first_exc is None:
-                        first_exc = res
-                elif isinstance(res, Mapping):
-                    valid_snaps.append((target_label, dict(res)))
-            if not valid_snaps and first_exc is not None:
-                raise first_exc
-            available_snaps: list[dict[str, Any]] = []
-            for target_label, snap in valid_snaps:
-                if snap.get("status") == "available" or snap.get("series"):
-                    available_snaps.append(snap)
-                else:
-                    eff_label = str(snap.get("namespace") or target_label)
-                    reason = redact_secret_text(str(snap.get("reason") or "")) or "unavailable"
-                    partial_warnings.append(f"{eff_label}: {reason}")
-                    for warn in snap.get("warnings") or ():
-                        if str(warn or "").strip():
-                            partial_warnings.append(redact_secret_text(str(warn)))
-            if len(available_snaps) > 1:
-                server_telemetry = _merge_observability_snapshots(
-                    available_snaps,
-                    start_iso=start_iso,
-                    end_iso=end_iso,
+                elif q_ns:
+                    extra_kw = (
+                        {"profiling_start": profiling_start, "profiling_end": profiling_end}
+                        if profiling_start
+                        and profiling_end
+                        and _supports_profiling_window_kwargs(collect_namespace_observability)
+                        else {}
+                    )
+                    server_telemetry = await asyncio.wait_for(
+                        collect_namespace_observability(q_cluster, q_ns, start_iso, end_iso, **extra_kw),
+                        timeout=_PROM_TOTAL_TIMEOUT_SECONDS,
+                    )
+            elif len(targets) > 1:
+
+                async def _collect_target(
+                    t_cluster: str | None, t_ns: str | None, t_exec: str | None
+                ) -> dict[str, Any]:
+                    if t_exec:
+                        extra_kw = (
+                            {"profiling_start": profiling_start, "profiling_end": profiling_end}
+                            if profiling_start
+                            and profiling_end
+                            and _supports_profiling_window_kwargs(collect_benchmark_observability)
+                            else {}
+                        )
+                        coro = collect_benchmark_observability(
+                            t_exec, start_iso, end_iso, cluster_id=t_cluster, **extra_kw
+                        )
+                    else:
+                        extra_kw = (
+                            {"profiling_start": profiling_start, "profiling_end": profiling_end}
+                            if profiling_start
+                            and profiling_end
+                            and _supports_profiling_window_kwargs(collect_namespace_observability)
+                            else {}
+                        )
+                        coro = collect_namespace_observability(t_cluster, str(t_ns), start_iso, end_iso, **extra_kw)
+                    return await asyncio.wait_for(coro, timeout=_PROM_TOTAL_TIMEOUT_SECONDS)
+
+                raw_results = await asyncio.gather(
+                    *(_collect_target(t_cluster, t_ns, t_exec) for t_cluster, t_ns, t_exec in targets),
+                    return_exceptions=True,
                 )
-            elif len(available_snaps) == 1:
-                server_telemetry = dict(available_snaps[0])
-            elif valid_snaps:
-                server_telemetry = dict(valid_snaps[0][1])
-            if partial_warnings and (server_telemetry.get("status") == "available" or server_telemetry.get("series")):
-                existing_warns = [str(w) for w in (server_telemetry.get("warnings") or ()) if str(w or "").strip()]
-                server_telemetry["warnings"] = list(dict.fromkeys([*existing_warns, *partial_warnings]))
+                valid_snaps: list[tuple[str, dict[str, Any]]] = []
+                partial_warnings: list[str] = []
+                first_exc: Exception | None = None
+                for (t_cluster, t_ns, t_exec), res in zip(targets, raw_results, strict=True):
+                    target_label = t_ns or t_exec or t_cluster or "target"
+                    if isinstance(res, TimeoutError):
+                        msg = (
+                            f"Server telemetry query timed out for {target_label} "
+                            f"after {_PROM_TOTAL_TIMEOUT_SECONDS:.0f}s"
+                        )
+                        logger.warning("%s (task %s)", msg, task.id)
+                        partial_warnings.append(msg)
+                        if first_exc is None:
+                            first_exc = res
+                    elif isinstance(res, Exception):
+                        redacted = (
+                            redact_secret_text(str(res)) or f"Server telemetry collection failed for {target_label}"
+                        )
+                        logger.warning(
+                            "Target observability collection failed for task %s (%s): %s",
+                            task.id,
+                            target_label,
+                            redacted,
+                        )
+                        partial_warnings.append(f"{target_label}: {redacted}")
+                        if first_exc is None:
+                            first_exc = res
+                    elif isinstance(res, Mapping):
+                        valid_snaps.append((target_label, dict(res)))
+                if not valid_snaps and first_exc is not None:
+                    raise first_exc
+                available_snaps: list[dict[str, Any]] = []
+                for target_label, snap in valid_snaps:
+                    if snap.get("status") == "available" or snap.get("series"):
+                        available_snaps.append(snap)
+                    else:
+                        eff_label = str(snap.get("namespace") or target_label)
+                        reason = redact_secret_text(str(snap.get("reason") or "")) or "unavailable"
+                        partial_warnings.append(f"{eff_label}: {reason}")
+                        for warn in snap.get("warnings") or ():
+                            if str(warn or "").strip():
+                                partial_warnings.append(redact_secret_text(str(warn)))
+                if len(available_snaps) > 1:
+                    server_telemetry = _merge_observability_snapshots(
+                        available_snaps,
+                        start_iso=start_iso,
+                        end_iso=end_iso,
+                    )
+                elif len(available_snaps) == 1:
+                    server_telemetry = dict(available_snaps[0])
+                elif valid_snaps:
+                    server_telemetry = dict(valid_snaps[0][1])
+                if partial_warnings and (
+                    server_telemetry.get("status") == "available" or server_telemetry.get("series")
+                ):
+                    existing_warns = [str(w) for w in (server_telemetry.get("warnings") or ()) if str(w or "").strip()]
+                    server_telemetry["warnings"] = list(dict.fromkeys([*existing_warns, *partial_warnings]))
     except TimeoutError:
         server_telemetry = {
             "status": "unavailable",
@@ -6495,10 +8034,12 @@ async def capture_server_telemetry(
         server_telemetry.get("status") == "unavailable" or (existing_has_data and not fresh_has_series)
     ):
         fallback = sanitize_server_telemetry(dict(existing_server_telemetry)) or dict(existing_server_telemetry)
-        return _enrich_server_telemetry(fallback, client_series or {}, sessions_summary=sessions_summary)
+        enriched = _enrich_server_telemetry(fallback, client_series or {}, sessions_summary=sessions_summary)
+        return await asyncio.to_thread(enrich_cache_config_from_local_deployment, enriched, task)
 
     cleaned = sanitize_server_telemetry(server_telemetry) or server_telemetry
-    return _enrich_server_telemetry(cleaned, client_series or {}, sessions_summary=sessions_summary)
+    enriched = _enrich_server_telemetry(cleaned, client_series or {}, sessions_summary=sessions_summary)
+    return await asyncio.to_thread(enrich_cache_config_from_local_deployment, enriched, task)
 
 
 async def refresh_persisted_server_telemetry(
@@ -6548,7 +8089,8 @@ async def refresh_persisted_server_telemetry(
                 existing_server_telemetry=cleaned,
                 target_deployments=target_deployments,
             )
-    return _enrich_server_telemetry(cleaned, client_series or {}, sessions_summary=sessions_summary)
+    enriched = _enrich_server_telemetry(cleaned, client_series or {}, sessions_summary=sessions_summary)
+    return await asyncio.to_thread(enrich_cache_config_from_local_deployment, enriched, task)
 
 
 async def collect_post_run_telemetry(

@@ -17,6 +17,8 @@ from starlette.requests import Request
 from starlette.responses import FileResponse, JSONResponse, PlainTextResponse
 from starlette.staticfiles import StaticFiles
 
+from llm_d_lens.auth.context import is_ext_authz_path
+
 router = APIRouter(include_in_schema=False)
 MAX_JSON_BYTES = 50 * 1024 * 1024
 
@@ -53,6 +55,11 @@ class WebEntryMiddleware:
             await self.app(scope, receive, send)
             return
         path = scope["path"]
+        if not scope.get("root_path") and is_ext_authz_path(
+            path, scope.get("raw_path"), root_path=scope.get("root_path") or ""
+        ):
+            await self.app(scope, receive, send)
+            return
         for alias, canonical in (("/api/v1/cluster", "/api/cluster"), ("/api/v1/simulation", "/api/simulation")):
             if path == alias or path.startswith(alias + "/"):
                 scope = dict(scope, path=canonical + path[len(alias) :])

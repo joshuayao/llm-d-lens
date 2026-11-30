@@ -1749,35 +1749,39 @@ html:not(.dark) .simulation-task-dialog .simulation-load-card {
   border-color: #d1d5db !important;
 }
 
-/* Light mode: selected Simulation detail tab uses brand blue with subtle surface highlight. */
-html:not(.dark) .simulation-details-page [role="tablist"]:not([aria-label="Serving sub-categories"]) [role="tab"][aria-selected="true"],
+/* Light mode: selected Simulation detail tab uses McKinsey Royal Blue with soft royal highlight. */
+html:not(.dark) .simulation-details-page [role="tablist"]:not([aria-label="Serving sub-categories"]):not([aria-label="Workload sub-categories"]):not([aria-label="Data transfer sub-categories"]) [role="tab"][aria-selected="true"],
 html:not(.dark) .simulation-details-page .simulation-detail-tab-active,
 html:not(.dark) .simulation-detail-tab-active {
-  background-color: #eef6ff !important;
-  color: #037ffc !important;
-  box-shadow: inset 0 -2px 0 0 #037ffc !important;
+  background-color: #EBF0FF !important;
+  color: #1939B7 !important;
+  box-shadow: inset 0 -2px 0 0 #2251FF !important;
 }
-html:not(.dark) .simulation-details-page [role="tablist"]:not([aria-label="Serving sub-categories"]) [role="tab"][aria-selected="true"] *,
+html:not(.dark) .simulation-details-page [role="tablist"]:not([aria-label="Serving sub-categories"]):not([aria-label="Workload sub-categories"]):not([aria-label="Data transfer sub-categories"]) [role="tab"][aria-selected="true"] *,
 html:not(.dark) .simulation-details-page .simulation-detail-tab-active *,
 html:not(.dark) .simulation-detail-tab-active * {
-  color: #037ffc !important;
+  color: #1939B7 !important;
 }
-html:not(.dark) .simulation-details-page [role="tablist"]:not([aria-label="Serving sub-categories"]) [role="tab"][aria-selected="true"] .simulation-detail-tab-indicator,
+html:not(.dark) .simulation-details-page [role="tablist"]:not([aria-label="Serving sub-categories"]):not([aria-label="Workload sub-categories"]):not([aria-label="Data transfer sub-categories"]) [role="tab"][aria-selected="true"] .simulation-detail-tab-indicator,
 html:not(.dark) .simulation-details-page .simulation-detail-tab-active .simulation-detail-tab-indicator,
 html:not(.dark) .simulation-detail-tab-active .simulation-detail-tab-indicator {
-  background-color: #037ffc !important;
+  background-color: #2251FF !important;
+}
+html:not(.dark) .simulation-details-page [role="tablist"]:not([aria-label="Serving sub-categories"]):not([aria-label="Workload sub-categories"]):not([aria-label="Data transfer sub-categories"]) [role="tab"]:not([aria-selected="true"]):hover {
+  background-color: #EEF2F6 !important;
+  color: #051C2C !important;
 }
 
-/* Light mode: Simulation details back button uses the neutral outline style. */
+/* Light mode: Simulation details back and rerun buttons use crisp secondary surfaces. */
 html:not(.dark) .simulation-back-button {
-  background-color: #ffffff !important;
-  border-color: #cbd5e1 !important;
-  color: #6b7280 !important;
+  background-color: #FFFFFF !important;
+  border-color: #D5DCE6 !important;
+  color: #253746 !important;
 }
 html:not(.dark) .simulation-back-button:hover {
-  background-color: #e6f6fe !important;
-  border-color: #9ca3af !important;
-  color: #374151 !important;
+  background-color: #EEF2F6 !important;
+  border-color: #94A3B8 !important;
+  color: #051C2C !important;
 }
 
 /* Light mode: Simulation details controls have no shadows. */
@@ -1785,13 +1789,14 @@ html:not(.dark) .simulation-details-page [class*="shadow-"] {
   box-shadow: none !important;
 }
 html:not(.dark) .simulation-details-page .simulation-rerun-button {
-  background-color: #ffffff !important;
-  border-color: #cbd5e1 !important;
-  color: #33475b !important;
+  background-color: #FFFFFF !important;
+  border-color: #D5DCE6 !important;
+  color: #253746 !important;
 }
 html:not(.dark) .simulation-details-page .simulation-rerun-button:hover {
-  background-color: #e6f6fe !important;
-  border-color: #9ca3af !important;
+  background-color: #EEF2F6 !important;
+  border-color: #94A3B8 !important;
+  color: #051C2C !important;
 }
 
 /* Light mode: shared ToggleGroup and MultiSelectDropdown controls. */
@@ -1908,6 +1913,87 @@ html.dark .lens-multiselect-option[aria-checked="true"] .lens-multiselect-check 
   color: #ffffff !important;
 }
 
+/* Light mode: Latency statistics stat-pill group (preserves series color dots). */
+html:not(.dark) div.lens-stat-pill-group[role="group"],
+html:not(.dark) .lens-stat-pill-group {
+  background-color: #EEF2F6 !important;
+  border-color: #D5DCE6 !important;
+}
+html:not(.dark) .lens-stat-pill-group .lens-stat-pill:not([aria-pressed="true"]):not(:disabled) {
+  background-color: transparent !important;
+  border-color: transparent !important;
+  color: #253746 !important;
+}
+html:not(.dark) .lens-stat-pill-group .lens-stat-pill:hover:not(:disabled):not([aria-pressed="true"]) {
+  background-color: #E6ECF2 !important;
+  color: #051C2C !important;
+}
+html:not(.dark) .lens-stat-pill-group .lens-stat-pill[aria-pressed="true"] {
+  background-color: #EBF0FF !important;
+  border-color: #2251FF !important;
+  color: #1939B7 !important;
+  font-weight: 600 !important;
+}
+html:not(.dark) .lens-stat-pill-group .lens-stat-pill:disabled,
+html:not(.dark) .lens-stat-pill-group .lens-stat-pill[aria-disabled="true"] {
+  background-color: transparent !important;
+  border-color: transparent !important;
+  color: #5A6B7C !important;
+  opacity: 0.45 !important;
+  cursor: not-allowed !important;
+}
+html:not(.dark) .lens-stat-pill-group .lens-stat-pill-action {
+  background-color: transparent !important;
+  border-left-color: #D5DCE6 !important;
+  color: #253746 !important;
+}
+html:not(.dark) .lens-stat-pill-group .lens-stat-pill-action:hover:not(:disabled) {
+  background-color: #E6ECF2 !important;
+  color: #051C2C !important;
+}
+html:not(.dark) .lens-stat-pill-group .lens-stat-pill-dot {
+  box-shadow: 0 0 0 1px rgba(5, 28, 44, 0.24);
+}
+
+/* Dark mode: Latency statistics stat-pill group (preserves series color dots). */
+html.dark div.lens-stat-pill-group[role="group"],
+html.dark .lens-stat-pill-group {
+  background-color: #0f172a !important;
+  border-color: #1e293b !important;
+}
+html.dark .lens-stat-pill-group .lens-stat-pill:not([aria-pressed="true"]):not(:disabled) {
+  background-color: transparent !important;
+  border-color: transparent !important;
+  color: #94a3b8 !important;
+}
+html.dark .lens-stat-pill-group .lens-stat-pill:hover:not(:disabled):not([aria-pressed="true"]) {
+  background-color: rgba(148, 163, 184, 0.12) !important;
+  color: #e2e8f0 !important;
+}
+html.dark .lens-stat-pill-group .lens-stat-pill[aria-pressed="true"] {
+  background-color: #334155 !important;
+  border-color: #475569 !important;
+  color: #ffffff !important;
+  font-weight: 600 !important;
+}
+html.dark .lens-stat-pill-group .lens-stat-pill:disabled,
+html.dark .lens-stat-pill-group .lens-stat-pill[aria-disabled="true"] {
+  background-color: transparent !important;
+  border-color: transparent !important;
+  color: #64748b !important;
+  opacity: 0.4 !important;
+  cursor: not-allowed !important;
+}
+html.dark .lens-stat-pill-group .lens-stat-pill-action {
+  background-color: transparent !important;
+  border-left-color: #334155 !important;
+  color: #94a3b8 !important;
+}
+html.dark .lens-stat-pill-group .lens-stat-pill-action:hover:not(:disabled) {
+  background-color: rgba(148, 163, 184, 0.12) !important;
+  color: #e2e8f0 !important;
+}
+
 /* Light mode: Simulation wizard/dashboard choice cards, pills, compare rows, and details selectors. */
 html:not(.dark) .simulation-task-dialog .simulation-choice-card:is([data-selected="true"], [aria-pressed="true"]),
 html:not(.dark) .simulation-page .simulation-choice-card:is([data-selected="true"], [aria-pressed="true"]) {
@@ -1936,30 +2022,26 @@ html:not(.dark) .simulation-page .simulation-choice-card:not([data-selected="tru
 }
 
 html:not(.dark) .simulation-task-dialog .simulation-choice-pill:not([aria-pressed="true"]):not([data-selected="true"]),
-html:not(.dark) .simulation-page .simulation-choice-pill:not([aria-pressed="true"]):not([data-selected="true"]),
-html:not(.dark) .simulation-details-page .simulation-choice-pill:not([aria-pressed="true"]):not([data-selected="true"]) {
+html:not(.dark) .simulation-page .simulation-choice-pill:not([aria-pressed="true"]):not([data-selected="true"]) {
   background-color: #f1f5f9 !important;
   border-color: #cbd5e1 !important;
   color: #475569 !important;
 }
 html:not(.dark) .simulation-task-dialog .simulation-choice-pill:not(:disabled):not([aria-pressed="true"]):not([data-selected="true"]):hover,
-html:not(.dark) .simulation-page .simulation-choice-pill:not(:disabled):not([aria-pressed="true"]):not([data-selected="true"]):hover,
-html:not(.dark) .simulation-details-page .simulation-choice-pill:not(:disabled):not([aria-pressed="true"]):not([data-selected="true"]):hover {
+html:not(.dark) .simulation-page .simulation-choice-pill:not(:disabled):not([aria-pressed="true"]):not([data-selected="true"]):hover {
   background-color: #e2e8f0 !important;
   border-color: #94a3b8 !important;
   color: #0f172a !important;
 }
 html:not(.dark) .simulation-task-dialog .simulation-choice-pill:is([aria-pressed="true"], [data-selected="true"]),
-html:not(.dark) .simulation-page .simulation-choice-pill:is([aria-pressed="true"], [data-selected="true"]),
-html:not(.dark) .simulation-details-page .simulation-choice-pill:is([aria-pressed="true"], [data-selected="true"]) {
+html:not(.dark) .simulation-page .simulation-choice-pill:is([aria-pressed="true"], [data-selected="true"]) {
   background-color: #037ffc !important;
   border-color: #037ffc !important;
   color: #ffffff !important;
   font-weight: 600 !important;
 }
 html:not(.dark) .simulation-task-dialog .simulation-choice-pill:is([aria-pressed="true"], [data-selected="true"]) *,
-html:not(.dark) .simulation-page .simulation-choice-pill:is([aria-pressed="true"], [data-selected="true"]) *,
-html:not(.dark) .simulation-details-page .simulation-choice-pill:is([aria-pressed="true"], [data-selected="true"]) * {
+html:not(.dark) .simulation-page .simulation-choice-pill:is([aria-pressed="true"], [data-selected="true"]) * {
   color: #ffffff !important;
 }
 
@@ -2057,65 +2139,80 @@ html:not(.dark) .simulation-task-card .sim-action-menu-popover {
   box-shadow: 0 10px 25px -5px rgba(15, 23, 42, 0.14), 0 4px 10px -4px rgba(15, 23, 42, 0.08) !important;
 }
 
-html:not(.dark) .simulation-details-page [aria-label="Serving sub-categories"] [role="tab"] {
-  background-color: #f1f5f9 !important;
-  border-color: #cbd5e1 !important;
-  color: #475569 !important;
+html:not(.dark) .simulation-details-page [aria-label="Serving sub-categories"] [role="tab"],
+html:not(.dark) .simulation-details-page [aria-label="Workload sub-categories"] [role="tab"],
+html:not(.dark) .simulation-details-page [aria-label="Data transfer sub-categories"] [role="tab"] {
+  background-color: #EEF2F6 !important;
+  border-color: #D5DCE6 !important;
+  color: #253746 !important;
 }
-html:not(.dark) .simulation-details-page [aria-label="Serving sub-categories"] [role="tab"]:hover:not([aria-selected="true"]) {
-  background-color: #e2e8f0 !important;
-  color: #0f172a !important;
+html:not(.dark) .simulation-details-page [aria-label="Serving sub-categories"] [role="tab"]:hover:not([aria-selected="true"]),
+html:not(.dark) .simulation-details-page [aria-label="Workload sub-categories"] [role="tab"]:hover:not([aria-selected="true"]),
+html:not(.dark) .simulation-details-page [aria-label="Data transfer sub-categories"] [role="tab"]:hover:not([aria-selected="true"]) {
+  background-color: #E6ECF2 !important;
+  border-color: #94A3B8 !important;
+  color: #051C2C !important;
 }
-html:not(.dark) .simulation-details-page [aria-label="Serving sub-categories"] [role="tab"][aria-selected="true"] {
-  background-color: #037ffc !important;
-  border-color: #037ffc !important;
-  color: #ffffff !important;
+html:not(.dark) .simulation-details-page [aria-label="Serving sub-categories"] [role="tab"][aria-selected="true"],
+html:not(.dark) .simulation-details-page [aria-label="Workload sub-categories"] [role="tab"][aria-selected="true"],
+html:not(.dark) .simulation-details-page [aria-label="Data transfer sub-categories"] [role="tab"][aria-selected="true"] {
+  background-color: #2251FF !important;
+  border-color: #2251FF !important;
+  color: #FFFFFF !important;
   font-weight: 600 !important;
 }
-html:not(.dark) .simulation-details-page [aria-label="Serving sub-categories"] [role="tab"][aria-selected="true"] * {
-  color: #ffffff !important;
+html:not(.dark) .simulation-details-page [aria-label="Serving sub-categories"] [role="tab"][aria-selected="true"] *,
+html:not(.dark) .simulation-details-page [aria-label="Workload sub-categories"] [role="tab"][aria-selected="true"] *,
+html:not(.dark) .simulation-details-page [aria-label="Data transfer sub-categories"] [role="tab"][aria-selected="true"] * {
+  color: #FFFFFF !important;
 }
 
 html:not(.dark) .simulation-details-page .simulation-filter-pill,
+html:not(.dark) .simulation-postrun-portal .simulation-filter-pill,
 html:not(.dark) .simulation-error-inspector-modal .simulation-filter-pill,
 html:not(.dark) .simulation-filter-pill[aria-pressed] {
-  background-color: #f1f5f9 !important;
-  border-color: #cbd5e1 !important;
-  color: #475569 !important;
+  background-color: #EEF2F6 !important;
+  border-color: #D5DCE6 !important;
+  color: #253746 !important;
 }
 html:not(.dark) .simulation-details-page .simulation-filter-pill:hover:not(:disabled):not([aria-pressed="true"]),
+html:not(.dark) .simulation-postrun-portal .simulation-filter-pill:hover:not(:disabled):not([aria-pressed="true"]),
 html:not(.dark) .simulation-error-inspector-modal .simulation-filter-pill:hover:not(:disabled):not([aria-pressed="true"]),
 html:not(.dark) .simulation-filter-pill[aria-pressed]:hover:not(:disabled):not([aria-pressed="true"]) {
-  background-color: #e2e8f0 !important;
-  border-color: #94a3b8 !important;
-  color: #0f172a !important;
+  background-color: #E6ECF2 !important;
+  border-color: #94A3B8 !important;
+  color: #051C2C !important;
 }
 html:not(.dark) .simulation-details-page .simulation-filter-pill[aria-pressed="true"],
+html:not(.dark) .simulation-postrun-portal .simulation-filter-pill[aria-pressed="true"],
 html:not(.dark) .simulation-error-inspector-modal .simulation-filter-pill[aria-pressed="true"],
 html:not(.dark) .simulation-filter-pill[aria-pressed="true"] {
-  background-color: #037ffc !important;
-  border-color: #037ffc !important;
-  color: #ffffff !important;
+  background-color: #2251FF !important;
+  border-color: #2251FF !important;
+  color: #FFFFFF !important;
   font-weight: 600 !important;
 }
 html:not(.dark) .simulation-details-page .simulation-filter-pill[aria-pressed="true"] *,
+html:not(.dark) .simulation-postrun-portal .simulation-filter-pill[aria-pressed="true"] *,
 html:not(.dark) .simulation-error-inspector-modal .simulation-filter-pill[aria-pressed="true"] *,
 html:not(.dark) .simulation-filter-pill[aria-pressed="true"] * {
-  color: #ffffff !important;
+  color: #FFFFFF !important;
 }
 html:not(.dark) .simulation-details-page .simulation-filter-pill[data-tone="error"][aria-pressed="true"],
+html:not(.dark) .simulation-postrun-portal .simulation-filter-pill[data-tone="error"][aria-pressed="true"],
 html:not(.dark) .simulation-error-inspector-modal .simulation-filter-pill[data-tone="error"][aria-pressed="true"],
 html:not(.dark) .simulation-filter-pill[data-tone="error"][aria-pressed="true"] {
-  background-color: #dc2626 !important;
-  border-color: #dc2626 !important;
-  color: #ffffff !important;
+  background-color: #B91C1C !important;
+  border-color: #B91C1C !important;
+  color: #FFFFFF !important;
 }
 html:not(.dark) .simulation-details-page .simulation-filter-pill[data-tone="warn"][aria-pressed="true"],
+html:not(.dark) .simulation-postrun-portal .simulation-filter-pill[data-tone="warn"][aria-pressed="true"],
 html:not(.dark) .simulation-error-inspector-modal .simulation-filter-pill[data-tone="warn"][aria-pressed="true"],
 html:not(.dark) .simulation-filter-pill[data-tone="warn"][aria-pressed="true"] {
-  background-color: #d97706 !important;
-  border-color: #d97706 !important;
-  color: #ffffff !important;
+  background-color: #B45309 !important;
+  border-color: #B45309 !important;
+  color: #FFFFFF !important;
 }
 
 /* Light mode: module header badges match the solid Exp badge. */
@@ -2595,3 +2692,366 @@ html:not(.dark) .welcome-page .cluster-scope-chip[aria-pressed="true"] {
 .plan-step-icon.is-active { border-color: var(--brand-accent); box-shadow: 0 0 0 4px color-mix(in srgb, var(--brand-accent) 18%, transparent); animation: status-glow-pulse 1.6s ease-in-out infinite; }
 .plan-step-icon.is-done { border-color: #10b981; background: color-mix(in srgb, #10b981 15%, transparent); color: #10b981; }
 @media (prefers-reduced-motion: reduce) { .plan-progress-indeterminate, .plan-step-icon.is-active { animation: none; } }
+
+/* ==========================================================================
+   Task t138 — Online Post-Run Workspace Light Mode (McKinsey Design System)
+   Strictly scoped to html:not(.dark) .simulation-details-page and
+   html:not(.dark) .simulation-postrun-portal so Dark Mode, shared primitives,
+   CHART_SERIES, and unrelated pages stay 100% untouched.
+   ========================================================================== */
+html:not(.dark) .simulation-details-page,
+html:not(.dark) .simulation-postrun-portal {
+  --bg-primary: #F4F6F9;
+  --bg-secondary: #EEF2F6;
+  --bg-card: #FFFFFF;
+  --bg-hover: #E6ECF2;
+  --border-color: #D5DCE6;
+  --text-primary: #051C2C;
+  --text-secondary: #253746;
+  --text-muted: #5A6B7C;
+  --brand-accent: #2251FF;
+  --brand-accent-hover: #1F40E6;
+  --brand-accent-bg: #EBF0FF;
+  --chart-grid: #D5DCE6;
+  --chart-axis: #5A6B7C;
+  --chart-cursor-fill: rgba(5, 28, 44, 0.05);
+  --chart-cursor-stroke: rgba(37, 55, 70, 0.30);
+  --color-theme-bg: #F4F6F9;
+  --color-theme-card: #FFFFFF;
+  --color-theme-border: #D5DCE6;
+  --color-theme-text: #051C2C;
+  --color-theme-muted: #5A6B7C;
+  color: var(--text-primary);
+}
+html:not(.dark) .simulation-details-page {
+  background-color: var(--bg-primary);
+}
+
+/* M-2c: Flatten inner card/panel shadows inside portals while preserving outer drawer/modal elevation. */
+html:not(.dark) .simulation-postrun-portal [class*="shadow-"]:not(.lens-chart-tooltip):not(.lens-help-tooltip):not(.lens-multiselect-menu):not([role="menu"]) {
+  box-shadow: none !important;
+}
+
+/* Scoped ToggleGroup */
+html:not(.dark) .simulation-details-page div.lens-toggle-group[role="group"],
+html:not(.dark) .simulation-details-page .lens-toggle-group,
+html:not(.dark) .simulation-postrun-portal div.lens-toggle-group[role="group"],
+html:not(.dark) .simulation-postrun-portal .lens-toggle-group {
+  background-color: #EEF2F6 !important;
+  border-color: #D5DCE6 !important;
+}
+html:not(.dark) .simulation-details-page .lens-toggle-group .lens-toggle-option:not([aria-pressed="true"]),
+html:not(.dark) .simulation-postrun-portal .lens-toggle-group .lens-toggle-option:not([aria-pressed="true"]) {
+  background-color: transparent !important;
+  color: #253746 !important;
+}
+html:not(.dark) .simulation-details-page .lens-toggle-group .lens-toggle-option:hover:not(:disabled):not([aria-pressed="true"]),
+html:not(.dark) .simulation-postrun-portal .lens-toggle-group .lens-toggle-option:hover:not(:disabled):not([aria-pressed="true"]) {
+  background-color: #E6ECF2 !important;
+  color: #051C2C !important;
+}
+html:not(.dark) .simulation-details-page .lens-toggle-group .lens-toggle-option[aria-pressed="true"],
+html:not(.dark) .simulation-postrun-portal .lens-toggle-group .lens-toggle-option[aria-pressed="true"] {
+  background-color: #2251FF !important;
+  color: #FFFFFF !important;
+  font-weight: 600 !important;
+  box-shadow: none !important;
+}
+html:not(.dark) .simulation-details-page .lens-toggle-group .lens-toggle-option[aria-pressed="true"] *,
+html:not(.dark) .simulation-details-page .lens-toggle-group .lens-toggle-option[aria-pressed="true"] svg,
+html:not(.dark) .simulation-postrun-portal .lens-toggle-group .lens-toggle-option[aria-pressed="true"] *,
+html:not(.dark) .simulation-postrun-portal .lens-toggle-group .lens-toggle-option[aria-pressed="true"] svg {
+  color: #FFFFFF !important;
+}
+
+/* Scoped MultiSelectDropdown */
+html:not(.dark) .simulation-details-page .lens-multiselect-trigger[data-has-selection="true"],
+html:not(.dark) .simulation-postrun-portal .lens-multiselect-trigger[data-has-selection="true"] {
+  border-color: #2251FF !important;
+  background-color: #EBF0FF !important;
+}
+html:not(.dark) .simulation-details-page .lens-multiselect-trigger[data-has-selection="true"] .lens-multiselect-count,
+html:not(.dark) .simulation-postrun-portal .lens-multiselect-trigger[data-has-selection="true"] .lens-multiselect-count {
+  background-color: #2251FF !important;
+  color: #FFFFFF !important;
+}
+html:not(.dark) .simulation-details-page div.lens-multiselect-menu[role="group"],
+html:not(.dark) .simulation-details-page .lens-multiselect-menu,
+html:not(.dark) .simulation-postrun-portal div.lens-multiselect-menu[role="group"],
+html:not(.dark) .simulation-postrun-portal .lens-multiselect-menu {
+  background-color: #FFFFFF !important;
+  border-color: #D5DCE6 !important;
+  box-shadow: 0 10px 25px -5px rgba(5, 28, 44, 0.12), 0 4px 10px -4px rgba(5, 28, 44, 0.06) !important;
+}
+html:not(.dark) .simulation-details-page .lens-multiselect-option:hover:not(:disabled):not([aria-checked="true"]),
+html:not(.dark) .simulation-postrun-portal .lens-multiselect-option:hover:not(:disabled):not([aria-checked="true"]) {
+  background-color: #E6ECF2 !important;
+}
+html:not(.dark) .simulation-details-page .lens-multiselect-option[aria-checked="true"],
+html:not(.dark) .simulation-postrun-portal .lens-multiselect-option[aria-checked="true"] {
+  background-color: #EBF0FF !important;
+  color: #1939B7 !important;
+}
+html:not(.dark) .simulation-details-page .lens-multiselect-option[aria-checked="true"] .lens-multiselect-label,
+html:not(.dark) .simulation-postrun-portal .lens-multiselect-option[aria-checked="true"] .lens-multiselect-label {
+  color: #1939B7 !important;
+}
+html:not(.dark) .simulation-details-page .lens-multiselect-option[aria-checked="true"] .lens-multiselect-check,
+html:not(.dark) .simulation-postrun-portal .lens-multiselect-option[aria-checked="true"] .lens-multiselect-check {
+  background-color: #2251FF !important;
+  border-color: #2251FF !important;
+  color: #FFFFFF !important;
+}
+html:not(.dark) .simulation-details-page .lens-multiselect-option[aria-checked="true"] .lens-multiselect-check svg,
+html:not(.dark) .simulation-postrun-portal .lens-multiselect-option[aria-checked="true"] .lens-multiselect-check svg {
+  color: #FFFFFF !important;
+}
+
+/* Scoped Choice Pills */
+html:not(.dark) .simulation-details-page .simulation-choice-pill:not([aria-pressed="true"]):not([data-selected="true"]),
+html:not(.dark) .simulation-postrun-portal .simulation-choice-pill:not([aria-pressed="true"]):not([data-selected="true"]) {
+  background-color: #EEF2F6 !important;
+  border-color: #D5DCE6 !important;
+  color: #253746 !important;
+}
+html:not(.dark) .simulation-details-page .simulation-choice-pill:not(:disabled):not([aria-pressed="true"]):not([data-selected="true"]):hover,
+html:not(.dark) .simulation-postrun-portal .simulation-choice-pill:not(:disabled):not([aria-pressed="true"]):not([data-selected="true"]):hover {
+  background-color: #E6ECF2 !important;
+  border-color: #94A3B8 !important;
+  color: #051C2C !important;
+}
+html:not(.dark) .simulation-details-page .simulation-choice-pill:is([aria-pressed="true"], [data-selected="true"]),
+html:not(.dark) .simulation-postrun-portal .simulation-choice-pill:is([aria-pressed="true"], [data-selected="true"]) {
+  background-color: #2251FF !important;
+  border-color: #2251FF !important;
+  color: #FFFFFF !important;
+  font-weight: 600 !important;
+}
+html:not(.dark) .simulation-details-page .simulation-choice-pill:is([aria-pressed="true"], [data-selected="true"]) *,
+html:not(.dark) .simulation-postrun-portal .simulation-choice-pill:is([aria-pressed="true"], [data-selected="true"]) * {
+  color: #FFFFFF !important;
+}
+
+/* Scoped Secondary & Outline Buttons (eliminates baby-blue hover) */
+html:not(.dark) .simulation-details-page [class~="bg-[#f3f4f6]"],
+html:not(.dark) .simulation-details-page [class~="hover:bg-[#e6f6fe]"],
+html:not(.dark) .simulation-postrun-portal [class~="bg-[#f3f4f6]"],
+html:not(.dark) .simulation-postrun-portal [class~="hover:bg-[#e6f6fe]"] {
+  background-color: #FFFFFF !important;
+  border-color: #D5DCE6 !important;
+  color: #253746 !important;
+}
+html:not(.dark) .simulation-details-page [class~="bg-[#f3f4f6]"]:hover,
+html:not(.dark) .simulation-details-page [class~="hover:bg-[#e6f6fe]"]:hover,
+html:not(.dark) .simulation-postrun-portal [class~="bg-[#f3f4f6]"]:hover,
+html:not(.dark) .simulation-postrun-portal [class~="hover:bg-[#e6f6fe]"]:hover {
+  background-color: #EEF2F6 !important;
+  border-color: #94A3B8 !important;
+  color: #051C2C !important;
+}
+
+/* Verdict Hero Card & Semantic Hooks */
+html:not(.dark) .simulation-details-page .simulation-verdict-hero {
+  background-color: #FFFFFF !important;
+  background-image: none !important;
+  border-color: #D5DCE6 !important;
+}
+html:not(.dark) .simulation-details-page .simulation-evidence-card:not(:disabled):hover,
+html:not(.dark) .simulation-postrun-portal .simulation-evidence-card:not(:disabled):hover {
+  border-color: #2251FF !important;
+}
+html:not(.dark) .simulation-details-page a.simulation-evidence-card:hover,
+html:not(.dark) .simulation-postrun-portal a.simulation-evidence-card:hover {
+  color: #1F40E6 !important;
+}
+html:not(.dark) .simulation-details-page .simulation-recommendation-box {
+  background-color: #F4F6F9 !important;
+  border-color: #D5DCE6 !important;
+  border-left: 3px solid #2251FF !important;
+}
+html:not(.dark) .simulation-details-page .simulation-row-selected {
+  background-color: #EBF0FF !important;
+}
+
+/* M-2b: Neutral icon boxes & evidence chips stay #EEF2F6 rather than washing out to #FFFFFF */
+html:not(.dark) .simulation-details-page [class~="bg-slate-100"],
+html:not(.dark) .simulation-details-page [class~="bg-slate-100/70"],
+html:not(.dark) .simulation-details-page [class~="bg-slate-200/70"],
+html:not(.dark) .simulation-postrun-portal [class~="bg-slate-100"],
+html:not(.dark) .simulation-postrun-portal [class~="bg-slate-100/70"],
+html:not(.dark) .simulation-postrun-portal [class~="bg-slate-200/70"] {
+  background-color: #EEF2F6 !important;
+}
+
+/* Scoped Tailwind Ink & Info Callout Harmonization (M-1 WCAG AA >= 4.5:1) */
+html:not(.dark) .simulation-details-page [class~="text-cyan-600"],
+html:not(.dark) .simulation-details-page [class~="text-sky-500"],
+html:not(.dark) .simulation-details-page [class~="text-sky-600"],
+html:not(.dark) .simulation-details-page [class~="text-sky-700"],
+html:not(.dark) .simulation-details-page [class~="text-blue-600"],
+html:not(.dark) .simulation-postrun-portal [class~="text-cyan-600"],
+html:not(.dark) .simulation-postrun-portal [class~="text-sky-500"],
+html:not(.dark) .simulation-postrun-portal [class~="text-sky-600"],
+html:not(.dark) .simulation-postrun-portal [class~="text-sky-700"],
+html:not(.dark) .simulation-postrun-portal [class~="text-blue-600"] {
+  color: #1939B7 !important;
+}
+html:not(.dark) .simulation-details-page [class~="bg-sky-500/10"],
+html:not(.dark) .simulation-postrun-portal [class~="bg-sky-500/10"] {
+  background-color: #EBF0FF !important;
+}
+html:not(.dark) .simulation-details-page [class~="border-sky-500/30"],
+html:not(.dark) .simulation-postrun-portal [class~="border-sky-500/30"] {
+  border-color: rgba(34, 81, 255, 0.30) !important;
+}
+html:not(.dark) .simulation-details-page [class~="text-sky-900"],
+html:not(.dark) .simulation-postrun-portal [class~="text-sky-900"] {
+  color: #051C2C !important;
+}
+html:not(.dark) .simulation-details-page [class~="text-emerald-600"],
+html:not(.dark) .simulation-details-page [class~="text-emerald-700"],
+html:not(.dark) .simulation-postrun-portal [class~="text-emerald-600"],
+html:not(.dark) .simulation-postrun-portal [class~="text-emerald-700"] {
+  color: #047857 !important;
+}
+html:not(.dark) .simulation-details-page [class~="text-amber-600"],
+html:not(.dark) .simulation-details-page [class~="text-amber-700"],
+html:not(.dark) .simulation-postrun-portal [class~="text-amber-600"],
+html:not(.dark) .simulation-postrun-portal [class~="text-amber-700"] {
+  color: #92400E !important;
+}
+html:not(.dark) .simulation-details-page [class~="text-red-600"],
+html:not(.dark) .simulation-details-page [class~="text-red-700"],
+html:not(.dark) .simulation-details-page [class~="text-rose-600"],
+html:not(.dark) .simulation-details-page [class~="text-rose-700"],
+html:not(.dark) .simulation-postrun-portal [class~="text-red-600"],
+html:not(.dark) .simulation-postrun-portal [class~="text-red-700"],
+html:not(.dark) .simulation-postrun-portal [class~="text-rose-600"],
+html:not(.dark) .simulation-postrun-portal [class~="text-rose-700"] {
+  color: #B91C1C !important;
+}
+
+/* M-2a & M-2d: Placed AFTER [class~="text-emerald-*"] so Royal Blue wins deterministically */
+html:not(.dark) .simulation-details-page .simulation-nav-link,
+html:not(.dark) .simulation-postrun-portal .simulation-nav-link {
+  color: #1F40E6 !important;
+}
+html:not(.dark) .simulation-details-page .simulation-nav-link:hover,
+html:not(.dark) .simulation-postrun-portal .simulation-nav-link:hover {
+  color: #1939B7 !important;
+}
+html:not(.dark) .simulation-details-page .simulation-brand-badge,
+html:not(.dark) .simulation-postrun-portal .simulation-brand-badge {
+  background-color: #EBF0FF !important;
+  border-color: rgba(34, 81, 255, 0.30) !important;
+  color: #1939B7 !important;
+}
+html:not(.dark) .simulation-details-page .simulation-row-selected .simulation-brand-badge {
+  background-color: #FFFFFF !important;
+  border-color: rgba(34, 81, 255, 0.40) !important;
+  color: #1939B7 !important;
+}
+html:not(.dark) .simulation-details-page .simulation-recommendation-label {
+  color: #1939B7 !important;
+}
+html:not(.dark) .simulation-details-page .lens-section-label,
+html:not(.dark) .simulation-postrun-portal .lens-section-label {
+  color: #1939B7 !important;
+}
+
+/* Focus rings & checkboxes */
+html:not(.dark) .simulation-details-page [class*="focus-visible:ring-emerald"]:focus-visible,
+html:not(.dark) .simulation-details-page [class*="focus:ring-[#037ffc]"]:focus,
+html:not(.dark) .simulation-postrun-portal [class*="focus-visible:ring-emerald"]:focus-visible,
+html:not(.dark) .simulation-postrun-portal [class*="focus:ring-[#037ffc]"]:focus {
+  --tw-ring-color: #2251FF !important;
+}
+html:not(.dark) .simulation-details-page [class*="focus:border-[#037ffc]"]:focus,
+html:not(.dark) .simulation-postrun-portal [class*="focus:border-[#037ffc]"]:focus {
+  border-color: #2251FF !important;
+}
+html:not(.dark) .simulation-details-page input[type="checkbox"],
+html:not(.dark) .simulation-postrun-portal input[type="checkbox"] {
+  accent-color: #2251FF;
+}
+
+/* Data tables */
+html:not(.dark) .simulation-details-page table thead,
+html:not(.dark) .simulation-postrun-portal table thead {
+  background-color: #EEF2F6;
+  border-bottom-color: #D5DCE6;
+}
+html:not(.dark) .simulation-details-page table thead th,
+html:not(.dark) .simulation-postrun-portal table thead th {
+  color: #253746;
+}
+html:not(.dark) .simulation-details-page table tbody > tr,
+html:not(.dark) .simulation-postrun-portal table tbody > tr {
+  border-color: #D5DCE6;
+}
+html:not(.dark) .simulation-details-page table tbody > tr:hover:not(.simulation-row-selected),
+html:not(.dark) .simulation-postrun-portal table tbody > tr:hover:not(.simulation-row-selected) {
+  background-color: #F4F6F9;
+}
+html:not(.dark) .simulation-details-page table td,
+html:not(.dark) .simulation-postrun-portal table td {
+  font-variant-numeric: tabular-nums;
+}
+
+/* Tooltip & popover elevation inside post-run workspace & portals */
+html:not(.dark) .simulation-details-page .lens-chart-tooltip,
+html:not(.dark) .simulation-details-page .lens-help-tooltip,
+html:not(.dark) .simulation-postrun-portal .lens-chart-tooltip,
+html:not(.dark) .simulation-postrun-portal .lens-help-tooltip {
+  background-color: #FFFFFF !important;
+  border-color: #D5DCE6 !important;
+  color: #051C2C !important;
+  box-shadow: 0 8px 24px rgba(5, 28, 44, 0.12) !important;
+}
+html:not(.dark) .simulation-details-page [role="menu"],
+html:not(.dark) .simulation-details-page .lens-multiselect-menu,
+html:not(.dark) .simulation-postrun-portal [role="menu"],
+html:not(.dark) .simulation-postrun-portal .lens-multiselect-menu {
+  box-shadow: 0 10px 25px -5px rgba(5, 28, 44, 0.12), 0 4px 10px -4px rgba(5, 28, 44, 0.06) !important;
+}
+
+/* Ask AI Markdown inside Light Mode portal */
+html:not(.dark) .simulation-postrun-portal .markdown-body h1,
+html:not(.dark) .simulation-postrun-portal .markdown-body h2,
+html:not(.dark) .simulation-postrun-portal .markdown-body h3,
+html:not(.dark) .simulation-postrun-portal .markdown-body h4,
+html:not(.dark) .simulation-postrun-portal .markdown-body h5,
+html:not(.dark) .simulation-postrun-portal .markdown-body h6 {
+  color: #051C2C !important;
+}
+html:not(.dark) .simulation-postrun-portal .markdown-body code {
+  background-color: #EEF2F6;
+  color: #051C2C;
+}
+html:not(.dark) .simulation-postrun-portal .markdown-body pre {
+  background-color: #F4F6F9;
+  border-color: #D5DCE6;
+  color: #051C2C;
+}
+html:not(.dark) .simulation-postrun-portal .markdown-body pre code {
+  background-color: transparent;
+}
+html:not(.dark) .simulation-postrun-portal .markdown-body a {
+  color: #1F40E6;
+}
+html:not(.dark) .simulation-postrun-portal .markdown-body blockquote {
+  border-left-color: #2251FF;
+  color: #253746;
+}
+html:not(.dark) .simulation-postrun-portal .markdown-body th {
+  background-color: #EEF2F6;
+  color: #051C2C;
+  border-color: #D5DCE6;
+}
+html:not(.dark) .simulation-postrun-portal .markdown-body td {
+  border-color: #D5DCE6;
+  color: #051C2C;
+}
+html:not(.dark) .simulation-postrun-portal .markdown-body hr {
+  border-top-color: #D5DCE6;
+}

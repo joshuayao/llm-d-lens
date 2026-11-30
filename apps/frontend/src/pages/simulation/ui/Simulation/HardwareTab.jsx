@@ -22,6 +22,7 @@ import {
     Server,
 } from 'lucide-react';
 import {
+    AlertTooltip,
     Badge,
     Button,
     EmptyState,
@@ -29,8 +30,12 @@ import {
     Panel,
     SectionLabel,
     StatCard,
+    useSimulationChartPalette,
 } from '../../../../shared/ui';
+import { cn } from '../../../../shared/lib/cn';
 import {
+    buildHardwareTopologyModel,
+    buildSimulationSectionAlerts,
     displayName,
     effectivePodRole,
     formatBytePair,
@@ -40,6 +45,8 @@ import {
     isBenchmarkRunnerPod,
     isFiniteMetricValue,
     numberAt,
+    resolveDeviceMetric,
+    resolveKvTierCapacityDisplay,
 } from '../../model/presentation';
 
 const EMPTY_OBJ = {};
@@ -197,8 +204,12 @@ function buildRoleBreakdown(perPodRows) {
 
 // eslint-disable-next-line react-refresh/only-export-components
 export function resolveCacheHierarchy(serverTelemetry) {
-    const cacheConfig = serverTelemetry?.cache_config || serverTelemetry?.cache_config_info || null;
-    if (!cacheConfig || typeof cacheConfig !== 'object') return null;
+    const rawCacheConfig = serverTelemetry?.cache_config || serverTelemetry?.cache_config_info || null;
+    const cacheConfig = rawCacheConfig && typeof rawCacheConfig === 'object' ? rawCacheConfig : EMPTY_OBJ;
+    const kvDisplay = resolveKvTierCapacityDisplay(serverTelemetry);
+    if (!rawCacheConfig && !kvDisplay.hostCpu.configured && !kvDisplay.localStorage.configured) {
+        return null;
+    }
 
     const engines = Array.isArray(cacheConfig.engines) ? cacheConfig.engines : EMPTY_ARR;
     const firstEngine = engines[0] || EMPTY_OBJ;
@@ -213,15 +224,16 @@ export function resolveCacheHierarchy(serverTelemetry) {
         cacheConfig.decode_hbm_capacity_tokens,
         serverTelemetry?.derived?.decode_hbm_capacity_tokens,
     );
-    const cpuBytes = positiveFinite(cacheConfig.cpu_capacity_bytes);
-    const cpuTokens = positiveFinite(cacheConfig.cpu_capacity_tokens);
-    const nvmeBytes = positiveFinite(cacheConfig.nvme_capacity_bytes, cacheConfig.disk_capacity_bytes);
+    const cpuBytes = kvDisplay.hostCpu.bytes !== null && kvDisplay.hostCpu.bytes > 0 ? kvDisplay.hostCpu.bytes : null;
+    const cpuTokens = kvDisplay.hostCpu.tokens !== null && kvDisplay.hostCpu.tokens > 0 ? kvDisplay.hostCpu.tokens : null;
+    const nvmeBytes = kvDisplay.localStorage.bytes !== null && kvDisplay.localStorage.bytes > 0 ? kvDisplay.localStorage.bytes : null;
+    const nvmeTokens = kvDisplay.localStorage.tokens !== null && kvDisplay.localStorage.tokens > 0 ? kvDisplay.localStorage.tokens : null;
     const effectiveTokens = positiveFinite(cacheConfig.effective_capacity_tokens, hbmTokens);
     const blockSize = positiveFinite(cacheConfig.block_size, firstEngine.block_size);
     const numDeviceBlocks = positiveFinite(cacheConfig.num_gpu_blocks, firstEngine.num_gpu_blocks);
     const maxKvConcurrency = positiveFinite(cacheConfig.kv_cache_max_concurrency, firstEngine.kv_cache_max_concurrency);
-    const hostKvConfigured = Boolean(cacheConfig.host_kv_configured || cpuBytes !== null || cpuTokens !== null);
-    const nvmeKvConfigured = Boolean(cacheConfig.nvme_kv_configured || nvmeBytes !== null);
+    const hostKvConfigured = kvDisplay.hostCpu.configured;
+    const nvmeKvConfigured = kvDisplay.localStorage.configured;
 
     const hasAnyCacheData = [
         hbmBytes,
@@ -231,10 +243,15 @@ export function resolveCacheHierarchy(serverTelemetry) {
         cpuBytes,
         cpuTokens,
         nvmeBytes,
+        nvmeTokens,
         effectiveTokens,
         blockSize,
         numDeviceBlocks,
-    ].some((value) => value !== null) || hostKvConfigured || nvmeKvConfigured;
+    ].some((value) => value !== null)
+        || hostKvConfigured
+        || nvmeKvConfigured
+        || kvDisplay.hostCpu.explicitDisabled
+        || kvDisplay.localStorage.explicitDisabled;
 
     if (!hasAnyCacheData) return null;
 
@@ -246,12 +263,16 @@ export function resolveCacheHierarchy(serverTelemetry) {
         cpuBytes,
         cpuTokens,
         nvmeBytes,
+        nvmeTokens,
         effectiveTokens,
         blockSize,
         numDeviceBlocks,
         maxKvConcurrency,
         hostKvConfigured,
         nvmeKvConfigured,
+        hostCpuDisplay: kvDisplay.hostCpu,
+        localStorageDisplay: kvDisplay.localStorage,
+        nodeLocalDisk: kvDisplay.nodeLocalDisk,
         engineCount: engines.length,
     };
 }
@@ -492,9 +513,748 @@ function formatDeviceMemorySummary(totalBytes, deviceCount) {
     return totalText;
 }
 
-export function HardwareTab({ task, telemetry, onSelectTab }) {
+function nicPaletteForTag(topo, tag) {
+    const normalized = String(tag || '').toLowerCase();
+    if (normalized === 'rdma') {
+        return {
+            bg: topo.nicRdmaBg,
+            border: topo.nicRdmaBorder,
+            text: topo.nicRdmaText,
+            subText: topo.nicRdmaSubText,
+        };
+    }
+    if (normalized === 'mixed') {
+        return {
+            bg: topo.nicMixedBg,
+            border: topo.nicMixedBorder,
+            text: topo.nicMixedText,
+            subText: topo.nicMixedSubText,
+        };
+    }
+    return {
+        bg: topo.nicTcpBg,
+        border: topo.nicTcpBorder,
+        text: topo.nicTcpText,
+        subText: topo.nicTcpSubText,
+    };
+}
+
+function fabricPaletteForMode(topo, mode) {
+    const normalized = String(mode || '').toLowerCase();
+    if (normalized === 'rdma') {
+        return {
+            bg: topo.fabricRdmaBg,
+            border: topo.fabricRdmaBorder,
+            text: topo.fabricRdmaText,
+            subText: topo.fabricRdmaSubText,
+            linkStroke: topo.linkRdmaStroke,
+        };
+    }
+    if (normalized === 'mixed') {
+        return {
+            bg: topo.fabricMixedBg,
+            border: topo.fabricMixedBorder,
+            text: topo.fabricMixedText,
+            subText: topo.fabricMixedSubText,
+            linkStroke: topo.linkMixedStroke,
+        };
+    }
+    return {
+        bg: topo.fabricTcpBg,
+        border: topo.fabricTcpBorder,
+        text: topo.fabricTcpText,
+        subText: topo.fabricTcpSubText,
+        linkStroke: topo.linkTcpStroke,
+    };
+}
+
+function roleShortBadge(role) {
+    const normalized = String(role || '').trim().toLowerCase();
+    if (normalized === 'prefill') return 'P';
+    if (normalized === 'decode') return 'D';
+    if (normalized === 'worker' || normalized === 'model-server') return 'W';
+    if (normalized === 'epp' || normalized === 'router') return 'R';
+    return normalized ? normalized.slice(0, 1).toUpperCase() : null;
+}
+
+function formatDeviceTileTitle(dev, idx, accelLabel) {
+    if (dev.idleSlot && String(dev.device_id || '').startsWith('idle-slot-')) {
+        return `${accelLabel} ${idx}`;
+    }
+    const rawId = nonEmptyText(dev.device_id);
+    if (!rawId) return `${accelLabel} ${idx}`;
+    if (rawId.toLowerCase().startsWith(accelLabel.toLowerCase())) return rawId;
+    if (/^\d+$/.test(rawId)) return `${accelLabel} ${rawId}`;
+    return rawId;
+}
+
+function TopologyDeviceTile({ dev, index, accelLabel, topo }) {
+    const bg = dev.allocated ? topo.accelAllocBg : topo.accelIdleBg;
+    const border = dev.allocated ? topo.accelAllocBorder : topo.accelIdleBorder;
+    const text = dev.allocated ? topo.accelAllocText : topo.accelIdleText;
+    const subText = dev.allocated ? topo.accelAllocSubText : topo.accelIdleSubText;
+    const title = formatDeviceTileTitle(dev, index, accelLabel);
+    const shortRole = dev.allocated ? roleShortBadge(dev.role) : null;
+    const hasLinkGen = dev.pciLinkGen !== null && dev.pciLinkGen !== undefined;
+    const hasLanes = dev.pciLanes !== null && dev.pciLanes !== undefined;
+    const compactLinkSpec = hasLinkGen && hasLanes
+        ? `Gen${dev.pciLinkGen} ×${dev.pciLanes}`
+        : hasLinkGen
+            ? `Gen${dev.pciLinkGen}`
+            : hasLanes
+                ? `×${dev.pciLanes}`
+                : null;
+    const linkSpec = compactLinkSpec ? `PCIe ${compactLinkSpec}` : null;
+    const tileSubMeta = [dev.pci_bdf, compactLinkSpec].filter(Boolean).join(' · ');
+    const tileTooltip = [
+        title,
+        dev.model,
+        dev.pci_bdf,
+        linkSpec,
+        dev.allocated ? 'Allocated' : 'Unallocated / Idle',
+        dev.pod ? `Pod: ${dev.pod}` : null,
+    ].filter(Boolean).join(' · ');
+
+    return (
+        <div
+            data-testid={dev.allocated ? 'topology-device-allocated' : 'topology-device-idle'}
+            title={tileTooltip}
+            className="flex min-w-0 flex-col justify-between rounded-md border px-2 py-1.5 text-[11px] leading-tight"
+            style={{ backgroundColor: bg, borderColor: border, color: text }}
+        >
+            <div className="flex items-center justify-between gap-1 font-semibold">
+                <span className="truncate">{title}</span>
+                {shortRole && (
+                    <span
+                        className="rounded border px-1 py-0.5 font-mono text-[9px] font-bold"
+                        style={{ borderColor: border, color: text }}
+                    >
+                        {shortRole}
+                    </span>
+                )}
+            </div>
+            <div className="mt-1 truncate text-[10px]" style={{ color: subText }}>
+                {dev.allocated ? (dev.model || 'Allocated') : 'Idle Slot'}
+            </div>
+            {tileSubMeta && (
+                <div className="mt-0.5 truncate font-mono text-[9px]" style={{ color: subText }}>
+                    {tileSubMeta}
+                </div>
+            )}
+        </div>
+    );
+}
+
+function TopologyNicTile({ nic, topo }) {
+    const nicColors = nicPaletteForTag(topo, nic.transportTag);
+    const speedLabel = nic.speedGbps !== null ? `${formatDecimal(nic.speedGbps).replace(/\.00$/, '')}GbE` : null;
+    const linkMeta = [
+        nic.hcaType,
+        speedLabel,
+        nic.mtuLabel || (nic.mtuBytes !== null ? `MTU ${formatCount(nic.mtuBytes)}` : null),
+    ].filter(Boolean).join(' · ');
+    const throughputText = nic.observedGbps !== null && nic.observedGbps > 0
+        ? `${formatDecimal(nic.observedGbps)} Gb/s`
+        : nic.bypassInferred
+            ? 'Kernel-Bypass'
+            : null;
+    const displayLabel = nic.displayDevice || nic.device;
+
+    return (
+        <div
+            data-testid="topology-active-nic"
+            title={nic.tooltip || displayLabel}
+            className="flex min-w-0 flex-col justify-between rounded-md border px-2 py-1.5 text-[11px] leading-tight"
+            style={{
+                backgroundColor: nicColors.bg,
+                borderColor: nicColors.border,
+                color: nicColors.text,
+            }}
+        >
+            <div className="flex items-center justify-between gap-1 font-semibold">
+                <span className="truncate font-mono">{displayLabel}</span>
+                <span
+                    className="shrink-0 rounded border px-1 py-0.5 text-[9px] font-bold uppercase"
+                    style={{ borderColor: nicColors.border, color: nicColors.text }}
+                >
+                    {nic.transportTag}
+                </span>
+            </div>
+            {linkMeta && (
+                <div className="mt-1 truncate text-[10px]" style={{ color: nicColors.subText }}>
+                    {linkMeta}
+                </div>
+            )}
+            {throughputText && (
+                <div className="mt-0.5 truncate font-mono text-[10px]" style={{ color: nicColors.subText }}>
+                    {throughputText}
+                </div>
+            )}
+        </div>
+    );
+}
+
+function TopologyBranchTreeSvg({ childCount, stroke }) {
+    if (childCount <= 0) return null;
+    const centers = Array.from({ length: childCount }, (_, idx) => ((idx + 0.5) / childCount) * 100);
+    const firstX = centers[0];
+    const lastX = centers[centers.length - 1];
+
+    return (
+        <div className="w-full" aria-hidden="true">
+            <svg
+                className="block h-4 w-full"
+                viewBox="0 0 100 18"
+                preserveAspectRatio="none"
+            >
+                <line
+                    x1="50"
+                    y1="0"
+                    x2="50"
+                    y2="9"
+                    stroke={stroke}
+                    strokeWidth="1.5"
+                    vectorEffect="non-scaling-stroke"
+                />
+                {childCount > 1 && (
+                    <line
+                        x1={firstX}
+                        y1="9"
+                        x2={lastX}
+                        y2="9"
+                        stroke={stroke}
+                        strokeWidth="1.5"
+                        vectorEffect="non-scaling-stroke"
+                    />
+                )}
+                {centers.map((x, idx) => (
+                    <line
+                        key={idx}
+                        x1={x}
+                        y1="9"
+                        x2={x}
+                        y2="18"
+                        stroke={stroke}
+                        strokeWidth="1.5"
+                        vectorEffect="non-scaling-stroke"
+                    />
+                ))}
+            </svg>
+        </div>
+    );
+}
+
+function TopologyControlTrunkSvg({ groupCount, stroke }) {
+    if (groupCount <= 0) return null;
+    const visualCols = Math.min(groupCount, 3);
+    const centers = Array.from({ length: visualCols }, (_, idx) => ((idx + 0.5) / visualCols) * 100);
+    const firstX = centers[0];
+    const lastX = centers[centers.length - 1];
+
+    return (
+        <div className="w-full" aria-hidden="true">
+            <svg
+                className="block h-5 w-full"
+                viewBox="0 0 100 20"
+                preserveAspectRatio="none"
+            >
+                <line
+                    x1="50"
+                    y1="0"
+                    x2="50"
+                    y2="10"
+                    stroke={stroke}
+                    strokeWidth="1.5"
+                    vectorEffect="non-scaling-stroke"
+                />
+                {visualCols > 1 && (
+                    <line
+                        x1={firstX}
+                        y1="10"
+                        x2={lastX}
+                        y2="10"
+                        stroke={stroke}
+                        strokeWidth="1.5"
+                        vectorEffect="non-scaling-stroke"
+                    />
+                )}
+                {centers.map((x, idx) => (
+                    <line
+                        key={idx}
+                        x1={x}
+                        y1="10"
+                        x2={x}
+                        y2="20"
+                        stroke={stroke}
+                        strokeWidth="1.5"
+                        vectorEffect="non-scaling-stroke"
+                    />
+                ))}
+            </svg>
+        </div>
+    );
+}
+
+function TopologyRootComplexBlock({ rc, group, accelLabel, topo, startTileIndex }) {
+    const showCompactDevs = rc.devices.length > 16;
+    const deviceSlots = showCompactDevs ? 1 : rc.devices.length;
+    const totalChildren = deviceSlots + rc.activeNics.length;
+    const branchCount = Math.min(totalChildren, 4);
+    const childRowClass = cn(
+        'gap-1.5',
+        totalChildren <= 4 && 'grid',
+        totalChildren === 1 && 'grid-cols-1',
+        totalChildren === 2 && 'grid-cols-2',
+        totalChildren === 3 && 'grid-cols-3',
+        totalChildren === 4 && 'grid-cols-4',
+        totalChildren > 4 && 'grid grid-cols-2 sm:grid-cols-4',
+    );
+
+    return (
+        <div
+            data-testid="topology-pcie-rc"
+            className="rounded-md border p-2"
+            style={{ backgroundColor: topo.pciBoxBg, borderColor: topo.pciBoxBorder }}
+        >
+            <div
+                className="truncate rounded border px-2 py-0.5 text-center font-mono text-[10px] font-semibold"
+                style={{
+                    backgroundColor: topo.rcHeaderBg,
+                    borderColor: topo.rcHeaderBorder,
+                    color: topo.rcHeaderText,
+                }}
+                title={rc.tooltip}
+            >
+                {rc.label}
+            </div>
+
+            <div className="flex justify-center" aria-hidden="true">
+                <svg width="2" height="8" viewBox="0 0 2 8">
+                    <line x1="1" y1="0" x2="1" y2="8" stroke={topo.linkPciStroke} strokeWidth="1.5" />
+                </svg>
+            </div>
+
+            <div
+                className="truncate rounded px-2 py-0.5 text-center font-mono text-[10px] font-semibold"
+                style={{ backgroundColor: topo.pciBarBg, color: topo.pciBarText }}
+                title={rc.switchTooltip || rc.switchLabel}
+            >
+                {rc.switchLabel}
+            </div>
+
+            {totalChildren > 0 && (
+                <>
+                    <TopologyBranchTreeSvg
+                        childCount={totalChildren > 4 ? branchCount : totalChildren}
+                        stroke={topo.linkPciStroke}
+                    />
+                    <div className={childRowClass}>
+                        {showCompactDevs ? (
+                            <div
+                                className="rounded-md border px-2.5 py-1.5 text-xs font-medium"
+                                style={{
+                                    backgroundColor: topo.accelAllocBg,
+                                    borderColor: topo.accelAllocBorder,
+                                    color: topo.accelAllocText,
+                                }}
+                            >
+                                {formatCount(rc.allocCount)} allocated / {formatCount(rc.totalCount)} {accelLabel}
+                                {group.accelModel ? ` (${group.accelModel})` : ''}
+                            </div>
+                        ) : (
+                            rc.devices.map((dev, devIdx) => (
+                                <TopologyDeviceTile
+                                    key={`${rc.key}-${dev.device_id}-${devIdx}`}
+                                    dev={dev}
+                                    index={startTileIndex + devIdx}
+                                    accelLabel={accelLabel}
+                                    topo={topo}
+                                />
+                            ))
+                        )}
+                        {rc.activeNics.map((nic, nicIdx) => (
+                            <TopologyNicTile
+                                key={`${rc.key}-nic-${nic.displayDevice || nic.device}-${nicIdx}`}
+                                nic={nic}
+                                topo={topo}
+                            />
+                        ))}
+                    </div>
+                </>
+            )}
+        </div>
+    );
+}
+
+function HardwareTopologyDiagram({ topologyModel, topo }) {
+    const fabricStyle = fabricPaletteForMode(topo, topologyModel.transport.mode);
+    const nicLegendPalette = nicPaletteForTag(topo, topologyModel.transport.shortLabel);
+    const linkDash = topologyModel.transport.linkStyle === 'dashed' ? '4 2' : undefined;
+    const connectorDash = topologyModel.transport.linkStyle === 'dashed' ? '5 3' : undefined;
+    const groupCount = topologyModel.groups.length;
+    const gridClass = cn(
+        'grid gap-4',
+        groupCount === 1 && 'grid-cols-1',
+        groupCount === 2 && 'grid-cols-1 xl:grid-cols-2',
+        groupCount >= 3 && 'grid-cols-1 md:grid-cols-2 xl:grid-cols-3',
+    );
+
+    return (
+        <div
+            data-testid="hardware-topology-diagram"
+            className="rounded-lg border p-4 space-y-2"
+            style={{ backgroundColor: topo.canvasBg, borderColor: topo.cardBorder }}
+        >
+            {/* Top Control / Routing Plane Card + Headline & Legend Strip */}
+            <div className="flex flex-col gap-3 lg:flex-row lg:items-center">
+                {topologyModel.controlPlane && (
+                    <div
+                        data-testid="topology-control-plane"
+                        className="shrink-0 rounded-lg border px-3 py-2 text-left lg:max-w-xs"
+                        style={{
+                            backgroundColor: topo.controlBg,
+                            borderColor: topo.controlBorder,
+                            color: topo.controlText,
+                        }}
+                    >
+                        <div className="truncate text-xs font-bold">
+                            {topologyModel.controlPlane.title}
+                        </div>
+                        <div className="mt-0.5 truncate text-[10px]" style={{ color: topo.controlSubText }}>
+                            {topologyModel.controlPlane.subtitle}
+                        </div>
+                    </div>
+                )}
+
+                <div className="min-w-0 flex-1 space-y-2 text-center">
+                    <div
+                        className="text-sm font-semibold tracking-tight"
+                        style={{ color: topo.cardHeaderText }}
+                    >
+                        {topologyModel.headline}
+                    </div>
+                    <div className="flex flex-wrap items-center justify-center gap-x-4 gap-y-1.5 text-[11px]">
+                        {topologyModel.legend.hasCpu && (
+                            <span className="inline-flex items-center gap-1.5" style={{ color: topo.cardSubText }}>
+                                <span
+                                    className="inline-block h-2.5 w-3.5 rounded-sm border"
+                                    style={{ backgroundColor: topo.cpuBg, borderColor: topo.cpuBorder }}
+                                />
+                                <span>CPU Socket</span>
+                            </span>
+                        )}
+                        {topologyModel.legend.hasMemory && (
+                            <span className="inline-flex items-center gap-1.5" style={{ color: topo.cardSubText }}>
+                                <span
+                                    className="inline-block h-2.5 w-3.5 rounded-sm border"
+                                    style={{ backgroundColor: topo.memoryBg, borderColor: topo.memoryBorder }}
+                                />
+                                <span>DIMM / NUMA Memory</span>
+                            </span>
+                        )}
+                        {(topologyModel.legend.hasSwitchBars || topologyModel.legend.hasPciDomains) && (
+                            <span className="inline-flex items-center gap-1.5" style={{ color: topo.cardSubText }}>
+                                <span
+                                    className="inline-block h-2.5 w-3.5 rounded-sm"
+                                    style={{ backgroundColor: topo.pciBarBg }}
+                                />
+                                <span>PCIe Switch / Bus</span>
+                            </span>
+                        )}
+                        {topologyModel.legend.hasAllocatedDevices && (
+                            <span className="inline-flex items-center gap-1.5" style={{ color: topo.cardSubText }}>
+                                <span
+                                    className="inline-block h-2.5 w-3.5 rounded-sm border"
+                                    style={{ backgroundColor: topo.accelAllocBg, borderColor: topo.accelAllocBorder }}
+                                />
+                                <span>Allocated {topologyModel.accelLabel}</span>
+                            </span>
+                        )}
+                        {topologyModel.legend.hasIdleSlots && (
+                            <span className="inline-flex items-center gap-1.5" style={{ color: topo.cardSubText }}>
+                                <span
+                                    className="inline-block h-2.5 w-3.5 rounded-sm border"
+                                    style={{ backgroundColor: topo.accelIdleBg, borderColor: topo.accelIdleBorder }}
+                                />
+                                <span>Unallocated / Idle {topologyModel.accelLabel}</span>
+                            </span>
+                        )}
+                        {topologyModel.legend.hasActiveNics && (
+                            <span className="inline-flex items-center gap-1.5" style={{ color: topo.cardSubText }}>
+                                <span
+                                    className="inline-block h-2.5 w-3.5 rounded-sm border"
+                                    style={{ backgroundColor: nicLegendPalette.bg, borderColor: nicLegendPalette.border }}
+                                />
+                                <span>Active {topologyModel.transport.shortLabel} NIC</span>
+                            </span>
+                        )}
+                        {topologyModel.legend.hasNumaDomains && (
+                            <span className="inline-flex items-center gap-1.5" style={{ color: topo.cardSubText }}>
+                                <span
+                                    className="inline-block h-2.5 w-3.5 rounded-sm border"
+                                    style={{ borderColor: topo.numaDashedBorder, borderStyle: 'dashed' }}
+                                />
+                                <span>NUMA Domain Boundary</span>
+                            </span>
+                        )}
+                        <span className="inline-flex items-center gap-1.5" style={{ color: topo.cardSubText }}>
+                            <svg width="18" height="8" viewBox="0 0 18 8" aria-hidden="true">
+                                <line
+                                    x1="0"
+                                    y1="4"
+                                    x2="18"
+                                    y2="4"
+                                    stroke={fabricStyle.linkStroke}
+                                    strokeWidth="2"
+                                    strokeDasharray={linkDash}
+                                />
+                            </svg>
+                            <span>{topologyModel.transport.shortLabel} Fabric Link</span>
+                        </span>
+                        {(topologyModel.legend.hasPciDomains || topologyModel.legend.hasAllocatedDevices || topologyModel.legend.hasIdleSlots) && (
+                            <span className="inline-flex items-center gap-1.5" style={{ color: topo.cardSubText }}>
+                                <svg width="18" height="8" viewBox="0 0 18 8" aria-hidden="true">
+                                    <line
+                                        x1="0"
+                                        y1="4"
+                                        x2="18"
+                                        y2="4"
+                                        stroke={topo.linkPciStroke}
+                                        strokeWidth="2"
+                                    />
+                                </svg>
+                                <span>PCIe Direct Link</span>
+                            </span>
+                        )}
+                    </div>
+                </div>
+            </div>
+
+            {/* Orthogonal Control-Plane Distribution Trunk */}
+            <TopologyControlTrunkSvg groupCount={groupCount} stroke={topo.controlLinkStroke} />
+
+            {/* Merged Homogeneous Node Group Cards */}
+            <div className={gridClass}>
+                {topologyModel.groups.map((group, groupIdx) => {
+                    const numaCount = group.numaDomains.length;
+                    const numaDomainGridClass = cn(
+                        'grid gap-3',
+                        numaCount <= 1 && 'grid-cols-1',
+                        numaCount === 2 && 'grid-cols-1 lg:grid-cols-2',
+                        numaCount >= 3 && 'grid-cols-1 sm:grid-cols-2 xl:grid-cols-4',
+                    );
+                    const fabricDropGridClass = cn(
+                        'grid gap-3 px-3',
+                        numaCount <= 1 && 'grid-cols-1',
+                        numaCount === 2 && 'grid-cols-2',
+                        numaCount >= 3 && 'grid-cols-4',
+                    );
+                    let runningTileIndex = 0;
+
+                    return (
+                        <div key={`${group.fingerprint}-${groupIdx}`} className="flex flex-col">
+                            <div
+                                data-testid="topology-node-group-card"
+                                className="flex-1 rounded-lg border p-3.5 space-y-3"
+                                style={{ backgroundColor: topo.cardBg, borderColor: topo.cardBorder }}
+                            >
+                                {/* Card Header (plain span, never Button variant="link") */}
+                                <div className="space-y-0.5">
+                                    <div
+                                        className="text-xs font-bold leading-snug"
+                                        style={{ color: topo.cardHeaderText }}
+                                        title={group.allNodeNamesTooltip}
+                                    >
+                                        <span>{group.headerTitle}</span>
+                                    </div>
+                                    {group.specSubtitle && (
+                                        <div
+                                            className="text-[11px] leading-snug"
+                                            style={{ color: topo.cardSubText }}
+                                        >
+                                            {group.specSubtitle}
+                                        </div>
+                                    )}
+                                </div>
+
+                                {/* Side-by-Side Dashed NUMA Domain Columns */}
+                                {numaCount > 0 && (
+                                    <div className={numaDomainGridClass}>
+                                        {group.numaDomains.map((nd) => (
+                                            <div
+                                                key={`numa-domain-${nd.numaIndex}`}
+                                                data-testid="topology-numa-domain"
+                                                className="flex flex-col rounded-lg border p-2.5 space-y-2"
+                                                style={{
+                                                    backgroundColor: topo.numaDomainBg,
+                                                    borderColor: topo.numaDashedBorder,
+                                                    borderStyle: 'dashed',
+                                                }}
+                                            >
+                                                {nd.dimmLabel && (
+                                                    <div
+                                                        className="rounded border px-2 py-1 text-center text-[11px] font-medium"
+                                                        style={{
+                                                            backgroundColor: topo.memoryBg,
+                                                            borderColor: topo.memoryBorder,
+                                                            color: topo.memoryText,
+                                                        }}
+                                                    >
+                                                        {nd.dimmLabel}
+                                                    </div>
+                                                )}
+
+                                                {nd.cpuTitle && (
+                                                    <div
+                                                        className="rounded border px-2.5 py-1.5"
+                                                        style={{
+                                                            backgroundColor: topo.cpuBg,
+                                                            borderColor: topo.cpuBorder,
+                                                            color: topo.cpuText,
+                                                        }}
+                                                    >
+                                                        <div className="truncate text-[11px] font-semibold">
+                                                            {nd.cpuTitle}
+                                                        </div>
+                                                        {nd.cpuSubtitle && (
+                                                            <div className="text-[10px]" style={{ color: topo.cpuSubText }}>
+                                                                {nd.cpuSubtitle}
+                                                            </div>
+                                                        )}
+                                                    </div>
+                                                )}
+
+                                                {nd.cpuTitle && nd.rootComplexes.length > 0 && (
+                                                    <div className="flex justify-center" aria-hidden="true">
+                                                        <svg width="2" height="10" viewBox="0 0 2 10">
+                                                            <line x1="1" y1="0" x2="1" y2="10" stroke={topo.linkPciStroke} strokeWidth="1.5" />
+                                                        </svg>
+                                                    </div>
+                                                )}
+
+                                                {/* Stacked PCIe Root Complexes inside NUMA Domain */}
+                                                <div className="flex flex-col space-y-2">
+                                                    {nd.rootComplexes.map((rc, rcIdx) => {
+                                                        const startTileIndex = runningTileIndex;
+                                                        runningTileIndex += rc.devices.length;
+                                                        return (
+                                                            <React.Fragment key={rc.key}>
+                                                                {rcIdx > 0 && (
+                                                                    <div className="flex justify-center" aria-hidden="true">
+                                                                        <svg width="2" height="8" viewBox="0 0 2 8">
+                                                                            <line x1="1" y1="0" x2="1" y2="8" stroke={topo.linkPciStroke} strokeWidth="1.5" />
+                                                                        </svg>
+                                                                    </div>
+                                                                )}
+                                                                <TopologyRootComplexBlock
+                                                                    rc={rc}
+                                                                    group={group}
+                                                                    accelLabel={topologyModel.accelLabel}
+                                                                    topo={topo}
+                                                                    startTileIndex={startTileIndex}
+                                                                />
+                                                            </React.Fragment>
+                                                        );
+                                                    })}
+                                                </div>
+                                            </div>
+                                        ))}
+                                    </div>
+                                )}
+
+                                {/* Unassigned Slots Bay (BDF-less idle slots on nodes with physical PCI devices) */}
+                                {group.unassignedDevices && group.unassignedDevices.length > 0 && (
+                                    <div
+                                        data-testid="topology-unassigned-slots"
+                                        className="rounded-md border p-2 space-y-1.5"
+                                        style={{ backgroundColor: topo.pciBoxBg, borderColor: topo.pciBoxBorder }}
+                                    >
+                                        <div
+                                            className="rounded px-2 py-0.5 font-mono text-[10px] font-semibold"
+                                            style={{ backgroundColor: topo.pciBarBg, color: topo.pciBarText }}
+                                        >
+                                            Unassigned Slots
+                                        </div>
+                                        <div className="grid grid-cols-2 gap-1.5 sm:grid-cols-4">
+                                            {group.unassignedDevices.map((dev, devIdx) => {
+                                                const tileIdx = runningTileIndex;
+                                                runningTileIndex += 1;
+                                                return (
+                                                    <TopologyDeviceTile
+                                                        key={`unassigned-${dev.device_id}-${devIdx}`}
+                                                        dev={dev}
+                                                        index={tileIdx}
+                                                        accelLabel={topologyModel.accelLabel}
+                                                        topo={topo}
+                                                    />
+                                                );
+                                            })}
+                                        </div>
+                                    </div>
+                                )}
+                            </div>
+
+                            {/* Per-NUMA Fabric Vertical Drop Connectors */}
+                            <div className={fabricDropGridClass} aria-hidden="true">
+                                {(numaCount > 0 ? group.numaDomains : [{ numaIndex: 0 }]).map((nd) => (
+                                    <div key={`fabric-drop-${nd.numaIndex}`} className="flex justify-center">
+                                        <svg width="4" height="20" viewBox="0 0 4 20">
+                                            <line
+                                                x1="2"
+                                                y1="0"
+                                                x2="2"
+                                                y2="20"
+                                                stroke={fabricStyle.linkStroke}
+                                                strokeWidth="2"
+                                                strokeDasharray={connectorDash}
+                                            />
+                                        </svg>
+                                    </div>
+                                ))}
+                            </div>
+                        </div>
+                    );
+                })}
+            </div>
+
+            {/* Bottom Data Plane Fabric Banner */}
+            <div
+                data-testid="topology-fabric-banner"
+                className="rounded-lg border px-4 py-2.5 text-center"
+                style={{
+                    backgroundColor: fabricStyle.bg,
+                    borderColor: fabricStyle.border,
+                    color: fabricStyle.text,
+                }}
+            >
+                <div className="text-xs font-bold">{topologyModel.fabricTitle}</div>
+                {topologyModel.fabricMeta && (
+                    <div className="mt-0.5 text-[11px]" style={{ color: fabricStyle.subText }}>
+                        {topologyModel.fabricMeta}
+                    </div>
+                )}
+            </div>
+        </div>
+    );
+}
+
+export function HardwareTab({ task, telemetry, onSelectTab, computing = false, telemetryLoading = false }) {
+    const isComputing = Boolean(computing || telemetryLoading);
+    const sectionAlerts = useMemo(
+        () => (isComputing ? {} : buildSimulationSectionAlerts(task, telemetry)),
+        [isComputing, task, telemetry],
+    );
+    const palette = useSimulationChartPalette();
+    const topo = palette.topology;
     const info = useMemo(() => resolveHardwareSummary(task, telemetry), [task, telemetry]);
-    const hasInventory = info.perNodeRows.length > 0 || info.perPodRows.length > 0 || Boolean(info.cacheHierarchy);
+    const topologyModel = useMemo(() => buildHardwareTopologyModel(task, telemetry), [task, telemetry]);
+    const deviceInfoExpr = resolveDeviceMetric(info.serverTelemetry, 'device_info');
+    const deviceVramExpr = resolveDeviceMetric(info.serverTelemetry, 'vram');
+    const deviceVramAggExpr = resolveDeviceMetric(info.serverTelemetry, 'vram', { aggregated: true });
+    const hasInventory = info.perNodeRows.length > 0
+        || info.perPodRows.length > 0
+        || Boolean(info.cacheHierarchy)
+        || topologyModel.available;
 
     const allocatedCardValue = useMemo(() => {
         if (info.totalAlloc !== null && info.totalAccelCap !== null && info.totalAccelCap > 0) {
@@ -506,8 +1266,8 @@ export function HardwareTab({ task, telemetry, onSelectTab }) {
         if (info.totalAccelCap !== null && info.totalAccelCap > 0) {
             return `${formatCount(info.totalAccelCap)} capacity`;
         }
-        return 'Not reported';
-    }, [info.totalAlloc, info.totalAccelCap]);
+        return isComputing ? '—' : 'Not reported';
+    }, [info.totalAlloc, info.totalAccelCap, isComputing]);
 
     const nodeCapacityText = useMemo(() => {
         if (info.totalAccelCap !== null && info.totalAccelAllocatable !== null) {
@@ -521,13 +1281,13 @@ export function HardwareTab({ task, telemetry, onSelectTab }) {
 
     const nodesPodsValue = (info.nodeCount > 0 || info.podCount > 0)
         ? `${formatCount(info.nodeCount)} ${info.nodeCount === 1 ? 'node' : 'nodes'} · ${formatCount(info.podCount)} ${info.podCount === 1 ? 'pod' : 'pods'}`
-        : 'Not reported';
+        : (isComputing ? '—' : 'Not reported');
 
     const hostComputeValue = info.totalCpuCapCores !== null
         ? formatCores(info.totalCpuCapCores)
         : info.totalHostMemBytes !== null
-            ? (formatBytes(info.totalHostMemBytes) || 'Not reported')
-            : 'Not reported';
+            ? (formatBytes(info.totalHostMemBytes) || (isComputing ? '—' : 'Not reported'))
+            : (isComputing ? '—' : 'Not reported');
 
     const fallbackMessage = !info.isDeployment
         ? 'This benchmark targeted an external inference endpoint without cluster node or pod visibility. Known target metadata and any recorded hardware label remain summarized above.'
@@ -547,10 +1307,13 @@ export function HardwareTab({ task, telemetry, onSelectTab }) {
                         label="Hardware Overview help"
                         align="start"
                         iconSize={12}
-                        formula="Inventory = Target_Metadata ∪ Cluster_Node_Specs ∪ Serving_Pod_Allocations"
+                        formula={`Inventory = Target_Metadata ∪ kube_node_status_capacity ∪ kube_pod_container_resource_requests ∪ ${deviceInfoExpr}`}
                     >
                         Summary of the target environment, accelerator hardware profile, participating cluster nodes and pods, and host compute capacity for this benchmark run.
                     </HelpTooltip>
+                    {!isComputing && !(topologyModel.available && topologyModel.groups.length > 0) && (
+                        <AlertTooltip alerts={sectionAlerts['h-topology']} label="Hardware Overview issues" />
+                    )}
                 </div>
 
                 <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-5">
@@ -599,12 +1362,38 @@ export function HardwareTab({ task, telemetry, onSelectTab }) {
 
                     <StatCard
                         compact
+                        icon={<Layers className="h-4 w-4" />}
+                        title="Serving Nodes & Pods"
+                        help="Count of distinct Kubernetes nodes hosting serving pods and total participating pods broken down by serving role."
+                        helpFormula="Nodes = count(kube_node_info);  Pods = count(kube_pod_info)  (role ≠ runner)"
+                        helpAlign="center"
+                        value={nodesPodsValue}
+                        details={[
+                            {
+                                label: 'Role Breakdown',
+                                value: info.roleBreakdownLabel || '—',
+                                help: 'Pod counts partitioned across Prefill, Decode, Worker, and Router roles.',
+                                formula: 'Count(role) = |{p ∈ kube_pod_info : effective_role(p) = role}|',
+                            },
+                            {
+                                label: 'Serving Pods',
+                                value: info.perPodRows.length > 0
+                                    ? formatCount(info.servingPodCount)
+                                    : (info.podCount > 0 ? formatCount(info.podCount) : '—'),
+                                help: 'Total model-serving pods excluding gateway routers and benchmark client jobs.',
+                                formula: 'Serving_Pods = |{p ∈ kube_pod_info : p.role ∉ {epp, router, runner}}|',
+                            },
+                        ]}
+                    />
+
+                    <StatCard
+                        compact
                         icon={<Cpu className="h-4 w-4" />}
                         title="Accelerator Profile"
                         help="Profile-driven accelerator hardware model, vendor, and metric group detected on participating serving nodes or recorded on the task."
-                        helpFormula="Profile = Accelerator_Summary ?? Profile_Models ?? Task_Hardware"
+                        helpFormula={`Profile = count(${deviceInfoExpr}) ∪ Hardware_Profile ?? Task_Hardware`}
                         helpAlign="center"
-                        value={info.acceleratorModel}
+                        value={isComputing && info.acceleratorModel === 'Not reported' ? '—' : info.acceleratorModel}
                         details={[
                             {
                                 label: 'Profile',
@@ -629,36 +1418,10 @@ export function HardwareTab({ task, telemetry, onSelectTab }) {
 
                     <StatCard
                         compact
-                        icon={<Layers className="h-4 w-4" />}
-                        title="Serving Nodes & Pods"
-                        help="Count of distinct Kubernetes nodes hosting serving pods and total participating pods broken down by serving role."
-                        helpFormula="Nodes = |per_node|;  Pods = |{p ∈ per_pod : p.role ≠ runner}|"
-                        helpAlign="center"
-                        value={nodesPodsValue}
-                        details={[
-                            {
-                                label: 'Role Breakdown',
-                                value: info.roleBreakdownLabel || '—',
-                                help: 'Pod counts partitioned across Prefill, Decode, Worker, and Router roles.',
-                                formula: 'Count(role) = |{p ∈ per_pod : effective_role(p) = role}|',
-                            },
-                            {
-                                label: 'Serving Pods',
-                                value: info.perPodRows.length > 0
-                                    ? formatCount(info.servingPodCount)
-                                    : (info.podCount > 0 ? formatCount(info.podCount) : '—'),
-                                help: 'Total model-serving pods excluding gateway routers and benchmark client jobs.',
-                                formula: 'Serving_Pods = |{p ∈ per_pod : p.role ∉ {epp, router, runner}}|',
-                            },
-                        ]}
-                    />
-
-                    <StatCard
-                        compact
                         icon={<MemoryStick className="h-4 w-4" />}
                         title="Allocated Accelerators & Device Memory"
                         help="Total accelerator devices allocated to serving pods versus aggregate node device capacity and total reported device memory."
-                        helpFormula="Allocated = Σ_nodes Allocated_Devices;  Total_Mem = Σ_nodes Device_Memory_Bytes"
+                        helpFormula={`Allocated = sum(kube_pod_container_resource_requests);  Total_Mem = ${deviceVramAggExpr}`}
                         helpAlign="center"
                         value={allocatedCardValue}
                         details={[
@@ -666,13 +1429,13 @@ export function HardwareTab({ task, telemetry, onSelectTab }) {
                                 label: 'Device Memory',
                                 value: formatDeviceMemorySummary(info.totalDeviceMemBytes, info.uniformDeviceMemCount),
                                 help: 'Total accelerator memory across participating serving devices (adaptively scaled across B to PiB).',
-                                formula: 'Total_Device_Mem = Allocated_Devices × Per_Device_Mem  (B..PiB)',
+                                formula: `Total_Device_Mem = ${deviceVramAggExpr}  (B..PiB)`,
                             },
                             {
                                 label: 'Node Capacity',
                                 value: nodeCapacityText,
-                                help: 'Aggregate node-level accelerator capacity and allocatable device slots reported by Kubernetes.',
-                                formula: 'Node_Cap = Σ_nodes status.capacity[accel_resource]',
+                                help: 'Aggregate node-level accelerator capacity and allocatable device slots sourced from cluster telemetry.',
+                                formula: 'Node_Cap = sum(kube_node_status_capacity);  Allocatable = sum(kube_node_status_allocatable)',
                             },
                         ]}
                     />
@@ -682,7 +1445,7 @@ export function HardwareTab({ task, telemetry, onSelectTab }) {
                         icon={<HardDrive className="h-4 w-4" />}
                         title="Host Compute & Memory"
                         help="Aggregate host CPU core capacity, allocatable CPU cores, host RAM capacity, and local filesystem size across participating nodes."
-                        helpFormula="Host_CPU = Σ_nodes CPU_Capacity_Cores;  Host_RAM = Σ_nodes Memory_Bytes"
+                        helpFormula='Host_CPU = sum(kube_node_status_capacity{resource="cpu"});  Host_RAM = sum(kube_node_status_capacity{resource="memory"})'
                         helpAlign="end"
                         value={hostComputeValue}
                         details={[
@@ -690,31 +1453,47 @@ export function HardwareTab({ task, telemetry, onSelectTab }) {
                                 label: 'Allocatable CPU',
                                 value: info.totalCpuAllocCores !== null ? formatCores(info.totalCpuAllocCores) : '—',
                                 help: 'Sum of Kubernetes allocatable host CPU cores available to workloads across participating nodes.',
-                                formula: 'Allocatable_CPU = Σ_nodes status.allocatable.cpu',
+                                formula: 'Allocatable_CPU = sum(kube_node_status_allocatable{resource="cpu"})  [fallback: count(node_cpu_seconds_total{mode="idle"})]',
                             },
                             {
                                 label: 'Host Memory',
                                 value: info.totalHostMemBytes !== null ? (formatBytes(info.totalHostMemBytes) || '—') : '—',
                                 help: 'Total host system RAM across participating nodes (adaptively scaled across B to PiB).',
-                                formula: 'Host_Mem = Σ_nodes (memory_capacity_bytes ?? memory_total_bytes)',
+                                formula: 'Host_Mem = sum(kube_node_status_capacity{resource="memory"})  [fallback: sum(node_memory_MemTotal_bytes) | sum(machine_memory_bytes)]',
                             },
                             {
                                 label: 'Storage',
                                 value: info.totalStorageBytes !== null ? (formatBytes(info.totalStorageBytes) || '—') : '—',
                                 help: 'Total local filesystem capacity observed on participating nodes (adaptively scaled across B to PiB).',
-                                formula: 'Storage = Σ_nodes filesystem_size_bytes',
+                                formula: 'Storage = sum(node_filesystem_size_bytes{mountpoint="/", fstype!="tmpfs"})',
                             },
                         ]}
                     />
                 </div>
             </section>
 
+            {/* Section 1b: Hardware Architecture & Interconnect Topology */}
+            {topologyModel.available && topologyModel.groups.length > 0 && (
+                <Panel
+                    title="Hardware Architecture & Interconnect Topology"
+                    alerts={sectionAlerts['h-topology']}
+                    help="Telemetry-derived node hardware topology merging homogeneous nodes into single cards, detailing Memory/NUMA, CPU sockets, PCI bus domains, allocated vs. idle accelerators, deployment-active NICs, and the observed RDMA vs. TCP data plane fabric."
+                    helpFormula={`Topology = GroupBySpec(node_memory_numa_MemTotal_bytes, node_cpu_info, ${deviceInfoExpr}) ⊗ ActiveNICs(node_infiniband_port_data_{received|transmitted}_bytes_total, container_network_{transmit|receive}_bytes_total) ⊗ vllm:nixl_bytes_transferred_sum`}
+                    computing={isComputing}
+                    computingLabel="Collecting hardware inventory…"
+                >
+                    <HardwareTopologyDiagram topologyModel={topologyModel} topo={topo} />
+                </Panel>
+            )}
+
             {/* Section 2: Node Hardware Specifications */}
             {info.perNodeRows.length > 0 && (
                 <Panel
                     title="Node Hardware Specifications"
                     help="Per-node hardware inventory, accelerator allocation, CPU and host memory capacity, platform metadata, and active network interfaces. Click a node name to inspect its time-series telemetry on the System tab."
-                    helpFormula="Node_Spec(n) = {Accelerator, Device_Mem, CPU_Cores, Platform, Host_RAM, Storage, NICs}"
+                    helpFormula={`Node_Spec(n) = {${deviceInfoExpr}, ${deviceVramExpr}, kube_node_status_capacity, kube_node_info, node_uname_info, node_network_up}`}
+                    computing={isComputing}
+                    computingLabel="Collecting hardware inventory…"
                 >
                     <div className="overflow-x-auto lg:overflow-visible">
                         <table className="w-full text-left text-xs">
@@ -740,7 +1519,7 @@ export function HardwareTab({ task, telemetry, onSelectTab }) {
                                                 label="Roles and Pods column help"
                                                 align="start"
                                                 iconSize={11}
-                                                formula="Roles = distinct(role(p) : p ∈ pods(node))"
+                                                formula="Roles = distinct(role(p) : p ∈ kube_pod_info(node))"
                                             >
                                                 Serving roles (Prefill, Decode, Worker) and pod count scheduled on this node.
                                             </HelpTooltip>
@@ -753,7 +1532,7 @@ export function HardwareTab({ task, telemetry, onSelectTab }) {
                                                 label={`${info.accelLabel} column help`}
                                                 align="center"
                                                 iconSize={11}
-                                                formula="Allocation = Allocated_Devices / Node_Capacity"
+                                                formula={`Allocation = sum by (node) (kube_pod_container_resource_requests) / sum by (node) (kube_node_status_capacity)  [count(${deviceInfoExpr})]`}
                                             >
                                                 Node-isolated accelerator model name and allocated versus total node device capacity.
                                             </HelpTooltip>
@@ -766,7 +1545,7 @@ export function HardwareTab({ task, telemetry, onSelectTab }) {
                                                 label="Device Memory column help"
                                                 align="center"
                                                 iconSize={11}
-                                                formula="Per_Device = Total_Node_Device_Mem / Allocated_Devices"
+                                                formula={`Node_Device_Mem = sum by (node) (${deviceVramExpr});  Per_Device = Node_Device_Mem / Allocated_Devices`}
                                             >
                                                 Total reported device memory on this node and derived per-device capacity (adaptively scaled across B to PiB).
                                             </HelpTooltip>
@@ -779,7 +1558,7 @@ export function HardwareTab({ task, telemetry, onSelectTab }) {
                                                 label="Host CPU and Platform column help"
                                                 align="center"
                                                 iconSize={11}
-                                                formula="CPU = Capacity / Allocatable_Cores;  Platform = Arch · OS · Kernel · Runtime"
+                                                formula='CPU = kube_node_status_{capacity|allocatable}{resource="cpu"} [node_cpu_info];  Platform = kube_node_info · node_uname_info'
                                             >
                                                 Node CPU capacity and allocatable cores along with CPU architecture, OS image, kernel, kubelet, and container runtime versions.
                                             </HelpTooltip>
@@ -792,7 +1571,7 @@ export function HardwareTab({ task, telemetry, onSelectTab }) {
                                                 label="Host Memory and Storage column help"
                                                 align="end"
                                                 iconSize={11}
-                                                formula="RAM = memory_capacity_bytes ?? memory_total_bytes;  Storage = filesystem_size_bytes"
+                                                formula='RAM = kube_node_status_capacity{resource="memory"} [node_memory_MemTotal_bytes];  Storage = node_filesystem_size_bytes{mountpoint="/", fstype!="tmpfs"}'
                                             >
                                                 Host system RAM and local filesystem capacity on this node (adaptively scaled across B to PiB).
                                             </HelpTooltip>
@@ -805,7 +1584,7 @@ export function HardwareTab({ task, telemetry, onSelectTab }) {
                                                 label="Active NICs column help"
                                                 align="end"
                                                 iconSize={11}
-                                                formula="NICs = {iface.device ∈ per_node.network_interfaces}"
+                                                formula="NICs = {device ∈ node_network_up == 1 | node_network_speed_bytes | node_infiniband_port_data_{received|transmitted}_bytes_total}"
                                             >
                                                 Physical or high-speed network interfaces observed on this node during telemetry collection.
                                             </HelpTooltip>
@@ -851,7 +1630,12 @@ export function HardwareTab({ task, telemetry, onSelectTab }) {
                                     const fsSizeBytes = firstFinite(row?.filesystem_size_bytes);
                                     const fsAvailBytes = firstFinite(row?.filesystem_avail_bytes);
 
-                                    const nics = extractNicNames(row?.network_interfaces);
+                                    const nics = (
+                                        nodeName !== '—'
+                                        && Array.isArray(topologyModel.nodeTableNicsByNode?.[nodeName])
+                                    )
+                                        ? topologyModel.nodeTableNicsByNode[nodeName]
+                                        : extractNicNames(row?.network_interfaces);
                                     const visibleNics = nics.slice(0, MAX_VISIBLE_NICS);
                                     const overflowNics = nics.length - visibleNics.length;
 
@@ -876,7 +1660,7 @@ export function HardwareTab({ task, telemetry, onSelectTab }) {
                                                         size="xs"
                                                         onClick={() => onSelectTab?.('system', null, { node: nodeName })}
                                                         title={`Inspect ${nodeName} metrics on System tab`}
-                                                        className="h-auto px-0 py-0 font-mono text-xs font-semibold text-emerald-600 hover:text-emerald-500 dark:text-emerald-300 dark:hover:text-emerald-200"
+                                                        className="simulation-nav-link h-auto px-0 py-0 font-mono text-xs font-semibold text-emerald-600 hover:text-emerald-500 dark:text-emerald-300 dark:hover:text-emerald-200"
                                                     >
                                                         {nodeName}
                                                     </Button>
@@ -987,7 +1771,9 @@ export function HardwareTab({ task, telemetry, onSelectTab }) {
                 <Panel
                     title="Serving Pod Hardware Allocation"
                     help="Kubernetes resource requests, limits, and accelerator allocations per participating serving pod. Click a scheduled node name to jump to its System metrics."
-                    helpFormula="Pod_Alloc(p) = {Node, Role, Allocated_Devices, CPU_Req/Lim, Mem_Req/Lim, Device_Mem}"
+                    helpFormula={`Pod_Alloc(p) = {kube_pod_info, kube_pod_container_resource_{requests|limits}, ${deviceVramExpr}}`}
+                    computing={isComputing}
+                    computingLabel="Collecting hardware inventory…"
                 >
                     <div className="overflow-x-auto lg:overflow-visible">
                         <table className="w-full text-left text-xs">
@@ -1000,7 +1786,7 @@ export function HardwareTab({ task, telemetry, onSelectTab }) {
                                                 label="Pod column help"
                                                 align="start"
                                                 iconSize={11}
-                                                formula="Pod = per_pod[i].pod"
+                                                formula="Pod = kube_pod_info{pod}"
                                             >
                                                 Kubernetes pod name participating in model serving or request routing during the run.
                                             </HelpTooltip>
@@ -1039,7 +1825,7 @@ export function HardwareTab({ task, telemetry, onSelectTab }) {
                                                 label="Pod Allocated Accelerators column help"
                                                 align="center"
                                                 iconSize={11}
-                                                formula="Allocated_Devices = Σ_containers max(limits[res], requests[res])"
+                                                formula="Allocated_Devices = sum by (pod) (max(kube_pod_container_resource_limits, kube_pod_container_resource_requests))"
                                             >
                                                 Number of accelerator devices allocated to this pod from device allocations or container resource declarations.
                                             </HelpTooltip>
@@ -1052,7 +1838,7 @@ export function HardwareTab({ task, telemetry, onSelectTab }) {
                                                 label="Pod CPU Requests and Limits column help"
                                                 align="center"
                                                 iconSize={11}
-                                                formula="CPU_Req_or_Lim = Σ_containers spec.containers[].resources.{requests,limits}.cpu"
+                                                formula='CPU_Req_or_Lim = sum by (pod) (kube_pod_container_resource_{requests|limits}{resource="cpu"})'
                                             >
                                                 Aggregated container CPU requests and limits (cores) declared on the pod spec.
                                             </HelpTooltip>
@@ -1065,7 +1851,7 @@ export function HardwareTab({ task, telemetry, onSelectTab }) {
                                                 label="Pod Memory Requests and Limits column help"
                                                 align="end"
                                                 iconSize={11}
-                                                formula="Mem_Req_or_Lim = Σ_containers spec.containers[].resources.{requests,limits}.memory"
+                                                formula='Mem_Req_or_Lim = sum by (pod) (kube_pod_container_resource_{requests|limits}{resource="memory"})'
                                             >
                                                 Aggregated container host memory requests and limits declared on the pod spec (adaptively scaled across B to PiB).
                                             </HelpTooltip>
@@ -1078,7 +1864,7 @@ export function HardwareTab({ task, telemetry, onSelectTab }) {
                                                 label="Pod Device Memory column help"
                                                 align="end"
                                                 iconSize={11}
-                                                formula="Device_Mem = mean_t (Pod_Device_Memory_Total_Bytes(t))"
+                                                formula={`Device_Mem = mean_t(sum by (pod) (${deviceVramExpr}))`}
                                             >
                                                 Observed total accelerator memory capacity on devices assigned to this pod (adaptively scaled across B to PiB).
                                             </HelpTooltip>
@@ -1121,7 +1907,7 @@ export function HardwareTab({ task, telemetry, onSelectTab }) {
                                                         size="xs"
                                                         onClick={() => onSelectTab?.('system', null, { node: podNode })}
                                                         title={`Inspect ${podNode} metrics on System tab`}
-                                                        className="h-auto px-0 py-0 font-mono text-xs font-medium text-emerald-600 hover:text-emerald-500 dark:text-emerald-300 dark:hover:text-emerald-200"
+                                                        className="simulation-nav-link h-auto px-0 py-0 font-mono text-xs font-medium text-emerald-600 hover:text-emerald-500 dark:text-emerald-300 dark:hover:text-emerald-200"
                                                     >
                                                         {podNode}
                                                     </Button>
@@ -1166,7 +1952,7 @@ export function HardwareTab({ task, telemetry, onSelectTab }) {
                             label="KV Cache and Memory Hierarchy help"
                             align="start"
                             iconSize={12}
-                            formula="Effective_KV_Tokens = HBM_Tokens + Host_CPU_Tokens + Local_Storage_Tier"
+                            formula="Effective_KV_Tokens = vllm:cache_config_info{(num_gpu_blocks + num_cpu_blocks) × block_size} + Local_Storage_Tier"
                         >
                             Multi-tier KV cache capacity across device HBM, host CPU memory offload, and local storage tiers reported by the serving engine configuration.
                         </HelpTooltip>
@@ -1178,7 +1964,7 @@ export function HardwareTab({ task, telemetry, onSelectTab }) {
                             icon={<Database className="h-4 w-4" />}
                             title="Device HBM KV Capacity"
                             help="Device high-bandwidth memory allocated to the KV cache across participating serving engines."
-                            helpFormula="HBM_Capacity = Σ_engines HBM_KV_Bytes  |  Σ_engines HBM_KV_Tokens"
+                            helpFormula="HBM_Capacity = vllm:cache_config_info{num_gpu_blocks × block_size}  (bytes or tokens)"
                             helpAlign="start"
                             value={
                                 info.cacheHierarchy.hbmBytes !== null
@@ -1188,31 +1974,31 @@ export function HardwareTab({ task, telemetry, onSelectTab }) {
                                         : 'Not reported'
                             }
                             details={[
-                                {
+                                ...(info.cacheHierarchy.hbmBytes !== null || info.cacheHierarchy.hbmTokens === null ? [{
                                     label: 'Token Capacity',
                                     value: info.cacheHierarchy.hbmTokens !== null
                                         ? `${formatCount(info.cacheHierarchy.hbmTokens)} tokens`
                                         : '—',
                                     help: 'Total KV token capacity resident in accelerator device memory.',
-                                    formula: 'HBM_Tokens = cache_config.hbm_capacity_tokens',
-                                },
+                                    formula: 'HBM_Tokens = vllm:cache_config_info{num_gpu_blocks × block_size}',
+                                }] : []),
                                 ...(info.cacheHierarchy.prefillHbmTokens !== null ? [{
                                     label: 'Prefill HBM',
                                     value: `${formatCount(info.cacheHierarchy.prefillHbmTokens)} tokens`,
                                     help: 'Device HBM KV token capacity allocated to Prefill pool engines.',
-                                    formula: 'Prefill_HBM_Tokens = Σ_{e ∈ prefill} kv_cache_size_tokens(e)',
+                                    formula: 'Prefill_HBM_Tokens = Σ_{e ∈ prefill} vllm:cache_config_info{num_gpu_blocks × block_size}',
                                 }] : []),
                                 ...(info.cacheHierarchy.decodeHbmTokens !== null ? [{
                                     label: 'Decode HBM',
                                     value: `${formatCount(info.cacheHierarchy.decodeHbmTokens)} tokens`,
                                     help: 'Device HBM KV token capacity allocated to Decode pool engines.',
-                                    formula: 'Decode_HBM_Tokens = Σ_{e ∈ decode} kv_cache_size_tokens(e)',
+                                    formula: 'Decode_HBM_Tokens = Σ_{e ∈ decode} vllm:cache_config_info{num_gpu_blocks × block_size}',
                                 }] : []),
                                 ...(info.cacheHierarchy.numDeviceBlocks !== null ? [{
                                     label: 'KV Blocks',
                                     value: formatCount(info.cacheHierarchy.numDeviceBlocks),
                                     help: 'Total device KV cache blocks provisioned by the serving engine.',
-                                    formula: 'KV_Blocks = floor(HBM_KV_Bytes / (Block_Size × Bytes_Per_Token))',
+                                    formula: 'KV_Blocks = vllm:cache_config_info{num_gpu_blocks}  (= floor(HBM_KV_Bytes / (Block_Size × Bytes_Per_Token)))',
                                 }] : []),
                             ]}
                         />
@@ -1222,32 +2008,32 @@ export function HardwareTab({ task, telemetry, onSelectTab }) {
                             icon={<MemoryStick className="h-4 w-4" />}
                             title="Host CPU KV Offload Capacity"
                             help="Host system RAM provisioned as a secondary KV cache offload tier when configured on serving engines."
-                            helpFormula="Host_CPU_KV = cache_config.cpu_capacity_bytes  |  cpu_capacity_tokens"
+                            helpFormula="Host_CPU_KV = vllm:cache_config_info{num_cpu_blocks × block_size}  [or lmcache:local_cpu_max_bytes]"
                             helpAlign="center"
-                            value={
-                                info.cacheHierarchy.cpuBytes !== null
-                                    ? (formatBytes(info.cacheHierarchy.cpuBytes) || 'Not configured')
-                                    : info.cacheHierarchy.cpuTokens !== null
-                                        ? `${formatCount(info.cacheHierarchy.cpuTokens)} tokens`
-                                        : info.cacheHierarchy.hostKvConfigured
-                                            ? 'Configured'
-                                            : 'Not configured'
-                            }
+                            value={info.cacheHierarchy.hostCpuDisplay.primaryValue}
                             details={[
                                 {
                                     label: 'Offload Status',
-                                    value: info.cacheHierarchy.hostKvConfigured ? 'Configured' : 'Not configured',
+                                    value: info.cacheHierarchy.hostCpuDisplay.statusLabel,
                                     help: 'Indicates whether host CPU memory KV offloading is enabled in serving configuration.',
-                                    formula: 'Host_Offload = host_kv_configured ∨ (cpu_capacity > 0)',
+                                    formula: 'Host_Offload = (vllm:cache_config_info{num_cpu_blocks} > 0) ∨ (cpu_capacity > 0)',
                                 },
-                                {
-                                    label: 'Token Capacity',
-                                    value: info.cacheHierarchy.cpuTokens !== null
-                                        ? `${formatCount(info.cacheHierarchy.cpuTokens)} tokens`
-                                        : '—',
-                                    help: 'Estimated KV token slots available in host CPU offload memory.',
-                                    formula: 'CPU_Tokens = cache_config.cpu_capacity_tokens',
-                                },
+                                ...(info.cacheHierarchy.hostCpuDisplay.detailLabel && info.cacheHierarchy.hostCpuDisplay.detailValue ? [{
+                                    label: info.cacheHierarchy.hostCpuDisplay.detailLabel,
+                                    value: info.cacheHierarchy.hostCpuDisplay.detailValue,
+                                    help: info.cacheHierarchy.hostCpuDisplay.detailKind === 'usage'
+                                        ? 'Observed host CPU KV offload cache utilization during the benchmark run.'
+                                        : info.cacheHierarchy.hostCpuDisplay.detailKind === 'offload_rate'
+                                            ? 'Peak host CPU KV offload transfer rate observed during the benchmark run.'
+                                            : 'Estimated KV token slots available in host CPU offload memory.',
+                                    formula: info.cacheHierarchy.hostCpuDisplay.detailKind === 'usage'
+                                        ? (info.cacheHierarchy.hostCpuDisplay.detailLabel === 'Mean CPU KV Usage'
+                                            ? 'Mean_CPU_KV_Usage = mean_t(avg(vllm:cpu_cache_usage_perc) * 100)'
+                                            : 'Peak_CPU_KV_Usage = max_t(avg(vllm:cpu_cache_usage_perc) * 100)')
+                                        : info.cacheHierarchy.hostCpuDisplay.detailKind === 'offload_rate'
+                                            ? 'Peak_Offload_Rate = max_t(sum(rate(vllm:kv_offload_total_bytes_total[1m])))'
+                                            : 'CPU_Tokens = vllm:cache_config_info{num_cpu_blocks × block_size}',
+                                }] : []),
                             ]}
                         />
 
@@ -1256,22 +2042,22 @@ export function HardwareTab({ task, telemetry, onSelectTab }) {
                             icon={<HardDrive className="h-4 w-4" />}
                             title="Local Storage KV Capacity"
                             help="Local NVMe or disk capacity provisioned for tertiary KV cache persistence and prefix reuse."
-                            helpFormula="Storage_KV = nvme_capacity_bytes ?? disk_capacity_bytes"
+                            helpFormula="Storage_KV = lmcache:local_disk_max_bytes ?? disk_capacity_bytes"
                             helpAlign="center"
-                            value={
-                                info.cacheHierarchy.nvmeBytes !== null
-                                    ? (formatBytes(info.cacheHierarchy.nvmeBytes) || 'Not configured')
-                                    : info.cacheHierarchy.nvmeKvConfigured
-                                        ? 'Configured'
-                                        : 'Not configured'
-                            }
+                            value={info.cacheHierarchy.localStorageDisplay.primaryValue}
                             details={[
                                 {
                                     label: 'Storage Tier',
-                                    value: info.cacheHierarchy.nvmeKvConfigured ? 'Configured' : 'Not configured',
+                                    value: info.cacheHierarchy.localStorageDisplay.statusLabel,
                                     help: 'Indicates whether local NVMe or disk KV cache storage is configured.',
-                                    formula: 'Storage_Tier = nvme_kv_configured ∨ (nvme_or_disk_bytes > 0)',
+                                    formula: 'Storage_Tier = (lmcache:local_disk_max_bytes > 0) ∨ (nvme_or_disk_bytes > 0)',
                                 },
+                                ...(info.cacheHierarchy.nodeLocalDisk ? [{
+                                    label: 'Node Local Disk',
+                                    value: info.cacheHierarchy.nodeLocalDisk.label,
+                                    help: 'Aggregate local node filesystem capacity and free space observed across cluster nodes.',
+                                    formula: 'Node_Local_Disk = sum(node_filesystem_avail_bytes) / sum(node_filesystem_size_bytes)',
+                                }] : []),
                             ]}
                         />
 
@@ -1280,7 +2066,7 @@ export function HardwareTab({ task, telemetry, onSelectTab }) {
                             icon={<Layers className="h-4 w-4" />}
                             title="Effective KV Cache Capacity"
                             help="Combined KV cache token capacity across active memory tiers, together with block size and reporting engine count."
-                            helpFormula="Effective_Tokens = cache_config.effective_capacity_tokens ?? HBM_Tokens"
+                            helpFormula="Effective_Tokens = vllm:cache_config_info{(num_gpu_blocks + num_cpu_blocks) × block_size} ?? HBM_Tokens"
                             helpAlign="end"
                             value={
                                 info.cacheHierarchy.effectiveTokens !== null
@@ -1294,7 +2080,7 @@ export function HardwareTab({ task, telemetry, onSelectTab }) {
                                         ? `${formatCount(info.cacheHierarchy.blockSize)} tokens`
                                         : '—',
                                     help: 'Number of tokens stored per paged KV cache block.',
-                                    formula: 'Block_Size = cache_config.block_size',
+                                    formula: 'Block_Size = vllm:cache_config_info{block_size}',
                                 },
                                 {
                                     label: 'Engines',
@@ -1302,13 +2088,13 @@ export function HardwareTab({ task, telemetry, onSelectTab }) {
                                         ? formatCount(info.cacheHierarchy.engineCount)
                                         : '—',
                                     help: 'Number of serving engine instances reporting KV cache configuration.',
-                                    formula: 'Engines = |cache_config.engines|',
+                                    formula: 'Engines = count(vllm:cache_config_info)',
                                 },
                                 ...(info.cacheHierarchy.maxKvConcurrency !== null ? [{
                                     label: 'Max KV Concurrency',
                                     value: `${formatDecimal(info.cacheHierarchy.maxKvConcurrency)}×`,
                                     help: 'Theoretical maximum concurrent sequence capacity relative to max model length.',
-                                    formula: 'Max_KV_Concurrency = Effective_Tokens / Max_Model_Length',
+                                    formula: 'Max_KV_Concurrency = Effective_Tokens / Max_Model_Length  [from vllm:cache_config_info]',
                                 }] : []),
                             ]}
                         />
@@ -1318,13 +2104,23 @@ export function HardwareTab({ task, telemetry, onSelectTab }) {
 
             {/* Graceful Fallback for External Endpoints / Legacy Runs */}
             {!hasInventory && (
-                <Panel>
-                    <EmptyState
-                        icon={<Server className="h-7 w-7" />}
-                        title="Node & pod hardware inventory unavailable"
-                        message={fallbackMessage}
-                    />
-                </Panel>
+                isComputing ? (
+                    <Panel
+                        title="Hardware Inventory"
+                        computing
+                        computingLabel="Collecting hardware inventory…"
+                    >
+                        <div className="min-h-[160px]" />
+                    </Panel>
+                ) : (
+                    <Panel>
+                        <EmptyState
+                            icon={<Server className="h-7 w-7" />}
+                            title="Node & pod hardware inventory unavailable"
+                            message={fallbackMessage}
+                        />
+                    </Panel>
+                )
             )}
         </div>
     );

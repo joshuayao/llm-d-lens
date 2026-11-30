@@ -20,7 +20,23 @@ from typing import Any
 from sqlalchemy.orm import Session, sessionmaker
 from sqlalchemy.orm.exc import StaleDataError
 
-from llm_d_lens.db.engine import get_session_factory
+from llm_d_lens.db.engine import (
+    get_session_factory,
+    invalidate_model_authz_cache,
+    invalidate_token_touch_cache,
+    model_authz_epoch,
+    token_touch_reset_epoch,
+)
+
+__all__ = [
+    "BaseDao",
+    "ConcurrentUpdateError",
+    "invalidate_model_authz_cache",
+    "invalidate_token_touch_cache",
+    "model_authz_epoch",
+    "read_only_scope",
+    "token_touch_reset_epoch",
+]
 
 _active_read_session: ContextVar[tuple[Any, int, Session] | None] = ContextVar("lens_active_read_session", default=None)
 

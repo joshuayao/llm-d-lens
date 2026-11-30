@@ -19,7 +19,7 @@ export { Button, RefreshButton } from './Button';
 export { Badge, StatusChip } from './Badge';
 export { Modal } from './Modal';
 export { SideDrawer } from './SideDrawer';
-export { Input, Select, Textarea, Checkbox, Label, HelpTooltip } from './FormControls';
+export { Input, Select, Textarea, Checkbox, Label, HelpTooltip, AlertTooltip, IssueBadge, normalizeChartAlerts } from './FormControls';
 export { Panel, WorkspaceHeader, SummaryStrip } from './Panel';
 export { StatCard, StatCardRow } from './StatCard';
 export { Spinner, LoadingState } from './Spinner';
@@ -34,7 +34,36 @@ export { AsyncState } from './AsyncState';
 export { MultiSelectDropdown } from './MultiSelectDropdown';
 export { StorageVolumeSelect } from './StorageVolumeSelect';
 
-export { ChartContainer } from './charts/ChartContainer';
+export {
+    ChartContainer,
+    TimeAxisZoomControls,
+    TimeAxisZoomViewport,
+    useTimeAxisZoom,
+    useTimeAxisZoomMap,
+    computeTimeExtent,
+    resolveMinTimeSpan,
+    clampTimeViewDomain,
+    zoomTimeDomainAtAnchor,
+    panTimeDomainByFraction,
+    boxZoomTimeDomain,
+    sliceTimeSeriesWithPadding,
+    clampTimeRefArea,
+    isTimeRefLineVisible,
+} from './charts/ChartContainer';
 export { ChartTooltip, ChartTooltipRow } from './charts/ChartTooltip';
 export { ChartLegend } from './charts/ChartLegend';
-export { CHART_SERIES } from './charts/palette';
+export {
+    CHART_SERIES,
+    SIMULATION_LIGHT_LINE_SERIES,
+    SIMULATION_LIGHT_LINE_SERIES_EXTENDED,
+    SIMULATION_LIGHT_CHART_SERIES,
+    SIMULATION_LIGHT_CHART_SERIES_EXTENDED,
+    SIMULATION_DARK_CHART_PALETTE,
+    SIMULATION_LIGHT_CHART_PALETTE,
+    getSimulationChartPalette,
+    interpolateHeatmapColor,
+    buildHeatmapGradient,
+    readSimulationTheme,
+    useSimulationTheme,
+    useSimulationChartPalette,
+} from './charts/palette';

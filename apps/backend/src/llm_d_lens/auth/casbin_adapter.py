@@ -14,12 +14,15 @@ needed. Resource-level shares and ownership are intentionally NOT modelled here
 
 from __future__ import annotations
 
+import functools
+
 import casbin
 from casbin import Model
 
 from llm_d_lens.auth.contracts import Principal, ScopeType
 
 ANY_DOMAIN = "__any__"
+_SYNTHETIC_SUBJECT = "__sub__"
 
 # Codes are colon-delimited (``domain:resource:action``), so the matcher uses
 # ``keyMatch`` (``*`` wildcard only) and never ``keyMatch2``: keyMatch2 treats
@@ -48,28 +51,24 @@ def _split_code(code: str) -> tuple[str, str]:
     return obj, act
 
 
-def _build_enforcer(principal: Principal, domain: str | None) -> casbin.Enforcer:
+@functools.lru_cache(maxsize=1024)
+def _casbin_enforce_cached(
+    role_perms: tuple[tuple[str, frozenset[str]], ...],
+    required: str,
+) -> bool:
+    """Evaluate Casbin ``keyMatch`` policy decision for a canonical role-permissions key."""
     model = Model()
     model.load_model_from_text(_MODEL_TEXT)
     enforcer = casbin.Enforcer(model)
-
-    for role, codes in principal.role_permissions.items():
+    for role, codes in role_perms:
+        if not codes:
+            continue
+        enforcer.add_grouping_policy(_SYNTHETIC_SUBJECT, role, ANY_DOMAIN)
         for code in codes:
             obj, act = _split_code(code)
             enforcer.add_policy(role, "*", obj, act)
-
-    requested = domain or ANY_DOMAIN
-    for binding in principal.bindings:
-        if binding.scope_type is ScopeType.RESOURCE:
-            # Resource shares are evaluated by policy.py, not Casbin.
-            continue
-        if domain is None:
-            # Action gate: union across every global/cluster binding.
-            enforcer.add_grouping_policy(principal.user_id, binding.role, requested)
-            continue
-        if binding.scope_type is ScopeType.GLOBAL or binding.scope_cluster_id == domain:
-            enforcer.add_grouping_policy(principal.user_id, binding.role, requested)
-    return enforcer
+    obj, act = _split_code(required)
+    return bool(enforcer.enforce(_SYNTHETIC_SUBJECT, ANY_DOMAIN, obj, act))
 
 
 def role_has_permission(principal: Principal, required: str, *, domain: str | None = None) -> bool:
@@ -78,6 +77,15 @@ def role_has_permission(principal: Principal, required: str, *, domain: str | No
     ``domain`` is the target cluster id; ``None`` means "any cluster" (list
     endpoints, where scope filtering is handled separately).
     """
-    enforcer = _build_enforcer(principal, domain)
-    obj, act = _split_code(required)
-    return bool(enforcer.enforce(principal.user_id, domain or ANY_DOMAIN, obj, act))
+    active_roles = frozenset(
+        binding.role
+        for binding in principal.bindings
+        if binding.scope_type is not ScopeType.RESOURCE
+        and (domain is None or binding.scope_type is ScopeType.GLOBAL or binding.scope_cluster_id == domain)
+    )
+    if not active_roles:
+        return False
+    role_perms = tuple(sorted((role, frozenset(principal.permissions_for(role))) for role in active_roles))
+    if not any(codes for _, codes in role_perms):
+        return False
+    return _casbin_enforce_cached(role_perms, required)

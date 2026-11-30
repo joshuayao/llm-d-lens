@@ -20,7 +20,10 @@ from llm_d_lens.simulation import telemetry_post
 from llm_d_lens.simulation.backends.analytics import latency_heatmap
 from llm_d_lens.simulation.forensics import (
     ForensicsAnalyzer,
-    _reconcile_pd_engine_overhead,
+    _compute_server_scaled_burst_peaks,
+    _effective_role_queue,
+    _exec_duration_s,
+    _nixl_eff_bw_retention_ratio,
     analyze_forensics,
 )
 from llm_d_lens.simulation.models import (
@@ -250,6 +253,8 @@ async def test_topology_mode_aggregated_vs_disaggregated_and_vram_derivation(mon
     )
     assert agg["topology_mode"] == "aggregated"
     assert agg["per_pod"][0]["role"] == "worker"
+    assert agg["prometheus_metrics"]["profiles"] == ["nvidia"]
+    assert agg["prometheus_metrics"]["device"]["power"] == "DCGM_FI_DEV_POWER_USAGE"
     # Derived total VRAM = framebuffer_used + framebuffer_free (40 MiB in bytes)
     assert agg["summary"]["gpu_memory_total_bytes"]["mean"] == pytest.approx(1024 * 1024 * 40.0)
 
@@ -816,7 +821,7 @@ async def test_service_get_task_telemetry_auto_rederives_stale_v1_and_respects_w
         assert persisted_after["buckets"][4]["ttft"]["p50"] is not None
         persisted_forensics = json.loads((report_dir / "forensics.json").read_text(encoding="utf-8"))
         assert persisted_forensics["telemetry_scope"] == "client_only"
-        assert persisted_forensics["schema_version"] == telemetry_post.FORENSICS_SCHEMA_VERSION == 8
+        assert persisted_forensics["schema_version"] == telemetry_post.FORENSICS_SCHEMA_VERSION == 17
         assert (report_dir / "index.html").read_text(encoding="utf-8") != "<html>stale</html>"
 
         # 3. Read-only failure while persisting stale refresh is tolerated gracefully
@@ -892,7 +897,7 @@ def test_forensics_rejects_bogus_queue_bound_on_zero_waiting_samples(tmp_path: P
     }
 
     forensics = analyze_forensics(task, client_series=client_series, server_telemetry=server_telemetry)
-    assert forensics["schema_version"] == telemetry_post.FORENSICS_SCHEMA_VERSION == 8
+    assert forensics["schema_version"] == telemetry_post.FORENSICS_SCHEMA_VERSION == 17
     assert forensics["verdict"]["code"] == "healthy"
     assert not any(f.get("code") == "queue_wait" and f.get("value") == "0%" for f in forensics["findings"])
     q_rule = next(r for r in forensics["rules_evaluated"] if r["code"] == "queue_bound")
@@ -1238,7 +1243,7 @@ def test_enrich_server_telemetry_stamps_v3_system_peak_and_offload_totals():
     enriched = telemetry_post._enrich_server_telemetry(
         raw_srv, {"duration_seconds": 60.0, "windows": {"full": {"total_output_tokens": 1000}}}
     )
-    assert enriched["schema_version"] == telemetry_post.SERVER_TELEMETRY_SCHEMA_VERSION == 11
+    assert enriched["schema_version"] == telemetry_post.SERVER_TELEMETRY_SCHEMA_VERSION == 17
     assert enriched["system"]["available"] is True
     assert enriched["system"]["cpu_avg_pct"] == 45.0
     assert enriched["system"]["cpu_peak_pct"] == 82.5
@@ -1386,12 +1391,12 @@ async def test_service_get_task_telemetry_refreshes_stale_v2_server_telemetry_an
         monkeypatch.setattr(telemetry_post, "collect_namespace_observability", empty_prom)
         tel_a = await service.get_task_telemetry(task_id)
         assert captured_calls == [("2026-01-01T00:00:00Z", "2026-01-01T00:00:20Z", "c-1", "ns-1")]
-        assert tel_a["server_telemetry"]["schema_version"] == 11
+        assert tel_a["server_telemetry"]["schema_version"] == 17
         assert len(tel_a["server_telemetry"]["series"]) == 2
         assert tel_a["server_telemetry"]["system"]["cpu_peak_pct"] == 50.0
         assert tel_a["server_telemetry"]["derived"]["offloaded_bytes"] == 2500
         assert tel_a["client_series"]["schema_version"] == 15
-        assert tel_a["forensics"]["schema_version"] == 8
+        assert tel_a["forensics"]["schema_version"] == 17
 
         # Case B: Re-seed v2 and return fresh Prometheus series -> updates persisted server-telemetry.json
         (report_dir / "server-telemetry.json").write_text(json.dumps(saved_v2_srv), encoding="utf-8")
@@ -1411,10 +1416,10 @@ async def test_service_get_task_telemetry_refreshes_stale_v2_server_telemetry_an
 
         monkeypatch.setattr(telemetry_post, "collect_namespace_observability", fresh_prom)
         tel_b = await service.get_task_telemetry(task_id)
-        assert tel_b["server_telemetry"]["schema_version"] == 11
+        assert tel_b["server_telemetry"]["schema_version"] == 17
         assert tel_b["server_telemetry"]["summary"]["cpu_cache_usage_percent"]["mean"] == 20.0
         persisted_srv = json.loads((report_dir / "server-telemetry.json").read_text(encoding="utf-8"))
-        assert persisted_srv["schema_version"] == 11
+        assert persisted_srv["schema_version"] == 17
         assert persisted_srv["summary"]["cpu_cache_usage_percent"]["mean"] == 20.0
 
         # Incomplete tasks must skip Prometheus re-query in refresh_persisted_server_telemetry
@@ -1430,7 +1435,7 @@ async def test_service_get_task_telemetry_refreshes_stale_v2_server_telemetry_an
             incomplete_task, saved_v2_srv, tel_b["client_series"]
         )
         assert incomplete_calls == []
-        assert res_inc["schema_version"] == 11
+        assert res_inc["schema_version"] == 17
 
         # 3. create_task wires request.grace_period_seconds and rerun_task supports override
         from unittest.mock import AsyncMock
@@ -1548,7 +1553,7 @@ def test_forensics_kv_pressure_context_aware_recommendations() -> None:
         ],
     }
     res1 = analyze_forensics(task, client_series=client, server_telemetry=srv_active_high_util)
-    assert res1["schema_version"] == 8
+    assert res1["schema_version"] == 17
     rec1 = _finding(res1, "kv_pressure")["recommendation"]
     assert "enable cpu kv offload" not in rec1.lower()
     assert "CPU KV offload is active (peak 45.2%)" in rec1
@@ -1826,9 +1831,9 @@ async def test_service_get_task_telemetry_refreshes_stale_v3_forensics_when_reco
         await service.save_task(task)
 
         tel = await service.get_task_telemetry(task_id)
-        assert tel["forensics"]["schema_version"] == telemetry_post.FORENSICS_SCHEMA_VERSION == 8
+        assert tel["forensics"]["schema_version"] == telemetry_post.FORENSICS_SCHEMA_VERSION == 17
         persisted = json.loads((report_dir / "forensics.json").read_text(encoding="utf-8"))
-        assert persisted["schema_version"] == 8
+        assert persisted["schema_version"] == 17
     finally:
         service.reset_service_state()
 
@@ -1837,7 +1842,7 @@ async def test_service_get_task_telemetry_refreshes_stale_v3_forensics_when_reco
 async def test_server_telemetry_v5_preserves_kv_block_metrics_and_integrates_evictions(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    assert telemetry_post.SERVER_TELEMETRY_SCHEMA_VERSION == 11
+    assert telemetry_post.SERVER_TELEMETRY_SCHEMA_VERSION == 17
 
     raw_srv = {
         "schema_version": 4,
@@ -1869,7 +1874,7 @@ async def test_server_telemetry_v5_preserves_kv_block_metrics_and_integrates_evi
     assert cleaned["summary"]["kv_block_lifetime_seconds"] == {"p50": 10.0, "p90": 30.0, "p99": 60.0}
 
     enriched = telemetry_post._enrich_server_telemetry(cleaned, {"duration_seconds": 10.0})
-    assert enriched["schema_version"] == 11
+    assert enriched["schema_version"] == 17
     # 0..5s: 0.5*(1+3)*5 = 10; 5..10s: 0.5*(3+2)*5 = 12.5 => 22.5 -> round(22.5) == 22
     assert enriched["derived"]["kv_blocks_evicted_total"] == 22
     assert enriched["summary"]["kv_blocks_evicted_per_minute"]["min"] == 60.0
@@ -1902,7 +1907,7 @@ async def test_server_telemetry_v5_preserves_kv_block_metrics_and_integrates_evi
         client_series={"duration_seconds": 10.0},
         existing_server_telemetry=enriched,
     )
-    assert fallback_res["schema_version"] == 11
+    assert fallback_res["schema_version"] == 17
     assert fallback_res["cache_config"]["kv_cache_metrics_enabled"] is True
     assert fallback_res["cache_config"]["kv_cache_metrics_sample"] == 0.05
     assert fallback_res["derived"]["kv_blocks_evicted_total"] == 22
@@ -1913,7 +1918,7 @@ def test_token_flow_schema_v4_v6_sanitization_redaction_and_session_reusable(
 ) -> None:
     assert telemetry_post.REPORT_SCHEMA_VERSION == 15
     assert telemetry_post.CLIENT_SERIES_SCHEMA_VERSION == 15
-    assert telemetry_post.SERVER_TELEMETRY_SCHEMA_VERSION == 11
+    assert telemetry_post.SERVER_TELEMETRY_SCHEMA_VERSION == 17
 
     # 1. redact_manifest_payload must not redact token_flow leaves
     redacted = telemetry_post.redact_manifest_payload(
@@ -2500,7 +2505,7 @@ def test_per_node_sanitization_clamping_and_role_normalization() -> None:
 
 @pytest.mark.asyncio
 async def test_single_node_saved_run_backfill_and_system_enrichment(monkeypatch: pytest.MonkeyPatch) -> None:
-    assert telemetry_post.SERVER_TELEMETRY_SCHEMA_VERSION == 11
+    assert telemetry_post.SERVER_TELEMETRY_SCHEMA_VERSION == 17
 
     long_series = [
         {
@@ -2572,7 +2577,7 @@ async def test_single_node_saved_run_backfill_and_system_enrichment(monkeypatch:
     refreshed = await telemetry_post.refresh_persisted_server_telemetry(
         task, legacy_single, {"duration_seconds": 1500.0, "windows": {"full": {"total_output_tokens": 5000}}}
     )
-    assert refreshed["schema_version"] == 11
+    assert refreshed["schema_version"] == 17
 
     sys_info = refreshed["system"]
     assert sys_info["available"] is True
@@ -2710,7 +2715,7 @@ async def test_multi_node_legacy_saved_run_backfill_leaves_host_metrics_none(mon
     )
 
     refreshed = await telemetry_post.refresh_persisted_server_telemetry(task, legacy_multi, {"duration_seconds": 60.0})
-    assert refreshed["schema_version"] == 11
+    assert refreshed["schema_version"] == 17
     assert refreshed["per_node_series"] == {}
     assert [n["node"] for n in refreshed["per_node"]] == ["node-a", "node-b"]
 
@@ -2758,7 +2763,7 @@ def test_slot_lanes_greedy_packing_tiers_sampling_and_redaction(
     """build_client_series packs concurrent requests into reusable slots with 3-tier cache-hit classification."""
     assert telemetry_post.REPORT_SCHEMA_VERSION == 15
     assert telemetry_post.CLIENT_SERIES_SCHEMA_VERSION == 15
-    assert telemetry_post.SERVER_TELEMETRY_SCHEMA_VERSION == 11
+    assert telemetry_post.SERVER_TELEMETRY_SCHEMA_VERSION == 17
 
     # 1. Greedy slot packing + reuse + 3-tier boundary classification + redaction safety
     task = _make_task("55a1b2c3", duration_seconds=10)
@@ -3205,7 +3210,7 @@ def test_forensics_stage_latency_breakdown_server_client_zero_guards_and_series_
         ],
     }
     res = analyze_forensics(task, client_series=client, server_telemetry=srv)
-    assert res["schema_version"] == 8
+    assert res["schema_version"] == 17
     slb = res["stage_latency_breakdown"]
     assert slb["available"] is True
     assert slb["source"] == "server_telemetry"
@@ -3215,15 +3220,22 @@ def test_forensics_stage_latency_breakdown_server_client_zero_guards_and_series_
     assert slb["dominant_e2e_stage"] == "decode_time"
     assert slb["dominant_ttft_stage"] == "prefill_time"
 
+    assert slb["decomposition_version"] == 3
+    assert slb["is_role_separated_pd"] is False
+    assert slb["pd_offload_ratio"] is None
     p50 = slb["p50"]
-    # engine_overhead_ms = 160.0 - (18.0 + 140.0) = 2.0; gateway_overhead_ms = 175.0 - (2.4 + 160.0) = 12.6
+    # Queue Wait (18.0) + Prefill Execution (142.0) == Server TTFT (160.0); gateway_overhead_ms = 175.0 - (2.4 + 160.0) = 12.6
+    assert p50["additive"] is False
     assert p50["epp_scheduling_ms"] == pytest.approx(2.4)
-    assert p50["engine_overhead_ms"] == pytest.approx(2.0)
+    assert p50["queue_time_ms"] == pytest.approx(18.0)
+    assert p50["prefill_time_ms"] == pytest.approx(142.0)
+    assert "engine_overhead_ms" not in p50
+    assert p50["decode_ttft_step_ms"] is None
     assert p50["gateway_overhead_ms"] == pytest.approx(12.6)
     assert p50["ttft_stage_ms"] == pytest.approx(175.0)
     assert p50["total_stage_ms"] == pytest.approx(995.0)
     assert p50["share_of_e2e_pct"]["decode_time"] == pytest.approx(82.4)
-    assert p50["share_of_ttft_pct"]["prefill_time"] == pytest.approx(80.0)
+    assert p50["share_of_ttft_pct"]["prefill_time"] == pytest.approx(81.1)
 
     # mean slice uses client_fallback when server mean histograms are absent
     assert slb["mean"]["available"] is True
@@ -3292,9 +3304,9 @@ def test_forensics_stage_latency_breakdown_server_client_zero_guards_and_series_
     assert len(slb_fb["series"]) == 2
     assert slb_fb["series"][1]["decode_ms"] == pytest.approx(500.0)
     dom_fb = _finding(res_fb, "stage_dominance")
-    assert dom_fb["tab"] == "bottlenecks"
-    assert dom_fb["anchor"] == "b-stage-breakdown"
-    assert dom_fb["evidence"] == ["Client TTFT: 100 ms (16.7%)", "Decode Time: 500 ms (83.3%)"]
+    assert dom_fb["tab"] == "serving"
+    assert dom_fb["anchor"] == "s-latency"
+    assert dom_fb["evidence"] == ["Client TTFT: 100 ms (16.7%)", "Decode Generation: 500 ms (83.3%)"]
 
     # 4. Zero/null denominator guard & unavailable mode
     zero_client = {
@@ -3399,7 +3411,8 @@ def test_forensics_peak_window_shift_enriched_findings_and_evidence_cap() -> Non
     assert shift["summary"]
     shift_finding = _finding(res_shift, "stage_shift")
     assert shift_finding["severity"] == "warning"
-    assert shift_finding["tab"] == "bottlenecks"
+    assert shift_finding["tab"] == "serving"
+    assert shift_finding["anchor"] == "s-latency"
     assert len(res_shift["verdict"]["evidence"]) <= 4
 
     # 2. high_ttft Gateway / EPP Overhead Dominated disambiguation
@@ -3485,7 +3498,7 @@ def test_forensics_ec80a90a_decode_dominant_regression_and_r5_r6_arbitration() -
     }
 
     res_ec80 = analyze_forensics(task, client_series=client_ec80, server_telemetry=srv_ec80)
-    assert res_ec80["schema_version"] == 8
+    assert res_ec80["schema_version"] == 17
     assert res_ec80["verdict"]["code"] == "decode_bound"
     assert res_ec80["verdict"]["label"] == "Decode Bound"
     assert res_ec80["verdict"]["primary_stage"] == "Decode Generation"
@@ -3494,6 +3507,9 @@ def test_forensics_ec80a90a_decode_dominant_regression_and_r5_r6_arbitration() -
     assert r5_ec80["triggered"] is False
     assert "within budget" in r5_ec80["reason"]
     assert r6_ec80["triggered"] is True
+    assert "51.2 ms" in r6_ec80["reason"]
+    assert "ms/tok" not in r6_ec80["reason"]
+    assert "ms/tok" not in res_ec80["verdict"]["reason"]
     assert _finding(res_ec80, "high_ttft")["metric"] == "ttft_p90_ms"
 
     # (a1) Genuine prefill_bound: Prefill dominates TTFT & E2E while TPOT is healthy
@@ -3594,7 +3610,8 @@ def test_forensics_ec80a90a_decode_dominant_regression_and_r5_r6_arbitration() -
     assert r5_sat["triggered"] is False
     assert r6_sat["triggered"] is True
     assert "saturation" in r6_sat["reason"].lower()
-    assert "42.0 ms/tok" in r6_sat["reason"]
+    assert "42.0 ms" in r6_sat["reason"]
+    assert "ms/tok" not in r6_sat["reason"]
     assert "indicates decode throughput" not in r6_sat["reason"]
 
     # (d) Gateway/EPP overhead dominating TTFT (>= 45%) with engine prefill within budget does not trigger r5
@@ -5195,7 +5212,9 @@ def test_forensics_role_separated_pd_zero_nixl_double_count_mean_slice_and_10s_g
                 "vllm_prefill_time_p50_ms": {"mean": 450.0},
                 "vllm_prefill_time_p90_ms": {"mean": 700.0},
                 "vllm_prefill_time_mean_ms": {"mean": 500.0},
+                "vllm_ttft_p50_ms": {"mean": 490.0},
                 "vllm_ttft_p90_ms": {"mean": 700.0},
+                "vllm_ttft_mean_ms": {"mean": 550.0},
                 "waiting_requests": {"mean": 0.0, "max": 0.0},
                 "running_requests": {"mean": 2.0, "max": 4.0},
             },
@@ -5206,7 +5225,9 @@ def test_forensics_role_separated_pd_zero_nixl_double_count_mean_slice_and_10s_g
                 "vllm_decode_time_p50_ms": {"mean": 7400.0},
                 "vllm_decode_time_p90_ms": {"mean": 11000.0},
                 "vllm_decode_time_mean_ms": {"mean": 8400.0},
+                "vllm_ttft_p50_ms": {"mean": 1210.0},
                 "vllm_ttft_p90_ms": {"mean": 10000.0},
+                "vllm_ttft_mean_ms": {"mean": 1400.0},
                 "waiting_requests": {"mean": 1.5, "max": 3.0},
                 "running_requests": {"mean": 8.0, "max": 12.0},
             },
@@ -5216,12 +5237,6 @@ def test_forensics_role_separated_pd_zero_nixl_double_count_mean_slice_and_10s_g
                 "timestamp": "1970-01-01T00:16:45Z",
                 "router_scheduler_latency_p50_ms": 1.0,
                 "router_scheduler_latency_p90_ms": 3.0,
-                "vllm_queue_time_p50_ms": 1200.0,
-                "vllm_prefill_time_p50_ms": 450.0,
-                "vllm_decode_time_p50_ms": 7400.0,
-                "vllm_queue_time_p90_ms": 2500.0,
-                "vllm_prefill_time_p90_ms": 700.0,
-                "vllm_decode_time_p90_ms": 11000.0,
                 "nixl_transfer_latency_p50_ms": 1150.0,
                 "nixl_transfer_latency_p90_ms": 2400.0,
                 "queue_depth": 0.0,
@@ -5231,41 +5246,67 @@ def test_forensics_role_separated_pd_zero_nixl_double_count_mean_slice_and_10s_g
                 "timestamp": "1970-01-01T00:17:05Z",
                 "router_scheduler_latency_p50_ms": 1.0,
                 "router_scheduler_latency_p90_ms": 3.0,
-                "vllm_queue_time_p50_ms": 1200.0,
-                "vllm_prefill_time_p50_ms": 450.0,
-                "vllm_decode_time_p50_ms": 7400.0,
-                # NIXL spike only (2400 -> 2400ms NIXL, 2500 -> 2500ms queue): net queue = 100ms, NOT peak shift!
-                "vllm_queue_time_p90_ms": 2500.0,
-                "vllm_prefill_time_p90_ms": 700.0,
-                "vllm_decode_time_p90_ms": 11000.0,
                 "nixl_transfer_latency_p50_ms": 1150.0,
                 "nixl_transfer_latency_p90_ms": 2400.0,
                 "queue_depth": 0.0,
                 "kv_cache_usage_percent": 45.0,
             },
         ],
+        "role_series": [
+            {
+                "timestamp": "1970-01-01T00:16:45Z",
+                "prefill_vllm_queue_time_p50_ms": 150.0,
+                "prefill_vllm_queue_time_p90_ms": 270.0,
+                "prefill_vllm_queue_time_mean_ms": 2.0,
+                "prefill_vllm_ttft_p50_ms": 490.0,
+                "prefill_vllm_ttft_p90_ms": 700.0,
+                "decode_vllm_ttft_p50_ms": 1210.0,
+                "decode_vllm_ttft_p90_ms": 10000.0,
+                "decode_vllm_decode_time_p50_ms": 7400.0,
+                "decode_vllm_decode_time_p90_ms": 11000.0,
+            },
+            {
+                "timestamp": "1970-01-01T00:17:05Z",
+                "prefill_vllm_queue_time_p50_ms": 150.0,
+                "prefill_vllm_queue_time_p90_ms": 270.0,
+                "prefill_vllm_queue_time_mean_ms": 2.0,
+                "prefill_vllm_ttft_p50_ms": 490.0,
+                "prefill_vllm_ttft_p90_ms": 700.0,
+                "decode_vllm_ttft_p50_ms": 1210.0,
+                "decode_vllm_ttft_p90_ms": 10000.0,
+                "decode_vllm_decode_time_p50_ms": 7400.0,
+                "decode_vllm_decode_time_p90_ms": 11000.0,
+            },
+        ],
     }
 
     res = analyze_forensics(task, client_series=client, server_telemetry=srv)
     slb = res["stage_latency_breakdown"]
+    assert slb["decomposition_version"] == 3
     assert slb["source"] == "server_telemetry"
+    assert slb["is_role_separated_pd"] is True
+    assert slb["pd_offload_ratio"] == pytest.approx(1.0)
+    assert slb["primary_slice"] == "mean"
 
-    # Zero NIXL double-counting across p50, p90, mean
+    # Disjoint wall-clock decomposition across p50, p90, mean (zero NIXL-vs-D_Queue subtraction)
     p50 = slb["p50"]
+    assert p50["additive"] is False
+    assert p50["queue_time_ms"] == pytest.approx(2.0)  # Prefill Queue (floor bypassed)
+    assert p50["prefill_time_ms"] == pytest.approx(488.0)  # P_TTFT(490) - 2
     assert p50["kv_transfer_ms"] == pytest.approx(1150.0)
-    assert p50["queue_time_ms"] == pytest.approx(52.0)  # prefill_eff(2) + (1200 - 1150)
-    assert p50["prefill_time_ms"] == pytest.approx(450.0)
-    # server_ttft = 1700.0; engine_sum = 52 + 450 + 1150 = 1652 -> engine_overhead = 48.0
-    assert p50["engine_overhead_ms"] == pytest.approx(48.0)
-    # client_ttft = 1800.0; gateway_overhead = 1800 - (1.0 + 1700.0) = 99.0
-    assert p50["gateway_overhead_ms"] == pytest.approx(99.0)
+    assert p50["decode_ttft_step_ms"] == pytest.approx(60.0)  # D_TTFT(1210) - 1150
+    assert "engine_overhead_ms" not in p50
+    assert p50["gateway_overhead_ms"] == pytest.approx(99.0)  # 1800 - (1.0 + 490.0 + 1210.0)
     assert p50["reconciliation"]["quantile_non_additive"] is True
     assert p50["reconciliation"]["client_e2e_ms"] == pytest.approx(9200.0)
 
-    # p90 hits 10s TTFT ceiling -> server_ttft_clamped=True, gateway_overhead_ms=None, whereas mean is NOT clamped!
+    # p90 hits 10s TTFT ceiling -> server_ttft_clamped=True, gateway_overhead_ms=None (unclamped values untouched)
     p90 = slb["p90"]
+    assert p90["additive"] is False
+    assert p90["queue_time_ms"] == pytest.approx(2.0)
+    assert p90["prefill_time_ms"] == pytest.approx(698.0)
     assert p90["kv_transfer_ms"] == pytest.approx(2400.0)
-    assert p90["queue_time_ms"] == pytest.approx(102.0)  # prefill_eff(2) + (2500 - 2400)
+    assert p90["decode_ttft_step_ms"] == pytest.approx(7600.0)
     assert p90["server_ttft_clamped"] is True
     assert p90["gateway_overhead_ms"] is None
     assert p90["caveat"] is not None
@@ -5273,23 +5314,39 @@ def test_forensics_role_separated_pd_zero_nixl_double_count_mean_slice_and_10s_g
     mean_sl = slb["mean"]
     assert mean_sl["available"] is True
     assert mean_sl["source"] == "server_telemetry"
+    assert mean_sl["additive"] is True
     assert mean_sl["server_ttft_clamped"] is False
-    assert mean_sl["kv_transfer_ms"] == pytest.approx(1200.0)
-    assert mean_sl["queue_time_ms"] == pytest.approx(102.0)  # prefill(2) + (1300 - 1200)
+    assert mean_sl["queue_time_ms"] == pytest.approx(2.0)
     assert mean_sl["prefill_time_ms"] == pytest.approx(500.0)
-    assert mean_sl["engine_overhead_ms"] == pytest.approx(148.0)  # 1950 - (102 + 500 + 1200)
-    assert mean_sl["gateway_overhead_ms"] == pytest.approx(148.5)  # 2100 - (1.5 + 1950.0)
+    assert mean_sl["prefill_api_overhead_ms"] == pytest.approx(48.0)  # P_TTFT(550) - 2 - 500
+    assert mean_sl["kv_transfer_ms"] == pytest.approx(1200.0)
+    assert mean_sl["decode_ttft_step_ms"] == pytest.approx(200.0)  # D_TTFT(1400) - 1200
+    assert mean_sl["gateway_overhead_ms"] == pytest.approx(148.5)  # 2100 - (1.5 + 550 + 1400)
+    assert round(
+        mean_sl["epp_scheduling_ms"]
+        + mean_sl["queue_time_ms"]
+        + mean_sl["prefill_time_ms"]
+        + mean_sl["prefill_api_overhead_ms"]
+        + mean_sl["kv_transfer_ms"]
+        + mean_sl["decode_ttft_step_ms"]
+        + mean_sl["gateway_overhead_ms"],
+        3,
+    ) == pytest.approx(2100.0)
 
-    # Per-timestamp series subtracts NIXL from queue without double-counting
-    assert slb["series"][0]["queue_ms"] == pytest.approx(50.0)
+    # Per-timestamp series uses disjoint P/D stages (Prefill Queue + Prefill Exec + NIXL + Decode First-Token)
+    assert slb["series"][0]["queue_ms"] == pytest.approx(2.0)
+    assert slb["series"][0]["prefill_ms"] == pytest.approx(488.0)
     assert slb["series"][0]["kv_transfer_ms"] == pytest.approx(1150.0)
-    assert slb["series"][0]["queue_p90_ms"] == pytest.approx(100.0)
+    assert slb["series"][0]["decode_ttft_step_ms"] == pytest.approx(60.0)
+    assert slb["series"][0]["queue_p90_ms"] == pytest.approx(2.0)
     assert slb["series"][0]["kv_transfer_p90_ms"] == pytest.approx(2400.0)
+    assert slb["series"][0]["decode_ttft_step_p90_ms"] == pytest.approx(7600.0)
     assert slb["peak_window_shift"]["detected"] is False
 
-    # Rule 4 uses NIXL-subtracted queue (100ms), not raw 2500ms
+    # Rule 4 uses combined non-NIXL queue (102ms), not raw 2500ms
     r4 = next(r for r in res["rules_evaluated"] if r["code"] == "queue_bound")
     assert r4["triggered"] is False
+    assert r4["observed"]["vllm_queue_p90_ms"] == pytest.approx(102.0)
 
     # role_breakdown preserves waiting_mean == 0.0, running_*, queue_raw_*, queue_excl_kv_*
     rb = slb["role_breakdown"]
@@ -5669,6 +5726,9 @@ def test_forensics_pd_kv_pressure_ttft_tpot_skew_and_aggregated_neutrality() -> 
     tpot_pd = _finding(res_pd, "high_tpot")
     assert tpot_pd["role"] == "decode"
     assert "Decode (D)" in tpot_pd["title"]
+    assert tpot_pd["value"].endswith(" ms")
+    assert "ms/tok" not in tpot_pd["value"]
+    assert "ms/tok" not in json.dumps(res_pd)
     skew_pd = _finding(res_pd, "pod_skew")
     assert skew_pd["role"] == "decode"
     assert "Decode (D)" in skew_pd["title"]
@@ -5735,6 +5795,454 @@ def test_service_ai_evidence_pack_preserves_finding_role_and_prompt_mentions_pd_
     serialized = json.loads(service._serialize_evidence_pack(pack))
     q_ser_finding = next(f for f in serialized["forensics"]["findings"] if f["code"] == "queue_wait")
     assert q_ser_finding["role"] == "decode"
+
+
+def test_service_ai_evidence_pack_hardware_context_and_registry_enrichment() -> None:
+    from llm_d_lens.simulation import service
+
+    gib = 1024**3
+    task = _make_task("a9700010", endpoint_mode="deployment")
+    telemetry = {
+        "client_series": {
+            "windows": {
+                "full": {
+                    "request_count": 40,
+                    "throughput_rps": 2.0,
+                    "ttft_ms": {"p50": 120.0, "p90": 240.0},
+                }
+            }
+        },
+        "run_manifest": {
+            "hardware_profile": {"id": "intel-xpu", "access_mode": "dra"},
+        },
+        "server_telemetry": {
+            "status": "available",
+            "topology_mode": "disaggregated",
+            "hardware_profiles": [{"id": "intel-xpu", "models": ["Intel(R) Arc(TM) Pro B60"]}],
+            "per_node": [
+                {
+                    "node": "node-a",
+                    "roles": ["prefill"],
+                    "accelerator_model": "Intel(R) Arc(TM) Pro B60",
+                    "allocated_accelerators": 2,
+                    "accelerator_capacity": 4,
+                    "cpu_capacity_cores": 128,
+                    "memory_capacity_bytes": 512 * gib,
+                    "filesystem_avail_bytes": 400 * gib,
+                    "devices": [
+                        {
+                            "device_id": "0000:1a:00.0",
+                            "pci_bdf": "0000:1a:00.0",
+                            "pci_domain": "0000",
+                            "pci_link_gen": 5,
+                            "pci_lanes": 8,
+                            "numa_node": 0,
+                            "allocated": True,
+                        },
+                        {
+                            "device_id": "0000:1b:00.0",
+                            "pci_bdf": "0000:1b:00.0",
+                            "pci_domain": "0000",
+                            "pci_link_gen": 5,
+                            "pci_lanes": 8,
+                            "numa_node": 0,
+                            "allocated": True,
+                        },
+                        {
+                            "device_id": "0000:1c:00.0",
+                            "pci_bdf": "0000:1c:00.0",
+                            "pci_domain": "0000",
+                            "pci_link_gen": 5,
+                            "pci_lanes": 8,
+                            "numa_node": 0,
+                            "allocated": False,
+                        },
+                        {
+                            "device_id": "0000:1d:00.0",
+                            "pci_bdf": "0000:1d:00.0",
+                            "pci_domain": "0000",
+                            "pci_link_gen": 5,
+                            "pci_lanes": 8,
+                            "numa_node": 0,
+                            "allocated": False,
+                        },
+                    ],
+                    "network_interfaces": [
+                        {
+                            "device": "mlx5_0",
+                            "speed_gbps": 200.0,
+                            "rdma": True,
+                            "hca_type": "MT4129",
+                            "up": True,
+                        },
+                        {
+                            "device": "eth1",
+                            "speed_gbps": 10.0,
+                            "up": False,
+                        },
+                    ],
+                },
+                {
+                    "node": "node-b",
+                    "roles": ["decode"],
+                    "accelerator_model": "Intel(R) Arc(TM) Pro B60",
+                    "allocated_accelerators": 4,
+                    "accelerator_capacity": 4,
+                    "gpu_memory_total_bytes": 96 * gib,
+                    "cpu_capacity_cores": 64,
+                    "memory_capacity_bytes": 256 * gib,
+                    "filesystem_avail_bytes": 200 * gib,
+                    "devices": [
+                        {"device_id": "d0", "pci_link_gen": 5, "pci_lanes": 8, "allocated": True},
+                        {"device_id": "d1", "pci_link_gen": 5, "pci_lanes": 8, "allocated": True},
+                        {"device_id": "d2", "pci_link_gen": 4, "pci_lanes": 16, "allocated": True},
+                        {"device_id": "d3", "pci_link_gen": 4, "pci_lanes": 16, "allocated": True},
+                    ],
+                    "active_nics": [
+                        {"device": "ens3f0", "speed_gbps": 25.0, "rdma": False},
+                    ],
+                },
+            ],
+            "cache_config": {
+                "hbm_capacity_tokens": 262_144,
+                "hbm_capacity_bytes": 32 * gib,
+                "cpu_capacity_bytes": 64 * gib,
+                "cpu_capacity_per_replica_bytes": 16 * gib,
+                "cpu_capacity_replica_count": 4,
+                "nvme_capacity_bytes": 512 * gib,
+                "block_size": 16,
+                "gpu_memory_utilization": 0.9,
+            },
+        },
+    }
+
+    pack, _ = service._build_telemetry_evidence_pack(task, telemetry)
+    hw = pack["hardware_context"]
+
+    # Registry-enriched profile
+    assert len(hw["profiles"]) == 1
+    prof = hw["profiles"][0]
+    assert prof == {
+        "id": "intel-xpu",
+        "display_name": "Intel GPU",
+        "vendor": "intel",
+        "arch": "xpu",
+        "request_model": "dra",
+        "device_classes": ["gpu.intel.com"],
+    }
+
+    # Cluster summary across all nodes
+    cs = hw["cluster_summary"]
+    assert cs["node_count"] == 2
+    assert cs["total_allocated_accelerators"] == 6
+    assert cs["total_accelerator_capacity"] == 8
+    assert cs["total_idle_accelerators"] == 2
+    assert cs["accelerator_models"] == ["Intel(R) Arc(TM) Pro B60"]
+    assert cs["pcie_link_summary"]["device_count"] == 8
+    assert len(cs["pcie_link_summary"]["specs"]) == 2
+    assert cs["pcie_link_summary"]["upstream_topology"]
+    assert cs["network_fabric"]["rdma_nic_count"] == 1
+    assert cs["network_fabric"]["tcp_nic_count"] == 1
+    assert cs["network_fabric"]["speeds_gbps"] == [25, 200]
+    assert cs["network_fabric"]["hca_types"] == ["MT4129"]
+
+    # Nodes (both network_interfaces and active_nics shapes, homogeneous and heterogeneous PCIe, VRAM, host specs)
+    node_a, node_b = hw["nodes"]
+    assert node_a["node"] == "node-a"
+    assert node_a["allocated_accelerators"] == 2
+    assert node_a["accelerator_capacity"] == 4
+    assert node_a["idle_accelerators"] == 2
+    assert node_a["per_device_vram_bytes"] == 24 * gib
+    assert node_a["total_vram_bytes"] == 96 * gib
+    assert node_a["pcie_devices_summary"] == {"count": 4, "pci_link_gen": 5, "pci_lanes": 8}
+    assert node_a["cpu_capacity_cores"] == 128
+    assert node_a["memory_capacity_bytes"] == 512 * gib
+    assert node_a["filesystem_avail_bytes"] == 400 * gib
+    assert node_a["active_nics"] == [{"device": "mlx5_0", "speed_gbps": 200, "rdma": True, "hca_type": "MT4129"}]
+
+    assert node_b["node"] == "node-b"
+    assert node_b["idle_accelerators"] == 0
+    assert node_b["per_device_vram_bytes"] == 24 * gib
+    assert node_b["total_vram_bytes"] == 96 * gib
+    assert node_b["pcie_devices_summary"] == {
+        "count": 4,
+        "specs": [
+            {"count": 2, "pci_link_gen": 5, "pci_lanes": 8},
+            {"count": 2, "pci_link_gen": 4, "pci_lanes": 16},
+        ],
+    }
+    assert node_b["active_nics"] == [{"device": "ens3f0", "speed_gbps": 25, "rdma": False}]
+
+    # KV memory hierarchy
+    assert hw["kv_memory_hierarchy"] == {
+        "hbm_capacity_tokens": 262_144,
+        "hbm_capacity_bytes": 32 * gib,
+        "cpu_capacity_bytes": 64 * gib,
+        "cpu_capacity_per_replica_bytes": 16 * gib,
+        "cpu_capacity_replica_count": 4,
+        "nvme_capacity_bytes": 512 * gib,
+        "block_size": 16,
+        "gpu_memory_utilization": 0.9,
+    }
+
+    # NVIDIA registry profile defaults to extended-resource and derives per-device VRAM from gpu_memory_total_bytes
+    nv_pack, _ = service._build_telemetry_evidence_pack(
+        task,
+        {
+            "server_telemetry": {
+                "hardware_profiles": [{"id": "nvidia"}],
+                "per_node": [
+                    {
+                        "node": "nv-node-0",
+                        "accelerator_model": "NVIDIA H100 80GB HBM3",
+                        "allocated_accelerators": 4,
+                        "accelerator_capacity": 8,
+                        "gpu_memory_total_bytes": 320 * gib,
+                    }
+                ],
+            }
+        },
+    )
+    assert nv_pack["hardware_context"]["profiles"][0]["request_model"] == "extended-resource"
+    assert nv_pack["hardware_context"]["profiles"][0]["vendor"] == "nvidia"
+    assert nv_pack["hardware_context"]["profiles"][0]["device_classes"] == ["gpu.nvidia.com"]
+    assert nv_pack["hardware_context"]["nodes"][0]["per_device_vram_bytes"] == 80 * gib
+    assert nv_pack["hardware_context"]["nodes"][0]["total_vram_bytes"] == 320 * gib
+    assert nv_pack["hardware_context"]["nodes"][0]["idle_accelerators"] == 4
+
+
+def test_service_ai_evidence_pack_sanitized_ethernet_tcp_and_mixed_pcie_root() -> None:
+    from llm_d_lens.simulation import service
+
+    task = _make_task("a9700013", endpoint_mode="deployment")
+    raw_srv = {
+        "status": "available",
+        "topology_mode": "aggregated",
+        "hardware_profiles": [{"id": "intel-xpu"}],
+        "per_node": [
+            {
+                "node": "san-node-0",
+                "roles": ["worker"],
+                "allocated_accelerators": 2,
+                "accelerator_capacity": 2,
+                "devices": [
+                    {
+                        "device_id": "0000:1a:00.0",
+                        "pci_bdf": "0000:1a:00.0",
+                        "pci_domain": "0000",
+                        "pci_link_gen": 5,
+                        "pci_lanes": 8,
+                        "numa_node": 0,
+                        "allocated": True,
+                    },
+                    {
+                        "device_id": "0000:1b:00.0",
+                        "pci_bdf": "0000:1b:00.0",
+                        "pci_domain": "0000",
+                        "pci_link_gen": 4,
+                        "pci_lanes": 8,
+                        "numa_node": 0,
+                        "allocated": True,
+                    },
+                ],
+                "network_interfaces": [
+                    {
+                        "device": "eth0",
+                        "speed_gbps": 100.0,
+                        "rdma": False,
+                        "up": True,
+                        "operstate": "up",
+                    },
+                    {
+                        "device": "mlx5_0",
+                        "speed_gbps": 200.0,
+                        "rdma": True,
+                        "hca_type": "MT4129",
+                        "up": True,
+                    },
+                    {
+                        "device": "eth_down",
+                        "speed_gbps": 25.0,
+                        "operstate": "down",
+                    },
+                ],
+            }
+        ],
+    }
+    sanitized_srv = telemetry_post.sanitize_server_telemetry(raw_srv)
+    # Confirm sanitize_server_telemetry stripped "rdma": False on eth0
+    eth0_san = next(n for n in sanitized_srv["per_node"][0]["network_interfaces"] if n["device"] == "eth0")
+    assert "rdma" not in eth0_san
+
+    pack, _ = service._build_telemetry_evidence_pack(task, {"server_telemetry": sanitized_srv})
+    hw = pack["hardware_context"]
+    fabric = hw["cluster_summary"]["network_fabric"]
+    assert fabric["rdma_nic_count"] == 1
+    assert fabric["tcp_nic_count"] == 1
+    assert "unclassified_nic_count" not in fabric
+    assert fabric["transports"] == ["RDMA", "TCP"]
+    assert hw["nodes"][0]["active_nics"] == [
+        {"device": "mlx5_0", "speed_gbps": 200, "rdma": True, "hca_type": "MT4129"},
+        {"device": "eth0", "speed_gbps": 100, "rdma": False},
+    ]
+
+    upstream = hw["cluster_summary"]["pcie_link_summary"]["upstream_topology"]
+    assert upstream
+    assert all("PCIe PCIe" not in item for item in upstream)
+    assert any(item.startswith("PCIe Switch (") for item in upstream)
+
+
+def test_service_ai_evidence_pack_protects_hardware_context_across_shrink_steps() -> None:
+    from llm_d_lens.simulation import service
+
+    gib = 1024**3
+    task = _make_task("a9700011", endpoint_mode="deployment")
+    per_node = [
+        {
+            "node": f"worker-node-{idx:02d}",
+            "roles": ["worker"],
+            "accelerator_model": "Intel(R) Arc(TM) Pro B60",
+            "allocated_accelerators": 2,
+            "accelerator_capacity": 4,
+            "cpu_capacity_cores": 64,
+            "memory_capacity_bytes": 256 * gib,
+            "filesystem_avail_bytes": 300 * gib,
+            "devices": [
+                {"device_id": f"d-{idx}-{d}", "pci_link_gen": 5, "pci_lanes": 8, "allocated": d < 2} for d in range(4)
+            ],
+            "network_interfaces": [
+                {"device": "mlx5_0", "speed_gbps": 200.0, "rdma": True, "hca_type": "MT4129", "up": True},
+            ],
+        }
+        for idx in range(10)
+    ]
+    telemetry = {
+        "client_series": {
+            "windows": {
+                "profiling": {"request_count": 100, "throughput_rps": 5.0, "ttft_ms": {"p90": 450.0}},
+                "full": {"request_count": 120, "throughput_rps": 4.8, "ttft_ms": {"p90": 480.0}},
+            },
+            "token_flow": {"sent_tokens": 100_000, "client_cached_tokens": 25_000},
+            "error_summary": {"total_errors": 1, "error_rate_pct": 0.8, "samples": ["err-1", "err-2", "err-3"]},
+        },
+        "forensics": {
+            "verdict": {"code": "queue_wait", "severity": "warning", "label": "Queue Bound"},
+            "findings": [
+                {
+                    "severity": "warning",
+                    "code": f"finding_{i}",
+                    "title": f"Finding {i}",
+                    "description": "x" * 400,
+                }
+                for i in range(10)
+            ],
+            "pod_skew": {"available": True, "pods": [{"pod": f"p-{i}", "val": i} for i in range(20)]},
+        },
+        "server_telemetry": {
+            "status": "available",
+            "hardware_profiles": [{"id": "intel-xpu"}],
+            "summary": {
+                "queue_depth": {"mean": 4.0, "max": 9.0},
+                **{f"extra_metric_{i}": {"mean": float(i), "max": float(i + 1)} for i in range(60)},
+            },
+            "system": {"available": True, "cpu_avg_pct": 55.0, "extra_blob": "s" * 1500},
+            "per_node": per_node,
+            "cache_config": {
+                "hbm_capacity_tokens": 131_072,
+                "cpu_capacity_bytes": 32 * gib,
+                "block_size": 16,
+                "gpu_memory_utilization": 0.9,
+            },
+        },
+    }
+
+    pack, _ = service._build_telemetry_evidence_pack(task, telemetry)
+    # _build_telemetry_evidence_pack caps nodes at 8 while cluster_summary keeps all 10 nodes
+    assert pack["hardware_context"]["cluster_summary"]["node_count"] == 10
+    assert len(pack["hardware_context"]["nodes"]) == 8
+
+    # Measure sizes after step 4 and step 5 so we can test step 5 and step 6 deterministically
+    probe_pack = json.loads(json.dumps(pack))
+    # Force step 5 by choosing max_chars between post-step-5 size and post-step-4 size:
+    # first run with a very small budget to verify hardware_context core sections survive step 6.
+    ser_step6 = json.loads(service._serialize_evidence_pack(probe_pack, max_chars=4_200))
+    hw_s6 = ser_step6["hardware_context"]
+    assert hw_s6["profiles"][0]["id"] == "intel-xpu"
+    assert hw_s6["cluster_summary"]["node_count"] == 10
+    assert hw_s6["kv_memory_hierarchy"]["hbm_capacity_tokens"] == 131_072
+    assert len(hw_s6["nodes"]) <= 2
+
+    # Choose a budget where step 5 satisfies max_chars (so step 6 does not run)
+    # Remove only extra_blob after step 4 check: with ~7,500 chars budget, step 4 > 7,500 because of system.extra_blob
+    # and extra_metric_*, while step 5 drops system + extra metrics and caps nodes to 4.
+    ser_step5_raw = service._serialize_evidence_pack(pack, max_chars=7_000)
+    ser_step5 = json.loads(ser_step5_raw)
+    assert "summary" in ser_step5.get("server_and_system_telemetry", {})
+    hw_s5 = ser_step5["hardware_context"]
+    assert len(hw_s5["nodes"]) == 4
+    assert hw_s5["profiles"][0]["id"] == "intel-xpu"
+    assert hw_s5["cluster_summary"]["total_idle_accelerators"] == 20
+    assert hw_s5["kv_memory_hierarchy"]["cpu_capacity_bytes"] == 32 * gib
+
+    # Step 7 drops verbose hardware_context["nodes"] under very tight budgets so core hardware fields stay valid JSON
+    verbose_pack = json.loads(json.dumps(pack))
+    for n_entry in verbose_pack["hardware_context"]["nodes"]:
+        n_entry["active_nics"] = [
+            {"device": f"mlx5_{idx}_{'x' * 40}", "speed_gbps": 200, "rdma": True, "hca_type": "MT4129"}
+            for idx in range(8)
+        ]
+    ser_step7_raw = service._serialize_evidence_pack(verbose_pack, max_chars=2_800)
+    assert len(ser_step7_raw) <= 2_800
+    assert not ser_step7_raw.endswith("...[truncated]")
+    ser_step7 = json.loads(ser_step7_raw)
+    hw_s7 = ser_step7["hardware_context"]
+    assert "nodes" not in hw_s7
+    assert hw_s7["nodes_truncated"] is True
+    assert hw_s7["profiles"][0]["id"] == "intel-xpu"
+    assert hw_s7["cluster_summary"]["node_count"] == 10
+    assert hw_s7["kv_memory_hierarchy"]["hbm_capacity_tokens"] == 131_072
+
+
+def test_service_ai_prompt_enforces_hardware_grounding_and_vendor_fidelity() -> None:
+    import re
+
+    from llm_d_lens.simulation import service
+
+    prompt = service._AI_ANALYSIS_SYSTEM_PROMPT
+    assert re.search(r"\brouter\b", prompt, re.IGNORECASE) is None
+    assert re.search(r"\bsla\b", prompt, re.IGNORECASE) is None
+    assert "hardware_context" in prompt
+    assert "idle_accelerators" in prompt
+    assert "pcie_link_summary" in prompt
+    assert "network_fabric" in prompt
+    assert "kv_memory_hierarchy" in prompt
+    assert "intel-xpu" in prompt
+    assert "nvidia" in prompt
+    assert "vendor-incompatible" in prompt
+    assert "vendor-neutral" in prompt
+
+
+def test_service_ai_evidence_pack_omits_hardware_context_when_absent() -> None:
+    from llm_d_lens.simulation import service
+
+    ext_task = _make_task("a9700012", endpoint_mode="external")
+    for payload in (
+        None,
+        {},
+        {
+            "client_series": {"windows": {"full": {"request_count": 10, "throughput_rps": 1.0}}},
+            "server_telemetry": {"status": "unavailable"},
+        },
+        {
+            "client_series": {"windows": {"full": {"request_count": 10, "throughput_rps": 1.0}}},
+            "server_telemetry": {"status": "available", "summary": {"running_requests": {"mean": 2.0}}},
+            "run_manifest": {"target": {"model_name": "Qwen/Qwen3-8B"}},
+        },
+    ):
+        pack, _ = service._build_telemetry_evidence_pack(ext_task, payload)
+        assert "hardware_context" not in pack
+        serialized = json.loads(service._serialize_evidence_pack(pack))
+        assert "hardware_context" not in serialized
 
 
 def test_forensics_pd_blip_cumulative_preemptions_and_derived_role_summary_fallback() -> None:
@@ -6321,121 +6829,29 @@ def test_build_client_series_per_window_cdf_and_observed_tpot_heatmap() -> None:
     assert cs_req["heatmap"]["tpot"]["cells"][0]["seq_start"] == 2048
 
 
-def test_reconcile_pd_engine_overhead_guards_and_conservation() -> None:
-    """t107: Pure helper guards, zero/negative handling, and rounding-penny conservation."""
-    # 1. Unclamped 777f0072 mean -> exact 0.000 ms distortion
-    res_777f = _reconcile_pd_engine_overhead(
-        1393.004,
-        False,
-        2662.008,
-        306.223,
-        1456.887,
-        1663.796,
-        1169.691,
-        54.47,
-    )
-    assert res_777f == (54.47, 898.899, 439.635)
-    assert round(sum(res_777f), 3) == 1393.004
-
-    # 2. Client-clamped e0a7cde7 mean -> proportional conservation to 3 decimals
-    res_e0a7_mean = _reconcile_pd_engine_overhead(
-        775.877,
-        False,
-        1141.335,
-        0.019,
-        680.037,
-        1040.473,
-        614.656,
-        26.966,
-    )
-    assert res_e0a7_mean == (23.585, 403.447, 348.845)
-    assert round(sum(res_e0a7_mean), 3) == 775.877
-
-    # 3. 10s-clamped or non-finite/None engine_overhead_ms -> (None, None, None)
-    assert _reconcile_pd_engine_overhead(1200.0, True, 1141.0, 0.02, 680.0, 10000.0, 614.0, 27.0) == (None, None, None)
-    for bad_eo in (None, float("nan"), float("inf"), True):
-        assert _reconcile_pd_engine_overhead(bad_eo, False, 1141.0, 0.02, 680.0, 1040.0, 614.0, 27.0) == (
-            None,
-            None,
-            None,
-        )
-
-    # 4. Any of the 5 required role inputs missing / non-finite / bool -> (None, None, None)
-    base_args = [1141.0, 0.02, 680.0, 1040.0, 614.0]
-    for idx in range(5):
-        for bad_val in (None, float("nan"), float("-inf"), True):
-            mutated = list(base_args)
-            mutated[idx] = bad_val
-            assert _reconcile_pd_engine_overhead(500.0, False, *mutated, 27.0) == (None, None, None)
-
-    # Optional d_pre=None falls back to raw_d_pre=0.0 when the other 5 inputs are valid
-    d_pre_none = _reconcile_pd_engine_overhead(100.0, False, 200.0, 10.0, 140.0, 150.0, 100.0, None)
-    assert d_pre_none == (0.0, 50.0, 50.0)
-
-    # 5. Negative non-additive quantile where all raw components clamp to 0 -> (None, None, None)
-    assert _reconcile_pd_engine_overhead(120.0, False, 500.0, 200.0, 400.0, 400.0, 500.0, -5.0) == (None, None, None)
-
-    # 6. Zero or <=0 engine_overhead_ms -> (0.0, 0.0, 0.0)
-    assert _reconcile_pd_engine_overhead(0.0, False, 500.0, 10.0, 400.0, 400.0, 100.0, 10.0) == (0.0, 0.0, 0.0)
-    assert _reconcile_pd_engine_overhead(0.0004, False, 500.0, 10.0, 400.0, 400.0, 100.0, 10.0) == (0.0, 0.0, 0.0)
-
-    # 7. Rounding-penny conservation: 0.0 raw component stays strictly 0.0; penny goes to argmax
-    # raw_d_pre = 0.0, raw_p_oh = 100.0, raw_d_oh = 200.0, target = 10.001
-    # unadjusted round: [0.0, 3.334, 6.667] -> sum 10.001, try target = 10.000: [0.0, 3.333, 6.667] -> sum 10.000
-    # target = 0.005 with raw=(0.0, 1.0, 2.0): [round(0), round(0.001667)=0.002, round(0.003333)=0.003] -> sum=0.005
-    # target = 0.004 with raw=(0.0, 1.0, 1.0): [0.0, 0.002, 0.002]; target=0.003 with raw=(0.0, 1.0, 2.0):
-    # [0.0, 0.001, 0.002]; target = 0.005 with raw=(0.0, 1.0, 1.0): [0.0, 0.003, 0.003] -> sum=0.006 -> drift=-0.001 -> argmax(1)
-    penny_res = _reconcile_pd_engine_overhead(
-        0.0054,
-        False,
-        101.0,
-        0.0,
-        100.0,
-        101.0,
-        100.0,
-        0.0,
-    )
-    assert penny_res[0] == 0.0
-    assert round(sum(penny_res), 3) == 0.005
-
-    # Argmax receives drift when non-zero raw components tie/differ
-    penny_asym = _reconcile_pd_engine_overhead(
-        10.004,
-        False,
-        101.0,
-        0.0,
-        100.0,
-        102.0,
-        100.0,
-        0.0,
-    )
-    # raw=(0.0, 1.0, 2.0), target=10.004 -> vals=[0.0, 3.335, 6.669] -> sum=10.004
-    assert penny_asym[0] == 0.0
-    assert round(sum(penny_asym), 3) == 10.004
-
-    # target=0.008 with raw=(0.0, 1.0, 3.0) -> 0.002 + 0.006 = 0.008;
-    # target=10.001 with raw=(0.0, 3.0, 7.0) -> 3.000 + 7.001;
-    # target=1.001 with raw=(0.0, 1.0, 2.0) -> [0.0, 0.334, 0.667];
-    # target=2.002 with raw=(0.0, 1.0, 2.0) -> [0.0, 0.667, 1.335];
-    # target=0.007 with raw=(0.0, 1.0, 2.0) -> [0.0, 0.002, 0.005]
-    # target=0.001 with raw=(0.0, 1.0, 2.0) -> [0.0, 0.0, 0.001] (raw_d_pre stays 0.0, argmax=2 gets 0.001)
-    penny_tiny = _reconcile_pd_engine_overhead(
-        0.001,
-        False,
-        101.0,
-        0.0,
-        100.0,
-        102.0,
-        100.0,
-        0.0,
-    )
-    assert penny_tiny == (0.0, 0.0, 0.001)
-    assert round(sum(penny_tiny), 3) == 0.001
+def test_effective_role_queue_sub_300ms_bucket_guard() -> None:
+    """Verify _effective_role_queue prevents coarse le=0.3s histogram floor from zeroing Prefill Execution."""
+    assert _effective_role_queue(None, 10.0, "p50") is None
+    # Mean slice always returns exact _sum/_count mean when present
+    assert _effective_role_queue(150.0, 42.5, "mean", 200.0, 250.0) == pytest.approx(42.5)
+    # Near-zero mean (< 25ms) bypasses le=0.3s floor (<=160 p50 / <=280 p90 / <=305 p99)
+    assert _effective_role_queue(150.0, 2.0, "p50") == pytest.approx(2.0)
+    assert _effective_role_queue(270.0, 2.0, "p90") == pytest.approx(2.0)
+    assert _effective_role_queue(297.0, 2.0, "p99") == pytest.approx(2.0)
+    # 25ms <= q_mean < 300ms inside lowest bucket caps at ttft_q * (q_mean / ttft_mean)
+    # Without guard: q_raw=270ms > ttft_p90=180ms -> prefill_time_ms would collapse to 0.0!
+    capped_p90 = _effective_role_queue(270.0, 35.0, "p90", ttft_q=180.0, ttft_mean=200.0)
+    assert capped_p90 == pytest.approx(31.5)
+    assert 180.0 - capped_p90 > 0.0
+    # When q_val is already smaller than ratio cap, preserve q_val
+    assert _effective_role_queue(25.0, 35.0, "p50", ttft_q=180.0, ttft_mean=200.0) == pytest.approx(25.0)
+    # Above lowest 0.3s bucket ceiling -> unchanged
+    assert _effective_role_queue(450.0, 40.0, "p90", ttft_q=600.0, ttft_mean=200.0) == pytest.approx(450.0)
 
 
-def test_forensics_pd_engine_overhead_decomposition_and_fallbacks() -> None:
-    """t107: End-to-end P/D sub-stage reconciliation across e0a7cde7/777f0072, 10s-clamp, aggregated, and pooled."""
-    # 1. P/D role-separated: e0a7cde7 mean (client-clamped), p90 (_effective_role_queue floor bypass), p50
+def test_forensics_v2_pd_offload_ratio_skew_and_missing_stages() -> None:
+    """Verify v2 disjoint P/D alpha scaling, negative ttft_skew_ms, missing stages, Rule 4 Decode queue, and Rule 5."""
+    # 1. P/D role-separated with alpha=0.5 (from router) & Client_TTFT < measured_sum skew preservation
     task = _make_task("e0a7cde7")
     client = _base_forensics_client(ttft_p90=5701.829, tpot_p90=25.0, e2e_p90=14000.0)
     client["windows"]["full"]["ttft_ms"] = {"mean": 2070.811, "p50": 1525.0, "p90": 5701.829}
@@ -6470,9 +6886,6 @@ def test_forensics_pd_engine_overhead_decomposition_and_fallbacks() -> None:
                 "vllm_queue_time_mean_ms": {"mean": 614.656},
                 "vllm_queue_time_p50_ms": {"mean": 393.896},
                 "vllm_queue_time_p90_ms": {"mean": 1777.468},
-                "vllm_prefill_time_mean_ms": {"mean": 26.966},
-                "vllm_prefill_time_p50_ms": {"mean": 150.0},
-                "vllm_prefill_time_p90_ms": {"mean": 270.0},
                 "vllm_decode_time_mean_ms": {"mean": 5900.0},
                 "vllm_decode_time_p50_ms": {"mean": 5400.0},
                 "vllm_decode_time_p90_ms": {"mean": 8200.0},
@@ -6499,136 +6912,189 @@ def test_forensics_pd_engine_overhead_decomposition_and_fallbacks() -> None:
     }
 
     res = analyze_forensics(task, client_series=client, server_telemetry=srv_e0a7)
-    assert res["schema_version"] == 8
+    assert res["schema_version"] == 17
     slb = res["stage_latency_breakdown"]
     td = res["ttft_decomposition"]
+    assert slb["decomposition_version"] == 3
+    assert slb["is_role_separated_pd"] is True
+    assert slb["pd_offload_ratio"] == pytest.approx(1.0)
+    assert td["decomposition_version"] == 3
 
-    # P90 unclamped: _effective_role_queue bypasses 270ms floor -> p_q_eff=0.019, engine_overhead=1664.786
+    # P90 unclamped: _effective_role_queue bypasses 270ms floor -> p_q_eff=0.019
     p90 = slb["p90"]
     assert p90["server_ttft_clamped"] is False
-    assert p90["engine_overhead_ms"] == pytest.approx(1664.786)
-    assert p90["gateway_overhead_ms"] == pytest.approx(115.502)
-    assert p90["decode_first_step_ms"] == pytest.approx(270.0)
-    assert p90["prefill_engine_overhead_ms"] == pytest.approx(644.258)
-    assert p90["decode_handoff_overhead_ms"] == pytest.approx(750.528)
-    assert round(
-        p90["decode_first_step_ms"] + p90["prefill_engine_overhead_ms"] + p90["decode_handoff_overhead_ms"],
-        3,
-    ) == pytest.approx(p90["engine_overhead_ms"])
+    assert p90["queue_time_ms"] == pytest.approx(0.019)
+    assert p90["prefill_time_ms"] == pytest.approx(2787.866)
+    assert p90["kv_transfer_ms"] == pytest.approx(1777.468)
+    assert p90["decode_ttft_step_ms"] == pytest.approx(1020.529)  # 2797.997 - 1777.468
+    assert p90["gateway_overhead_ms"] == pytest.approx(115.501)
+    assert "engine_overhead_ms" not in p90
 
-    # Mean client-clamped: proportional scaling conserves sum == engine_overhead_ms (775.877)
+    # Mean: Client TTFT (2070.811) < measured sum (2182.030) -> gateway=0.0, negative ttft_skew_ms, positive overrun
     mean_sl = slb["mean"]
-    assert mean_sl["engine_overhead_ms"] == pytest.approx(775.877)
-    assert mean_sl["decode_first_step_ms"] == pytest.approx(23.585)
-    assert mean_sl["prefill_engine_overhead_ms"] == pytest.approx(403.447)
-    assert mean_sl["decode_handoff_overhead_ms"] == pytest.approx(348.845)
-    assert round(
-        mean_sl["decode_first_step_ms"] + mean_sl["prefill_engine_overhead_ms"] + mean_sl["decode_handoff_overhead_ms"],
-        3,
-    ) == pytest.approx(mean_sl["engine_overhead_ms"])
+    assert mean_sl["additive"] is True
+    assert mean_sl["queue_time_ms"] == pytest.approx(0.019)
+    assert mean_sl["prefill_time_ms"] == pytest.approx(680.037)
+    assert mean_sl["prefill_api_overhead_ms"] == pytest.approx(461.279)
+    assert mean_sl["kv_transfer_ms"] == pytest.approx(614.656)
+    assert mean_sl["decode_ttft_step_ms"] == pytest.approx(425.817)
+    assert mean_sl["gateway_overhead_ms"] == 0.0
+    assert mean_sl["ttft_skew_ms"] == pytest.approx(-111.219)
+    assert mean_sl["server_ttft_overrun_ms"] == pytest.approx(111.219)
+    assert mean_sl["ttft_stage_ms"] == pytest.approx(2182.03)
+    assert "scrape-window skew" in (mean_sl["slice_note"] or "")
+    assert td["decode_ttft_step_mean_ms"] == pytest.approx(425.817)
+    assert "engine_overhead_p50_ms" not in td
+    assert "engine_overhead_p90_ms" not in td
 
-    # Propagated identically onto ttft_decomposition.{p50, p90, mean}
-    for slice_key in ("p50", "p90", "mean"):
-        for field in ("decode_first_step_ms", "prefill_engine_overhead_ms", "decode_handoff_overhead_ms"):
-            assert td[slice_key][field] == slb[slice_key][field]
+    # 2. Partial offload alpha=0.5 & alpha=0.0 from router / derived
+    srv_half = json.loads(json.dumps(srv_e0a7))
+    srv_half["router"]["request_rate_rps"] = {"mean": 10.0}
+    srv_half["router"]["pd_decision_rate_rps"] = {"mean": 5.0}
+    res_half = analyze_forensics(_make_task("e0a7a050"), client_series=client, server_telemetry=srv_half)
+    slb_half = res_half["stage_latency_breakdown"]
+    assert slb_half["pd_offload_ratio"] == pytest.approx(0.5)
+    mean_half = slb_half["mean"]
+    assert mean_half["queue_time_ms"] == pytest.approx(round(0.5 * 0.019, 3))
+    assert mean_half["prefill_time_ms"] == pytest.approx(round(0.5 * 680.037, 3))
+    assert mean_half["prefill_api_overhead_ms"] == pytest.approx(
+        round(0.5 * 1141.335 - mean_half["queue_time_ms"] - mean_half["prefill_time_ms"], 3)
+    )
+    assert mean_half["kv_transfer_ms"] == pytest.approx(round(0.5 * 614.656, 3))
+    assert mean_half["decode_ttft_step_ms"] == pytest.approx(round(1040.473 - mean_half["kv_transfer_ms"], 3))
+    mq_half = {row["id"]: row for row in res_half["ttft_decomposition"]["marginal_quantiles"]}
+    assert mq_half["prefill_pod_ttft"]["conditional_offload"] is True
+    assert mq_half["prefill_pod_ttft"]["mean_ms"] == pytest.approx(1141.335)  # unscaled conditional quantile
+    assert mq_half["kv_transfer"]["conditional_offload"] is True
+    assert mq_half["kv_transfer"]["mean_ms"] == pytest.approx(614.656)
+    assert mq_half["decode_pod_ttft"]["conditional_offload"] is False
 
-    # 2. P/D unclamped mean (777f0072 shape): zero-distortion attribution
-    client_777f = _base_forensics_client(ttft_p90=8600.0, tpot_p90=30.0, e2e_p90=16000.0)
-    client_777f["windows"]["full"]["ttft_ms"] = {"mean": 4500.0, "p50": 3900.0, "p90": 8600.0}
-    client_777f["windows"]["full"]["e2e_ms"] = {"mean": 12000.0, "p50": 10000.0, "p90": 16000.0}
-    srv_777f = _pd_base_server(
-        metric_sources={"vllm_stage_latencies": "role_separated"},
+    srv_zero_alpha = json.loads(json.dumps(srv_e0a7))
+    srv_zero_alpha["derived"] = {"pd_decision_ratio": 0.0}
+    res_zero_alpha = analyze_forensics(_make_task("e0a7a000"), client_series=client, server_telemetry=srv_zero_alpha)
+    mean_za = res_zero_alpha["stage_latency_breakdown"]["mean"]
+    assert res_zero_alpha["stage_latency_breakdown"]["pd_offload_ratio"] == 0.0
+    assert mean_za["queue_time_ms"] == 0.0
+    assert mean_za["prefill_time_ms"] == 0.0
+    assert mean_za["kv_transfer_ms"] == 0.0
+    assert mean_za["decode_ttft_step_ms"] == pytest.approx(1040.473)
+
+    # 3. Missing D_TTFT in P/D omits decode_ttft_step_ms and emits transparent slice_note
+    srv_no_d_ttft = json.loads(json.dumps(srv_e0a7))
+    for q_k in ("vllm_ttft_mean_ms", "vllm_ttft_p50_ms", "vllm_ttft_p90_ms"):
+        srv_no_d_ttft["summary_by_role"]["decode"].pop(q_k, None)
+    res_no_d_ttft = analyze_forensics(_make_task("e0a70001"), client_series=client, server_telemetry=srv_no_d_ttft)
+    mean_nd = res_no_d_ttft["stage_latency_breakdown"]["mean"]
+    assert mean_nd["decode_ttft_step_ms"] is None
+    assert mean_nd["kv_transfer_ms"] == pytest.approx(614.656)
+    assert "Decode pod TTFT histogram unavailable" in (mean_nd["slice_note"] or "")
+
+    # 4. vllm_ttft_*-only P/D availability guard + Decode First-Token Bound verdict & Rule 4 Decode-queue detection
+    client_dft = _base_forensics_client(ttft_p90=2600.0, tpot_p90=25.0, e2e_p90=3600.0)
+    client_dft["windows"]["full"]["ttft_ms"] = {"mean": 2200.0, "p50": 1800.0, "p90": 2600.0}
+    client_dft["windows"]["full"]["e2e_ms"] = {"mean": 3100.0, "p50": 2700.0, "p90": 3600.0}
+    srv_dft = _pd_base_server(
         summary={
-            "queue_depth": {"mean": 1.0, "max": 4.0},
+            "queue_depth": {"mean": 0.0, "max": 0.0},
             "kv_cache_usage_percent": {"mean": 30.0, "max": 40.0},
-            "nixl_transfer_latency_mean_ms": {"mean": 1169.691},
-            "nixl_transfer_latency_p50_ms": {"mean": 803.007},
-            "nixl_transfer_latency_p90_ms": {"mean": 3043.432},
-            "vllm_ttft_mean_ms": {"mean": 4325.805},
+            "nixl_transfer_latency_mean_ms": {"mean": 100.0},
+            "nixl_transfer_latency_p90_ms": {"mean": 150.0},
         },
+        series_points=[
+            {
+                "timestamp": "1970-01-01T00:16:45Z",
+                "queue_depth": 0.0,
+                "kv_cache_usage_percent": 30.0,
+            }
+        ],
         summary_by_role={
-            "prefill": {
-                "vllm_queue_time_mean_ms": {"mean": 306.223},
-                "vllm_queue_time_p50_ms": {"mean": 214.943},
-                "vllm_prefill_time_mean_ms": {"mean": 1456.887},
-                "vllm_prefill_time_p50_ms": {"mean": 1203.703},
-                "vllm_ttft_mean_ms": {"mean": 2662.008},
-                "vllm_ttft_p50_ms": {"mean": 2383.781},
-            },
+            "prefill": {"vllm_ttft_mean_ms": {"mean": 250.0}, "vllm_ttft_p90_ms": {"mean": 300.0}},
             "decode": {
-                "vllm_queue_time_mean_ms": {"mean": 1169.691},
-                "vllm_queue_time_p50_ms": {"mean": 803.007},
-                "vllm_prefill_time_mean_ms": {"mean": 54.47},
-                "vllm_prefill_time_p50_ms": {"mean": 151.793},
-                "vllm_decode_time_mean_ms": {"mean": 6000.0},
-                "vllm_decode_time_p50_ms": {"mean": 5000.0},
-                "vllm_ttft_mean_ms": {"mean": 1663.796},
-                "vllm_ttft_p50_ms": {"mean": 1382.764},
+                "vllm_ttft_mean_ms": {"mean": 1800.0},
+                "vllm_ttft_p90_ms": {"mean": 2100.0},
+                "vllm_decode_time_mean_ms": {"mean": 800.0},
+                "vllm_decode_time_p90_ms": {"mean": 900.0},
             },
         },
     )
-    res_777f = analyze_forensics(_make_task("777f0072"), client_series=client_777f, server_telemetry=srv_777f)
-    mean_777f = res_777f["stage_latency_breakdown"]["mean"]
-    assert mean_777f["engine_overhead_ms"] == pytest.approx(1393.004)
-    assert mean_777f["decode_first_step_ms"] == pytest.approx(54.47)
-    assert mean_777f["prefill_engine_overhead_ms"] == pytest.approx(898.899)
-    assert mean_777f["decode_handoff_overhead_ms"] == pytest.approx(439.635)
+    res_dft = analyze_forensics(
+        _make_task("df000001", backend_options={"ttft_slo": 1.0}),
+        client_series=client_dft,
+        server_telemetry=srv_dft,
+    )
+    assert res_dft["stage_latency_breakdown"]["source"] == "server_telemetry"
+    assert res_dft["stage_latency_breakdown"]["dominant_ttft_stage"] == "decode_ttft_step"
+    assert res_dft["verdict"]["code"] == "prefill_bound"
+    assert res_dft["verdict"]["role"] == "decode"
+    assert res_dft["verdict"]["label"] == "Decode (D) First-Token Bound"
+    assert "Decode First-Token Dominated" in _finding(res_dft, "high_ttft")["title"]
 
-    # 3. 10s-clamped P90 P/D slice -> server_ttft_clamped=True -> all 3 sub-fields None on P90 (mean stays populated)
-    srv_clamped = json.loads(json.dumps(srv_e0a7))
-    srv_clamped["summary_by_role"]["decode"]["vllm_ttft_p90_ms"] = {"mean": 10000.0}
-    client_clamped = json.loads(json.dumps(client))
-    client_clamped["windows"]["full"]["ttft_ms"]["p90"] = 14000.0
-    res_clamped = analyze_forensics(_make_task("e0a7c10a"), client_series=client_clamped, server_telemetry=srv_clamped)
-    p90_clamped = res_clamped["stage_latency_breakdown"]["p90"]
-    assert p90_clamped["server_ttft_clamped"] is True
-    assert p90_clamped["decode_first_step_ms"] is None
-    assert p90_clamped["prefill_engine_overhead_ms"] is None
-    assert p90_clamped["decode_handoff_overhead_ms"] is None
-    assert res_clamped["ttft_decomposition"]["p90"]["decode_first_step_ms"] is None
-    assert res_clamped["stage_latency_breakdown"]["mean"]["decode_first_step_ms"] == pytest.approx(23.585)
+    # Rule 4 P90 Decode-queue detection in role-separated P/D (Prefill queue ~0, Decode P90 excl NIXL >= 500ms)
+    srv_r4_dec = _pd_base_server(
+        metric_sources={"vllm_stage_latencies": "role_separated"},
+        summary={
+            "queue_depth": {"mean": 0.4, "max": 2.0},
+            "kv_cache_usage_percent": {"mean": 35.0, "max": 40.0},
+            "nixl_transfer_latency_p90_ms": {"mean": 100.0},
+            "nixl_transfer_latency_mean_ms": {"mean": 50.0},
+        },
+        summary_by_role={
+            "prefill": {
+                "vllm_queue_time_p90_ms": {"mean": 270.0},
+                "vllm_queue_time_mean_ms": {"mean": 1.0},
+                "vllm_ttft_p90_ms": {"mean": 400.0},
+                "vllm_ttft_mean_ms": {"mean": 200.0},
+            },
+            "decode": {
+                "vllm_queue_time_p90_ms": {"mean": 1500.0},
+                "vllm_queue_time_mean_ms": {"mean": 200.0},
+                "vllm_ttft_p90_ms": {"mean": 1800.0},
+                "vllm_ttft_mean_ms": {"mean": 350.0},
+                "vllm_decode_time_p90_ms": {"mean": 900.0},
+                "vllm_decode_time_mean_ms": {"mean": 600.0},
+            },
+        },
+    )
+    res_r4_dec = analyze_forensics(
+        _make_task("4adec001", backend_options={"ttft_slo": 1.0}),
+        client_series=client_dft,
+        server_telemetry=srv_r4_dec,
+    )
+    r4_dec = next(r for r in res_r4_dec["rules_evaluated"] if r["code"] == "queue_bound")
+    assert r4_dec["triggered"] is True
+    assert r4_dec["observed"]["vllm_queue_p90_ms"] == pytest.approx(1401.0)
+    assert res_r4_dec["verdict"]["code"] == "queue_bound"
+    assert res_r4_dec["verdict"]["role"] == "decode"
 
-    # 4. Aggregated run -> all 3 sub-fields are None across p50, p90, mean
+    # 5. Aggregated run & pd_pooled_fallback -> decode_ttft_step_ms is None and zero legacy overhead keys
     srv_agg = {
         "status": "available",
         "topology_mode": "aggregated",
         "summary": {
-            "vllm_queue_time_p50_ms": {"mean": 15.0},
-            "vllm_prefill_time_p50_ms": {"mean": 120.0},
-            "vllm_decode_time_p50_ms": {"mean": 700.0},
             "vllm_ttft_p50_ms": {"mean": 180.0},
-            "vllm_queue_time_p90_ms": {"mean": 40.0},
-            "vllm_prefill_time_p90_ms": {"mean": 200.0},
-            "vllm_decode_time_p90_ms": {"mean": 900.0},
             "vllm_ttft_p90_ms": {"mean": 300.0},
-            "vllm_queue_time_mean_ms": {"mean": 18.0},
-            "vllm_prefill_time_mean_ms": {"mean": 140.0},
-            "vllm_decode_time_mean_ms": {"mean": 750.0},
             "vllm_ttft_mean_ms": {"mean": 210.0},
+            "vllm_decode_time_p50_ms": {"mean": 700.0},
+            "vllm_decode_time_p90_ms": {"mean": 900.0},
+            "vllm_decode_time_mean_ms": {"mean": 750.0},
         },
         "series": [],
     }
     res_agg = analyze_forensics(_make_task("a9910701"), client_series=client, server_telemetry=srv_agg)
+    assert res_agg["stage_latency_breakdown"]["is_role_separated_pd"] is False
+    assert res_agg["stage_latency_breakdown"]["pd_offload_ratio"] is None
     for slice_key in ("p50", "p90", "mean"):
-        for field in ("decode_first_step_ms", "prefill_engine_overhead_ms", "decode_handoff_overhead_ms"):
-            assert res_agg["stage_latency_breakdown"][slice_key][field] is None
-            assert res_agg["ttft_decomposition"][slice_key][field] is None
-
-    # 5. pd_pooled_fallback -> all 3 sub-fields are None
-    srv_pooled = {
-        "status": "available",
-        "topology_mode": "disaggregated",
-        "metric_sources": {"vllm_stage_latencies": "pooled_namespace_legacy"},
-        "per_pod": [{"pod": "p-0", "role": "prefill"}, {"pod": "d-0", "role": "decode"}],
-        "summary": {"nixl_transfer_latency_p50_ms": {"mean": 300.0}},
-        "series": [],
-    }
-    res_pooled = analyze_forensics(_make_task("f0011071"), client_series=client, server_telemetry=srv_pooled)
-    assert res_pooled["stage_latency_breakdown"]["source"] == "pd_pooled_fallback"
-    for slice_key in ("p50", "p90", "mean"):
-        for field in ("decode_first_step_ms", "prefill_engine_overhead_ms", "decode_handoff_overhead_ms"):
-            assert res_pooled["stage_latency_breakdown"][slice_key][field] is None
-            assert res_pooled["ttft_decomposition"][slice_key][field] is None
+        sl = res_agg["stage_latency_breakdown"][slice_key]
+        assert sl["decode_ttft_step_ms"] is None
+        assert sl["prefill_time_ms"] > 0.0
+        for legacy_k in (
+            "engine_overhead_ms",
+            "decode_first_step_ms",
+            "prefill_engine_overhead_ms",
+            "decode_handoff_overhead_ms",
+        ):
+            assert legacy_k not in sl
+            assert legacy_k not in res_agg["ttft_decomposition"][slice_key]
 
 
 def test_aiperf_sidecar_phase_kind_warmup_usage_fallbacks_checkpoints_and_mid_trajectory(
@@ -6879,7 +7345,8 @@ def test_forensics_six_slice_ttft_decomposition_new_historical_guards_and_pd_spl
     res = analyze_forensics(task, client_series=client, server_telemetry=srv_native)
     slb = res["stage_latency_breakdown"]
     td = res["ttft_decomposition"]
-    assert slb["caveat"] is None  # slice_note must NOT hoist into top-level caveat
+    assert "Server stage histograms do not expose" not in (slb["caveat"] or "")
+    assert "Ingress, AuthZ & Proxy Residual" in (slb["caveat"] or "")
     for key in ("min", "p50", "mean", "p90", "p99", "max"):
         assert slb[key]["available"] is True
         assert td[key]["available"] is True
@@ -6888,26 +7355,51 @@ def test_forensics_six_slice_ttft_decomposition_new_historical_guards_and_pd_spl
     assert td["client_ttft_p99_ms"] == pytest.approx(1200.0)
     assert td["client_ttft_max_ms"] == pytest.approx(1500.0)
 
-    # Min: exact client min, no fabricated stage splits
+    # Min & Max: ALWAYS client_fallback (zero fabricated stage splits)
+    assert td["min"]["source"] == "client_fallback"
+    assert td["min"]["additive"] is False
     assert td["min"]["ttft_unattributed_ms"] == pytest.approx(65.0)
+    assert td["min"]["ttft_stage_ms"] == pytest.approx(65.0)
     assert td["min"]["epp_scheduling_ms"] is None
     assert td["min"]["queue_time_ms"] is None
     assert td["min"]["prefill_time_ms"] is None
+    assert td["min"]["kv_transfer_ms"] is None
+    assert td["min"]["decode_ttft_step_ms"] is None
     assert "single-request minimums" in (td["min"]["slice_note"] or "")
 
-    # P99 uses window-P99 (300 + 850 + 5 = 1155 <= 1200) and native P99 has no slice_note
-    assert td["p99"]["queue_time_ms"] == pytest.approx(300.0)
-    assert td["p99"]["prefill_time_ms"] == pytest.approx(850.0)
-    assert td["p99"]["epp_scheduling_ms"] == pytest.approx(5.0)
-    assert td["p99"]["engine_overhead_ms"] == pytest.approx(45.0)
-    assert td["p99"]["gateway_overhead_ms"] == pytest.approx(0.0)
-    assert td["p99"]["slice_note"] is None
-
-    # Max uses window-max, sets slice_note
+    assert td["max"]["source"] == "client_fallback"
+    assert td["max"]["additive"] is False
+    assert td["max"]["ttft_unattributed_ms"] == pytest.approx(1500.0)
     assert td["max"]["ttft_stage_ms"] == pytest.approx(1500.0)
-    assert "per-request max" in (td["max"]["slice_note"] or "")
+    assert "per-request maximums" in (td["max"]["slice_note"] or "")
 
-    # 2. Historical schema-6 run: missing *_mean_ms & *_p99_ms, plus unbounded-tail guard on max
+    # Mean: exact additive _sum/_count (Queue + Direct Prefill + Prefill API Overhead == Server TTFT)
+    assert slb["primary_slice"] == "mean"
+    assert td["mean"]["additive"] is True
+    assert td["mean"]["queue_time_ms"] == pytest.approx(30.0)
+    assert td["mean"]["prefill_time_ms"] == pytest.approx(220.0)
+    assert td["mean"]["prefill_api_overhead_ms"] == pytest.approx(15.0)  # 265 - 30 - 220
+    assert td["mean"]["epp_scheduling_ms"] == pytest.approx(1.2)
+    assert td["mean"]["gateway_overhead_ms"] == pytest.approx(13.8)  # 280 - (1.2 + 265)
+    assert round(
+        td["mean"]["epp_scheduling_ms"]
+        + td["mean"]["queue_time_ms"]
+        + td["mean"]["prefill_time_ms"]
+        + td["mean"]["prefill_api_overhead_ms"]
+        + td["mean"]["gateway_overhead_ms"],
+        3,
+    ) == pytest.approx(280.0)
+
+    # P99: un-reconciled direct values (sub-300ms guard caps 300ms queue to 1450 * 30 / 265 = 164.151)
+    assert td["p99"]["additive"] is False
+    assert td["p99"]["queue_time_ms"] == pytest.approx(164.151)
+    assert td["p99"]["prefill_time_ms"] == pytest.approx(1285.849)  # 1450 - 164.151
+    assert td["p99"]["epp_scheduling_ms"] == pytest.approx(5.0)
+    assert td["p99"]["gateway_overhead_ms"] == 0.0
+    assert td["p99"]["ttft_skew_ms"] == pytest.approx(-255.0)  # 1200 - (5 + 1450)
+    assert td["p99"]["server_ttft_overrun_ms"] == pytest.approx(255.0)
+
+    # 2. Historical schema-6 run: missing *_mean_ms & *_p99_ms, plus client_fallback on mean & max
     srv_hist = {
         "status": "available",
         "topology_mode": "aggregated",
@@ -6940,37 +7432,42 @@ def test_forensics_six_slice_ttft_decomposition_new_historical_guards_and_pd_spl
         ],
     }
     client_hist = json.loads(json.dumps(client))
-    client_hist["windows"]["profiling"]["ttft_ms"]["max"] = 2500.0  # > 1200 + 500 -> unbounded tail
+    client_hist["windows"]["profiling"]["ttft_ms"]["max"] = 2500.0
     res_hist = analyze_forensics(task, client_series=client_hist, server_telemetry=srv_hist)
     td_hist = res_hist["ttft_decomposition"]
+    assert res_hist["stage_latency_breakdown"]["primary_slice"] == "p50"
     assert res_hist["stage_latency_breakdown"]["mean"]["source"] == "client_fallback"
     assert td_hist["mean"]["available"] is True
     assert td_hist["mean"]["ttft_unattributed_ms"] == pytest.approx(280.0)
     assert "Mean TTFT" in (td_hist["mean"]["slice_note"] or "")
     assert "peak-window P90" in (td_hist["p99"]["slice_note"] or "")
     assert td_hist["p99"]["queue_time_ms"] == pytest.approx(400.0)
-    assert td_hist["p99"]["prefill_time_ms"] == pytest.approx(700.0)
-    assert td_hist["max"]["gateway_overhead_ms"] is None
-    assert td_hist["max"]["engine_overhead_ms"] == pytest.approx(2500.0 - (4.0 + 400.0 + 700.0))
+    assert td_hist["p99"]["prefill_time_ms"] == pytest.approx(800.0)  # vllm_ttft_p99 (1200) - queue (400)
+    assert td_hist["max"]["source"] == "client_fallback"
+    assert td_hist["max"]["ttft_unattributed_ms"] == pytest.approx(2500.0)
 
-    # 3. Non-additive over-allocation guard on p99 when epp + queue + prefill > client_ttft_p99
+    # 3. Non-additive over-allocation guard on p99 preserves measured stages without rescaling
     client_over = json.loads(json.dumps(client))
-    client_over["windows"]["profiling"]["ttft_ms"]["p99"] = 1000.0  # < 5 + 300 + 850 = 1155
+    client_over["windows"]["profiling"]["ttft_ms"]["p99"] = 1000.0
     res_over = analyze_forensics(task, client_series=client_over, server_telemetry=srv_native)
     p99_over = res_over["ttft_decomposition"]["p99"]
-    assert p99_over["ttft_stage_ms"] == pytest.approx(1000.0)
-    assert p99_over["engine_overhead_ms"] == pytest.approx(0.0)
-    assert p99_over["gateway_overhead_ms"] == pytest.approx(0.0)
+    assert p99_over["epp_scheduling_ms"] == pytest.approx(5.0)
+    assert p99_over["queue_time_ms"] == pytest.approx(164.151)
+    assert p99_over["prefill_time_ms"] == pytest.approx(1285.849)
+    assert p99_over["gateway_overhead_ms"] == 0.0
+    assert p99_over["ttft_skew_ms"] == pytest.approx(-455.0)
+    assert p99_over["server_ttft_overrun_ms"] == pytest.approx(455.0)
+    assert p99_over["ttft_stage_ms"] == pytest.approx(1455.0)
 
-    # 4. P99 10s clamping triggers top-level engine-neutral caveat even when P90 is unclamped, and suppresses P/D sub-split
+    # 4. P99 10s clamping triggers top-level engine-neutral caveat even when P90 is unclamped
     client_clamp = _base_forensics_client(ttft_p90=3000.0, tpot_p90=25.0, e2e_p90=12000.0)
     client_clamp["windows"]["full"]["ttft_ms"] = {
         "min": 150.0,
         "p50": 800.0,
         "avg": 1500.0,
         "p90": 3000.0,
-        "p99": 12000.0,
-        "max": 14000.0,
+        "p99": 14000.0,
+        "max": 16000.0,
     }
     client_clamp["windows"]["full"]["e2e_ms"] = {
         "min": 500.0,
@@ -7014,10 +7511,6 @@ def test_forensics_six_slice_ttft_decomposition_new_historical_guards_and_pd_spl
                 "vllm_queue_time_p50_ms": {"mean": 400.0},
                 "vllm_queue_time_p90_ms": {"mean": 1100.0},
                 "vllm_queue_time_p99_ms": {"mean": 2200.0, "p99": 2200.0, "max": 2500.0},
-                "vllm_prefill_time_mean_ms": {"mean": 20.0},
-                "vllm_prefill_time_p50_ms": {"mean": 20.0},
-                "vllm_prefill_time_p90_ms": {"mean": 100.0},
-                "vllm_prefill_time_p99_ms": {"mean": 200.0, "p99": 200.0, "max": 250.0},
                 "vllm_decode_time_mean_ms": {"mean": 5500.0},
                 "vllm_decode_time_p50_ms": {"mean": 4000.0},
                 "vllm_decode_time_p90_ms": {"mean": 8000.0},
@@ -7034,25 +7527,28 @@ def test_forensics_six_slice_ttft_decomposition_new_historical_guards_and_pd_spl
     assert slb_pd["p90"]["server_ttft_clamped"] is False
     assert slb_pd["p99"]["server_ttft_clamped"] is True
     assert slb_pd["p99"]["gateway_overhead_ms"] is None
-    assert slb_pd["p99"]["decode_first_step_ms"] is None
+    assert slb_pd["p99"]["decode_ttft_step_ms"] == pytest.approx(8100.0)  # 9900 - 1800
     assert slb_pd["caveat"] is not None and "vLLM" not in slb_pd["caveat"]
     assert slb_pd["role_breakdown"]["prefill"]["queue_p99_ms"] == pytest.approx(297.0)
     assert slb_pd["role_breakdown"]["decode"]["queue_excl_kv_p99_ms"] == pytest.approx(400.0)
 
-    # Unclamped PD-role P99 and bounded Max cleanly sub-split engine overhead and bypass 297ms prefill queue floor
+    # Unclamped PD-role P99 cleanly computes disjoint P/D stages and bypasses 297ms prefill queue floor
     srv_pd_ok = json.loads(json.dumps(srv_pd_p99))
     srv_pd_ok["summary"]["vllm_ttft_p99_ms"] = {"mean": 6000.0, "p99": 6000.0, "max": 7000.0}
     srv_pd_ok["summary_by_role"]["decode"]["vllm_ttft_p99_ms"] = {"mean": 3000.0, "p99": 3000.0, "max": 3500.0}
     client_pd_ok = json.loads(json.dumps(client_clamp))
     client_pd_ok["windows"]["full"]["ttft_ms"]["p99"] = 6100.0
-    client_pd_ok["windows"]["full"]["ttft_ms"]["max"] = 7200.0  # <= 7000 + 500 -> bounded!
+    client_pd_ok["windows"]["full"]["ttft_ms"]["max"] = 7200.0
     res_pd_ok = analyze_forensics(_make_task("a1130d02"), client_series=client_pd_ok, server_telemetry=srv_pd_ok)
     p99_pd = res_pd_ok["ttft_decomposition"]["p99"]
     max_pd = res_pd_ok["ttft_decomposition"]["max"]
-    assert p99_pd["queue_time_ms"] == pytest.approx(402.0)  # prefill_eff(2.0) + (2200 - 1800)
-    assert p99_pd["decode_first_step_ms"] is not None
-    assert max_pd["decode_first_step_ms"] is not None
-    assert max_pd["gateway_overhead_ms"] == pytest.approx(200.0)
+    assert p99_pd["queue_time_ms"] == pytest.approx(2.0)  # prefill_eff(2.0)
+    assert p99_pd["prefill_time_ms"] == pytest.approx(2998.0)  # 3000 - 2
+    assert p99_pd["kv_transfer_ms"] == pytest.approx(1800.0)
+    assert p99_pd["decode_ttft_step_ms"] == pytest.approx(1200.0)  # 3000 - 1800
+    assert p99_pd["gateway_overhead_ms"] == pytest.approx(100.0)
+    assert max_pd["source"] == "client_fallback"
+    assert max_pd["decode_ttft_step_ms"] is None
 
 
 def test_bucket_stats_include_min_and_max_for_ttft_tpot_e2e() -> None:
@@ -7831,7 +8327,7 @@ def test_v10_nic_sanitization_and_system_enrichment() -> None:
         "summary": raw["summary"],
     }
     enriched = telemetry_post._enrich_server_telemetry(staggered_srv, {"duration_seconds": 10.0})
-    assert enriched["schema_version"] == 11
+    assert enriched["schema_version"] == 17
     sys_nics = enriched["system"]["network_interfaces"]
     assert [n["device"] for n in sys_nics] == ["ib0", "eno1"]
     assert sys_nics[0] == {
@@ -7878,7 +8374,7 @@ def test_v10_nic_sanitization_and_system_enrichment() -> None:
         "summary": {"host_network_receive_bytes_per_second": {"mean": 500.0, "max": 500.0}},
     }
     upgraded = telemetry_post._enrich_server_telemetry(legacy_v9, {"duration_seconds": 10.0})
-    assert upgraded["schema_version"] == 11
+    assert upgraded["schema_version"] == 17
     assert "network_interfaces" not in upgraded["system"]
     assert "network_interfaces" not in upgraded["per_node"][0]
 
@@ -8563,7 +9059,7 @@ def test_build_slot_lanes_preserves_complete_multi_turn_sessions_over_cap() -> N
 
 
 def test_v11_hardware_spec_sanitization_merge_and_v10_compat() -> None:
-    assert telemetry_post.SERVER_TELEMETRY_SCHEMA_VERSION == 11
+    assert telemetry_post.SERVER_TELEMETRY_SCHEMA_VERSION == 17
 
     long_os = "Ubuntu 24.04 " + ("z" * 200)
     raw_v11 = {
@@ -8818,7 +9314,7 @@ def test_v11_hardware_spec_sanitization_merge_and_v10_compat() -> None:
         telemetry_post.sanitize_server_telemetry(legacy_v10),
         {"duration_seconds": 10.0},
     )
-    assert upgraded_v10["schema_version"] == 11
+    assert upgraded_v10["schema_version"] == 17
     assert upgraded_v10["per_node"][0]["memory_total_bytes"] == 128 * 1024**3
     assert "cpu_capacity_cores" not in upgraded_v10["per_node"][0]
     assert "accelerator_model" not in upgraded_v10["per_node"][0]
@@ -8932,7 +9428,7 @@ async def test_v11_section_hardware_and_workload_service_and_router(
         (report_dir / "server-telemetry.json").write_text(
             json.dumps(
                 {
-                    "schema_version": 11,
+                    "schema_version": telemetry_post.SERVER_TELEMETRY_SCHEMA_VERSION,
                     "status": "available",
                     "nodes": ["node-1"],
                     "per_node": [
@@ -8997,3 +9493,4807 @@ async def test_v11_section_hardware_and_workload_service_and_router(
             assert "client_series" in wl_resp.json()
     finally:
         service.reset_service_state()
+
+
+def test_forensics_v2_disjoint_ttft_decomposition_pd_and_agg() -> None:
+    """Verify v2 disjoint TTFT decomposition, marginal_quantiles, additive Mean, and client_fallback Min/Max."""
+    pd_ttft_keys = (
+        "epp_scheduling_ms",
+        "queue_time_ms",
+        "prefill_time_ms",
+        "kv_transfer_ms",
+        "decode_ttft_step_ms",
+        "gateway_overhead_ms",
+    )
+
+    # 1. Disaggregated P/D run covering min, p50, mean (exact additive), p90 (10s clamped), p99, max
+    client_pd = _base_forensics_client(ttft_p90=13000.0, tpot_p90=25.0, e2e_p90=18000.0)
+    client_pd["windows"]["full"]["ttft_ms"] = {
+        "min": 80.0,
+        "p50": 900.0,
+        "avg": 1500.0,
+        "p90": 13000.0,
+        "p99": 3200.0,
+        "max": 16500.0,
+    }
+    client_pd["windows"]["full"]["e2e_ms"] = {
+        "min": 400.0,
+        "p50": 4500.0,
+        "avg": 6500.0,
+        "p90": 18000.0,
+        "p99": 9000.0,
+        "max": 24000.0,
+    }
+    srv_pd = _pd_base_server(
+        metric_sources={"vllm_stage_latencies": "role_separated"},
+        summary={
+            "queue_depth": {"mean": 1.0, "max": 4.0},
+            "kv_cache_usage_percent": {"mean": 30.0, "max": 40.0},
+            "nixl_transfer_latency_mean_ms": {"mean": 400.0},
+            "nixl_transfer_latency_p50_ms": {"mean": 300.0},
+            "nixl_transfer_latency_p90_ms": {"mean": 900.0},
+            "nixl_transfer_latency_p99_ms": {"mean": 2000.0, "p99": 2000.0, "max": 2100.0},
+            "vllm_ttft_mean_ms": {"mean": 1400.0},
+            "vllm_ttft_p50_ms": {"mean": 840.0},
+            "vllm_ttft_p90_ms": {"mean": 10000.0},
+            "vllm_ttft_p99_ms": {"mean": 5500.0, "p99": 5500.0, "max": 6000.0},
+        },
+        summary_by_role={
+            "prefill": {
+                "vllm_queue_time_mean_ms": {"mean": 50.0},
+                "vllm_queue_time_p50_ms": {"mean": 20.0},
+                "vllm_queue_time_p90_ms": {"mean": 120.0},
+                "vllm_queue_time_p99_ms": {"mean": 0.0, "p99": 0.0, "max": 0.0},
+                "vllm_prefill_time_mean_ms": {"mean": 320.0},
+                "vllm_prefill_time_p50_ms": {"mean": 240.0},
+                "vllm_prefill_time_p90_ms": {"mean": 950.0},
+                "vllm_prefill_time_p99_ms": {"mean": 1800.0, "p99": 1800.0, "max": 1900.0},
+                "vllm_ttft_mean_ms": {"mean": 620.0},
+                "vllm_ttft_p50_ms": {"mean": 410.0},
+                "vllm_ttft_p90_ms": {"mean": 1500.0},
+                "vllm_ttft_p99_ms": {"mean": 2700.0, "p99": 2700.0, "max": 2900.0},
+            },
+            "decode": {
+                "vllm_queue_time_mean_ms": {"mean": 450.0},
+                "vllm_queue_time_p50_ms": {"mean": 320.0},
+                "vllm_queue_time_p90_ms": {"mean": 1000.0},
+                "vllm_queue_time_p99_ms": {"mean": 1900.0, "p99": 1900.0, "max": 1950.0},
+                "vllm_decode_time_mean_ms": {"mean": 5000.0},
+                "vllm_decode_time_p50_ms": {"mean": 3600.0},
+                "vllm_decode_time_p90_ms": {"mean": 5000.0},
+                "vllm_decode_time_p99_ms": {"mean": 5800.0, "p99": 5800.0, "max": 7500.0},
+                "vllm_ttft_mean_ms": {"mean": 780.0},
+                "vllm_ttft_p50_ms": {"mean": 430.0},
+                "vllm_ttft_p90_ms": {"mean": 10000.0},
+                "vllm_ttft_p99_ms": {"mean": 2800.0, "p99": 2800.0, "max": 3100.0},
+            },
+        },
+    )
+    srv_pd["router"] = {
+        "scheduler_latency_mean_ms": {"mean": 2.5},
+        "scheduler_latency_p50_ms": {"mean": 1.5},
+        "scheduler_latency_p90_ms": {"mean": 4.0},
+    }
+
+    res_pd = analyze_forensics(_make_task("a1440001"), client_series=client_pd, server_telemetry=srv_pd)
+    td_pd = res_pd["ttft_decomposition"]
+    assert td_pd["decomposition_version"] == 3
+    assert td_pd["is_role_separated_pd"] is True
+    assert td_pd["pd_offload_ratio"] == pytest.approx(1.0)
+    assert td_pd["primary_slice"] == "mean"
+
+    # Min and Max are strictly client_fallback
+    for fb_key in ("min", "max"):
+        assert td_pd[fb_key]["source"] == "client_fallback"
+        assert td_pd[fb_key]["additive"] is False
+        assert td_pd[fb_key]["ttft_unattributed_ms"] == pytest.approx(td_pd[fb_key]["client_ttft_ms"])
+        for k in pd_ttft_keys:
+            assert td_pd[fb_key][k] is None
+
+    # Mean is exact additive; p50/p90/p99 are non-additive
+    mean_pd = td_pd["mean"]
+    assert mean_pd["source"] == "server_telemetry"
+    assert mean_pd["additive"] is True
+    assert mean_pd["queue_time_ms"] == pytest.approx(50.0)
+    assert mean_pd["prefill_time_ms"] == pytest.approx(320.0)
+    assert mean_pd["prefill_api_overhead_ms"] == pytest.approx(250.0)
+    assert mean_pd["queue_time_ms"] + mean_pd["prefill_time_ms"] + mean_pd["prefill_api_overhead_ms"] == pytest.approx(
+        620.0
+    )
+    assert mean_pd["kv_transfer_ms"] + mean_pd["decode_ttft_step_ms"] == pytest.approx(780.0)
+    assert round(sum(mean_pd[k] for k in (*pd_ttft_keys, "prefill_api_overhead_ms")), 3) == pytest.approx(1500.0)
+    assert td_pd["decode_ttft_step_mean_ms"] == pytest.approx(380.0)
+
+    assert td_pd["p90"]["server_ttft_clamped"] is True
+    assert td_pd["p90"]["gateway_overhead_ms"] is None
+    assert td_pd["p99"]["additive"] is False
+    assert td_pd["p99"]["gateway_overhead_ms"] == 0.0
+    assert td_pd["p99"]["ttft_skew_ms"] < 0.0  # 3200 < 2700 + 2800
+
+    mq_pd = {row["id"]: row for row in td_pd["marginal_quantiles"]}
+    assert set(mq_pd) == {"client_ttft", "epp_scheduling", "prefill_pod_ttft", "kv_transfer", "decode_pod_ttft"}
+    assert mq_pd["client_ttft"]["min_ms"] == pytest.approx(80.0)
+    assert mq_pd["client_ttft"]["max_ms"] == pytest.approx(16500.0)
+    assert mq_pd["prefill_pod_ttft"]["min_ms"] is None
+    assert mq_pd["prefill_pod_ttft"]["max_ms"] is None
+    assert mq_pd["prefill_pod_ttft"]["p90_ms"] == pytest.approx(1500.0)
+    assert mq_pd["decode_pod_ttft"]["p90_ms"] == pytest.approx(10000.0)
+    assert mq_pd["kv_transfer"]["p99_ms"] == pytest.approx(2000.0)
+
+    # 2. Aggregated 6-slice run
+    client_agg = _base_forensics_client(ttft_p90=600.0, tpot_p90=20.0, e2e_p90=1600.0)
+    client_agg["windows"]["full"]["ttft_ms"] = {
+        "min": 40.0,
+        "p50": 200.0,
+        "avg": 300.0,
+        "p90": 600.0,
+        "p99": 900.0,
+        "max": 1800.0,
+    }
+    client_agg["windows"]["full"]["e2e_ms"] = {
+        "min": 200.0,
+        "p50": 800.0,
+        "avg": 1100.0,
+        "p90": 1600.0,
+        "p99": 2200.0,
+        "max": 3500.0,
+    }
+    srv_agg = {
+        "status": "available",
+        "topology_mode": "aggregated",
+        "router": {
+            "scheduler_latency_mean_ms": {"mean": 2.0},
+            "scheduler_latency_p50_ms": {"mean": 1.0},
+            "scheduler_latency_p90_ms": {"mean": 3.0},
+        },
+        "summary": {
+            "vllm_queue_time_mean_ms": {"mean": 40.0},
+            "vllm_prefill_time_mean_ms": {"mean": 200.0},
+            "vllm_decode_time_mean_ms": {"mean": 800.0},
+            "vllm_ttft_mean_ms": {"mean": 270.0},
+            "vllm_queue_time_p50_ms": {"mean": 20.0},
+            "vllm_prefill_time_p50_ms": {"mean": 150.0},
+            "vllm_decode_time_p50_ms": {"mean": 600.0},
+            "vllm_ttft_p50_ms": {"mean": 185.0},
+            "vllm_queue_time_p90_ms": {"mean": 120.0},
+            "vllm_prefill_time_p90_ms": {"mean": 400.0},
+            "vllm_decode_time_p90_ms": {"mean": 1000.0},
+            "vllm_ttft_p90_ms": {"mean": 560.0},
+        },
+        "series": [],
+    }
+    agg_keys = ("epp_scheduling_ms", "queue_time_ms", "prefill_time_ms", "gateway_overhead_ms")
+    res_agg = analyze_forensics(_make_task("a1440003"), client_series=client_agg, server_telemetry=srv_agg)
+    td_agg = res_agg["ttft_decomposition"]
+    assert td_agg["primary_slice"] == "mean"
+    for key in ("min", "max"):
+        assert td_agg[key]["source"] == "client_fallback"
+        assert td_agg[key]["prefill_time_ms"] is None
+    for key in ("p50", "mean", "p90", "p99"):
+        sl = td_agg[key]
+        assert sl["available"] is True
+        assert sl["source"] == "server_telemetry"
+        assert sl["ttft_unattributed_ms"] is None
+        assert sl["kv_transfer_ms"] is None
+        assert sl["decode_ttft_step_ms"] is None
+        for k in agg_keys:
+            assert sl[k] is not None and sl[k] > 0.0, f"{key}.{k} expected > 0, got {sl[k]}"
+    assert round(sum(td_agg["mean"][k] for k in (*agg_keys, "prefill_api_overhead_ms")), 3) == pytest.approx(300.0)
+    assert td_agg["mean"]["queue_time_ms"] + td_agg["mean"]["prefill_time_ms"] + td_agg["mean"][
+        "prefill_api_overhead_ms"
+    ] == pytest.approx(270.0)
+    mq_agg = {row["id"]: row for row in td_agg["marginal_quantiles"]}
+    assert set(mq_agg) == {"client_ttft", "epp_scheduling", "server_ttft"}
+
+    # 3. Pure client_fallback sets ttft_decomposition.available=False and empty marginal_quantiles
+    res_cf = analyze_forensics(_make_task("a1440004"), client_series=client_agg, server_telemetry=None)
+    assert res_cf["ttft_decomposition"]["available"] is False
+    assert res_cf["ttft_decomposition"]["source"] == "client_fallback"
+    assert res_cf["ttft_decomposition"]["marginal_quantiles"] == []
+    for key in ("min", "p50", "mean", "p90", "p99", "max"):
+        assert res_cf["ttft_decomposition"][key]["source"] == "client_fallback"
+        assert res_cf["ttft_decomposition"][key]["prefill_time_ms"] is None
+
+    # 4. pd_pooled_fallback keeps min/max as client_fallback and p50/mean/p90/p99 as pd_pooled_fallback
+    srv_pooled = {
+        "status": "available",
+        "topology_mode": "disaggregated",
+        "metric_sources": {"vllm_stage_latencies": "pooled_namespace_legacy"},
+        "per_pod": [{"pod": "p-0", "role": "prefill"}, {"pod": "d-0", "role": "decode"}],
+        "summary": {"nixl_transfer_latency_p50_ms": {"mean": 200.0}},
+        "series": [],
+    }
+    res_pooled = analyze_forensics(_make_task("a1440005"), client_series=client_agg, server_telemetry=srv_pooled)
+    assert res_pooled["ttft_decomposition"]["source"] == "pd_pooled_fallback"
+    assert res_pooled["ttft_decomposition"]["min"]["source"] == "client_fallback"
+    assert res_pooled["ttft_decomposition"]["max"]["source"] == "client_fallback"
+    assert res_pooled["ttft_decomposition"]["p50"]["source"] == "pd_pooled_fallback"
+    assert res_pooled["ttft_decomposition"]["p50"]["prefill_time_ms"] is None
+    assert [r["id"] for r in res_pooled["ttft_decomposition"]["marginal_quantiles"]] == [
+        "client_ttft",
+        "kv_transfer",
+    ]
+
+    # 5. Redaction safety: redact_manifest_payload must not redact any key in v2 breakdowns or marginal_quantiles
+    def _assert_no_redacted(node: object, path: str = "root") -> None:
+        if isinstance(node, dict):
+            for k, v in node.items():
+                _assert_no_redacted(v, f"{path}.{k}")
+        elif isinstance(node, list):
+            for idx, item in enumerate(node):
+                _assert_no_redacted(item, f"{path}[{idx}]")
+        else:
+            assert node != "<redacted>", f"Unexpected redaction at {path}"
+
+    for result_name, payload in (
+        ("pd_slb", res_pd["stage_latency_breakdown"]),
+        ("pd_td", res_pd["ttft_decomposition"]),
+        ("agg_slb", res_agg["stage_latency_breakdown"]),
+        ("agg_td", res_agg["ttft_decomposition"]),
+    ):
+        redacted = telemetry_post.redact_manifest_payload(payload)
+        _assert_no_redacted(redacted, result_name)
+        assert redacted == payload
+
+
+def _nixl_client_series(*, ttft_p50: float = 120.0, ttft_p90: float = 250.0, tpot_p90: float = 25.0) -> dict:
+    win = {
+        "request_count": 100,
+        "successful_requests": 100,
+        "error_rate_pct": 0.0,
+        "slo_attainment_pct": 98.0,
+        "goodput_rps": 10.0,
+        "goodput_per_hr": 36000.0,
+        "throughput_rps": 10.0,
+        "throughput_per_hr": 36000.0,
+        "ttft_ms": {
+            "min": 40.0,
+            "p50": ttft_p50,
+            "avg": ttft_p50,
+            "p90": ttft_p90,
+            "p99": ttft_p90 * 1.2,
+            "max": ttft_p90 * 1.3,
+        },
+        "tpot_ms": {"p50": 15.0, "p90": tpot_p90},
+        "e2e_ms": {"p50": 500.0, "p90": 900.0},
+    }
+    return {
+        "schema_version": telemetry_post.CLIENT_SERIES_SCHEMA_VERSION,
+        "duration_seconds": 60.0,
+        "warmup_seconds": 10.0,
+        "origin_epoch": 1000.0,
+        "windows": {"profiling": win, "full": win},
+        "buckets": [],
+    }
+
+
+def _nixl_pt(
+    t_offset: float,
+    *,
+    bps: float | None,
+    rps: float | None,
+    lat_mean: float | None = 2.0,
+    lat_p50: float | None = 1.8,
+    lat_p90: float | None = 3.5,
+    lat_p95: float | None = 4.2,
+    lat_p99: float | None = 5.4,
+    tx_bps: float | None = None,
+    rx_bps: float | None = None,
+    failed_rps: float | None = 0.0,
+    notif_rps: float | None = 0.0,
+    expired_rps: float | None = 0.0,
+) -> dict:
+    ts = datetime.fromtimestamp(1000.0 + t_offset, UTC).isoformat().replace("+00:00", "Z")
+    pt: dict = {"timestamp": ts}
+    if bps is not None:
+        pt["nixl_transfer_bytes_per_second"] = bps
+    if rps is not None:
+        pt["nixl_transfer_rate_rps"] = rps
+    if lat_mean is not None:
+        pt["nixl_transfer_latency_mean_ms"] = lat_mean
+    if lat_p50 is not None:
+        pt["nixl_transfer_latency_p50_ms"] = lat_p50
+    if lat_p90 is not None:
+        pt["nixl_transfer_latency_p90_ms"] = lat_p90
+    if lat_p95 is not None:
+        pt["nixl_transfer_latency_p95_ms"] = lat_p95
+    if lat_p99 is not None:
+        pt["nixl_transfer_latency_p99_ms"] = lat_p99
+    if tx_bps is not None:
+        pt["network_transmit_bytes_per_second"] = tx_bps
+    if rx_bps is not None:
+        pt["network_receive_bytes_per_second"] = rx_bps
+    if failed_rps is not None:
+        pt["nixl_failed_transfer_rate_rps"] = failed_rps
+    if notif_rps is not None:
+        pt["nixl_failed_notification_rate_rps"] = notif_rps
+    if expired_rps is not None:
+        pt["nixl_expired_request_rate_rps"] = expired_rps
+    return pt
+
+
+def test_nixl_bandwidth_non_pd_unavailable_and_legacy_without_per_pod() -> None:
+    """Non-P/D runs without NIXL report available=False; legacy runs without per_pod NIXL still populate cluster analytics."""
+    client = _nixl_client_series()
+
+    # 1. Non-P/D run without NIXL metrics
+    srv_non_pd = {
+        "status": "available",
+        "topology_mode": "aggregated",
+        "step_seconds": 5,
+        "summary": {"kv_cache_usage_percent": {"mean": 30.0, "max": 45.0}},
+        "series": [{"timestamp": "1970-01-01T00:16:55Z", "kv_cache_usage_percent": 30.0}],
+        "per_pod": [{"pod": "vllm-worker-0", "role": "worker"}],
+    }
+    res_non_pd = analyze_forensics(_make_task("a1450001"), client_series=client, server_telemetry=srv_non_pd)
+    assert res_non_pd["schema_version"] == 17
+    nb_non_pd = res_non_pd["nixl_bandwidth"]
+    assert nb_non_pd["available"] is False
+    assert nb_non_pd["bw_unit"] == "Gb/s"
+    assert nb_non_pd["status"] == "unavailable"
+    assert nb_non_pd["transport_signal"]["classification"] == "unavailable"
+    assert nb_non_pd["per_pod"]["available"] is False
+
+    # 2. Legacy P/D run: cluster NIXL metrics present, per_pod has no NIXL fields
+    srv_legacy = {
+        "status": "available",
+        "topology_mode": "disaggregated",
+        "step_seconds": 5,
+        "per_pod": [
+            {"pod": "p-0", "role": "prefill", "request_rate_rps": {"mean": 5.0}},
+            {"pod": "d-0", "role": "decode", "request_rate_rps": {"mean": 5.0}},
+        ],
+        "series": [
+            _nixl_pt(15.0, bps=8e9, rps=200.0, lat_mean=2.0, lat_p50=1.8, lat_p99=4.0, tx_bps=2e8, rx_bps=1.5e8),
+            _nixl_pt(20.0, bps=10e9, rps=250.0, lat_mean=2.0, lat_p50=1.8, lat_p99=4.0, tx_bps=2e8, rx_bps=1.5e8),
+        ],
+    }
+    res_leg = analyze_forensics(_make_task("a1450002"), client_series=client, server_telemetry=srv_legacy)
+    nb_leg = res_leg["nixl_bandwidth"]
+    assert nb_leg["available"] is True
+    assert nb_leg["bw_unit"] == "Gb/s"
+    assert nb_leg["status"] == "healthy"
+    assert nb_leg["summary"]["agg_bw_mean_gbps"] == pytest.approx(72.0)
+    assert "72.00 Gb/s mean" in nb_leg["diagnosis"]
+    assert "GB/s" not in nb_leg["diagnosis"]
+    assert nb_leg["per_pod"]["available"] is False
+    assert nb_leg["per_pod"]["pods"] == []
+    assert nb_leg["per_pod"]["skew_ratio"] is None
+    assert nb_leg["per_pod"]["hotspot_pod"] is None
+    assert "not collected" in (nb_leg["per_pod"]["reason"] or "").lower()
+
+
+def test_nixl_bandwidth_derived_metrics_guards_and_step_integration() -> None:
+    """Verify decimal Gb/s & MB, volume-weighted effective BW, zero guards, concurrency, and 0.0 vs None totals."""
+    client = _nixl_client_series(ttft_p50=100.0, ttft_p90=200.0)
+
+    # Warmup point (t=5) excluded from profiling summary, included in summary_full.
+    # Point t=15: 4e9 B/s, 100 rps, 2.0 ms -> conc=0.2, eff_bw = 4e9 * 8 / 0.2 / 1e9 = 160.0 Gb/s, payload=40 MB
+    # Point t=20: 12e9 B/s, 300 rps, 4.0 ms -> conc=1.2, eff_bw = 12e9 * 8 / 1.2 / 1e9 = 80.0 Gb/s, payload=40 MB
+    # Unweighted avg of (160, 80) = 120.0; volume-weighted ratio-of-sums = (4e9+12e9)*8/(0.2+1.2)/1e9 = 91.4286 Gb/s!
+    # Point t=25: noise guard (rps=0.005 < 0.01 -> effective_bw=None, payload=None, skipped from active_sample_count)
+    # Point t=30: latency floor guard (lat_mean=0.02 < 0.05 -> effective_bw=None)
+    # Unscraped failed_notification_rate_rps (None) must stay None while scraped 0.0 failed/expired stay 0.0!
+    srv = {
+        "status": "available",
+        "topology_mode": "disaggregated",
+        "step_seconds": 5,
+        "per_pod": [{"pod": "p-0", "role": "prefill"}, {"pod": "d-0", "role": "decode"}],
+        "series": [
+            _nixl_pt(
+                5.0,
+                bps=1e9,
+                rps=50.0,
+                lat_mean=2.0,
+                lat_p50=1.5,
+                lat_p99=3.0,
+                failed_rps=0.0,
+                notif_rps=None,
+                expired_rps=0.0,
+            ),
+            _nixl_pt(
+                15.0,
+                bps=4e9,
+                rps=100.0,
+                lat_mean=2.0,
+                lat_p50=2.0,
+                lat_p90=3.0,
+                lat_p99=6.0,
+                failed_rps=0.0,
+                notif_rps=None,
+                expired_rps=0.0,
+            ),
+            _nixl_pt(
+                20.0,
+                bps=12e9,
+                rps=300.0,
+                lat_mean=4.0,
+                lat_p50=3.0,
+                lat_p90=6.0,
+                lat_p99=9.0,
+                failed_rps=0.0,
+                notif_rps=None,
+                expired_rps=0.0,
+            ),
+            _nixl_pt(
+                25.0,
+                bps=1e8,
+                rps=0.005,
+                lat_mean=2.0,
+                lat_p50=2.0,
+                lat_p90=2.0,
+                lat_p99=3.0,
+                failed_rps=0.0,
+                notif_rps=None,
+                expired_rps=0.0,
+            ),
+            _nixl_pt(
+                30.0,
+                bps=2e9,
+                rps=100.0,
+                lat_mean=0.02,
+                lat_p50=0.02,
+                lat_p90=0.03,
+                lat_p99=0.04,
+                failed_rps=0.0,
+                notif_rps=None,
+                expired_rps=0.0,
+            ),
+        ],
+    }
+    res = analyze_forensics(_make_task("a1450003"), client_series=client, server_telemetry=srv, warmup_seconds=10.0)
+    nb = res["nixl_bandwidth"]
+    s = nb["summary"]
+    s_full = nb["summary_full"]
+
+    assert nb["bw_unit"] == "Gb/s"
+    assert s["agg_bw_mean_gbps"] == pytest.approx(((4.0 + 12.0 + 0.1 + 2.0) * 8.0) / 4.0)
+    assert s["agg_bw_max_gbps"] == pytest.approx(96.0)
+    assert s["effective_bw_gbps"] == pytest.approx((16e9 / (0.2 + 1.2)) * 8.0 / 1e9, rel=1e-3)
+    assert s["effective_bw_latency_source"] == "mean"
+    assert s["concurrent_transfers_mean"] == pytest.approx(
+        s["transfer_rate_mean_rps"] * (s["latency_mean_ms"] / 1000.0), abs=0.02
+    )
+    assert s["avg_payload_mb"] == pytest.approx((16e9 + 2e9) / (100.0 + 300.0 + 100.0) / 1e6, rel=1e-3)
+    assert s["active_sample_count"] == 3  # t=15, t=20, t=30 (rps>=0.01 & bps>0)
+    assert s["failed_transfer_rate_mean_rps"] == 0.0
+    assert s["failed_transfers_total"] == 0.0
+    assert s["expired_request_rate_mean_rps"] == 0.0
+    assert s["expired_requests_total"] == 0.0
+    assert s["failed_notification_rate_mean_rps"] is None
+    assert s["failed_notifications_total"] is None
+    assert s["transfer_success_rate_pct"] == 100.0
+    assert s["kv_transfer_share_ttft_pct"] is not None
+    assert s["tail_amplification"] == pytest.approx(s["latency_p99_ms"] / s["latency_p50_ms"], rel=1e-2)
+
+    # Verify full window includes t=5 warmup point (agg_bw_mean differs)
+    assert s_full["agg_bw_mean_gbps"] == pytest.approx(((1.0 + 4.0 + 12.0 + 0.1 + 2.0) * 8.0) / 5.0)
+    # Series values & guards
+    pt15 = next(p for p in nb["series"] if p["t"] == 15.0)
+    pt25 = next(p for p in nb["series"] if p["t"] == 25.0)
+    pt30 = next(p for p in nb["series"] if p["t"] == 30.0)
+    assert pt15["agg_bw_gbps"] == pytest.approx(32.0)
+    assert pt15["effective_bw_gbps"] == pytest.approx(160.0)
+    assert pt25["effective_bw_gbps"] is None and pt25["avg_payload_mb"] is None
+    assert pt30["effective_bw_gbps"] is None
+
+    # p50 latency fallback when latency_mean_ms is missing
+    srv_p50_only = {
+        "status": "available",
+        "topology_mode": "disaggregated",
+        "step_seconds": 5,
+        "series": [
+            _nixl_pt(15.0, bps=5e9, rps=100.0, lat_mean=None, lat_p50=2.5, lat_p99=5.0),
+            _nixl_pt(20.0, bps=5e9, rps=100.0, lat_mean=None, lat_p50=2.5, lat_p99=5.0),
+        ],
+    }
+    res_p50 = analyze_forensics(_make_task("a1450004"), client_series=client, server_telemetry=srv_p50_only)
+    assert res_p50["nixl_bandwidth"]["summary"]["effective_bw_latency_source"] == "p50"
+    assert res_p50["nixl_bandwidth"]["summary"]["effective_bw_gbps"] == pytest.approx(160.0)
+
+    # Step-integrated failed & expired totals (non-zero rates over dt=5s each + gap clamped to 2*step=10s)
+    srv_step = {
+        "status": "available",
+        "topology_mode": "disaggregated",
+        "step_seconds": 5,
+        "series": [
+            _nixl_pt(15.0, bps=5e9, rps=100.0, failed_rps=0.4, expired_rps=1.0),  # dt=5 -> 2.0, 5.0
+            _nixl_pt(35.0, bps=5e9, rps=100.0, failed_rps=0.2, expired_rps=0.5),  # gap=20 clamped to 10 -> 2.0, 5.0
+        ],
+    }
+    res_step = analyze_forensics(
+        _make_task("a1450005"), client_series=client, server_telemetry=srv_step, warmup_seconds=0.0
+    )
+    assert res_step["nixl_bandwidth"]["summary"]["failed_transfers_total"] == pytest.approx(4.0)
+    assert res_step["nixl_bandwidth"]["summary"]["expired_requests_total"] == pytest.approx(10.0)
+
+
+def test_nixl_transport_signal_scopes_and_false_positive_guards() -> None:
+    """Verify engine_pods vs namespace_aggregate scope, kernel_bypass_confirmed, tcp_fallback_suspected, inconclusive, unavailable."""
+    client = _nixl_client_series()
+
+    # 1. engine_pods preferred over inflated namespace_aggregate series
+    srv_eng = {
+        "status": "available",
+        "topology_mode": "disaggregated",
+        "step_seconds": 5,
+        "per_pod": [
+            {
+                "pod": "p-0",
+                "role": "prefill",
+                "network_transmit_bytes_per_second": {"mean": 1e8},
+                "network_receive_bytes_per_second": {"mean": 5e7},
+            },
+            {
+                "pod": "d-0",
+                "role": "decode",
+                "network_transmit_bytes_per_second": {"mean": 5e7},
+                "network_receive_bytes_per_second": {"mean": 1.5e8},
+            },
+            # Client job pod must be ignored
+            {
+                "pod": "llm-d-lens-sim-job-1",
+                "role": "worker",
+                "network_transmit_bytes_per_second": {"mean": 20e9},
+            },
+        ],
+        # Namespace aggregate series has huge unrelated network traffic (9e9 B/s), must NOT override engine_pods
+        "series": [
+            _nixl_pt(15.0, bps=10e9, rps=250.0, lat_mean=2.0, tx_bps=9e9, rx_bps=9e9),
+            _nixl_pt(20.0, bps=10e9, rps=250.0, lat_mean=2.0, tx_bps=9e9, rx_bps=9e9),
+        ],
+    }
+    ts_eng = analyze_forensics(_make_task("a1450006"), client_series=client, server_telemetry=srv_eng)[
+        "nixl_bandwidth"
+    ]["transport_signal"]
+    assert ts_eng["scope"] == "engine_pods"
+    assert ts_eng["classification"] == "kernel_bypass_confirmed"
+    assert ts_eng["nixl_mean_gbps"] == pytest.approx(80.0)
+    assert ts_eng["container_dir_mean_gbps"] == pytest.approx(1.6)
+    assert ts_eng["kernel_net_to_nixl_ratio"] == pytest.approx(0.02)
+
+    # 2. namespace_aggregate TCP fallback suspected (ratio >= 0.80, eff_bw < 20.0 Gb/s, payload >= 8MB, bps >= 50 MB/s)
+    srv_tcp = {
+        "status": "available",
+        "topology_mode": "disaggregated",
+        "step_seconds": 5,
+        "series": [
+            _nixl_pt(15.0, bps=4e8, rps=20.0, lat_mean=20.0, lat_p50=18.0, lat_p99=35.0, tx_bps=3.8e8, rx_bps=3.5e8),
+            _nixl_pt(20.0, bps=4e8, rps=20.0, lat_mean=20.0, lat_p50=18.0, lat_p99=35.0, tx_bps=3.8e8, rx_bps=3.5e8),
+        ],
+    }
+    ts_tcp = analyze_forensics(_make_task("a1450007"), client_series=client, server_telemetry=srv_tcp)[
+        "nixl_bandwidth"
+    ]["transport_signal"]
+    assert ts_tcp["scope"] == "namespace_aggregate"
+    assert ts_tcp["classification"] == "tcp_fallback_suspected"
+
+    # 3. Small-payload + low-latency guard keeps high ratio as inconclusive (not tcp_fallback_suspected)
+    srv_small_payload = {
+        "status": "available",
+        "topology_mode": "disaggregated",
+        "step_seconds": 5,
+        "series": [
+            # 100 MB/s, 100 rps -> 1 MB payload (< 8 MB), 1 ms latency (< 10 ms), eff_bw = 8.0 Gb/s (< 20.0)
+            _nixl_pt(15.0, bps=1e8, rps=100.0, lat_mean=1.0, lat_p50=0.9, lat_p99=2.0, tx_bps=9.5e7, rx_bps=9.0e7),
+        ],
+    }
+    ts_small = analyze_forensics(_make_task("a1450008"), client_series=client, server_telemetry=srv_small_payload)[
+        "nixl_bandwidth"
+    ]["transport_signal"]
+    assert ts_small["classification"] == "inconclusive"
+
+    # 4. Low rate (< 1 MB/s) -> unavailable
+    srv_tiny = {
+        "status": "available",
+        "topology_mode": "disaggregated",
+        "step_seconds": 5,
+        "series": [_nixl_pt(15.0, bps=5e5, rps=1.0, lat_mean=1.0, tx_bps=5e5)],
+    }
+    ts_tiny = analyze_forensics(_make_task("a1450009"), client_series=client, server_telemetry=srv_tiny)[
+        "nixl_bandwidth"
+    ]["transport_signal"]
+    assert ts_tiny["classification"] == "unavailable"
+
+
+def test_nixl_all_5_statuses_rule3_guards_findings_order_and_vendor_neutrality() -> None:
+    """Verify all 5 status classifications, Rule 3 false-positive guards, findings order/anchors, per-pod skew, and vendor neutrality."""
+    client = _nixl_client_series(ttft_p50=80.0, ttft_p90=100.0, tpot_p90=130.0)
+
+    # 1. backpressure_or_errors (critical) -> placed AFTER kv_pressure and BEFORE queue_wait & high_ttft
+    srv_bp = {
+        "status": "available",
+        "topology_mode": "disaggregated",
+        "step_seconds": 5,
+        "per_pod": [
+            {"pod": "p-0", "role": "prefill", "nixl_transfer_bytes_per_second": {"mean": 4e9, "max": 6e9}},
+            {"pod": "d-0", "role": "decode", "nixl_transfer_bytes_per_second": {"mean": 8e9, "max": 10e9}},
+            {"pod": "d-1", "role": "decode", "nixl_transfer_bytes_per_second": {"mean": 2e9, "max": 3e9}},
+        ],
+        "series": [
+            {
+                **_nixl_pt(
+                    15.0, bps=10e9, rps=200.0, lat_mean=2.0, lat_p50=1.8, lat_p99=5.0, failed_rps=0.5, expired_rps=2.0
+                ),
+                "kv_cache_usage_percent": 96.0,
+                "queue_depth": 5.0,
+            },
+            {
+                **_nixl_pt(
+                    20.0, bps=10e9, rps=200.0, lat_mean=2.0, lat_p50=1.8, lat_p99=5.0, failed_rps=0.5, expired_rps=2.0
+                ),
+                "kv_cache_usage_percent": 96.0,
+                "queue_depth": 5.0,
+            },
+        ],
+    }
+    res_bp = analyze_forensics(
+        _make_task("a1450010"), client_series=client, server_telemetry=srv_bp, warmup_seconds=0.0
+    )
+    nb_bp = res_bp["nixl_bandwidth"]
+    assert nb_bp["bw_unit"] == "Gb/s"
+    assert nb_bp["status"] == "backpressure_or_errors"
+    assert nb_bp["severity"] == "critical"
+    assert nb_bp["per_pod"]["available"] is True
+    assert nb_bp["per_pod"]["skew_scope"] == "decode"
+    assert nb_bp["per_pod"]["skew_ratio"] == pytest.approx(4.0)
+    assert nb_bp["per_pod"]["hotspot_pod"] == "d-0"
+    d0_pod = next(p for p in nb_bp["per_pod"]["pods"] if p["pod"] == "d-0")
+    assert d0_pod["mean_gbps"] == pytest.approx(64.0)
+    assert d0_pod["peak_gbps"] == pytest.approx(80.0)
+    assert "Gb/s" in nb_bp["diagnosis"]
+    codes_bp = [f["code"] for f in res_bp["findings"]]
+    assert "nixl_backpressure" in codes_bp
+    assert codes_bp.index("kv_pressure") < codes_bp.index("nixl_backpressure") < codes_bp.index("queue_wait")
+    bp_finding = next(f for f in res_bp["findings"] if f["code"] == "nixl_backpressure")
+    assert bp_finding["tab"] == "transfer"
+    assert bp_finding["anchor"] == "dt-nixl"
+    assert bp_finding["role"] == "both"
+
+    # 2. bandwidth_saturated with coupling slope >= 1.8 & tcp_fallback_suspected -> placed AFTER high_ttft and BEFORE high_tpot
+    srv_sat = {
+        "status": "available",
+        "topology_mode": "disaggregated",
+        "step_seconds": 5,
+        "per_pod": [{"pod": "p-0", "role": "prefill"}, {"pod": "d-0", "role": "decode"}],
+        "series": [
+            _nixl_pt(15.0, bps=4e8, rps=10.0, lat_mean=15.0, lat_p50=12.0, lat_p99=20.0, tx_bps=3.8e8),
+            _nixl_pt(20.0, bps=1e9, rps=25.0, lat_mean=25.0, lat_p50=20.0, lat_p99=40.0, tx_bps=9.0e8),
+            _nixl_pt(25.0, bps=2e9, rps=50.0, lat_mean=40.0, lat_p50=30.0, lat_p99=80.0, tx_bps=1.9e9),
+            _nixl_pt(30.0, bps=3e9, rps=75.0, lat_mean=60.0, lat_p50=40.0, lat_p99=160.0, tx_bps=2.8e9),
+        ],
+    }
+    client_high_ttft = _nixl_client_series(ttft_p50=150.0, ttft_p90=3000.0, tpot_p90=130.0)
+    res_sat = analyze_forensics(
+        _make_task("a1450011"), client_series=client_high_ttft, server_telemetry=srv_sat, warmup_seconds=0.0
+    )
+    nb_sat = res_sat["nixl_bandwidth"]
+    assert nb_sat["bw_unit"] == "Gb/s"
+    assert nb_sat["status"] == "bandwidth_saturated"
+    assert nb_sat["severity"] == "critical"
+    assert len(nb_sat["coupling_buckets"]) >= 3
+    assert all(b["label"].endswith("Gb/s") for b in nb_sat["coupling_buckets"])
+    assert nb_sat["coupling_buckets"][0]["bw_min_gbps"] == pytest.approx(3.2)
+    assert nb_sat["coupling_buckets"][-1]["bw_max_gbps"] == pytest.approx(24.0)
+    assert nb_sat["summary"]["bw_latency_slope_ratio"] >= 1.8
+    assert "tcp fallback" in nb_sat["diagnosis"].lower()
+    assert "Gb/s" in nb_sat["diagnosis"]
+    codes_sat = [f["code"] for f in res_sat["findings"]]
+    assert codes_sat.index("nixl_bandwidth_saturation") < codes_sat.index("high_ttft") < codes_sat.index("high_tpot")
+
+    # 3. slow_path_suspected (effective_bw < 16.0 Gb/s, lat_mean >= 10ms, no high-speed bypass)
+    srv_slow = {
+        "status": "available",
+        "topology_mode": "disaggregated",
+        "step_seconds": 5,
+        "per_pod": [
+            {"pod": "p-0", "role": "prefill", "nixl_transfer_bytes_per_second": {"mean": 4e8, "max": 5e8}},
+            {"pod": "d-0", "role": "decode", "nixl_transfer_bytes_per_second": {"mean": 4e8, "max": 5e8}},
+        ],
+        "series": [
+            _nixl_pt(15.0, bps=4e8, rps=20.0, lat_mean=18.0, lat_p50=16.0, lat_p99=24.0, tx_bps=3.8e8),
+            _nixl_pt(20.0, bps=4e8, rps=20.0, lat_mean=18.0, lat_p50=16.0, lat_p99=24.0, tx_bps=3.8e8),
+        ],
+    }
+    res_slow = analyze_forensics(
+        _make_task("a1450012"), client_series=client, server_telemetry=srv_slow, warmup_seconds=0.0
+    )
+    assert res_slow["nixl_bandwidth"]["status"] == "slow_path_suspected"
+    assert res_slow["nixl_bandwidth"]["severity"] == "warning"
+    assert "Gb/s" in res_slow["nixl_bandwidth"]["diagnosis"]
+    slow_finding = next(
+        f
+        for f in res_slow["findings"]
+        if f["code"] == "nixl_slow_transport" and f["tab"] == "transfer" and f["anchor"] == "dt-nixl"
+    )
+    assert slow_finding["value"].endswith("Gb/s")
+
+    # 3b. Rule 3 false-positive guards:
+    # Guard A: kernel_bypass_confirmed rules out slow_path_suspected -> healthy
+    srv_guard_kb = {
+        "status": "available",
+        "topology_mode": "disaggregated",
+        "step_seconds": 5,
+        "series": [
+            _nixl_pt(15.0, bps=4e8, rps=20.0, lat_mean=18.0, lat_p50=16.0, lat_p99=24.0, tx_bps=1e7),
+        ],
+    }
+    assert (
+        analyze_forensics(
+            _make_task("a1450013"), client_series=client, server_telemetry=srv_guard_kb, warmup_seconds=0.0
+        )["nixl_bandwidth"]["status"]
+        == "healthy"
+    )
+
+    # Guard B: per_pod_max_peak_gbps >= 32.0 Gb/s rules out slow_path_suspected
+    srv_guard_pod = {
+        "status": "available",
+        "topology_mode": "disaggregated",
+        "step_seconds": 5,
+        "per_pod": [{"pod": "d-0", "role": "decode", "nixl_transfer_bytes_per_second": {"mean": 4e8, "max": 4.5e9}}],
+        "series": [
+            _nixl_pt(15.0, bps=4e8, rps=20.0, lat_mean=18.0, lat_p50=16.0, lat_p99=24.0, tx_bps=2e8),
+        ],
+    }
+    assert (
+        analyze_forensics(
+            _make_task("a1450014"), client_series=client, server_telemetry=srv_guard_pod, warmup_seconds=0.0
+        )["nixl_bandwidth"]["status"]
+        == "healthy"
+    )
+
+    # Guard C: legacy (no per_pod) + agg_bw_max >= 40.0 Gb/s without tcp_fallback_suspected rules out slow_path_suspected
+    srv_guard_agg = {
+        "status": "available",
+        "topology_mode": "disaggregated",
+        "step_seconds": 5,
+        "series": [
+            _nixl_pt(15.0, bps=6e9, rps=250.0, lat_mean=18.0, lat_p50=16.0, lat_p99=24.0, tx_bps=3e9),
+        ],
+    }
+    assert (
+        analyze_forensics(
+            _make_task("a1450015"), client_series=client, server_telemetry=srv_guard_agg, warmup_seconds=0.0
+        )["nixl_bandwidth"]["status"]
+        == "healthy"
+    )
+
+    # 4. underutilized (< 0.4 Gb/s peak or < 0.1 rps)
+    srv_under = {
+        "status": "available",
+        "topology_mode": "disaggregated",
+        "step_seconds": 5,
+        "series": [_nixl_pt(15.0, bps=1e7, rps=0.05, lat_mean=1.0, lat_p50=1.0, lat_p99=2.0)],
+    }
+    res_under = analyze_forensics(
+        _make_task("a1450016"), client_series=client, server_telemetry=srv_under, warmup_seconds=0.0
+    )
+    assert res_under["nixl_bandwidth"]["status"] == "underutilized"
+    assert "Gb/s" in res_under["nixl_bandwidth"]["diagnosis"]
+
+    # 4b. Summary-only fallback (no series): transport ratio & Gb/s remain consistent
+    srv_summary_only = {
+        "status": "available",
+        "topology_mode": "disaggregated",
+        "step_seconds": 5,
+        "summary": {
+            "nixl_transfer_bytes_per_second": {"mean": 4e8, "max": 5e8},
+            "nixl_transfer_rate_rps": {"mean": 20.0, "max": 20.0},
+            "nixl_transfer_latency_mean_ms": {"mean": 18.0},
+            "network_transmit_bytes_per_second": {"mean": 3.8e8},
+        },
+        "series": [],
+    }
+    res_sum_only = analyze_forensics(
+        _make_task("a1450017"), client_series=client, server_telemetry=srv_summary_only, warmup_seconds=0.0
+    )
+    nb_sum_only = res_sum_only["nixl_bandwidth"]
+    assert nb_sum_only["bw_unit"] == "Gb/s"
+    assert nb_sum_only["summary"]["agg_bw_mean_gbps"] == pytest.approx(3.2)
+    assert nb_sum_only["summary"]["effective_bw_gbps"] == pytest.approx(8.8889, rel=1e-3)
+    assert nb_sum_only["transport_signal"]["kernel_net_to_nixl_ratio"] == pytest.approx(0.95)
+    assert nb_sum_only["transport_signal"]["classification"] == "tcp_fallback_suspected"
+    assert nb_sum_only["status"] == "slow_path_suspected"
+
+    # 5. Vendor-neutral check and Gb/s unit consistency across all diagnoses, recommendations, and NIXL findings
+    forbidden_vendors = ("nvidia", "mellanox", "connectx", "gpudirect", "nvlink")
+    for res_obj in (res_bp, res_sat, res_slow, res_under, res_sum_only):
+        raw_blob = json.dumps(res_obj["nixl_bandwidth"]) + json.dumps(res_obj["findings"])
+        assert "GB/s" not in raw_blob
+        blob = raw_blob.lower()
+        for brand in forbidden_vendors:
+            assert brand not in blob, f"Vendor brand {brand!r} leaked into NIXL forensics output"
+
+
+def test_nixl_payload_variance_and_uncongested_multinode_tp8_healthy() -> None:
+    """Payload heterogeneity, multi-node uncongested, steady TP=8, and quantiles-only runs stay healthy."""
+    # 1. Payload-variance trace modeled on c8329df1: eff_bw climbs 84 -> 162 Gb/s while P99 climbs to 194.5 ms
+    srv_payload = {
+        "status": "available",
+        "topology_mode": "disaggregated",
+        "step_seconds": 5,
+        "per_pod": [
+            {
+                "pod": "d-0",
+                "role": "decode",
+                "node": "smc-18",
+                "nixl_transfer_bytes_per_second": {"mean": 1.1e8, "max": 3.4e8},
+            },
+            {
+                "pod": "d-1",
+                "role": "decode",
+                "node": "smc-18",
+                "nixl_transfer_bytes_per_second": {"mean": 1.0e8, "max": 3.3e8},
+            },
+        ],
+        "series": [
+            _nixl_pt(15.0, bps=0.825e8, rps=0.56, lat_mean=14.1, lat_p50=17.7, lat_p90=30.0, lat_p99=45.0, tx_bps=1e6),
+            _nixl_pt(20.0, bps=0.825e8, rps=0.56, lat_mean=14.1, lat_p50=17.7, lat_p90=30.0, lat_p99=45.0, tx_bps=1e6),
+            _nixl_pt(25.0, bps=1.8e8, rps=0.79, lat_mean=18.0, lat_p50=18.9, lat_p90=38.0, lat_p99=80.0, tx_bps=1e6),
+            _nixl_pt(30.0, bps=1.8e8, rps=0.79, lat_mean=18.0, lat_p50=18.9, lat_p90=38.0, lat_p99=80.0, tx_bps=1e6),
+            _nixl_pt(35.0, bps=3.8e8, rps=0.80, lat_mean=28.0, lat_p50=21.0, lat_p90=60.0, lat_p99=125.0, tx_bps=1e6),
+            _nixl_pt(40.0, bps=3.8e8, rps=0.80, lat_mean=28.0, lat_p50=21.0, lat_p90=60.0, lat_p99=125.0, tx_bps=1e6),
+            _nixl_pt(45.0, bps=6.65e8, rps=0.72, lat_mean=45.6, lat_p50=35.0, lat_p90=90.0, lat_p99=194.5, tx_bps=1e6),
+            _nixl_pt(50.0, bps=6.65e8, rps=0.72, lat_mean=45.6, lat_p50=35.0, lat_p90=90.0, lat_p99=194.5, tx_bps=1e6),
+        ],
+    }
+    client_payload = _nixl_client_series(ttft_p50=350.0, ttft_p90=1020.0, tpot_p90=30.0)
+    res_payload = analyze_forensics(
+        _make_task("a1750001"), client_series=client_payload, server_telemetry=srv_payload, warmup_seconds=0.0
+    )
+    nb_payload = res_payload["nixl_bandwidth"]
+    assert nb_payload["status"] == "healthy"
+    assert nb_payload["severity"] == "info"
+    assert nb_payload["summary"]["bw_latency_slope_ratio"] >= 3.0
+    assert nb_payload["summary"]["tail_amplification"] >= 5.0
+    assert nb_payload["summary"]["kv_transfer_share_ttft_pct"] < 10.0
+    assert "nixl_bandwidth_saturation" not in [f["code"] for f in res_payload["findings"]]
+    assert "variable kv payload sizes" in nb_payload["diagnosis"].lower()
+    assert "prefix cache" in " ".join(nb_payload["recommendations"]).lower()
+    assert "GB/s" not in nb_payload["diagnosis"]
+
+    # 2. Multi-node uncongested high-ISL cluster (4 distinct nodes, each 40 Gb/s peak on ~160 Gb/s eff_bw)
+    mn_series = [
+        _nixl_pt(15.0 + 5.0 * idx, bps=19e9, rps=120.0, lat_mean=7.9, lat_p50=7.5, lat_p90=45.0, lat_p99=65.0)
+        for idx in range(4)
+    ]
+    srv_multinode = {
+        "status": "available",
+        "topology_mode": "disaggregated",
+        "step_seconds": 5,
+        "per_pod": [
+            {
+                "pod": f"d-{idx}",
+                "role": "decode",
+                "node": f"node-{idx}",
+                "nixl_transfer_bytes_per_second": {"mean": 4e9, "max": 5e9},
+            }
+            for idx in range(4)
+        ],
+        "series": mn_series,
+    }
+    mn_client = _nixl_client_series(ttft_p50=120.0, ttft_p90=200.0)
+    res_mn = analyze_forensics(
+        _make_task("a1750002"),
+        client_series=mn_client,
+        server_telemetry=srv_multinode,
+        warmup_seconds=0.0,
+    )
+    assert res_mn["nixl_bandwidth"]["status"] == "healthy"
+    # Same series on a single shared node triggers Mode 2a saturation, proving per_pod node normalization
+    srv_singlenode = {
+        **srv_multinode,
+        "per_pod": [{**p, "node": "node-0"} for p in srv_multinode["per_pod"]],
+    }
+    res_sn = analyze_forensics(
+        _make_task("a1750005"),
+        client_series=mn_client,
+        server_telemetry=srv_singlenode,
+        warmup_seconds=0.0,
+    )
+    assert res_sn["nixl_bandwidth"]["status"] == "bandwidth_saturated"
+
+    # 3. Uncongested TP=8 single-node steady stream (high aggregate BW across ranks, low TTFT share, flat eff_bw)
+    srv_tp8 = {
+        "status": "available",
+        "topology_mode": "disaggregated",
+        "step_seconds": 5,
+        "per_pod": [
+            {
+                "pod": "d-0",
+                "role": "decode",
+                "node": "node-tp8",
+                "nixl_transfer_bytes_per_second": {"mean": 30e9, "max": 35e9},
+            }
+        ],
+        "series": [
+            _nixl_pt(15.0, bps=30e9, rps=125.0, lat_mean=12.0, lat_p50=11.0, lat_p90=25.0, lat_p99=60.0),
+            _nixl_pt(20.0, bps=32e9, rps=133.0, lat_mean=12.0, lat_p50=11.0, lat_p90=25.0, lat_p99=60.0),
+            _nixl_pt(25.0, bps=33e9, rps=138.0, lat_mean=12.0, lat_p50=11.0, lat_p90=25.0, lat_p99=60.0),
+            _nixl_pt(30.0, bps=35e9, rps=145.0, lat_mean=12.0, lat_p50=11.0, lat_p90=25.0, lat_p99=60.0),
+        ],
+    }
+    res_tp8 = analyze_forensics(
+        _make_task("a1750003"),
+        client_series=_nixl_client_series(ttft_p50=400.0, ttft_p90=800.0),
+        server_telemetry=srv_tp8,
+        warmup_seconds=0.0,
+    )
+    assert res_tp8["nixl_bandwidth"]["status"] == "healthy"
+    assert res_tp8["nixl_bandwidth"]["summary"]["kv_transfer_share_ttft_pct"] < 5.0
+
+    # 4. Quantiles-only payload variance (lat_mean=None, lat_p50 present)
+    srv_q_only = {
+        "status": "available",
+        "topology_mode": "disaggregated",
+        "step_seconds": 5,
+        "series": [
+            {k: v for k, v in pt.items() if k != "nixl_transfer_latency_mean_ms"} for pt in srv_payload["series"]
+        ],
+    }
+    res_q = analyze_forensics(
+        _make_task("a1750004"), client_series=client_payload, server_telemetry=srv_q_only, warmup_seconds=0.0
+    )
+    assert res_q["nixl_bandwidth"]["summary"]["effective_bw_latency_source"] == "p50"
+    assert res_q["nixl_bandwidth"]["status"] == "healthy"
+    assert "variable kv payload sizes" in res_q["nixl_bandwidth"]["diagnosis"].lower()
+
+
+def test_nixl_true_saturation_modes_and_fallbacks() -> None:
+    """Modes 1, 2a, 2b, 3 and quantiles-only true contention still trigger bandwidth_saturated."""
+    # Helper retention check on classic knee-curve [60, 130, 135, 130, 110, 75]
+    knee_buckets = [{"effective_bw_gbps": float(bw), "sample_count": 3} for bw in (60, 130, 135, 130, 110, 75)]
+    assert _nixl_eff_bw_retention_ratio(knee_buckets) == pytest.approx(0.664)
+
+    # 1. Mode 1: RDMA ramp saturation (eff_bw collapses under load, >= 25% drop)
+    srv_ramp = {
+        "status": "available",
+        "topology_mode": "disaggregated",
+        "step_seconds": 5,
+        "series": [
+            _nixl_pt(15.0, bps=2e9, rps=20.0, lat_mean=5.0, lat_p50=4.5, lat_p90=10.0, lat_p99=18.0, tx_bps=5e7),
+            _nixl_pt(20.0, bps=6e9, rps=60.0, lat_mean=6.0, lat_p50=5.5, lat_p90=15.0, lat_p99=28.0, tx_bps=1e8),
+            _nixl_pt(25.0, bps=12e9, rps=120.0, lat_mean=12.0, lat_p50=10.0, lat_p90=35.0, lat_p99=80.0, tx_bps=2e8),
+            _nixl_pt(30.0, bps=18e9, rps=180.0, lat_mean=25.0, lat_p50=20.0, lat_p90=70.0, lat_p99=160.0, tx_bps=3e8),
+        ],
+    }
+    res_ramp = analyze_forensics(
+        _make_task("a1750011"),
+        client_series=_nixl_client_series(ttft_p50=150.0, ttft_p90=500.0),
+        server_telemetry=srv_ramp,
+        warmup_seconds=0.0,
+    )
+    nb_ramp = res_ramp["nixl_bandwidth"]
+    assert nb_ramp["status"] == "bandwidth_saturated"
+    assert nb_ramp["severity"] == "critical"
+    assert "effective bw dropped" in nb_ramp["diagnosis"].lower()
+
+    # 2a. Mode 2a: Constant-load single-bucket plateau saturation (RDMA with kv_share >= 20% AND 10G TCP)
+    srv_rdma_plateau = {
+        "status": "available",
+        "topology_mode": "disaggregated",
+        "step_seconds": 5,
+        "series": [
+            _nixl_pt(15.0 + 5.0 * idx, bps=15e9, rps=100.0, lat_mean=10.0, lat_p50=9.0, lat_p90=30.0, lat_p99=60.0)
+            for idx in range(4)
+        ],
+    }
+    res_rdma_p = analyze_forensics(
+        _make_task("a1750012"),
+        client_series=_nixl_client_series(ttft_p50=80.0, ttft_p90=100.0),
+        server_telemetry=srv_rdma_plateau,
+        warmup_seconds=0.0,
+    )
+    assert len(res_rdma_p["nixl_bandwidth"]["coupling_buckets"]) == 1
+    assert res_rdma_p["nixl_bandwidth"]["status"] == "bandwidth_saturated"
+
+    srv_10g_plateau = {
+        "status": "available",
+        "topology_mode": "disaggregated",
+        "step_seconds": 5,
+        "series": [
+            _nixl_pt(15.0 + 5.0 * idx, bps=1.2e9, rps=20.0, lat_mean=50.0, lat_p50=45.0, lat_p90=65.0, lat_p99=80.0)
+            for idx in range(4)
+        ],
+    }
+    res_10g_p = analyze_forensics(
+        _make_task("a1750013"),
+        client_series=_nixl_client_series(ttft_p50=400.0, ttft_p90=1000.0),
+        server_telemetry=srv_10g_plateau,
+        warmup_seconds=0.0,
+    )
+    assert res_10g_p["nixl_bandwidth"]["status"] == "bandwidth_saturated"
+
+    # 2b. Mode 2b: Bursty/wave collapsed-effective-BW contention (eff_bw < 32 Gb/s across buckets, no plateau)
+    wave_pts = [
+        _nixl_pt(15.0 + 2.0 * idx, bps=7.5e9, rps=37.5, lat_mean=111.1, lat_p50=100.0, lat_p90=130.0, lat_p99=150.0)
+        for idx in range(18)
+    ] + [
+        _nixl_pt(51.0, bps=10.0e9, rps=50.0, lat_mean=111.1, lat_p50=100.0, lat_p90=130.0, lat_p99=150.0),
+        _nixl_pt(53.0, bps=12.5e9, rps=62.5, lat_mean=111.1, lat_p50=100.0, lat_p90=130.0, lat_p99=150.0),
+    ]
+    srv_wave = {
+        "status": "available",
+        "topology_mode": "disaggregated",
+        "step_seconds": 2,
+        "series": wave_pts,
+    }
+    res_wave = analyze_forensics(
+        _make_task("a1750014"),
+        client_series=_nixl_client_series(ttft_p50=150.0, ttft_p90=300.0),
+        server_telemetry=srv_wave,
+        warmup_seconds=0.0,
+    )
+    nb_wave = res_wave["nixl_bandwidth"]
+    assert nb_wave["summary"]["agg_bw_p95_gbps"] / nb_wave["summary"]["agg_bw_max_gbps"] < 0.90
+    assert nb_wave["status"] == "bandwidth_saturated"
+
+    # 3. Quantiles-only true contention (lat_mean=None, lat_p50 present)
+    srv_q_sat = {
+        "status": "available",
+        "topology_mode": "disaggregated",
+        "step_seconds": 5,
+        "series": [{k: v for k, v in pt.items() if k != "nixl_transfer_latency_mean_ms"} for pt in srv_ramp["series"]],
+    }
+    res_q_sat = analyze_forensics(
+        _make_task("a1750015"),
+        client_series=_nixl_client_series(ttft_p50=150.0, ttft_p90=500.0),
+        server_telemetry=srv_q_sat,
+        warmup_seconds=0.0,
+    )
+    assert res_q_sat["nixl_bandwidth"]["summary"]["effective_bw_latency_source"] == "p50"
+    assert res_q_sat["nixl_bandwidth"]["status"] == "bandwidth_saturated"
+
+    # 4. Mode 3 fallback when effective_bw_gbps is None (rps=None): low kv_share & no plateau -> healthy;
+    #    high kv_share & plateau & lat_p99 >= 50 -> bandwidth_saturated.
+    srv_no_rps_healthy = {
+        "status": "available",
+        "topology_mode": "disaggregated",
+        "step_seconds": 5,
+        "series": [
+            _nixl_pt(15.0, bps=0.5e9, rps=None, lat_mean=None, lat_p50=10.0, lat_p90=18.0, lat_p99=20.0),
+            _nixl_pt(20.0, bps=1.0e9, rps=None, lat_mean=None, lat_p50=15.0, lat_p90=30.0, lat_p99=40.0),
+            _nixl_pt(25.0, bps=2.0e9, rps=None, lat_mean=None, lat_p50=25.0, lat_p90=50.0, lat_p99=80.0),
+            _nixl_pt(30.0, bps=4.0e9, rps=None, lat_mean=None, lat_p50=45.0, lat_p90=80.0, lat_p99=160.0),
+        ],
+    }
+    res_no_rps_h = analyze_forensics(
+        _make_task("a1750016"),
+        client_series=_nixl_client_series(ttft_p50=600.0, ttft_p90=2000.0),
+        server_telemetry=srv_no_rps_healthy,
+        warmup_seconds=0.0,
+    )
+    assert res_no_rps_h["nixl_bandwidth"]["summary"]["effective_bw_gbps"] is None
+    assert res_no_rps_h["nixl_bandwidth"]["status"] == "healthy"
+
+    srv_no_rps_sat = {
+        "status": "available",
+        "topology_mode": "disaggregated",
+        "step_seconds": 5,
+        "series": [
+            _nixl_pt(15.0 + 5.0 * idx, bps=4.0e9, rps=None, lat_mean=None, lat_p50=30.0, lat_p90=40.0, lat_p99=80.0)
+            for idx in range(4)
+        ],
+    }
+    res_no_rps_s = analyze_forensics(
+        _make_task("a1750017"),
+        client_series=_nixl_client_series(ttft_p50=80.0, ttft_p90=100.0),
+        server_telemetry=srv_no_rps_sat,
+        warmup_seconds=0.0,
+    )
+    assert res_no_rps_s["nixl_bandwidth"]["summary"]["effective_bw_gbps"] is None
+    assert res_no_rps_s["nixl_bandwidth"]["status"] == "bandwidth_saturated"
+
+
+def test_v12_per_pod_restarts_phase_sanitization_and_merge_cache_config() -> None:
+    """v12 preserves per_pod restarts/phase and multi-snapshot cache_config metadata cleanly."""
+    assert telemetry_post.SERVER_TELEMETRY_SCHEMA_VERSION == 17
+
+    raw_srv = {
+        "schema_version": 12,
+        "status": "available",
+        "per_pod": [
+            {
+                "pod": "decode-0",
+                "role": "decode",
+                "node": "node-a",
+                "namespace": "ns-a",
+                "restarts": 3,
+                "phase": "\x1b[32mRunning\x1b[0m\n",
+                "allocated_accelerators": 2,
+                "cpu_request_cores": 4.0,
+                "cpu_limit_cores": 8.0,
+                "memory_request_bytes": 16 * 1024**3,
+                "memory_limit_bytes": 32 * 1024**3,
+            },
+            {
+                "pod": "decode-bad",
+                "role": "decode",
+                "node": "node-a",
+                "restarts": -1,
+                "phase": "   ",
+            },
+            {
+                "pod": "decode-bool",
+                "role": "decode",
+                "node": "node-a",
+                "restarts": True,
+                "phase": 123,
+            },
+        ],
+        "series": [{"timestamp": "2026-01-01T00:00:00Z", "request_rate_rps": 5.0}],
+        "summary": {"request_rate_rps": {"mean": 5.0}},
+    }
+    cleaned = telemetry_post.sanitize_server_telemetry(raw_srv)
+    assert cleaned is not None
+    p0, p1, p2 = cleaned["per_pod"]
+    assert p0["restarts"] == 3
+    assert p0["phase"] == "Running"
+    assert "restarts" not in p1 and "phase" not in p1
+    assert "restarts" not in p2 and "phase" not in p2
+
+    # Multi-snapshot merge preserves cache_config source, kv_cache_metrics_*, block sums, and uniform fields
+    snap_p = {
+        "status": "available",
+        "namespace": "ns-p",
+        "nodes": ["node-a"],
+        "per_pod": [{"pod": "prefill-0", "role": "prefill", "node": "node-a", "restarts": 1, "phase": "Running"}],
+        "cache_config": {
+            "source": "vllm:cache_config_info",
+            "engines": [{"pod": "prefill-0"}],
+            "kv_cache_metrics_enabled": True,
+            "kv_cache_metrics_sample": 0.1,
+            "num_gpu_blocks": 1000,
+            "num_cpu_blocks": 250,
+            "block_size": 16,
+            "gpu_memory_utilization": 0.9,
+            "hbm_capacity_tokens": 16000,
+        },
+        "series": [{"timestamp": "2026-01-01T00:00:00Z", "request_rate_rps": 4.0}],
+        "summary": {"request_rate_rps": {"mean": 4.0}},
+    }
+    snap_d = {
+        "status": "available",
+        "namespace": "ns-d",
+        "nodes": ["node-a"],
+        "per_pod": [{"pod": "decode-0", "role": "decode", "node": "node-a", "restarts": 0, "phase": "Running"}],
+        "cache_config": {
+            "source": "vllm_cache_config_info",
+            "engines": [{"pod": "decode-0"}],
+            "kv_cache_metrics_enabled": True,
+            "kv_cache_metrics_sample": 0.05,
+            "num_gpu_blocks": 2000,
+            "num_cpu_blocks": 500,
+            "block_size": 16,
+            "gpu_memory_utilization": 0.9,
+            "hbm_capacity_tokens": 32000,
+        },
+        "series": [{"timestamp": "2026-01-01T00:00:00Z", "request_rate_rps": 6.0}],
+        "summary": {"request_rate_rps": {"mean": 6.0}},
+    }
+    merged_uniform = telemetry_post._merge_observability_snapshots(
+        [snap_p, snap_d],
+        start_iso="2026-01-01T00:00:00Z",
+        end_iso="2026-01-01T00:01:00Z",
+    )
+    cc_u = merged_uniform["cache_config"]
+    assert cc_u["source"] == "vllm:cache_config_info"
+    assert cc_u["kv_cache_metrics_enabled"] is True
+    assert cc_u["kv_cache_metrics_sample"] == 0.05
+    assert cc_u["num_gpu_blocks"] == 3000
+    assert cc_u["num_cpu_blocks"] == 750
+    assert cc_u["block_size"] == 16
+    assert cc_u["gpu_memory_utilization"] == 0.9
+    assert [p["restarts"] for p in merged_uniform["per_pod"]] == [1, 0]
+    assert [p["phase"] for p in merged_uniform["per_pod"]] == ["Running", "Running"]
+
+    # Non-uniform block_size / gpu_memory_utilization omitted; disabled snapshots yield sample=1.0
+    snap_d_diff = {
+        **snap_d,
+        "cache_config": {
+            "source": "vllm:cache_config_info",
+            "kv_cache_metrics_enabled": False,
+            "kv_cache_metrics_sample": 0.02,
+            "num_gpu_blocks": 1500,
+            "block_size": 32,
+            "gpu_memory_utilization": 0.8,
+        },
+    }
+    snap_p_disabled = {
+        **snap_p,
+        "cache_config": {
+            "kv_cache_metrics_enabled": False,
+            "kv_cache_metrics_sample": 0.01,
+            "num_gpu_blocks": 500,
+            "block_size": 16,
+            "gpu_memory_utilization": 0.9,
+        },
+    }
+    merged_diff = telemetry_post._merge_observability_snapshots(
+        [snap_p_disabled, snap_d_diff],
+        start_iso="2026-01-01T00:00:00Z",
+        end_iso="2026-01-01T00:01:00Z",
+    )
+    cc_d = merged_diff["cache_config"]
+    assert cc_d["source"] == "vllm:cache_config_info"
+    assert cc_d["kv_cache_metrics_enabled"] is False
+    assert cc_d["kv_cache_metrics_sample"] == 1.0
+    assert cc_d["num_gpu_blocks"] == 2000
+    assert "block_size" not in cc_d
+    assert "gpu_memory_utilization" not in cc_d
+
+
+@pytest.mark.asyncio
+async def test_capture_and_refresh_server_telemetry_prometheus_only_ksm_and_dra_zero_k8s_calls(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """capture_server_telemetry & refresh_persisted_server_telemetry make zero K8s calls across KSM & DRA."""
+    from llm_d_lens.hardware.registry import get_profile
+
+    async def _forbid_k8s(*_args, **_kwargs):
+        raise AssertionError("Kubernetes API must not be called during post-run or persisted refresh")
+
+    monkeypatch.setattr(profiling_service, "list_resources", _forbid_k8s)
+    if hasattr(profiling_service, "_discover_epp_service"):
+        monkeypatch.setattr(profiling_service, "_discover_epp_service", _forbid_k8s)
+    monkeypatch.setattr(
+        profiling_service,
+        "_prometheus_endpoint",
+        AsyncMock(return_value=PrometheusEndpoint(base_url="http://prom:9090", source="explicit_url")),
+    )
+    monkeypatch.setattr(profiling_service, "_prometheus_clock_offset", AsyncMock(return_value=0.0))
+
+    @asynccontextmanager
+    async def _fake_client(*_args, **_kwargs):
+        yield object()
+
+    monkeypatch.setattr(profiling_service, "create_prometheus_client", _fake_client)
+
+    ts0 = 1767225600
+    scenario = {"mode": "ksm"}
+
+    def _rows_for_query(query: str, *, as_range: bool) -> list[dict[str, object]]:
+        def _pack(metric: dict[str, str], val: str) -> dict[str, object]:
+            return {"metric": metric, "values": [[ts0, val]]} if as_range else {"metric": metric, "value": [ts0, val]}
+
+        if scenario["mode"] == "expired":
+            return []
+
+        if scenario["mode"] == "ksm":
+            if "kube_pod_labels" in query:
+                return [_pack({"pod": "decode-0", "namespace": "ns-ksm", "label_llm_d_ai_role": "decode"}, "1")]
+            if "kube_pod_info" in query:
+                return [
+                    _pack(
+                        {"pod": "decode-0", "namespace": "ns-ksm", "node": "node-ksm-1", "host_ip": "10.0.0.10"},
+                        "1",
+                    )
+                ]
+            if "kube_pod_status_phase" in query:
+                return [_pack({"pod": "decode-0", "namespace": "ns-ksm", "phase": "Running"}, "1")]
+            if "kube_pod_container_status_restarts_total" in query:
+                return [_pack({"pod": "decode-0", "namespace": "ns-ksm", "container": "vllm"}, "2")]
+            if "kube_pod_container_resource_requests" in query:
+                return [
+                    _pack(
+                        {"pod": "decode-0", "namespace": "ns-ksm", "container": "vllm", "resource": "cpu"},
+                        "4",
+                    ),
+                    _pack(
+                        {"pod": "decode-0", "namespace": "ns-ksm", "container": "vllm", "resource": "memory"},
+                        str(16 * 1024**3),
+                    ),
+                    _pack(
+                        {
+                            "pod": "decode-0",
+                            "namespace": "ns-ksm",
+                            "container": "vllm",
+                            "resource": "gpu_intel_com_xe",
+                        },
+                        "2",
+                    ),
+                ]
+            if "kube_pod_container_resource_limits" in query:
+                return [
+                    _pack(
+                        {"pod": "decode-0", "namespace": "ns-ksm", "container": "vllm", "resource": "cpu"},
+                        "8",
+                    ),
+                    _pack(
+                        {"pod": "decode-0", "namespace": "ns-ksm", "container": "vllm", "resource": "memory"},
+                        str(32 * 1024**3),
+                    ),
+                    _pack(
+                        {
+                            "pod": "decode-0",
+                            "namespace": "ns-ksm",
+                            "container": "vllm",
+                            "resource": "gpu_intel_com_xe",
+                        },
+                        "2",
+                    ),
+                    _pack(
+                        {
+                            "pod": "decode-0",
+                            "namespace": "ns-ksm",
+                            "container": "vllm",
+                            "resource": "gpu_intel_com_monitoring",
+                        },
+                        "1",
+                    ),
+                ]
+            if "kube_node_info" in query:
+                return [
+                    _pack(
+                        {
+                            "node": "node-ksm-1",
+                            "internal_ip": "10.0.0.10",
+                            "os_image": "Ubuntu 24.04",
+                            "kernel_version": "6.8.0",
+                            "kubelet_version": "v1.32.0",
+                            "container_runtime_version": "containerd://2.0.0",
+                        },
+                        "1",
+                    )
+                ]
+            if "kube_node_labels" in query:
+                return [
+                    _pack(
+                        {
+                            "node": "node-ksm-1",
+                            "label_kubernetes_io_arch": "amd64",
+                            "label_intel_feature_node_kubernetes_io_gpu": "true",
+                        },
+                        "1",
+                    )
+                ]
+            if "kube_node_status_capacity" in query:
+                return [
+                    _pack({"node": "node-ksm-1", "resource": "cpu"}, "64"),
+                    _pack({"node": "node-ksm-1", "resource": "memory"}, str(256 * 1024**3)),
+                    _pack({"node": "node-ksm-1", "resource": "gpu_intel_com_xe"}, "8"),
+                    _pack({"node": "node-ksm-1", "resource": "gpu_intel_com_monitoring"}, "8"),
+                ]
+            if "kube_node_status_allocatable" in query:
+                return [
+                    _pack({"node": "node-ksm-1", "resource": "cpu"}, "62"),
+                    _pack({"node": "node-ksm-1", "resource": "memory"}, str(250 * 1024**3)),
+                    _pack({"node": "node-ksm-1", "resource": "gpu_intel_com_xe"}, "6"),
+                    _pack({"node": "node-ksm-1", "resource": "gpu_intel_com_monitoring"}, "6"),
+                ]
+            if "vllm:num_requests_running" in query:
+                return [_pack({"pod": "decode-0", "namespace": "ns-ksm"}, "3")]
+            if "vllm:request_success_total" in query:
+                return [_pack({"pod": "decode-0", "namespace": "ns-ksm"}, "4.0")]
+            if "hw_gpu_utilization_ratio" in query:
+                return [
+                    _pack(
+                        {
+                            "node": "node-ksm-1",
+                            "pci_bdf": pci,
+                            "pod": "decode-0",
+                            "namespace": "ns-ksm",
+                        },
+                        "0.5",
+                    )
+                    for pci in ("0000:03:00.0", "0000:04:00.0")
+                ]
+            return []
+
+        if scenario["mode"] == "dra":
+            if "kube_pod_labels" in query:
+                return [_pack({"pod": "worker-0", "namespace": "ns-dra", "label_llm_d_ai_role": "decode"}, "1")]
+            if "kube_pod_info" in query:
+                return [_pack({"pod": "worker-0", "namespace": "ns-dra", "node": "node-dra-1"}, "1")]
+            if "kube_pod_status_phase" in query:
+                return [_pack({"pod": "worker-0", "namespace": "ns-dra", "phase": "Running"}, "1")]
+            if "kube_pod_container_status_restarts_total" in query:
+                return [_pack({"pod": "worker-0", "namespace": "ns-dra", "container": "vllm"}, "1")]
+            if "kube_pod_container_resource_requests" in query:
+                return [
+                    _pack({"pod": "worker-0", "namespace": "ns-dra", "container": "vllm", "resource": "cpu"}, "4"),
+                    _pack(
+                        {"pod": "worker-0", "namespace": "ns-dra", "container": "vllm", "resource": "memory"},
+                        str(16 * 1024**3),
+                    ),
+                ]
+            if "kube_pod_container_resource_limits" in query:
+                return [
+                    _pack({"pod": "worker-0", "namespace": "ns-dra", "container": "vllm", "resource": "cpu"}, "8"),
+                    _pack(
+                        {"pod": "worker-0", "namespace": "ns-dra", "container": "vllm", "resource": "memory"},
+                        str(32 * 1024**3),
+                    ),
+                ]
+            if "kube_node_info" in query:
+                return [
+                    _pack(
+                        {
+                            "node": "node-dra-1",
+                            "os_image": "Debian 12",
+                            "kernel_version": "6.1.0",
+                        },
+                        "1",
+                    )
+                ]
+            if "kube_node_labels" in query:
+                return [
+                    _pack(
+                        {
+                            "node": "node-dra-1",
+                            "label_kubernetes_io_arch": "arm64",
+                            "label_feature_node_kubernetes_io_pci_10de_present": "true",
+                        },
+                        "1",
+                    )
+                ]
+            if "kube_node_status_capacity" in query:
+                return [
+                    _pack({"node": "node-dra-1", "resource": "cpu"}, "32"),
+                    _pack({"node": "node-dra-1", "resource": "memory"}, str(128 * 1024**3)),
+                ]
+            if "kube_node_status_allocatable" in query:
+                return [
+                    _pack({"node": "node-dra-1", "resource": "cpu"}, "30"),
+                    _pack({"node": "node-dra-1", "resource": "memory"}, str(120 * 1024**3)),
+                ]
+            if "vllm:num_requests_running" in query:
+                return [_pack({"pod": "worker-0", "namespace": "ns-dra"}, "2")]
+            if "vllm:request_success_total" in query:
+                return [_pack({"pod": "worker-0", "namespace": "ns-dra"}, "5.0")]
+            if "DCGM_FI_DEV_GPU_UTIL" in query:
+                if 'namespace="ns-dra"' in query:
+                    return [
+                        _pack(
+                            {
+                                "Hostname": "node-dra-1",
+                                "UUID": "GPU-aaa",
+                                "gpu": "0",
+                                "pod": "worker-0",
+                                "namespace": "ns-dra",
+                            },
+                            "70.0",
+                        ),
+                        _pack(
+                            {
+                                "Hostname": "node-dra-1",
+                                "UUID": "GPU-bbb",
+                                "gpu": "1",
+                                "pod": "worker-0",
+                                "namespace": "ns-dra",
+                            },
+                            "80.0",
+                        ),
+                    ]
+                return [
+                    _pack({"Hostname": "node-dra-1", "UUID": uuid_val, "gpu": str(idx)}, "50.0")
+                    for idx, uuid_val in enumerate(("GPU-aaa", "GPU-bbb", "GPU-ccc", "GPU-ddd"))
+                ]
+            return []
+
+        return []
+
+    async def _fake_query(_client, query: str, *_args, **_kwargs):
+        return _rows_for_query(query, as_range=False)
+
+    async def _fake_query_range(_client, query: str, *_args, **_kwargs):
+        return _rows_for_query(query, as_range=True)
+
+    monkeypatch.setattr(profiling_service, "_query", _fake_query)
+    monkeypatch.setattr(profiling_service, "_query_range", _fake_query_range)
+
+    xpu_profile = get_profile("intel-xpu")
+    nvidia_profile = get_profile("nvidia")
+    assert xpu_profile is not None and nvidia_profile is not None
+
+    # 1. KSM normalized labels (gpu_intel_com_xe; gpu_intel_com_monitoring excluded) via capture_server_telemetry
+    profiling_service._components_cache.clear()
+    monkeypatch.setattr(profiling_service, "_hardware_profiles", lambda: [xpu_profile])
+    task_ksm = _make_task(
+        endpoint_mode="in-cluster",
+        endpoint_cluster_id="c-1",
+        endpoint_namespace="ns-ksm",
+    )
+    res_ksm = await telemetry_post.capture_server_telemetry(
+        task_ksm,
+        start_iso="2026-01-01T00:00:00Z",
+        end_iso="2026-01-01T00:01:00Z",
+        client_series={"duration_seconds": 60.0},
+    )
+    assert res_ksm["schema_version"] == 17
+    assert res_ksm["status"] == "available"
+    node_ksm = res_ksm["per_node"][0]
+    assert node_ksm["accelerator_capacity"] == 8
+    assert node_ksm["accelerator_allocatable"] == 6
+    assert node_ksm["cpu_capacity_cores"] == 64
+    assert node_ksm["cpu_allocatable_cores"] == 62
+    assert node_ksm["memory_capacity_bytes"] == 256 * 1024**3
+    assert node_ksm["architecture"] == "amd64"
+    assert node_ksm["os_image"] == "Ubuntu 24.04"
+    assert node_ksm["kernel_version"] == "6.8.0"
+    pod_ksm = res_ksm["per_pod"][0]
+    assert pod_ksm["restarts"] == 2
+    assert pod_ksm["phase"] == "Running"
+    assert pod_ksm["cpu_request_cores"] == 4
+    assert pod_ksm["cpu_limit_cores"] == 8
+    assert pod_ksm["memory_request_bytes"] == 16 * 1024**3
+    assert pod_ksm["memory_limit_bytes"] == 32 * 1024**3
+    assert pod_ksm["allocated_accelerators"] == 2
+
+    # 2. DRA exporter fallback without KSM extended resources via refresh_persisted_server_telemetry (v11 -> v12)
+    scenario["mode"] = "dra"
+    profiling_service._components_cache.clear()
+    monkeypatch.setattr(profiling_service, "_hardware_profiles", lambda: [nvidia_profile])
+    task_dra = _make_task(
+        endpoint_mode="in-cluster",
+        endpoint_cluster_id="c-1",
+        endpoint_namespace="ns-dra",
+    )
+    stale_v11 = {
+        "schema_version": 11,
+        "status": "available",
+        "window": {"start": "2026-01-01T00:00:00Z", "end": "2026-01-01T00:01:00Z"},
+        "nodes": ["stale-node"],
+        "series": [{"timestamp": "2026-01-01T00:00:00Z", "request_rate_rps": 1.0}],
+        "summary": {"request_rate_rps": {"mean": 1.0}},
+    }
+    res_dra = await telemetry_post.refresh_persisted_server_telemetry(
+        task_dra,
+        stale_v11,
+        {"duration_seconds": 60.0},
+    )
+    assert res_dra["schema_version"] == 17
+    assert res_dra["status"] == "available"
+    node_dra = res_dra["per_node"][0]
+    assert node_dra["node"] == "node-dra-1"
+    assert node_dra["accelerator_capacity"] == 4
+    assert node_dra["accelerator_allocatable"] == 4
+    assert node_dra["cpu_capacity_cores"] == 32
+    assert node_dra["cpu_allocatable_cores"] == 30
+    assert node_dra["memory_capacity_bytes"] == 128 * 1024**3
+    assert node_dra["architecture"] == "arm64"
+    assert node_dra["os_image"] == "Debian 12"
+    assert node_dra["kernel_version"] == "6.1.0"
+    pod_dra = res_dra["per_pod"][0]
+    assert pod_dra["restarts"] == 1
+    assert pod_dra["phase"] == "Running"
+    assert pod_dra["cpu_request_cores"] == 4
+    assert pod_dra["cpu_limit_cores"] == 8
+    assert pod_dra["memory_request_bytes"] == 16 * 1024**3
+    assert pod_dra["memory_limit_bytes"] == 32 * 1024**3
+    assert pod_dra["allocated_accelerators"] == 2
+
+    # 3. Expired Prometheus retention window preserves persisted v11 telemetry and upgrades schema_version to 12
+    scenario["mode"] = "expired"
+    profiling_service._components_cache.clear()
+    persisted_v11 = {
+        "schema_version": 11,
+        "status": "available",
+        "window": {"start": "2026-01-01T00:00:00Z", "end": "2026-01-01T00:01:00Z"},
+        "nodes": ["node-persisted"],
+        "per_node": [
+            {
+                "node": "node-persisted",
+                "roles": ["worker"],
+                "pods": ["w-0"],
+                "pod_count": 1,
+                "accelerator_capacity": 8,
+            }
+        ],
+        "per_pod": [
+            {
+                "pod": "w-0",
+                "role": "worker",
+                "node": "node-persisted",
+                "restarts": 4,
+                "phase": "Running",
+                "allocated_accelerators": 2,
+            }
+        ],
+        "series": [{"timestamp": "2026-01-01T00:00:00Z", "request_rate_rps": 9.0}],
+        "summary": {"request_rate_rps": {"mean": 9.0, "max": 9.0}},
+    }
+    res_expired = await telemetry_post.refresh_persisted_server_telemetry(
+        task_dra,
+        persisted_v11,
+        {"duration_seconds": 60.0},
+    )
+    assert res_expired["schema_version"] == 17
+    assert res_expired["nodes"] == ["node-persisted"]
+    assert res_expired["per_node"][0]["accelerator_capacity"] == 8
+    assert res_expired["per_pod"][0]["restarts"] == 4
+    assert res_expired["per_pod"][0]["phase"] == "Running"
+    assert res_expired["summary"]["request_rate_rps"]["mean"] == 9.0
+
+
+@pytest.mark.asyncio
+async def test_v13_topology_sanitization_virtual_nic_stripping_merge_and_backfill(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """v13 sanitizes CPU/NUMA/devices/NIC link metadata, strips virtual NICs, merges and backfills cleanly."""
+    assert telemetry_post.SERVER_TELEMETRY_SCHEMA_VERSION == 17
+
+    raw = {
+        "schema_version": 13,
+        "status": "available",
+        "topology_mode": "disaggregated",
+        "nodes": ["node-a"],
+        "per_pod": [{"pod": "p-0", "role": "prefill", "node": "node-a"}],
+        "per_node": [
+            {
+                "node": "node-a",
+                "roles": ["prefill"],
+                "pods": ["p-0"],
+                "cpu_sockets": 2,
+                "cpu_model": "\x1b[1mServer CPU\x1b[0m\n64C",
+                "cpu_cores_per_socket": 32,
+                "numa_nodes": 2,
+                "numa_memory_bytes": [256 * 1024**3, 256 * 1024**3, -1, 0, "bad"],
+                "devices": [
+                    {
+                        "device_id": "0000:1A:00.0",
+                        "pci_bdf": "0000:1A:00.0",
+                        "allocated": True,
+                        "model": "Accel-X",
+                        "pod": "p-0",
+                        "role": "prefill",
+                    },
+                    {
+                        "device_id": "0000:3B:00.0",
+                        "pci_bdf": "0000:3B:00.0",
+                        "allocated": False,
+                        "model": "Accel-X",
+                    },
+                    {
+                        "device_id": "0000:4C:00.0",
+                        "allocated": True,
+                        "pod": "ms-epp-0",
+                        "role": "epp",
+                    },
+                ],
+                "network_interfaces": [
+                    {"device": "genev_sys_6081", "rx_bytes_per_second": {"mean": 9e9, "max": 9e9}},
+                    {"device": "wg0", "rx_bytes_per_second": {"mean": 9e9, "max": 9e9}},
+                    {"device": "veth99", "rx_bytes_per_second": {"mean": 9e9, "max": 9e9}},
+                    {"device": "lo", "rx_bytes_per_second": {"mean": 9e9, "max": 9e9}},
+                    {
+                        "device": "roce0",
+                        "speed_bytes": 50_000_000_000.0,
+                        "mtu_bytes": 9000,
+                        "up": True,
+                        "operstate": "UP",
+                    },
+                    {
+                        "device": "mlx5_0",
+                        "rdma": True,
+                        "rdma_rx_bytes_per_second": {"mean": 1e9, "max": 2e9},
+                        "rdma_tx_bytes_per_second": {"mean": 5e8, "max": 1e9},
+                        "speed_gbps": 400.0,
+                        "mtu_bytes": 9000,
+                        "up": True,
+                        "operstate": "up",
+                    },
+                    {
+                        "device": "eno2",
+                        "speed_gbps": 100.0,
+                        "mtu_bytes": 9000,
+                        "up": False,
+                        "operstate": "down",
+                    },
+                ],
+            }
+        ],
+        "per_node_series": {
+            "node-a": [
+                {
+                    "timestamp": "2026-01-01T00:00:00Z",
+                    "network_interfaces": {
+                        "genev0": {"rx": 1e9, "tx": 1e9},
+                        "wg0": {"rx": 1e9, "tx": 1e9},
+                        "eth0": {"rx": 200.0, "tx": 100.0},
+                    },
+                }
+            ]
+        },
+        "series": [
+            {
+                "timestamp": "2026-01-01T00:00:00Z",
+                "network_interfaces": {
+                    "wg0": {"rx": 5e9, "tx": 5e9},
+                    "eth0": {"rx": 200.0, "tx": 100.0},
+                },
+            }
+        ],
+        "system": {
+            "network_interfaces": [
+                {"device": "genev0", "rx_bytes_per_second": {"mean": 5e9, "max": 5e9}},
+                {"device": "eth0", "rx_bytes_per_second": {"mean": 200.0, "max": 200.0}, "node_count": 1},
+            ]
+        },
+    }
+
+    cleaned = telemetry_post.sanitize_server_telemetry(raw)
+    assert cleaned is not None
+    node_a = cleaned["per_node"][0]
+    assert node_a["cpu_sockets"] == 2
+    assert node_a["cpu_model"] == "Server CPU 64C"
+    assert node_a["cpu_cores_per_socket"] == 32
+    assert node_a["numa_nodes"] == 2
+    assert node_a["numa_memory_bytes"] == [256 * 1024**3, 256 * 1024**3]
+    assert node_a["devices"] == [
+        {
+            "device_id": "0000:1a:00.0",
+            "allocated": True,
+            "pci_bdf": "0000:1a:00.0",
+            "pci_domain": "0000:1a",
+            "model": "Accel-X",
+            "pod": "p-0",
+            "role": "prefill",
+        },
+        {
+            "device_id": "0000:3b:00.0",
+            "allocated": False,
+            "pci_bdf": "0000:3b:00.0",
+            "pci_domain": "0000:3b",
+            "model": "Accel-X",
+        },
+        {
+            "device_id": "0000:4c:00.0",
+            "allocated": False,
+        },
+    ]
+
+    nics = node_a["network_interfaces"]
+    assert [n["device"] for n in nics] == ["mlx5_0", "roce0"]
+    assert nics[0]["rdma"] is True
+    assert nics[0]["rdma_rx_bytes_per_second"] == {"mean": 1e9, "max": 2e9}
+    assert nics[1]["speed_gbps"] == 400.0
+    assert nics[1]["mtu_bytes"] == 9000
+    assert nics[1]["operstate"] == "up"
+    assert cleaned["per_node_series"]["node-a"][0]["network_interfaces"] == {"eth0": {"rx": 200.0, "tx": 100.0}}
+    assert cleaned["series"][0]["network_interfaces"] == {"eth0": {"rx": 200.0, "tx": 100.0}}
+    assert [n["device"] for n in cleaned["system"]["network_interfaces"]] == ["eth0"]
+
+    # _merge_per_node_entries preserves CPU/NUMA metadata and merges devices across snapshots
+    merged_nodes = telemetry_post._merge_per_node_entries(
+        [
+            {
+                "per_node": [
+                    {
+                        "node": "shared-n",
+                        "roles": ["prefill"],
+                        "pods": ["p-0"],
+                        "allocated_accelerators": 1,
+                        "cpu_sockets": 2,
+                        "cpu_model": "Server CPU",
+                        "cpu_cores_per_socket": 32,
+                        "numa_nodes": 2,
+                        "numa_memory_bytes": [128 * 1024**3, 128 * 1024**3],
+                        "devices": [
+                            {"device_id": "0000:1a:00.0", "pci_bdf": "0000:1a:00.0", "allocated": True, "pod": "p-0"},
+                            {"device_id": "0000:3b:00.0", "pci_bdf": "0000:3b:00.0", "allocated": False},
+                        ],
+                    }
+                ]
+            },
+            {
+                "per_node": [
+                    {
+                        "node": "shared-n",
+                        "roles": ["decode"],
+                        "pods": ["d-0"],
+                        "allocated_accelerators": 1,
+                        "devices": [
+                            {
+                                "device_id": "0000:3b:00.0",
+                                "pci_bdf": "0000:3b:00.0",
+                                "allocated": True,
+                                "model": "Accel-X",
+                                "pod": "d-0",
+                                "role": "decode",
+                            }
+                        ],
+                    }
+                ]
+            },
+        ]
+    )
+    assert len(merged_nodes) == 1
+    mn = merged_nodes[0]
+    assert mn["cpu_sockets"] == 2
+    assert mn["cpu_model"] == "Server CPU"
+    assert mn["cpu_cores_per_socket"] == 32
+    assert mn["numa_nodes"] == 2
+    assert mn["numa_memory_bytes"] == [128 * 1024**3, 128 * 1024**3]
+    assert mn["devices"] == [
+        {
+            "device_id": "0000:1a:00.0",
+            "allocated": True,
+            "pci_bdf": "0000:1a:00.0",
+            "pci_domain": "0000:1a",
+        },
+        {
+            "device_id": "0000:3b:00.0",
+            "allocated": True,
+            "pci_bdf": "0000:3b:00.0",
+            "pci_domain": "0000:3b",
+            "model": "Accel-X",
+            "pod": "d-0",
+            "role": "decode",
+        },
+    ] or mn["devices"] == [
+        {
+            "device_id": "0000:1a:00.0",
+            "allocated": True,
+            "pci_bdf": "0000:1a:00.0",
+            "pci_domain": "0000:1a",
+            "pod": "p-0",
+        },
+        {
+            "device_id": "0000:3b:00.0",
+            "allocated": True,
+            "pci_bdf": "0000:3b:00.0",
+            "pci_domain": "0000:3b",
+            "model": "Accel-X",
+            "pod": "d-0",
+            "role": "decode",
+        },
+    ]
+
+    # _backfill_per_node synthesizes devices for both single-node and multi-node legacy artifacts
+    single_bf = {
+        "schema_version": 6,
+        "status": "available",
+        "topology_mode": "aggregated",
+        "nodes": ["n1"],
+        "per_pod": [{"pod": "w-0", "role": "worker"}],
+        "device_telemetry": {"devices": [{"node": "n1", "pci_bdf": "0000:1A:00.0", "pod": "w-0"}]},
+        "series": [],
+        "summary": {},
+    }
+    telemetry_post._backfill_per_node(single_bf)
+    assert single_bf["per_node"][0]["devices"] == [
+        {
+            "device_id": "0000:1a:00.0",
+            "allocated": True,
+            "pci_bdf": "0000:1a:00.0",
+            "pci_domain": "0000:1a",
+            "pod": "w-0",
+            "role": "worker",
+        }
+    ]
+
+    multi_bf = {
+        "schema_version": 6,
+        "status": "available",
+        "topology_mode": "disaggregated",
+        "nodes": ["n1", "n2"],
+        "per_pod": [
+            {"pod": "p-0", "role": "prefill", "node": "n1"},
+            {"pod": "d-0", "role": "decode", "node": "n2"},
+        ],
+        "device_telemetry": {
+            "devices": [
+                {"node": "n1", "pci_bdf": "0000:1a:00.0", "pod": "p-0"},
+                {"node": "n2", "pci_bdf": "0000:3b:00.0", "pod": "d-0"},
+            ]
+        },
+        "series": [],
+        "summary": {},
+    }
+    telemetry_post._backfill_per_node(multi_bf)
+    n1_bf, n2_bf = multi_bf["per_node"]
+    assert n1_bf["devices"] == [
+        {
+            "device_id": "0000:1a:00.0",
+            "allocated": True,
+            "pci_bdf": "0000:1a:00.0",
+            "pci_domain": "0000:1a",
+            "pod": "p-0",
+            "role": "prefill",
+        }
+    ]
+    assert n2_bf["devices"] == [
+        {
+            "device_id": "0000:3b:00.0",
+            "allocated": True,
+            "pci_bdf": "0000:3b:00.0",
+            "pci_domain": "0000:3b",
+            "pod": "d-0",
+            "role": "decode",
+        }
+    ]
+
+
+def test_v14_per_pod_series_sanitization_clamping_and_role_filtering() -> None:
+    """v14 sanitizes per_pod_series: strips runner/EPP pods, clamps metrics, and preserves distinct pod values."""
+    assert telemetry_post.SERVER_TELEMETRY_SCHEMA_VERSION == 17
+
+    raw = {
+        "schema_version": 14,
+        "status": "available",
+        "topology_mode": "disaggregated",
+        "per_pod": [
+            {"pod": "p-0", "role": "prefill"},
+            {"pod": "p-1", "role": "prefill"},
+            {"pod": "d-0", "role": "decode"},
+            {"pod": "d-1", "role": "decode"},
+            {"pod": "gateway-router-0", "role": "epp"},
+            {"pod": "llm-d-lens-sim-runner-0", "role": "worker"},
+        ],
+        "per_pod_series": [
+            {
+                "timestamp": "2026-09-02T10:00:00Z",
+                "pods": {
+                    "p-0": {
+                        "request_rate_rps": 12.5,
+                        "failed_request_rate_rps": -0.2,
+                        "input_token_rate_tps": 4000.0,
+                        "output_token_rate_tps": 120.0,
+                        "running_requests": 4.0,
+                        "waiting_requests": -1.0,
+                        "kv_cache_usage_percent": 103.5,
+                        "prefix_cache_hit_percent": 82.0,
+                        "external_prefix_cache_hit_percent": -4.0,
+                        "gpu_power_watts": 350.0,
+                        "api_secret_token": "secret",
+                    },
+                    "p-1": {
+                        "request_rate_rps": 5.0,
+                        "prefix_cache_hit_percent": 31.0,
+                        "external_prefix_cache_hit_percent": 0.0,
+                        "kv_cache_usage_percent": float("nan"),
+                    },
+                    "d-0": {
+                        "request_rate_rps": 9.0,
+                        "prefix_cache_hit_percent": 64.0,
+                        "external_prefix_cache_hit_percent": 77.5,
+                    },
+                    "d-1": {
+                        "request_rate_rps": 8.0,
+                        "prefix_cache_hit_percent": 19.0,
+                        "external_prefix_cache_hit_percent": 22.0,
+                        "running_requests": True,
+                    },
+                    "gateway-router-0": {"request_rate_rps": 17.5},
+                    "optimized-epp-abc": {"request_rate_rps": 17.5},
+                    "llm-d-lens-sim-runner-0": {"request_rate_rps": 17.5},
+                    "empty-pod": {"prefix_cache_hit_percent": float("inf"), "extra_metric": 1.0},
+                },
+            },
+            {
+                "timestamp": "2026-09-02T10:00:05Z",
+                "pods": {
+                    "gateway-router-0": {"request_rate_rps": 5.0},
+                    "llm-d-lens-sim-runner-0": {"request_rate_rps": 5.0},
+                },
+            },
+        ],
+    }
+
+    cleaned = telemetry_post.sanitize_server_telemetry(raw)
+    assert cleaned is not None
+    assert len(cleaned["per_pod_series"]) == 1
+    frame = cleaned["per_pod_series"][0]
+    assert frame["timestamp"] == "2026-09-02T10:00:00Z"
+    assert sorted(frame["pods"]) == ["d-0", "d-1", "p-0", "p-1"]
+    assert frame["pods"]["p-0"] == {
+        "request_rate_rps": 12.5,
+        "failed_request_rate_rps": 0.0,
+        "input_token_rate_tps": 4000.0,
+        "output_token_rate_tps": 120.0,
+        "running_requests": 4.0,
+        "waiting_requests": 0.0,
+        "kv_cache_usage_percent": 100.0,
+        "prefix_cache_hit_percent": 82.0,
+        "external_prefix_cache_hit_percent": 0.0,
+    }
+    assert frame["pods"]["p-1"] == {
+        "request_rate_rps": 5.0,
+        "prefix_cache_hit_percent": 31.0,
+        "external_prefix_cache_hit_percent": 0.0,
+    }
+    assert frame["pods"]["d-0"]["prefix_cache_hit_percent"] == 64.0
+    assert frame["pods"]["d-0"]["external_prefix_cache_hit_percent"] == 77.5
+    assert frame["pods"]["d-1"] == {
+        "request_rate_rps": 8.0,
+        "prefix_cache_hit_percent": 19.0,
+        "external_prefix_cache_hit_percent": 22.0,
+    }
+
+
+def test_v15_energy_metrics_from_tier2_power_and_per_node_fallback() -> None:
+    """v15 populates energy stats from Tier 2 gpu_power_watts and falls back to per_node on legacy runs."""
+    assert telemetry_post.SERVER_TELEMETRY_SCHEMA_VERSION == 17
+    assert telemetry_post.FORENSICS_SCHEMA_VERSION == 17
+
+    tier2_raw = {
+        "status": "available",
+        "step_seconds": 10,
+        "nodes": ["smc-18"],
+        "series": [
+            {"timestamp": "2026-09-02T10:00:00Z", "gpu_power_watts": 180.0, "gpu_utilization_percent": 80.0},
+            {"timestamp": "2026-09-02T10:00:10Z", "gpu_power_watts": 220.0, "gpu_utilization_percent": 90.0},
+        ],
+        "summary": {
+            "gpu_power_watts": {"mean": 200.0, "min": 180.0, "max": 220.0},
+            "gpu_utilization_percent": {"mean": 85.0, "min": 80.0, "max": 90.0},
+        },
+        "per_pod": [
+            {
+                "pod": "decode-0",
+                "role": "worker",
+                "node": "smc-18",
+                "allocated_accelerators": 2,
+                "gpu_power_watts": {"mean": 200.0, "min": 180.0, "max": 220.0},
+            }
+        ],
+        "per_node": [
+            {
+                "node": "smc-18",
+                "roles": ["worker"],
+                "pod_count": 1,
+                "pods": ["decode-0"],
+                "allocated_accelerators": 2,
+                "gpu_power_watts": {"mean": 200.0, "min": 180.0, "max": 220.0},
+            }
+        ],
+    }
+    cleaned = telemetry_post.sanitize_server_telemetry(tier2_raw)
+    assert cleaned is not None
+    enriched = telemetry_post._enrich_server_telemetry(
+        cleaned,
+        {"duration_seconds": 10.0, "windows": {"full": {"total_output_tokens": 5000}}},
+    )
+    assert enriched["schema_version"] == 17
+    # 10s at avg 200W = 2000 Ws = 2000/3600 Wh = 0.555556 Wh
+    assert enriched["energy"]["accelerator_avg_power_watts"] == 200.0
+    assert enriched["energy"]["accelerator_peak_power_watts"] == 220.0
+    assert enriched["energy"]["accelerator_energy_wh"] == pytest.approx(2000.0 / 3600.0, rel=1e-4)
+    assert enriched["energy"]["accelerator_energy_kwh"] == pytest.approx(2000.0 / 3_600_000.0, rel=1e-3)
+    assert enriched["energy"]["output_tokens_per_wh"] == pytest.approx(5000.0 / (2000.0 / 3600.0), rel=1e-2)
+
+    # Legacy snapshot missing summary["gpu_power_watts"] and series[*]["gpu_power_watts"]
+    # still derives energy & system power from per_node_series / per_node.
+    legacy_node_only = {
+        "status": "available",
+        "step_seconds": 10,
+        "nodes": ["smc-18", "smc-19"],
+        "series": [
+            {"timestamp": "2026-09-02T10:00:00Z", "request_rate_rps": 5.0},
+            {"timestamp": "2026-09-02T10:00:10Z", "request_rate_rps": 5.0},
+        ],
+        "summary": {"request_rate_rps": {"mean": 5.0, "max": 5.0}},
+        "per_node": [
+            {"node": "smc-18", "gpu_power_watts": {"mean": 100.0, "max": 120.0}},
+            {"node": "smc-19", "gpu_power_watts": {"mean": 140.0, "max": 160.0}},
+        ],
+        "per_node_series": {
+            "smc-18": [
+                {"timestamp": "2026-09-02T10:00:00Z", "gpu_power_watts": 90.0},
+                {"timestamp": "2026-09-02T10:00:10Z", "gpu_power_watts": 110.0},
+            ],
+            "smc-19": [
+                {"timestamp": "2026-09-02T10:00:00Z", "gpu_power_watts": 130.0},
+                {"timestamp": "2026-09-02T10:00:10Z", "gpu_power_watts": 150.0},
+            ],
+        },
+    }
+    legacy_enriched = telemetry_post._enrich_server_telemetry(
+        legacy_node_only,
+        {"duration_seconds": 10.0, "windows": {"full": {"total_output_tokens": 1800}}},
+    )
+    assert legacy_enriched["energy"]["accelerator_avg_power_watts"] == 240.0
+    assert legacy_enriched["energy"]["accelerator_peak_power_watts"] == 260.0
+    assert legacy_enriched["energy"]["accelerator_energy_wh"] == pytest.approx(2400.0 / 3600.0, rel=1e-4)
+    assert legacy_enriched["system"]["gpu_power_avg_watts"] == 240.0
+    assert legacy_enriched["system"]["gpu_power_peak_watts"] == 260.0
+
+
+def test_forensics_timeline_buckets_low_error_rate_preserves_underlying_states(tmp_path: Path) -> None:
+    """8 failed out of 1,265 total requests across 5/24 buckets (0.63%) must not mark buckets as error."""
+    task = _make_task("a1650001").model_copy(update={"task_dir": str(tmp_path)})
+    origin_epoch = 1700000000.0
+    bucket_totals = [53] * 17 + [52] * 7
+    assert sum(bucket_totals) == 1265
+    failed_by_bucket = {2: 2, 7: 2, 12: 2, 17: 1, 21: 1}
+    assert sum(failed_by_bucket.values()) == 8
+
+    client_buckets = []
+    series = []
+    role_series = []
+    for idx in range(24):
+        comp = bucket_totals[idx]
+        fail = failed_by_bucket.get(idx, 0)
+        succ = comp - fail
+        client_buckets.append(
+            {
+                "index": idx,
+                "mid_seconds": idx * 5.0 + 2.5,
+                "arrived_requests": comp,
+                "completed_requests": comp,
+                "successful_requests": succ,
+                "failed_requests": fail,
+            }
+        )
+        ts = datetime.fromtimestamp(origin_epoch + idx * 5.0 + 2.5, tz=UTC).isoformat().replace("+00:00", "Z")
+        if idx < 6:
+            wait_val, kv_val, preempt_val = 0.0, 40.0, 0.0
+        elif idx < 12:
+            wait_val, kv_val, preempt_val = 3.0, 50.0, 0.0
+        elif idx < 18:
+            wait_val, kv_val, preempt_val = 0.0, 95.0, 0.0
+        else:
+            wait_val, kv_val, preempt_val = 0.0, 60.0, 0.4
+        series.append(
+            {
+                "timestamp": ts,
+                "router_request_rate_rps": 10.5,
+                "running_requests": 8.0,
+                "queue_depth": wait_val,
+                "kv_cache_usage_percent": kv_val,
+                "prefix_cache_hit_percent": 70.0,
+                "vllm_preemptions_per_second": preempt_val,
+            }
+        )
+        role_series.append(
+            {
+                "timestamp": ts,
+                "prefill_running_requests": 4.0,
+                "prefill_waiting_requests": wait_val,
+                "prefill_kv_cache_usage_percent": kv_val,
+                "prefill_prefix_cache_hit_percent": 70.0,
+                "decode_running_requests": 4.0,
+                "decode_waiting_requests": wait_val,
+                "decode_kv_cache_usage_percent": kv_val,
+                "decode_prefix_cache_hit_percent": 70.0,
+            }
+        )
+
+    client_series = {
+        "schema_version": telemetry_post.CLIENT_SERIES_SCHEMA_VERSION,
+        "warmup_seconds": 0.0,
+        "duration_seconds": 120.0,
+        "origin_epoch": origin_epoch,
+        "buckets": client_buckets,
+        "windows": {
+            "full": {
+                "request_count": 1265,
+                "successful_requests": 1257,
+                "failed_requests": 8,
+                "error_rate_pct": round(8 / 1265 * 100.0, 2),
+                "slo_attainment_pct": 99.0,
+                "throughput_rps": 10.54,
+                "goodput_rps": 10.44,
+            }
+        },
+    }
+    server_telemetry = {
+        "schema_version": telemetry_post.SERVER_TELEMETRY_SCHEMA_VERSION,
+        "status": "available",
+        "available": True,
+        "topology_mode": "disaggregated",
+        "step_seconds": 5,
+        "router": {"source": "epp"},
+        "per_pod": [
+            {"pod": "epp-0", "role": "epp", "request_rate_rps": {"mean": 10.5}},
+            {"pod": "prefill-0", "role": "prefill", "request_rate_rps": {"mean": 5.0}},
+            {"pod": "decode-0", "role": "decode", "request_rate_rps": {"mean": 5.5}},
+        ],
+        "summary": {
+            "kv_cache_usage_percent": {"mean": 61.25, "max": 95.0},
+            "queue_depth": {"mean": 0.75},
+        },
+        "series": series,
+        "role_series": role_series,
+    }
+
+    forensics = analyze_forensics(task, client_series=client_series, server_telemetry=server_telemetry)
+    assert forensics["schema_version"] == telemetry_post.FORENSICS_SCHEMA_VERSION == 17
+    cells = forensics["timeline_buckets"]
+
+    expected_engine_states = ["healthy"] * 6 + ["queueing"] * 6 + ["kv_pressure"] * 6 + ["evicting"] * 6
+    for role in ("epp", "prefill", "decode"):
+        role_cells = sorted((c for c in cells if c["role"] == role), key=lambda c: c["bucket_index"])
+        assert len(role_cells) == 24
+        error_share = sum(1 for c in role_cells if c["state"] == "error") / len(role_cells)
+        assert error_share == 0.0
+        if role == "epp":
+            assert [c["state"] for c in role_cells] == ["healthy"] * 24
+        else:
+            assert [c["state"] for c in role_cells] == expected_engine_states
+        for idx, cell in enumerate(role_cells):
+            exp_total = bucket_totals[idx]
+            exp_fail = failed_by_bucket.get(idx, 0)
+            assert cell["total_requests"] == exp_total
+            assert cell["failed_requests"] == exp_fail
+            assert cell["client_failed_requests"] == exp_fail
+            assert cell["error_rate_pct"] == round(100.0 * exp_fail / exp_total, 2)
+
+    # Client fallback path (server telemetry unavailable)
+    client_only_forensics = analyze_forensics(
+        task,
+        client_series=client_series,
+        server_telemetry={"status": "unavailable", "available": False},
+    )
+    client_cells = sorted(
+        (c for c in client_only_forensics["timeline_buckets"] if c["role"] == "client"),
+        key=lambda c: c["bucket_index"],
+    )
+    assert len(client_cells) == 24
+    assert all(c["state"] == "healthy" for c in client_cells)
+    assert sum(1 for c in client_cells if c["state"] == "error") == 0
+    for idx, cell in enumerate(client_cells):
+        exp_total = bucket_totals[idx]
+        exp_fail = failed_by_bucket.get(idx, 0)
+        assert cell["total_requests"] == exp_total
+        assert cell["failed_requests"] == exp_fail
+        assert cell["client_failed_requests"] == exp_fail
+        assert cell["error_rate_pct"] == round(100.0 * exp_fail / exp_total, 2)
+
+
+def test_forensics_timeline_buckets_outage_threshold_and_single_request_edge_cases(tmp_path: Path) -> None:
+    """Outage requires >=2 errors and >=50% failure rate; single-request 1/1 failure is not outage."""
+    task = _make_task("a1650002").model_copy(update={"task_dir": str(tmp_path)})
+    origin_epoch = 1700000000.0
+    # 5 buckets across 25s (step=5):
+    # idx 0: 40 total, 0 failed -> healthy
+    # idx 1: 40 total, 0 failed, queue_depth=4.0 -> queueing
+    # idx 2: 40 total, 30 failed (75% >= 50%, errs=30 >= 2) -> error (outage)
+    # idx 3: 40 total, 1 failed (2.5%) -> healthy
+    # idx 4: 1 total, 1 failed (100% but errs=1 < 2) -> healthy (single-request edge case)
+    client_buckets = [
+        {"mid_seconds": 2.5, "completed_requests": 40, "failed_requests": 0},
+        {"mid_seconds": 7.5, "successful_requests": 40, "failed_requests": 0},  # omits completed_requests
+        {"mid_seconds": 12.5, "successful_requests": 10, "failed_requests": 30},  # omits completed_requests
+        {"mid_seconds": 17.5, "arrived_requests": 40, "failed_requests": 1},  # omits completed/successful
+        {"mid_seconds": 22.5, "completed_requests": 1, "failed_requests": 1},
+    ]
+    series = [
+        {
+            "timestamp": datetime.fromtimestamp(origin_epoch + idx * 5.0 + 2.5, tz=UTC)
+            .isoformat()
+            .replace("+00:00", "Z"),
+            "router_request_rate_rps": 8.0,
+            "running_requests": 4.0,
+            "queue_depth": 4.0 if idx == 1 else 0.0,
+            "kv_cache_usage_percent": 35.0,
+            "vllm_preemptions_per_second": 0.0,
+        }
+        for idx in range(5)
+    ]
+    client_series = {
+        "schema_version": telemetry_post.CLIENT_SERIES_SCHEMA_VERSION,
+        "warmup_seconds": 0.0,
+        "duration_seconds": 25.0,
+        "origin_epoch": origin_epoch,
+        "buckets": client_buckets,
+        "windows": {
+            "full": {
+                "request_count": 161,
+                "successful_requests": 129,
+                "failed_requests": 32,
+                "error_rate_pct": round(32 / 161 * 100.0, 2),
+                "slo_attainment_pct": 80.0,
+            }
+        },
+    }
+    server_telemetry = {
+        "schema_version": telemetry_post.SERVER_TELEMETRY_SCHEMA_VERSION,
+        "status": "available",
+        "available": True,
+        "topology_mode": "aggregated",
+        "step_seconds": 5,
+        "router": {"source": "epp"},
+        "per_pod": [
+            {"pod": "epp-0", "role": "epp", "request_rate_rps": {"mean": 8.0}},
+            {"pod": "worker-0", "role": "worker", "request_rate_rps": {"mean": 8.0}},
+        ],
+        "summary": {"kv_cache_usage_percent": {"mean": 35.0, "max": 35.0}, "queue_depth": {"mean": 0.8}},
+        "series": series,
+    }
+
+    forensics = analyze_forensics(task, client_series=client_series, server_telemetry=server_telemetry)
+    for role, expected_states in (
+        ("worker", ["healthy", "queueing", "error", "healthy", "healthy"]),
+        ("epp", ["healthy", "healthy", "error", "healthy", "healthy"]),
+    ):
+        role_cells = sorted(
+            (c for c in forensics["timeline_buckets"] if c["role"] == role),
+            key=lambda c: c["bucket_index"],
+        )
+        assert [c["state"] for c in role_cells] == expected_states
+        assert role_cells[2]["total_requests"] == 40
+        assert role_cells[2]["failed_requests"] == 30
+        assert role_cells[2]["client_failed_requests"] == 30
+        assert role_cells[2]["error_rate_pct"] == 75.0
+        assert role_cells[3]["total_requests"] == 40
+        assert role_cells[3]["error_rate_pct"] == 2.5
+        assert role_cells[4]["state"] != "error"
+        assert role_cells[4]["total_requests"] == 1
+        assert role_cells[4]["failed_requests"] == 1
+        assert role_cells[4]["client_failed_requests"] == 1
+        assert role_cells[4]["error_rate_pct"] == 100.0
+
+    # Also verify client fallback role
+    client_only = analyze_forensics(
+        task,
+        client_series=client_series,
+        server_telemetry={"status": "unavailable", "available": False},
+    )
+    c_cells = sorted(
+        (c for c in client_only["timeline_buckets"] if c["role"] == "client"),
+        key=lambda c: c["bucket_index"],
+    )
+    assert [c["state"] for c in c_cells] == ["healthy", "healthy", "error", "healthy", "healthy"]
+    assert c_cells[4]["state"] != "error"
+    assert c_cells[4]["error_rate_pct"] == 100.0
+
+
+def test_v16_topology_fields_sanitization_merge_backfill_and_nic_sort() -> None:
+    """v16 preserves cpu_logical_threads, device PCIe/NUMA fields, NIC RDMA/PCI metadata, and RDMA sort priority."""
+    assert telemetry_post.SERVER_TELEMETRY_SCHEMA_VERSION == 17
+
+    # 1. sanitize_server_telemetry preserves all v16 fields and drops out-of-range values
+    extra_eth_nics = [{"device": f"eth{i}", "up": True, "speed_gbps": 100.0} for i in range(16)]
+    raw_v16 = {
+        "schema_version": 16,
+        "status": "available",
+        "topology_mode": "disaggregated",
+        "nodes": ["smc-18"],
+        "per_pod": [{"pod": "p-0", "role": "prefill", "node": "smc-18"}],
+        "per_node": [
+            {
+                "node": "smc-18",
+                "roles": ["prefill"],
+                "pods": ["p-0"],
+                "cpu_logical_threads": 224,
+                "devices": [
+                    {
+                        "device_id": "0000:2B:00.0",
+                        "pci_bdf": "0000:2B:00.0",
+                        "allocated": True,
+                        "model": "Accel-X",
+                        "pod": "p-0",
+                        "role": "prefill",
+                        "pci_link_gen": 5,
+                        "pci_lanes": 8,
+                        "numa_node": 0,
+                    },
+                    {
+                        "device_id": "0000:AC:00.0",
+                        "pci_bdf": "0000:AC:00.0",
+                        "allocated": False,
+                        "model": "Accel-X",
+                        "pci_link_gen": 99,  # out of range 1..8 -> stripped
+                        "pci_lanes": 0,  # out of range 1..64 -> stripped
+                        "numa_node": 16,  # out of range 0..15 -> stripped
+                    },
+                ],
+                "network_interfaces": [
+                    *extra_eth_nics,
+                    {
+                        "device": "mlx5_0",
+                        "ib_device": "mlx5_0",
+                        "hca_type": "MT4129",
+                        "pci_bdf": "0000:2B:00.1",
+                        "numa_node": 0,
+                        "rdma": True,
+                        "up": True,
+                        "operstate": "up",
+                        # Zero kernel traffic and no speed_gbps/mtu_bytes -> still kept because up=True and rdma=True
+                    },
+                ],
+            }
+        ],
+    }
+
+    cleaned = telemetry_post.sanitize_server_telemetry(raw_v16)
+    assert cleaned is not None
+    node = cleaned["per_node"][0]
+    assert node["cpu_logical_threads"] == 224
+    assert node["devices"][0]["pci_link_gen"] == 5
+    assert node["devices"][0]["pci_lanes"] == 8
+    assert node["devices"][0]["numa_node"] == 0
+    assert "pci_link_gen" not in node["devices"][1]
+    assert "pci_lanes" not in node["devices"][1]
+    assert "numa_node" not in node["devices"][1]
+
+    # Active RDMA HCA ranks ahead of non-RDMA up links under _MAX_NICS_PER_NODE=16 even with 0 traffic
+    nics = node["network_interfaces"]
+    assert len(nics) == 16
+    assert nics[0]["device"] == "mlx5_0"
+    assert nics[0]["ib_device"] == "mlx5_0"
+    assert nics[0]["hca_type"] == "MT4129"
+    assert nics[0]["pci_bdf"] == "0000:2b:00.1"
+    assert nics[0]["numa_node"] == 0
+    assert nics[0]["rdma"] is True
+
+    # 2. _merge_per_node_entries preserves cpu_logical_threads, numa_node=0, pci_link_gen, pci_lanes, and NIC fields
+    merged = telemetry_post._merge_per_node_entries(
+        [
+            {
+                "per_node": [
+                    {
+                        "node": "smc-19",
+                        "roles": ["prefill"],
+                        "pods": ["p-0"],
+                        "allocated_accelerators": 1,
+                        "cpu_logical_threads": 224,
+                        "devices": [
+                            {
+                                "device_id": "0000:2b:00.0",
+                                "pci_bdf": "0000:2b:00.0",
+                                "allocated": True,
+                                "pci_link_gen": 5,
+                                "pci_lanes": 8,
+                                "numa_node": 0,
+                            }
+                        ],
+                        "network_interfaces": [
+                            {
+                                "device": "ens1006np0",
+                                "ib_device": "mlx5_0",
+                                "hca_type": "MT4129",
+                                "pci_bdf": "0000:2b:00.1",
+                                "numa_node": 0,
+                                "rdma": True,
+                                "up": True,
+                                "speed_gbps": 400.0,
+                            }
+                        ],
+                    }
+                ]
+            },
+            {
+                "per_node": [
+                    {
+                        "node": "smc-19",
+                        "roles": ["decode"],
+                        "pods": ["d-0"],
+                        "allocated_accelerators": 1,
+                        "devices": [
+                            {
+                                "device_id": "0000:2b:00.0",
+                                "pci_bdf": "0000:2b:00.0",
+                                "allocated": True,
+                                "numa_node": 1,  # Must NOT clobber earlier numa_node=0
+                            }
+                        ],
+                    }
+                ]
+            },
+        ]
+    )
+    assert merged[0]["cpu_logical_threads"] == 224
+    assert merged[0]["devices"][0]["pci_link_gen"] == 5
+    assert merged[0]["devices"][0]["pci_lanes"] == 8
+    assert merged[0]["devices"][0]["numa_node"] == 0
+    assert merged[0]["network_interfaces"][0]["ib_device"] == "mlx5_0"
+    assert merged[0]["network_interfaces"][0]["hca_type"] == "MT4129"
+    assert merged[0]["network_interfaces"][0]["pci_bdf"] == "0000:2b:00.1"
+    assert merged[0]["network_interfaces"][0]["numa_node"] == 0
+    assert merged[0]["network_interfaces"][0]["rdma"] is True
+
+    # 3. _backfill_per_node preserves device PCIe link & NUMA fields when present on allocated_devices
+    bf_srv = {
+        "schema_version": 15,
+        "status": "available",
+        "topology_mode": "aggregated",
+        "nodes": ["n1"],
+        "per_pod": [{"pod": "w-0", "role": "worker"}],
+        "device_telemetry": {
+            "devices": [
+                {
+                    "node": "n1",
+                    "pci_bdf": "0000:2b:00.0",
+                    "pod": "w-0",
+                    "pci_link_gen": 5,
+                    "pci_lanes": 8,
+                    "numa_node": 0,
+                }
+            ]
+        },
+        "series": [],
+        "summary": {},
+    }
+    telemetry_post._backfill_per_node(bf_srv)
+    assert bf_srv["per_node"][0]["devices"][0]["pci_link_gen"] == 5
+    assert bf_srv["per_node"][0]["devices"][0]["pci_lanes"] == 8
+    assert bf_srv["per_node"][0]["devices"][0]["numa_node"] == 0
+
+
+def _iso_ts(epoch_s: float) -> str:
+    return datetime.fromtimestamp(epoch_s, tz=UTC).isoformat().replace("+00:00", "Z")
+
+
+def test_v14_timeline_bucket_peak_vs_mean_and_waiting_promotion(tmp_path: Path) -> None:
+    """Buckets preserve peak running/waiting concurrency, emit means, and promote only L_q >= 0.5."""
+    task = _make_task("f1400001").model_copy(update={"task_dir": str(tmp_path)})
+    origin_epoch = 1700000000.0
+    series = []
+    for idx, (run_v, wait_v, e2e_ms, q_ms, rps_v) in enumerate(
+        [
+            # Bucket 0 [0, 6): running=[0,0,1,0] -> peak=1.0, mean=0.25; waiting=[0,2,0,0] -> peak=2.0, mean=0.5
+            (0.0, 0.0, 2200.0, 0.0, 1.0),
+            (0.0, 2.0, 2200.0, 0.0, 1.0),
+            (1.0, 0.0, 2200.0, 0.0, 1.0),
+            (0.0, 0.0, 2200.0, 0.0, 1.0),
+            # Bucket 1 [6, 12): wait_peak=0.0, L_q_avg = 1.0 * 600/1000 = 0.6 >= 0.5 -> promoted to 1.0!
+            (3.0, 0.0, 2600.0, 600.0, 1.0),
+            (3.0, 0.0, 2600.0, 600.0, 1.0),
+        ]
+    ):
+        t = origin_epoch + (0.5 + idx if idx < 4 else 6.5 + (idx - 4))
+        series.append(
+            {
+                "timestamp": _iso_ts(t),
+                "running_requests": run_v,
+                "queue_depth": wait_v,
+                "request_rate_rps": rps_v,
+                "vllm_e2e_mean_ms": e2e_ms,
+                "vllm_queue_time_mean_ms": q_ms,
+                "kv_cache_usage_percent": 30.0,
+            }
+        )
+    # Bucket 2 [12, 18): healthy handshake queue (37ms -> L_q=0.037 < 0.5) must NOT promote waiting_peak=0
+    series.extend(
+        [
+            {
+                "timestamp": _iso_ts(origin_epoch + 13.0),
+                "running_requests": 2.0,
+                "queue_depth": 0.0,
+                "request_rate_rps": 1.0,
+                "vllm_e2e_mean_ms": 2200.0,
+                "vllm_queue_time_mean_ms": 37.0,
+                "kv_cache_usage_percent": 30.0,
+            },
+            {
+                "timestamp": _iso_ts(origin_epoch + 14.0),
+                "running_requests": 2.0,
+                "queue_depth": 0.0,
+                "request_rate_rps": 1.0,
+                "vllm_e2e_mean_ms": 2200.0,
+                "vllm_queue_time_mean_ms": 37.0,
+                "kv_cache_usage_percent": 30.0,
+            },
+        ]
+    )
+    client_series = {
+        "schema_version": telemetry_post.CLIENT_SERIES_SCHEMA_VERSION,
+        "duration_seconds": 18.0,
+        "origin_epoch": origin_epoch,
+        "buckets": [],
+        "windows": {"full": {"request_count": 8, "successful_requests": 8, "error_rate_pct": 0.0}},
+    }
+    server_telemetry = {
+        "schema_version": telemetry_post.SERVER_TELEMETRY_SCHEMA_VERSION,
+        "status": "available",
+        "available": True,
+        "topology_mode": "aggregated",
+        "step_seconds": 5,
+        "per_pod": [{"pod": "w-0", "role": "worker", "request_rate_rps": {"mean": 1.0}}],
+        "summary": {"vllm_e2e_mean_ms": {"mean": 2300.0}, "vllm_queue_time_mean_ms": {"mean": 150.0}},
+        "series": series,
+    }
+    forensics = analyze_forensics(task, client_series=client_series, server_telemetry=server_telemetry)
+    cells = sorted((c for c in forensics["timeline_buckets"] if c["role"] == "worker"), key=lambda c: c["bucket_index"])
+    assert len(cells) == 3
+
+    # Bucket 0: peak vs mean + empirical stroboscopic triggers on 75% zero-gauge steps,
+    # Wait: 2/8 active zero-gauge steps across the run (< 50%), and g_w = 4.8s >= 2.0s -> well-sampled!
+    assert cells[0]["running"] == 1.0
+    assert cells[0]["running_mean"] == 0.25
+    assert cells[0]["running_source"] == "gauge"
+    assert cells[0]["waiting"] == 2.0
+    assert cells[0]["waiting_mean"] == 0.5
+    assert cells[0]["state"] == "queueing"
+
+    # Bucket 1: L_q_avg = 0.6 >= 0.5 promotes wait_peak=0 -> 1.0 and state='queueing'
+    assert cells[1]["running"] == 3.0
+    assert cells[1]["waiting"] == 1.0
+    assert cells[1]["waiting_mean"] == 0.6
+    assert cells[1]["state"] == "queueing"
+
+    # Bucket 2: L_q_avg = 0.037 < 0.5 does NOT promote wait_peak=0 -> stays 0.0 and healthy
+    assert cells[2]["waiting"] == 0.0
+    assert cells[2]["waiting_mean"] == 0.0
+    assert cells[2]["state"] == "healthy"
+
+
+def test_v14_timeline_prefill_stroboscopic_burst_and_decode_queue_outlier_immunity(tmp_path: Path) -> None:
+    """Sub-100ms Prefill bursts recover burst_reconciled peak while clipping Decode-queue outliers."""
+    task = _make_task("f1400002").model_copy(update={"task_dir": str(tmp_path)})
+    origin_epoch = 1700000000.0
+    # 2 buckets: duration=20s, step=8s -> num_buckets=2, width=10s.
+    # Bucket 0: 4 simultaneous arrivals at t=1.0, including one 2000ms Decode-queue outlier TTFT;
+    #   median([0.08, 0.09, 0.10, 2.0]) = 0.095 -> clip_b = 0.285s -> mean clipped ~0.13875 ->
+    #   scale_b = min(1.0, 0.085 / 0.13875) ~ 0.6126 -> dur >= 0.049s -> all 4 overlap at t=1.0 -> burst_peak=4.
+    # Bucket 1: 1 arrival -> burst_peak=1 == counter_floor=1 -> provenance='counter_reconciled'.
+    role_series = [
+        {
+            "timestamp": _iso_ts(origin_epoch + t_off),
+            "prefill_running_requests": 0.0,
+            "prefill_waiting_requests": 0.0,
+            "prefill_request_rate_rps": 0.4 if t_off < 10.0 else 0.1,
+            "prefill_input_token_rate_tps": 400.0,
+            "prefill_output_token_rate_tps": 0.4,
+            "prefill_vllm_e2e_mean_ms": 85.0,
+            "prefill_vllm_e2e_p99_ms": 120.0,
+            "prefill_vllm_queue_time_mean_ms": 0.0,
+            "prefill_kv_cache_usage_max_percent": 12.0,
+            "decode_running_requests": 4.0,
+            "decode_waiting_requests": 0.0,
+            "decode_request_rate_rps": 0.4 if t_off < 10.0 else 0.1,
+            "decode_vllm_e2e_mean_ms": 6000.0,
+            "decode_vllm_queue_time_mean_ms": 20.0,
+            "decode_kv_cache_usage_max_percent": 25.0,
+        }
+        for t_off in (2.0, 8.0, 12.0, 18.0)
+    ]
+    client_series = {
+        "schema_version": telemetry_post.CLIENT_SERIES_SCHEMA_VERSION,
+        "duration_seconds": 20.0,
+        "origin_epoch": origin_epoch,
+        "buckets": [
+            {"mid_seconds": 5.0, "completed_requests": 4, "failed_requests": 0, "in_flight_max": 6},
+            {"mid_seconds": 15.0, "completed_requests": 1, "failed_requests": 0, "in_flight_max": 2},
+        ],
+        "slot_lanes": {
+            "items": [
+                {"start_s": 1.0, "end_s": 5.0, "ttft_ms": 80.0},
+                {"start_s": 1.0, "end_s": 5.0, "ttft_ms": 90.0},
+                {"start_s": 1.0, "end_s": 5.0, "ttft_ms": 100.0},
+                {"start_s": 1.0, "end_s": 7.0, "ttft_ms": 2000.0},
+                {"start_s": 12.0, "end_s": 17.0, "ttft_ms": 85.0},
+            ]
+        },
+        "windows": {"full": {"request_count": 5, "successful_requests": 5, "error_rate_pct": 0.0}},
+    }
+    server_telemetry = {
+        "schema_version": telemetry_post.SERVER_TELEMETRY_SCHEMA_VERSION,
+        "status": "available",
+        "available": True,
+        "topology_mode": "disaggregated",
+        "step_seconds": 8,
+        "derived": {"pd_decision_ratio": 100.0},
+        "per_pod": [
+            {"pod": "p-0", "role": "prefill", "request_rate_rps": {"mean": 0.25}},
+            {"pod": "d-0", "role": "decode", "request_rate_rps": {"mean": 0.25}},
+        ],
+        "summary_by_role": {
+            "prefill": {
+                "vllm_e2e_mean_ms": {"mean": 85.0},
+                "vllm_e2e_p99_ms": {"mean": 120.0},
+                "vllm_queue_time_mean_ms": {"mean": 0.0},
+            },
+            "decode": {
+                "vllm_e2e_mean_ms": {"mean": 6000.0},
+                "vllm_queue_time_mean_ms": {"mean": 20.0},
+            },
+        },
+        "series": [],
+        "role_series": role_series,
+    }
+    forensics = analyze_forensics(task, client_series=client_series, server_telemetry=server_telemetry)
+    p_cells = sorted(
+        (c for c in forensics["timeline_buckets"] if c["role"] == "prefill"), key=lambda c: c["bucket_index"]
+    )
+    assert len(p_cells) == 2
+    assert p_cells[0]["running"] == 4.0
+    assert p_cells[0]["running_source"] == "burst_reconciled"
+    assert p_cells[0]["running_mean"] == pytest.approx(0.4 * 0.085, abs=0.01)
+
+    assert p_cells[1]["running"] == 1.0
+    assert p_cells[1]["running_source"] == "counter_reconciled"
+
+    # Also test Decode-queue outlier scaling in isolation: 4 items spaced 25ms apart at 1.000, 1.025, 1.050, 1.075
+    # with Decode-queue outlier 2000ms must NOT collapse scale_b so dur_s drops below 0.025!
+    # Unclipped mean = (0.08+0.09+0.10+2.0)/4 = 0.5675 -> scale = 0.05/0.5675 = 0.088 -> dur_s = 7ms (would miss overlap!).
+    # Clipped at 3*0.095=0.285 -> mean = (0.08+0.09+0.10+0.285)/4 = 0.13875 -> scale = 0.05/0.13875 = 0.36 -> dur_s ~ 29ms!
+    peaks = _compute_server_scaled_burst_peaks(
+        role="prefill",
+        slot_items=[
+            {"start_s": 1.000, "ttft_ms": 80.0},
+            {"start_s": 1.025, "ttft_ms": 90.0},
+            {"start_s": 1.050, "ttft_ms": 100.0},
+            {"start_s": 1.075, "ttft_ms": 2000.0},
+        ],
+        client_buckets=[],
+        w_by_bucket=[0.05],
+        p99_by_bucket=[0.10],
+        stroboscopic_thresh_s=2.0,
+        width=10.0,
+        num_buckets=1,
+    )
+    assert peaks == [2.0]
+
+
+def test_v14_timeline_idle_role_warm_kv_and_partial_pd_offload_guards(tmp_path: Path) -> None:
+    """Idle role with warm KV cache > 0 stays at 0.0; partial offload (<80%) stays at Tier 1 counter floor."""
+    task = _make_task("f1400003").model_copy(update={"task_dir": str(tmp_path)})
+    origin_epoch = 1700000000.0
+    # Bucket 0: prefill completely idle (0 rps, 0 running, 0 tok/s) despite warm KV cache 45%.
+    # Bucket 1: prefill active at 50% offload (pd_decision_ratio = 50.0 < 80.0) with 4 simultaneous client arrivals.
+    role_series = [
+        {
+            "timestamp": _iso_ts(origin_epoch + 4.0),
+            "prefill_running_requests": 0.0,
+            "prefill_waiting_requests": 0.0,
+            "prefill_request_rate_rps": 0.0,
+            "prefill_input_token_rate_tps": 0.0,
+            "prefill_output_token_rate_tps": 0.0,
+            "prefill_kv_cache_usage_max_percent": 45.0,
+            "decode_running_requests": 2.0,
+            "decode_request_rate_rps": 1.0,
+        },
+        {
+            "timestamp": _iso_ts(origin_epoch + 14.0),
+            "prefill_running_requests": 0.0,
+            "prefill_waiting_requests": 0.0,
+            "prefill_request_rate_rps": 0.5,
+            "prefill_input_token_rate_tps": 500.0,
+            "prefill_output_token_rate_tps": 0.5,
+            "prefill_vllm_e2e_mean_ms": 80.0,
+            "prefill_kv_cache_usage_max_percent": 45.0,
+            "decode_running_requests": 2.0,
+            "decode_request_rate_rps": 1.0,
+        },
+    ]
+    client_series = {
+        "schema_version": telemetry_post.CLIENT_SERIES_SCHEMA_VERSION,
+        "duration_seconds": 20.0,
+        "origin_epoch": origin_epoch,
+        "buckets": [],
+        "slot_lanes": {
+            "items": [
+                {"start_s": 12.0, "end_s": 14.0, "ttft_ms": 90.0},
+                {"start_s": 12.0, "end_s": 14.0, "ttft_ms": 90.0},
+                {"start_s": 12.0, "end_s": 14.0, "ttft_ms": 90.0},
+                {"start_s": 12.0, "end_s": 14.0, "ttft_ms": 90.0},
+            ]
+        },
+        "windows": {"full": {"request_count": 4, "successful_requests": 4, "error_rate_pct": 0.0}},
+    }
+    server_telemetry = {
+        "schema_version": telemetry_post.SERVER_TELEMETRY_SCHEMA_VERSION,
+        "status": "available",
+        "available": True,
+        "topology_mode": "disaggregated",
+        "step_seconds": 8,
+        "derived": {"pd_decision_ratio": 50.0},
+        "per_pod": [
+            {"pod": "p-0", "role": "prefill", "request_rate_rps": {"mean": 0.25}},
+            {"pod": "d-0", "role": "decode", "request_rate_rps": {"mean": 1.0}},
+        ],
+        "summary_by_role": {
+            "prefill": {"vllm_e2e_mean_ms": {"mean": 80.0}, "vllm_queue_time_mean_ms": {"mean": 0.0}},
+            "decode": {"vllm_e2e_mean_ms": {"mean": 6000.0}, "vllm_queue_time_mean_ms": {"mean": 0.0}},
+        },
+        "series": [],
+        "role_series": role_series,
+    }
+    forensics = analyze_forensics(task, client_series=client_series, server_telemetry=server_telemetry)
+    p_cells = sorted(
+        (c for c in forensics["timeline_buckets"] if c["role"] == "prefill"), key=lambda c: c["bucket_index"]
+    )
+    assert p_cells[0]["running"] == 0.0
+    assert p_cells[0]["running_mean"] == 0.0
+    assert p_cells[0]["running_source"] == "gauge"
+    assert p_cells[0]["kv_cache_pct"] == 45.0
+
+    # Partial offload (<80%) skips Tier 2 burst overlap (4.0) and stays at Tier 1 counter_floor (1.0)
+    assert p_cells[1]["running"] == 1.0
+    assert p_cells[1]["running_source"] == "counter_reconciled"
+
+
+def test_v14_timeline_decode_gauge_fidelity_and_scrape_missed_counter_floor(tmp_path: Path) -> None:
+    """Well-sampled Decode trusts gauge peak (no L_srv completion-lag overshoot) and reconciles missed buckets."""
+    task = _make_task("f1400004").model_copy(update={"task_dir": str(tmp_path)})
+    origin_epoch = 1700000000.0
+    # Bucket 0: gauge_peak=7.0, L_srv_avg = 1.2 * 8.0 = 9.6 (completion lag!) -> trusts gauge 7.0!
+    # Bucket 1: scrape-missed active bucket (gauge_peak=0.0, rps=0.5, W=8.0s -> L_srv_avg=4.0) -> counter_floor=4.0!
+    role_series = [
+        {
+            "timestamp": _iso_ts(origin_epoch + 2.0),
+            "decode_running_requests": 5.0,
+            "decode_waiting_requests": 0.0,
+            "decode_request_rate_rps": 1.2,
+            "decode_vllm_e2e_mean_ms": 8000.0,
+            "decode_vllm_queue_time_mean_ms": 0.0,
+        },
+        {
+            "timestamp": _iso_ts(origin_epoch + 7.0),
+            "decode_running_requests": 7.0,
+            "decode_waiting_requests": 0.0,
+            "decode_request_rate_rps": 1.2,
+            "decode_vllm_e2e_mean_ms": 8000.0,
+            "decode_vllm_queue_time_mean_ms": 0.0,
+        },
+        {
+            "timestamp": _iso_ts(origin_epoch + 15.0),
+            "decode_running_requests": 0.0,
+            "decode_waiting_requests": 0.0,
+            "decode_request_rate_rps": 0.5,
+            "decode_vllm_e2e_mean_ms": 8000.0,
+            "decode_vllm_queue_time_mean_ms": 0.0,
+        },
+    ]
+    client_series = {
+        "schema_version": telemetry_post.CLIENT_SERIES_SCHEMA_VERSION,
+        "duration_seconds": 20.0,
+        "origin_epoch": origin_epoch,
+        "buckets": [],
+        "windows": {"full": {"request_count": 10, "successful_requests": 10, "error_rate_pct": 0.0}},
+    }
+    server_telemetry = {
+        "schema_version": telemetry_post.SERVER_TELEMETRY_SCHEMA_VERSION,
+        "status": "available",
+        "available": True,
+        "topology_mode": "disaggregated",
+        "step_seconds": 8,
+        "per_pod": [
+            {"pod": "p-0", "role": "prefill", "request_rate_rps": {"mean": 0.0}},
+            {"pod": "d-0", "role": "decode", "request_rate_rps": {"mean": 1.0}},
+        ],
+        "summary_by_role": {"decode": {"vllm_e2e_mean_ms": {"mean": 8000.0}, "vllm_queue_time_mean_ms": {"mean": 0.0}}},
+        "series": [],
+        "role_series": role_series,
+    }
+    forensics = analyze_forensics(task, client_series=client_series, server_telemetry=server_telemetry)
+    d_cells = sorted(
+        (c for c in forensics["timeline_buckets"] if c["role"] == "decode"), key=lambda c: c["bucket_index"]
+    )
+    assert d_cells[0]["running"] == 7.0
+    assert d_cells[0]["running_mean"] == 6.0
+    assert d_cells[0]["running_source"] == "gauge"
+
+    assert d_cells[1]["running"] == 4.0
+    assert d_cells[1]["running_mean"] == 4.0
+    assert d_cells[1]["running_source"] == "counter_reconciled"
+
+
+def test_v14_timeline_w_step_skew_fallback_strict_role_isolation_and_epp_client(tmp_path: Path) -> None:
+    """Verify W_step rate-window skew fallbacks, strict P/D isolation when r_pts empty, and EPP/client schemas."""
+    # 1. W_step rate-window skew fallback cases
+    # Normal: (e2e - queue) / 1000
+    assert _exec_duration_s("prefill", 100.0, 20.0, 50.0, None) == pytest.approx(0.08)
+    # Skew (e2e <= queue) on prefill -> prefill_time_mean_ms / 1000
+    assert _exec_duration_s("prefill", 100.0, 120.0, 45.0, 999.0) == pytest.approx(0.045)
+    # Skew on decode requiring decode_time_mean_ms is not None
+    assert _exec_duration_s("decode", 100.0, 120.0, 20.0, 500.0) == pytest.approx(0.52)
+    # Skew on decode when decode_time_mean_ms is None -> skips stage sum and falls back to positive e2e_mean_ms / 1000
+    assert _exec_duration_s("decode", 100.0, 120.0, 20.0, None) == pytest.approx(0.10)
+    assert _exec_duration_s("worker", 100.0, 120.0, 20.0, None) == pytest.approx(0.10)
+
+    # 2. Strict role isolation when role_series / r_pts is empty for prefill/decode
+    task = _make_task("f1400005").model_copy(update={"task_dir": str(tmp_path)})
+    origin_epoch = 1700000000.0
+    server_telemetry = {
+        "schema_version": telemetry_post.SERVER_TELEMETRY_SCHEMA_VERSION,
+        "status": "available",
+        "available": True,
+        "topology_mode": "disaggregated",
+        "step_seconds": 5,
+        "router": {"source": "epp"},
+        "per_pod": [
+            {"pod": "epp-0", "role": "epp", "request_rate_rps": {"mean": 1.5}},
+            {"pod": "p-0", "role": "prefill", "request_rate_rps": {"mean": 1.0}},
+            {"pod": "d-0", "role": "decode", "request_rate_rps": {"mean": 1.0}},
+        ],
+        "summary": {
+            "running_requests": {"mean": 8.0, "max": 8.0},
+            "vllm_e2e_mean_ms": {"mean": 5000.0},
+        },
+        "summary_by_role": {},
+        "series": [
+            {
+                "timestamp": _iso_ts(origin_epoch + 2.5),
+                "router_request_rate_rps": 1.5,
+                "running_requests": 8.0,
+                "request_rate_rps": 5.0,
+                "vllm_e2e_mean_ms": 5000.0,
+                "kv_cache_usage_percent": 75.0,
+            }
+        ],
+        # role_series has prefill key on one timestamp outside bucket 1 (or empty here with pod presence)
+        "role_series": [],
+    }
+    client_series = {
+        "schema_version": telemetry_post.CLIENT_SERIES_SCHEMA_VERSION,
+        "duration_seconds": 10.0,
+        "origin_epoch": origin_epoch,
+        "buckets": [],
+        "windows": {"full": {"request_count": 5, "successful_requests": 5, "error_rate_pct": 0.0}},
+    }
+    forensics = analyze_forensics(task, client_series=client_series, server_telemetry=server_telemetry)
+    for role in ("prefill", "decode"):
+        r_cells = [c for c in forensics["timeline_buckets"] if c["role"] == role]
+        assert r_cells
+        assert all(c["running"] == 0.0 and c["running_mean"] == 0.0 and c["running_source"] == "gauge" for c in r_cells)
+
+    epp_cells = [c for c in forensics["timeline_buckets"] if c["role"] == "epp"]
+    assert epp_cells
+    assert all(
+        c["running"] == 1.5
+        and c["running_mean"] == 1.5
+        and c["waiting"] == 0.0
+        and c["waiting_mean"] == 0.0
+        and c["running_source"] == "router_metric"
+        for c in epp_cells
+    )
+
+    # 3. Client fallback role fields
+    client_only = analyze_forensics(
+        task,
+        client_series=client_series,
+        server_telemetry={"status": "unavailable", "available": False},
+    )
+    c_cells = [c for c in client_only["timeline_buckets"] if c["role"] == "client"]
+    assert c_cells
+    assert all(
+        c["running"] is None
+        and c["running_mean"] is None
+        and c["waiting"] is None
+        and c["waiting_mean"] is None
+        and c["running_source"] is None
+        for c in c_cells
+    )
+
+
+def test_v14_sweep_line_boundary_tie_breaking_and_inflight_cap() -> None:
+    """End events (-1) strictly precede start events (+1) at identical timestamps; cap by in_flight_max."""
+    # Two back-to-back requests: [1.0, 1.1] and [1.1, 1.2] -> exact boundary touch at 1.1 -> peak is 1.0, NOT 2.0
+    peaks_touch = _compute_server_scaled_burst_peaks(
+        role="worker",
+        slot_items=[
+            {"start_s": 1.0, "end_s": 1.1},
+            {"start_s": 1.1, "end_s": 1.2},
+        ],
+        client_buckets=[],
+        w_by_bucket=[0.1],
+        p99_by_bucket=[None],
+        stroboscopic_thresh_s=2.0,
+        width=10.0,
+        num_buckets=1,
+    )
+    assert peaks_touch == [1.0]
+
+    # Four overlapping intervals capped at client_buckets in_flight_max = 2
+    peaks_capped = _compute_server_scaled_burst_peaks(
+        role="prefill",
+        slot_items=[
+            {"start_s": 1.0, "ttft_ms": 80.0},
+            {"start_s": 1.0, "ttft_ms": 80.0},
+            {"start_s": 1.0, "ttft_ms": 80.0},
+            {"start_s": 1.0, "ttft_ms": 80.0},
+        ],
+        client_buckets=[{"mid_seconds": 5.0, "in_flight_max": 2}],
+        w_by_bucket=[0.08],
+        p99_by_bucket=[0.20],
+        stroboscopic_thresh_s=2.0,
+        width=10.0,
+        num_buckets=1,
+    )
+    assert peaks_capped == [2.0]
+
+
+@pytest.mark.asyncio
+async def test_v17_capture_sanitize_and_merge_ttft_window_and_epp_ttft_guards(monkeypatch) -> None:
+    """Verify capture_server_telemetry warmup fallback, sanitize epp_ttft bounds, and count-weighted merge."""
+    task = _make_task(
+        "c1700001",
+        endpoint_mode="deployment",
+        endpoint_cluster_id="c-v17",
+        endpoint_namespace="ns-v17",
+        endpoint_deployment_name="d-v17",
+        duration_seconds=60,
+        backend_options={"warmup_seconds": 10.0},
+    )
+    task = task.model_copy(
+        update={
+            "started_at": "1970-01-01T00:16:40Z",
+            "completed_at": "1970-01-01T00:17:40Z",
+        }
+    )
+
+    seen_calls: list[dict] = []
+
+    async def fake_collect_ns(cluster_id, ns, start, end, **_kwargs):
+        seen_calls.append({"cluster_id": cluster_id, "ns": ns, "start": start, "end": end, **_kwargs})
+        return {
+            "status": "available",
+            "topology_mode": "disaggregated",
+            "window": {"start": start, "end": end},
+            "step_seconds": 5,
+            "summary": {"engine_ttft_rate_rps": {"mean": 2.0}},
+            "router": {"epp_ttft_mean_ms": {"mean": 142.0}, "epp_ttft_p99_ms": {"mean": 750000.0}},
+            "series": [
+                {
+                    "timestamp": "1970-01-01T00:16:55Z",
+                    "router_epp_ttft_mean_ms": 142.0,
+                    "router_epp_ttft_p99_ms": 650000.0,
+                }
+            ],
+            "ttft_window_summary": {
+                "source": "prometheus_counter_delta",
+                "window": {
+                    "start": _kwargs.get("profiling_start"),
+                    "end": _kwargs.get("profiling_end"),
+                    "warmup_seconds": 10.0,
+                    "duration_seconds": 50.0,
+                },
+                "alpha": 0.8,
+                "means_ms": {"epp_ttft": 142.0, "epp_processing": 14.4},
+                "counts": {"epp_ttft": 100.0, "epp_processing": 100.0, "pd_decision": 80.0, "router_request": 100.0},
+                "quantiles_ms": {"epp_ttft": {"p50": 140.0, "p99": 700000.0}},
+            },
+        }
+
+    monkeypatch.setattr(telemetry_post, "collect_namespace_observability", fake_collect_ns)
+    captured = await telemetry_post.capture_server_telemetry(
+        task,
+        start_iso="1970-01-01T00:16:40Z",
+        end_iso="1970-01-01T00:17:40Z",
+        client_series={"duration_seconds": 60.0},  # intentionally omits warmup_seconds to hit backend_options fallback
+    )
+    assert captured is not None
+    assert captured["schema_version"] == 17
+    assert seen_calls[0]["profiling_start"] == "1970-01-01T00:16:50Z"
+    assert seen_calls[0]["profiling_end"] == "1970-01-01T00:17:40Z"
+    # Sanitization dropped >600_000 ms from router, series, and ttft_window_summary
+    assert "epp_ttft_p99_ms" not in captured["router"]
+    assert "router_epp_ttft_p99_ms" not in captured["series"][0]
+    assert captured["router"]["epp_ttft_mean_ms"]["mean"] == pytest.approx(142.0)
+    assert captured["ttft_window_summary"]["quantiles_ms"]["epp_ttft"] == {"p50": 140.0}
+
+    # Verify sanitize_server_telemetry handles direct negative/corrupt values in all 3 places
+    dirty = {
+        "router": {
+            "epp_ttft_mean_ms": {"mean": -1.0},
+            "epp_ttft_p50_ms": {"mean": 900000.0},
+            "epp_processing_mean_ms": {"mean": 12.0},
+        },
+        "series": [
+            {
+                "timestamp": "1970-01-01T00:16:55Z",
+                "router_epp_ttft_mean_ms": 600001.0,
+                "router_epp_processing_mean_ms": 12.0,
+            }
+        ],
+        "ttft_window_summary": {
+            "source": "prometheus_counter_delta",
+            "means_ms": {"epp_ttft": 600001.0, "epp_processing": 12.0},
+            "quantiles_ms": {"epp_ttft": {"p50": 100.0, "p90": -5.0, "p99": 610000.0}},
+        },
+    }
+    cleaned = telemetry_post.sanitize_server_telemetry(dirty)
+    assert "epp_ttft_mean_ms" not in cleaned["router"]
+    assert "epp_ttft_p50_ms" not in cleaned["router"]
+    assert cleaned["router"]["epp_processing_mean_ms"]["mean"] == pytest.approx(12.0)
+    assert "router_epp_ttft_mean_ms" not in cleaned["series"][0]
+    assert "epp_ttft" not in cleaned["ttft_window_summary"]["means_ms"]
+    assert cleaned["ttft_window_summary"]["quantiles_ms"]["epp_ttft"] == {"p50": 100.0}
+
+    # Count-weighted multi-snapshot merge
+    snap1 = {
+        "status": "available",
+        "topology_mode": "disaggregated",
+        "window": {"start": "1970-01-01T00:16:50Z", "end": "1970-01-01T00:17:40Z"},
+        "series": [{"timestamp": "1970-01-01T00:17:00Z", "engine_ttft_rate_rps": 2.0}],
+        "role_series": [{"timestamp": "1970-01-01T00:17:00Z", "prefill_http_request_rate_rps": 1.0}],
+        "summary_by_role": {"prefill": {"http_request_rate_rps": {"mean": 1.0}}},
+        "ttft_window_summary": {
+            "source": "prometheus_counter_delta",
+            "window": {
+                "start": "1970-01-01T00:16:50Z",
+                "end": "1970-01-01T00:17:40Z",
+                "warmup_seconds": 10.0,
+                "duration_seconds": 50.0,
+            },
+            "means_ms": {"epp_ttft": 100.0},
+            "counts": {"epp_ttft": 100.0, "pd_decision": 80.0, "router_request": 100.0},
+            "quantiles_ms": {"epp_ttft": {"p50": 90.0}},
+        },
+    }
+    snap2 = {
+        "status": "available",
+        "topology_mode": "disaggregated",
+        "window": {"start": "1970-01-01T00:16:50Z", "end": "1970-01-01T00:17:40Z"},
+        "series": [{"timestamp": "1970-01-01T00:17:00Z", "engine_ttft_rate_rps": 4.0}],
+        "role_series": [{"timestamp": "1970-01-01T00:17:00Z", "prefill_http_request_rate_rps": 3.0}],
+        "summary_by_role": {"prefill": {"http_request_rate_rps": {"mean": 3.0}}},
+        "ttft_window_summary": {
+            "source": "prometheus_counter_delta",
+            "window": {
+                "start": "1970-01-01T00:16:50Z",
+                "end": "1970-01-01T00:17:40Z",
+                "warmup_seconds": 10.0,
+                "duration_seconds": 50.0,
+            },
+            "means_ms": {"epp_ttft": 200.0},
+            "counts": {"epp_ttft": 300.0, "pd_decision": 120.0, "router_request": 200.0},
+            "quantiles_ms": {"epp_ttft": {"p50": 180.0}},
+        },
+    }
+    merged = telemetry_post._merge_observability_snapshots(
+        [snap1, snap2],
+        start_iso="1970-01-01T00:16:50Z",
+        end_iso="1970-01-01T00:17:40Z",
+    )
+    tws_m = merged["ttft_window_summary"]
+    assert tws_m["counts"]["epp_ttft"] == pytest.approx(400.0)
+    # Count-weighted mean: (100*100 + 200*300) / 400 = 175.0
+    assert tws_m["means_ms"]["epp_ttft"] == pytest.approx(175.0)
+    # Alpha recomputed from summed counts: (80+120)/(100+200) = 0.666667
+    assert tws_m["alpha"] == pytest.approx(200.0 / 300.0, rel=1e-5)
+    assert tws_m["window"]["duration_seconds"] == pytest.approx(50.0)
+    # Additive rate sum across snapshots
+    assert merged["summary"]["engine_ttft_rate_rps"]["mean"] == pytest.approx(6.0)
+    assert merged["summary_by_role"]["prefill"]["http_request_rate_rps"]["mean"] == pytest.approx(4.0)
+
+
+def test_v17_forensics_epp_bounded_and_v16_tier2_steady_and_redaction() -> None:
+    """Verify v17 epp_bounded, v16 Tier-2 steady alignment, Layer-3 corrupt guard, pd_pooled, and redaction."""
+    # Exact 1a88e5f0 client/v16 numbers (309.439 ms conservation)
+    task = _make_task("f1700001", duration_seconds=60, backend_options={"warmup_seconds": 10.0})
+    client = _base_forensics_client(ttft_p90=600.0, tpot_p90=20.0, e2e_p90=1600.0)
+    client["warmup_seconds"] = 10.0
+    client["windows"]["profiling"] = {
+        "request_count": 100,
+        "successful_requests": 100,
+        "error_rate_pct": 0.0,
+        "slo_attainment_pct": 100.0,
+        "ttft_ms": {"min": 80.0, "p50": 290.0, "avg": 309.439, "p90": 600.0, "p99": 900.0, "max": 1200.0},
+        "tpot_ms": {"p50": 15.0, "avg": 16.0, "p90": 20.0},
+        "e2e_ms": {"min": 300.0, "p50": 1100.0, "avg": 1309.439, "p90": 1600.0, "p99": 2200.0, "max": 3000.0},
+    }
+
+    # 1. P/D v17 epp_bounded via Tier 1 prometheus_counter_delta
+    srv_v17_pd = {
+        "status": "available",
+        "topology_mode": "disaggregated",
+        "window": {"start": "1970-01-01T00:16:40Z", "end": "1970-01-01T00:17:40Z"},
+        "router": {
+            "epp_ttft_mean_ms": {"mean": 190.79},
+            "epp_processing_mean_ms": {"mean": 14.4},
+            "epp_render_latency_mean_ms": {"mean": 12.42},
+            "scheduler_latency_mean_ms": {"mean": 0.214},
+            "request_rate_rps": {"mean": 10.0},
+            "pd_decision_rate_rps": {"mean": 10.0},
+        },
+        "summary": {
+            "nixl_post_latency_mean_ms": {"mean": 0.32},
+            "nixl_transfer_latency_mean_ms": {"mean": 16.08},
+        },
+        "summary_by_role": {
+            "prefill": {
+                "vllm_queue_time_mean_ms": {"mean": 0.015},
+                "vllm_prefill_time_mean_ms": {"mean": 75.85},
+                "vllm_ttft_mean_ms": {"mean": 87.47},
+                "http_request_latency_mean_ms": {"mean": 90.06},
+            },
+            "decode": {
+                "vllm_ttft_mean_ms": {"mean": 79.38},
+                "vllm_queue_time_mean_ms": {"mean": 37.76},
+                "vllm_prefill_time_mean_ms": {"mean": 24.57},
+                "vllm_decode_time_mean_ms": {"mean": 1000.0},
+            },
+        },
+        "ttft_window_summary": {
+            "source": "prometheus_counter_delta",
+            "window": {
+                "start": "1970-01-01T00:16:50Z",
+                "end": "1970-01-01T00:17:40Z",
+                "warmup_seconds": 10.0,
+                "duration_seconds": 50.0,
+            },
+            "alpha": 1.0,
+            "means_ms": {
+                "epp_ttft": 190.79,
+                "epp_processing": 14.4,
+                "epp_render": 12.42,
+                "epp_scheduler": 0.214,
+                "prefill_queue": 0.015,
+                "prefill_exec": 75.85,
+                "prefill_ttft": 87.47,
+                "prefill_http": 90.06,
+                "nixl_xfer": 16.08,
+                "nixl_post": 0.32,
+                "decode_ttft": 79.38,
+            },
+            "counts": {"epp_ttft": 100.0},
+            "quantiles_ms": {},
+        },
+        "series": [],
+    }
+    res_pd = analyze_forensics(task, client_series=client, server_telemetry=srv_v17_pd)
+    assert res_pd["schema_version"] == 17
+    assert res_pd["ttft_decomposition"]["decomposition_version"] == 3
+    slb_pd = res_pd["stage_latency_breakdown"]
+    assert slb_pd["gateway_attribution_mode"] == "epp_bounded"
+    assert slb_pd["window_alignment"] == "prometheus_counter_delta"
+    mean_pd = slb_pd["mean"]
+    assert mean_pd["epp_stage_source"] == "epp_processing"
+    assert mean_pd["epp_processing_ms"] == pytest.approx(14.4)
+    assert mean_pd["epp_scheduling_ms"] == pytest.approx(0.214)
+    assert mean_pd["epp_render_ms"] == pytest.approx(12.42)
+    assert mean_pd["epp_framing_ms"] == pytest.approx(1.766)
+    assert mean_pd["prefill_api_overhead_ms"] == pytest.approx(14.195)
+    assert mean_pd["prefill_ipc_parse_ms"] == pytest.approx(11.605)
+    assert mean_pd["prefill_http_asgi_ms"] == pytest.approx(2.59)
+    assert mean_pd["in_cluster_routing_ms"] == pytest.approx(6.95)
+    assert mean_pd["kv_transfer_ms"] == pytest.approx(16.08)
+    assert mean_pd["decode_ttft_step_ms"] == pytest.approx(63.3)
+    assert mean_pd["nixl_post_ms"] == pytest.approx(0.32)
+    assert mean_pd["gateway_overhead_ms"] == pytest.approx(118.649)
+    assert mean_pd["ttft_stage_ms"] == pytest.approx(309.439)
+    # Single active EPP stage in shares
+    assert mean_pd["share_of_ttft_pct"]["epp_scheduling"] is None
+    assert mean_pd["share_of_ttft_pct"]["epp_processing"] is not None
+    assert mean_pd["share_of_e2e_pct"]["epp_scheduling"] is None
+    assert "Ingress, AuthZ & Proxy Residual" not in (slb_pd["caveat"] or "")
+    # Secret redaction round-trip must not strip any forensics text/key
+    assert telemetry_post.redact_manifest_payload(res_pd) == res_pd
+    high_ttft = next((f for f in res_pd["findings"] if f["code"] == "high_ttft"), None)
+    assert high_ttft is None or ("token:" not in str(high_ttft))
+
+    # 2. v16 unbounded_residual with Tier-2 rate_weighted_series [eff_warmup .. drain_start]
+    srv_v16 = {
+        "status": "available",
+        "topology_mode": "disaggregated",
+        "step_seconds": 5,
+        "window": {"start": "1970-01-01T00:16:40Z", "end": "1970-01-01T00:17:40Z"},
+        "router": {
+            "scheduler_latency_mean_ms": {"mean": 9.99},
+            "request_rate_rps": {"mean": 10.0},
+            "pd_decision_rate_rps": {"mean": 10.0},
+        },
+        "summary_by_role": {
+            "prefill": {"vllm_ttft_mean_ms": {"mean": 999.0}},
+            "decode": {"vllm_ttft_mean_ms": {"mean": 999.0}},
+        },
+        "series": [
+            {
+                "timestamp": "1970-01-01T00:16:42Z",  # inside 10s warmup -> ignored in Tier 2
+                "router_scheduler_latency_mean_ms": 999.0,
+                "router_request_rate_rps": 10.0,
+                "nixl_transfer_latency_mean_ms": 500.0,
+                "nixl_transfer_rate_rps": 10.0,
+            },
+            {
+                "timestamp": "1970-01-01T00:17:00Z",  # inside steady window -> selected
+                "router_scheduler_latency_mean_ms": 0.214,
+                "router_request_rate_rps": 10.0,
+                "router_pd_decision_rate_rps": 10.0,
+                "nixl_transfer_latency_mean_ms": 16.028,
+                "nixl_transfer_rate_rps": 10.0,
+            },
+        ],
+        "role_series": [
+            {
+                "timestamp": "1970-01-01T00:16:42Z",
+                "prefill_vllm_queue_time_mean_ms": 500.0,
+                "prefill_vllm_prefill_time_mean_ms": 500.0,
+                "prefill_vllm_ttft_mean_ms": 999.0,
+                "prefill_engine_ttft_rate_rps": 10.0,
+                "decode_vllm_ttft_mean_ms": 999.0,
+                "decode_engine_ttft_rate_rps": 10.0,
+            },
+            {
+                "timestamp": "1970-01-01T00:17:00Z",
+                "prefill_vllm_queue_time_mean_ms": 0.015,
+                "prefill_vllm_prefill_time_mean_ms": 76.373,
+                "prefill_vllm_ttft_mean_ms": 86.905,
+                "prefill_engine_ttft_rate_rps": 10.0,
+                "decode_vllm_ttft_mean_ms": 79.251,
+                "decode_vllm_decode_time_mean_ms": 1000.0,
+                "decode_engine_ttft_rate_rps": 10.0,
+            },
+        ],
+    }
+    res_v16 = analyze_forensics(task, client_series=client, server_telemetry=srv_v16)
+    slb_v16 = res_v16["stage_latency_breakdown"]
+    assert slb_v16["gateway_attribution_mode"] == "unbounded_residual"
+    assert slb_v16["window_alignment"] == "rate_weighted_series"
+    mean_v16 = slb_v16["mean"]
+    assert mean_v16["epp_stage_source"] == "epp_scheduling"
+    assert mean_v16["epp_processing_ms"] is None
+    assert mean_v16["epp_scheduling_ms"] == pytest.approx(0.214)
+    assert mean_v16["prefill_api_overhead_ms"] == pytest.approx(10.517)
+    assert mean_v16["decode_ttft_step_ms"] == pytest.approx(63.223)
+    assert mean_v16["gateway_overhead_ms"] == pytest.approx(143.069)
+    assert mean_v16["ttft_stage_ms"] == pytest.approx(309.439)
+    assert "Ingress, AuthZ & Proxy Residual" in (slb_v16["caveat"] or "")
+    # high_ttft finding uses vendor-neutral Decode First-Token label without triggering token redaction
+    client_high_ttft = json.loads(json.dumps(client))
+    client_high_ttft["windows"]["profiling"]["ttft_ms"]["p90"] = 2500.0
+    res_high = analyze_forensics(task, client_series=client_high_ttft, server_telemetry=srv_v16)
+    high_f = _finding(res_high, "high_ttft")
+    assert any("Decode First-Token ·" in ev for ev in high_f["evidence"])
+    assert telemetry_post.redact_manifest_payload(high_f) == high_f
+
+    # 3. Layer-3 corrupt >600s epp_ttft guard in forensics falls back gracefully, plus pd_pooled_fallback epp_processing
+    srv_corrupt = {
+        "status": "available",
+        "topology_mode": "aggregated",
+        "router": {"epp_ttft_mean_ms": {"mean": 900000.0}, "epp_processing_latency_mean_ms": {"mean": 10.0}},
+        "summary": {
+            "vllm_queue_time_mean_ms": {"mean": 5.0},
+            "vllm_prefill_time_mean_ms": {"mean": 80.0},
+            "vllm_ttft_mean_ms": {"mean": 90.0},
+            "vllm_decode_time_mean_ms": {"mean": 1000.0},
+        },
+        "series": [],
+    }
+    res_corrupt = analyze_forensics(task, client_series=client, server_telemetry=srv_corrupt)
+    assert res_corrupt["stage_latency_breakdown"]["gateway_attribution_mode"] == "unbounded_residual"
+    assert res_corrupt["stage_latency_breakdown"]["mean"]["epp_processing_ms"] == pytest.approx(10.0)
+    assert res_corrupt["stage_latency_breakdown"]["mean"]["in_cluster_routing_ms"] is None
+    assert res_corrupt["stage_latency_breakdown"]["mean"]["ttft_stage_ms"] == pytest.approx(309.439)
+
+    # 4. Aggregated v17 epp_bounded & pd_pooled_fallback with epp_processing
+    srv_agg17 = {
+        "status": "available",
+        "topology_mode": "aggregated",
+        "router": {"epp_ttft_mean_ms": {"mean": 110.0}, "epp_processing_latency_mean_ms": {"mean": 10.0}},
+        "summary": {
+            "vllm_queue_time_mean_ms": {"mean": 5.0},
+            "vllm_prefill_time_mean_ms": {"mean": 75.0},
+            "vllm_ttft_mean_ms": {"mean": 88.0},
+            "vllm_decode_time_mean_ms": {"mean": 1000.0},
+        },
+        "series": [],
+    }
+    res_agg17 = analyze_forensics(task, client_series=client, server_telemetry=srv_agg17)
+    slb_agg17 = res_agg17["stage_latency_breakdown"]
+    assert slb_agg17["gateway_attribution_mode"] == "epp_bounded"
+    assert slb_agg17["mean"]["epp_processing_ms"] == pytest.approx(10.0)
+    assert slb_agg17["mean"]["prefill_api_overhead_ms"] == pytest.approx(8.0)
+    assert slb_agg17["mean"]["in_cluster_routing_ms"] == pytest.approx(12.0)  # 110 - (10 + 5 + 75 + 8)
+    assert slb_agg17["mean"]["gateway_overhead_ms"] == pytest.approx(199.439)
+
+    srv_pooled_pd = {
+        "status": "available",
+        "topology_mode": "disaggregated",
+        "per_pod": [{"pod": "p-0", "role": "prefill"}, {"pod": "d-0", "role": "decode"}],
+        "router": {"epp_processing_latency_mean_ms": {"mean": 12.0}, "scheduler_latency_mean_ms": {"mean": 0.5}},
+        "summary": {"nixl_transfer_latency_mean_ms": {"mean": 15.0}},
+        "series": [],
+    }
+    res_pooled = analyze_forensics(task, client_series=client, server_telemetry=srv_pooled_pd)
+    assert res_pooled["stage_latency_breakdown"]["source"] == "pd_pooled_fallback"
+    m_pooled = res_pooled["stage_latency_breakdown"]["mean"]
+    assert m_pooled["epp_stage_source"] == "epp_processing"
+    assert m_pooled["epp_processing_ms"] == pytest.approx(12.0)
+    assert m_pooled["share_of_ttft_pct"]["epp_processing"] is not None
+    assert m_pooled["share_of_ttft_pct"]["epp_scheduling"] is None
+
+
+def test_build_prometheus_metrics_descriptor_profiles_mixed_and_neutral_fallback() -> None:
+    from llm_d_lens.hardware.telemetry import (
+        _DEFAULT_DEVICE_AGGREGATIONS,
+        NEUTRAL_DEVICE_METRIC_PLACEHOLDERS,
+        build_prometheus_metrics_descriptor,
+        format_device_metric_source,
+    )
+
+    intel = get_profile("intel-xpu")
+    nvidia = get_profile("nvidia")
+    assert intel is not None and nvidia is not None
+    assert intel.telemetry is not None and nvidia.telemetry is not None
+
+    # 0. format_device_metric_source respects selectors, aggregation, and scale
+    assert (
+        format_device_metric_source(intel.telemetry.device_metric_sources["utilization"])
+        == 'hw_gpu_utilization_ratio{hw_gpu_task="compute-all"} * 100'
+    )
+    assert (
+        format_device_metric_source(intel.telemetry.device_metric_sources["utilization"], aggregated=True)
+        == 'avg(hw_gpu_utilization_ratio{hw_gpu_task="compute-all"}) * 100'
+    )
+
+    # 1. Intel XPU descriptor matches c8329df1 / 1a88e5f0 contract
+    intel_desc = build_prometheus_metrics_descriptor([intel])
+    assert intel_desc == {
+        "profiles": ["intel-xpu"],
+        "device": {
+            "utilization": 'hw_gpu_utilization_ratio{hw_gpu_task="compute-all"} * 100',
+            "framebuffer_used": 'hw_memory_usage_bytes{hw_memory_location="device"}',
+            "framebuffer_free": "<device_fb_free_metric>",
+            "vram": "hw_memory_size_bytes",
+            "memory_bandwidth_utilization": "hw_memory_bandwidth_utilization_ratio * 100",
+            "memory_utilization": "hw_memory_utilization_ratio",
+            "memory_io_throughput": "hw_memory_io_rate_bytes_per_second",
+            "power": 'hw_power_watts{hw_sensor_location=~"card|"}',
+            "temperature": 'hw_temperature_celsius{hw_sensor_location=~"gpu|"}',
+            "device_info": "hw_gpu_info",
+        },
+        "device_aggregated": {
+            "utilization": 'avg(hw_gpu_utilization_ratio{hw_gpu_task="compute-all"}) * 100',
+            "framebuffer_used": 'sum(hw_memory_usage_bytes{hw_memory_location="device"})',
+            "framebuffer_free": "sum(<device_fb_free_metric>)",
+            "vram": "sum(hw_memory_size_bytes)",
+            "memory_bandwidth_utilization": "avg(hw_memory_bandwidth_utilization_ratio) * 100",
+            "memory_utilization": "avg(hw_memory_utilization_ratio)",
+            "memory_io_throughput": "sum(hw_memory_io_rate_bytes_per_second)",
+            "power": 'sum(hw_power_watts{hw_sensor_location=~"card|"})',
+            "temperature": 'avg(hw_temperature_celsius{hw_sensor_location=~"gpu|"})',
+            "device_info": "count(hw_gpu_info)",
+        },
+        "pod": {},
+    }
+
+    # 2. NVIDIA descriptor derives vram from framebuffer_used + framebuffer_free and uses first source for device_info
+    nvidia_desc = build_prometheus_metrics_descriptor([nvidia])
+    assert nvidia_desc == {
+        "profiles": ["nvidia"],
+        "device": {
+            "utilization": "DCGM_FI_DEV_GPU_UTIL",
+            "framebuffer_used": "DCGM_FI_DEV_FB_USED * 1048576",
+            "framebuffer_free": "DCGM_FI_DEV_FB_FREE * 1048576",
+            "vram": "(DCGM_FI_DEV_FB_USED + DCGM_FI_DEV_FB_FREE) * 1048576",
+            "memory_bandwidth_utilization": "DCGM_FI_PROF_DRAM_ACTIVE * 100",
+            "memory_utilization": "<device_memory_utilization_metric>",
+            "memory_io_throughput": "<device_memory_io_metric>",
+            "power": "DCGM_FI_DEV_POWER_USAGE",
+            "temperature": "DCGM_FI_DEV_GPU_TEMP",
+            "device_info": "DCGM_FI_DEV_GPU_UTIL",
+        },
+        "device_aggregated": {
+            "utilization": "avg(DCGM_FI_DEV_GPU_UTIL)",
+            "framebuffer_used": "sum(DCGM_FI_DEV_FB_USED) * 1048576",
+            "framebuffer_free": "sum(DCGM_FI_DEV_FB_FREE) * 1048576",
+            "vram": "sum(DCGM_FI_DEV_FB_USED + DCGM_FI_DEV_FB_FREE) * 1048576",
+            "memory_bandwidth_utilization": "avg(DCGM_FI_PROF_DRAM_ACTIVE) * 100",
+            "memory_utilization": "avg(<device_memory_utilization_metric>)",
+            "memory_io_throughput": "sum(<device_memory_io_metric>)",
+            "power": "sum(DCGM_FI_DEV_POWER_USAGE)",
+            "temperature": "avg(DCGM_FI_DEV_GPU_TEMP)",
+            "device_info": "count(DCGM_FI_DEV_GPU_UTIL)",
+        },
+        "pod": {
+            "gpu_cache_usage": "vllm:gpu_cache_usage_perc",
+            "gpu_memory_usage": "vllm:gpu_memory_usage_bytes",
+        },
+    }
+
+    # 3. Multi-profile mixed cluster deduplicates profiles and joins distinct expressions with " | "
+    mixed_desc = build_prometheus_metrics_descriptor([intel, nvidia, intel])
+    assert mixed_desc["profiles"] == ["intel-xpu", "nvidia"]
+    assert mixed_desc["device"]["power"] == 'hw_power_watts{hw_sensor_location=~"card|"} | DCGM_FI_DEV_POWER_USAGE'
+    assert (
+        mixed_desc["device_aggregated"]["power"]
+        == 'sum(hw_power_watts{hw_sensor_location=~"card|"}) | sum(DCGM_FI_DEV_POWER_USAGE)'
+    )
+    assert mixed_desc["device"]["device_info"] == "hw_gpu_info | DCGM_FI_DEV_GPU_UTIL"
+    assert mixed_desc["device_aggregated"]["device_info"] == "count(hw_gpu_info) | count(DCGM_FI_DEV_GPU_UTIL)"
+    assert mixed_desc["pod"] == {
+        "gpu_cache_usage": "vllm:gpu_cache_usage_perc",
+        "gpu_memory_usage": "vllm:gpu_memory_usage_bytes",
+    }
+
+    # 4. Unattributed (no profiles) emits neutral placeholders and empty pod map
+    neutral_desc = build_prometheus_metrics_descriptor([])
+    assert neutral_desc["profiles"] == []
+    assert neutral_desc["device"] == dict(NEUTRAL_DEVICE_METRIC_PLACEHOLDERS)
+    assert neutral_desc["device_aggregated"] == {
+        key: f"{_DEFAULT_DEVICE_AGGREGATIONS[key]}({placeholder})"
+        for key, placeholder in NEUTRAL_DEVICE_METRIC_PLACEHOLDERS.items()
+    }
+    assert neutral_desc["pod"] == {}
+    serialized_neutral = json.dumps(neutral_desc)
+    assert "DCGM_" not in serialized_neutral
+    assert "hw_" not in serialized_neutral
+
+    # 5. Unregistered custom fallback preserves non-placeholder strings while rejecting placeholder strings
+    custom_desc = build_prometheus_metrics_descriptor(
+        [],
+        fallback={
+            "profiles": ["custom-npu"],
+            "device": {
+                "power": "custom_npu_power_watts | <device_power_metric>",
+                "utilization": "<device_utilization_metric>",
+            },
+            "device_aggregated": {
+                "power": "sum(custom_npu_power_watts) | sum(<device_power_metric>)",
+                "framebuffer_free": "sum(<device_fb_free_metric>)",
+            },
+            "pod": {"custom_kv": "custom:kv_cache_pct"},
+        },
+    )
+    assert custom_desc["profiles"] == ["custom-npu"]
+    assert custom_desc["device"]["power"] == "custom_npu_power_watts"
+    assert custom_desc["device_aggregated"]["power"] == "sum(custom_npu_power_watts)"
+    assert custom_desc["device"]["utilization"] == "<device_utilization_metric>"
+    assert custom_desc["device_aggregated"]["framebuffer_free"] == "sum(<device_fb_free_metric>)"
+    assert custom_desc["pod"] == {"custom_kv": "custom:kv_cache_pct"}
+
+
+@pytest.mark.asyncio
+async def test_saved_run_prometheus_metrics_auto_enrichment_and_service_no_rescrape(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from llm_d_lens.hardware.telemetry import NEUTRAL_DEVICE_METRIC_PLACEHOLDERS
+    from llm_d_lens.simulation import service
+    from llm_d_lens.simulation.models import SimulationResult
+
+    # 1. sanitize_server_telemetry enriches c8329df1-style saved artifact (hardware_profiles, hardware_profile, device_telemetry.profiles)
+    saved_intel = {
+        "schema_version": telemetry_post.SERVER_TELEMETRY_SCHEMA_VERSION,
+        "status": "available",
+        "topology_mode": "aggregated",
+        "hardware_profiles": [{"id": "intel-xpu", "allocated_accelerators": 2, "models": ["Intel Arc Pro B60"]}],
+        "series": [],
+        "summary": {},
+    }
+    cleaned_intel = telemetry_post.sanitize_server_telemetry(saved_intel)
+    assert cleaned_intel is not None
+    assert cleaned_intel["prometheus_metrics"]["profiles"] == ["intel-xpu"]
+    assert cleaned_intel["prometheus_metrics"]["device"]["power"] == 'hw_power_watts{hw_sensor_location=~"card|"}'
+    assert cleaned_intel["prometheus_metrics"]["device"]["device_info"] == "hw_gpu_info"
+    assert telemetry_post.redact_manifest_payload(cleaned_intel) == cleaned_intel
+
+    cleaned_nv = telemetry_post.sanitize_server_telemetry(
+        {"status": "available", "hardware_profile": "nvidia", "series": []}
+    )
+    assert cleaned_nv is not None
+    assert cleaned_nv["prometheus_metrics"]["profiles"] == ["nvidia"]
+    assert cleaned_nv["prometheus_metrics"]["device"]["power"] == "DCGM_FI_DEV_POWER_USAGE"
+    assert cleaned_nv["prometheus_metrics"]["pod"]["gpu_cache_usage"] == "vllm:gpu_cache_usage_perc"
+
+    cleaned_dev_tel = telemetry_post.sanitize_server_telemetry(
+        {"status": "available", "device_telemetry": {"profiles": [{"id": "intel-xpu"}]}, "series": []}
+    )
+    assert cleaned_dev_tel is not None
+    assert cleaned_dev_tel["prometheus_metrics"]["profiles"] == ["intel-xpu"]
+
+    cleaned_unknown = telemetry_post.sanitize_server_telemetry(
+        {"status": "available", "hardware_profiles": [{"id": "unregistered-accel"}], "series": []}
+    )
+    assert cleaned_unknown is not None
+    assert cleaned_unknown["prometheus_metrics"]["profiles"] == []
+    assert cleaned_unknown["prometheus_metrics"]["device"] == dict(NEUTRAL_DEVICE_METRIC_PLACEHOLDERS)
+
+    # 2. _merge_observability_snapshots merges intel-xpu + nvidia into " | " joined descriptor
+    ts0 = "2026-01-01T00:00:00Z"
+    merged = telemetry_post._merge_observability_snapshots(
+        [
+            {
+                "status": "available",
+                "namespace": "ns-xpu",
+                "window": {"start": ts0, "end": "2026-01-01T00:01:00Z"},
+                "step_seconds": 5,
+                "hardware_profiles": [{"id": "intel-xpu", "allocated_accelerators": 1}],
+                "series": [{"timestamp": ts0, "running_requests": 1.0}],
+                "summary": {},
+            },
+            {
+                "status": "available",
+                "namespace": "ns-nv",
+                "window": {"start": ts0, "end": "2026-01-01T00:01:00Z"},
+                "step_seconds": 5,
+                "hardware_profiles": [{"id": "nvidia", "allocated_accelerators": 1}],
+                "series": [{"timestamp": ts0, "running_requests": 2.0}],
+                "summary": {},
+            },
+        ],
+        start_iso=ts0,
+        end_iso="2026-01-01T00:01:00Z",
+    )
+    assert merged["prometheus_metrics"]["profiles"] == ["intel-xpu", "nvidia"]
+    assert (
+        merged["prometheus_metrics"]["device"]["power"]
+        == 'hw_power_watts{hw_sensor_location=~"card|"} | DCGM_FI_DEV_POWER_USAGE'
+    )
+
+    # 2b. Merging custom-fallback snapshot with neutral-placeholder snapshot preserves custom metric
+    merged_custom_neutral = telemetry_post._merge_observability_snapshots(
+        [
+            {
+                "status": "available",
+                "namespace": "ns-custom",
+                "window": {"start": ts0, "end": "2026-01-01T00:01:00Z"},
+                "step_seconds": 5,
+                "hardware_profiles": [],
+                "prometheus_metrics": {
+                    "profiles": ["custom-npu"],
+                    "device": {"power": "custom_power_w"},
+                    "device_aggregated": {"power": "sum(custom_power_w)"},
+                    "pod": {},
+                },
+                "series": [{"timestamp": ts0, "running_requests": 1.0}],
+                "summary": {},
+            },
+            {
+                "status": "available",
+                "namespace": "ns-neutral",
+                "window": {"start": ts0, "end": "2026-01-01T00:01:00Z"},
+                "step_seconds": 5,
+                "hardware_profiles": [],
+                "prometheus_metrics": {
+                    "profiles": [],
+                    "device": {"power": "<device_power_metric>"},
+                    "device_aggregated": {"power": "sum(<device_power_metric>)"},
+                    "pod": {},
+                },
+                "series": [{"timestamp": ts0, "running_requests": 1.0}],
+                "summary": {},
+            },
+        ],
+        start_iso=ts0,
+        end_iso="2026-01-01T00:01:00Z",
+    )
+    assert merged_custom_neutral["prometheus_metrics"]["profiles"] == ["custom-npu"]
+    assert merged_custom_neutral["prometheus_metrics"]["device"]["power"] == "custom_power_w"
+    assert merged_custom_neutral["prometheus_metrics"]["device_aggregated"]["power"] == "sum(custom_power_w)"
+
+    # 3. service.py dirty-check (_without_prometheus_metrics at L939 and L2185) prevents re-scrape & disk rewrite
+    monkeypatch.setenv("LENS_DATA_DIR", str(tmp_path / "data"))
+    service.reset_service_state()
+    try:
+        task_id = "c8329df1"
+        task = _make_task(
+            task_id,
+            duration_seconds=20,
+            endpoint_mode="in-cluster",
+            endpoint_cluster_id="c-1",
+            endpoint_namespace="ns-1",
+        )
+        task_dir = service.task_root() / task_id
+        task.task_dir = str(task_dir)
+        task.result = SimulationResult(
+            run_id=task_id,
+            backend="aiperf",
+            summary={"total_requests": 2, "successful_requests": 2, "failed_requests": 0},
+            per_request=[],
+            backend_metrics={},
+            warnings=[],
+            artifacts=[],
+        )
+        report_dir = task_dir / "artifacts" / "report"
+        report_dir.mkdir(parents=True, exist_ok=True)
+        srv_file = report_dir / "server-telemetry.json"
+        raw_disk_srv = json.dumps(saved_intel)
+        srv_file.write_text(raw_disk_srv, encoding="utf-8")
+        (report_dir / "client-series.json").write_text(
+            json.dumps(
+                {
+                    "schema_version": telemetry_post.CLIENT_SERIES_SCHEMA_VERSION,
+                    "warmup_seconds": 0.0,
+                    "workload": {"total_requests": 2},
+                    "buckets": [{"t": 0.0, "rps": 1.0}],
+                    "windows": {"full": {"request_count": 2}},
+                }
+            ),
+            encoding="utf-8",
+        )
+        (report_dir / "forensics.json").write_text(
+            json.dumps(
+                {
+                    "schema_version": telemetry_post.FORENSICS_SCHEMA_VERSION,
+                    "verdict": {"code": "healthy"},
+                    "telemetry_scope": "full",
+                }
+            ),
+            encoding="utf-8",
+        )
+        await service.save_task(task)
+
+        rescrape_calls = 0
+
+        async def _forbid_rescrape(*_args, **_kwargs):
+            nonlocal rescrape_calls
+            rescrape_calls += 1
+            raise AssertionError(
+                "refresh_persisted_server_telemetry must not be called for prometheus_metrics enrichment"
+            )
+
+        monkeypatch.setattr(service, "refresh_persisted_server_telemetry", _forbid_rescrape)
+
+        telemetry_payload = await service.get_task_telemetry(task_id)
+        assert rescrape_calls == 0
+        assert telemetry_payload["server_telemetry"]["prometheus_metrics"]["profiles"] == ["intel-xpu"]
+        assert (
+            telemetry_payload["server_telemetry"]["prometheus_metrics"]["device"]["power"]
+            == 'hw_power_watts{hw_sensor_location=~"card|"}'
+        )
+        assert srv_file.read_text(encoding="utf-8") == raw_disk_srv
+
+        resolved_path, media_type, _ = await service.resolve_task_artifact(task, "server_telemetry")
+        assert resolved_path == srv_file
+        assert media_type == "application/json"
+        assert rescrape_calls == 0
+        assert srv_file.read_text(encoding="utf-8") == raw_disk_srv
+    finally:
+        service.reset_service_state()
+
+
+def test_promql_escaping_identifier_validation_and_pod_key_sanitization() -> None:
+    from llm_d_lens.hardware.models import DeviceMetricSource
+    from llm_d_lens.hardware.telemetry import (
+        build_prometheus_metrics_descriptor,
+        format_device_metric_source,
+        scoped_device_query,
+    )
+    from llm_d_lens.simulation import telemetry_live
+
+    # 1. Exact matcher values in _selector & _direct_device_queries escape \, ", \n, \r
+    evil_val = 'a\\b"c\nd\re'
+    src = DeviceMetricSource(metric="hw_power_watts", aggregation="sum", match={"sensor": evil_val})
+    q = scoped_device_query(src, aggregation="sum", match={"namespace": 'ns"evil\n'})
+    assert 'sensor="a\\\\b\\"c\\nd\\re"' in q
+    assert 'namespace="ns\\"evil\\n"' in q
+
+    nv = get_profile("nvidia")
+    assert nv is not None and nv.telemetry is not None
+    custom_sources = dict(nv.telemetry.device_metric_sources)
+    custom_sources["power"] = DeviceMetricSource(
+        metric="hw_power_watts",
+        aggregation="sum",
+        match={"sensor": evil_val},
+    )
+    custom_prof = replace(
+        nv,
+        telemetry=replace(nv.telemetry, allocation_join="extended-resource", device_metric_sources=custom_sources),
+    )
+    direct_q = telemetry_live._direct_device_queries(
+        [custom_prof],
+        ['ns"1\r\n'],
+        serving_pod_re="decode-0",
+    )["gpu_power_watts"]
+    assert 'sensor="a\\\\b\\"c\\nd\\re"' in direct_q
+    assert 'namespace="ns\\"1\\r\\n"' in direct_q
+
+    # 2. Invalid metric/label identifiers, unsupported aggregations, and non-finite scales are rejected
+    with pytest.raises(ValueError, match="metric"):
+        format_device_metric_source(DeviceMetricSource(metric="bad metric{1}"))
+    with pytest.raises(ValueError, match="label"):
+        scoped_device_query(src, aggregation="sum", match={"bad-label": "1"})
+    with pytest.raises(ValueError, match="aggregation"):
+        scoped_device_query(src, aggregation="rate")
+    with pytest.raises(ValueError, match="scale"):
+        format_device_metric_source(DeviceMetricSource(metric="hw_power_watts", scale=float("nan")))
+    with pytest.raises(ValueError, match="scale"):
+        scoped_device_query(DeviceMetricSource(metric="hw_power_watts", scale=float("inf")), aggregation="sum")
+    with pytest.raises(ValueError, match="serving_pod_re"):
+        telemetry_live._direct_device_queries([custom_prof], ["ns-1"], serving_pod_re='pod"injected')
+
+    # 3. Prototype/unsafe pod keys and oversized fallback maps are dropped on backend
+    raw_pod = {
+        "__proto__": "evil_proto",
+        "constructor": "evil_ctor",
+        "prototype": "evil_prototype",
+        "toString": "evil_toString",
+        "bad-key": "evil_dash",
+        "x" * 65: "too_long_key",
+        "valid_pod_metric": "vllm:gpu_cache_usage_perc",
+        **{f"extra_{i}": f"metric_{i}" for i in range(80)},
+    }
+    desc = build_prometheus_metrics_descriptor([], fallback={"pod": raw_pod})
+    assert "valid_pod_metric" in desc["pod"]
+    for bad in ("__proto__", "constructor", "prototype", "toString", "bad-key", "x" * 65):
+        assert bad not in desc["pod"]
+    assert len(desc["pod"]) == 64
+
+    merged_fb = telemetry_post._merge_prometheus_metrics_fallbacks(
+        [{"prometheus_metrics": {"pod": raw_pod, "device": {"power": "p_w | <device_power_metric>"}}}]
+    )
+    assert merged_fb is not None
+    assert merged_fb["device"]["power"] == "p_w"
+    assert "valid_pod_metric" in merged_fb["pod"]
+    for bad in ("__proto__", "constructor", "prototype", "toString", "bad-key"):
+        assert bad not in merged_fb["pod"]
+    assert len(merged_fb["pod"]) == 64
+
+
+def test_v17_forensics_schema_links_and_n2_pod_skew() -> None:
+    """Verify FORENSICS_SCHEMA_VERSION == 17, tab != 'bottlenecks' invariant, and N-aware pod_skew_triggered."""
+    from llm_d_lens.simulation.forensics import pod_skew_triggered
+
+    assert telemetry_post.FORENSICS_SCHEMA_VERSION == 17
+
+    # 1. Direct unit checks for N-aware pod_skew_triggered
+    assert pod_skew_triggered(1.69, 2, 0.77) is True
+    assert pod_skew_triggered(1.50, 2, 0.20) is True
+    assert pod_skew_triggered(1.49, 2, 10.0) is False
+    assert pod_skew_triggered(1.80, 2, 0.19) is False
+    assert pod_skew_triggered(1.99, 3, 10.0) is False
+    assert pod_skew_triggered(2.00, 3, 0.05) is True
+    assert pod_skew_triggered(2.00, 1, 10.0) is False
+
+    # 2. N=2 P/D run (like 1a88e5f0 prefill 84%/16% = 1.69x, total_load=0.77 >= 0.2)
+    task = _make_task("f1780001", backend_options={"ttft_slo": 1.0, "tpot_slo": 0.05})
+    client = _base_forensics_client(ttft_p90=600.0, tpot_p90=20.0, e2e_p90=1600.0)
+    client["windows"]["full"]["error_rate_pct"] = 0.5
+    srv_n2 = _pd_base_server(
+        metric_sources={"vllm_stage_latencies": "role_separated"},
+        per_pod=[
+            {"pod": "p-0", "role": "prefill", "request_rate_rps": {"mean": 0.65}},
+            {"pod": "p-1", "role": "prefill", "request_rate_rps": {"mean": 0.12}},
+            {"pod": "d-0", "role": "decode", "request_rate_rps": {"mean": 0.39}},
+            {"pod": "d-1", "role": "decode", "request_rate_rps": {"mean": 0.37}},
+        ],
+        series_points=[{"timestamp": "1970-01-01T00:16:45Z", "queue_depth": 0.0, "kv_cache_usage_percent": 30.0}],
+        role_points=[],
+        summary={"kv_cache_usage_percent": {"mean": 25.0, "max": 35.0}, "queue_depth": {"mean": 0.0}},
+    )
+    srv_n2["derived"] = {"avoided_prefill_ratio": 90.0}
+    srv_n2["summary"]["prefix_cache_hit_percent"] = {"mean": 40.0}
+    res_n2 = analyze_forensics(
+        task,
+        client_series=client,
+        server_telemetry=srv_n2,
+        sessions_summary={"followup_turn_stats": {"followup_regression_pct": 33.0}},
+    )
+    assert res_n2["schema_version"] == 17
+    assert res_n2["verdict"]["code"] == "routing_cache_miss"
+    assert res_n2["verdict"]["role"] == "prefill"
+    r7 = next(r for r in res_n2["rules_evaluated"] if r["code"] == "routing_cache_miss")
+    assert r7["triggered"] is True
+    assert r7["observed"]["skew_role"] == "prefill"
+    assert r7["observed"]["pod_skew_triggered"] is True
+    skew_f = _finding(res_n2, "pod_skew")
+    assert skew_f["tab"] == "serving"
+    assert skew_f["anchor"] == "s-pods"
+    assert skew_f["role"] == "prefill"
+    assert any("N=2" in ev for ev in skew_f["evidence"])
+    gap_f = _finding(res_n2, "cache_miss_gap")
+    assert gap_f["tab"] == "serving"
+    assert gap_f["anchor"] == "s-routing"
+    assert any("EPP Predicted:" in ev for ev in gap_f["evidence"])
+    assert any("vLLM Actual:" in ev for ev in gap_f["evidence"])
+    assert any("Follow-up regression:" in ev for ev in gap_f["evidence"])
+
+    # Low total_load (< 0.2) on N=2 must NOT trigger pod_skew
+    srv_n2_low = json.loads(json.dumps(srv_n2))
+    srv_n2_low["per_pod"][0]["request_rate_rps"]["mean"] = 0.14
+    srv_n2_low["per_pod"][1]["request_rate_rps"]["mean"] = 0.02
+    srv_n2_low["derived"] = {"avoided_prefill_ratio": 45.0}
+    res_n2_low = analyze_forensics(task, client_series=client, server_telemetry=srv_n2_low)
+    assert not any(f["code"] == "pod_skew" for f in res_n2_low["findings"])
+
+    # 3. tab != "bottlenecks" invariant across error, drift, kv_pressure, queue_wait, high_ttft, healthy
+    for f in res_n2["findings"]:
+        assert f["tab"] != "bottlenecks"
+    err_f = _finding(res_n2, "error_rate")
+    assert (err_f["tab"], err_f["anchor"]) == ("requests", "r-errors")
+
+    cli_drift = _base_forensics_client(ttft_p90=100.0, tpot_p90=15.0, e2e_p90=300.0, drift_p90=400.0)
+    res_drift = analyze_forensics(task, client_series=cli_drift, server_telemetry=None)
+    assert (_finding(res_drift, "schedule_drift")["tab"], _finding(res_drift, "schedule_drift")["anchor"]) == (
+        "requests",
+        "r-fidelity",
+    )
+    assert all(f["tab"] != "bottlenecks" for f in res_drift["findings"])
+
+    cli_ok = _base_forensics_client(ttft_p90=100.0, tpot_p90=15.0, e2e_p90=300.0)
+    res_ok = analyze_forensics(task, client_series=cli_ok, server_telemetry=None)
+    healthy_f = _finding(res_ok, "healthy")
+    assert (healthy_f["tab"], healthy_f["anchor"]) == ("overview", "o-verdict")
+
+    # kv_pressure without preemptions -> serving#s-cache; with preemptions -> serving#s-evict
+    srv_kv_no_pre = {
+        "status": "available",
+        "topology_mode": "aggregated",
+        "summary": {"kv_cache_usage_percent": {"mean": 88.0, "max": 91.0}},
+        "series": [{"timestamp": "1970-01-01T00:16:45Z", "kv_cache_usage_percent": 91.0}],
+    }
+    res_kv1 = analyze_forensics(task, client_series=cli_ok, server_telemetry=srv_kv_no_pre)
+    assert (_finding(res_kv1, "kv_pressure")["tab"], _finding(res_kv1, "kv_pressure")["anchor"]) == (
+        "serving",
+        "s-cache",
+    )
+    srv_kv_pre = {
+        "status": "available",
+        "topology_mode": "aggregated",
+        "summary": {
+            "kv_cache_usage_percent": {"mean": 88.0, "max": 91.0},
+            "vllm_preemptions_per_second": {"mean": 0.5},
+        },
+        "series": [{"timestamp": "1970-01-01T00:16:45Z", "kv_cache_usage_percent": 91.0}],
+    }
+    res_kv2 = analyze_forensics(task, client_series=cli_ok, server_telemetry=srv_kv_pre)
+    assert (_finding(res_kv2, "kv_pressure")["tab"], _finding(res_kv2, "kv_pressure")["anchor"]) == (
+        "serving",
+        "s-evict",
+    )
+
+
+def _v17_mean_pd_server(
+    *,
+    epp_ttft: float = 150.0,
+    epp_proc: float = 10.0,
+    epp_render: float = 8.0,
+    epp_sched: float = 1.0,
+    p_queue: float = 1.0,
+    p_exec: float = 80.0,
+    p_ttft: float = 90.0,
+    p_http: float = 95.0,
+    nixl_xfer: float = 15.0,
+    nixl_post: float = 1.0,
+    d_queue: float = 10.0,
+    d_prefill: float = 15.0,
+    d_ttft: float = 30.0,
+    d_decode: float = 900.0,
+    extra_summary: dict | None = None,
+    extra_derived: dict | None = None,
+) -> dict:
+    return {
+        "status": "available",
+        "topology_mode": "disaggregated",
+        "metric_sources": {"vllm_stage_latencies": "role_separated"},
+        "window": {"start": "1970-01-01T00:16:40Z", "end": "1970-01-01T00:17:40Z"},
+        "router": {
+            "epp_ttft_mean_ms": {"mean": epp_ttft},
+            "epp_processing_mean_ms": {"mean": epp_proc},
+            "epp_render_latency_mean_ms": {"mean": epp_render},
+            "scheduler_latency_mean_ms": {"mean": epp_sched},
+            "request_rate_rps": {"mean": 10.0},
+            "pd_decision_rate_rps": {"mean": 10.0},
+        },
+        "summary": {
+            "nixl_transfer_latency_mean_ms": {"mean": nixl_xfer},
+            "nixl_post_latency_mean_ms": {"mean": nixl_post},
+            "kv_cache_usage_percent": {"mean": 30.0, "max": 40.0},
+            "queue_depth": {"mean": 0.0, "max": 0.0},
+            **(extra_summary or {}),
+        },
+        "summary_by_role": {
+            "prefill": {
+                "vllm_queue_time_mean_ms": {"mean": p_queue},
+                "vllm_prefill_time_mean_ms": {"mean": p_exec},
+                "vllm_ttft_mean_ms": {"mean": p_ttft},
+                "http_request_latency_mean_ms": {"mean": p_http},
+            },
+            "decode": {
+                "vllm_queue_time_mean_ms": {"mean": d_queue},
+                "vllm_prefill_time_mean_ms": {"mean": d_prefill},
+                "vllm_ttft_mean_ms": {"mean": d_ttft},
+                "vllm_decode_time_mean_ms": {"mean": d_decode},
+            },
+        },
+        "ttft_window_summary": {
+            "source": "prometheus_counter_delta",
+            "window": {
+                "start": "1970-01-01T00:16:50Z",
+                "end": "1970-01-01T00:17:40Z",
+                "warmup_seconds": 0.0,
+                "duration_seconds": 60.0,
+            },
+            "alpha": 1.0,
+            "means_ms": {
+                "epp_ttft": epp_ttft,
+                "epp_processing": epp_proc,
+                "epp_render": epp_render,
+                "epp_scheduler": epp_sched,
+                "prefill_queue": p_queue,
+                "prefill_exec": p_exec,
+                "prefill_ttft": p_ttft,
+                "prefill_http": p_http,
+                "nixl_xfer": nixl_xfer,
+                "nixl_post": nixl_post,
+                "decode_ttft": d_ttft,
+            },
+            "counts": {"epp_ttft": 100.0},
+            "quantiles_ms": {},
+        },
+        "derived": extra_derived or {},
+        "series": [],
+    }
+
+
+def test_v17_breakdown_share_rules_dedup_and_verdict_reconciliation() -> None:
+    """Verify all 11 v17 breakdown rules, dual gates, noise floors, dedup, sort order, and verdict reconciliation."""
+    task = _make_task("f1780002", backend_options={"ttft_slo": 1.0, "tpot_slo": 0.05})
+
+    # 1. ttft_gateway_overhead critical (epp_bounded) + healthy verdict reconciliation
+    cli_gw = _base_forensics_client(ttft_p90=600.0, tpot_p90=20.0, e2e_p90=1600.0)
+    cli_gw["windows"]["full"]["ttft_ms"] = {"avg": 310.0, "p50": 290.0, "p90": 600.0}
+    cli_gw["windows"]["full"]["e2e_ms"] = {"avg": 1300.0, "p50": 1100.0, "p90": 1600.0}
+    srv_gw = _v17_mean_pd_server(epp_ttft=190.0)  # gateway = 310 - 190 = 120ms (38.7% >= 35% & >= 30ms)
+    res_gw = analyze_forensics(task, client_series=cli_gw, server_telemetry=srv_gw)
+    gw_f = _finding(res_gw, "ttft_gateway_overhead")
+    assert gw_f["severity"] == "critical"
+    assert (gw_f["tab"], gw_f["anchor"]) == ("serving", "s-ttft-decomp")
+    assert res_gw["findings"][0]["code"] == "ttft_gateway_overhead"
+    assert res_gw["verdict"]["code"] == "healthy"  # 8-rule contract preserved
+    assert res_gw["verdict"]["severity"] == "critical"
+    assert res_gw["verdict"]["label"] == "Gateway & Network Bound"
+
+    # Unbounded residual mode caps ttft_gateway_overhead at warning
+    srv_unb = _v17_mean_pd_server()
+    srv_unb["router"] = {}
+    del srv_unb["ttft_window_summary"]
+    res_unb = analyze_forensics(task, client_series=cli_gw, server_telemetry=srv_unb)
+    gw_unb = _finding(res_unb, "ttft_gateway_overhead")
+    assert gw_unb["severity"] == "warning"
+
+    # Dedup: high_ttft with dominant gateway_overhead suppresses ttft_gateway_overhead
+    cli_high_gw = _base_forensics_client(ttft_p90=1500.0, tpot_p90=20.0, e2e_p90=2000.0)
+    cli_high_gw["windows"]["full"]["ttft_ms"] = {"avg": 500.0, "p50": 480.0, "p90": 1500.0}
+    cli_high_gw["windows"]["full"]["e2e_ms"] = {"avg": 1500.0, "p50": 1400.0, "p90": 2000.0}
+    srv_high_gw = _v17_mean_pd_server(epp_ttft=190.0)  # gateway = 310 / 500 = 62%
+    res_high_gw = analyze_forensics(task, client_series=cli_high_gw, server_telemetry=srv_high_gw)
+    assert any(f["code"] == "high_ttft" for f in res_high_gw["findings"])
+    assert not any(f["code"] == "ttft_gateway_overhead" for f in res_high_gw["findings"])
+
+    # 2. ttft_epp_overhead with render sub-stage pinpointing
+    cli_epp = _base_forensics_client(ttft_p90=400.0, tpot_p90=20.0, e2e_p90=1200.0)
+    cli_epp["windows"]["full"]["ttft_ms"] = {"avg": 200.0, "p50": 190.0, "p90": 400.0}
+    cli_epp["windows"]["full"]["e2e_ms"] = {"avg": 1000.0, "p50": 950.0, "p90": 1200.0}
+    srv_epp = _v17_mean_pd_server(epp_ttft=190.0, epp_proc=70.0, epp_render=62.0, epp_sched=4.0)
+    res_epp = analyze_forensics(task, client_series=cli_epp, server_telemetry=srv_epp)
+    epp_f = _finding(res_epp, "ttft_epp_overhead")
+    assert epp_f["severity"] == "critical"  # 70/200 = 35% >= 30% & >= 30ms
+    assert "EPP Render" in epp_f["description"]
+    assert (epp_f["tab"], epp_f["anchor"]) == ("serving", "s-ttft-decomp")
+
+    # 3. ttft_in_cluster_routing & ttft_prefill_api_overhead
+    srv_ic_api = _v17_mean_pd_server(
+        epp_ttft=195.0,
+        epp_proc=5.0,
+        epp_render=3.0,
+        epp_sched=1.0,
+        p_exec=30.0,
+        p_ttft=80.0,  # prefill_api = 80 - (1 + 30) = 49ms (24.5%) + http 5ms -> 54ms
+        p_http=85.0,
+        nixl_xfer=10.0,
+        d_ttft=25.0,
+    )
+    # in_cluster_routing = 195 - 5 - 85 - 10 - 25 = 70ms (35% >= 30% & >= 30ms)
+    res_ic_api = analyze_forensics(task, client_series=cli_epp, server_telemetry=srv_ic_api)
+    ic_f = _finding(res_ic_api, "ttft_in_cluster_routing")
+    assert ic_f["severity"] == "critical"
+    assert (ic_f["tab"], ic_f["anchor"]) == ("serving", "s-ttft-decomp")
+    api_f = _finding(res_ic_api, "ttft_prefill_api_overhead")
+    assert api_f["severity"] == "warning"
+    assert api_f["role"] == "prefill"
+    assert any("IPC / Tokenizer / Parse" in ev for ev in api_f["evidence"])
+
+    # 4. ttft_kv_transfer_share -> transfer#dt-nixl (when NIXL transport is healthy, deduped when nixl_* fires)
+    srv_kv_tr = _v17_mean_pd_server(
+        epp_ttft=195.0,
+        epp_proc=5.0,
+        p_exec=40.0,
+        p_ttft=42.0,
+        p_http=43.0,
+        nixl_xfer=90.0,  # 90 / 200 = 45% >= 40% & >= 50ms (bounded by d_ttft)
+        nixl_post=4.0,
+        d_ttft=120.0,
+        extra_summary={
+            "nixl_transfer_bytes_per_second": {"mean": 4e9, "max": 5e9},
+            "nixl_transfer_rate_rps": {"mean": 20.0},
+            "network_transmit_bytes_per_second": {"mean": 4.2e9},
+        },
+    )
+    res_kv_tr = analyze_forensics(task, client_series=cli_epp, server_telemetry=srv_kv_tr)
+    kv_tr_f = _finding(res_kv_tr, "ttft_kv_transfer_share")
+    assert kv_tr_f["severity"] == "critical"
+    assert (kv_tr_f["tab"], kv_tr_f["anchor"]) == ("transfer", "dt-nixl")
+    assert kv_tr_f["role"] == "both"
+    assert any("NIXL Post-Transfer" in ev for ev in kv_tr_f["evidence"])
+
+    # Dedup: when nixl_backpressure fires, ttft_kv_transfer_share is suppressed
+    srv_kv_dedup = _v17_mean_pd_server(
+        epp_ttft=195.0,
+        epp_proc=5.0,
+        p_exec=40.0,
+        p_ttft=42.0,
+        p_http=43.0,
+        nixl_xfer=90.0,
+        nixl_post=4.0,
+        d_ttft=120.0,
+        extra_summary={
+            "nixl_transfer_bytes_per_second": {"mean": 4e9, "max": 5e9},
+            "nixl_transfer_rate_rps": {"mean": 20.0},
+            "nixl_failed_transfer_rate_rps": {"mean": 0.5},
+        },
+    )
+    res_kv_dedup = analyze_forensics(task, client_series=cli_epp, server_telemetry=srv_kv_dedup)
+    assert any(f["code"].startswith("nixl_") for f in res_kv_dedup["findings"])
+    assert not any(f["code"] == "ttft_kv_transfer_share" for f in res_kv_dedup["findings"])
+
+    # 5. ttft_decode_handoff: primary pure non-compute (decode_queue + nixl_post)
+    # Healthy at 12.3% (like 1a88e5f0) even if decode_ttft_step is ~21%
+    cli_1a = _base_forensics_client(ttft_p90=600.0, tpot_p90=20.0, e2e_p90=1600.0)
+    cli_1a["windows"]["full"]["ttft_ms"] = {"avg": 310.0, "p50": 290.0, "p90": 600.0}
+    cli_1a["windows"]["full"]["e2e_ms"] = {"avg": 1300.0, "p50": 1100.0, "p90": 1600.0}
+    srv_healthy_handoff = _v17_mean_pd_server(epp_ttft=300.0, d_queue=37.0, d_prefill=25.0, nixl_post=1.0, d_ttft=63.0)
+    res_hh = analyze_forensics(task, client_series=cli_1a, server_telemetry=srv_healthy_handoff)
+    assert not any(f["code"] == "ttft_decode_handoff" for f in res_hh["findings"])
+
+    # Critical handoff when decode_queue + nixl_post >= 35% & >= 60ms (without tripping ttft_queue_share)
+    srv_bad_handoff = _v17_mean_pd_server(
+        epp_ttft=195.0, d_queue=20.0, d_prefill=5.0, nixl_post=55.0, d_ttft=95.0, nixl_xfer=15.0
+    )
+    res_bh = analyze_forensics(task, client_series=cli_epp, server_telemetry=srv_bad_handoff)
+    bh_f = _finding(res_bh, "ttft_decode_handoff")
+    assert bh_f["severity"] == "critical"  # (20+55)/200 = 37.5% >= 35% & 75ms >= 60ms
+    assert bh_f["role"] == "decode"
+    assert (bh_f["tab"], bh_f["anchor"]) == ("serving", "s-ttft-decomp")
+
+    # Dedup: when ttft_queue_share fires with role="decode", ttft_decode_handoff is suppressed
+    srv_q_dec_dedup = _v17_mean_pd_server(epp_ttft=195.0, d_queue=75.0, d_prefill=5.0, nixl_post=5.0, d_ttft=85.0)
+    res_q_dec = analyze_forensics(task, client_series=cli_epp, server_telemetry=srv_q_dec_dedup)
+    assert any(f["code"] == "ttft_queue_share" and f.get("role") == "decode" for f in res_q_dec["findings"])
+    assert not any(f["code"] == "ttft_decode_handoff" for f in res_q_dec["findings"])
+
+    # 6. ttft_queue_share quantile fallback guard (<300ms histogram floor does not fire) vs additive mean (>=20ms)
+    cli_q_mean = _base_forensics_client(ttft_p90=300.0, tpot_p90=20.0, e2e_p90=900.0)
+    cli_q_mean["windows"]["full"]["ttft_ms"] = {"avg": 120.0, "p50": 110.0, "p90": 300.0}
+    cli_q_mean["windows"]["full"]["e2e_ms"] = {"avg": 800.0, "p50": 750.0, "p90": 900.0}
+    srv_q_mean = {
+        "status": "available",
+        "topology_mode": "aggregated",
+        "summary": {
+            "vllm_queue_time_mean_ms": {"mean": 40.0},  # 40/120 = 33.3% >= 25% & >= 20ms
+            "vllm_prefill_time_mean_ms": {"mean": 75.0},
+            "vllm_decode_time_mean_ms": {"mean": 680.0},
+            "vllm_ttft_mean_ms": {"mean": 115.0},
+            "queue_depth": {"mean": 0.0, "max": 0.0},
+            "kv_cache_usage_percent": {"mean": 30.0, "max": 35.0},
+        },
+        "series": [],
+    }
+    res_qm = analyze_forensics(task, client_series=cli_q_mean, server_telemetry=srv_q_mean)
+    qm_f = _finding(res_qm, "ttft_queue_share")
+    assert qm_f["severity"] == "warning"
+    assert (qm_f["tab"], qm_f["anchor"]) == ("serving", "s-ttft-decomp")
+
+    # 7. e2e_client_gateway_overhead (post-TTFT egress stall when ttft_gateway_overhead < 0.70 * e2e_oh)
+    cli_egress = _base_forensics_client(ttft_p90=300.0, tpot_p90=20.0, e2e_p90=1800.0)
+    cli_egress["windows"]["full"]["ttft_ms"] = {"avg": 150.0, "p50": 140.0, "p90": 300.0}
+    cli_egress["windows"]["full"]["e2e_ms"] = {"avg": 1500.0, "p50": 1400.0, "p90": 1800.0}
+    srv_egress = {
+        "status": "available",
+        "topology_mode": "aggregated",
+        "summary": {
+            "vllm_queue_time_mean_ms": {"mean": 5.0},
+            "vllm_prefill_time_mean_ms": {"mean": 135.0},
+            "vllm_decode_time_mean_ms": {"mean": 800.0},
+            "vllm_ttft_mean_ms": {"mean": 140.0},
+            "vllm_e2e_mean_ms": {"mean": 940.0},  # e2e_oh = 1500 - 940 = 560ms (37.3% >= 35% & >= 250ms)
+            "queue_depth": {"mean": 0.0, "max": 0.0},
+            "kv_cache_usage_percent": {"mean": 30.0, "max": 35.0},
+        },
+        "series": [],
+    }
+    res_eg = analyze_forensics(task, client_series=cli_egress, server_telemetry=srv_egress)
+    eg_f = _finding(res_eg, "e2e_client_gateway_overhead")
+    assert eg_f["severity"] == "critical"
+    assert (eg_f["tab"], eg_f["anchor"]) == ("serving", "s-latency")
+
+    # 8. e2e_non_compute_overhead catch-all (each individual stage < threshold, cumulative >= 30% & >= 200ms)
+    cli_nc = _base_forensics_client(ttft_p90=500.0, tpot_p90=20.0, e2e_p90=1100.0)
+    cli_nc["windows"]["full"]["ttft_ms"] = {"avg": 300.0, "p50": 290.0, "p90": 500.0}
+    cli_nc["windows"]["full"]["e2e_ms"] = {"avg": 700.0, "p50": 680.0, "p90": 1100.0}
+    # Each TTFT stage is < 15-20% individually (45+40+40+40+40+2 = 207ms out of ~660ms E2E >= 30% & >= 200ms)
+    srv_nc = _v17_mean_pd_server(
+        epp_ttft=255.0,  # gw = 45 (15.0% < 20%)
+        epp_proc=40.0,  # 13.3% < 15%
+        epp_render=35.0,
+        epp_sched=5.0,
+        p_queue=2.0,
+        p_exec=50.0,
+        p_ttft=90.0,  # prefill_api = 38 (12.7% < 15%)
+        p_http=92.0,
+        nixl_xfer=40.0,  # 13.3% < 25%
+        nixl_post=1.0,
+        d_queue=10.0,
+        d_prefill=20.0,
+        d_ttft=83.0,  # in_cluster = 255 - 40 - 92 - 83 = 40 (13.3% < 15%), decode_ttft_step = 43 (14.3%)
+        d_decode=350.0,
+        extra_summary={
+            "nixl_transfer_bytes_per_second": {"mean": 4e9, "max": 5e9},
+            "nixl_transfer_rate_rps": {"mean": 20.0},
+            "network_transmit_bytes_per_second": {"mean": 4.2e9},
+        },
+    )
+    res_nc = analyze_forensics(task, client_series=cli_nc, server_telemetry=srv_nc)
+    nc_f = _finding(res_nc, "e2e_non_compute_overhead")
+    assert nc_f["severity"] == "warning"
+    assert (nc_f["tab"], nc_f["anchor"]) == ("serving", "s-latency")
+
+    # 9. recomputed_prefix_waste: primary tok/s + token_flow fallback + noise floor guard
+    srv_recomp = _v17_mean_pd_server(
+        epp_ttft=295.0,
+        extra_summary={"engine_prompt_recomputed_tps": {"mean": 200.0}, "input_token_rate_tps": {"mean": 1000.0}},
+    )
+    srv_recomp["summary_by_role"]["prefill"]["engine_prompt_recomputed_tps"] = {"mean": 200.0}
+    srv_recomp["summary_by_role"]["prefill"]["input_token_rate_tps"] = {"mean": 1000.0}
+    res_recomp = analyze_forensics(task, client_series=cli_1a, server_telemetry=srv_recomp)
+    rc_f = _finding(res_recomp, "recomputed_prefix_waste")
+    assert rc_f["severity"] == "warning"  # 20% >= 15%
+    assert rc_f["role"] == "prefill"
+    assert (rc_f["tab"], rc_f["anchor"]) == ("serving", "s-kvreuse")
+
+    srv_recomp_tf = _v17_mean_pd_server(
+        epp_ttft=295.0,
+        extra_derived={"token_flow": {"recomputed_pct": 35.0, "recomputed_tokens": 15000, "sent_tokens": 42000}},
+    )
+    res_recomp_tf = analyze_forensics(task, client_series=cli_1a, server_telemetry=srv_recomp_tf)
+    rc_tf_f = _finding(res_recomp_tf, "recomputed_prefix_waste")
+    assert rc_tf_f["severity"] == "critical"  # 35% >= 30%
+
+    # 10. kv_offload_overhead: duty / lookup P95 / CPU KV peak (suppressed if kv_pressure fired)
+    srv_off = _v17_mean_pd_server(
+        epp_ttft=295.0,
+        extra_summary={
+            "kv_offload_time_seconds_per_second": {"mean": 0.45},
+            "kv_offload_bytes_per_second": {"mean": 80 * 1024 * 1024},
+            "kv_offload_lookup_latency_p95_ms": {"mean": 120.0},
+            "cpu_cache_usage_percent": {"max": 95.0},
+        },
+    )
+    res_off = analyze_forensics(task, client_series=cli_1a, server_telemetry=srv_off)
+    off_f = _finding(res_off, "kv_offload_overhead")
+    assert off_f["severity"] == "critical"
+    assert (off_f["tab"], off_f["anchor"]) == ("transfer", "dt-offload")
+
+    # CPU KV peak alone is suppressed when kv_pressure fires
+    srv_off_sup = _v17_mean_pd_server(
+        epp_ttft=295.0,
+        extra_summary={
+            "kv_cache_usage_percent": {"mean": 92.0, "max": 96.0},
+            "cpu_cache_usage_percent": {"max": 95.0},
+        },
+    )
+    res_off_sup = analyze_forensics(task, client_series=cli_1a, server_telemetry=srv_off_sup)
+    assert any(f["code"] == "kv_pressure" for f in res_off_sup["findings"])
+    assert not any(f["code"] == "kv_offload_overhead" for f in res_off_sup["findings"])
+
+    # 11. Non-healthy warning verdict escalates to critical when critical breakdown finding fires
+    cli_err_warn = _base_forensics_client(ttft_p90=600.0, tpot_p90=20.0, e2e_p90=1600.0)
+    cli_err_warn["windows"]["full"]["error_rate_pct"] = 0.5
+    cli_err_warn["windows"]["full"]["ttft_ms"] = {"avg": 310.0, "p50": 290.0, "p90": 600.0}
+    cli_err_warn["windows"]["full"]["e2e_ms"] = {"avg": 1300.0, "p50": 1100.0, "p90": 1600.0}
+    srv_skew_crit = _v17_mean_pd_server(epp_ttft=190.0)
+    srv_skew_crit["per_pod"] = [
+        {"pod": "p-0", "role": "prefill", "request_rate_rps": {"mean": 0.8}},
+        {"pod": "p-1", "role": "prefill", "request_rate_rps": {"mean": 0.1}},
+    ]
+    res_esc = analyze_forensics(task, client_series=cli_err_warn, server_telemetry=srv_skew_crit)
+    assert res_esc["verdict"]["code"] == "routing_cache_miss"
+    assert res_esc["verdict"]["severity"] == "critical"
+    assert [f["severity"] for f in res_esc["findings"]][:2] == ["critical", "warning"]
+
+
+@pytest.mark.asyncio
+async def test_prometheus_kv_capacity_labels_gauges_and_zero_k8s_calls(monkeypatch) -> None:
+    """Prometheus layer parses KV offload labels/gauges, marks active flags, and skips K8s API."""
+    gib = 1024**3
+
+    # 1. vllm:cache_config_info labels: cpu_bytes_to_use, disk_bytes_to_use, nvme_bytes_to_use, kv_offloading_size, kv_offloading_backend
+    snap = profiling_service._cache_config_snapshot(
+        [
+            {
+                "metric": {
+                    "pod": "vllm-p-0",
+                    "engine": "0",
+                    "block_size": "64",
+                    "num_gpu_blocks": "100",
+                    "cpu_bytes_to_use": str(8 * gib),
+                    "disk_bytes_to_use": str(16 * gib),
+                    "kv_offloading_backend": "native",
+                }
+            },
+            {
+                "metric": {
+                    "pod": "vllm-d-0",
+                    "engine": "0",
+                    "block_size": "64",
+                    "num_gpu_blocks": "100",
+                    "kv_offloading_size": "4",
+                    "nvme_bytes_to_use": str(8 * gib),
+                    "kv_offloading_backend": "none",
+                }
+            },
+            {
+                "metric": {
+                    "pod": "vllm-d-1",
+                    "engine": "0",
+                    "kv_offloading_size": str(2 * gib),
+                }
+            },
+        ]
+    )
+    assert snap["cpu_capacity_bytes"] == (8 + 4 + 2) * gib
+    assert snap["nvme_capacity_bytes"] == 24 * gib
+    assert snap["disk_capacity_bytes"] == 24 * gib
+    assert snap["host_kv_configured"] is True
+    assert snap["nvme_kv_configured"] is True
+
+    # Non-empty kv_offloading_backend alone sets host_kv_configured without bytes; "none"/"null" does not
+    backend_only = profiling_service._cache_config_snapshot(
+        [{"metric": {"pod": "vllm-0", "engine": "0", "kv_offloading_backend": "native"}}]
+    )
+    assert backend_only["host_kv_configured"] is True
+    backend_none = profiling_service._cache_config_snapshot(
+        [{"metric": {"pod": "vllm-0", "engine": "0", "kv_offloading_backend": "none", "block_size": "64"}}]
+    )
+    assert "host_kv_configured" not in backend_none
+
+    # 2. prometheus_only_observability() makes zero K8s API calls and collects LMCache / vLLM capacity gauges
+    async def fail_if_k8s_called(*_args, **_kwargs):
+        raise AssertionError("Kubernetes API must never be called under prometheus_only_observability()")
+
+    monkeypatch.setattr(profiling_service, "list_resources", fail_if_k8s_called)
+    monkeypatch.setattr(
+        profiling_service,
+        "_prometheus_endpoint",
+        AsyncMock(return_value=PrometheusEndpoint(base_url="http://127.0.0.1:9090", source="explicit_url")),
+    )
+
+    async def fake_range(_client, promql, _start, _end, _step):
+        if "vllm:cache_config_info" in promql:
+            return [
+                {
+                    "metric": {
+                        "pod": "vllm-0",
+                        "engine": "0",
+                        "block_size": "64",
+                        "num_gpu_blocks": "200",
+                        "kv_offloading_backend": "native",
+                    },
+                    "values": [[1000, "1"]],
+                }
+            ]
+        if "lmcache:local_cpu_max_bytes" in promql and "clamp_min" not in promql:
+            return [
+                {"metric": {"pod": "vllm-0", "engine": "0"}, "values": [[1000, str(8 * gib)]]},
+                {"metric": {"pod": "vllm-1", "engine": "0"}, "values": [[1000, str(8 * gib)]]},
+                {"metric": {"pod": "my-epp-0", "engine": "0"}, "values": [[1000, str(99 * gib)]]},
+            ]
+        if "lmcache:local_disk_max_bytes" in promql and "clamp_min" not in promql:
+            return [{"metric": {"pod": "vllm-0", "engine": "0"}, "values": [[1000, str(32 * gib)]]}]
+        if "vllm:kv_offload_cpu_bytes_capacity" in promql or "vllm:cpu_kv_cache_capacity_bytes" in promql:
+            raise RuntimeError("absent gauge")
+        if "vllm:cpu_cache_usage_perc" in promql:
+            return [{"metric": {"pod": "vllm-0"}, "values": [[1000, "0.095"], [1005, "0.095"]]}]
+        if "vllm:kv_offload_total_bytes_total" in promql and "GPU_to_" in promql:
+            return [{"metric": {}, "values": [[1000, "1048576"], [1005, "1048576"]]}]
+        if "vllm:request_success_total" in promql and "finished_reason" not in promql:
+            return [{"metric": {"pod": "vllm-0"}, "values": [[1000, "5"], [1005, "5"]]}]
+        return []
+
+    monkeypatch.setattr(profiling_service, "_query_range", fake_range)
+    monkeypatch.setattr(profiling_service, "_query", AsyncMock(return_value=[]))
+
+    with profiling_service.prometheus_only_observability():
+        obs = await profiling_service.collect_namespace_observability(
+            "cluster-1",
+            "ns-kv",
+            "1970-01-01T00:16:40Z",
+            "1970-01-01T00:17:40Z",
+        )
+
+    cc = obs["cache_config"]
+    assert cc["cpu_capacity_bytes"] == 16 * gib
+    assert cc["nvme_capacity_bytes"] == 32 * gib
+    assert cc["disk_capacity_bytes"] == 32 * gib
+    assert cc["host_kv_configured"] is True
+    assert cc["nvme_kv_configured"] is True
+
+
+def test_local_manifest_kv_capacity_enrichment_multiconnector_and_idempotency(monkeypatch) -> None:
+    """Local DB manifest enrichment resolves MultiConnector CPU offload, replicas, tokens, and idempotency."""
+    import contextlib
+
+    import yaml
+
+    gib = 1024**3
+    disagg_manifest = {
+        "apiVersion": "disaggregatedset.x-k8s.io/v1",
+        "kind": "DisaggregatedSet",
+        "metadata": {"name": "pd-disagg-xpu"},
+        "spec": {
+            "slices": 1,
+            "roles": [
+                {
+                    "name": "prefill",
+                    "spec": {
+                        "replicas": 2,
+                        "leaderWorkerTemplate": {
+                            "size": 1,
+                            "workerTemplate": {
+                                "metadata": {"labels": {"llm-d.ai/role": "prefill"}},
+                                "spec": {
+                                    "initContainers": [
+                                        {
+                                            "name": "lens-kv-connector-check",
+                                            "args": [
+                                                json.dumps(
+                                                    {
+                                                        "kv_connector": "MultiConnector",
+                                                        "kv_connector_extra_config": {
+                                                            "connectors": [
+                                                                {"kv_connector": "NixlConnector"},
+                                                                {
+                                                                    "kv_connector": "OffloadingConnector",
+                                                                    "kv_connector_extra_config": {
+                                                                        "cpu_bytes_to_use": 8 * gib
+                                                                    },
+                                                                },
+                                                            ]
+                                                        },
+                                                    }
+                                                )
+                                            ],
+                                        }
+                                    ],
+                                    "containers": [
+                                        {
+                                            "name": "modelserver",
+                                            "command": ["vllm", "serve"],
+                                            "args": [
+                                                "Qwen/Qwen3-0.6B",
+                                                "--kv-transfer-config",
+                                                json.dumps(
+                                                    {
+                                                        "kv_connector": "MultiConnector",
+                                                        "kv_role": "kv_producer",
+                                                        "kv_connector_extra_config": {
+                                                            "connectors": [
+                                                                {"kv_connector": "NixlConnector"},
+                                                                {
+                                                                    "kv_connector": "OffloadingConnector",
+                                                                    "kv_role": "kv_both",
+                                                                    "kv_connector_extra_config": {
+                                                                        "cpu_bytes_to_use": 8 * gib
+                                                                    },
+                                                                },
+                                                            ]
+                                                        },
+                                                    }
+                                                ),
+                                            ],
+                                        }
+                                    ],
+                                },
+                            },
+                        },
+                    },
+                },
+                {
+                    "name": "decode",
+                    "spec": {
+                        "replicas": 2,
+                        "leaderWorkerTemplate": {
+                            "size": 1,
+                            "workerTemplate": {
+                                "metadata": {"labels": {"llm-d.ai/role": "decode"}},
+                                "spec": {
+                                    "containers": [
+                                        {
+                                            "name": "modelserver",
+                                            "command": ["vllm", "serve"],
+                                            "args": [
+                                                "Qwen/Qwen3-0.6B",
+                                                "--kv-transfer-config",
+                                                json.dumps(
+                                                    {
+                                                        "kv_connector": "MultiConnector",
+                                                        "kv_role": "kv_consumer",
+                                                        "kv_connector_extra_config": {
+                                                            "connectors": [
+                                                                {"kv_connector": "NixlConnector"},
+                                                                {
+                                                                    "kv_connector": "OffloadingConnector",
+                                                                    "kv_role": "kv_both",
+                                                                    "kv_connector_extra_config": {
+                                                                        "cpu_bytes_to_use": 8 * gib
+                                                                    },
+                                                                },
+                                                            ]
+                                                        },
+                                                    }
+                                                ),
+                                            ],
+                                        }
+                                    ]
+                                },
+                            },
+                        },
+                    },
+                },
+            ],
+        },
+    }
+    epp_manifest = {
+        "apiVersion": "apps/v1",
+        "kind": "Deployment",
+        "metadata": {"name": "pd-disaggregation-epp"},
+        "spec": {
+            "replicas": 1,
+            "template": {
+                "metadata": {"labels": {"llm-d.ai/igw-mode": "llm-d-router-gateway"}},
+                "spec": {"containers": [{"name": "epp", "args": ["--kv-offloading-size=99"]}]},
+            },
+        },
+    }
+    rendered_yaml = yaml.safe_dump_all([disagg_manifest, epp_manifest], sort_keys=False)
+    artifact_json = json.dumps({"officialGuide": {"renderedManifest": rendered_yaml}})
+
+    fake_member = SimpleNamespace(
+        group_id="msg-3c5ffe88f958",
+        execution_id="exec-043578fb",
+        cluster_id="91924cf1",
+        target_namespace="llmd-ns",
+        status="active",
+        weight=1,
+    )
+    fake_job = SimpleNamespace(
+        id="job-1",
+        evidence_id="exec-043578fb",
+        create_request_provenance={"target_namespace": "llmd-ns", "deployment_name": "qwen-deploy"},
+        create_request_configuration_artifacts=[{"kind": "configuration-manifest", "content": artifact_json}],
+    )
+
+    class _FakeScalarResult:
+        def __init__(self, rows):
+            self._rows = rows
+
+        def all(self):
+            return list(self._rows)
+
+    class _FakeSession:
+        def scalars(self, stmt):
+            sql_text = str(stmt)
+            if "model_service_members" in sql_text:
+                return _FakeScalarResult([fake_member])
+            if "deployment_jobs" in sql_text:
+                return _FakeScalarResult([fake_job])
+            return _FakeScalarResult([])
+
+    @contextlib.contextmanager
+    def fake_session_factory():
+        yield _FakeSession()
+
+    task = _make_task(
+        "c8329df1",
+        endpoint_mode="deployment",
+        endpoint_cluster_id="91924cf1",
+        endpoint_namespace="llmd-ns",
+        model_service_group_id="msg-3c5ffe88f958",
+    )
+    server_tel = {
+        "status": "available",
+        "topology_mode": "disaggregated",
+        "namespace": "llmd-ns",
+        "summary": {
+            "cpu_cache_usage_percent": {"mean": 0.14, "max": 5.96},
+            "kv_offload_bytes_per_second": {"mean": 4e8, "max": 9.72e8},
+        },
+        "per_pod": [
+            {"pod": "pd-disagg-xpu-0-041463b9-prefill-7566c5f4cc-p62tg", "role": "prefill", "namespace": "llmd-ns"},
+            {"pod": "pd-disagg-xpu-0-041463b9-prefill-7566c5f4cc-bq5fq", "role": "prefill", "namespace": "llmd-ns"},
+            {"pod": "pd-disagg-xpu-0-041463b9-decode-7d585b496-lqgv8", "role": "decode", "namespace": "llmd-ns"},
+            {"pod": "pd-disagg-xpu-0-041463b9-decode-7d585b496-dkjkm", "role": "decode", "namespace": "llmd-ns"},
+            {"pod": "pd-disaggregation-epp-56745d874f-rr64f", "role": "epp", "namespace": "llmd-ns"},
+        ],
+        "cache_config": {
+            "source": "vllm:cache_config_info",
+            "block_size": 64,
+            "hbm_capacity_tokens": 693504,
+            "effective_capacity_tokens": 693504,
+            "num_gpu_blocks": 10836,
+        },
+        "derived": {"hbm_capacity_tokens": 693504, "effective_capacity_tokens": 693504},
+    }
+
+    enriched = telemetry_post.enrich_cache_config_from_local_deployment(
+        server_tel,
+        task,
+        session_factory=fake_session_factory,
+    )
+    cc = enriched["cache_config"]
+    assert cc["cpu_capacity_bytes"] == 32 * gib
+    assert cc["cpu_capacity_per_replica_bytes"] == 8 * gib
+    assert cc["cpu_capacity_replica_count"] == 4
+    assert cc["cpu_capacity_source"] == "local_deployment_manifest"
+    assert cc["host_kv_configured"] is True
+    assert cc["nvme_capacity_bytes"] == 0
+    assert cc["disk_capacity_bytes"] == 0
+    assert cc["nvme_kv_configured"] is False
+    assert cc["effective_capacity_tokens"] == 693504
+
+    # Calling again is completely idempotent and skips redundant DB work
+    called = {"count": 0}
+
+    @contextlib.contextmanager
+    def counting_session_factory():
+        called["count"] += 1
+        yield _FakeSession()
+
+    enriched_again = telemetry_post.enrich_cache_config_from_local_deployment(
+        enriched,
+        task,
+        session_factory=counting_session_factory,
+    )
+    assert called["count"] == 0
+    assert enriched_again["cache_config"] == cc
+
+    # Fallback by pod prefix + Deployment flags (--cpu-offload-gb, --swap-space, --kv-offloading-size, LMCACHE_*)
+    # plus exact hbm_capacity_bytes -> cpu_capacity_tokens & idempotent effective_capacity_tokens
+    dep_yaml = yaml.safe_dump(
+        {
+            "apiVersion": "apps/v1",
+            "kind": "Deployment",
+            "metadata": {"name": "vllm-offload-app"},
+            "spec": {
+                "replicas": 2,
+                "template": {
+                    "spec": {
+                        "containers": [
+                            {
+                                "name": "vllm",
+                                "command": ["/bin/sh", "-c"],
+                                "args": ["exec vllm serve m --cpu-offload-gb 4 --swap-space=2 --kv-offloading-size 2"],
+                                "env": [
+                                    {"name": "LMCACHE_MAX_LOCAL_CPU_SIZE", "value": "2"},
+                                    {"name": "LMCACHE_LOCAL_DISK", "value": "/nvme/kv"},
+                                    {"name": "LMCACHE_MAX_LOCAL_DISK_SIZE", "value": "16"},
+                                ],
+                            }
+                        ]
+                    }
+                },
+            },
+        },
+        sort_keys=False,
+    )
+    dep_job = SimpleNamespace(
+        id="job-2",
+        evidence_id="exec-2",
+        create_request_provenance={"target_namespace": "ns-dep", "deployment_name": "other-name"},
+        create_request_configuration_artifacts=[{"kind": "yaml", "content": dep_yaml}],
+    )
+
+    @contextlib.contextmanager
+    def dep_session_factory():
+        class _DepSession:
+            def scalars(self, stmt):
+                if "deployment_jobs" in str(stmt):
+                    return _FakeScalarResult([dep_job])
+                return _FakeScalarResult([])
+
+        yield _DepSession()
+
+    dep_task = _make_task("d2d2d2d2", endpoint_mode="deployment", endpoint_namespace="ns-dep")
+    dep_srv = {
+        "status": "available",
+        "namespace": "ns-dep",
+        "per_pod": [{"pod": "vllm-offload-app-abc12-xyz", "role": "worker", "namespace": "ns-dep"}],
+        "cache_config": {
+            "hbm_capacity_bytes": 10 * gib,
+            "hbm_capacity_tokens": 100_000,
+            "effective_capacity_tokens": 100_000,
+        },
+        "derived": {"hbm_capacity_tokens": 100_000, "effective_capacity_tokens": 100_000},
+    }
+    dep_enriched = telemetry_post.enrich_cache_config_from_local_deployment(
+        dep_srv,
+        dep_task,
+        session_factory=dep_session_factory,
+    )
+    dcc = dep_enriched["cache_config"]
+    # 1 observed worker pod * (4 + 2 + 2 + 2 = 10 GiB CPU, 16 GiB disk)
+    assert dcc["cpu_capacity_bytes"] == 10 * gib
+    assert dcc["cpu_capacity_replica_count"] == 1
+    assert dcc["nvme_capacity_bytes"] == 16 * gib
+    assert dcc["disk_capacity_bytes"] == 16 * gib
+    assert dcc["nvme_kv_configured"] is True
+    assert dcc["cpu_capacity_tokens"] == 100_000
+    assert dcc["effective_capacity_tokens"] == 200_000
+    assert dep_enriched["derived"]["cpu_capacity_tokens"] == 100_000
+    assert dep_enriched["derived"]["effective_capacity_tokens"] == 200_000
+
+    # Re-enrich via _enrich_server_telemetry twice -> never double-counts effective_capacity_tokens
+    telemetry_post._enrich_server_telemetry(dep_enriched, {})
+    telemetry_post._enrich_server_telemetry(dep_enriched, {})
+    assert dep_enriched["cache_config"]["effective_capacity_tokens"] == 200_000
+
+    # Summary activity sets host_kv_configured=True even when DB is unavailable
+    monkeypatch.setattr(
+        "llm_d_lens.db.engine.get_session_factory",
+        lambda: (_ for _ in ()).throw(RuntimeError("no db in unit test")),
+    )
+    summary_only = telemetry_post._enrich_server_telemetry(
+        {
+            "status": "available",
+            "summary": {"cpu_cache_usage_percent": {"mean": 1.2, "max": 9.7}},
+            "cache_config": {"hbm_capacity_tokens": 50000},
+        },
+        {},
+    )
+    assert summary_only["cache_config"]["host_kv_configured"] is True
+    fallback_only = telemetry_post.enrich_cache_config_from_local_deployment(summary_only, task)
+    assert fallback_only["cache_config"]["host_kv_configured"] is True
+
+    # Heterogeneous P/D (prefill offloads 8 GiB, decode has 0 B) + inactive role in per_pod + ordered fallback SQL
+    assert (
+        telemetry_post._count_active_replicas_for_role(
+            "pd-disagg-xpu",
+            "prefill",
+            2,
+            [("pd-disagg-xpu-decode-0", "decode"), ("pd-disagg-xpu-decode-1", "decode")],
+            single_deployment=True,
+        )
+        == 0
+    )
+
+    het_prefill = {
+        "apiVersion": "apps/v1",
+        "kind": "Deployment",
+        "metadata": {"name": "het-prefill", "labels": {"llm-d.ai/role": "prefill"}},
+        "spec": {
+            "replicas": 2,
+            "template": {
+                "metadata": {"labels": {"llm-d.ai/role": "prefill"}},
+                "spec": {"containers": [{"name": "vllm", "args": ["--cpu-offload-gb", "8"]}]},
+            },
+        },
+    }
+    het_decode = {
+        "apiVersion": "apps/v1",
+        "kind": "Deployment",
+        "metadata": {"name": "het-decode", "labels": {"llm-d.ai/role": "decode"}},
+        "spec": {
+            "replicas": 2,
+            "template": {
+                "metadata": {"labels": {"llm-d.ai/role": "decode"}},
+                "spec": {"containers": [{"name": "vllm", "args": ["--block-size=64"]}]},
+            },
+        },
+    }
+    het_job = SimpleNamespace(
+        id="job-het",
+        evidence_id="exec-het",
+        create_request_provenance={"target_namespace": "ns-het", "deployment_name": "het-dep"},
+        create_request_configuration_artifacts=[
+            {"kind": "yaml", "content": yaml.safe_dump_all([het_prefill, het_decode], sort_keys=False)}
+        ],
+    )
+    seen_fallback_sql: list[str] = []
+
+    @contextlib.contextmanager
+    def het_session_factory():
+        class _HetSession:
+            def scalars(self, stmt):
+                sql_text = str(stmt)
+                seen_fallback_sql.append(sql_text)
+                if "deployment_jobs" in sql_text:
+                    return _FakeScalarResult([het_job])
+                return _FakeScalarResult([])
+
+        yield _HetSession()
+
+    het_task = _make_task(
+        "e5e5e5e5",
+        endpoint_mode="deployment",
+        endpoint_namespace="ns-het",
+        endpoint_deployment_name="het-dep",
+    )
+    het_srv = {
+        "status": "available",
+        "namespace": "ns-het",
+        "per_pod": [
+            {"pod": "het-prefill-0", "role": "prefill", "namespace": "ns-het"},
+            {"pod": "het-prefill-1", "role": "prefill", "namespace": "ns-het"},
+            {"pod": "het-decode-0", "role": "decode", "namespace": "ns-het"},
+            {"pod": "het-decode-1", "role": "decode", "namespace": "ns-het"},
+        ],
+        "cache_config": {"hbm_capacity_tokens": 50_000},
+    }
+    het_enriched = telemetry_post.enrich_cache_config_from_local_deployment(
+        het_srv,
+        het_task,
+        session_factory=het_session_factory,
+    )
+    hcc = het_enriched["cache_config"]
+    assert hcc["cpu_capacity_bytes"] == 16 * gib
+    assert hcc["cpu_capacity_per_replica_bytes"] == 8 * gib
+    assert hcc["cpu_capacity_replica_count"] == 2
+    assert any("ORDER BY" in sql and "deployment_batches.created_at DESC" in sql for sql in seen_fallback_sql)

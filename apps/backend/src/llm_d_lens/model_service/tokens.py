@@ -15,16 +15,20 @@ import hashlib
 import hmac
 import json
 import re
+import threading
+from collections import OrderedDict
 from datetime import UTC, datetime, timedelta
 
 from llm_d_lens.auth.master_key import ensure_master_key, resolve_master_key
 from llm_d_lens.auth.security import generate_session_token, hash_session_token
 from llm_d_lens.auth.settings import get_settings
+from llm_d_lens.db.dao.base import token_touch_reset_epoch
 from llm_d_lens.db.dao.model_access_token import ModelAccessTokenDao
 from llm_d_lens.model_service.contracts import DELEGATED_TOKEN_PREFIX, TOKEN_PREFIX, ModelAccessToken, utcnow
 
 #: Re-touch ``last_used_at`` at most this often, to avoid a write per request.
 LAST_USED_TOUCH_SECONDS = 60
+TOUCH_COALESCER_MAX_ENTRIES = 8192
 
 _DELEGATED_PURPOSE = "lens.model_token.delegated.v1"
 DEFAULT_DELEGATED_RUN_TTL_SECONDS = 24 * 60 * 60
@@ -69,9 +73,112 @@ def token_hint(raw_token: str) -> str:
     return raw_token[-4:]
 
 
+def verify_delegated_envelope(raw_token: str, *, now: datetime | None = None) -> tuple[str, str, int] | None:
+    """Verify a delegated token's HMAC signature, schema, and live expiry.
+
+    Returns ``(token_id, user_id, exp)`` or ``None`` if invalid/expired.
+    """
+    parts = raw_token.split(".")
+    if len(parts) != 3:
+        return None
+    prefix, payload_b64, sig_b64 = parts
+    if f"{prefix}." != DELEGATED_TOKEN_PREFIX or not payload_b64 or not sig_b64:
+        return None
+    provided_digest = _b64url_decode(sig_b64)
+    if provided_digest is None or len(provided_digest) != 32:
+        return None
+    payload_bytes = _b64url_decode(payload_b64)
+    if payload_bytes is None:
+        return None
+
+    master = resolve_master_key(get_settings())
+    keys = [key for key in (master.primary, *master.old) if key]
+    if not keys:
+        return None
+    signing_input = f"{_DELEGATED_PURPOSE}.{payload_b64}".encode("ascii")
+    if not any(
+        hmac.compare_digest(
+            hmac.new(key.encode("utf-8"), signing_input, hashlib.sha256).digest(),
+            provided_digest,
+        )
+        for key in keys
+    ):
+        return None
+
+    try:
+        payload = json.loads(payload_bytes.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        return None
+    if not isinstance(payload, dict):
+        return None
+    version = payload.get("v")
+    if isinstance(version, bool) or version != 1:
+        return None
+    if payload.get("typ") != "delegated_run":
+        return None
+    tid = payload.get("tid")
+    uid = payload.get("uid")
+    iat = payload.get("iat")
+    exp = payload.get("exp")
+    if not isinstance(tid, str) or not tid or not isinstance(uid, str) or not uid:
+        return None
+    if isinstance(iat, bool) or not isinstance(iat, int):
+        return None
+    if isinstance(exp, bool) or not isinstance(exp, int):
+        return None
+    current = _as_utc(now) or utcnow()
+    if current.timestamp() >= exp:
+        return None
+    return tid, uid, exp
+
+
+class _TouchCoalescer:
+    """Bounded LRU coalescer ensuring at most one ``last_used_at`` DB write per window."""
+
+    def __init__(self, *, max_entries: int = TOUCH_COALESCER_MAX_ENTRIES) -> None:
+        self._max_entries = max_entries
+        self._claims: OrderedDict[str, datetime] = OrderedDict()
+        self._epoch = token_touch_reset_epoch()
+        self._lock = threading.Lock()
+
+    def claim(self, token_id: str, *, last_used_at: datetime | None, now: datetime | None = None) -> bool:
+        current = _as_utc(now) or utcnow()
+        window = timedelta(seconds=LAST_USED_TOUCH_SECONDS)
+        epoch = token_touch_reset_epoch()
+        with self._lock:
+            if epoch != self._epoch:
+                self._claims.clear()
+                self._epoch = epoch
+            claimed_at = self._claims.get(token_id)
+            if claimed_at is not None and timedelta(0) <= (current - claimed_at) <= window:
+                self._claims.move_to_end(token_id)
+                return False
+            if last_used_at is not None:
+                last_used_utc = _as_utc(last_used_at)
+                if last_used_utc is not None and timedelta(0) <= (current - last_used_utc) <= window:
+                    self._claims[token_id] = last_used_utc
+                    self._claims.move_to_end(token_id)
+                    while len(self._claims) > self._max_entries:
+                        self._claims.popitem(last=False)
+                    return False
+            self._claims[token_id] = current
+            self._claims.move_to_end(token_id)
+            while len(self._claims) > self._max_entries:
+                self._claims.popitem(last=False)
+            return True
+
+    def release(self, token_id: str, *, claimed_at: datetime | None = None) -> None:
+        claimed_at = _as_utc(claimed_at)
+        with self._lock:
+            existing = self._claims.get(token_id)
+            if existing is not None and (claimed_at is None or existing == claimed_at):
+                self._claims.pop(token_id, None)
+
+
 class ModelTokenService:
     def __init__(self, dao: ModelAccessTokenDao | None = None) -> None:
         self._dao = dao or ModelAccessTokenDao()
+        self._touch_coalescer = _TouchCoalescer()
 
     def list_for_user(self, user_id: str, *, include_revoked: bool = True) -> list[ModelAccessToken]:
         if include_revoked:
@@ -196,13 +303,27 @@ class ModelTokenService:
             self.touch_if_stale(token, now=now, ip=ip)
         return token
 
+    def claim_touch(self, token_id: str, *, last_used_at: datetime | None, now: datetime | None = None) -> bool:
+        """Atomically claim responsibility for touching ``token_id`` if stale."""
+        return self._touch_coalescer.claim(token_id, last_used_at=last_used_at, now=now)
+
+    def release_touch_claim(self, token_id: str, *, claimed_at: datetime | None = None) -> None:
+        """Release a prior touch claim after a failed persistence attempt."""
+        self._touch_coalescer.release(token_id, claimed_at=claimed_at)
+
+    def execute_claimed_touch(self, token_id: str, *, when: datetime, ip: str | None = None) -> None:
+        """Persist a previously claimed touch without self-invalidating the coalescer."""
+        try:
+            self._dao.touch(token_id, when=when, ip=ip, invalidate_touch_cache=False)
+        except Exception:
+            self._touch_coalescer.release(token_id, claimed_at=when)
+            raise
+
     def touch_if_stale(self, token: ModelAccessToken, *, now: datetime | None = None, ip: str | None = None) -> None:
         current = _as_utc(now) or utcnow()
-        last_used = _as_utc(token.last_used_at)
-        stale = last_used is None or (current - last_used) > timedelta(seconds=LAST_USED_TOUCH_SECONDS)
-        if not stale:
+        if not self.claim_touch(token.id, last_used_at=token.last_used_at, now=current):
             return
-        self._dao.touch(token.id, when=current, ip=ip)
+        self.execute_claimed_touch(token.id, when=current, ip=ip)
         token.last_used_at = current
         if ip:
             token.last_used_ip = ip
@@ -210,57 +331,11 @@ class ModelTokenService:
     def _validate_delegated(
         self, raw_token: str, *, ip: str | None = None, touch: bool = True
     ) -> ModelAccessToken | None:
-        parts = raw_token.split(".")
-        if len(parts) != 3:
-            return None
-        prefix, payload_b64, sig_b64 = parts
-        if f"{prefix}." != DELEGATED_TOKEN_PREFIX or not payload_b64 or not sig_b64:
-            return None
-        provided_digest = _b64url_decode(sig_b64)
-        if provided_digest is None or len(provided_digest) != 32:
-            return None
-        payload_bytes = _b64url_decode(payload_b64)
-        if payload_bytes is None:
-            return None
-
-        master = resolve_master_key(get_settings())
-        keys = [key for key in (master.primary, *master.old) if key]
-        if not keys:
-            return None
-        signing_input = f"{_DELEGATED_PURPOSE}.{payload_b64}".encode("ascii")
-        if not any(
-            hmac.compare_digest(
-                hmac.new(key.encode("utf-8"), signing_input, hashlib.sha256).digest(),
-                provided_digest,
-            )
-            for key in keys
-        ):
-            return None
-
-        try:
-            payload = json.loads(payload_bytes.decode("utf-8"))
-        except (UnicodeDecodeError, json.JSONDecodeError):
-            return None
-        if not isinstance(payload, dict):
-            return None
-        version = payload.get("v")
-        if isinstance(version, bool) or version != 1:
-            return None
-        if payload.get("typ") != "delegated_run":
-            return None
-        tid = payload.get("tid")
-        uid = payload.get("uid")
-        iat = payload.get("iat")
-        exp = payload.get("exp")
-        if not isinstance(tid, str) or not tid or not isinstance(uid, str) or not uid:
-            return None
-        if isinstance(iat, bool) or not isinstance(iat, int):
-            return None
-        if isinstance(exp, bool) or not isinstance(exp, int):
-            return None
         now = utcnow()
-        if now.timestamp() >= exp:
+        envelope = verify_delegated_envelope(raw_token, now=now)
+        if envelope is None:
             return None
+        tid, uid, _exp = envelope
 
         record = self._dao.get(tid)
         if record is None or record.user_id != uid or record.status != "active":

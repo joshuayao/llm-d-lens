@@ -106,3 +106,38 @@ def test_clear_old_keys_drops_fallbacks(key_path):
 def test_rotate_without_a_stored_key_is_rejected(key_path):
     with pytest.raises(Exception, match="no stored master key"):
         master_key.rotate_master_key(_settings(), NEW_KEY, provider_dao=IdentityProviderDao())
+
+
+def test_read_store_caches_by_stat_and_invalidates_on_write_and_unlink(key_path, monkeypatch):
+    master_key._write_store(FILE_KEY, ())
+    reads = 0
+    orig_read_text = type(key_path).read_text
+
+    def counting_read_text(self, *args, **kwargs):
+        nonlocal reads
+        if self == key_path:
+            reads += 1
+        return orig_read_text(self, *args, **kwargs)
+
+    monkeypatch.setattr(type(key_path), "read_text", counting_read_text)
+
+    first = master_key.resolve_master_key(_settings())
+    second = master_key.resolve_master_key(_settings())
+    assert first.primary == FILE_KEY
+    assert second.primary == FILE_KEY
+    assert reads == 1
+
+    # Writing/rotating invalidates the cache and reads the new store once.
+    master_key._write_store(NEW_KEY, (FILE_KEY,))
+    rotated = master_key.resolve_master_key(_settings())
+    assert rotated.primary == NEW_KEY
+    assert rotated.old == (FILE_KEY,)
+    assert reads == 2
+    assert master_key.resolve_master_key(_settings()).primary == NEW_KEY
+    assert reads == 2
+
+    # Unlinking the store clears the cache cleanly.
+    key_path.unlink()
+    missing = master_key.resolve_master_key(_settings())
+    assert missing.source == "unconfigured"
+    assert missing.primary == ""

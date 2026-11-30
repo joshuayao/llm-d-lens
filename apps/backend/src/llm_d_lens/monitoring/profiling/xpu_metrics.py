@@ -9,7 +9,7 @@ import re
 from collections import defaultdict
 from datetime import datetime
 
-from llm_d_lens.hardware.telemetry import DEVICE_RESULT_KEYS, _selector
+from llm_d_lens.hardware.telemetry import DEVICE_RESULT_KEYS, _selector, matches_device_metric_source
 
 
 def xpum_queries(profile=None) -> dict[str, str]:
@@ -17,7 +17,8 @@ def xpum_queries(profile=None) -> dict[str, str]:
     if not profile or not profile.telemetry:
         return {}
     return {
-        DEVICE_RESULT_KEYS.get(key, key): source.metric + _selector(source.match)
+        DEVICE_RESULT_KEYS.get(key, key): source.metric
+        + _selector(source.match, preferred_match=source.preferred_match)
         for key, source in profile.telemetry.device_metric_sources.items()
         if source.metric
     }
@@ -134,7 +135,7 @@ def aggregate_xpum(samples, allocations, metric, profile=None):
         )
         identity = (node, str(labels.get(labels_schema.get("pci", "")) or "").lower())
         allocation = allocations.get(identity)
-        if not allocation or any(labels.get(key) != value for key, value in source.match.items()):
+        if not allocation or not matches_device_metric_source(labels, source):
             continue
         tile = labels.get(labels_schema.get("device", "")) or ""
         for timestamp, raw in sample.get("values") or []:

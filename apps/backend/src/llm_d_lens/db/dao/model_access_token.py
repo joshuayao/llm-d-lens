@@ -9,7 +9,7 @@ from datetime import datetime
 
 from sqlalchemy import select, update
 
-from llm_d_lens.db.dao.base import BaseDao
+from llm_d_lens.db.dao.base import BaseDao, invalidate_model_authz_cache, invalidate_token_touch_cache
 from llm_d_lens.db.models.model_access_token import ModelAccessTokenRow
 from llm_d_lens.model_service.contracts import ModelAccessToken
 
@@ -26,7 +26,9 @@ class ModelAccessTokenDao(BaseDao):
             row = ModelAccessTokenRow.from_dto(token)
             session.add(row)
             session.flush()
-            return row.to_dto()
+            created = row.to_dto()
+        invalidate_model_authz_cache()
+        return created
 
     def get(self, token_id: str) -> ModelAccessToken | None:
         with self._read_only() as session:
@@ -54,9 +56,18 @@ class ModelAccessTokenDao(BaseDao):
                 raise ModelAccessTokenDaoError(f"token not found: {token.id}")
             row.sync_from_dto(token)
             session.flush()
-            return row.to_dto()
+            saved = row.to_dto()
+        invalidate_model_authz_cache()
+        return saved
 
-    def touch(self, token_id: str, *, when: datetime, ip: str | None = None) -> None:
+    def touch(
+        self,
+        token_id: str,
+        *,
+        when: datetime,
+        ip: str | None = None,
+        invalidate_touch_cache: bool = True,
+    ) -> None:
         values: dict[str, object] = {"last_used_at": when}
         if ip:
             values["last_used_ip"] = ip
@@ -67,9 +78,15 @@ class ModelAccessTokenDao(BaseDao):
                 .values(**values)
                 .execution_options(skip_audit=True)
             )
+        if invalidate_touch_cache:
+            invalidate_token_touch_cache()
 
     def delete(self, token_id: str) -> None:
+        deleted = False
         with self._transaction() as session:
             row = session.get(ModelAccessTokenRow, token_id)
             if row is not None:
                 session.delete(row)
+                deleted = True
+        if deleted:
+            invalidate_model_authz_cache()

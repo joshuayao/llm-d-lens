@@ -2258,3 +2258,795 @@ def test_delegated_token_revocation_cross_user_and_tampering(monkeypatch, tmp_pa
         assert service.validate(delegated) is None
     finally:
         reset_settings_override()
+
+
+def test_ext_authz_layer_b_cache_hit_live_selection_expiry_and_zero_negative_caching(monkeypatch, tmp_path):
+    from datetime import timedelta
+
+    from sqlalchemy import event
+
+    from llm_d_lens.auth.service import default_service
+    from llm_d_lens.auth.settings import AuthSettings, reset_settings_override, set_settings_for_testing
+    from llm_d_lens.db.dao.cluster import ClusterDao
+    from llm_d_lens.db.engine import get_engine
+    from llm_d_lens.model_service import router as router_module
+    from llm_d_lens.model_service import tokens as tokens_module
+    from llm_d_lens.model_service.contracts import utcnow
+
+    monkeypatch.setenv("LENS_DATA_DIR", str(tmp_path))
+    set_settings_for_testing(AuthSettings(auth_mode="local", secret_key="cache-delegated-secret"))  # noqa: S106
+    try:
+        auth = default_service()
+        auth.ensure_builtin_roles()
+        cluster = ClusterDao().create("cache-cluster", "", "apiVersion: v1\nkind: Config").id
+        targets = {
+            "exec-rr-1": SimpleNamespace(
+                execution_id="exec-rr-1",
+                cluster_id=cluster,
+                namespace="ns",
+                service="svc-1",
+                port=8000,
+                endpoint_kind="llm-d-epp",
+                model_ref="Qwen/Cache",
+                status="ready",
+                display_name="RR1",
+                name="rr1",
+                model="Qwen/Cache",
+            ),
+            "exec-rr-2": SimpleNamespace(
+                execution_id="exec-rr-2",
+                cluster_id=cluster,
+                namespace="ns",
+                service="svc-2",
+                port=8000,
+                endpoint_kind="llm-d-epp",
+                model_ref="Qwen/Cache",
+                status="ready",
+                display_name="RR2",
+                name="rr2",
+                model="Qwen/Cache",
+            ),
+        }
+        monkeypatch.setattr("llm_d_lens.model_service.service.resolve_execution_target", lambda eid: targets[eid])
+        monkeypatch.setattr("llm_d_lens.model_service.targets.resolve_execution_target", lambda eid: targets[eid])
+
+        service = ModelService(auth_service=auth, authz_cache_ttl_seconds=30.0)
+        monkeypatch.setattr(router_module, "_service", service)
+
+        admin_user = _create_user("cache-admin")
+        admin_role = auth.require_role("admin")
+        auth.add_user_binding(admin_user.id, admin_role.id, scope_type="global")
+
+        group = service.create_group(
+            GroupCreateRequest(name="cache-model", clusterId=cluster, selectionPolicy="round_robin"),
+            created_by=admin_user.id,
+        )
+        m1 = service.create_member(MemberCreateRequest(group_id=group.id, execution_id="exec-rr-1"), published_by=None)
+        m2 = service.create_member(MemberCreateRequest(group_id=group.id, execution_id="exec-rr-2"), published_by=None)
+        tok, raw = service.tokens.create(admin_user.id, name="cache-tok")
+
+        client = TestClient(app)
+
+        def call_http(token_str: str, model_name: str = "cache-model"):
+            return client.post(
+                f"/api/v1/internal/model-gateway/authorize/cluster/{cluster}/v1/chat/completions",
+                headers={"authorization": f"Bearer {token_str}", "x-lens-model": model_name, "content-length": "0"},
+            )
+
+        # Zero negative caching on missing model / bad token.
+        assert call_http(raw, "missing-model").status_code == 404
+        assert call_http("lens-mk-does-not-exist", "cache-model").status_code == 401
+
+        # Warm the cache.
+        r1 = call_http(raw)
+        assert r1.status_code == 200
+
+        # Subsequent hits emit 0 SQL queries and continue live round_robin selection.
+        queries: list[str] = []
+
+        def _count(_conn, _cursor, statement, _parameters, _context, _executemany):
+            queries.append(statement)
+
+        engine = get_engine()
+        event.listen(engine, "before_cursor_execute", _count)
+        try:
+            queries.clear()
+            r2 = call_http(raw)
+            r3 = call_http(raw)
+            assert r2.status_code == 200 and r3.status_code == 200
+            assert queries == []
+            assert {r1.headers["x-lens-member"], r2.headers["x-lens-member"]} == {m1.execution_id, m2.execution_id}
+            assert r3.headers["x-lens-member"] == r1.headers["x-lens-member"]
+        finally:
+            event.remove(engine, "before_cursor_execute", _count)
+
+        # Live token_expires_at enforcement even while entry is warm in Layer B cache.
+        exp_tok, exp_raw = service.tokens.create(admin_user.id, name="exp-tok")
+        exp_tok.expires_at = utcnow() + timedelta(seconds=30)
+        service.tokens._dao.save(exp_tok)
+        assert call_http(exp_raw).status_code == 200
+        future = utcnow() + timedelta(seconds=60)
+        with monkeypatch.context() as mp:
+            mp.setattr(tokens_module, "utcnow", lambda: future)
+            assert call_http(exp_raw).status_code == 401
+
+        # Live delegated token HMAC + exp enforcement on Layer B cache hits.
+        delegated = service.tokens.mint_delegated_run_token(admin_user.id, tok.id, ttl_seconds=30)
+        assert call_http(delegated).status_code == 200
+        with monkeypatch.context() as mp:
+            mp.setattr(tokens_module, "utcnow", lambda: utcnow() + timedelta(seconds=60))
+            assert call_http(delegated).status_code == 401
+        set_settings_for_testing(AuthSettings(auth_mode="local", secret_key="rotated-only", old_secret_keys=()))  # noqa: S106
+        assert call_http(delegated).status_code == 401
+
+        # Weighted distribution remains live across cached hits.
+        set_settings_for_testing(AuthSettings(auth_mode="local", secret_key="cache-delegated-secret"))  # noqa: S106
+        service.update_group(group.id, GroupUpdateRequest(selectionPolicy="weighted"))
+        service.members.save_traffic(
+            group.id,
+            [m1.model_copy(update={"weight": 100}), m2.model_copy(update={"weight": 1})],
+            {m1.execution_id: 1, m2.execution_id: 1},
+        )
+        seen_members = [call_http(raw).headers["x-lens-member"] for _ in range(30)]
+        assert seen_members.count(m1.execution_id) > seen_members.count(m2.execution_id)
+    finally:
+        reset_settings_override()
+
+
+def test_ext_authz_complete_revocation_matrix_including_cluster_cascade_and_end_user_self_scope(monkeypatch):
+    from datetime import timedelta
+
+    from llm_d_lens.auth.permissions import BUILTIN_ROLE_PERMISSIONS, BUILTIN_ROLE_SELF_SCOPED
+    from llm_d_lens.auth.records import GroupRecord, GroupRoleBindingRecord, RoleRecord, UserGroupRecord
+    from llm_d_lens.auth.service import default_service
+    from llm_d_lens.db.dao.cluster import ClusterDao
+    from llm_d_lens.db.dao.group import GroupDao, GroupRoleBindingDao, UserGroupDao
+    from llm_d_lens.db.dao.model_access_token import ModelAccessTokenDao
+    from llm_d_lens.db.dao.role import RoleDao, RolePermissionDao
+    from llm_d_lens.model_service import router as router_module
+    from llm_d_lens.model_service.contracts import utcnow
+
+    auth = default_service()
+    auth.ensure_builtin_roles()
+    cluster = ClusterDao().create("matrix-cluster", "", "apiVersion: v1\nkind: Config").id
+    _patch_target(monkeypatch, execution_id="exec-matrix", cluster_id=cluster)
+    service = ModelService(auth_service=auth, authz_cache_ttl_seconds=30.0)
+    monkeypatch.setattr(router_module, "_service", service)
+
+    consumer = _create_user("matrix-consumer")
+    op_user = _create_user("matrix-op")
+    end_user_role = auth.require_role("end-user")
+    auth.add_user_binding(consumer.id, end_user_role.id, scope_type="cluster", scope_cluster_id=cluster)
+    operator = Principal(
+        user_id=op_user.id,
+        username=op_user.username,
+        bindings=(RoleBinding(role="maintainer", scope_type=ScopeType.CLUSTER, scope_cluster_id=cluster),),
+        role_permissions=BUILTIN_ROLE_PERMISSIONS,
+        role_self_scoped=BUILTIN_ROLE_SELF_SCOPED,
+    )
+
+    group = service.create_group(GroupCreateRequest(name="matrix-model", clusterId=cluster), created_by=None)
+    member = service.create_member(
+        MemberCreateRequest(group_id=group.id, execution_id="exec-matrix"), published_by=None
+    )
+    tok, raw = service.tokens.create(consumer.id, name="matrix-tok")
+
+    client = TestClient(app)
+
+    def call_authz(token_str: str = raw, model_name: str = "matrix-model"):
+        return client.post(
+            f"/api/v1/internal/model-gateway/authorize/cluster/{cluster}/v1/chat/completions",
+            headers={"authorization": f"Bearer {token_str}", "x-lens-model": model_name, "content-length": "0"},
+        )
+
+    # 1. end-user with cluster binding but NO model grant -> 404 (self-scoped enforced on collapsed path!).
+    assert call_authz().status_code == 404
+
+    # Even with unseeded role_permissions in DB, BUILTIN_ROLE_PERMISSIONS fallback + role_self_scoped still blocks!
+    RolePermissionDao().set_for_role(end_user_role.id, set())
+    assert call_authz().status_code == 404
+    RolePermissionDao().set_for_role(end_user_role.id, BUILTIN_ROLE_PERMISSIONS["end-user"])
+
+    # 2. Expired token on nonexistent model -> 401 (not 404) and does NOT touch last_used_at.
+    stale_time = utcnow() - timedelta(seconds=120)
+    ModelAccessTokenDao().touch(tok.id, when=stale_time, ip="10.0.0.1")
+    expired_tok, expired_raw = service.tokens.create(consumer.id, name="expired-on-missing")
+    expired_tok.expires_at = utcnow() - timedelta(seconds=10)
+    ModelAccessTokenDao().save(expired_tok)
+    assert call_authz(expired_raw, "nonexistent-model").status_code == 401
+    assert ModelAccessTokenDao().get(expired_tok.id).last_used_at is None
+
+    # Active token on nonexistent model -> 404 AND touches last_used_at.
+    assert call_authz(raw, "nonexistent-model").status_code == 404
+    touched = ModelAccessTokenDao().get(tok.id)
+    assert touched is not None and touched.last_used_at is not None and touched.last_used_at > stale_time
+
+    # 3. Grant via auth group + custom role -> 200, then immediate revocation via group membership,
+    #    role permission edit, health flip, and finally ClusterDao.delete FK cascade!
+    custom_role = RoleDao().create(RoleRecord(name="matrix-infer-role"))
+    RolePermissionDao().set_for_role(custom_role.id, {"model-service:inference:use"})
+    auth_group = GroupDao().create(GroupRecord(name="matrix-team"))
+    UserGroupDao().add(UserGroupRecord(user_id=consumer.id, group_id=auth_group.id))
+    grb = GroupRoleBindingDao().create(
+        GroupRoleBindingRecord(
+            group_id=auth_group.id,
+            role_id=custom_role.id,
+            scope_type="cluster",
+            scope_cluster_id=cluster,
+        )
+    )
+    assert call_authz().status_code == 200
+
+    # Group membership removed -> immediate 404.
+    UserGroupDao().remove(consumer.id, auth_group.id)
+    assert call_authz().status_code == 404
+    UserGroupDao().add(UserGroupRecord(user_id=consumer.id, group_id=auth_group.id))
+    assert call_authz().status_code == 200
+
+    # Role permission removed -> immediate 404.
+    RolePermissionDao().set_for_role(custom_role.id, set())
+    assert call_authz().status_code == 404
+    RolePermissionDao().set_for_role(custom_role.id, {"model-service:inference:use"})
+    assert call_authz().status_code == 200
+
+    # Member health flip active -> unhealthy -> immediate 404; back to active -> 200.
+    member.status = "unhealthy"
+    service.members.save_health(member)
+    assert call_authz().status_code == 404
+    member.status = "active"
+    service.members.save_health(member)
+    assert call_authz().status_code == 200
+
+    # Replace group binding with explicit model grant for end-user, then delete cluster -> FK cascade -> 404!
+    GroupRoleBindingDao().delete(grb.id)
+    assert call_authz().status_code == 404
+    service.grant_access(group.id, ModelGrantRequest(subjectType="user", subjectId=consumer.id), principal=operator)
+    assert call_authz().status_code == 200
+    assert ClusterDao().delete(cluster) is True
+    assert call_authz().status_code == 404
+
+
+def test_ext_authz_json_smuggling_oversized_bodies_and_client_disconnect(monkeypatch):
+    import asyncio
+    import json
+
+    from starlette.requests import ClientDisconnect, Request
+
+    from llm_d_lens.auth.service import default_service
+    from llm_d_lens.db.dao.cluster import ClusterDao
+    from llm_d_lens.model_service import router as router_module
+
+    auth = default_service()
+    auth.ensure_builtin_roles()
+    cluster = ClusterDao().create("smuggle-cluster", "", "apiVersion: v1\nkind: Config").id
+    _patch_target(monkeypatch, execution_id="exec-smuggle", cluster_id=cluster)
+    service = ModelService(auth_service=auth)
+    monkeypatch.setattr(router_module, "_service", service)
+
+    admin_user = _create_user("smuggle-admin")
+    auth.add_user_binding(admin_user.id, auth.require_role("admin").id, scope_type="global")
+    group = service.create_group(GroupCreateRequest(name="real-model", clusterId=cluster), created_by=admin_user.id)
+    service.create_member(MemberCreateRequest(group_id=group.id, execution_id="exec-smuggle"), published_by=None)
+    _, raw = service.tokens.create(admin_user.id)
+
+    client = TestClient(app)
+
+    def post_raw(body: bytes, *, extra_headers: dict[str, str] | None = None):
+        headers = {"authorization": f"Bearer {raw}", "content-type": "application/json"}
+        if extra_headers:
+            headers.update(extra_headers)
+        return client.post(
+            f"/api/v1/internal/model-gateway/authorize/cluster/{cluster}/v1/chat/completions",
+            content=body,
+            headers=headers,
+        )
+
+    # 1. "model" inside messages string literal is ignored.
+    smuggle_string = json.dumps(
+        {
+            "messages": [{"role": "user", "content": '{"model": "forbidden-model"}'}],
+            "model": "real-model",
+        }
+    ).encode()
+    resp_string = post_raw(smuggle_string)
+    assert resp_string.status_code == 200
+    assert resp_string.headers["x-ai-eg-model"] == "real-model"
+
+    # 2. Nested object {"extra": {"model": "evil"}, "model": "real"} picks top-level "real".
+    smuggle_nested = json.dumps({"extra": {"model": "evil-model"}, "model": "real-model"}).encode()
+    assert post_raw(smuggle_nested).status_code == 200
+
+    # 3. Duplicate top-level keys obey RFC-8259 last-key-wins ("real-model" then "forbidden" -> 404).
+    dup_forbidden = b'{"model": "real-model", "model": "forbidden-model"}'
+    assert post_raw(dup_forbidden).status_code == 404
+    dup_allowed = b'{"model": "forbidden-model", "model": "real-model"}'
+    assert post_raw(dup_allowed).status_code == 200
+
+    # 4. Unicode-escaped top-level key and UTF-8 BOM work cleanly.
+    unicode_body = b'{"\\u006d\\u006f\\u0064\\u0065\\u006c": "real-model"}'
+    assert post_raw(unicode_body).status_code == 200
+    bom_body = b'\xef\xbb\xbf{"model": "real-model"}'
+    assert post_raw(bom_body).status_code == 200
+
+    # 5. Non-object JSON falls back cleanly to headers.
+    assert post_raw(b"[1, 2, 3]", extra_headers={"x-lens-model": "real-model"}).status_code == 200
+
+    # 6. Oversized Content-Length -> 413 without reading stream.
+    async def _fail_stream():
+        raise AssertionError("stream should not be read when content-length exceeds cap")
+        yield b""  # pragma: no cover
+
+    oversized_cl_req = Request(
+        {
+            "type": "http",
+            "method": "POST",
+            "path": "/api/v1/internal/model-gateway/authorize",
+            "headers": [(b"content-length", str(router_module.MAX_EXT_AUTHZ_BODY_BYTES + 1).encode())],
+            "client": ("127.0.0.1", 1234),
+        }
+    )
+    monkeypatch.setattr(oversized_cl_req, "stream", _fail_stream)
+    assert asyncio.run(router_module._authorize(oversized_cl_req, None)).status_code == 413
+
+    # 7. Oversized streaming body without Content-Length -> 413.
+    async def _oversized_stream():
+        half = (router_module.MAX_EXT_AUTHZ_BODY_BYTES // 2) + 10
+        yield b"x" * half
+        yield b"y" * half
+
+    chunked_req = Request(
+        {
+            "type": "http",
+            "method": "POST",
+            "path": "/api/v1/internal/model-gateway/authorize",
+            "headers": [(b"transfer-encoding", b"chunked")],
+            "client": ("127.0.0.1", 1234),
+        }
+    )
+    monkeypatch.setattr(chunked_req, "stream", _oversized_stream)
+    assert asyncio.run(router_module._authorize(chunked_req, None)).status_code == 413
+
+    # 8. Malformed Content-Length + oversized stream -> 413.
+    malformed_cl_req = Request(
+        {
+            "type": "http",
+            "method": "POST",
+            "path": "/api/v1/internal/model-gateway/authorize",
+            "headers": [(b"content-length", b"not-an-int")],
+            "client": ("127.0.0.1", 1234),
+        }
+    )
+    monkeypatch.setattr(malformed_cl_req, "stream", _oversized_stream)
+    assert asyncio.run(router_module._authorize(malformed_cl_req, None)).status_code == 413
+
+    # 9. ClientDisconnect during stream -> 499 (not 500).
+    async def _disconnect_stream():
+        raise ClientDisconnect()
+        yield b""  # pragma: no cover
+
+    disconnect_req = Request(
+        {
+            "type": "http",
+            "method": "POST",
+            "path": "/api/v1/internal/model-gateway/authorize",
+            "headers": [(b"transfer-encoding", b"chunked")],
+            "client": ("127.0.0.1", 1234),
+        }
+    )
+    monkeypatch.setattr(disconnect_req, "stream", _disconnect_stream)
+    assert asyncio.run(router_module._authorize(disconnect_req, None)).status_code == 499
+
+
+def test_touch_coalescer_concurrent_single_write_and_utc_clock_control(monkeypatch, tmp_path):
+    import asyncio
+    from datetime import timedelta
+
+    import httpx
+    from sqlalchemy import create_engine, event
+
+    from llm_d_lens.auth.service import default_service
+    from llm_d_lens.db import engine as db_engine
+    from llm_d_lens.db.base import Base
+    from llm_d_lens.db.dao.cluster import ClusterDao
+    from llm_d_lens.db.dao.model_access_token import ModelAccessTokenDao
+    from llm_d_lens.model_service import router as router_module
+    from llm_d_lens.model_service import tokens as tokens_module
+    from llm_d_lens.model_service.contracts import utcnow
+
+    prev_engine = db_engine.get_engine()
+    wal_engine = create_engine(
+        f"sqlite:///{tmp_path / 'coalescer.db'}",
+        connect_args={"check_same_thread": False, "timeout": 30},
+        pool_size=10,
+        max_overflow=5,
+        isolation_level="SERIALIZABLE",
+    )
+
+    @event.listens_for(wal_engine, "connect")
+    def _wal_pragmas(dbapi_connection, _connection_record):
+        cursor = dbapi_connection.cursor()
+        cursor.execute("PRAGMA journal_mode=WAL")
+        cursor.execute("PRAGMA synchronous=NORMAL")
+        cursor.execute("PRAGMA busy_timeout=30000")
+        cursor.execute("PRAGMA foreign_keys=ON")
+        cursor.close()
+
+    Base.metadata.create_all(wal_engine)
+    db_engine.reset_engine_for_testing(wal_engine)
+    try:
+        auth = default_service()
+        auth.ensure_builtin_roles()
+        cluster = ClusterDao().create("coalesce-cluster", "", "apiVersion: v1\nkind: Config").id
+        _patch_target(monkeypatch, execution_id="exec-coalesce", cluster_id=cluster)
+        service = ModelService(auth_service=auth)
+        monkeypatch.setattr(router_module, "_service", service)
+
+        admin_user = _create_user("coalesce-admin")
+        auth.add_user_binding(admin_user.id, auth.require_role("admin").id, scope_type="global")
+        group = service.create_group(GroupCreateRequest(name="coalesce-model", clusterId=cluster), created_by=None)
+        service.create_member(MemberCreateRequest(group_id=group.id, execution_id="exec-coalesce"), published_by=None)
+        tok, raw = service.tokens.create(admin_user.id)
+
+        stale_time = utcnow() - timedelta(seconds=120)
+        ModelAccessTokenDao().touch(tok.id, when=stale_time, ip="10.0.0.1")
+
+        touch_updates: list[str] = []
+
+        def _count_updates(_conn, _cursor, statement, _parameters, _context, _executemany):
+            if statement.lstrip().upper().startswith("UPDATE MODEL_ACCESS_TOKENS"):
+                touch_updates.append(statement)
+
+        event.listen(wal_engine, "before_cursor_execute", _count_updates)
+        try:
+
+            async def run_burst():
+                transport = httpx.ASGITransport(app=app)
+                async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
+                    return await asyncio.gather(
+                        *(
+                            client.post(
+                                f"/api/v1/internal/model-gateway/authorize/cluster/{cluster}/v1/chat/completions",
+                                headers={
+                                    "authorization": f"Bearer {raw}",
+                                    "x-lens-model": "coalesce-model",
+                                    "content-length": "0",
+                                },
+                            )
+                            for _ in range(16)
+                        )
+                    )
+
+            responses = asyncio.run(run_burst())
+            assert all(resp.status_code == 200 for resp in responses)
+            assert len(touch_updates) == 1
+
+            # Forward monkeypatched tokens.utcnow past LAST_USED_TOUCH_SECONDS triggers exactly 1 more UPDATE.
+            future = utcnow() + timedelta(seconds=120)
+            with monkeypatch.context() as mp:
+                mp.setattr(tokens_module, "utcnow", lambda: future)
+                service.authorize_request(AuthorizeRequest(token=raw, model="coalesce-model"), cluster_id=cluster)
+                assert len(touch_updates) == 2
+
+            # Direct ModelAccessTokenDao.touch invalidates _TouchCoalescer so the next request touches again.
+            ModelAccessTokenDao().touch(tok.id, when=utcnow() - timedelta(seconds=120), ip="10.0.0.2")
+            assert len(touch_updates) == 3
+            service.authorize_request(AuthorizeRequest(token=raw, model="coalesce-model"), cluster_id=cluster)
+            assert len(touch_updates) == 4
+        finally:
+            event.remove(wal_engine, "before_cursor_execute", _count_updates)
+    finally:
+        db_engine.reset_engine_for_testing(prev_engine)
+        wal_engine.dispose()
+
+
+def test_model_service_collaborator_monkeypatch_guard_fallback(monkeypatch):
+    from llm_d_lens.auth.service import default_service
+    from llm_d_lens.db.dao.cluster import ClusterDao
+    from llm_d_lens.model_service import router as router_module
+
+    auth = default_service()
+    auth.ensure_builtin_roles()
+    cluster = ClusterDao().create("guard-cluster", "", "apiVersion: v1\nkind: Config").id
+    _patch_target(monkeypatch, execution_id="exec-guard", cluster_id=cluster)
+    service = ModelService(auth_service=auth)
+    monkeypatch.setattr(router_module, "_service", service)
+
+    admin_user = _create_user("guard-admin")
+    auth.add_user_binding(admin_user.id, auth.require_role("admin").id, scope_type="global")
+    group = service.create_group(GroupCreateRequest(name="guard-model", clusterId=cluster), created_by=None)
+    service.create_member(MemberCreateRequest(group_id=group.id, execution_id="exec-guard"), published_by=None)
+    _, raw = service.tokens.create(admin_user.id)
+
+    client = TestClient(app)
+    assert (
+        client.post(
+            f"/api/v1/internal/model-gateway/authorize/cluster/{cluster}/v1/chat/completions",
+            headers={"authorization": f"Bearer {raw}", "x-lens-model": "guard-model", "content-length": "0"},
+        ).status_code
+        == 200
+    )
+
+    # Monkeypatching service.groups.list_active_by_name disables collapsed/cached fast-path and honors stub.
+    monkeypatch.setattr(service.groups, "list_active_by_name", lambda _name, cluster_id=None: [])
+    assert service._can_use_collapsed_authz_path() is False
+    assert (
+        client.post(
+            f"/api/v1/internal/model-gateway/authorize/cluster/{cluster}/v1/chat/completions",
+            headers={"authorization": f"Bearer {raw}", "x-lens-model": "guard-model", "content-length": "0"},
+        ).status_code
+        == 404
+    )
+
+
+def test_ext_authz_cross_model_smuggling_and_overlong_model(monkeypatch):
+    from llm_d_lens.auth.permissions import BUILTIN_ROLE_PERMISSIONS, BUILTIN_ROLE_SELF_SCOPED
+    from llm_d_lens.auth.service import default_service
+    from llm_d_lens.db.dao.cluster import ClusterDao
+    from llm_d_lens.db.dao.model_access_token import ModelAccessTokenDao
+    from llm_d_lens.model_service import router as router_module
+
+    auth = default_service()
+    auth.ensure_builtin_roles()
+    cluster = ClusterDao().create("smuggle-v2-cluster", "", "apiVersion: v1\nkind: Config").id
+    _patch_target(monkeypatch, execution_id="exec-smuggle-v2", cluster_id=cluster)
+    service = ModelService(auth_service=auth)
+    monkeypatch.setattr(router_module, "_service", service)
+
+    end_user = _create_user("smuggle-end-user")
+    op_user = _create_user("smuggle-op-user")
+    auth.add_user_binding(end_user.id, auth.require_role("end-user").id, scope_type="cluster", scope_cluster_id=cluster)
+    operator = Principal(
+        user_id=op_user.id,
+        username=op_user.username,
+        bindings=(RoleBinding(role="maintainer", scope_type=ScopeType.CLUSTER, scope_cluster_id=cluster),),
+        role_permissions=BUILTIN_ROLE_PERMISSIONS,
+        role_self_scoped=BUILTIN_ROLE_SELF_SCOPED,
+    )
+
+    allowed_group = service.create_group(GroupCreateRequest(name="allowed-model", clusterId=cluster), created_by=None)
+    service.create_member(
+        MemberCreateRequest(group_id=allowed_group.id, execution_id="exec-smuggle-v2"), published_by=None
+    )
+    service.grant_access(
+        allowed_group.id, ModelGrantRequest(subjectType="user", subjectId=end_user.id), principal=operator
+    )
+
+    forbidden_group = service.create_group(
+        GroupCreateRequest(name="forbidden-model", clusterId=cluster), created_by=None
+    )
+    _patch_target(monkeypatch, execution_id="exec-smuggle-v2-forbidden", cluster_id=cluster)
+    service.create_member(
+        MemberCreateRequest(group_id=forbidden_group.id, execution_id="exec-smuggle-v2-forbidden"),
+        published_by=None,
+    )
+
+    _, raw = service.tokens.create(end_user.id)
+    client = TestClient(app)
+
+    def post_raw(body: bytes, *, extra_headers: dict[str, str] | None = None):
+        headers = {"authorization": f"Bearer {raw}", "content-type": "application/json"}
+        if extra_headers:
+            headers.update(extra_headers)
+        return client.post(
+            f"/api/v1/internal/model-gateway/authorize/cluster/{cluster}/v1/chat/completions",
+            content=body,
+            headers=headers,
+        )
+
+    # Vector 1: null / falsy / non-string / empty model or token must fail closed (401), never fall back to headers.
+    for bad_body in (
+        b'{"model": "forbidden-model", "model": null}',
+        b'{"model": false}',
+        b'{"model": 0}',
+        b'{"model": []}',
+        b'{"model": {}}',
+        b'{"model": ""}',
+        b'{"model": "   "}',
+        b'{"token": null, "model": "allowed-model"}',
+        b'{"token": 123, "model": "allowed-model"}',
+    ):
+        resp = post_raw(bad_body, extra_headers={"x-lens-model": "allowed-model"})
+        assert resp.status_code == 401, (bad_body, resp.text)
+
+    # Vector 2: invalid UTF-8 byte in JSON string decodes with U+FFFD replacement like Go encoding/json.
+    assert (
+        post_raw(
+            b'{"prompt": "\xff", "model": "forbidden-model"}',
+            extra_headers={"x-lens-model": "allowed-model"},
+        ).status_code
+        == 404
+    )
+    assert post_raw(b'{"prompt": "\xff", "model": "allowed-model"}').status_code == 200
+    assert (
+        post_raw(
+            b'{"prompt": "\xff", "model": null}',
+            extra_headers={"x-lens-model": "allowed-model"},
+        ).status_code
+        == 401
+    )
+
+    # Vector 3: case-variant "Model" / unicode escape is extracted; conflicting case variants fail closed (401).
+    assert (
+        post_raw(
+            b'{"Model": "forbidden-model"}',
+            extra_headers={"x-lens-model": "allowed-model"},
+        ).status_code
+        == 404
+    )
+    assert (
+        post_raw(
+            b'{"\\u004dodel": "forbidden-model"}',
+            extra_headers={"x-lens-model": "allowed-model"},
+        ).status_code
+        == 404
+    )
+    assert post_raw(b'{"model": "allowed-model", "Model": "forbidden-model"}').status_code == 401
+    assert post_raw(b'{"model": "allowed-model", "Model": " allowed-model "}').status_code == 200
+
+    # Vector 4: header fallback rejects conflicting headers and prefers x-gateway-base-model-name.
+    assert (
+        post_raw(
+            b"",
+            extra_headers={"x-gateway-base-model-name": "forbidden-model", "x-lens-model": "allowed-model"},
+        ).status_code
+        == 401
+    )
+    assert (
+        post_raw(
+            b"",
+            extra_headers={"x-gateway-base-model-name": "allowed-model", "x-lens-model": "forbidden-model"},
+        ).status_code
+        == 401
+    )
+    assert post_raw(b"", extra_headers={"x-gateway-base-model-name": "allowed-model"}).status_code == 200
+    assert post_raw(b"", extra_headers={"x-gateway-base-model-name": "forbidden-model"}).status_code == 404
+    assert (
+        post_raw(
+            b"",
+            extra_headers={"x-gateway-base-model-name": "allowed-model", "x-lens-model": "allowed-model"},
+        ).status_code
+        == 200
+    )
+
+    # Overlong model (>100 chars): expired/invalid token -> 401 (zero touch), valid token -> 404 (with touch), never 500.
+    from datetime import timedelta
+
+    from llm_d_lens.model_service.contracts import utcnow
+
+    overlong_model = "m" * 150
+    expired_rec, expired_raw = service.tokens.create(end_user.id, name="expired-overlong")
+    expired_rec.expires_at = utcnow() - timedelta(seconds=10)
+    ModelAccessTokenDao().save(expired_rec)
+
+    bad_overlong = client.post(
+        f"/api/v1/internal/model-gateway/authorize/cluster/{cluster}/v1/chat/completions",
+        json={"model": overlong_model},
+        headers={"authorization": f"Bearer {expired_raw}"},
+    )
+    assert bad_overlong.status_code == 401
+    assert ModelAccessTokenDao().get(expired_rec.id).last_used_at is None
+
+    fresh_rec, fresh_raw = service.tokens.create(end_user.id, name="fresh-overlong")
+    assert ModelAccessTokenDao().get(fresh_rec.id).last_used_at is None
+    ok_overlong = client.post(
+        f"/api/v1/internal/model-gateway/authorize/cluster/{cluster}/v1/chat/completions",
+        json={"model": overlong_model},
+        headers={"authorization": f"Bearer {fresh_raw}"},
+    )
+    assert ok_overlong.status_code == 404
+    assert ModelAccessTokenDao().get(fresh_rec.id).last_used_at is not None
+
+    # Fallback path also handles len(model) > 100 cleanly without invoking list_active_by_name.
+    monkeypatch.setattr(
+        service.groups,
+        "list_active_by_name",
+        lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("list_active_by_name should be short-circuited")),
+    )
+    assert post_raw(f'{{"model": "{overlong_model}"}}'.encode()).status_code == 404
+
+
+def test_ext_authz_delegated_token_expires_during_single_flight(monkeypatch):
+    import threading
+    import time
+    from datetime import UTC, datetime
+
+    from llm_d_lens.auth.service import default_service
+    from llm_d_lens.db.dao.cluster import ClusterDao
+    from llm_d_lens.model_service import tokens as tokens_module
+    from llm_d_lens.model_service.tokens import verify_delegated_envelope
+
+    auth = default_service()
+    auth.ensure_builtin_roles()
+    cluster = ClusterDao().create("sf-delegated-cluster", "", "apiVersion: v1\nkind: Config").id
+    _patch_target(monkeypatch, execution_id="exec-sf-del", cluster_id=cluster)
+    service = ModelService(auth_service=auth)
+
+    user = _create_user("sf-delegated-user")
+    auth.add_user_binding(user.id, auth.require_role("admin").id, scope_type="global")
+    group = service.create_group(GroupCreateRequest(name="sf-model", clusterId=cluster), created_by=None)
+    service.create_member(MemberCreateRequest(group_id=group.id, execution_id="exec-sf-del"), published_by=None)
+    _, _ = service.tokens.create(user.id)
+    tok_rec = service.tokens.list_for_user(user.id)[0]
+
+    delegated = service.tokens.mint_delegated_run_token(user.id, tok_rec.id, ttl_seconds=10)
+    envelope = verify_delegated_envelope(delegated)
+    assert envelope is not None
+    _tid, _uid, exp = envelope
+
+    # Case 1: Leader populates cache before exp, but delegated exp elapses before waiter wakes.
+    before_exp = datetime.fromtimestamp(exp - 2, tz=UTC)
+    after_exp = datetime.fromtimestamp(exp + 1, tz=UTC)
+    waiter_tid: int | None = None
+    waiter_calls = 0
+    leader_entered = threading.Event()
+    waiter_called_key = threading.Event()
+
+    def controlled_utcnow():
+        nonlocal waiter_calls
+        if threading.get_ident() == waiter_tid:
+            waiter_calls += 1
+            if waiter_calls == 1:
+                waiter_called_key.set()
+                return before_exp
+            return after_exp
+        return before_exp
+
+    monkeypatch.setattr(tokens_module, "utcnow", controlled_utcnow)
+
+    orig_load = service.groups.load_authz_snapshot
+
+    def slow_load(*args, **kwargs):
+        leader_entered.set()
+        waiter_called_key.wait(timeout=2.0)
+        time.sleep(0.05)
+        return orig_load(*args, **kwargs)
+
+    monkeypatch.setattr(service.groups, "load_authz_snapshot", slow_load)
+
+    results: list[object] = []
+    errors: list[BaseException] = []
+
+    def run_leader():
+        try:
+            results.append(
+                service.authorize_request(AuthorizeRequest(token=delegated, model="sf-model"), cluster_id=cluster)
+            )
+        except BaseException as exc:  # noqa: BLE001
+            errors.append(exc)
+
+    def run_waiter():
+        nonlocal waiter_tid
+        waiter_tid = threading.get_ident()
+        leader_entered.wait(timeout=2.0)
+        try:
+            service.authorize_request(AuthorizeRequest(token=delegated, model="sf-model"), cluster_id=cluster)
+            errors.append(AssertionError("waiter should have rejected expired delegated token"))
+        except ModelServiceUnauthorizedError as exc:
+            results.append(exc)
+
+    t1 = threading.Thread(target=run_leader)
+    t2 = threading.Thread(target=run_waiter)
+    t1.start()
+    t2.start()
+    t1.join(timeout=5.0)
+    t2.join(timeout=5.0)
+
+    assert errors == []
+    assert len(results) == 2
+    assert waiter_calls == 2
+    assert any(isinstance(item, ModelServiceUnauthorizedError) for item in results)
+    assert any(not isinstance(item, ModelServiceUnauthorizedError) for item in results)
+
+    # Case 2: Leader itself sees delegated exp elapse during load_authz_snapshot -> fails closed (401).
+    service._authz_cache.clear()
+    leader_now = [before_exp]
+    monkeypatch.setattr(tokens_module, "utcnow", lambda: leader_now[0])
+
+    def expiring_load(*args, **kwargs):
+        res = orig_load(*args, **kwargs)
+        leader_now[0] = after_exp
+        return res
+
+    monkeypatch.setattr(service.groups, "load_authz_snapshot", expiring_load)
+    with pytest.raises(ModelServiceUnauthorizedError):
+        service.authorize_request(AuthorizeRequest(token=delegated, model="sf-model"), cluster_id=cluster)

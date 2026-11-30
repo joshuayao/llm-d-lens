@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import concurrent.futures
+import copy
 import csv
 import gzip
 import hashlib
@@ -41,9 +42,11 @@ from ..telemetry_post import (
     build_client_series,
     build_grafana_links,
     correlate_trace_sessions,
+    enrich_cache_config_from_local_deployment,
     redact_manifest_payload,
     redact_secret_text,
     refresh_persisted_server_telemetry,
+    sanitize_per_pod_series,
     sanitize_server_telemetry,
     synthesize_workload_fallback,
 )
@@ -51,7 +54,7 @@ from ..traces import BaseTrace
 
 MAX_HTML_REPORT_BYTES = 10 * 1024 * 1024
 GZIP_HTML_THRESHOLD_BYTES = 5 * 1024 * 1024
-REPORT_TEMPLATE_VERSION_MARKER = "<!-- lens-report-v42 -->"
+REPORT_TEMPLATE_VERSION_MARKER = "<!-- lens-report-v79 -->"
 _MAX_REPORT_NICS = 16
 _ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;]*m")
 _LEADING_HORIZONTAL_WS_RE = re.compile(r"^[ \t]*")
@@ -493,7 +496,7 @@ def render_summary_csv(
 
         for lat_name, lat_unit, lat_keys in (
             ("ttft", "ms", ("ttft_ms", "ttft")),
-            ("tpot", "ms/tok", ("tpot_ms", "tpot")),
+            ("tpot", "ms", ("tpot_ms", "tpot")),
             ("e2e", "ms", ("e2e_ms", "e2e")),
         ):
             dist = next((win.get(k) for k in lat_keys if isinstance(win.get(k), Mapping)), None)
@@ -599,25 +602,56 @@ def render_summary_csv(
     return buffer.getvalue()
 
 
-def _nic_activity_sort_key(item: Mapping[str, Any]) -> tuple[float, float, str]:
-    rx = item.get("rx_bytes_per_second") if isinstance(item.get("rx_bytes_per_second"), Mapping) else {}
-    tx = item.get("tx_bytes_per_second") if isinstance(item.get("tx_bytes_per_second"), Mapping) else {}
+def _nic_activity_sort_key(item: Mapping[str, Any]) -> tuple[float, float, int, int, float, str]:
     mean_sum = 0.0
     max_sum = 0.0
-    for stat in (rx, tx):
+    for key in (
+        "rdma_rx_bytes_per_second",
+        "rdma_tx_bytes_per_second",
+        "rx_bytes_per_second",
+        "tx_bytes_per_second",
+    ):
+        stat = item.get(key)
+        if not isinstance(stat, Mapping):
+            continue
         mv = stat.get("mean")
         if isinstance(mv, (int, float)) and not isinstance(mv, bool) and math.isfinite(mv):
             mean_sum += max(0.0, float(mv))
         xv = stat.get("max")
         if isinstance(xv, (int, float)) and not isinstance(xv, bool) and math.isfinite(xv):
             max_sum += max(0.0, float(xv))
-    return (-mean_sum, -max_sum, str(item.get("device") or "").strip())
+    up_rank = 1 if item.get("up") is True else 0
+    rdma_rank = 0 if item.get("rdma") is True else 1
+    speed_gbps = 0.0
+    raw_speed_gbps = item.get("speed_gbps")
+    if (
+        isinstance(raw_speed_gbps, (int, float))
+        and not isinstance(raw_speed_gbps, bool)
+        and math.isfinite(raw_speed_gbps)
+        and raw_speed_gbps > 0
+    ):
+        speed_gbps = float(raw_speed_gbps)
+    else:
+        raw_speed_bytes = item.get("speed_bytes")
+        if (
+            isinstance(raw_speed_bytes, (int, float))
+            and not isinstance(raw_speed_bytes, bool)
+            and math.isfinite(raw_speed_bytes)
+            and raw_speed_bytes > 0
+        ):
+            speed_gbps = float(raw_speed_bytes) * 8.0 / 1e9
+    dev_name = str(item.get("device") or item.get("ib_device") or "").strip()
+    return (-mean_sum, -max_sum, -up_rank, rdma_rank, -speed_gbps, dev_name)
 
 
 def _compact_nic_summary_list(raw_nics: Any) -> list[Any]:
     if not isinstance(raw_nics, list):
         return []
-    valid = [item for item in raw_nics if isinstance(item, dict) and str(item.get("device") or "").strip()]
+    valid = [
+        item
+        for item in raw_nics
+        if isinstance(item, dict) and str(item.get("device") or item.get("ib_device") or "").strip()
+    ]
     if len(valid) <= _MAX_REPORT_NICS:
         return valid
     return sorted(valid, key=_nic_activity_sort_key)[:_MAX_REPORT_NICS]
@@ -794,9 +828,9 @@ def _compact_report_payload(
             if isinstance(sys_block.get("network_interfaces"), list):
                 sys_block["network_interfaces"] = _compact_nic_summary_list(sys_block["network_interfaces"])
                 sys_nic_order = [
-                    str(item.get("device")).strip()
+                    str(item.get("device") or item.get("ib_device")).strip()
                     for item in sys_block["network_interfaces"]
-                    if isinstance(item, dict) and item.get("device")
+                    if isinstance(item, dict) and (item.get("device") or item.get("ib_device"))
                 ]
             if isinstance(sys_block.get("series"), list):
                 sys_block["series"] = _compact_series_point_nics(
@@ -821,19 +855,61 @@ def _compact_report_payload(
             per_pod = st.get(pod_key)
             if isinstance(per_pod, list):
                 st[pod_key] = per_pod[:max_pod_series]
+        raw_per_pod_series = st.get("per_pod_series")
+        if isinstance(raw_per_pod_series, list):
+            known_pod_roles = {
+                str(item.get("pod") or ""): str(item.get("role") or "")
+                for item in (st.get("per_pod") or ())
+                if isinstance(item, Mapping) and item.get("pod")
+            }
+            compacted_frames = sanitize_per_pod_series(raw_per_pod_series, known_pod_roles)
+            ordered_pods: list[str] = []
+            seen_pods: set[str] = set()
+            for p_name, p_role in known_pod_roles.items():
+                if p_role != "epp" and p_name not in seen_pods:
+                    seen_pods.add(p_name)
+                    ordered_pods.append(p_name)
+            for frame in compacted_frames:
+                for p_name in frame["pods"]:
+                    if p_name not in seen_pods:
+                        seen_pods.add(p_name)
+                        ordered_pods.append(p_name)
+            if len(ordered_pods) > max_pod_series:
+                allowed_pods = set(ordered_pods[:max_pod_series])
+                compacted_frames = [
+                    {"timestamp": frame["timestamp"], "pods": pods_kept}
+                    for frame in compacted_frames
+                    if (pods_kept := {p: m for p, m in frame["pods"].items() if p in allowed_pods})
+                ]
+            st["per_pod_series"] = _downsample_list(compacted_frames, max_points)
         per_node = st.get("per_node")
         node_nic_orders: dict[str, list[str]] = {}
         if isinstance(per_node, list):
             st["per_node"] = per_node[:max_pod_series]
             for node_entry in st["per_node"]:
-                if isinstance(node_entry, dict) and isinstance(node_entry.get("network_interfaces"), list):
+                if not isinstance(node_entry, dict):
+                    continue
+                if isinstance(node_entry.get("devices"), list):
+                    node_entry["devices"] = [dev for dev in node_entry["devices"] if isinstance(dev, dict)][:32]
+                if isinstance(node_entry.get("numa_memory_bytes"), list):
+                    node_entry["numa_memory_bytes"] = [
+                        val
+                        for val in node_entry["numa_memory_bytes"]
+                        if (
+                            isinstance(val, (int, float))
+                            and not isinstance(val, bool)
+                            and math.isfinite(val)
+                            and val > 0
+                        )
+                    ][:16]
+                if isinstance(node_entry.get("network_interfaces"), list):
                     node_entry["network_interfaces"] = _compact_nic_summary_list(node_entry["network_interfaces"])
                     node_name_key = str(node_entry.get("node") or "").strip()
                     if node_name_key:
                         node_nic_orders[node_name_key] = [
-                            str(item.get("device")).strip()
+                            str(item.get("device") or item.get("ib_device")).strip()
                             for item in node_entry["network_interfaces"]
-                            if isinstance(item, dict) and item.get("device")
+                            if isinstance(item, dict) and (item.get("device") or item.get("ib_device"))
                         ]
         per_node_series = st.get("per_node_series")
         if isinstance(per_node_series, dict):
@@ -868,6 +944,16 @@ def _compact_report_payload(
     ss = compacted.get("sessions_summary")
     if isinstance(ss, dict) and isinstance(ss.get("lanes"), list):
         ss["lanes"] = ss["lanes"][:max_lanes]
+
+    fr = compacted.get("forensics")
+    if isinstance(fr, dict):
+        nixl_bw = fr.get("nixl_bandwidth")
+        if isinstance(nixl_bw, dict):
+            if isinstance(nixl_bw.get("series"), list) and len(nixl_bw["series"]) > max_points:
+                nixl_bw["series"] = _downsample_list(nixl_bw["series"], max_points)
+            per_pod_bw = nixl_bw.get("per_pod")
+            if isinstance(per_pod_bw, dict) and isinstance(per_pod_bw.get("pods"), list):
+                per_pod_bw["pods"] = per_pod_bw["pods"][:max_pod_series]
 
     if isinstance(compacted.get("error_samples"), list):
         compacted["error_samples"] = compacted["error_samples"][:max_errors]
@@ -909,6 +995,8 @@ def render_html_report(
     """Render a self-contained zero-external-URL HTML report under 10 MB."""
     template_html, charts_js = _load_reporting_assets()
     server_telemetry = sanitize_server_telemetry(server_telemetry)
+    if isinstance(server_telemetry, dict) and server_telemetry.get("status") != "unavailable":
+        server_telemetry = enrich_cache_config_from_local_deployment(server_telemetry, task)
     options = _plain_json_value(task.simulation.backend_options) or {}
     error_samples, error_counts = _collect_error_samples(records, limit=200)
     manifest = run_manifest or render_run_manifest(task, server_telemetry=server_telemetry)
@@ -1036,9 +1124,12 @@ def build_report_artifacts(
 
     safe_forensics = redact_manifest_payload(_plain_json_value(forensics or {}))
     safe_client = redact_manifest_payload(_plain_json_value(client_series or {}))
-    safe_server = redact_manifest_payload(
-        _plain_json_value(server_telemetry or {"available": False, "reason": "Server telemetry not collected"})
+    sanitized_server = sanitize_server_telemetry(
+        server_telemetry or {"available": False, "reason": "Server telemetry not collected"}
     )
+    if isinstance(sanitized_server, dict) and sanitized_server.get("status") != "unavailable":
+        sanitized_server = enrich_cache_config_from_local_deployment(sanitized_server, task)
+    safe_server = redact_manifest_payload(_plain_json_value(sanitized_server))
     safe_sessions = redact_manifest_payload(
         _plain_json_value(sessions_summary or {"available": False, "reason": "Session correlation unavailable"})
     )
@@ -1118,6 +1209,8 @@ def persist_refreshed_report_artifacts(
     safe_forensics = redact_manifest_payload(_plain_json_value(forensics))
     safe_client = redact_manifest_payload(_plain_json_value(client_series))
     sanitized_server = sanitize_server_telemetry(server_telemetry) if server_telemetry is not None else None
+    if isinstance(sanitized_server, dict) and sanitized_server.get("status") != "unavailable":
+        sanitized_server = enrich_cache_config_from_local_deployment(sanitized_server, task)
     safe_server = redact_manifest_payload(_plain_json_value(sanitized_server)) if sanitized_server is not None else None
     safe_sessions = (
         redact_manifest_payload(_plain_json_value(sessions_summary)) if sessions_summary is not None else None
@@ -1222,6 +1315,78 @@ def _run_coro_sync(coro_factory):
         return pool.submit(lambda: asyncio.run(coro_factory())).result()
 
 
+def _without_prometheus_metrics(payload: Mapping[str, Any] | None) -> dict[str, Any] | None:
+    """Return a shallow copy excluding ``prometheus_metrics`` for persistence dirty-checks."""
+    if not isinstance(payload, Mapping):
+        return payload
+    return {k: v for k, v in payload.items() if k != "prometheus_metrics"}
+
+
+def _preserve_prior_cpu_cache_config(
+    refreshed: dict[str, Any],
+    pre_refresh_cc: Mapping[str, Any] | None,
+) -> dict[str, Any]:
+    """Preserve prior local-deployment CPU KV capacity metadata if a refresh lacked manifest access."""
+    if not isinstance(pre_refresh_cc, Mapping):
+        return refreshed
+    prev_bytes = pre_refresh_cc.get("cpu_capacity_bytes")
+    if (
+        isinstance(prev_bytes, bool)
+        or not isinstance(prev_bytes, (int, float))
+        or not math.isfinite(prev_bytes)
+        or prev_bytes <= 0
+    ):
+        return refreshed
+    raw_cc = refreshed.get("cache_config")
+    cc = dict(raw_cc) if isinstance(raw_cc, Mapping) else {}
+    cur_bytes = cc.get("cpu_capacity_bytes")
+    has_cur_bytes = (
+        not isinstance(cur_bytes, bool)
+        and isinstance(cur_bytes, (int, float))
+        and math.isfinite(cur_bytes)
+        and cur_bytes > 0
+    )
+    if has_cur_bytes or cc.get("cpu_capacity_source"):
+        return refreshed
+    for key in (
+        "cpu_capacity_bytes",
+        "cpu_capacity_per_replica_bytes",
+        "cpu_capacity_replica_count",
+        "cpu_capacity_source",
+        "host_kv_configured",
+    ):
+        if key in pre_refresh_cc and pre_refresh_cc[key] is not None:
+            cc[key] = pre_refresh_cc[key]
+    updated = dict(refreshed)
+    updated["cache_config"] = cc
+    return updated
+
+
+def _refresh_and_enrich_server_telemetry(
+    task: SimulationTask,
+    server_telemetry: dict[str, Any],
+    client_series: dict[str, Any] | None,
+    *,
+    sessions_summary: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Refresh persisted server telemetry and re-apply local deployment cache enrichment."""
+    pre_refresh_cc = (
+        copy.deepcopy(server_telemetry.get("cache_config")) if isinstance(server_telemetry, Mapping) else None
+    )
+    refreshed = _run_coro_sync(
+        lambda: refresh_persisted_server_telemetry(
+            task,
+            server_telemetry,
+            client_series,
+            sessions_summary=sessions_summary,
+        )
+    )
+    if isinstance(refreshed, dict) and refreshed.get("status") != "unavailable":
+        refreshed = enrich_cache_config_from_local_deployment(refreshed, task)
+        refreshed = _preserve_prior_cpu_cache_config(refreshed, pre_refresh_cc)
+    return refreshed
+
+
 def _refresh_stale_report_for_bundle(task: SimulationTask, raw_task_dir: Path, report_dir: Path, root: Path) -> None:
     existing_cs = _read_safe_report_json(report_dir / REPORT_FILENAMES["client_series"], raw_task_dir, root)
     existing_forensics = _read_safe_report_json(report_dir / REPORT_FILENAMES["forensics"], raw_task_dir, root)
@@ -1236,7 +1401,19 @@ def _refresh_stale_report_for_bundle(task: SimulationTask, raw_task_dir: Path, r
         }
     )
     server_stale = raw_server is not None and raw_server.get("schema_version") != SERVER_TELEMETRY_SCHEMA_VERSION
-    server_dirty = raw_server is not None and (server_telemetry != raw_server or server_stale)
+    server_dirty = raw_server is not None and (
+        _without_prometheus_metrics(server_telemetry) != _without_prometheus_metrics(raw_server) or server_stale
+    )
+    cache_enriched = False
+    if (
+        raw_server is not None
+        and isinstance(server_telemetry, dict)
+        and server_telemetry.get("status") != "unavailable"
+    ):
+        pre_enrich_cc = copy.deepcopy(server_telemetry.get("cache_config"))
+        server_telemetry = enrich_cache_config_from_local_deployment(server_telemetry, task)
+        cache_enriched = server_telemetry.get("cache_config") != pre_enrich_cc
+    persist_server = server_dirty or cache_enriched
     try:
         safe_html_path = ensure_safe_subpath(
             report_dir / REPORT_FILENAMES["report_html"],
@@ -1285,15 +1462,13 @@ def _refresh_stale_report_for_bundle(task: SimulationTask, raw_task_dir: Path, r
             else existing_cs
         )
         if server_dirty and raw_server is not None:
-            server_telemetry = _run_coro_sync(
-                lambda: refresh_persisted_server_telemetry(
-                    task,
-                    server_telemetry,
-                    enriched_cs,
-                    sessions_summary=existing_sessions,
-                )
+            server_telemetry = _refresh_and_enrich_server_telemetry(
+                task,
+                server_telemetry,
+                enriched_cs,
+                sessions_summary=existing_sessions,
             )
-        if existing_forensics is None or forensics_stale or server_dirty:
+        if existing_forensics is None or forensics_stale or persist_server:
             forensics = analyze_forensics(
                 task,
                 client_series=enriched_cs,
@@ -1317,7 +1492,7 @@ def _refresh_stale_report_for_bundle(task: SimulationTask, raw_task_dir: Path, r
                 records=[],
                 report_dir=report_dir,
                 only_refresh_existing_html=False,
-                persist_server_telemetry=server_dirty,
+                persist_server_telemetry=persist_server,
             )
         except (OSError, ValueError):
             return
@@ -1344,13 +1519,11 @@ def _refresh_stale_report_for_bundle(task: SimulationTask, raw_task_dir: Path, r
     ):
         sessions_summary = existing_sessions
     if server_dirty and raw_server is not None:
-        server_telemetry = _run_coro_sync(
-            lambda: refresh_persisted_server_telemetry(
-                task,
-                server_telemetry,
-                client_series,
-                sessions_summary=sessions_summary,
-            )
+        server_telemetry = _refresh_and_enrich_server_telemetry(
+            task,
+            server_telemetry,
+            client_series,
+            sessions_summary=sessions_summary,
         )
     is_partial = task.status != "completed" or task.artifacts_incomplete or task.result is None
     forensics = analyze_forensics(
@@ -1374,7 +1547,7 @@ def _refresh_stale_report_for_bundle(task: SimulationTask, raw_task_dir: Path, r
             records=records,
             report_dir=report_dir,
             only_refresh_existing_html=False,
-            persist_server_telemetry=server_dirty,
+            persist_server_telemetry=persist_server,
             persist_sessions_summary=True,
         )
     except (OSError, ValueError):

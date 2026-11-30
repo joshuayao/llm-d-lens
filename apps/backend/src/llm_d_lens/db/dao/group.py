@@ -11,7 +11,7 @@ from sqlalchemy import delete as sa_delete
 from sqlalchemy import func, select
 
 from llm_d_lens.auth.records import GroupRecord, GroupRoleBindingRecord, UserGroupRecord, utcnow
-from llm_d_lens.db.dao.base import BaseDao
+from llm_d_lens.db.dao.base import BaseDao, invalidate_model_authz_cache
 from llm_d_lens.db.models.group import GroupRoleBindingRow, GroupRow, UserGroupRow
 
 
@@ -63,7 +63,9 @@ class GroupDao(BaseDao):
             )
             session.add(row)
             session.flush()
-            return _group_to_record(row)
+            created = _group_to_record(row)
+        invalidate_model_authz_cache()
+        return created
 
     def get(self, group_id: str) -> GroupRecord | None:
         with self._read_only() as session:
@@ -117,21 +119,31 @@ class GroupDao(BaseDao):
             row.authz_version = record.authz_version
             row.updated_at = utcnow()
             session.flush()
-            return _group_to_record(row)
+            saved = _group_to_record(row)
+        invalidate_model_authz_cache()
+        return saved
 
     def delete(self, group_id: str) -> None:
+        deleted = False
         with self._transaction() as session:
             row = session.get(GroupRow, group_id)
             if row is not None:
                 session.delete(row)
+                deleted = True
+        if deleted:
+            invalidate_model_authz_cache()
 
     def bump_authz_version(self, group_id: str) -> None:
         """Invalidate members' cached authorization when membership changes (section 7.12)."""
+        bumped = False
         with self._transaction() as session:
             row = session.get(GroupRow, group_id)
             if row is not None:
                 row.authz_version = (row.authz_version or 1) + 1
                 row.updated_at = utcnow()
+                bumped = True
+        if bumped:
+            invalidate_model_authz_cache()
 
 
 class UserGroupDao(BaseDao):
@@ -149,9 +161,11 @@ class UserGroupDao(BaseDao):
             else:
                 row.source = record.source
             session.flush()
-            return UserGroupRecord(
+            added = UserGroupRecord(
                 user_id=row.user_id, group_id=row.group_id, source=row.source, created_at=row.created_at
             )
+        invalidate_model_authz_cache()
+        return added
 
     def list_for_user(self, user_id: str) -> list[UserGroupRecord]:
         with self._read_only() as session:
@@ -184,10 +198,14 @@ class UserGroupDao(BaseDao):
             ]
 
     def remove(self, user_id: str, group_id: str) -> None:
+        removed = False
         with self._transaction() as session:
             row = session.get(UserGroupRow, (user_id, group_id))
             if row is not None:
                 session.delete(row)
+                removed = True
+        if removed:
+            invalidate_model_authz_cache()
 
     def set_members(self, group_id: str, user_ids: set[str], *, source: str = "manual") -> None:
         """Replace the group's memberships, preserving rows whose source differs."""
@@ -199,6 +217,7 @@ class UserGroupDao(BaseDao):
             for user_id in sorted(user_ids):
                 if session.get(UserGroupRow, (user_id, group_id)) is None:
                     session.add(UserGroupRow(user_id=user_id, group_id=group_id, source=source))
+        invalidate_model_authz_cache()
 
 
 class GroupRoleBindingDao(BaseDao):
@@ -207,7 +226,9 @@ class GroupRoleBindingDao(BaseDao):
             row = GroupRoleBindingRow(**_binding_columns(record))
             session.add(row)
             session.flush()
-            return _binding_to_record(row)
+            created = _binding_to_record(row)
+        invalidate_model_authz_cache()
+        return created
 
     def list_for_group(self, group_id: str) -> list[GroupRoleBindingRecord]:
         with self._read_only() as session:
@@ -241,10 +262,14 @@ class GroupRoleBindingDao(BaseDao):
             return _binding_to_record(row) if row else None
 
     def delete(self, binding_id: str) -> None:
+        deleted = False
         with self._transaction() as session:
             row = session.get(GroupRoleBindingRow, binding_id)
             if row is not None:
                 session.delete(row)
+                deleted = True
+        if deleted:
+            invalidate_model_authz_cache()
 
 
 def _binding_columns(record: GroupRoleBindingRecord) -> dict[str, object]:

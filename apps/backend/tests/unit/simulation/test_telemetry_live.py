@@ -785,6 +785,17 @@ async def test_incluster_wraps_stdin_omits_pod_env_and_redacts_stderr(tmp_path: 
     assert "[REDACTED]" in str(proc_exc.value)
 
 
+def _forbid_k8s_calls(monkeypatch: pytest.MonkeyPatch) -> None:
+    from llm_d_lens.monitoring.profiling import service as profiling_service
+
+    async def _boom(*_args, **_kwargs):
+        raise AssertionError("Kubernetes API must not be called in live telemetry polling")
+
+    monkeypatch.setattr(profiling_service, "list_resources", _boom)
+    if hasattr(profiling_service, "_discover_epp_service"):
+        monkeypatch.setattr(profiling_service, "_discover_epp_service", _boom)
+
+
 def _fake_prom_cm():
     import contextlib
 
@@ -797,8 +808,9 @@ def _fake_prom_cm():
 
 @pytest.mark.asyncio
 async def test_poll_prometheus_uses_1m_window_pod_scoping_and_new_engine_queries(tmp_path: Path, monkeypatch):
+    assert not hasattr(telemetry_live, "list_resources")
+    _forbid_k8s_calls(monkeypatch)
     monkeypatch.setattr(telemetry_live, "_hardware_profiles", lambda: [])
-    monkeypatch.setattr(telemetry_live, "list_resources", lambda *_a, **_kw: _async_val([]))
     monkeypatch.setattr(telemetry_live, "create_prometheus_client", _fake_prom_cm())
 
     async def _fake_prom_ep(_cluster_id):
@@ -1185,8 +1197,8 @@ async def test_edge_cases_external_mode_prom_unavailable_nan_warmup_and_stopped(
         backend_options={"warmup_seconds": 15.0},
     )
     nan_collector = _make_collector(tmp_path, task=dep_task)
+    _forbid_k8s_calls(monkeypatch)
     monkeypatch.setattr(telemetry_live, "_hardware_profiles", lambda: [])
-    monkeypatch.setattr(telemetry_live, "list_resources", lambda *_a, **_kw: _async_val([]))
     monkeypatch.setattr(
         telemetry_live,
         "_discover_components",
@@ -1486,6 +1498,7 @@ async def test_poll_prometheus_pci_dra_single_card_on_8card_node_with_403_slices
 
     xpu_profile = get_profile("intel-xpu")
     assert xpu_profile is not None
+    _forbid_k8s_calls(monkeypatch)
     monkeypatch.setattr(telemetry_live, "_hardware_profiles", lambda: [xpu_profile])
     monkeypatch.setattr(telemetry_live, "create_prometheus_client", _fake_prom_cm())
     monkeypatch.setattr(
@@ -1499,65 +1512,30 @@ async def test_poll_prometheus_pci_dra_single_card_on_8card_node_with_403_slices
         lambda _ns, _cid: _async_val({"epp": ["epp-0"], "prefill": [], "decode": ["decode-0"]}),
     )
 
-    pods = [
-        {
-            "metadata": {
-                "name": "decode-0",
-                "namespace": "ns-xpu",
-                "uid": "uid-decode-0",
-                "creationTimestamp": "2026-11-26T08:00:00Z",
-            },
-            "spec": {"nodeName": "smc-18"},
-            "status": {"startTime": "2026-11-26T08:00:05Z"},
-        }
-    ]
-    claims = [
-        {
-            "metadata": {"name": "claim-decode-0", "namespace": "ns-xpu"},
-            "status": {
-                "reservedFor": [{"resource": "pods", "name": "decode-0", "uid": "uid-decode-0"}],
-                "allocation": {
-                    "allocationTimestamp": "2026-11-26T08:00:02Z",
-                    "devices": {
-                        "results": [
-                            {
-                                "driver": "gpu.intel.com",
-                                "pool": "smc-18",
-                                "device": "0000-03-00-0-0xe211",
-                            }
-                        ]
-                    },
-                },
-            },
-        }
-    ]
-
-    async def _fake_list_resources(kind: str, *, namespace: str | None = None, cluster_id: str | None = None):
-        if kind == "pods" and namespace == "ns-xpu":
-            return pods
-        if kind == "resourceclaims.resource.k8s.io" and namespace == "ns-xpu":
-            return claims
-        if kind == "resourceslices.resource.k8s.io":
-            raise RuntimeError("403 Forbidden: cluster-scoped ResourceSlices require admin")
-        return []
-
-    monkeypatch.setattr(telemetry_live, "list_resources", _fake_list_resources)
-
     sample_ts = datetime(2026, 11, 26, 8, 5, 0, tzinfo=UTC).timestamp()
     all_8_pcis = [f"0000:0{i}:00.0" for i in range(3, 11)]
     seen_queries: list[str] = []
 
     async def _fake_query(_client, expr: str):
         seen_queries.append(expr)
-        if expr.startswith("hw_gpu_utilization_ratio"):
+        if "kube_pod_info" in expr:
+            return [{"metric": {"pod": "decode-0", "namespace": "ns-xpu", "node": "smc-18"}, "value": [sample_ts, "1"]}]
+        if "kube_node_labels" in expr:
+            return [
+                {
+                    "metric": {"node": "smc-18", "label_intel_feature_node_kubernetes_io_gpu": "true"},
+                    "value": [sample_ts, "1"],
+                }
+            ]
+        if "hw_gpu_utilization_ratio" in expr:
             return [
                 {
                     "metric": {
                         "node": "smc-18",
                         "pci_bdf": pci,
                         "hw_gpu_task": "compute-all",
-                        "namespace": "intel-xpumd",
-                        "pod": "xpumd-smc18",
+                        "namespace": "ns-xpu" if pci == "0000:03:00.0" else "intel-xpumd",
+                        "pod": "decode-0" if pci == "0000:03:00.0" else "xpumd-smc18",
                     },
                     "value": [sample_ts, "0.9784" if pci == "0000:03:00.0" else "0.0"],
                 }
@@ -1569,8 +1547,8 @@ async def test_poll_prometheus_pci_dra_single_card_on_8card_node_with_403_slices
                     "metric": {
                         "node": "smc-18",
                         "pci_bdf": pci,
-                        "namespace": "intel-xpumd",
-                        "pod": "xpumd-smc18",
+                        "namespace": "ns-xpu" if pci == "0000:03:00.0" else "intel-xpumd",
+                        "pod": "decode-0" if pci == "0000:03:00.0" else "xpumd-smc18",
                     },
                     "value": [sample_ts, "135.0" if pci == "0000:03:00.0" else "35.0"],
                 }
@@ -1590,8 +1568,8 @@ async def test_poll_prometheus_pci_dra_single_card_on_8card_node_with_403_slices
     assert collector._accelerator_available is True
 
     # Verify PCI-filtered unaggregated XPUM queries were issued, never unscoped cluster-wide avg/sum
-    util_queries = [q for q in seen_queries if "hw_gpu_utilization_ratio" in q]
-    power_queries = [q for q in seen_queries if "hw_power_watts" in q]
+    util_queries = [q for q in seen_queries if "hw_gpu_utilization_ratio" in q and "pci_bdf" in q]
+    power_queries = [q for q in seen_queries if "hw_power_watts" in q and "pci_bdf" in q]
     assert len(util_queries) == 1
     assert len(power_queries) == 1
     assert 'pci_bdf=~"(?i)(?:0000:03:00\\\\.0)"' in util_queries[0]
@@ -1606,6 +1584,7 @@ async def test_poll_prometheus_pci_dra_multicard_pd_and_excludes_unrelated_pod(t
 
     xpu_profile = get_profile("intel-xpu")
     assert xpu_profile is not None
+    _forbid_k8s_calls(monkeypatch)
     monkeypatch.setattr(telemetry_live, "_hardware_profiles", lambda: [xpu_profile])
     monkeypatch.setattr(telemetry_live, "create_prometheus_client", _fake_prom_cm())
     monkeypatch.setattr(
@@ -1613,108 +1592,79 @@ async def test_poll_prometheus_pci_dra_multicard_pd_and_excludes_unrelated_pod(t
         "_prometheus_endpoint",
         lambda _cid: _async_val(SimpleNamespace(source="prometheus")),
     )
+
+    state = {"empty": False}
     monkeypatch.setattr(
         telemetry_live,
         "_discover_components",
-        lambda _ns, _cid: _async_val({"epp": ["epp-0"], "prefill": ["prefill-0"], "decode": ["decode-0"]}),
+        lambda _ns, _cid: _async_val(
+            {"epp": [], "prefill": [], "decode": []}
+            if state["empty"]
+            else {"epp": ["epp-0"], "prefill": ["prefill-0"], "decode": ["decode-0"]}
+        ),
     )
-
-    pods = [
-        {
-            "metadata": {
-                "name": name,
-                "namespace": "ns-pd",
-                "uid": f"uid-{name}",
-                "creationTimestamp": "2026-11-26T08:00:00Z",
-            },
-            "spec": {"nodeName": "smc-18"},
-            "status": {"startTime": "2026-11-26T08:00:05Z"},
-        }
-        for name in ("prefill-0", "decode-0", "benchmark-runner-0")
-    ]
-    claims = [
-        {
-            "metadata": {"name": f"claim-{pod_name}", "namespace": "ns-pd"},
-            "status": {
-                "reservedFor": [{"resource": "pods", "name": pod_name, "uid": f"uid-{pod_name}"}],
-                "allocation": {
-                    "allocationTimestamp": "2026-11-26T08:00:02Z",
-                    "devices": {"results": [{"driver": "gpu.intel.com", "pool": "smc-18-pool", "device": dev_name}]},
-                },
-            },
-        }
-        for pod_name, dev_name in (
-            ("prefill-0", "gpu-0"),
-            ("decode-0", "gpu-1"),
-            ("benchmark-runner-0", "gpu-2"),
-        )
-    ]
-    slices = [
-        {
-            "spec": {
-                "driver": "gpu.intel.com",
-                "nodeName": "smc-18",
-                "pool": {"name": "smc-18-pool"},
-                "devices": [
-                    {"name": "gpu-0", "attributes": {"pciAddress": {"string": "0000:3a:00.0"}}},
-                    {"name": "gpu-1", "attributes": {"pciAddress": {"string": "0000:4a:00.0"}}},
-                    {"name": "gpu-2", "attributes": {"pciAddress": {"string": "0000:5a:00.0"}}},
-                ],
-            }
-        }
-    ]
-
-    state = {"empty": False}
-
-    async def _fake_list_resources(kind: str, *, namespace: str | None = None, cluster_id: str | None = None):
-        if state["empty"]:
-            return []
-        if kind == "pods" and namespace == "ns-pd":
-            return pods
-        if kind == "resourceclaims.resource.k8s.io" and namespace == "ns-pd":
-            return claims
-        if kind == "resourceslices.resource.k8s.io":
-            return slices
-        return []
-
-    monkeypatch.setattr(telemetry_live, "list_resources", _fake_list_resources)
 
     sample_ts = datetime(2026, 11, 26, 8, 5, 0, tzinfo=UTC).timestamp()
     util_by_pci = {
-        "0000:3A:00.0": "0.80",  # prefill-0 (uppercase hex tested)
-        "0000:4a:00.0": "0.60",  # decode-0
-        "0000:5a:00.0": "0.99",  # benchmark-runner-0 (must be excluded)
+        "0000:3A:00.0": ("prefill-0", "0.80"),  # prefill-0 (uppercase hex tested)
+        "0000:4a:00.0": ("decode-0", "0.60"),  # decode-0
+        "0000:5a:00.0": ("benchmark-runner-0", "0.99"),  # benchmark-runner-0 (must be excluded)
     }
     for idx in range(5):
-        util_by_pci[f"0000:8{idx}:00.0"] = "0.0"
+        util_by_pci[f"0000:8{idx}:00.0"] = ("xpumd-smc18", "0.0")
 
     power_by_pci = {
-        "0000:3A:00.0": "150.0",
-        "0000:4a:00.0": "110.0",
-        "0000:5a:00.0": "200.0",
+        "0000:3A:00.0": ("prefill-0", "150.0"),
+        "0000:4a:00.0": ("decode-0", "110.0"),
+        "0000:5a:00.0": ("benchmark-runner-0", "200.0"),
     }
     for idx in range(5):
-        power_by_pci[f"0000:8{idx}:00.0"] = "35.0"
+        power_by_pci[f"0000:8{idx}:00.0"] = ("xpumd-smc18", "35.0")
 
     seen_queries: list[str] = []
 
     async def _fake_query(_client, expr: str):
         seen_queries.append(expr)
-        if expr.startswith("hw_gpu_utilization_ratio"):
+        if state["empty"]:
+            return []
+        if "kube_pod_info" in expr:
+            return [
+                {"metric": {"pod": pod_name, "namespace": "ns-pd", "node": "smc-18"}, "value": [sample_ts, "1"]}
+                for pod_name in ("prefill-0", "decode-0", "benchmark-runner-0")
+            ]
+        if "kube_node_labels" in expr:
             return [
                 {
-                    "metric": {"node": "smc-18", "pci_bdf": pci, "hw_gpu_task": "compute-all"},
+                    "metric": {"node": "smc-18", "label_intel_feature_node_kubernetes_io_gpu": "true"},
+                    "value": [sample_ts, "1"],
+                }
+            ]
+        if "hw_gpu_utilization_ratio" in expr:
+            return [
+                {
+                    "metric": {
+                        "node": "smc-18",
+                        "pci_bdf": pci,
+                        "hw_gpu_task": "compute-all",
+                        "namespace": "ns-pd" if pod_name != "xpumd-smc18" else "intel-xpumd",
+                        "pod": pod_name,
+                    },
                     "value": [sample_ts, val],
                 }
-                for pci, val in util_by_pci.items()
+                for pci, (pod_name, val) in util_by_pci.items()
             ]
         if expr.startswith("hw_power_watts"):
             return [
                 {
-                    "metric": {"node": "smc-18", "pci_bdf": pci},
+                    "metric": {
+                        "node": "smc-18",
+                        "pci_bdf": pci,
+                        "namespace": "ns-pd" if pod_name != "xpumd-smc18" else "intel-xpumd",
+                        "pod": pod_name,
+                    },
                     "value": [sample_ts, val],
                 }
-                for pci, val in power_by_pci.items()
+                for pci, (pod_name, val) in power_by_pci.items()
             ]
         return []
 
@@ -1731,7 +1681,7 @@ async def test_poll_prometheus_pci_dra_multicard_pd_and_excludes_unrelated_pod(t
     assert latest["accelerator_util_pct"] == 70.0  # avg(80.0, 60.0), NOT 17.5 or benchmark-runner-0
     assert latest["accelerator_power_watts"] == 260.0  # sum(150.0, 110.0), NOT 470.0 or benchmark-runner-0
 
-    util_q = next(q for q in seen_queries if "hw_gpu_utilization_ratio" in q)
+    util_q = next(q for q in seen_queries if "hw_gpu_utilization_ratio" in q and "pci_bdf" in q)
     assert "0000:3a:00" in util_q
     assert "0000:4a:00" in util_q
     assert "0000:5a:00" not in util_q  # unrelated benchmark pod excluded from PCI filter
@@ -1746,6 +1696,15 @@ async def test_poll_prometheus_pci_dra_multicard_pd_and_excludes_unrelated_pod(t
     assert cleared.get("accelerator_util_pct") is None
     assert cleared.get("accelerator_power_watts") is None
     assert collector._accelerator_available is False
+    assert not any(
+        "pci_bdf=~" in q or "hw_power_watts" in q or q.startswith(("avg(hw_gpu_", "sum(hw_gpu_", "sum(hw_power_"))
+        for q in seen_queries
+    )
+
+    # Steady-state poll <30s later emits zero XPUM queries at all
+    seen_queries.clear()
+    mono_clock["t"] = 140.0
+    await collector._poll_prometheus()
     assert not any("hw_gpu_utilization_ratio" in q or "hw_power_watts" in q for q in seen_queries)
 
 
@@ -1760,6 +1719,7 @@ async def test_poll_prometheus_direct_profile_pod_scoping_and_zero_allocation_no
     assert nvidia_profile is not None and xpu_profile is not None
 
     # 1. Direct-labelled profile (NVIDIA DCGM) with serving_pods -> filters by namespace AND pod=~"..."
+    _forbid_k8s_calls(monkeypatch)
     monkeypatch.setattr(telemetry_live, "_hardware_profiles", lambda: [nvidia_profile])
     monkeypatch.setattr(telemetry_live, "create_prometheus_client", _fake_prom_cm())
     monkeypatch.setattr(
@@ -1772,25 +1732,18 @@ async def test_poll_prometheus_direct_profile_pod_scoping_and_zero_allocation_no
         "_discover_components",
         lambda _ns, _cid: _async_val({"epp": ["epp-0"], "prefill": [], "decode": ["decode-0"]}),
     )
-    monkeypatch.setattr(
-        telemetry_live,
-        "list_resources",
-        lambda kind, **_kw: _async_val(
-            [
-                {
-                    "metadata": {"name": "decode-0", "namespace": "ns-nv", "uid": "u1"},
-                    "spec": {"containers": [{"resources": {"limits": {"nvidia.com/gpu": "1"}}}]},
-                }
-            ]
-            if kind == "pods"
-            else []
-        ),
-    )
 
     seen_queries: list[str] = []
 
     async def _nv_query(_client, expr: str):
         seen_queries.append(expr)
+        if "kube_pod_container_resource_limits" in expr:
+            return [
+                {
+                    "metric": {"pod": "decode-0", "namespace": "ns-nv", "resource": "nvidia_com_gpu"},
+                    "value": [0, "1"],
+                }
+            ]
         if "DCGM_FI_DEV_GPU_UTIL" in expr:
             return [{"value": [0, "84.25"]}]
         if "DCGM_FI_DEV_POWER_USAGE" in expr:
@@ -1803,56 +1756,85 @@ async def test_poll_prometheus_direct_profile_pod_scoping_and_zero_allocation_no
     nv_collector = _make_collector(tmp_path, task=nv_task)
     await nv_collector._poll_prometheus()
 
-    dcgm_util_q = next(q for q in seen_queries if "DCGM_FI_DEV_GPU_UTIL" in q)
-    dcgm_power_q = next(q for q in seen_queries if "DCGM_FI_DEV_POWER_USAGE" in q)
+    dcgm_util_q = next(q for q in seen_queries if q.startswith("avg(DCGM_FI_DEV_GPU_UTIL"))
+    dcgm_power_q = next(q for q in seen_queries if q.startswith("sum(DCGM_FI_DEV_POWER_USAGE"))
     assert 'namespace="ns-nv"' in dcgm_util_q and 'pod=~"decode-0"' in dcgm_util_q
     assert 'namespace="ns-nv"' in dcgm_power_q and 'pod=~"decode-0"' in dcgm_power_q
     assert nv_collector._server_ring[-1]["accelerator_util_pct"] == 84.25
     assert nv_collector._server_ring[-1]["accelerator_power_watts"] == 310.5
 
-    # 2. PCI-joined profile with zero allocations -> returns None and NEVER emits unscoped cluster-wide PromQL
+    # 2. PCI-joined profile with zero consumer allocations -> returns None and NEVER emits unscoped cluster-wide PromQL
     monkeypatch.setattr(telemetry_live, "_hardware_profiles", lambda: [xpu_profile])
-    monkeypatch.setattr(telemetry_live, "list_resources", lambda *_a, **_kw: _async_val([]))
+    monkeypatch.setattr(
+        telemetry_live,
+        "_discover_components",
+        lambda _ns, _cid: _async_val({"epp": [], "prefill": [], "decode": []}),
+    )
     seen_queries.clear()
+
+    async def _unattributed_xpu_query(_client, expr: str):
+        seen_queries.append(expr)
+        if "hw_gpu_utilization_ratio" in expr:
+            return [
+                {
+                    "metric": {
+                        "node": "smc-18",
+                        "pci_bdf": "0000:03:00.0",
+                        "namespace": "intel-xpumd",
+                        "pod": "xpumd-smc18",
+                    },
+                    "value": [0, "0.95"],
+                }
+            ]
+        return []
+
+    monkeypatch.setattr(telemetry_live, "_prom_query", _unattributed_xpu_query)
     empty_collector = _make_collector(
         tmp_path,
         task=_make_task(
             "ee000004", endpoint_mode="deployment", endpoint_cluster_id="c1", endpoint_namespace="ns-empty"
         ),
     )
-    # Pre-seed _hw_profiles to ensure even when a profile is known, zero allocations never falls back cluster-wide
+    # Pre-seed _hw_profiles to ensure even when discovery returns empty, prior profiles are preserved & zero unscoped queries emit
     empty_collector._hw_profiles = [xpu_profile]
     await empty_collector._poll_prometheus()
 
     latest_empty = empty_collector._server_ring[-1]
+    assert empty_collector._hw_profiles == [xpu_profile]
+    assert empty_collector._device_allocations == {}
     assert latest_empty.get("accelerator_util_pct") is None
     assert latest_empty.get("accelerator_power_watts") is None
     assert empty_collector._accelerator_available is False
+    assert not any(
+        "pci_bdf=~" in q or "hw_power_watts" in q or q.startswith(("avg(hw_gpu_", "sum(hw_gpu_", "sum(hw_power_"))
+        for q in seen_queries
+    )
+
+    # Steady-state poll <30s later emits zero XPUM queries at all
+    seen_queries.clear()
+    await empty_collector._poll_prometheus()
     assert not any("hw_gpu_utilization_ratio" in q or "hw_power_watts" in q for q in seen_queries)
 
     # 3. Direct-labelled profile with empty serving_pods -> still namespace-scoped, never cluster-wide
     monkeypatch.setattr(telemetry_live, "_hardware_profiles", lambda: [nvidia_profile])
-    monkeypatch.setattr(
-        telemetry_live,
-        "_discover_components",
-        lambda _ns, _cid: _async_val({"epp": [], "prefill": [], "decode": []}),
-    )
-    monkeypatch.setattr(
-        telemetry_live,
-        "list_resources",
-        lambda kind, **_kw: _async_val(
-            [
+    seen_queries.clear()
+
+    async def _nv_agg_query(_client, expr: str):
+        seen_queries.append(expr)
+        if "kube_pod_container_resource_limits" in expr:
+            return [
                 {
-                    "metadata": {"name": "vllm-0", "namespace": "ns-nv-agg", "uid": "u2"},
-                    "spec": {"containers": [{"resources": {"limits": {"nvidia.com/gpu": "1"}}}]},
+                    "metric": {"pod": "vllm-0", "namespace": "ns-nv-agg", "resource": "nvidia_com_gpu"},
+                    "value": [0, "1"],
                 }
             ]
-            if kind == "pods"
-            else []
-        ),
-    )
-    seen_queries.clear()
-    monkeypatch.setattr(telemetry_live, "_prom_query", _nv_query)
+        if "DCGM_FI_DEV_GPU_UTIL" in expr:
+            return [{"value": [0, "84.25"]}]
+        if "DCGM_FI_DEV_POWER_USAGE" in expr:
+            return [{"value": [0, "310.5"]}]
+        return []
+
+    monkeypatch.setattr(telemetry_live, "_prom_query", _nv_agg_query)
     nv_agg_collector = _make_collector(
         tmp_path,
         task=_make_task(
@@ -1860,7 +1842,7 @@ async def test_poll_prometheus_direct_profile_pod_scoping_and_zero_allocation_no
         ),
     )
     await nv_agg_collector._poll_prometheus()
-    agg_dcgm_q = next(q for q in seen_queries if "DCGM_FI_DEV_GPU_UTIL" in q)
+    agg_dcgm_q = next(q for q in seen_queries if q.startswith("avg(DCGM_FI_DEV_GPU_UTIL"))
     assert 'namespace="ns-nv-agg"' in agg_dcgm_q
     assert "pod=~" not in agg_dcgm_q
 
@@ -1871,6 +1853,7 @@ async def test_poll_prometheus_pci_pod_status_plugin_allocation(tmp_path: Path, 
 
     xpu_profile = get_profile("intel-xpu")
     assert xpu_profile is not None
+    _forbid_k8s_calls(monkeypatch)
     monkeypatch.setattr(telemetry_live, "_hardware_profiles", lambda: [xpu_profile])
     monkeypatch.setattr(telemetry_live, "create_prometheus_client", _fake_prom_cm())
     monkeypatch.setattr(
@@ -1884,53 +1867,38 @@ async def test_poll_prometheus_pci_pod_status_plugin_allocation(tmp_path: Path, 
         lambda _ns, _cid: _async_val({"epp": [], "prefill": [], "decode": ["decode-plugin-0"]}),
     )
 
-    pods = [
-        {
-            "metadata": {
-                "name": "decode-plugin-0",
-                "namespace": "ns-plugin",
-                "uid": "uid-plug-0",
-                "creationTimestamp": "2026-11-26T08:00:00Z",
-            },
-            "spec": {
-                "nodeName": "smc-18",
-                "containers": [{"resources": {"limits": {"gpu.intel.com/i915": "1"}}}],
-            },
-            "status": {
-                "startTime": "2026-11-26T08:00:05Z",
-                "containerStatuses": [
-                    {
-                        "allocatedResourcesStatus": [
-                            {
-                                "name": "gpu.intel.com/i915",
-                                "resources": [{"resourceID": "0000:06:00.0"}],
-                            }
-                        ]
-                    }
-                ],
-            },
-        }
-    ]
-    monkeypatch.setattr(
-        telemetry_live,
-        "list_resources",
-        lambda kind, **_kw: _async_val(pods if kind == "pods" else []),
-    )
-
     sample_ts = datetime(2026, 11, 26, 8, 5, 0, tzinfo=UTC).timestamp()
 
     async def _fake_query(_client, expr: str):
-        if expr.startswith("hw_gpu_utilization_ratio"):
+        if "kube_pod_container_resource_limits" in expr:
             return [
                 {
-                    "metric": {"node": "smc-18", "pci_bdf": "0000:06:00.0", "hw_gpu_task": "compute-all"},
+                    "metric": {"pod": "decode-plugin-0", "namespace": "ns-plugin", "resource": "gpu_intel_com_i915"},
+                    "value": [sample_ts, "1"],
+                }
+            ]
+        if "hw_gpu_utilization_ratio" in expr:
+            return [
+                {
+                    "metric": {
+                        "node": "smc-18",
+                        "pci_bdf": "0000:06:00.0",
+                        "hw_gpu_task": "compute-all",
+                        "namespace": "ns-plugin",
+                        "pod": "decode-plugin-0",
+                    },
                     "value": [sample_ts, "0.625"],
                 }
             ]
         if expr.startswith("hw_power_watts"):
             return [
                 {
-                    "metric": {"node": "smc-18", "pci_bdf": "0000:06:00.0"},
+                    "metric": {
+                        "node": "smc-18",
+                        "pci_bdf": "0000:06:00.0",
+                        "namespace": "ns-plugin",
+                        "pod": "decode-plugin-0",
+                    },
                     "value": [sample_ts, "120.0"],
                 }
             ]
@@ -1954,6 +1922,7 @@ async def test_poll_prometheus_multi_namespace_direct_profile_regex_no_or(tmp_pa
 
     nvidia_profile = get_profile("nvidia")
     assert nvidia_profile is not None
+    _forbid_k8s_calls(monkeypatch)
     monkeypatch.setattr(telemetry_live, "_hardware_profiles", lambda: [nvidia_profile])
     monkeypatch.setattr(telemetry_live, "create_prometheus_client", _fake_prom_cm())
     monkeypatch.setattr(
@@ -1961,29 +1930,22 @@ async def test_poll_prometheus_multi_namespace_direct_profile_regex_no_or(tmp_pa
         "_prometheus_endpoint",
         lambda _cid: _async_val(SimpleNamespace(source="prometheus")),
     )
-    monkeypatch.setattr(
-        telemetry_live,
-        "list_resources",
-        lambda kind, **_kw: _async_val(
-            [
-                {
-                    "metadata": {"name": "prefill-0", "namespace": "ns-a", "uid": "u1"},
-                    "spec": {"containers": [{"resources": {"limits": {"nvidia.com/gpu": "1"}}}]},
-                },
-                {
-                    "metadata": {"name": "decode-0", "namespace": "ns-b", "uid": "u2"},
-                    "spec": {"containers": [{"resources": {"limits": {"nvidia.com/gpu": "1"}}}]},
-                },
-            ]
-            if kind == "pods"
-            else []
-        ),
-    )
 
     seen_queries: list[str] = []
 
     async def _nv_query(_client, expr: str):
         seen_queries.append(expr)
+        if "kube_pod_container_resource_limits" in expr:
+            return [
+                {
+                    "metric": {"pod": "prefill-0", "namespace": "ns-a", "resource": "nvidia_com_gpu"},
+                    "value": [0, "1"],
+                },
+                {
+                    "metric": {"pod": "decode-0", "namespace": "ns-b", "resource": "nvidia_com_gpu"},
+                    "value": [0, "1"],
+                },
+            ]
         if "DCGM_FI_DEV_GPU_UTIL" in expr:
             return [{"value": [0, "75.0"]}]
         if "DCGM_FI_DEV_POWER_USAGE" in expr:
@@ -2010,8 +1972,8 @@ async def test_poll_prometheus_multi_namespace_direct_profile_regex_no_or(tmp_pa
     )
     await collector._poll_prometheus()
 
-    util_q = next(q for q in seen_queries if "DCGM_FI_DEV_GPU_UTIL" in q)
-    power_q = next(q for q in seen_queries if "DCGM_FI_DEV_POWER_USAGE" in q)
+    util_q = next(q for q in seen_queries if q.startswith("avg(DCGM_FI_DEV_GPU_UTIL"))
+    power_q = next(q for q in seen_queries if q.startswith("sum(DCGM_FI_DEV_POWER_USAGE"))
     assert 'namespace=~"ns-a|ns-b"' in util_q and 'pod=~"decode-0|prefill-0"' in util_q
     assert " or " not in util_q
     assert 'namespace=~"ns-a|ns-b"' in power_q and 'pod=~"decode-0|prefill-0"' in power_q
@@ -2036,8 +1998,8 @@ async def test_poll_prometheus_multi_namespace_direct_profile_regex_no_or(tmp_pa
     )
     await collector_no_pods._poll_prometheus()
 
-    util_q_no_pod = next(q for q in seen_queries if "DCGM_FI_DEV_GPU_UTIL" in q)
-    power_q_no_pod = next(q for q in seen_queries if "DCGM_FI_DEV_POWER_USAGE" in q)
+    util_q_no_pod = next(q for q in seen_queries if q.startswith("avg(DCGM_FI_DEV_GPU_UTIL"))
+    power_q_no_pod = next(q for q in seen_queries if q.startswith("sum(DCGM_FI_DEV_POWER_USAGE"))
     assert 'namespace=~"ns-a|ns-b"' in util_q_no_pod and "pod=~" not in util_q_no_pod and " or " not in util_q_no_pod
     assert 'namespace=~"ns-a|ns-b"' in power_q_no_pod and "pod=~" not in power_q_no_pod and " or " not in power_q_no_pod
 
@@ -2048,6 +2010,7 @@ async def test_poll_prometheus_multi_namespace_pci_per_ns_serving_pod_scoping(tm
 
     xpu_profile = get_profile("intel-xpu")
     assert xpu_profile is not None
+    _forbid_k8s_calls(monkeypatch)
     monkeypatch.setattr(telemetry_live, "_hardware_profiles", lambda: [xpu_profile])
     monkeypatch.setattr(telemetry_live, "create_prometheus_client", _fake_prom_cm())
     monkeypatch.setattr(
@@ -2056,124 +2019,97 @@ async def test_poll_prometheus_multi_namespace_pci_per_ns_serving_pod_scoping(tm
         lambda _cid: _async_val(SimpleNamespace(source="prometheus")),
     )
 
-    # ns-a has serving pod "decode-0"; ns-b has serving pod "prefill-0" AND an unrelated pod ALSO named "decode-0"
-    pods_by_ns = {
-        "ns-a": [
-            {
-                "metadata": {
-                    "name": "decode-0",
-                    "namespace": "ns-a",
-                    "uid": "uid-a-decode",
-                    "creationTimestamp": "2026-11-26T08:00:00Z",
-                },
-                "spec": {"nodeName": "smc-18"},
-                "status": {"startTime": "2026-11-26T08:00:05Z"},
-            }
-        ],
-        "ns-b": [
-            {
-                "metadata": {
-                    "name": "prefill-0",
-                    "namespace": "ns-b",
-                    "uid": "uid-b-prefill",
-                    "creationTimestamp": "2026-11-26T08:00:00Z",
-                },
-                "spec": {"nodeName": "smc-18"},
-                "status": {"startTime": "2026-11-26T08:00:05Z"},
-            },
-            {
-                "metadata": {
-                    "name": "decode-0",
-                    "namespace": "ns-b",
-                    "uid": "uid-b-unrelated",
-                    "creationTimestamp": "2026-11-26T08:00:00Z",
-                },
-                "spec": {"nodeName": "smc-18"},
-                "status": {"startTime": "2026-11-26T08:00:05Z"},
-            },
-        ],
-    }
-    claims_by_ns = {
-        "ns-a": [
-            {
-                "metadata": {"name": "claim-a-decode", "namespace": "ns-a"},
-                "status": {
-                    "reservedFor": [{"resource": "pods", "name": "decode-0", "uid": "uid-a-decode"}],
-                    "allocation": {
-                        "allocationTimestamp": "2026-11-26T08:00:02Z",
-                        "devices": {
-                            "results": [{"driver": "gpu.intel.com", "pool": "smc-18", "device": "0000-03-00-0-0xe211"}]
-                        },
-                    },
-                },
-            }
-        ],
-        "ns-b": [
-            {
-                "metadata": {"name": "claim-b-prefill", "namespace": "ns-b"},
-                "status": {
-                    "reservedFor": [{"resource": "pods", "name": "prefill-0", "uid": "uid-b-prefill"}],
-                    "allocation": {
-                        "allocationTimestamp": "2026-11-26T08:00:02Z",
-                        "devices": {
-                            "results": [{"driver": "gpu.intel.com", "pool": "smc-18", "device": "0000-04-00-0-0xe211"}]
-                        },
-                    },
-                },
-            },
-            {
-                "metadata": {"name": "claim-b-unrelated", "namespace": "ns-b"},
-                "status": {
-                    "reservedFor": [{"resource": "pods", "name": "decode-0", "uid": "uid-b-unrelated"}],
-                    "allocation": {
-                        "allocationTimestamp": "2026-11-26T08:00:02Z",
-                        "devices": {
-                            "results": [{"driver": "gpu.intel.com", "pool": "smc-18", "device": "0000-05-00-0-0xe211"}]
-                        },
-                    },
-                },
-            },
-        ],
-    }
-
-    async def _fake_list_resources(kind: str, *, namespace: str | None = None, cluster_id: str | None = None):
-        if kind == "pods" and namespace in pods_by_ns:
-            return pods_by_ns[namespace]
-        if kind == "resourceclaims.resource.k8s.io" and namespace in claims_by_ns:
-            return claims_by_ns[namespace]
-        return []
-
-    monkeypatch.setattr(telemetry_live, "list_resources", _fake_list_resources)
-
     sample_ts = datetime(2026, 11, 26, 8, 5, 0, tzinfo=UTC).timestamp()
 
     async def _fake_query(_client, expr: str):
-        if expr.startswith("hw_gpu_utilization_ratio"):
+        if "kube_pod_info" in expr:
+            return [
+                {"metric": {"pod": "decode-0", "namespace": "ns-a", "node": "smc-18"}, "value": [sample_ts, "1"]},
+                {"metric": {"pod": "prefill-0", "namespace": "ns-b", "node": "smc-18"}, "value": [sample_ts, "1"]},
+            ]
+        if "kube_node_labels" in expr:
             return [
                 {
-                    "metric": {"node": "smc-18", "pci_bdf": "0000:03:00.0", "hw_gpu_task": "compute-all"},
+                    "metric": {"node": "smc-18", "label_intel_feature_node_kubernetes_io_gpu": "true"},
+                    "value": [sample_ts, "1"],
+                }
+            ]
+        if "hw_gpu_utilization_ratio" in expr:
+            return [
+                {
+                    "metric": {
+                        "node": "smc-18",
+                        "pci_bdf": "0000:03:00.0",
+                        "hw_gpu_task": "compute-all",
+                        "namespace": "ns-a",
+                        "pod": "decode-0",
+                    },
                     "value": [sample_ts, "0.80"],
                 },
                 {
-                    "metric": {"node": "smc-18", "pci_bdf": "0000:04:00.0", "hw_gpu_task": "compute-all"},
+                    "metric": {
+                        "node": "smc-18",
+                        "pci_bdf": "0000:04:00.0",
+                        "hw_gpu_task": "compute-all",
+                        "namespace": "ns-b",
+                        "pod": "prefill-0",
+                    },
                     "value": [sample_ts, "0.60"],
                 },
                 {
-                    "metric": {"node": "smc-18", "pci_bdf": "0000:05:00.0", "hw_gpu_task": "compute-all"},
-                    "value": [sample_ts, "0.10"],  # unrelated decode-0 in ns-b
+                    "metric": {
+                        "node": "smc-18",
+                        "pci_bdf": "0000:05:00.0",
+                        "hw_gpu_task": "compute-all",
+                        "namespace": "ns-b",
+                        "pod": "unrelated-runner-0",
+                    },
+                    "value": [sample_ts, "0.10"],
+                },
+                {
+                    "metric": {
+                        "node": "smc-18",
+                        "pci_bdf": "0000:06:00.0",
+                        "hw_gpu_task": "compute-all",
+                        "namespace": "ns-other",
+                        "pod": "decode-0",
+                    },
+                    "value": [sample_ts, "0.99"],
                 },
             ]
         if expr.startswith("hw_power_watts"):
             return [
-                {"metric": {"node": "smc-18", "pci_bdf": "0000:03:00.0"}, "value": [sample_ts, "150.0"]},
-                {"metric": {"node": "smc-18", "pci_bdf": "0000:04:00.0"}, "value": [sample_ts, "110.0"]},
-                {"metric": {"node": "smc-18", "pci_bdf": "0000:05:00.0"}, "value": [sample_ts, "200.0"]},
+                {
+                    "metric": {"node": "smc-18", "pci_bdf": "0000:03:00.0", "namespace": "ns-a", "pod": "decode-0"},
+                    "value": [sample_ts, "150.0"],
+                },
+                {
+                    "metric": {"node": "smc-18", "pci_bdf": "0000:04:00.0", "namespace": "ns-b", "pod": "prefill-0"},
+                    "value": [sample_ts, "110.0"],
+                },
+                {
+                    "metric": {
+                        "node": "smc-18",
+                        "pci_bdf": "0000:05:00.0",
+                        "namespace": "ns-b",
+                        "pod": "unrelated-runner-0",
+                    },
+                    "value": [sample_ts, "200.0"],
+                },
+                {
+                    "metric": {
+                        "node": "smc-18",
+                        "pci_bdf": "0000:06:00.0",
+                        "namespace": "ns-other",
+                        "pod": "decode-0",
+                    },
+                    "value": [sample_ts, "300.0"],
+                },
             ]
         return []
 
     monkeypatch.setattr(telemetry_live, "_prom_query", _fake_query)
 
-    # Case 1: both namespaces discover serving pods -> same-named unrelated decode-0 in ns-b is excluded
     async def _discover_both(ns: str, _cid: str | None):
         if ns == "ns-a":
             return {"epp": [], "prefill": [], "decode": ["decode-0"]}
@@ -2194,32 +2130,9 @@ async def test_poll_prometheus_multi_namespace_pci_per_ns_serving_pod_scoping(tm
     assert ("smc-18", "0000:03:00.0") in allocs
     assert ("smc-18", "0000:04:00.0") in allocs
     assert ("smc-18", "0000:05:00.0") not in allocs
+    assert ("smc-18", "0000:06:00.0") not in allocs
     assert collector._server_ring[-1]["accelerator_util_pct"] == 70.0
     assert collector._server_ring[-1]["accelerator_power_watts"] == 260.0
-
-    # Case 2: discovery fails for ns-b -> ns-b allocations are preserved rather than wiped out by ns-a's serving pods
-    async def _discover_partial_fail(ns: str, _cid: str | None):
-        if ns == "ns-a":
-            return {"epp": [], "prefill": [], "decode": ["decode-0"]}
-        raise RuntimeError("transient k8s error")
-
-    monkeypatch.setattr(telemetry_live, "_discover_components", _discover_partial_fail)
-    collector_partial = _make_collector(
-        tmp_path,
-        task=_make_task("ee00000a", endpoint_mode="deployment", endpoint_cluster_id="c1", endpoint_namespace="ns-a"),
-        target_deployments=[
-            {"execution_id": "e1", "cluster_id": "c1", "namespace": "ns-a"},
-            {"execution_id": "e2", "cluster_id": "c1", "namespace": "ns-b"},
-        ],
-    )
-    await collector_partial._poll_prometheus()
-
-    _, partial_allocs = collector_partial._device_allocations["intel-xpu"]
-    assert ("smc-18", "0000:03:00.0") in partial_allocs
-    assert ("smc-18", "0000:04:00.0") in partial_allocs
-    assert ("smc-18", "0000:05:00.0") in partial_allocs
-    assert collector_partial._server_ring[-1]["accelerator_util_pct"] == 50.0  # avg(80, 60, 10)
-    assert collector_partial._server_ring[-1]["accelerator_power_watts"] == 460.0  # sum(150, 110, 200)
 
 
 @pytest.mark.asyncio
@@ -2306,3 +2219,794 @@ def test_aiperf_live_collector_filters_phase_kind_warmup_and_uses_usage_token_fa
     assert collector.completed_count() == 2
     assert collector._total_input_tokens == pytest.approx(150.0)
     assert collector._total_output_tokens == pytest.approx(35.0)
+
+
+@pytest.mark.asyncio
+async def test_live_collector_polls_clamps_and_exposes_nixl_transfer_bytes_per_second(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Live Prometheus polling queries vllm:nixl_bytes_transferred_sum, clamps >= 0, and exposes in kpis and series."""
+    _forbid_k8s_calls(monkeypatch)
+    monkeypatch.setattr(telemetry_live, "_hardware_profiles", lambda: [])
+    monkeypatch.setattr(telemetry_live, "create_prometheus_client", _fake_prom_cm())
+    monkeypatch.setattr(
+        telemetry_live,
+        "_prometheus_endpoint",
+        lambda _cid: _async_val(SimpleNamespace(source="prometheus")),
+    )
+    monkeypatch.setattr(
+        telemetry_live,
+        "_discover_components",
+        lambda _ns, _cid: _async_val({"epp": ["epp-0"], "prefill": ["p-0"], "decode": ["d-0"]}),
+    )
+
+    seen_queries: list[str] = []
+    nixl_value = "12500000000.0"
+
+    async def _fake_query(_client, expr: str):
+        seen_queries.append(expr)
+        if "vllm:nixl_bytes_transferred_sum" in expr:
+            return [{"value": [0, nixl_value]}] if nixl_value is not None else []
+        if "vllm:kv_cache_usage_perc" in expr:
+            return [{"value": [0, "42.0"]}]
+        return []
+
+    monkeypatch.setattr(telemetry_live, "_prom_query", _fake_query)
+
+    task = _make_task("f1450001", endpoint_mode="deployment", endpoint_cluster_id="c1", endpoint_namespace="ns-nixl")
+    collector = _make_collector(tmp_path, task=task)
+
+    # 1. Positive NIXL bytes/s
+    await collector._poll_prometheus()
+    nixl_q = next(q for q in seen_queries if "vllm:nixl_bytes_transferred_sum" in q)
+    assert 'namespace="ns-nixl"' in nixl_q
+    snap1 = collector.snapshot()
+    assert snap1["kpis"]["nixl_transfer_bytes_per_second"] == pytest.approx(12.5e9)
+    assert snap1["series"]["kv_and_accelerator"][-1]["nixl_transfer_bytes_per_second"] == pytest.approx(12.5e9)
+
+    # 2. Negative counter reset artifact clamped to 0.0
+    nixl_value = "-500.0"
+    await collector._poll_prometheus()
+    snap2 = collector.snapshot()
+    assert snap2["kpis"]["nixl_transfer_bytes_per_second"] == 0.0
+    assert snap2["series"]["kv_and_accelerator"][-1]["nixl_transfer_bytes_per_second"] == 0.0
+
+    # 3. Missing rows yields None
+    nixl_value = None
+    await collector._poll_prometheus()
+    snap3 = collector.snapshot()
+    assert snap3["kpis"]["nixl_transfer_bytes_per_second"] is None
+    assert snap3["series"]["kv_and_accelerator"][-1]["nixl_transfer_bytes_per_second"] is None
+
+
+@pytest.mark.asyncio
+async def test_poll_prometheus_zero_k8s_api_calls_and_unattributed_pci_guard(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Live polling removes all K8s imports, runs component discovery in prometheus_only_observability(), and guards PCI."""
+    import contextlib
+
+    from llm_d_lens.hardware.registry import get_profile
+    from llm_d_lens.monitoring.profiling import service as profiling_service
+
+    assert not hasattr(telemetry_live, "list_resources")
+    assert not hasattr(telemetry_live, "workload_telemetry_profiles")
+    assert not hasattr(telemetry_live, "device_allocations")
+    _forbid_k8s_calls(monkeypatch)
+
+    xpu_profile = get_profile("intel-xpu")
+    assert xpu_profile is not None
+    monkeypatch.setattr(telemetry_live, "_hardware_profiles", lambda: [xpu_profile])
+
+    client_entries = 0
+
+    @contextlib.asynccontextmanager
+    async def _counting_prom_cm(_endpoint, timeout=5.0):
+        nonlocal client_entries
+        client_entries += 1
+        yield object()
+
+    monkeypatch.setattr(telemetry_live, "create_prometheus_client", _counting_prom_cm)
+    monkeypatch.setattr(
+        telemetry_live,
+        "_prometheus_endpoint",
+        lambda _cid: _async_val(SimpleNamespace(source="prometheus")),
+    )
+    monkeypatch.setattr(profiling_service, "create_prometheus_client", _fake_prom_cm())
+    monkeypatch.setattr(
+        profiling_service,
+        "_prometheus_endpoint",
+        lambda _cid: _async_val(SimpleNamespace(source="prometheus")),
+    )
+    profiling_service._components_cache.clear()
+
+    async def _profiling_prom_query(_client, expr: str):
+        if "kube_pod_labels" in expr:
+            return [
+                {
+                    "metric": {"pod": "decode-0", "label_llm_d_ai_role": "decode"},
+                    "value": [0, "1"],
+                }
+            ]
+        return []
+
+    monkeypatch.setattr(profiling_service, "_query", _profiling_prom_query)
+
+    seen_queries: list[str] = []
+    mode = {"state": "unattributed"}
+
+    async def _live_prom_query(_client, expr: str):
+        seen_queries.append(expr)
+        if mode["state"] == "empty":
+            return []
+        if "kube_pod_info" in expr:
+            return [{"metric": {"pod": "decode-0", "namespace": "ns-live-k8s", "node": "smc-18"}, "value": [0, "1"]}]
+        if "kube_node_labels" in expr:
+            return [
+                {
+                    "metric": {"node": "smc-18", "label_intel_feature_node_kubernetes_io_gpu": "true"},
+                    "value": [0, "1"],
+                }
+            ]
+        if "hw_gpu_utilization_ratio" in expr:
+            if mode["state"] == "unattributed":
+                return [
+                    {
+                        "metric": {
+                            "node": "smc-18",
+                            "pci_bdf": "0000:03:00.0",
+                            "namespace": "intel-xpumd",
+                            "pod": "xpumd-smc18",
+                        },
+                        "value": [0, "0.90"],
+                    }
+                ]
+            return [
+                {
+                    "metric": {
+                        "node": "smc-18",
+                        "pci_bdf": "0000:03:00.0",
+                        "hw_gpu_task": "compute-all",
+                        "namespace": "ns-live-k8s",
+                        "pod": "decode-0",
+                    },
+                    "value": [0, "0.75"],
+                }
+            ]
+        if expr.startswith("hw_power_watts") and mode["state"] == "attributed":
+            return [
+                {
+                    "metric": {
+                        "node": "smc-18",
+                        "pci_bdf": "0000:03:00.0",
+                        "namespace": "ns-live-k8s",
+                        "pod": "decode-0",
+                    },
+                    "value": [0, "140.0"],
+                }
+            ]
+        return []
+
+    monkeypatch.setattr(telemetry_live, "_prom_query", _live_prom_query)
+
+    mono_clock = {"t": 100.0}
+    monkeypatch.setattr(telemetry_live.time, "monotonic", lambda: mono_clock["t"])
+
+    task = _make_task(
+        "ee000099",
+        endpoint_mode="deployment",
+        endpoint_cluster_id="c1",
+        endpoint_namespace="ns-live-k8s",
+    )
+    collector = _make_collector(tmp_path, task=task)
+
+    # 1. Unattributed PCI: profile discovered via kube_node_labels (sets accelerator_label="XPU"),
+    #    zero consumer-attributed allocations -> no scoped pci_bdf=~ or cluster-wide aggregated queries.
+    #    Tier 2 may issue unaggregated profile queries on candidate_nodes, but samples missing
+    #    source.match (hw_gpu_task="compute-all") are rejected so util/power stay None.
+    await collector._poll_prometheus()
+    assert client_entries == 1
+    assert collector._components["decode"] == ["decode-0"]
+    assert collector._hw_profiles == [xpu_profile]
+    assert collector._accelerator_label == "XPU"
+    assert collector._device_allocations == {}
+    assert collector._serving_nodes == ["smc-18"]
+    assert collector._server_ring[-1].get("accelerator_util_pct") is None
+    assert collector._server_ring[-1].get("accelerator_power_watts") is None
+    assert collector._accelerator_available is False
+    assert any(q == 'hw_power_watts{hw_sensor_location=~"card|"}' for q in seen_queries)
+    assert not any(
+        "pci_bdf=~" in q or q.startswith(("avg(hw_gpu_", "sum(hw_gpu_", "sum(hw_power_")) for q in seen_queries
+    )
+
+    # 2. Attributed PCI on next 30s refresh -> populates _device_allocations and emits scoped XPUM queries
+    mode["state"] = "attributed"
+    seen_queries.clear()
+    mono_clock["t"] = 135.0
+    await collector._poll_prometheus()
+    assert client_entries == 2
+    assert "intel-xpu" in collector._device_allocations
+    assert collector._server_ring[-1]["accelerator_util_pct"] == 75.0
+    assert collector._server_ring[-1]["accelerator_power_watts"] == 140.0
+
+    # 3. Empty discovery on next 30s refresh -> preserves _hw_profiles, clears _device_allocations
+    mode["state"] = "empty"
+    seen_queries.clear()
+    mono_clock["t"] = 170.0
+    await collector._poll_prometheus()
+    assert client_entries == 3
+    assert collector._hw_profiles == [xpu_profile]
+    assert collector._device_allocations == {}
+    assert collector._server_ring[-1].get("accelerator_util_pct") is None
+    assert not any(
+        "pci_bdf=~" in q or "hw_power_watts" in q or q.startswith(("avg(hw_gpu_", "sum(hw_gpu_", "sum(hw_power_"))
+        for q in seen_queries
+    )
+
+    # 4. Steady-state poll <30s later emits zero XPUM queries at all
+    seen_queries.clear()
+    mono_clock["t"] = 175.0
+    await collector._poll_prometheus()
+    assert client_entries == 4
+    assert not any("hw_gpu_utilization_ratio" in q or "hw_power_watts" in q for q in seen_queries)
+
+
+def test_direct_device_queries_emits_preferred_match_re2():
+    from dataclasses import replace
+
+    from llm_d_lens.hardware.models import DeviceMetricSource
+    from llm_d_lens.hardware.registry import get_profile
+
+    nvidia_profile = get_profile("nvidia")
+    assert nvidia_profile is not None and nvidia_profile.telemetry is not None
+
+    custom_sources = dict(nvidia_profile.telemetry.device_metric_sources)
+    custom_sources["power"] = DeviceMetricSource(
+        metric="hw_power_watts",
+        unit="watt",
+        output_unit="watt",
+        aggregation="sum",
+        tile_aggregation="sum",
+        match={"hw_sensor_location": "exact"},
+        preferred_match={
+            "hw_sensor_location": "card",  # overridden by exact_match
+            "sensor_domain": "a.b+c",  # not overridden -> RE2 escaped with |
+            "namespace": "ignored-ns",  # overridden by namespace
+            "pod": "ignored-pod",  # overridden by serving_pod_re when set
+        },
+    )
+    custom_profile = replace(
+        nvidia_profile,
+        telemetry=replace(
+            nvidia_profile.telemetry,
+            allocation_join="extended-resource",
+            device_metric_sources=custom_sources,
+        ),
+    )
+
+    # 1. Single-namespace without serving_pod_re delegates to _device_queries (which uses _selector)
+    single_q = telemetry_live._direct_device_queries([custom_profile], ["ns-1"])
+    assert 'hw_sensor_location="exact"' in single_q["gpu_power_watts"]
+    assert 'hw_sensor_location=~"card|"' not in single_q["gpu_power_watts"]
+    assert 'sensor_domain=~"a\\\\.b\\\\+c|"' in single_q["gpu_power_watts"]
+    assert 'namespace="ns-1"' in single_q["gpu_power_watts"]
+    assert 'namespace=~"ignored-ns|"' not in single_q["gpu_power_watts"]
+
+    # 2. Multi-namespace with serving_pod_re overrides namespace & pod, keeps unoverridden preferred_match
+    multi_q = telemetry_live._direct_device_queries(
+        [custom_profile],
+        ["ns-1", "ns-2"],
+        serving_pod_re="decode-0|prefill-0",
+    )
+    power_q = multi_q["gpu_power_watts"]
+    assert 'hw_sensor_location="exact"' in power_q
+    assert 'hw_sensor_location=~"card|"' not in power_q
+    assert 'namespace=~"ns-1|ns-2"' in power_q
+    assert 'namespace=~"ignored-ns|"' not in power_q
+    assert 'pod=~"decode-0|prefill-0"' in power_q
+    assert 'pod=~"ignored-pod|"' not in power_q
+    assert 'sensor_domain=~"a\\\\.b\\\\+c|"' in power_q
+
+
+@pytest.mark.asyncio
+async def test_poll_prometheus_tier2_intel_xpu_source_b_pod_ip_ha_dedup_and_partial_node_guard(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Tier 2 live Intel XPU fallback: empty kube_node_labels, pod_ip alias, preferred_match, HA dedup, top-k guard."""
+    from llm_d_lens.hardware.registry import get_profile
+    from llm_d_lens.monitoring.profiling import service as profiling_service
+
+    _forbid_k8s_calls(monkeypatch)
+    xpu_profile = get_profile("intel-xpu")
+    nv_profile = get_profile("nvidia")
+    assert xpu_profile is not None and nv_profile is not None
+    monkeypatch.setattr(telemetry_live, "_hardware_profiles", lambda: [nv_profile, xpu_profile])
+    monkeypatch.setattr(telemetry_live, "create_prometheus_client", _fake_prom_cm())
+    monkeypatch.setattr(
+        telemetry_live,
+        "_prometheus_endpoint",
+        lambda _cid: _async_val(SimpleNamespace(source="prometheus")),
+    )
+    monkeypatch.setattr(profiling_service, "create_prometheus_client", _fake_prom_cm())
+    monkeypatch.setattr(
+        profiling_service,
+        "_prometheus_endpoint",
+        lambda _cid: _async_val(SimpleNamespace(source="prometheus")),
+    )
+    profiling_service._components_cache.clear()
+
+    async def _profiling_prom_query(_client, expr: str):
+        if "kube_pod_labels" in expr:
+            return [
+                {"metric": {"pod": "decode-0", "label_llm_d_ai_role": "decode"}, "value": [0, "1"]},
+                {"metric": {"pod": "epp-0", "label_llm_d_ai_role": "epp"}, "value": [0, "1"]},
+            ]
+        return []
+
+    monkeypatch.setattr(profiling_service, "_query", _profiling_prom_query)
+
+    seen_queries: list[str] = []
+    pods_active = {"value": True}
+
+    async def _live_prom_query(_client, expr: str):
+        seen_queries.append(expr)
+        if not pods_active["value"]:
+            return []
+        if expr == 'kube_pod_info{namespace="ns-xpu-t2"}':
+            return [
+                {
+                    "metric": {
+                        "pod": "decode-0",
+                        "namespace": "ns-xpu-t2",
+                        "node": "xpu-node-1",
+                        "host_ip": "10.0.1.10",
+                        "pod_ip": "10.244.1.20",
+                    },
+                    "value": [0, "1"],
+                },
+                {
+                    "metric": {
+                        "pod": "epp-0",
+                        "namespace": "ns-xpu-t2",
+                        "node": "epp-only-node",
+                    },
+                    "value": [0, "1"],
+                },
+                {
+                    "metric": {
+                        "pod": "aiperf-runner-1",
+                        "namespace": "ns-xpu-t2",
+                        "node": "runner-node",
+                    },
+                    "value": [0, "1"],
+                },
+            ]
+        if expr == 'kube_pod_info{node=~"xpu-node-1"}':
+            return [
+                {
+                    "metric": {
+                        "pod": "xpumd-ds-1",
+                        "namespace": "intel-xpumd",
+                        "node": "xpu-node-1",
+                        "host_ip": "10.0.1.10",
+                        "pod_ip": "10.244.1.88",
+                    },
+                    "value": [0, "1"],
+                }
+            ]
+        if expr == "node_uname_info":
+            return [
+                {"metric": {"nodename": "xpu-node-1", "instance": "10.0.1.10:9100"}, "value": [0, "1"]},
+                {"metric": {"nodename": "epp-only-node", "instance": "10.0.1.99:9100"}, "value": [0, "1"]},
+            ]
+        if expr.startswith("kube_node_labels"):
+            # Empty kube_node_labels: discovery must still succeed via Source B exporter presence
+            return []
+        if expr.startswith("kube_pod_container_resource_limits"):
+            return [
+                # 2 allocated accelerators for decode-0; monitoring suffix MUST be ignored
+                {
+                    "metric": {
+                        "namespace": "ns-xpu-t2",
+                        "pod": "decode-0",
+                        "container": "vllm",
+                        "resource": "gpu_intel_com_i915",
+                    },
+                    "value": [0, "2"],
+                },
+                {
+                    "metric": {
+                        "namespace": "ns-xpu-t2",
+                        "pod": "decode-0",
+                        "container": "vllm",
+                        "resource": "gpu_intel_com_i915_monitoring",
+                    },
+                    "value": [0, "1"],
+                },
+                # Runner/EPP pod requests on other nodes must be excluded
+                {
+                    "metric": {
+                        "namespace": "ns-xpu-t2",
+                        "pod": "epp-0",
+                        "container": "epp",
+                        "resource": "gpu_intel_com_i915",
+                    },
+                    "value": [0, "4"],
+                },
+            ]
+        if expr.startswith("kube_pod_container_resource_requests"):
+            return [
+                # Same resource in requests must take max(req, lim) = 2, NOT 2 + 2 = 4
+                {
+                    "metric": {
+                        "namespace": "ns-xpu-t2",
+                        "pod": "decode-0",
+                        "container": "vllm",
+                        "resource": "gpu_intel_com_i915",
+                    },
+                    "value": [0, "2"],
+                }
+            ]
+        if expr == "hw_gpu_info":
+            # Source B exporter presence via xpumd pod_ip instance (no node label on metric!)
+            return [
+                {
+                    "metric": {"instance": "10.244.1.88:8080", "pci_bdf": "0000:01:00.0"},
+                    "value": [0, "1"],
+                }
+            ]
+        if expr == 'hw_gpu_utilization_ratio{hw_gpu_task="compute-all"}':
+            # 8 physical devices on xpu-node-1 (resolved via xpumd pod_ip), 2 active + 6 idle, plus HA replica on dev 1
+            rows = [
+                # Card 1: 2 tiles (0.60, 0.80 -> avg 0.70 -> 70%) + HA replica on tile 0 (0.50 -> max 0.60)
+                {
+                    "metric": {
+                        "instance": "10.244.1.88:8080",
+                        "pci_bdf": "0000:01:00.0",
+                        "com_intel_subdevice_id": "0",
+                        "hw_gpu_task": "compute-all",
+                    },
+                    "value": [0, "0.60"],
+                },
+                {
+                    "metric": {
+                        "instance": "10.244.1.88:8080",
+                        "pci_bdf": "0000:01:00.0",
+                        "com_intel_subdevice_id": "0",
+                        "hw_gpu_task": "compute-all",
+                    },
+                    "value": [0, "0.50"],
+                },
+                {
+                    "metric": {
+                        "instance": "10.244.1.88:8080",
+                        "pci_bdf": "0000:01:00.0",
+                        "com_intel_subdevice_id": "1",
+                        "hw_gpu_task": "compute-all",
+                    },
+                    "value": [0, "0.80"],
+                },
+                # Card 2: whole card 50% + HA replica 40% -> max 50%
+                {
+                    "metric": {
+                        "instance": "10.244.1.88:8080",
+                        "pci_bdf": "0000:02:00.0",
+                        "hw_gpu_task": "compute-all",
+                    },
+                    "value": [0, "0.50"],
+                },
+                {
+                    "metric": {
+                        "instance": "10.244.1.88:8080",
+                        "pci_bdf": "0000:02:00.0",
+                        "hw_gpu_task": "compute-all",
+                    },
+                    "value": [0, "0.40"],
+                },
+                # Unrelated non-serving node must be filtered out
+                {
+                    "metric": {
+                        "node": "unrelated-node",
+                        "pci_bdf": "0000:99:00.0",
+                        "hw_gpu_task": "compute-all",
+                    },
+                    "value": [0, "0.99"],
+                },
+            ]
+            # 6 idle cards on xpu-node-1
+            for idx in range(3, 9):
+                rows.append(
+                    {
+                        "metric": {
+                            "instance": "10.244.1.88:8080",
+                            "pci_bdf": f"0000:0{idx}:00.0",
+                            "hw_gpu_task": "compute-all",
+                        },
+                        "value": [0, "0.0"],
+                    }
+                )
+            return rows
+        if expr == 'hw_power_watts{hw_sensor_location=~"card|"}':
+            rows = [
+                # Card 1: "card" wins over "gpu"/"vram"; HA replica max=180W; "gpu"/"vram" excluded by preferred_match
+                {
+                    "metric": {
+                        "instance": "10.244.1.88:8080",
+                        "pci_bdf": "0000:01:00.0",
+                        "hw_sensor_location": "card",
+                    },
+                    "value": [0, "180.0"],
+                },
+                {
+                    "metric": {
+                        "instance": "10.244.1.88:8080",
+                        "pci_bdf": "0000:01:00.0",
+                        "hw_sensor_location": "card",
+                    },
+                    "value": [0, "170.0"],
+                },
+                {
+                    "metric": {
+                        "instance": "10.244.1.88:8080",
+                        "pci_bdf": "0000:01:00.0",
+                        "hw_sensor_location": "gpu",
+                    },
+                    "value": [0, "999.0"],
+                },
+                {
+                    "metric": {
+                        "instance": "10.244.1.88:8080",
+                        "pci_bdf": "0000:01:00.0",
+                        "hw_sensor_location": "vram",
+                    },
+                    "value": [0, "888.0"],
+                },
+                # Card 2: absent hw_sensor_location matches preferred_match; 140W
+                {
+                    "metric": {
+                        "instance": "10.244.1.88:8080",
+                        "pci_bdf": "0000:02:00.0",
+                    },
+                    "value": [0, "140.0"],
+                },
+            ]
+            # 6 idle cards drawing 25W each (150W idle total that MUST be excluded by partial-node guard!)
+            for idx in range(3, 9):
+                rows.append(
+                    {
+                        "metric": {
+                            "instance": "10.244.1.88:8080",
+                            "pci_bdf": f"0000:0{idx}:00.0",
+                            "hw_sensor_location": "card",
+                        },
+                        "value": [0, "25.0"],
+                    }
+                )
+            return rows
+        return []
+
+    monkeypatch.setattr(telemetry_live, "_prom_query", _live_prom_query)
+    mono_clock = {"t": 200.0}
+    monkeypatch.setattr(telemetry_live.time, "monotonic", lambda: mono_clock["t"])
+
+    task = _make_task(
+        "ee164001",
+        endpoint_mode="deployment",
+        endpoint_cluster_id="c1",
+        endpoint_namespace="ns-xpu-t2",
+    )
+    collector = _make_collector(tmp_path, task=task)
+
+    # 1. Discovery refresh resolves intel-xpu via Source B + node_aliases + alloc_by_node={"xpu-node-1": 2}
+    await collector._poll_prometheus()
+    assert [p.id for p in collector._hw_profiles] == ["intel-xpu"]
+    assert collector._accelerator_label == "XPU"
+    assert collector._device_allocations == {}
+    assert collector._serving_nodes == ["xpu-node-1"]
+    assert collector._alloc_by_node == {"xpu-node-1": 2}
+    assert collector._accelerator_available is True
+    # Only top-2 active cards selected: util avg(70.0, 50.0)=60.0; power sum(180.0, 140.0)=320.0
+    assert collector._server_ring[-1]["accelerator_util_pct"] == pytest.approx(60.0)
+    assert collector._server_ring[-1]["accelerator_power_watts"] == pytest.approx(320.0)
+
+    # 2. Steady-state poll (<30s later) does NOT re-run discovery queries and still produces Tier 2 values
+    seen_queries.clear()
+    mono_clock["t"] = 210.0
+    await collector._poll_prometheus()
+    assert not any("kube_pod_info" in q or "kube_node_labels" in q or "node_uname_info" in q for q in seen_queries)
+    assert collector._server_ring[-1]["accelerator_util_pct"] == pytest.approx(60.0)
+    assert collector._server_ring[-1]["accelerator_power_watts"] == pytest.approx(320.0)
+
+    # 3. Terminated pods on 30s refresh clear serving node context -> zero Tier 2 queries on refresh & <30s poll
+    pods_active["value"] = False
+    seen_queries.clear()
+    mono_clock["t"] = 235.0
+    await collector._poll_prometheus()
+    assert collector._serving_nodes == []
+    assert collector._node_aliases == {}
+    assert collector._alloc_by_node == {}
+    assert collector._server_ring[-1].get("accelerator_util_pct") is None
+    assert collector._server_ring[-1].get("accelerator_power_watts") is None
+    assert collector._accelerator_available is False
+    assert not any(
+        q in {'hw_gpu_utilization_ratio{hw_gpu_task="compute-all"}', 'hw_power_watts{hw_sensor_location=~"card|"}'}
+        for q in seen_queries
+    )
+    assert not any("pci_bdf=~" in q or "hw_power_watts" in q for q in seen_queries)
+
+    seen_queries.clear()
+    mono_clock["t"] = 240.0
+    await collector._poll_prometheus()
+    assert not any("hw_gpu_utilization_ratio" in q or "hw_power_watts" in q for q in seen_queries)
+
+
+@pytest.mark.asyncio
+async def test_poll_prometheus_tier2_nvidia_dcgm_node_level_and_tier1_precedence(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Tier 2 supports node-level NVIDIA DCGM without pod/namespace labels, while Tier 1 pod-labelled takes precedence."""
+    from llm_d_lens.hardware.registry import get_profile
+    from llm_d_lens.monitoring.profiling import service as profiling_service
+
+    _forbid_k8s_calls(monkeypatch)
+    nv_profile = get_profile("nvidia")
+    assert nv_profile is not None
+    monkeypatch.setattr(telemetry_live, "_hardware_profiles", lambda: [nv_profile])
+    monkeypatch.setattr(telemetry_live, "create_prometheus_client", _fake_prom_cm())
+    monkeypatch.setattr(
+        telemetry_live,
+        "_prometheus_endpoint",
+        lambda _cid: _async_val(SimpleNamespace(source="prometheus")),
+    )
+    monkeypatch.setattr(profiling_service, "create_prometheus_client", _fake_prom_cm())
+    monkeypatch.setattr(
+        profiling_service,
+        "_prometheus_endpoint",
+        lambda _cid: _async_val(SimpleNamespace(source="prometheus")),
+    )
+    profiling_service._components_cache.clear()
+
+    async def _profiling_prom_query(_client, expr: str):
+        if "kube_pod_labels" in expr:
+            return [{"metric": {"pod": "nv-w-0", "label_llm_d_ai_role": "decode"}, "value": [0, "1"]}]
+        return []
+
+    monkeypatch.setattr(profiling_service, "_query", _profiling_prom_query)
+
+    seen_queries: list[str] = []
+    mode = {"tier1": False}
+
+    async def _live_prom_query(_client, expr: str):
+        seen_queries.append(expr)
+        if "kube_pod_info" in expr:
+            return [{"metric": {"pod": "nv-w-0", "namespace": "ns-nv-t2", "node": "nv-node-1"}, "value": [0, "1"]}]
+        if "kube_pod_container_resource_limits" in expr:
+            return [
+                {
+                    "metric": {"pod": "nv-w-0", "namespace": "ns-nv-t2", "resource": "nvidia_com_gpu"},
+                    "value": [0, "2"],
+                }
+            ]
+        # Tier 1 pod-labelled queries: aggregated avg(DCGM_...{namespace="ns-nv-t2",...}) / sum(DCGM_...)
+        if expr.startswith("avg(DCGM_FI_DEV_GPU_UTIL"):
+            if mode["tier1"]:
+                return [{"value": [0, "91.5"]}]
+            return []
+        if expr.startswith("sum(DCGM_FI_DEV_POWER_USAGE"):
+            if mode["tier1"]:
+                return [{"value": [0, "450.0"]}]
+            return []
+        # Scoped discovery probe has namespace="ns-nv-t2" -> empty in node-level mode, populated in tier1 mode
+        if expr.startswith("DCGM_FI_DEV_GPU_UTIL{"):
+            if mode["tier1"]:
+                return [
+                    {
+                        "metric": {"namespace": "ns-nv-t2", "pod": "nv-w-0", "Hostname": "nv-node-1"},
+                        "value": [0, "91.5"],
+                    }
+                ]
+            return []
+        # Unscoped Tier 2 / Source B node-level queries (no pod/namespace labels)
+        if expr == "DCGM_FI_DEV_GPU_UTIL":
+            return [
+                {"metric": {"Hostname": "nv-node-1", "UUID": "GPU-1111", "gpu": "0"}, "value": [0, "60.0"]},
+                {"metric": {"Hostname": "nv-node-1", "UUID": "GPU-2222", "gpu": "1"}, "value": [0, "80.0"]},
+                {"metric": {"Hostname": "nv-node-1", "UUID": "GPU-3333", "gpu": "2"}, "value": [0, "0.0"]},
+                {"metric": {"Hostname": "nv-node-1", "UUID": "GPU-4444", "gpu": "3"}, "value": [0, "0.0"]},
+            ]
+        if expr == "DCGM_FI_DEV_POWER_USAGE":
+            return [
+                {"metric": {"Hostname": "nv-node-1", "UUID": "GPU-1111", "gpu": "0"}, "value": [0, "210.0"]},
+                {"metric": {"Hostname": "nv-node-1", "UUID": "GPU-2222", "gpu": "1"}, "value": [0, "240.0"]},
+                {"metric": {"Hostname": "nv-node-1", "UUID": "GPU-3333", "gpu": "2"}, "value": [0, "45.0"]},
+                {"metric": {"Hostname": "nv-node-1", "UUID": "GPU-4444", "gpu": "3"}, "value": [0, "45.0"]},
+            ]
+        return []
+
+    monkeypatch.setattr(telemetry_live, "_prom_query", _live_prom_query)
+    mono_clock = {"t": 300.0}
+    monkeypatch.setattr(telemetry_live.time, "monotonic", lambda: mono_clock["t"])
+
+    task = _make_task(
+        "ee164002",
+        endpoint_mode="deployment",
+        endpoint_cluster_id="c1",
+        endpoint_namespace="ns-nv-t2",
+    )
+    collector = _make_collector(tmp_path, task=task)
+
+    # 1. Node-level DCGM (no pod/namespace labels, empty kube_node_labels) -> Tier 2 fills util & power
+    await collector._poll_prometheus()
+    assert [p.id for p in collector._hw_profiles] == ["nvidia"]
+    assert collector._accelerator_label == "GPU"
+    assert collector._serving_nodes == ["nv-node-1"]
+    assert collector._alloc_by_node == {"nv-node-1": 2}
+    # Top 2 active GPUs selected: util avg(60, 80)=70.0; power sum(210, 240)=450.0
+    assert collector._server_ring[-1]["accelerator_util_pct"] == pytest.approx(70.0)
+    assert collector._server_ring[-1]["accelerator_power_watts"] == pytest.approx(450.0)
+    assert collector._accelerator_available is True
+
+    # 2. When pod-labelled Tier 1 returns BOTH util & power on steady-state poll, Tier 1 takes precedence
+    #    and ZERO unaggregated Tier 2 DCGM queries are emitted!
+    mode["tier1"] = True
+    seen_queries.clear()
+    mono_clock["t"] = 310.0
+    await collector._poll_prometheus()
+    assert collector._server_ring[-1]["accelerator_util_pct"] == pytest.approx(91.5)
+    assert collector._server_ring[-1]["accelerator_power_watts"] == pytest.approx(450.0)
+    assert "DCGM_FI_DEV_GPU_UTIL" not in seen_queries
+    assert "DCGM_FI_DEV_POWER_USAGE" not in seen_queries
+
+
+def test_live_collector_snapshot_attaches_prometheus_metrics_by_profile(tmp_path: Path) -> None:
+    from llm_d_lens.hardware.registry import get_profile
+    from llm_d_lens.hardware.telemetry import NEUTRAL_DEVICE_METRIC_PLACEHOLDERS
+
+    collector = _make_collector(tmp_path)
+
+    # 1. Unattributed (no discovered profiles) -> neutral placeholders
+    snap_neutral = collector.snapshot()
+    pm_neutral = snap_neutral["prometheus_metrics"]
+    assert pm_neutral["profiles"] == []
+    assert pm_neutral["device"] == dict(NEUTRAL_DEVICE_METRIC_PLACEHOLDERS)
+    assert pm_neutral["pod"] == {}
+    assert len(json.dumps(snap_neutral)) < 40 * 1024
+
+    # 2. Intel XPU -> Intel XPUM metric expressions
+    intel = get_profile("intel-xpu")
+    assert intel is not None
+    collector._hw_profiles = [intel]
+    snap_intel = collector.snapshot()
+    pm_intel = snap_intel["prometheus_metrics"]
+    assert pm_intel["profiles"] == ["intel-xpu"]
+    assert pm_intel["device"]["utilization"] == 'hw_gpu_utilization_ratio{hw_gpu_task="compute-all"} * 100'
+    assert pm_intel["device"]["power"] == 'hw_power_watts{hw_sensor_location=~"card|"}'
+    assert pm_intel["device"]["device_info"] == "hw_gpu_info"
+    assert pm_intel["pod"] == {}
+
+    # 3. NVIDIA -> DCGM metric expressions + vLLM pod metrics
+    nvidia = get_profile("nvidia")
+    assert nvidia is not None
+    collector._hw_profiles = [nvidia]
+    snap_nvidia = collector.snapshot()
+    pm_nvidia = snap_nvidia["prometheus_metrics"]
+    assert pm_nvidia["profiles"] == ["nvidia"]
+    assert pm_nvidia["device"]["vram"] == "(DCGM_FI_DEV_FB_USED + DCGM_FI_DEV_FB_FREE) * 1048576"
+    assert pm_nvidia["device"]["device_info"] == "DCGM_FI_DEV_GPU_UTIL"
+    assert pm_nvidia["pod"]["gpu_cache_usage"] == "vllm:gpu_cache_usage_perc"
+
+    # 4. Multi-profile -> deduplicated " | " join
+    collector._hw_profiles = [intel, nvidia]
+    snap_mixed = collector.snapshot()
+    pm_mixed = snap_mixed["prometheus_metrics"]
+    assert pm_mixed["profiles"] == ["intel-xpu", "nvidia"]
+    assert (
+        pm_mixed["device"]["utilization"]
+        == 'hw_gpu_utilization_ratio{hw_gpu_task="compute-all"} * 100 | DCGM_FI_DEV_GPU_UTIL'
+    )
+    assert pm_mixed["device"]["power"] == 'hw_power_watts{hw_sensor_location=~"card|"} | DCGM_FI_DEV_POWER_USAGE'
+    assert len(json.dumps(snap_mixed)) < 40 * 1024

@@ -29,13 +29,17 @@ import {
     ChartLegend,
     ChartTooltip,
     ChartTooltipRow,
-    CHART_SERIES,
+    computeTimeExtent,
     EmptyState,
+    getSimulationChartPalette,
     HelpTooltip,
     Modal,
     Panel,
-    Spinner,
+    readSimulationTheme,
+    TimeAxisZoomViewport,
     ToggleGroup,
+    useSimulationChartPalette,
+    useTimeAxisZoomMap,
 } from '../../../../shared/ui';
 import { cn } from '../../../../shared/lib/cn';
 import { getTaskTelemetry } from '../../model/client';
@@ -49,7 +53,9 @@ import {
     formatMilliseconds,
     formatNumber,
     formatWatts,
+    mergePrometheusMetrics,
     numberAt,
+    resolveDeviceMetric,
     taskBackend,
     taskDataset,
     verdictBadgeProps,
@@ -330,10 +336,6 @@ function formatCompareValue(value, unit) {
     if (trimmedUnit === 'ms') {
         return { value: formatMilliseconds(value), unit: '' };
     }
-    if (trimmedUnit === 'ms/tok') {
-        const formatted = formatMilliseconds(value);
-        return { value: formatted === '—' ? '—' : `${formatted}/tok`, unit: '' };
-    }
     const formatted = formatNumber(value);
     return { value: formatted, unit: formatted === '—' ? '' : (unit || '') };
 }
@@ -358,23 +360,59 @@ export function CompareTooltip({ active, payload, label, unit }) {
     );
 }
 
-export function OverlaidChart({ title, subtitle, help, helpFormula, helpAlign = 'start', actions, data, runs, unit, domain }) {
+export function OverlaidChart({
+    title,
+    subtitle,
+    help,
+    helpFormula,
+    helpAlign = 'start',
+    actions,
+    zoom = null,
+    data,
+    runs,
+    unit,
+    domain,
+    computing = false,
+    computingLabel = 'Loading comparison series…',
+    palette = getSimulationChartPalette(readSimulationTheme()),
+}) {
+    const chartSeries = palette.lineSeries;
     const legendEntries = runs.map((run, idx) => ({
         label: run.label,
-        color: CHART_SERIES[idx % CHART_SERIES.length],
+        color: chartSeries[idx % chartSeries.length],
     }));
+    const chartData = zoom ? zoom.sliceData(data, 't') : data;
+    const xDomain = zoom ? zoom.xDomain : ['dataMin', 'dataMax'];
+    const allowDataOverflow = Boolean(zoom?.isZoomed);
+
     return (
-        <ChartContainer title={title} subtitle={subtitle} help={help} helpFormula={helpFormula} helpAlign={helpAlign} actions={actions} className="min-w-0">
+        <ChartContainer
+            title={title}
+            subtitle={subtitle}
+            help={help}
+            helpFormula={helpFormula}
+            helpAlign={helpAlign}
+            actions={actions}
+            zoom={zoom}
+            computing={computing}
+            computingLabel={computingLabel}
+            className="min-w-0"
+        >
             {data.length > 0 ? (
                 <>
-                    <div className="h-56 w-full">
+                    <TimeAxisZoomViewport
+                        zoom={zoom}
+                        className="h-56 w-full"
+                        fallbackMargins={{ top: 8, right: 16, left: 56, bottom: 24 }}
+                    >
                         <ResponsiveContainer width="100%" height="100%">
-                            <LineChart data={data} margin={{ top: 8, right: 16, left: 4, bottom: 4 }}>
+                            <LineChart data={chartData} margin={{ top: 8, right: 16, left: 4, bottom: 4 }}>
                                 <CartesianGrid strokeDasharray="3 3" stroke="var(--border-color)" vertical={false} />
                                 <XAxis
                                     dataKey="t"
                                     type="number"
-                                    domain={['dataMin', 'dataMax']}
+                                    domain={xDomain}
+                                    allowDataOverflow={allowDataOverflow}
                                     tickFormatter={(value) => `${formatNumber(value)}s`}
                                     tick={{ fill: 'var(--text-muted)', fontSize: 10 }}
                                     stroke="var(--border-color)"
@@ -393,7 +431,7 @@ export function OverlaidChart({ title, subtitle, help, helpFormula, helpAlign = 
                                         type="monotone"
                                         dataKey={`run_${idx}`}
                                         name={run.label}
-                                        stroke={CHART_SERIES[idx % CHART_SERIES.length]}
+                                        stroke={chartSeries[idx % chartSeries.length]}
                                         strokeWidth={2}
                                         dot={false}
                                         connectNulls
@@ -402,9 +440,11 @@ export function OverlaidChart({ title, subtitle, help, helpFormula, helpAlign = 
                                 ))}
                             </LineChart>
                         </ResponsiveContainer>
-                    </div>
+                    </TimeAxisZoomViewport>
                     <ChartLegend className="mt-3 max-w-full gap-x-3 gap-y-1.5 [&>span]:min-w-0 [&>span]:max-w-full [&>span]:wrap-anywhere" entries={legendEntries} />
                 </>
+            ) : computing ? (
+                <div className="min-h-[160px]" />
             ) : (
                 <EmptyState
                     title="No comparison series available"
@@ -415,147 +455,142 @@ export function OverlaidChart({ title, subtitle, help, helpFormula, helpAlign = 
     );
 }
 
-const COMPARISON_ROWS = [
-    {
-        key: 'attainmentPct',
-        label: 'SLO Attainment',
-        format: (v) => formatNumber(v, '%'),
-        lowerIsBetter: false,
-        help: 'Percentage of requests meeting all configured latency and error-rate SLOs. Positive deltas (+) indicate improved compliance.',
-        formula: 'SLO_Attainment (%) = (Good_Requests / Total_Requests) × 100',
-    },
-    {
-        key: 'goodputRps',
-        label: 'Goodput',
-        format: (v) => formatNumber(v, ' req/s'),
-        lowerIsBetter: false,
-        help: 'Rate of successful requests meeting SLO thresholds (req/s) in the steady-state window. Positive deltas (+) mean higher useful capacity.',
-        formula: 'Goodput (req/s) = Good_Requests / Effective_Window_s',
-    },
-    {
-        key: 'throughputRps',
-        label: 'Request Throughput',
-        format: (v) => formatNumber(v, ' req/s'),
-        lowerIsBetter: false,
-        help: 'Total completed request rate (req/s) across the profiling window. Positive deltas (+) indicate higher request throughput.',
-        formula: 'Throughput (req/s) = Total_Window_Requests / Effective_Window_s',
-    },
-    {
-        key: 'outputTokS',
-        label: 'Output Throughput',
-        format: (v) => formatNumber(v, ' tok/s'),
-        lowerIsBetter: false,
-        help: 'Generated output tokens per second across completed responses. Positive deltas (+) indicate faster aggregate decode throughput.',
-        formula: 'Output_Rate (tok/s) = Σ Output_Tokens / Effective_Window_s',
-    },
-    {
-        key: 'ttftP50',
-        label: 'TTFT P50',
-        format: formatMilliseconds,
-        lowerIsBetter: true,
-        help: 'Median Time to First Token (ms) from dispatch to first response chunk. Negative deltas (-) indicate faster responsiveness.',
-        formula: 'TTFT_P50 = Quantile_0.50(t_first_token − t_request_start)',
-    },
-    {
-        key: 'ttftP90',
-        label: 'TTFT P90',
-        format: formatMilliseconds,
-        lowerIsBetter: true,
-        help: '90th percentile Time to First Token (ms) capturing typical upper-tail prefill/queue delay. Negative deltas (-) are better.',
-        formula: 'TTFT_P90 = Quantile_0.90(t_first_token − t_request_start)',
-    },
-    {
-        key: 'ttftP99',
-        label: 'TTFT P99',
-        format: formatMilliseconds,
-        lowerIsBetter: true,
-        help: '99th percentile Time to First Token (ms) highlighting worst-case queuing or prefill tail latency. Negative deltas (-) are better.',
-        formula: 'TTFT_P99 = Quantile_0.99(t_first_token − t_request_start)',
-    },
-    {
-        key: 'tpotP50',
-        label: 'TPOT P50',
-        format: (v) => {
-            const formatted = formatMilliseconds(v);
-            return formatted === '—' ? '—' : `${formatted}/tok`;
+function buildComparisonRows(devicePowerAggExpr) {
+    return [
+        {
+            key: 'attainmentPct',
+            label: 'SLO Attainment',
+            format: (v) => formatNumber(v, '%'),
+            lowerIsBetter: false,
+            help: 'Percentage of requests meeting all configured latency and error-rate SLOs. Positive deltas (+) indicate improved compliance.',
+            formula: 'SLO_Attainment (%) = (Good_Requests / Total_Requests) × 100',
         },
-        lowerIsBetter: true,
-        help: 'Median Time per Output Token (ms/tok) during streaming decode. Negative deltas (-) indicate faster per-token generation.',
-        formula: 'TPOT_P50 = Quantile_0.50((t_last_token − t_first_token) / max(1, Output_Tokens − 1))',
-    },
-    {
-        key: 'tpotP90',
-        label: 'TPOT P90',
-        format: (v) => {
-            const formatted = formatMilliseconds(v);
-            return formatted === '—' ? '—' : `${formatted}/tok`;
+        {
+            key: 'goodputRps',
+            label: 'Goodput',
+            format: (v) => formatNumber(v, ' req/s'),
+            lowerIsBetter: false,
+            help: 'Rate of successful requests meeting SLO thresholds (req/s) in the steady-state window. Positive deltas (+) mean higher useful capacity.',
+            formula: 'Goodput (req/s) = Good_Requests / Effective_Window_s',
         },
-        lowerIsBetter: true,
-        help: '90th percentile Time per Output Token (ms/tok) across decode steps. Negative deltas (-) indicate lower decode tail jitter.',
-        formula: 'TPOT_P90 = Quantile_0.90((t_last_token − t_first_token) / max(1, Output_Tokens − 1))',
-    },
-    {
-        key: 'tpotP99',
-        label: 'TPOT P99',
-        format: (v) => {
-            const formatted = formatMilliseconds(v);
-            return formatted === '—' ? '—' : `${formatted}/tok`;
+        {
+            key: 'throughputRps',
+            label: 'Request Throughput',
+            format: (v) => formatNumber(v, ' req/s'),
+            lowerIsBetter: false,
+            help: 'Total completed request rate (req/s) across the profiling window. Positive deltas (+) indicate higher request throughput.',
+            formula: 'Throughput (req/s) = Total_Window_Requests / Effective_Window_s',
         },
-        lowerIsBetter: true,
-        help: '99th percentile Time per Output Token (ms/tok) highlighting severe decode stalls or preemption. Negative deltas (-) are better.',
-        formula: 'TPOT_P99 = Quantile_0.99((t_last_token − t_first_token) / max(1, Output_Tokens − 1))',
-    },
-    {
-        key: 'errorRatePct',
-        label: 'Error Rate',
-        format: (v) => formatNumber(v, '%'),
-        lowerIsBetter: true,
-        help: 'Share of dispatched requests failing with HTTP 4xx/5xx, timeout, or transport errors (%). Negative deltas (-) indicate fewer errors.',
-        formula: 'Error_Rate (%) = (Failed_Requests / Total_Window_Requests) × 100',
-    },
-    {
-        key: 'peakKvPct',
-        label: 'Peak KV Cache Usage',
-        format: (v) => formatNumber(v, '%'),
-        lowerIsBetter: true,
-        help: 'Maximum observed server KV cache usage (%) from Prometheus. Negative deltas (-) indicate lower memory pressure and eviction risk.',
-        formula: 'Peak_KV_Usage (%) = max_t((Used_KV_Blocks / Total_KV_Blocks) × 100)',
-    },
-    {
-        key: 'avgPowerW',
-        label: 'Avg Serving Power',
-        format: formatWatts,
-        lowerIsBetter: true,
-        help: 'Mean serving accelerator power draw in watts across the profiled window. Negative deltas (-) indicate lower power consumption.',
-        formula: 'Avg_Power (W) = mean_t(Σ_devices Instantaneous_Power_W)',
-    },
-    {
-        key: 'peakPowerW',
-        label: 'Peak Serving Power',
-        format: formatWatts,
-        lowerIsBetter: true,
-        help: 'Maximum observed accelerator power draw in watts during the run. Negative deltas (-) indicate lower peak power demand.',
-        formula: 'Peak_Power (W) = max_t(Σ_devices Instantaneous_Power_W)',
-    },
-    {
-        key: 'totalEnergyWh',
-        label: 'Total Energy',
-        format: formatEnergyWh,
-        lowerIsBetter: true,
-        help: 'Cumulative serving energy consumed in watt-hours (Wh) over the run. Negative deltas (-) indicate lower total energy use.',
-        formula: 'Energy (Wh) = (1 / 3600) Σ 0.5 × (P_i + P_{i+1}) × Δt_i',
-    },
-    {
-        key: 'tokPerWh',
-        label: 'Energy Efficiency',
-        format: (v) => formatNumber(v, ' tok/Wh'),
-        lowerIsBetter: false,
-        help: 'Generated output tokens per watt-hour of accelerator energy (tok/Wh). Positive deltas (+) indicate better performance per watt.',
-        formula: 'Efficiency (tok/Wh) = Total_Output_Tokens / Total_Accelerator_Energy_Wh',
-    },
-];
+        {
+            key: 'outputTokS',
+            label: 'Output Throughput',
+            format: (v) => formatNumber(v, ' tok/s'),
+            lowerIsBetter: false,
+            help: 'Generated output tokens per second across completed responses. Positive deltas (+) indicate faster aggregate decode throughput.',
+            formula: 'Output_Rate (tok/s) = Σ Output_Tokens / Effective_Window_s',
+        },
+        {
+            key: 'ttftP50',
+            label: 'TTFT P50',
+            format: formatMilliseconds,
+            lowerIsBetter: true,
+            help: 'Median Time to First Token (ms) from dispatch to first response chunk. Negative deltas (-) indicate faster responsiveness.',
+            formula: 'TTFT_P50 = Quantile_0.50(t_first_token − t_request_start)',
+        },
+        {
+            key: 'ttftP90',
+            label: 'TTFT P90',
+            format: formatMilliseconds,
+            lowerIsBetter: true,
+            help: '90th percentile Time to First Token (ms) capturing typical upper-tail prefill/queue delay. Negative deltas (-) are better.',
+            formula: 'TTFT_P90 = Quantile_0.90(t_first_token − t_request_start)',
+        },
+        {
+            key: 'ttftP99',
+            label: 'TTFT P99',
+            format: formatMilliseconds,
+            lowerIsBetter: true,
+            help: '99th percentile Time to First Token (ms) highlighting worst-case queuing or prefill tail latency. Negative deltas (-) are better.',
+            formula: 'TTFT_P99 = Quantile_0.99(t_first_token − t_request_start)',
+        },
+        {
+            key: 'tpotP50',
+            label: 'TPOT P50',
+            format: formatMilliseconds,
+            lowerIsBetter: true,
+            help: 'Median Time per Output Token (ms) during streaming decode. Negative deltas (-) indicate faster per-token generation.',
+            formula: 'TPOT_P50 = Quantile_0.50((t_last_token − t_first_token) / max(1, Output_Tokens − 1))',
+        },
+        {
+            key: 'tpotP90',
+            label: 'TPOT P90',
+            format: formatMilliseconds,
+            lowerIsBetter: true,
+            help: '90th percentile Time per Output Token (ms) across decode steps. Negative deltas (-) indicate lower decode tail jitter.',
+            formula: 'TPOT_P90 = Quantile_0.90((t_last_token − t_first_token) / max(1, Output_Tokens − 1))',
+        },
+        {
+            key: 'tpotP99',
+            label: 'TPOT P99',
+            format: formatMilliseconds,
+            lowerIsBetter: true,
+            help: '99th percentile Time per Output Token (ms) highlighting severe decode stalls or preemption. Negative deltas (-) are better.',
+            formula: 'TPOT_P99 = Quantile_0.99((t_last_token − t_first_token) / max(1, Output_Tokens − 1))',
+        },
+        {
+            key: 'errorRatePct',
+            label: 'Error Rate',
+            format: (v) => formatNumber(v, '%'),
+            lowerIsBetter: true,
+            help: 'Share of dispatched requests failing with HTTP 4xx/5xx, timeout, or transport errors (%). Negative deltas (-) indicate fewer errors.',
+            formula: 'Error_Rate (%) = (Failed_Requests / Total_Window_Requests) × 100',
+        },
+        {
+            key: 'peakKvPct',
+            label: 'Peak KV Cache Usage',
+            format: (v) => formatNumber(v, '%'),
+            lowerIsBetter: true,
+            help: 'Maximum observed server KV cache usage (%) from Prometheus. Negative deltas (-) indicate lower memory pressure and eviction risk.',
+            formula: 'Peak_KV_Usage (%) = max_t(avg(vllm:kv_cache_usage_perc) * 100)  [fallback: vllm:gpu_cache_usage_perc]',
+        },
+        {
+            key: 'avgPowerW',
+            label: 'Avg Serving Power',
+            format: formatWatts,
+            lowerIsBetter: true,
+            help: 'Mean serving accelerator power draw in watts across the profiled window. Negative deltas (-) indicate lower power consumption.',
+            formula: `Avg_Power (W) = mean_t(${devicePowerAggExpr})`,
+        },
+        {
+            key: 'peakPowerW',
+            label: 'Peak Serving Power',
+            format: formatWatts,
+            lowerIsBetter: true,
+            help: 'Maximum observed accelerator power draw in watts during the run. Negative deltas (-) indicate lower peak power demand.',
+            formula: `Peak_Power (W) = max_t(${devicePowerAggExpr})`,
+        },
+        {
+            key: 'totalEnergyWh',
+            label: 'Total Energy',
+            format: formatEnergyWh,
+            lowerIsBetter: true,
+            help: 'Cumulative serving energy consumed in watt-hours (Wh) over the run. Negative deltas (-) indicate lower total energy use.',
+            formula: `Energy (Wh) = (1 / 3600) Σ 0.5 × (P_i + P_{i+1}) × Δt_i  where P = ${devicePowerAggExpr}`,
+        },
+        {
+            key: 'tokPerWh',
+            label: 'Energy Efficiency',
+            format: (v) => formatNumber(v, ' tok/Wh'),
+            lowerIsBetter: false,
+            help: 'Generated output tokens per watt-hour of accelerator energy (tok/Wh). Positive deltas (+) indicate better performance per watt.',
+            formula: `Efficiency (tok/Wh) = Total_Output_Tokens / Energy_Wh  (P = ${devicePowerAggExpr})`,
+        },
+    ];
+}
 
 export function RunCompareDrawer({ isOpen, onClose, taskIds = [], tasksById = {}, onPruneCompareIds }) {
+    const palette = useSimulationChartPalette();
+    const chartSeries = palette.lineSeries;
     const [fetchState, setFetchState] = useState({ key: '', telemetriesById: {}, missingIds: [], error: '' });
     const [ttftPercentile, setTtftPercentile] = useState('p90');
     const [tpotPercentile, setTpotPercentile] = useState('p90');
@@ -638,6 +673,12 @@ export function RunCompareDrawer({ isOpen, onClose, taskIds = [], tasksById = {}
         };
     }), [activeIds, tasksById, telemetriesById]);
 
+    const comparisonRows = useMemo(() => {
+        const mergedPm = mergePrometheusMetrics(runs.map((run) => run.telemetry?.server_telemetry ?? run.telemetry));
+        const devicePowerAggExpr = resolveDeviceMetric(mergedPm, 'power', { aggregated: true });
+        return buildComparisonRows(devicePowerAggExpr);
+    }, [runs]);
+
     const throughputSeries = useMemo(() => mergeRunSeries(
         runs,
         (tel) => tel?.client_series?.buckets || tel?.client_series?.series?.throughput || tel?.client_series?.throughput_timeline,
@@ -677,6 +718,12 @@ export function RunCompareDrawer({ isOpen, onClose, taskIds = [], tasksById = {}
         },
     ), [runs]);
 
+    const compareZoom = useTimeAxisZoomMap({ resetKey: requestKey });
+    const throughputZoom = compareZoom.forChart('throughput', { fullDomain: computeTimeExtent(throughputSeries, 't') });
+    const ttftZoom = compareZoom.forChart('ttft', { fullDomain: computeTimeExtent(ttftSeries, 't') });
+    const tpotZoom = compareZoom.forChart('tpot', { fullDomain: computeTimeExtent(tpotSeries, 't') });
+    const kvZoom = compareZoom.forChart('kv', { fullDomain: computeTimeExtent(kvSeries, 't') });
+
     return (
         <Modal
             isOpen={isOpen}
@@ -685,6 +732,7 @@ export function RunCompareDrawer({ isOpen, onClose, taskIds = [], tasksById = {}
             size="xl"
             title="Compare Simulation Runs"
             subtitle={`Side-by-side comparison across ${runs.length} runs (Run 1 is baseline)`}
+            className="simulation-postrun-portal"
         >
             <div className="min-w-0 max-w-full space-y-6">
                 {missingIds.length > 0 && (
@@ -707,10 +755,6 @@ export function RunCompareDrawer({ isOpen, onClose, taskIds = [], tasksById = {}
                         title="Select at least 2 runs"
                         message="Choose 2 or 3 completed, failed, or cancelled runs to compare side by side."
                     />
-                ) : loading && Object.keys(telemetriesById).length === 0 ? (
-                    <div className="flex items-center justify-center gap-2 py-16 text-sm text-theme-muted">
-                        <Spinner /> Loading run telemetry…
-                    </div>
                 ) : (
                     <>
                         <Panel
@@ -718,6 +762,8 @@ export function RunCompareDrawer({ isOpen, onClose, taskIds = [], tasksById = {}
                             help="Side-by-side steady-state KPIs across selected runs. Run 1 is the baseline; percentage deltas on other runs are green for improvements and red for regressions."
                             helpFormula="Δ = Candidate − Baseline;  %Δ = ((Candidate − Baseline) / |Baseline|) × 100"
                             padding="none"
+                            computing={loading}
+                            computingLabel="Loading run telemetry…"
                         >
                             <div className="max-w-full overflow-x-auto lg:overflow-visible">
                                 <table className="w-full min-w-[560px] lg:min-w-0 lg:table-fixed text-left text-xs">
@@ -742,7 +788,7 @@ export function RunCompareDrawer({ isOpen, onClose, taskIds = [], tasksById = {}
                                                     <div className="flex min-w-0 items-center gap-1.5">
                                                         <span
                                                             className="h-2.5 w-2.5 shrink-0 rounded-full"
-                                                            style={{ backgroundColor: CHART_SERIES[idx % CHART_SERIES.length] }}
+                                                            style={{ backgroundColor: chartSeries[idx % chartSeries.length] }}
                                                             aria-hidden="true"
                                                         />
                                                         <span className="min-w-0 flex-1 truncate font-semibold text-theme-text" title={run.label}>{run.label}</span>
@@ -781,14 +827,19 @@ export function RunCompareDrawer({ isOpen, onClose, taskIds = [], tasksById = {}
                                                 const badge = verdictBadgeProps(run.metrics.verdict);
                                                 return (
                                                     <td key={run.taskId} className="px-3 py-2.5">
-                                                        <Badge tone={badge.tone} size="xs" className="max-w-full" title={badge.label}>
-                                                            <span className="min-w-0 truncate">{badge.label}</span>
+                                                        <Badge
+                                                            tone={loading ? 'neutral' : badge.tone}
+                                                            size="xs"
+                                                            className="max-w-full"
+                                                            title={loading ? undefined : badge.label}
+                                                        >
+                                                            <span className="min-w-0 truncate">{loading ? '—' : badge.label}</span>
                                                         </Badge>
                                                     </td>
                                                 );
                                             })}
                                         </tr>
-                                        {COMPARISON_ROWS.map((row) => {
+                                        {comparisonRows.map((row) => {
                                             const numericValues = runs.map((run) => run.metrics[row.key]);
                                             const validValues = numericValues.filter((v) => v !== null && v !== undefined && Number.isFinite(v));
                                             const bestValue = validValues.length > 1
@@ -847,6 +898,8 @@ export function RunCompareDrawer({ isOpen, onClose, taskIds = [], tasksById = {}
                             title="Configuration Comparison"
                             help="Side-by-side workload, target, and timing configuration so differences in test conditions are visible before comparing metrics."
                             padding="none"
+                            computing={loading}
+                            computingLabel="Loading run configuration…"
                         >
                             <div className="max-w-full overflow-x-auto lg:overflow-visible">
                                 <table className="w-full min-w-[560px] lg:min-w-0 lg:table-fixed text-left text-xs">
@@ -911,9 +964,12 @@ export function RunCompareDrawer({ isOpen, onClose, taskIds = [], tasksById = {}
                                 help="Overlays completed request throughput (req/s) over elapsed run seconds across selected runs. Higher sustained lines indicate higher serving capacity."
                                 helpFormula="Throughput(t) = Completed_Requests_in_Bin / Bin_Width_s"
                                 helpAlign="start"
+                                zoom={throughputZoom}
                                 data={throughputSeries}
                                 runs={runs}
                                 unit=" req/s"
+                                computing={loading}
+                                palette={palette}
                             />
                             <OverlaidChart
                                 title="TTFT Comparison"
@@ -921,6 +977,7 @@ export function RunCompareDrawer({ isOpen, onClose, taskIds = [], tasksById = {}
                                 help="Overlays Time to First Token (ms) at P50 or P90 over elapsed run seconds. Lower curves indicate faster prefill and lower admission queuing."
                                 helpFormula="TTFT_Pq(t) = Quantile_q(t_first_token − t_request_start) in Bin"
                                 helpAlign="end"
+                                zoom={ttftZoom}
                                 actions={(
                                     <ToggleGroup
                                         size="xs"
@@ -935,13 +992,16 @@ export function RunCompareDrawer({ isOpen, onClose, taskIds = [], tasksById = {}
                                 data={ttftSeries}
                                 runs={runs}
                                 unit=" ms"
+                                computing={loading}
+                                palette={palette}
                             />
                             <OverlaidChart
                                 title="TPOT Comparison"
-                                subtitle="Time per Output Token (TPOT, ms/tok) over elapsed run time"
-                                help="Overlays Time per Output Token (ms/tok) at P50 or P90 over elapsed run seconds. Lower, flatter curves indicate steadier decode speed."
+                                subtitle="Time per Output Token (TPOT, ms) over elapsed run time"
+                                help="Overlays Time per Output Token (ms) at P50 or P90 over elapsed run seconds. Lower, flatter curves indicate steadier decode speed."
                                 helpFormula="TPOT_Pq(t) = Quantile_q((t_last_token − t_first_token) / max(1, Output_Tokens − 1)) in Bin"
                                 helpAlign="start"
+                                zoom={tpotZoom}
                                 actions={(
                                     <ToggleGroup
                                         size="xs"
@@ -955,18 +1015,23 @@ export function RunCompareDrawer({ isOpen, onClose, taskIds = [], tasksById = {}
                                 )}
                                 data={tpotSeries}
                                 runs={runs}
-                                unit=" ms/tok"
+                                unit=" ms"
+                                computing={loading}
+                                palette={palette}
                             />
                             <OverlaidChart
                                 title="KV Cache Usage"
                                 subtitle="Peak server KV cache usage (%)"
                                 help="Overlays server KV cache usage (%) over elapsed run seconds from Prometheus telemetry. Curves approaching 90–100% signal memory pressure and potential eviction."
-                                helpFormula="Peak_KV_Usage(t) (%) = max_pods((Used_KV_Blocks / Total_KV_Blocks) × 100)"
+                                helpFormula="Peak_KV_Usage(t) (%) = max_t(avg(vllm:kv_cache_usage_perc) * 100)  [or per-pod: vllm:kv_cache_usage_perc * 100]"
                                 helpAlign="end"
+                                zoom={kvZoom}
                                 data={kvSeries}
                                 runs={runs}
                                 unit="%"
                                 domain={[0, 100]}
+                                computing={loading}
+                                palette={palette}
                             />
                         </div>
                     </>

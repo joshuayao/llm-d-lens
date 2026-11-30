@@ -4,15 +4,61 @@ import React, { act } from 'react';
 import { createRoot } from 'react-dom/client';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { ErrorInspectorModal, LiveMonitorPanel } from './LiveMonitorPanel';
-import { ReferenceLine, YAxis } from 'recharts';
-import { CHART_SERIES, ChartLegend } from '../../../../shared/ui';
+import { Area, Line, ReferenceLine, YAxis } from 'recharts';
+import {
+    CHART_SERIES,
+    ChartContainer,
+    ChartLegend,
+    SIMULATION_DARK_CHART_PALETTE,
+    SIMULATION_LIGHT_CHART_PALETTE,
+    SIMULATION_LIGHT_CHART_SERIES,
+    SIMULATION_LIGHT_CHART_SERIES_EXTENDED,
+    SIMULATION_LIGHT_LINE_SERIES,
+    SIMULATION_LIGHT_LINE_SERIES_EXTENDED,
+    TimeAxisZoomViewport,
+    computeTimeExtent,
+    useTimeAxisZoom,
+} from '../../../../shared/ui';
 import { ConfigurationGroup } from './ConfigurationGroup';
 import { DetailCard } from './DetailCard';
 import { StatisticsPanel } from './StatisticsPanel';
 import { RunCompareDrawer } from './RunCompareDrawer';
 
 function createTestDom() {
-    const makeNode = (tag, doc) => ({
+    const attachEventTarget = (target) => {
+        const listeners = new Map();
+        target.addEventListener = (type, fn) => {
+            if (!fn) return;
+            const list = listeners.get(type) || [];
+            if (!list.includes(fn)) list.push(fn);
+            listeners.set(type, list);
+        };
+        target.removeEventListener = (type, fn) => {
+            const list = listeners.get(type);
+            if (!list) return;
+            const next = list.filter((item) => item !== fn);
+            if (next.length > 0) listeners.set(type, next);
+            else listeners.delete(type);
+        };
+        target.dispatchEvent = (event) => {
+            const evt = event || {};
+            const list = [...(listeners.get(evt.type) || [])];
+            for (const fn of list) fn(evt);
+            return !evt.defaultPrevented;
+        };
+        return target;
+    };
+    const matchesSimpleSelector = (el, selector) => {
+        if (!el || el.nodeType !== 1) return false;
+        if (selector === '[data-zoom-plot="true"]') return el.attributes['data-zoom-plot'] === 'true';
+        if (selector === '[data-zoom-selection="true"]') return el.attributes['data-zoom-selection'] === 'true';
+        if (selector.startsWith('.')) {
+            const cls = selector.slice(1);
+            return String(el.attributes.class || el.className || '').split(/\s+/).includes(cls);
+        }
+        return false;
+    };
+    const makeNode = (tag, doc) => attachEventTarget({
         nodeType: tag === '#text' ? 3 : tag === '#comment' ? 8 : 1,
         nodeName: tag.toUpperCase(),
         tagName: tag.toUpperCase(),
@@ -38,12 +84,16 @@ function createTestDom() {
             this.childNodes = text ? [doc.createTextNode(text)] : [];
             for (const child of this.childNodes) child.parentNode = this;
         },
-        addEventListener() {},
-        removeEventListener() {},
         setAttribute(key, value) { this.attributes[key] = String(value); },
         removeAttribute(key) { delete this.attributes[key]; },
         getAttribute(key) { return key in this.attributes ? this.attributes[key] : null; },
         hasAttribute(key) { return key in this.attributes; },
+        querySelector(selector) {
+            return findElements(this, (el) => el !== this && matchesSimpleSelector(el, selector))[0] || null;
+        },
+        querySelectorAll(selector) {
+            return findElements(this, (el) => el !== this && matchesSimpleSelector(el, selector));
+        },
         appendChild(child) {
             if (child.parentNode) child.parentNode.removeChild(child);
             child.parentNode = this;
@@ -79,9 +129,7 @@ function createTestDom() {
         focus() {},
         blur() {},
     });
-    const win = {
-        addEventListener() {},
-        removeEventListener() {},
+    const win = attachEventTarget({
         setTimeout,
         clearTimeout,
         setInterval,
@@ -92,7 +140,7 @@ function createTestDom() {
         HTMLElement: function HTMLElement() {},
         SVGElement: function SVGElement() {},
         Node: function Node() {},
-    };
+    });
     const doc = {
         nodeType: 9,
         hidden: true,
@@ -198,7 +246,18 @@ async function withMountedDom(t, fetchHandler, runScenario) {
         });
     };
 
-    await runScenario({ root, doc, findButton, clickButton, flush });
+    await runScenario({ root, doc, win, findButton, clickButton, flush });
+}
+
+const PROSE_ENGINE_LEAK_RE = /\b(vllm:|sglang:|trtllm:|vllm\b)|--kv-cache-metrics-sample/i;
+const FORMULA_HARDCODE_RE = /sglang:|trtllm:|--kv-cache-metrics-sample|DCGM_FI_|hw_gpu_|hw_memory_|hw_power_|hw_temperature_|xpum_|rocm_smi_|habana_/i;
+
+function tooltipProseText(el) {
+    if (!el) return '';
+    if (el.nodeType === 3) return el.nodeValue || '';
+    if (el.nodeType === 8) return '';
+    if (el.nodeType === 1 && String(el.getAttribute?.('class') || '').includes('lens-help-formula')) return '';
+    return (el.childNodes || []).map((child) => tooltipProseText(child)).join('');
 }
 
 function makeTask(overrides = {}) {
@@ -320,6 +379,8 @@ test('LiveMonitorPanel renders all phases, fidelity badges, health ticker alerts
     assert.match(html, /SCHEDULE_DRIFT/);
     assert.match(html, /XPU OK/);
     assert.match(html, /XPU Util &amp; Power/);
+    assert.match(html, /18 ms \/ 34 ms/);
+    assert.doesNotMatch(html, /ms\/tok|\/tok\b/i);
     assert.doesNotMatch(html, /NVIDIA|H100|A100/);
 
     const gpuHtml = renderToStaticMarkup(
@@ -683,15 +744,23 @@ test('LiveMonitorPanel renders role="tooltip" help explanations for phase/fideli
             const tooltips = findElements(doc.body, (el) => el.getAttribute('role') === 'tooltip');
             assert.ok(tooltips.length >= 25, `Expected >= 25 role="tooltip" nodes, got ${tooltips.length}`);
             const tooltipTexts = tooltips.map((el) => el.textContent).join('\n');
+            const tooltipProseTexts = tooltips.map((el) => tooltipProseText(el)).join('\n');
             const formulaWraps = findElements(
                 doc.body,
                 (el) => (el.getAttribute('class') || '').includes('lens-help-formula'),
             );
             assert.ok(formulaWraps.length >= 20, `Expected >= 20 .lens-help-formula blocks, got ${formulaWraps.length}`);
-            assert.doesNotMatch(tooltipTexts, /\b(vllm:|sglang:|trtllm:|vllm\b)|--kv-cache-metrics-sample/i);
+            const formulaTexts = formulaWraps.map((el) => el.textContent).join('\n');
+            assert.doesNotMatch(tooltipProseTexts, PROSE_ENGINE_LEAK_RE);
+            assert.doesNotMatch(formulaTexts, FORMULA_HARDCODE_RE);
             assert.match(tooltipTexts, /Rolling_RPS = Samples_15s \/ Window_Span_s/);
             assert.match(tooltipTexts, /Drift_P90 \(ms\) = Quantile_0\.90/);
-            assert.match(tooltipTexts, /Peak_KV_Usage \(%\) = max_pods/);
+            assert.match(formulaTexts, /Peak_KV_Usage \(%\) = max\(vllm:kv_cache_usage_perc\) \* 100/);
+            assert.match(formulaTexts, /sum\(vllm:num_requests_running\)/);
+            assert.match(formulaTexts, /sum\(vllm:num_requests_waiting\)/);
+            assert.match(formulaTexts, /sum\(llm_d_epp_request_running\)/);
+            assert.match(formulaTexts, /avg\(<device_utilization_metric>\)/);
+            assert.match(formulaTexts, /sum\(<device_power_metric>\)/);
 
             // Phase & fidelity strip badges
             assert.match(tooltipTexts, /Preparing, Warmup \(excluded from steady-state KPIs\), Profiling/);
@@ -725,7 +794,8 @@ test('LiveMonitorPanel renders role="tooltip" help explanations for phase/fideli
 
             // All 4 Live 2x2 Streaming Charts
             assert.match(tooltipTexts, /15-second rolling request completion rate \(req\/s\), failed request rate/);
-            assert.match(tooltipTexts, /15-second rolling P50 and P90 TTFT \(ms\) or TPOT \(ms\/tok\) latency/);
+            assert.match(tooltipTexts, /15-second rolling P50 and P90 TTFT \(ms\) or TPOT \(ms\) latency/);
+            assert.doesNotMatch(tooltipTexts, /ms\/tok|\/tok\b/i);
             assert.match(tooltipTexts, /server-side running and waiting request counts/);
             assert.match(tooltipTexts, /peak KV cache usage.*90% eviction risk line/i);
 
@@ -908,10 +978,14 @@ test('ConfigurationGroup, DetailCard, StatisticsPanel, and RunCompareDrawer emit
             );
             assert.ok(formulas.length >= 25, `Expected >= 25 formula blocks in RunCompareDrawer, got ${formulas.length}`);
             const tooltipTexts = tooltips.map((el) => el.textContent).join('\n');
-            assert.doesNotMatch(tooltipTexts, /\b(vllm:|sglang:|trtllm:|vllm\b)|--kv-cache-metrics-sample/i);
+            const tooltipProseTexts = tooltips.map((el) => tooltipProseText(el)).join('\n');
+            const formulaTexts = formulas.map((el) => el.textContent).join('\n');
+            assert.doesNotMatch(tooltipProseTexts, PROSE_ENGINE_LEAK_RE);
+            assert.doesNotMatch(formulaTexts, FORMULA_HARDCODE_RE);
             assert.match(tooltipTexts, /Δ = Candidate − Baseline/);
             assert.match(tooltipTexts, /Throughput\(t\) = Completed_Requests_in_Bin \/ Bin_Width_s/);
-            assert.match(tooltipTexts, /Peak_KV_Usage\(t\) \(%\) = max_pods/);
+            assert.match(formulaTexts, /Peak_KV_Usage\(t\) \(%\) = max_t\(avg\(vllm:kv_cache_usage_perc\) \* 100\)/);
+            assert.match(formulaTexts, /sum\(<device_power_metric>\)/);
         },
     );
 });
@@ -1133,13 +1207,19 @@ test('LiveMonitorPanel renders server_fallback badges, Pending flush, live TTFT/
             // t61 tooltip invariant preserved under server_fallback
             const tooltips = findElements(doc.body, (el) => el.getAttribute('role') === 'tooltip');
             assert.ok(tooltips.length >= 25, `Expected >= 25 tooltips, got ${tooltips.length}`);
-            const tooltipTexts = tooltips.map((el) => el.textContent).join('\n');
-            assert.doesNotMatch(tooltipTexts, /\b(vllm:|sglang:|trtllm:|vllm\b)|--kv-cache-metrics-sample/i);
+            const tooltipProseTexts = tooltips.map((el) => tooltipProseText(el)).join('\n');
+            assert.doesNotMatch(tooltipProseTexts, PROSE_ENGINE_LEAK_RE);
             const formulas = findElements(
                 doc.body,
                 (el) => (el.getAttribute('class') || '').includes('lens-help-formula'),
             );
             assert.ok(formulas.length >= 20, `Expected >= 20 formula blocks, got ${formulas.length}`);
+            const formulaTexts = formulas.map((el) => el.textContent).join('\n');
+            assert.doesNotMatch(formulaTexts, FORMULA_HARDCODE_RE);
+            assert.match(formulaTexts, /vllm:request_success_total\[1m\]/);
+            assert.match(formulaTexts, /vllm:generation_tokens_total\[1m\]/);
+            assert.match(formulaTexts, /vllm:time_to_first_token_seconds_bucket\[1m\]/);
+            assert.match(formulaTexts, /vllm:time_per_output_token_seconds_bucket\[1m\]/);
 
             // Progress Strip + KPI cards + live TTFT curves on default tab
             assert.match(doc.body.textContent, /Completed:\s*Pending flush/);
@@ -1253,14 +1333,14 @@ test('LiveMonitorPanel In-Flight concurrency chart shows configured concurrency 
 
     const configuredRefLine = findReactElement(configuredGrid, (n) => n.type === ReferenceLine && n.props?.y === 64);
     assert.ok(configuredRefLine, 'Expected horizontal ReferenceLine y=64 in LiveChartsGrid In-Flight mode');
-    assert.equal(configuredRefLine.props.stroke, CHART_SERIES[2]);
+    assert.equal(configuredRefLine.props.stroke, SIMULATION_DARK_CHART_PALETTE.thresholdStroke);
     assert.equal(configuredRefLine.props.strokeDasharray, '6 4');
     assert.equal(configuredRefLine.props.strokeWidth, 1.5);
     assert.equal(configuredRefLine.props.ifOverflow, 'extendDomain');
     assert.deepEqual(configuredRefLine.props.label, {
         value: 'Configured: 64',
         position: 'insideTopRight',
-        fill: CHART_SERIES[2],
+        fill: SIMULATION_DARK_CHART_PALETTE.thresholdStroke,
         fontSize: 10,
         fontWeight: 600,
     });
@@ -1271,8 +1351,8 @@ test('LiveMonitorPanel In-Flight concurrency chart shows configured concurrency 
     );
     assert.ok(configuredLegend);
     assert.deepEqual(configuredLegend.props.entries, [
-        { label: 'Client In-Flight Requests', color: CHART_SERIES[3] },
-        { label: 'Configured Concurrency (64)', color: CHART_SERIES[2] },
+        { label: 'Client In-Flight Requests', color: CHART_SERIES[0] },
+        { label: 'Configured Concurrency (64)', color: SIMULATION_DARK_CHART_PALETTE.thresholdStroke, dashed: true },
     ]);
 
     // Server-fallback label variant
@@ -1298,8 +1378,8 @@ test('LiveMonitorPanel In-Flight concurrency chart shows configured concurrency 
     );
     assert.ok(fallbackLegend);
     assert.deepEqual(fallbackLegend.props.entries, [
-        { label: 'Engine In-Flight Requests', color: CHART_SERIES[3] },
-        { label: 'Configured Concurrency (64)', color: CHART_SERIES[2] },
+        { label: 'Engine In-Flight Requests', color: CHART_SERIES[0] },
+        { label: 'Configured Concurrency (64)', color: SIMULATION_DARK_CHART_PALETTE.thresholdStroke, dashed: true },
     ]);
 
     // Unconfigured and trace-replayer omit ReferenceLine, domain, and legend
@@ -1499,6 +1579,719 @@ test('LiveMonitorPanel formats integer and near-zero started_at_seconds cleanly 
             assert.match(doc.body.textContent, /0\.00s/);
             assert.doesNotMatch(doc.body.textContent, /-0\.00s/);
             assert.match(doc.body.textContent, /0\.00 ms/);
+        },
+    );
+});
+
+test('LiveMonitorPanel renders McKinsey Light Mode dual line/area scales, semantic SLO/error/warmup colors, progress bar, and Dark Mode invariance', () => {
+    const buildHex = (digits) => `${String.fromCharCode(35)}${digits}`;
+    const skyBlue = buildHex('0095D9');
+    const royalBlue = buildHex('2251FF');
+    const navy = buildHex('16325C');
+    const black = buildHex('111827');
+    const indigo = buildHex('5E60CE');
+    const slate = buildHex('64748B');
+    const deepCerulean = buildHex('0284C7');
+    const petrolTeal = buildHex('007A87');
+    const ochre = buildHex('B45309');
+
+    const wcagContrast = (fgHex, bgHex) => {
+        const toLin = (hex) => {
+            const clean = hex.replace(buildHex(''), '');
+            return [0, 2, 4].map((i) => {
+                const c = parseInt(clean.slice(i, i + 2), 16) / 255;
+                return c <= 0.03928 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4;
+            });
+        };
+        const [r1, g1, b1] = toLin(fgHex);
+        const [r2, g2, b2] = toLin(bgHex);
+        const lum = (r, g, b) => 0.2126 * r + 0.7152 * g + 0.0722 * b;
+        const l1 = lum(r1, g1, b1);
+        const l2 = lum(r2, g2, b2);
+        return (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05);
+    };
+
+    assert.deepEqual(SIMULATION_LIGHT_LINE_SERIES, [skyBlue, royalBlue, navy, black, indigo]);
+    assert.deepEqual(SIMULATION_LIGHT_LINE_SERIES_EXTENDED, [
+        ...SIMULATION_LIGHT_LINE_SERIES,
+        slate,
+        petrolTeal,
+        ochre,
+    ]);
+    assert.deepEqual(SIMULATION_LIGHT_CHART_PALETTE.lineSeries, SIMULATION_LIGHT_LINE_SERIES);
+    assert.deepEqual(SIMULATION_LIGHT_CHART_PALETTE.lineExtended, SIMULATION_LIGHT_LINE_SERIES_EXTENDED);
+
+    assert.deepEqual(SIMULATION_LIGHT_CHART_SERIES, [skyBlue, royalBlue, navy, indigo, slate]);
+    assert.deepEqual(SIMULATION_LIGHT_CHART_SERIES_EXTENDED, [
+        ...SIMULATION_LIGHT_CHART_SERIES,
+        deepCerulean,
+        petrolTeal,
+        black,
+        ochre,
+    ]);
+    assert.deepEqual(SIMULATION_LIGHT_CHART_PALETTE.series, SIMULATION_LIGHT_CHART_SERIES);
+    assert.deepEqual(SIMULATION_LIGHT_CHART_PALETTE.extended, SIMULATION_LIGHT_CHART_SERIES_EXTENDED);
+    assert.equal(SIMULATION_LIGHT_CHART_PALETTE.extended.indexOf(black), 7);
+    assert.equal(SIMULATION_LIGHT_CHART_SERIES.includes(black), false);
+    assert.equal(SIMULATION_LIGHT_CHART_PALETTE.tertiaryLabelInk, buildHex('0369A1'));
+    assert.equal(SIMULATION_LIGHT_CHART_PALETTE.primaryFill, skyBlue);
+    assert.deepEqual(SIMULATION_LIGHT_CHART_PALETTE.latencyStats, {
+        min: slate,
+        p50: skyBlue,
+        mean: royalBlue,
+        p90: navy,
+        p99: black,
+        max: indigo,
+    });
+    assert.deepEqual(SIMULATION_LIGHT_CHART_PALETTE.cacheTier, {
+        cold: navy,
+        partial: royalBlue,
+        warm: skyBlue,
+    });
+    for (const group of [
+        Object.values(SIMULATION_LIGHT_CHART_PALETTE.cacheTier),
+        Object.values(SIMULATION_LIGHT_CHART_PALETTE.status),
+    ]) {
+        assert.equal(group.includes(petrolTeal), false);
+        assert.equal(group.includes(black), false);
+    }
+
+    const whiteBg = buildHex('FFFFFF');
+    for (const color of [...SIMULATION_LIGHT_LINE_SERIES_EXTENDED, ...SIMULATION_LIGHT_CHART_SERIES_EXTENDED]) {
+        assert.ok(wcagContrast(color, whiteBg) >= 3.0, `Expected >= 3.0:1 WCAG contrast on ${whiteBg} for ${color}`);
+    }
+
+    // Dark Mode 100% invariance
+    assert.deepEqual(SIMULATION_DARK_CHART_PALETTE.series, CHART_SERIES);
+    assert.equal(SIMULATION_DARK_CHART_PALETTE.lineSeries, SIMULATION_DARK_CHART_PALETTE.series);
+    assert.equal(SIMULATION_DARK_CHART_PALETTE.areaSeries, SIMULATION_DARK_CHART_PALETTE.series);
+    assert.equal(SIMULATION_DARK_CHART_PALETTE.lineExtended, SIMULATION_DARK_CHART_PALETTE.extended);
+    assert.equal(SIMULATION_DARK_CHART_PALETTE.areaExtended, SIMULATION_DARK_CHART_PALETTE.extended);
+    const serializedLight = JSON.stringify(SIMULATION_LIGHT_CHART_PALETTE).toUpperCase();
+    assert.equal(serializedLight.includes(buildHex('051C2C')), false);
+    assert.equal(serializedLight.includes(buildHex('06263D')), false);
+
+    const prevDocument = globalThis.document;
+    globalThis.document = {
+        documentElement: {
+            classList: {
+                contains: () => false,
+            },
+        },
+    };
+    try {
+        const liveSeries = {
+            client_throughput: [
+                { t: 10, rps: 4.0, failed_rps: 0.2, output_tok_s: 200, in_flight: 8 },
+                { t: 20, rps: 5.0, failed_rps: 0.5, output_tok_s: 250, in_flight: 12 },
+            ],
+            rolling_latency: [
+                { t: 10, ttft_p50_ms: 120, ttft_p90_ms: 210, tpot_p50_ms: 18, tpot_p90_ms: 28, drift_p90_ms: 2.0 },
+            ],
+            server_load: [
+                { t: 10, prefill_running: 3, prefill_waiting: 1, decode_running: 4, decode_waiting: 2, epp_running: 5 },
+            ],
+            kv_and_accelerator: [
+                { t: 10, kv_cache_peak_pct: 45, prefix_cache_hit_pct: 62, accelerator_util_pct: 78, accelerator_power_watts: 310 },
+            ],
+        };
+        const task = makeTask({
+            progress_percent: 42,
+            simulation: {
+                duration_seconds: 120,
+                stream: true,
+                backend: 'aiperf',
+                backend_options: { warmup_seconds: 15, concurrency: 64, ttft_slo: 0.5 },
+            },
+        });
+        const telemetry = makeLiveTelemetry({
+            live_phase: 'profiling',
+            progress: { percent: 42, dispatched: 100, completed: 90, failed: 2 },
+            series: liveSeries,
+        });
+
+        let liveTree = null;
+        function CaptureLive() {
+            liveTree = LiveMonitorPanel({ task, liveTelemetry: telemetry });
+            return null;
+        }
+        renderToStaticMarkup(<CaptureLive />);
+
+        const progressBar = findReactElement(liveTree, (n) => n.props?.role === 'progressbar');
+        assert.ok(progressBar, 'Expected live replay progressbar');
+        const progressFill = findReactElement(progressBar, (n) => n.props?.style?.width === '42%');
+        assert.ok(progressFill, 'Expected progress bar fill element');
+        assert.equal(progressFill.props.style.backgroundColor, SIMULATION_LIGHT_CHART_PALETTE.series[0]);
+
+        const chartsGrid = findReactElement(liveTree, (n) => typeof n.type === 'function' && n.type.name === 'LiveChartsGrid');
+        assert.ok(chartsGrid, 'Expected LiveChartsGrid element');
+
+        const renderGridMode = (mode, pressureMode = 'pct') => {
+            let gridTree = null;
+            function CaptureGrid() {
+                gridTree = chartsGrid.type({
+                    ...chartsGrid.props,
+                    initialThroughputMode: mode,
+                    initialPressureMode: pressureMode,
+                });
+                return null;
+            }
+            renderToStaticMarkup(<CaptureGrid />);
+            return gridTree;
+        };
+
+        const rpsGrid = renderGridMode('rps');
+        const warmupRef = findReactElement(rpsGrid, (n) => n.type === ReferenceLine && n.props?.x === 15);
+        assert.equal(warmupRef?.props?.stroke, SIMULATION_LIGHT_CHART_PALETTE.phase.warmupStroke);
+        const completedArea = findReactElement(rpsGrid, (n) => n.type === Area && n.props?.dataKey === 'rps');
+        assert.equal(completedArea?.props?.stroke, SIMULATION_LIGHT_CHART_PALETTE.series[0]);
+        const failedLine = findReactElement(rpsGrid, (n) => n.type === Line && n.props?.dataKey === 'failed_rps');
+        assert.equal(failedLine?.props?.stroke, SIMULATION_LIGHT_CHART_PALETTE.status.error);
+
+        const sloRef = findReactElement(rpsGrid, (n) => n.type === ReferenceLine && n.props?.y === 500);
+        assert.equal(sloRef?.props?.stroke, SIMULATION_LIGHT_CHART_PALETTE.thresholdStroke);
+        assert.equal(sloRef?.props?.label?.fill, SIMULATION_LIGHT_CHART_PALETTE.thresholdStroke);
+        const sloLegend = findReactElement(rpsGrid, (n) => n.type === ChartLegend && n.props?.entries?.some((e) => /SLO/.test(e.label)));
+        assert.ok(sloLegend?.props?.entries?.some((e) => /SLO/.test(e.label) && e.color === SIMULATION_LIGHT_CHART_PALETTE.thresholdStroke && e.dashed === true));
+        const ttftP50Line = findReactElement(rpsGrid, (n) => n.type === Line && n.props?.dataKey === 'ttft_p50_ms');
+        const ttftP90Line = findReactElement(rpsGrid, (n) => n.type === Line && n.props?.dataKey === 'ttft_p90_ms');
+        assert.equal(ttftP50Line?.props?.stroke, SIMULATION_LIGHT_CHART_PALETTE.lineSeries[0]);
+        assert.equal(ttftP90Line?.props?.stroke, SIMULATION_LIGHT_CHART_PALETTE.lineSeries[1]);
+
+        const prefillRunLine = findReactElement(rpsGrid, (n) => n.type === Line && n.props?.dataKey === 'prefill_running');
+        const prefillWaitLine = findReactElement(rpsGrid, (n) => n.type === Line && n.props?.dataKey === 'prefill_waiting');
+        const decodeRunLine = findReactElement(rpsGrid, (n) => n.type === Line && n.props?.dataKey === 'decode_running');
+        const decodeWaitLine = findReactElement(rpsGrid, (n) => n.type === Line && n.props?.dataKey === 'decode_waiting');
+        const eppLine = findReactElement(rpsGrid, (n) => n.type === Line && n.props?.dataKey === 'epp_running');
+        assert.equal(prefillRunLine?.props?.stroke, SIMULATION_LIGHT_CHART_PALETTE.lineSeries[0]);
+        assert.equal(prefillWaitLine?.props?.stroke, SIMULATION_LIGHT_CHART_PALETTE.lineSeries[1]);
+        assert.equal(decodeRunLine?.props?.stroke, SIMULATION_LIGHT_CHART_PALETTE.lineSeries[2]);
+        assert.equal(decodeWaitLine?.props?.stroke, SIMULATION_LIGHT_CHART_PALETTE.lineSeries[3]);
+        assert.equal(decodeWaitLine?.props?.stroke, black);
+        assert.equal(eppLine?.props?.stroke, SIMULATION_LIGHT_CHART_PALETTE.lineSeries[4]);
+        assert.equal(eppLine?.props?.stroke, indigo);
+
+        const kvAlertRef = findReactElement(rpsGrid, (n) => n.type === ReferenceLine && n.props?.y === 90);
+        assert.equal(kvAlertRef?.props?.stroke, SIMULATION_LIGHT_CHART_PALETTE.thresholdStroke);
+        assert.equal(kvAlertRef?.props?.label?.fill, SIMULATION_LIGHT_CHART_PALETTE.thresholdStroke);
+        const kvLegend = findReactElement(rpsGrid, (n) => n.type === ChartLegend && n.props?.entries?.some((e) => e.label === '90% KV alert'));
+        assert.ok(kvLegend?.props?.entries?.some((e) => e.label === '90% KV alert' && e.color === SIMULATION_LIGHT_CHART_PALETTE.thresholdStroke && e.dashed === true));
+        const kvPeakLine = findReactElement(rpsGrid, (n) => n.type === Line && n.props?.dataKey === 'kv_cache_peak_pct');
+        const prefixHitLine = findReactElement(rpsGrid, (n) => n.type === Line && n.props?.dataKey === 'prefix_cache_hit_pct');
+        const accelUtilLine = findReactElement(rpsGrid, (n) => n.type === Line && n.props?.dataKey === 'accelerator_util_pct');
+        assert.equal(kvPeakLine?.props?.stroke, SIMULATION_LIGHT_CHART_PALETTE.lineSeries[0]);
+        assert.equal(prefixHitLine?.props?.stroke, SIMULATION_LIGHT_CHART_PALETTE.lineSeries[1]);
+        assert.equal(accelUtilLine?.props?.stroke, SIMULATION_LIGHT_CHART_PALETTE.lineSeries[2]);
+
+        const tokGrid = renderGridMode('tok', 'power');
+        const outputTokArea = findReactElement(tokGrid, (n) => n.type === Area && n.props?.dataKey === 'output_tok_s');
+        assert.equal(outputTokArea?.props?.stroke, SIMULATION_LIGHT_CHART_PALETTE.series[0]);
+        const powerArea = findReactElement(tokGrid, (n) => n.type === Area && n.props?.dataKey === 'accelerator_power_watts');
+        assert.equal(powerArea?.props?.stroke, SIMULATION_LIGHT_CHART_PALETTE.series[0]);
+
+        const inflightGrid = renderGridMode('inflight');
+        const configuredRef = findReactElement(inflightGrid, (n) => n.type === ReferenceLine && n.props?.y === 64);
+        assert.equal(configuredRef?.props?.stroke, SIMULATION_LIGHT_CHART_PALETTE.thresholdStroke);
+        assert.equal(configuredRef?.props?.label?.fill, SIMULATION_LIGHT_CHART_PALETTE.thresholdStroke);
+        const configuredInflightLegend = findReactElement(
+            inflightGrid,
+            (n) => n.type === ChartLegend && n.props?.entries?.some((e) => /Configured Concurrency/.test(e.label)),
+        );
+        assert.ok(configuredInflightLegend?.props?.entries?.some((e) => /Configured Concurrency/.test(e.label) && e.color === SIMULATION_LIGHT_CHART_PALETTE.thresholdStroke && e.dashed === true));
+        const inflightArea = findReactElement(inflightGrid, (n) => n.type === Area && n.props?.dataKey === 'in_flight');
+        assert.equal(inflightArea?.props?.stroke, SIMULATION_LIGHT_CHART_PALETTE.series[0]);
+        assert.equal(inflightArea?.props?.stroke, skyBlue);
+
+        // Dark Mode invariance on rendered LiveChartsGrid strokes/fills & dark thresholdStroke
+        globalThis.document.documentElement.classList.contains = (cls) => cls === 'dark';
+        const darkRpsGrid = renderGridMode('rps');
+        assert.equal(
+            findReactElement(darkRpsGrid, (n) => n.type === Line && n.props?.dataKey === 'epp_running')?.props?.stroke,
+            SIMULATION_DARK_CHART_PALETTE.series[4],
+        );
+        const darkSloRef = findReactElement(darkRpsGrid, (n) => n.type === ReferenceLine && n.props?.y === 500);
+        assert.equal(darkSloRef?.props?.stroke, SIMULATION_DARK_CHART_PALETTE.thresholdStroke);
+        assert.equal(darkSloRef?.props?.label?.fill, SIMULATION_DARK_CHART_PALETTE.thresholdStroke);
+        const darkKvRef = findReactElement(darkRpsGrid, (n) => n.type === ReferenceLine && n.props?.y === 90);
+        assert.equal(darkKvRef?.props?.stroke, SIMULATION_DARK_CHART_PALETTE.thresholdStroke);
+        assert.equal(darkKvRef?.props?.label?.fill, SIMULATION_DARK_CHART_PALETTE.thresholdStroke);
+        const darkInflightGrid = renderGridMode('inflight');
+        assert.equal(
+            findReactElement(darkInflightGrid, (n) => n.type === Area && n.props?.dataKey === 'in_flight')?.props?.stroke,
+            SIMULATION_DARK_CHART_PALETTE.series[0],
+        );
+        const darkConfiguredRef = findReactElement(darkInflightGrid, (n) => n.type === ReferenceLine && n.props?.y === 64);
+        assert.equal(darkConfiguredRef?.props?.stroke, SIMULATION_DARK_CHART_PALETTE.thresholdStroke);
+        assert.equal(darkConfiguredRef?.props?.label?.fill, SIMULATION_DARK_CHART_PALETTE.thresholdStroke);
+    } finally {
+        if (prevDocument === undefined) {
+            delete globalThis.document;
+        } else {
+            globalThis.document = prevDocument;
+        }
+    }
+});
+
+test('LiveMonitorPanel surfaces NIXL Bandwidth (Gb/s) KPI and conditional NIXL (Gb/s) chart toggle only when nixl_transfer_bytes_per_second is non-null', () => {
+    const noNixlHtml = renderToStaticMarkup(
+        <LiveMonitorPanel
+            task={makeTask()}
+            liveTelemetry={makeLiveTelemetry()}
+        />,
+    );
+    assert.doesNotMatch(noNixlHtml, /NIXL Bandwidth/);
+    assert.doesNotMatch(noNixlHtml, /NIXL \(Gb\/s\)/);
+
+    const nixlTelemetry = makeLiveTelemetry({
+        kpis: {
+            ...makeLiveTelemetry().kpis,
+            nixl_transfer_bytes_per_second: 12.5e9,
+        },
+        series: {
+            ...makeLiveTelemetry().series,
+            kv_and_accelerator: [
+                { t: 10, kv_cache_peak_pct: 48, prefix_cache_hit_pct: 62, accelerator_util_pct: 71, nixl_transfer_bytes_per_second: 10e9 },
+                { t: 20, kv_cache_peak_pct: 52, prefix_cache_hit_pct: 65, accelerator_util_pct: 75, nixl_transfer_bytes_per_second: 15e9 },
+            ],
+        },
+    });
+
+    const nixlHtml = renderToStaticMarkup(
+        <LiveMonitorPanel task={makeTask()} liveTelemetry={nixlTelemetry} />,
+    );
+    assert.match(nixlHtml, /NIXL Bandwidth:/);
+    assert.match(nixlHtml, /100 Gb\/s/);
+    assert.match(nixlHtml, /NIXL \(Gb\/s\)/);
+    assert.doesNotMatch(nixlHtml, /GB\/s/);
+
+    const prevDocument = globalThis.document;
+    try {
+        const themeClasses = new Set();
+        globalThis.document = { documentElement: { classList: { contains: (cls) => themeClasses.has(cls) } } };
+
+        for (const [mode, expectedPalette] of [
+            ['light', SIMULATION_LIGHT_CHART_PALETTE],
+            ['dark', SIMULATION_DARK_CHART_PALETTE],
+        ]) {
+            if (mode === 'dark') themeClasses.add('dark');
+            else themeClasses.delete('dark');
+
+            let liveTree = null;
+            function CaptureLive() {
+                liveTree = LiveMonitorPanel({ task: makeTask(), liveTelemetry: nixlTelemetry });
+                return null;
+            }
+            renderToStaticMarkup(<CaptureLive />);
+            const chartsGrid = findReactElement(liveTree, (n) => typeof n.type === 'function' && n.type.name === 'LiveChartsGrid');
+            let gridTree = null;
+            function CaptureGrid() {
+                gridTree = chartsGrid.type({ ...chartsGrid.props, initialPressureMode: 'nixl' });
+                return null;
+            }
+            renderToStaticMarkup(<CaptureGrid />);
+            const pressureToggle = findReactElement(
+                gridTree,
+                (n) => Array.isArray(n.props?.options) && n.props.options.some((o) => o.value === 'nixl'),
+            );
+            assert.ok(pressureToggle, 'Expected ToggleGroup with nixl option');
+            const nixlArea = findReactElement(gridTree, (n) => n.type === Area && n.props?.dataKey === 'nixl_bw_gbps');
+            assert.ok(nixlArea, 'Expected NIXL Bandwidth Area series');
+            assert.equal(nixlArea.props.stroke, expectedPalette.series[0]);
+            assert.equal(nixlArea.props.fill, expectedPalette.series[0]);
+        }
+    } finally {
+        if (prevDocument === undefined) delete globalThis.document;
+        else globalThis.document = prevDocument;
+    }
+});
+
+test('LiveMonitorPanel renders TPOT chart axis, SLO, tooltip, and KPI values in ms and never ms/tok', async (t) => {
+    const telemetry = makeLiveTelemetry({
+        series: {
+            ...makeLiveTelemetry().series,
+            rolling_latency: [
+                { t: 10, ttft_p50_ms: 140, ttft_p90_ms: 300, tpot_p50_ms: 18, tpot_p90_ms: 34, drift_p90_ms: 4 },
+                { t: 20, ttft_p50_ms: 150, ttft_p90_ms: 320, tpot_p50_ms: 21, tpot_p90_ms: 39, drift_p90_ms: 5 },
+            ],
+        },
+    });
+
+    let liveTree = null;
+    function CaptureLive() {
+        liveTree = LiveMonitorPanel({ task: makeTask(), liveTelemetry: telemetry });
+        return null;
+    }
+    renderToStaticMarkup(<CaptureLive />);
+    const chartsGrid = findReactElement(liveTree, (n) => typeof n.type === 'function' && n.type.name === 'LiveChartsGrid');
+    let gridTree = null;
+    function CaptureGrid() {
+        gridTree = chartsGrid.type({ ...chartsGrid.props });
+        return null;
+    }
+    renderToStaticMarkup(<CaptureGrid />);
+    const latencyTooltip = findReactElement(gridTree, (n) => n.props?.content?.props?.units?.tpot_p50_ms !== undefined);
+    assert.ok(latencyTooltip, 'Expected Rolling Latency tooltip element');
+    assert.equal(latencyTooltip.props.content.props.units.tpot_p50_ms, ' ms');
+    assert.equal(latencyTooltip.props.content.props.units.tpot_p90_ms, ' ms');
+    const tpotTipHtml = renderToStaticMarkup(
+        latencyTooltip.props.content.type({
+            active: true,
+            label: 10,
+            units: latencyTooltip.props.content.props.units,
+            payload: [
+                { dataKey: 'tpot_p50_ms', name: 'TPOT P50', color: CHART_SERIES[0], value: 18.25 },
+                { dataKey: 'tpot_p90_ms', name: 'TPOT P90', color: CHART_SERIES[1], value: 34.5 },
+            ],
+        }),
+    );
+    assert.match(tpotTipHtml, /18\.25 ms/);
+    assert.match(tpotTipHtml, /34\.50 ms/);
+    assert.doesNotMatch(tpotTipHtml, /ms\/tok|\/tok\b/i);
+
+    await withMountedDom(
+        t,
+        async () => Response.json({}),
+        async ({ root, doc, clickButton }) => {
+            const origCreateElement = doc.createElement.bind(doc);
+            doc.createElement = (tag) => {
+                const node = origCreateElement(tag);
+                node.getBoundingClientRect = () => ({ top: 0, left: 0, width: 0, height: 0, right: 0, bottom: 0 });
+                return node;
+            };
+            await act(async () => {
+                root.render(<LiveMonitorPanel task={makeTask()} liveTelemetry={telemetry} />);
+            });
+            await clickButton(/^TPOT$/);
+            const bodyText = doc.body.textContent;
+            assert.match(bodyText, /18 ms \/ 34 ms/);
+            assert.match(bodyText, /TPOT P50/);
+            assert.match(bodyText, /TPOT P90/);
+            assert.doesNotMatch(bodyText, /ms\/tok|\/tok\b/i);
+        },
+    );
+});
+
+
+test('Live streaming (useTimeAxisZoom live:true and LiveMonitorPanel) auto-follows unzoomed and preserves zoomed window until Reset', async (t) => {
+    // 1. Direct live:true hook + TimeAxisZoomViewport test verifying exact [viewMin, viewMax] preservation
+    await withMountedDom(t, async () => Response.json({}), async ({ root, doc, win, findButton, clickButton }) => {
+        const zoomRef = { current: null };
+        function LiveHarness({ points, taskId }) {
+            const zoom = useTimeAxisZoom({
+                fullDomain: computeTimeExtent(points, 't'),
+                live: true,
+                resetKey: taskId,
+            });
+            React.useEffect(() => {
+                zoomRef.current = zoom;
+            });
+            const visible = zoom.sliceData(points, 't');
+            return (
+                <ChartContainer title="Live Stream" zoom={zoom}>
+                    <TimeAxisZoomViewport zoom={zoom}>
+                        <div data-testid="live-range">{`${visible[0]?.t ?? '-'}:${visible[visible.length - 1]?.t ?? '-'}`}</div>
+                    </TimeAxisZoomViewport>
+                </ChartContainer>
+            );
+        }
+
+        const batch1 = [
+            { t: 0, v: 1 },
+            { t: 10, v: 2 },
+            { t: 20, v: 3 },
+            { t: 30, v: 4 },
+            { t: 40, v: 5 },
+        ];
+        const findAriaButton = (label) => findElements(
+            doc.body,
+            (el) => el.tagName === 'BUTTON' && el.attributes['aria-label'] === label,
+        )[0] || null;
+
+        await act(async () => {
+            root.render(<LiveHarness points={batch1} taskId="task-a" />);
+        });
+        assert.equal(zoomRef.current.isZoomed, false);
+        assert.equal(zoomRef.current.mode, 'box');
+        assert.deepEqual(zoomRef.current.xDomain, ['dataMin', 'dataMax']);
+        assert.ok(findAriaButton('Zoom in time axis'), 'Zoom in button must be visible when unzoomed');
+        assert.equal(Boolean(reactProps(findAriaButton('Zoom in time axis')).disabled), false);
+        assert.ok(findAriaButton('Zoom out time axis'), 'Zoom out button must be visible when unzoomed');
+        assert.equal(Boolean(reactProps(findAriaButton('Zoom out time axis')).disabled), true);
+        assert.equal(findButton(/^Box$/), null);
+        assert.equal(findButton(/^Pan$/), null);
+        assert.equal(findButton(/^Reset$/), null);
+
+        // Unzoomed: incoming sample t=50 auto-follows [0, 50]
+        const batch2 = [...batch1, { t: 50, v: 6 }];
+        await act(async () => {
+            root.render(<LiveHarness points={batch2} taskId="task-a" />);
+        });
+        assert.equal(zoomRef.current.isZoomed, false);
+        assert.deepEqual(zoomRef.current.fullDomain, [0, 50]);
+        assert.deepEqual(zoomRef.current.xDomain, ['dataMin', 'dataMax']);
+
+        // Box-zoom into [10, 30]
+        const viewport = findElements(doc.body, (el) => String(el.attributes.class || '').includes('select-none'))[0];
+        await act(async () => {
+            reactProps(viewport).onMouseDown({ button: 0, clientX: 56 + 568 * 0.2, clientY: 100, shiftKey: false, preventDefault() {} });
+        });
+        await act(async () => {
+            win.dispatchEvent({ type: 'mousemove', clientX: 56 + 568 * 0.6 });
+            win.dispatchEvent({ type: 'mouseup', clientX: 56 + 568 * 0.6 });
+        });
+        assert.equal(zoomRef.current.isZoomed, true);
+        const lockedMin = zoomRef.current.viewDomain[0];
+        const lockedMax = zoomRef.current.viewDomain[1];
+        assert.ok(Math.abs(lockedMin - 10) < 1e-6);
+        assert.ok(Math.abs(lockedMax - 30) < 1e-6);
+        assert.equal(Boolean(reactProps(findAriaButton('Zoom out time axis')).disabled), false);
+        assert.ok(findButton(/^Box$/), 'Box button must be visible while zoomed');
+        assert.ok(findButton(/^Pan$/), 'Pan button must be visible while zoomed');
+        assert.ok(findButton(/^Reset$/), 'Reset button must be visible while zoomed');
+
+        // Incoming live samples t=60, 70 must preserve [lockedMin, lockedMax]
+        const batch3 = [...batch2, { t: 60, v: 7 }, { t: 70, v: 8 }];
+        await act(async () => {
+            root.render(<LiveHarness points={batch3} taskId="task-a" />);
+        });
+        assert.equal(zoomRef.current.isZoomed, true);
+        assert.deepEqual(zoomRef.current.fullDomain, [0, 70]);
+        assert.ok(Math.abs(zoomRef.current.viewDomain[0] - lockedMin) < 1e-6);
+        assert.ok(Math.abs(zoomRef.current.viewDomain[1] - lockedMax) < 1e-6);
+
+        // Switch to Pan mode and pan, then clicking Reset snaps back to live timeline, hides Box|Pan|Reset, and resets mode to 'box'
+        await clickButton(/^Pan$/);
+        assert.equal(zoomRef.current.mode, 'pan');
+        await clickButton(/^Reset$/);
+        assert.equal(zoomRef.current.isZoomed, false);
+        assert.equal(zoomRef.current.mode, 'box');
+        assert.deepEqual(zoomRef.current.xDomain, ['dataMin', 'dataMax']);
+        assert.equal(findButton(/^Box$/), null);
+        assert.equal(findButton(/^Pan$/), null);
+        assert.equal(findButton(/^Reset$/), null);
+        assert.equal(Boolean(reactProps(findAriaButton('Zoom out time axis')).disabled), true);
+
+        // Clicking Zoom In (+) zooms live chart, switching to Pan then clicking Zoom Out (-) restores live timeline & mode 'box'
+        await act(async () => {
+            await reactProps(findAriaButton('Zoom in time axis')).onClick({ preventDefault() {}, stopPropagation() {} });
+        });
+        assert.equal(zoomRef.current.isZoomed, true);
+        await clickButton(/^Pan$/);
+        assert.equal(zoomRef.current.mode, 'pan');
+        await act(async () => {
+            await reactProps(findAriaButton('Zoom out time axis')).onClick({ preventDefault() {}, stopPropagation() {} });
+        });
+        assert.equal(zoomRef.current.isZoomed, false);
+        assert.equal(zoomRef.current.mode, 'box');
+        assert.equal(findButton(/^Box$/), null);
+        assert.equal(findButton(/^Pan$/), null);
+        assert.equal(findButton(/^Reset$/), null);
+
+        // Zoom again, then switch taskId -> resetKey clears zoom and mode
+        await act(async () => {
+            viewport.dispatchEvent({
+                type: 'wheel',
+                cancelable: true,
+                deltaY: -120,
+                clientX: 300,
+                clientY: 100,
+                preventDefault() {},
+            });
+        });
+        assert.equal(zoomRef.current.isZoomed, true);
+        await clickButton(/^Pan$/);
+        assert.equal(zoomRef.current.mode, 'pan');
+        await act(async () => {
+            root.render(<LiveHarness points={batch3} taskId="task-b" />);
+        });
+        assert.equal(zoomRef.current.isZoomed, false);
+        assert.equal(zoomRef.current.mode, 'box');
+    });
+});
+
+test('LiveMonitorPanel live streaming preserves zoomed window as new samples arrive until Reset', async (t) => {
+    // 2. Full LiveMonitorPanel mounted streaming test
+    const baseTelemetry = makeLiveTelemetry({
+        series: {
+            throughput: [
+                { t: 0, req_per_s: 10, tok_per_s: 200 },
+                { t: 10, req_per_s: 12, tok_per_s: 240 },
+                { t: 20, req_per_s: 14, tok_per_s: 280 },
+            ],
+            rolling_latency: [
+                { t: 0, ttft_p50_ms: 120, ttft_p90_ms: 240, tpot_p50_ms: 18, tpot_p90_ms: 32, drift_p90_ms: 4 },
+                { t: 10, ttft_p50_ms: 130, ttft_p90_ms: 260, tpot_p50_ms: 19, tpot_p90_ms: 34, drift_p90_ms: 5 },
+                { t: 20, ttft_p50_ms: 140, ttft_p90_ms: 280, tpot_p50_ms: 20, tpot_p90_ms: 36, drift_p90_ms: 5 },
+            ],
+            server: [
+                { t: 0, running_requests: 4, waiting_requests: 1 },
+                { t: 10, running_requests: 6, waiting_requests: 2 },
+                { t: 20, running_requests: 8, waiting_requests: 2 },
+            ],
+            kv: [
+                { t: 0, kv_cache_pct: 30, accelerator_util_pct: 55, nixl_bw_gbps: 10 },
+                { t: 10, kv_cache_pct: 40, accelerator_util_pct: 65, nixl_bw_gbps: 12 },
+                { t: 20, kv_cache_pct: 50, accelerator_util_pct: 75, nixl_bw_gbps: 14 },
+            ],
+        },
+    });
+
+    await withMountedDom(t, async () => Response.json({}), async ({ root, doc, findButton, clickButton }) => {
+        const origCreateElement = doc.createElement.bind(doc);
+        doc.createElement = (tag) => {
+            const node = origCreateElement(tag);
+            node.getBoundingClientRect = () => ({ top: 0, left: 0, width: 0, height: 0, right: 0, bottom: 0 });
+            return node;
+        };
+        await act(async () => {
+            root.render(<LiveMonitorPanel task={makeTask()} liveTelemetry={baseTelemetry} />);
+        });
+        const viewports = findElements(
+            doc.body,
+            (el) => el.tagName === 'DIV' && typeof reactProps(el).onMouseDown === 'function' && typeof reactProps(el).onDoubleClick === 'function',
+        );
+        assert.ok(viewports.length >= 1, 'Expected at least 1 TimeAxisZoomViewport instance in LiveMonitorPanel');
+        for (const vp of viewports) {
+            vp.getBoundingClientRect = () => ({ top: 0, left: 0, width: 640, height: 320, right: 640, bottom: 320 });
+        }
+        assert.equal(findButton(/^Box$/), null);
+        assert.equal(findButton(/^Pan$/), null);
+        assert.equal(findButton(/^Reset$/), null);
+        const initialZoomIn = findElements(doc.body, (el) => el.tagName === 'BUTTON' && el.attributes['aria-label'] === 'Zoom in time axis');
+        const initialZoomOut = findElements(doc.body, (el) => el.tagName === 'BUTTON' && el.attributes['aria-label'] === 'Zoom out time axis');
+        assert.ok(initialZoomIn.length >= 1, 'Expected Zoom in buttons on LiveMonitorPanel charts');
+        assert.ok(initialZoomOut.length >= 1, 'Expected Zoom out buttons on LiveMonitorPanel charts');
+        assert.equal(Boolean(reactProps(initialZoomOut[0]).disabled), true);
+
+        // Zoom first live chart via Zoom In (+)
+        await act(async () => {
+            await reactProps(initialZoomIn[0]).onClick({ preventDefault() {}, stopPropagation() {} });
+        });
+        assert.ok(findButton(/^Box$/), 'Expected Box button on zoomed LiveMonitorPanel chart');
+        assert.ok(findButton(/^Pan$/), 'Expected Pan button on zoomed LiveMonitorPanel chart');
+        assert.ok(findButton(/^Reset$/), 'Expected Reset button on zoomed LiveMonitorPanel chart');
+        assert.equal(Boolean(reactProps(findElements(doc.body, (el) => el.tagName === 'BUTTON' && el.attributes['aria-label'] === 'Zoom out time axis')[0]).disabled), false);
+
+        // Stream new sample t=30: Reset button remains (zoomed chart stays locked)
+        const updatedTelemetry = {
+            ...baseTelemetry,
+            series: {
+                ...baseTelemetry.series,
+                throughput: [...baseTelemetry.series.throughput, { t: 30, req_per_s: 16, tok_per_s: 320 }],
+            },
+        };
+        await act(async () => {
+            root.render(<LiveMonitorPanel task={makeTask()} liveTelemetry={updatedTelemetry} />);
+        });
+        assert.ok(findButton(/^Reset$/), 'Zoomed LiveMonitorPanel chart must stay locked as live samples arrive');
+
+        await clickButton(/^Reset$/);
+        assert.equal(findButton(/^Box$/), null);
+        assert.equal(findButton(/^Pan$/), null);
+        assert.equal(findButton(/^Reset$/), null);
+    });
+});
+
+test('t177: LiveMonitorPanel dynamically switches GPU/accelerator formulas by prometheus_metrics profile', async (t) => {
+    const intelPm = {
+        profiles: ['intel-xpu'],
+        device: {
+            utilization: 'hw_gpu_utilization_ratio{hw_gpu_task="compute-all"} * 100',
+            power: 'hw_power_watts{hw_sensor_location=~"card|"}',
+        },
+        device_aggregated: {
+            utilization: 'avg(hw_gpu_utilization_ratio{hw_gpu_task="compute-all"}) * 100',
+            power: 'sum(hw_power_watts{hw_sensor_location=~"card|"})',
+        },
+        pod: {},
+    };
+    const nvidiaPm = {
+        profiles: ['nvidia'],
+        device: {
+            utilization: 'DCGM_FI_DEV_GPU_UTIL',
+            power: 'DCGM_FI_DEV_POWER_USAGE',
+        },
+        device_aggregated: {
+            utilization: 'avg(DCGM_FI_DEV_GPU_UTIL)',
+            power: 'sum(DCGM_FI_DEV_POWER_USAGE)',
+        },
+        pod: { gpu_cache_usage: 'vllm:gpu_cache_usage_perc' },
+    };
+
+    await withMountedDom(t, async () => Response.json({}), async ({ root, doc }) => {
+        await act(async () => {
+            root.render(<LiveMonitorPanel task={makeTask()} liveTelemetry={makeLiveTelemetry({ prometheus_metrics: intelPm })} />);
+        });
+        let formulaTexts = findElements(doc.body, (el) => (el.getAttribute('class') || '').includes('lens-help-formula'))
+            .map((el) => el.textContent).join('\n');
+        assert.match(formulaTexts, /avg\(hw_gpu_utilization_ratio\{hw_gpu_task="compute-all"\}\) \* 100/);
+        assert.match(formulaTexts, /sum\(hw_power_watts\{hw_sensor_location=~"card\|"\}\)/);
+
+        await act(async () => {
+            root.render(<LiveMonitorPanel task={makeTask()} liveTelemetry={makeLiveTelemetry({ prometheus_metrics: nvidiaPm })} />);
+        });
+        formulaTexts = findElements(doc.body, (el) => (el.getAttribute('class') || '').includes('lens-help-formula'))
+            .map((el) => el.textContent).join('\n');
+        assert.match(formulaTexts, /avg\(DCGM_FI_DEV_GPU_UTIL\)/);
+        assert.match(formulaTexts, /sum\(DCGM_FI_DEV_POWER_USAGE\)/);
+        assert.doesNotMatch(formulaTexts, /hw_gpu_utilization_ratio|hw_power_watts/);
+    });
+});
+
+test('t177: RunCompareDrawer merges cross-profile Intel XPU and NVIDIA prometheus_metrics without duplicates', async (t) => {
+    const intelPm = {
+        profiles: ['intel-xpu'],
+        device: { power: 'hw_power_watts{hw_sensor_location=~"card|"}' },
+        device_aggregated: { power: 'sum(hw_power_watts{hw_sensor_location=~"card|"})' },
+        pod: {},
+    };
+    const nvidiaPm = {
+        profiles: ['nvidia'],
+        device: { power: 'DCGM_FI_DEV_POWER_USAGE' },
+        device_aggregated: { power: 'sum(DCGM_FI_DEV_POWER_USAGE)' },
+        pod: { gpu_cache_usage: 'vllm:gpu_cache_usage_perc' },
+    };
+
+    await withMountedDom(
+        t,
+        async (url) => {
+            const isRun1 = String(url).includes('sim-intel');
+            return Response.json({
+                client_series: { windows: { profiling: { throughput_rps: 10, output_tok_per_s: 200, ttft_ms: { p50: 100, p90: 150, p99: 200 }, tpot_ms: { p50: 20, p90: 30, p99: 40 } } } },
+                server_telemetry: {
+                    available: true,
+                    status: 'available',
+                    prometheus_metrics: isRun1 ? intelPm : nvidiaPm,
+                    summary: { gpu_power_watts: { mean: 300, max: 350 } },
+                },
+            });
+        },
+        async ({ root, doc, flush }) => {
+            await act(async () => {
+                root.render(
+                    <RunCompareDrawer
+                        isOpen
+                        onClose={() => {}}
+                        taskIds={['sim-intel', 'sim-nvidia']}
+                        tasksById={{
+                            'sim-intel': { id: 'sim-intel', name: 'Intel XPU Run', simulation: { duration_seconds: 60 } },
+                            'sim-nvidia': { id: 'sim-nvidia', name: 'NVIDIA Run', simulation: { duration_seconds: 60 } },
+                        }}
+                    />,
+                );
+            });
+            await flush();
+            await flush();
+
+            const formulaTexts = findElements(doc.body, (el) => (el.getAttribute('class') || '').includes('lens-help-formula'))
+                .map((el) => el.textContent).join('\n');
+            assert.match(
+                formulaTexts,
+                /sum\(hw_power_watts\{hw_sensor_location=~"card\|"\}\) \| sum\(DCGM_FI_DEV_POWER_USAGE\)/,
+            );
+            const proseTexts = findElements(doc.body, (el) => el.getAttribute('role') === 'tooltip')
+                .map((el) => tooltipProseText(el)).join('\n');
+            assert.doesNotMatch(proseTexts, PROSE_ENGINE_LEAK_RE);
         },
     );
 });

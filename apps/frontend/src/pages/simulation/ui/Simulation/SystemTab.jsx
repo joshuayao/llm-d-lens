@@ -37,9 +37,14 @@ import {
     Panel,
     Select,
     StatCard,
+    TimeAxisZoomViewport,
     ToggleGroup,
+    computeTimeExtent,
+    useSimulationChartPalette,
+    useTimeAxisZoom,
 } from '../../../../shared/ui';
 import {
+    buildSimulationSectionAlerts,
     clampPercent,
     displayName,
     formatBytePair,
@@ -51,6 +56,7 @@ import {
     formatNumber,
     formatWatts,
     numberAt,
+    resolveDeviceMetric,
     selectByteRateUnitScale,
     selectByteUnitScale,
 } from '../../model/presentation';
@@ -262,11 +268,41 @@ function normalizeSeriesPoint(pt, idx, originMs, { allowBareNodeFields = false }
         net_tx_bps: netTxBps,
         nics,
         host_power_w: firstFinite(pt?.host_power_watts, pt?.node_power_watts),
-        accel_power_w: firstFinite(pt?.gpu_power_watts, pt?.power_watts, pt?.accelerator_power_watts),
+        accel_power_w: firstFinite(pt?.gpu_power_watts, pt?.xpu_power_watts, pt?.power_watts, pt?.accelerator_power_watts),
     };
 }
 
-function buildNetworkPlot({ activeNic, availableNics, activeSeries, scopeLabel, isAllNodes, activeNode }) {
+function rowAccelPowerMean(row) {
+    return firstFinite(
+        row?.gpu_power_watts?.mean,
+        row?.gpu_power_watts?.avg,
+        row?.gpu_power_watts,
+        row?.xpu_power_watts?.mean,
+        row?.xpu_power_watts?.avg,
+        row?.xpu_power_watts,
+        row?.power_watts?.mean,
+        row?.power_watts?.avg,
+        row?.power_watts,
+        row?.accelerator_power_watts?.mean,
+        row?.accelerator_power_watts?.avg,
+        row?.accelerator_power_watts,
+    );
+}
+
+function rowAccelPowerPeak(row) {
+    return firstFinite(
+        row?.gpu_power_watts?.max,
+        row?.gpu_power_watts?.peak,
+        row?.xpu_power_watts?.max,
+        row?.xpu_power_watts?.peak,
+        row?.power_watts?.max,
+        row?.power_watts?.peak,
+        row?.accelerator_power_watts?.max,
+        row?.accelerator_power_watts?.peak,
+    );
+}
+
+function buildNetworkPlot({ activeNic, availableNics, activeSeries, scopeLabel, isAllNodes, activeNode, series = CHART_SERIES }) {
     if (activeNic === BY_NIC_SCOPE) {
         const capped = availableNics.length > MAX_BY_NIC_SLOTS;
         const rawSlots = capped
@@ -275,20 +311,20 @@ function buildNetworkPlot({ activeNic, availableNics, activeSeries, scopeLabel, 
                     id: idx,
                     label: dev,
                     devices: [dev],
-                    color: CHART_SERIES[idx],
+                    color: series[idx],
                 })),
                 {
                     id: MAX_BY_NIC_SLOTS - 1,
                     label: 'Other',
                     devices: availableNics.slice(MAX_BY_NIC_SLOTS - 1),
-                    color: CHART_SERIES[MAX_BY_NIC_SLOTS - 1],
+                    color: series[MAX_BY_NIC_SLOTS - 1],
                 },
             ]
             : availableNics.map((dev, idx) => ({
                 id: idx,
                 label: dev,
                 devices: [dev],
-                color: CHART_SERIES[idx],
+                color: series[idx],
             }));
 
         const rawData = activeSeries.map((pt) => {
@@ -435,12 +471,22 @@ function roleBadgeTone(role) {
     return 'neutral';
 }
 
-export function SystemTab({ telemetry, initialNode = ALL_NODES_SCOPE, initialNic = ALL_NICS_SCOPE }) {
+export function SystemTab({ task = null, telemetry, analysisWindow = 'profiling', initialNode = ALL_NODES_SCOPE, initialNic = ALL_NICS_SCOPE, computing = false, telemetryLoading = false }) {
+    const isComputing = Boolean(computing || telemetryLoading);
+    const sectionAlerts = useMemo(
+        () => (isComputing ? {} : buildSimulationSectionAlerts(task, telemetry, analysisWindow)),
+        [isComputing, task, telemetry, analysisWindow],
+    );
+    const palette = useSimulationChartPalette();
+    const lineSeries = palette.lineSeries;
     const [selectedNode, setSelectedNode] = useState(initialNode);
     const [selectedNic, setSelectedNic] = useState(initialNic);
     const [ioView, setIoView] = useState(null);
 
     const serverTelemetry = telemetry?.server_telemetry ?? EMPTY_OBJ;
+    const devicePowerAggExpr = resolveDeviceMetric(serverTelemetry, 'power', { aggregated: true });
+    const deviceUtilAggExpr = resolveDeviceMetric(serverTelemetry, 'utilization', { aggregated: true });
+    const deviceTempAggExpr = resolveDeviceMetric(serverTelemetry, 'temperature', { aggregated: true });
     const host = serverTelemetry?.host_metrics ?? serverTelemetry?.system ?? serverTelemetry?.node_metrics ?? EMPTY_OBJ;
     const summary = serverTelemetry?.summary ?? EMPTY_OBJ;
     const hwProfile = serverTelemetry?.hardware_profile ?? serverTelemetry?.hardware_profiles?.[0] ?? null;
@@ -479,12 +525,11 @@ export function SystemTab({ telemetry, initialNode = ALL_NODES_SCOPE, initialNic
     const originEpoch = telemetry?.client_series?.origin_epoch;
     const executionStartedAt = telemetry?.run_manifest?.execution_started_at;
 
-    const { hostSeries, perNodeSeriesByNode } = useMemo(() => {
-        const rawGlobal = Array.isArray(host?.series)
+    const { hostSeries, serverSeries, perNodeSeriesByNode } = useMemo(() => {
+        const rawServerSeries = Array.isArray(serverTelemetry?.series) ? serverTelemetry.series : EMPTY_ARR;
+        const rawGlobal = (Array.isArray(host?.series) && host.series.length > 0)
             ? host.series
-            : Array.isArray(serverTelemetry?.series)
-                ? serverTelemetry.series
-                : EMPTY_ARR;
+            : rawServerSeries;
 
         let firstPerNodeTs = null;
         for (const pts of Object.values(rawPerNodeSeries)) {
@@ -502,11 +547,15 @@ export function SystemTab({ telemetry, initialNode = ALL_NODES_SCOPE, initialNic
             serverTelemetry?.window?.start ? Date.parse(serverTelemetry.window.start) : null,
             executionStartedAt ? Date.parse(executionStartedAt) : null,
             rawGlobal[0]?.timestamp ? Date.parse(rawGlobal[0].timestamp) : null,
+            rawServerSeries[0]?.timestamp ? Date.parse(rawServerSeries[0].timestamp) : null,
             firstPerNodeTs,
         ];
         const originMs = originCandidates.find((v) => typeof v === 'number' && Number.isFinite(v)) ?? null;
 
         const normalizedGlobal = rawGlobal.map((pt, idx) => normalizeSeriesPoint(pt, idx, originMs));
+        const normalizedServer = rawGlobal === rawServerSeries
+            ? normalizedGlobal
+            : rawServerSeries.map((pt, idx) => normalizeSeriesPoint(pt, idx, originMs));
         const byNode = Object.create(null);
         for (const [nodeName, pts] of Object.entries(rawPerNodeSeries)) {
             if (!Object.prototype.hasOwnProperty.call(rawPerNodeSeries, nodeName) || !Array.isArray(pts)) continue;
@@ -552,7 +601,7 @@ export function SystemTab({ telemetry, initialNode = ALL_NODES_SCOPE, initialNic
                 }
             }
         }
-        return { hostSeries: normalizedGlobal, perNodeSeriesByNode: byNode };
+        return { hostSeries: normalizedGlobal, serverSeries: normalizedServer, perNodeSeriesByNode: byNode };
     }, [host, serverTelemetry, rawPerNodeSeries, originEpoch, executionStartedAt]);
 
     // Global aggregate KPI values (always computed for availability check and All-Nodes scope).
@@ -659,15 +708,37 @@ export function SystemTab({ telemetry, initialNode = ALL_NODES_SCOPE, initialNic
         serverTelemetry?.energy?.host_energy_wh,
         host?.host_energy_wh,
     );
+    const perNodeAccelMeans = perNodeRows.map((row) => rowAccelPowerMean(row)).filter((v) => v !== null);
+    const perNodeAccelPeaks = perNodeRows.map((row) => rowAccelPowerPeak(row)).filter((v) => v !== null);
     const globalAccelPowerMean = firstFinite(
         serverTelemetry?.energy?.accelerator_avg_power_watts,
-        numberAt(summary, ['gpu_power_watts.mean', 'power_watts.mean', 'accelerator_power_watts.mean']),
+        numberAt(summary, [
+            'gpu_power_watts.mean',
+            'gpu_power_watts.avg',
+            'xpu_power_watts.mean',
+            'xpu_power_watts.avg',
+            'power_watts.mean',
+            'power_watts.avg',
+            'accelerator_power_watts.mean',
+            'accelerator_power_watts.avg',
+        ]),
         serverTelemetry?.power?.avg_watts,
+        perNodeAccelMeans.length > 0 ? perNodeAccelMeans.reduce((sum, v) => sum + v, 0) : null,
     );
     const globalAccelPowerPeak = firstFinite(
         serverTelemetry?.energy?.accelerator_peak_power_watts,
-        numberAt(summary, ['gpu_power_watts.max', 'power_watts.max', 'accelerator_power_watts.max']),
+        numberAt(summary, [
+            'gpu_power_watts.max',
+            'gpu_power_watts.peak',
+            'xpu_power_watts.max',
+            'xpu_power_watts.peak',
+            'power_watts.max',
+            'power_watts.peak',
+            'accelerator_power_watts.max',
+            'accelerator_power_watts.peak',
+        ]),
         serverTelemetry?.power?.peak_watts,
+        perNodeAccelPeaks.length > 0 ? perNodeAccelPeaks.reduce((sum, v) => sum + v, 0) : null,
     );
     const globalAccelTempPeak = firstFinite(
         numberAt(summary, [
@@ -679,6 +750,7 @@ export function SystemTab({ telemetry, initialNode = ALL_NODES_SCOPE, initialNic
     );
 
     const hasGlobalSeriesMetric = (key) => hostSeries.some((pt) => hasSeriesValue(pt, key))
+        || serverSeries.some((pt) => hasSeriesValue(pt, key))
         || Object.values(perNodeSeriesByNode).some((pts) => pts.some((pt) => hasSeriesValue(pt, key)));
 
     const hasAnyHostMetric = globalCpuMean !== null
@@ -708,11 +780,14 @@ export function SystemTab({ telemetry, initialNode = ALL_NODES_SCOPE, initialNic
         || hasGlobalSeriesMetric('net_tx_bps')
         || hasGlobalSeriesMetric('host_power_w');
 
-    const hasGlobalAccelPower = globalAccelPowerMean !== null || hasGlobalSeriesMetric('accel_power_w');
+    const hasGlobalAccelPower = globalAccelPowerMean !== null
+        || globalAccelPowerPeak !== null
+        || firstFinite(serverTelemetry?.energy?.accelerator_energy_wh) !== null
+        || hasGlobalSeriesMetric('accel_power_w');
     const isServerAvailable = serverTelemetry?.status === 'available'
         || (serverTelemetry?.available === true && serverTelemetry?.status !== 'unavailable');
 
-    // Per-node multi-line overlay metadata for All Nodes mode (bounded to 4 overlays so palette stays within CHART_SERIES[0..4]).
+    // Per-node multi-line overlay metadata for All Nodes mode (bounded to 4 overlays so palette stays within lineSeries[0..4]).
     const overlayNodes = useMemo(() => {
         if (!isAllNodes) return EMPTY_ARR;
         const nodesWithSeries = nodeList.filter((name) => (
@@ -720,14 +795,14 @@ export function SystemTab({ telemetry, initialNode = ALL_NODES_SCOPE, initialNic
             && perNodeSeriesByNode[name].length > 0
         ));
         if (nodesWithSeries.length < 2) return EMPTY_ARR;
-        return nodesWithSeries.slice(0, CHART_SERIES.length - 1).map((node, idx) => ({
+        return nodesWithSeries.slice(0, lineSeries.length - 1).map((node, idx) => ({
             node,
-            color: CHART_SERIES[idx + 1],
+            color: lineSeries[idx + 1],
             cpuKey: `node_cpu_${idx}`,
             memPctKey: `node_mem_pct_${idx}`,
             series: perNodeSeriesByNode[node],
         }));
-    }, [isAllNodes, nodeList, perNodeSeriesByNode]);
+    }, [isAllNodes, nodeList, perNodeSeriesByNode, lineSeries]);
 
     const activeSeries = useMemo(
         () => (
@@ -885,9 +960,89 @@ export function SystemTab({ telemetry, initialNode = ALL_NODES_SCOPE, initialNic
         scopeLabel,
         isAllNodes,
         activeNode,
-    }), [activeNic, availableNics, activeSeries, scopeLabel, isAllNodes, activeNode]);
+        series: lineSeries,
+    }), [activeNic, availableNics, activeSeries, scopeLabel, isAllNodes, activeNode, lineSeries]);
+
+    const powerChartData = useMemo(() => {
+        if (!isAllNodes || activeSeries.some((pt) => hasSeriesValue(pt, 'accel_power_w'))) {
+            return activeSeries;
+        }
+        const serverHasAccel = serverSeries.some((pt) => hasSeriesValue(pt, 'accel_power_w'));
+        if (!serverHasAccel) return activeSeries;
+        if (!activeSeries.some((pt) => hasSeriesValue(pt, 'host_power_w'))) {
+            return serverSeries;
+        }
+        const byTime = new Map();
+        const keyFor = (t) => Math.round(Number(t) * 100) / 100;
+        for (const pt of activeSeries) {
+            if (pt.t === null) continue;
+            byTime.set(keyFor(pt.t), { t: Number(pt.t), host_power_w: pt.host_power_w ?? null, accel_power_w: null });
+        }
+        for (const pt of serverSeries) {
+            if (pt.t === null || !hasSeriesValue(pt, 'accel_power_w')) continue;
+            const k = keyFor(pt.t);
+            const row = byTime.get(k) || { t: Number(pt.t), host_power_w: null, accel_power_w: null };
+            row.accel_power_w = pt.accel_power_w;
+            byTime.set(k, row);
+        }
+        return Array.from(byTime.values()).sort((a, b) => a.t - b.t);
+    }, [isAllNodes, activeSeries, serverSeries]);
+
+    // Chart availability flags & zoom hooks (unconditional above early empty-state return).
+    const cpuChartData = overlayNodes.length >= 2 ? overlayMergedSeries : activeSeries;
+    const hasCpuSeries = cpuChartData.some((pt) => (
+        hasSeriesValue(pt, 'cpu_pct') || overlayNodes.some((n) => hasSeriesValue(pt, n.cpuKey))
+    ));
+    const hasMemUsedSeries = activeSeries.some((pt) => hasSeriesValue(pt, 'mem_used_bytes'));
+    const hasMemAvailSeries = activeSeries.some((pt) => hasSeriesValue(pt, 'mem_avail_bytes'));
+    const hasMemSeries = hasMemUsedSeries || hasMemAvailSeries;
+    const memPctChartData = overlayNodes.length >= 2 ? overlayMergedSeries : activeSeries;
+    const hasMemPctSeries = memPctChartData.some((pt) => (
+        hasSeriesValue(pt, 'mem_pct') || overlayNodes.some((n) => hasSeriesValue(pt, n.memPctKey))
+    ));
+    const hasDiskSeries = activeSeries.some((pt) => hasSeriesValue(pt, 'disk_read_bps') || hasSeriesValue(pt, 'disk_write_bps'));
+    const hasHostPowerSeries = powerChartData.some((pt) => hasSeriesValue(pt, 'host_power_w'));
+    const hasAccelPowerSeries = powerChartData.some((pt) => hasSeriesValue(pt, 'accel_power_w'));
+
+    const ioOptions = [
+        ...(hasMemSeries ? [{ value: 'memory', label: 'Memory' }] : []),
+        ...(hasMemPctSeries ? [{ value: 'memory_pct', label: 'Memory %' }] : []),
+        ...(hasDiskSeries ? [{ value: 'disk', label: 'Disk I/O' }] : []),
+    ];
+    const activeIoView = (ioView && ioOptions.some((opt) => opt.value === ioView))
+        ? ioView
+        : (ioOptions[0]?.value ?? 'memory');
+    const hasActiveIoSeries = (activeIoView === 'disk' && hasDiskSeries)
+        || (activeIoView === 'memory_pct' && hasMemPctSeries)
+        || hasMemSeries;
+
+    const ioActiveData = activeIoView === 'disk'
+        ? diskChartData
+        : activeIoView === 'memory_pct'
+            ? memPctChartData
+            : memChartData;
+    const cpuFullDomain = useMemo(() => computeTimeExtent(cpuChartData, 't'), [cpuChartData]);
+    const ioFullDomain = useMemo(() => computeTimeExtent(ioActiveData, 't'), [ioActiveData]);
+    const netFullDomain = useMemo(() => computeTimeExtent(netPlot.data, 't'), [netPlot.data]);
+    const powerFullDomain = useMemo(() => computeTimeExtent(powerChartData, 't'), [powerChartData]);
+
+    const cpuZoom = useTimeAxisZoom({ fullDomain: cpuFullDomain, resetKey: activeNode });
+    const ioZoom = useTimeAxisZoom({ fullDomain: ioFullDomain, resetKey: activeNode });
+    const netZoom = useTimeAxisZoom({ fullDomain: netFullDomain, resetKey: activeNode });
+    const powerZoom = useTimeAxisZoom({ fullDomain: powerFullDomain, resetKey: activeNode });
 
     if (!isServerAvailable || (!hasAnyHostMetric && !hasGlobalAccelPower)) {
+        if (isComputing) {
+            return (
+                <Panel
+                    title="Host System Metrics"
+                    computing
+                    computingLabel="Collecting host system telemetry…"
+                >
+                    <div className="min-h-[160px]" />
+                </Panel>
+            );
+        }
         return (
             <Panel>
                 <EmptyState
@@ -975,38 +1130,21 @@ export function SystemTab({ telemetry, initialNode = ALL_NODES_SCOPE, initialNic
 
     const accelPowerMean = isAllNodes
         ? globalAccelPowerMean
-        : firstFinite(selectedRow?.gpu_power_watts?.mean, selectedRow?.gpu_power_watts);
+        : rowAccelPowerMean(selectedRow);
     const accelPowerPeak = isAllNodes
         ? globalAccelPowerPeak
-        : firstFinite(selectedRow?.gpu_power_watts?.max);
+        : rowAccelPowerPeak(selectedRow);
     const accelTempPeak = isAllNodes
         ? globalAccelTempPeak
         : firstFinite(selectedRow?.gpu_temperature_celsius?.max, selectedRow?.gpu_temperature_celsius?.mean);
 
-    // Chart availability flags for the active scope.
-    const cpuChartData = overlayNodes.length >= 2 ? overlayMergedSeries : activeSeries;
-    const hasCpuSeries = cpuChartData.some((pt) => (
-        hasSeriesValue(pt, 'cpu_pct') || overlayNodes.some((n) => hasSeriesValue(pt, n.cpuKey))
-    ));
-    const hasMemUsedSeries = activeSeries.some((pt) => hasSeriesValue(pt, 'mem_used_bytes'));
-    const hasMemAvailSeries = activeSeries.some((pt) => hasSeriesValue(pt, 'mem_avail_bytes'));
-    const hasMemSeries = hasMemUsedSeries || hasMemAvailSeries;
-    const memPctChartData = overlayNodes.length >= 2 ? overlayMergedSeries : activeSeries;
-    const hasMemPctSeries = memPctChartData.some((pt) => (
-        hasSeriesValue(pt, 'mem_pct') || overlayNodes.some((n) => hasSeriesValue(pt, n.memPctKey))
-    ));
-    const hasDiskSeries = activeSeries.some((pt) => hasSeriesValue(pt, 'disk_read_bps') || hasSeriesValue(pt, 'disk_write_bps'));
-    const hasHostPowerSeries = activeSeries.some((pt) => hasSeriesValue(pt, 'host_power_w'));
-    const hasAccelPowerSeries = activeSeries.some((pt) => hasSeriesValue(pt, 'accel_power_w'));
-
-    const ioOptions = [
-        ...(hasMemSeries ? [{ value: 'memory', label: 'Memory' }] : []),
-        ...(hasMemPctSeries ? [{ value: 'memory_pct', label: 'Memory %' }] : []),
-        ...(hasDiskSeries ? [{ value: 'disk', label: 'Disk I/O' }] : []),
-    ];
-    const activeIoView = (ioView && ioOptions.some((opt) => opt.value === ioView))
-        ? ioView
-        : (ioOptions[0]?.value ?? 'memory');
+    // Sliced series for zoomed chart viewports (exact ref when unzoomed).
+    const visibleCpuChartData = cpuZoom.sliceData(cpuChartData, 't');
+    const visibleDiskChartData = ioZoom.sliceData(diskChartData, 't');
+    const visibleMemPctChartData = ioZoom.sliceData(memPctChartData, 't');
+    const visibleMemChartData = ioZoom.sliceData(memChartData, 't');
+    const visibleNetPlotData = netZoom.sliceData(netPlot.data, 't');
+    const visiblePowerChartData = powerZoom.sliceData(powerChartData, 't');
 
     const toggleNodeScope = (node) => {
         setSelectedNode((prev) => (prev === node ? ALL_NODES_SCOPE : node));
@@ -1083,15 +1221,15 @@ export function SystemTab({ telemetry, initialNode = ALL_NODES_SCOPE, initialNic
                     icon={<Cpu className="h-4 w-4" />}
                     title="Host CPU Utilization"
                     help={`Mean host CPU utilization (%) for ${scopeLabel} from node_exporter. Sustained high CPU (>80%) can bottleneck tokenization, HTTP serving, or KV transfers.`}
-                    helpFormula="CPU_Mean (%) = mean_t ((1 − ΔIdle_CPU_Time / ΔTotal_CPU_Time) × 100)"
+                    helpFormula='CPU_Mean (%) = mean_t((1 - avg(rate(node_cpu_seconds_total{mode="idle"}[1m]))) * 100)'
                     helpAlign="start"
-                    value={cpuMean !== null ? formatNumber(cpuMean, '%') : 'Unavailable'}
+                    value={cpuMean !== null ? formatNumber(cpuMean, '%') : (isComputing ? '—' : 'Unavailable')}
                     details={[
                         {
                             label: 'Peak CPU',
                             value: formatNumber(cpuPeak, '%'),
                             help: 'Maximum host CPU utilization (%) observed across any scrape interval.',
-                            formula: 'Peak_CPU (%) = max_t ((1 − ΔIdle_CPU_Time / ΔTotal_CPU_Time) × 100)',
+                            formula: 'Peak_CPU (%) = max_t((1 - avg(rate(node_cpu_seconds_total{mode="idle"}[1m]))) * 100)',
                         },
                     ]}
                 />
@@ -1100,7 +1238,7 @@ export function SystemTab({ telemetry, initialNode = ALL_NODES_SCOPE, initialNic
                     icon={<Server className="h-4 w-4" />}
                     title="Host Memory Usage"
                     help={`Mean host system RAM used out of total capacity for ${scopeLabel} (automatically scaled across B to PiB). Tight memory headroom increases the risk of OOM kills or CPU KV-offload thrashing.`}
-                    helpFormula="Mem_Used = Total_RAM − Available_RAM  (scaled across B, KiB, MiB, GiB, TiB, PiB)"
+                    helpFormula="Mem_Used = mean_t(sum(node_memory_MemTotal_bytes) - sum(node_memory_MemAvailable_bytes))  [fallback: machine_memory_bytes]"
                     helpAlign="center"
                     value={
                         (memUsedBytes !== null && memTotalBytes !== null)
@@ -1109,20 +1247,20 @@ export function SystemTab({ telemetry, initialNode = ALL_NODES_SCOPE, initialNic
                                 ? formatBytes(memUsedBytes)
                                 : memAvailMeanBytes !== null
                                     ? `${formatBytes(memAvailMeanBytes)} avail`
-                                    : 'Unavailable'
+                                    : (isComputing ? '—' : 'Unavailable')
                     }
                     details={[
                         {
                             label: 'Peak Usage',
                             value: memPeakPct !== null ? formatNumber(memPeakPct, '%') : '—',
                             help: 'Maximum host memory utilization (%) observed across scrape intervals.',
-                            formula: 'Peak_Mem (%) = max_t (((Total_RAM − Available_RAM(t)) / Total_RAM) × 100)',
+                            formula: 'Peak_Mem (%) = max_t((sum(node_memory_MemTotal_bytes) - sum(node_memory_MemAvailable_bytes)) / sum(node_memory_MemTotal_bytes) * 100)',
                         },
                         {
                             label: 'Min Available',
                             value: memAvailMinBytes !== null ? formatBytes(memAvailMinBytes) : '—',
                             help: 'Minimum free/available host memory observed across scrape intervals (scaled across B to PiB).',
-                            formula: 'Min_Avail = min_t (Available_RAM(t))',
+                            formula: 'Min_Avail = min_t(sum(node_memory_MemAvailable_bytes))',
                         },
                     ]}
                 />
@@ -1131,13 +1269,13 @@ export function SystemTab({ telemetry, initialNode = ALL_NODES_SCOPE, initialNic
                     icon={<HardDrive className="h-4 w-4" />}
                     title="Disk I/O & Capacity"
                     help={`Mean host block-device read and write throughput and local filesystem capacity for ${scopeLabel} from node_exporter (automatically scaled across B to PiB and B/s to PiB/s).`}
-                    helpFormula="Disk_Rate = mean_t (ΔDisk_Bytes / Δt)  (scaled across B/s, KiB/s, MiB/s, GiB/s, TiB/s, PiB/s)"
+                    helpFormula="Disk_Read = mean_t(sum(rate(node_disk_read_bytes_total[1m])));  Disk_Write = mean_t(sum(rate(node_disk_written_bytes_total[1m])))"
                     helpAlign="end"
                     value={
                         formatByteRatePair(diskReadBps, diskWriteBps)
                             ?? (diskFreeBytes !== null
                                 ? `${formatBytes(diskFreeBytes)} avail`
-                                : 'Unavailable')
+                                : (isComputing ? '—' : 'Unavailable'))
                     }
                     details={[
                         {
@@ -1148,7 +1286,7 @@ export function SystemTab({ telemetry, initialNode = ALL_NODES_SCOPE, initialNic
                                     ? formatBytes(diskFreeBytes)
                                     : '—',
                             help: 'Minimum available and total local filesystem capacity on target nodes (scaled across B to PiB).',
-                            formula: 'Free_Disk = Available_FS_Bytes;  Total_Disk = Total_FS_Bytes',
+                            formula: 'Free_Disk = min_t(sum(node_filesystem_avail_bytes{mountpoint="/", fstype!="tmpfs"}));  Total_Disk = sum(node_filesystem_size_bytes{mountpoint="/", fstype!="tmpfs"})',
                         },
                     ]}
                 />
@@ -1157,15 +1295,15 @@ export function SystemTab({ telemetry, initialNode = ALL_NODES_SCOPE, initialNic
                     icon={<Network className="h-4 w-4" />}
                     title="Network Throughput"
                     help={`Mean host network receive (RX) and transmit (TX) throughput for ${scopeLabel} from node_exporter (automatically scaled across B/s to PiB/s).`}
-                    helpFormula="Net_Rate = mean_t (ΔNetwork_Bytes / Δt)  (scaled across B/s, KiB/s, MiB/s, GiB/s, TiB/s, PiB/s)"
+                    helpFormula="Net_RX = mean_t(sum(rate(node_network_receive_bytes_total[1m])));  Net_TX = mean_t(sum(rate(node_network_transmit_bytes_total[1m])))"
                     helpAlign="start"
-                    value={formatByteRatePair(netRxBps, netTxBps) ?? 'Unavailable'}
+                    value={formatByteRatePair(netRxBps, netTxBps) ?? (isComputing ? '—' : 'Unavailable')}
                     details={[
                         {
                             label: 'Peak RX / TX',
                             value: formatByteRatePair(netRxPeakBps, netTxPeakBps) ?? '—',
                             help: 'Maximum host network receive (RX) and transmit (TX) throughput observed during the run (scaled across B/s to PiB/s).',
-                            formula: 'Peak_Net = max_t (ΔNetwork_Bytes / Δt)',
+                            formula: 'Peak_RX = max_t(sum(rate(node_network_receive_bytes_total[1m])));  Peak_TX = max_t(sum(rate(node_network_transmit_bytes_total[1m])))',
                         },
                     ]}
                 />
@@ -1174,21 +1312,21 @@ export function SystemTab({ telemetry, initialNode = ALL_NODES_SCOPE, initialNic
                     icon={<Zap className="h-4 w-4" />}
                     title="Host Power"
                     help={`Mean full-node host power draw (W) for ${scopeLabel} from IPMI, RAPL, or Kepler exporters.`}
-                    helpFormula="Host_Power_Mean (W) = mean_t Host_Power_W(t)"
+                    helpFormula="Host_Power_Mean (W) = mean_t(sum(node_hwmon_power_average_watt))  [fallback: ipmi_power_watts | rate(kepler_node_platform_joules_total[1m])]"
                     helpAlign="center"
-                    value={hostPowerMean !== null ? formatWatts(hostPowerMean) : 'Unavailable'}
+                    value={hostPowerMean !== null ? formatWatts(hostPowerMean) : (isComputing ? '—' : 'Unavailable')}
                     details={[
                         {
                             label: 'Peak Power',
                             value: hostPowerPeak !== null ? formatWatts(hostPowerPeak) : '—',
                             help: 'Maximum instantaneous host node power draw (W) observed during the run.',
-                            formula: 'Host_Peak_Power (W) = max_t Host_Power_W(t)',
+                            formula: 'Host_Peak_Power (W) = max_t(sum(node_hwmon_power_average_watt))',
                         },
                         ...(hostEnergyWh !== null ? [{
                             label: 'Host Energy',
                             value: formatEnergyWh(hostEnergyWh),
                             help: 'Cumulative host node energy consumed (Wh) over the telemetry window.',
-                            formula: 'Host_Energy_Wh = (1 / 3600) Σ 0.5 × (P_i + P_{i+1}) × Δt_i  (skipping Δt > 3×step)',
+                            formula: 'Host_Energy_Wh = (1 / 3600) Σ 0.5 × (P_i + P_{i+1}) × Δt_i  where P = sum(node_hwmon_power_average_watt)  (skipping Δt > 3×step)',
                         }] : []),
                     ]}
                 />
@@ -1197,27 +1335,27 @@ export function SystemTab({ telemetry, initialNode = ALL_NODES_SCOPE, initialNic
                     icon={<Thermometer className="h-4 w-4" />}
                     title={`${accelLabel} Power & Thermal`}
                     help={`Mean power draw (W) and peak thermal reading (°C) across serving ${accelLabel.toLowerCase()} devices for ${scopeLabel}.`}
-                    helpFormula="Accel_Power_Mean (W) = mean_t (Σ_devices Accel_Power_W(t))"
+                    helpFormula={`Accel_Power_Mean (W) = mean_t(${devicePowerAggExpr})`}
                     helpAlign="end"
-                    value={accelPowerMean !== null ? formatWatts(accelPowerMean) : 'Unavailable'}
+                    value={accelPowerMean !== null ? formatWatts(accelPowerMean) : (isComputing ? '—' : 'Unavailable')}
                     details={[
                         {
                             label: 'Peak Power',
                             value: accelPowerPeak !== null ? formatWatts(accelPowerPeak) : '—',
                             help: `Maximum ${accelLabel.toLowerCase()} power draw (W) observed during the run.`,
-                            formula: 'Accel_Peak_Power (W) = max_t (Σ_devices Accel_Power_W(t))',
+                            formula: `Accel_Peak_Power (W) = max_t(${devicePowerAggExpr})`,
                         },
                         {
                             label: 'Peak Temp',
                             value: accelTempPeak !== null ? `${formatNumber(accelTempPeak)} °C` : '—',
                             help: `Maximum ${accelLabel.toLowerCase()} temperature (°C) reported during the run.`,
-                            formula: 'Accel_Peak_Temp (°C) = max_{t,device} Temp_C(t)',
+                            formula: `Accel_Peak_Temp (°C) = max_t(${deviceTempAggExpr})`,
                         },
                     ]}
                 />
             </div>
 
-            {!hasAnyHostMetric && (
+            {!hasAnyHostMetric && !isComputing && (
                 <Panel padding="sm">
                     <p className="text-xs text-theme-muted">
                         Metric unavailable (node_exporter not detected for the target cluster; showing available {accelLabel.toLowerCase()} power telemetry below).
@@ -1230,8 +1368,10 @@ export function SystemTab({ telemetry, initialNode = ALL_NODES_SCOPE, initialNic
                 <Panel
                     title="Per-Node Summary"
                     help="Per-node host resource, network, power, and accelerator breakdown for every serving node. Click a row to focus the KPI cards and charts on that node."
-                    helpFormula="Per-node mean and peak aggregates over telemetry scrape intervals [t_start, t_end]"
+                    helpFormula={`Per-node mean/max over [t_start, t_end]: node_cpu_seconds_total, node_memory_Mem*, node_disk_*, node_network_*, node_hwmon_power_average_watt, ${devicePowerAggExpr}`}
                     helpAlign="start"
+                    computing={isComputing}
+                    computingLabel="Collecting per-node telemetry…"
                     actions={!isAllNodes ? (
                         <Button
                             size="xs"
@@ -1271,7 +1411,7 @@ export function SystemTab({ telemetry, initialNode = ALL_NODES_SCOPE, initialNic
                                                 label="CPU Mean and Peak column help"
                                                 align="center"
                                                 iconSize={11}
-                                                formula="CPU (%) = (1 − ΔIdle_CPU_Time / ΔTotal_CPU_Time) × 100  (mean / max)"
+                                                formula='CPU (%) = (1 - avg by (instance) (rate(node_cpu_seconds_total{mode="idle"}[1m]))) * 100  (mean / max)'
                                             >
                                                 Mean and maximum host CPU utilization (%) on this node.
                                             </HelpTooltip>
@@ -1284,7 +1424,7 @@ export function SystemTab({ telemetry, initialNode = ALL_NODES_SCOPE, initialNic
                                                 label="Memory Used and Total column help"
                                                 align="center"
                                                 iconSize={11}
-                                                formula="Used = Total − Avail;  Peak_% = ((Total − Min_Avail) / Total) × 100"
+                                                formula="Used = node_memory_MemTotal_bytes - node_memory_MemAvailable_bytes;  Peak_% = max_t(Used / node_memory_MemTotal_bytes * 100)"
                                             >
                                                 Mean host RAM used out of total capacity (adaptively scaled across B to PiB) and peak memory utilization (%).
                                             </HelpTooltip>
@@ -1297,7 +1437,7 @@ export function SystemTab({ telemetry, initialNode = ALL_NODES_SCOPE, initialNic
                                                 label="Disk I/O column help"
                                                 align="center"
                                                 iconSize={11}
-                                                formula="Disk_IO = mean_t (ΔRead_or_Write_Bytes / Δt)  (scaled across B/s to PiB/s)"
+                                                formula="Disk_IO = mean_t(sum by (instance) (rate(node_disk_{read|written}_bytes_total[1m])))"
                                             >
                                                 Mean host block-device read and write throughput on this node (adaptively scaled across B/s to PiB/s).
                                             </HelpTooltip>
@@ -1310,7 +1450,7 @@ export function SystemTab({ telemetry, initialNode = ALL_NODES_SCOPE, initialNic
                                                 label="Free Disk column help"
                                                 align="end"
                                                 iconSize={11}
-                                                formula="Free_Disk = Available_FS_Bytes  (scaled across B to PiB)"
+                                                formula='Free_Disk = min_t(sum by (instance) (node_filesystem_avail_bytes{mountpoint="/", fstype!="tmpfs"}))'
                                             >
                                                 Available local filesystem space reported by node_exporter (adaptively scaled across B to PiB).
                                             </HelpTooltip>
@@ -1323,7 +1463,7 @@ export function SystemTab({ telemetry, initialNode = ALL_NODES_SCOPE, initialNic
                                                 label="Network RX and TX column help"
                                                 align="end"
                                                 iconSize={11}
-                                                formula="Net_IO = mean_t (ΔRX_or_TX_Bytes / Δt)  (scaled across B/s to PiB/s)"
+                                                formula="Net_IO = mean_t(sum by (instance) (rate(node_network_{receive|transmit}_bytes_total[1m])))"
                                             >
                                                 Mean host network receive (RX) and transmit (TX) throughput (adaptively scaled across B/s to PiB/s).
                                             </HelpTooltip>
@@ -1336,7 +1476,7 @@ export function SystemTab({ telemetry, initialNode = ALL_NODES_SCOPE, initialNic
                                                 label="Host Power column help"
                                                 align="end"
                                                 iconSize={11}
-                                                formula="Mean = mean_t Host_Power_W(t);  Peak = max_t Host_Power_W(t)"
+                                                formula="Mean = mean_t(node_hwmon_power_average_watt);  Peak = max_t(node_hwmon_power_average_watt)  [or ipmi_power_watts]"
                                             >
                                                 Mean and peak full-node host power draw (W) measured on this node.
                                             </HelpTooltip>
@@ -1349,7 +1489,7 @@ export function SystemTab({ telemetry, initialNode = ALL_NODES_SCOPE, initialNic
                                                 label={`${accelLabel} summary column help`}
                                                 align="end"
                                                 iconSize={11}
-                                                formula="Count = Allocated_Devices;  Util = mean_t Util_%;  Power = mean_t W;  Temp = max_t °C"
+                                                formula={`Util = mean_t(${deviceUtilAggExpr});  Power = mean_t(${devicePowerAggExpr});  Temp = max_t(${deviceTempAggExpr})`}
                                             >
                                                 Allocated {accelLabel.toLowerCase()} count, mean utilization (%), mean power (W), and peak temperature (°C) on this node.
                                             </HelpTooltip>
@@ -1392,7 +1532,7 @@ export function SystemTab({ telemetry, initialNode = ALL_NODES_SCOPE, initialNic
 
                                     const accelCount = firstFinite(row.allocated_accelerators);
                                     const accelUtil = clampPercent(firstFinite(row.gpu_utilization_percent?.mean, row.gpu_utilization_percent));
-                                    const accelPower = firstFinite(row.gpu_power_watts?.mean, row.gpu_power_watts);
+                                    const accelPower = rowAccelPowerMean(row);
                                     const accelTemp = firstFinite(row.gpu_temperature_celsius?.max, row.gpu_temperature_celsius?.mean);
 
                                     return (
@@ -1411,14 +1551,14 @@ export function SystemTab({ telemetry, initialNode = ALL_NODES_SCOPE, initialNic
                                             className={cn(
                                                 'text-theme-text cursor-pointer transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-emerald-500/50',
                                                 isSelected
-                                                    ? 'bg-emerald-500/10 dark:bg-emerald-500/15'
+                                                    ? 'simulation-row-selected bg-emerald-500/10 dark:bg-emerald-500/15'
                                                     : 'hover:bg-slate-50/80 dark:hover:bg-slate-800/40',
                                             )}
                                         >
                                             <td className="px-3 py-2 font-mono font-semibold whitespace-nowrap">
                                                 <span className="inline-flex items-center gap-1.5">
                                                     <span>{row.node}</span>
-                                                    {isSelected && <Badge tone="brand" size="xs">Focused</Badge>}
+                                                    {isSelected && <Badge tone="brand" size="xs" className="simulation-brand-badge">Focused</Badge>}
                                                 </span>
                                             </td>
                                             <td className="px-3 py-2">
@@ -1527,6 +1667,7 @@ export function SystemTab({ telemetry, initialNode = ALL_NODES_SCOPE, initialNic
                 {/* Chart 1: Host CPU Utilization over Time */}
                 <ChartContainer
                     title="Host CPU Utilization over Time"
+                    alerts={sectionAlerts['y-cpu']}
                     subtitle={
                         isAllNodes
                             ? (overlayNodes.length >= 2
@@ -1535,26 +1676,29 @@ export function SystemTab({ telemetry, initialNode = ALL_NODES_SCOPE, initialNic
                             : `Host CPU % on ${activeNode}`
                     }
                     help="Host CPU utilization (%) over elapsed run time from node_exporter. Sustained high CPU signals tokenization, HTTP request handling, or CPU KV-offload pressure."
-                    helpFormula="CPU(t) (%) = (1 − ΔIdle_CPU_Time / ΔTotal_CPU_Time) × 100"
+                    helpFormula='CPU(t) (%) = (1 - avg(rate(node_cpu_seconds_total{mode="idle"}[1m]))) * 100'
                     helpAlign="start"
+                    zoom={hasCpuSeries ? cpuZoom : undefined}
+                    computing={isComputing}
+                    computingLabel="Collecting host CPU telemetry…"
                 >
                     {hasCpuSeries ? (
                         <>
-                            <div className="h-56 w-full">
+                            <TimeAxisZoomViewport zoom={cpuZoom} className="h-56 w-full">
                                 <ResponsiveContainer width="100%" height="100%">
-                                    <LineChart data={cpuChartData} margin={{ top: 8, right: 16, left: 0, bottom: 8 }}>
+                                    <LineChart data={visibleCpuChartData} margin={{ top: 8, right: 16, left: 0, bottom: 8 }}>
                                         <CartesianGrid stroke="var(--border-color)" strokeDasharray="3 3" vertical={false} />
-                                        <XAxis dataKey="t" type="number" domain={['dataMin', 'dataMax']} tickFormatter={(v) => `${formatNumber(v)}s`} tick={AXIS_TICK} stroke="var(--border-color)" />
+                                        <XAxis dataKey="t" type="number" domain={cpuZoom.xDomain} allowDataOverflow={cpuZoom.isZoomed} tickFormatter={(v) => `${formatNumber(v)}s`} tick={AXIS_TICK} stroke="var(--border-color)" />
                                         <YAxis domain={[0, 100]} ticks={[0, 25, 50, 75, 100]} allowDataOverflow width={48} tick={AXIS_TICK} stroke="var(--border-color)" label={{ value: '%', angle: -90, position: 'insideLeft', fill: 'var(--text-muted)', fontSize: 10 }} />
                                         <Tooltip cursor={LINE_TOOLTIP_CURSOR} content={<UnitTooltip unit="%" />} />
                                         <Line
                                             type="monotone"
                                             dataKey="cpu_pct"
                                             name={isAllNodes ? 'Aggregate CPU %' : `${activeNode} CPU %`}
-                                            stroke={CHART_SERIES[0]}
+                                            stroke={lineSeries[0]}
                                             strokeWidth={2}
                                             connectNulls
-                                            dot={sparseDotProp(cpuChartData, 'cpu_pct', CHART_SERIES[0])}
+                                            dot={sparseDotProp(visibleCpuChartData, 'cpu_pct', lineSeries[0])}
                                             isAnimationActive={false}
                                         />
                                         {overlayNodes.map((nodeInfo) => (
@@ -1573,17 +1717,19 @@ export function SystemTab({ telemetry, initialNode = ALL_NODES_SCOPE, initialNic
                                         ))}
                                     </LineChart>
                                 </ResponsiveContainer>
-                            </div>
+                            </TimeAxisZoomViewport>
                             {overlayNodes.length >= 2 && (
                                 <ChartLegend
                                     className="mt-3"
                                     entries={[
-                                        { label: 'Aggregate CPU %', color: CHART_SERIES[0] },
+                                        { label: 'Aggregate CPU %', color: lineSeries[0] },
                                         ...overlayNodes.map((n) => ({ label: n.node, color: n.color })),
                                     ]}
                                 />
                             )}
                         </>
+                    ) : isComputing ? (
+                        <div className="min-h-[160px]" />
                     ) : (
                         <EmptyState
                             icon={<Cpu className="h-6 w-6" />}
@@ -1596,6 +1742,7 @@ export function SystemTab({ telemetry, initialNode = ALL_NODES_SCOPE, initialNic
                 {/* Chart 2: Host Memory & Disk I/O */}
                 <ChartContainer
                     title="Host Memory & Disk I/O"
+                    alerts={sectionAlerts['y-mem-disk']}
                     subtitle={
                         activeIoView === 'disk'
                             ? (hasDiskSeries
@@ -1610,8 +1757,11 @@ export function SystemTab({ telemetry, initialNode = ALL_NODES_SCOPE, initialNic
                                     : `Host used vs available memory · ${scopeLabel}`)
                     }
                     help="Time series of host memory headroom (adaptively scaled across B to PiB, or %) and block-device read/write throughput (adaptively scaled across B/s to PiB/s) from node_exporter."
-                    helpFormula="Mem_Used = Total − Avail;  Mem_% = (Used / Total) × 100;  Disk_IO = ΔBytes / Δt  (scaled across B..PiB / B/s..PiB/s)"
+                    helpFormula="Mem_Used = sum(node_memory_MemTotal_bytes) - sum(node_memory_MemAvailable_bytes);  Disk_IO = sum(rate(node_disk_{read|written}_bytes_total[1m]))"
                     helpAlign="end"
+                    zoom={hasActiveIoSeries ? ioZoom : undefined}
+                    computing={isComputing}
+                    computingLabel="Collecting memory & disk I/O…"
                     actions={ioOptions.length > 1 ? (
                         <ToggleGroup
                             size="xs"
@@ -1623,43 +1773,43 @@ export function SystemTab({ telemetry, initialNode = ALL_NODES_SCOPE, initialNic
                 >
                     {activeIoView === 'disk' && hasDiskSeries ? (
                         <>
-                            <div className="h-56 w-full">
+                            <TimeAxisZoomViewport zoom={ioZoom} className="h-56 w-full">
                                 <ResponsiveContainer width="100%" height="100%">
-                                    <LineChart data={diskChartData} margin={{ top: 8, right: 16, left: 0, bottom: 8 }}>
+                                    <LineChart data={visibleDiskChartData} margin={{ top: 8, right: 16, left: 0, bottom: 8 }}>
                                         <CartesianGrid stroke="var(--border-color)" strokeDasharray="3 3" vertical={false} />
-                                        <XAxis dataKey="t" type="number" domain={['dataMin', 'dataMax']} tickFormatter={(v) => `${formatNumber(v)}s`} tick={AXIS_TICK} stroke="var(--border-color)" />
+                                        <XAxis dataKey="t" type="number" domain={ioZoom.xDomain} allowDataOverflow={ioZoom.isZoomed} tickFormatter={(v) => `${formatNumber(v)}s`} tick={AXIS_TICK} stroke="var(--border-color)" />
                                         <YAxis width={56} tickFormatter={formatAxisTick} tick={AXIS_TICK} stroke="var(--border-color)" label={{ value: diskScale.unit, angle: -90, position: 'insideLeft', fill: 'var(--text-muted)', fontSize: 10 }} />
                                         <Tooltip cursor={LINE_TOOLTIP_CURSOR} content={<UnitTooltip unit={diskScale.unit} />} />
-                                        <Line type="monotone" dataKey="disk_read" name="Disk Read" stroke={CHART_SERIES[1]} strokeWidth={2} connectNulls dot={sparseDotProp(diskChartData, 'disk_read', CHART_SERIES[1])} isAnimationActive={false} />
-                                        <Line type="monotone" dataKey="disk_write" name="Disk Write" stroke={CHART_SERIES[2]} strokeWidth={2} connectNulls dot={sparseDotProp(diskChartData, 'disk_write', CHART_SERIES[2])} isAnimationActive={false} />
+                                        <Line type="monotone" dataKey="disk_read" name="Disk Read" stroke={lineSeries[0]} strokeWidth={2} connectNulls dot={sparseDotProp(visibleDiskChartData, 'disk_read', lineSeries[0])} isAnimationActive={false} />
+                                        <Line type="monotone" dataKey="disk_write" name="Disk Write" stroke={lineSeries[1]} strokeWidth={2} connectNulls dot={sparseDotProp(visibleDiskChartData, 'disk_write', lineSeries[1])} isAnimationActive={false} />
                                     </LineChart>
                                 </ResponsiveContainer>
-                            </div>
+                            </TimeAxisZoomViewport>
                             <ChartLegend
                                 className="mt-3"
                                 entries={[
-                                    { label: `Disk Read (${diskScale.unit})`, color: CHART_SERIES[1] },
-                                    { label: `Disk Write (${diskScale.unit})`, color: CHART_SERIES[2] },
+                                    { label: `Disk Read (${diskScale.unit})`, color: lineSeries[0] },
+                                    { label: `Disk Write (${diskScale.unit})`, color: lineSeries[1] },
                                 ]}
                             />
                         </>
                     ) : activeIoView === 'memory_pct' && hasMemPctSeries ? (
                         <>
-                            <div className="h-56 w-full">
+                            <TimeAxisZoomViewport zoom={ioZoom} className="h-56 w-full">
                                 <ResponsiveContainer width="100%" height="100%">
-                                    <LineChart data={memPctChartData} margin={{ top: 8, right: 16, left: 0, bottom: 8 }}>
+                                    <LineChart data={visibleMemPctChartData} margin={{ top: 8, right: 16, left: 0, bottom: 8 }}>
                                         <CartesianGrid stroke="var(--border-color)" strokeDasharray="3 3" vertical={false} />
-                                        <XAxis dataKey="t" type="number" domain={['dataMin', 'dataMax']} tickFormatter={(v) => `${formatNumber(v)}s`} tick={AXIS_TICK} stroke="var(--border-color)" />
+                                        <XAxis dataKey="t" type="number" domain={ioZoom.xDomain} allowDataOverflow={ioZoom.isZoomed} tickFormatter={(v) => `${formatNumber(v)}s`} tick={AXIS_TICK} stroke="var(--border-color)" />
                                         <YAxis domain={[0, 100]} ticks={[0, 25, 50, 75, 100]} allowDataOverflow width={48} tick={AXIS_TICK} stroke="var(--border-color)" label={{ value: '%', angle: -90, position: 'insideLeft', fill: 'var(--text-muted)', fontSize: 10 }} />
                                         <Tooltip cursor={LINE_TOOLTIP_CURSOR} content={<UnitTooltip unit="%" />} />
                                         <Line
                                             type="monotone"
                                             dataKey="mem_pct"
                                             name={isAllNodes ? 'Aggregate Memory %' : `${activeNode} Memory %`}
-                                            stroke={CHART_SERIES[0]}
+                                            stroke={lineSeries[0]}
                                             strokeWidth={2}
                                             connectNulls
-                                            dot={sparseDotProp(memPctChartData, 'mem_pct', CHART_SERIES[0])}
+                                            dot={sparseDotProp(visibleMemPctChartData, 'mem_pct', lineSeries[0])}
                                             isAnimationActive={false}
                                         />
                                         {overlayNodes.map((nodeInfo) => (
@@ -1678,12 +1828,12 @@ export function SystemTab({ telemetry, initialNode = ALL_NODES_SCOPE, initialNic
                                         ))}
                                     </LineChart>
                                 </ResponsiveContainer>
-                            </div>
+                            </TimeAxisZoomViewport>
                             {overlayNodes.length >= 2 && (
                                 <ChartLegend
                                     className="mt-3"
                                     entries={[
-                                        { label: 'Aggregate Memory %', color: CHART_SERIES[0] },
+                                        { label: 'Aggregate Memory %', color: lineSeries[0] },
                                         ...overlayNodes.map((n) => ({ label: n.node, color: n.color })),
                                     ]}
                                 />
@@ -1691,32 +1841,34 @@ export function SystemTab({ telemetry, initialNode = ALL_NODES_SCOPE, initialNic
                         </>
                     ) : hasMemSeries ? (
                         <>
-                            <div className="h-56 w-full">
+                            <TimeAxisZoomViewport zoom={ioZoom} className="h-56 w-full">
                                 <ResponsiveContainer width="100%" height="100%">
-                                    <LineChart data={memChartData} margin={{ top: 8, right: 16, left: 0, bottom: 8 }}>
+                                    <LineChart data={visibleMemChartData} margin={{ top: 8, right: 16, left: 0, bottom: 8 }}>
                                         <CartesianGrid stroke="var(--border-color)" strokeDasharray="3 3" vertical={false} />
-                                        <XAxis dataKey="t" type="number" domain={['dataMin', 'dataMax']} tickFormatter={(v) => `${formatNumber(v)}s`} tick={AXIS_TICK} stroke="var(--border-color)" />
+                                        <XAxis dataKey="t" type="number" domain={ioZoom.xDomain} allowDataOverflow={ioZoom.isZoomed} tickFormatter={(v) => `${formatNumber(v)}s`} tick={AXIS_TICK} stroke="var(--border-color)" />
                                         <YAxis width={56} tickFormatter={formatAxisTick} tick={AXIS_TICK} stroke="var(--border-color)" label={{ value: memScale.unit, angle: -90, position: 'insideLeft', fill: 'var(--text-muted)', fontSize: 10 }} />
                                         <Tooltip cursor={LINE_TOOLTIP_CURSOR} content={<UnitTooltip unit={memScale.unit} />} />
                                         {hasMemUsedSeries && (
-                                            <Line type="monotone" dataKey="mem_used" name="Used Memory" stroke={CHART_SERIES[0]} strokeWidth={2} connectNulls dot={sparseDotProp(memChartData, 'mem_used', CHART_SERIES[0])} isAnimationActive={false} />
+                                            <Line type="monotone" dataKey="mem_used" name="Used Memory" stroke={lineSeries[0]} strokeWidth={2} connectNulls dot={sparseDotProp(visibleMemChartData, 'mem_used', lineSeries[0])} isAnimationActive={false} />
                                         )}
                                         {hasMemAvailSeries && (
-                                            <Line type="monotone" dataKey="mem_avail" name="Available Memory" stroke={CHART_SERIES[1]} strokeWidth={2} connectNulls dot={sparseDotProp(memChartData, 'mem_avail', CHART_SERIES[1])} isAnimationActive={false} />
+                                            <Line type="monotone" dataKey="mem_avail" name="Available Memory" stroke={hasMemUsedSeries ? lineSeries[1] : lineSeries[0]} strokeWidth={2} connectNulls dot={sparseDotProp(visibleMemChartData, 'mem_avail', hasMemUsedSeries ? lineSeries[1] : lineSeries[0])} isAnimationActive={false} />
                                         )}
                                     </LineChart>
                                 </ResponsiveContainer>
-                            </div>
+                            </TimeAxisZoomViewport>
                             {(hasMemUsedSeries && hasMemAvailSeries) && (
                                 <ChartLegend
                                     className="mt-3"
                                     entries={[
-                                        { label: `Used Memory (${memScale.unit})`, color: CHART_SERIES[0] },
-                                        { label: `Available Memory (${memScale.unit})`, color: CHART_SERIES[1] },
+                                        { label: `Used Memory (${memScale.unit})`, color: lineSeries[0] },
+                                        { label: `Available Memory (${memScale.unit})`, color: lineSeries[1] },
                                     ]}
                                 />
                             )}
                         </>
+                    ) : isComputing ? (
+                        <div className="min-h-[160px]" />
                     ) : (
                         <EmptyState
                             icon={<HardDrive className="h-6 w-6" />}
@@ -1729,10 +1881,14 @@ export function SystemTab({ telemetry, initialNode = ALL_NODES_SCOPE, initialNic
                 {/* Chart 3: Network RX / TX Throughput */}
                 <ChartContainer
                     title="Network RX / TX Throughput"
+                    alerts={sectionAlerts['y-net']}
                     subtitle={netPlot.subtitle}
                     help="Host network receive (RX) and transmit (TX) throughput over elapsed run time from node_exporter (adaptively scaled across B/s to PiB/s), with optional per-interface breakdown excluding virtual container interfaces. Spikes during disaggregated serving reflect KV-cache or tensor transfers."
-                    helpFormula="Net_RX_or_TX = ΔNetwork_Bytes / Δt  (scaled across B/s..PiB/s);  By_NIC = Σ_{i∈[0..3]} NIC_i + Other"
+                    helpFormula='Net_RX_or_TX = sum(rate(node_network_{receive|transmit}_bytes_total[1m]));  By_NIC = rate(node_network_{receive|transmit}_bytes_total{device!="lo"}[1m])'
                     helpAlign="start"
+                    zoom={netPlot.hasData ? netZoom : undefined}
+                    computing={isComputing}
+                    computingLabel="Collecting network throughput…"
                     actions={nicOptions.length > 0 ? (
                         nicOptions.length <= 4 ? (
                             <ToggleGroup
@@ -1757,11 +1913,11 @@ export function SystemTab({ telemetry, initialNode = ALL_NODES_SCOPE, initialNic
                 >
                     {netPlot.hasData ? (
                         <>
-                            <div className="h-56 w-full">
+                            <TimeAxisZoomViewport zoom={netZoom} className="h-56 w-full">
                                 <ResponsiveContainer width="100%" height="100%">
-                                    <LineChart data={netPlot.data} margin={{ top: 8, right: 16, left: 0, bottom: 8 }}>
+                                    <LineChart data={visibleNetPlotData} margin={{ top: 8, right: 16, left: 0, bottom: 8 }}>
                                         <CartesianGrid stroke="var(--border-color)" strokeDasharray="3 3" vertical={false} />
-                                        <XAxis dataKey="t" type="number" domain={['dataMin', 'dataMax']} tickFormatter={(v) => `${formatNumber(v)}s`} tick={AXIS_TICK} stroke="var(--border-color)" />
+                                        <XAxis dataKey="t" type="number" domain={netZoom.xDomain} allowDataOverflow={netZoom.isZoomed} tickFormatter={(v) => `${formatNumber(v)}s`} tick={AXIS_TICK} stroke="var(--border-color)" />
                                         <YAxis width={56} tickFormatter={formatAxisTick} tick={AXIS_TICK} stroke="var(--border-color)" label={{ value: netPlot.unit, angle: -90, position: 'insideLeft', fill: 'var(--text-muted)', fontSize: 10 }} />
                                         <Tooltip cursor={LINE_TOOLTIP_CURSOR} content={<UnitTooltip unit={netPlot.unit} />} />
                                         {netPlot.mode === 'by_nic' ? (
@@ -1777,7 +1933,7 @@ export function SystemTab({ telemetry, initialNode = ALL_NODES_SCOPE, initialNic
                                                             stroke={slot.color}
                                                             strokeWidth={2}
                                                             connectNulls
-                                                            dot={sparseDotProp(netPlot.data, slot.rxKey, slot.color)}
+                                                            dot={sparseDotProp(visibleNetPlotData, slot.rxKey, slot.color)}
                                                             isAnimationActive={false}
                                                         />,
                                                     );
@@ -1793,7 +1949,7 @@ export function SystemTab({ telemetry, initialNode = ALL_NODES_SCOPE, initialNic
                                                             strokeWidth={1.75}
                                                             strokeDasharray="4 2"
                                                             connectNulls
-                                                            dot={sparseDotProp(netPlot.data, slot.txKey, slot.color)}
+                                                            dot={sparseDotProp(visibleNetPlotData, slot.txKey, slot.color)}
                                                             isAnimationActive={false}
                                                         />,
                                                     );
@@ -1803,25 +1959,25 @@ export function SystemTab({ telemetry, initialNode = ALL_NODES_SCOPE, initialNic
                                         ) : netPlot.mode === 'single_nic' ? (
                                             <>
                                                 {netPlot.hasRx && (
-                                                    <Line type="monotone" dataKey="sel_nic_rx" name={`${activeNic} RX`} stroke={CHART_SERIES[0]} strokeWidth={2} connectNulls dot={sparseDotProp(netPlot.data, 'sel_nic_rx', CHART_SERIES[0])} isAnimationActive={false} />
+                                                    <Line type="monotone" dataKey="sel_nic_rx" name={`${activeNic} RX`} stroke={lineSeries[0]} strokeWidth={2} connectNulls dot={sparseDotProp(visibleNetPlotData, 'sel_nic_rx', lineSeries[0])} isAnimationActive={false} />
                                                 )}
                                                 {netPlot.hasTx && (
-                                                    <Line type="monotone" dataKey="sel_nic_tx" name={`${activeNic} TX`} stroke={CHART_SERIES[1]} strokeWidth={2} connectNulls dot={sparseDotProp(netPlot.data, 'sel_nic_tx', CHART_SERIES[1])} isAnimationActive={false} />
+                                                    <Line type="monotone" dataKey="sel_nic_tx" name={`${activeNic} TX`} stroke={netPlot.hasRx ? lineSeries[1] : lineSeries[0]} strokeWidth={2} connectNulls dot={sparseDotProp(visibleNetPlotData, 'sel_nic_tx', netPlot.hasRx ? lineSeries[1] : lineSeries[0])} isAnimationActive={false} />
                                                 )}
                                             </>
                                         ) : (
                                             <>
                                                 {netPlot.hasRx && (
-                                                    <Line type="monotone" dataKey="net_rx" name="Network RX" stroke={CHART_SERIES[0]} strokeWidth={2} connectNulls dot={sparseDotProp(netPlot.data, 'net_rx', CHART_SERIES[0])} isAnimationActive={false} />
+                                                    <Line type="monotone" dataKey="net_rx" name="Network RX" stroke={lineSeries[0]} strokeWidth={2} connectNulls dot={sparseDotProp(visibleNetPlotData, 'net_rx', lineSeries[0])} isAnimationActive={false} />
                                                 )}
                                                 {netPlot.hasTx && (
-                                                    <Line type="monotone" dataKey="net_tx" name="Network TX" stroke={CHART_SERIES[1]} strokeWidth={2} connectNulls dot={sparseDotProp(netPlot.data, 'net_tx', CHART_SERIES[1])} isAnimationActive={false} />
+                                                    <Line type="monotone" dataKey="net_tx" name="Network TX" stroke={netPlot.hasRx ? lineSeries[1] : lineSeries[0]} strokeWidth={2} connectNulls dot={sparseDotProp(visibleNetPlotData, 'net_tx', netPlot.hasRx ? lineSeries[1] : lineSeries[0])} isAnimationActive={false} />
                                                 )}
                                             </>
                                         )}
                                     </LineChart>
                                 </ResponsiveContainer>
-                            </div>
+                            </TimeAxisZoomViewport>
                             {netPlot.mode === 'by_nic' ? (
                                 (netPlot.slots.reduce((acc, s) => acc + (s.hasRx ? 1 : 0) + (s.hasTx ? 1 : 0), 0) >= 2) && (
                                     <ChartLegend
@@ -1841,8 +1997,8 @@ export function SystemTab({ telemetry, initialNode = ALL_NODES_SCOPE, initialNic
                                     <ChartLegend
                                         className="mt-3"
                                         entries={[
-                                            { label: `${activeNic} RX (${netPlot.unit})`, color: CHART_SERIES[0] },
-                                            { label: `${activeNic} TX (${netPlot.unit})`, color: CHART_SERIES[1] },
+                                            { label: `${activeNic} RX (${netPlot.unit})`, color: lineSeries[0] },
+                                            { label: `${activeNic} TX (${netPlot.unit})`, color: lineSeries[1] },
                                         ]}
                                     />
                                 )
@@ -1851,18 +2007,20 @@ export function SystemTab({ telemetry, initialNode = ALL_NODES_SCOPE, initialNic
                                     <ChartLegend
                                         className="mt-3"
                                         entries={[
-                                            { label: `Network RX (${netPlot.unit})`, color: CHART_SERIES[0] },
-                                            { label: `Network TX (${netPlot.unit})`, color: CHART_SERIES[1] },
+                                            { label: `Network RX (${netPlot.unit})`, color: lineSeries[0] },
+                                            { label: `Network TX (${netPlot.unit})`, color: lineSeries[1] },
                                         ]}
                                     />
                                 )
                             )}
-                            {availableNics.length === 0 && (
+                            {!isComputing && availableNics.length === 0 && (
                                 <p className="mt-2 text-[11px] text-theme-muted">
                                     Per-interface breakdown is unavailable for this telemetry snapshot (showing aggregate RX / TX).
                                 </p>
                             )}
                         </>
+                    ) : isComputing ? (
+                        <div className="min-h-[160px]" />
                     ) : (
                         <EmptyState
                             icon={<Network className="h-6 w-6" />}
@@ -1879,48 +2037,54 @@ export function SystemTab({ telemetry, initialNode = ALL_NODES_SCOPE, initialNic
                 {/* Chart 4: Host & Accelerator Power */}
                 <ChartContainer
                     title={`Host & ${accelLabel} Power`}
+                    alerts={sectionAlerts['y-power']}
                     subtitle={
                         isAllNodes
                             ? `Comparison of host node power vs serving ${accelLabel.toLowerCase()} power (W)`
                             : `Host vs ${accelLabel.toLowerCase()} power (W) on ${activeNode}`
                     }
                     help={`Compares full-node host power against serving ${accelLabel.toLowerCase()} power draw (Watts) over elapsed time. Helps distinguish accelerator inference draw from CPU, memory, and chassis overhead.`}
-                    helpFormula="Host_Power(t) (W) vs Accel_Power(t) (W) = Σ_devices Device_Power_W(t)"
+                    helpFormula={`Host_Power(t) = sum(node_hwmon_power_average_watt) vs Accel_Power(t) = ${devicePowerAggExpr}`}
                     helpAlign="end"
+                    zoom={(hasHostPowerSeries || hasAccelPowerSeries) ? powerZoom : undefined}
+                    computing={isComputing}
+                    computingLabel="Collecting power telemetry…"
                 >
                     {(hasHostPowerSeries || hasAccelPowerSeries) ? (
                         <>
-                            <div className="h-56 w-full">
+                            <TimeAxisZoomViewport zoom={powerZoom} className="h-56 w-full">
                                 <ResponsiveContainer width="100%" height="100%">
-                                    <LineChart data={activeSeries} margin={{ top: 8, right: 16, left: 0, bottom: 8 }}>
+                                    <LineChart data={visiblePowerChartData} margin={{ top: 8, right: 16, left: 0, bottom: 8 }}>
                                         <CartesianGrid stroke="var(--border-color)" strokeDasharray="3 3" vertical={false} />
-                                        <XAxis dataKey="t" type="number" domain={['dataMin', 'dataMax']} tickFormatter={(v) => `${formatNumber(v)}s`} tick={AXIS_TICK} stroke="var(--border-color)" />
+                                        <XAxis dataKey="t" type="number" domain={powerZoom.xDomain} allowDataOverflow={powerZoom.isZoomed} tickFormatter={(v) => `${formatNumber(v)}s`} tick={AXIS_TICK} stroke="var(--border-color)" />
                                         <YAxis width={56} tickFormatter={formatAxisTick} tick={AXIS_TICK} stroke="var(--border-color)" label={{ value: 'W', angle: -90, position: 'insideLeft', fill: 'var(--text-muted)', fontSize: 10 }} />
                                         <Tooltip cursor={LINE_TOOLTIP_CURSOR} content={<UnitTooltip unit="W" />} />
                                         {hasHostPowerSeries && (
-                                            <Line type="monotone" dataKey="host_power_w" name="Host Power" stroke={CHART_SERIES[1]} strokeWidth={2} connectNulls dot={sparseDotProp(activeSeries, 'host_power_w', CHART_SERIES[1])} isAnimationActive={false} />
+                                            <Line type="monotone" dataKey="host_power_w" name="Host Power" stroke={lineSeries[0]} strokeWidth={2} connectNulls dot={sparseDotProp(visiblePowerChartData, 'host_power_w', lineSeries[0])} isAnimationActive={false} />
                                         )}
                                         {hasAccelPowerSeries && (
-                                            <Line type="monotone" dataKey="accel_power_w" name={`${accelLabel} Power`} stroke={CHART_SERIES[0]} strokeWidth={2} connectNulls dot={sparseDotProp(activeSeries, 'accel_power_w', CHART_SERIES[0])} isAnimationActive={false} />
+                                            <Line type="monotone" dataKey="accel_power_w" name={`${accelLabel} Power`} stroke={hasHostPowerSeries ? lineSeries[1] : lineSeries[0]} strokeWidth={2} connectNulls dot={sparseDotProp(visiblePowerChartData, 'accel_power_w', hasHostPowerSeries ? lineSeries[1] : lineSeries[0])} isAnimationActive={false} />
                                         )}
                                     </LineChart>
                                 </ResponsiveContainer>
-                            </div>
+                            </TimeAxisZoomViewport>
                             {(hasHostPowerSeries && hasAccelPowerSeries) && (
                                 <ChartLegend
                                     className="mt-3"
                                     entries={[
-                                        { label: 'Host Power (W)', color: CHART_SERIES[1] },
-                                        { label: `${accelLabel} Power (W)`, color: CHART_SERIES[0] },
+                                        { label: 'Host Power (W)', color: lineSeries[0] },
+                                        { label: `${accelLabel} Power (W)`, color: lineSeries[1] },
                                     ]}
                                 />
                             )}
-                            {!hasHostPowerSeries && (
+                            {!isComputing && !hasHostPowerSeries && (
                                 <p className="mt-3 text-xs text-theme-muted">
                                     Metric unavailable (host power exporter such as IPMI / RAPL / Kepler not detected; showing serving {accelLabel.toLowerCase()} power).
                                 </p>
                             )}
                         </>
+                    ) : isComputing ? (
+                        <div className="min-h-[160px]" />
                     ) : (
                         <EmptyState
                             icon={<Zap className="h-6 w-6" />}

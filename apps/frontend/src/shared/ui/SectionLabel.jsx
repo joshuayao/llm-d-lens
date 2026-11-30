@@ -31,7 +31,7 @@ const TONES = {
 export function SectionLabel({ tone = 'cyan', uppercase = true, className, children }) {
     return (
         <div className={cn(
-            'text-[10px] font-extrabold mb-2',
+            'lens-section-label text-[10px] font-extrabold mb-2',
             uppercase ? 'uppercase tracking-widest' : 'tracking-wide',
             TONES[tone],
             className,

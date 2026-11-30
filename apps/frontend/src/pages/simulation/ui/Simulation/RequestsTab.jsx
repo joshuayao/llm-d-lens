@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useEffect, useId, useMemo, useRef, useState } from 'react';
 import {
     Activity,
     AlertTriangle,
@@ -37,7 +37,6 @@ import { cn } from '../../../../shared/lib/cn';
 import {
     Badge,
     Button,
-    CHART_SERIES,
     ChartContainer,
     ChartLegend,
     ChartTooltip,
@@ -45,9 +44,15 @@ import {
     EmptyState,
     HelpTooltip,
     Panel,
+    TimeAxisZoomControls,
+    TimeAxisZoomViewport,
     ToggleGroup,
+    computeTimeExtent,
+    useSimulationChartPalette,
+    useTimeAxisZoom,
 } from '../../../../shared/ui';
 import {
+    buildSimulationSectionAlerts,
     displayName,
     formatCount,
     formatDecimal,
@@ -385,8 +390,12 @@ function getTrimmedSessionId(item) {
     return raw == null ? '' : String(raw).trim();
 }
 
-function SlotSwimlaneChart({ slotData, warmupSeconds = 0 }) {
+function SlotSwimlaneChart({ slotData, warmupSeconds = 0, zoom = null }) {
+    const palette = useSimulationChartPalette();
+    const rawClipId = useId();
+    const clipId = `swimlane-plot-${rawClipId.replace(/[^a-zA-Z0-9_-]/g, '')}`;
     const containerRef = useRef(null);
+    const suppressClickRef = useRef(false);
     const [hovered, setHovered] = useState(null);
     const [selectedSessionId, setSelectedSessionId] = useState(null);
     const [measuredWidth, setMeasuredWidth] = useState(null);
@@ -438,6 +447,16 @@ function SlotSwimlaneChart({ slotData, warmupSeconds = 0 }) {
         () => items.reduce((acc, item) => Math.max(acc, item.end_s), Math.max(1, warmupSeconds)),
         [items, warmupSeconds],
     );
+    const slotFullDomain = useMemo(() => (maxTime > 0 ? [0, maxTime] : null), [maxTime]);
+    const internalZoom = useTimeAxisZoom({
+        fullDomain: slotFullDomain,
+        defaultDomain: [0, maxTime],
+        resetKey: slotData,
+    });
+    const activeZoom = zoom || internalZoom;
+    const [viewMin, viewMax] = activeZoom.viewDomain || [0, maxTime];
+    const viewSpan = Math.max(1e-6, viewMax - viewMin);
+    const isZoomed = activeZoom.isZoomed;
 
     const plotHeight = Math.max(SWIMLANE_TARGET_PLOT_HEIGHT, peakSlots * SWIMLANE_MIN_ROW_HEIGHT);
     const rowH = plotHeight / peakSlots;
@@ -472,11 +491,41 @@ function SlotSwimlaneChart({ slotData, warmupSeconds = 0 }) {
     }, [peakSlots, plotHeight]);
 
     const xTicks = useMemo(
-        () => [0, 0.2, 0.4, 0.6, 0.8, 1].map((frac) => frac * maxTime),
-        [maxTime],
+        () => [0, 0.2, 0.4, 0.6, 0.8, 1].map((frac) => viewMin + frac * viewSpan),
+        [viewMin, viewSpan],
     );
 
+    const visibleItems = useMemo(
+        () => (isZoomed ? items.filter((item) => item.end_s >= viewMin && item.start_s <= viewMax) : items),
+        [isZoomed, items, viewMax, viewMin],
+    );
+    const visibleNonSelectedItems = useMemo(
+        () => (activeSessionId
+            ? visibleItems.filter((item) => getTrimmedSessionId(item) !== activeSessionId)
+            : visibleItems),
+        [activeSessionId, visibleItems],
+    );
+    const visibleSelectedTurns = useMemo(
+        () => (isZoomed
+            ? activeSessionTurns.filter((item) => item.end_s >= viewMin && item.start_s <= viewMax)
+            : activeSessionTurns),
+        [activeSessionTurns, isZoomed, viewMax, viewMin],
+    );
+    const visibleConnectors = useMemo(() => {
+        if (!activeSessionId || activeSessionTurns.length < 2) return [];
+        const pairs = [];
+        for (let i = 0; i < activeSessionTurns.length - 1; i += 1) {
+            const turnItem = activeSessionTurns[i];
+            const nextItem = activeSessionTurns[i + 1];
+            if (!isZoomed || (nextItem.end_s >= viewMin && turnItem.start_s <= viewMax)) {
+                pairs.push({ turnItem, nextItem, idx: i });
+            }
+        }
+        return pairs;
+    }, [activeSessionId, activeSessionTurns, isZoomed, viewMax, viewMin]);
+
     const handleBarHover = (item, event) => {
+        if (event?.buttons) return;
         const rect = containerRef.current?.getBoundingClientRect();
         if (!rect) {
             setHovered({ item, xPx: 24, yPx: 24, containerW: 600, containerH: 320 });
@@ -492,11 +541,13 @@ function SlotSwimlaneChart({ slotData, warmupSeconds = 0 }) {
     };
 
     const handleClearSelection = () => {
+        if (suppressClickRef.current) return;
         setSelectedSessionId(null);
     };
 
     const handleBarClick = (item, event) => {
         event?.stopPropagation?.();
+        if (suppressClickRef.current) return;
         const sid = getTrimmedSessionId(item);
         if (!sid) {
             setSelectedSessionId(null);
@@ -513,8 +564,8 @@ function SlotSwimlaneChart({ slotData, warmupSeconds = 0 }) {
     };
 
     const getBarGeometry = (item) => {
-        const x = padLeft + (item.start_s / maxTime) * plotWidth;
-        const w = Math.max(2.5, ((item.end_s - item.start_s) / maxTime) * plotWidth);
+        const x = padLeft + ((item.start_s - viewMin) / viewSpan) * plotWidth;
+        const w = Math.max(2.5, ((item.end_s - item.start_s) / viewSpan) * plotWidth);
         const y = padTop + item.slot * rowH + (rowH - barH) / 2;
         return { x, y, w, midY: y + barH / 2 };
     };
@@ -523,7 +574,7 @@ function SlotSwimlaneChart({ slotData, warmupSeconds = 0 }) {
         const { x, y, w } = getBarGeometry(item);
         const sid = getTrimmedSessionId(item);
         const isHovered = hovered?.item === item;
-        const fillColor = SLOT_TIER_META[item.tier]?.color || SLOT_TIER_META.cold.color;
+        const fillColor = palette.cacheTier[item.tier] || palette.cacheTier.cold;
         const barWidth = isSelectedTurn ? Math.max(4, w) : w;
         const fillOpacity = isSelectedTurn
             ? 1
@@ -558,10 +609,11 @@ function SlotSwimlaneChart({ slotData, warmupSeconds = 0 }) {
         );
     };
 
-    const warmupW = warmupSeconds > 0
-        ? Math.min(plotWidth, (warmupSeconds / maxTime) * plotWidth)
-        : 0;
-    const warmupLineX = padLeft + warmupW;
+    const warmupArea = warmupSeconds > 0 ? activeZoom.clampArea(0, warmupSeconds) : null;
+    const warmupBandX = warmupArea ? padLeft + ((warmupArea.x1 - viewMin) / viewSpan) * plotWidth : 0;
+    const warmupW = warmupArea ? Math.max(0, ((warmupArea.x2 - warmupArea.x1) / viewSpan) * plotWidth) : 0;
+    const showWarmupLine = warmupSeconds > 0 && activeZoom.isLineVisible(warmupSeconds);
+    const warmupLineX = padLeft + ((warmupSeconds - viewMin) / viewSpan) * plotWidth;
     // Place 'Warmup' on the LEFT of warmupLineX (textAnchor="end"), clamped only so it never clips past x = 0.
     const warmupLabelX = Math.max(padLeft, warmupLineX - 4);
     const warmupLabelAnchor = 'end';
@@ -595,7 +647,13 @@ function SlotSwimlaneChart({ slotData, warmupSeconds = 0 }) {
             onClick={handleClearSelection}
             onKeyDown={handleChartKeyDown}
         >
+            <defs>
+                <clipPath id={clipId}>
+                    <rect x={padLeft} y={padTop} width={plotWidth} height={plotHeight} />
+                </clipPath>
+            </defs>
             <rect
+                data-zoom-plot="true"
                 x={padLeft}
                 y={padTop}
                 width={plotWidth}
@@ -634,7 +692,7 @@ function SlotSwimlaneChart({ slotData, warmupSeconds = 0 }) {
                 </g>
             ))}
             {xTicks.map((tick, idx) => {
-                const tx = padLeft + (tick / maxTime) * plotWidth;
+                const tx = padLeft + ((tick - viewMin) / viewSpan) * plotWidth;
                 return (
                     <g key={`xtick-${idx}`} pointerEvents="none">
                         <line
@@ -659,28 +717,6 @@ function SlotSwimlaneChart({ slotData, warmupSeconds = 0 }) {
                     </g>
                 );
             })}
-            {warmupW > 0 && (
-                <g pointerEvents="none">
-                    <rect
-                        x={padLeft}
-                        y={padTop}
-                        width={warmupW}
-                        height={plotHeight}
-                        fill="var(--text-muted)"
-                        fillOpacity={0.14}
-                    />
-                    <line
-                        x1={padLeft + warmupW}
-                        y1={padTop}
-                        x2={padLeft + warmupW}
-                        y2={padTop + plotHeight}
-                        stroke="var(--text-muted)"
-                        strokeDasharray="4 3"
-                        strokeOpacity={0.6}
-                        strokeWidth={1}
-                    />
-                </g>
-            )}
             {yTickIndices.map((slotIdx) => (
                 <text
                     key={`ylabel-${slotIdx}`}
@@ -695,58 +731,82 @@ function SlotSwimlaneChart({ slotData, warmupSeconds = 0 }) {
                     {`S${slotIdx + 1}`}
                 </text>
             ))}
-            {(activeSessionId
-                ? items.filter((item) => getTrimmedSessionId(item) !== activeSessionId)
-                : items
-            ).map((item, idx) => renderBarRect(item, `${item.slot}-${item.start_s}-${item.end_s}-${idx}`, false))}
-            {activeSessionId && activeSessionTurns.length >= 2 && (
-                <g data-session-connectors={activeSessionId} pointerEvents="none">
-                    {activeSessionTurns.slice(0, -1).map((turnItem, idx) => {
-                        const nextItem = activeSessionTurns[idx + 1];
-                        const currGeom = getBarGeometry(turnItem);
-                        const nextGeom = getBarGeometry(nextItem);
-                        return (
-                            <line
-                                key={`connector-${idx}-${turnItem.start_s}-${nextItem.start_s}`}
-                                x1={currGeom.x + Math.max(4, currGeom.w)}
-                                y1={currGeom.midY}
-                                x2={nextGeom.x}
-                                y2={nextGeom.midY}
-                                stroke="var(--text-primary)"
-                                strokeOpacity={0.55}
-                                strokeWidth={1.25}
-                                strokeDasharray="3 3"
+            <g clipPath={`url(#${clipId})`}>
+                {(warmupW > 0 || showWarmupLine) && (
+                    <g pointerEvents="none">
+                        {warmupW > 0 && (
+                            <rect
+                                x={warmupBandX}
+                                y={padTop}
+                                width={warmupW}
+                                height={plotHeight}
+                                fill="var(--text-muted)"
+                                fillOpacity={0.14}
                             />
-                        );
-                    })}
-                </g>
-            )}
-            {activeSessionId && (
-                <g data-selected-session={activeSessionId}>
-                    {activeSessionTurns.map((item, idx) => {
-                        const { x, y, w } = getBarGeometry(item);
-                        const highlightW = Math.max(4, w);
-                        return (
-                            <g key={`selected-${item.slot}-${item.start_s}-${item.end_s}-${idx}`}>
-                                {renderBarRect(item, `selected-bar-${idx}`, true)}
-                                <rect
-                                    x={x - 1.5}
-                                    y={y - 1.5}
-                                    width={highlightW + 3}
-                                    height={barH + 3}
-                                    rx={Math.min(4, (barH + 3) / 2)}
-                                    fill="none"
+                        )}
+                        {showWarmupLine && (
+                            <line
+                                x1={warmupLineX}
+                                y1={padTop}
+                                x2={warmupLineX}
+                                y2={padTop + plotHeight}
+                                stroke="var(--text-muted)"
+                                strokeDasharray="4 3"
+                                strokeOpacity={0.6}
+                                strokeWidth={1}
+                            />
+                        )}
+                    </g>
+                )}
+                {visibleNonSelectedItems.map((item, idx) => renderBarRect(item, `${item.slot}-${item.start_s}-${item.end_s}-${idx}`, false))}
+                {visibleConnectors.length > 0 && (
+                    <g data-session-connectors={activeSessionId} pointerEvents="none">
+                        {visibleConnectors.map(({ turnItem, nextItem, idx }) => {
+                            const currGeom = getBarGeometry(turnItem);
+                            const nextGeom = getBarGeometry(nextItem);
+                            return (
+                                <line
+                                    key={`connector-${idx}-${turnItem.start_s}-${nextItem.start_s}`}
+                                    x1={currGeom.x + Math.max(4, currGeom.w)}
+                                    y1={currGeom.midY}
+                                    x2={nextGeom.x}
+                                    y2={nextGeom.midY}
                                     stroke="var(--text-primary)"
-                                    strokeOpacity={0.95}
-                                    strokeWidth={1.75}
-                                    pointerEvents="none"
+                                    strokeOpacity={0.55}
+                                    strokeWidth={1.25}
+                                    strokeDasharray="3 3"
                                 />
-                            </g>
-                        );
-                    })}
-                </g>
-            )}
-            {warmupW > 0 && (
+                            );
+                        })}
+                    </g>
+                )}
+                {activeSessionId && visibleSelectedTurns.length > 0 && (
+                    <g data-selected-session={activeSessionId}>
+                        {visibleSelectedTurns.map((item, idx) => {
+                            const { x, y, w } = getBarGeometry(item);
+                            const highlightW = Math.max(4, w);
+                            return (
+                                <g key={`selected-${item.slot}-${item.start_s}-${item.end_s}-${idx}`}>
+                                    {renderBarRect(item, `selected-bar-${idx}`, true)}
+                                    <rect
+                                        x={x - 1.5}
+                                        y={y - 1.5}
+                                        width={highlightW + 3}
+                                        height={barH + 3}
+                                        rx={Math.min(4, (barH + 3) / 2)}
+                                        fill="none"
+                                        stroke="var(--text-primary)"
+                                        strokeOpacity={0.95}
+                                        strokeWidth={1.75}
+                                        pointerEvents="none"
+                                    />
+                                </g>
+                            );
+                        })}
+                    </g>
+                )}
+            </g>
+            {showWarmupLine && (
                 <text
                     x={warmupLabelX}
                     y={padTop - 4}
@@ -763,18 +823,30 @@ function SlotSwimlaneChart({ slotData, warmupSeconds = 0 }) {
 
     return (
         <div className="space-y-3">
+            {!zoom && activeZoom.canZoom && (
+                <div className="flex justify-end">
+                    <TimeAxisZoomControls zoom={activeZoom} />
+                </div>
+            )}
             <div
                 ref={containerRef}
                 tabIndex={0}
                 onKeyDown={handleChartKeyDown}
-                className="relative rounded focus:outline-none focus-visible:ring-2 focus-visible:ring-emerald-500/40"
+                onMouseDown={() => setHovered(null)}
+                className="relative rounded focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--brand-accent)]/40"
             >
-                <div
-                    className={cn(needsScroll ? 'max-h-[360px] overflow-auto' : 'overflow-x-auto')}
-                    onScroll={() => setHovered(null)}
+                <TimeAxisZoomViewport
+                    zoom={activeZoom}
+                    suppressClickRef={suppressClickRef}
+                    fallbackMargins={{ left: padLeft, right: padRight, top: padTop, bottom: padBottom }}
                 >
-                    {svgElement}
-                </div>
+                    <div
+                        className={cn(needsScroll ? 'max-h-[360px] overflow-auto' : 'overflow-x-auto')}
+                        onScroll={() => setHovered(null)}
+                    >
+                        {svgElement}
+                    </div>
+                </TimeAxisZoomViewport>
                 {hovered && (
                     <div
                         className="pointer-events-none absolute z-30"
@@ -793,7 +865,7 @@ function SlotSwimlaneChart({ slotData, warmupSeconds = 0 }) {
                                 value={`${formatNumber(hovered.item.start_s)}–${formatNumber(hovered.item.end_s)}s (${formatNumber(Math.max(0, hovered.item.end_s - hovered.item.start_s))}s)`}
                             />
                             <ChartTooltipRow
-                                color={SLOT_TIER_META[hovered.item.tier]?.color}
+                                color={palette.cacheTier[hovered.item.tier] || palette.cacheTier.cold}
                                 label="Prefix Cache Hit"
                                 value={(() => {
                                     const hitText = formatDecimal(hovered.item.cache_hit_pct);
@@ -847,7 +919,8 @@ function SlotSwimlaneChart({ slotData, warmupSeconds = 0 }) {
                     {(['cold', 'partial', 'warm']).map((tierKey) => (
                         <span key={tierKey} className="inline-flex items-center gap-1.5 font-medium">
                             <span
-                                className={cn('h-3 w-3 shrink-0 rounded-sm', SLOT_TIER_META[tierKey].swatchClass)}
+                                className={cn('h-3 w-3 shrink-0 rounded-sm', palette.theme === 'dark' && SLOT_TIER_META[tierKey].swatchClass)}
+                                style={{ backgroundColor: palette.cacheTier[tierKey] }}
                                 aria-hidden="true"
                             />
                             <span>{SLOT_TIER_META[tierKey].label}</span>
@@ -925,8 +998,8 @@ function buildTooltip(unit) {
         if (!active || !payload?.length) return null;
         const rows = payload.filter((item) => item.value !== null && item.value !== undefined);
         if (!rows.length) return null;
-        const xUnit = unit === '%-tpot' ? 'ms/tok' : unit === '%' ? 'ms' : 's';
-        const rowUnit = unit.startsWith('%') ? '%' : unit;
+        const xUnit = unit === '%' ? 'ms' : 's';
+        const rowUnit = unit;
         return (
             <ChartTooltip title={typeof label === 'number' ? `${formatNumber(label)} ${xUnit}` : String(label)}>
                 {rows.map((item) => (
@@ -948,7 +1021,6 @@ const MsTooltip = buildTooltip('ms');
 const CountTooltip = buildTooltip('req');
 const SessionsTooltip = buildTooltip('sessions');
 const CdfTooltip = buildTooltip('%');
-const TpotCdfTooltip = buildTooltip('%-tpot');
 
 function formatTurnLabel(raw) {
     const text = String(raw ?? '').trim();
@@ -1021,7 +1093,15 @@ function normalizePercentiles(source = {}) {
 
 const EMPTY_OBJ = {};
 
-export function RequestsTab({ task, telemetry, analysisWindow = 'profiling', onOpenErrorInspector }) {
+export function RequestsTab({ task, telemetry, analysisWindow = 'profiling', onOpenErrorInspector, computing = false, telemetryLoading = false }) {
+    const isComputing = Boolean(computing || telemetryLoading);
+    const sectionAlerts = useMemo(
+        () => (isComputing ? {} : buildSimulationSectionAlerts(task, telemetry, analysisWindow)),
+        [isComputing, task, telemetry, analysisWindow],
+    );
+    const palette = useSimulationChartPalette();
+    const chartSeries = palette.series;
+    const lineSeries = palette.lineSeries;
     const [cdfMetric, setCdfMetric] = useState('ttft');
 
     const clientSeries = telemetry?.client_series ?? EMPTY_OBJ;
@@ -1084,20 +1164,36 @@ export function RequestsTab({ task, telemetry, analysisWindow = 'profiling', onO
     const hasGraceDrain = dispatchDurationSeconds !== null
         && totalDurationSeconds !== null
         && (totalDurationSeconds - dispatchDurationSeconds) >= 3.0;
-    const fidelityXDomain = dispatchDurationSeconds !== null && dispatchDurationSeconds > 0
-        ? [0, dispatchDurationSeconds]
-        : ['dataMin', 'dataMax'];
+    const fidelityExplicitDomain = useMemo(
+        () => (dispatchDurationSeconds !== null && dispatchDurationSeconds > 0 ? [0, dispatchDurationSeconds] : null),
+        [dispatchDurationSeconds],
+    );
+    const fidelityXDomain = useMemo(
+        () => fidelityExplicitDomain || ['dataMin', 'dataMax'],
+        [fidelityExplicitDomain],
+    );
     const dispatchDurationText = formatDecimal(dispatchDurationSeconds);
-    const totalDurationText = formatDecimal(totalDurationSeconds);
-    const fidelitySubtitle = hasGraceDrain
-        ? `Send window: 0–${dispatchDurationText}s · Grace drain: ${dispatchDurationText}–${totalDurationText}s (in-flight completion)`
-        : 'Target trace arrival rate vs actual dispatched / completed rate';
-    const driftSubtitle = hasGraceDrain
-        ? `Client dispatch skew over send window (0–${dispatchDurationText}s · drain ${dispatchDurationText}–${totalDurationText}s)`
-        : 'Client dispatch skew relative to trace schedule';
+    const fidelitySubtitle = 'Target trace arrival rate vs actual dispatched / completed rate';
+    const driftSubtitle = 'Client dispatch skew relative to trace schedule';
 
     const hasReplayRateSeries = rawBuckets.some((pt) => pt.target_rps !== null || pt.actual_rps !== null);
     const hasDriftSeries = rawBuckets.some((pt) => pt.drift_p50 !== null || pt.drift_p90 !== null);
+    const fidelityFullDomain = useMemo(
+        () => computeTimeExtent(rawBuckets, 't', fidelityExplicitDomain),
+        [rawBuckets, fidelityExplicitDomain],
+    );
+    const fidelityRateZoom = useTimeAxisZoom({
+        fullDomain: fidelityFullDomain,
+        defaultDomain: fidelityXDomain,
+        resetKey: rawBuckets,
+    });
+    const driftZoom = useTimeAxisZoom({
+        fullDomain: hasDriftSeries ? fidelityFullDomain : null,
+        defaultDomain: fidelityXDomain,
+        resetKey: rawBuckets,
+    });
+    const fidelityRateChartData = fidelityRateZoom.sliceData(rawBuckets, 't');
+    const driftChartData = hasDriftSeries ? driftZoom.sliceData(rawBuckets, 't') : rawBuckets;
     const driftHistogram = useMemo(
         () => normalizeDistHistogram(clientSeries.drift_histogram || clientSeries.s_time_drift_histogram),
         [clientSeries.drift_histogram, clientSeries.s_time_drift_histogram],
@@ -1120,9 +1216,21 @@ export function RequestsTab({ task, telemetry, analysisWindow = 'profiling', onO
         () => normalizeSlotLanesData(clientSeries, sessions),
         [clientSeries, sessions],
     );
-    const slotSwimlaneSubtitle = warmupSeconds > 0
-        ? 'One row per concurrent session slot · Requests packed into slots · a slot is reused once its last request finished · shaded span = warmup'
-        : 'One row per concurrent session slot · Requests packed into slots · a slot is reused once its last request finished';
+    const slotMaxTime = useMemo(() => {
+        const slotItems = slotLanesData?.items || [];
+        if (!slotItems.length) return null;
+        return slotItems.reduce((acc, item) => Math.max(acc, item.end_s), Math.max(1, warmupSeconds));
+    }, [slotLanesData, warmupSeconds]);
+    const slotFullDomain = useMemo(
+        () => (slotMaxTime !== null && slotMaxTime > 0 ? [0, slotMaxTime] : null),
+        [slotMaxTime],
+    );
+    const swimlaneZoom = useTimeAxisZoom({
+        fullDomain: slotFullDomain,
+        defaultDomain: slotFullDomain || [0, 1],
+        resetKey: slotLanesData,
+    });
+    const slotSwimlaneSubtitle = 'One row per concurrent session slot · Requests packed into slots · a slot is reused once its last request finished';
 
     // Per-request latency scatter (window-aware with legacy top-level fallback) & length / cache buckets
     const hasWindowHeatmap = Boolean(activeWindowData?.heatmap && typeof activeWindowData.heatmap === 'object');
@@ -1230,9 +1338,9 @@ export function RequestsTab({ task, telemetry, analysisWindow = 'profiling', onO
             },
             {
                 label: 'TPOT',
-                unit: 'ms/tok',
-                help: 'Time per Output Token (ms/tok), mean per-request decode latency per generated token after TTFT (distinct from per-step ITL). High values indicate decode memory-bandwidth pressure.',
-                formula: 'TPOT (ms/tok) = (t_last_token − t_first_token) / max(1, Output_Tokens − 1)',
+                unit: 'ms',
+                help: 'Time per Output Token (ms), mean per-request decode latency per generated token after TTFT (distinct from per-step ITL). High values indicate decode memory-bandwidth pressure.',
+                formula: 'TPOT (ms) = (t_last_token − t_first_token) / max(1, Output_Tokens − 1)',
                 note: activeWindowData.tpot_measured_ratio != null && activeWindowData.tpot_measured_ratio < 0.99
                     ? `${formatNumber(activeWindowData.tpot_measured_ratio * 100, '%')} measured`
                     : null,
@@ -1306,13 +1414,16 @@ export function RequestsTab({ task, telemetry, analysisWindow = 'profiling', onO
     return (
         <div className="space-y-6">
             {/* Trace Replay Fidelity */}
-            <div className="grid gap-6 xl:grid-cols-2">
+            <div id="r-fidelity" className="grid gap-6 xl:grid-cols-2 scroll-mt-16">
                 <ChartContainer
                     title="Trace Replay Fidelity · Rate"
                     subtitle={fidelitySubtitle}
                     help="Compares target trace arrival rate (req/s) against actual client dispatch rate (req/s) across the send window. Divergence indicates client pacing limits or connection backpressure."
                     helpFormula="Target_RPS(t) = Trace_Arrivals_in_bin / Δt;  Actual_RPS(t) = Dispatched_Requests_in_bin / Δt"
                     helpAlign="start"
+                    zoom={hasReplayRateSeries ? fidelityRateZoom : undefined}
+                    computing={isComputing}
+                    computingLabel="Loading request records…"
                     actions={hasGraceDrain ? (
                         <span className="inline-flex items-center gap-1">
                             <Badge tone="info" size="xs">
@@ -1331,26 +1442,28 @@ export function RequestsTab({ task, telemetry, analysisWindow = 'profiling', onO
                 >
                     {hasReplayRateSeries ? (
                         <>
-                            <div className="h-56 w-full">
+                            <TimeAxisZoomViewport zoom={fidelityRateZoom} className="h-56 w-full">
                                 <ResponsiveContainer width="100%" height="100%">
-                                    <LineChart data={rawBuckets} margin={{ top: 8, right: 16, left: 0, bottom: 8 }}>
+                                    <LineChart data={fidelityRateChartData} margin={{ top: 8, right: 16, left: 0, bottom: 8 }}>
                                         <CartesianGrid stroke="var(--border-color)" strokeDasharray="3 3" vertical={false} />
-                                        <XAxis dataKey="t" type="number" domain={fidelityXDomain} tickFormatter={(v) => `${formatNumber(v)}s`} tick={AXIS_TICK} stroke="var(--border-color)" />
+                                        <XAxis dataKey="t" type="number" domain={fidelityRateZoom.xDomain} allowDataOverflow={fidelityRateZoom.isZoomed} tickFormatter={(v) => `${formatNumber(v)}s`} tick={AXIS_TICK} stroke="var(--border-color)" />
                                         <YAxis width={52} tick={AXIS_TICK} stroke="var(--border-color)" label={{ value: 'req/s', angle: -90, position: 'insideLeft', fill: 'var(--text-muted)', fontSize: 10 }} />
                                         <Tooltip cursor={LINE_TOOLTIP_CURSOR} content={<RpsTooltip />} />
-                                        <Line type="monotone" dataKey="target_rps" name="Target arrival" stroke={CHART_SERIES[1]} strokeWidth={2} strokeDasharray="4 3" connectNulls dot={sparseDotProp(rawBuckets, 'target_rps', CHART_SERIES[1])} isAnimationActive={false} />
-                                        <Line type="monotone" dataKey="actual_rps" name="Actual send" stroke={CHART_SERIES[0]} strokeWidth={2} connectNulls dot={sparseDotProp(rawBuckets, 'actual_rps', CHART_SERIES[0])} isAnimationActive={false} />
+                                        <Line type="monotone" dataKey="target_rps" name="Target arrival" stroke={lineSeries[0]} strokeWidth={2} strokeDasharray="4 3" connectNulls dot={sparseDotProp(fidelityRateChartData, 'target_rps', lineSeries[0])} isAnimationActive={false} />
+                                        <Line type="monotone" dataKey="actual_rps" name="Actual send" stroke={lineSeries[1]} strokeWidth={2} connectNulls dot={sparseDotProp(fidelityRateChartData, 'actual_rps', lineSeries[1])} isAnimationActive={false} />
                                     </LineChart>
                                 </ResponsiveContainer>
-                            </div>
+                            </TimeAxisZoomViewport>
                             <ChartLegend
                                 className="mt-3"
                                 entries={[
-                                    { label: 'Target arrival (req/s)', color: CHART_SERIES[1] },
-                                    { label: 'Actual send (req/s)', color: CHART_SERIES[0] },
+                                    { label: 'Target arrival (req/s)', color: lineSeries[0] },
+                                    { label: 'Actual send (req/s)', color: lineSeries[1] },
                                 ]}
                             />
                         </>
+                    ) : isComputing ? (
+                        <div className="min-h-[160px]" />
                     ) : (
                         <EmptyState title="Replay rate timeline unavailable" message="Per-second target and actual replay rates were not recorded." />
                     )}
@@ -1358,10 +1471,14 @@ export function RequestsTab({ task, telemetry, analysisWindow = 'profiling', onO
 
                 <ChartContainer
                     title="Schedule Drift (ms)"
+                    alerts={sectionAlerts['r-fidelity']}
                     subtitle={driftSubtitle}
                     help="Measures client dispatch skew (ms) between scheduled trace timestamps and actual request send times. Near-zero drift confirms accurate trace timing; spikes above 250 ms suggest client saturation."
                     helpFormula="Schedule_Drift (ms) = (t_actual_send − t_target_schedule) × 1000"
                     helpAlign="end"
+                    zoom={hasDriftSeries ? driftZoom : undefined}
+                    computing={isComputing}
+                    computingLabel="Computing schedule drift…"
                     actions={(
                         <div className="flex flex-wrap items-center gap-2">
                             <span className="inline-flex items-center gap-1">
@@ -1404,25 +1521,25 @@ export function RequestsTab({ task, telemetry, analysisWindow = 'profiling', onO
                 >
                     {hasDriftSeries ? (
                         <>
-                            <div className="h-56 w-full">
+                            <TimeAxisZoomViewport zoom={driftZoom} className="h-56 w-full">
                                 <ResponsiveContainer width="100%" height="100%">
-                                    <LineChart data={rawBuckets} margin={{ top: 8, right: 16, left: 0, bottom: 8 }}>
+                                    <LineChart data={driftChartData} margin={{ top: 8, right: 16, left: 0, bottom: 8 }}>
                                         <CartesianGrid stroke="var(--border-color)" strokeDasharray="3 3" vertical={false} />
-                                        <XAxis dataKey="t" type="number" domain={fidelityXDomain} tickFormatter={(v) => `${formatNumber(v)}s`} tick={AXIS_TICK} stroke="var(--border-color)" />
+                                        <XAxis dataKey="t" type="number" domain={driftZoom.xDomain} allowDataOverflow={driftZoom.isZoomed} tickFormatter={(v) => `${formatNumber(v)}s`} tick={AXIS_TICK} stroke="var(--border-color)" />
                                         <YAxis width={56} tick={AXIS_TICK} stroke="var(--border-color)" label={{ value: 'ms', angle: -90, position: 'insideLeft', fill: 'var(--text-muted)', fontSize: 10 }} />
                                         <Tooltip cursor={LINE_TOOLTIP_CURSOR} content={<MsTooltip />} />
-                                        <Line type="monotone" dataKey="drift_p50" name="Drift P50" stroke={CHART_SERIES[0]} strokeWidth={2} connectNulls dot={sparseDotProp(rawBuckets, 'drift_p50', CHART_SERIES[0])} isAnimationActive={false} />
-                                        <Line type="monotone" dataKey="drift_p90" name="Drift P90" stroke={CHART_SERIES[2]} strokeWidth={2} connectNulls dot={sparseDotProp(rawBuckets, 'drift_p90', CHART_SERIES[2])} isAnimationActive={false} />
-                                        <Line type="monotone" dataKey="drift_p99" name="Drift P99" stroke={CHART_SERIES[4]} strokeWidth={1.5} strokeDasharray="4 3" connectNulls dot={sparseDotProp(rawBuckets, 'drift_p99', CHART_SERIES[4])} isAnimationActive={false} />
+                                        <Line type="monotone" dataKey="drift_p50" name="Drift P50" stroke={lineSeries[0]} strokeWidth={2} connectNulls dot={sparseDotProp(driftChartData, 'drift_p50', lineSeries[0])} isAnimationActive={false} />
+                                        <Line type="monotone" dataKey="drift_p90" name="Drift P90" stroke={lineSeries[1]} strokeWidth={2} connectNulls dot={sparseDotProp(driftChartData, 'drift_p90', lineSeries[1])} isAnimationActive={false} />
+                                        <Line type="monotone" dataKey="drift_p99" name="Drift P99" stroke={lineSeries[2]} strokeWidth={1.5} strokeDasharray="4 3" connectNulls dot={sparseDotProp(driftChartData, 'drift_p99', lineSeries[2])} isAnimationActive={false} />
                                     </LineChart>
                                 </ResponsiveContainer>
-                            </div>
+                            </TimeAxisZoomViewport>
                             <ChartLegend
                                 className="mt-3"
                                 entries={[
-                                    { label: 'Drift P50', color: CHART_SERIES[0] },
-                                    { label: 'Drift P90', color: CHART_SERIES[2] },
-                                    { label: 'Drift P99', color: CHART_SERIES[4] },
+                                    { label: 'Drift P50', color: lineSeries[0] },
+                                    { label: 'Drift P90', color: lineSeries[1] },
+                                    { label: 'Drift P99', color: lineSeries[2] },
                                 ]}
                             />
                         </>
@@ -1434,10 +1551,12 @@ export function RequestsTab({ task, telemetry, analysisWindow = 'profiling', onO
                                     <XAxis dataKey="label" tick={AXIS_TICK} stroke="var(--border-color)" />
                                     <YAxis width={52} allowDecimals={false} tick={AXIS_TICK} stroke="var(--border-color)" />
                                     <Tooltip cursor={BAR_TOOLTIP_CURSOR} content={<CountTooltip />} />
-                                    <Bar dataKey="count" name="Requests" fill={CHART_SERIES[2]} radius={[6, 6, 0, 0]} maxBarSize={80} isAnimationActive={false} />
+                                    <Bar dataKey="count" name="Requests" fill={chartSeries[0]} radius={[6, 6, 0, 0]} maxBarSize={80} isAnimationActive={false} />
                                 </BarChart>
                             </ResponsiveContainer>
                         </div>
+                    ) : isComputing ? (
+                        <div className="min-h-[160px]" />
                     ) : (
                         <EmptyState title="Schedule drift unavailable" message="No schedule drift measurements were recorded for this run." />
                     )}
@@ -1451,6 +1570,8 @@ export function RequestsTab({ task, telemetry, analysisWindow = 'profiling', onO
                     help="Distribution of request counts binned by schedule drift (ms). A tight cluster near 0 ms shows faithful trace replay; a long tail indicates dispatch queueing."
                     helpFormula="Bin_Count = Σ 1[bin_lo ≤ (t_actual_send − t_target_schedule) × 1000 < bin_hi]"
                     helpAlign="start"
+                    computing={isComputing}
+                    computingLabel="Computing schedule drift…"
                 >
                     <div className="h-44 w-full">
                         <ResponsiveContainer width="100%" height="100%">
@@ -1459,7 +1580,7 @@ export function RequestsTab({ task, telemetry, analysisWindow = 'profiling', onO
                                 <XAxis dataKey="label" tick={AXIS_TICK} stroke="var(--border-color)" />
                                 <YAxis width={52} allowDecimals={false} tick={AXIS_TICK} stroke="var(--border-color)" />
                                 <Tooltip cursor={BAR_TOOLTIP_CURSOR} content={<CountTooltip />} />
-                                <Bar dataKey="count" name="Requests" fill={CHART_SERIES[2]} radius={[6, 6, 0, 0]} maxBarSize={80} isAnimationActive={false} />
+                                <Bar dataKey="count" name="Requests" fill={chartSeries[0]} radius={[6, 6, 0, 0]} maxBarSize={80} isAnimationActive={false} />
                             </BarChart>
                         </ResponsiveContainer>
                     </div>
@@ -1473,6 +1594,9 @@ export function RequestsTab({ task, telemetry, analysisWindow = 'profiling', onO
                 help="Each horizontal row (S1..Sn) is a concurrent execution slot reused as soon as its prior request completes, colored by prompt prefix-cache hit tier (cold <10%, partial 10–70%, warm ≥70%)."
                 helpFormula="Greedy_Slot_Packing([t_arrival, t_complete]);  Tier: Cold < 10%, Partial 10–70%, Warm ≥ 70%"
                 helpAlign="start"
+                zoom={slotLanesData && slotLanesData.items.length > 0 ? swimlaneZoom : undefined}
+                computing={isComputing}
+                computingLabel="Loading request records…"
                 actions={sessions.available && correlation.total_count != null && (
                     <span className="inline-flex items-center gap-1">
                         <Badge tone={Number(correlation.matched_ratio ?? 0) >= 0.8 ? 'success' : 'warning'} size="sm">
@@ -1490,7 +1614,9 @@ export function RequestsTab({ task, telemetry, analysisWindow = 'profiling', onO
                 )}
             >
                 {slotLanesData && slotLanesData.items.length > 0 ? (
-                    <SlotSwimlaneChart slotData={slotLanesData} warmupSeconds={warmupSeconds} />
+                    <SlotSwimlaneChart slotData={slotLanesData} warmupSeconds={warmupSeconds} zoom={swimlaneZoom} />
+                ) : isComputing ? (
+                    <div className="min-h-[160px]" />
                 ) : (
                     <EmptyState
                         icon={<GitBranch className="h-6 w-6" />}
@@ -1508,6 +1634,8 @@ export function RequestsTab({ task, telemetry, analysisWindow = 'profiling', onO
                     help="TTFT P50 and P90 (ms) grouped by input sequence length bucket (<512 to >32K). Steep growth across larger buckets reflects prefill compute scaling and KV allocation cost."
                     helpFormula="Bucket_Pq = Quantile_q(TTFT_ms | Prompt_Tokens ∈ Bucket)  for q ∈ {0.50, 0.90}"
                     helpAlign="start"
+                    computing={isComputing}
+                    computingLabel="Computing latency distributions…"
                 >
                     {promptLengthBuckets.length > 0 ? (
                         <>
@@ -1518,19 +1646,21 @@ export function RequestsTab({ task, telemetry, analysisWindow = 'profiling', onO
                                         <XAxis dataKey="bucket" tick={AXIS_TICK} stroke="var(--border-color)" />
                                         <YAxis width={56} tick={AXIS_TICK} stroke="var(--border-color)" label={{ value: 'ms', angle: -90, position: 'insideLeft', fill: 'var(--text-muted)', fontSize: 10 }} />
                                         <Tooltip cursor={BAR_TOOLTIP_CURSOR} content={<MsTooltip />} />
-                                        <Bar dataKey="p50" name="TTFT P50" fill={CHART_SERIES[0]} radius={[6, 6, 0, 0]} maxBarSize={50} isAnimationActive={false} />
-                                        <Bar dataKey="p90" name="TTFT P90" fill={CHART_SERIES[1]} radius={[6, 6, 0, 0]} maxBarSize={50} isAnimationActive={false} />
+                                        <Bar dataKey="p50" name="TTFT P50" fill={chartSeries[0]} radius={[6, 6, 0, 0]} maxBarSize={50} isAnimationActive={false} />
+                                        <Bar dataKey="p90" name="TTFT P90" fill={chartSeries[1]} radius={[6, 6, 0, 0]} maxBarSize={50} isAnimationActive={false} />
                                     </BarChart>
                                 </ResponsiveContainer>
                             </div>
                             <ChartLegend
                                 className="mt-3"
                                 entries={[
-                                    { label: 'TTFT P50', color: CHART_SERIES[0] },
-                                    { label: 'TTFT P90', color: CHART_SERIES[1] },
+                                    { label: 'TTFT P50', color: chartSeries[0] },
+                                    { label: 'TTFT P90', color: chartSeries[1] },
                                 ]}
                             />
                         </>
+                    ) : isComputing ? (
+                        <div className="min-h-[160px]" />
                     ) : (
                         <EmptyState title="Input sequence length buckets unavailable" message="Per-request input sequence lengths were not available to bucket latency." />
                     )}
@@ -1542,6 +1672,8 @@ export function RequestsTab({ task, telemetry, analysisWindow = 'profiling', onO
                     help="Compares TTFT P50 and P90 (ms) across completed requests grouped by prefix-cache hit tier (Cold < 10%, Partial 10–70%, Warm ≥ 70%), matching Sessions over Time. Lower Warm TTFT confirms effective KV prefix reuse; failed requests without valid TTFT are excluded."
                     helpFormula="Cache_Hit_% = (Matched_Prefix_Tokens / Prompt_Tokens) × 100;  Buckets: Cold < 10%, Partial 10–70%, Warm ≥ 70%  (completed requests)"
                     helpAlign="end"
+                    computing={isComputing}
+                    computingLabel="Computing latency distributions…"
                 >
                     {cacheBuckets.length > 0 ? (
                         <>
@@ -1563,19 +1695,21 @@ export function RequestsTab({ task, telemetry, analysisWindow = 'profiling', onO
                                         />
                                         <YAxis width={56} tick={AXIS_TICK} stroke="var(--border-color)" label={{ value: 'ms', angle: -90, position: 'insideLeft', fill: 'var(--text-muted)', fontSize: 10 }} />
                                         <Tooltip cursor={BAR_TOOLTIP_CURSOR} content={<MsTooltip />} />
-                                        <Bar dataKey="p50" name="TTFT P50" fill={CHART_SERIES[0]} radius={[6, 6, 0, 0]} maxBarSize={50} isAnimationActive={false} />
-                                        <Bar dataKey="p90" name="TTFT P90" fill={CHART_SERIES[2]} radius={[6, 6, 0, 0]} maxBarSize={50} isAnimationActive={false} />
+                                        <Bar dataKey="p50" name="TTFT P50" fill={chartSeries[0]} radius={[6, 6, 0, 0]} maxBarSize={50} isAnimationActive={false} />
+                                        <Bar dataKey="p90" name="TTFT P90" fill={chartSeries[1]} radius={[6, 6, 0, 0]} maxBarSize={50} isAnimationActive={false} />
                                     </BarChart>
                                 </ResponsiveContainer>
                             </div>
                             <ChartLegend
                                 className="mt-3"
                                 entries={[
-                                    { label: 'TTFT P50', color: CHART_SERIES[0] },
-                                    { label: 'TTFT P90', color: CHART_SERIES[2] },
+                                    { label: 'TTFT P50', color: chartSeries[0] },
+                                    { label: 'TTFT P90', color: chartSeries[1] },
                                 ]}
                             />
                         </>
+                    ) : isComputing ? (
+                        <div className="min-h-[160px]" />
                     ) : (
                         <EmptyState
                             title="Prefix cache hit buckets unavailable"
@@ -1594,18 +1728,22 @@ export function RequestsTab({ task, telemetry, analysisWindow = 'profiling', onO
                     data={ttftHeatmap}
                     help="Per-request Time to First Token (ms) plotted by elapsed run time (X-axis) and input sequence length in tokens (Y-axis). Each dot is one request colored by TTFT; warmer dots expose prefill bottlenecks on long prompts or burst intervals."
                     helpFormula="Point_i = (t_i, ISL_i, TTFT_i);  TTFT_i = t_first_token,i − t_request_start,i"
+                    computing={isComputing}
+                    computingLabel="Computing latency distributions…"
                 />
                 <LatencyHeatmap
                     title="TPOT by Time and Output Sequence Length"
                     subtitle={tpotHeatmap?.sequence_length_source === 'requested'
-                        ? 'Per-request TPOT (ms/tok) by elapsed time and requested output sequence length (tokens)'
-                        : 'Per-request TPOT (ms/tok) by elapsed time and output sequence length (tokens)'}
+                        ? 'Per-request TPOT (ms) by elapsed time and requested output sequence length (tokens)'
+                        : 'Per-request TPOT (ms) by elapsed time and output sequence length (tokens)'}
                     metric="TPOT"
                     data={tpotHeatmap}
                     help={tpotHeatmap?.sequence_length_source === 'requested'
-                        ? 'Per-request Time per Output Token (ms/tok) plotted by elapsed run time (X-axis) and requested output sequence length in tokens (Y-axis). Each dot is one request colored by TPOT; warmer dots highlight decode slowdown as target generation length grows.'
-                        : 'Per-request Time per Output Token (ms/tok) plotted by elapsed run time (X-axis) and output sequence length in tokens (Y-axis). Each dot is one request colored by TPOT; warmer dots highlight decode slowdown as active context grows.'}
+                        ? 'Per-request Time per Output Token (ms) plotted by elapsed run time (X-axis) and requested output sequence length in tokens (Y-axis). Each dot is one request colored by TPOT; warmer dots highlight decode slowdown as target generation length grows.'
+                        : 'Per-request Time per Output Token (ms) plotted by elapsed run time (X-axis) and output sequence length in tokens (Y-axis). Each dot is one request colored by TPOT; warmer dots highlight decode slowdown as active context grows.'}
                     helpFormula="Point_i = (t_i, OSL_i, TPOT_i);  TPOT_i = (t_last_token,i − t_first_token,i) / max(1, Output_Tokens_i − 1)"
+                    computing={isComputing}
+                    computingLabel="Computing latency distributions…"
                 />
             </div>
 
@@ -1618,6 +1756,8 @@ export function RequestsTab({ task, telemetry, analysisWindow = 'profiling', onO
                         help="Histogram of conversation turn counts across sessions. Multi-turn sessions increase prefix-cache reuse potential while extending KV-cache residency."
                         helpFormula="Turn_Hist(k) = Count(Sessions with Total_Turns = k)"
                         helpAlign="start"
+                        computing={isComputing}
+                        computingLabel="Loading request records…"
                     >
                         {turnsHistogram.length > 0 ? (
                             <div className="h-52 w-full">
@@ -1639,10 +1779,12 @@ export function RequestsTab({ task, telemetry, analysisWindow = 'profiling', onO
                                             label={{ value: 'Sessions', angle: -90, position: 'insideLeft', fill: 'var(--text-muted)', fontSize: 10 }}
                                         />
                                         <Tooltip cursor={BAR_TOOLTIP_CURSOR} content={<SessionsTooltip />} />
-                                        <Bar dataKey="count" name="Sessions" fill={CHART_SERIES[0]} radius={[6, 6, 0, 0]} maxBarSize={80} isAnimationActive={false} />
+                                        <Bar dataKey="count" name="Sessions" fill={chartSeries[0]} radius={[6, 6, 0, 0]} maxBarSize={80} isAnimationActive={false} />
                                     </BarChart>
                                 </ResponsiveContainer>
                             </div>
+                        ) : isComputing ? (
+                            <div className="min-h-[160px]" />
                         ) : (
                             <EmptyState title="No turn distribution" message="Turn counts were not recorded." />
                         )}
@@ -1654,6 +1796,8 @@ export function RequestsTab({ task, telemetry, analysisWindow = 'profiling', onO
                         help="Distribution of parent-child branching depths across conversation threads. Deeper trees indicate shared history prefixes suited for prefix-aware routing."
                         helpFormula="Depth_Hist(d) = Count(Threads with Max_Branch_Depth = d)"
                         helpAlign="end"
+                        computing={isComputing}
+                        computingLabel="Loading request records…"
                     >
                         {depthHistogram.length > 0 ? (
                             <div className="h-52 w-full">
@@ -1663,10 +1807,12 @@ export function RequestsTab({ task, telemetry, analysisWindow = 'profiling', onO
                                         <XAxis dataKey="label" tick={AXIS_TICK} stroke="var(--border-color)" />
                                         <YAxis width={48} allowDecimals={false} tick={AXIS_TICK} stroke="var(--border-color)" />
                                         <Tooltip cursor={BAR_TOOLTIP_CURSOR} content={<CountTooltip />} />
-                                        <Bar dataKey="count" name="Threads" fill={CHART_SERIES[3]} radius={[6, 6, 0, 0]} maxBarSize={80} isAnimationActive={false} />
+                                        <Bar dataKey="count" name="Threads" fill={chartSeries[0]} radius={[6, 6, 0, 0]} maxBarSize={80} isAnimationActive={false} />
                                     </BarChart>
                                 </ResponsiveContainer>
                             </div>
+                        ) : isComputing ? (
+                            <div className="min-h-[160px]" />
                         ) : (
                             <EmptyState title="No tree depth data" message="Parent chat hierarchy was not present in this trace." />
                         )}
@@ -1677,10 +1823,12 @@ export function RequestsTab({ task, telemetry, analysisWindow = 'profiling', onO
             {/* CDF & Full Percentile Table */}
             <ChartContainer
                 title="Cumulative Distribution Function (CDF)"
-                subtitle={`Interactive percentile distribution (${analysisWindow === 'full' ? 'Full Run' : (hasWindowCdf || !clientSeries.cdf ? 'Profiling Steady-State' : 'Full Run fallback — legacy data')})`}
-                help="Empirical cumulative distribution (%) of requests completing at or below each latency (ms or ms/tok) or schedule drift threshold (ms), with optional SLO reference line. Curves shifted left indicate tighter latency."
+                subtitle={`Interactive percentile distribution (${analysisWindow === 'full' ? 'Full Run' : (isComputing || hasWindowCdf || !clientSeries.cdf ? 'Profiling Steady-State' : 'Full Run fallback — legacy data')})`}
+                help="Empirical cumulative distribution (%) of requests completing at or below each latency (ms) or schedule drift threshold (ms), with optional SLO reference line. Curves shifted left indicate tighter latency."
                 helpFormula="F(x) = (1 / N) Σ 1[x_i ≤ x] × 100%"
                 helpAlign="start"
+                computing={isComputing}
+                computingLabel="Computing latency percentiles…"
                 actions={(
                     <ToggleGroup
                         size="xs"
@@ -1700,16 +1848,18 @@ export function RequestsTab({ task, telemetry, analysisWindow = 'profiling', onO
                         <ResponsiveContainer width="100%" height="100%">
                             <LineChart data={cdfPoints} margin={{ top: 8, right: 16, left: 0, bottom: 8 }}>
                                 <CartesianGrid stroke="var(--border-color)" strokeDasharray="3 3" vertical={false} />
-                                <XAxis dataKey="value" type="number" domain={['dataMin', 'dataMax']} tickFormatter={(v) => `${formatNumber(v)} ${cdfMetric === 'tpot' ? 'ms/tok' : 'ms'}`} tick={AXIS_TICK} stroke="var(--border-color)" />
+                                <XAxis dataKey="value" type="number" domain={['dataMin', 'dataMax']} tickFormatter={(v) => `${formatNumber(v)} ms`} tick={AXIS_TICK} stroke="var(--border-color)" />
                                 <YAxis domain={[0, 100]} width={48} tick={AXIS_TICK} stroke="var(--border-color)" label={{ value: '%', angle: -90, position: 'insideLeft', fill: 'var(--text-muted)', fontSize: 10 }} />
-                                <Tooltip cursor={LINE_TOOLTIP_CURSOR} content={cdfMetric === 'tpot' ? <TpotCdfTooltip /> : <CdfTooltip />} />
+                                <Tooltip cursor={LINE_TOOLTIP_CURSOR} content={<CdfTooltip />} />
                                 {cdfSloMs !== null && (
-                                    <ReferenceLine x={cdfSloMs} stroke={CHART_SERIES[2]} strokeDasharray="4 3" />
+                                    <ReferenceLine x={cdfSloMs} stroke={palette.thresholdStroke} strokeDasharray="4 3" />
                                 )}
-                                <Line type="monotone" dataKey="pct" name="Cumulative %" stroke={CHART_SERIES[0]} strokeWidth={2} dot={sparseDotProp(cdfPoints, 'pct', CHART_SERIES[0])} isAnimationActive={false} />
+                                <Line type="monotone" dataKey="pct" name="Cumulative %" stroke={lineSeries[0]} strokeWidth={2} dot={sparseDotProp(cdfPoints, 'pct', lineSeries[0])} isAnimationActive={false} />
                             </LineChart>
                         </ResponsiveContainer>
                     </div>
+                ) : isComputing ? (
+                    <div className="min-h-[160px]" />
                 ) : (
                     <EmptyState title="CDF unavailable" message="Percentile distribution curve points were not computed for this metric." />
                 )}
@@ -1717,9 +1867,11 @@ export function RequestsTab({ task, telemetry, analysisWindow = 'profiling', onO
 
             <Panel
                 title={`Full Percentile Table · ${analysisWindow === 'full' ? 'Full Run' : 'Profiling Steady-State'}`}
-                help="Complete summary percentiles across the active analysis window for latency (ms or ms/tok), schedule drift (ms), and token counts. Compare P50 to P99/Max to spot tail amplification."
+                help="Complete summary percentiles across the active analysis window for latency (ms), schedule drift (ms), and token counts. Compare P50 to P99/Max to spot tail amplification."
                 helpFormula="Avg = (1/N) Σ x_i;  Pq = Quantile_q(sorted(x));  Min = min(x_i);  Max = max(x_i)"
                 helpAlign="start"
+                computing={isComputing}
+                computingLabel="Computing latency percentiles…"
             >
                 <div className="overflow-x-auto lg:overflow-visible">
                     <table className="w-full text-left text-xs">
@@ -1795,10 +1947,6 @@ export function RequestsTab({ task, telemetry, analysisWindow = 'profiling', onO
                             {percentileRows.map((row) => {
                                 const fmt = (v) => {
                                     if (row.unit === 'ms') return formatMilliseconds(v);
-                                    if (row.unit === 'ms/tok') {
-                                        const msText = formatMilliseconds(v);
-                                        return msText === '—' ? '—' : `${msText}/tok`;
-                                    }
                                     return formatCount(v);
                                 };
                                 return (
@@ -1831,10 +1979,15 @@ export function RequestsTab({ task, telemetry, analysisWindow = 'profiling', onO
 
             {/* Error Breakdown Table & Drill-Down */}
             <Panel
+                id="r-errors"
+                className="scroll-mt-16"
                 title="Error Breakdown & Drill-Down"
+                alerts={sectionAlerts['r-errors']}
                 help="Failed requests grouped by HTTP status code or transport error category. Click a row or Drill down to inspect failing request payloads and timestamps."
                 helpFormula="Total_Errors = Σ Count(Status_Code_or_Error_Category)"
                 helpAlign="start"
+                computing={isComputing}
+                computingLabel="Analyzing request errors…"
                 actions={onOpenErrorInspector && (
                     <Button variant="secondary" size="sm" onClick={() => onOpenErrorInspector('all')}>
                         <Search className="h-3.5 w-3.5" aria-hidden="true" />
@@ -1931,6 +2084,8 @@ export function RequestsTab({ task, telemetry, analysisWindow = 'profiling', onO
                             </tbody>
                         </table>
                     </div>
+                ) : isComputing ? (
+                    <div className="min-h-[160px]" />
                 ) : (
                     <EmptyState
                         icon={<AlertTriangle className="h-6 w-6" />}

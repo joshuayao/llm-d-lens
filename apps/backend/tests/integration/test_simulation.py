@@ -2955,9 +2955,14 @@ def test_ai_analysis_stage_breakdown_protection_and_prompt_terminology(simulatio
     assert "Inference Gateway / EPP" in prompt
     assert "stage_latency_breakdown" in prompt
     assert "Request Stage Latency Breakdown" in prompt
+    assert "Prefill Queue" in prompt
+    assert "Prefill Execution" in prompt
     assert "KV Transfer (NIXL)" in prompt
-    assert "Server TTFT Residual" in prompt
-    assert "Client / Gateway / Network" in prompt
+    assert "Decode First-Token" in prompt
+    assert "Gateway & Routing Overhead" in prompt
+    assert "Decode Generation" in prompt
+    assert "P/D Engine & Gateway TTFT" in prompt
+    assert "Server TTFT Residual" not in prompt
     assert "role_breakdown" in prompt
     assert "reconciliation" in prompt
     assert "strictly additive" in prompt
@@ -3082,28 +3087,39 @@ def test_ai_analysis_stage_breakdown_protection_and_prompt_terminology(simulatio
 
     # Non-finite / bool numbers in persisted stage_latency_breakdown are stripped before serialization
     dirty_slb = {
+        "decomposition_version": 2,
         "available": True,
         "source": "server_telemetry",
+        "pd_offload_ratio": float("nan"),
         "p50": {
             "available": True,
+            "additive": "not_bool",
             "queue_time_ms": float("nan"),
             "prefill_time_ms": True,
-            "decode_first_step_ms": float("nan"),
-            "prefill_engine_overhead_ms": float("inf"),
-            "decode_handoff_overhead_ms": True,
+            "decode_ttft_step_ms": float("nan"),
+            "server_ttft_overrun_ms": float("inf"),
+            "ttft_skew_ms": True,
+            "decode_first_step_ms": 10.0,
+            "prefill_engine_overhead_ms": 20.0,
+            "decode_handoff_overhead_ms": 30.0,
             "decode_time_ms": 500.0,
             "share_of_e2e_pct": {"decode_time": 100.0, "queue_time": float("inf")},
         },
         "peak_window_shift": {"detected": True, "peak_total_ms": float("nan"), "queue_peak_ms": True},
         "series": [
-            {"t": 0.0, "queue_ms": float("nan"), "decode_ms": 500.0},
+            {"t": 0.0, "queue_ms": float("nan"), "decode_ttft_step_ms": float("inf"), "decode_ms": 500.0},
             {"t": float("inf"), "decode_ms": 600.0},
         ],
     }
     compacted_dirty = simulation_service._compact_stage_latency_breakdown(dirty_slb)
     json.dumps(compacted_dirty, allow_nan=False)
+    assert "pd_offload_ratio" not in compacted_dirty
+    assert "additive" not in compacted_dirty["p50"]
     assert "queue_time_ms" not in compacted_dirty["p50"]
     assert "prefill_time_ms" not in compacted_dirty["p50"]
+    assert "decode_ttft_step_ms" not in compacted_dirty["p50"]
+    assert "server_ttft_overrun_ms" not in compacted_dirty["p50"]
+    assert "ttft_skew_ms" not in compacted_dirty["p50"]
     assert "decode_first_step_ms" not in compacted_dirty["p50"]
     assert "prefill_engine_overhead_ms" not in compacted_dirty["p50"]
     assert "decode_handoff_overhead_ms" not in compacted_dirty["p50"]
@@ -3112,64 +3128,110 @@ def test_ai_analysis_stage_breakdown_protection_and_prompt_terminology(simulatio
     assert "queue_peak_ms" not in compacted_dirty["peak_window_shift"]
     assert len(compacted_dirty["time_progression"]) == 2
     assert "queue_ms" not in compacted_dirty["time_progression"][0]
+    assert "decode_ttft_step_ms" not in compacted_dirty["time_progression"][0]
     assert "t" not in compacted_dirty["time_progression"][1]
 
-    # New stage-breakdown fields: kv_transfer_ms, engine_overhead_ms, P/D engine-overhead sub-fields,
+    # v2 stage-breakdown fields: decomposition_version, is_role_separated_pd, pd_offload_ratio,
+    # decode_ttft_step_ms, additive bool, negative ttft_skew_ms, server_ttft_overrun_ms,
     # ttft_unattributed_ms, mean slice gating, caveat, reconciliation, and role_breakdown
     rich_slb = {
+        "decomposition_version": 2,
         "available": True,
         "source": "server_telemetry",
+        "topology_mode": "disaggregated",
+        "is_role_separated_pd": True,
+        "pd_offload_ratio": 0.75,
         "caveat": "Sample caveat",
         "p50": {
             "available": True,
+            "additive": False,
             "epp_scheduling_ms": 0.2,
             "queue_time_ms": 50.0,
-            "kv_transfer_ms": 1150.0,
             "prefill_time_ms": 300.0,
-            "engine_overhead_ms": 40.0,
-            "decode_first_step_ms": 12.5,
-            "prefill_engine_overhead_ms": 17.5,
-            "decode_handoff_overhead_ms": 10.0,
-            "gateway_overhead_ms": 20.0,
+            "kv_transfer_ms": 1150.0,
+            "decode_ttft_step_ms": 42.5,
+            "gateway_overhead_ms": 0.0,
             "ttft_unattributed_ms": 10.0,
             "decode_time_ms": 8000.0,
-            "ttft_stage_ms": 1570.2,
-            "total_stage_ms": 9570.2,
-            "reconciliation": {"client_e2e_ms": 9600.0, "total_stage_ms": 9570.2, "quantile_non_additive": True},
+            "ttft_stage_ms": 1542.7,
+            "total_stage_ms": 9542.7,
+            "client_ttft_ms": 1530.2,
+            "server_ttft_ms": 1542.5,
+            "ttft_skew_ms": -12.5,
+            "server_ttft_overrun_ms": 12.5,
+            "reconciliation": {"client_e2e_ms": 9600.0, "total_stage_ms": 9542.7, "quantile_non_additive": True},
         },
         "mean": {
             "available": True,
             "source": "server_telemetry",
+            "additive": True,
             "kv_transfer_ms": 1200.0,
-            "decode_first_step_ms": 23.585,
-            "prefill_engine_overhead_ms": 403.447,
-            "decode_handoff_overhead_ms": 348.845,
+            "decode_ttft_step_ms": 65.0,
             "decode_time_ms": 8500.0,
-            "reconciliation": {"client_e2e_ms": 10000.0, "total_stage_ms": 9700.0, "quantile_non_additive": False},
+            "ttft_skew_ms": 0.0,
+            "reconciliation": {"client_e2e_ms": 10000.0, "total_stage_ms": 9765.0, "quantile_non_additive": False},
         },
         "role_breakdown": {
             "prefill": {"waiting_mean": 0.0, "running_mean": 2.0},
             "decode": {"queue_raw_p50_ms": 1200.0, "queue_excl_kv_p50_ms": 50.0},
         },
+        "series": [
+            {
+                "t": 0.0,
+                "epp_sched_ms": 0.2,
+                "queue_ms": 50.0,
+                "prefill_ms": 300.0,
+                "kv_transfer_ms": 1150.0,
+                "decode_ttft_step_ms": 42.5,
+                "decode_ms": 8000.0,
+                "decode_ttft_step_p90_ms": 85.0,
+            }
+        ],
     }
     compacted_rich = simulation_service._compact_stage_latency_breakdown(rich_slb)
+    assert compacted_rich["decomposition_version"] == 2
+    assert compacted_rich["is_role_separated_pd"] is True
+    assert compacted_rich["pd_offload_ratio"] == 0.75
     assert compacted_rich["caveat"] == "Sample caveat"
+    assert compacted_rich["p50"]["additive"] is False
     assert compacted_rich["p50"]["kv_transfer_ms"] == 1150.0
-    assert compacted_rich["p50"]["engine_overhead_ms"] == 40.0
-    assert compacted_rich["p50"]["decode_first_step_ms"] == 12.5
-    assert compacted_rich["p50"]["prefill_engine_overhead_ms"] == 17.5
-    assert compacted_rich["p50"]["decode_handoff_overhead_ms"] == 10.0
+    assert compacted_rich["p50"]["decode_ttft_step_ms"] == 42.5
+    assert compacted_rich["p50"]["ttft_skew_ms"] == -12.5
+    assert compacted_rich["p50"]["server_ttft_overrun_ms"] == 12.5
     assert compacted_rich["p50"]["ttft_unattributed_ms"] == 10.0
     assert compacted_rich["p50"]["reconciliation"]["quantile_non_additive"] is True
+    assert compacted_rich["mean"]["additive"] is True
     assert compacted_rich["mean"]["kv_transfer_ms"] == 1200.0
-    assert compacted_rich["mean"]["decode_first_step_ms"] == 23.585
-    assert compacted_rich["mean"]["prefill_engine_overhead_ms"] == 403.447
-    assert compacted_rich["mean"]["decode_handoff_overhead_ms"] == 348.845
+    assert compacted_rich["mean"]["decode_ttft_step_ms"] == 65.0
+    assert "ttft_skew_ms" not in compacted_rich["mean"]  # non-negative skew omitted
     assert compacted_rich["mean"]["reconciliation"]["quantile_non_additive"] is False
     assert compacted_rich["role_breakdown"]["prefill"]["waiting_mean"] == 0.0
     assert compacted_rich["role_breakdown"]["decode"]["queue_excl_kv_p50_ms"] == 50.0
+    assert compacted_rich["time_progression"][0]["decode_ttft_step_ms"] == 42.5
+    assert compacted_rich["time_progression"][0]["decode_ttft_step_p90_ms"] == 85.0
 
-    # mean slice with client_fallback source is omitted from compacted output
+    # Legacy persisted runs preserve finite engine_overhead_ms while dropping deprecated sub-fields
+    legacy_slb = {
+        "available": True,
+        "source": "server_telemetry",
+        "p50": {
+            "available": True,
+            "engine_overhead_ms": 40.0,
+            "decode_first_step_ms": 12.5,
+            "prefill_engine_overhead_ms": 17.5,
+            "decode_handoff_overhead_ms": 10.0,
+            "decode_time_ms": 500.0,
+        },
+    }
+    compacted_legacy = simulation_service._compact_stage_latency_breakdown(legacy_slb)
+    assert compacted_legacy["p50"]["engine_overhead_ms"] == 40.0
+    assert "decode_first_step_ms" not in compacted_legacy["p50"]
+    assert "prefill_engine_overhead_ms" not in compacted_legacy["p50"]
+    assert "decode_handoff_overhead_ms" not in compacted_legacy["p50"]
+
+    # mean slice with pd_pooled_fallback is preserved, while client_fallback is omitted
+    rich_slb["mean"]["source"] = "pd_pooled_fallback"
+    assert "mean" in simulation_service._compact_stage_latency_breakdown(rich_slb)
     rich_slb["mean"]["source"] = "client_fallback"
     assert "mean" not in simulation_service._compact_stage_latency_breakdown(rich_slb)
 

@@ -7,7 +7,7 @@ from datetime import datetime
 from sqlalchemy import func, or_, select
 
 from llm_d_lens.auth.records import UserRecord, utcnow
-from llm_d_lens.db.dao.base import BaseDao
+from llm_d_lens.db.dao.base import BaseDao, invalidate_model_authz_cache
 from llm_d_lens.db.models.user import UserRow
 
 
@@ -63,7 +63,9 @@ class UserDao(BaseDao):
             row.created_at = record.created_at
             session.add(row)
             session.flush()
-            return _to_record(row)
+            created = _to_record(row)
+        invalidate_model_authz_cache()
+        return created
 
     def get(self, user_id: str) -> UserRecord | None:
         with self._read_only() as session:
@@ -105,21 +107,31 @@ class UserDao(BaseDao):
                 raise UserDaoError(f"user not found: {record.id}")
             _apply(row, record)
             session.flush()
-            return _to_record(row)
+            saved = _to_record(row)
+        invalidate_model_authz_cache()
+        return saved
 
     def delete(self, user_id: str) -> None:
+        deleted = False
         with self._transaction() as session:
             row = session.get(UserRow, user_id)
             if row is not None:
                 session.delete(row)
+                deleted = True
+        if deleted:
+            invalidate_model_authz_cache()
 
     def bump_principal_version(self, user_id: str) -> None:
         """Invalidate cached authorization for a user (design section 7.12)."""
+        bumped = False
         with self._transaction() as session:
             row = session.get(UserRow, user_id)
             if row is not None:
                 row.principal_version = (row.principal_version or 1) + 1
                 row.updated_at = utcnow()
+                bumped = True
+        if bumped:
+            invalidate_model_authz_cache()
 
     def mark_login(self, user_id: str, *, when: datetime | None = None) -> None:
         with self._transaction() as session:

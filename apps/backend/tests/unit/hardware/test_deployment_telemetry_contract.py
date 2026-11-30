@@ -197,3 +197,64 @@ def test_source_default_and_nested_runtime_entries_are_discovered(plugin, tmp_pa
     assert set(sources) == {"custom/deep", "vllm-special/other/deep"}
     with pytest.raises(ValueError, match="no generic Kustomize entry point"):
         default_guide_variant(sources, guide="pd-disaggregation", accelerator=plugin.id)
+
+
+def test_preferred_match_on_intel_xpu_filters_sensor_locations_with_absent_label_compat():
+    from llm_d_lens.hardware.models import DeviceMetricSource
+    from llm_d_lens.hardware.telemetry import matches_device_metric_source, scoped_device_query
+    from llm_d_lens.monitoring.profiling.xpu_metrics import xpum_queries
+
+    profile = registry.get_profile("intel-xpu")
+    assert profile is not None and profile.telemetry is not None
+    power_src = profile.telemetry.device_metric_sources["power"]
+    temp_src = profile.telemetry.device_metric_sources["temperature"]
+    assert power_src.preferred_match == {"hw_sensor_location": "card"}
+    assert temp_src.preferred_match == {"hw_sensor_location": "gpu"}
+
+    # Serialization round-trip preserves non-empty preferred_match and omits empty preferred_match.
+    round_trip = HardwareProfile.from_dict(profile.to_dict())
+    assert round_trip.telemetry.device_metric_sources["power"].preferred_match == {"hw_sensor_location": "card"}
+    assert "preferred_match" not in DeviceMetricSource(metric="m").to_dict()
+
+    # PromQL selectors include RE2 alternation matching either preferred value or absent/empty label.
+    assert 'hw_sensor_location=~"card|"' in scoped_device_query(power_src, aggregation="sum")
+    q_map = xpum_queries(profile)
+    assert q_map["gpu_power_watts"] == 'hw_power_watts{hw_sensor_location=~"card|"}'
+    assert q_map["gpu_temperature_celsius"] == 'hw_temperature_celsius{hw_sensor_location=~"gpu|"}'
+
+    # Matcher helper accepts preferred value or missing/empty label, rejects other sensor locations.
+    assert matches_device_metric_source({"hw_sensor_location": "card"}, power_src) is True
+    assert matches_device_metric_source({}, power_src) is True
+    assert matches_device_metric_source({"hw_sensor_location": ""}, power_src) is True
+    assert matches_device_metric_source({"hw_sensor_location": "package"}, power_src) is False
+    assert matches_device_metric_source({"hw_sensor_location": "gpu"}, power_src) is False
+
+    # Live multi-sensor snapshot avoids 4x power overcounting and selects GPU temperature.
+    live_payload = "\n".join(
+        [
+            'hw_power_watts{node="n1",pci_bdf="0000:03:00.0",hw_sensor_location="card"} 48.5',
+            'hw_power_watts{node="n1",pci_bdf="0000:03:00.0",hw_sensor_location="package"} 25.0',
+            'hw_power_watts{node="n1",pci_bdf="0000:03:00.0",hw_sensor_location="gpu"} 0.0',
+            'hw_power_watts{node="n1",pci_bdf="0000:03:00.0",hw_sensor_location="memory"} 0.0',
+            'hw_temperature_celsius{node="n1",pci_bdf="0000:03:00.0",hw_sensor_location="global"} 49.0',
+            'hw_temperature_celsius{node="n1",pci_bdf="0000:03:00.0",hw_sensor_location="gpu"} 54.0',
+            'hw_temperature_celsius{node="n1",pci_bdf="0000:03:00.0",hw_sensor_location="memory"} 44.0',
+            'hw_temperature_celsius{node="n1",pci_bdf="0000:03:00.0",hw_sensor_location="voltage_regulator"} 47.0',
+        ]
+    )
+    parsed_live = parse_device_metrics(live_payload, profile)
+    assert parsed_live is not None and parsed_live["device_count"] == 1
+    assert parsed_live["devices"][0]["power_watts"] == pytest.approx(48.5)
+    assert parsed_live["devices"][0]["temperature_celsius"] == pytest.approx(54.0)
+
+    # Backward compatibility when hw_sensor_location is omitted completely.
+    legacy_payload = "\n".join(
+        [
+            'hw_power_watts{node="n1",pci_bdf="0000:03:00.0"} 42.0',
+            'hw_temperature_celsius{node="n1",pci_bdf="0000:03:00.0"} 51.0',
+        ]
+    )
+    parsed_legacy = parse_device_metrics(legacy_payload, profile)
+    assert parsed_legacy is not None and parsed_legacy["device_count"] == 1
+    assert parsed_legacy["devices"][0]["power_watts"] == pytest.approx(42.0)
+    assert parsed_legacy["devices"][0]["temperature_celsius"] == pytest.approx(51.0)

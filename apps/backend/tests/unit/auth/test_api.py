@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import pytest
+from fastapi import FastAPI, Request
 from fastapi.testclient import TestClient
 
 from llm_d_lens.api.main import app
@@ -1112,3 +1113,222 @@ def test_auth_middleware_skips_validate_on_ext_authz_and_model_tokens_without_in
         )
         assert sibling_resp.status_code == 404
         assert validate_calls == ["real-session-token"]
+
+
+def test_is_ext_authz_path_rejects_traversal_backslash_null_and_encoded_spoofs():
+    from llm_d_lens.auth.context import _is_ext_authz_path, is_ext_authz_path
+
+    assert _is_ext_authz_path is is_ext_authz_path
+    assert is_ext_authz_path("/api/v1/internal/model-gateway/authorize", b"/api/v1/internal/model-gateway/authorize")
+    assert is_ext_authz_path(
+        "/api/v1/internal/model-gateway/authorize/cluster/c1/v1/chat/completions",
+        b"/api/v1/internal/model-gateway/authorize/cluster/c1/v1/chat/completions",
+    )
+
+    for bad_path, bad_raw in (
+        ("/api/v1/internal/model-gateway/authorize/../../users", None),
+        ("/api/v1/internal/model-gateway/authorize/cluster/../users", None),
+        ("/api/v1/internal/model-gateway/authorize\\foo", None),
+        ("/api/v1/internal/model-gateway/authorize\x00/v1/models", None),
+        (
+            "/api/v1/internal/model-gateway/authorize/v1/models",
+            b"/api/v1/internal/model-gateway/authorize/%2e%2e/users",
+        ),
+        (
+            "/api/v1/internal/model-gateway/authorize/v1/models",
+            b"/api/v1/internal/model-gateway/authorize/%2E%2E/users",
+        ),
+        ("/api/v1/internal/model-gateway/authorize/v1/models", b"/api/v1/internal/model-gateway/authorize/%5cfoo"),
+        ("/api/v1/internal/model-gateway/authorize/v1/models", b"/api/v1/internal/model-gateway/authorize/%00foo"),
+        ("/api/v1/internal/model-gateway/authorize/v1/models", b"/api/v1/internal/model-gateway/authorize/\x00foo"),
+        ("/api/v1/internal/model-gateway/authorize/v1/models", b"/api/v1/internal/model-gateway/authorize/../x"),
+    ):
+        assert is_ext_authz_path(bad_path, bad_raw) is False, (bad_path, bad_raw)
+
+
+@pytest.mark.asyncio
+async def test_pure_asgi_auth_middleware_parity_request_id_audit_reset_and_streaming():
+    import httpx
+    from fastapi.responses import StreamingResponse
+
+    from llm_d_lens.auth.context import AuthContextMiddleware, current_audit_context
+
+    mini = FastAPI()
+    mini.add_middleware(AuthContextMiddleware)
+
+    @mini.post("/api/v1/internal/model-gateway/authorize/v1/chat/completions")
+    async def ext_echo(request: Request):
+        assert current_audit_context() is None
+        return {
+            "principal": getattr(request.state, "principal", "unset"),
+            "authMode": getattr(request.state, "auth_mode", None),
+        }
+
+    @mini.get("/api/v1/stream")
+    async def stream_ok():
+        async def gen():
+            yield b"chunk-1\n"
+            yield b"chunk-2\n"
+
+        return StreamingResponse(gen(), media_type="text/plain")
+
+    @mini.get("/api/v1/boom")
+    async def boom():
+        assert current_audit_context() is not None
+        raise RuntimeError("boom")
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=mini, raise_app_exceptions=False),
+        base_url="http://testserver",
+    ) as client:
+        # Empty x-request-id falls back to x-prism-request-id or UUID hex (case-insensitive header).
+        r1 = await client.post(
+            "/api/v1/internal/model-gateway/authorize/v1/chat/completions",
+            headers={"X-Request-Id": "", "X-Prism-Request-Id": "prism-fallback-1"},
+        )
+        assert r1.status_code == 200
+        assert r1.headers.get("x-request-id") == "prism-fallback-1"
+        assert r1.json() == {"principal": None, "authMode": "ext_authz"}
+
+        r2 = await client.post(
+            "/api/v1/internal/model-gateway/authorize/v1/chat/completions",
+            headers={"x-request-id": ""},
+        )
+        assert r2.status_code == 200
+        assert len(r2.headers.get("x-request-id", "")) == 32
+
+        # Streaming responses pass through with x-request-id preserved.
+        r_stream = await client.get("/api/v1/stream", headers={"x-request-id": "stream-req-1"})
+        assert r_stream.status_code == 200
+        assert r_stream.headers.get("x-request-id") == "stream-req-1"
+        assert r_stream.text == "chunk-1\nchunk-2\n"
+
+        # Unhandled exception still resets AuditContext via finally.
+        r_boom = await client.get("/api/v1/boom", headers={"x-request-id": "boom-1"})
+        assert r_boom.status_code == 500
+        assert current_audit_context() is None
+
+
+@pytest.mark.asyncio
+async def test_web_entry_middleware_bypasses_rate_limit_only_for_ext_authz(tmp_path):
+    import httpx
+
+    from llm_d_lens.api.web import WebEntryMiddleware
+
+    mini = FastAPI()
+    mini.add_middleware(WebEntryMiddleware, frontend_dist=tmp_path, rate_limit=2)
+
+    @mini.post("/api/v1/internal/model-gateway/authorize/v1/chat/completions")
+    async def ext_ok():
+        return {"ok": True}
+
+    @mini.get("/api/v1/users")
+    async def users_ok():
+        return {"ok": True}
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=mini, client=("192.0.2.99", 12345)),
+        base_url="http://testserver",
+    ) as client:
+        for _ in range(10):
+            res = await client.post("/api/v1/internal/model-gateway/authorize/v1/chat/completions", json={"m": 1})
+            assert res.status_code == 200
+            assert "ratelimit-limit" not in res.headers
+
+        # Encoded traversal falls closed into WebEntryMiddleware's rate limiter.
+        assert (await client.get("/api/v1/internal/model-gateway/authorize/%2e%2e/users")).status_code == 404
+        assert (await client.get("/api/v1/users")).status_code == 200
+        limited = await client.get("/api/v1/users")
+        assert limited.status_code == 429
+
+
+@pytest.mark.asyncio
+async def test_serving_port_middleware_records_port_and_tls(monkeypatch):
+    from llm_d_lens.api.main import _ServingPortMiddleware
+    from llm_d_lens.infrastructure.network import hostinfo
+
+    monkeypatch.setattr(hostinfo, "_SERVING_PORT", None)
+    monkeypatch.setattr(hostinfo, "_SERVING_TLS", False)
+    called = False
+
+    async def downstream(_scope, _receive, _send):
+        nonlocal called
+        called = True
+
+    mw = _ServingPortMiddleware(downstream)
+    await mw(
+        {"type": "http", "scheme": "https", "server": ("127.0.0.1", 9443)},
+        lambda: None,
+        lambda _msg: None,
+    )
+    assert called is True
+    assert hostinfo.current_serving_port() == 9443
+    assert hostinfo.current_serving_tls() is True
+
+
+def test_resolve_route_permission_ext_authz_fast_path_and_edge_cases():
+    from llm_d_lens.auth.routes import PUBLIC, resolve_route_permission
+
+    assert resolve_route_permission("POST", "/api/v1/internal/model-gateway/authorize") == (True, PUBLIC)
+    assert resolve_route_permission("GET", "/api/v1/internal/model-gateway/authorize/cluster/c1/v1/models") == (
+        True,
+        PUBLIC,
+    )
+    # Trailing slash without rest does not match authorize/{rest:path} (.+)
+    assert resolve_route_permission("POST", "/api/v1/internal/model-gateway/authorize/") == (False, None)
+    assert resolve_route_permission("OPTIONS", "/api/v1/internal/model-gateway/authorize") == (False, None)
+    assert resolve_route_permission("GET", "/api/v1/internal/model-gateway/authorize-evil") == (False, None)
+
+
+@pytest.mark.asyncio
+async def test_ext_authz_fast_paths_skip_when_root_path_non_empty(tmp_path):
+    from llm_d_lens.api.web import WebEntryMiddleware
+    from llm_d_lens.auth.context import AuthContextMiddleware, is_ext_authz_path
+
+    assert (
+        is_ext_authz_path(
+            "/api/v1/internal/model-gateway/authorize",
+            b"/api/v1/internal/model-gateway/authorize",
+            root_path="/sub",
+        )
+        is False
+    )
+
+    seen_scopes: list[dict] = []
+
+    async def downstream(scope, _receive, send):
+        seen_scopes.append(dict(scope))
+        await send({"type": "http.response.start", "status": 200, "headers": [(b"content-type", b"text/plain")]})
+        await send({"type": "http.response.body", "body": b"ok"})
+
+    auth_mw = AuthContextMiddleware(downstream)
+    scope = {
+        "type": "http",
+        "method": "POST",
+        "path": "/api/v1/internal/model-gateway/authorize/v1/chat/completions",
+        "raw_path": b"/api/v1/internal/model-gateway/authorize/v1/chat/completions",
+        "root_path": "/sub",
+        "headers": [],
+        "query_string": b"",
+        "client": ("127.0.0.1", 12345),
+    }
+
+    async def receive():
+        return {"type": "http.request", "body": b"", "more_body": False}
+
+    sent: list[dict] = []
+
+    async def send(msg):
+        sent.append(msg)
+
+    await auth_mw(dict(scope), receive, send)
+    assert seen_scopes[0].get("state", {}).get("auth_mode") is None
+
+    web_mw = WebEntryMiddleware(downstream, frontend_dist=tmp_path, rate_limit=1)
+    sent.clear()
+    await web_mw(dict(scope), receive, send)
+    start_headers = {k.lower(): v for k, v in sent[0]["headers"]}
+    assert b"ratelimit-limit" in start_headers
+    sent.clear()
+    await web_mw(dict(scope), receive, send)
+    assert sent[0]["status"] == 429

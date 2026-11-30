@@ -16,11 +16,13 @@ import React, { useEffect, useMemo, useState } from 'react';
 import {
     Activity,
     AlertTriangle,
+    ArrowUpRight,
     Clock3,
     Cpu,
     Database,
     ExternalLink,
     Gauge,
+    GitBranch,
     Layers,
     Network,
     Pause,
@@ -33,10 +35,13 @@ import {
 import {
     Area,
     AreaChart,
+    Bar,
+    BarChart,
     CartesianGrid,
     ComposedChart,
     Line,
     LineChart,
+    ReferenceArea,
     ReferenceLine,
     ResponsiveContainer,
     Tooltip,
@@ -46,6 +51,7 @@ import {
 import { FlowMap } from '../../../clusters';
 import { cn } from '../../../../shared/lib/cn';
 import {
+    AlertTooltip,
     Badge,
     Button,
     CHART_SERIES,
@@ -56,14 +62,27 @@ import {
     EmptyState,
     HelpTooltip,
     Panel,
+    SIMULATION_DARK_CHART_PALETTE,
     SectionLabel,
     StatCard,
+    TimeAxisZoomControls,
+    TimeAxisZoomViewport,
     ToggleGroup,
+    computeTimeExtent,
+    getSimulationChartPalette,
+    readSimulationTheme,
+    useSimulationChartPalette,
+    useTimeAxisZoom,
+    useTimeAxisZoomMap,
 } from '../../../../shared/ui';
 import {
+    TTFT_BAR_OPACITY_BY_KEY,
+    buildNixlBandwidthView,
     buildRecordedFlowData,
     buildRecordedFlowFrames,
+    buildSimulationSectionAlerts,
     buildStageLatencyView,
+    buildTtftDecompositionView,
     clampPercent,
     displayName,
     effectivePodRole,
@@ -73,6 +92,7 @@ import {
     formatEnergyWh,
     formatMilliseconds,
     formatNumber,
+    formatStageName,
     formatWatts,
     isBenchmarkRunnerPod,
     isFiniteMetricValue,
@@ -80,14 +100,590 @@ import {
     isSafeHttpUrl,
     normalizeStageStackSeries,
     numberAt,
+    resolveDeviceMetric,
+    resolveGatewayAttributionLabel,
+    resolveKvTierCapacityDisplay,
     stageAreaLayers,
 } from '../../model/presentation';
 
 const AXIS_TICK = { fill: 'var(--text-muted)', fontSize: 10 };
+const BAR_TOOLTIP_CURSOR = { fill: 'var(--chart-cursor-fill, rgba(148, 163, 184, 0.10))' };
+const LINE_TOOLTIP_CURSOR = { stroke: 'var(--chart-cursor-stroke, rgba(148, 163, 184, 0.28))' };
 const EMPTY_OBJ = {};
 const PROMPT_CACHE_STACK_KEYS = ['prompt_cached_tps', 'prompt_fresh_tps'];
 const PROMPT_SOURCE_STACK_KEYS = ['prompt_local_cache_tps', 'prompt_external_tps', 'prompt_fresh_tps'];
 const PREFIX_HIT_STACK_KEYS = ['prefix_hit_pct', 'ext_hit_pct', 'recompute_pct', 'cold_new_pct'];
+
+const BUCKET_STATUS_ORDER = ['healthy', 'queueing', 'kv_pressure', 'evicting', 'error'];
+
+const BUCKET_STATUS_STYLE = {
+    healthy: {
+        label: 'Healthy',
+        help: 'Nominal serving bucket with low waiting requests, safe KV cache usage, and zero preemptions.',
+        formula: 'Failed = 0 ∧ sum(rate(vllm:num_preemptions_total[30s])) = 0 ∧ avg(vllm:kv_cache_usage_perc) * 100 < 90% ∧ sum(vllm:num_requests_waiting) = 0',
+        dot: 'bg-emerald-500',
+        bar: 'bg-emerald-500',
+        chip: 'border-emerald-500/30 bg-emerald-500/10 text-emerald-800 dark:text-emerald-200',
+        badgeTone: 'success',
+        bandColor: null,
+        rank: 0,
+    },
+    queueing: {
+        label: 'Queueing',
+        help: 'Requests queued waiting for scheduler admission during this bucket, elevating TTFT.',
+        formula: 'sum(vllm:num_requests_waiting) > 0  (Failed = 0 ∧ Preemptions = 0 ∧ avg(vllm:kv_cache_usage_perc) * 100 < 90%)',
+        dot: 'bg-sky-500',
+        bar: 'bg-sky-500',
+        chip: 'border-sky-500/30 bg-sky-500/10 text-sky-800 dark:text-sky-200',
+        badgeTone: 'info',
+        bandColor: CHART_SERIES[1],
+        rank: 1,
+    },
+    kv_pressure: {
+        label: 'KV Pressure',
+        help: 'High KV cache usage (approaching capacity), risking throttling or admission delays.',
+        formula: 'avg(vllm:kv_cache_usage_perc) * 100 ≥ 90%  (Failed = 0 ∧ Preemptions = 0)',
+        dot: 'bg-amber-500',
+        bar: 'bg-amber-500',
+        chip: 'border-amber-500/35 bg-amber-500/10 text-amber-800 dark:text-amber-200',
+        badgeTone: 'warning',
+        bandColor: CHART_SERIES[2],
+        rank: 2,
+    },
+    evicting: {
+        label: 'Evicting',
+        help: 'KV cache saturation triggered request preemptions or block evictions, forcing costly recomputation.',
+        formula: 'sum(rate(vllm:num_preemptions_total[30s])) > 0  (Failed = 0)',
+        dot: 'bg-red-500',
+        bar: 'bg-red-500',
+        chip: 'border-red-500/35 bg-red-500/10 text-red-800 dark:text-red-200',
+        badgeTone: 'danger',
+        bandColor: CHART_SERIES[4],
+        rank: 3,
+    },
+    error: {
+        label: 'Error',
+        help: 'Severe request failure saturation in this time bucket (≥ 50% bucket failure rate with ≥ 2 failed requests). Isolated request errors are reported separately by count and % of total requests.',
+        formula: 'Failed_Requests ≥ 2 ∧ Bucket_Error_Rate_% ≥ 50%',
+        dot: 'bg-red-600',
+        bar: 'bg-red-600',
+        chip: 'border-red-600/40 bg-red-500/15 text-red-900 dark:text-red-100',
+        badgeTone: 'danger',
+        bandColor: CHART_SERIES[4],
+        rank: 4,
+    },
+};
+
+const ROLE_DISPLAY_NAMES = {
+    prefill: 'Prefill Role',
+    decode: 'Decode Role',
+    worker: 'Aggregated Worker',
+    workers: 'Aggregated Worker',
+    epp: 'EPP Router',
+    client: 'Client',
+};
+
+function toFiniteOrNull(value) {
+    return isFiniteMetricValue(value) ? Number(value) : null;
+}
+
+function roleDisplayLabel(role) {
+    const key = String(role || 'worker').toLowerCase();
+    return ROLE_DISPLAY_NAMES[key] || displayName(role || 'worker');
+}
+
+function resolveBucketFallbackCounts(buckets) {
+    if (!Array.isArray(buckets) || !buckets.length) {
+        return { totalRequests: null, failedRequests: null };
+    }
+    const totalsByRole = new Map();
+    const isFlatList = buckets.some((item) => item && typeof item === 'object' && !item.roles && item.role);
+    const record = (rawRole, cell) => {
+        if (!cell || typeof cell !== 'object') return;
+        const roleKey = String(rawRole || 'worker').toLowerCase();
+        if (!totalsByRole.has(roleKey)) {
+            totalsByRole.set(roleKey, { total: 0, failed: 0, hasTotal: false, hasFailed: false });
+        }
+        const entry = totalsByRole.get(roleKey);
+        const total = toFiniteOrNull(cell.total_requests);
+        const failed = toFiniteOrNull(cell.failed_requests ?? cell.client_failed_requests);
+        if (total !== null) {
+            entry.total += total;
+            entry.hasTotal = true;
+        }
+        if (failed !== null) {
+            entry.failed += failed;
+            entry.hasFailed = true;
+        }
+    };
+    if (isFlatList) {
+        buckets.forEach((cell) => {
+            if (cell && typeof cell === 'object') record(cell.role || 'worker', cell);
+        });
+    } else {
+        buckets.forEach((bucket) => {
+            if (!bucket || typeof bucket !== 'object') return;
+            const rolesMap = bucket.roles && typeof bucket.roles === 'object' ? bucket.roles : {};
+            Object.entries(rolesMap).forEach(([role, cell]) => record(role, cell));
+        });
+    }
+    if (!totalsByRole.size) {
+        return { totalRequests: null, failedRequests: null };
+    }
+    const preferredRoles = ['client', 'epp', 'prefill', 'decode', 'worker', 'workers'];
+    const orderedKeys = [
+        ...preferredRoles.filter((r) => totalsByRole.has(r)),
+        ...[...totalsByRole.keys()].filter((r) => !preferredRoles.includes(r)),
+    ];
+    const totalRole = orderedKeys.find((r) => totalsByRole.get(r).hasTotal);
+    const failedRole = orderedKeys.find((r) => totalsByRole.get(r).hasFailed);
+    return {
+        totalRequests: totalRole ? totalsByRole.get(totalRole).total : null,
+        failedRequests: failedRole ? totalsByRole.get(failedRole).failed : null,
+    };
+}
+
+function resolveRunErrorContext(task, telemetry) {
+    const clientSummary = telemetry?.client_summary ?? EMPTY_OBJ;
+    const summary = telemetry?.summary ?? EMPTY_OBJ;
+    const sessionsSummary = telemetry?.sessions_summary ?? EMPTY_OBJ;
+    const clientSeries = telemetry?.client_series ?? EMPTY_OBJ;
+    const fullWin = clientSeries?.windows?.full ?? clientSeries?.workload?.windows?.full ?? EMPTY_OBJ;
+    const profWin = clientSeries?.windows?.profiling ?? clientSeries?.workload?.windows?.profiling ?? EMPTY_OBJ;
+    const taskSummary = task?.result?.summary ?? task?.summary ?? task?.live_summary ?? EMPTY_OBJ;
+    const bucketFallback = resolveBucketFallbackCounts(telemetry?.forensics?.timeline_buckets);
+
+    const runTotalRequests = firstFinite(
+        clientSummary.total_requests,
+        clientSummary.request_count,
+        clientSummary.requests_total,
+        summary.total_requests,
+        summary.request_count,
+        summary.requests_total,
+        fullWin.total_requests,
+        fullWin.request_count,
+        fullWin.requests_total,
+        fullWin.summary?.counts?.total,
+        profWin.total_requests,
+        profWin.request_count,
+        profWin.requests_total,
+        profWin.summary?.counts?.total,
+        clientSeries.summary?.total_requests,
+        clientSeries.summary?.request_count,
+        clientSeries.total_requests,
+        clientSeries.request_count,
+        sessionsSummary.total_requests,
+        sessionsSummary.request_count,
+        taskSummary.total_requests,
+        taskSummary.request_count,
+        taskSummary.requests_total,
+        bucketFallback.totalRequests,
+    ) ?? 0;
+
+    const runFailedRequests = firstFinite(
+        clientSummary.failed_requests,
+        clientSummary.requests_failed,
+        clientSummary.error_count,
+        summary.failed_requests,
+        summary.requests_failed,
+        summary.error_count,
+        fullWin.failed_requests,
+        fullWin.requests_failed,
+        fullWin.error_count,
+        fullWin.summary?.counts?.failed,
+        profWin.failed_requests,
+        profWin.requests_failed,
+        profWin.error_count,
+        profWin.summary?.counts?.failed,
+        clientSeries.summary?.failed_requests,
+        clientSeries.summary?.error_count,
+        clientSeries.failed_requests,
+        clientSeries.error_summary?.total_errors,
+        sessionsSummary.failed_requests,
+        sessionsSummary.error_count,
+        taskSummary.failed_requests,
+        taskSummary.requests_failed,
+        taskSummary.error_count,
+        bucketFallback.failedRequests,
+    ) ?? 0;
+
+    const runErrorRatePct = runTotalRequests > 0
+        ? (100 * runFailedRequests / runTotalRequests)
+        : (runFailedRequests > 0 ? 100 : 0);
+
+    return { runTotalRequests, runFailedRequests, runErrorRatePct };
+}
+
+function buildRoleSaturationView(forensics, palette = SIMULATION_DARK_CHART_PALETTE, runErrorContext = EMPTY_OBJ) {
+    const buckets = Array.isArray(forensics?.timeline_buckets) ? forensics.timeline_buckets : [];
+    if (!buckets.length) {
+        return { engineRoles: [], eppSummary: null, clientSummary: null, hasData: false };
+    }
+    const runErrorRatePct = toFiniteOrNull(runErrorContext?.runErrorRatePct) ?? 0;
+
+    const byRole = new Map();
+    const pushPoint = (rawRole, bucketIdx, cell, fallbackStart, fallbackEnd, fallbackLabel, fallbackIdx = 0) => {
+        if (!cell || typeof cell !== 'object') return;
+        const roleKey = String(rawRole || 'worker').toLowerCase();
+        const numericIdx = toFiniteOrNull(bucketIdx) ?? fallbackIdx;
+        const start = toFiniteOrNull(cell.start_seconds ?? fallbackStart);
+        const end = toFiniteOrNull(cell.end_seconds ?? fallbackEnd);
+        const hasWindow = start !== null && end !== null;
+        const resolvedStart = hasWindow ? start : numericIdx;
+        const resolvedEnd = hasWindow ? Math.max(start, end) : numericIdx + 1;
+        const t = hasWindow ? (resolvedStart + resolvedEnd) / 2 : numericIdx + 0.5;
+        const label = cell.label
+            || fallbackLabel
+            || (hasWindow ? `${formatNumber(resolvedStart)}–${formatNumber(resolvedEnd)}s` : `B${numericIdx + 1}`);
+
+        let running = toFiniteOrNull(cell.running);
+        let waiting = toFiniteOrNull(cell.waiting);
+        let runningMean = toFiniteOrNull(cell.running_mean);
+        let waitingMean = toFiniteOrNull(cell.waiting_mean);
+        let runningSource = typeof cell.running_source === 'string' && cell.running_source ? cell.running_source : null;
+        const isEngineRole = !['epp', 'client', 'runner'].includes(roleKey);
+        const isLegacyUnversioned = isEngineRole
+            && cell.running_mean == null
+            && cell.waiting_mean == null
+            && cell.running_source == null;
+        if (isLegacyUnversioned) {
+            if (running !== null && running > 0 && running < 1) {
+                runningMean = running;
+                running = Math.ceil(running);
+                runningSource = 'legacy_healed';
+            }
+            if (waiting !== null && waiting > 0 && waiting < 1) {
+                waitingMean = waiting;
+                waiting = Math.ceil(waiting);
+            }
+        }
+        const kvPct = clampPercent(cell.kv_cache_pct ?? cell.kv_pct);
+        const prefixHitPct = clampPercent(cell.prefix_hit_pct ?? cell.prefix_cache_hit_pct);
+        const preemptions = toFiniteOrNull(cell.preemptions) ?? 0;
+        const failed = toFiniteOrNull(cell.failed_requests ?? cell.client_failed_requests) ?? 0;
+        const bucketTotal = cell.total_requests != null ? toFiniteOrNull(cell.total_requests) : null;
+        const explicitBucketErrPct = cell.error_rate_pct != null ? toFiniteOrNull(cell.error_rate_pct) : null;
+        const bucketErrPct = explicitBucketErrPct !== null
+            ? explicitBucketErrPct
+            : (bucketTotal !== null && bucketTotal > 0 ? (100 * failed / bucketTotal) : null);
+
+        const rawStatus = String(cell.state ?? cell.status ?? 'healthy').toLowerCase();
+        let status = BUCKET_STATUS_STYLE[rawStatus] ? rawStatus : 'healthy';
+        if (status === 'error') {
+            let isOutage = false;
+            if (explicitBucketErrPct !== null) {
+                isOutage = failed >= 2 && explicitBucketErrPct >= 50;
+            } else if (bucketTotal !== null && bucketTotal > 0) {
+                isOutage = failed >= 2 && (failed / bucketTotal) >= 0.5;
+            } else {
+                isOutage = failed >= 2 && runErrorRatePct >= 50;
+            }
+            if (!isOutage) {
+                if (roleKey === 'epp' || roleKey === 'client') {
+                    status = 'healthy';
+                } else {
+                    status = preemptions > 0
+                        ? 'evicting'
+                        : (kvPct !== null && kvPct >= 90
+                            ? 'kv_pressure'
+                            : (waiting !== null && waiting > 0 ? 'queueing' : 'healthy'));
+                }
+            }
+        }
+
+        if (!byRole.has(roleKey)) {
+            byRole.set(roleKey, []);
+        }
+        byRole.get(roleKey).push({
+            order: numericIdx,
+            t,
+            start_seconds: resolvedStart,
+            end_seconds: resolvedEnd,
+            label,
+            status,
+            running,
+            waiting,
+            running_mean: runningMean,
+            waiting_mean: waitingMean,
+            running_source: runningSource,
+            kv_pct: kvPct,
+            prefix_hit_pct: prefixHitPct,
+            preemptions,
+            failed_requests: failed,
+            total_requests: bucketTotal,
+            error_rate_pct: bucketErrPct,
+        });
+    };
+
+    const isFlatList = buckets.some((item) => item && typeof item === 'object' && !item.roles && item.role);
+    if (isFlatList) {
+        buckets.forEach((cell, idx) => {
+            if (!cell || typeof cell !== 'object') return;
+            pushPoint(cell.role || 'worker', cell.bucket_index, cell, cell.start_seconds, cell.end_seconds, cell.label, idx);
+        });
+    } else {
+        buckets.forEach((bucket, idx) => {
+            if (!bucket || typeof bucket !== 'object') return;
+            const rolesMap = bucket.roles && typeof bucket.roles === 'object' ? bucket.roles : {};
+            Object.entries(rolesMap).forEach(([role, cell]) => {
+                pushPoint(role, bucket.bucket_index, cell, bucket.start_seconds, bucket.end_seconds, bucket.label, idx);
+            });
+        });
+    }
+
+    if (!byRole.size) {
+        return { engineRoles: [], eppSummary: null, clientSummary: null, hasData: false };
+    }
+
+    const summarizeRole = (roleKey, rawPoints) => {
+        const series = [...rawPoints].sort((a, b) => (a.order - b.order) || (a.start_seconds - b.start_seconds) || (a.t - b.t));
+        const totalBuckets = series.length;
+        const counts = Object.fromEntries(BUCKET_STATUS_ORDER.map((key) => [key, 0]));
+        let peakRunning = null;
+        let peakWaiting = null;
+        let peakKvPct = null;
+        let totalPreemptions = 0;
+        let totalFailed = 0;
+        let worstStatus = 'healthy';
+        let runningSum = 0;
+        let runningCount = 0;
+
+        for (const pt of series) {
+            counts[pt.status] = (counts[pt.status] || 0) + 1;
+            if ((BUCKET_STATUS_STYLE[pt.status]?.rank ?? 0) > (BUCKET_STATUS_STYLE[worstStatus]?.rank ?? 0)) {
+                worstStatus = pt.status;
+            }
+            if (pt.running !== null) {
+                peakRunning = peakRunning === null ? pt.running : Math.max(peakRunning, pt.running);
+            }
+            if (pt.waiting !== null) {
+                peakWaiting = peakWaiting === null ? pt.waiting : Math.max(peakWaiting, pt.waiting);
+            }
+            if (pt.kv_pct !== null) {
+                peakKvPct = peakKvPct === null ? pt.kv_pct : Math.max(peakKvPct, pt.kv_pct);
+            }
+            const meanCandidate = pt.running_mean ?? pt.running;
+            if (meanCandidate !== null) {
+                runningSum += meanCandidate;
+                runningCount += 1;
+            }
+            totalPreemptions += pt.preemptions || 0;
+            totalFailed += pt.failed_requests || 0;
+        }
+
+        const stateBreakdown = BUCKET_STATUS_ORDER.map((key) => ({
+            key,
+            count: counts[key] || 0,
+            pct: totalBuckets > 0 ? ((counts[key] || 0) / totalBuckets) * 100 : 0,
+            meta: BUCKET_STATUS_STYLE[key],
+        }));
+
+        const xMin = Math.min(...series.map((pt) => pt.start_seconds));
+        const rawXMax = Math.max(...series.map((pt) => pt.end_seconds));
+        const xMax = rawXMax > xMin ? rawXMax : xMin + 1;
+
+        const saturationBands = [];
+        for (const pt of series) {
+            if (pt.status === 'healthy') continue;
+            const prev = saturationBands[saturationBands.length - 1];
+            if (prev && prev.status === pt.status && Math.abs(prev.x2 - pt.start_seconds) <= 0.5) {
+                prev.x2 = Math.max(prev.x2, pt.end_seconds);
+            } else {
+                saturationBands.push({
+                    key: `${roleKey}-${pt.status}-${pt.start_seconds}-${saturationBands.length}`,
+                    status: pt.status,
+                    x1: pt.start_seconds,
+                    x2: pt.end_seconds,
+                    color: palette.status[pt.status] || palette.status.kv_pressure,
+                });
+            }
+        }
+        for (const band of saturationBands) {
+            if (band.x2 <= band.x1) {
+                if (band.x1 < xMax) {
+                    band.x2 = Math.min(xMax, band.x1 + 1);
+                } else if (band.x1 > xMin) {
+                    band.x1 = Math.max(xMin, band.x2 - 1);
+                }
+            }
+        }
+
+        const meanRunning = runningCount > 0 ? runningSum / runningCount : null;
+
+        return {
+            role: roleKey,
+            label: roleDisplayLabel(roleKey),
+            series,
+            totalBuckets,
+            xMin,
+            xMax,
+            peakRunning,
+            peakWaiting,
+            peakKvPct,
+            totalPreemptions,
+            totalFailed,
+            meanRunning,
+            worstStatus,
+            stateBreakdown,
+            saturationBands,
+            hasSaturationBands: saturationBands.length > 0,
+            hasRunningSeries: series.some((pt) => pt.running !== null),
+            hasWaitingSeries: series.some((pt) => pt.waiting !== null),
+            hasKvSeries: series.some((pt) => pt.kv_pct !== null),
+        };
+    };
+
+    const preferredEngineOrder = ['prefill', 'decode', 'worker', 'workers'];
+    const engineRoles = [...byRole.entries()]
+        .filter(([roleKey]) => roleKey !== 'epp' && roleKey !== 'client')
+        .sort(([a], [b]) => {
+            const ai = preferredEngineOrder.indexOf(a);
+            const bi = preferredEngineOrder.indexOf(b);
+            if (ai !== -1 && bi !== -1) return ai - bi;
+            if (ai !== -1) return -1;
+            if (bi !== -1) return 1;
+            return a.localeCompare(b);
+        })
+        .map(([roleKey, pts]) => summarizeRole(roleKey, pts));
+
+    const eppSummary = byRole.has('epp') ? summarizeRole('epp', byRole.get('epp')) : null;
+    const clientSummary = byRole.has('client') ? summarizeRole('client', byRole.get('client')) : null;
+
+    return {
+        engineRoles,
+        eppSummary,
+        clientSummary,
+        hasData: engineRoles.length > 0 || Boolean(clientSummary) || Boolean(eppSummary),
+    };
+}
+
+function gatewayStageMetadata(gatewayAttributionMode = null) {
+    const label = resolveGatewayAttributionLabel(gatewayAttributionMode);
+    if (gatewayAttributionMode === 'epp_bounded') {
+        return {
+            label,
+            help: 'Client-to-inference-gateway network, TLS handshake, external AuthZ, and gateway proxy hops outside EPP Request TTFT.',
+            formula: 'External_Gateway_AuthZ_Network = max(0, Client_TTFT − max(llm_d_epp_request_ttft_seconds{streaming="true"} * 1000, Measured_Stage_Sum))',
+        };
+    }
+    if (gatewayAttributionMode === 'unbounded_residual') {
+        return {
+            label,
+            help: 'Unbounded client-to-engine residual bundling external network, TLS, AuthZ, gateway, EPP processing, Prefill HTTP overhead, and in-cluster routing sidecar hops because EPP Request TTFT was not collected.',
+            formula: 'Ingress_AuthZ_Proxy_Residual = max(0, Client_TTFT − Measured_Stage_Sum)',
+        };
+    }
+    return {
+        label,
+        help: 'External network, TLS, Inference Gateway, and routing sidecar hops outside the serving engines.',
+        formula: 'Gateway_Routing_Overhead = max(0, Client_TTFT − Measured_Stage_Sum)',
+    };
+}
+
+const SERVER_STAGE_PILL_META = [
+    {
+        key: 'epp_processing',
+        msKey: 'epp_processing_ms',
+        label: 'EPP Processing',
+        eppMode: 'epp_processing',
+        hasTtftShare: true,
+        help: 'Total Endpoint Picker (EPP) request processing duration before backend dispatch (including token rendering, scheduling decision, and request framing).',
+        formula: 'EPP_Processing = llm_d_epp_request_processing_duration_seconds * 1000  (render + scheduler)',
+    },
+    {
+        key: 'epp_scheduling',
+        msKey: 'epp_scheduling_ms',
+        label: 'EPP Scheduling',
+        eppMode: 'epp_scheduling',
+        hasTtftShare: true,
+        help: 'Endpoint Picker (EPP) routing and scheduling decision latency before backend dispatch.',
+        formula: 'EPP_Scheduling = llm_d_epp_scheduler_e2e_duration_seconds * 1000',
+    },
+    {
+        key: 'queue_time',
+        msKey: 'queue_time_ms',
+        label: 'Queue Wait',
+        pdLabel: 'Prefill Queue',
+        hasTtftShare: true,
+        help: 'Time requests waited in the serving engine scheduler queue before prompt execution began (bounded by engine TTFT).',
+        pdHelp: 'Time offloaded requests waited in the Prefill engine scheduler queue before prompt execution began (scaled by α in Mean).',
+        formula: 'Queue_Wait = min(vllm:request_queue_time_seconds * 1000, vllm:time_to_first_token_seconds * 1000)',
+        pdFormula: 'Prefill_Queue = min(α · vllm:request_queue_time_seconds{role="prefill"} * 1000, α · vllm:time_to_first_token_seconds{role="prefill"} * 1000)',
+    },
+    {
+        key: 'prefill_time',
+        msKey: 'prefill_time_ms',
+        label: 'Prefill Execution',
+        hasTtftShare: true,
+        help: 'Serving engine prompt prefill computation up to first token generation (or KV handoff in disaggregated P/D).',
+        pdHelp: 'Prefill worker prompt computation duration after Prefill Queue (scaled by α in Mean).',
+        formula: 'Prefill_Execution = min(vllm:request_prefill_time_seconds * 1000, max(0, vllm:time_to_first_token_seconds * 1000 − Queue_Wait))',
+        pdFormula: 'Prefill_Execution = min(α · vllm:request_prefill_time_seconds{role="prefill"} * 1000, max(0, α · P_TTFT − Prefill_Queue))',
+    },
+    {
+        key: 'prefill_api_overhead',
+        msKey: 'prefill_api_overhead_ms',
+        label: 'Engine API & Tokenization',
+        pdLabel: 'Prefill API & HTTP Overhead',
+        hasTtftShare: true,
+        help: 'Serving engine API server, request parsing, and tokenization overhead inside engine TTFT outside scheduler queue and prompt compute.',
+        pdHelp: 'Prefill pod HTTP/ASGI server, IPC parsing, and tokenization overhead between pod ingress and prompt execution (scaled by α in Mean).',
+        formula: 'Engine_API_Tokenization = max(0, vllm:time_to_first_token_seconds * 1000 − Queue_Wait − Prefill_Execution)',
+        pdFormula: 'Prefill_API_HTTP_Overhead = max(0, α · max(http_request_duration_seconds{handler=~"/v1/(chat/)?completions"}, vllm:time_to_first_token_seconds) * 1000 − Prefill_Queue − Prefill_Execution)',
+    },
+    {
+        key: 'in_cluster_routing',
+        msKey: 'in_cluster_routing_ms',
+        label: 'In-Cluster Routing',
+        pdLabel: 'In-Cluster P/D Routing & Sidecar',
+        hasTtftShare: true,
+        help: 'In-cluster gateway-to-EPP-to-engine network and routing hop latency inside EPP Request TTFT.',
+        pdHelp: 'In-cluster proxy, P/D routing sidecar, and pod-to-pod network hop latency inside EPP Request TTFT after subtracting EPP, Prefill, KV Transfer, and Decode First-Token.',
+        formula: 'In_Cluster_Routing = max(0, llm_d_epp_request_ttft_seconds{streaming="true"} * 1000 − (EPP_Stage + Queue_Wait + Prefill_Execution + Engine_API_Tokenization))',
+        pdFormula: 'In_Cluster_PD_Routing_Sidecar = max(0, llm_d_epp_request_ttft_seconds{streaming="true"} * 1000 − (EPP_Stage + Prefill_Queue + Prefill_Execution + Prefill_API_HTTP_Overhead + KV_Transfer + Decode_First_Token))',
+    },
+    {
+        key: 'kv_transfer',
+        msKey: 'kv_transfer_ms',
+        label: 'KV Transfer (NIXL)',
+        hasTtftShare: true,
+        help: 'Disaggregated Prefill-to-Decode KV cache transfer duration over NIXL inside Decode pod TTFT (scaled by α in Mean).',
+        formula: 'KV_Transfer = min(α · vllm:nixl_xfer_time_seconds * 1000, vllm:time_to_first_token_seconds{role="decode"} * 1000)',
+    },
+    {
+        key: 'decode_ttft_step',
+        msKey: 'decode_ttft_step_ms',
+        label: 'Decode First-Token',
+        hasTtftShare: true,
+        help: 'Decode worker admission wait (excluding NIXL transfer), first-token forward step, sampling, and first SSE chunk emission.',
+        formula: 'Decode_First_Token = max(0, vllm:time_to_first_token_seconds{role="decode"} * 1000 − KV_Transfer)',
+    },
+    {
+        key: 'engine_overhead',
+        msKey: 'engine_overhead_ms',
+        label: 'Legacy Server Residual',
+        hasTtftShare: true,
+        legacyOnly: true,
+        help: 'Read-only server TTFT residual from a legacy run recorded before v2 stage decomposition.',
+        formula: 'Legacy_Server_Residual = Server_TTFT_Accounted − Measured_Sub_Stages',
+    },
+    {
+        key: 'gateway_overhead',
+        msKey: 'gateway_overhead_ms',
+        label: 'Gateway & Routing Overhead',
+        hasTtftShare: true,
+        help: 'External network, TLS, Inference Gateway, and routing sidecar hops outside the serving engines.',
+        formula: 'Gateway_Routing_Overhead = max(0, Client_TTFT − Measured_Stage_Sum)',
+    },
+    {
+        key: 'decode_time',
+        msKey: 'decode_time_ms',
+        label: 'Decode Generation',
+        hasTtftShare: false,
+        help: 'Serving engine token decode generation duration from first token to final token.',
+        formula: 'Decode_Generation = vllm:request_decode_time_seconds * 1000',
+    },
+];
 
 function formatMsAxisTick(value) {
     if (value === null || value === undefined || value === '' || typeof value === 'boolean') return '';
@@ -344,11 +940,6 @@ function sparseDotProp(data, dataKey, color) {
     };
 }
 
-function formatMsPerTok(value) {
-    const formatted = formatMilliseconds(value);
-    return formatted === '—' ? '—' : `${formatted}/tok`;
-}
-
 function buildSeriesTooltip(unit, { showTotal = false } = {}) {
     return function ServingTooltip({ active, payload, label }) {
         if (!active || !payload?.length) return null;
@@ -363,8 +954,8 @@ function buildSeriesTooltip(unit, { showTotal = false } = {}) {
             rows.push(item);
         }
         if (!rows.length) return null;
-        const formatVal = (val) => (unit === 'ms' || unit === 'ms/tok' ? formatMilliseconds(val) : formatNumber(val));
-        const unitSuffix = unit === 'ms' ? '' : unit === 'ms/tok' ? '/tok' : ` ${unit}`;
+        const formatVal = (val) => (unit === 'ms' ? formatMilliseconds(val) : formatNumber(val));
+        const unitSuffix = unit === 'ms' ? '' : ` ${unit}`;
         const total = showTotal
             ? rows.reduce((sum, item) => sum + Number(item.value), 0)
             : null;
@@ -441,55 +1032,30 @@ function OffloadTierUsageTooltip({ active, payload, label }) {
     );
 }
 
-function OffloadTooltip({ active, payload, label }) {
-    if (!active || !payload?.length) return null;
-    const rows = [];
-    const seen = new Set();
-    for (const item of payload) {
-        if (!item?.dataKey || !isFiniteMetricValue(item.value)) continue;
-        if (seen.has(item.dataKey)) continue;
-        seen.add(item.dataKey);
-        rows.push(item);
-    }
-    if (!rows.length) return null;
-    return (
-        <ChartTooltip title={`Elapsed ${formatNumber(label)} s`}>
-            {rows.map((item) => (
-                <ChartTooltipRow
-                    key={item.dataKey}
-                    color={item.color}
-                    label={item.name}
-                    value={formatNumber(item.value)}
-                    unit=" MiB/s"
-                />
-            ))}
-        </ChartTooltip>
-    );
-}
-
-function KvTierTooltip({ active, payload, label }) {
+function KvTierTooltip({ active, payload, label, palette = getSimulationChartPalette(readSimulationTheme()) }) {
     if (!active || !payload?.length) return null;
     const row = payload[0]?.payload;
     if (!row) return null;
+    const chartSeries = palette.series;
     const tiers = [
         {
             key: 'hbm',
             label: 'HBM',
-            color: CHART_SERIES[2],
+            color: chartSeries[0],
             share: row.hbm_share_pct,
             usage: row.kv_pct,
         },
         {
             key: 'host',
             label: 'Host Memory',
-            color: CHART_SERIES[1],
+            color: chartSeries[1],
             share: row.host_share_pct,
             usage: row.cpu_kv_pct,
         },
         {
             key: 'nvme',
             label: 'NVMe',
-            color: CHART_SERIES[0],
+            color: chartSeries[2],
             share: row.nvme_share_pct,
             usage: row.disk_kv_pct,
         },
@@ -519,12 +1085,177 @@ const ReqTooltip = buildSeriesTooltip('req');
 const PctTooltip = buildSeriesTooltip('%');
 const StackedPctTooltip = buildSeriesTooltip('%', { showTotal: true });
 const MsTooltip = buildSeriesTooltip('ms');
-const MsPerTokTooltip = buildSeriesTooltip('ms/tok');
 const StackedMsTooltip = buildSeriesTooltip('ms', { showTotal: true });
 const RatePerSecTooltip = buildSeriesTooltip('/s');
 const BlocksPerMinTooltip = buildSeriesTooltip('blocks/min');
 const SecTooltip = buildSeriesTooltip('s');
 const WattsTooltip = buildSeriesTooltip('W');
+
+function MsStackTooltip({ active, payload, label, barDefs }) {
+    if (!active || !payload?.length) return null;
+    const rows = payload.filter((item) => item?.dataKey && isFiniteMetricValue(item.value));
+    if (!rows.length) return null;
+    const rowData = rows[0]?.payload || {};
+    const category = label ?? rowData.stat ?? '';
+    const title = category && category !== 'TTFT' ? `TTFT (${category})` : String(category);
+    const total = rows.reduce((sum, item) => sum + Number(item.value), 0);
+    const positiveRows = rows.filter((item) => Number(item.value) > 0);
+    const baseRows = positiveRows.length > 0 ? positiveRows : rows;
+    const barDefsByKey = new Map();
+    const barOrderByKey = new Map();
+    if (Array.isArray(barDefs)) {
+        barDefs.forEach((bar, idx) => {
+            if (!bar?.key) return;
+            barDefsByKey.set(bar.key, bar);
+            barOrderByKey.set(bar.key, idx);
+        });
+    }
+    const displayRows = barOrderByKey.size > 0
+        ? [...baseRows].sort((a, b) => {
+            const ai = barOrderByKey.has(a.dataKey) ? barOrderByKey.get(a.dataKey) : Number.MAX_SAFE_INTEGER;
+            const bi = barOrderByKey.has(b.dataKey) ? barOrderByKey.get(b.dataKey) : Number.MAX_SAFE_INTEGER;
+            return ai - bi;
+        })
+        : baseRows;
+    const hasSkew = isFiniteMetricValue(rowData.ttft_skew_ms) && Number(rowData.ttft_skew_ms) < 0;
+    return (
+        <ChartTooltip title={title}>
+            {displayRows.map((item) => {
+                const barDef = barDefsByKey.get(item.dataKey);
+                return (
+                    <ChartTooltipRow
+                        key={item.dataKey}
+                        color={barDef?.color ?? item.fill ?? item.color}
+                        opacity={barDef?.opacity ?? item.fillOpacity ?? TTFT_BAR_OPACITY_BY_KEY[item.dataKey] ?? 1}
+                        label={barDef?.label ?? item.name}
+                        value={formatMilliseconds(item.value)}
+                    />
+                );
+            })}
+            <div className="mt-1 border-t border-theme-border pt-1 space-y-0.5">
+                <ChartTooltipRow label={hasSkew ? 'Stages Sum' : 'Total'} value={formatMilliseconds(total)} />
+                {hasSkew && isFiniteMetricValue(rowData.client_ttft_ms) && (
+                    <ChartTooltipRow label="Client TTFT" value={formatMilliseconds(rowData.client_ttft_ms)} />
+                )}
+                {hasSkew && (
+                    <ChartTooltipRow label="Scrape Skew" value={formatMilliseconds(rowData.ttft_skew_ms)} />
+                )}
+            </div>
+            {rowData.slice_note && (
+                <p className="mt-1.5 max-w-[260px] whitespace-normal text-[10px] leading-snug text-theme-muted">
+                    {rowData.slice_note}
+                </p>
+            )}
+        </ChartTooltip>
+    );
+}
+
+function TokenRateTooltip({ active, payload, label }) {
+    if (!active || !payload?.length) return null;
+    const rows = payload.filter((item) => item?.dataKey && isFiniteMetricValue(item.value));
+    if (!rows.length) return null;
+    const category = label ?? rows[0]?.payload?.category ?? '';
+    return (
+        <ChartTooltip title={String(category)}>
+            {rows.map((item) => (
+                <ChartTooltipRow key={item.dataKey} color={item.color} label={item.name} value={formatNumber(item.value)} unit=" tok/s" />
+            ))}
+        </ChartTooltip>
+    );
+}
+
+function PodLoadTooltip({ active, payload, label }) {
+    if (!active || !payload?.length) return null;
+    const rows = payload.filter((item) => item?.dataKey && isFiniteMetricValue(item.value));
+    if (!rows.length) return null;
+    const category = label ?? rows[0]?.payload?.pod ?? '';
+    return (
+        <ChartTooltip title={String(category)}>
+            {rows.map((item) => (
+                <ChartTooltipRow key={item.dataKey} color={item.color} label={item.name} value={formatNumber(item.value)} />
+            ))}
+        </ChartTooltip>
+    );
+}
+
+function formatBucketFailureValue(point) {
+    const failed = Number(point?.failed_requests ?? 0);
+    const total = toFiniteOrNull(point?.total_requests);
+    if (total !== null && total > 0) {
+        const pct = toFiniteOrNull(point?.error_rate_pct) ?? ((100 * failed) / total);
+        return `${formatCount(failed)} / ${formatCount(total)} (${pct.toFixed(2)}%)`;
+    }
+    return formatCount(failed);
+}
+
+function RoleSaturationTooltip({ active, payload, label, palette = getSimulationChartPalette(readSimulationTheme()) }) {
+    if (!active || !payload?.length) return null;
+    const point = payload[0]?.payload;
+    if (!point) return null;
+    const chartSeries = palette.series;
+    const lineSeries = palette.lineSeries;
+    const statusMeta = BUCKET_STATUS_STYLE[point.status] || BUCKET_STATUS_STYLE.healthy;
+    const title = point.label || `Elapsed ${formatNumber(label)} s`;
+    const showAvgActive = isFiniteMetricValue(point.running)
+        && isFiniteMetricValue(point.running_mean)
+        && Math.abs(point.running - point.running_mean) >= 0.05;
+    const showAvgWaiting = isFiniteMetricValue(point.waiting)
+        && isFiniteMetricValue(point.waiting_mean)
+        && Math.abs(point.waiting - point.waiting_mean) >= 0.05;
+    const peakSourceLabel = point.running_source === 'counter_reconciled'
+        ? 'Server counter lower bound'
+        : (point.running_source === 'burst_reconciled' ? 'Arrival burst × server duration' : null);
+    return (
+        <ChartTooltip title={title}>
+            <ChartTooltipRow label="Status" value={statusMeta.label} />
+            {isFiniteMetricValue(point.running) && (
+                <ChartTooltipRow color={chartSeries[0]} label="Peak Running" value={formatNumber(point.running)} />
+            )}
+            {showAvgActive && (
+                <ChartTooltipRow label="Avg Active" value={formatNumber(point.running_mean)} />
+            )}
+            {isFiniteMetricValue(point.waiting) && (
+                <ChartTooltipRow color={chartSeries[1]} label="Peak Waiting" value={formatNumber(point.waiting)} />
+            )}
+            {showAvgWaiting && (
+                <ChartTooltipRow label="Avg Waiting" value={formatNumber(point.waiting_mean)} />
+            )}
+            {peakSourceLabel && (
+                <ChartTooltipRow label="Peak Source" value={peakSourceLabel} />
+            )}
+            {isFiniteMetricValue(point.kv_pct) && (
+                <ChartTooltipRow color={lineSeries[2]} label="KV Cache Usage (%)" value={formatNumber(point.kv_pct)} unit="%" />
+            )}
+            {isFiniteMetricValue(point.prefix_hit_pct) && (
+                <ChartTooltipRow label="Prefix Cache Hit Rate (%)" value={formatNumber(point.prefix_hit_pct)} unit="%" />
+            )}
+            {isFiniteMetricValue(point.preemptions) && (
+                <ChartTooltipRow label="Preemptions" value={formatCount(point.preemptions)} />
+            )}
+            {point.failed_requests > 0 && (
+                <ChartTooltipRow label="Client Failed in Bucket" value={formatBucketFailureValue(point)} />
+            )}
+        </ChartTooltip>
+    );
+}
+
+function ClientSaturationTooltip({ active, payload, label, palette = getSimulationChartPalette(readSimulationTheme()) }) {
+    if (!active || !payload?.length) return null;
+    const point = payload[0]?.payload;
+    if (!point) return null;
+    const statusMeta = BUCKET_STATUS_STYLE[point.status] || BUCKET_STATUS_STYLE.healthy;
+    const title = point.label || `Elapsed ${formatNumber(label)} s`;
+    return (
+        <ChartTooltip title={title}>
+            <ChartTooltipRow label="Status" value={statusMeta.label} />
+            <ChartTooltipRow
+                color={palette.status.error}
+                label="Client Failed in Bucket"
+                value={(point.failed_requests ?? 0) > 0 ? formatBucketFailureValue(point) : formatCount(0)}
+            />
+        </ChartTooltip>
+    );
+}
 
 const NON_SERVING_ROLES = new Set(['epp', 'router', 'gateway', 'client', 'runner', 'benchmark']);
 
@@ -1239,7 +1970,24 @@ function ProportionalStackedBar({
     );
 }
 
-export function ServingTab({ task = null, telemetry, scrollAnchor = null }) {
+export function ServingTab({
+    task = null,
+    telemetry,
+    analysisWindow = 'profiling',
+    computing = false,
+    telemetryLoading = false,
+    scrollAnchor = null,
+    onSelectTab = null,
+}) {
+    const isComputing = Boolean(computing || telemetryLoading);
+    const sectionAlerts = useMemo(
+        () => (isComputing ? {} : buildSimulationSectionAlerts(task, telemetry, analysisWindow)),
+        [isComputing, task, telemetry, analysisWindow],
+    );
+    const palette = useSimulationChartPalette();
+    const chartSeries = palette.series;
+    const lineSeries = palette.lineSeries;
+    const isLight = palette.theme === 'light';
     const [activeCategory, setActiveCategory] = useState('all');
     const [flowMetric, setFlowMetric] = useState('request');
     const [flowMode, setFlowMode] = useState('replay');
@@ -1248,12 +1996,13 @@ export function ServingTab({ task = null, telemetry, scrollAnchor = null }) {
     const [selectedFrameIndex, setSelectedFrameIndex] = useState(null);
     const [serverLatencyMode, setServerLatencyMode] = useState('ttft');
     const [stageQuantile, setStageQuantile] = useState('p50');
+    const [stageSummaryStat, setStageSummaryStat] = useState(null);
     const [kvTierMode, setKvTierMode] = useState('share');
     const [prevScrollAnchor, setPrevScrollAnchor] = useState(scrollAnchor);
 
     if (scrollAnchor !== prevScrollAnchor) {
         setPrevScrollAnchor(scrollAnchor);
-        if (scrollAnchor === 's-latency') {
+        if (scrollAnchor) {
             setActiveCategory('all');
         }
     }
@@ -1267,11 +2016,18 @@ export function ServingTab({ task = null, telemetry, scrollAnchor = null }) {
         || hwProfile?.metric_group
         || hwProfile?.display_name
         || 'Accelerator';
+    const devicePowerAggExpr = resolveDeviceMetric(serverTelemetry, 'power', { aggregated: true });
+    const deviceUtilAggExpr = resolveDeviceMetric(serverTelemetry, 'utilization', { aggregated: true });
+    const deviceFbUsedAggExpr = resolveDeviceMetric(serverTelemetry, 'framebuffer_used', { aggregated: true });
+    const deviceVramAggExpr = resolveDeviceMetric(serverTelemetry, 'vram', { aggregated: true });
+    const deviceMemBwAggExpr = resolveDeviceMetric(serverTelemetry, 'memory_bandwidth_utilization', { aggregated: true });
+    const deviceTempAggExpr = resolveDeviceMetric(serverTelemetry, 'temperature', { aggregated: true });
 
     const categories = useMemo(() => ([
         { id: 'all', label: 'All' },
         { id: 'flow', label: 'Topology & Replay' },
         { id: 'latency', label: 'Latency' },
+        { id: 'saturation', label: 'Saturation' },
         { id: 'engine', label: 'Engine · vLLM' },
         { id: 'load', label: 'Load' },
         { id: 'cache', label: 'KV Cache' },
@@ -1346,6 +2102,7 @@ export function ServingTab({ task = null, telemetry, scrollAnchor = null }) {
     const nvmeCapBytes = positiveFinite(cacheConfig.nvme_capacity_bytes, cacheConfig.disk_capacity_bytes);
     const hbmCapTokens = positiveFinite(cacheConfig.hbm_capacity_tokens);
     const cpuCapTokens = positiveFinite(cacheConfig.cpu_capacity_tokens);
+    const nvmeCapTokens = positiveFinite(cacheConfig.nvme_capacity_tokens, cacheConfig.disk_capacity_tokens);
 
     const summary = serverTelemetry?.summary || EMPTY_OBJ;
     const router = serverTelemetry?.router || EMPTY_OBJ;
@@ -1611,7 +2368,7 @@ export function ServingTab({ task = null, telemetry, scrollAnchor = null }) {
         const hasAnyPositiveCpuUsage = basePoints.some((pt) => pt.cpu_kv_pct !== null && pt.cpu_kv_pct > 0);
         const hasAnyPositiveDiskUsage = basePoints.some((pt) => pt.disk_kv_pct !== null && pt.disk_kv_pct > 0);
         const isHostConfigured = Boolean(cacheConfig.host_kv_configured || cpuCapBytes || cpuCapTokens || hasAnyPositiveCpuUsage);
-        const isNvmeConfigured = Boolean(cacheConfig.nvme_kv_configured || nvmeCapBytes || hasAnyPositiveDiskUsage);
+        const isNvmeConfigured = Boolean(cacheConfig.nvme_kv_configured || nvmeCapBytes || nvmeCapTokens || hasAnyPositiveDiskUsage);
 
         const enrichedPoints = basePoints.map((pt) => {
             const hasAnyTierSample = pt.kv_pct !== null || pt.cpu_kv_pct !== null || pt.disk_kv_pct !== null;
@@ -1718,6 +2475,7 @@ export function ServingTab({ task = null, telemetry, scrollAnchor = null }) {
         nvmeCapBytes,
         hbmCapTokens,
         cpuCapTokens,
+        nvmeCapTokens,
         isDisaggregated,
         isPdCanonical,
         prefillLocalCacheShare,
@@ -1739,8 +2497,11 @@ export function ServingTab({ task = null, telemetry, scrollAnchor = null }) {
         [stageView.isLegacyPooledPd, forensics, serverTelemetry],
     );
     const stageLayers = useMemo(
-        () => stageAreaLayers(stageView.source, stageView.hasKvTransfer),
-        [stageView.source, stageView.hasKvTransfer],
+        () => stageAreaLayers(stageView.source, stageView.hasKvTransfer, {
+            hasDecodeFirstToken: stageView.hasDecodeFirstToken,
+            isRoleSeparatedPd: stageView.isRoleSeparatedPd,
+        }),
+        [stageView.source, stageView.hasKvTransfer, stageView.hasDecodeFirstToken, stageView.isRoleSeparatedPd],
     );
     const activeStageKeys = useMemo(() => stageLayers.map((layer) => layer.key), [stageLayers]);
 
@@ -2162,10 +2923,29 @@ export function ServingTab({ task = null, telemetry, scrollAnchor = null }) {
         'kv_offload_lookup_latency_p95_ms',
     ]);
     const nixlBytesRate = numberAt(summary, ['nixl_transfer_bytes_per_second.mean']);
+    const nixlBytesPeak = numberAt(summary, ['nixl_transfer_bytes_per_second.max']);
     const nixlP95Ms = numberAt(summary, ['nixl_transfer_latency_p95_ms.mean']);
     const nixlFailed = numberAt(summary, ['nixl_failed_transfer_rate_rps.mean', 'nixl_num_failed_transfers', 'nixl_failed_transfers_total.max']);
+    const nixlExpired = numberAt(summary, ['nixl_expired_request_rate_rps.mean', 'nixl_expired_requests_total.max']);
+    const nixlFailedNotif = numberAt(summary, ['nixl_failed_notification_rate_rps.mean', 'nixl_failed_notifications_total.max']);
+    const nixlView = useMemo(
+        () => buildNixlBandwidthView({ forensics: telemetry?.forensics, telemetry, analysisWindow }),
+        [telemetry, analysisWindow],
+    );
+    const nixlSummary = nixlView.summary || EMPTY_OBJ;
+    const nixlAggMeanGbps = nixlSummary.agg_bw_mean_gbps ?? (nixlBytesRate !== null ? (nixlBytesRate * 8) / 1e9 : null);
+    const nixlAggPeakGbps = nixlSummary.agg_bw_max_gbps ?? (nixlBytesPeak !== null ? (nixlBytesPeak * 8) / 1e9 : null);
+    const nixlEffectiveBwGbps = nixlSummary.effective_bw_gbps ?? null;
+    const nixlAvgPayloadMb = nixlSummary.avg_payload_mb ?? null;
+    const nixlExpiredDisplay = nixlSummary.expired_requests_total ?? nixlExpired;
+    const nixlFailedNotifDisplay = nixlSummary.failed_notifications_total ?? nixlFailedNotif;
     const hasNixlSeries = series.some((pt) => pt.nixl_mbps !== null);
-    const hasNixlMetrics = nixlBytesRate !== null || nixlP95Ms !== null || nixlFailed !== null || hasNixlSeries;
+    const hasNixlMetrics = nixlBytesRate !== null
+        || nixlP95Ms !== null
+        || nixlFailed !== null
+        || nixlExpired !== null
+        || nixlFailedNotif !== null
+        || hasNixlSeries;
     const showNixlSection = isDisaggregatedTopology || hasNixlMetrics;
     const hasTierUsageSeries = series.some((pt) => (
         pt.kv_pct !== null
@@ -2174,20 +2954,6 @@ export function ServingTab({ task = null, telemetry, scrollAnchor = null }) {
         || pt.cpu_kv_pct !== null
         || pt.disk_kv_pct !== null
     ));
-    const hasOffloadThroughputSeries = series.some((pt) => (
-        pt.kv_offload_mbps !== null
-        || pt.kv_restore_mbps !== null
-        || (showNixlSection && pt.nixl_mbps !== null)
-    ));
-    const hasOffloadOrNixl = cpuCacheMax !== null
-        || nvmeCacheMax !== null
-        || offloadBytes !== null
-        || restoreBytes !== null
-        || offloadRateBps !== null
-        || restoreRateBps !== null
-        || lookupSyncDelayP95Ms !== null
-        || hasNixlMetrics
-        || hasOffloadThroughputSeries;
 
     const preemptMax = numberAt(summary, ['vllm_preemptions_total.max', 'num_preemptions_total.max', 'preemptions_total']);
     const preemptMin = numberAt(summary, ['vllm_preemptions_total.min']);
@@ -2222,7 +2988,7 @@ export function ServingTab({ task = null, telemetry, scrollAnchor = null }) {
             title: 'KV Block Idle Time Before Eviction (s)',
             subtitle: 'vllm:kv_block_idle_before_evict_seconds P50 and P90 (s)',
             help: 'Duration a cached physical KV block sat unused in accelerator HBM before eviction (P50 & P90, seconds). Short idle times alongside longer reuse gaps signal premature cache churn.',
-            helpFormula: 'HistogramQuantile(q, ΔKV_Block_Idle_Before_Evict_Buckets / Δt)  (q ∈ {0.50, 0.90})',
+            helpFormula: 'histogram_quantile(q, sum by (le) (rate(vllm:kv_block_idle_before_evict_seconds_bucket[1m])))  (q ∈ {0.50, 0.90})',
             helpAlign: 'end',
             hasSeries: hasKvIdleEvictSeries,
             p50Key: 'kv_idle_evict_p50_s',
@@ -2237,7 +3003,7 @@ export function ServingTab({ task = null, telemetry, scrollAnchor = null }) {
             title: 'KV Block Lifetime (s)',
             subtitle: 'vllm:kv_block_lifetime_seconds P50 and P90 (s)',
             help: 'Total elapsed time a physical KV-cache block stays allocated in accelerator HBM from allocation until eviction (P50 & P90, seconds).',
-            helpFormula: 'HistogramQuantile(q, ΔKV_Block_Lifetime_Buckets / Δt)  (q ∈ {0.50, 0.90})',
+            helpFormula: 'histogram_quantile(q, sum by (le) (rate(vllm:kv_block_lifetime_seconds_bucket[1m])))  (q ∈ {0.50, 0.90})',
             helpAlign: 'start',
             hasSeries: hasKvLifetimeSeries,
             p50Key: 'kv_lifetime_p50_s',
@@ -2252,7 +3018,7 @@ export function ServingTab({ task = null, telemetry, scrollAnchor = null }) {
             title: 'KV Block Reuse Gap (s)',
             subtitle: 'vllm:kv_block_reuse_gap_seconds P50 and P90 (s)',
             help: 'Elapsed time between consecutive prefix-cache hits on the same physical KV block (P50 & P90, seconds). Shorter reuse gaps indicate hot shared prefixes.',
-            helpFormula: 'HistogramQuantile(q, ΔKV_Block_Reuse_Gap_Buckets / Δt)  (q ∈ {0.50, 0.90})',
+            helpFormula: 'histogram_quantile(q, sum by (le) (rate(vllm:kv_block_reuse_gap_seconds_bucket[1m])))  (q ∈ {0.50, 0.90})',
             helpAlign: 'end',
             hasSeries: hasKvReuseGapSeries,
             p50Key: 'kv_reuse_gap_p50_s',
@@ -2282,9 +3048,14 @@ export function ServingTab({ task = null, telemetry, scrollAnchor = null }) {
     const accelTempMean = numberAt(summary, ['gpu_temperature_celsius.mean', 'temperature_celsius.mean', 'accelerator_temperature_celsius.mean']);
     const accelTempMax = numberAt(summary, ['gpu_temperature_celsius.max', 'temperature_celsius.max', 'accelerator_temperature_celsius.max']);
 
-    // Series availability guards & SLO resolution
+    // Series availability guards, SLO resolution & time-axis zoom controllers
+    const zoomMap = useTimeAxisZoomMap({ resetKey: analysisWindow });
+    const seriesFullDomain = useMemo(() => computeTimeExtent(series, 't'), [series]);
+    const serverLatencyZoom = zoomMap.forChart('server_latency', { fullDomain: seriesFullDomain });
+    const serverLatencyData = serverLatencyZoom.sliceData(series, 't');
+
     const { activeServerSloMs, sloDisplayText } = resolveServingLatencySlo(task, telemetry, serverLatencyMode);
-    const maxObservedServerLat = series.reduce((maxVal, pt) => {
+    const maxObservedServerLat = serverLatencyData.reduce((maxVal, pt) => {
         const p50 = pt[`${serverLatencyMode}_p50`];
         const p90 = pt[`${serverLatencyMode}_p90`];
         let next = maxVal;
@@ -2306,19 +3077,415 @@ export function ServingTab({ task = null, telemetry, scrollAnchor = null }) {
     );
     const effectiveStageQuantile = (stageQuantile === 'p90' || !hasP50StageData) && stageView.hasP90 ? 'p90' : 'p50';
     const activeStageSeries = effectiveStageQuantile === 'p90' ? stageView.p90Series : stageView.p50Series;
+
+    const stageFullDomain = useMemo(() => computeTimeExtent(activeStageSeries, 't'), [activeStageSeries]);
+    const promptCacheSplitFullDomain = useMemo(() => computeTimeExtent(promptCacheSplitSeries, 't'), [promptCacheSplitSeries]);
+    const prefixHitFullDomain = useMemo(() => computeTimeExtent(prefixHitSeries, 't'), [prefixHitSeries]);
+    const promptSourceFullDomain = useMemo(() => computeTimeExtent(promptSourceSeries, 't'), [promptSourceSeries]);
+
+    const stageBreakdownZoom = zoomMap.forChart('stage_breakdown', { fullDomain: stageFullDomain });
+    const stageBreakdownData = stageBreakdownZoom.sliceData(activeStageSeries, 't');
+    const promptCacheSplitZoom = zoomMap.forChart('prompt_cache_split', { fullDomain: promptCacheSplitFullDomain });
+    const promptCacheSplitData = promptCacheSplitZoom.sliceData(promptCacheSplitSeries, 't');
+    const queueZoom = zoomMap.forChart('running_waiting', { fullDomain: seriesFullDomain });
+    const queueData = queueZoom.sliceData(series, 't');
+    const tokenRateZoom = zoomMap.forChart('token_throughput', { fullDomain: seriesFullDomain });
+    const tokenRateData = tokenRateZoom.sliceData(series, 't');
+    const tpotZoom = zoomMap.forChart('vllm_tpot', { fullDomain: seriesFullDomain });
+    const tpotData = tpotZoom.sliceData(series, 't');
+    const eppLoadZoom = zoomMap.forChart('epp_load', { fullDomain: seriesFullDomain });
+    const eppLoadData = eppLoadZoom.sliceData(series, 't');
+    const eppLatencyZoom = zoomMap.forChart('epp_latency', { fullDomain: seriesFullDomain });
+    const eppLatencyData = eppLatencyZoom.sliceData(series, 't');
+    const hbmKvZoom = zoomMap.forChart('hbm_kv', { fullDomain: seriesFullDomain });
+    const hbmKvData = hbmKvZoom.sliceData(series, 't');
+    const kvTierShareZoom = zoomMap.forChart('kv_tier_share', { fullDomain: seriesFullDomain });
+    const kvTierShareData = kvTierShareZoom.sliceData(series, 't');
+    const prefixHitZoom = zoomMap.forChart('prefix_hit', { fullDomain: prefixHitFullDomain });
+    const prefixHitData = prefixHitZoom.sliceData(prefixHitSeries, 't');
+    const promptSourceZoom = zoomMap.forChart('prompt_source', { fullDomain: promptSourceFullDomain });
+    const promptSourceData = promptSourceZoom.sliceData(promptSourceSeries, 't');
+    const kvTierUsageZoom = zoomMap.forChart('kv_tier_usage', { fullDomain: seriesFullDomain });
+    const kvTierUsageData = kvTierUsageZoom.sliceData(series, 't');
+    const kvEvictZoom = zoomMap.forChart('kv_evict', { fullDomain: seriesFullDomain });
+    const kvEvictData = kvEvictZoom.sliceData(series, 't');
+    const preemptZoom = zoomMap.forChart('preempt', { fullDomain: seriesFullDomain });
+    const preemptData = preemptZoom.sliceData(series, 't');
+    const accelPowerZoom = zoomMap.forChart('accel_power', { fullDomain: seriesFullDomain });
+    const accelPowerData = accelPowerZoom.sliceData(series, 't');
+    const accelUtilZoom = zoomMap.forChart('accel_util', { fullDomain: seriesFullDomain });
+    const accelUtilData = accelUtilZoom.sliceData(series, 't');
     const hasActiveStageSeries = activeStageSeries.some((pt) => activeStageKeys.some((key) => isFiniteMetricValue(pt?.[key])));
-    const activeStageSliceKey = effectiveStageQuantile === 'p90' && stageView.slices?.p90?.available
-        ? 'p90'
-        : (stageView.slices?.p50?.available
-            ? 'p50'
-            : (stageView.slices?.mean?.available ? 'mean' : (stageView.slices?.p90?.available ? 'p90' : null)));
+    const isClientStageFallback = stageView.source === 'client_fallback';
+    const isPdPooledStageFallback = stageView.source === 'pd_pooled_fallback';
+    const meanSliceSource = stageView.slices?.mean?.source ?? stageView.source;
+    const hasMeanStageSlice = Boolean(
+        stageView.slices?.mean?.available
+        && (meanSliceSource === 'server_telemetry' || meanSliceSource === 'pd_pooled_fallback'),
+    );
+    const activeStageSliceKey = (stageSummaryStat && stageView.slices?.[stageSummaryStat]?.available)
+        ? stageSummaryStat
+        : (stageSummaryStat === null && effectiveStageQuantile === 'p50' && hasMeanStageSlice
+            ? 'mean'
+            : (effectiveStageQuantile === 'p90' && stageView.slices?.p90?.available
+                ? 'p90'
+                : (stageView.slices?.p50?.available
+                    ? 'p50'
+                    : (stageView.slices?.mean?.available ? 'mean' : (stageView.slices?.p90?.available ? 'p90' : null)))));
     const activeStageSlice = activeStageSliceKey ? stageView.slices[activeStageSliceKey] : null;
+    const activeStageSliceLabel = activeStageSliceKey === 'mean'
+        ? 'Mean'
+        : (activeStageSliceKey ? activeStageSliceKey.toUpperCase() : effectiveStageQuantile.toUpperCase());
+    const isP90PrimarySlice = !stageView.slices?.p50?.available && !stageView.slices?.mean?.available;
+    const activeDominantE2e = activeStageSliceKey
+        ? (stageView.dominantE2eBySlice?.[activeStageSliceKey]
+            ?? (activeStageSliceKey === 'p90'
+                ? (isP90PrimarySlice ? (stageView.dominantE2eStageP90 ?? stageView.dominantE2eStage) : stageView.dominantE2eStageP90)
+                : stageView.dominantE2eStage))
+        : null;
+    const activeDominantShare = activeDominantE2e
+        ? activeStageSlice?.share_of_e2e_pct?.[activeDominantE2e] ?? null
+        : null;
     const activeStageCaveat = activeStageSlice?.caveat ?? stageView.caveat ?? null;
     const activeReconciliation = activeStageSlice?.reconciliation ?? null;
     const showReconciliationNote = Boolean(
         activeReconciliation
         && isFiniteMetricValue(activeReconciliation.e2e_gap_pct)
         && Math.abs(Number(activeReconciliation.e2e_gap_pct)) >= 15,
+    );
+    const stageSharePills = useMemo(() => {
+        if (!activeStageSlice) return [];
+        if (isClientStageFallback) {
+            const pills = [];
+            if (activeStageSlice.ttft_stage_ms != null || activeStageSlice.share_of_e2e_pct?.ttft_unattributed != null) {
+                pills.push({
+                    key: 'ttft_unattributed',
+                    label: 'Client TTFT',
+                    ms: activeStageSlice.ttft_stage_ms,
+                    e2ePct: activeStageSlice.share_of_e2e_pct?.ttft_unattributed ?? null,
+                    ttftPct: null,
+                    help: 'Observed client-side Time to First Token; internal engine queue vs prefill breakdown requires server stage histograms.',
+                    formula: 'Client_TTFT = Quantile_q(t_first_token − t_request_start)',
+                });
+            }
+            if (activeStageSlice.decode_time_ms != null || activeStageSlice.share_of_e2e_pct?.decode_time != null) {
+                pills.push({
+                    key: 'decode_time',
+                    label: 'Decode Generation (Est.)',
+                    ms: activeStageSlice.decode_time_ms,
+                    e2ePct: activeStageSlice.share_of_e2e_pct?.decode_time ?? null,
+                    ttftPct: null,
+                    help: 'Estimated Decode Generation when engine stage histograms are unavailable.',
+                    formula: 'Decode_Generation_Est = max(0, Client_E2E − Client_TTFT)',
+                });
+            }
+            return pills;
+        }
+        if (isPdPooledStageFallback) {
+            const pdEppSource = activeStageSlice.epp_stage_source
+                ?? stageView.eppStageSource
+                ?? (isFiniteMetricValue(activeStageSlice.epp_processing_ms) ? 'epp_processing' : 'epp_scheduling');
+            const pdEppPill = pdEppSource === 'epp_processing'
+                ? {
+                    key: 'epp_processing',
+                    label: 'EPP Processing',
+                    ms: activeStageSlice.epp_processing_ms ?? null,
+                    e2ePct: activeStageSlice.share_of_e2e_pct?.epp_processing ?? null,
+                    ttftPct: activeStageSlice.share_of_ttft_pct?.epp_processing ?? null,
+                    help: 'Total Endpoint Picker (EPP) request processing duration before backend dispatch.',
+                    formula: 'EPP_Processing = llm_d_epp_request_processing_duration_seconds * 1000',
+                }
+                : {
+                    key: 'epp_scheduling',
+                    label: 'EPP Scheduling',
+                    ms: activeStageSlice.epp_scheduling_ms ?? null,
+                    e2ePct: activeStageSlice.share_of_e2e_pct?.epp_scheduling ?? null,
+                    ttftPct: activeStageSlice.share_of_ttft_pct?.epp_scheduling ?? null,
+                    help: 'Endpoint Picker (EPP) routing and scheduling decision latency before backend dispatch.',
+                    formula: 'EPP_Scheduling = llm_d_epp_scheduler_e2e_duration_seconds * 1000',
+                };
+            const pdPills = [
+                pdEppPill,
+                {
+                    key: 'kv_transfer',
+                    label: 'KV Transfer (NIXL)',
+                    ms: activeStageSlice.kv_transfer_ms ?? null,
+                    e2ePct: activeStageSlice.share_of_e2e_pct?.kv_transfer ?? null,
+                    ttftPct: activeStageSlice.share_of_ttft_pct?.kv_transfer ?? null,
+                    help: 'Disaggregated Prefill-to-Decode KV cache transfer duration over NIXL.',
+                    formula: 'KV_Transfer = min(α · vllm:nixl_xfer_time_seconds * 1000, max(0, Client_TTFT − EPP_Stage))',
+                },
+                {
+                    key: 'ttft_unattributed',
+                    label: 'P/D Engine & Gateway TTFT',
+                    ms: activeStageSlice.ttft_unattributed_ms ?? activeStageSlice.ttft_stage_ms ?? null,
+                    e2ePct: activeStageSlice.share_of_e2e_pct?.ttft_unattributed ?? null,
+                    ttftPct: activeStageSlice.share_of_ttft_pct?.ttft_unattributed ?? null,
+                    help: 'Combined Prefill, Decode first-token, and gateway TTFT when legacy telemetry pooled P/D stage histograms.',
+                    formula: 'PD_Engine_Gateway_TTFT = max(0, Client_TTFT − (EPP_Stage + KV_Transfer))',
+                },
+                {
+                    key: 'decode_time',
+                    label: 'Decode Generation (Est.)',
+                    ms: activeStageSlice.decode_time_ms ?? null,
+                    e2ePct: activeStageSlice.share_of_e2e_pct?.decode_time ?? null,
+                    ttftPct: null,
+                    help: 'Estimated Decode Generation derived from client E2E minus TTFT on legacy pooled P/D artifacts.',
+                    formula: 'Decode_Generation_Est = max(0, Client_E2E − Client_TTFT)',
+                },
+            ];
+            return pdPills.filter((pill) => pill.ms !== null || pill.e2ePct !== null);
+        }
+        const isPdRoleSlice = stageView.isRoleSeparatedPd;
+        const hasDecodeFirst = isFiniteMetricValue(activeStageSlice.decode_ttft_step_ms);
+        const activeEppSource = activeStageSlice.epp_stage_source
+            ?? (isFiniteMetricValue(activeStageSlice.epp_processing_ms) ? 'epp_processing' : 'epp_scheduling');
+        const activeGatewayMode = activeStageSlice.gateway_attribution_mode
+            ?? stageView.gatewayAttributionMode
+            ?? (stageView.decompositionVersion >= 3
+                ? (isFiniteMetricValue(activeStageSlice.in_cluster_routing_ms) ? 'epp_bounded' : 'unbounded_residual')
+                : null);
+        return SERVER_STAGE_PILL_META
+            .filter((meta) => (!meta.legacyOnly || (!hasDecodeFirst && isFiniteMetricValue(activeStageSlice.engine_overhead_ms)))
+                && (!meta.eppMode || meta.eppMode === activeEppSource))
+            .map((meta) => {
+                const gwMeta = meta.key === 'gateway_overhead' ? gatewayStageMetadata(activeGatewayMode) : null;
+                return {
+                    key: meta.key,
+                    label: gwMeta ? gwMeta.label : (isPdRoleSlice && meta.pdLabel ? meta.pdLabel : meta.label),
+                    ms: activeStageSlice[meta.msKey] ?? null,
+                    e2ePct: activeStageSlice.share_of_e2e_pct?.[meta.key] ?? null,
+                    ttftPct: meta.hasTtftShare ? (activeStageSlice.share_of_ttft_pct?.[meta.key] ?? null) : null,
+                    help: gwMeta ? gwMeta.help : (isPdRoleSlice && meta.pdHelp ? meta.pdHelp : meta.help),
+                    formula: gwMeta ? gwMeta.formula : (isPdRoleSlice && meta.pdFormula ? meta.pdFormula : meta.formula),
+                };
+            })
+            .filter((pill) => pill.ms !== null || pill.e2ePct !== null);
+    }, [activeStageSlice, isClientStageFallback, isPdPooledStageFallback, stageView.decompositionVersion, stageView.eppStageSource, stageView.gatewayAttributionMode, stageView.isRoleSeparatedPd]);
+
+    // Migrated diagnostics: Role Saturation, TTFT Stage Decomposition, Multi-Turn Cache Reuse, Routing vs Cache, Pod Skew
+    const backendOptions = task?.simulation?.backend_options ?? task?.backend_options ?? telemetry?.run_manifest?.backend_options ?? EMPTY_OBJ;
+    const runErrorContext = useMemo(() => resolveRunErrorContext(task, telemetry), [task, telemetry]);
+    const { runTotalRequests, runFailedRequests, runErrorRatePct } = runErrorContext;
+    const roleSaturation = useMemo(
+        () => buildRoleSaturationView(forensics, palette, runErrorContext),
+        [forensics, palette, runErrorContext],
+    );
+    const warmupSeconds = firstFinite(clientSeries?.warmup_seconds, backendOptions.warmup_seconds, 0) || 0;
+    const dispatchDurationSeconds = firstFinite(clientSeries?.dispatch_duration_seconds);
+    const satTotalDurationSeconds = firstFinite(
+        clientSeries?.duration_seconds,
+        clientSeries?.windows?.full?.duration_seconds,
+        roleSaturation.engineRoles.reduce((acc, r) => Math.max(acc, r.xMax), 0) || null,
+    );
+    const hasSatGraceDrain = dispatchDurationSeconds !== null
+        && satTotalDurationSeconds !== null
+        && (satTotalDurationSeconds - dispatchDurationSeconds) >= 3.0;
+    const roleZoomMap = useTimeAxisZoomMap({ resetKey: analysisWindow });
+    const clientSatFullDomain = useMemo(
+        () => computeTimeExtent(
+            roleSaturation.clientSummary?.series,
+            't',
+            roleSaturation.clientSummary ? [roleSaturation.clientSummary.xMin, roleSaturation.clientSummary.xMax] : null,
+        ),
+        [roleSaturation.clientSummary],
+    );
+    const clientSatZoom = useTimeAxisZoom({
+        fullDomain: clientSatFullDomain,
+        defaultDomain: roleSaturation.clientSummary
+            ? [roleSaturation.clientSummary.xMin, roleSaturation.clientSummary.xMax]
+            : ['dataMin', 'dataMax'],
+        resetKey: analysisWindow,
+    });
+    const clientSatChartData = roleSaturation.clientSummary
+        ? clientSatZoom.sliceData(roleSaturation.clientSummary.series, 't', { includeBoundaryPadding: false })
+        : [];
+
+    const ttftDecomp = forensics.ttft_decomposition ?? EMPTY_OBJ;
+    const ttftDecompView = useMemo(
+        () => buildTtftDecompositionView(forensics, stageView),
+        [forensics, stageView],
+    );
+    const ttftRows = ttftDecompView.rows;
+
+    const podSkew = forensics.pod_skew ?? EMPTY_OBJ;
+    const routingVsCache = forensics.routing_vs_cache ?? EMPTY_OBJ;
+    let cachedTps = 0;
+    let freshTps = 0;
+    if (isDisaggregated) {
+        if (sbrPrefill.engine_prompt_local_cache_tps?.mean != null || sbrPrefill.engine_prompt_external_tps?.mean != null) {
+            cachedTps = Number(sbrPrefill.engine_prompt_local_cache_tps?.mean ?? 0)
+                + Number(sbrPrefill.engine_prompt_external_tps?.mean ?? 0);
+        } else if (routingVsCache.role_scope === 'prefill' && routingVsCache.engine_cached_tok_s != null) {
+            cachedTps = Number(routingVsCache.engine_cached_tok_s);
+        } else if (isPdCanonical) {
+            cachedTps = Number(
+                summary.engine_prompt_local_cache_tps?.mean
+                ?? routingVsCache.engine_cached_tok_s
+                ?? forensics.cache_behavior?.cached_tps
+                ?? 0,
+            );
+        } else {
+            const rawCached = firstFinite(
+                summary.engine_prompt_local_cache_tps?.mean,
+                routingVsCache.engine_cached_tok_s,
+                forensics.cache_behavior?.cached_tps,
+            );
+            cachedTps = rawCached !== null ? rawCached * prefillLocalCacheShare : 0;
+        }
+        const prefillFresh = firstFinite(
+            sbrPrefill.engine_prompt_local_compute_tps?.mean,
+            routingVsCache.role_scope === 'prefill' ? routingVsCache.engine_fresh_tok_s : null,
+            summary.engine_prompt_local_compute_tps?.mean,
+            routingVsCache.engine_fresh_tok_s,
+            forensics.cache_behavior?.fresh_tps,
+        ) ?? 0;
+        const prefillRecomp = firstFinite(
+            sbrPrefill.engine_prompt_recomputed_tps?.mean,
+            routingVsCache.role_scope === 'prefill' ? routingVsCache.engine_recomputed_tok_s : null,
+            summary.engine_prompt_recomputed_tps?.mean,
+            routingVsCache.engine_recomputed_tok_s,
+        ) ?? 0;
+        freshTps = prefillFresh + prefillRecomp;
+    } else {
+        cachedTps = Number(
+            routingVsCache.engine_cached_tok_s
+            ?? summary.engine_prompt_local_cache_tps?.mean
+            ?? forensics.cache_behavior?.cached_tps
+            ?? 0,
+        ) + Number(summary.engine_prompt_external_tps?.mean ?? forensics.cache_behavior?.external_cached_tps ?? 0);
+        freshTps = Number(
+            routingVsCache.engine_fresh_tok_s
+            ?? summary.engine_prompt_local_compute_tps?.mean
+            ?? forensics.cache_behavior?.fresh_tps
+            ?? serverTelemetry.derived?.recomputed_token_rate_tps
+            ?? 0,
+        ) + Number(routingVsCache.engine_recomputed_tok_s ?? 0);
+    }
+    const hasPromptBreakdown = cachedTps > 0 || freshTps > 0;
+    const promptFlowData = hasPromptBreakdown
+        ? [{ category: 'Prompt Token Throughput', cached_tps: cachedTps, fresh_tps: freshTps }]
+        : [];
+    const turnCacheStats = forensics.cache_behavior?.follow_up_turns
+        || sessionsSummary?.followup_turn_stats
+        || sessionsSummary?.follow_up_turns
+        || sessionsSummary?.turn_cache_summary
+        || null;
+
+    const routingSeries = useMemo(() => {
+        const computeEppHitPct = (pt) => {
+            if (
+                pt?.router_input_token_rate_tps != null
+                && pt.router_input_token_rate_tps !== ''
+                && pt?.router_cached_token_rate_tps != null
+                && pt.router_cached_token_rate_tps !== ''
+            ) {
+                const rInput = Number(pt.router_input_token_rate_tps);
+                const rCached = Number(pt.router_cached_token_rate_tps);
+                if (Number.isFinite(rInput) && rInput > 0 && Number.isFinite(rCached)) {
+                    return Math.min(100, Math.max(0, (rCached / rInput) * 100));
+                }
+            }
+            return null;
+        };
+        const raw = Array.isArray(routingVsCache?.series)
+            ? routingVsCache.series
+            : Array.isArray(routingVsCache)
+                ? routingVsCache
+                : [];
+        if (raw.length) {
+            return raw.map((pt, idx) => {
+                const rolePt = (pt.timestamp != null && pt.timestamp !== '' ? roleByTs.get(pt.timestamp) : null)
+                    || (rawRoleSeriesList.length === raw.length ? rawRoleSeriesList[idx] : null)
+                    || EMPTY_OBJ;
+                const rawVllm = pt.vllm_hit_pct ?? pt.vllm_prefix_hit_pct ?? pt.vllm_actual_hit_pct ?? pt.engine_hit_pct ?? null;
+                const healedVllm = isDisaggregated && routingVsCache.role_scope !== 'prefill'
+                    ? firstFinite(rolePt.prefill_prefix_cache_hit_percent, rawVllm)
+                    : rawVllm;
+                return {
+                    t: Number(pt.time_seconds ?? pt.elapsed_seconds ?? pt.t ?? idx),
+                    epp_hit_pct: clampPercent(pt.epp_hit_pct ?? pt.epp_cache_hit_pct ?? pt.epp_expected_hit_pct ?? pt.router_hit_pct ?? computeEppHitPct(pt)),
+                    vllm_hit_pct: clampPercent(healedVllm),
+                };
+            });
+        }
+        const serverSeries = Array.isArray(serverTelemetry.series) ? serverTelemetry.series : [];
+        const originCandidate = (originEpoch ? originEpoch * 1000 : null)
+            ?? (serverTelemetry?.window?.start ? Date.parse(serverTelemetry.window.start) : null)
+            ?? (executionStartedAt ? Date.parse(executionStartedAt) : null)
+            ?? (serverSeries[0]?.timestamp ? Date.parse(serverSeries[0].timestamp) : null);
+        return serverSeries
+            .map((pt, idx) => {
+                const rolePt = (pt.timestamp != null && pt.timestamp !== '' ? roleByTs.get(pt.timestamp) : null)
+                    || rawRoleSeriesList[idx]
+                    || EMPTY_OBJ;
+                const parsedTs = pt.timestamp ? Date.parse(pt.timestamp) : NaN;
+                const t = Number.isFinite(Number(pt.elapsed_seconds ?? pt.time_seconds))
+                    ? Number(pt.elapsed_seconds ?? pt.time_seconds)
+                    : (Number.isFinite(parsedTs) && Number.isFinite(originCandidate) ? Math.max(0, (parsedTs - originCandidate) / 1000) : idx);
+                const rawHit = isDisaggregated
+                    ? firstFinite(rolePt.prefill_prefix_cache_hit_percent, pt.prefix_cache_hit_percent)
+                    : pt.prefix_cache_hit_percent;
+                const vllmHitPct = rawHit
+                    ?? (pt.prefix_cache_hit_ratio != null && pt.prefix_cache_hit_ratio !== '' && Number.isFinite(Number(pt.prefix_cache_hit_ratio))
+                        ? Number(pt.prefix_cache_hit_ratio) * 100
+                        : null);
+                return {
+                    t,
+                    epp_hit_pct: clampPercent(pt.epp_cache_hit_percent ?? pt.router_avoided_prefill_ratio ?? computeEppHitPct(pt)),
+                    vllm_hit_pct: clampPercent(vllmHitPct),
+                };
+            })
+            .filter((pt) => pt.epp_hit_pct !== null || pt.vllm_hit_pct !== null);
+    }, [routingVsCache, serverTelemetry, originEpoch, executionStartedAt, isDisaggregated, roleByTs, rawRoleSeriesList]);
+
+    const eppExpectedHitPct = firstFinite(routingVsCache.epp_expected_hit_pct);
+    const vllmActualHitPct = isDisaggregated && routingVsCache.role_scope !== 'prefill'
+        ? firstFinite(
+            sbrPrefill.prefix_cache_hit_percent?.mean,
+            prefillRoleHitPctFromSource,
+            roleSummaryPrefill.prefix_cache_hit_percent,
+            meanSeriesValue(rawRoleSeriesList, 'prefill_prefix_cache_hit_percent'),
+            routingVsCache.vllm_actual_hit_pct,
+        )
+        : firstFinite(routingVsCache.vllm_actual_hit_pct);
+    const routingGapPct = isDisaggregated && routingVsCache.role_scope !== 'prefill'
+        ? (eppExpectedHitPct !== null && vllmActualHitPct !== null ? eppExpectedHitPct - vllmActualHitPct : firstFinite(routingVsCache.gap_pct))
+        : firstFinite(routingVsCache.gap_pct, eppExpectedHitPct !== null && vllmActualHitPct !== null ? eppExpectedHitPct - vllmActualHitPct : null);
+    const hasRoutingComparison = routingSeries.some((pt) => pt.epp_hit_pct !== null || pt.vllm_hit_pct !== null)
+        || (eppExpectedHitPct != null || vllmActualHitPct != null);
+    const routingFullDomain = useMemo(() => computeTimeExtent(routingSeries, 't'), [routingSeries]);
+    const routingZoom = zoomMap.forChart('routing_vs_cache', { fullDomain: routingFullDomain });
+    const routingChartData = routingZoom.sliceData(routingSeries, 't');
+
+    const podRows = useMemo(() => {
+        if (Array.isArray(podSkew.pods) && podSkew.pods.length > 0) {
+            return podSkew.pods.map((pod) => ({
+                ...pod,
+                avg_running: pod.running_mean ?? pod.avg_running ?? null,
+                avg_waiting: pod.waiting_mean ?? pod.avg_waiting ?? null,
+                peak_kv_pct: pod.kv_cache_peak_pct ?? pod.peak_kv_pct ?? null,
+                prefix_hit_pct: pod.prefix_cache_hit_pct ?? pod.prefix_hit_pct ?? null,
+            }));
+        }
+        return perPod.map((pod) => ({
+            pod: pod.pod,
+            role: pod.role || 'worker',
+            request_rate_rps: pod.request_rate_rps?.mean ?? null,
+            avg_running: pod.running_requests?.mean ?? null,
+            avg_waiting: pod.waiting_requests?.mean ?? null,
+            peak_kv_pct: pod.kv_cache_usage_percent?.max ?? null,
+            prefix_hit_pct: pod.prefix_cache_hit_percent?.mean ?? null,
+        }));
+    }, [podSkew.pods, perPod]);
+    const skewRatio = podSkew.skew_ratio ?? null;
+    const podChartData = useMemo(
+        () => podRows.slice(0, 12).map((row) => ({
+            pod: row.pod,
+            request_rate_rps: Number(row.request_rate_rps ?? 0),
+            avg_waiting: Number(row.avg_waiting ?? 0),
+        })),
+        [podRows],
     );
     const hasPromptSourceSeries = series.some(
         (pt) => pt.prompt_cached_tps !== null || pt.prompt_fresh_tps !== null,
@@ -2347,9 +3514,19 @@ export function ServingTab({ task = null, telemetry, scrollAnchor = null }) {
     const hbmMeanUsage = kvMeanPct ?? meanSeriesValue(series, 'kv_pct');
     const hostMeanUsage = cpuCacheMean ?? meanSeriesValue(series, 'cpu_kv_pct');
     const diskMeanUsage = numberAt(summary, ['disk_cache_usage_percent.mean']) ?? meanSeriesValue(series, 'disk_kv_pct');
+    const kvTierDisplay = useMemo(
+        () => resolveKvTierCapacityDisplay(serverTelemetry, {
+            cpuUsageMean: hostMeanUsage,
+            cpuUsageMax: cpuCacheMax,
+            diskUsageMean: diskMeanUsage,
+            diskUsageMax: nvmeCacheMax,
+        }),
+        [serverTelemetry, hostMeanUsage, cpuCacheMax, diskMeanUsage, nvmeCacheMax],
+    );
+    const hasExplicitCacheConfig = Boolean(serverTelemetry?.cache_config || serverTelemetry?.cache_config_info);
     const hbmCapLabel = hbmCapBytes ? formatBytes(hbmCapBytes) : (hbmCapacityTokens ? `${formatCount(hbmCapacityTokens)} tok` : null);
-    const cpuCapLabel = cpuCapBytes ? formatBytes(cpuCapBytes) : (cpuCapTokens ? `${formatCount(cpuCapTokens)} tok` : null);
-    const nvmeCapLabel = nvmeCapBytes ? formatBytes(nvmeCapBytes) : null;
+    const cpuCapLabel = kvTierDisplay.hostCpu.primaryValue;
+    const nvmeCapLabel = kvTierDisplay.localStorage.primaryValue;
     const hasPrefixHitSeries = prefixHitSeries.some(
         (pt) => pt.prefix_hit_pct !== null
             || pt.ext_hit_pct !== null
@@ -2358,6 +3535,1052 @@ export function ServingTab({ task = null, telemetry, scrollAnchor = null }) {
     );
     const hasPowerSeries = series.some((pt) => pt.accel_power_w !== null);
     const hasUtilBwSeries = series.some((pt) => pt.accel_util !== null || pt.accel_mem_bw !== null);
+
+    const renderStageBreakdownChart = () => (
+        <ChartContainer
+            title="Request Stage Latency Breakdown"
+            alerts={sectionAlerts['s-latency']}
+            subtitle={
+                isClientStageFallback
+                    ? (isComputing
+                        ? 'Computing stage breakdown…'
+                        : 'Client TTFT (Unattributed) + Decode Generation (Est.) (server stage histograms unavailable)')
+                    : isPdPooledStageFallback
+                        ? 'EPP Scheduling + KV Transfer (NIXL) + P/D Engine & Gateway TTFT + Decode Generation (Est.)'
+                        : `Stacked ${effectiveStageQuantile === 'p90' ? 'P90' : 'P50'} stage latencies (${stageLayers.map((layer) => layer.label).join(' + ')})`
+            }
+            help="Stacked stage latencies over elapsed time (ms). Toggle P50/P90 to separate typical vs tail bottlenecks across sequential wall-clock stages."
+            helpFormula={(() => {
+                if (isClientStageFallback) return 'Total_Stage = Client_TTFT + Decode_Generation_Est';
+                if (isPdPooledStageFallback) return 'Total_Stage = EPP_Stage + KV_Transfer (vllm:nixl_xfer_time_seconds) + PD_Engine_Gateway_TTFT + Decode_Generation_Est';
+                const eppTerm = (activeStageSlice?.epp_stage_source ?? stageView.eppStageSource) === 'epp_processing'
+                    ? 'EPP_Processing (llm_d_epp_request_processing_duration_seconds)'
+                    : 'EPP_Scheduling (llm_d_epp_scheduler_e2e_duration_seconds)';
+                const gwMode = activeStageSlice?.gateway_attribution_mode ?? stageView.gatewayAttributionMode ?? null;
+                const gwTerm = gwMode === 'epp_bounded'
+                    ? 'External_Gateway_AuthZ_Network'
+                    : (gwMode === 'unbounded_residual' ? 'Ingress_AuthZ_Proxy_Residual' : 'Gateway_Routing_Overhead');
+                const hasApiStage = isFiniteMetricValue(activeStageSlice?.prefill_api_overhead_ms) || stageView.decompositionVersion >= 3;
+                return stageView.isRoleSeparatedPd
+                    ? `Total_Stage = ${eppTerm} + Prefill_Queue (vllm:request_queue_time_seconds) + Prefill_Execution (vllm:request_prefill_time_seconds)${hasApiStage ? ' + Prefill_API_HTTP_Overhead (http_request_duration_seconds)' : ''}${gwMode === 'epp_bounded' ? ' + In_Cluster_PD_Routing_Sidecar (llm_d_epp_request_ttft_seconds)' : ''} + KV_Transfer (vllm:nixl_xfer_time_seconds) + Decode_First_Token (vllm:time_to_first_token_seconds) + ${gwTerm} + Decode_Generation (vllm:request_decode_time_seconds)`
+                    : `Total_Stage = ${eppTerm} + Queue_Wait (vllm:request_queue_time_seconds) + Prefill_Execution (vllm:request_prefill_time_seconds)${hasApiStage ? ' + Engine_API_Tokenization (vllm:time_to_first_token_seconds)' : ''}${gwMode === 'epp_bounded' ? ' + In_Cluster_Routing (llm_d_epp_request_ttft_seconds)' : ''} + ${gwTerm} + Decode_Generation (vllm:request_decode_time_seconds)`;
+            })()}
+            helpAlign="end"
+            computing={isComputing}
+            computingLabel="Computing stage breakdown…"
+            zoom={hasActiveStageSeries ? stageBreakdownZoom : undefined}
+            actions={(stageView.available && (activeDominantE2e || stageView.hasP90 || stageView.peakWindowShift?.detected)) ? (
+                <div className="flex flex-wrap items-center gap-2">
+                    {stageView.peakWindowShift?.detected && (
+                        <Badge tone="warning" size="xs">Peak Shift</Badge>
+                    )}
+                    {activeDominantE2e && (
+                        <span className="inline-flex items-center gap-1">
+                            <Badge
+                                tone={['queue_time', 'prefill_api_overhead', 'in_cluster_routing', 'kv_transfer', 'decode_ttft_step', 'gateway_overhead', 'engine_overhead', 'epp_processing', 'epp_scheduling'].includes(activeDominantE2e) ? 'warning' : 'info'}
+                                size="xs"
+                            >
+                                Dominant: {formatStageName(activeDominantE2e, stageView.source, {
+                                    isRoleSeparatedPd: stageView.isRoleSeparatedPd,
+                                    gatewayAttributionMode: activeStageSlice?.gateway_attribution_mode ?? stageView.gatewayAttributionMode ?? null,
+                                })}
+                                {activeDominantShare != null ? ` · ${formatNumber(activeDominantShare, '%')}` : ''}
+                            </Badge>
+                            <HelpTooltip
+                                label="Dominant stage help"
+                                align="end"
+                                iconSize={11}
+                                formula="Dominant = argmax_stage (Stage_Latency / Total_Stage_Latency)"
+                            >
+                                Stage contributing the largest share of total stage latency for the selected statistic.
+                            </HelpTooltip>
+                        </span>
+                    )}
+                    {stageView.hasP90 && (
+                        <ToggleGroup
+                            size="xs"
+                            value={effectiveStageQuantile}
+                            onChange={(nextQ) => {
+                                setStageQuantile(nextQ);
+                                setStageSummaryStat(nextQ);
+                            }}
+                            options={[
+                                { value: 'p50', label: 'P50', disabled: !hasP50StageData },
+                                { value: 'p90', label: 'P90' },
+                            ]}
+                        />
+                    )}
+                </div>
+            ) : null}
+        >
+            {stageView.available ? (
+                <div className="space-y-3">
+                    {stageView.peakWindowShift?.detected && stageView.peakWindowShift?.summary && (
+                        <div className="flex items-start gap-2 rounded-lg border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-xs text-amber-800 dark:text-amber-200">
+                            <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                            <span>{stageView.peakWindowShift.summary}</span>
+                        </div>
+                    )}
+                    {activeStageCaveat && (
+                        <div className="flex items-start gap-2 rounded-lg border border-sky-500/30 bg-sky-500/10 px-3 py-2 text-xs text-sky-900 dark:text-sky-200">
+                            <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                            <span>{activeStageCaveat}</span>
+                        </div>
+                    )}
+                    {!isComputing && isClientStageFallback && !activeStageCaveat && (
+                        <p className="rounded-lg border border-theme-border bg-theme-card px-3 py-2 text-[11px] text-theme-muted">
+                            Server stage histograms were unavailable for this run; Decode Generation is estimated as max(0, Client E2E − Client TTFT).
+                        </p>
+                    )}
+                    {showReconciliationNote && (
+                        <p className="rounded-lg border border-theme-border bg-theme-card px-3 py-2 text-[11px] text-theme-muted">
+                            E2E reconciliation: stage sum ({formatMilliseconds(activeReconciliation.total_stage_ms)}) vs Client E2E ({formatMilliseconds(activeReconciliation.client_e2e_ms)}), gap {activeReconciliation.e2e_gap_ms >= 0 ? '+' : ''}{formatMilliseconds(activeReconciliation.e2e_gap_ms)} ({activeReconciliation.e2e_gap_pct >= 0 ? '+' : ''}{formatNumber(activeReconciliation.e2e_gap_pct, '%')})
+                            {activeReconciliation.quantile_non_additive ? ' — marginal quantiles (P50/P90) are non-additive across stages.' : '.'}
+                        </p>
+                    )}
+                    {hasActiveStageSeries ? (
+                        <>
+                            <TimeAxisZoomViewport zoom={stageBreakdownZoom} className="h-56 w-full">
+                                <ResponsiveContainer width="100%" height="100%">
+                                    <AreaChart data={stageBreakdownData} margin={{ top: 8, right: 16, left: 0, bottom: 8 }}>
+                                        <CartesianGrid stroke="var(--border-color)" strokeDasharray="3 3" vertical={false} />
+                                        <XAxis dataKey="t" type="number" domain={stageBreakdownZoom.xDomain} allowDataOverflow={stageBreakdownZoom.isZoomed} tickFormatter={(v) => `${formatNumber(v)}s`} tick={AXIS_TICK} stroke="var(--border-color)" />
+                                        <YAxis width={56} allowDecimals tickFormatter={formatMsAxisTick} tick={AXIS_TICK} stroke="var(--border-color)" label={{ value: 'ms', angle: -90, position: 'insideLeft', fill: 'var(--text-muted)', fontSize: 10 }} />
+                                        <Tooltip content={<StackedMsTooltip />} />
+                                        {stageLayers.map((layer, idx) => {
+                                            const layerColor = palette.extended[idx % palette.extended.length];
+                                            return (
+                                                <Area
+                                                    key={layer.key}
+                                                    type="monotone"
+                                                    stackId="stage"
+                                                    dataKey={layer.key}
+                                                    name={layer.label}
+                                                    fill={layerColor}
+                                                    fillOpacity={0.32}
+                                                    stroke={layerColor}
+                                                    strokeWidth={1.75}
+                                                    connectNulls
+                                                    dot={sparseDotProp(stageBreakdownData, layer.key, layerColor)}
+                                                    isAnimationActive={false}
+                                                />
+                                            );
+                                        })}
+                                    </AreaChart>
+                                </ResponsiveContainer>
+                            </TimeAxisZoomViewport>
+                            <ChartLegend
+                                className="mt-3"
+                                entries={stageLayers.map((layer, idx) => ({
+                                    label: layer.label,
+                                    color: palette.extended[idx % palette.extended.length],
+                                }))}
+                            />
+                        </>
+                    ) : isComputing ? (
+                        <div className="min-h-[160px]" />
+                    ) : (
+                        <p className="rounded-lg border border-theme-border bg-theme-card px-3 py-4 text-center text-xs text-theme-muted">
+                            {effectiveStageQuantile === 'p90'
+                                ? `Per-interval P90 stage time series unavailable; ${activeStageSliceLabel} summary shares are shown below.`
+                                : `Per-interval stage time series unavailable; ${activeStageSliceLabel} summary shares are shown below.`}
+                        </p>
+                    )}
+                    {stageSharePills.length > 0 && (
+                        <div className="space-y-1.5 pt-1">
+                            <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] font-semibold text-theme-muted">
+                                <span className="inline-flex items-center gap-1">
+                                    <span>Stage Share Summary ({activeStageSliceLabel})</span>
+                                    <HelpTooltip
+                                        label="Stage Share Summary help"
+                                        align="start"
+                                        iconSize={11}
+                                        formula="E2E_Share (%) = (Stage / Total_Stage) × 100;  TTFT_Share (%) = (Stage / TTFT_Stage) × 100"
+                                    >
+                                        Per-stage duration (ms), share of E2E total (Stage / Total Stage Time), and share of TTFT (Stage / TTFT Stage Time).
+                                    </HelpTooltip>
+                                </span>
+                                {hasMeanStageSlice && (
+                                    <ToggleGroup
+                                        size="xs"
+                                        value={activeStageSliceKey || 'mean'}
+                                        onChange={setStageSummaryStat}
+                                        options={[
+                                            { value: 'mean', label: 'Mean' },
+                                            { value: 'p50', label: 'P50', disabled: !stageView.slices?.p50?.available },
+                                            { value: 'p90', label: 'P90', disabled: !stageView.slices?.p90?.available },
+                                        ]}
+                                    />
+                                )}
+                            </div>
+                            <div className="grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-3 text-[11px]">
+                                {stageSharePills.map((pill) => (
+                                    <div
+                                        key={pill.key}
+                                        className="flex items-center justify-between gap-2 rounded-lg border border-theme-border bg-theme-card px-2.5 py-1.5"
+                                    >
+                                        <span className="inline-flex min-w-0 items-center gap-1 text-theme-muted">
+                                            <span className="truncate">{pill.label}</span>
+                                            <HelpTooltip label={`${pill.label} stage help`} align="start" iconSize={11} formula={pill.formula}>
+                                                {pill.help}
+                                            </HelpTooltip>
+                                        </span>
+                                        <span className="shrink-0 text-right font-mono">
+                                            <strong className="text-theme-text">{formatMilliseconds(pill.ms)}</strong>
+                                            {pill.e2ePct != null && (
+                                                <span className="ml-1.5 text-theme-muted">
+                                                    {formatNumber(pill.e2ePct, '%')} E2E
+                                                </span>
+                                            )}
+                                            {pill.ttftPct != null && (
+                                                <span className="ml-1.5 text-theme-muted">
+                                                    · {formatNumber(pill.ttftPct, '%')} TTFT
+                                                </span>
+                                            )}
+                                        </span>
+                                    </div>
+                                ))}
+                            </div>
+                        </div>
+                    )}
+                </div>
+            ) : isComputing ? (
+                <div className="min-h-[160px]" />
+            ) : (
+                <EmptyState title="Stage breakdown series unavailable" message="Per-stage engine queue, prefill, and decode time histograms were not sampled over time." />
+            )}
+        </ChartContainer>
+    );
+
+    const renderTtftDecompChart = () => (
+        <div id="s-ttft-decomp" className="scroll-mt-16">
+            <ChartContainer
+                title="TTFT Stage Decomposition"
+                alerts={sectionAlerts['s-ttft-decomp']}
+                subtitle={(() => {
+                    if (ttftDecompView.rows.length === 0) {
+                        return 'EPP Processing / Scheduling + Prefill Queue / Queue Wait + Prefill Execution + API & Routing + KV Transfer (NIXL) + Decode First-Token + Gateway / Residual';
+                    }
+                    if (ttftDecompView.isLegacyReadOnly) {
+                        return `Legacy read-only stage estimates (${ttftDecompView.barDefs.map((b) => b.label).join(' + ')})`;
+                    }
+                    return `Exact additive Mean TTFT (${ttftDecompView.barDefs.map((b) => b.label).join(' + ')})`;
+                })()}
+                help="Exact additive Mean TTFT decomposition across sequential, non-overlapping wall-clock stages (computed from engine histogram sums divided by request counts), paired with a non-additive per-component marginal quantile reference table."
+                helpFormula={(() => {
+                    const eppTerm = ttftDecompView.eppStageSource === 'epp_processing'
+                        ? 'EPP_Processing (llm_d_epp_request_processing_duration_seconds)'
+                        : 'EPP_Scheduling (llm_d_epp_scheduler_e2e_duration_seconds)';
+                    if (ttftDecompView.source === 'pd_pooled_fallback') {
+                        return `Mean_TTFT = ${eppTerm} + KV_Transfer (vllm:nixl_xfer_time_seconds) + PD_Engine_Gateway_TTFT`;
+                    }
+                    const gwMode = ttftDecompView.gatewayAttributionMode;
+                    const gwTerm = gwMode === 'epp_bounded'
+                        ? 'External_Gateway_AuthZ_Network'
+                        : (gwMode === 'unbounded_residual' ? 'Ingress_AuthZ_Proxy_Residual' : 'Gateway_Routing_Overhead');
+                    const hasApiStage = isFiniteMetricValue(ttftDecompView.meanRow?.prefill_api_overhead_ms) || ttftDecompView.decompositionVersion >= 3;
+                    if (ttftDecompView.isRoleSeparatedPd) {
+                        return `Mean_TTFT = ${eppTerm} + Prefill_Queue (vllm:request_queue_time_seconds) + Prefill_Execution (vllm:request_prefill_time_seconds)${hasApiStage ? ' + Prefill_API_HTTP_Overhead (http_request_duration_seconds)' : ''}${gwMode === 'epp_bounded' ? ' + In_Cluster_PD_Routing_Sidecar (llm_d_epp_request_ttft_seconds)' : ''} + KV_Transfer (vllm:nixl_xfer_time_seconds) + Decode_First_Token (vllm:time_to_first_token_seconds) + ${gwTerm}`;
+                    }
+                    return `Mean_TTFT = ${eppTerm} + Queue_Wait (vllm:request_queue_time_seconds) + Prefill_Execution (vllm:request_prefill_time_seconds)${hasApiStage ? ' + Engine_API_Tokenization (vllm:time_to_first_token_seconds)' : ''}${gwMode === 'epp_bounded' ? ' + In_Cluster_Routing (llm_d_epp_request_ttft_seconds)' : ''} + ${gwTerm}`;
+                })()}
+                helpAlign="start"
+                computing={isComputing}
+                computingLabel="Computing TTFT stage decomposition…"
+            >
+                {ttftRows.length > 0 ? (() => {
+                    const isPdPooled = ttftDecompView.source === 'pd_pooled_fallback';
+                    const isPdRole = ttftDecompView.isRoleSeparatedPd;
+                    const offloadAlpha = ttftDecompView.pdOffloadRatio;
+                    const showAlphaNote = Boolean(isPdRole && offloadAlpha !== null && offloadAlpha < 0.999);
+                    const barDefs = (ttftDecompView.barDefs || []).map((bar, idx) => ({
+                        ...bar,
+                        color: palette.extended[idx % palette.extended.length],
+                        opacity: isLight ? 1 : bar.opacity,
+                    }));
+                    const primaryRow = ttftDecompView.meanRow || ttftRows[0] || {};
+                    const hasSkew = isFiniteMetricValue(primaryRow.ttft_skew_ms) && Number(primaryRow.ttft_skew_ms) < 0;
+                    const activeEppSource = primaryRow.epp_stage_source
+                        ?? ttftDecompView.eppStageSource
+                        ?? (isFiniteMetricValue(primaryRow.epp_processing_ms) ? 'epp_processing' : 'epp_scheduling');
+                    const activeGatewayMode = primaryRow.gateway_attribution_mode
+                        ?? ttftDecompView.gatewayAttributionMode
+                        ?? (ttftDecompView.decompositionVersion >= 3
+                            ? (isFiniteMetricValue(primaryRow.in_cluster_routing_ms) ? 'epp_bounded' : 'unbounded_residual')
+                            : null);
+                    const gwMeta = gatewayStageMetadata(activeGatewayMode);
+                    const eppSubParts = [];
+                    if (isFiniteMetricValue(primaryRow.epp_render_ms)) eppSubParts.push(`token render ${formatMilliseconds(primaryRow.epp_render_ms)}`);
+                    if (isFiniteMetricValue(primaryRow.epp_scheduling_ms)) eppSubParts.push(`scheduler ${formatMilliseconds(primaryRow.epp_scheduling_ms)}`);
+                    const activeEppPill = activeEppSource === 'epp_processing'
+                        ? {
+                            key: 'epp_processing',
+                            label: 'EPP Processing',
+                            val: primaryRow.epp_processing_ms,
+                            help: `Total Endpoint Picker (EPP) request processing duration before backend dispatch${eppSubParts.length ? ` (${eppSubParts.join(', ')})` : ''}.`,
+                            formula: 'EPP_Processing = llm_d_epp_request_processing_duration_seconds * 1000',
+                        }
+                        : {
+                            key: 'epp_scheduling',
+                            label: 'EPP Scheduling',
+                            val: primaryRow.epp_scheduling_ms,
+                            help: 'Endpoint Picker (EPP) routing and scheduling decision latency before backend dispatch.',
+                            formula: 'EPP_Scheduling = llm_d_epp_scheduler_e2e_duration_seconds * 1000',
+                        };
+                    const apiSubParts = [];
+                    if (isFiniteMetricValue(primaryRow.prefill_ipc_parse_ms)) apiSubParts.push(`tokenization/IPC ${formatMilliseconds(primaryRow.prefill_ipc_parse_ms)}`);
+                    if (isFiniteMetricValue(primaryRow.prefill_http_asgi_ms)) apiSubParts.push(`HTTP/ASGI ${formatMilliseconds(primaryRow.prefill_http_asgi_ms)}`);
+                    const decodeSubParts = [];
+                    if (isFiniteMetricValue(primaryRow.nixl_post_ms)) decodeSubParts.push(`NIXL post ${formatMilliseconds(primaryRow.nixl_post_ms)}`);
+                    if (isFiniteMetricValue(primaryRow.decode_queue_ms)) decodeSubParts.push(`decode queue ${formatMilliseconds(primaryRow.decode_queue_ms)}`);
+                    if (isFiniteMetricValue(primaryRow.decode_prefill_ms)) decodeSubParts.push(`decode prefill ${formatMilliseconds(primaryRow.decode_prefill_ms)}`);
+
+                    const pillMetaByKey = isPdPooled
+                        ? [
+                            activeEppPill,
+                            { key: 'kv_transfer', label: 'KV Transfer (NIXL)', val: primaryRow.kv_transfer_ms, help: 'Disaggregated KV cache transfer duration over NIXL.', formula: 'KV_Transfer = min(α · vllm:nixl_xfer_time_seconds * 1000, max(0, Client_TTFT − EPP_Stage))' },
+                            { key: 'ttft_unattributed', label: 'P/D Engine & Gateway TTFT', val: primaryRow.ttft_unattributed_ms, help: 'Combined Prefill, Decode first-token, and gateway TTFT when legacy telemetry pooled P/D histograms.', formula: 'PD_Engine_Gateway_TTFT = max(0, Client_TTFT − (EPP_Stage + KV_Transfer))' },
+                        ]
+                        : [
+                            activeEppPill,
+                            {
+                                key: 'queue',
+                                label: isPdRole ? 'Prefill Queue' : 'Queue Wait',
+                                val: primaryRow.queue_ms,
+                                help: isPdRole
+                                    ? 'Time offloaded requests waited in the Prefill engine scheduler queue before prompt execution (weighted by α).'
+                                    : 'Time requests waited in the serving engine scheduler queue before prompt execution.',
+                                formula: isPdRole
+                                    ? 'Prefill_Queue = min(α · vllm:request_queue_time_seconds{role="prefill"} * 1000, α · vllm:time_to_first_token_seconds{role="prefill"} * 1000)'
+                                    : 'Queue_Wait = min(vllm:request_queue_time_seconds * 1000, vllm:time_to_first_token_seconds * 1000)',
+                            },
+                            {
+                                key: 'prefill',
+                                label: 'Prefill Execution',
+                                val: primaryRow.prefill_ms,
+                                help: isPdRole
+                                    ? 'Prefill worker prompt computation duration after Prefill Queue up to KV handoff (weighted by α).'
+                                    : 'Prompt prefill computation inside the serving engine up to first token generation.',
+                                formula: isPdRole
+                                    ? (isFiniteMetricValue(primaryRow.prefill_api_overhead_ms)
+                                        ? 'Prefill_Execution = min(α · vllm:request_prefill_time_seconds{role="prefill"} * 1000, max(0, α · P_TTFT − Prefill_Queue))'
+                                        : 'Prefill_Execution = max(0, α · vllm:time_to_first_token_seconds{role="prefill"} * 1000 − Prefill_Queue)')
+                                    : (isFiniteMetricValue(primaryRow.prefill_api_overhead_ms)
+                                        ? 'Prefill_Execution = min(vllm:request_prefill_time_seconds * 1000, max(0, vllm:time_to_first_token_seconds * 1000 − Queue_Wait))'
+                                        : 'Prefill_Execution = max(0, vllm:time_to_first_token_seconds * 1000 − Queue_Wait)'),
+                            },
+                            ...(isFiniteMetricValue(primaryRow.prefill_api_overhead_ms) ? [{
+                                key: 'prefill_api_overhead',
+                                label: isPdRole ? 'Prefill API & HTTP Overhead' : 'Engine API & Tokenization',
+                                val: primaryRow.prefill_api_overhead_ms,
+                                help: isPdRole
+                                    ? `Prefill pod HTTP/ASGI server, IPC, and tokenization overhead between pod ingress and prompt execution (weighted by α)${apiSubParts.length ? `: ${apiSubParts.join(', ')}` : ''}.`
+                                    : 'Serving engine API server, request parsing, and tokenization overhead inside engine TTFT outside queue and prompt compute.',
+                                formula: isPdRole
+                                    ? 'Prefill_API_HTTP_Overhead = max(0, α · max(http_request_duration_seconds{handler=~"/v1/(chat/)?completions"}, vllm:time_to_first_token_seconds) * 1000 − Prefill_Queue − Prefill_Execution)'
+                                    : 'Engine_API_Tokenization = max(0, vllm:time_to_first_token_seconds * 1000 − Queue_Wait − Prefill_Execution)',
+                            }] : []),
+                            ...(activeGatewayMode === 'epp_bounded' && isFiniteMetricValue(primaryRow.in_cluster_routing_ms) ? [{
+                                key: 'in_cluster_routing',
+                                label: isPdRole ? 'In-Cluster P/D Routing & Sidecar' : 'In-Cluster Routing',
+                                val: primaryRow.in_cluster_routing_ms,
+                                help: isPdRole
+                                    ? 'In-cluster proxy, P/D routing sidecar, and pod-to-pod network hop latency inside EPP Request TTFT after subtracting EPP, Prefill, KV Transfer, and Decode First-Token.'
+                                    : 'In-cluster gateway-to-EPP-to-engine network and routing hop latency inside EPP Request TTFT.',
+                                formula: isPdRole
+                                    ? 'In_Cluster_PD_Routing_Sidecar = max(0, llm_d_epp_request_ttft_seconds{streaming="true"} * 1000 − (EPP_Stage + Prefill_Queue + Prefill_Execution + Prefill_API_HTTP_Overhead + KV_Transfer + Decode_First_Token))'
+                                    : 'In_Cluster_Routing = max(0, llm_d_epp_request_ttft_seconds{streaming="true"} * 1000 − (EPP_Stage + Queue_Wait + Prefill_Execution + Engine_API_Tokenization))',
+                            }] : []),
+                            ...(isFiniteMetricValue(primaryRow.kv_transfer_ms) ? [{
+                                key: 'kv_transfer',
+                                label: 'KV Transfer (NIXL)',
+                                val: primaryRow.kv_transfer_ms,
+                                help: 'Disaggregated Prefill-to-Decode KV cache transfer duration over NIXL inside Decode pod TTFT (weighted by α).',
+                                formula: 'KV_Transfer = min(α · vllm:nixl_xfer_time_seconds * 1000, vllm:time_to_first_token_seconds{role="decode"} * 1000)',
+                            }] : []),
+                            ...(isFiniteMetricValue(primaryRow.decode_ttft_step_ms) ? [{
+                                key: 'decode_ttft_step',
+                                label: 'Decode First-Token',
+                                val: primaryRow.decode_ttft_step_ms,
+                                help: `Decode worker admission wait (excluding NIXL transfer), first-token forward step, sampling, and first SSE chunk emission${decodeSubParts.length ? ` (${decodeSubParts.join(', ')})` : ''}.`,
+                                formula: 'Decode_First_Token = max(0, vllm:time_to_first_token_seconds{role="decode"} * 1000 − KV_Transfer)',
+                            }] : []),
+                            ...(!isFiniteMetricValue(primaryRow.decode_ttft_step_ms) && isFiniteMetricValue(primaryRow.engine_overhead_ms) && Number(primaryRow.engine_overhead_ms) > 0 ? [{
+                                key: 'engine_overhead',
+                                label: 'Legacy Server Residual',
+                                val: primaryRow.engine_overhead_ms,
+                                help: 'Read-only server TTFT residual from a legacy run recorded before v2 stage decomposition.',
+                                formula: 'Legacy_Server_Residual = Server_TTFT_Accounted − Measured_Sub_Stages',
+                            }] : []),
+                            ...(isFiniteMetricValue(primaryRow.gateway_overhead_ms) ? [{
+                                key: 'gateway_overhead',
+                                label: gwMeta.label,
+                                val: primaryRow.gateway_overhead_ms,
+                                help: gwMeta.help,
+                                formula: gwMeta.formula,
+                            }] : []),
+                        ];
+                    const finitePills = pillMetaByKey.filter((item) => isFiniteMetricValue(item.val));
+                    const positivePills = finitePills.filter((item) => Number(item.val) > 0);
+                    const basePills = positivePills.length > 0 ? positivePills : finitePills;
+                    const pillSum = basePills.reduce((sum, p) => sum + Number(p.val || 0), 0);
+                    const summaryPills = basePills.map((p) => ({
+                        ...p,
+                        pct: pillSum > 0 ? Math.round((Number(p.val) / pillSum) * 1000) / 10 : null,
+                    }));
+                    const marginalQuantiles = ttftDecompView.marginalQuantiles || [];
+                    return (
+                        <>
+                            {ttftDecompView.caveat && (
+                                <div className="mb-3 flex items-start gap-2 rounded-lg border border-sky-500/30 bg-sky-500/10 px-3 py-2 text-xs text-sky-900 dark:text-sky-200">
+                                    <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                                    <span>{ttftDecompView.caveat}</span>
+                                </div>
+                            )}
+                            {ttftDecompView.legacyFallbackNotice && (
+                                <div className="mb-3 flex items-start gap-2 rounded-lg border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-xs text-amber-800 dark:text-amber-200">
+                                    <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                                    <span>{ttftDecompView.legacyFallbackNotice}</span>
+                                </div>
+                            )}
+                            {showAlphaNote && (
+                                <p className="mb-2 rounded-lg border border-theme-border bg-theme-card px-3 py-1.5 text-[11px] text-theme-muted">
+                                    Remote prefill offload ratio α = {formatNumber(offloadAlpha * 100, '%')}: Prefill Queue, Prefill Execution, and KV Transfer (NIXL) in the Mean bar are weighted by α across all requests.
+                                </p>
+                            )}
+                            {hasSkew && (
+                                <p className="mb-2 rounded-lg border border-theme-border bg-theme-card px-3 py-1.5 text-[11px] text-theme-muted">
+                                    Stages sum ({formatMilliseconds(primaryRow.stage_sum_ms ?? pillSum)}) exceeds Client {primaryRow.stat || 'Mean'} TTFT ({formatMilliseconds(primaryRow.client_ttft_ms)}) by {formatMilliseconds(Math.abs(primaryRow.ttft_skew_ms))} due to scrape-window skew; directly measured stage values are preserved unscaled ({gwMeta.label} clamped to 0 ms).
+                                </p>
+                            )}
+                            <div className="h-24 w-full">
+                                <ResponsiveContainer width="100%" height="100%">
+                                    <BarChart layout="vertical" data={ttftRows} barCategoryGap="25%" margin={{ top: 8, right: 20, left: 4, bottom: 8 }}>
+                                        <CartesianGrid stroke="var(--border-color)" strokeDasharray="3 3" horizontal={false} />
+                                        <XAxis
+                                            type="number"
+                                            tickFormatter={formatMsAxisTick}
+                                            tick={AXIS_TICK}
+                                            stroke="var(--border-color)"
+                                        />
+                                        <YAxis
+                                            type="category"
+                                            dataKey="stat"
+                                            width={48}
+                                            tick={AXIS_TICK}
+                                            stroke="var(--border-color)"
+                                        />
+                                        <Tooltip cursor={BAR_TOOLTIP_CURSOR} content={<MsStackTooltip barDefs={barDefs} />} />
+                                        {barDefs.map((bar, idx) => (
+                                            <Bar
+                                                key={bar.key}
+                                                dataKey={bar.key}
+                                                stackId="ttft"
+                                                name={bar.label}
+                                                fill={bar.color}
+                                                fillOpacity={bar.opacity}
+                                                radius={
+                                                    barDefs.length === 1
+                                                        ? [6, 6, 6, 6]
+                                                        : (idx === 0 ? [6, 0, 0, 6] : (idx === barDefs.length - 1 ? [0, 6, 6, 0] : undefined))
+                                                }
+                                                maxBarSize={36}
+                                                isAnimationActive={false}
+                                            />
+                                        ))}
+                                    </BarChart>
+                                </ResponsiveContainer>
+                            </div>
+                            <ChartLegend
+                                className="mt-3"
+                                entries={barDefs.map((bar) => ({ label: bar.label, color: bar.color, opacity: bar.opacity }))}
+                            />
+                            {summaryPills.length > 0 && (
+                                <div className="mt-3 grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-3 text-[11px]">
+                                    {summaryPills.map((pill) => (
+                                        <div key={pill.key} className="flex items-center justify-between gap-2 rounded-lg border border-theme-border bg-theme-card px-2.5 py-1.5">
+                                            <span className="inline-flex min-w-0 items-center gap-1 text-theme-muted">
+                                                <span className="truncate">{pill.label}</span>
+                                                <HelpTooltip label={`${pill.label} help`} align="start" iconSize={11} formula={pill.formula}>
+                                                    {pill.help}
+                                                </HelpTooltip>
+                                            </span>
+                                            <span className="shrink-0 font-mono">
+                                                <strong className="text-theme-text">{formatMilliseconds(pill.val)}</strong>
+                                                {pill.pct !== null && (
+                                                    <span className="ml-1.5 text-theme-muted">
+                                                        {formatNumber(pill.pct, '%')}
+                                                    </span>
+                                                )}
+                                            </span>
+                                        </div>
+                                    ))}
+                                </div>
+                            )}
+                            {marginalQuantiles.length > 0 && (
+                                <div className="mt-4 space-y-1.5">
+                                    <div className="flex items-center gap-1 text-[11px] font-semibold text-theme-muted">
+                                        <span>Measured Component Quantiles (Non-Additive Reference)</span>
+                                        <HelpTooltip
+                                            label="Measured Component Quantiles help"
+                                            align="start"
+                                            iconSize={11}
+                                            formula="Mean_TTFT = Σ Mean(Stage_i);  Quantile_q(Σ X_i) ≠ Σ Quantile_q(X_i)"
+                                        >
+                                            Independent per-component latency distributions from fine-bucketed histograms. Quantiles across independent stages are non-additive; use the Mean bar above for exact additive attribution.
+                                        </HelpTooltip>
+                                    </div>
+                                    <p className="text-[11px] text-theme-muted">
+                                        Stacked bar shows exact additive Mean (<code className="font-mono">_sum / _count</code>). Marginal quantiles below are measured independently per component and are not additive across stages.
+                                    </p>
+                                    <div className="overflow-x-auto rounded-lg border border-theme-border">
+                                        <table className="w-full text-left text-[11px]">
+                                            <thead className="border-b border-theme-border bg-theme-card text-theme-muted">
+                                                <tr>
+                                                    <th className="px-2.5 py-1.5 font-medium">Component</th>
+                                                    <th className="px-2 py-1.5 text-right font-medium">Min</th>
+                                                    <th className="px-2 py-1.5 text-right font-medium">P50</th>
+                                                    <th className="px-2 py-1.5 text-right font-medium">Mean</th>
+                                                    <th className="px-2 py-1.5 text-right font-medium">P90</th>
+                                                    <th className="px-2 py-1.5 text-right font-medium">P99</th>
+                                                    <th className="px-2.5 py-1.5 text-right font-medium">Max</th>
+                                                </tr>
+                                            </thead>
+                                            <tbody className="divide-y divide-theme-border">
+                                                {marginalQuantiles.map((mq) => (
+                                                    <tr key={mq.id || mq.label} className="hover:bg-theme-card/50">
+                                                        <td className="px-2.5 py-1.5 font-medium text-theme-text">
+                                                            <span>{mq.label}</span>
+                                                            {mq.conditional_offload && (
+                                                                <span className="ml-1.5 text-[10px] font-normal text-theme-muted">(offloaded reqs)</span>
+                                                            )}
+                                                        </td>
+                                                        {['min_ms', 'p50_ms', 'mean_ms', 'p90_ms', 'p99_ms', 'max_ms'].map((col) => (
+                                                            <td key={col} className="px-2 py-1.5 text-right font-mono text-theme-text">
+                                                                {isFiniteMetricValue(mq[col]) ? formatMilliseconds(mq[col]) : '—'}
+                                                            </td>
+                                                        ))}
+                                                    </tr>
+                                                ))}
+                                            </tbody>
+                                        </table>
+                                    </div>
+                                </div>
+                            )}
+                        </>
+                    );
+                })() : isComputing ? (
+                    <div className="min-h-[160px]" />
+                ) : (
+                    <EmptyState
+                        title="Stage decomposition unavailable"
+                        message={ttftDecomp.reason || 'Server-side engine queue and prefill stage histograms were not exposed for this run.'}
+                    />
+                )}
+            </ChartContainer>
+        </div>
+    );
+
+    const renderSaturationSection = () => (
+        <section id="s-saturation" className="space-y-4 scroll-mt-16">
+            <div className="mb-2 flex items-center gap-1.5">
+                <SectionLabel tone="amber" className="mb-0">Saturation · Per-Role Timeline</SectionLabel>
+                <HelpTooltip
+                    label="Per-role saturation timeline section help"
+                    align="start"
+                    iconSize={13}
+                    formula="State_t ∈ {Error, Evicting, KV Pressure, Queueing, Healthy}"
+                >
+                    Time-bucketed queue depth, KV cache pressure, preemptions, and failure saturation across serving roles.
+                </HelpTooltip>
+            </div>
+            <Panel
+                title="Per-Role Saturation Timeline"
+                alerts={sectionAlerts['s-saturation']}
+                computing={isComputing}
+                computingLabel="Computing per-role saturation…"
+                help="Time-series saturation view across serving engine roles (Prefill, Decode, or Aggregated Worker) from Prometheus telemetry, plotting running vs. waiting requests, KV cache usage (%), shaded pressure windows, and time-in-state share."
+                helpFormula="Error (Failed ≥ 2 ∧ Bucket_Error_Rate ≥ 50%) | Evicting (sum(rate(vllm:num_preemptions_total[30s])) > 0) | KV Pressure (avg(vllm:kv_cache_usage_perc) * 100 ≥ 90%) | Queueing (sum(vllm:num_requests_waiting) > 0) | Healthy"
+                helpAlign="start"
+                actions={(
+                    <div className="flex flex-wrap items-center gap-3 text-[11px] text-theme-muted">
+                        {Object.entries(BUCKET_STATUS_STYLE).map(([statusKey, meta]) => (
+                            <span key={statusKey} className="inline-flex items-center gap-1">
+                                <span
+                                    className={cn('h-2.5 w-2.5 rounded-sm', !isLight && meta.dot)}
+                                    style={isLight ? { backgroundColor: palette.status[statusKey] } : undefined}
+                                    aria-hidden="true"
+                                />
+                                <span>{meta.label}</span>
+                                <HelpTooltip label={`${meta.label} state help`} align="end" iconSize={11} formula={meta.formula}>
+                                    {meta.help}
+                                </HelpTooltip>
+                            </span>
+                        ))}
+                    </div>
+                )}
+            >
+                {roleSaturation.engineRoles.length > 0 ? (
+                    <div className="space-y-4">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                            <div className="flex items-center gap-1.5 text-[11px] font-semibold text-theme-muted">
+                                <span>Engine Saturation by Serving Role</span>
+                                <HelpTooltip label="Serving role help" align="start" iconSize={11}>
+                                    Deployment component role (Endpoint Picker (EPP), Prefill, Decode, or Aggregated Worker) evaluated across elapsed time windows.
+                                </HelpTooltip>
+                            </div>
+                            {(roleSaturation.eppSummary || runFailedRequests > 0) && (
+                                <div className="flex flex-wrap items-center gap-2">
+                                    {!isComputing && roleSaturation.eppSummary && (
+                                        <Badge
+                                            tone={roleSaturation.eppSummary.worstStatus === 'error' ? 'danger' : 'success'}
+                                            size="sm"
+                                        >
+                                            {roleSaturation.eppSummary.worstStatus === 'error'
+                                                ? 'EPP Router: Error'
+                                                : (runFailedRequests === 0 ? 'EPP Router: Healthy (0 failed)' : 'EPP Router: Healthy')}
+                                        </Badge>
+                                    )}
+                                    {runFailedRequests > 0 && (
+                                        <Badge
+                                            tone={runTotalRequests > 0 ? (runErrorRatePct >= 5 ? 'danger' : 'warning') : 'danger'}
+                                            size="sm"
+                                        >
+                                            {runTotalRequests > 0
+                                                ? `Client Failed: ${formatCount(runFailedRequests)} / ${formatCount(runTotalRequests)} (${runErrorRatePct.toFixed(2)}%)`
+                                                : `Client Failed: ${formatCount(runFailedRequests)}`}
+                                        </Badge>
+                                    )}
+                                    {roleSaturation.eppSummary?.meanRunning !== null && roleSaturation.eppSummary?.meanRunning > 0 && (
+                                        <span className="inline-flex items-center gap-1 text-[11px] font-mono text-theme-muted">
+                                            <span>Mean EPP load: {formatNumber(roleSaturation.eppSummary.meanRunning)}</span>
+                                            <HelpTooltip
+                                                label="EPP router load help"
+                                                align="end"
+                                                iconSize={11}
+                                                formula="EPP_Load = mean_t(sum(rate(llm_d_epp_request_total[30s])) | sum(llm_d_epp_request_running))"
+                                            >
+                                                Mean request rate or in-flight load observed on the Endpoint Picker (EPP) router across timeline buckets.
+                                            </HelpTooltip>
+                                        </span>
+                                    )}
+                                </div>
+                            )}
+                        </div>
+
+                        <div
+                            className={cn(
+                                'grid min-w-0 gap-6',
+                                roleSaturation.engineRoles.length > 1 ? 'xl:grid-cols-2' : 'grid-cols-1',
+                            )}
+                        >
+                            {roleSaturation.engineRoles.map((role) => {
+                                const worstMeta = BUCKET_STATUS_STYLE[role.worstStatus] || BUCKET_STATUS_STYLE.healthy;
+                                const activeStates = role.stateBreakdown.filter((item) => item.count > 0);
+                                const xSpan = role.xMax > role.xMin ? role.xMax - role.xMin : 0;
+                                const showWarmup = warmupSeconds > role.xMin && warmupSeconds < role.xMax;
+                                const showDrain = hasSatGraceDrain
+                                    && dispatchDurationSeconds > role.xMin
+                                    && dispatchDurationSeconds < role.xMax;
+                                const drainDy = showWarmup && showDrain && xSpan > 0 && warmupSeconds > dispatchDurationSeconds && ((warmupSeconds - dispatchDurationSeconds) / xSpan) < 0.24
+                                    ? -4
+                                    : -18;
+                                const chartMargin = {
+                                    top: showWarmup || showDrain ? 22 : 10,
+                                    right: showDrain ? 44 : 12,
+                                    left: 0,
+                                    bottom: 8,
+                                };
+                                const roleFullDomain = computeTimeExtent(role.series, 't', [role.xMin, role.xMax]);
+                                const roleZoom = roleZoomMap.forChart(role.role, {
+                                    fullDomain: roleFullDomain,
+                                    defaultDomain: [role.xMin, role.xMax],
+                                });
+                                const roleChartData = roleZoom.sliceData(role.series, 't');
+
+                                return (
+                                    <div
+                                        key={role.role}
+                                        className="min-w-0 rounded-xl border border-theme-border bg-theme-card p-4 space-y-4"
+                                    >
+                                        <div className="flex flex-wrap items-start justify-between gap-3">
+                                            <div className="flex min-w-0 flex-wrap items-center gap-2">
+                                                <h4 className="text-sm font-semibold text-theme-text">{role.label}</h4>
+                                                <Badge tone={worstMeta.badgeTone} size="xs">
+                                                    {worstMeta.label}
+                                                </Badge>
+                                            </div>
+                                            <div className="flex flex-wrap items-center gap-3 text-[11px] text-theme-muted">
+                                                <span className="inline-flex items-center gap-1">
+                                                    <span>
+                                                        Peak Running:{' '}
+                                                        <strong className="font-mono text-theme-text">
+                                                            {role.peakRunning !== null ? `${formatNumber(role.peakRunning)} reqs` : '—'}
+                                                        </strong>
+                                                    </span>
+                                                    <HelpTooltip
+                                                        label={`${role.label} peak running help`}
+                                                        align="end"
+                                                        iconSize={11}
+                                                        formula="Peak_Running = max_t(max(sum(vllm:num_requests_running), ceil(sum(rate(vllm:request_success_total[30s])) × mean_service_s), Client_Arrival_Burst_Peak))"
+                                                    >
+                                                        Maximum concurrent requests executing inside serving engine batches across all buckets for this role, reconciling Prometheus gauge peaks with server request/latency counters and arrival bursts when short bursts fall between scrapes.
+                                                    </HelpTooltip>
+                                                </span>
+                                                <span className="inline-flex items-center gap-1">
+                                                    <span>
+                                                        Peak Waiting:{' '}
+                                                        <strong className="font-mono text-theme-text">
+                                                            {role.peakWaiting !== null ? `${formatNumber(role.peakWaiting)} reqs` : '—'}
+                                                        </strong>
+                                                    </span>
+                                                    <HelpTooltip
+                                                        label={`${role.label} peak waiting help`}
+                                                        align="end"
+                                                        iconSize={11}
+                                                        formula="Peak_Waiting = max_t(sum(vllm:num_requests_waiting))"
+                                                    >
+                                                        Maximum number of requests queued waiting for scheduler admission or KV blocks across all buckets for this role.
+                                                    </HelpTooltip>
+                                                </span>
+                                                <span className="inline-flex items-center gap-1">
+                                                    <span>
+                                                        Peak KV Cache:{' '}
+                                                        <strong className="font-mono text-theme-text">
+                                                            {formatNumber(role.peakKvPct, '%')}
+                                                        </strong>
+                                                    </span>
+                                                    <HelpTooltip
+                                                        label={`${role.label} peak KV cache help`}
+                                                        align="end"
+                                                        iconSize={11}
+                                                        formula="Peak_KV_Usage (%) = max_t(avg(vllm:kv_cache_usage_perc) * 100)"
+                                                    >
+                                                        Peak device KV cache occupancy (%) observed for this role across all time buckets.
+                                                    </HelpTooltip>
+                                                </span>
+                                                <span className="inline-flex items-center gap-1">
+                                                    <span>
+                                                        Preemptions:{' '}
+                                                        <strong className="font-mono text-theme-text">
+                                                            {formatCount(role.totalPreemptions)}
+                                                        </strong>
+                                                    </span>
+                                                    <HelpTooltip
+                                                        label={`${role.label} preemptions help`}
+                                                        align="end"
+                                                        iconSize={11}
+                                                        formula="Preemptions = Δ sum(vllm:num_preemptions_total) = Σ (sum(rate(vllm:num_preemptions_total[30s])) × Δt_s)"
+                                                    >
+                                                        Total requests preempted or evicted due to KV cache pressure in this role.
+                                                    </HelpTooltip>
+                                                </span>
+                                                <TimeAxisZoomControls zoom={roleZoom} />
+                                            </div>
+                                        </div>
+
+                                        <div className="space-y-2">
+                                            <div
+                                                className="flex h-2.5 w-full overflow-hidden rounded-full bg-slate-200/70 dark:bg-slate-800/80"
+                                                role="img"
+                                                aria-label={`${role.label} time-in-state distribution`}
+                                            >
+                                                {activeStates.map((item) => (
+                                                    <div
+                                                        key={item.key}
+                                                        className={cn('h-full transition-all', !isLight && item.meta.bar)}
+                                                        style={isLight ? { width: `${item.pct}%`, backgroundColor: palette.status[item.key] } : { width: `${item.pct}%` }}
+                                                        title={`${item.meta.label}: ${formatNumber(item.pct, '%')} (${item.count}/${role.totalBuckets} buckets)`}
+                                                    />
+                                                ))}
+                                            </div>
+                                            <div className="flex flex-wrap items-center gap-2">
+                                                {activeStates.map((item) => (
+                                                    <span
+                                                        key={item.key}
+                                                        className={cn(
+                                                            'inline-flex items-center gap-1.5 rounded-full border px-2 py-0.5 text-[11px] font-medium',
+                                                            item.meta.chip,
+                                                        )}
+                                                        title={`${item.meta.label}: ${item.count} of ${role.totalBuckets} buckets`}
+                                                    >
+                                                        <span
+                                                            className={cn('h-2 w-2 rounded-full', !isLight && item.meta.dot)}
+                                                            style={isLight ? { backgroundColor: palette.status[item.key] } : undefined}
+                                                            aria-hidden="true"
+                                                        />
+                                                        <span>{item.meta.label}</span>
+                                                        <span className="font-mono font-semibold">{formatNumber(item.pct, '%')}</span>
+                                                    </span>
+                                                ))}
+                                            </div>
+                                        </div>
+
+                                        <TimeAxisZoomViewport zoom={roleZoom} className="h-56 w-full">
+                                            <ResponsiveContainer width="100%" height="100%">
+                                                <ComposedChart data={roleChartData} margin={chartMargin}>
+                                                    <CartesianGrid stroke="var(--border-color)" strokeDasharray="3 3" vertical={false} />
+                                                    <XAxis
+                                                        dataKey="t"
+                                                        type="number"
+                                                        domain={roleZoom.xDomain}
+                                                        allowDataOverflow={roleZoom.isZoomed}
+                                                        tickFormatter={(v) => `${formatNumber(v)}s`}
+                                                        tick={AXIS_TICK}
+                                                        stroke="var(--border-color)"
+                                                    />
+                                                    <YAxis
+                                                        yAxisId="left"
+                                                        width={48}
+                                                        allowDecimals={false}
+                                                        domain={[0, (max) => Math.max(1, Math.ceil((Number.isFinite(max) ? max : 0) * 1.15))]}
+                                                        tick={AXIS_TICK}
+                                                        stroke="var(--border-color)"
+                                                        label={{ value: 'Requests', angle: -90, position: 'insideLeft', fill: 'var(--text-muted)', fontSize: 10 }}
+                                                    />
+                                                    <YAxis
+                                                        yAxisId="right"
+                                                        orientation="right"
+                                                        width={44}
+                                                        domain={[0, 100]}
+                                                        ticks={[0, 25, 50, 75, 100]}
+                                                        tick={AXIS_TICK}
+                                                        stroke="var(--border-color)"
+                                                        label={{ value: 'KV %', angle: 90, position: 'insideRight', fill: 'var(--text-muted)', fontSize: 10 }}
+                                                    />
+                                                    <Tooltip cursor={LINE_TOOLTIP_CURSOR} content={<RoleSaturationTooltip palette={palette} />} />
+                                                    {role.saturationBands.map((band) => {
+                                                        const area = roleZoom.clampArea(band.x1, band.x2);
+                                                        if (!area) return null;
+                                                        return (
+                                                            <ReferenceArea
+                                                                key={band.key}
+                                                                yAxisId="left"
+                                                                x1={area.x1}
+                                                                x2={area.x2}
+                                                                fill={band.color}
+                                                                fillOpacity={0.14}
+                                                                ifOverflow="hidden"
+                                                            />
+                                                        );
+                                                    })}
+                                                    {showWarmup && roleZoom.isLineVisible(warmupSeconds) && (
+                                                        <ReferenceLine
+                                                            yAxisId="left"
+                                                            x={warmupSeconds}
+                                                            stroke="var(--text-muted)"
+                                                            strokeDasharray="4 4"
+                                                            ifOverflow="hidden"
+                                                            label={{
+                                                                value: 'Warmup',
+                                                                position: 'insideTopRight',
+                                                                fill: 'var(--text-muted)',
+                                                                fontSize: 10,
+                                                                dy: -18,
+                                                            }}
+                                                        />
+                                                    )}
+                                                    {showDrain && roleZoom.isLineVisible(dispatchDurationSeconds) && (
+                                                        <ReferenceLine
+                                                            yAxisId="left"
+                                                            x={dispatchDurationSeconds}
+                                                            stroke="var(--text-muted)"
+                                                            strokeDasharray="4 3"
+                                                            ifOverflow="hidden"
+                                                            label={{
+                                                                value: 'Drain',
+                                                                position: 'insideTopLeft',
+                                                                fill: 'var(--text-muted)',
+                                                                fontSize: 10,
+                                                                dy: drainDy,
+                                                            }}
+                                                        />
+                                                    )}
+                                                    <ReferenceLine
+                                                        yAxisId="right"
+                                                        y={90}
+                                                        stroke={palette.thresholdStroke}
+                                                        strokeDasharray="5 4"
+                                                        label={{ value: 'KV 90%', position: 'insideTopRight', fill: palette.thresholdStroke, fontSize: 10 }}
+                                                    />
+                                                    <Area
+                                                        yAxisId="left"
+                                                        type="monotone"
+                                                        dataKey="running"
+                                                        name="Running Requests"
+                                                        stroke={chartSeries[0]}
+                                                        fill={chartSeries[0]}
+                                                        fillOpacity={0.14}
+                                                        strokeWidth={2}
+                                                        connectNulls
+                                                        dot={sparseDotProp(roleChartData, 'running', chartSeries[0])}
+                                                        isAnimationActive={false}
+                                                    />
+                                                    <Area
+                                                        yAxisId="left"
+                                                        type="monotone"
+                                                        dataKey="waiting"
+                                                        name="Waiting Requests"
+                                                        stroke={chartSeries[1]}
+                                                        fill={chartSeries[1]}
+                                                        fillOpacity={0.22}
+                                                        strokeWidth={2.25}
+                                                        connectNulls
+                                                        dot={sparseDotProp(roleChartData, 'waiting', chartSeries[1])}
+                                                        isAnimationActive={false}
+                                                    />
+                                                    <Line
+                                                        yAxisId="right"
+                                                        type="monotone"
+                                                        dataKey="kv_pct"
+                                                        name="KV Cache Usage (%)"
+                                                        stroke={lineSeries[2]}
+                                                        strokeWidth={2}
+                                                        connectNulls
+                                                        dot={sparseDotProp(roleChartData, 'kv_pct', lineSeries[2])}
+                                                        isAnimationActive={false}
+                                                    />
+                                                </ComposedChart>
+                                            </ResponsiveContainer>
+                                        </TimeAxisZoomViewport>
+
+                                        <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+                                            <ChartLegend
+                                                entries={[
+                                                    { label: 'Running Requests', color: chartSeries[0] },
+                                                    { label: 'Waiting Requests', color: chartSeries[1] },
+                                                    { label: 'KV Cache Usage (%)', color: lineSeries[2] },
+                                                    { label: 'KV 90% Threshold', color: palette.thresholdStroke, dashed: true },
+                                                ]}
+                                            />
+                                            {role.hasSaturationBands && (
+                                                <span className="text-[11px] text-theme-muted">
+                                                    Shaded windows highlight non-healthy pressure intervals
+                                                </span>
+                                            )}
+                                        </div>
+                                    </div>
+                                );
+                            })}
+                        </div>
+                    </div>
+                ) : roleSaturation.clientSummary ? (
+                    <div className="space-y-4">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                            <div className="flex items-center gap-1.5 text-[11px] font-semibold text-theme-muted">
+                                <span>Client-Only Saturation Fallback</span>
+                                <HelpTooltip label="Serving role help" align="start" iconSize={11}>
+                                    Deployment component role (Endpoint Picker (EPP), Prefill, Decode, or Aggregated Worker). Only client telemetry was available for this run.
+                                </HelpTooltip>
+                            </div>
+                            <div className="flex flex-wrap items-center gap-2">
+                                {!isComputing && (
+                                    <Badge
+                                        tone={roleSaturation.clientSummary.totalFailed > 0 ? 'danger' : 'success'}
+                                        size="xs"
+                                    >
+                                        {roleSaturation.clientSummary.totalFailed > 0
+                                            ? `Failed Requests: ${formatCount(roleSaturation.clientSummary.totalFailed)}`
+                                            : 'Client: Healthy (0 failed)'}
+                                    </Badge>
+                                )}
+                                <TimeAxisZoomControls zoom={clientSatZoom} />
+                            </div>
+                        </div>
+
+                        <div className="flex items-start gap-2 rounded-lg border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-xs text-amber-800 dark:text-amber-200">
+                            <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                            <span>
+                                Server queue depth and KV cache saturation telemetry require Prometheus. Showing client-observed failed request windows over elapsed time.
+                            </span>
+                        </div>
+
+                        <div className="space-y-2">
+                            <div
+                                className="flex h-2.5 w-full overflow-hidden rounded-full bg-slate-200/70 dark:bg-slate-800/80"
+                                role="img"
+                                aria-label="Client time-in-state distribution"
+                            >
+                                {roleSaturation.clientSummary.stateBreakdown
+                                    .filter((item) => item.count > 0)
+                                    .map((item) => (
+                                        <div
+                                            key={item.key}
+                                            className={cn('h-full transition-all', !isLight && item.meta.bar)}
+                                            style={isLight ? { width: `${item.pct}%`, backgroundColor: palette.status[item.key] } : { width: `${item.pct}%` }}
+                                            title={`${item.meta.label}: ${formatNumber(item.pct, '%')} (${item.count}/${roleSaturation.clientSummary.totalBuckets} buckets)`}
+                                        />
+                                    ))}
+                            </div>
+                            <div className="flex flex-wrap items-center gap-2">
+                                {roleSaturation.clientSummary.stateBreakdown
+                                    .filter((item) => item.count > 0)
+                                    .map((item) => (
+                                        <span
+                                            key={item.key}
+                                            className={cn(
+                                                'inline-flex items-center gap-1.5 rounded-full border px-2 py-0.5 text-[11px] font-medium',
+                                                item.meta.chip,
+                                            )}
+                                        >
+                                            <span
+                                                className={cn('h-2 w-2 rounded-full', !isLight && item.meta.dot)}
+                                                style={isLight ? { backgroundColor: palette.status[item.key] } : undefined}
+                                                aria-hidden="true"
+                                            />
+                                            <span>{item.meta.label}</span>
+                                            <span className="font-mono font-semibold">{formatNumber(item.pct, '%')}</span>
+                                        </span>
+                                    ))}
+                            </div>
+                        </div>
+
+                        <TimeAxisZoomViewport zoom={clientSatZoom} className="h-44 w-full">
+                            <ResponsiveContainer width="100%" height="100%">
+                                <BarChart data={clientSatChartData} barCategoryGap="25%" margin={{ top: 8, right: 16, left: 0, bottom: 8 }}>
+                                    <CartesianGrid stroke="var(--border-color)" strokeDasharray="3 3" vertical={false} />
+                                    <XAxis
+                                        dataKey="t"
+                                        type="number"
+                                        domain={clientSatZoom.xDomain}
+                                        allowDataOverflow={clientSatZoom.isZoomed}
+                                        tickFormatter={(v) => `${formatNumber(v)}s`}
+                                        tick={AXIS_TICK}
+                                        stroke="var(--border-color)"
+                                    />
+                                    <YAxis
+                                        width={48}
+                                        allowDecimals={false}
+                                        domain={[0, (max) => Math.max(1, Math.ceil((Number.isFinite(max) ? max : 0) * 1.15))]}
+                                        tick={AXIS_TICK}
+                                        stroke="var(--border-color)"
+                                        label={{ value: 'Failed', angle: -90, position: 'insideLeft', fill: 'var(--text-muted)', fontSize: 10 }}
+                                    />
+                                    <Tooltip cursor={BAR_TOOLTIP_CURSOR} content={<ClientSaturationTooltip palette={palette} />} />
+                                    <Bar
+                                        dataKey="failed_requests"
+                                        name="Failed Requests"
+                                        fill={palette.status.error}
+                                        radius={[6, 6, 0, 0]}
+                                        maxBarSize={40}
+                                        isAnimationActive={false}
+                                    />
+                                </BarChart>
+                            </ResponsiveContainer>
+                        </TimeAxisZoomViewport>
+                    </div>
+                ) : isComputing ? (
+                    <div className="min-h-[160px]" />
+                ) : (
+                    <EmptyState
+                        icon={<Layers className="h-6 w-6" />}
+                        title="Per-role saturation timeline unavailable"
+                        message="Per-role saturation timeline buckets require Prometheus server telemetry."
+                    />
+                )}
+            </Panel>
+        </section>
+    );
 
     return (
         <div className="space-y-6">
@@ -2392,16 +4615,35 @@ export function ServingTab({ task = null, telemetry, scrollAnchor = null }) {
             )}
 
             {!isServerAvailable ? (
-                <Panel>
-                    <EmptyState
-                        icon={<Server className="h-7 w-7" />}
-                        title="Server telemetry unavailable"
-                        message={
-                            serverTelemetry.reason
-                            || 'Endpoint is external or Prometheus is not configured for this target. Client-side telemetry remains fully available across Overview and Requests.'
-                        }
-                    />
-                </Panel>
+                <>
+                    {isComputing ? (
+                        <Panel
+                            title="Server & Engine Telemetry"
+                            computing={isComputing}
+                            computingLabel="Collecting server telemetry…"
+                        >
+                            <div className="min-h-[160px]" />
+                        </Panel>
+                    ) : (
+                        <Panel>
+                            <EmptyState
+                                icon={<Server className="h-7 w-7" />}
+                                title="Server telemetry unavailable"
+                                message={
+                                    serverTelemetry.reason
+                                    || 'Endpoint is external or Prometheus is not configured for this target. Client-side telemetry remains fully available across Overview and Requests.'
+                                }
+                            />
+                        </Panel>
+                    )}
+                    {(stageView.available || ttftRows.length > 0) && (
+                        <section id="s-latency" className="space-y-4 scroll-mt-16">
+                            {stageView.available && renderStageBreakdownChart()}
+                            {ttftRows.length > 0 && renderTtftDecompChart()}
+                        </section>
+                    )}
+                    {roleSaturation.hasData && renderSaturationSection()}
+                </>
             ) : (
                 <>
                     {/* #s-flow: Topology & Traffic Replay */}
@@ -2413,7 +4655,7 @@ export function ServingTab({ task = null, telemetry, scrollAnchor = null }) {
                                     label="Topology and traffic replay help"
                                     align="start"
                                     iconSize={13}
-                                    formula="Frame(t) = {Req/s(t), Output_tok/s(t), Running(t), KV_Usage%(t)}"
+                                    formula="Frame(t) = {sum(rate(vllm:request_success_total[30s])), sum(rate(vllm:generation_tokens_total[30s])), sum(vllm:num_requests_running), avg(vllm:kv_cache_usage_perc) * 100}"
                                 >
                                     Reconstructs the recorded serving topology (Endpoint Picker (EPP) to engine pods) and replays per-interval request, token, and KV-cache metrics from Prometheus.
                                 </HelpTooltip>
@@ -2422,8 +4664,10 @@ export function ServingTab({ task = null, telemetry, scrollAnchor = null }) {
                             {hasUsableFlowMap && (
                                 <Panel
                                     title="Recorded Deployment Flow Map"
+                                    computing={isComputing}
+                                    computingLabel="Reconstructing deployment flow…"
                                     help="Interactive topology graph showing recorded traffic flow across Inference Gateway / EPP and serving pods. Switch between step-by-step Replay and run-wide Summary, or toggle Requests vs Tokens flow units."
-                                    helpFormula="Edge_Flow(t) = Rate_rps (or tok/s) per Router→Pod link; Node_Load(t) = Pod_Active_Requests(t)"
+                                    helpFormula="Edge_Flow(t) = sum by (pod) (rate(vllm:request_success_total[30s])) | sum by (pod) (rate(vllm:generation_tokens_total[30s]));  Node_Load(t) = sum by (pod) (vllm:num_requests_running)"
                                     helpAlign="start"
                                     actions={(
                                         <div className="flex flex-wrap items-center gap-2">
@@ -2510,7 +4754,7 @@ export function ServingTab({ task = null, telemetry, scrollAnchor = null }) {
                                                             label="Replay req/s help"
                                                             align="center"
                                                             iconSize={12}
-                                                            formula="Req/s(t) = Σ_pods (ΔCompleted_Requests / Δt)"
+                                                            formula="Req/s(t) = sum(rate(vllm:request_success_total[30s]))"
                                                         >
                                                             Aggregate request rate (req/s) across the serving deployment at this replay timestamp; higher values reflect peak arrival load.
                                                         </HelpTooltip>
@@ -2523,7 +4767,7 @@ export function ServingTab({ task = null, telemetry, scrollAnchor = null }) {
                                                             label="Replay output throughput help"
                                                             align="center"
                                                             iconSize={12}
-                                                            formula="Output(t) = Σ_pods (ΔGenerated_Tokens / Δt)"
+                                                            formula="Output(t) = sum(rate(vllm:generation_tokens_total[30s]))"
                                                         >
                                                             Aggregate decode output token rate (tok/s) emitted across serving pods at this timestamp.
                                                         </HelpTooltip>
@@ -2536,7 +4780,7 @@ export function ServingTab({ task = null, telemetry, scrollAnchor = null }) {
                                                             label="Replay running requests help"
                                                             align="end"
                                                             iconSize={12}
-                                                            formula="Running(t) = Σ_pods Active_Running_Requests(t)"
+                                                            formula="Running(t) = sum(vllm:num_requests_running)"
                                                         >
                                                             Active requests executing concurrently inside the serving engines at this timestamp (req).
                                                         </HelpTooltip>
@@ -2549,7 +4793,7 @@ export function ServingTab({ task = null, telemetry, scrollAnchor = null }) {
                                                             label="Replay KV cache usage help"
                                                             align="end"
                                                             iconSize={12}
-                                                            formula="KV_Usage(t) (%) = mean_pods((Used_Device_KV_Blocks / Total_Device_KV_Blocks) × 100)"
+                                                            formula="KV_Usage(t) (%) = avg(vllm:kv_cache_usage_perc) * 100"
                                                         >
                                                             Mean accelerator HBM KV-cache usage (%) at this timestamp; values approaching 90–100% risk request preemption.
                                                         </HelpTooltip>
@@ -2599,7 +4843,7 @@ export function ServingTab({ task = null, telemetry, scrollAnchor = null }) {
                                     label="Server latency and stage breakdown help"
                                     align="start"
                                     iconSize={13}
-                                    formula="Total_Stage = EPP_Scheduling + Queue_Time + Prefill_Time + Decode_Time"
+                                    formula="Total_Stage = llm_d_epp_scheduler_e2e_duration_seconds * 1000 + vllm:request_queue_time_seconds * 1000 + vllm:request_prefill_time_seconds * 1000 + vllm:request_decode_time_seconds * 1000"
                                 >
                                     Engine-side latency percentiles and internal stage durations (queue wait, prefill, decode, and EPP scheduling) sampled from Prometheus histograms.
                                 </HelpTooltip>
@@ -2610,14 +4854,14 @@ export function ServingTab({ task = null, telemetry, scrollAnchor = null }) {
                                     icon={<Clock3 className="h-4 w-4" />}
                                     title="Server TTFT (P50)"
                                     help="Mean of per-scrape median Time to First Token measured at the inference engine (ms). Lower values indicate faster prompt scheduling and prefill."
-                                    helpFormula="Mean_scrapes(HistogramQuantile(0.50, ΔEngine_TTFT_Buckets / Δt))"
+                                    helpFormula="mean_t(histogram_quantile(0.50, sum by (le) (rate(vllm:time_to_first_token_seconds_bucket[30s]))) * 1000)"
                                     value={!legacyPooledPd && serverTtftP50 !== null ? formatMilliseconds(serverTtftP50) : '—'}
                                     details={legacyPooledPd ? undefined : [
                                         {
                                             label: 'P90 / P99',
                                             value: `${formatMilliseconds(serverTtftP90)} / ${formatMilliseconds(serverTtftP99)}`,
                                             help: 'Mean 90th and 99th percentile server TTFT across scrape intervals (ms), highlighting tail queuing or prefill spikes.',
-                                            formula: 'Mean_scrapes(HistogramQuantile(q, ΔEngine_TTFT_Buckets / Δt))  (q ∈ {0.90, 0.99})',
+                                            formula: 'mean_t(histogram_quantile(q, sum by (le) (rate(vllm:time_to_first_token_seconds_bucket[30s]))) * 1000)  (q ∈ {0.90, 0.99})',
                                         },
                                     ]}
                                 >
@@ -2631,15 +4875,15 @@ export function ServingTab({ task = null, telemetry, scrollAnchor = null }) {
                                     compact
                                     icon={<Activity className="h-4 w-4" />}
                                     title="Server TPOT (P50)"
-                                    help="Mean of per-scrape median Time per Output Token during decode at the engine (ms/tok; distinct from per-step ITL, with ITL fallback when TPOT histogram is absent)."
-                                    helpFormula="Mean_scrapes(HistogramQuantile(0.50, ΔEngine_TPOT_Buckets / Δt))  [fallback: ΔEngine_ITL_Buckets]"
-                                    value={formatMsPerTok(serverTpotP50)}
+                                    help="Mean of per-scrape median Time per Output Token during decode at the engine (ms; distinct from per-step ITL, with ITL fallback when TPOT histogram is absent)."
+                                    helpFormula="mean_t(histogram_quantile(0.50, sum by (le) (rate(vllm:time_per_output_token_seconds_bucket[30s]))) * 1000)  [fallback: vllm:inter_token_latency_seconds_bucket]"
+                                    value={formatMilliseconds(serverTpotP50)}
                                     details={[
                                         {
                                             label: 'P90 / P99',
-                                            value: `${formatMsPerTok(serverTpotP90)} / ${formatMsPerTok(serverTpotP99)}`,
-                                            help: 'Mean 90th and 99th percentile server TPOT across scrape intervals (ms/tok), reflecting decode batch contention.',
-                                            formula: 'Mean_scrapes(HistogramQuantile(q, ΔEngine_TPOT_Buckets / Δt))  (q ∈ {0.90, 0.99})',
+                                            value: `${formatMilliseconds(serverTpotP90)} / ${formatMilliseconds(serverTpotP99)}`,
+                                            help: 'Mean 90th and 99th percentile server TPOT across scrape intervals (ms), reflecting decode batch contention.',
+                                            formula: 'mean_t(histogram_quantile(q, sum by (le) (rate(vllm:time_per_output_token_seconds_bucket[30s]))) * 1000)  (q ∈ {0.90, 0.99})',
                                         },
                                     ]}
                                 />
@@ -2648,14 +4892,14 @@ export function ServingTab({ task = null, telemetry, scrollAnchor = null }) {
                                     icon={<Gauge className="h-4 w-4" />}
                                     title="Server E2E (P50)"
                                     help="Mean of per-scrape median end-to-end request latency inside the inference engine (ms), combining queue, prefill, and decode."
-                                    helpFormula="Mean_scrapes(HistogramQuantile(0.50, ΔEngine_E2E_Buckets / Δt))"
+                                    helpFormula="mean_t(histogram_quantile(0.50, sum by (le) (rate(vllm:e2e_request_latency_seconds_bucket[30s]))) * 1000)"
                                     value={!legacyPooledPd && serverE2eP50 !== null ? formatMilliseconds(serverE2eP50) : '—'}
                                     details={legacyPooledPd ? undefined : [
                                         {
                                             label: 'P90 / P99',
                                             value: `${formatMilliseconds(serverE2eP90)} / ${formatMilliseconds(serverE2eP99)}`,
                                             help: 'Mean 90th and 99th percentile server E2E latency across scrape intervals (ms), indicating tail completion delay.',
-                                            formula: 'Mean_scrapes(HistogramQuantile(q, ΔEngine_E2E_Buckets / Δt))  (q ∈ {0.90, 0.99})',
+                                            formula: 'mean_t(histogram_quantile(q, sum by (le) (rate(vllm:e2e_request_latency_seconds_bucket[30s]))) * 1000)  (q ∈ {0.90, 0.99})',
                                         },
                                     ]}
                                 >
@@ -2680,7 +4924,7 @@ export function ServingTab({ task = null, telemetry, scrollAnchor = null }) {
                                             icon={<Layers className="h-4 w-4" />}
                                             title="Stage P50 (KV Transfer / P/D TTFT / Decode Est.)"
                                             help="Median P/D stage attribution derived from measured NIXL KV transfer and client TTFT/E2E split when legacy telemetry pooled P/D engine histograms."
-                                            helpFormula="KV_Transfer = NIXL_P50;  PD_Engine_TTFT = max(0, Client_TTFT − (EPP + KV_Transfer));  Decode_Est = max(0, Client_E2E − Client_TTFT)"
+                                            helpFormula="KV_Transfer = histogram_quantile(0.50, sum by (le) (rate(vllm:nixl_xfer_time_seconds_bucket[30s]))) * 1000;  PD_Engine_TTFT = max(0, Client_TTFT − (EPP + KV_Transfer));  Decode_Est = max(0, Client_E2E − Client_TTFT)"
                                             helpAlign="end"
                                             value={
                                                 kvP50 !== null || pdTtftP50 !== null || decEstP50 !== null
@@ -2692,7 +4936,7 @@ export function ServingTab({ task = null, telemetry, scrollAnchor = null }) {
                                                     label: 'KV Transfer P90',
                                                     value: formatMilliseconds(kvP90),
                                                     help: '90th percentile NIXL KV transfer latency between Prefill and Decode workers (ms).',
-                                                    formula: 'KV_Transfer_P90 = HistogramQuantile(0.90, ΔNIXL_Xfer_Buckets / Δt)',
+                                                    formula: 'KV_Transfer_P90 = histogram_quantile(0.90, sum by (le) (rate(vllm:nixl_xfer_time_seconds_bucket[30s]))) * 1000',
                                                 },
                                                 {
                                                     label: 'P/D TTFT / Decode Est. P90',
@@ -2708,6 +4952,7 @@ export function ServingTab({ task = null, telemetry, scrollAnchor = null }) {
                                     const slbP50 = isServerStageSource ? stageView.slices?.p50 : null;
                                     const slbP90 = isServerStageSource ? stageView.slices?.p90 : null;
                                     const hasKvKpi = isFiniteMetricValue(slbP50?.kv_transfer_ms) || isFiniteMetricValue(slbP90?.kv_transfer_ms);
+                                    const hasDecFirstKpi = isFiniteMetricValue(slbP50?.decode_ttft_step_ms) || isFiniteMetricValue(slbP90?.decode_ttft_step_ms);
                                     const qP50 = slbP50?.queue_time_ms ?? stageQueueP50;
                                     const preP50 = slbP50?.prefill_time_ms ?? stagePrefillP50;
                                     const decP50 = slbP50?.decode_time_ms ?? stageDecodeP50;
@@ -2720,7 +4965,7 @@ export function ServingTab({ task = null, telemetry, scrollAnchor = null }) {
                                             icon={<Layers className="h-4 w-4" />}
                                             title="Stage P50 (Queue / Prefill / Decode)"
                                             help="Mean per-scrape median duration spent in inference engine queue wait, prefill execution, and decode execution (ms)."
-                                            helpFormula="Mean_scrapes(HistogramQuantile(0.50, ΔEngine_Stage_Buckets / Δt))  for Stage ∈ {Queue, Prefill, Decode}"
+                                            helpFormula="mean_t(histogram_quantile(0.50, sum by (le) (rate(vllm:request_{queue,prefill,decode}_time_seconds_bucket[1m]))) * 1000)"
                                             helpAlign="end"
                                             value={
                                                 qP50 !== null || preP50 !== null || decP50 !== null
@@ -2732,19 +4977,25 @@ export function ServingTab({ task = null, telemetry, scrollAnchor = null }) {
                                                     label: 'Queue P90',
                                                     value: formatMilliseconds(qP90),
                                                     help: 'Mean 90th percentile time requests wait in the engine scheduler queue before execution (ms); high values signal saturation.',
-                                                    formula: 'Mean_scrapes(HistogramQuantile(0.90, ΔEngine_Queue_Time_Buckets / Δt))',
+                                                    formula: 'mean_t(histogram_quantile(0.90, sum by (le) (rate(vllm:request_queue_time_seconds_bucket[1m]))) * 1000)',
                                                 },
                                                 {
                                                     label: 'Prefill / Decode P90',
                                                     value: `${formatMilliseconds(preP90)} / ${formatMilliseconds(decP90)}`,
                                                     help: 'Mean 90th percentile time spent in prompt prefill and token decode execution stages (ms).',
-                                                    formula: 'Mean_scrapes(HistogramQuantile(0.90, ΔEngine_Stage_Buckets / Δt))  for Stage ∈ {Prefill, Decode}',
+                                                    formula: 'mean_t(histogram_quantile(0.90, sum by (le) (rate(vllm:request_{prefill,decode}_time_seconds_bucket[1m]))) * 1000)',
                                                 },
                                                 ...(hasKvKpi ? [{
                                                     label: 'KV Transfer P50 / P90',
                                                     value: `${formatMilliseconds(slbP50?.kv_transfer_ms)} / ${formatMilliseconds(slbP90?.kv_transfer_ms)}`,
-                                                    help: 'Disaggregated Prefill-to-Decode NIXL KV cache transfer duration (ms).',
-                                                    formula: 'KV_Transfer = min(NIXL_Xfer_Latency, D_Queue_Raw)',
+                                                    help: 'Disaggregated Prefill-to-Decode NIXL KV cache transfer duration inside Decode pod TTFT (ms).',
+                                                    formula: 'KV_Transfer = min(α · vllm:nixl_xfer_time_seconds * 1000, vllm:time_to_first_token_seconds{role="decode"} * 1000)',
+                                                }] : []),
+                                                ...(hasDecFirstKpi ? [{
+                                                    label: 'Decode First-Token P50 / P90',
+                                                    value: `${formatMilliseconds(slbP50?.decode_ttft_step_ms)} / ${formatMilliseconds(slbP90?.decode_ttft_step_ms)}`,
+                                                    help: 'Decode worker admission wait (excluding NIXL transfer), first-token forward step, sampling, and first SSE chunk emission (ms).',
+                                                    formula: 'Decode_First_Token = max(0, vllm:time_to_first_token_seconds{role="decode"} * 1000 − KV_Transfer)',
                                                 }] : []),
                                             ]}
                                         />
@@ -2756,9 +5007,12 @@ export function ServingTab({ task = null, telemetry, scrollAnchor = null }) {
                                 <ChartContainer
                                     title="Server Latency over Time"
                                     subtitle={`vLLM ${serverLatLabel} P50 with P50–P90 envelope`}
-                                    help="Server-side P50 line with shaded P50–P90 tail band for the selected latency metric (ms, or ms/tok for TPOT) over elapsed time. Widening bands indicate growing tail variance under load."
-                                    helpFormula="Line = P50(t); Band = [P50(t), P90(t)] via HistogramQuantile(q, ΔEngine_Metric_Buckets / Δt)"
+                                    help="Server-side P50 line with shaded P50–P90 tail band for the selected latency metric (ms) over elapsed time. Widening bands indicate growing tail variance under load."
+                                    helpFormula="Line = P50(t); Band = [P50(t), P90(t)] via histogram_quantile(q, sum by (le) (rate(vllm:{time_to_first_token|time_per_output_token|e2e_request_latency}_seconds_bucket[30s]))) * 1000"
                                     helpAlign="start"
+                                    computing={isComputing}
+                                    computingLabel="Collecting server latency telemetry…"
+                                    zoom={hasServerLatencySeries ? serverLatencyZoom : undefined}
                                     actions={(
                                         <ToggleGroup
                                             size="xs"
@@ -2782,161 +5036,96 @@ export function ServingTab({ task = null, telemetry, scrollAnchor = null }) {
                                     )}
                                     {hasServerLatencySeries ? (
                                         <>
-                                            <div className="h-56 w-full">
+                                            <TimeAxisZoomViewport zoom={serverLatencyZoom} className="h-56 w-full">
                                                 <ResponsiveContainer width="100%" height="100%">
-                                                    <ComposedChart data={series} margin={{ top: 8, right: 16, left: 0, bottom: 8 }}>
+                                                    <ComposedChart data={serverLatencyData} margin={{ top: 8, right: 16, left: 0, bottom: 8 }}>
                                                         <CartesianGrid stroke="var(--border-color)" strokeDasharray="3 3" vertical={false} />
-                                                        <XAxis dataKey="t" type="number" domain={['dataMin', 'dataMax']} tickFormatter={(v) => `${formatNumber(v)}s`} tick={AXIS_TICK} stroke="var(--border-color)" />
-                                                        <YAxis width={56} allowDecimals domain={serverLatencyYMax !== null ? [0, serverLatencyYMax] : undefined} tickFormatter={formatMsAxisTick} tick={AXIS_TICK} stroke="var(--border-color)" label={{ value: serverLatencyMode === 'tpot' ? 'ms/tok' : 'ms', angle: -90, position: 'insideLeft', fill: 'var(--text-muted)', fontSize: 10 }} />
-                                                        <Tooltip content={serverLatencyMode === 'tpot' ? <MsPerTokTooltip /> : <MsTooltip />} />
+                                                        <XAxis dataKey="t" type="number" domain={serverLatencyZoom.xDomain} allowDataOverflow={serverLatencyZoom.isZoomed} tickFormatter={(v) => `${formatNumber(v)}s`} tick={AXIS_TICK} stroke="var(--border-color)" />
+                                                        <YAxis width={56} allowDecimals domain={serverLatencyYMax !== null ? [0, serverLatencyYMax] : undefined} tickFormatter={formatMsAxisTick} tick={AXIS_TICK} stroke="var(--border-color)" label={{ value: 'ms', angle: -90, position: 'insideLeft', fill: 'var(--text-muted)', fontSize: 10 }} />
+                                                        <Tooltip content={<MsTooltip />} />
                                                         {activeServerSloMs !== null && (
                                                             <ReferenceLine
                                                                 y={activeServerSloMs}
-                                                                stroke={CHART_SERIES[2]}
+                                                                stroke={palette.thresholdStroke}
                                                                 strokeDasharray="6 4"
                                                                 strokeWidth={1.5}
                                                                 ifOverflow="extendDomain"
                                                                 label={{
                                                                     value: `SLO: ${sloDisplayText}`,
                                                                     position: 'insideTopRight',
-                                                                    fill: CHART_SERIES[2],
+                                                                    fill: palette.thresholdStroke,
                                                                     fontSize: 10,
                                                                     fontWeight: 600,
                                                                 }}
                                                             />
                                                         )}
                                                         <Area type="monotone" dataKey={`${serverLatencyMode}_p50`} stackId="band" stroke="none" fill="transparent" connectNulls tooltipType="none" isAnimationActive={false} legendType="none" />
-                                                        <Area type="monotone" dataKey={`${serverLatencyMode}_band`} stackId="band" name={`${serverLatLabel} P50–P90`} stroke="none" fill={CHART_SERIES[1]} fillOpacity={0.18} connectNulls tooltipType="none" isAnimationActive={false} />
-                                                        <Line type="monotone" dataKey={`${serverLatencyMode}_p50`} name={`${serverLatLabel} P50`} stroke={CHART_SERIES[0]} strokeWidth={2} connectNulls dot={sparseDotProp(series, `${serverLatencyMode}_p50`, CHART_SERIES[0])} isAnimationActive={false} />
-                                                        <Line type="monotone" dataKey={`${serverLatencyMode}_p90`} name={`${serverLatLabel} P90`} stroke={CHART_SERIES[1]} strokeWidth={1.5} strokeDasharray="4 3" connectNulls dot={sparseDotProp(series, `${serverLatencyMode}_p90`, CHART_SERIES[1])} isAnimationActive={false} />
+                                                        <Area type="monotone" dataKey={`${serverLatencyMode}_band`} stackId="band" name={`${serverLatLabel} P50–P90`} stroke="none" fill={chartSeries[1]} fillOpacity={0.18} connectNulls tooltipType="none" isAnimationActive={false} />
+                                                        <Line type="monotone" dataKey={`${serverLatencyMode}_p50`} name={`${serverLatLabel} P50`} stroke={lineSeries[0]} strokeWidth={2} connectNulls dot={sparseDotProp(serverLatencyData, `${serverLatencyMode}_p50`, lineSeries[0])} isAnimationActive={false} />
+                                                        <Line type="monotone" dataKey={`${serverLatencyMode}_p90`} name={`${serverLatLabel} P90`} stroke={lineSeries[1]} strokeWidth={1.5} strokeDasharray="4 3" connectNulls dot={sparseDotProp(serverLatencyData, `${serverLatencyMode}_p90`, lineSeries[1])} isAnimationActive={false} />
                                                     </ComposedChart>
                                                 </ResponsiveContainer>
-                                            </div>
+                                            </TimeAxisZoomViewport>
                                             <ChartLegend
                                                 className="mt-3"
                                                 entries={[
-                                                    { label: `${serverLatLabel} P50`, color: CHART_SERIES[0] },
-                                                    { label: `${serverLatLabel} P90`, color: CHART_SERIES[1] },
+                                                    { label: `${serverLatLabel} P50`, color: lineSeries[0] },
+                                                    { label: `${serverLatLabel} P90`, color: lineSeries[1] },
                                                     ...(activeServerSloMs !== null
-                                                        ? [{ label: `${serverLatLabel} SLO (${sloDisplayText})`, color: CHART_SERIES[2] }]
+                                                        ? [{ label: `${serverLatLabel} SLO (${sloDisplayText})`, color: palette.thresholdStroke, dashed: true }]
                                                         : []),
                                                 ]}
                                             />
                                         </>
+                                    ) : isComputing ? (
+                                        <div className="min-h-[160px]" />
                                     ) : (
                                         <EmptyState title={`No server ${serverLatLabel} series`} message={`Per-scrape vLLM ${serverLatLabel} histogram percentiles were not exposed.`} />
                                     )}
                                 </ChartContainer>
 
-                                <ChartContainer
-                                    title="Request Stage Latency Breakdown"
-                                    subtitle={
-                                        stageView.source === 'client_fallback'
-                                            ? 'Client TTFT (Unattributed) + Estimated Decode Time (server stage histograms unavailable)'
-                                            : stageView.source === 'pd_pooled_fallback'
-                                                ? 'EPP Scheduling + KV Transfer (NIXL) + P/D Engine TTFT + Estimated Decode Time'
-                                                : `Stacked ${effectiveStageQuantile === 'p90' ? 'P90' : 'P50'} stage latencies (${stageLayers.map((layer) => layer.label).join(' + ')})`
-                                    }
-                                    help="Stacked P50 or P90 per-stage request durations over elapsed time (ms), ordered bottom-to-top across routing, queue wait, optional KV transfer, prefill, and decode stages."
-                                    helpFormula="Total_Stage = EPP_Scheduling + Queue_Time + KV_Transfer + Prefill_Time + Server_TTFT_Residual + Client_Gateway_Network + Decode_Time"
-                                    helpAlign="end"
-                                    actions={stageView.hasP90 ? (
-                                        <ToggleGroup
-                                            size="xs"
-                                            value={effectiveStageQuantile}
-                                            onChange={setStageQuantile}
-                                            options={[
-                                                { value: 'p50', label: 'P50', disabled: !hasP50StageData },
-                                                { value: 'p90', label: 'P90' },
-                                            ]}
-                                        />
-                                    ) : null}
-                                >
-                                    {activeStageCaveat && (
-                                        <div className="mb-3 flex items-start gap-2 rounded-lg border border-sky-500/30 bg-sky-500/10 px-3 py-2 text-xs text-sky-900 dark:text-sky-200">
-                                            <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" aria-hidden="true" />
-                                            <span>{activeStageCaveat}</span>
-                                        </div>
-                                    )}
-                                    {showReconciliationNote && (
-                                        <p className="mb-3 rounded-lg border border-theme-border bg-theme-card px-3 py-2 text-[11px] text-theme-muted">
-                                            E2E reconciliation: stage sum ({formatMilliseconds(activeReconciliation.total_stage_ms)}) vs Client E2E ({formatMilliseconds(activeReconciliation.client_e2e_ms)}), gap {activeReconciliation.e2e_gap_ms >= 0 ? '+' : ''}{formatMilliseconds(activeReconciliation.e2e_gap_ms)} ({activeReconciliation.e2e_gap_pct >= 0 ? '+' : ''}{formatNumber(activeReconciliation.e2e_gap_pct, '%')})
-                                            {activeReconciliation.quantile_non_additive ? ' — marginal quantiles (P50/P90) are non-additive across stages.' : '.'}
-                                        </p>
-                                    )}
-                                    {hasActiveStageSeries ? (
-                                        <>
-                                            <div className="h-56 w-full">
-                                                <ResponsiveContainer width="100%" height="100%">
-                                                    <AreaChart data={activeStageSeries} margin={{ top: 8, right: 16, left: 0, bottom: 8 }}>
-                                                        <CartesianGrid stroke="var(--border-color)" strokeDasharray="3 3" vertical={false} />
-                                                        <XAxis dataKey="t" type="number" domain={['dataMin', 'dataMax']} tickFormatter={(v) => `${formatNumber(v)}s`} tick={AXIS_TICK} stroke="var(--border-color)" />
-                                                        <YAxis width={56} allowDecimals tickFormatter={formatMsAxisTick} tick={AXIS_TICK} stroke="var(--border-color)" label={{ value: 'ms', angle: -90, position: 'insideLeft', fill: 'var(--text-muted)', fontSize: 10 }} />
-                                                        <Tooltip content={<StackedMsTooltip />} />
-                                                        {stageLayers.map((layer) => (
-                                                            <Area
-                                                                key={layer.key}
-                                                                type="monotone"
-                                                                stackId="stage"
-                                                                dataKey={layer.key}
-                                                                name={layer.label}
-                                                                fill={CHART_SERIES[layer.colorIndex]}
-                                                                fillOpacity={0.32}
-                                                                stroke={CHART_SERIES[layer.colorIndex]}
-                                                                strokeWidth={1.75}
-                                                                connectNulls
-                                                                dot={sparseDotProp(activeStageSeries, layer.key, CHART_SERIES[layer.colorIndex])}
-                                                                isAnimationActive={false}
-                                                            />
-                                                        ))}
-                                                    </AreaChart>
-                                                </ResponsiveContainer>
-                                            </div>
-                                            <ChartLegend
-                                                className="mt-3"
-                                                entries={stageLayers.map((layer) => ({
-                                                    label: layer.label,
-                                                    color: CHART_SERIES[layer.colorIndex],
-                                                }))}
-                                            />
-                                        </>
-                                    ) : (
-                                        <EmptyState title="Stage breakdown series unavailable" message="Per-stage engine queue, prefill, and decode time histograms were not sampled over time." />
-                                    )}
-                                </ChartContainer>
+                                {renderStageBreakdownChart()}
                             </div>
+
+                            {renderTtftDecompChart()}
 
                             {hasPromptSourceSeries && (
                                 <ChartContainer
                                     title="Prompt Token Throughput: Prefix Cache vs Prefill Compute"
                                     subtitle="Stacked engine prompt processing split between prefix cache hits and prefill compute"
                                     help="Stacked prompt token throughput served from prefix cache hits versus prefill compute by the engine (tok/s); the combined stack equals total prompt processing throughput."
-                                    helpFormula="Total_Prompt_Rate(t) = Prefix_Cache_Hit_Rate(t) + Prefill_Compute_Rate(t)  (tok/s)"
+                                    helpFormula='Total_Prompt_Rate(t) = sum(rate(vllm:prompt_tokens_by_source_total{source=~"local_cache_hit|external_kv_transfer"}[30s])) + sum(rate(vllm:prompt_tokens_by_source_total{source="local_compute"}[30s]))  (tok/s)'
                                     helpAlign="start"
+                                    computing={isComputing}
+                                    computingLabel="Computing prompt token throughput…"
+                                    zoom={promptCacheSplitZoom}
                                 >
-                                    <div className="h-52 w-full">
+                                    <TimeAxisZoomViewport zoom={promptCacheSplitZoom} className="h-52 w-full">
                                         <ResponsiveContainer width="100%" height="100%">
-                                            <AreaChart data={promptCacheSplitSeries} margin={{ top: 8, right: 16, left: 0, bottom: 8 }}>
+                                            <AreaChart data={promptCacheSplitData} margin={{ top: 8, right: 16, left: 0, bottom: 8 }}>
                                                 <CartesianGrid stroke="var(--border-color)" strokeDasharray="3 3" vertical={false} />
-                                                <XAxis dataKey="t" type="number" domain={['dataMin', 'dataMax']} tickFormatter={(v) => `${formatNumber(v)}s`} tick={AXIS_TICK} stroke="var(--border-color)" />
+                                                <XAxis dataKey="t" type="number" domain={promptCacheSplitZoom.xDomain} allowDataOverflow={promptCacheSplitZoom.isZoomed} tickFormatter={(v) => `${formatNumber(v)}s`} tick={AXIS_TICK} stroke="var(--border-color)" />
                                                 <YAxis width={60} tick={AXIS_TICK} stroke="var(--border-color)" label={{ value: 'tok/s', angle: -90, position: 'insideLeft', fill: 'var(--text-muted)', fontSize: 10 }} />
                                                 <Tooltip content={<StackedTokTooltip />} />
-                                                <Area type="monotone" stackId="promptSource" dataKey="prompt_cached_tps" name="Prefix Cache (tok/s)" fill={CHART_SERIES[1]} fillOpacity={0.32} stroke={CHART_SERIES[1]} strokeWidth={1.75} connectNulls dot={sparseDotProp(promptCacheSplitSeries, 'prompt_cached_tps', CHART_SERIES[1])} isAnimationActive={false} />
-                                                <Area type="monotone" stackId="promptSource" dataKey="prompt_fresh_tps" name="Prefill Compute (tok/s)" fill={CHART_SERIES[2]} fillOpacity={0.32} stroke={CHART_SERIES[2]} strokeWidth={1.75} connectNulls dot={sparseDotProp(promptCacheSplitSeries, 'prompt_fresh_tps', CHART_SERIES[2])} isAnimationActive={false} />
+                                                <Area type="monotone" stackId="promptSource" dataKey="prompt_cached_tps" name="Prefix Cache (tok/s)" fill={chartSeries[0]} fillOpacity={0.32} stroke={chartSeries[0]} strokeWidth={1.75} connectNulls dot={sparseDotProp(promptCacheSplitData, 'prompt_cached_tps', chartSeries[0])} isAnimationActive={false} />
+                                                <Area type="monotone" stackId="promptSource" dataKey="prompt_fresh_tps" name="Prefill Compute (tok/s)" fill={chartSeries[1]} fillOpacity={0.32} stroke={chartSeries[1]} strokeWidth={1.75} connectNulls dot={sparseDotProp(promptCacheSplitData, 'prompt_fresh_tps', chartSeries[1])} isAnimationActive={false} />
                                             </AreaChart>
                                         </ResponsiveContainer>
-                                    </div>
+                                    </TimeAxisZoomViewport>
                                     <ChartLegend
                                         className="mt-3"
                                         entries={[
-                                            { label: 'Prefix Cache (tok/s)', color: CHART_SERIES[1] },
-                                            { label: 'Prefill Compute (tok/s)', color: CHART_SERIES[2] },
+                                            { label: 'Prefix Cache (tok/s)', color: chartSeries[0] },
+                                            { label: 'Prefill Compute (tok/s)', color: chartSeries[1] },
                                         ]}
                                     />
                                 </ChartContainer>
                             )}
                         </section>
                     )}
+
+                    {/* #s-saturation: Per-Role Saturation Timeline */}
+                    {showSection('saturation') && renderSaturationSection()}
 
                     {/* #s-engine: Engine · vLLM */}
                     {showSection('engine') && (
@@ -2947,7 +5136,7 @@ export function ServingTab({ task = null, telemetry, scrollAnchor = null }) {
                                     label="Engine vLLM help"
                                     align="start"
                                     iconSize={13}
-                                    formula="Engine_Agg(t) = {Running(t), Waiting(t), Prefill_tok/s(t), Decode_tok/s(t), TPOT(t)}"
+                                    formula="Engine_Agg(t) = {sum(vllm:num_requests_running), sum(vllm:num_requests_waiting), sum(rate(vllm:prompt_tokens_total[30s])), sum(rate(vllm:generation_tokens_total[30s])), histogram_quantile(0.50, vllm:time_per_output_token_seconds_bucket)}"
                                 >
                                     Serving engine concurrency, prefill and decode token throughput, time per output token (TPOT), and per-pod execution summaries from Prometheus.
                                 </HelpTooltip>
@@ -2958,13 +5147,13 @@ export function ServingTab({ task = null, telemetry, scrollAnchor = null }) {
                                     icon={<Activity className="h-4 w-4" />}
                                     title="Running Requests"
                                     help="Mean active requests concurrently executing in the inference engine continuous-batching scheduler per scrape (req)."
-                                    helpFormula="Mean_scrapes(Σ_pods Active_Running_Requests(t))"
+                                    helpFormula="mean_t(sum(vllm:num_requests_running))"
                                     value={runningMean !== null ? formatNumber(runningMean) : '—'}
                                     details={[{
                                         label: 'Peak',
                                         value: formatNumber(runningMax),
                                         help: 'Maximum concurrent running requests observed in any scrape interval during the run.',
-                                        formula: 'max_scrapes(Σ_pods Active_Running_Requests(t))',
+                                        formula: 'max_t(sum(vllm:num_requests_running))',
                                     }]}
                                 />
                                 <StatCard
@@ -2972,13 +5161,13 @@ export function ServingTab({ task = null, telemetry, scrollAnchor = null }) {
                                     icon={<Layers className="h-4 w-4" />}
                                     title="Waiting Requests"
                                     help="Mean requests queued in the inference engine waiting for batch slots or KV-cache capacity (req). Sustained values above zero indicate saturation."
-                                    helpFormula="Mean_scrapes(Σ_pods Queued_Waiting_Requests(t))"
+                                    helpFormula="mean_t(sum(vllm:num_requests_waiting))"
                                     value={waitingMean !== null ? formatNumber(waitingMean) : '—'}
                                     details={[{
                                         label: 'Peak',
                                         value: formatNumber(waitingMax),
                                         help: 'Maximum waiting request count observed in any scrape interval; spikes precede TTFT degradation.',
-                                        formula: 'max_scrapes(Σ_pods Queued_Waiting_Requests(t))',
+                                        formula: 'max_t(sum(vllm:num_requests_waiting))',
                                     }]}
                                 />
                                 <StatCard
@@ -2986,13 +5175,13 @@ export function ServingTab({ task = null, telemetry, scrollAnchor = null }) {
                                     icon={<Gauge className="h-4 w-4" />}
                                     title="Prefill Throughput"
                                     help="Mean input (prompt) token prefill processing rate across all serving engine pods (tok/s), reflecting prefill capacity and prefix-cache demand."
-                                    helpFormula="Mean_scrapes(Σ_pods (ΔPrompt_Tokens / Δt))"
+                                    helpFormula="mean_t(sum(rate(vllm:prompt_tokens_total[30s])))"
                                     value={promptTpsMean !== null ? formatNumber(promptTpsMean, ' tok/s') : '—'}
                                     details={[{
                                         label: 'Peak',
                                         value: promptTpsMax !== null ? formatNumber(promptTpsMax, ' tok/s') : '—',
                                         help: 'Maximum input (prompt) token prefill processing rate observed in any scrape interval (tok/s).',
-                                        formula: 'max_scrapes(Σ_pods (ΔPrompt_Tokens / Δt))',
+                                        formula: 'max_t(sum(rate(vllm:prompt_tokens_total[30s])))',
                                     }]}
                                 />
                                 <StatCard
@@ -3000,14 +5189,14 @@ export function ServingTab({ task = null, telemetry, scrollAnchor = null }) {
                                     icon={<Zap className="h-4 w-4" />}
                                     title="Decode Throughput"
                                     help="Mean output token decode generation rate across all serving engine pods (tok/s). Higher values indicate greater decode throughput."
-                                    helpFormula="Mean_scrapes(Σ_pods (ΔGenerated_Tokens / Δt))"
+                                    helpFormula="mean_t(sum(rate(vllm:generation_tokens_total[30s])))"
                                     helpAlign="end"
                                     value={genTpsMean !== null ? formatNumber(genTpsMean, ' tok/s') : '—'}
                                     details={[{
                                         label: 'Peak',
                                         value: genTpsMax !== null ? formatNumber(genTpsMax, ' tok/s') : '—',
                                         help: 'Maximum output token decode generation rate observed in any scrape interval (tok/s).',
-                                        formula: 'max_scrapes(Σ_pods (ΔGenerated_Tokens / Δt))',
+                                        formula: 'max_t(sum(rate(vllm:generation_tokens_total[30s])))',
                                     }]}
                                 />
                             </div>
@@ -3017,51 +5206,56 @@ export function ServingTab({ task = null, telemetry, scrollAnchor = null }) {
                                     title="Running vs Waiting Requests over Time"
                                     subtitle={hasDisaggregatedRoles ? 'Prefill & Decode running/waiting requests' : 'vLLM running/waiting requests and EPP in-flight requests'}
                                     help="Engine running and waiting request counts over elapsed time (split by Prefill/Decode pools in P/D Disaggregation mode). Rising waiting requests signal scheduler backlog."
-                                    helpFormula="Running(t) = Σ_pods Active_Running(t); Waiting(t) = Σ_pods Queued_Waiting(t)"
+                                    helpFormula="Running(t) = sum(vllm:num_requests_running);  Waiting(t) = sum(vllm:num_requests_waiting)"
                                     helpAlign="start"
+                                    computing={isComputing}
+                                    computingLabel="Collecting queue telemetry…"
+                                    zoom={hasQueueSeries ? queueZoom : undefined}
                                 >
                                     {hasQueueSeries ? (
                                         <>
-                                            <div className="h-56 w-full">
+                                            <TimeAxisZoomViewport zoom={queueZoom} className="h-56 w-full">
                                                 <ResponsiveContainer width="100%" height="100%">
-                                                    <LineChart data={series} margin={{ top: 8, right: 16, left: 0, bottom: 8 }}>
+                                                    <LineChart data={queueData} margin={{ top: 8, right: 16, left: 0, bottom: 8 }}>
                                                         <CartesianGrid stroke="var(--border-color)" strokeDasharray="3 3" vertical={false} />
-                                                        <XAxis dataKey="t" type="number" domain={['dataMin', 'dataMax']} tickFormatter={(v) => `${formatNumber(v)}s`} tick={AXIS_TICK} stroke="var(--border-color)" />
+                                                        <XAxis dataKey="t" type="number" domain={queueZoom.xDomain} allowDataOverflow={queueZoom.isZoomed} tickFormatter={(v) => `${formatNumber(v)}s`} tick={AXIS_TICK} stroke="var(--border-color)" />
                                                         <YAxis width={52} allowDecimals={false} tick={AXIS_TICK} stroke="var(--border-color)" label={{ value: 'requests', angle: -90, position: 'insideLeft', fill: 'var(--text-muted)', fontSize: 10 }} />
                                                         <Tooltip content={<ReqTooltip />} />
                                                         {hasDisaggregatedRoles ? (
                                                             <>
-                                                                <Line type="monotone" dataKey="prefill_running" name="Prefill Running" stroke={CHART_SERIES[0]} strokeWidth={2} connectNulls dot={sparseDotProp(series, 'prefill_running', CHART_SERIES[0])} isAnimationActive={false} />
-                                                                <Line type="monotone" dataKey="decode_running" name="Decode Running" stroke={CHART_SERIES[1]} strokeWidth={2} connectNulls dot={sparseDotProp(series, 'decode_running', CHART_SERIES[1])} isAnimationActive={false} />
-                                                                <Line type="monotone" dataKey="prefill_waiting" name="Prefill Waiting" stroke={CHART_SERIES[2]} strokeWidth={1.75} strokeDasharray="4 3" connectNulls dot={sparseDotProp(series, 'prefill_waiting', CHART_SERIES[2])} isAnimationActive={false} />
-                                                                <Line type="monotone" dataKey="decode_waiting" name="Decode Waiting" stroke={CHART_SERIES[4]} strokeWidth={1.75} strokeDasharray="4 3" connectNulls dot={sparseDotProp(series, 'decode_waiting', CHART_SERIES[4])} isAnimationActive={false} />
+                                                                <Line type="monotone" dataKey="prefill_running" name="Prefill Running" stroke={lineSeries[0]} strokeWidth={2} connectNulls dot={sparseDotProp(queueData, 'prefill_running', lineSeries[0])} isAnimationActive={false} />
+                                                                <Line type="monotone" dataKey="decode_running" name="Decode Running" stroke={lineSeries[1]} strokeWidth={2} connectNulls dot={sparseDotProp(queueData, 'decode_running', lineSeries[1])} isAnimationActive={false} />
+                                                                <Line type="monotone" dataKey="prefill_waiting" name="Prefill Waiting" stroke={lineSeries[2]} strokeWidth={1.75} strokeDasharray="4 3" connectNulls dot={sparseDotProp(queueData, 'prefill_waiting', lineSeries[2])} isAnimationActive={false} />
+                                                                <Line type="monotone" dataKey="decode_waiting" name="Decode Waiting" stroke={lineSeries[3]} strokeWidth={1.75} strokeDasharray="4 3" connectNulls dot={sparseDotProp(queueData, 'decode_waiting', lineSeries[3])} isAnimationActive={false} />
                                                             </>
                                                         ) : (
                                                             <>
-                                                                <Line type="monotone" dataKey="running" name="vLLM Running Requests" stroke={CHART_SERIES[0]} strokeWidth={2} connectNulls dot={sparseDotProp(series, 'running', CHART_SERIES[0])} isAnimationActive={false} />
-                                                                <Line type="monotone" dataKey="waiting" name="vLLM Waiting Requests" stroke={CHART_SERIES[2]} strokeWidth={2} connectNulls dot={sparseDotProp(series, 'waiting', CHART_SERIES[2])} isAnimationActive={false} />
+                                                                <Line type="monotone" dataKey="running" name="vLLM Running Requests" stroke={lineSeries[0]} strokeWidth={2} connectNulls dot={sparseDotProp(queueData, 'running', lineSeries[0])} isAnimationActive={false} />
+                                                                <Line type="monotone" dataKey="waiting" name="vLLM Waiting Requests" stroke={lineSeries[1]} strokeWidth={2} connectNulls dot={sparseDotProp(queueData, 'waiting', lineSeries[1])} isAnimationActive={false} />
                                                                 {series.some((pt) => pt.epp_running !== null) && (
-                                                                    <Line type="monotone" dataKey="epp_running" name="EPP In-Flight" stroke={CHART_SERIES[1]} strokeWidth={1.75} strokeDasharray="4 3" connectNulls dot={sparseDotProp(series, 'epp_running', CHART_SERIES[1])} isAnimationActive={false} />
+                                                                    <Line type="monotone" dataKey="epp_running" name="EPP In-Flight" stroke={lineSeries[2]} strokeWidth={1.75} strokeDasharray="4 3" connectNulls dot={sparseDotProp(queueData, 'epp_running', lineSeries[2])} isAnimationActive={false} />
                                                                 )}
                                                             </>
                                                         )}
                                                     </LineChart>
                                                 </ResponsiveContainer>
-                                            </div>
+                                            </TimeAxisZoomViewport>
                                             <ChartLegend
                                                 className="mt-3"
                                                 entries={hasDisaggregatedRoles ? [
-                                                    { label: 'Prefill Running', color: CHART_SERIES[0] },
-                                                    { label: 'Decode Running', color: CHART_SERIES[1] },
-                                                    { label: 'Prefill Waiting', color: CHART_SERIES[2] },
-                                                    { label: 'Decode Waiting', color: CHART_SERIES[4] },
+                                                    { label: 'Prefill Running', color: lineSeries[0] },
+                                                    { label: 'Decode Running', color: lineSeries[1] },
+                                                    { label: 'Prefill Waiting', color: lineSeries[2] },
+                                                    { label: 'Decode Waiting', color: lineSeries[3] },
                                                 ] : [
-                                                    { label: 'vLLM Running Requests', color: CHART_SERIES[0] },
-                                                    { label: 'vLLM Waiting Requests', color: CHART_SERIES[2] },
-                                                    ...(series.some((pt) => pt.epp_running !== null) ? [{ label: 'EPP In-Flight', color: CHART_SERIES[1] }] : []),
+                                                    { label: 'vLLM Running Requests', color: lineSeries[0] },
+                                                    { label: 'vLLM Waiting Requests', color: lineSeries[1] },
+                                                    ...(series.some((pt) => pt.epp_running !== null) ? [{ label: 'EPP In-Flight', color: lineSeries[2] }] : []),
                                                 ]}
                                             />
                                         </>
+                                    ) : isComputing ? (
+                                        <div className="min-h-[160px]" />
                                     ) : (
                                         <EmptyState title="No queue series" message="vLLM running and waiting request gauges were not available." />
                                     )}
@@ -3071,31 +5265,36 @@ export function ServingTab({ task = null, telemetry, scrollAnchor = null }) {
                                     title="Prefill vs Decode Token Throughput"
                                     subtitle="vLLM prefill (input) vs decode (output) token rates (tok/s)"
                                     help="Server-side prefill (input) and decode (output) token rates over elapsed time (tok/s), comparing prefill bursts against steady decode output."
-                                    helpFormula="Prefill_tok/s(t) = Σ_pods (ΔPrompt_Tokens / Δt); Decode_tok/s(t) = Σ_pods (ΔGenerated_Tokens / Δt)"
+                                    helpFormula="Prefill_tok/s(t) = sum(rate(vllm:prompt_tokens_total[30s]));  Decode_tok/s(t) = sum(rate(vllm:generation_tokens_total[30s]))"
                                     helpAlign="end"
+                                    computing={isComputing}
+                                    computingLabel="Collecting server token rates…"
+                                    zoom={hasTokenSeries ? tokenRateZoom : undefined}
                                 >
                                     {hasTokenSeries ? (
                                         <>
-                                            <div className="h-56 w-full">
+                                            <TimeAxisZoomViewport zoom={tokenRateZoom} className="h-56 w-full">
                                                 <ResponsiveContainer width="100%" height="100%">
-                                                    <LineChart data={series} margin={{ top: 8, right: 16, left: 0, bottom: 8 }}>
+                                                    <LineChart data={tokenRateData} margin={{ top: 8, right: 16, left: 0, bottom: 8 }}>
                                                         <CartesianGrid stroke="var(--border-color)" strokeDasharray="3 3" vertical={false} />
-                                                        <XAxis dataKey="t" type="number" domain={['dataMin', 'dataMax']} tickFormatter={(v) => `${formatNumber(v)}s`} tick={AXIS_TICK} stroke="var(--border-color)" />
+                                                        <XAxis dataKey="t" type="number" domain={tokenRateZoom.xDomain} allowDataOverflow={tokenRateZoom.isZoomed} tickFormatter={(v) => `${formatNumber(v)}s`} tick={AXIS_TICK} stroke="var(--border-color)" />
                                                         <YAxis width={60} tick={AXIS_TICK} stroke="var(--border-color)" label={{ value: 'tok/s', angle: -90, position: 'insideLeft', fill: 'var(--text-muted)', fontSize: 10 }} />
                                                         <Tooltip content={<TokTooltip />} />
-                                                        <Line type="monotone" dataKey="input_tps" name="Prefill tok/s" stroke={CHART_SERIES[1]} strokeWidth={2} connectNulls dot={sparseDotProp(series, 'input_tps', CHART_SERIES[1])} isAnimationActive={false} />
-                                                        <Line type="monotone" dataKey="output_tps" name="Decode tok/s" stroke={CHART_SERIES[0]} strokeWidth={2} connectNulls dot={sparseDotProp(series, 'output_tps', CHART_SERIES[0])} isAnimationActive={false} />
+                                                        <Line type="monotone" dataKey="input_tps" name="Prefill tok/s" stroke={lineSeries[0]} strokeWidth={2} connectNulls dot={sparseDotProp(tokenRateData, 'input_tps', lineSeries[0])} isAnimationActive={false} />
+                                                        <Line type="monotone" dataKey="output_tps" name="Decode tok/s" stroke={lineSeries[1]} strokeWidth={2} connectNulls dot={sparseDotProp(tokenRateData, 'output_tps', lineSeries[1])} isAnimationActive={false} />
                                                     </LineChart>
                                                 </ResponsiveContainer>
-                                            </div>
+                                            </TimeAxisZoomViewport>
                                             <ChartLegend
                                                 className="mt-3"
                                                 entries={[
-                                                    { label: 'Prefill tok/s', color: CHART_SERIES[1] },
-                                                    { label: 'Decode tok/s', color: CHART_SERIES[0] },
+                                                    { label: 'Prefill tok/s', color: lineSeries[0] },
+                                                    { label: 'Decode tok/s', color: lineSeries[1] },
                                                 ]}
                                             />
                                         </>
+                                    ) : isComputing ? (
+                                        <div className="min-h-[160px]" />
                                     ) : (
                                         <EmptyState title="No server token rate series" message="vLLM prefill and decode token counters were not available." />
                                     )}
@@ -3105,28 +5304,31 @@ export function ServingTab({ task = null, telemetry, scrollAnchor = null }) {
                             {hasTpotSeries && (
                                 <ChartContainer
                                     title="vLLM TPOT over Time"
-                                    subtitle="Server TPOT P50 and P90 (ms/tok); falls back to vLLM ITL when TPOT histogram is absent"
-                                    help="Server-side Time per Output Token (TPOT, ms/tok) P50 and P90 over elapsed time; falls back to engine Inter-Token Latency (ITL) when the TPOT histogram is absent. Rising TPOT under load indicates decode batch contention or memory bandwidth saturation."
-                                    helpFormula="HistogramQuantile(q, ΔEngine_TPOT_Buckets / Δt)  (q ∈ {0.50, 0.90}; fallback: ΔEngine_ITL_Buckets)"
+                                    subtitle="Server TPOT P50 and P90 (ms); falls back to vLLM ITL when TPOT histogram is absent"
+                                    help="Server-side Time per Output Token (TPOT, ms) P50 and P90 over elapsed time; falls back to engine Inter-Token Latency (ITL) when the TPOT histogram is absent. Rising TPOT under load indicates decode batch contention or memory bandwidth saturation."
+                                    helpFormula="histogram_quantile(q, sum by (le) (rate(vllm:time_per_output_token_seconds_bucket[30s]))) * 1000  (q ∈ {0.50, 0.90}; fallback: vllm:inter_token_latency_seconds_bucket)"
                                     helpAlign="start"
+                                    computing={isComputing}
+                                    computingLabel="Collecting server TPOT telemetry…"
+                                    zoom={tpotZoom}
                                 >
-                                    <div className="h-52 w-full">
+                                    <TimeAxisZoomViewport zoom={tpotZoom} className="h-52 w-full">
                                         <ResponsiveContainer width="100%" height="100%">
-                                            <LineChart data={series} margin={{ top: 8, right: 16, left: 0, bottom: 8 }}>
+                                            <LineChart data={tpotData} margin={{ top: 8, right: 16, left: 0, bottom: 8 }}>
                                                 <CartesianGrid stroke="var(--border-color)" strokeDasharray="3 3" vertical={false} />
-                                                <XAxis dataKey="t" type="number" domain={['dataMin', 'dataMax']} tickFormatter={(v) => `${formatNumber(v)}s`} tick={AXIS_TICK} stroke="var(--border-color)" />
-                                                <YAxis width={56} tick={AXIS_TICK} stroke="var(--border-color)" label={{ value: 'ms/tok', angle: -90, position: 'insideLeft', fill: 'var(--text-muted)', fontSize: 10 }} />
-                                                <Tooltip content={<MsPerTokTooltip />} />
-                                                <Line type="monotone" dataKey="tpot_p50" name="TPOT P50 (ms/tok)" stroke={CHART_SERIES[0]} strokeWidth={2} connectNulls dot={sparseDotProp(series, 'tpot_p50', CHART_SERIES[0])} isAnimationActive={false} />
-                                                <Line type="monotone" dataKey="tpot_p90" name="TPOT P90 (ms/tok)" stroke={CHART_SERIES[1]} strokeWidth={1.5} strokeDasharray="4 3" connectNulls dot={sparseDotProp(series, 'tpot_p90', CHART_SERIES[1])} isAnimationActive={false} />
+                                                <XAxis dataKey="t" type="number" domain={tpotZoom.xDomain} allowDataOverflow={tpotZoom.isZoomed} tickFormatter={(v) => `${formatNumber(v)}s`} tick={AXIS_TICK} stroke="var(--border-color)" />
+                                                <YAxis width={56} tick={AXIS_TICK} stroke="var(--border-color)" label={{ value: 'ms', angle: -90, position: 'insideLeft', fill: 'var(--text-muted)', fontSize: 10 }} />
+                                                <Tooltip content={<MsTooltip />} />
+                                                <Line type="monotone" dataKey="tpot_p50" name="TPOT P50 (ms)" stroke={lineSeries[0]} strokeWidth={2} connectNulls dot={sparseDotProp(tpotData, 'tpot_p50', lineSeries[0])} isAnimationActive={false} />
+                                                <Line type="monotone" dataKey="tpot_p90" name="TPOT P90 (ms)" stroke={lineSeries[1]} strokeWidth={1.5} strokeDasharray="4 3" connectNulls dot={sparseDotProp(tpotData, 'tpot_p90', lineSeries[1])} isAnimationActive={false} />
                                             </LineChart>
                                         </ResponsiveContainer>
-                                    </div>
+                                    </TimeAxisZoomViewport>
                                     <ChartLegend
                                         className="mt-3"
                                         entries={[
-                                            { label: 'TPOT P50 (ms/tok)', color: CHART_SERIES[0] },
-                                            { label: 'TPOT P90 (ms/tok)', color: CHART_SERIES[1] },
+                                            { label: 'TPOT P50 (ms)', color: lineSeries[0] },
+                                            { label: 'TPOT P90 (ms)', color: lineSeries[1] },
                                         ]}
                                     />
                                 </ChartContainer>
@@ -3137,8 +5339,10 @@ export function ServingTab({ task = null, telemetry, scrollAnchor = null }) {
                                     title="Prompt Token Breakdown"
                                     subtitle="Local Prefix Cache · Recomputed Prefix · Uncached Prompt (vs theoretical cache ceiling)"
                                     help="Total sent prompt tokens split into local prefix cache hits, shared-prefix tokens recomputed despite prior turns, and uncached prompt tokens; the vertical marker indicates the theoretical hit ceiling with an infinite cache and ideal routing."
-                                    helpFormula="Local_Cache + Recomputed_Prefix + Uncached_Prompt = 100%; Recomputed = max(0, Theoretical_Reusable − Cached)"
+                                    helpFormula='Local_Cache + Recomputed_Prefix + Uncached_Prompt = 100%;  Local = sum(rate(vllm:prompt_tokens_by_source_total{source="local_cache_hit"}[30s]));  Recomputed = max(0, Theoretical_Reusable − Cached)'
                                     helpAlign="start"
+                                    computing={isComputing}
+                                    computingLabel="Computing prompt token breakdown…"
                                 >
                                     {tokenFlowData ? (
                                         <div className="space-y-3">
@@ -3155,30 +5359,30 @@ export function ServingTab({ task = null, telemetry, scrollAnchor = null }) {
                                                         key: 'cached',
                                                         label: 'Local Prefix Cache',
                                                         pct: tokenFlowData.cached_pct,
-                                                        color: CHART_SERIES[1],
+                                                        color: chartSeries[0],
                                                         displayValue: `${formatCount(tokenFlowData.cached_tokens)} tok`,
                                                     },
                                                     {
                                                         key: 'recomputed',
                                                         label: 'Recomputed Prefix',
                                                         pct: tokenFlowData.recomputed_pct,
-                                                        color: CHART_SERIES[2],
+                                                        color: chartSeries[1],
                                                         displayValue: `${formatCount(tokenFlowData.recomputed_tokens)} tok`,
                                                     },
                                                     {
                                                         key: 'cold_new',
                                                         label: 'Uncached Prompt',
                                                         pct: tokenFlowData.cold_new_pct,
-                                                        color: CHART_SERIES[0],
+                                                        color: chartSeries[2],
                                                         displayValue: `${formatCount(tokenFlowData.cold_new_tokens)} tok`,
                                                     },
                                                 ]}
                                             />
                                             <ChartLegend
                                                 entries={[
-                                                    { label: 'Local Prefix Cache', color: CHART_SERIES[1] },
-                                                    { label: 'Recomputed Prefix', color: CHART_SERIES[2] },
-                                                    { label: 'Uncached Prompt', color: CHART_SERIES[0] },
+                                                    { label: 'Local Prefix Cache', color: chartSeries[0] },
+                                                    { label: 'Recomputed Prefix', color: chartSeries[1] },
+                                                    { label: 'Uncached Prompt', color: chartSeries[2] },
                                                 ]}
                                             />
                                             <div className="flex flex-wrap items-center gap-x-2 gap-y-1 border-t border-theme-border pt-2.5 font-mono text-[11px] text-theme-muted">
@@ -3207,6 +5411,8 @@ export function ServingTab({ task = null, telemetry, scrollAnchor = null }) {
                                                 )}
                                             </div>
                                         </div>
+                                    ) : isComputing ? (
+                                        <div className="min-h-[160px]" />
                                     ) : (
                                         <EmptyState
                                             title="Prompt token breakdown unavailable"
@@ -3219,8 +5425,10 @@ export function ServingTab({ task = null, telemetry, scrollAnchor = null }) {
                                     title="Prompt Tokens per Request"
                                     subtitle="Mean prefix-cached vs prefill-computed prompt tokens per request"
                                     help="Average prompt tokens per request split between prefix-cache hits and prefill-computed tokens, alongside P50 and P90 request input sequence lengths."
-                                    helpFormula="Mean_Prompt = Mean_Cached + Mean_Computed; Cached(%) = (Mean_Cached / Mean_Prompt) × 100"
+                                    helpFormula="Mean_Prompt = increase(vllm:request_prompt_tokens_sum[W]) / increase(vllm:request_prompt_tokens_count[W]);  Mean_Computed = increase(vllm:request_prefill_kv_computed_tokens_sum[W]) / increase(vllm:request_prefill_kv_computed_tokens_count[W]);  Cached(%) = ((Mean_Prompt − Mean_Computed) / Mean_Prompt) × 100"
                                     helpAlign="end"
+                                    computing={isComputing}
+                                    computingLabel="Computing per-request prompt tokens…"
                                 >
                                     {promptTokensPerRequestData ? (
                                         <div className="space-y-3">
@@ -3231,22 +5439,22 @@ export function ServingTab({ task = null, telemetry, scrollAnchor = null }) {
                                                         key: 'cached',
                                                         label: 'Prefix Cache',
                                                         pct: (promptTokensPerRequestData.mean_cached_tokens / promptTokensPerRequestData.mean_prompt_tokens) * 100,
-                                                        color: CHART_SERIES[1],
+                                                        color: chartSeries[0],
                                                         displayValue: `${formatTokMean(promptTokensPerRequestData.mean_cached_tokens)} tok`,
                                                     },
                                                     {
                                                         key: 'computed',
                                                         label: 'Prefill Compute',
                                                         pct: (promptTokensPerRequestData.mean_computed_tokens / promptTokensPerRequestData.mean_prompt_tokens) * 100,
-                                                        color: CHART_SERIES[2],
+                                                        color: chartSeries[1],
                                                         displayValue: `${formatTokMean(promptTokensPerRequestData.mean_computed_tokens)} tok`,
                                                     },
                                                 ]}
                                             />
                                             <ChartLegend
                                                 entries={[
-                                                    { label: 'Prefix Cache', color: CHART_SERIES[1] },
-                                                    { label: 'Prefill Compute', color: CHART_SERIES[2] },
+                                                    { label: 'Prefix Cache', color: chartSeries[0] },
+                                                    { label: 'Prefill Compute', color: chartSeries[1] },
                                                 ]}
                                             />
                                             <div className="flex flex-wrap items-center gap-x-2 gap-y-1 border-t border-theme-border pt-2.5 font-mono text-[11px] text-theme-muted">
@@ -3275,6 +5483,8 @@ export function ServingTab({ task = null, telemetry, scrollAnchor = null }) {
                                                 )}
                                             </div>
                                         </div>
+                                    ) : isComputing ? (
+                                        <div className="min-h-[160px]" />
                                     ) : (
                                         <EmptyState
                                             title="Per-request prompt tokens unavailable"
@@ -3288,8 +5498,10 @@ export function ServingTab({ task = null, telemetry, scrollAnchor = null }) {
                                 title="Prompt Token Sources by Role"
                                 subtitle="Local Prefix Cache · External KV Transfer · Prefill Compute"
                                 help="Total prompt tokens processed per serving role broken down by inference engine source: local HBM prefix cache, external/CPU KV transfer, and prefill compute."
-                                helpFormula="Role_Prompt_Tokens = Local_Prefix_Cache + External_KV_Transfer + Prefill_Compute  (100% per role)"
+                                helpFormula='Role_Prompt_Tokens = sum by (role, source) (increase(vllm:prompt_tokens_by_source_total{source=~"local_cache_hit|external_kv_transfer|local_compute"}[W]))'
                                 helpAlign="start"
+                                computing={isComputing}
+                                computingLabel="Computing prompt token sources…"
                             >
                                 {promptTokensByRoleData.length > 0 ? (
                                     <div className="space-y-3">
@@ -3311,21 +5523,21 @@ export function ServingTab({ task = null, telemetry, scrollAnchor = null }) {
                                                                     key: 'local_cache',
                                                                     label: 'Local Prefix Cache',
                                                                     pct: localPct,
-                                                                    color: CHART_SERIES[1],
+                                                                    color: chartSeries[0],
                                                                     displayValue: `${formatCount(row.local_cache_tokens)} tok`,
                                                                 },
                                                                 {
                                                                     key: 'external_kv',
                                                                     label: 'External KV Transfer',
                                                                     pct: extPct,
-                                                                    color: CHART_SERIES[3],
+                                                                    color: chartSeries[1],
                                                                     displayValue: `${formatCount(row.external_kv_tokens)} tok`,
                                                                 },
                                                                 {
                                                                     key: 'fresh_compute',
                                                                     label: 'Prefill Compute',
                                                                     pct: freshPct,
-                                                                    color: CHART_SERIES[2],
+                                                                    color: chartSeries[2],
                                                                     displayValue: `${formatCount(row.local_compute_tokens)} tok`,
                                                                 },
                                                             ]}
@@ -3339,12 +5551,14 @@ export function ServingTab({ task = null, telemetry, scrollAnchor = null }) {
                                         </div>
                                         <ChartLegend
                                             entries={[
-                                                { label: 'Local Prefix Cache', color: CHART_SERIES[1] },
-                                                { label: 'External KV Transfer', color: CHART_SERIES[3] },
-                                                { label: 'Prefill Compute', color: CHART_SERIES[2] },
+                                                { label: 'Local Prefix Cache', color: chartSeries[0] },
+                                                { label: 'External KV Transfer', color: chartSeries[1] },
+                                                { label: 'Prefill Compute', color: chartSeries[2] },
                                             ]}
                                         />
                                     </div>
+                                ) : isComputing ? (
+                                    <div className="min-h-[160px]" />
                                 ) : (
                                     <EmptyState
                                         title="Prompt token sources by role unavailable"
@@ -3356,8 +5570,10 @@ export function ServingTab({ task = null, telemetry, scrollAnchor = null }) {
                             {perPod.length > 0 && (
                                 <Panel
                                     title="Per-Pod vLLM Summary"
+                                    computing={isComputing}
+                                    computingLabel="Collecting per-pod server telemetry…"
                                     help="Per-pod mean engine throughput, running and waiting requests, KV-cache usage, and prefix-cache hit rate across serving pods."
-                                    helpFormula="Per-pod mean over scrape window (peak/mean for KV Cache %)"
+                                    helpFormula="Per-pod: sum by (pod) (rate(vllm:{request_success,prompt_tokens,generation_tokens}_total[30s])), sum by (pod) (vllm:num_requests_{running,waiting}), avg by (pod) (vllm:kv_cache_usage_perc) * 100"
                                     helpAlign="start"
                                 >
                                     <div className="overflow-x-auto xl:overflow-visible">
@@ -3387,7 +5603,7 @@ export function ServingTab({ task = null, telemetry, scrollAnchor = null }) {
                                                                 label="Req/s column help"
                                                                 align="start"
                                                                 iconSize={11}
-                                                                formula="Mean_scrapes(ΔPod_Completed_Requests / Δt)"
+                                                                formula="mean_t(sum by (pod) (rate(vllm:request_success_total[30s])))"
                                                             >
                                                                 Mean request rate handled by this pod over the run (req/s).
                                                             </HelpTooltip>
@@ -3400,7 +5616,7 @@ export function ServingTab({ task = null, telemetry, scrollAnchor = null }) {
                                                                 label="Prefill (tok/s) column help"
                                                                 align="center"
                                                                 iconSize={11}
-                                                                formula="Mean_scrapes(ΔPod_Prompt_Tokens / Δt)"
+                                                                formula="mean_t(sum by (pod) (rate(vllm:prompt_tokens_total[30s])))"
                                                             >
                                                                 Mean prefill (input/prompt) token processing throughput on this pod (tok/s).
                                                             </HelpTooltip>
@@ -3413,7 +5629,7 @@ export function ServingTab({ task = null, telemetry, scrollAnchor = null }) {
                                                                 label="Decode (tok/s) column help"
                                                                 align="center"
                                                                 iconSize={11}
-                                                                formula="Mean_scrapes(ΔPod_Generated_Tokens / Δt)"
+                                                                formula="mean_t(sum by (pod) (rate(vllm:generation_tokens_total[30s])))"
                                                             >
                                                                 Mean decode (output/generated) token throughput on this pod (tok/s).
                                                             </HelpTooltip>
@@ -3426,7 +5642,7 @@ export function ServingTab({ task = null, telemetry, scrollAnchor = null }) {
                                                                 label="Running column help"
                                                                 align="center"
                                                                 iconSize={11}
-                                                                formula="Mean_scrapes(Pod_Active_Running_Requests(t))"
+                                                                formula="mean_t(sum by (pod) (vllm:num_requests_running))"
                                                             >
                                                                 Mean active requests concurrently executing on this pod (req).
                                                             </HelpTooltip>
@@ -3439,7 +5655,7 @@ export function ServingTab({ task = null, telemetry, scrollAnchor = null }) {
                                                                 label="Waiting column help"
                                                                 align="end"
                                                                 iconSize={11}
-                                                                formula="Mean_scrapes(Pod_Queued_Waiting_Requests(t))"
+                                                                formula="mean_t(sum by (pod) (vllm:num_requests_waiting))"
                                                             >
                                                                 Mean requests queued waiting for execution slots or KV memory on this pod (req).
                                                             </HelpTooltip>
@@ -3452,7 +5668,7 @@ export function ServingTab({ task = null, telemetry, scrollAnchor = null }) {
                                                                 label="KV Cache (%) column help"
                                                                 align="end"
                                                                 iconSize={11}
-                                                                formula="max_or_mean_scrapes((Used_Pod_KV_Blocks / Total_Pod_KV_Blocks) × 100)"
+                                                                formula="max_or_mean_t(avg by (pod) (vllm:kv_cache_usage_perc) * 100)"
                                                             >
                                                                 Peak or mean HBM KV-cache usage (%) on this pod; values above 90% risk preemption.
                                                             </HelpTooltip>
@@ -3465,7 +5681,7 @@ export function ServingTab({ task = null, telemetry, scrollAnchor = null }) {
                                                                 label="Prefix Cache Hit Rate (%) column help"
                                                                 align="end"
                                                                 iconSize={11}
-                                                                formula="Mean_scrapes((ΔPod_Cached_Prompt_Tokens / ΔPod_Total_Prompt_Tokens) × 100)"
+                                                                formula="mean_t(sum by (pod) (rate(vllm:prefix_cache_hits_total[30s])) / sum by (pod) (rate(vllm:prefix_cache_queries_total[30s])) * 100)"
                                                             >
                                                                 Mean percentage of queried prompt tokens matched in this pod&apos;s local prefix cache.
                                                             </HelpTooltip>
@@ -3506,12 +5722,12 @@ export function ServingTab({ task = null, telemetry, scrollAnchor = null }) {
                                     label="Inference Gateway and EPP routing load help"
                                     align="start"
                                     iconSize={13}
-                                    formula="EPP_InFlight(t), EPP_Sched_Pq(t), Endpoint_Share(%) = (Endpoint_Rate / Σ Endpoint_Rates) × 100"
+                                    formula="sum(llm_d_epp_request_running), histogram_quantile(q, sum by (le) (rate(llm_d_epp_scheduler_e2e_duration_seconds_bucket[30s]))), Endpoint_Share(%) = Endpoint_Rate / Σ Endpoint_Rates × 100"
                                 >
                                     Inference Gateway and Endpoint Picker (EPP) routing metrics: EPP in-flight concurrency, scheduling/plugin overhead, cache-aware routing predictions, and per-endpoint traffic distribution.
                                 </HelpTooltip>
                             </div>
-                            <Panel>
+                            <Panel computing={isComputing} computingLabel="Collecting EPP telemetry…">
                                 {hasEppData ? (
                                     <div className="space-y-5">
                                         <div className="grid gap-4 sm:grid-cols-2 xl:grid-cols-4">
@@ -3520,20 +5736,20 @@ export function ServingTab({ task = null, telemetry, scrollAnchor = null }) {
                                                 icon={<Activity className="h-4 w-4" />}
                                                 title="EPP In-Flight Requests"
                                                 help="Mean concurrent requests actively tracked in-flight by the Endpoint Picker (EPP) across backend pods (req)."
-                                                helpFormula="Mean_scrapes(EPP_InFlight_Requests(t))"
+                                                helpFormula="mean_t(sum(llm_d_epp_request_running))"
                                                 value={formatNumber(eppInflightMean)}
                                                 details={[
                                                     {
                                                         label: 'Peak',
                                                         value: formatNumber(eppInflightMax),
                                                         help: 'Maximum concurrent in-flight requests tracked by EPP in any scrape interval.',
-                                                        formula: 'max_scrapes(EPP_InFlight_Requests(t))',
+                                                        formula: 'max_t(sum(llm_d_epp_request_running))',
                                                     },
                                                     {
                                                         label: 'Ready Endpoints',
                                                         value: formatNumber(eppReadyEndpoints),
                                                         help: 'Mean number of backend serving pods marked ready to accept routed traffic.',
-                                                        formula: 'Mean_scrapes(Count(Ready_Backend_Endpoints(t)))',
+                                                        formula: 'mean_t(avg(llm_d_epp_ready_endpoints))',
                                                     },
                                                     ...(effectiveTokenLoadCv !== null ? [{
                                                         label: isDisaggregated ? 'Intra-Role Load CV' : 'Token Load CV',
@@ -3542,8 +5758,8 @@ export function ServingTab({ task = null, telemetry, scrollAnchor = null }) {
                                                             ? 'Maximum intra-role coefficient of variation of EPP in-flight token load across serving pools with at least two pods.'
                                                             : 'Coefficient of variation of EPP in-flight token load across serving endpoints.',
                                                         formula: isDisaggregated
-                                                            ? 'max_role(σ_pod(InFlight_Tokens) / μ_pod(InFlight_Tokens))'
-                                                            : 'σ_endpoint(InFlight_Tokens) / μ_endpoint(InFlight_Tokens)',
+                                                            ? 'max_role(σ_pod(llm_d_epp_inflight_tokens) / μ_pod(llm_d_epp_inflight_tokens))'
+                                                            : 'σ_endpoint(sum by (endpoint) (llm_d_epp_inflight_tokens)) / μ_endpoint(sum by (endpoint) (llm_d_epp_inflight_tokens))',
                                                     }] : []),
                                                 ]}
                                             />
@@ -3552,13 +5768,13 @@ export function ServingTab({ task = null, telemetry, scrollAnchor = null }) {
                                                 icon={<Network className="h-4 w-4" />}
                                                 title="EPP Scheduling Latency"
                                                 help="Mean of per-scrape median end-to-end endpoint selection duration inside EPP (ms). Measures routing overhead before dispatch."
-                                                helpFormula="Mean_scrapes(HistogramQuantile(0.50, ΔEPP_Scheduler_E2E_Buckets / Δt))"
+                                                helpFormula="mean_t(histogram_quantile(0.50, sum by (le) (rate(llm_d_epp_scheduler_e2e_duration_seconds_bucket[30s]))) * 1000)"
                                                 value={eppSchedulerP50 !== null ? formatMilliseconds(eppSchedulerP50) : '—'}
                                                 details={[{
                                                     label: 'P90',
                                                     value: formatMilliseconds(eppSchedulerP90),
                                                     help: 'Mean 90th percentile EPP scheduling latency across scrape intervals (ms).',
-                                                    formula: 'Mean_scrapes(HistogramQuantile(0.90, ΔEPP_Scheduler_E2E_Buckets / Δt))',
+                                                    formula: 'mean_t(histogram_quantile(0.90, sum by (le) (rate(llm_d_epp_scheduler_e2e_duration_seconds_bucket[30s]))) * 1000)',
                                                 }]}
                                             />
                                             <StatCard
@@ -3566,20 +5782,20 @@ export function ServingTab({ task = null, telemetry, scrollAnchor = null }) {
                                                 icon={<Clock3 className="h-4 w-4" />}
                                                 title="EPP Plugin Latency"
                                                 help="Mean of per-scrape median duration spent running EPP filter and scorer plugins (ms). High values indicate expensive routing heuristics."
-                                                helpFormula="Mean_scrapes(HistogramQuantile(0.50, ΔEPP_Plugin_Duration_Buckets / Δt))"
+                                                helpFormula="mean_t(histogram_quantile(0.50, sum by (le) (rate(llm_d_epp_plugin_duration_seconds_bucket[30s]))) * 1000)"
                                                 value={eppPluginP50 !== null ? formatMilliseconds(eppPluginP50) : '—'}
                                                 details={[
                                                     {
                                                         label: 'P90',
                                                         value: formatMilliseconds(eppPluginP90),
                                                         help: 'Mean 90th percentile EPP plugin execution duration across scrape intervals (ms).',
-                                                        formula: 'Mean_scrapes(HistogramQuantile(0.90, ΔEPP_Plugin_Duration_Buckets / Δt))',
+                                                        formula: 'mean_t(histogram_quantile(0.90, sum by (le) (rate(llm_d_epp_plugin_duration_seconds_bucket[30s]))) * 1000)',
                                                     },
                                                     {
                                                         label: 'Gateway P90',
-                                                        value: istioP90Ms !== null ? formatMilliseconds(istioP90Ms) : 'Unavailable',
+                                                        value: istioP90Ms !== null ? formatMilliseconds(istioP90Ms) : (isComputing ? '—' : 'Unavailable'),
                                                         help: 'Mean 90th percentile request latency observed at the Inference Gateway ingress proxy (ms), when exported.',
-                                                        formula: 'Mean_scrapes(HistogramQuantile(0.90, ΔGateway_Request_Duration_Buckets / Δt))',
+                                                        formula: 'mean_t(histogram_quantile(0.90, sum by (le) (rate(istio_request_duration_milliseconds_bucket[30s]))))',
                                                     },
                                                 ]}
                                             />
@@ -3589,7 +5805,7 @@ export function ServingTab({ task = null, telemetry, scrollAnchor = null }) {
                                                     icon={<Gauge className="h-4 w-4" />}
                                                     title="P/D Routing Ratio"
                                                     help="Percentage of requests routed through disaggregated Prefill-to-Decode (P/D) scheduling rather than single-pod worker execution."
-                                                    helpFormula="PD_Routing_Ratio (%) = (Disaggregated_PD_Requests / Total_Routed_Requests) × 100"
+                                                    helpFormula='PD_Routing_Ratio (%) = sum(rate(llm_d_epp_disagg_decision_total{decision_type=~"prefill-decode|encode-prefill-decode"}[30s])) / sum(rate(llm_d_epp_request_total[30s])) * 100  [fallback: llm_d_epp_pd_decision_total]'
                                                     helpAlign="end"
                                                     value={pdDecisionRatio !== null ? formatNumber(pdDecisionRatio, '%') : 'N/A'}
                                                     details={[
@@ -3597,7 +5813,7 @@ export function ServingTab({ task = null, telemetry, scrollAnchor = null }) {
                                                             label: 'Avoided Prefill',
                                                             value: formatNumber(derived.avoided_prefill_ratio, '%'),
                                                             help: 'Estimated share of prompt prefill work avoided via prefix-aware routing or KV reuse (%).',
-                                                            formula: 'Avoided_Prefill (%) = (Router_Cached_Tokens / Router_Input_Tokens) × 100',
+                                                            formula: 'Avoided_Prefill (%) = sum(rate(llm_d_epp_request_cached_tokens_sum[30s])) / sum(rate(llm_d_epp_request_input_tokens_sum[30s])) * 100',
                                                         },
                                                         {
                                                             label: 'Mode',
@@ -3612,7 +5828,7 @@ export function ServingTab({ task = null, telemetry, scrollAnchor = null }) {
                                                     icon={<Gauge className="h-4 w-4" />}
                                                     title="EPP Predicted Prefix Cache Hit Rate"
                                                     help="Percentage of incoming prompt tokens predicted by the EPP prefix index to hit warm KV cache on the chosen worker pod."
-                                                    helpFormula="EPP_Predicted_Hit (%) = (Router_Cached_Tokens / Router_Input_Tokens) × 100"
+                                                    helpFormula="EPP_Predicted_Hit (%) = sum(rate(llm_d_epp_request_cached_tokens_sum[30s])) / sum(rate(llm_d_epp_request_input_tokens_sum[30s])) * 100  [fallback: llm_d_epp_prefix_predicted_cached_tokens_sum / llm_d_epp_prefix_prompt_tokens_sum]"
                                                     helpAlign="end"
                                                     value={eppPredictedCacheHit !== null ? formatNumber(eppPredictedCacheHit, '%') : 'Aggregated'}
                                                     details={[
@@ -3625,7 +5841,7 @@ export function ServingTab({ task = null, telemetry, scrollAnchor = null }) {
                                                             label: 'Prefix Index Entries',
                                                             value: prefixIndexEntries !== null ? formatCount(prefixIndexEntries) : '—',
                                                             help: 'Mean number of prefix block hashes tracked in the EPP prefix-cache routing index.',
-                                                            formula: 'Mean_scrapes(EPP_Prefix_Index_Entry_Count(t))',
+                                                            formula: 'mean_t(sum(kvcache_index_entry_count or llm_d_epp_prefix_indexer_size))',
                                                         },
                                                     ]}
                                                 />
@@ -3637,34 +5853,37 @@ export function ServingTab({ task = null, telemetry, scrollAnchor = null }) {
                                                 title="EPP Load · In-Flight & Request Rate"
                                                 subtitle="EPP in-flight requests (left) and EPP / vLLM request rate (right)"
                                                 help="EPP in-flight request count (left axis) compared against EPP and serving engine request rates in req/s (right axis) over elapsed time."
-                                                helpFormula="EPP_InFlight(t) vs EPP_Rate(t) = ΔEPP_Requests / Δt and Engine_Rate(t) = Σ_pods (ΔEngine_Requests / Δt)"
+                                                helpFormula="EPP_InFlight(t) = sum(llm_d_epp_request_running);  EPP_Rate(t) = sum(rate(llm_d_epp_request_total[30s]));  Engine_Rate(t) = sum(rate(vllm:request_success_total[30s]))"
                                                 helpAlign="start"
+                                                zoom={hasEppLoadSeries ? eppLoadZoom : undefined}
                                             >
                                                 {hasEppLoadSeries ? (
                                                     <>
-                                                        <div className="h-52 w-full">
+                                                        <TimeAxisZoomViewport zoom={eppLoadZoom} className="h-52 w-full">
                                                             <ResponsiveContainer width="100%" height="100%">
-                                                                <ComposedChart data={series} margin={{ top: 8, right: 16, left: 0, bottom: 8 }}>
+                                                                <ComposedChart data={eppLoadData} margin={{ top: 8, right: 16, left: 0, bottom: 8 }}>
                                                                     <CartesianGrid stroke="var(--border-color)" strokeDasharray="3 3" vertical={false} />
-                                                                    <XAxis dataKey="t" type="number" domain={['dataMin', 'dataMax']} tickFormatter={(v) => `${formatNumber(v)}s`} tick={AXIS_TICK} stroke="var(--border-color)" />
+                                                                    <XAxis dataKey="t" type="number" domain={eppLoadZoom.xDomain} allowDataOverflow={eppLoadZoom.isZoomed} tickFormatter={(v) => `${formatNumber(v)}s`} tick={AXIS_TICK} stroke="var(--border-color)" />
                                                                     <YAxis yAxisId="left" width={48} allowDecimals={false} tick={AXIS_TICK} stroke="var(--border-color)" label={{ value: 'req', angle: -90, position: 'insideLeft', fill: 'var(--text-muted)', fontSize: 10 }} />
                                                                     <YAxis yAxisId="right" orientation="right" width={52} tick={AXIS_TICK} stroke="var(--border-color)" label={{ value: 'req/s', angle: 90, position: 'insideRight', fill: 'var(--text-muted)', fontSize: 10 }} />
                                                                     <Tooltip content={<MixedLoadTooltip />} />
-                                                                    <Line yAxisId="left" type="monotone" dataKey="epp_running" name="EPP In-Flight (req)" stroke={CHART_SERIES[3]} strokeWidth={2} connectNulls dot={sparseDotProp(series, 'epp_running', CHART_SERIES[3])} isAnimationActive={false} />
-                                                                    <Line yAxisId="right" type="monotone" dataKey="router_rps" name="EPP Request Rate (req/s)" stroke={CHART_SERIES[0]} strokeWidth={2} connectNulls dot={sparseDotProp(series, 'router_rps', CHART_SERIES[0])} isAnimationActive={false} />
-                                                                    <Line yAxisId="right" type="monotone" dataKey="engine_rps" name="vLLM Request Rate (req/s)" stroke={CHART_SERIES[1]} strokeWidth={1.75} strokeDasharray="4 3" connectNulls dot={sparseDotProp(series, 'engine_rps', CHART_SERIES[1])} isAnimationActive={false} />
+                                                                    <Line yAxisId="left" type="monotone" dataKey="epp_running" name="EPP In-Flight (req)" stroke={lineSeries[0]} strokeWidth={2} connectNulls dot={sparseDotProp(eppLoadData, 'epp_running', lineSeries[0])} isAnimationActive={false} />
+                                                                    <Line yAxisId="right" type="monotone" dataKey="router_rps" name="EPP Request Rate (req/s)" stroke={lineSeries[1]} strokeWidth={2} connectNulls dot={sparseDotProp(eppLoadData, 'router_rps', lineSeries[1])} isAnimationActive={false} />
+                                                                    <Line yAxisId="right" type="monotone" dataKey="engine_rps" name="vLLM Request Rate (req/s)" stroke={lineSeries[2]} strokeWidth={1.75} strokeDasharray="4 3" connectNulls dot={sparseDotProp(eppLoadData, 'engine_rps', lineSeries[2])} isAnimationActive={false} />
                                                                 </ComposedChart>
                                                             </ResponsiveContainer>
-                                                        </div>
+                                                        </TimeAxisZoomViewport>
                                                         <ChartLegend
                                                             className="mt-3"
                                                             entries={[
-                                                                { label: 'EPP In-Flight (req)', color: CHART_SERIES[3] },
-                                                                { label: 'EPP Request Rate (req/s)', color: CHART_SERIES[0] },
-                                                                { label: 'vLLM Request Rate (req/s)', color: CHART_SERIES[1] },
+                                                                { label: 'EPP In-Flight (req)', color: lineSeries[0] },
+                                                                { label: 'EPP Request Rate (req/s)', color: lineSeries[1] },
+                                                                { label: 'vLLM Request Rate (req/s)', color: lineSeries[2] },
                                                             ]}
                                                         />
                                                     </>
+                                                ) : isComputing ? (
+                                                    <div className="min-h-[160px]" />
                                                 ) : (
                                                     <EmptyState title="No EPP load time series" message="Per-scrape EPP request rate and in-flight gauges were not emitted." />
                                                 )}
@@ -3674,35 +5893,38 @@ export function ServingTab({ task = null, telemetry, scrollAnchor = null }) {
                                                 title="EPP Scheduling & Plugin Latency"
                                                 subtitle="EPP scheduling and plugin execution overhead (ms)"
                                                 help="P50 and P90 EPP scheduling and plugin execution latencies over elapsed time (ms). Sustained spikes indicate EPP CPU or lock contention."
-                                                helpFormula="HistogramQuantile(q, ΔEPP_Stage_Buckets / Δt)  (q ∈ {0.50, 0.90})"
+                                                helpFormula="histogram_quantile(q, sum by (le) (rate(llm_d_epp_{scheduler_e2e|plugin}_duration_seconds_bucket[30s]))) * 1000  (q ∈ {0.50, 0.90})"
                                                 helpAlign="end"
+                                                zoom={hasEppLatencySeries ? eppLatencyZoom : undefined}
                                             >
                                                 {hasEppLatencySeries ? (
                                                     <>
-                                                        <div className="h-52 w-full">
+                                                        <TimeAxisZoomViewport zoom={eppLatencyZoom} className="h-52 w-full">
                                                             <ResponsiveContainer width="100%" height="100%">
-                                                                <LineChart data={series} margin={{ top: 8, right: 16, left: 0, bottom: 8 }}>
+                                                                <LineChart data={eppLatencyData} margin={{ top: 8, right: 16, left: 0, bottom: 8 }}>
                                                                     <CartesianGrid stroke="var(--border-color)" strokeDasharray="3 3" vertical={false} />
-                                                                    <XAxis dataKey="t" type="number" domain={['dataMin', 'dataMax']} tickFormatter={(v) => `${formatNumber(v)}s`} tick={AXIS_TICK} stroke="var(--border-color)" />
+                                                                    <XAxis dataKey="t" type="number" domain={eppLatencyZoom.xDomain} allowDataOverflow={eppLatencyZoom.isZoomed} tickFormatter={(v) => `${formatNumber(v)}s`} tick={AXIS_TICK} stroke="var(--border-color)" />
                                                                     <YAxis width={56} allowDecimals tickFormatter={formatMsAxisTick} tick={AXIS_TICK} stroke="var(--border-color)" label={{ value: 'ms', angle: -90, position: 'insideLeft', fill: 'var(--text-muted)', fontSize: 10 }} />
                                                                     <Tooltip content={<MsTooltip />} />
-                                                                    <Line type="monotone" dataKey="epp_sched_p50" name="EPP Scheduling P50" stroke={CHART_SERIES[0]} strokeWidth={2} connectNulls dot={sparseDotProp(series, 'epp_sched_p50', CHART_SERIES[0])} isAnimationActive={false} />
-                                                                    <Line type="monotone" dataKey="epp_sched_p90" name="EPP Scheduling P90" stroke={CHART_SERIES[1]} strokeWidth={1.75} strokeDasharray="4 3" connectNulls dot={sparseDotProp(series, 'epp_sched_p90', CHART_SERIES[1])} isAnimationActive={false} />
-                                                                    <Line type="monotone" dataKey="epp_plugin_p50" name="EPP Plugin P50" stroke={CHART_SERIES[2]} strokeWidth={1.75} connectNulls dot={sparseDotProp(series, 'epp_plugin_p50', CHART_SERIES[2])} isAnimationActive={false} />
-                                                                    <Line type="monotone" dataKey="epp_plugin_p90" name="EPP Plugin P90" stroke={CHART_SERIES[4]} strokeWidth={1.5} strokeDasharray="4 3" connectNulls dot={sparseDotProp(series, 'epp_plugin_p90', CHART_SERIES[4])} isAnimationActive={false} />
+                                                                    <Line type="monotone" dataKey="epp_sched_p50" name="EPP Scheduling P50" stroke={lineSeries[0]} strokeWidth={2} connectNulls dot={sparseDotProp(eppLatencyData, 'epp_sched_p50', lineSeries[0])} isAnimationActive={false} />
+                                                                    <Line type="monotone" dataKey="epp_sched_p90" name="EPP Scheduling P90" stroke={lineSeries[1]} strokeWidth={1.75} strokeDasharray="4 3" connectNulls dot={sparseDotProp(eppLatencyData, 'epp_sched_p90', lineSeries[1])} isAnimationActive={false} />
+                                                                    <Line type="monotone" dataKey="epp_plugin_p50" name="EPP Plugin P50" stroke={lineSeries[2]} strokeWidth={1.75} connectNulls dot={sparseDotProp(eppLatencyData, 'epp_plugin_p50', lineSeries[2])} isAnimationActive={false} />
+                                                                    <Line type="monotone" dataKey="epp_plugin_p90" name="EPP Plugin P90" stroke={lineSeries[3]} strokeWidth={1.5} strokeDasharray="4 3" connectNulls dot={sparseDotProp(eppLatencyData, 'epp_plugin_p90', lineSeries[3])} isAnimationActive={false} />
                                                                 </LineChart>
                                                             </ResponsiveContainer>
-                                                        </div>
+                                                        </TimeAxisZoomViewport>
                                                         <ChartLegend
                                                             className="mt-3"
                                                             entries={[
-                                                                { label: 'EPP Scheduling P50', color: CHART_SERIES[0] },
-                                                                { label: 'EPP Scheduling P90', color: CHART_SERIES[1] },
-                                                                { label: 'EPP Plugin P50', color: CHART_SERIES[2] },
-                                                                { label: 'EPP Plugin P90', color: CHART_SERIES[4] },
+                                                                { label: 'EPP Scheduling P50', color: lineSeries[0] },
+                                                                { label: 'EPP Scheduling P90', color: lineSeries[1] },
+                                                                { label: 'EPP Plugin P50', color: lineSeries[2] },
+                                                                { label: 'EPP Plugin P90', color: lineSeries[3] },
                                                             ]}
                                                         />
                                                     </>
+                                                ) : isComputing ? (
+                                                    <div className="min-h-[160px]" />
                                                 ) : (
                                                     <EmptyState title="EPP latency time series unavailable" message="EPP scheduling and plugin latency histograms were not sampled over time." />
                                                 )}
@@ -3739,7 +5961,7 @@ export function ServingTab({ task = null, telemetry, scrollAnchor = null }) {
                                                                         label="Share % column help"
                                                                         align="center"
                                                                         iconSize={11}
-                                                                        formula="Endpoint_Share (%) = (Endpoint_Rate / Σ_endpoints Endpoint_Rate) × 100"
+                                                                        formula="Endpoint_Share (%) = sum by (endpoint) (rate(llm_d_epp_request_total[30s])) / sum(rate(llm_d_epp_request_total[30s])) * 100"
                                                                     >
                                                                         Percentage of routed requests sent to this endpoint; skew often reflects prefix-cache affinity.
                                                                     </HelpTooltip>
@@ -3752,7 +5974,7 @@ export function ServingTab({ task = null, telemetry, scrollAnchor = null }) {
                                                                         label="Endpoint Rate column help"
                                                                         align="end"
                                                                         iconSize={11}
-                                                                        formula="Mean_scrapes(ΔEndpoint_Requests / Δt)"
+                                                                        formula="mean_t(sum by (endpoint) (rate(llm_d_epp_request_total[30s])))"
                                                                     >
                                                                         Mean request arrival rate dispatched to this endpoint (req/s).
                                                                     </HelpTooltip>
@@ -3765,7 +5987,7 @@ export function ServingTab({ task = null, telemetry, scrollAnchor = null }) {
                                                                         label="In-Flight Token Load column help"
                                                                         align="end"
                                                                         iconSize={11}
-                                                                        formula="Mean_scrapes(Endpoint_InFlight_Tokens(t))"
+                                                                        formula="mean_t(sum by (endpoint) (llm_d_epp_inflight_tokens))"
                                                                     >
                                                                         Mean concurrent token load queued or executing on this endpoint as tracked by EPP.
                                                                     </HelpTooltip>
@@ -3800,6 +6022,8 @@ export function ServingTab({ task = null, telemetry, scrollAnchor = null }) {
                                             </div>
                                         )}
                                     </div>
+                                ) : isComputing ? (
+                                    <div className="min-h-[160px]" />
                                 ) : (
                                     <EmptyState
                                         icon={<Network className="h-6 w-6" />}
@@ -3808,6 +6032,266 @@ export function ServingTab({ task = null, telemetry, scrollAnchor = null }) {
                                     />
                                 )}
                             </Panel>
+
+                            {/* #s-routing: EPP Predicted vs vLLM Actual Prefix Cache Hit Rate */}
+                            <div id="s-routing" className="scroll-mt-16">
+                                <ChartContainer
+                                    className="min-w-0"
+                                    title="EPP Predicted vs vLLM Actual Prefix Cache Hit Rate"
+                                    alerts={sectionAlerts['s-routing']}
+                                    subtitle="EPP predicted prefix cache hit rate (%) vs vLLM actual prefix cache hit rate (%)"
+                                    help="Compares Endpoint Picker (EPP)'s predicted prefix cache hit rate (%) with the serving engine's actual prefix cache hit rate (%) over time. Large positive gaps suggest stale EPP prefix cache indices or worker KV evictions."
+                                    helpFormula="Gap_pp = EPP_Predicted_Hit_% − Engine_Actual_Hit_%;  EPP = sum(rate(llm_d_epp_request_cached_tokens_sum[30s])) / sum(rate(llm_d_epp_request_input_tokens_sum[30s])) * 100;  Engine = sum(rate(vllm:prefix_cache_hits_total[30s])) / sum(rate(vllm:prefix_cache_queries_total[30s])) * 100"
+                                    helpAlign="start"
+                                    computing={isComputing}
+                                    computingLabel="Computing prefix cache comparison…"
+                                    zoom={hasRoutingComparison && routingSeries.length > 0 ? routingZoom : undefined}
+                                >
+                                    {hasRoutingComparison ? (
+                                        <div className="space-y-4">
+                                            {(eppExpectedHitPct != null || vllmActualHitPct != null) && (
+                                                <div className="grid min-w-0 grid-cols-1 gap-3 text-xs sm:grid-cols-3">
+                                                    <div className="min-w-0 rounded-lg border border-theme-border bg-theme-card p-2.5">
+                                                        <div className="flex items-center gap-1 text-[10px] uppercase tracking-wider text-theme-muted">
+                                                            <span className="truncate">EPP Predicted</span>
+                                                            <HelpTooltip
+                                                                label="EPP Predicted hit help"
+                                                                align="start"
+                                                                iconSize={11}
+                                                                formula="EPP_Predicted_Hit (%) = sum(rate(llm_d_epp_request_cached_tokens_sum[30s])) / sum(rate(llm_d_epp_request_input_tokens_sum[30s])) * 100  [fallback: llm_d_epp_prefix_predicted_cached_tokens_sum / llm_d_epp_prefix_prompt_tokens_sum]"
+                                                            >
+                                                                Prefix cache hit rate (%) predicted by Endpoint Picker (EPP) from its in-memory prefix index.
+                                                            </HelpTooltip>
+                                                        </div>
+                                                        <div className="mt-0.5 truncate font-mono font-semibold text-theme-text">{formatNumber(eppExpectedHitPct, '%')}</div>
+                                                    </div>
+                                                    <div className="min-w-0 rounded-lg border border-theme-border bg-theme-card p-2.5">
+                                                        <div className="flex items-center gap-1 text-[10px] uppercase tracking-wider text-theme-muted">
+                                                            <span className="truncate">vLLM Actual</span>
+                                                            <HelpTooltip
+                                                                label="vLLM Actual hit help"
+                                                                align="center"
+                                                                iconSize={11}
+                                                                formula="Engine_Actual_Hit (%) = sum(rate(vllm:prefix_cache_hits_total[30s])) / sum(rate(vllm:prefix_cache_queries_total[30s])) * 100"
+                                                            >
+                                                                Actual prefix cache hit rate (%) reported by serving engine metrics during prompt processing.
+                                                            </HelpTooltip>
+                                                        </div>
+                                                        <div className="mt-0.5 truncate font-mono font-semibold text-theme-text">{formatNumber(vllmActualHitPct, '%')}</div>
+                                                    </div>
+                                                    <div className="min-w-0 rounded-lg border border-theme-border bg-theme-card p-2.5">
+                                                        <div className="flex items-center gap-1 text-[10px] uppercase tracking-wider text-theme-muted">
+                                                            <span className="truncate">Prediction Gap</span>
+                                                            <HelpTooltip
+                                                                label="EPP vs vLLM cache gap help"
+                                                                align="end"
+                                                                iconSize={11}
+                                                                formula="Prediction_Gap (pp) = (sum(rate(llm_d_epp_request_cached_tokens_sum[30s])) / sum(rate(llm_d_epp_request_input_tokens_sum[30s])) − sum(rate(vllm:prefix_cache_hits_total[30s])) / sum(rate(vllm:prefix_cache_queries_total[30s]))) * 100"
+                                                            >
+                                                                Percentage-point discrepancy between EPP predicted hit rate (%) and serving engine actual hit rate (%). Large gaps indicate cache eviction or routing drift.
+                                                            </HelpTooltip>
+                                                        </div>
+                                                        <div className="mt-0.5 truncate font-mono font-semibold text-theme-text">{formatNumber(routingGapPct, '%')}</div>
+                                                    </div>
+                                                </div>
+                                            )}
+                                            {routingSeries.length > 0 && (
+                                                <>
+                                                    <TimeAxisZoomViewport zoom={routingZoom} className="h-52 w-full">
+                                                        <ResponsiveContainer width="100%" height="100%">
+                                                            <LineChart data={routingChartData} margin={{ top: 8, right: 16, left: 0, bottom: 8 }}>
+                                                                <CartesianGrid stroke="var(--border-color)" strokeDasharray="3 3" vertical={false} />
+                                                                <XAxis
+                                                                    dataKey="t"
+                                                                    type="number"
+                                                                    domain={routingZoom.xDomain}
+                                                                    allowDataOverflow={routingZoom.isZoomed}
+                                                                    tickFormatter={(v) => `${formatNumber(v)}s`}
+                                                                    tick={AXIS_TICK}
+                                                                    stroke="var(--border-color)"
+                                                                />
+                                                                <YAxis
+                                                                    domain={[0, 100]}
+                                                                    ticks={[0, 25, 50, 75, 100]}
+                                                                    allowDataOverflow
+                                                                    width={48}
+                                                                    tick={AXIS_TICK}
+                                                                    stroke="var(--border-color)"
+                                                                    label={{ value: '%', angle: -90, position: 'insideLeft', fill: 'var(--text-muted)', fontSize: 10 }}
+                                                                />
+                                                                <Tooltip cursor={LINE_TOOLTIP_CURSOR} content={<PctTooltip />} />
+                                                                <Line type="monotone" dataKey="epp_hit_pct" name="EPP Predicted Prefix Cache Hit Rate (%)" stroke={lineSeries[0]} strokeWidth={2} connectNulls dot={sparseDotProp(routingChartData, 'epp_hit_pct', lineSeries[0])} isAnimationActive={false} />
+                                                                <Line type="monotone" dataKey="vllm_hit_pct" name="vLLM Actual Prefix Cache Hit Rate (%)" stroke={lineSeries[1]} strokeWidth={2} connectNulls dot={sparseDotProp(routingChartData, 'vllm_hit_pct', lineSeries[1])} isAnimationActive={false} />
+                                                            </LineChart>
+                                                        </ResponsiveContainer>
+                                                    </TimeAxisZoomViewport>
+                                                    <ChartLegend
+                                                        entries={[
+                                                            { label: 'EPP Predicted Prefix Cache Hit Rate (%)', color: lineSeries[0] },
+                                                            { label: 'vLLM Actual Prefix Cache Hit Rate (%)', color: lineSeries[1] },
+                                                        ]}
+                                                    />
+                                                </>
+                                            )}
+                                        </div>
+                                    ) : isComputing ? (
+                                        <div className="min-h-[160px]" />
+                                    ) : (
+                                        <EmptyState
+                                            title="EPP vs vLLM cache comparison unavailable"
+                                            message="EPP prefix-cache index metrics are only populated when traffic routes through an EPP-monitored gateway."
+                                        />
+                                    )}
+                                </ChartContainer>
+                            </div>
+
+                            {/* #s-pods: Per-Pod Load Skew */}
+                            <div id="s-pods" className="scroll-mt-16">
+                                <ChartContainer
+                                    title="Per-Pod Load Skew"
+                                    alerts={sectionAlerts['s-pods']}
+                                    subtitle={isDisaggregated ? 'Disaggregated Prefill / Decode pod distribution' : 'Aggregated Worker pod distribution'}
+                                    help="Compares per-pod request rate, waiting requests, peak KV cache usage (%), and prefix cache hit rate (%) from Prometheus pod metrics. High skew highlights load imbalance or P/D bottlenecks."
+                                    helpFormula="Skew_Ratio = max_pod(Pod_Load) / mean_pod(Pod_Load)  (N ≥ 2; sum by (pod) (rate(vllm:request_success_total[30s])) | sum by (pod) (vllm:num_requests_waiting))"
+                                    helpAlign="end"
+                                    computing={isComputing}
+                                    computingLabel="Computing per-pod load skew…"
+                                    actions={skewRatio !== null && (
+                                        <span className="inline-flex items-center gap-1">
+                                            <Badge tone={(Boolean(podSkew.skew_triggered) || Number(skewRatio) >= 2.0) ? 'warning' : 'success'} size="sm">
+                                                Skew Ratio: {formatNumber(skewRatio, 'x')}
+                                            </Badge>
+                                            <HelpTooltip
+                                                label="Pod skew ratio help"
+                                                align="end"
+                                                iconSize={12}
+                                                formula="Skew_Ratio = max_pod(Pod_Load) / mean_pod(Pod_Load)  [vllm:request_success_total / vllm:num_requests_waiting]"
+                                            >
+                                                Ratio of busiest-to-mean pod request rate or waiting requests. Ratios at or above 2.0x signal uneven routing or P/D stage imbalance.
+                                            </HelpTooltip>
+                                        </span>
+                                    )}
+                                >
+                                    {podRows.length > 0 ? (
+                                        <div className="space-y-4">
+                                            <div className="h-44 w-full">
+                                                <ResponsiveContainer width="100%" height="100%">
+                                                    <BarChart data={podChartData} barCategoryGap="25%" margin={{ top: 8, right: 16, left: 0, bottom: 4 }}>
+                                                        <CartesianGrid stroke="var(--border-color)" strokeDasharray="3 3" vertical={false} />
+                                                        <XAxis dataKey="pod" tick={AXIS_TICK} stroke="var(--border-color)" />
+                                                        <YAxis
+                                                            width={52}
+                                                            tick={AXIS_TICK}
+                                                            stroke="var(--border-color)"
+                                                            label={{ value: 'req/s', angle: -90, position: 'insideLeft', fill: 'var(--text-muted)', fontSize: 10 }}
+                                                        />
+                                                        <Tooltip cursor={BAR_TOOLTIP_CURSOR} content={<PodLoadTooltip />} />
+                                                        <Bar dataKey="request_rate_rps" name="Request Rate (req/s)" fill={chartSeries[0]} radius={[6, 6, 0, 0]} maxBarSize={50} isAnimationActive={false} />
+                                                    </BarChart>
+                                                </ResponsiveContainer>
+                                            </div>
+                                            <div className="overflow-x-auto lg:overflow-visible rounded-lg border border-theme-border">
+                                                <table className="w-full text-left text-xs">
+                                                    <thead className="border-b border-theme-border text-[10px] uppercase tracking-wider text-theme-muted">
+                                                        <tr>
+                                                            <th className="px-3 py-2">
+                                                                <span className="inline-flex items-center gap-1">
+                                                                    <span>Pod</span>
+                                                                    <HelpTooltip label="Pod column help" align="start" iconSize={11}>
+                                                                        Kubernetes pod name of the serving engine instance.
+                                                                    </HelpTooltip>
+                                                                </span>
+                                                            </th>
+                                                            <th className="px-3 py-2">
+                                                                <span className="inline-flex items-center gap-1">
+                                                                    <span>Role</span>
+                                                                    <HelpTooltip label="Role column help" align="start" iconSize={11}>
+                                                                        Serving role assigned to the pod (Prefill, Decode, or Worker).
+                                                                    </HelpTooltip>
+                                                                </span>
+                                                            </th>
+                                                            <th className="px-3 py-2 text-right">
+                                                                <span className="inline-flex items-center justify-end gap-1">
+                                                                    <span>Req/s</span>
+                                                                    <HelpTooltip
+                                                                        label="Pod request rate column help"
+                                                                        align="end"
+                                                                        iconSize={11}
+                                                                        formula="Pod_RPS = mean_t(sum by (pod) (rate(vllm:request_success_total[30s])))"
+                                                                    >
+                                                                        Mean request throughput (req/s) handled by this pod over the telemetry window.
+                                                                    </HelpTooltip>
+                                                                </span>
+                                                            </th>
+                                                            <th className="px-3 py-2 text-right">
+                                                                <span className="inline-flex items-center justify-end gap-1">
+                                                                    <span>Waiting</span>
+                                                                    <HelpTooltip
+                                                                        label="Pod waiting requests column help"
+                                                                        align="end"
+                                                                        iconSize={11}
+                                                                        formula="Pod_Waiting = mean_t(sum by (pod) (vllm:num_requests_waiting))"
+                                                                    >
+                                                                        Mean number of waiting requests on this pod; high values signal local saturation.
+                                                                    </HelpTooltip>
+                                                                </span>
+                                                            </th>
+                                                            <th className="px-3 py-2 text-right">
+                                                                <span className="inline-flex items-center justify-end gap-1">
+                                                                    <span>Peak KV Cache (%)</span>
+                                                                    <HelpTooltip
+                                                                        label="Pod peak KV column help"
+                                                                        align="end"
+                                                                        iconSize={11}
+                                                                        formula="Pod_Peak_KV (%) = max_t(avg by (pod) (vllm:kv_cache_usage_perc) * 100)"
+                                                                    >
+                                                                        Maximum KV cache usage (%) reached on this pod; values near 100% risk preemptions.
+                                                                    </HelpTooltip>
+                                                                </span>
+                                                            </th>
+                                                            <th className="px-3 py-2 text-right">
+                                                                <span className="inline-flex items-center justify-end gap-1">
+                                                                    <span>Prefix Cache Hit Rate (%)</span>
+                                                                    <HelpTooltip
+                                                                        label="Pod prefix hit column help"
+                                                                        align="end"
+                                                                        iconSize={11}
+                                                                        formula="Pod_Prefix_Hit (%) = mean_t(sum by (pod) (rate(vllm:prefix_cache_hits_total[30s])) / sum by (pod) (rate(vllm:prefix_cache_queries_total[30s])) * 100)"
+                                                                    >
+                                                                        Mean prefix cache hit rate (%) on this pod; higher values reduce prefill compute load.
+                                                                    </HelpTooltip>
+                                                                </span>
+                                                            </th>
+                                                        </tr>
+                                                    </thead>
+                                                    <tbody className="divide-y divide-theme-border">
+                                                        {podRows.map((row) => (
+                                                            <tr key={row.pod} className="text-theme-text">
+                                                                <td className="px-3 py-2 font-mono font-semibold">{row.pod}</td>
+                                                                <td className="px-3 py-2">
+                                                                    <Badge tone="neutral" size="xs">{displayName(row.role || 'worker')}</Badge>
+                                                                </td>
+                                                                <td className="px-3 py-2 text-right font-mono">{formatNumber(row.request_rate_rps)}</td>
+                                                                <td className="px-3 py-2 text-right font-mono">{formatNumber(row.avg_waiting)}</td>
+                                                                <td className="px-3 py-2 text-right font-mono">{formatNumber(row.peak_kv_pct, '%')}</td>
+                                                                <td className="px-3 py-2 text-right font-mono">{formatNumber(row.prefix_hit_pct, '%')}</td>
+                                                            </tr>
+                                                        ))}
+                                                    </tbody>
+                                                </table>
+                                            </div>
+                                        </div>
+                                    ) : isComputing ? (
+                                        <div className="min-h-[160px]" />
+                                    ) : (
+                                        <EmptyState
+                                            icon={<Server className="h-6 w-6" />}
+                                            title="Per-pod load unavailable"
+                                            message="Pod-level inference metrics were not recorded for this run."
+                                        />
+                                    )}
+                                </ChartContainer>
+                            </div>
                         </section>
                     )}
 
@@ -3820,26 +6304,29 @@ export function ServingTab({ task = null, telemetry, scrollAnchor = null }) {
                                     label="KV cache capacity and usage help"
                                     align="start"
                                     iconSize={13}
-                                    formula="KV_Usage (%) = (Used_Device_KV_Blocks / Total_Device_KV_Blocks) × 100; HBM_Tokens = Device_KV_Blocks × Block_Size"
+                                    formula="KV_Usage (%) = avg(vllm:kv_cache_usage_perc) * 100;  HBM_Tokens = vllm:cache_config_info{num_gpu_blocks × block_size}"
                                 >
                                     Accelerator HBM key-value cache capacity, paged block geometry, and usage percentage across the serving run.
                                 </HelpTooltip>
+                                {!isComputing && !(hasKvSeries || hasKvTierSeries) && (
+                                    <AlertTooltip alerts={sectionAlerts['s-cache']} label="KV Cache issues" />
+                                )}
                             </div>
-                            <Panel className="space-y-4">
+                            <Panel className="space-y-4" computing={isComputing} computingLabel="Collecting KV cache telemetry…">
                                 <div className="grid gap-4 sm:grid-cols-2 xl:grid-cols-4">
                                     <StatCard
                                         compact
                                         icon={<Database className="h-4 w-4" />}
                                         title="KV Cache Usage (Peak / Mean)"
                                         help="Peak HBM KV-cache usage (%) reached across serving pods; values above 90% risk request queuing or preemption."
-                                        helpFormula="max_scrapes((Used_Device_KV_Blocks / Total_Device_KV_Blocks) × 100)"
+                                        helpFormula="max_t(avg(vllm:kv_cache_usage_perc) * 100)  [fallback: vllm:gpu_cache_usage_perc]"
                                         value={kvPeakPct !== null ? formatNumber(kvPeakPct, '%') : '—'}
                                         tone={kvPeakPct !== null && kvPeakPct >= 90 ? 'warning' : 'neutral'}
                                         details={[{
                                             label: 'Mean Usage',
                                             value: formatNumber(kvMeanPct, '%'),
                                             help: 'Average HBM KV-cache usage (%) across scrape intervals during the run.',
-                                            formula: 'Mean_scrapes((Used_Device_KV_Blocks / Total_Device_KV_Blocks) × 100)',
+                                            formula: 'mean_t(avg(vllm:kv_cache_usage_perc) * 100)',
                                         }]}
                                     />
                                     <StatCard
@@ -3847,7 +6334,7 @@ export function ServingTab({ task = null, telemetry, scrollAnchor = null }) {
                                         icon={<Layers className="h-4 w-4" />}
                                         title="HBM Capacity"
                                         help="Total key-value cache token capacity provisioned in accelerator HBM across the reported engine configuration (tok)."
-                                        helpFormula="HBM_Capacity (tok) = Device_KV_Blocks × Block_Size_Tokens"
+                                        helpFormula="HBM_Capacity (tok) = vllm:cache_config_info{num_gpu_blocks × block_size}"
                                         value={hbmCapacityTokens !== null ? `${formatCount(hbmCapacityTokens)} tok` : '—'}
                                         details={[
                                             {
@@ -3859,13 +6346,13 @@ export function ServingTab({ task = null, telemetry, scrollAnchor = null }) {
                                                 label: 'Prefill HBM',
                                                 value: `${formatCount(prefillHbmCapTokens)} tok`,
                                                 help: 'Total accelerator HBM KV-cache token capacity provisioned across Prefill pods.',
-                                                formula: 'Prefill_HBM (tok) = Σ_prefill (Device_KV_Blocks × Block_Size_Tokens)',
+                                                formula: 'Prefill_HBM (tok) = Σ_prefill vllm:cache_config_info{num_gpu_blocks × block_size}',
                                             }] : []),
                                             ...(isDisaggregated && decodeHbmCapTokens ? [{
                                                 label: 'Decode HBM',
                                                 value: `${formatCount(decodeHbmCapTokens)} tok`,
                                                 help: 'Total accelerator HBM KV-cache token capacity provisioned across Decode pods.',
-                                                formula: 'Decode_HBM (tok) = Σ_decode (Device_KV_Blocks × Block_Size_Tokens)',
+                                                formula: 'Decode_HBM (tok) = Σ_decode vllm:cache_config_info{num_gpu_blocks × block_size}',
                                             }] : []),
                                         ]}
                                     />
@@ -3874,13 +6361,13 @@ export function ServingTab({ task = null, telemetry, scrollAnchor = null }) {
                                         icon={<Server className="h-4 w-4" />}
                                         title="Effective Capacity"
                                         help="Usable KV-cache token capacity available for active sequences and prefix reuse across HBM and CPU tiers (tok)."
-                                        helpFormula="Effective_Capacity (tok) = HBM_Capacity_Tokens + CPU_Capacity_Tokens  (fallback: HBM_Capacity_Tokens)"
+                                        helpFormula="Effective_Capacity (tok) = vllm:cache_config_info{(num_gpu_blocks + num_cpu_blocks) × block_size}"
                                         value={effectiveCapacityTokens !== null ? `${formatCount(effectiveCapacityTokens)} tok` : '—'}
                                         details={[{
                                             label: 'Max KV Concurrency',
                                             value: maxKvConcurrency !== null ? formatNumber(maxKvConcurrency, 'x') : '—',
                                             help: 'Maximum theoretical concurrent request multiplier supported by KV blocks at the configured max model length.',
-                                            formula: 'Max_KV_Concurrency = Effective_KV_Tokens / Max_Model_Length_Tokens',
+                                            formula: 'Max_KV_Concurrency = Effective_KV_Tokens / Max_Model_Length_Tokens  [from vllm:cache_config_info]',
                                         }]}
                                     />
                                     <StatCard
@@ -3888,14 +6375,14 @@ export function ServingTab({ task = null, telemetry, scrollAnchor = null }) {
                                         icon={<Activity className="h-4 w-4" />}
                                         title="Block Size & Device KV Blocks"
                                         help="Tokens stored per paged KV-cache block; smaller blocks reduce waste while larger blocks lower metadata overhead."
-                                        helpFormula="Block_Size = Tokens_Per_KV_Block"
+                                        helpFormula="Block_Size = vllm:cache_config_info{block_size}"
                                         helpAlign="end"
                                         value={blockSize !== null ? `${formatCount(blockSize)} tok` : '—'}
                                         details={[{
                                             label: 'Device KV Blocks',
                                             value: formatCount(numGpuBlocks),
                                             help: 'Total paged KV-cache blocks allocated in accelerator HBM for storing attention keys and values.',
-                                            formula: 'Device_KV_Blocks = floor(Available_KV_HBM_Bytes / Bytes_Per_KV_Block)',
+                                            formula: 'Device_KV_Blocks = vllm:cache_config_info{num_gpu_blocks}',
                                         }]}
                                     />
                                 </div>
@@ -3905,46 +6392,51 @@ export function ServingTab({ task = null, telemetry, scrollAnchor = null }) {
                                         <ChartContainer
                                             className="min-w-0"
                                             title="HBM KV Cache Usage over Time"
+                                            alerts={sectionAlerts['s-cache']}
                                             subtitle="Accelerator HBM KV cache usage (%) with 90% pressure threshold"
                                             help="Engine HBM KV-cache usage (%) over elapsed time against the 90% pressure line. Sustained readings near or above 90% risk preemptions and latency spikes."
-                                            helpFormula="KV_Usage(t) (%) = (Used_Device_KV_Blocks(t) / Total_Device_KV_Blocks) × 100  (Alert ≥ 90%)"
+                                            helpFormula="KV_Usage(t) (%) = avg(vllm:kv_cache_usage_perc) * 100  (Alert ≥ 90%)"
                                             helpAlign="start"
+                                            zoom={hasKvSeries ? hbmKvZoom : undefined}
                                         >
                                             {hasKvSeries ? (
                                                 <>
-                                                    <div className="h-52 w-full">
+                                                    <TimeAxisZoomViewport zoom={hbmKvZoom} className="h-52 w-full">
                                                         <ResponsiveContainer width="100%" height="100%">
-                                                            <LineChart data={series} margin={{ top: 8, right: 16, left: 0, bottom: 8 }}>
+                                                            <LineChart data={hbmKvData} margin={{ top: 8, right: 16, left: 0, bottom: 8 }}>
                                                                 <CartesianGrid stroke="var(--border-color)" strokeDasharray="3 3" vertical={false} />
-                                                                <XAxis dataKey="t" type="number" domain={['dataMin', 'dataMax']} tickFormatter={(v) => `${formatNumber(v)}s`} tick={AXIS_TICK} stroke="var(--border-color)" />
+                                                                <XAxis dataKey="t" type="number" domain={hbmKvZoom.xDomain} allowDataOverflow={hbmKvZoom.isZoomed} tickFormatter={(v) => `${formatNumber(v)}s`} tick={AXIS_TICK} stroke="var(--border-color)" />
                                                                 <YAxis domain={[0, 100]} ticks={[0, 25, 50, 75, 100]} allowDataOverflow width={48} tick={AXIS_TICK} stroke="var(--border-color)" label={{ value: '%', angle: -90, position: 'insideLeft', fill: 'var(--text-muted)', fontSize: 10 }} />
                                                                 <Tooltip content={<PctTooltip />} />
-                                                                <ReferenceLine y={90} stroke={CHART_SERIES[4]} strokeDasharray="4 3" label={{ value: '90% Alert', fill: 'var(--text-muted)', fontSize: 10, position: 'insideTopRight' }} />
+                                                                <ReferenceLine y={90} stroke={palette.thresholdStroke} strokeDasharray="4 3" label={{ value: '90% Alert', fill: palette.thresholdStroke, fontSize: 10, position: 'insideTopRight' }} />
                                                                 {isDisaggregated && (hasDecodeKv || hasPrefillKv) ? (
                                                                     <>
                                                                         {hasDecodeKv && (
-                                                                            <Line type="monotone" dataKey="decode_kv_pct" name="Decode HBM KV Usage (%)" stroke={CHART_SERIES[2]} strokeWidth={2} connectNulls dot={sparseDotProp(series, 'decode_kv_pct', CHART_SERIES[2])} isAnimationActive={false} />
+                                                                            <Line type="monotone" dataKey="decode_kv_pct" name="Decode HBM KV Usage (%)" stroke={lineSeries[0]} strokeWidth={2} connectNulls dot={sparseDotProp(hbmKvData, 'decode_kv_pct', lineSeries[0])} isAnimationActive={false} />
                                                                         )}
                                                                         {hasPrefillKv && (
-                                                                            <Line type="monotone" dataKey="prefill_kv_pct" name="Prefill HBM KV Usage (%)" stroke={CHART_SERIES[1]} strokeWidth={2} connectNulls dot={sparseDotProp(series, 'prefill_kv_pct', CHART_SERIES[1])} isAnimationActive={false} />
+                                                                            <Line type="monotone" dataKey="prefill_kv_pct" name="Prefill HBM KV Usage (%)" stroke={hasDecodeKv ? lineSeries[1] : lineSeries[0]} strokeWidth={2} connectNulls dot={sparseDotProp(hbmKvData, 'prefill_kv_pct', hasDecodeKv ? lineSeries[1] : lineSeries[0])} isAnimationActive={false} />
                                                                         )}
                                                                     </>
                                                                 ) : (
-                                                                    <Line type="monotone" dataKey="kv_pct" name="HBM KV Cache Usage (%)" stroke={CHART_SERIES[2]} strokeWidth={2} connectNulls dot={sparseDotProp(series, 'kv_pct', CHART_SERIES[2])} isAnimationActive={false} />
+                                                                    <Line type="monotone" dataKey="kv_pct" name="HBM KV Cache Usage (%)" stroke={lineSeries[0]} strokeWidth={2} connectNulls dot={sparseDotProp(hbmKvData, 'kv_pct', lineSeries[0])} isAnimationActive={false} />
                                                                 )}
                                                             </LineChart>
                                                         </ResponsiveContainer>
-                                                    </div>
+                                                    </TimeAxisZoomViewport>
                                                     {isDisaggregated && (hasDecodeKv || hasPrefillKv) && (
                                                         <ChartLegend
                                                             className="mt-3"
                                                             entries={[
-                                                                ...(hasDecodeKv ? [{ label: 'Decode HBM KV Usage (%)', color: CHART_SERIES[2] }] : []),
-                                                                ...(hasPrefillKv ? [{ label: 'Prefill HBM KV Usage (%)', color: CHART_SERIES[1] }] : []),
+                                                                ...(hasDecodeKv ? [{ label: 'Decode HBM KV Usage (%)', color: lineSeries[0] }] : []),
+                                                                ...(hasPrefillKv ? [{ label: 'Prefill HBM KV Usage (%)', color: hasDecodeKv ? lineSeries[1] : lineSeries[0] }] : []),
+                                                                { label: '90% Alert', color: palette.thresholdStroke, dashed: true },
                                                             ]}
                                                         />
                                                     )}
                                                 </>
+                                            ) : isComputing ? (
+                                                <div className="min-h-[160px]" />
                                             ) : (
                                                 <EmptyState title="HBM KV cache series unavailable" message="Accelerator HBM KV cache usage gauges were not reported over time." />
                                             )}
@@ -3959,8 +6451,9 @@ export function ServingTab({ task = null, telemetry, scrollAnchor = null }) {
                                                     : 'Individual tier capacity utilization across HBM, Host Memory, and NVMe (%)'
                                             }
                                             help="Proportional distribution (%) of active cached KV state across Accelerator HBM, Host Memory (CPU RAM offload), and NVMe (local disk offload) over time. Toggle Tier Usage (%) to inspect each storage tier's individual capacity utilization."
-                                            helpFormula="Tier_Share_i(t) (%) = Active_KV_i(t) / (Active_KV_HBM(t) + Active_KV_Host(t) + Active_KV_NVMe(t)) × 100"
+                                            helpFormula="Tier_Share_i(t) (%) = Active_KV_i(t) / (Active_KV_HBM + Active_KV_Host + Active_KV_NVMe) × 100  [vllm:kv_cache_usage_perc, vllm:cpu_cache_usage_perc | lmcache:local_cpu_*, vllm:disk_cache_usage_perc | lmcache:local_disk_*]"
                                             helpAlign="end"
+                                            zoom={hasKvTierSeries ? kvTierShareZoom : undefined}
                                             actions={(
                                                 <ToggleGroup
                                                     size="xs"
@@ -3979,7 +6472,7 @@ export function ServingTab({ task = null, telemetry, scrollAnchor = null }) {
                                                         <div className="rounded-lg border border-theme-border bg-theme-bg/40 px-3 py-2">
                                                             <div className="flex items-center justify-between gap-2">
                                                                 <span className="inline-flex items-center gap-1.5 font-medium text-theme-muted">
-                                                                    <span className="h-2.5 w-2.5 rounded-sm shrink-0" style={{ backgroundColor: CHART_SERIES[2] }} aria-hidden="true" />
+                                                                    <span className="h-2.5 w-2.5 rounded-sm shrink-0" style={{ backgroundColor: chartSeries[0] }} aria-hidden="true" />
                                                                     HBM
                                                                 </span>
                                                                 <span className="font-mono font-semibold text-theme-text">
@@ -3995,7 +6488,7 @@ export function ServingTab({ task = null, telemetry, scrollAnchor = null }) {
                                                         <div className="rounded-lg border border-theme-border bg-theme-bg/40 px-3 py-2">
                                                             <div className="flex items-center justify-between gap-2">
                                                                 <span className="inline-flex items-center gap-1.5 font-medium text-theme-muted">
-                                                                    <span className="h-2.5 w-2.5 rounded-sm shrink-0" style={{ backgroundColor: CHART_SERIES[1] }} aria-hidden="true" />
+                                                                    <span className="h-2.5 w-2.5 rounded-sm shrink-0" style={{ backgroundColor: chartSeries[1] }} aria-hidden="true" />
                                                                     Host Memory
                                                                 </span>
                                                                 <span className="font-mono font-semibold text-theme-text">
@@ -4003,16 +6496,16 @@ export function ServingTab({ task = null, telemetry, scrollAnchor = null }) {
                                                                 </span>
                                                             </div>
                                                             <div className="mt-1 truncate text-[11px] text-theme-muted">
-                                                                {hostConfigured || (hostMeanUsage !== null && hostMeanUsage > 0)
+                                                                {hostConfigured || kvTierDisplay.hostCpu.configured || (hostMeanUsage !== null && hostMeanUsage > 0)
                                                                     ? `Mean Usage: ${formatNumber(hostMeanUsage ?? 0, '%')}${cpuCapLabel ? ` · ${cpuCapLabel}` : ''}`
-                                                                    : 'Not configured'}
+                                                                    : (kvTierDisplay.hostCpu.explicitDisabled ? cpuCapLabel : 'Not configured')}
                                                             </div>
                                                         </div>
 
                                                         <div className="rounded-lg border border-theme-border bg-theme-bg/40 px-3 py-2">
                                                             <div className="flex items-center justify-between gap-2">
                                                                 <span className="inline-flex items-center gap-1.5 font-medium text-theme-muted">
-                                                                    <span className="h-2.5 w-2.5 rounded-sm shrink-0" style={{ backgroundColor: CHART_SERIES[0] }} aria-hidden="true" />
+                                                                    <span className="h-2.5 w-2.5 rounded-sm shrink-0" style={{ backgroundColor: chartSeries[2] }} aria-hidden="true" />
                                                                     NVMe
                                                                 </span>
                                                                 <span className="font-mono font-semibold text-theme-text">
@@ -4020,60 +6513,64 @@ export function ServingTab({ task = null, telemetry, scrollAnchor = null }) {
                                                                 </span>
                                                             </div>
                                                             <div className="mt-1 truncate text-[11px] text-theme-muted">
-                                                                {nvmeConfigured || (diskMeanUsage !== null && diskMeanUsage > 0)
+                                                                {nvmeConfigured || kvTierDisplay.localStorage.configured || (diskMeanUsage !== null && diskMeanUsage > 0)
                                                                     ? `Mean Usage: ${formatNumber(diskMeanUsage ?? 0, '%')}${nvmeCapLabel ? ` · ${nvmeCapLabel}` : ''}`
-                                                                    : 'Not configured'}
+                                                                    : (kvTierDisplay.localStorage.explicitDisabled ? nvmeCapLabel : 'Not configured')}
                                                             </div>
                                                         </div>
                                                     </div>
 
-                                                    <div className="h-52 w-full">
+                                                    <TimeAxisZoomViewport zoom={kvTierShareZoom} className="h-52 w-full">
                                                         <ResponsiveContainer width="100%" height="100%">
                                                             {kvTierMode === 'share' ? (
-                                                                <AreaChart data={series} margin={{ top: 8, right: 16, left: 0, bottom: 8 }}>
+                                                                <AreaChart data={kvTierShareData} margin={{ top: 8, right: 16, left: 0, bottom: 8 }}>
                                                                     <CartesianGrid stroke="var(--border-color)" strokeDasharray="3 3" vertical={false} />
-                                                                    <XAxis dataKey="t" type="number" domain={['dataMin', 'dataMax']} tickFormatter={(v) => `${formatNumber(v)}s`} tick={AXIS_TICK} stroke="var(--border-color)" />
+                                                                    <XAxis dataKey="t" type="number" domain={kvTierShareZoom.xDomain} allowDataOverflow={kvTierShareZoom.isZoomed} tickFormatter={(v) => `${formatNumber(v)}s`} tick={AXIS_TICK} stroke="var(--border-color)" />
                                                                     <YAxis domain={[0, 100]} ticks={[0, 25, 50, 75, 100]} allowDataOverflow width={48} tick={AXIS_TICK} stroke="var(--border-color)" label={{ value: '%', angle: -90, position: 'insideLeft', fill: 'var(--text-muted)', fontSize: 10 }} />
-                                                                    <Tooltip content={<KvTierTooltip />} />
-                                                                    <Area type="monotone" dataKey="hbm_share_pct" name="HBM" stackId="kvTierShare" stroke={CHART_SERIES[2]} fill={CHART_SERIES[2]} fillOpacity={0.65} strokeWidth={1.5} connectNulls isAnimationActive={false} />
-                                                                    <Area type="monotone" dataKey="host_share_pct" name="Host Memory (Offload)" stackId="kvTierShare" stroke={CHART_SERIES[1]} fill={CHART_SERIES[1]} fillOpacity={0.65} strokeWidth={1.5} connectNulls isAnimationActive={false} />
-                                                                    <Area type="monotone" dataKey="nvme_share_pct" name="NVMe (Offload)" stackId="kvTierShare" stroke={CHART_SERIES[0]} fill={CHART_SERIES[0]} fillOpacity={0.65} strokeWidth={1.5} connectNulls isAnimationActive={false} />
+                                                                    <Tooltip content={<KvTierTooltip palette={palette} />} />
+                                                                    <Area type="monotone" dataKey="hbm_share_pct" name="HBM" stackId="kvTierShare" stroke={chartSeries[0]} fill={chartSeries[0]} fillOpacity={0.65} strokeWidth={1.5} connectNulls isAnimationActive={false} />
+                                                                    <Area type="monotone" dataKey="host_share_pct" name="Host Memory (Offload)" stackId="kvTierShare" stroke={chartSeries[1]} fill={chartSeries[1]} fillOpacity={0.65} strokeWidth={1.5} connectNulls isAnimationActive={false} />
+                                                                    <Area type="monotone" dataKey="nvme_share_pct" name="NVMe (Offload)" stackId="kvTierShare" stroke={chartSeries[2]} fill={chartSeries[2]} fillOpacity={0.65} strokeWidth={1.5} connectNulls isAnimationActive={false} />
                                                                 </AreaChart>
                                                             ) : (
-                                                                <LineChart data={series} margin={{ top: 8, right: 16, left: 0, bottom: 8 }}>
+                                                                <LineChart data={kvTierShareData} margin={{ top: 8, right: 16, left: 0, bottom: 8 }}>
                                                                     <CartesianGrid stroke="var(--border-color)" strokeDasharray="3 3" vertical={false} />
-                                                                    <XAxis dataKey="t" type="number" domain={['dataMin', 'dataMax']} tickFormatter={(v) => `${formatNumber(v)}s`} tick={AXIS_TICK} stroke="var(--border-color)" />
+                                                                    <XAxis dataKey="t" type="number" domain={kvTierShareZoom.xDomain} allowDataOverflow={kvTierShareZoom.isZoomed} tickFormatter={(v) => `${formatNumber(v)}s`} tick={AXIS_TICK} stroke="var(--border-color)" />
                                                                     <YAxis domain={[0, 100]} ticks={[0, 25, 50, 75, 100]} allowDataOverflow width={48} tick={AXIS_TICK} stroke="var(--border-color)" label={{ value: '%', angle: -90, position: 'insideLeft', fill: 'var(--text-muted)', fontSize: 10 }} />
-                                                                    <Tooltip content={<KvTierTooltip />} />
-                                                                    <Line type="monotone" dataKey="kv_pct" name="HBM Usage (%)" stroke={CHART_SERIES[2]} strokeWidth={2} connectNulls dot={sparseDotProp(series, 'kv_pct', CHART_SERIES[2])} isAnimationActive={false} />
-                                                                    <Line type="monotone" dataKey="cpu_kv_pct" name="Host Memory Usage (%)" stroke={CHART_SERIES[1]} strokeWidth={2} connectNulls dot={sparseDotProp(series, 'cpu_kv_pct', CHART_SERIES[1])} isAnimationActive={false} />
-                                                                    <Line type="monotone" dataKey="disk_kv_pct" name="NVMe Usage (%)" stroke={CHART_SERIES[0]} strokeWidth={2} connectNulls dot={sparseDotProp(series, 'disk_kv_pct', CHART_SERIES[0])} isAnimationActive={false} />
+                                                                    <Tooltip content={<KvTierTooltip palette={palette} />} />
+                                                                    <Line type="monotone" dataKey="kv_pct" name="HBM Usage (%)" stroke={lineSeries[0]} strokeWidth={2} connectNulls dot={sparseDotProp(kvTierShareData, 'kv_pct', lineSeries[0])} isAnimationActive={false} />
+                                                                    <Line type="monotone" dataKey="cpu_kv_pct" name="Host Memory Usage (%)" stroke={lineSeries[1]} strokeWidth={2} connectNulls dot={sparseDotProp(kvTierShareData, 'cpu_kv_pct', lineSeries[1])} isAnimationActive={false} />
+                                                                    <Line type="monotone" dataKey="disk_kv_pct" name="NVMe Usage (%)" stroke={lineSeries[2]} strokeWidth={2} connectNulls dot={sparseDotProp(kvTierShareData, 'disk_kv_pct', lineSeries[2])} isAnimationActive={false} />
                                                                 </LineChart>
                                                             )}
                                                         </ResponsiveContainer>
-                                                    </div>
+                                                    </TimeAxisZoomViewport>
                                                     <ChartLegend
                                                         className="mt-3"
                                                         entries={
                                                             kvTierMode === 'share'
                                                                 ? [
-                                                                    { label: 'HBM', color: CHART_SERIES[2] },
-                                                                    { label: 'Host Memory (Offload)', color: CHART_SERIES[1] },
-                                                                    { label: 'NVMe (Offload)', color: CHART_SERIES[0] },
+                                                                    { label: 'HBM', color: chartSeries[0] },
+                                                                    { label: 'Host Memory (Offload)', color: chartSeries[1] },
+                                                                    { label: 'NVMe (Offload)', color: chartSeries[2] },
                                                                 ]
                                                                 : [
-                                                                    { label: 'HBM Usage (%)', color: CHART_SERIES[2] },
-                                                                    { label: 'Host Memory Usage (%)', color: CHART_SERIES[1] },
-                                                                    { label: 'NVMe Usage (%)', color: CHART_SERIES[0] },
+                                                                    { label: 'HBM Usage (%)', color: lineSeries[0] },
+                                                                    { label: 'Host Memory Usage (%)', color: lineSeries[1] },
+                                                                    { label: 'NVMe Usage (%)', color: lineSeries[2] },
                                                                 ]
                                                         }
                                                     />
                                                 </>
+                                            ) : isComputing ? (
+                                                <div className="min-h-[160px]" />
                                             ) : (
                                                 <EmptyState title="KV cache tier share unavailable" message="KV cache tier utilization gauges were not reported over time." />
                                             )}
                                         </ChartContainer>
                                     </div>
+                                ) : isComputing ? (
+                                    <div className="min-h-[160px]" />
                                 ) : (
                                     <EmptyState title="HBM KV cache series unavailable" message="Accelerator HBM KV cache usage gauges were not reported over time." />
                                 )}
@@ -4106,7 +6603,7 @@ export function ServingTab({ task = null, telemetry, scrollAnchor = null }) {
                                                                 label="Block Size column help"
                                                                 align="center"
                                                                 iconSize={11}
-                                                                formula="Block_Size = Tokens_Per_Paged_KV_Block"
+                                                                formula="Block_Size = vllm:cache_config_info{block_size}"
                                                             >
                                                                 Number of tokens per paged KV-cache memory block.
                                                             </HelpTooltip>
@@ -4119,7 +6616,7 @@ export function ServingTab({ task = null, telemetry, scrollAnchor = null }) {
                                                                 label="Device KV Blocks column help"
                                                                 align="end"
                                                                 iconSize={11}
-                                                                formula="Device_KV_Blocks = Total_Allocated_HBM_KV_Blocks"
+                                                                formula="Device_KV_Blocks = vllm:cache_config_info{num_gpu_blocks}"
                                                             >
                                                                 Total paged KV-cache blocks allocated in this pod&apos;s accelerator HBM.
                                                             </HelpTooltip>
@@ -4132,7 +6629,7 @@ export function ServingTab({ task = null, telemetry, scrollAnchor = null }) {
                                                                 label="KV Tokens column help"
                                                                 align="end"
                                                                 iconSize={11}
-                                                                formula="KV_Tokens = Device_KV_Blocks × Block_Size"
+                                                                formula="KV_Tokens = vllm:cache_config_info{num_gpu_blocks × block_size}"
                                                             >
                                                                 Total token capacity across all allocated KV-cache blocks on this pod.
                                                             </HelpTooltip>
@@ -4145,7 +6642,7 @@ export function ServingTab({ task = null, telemetry, scrollAnchor = null }) {
                                                                 label="Max Concurrency column help"
                                                                 align="end"
                                                                 iconSize={11}
-                                                                formula="Max_Concurrency = KV_Tokens / Max_Model_Length_Tokens"
+                                                                formula="Max_Concurrency = KV_Tokens / Max_Model_Length_Tokens  [from vllm:cache_config_info]"
                                                             >
                                                                 Maximum concurrent sequence multiplier supported by KV blocks at max sequence length.
                                                             </HelpTooltip>
@@ -4181,25 +6678,25 @@ export function ServingTab({ task = null, telemetry, scrollAnchor = null }) {
                                     label="KV reuse help"
                                     align="start"
                                     iconSize={13}
-                                    formula="Hit_Rate (%) = (ΔCached_Prompt_Tokens / ΔTotal_Prompt_Tokens) × 100; Avoided_Prefill = Cached / Total_Prompt"
+                                    formula="Hit_Rate (%) = sum(rate(vllm:prefix_cache_hits_total[30s])) / sum(rate(vllm:prefix_cache_queries_total[30s])) * 100;  Avoided_Prefill = sum(rate(llm_d_epp_request_cached_tokens_sum[30s])) / sum(rate(llm_d_epp_request_input_tokens_sum[30s])) * 100"
                                 >
                                     Tracks automatic prefix caching (APC), external KV-cache hits, and how much prompt prefill compute was avoided versus prefill-computed.
                                 </HelpTooltip>
                             </div>
-                            <Panel className="space-y-4">
+                            <Panel className="space-y-4" computing={isComputing} computingLabel="Computing prefix cache metrics…">
                                 <div className="grid gap-4 sm:grid-cols-2 xl:grid-cols-4">
                                     <StatCard
                                         compact
                                         icon={<Activity className="h-4 w-4" />}
                                         title="Prefix Cache Hit Rate"
                                         help="Mean percentage of queried prompt tokens matched in local HBM prefix cache across scrapes; higher hit rates reduce TTFT."
-                                        helpFormula="Mean_scrapes((ΔLocal_Cached_Prompt_Tokens / ΔTotal_Prompt_Tokens) × 100)"
+                                        helpFormula="mean_t(sum(rate(vllm:prefix_cache_hits_total[30s])) / sum(rate(vllm:prefix_cache_queries_total[30s])) * 100)"
                                         value={prefixHitMean !== null ? formatNumber(prefixHitMean, '%') : '—'}
                                         details={[{
                                             label: 'Peak',
                                             value: formatNumber(prefixHitMax, '%'),
                                             help: 'Maximum prefix-cache hit rate observed in any scrape interval.',
-                                            formula: 'max_scrapes((ΔLocal_Cached_Prompt_Tokens / ΔTotal_Prompt_Tokens) × 100)',
+                                            formula: 'max_t(sum(rate(vllm:prefix_cache_hits_total[30s])) / sum(rate(vllm:prefix_cache_queries_total[30s])) * 100)',
                                         }]}
                                     />
                                     <StatCard
@@ -4210,14 +6707,14 @@ export function ServingTab({ task = null, telemetry, scrollAnchor = null }) {
                                             ? 'Mean percentage of Decode-pool prompt tokens fulfilled via disaggregated external KV transfer (NIXL). Tracked separately from Prefill local prefix cache hits to avoid double-counting.'
                                             : 'Mean percentage of prompt tokens satisfied from external or remote KV-cache tiers (e.g., CPU offload or disaggregated P/D transfer).'}
                                         helpFormula={isDisaggregated
-                                            ? 'Decode_External_KV_Share (%) = (ΔDecode_External_KV_Tokens / ΔDecode_Prompt_Tokens) × 100'
-                                            : 'Mean_scrapes((ΔExternal_Cached_Prompt_Tokens / ΔTotal_Prompt_Tokens) × 100)'}
+                                            ? 'Decode_External_KV_Share (%) = sum(rate(vllm:external_prefix_cache_hits_total{role="decode"}[30s])) / sum(rate(vllm:external_prefix_cache_queries_total{role="decode"}[30s])) * 100'
+                                            : 'mean_t(sum(rate(vllm:external_prefix_cache_hits_total[30s])) / sum(rate(vllm:external_prefix_cache_queries_total[30s])) * 100)'}
                                         value={extHitMean !== null ? formatNumber(extHitMean, '%') : '—'}
                                         details={[{
                                             label: 'Avoided Prefill',
                                             value: formatNumber(derived.avoided_prefill_ratio, '%'),
                                             help: 'Estimated fraction of total prompt prefill compute avoided across the run due to cached KV reuse (%).',
-                                            formula: 'Avoided_Prefill (%) = (Router_Cached_Tokens / Router_Input_Tokens) × 100',
+                                            formula: 'Avoided_Prefill (%) = sum(rate(llm_d_epp_request_cached_tokens_sum[30s])) / sum(rate(llm_d_epp_request_input_tokens_sum[30s])) * 100',
                                         }]}
                                     />
                                     <StatCard
@@ -4225,13 +6722,13 @@ export function ServingTab({ task = null, telemetry, scrollAnchor = null }) {
                                         icon={<Gauge className="h-4 w-4" />}
                                         title="Local Prefix Cache Throughput"
                                         help="Mean prompt token throughput served directly from local HBM prefix cache hits without recomputation (tok/s)."
-                                        helpFormula="Mean_scrapes(Σ_pods (ΔLocal_Cached_Prompt_Tokens / Δt))"
+                                        helpFormula='mean_t(sum(rate(vllm:prompt_tokens_by_source_total{source="local_cache_hit"}[30s])))'
                                         value={localCachedTpsMean !== null ? formatNumber(localCachedTpsMean, ' tok/s') : '—'}
                                         details={[{
                                             label: isDisaggregated ? 'Decode External KV (NIXL)' : 'External KV Transfer',
                                             value: externalCachedTpsMean !== null ? formatNumber(externalCachedTpsMean, ' tok/s') : '—',
                                             help: 'Mean prompt token throughput fulfilled via external KV transfers (tok/s).',
-                                            formula: 'Mean_scrapes(Σ_pods (ΔExternal_Cached_Prompt_Tokens / Δt))',
+                                            formula: 'mean_t(sum(rate(vllm:prompt_tokens_by_source_total{source="external_kv_transfer"}[30s])))',
                                         }]}
                                     />
                                     <StatCard
@@ -4239,14 +6736,14 @@ export function ServingTab({ task = null, telemetry, scrollAnchor = null }) {
                                         icon={<Zap className="h-4 w-4" />}
                                         title="Prefill Compute Throughput"
                                         help="Mean prompt token throughput requiring prefill attention computation on the accelerators (tok/s)."
-                                        helpFormula="Mean_scrapes(Σ_pods (ΔPrefill_Computed_Prompt_Tokens / Δt))"
+                                        helpFormula='mean_t(sum(rate(vllm:prompt_tokens_by_source_total{source="local_compute"}[30s])))'
                                         helpAlign="end"
                                         value={freshComputedTpsMean !== null ? formatNumber(freshComputedTpsMean, ' tok/s') : '—'}
                                         details={[{
                                             label: 'Recomputed Prefix',
                                             value: derived.recomputed_token_rate_tps != null ? formatNumber(derived.recomputed_token_rate_tps, ' tok/s') : '—',
                                             help: 'Mean rate of prompt tokens recomputed after eviction or preemption (tok/s); nonzero values signal KV thrashing.',
-                                            formula: 'Recomputed_Rate = Recomputed_Prefix_Tokens / Run_Duration_s',
+                                            formula: 'Recomputed_Rate = mean_t(sum(rate(vllm:prompt_tokens_recomputed_total[30s])))',
                                         }]}
                                     />
                                 </div>
@@ -4254,37 +6751,41 @@ export function ServingTab({ task = null, telemetry, scrollAnchor = null }) {
                                 <div className="grid gap-6 xl:grid-cols-2">
                                     <ChartContainer
                                         title="Prefix Cache Hit Rate over Time"
+                                        alerts={sectionAlerts['s-kvreuse']}
                                         subtitle="Local Prefix Cache · External KV Transfer · Recomputed Prefix · Uncached Prompt (%)"
                                         help="Stacked prompt-token disposition over elapsed time (0–100%): local prefix cache hits, external KV transfers, shared-prefix tokens recomputed after miss or eviction, and uncached prompt tokens."
-                                        helpFormula="Local_Prefix_Cache(t) + External_KV_Transfer(t) + Recomputed_Prefix(t) + Uncached_Prompt(t) = 100%"
+                                        helpFormula="Local_Prefix_Cache(t) + External_KV_Transfer(t) + Recomputed_Prefix(t) + Uncached_Prompt(t) = 100%  [vllm:prefix_cache_hits_total, vllm:external_prefix_cache_hits_total, vllm:prompt_tokens_recomputed_total]"
                                         helpAlign="start"
+                                        zoom={hasPrefixHitSeries ? prefixHitZoom : undefined}
                                     >
                                         {hasPrefixHitSeries ? (
                                             <>
-                                                <div className="h-52 w-full">
+                                                <TimeAxisZoomViewport zoom={prefixHitZoom} className="h-52 w-full">
                                                     <ResponsiveContainer width="100%" height="100%">
-                                                        <AreaChart data={prefixHitSeries} margin={{ top: 8, right: 16, left: 0, bottom: 8 }}>
+                                                        <AreaChart data={prefixHitData} margin={{ top: 8, right: 16, left: 0, bottom: 8 }}>
                                                             <CartesianGrid stroke="var(--border-color)" strokeDasharray="3 3" vertical={false} />
-                                                            <XAxis dataKey="t" type="number" domain={['dataMin', 'dataMax']} tickFormatter={(v) => `${formatNumber(v)}s`} tick={AXIS_TICK} stroke="var(--border-color)" />
+                                                            <XAxis dataKey="t" type="number" domain={prefixHitZoom.xDomain} allowDataOverflow={prefixHitZoom.isZoomed} tickFormatter={(v) => `${formatNumber(v)}s`} tick={AXIS_TICK} stroke="var(--border-color)" />
                                                             <YAxis domain={[0, 100]} ticks={[0, 25, 50, 75, 100]} allowDataOverflow width={48} tick={AXIS_TICK} stroke="var(--border-color)" label={{ value: '%', angle: -90, position: 'insideLeft', fill: 'var(--text-muted)', fontSize: 10 }} />
                                                             <Tooltip content={<StackedPctTooltip />} />
-                                                            <Area type="monotone" stackId="prefixHit" dataKey="prefix_hit_pct" name="Local Prefix Cache (%)" fill={CHART_SERIES[0]} fillOpacity={0.32} stroke={CHART_SERIES[0]} strokeWidth={1.75} connectNulls dot={sparseDotProp(prefixHitSeries, 'prefix_hit_pct', CHART_SERIES[0])} isAnimationActive={false} />
-                                                            <Area type="monotone" stackId="prefixHit" dataKey="ext_hit_pct" name="External KV Transfer (%)" fill={CHART_SERIES[3]} fillOpacity={0.32} stroke={CHART_SERIES[3]} strokeWidth={1.75} connectNulls dot={sparseDotProp(prefixHitSeries, 'ext_hit_pct', CHART_SERIES[3])} isAnimationActive={false} />
-                                                            <Area type="monotone" stackId="prefixHit" dataKey="recompute_pct" name="Recomputed Prefix (%)" fill={CHART_SERIES[2]} fillOpacity={0.32} stroke={CHART_SERIES[2]} strokeWidth={1.75} connectNulls dot={sparseDotProp(prefixHitSeries, 'recompute_pct', CHART_SERIES[2])} isAnimationActive={false} />
-                                                            <Area type="monotone" stackId="prefixHit" dataKey="cold_new_pct" name="Uncached Prompt (%)" fill={CHART_SERIES[4]} fillOpacity={0.32} stroke={CHART_SERIES[4]} strokeWidth={1.75} connectNulls dot={sparseDotProp(prefixHitSeries, 'cold_new_pct', CHART_SERIES[4])} isAnimationActive={false} />
+                                                            <Area type="monotone" stackId="prefixHit" dataKey="prefix_hit_pct" name="Local Prefix Cache (%)" fill={chartSeries[0]} fillOpacity={0.32} stroke={chartSeries[0]} strokeWidth={1.75} connectNulls dot={sparseDotProp(prefixHitData, 'prefix_hit_pct', chartSeries[0])} isAnimationActive={false} />
+                                                            <Area type="monotone" stackId="prefixHit" dataKey="ext_hit_pct" name="External KV Transfer (%)" fill={chartSeries[1]} fillOpacity={0.32} stroke={chartSeries[1]} strokeWidth={1.75} connectNulls dot={sparseDotProp(prefixHitData, 'ext_hit_pct', chartSeries[1])} isAnimationActive={false} />
+                                                            <Area type="monotone" stackId="prefixHit" dataKey="recompute_pct" name="Recomputed Prefix (%)" fill={chartSeries[2]} fillOpacity={0.32} stroke={chartSeries[2]} strokeWidth={1.75} connectNulls dot={sparseDotProp(prefixHitData, 'recompute_pct', chartSeries[2])} isAnimationActive={false} />
+                                                            <Area type="monotone" stackId="prefixHit" dataKey="cold_new_pct" name="Uncached Prompt (%)" fill={chartSeries[3]} fillOpacity={0.32} stroke={chartSeries[3]} strokeWidth={1.75} connectNulls dot={sparseDotProp(prefixHitData, 'cold_new_pct', chartSeries[3])} isAnimationActive={false} />
                                                         </AreaChart>
                                                     </ResponsiveContainer>
-                                                </div>
+                                                </TimeAxisZoomViewport>
                                                 <ChartLegend
                                                     className="mt-3"
                                                     entries={[
-                                                        { label: 'Local Prefix Cache (%)', color: CHART_SERIES[0] },
-                                                        { label: 'External KV Transfer (%)', color: CHART_SERIES[3] },
-                                                        { label: 'Recomputed Prefix (%)', color: CHART_SERIES[2] },
-                                                        { label: 'Uncached Prompt (%)', color: CHART_SERIES[4] },
+                                                        { label: 'Local Prefix Cache (%)', color: chartSeries[0] },
+                                                        { label: 'External KV Transfer (%)', color: chartSeries[1] },
+                                                        { label: 'Recomputed Prefix (%)', color: chartSeries[2] },
+                                                        { label: 'Uncached Prompt (%)', color: chartSeries[3] },
                                                     ]}
                                                 />
                                             </>
+                                        ) : isComputing ? (
+                                            <div className="min-h-[160px]" />
                                         ) : (
                                             <EmptyState title="Prefix cache hit series unavailable" message="vLLM prefix cache query/hit counters were not recorded over time." />
                                         )}
@@ -4296,35 +6797,196 @@ export function ServingTab({ task = null, telemetry, scrollAnchor = null }) {
                                             ? 'Prefill pool prompt sources (tok/s); Decode NIXL KV transfer tracked separately'
                                             : 'Stacked local prefix cache + external KV transfer + prefill compute (tok/s)'}
                                         help="Stacked prompt token throughput broken down by source over elapsed time (tok/s): local HBM prefix cache hits, external KV transfers, and prefill compute tokens. Stack height equals total prompt token throughput."
-                                        helpFormula="Total_Prompt_Rate(t) = Local_Cache_tok/s(t) + External_KV_tok/s(t) + Prefill_Compute_tok/s(t)"
+                                        helpFormula='Total_Prompt_Rate(t) = sum(rate(vllm:prompt_tokens_by_source_total{source="local_cache_hit"}[30s])) + sum(rate(vllm:prompt_tokens_by_source_total{source="external_kv_transfer"}[30s])) + sum(rate(vllm:prompt_tokens_by_source_total{source="local_compute"}[30s]))'
                                         helpAlign="end"
+                                        zoom={hasPromptSourceSeries ? promptSourceZoom : undefined}
                                     >
                                         {hasPromptSourceSeries ? (
                                             <>
-                                                <div className="h-52 w-full">
+                                                <TimeAxisZoomViewport zoom={promptSourceZoom} className="h-52 w-full">
                                                     <ResponsiveContainer width="100%" height="100%">
-                                                        <AreaChart data={promptSourceSeries} margin={{ top: 8, right: 16, left: 0, bottom: 8 }}>
+                                                        <AreaChart data={promptSourceData} margin={{ top: 8, right: 16, left: 0, bottom: 8 }}>
                                                             <CartesianGrid stroke="var(--border-color)" strokeDasharray="3 3" vertical={false} />
-                                                            <XAxis dataKey="t" type="number" domain={['dataMin', 'dataMax']} tickFormatter={(v) => `${formatNumber(v)}s`} tick={AXIS_TICK} stroke="var(--border-color)" />
+                                                            <XAxis dataKey="t" type="number" domain={promptSourceZoom.xDomain} allowDataOverflow={promptSourceZoom.isZoomed} tickFormatter={(v) => `${formatNumber(v)}s`} tick={AXIS_TICK} stroke="var(--border-color)" />
                                                             <YAxis width={60} tick={AXIS_TICK} stroke="var(--border-color)" label={{ value: 'tok/s', angle: -90, position: 'insideLeft', fill: 'var(--text-muted)', fontSize: 10 }} />
                                                             <Tooltip content={<StackedTokTooltip />} />
-                                                            <Area type="monotone" stackId="promptSource" dataKey="prompt_local_cache_tps" name="Local Prefix Cache" fill={CHART_SERIES[1]} fillOpacity={0.32} stroke={CHART_SERIES[1]} strokeWidth={1.75} connectNulls dot={sparseDotProp(promptSourceSeries, 'prompt_local_cache_tps', CHART_SERIES[1])} isAnimationActive={false} />
-                                                            <Area type="monotone" stackId="promptSource" dataKey="prompt_external_tps" name="External KV Transfer" fill={CHART_SERIES[3]} fillOpacity={0.32} stroke={CHART_SERIES[3]} strokeWidth={1.75} connectNulls dot={sparseDotProp(promptSourceSeries, 'prompt_external_tps', CHART_SERIES[3])} isAnimationActive={false} />
-                                                            <Area type="monotone" stackId="promptSource" dataKey="prompt_fresh_tps" name="Prefill Compute" fill={CHART_SERIES[2]} fillOpacity={0.32} stroke={CHART_SERIES[2]} strokeWidth={1.75} connectNulls dot={sparseDotProp(promptSourceSeries, 'prompt_fresh_tps', CHART_SERIES[2])} isAnimationActive={false} />
+                                                            <Area type="monotone" stackId="promptSource" dataKey="prompt_local_cache_tps" name="Local Prefix Cache" fill={chartSeries[0]} fillOpacity={0.32} stroke={chartSeries[0]} strokeWidth={1.75} connectNulls dot={sparseDotProp(promptSourceData, 'prompt_local_cache_tps', chartSeries[0])} isAnimationActive={false} />
+                                                            <Area type="monotone" stackId="promptSource" dataKey="prompt_external_tps" name="External KV Transfer" fill={chartSeries[1]} fillOpacity={0.32} stroke={chartSeries[1]} strokeWidth={1.75} connectNulls dot={sparseDotProp(promptSourceData, 'prompt_external_tps', chartSeries[1])} isAnimationActive={false} />
+                                                            <Area type="monotone" stackId="promptSource" dataKey="prompt_fresh_tps" name="Prefill Compute" fill={chartSeries[2]} fillOpacity={0.32} stroke={chartSeries[2]} strokeWidth={1.75} connectNulls dot={sparseDotProp(promptSourceData, 'prompt_fresh_tps', chartSeries[2])} isAnimationActive={false} />
                                                         </AreaChart>
                                                     </ResponsiveContainer>
-                                                </div>
+                                                </TimeAxisZoomViewport>
                                                 <ChartLegend
                                                     className="mt-3"
                                                     entries={[
-                                                        { label: 'Local Prefix Cache', color: CHART_SERIES[1] },
-                                                        { label: 'External KV Transfer', color: CHART_SERIES[3] },
-                                                        { label: 'Prefill Compute', color: CHART_SERIES[2] },
+                                                        { label: 'Local Prefix Cache', color: chartSeries[0] },
+                                                        { label: 'External KV Transfer', color: chartSeries[1] },
+                                                        { label: 'Prefill Compute', color: chartSeries[2] },
                                                     ]}
                                                 />
                                             </>
+                                        ) : isComputing ? (
+                                            <div className="min-h-[160px]" />
                                         ) : (
                                             <EmptyState title="Prompt token source series unavailable" message="vLLM prompt_tokens_by_source counters were not reported." />
+                                        )}
+                                    </ChartContainer>
+                                </div>
+
+                                {/* #s-cache-turns: Multi-Turn Prefix Cache Reuse (deduplicated against Prompt Token Sources over Time) */}
+                                <div id="s-cache-turns" className="scroll-mt-16">
+                                    <ChartContainer
+                                        className="min-w-0"
+                                        title="Multi-Turn Prefix Cache Reuse"
+                                        subtitle="Prompt token throughput (Prefix Cache vs Prefill Compute) and multi-turn cache misses"
+                                        help="Splits prompt token throughput (tok/s) into prefix cache hits vs prefill-computed tokens (uncached or recomputed), paired with multi-turn follow-up cache statistics. High prefill compute rates indicate cache misses or KV evictions."
+                                        helpFormula='Prefix_Cache_Rate = sum(rate(vllm:prompt_tokens_by_source_total{source=~"local_cache_hit|external_kv_transfer"}[30s]));  Prefill_Compute_Rate = sum(rate(vllm:prompt_tokens_by_source_total{source="local_compute"}[30s])) + sum(rate(vllm:prompt_tokens_recomputed_total[30s]))'
+                                        helpAlign="start"
+                                    >
+                                        {promptFlowData.length > 0 || turnCacheStats ? (
+                                            <div className="space-y-4">
+                                                {promptFlowData.length > 0 && (
+                                                    hasPromptSourceSeries ? (
+                                                        <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-theme-border bg-theme-card px-3 py-2 text-xs">
+                                                            <span className="inline-flex items-center gap-1 font-semibold text-theme-muted">
+                                                                <span>Prefix Cache vs Prefill Compute</span>
+                                                                <HelpTooltip
+                                                                    label="Prompt Token Throughput help"
+                                                                    align="start"
+                                                                    iconSize={11}
+                                                                    formula='Cached_tok/s = sum(rate(vllm:prompt_tokens_by_source_total{source=~"local_cache_hit|external_kv_transfer"}[30s]));  Compute_tok/s = sum(rate(vllm:prompt_tokens_by_source_total{source="local_compute"}[30s])) + sum(rate(vllm:prompt_tokens_recomputed_total[30s]))'
+                                                                >
+                                                                    Mean prompt tokens per second served from local/external prefix cache versus prefill-computed (uncached or recomputed after eviction). Time-series breakdown is plotted in Prompt Token Sources over Time above.
+                                                                </HelpTooltip>
+                                                            </span>
+                                                            <div className="flex flex-wrap items-center gap-4 text-theme-muted">
+                                                                <span>
+                                                                    Prefix Cache:{' '}
+                                                                    <strong className="font-mono text-theme-text">{formatNumber(cachedTps, ' tok/s')}</strong>
+                                                                </span>
+                                                                <span>
+                                                                    Prefill Compute:{' '}
+                                                                    <strong className="font-mono text-theme-text">{formatNumber(freshTps, ' tok/s')}</strong>
+                                                                </span>
+                                                            </div>
+                                                        </div>
+                                                    ) : (
+                                                        <>
+                                                            <div className="flex items-center gap-1 text-[11px] font-semibold text-theme-muted">
+                                                                <span>Prompt Token Throughput (Prefix Cache vs Prefill Compute)</span>
+                                                                <HelpTooltip
+                                                                    label="Prompt Token Throughput help"
+                                                                    align="start"
+                                                                    iconSize={11}
+                                                                    formula='Cached_tok/s = sum(rate(vllm:prompt_tokens_by_source_total{source=~"local_cache_hit|external_kv_transfer"}[30s]));  Compute_tok/s = sum(rate(vllm:prompt_tokens_by_source_total{source="local_compute"}[30s])) + sum(rate(vllm:prompt_tokens_recomputed_total[30s]))'
+                                                                >
+                                                                    Mean prompt tokens per second served from local/external prefix cache versus prefill-computed (uncached or recomputed after eviction).
+                                                                </HelpTooltip>
+                                                            </div>
+                                                            <div className="h-44 w-full">
+                                                                <ResponsiveContainer width="100%" height="100%">
+                                                                    <BarChart data={promptFlowData} barCategoryGap="25%" margin={{ top: 8, right: 16, left: 0, bottom: 4 }}>
+                                                                        <CartesianGrid stroke="var(--border-color)" strokeDasharray="3 3" vertical={false} />
+                                                                        <XAxis dataKey="category" tick={AXIS_TICK} stroke="var(--border-color)" />
+                                                                        <YAxis
+                                                                            width={60}
+                                                                            tick={AXIS_TICK}
+                                                                            stroke="var(--border-color)"
+                                                                            label={{ value: 'tok/s', angle: -90, position: 'insideLeft', fill: 'var(--text-muted)', fontSize: 10 }}
+                                                                        />
+                                                                        <Tooltip cursor={BAR_TOOLTIP_CURSOR} content={<TokenRateTooltip />} />
+                                                                        <Bar dataKey="cached_tps" stackId="tokens" name="Prefix Cache" fill={chartSeries[0]} maxBarSize={80} isAnimationActive={false} />
+                                                                        <Bar dataKey="fresh_tps" stackId="tokens" name="Prefill Compute" fill={chartSeries[1]} radius={[6, 6, 0, 0]} maxBarSize={80} isAnimationActive={false} />
+                                                                    </BarChart>
+                                                                </ResponsiveContainer>
+                                                            </div>
+                                                            <ChartLegend
+                                                                entries={[
+                                                                    { label: 'Prefix Cache (tok/s)', color: chartSeries[0] },
+                                                                    { label: 'Prefill Compute (tok/s)', color: chartSeries[1] },
+                                                                ]}
+                                                            />
+                                                        </>
+                                                    )
+                                                )}
+                                                {sessionsSummary?.available && turnCacheStats ? (
+                                                    <div className="rounded-lg border border-theme-border bg-theme-card p-3 text-xs space-y-1">
+                                                        <div className="flex items-center gap-1 font-semibold text-theme-text">
+                                                            <span>Multi-Turn Follow-up Analysis (turn &gt; 1)</span>
+                                                            <HelpTooltip
+                                                                label="Multi-turn follow-up analysis help"
+                                                                align="start"
+                                                                iconSize={11}
+                                                                formula="Followup_TTFT_Ratio = Followup_TTFT_P50 / Turn1_TTFT_P50"
+                                                            >
+                                                                Evaluates whether subsequent turns in multi-turn sessions reuse KV prefix cache or suffer TTFT regressions from cache misses.
+                                                            </HelpTooltip>
+                                                        </div>
+                                                        <div className="flex flex-wrap gap-4 text-theme-muted">
+                                                            <span className="inline-flex items-center gap-1">
+                                                                <span>Follow-up turns: <strong className="font-mono text-theme-text">{formatCount(turnCacheStats.followup_count ?? turnCacheStats.count)}</strong></span>
+                                                                <HelpTooltip
+                                                                    label="Follow-up turns count help"
+                                                                    align="start"
+                                                                    iconSize={11}
+                                                                    formula="Followup_Turns = Count(Requests where Session_Turn ≥ 2)"
+                                                                >
+                                                                    Total number of requests occurring at turn 2 or later within correlated multi-turn sessions.
+                                                                </HelpTooltip>
+                                                            </span>
+                                                            <span className="inline-flex items-center gap-1">
+                                                                <span>Follow-up regression rate: <strong className="font-mono text-theme-text">{formatNumber(turnCacheStats.followup_regression_pct ?? turnCacheStats.miss_rate_pct, '%')}</strong></span>
+                                                                <HelpTooltip
+                                                                    label="Follow-up regression rate help"
+                                                                    align="start"
+                                                                    iconSize={11}
+                                                                    formula="Followup_Regression_Rate (%) = (Count(Followup_TTFT > 1.5 × Turn1_TTFT_P50) / Followup_Turns) × 100"
+                                                                >
+                                                                    Share of follow-up turns experiencing unexpected cache misses or elevated TTFT compared to warm-cache expectations.
+                                                                </HelpTooltip>
+                                                            </span>
+                                                            {turnCacheStats.first_turn_ttft_p50_ms != null && (
+                                                                <span className="inline-flex items-center gap-1">
+                                                                    <span>Turn 1 TTFT P50: <strong className="font-mono text-theme-text">{formatMilliseconds(turnCacheStats.first_turn_ttft_p50_ms)}</strong></span>
+                                                                    <HelpTooltip
+                                                                        label="Turn 1 TTFT P50 help"
+                                                                        align="start"
+                                                                        iconSize={11}
+                                                                        formula="Turn1_TTFT_P50 = Quantile_0.50(TTFT | Session_Turn = 1)"
+                                                                    >
+                                                                        Median TTFT (ms) for initial session turns (cold prefix cache baseline).
+                                                                    </HelpTooltip>
+                                                                </span>
+                                                            )}
+                                                            {(turnCacheStats.followup_ttft_p50_ms ?? turnCacheStats.p90_ttft_ms) != null && (
+                                                                <span className="inline-flex items-center gap-1">
+                                                                    <span>Follow-up TTFT P50: <strong className="font-mono text-theme-text">{formatMilliseconds(turnCacheStats.followup_ttft_p50_ms ?? turnCacheStats.p90_ttft_ms)}</strong></span>
+                                                                    <HelpTooltip
+                                                                        label="Follow-up TTFT P50 help"
+                                                                        align="start"
+                                                                        iconSize={11}
+                                                                        formula="Followup_TTFT_P50 = Quantile_0.50(TTFT | Session_Turn ≥ 2)"
+                                                                    >
+                                                                        Median TTFT (ms) on subsequent turns; values near or above Turn 1 TTFT signal poor prefix cache retention.
+                                                                    </HelpTooltip>
+                                                                </span>
+                                                            )}
+                                                        </div>
+                                                    </div>
+                                                ) : (
+                                                    <p className="rounded-lg border border-theme-border bg-theme-card px-3 py-2 text-xs text-theme-muted">
+                                                        Per-turn follow-up breakdown requires a session-bearing trace format (such as BailianTrace).
+                                                    </p>
+                                                )}
+                                            </div>
+                                        ) : isComputing ? (
+                                            <div className="min-h-[160px]" />
+                                        ) : (
+                                            <EmptyState
+                                                icon={<GitBranch className="h-6 w-6" />}
+                                                title="Prompt cache breakdown unavailable"
+                                                message="Engine prompt token source counters and session-level turn metadata were not present for this run."
+                                            />
                                         )}
                                     </ChartContainer>
                                 </div>
@@ -4344,23 +7006,20 @@ export function ServingTab({ task = null, telemetry, scrollAnchor = null }) {
                                         label="KV offload help"
                                         align="start"
                                         iconSize={13}
-                                        formula="Tier_Usage (%) = (Used_Tier_KV / Total_Tier_KV) × 100; Transfer_Rate = (ΔTransferred_Bytes / Δt) / 2^20 (MiB/s)"
+                                        formula="VRAM = avg(vllm:kv_cache_usage_perc) * 100;  CPU = avg(vllm:cpu_cache_usage_perc) * 100;  NVMe = avg(vllm:disk_cache_usage_perc) * 100;  Transfer = sum(rate(vllm:kv_offload_total_bytes_total[1m])) / 2²⁰ (MiB/s)"
                                     >
                                         Multi-tier KV-cache capacity utilization across accelerator VRAM, host CPU memory, and NVMe storage, alongside KV offload/restore throughput and peer-to-peer NIXL KV-block transfers across disaggregated prefill and decode pools.
                                     </HelpTooltip>
                                 </div>
-                                {!showNixlSection && (
-                                    <Badge tone="neutral" size="xs">P/D NIXL: N/A (Aggregated)</Badge>
-                                )}
                             </div>
-                            <Panel className="space-y-4">
+                            <Panel className="space-y-4" computing={isComputing} computingLabel="Collecting KV offload telemetry…">
                                 <div className="grid gap-4 sm:grid-cols-3">
                                     <StatCard
                                         compact
                                         icon={<Cpu className="h-4 w-4" />}
                                         title="VRAM KV Cache Usage"
                                         help="Mean usage (%) of accelerator VRAM allocated for primary KV-cache blocks across serving pods."
-                                        helpFormula="Mean_scrapes((Used_VRAM_KV_Blocks / Total_VRAM_KV_Blocks) × 100)"
+                                        helpFormula="mean_t(avg(vllm:kv_cache_usage_perc) * 100)"
                                         value={vramCacheMean !== null ? formatNumber(vramCacheMean, '%') : (vramCacheMax !== null ? formatNumber(vramCacheMax, '%') : 'N/A')}
                                         tone={vramCacheMax !== null && vramCacheMax >= 90 ? 'warning' : 'neutral'}
                                         details={[
@@ -4368,13 +7027,13 @@ export function ServingTab({ task = null, telemetry, scrollAnchor = null }) {
                                                 label: 'Peak',
                                                 value: vramCacheMax !== null ? formatNumber(vramCacheMax, '%') : '—',
                                                 help: 'Maximum accelerator VRAM KV-cache usage (%) observed in any scrape interval.',
-                                                formula: 'max_scrapes((Used_VRAM_KV_Blocks / Total_VRAM_KV_Blocks) × 100)',
+                                                formula: 'max_t(avg(vllm:kv_cache_usage_perc) * 100)',
                                             },
                                             ...(hbmCapLabel ? [{
                                                 label: 'VRAM Capacity',
                                                 value: hbmCapLabel,
                                                 help: 'Total KV-cache capacity provisioned in accelerator VRAM.',
-                                                formula: 'VRAM_Capacity = Device_KV_Blocks × Block_Size_Bytes',
+                                                formula: 'VRAM_Capacity = vllm:cache_config_info{num_gpu_blocks × block_size} × Bytes_Per_Token',
                                             }] : []),
                                         ]}
                                     />
@@ -4383,20 +7042,20 @@ export function ServingTab({ task = null, telemetry, scrollAnchor = null }) {
                                         icon={<Server className="h-4 w-4" />}
                                         title="CPU KV Cache Usage"
                                         help="Mean usage (%) of host CPU RAM allocated as secondary KV-cache offload storage across serving pods."
-                                        helpFormula="Mean_scrapes((Used_Host_KV_Capacity / Total_Host_KV_Capacity) × 100)"
-                                        value={cpuCacheMean !== null ? formatNumber(cpuCacheMean, '%') : (cpuCacheMax !== null ? formatNumber(cpuCacheMax, '%') : (showNixlSection ? 'Not enabled' : 'N/A'))}
+                                        helpFormula="mean_t(avg(vllm:cpu_cache_usage_perc) * 100)  [fallback: vllm:kv_offload_cpu_cache_usage_perc | lmcache:local_cpu_*]"
+                                        value={cpuCacheMean !== null ? formatNumber(cpuCacheMean, '%') : (cpuCacheMax !== null ? formatNumber(cpuCacheMax, '%') : 'N/A')}
                                         details={[
                                             {
                                                 label: 'Peak',
                                                 value: cpuCacheMax !== null ? formatNumber(cpuCacheMax, '%') : '—',
                                                 help: 'Maximum host CPU KV-cache usage (%) observed in any scrape interval.',
-                                                formula: 'max_scrapes((Used_Host_KV_Capacity / Total_Host_KV_Capacity) × 100)',
+                                                formula: 'max_t(avg(vllm:cpu_cache_usage_perc) * 100)',
                                             },
-                                            ...(cpuCapLabel ? [{
+                                            ...((hasExplicitCacheConfig || kvTierDisplay.hostCpu.configured) && cpuCapLabel ? [{
                                                 label: 'CPU Capacity',
                                                 value: cpuCapLabel,
                                                 help: 'Total KV-cache capacity provisioned in host CPU memory.',
-                                                formula: 'CPU_Capacity = Host_KV_Blocks × Block_Size',
+                                                formula: 'CPU_Capacity = vllm:cache_config_info{num_cpu_blocks × block_size}  [or lmcache:local_cpu_max_bytes]',
                                             }] : []),
                                         ]}
                                     />
@@ -4405,253 +7064,175 @@ export function ServingTab({ task = null, telemetry, scrollAnchor = null }) {
                                         icon={<Database className="h-4 w-4" />}
                                         title="NVMe KV Cache Usage"
                                         help="Mean usage (%) of local NVMe or disk tier allocated as tertiary KV-cache offload storage across serving pods."
-                                        helpFormula="Mean_scrapes((Used_NVMe_KV_Capacity / Total_NVMe_KV_Capacity) × 100)"
+                                        helpFormula="mean_t(avg(vllm:disk_cache_usage_perc) * 100)  [fallback: vllm:kv_offload_disk_cache_usage_perc | lmcache:local_disk_*]"
                                         helpAlign="end"
-                                        value={nvmeCacheMean !== null ? formatNumber(nvmeCacheMean, '%') : (nvmeCacheMax !== null ? formatNumber(nvmeCacheMax, '%') : (showNixlSection ? 'Not enabled' : 'N/A'))}
+                                        value={nvmeCacheMean !== null ? formatNumber(nvmeCacheMean, '%') : (nvmeCacheMax !== null ? formatNumber(nvmeCacheMax, '%') : 'N/A')}
                                         details={[
                                             {
                                                 label: 'Peak',
                                                 value: nvmeCacheMax !== null ? formatNumber(nvmeCacheMax, '%') : '—',
                                                 help: 'Maximum NVMe KV-cache usage (%) observed in any scrape interval.',
-                                                formula: 'max_scrapes((Used_NVMe_KV_Capacity / Total_NVMe_KV_Capacity) × 100)',
+                                                formula: 'max_t(avg(vllm:disk_cache_usage_perc) * 100)',
                                             },
-                                            ...(nvmeCapLabel ? [{
+                                            ...((hasExplicitCacheConfig || kvTierDisplay.localStorage.configured) ? [{
                                                 label: 'NVMe Capacity',
                                                 value: nvmeCapLabel,
                                                 help: 'Total KV-cache capacity provisioned on NVMe storage.',
-                                                formula: 'NVMe_Capacity = Configured_NVMe_Offload_Bytes',
+                                                formula: 'NVMe_Capacity = sum(lmcache:local_disk_max_bytes) | Configured_NVMe_Offload_Bytes',
                                             }] : []),
                                         ]}
                                     />
                                 </div>
 
-                                {showNixlSection ? (
-                                    <div className="grid gap-4 sm:grid-cols-3">
-                                        <StatCard
-                                            compact
-                                            icon={<Database className="h-4 w-4" />}
-                                            title="KV Offload / Restore Throughput"
-                                            help="Mean bandwidth (or total bytes) of KV-cache blocks offloaded from accelerator VRAM to CPU/NVMe tiers."
-                                            helpFormula="Offload_Rate = (ΔOffloaded_Bytes / Δt) / 2^20  (MiB/s)"
-                                            value={offloadRateBps !== null
-                                                ? formatNumber(offloadRateBps / (1024 ** 2), ' MiB/s')
-                                                : (offloadBytes !== null ? (formatBytes(offloadBytes) || '0 B') : 'Not enabled')}
-                                            details={[
-                                                {
-                                                    label: 'Restore Rate',
-                                                    value: restoreRateBps !== null ? formatNumber(restoreRateBps / (1024 ** 2), ' MiB/s') : (restoreBytes !== null ? (formatBytes(restoreBytes) || '0 B') : '—'),
-                                                    help: 'Mean bandwidth (or total bytes) of KV-cache blocks restored back from offload tiers to accelerator VRAM.',
-                                                    formula: 'Restore_Rate = (ΔRestored_Bytes / Δt) / 2^20  (MiB/s)',
-                                                },
-                                                {
-                                                    label: 'Offloaded / Restored',
-                                                    value: `${offloadBytes !== null ? (formatBytes(offloadBytes) || '0 B') : '—'} / ${restoreBytes !== null ? (formatBytes(restoreBytes) || '0 B') : '—'}`,
-                                                    help: 'Cumulative KV-cache volume offloaded to secondary tiers and restored back to accelerators over the run.',
-                                                    formula: 'Cumulative_Bytes = ΔTransferred_Bytes  (or ∫ Rate(t) dt)',
-                                                },
-                                            ]}
-                                        />
-                                        <StatCard
-                                            compact
-                                            icon={<Network className="h-4 w-4" />}
-                                            title="NIXL KV Transfer Throughput"
-                                            help="Mean NIXL KV-cache transfer throughput between prefill and decode workers (MiB/s)."
-                                            helpFormula="NIXL_Rate = (ΔNIXL_Transferred_Bytes / Δt) / 2^20  (MiB/s)"
-                                            value={nixlBytesRate !== null ? formatNumber(nixlBytesRate / (1024 ** 2), ' MiB/s') : 'Not enabled'}
-                                            details={[{
-                                                label: 'P95 Latency',
-                                                value: nixlP95Ms !== null ? formatMilliseconds(nixlP95Ms) : '—',
-                                                help: 'Mean 95th percentile NIXL KV-block transfer duration (ms); high latency adds directly to TTFT.',
-                                                formula: 'Mean_scrapes(HistogramQuantile(0.95, ΔNIXL_Transfer_Duration_Buckets / Δt))',
-                                            }]}
-                                        />
-                                        <StatCard
-                                            compact
-                                            icon={<Activity className="h-4 w-4" />}
-                                            title="NIXL KV Transfer Failures"
-                                            help="Total or rate of failed NIXL KV-cache transfers during the run; any value above zero indicates transport errors or timeouts."
-                                            helpFormula="Failures = Σ Failed_NIXL_Transfers  (or Mean_scrapes(ΔFailed_Transfers / Δt))"
-                                            helpAlign="end"
-                                            value={nixlFailed !== null ? formatCount(nixlFailed) : 'Not enabled'}
-                                            tone={nixlFailed !== null && nixlFailed > 0 ? 'danger' : 'neutral'}
-                                            details={[{
-                                                label: 'Status',
-                                                value: hasOffloadOrNixl ? 'Active' : 'Disabled on deployment',
-                                                help: 'Indicates whether multi-tier KV offload or NIXL transfer telemetry was emitted by this deployment.',
-                                            }]}
-                                        />
-                                    </div>
-                                ) : (
-                                    <div className="grid gap-4 sm:grid-cols-3">
-                                        <StatCard
-                                            compact
-                                            icon={<Database className="h-4 w-4" />}
-                                            title="KV Offload Throughput"
-                                            help="Total KV-cache bytes (or mean rate) offloaded from accelerator VRAM to CPU/NVMe tiers to avoid recomputation."
-                                            helpFormula="Total_Bytes = ΔOffloaded_Bytes  (or ∫ Offload_Rate(t) dt)"
-                                            value={offloadBytes !== null
-                                                ? (formatBytes(offloadBytes) || '0 B')
-                                                : (offloadRateBps !== null ? formatNumber(offloadRateBps / (1024 ** 2), ' MiB/s') : 'N/A')}
-                                            details={[
-                                                {
-                                                    label: 'Mean',
-                                                    value: offloadRateBps !== null ? formatNumber(offloadRateBps / (1024 ** 2), ' MiB/s') : '—',
-                                                    help: 'Mean KV-cache offload bandwidth from accelerator VRAM to offload tiers (MiB/s).',
-                                                    formula: 'Mean_scrapes((ΔOffloaded_Bytes / Δt) / 2^20)',
-                                                },
-                                                {
-                                                    label: 'Peak',
-                                                    value: offloadPeakRateBps !== null ? formatNumber(offloadPeakRateBps / (1024 ** 2), ' MiB/s') : '—',
-                                                    help: 'Peak KV-cache offload bandwidth observed in any scrape interval (MiB/s).',
-                                                    formula: 'max_scrapes((ΔOffloaded_Bytes / Δt) / 2^20)',
-                                                },
-                                            ]}
-                                        />
-                                        <StatCard
-                                            compact
-                                            icon={<Database className="h-4 w-4" />}
-                                            title="KV Restore Throughput"
-                                            help="Total KV-cache bytes (or mean rate) restored from CPU/NVMe tiers back into accelerator VRAM on prefix-cache hits."
-                                            helpFormula="Total_Bytes = ΔRestored_Bytes  (or ∫ Restore_Rate(t) dt)"
-                                            value={restoreBytes !== null
-                                                ? (formatBytes(restoreBytes) || '0 B')
-                                                : (restoreRateBps !== null ? formatNumber(restoreRateBps / (1024 ** 2), ' MiB/s') : 'N/A')}
-                                            details={[
-                                                {
-                                                    label: 'Mean',
-                                                    value: restoreRateBps !== null ? formatNumber(restoreRateBps / (1024 ** 2), ' MiB/s') : '—',
-                                                    help: 'Mean KV-cache restore bandwidth from offload tiers back to accelerator VRAM (MiB/s).',
-                                                    formula: 'Mean_scrapes((ΔRestored_Bytes / Δt) / 2^20)',
-                                                },
-                                                {
-                                                    label: 'Peak',
-                                                    value: restorePeakRateBps !== null ? formatNumber(restorePeakRateBps / (1024 ** 2), ' MiB/s') : '—',
-                                                    help: 'Peak KV-cache restore bandwidth observed in any scrape interval (MiB/s).',
-                                                    formula: 'max_scrapes((ΔRestored_Bytes / Δt) / 2^20)',
-                                                },
-                                            ]}
-                                        />
-                                        <StatCard
-                                            compact
-                                            icon={<Activity className="h-4 w-4" />}
-                                            title="KV Offload Lookup Sync Delay (P95)"
-                                            help="95th percentile latency for querying and synchronizing offloaded KV-cache entries across offload tiers (ms)."
-                                            helpFormula="HistogramQuantile(0.95, ΔKV_Offload_Lookup_Latency_Buckets / Δt)"
-                                            helpAlign="end"
-                                            value={lookupSyncDelayP95Ms !== null ? formatMilliseconds(lookupSyncDelayP95Ms) : 'N/A'}
-                                            details={[{
-                                                label: 'Topology',
-                                                value: 'Aggregated (Multi-tier offload)',
-                                                help: 'Offload architecture active for this run (multi-tier KV offload without P/D NIXL).',
-                                            }]}
-                                        />
-                                    </div>
-                                )}
-
-                                <div className="grid min-w-0 gap-6 xl:grid-cols-2">
-                                    <ChartContainer
-                                        className="min-w-0"
-                                        title="KV Cache Usage by Tier"
-                                        subtitle="VRAM, CPU host memory, and NVMe KV cache capacity utilization (%) over time"
-                                        help="Tracks capacity utilization (%) across all three KV-cache tiers over elapsed time: accelerator VRAM, host CPU memory, and NVMe storage."
-                                        helpFormula="Tier_Usage(t) (%) = (Used_Tier_KV(t) / Total_Tier_KV) × 100"
-                                        helpAlign="start"
-                                    >
-                                        {hasTierUsageSeries ? (
-                                            <>
-                                                <div className="h-52 w-full">
-                                                    <ResponsiveContainer width="100%" height="100%">
-                                                        <LineChart data={series} margin={{ top: 8, right: 16, left: 0, bottom: 8 }}>
-                                                            <CartesianGrid stroke="var(--border-color)" strokeDasharray="3 3" vertical={false} />
-                                                            <XAxis dataKey="t" type="number" domain={['dataMin', 'dataMax']} tickFormatter={(v) => `${formatNumber(v)}s`} tick={AXIS_TICK} stroke="var(--border-color)" />
-                                                            <YAxis domain={[0, 100]} ticks={[0, 25, 50, 75, 100]} allowDataOverflow width={48} tick={AXIS_TICK} stroke="var(--border-color)" label={{ value: '%', angle: -90, position: 'insideLeft', fill: 'var(--text-muted)', fontSize: 10 }} />
-                                                            <Tooltip content={<OffloadTierUsageTooltip />} />
-                                                            {showSplitVramTiers ? (
-                                                                <>
-                                                                    <Line type="monotone" dataKey="decode_kv_pct" name="Decode VRAM KV Usage (%)" stroke={CHART_SERIES[0]} strokeWidth={2} connectNulls dot={sparseDotProp(series, 'decode_kv_pct', CHART_SERIES[0])} isAnimationActive={false} />
-                                                                    <Line type="monotone" dataKey="prefill_kv_pct" name="Prefill VRAM KV Usage (%)" stroke={CHART_SERIES[3]} strokeWidth={2} connectNulls dot={sparseDotProp(series, 'prefill_kv_pct', CHART_SERIES[3])} isAnimationActive={false} />
-                                                                    <Line type="monotone" dataKey="cpu_kv_pct" name="CPU KV Cache Usage (%)" stroke={CHART_SERIES[1]} strokeWidth={2} connectNulls dot={sparseDotProp(series, 'cpu_kv_pct', CHART_SERIES[1])} isAnimationActive={false} />
-                                                                    <Line type="monotone" dataKey="disk_kv_pct" name="NVMe KV Cache Usage (%)" stroke={CHART_SERIES[2]} strokeWidth={2} connectNulls dot={sparseDotProp(series, 'disk_kv_pct', CHART_SERIES[2])} isAnimationActive={false} />
-                                                                </>
-                                                            ) : (
-                                                                <>
-                                                                    <Line type="monotone" dataKey="kv_pct" name="VRAM KV Cache Usage (%)" stroke={CHART_SERIES[0]} strokeWidth={2} connectNulls dot={sparseDotProp(series, 'kv_pct', CHART_SERIES[0])} isAnimationActive={false} />
-                                                                    <Line type="monotone" dataKey="cpu_kv_pct" name="CPU KV Cache Usage (%)" stroke={CHART_SERIES[1]} strokeWidth={2} connectNulls dot={sparseDotProp(series, 'cpu_kv_pct', CHART_SERIES[1])} isAnimationActive={false} />
-                                                                    <Line type="monotone" dataKey="disk_kv_pct" name="NVMe KV Cache Usage (%)" stroke={CHART_SERIES[2]} strokeWidth={2} connectNulls dot={sparseDotProp(series, 'disk_kv_pct', CHART_SERIES[2])} isAnimationActive={false} />
-                                                                </>
-                                                            )}
-                                                        </LineChart>
-                                                    </ResponsiveContainer>
-                                                </div>
-                                                <ChartLegend
-                                                    className="mt-3"
-                                                    entries={showSplitVramTiers ? [
-                                                        { label: 'Decode VRAM KV Usage (%)', color: CHART_SERIES[0] },
-                                                        { label: 'Prefill VRAM KV Usage (%)', color: CHART_SERIES[3] },
-                                                        { label: 'CPU KV Cache Usage (%)', color: CHART_SERIES[1] },
-                                                        { label: 'NVMe KV Cache Usage (%)', color: CHART_SERIES[2] },
-                                                    ] : [
-                                                        { label: 'VRAM KV Cache Usage (%)', color: CHART_SERIES[0] },
-                                                        { label: 'CPU KV Cache Usage (%)', color: CHART_SERIES[1] },
-                                                        { label: 'NVMe KV Cache Usage (%)', color: CHART_SERIES[2] },
-                                                    ]}
-                                                />
-                                            </>
-                                        ) : (
-                                            <EmptyState
-                                                title="No KV cache tier usage series"
-                                                message="VRAM, CPU, and NVMe KV cache usage gauges were not reported over time."
+                                <ChartContainer
+                                    className="min-w-0"
+                                    title="KV Cache Usage by Tier"
+                                    subtitle="VRAM, CPU host memory, and NVMe KV cache capacity utilization (%) over time"
+                                    help="Tracks capacity utilization (%) across all three KV-cache tiers over elapsed time: accelerator VRAM, host CPU memory, and NVMe storage."
+                                    helpFormula="VRAM(t) = avg(vllm:kv_cache_usage_perc) * 100;  CPU(t) = avg(vllm:cpu_cache_usage_perc) * 100;  NVMe(t) = avg(vllm:disk_cache_usage_perc) * 100"
+                                    helpAlign="start"
+                                    zoom={hasTierUsageSeries ? kvTierUsageZoom : undefined}
+                                >
+                                    {hasTierUsageSeries ? (
+                                        <>
+                                            <TimeAxisZoomViewport zoom={kvTierUsageZoom} className="h-52 w-full">
+                                                <ResponsiveContainer width="100%" height="100%">
+                                                    <LineChart data={kvTierUsageData} margin={{ top: 8, right: 16, left: 0, bottom: 8 }}>
+                                                        <CartesianGrid stroke="var(--border-color)" strokeDasharray="3 3" vertical={false} />
+                                                        <XAxis dataKey="t" type="number" domain={kvTierUsageZoom.xDomain} allowDataOverflow={kvTierUsageZoom.isZoomed} tickFormatter={(v) => `${formatNumber(v)}s`} tick={AXIS_TICK} stroke="var(--border-color)" />
+                                                        <YAxis domain={[0, 100]} ticks={[0, 25, 50, 75, 100]} allowDataOverflow width={48} tick={AXIS_TICK} stroke="var(--border-color)" label={{ value: '%', angle: -90, position: 'insideLeft', fill: 'var(--text-muted)', fontSize: 10 }} />
+                                                        <Tooltip content={<OffloadTierUsageTooltip />} />
+                                                        {showSplitVramTiers ? (
+                                                            <>
+                                                                <Line type="monotone" dataKey="decode_kv_pct" name="Decode VRAM KV Usage (%)" stroke={lineSeries[0]} strokeWidth={2} connectNulls dot={sparseDotProp(kvTierUsageData, 'decode_kv_pct', lineSeries[0])} isAnimationActive={false} />
+                                                                <Line type="monotone" dataKey="prefill_kv_pct" name="Prefill VRAM KV Usage (%)" stroke={lineSeries[1]} strokeWidth={2} connectNulls dot={sparseDotProp(kvTierUsageData, 'prefill_kv_pct', lineSeries[1])} isAnimationActive={false} />
+                                                                <Line type="monotone" dataKey="cpu_kv_pct" name="CPU KV Cache Usage (%)" stroke={lineSeries[2]} strokeWidth={2} connectNulls dot={sparseDotProp(kvTierUsageData, 'cpu_kv_pct', lineSeries[2])} isAnimationActive={false} />
+                                                                <Line type="monotone" dataKey="disk_kv_pct" name="NVMe KV Cache Usage (%)" stroke={lineSeries[3]} strokeWidth={2} connectNulls dot={sparseDotProp(kvTierUsageData, 'disk_kv_pct', lineSeries[3])} isAnimationActive={false} />
+                                                            </>
+                                                        ) : (
+                                                            <>
+                                                                <Line type="monotone" dataKey="kv_pct" name="VRAM KV Cache Usage (%)" stroke={lineSeries[0]} strokeWidth={2} connectNulls dot={sparseDotProp(kvTierUsageData, 'kv_pct', lineSeries[0])} isAnimationActive={false} />
+                                                                <Line type="monotone" dataKey="cpu_kv_pct" name="CPU KV Cache Usage (%)" stroke={lineSeries[1]} strokeWidth={2} connectNulls dot={sparseDotProp(kvTierUsageData, 'cpu_kv_pct', lineSeries[1])} isAnimationActive={false} />
+                                                                <Line type="monotone" dataKey="disk_kv_pct" name="NVMe KV Cache Usage (%)" stroke={lineSeries[2]} strokeWidth={2} connectNulls dot={sparseDotProp(kvTierUsageData, 'disk_kv_pct', lineSeries[2])} isAnimationActive={false} />
+                                                            </>
+                                                        )}
+                                                    </LineChart>
+                                                </ResponsiveContainer>
+                                            </TimeAxisZoomViewport>
+                                            <ChartLegend
+                                                className="mt-3"
+                                                entries={showSplitVramTiers ? [
+                                                    { label: 'Decode VRAM KV Usage (%)', color: lineSeries[0] },
+                                                    { label: 'Prefill VRAM KV Usage (%)', color: lineSeries[1] },
+                                                    { label: 'CPU KV Cache Usage (%)', color: lineSeries[2] },
+                                                    { label: 'NVMe KV Cache Usage (%)', color: lineSeries[3] },
+                                                ] : [
+                                                    { label: 'VRAM KV Cache Usage (%)', color: lineSeries[0] },
+                                                    { label: 'CPU KV Cache Usage (%)', color: lineSeries[1] },
+                                                    { label: 'NVMe KV Cache Usage (%)', color: lineSeries[2] },
+                                                ]}
                                             />
-                                        )}
-                                    </ChartContainer>
+                                        </>
+                                    ) : isComputing ? (
+                                        <div className="min-h-[160px]" />
+                                    ) : (
+                                        <EmptyState
+                                            title="No KV cache tier usage series"
+                                            message="VRAM, CPU, and NVMe KV cache usage gauges were not reported over time."
+                                        />
+                                    )}
+                                </ChartContainer>
 
-                                    <ChartContainer
-                                        className="min-w-0"
-                                        title={showNixlSection ? 'KV Offload, Restore & NIXL Transfer Throughput' : 'KV Offload & Restore Throughput'}
-                                        subtitle={showNixlSection
-                                            ? 'KV offload, restore, and NIXL KV transfer throughput (MiB/s) over time'
-                                            : 'KV offload and restore data movement throughput (MiB/s) over time'}
-                                        help={showNixlSection
-                                            ? 'KV-cache data movement throughput in MiB/s over elapsed time for tier offload, tier restore, and peer-to-peer NIXL transfers.'
-                                            : 'KV-cache data movement throughput in MiB/s over elapsed time for tier offload and restore operations.'}
-                                        helpFormula="Rates(t) = (ΔBytes(t) / Δt) / 2^20  (MiB/s)"
-                                        helpAlign="end"
-                                    >
-                                        {hasOffloadThroughputSeries ? (
-                                            <>
-                                                <div className="h-52 w-full">
-                                                    <ResponsiveContainer width="100%" height="100%">
-                                                        <LineChart data={series} margin={{ top: 8, right: 16, left: 0, bottom: 8 }}>
-                                                            <CartesianGrid stroke="var(--border-color)" strokeDasharray="3 3" vertical={false} />
-                                                            <XAxis dataKey="t" type="number" domain={['dataMin', 'dataMax']} tickFormatter={(v) => `${formatNumber(v)}s`} tick={AXIS_TICK} stroke="var(--border-color)" />
-                                                            <YAxis width={56} tick={AXIS_TICK} stroke="var(--border-color)" label={{ value: 'MiB/s', angle: -90, position: 'insideLeft', fill: 'var(--text-muted)', fontSize: 10 }} />
-                                                            <Tooltip content={<OffloadTooltip />} />
-                                                            <Line type="monotone" dataKey="kv_offload_mbps" name="KV Offload (MiB/s)" stroke={CHART_SERIES[0]} strokeWidth={2} connectNulls dot={sparseDotProp(series, 'kv_offload_mbps', CHART_SERIES[0])} isAnimationActive={false} />
-                                                            <Line type="monotone" dataKey="kv_restore_mbps" name="KV Restore (MiB/s)" stroke={CHART_SERIES[1]} strokeWidth={2} connectNulls dot={sparseDotProp(series, 'kv_restore_mbps', CHART_SERIES[1])} isAnimationActive={false} />
-                                                            {showNixlSection && (
-                                                                <Line type="monotone" dataKey="nixl_mbps" name="NIXL KV Transfer (MiB/s)" stroke={CHART_SERIES[3]} strokeWidth={2} connectNulls dot={sparseDotProp(series, 'nixl_mbps', CHART_SERIES[3])} isAnimationActive={false} />
-                                                            )}
-                                                        </LineChart>
-                                                    </ResponsiveContainer>
-                                                </div>
-                                                <ChartLegend
-                                                    className="mt-3"
-                                                    entries={[
-                                                        { label: 'KV Offload (MiB/s)', color: CHART_SERIES[0] },
-                                                        { label: 'KV Restore (MiB/s)', color: CHART_SERIES[1] },
-                                                        ...(showNixlSection ? [{ label: 'NIXL KV Transfer (MiB/s)', color: CHART_SERIES[3] }] : []),
-                                                    ]}
-                                                />
-                                            </>
-                                        ) : (
-                                            <EmptyState
-                                                title="No KV data movement throughput series"
-                                                message={showNixlSection
-                                                    ? 'KV offload, restore, and NIXL KV transfer throughput metrics were not reported over time.'
-                                                    : 'KV offload and restore data movement throughput metrics were not reported over time.'}
-                                            />
+                                {/* Compact KV Transfer & Offload Summary Strip linking to Data Transfer tab */}
+                                <div className="rounded-xl border border-theme-border bg-theme-bg/60 p-3.5 space-y-3 text-xs">
+                                    <div className="flex flex-wrap items-center justify-between gap-2">
+                                        <div className="flex items-center gap-1.5 font-semibold text-theme-text">
+                                            <span>KV Transfer &amp; Offload Summary</span>
+                                            <HelpTooltip
+                                                label="KV transfer summary help"
+                                                align="start"
+                                                iconSize={11}
+                                                formula="Offload/Restore = sum(rate(vllm:kv_offload_total_bytes_total[1m])) / 2²⁰ (MiB/s) or / 10⁹ (GB/s);  NIXL = sum(rate(vllm:nixl_bytes_transferred_sum[30s])) * 8 / 10⁹ (Gb/s)"
+                                            >
+                                                Headline KV offload, restore, and disaggregated transfer throughput. Full time-series, duty cycles, and RDMA path diagnostics live on the Data Transfer tab.
+                                            </HelpTooltip>
+                                        </div>
+                                        {onSelectTab && (
+                                            <div className="flex flex-wrap items-center gap-2">
+                                                <Button
+                                                    variant="ghost"
+                                                    size="xs"
+                                                    className="simulation-nav-link"
+                                                    onClick={() => onSelectTab('transfer', 'dt-offload')}
+                                                >
+                                                    Inspect KV Offload &amp; Restore
+                                                    <ArrowUpRight className="h-3.5 w-3.5" aria-hidden="true" />
+                                                </Button>
+                                                {showNixlSection && (
+                                                    <Button
+                                                        variant="ghost"
+                                                        size="xs"
+                                                        className="simulation-nav-link"
+                                                        onClick={() => onSelectTab('transfer', 'dt-nixl')}
+                                                    >
+                                                        Inspect NIXL Transfer
+                                                        <ArrowUpRight className="h-3.5 w-3.5" aria-hidden="true" />
+                                                    </Button>
+                                                )}
+                                            </div>
                                         )}
-                                    </ChartContainer>
+                                    </div>
+                                    <div className={cn('grid gap-3', showNixlSection ? 'sm:grid-cols-3' : 'sm:grid-cols-3')}>
+                                        <div className="rounded-lg border border-theme-border bg-theme-card px-3 py-2">
+                                            <div className="text-[11px] font-medium text-theme-muted">KV Offload Throughput</div>
+                                            <div className="mt-0.5 font-mono font-semibold text-theme-text">
+                                                {offloadBytes !== null
+                                                    ? (formatBytes(offloadBytes) || '0 B')
+                                                    : (offloadRateBps !== null ? formatNumber(offloadRateBps / (1024 ** 2), ' MiB/s') : 'N/A')}
+                                            </div>
+                                            <div className="mt-0.5 text-[11px] text-theme-muted">
+                                                {offloadRateBps !== null || offloadPeakRateBps !== null
+                                                    ? `Mean / Peak: ${offloadRateBps !== null ? formatNumber(offloadRateBps / (1024 ** 2), ' MiB/s') : '—'} (${offloadRateBps !== null ? `${formatDecimal(offloadRateBps / 1e9)} GB/s` : '—'}) / ${offloadPeakRateBps !== null ? formatNumber(offloadPeakRateBps / (1024 ** 2), ' MiB/s') : '—'}`
+                                                    : 'Mean / Peak: N/A'}
+                                            </div>
+                                        </div>
+                                        <div className="rounded-lg border border-theme-border bg-theme-card px-3 py-2">
+                                            <div className="text-[11px] font-medium text-theme-muted">KV Restore Throughput</div>
+                                            <div className="mt-0.5 font-mono font-semibold text-theme-text">
+                                                {restoreBytes !== null
+                                                    ? (formatBytes(restoreBytes) || '0 B')
+                                                    : (restoreRateBps !== null ? formatNumber(restoreRateBps / (1024 ** 2), ' MiB/s') : 'N/A')}
+                                            </div>
+                                            <div className="mt-0.5 text-[11px] text-theme-muted">
+                                                {restoreRateBps !== null || restorePeakRateBps !== null
+                                                    ? `Mean / Peak: ${restoreRateBps !== null ? formatNumber(restoreRateBps / (1024 ** 2), ' MiB/s') : '—'} (${restoreRateBps !== null ? `${formatDecimal(restoreRateBps / 1e9)} GB/s` : '—'}) / ${restorePeakRateBps !== null ? formatNumber(restorePeakRateBps / (1024 ** 2), ' MiB/s') : '—'}`
+                                                    : 'Mean / Peak: N/A'}
+                                            </div>
+                                        </div>
+                                        {showNixlSection ? (
+                                            <div className="rounded-lg border border-theme-border bg-theme-card px-3 py-2">
+                                                <div className="text-[11px] font-medium text-theme-muted">P/D NIXL Transfer</div>
+                                                <div className="mt-0.5 font-mono font-semibold text-theme-text">
+                                                    {nixlAggMeanGbps !== null || nixlAggPeakGbps !== null
+                                                        ? `${nixlAggMeanGbps !== null ? formatDecimal(nixlAggMeanGbps) : '—'} / ${nixlAggPeakGbps !== null ? formatDecimal(nixlAggPeakGbps) : '—'} Gb/s`
+                                                        : (nixlBytesRate !== null ? formatNumber(nixlBytesRate / (1024 ** 2), ' MiB/s') : 'N/A')}
+                                                </div>
+                                                <div className="mt-0.5 text-[11px] text-theme-muted">
+                                                    {`Eff BW: ${nixlEffectiveBwGbps !== null ? `${formatDecimal(nixlEffectiveBwGbps)} Gb/s` : 'N/A'} · Payload: ${nixlAvgPayloadMb !== null ? `${formatDecimal(nixlAvgPayloadMb)} MB` : 'N/A'} · Failures: ${nixlFailed !== null ? formatCount(nixlFailed) : '0'} · Expired: ${nixlExpiredDisplay !== null ? formatCount(nixlExpiredDisplay) : '0'}${nixlFailedNotifDisplay !== null && nixlFailedNotifDisplay > 0 ? ` · Failed Notifs: ${formatCount(nixlFailedNotifDisplay)}` : ''}`}
+                                                </div>
+                                            </div>
+                                        ) : (
+                                            <div className="rounded-lg border border-theme-border bg-theme-card px-3 py-2">
+                                                <div className="text-[11px] font-medium text-theme-muted">KV Offload Lookup Sync Delay (P95)</div>
+                                                <div className="mt-0.5 font-mono font-semibold text-theme-text">
+                                                    {lookupSyncDelayP95Ms !== null ? formatMilliseconds(lookupSyncDelayP95Ms) : 'N/A'}
+                                                </div>
+                                                <div className="mt-0.5 text-[11px] text-theme-muted">
+                                                    Aggregated (Multi-tier offload)
+                                                </div>
+                                            </div>
+                                        )}
+                                    </div>
                                 </div>
                             </Panel>
                         </section>
@@ -4666,26 +7247,29 @@ export function ServingTab({ task = null, telemetry, scrollAnchor = null }) {
                                     label="KV eviction and preemptions help"
                                     align="start"
                                     iconSize={13}
-                                    formula="Eviction_Rate = (ΔEvicted_KV_Blocks / Δt_s) × 60 ÷ Sampling_Fraction; Preemptions = max(0, P_end − P_start)"
+                                    formula="Eviction_Rate = sum(rate(vllm:kv_block_idle_before_evict_seconds_count[1m])) * 60 / Sampling_Fraction;  Preemptions = Δ sum(vllm:num_preemptions_total)"
                                 >
                                     Monitors physical KV-cache block evictions, block residency lifetimes, reuse gaps, and serving engine request preemptions triggered when accelerator HBM KV-cache memory saturates.
                                 </HelpTooltip>
+                                {!isComputing && !hasPreemptSeries && (
+                                    <AlertTooltip alerts={sectionAlerts['s-evict']} label="KV Eviction issues" />
+                                )}
                             </div>
-                            <Panel className="space-y-4">
+                            <Panel className="space-y-4" computing={isComputing} computingLabel="Collecting KV eviction telemetry…">
                                 <div className="grid gap-4 sm:grid-cols-3">
                                     <StatCard
                                         compact
                                         icon={<Gauge className="h-4 w-4" />}
                                         title="Total Preemptions"
                                         help="Total running requests preempted (swapped or recomputed) by the inference engine due to KV-cache exhaustion during the run; ideally zero."
-                                        helpFormula="Total_Preemptions = max(0, Preemptions(t_end) − Preemptions(t_start))"
+                                        helpFormula="Total_Preemptions = max(0, Δ sum(vllm:num_preemptions_total))"
                                         value={totalPreemptions !== null ? formatCount(totalPreemptions) : '0'}
                                         tone={totalPreemptions !== null && totalPreemptions > 0 ? 'warning' : 'success'}
                                         details={[{
                                             label: 'Peak KV Usage',
                                             value: formatNumber(kvPeakPct, '%'),
                                             help: 'Maximum HBM KV-cache usage (%) reached across the run; values near 100% drive preemptions.',
-                                            formula: 'max_scrapes((Used_Device_KV_Blocks / Total_Device_KV_Blocks) × 100)',
+                                            formula: 'max_t(avg(vllm:kv_cache_usage_perc) * 100)',
                                         }]}
                                     />
                                     <StatCard
@@ -4693,13 +7277,13 @@ export function ServingTab({ task = null, telemetry, scrollAnchor = null }) {
                                         icon={<Activity className="h-4 w-4" />}
                                         title="Peak Preemption Rate"
                                         help="Maximum per-second rate of inference engine request preemptions observed in any scrape interval (/s)."
-                                        helpFormula="max_scrapes(ΔPreempted_Requests / Δt)"
+                                        helpFormula="max_t(sum(rate(vllm:num_preemptions_total[30s])))"
                                         value={preemptRateMax !== null ? formatNumber(preemptRateMax, ' /s') : '0 /s'}
                                         details={[{
                                             label: 'Pressure Status',
                                             value: (totalPreemptions ?? 0) > 0 ? 'Evicting' : 'Nominal',
                                             help: 'Indicates whether KV-cache evictions occurred (Evicting) or memory remained unpressured (Nominal).',
-                                            formula: 'Evicting iff Total_Preemptions > 0; else Nominal',
+                                            formula: 'Evicting iff Δ sum(vllm:num_preemptions_total) > 0; else Nominal',
                                         }]}
                                     />
                                     <StatCard
@@ -4707,15 +7291,15 @@ export function ServingTab({ task = null, telemetry, scrollAnchor = null }) {
                                         icon={<Database className="h-4 w-4" />}
                                         title="KV Cache Pressure"
                                         help="Overall memory-pressure verdict combining peak HBM KV usage (>=90%) and non-zero preemptions."
-                                        helpFormula="Pressure_Detected iff Peak_KV_Usage ≥ 90% ∨ Total_Preemptions > 0; else Healthy"
+                                        helpFormula="Pressure_Detected iff max_t(avg(vllm:kv_cache_usage_perc) * 100) ≥ 90% ∨ Δ sum(vllm:num_preemptions_total) > 0; else Healthy"
                                         helpAlign="end"
-                                        value={(kvPeakPct ?? 0) >= 90 || (totalPreemptions ?? 0) > 0 ? 'Pressure Detected' : 'Healthy'}
-                                        tone={(kvPeakPct ?? 0) >= 90 || (totalPreemptions ?? 0) > 0 ? 'warning' : 'success'}
+                                        value={isComputing ? '—' : ((kvPeakPct ?? 0) >= 90 || (totalPreemptions ?? 0) > 0 ? 'Pressure Detected' : 'Healthy')}
+                                        tone={isComputing ? 'neutral' : ((kvPeakPct ?? 0) >= 90 || (totalPreemptions ?? 0) > 0 ? 'warning' : 'success')}
                                         details={[{
                                             label: 'Threshold',
                                             value: '90% HBM / >0 preempts',
                                             help: 'Diagnostic thresholds used to flag KV-cache saturation: 90% HBM usage or any preemption event.',
-                                            formula: 'Trigger iff Peak_KV_Usage ≥ 90% ∨ Total_Preemptions > 0',
+                                            formula: 'Trigger iff max_t(avg(vllm:kv_cache_usage_perc) * 100) ≥ 90% ∨ Δ sum(vllm:num_preemptions_total) > 0',
                                         }]}
                                     />
                                 </div>
@@ -4726,7 +7310,7 @@ export function ServingTab({ task = null, telemetry, scrollAnchor = null }) {
                                         icon={<Layers className="h-4 w-4" />}
                                         title="KV Block Eviction Rate"
                                         help="Peak and mean physical KV-cache block eviction rate from accelerator HBM (blocks/min), scaled by 1 / sample rate."
-                                        helpFormula="Eviction_Rate (blocks/min) = (ΔEvicted_KV_Blocks / Δt_s) × 60 ÷ Sampling_Fraction"
+                                        helpFormula="Eviction_Rate (blocks/min) = sum(rate(vllm:kv_block_idle_before_evict_seconds_count[1m])) * 60 / Sampling_Fraction"
                                         helpAlign="start"
                                         value={
                                             evictBlocksPeak !== null || evictBlocksMean !== null
@@ -4738,7 +7322,7 @@ export function ServingTab({ task = null, telemetry, scrollAnchor = null }) {
                                                 label: 'Total Evicted',
                                                 value: evictBlocksTotal !== null ? `${formatCount(evictBlocksTotal)} blocks` : '—',
                                                 help: 'Estimated total physical KV-cache blocks evicted across the profiling window, scaled by 1 / sample rate.',
-                                                formula: 'Total_Evicted = ∫ (Eviction_Rate(t) / 60) dt',
+                                                formula: 'Total_Evicted = sum(increase(vllm:kv_block_idle_before_evict_seconds_count[W])) / Sampling_Fraction',
                                             },
                                             ...(kvCacheMetricsEnabled !== undefined || kvCacheMetricsSample !== null ? [{
                                                 label: 'Sample Rate',
@@ -4755,7 +7339,7 @@ export function ServingTab({ task = null, telemetry, scrollAnchor = null }) {
                                         icon={<Clock3 className="h-4 w-4" />}
                                         title="KV Block Idle Time Before Eviction (P50 / P90)"
                                         help="Mean 50th and 90th percentile duration a cached KV block sat idle in accelerator HBM before eviction (s)."
-                                        helpFormula="Mean_scrapes(HistogramQuantile(q, ΔKV_Block_Idle_Before_Evict_Buckets / Δt))  (q ∈ {0.50, 0.90})"
+                                        helpFormula="mean_t(histogram_quantile(q, sum by (le) (rate(vllm:kv_block_idle_before_evict_seconds_bucket[1m]))))  (q ∈ {0.50, 0.90})"
                                         helpAlign="start"
                                         value={
                                             idleEvictP50 !== null || idleEvictP90 !== null
@@ -4766,7 +7350,7 @@ export function ServingTab({ task = null, telemetry, scrollAnchor = null }) {
                                             label: 'P99',
                                             value: formatSeconds(idleEvictP99),
                                             help: 'Mean 99th percentile idle time before eviction across scrape intervals (s).',
-                                            formula: 'Mean_scrapes(HistogramQuantile(0.99, ΔKV_Block_Idle_Before_Evict_Buckets / Δt))',
+                                            formula: 'mean_t(histogram_quantile(0.99, sum by (le) (rate(vllm:kv_block_idle_before_evict_seconds_bucket[1m]))))',
                                         }]}
                                     />
                                     <StatCard
@@ -4774,7 +7358,7 @@ export function ServingTab({ task = null, telemetry, scrollAnchor = null }) {
                                         icon={<Clock3 className="h-4 w-4" />}
                                         title="KV Block Lifetime (P50 / P90)"
                                         help="Mean 50th and 90th percentile total duration a physical KV-cache block stays allocated in accelerator HBM until eviction (s)."
-                                        helpFormula="Mean_scrapes(HistogramQuantile(q, ΔKV_Block_Lifetime_Buckets / Δt))  (q ∈ {0.50, 0.90})"
+                                        helpFormula="mean_t(histogram_quantile(q, sum by (le) (rate(vllm:kv_block_lifetime_seconds_bucket[1m]))))  (q ∈ {0.50, 0.90})"
                                         helpAlign="start"
                                         value={
                                             blockLifetimeP50 !== null || blockLifetimeP90 !== null
@@ -4785,7 +7369,7 @@ export function ServingTab({ task = null, telemetry, scrollAnchor = null }) {
                                             label: 'P99',
                                             value: formatSeconds(blockLifetimeP99),
                                             help: 'Mean 99th percentile allocated KV block lifetime across scrape intervals (s).',
-                                            formula: 'Mean_scrapes(HistogramQuantile(0.99, ΔKV_Block_Lifetime_Buckets / Δt))',
+                                            formula: 'mean_t(histogram_quantile(0.99, sum by (le) (rate(vllm:kv_block_lifetime_seconds_bucket[1m]))))',
                                         }]}
                                     />
                                     <StatCard
@@ -4793,7 +7377,7 @@ export function ServingTab({ task = null, telemetry, scrollAnchor = null }) {
                                         icon={<Activity className="h-4 w-4" />}
                                         title="KV Block Reuse Gap (P50 / P90)"
                                         help="Mean 50th and 90th percentile elapsed time between two prefix-cache hits on the same physical KV block (s)."
-                                        helpFormula="Mean_scrapes(HistogramQuantile(q, ΔKV_Block_Reuse_Gap_Buckets / Δt))  (q ∈ {0.50, 0.90})"
+                                        helpFormula="mean_t(histogram_quantile(q, sum by (le) (rate(vllm:kv_block_reuse_gap_seconds_bucket[1m]))))  (q ∈ {0.50, 0.90})"
                                         helpAlign="end"
                                         value={
                                             reuseGapP50 !== null || reuseGapP90 !== null
@@ -4804,7 +7388,7 @@ export function ServingTab({ task = null, telemetry, scrollAnchor = null }) {
                                             label: 'P99',
                                             value: formatSeconds(reuseGapP99),
                                             help: 'Mean 99th percentile time between consecutive reuses of a cached KV block (s).',
-                                            formula: 'Mean_scrapes(HistogramQuantile(0.99, ΔKV_Block_Reuse_Gap_Buckets / Δt))',
+                                            formula: 'mean_t(histogram_quantile(0.99, sum by (le) (rate(vllm:kv_block_reuse_gap_seconds_bucket[1m]))))',
                                         }]}
                                     />
                                 </div>
@@ -4815,98 +7399,116 @@ export function ServingTab({ task = null, telemetry, scrollAnchor = null }) {
                                             title="KV Block Eviction Rate (blocks/min)"
                                             subtitle="Physical KV-cache block eviction throughput (scaled by 1 / sample rate)"
                                             help="Physical KV-cache blocks evicted per minute (blocks/min) over elapsed time. Elevated churn alongside short idle times indicates cache capacity pressure."
-                                            helpFormula="Eviction_Rate(t) = (ΔEvicted_KV_Blocks / Δt_s) × 60 ÷ Sampling_Fraction"
+                                            helpFormula="Eviction_Rate(t) = sum(rate(vllm:kv_block_idle_before_evict_seconds_count[1m])) * 60 / Sampling_Fraction"
                                             helpAlign="start"
+                                            zoom={hasKvEvictBlocksSeries ? kvEvictZoom : undefined}
                                         >
                                             {hasKvEvictBlocksSeries ? (
-                                                <div className="h-48 w-full">
+                                                <TimeAxisZoomViewport zoom={kvEvictZoom} className="h-48 w-full">
                                                     <ResponsiveContainer width="100%" height="100%">
-                                                        <LineChart data={series} margin={{ top: 8, right: 16, left: 0, bottom: 8 }}>
+                                                        <LineChart data={kvEvictData} margin={{ top: 8, right: 16, left: 0, bottom: 8 }}>
                                                             <CartesianGrid stroke="var(--border-color)" strokeDasharray="3 3" vertical={false} />
-                                                            <XAxis dataKey="t" type="number" domain={['dataMin', 'dataMax']} tickFormatter={(v) => `${formatNumber(v)}s`} tick={AXIS_TICK} stroke="var(--border-color)" />
+                                                            <XAxis dataKey="t" type="number" domain={kvEvictZoom.xDomain} allowDataOverflow={kvEvictZoom.isZoomed} tickFormatter={(v) => `${formatNumber(v)}s`} tick={AXIS_TICK} stroke="var(--border-color)" />
                                                             <YAxis width={56} tick={AXIS_TICK} stroke="var(--border-color)" label={{ value: 'blocks/min', angle: -90, position: 'insideLeft', fill: 'var(--text-muted)', fontSize: 10 }} />
                                                             <Tooltip content={<BlocksPerMinTooltip />} />
-                                                            <Line type="monotone" dataKey="kv_blocks_evicted_per_min" name="Blocks Evicted/min" stroke={CHART_SERIES[2]} strokeWidth={2} connectNulls dot={sparseDotProp(series, 'kv_blocks_evicted_per_min', CHART_SERIES[2])} isAnimationActive={false} />
+                                                            <Line type="monotone" dataKey="kv_blocks_evicted_per_min" name="Blocks Evicted/min" stroke={lineSeries[0]} strokeWidth={2} connectNulls dot={sparseDotProp(kvEvictData, 'kv_blocks_evicted_per_min', lineSeries[0])} isAnimationActive={false} />
                                                         </LineChart>
                                                     </ResponsiveContainer>
-                                                </div>
+                                                </TimeAxisZoomViewport>
+                                            ) : isComputing ? (
+                                                <div className="min-h-[160px]" />
                                             ) : (
                                                 <EmptyState title="No KV block eviction rate series" message="vllm:kv_block_idle_before_evict_seconds_count rate was not sampled over time." />
                                             )}
                                         </ChartContainer>
 
-                                        {hasKvResidencySeries && kvResidencyCharts.map((chart) => (
-                                            <ChartContainer
-                                                key={chart.key}
-                                                title={chart.title}
-                                                subtitle={chart.subtitle}
-                                                help={chart.help}
-                                                helpFormula={chart.helpFormula}
-                                                helpAlign={chart.helpAlign}
-                                            >
-                                                {chart.hasSeries ? (
-                                                    <>
-                                                        <div className="h-48 w-full">
-                                                            <ResponsiveContainer width="100%" height="100%">
-                                                                <LineChart data={series} margin={{ top: 8, right: 16, left: 0, bottom: 8 }}>
-                                                                    <CartesianGrid stroke="var(--border-color)" strokeDasharray="3 3" vertical={false} />
-                                                                    <XAxis dataKey="t" type="number" domain={['dataMin', 'dataMax']} tickFormatter={(v) => `${formatNumber(v)}s`} tick={AXIS_TICK} stroke="var(--border-color)" />
-                                                                    <YAxis width={56} allowDecimals tickFormatter={formatMsAxisTick} tick={AXIS_TICK} stroke="var(--border-color)" label={{ value: 's', angle: -90, position: 'insideLeft', fill: 'var(--text-muted)', fontSize: 10 }} />
-                                                                    <Tooltip content={<SecTooltip />} />
-                                                                    <Line type="monotone" dataKey={chart.p50Key} name={chart.p50Label} stroke={CHART_SERIES[0]} strokeWidth={2} connectNulls dot={sparseDotProp(series, chart.p50Key, CHART_SERIES[0])} isAnimationActive={false} />
-                                                                    <Line type="monotone" dataKey={chart.p90Key} name={chart.p90Label} stroke={CHART_SERIES[1]} strokeWidth={1.5} strokeDasharray="4 3" connectNulls dot={sparseDotProp(series, chart.p90Key, CHART_SERIES[1])} isAnimationActive={false} />
-                                                                </LineChart>
-                                                            </ResponsiveContainer>
-                                                        </div>
-                                                        <ChartLegend
-                                                            className="mt-3"
-                                                            entries={[
-                                                                { label: `${chart.p50Label} (s)`, color: CHART_SERIES[0] },
-                                                                { label: `${chart.p90Label} (s)`, color: CHART_SERIES[1] },
-                                                            ]}
-                                                        />
-                                                    </>
-                                                ) : (
-                                                    <EmptyState title={chart.emptyTitle} message={chart.emptyMessage} />
-                                                )}
-                                            </ChartContainer>
-                                        ))}
+                                        {hasKvResidencySeries && kvResidencyCharts.map((chart) => {
+                                            const residencyZoom = zoomMap.forChart(`kv_residency:${chart.key}`, { fullDomain: seriesFullDomain });
+                                            const residencyData = residencyZoom.sliceData(series, 't');
+                                            return (
+                                                <ChartContainer
+                                                    key={chart.key}
+                                                    title={chart.title}
+                                                    subtitle={chart.subtitle}
+                                                    help={chart.help}
+                                                    helpFormula={chart.helpFormula}
+                                                    helpAlign={chart.helpAlign}
+                                                    zoom={chart.hasSeries ? residencyZoom : undefined}
+                                                >
+                                                    {chart.hasSeries ? (
+                                                        <>
+                                                            <TimeAxisZoomViewport zoom={residencyZoom} className="h-48 w-full">
+                                                                <ResponsiveContainer width="100%" height="100%">
+                                                                    <LineChart data={residencyData} margin={{ top: 8, right: 16, left: 0, bottom: 8 }}>
+                                                                        <CartesianGrid stroke="var(--border-color)" strokeDasharray="3 3" vertical={false} />
+                                                                        <XAxis dataKey="t" type="number" domain={residencyZoom.xDomain} allowDataOverflow={residencyZoom.isZoomed} tickFormatter={(v) => `${formatNumber(v)}s`} tick={AXIS_TICK} stroke="var(--border-color)" />
+                                                                        <YAxis width={56} allowDecimals tickFormatter={formatMsAxisTick} tick={AXIS_TICK} stroke="var(--border-color)" label={{ value: 's', angle: -90, position: 'insideLeft', fill: 'var(--text-muted)', fontSize: 10 }} />
+                                                                        <Tooltip content={<SecTooltip />} />
+                                                                        <Line type="monotone" dataKey={chart.p50Key} name={chart.p50Label} stroke={lineSeries[0]} strokeWidth={2} connectNulls dot={sparseDotProp(residencyData, chart.p50Key, lineSeries[0])} isAnimationActive={false} />
+                                                                        <Line type="monotone" dataKey={chart.p90Key} name={chart.p90Label} stroke={lineSeries[1]} strokeWidth={1.5} strokeDasharray="4 3" connectNulls dot={sparseDotProp(residencyData, chart.p90Key, lineSeries[1])} isAnimationActive={false} />
+                                                                    </LineChart>
+                                                                </ResponsiveContainer>
+                                                            </TimeAxisZoomViewport>
+                                                            <ChartLegend
+                                                                className="mt-3"
+                                                                entries={[
+                                                                    { label: `${chart.p50Label} (s)`, color: lineSeries[0] },
+                                                                    { label: `${chart.p90Label} (s)`, color: lineSeries[1] },
+                                                                ]}
+                                                            />
+                                                        </>
+                                                    ) : isComputing ? (
+                                                        <div className="min-h-[160px]" />
+                                                    ) : (
+                                                        <EmptyState title={chart.emptyTitle} message={chart.emptyMessage} />
+                                                    )}
+                                                </ChartContainer>
+                                            );
+                                        })}
                                     </div>
                                 ) : (
                                     <ChartContainer
                                         title="KV Block Eviction Rate (blocks/min)"
                                         subtitle="Traced physical KV block evictions and residency histograms (vllm:kv_block_*)"
                                         help="Tracks physical KV-cache block eviction throughput (blocks/min) and block residency histograms when engine block-level KV metrics are enabled."
-                                        helpFormula="Eviction_Rate = (ΔEvicted_KV_Blocks / Δt_s) × 60 ÷ Sampling_Fraction; Residency = HistogramQuantile(q, ΔBlock_Buckets / Δt)"
+                                        helpFormula="Eviction_Rate = sum(rate(vllm:kv_block_idle_before_evict_seconds_count[1m])) * 60 / Sampling_Fraction;  Residency = histogram_quantile(q, sum by (le) (rate(vllm:kv_block_{idle_before_evict|lifetime|reuse_gap}_seconds_bucket[1m])))"
                                         helpAlign="start"
                                     >
-                                        <EmptyState
-                                            title="Physical KV block eviction & residency metrics unavailable"
-                                            message="vllm:kv_block_idle_before_evict_seconds, vllm:kv_block_lifetime_seconds, and vllm:kv_block_reuse_gap_seconds were not exposed by this deployment. Enable --kv-cache-metrics (and optional --kv-cache-metrics-sample 0.01) on vLLM to trace block churn and residency."
-                                        />
+                                        {isComputing ? (
+                                            <div className="min-h-[160px]" />
+                                        ) : (
+                                            <EmptyState
+                                                title="Physical KV block eviction & residency metrics unavailable"
+                                                message="vllm:kv_block_idle_before_evict_seconds, vllm:kv_block_lifetime_seconds, and vllm:kv_block_reuse_gap_seconds were not exposed by this deployment. Enable --kv-cache-metrics (and optional --kv-cache-metrics-sample 0.01) on vLLM to trace block churn and residency."
+                                            />
+                                        )}
                                     </ChartContainer>
                                 )}
 
                                 {hasPreemptSeries ? (
                                     <ChartContainer
                                         title="Request Preemption Rate over Time"
+                                        alerts={sectionAlerts['s-evict']}
                                         subtitle="Per-second preemption rate (/s)"
                                         help="Per-second rate of inference engine request preemptions (/s) over elapsed time. Spikes pinpoint when KV exhaustion forced active sequences to pause or recompute."
-                                        helpFormula="Preemption_Rate(t) = ΔPreempted_Requests / Δt"
+                                        helpFormula="Preemption_Rate(t) = sum(rate(vllm:num_preemptions_total[30s]))"
                                         helpAlign="start"
+                                        zoom={preemptZoom}
                                     >
-                                        <div className="h-48 w-full">
+                                        <TimeAxisZoomViewport zoom={preemptZoom} className="h-48 w-full">
                                             <ResponsiveContainer width="100%" height="100%">
-                                                <LineChart data={series} margin={{ top: 8, right: 16, left: 0, bottom: 8 }}>
+                                                <LineChart data={preemptData} margin={{ top: 8, right: 16, left: 0, bottom: 8 }}>
                                                     <CartesianGrid stroke="var(--border-color)" strokeDasharray="3 3" vertical={false} />
-                                                    <XAxis dataKey="t" type="number" domain={['dataMin', 'dataMax']} tickFormatter={(v) => `${formatNumber(v)}s`} tick={AXIS_TICK} stroke="var(--border-color)" />
+                                                    <XAxis dataKey="t" type="number" domain={preemptZoom.xDomain} allowDataOverflow={preemptZoom.isZoomed} tickFormatter={(v) => `${formatNumber(v)}s`} tick={AXIS_TICK} stroke="var(--border-color)" />
                                                     <YAxis width={52} tick={AXIS_TICK} stroke="var(--border-color)" label={{ value: '/s', angle: -90, position: 'insideLeft', fill: 'var(--text-muted)', fontSize: 10 }} />
                                                     <Tooltip content={<RatePerSecTooltip />} />
-                                                    <Line type="monotone" dataKey="preemptions_rate" name="Preemptions/s" stroke={CHART_SERIES[4]} strokeWidth={2} connectNulls dot={sparseDotProp(series, 'preemptions_rate', CHART_SERIES[4])} isAnimationActive={false} />
+                                                    <Line type="monotone" dataKey="preemptions_rate" name="Preemptions/s" stroke={lineSeries[0]} strokeWidth={2} connectNulls dot={sparseDotProp(preemptData, 'preemptions_rate', lineSeries[0])} isAnimationActive={false} />
                                                 </LineChart>
                                             </ResponsiveContainer>
-                                        </div>
+                                        </TimeAxisZoomViewport>
                                     </ChartContainer>
+                                ) : isComputing ? (
+                                    <div className="min-h-[160px]" />
                                 ) : (
                                     <EmptyState title="No preemption series" message="vLLM preemption counters were not sampled over time." />
                                 )}
@@ -4923,15 +7525,18 @@ export function ServingTab({ task = null, telemetry, scrollAnchor = null }) {
                                     label={`${accelLabel} power and utilization help`}
                                     align="start"
                                     iconSize={13}
-                                    formula="Energy_Wh = (1/3600) Σ 0.5×(P_i + P_{i+1})×Δt_i; Efficiency = Total_Output_Tokens / Energy_Wh"
+                                    formula={`Energy_Wh = (1/3600) Σ 0.5×(P_i + P_{i+1})×Δt_i  where P = ${devicePowerAggExpr};  Efficiency = Total_Output_Tokens / Energy_Wh`}
                                 >
                                     Profile-driven hardware telemetry for serving accelerators: instantaneous power draw, cumulative energy efficiency, compute utilization, device memory, and thermals.
                                 </HelpTooltip>
                             </div>
                             <Panel
                                 title={`${accelLabel} Telemetry`}
+                                alerts={sectionAlerts['s-power']}
+                                computing={isComputing}
+                                computingLabel={`Collecting ${accelLabel.toLowerCase()} telemetry…`}
                                 help={`Aggregated device-level metrics collected via the active ${accelLabel} hardware profile across serving pods.`}
-                                helpFormula="Aggregated across serving accelerator devices: mean/max(Power, Util, Mem, Temp)"
+                                helpFormula={`Power = ${devicePowerAggExpr};  Util = ${deviceUtilAggExpr};  Mem = ${deviceFbUsedAggExpr};  Temp = ${deviceTempAggExpr}`}
                                 helpAlign="start"
                                 actions={hwProfile?.display_name && <Badge tone="info" size="sm">{hwProfile.display_name}</Badge>}
                                 className="space-y-4"
@@ -4942,20 +7547,20 @@ export function ServingTab({ task = null, telemetry, scrollAnchor = null }) {
                                         icon={<Zap className="h-4 w-4" />}
                                         title={`${accelLabel} Power`}
                                         help={`Mean instantaneous power draw per serving ${accelLabel} device (W) during the run.`}
-                                        helpFormula="Mean_scrapes(Device_Power_Draw_W(t))"
-                                        value={accelPowerMean !== null ? formatWatts(accelPowerMean) : 'Unavailable'}
+                                        helpFormula={`mean_t(${devicePowerAggExpr})`}
+                                        value={accelPowerMean !== null ? formatWatts(accelPowerMean) : (isComputing ? '—' : 'Unavailable')}
                                         details={[
                                             {
                                                 label: 'Peak Power',
                                                 value: formatWatts(accelPowerMax),
                                                 help: `Maximum instantaneous ${accelLabel} power draw observed in any scrape interval (W).`,
-                                                formula: 'max_scrapes(Device_Power_Draw_W(t))',
+                                                formula: `max_t(${devicePowerAggExpr})`,
                                             },
                                             {
                                                 label: 'Energy / Eff.',
                                                 value: accelEnergyWh !== null ? `${formatEnergyWh(accelEnergyWh)}${accelTokPerWh !== null ? ` · ${formatNumber(accelTokPerWh)} tok/Wh` : ''}` : '—',
                                                 help: `Total ${accelLabel} energy consumed (Wh) and output tokens generated per watt-hour (tok/Wh); higher tok/Wh means better efficiency.`,
-                                                formula: 'Energy_Wh = (1/3600) Σ 0.5×(P_i + P_{i+1})×Δt_i; Efficiency = Total_Output_Tokens / Energy_Wh',
+                                                formula: `Energy_Wh = (1/3600) Σ 0.5×(P_i + P_{i+1})×Δt_i  where P = ${devicePowerAggExpr};  Efficiency = Total_Output_Tokens / Energy_Wh`,
                                             },
                                         ]}
                                     />
@@ -4964,13 +7569,13 @@ export function ServingTab({ task = null, telemetry, scrollAnchor = null }) {
                                         icon={<Cpu className="h-4 w-4" />}
                                         title={`${accelLabel} Utilization`}
                                         help={`Mean compute utilization (%) across allocated serving ${accelLabel} devices; higher values indicate compute-bound saturation.`}
-                                        helpFormula="Mean_scrapes(Device_Compute_Utilization_%)"
-                                        value={accelUtilMean !== null ? formatNumber(accelUtilMean, '%') : 'Unavailable'}
+                                        helpFormula={`mean_t(${deviceUtilAggExpr})`}
+                                        value={accelUtilMean !== null ? formatNumber(accelUtilMean, '%') : (isComputing ? '—' : 'Unavailable')}
                                         details={[{
                                             label: 'Peak',
                                             value: formatNumber(accelUtilMax, '%'),
                                             help: `Maximum ${accelLabel} compute utilization (%) observed in any scrape interval.`,
-                                            formula: 'max_scrapes(Device_Compute_Utilization_%)',
+                                            formula: `max_t(${deviceUtilAggExpr})`,
                                         }]}
                                     />
                                     <StatCard
@@ -4978,20 +7583,20 @@ export function ServingTab({ task = null, telemetry, scrollAnchor = null }) {
                                         icon={<Database className="h-4 w-4" />}
                                         title={`${accelLabel} Memory`}
                                         help={`Mean device memory (HBM/VRAM) actively allocated on serving ${accelLabel} devices for weights, activations, and KV cache.`}
-                                        helpFormula="Mean_scrapes(Used_Device_Memory_Bytes)"
-                                        value={accelMemUsedBytes !== null ? (formatBytes(accelMemUsedBytes) || '—') : 'Unavailable'}
+                                        helpFormula={`mean_t(${deviceFbUsedAggExpr})`}
+                                        value={accelMemUsedBytes !== null ? (formatBytes(accelMemUsedBytes) || '—') : (isComputing ? '—' : 'Unavailable')}
                                         details={[
                                             {
                                                 label: 'Total Capacity',
                                                 value: accelMemTotalBytes !== null ? (formatBytes(accelMemTotalBytes) || '—') : '—',
                                                 help: `Total physical memory capacity reported for the allocated ${accelLabel} device.`,
-                                                formula: 'Total_Device_Memory = Used_Device_Mem + Free_Device_Mem',
+                                                formula: `Total_Device_Memory = ${deviceVramAggExpr}`,
                                             },
                                             {
                                                 label: 'Mem Bandwidth',
                                                 value: accelMemBwMean !== null ? `${formatNumber(accelMemBwMean, '%')} (peak ${formatNumber(accelMemBwMax, '%')})` : '—',
                                                 help: `Mean and peak ${accelLabel} memory-controller bandwidth utilization (%); high values are typical during memory-bound decode.`,
-                                                formula: 'Mean_scrapes / max_scrapes(Device_Memory_Bandwidth_Utilization_%)',
+                                                formula: `mean_t(${deviceMemBwAggExpr}) / max_t(${deviceMemBwAggExpr})`,
                                             },
                                         ]}
                                     />
@@ -5000,15 +7605,15 @@ export function ServingTab({ task = null, telemetry, scrollAnchor = null }) {
                                         icon={<Thermometer className="h-4 w-4" />}
                                         title={`${accelLabel} Temperature`}
                                         help={`Mean operating temperature (°C) reported by serving ${accelLabel} sensors; sustained high temperatures can cause thermal throttling.`}
-                                        helpFormula="Mean_scrapes(Device_Temperature_C(t))"
+                                        helpFormula={`mean_t(${deviceTempAggExpr})`}
                                         helpAlign="end"
-                                        value={accelTempMean !== null ? formatNumber(accelTempMean, ' °C') : 'Unavailable'}
+                                        value={accelTempMean !== null ? formatNumber(accelTempMean, ' °C') : (isComputing ? '—' : 'Unavailable')}
                                         details={[
                                             {
                                                 label: 'Peak Temp',
                                                 value: accelTempMax !== null ? formatNumber(accelTempMax, ' °C') : '—',
                                                 help: `Maximum ${accelLabel} temperature (°C) recorded during the run.`,
-                                                formula: 'max_scrapes(Device_Temperature_C(t))',
+                                                formula: `max_t(${deviceTempAggExpr})`,
                                             },
                                             {
                                                 label: 'Tracked Pods',
@@ -5025,21 +7630,24 @@ export function ServingTab({ task = null, telemetry, scrollAnchor = null }) {
                                         title={`Serving ${accelLabel}s · Power (W)`}
                                         subtitle="Device power draw over time"
                                         help={`Device power draw (W) over elapsed time across serving ${accelLabel}s, tracking active prefill/decode load against idle baseline.`}
-                                        helpFormula="Power(t) = Mean_devices(Instantaneous_Device_Power_W(t))"
+                                        helpFormula={`Power(t) = ${devicePowerAggExpr}`}
                                         helpAlign="start"
+                                        zoom={hasPowerSeries ? accelPowerZoom : undefined}
                                     >
                                         {hasPowerSeries ? (
-                                            <div className="h-52 w-full">
+                                            <TimeAxisZoomViewport zoom={accelPowerZoom} className="h-52 w-full">
                                                 <ResponsiveContainer width="100%" height="100%">
-                                                    <LineChart data={series} margin={{ top: 8, right: 16, left: 0, bottom: 8 }}>
+                                                    <LineChart data={accelPowerData} margin={{ top: 8, right: 16, left: 0, bottom: 8 }}>
                                                         <CartesianGrid stroke="var(--border-color)" strokeDasharray="3 3" vertical={false} />
-                                                        <XAxis dataKey="t" type="number" domain={['dataMin', 'dataMax']} tickFormatter={(v) => `${formatNumber(v)}s`} tick={AXIS_TICK} stroke="var(--border-color)" />
+                                                        <XAxis dataKey="t" type="number" domain={accelPowerZoom.xDomain} allowDataOverflow={accelPowerZoom.isZoomed} tickFormatter={(v) => `${formatNumber(v)}s`} tick={AXIS_TICK} stroke="var(--border-color)" />
                                                         <YAxis width={56} tick={AXIS_TICK} stroke="var(--border-color)" label={{ value: 'W', angle: -90, position: 'insideLeft', fill: 'var(--text-muted)', fontSize: 10 }} />
                                                         <Tooltip content={<WattsTooltip />} />
-                                                        <Line type="monotone" dataKey="accel_power_w" name={`${accelLabel} Power (W)`} stroke={CHART_SERIES[2]} strokeWidth={2} connectNulls dot={sparseDotProp(series, 'accel_power_w', CHART_SERIES[2])} isAnimationActive={false} />
+                                                        <Line type="monotone" dataKey="accel_power_w" name={`${accelLabel} Power (W)`} stroke={lineSeries[0]} strokeWidth={2} connectNulls dot={sparseDotProp(accelPowerData, 'accel_power_w', lineSeries[0])} isAnimationActive={false} />
                                                     </LineChart>
                                                 </ResponsiveContainer>
-                                            </div>
+                                            </TimeAxisZoomViewport>
+                                        ) : isComputing ? (
+                                            <div className="min-h-[160px]" />
                                         ) : (
                                             <EmptyState icon={<Zap className="h-6 w-6" />} title={`No ${accelLabel.toLowerCase()} power series`} message="Device power telemetry series were not reported for this run." />
                                         )}
@@ -5049,31 +7657,34 @@ export function ServingTab({ task = null, telemetry, scrollAnchor = null }) {
                                         title={`Serving ${accelLabel}s · Utilization & Memory Bandwidth`}
                                         subtitle="Compute utilization % and HBM bandwidth utilization %"
                                         help={`Serving ${accelLabel} compute utilization (%) and HBM memory bandwidth utilization (%) over elapsed time to distinguish compute-bound prefill from bandwidth-bound decode.`}
-                                        helpFormula="Compute_Util(t) = Mean_devices(Compute_Busy_%); Mem_BW(t) = Mean_devices(HBM_BW_Util_%)"
+                                        helpFormula={`Compute_Util(t) = ${deviceUtilAggExpr};  Mem_BW(t) = ${deviceMemBwAggExpr}`}
                                         helpAlign="end"
+                                        zoom={hasUtilBwSeries ? accelUtilZoom : undefined}
                                     >
                                         {hasUtilBwSeries ? (
                                             <>
-                                                <div className="h-52 w-full">
+                                                <TimeAxisZoomViewport zoom={accelUtilZoom} className="h-52 w-full">
                                                     <ResponsiveContainer width="100%" height="100%">
-                                                        <LineChart data={series} margin={{ top: 8, right: 16, left: 0, bottom: 8 }}>
+                                                        <LineChart data={accelUtilData} margin={{ top: 8, right: 16, left: 0, bottom: 8 }}>
                                                             <CartesianGrid stroke="var(--border-color)" strokeDasharray="3 3" vertical={false} />
-                                                            <XAxis dataKey="t" type="number" domain={['dataMin', 'dataMax']} tickFormatter={(v) => `${formatNumber(v)}s`} tick={AXIS_TICK} stroke="var(--border-color)" />
+                                                            <XAxis dataKey="t" type="number" domain={accelUtilZoom.xDomain} allowDataOverflow={accelUtilZoom.isZoomed} tickFormatter={(v) => `${formatNumber(v)}s`} tick={AXIS_TICK} stroke="var(--border-color)" />
                                                             <YAxis domain={[0, 100]} ticks={[0, 25, 50, 75, 100]} allowDataOverflow width={48} tick={AXIS_TICK} stroke="var(--border-color)" label={{ value: '%', angle: -90, position: 'insideLeft', fill: 'var(--text-muted)', fontSize: 10 }} />
                                                             <Tooltip content={<PctTooltip />} />
-                                                            <Line type="monotone" dataKey="accel_util" name={`${accelLabel} Util %`} stroke={CHART_SERIES[0]} strokeWidth={2} connectNulls dot={sparseDotProp(series, 'accel_util', CHART_SERIES[0])} isAnimationActive={false} />
-                                                            <Line type="monotone" dataKey="accel_mem_bw" name="Mem Bandwidth %" stroke={CHART_SERIES[1]} strokeWidth={1.75} strokeDasharray="4 3" connectNulls dot={sparseDotProp(series, 'accel_mem_bw', CHART_SERIES[1])} isAnimationActive={false} />
+                                                            <Line type="monotone" dataKey="accel_util" name={`${accelLabel} Util %`} stroke={lineSeries[0]} strokeWidth={2} connectNulls dot={sparseDotProp(accelUtilData, 'accel_util', lineSeries[0])} isAnimationActive={false} />
+                                                            <Line type="monotone" dataKey="accel_mem_bw" name="Mem Bandwidth %" stroke={lineSeries[1]} strokeWidth={1.75} strokeDasharray="4 3" connectNulls dot={sparseDotProp(accelUtilData, 'accel_mem_bw', lineSeries[1])} isAnimationActive={false} />
                                                         </LineChart>
                                                     </ResponsiveContainer>
-                                                </div>
+                                                </TimeAxisZoomViewport>
                                                 <ChartLegend
                                                     className="mt-3"
                                                     entries={[
-                                                        { label: `${accelLabel} Util %`, color: CHART_SERIES[0] },
-                                                        { label: 'Mem Bandwidth %', color: CHART_SERIES[1] },
+                                                        { label: `${accelLabel} Util %`, color: lineSeries[0] },
+                                                        { label: 'Mem Bandwidth %', color: lineSeries[1] },
                                                     ]}
                                                 />
                                             </>
+                                        ) : isComputing ? (
+                                            <div className="min-h-[160px]" />
                                         ) : (
                                             <EmptyState icon={<Cpu className="h-6 w-6" />} title={`No ${accelLabel.toLowerCase()} utilization series`} message="Device utilization and memory bandwidth series were not reported." />
                                         )}
@@ -5153,6 +7764,8 @@ export function ServingTab({ task = null, telemetry, scrollAnchor = null }) {
                 <section id="s-grafana">
                     <Panel
                         title="Grafana Deep Links"
+                        computing={isComputing}
+                        computingLabel="Loading Grafana deep links…"
                         help="External Grafana dashboards pre-scoped to this simulation run's execution window, namespace, and deployment for deeper cluster inspection."
                         helpAlign="start"
                         subtitle="Cluster Grafana dashboards scoped to this simulation run"
@@ -5165,13 +7778,15 @@ export function ServingTab({ task = null, telemetry, scrollAnchor = null }) {
                                         href={link.url}
                                         target="_blank"
                                         rel="noopener noreferrer"
-                                        className="inline-flex items-center gap-2 rounded-lg border border-theme-border bg-theme-card px-3.5 py-2 text-xs font-semibold text-theme-text transition-colors hover:border-emerald-500/50 hover:text-emerald-600 dark:hover:text-emerald-300"
+                                        className="simulation-evidence-card inline-flex items-center gap-2 rounded-lg border border-theme-border bg-theme-card px-3.5 py-2 text-xs font-semibold text-theme-text transition-colors hover:border-emerald-500/50 hover:text-emerald-600 dark:hover:text-emerald-300"
                                     >
                                         <span>{link.label || link.title || `Dashboard ${idx + 1}`}</span>
                                         <ExternalLink className="h-3.5 w-3.5" aria-hidden="true" />
                                     </a>
                                 ))}
                             </div>
+                        ) : isComputing ? (
+                            <div className="min-h-[160px]" />
                         ) : (
                             <p className="text-xs text-theme-muted">
                                 Grafana deep links are unavailable for this target (no cluster Grafana URL configured or external endpoint).

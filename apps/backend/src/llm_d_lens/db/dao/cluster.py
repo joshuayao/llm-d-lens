@@ -10,7 +10,7 @@ from uuid import uuid4
 from sqlalchemy import func, or_, select, update
 
 from llm_d_lens.cluster.registry import Cluster
-from llm_d_lens.db.dao.base import BaseDao
+from llm_d_lens.db.dao.base import BaseDao, invalidate_model_authz_cache
 from llm_d_lens.db.models.cluster import ClusterRow
 
 
@@ -595,12 +595,15 @@ class ClusterDao(BaseDao):
             return row.to_dto()
 
     def delete(self, cluster_id: str) -> bool:
+        deleted = False
         with self._transaction() as session:
             row = session.get(ClusterRow, cluster_id)
-            if row is None:
-                return False
-            session.delete(row)
-            return True
+            if row is not None:
+                session.delete(row)
+                deleted = True
+        if deleted:
+            invalidate_model_authz_cache()
+        return deleted
 
     def name_taken(self, name: str, *, exclude_id: str | None = None) -> bool:
         with self._read_only() as session:

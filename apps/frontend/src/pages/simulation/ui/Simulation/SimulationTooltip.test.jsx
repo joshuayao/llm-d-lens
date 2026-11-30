@@ -7,30 +7,73 @@ import { fileURLToPath } from 'node:url';
 import { createRoot } from 'react-dom/client';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { AuthContext } from '../../../auth/AuthContext.js';
-import { Badge, ChartContainer, HelpTooltip, Panel, StatCard } from '../../../../shared/ui';
+import { AlertTooltip, Badge, ChartContainer, HelpTooltip, IssueBadge, Panel, StatCard, normalizeChartAlerts } from '../../../../shared/ui';
+import { buildSimulationSectionAlerts } from '../../model/presentation';
 import SimulationDashboard, { createSimulationFormState } from '../SimulationDashboard';
 import { SimulationTooltip } from './SimulationTooltip';
 import { LatencyMetricTimeline } from './LatencyMetricTimeline';
 import { LatencyHeatmap } from './LatencyHeatmap';
 import { OverviewTab } from './OverviewTab';
 import { BottlenecksTab } from './BottlenecksTab';
+import { DataTransferTab } from './DataTransferTab';
 import { HardwareTab } from './HardwareTab';
 import { RequestsTab } from './RequestsTab';
 import { CompareTooltip, RunCompareDrawer } from './RunCompareDrawer';
+import { ServingTab } from './ServingTab';
 import { SystemTab } from './SystemTab';
 import { WorkloadTab } from './WorkloadTab';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const ENGINE_LEAK_RE = /vllm:|sglang:|trtllm:|--kv-cache-metrics-sample|\bvllm\b/i;
+const FORMULA_FORBIDDEN_RE = /sglang:|trtllm:|--kv-cache-metrics-sample|DCGM_FI_|hw_gpu_|hw_memory_|hw_power_|hw_temperature_|xpum_|rocm_smi_|habana_/i;
+
+function extractTooltipParts(html) {
+    const parts = [];
+    const markerRe = /<span\b[^>]*\brole="tooltip"[^>]*>/g;
+    let match;
+    while ((match = markerRe.exec(html)) !== null) {
+        const openEnd = match.index + match[0].length;
+        let depth = 1;
+        const tagRe = /<\/?span\b[^>]*>/g;
+        tagRe.lastIndex = openEnd;
+        let tagMatch;
+        let closeStart = -1;
+        while ((tagMatch = tagRe.exec(html)) !== null) {
+            if (tagMatch[0].startsWith('</')) {
+                depth -= 1;
+                if (depth === 0) {
+                    closeStart = tagMatch.index;
+                    break;
+                }
+            } else if (!tagMatch[0].endsWith('/>')) {
+                depth += 1;
+            }
+        }
+        if (closeStart !== -1) {
+            const innerHtml = html.slice(openEnd, closeStart);
+            const formulaIdx = innerHtml.search(/<span\b[^>]*\blens-help-formula\b/);
+            const proseHtml = formulaIdx !== -1 ? innerHtml.slice(0, formulaIdx) : innerHtml;
+            const formulaHtml = formulaIdx !== -1 ? innerHtml.slice(formulaIdx) : '';
+            parts.push({
+                full: innerHtml.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim(),
+                prose: proseHtml.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim(),
+                formula: formulaHtml.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim(),
+            });
+        }
+    }
+    return parts;
+}
 
 function extractTooltipBodies(html) {
-    const bodies = [];
-    const re = /role="tooltip"[^>]*>([\s\S]*?)<\/span>\s*<\/span>/g;
-    let match;
-    while ((match = re.exec(html)) !== null) {
-        bodies.push(match[1].replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim());
-    }
-    return bodies;
+    return extractTooltipParts(html).map((part) => part.full);
+}
+
+function extractTooltipProseBodies(html) {
+    return extractTooltipParts(html).map((part) => part.prose);
+}
+
+function extractTooltipFormulaBodies(html) {
+    return extractTooltipParts(html).map((part) => part.formula).filter(Boolean);
 }
 
 function collectElements(node, predicate, out = []) {
@@ -85,8 +128,16 @@ function makeSliceTelemetry() {
                 },
             ],
             ttft_decomposition: {
+                available: true,
+                decomposition_version: 2,
+                source: 'server_telemetry',
+                mean: { available: true, additive: true, epp_scheduling_ms: 4, queue_ms: 14, prefill_ms: 92, gateway_overhead_ms: 20, client_ttft_ms: 130 },
                 p50: { prefill_ms: 85, queue_ms: 12, overhead_ms: 23 },
                 p90: { prefill_ms: 140, queue_ms: 35, overhead_ms: 35 },
+                marginal_quantiles: [
+                    { id: 'client_ttft', label: 'Client TTFT', conditional_offload: false, min_ms: 40, p50_ms: 120, mean_ms: 130, p90_ms: 210, p99_ms: 310, max_ms: 420 },
+                    { id: 'server_ttft', label: 'Server TTFT', conditional_offload: false, min_ms: null, p50_ms: 100, mean_ms: 110, p90_ms: 185, p99_ms: 270, max_ms: null },
+                ],
             },
             stage_breakdown: {
                 source: 'server_telemetry',
@@ -401,12 +452,22 @@ test('empty latency data retains unavailable text', () => {
 });
 
 test('LatencyMetricTimeline forwards helpFormula and uses CSS tokens without raw hex literals', () => {
-    const defaultEl = LatencyMetricTimeline({ title: 'TTFT Timeline', metric: 'TTFT', data: [], color: 'var(--brand-accent)' });
+    function renderDirect(props) {
+        let out = null;
+        function Capture() {
+            out = LatencyMetricTimeline(props);
+            return null;
+        }
+        renderToStaticMarkup(<Capture />);
+        return out;
+    }
+
+    const defaultEl = renderDirect({ title: 'TTFT Timeline', metric: 'TTFT', data: [], color: 'var(--brand-accent)' });
     assert.equal(defaultEl.type, Panel);
     assert.equal(typeof defaultEl.props.help, 'string');
     assert.match(defaultEl.props.helpFormula, /Arrival_Rate.*Quantile_0\.95/);
 
-    const explicitEl = LatencyMetricTimeline({
+    const explicitEl = renderDirect({
         title: 'TPOT Timeline',
         metric: 'TPOT',
         data: [{ time_seconds: 1, request_arrival_rps: 10, average_latency_ms: 20, p95_latency_ms: 30 }],
@@ -467,6 +528,7 @@ test('OverviewTab, BottlenecksTab, RequestsTab, and SystemTab attach formulas an
         ['OverviewTab', <OverviewTab task={task} telemetry={telemetry} analysisWindow="profiling" onSelectTab={() => {}} onOpenErrorInspector={() => {}} />, () => OverviewTab({ task, telemetry, analysisWindow: 'profiling', onSelectTab: () => {}, onOpenErrorInspector: () => {} })],
         ['WorkloadTab', <WorkloadTab task={task} telemetry={telemetry} analysisWindow="profiling" />, () => WorkloadTab({ task, telemetry, analysisWindow: 'profiling' })],
         ['BottlenecksTab', <BottlenecksTab telemetry={telemetry} onSelectTab={() => {}} />, () => BottlenecksTab({ telemetry, onSelectTab: () => {} })],
+        ['ServingTab', <ServingTab telemetry={telemetry} onSelectTab={() => {}} />, () => ServingTab({ telemetry, onSelectTab: () => {} })],
         ['RequestsTab', <RequestsTab task={task} telemetry={telemetry} analysisWindow="profiling" onOpenErrorInspector={() => {}} />, () => RequestsTab({ task, telemetry, analysisWindow: 'profiling', onOpenErrorInspector: () => {} })],
         ['SystemTab', <SystemTab telemetry={telemetry} />, () => SystemTab({ telemetry })],
     ];
@@ -479,31 +541,41 @@ test('OverviewTab, BottlenecksTab, RequestsTab, and SystemTab attach formulas an
             return null;
         }
         renderToStaticMarkup(<Capture />);
-        const tooltipBodies = extractTooltipBodies(html);
-        assert.ok(tooltipBodies.length > 0, `Expected tooltips in ${name}`);
-        for (const body of tooltipBodies) {
-            assert.doesNotMatch(body, ENGINE_LEAK_RE, `Engine-specific metric/name leaked in ${name} tooltip: ${body}`);
+        const tooltipProseBodies = extractTooltipProseBodies(html);
+        assert.ok(tooltipProseBodies.length > 0, `Expected tooltips in ${name}`);
+        for (const body of tooltipProseBodies) {
+            assert.doesNotMatch(body, ENGINE_LEAK_RE, `Engine-specific metric/name leaked in ${name} tooltip prose: ${body}`);
+        }
+        for (const formulaBody of extractTooltipFormulaBodies(html)) {
+            assert.doesNotMatch(formulaBody, FORMULA_FORBIDDEN_RE, `Forbidden non-neutral/hardcoded metric in ${name} tooltip formula: ${formulaBody}`);
         }
 
         const charts = collectElements(tree, (el) => el.type === ChartContainer || el.type === LatencyHeatmap);
-        assert.ok(charts.length > 0, `Expected ChartContainer/LatencyHeatmap in ${name}`);
+        if (name === 'BottlenecksTab') {
+            assert.equal(charts.length, 0, 'Expected pure BottlenecksTab to render zero diagnostic ChartContainers');
+        } else {
+            assert.ok(charts.length > 0, `Expected ChartContainer/LatencyHeatmap in ${name}`);
+        }
         for (const chart of charts) {
             assert.equal(typeof chart.props.help, 'string', `Expected string help on chart ${chart.props.title} in ${name}`);
+            assert.doesNotMatch(chart.props.help, ENGINE_LEAK_RE, `Engine leak in help prose for ${chart.props.title}`);
             assert.ok(typeof chart.props.helpFormula === 'string' && chart.props.helpFormula.trim().length > 0,
                 `Expected non-empty helpFormula on chart ${chart.props.title} in ${name}`);
-            assert.doesNotMatch(chart.props.helpFormula, ENGINE_LEAK_RE, `Engine leak in helpFormula for ${chart.props.title}`);
+            assert.doesNotMatch(chart.props.helpFormula, FORMULA_FORBIDDEN_RE, `Forbidden metric in helpFormula for ${chart.props.title}`);
         }
 
         const statCards = collectElements(tree, (el) => el.type === StatCard);
         for (const card of statCards) {
+            assert.doesNotMatch(card.props.help || '', ENGINE_LEAK_RE);
             assert.ok(typeof card.props.helpFormula === 'string' && card.props.helpFormula.trim().length > 0,
                 `Expected helpFormula on StatCard ${card.props.title} in ${name}`);
-            assert.doesNotMatch(card.props.helpFormula, ENGINE_LEAK_RE);
+            assert.doesNotMatch(card.props.helpFormula, FORMULA_FORBIDDEN_RE);
             for (const detail of (card.props.details || [])) {
-                if (detail.label !== 'Action') {
+                assert.doesNotMatch(detail.help || '', ENGINE_LEAK_RE);
+                if (detail.label !== 'Action' && !(name === 'ServingTab' && ['Source', 'Routing Mode', 'Mode'].includes(detail.label))) {
                     assert.ok(typeof detail.formula === 'string' && detail.formula.trim().length > 0,
                         `Expected formula on StatCard detail ${detail.label} in ${name}`);
-                    assert.doesNotMatch(detail.formula, ENGINE_LEAK_RE);
+                    assert.doesNotMatch(detail.formula, FORMULA_FORBIDDEN_RE);
                 }
             }
         }
@@ -511,16 +583,32 @@ test('OverviewTab, BottlenecksTab, RequestsTab, and SystemTab attach formulas an
         const tooltips = collectElements(tree, (el) => el.type === HelpTooltip);
         for (const tip of tooltips) {
             if (tip.props.formula) {
-                assert.doesNotMatch(tip.props.formula, ENGINE_LEAK_RE, `Engine leak in HelpTooltip formula ${tip.props.label}`);
+                assert.doesNotMatch(tip.props.formula, FORMULA_FORBIDDEN_RE, `Forbidden metric in HelpTooltip formula ${tip.props.label}`);
             }
         }
     }
 
-    // Verify canonical t59 titles and aria-labels remain preserved on BottlenecksTab
+    const overviewHtml = renderToStaticMarkup(<OverviewTab task={task} telemetry={telemetry} analysisWindow="profiling" onSelectTab={() => {}} onOpenErrorInspector={() => {}} />);
+    assert.match(overviewHtml, /vllm:kv_cache_usage_perc/);
+    assert.match(overviewHtml, /vllm:num_requests_running/);
+    const systemHtml = renderToStaticMarkup(<SystemTab telemetry={telemetry} />);
+    assert.match(systemHtml, /node_cpu_seconds_total/);
+    assert.match(systemHtml, /node_memory_MemTotal_bytes/);
+    assert.match(systemHtml, /node_hwmon_power_average_watt/);
+    assert.match(systemHtml, /&lt;device_power_metric&gt;/);
+
+    // Verify canonical t59 titles and aria-labels remain preserved on ServingTab #s-routing
+    const servingRoutingHtml = renderToStaticMarkup(<ServingTab telemetry={telemetry} />);
+    assert.match(servingRoutingHtml, /EPP Predicted vs vLLM Actual Prefix Cache Hit Rate/);
+    assert.match(servingRoutingHtml, /aria-label="vLLM Actual hit help"/);
+    assert.match(servingRoutingHtml, /aria-label="EPP vs vLLM cache gap help"/);
+
+    // Verify BottlenecksTab Verdict Summary & Ranked Findings tooltip formulas
     const bottlenecksHtml = renderToStaticMarkup(<BottlenecksTab telemetry={telemetry} />);
-    assert.match(bottlenecksHtml, /EPP Predicted vs vLLM Actual Prefix Cache Hit Rate/);
-    assert.match(bottlenecksHtml, /aria-label="vLLM Actual hit help"/);
-    assert.match(bottlenecksHtml, /aria-label="EPP vs vLLM cache gap help"/);
+    assert.match(bottlenecksHtml, /id="b-verdict"/);
+    assert.match(bottlenecksHtml, /aria-label="Automated forensics verdict help"/);
+    assert.match(bottlenecksHtml, /aria-label="Primary limit help"/);
+    assert.match(bottlenecksHtml, /aria-label="Verdict severity help"/);
 
     // Verify unified prefix cache thresholds on RequestsTab
     let reqTree = null;
@@ -544,6 +632,8 @@ test('OverviewTab, BottlenecksTab, RequestsTab, and SystemTab attach formulas an
         'OverviewTab.jsx',
         'WorkloadTab.jsx',
         'BottlenecksTab.jsx',
+        'DataTransferTab.jsx',
+        'ServingTab.jsx',
         'RequestsTab.jsx',
         'LatencyHeatmap.jsx',
         'LatencyMetricTimeline.jsx',
@@ -1438,7 +1528,8 @@ test('RequestsTab uses active window CDF with legacy fallback and LatencyHeatmap
     ]);
 
     // Requested output sequence length propagates to RequestsTab TPOT heatmap subtitle and LatencyHeatmap axis/subtitle
-    assert.match(profHtml, /Per-request TPOT \(ms\/tok\) by elapsed time and requested output sequence length \(tokens\)/);
+    assert.match(profHtml, /Per-request TPOT \(ms\) by elapsed time and requested output sequence length \(tokens\)/);
+    assert.doesNotMatch(profHtml, /ms\/tok|\/tok\b/i);
     assert.match(profHtml, /Requested output sequence length \(tokens\)/);
     assert.match(profHtml, /Input sequence length \(tokens\)/);
 
@@ -1617,11 +1708,12 @@ test('RunCompareDrawer resolves P/D Peak KV, preserves missing goodput/error rat
         <CompareTooltip
             active
             label={15}
-            unit=" ms/tok"
+            unit=" ms"
             payload={[{ dataKey: 'run_0', name: 'Run A', color: 'var(--brand-accent)', value: 24.367 }]}
         />,
     );
-    assert.match(tpotTooltip, /24\.37 ms\/tok/);
+    assert.match(tpotTooltip, /24\.37 ms/);
+    assert.doesNotMatch(tpotTooltip, /ms\/tok|\/tok\b/i);
 });
 
 test('createSimulationFormState preserves trajectory start ratios across fresh, zero, custom, unset, and legacy tasks', () => {
@@ -1957,6 +2049,10 @@ test('HardwareTab attaches formulas to all StatCards/Panels/HelpTooltips and sta
                         architecture: 'amd64',
                         os_image: 'Ubuntu 24.04',
                         gpu_memory_total_bytes: 256 * 1024 ** 3,
+                        devices: [
+                            { device_id: '0', pci_bdf: '0000:2b:00.0', pci_link_gen: 5, pci_lanes: 8, allocated: true },
+                            { device_id: '1', pci_bdf: '0000:2f:00.0', pci_link_gen: 5, pci_lanes: 8, allocated: true },
+                        ],
                     },
                 ],
             },
@@ -1966,6 +2062,7 @@ test('HardwareTab attaches formulas to all StatCards/Panels/HelpTooltips and sta
     const task = { endpoint_mode: 'deployment', model_name: 'Qwen/Qwen3-32B' };
 
     const html = renderToStaticMarkup(<HardwareTab task={task} telemetry={hardwareTelemetry} onSelectTab={() => {}} />);
+    assert.match(html, /title="PCIe Gen5 Switch \(×16 upstream · ×8 per endpoint\)"/);
     let tree = null;
     function CaptureHardware() {
         tree = HardwareTab({ task, telemetry: hardwareTelemetry, onSelectTab: () => {} });
@@ -1974,11 +2071,16 @@ test('HardwareTab attaches formulas to all StatCards/Panels/HelpTooltips and sta
     renderToStaticMarkup(<CaptureHardware />);
 
     const brandLeakRe = /\b(aiperf|vllm|sglang|trt-?llm|prometheus|GPU)\b/i;
-    const tooltipBodies = extractTooltipBodies(html);
-    assert.ok(tooltipBodies.length >= 20, `Expected comprehensive tooltips in HardwareTab, got ${tooltipBodies.length}`);
-    for (const body of tooltipBodies) {
-        assert.doesNotMatch(body, ENGINE_LEAK_RE, `Engine leak in HardwareTab tooltip: ${body}`);
-        assert.doesNotMatch(body, brandLeakRe, `Brand/GPU leak in HardwareTab tooltip: ${body}`);
+    const hwFormulaLeakRe = /\b(aiperf|sglang|trt-?llm|prometheus|GPU)\b/i;
+    const tooltipProseBodies = extractTooltipProseBodies(html);
+    assert.ok(tooltipProseBodies.length >= 20, `Expected comprehensive tooltips in HardwareTab, got ${tooltipProseBodies.length}`);
+    for (const body of tooltipProseBodies) {
+        assert.doesNotMatch(body, ENGINE_LEAK_RE, `Engine leak in HardwareTab tooltip prose: ${body}`);
+        assert.doesNotMatch(body, brandLeakRe, `Brand/GPU leak in HardwareTab tooltip prose: ${body}`);
+    }
+    for (const formulaBody of extractTooltipFormulaBodies(html)) {
+        assert.doesNotMatch(formulaBody, FORMULA_FORBIDDEN_RE, `Hardcoded metric in HardwareTab formula: ${formulaBody}`);
+        assert.doesNotMatch(formulaBody, hwFormulaLeakRe, `Brand/GPU leak in HardwareTab formula: ${formulaBody}`);
     }
 
     const statCards = collectElements(tree, (el) => el.type === StatCard);
@@ -1986,29 +2088,1100 @@ test('HardwareTab attaches formulas to all StatCards/Panels/HelpTooltips and sta
     for (const card of statCards) {
         assert.equal(typeof card.props.help, 'string');
         assert.ok(card.props.help.trim().length > 0);
+        assert.doesNotMatch(card.props.help, brandLeakRe);
         assert.ok(typeof card.props.helpFormula === 'string' && card.props.helpFormula.trim().length > 0);
-        assert.doesNotMatch(card.props.helpFormula, brandLeakRe);
+        assert.doesNotMatch(card.props.helpFormula, hwFormulaLeakRe);
+        assert.doesNotMatch(card.props.helpFormula, FORMULA_FORBIDDEN_RE);
         for (const detail of (card.props.details || [])) {
+            assert.doesNotMatch(detail.help || '', brandLeakRe);
             assert.ok(typeof detail.formula === 'string' && detail.formula.trim().length > 0);
-            assert.doesNotMatch(detail.formula, brandLeakRe);
+            assert.doesNotMatch(detail.formula, hwFormulaLeakRe);
+            assert.doesNotMatch(detail.formula, FORMULA_FORBIDDEN_RE);
         }
     }
 
     const panels = collectElements(tree, (el) => el.type === Panel);
-    assert.equal(panels.length, 2);
+    assert.equal(panels.length, 3);
     for (const panel of panels) {
         assert.ok(typeof panel.props.help === 'string' && panel.props.help.trim().length > 0);
+        assert.doesNotMatch(panel.props.help, brandLeakRe);
         assert.ok(typeof panel.props.helpFormula === 'string' && panel.props.helpFormula.trim().length > 0);
-        assert.doesNotMatch(panel.props.helpFormula, brandLeakRe);
+        assert.doesNotMatch(panel.props.helpFormula, hwFormulaLeakRe);
+        assert.doesNotMatch(panel.props.helpFormula, FORMULA_FORBIDDEN_RE);
     }
 
     const tooltips = collectElements(tree, (el) => el.type === HelpTooltip);
     for (const tip of tooltips) {
         if (tip.props.formula) {
-            assert.doesNotMatch(tip.props.formula, brandLeakRe, `Brand/GPU leak in HelpTooltip formula ${tip.props.label}`);
+            assert.doesNotMatch(tip.props.formula, hwFormulaLeakRe, `Brand/GPU leak in HelpTooltip formula ${tip.props.label}`);
+            assert.doesNotMatch(tip.props.formula, FORMULA_FORBIDDEN_RE);
         }
     }
 
+    assert.match(html, /vllm:cache_config_info/);
+    assert.match(html, /kube_node_status_capacity/);
+    assert.match(html, /node_memory_MemTotal_bytes/);
+    assert.match(html, /&lt;device_vram_metric&gt;/);
+    assert.match(html, /&lt;device_info_metric&gt;/);
+
     const hwSource = fs.readFileSync(path.join(HERE, 'HardwareTab.jsx'), 'utf8');
-    assert.doesNotMatch(hwSource, brandLeakRe, 'Brand/GPU leak in HardwareTab.jsx source');
+    assert.doesNotMatch(hwSource, hwFormulaLeakRe, 'Brand/GPU leak in HardwareTab.jsx source');
+    assert.doesNotMatch(hwSource, FORMULA_FORBIDDEN_RE, 'Hardcoded device metric leak in HardwareTab.jsx source');
+});
+
+test('DataTransferTab tooltips and formulas report Gb/s for NIXL and Network while keeping GB/s for local KV offload/restore', () => {
+    const dtTelemetry = {
+        client_series: { warmup_seconds: 0 },
+        server_telemetry: {
+            available: true,
+            status: 'available',
+            topology_mode: 'disaggregated',
+            series: [
+                {
+                    elapsed_seconds: 10,
+                    nixl_transfer_bytes_per_second: 10e9,
+                    nixl_transfer_rate_rps: 200,
+                    nixl_transfer_latency_mean_ms: 2.0,
+                    kv_offload_bytes_per_second: 104857600,
+                    kv_restore_bytes_per_second: 52428800,
+                    network_transmit_bytes_per_second: 0.2e9,
+                    network_receive_bytes_per_second: 0.3e9,
+                },
+            ],
+        },
+        forensics: {
+            schema_version: 11,
+            nixl_bandwidth: {
+                available: true,
+                bw_unit: 'Gb/s',
+                status: 'healthy',
+                severity: 'info',
+                summary: { agg_bw_mean_gbps: 80.0, effective_bw_gbps: 200.0 },
+                series: [{ t: 10, agg_bw_gbps: 80.0, effective_bw_gbps: 200.0, container_net_dir_gbps: 2.4 }],
+                coupling_buckets: [{ bucket_index: 0, label: '80.0–80.0 Gb/s', bw_mean_gbps: 80.0, latency_p50_ms: 2.0 }],
+                transport_signal: { classification: 'kernel_bypass_confirmed', nixl_mean_gbps: 80.0, container_dir_mean_gbps: 2.4, kernel_net_to_nixl_ratio: 0.03 },
+                per_pod: { available: false, pods: [] },
+            },
+        },
+    };
+    let dtTree = null;
+    function CaptureDt() {
+        dtTree = DataTransferTab({ telemetry: dtTelemetry, analysisWindow: 'profiling', onSelectTab: () => {} });
+        return null;
+    }
+    renderToStaticMarkup(<CaptureDt />);
+    const html = renderToStaticMarkup(dtTree);
+    assert.equal(collectElements(dtTree, (el) => el.type === Badge).length, 0, 'Expected no decorative Badge components in DataTransferTab');
+    const nixlSection = collectElements(dtTree, (el) => el.type === 'section' && el.props?.id === 'dt-nixl')[0];
+    const networkSection = collectElements(dtTree, (el) => el.type === 'section' && el.props?.id === 'dt-network')[0];
+    const offloadSection = collectElements(dtTree, (el) => el.type === 'section' && el.props?.id === 'dt-offload')[0];
+    assert.ok(nixlSection && networkSection && offloadSection);
+
+    const nixlHtml = renderToStaticMarkup(nixlSection);
+    assert.doesNotMatch(nixlHtml, /GB\/s/);
+    assert.match(nixlHtml, /Gb\/s/);
+
+    const networkHtml = renderToStaticMarkup(networkSection);
+    assert.doesNotMatch(networkHtml, /GB\/s/);
+    assert.match(networkHtml, /Gb\/s/);
+
+    const offloadHtml = renderToStaticMarkup(offloadSection);
+    assert.match(offloadHtml, /MiB\/s/);
+    assert.match(offloadHtml, /GB\/s/);
+    assert.match(html, /Agg_BW \(Gb\/s\) = sum\(rate\(vllm:nixl_bytes_transferred_sum\[30s\]\)\) \* 8 \/ 10/);
+});
+
+test('v2 BottlenecksTab P/D stage decomposition tooltips and ServingTab stage breakdown formulas remain 100% engine-agnostic', () => {
+    const base = makeSliceTelemetry();
+    const pdTelemetry = {
+        ...base,
+        forensics: {
+            ...base.forensics,
+            stage_latency_breakdown: {
+                available: true,
+                decomposition_version: 2,
+                is_role_separated_pd: true,
+                pd_offload_ratio: 0.8,
+                primary_slice: 'mean',
+                source: 'server_telemetry',
+                has_kv_transfer_series: true,
+                has_decode_ttft_step_series: true,
+                p50: {
+                    available: true,
+                    additive: false,
+                    epp_scheduling_ms: 3,
+                    queue_time_ms: 10,
+                    prefill_time_ms: 95,
+                    kv_transfer_ms: 38,
+                    decode_ttft_step_ms: 24,
+                    gateway_overhead_ms: 12,
+                    decode_time_ms: 390,
+                    ttft_stage_ms: 182,
+                    total_stage_ms: 572,
+                    share_of_e2e_pct: { decode_time: 68.2 },
+                    share_of_ttft_pct: { prefill_time: 52.2 },
+                },
+                p90: {
+                    available: true,
+                    additive: false,
+                    epp_scheduling_ms: 6,
+                    queue_time_ms: 22,
+                    prefill_time_ms: 150,
+                    kv_transfer_ms: 70,
+                    decode_ttft_step_ms: 45,
+                    gateway_overhead_ms: 20,
+                    decode_time_ms: 580,
+                    ttft_stage_ms: 313,
+                    total_stage_ms: 893,
+                    share_of_e2e_pct: { decode_time: 64.9 },
+                    share_of_ttft_pct: { prefill_time: 47.9 },
+                },
+                mean: {
+                    available: true,
+                    additive: true,
+                    epp_scheduling_ms: 4,
+                    queue_time_ms: 12,
+                    prefill_time_ms: 110,
+                    kv_transfer_ms: 45,
+                    decode_ttft_step_ms: 30,
+                    gateway_overhead_ms: 15,
+                    decode_time_ms: 420,
+                    ttft_stage_ms: 216,
+                    total_stage_ms: 636,
+                    share_of_e2e_pct: { decode_time: 66.0 },
+                    share_of_ttft_pct: { prefill_time: 50.9 },
+                },
+                series: [{ t: 5, epp_sched_ms: 4, queue_ms: 12, prefill_ms: 110, kv_transfer_ms: 45, decode_ttft_step_ms: 30, decode_ms: 420 }],
+            },
+            ttft_decomposition: {
+                available: true,
+                decomposition_version: 2,
+                is_role_separated_pd: true,
+                pd_offload_ratio: 0.8,
+                source: 'server_telemetry',
+                mean: {
+                    available: true,
+                    additive: true,
+                    epp_scheduling_ms: 4,
+                    queue_ms: 12,
+                    prefill_ms: 110,
+                    kv_transfer_ms: 45,
+                    decode_ttft_step_ms: 30,
+                    gateway_overhead_ms: 15,
+                    client_ttft_ms: 216,
+                },
+                marginal_quantiles: [
+                    { id: 'client_ttft', label: 'Client TTFT', conditional_offload: false, min_ms: 50, p50_ms: 190, mean_ms: 216, p90_ms: 350, p99_ms: 520, max_ms: 640 },
+                    { id: 'prefill_pod_ttft', label: 'Prefill Pod TTFT', conditional_offload: true, min_ms: null, p50_ms: 120, mean_ms: 152.5, p90_ms: 240, p99_ms: 380, max_ms: null },
+                ],
+            },
+        },
+        server_telemetry: {
+            available: true,
+            status: 'available',
+            topology_mode: 'disaggregated',
+            metric_sources: { vllm_stage_latencies: 'role_separated' },
+            series: [],
+        },
+    };
+
+    const servingHtml = renderToStaticMarkup(<ServingTab telemetry={pdTelemetry} onSelectTab={() => {}} />);
+    for (const body of extractTooltipProseBodies(servingHtml)) {
+        assert.doesNotMatch(body, ENGINE_LEAK_RE, `Engine leak in v2 ServingTab tooltip prose: ${body}`);
+    }
+    assert.match(servingHtml, /vllm:request_queue_time_seconds/);
+    assert.match(servingHtml, /vllm:request_prefill_time_seconds/);
+    assert.match(servingHtml, /vllm:nixl_xfer_time_seconds/);
+    assert.match(servingHtml, /vllm:request_decode_time_seconds/);
+    assert.match(servingHtml, /aria-label="Measured Component Quantiles help"/);
+    assert.match(servingHtml, /aria-label="Decode First-Token help"/);
+    assert.match(servingHtml, /aria-label="Prefill Queue help"/);
+    assert.match(servingHtml, /aria-label="Gateway &amp; Routing Overhead help"/);
+
+    let sTree = null;
+    function CaptureS() {
+        sTree = ServingTab({ telemetry: pdTelemetry, onSelectTab: () => {} });
+        return null;
+    }
+    renderToStaticMarkup(<CaptureS />);
+    for (const chart of collectElements(sTree, (el) => el.type === ChartContainer)) {
+        assert.doesNotMatch(chart.props.help, ENGINE_LEAK_RE);
+        assert.doesNotMatch(chart.props.helpFormula, FORMULA_FORBIDDEN_RE);
+    }
+    for (const tip of collectElements(sTree, (el) => el.type === HelpTooltip)) {
+        if (tip.props.formula) {
+            assert.doesNotMatch(tip.props.formula, FORMULA_FORBIDDEN_RE);
+        }
+    }
+    const stageBreakdownChart = collectElements(
+        sTree,
+        (el) => el.type === ChartContainer && el.props?.title === 'Request Stage Latency Breakdown',
+    )[0];
+    assert.ok(stageBreakdownChart, 'Expected Request Stage Latency Breakdown ChartContainer in ServingTab');
+    assert.doesNotMatch(stageBreakdownChart.props.subtitle || '', ENGINE_LEAK_RE);
+    assert.doesNotMatch(stageBreakdownChart.props.help || '', ENGINE_LEAK_RE);
+    assert.doesNotMatch(stageBreakdownChart.props.helpFormula || '', FORMULA_FORBIDDEN_RE);
+
+    const stageCard = collectElements(
+        sTree,
+        (el) => el.type === StatCard && el.props?.title === 'Stage P50 (Queue / Prefill / Decode)',
+    )[0];
+    assert.ok(stageCard, 'Expected Stage P50 StatCard in ServingTab');
+    assert.doesNotMatch(stageCard.props.help || '', ENGINE_LEAK_RE);
+    assert.doesNotMatch(stageCard.props.helpFormula || '', FORMULA_FORBIDDEN_RE);
+    const decFirstDetail = (stageCard.props.details || []).find((d) => d.label === 'Decode First-Token P50 / P90');
+    assert.ok(decFirstDetail, 'Expected Decode First-Token P50 / P90 detail on Stage P50 StatCard');
+    assert.doesNotMatch(decFirstDetail.help || '', ENGINE_LEAK_RE);
+    assert.doesNotMatch(decFirstDetail.formula || '', FORMULA_FORBIDDEN_RE);
+    const kvDetail = (stageCard.props.details || []).find((d) => d.label === 'KV Transfer P50 / P90');
+    assert.ok(kvDetail, 'Expected KV Transfer P50 / P90 detail on Stage P50 StatCard');
+    assert.doesNotMatch(kvDetail.help || '', ENGINE_LEAK_RE);
+    assert.doesNotMatch(kvDetail.formula || '', FORMULA_FORBIDDEN_RE);
+});
+
+test('ServingTab #s-saturation Error state help/formula documents >=50% severe saturation and RoleSaturationTooltip formats Client Failed in Bucket (t165)', () => {
+    const telemetry = makeSliceTelemetry();
+    telemetry.forensics.timeline_buckets = [
+        {
+            bucket_index: 0,
+            start_seconds: 0,
+            end_seconds: 30,
+            role: 'worker',
+            state: 'error',
+            running: 6,
+            waiting: 0,
+            kv_cache_pct: 40,
+            preemptions: 0,
+            failed_requests: 2,
+            total_requests: 54,
+            error_rate_pct: 3.7,
+        },
+    ];
+    telemetry.client_series.windows.full = {
+        request_count: 1265,
+        successful_requests: 1257,
+        failed_requests: 8,
+    };
+
+    const html = renderToStaticMarkup(<ServingTab telemetry={telemetry} onSelectTab={() => {}} />);
+    assert.match(html, /aria-label="Error state help"/);
+    assert.match(html, /≥ 50% bucket failure rate with ≥ 2 failed requests/);
+    assert.match(html, /Failed_Requests ≥ 2 ∧ Bucket_Error_Rate_% ≥ 50%/);
+    assert.match(html, /Client Failed: 8 \/ 1,265 \(0\.63%\)/);
+
+    let sTree = null;
+    function CaptureS() {
+        sTree = ServingTab({ telemetry, onSelectTab: () => {} });
+        return null;
+    }
+    renderToStaticMarkup(<CaptureS />);
+    const satTooltip = collectElements(
+        sTree,
+        (el) => el.props?.content?.type?.name === 'RoleSaturationTooltip',
+    )[0];
+    assert.ok(satTooltip, 'Expected RoleSaturationTooltip');
+    const tipHtml = renderToStaticMarkup(
+        satTooltip.props.content.type({
+            active: true,
+            label: 15,
+            payload: [
+                {
+                    dataKey: 'running',
+                    payload: {
+                        label: '0–30s',
+                        status: 'healthy',
+                        running: 6,
+                        waiting: 0,
+                        kv_pct: 40,
+                        preemptions: 0,
+                        failed_requests: 2,
+                        total_requests: 54,
+                    },
+                },
+            ],
+        }),
+    );
+    assert.match(tipHtml, /Peak Running/);
+    assert.match(tipHtml, /Peak Waiting/);
+    assert.match(tipHtml, /Client Failed in Bucket/);
+    assert.match(tipHtml, /2 \/ 54 \(3\.70%\)/);
+
+    const peakRunningTip = collectElements(
+        sTree,
+        (el) => typeof el.props?.label === 'string' && el.props.label.includes('peak running help'),
+    )[0];
+    assert.ok(peakRunningTip, 'Expected Peak Running HelpTooltip');
+    const peakTipHtml = renderToStaticMarkup(peakRunningTip);
+    for (const proseBody of extractTooltipProseBodies(peakTipHtml)) {
+        assert.doesNotMatch(proseBody, ENGINE_LEAK_RE);
+    }
+    assert.doesNotMatch(peakRunningTip.props.formula || '', FORMULA_FORBIDDEN_RE);
+    assert.match(peakRunningTip.props.formula || '', /vllm:num_requests_running/);
+    assert.match(peakRunningTip.props.formula || '', /vllm:request_success_total/);
+
+    const burstTipHtml = renderToStaticMarkup(
+        satTooltip.props.content.type({
+            active: true,
+            label: 15,
+            payload: [
+                {
+                    dataKey: 'running',
+                    payload: {
+                        label: '0–30s',
+                        status: 'healthy',
+                        running: 4,
+                        running_mean: 0.04,
+                        waiting: 0,
+                        waiting_mean: 0,
+                        running_source: 'burst_reconciled',
+                        kv_pct: 12,
+                        preemptions: 0,
+                    },
+                },
+            ],
+        }),
+    );
+    assert.match(burstTipHtml, /Peak Running/);
+    assert.match(burstTipHtml, /Avg Active/);
+    assert.match(burstTipHtml, /0\.04/);
+    assert.match(burstTipHtml, /Peak Source/);
+    assert.match(burstTipHtml, /Arrival burst × server duration/);
+
+    const counterTipHtml = renderToStaticMarkup(
+        satTooltip.props.content.type({
+            active: true,
+            label: 45,
+            payload: [
+                {
+                    dataKey: 'running',
+                    payload: {
+                        label: '30–60s',
+                        status: 'healthy',
+                        running: 1,
+                        running_mean: 0.03,
+                        waiting: 0,
+                        waiting_mean: 0,
+                        running_source: 'counter_reconciled',
+                        kv_pct: 10,
+                        preemptions: 0,
+                    },
+                },
+            ],
+        }),
+    );
+    assert.match(counterTipHtml, /Server counter lower bound/);
+});
+
+
+test('ChartContainer with TimeAxisZoomControls preserves HelpTooltip formula output, hides Box/Pan/Reset until zoomed, and stays engine-agnostic', () => {
+    const unzoomedHtml = renderToStaticMarkup(
+        <ChartContainer
+            title="Time Series"
+            help="Shows request throughput over elapsed time."
+            helpFormula="rate = completed / window_s"
+            zoom={{
+                canZoom: true,
+                isZoomed: false,
+                mode: 'box',
+                zoomIn() {},
+                zoomOut() {},
+                setMode() {},
+                reset() {},
+                live: false,
+            }}
+        >
+            <div>plot</div>
+        </ChartContainer>,
+    );
+    assert.match(unzoomedHtml, /aria-label="Time axis zoom controls"/);
+    assert.match(unzoomedHtml, /aria-label="Zoom out time axis"/);
+    assert.match(unzoomedHtml, /aria-label="Zoom in time axis"/);
+    assert.match(unzoomedHtml, /disabled=""/);
+    assert.match(unzoomedHtml, /opacity-40 cursor-not-allowed/);
+    assert.doesNotMatch(unzoomedHtml, /aria-label="Time axis zoom mode"/);
+    assert.doesNotMatch(unzoomedHtml, /aria-label="Reset time axis zoom"/);
+
+    const html = renderToStaticMarkup(
+        <ChartContainer
+            title="Time Series"
+            help="Shows request throughput over elapsed time."
+            helpFormula="rate = completed / window_s"
+            zoom={{
+                canZoom: true,
+                isZoomed: true,
+                mode: 'box',
+                zoomIn() {},
+                zoomOut() {},
+                setMode() {},
+                reset() {},
+                live: false,
+            }}
+        >
+            <div>plot</div>
+        </ChartContainer>,
+    );
+    assert.match(html, /aria-label="Time axis zoom controls"/);
+    assert.match(html, /aria-label="Zoom out time axis"/);
+    assert.match(html, /aria-label="Zoom in time axis"/);
+    assert.match(html, /aria-label="Time axis zoom mode"/);
+    assert.match(html, /aria-label="Reset time axis zoom"/);
+    assert.match(html, /Drag on chart to zoom into selected time range/);
+    assert.match(html, /Drag on chart to pan left\/right across timeline/);
+    assert.match(html, /rate = completed \/ window_s/);
+    assert.doesNotMatch(html, ENGINE_LEAK_RE);
+});
+
+test('t171: v3 epp_bounded & unbounded_residual BottlenecksTab tooltips, formulas, and caveats stay 100% engine-agnostic', () => {
+    for (const [mode, extra] of [
+        ['epp_bounded', {
+            epp_stage_source: 'epp_processing',
+            epp_processing_ms: 14.4,
+            epp_render_ms: 12.42,
+            in_cluster_routing_ms: 6.95,
+            prefill_ipc_parse_ms: 11.605,
+            prefill_http_asgi_ms: 2.59,
+            decode_queue_ms: 37.76,
+            decode_prefill_ms: 24.57,
+            nixl_post_ms: 0.32,
+            expectedHelpLabels: [
+                'EPP Processing help',
+                'Prefill API & HTTP Overhead help',
+                'In-Cluster P/D Routing & Sidecar help',
+                'External Gateway, AuthZ & Network help',
+            ],
+        }],
+        ['unbounded_residual', {
+            epp_stage_source: 'epp_scheduling',
+            in_cluster_routing_ms: null,
+            caveat: 'EPP request TTFT and EPP processing duration were not collected in this snapshot; Ingress, AuthZ & Proxy Residual bundles external gateway, authentication, and network latency together with EPP processing, Prefill HTTP overhead, and in-cluster routing sidecar hops. Refresh telemetry or re-run to separate them.',
+            expectedHelpLabels: [
+                'EPP Scheduling help',
+                'Prefill API & HTTP Overhead help',
+                'Ingress, AuthZ & Proxy Residual help',
+            ],
+        }],
+    ]) {
+        const base = makeSliceTelemetry();
+        const telemetry = {
+            ...base,
+            forensics: {
+                ...base.forensics,
+                stage_latency_breakdown: {
+                    available: true,
+                    decomposition_version: 3,
+                    gateway_attribution_mode: mode,
+                    epp_stage_source: extra.epp_stage_source,
+                    is_role_separated_pd: true,
+                    primary_slice: 'mean',
+                    source: 'server_telemetry',
+                    ...(extra.caveat ? { caveat: extra.caveat } : {}),
+                    mean: {
+                        available: true,
+                        additive: true,
+                        epp_stage_source: extra.epp_stage_source,
+                        gateway_attribution_mode: mode,
+                        epp_processing_ms: extra.epp_processing_ms ?? null,
+                        epp_scheduling_ms: 0.214,
+                        epp_render_ms: extra.epp_render_ms ?? null,
+                        queue_time_ms: 0.015,
+                        prefill_time_ms: 75.85,
+                        prefill_api_overhead_ms: 14.195,
+                        prefill_ipc_parse_ms: extra.prefill_ipc_parse_ms ?? null,
+                        prefill_http_asgi_ms: extra.prefill_http_asgi_ms ?? null,
+                        in_cluster_routing_ms: extra.in_cluster_routing_ms,
+                        kv_transfer_ms: 16.08,
+                        decode_ttft_step_ms: 63.3,
+                        decode_queue_ms: extra.decode_queue_ms ?? null,
+                        decode_prefill_ms: extra.decode_prefill_ms ?? null,
+                        nixl_post_ms: extra.nixl_post_ms ?? null,
+                        gateway_overhead_ms: 118.649,
+                        decode_time_ms: 310,
+                        client_ttft_ms: 309.439,
+                        ttft_stage_ms: 309.439,
+                        total_stage_ms: 619.439,
+                    },
+                },
+                ttft_decomposition: {
+                    available: true,
+                    decomposition_version: 3,
+                    gateway_attribution_mode: mode,
+                    epp_stage_source: extra.epp_stage_source,
+                    is_role_separated_pd: true,
+                    source: 'server_telemetry',
+                    ...(extra.caveat ? { caveat: extra.caveat } : {}),
+                    mean: {
+                        available: true,
+                        additive: true,
+                        epp_stage_source: extra.epp_stage_source,
+                        gateway_attribution_mode: mode,
+                        epp_processing_ms: extra.epp_processing_ms ?? null,
+                        epp_scheduling_ms: 0.214,
+                        epp_render_ms: extra.epp_render_ms ?? null,
+                        queue_ms: 0.015,
+                        prefill_ms: 75.85,
+                        prefill_api_overhead_ms: 14.195,
+                        prefill_ipc_parse_ms: extra.prefill_ipc_parse_ms ?? null,
+                        prefill_http_asgi_ms: extra.prefill_http_asgi_ms ?? null,
+                        in_cluster_routing_ms: extra.in_cluster_routing_ms,
+                        kv_transfer_ms: 16.08,
+                        decode_ttft_step_ms: 63.3,
+                        decode_queue_ms: extra.decode_queue_ms ?? null,
+                        decode_prefill_ms: extra.decode_prefill_ms ?? null,
+                        nixl_post_ms: extra.nixl_post_ms ?? null,
+                        gateway_overhead_ms: 118.649,
+                        client_ttft_ms: 309.439,
+                    },
+                },
+            },
+            server_telemetry: {
+                ...base.server_telemetry,
+                topology_mode: 'disaggregated',
+                metric_sources: { vllm_stage_latencies: 'role_separated' },
+            },
+        };
+        const html = renderToStaticMarkup(<ServingTab telemetry={telemetry} onSelectTab={() => {}} />);
+        for (const body of extractTooltipProseBodies(html)) {
+            assert.doesNotMatch(body, ENGINE_LEAK_RE, `Engine leak in ${mode} ServingTab tooltip prose: ${body}`);
+        }
+        for (const helpLabel of extra.expectedHelpLabels) {
+            assert.ok(
+                html.includes(`aria-label="${helpLabel.replace(/&/g, '&amp;')}"`),
+                `Missing HelpTooltip "${helpLabel}" in ${mode} mode`,
+            );
+        }
+        let sTree = null;
+        function CaptureS() {
+            sTree = ServingTab({ telemetry, onSelectTab: () => {} });
+            return null;
+        }
+        renderToStaticMarkup(<CaptureS />);
+        for (const chart of collectElements(sTree, (el) => el.type === ChartContainer)) {
+            assert.doesNotMatch(chart.props.help || '', ENGINE_LEAK_RE);
+            assert.doesNotMatch(chart.props.helpFormula || '', FORMULA_FORBIDDEN_RE);
+        }
+        for (const tip of collectElements(sTree, (el) => el.type === HelpTooltip)) {
+            if (tip.props.formula) {
+                assert.doesNotMatch(tip.props.formula, FORMULA_FORBIDDEN_RE);
+            }
+        }
+    }
+});
+
+test('t177: simulation frontend source files contain zero hardcoded GPU/accelerator vendor metrics and dynamically switch formulas by prometheus_metrics profile', () => {
+    const simRoot = path.resolve(HERE, '../..');
+    const hardcodedDeviceMetricRe = /DCGM_FI_|hw_gpu_|hw_memory_|hw_power_|hw_temperature_|xpum_|rocm_smi_|habana_/;
+    const stack = [simRoot];
+    const scannedFiles = [];
+    while (stack.length > 0) {
+        const dir = stack.pop();
+        for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+            const fullPath = path.join(dir, entry.name);
+            if (entry.isDirectory()) {
+                if (entry.name !== '__tests__') stack.push(fullPath);
+                continue;
+            }
+            if (!/\.(js|jsx)$/.test(entry.name)) continue;
+            if (/\.test\.(js|jsx)$/.test(entry.name)) continue;
+            scannedFiles.push(fullPath);
+            const src = fs.readFileSync(fullPath, 'utf8');
+            assert.doesNotMatch(src, hardcodedDeviceMetricRe, `Hardcoded GPU/accelerator metric leaked in ${path.relative(simRoot, fullPath)}`);
+        }
+    }
+    assert.ok(scannedFiles.length >= 10, `Expected >= 10 non-test files scanned under simulation/, got ${scannedFiles.length}`);
+
+    const intelPm = {
+        profiles: ['intel-xpu'],
+        device: {
+            utilization: 'hw_gpu_utilization_ratio{hw_gpu_task="compute-all"} * 100',
+            framebuffer_used: 'hw_memory_usage_bytes{hw_memory_location="device"}',
+            framebuffer_free: '<device_fb_free_metric>',
+            vram: 'hw_memory_size_bytes',
+            memory_bandwidth_utilization: 'hw_memory_bandwidth_utilization_ratio * 100',
+            power: 'hw_power_watts{hw_sensor_location=~"card|"}',
+            temperature: 'hw_temperature_celsius{hw_sensor_location=~"gpu|"}',
+            device_info: 'hw_gpu_info',
+        },
+        device_aggregated: {
+            utilization: 'avg(hw_gpu_utilization_ratio{hw_gpu_task="compute-all"}) * 100',
+            framebuffer_used: 'sum(hw_memory_usage_bytes{hw_memory_location="device"})',
+            vram: 'sum(hw_memory_size_bytes)',
+            memory_bandwidth_utilization: 'avg(hw_memory_bandwidth_utilization_ratio) * 100',
+            power: 'sum(hw_power_watts{hw_sensor_location=~"card|"})',
+            temperature: 'avg(hw_temperature_celsius{hw_sensor_location=~"gpu|"})',
+            device_info: 'count(hw_gpu_info)',
+        },
+        pod: {},
+    };
+    const nvidiaPm = {
+        profiles: ['nvidia'],
+        device: {
+            utilization: 'DCGM_FI_DEV_GPU_UTIL',
+            framebuffer_used: 'DCGM_FI_DEV_FB_USED * 1048576',
+            framebuffer_free: 'DCGM_FI_DEV_FB_FREE * 1048576',
+            vram: '(DCGM_FI_DEV_FB_USED + DCGM_FI_DEV_FB_FREE) * 1048576',
+            memory_bandwidth_utilization: 'DCGM_FI_PROF_DRAM_ACTIVE * 100',
+            power: 'DCGM_FI_DEV_POWER_USAGE',
+            temperature: 'DCGM_FI_DEV_GPU_TEMP',
+            device_info: 'DCGM_FI_DEV_GPU_UTIL',
+        },
+        device_aggregated: {
+            utilization: 'avg(DCGM_FI_DEV_GPU_UTIL)',
+            framebuffer_used: 'sum(DCGM_FI_DEV_FB_USED) * 1048576',
+            vram: 'sum(DCGM_FI_DEV_FB_USED + DCGM_FI_DEV_FB_FREE) * 1048576',
+            memory_bandwidth_utilization: 'avg(DCGM_FI_PROF_DRAM_ACTIVE) * 100',
+            power: 'sum(DCGM_FI_DEV_POWER_USAGE)',
+            temperature: 'avg(DCGM_FI_DEV_GPU_TEMP)',
+            device_info: 'count(DCGM_FI_DEV_GPU_UTIL)',
+        },
+        pod: { gpu_cache_usage: 'vllm:gpu_cache_usage_perc', gpu_memory_usage: 'vllm:gpu_memory_usage_bytes' },
+    };
+
+    const makeProfiledTelemetry = (pm) => {
+        const base = makeSliceTelemetry();
+        return {
+            ...base,
+            server_telemetry: {
+                ...base.server_telemetry,
+                ...(pm ? { prometheus_metrics: pm } : {}),
+                energy: {
+                    accelerator_avg_power_watts: 320,
+                    accelerator_peak_power_watts: 410,
+                    accelerator_energy_wh: 42.5,
+                    host_avg_power_watts: 180,
+                    host_peak_power_watts: 220,
+                },
+                series: [
+                    {
+                        elapsed_seconds: 10,
+                        gpu_utilization_percent: 78,
+                        gpu_power_watts: 320,
+                        gpu_temperature_celsius: 64,
+                        gpu_memory_used_bytes: 32 * 1024 ** 3,
+                        kv_cache_usage_percent: 45,
+                        cpu_usage_percent: 30,
+                        host_power_watts: 180,
+                    },
+                ],
+                per_node: [
+                    {
+                        node: 'node-0',
+                        roles: ['worker'],
+                        allocated_accelerators: 2,
+                        accelerator_capacity: 4,
+                        cpu_capacity_cores: 64,
+                        memory_capacity_bytes: 256 * 1024 ** 3,
+                        gpu_memory_total_bytes: 128 * 1024 ** 3,
+                    },
+                ],
+                per_pod: [
+                    {
+                        pod: 'worker-0',
+                        node: 'node-0',
+                        role: 'worker',
+                        allocated_accelerators: 2,
+                        gpu_memory_total_bytes: { mean: 128 * 1024 ** 3 },
+                    },
+                ],
+            },
+        };
+    };
+
+    const task = {
+        endpoint_mode: 'deployment',
+        model_name: 'Qwen/Qwen3-32B',
+        simulation: { backend_options: { ttft_slo: 0.5, tpot_slo: 0.05, e2e_slo: 2.0 } },
+    };
+
+    const intelTel = makeProfiledTelemetry(intelPm);
+    const nvidiaTel = makeProfiledTelemetry(nvidiaPm);
+    const unattributedTel = makeProfiledTelemetry(null);
+
+    const intelOverview = renderToStaticMarkup(<OverviewTab task={task} telemetry={intelTel} analysisWindow="profiling" />);
+    const intelServing = renderToStaticMarkup(<ServingTab telemetry={intelTel} />);
+    const intelSystem = renderToStaticMarkup(<SystemTab telemetry={intelTel} />);
+    const intelHardware = renderToStaticMarkup(<HardwareTab task={task} telemetry={intelTel} onSelectTab={() => {}} />);
+
+    assert.match(intelOverview, /sum\(hw_power_watts\{hw_sensor_location=~&quot;card\|&quot;\}\)/);
+    assert.match(intelServing, /avg\(hw_gpu_utilization_ratio\{hw_gpu_task=&quot;compute-all&quot;\}\) \* 100/);
+    assert.match(intelServing, /sum\(hw_memory_size_bytes\)/);
+    assert.match(intelServing, /avg\(hw_memory_bandwidth_utilization_ratio\) \* 100/);
+    assert.match(intelServing, /avg\(hw_temperature_celsius\{hw_sensor_location=~&quot;gpu\|&quot;\}\)/);
+    assert.match(intelSystem, /sum\(hw_power_watts\{hw_sensor_location=~&quot;card\|&quot;\}\)/);
+    assert.match(intelSystem, /avg\(hw_temperature_celsius\{hw_sensor_location=~&quot;gpu\|&quot;\}\)/);
+    assert.match(intelHardware, /hw_gpu_info/);
+    assert.match(intelHardware, /hw_memory_size_bytes/);
+
+    const nvidiaOverview = renderToStaticMarkup(<OverviewTab task={task} telemetry={nvidiaTel} analysisWindow="profiling" />);
+    const nvidiaServing = renderToStaticMarkup(<ServingTab telemetry={nvidiaTel} />);
+    const nvidiaSystem = renderToStaticMarkup(<SystemTab telemetry={nvidiaTel} />);
+    const nvidiaHardware = renderToStaticMarkup(<HardwareTab task={task} telemetry={nvidiaTel} onSelectTab={() => {}} />);
+
+    assert.match(nvidiaOverview, /sum\(DCGM_FI_DEV_POWER_USAGE\)/);
+    assert.match(nvidiaServing, /avg\(DCGM_FI_DEV_GPU_UTIL\)/);
+    assert.match(nvidiaServing, /sum\(DCGM_FI_DEV_FB_USED \+ DCGM_FI_DEV_FB_FREE\) \* 1048576/);
+    assert.match(nvidiaServing, /avg\(DCGM_FI_PROF_DRAM_ACTIVE\) \* 100/);
+    assert.match(nvidiaServing, /avg\(DCGM_FI_DEV_GPU_TEMP\)/);
+    assert.match(nvidiaSystem, /sum\(DCGM_FI_DEV_POWER_USAGE\)/);
+    assert.match(nvidiaSystem, /avg\(DCGM_FI_DEV_GPU_TEMP\)/);
+    assert.match(nvidiaHardware, /DCGM_FI_DEV_GPU_UTIL/);
+    assert.match(nvidiaHardware, /\(DCGM_FI_DEV_FB_USED \+ DCGM_FI_DEV_FB_FREE\) \* 1048576/);
+    assert.doesNotMatch(nvidiaServing, /hw_gpu_utilization_ratio|hw_power_watts/);
+
+    const neutralServing = renderToStaticMarkup(<ServingTab telemetry={unattributedTel} />);
+    const neutralHardware = renderToStaticMarkup(<HardwareTab task={task} telemetry={unattributedTel} onSelectTab={() => {}} />);
+    assert.match(neutralServing, /avg\(&lt;device_utilization_metric&gt;\)/);
+    assert.match(neutralServing, /sum\(&lt;device_power_metric&gt;\)/);
+    assert.match(neutralHardware, /&lt;device_info_metric&gt;/);
+    assert.doesNotMatch(neutralServing, hardcodedDeviceMetricRe);
+    assert.doesNotMatch(neutralHardware, hardcodedDeviceMetricRe);
+});
+
+test('t182: normalizeChartAlerts, AlertTooltip, ChartContainer, and Panel render badges safely for SSR, computing suppression, and engine neutrality', () => {
+    assert.equal(IssueBadge, AlertTooltip);
+
+    assert.deepEqual(normalizeChartAlerts(null), []);
+    assert.deepEqual(normalizeChartAlerts([{ severity: 'info', message: 'ignored' }, { severity: 'warning', message: '   ' }]), []);
+
+    const normalized = normalizeChartAlerts([
+        { severity: 'warning', key: 'k1', message: 'First warning text' },
+        { severity: 'critical', key: 'k1', message: 'Duplicate key should keep first text and upgrade severity' },
+        { severity: 'warning', key: 'k2', message: 'Second warning' },
+        { severity: 'critical', key: 'k3', message: 'Critical item' },
+        { severity: 'warning', key: 'k4', message: 'A'.repeat(105) },
+        { severity: 'warning', key: 'k5', message: 'Fifth item' },
+        { severity: 'warning', key: 'k6', message: 'Sixth item dropped by maxItems' },
+    ], 5);
+    assert.equal(normalized.length, 5);
+    assert.equal(normalized[0].severity, 'critical');
+    assert.equal(normalized[0].key, 'k1');
+    assert.equal(normalized[0].message, 'First warning text');
+    assert.equal(normalized[1].key, 'k3');
+    assert.ok(normalized.some((item) => item.key === 'k4' && item.message.length === 90 && item.message.endsWith('...')));
+    assert.ok(!normalized.some((item) => item.key === 'k6'));
+
+    // SSR: empty renders nothing; non-empty renders button only (no portal / popover)
+    assert.equal(renderToStaticMarkup(<AlertTooltip alerts={[]} />), '');
+    const warnHtml = renderToStaticMarkup(
+        <AlertTooltip alerts={[{ severity: 'warning', message: 'Cache hit gap: 50.2% (EPP 88.9% vs actual 38.7%)' }]} label="Cache Hit Rate issues" />,
+    );
+    assert.match(warnHtml, /data-chart-alert="warning"/);
+    assert.match(warnHtml, /data-chart-alert-count="1"/);
+    assert.doesNotMatch(warnHtml, /data-chart-alert-popover/);
+    assert.doesNotMatch(warnHtml, /#[0-9a-fA-F]{6}/);
+
+    const critHtml = renderToStaticMarkup(
+        <AlertTooltip alerts={[{ severity: 'critical', message: 'External Gateway: 40.4% of TTFT (162 ms)' }]} />,
+    );
+    assert.match(critHtml, /data-chart-alert="critical"/);
+    assert.match(critHtml, /data-chart-alert-count="1"/);
+
+    // ChartContainer and Panel render AlertTooltip next to title & HelpTooltip, and suppress when computing || loading
+    const chartWithAlerts = renderToStaticMarkup(
+        <ChartContainer
+            title="TTFT Stage Decomposition"
+            help="TTFT breakdown help."
+            alerts={[{ severity: 'critical', message: 'External Gateway: 38.3% of TTFT (119 ms)' }]}
+        >
+            <div>chart</div>
+        </ChartContainer>,
+    );
+    assert.match(chartWithAlerts, /TTFT Stage Decomposition help/);
+    assert.match(chartWithAlerts, /data-chart-alert="critical"/);
+    assert.doesNotMatch(chartWithAlerts, /data-chart-alert-popover/);
+
+    const chartComputing = renderToStaticMarkup(
+        <ChartContainer
+            title="TTFT Stage Decomposition"
+            help="TTFT breakdown help."
+            computing
+            alerts={[{ severity: 'critical', message: 'Stale alert' }]}
+        >
+            <div>chart</div>
+        </ChartContainer>,
+    );
+    assert.doesNotMatch(chartComputing, /data-chart-alert/);
+
+    const chartLoading = renderToStaticMarkup(
+        <ChartContainer
+            title="TTFT Stage Decomposition"
+            loading
+            alerts={[{ severity: 'warning', message: 'Stale alert' }]}
+        >
+            <div>chart</div>
+        </ChartContainer>,
+    );
+    assert.doesNotMatch(chartLoading, /data-chart-alert/);
+
+    const panelWithAlerts = renderToStaticMarkup(
+        <Panel
+            title="Per-Role Saturation Timeline"
+            help="Saturation help."
+            alerts={[{ severity: 'warning', message: 'Scrape gauge missed short prefill bursts; peak reconciled' }]}
+        >
+            <div>panel</div>
+        </Panel>,
+    );
+    assert.match(panelWithAlerts, /Per-Role Saturation Timeline help/);
+    assert.match(panelWithAlerts, /data-chart-alert="warning"/);
+
+    const panelComputing = renderToStaticMarkup(
+        <Panel
+            title="Per-Role Saturation Timeline"
+            computing
+            alerts={[{ severity: 'critical', message: 'Stale alert' }]}
+        >
+            <div>panel</div>
+        </Panel>,
+    );
+    assert.doesNotMatch(panelComputing, /data-chart-alert/);
+
+    // Engine neutrality check on buildSimulationSectionAlerts output even with vLLM strings
+    const scrubbedAlerts = buildSimulationSectionAlerts(
+        { simulation: { backend_options: {} } },
+        {
+            forensics: {
+                findings: [
+                    { severity: 'warning', code: 'legacy_vllm_issue', anchor: 's-cache', title: 'vLLM KV cache warning', value: 'vllm:kv_cache 91%' },
+                    { severity: 'warning', code: 'cache_miss_gap', value: '50.0%' },
+                ],
+                routing_vs_cache: { epp_expected_hit_pct: 90, vllm_actual_hit_pct: 40, gap_pct: 50 },
+            },
+        },
+    );
+    for (const list of Object.values(scrubbedAlerts)) {
+        for (const item of list) {
+            assert.doesNotMatch(item.message, ENGINE_LEAK_RE);
+        }
+    }
+});
+
+test('t182: AlertTooltip portal popover supports hover, focus, click pin, Escape, and outside mousedown in createTestDom-compatible DOM', async () => {
+    const prevAct = globalThis.IS_REACT_ACT_ENVIRONMENT;
+    const prevDoc = globalThis.document;
+    const prevWin = globalThis.window;
+
+    const attachEvents = (target) => {
+        const listeners = new Map();
+        target.addEventListener = (type, fn) => {
+            if (!fn) return;
+            const list = listeners.get(type) || [];
+            if (!list.includes(fn)) list.push(fn);
+            listeners.set(type, list);
+        };
+        target.removeEventListener = (type, fn) => {
+            const list = listeners.get(type);
+            if (!list) return;
+            const next = list.filter((item) => item !== fn);
+            if (next.length > 0) listeners.set(type, next);
+            else listeners.delete(type);
+        };
+        target.dispatchEvent = (event) => {
+            const evt = event || {};
+            const list = [...(listeners.get(evt.type) || [])];
+            for (const fn of list) fn(evt);
+            return !evt.defaultPrevented;
+        };
+        return target;
+    };
+
+    // Intentionally omit .contains() on nodes to mirror PostRunWorkspace.test.jsx createTestDom()
+    const makeNode = (tag, doc) => attachEvents({
+        nodeType: tag === '#text' ? 3 : tag === '#comment' ? 8 : 1,
+        nodeName: tag.toUpperCase(),
+        tagName: tag.toUpperCase(),
+        namespaceURI: 'http://www.w3.org/1999/xhtml',
+        ownerDocument: doc,
+        parentNode: null,
+        childNodes: [],
+        attributes: {},
+        style: {},
+        dataset: {},
+        nodeValue: '',
+        get textContent() {
+            if (this.nodeType === 3) return this.nodeValue || '';
+            if (this.nodeType === 8) return '';
+            return this.childNodes.map((c) => c.textContent).join('');
+        },
+        set textContent(value) {
+            const text = String(value);
+            if (this.nodeType === 3) {
+                this.nodeValue = text;
+                return;
+            }
+            this.childNodes = text ? [doc.createTextNode(text)] : [];
+            for (const c of this.childNodes) c.parentNode = this;
+        },
+        setAttribute(k, v) { this.attributes[k] = String(v); },
+        removeAttribute(k) { delete this.attributes[k]; },
+        getAttribute(k) { return k in this.attributes ? this.attributes[k] : null; },
+        hasAttribute(k) { return k in this.attributes; },
+        appendChild(child) {
+            if (child.parentNode) child.parentNode.removeChild(child);
+            child.parentNode = this;
+            this.childNodes.push(child);
+            return child;
+        },
+        insertBefore(child, ref) {
+            if (child.parentNode) child.parentNode.removeChild(child);
+            child.parentNode = this;
+            const idx = ref ? this.childNodes.indexOf(ref) : -1;
+            if (idx === -1) this.childNodes.push(child);
+            else this.childNodes.splice(idx, 0, child);
+            return child;
+        },
+        removeChild(child) {
+            const idx = this.childNodes.indexOf(child);
+            if (idx !== -1) {
+                this.childNodes.splice(idx, 1);
+                child.parentNode = null;
+            }
+            return child;
+        },
+        get firstChild() { return this.childNodes[0] || null; },
+        get nextSibling() {
+            if (!this.parentNode) return null;
+            const idx = this.parentNode.childNodes.indexOf(this);
+            return idx >= 0 ? this.parentNode.childNodes[idx + 1] || null : null;
+        },
+        getBoundingClientRect() { return { top: 40, left: 100, right: 120, bottom: 60, width: 20, height: 20 }; },
+        focus() {},
+        blur() {},
+        remove() { this.parentNode?.removeChild(this); },
+    });
+
+    const win = attachEvents({
+        innerWidth: 1280,
+        innerHeight: 800,
+        HTMLIFrameElement: function HTMLIFrameElement() {},
+        HTMLElement: function HTMLElement() {},
+        SVGElement: function SVGElement() {},
+        Node: function Node() {},
+    });
+    const doc = {
+        nodeType: 9,
+        defaultView: win,
+        documentElement: null,
+        body: null,
+        activeElement: null,
+        createElement(tag) { return makeNode(tag, doc); },
+        createElementNS(ns, tag) {
+            const node = makeNode(tag, doc);
+            node.namespaceURI = ns;
+            return node;
+        },
+        createTextNode(text) {
+            const node = makeNode('#text', doc);
+            node.nodeValue = String(text);
+            return node;
+        },
+        createComment(text) {
+            const node = makeNode('#comment', doc);
+            node.nodeValue = String(text);
+            return node;
+        },
+        addEventListener() {},
+        removeEventListener() {},
+    };
+    win.document = doc;
+    doc.documentElement = makeNode('html', doc);
+    doc.body = makeNode('body', doc);
+    doc.documentElement.appendChild(doc.body);
+
+    globalThis.IS_REACT_ACT_ENVIRONMENT = true;
+    globalThis.document = doc;
+    globalThis.window = win;
+
+    const mountNode = doc.createElement('div');
+    const outsideNode = doc.createElement('div');
+    doc.body.appendChild(mountNode);
+    doc.body.appendChild(outsideNode);
+    const root = createRoot(mountNode);
+
+    const findPopover = () => collectDomNodes(doc.body, (el) => el.getAttribute?.('data-chart-alert-popover'))[0];
+    const findTrigger = () => collectDomNodes(doc.body, (el) => el.getAttribute?.('data-chart-alert'))[0];
+
+    try {
+        await act(async () => {
+            root.render(
+                <ChartContainer
+                    title="TTFT Stage Decomposition"
+                    alerts={[
+                        { severity: 'warning', message: 'Cache hit gap: 50.2% (EPP 88.9% vs actual 38.7%)' },
+                        { severity: 'critical', message: 'External Gateway: 40.4% of TTFT (162 ms)' },
+                    ]}
+                >
+                    <div>body</div>
+                </ChartContainer>,
+            );
+        });
+
+        assert.equal(findPopover(), undefined);
+        const trigger = findTrigger();
+        assert.ok(trigger);
+        assert.equal(trigger.getAttribute('data-chart-alert'), 'critical');
+        assert.equal(trigger.getAttribute('data-chart-alert-count'), '2');
+
+        // 1. Hover opens portal popover in document.body with critical bullet first
+        await act(async () => {
+            getReactProps(trigger).onMouseEnter();
+        });
+        let popover = findPopover();
+        assert.ok(popover);
+        assert.equal(popover.getAttribute('role'), 'tooltip');
+        assert.match(popover.textContent, /Issues \(2\)/);
+        assert.match(popover.textContent, /External Gateway: 40\.4% of TTFT \(162 ms\)/);
+        assert.match(popover.textContent, /Cache hit gap: 50\.2%/);
+        const listItems = collectDomNodes(popover, (el) => el.tagName === 'LI');
+        assert.equal(listItems.length, 2);
+        assert.match(listItems[0].textContent, /External Gateway/);
+        assert.doesNotMatch(popover.textContent, ENGINE_LEAK_RE);
+
+        await act(async () => {
+            getReactProps(trigger).onMouseLeave();
+        });
+        assert.equal(findPopover(), undefined);
+
+        // 2. Focus opens & blur closes
+        await act(async () => {
+            getReactProps(trigger).onFocus();
+        });
+        assert.ok(findPopover());
+        await act(async () => {
+            getReactProps(trigger).onBlur();
+        });
+        assert.equal(findPopover(), undefined);
+
+        // 3. Click pins open; window Escape closes
+        await act(async () => {
+            getReactProps(trigger).onClick({ stopPropagation() {} });
+        });
+        assert.ok(findPopover());
+        await act(async () => {
+            win.dispatchEvent({ type: 'keydown', key: 'Escape' });
+        });
+        assert.equal(findPopover(), undefined);
+
+        // 4. Click pins open; clicking popover child keeps open, outside mousedown closes
+        await act(async () => {
+            getReactProps(trigger).onClick({ stopPropagation() {} });
+        });
+        popover = findPopover();
+        assert.ok(popover);
+        const insideChild = collectDomNodes(popover, (el) => el.tagName === 'LI')[0];
+        await act(async () => {
+            win.dispatchEvent({ type: 'mousedown', target: insideChild });
+        });
+        assert.ok(findPopover());
+        await act(async () => {
+            win.dispatchEvent({ type: 'mousedown', target: outsideNode });
+        });
+        assert.equal(findPopover(), undefined);
+    } finally {
+        await act(async () => {
+            root.unmount();
+        });
+        globalThis.IS_REACT_ACT_ENVIRONMENT = prevAct;
+        globalThis.document = prevDoc;
+        globalThis.window = prevWin;
+    }
 });

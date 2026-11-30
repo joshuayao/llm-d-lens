@@ -22,10 +22,13 @@ import {
     Check,
     ChevronDown,
     Copy,
+    Cpu,
     Download,
     FileJson,
     FileText,
     GitCompareArrows,
+    Maximize2,
+    Minimize2,
     RefreshCw,
     Search,
     Send,
@@ -63,16 +66,21 @@ import { getDeploymentExecutions } from '../../optimization';
 import {
     RUNNING_STATUSES,
     STOPPABLE_STATUSES,
+    VIRTUAL_NIC_RE,
     arrayFrom,
     backendOptionLabel,
     backendOptionValue,
+    buildHardwareTopologyModel,
     deriveLegacyTelemetryFromTask,
     displayName,
     formatBytes,
     formatCount,
+    formatDecimal,
     formatDuration,
     formatNumber,
+    isFiniteMetricValue,
     numberAt,
+    resolvePostRunTabNavigation,
     scenarioDisplayName,
     taskBackend,
     taskDataset,
@@ -88,7 +96,8 @@ import {
 } from '../model/client';
 import { BottlenecksTab } from './Simulation/BottlenecksTab';
 import { ConfigurationGroup, formatTaskPacing } from './Simulation/ConfigurationGroup';
-import { HardwareTab, sanitizeEndpointUrl } from './Simulation/HardwareTab';
+import { DataTransferTab } from './Simulation/DataTransferTab';
+import { HardwareTab, resolveHardwareSummary, sanitizeEndpointUrl } from './Simulation/HardwareTab';
 import { JsonBlock } from './Simulation/JsonBlock';
 import {
     ErrorInspectorModal,
@@ -105,14 +114,23 @@ import { WorkloadTab } from './Simulation/WorkloadTab';
 
 const POST_RUN_TABS = [
     { key: 'overview', label: 'Overview' },
-    { key: 'workload', label: 'Workload' },
     { key: 'bottlenecks', label: 'Bottlenecks' },
     { key: 'serving', label: 'Serving' },
+    { key: 'transfer', label: 'Data Transfer' },
     { key: 'requests', label: 'Requests' },
     { key: 'system', label: 'System' },
+    { key: 'workload', label: 'Workload' },
     { key: 'hardware', label: 'Hardware' },
     { key: 'logs', label: 'Logs & Configuration' },
 ];
+
+const COMPUTING_TASK_STATUSES = new Set([
+    'post_processing',
+    'collecting_telemetry',
+    'finalizing',
+    'generating_report',
+    'computing',
+]);
 
 const STANDARD_ARTIFACT_KINDS = [
     {
@@ -276,9 +294,15 @@ export function LogsAndConfigTab({
     artifactDownloadError,
     onDownloadArtifact,
     artifactsHubRef,
+    computing = false,
+    telemetryLoading = false,
 }) {
+    const isComputing = Boolean(computing || telemetryLoading);
     const [logQuery, setLogQuery] = useState('');
     const [errorsOnly, setErrorsOnly] = useState(false);
+    const [autoScrollLogs, setAutoScrollLogs] = useState(true);
+    const logScrollRef = useRef(null);
+    const programmaticScrollRef = useRef(false);
     const { copiedValue, copy } = useClipboard(1500);
 
     const resultPayload = task?.result || task?.results || task?.output || null;
@@ -345,6 +369,37 @@ export function LogsAndConfigTab({
         () => filteredLogs.map((entry) => entry.text).join('\n'),
         [filteredLogs],
     );
+
+    useEffect(() => {
+        if (!autoScrollLogs) return;
+        const el = logScrollRef.current;
+        if (!el) return;
+        programmaticScrollRef.current = true;
+        el.scrollTop = el.scrollHeight ?? 0;
+        const rafId = typeof window !== 'undefined' && typeof window.requestAnimationFrame === 'function'
+            ? window.requestAnimationFrame(() => {
+                programmaticScrollRef.current = false;
+            })
+            : null;
+        if (rafId === null) {
+            programmaticScrollRef.current = false;
+        }
+        return () => {
+            if (rafId !== null && typeof window !== 'undefined' && typeof window.cancelAnimationFrame === 'function') {
+                window.cancelAnimationFrame(rafId);
+            }
+            programmaticScrollRef.current = false;
+        };
+    }, [autoScrollLogs, allLogsText, filteredLogs.length, isComputing]);
+
+    const handleLogScroll = useCallback((event) => {
+        if (programmaticScrollRef.current || !autoScrollLogs) return;
+        const el = event.currentTarget;
+        if (!el || !el.scrollHeight || el.scrollHeight <= el.clientHeight) return;
+        if (el.scrollHeight - el.scrollTop - el.clientHeight > 32) {
+            setAutoScrollLogs(false);
+        }
+    }, [autoScrollLogs]);
 
     const artifactRows = useMemo(() => {
         const byKind = new Map();
@@ -492,8 +547,15 @@ export function LogsAndConfigTab({
             <Panel
                 title="Task & Runner Logs"
                 help="Combined task lifecycle events and runner stdout/stderr log lines. Filter by keyword or restrict to warnings and HTTP/runtime errors."
+                computing={isComputing}
+                computingLabel="Collecting runner logs…"
                 actions={(
-                    <div className="flex items-center gap-2">
+                    <div className="flex flex-wrap items-center gap-3">
+                        <Checkbox
+                            checked={autoScrollLogs}
+                            onChange={(event) => setAutoScrollLogs(event.target.checked)}
+                            label="Auto-scroll"
+                        />
                         <Badge tone="neutral" size="xs">{formatCount(filteredLogs.length)} lines</Badge>
                         {allLogsText && (
                             <Button variant="ghost" size="xs" onClick={() => void copy(allLogsText)}>
@@ -523,7 +585,13 @@ export function LogsAndConfigTab({
                         />
                     </div>
                     {filteredLogs.length > 0 ? (
-                        <div className="max-h-80 overflow-auto rounded-lg border border-theme-border bg-theme-bg p-3 font-mono text-[11px] leading-relaxed text-theme-text">
+                        <div
+                            ref={logScrollRef}
+                            role="log"
+                            aria-label="Task and runner logs"
+                            onScroll={handleLogScroll}
+                            className="max-h-80 overflow-auto rounded-lg border border-theme-border bg-theme-bg p-3 font-mono text-[11px] leading-relaxed text-theme-text"
+                        >
                             {filteredLogs.map((entry, index) => (
                                 <div
                                     key={`${index}-${entry.text.slice(0, 24)}`}
@@ -537,6 +605,8 @@ export function LogsAndConfigTab({
                                 </div>
                             ))}
                         </div>
+                    ) : isComputing && !rawLogs.length ? (
+                        <div className="min-h-[160px]" />
                     ) : (
                         <p className="py-8 text-center text-xs text-theme-muted">
                             {rawLogs.length ? 'No log lines match the search filter.' : 'No task log entries were recorded.'}
@@ -638,12 +708,54 @@ function getAskAiStorage(storage) {
     }
 }
 
+function normalizeBottleneckField(value) {
+    return typeof value === 'string' ? value.trim().toLowerCase() : '';
+}
+
+// eslint-disable-next-line react-refresh/only-export-components
+export function isSameBottleneckFinding(ctxA, ctxB) {
+    if (!ctxA || typeof ctxA !== 'object' || !ctxB || typeof ctxB !== 'object') {
+        return false;
+    }
+    const codeA = normalizeBottleneckField(ctxA.code);
+    const codeB = normalizeBottleneckField(ctxB.code);
+    const roleA = normalizeBottleneckField(ctxA.role);
+    const roleB = normalizeBottleneckField(ctxB.role);
+    if (codeA && codeB) {
+        return codeA === codeB && roleA === roleB;
+    }
+    const titleA = normalizeBottleneckField(ctxA.title);
+    const titleB = normalizeBottleneckField(ctxB.title);
+    if (!titleA || !titleB) return false;
+    return titleA === titleB && roleA === roleB;
+}
+
+function normalizeBottleneckContext(context) {
+    if (!context || typeof context !== 'object') return null;
+    const title = typeof context.title === 'string' ? context.title.trim() : '';
+    const code = typeof context.code === 'string' ? context.code.trim() : '';
+    const severity = typeof context.severity === 'string' ? context.severity.trim() : '';
+    const category = typeof context.category === 'string' ? context.category.trim() : '';
+    const role = typeof context.role === 'string' ? context.role.trim() : '';
+    if (!title && !code) return null;
+    return {
+        ...(title ? { title } : {}),
+        ...(code ? { code } : {}),
+        ...(severity ? { severity } : {}),
+        ...(category ? { category } : {}),
+        ...(role ? { role } : {}),
+    };
+}
+
 function normalizeAskAiMessage(message) {
     if (!message || typeof message !== 'object') return null;
     if (message.role !== 'user' && message.role !== 'assistant') return null;
     if (typeof message.content !== 'string' || message.content.length === 0) return null;
     if (message.role === 'user') {
-        return { role: 'user', content: message.content };
+        const bottleneckContext = normalizeBottleneckContext(message.bottleneckContext);
+        return bottleneckContext
+            ? { role: 'user', content: message.content, bottleneckContext }
+            : { role: 'user', content: message.content };
     }
     return {
         role: 'assistant',
@@ -782,6 +894,392 @@ export function clearSavedAskAiAnalysis(taskId, storage) {
 }
 
 const MAX_HANDOFF_PROMPT_CHARS = 3900;
+const MAX_BOTTLENECK_PROMPT_CHARS = 4000;
+
+function bottleneckSeverityTone(severity) {
+    const normalized = String(severity || '').toLowerCase();
+    if (normalized === 'critical' || normalized === 'crit' || normalized === 'high') return 'danger';
+    if (normalized === 'warning' || normalized === 'warn' || normalized === 'medium') return 'warning';
+    if (normalized === 'healthy' || normalized === 'ok') return 'success';
+    return 'info';
+}
+
+function extractDeviceClassLabel(deviceClasses) {
+    if (!deviceClasses) return null;
+    const entries = Array.isArray(deviceClasses)
+        ? deviceClasses
+        : (typeof deviceClasses === 'object' ? Object.values(deviceClasses) : []);
+    for (const entry of entries) {
+        if (typeof entry === 'string') {
+            const label = nonEmptyHardwareText(entry);
+            if (label) return label;
+            continue;
+        }
+        if (entry && typeof entry === 'object') {
+            const label = nonEmptyHardwareText(entry.metric_group)
+                || nonEmptyHardwareText(entry.unit)
+                || nonEmptyHardwareText(entry.label)
+                || nonEmptyHardwareText(entry.short_label)
+                || nonEmptyHardwareText(entry.name)
+                || nonEmptyHardwareText(entry.id);
+            if (label) return label;
+        }
+    }
+    return null;
+}
+
+function formatPcieSpec(linkGen, lanes) {
+    const gen = isFiniteMetricValue(linkGen) && Number(linkGen) > 0 ? Math.round(Number(linkGen)) : null;
+    const width = isFiniteMetricValue(lanes) && Number(lanes) > 0 ? Math.round(Number(lanes)) : null;
+    if (gen !== null && width !== null) return `Gen${gen} ×${width}`;
+    if (gen !== null) return `Gen${gen}`;
+    if (width !== null) return `×${width}`;
+    return null;
+}
+
+function formatNicSpeedGbps(speedGbps) {
+    if (!isFiniteMetricValue(speedGbps) || Number(speedGbps) <= 0) return null;
+    return `${formatDecimal(Number(speedGbps)).replace(/\.00$/, '')}GbE`;
+}
+
+function formatKvTierBrief(tierDisplay) {
+    if (!tierDisplay) return null;
+    if (isFiniteMetricValue(tierDisplay.bytes) && Number(tierDisplay.bytes) > 0) {
+        return formatBytes(Number(tierDisplay.bytes));
+    }
+    if (isFiniteMetricValue(tierDisplay.tokens) && Number(tierDisplay.tokens) > 0) {
+        return `${formatCount(Number(tierDisplay.tokens))} tokens`;
+    }
+    if (tierDisplay.configured) return 'Active';
+    if (tierDisplay.explicitDisabled) return 'Disabled (0 B)';
+    return null;
+}
+
+// eslint-disable-next-line react-refresh/only-export-components
+export function summarizeAskAiHardwareContext(telemetry, task = null) {
+    const serverTelemetry = telemetry?.server_telemetry && typeof telemetry.server_telemetry === 'object'
+        ? telemetry.server_telemetry
+        : null;
+    const runManifest = telemetry?.run_manifest && typeof telemetry.run_manifest === 'object'
+        ? telemetry.run_manifest
+        : null;
+    const hwProfiles = Array.isArray(serverTelemetry?.hardware_profiles)
+        ? serverTelemetry.hardware_profiles
+        : [];
+    const hwProfile = serverTelemetry?.hardware_profile ?? hwProfiles[0] ?? runManifest?.hardware_profile ?? null;
+
+    const accelLabel = nonEmptyHardwareText(hwProfile?.ui?.labels?.metric_group)
+        || nonEmptyHardwareText(hwProfile?.metric_group)
+        || extractDeviceClassLabel(hwProfile?.device_classes)
+        || hwProfiles.map((profile) => extractDeviceClassLabel(profile?.device_classes)).find(Boolean)
+        || extractDeviceClassLabel(serverTelemetry?.device_classes)
+        || nonEmptyHardwareText(hwProfile?.display_name)
+        || 'Accelerator';
+
+    const hwSummary = telemetry ? resolveHardwareSummary(task, telemetry) : null;
+    const topology = serverTelemetry ? buildHardwareTopologyModel(task, telemetry) : null;
+    const rawPerNode = Array.isArray(serverTelemetry?.per_node)
+        ? serverTelemetry.per_node.filter((row) => row && typeof row === 'object')
+        : [];
+
+    const modelFromSummary = hwSummary?.acceleratorModel && hwSummary.acceleratorModel !== 'Not reported'
+        ? hwSummary.acceleratorModel
+        : null;
+    const modelFromDevices = rawPerNode
+        .flatMap((row) => (Array.isArray(row.devices) ? row.devices : []))
+        .map((dev) => nonEmptyHardwareText(dev?.model))
+        .find(Boolean) || null;
+    const model = modelFromSummary
+        || modelFromDevices
+        || nonEmptyHardwareText(task?.hardware)
+        || null;
+
+    let allocated = isFiniteMetricValue(hwSummary?.totalAlloc) ? Math.round(Number(hwSummary.totalAlloc)) : null;
+    let capacity = isFiniteMetricValue(hwSummary?.totalAccelCap)
+        ? Math.round(Number(hwSummary.totalAccelCap))
+        : (isFiniteMetricValue(hwSummary?.totalAccelAllocatable)
+            ? Math.round(Number(hwSummary.totalAccelAllocatable))
+            : null);
+
+    if ((allocated === null || capacity === null) && topology?.available && Array.isArray(topology.groups)) {
+        const topoAlloc = topology.groups.reduce((sum, group) => sum + ((group.count || 1) * (group.allocatedAccel || 0)), 0);
+        const topoCap = topology.groups.reduce((sum, group) => sum + ((group.count || 1) * (group.capacityAccel || 0)), 0);
+        if (allocated === null && (topoAlloc > 0 || topoCap > 0)) allocated = Math.round(topoAlloc);
+        if (capacity === null && topoCap > 0) capacity = Math.round(topoCap);
+    }
+    const idle = (capacity !== null && allocated !== null && capacity >= allocated)
+        ? capacity - allocated
+        : null;
+
+    let allocBadge = null;
+    if (allocated !== null && capacity !== null && capacity > 0) {
+        allocBadge = `${formatCount(allocated)}/${formatCount(capacity)} ${accelLabel}`;
+    } else if (allocated !== null && allocated > 0) {
+        allocBadge = `${formatCount(allocated)} ${accelLabel}`;
+    } else if (capacity !== null && capacity > 0) {
+        allocBadge = `0/${formatCount(capacity)} ${accelLabel}`;
+    }
+
+    const pcieSpecs = [];
+    const seenPcie = new Set();
+    for (const row of rawPerNode) {
+        const rowSpec = formatPcieSpec(row.pci_link_gen, row.pci_lanes);
+        if (rowSpec && !seenPcie.has(rowSpec)) {
+            seenPcie.add(rowSpec);
+            pcieSpecs.push(rowSpec);
+        }
+        const devices = Array.isArray(row.devices) ? row.devices : [];
+        for (const dev of devices) {
+            const devSpec = formatPcieSpec(dev?.pci_link_gen, dev?.pci_lanes);
+            if (devSpec && !seenPcie.has(devSpec)) {
+                seenPcie.add(devSpec);
+                pcieSpecs.push(devSpec);
+            }
+        }
+    }
+    const pcieBadge = pcieSpecs.length > 0 ? pcieSpecs.slice(0, 2).join(', ') : null;
+
+    const realNics = [];
+    const seenNicKeys = new Set();
+    const recordNic = (nic) => {
+        if (!nic) return;
+        const device = nonEmptyHardwareText(nic.displayDevice || nic.device || nic.name || nic.interface);
+        if (!device || VIRTUAL_NIC_RE.test(device)) return;
+        if (nic.up === false || String(nic.operstate || '').trim().toLowerCase() === 'down') return;
+        const isRdma = Boolean(nic.isRdma ?? nic.rdma === true);
+        const speedBytes = isFiniteMetricValue(nic.speed_bytes) && Number(nic.speed_bytes) > 0 ? Number(nic.speed_bytes) : null;
+        const speedGbps = isFiniteMetricValue(nic.speedGbps ?? nic.speed_gbps) && Number(nic.speedGbps ?? nic.speed_gbps) > 0
+            ? Number(nic.speedGbps ?? nic.speed_gbps)
+            : (speedBytes !== null ? (speedBytes * 8) / 1e9 : null);
+        const key = `${device}:${isRdma ? 'rdma' : 'tcp'}:${speedGbps ?? ''}`;
+        if (seenNicKeys.has(key)) return;
+        seenNicKeys.add(key);
+        realNics.push({ device, isRdma, speedGbps });
+    };
+
+    if (topology?.available && Array.isArray(topology.groups)) {
+        for (const group of topology.groups) {
+            for (const nic of group.activeNics || []) {
+                if (!nic?.synthetic) recordNic(nic);
+            }
+        }
+    }
+    for (const row of rawPerNode) {
+        if (!Array.isArray(row.network_interfaces)) continue;
+        for (const nic of row.network_interfaces) {
+            if (nic && typeof nic === 'object') recordNic(nic);
+        }
+    }
+
+    const hasSignalTransport = Boolean(
+        telemetry?.forensics?.nixl_bandwidth?.transport_signal?.classification
+        || topology?.transport?.hasActiveRdmaCounters,
+    );
+    const hasRdmaNic = realNics.some((nic) => nic.isRdma);
+    const hasTcpNic = realNics.some((nic) => !nic.isRdma);
+    let transportTag = null;
+    if (hasRdmaNic && hasTcpNic && topology?.transport?.mode === 'mixed') {
+        transportTag = 'Mixed';
+    } else if (hasRdmaNic) {
+        transportTag = 'RDMA';
+    } else if (realNics.length > 0) {
+        transportTag = topology?.transport?.shortLabel || 'TCP';
+    } else if (hasSignalTransport) {
+        transportTag = topology?.transport?.shortLabel || null;
+    }
+
+    const speedValues = realNics
+        .map((nic) => nic.speedGbps)
+        .filter((val) => val !== null && Number.isFinite(val));
+    const maxSpeedLabel = speedValues.length > 0 ? formatNicSpeedGbps(Math.max(...speedValues)) : null;
+    const networkBadge = transportTag
+        ? [transportTag, maxSpeedLabel].filter(Boolean).join(' ')
+        : null;
+
+    const deviceMemBytes = isFiniteMetricValue(hwSummary?.totalDeviceMemBytes) && Number(hwSummary.totalDeviceMemBytes) > 0
+        ? Number(hwSummary.totalDeviceMemBytes)
+        : null;
+    const deviceMemText = deviceMemBytes !== null
+        ? (
+            hwSummary?.uniformDeviceMemCount > 0
+                ? `${formatCount(hwSummary.uniformDeviceMemCount)} × ${formatBytes(deviceMemBytes / hwSummary.uniformDeviceMemCount)} = ${formatBytes(deviceMemBytes)}`
+                : formatBytes(deviceMemBytes)
+        )
+        : null;
+    const hostMemBytes = isFiniteMetricValue(hwSummary?.totalHostMemBytes) && Number(hwSummary.totalHostMemBytes) > 0
+        ? Number(hwSummary.totalHostMemBytes)
+        : null;
+    const hostMemText = hostMemBytes !== null ? formatBytes(hostMemBytes) : null;
+
+    const cache = hwSummary?.cacheHierarchy || null;
+    const hbmKvParts = [];
+    if (cache?.hbmBytes) hbmKvParts.push(formatBytes(cache.hbmBytes));
+    if (cache?.hbmTokens) hbmKvParts.push(`${formatCount(cache.hbmTokens)} tokens`);
+    const hbmKvText = hbmKvParts.length > 0 ? hbmKvParts.join(' / ') : null;
+    const cpuKvText = formatKvTierBrief(cache?.hostCpuDisplay);
+    const nvmeKvText = formatKvTierBrief(cache?.localStorageDisplay);
+
+    const badgeParts = [model, allocBadge, pcieBadge, networkBadge].filter(Boolean);
+    if (badgeParts.length === 0) {
+        if (deviceMemText) badgeParts.push(`VRAM ${deviceMemText}`);
+        if (hostMemText) badgeParts.push(`Host RAM ${hostMemText}`);
+        if (hbmKvText) badgeParts.push(`HBM KV ${hbmKvText}`);
+    }
+    const badgeText = badgeParts.join(' · ');
+
+    const contextLines = [];
+    const accelParts = [];
+    if (model) accelParts.push(model);
+    if (allocBadge) {
+        const idleClause = idle !== null && idle > 0 ? `, ${formatCount(idle)} idle` : '';
+        accelParts.push(`${allocBadge} allocated${idleClause}`);
+    }
+    if (hwSummary?.nodeCount > 0) {
+        accelParts.push(`${formatCount(hwSummary.nodeCount)} ${hwSummary.nodeCount === 1 ? 'node' : 'nodes'}`);
+    }
+    if (accelParts.length > 0) {
+        contextLines.push(`- Accelerator: ${accelParts.join(' · ')}`);
+    }
+
+    const interconnectParts = [];
+    if (pcieSpecs.length > 0) {
+        interconnectParts.push(`PCIe ${pcieSpecs.slice(0, 3).join(', ')}`);
+    }
+    if (realNics.length > 0) {
+        const nicList = realNics
+            .slice(0, 4)
+            .map((nic) => {
+                const spd = formatNicSpeedGbps(nic.speedGbps);
+                return spd ? `${nic.device} (${spd})` : nic.device;
+            })
+            .join(', ');
+        const prefix = topology?.transport?.label || transportTag || 'NICs';
+        interconnectParts.push(`${prefix}: ${nicList}${realNics.length > 4 ? ` +${realNics.length - 4}` : ''}`);
+    } else if (networkBadge) {
+        interconnectParts.push(topology?.transport?.label || networkBadge);
+    }
+    if (interconnectParts.length > 0) {
+        contextLines.push(`- Interconnect & Network: ${interconnectParts.join(' · ')}`);
+    }
+
+    const memoryParts = [];
+    if (deviceMemText) memoryParts.push(`Device Memory ${deviceMemText}`);
+    if (hostMemText) memoryParts.push(`Host RAM ${hostMemText}`);
+    if (hbmKvText) memoryParts.push(`HBM KV ${hbmKvText}`);
+    if (cpuKvText) memoryParts.push(`Host CPU KV Offload ${cpuKvText}`);
+    if (nvmeKvText) memoryParts.push(`Local Storage KV ${nvmeKvText}`);
+    if (memoryParts.length > 0) {
+        contextLines.push(`- Memory & KV Hierarchy: ${memoryParts.join(' · ')}`);
+    }
+
+    const contextBlock = contextLines.length > 0
+        ? `Hardware Context:\n${contextLines.join('\n')}`
+        : '';
+
+    return {
+        hasInventory: Boolean(badgeText || contextBlock),
+        badgeText,
+        accelLabel,
+        model,
+        allocated,
+        capacity,
+        idle,
+        pcieLabel: pcieBadge,
+        networkLabel: networkBadge,
+        contextBlock,
+    };
+}
+
+function resolveHardwareContextBlock(hardwareSummary) {
+    if (!hardwareSummary) return '';
+    if (typeof hardwareSummary === 'string') {
+        const trimmed = hardwareSummary.trim();
+        if (!trimmed) return '';
+        return trimmed.startsWith('Hardware Context:') ? trimmed : `Hardware Context:\n- ${trimmed}`;
+    }
+    if (typeof hardwareSummary === 'object') {
+        const block = nonEmptyHardwareText(hardwareSummary.contextBlock);
+        if (block) return block;
+        const badge = nonEmptyHardwareText(hardwareSummary.badgeText);
+        if (badge) return `Hardware Context:\n- ${badge}`;
+    }
+    return '';
+}
+
+// eslint-disable-next-line react-refresh/only-export-components
+export function buildBottleneckAskAiPrompt(finding, hardwareSummary = null) {
+    const target = finding && typeof finding === 'object' ? finding : {};
+    const title = String(target.title || '').trim()
+        || (target.code ? displayName(target.code) : 'Bottleneck Finding');
+
+    const metadataLines = [
+        'Focus strictly on this single bottleneck finding from this Trace Replayer run:',
+        `- Finding: ${title}`,
+    ];
+    if (target.code) metadataLines.push(`- Code: ${String(target.code).trim()}`);
+    if (target.severity) metadataLines.push(`- Severity: ${displayName(target.severity)}`);
+    if (target.category) metadataLines.push(`- Category: ${displayName(target.category)}`);
+    if (target.role) metadataLines.push(`- Role: ${String(target.role).trim()}`);
+    if (target.stage) metadataLines.push(`- Stage: ${String(target.stage).trim()}`);
+
+    const summaryText = String(target.description || target.summary || '').trim();
+    const evidenceList = Array.isArray(target.evidence) && target.evidence.length > 0
+        ? target.evidence
+        : (target.metric && target.value != null ? [{ metric: target.metric, value: target.value }] : []);
+    const evidenceStrings = evidenceList
+        .map((ev) => {
+            if (typeof ev === 'string') return ev.trim();
+            if (ev && typeof ev === 'object') {
+                const metric = ev.metric != null ? String(ev.metric).trim() : '';
+                const val = ev.value != null ? String(ev.value).trim() : '';
+                if (metric && val) return `${metric}: ${val}`;
+                return metric || val;
+            }
+            return '';
+        })
+        .filter(Boolean);
+    if (evidenceStrings.length === 0 && target.value != null) {
+        const rawValue = String(target.value).trim();
+        if (rawValue) metadataLines.push(`- Observed Value: ${rawValue}`);
+    }
+    const recommendationText = String(target.recommendation || '').trim();
+
+    const detailSections = [];
+    if (summaryText) detailSections.push(`Description: ${summaryText}`);
+    if (evidenceStrings.length > 0) {
+        detailSections.push(`Evidence metrics:\n${evidenceStrings.map((item) => `- ${item}`).join('\n')}`);
+    }
+    if (recommendationText) detailSections.push(`Existing recommendation hint: ${recommendationText}`);
+
+    const hardwareContextBlock = resolveHardwareContextBlock(hardwareSummary);
+    const instructions = [
+        'Please perform a focused root-cause analysis on THIS specific bottleneck only:',
+        '1. Explain the specific root cause of THIS bottleneck in the context of this Trace Replayer run\'s telemetry.',
+        '2. Cross-check supporting and corroborating metrics from the run.',
+        hardwareContextBlock
+            ? '3. Recommend concrete, prioritized tuning or infrastructure actions to resolve THIS bottleneck specifically for this run\'s hardware architecture (accounting for any idle accelerator slots, interconnect, VRAM/host KV memory hierarchy, and strict vendor/profile compatibility).'
+            : '3. Recommend concrete, prioritized tuning or infrastructure actions to resolve THIS bottleneck.',
+    ].join('\n');
+
+    const header = metadataLines.join('\n');
+    const baseSections = [header, hardwareContextBlock].filter(Boolean).join('\n\n');
+    const details = detailSections.join('\n\n');
+    const fullPrompt = [baseSections, details, instructions].filter(Boolean).join('\n\n');
+    if (fullPrompt.length <= MAX_BOTTLENECK_PROMPT_CHARS) {
+        return fullPrompt;
+    }
+
+    const separatorBudget = 4;
+    const reserved = baseSections.length + instructions.length + separatorBudget;
+    const availableForDetails = Math.max(0, MAX_BOTTLENECK_PROMPT_CHARS - reserved);
+    if (availableForDetails <= 3 || !details) {
+        return `${baseSections}\n\n${instructions}`.slice(0, MAX_BOTTLENECK_PROMPT_CHARS);
+    }
+    const clippedDetails = details.length > availableForDetails
+        ? `${details.slice(0, availableForDetails - 3)}...`
+        : details;
+    return `${baseSections}\n\n${clippedDetails}\n\n${instructions}`.slice(0, MAX_BOTTLENECK_PROMPT_CHARS);
+}
 
 function buildAssistantHandoffPrompt({ task, taskId, analysisContent }) {
     const modelName = task?.model_name || 'unknown';
@@ -824,10 +1322,38 @@ function resolveAskAiProviderSelection(items, preferredProviderId, preferredMode
     };
 }
 
-export function AskAiModal({ isOpen, onClose, task, taskId, onNavigate }) {
+function findExistingBottleneckAnswerIndex(messages, targetFinding) {
+    if (!Array.isArray(messages) || messages.length === 0 || !targetFinding) return null;
+    for (let i = messages.length - 1; i >= 0; i -= 1) {
+        const msg = messages[i];
+        if (msg?.role !== 'user' || !msg?.bottleneckContext) continue;
+        if (!isSameBottleneckFinding(msg.bottleneckContext, targetFinding)) continue;
+        const reply = messages[i + 1];
+        if (reply?.role === 'assistant' && typeof reply.content === 'string' && reply.content.trim().length > 0) {
+            return { userIndex: i, assistantIndex: i + 1 };
+        }
+    }
+    return null;
+}
+
+export function AskAiModal({
+    isOpen,
+    onClose,
+    task,
+    taskId,
+    telemetry = null,
+    onNavigate,
+    pendingBottleneckQuery = null,
+    onConsumeBottleneckQuery = null,
+}) {
     const auth = useAuth();
     const canConfigureProviders = auth?.canView ? auth.canView('ai-providers') : true;
     const canOpenAssistant = auth?.canView ? auth.canView('playground') : true;
+
+    const hardwareSummary = useMemo(
+        () => summarizeAskAiHardwareContext(telemetry, task),
+        [telemetry, task],
+    );
 
     const initialSavedRef = useRef(undefined);
     if (initialSavedRef.current === undefined) {
@@ -847,15 +1373,26 @@ export function AskAiModal({ isOpen, onClose, task, taskId, onNavigate }) {
         () => (initialSaved ? (initialSaved.updatedAt || getLatestAssistantTimestamp(initialSaved.messages) || '') : ''),
     );
     const [loading, setLoading] = useState(false);
+    const [loadingMode, setLoadingMode] = useState('');
     const [error, setError] = useState('');
     const [question, setQuestion] = useState('');
+    const [activeBottleneckContext, setActiveBottleneckContext] = useState(null);
+    const [highlightState, setHighlightState] = useState(null);
     const [syncedTaskKey, setSyncedTaskKey] = useState(() => (isOpen ? String(taskId || '') : ''));
+    const [isExpanded, setIsExpanded] = useState(false);
     const { copiedValue, copy } = useClipboard(1500);
 
     const providersAbortRef = useRef(null);
     const analysisAbortRef = useRef(null);
     const analysisRequestIdRef = useRef(0);
     const autoTriggeredTaskRef = useRef(initialSaved?.messages?.length ? taskId : '');
+    const handledBottleneckNonceRef = useRef(null);
+    const loadingRef = useRef(loading);
+    const onConsumeBottleneckQueryRef = useRef(onConsumeBottleneckQuery);
+    onConsumeBottleneckQueryRef.current = onConsumeBottleneckQuery;
+    const pendingBottleneckQueryRef = useRef(pendingBottleneckQuery);
+    pendingBottleneckQueryRef.current = pendingBottleneckQuery;
+    const suppressNextBottomScrollRef = useRef(false);
     const aiProvidersRef = useRef(aiProviders);
     const providersReadyRef = useRef(providersReady);
     const providersRestrictedRef = useRef(providersRestricted);
@@ -865,7 +1402,12 @@ export function AskAiModal({ isOpen, onClose, task, taskId, onNavigate }) {
         providerId: initialSaved?.providerId || '',
         model: initialSaved?.model || '',
     });
+    const messageElRefs = useRef(new Map());
     const messagesEndRef = useRef(null);
+
+    useEffect(() => {
+        loadingRef.current = loading;
+    }, [loading]);
 
     useEffect(() => {
         modelOverrideRef.current = modelOverride;
@@ -878,9 +1420,14 @@ export function AskAiModal({ isOpen, onClose, task, taskId, onNavigate }) {
     useEffect(() => {
         analysisAbortRef.current?.abort();
         analysisRequestIdRef.current += 1;
+        loadingRef.current = false;
         setLoading(false);
+        setLoadingMode('');
         setError('');
         setQuestion('');
+        setActiveBottleneckContext(null);
+        setHighlightState(null);
+        suppressNextBottomScrollRef.current = false;
 
         if (!isOpen) {
             providersReadyRef.current = false;
@@ -1019,14 +1566,40 @@ export function AskAiModal({ isOpen, onClose, task, taskId, onNavigate }) {
 
     useEffect(() => {
         if (!isOpen || messages.length === 0) return;
-        messagesEndRef.current?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+        if (pendingBottleneckQueryRef.current || suppressNextBottomScrollRef.current) {
+            suppressNextBottomScrollRef.current = false;
+            return;
+        }
+        messagesEndRef.current?.scrollIntoView?.({ behavior: 'smooth', block: 'nearest' });
     }, [isOpen, messages.length]);
+
+    useEffect(() => {
+        if (!isOpen || !highlightState) return undefined;
+        const targetEl = messageElRefs.current.get(highlightState.index);
+        targetEl?.scrollIntoView?.({ behavior: 'smooth', block: 'start' });
+        if (typeof window === 'undefined') return undefined;
+        const timer = window.setTimeout(() => {
+            setHighlightState((current) => (current?.token === highlightState.token ? null : current));
+        }, 1800);
+        return () => {
+            window.clearTimeout(timer);
+        };
+    }, [highlightState, isOpen]);
+
+    const pendingBottleneckKey = useMemo(() => {
+        if (!pendingBottleneckQuery || typeof pendingBottleneckQuery !== 'object') return null;
+        if (pendingBottleneckQuery.nonce != null) return `nonce:${pendingBottleneckQuery.nonce}`;
+        return `fallback:${pendingBottleneckQuery.code || ''}:${pendingBottleneckQuery.role || ''}:${pendingBottleneckQuery.title || ''}:${pendingBottleneckQuery.prompt || ''}`;
+    }, [pendingBottleneckQuery]);
 
     const runAnalysis = useCallback(async ({
         questionText = '',
         mode = 'append',
         priorMessages = messagesRef.current,
         clearQuestionInput = false,
+        bottleneckContext = null,
+        replaceAssistantIndex = null,
+        onSuccess = null,
         signal: externalSignal,
     } = {}) => {
         const targetTaskId = taskId;
@@ -1044,6 +1617,7 @@ export function AskAiModal({ isOpen, onClose, task, taskId, onNavigate }) {
         const requestId = ++analysisRequestIdRef.current;
 
         const trimmedQuestion = String(questionText || '').trim();
+        const normalizedBottleneck = normalizeBottleneckContext(bottleneckContext);
         const providerIdSnapshot = selectedProvider?.id || '';
         const modelToUse = (modelOverrideRef.current || selectedProvider?.model || '').trim();
         const formattedHistory = priorMessages
@@ -1058,7 +1632,9 @@ export function AskAiModal({ isOpen, onClose, task, taskId, onNavigate }) {
             ...(formattedHistory.length > 0 ? { messages: formattedHistory } : {}),
         };
 
+        loadingRef.current = true;
         setLoading(true);
+        setLoadingMode(mode);
         setError('');
         try {
             const payload = await analyzeSimulationTaskWithAI(targetTaskId, requestBody, { signal: controller.signal });
@@ -1086,11 +1662,27 @@ export function AskAiModal({ isOpen, onClose, task, taskId, onNavigate }) {
                 nextMessages = lastUserIdx >= 0
                     ? [...current.slice(0, lastUserIdx + 1), assistantMessage]
                     : [assistantMessage];
+            } else if (
+                mode === 'replace-turn'
+                && typeof replaceAssistantIndex === 'number'
+                && replaceAssistantIndex >= 0
+                && replaceAssistantIndex < messagesRef.current.length
+                && messagesRef.current[replaceAssistantIndex]?.role === 'assistant'
+            ) {
+                nextMessages = messagesRef.current.map((item, idx) => (
+                    idx === replaceAssistantIndex ? assistantMessage : item
+                ));
             } else {
                 const current = messagesRef.current;
+                const userMessage = normalizedBottleneck
+                    ? { role: 'user', content: trimmedQuestion, bottleneckContext: normalizedBottleneck }
+                    : { role: 'user', content: trimmedQuestion };
                 nextMessages = trimmedQuestion
-                    ? [...current, { role: 'user', content: trimmedQuestion }, assistantMessage]
+                    ? [...current, userMessage, assistantMessage]
                     : [...current, assistantMessage];
+            }
+            if (mode !== 'replace-turn') {
+                suppressNextBottomScrollRef.current = false;
             }
             messagesRef.current = nextMessages;
             setMessages(nextMessages);
@@ -1108,7 +1700,10 @@ export function AskAiModal({ isOpen, onClose, task, taskId, onNavigate }) {
                 model: assistantMessage.model || modelToUse,
             };
 
-            if (clearQuestionInput) setQuestion('');
+            if (clearQuestionInput) {
+                setQuestion((current) => (current.trim() === trimmedQuestion ? '' : current));
+            }
+            onSuccess?.(nextMessages);
             return true;
         } catch (nextError) {
             if (controller.signal.aborted || nextError?.name === 'AbortError' || requestId !== analysisRequestIdRef.current) {
@@ -1118,7 +1713,9 @@ export function AskAiModal({ isOpen, onClose, task, taskId, onNavigate }) {
             return true;
         } finally {
             if (!controller.signal.aborted && requestId === analysisRequestIdRef.current) {
+                loadingRef.current = false;
                 setLoading(false);
+                setLoadingMode('');
             }
         }
     }, [providersRestricted, selectedProvider, taskId]);
@@ -1126,6 +1723,7 @@ export function AskAiModal({ isOpen, onClose, task, taskId, onNavigate }) {
     useEffect(() => {
         if (!isOpen || !providersReady || providersLoading || providersError) return undefined;
         if (!canAnalyze || !taskId || syncedTaskKey !== String(taskId || '')) return undefined;
+        if (pendingBottleneckQuery || activeBottleneckContext) return undefined;
         if (messages.length > 0 || error || autoTriggeredTaskRef.current === taskId) return undefined;
 
         const controller = new AbortController();
@@ -1146,7 +1744,105 @@ export function AskAiModal({ isOpen, onClose, task, taskId, onNavigate }) {
                 autoTriggeredTaskRef.current = '';
             }
         };
-    }, [canAnalyze, error, isOpen, messages.length, providersError, providersLoading, providersReady, runAnalysis, syncedTaskKey, taskId]);
+    }, [
+        activeBottleneckContext,
+        canAnalyze,
+        error,
+        isOpen,
+        messages.length,
+        pendingBottleneckQuery,
+        providersError,
+        providersLoading,
+        providersReady,
+        runAnalysis,
+        syncedTaskKey,
+        taskId,
+    ]);
+
+    useEffect(() => {
+        if (!isOpen || !pendingBottleneckQuery || !pendingBottleneckKey) return undefined;
+        if (syncedTaskKey !== String(taskId || '')) return undefined;
+        if (handledBottleneckNonceRef.current === pendingBottleneckKey) return undefined;
+
+        const fallbackCode = pendingBottleneckQuery.code || pendingBottleneckQuery.finding?.code || '';
+        const nextContext = normalizeBottleneckContext({
+            title: pendingBottleneckQuery.title
+                || pendingBottleneckQuery.finding?.title
+                || (fallbackCode ? displayName(fallbackCode) : 'Bottleneck Finding'),
+            code: fallbackCode,
+            severity: pendingBottleneckQuery.severity || pendingBottleneckQuery.finding?.severity || '',
+            category: pendingBottleneckQuery.category || pendingBottleneckQuery.finding?.category || '',
+            role: pendingBottleneckQuery.role || pendingBottleneckQuery.finding?.role || '',
+        });
+        const promptText = String(
+            pendingBottleneckQuery.prompt || buildBottleneckAskAiPrompt(pendingBottleneckQuery.finding, hardwareSummary),
+        ).trim().slice(0, MAX_BOTTLENECK_PROMPT_CHARS);
+
+        if (loadingRef.current) {
+            handledBottleneckNonceRef.current = pendingBottleneckKey;
+            if (taskId) {
+                autoTriggeredTaskRef.current = taskId;
+            }
+            // Preserve the in-flight request and its active banner/spinner; only pre-fill the next prompt.
+            setQuestion(promptText);
+            onConsumeBottleneckQueryRef.current?.(pendingBottleneckQuery.nonce);
+            return undefined;
+        }
+
+        const existingMatch = findExistingBottleneckAnswerIndex(
+            messagesRef.current,
+            nextContext || pendingBottleneckQuery.finding,
+        );
+        if (existingMatch !== null) {
+            handledBottleneckNonceRef.current = pendingBottleneckKey;
+            if (taskId) {
+                autoTriggeredTaskRef.current = taskId;
+            }
+            suppressNextBottomScrollRef.current = true;
+            setError('');
+            setActiveBottleneckContext(nextContext);
+            setHighlightState({ index: existingMatch.assistantIndex, token: pendingBottleneckKey });
+            onConsumeBottleneckQueryRef.current?.(pendingBottleneckQuery.nonce);
+            return undefined;
+        }
+
+        if (!providersReady || providersLoading) return undefined;
+
+        handledBottleneckNonceRef.current = pendingBottleneckKey;
+        if (taskId) {
+            autoTriggeredTaskRef.current = taskId;
+        }
+
+        setActiveBottleneckContext(nextContext);
+        setHighlightState(null);
+
+        if (canAnalyze && !providersError && taskId && promptText) {
+            void runAnalysis({
+                questionText: promptText,
+                mode: 'append',
+                priorMessages: messagesRef.current,
+                bottleneckContext: nextContext,
+            });
+            onConsumeBottleneckQueryRef.current?.(pendingBottleneckQuery.nonce);
+            return undefined;
+        }
+
+        setQuestion(promptText);
+        onConsumeBottleneckQueryRef.current?.(pendingBottleneckQuery.nonce);
+        return undefined;
+    }, [
+        canAnalyze,
+        hardwareSummary,
+        isOpen,
+        pendingBottleneckKey,
+        pendingBottleneckQuery,
+        providersError,
+        providersLoading,
+        providersReady,
+        runAnalysis,
+        syncedTaskKey,
+        taskId,
+    ]);
 
     const handleProviderChange = useCallback((event) => {
         const nextId = event.target.value;
@@ -1158,7 +1854,10 @@ export function AskAiModal({ isOpen, onClose, task, taskId, onNavigate }) {
     }, [aiProviders]);
 
     const handleReanalyze = useCallback(() => {
-        if (loading || !canAnalyze) return;
+        if (loading || loadingRef.current || !canAnalyze) return;
+        setActiveBottleneckContext(null);
+        setHighlightState(null);
+        onConsumeBottleneckQueryRef.current?.();
         autoTriggeredTaskRef.current = taskId;
         void runAnalysis({
             questionText: '',
@@ -1167,10 +1866,33 @@ export function AskAiModal({ isOpen, onClose, task, taskId, onNavigate }) {
         });
     }, [canAnalyze, loading, runAnalysis, taskId]);
 
+    const handleRegenerateBottleneckTurn = useCallback((assistantIndex, userMessage) => {
+        if (loading || loadingRef.current || !canAnalyze || !userMessage?.content) return;
+        const bottleneckContext = userMessage.bottleneckContext || null;
+        setActiveBottleneckContext(bottleneckContext);
+        setHighlightState(null);
+        autoTriggeredTaskRef.current = taskId;
+        void runAnalysis({
+            questionText: userMessage.content,
+            mode: 'replace-turn',
+            replaceAssistantIndex: assistantIndex,
+            priorMessages: messagesRef.current.slice(0, Math.max(0, assistantIndex - 1)),
+            bottleneckContext,
+            onSuccess: () => {
+                setHighlightState({ index: assistantIndex, token: `regen:${assistantIndex}:${Date.now()}` });
+            },
+        });
+    }, [canAnalyze, loading, runAnalysis, taskId]);
+
     const handleClearAnalysis = useCallback(() => {
         analysisAbortRef.current?.abort();
         analysisRequestIdRef.current += 1;
+        loadingRef.current = false;
         autoTriggeredTaskRef.current = taskId || '__cleared__';
+        setActiveBottleneckContext(null);
+        setHighlightState(null);
+        suppressNextBottomScrollRef.current = false;
+        onConsumeBottleneckQueryRef.current?.();
         clearSavedAskAiAnalysis(taskId);
         messagesRef.current = [];
         setMessages([]);
@@ -1179,11 +1901,12 @@ export function AskAiModal({ isOpen, onClose, task, taskId, onNavigate }) {
         setError('');
         setQuestion('');
         setLoading(false);
+        setLoadingMode('');
     }, [taskId]);
 
     const handleSendFollowUp = useCallback(() => {
         const trimmed = question.trim();
-        if (!trimmed || loading || !canAnalyze) return;
+        if (!trimmed || loading || loadingRef.current || !canAnalyze) return;
         autoTriggeredTaskRef.current = taskId;
         void runAnalysis({
             questionText: trimmed,
@@ -1215,25 +1938,165 @@ export function AskAiModal({ isOpen, onClose, task, taskId, onNavigate }) {
     const latestContent = latestAssistantMessage?.content || '';
     const isLatestCopied = Boolean(latestContent && copiedValue === latestContent);
     const hasMessages = messages.length > 0;
+    const isReanalyzing = Boolean(hasMessages && loading && loadingMode === 'replace-initial');
+    const highlightedMessageIndex = highlightState?.index ?? null;
+    const messageElements = messages.map((msg, index) => {
+        if (msg.role === 'user') {
+            return (
+                <div
+                    key={`user-${index}`}
+                    data-ask-ai-msg-index={index}
+                    ref={(el) => {
+                        if (el) messageElRefs.current.set(index, el);
+                        else messageElRefs.current.delete(index);
+                    }}
+                    className="ml-auto w-fit max-w-[85%] lg:max-w-2xl rounded-xl border border-sky-500/30 bg-sky-500/10 px-3.5 py-2.5 text-xs text-theme-text"
+                >
+                    <div className="mb-1 text-[10px] font-semibold uppercase tracking-wider text-sky-700 dark:text-sky-300">
+                        {msg.bottleneckContext?.title
+                            ? `Bottleneck · ${msg.bottleneckContext.title}`
+                            : 'Question'}
+                    </div>
+                    <p className="whitespace-pre-wrap break-words leading-relaxed">{msg.content}</p>
+                </div>
+            );
+        }
+        const priorMsg = index > 0 ? messages[index - 1] : null;
+        const turnBottleneckUserMsg = priorMsg?.role === 'user' && priorMsg?.bottleneckContext
+            ? priorMsg
+            : null;
+        const isHighlighted = highlightedMessageIndex === index;
+        return (
+            <article
+                key={`assistant-${index}`}
+                data-ask-ai-msg-index={index}
+                data-ask-ai-highlighted={isHighlighted ? 'true' : undefined}
+                ref={(el) => {
+                    if (el) messageElRefs.current.set(index, el);
+                    else messageElRefs.current.delete(index);
+                }}
+                className={cn(
+                    'w-full min-w-0 rounded-xl border border-theme-border bg-theme-bg/40 p-4 text-sm text-theme-text transition-shadow duration-300',
+                    isHighlighted && 'border-emerald-500/60 bg-emerald-500/5 ring-2 ring-emerald-500/70',
+                )}
+            >
+                <div className="mb-2.5 flex flex-wrap items-center justify-between gap-2 border-b border-theme-border pb-2 text-[11px] text-theme-muted">
+                    <div className="flex flex-wrap items-center gap-1.5">
+                        <Sparkles className="simulation-nav-link h-3.5 w-3.5 text-emerald-500" aria-hidden="true" />
+                        <span className="font-semibold text-theme-text">
+                            {msg.providerName || 'AI Analysis'}
+                        </span>
+                        {msg.model && <Badge tone="neutral" size="xs">{msg.model}</Badge>}
+                        {msg.telemetryScope && (
+                            <Badge tone="brand" size="xs" className="simulation-brand-badge">{msg.telemetryScope}</Badge>
+                        )}
+                    </div>
+                    <div className="flex flex-wrap items-center gap-2">
+                        {turnBottleneckUserMsg && (
+                            <Button
+                                type="button"
+                                variant="ghost"
+                                size="xs"
+                                data-ask-ai-regenerate-turn={index}
+                                aria-label={`Regenerate analysis for ${turnBottleneckUserMsg.bottleneckContext.title || turnBottleneckUserMsg.bottleneckContext.code || 'bottleneck'}`}
+                                disabled={!canAnalyze || loading}
+                                onClick={() => handleRegenerateBottleneckTurn(index, turnBottleneckUserMsg)}
+                            >
+                                <RefreshCw className="h-3 w-3" aria-hidden="true" />
+                                Regenerate
+                            </Button>
+                        )}
+                        {msg.generatedAt && <span>{formatTimestamp(msg.generatedAt)}</span>}
+                    </div>
+                </div>
+                <div className="markdown-body w-full min-w-0 overflow-x-auto text-sm leading-relaxed text-theme-text">
+                    <ReactMarkdown remarkPlugins={[remarkGfm]}>{msg.content || ''}</ReactMarkdown>
+                </div>
+            </article>
+        );
+    });
     const displayAnalyzedAt = savedUpdatedAt || latestAssistantMessage?.generatedAt || '';
-    const showComposerFooter = Boolean(aiProviders.length > 0 || providersRestricted || hasMessages);
+    const showComposerFooter = Boolean(
+        aiProviders.length > 0
+        || providersRestricted
+        || hasMessages
+        || activeBottleneckContext
+        || question.trim(),
+    );
+    const bottleneckContextBanner = activeBottleneckContext ? (
+        <div
+            data-ask-ai-bottleneck-context={activeBottleneckContext.code || activeBottleneckContext.title}
+            className="flex flex-wrap items-center gap-1.5 rounded-lg border border-theme-border bg-theme-card px-3 py-2 text-xs text-theme-text"
+        >
+            <Sparkles className="simulation-nav-link h-3.5 w-3.5 shrink-0 text-emerald-500" aria-hidden="true" />
+            <span className="font-medium text-theme-muted">Focused bottleneck:</span>
+            <span className="font-semibold text-theme-text">{activeBottleneckContext.title}</span>
+            {activeBottleneckContext.severity && (
+                <Badge tone={bottleneckSeverityTone(activeBottleneckContext.severity)} size="xs">
+                    {displayName(activeBottleneckContext.severity)}
+                </Badge>
+            )}
+            {activeBottleneckContext.role && (
+                <Badge tone="neutral" size="xs">
+                    {displayName(activeBottleneckContext.role)}
+                </Badge>
+            )}
+        </div>
+    ) : null;
+    const bottleneckLoadingText = activeBottleneckContext
+        ? `Analyzing bottleneck: ${activeBottleneckContext.title}…`
+        : 'Analyzing telemetry, automated forensics, and serving metrics…';
 
     return (
         <SideDrawer
             isOpen={isOpen}
             onClose={onClose}
-            widthClassName="sm:w-[580px] lg:w-[660px] sm:max-w-[92vw]"
+            className="simulation-postrun-portal transition-[width] duration-200 ease-out motion-reduce:transition-none"
+            widthClassName={
+                isExpanded
+                    ? 'sm:w-[92vw] lg:w-[1280px] 2xl:w-[1440px] sm:max-w-[95vw]'
+                    : 'sm:w-[680px] md:w-[820px] lg:w-[960px] xl:w-[1080px] sm:max-w-[92vw]'
+            }
             closeLabel="Close Ask AI drawer"
-            icon={<Sparkles className="h-4 w-4 text-emerald-500" aria-hidden="true" />}
+            icon={<Sparkles className="simulation-nav-link h-4 w-4 text-emerald-500" aria-hidden="true" />}
             title="Ask AI — Bottleneck Diagnosis & Tuning"
             subtitle={`Task ${taskId}${task?.model_name ? ` · ${task.model_name}` : ''}`}
-            headerMeta={hasMessages && displayAnalyzedAt ? (
+            headerMeta={(hardwareSummary.hasInventory && hardwareSummary.badgeText) || (hasMessages && displayAnalyzedAt) ? (
                 <div className="flex flex-wrap items-center gap-1.5">
-                    <Badge tone="neutral" size="xs">
-                        {`Last analyzed · ${formatTimestamp(displayAnalyzedAt)}`}
-                    </Badge>
+                    {hardwareSummary.hasInventory && hardwareSummary.badgeText && (
+                        <Badge
+                            tone="info"
+                            size="xs"
+                            data-ask-ai-hardware-summary="true"
+                            title={hardwareSummary.contextBlock || hardwareSummary.badgeText}
+                        >
+                            <Cpu className="h-3 w-3 shrink-0" aria-hidden="true" />
+                            <span>{hardwareSummary.badgeText}</span>
+                        </Badge>
+                    )}
+                    {hasMessages && displayAnalyzedAt && (
+                        <Badge tone="neutral" size="xs">
+                            {`Last analyzed · ${formatTimestamp(displayAnalyzedAt)}`}
+                        </Badge>
+                    )}
                 </div>
             ) : null}
+            headerActions={(
+                <Button
+                    type="button"
+                    variant="ghost"
+                    size="icon"
+                    onClick={() => setIsExpanded((prev) => !prev)}
+                    aria-label={isExpanded ? 'Restore default drawer width' : 'Expand Ask AI drawer width'}
+                    aria-pressed={isExpanded}
+                    title={isExpanded ? 'Restore default width' : 'Expand width'}
+                    className="h-8 w-8 text-theme-muted hover:bg-theme-bg hover:text-theme-text"
+                >
+                    {isExpanded
+                        ? <Minimize2 className="h-4 w-4" aria-hidden="true" />
+                        : <Maximize2 className="h-4 w-4" aria-hidden="true" />}
+                </Button>
+            )}
             bodyClassName="flex flex-col overflow-hidden p-0"
             footer={showComposerFooter ? (
                 <div className="space-y-2.5">
@@ -1246,6 +2109,7 @@ export function AskAiModal({ isOpen, onClose, task, taskId, onNavigate }) {
                                 size="xs"
                                 disabled={!canAnalyze || loading}
                                 onClick={() => {
+                                    if (loading || loadingRef.current || !canAnalyze) return;
                                     autoTriggeredTaskRef.current = taskId;
                                     void runAnalysis({
                                         questionText: chip,
@@ -1300,7 +2164,8 @@ export function AskAiModal({ isOpen, onClose, task, taskId, onNavigate }) {
                     </div>
                 </div>
             ) : !hasMessages && providersError ? (
-                <div className="min-h-0 flex-1 overflow-y-auto p-6">
+                <div className="min-h-0 flex-1 space-y-3 overflow-y-auto p-6">
+                    {bottleneckContextBanner}
                     <div role="alert" className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-red-500/30 bg-red-500/10 p-4 text-xs text-red-700 dark:text-red-300">
                         <span className="flex items-center gap-2">
                             <AlertTriangle className="h-4 w-4 shrink-0" />
@@ -1312,7 +2177,8 @@ export function AskAiModal({ isOpen, onClose, task, taskId, onNavigate }) {
                     </div>
                 </div>
             ) : !hasMessages && providersReady && !providersLoading && !providersError && !providersRestricted && aiProviders.length === 0 ? (
-                <div className="min-h-0 flex-1 overflow-y-auto p-6">
+                <div className="min-h-0 flex-1 space-y-4 overflow-y-auto p-6">
+                    {bottleneckContextBanner}
                     <EmptyState
                         icon={<Sparkles className="h-6 w-6" />}
                         title="No External AI Provider configured"
@@ -1334,6 +2200,7 @@ export function AskAiModal({ isOpen, onClose, task, taskId, onNavigate }) {
             ) : (
                 <>
                     <div className="shrink-0 space-y-3 border-b border-theme-border bg-theme-bg/60 px-6 py-4">
+                        {bottleneckContextBanner}
                         {providersError ? (
                             <div role="alert" className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-red-500/30 bg-red-500/10 px-3 py-2 text-xs text-red-700 dark:text-red-300">
                                 <span className="flex items-center gap-2">
@@ -1430,7 +2297,7 @@ export function AskAiModal({ isOpen, onClose, task, taskId, onNavigate }) {
                                     <Badge tone="neutral" size="sm">Default Provider</Badge>
                                 )}
                                 {latestAssistantMessage?.telemetryScope && (
-                                    <Badge tone="brand" size="sm">
+                                    <Badge tone="brand" size="sm" className="simulation-brand-badge">
                                         {`Scope: ${latestAssistantMessage.telemetryScope}`}
                                     </Badge>
                                 )}
@@ -1485,7 +2352,7 @@ export function AskAiModal({ isOpen, onClose, task, taskId, onNavigate }) {
                         </div>
                     </div>
 
-                    <div className="min-h-0 flex-1 space-y-3 overflow-y-auto overscroll-contain px-6 py-4">
+                    <div className="min-h-0 min-w-0 flex-1 space-y-3 overflow-y-auto overscroll-contain px-6 py-4">
                         {error && (
                             <div role="alert" className="flex items-start gap-2 rounded-lg border border-red-500/30 bg-red-500/10 p-3 text-xs text-red-700 dark:text-red-300">
                                 <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
@@ -1496,53 +2363,32 @@ export function AskAiModal({ isOpen, onClose, task, taskId, onNavigate }) {
                         {!hasMessages && loading ? (
                             <div className="flex items-center justify-center gap-2.5 py-12 text-xs text-theme-muted">
                                 <Spinner size="sm" />
-                                <span>Analyzing telemetry, automated forensics, and serving metrics…</span>
+                                <span>{bottleneckLoadingText}</span>
                             </div>
                         ) : !hasMessages ? (
                             <p className="py-12 text-center text-xs text-theme-muted">
                                 Click <strong>Analyze Bottlenecks &amp; Solutions</strong> or choose a quick prompt below to diagnose this simulation run.
                             </p>
+                        ) : isReanalyzing ? (
+                            <Panel
+                                padding="none"
+                                className="border-0 bg-transparent shadow-none"
+                                computing
+                                computingLabel="Analyzing telemetry, automated forensics, and serving metrics…"
+                            >
+                                <div className="min-w-0 space-y-3">{messageElements}</div>
+                            </Panel>
                         ) : (
-                            messages.map((msg, index) => (
-                                msg.role === 'user' ? (
-                                    <div
-                                        key={`user-${index}`}
-                                        className="ml-auto max-w-[85%] rounded-xl border border-sky-500/30 bg-sky-500/10 px-3.5 py-2.5 text-xs text-theme-text"
-                                    >
-                                        <div className="mb-1 text-[10px] font-semibold uppercase tracking-wider text-sky-700 dark:text-sky-300">
-                                            Question
-                                        </div>
-                                        <p className="whitespace-pre-wrap leading-relaxed">{msg.content}</p>
-                                    </div>
-                                ) : (
-                                    <article
-                                        key={`assistant-${index}`}
-                                        className="rounded-xl border border-theme-border bg-theme-bg/40 p-4 text-sm text-theme-text"
-                                    >
-                                        <div className="mb-2.5 flex flex-wrap items-center justify-between gap-2 border-b border-theme-border pb-2 text-[11px] text-theme-muted">
-                                            <div className="flex flex-wrap items-center gap-1.5">
-                                                <Sparkles className="h-3.5 w-3.5 text-emerald-500" aria-hidden="true" />
-                                                <span className="font-semibold text-theme-text">
-                                                    {msg.providerName || 'AI Analysis'}
-                                                </span>
-                                                {msg.model && <Badge tone="neutral" size="xs">{msg.model}</Badge>}
-                                                {msg.telemetryScope && (
-                                                    <Badge tone="brand" size="xs">{msg.telemetryScope}</Badge>
-                                                )}
-                                            </div>
-                                            {msg.generatedAt && <span>{formatTimestamp(msg.generatedAt)}</span>}
-                                        </div>
-                                        <div className="markdown-body text-sm leading-relaxed text-theme-text">
-                                            <ReactMarkdown remarkPlugins={[remarkGfm]}>{msg.content || ''}</ReactMarkdown>
-                                        </div>
-                                    </article>
-                                )
-                            ))
+                            messageElements
                         )}
-                        {hasMessages && loading && (
+                        {hasMessages && loading && !isReanalyzing && (
                             <div className="flex items-center gap-2 rounded-lg border border-theme-border bg-theme-bg/40 px-3 py-2 text-xs text-theme-muted">
                                 <Spinner size="sm" />
-                                <span>Generating response…</span>
+                                <span>
+                                    {activeBottleneckContext
+                                        ? `Analyzing bottleneck: ${activeBottleneckContext.title}…`
+                                        : 'Generating response…'}
+                                </span>
                             </div>
                         )}
                         <div ref={messagesEndRef} />
@@ -1581,19 +2427,49 @@ export default function SimulationTaskDetails({ onNavigate }) {
     const [downloadsMenuOpen, setDownloadsMenuOpen] = useState(false);
     const [errorInspectorFilter, setErrorInspectorFilter] = useState(null);
     const [askAiOpen, setAskAiOpen] = useState(false);
+    const [pendingBottleneckQuery, setPendingBottleneckQuery] = useState(null);
 
+    const bottleneckNonceRef = useRef(0);
     const downloadsMenuRef = useRef(null);
     const artifactsHubRef = useRef(null);
+    const anchorHighlightRef = useRef(null);
+    const anchorHighlightTimerRef = useRef(null);
     const taskRef = useRef(task);
     useEffect(() => {
         taskRef.current = task;
     }, [task]);
 
-    const handleSelectTab = useCallback((tab, anchor = null, options = null) => {
-        setPostTab(tab);
-        setPendingScrollAnchor(anchor || null);
-        setSystemInitialNode(tab === 'system' ? (options?.node || undefined) : undefined);
+    const clearAnchorHighlight = useCallback(() => {
+        if (anchorHighlightTimerRef.current !== null && typeof window !== 'undefined') {
+            window.clearTimeout(anchorHighlightTimerRef.current);
+            anchorHighlightTimerRef.current = null;
+        }
+        const active = anchorHighlightRef.current;
+        if (active?.el && active.addedClasses?.length) {
+            active.el.classList?.remove?.(...active.addedClasses);
+        }
+        anchorHighlightRef.current = null;
     }, []);
+
+    useEffect(() => () => clearAnchorHighlight(), [clearAnchorHighlight]);
+
+    const handleConsumeBottleneckQuery = useCallback((consumedNonce) => {
+        setPendingBottleneckQuery((prev) => {
+            if (!prev) return null;
+            if (consumedNonce == null || prev.nonce === consumedNonce) return null;
+            return prev;
+        });
+    }, []);
+
+    const handleSelectTab = useCallback((tab, anchor = null, options = null) => {
+        const resolved = resolvePostRunTabNavigation(tab, anchor, options?.findingCode ?? null);
+        if (!resolved.anchor) {
+            clearAnchorHighlight();
+        }
+        setPostTab(resolved.tab);
+        setPendingScrollAnchor(resolved.anchor);
+        setSystemInitialNode(resolved.tab === 'system' ? (options?.node || undefined) : undefined);
+    }, [clearAnchorHighlight]);
 
     useEffect(() => {
         if (!pendingScrollAnchor) return undefined;
@@ -1601,12 +2477,26 @@ export default function SimulationTaskDetails({ onNavigate }) {
             setPendingScrollAnchor(null);
             return undefined;
         }
+        const targetId = pendingScrollAnchor;
         const rafId = window.requestAnimationFrame(() => {
-            document.getElementById(pendingScrollAnchor)?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+            const targetEl = document.getElementById(targetId);
+            if (targetEl) {
+                targetEl.scrollIntoView?.({ behavior: 'smooth', block: 'start' });
+                clearAnchorHighlight();
+                const highlightClasses = ['ring-2', 'ring-emerald-500/60', 'rounded-xl', 'transition-shadow'];
+                const addedClasses = targetEl.classList
+                    ? highlightClasses.filter((cls) => !targetEl.classList.contains(cls))
+                    : [];
+                if (addedClasses.length > 0) {
+                    targetEl.classList.add(...addedClasses);
+                }
+                anchorHighlightRef.current = { el: targetEl, addedClasses };
+                anchorHighlightTimerRef.current = window.setTimeout(clearAnchorHighlight, 1500);
+            }
             setPendingScrollAnchor(null);
         });
         return () => window.cancelAnimationFrame?.(rafId);
-    }, [postTab, pendingScrollAnchor]);
+    }, [postTab, pendingScrollAnchor, clearAnchorHighlight]);
 
     const taskId = task?.id || task?.task_id || routeTaskId;
     const taskStatus = String(task?.status || '').toLowerCase();
@@ -1672,6 +2562,7 @@ export default function SimulationTaskDetails({ onNavigate }) {
         setActionError('');
         setArtifactDownloadError('');
         setErrorInspectorFilter(null);
+        setPendingBottleneckQuery(null);
         setAskAiOpen(false);
         void loadTaskDetails();
     }, [loadTaskDetails, routeTaskId]);
@@ -1694,7 +2585,7 @@ export default function SimulationTaskDetails({ onNavigate }) {
 
     usePolling(
         () => loadTaskDetails({ quiet: true }),
-        { intervalMs: 3000, enabled: Boolean(routeTaskId && isRunning) },
+        { intervalMs: 3000, enabled: Boolean(routeTaskId && (isRunning || COMPUTING_TASK_STATUSES.has(taskStatus))) },
     );
 
     useEffect(() => {
@@ -1705,7 +2596,7 @@ export default function SimulationTaskDetails({ onNavigate }) {
         getTaskTelemetry(taskId, { section: 'all' }, { signal: controller.signal })
             .then((payload) => {
                 if (!controller.signal.aborted) {
-                    setTelemetry(payload);
+                    setTelemetry(payload || deriveLegacyTelemetryFromTask(taskRef.current));
                     setTelemetryNotice('');
                 }
             })
@@ -1882,6 +2773,28 @@ export default function SimulationTaskDetails({ onNavigate }) {
         () => resolveTaskHardware(task, effectiveTelemetry),
         [effectiveTelemetry, task],
     );
+    const askAiHardwareSummary = useMemo(
+        () => summarizeAskAiHardwareContext(effectiveTelemetry, task),
+        [effectiveTelemetry, task],
+    );
+    const handleAskAiBottleneck = useCallback((finding) => {
+        if (!finding || typeof finding !== 'object') return;
+        const nonce = ++bottleneckNonceRef.current;
+        const code = finding.code ? String(finding.code).trim() : '';
+        const title = String(finding.title || '').trim()
+            || (code ? displayName(code) : 'Bottleneck Finding');
+        setPendingBottleneckQuery({
+            nonce,
+            finding,
+            title,
+            code,
+            severity: finding.severity ? String(finding.severity).trim() : '',
+            category: finding.category ? String(finding.category).trim() : '',
+            role: finding.role ? String(finding.role).trim() : '',
+            prompt: buildBottleneckAskAiPrompt(finding, askAiHardwareSummary),
+        });
+        setAskAiOpen(true);
+    }, [askAiHardwareSummary]);
     const taskPacing = useMemo(
         () => formatTaskPacing(task, effectiveTelemetry),
         [effectiveTelemetry, task],
@@ -1891,6 +2804,13 @@ export default function SimulationTaskDetails({ onNavigate }) {
         || (effectiveTelemetry?.client_series && Number(effectiveTelemetry.client_series.warmup_seconds || 0) <= 0),
     );
     const resultWarnings = Array.isArray(result?.warnings) ? result.warnings : [];
+    const telemetryComputing = Boolean(
+        telemetryLoading
+        || COMPUTING_TASK_STATUSES.has(taskStatus)
+        || telemetry?.computing
+        || telemetry?.telemetry_status?.computing
+        || (hasTask && !isRunning && telemetry === null && !telemetryNotice),
+    );
 
     return (
         <section className="simulation-details-page flex w-full min-w-0 max-w-none flex-col gap-4 px-4 py-6 text-theme-text sm:px-6 lg:px-8 lg:py-10">
@@ -1925,7 +2845,7 @@ export default function SimulationTaskDetails({ onNavigate }) {
                                             </HelpTooltip>
                                         </span>
                                     )}
-                                    {effectiveTelemetry?.legacy && (
+                                    {!telemetryComputing && effectiveTelemetry?.legacy && (
                                         <span className="inline-flex items-center gap-1">
                                             <Badge tone="neutral" size="xs">Legacy run (client-only)</Badge>
                                             <HelpTooltip label="Legacy run help" align="start" iconSize={12}>
@@ -2026,7 +2946,10 @@ export default function SimulationTaskDetails({ onNavigate }) {
                             <Button
                                 variant="primary"
                                 className="simulation-ask-ai-button"
-                                onClick={() => setAskAiOpen(true)}
+                                onClick={() => {
+                                    setPendingBottleneckQuery(null);
+                                    setAskAiOpen(true);
+                                }}
                             >
                                 <Sparkles className="h-4 w-4" /> Ask AI
                             </Button>
@@ -2113,7 +3036,7 @@ export default function SimulationTaskDetails({ onNavigate }) {
                                         Switches post-run KPIs between Profiling Steady-State (excluding the configured warmup window) and Full Run (all requests from t=0).
                                     </HelpTooltip>
                                 </span>
-                                {profilingFallbackToFull && analysisWindow === 'profiling' && (
+                                {!telemetryComputing && profilingFallbackToFull && analysisWindow === 'profiling' && (
                                     <span className="inline-flex items-center gap-1">
                                         <Badge tone="neutral" size="xs">Full Run window active (warmup 0s)</Badge>
                                         <HelpTooltip label="Full run fallback help" align="start" iconSize={12} formula="Active_Window = [0, End]  (when Warmup_s = 0 or slice empty)">
@@ -2270,6 +3193,7 @@ export default function SimulationTaskDetails({ onNavigate }) {
                             task={task}
                             telemetry={effectiveTelemetry}
                             analysisWindow={analysisWindow}
+                            computing={telemetryComputing}
                             onSelectTab={handleSelectTab}
                             onOpenErrorInspector={(filter = 'all') => setErrorInspectorFilter(filter)}
                         />
@@ -2279,6 +3203,7 @@ export default function SimulationTaskDetails({ onNavigate }) {
                             task={task}
                             telemetry={effectiveTelemetry}
                             analysisWindow={analysisWindow}
+                            computing={telemetryComputing}
                         />
                     )}
                     {postTab === 'bottlenecks' && (
@@ -2286,7 +3211,9 @@ export default function SimulationTaskDetails({ onNavigate }) {
                             task={task}
                             telemetry={effectiveTelemetry}
                             analysisWindow={analysisWindow}
+                            computing={telemetryComputing}
                             onSelectTab={handleSelectTab}
+                            onAskAiBottleneck={handleAskAiBottleneck}
                         />
                     )}
                     {postTab === 'serving' && (
@@ -2294,7 +3221,19 @@ export default function SimulationTaskDetails({ onNavigate }) {
                             task={task}
                             telemetry={effectiveTelemetry}
                             analysisWindow={analysisWindow}
+                            computing={telemetryComputing}
                             scrollAnchor={pendingScrollAnchor}
+                            onSelectTab={handleSelectTab}
+                        />
+                    )}
+                    {postTab === 'transfer' && (
+                        <DataTransferTab
+                            task={task}
+                            telemetry={effectiveTelemetry}
+                            analysisWindow={analysisWindow}
+                            computing={telemetryComputing}
+                            scrollAnchor={pendingScrollAnchor}
+                            onSelectTab={handleSelectTab}
                         />
                     )}
                     {postTab === 'requests' && (
@@ -2302,6 +3241,7 @@ export default function SimulationTaskDetails({ onNavigate }) {
                             task={task}
                             telemetry={effectiveTelemetry}
                             analysisWindow={analysisWindow}
+                            computing={telemetryComputing}
                             onOpenErrorInspector={(filter = 'all') => setErrorInspectorFilter(filter)}
                         />
                     )}
@@ -2310,6 +3250,7 @@ export default function SimulationTaskDetails({ onNavigate }) {
                             task={task}
                             telemetry={effectiveTelemetry}
                             analysisWindow={analysisWindow}
+                            computing={telemetryComputing}
                             initialNode={systemInitialNode}
                         />
                     )}
@@ -2317,6 +3258,7 @@ export default function SimulationTaskDetails({ onNavigate }) {
                         <HardwareTab
                             task={task}
                             telemetry={effectiveTelemetry}
+                            computing={telemetryComputing}
                             onSelectTab={handleSelectTab}
                         />
                     )}
@@ -2325,6 +3267,7 @@ export default function SimulationTaskDetails({ onNavigate }) {
                             task={task}
                             telemetry={effectiveTelemetry}
                             artifacts={artifacts}
+                            computing={telemetryComputing}
                             downloadingArtifact={downloadingArtifact}
                             artifactDownloadError={artifactDownloadError}
                             onDownloadArtifact={downloadArtifact}
@@ -2345,10 +3288,16 @@ export default function SimulationTaskDetails({ onNavigate }) {
 
             <AskAiModal
                 isOpen={askAiOpen}
-                onClose={() => setAskAiOpen(false)}
+                onClose={() => {
+                    setPendingBottleneckQuery(null);
+                    setAskAiOpen(false);
+                }}
                 task={task}
                 taskId={taskId}
+                telemetry={effectiveTelemetry}
                 onNavigate={onNavigate}
+                pendingBottleneckQuery={pendingBottleneckQuery}
+                onConsumeBottleneckQuery={handleConsumeBottleneckQuery}
             />
         </section>
     );

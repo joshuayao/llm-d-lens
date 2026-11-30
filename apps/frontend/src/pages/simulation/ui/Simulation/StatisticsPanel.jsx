@@ -47,15 +47,22 @@ const STATISTIC_HELP = {
     },
 };
 
-export function StatisticsPanel({ title, values, help, helpFormula }) {
+export function StatisticsPanel({
+    title,
+    values,
+    help,
+    helpFormula,
+    computing = false,
+    computingLabel = 'Computing statistics…',
+}) {
     const rows = metricDistribution(values);
     return (
-        <Panel title={title} help={help} helpFormula={helpFormula}>
+        <Panel title={title} help={help} helpFormula={helpFormula} computing={computing} computingLabel={computingLabel}>
             {rows.length ? (
-                <dl className="divide-y divide-slate-800">
+                <dl className="divide-y divide-theme-border dark:divide-slate-800">
                     {rows.map(([label, value]) => (
                         <div key={label} className="flex items-center justify-between py-2 text-xs">
-                            <dt className="flex items-center gap-1 text-slate-500">
+                            <dt className="flex items-center gap-1 text-theme-muted">
                                 <span>{label}</span>
                                 {STATISTIC_HELP[label] && (
                                     <HelpTooltip label={`${label} help`} align="start" iconSize={12}>
@@ -63,11 +70,13 @@ export function StatisticsPanel({ title, values, help, helpFormula }) {
                                     </HelpTooltip>
                                 )}
                             </dt>
-                            <dd className="font-mono font-semibold text-slate-200">{formatMilliseconds(value)}</dd>
+                            <dd className="font-mono font-semibold text-theme-text dark:text-slate-200">{formatMilliseconds(value)}</dd>
                         </div>
                     ))}
                 </dl>
-            ) : <p className="text-xs text-slate-500">No statistics are available yet.</p>}
+            ) : computing ? (
+                <div className="min-h-[160px]" />
+            ) : <p className="text-xs text-theme-muted">No statistics are available yet.</p>}
         </Panel>
     );
 }

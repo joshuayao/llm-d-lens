@@ -278,6 +278,21 @@ def test_render_inference_gateway_requires_authz_port_when_host_is_set():
         )
 
 
+_EXPECTED_ISTIO_CONNECTION_POOL = {
+    "tcp": {
+        "maxConnections": 1024,
+        "connectTimeout": "2s",
+        "tcpKeepalive": {"time": "60s", "interval": "15s", "probes": 4},
+    },
+    "http": {
+        "idleTimeout": "90s",
+        "http1MaxPendingRequests": 1024,
+        "http2MaxRequests": 1024,
+        "maxRequestsPerConnection": 0,
+    },
+}
+
+
 def test_istio_authz_tls_insecure_renders_destination_rule():
     docs = _docs(
         render_inference_gateway(
@@ -293,7 +308,7 @@ def test_istio_authz_tls_insecure_renders_destination_rule():
     assert rule["metadata"]["name"] == "lens-authz-tls"
     assert rule["spec"]["host"] == "lens-authz.lens-gateway.svc.cluster.local"
     assert rule["spec"]["trafficPolicy"]["tls"] == {"mode": "SIMPLE", "insecureSkipVerify": True}
-    assert rule["spec"]["trafficPolicy"]["connectionPool"] == {"http": {"idleTimeout": "90s"}}
+    assert rule["spec"]["trafficPolicy"]["connectionPool"] == _EXPECTED_ISTIO_CONNECTION_POOL
 
 
 def test_istio_authz_tls_verification_is_on_by_default():
@@ -301,7 +316,7 @@ def test_istio_authz_tls_verification_is_on_by_default():
     rule = next(doc for doc in docs if doc["kind"] == "DestinationRule")
     assert rule["metadata"]["name"] == "lens-authz-tls"
     assert rule["spec"]["host"] == "lens-authz.lens-gateway.svc.cluster.local"
-    assert rule["spec"]["trafficPolicy"] == {"connectionPool": {"http": {"idleTimeout": "90s"}}}
+    assert rule["spec"]["trafficPolicy"] == {"connectionPool": _EXPECTED_ISTIO_CONNECTION_POOL}
     assert "tls" not in rule["spec"]["trafficPolicy"]
 
 

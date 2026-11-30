@@ -5,18 +5,33 @@ Design reference: docs/design/model-service-design.md#6-domain-model
 
 from __future__ import annotations
 
+import hashlib
+import os
+import threading
+import time
+from collections import OrderedDict
+from dataclasses import dataclass
+from datetime import UTC, datetime
+
 from llm_d_lens.auth.access import owner_for_create
-from llm_d_lens.auth.contracts import Principal, ResourceRef
+from llm_d_lens.auth.contracts import Principal, ResourceRef, RoleBinding, ScopeType
+from llm_d_lens.auth.permissions import BUILTIN_ROLE_PERMISSIONS, role_self_scoped
 from llm_d_lens.auth.policy import authorize
+from llm_d_lens.auth.service import AuthService
 from llm_d_lens.auth.service import default_service as default_auth_service
 from llm_d_lens.core.exceptions import ForbiddenError, NotFoundError
-from llm_d_lens.db.dao.base import read_only_scope
+from llm_d_lens.db.dao.base import model_authz_epoch, read_only_scope
 from llm_d_lens.db.dao.model_service_group import ModelServiceGroupDao, ModelServiceGroupDaoError
 from llm_d_lens.db.dao.model_service_member import ModelServiceMemberDao, ModelServiceMemberDaoError
 from llm_d_lens.db.dao.usage_record import UsageRecordDao
+from llm_d_lens.db.dao.user import UserDao
+from llm_d_lens.model_service import tokens as tokens_module
 from llm_d_lens.model_service.contracts import (
+    DELEGATED_TOKEN_PREFIX,
     AuthorizeRequest,
     AuthorizeResult,
+    AuthzCandidateMember,
+    AuthzLoadResult,
     GroupCreateRequest,
     GroupPublishRequest,
     GroupUpdateRequest,
@@ -37,10 +52,55 @@ from llm_d_lens.model_service.gateway_ops import invalidate_gateway_capability_c
 from llm_d_lens.model_service.gateway_providers import default_pool_name, qualified_pool_name, split_pool_name
 from llm_d_lens.model_service.selection import select_member
 from llm_d_lens.model_service.targets import ExecutionTarget, ExecutionTargetError, resolve_execution_target
-from llm_d_lens.model_service.tokens import ModelTokenService
+from llm_d_lens.model_service.tokens import ModelTokenService, hash_model_token, verify_delegated_envelope
 from llm_d_lens.model_service.usage_analytics import build_usage_analytics
 
 INFERENCE_PERMISSION = "model-service:inference:use"
+DEFAULT_AUTHZ_CACHE_TTL_SECONDS = 2.0
+DEFAULT_AUTHZ_CACHE_MAX_ENTRIES = 4096
+
+_PendingTouch = tuple[str, datetime, str | None]
+
+
+def _read_authz_cache_ttl() -> float:
+    raw = os.environ.get("LENS_MODEL_AUTHZ_CACHE_TTL_SECONDS")
+    if raw is None or not raw.strip():
+        return DEFAULT_AUTHZ_CACHE_TTL_SECONDS
+    try:
+        return float(raw)
+    except ValueError:
+        return DEFAULT_AUTHZ_CACHE_TTL_SECONDS
+
+
+def _read_authz_cache_max_entries() -> int:
+    raw = os.environ.get("LENS_MODEL_AUTHZ_CACHE_MAX_ENTRIES")
+    if raw is None or not raw.strip():
+        return DEFAULT_AUTHZ_CACHE_MAX_ENTRIES
+    try:
+        return max(0, int(raw))
+    except ValueError:
+        return DEFAULT_AUTHZ_CACHE_MAX_ENTRIES
+
+
+def _as_utc(value: datetime | None) -> datetime | None:
+    if value is None:
+        return None
+    return value.replace(tzinfo=UTC) if value.tzinfo is None else value.astimezone(UTC)
+
+
+@dataclass(frozen=True, slots=True)
+class _CachedAuthzEntry:
+    epoch: int
+    expires_mono: float
+    token_id: str
+    user_id: str
+    user_id_hash: str
+    token_expires_at: datetime | None
+    group_id: str
+    group_name: str
+    model_ref: str
+    selection_policy: str
+    members: tuple[AuthzCandidateMember, ...]
 
 
 class ModelServiceError(Exception):
@@ -68,12 +128,24 @@ class ModelService:
         members: ModelServiceMemberDao | None = None,
         usage: UsageRecordDao | None = None,
         auth_service=None,
+        authz_cache_ttl_seconds: float | None = None,
+        authz_cache_max_entries: int | None = None,
     ) -> None:
         self.tokens = tokens or ModelTokenService()
         self.groups = groups or ModelServiceGroupDao()
         self.members = members or ModelServiceMemberDao()
         self.usage = usage or UsageRecordDao()
         self._auth = auth_service or default_auth_service()
+        self._authz_cache_ttl = (
+            _read_authz_cache_ttl() if authz_cache_ttl_seconds is None else float(authz_cache_ttl_seconds)
+        )
+        self._authz_cache_max_entries = (
+            _read_authz_cache_max_entries() if authz_cache_max_entries is None else max(0, int(authz_cache_max_entries))
+        )
+        self._authz_cache: OrderedDict[tuple[object, ...], _CachedAuthzEntry] = OrderedDict()
+        self._authz_cache_epoch = model_authz_epoch()
+        self._authz_cache_lock = threading.Lock()
+        self._inflight: dict[tuple[object, ...], threading.Event] = {}
 
     # --- groups --------------------------------------------------------------
     def list_groups(self) -> list[ModelServiceGroup]:
@@ -628,7 +700,216 @@ class ModelService:
         self.tokens.touch_if_stale(record, ip=ip)
         return groups
 
+    def _can_use_collapsed_authz_path(self) -> bool:
+        return (
+            type(self._auth) is AuthService
+            and "principal_for" not in self._auth.__dict__
+            and type(self._auth.user_dao) is UserDao
+            and "get" not in self._auth.user_dao.__dict__
+            and type(self.tokens) is ModelTokenService
+            and "validate" not in self.tokens.__dict__
+            and type(self.groups) is ModelServiceGroupDao
+            and "list_active_by_name" not in self.groups.__dict__
+            and type(self.members) is ModelServiceMemberDao
+            and "list_by_group" not in self.members.__dict__
+            and "group_authorized" not in self.__dict__
+            and "authorized_members" not in self.__dict__
+            and "_principal_for_token" not in self.__dict__
+        )
+
+    @staticmethod
+    def _authz_cache_key(
+        *,
+        raw_token: str,
+        model: str,
+        cluster_id: str | None,
+        now: datetime,
+    ) -> tuple[tuple[object, ...], tuple[str | None, str | None, str | None], int | None] | None:
+        if not raw_token or not model:
+            return None
+        if raw_token.startswith(DELEGATED_TOKEN_PREFIX):
+            envelope = verify_delegated_envelope(raw_token, now=now)
+            if envelope is None:
+                return None
+            tid, uid, exp = envelope
+            return ("d", tid, uid, model, cluster_id), (None, tid, uid), exp
+        token_hash = hash_model_token(raw_token)
+        return ("h", token_hash, model, cluster_id), (token_hash, None, None), None
+
+    def _lookup_cached_entry_locked(
+        self,
+        cache_key: tuple[object, ...],
+        *,
+        now: datetime,
+        now_mono: float,
+    ) -> _CachedAuthzEntry | None:
+        epoch = model_authz_epoch()
+        if epoch != self._authz_cache_epoch:
+            self._authz_cache.clear()
+            self._authz_cache_epoch = epoch
+            return None
+        entry = self._authz_cache.get(cache_key)
+        if entry is None:
+            return None
+        if entry.epoch != epoch or now_mono >= entry.expires_mono:
+            self._authz_cache.pop(cache_key, None)
+            return None
+        if entry.token_expires_at is not None and now >= entry.token_expires_at:
+            self._authz_cache.pop(cache_key, None)
+            return None
+        self._authz_cache.move_to_end(cache_key)
+        return entry
+
+    def _lookup_cached_entry(self, cache_key: tuple[object, ...], *, now: datetime) -> _CachedAuthzEntry | None:
+        if self._authz_cache_ttl <= 0 or self._authz_cache_max_entries <= 0:
+            return None
+        now_mono = time.monotonic()
+        with self._authz_cache_lock:
+            return self._lookup_cached_entry_locked(cache_key, now=now, now_mono=now_mono)
+
+    def _store_cached_entry(
+        self,
+        cache_key: tuple[object, ...],
+        entry: _CachedAuthzEntry,
+        *,
+        epoch_before: int,
+    ) -> None:
+        if self._authz_cache_ttl <= 0 or self._authz_cache_max_entries <= 0:
+            return
+        with self._authz_cache_lock:
+            current_epoch = model_authz_epoch()
+            if current_epoch != self._authz_cache_epoch:
+                self._authz_cache.clear()
+                self._authz_cache_epoch = current_epoch
+            if current_epoch != epoch_before:
+                return
+            self._authz_cache[cache_key] = entry
+            self._authz_cache.move_to_end(cache_key)
+            while len(self._authz_cache) > self._authz_cache_max_entries:
+                self._authz_cache.popitem(last=False)
+
+    def _finish_from_cached_entry(
+        self,
+        entry: _CachedAuthzEntry,
+        *,
+        now: datetime,
+        client_ip: str | None,
+        defer_touch: bool,
+    ) -> tuple[AuthorizeResult, str, _PendingTouch | None]:
+        selected = select_member(entry.members, entry.selection_policy, user_id=entry.user_id, group_id=entry.group_id)
+        pending_touch: _PendingTouch | None = None
+        if self.tokens.claim_touch(entry.token_id, last_used_at=None, now=now):
+            if defer_touch:
+                pending_touch = (entry.token_id, now, client_ip)
+            else:
+                self.tokens.execute_claimed_touch(entry.token_id, when=now, ip=client_ip)
+        result = AuthorizeResult(
+            user_id=entry.user_id,
+            token_id=entry.token_id,
+            group_id=entry.group_id,
+            group_name=entry.group_name,
+            model_ref=entry.model_ref,
+            cluster_id=selected.cluster_id,
+            execution_id=selected.execution_id,
+            target_namespace=selected.target_namespace,
+            target_service=selected.target_service,
+            target_port=selected.target_port,
+            endpoint_kind=selected.endpoint_kind,
+        )
+        return result, entry.user_id_hash, pending_touch
+
+    @staticmethod
+    def _principal_from_snapshot(snapshot: AuthzLoadResult) -> Principal:
+        token_user = snapshot.token_user
+        assert token_user is not None
+        role_names: dict[str, str] = {}
+        raw_bindings: list[RoleBinding] = []
+        for binding in snapshot.bindings:
+            name = binding.role_name if binding.role_name is not None else binding.role_id
+            role_names[binding.role_id] = name
+            raw_bindings.append(
+                RoleBinding(
+                    role=name,
+                    scope_type=ScopeType(binding.scope_type),
+                    scope_cluster_id=binding.scope_cluster_id,
+                    scope_resource_type=binding.scope_resource_type,
+                    scope_resource_id=binding.scope_resource_id,
+                )
+            )
+        role_permissions: dict[str, frozenset[str]] = {}
+        for role_id, name in role_names.items():
+            codes = snapshot.role_permissions.get(role_id)
+            if not codes and name in BUILTIN_ROLE_PERMISSIONS:
+                codes = BUILTIN_ROLE_PERMISSIONS[name]
+            role_permissions[name] = frozenset(codes or ())
+        role_scopes = {name: role_self_scoped(name) for name in set(role_names.values())}
+        return Principal(
+            user_id=token_user.user_id,
+            username=token_user.username,
+            bindings=tuple(raw_bindings),
+            role_permissions=role_permissions,
+            role_self_scoped=role_scopes,
+            must_change_password=token_user.must_change_password,
+        )
+
+    def try_authorize_cached(
+        self,
+        *,
+        raw_token: str,
+        model: str,
+        cluster_id: str | None,
+        client_ip: str | None,
+    ) -> tuple[AuthorizeResult, str, _PendingTouch | None] | None:
+        """Non-blocking in-memory Layer B cache fast path for HTTP ``ext_authz``."""
+        if not raw_token or not model or len(model) > 100:
+            return None
+        if self._authz_cache_ttl <= 0 or self._authz_cache_max_entries <= 0:
+            return None
+        if not self._can_use_collapsed_authz_path():
+            return None
+        now = tokens_module.utcnow()
+        resolved = self._authz_cache_key(raw_token=raw_token, model=model, cluster_id=cluster_id, now=now)
+        if resolved is None:
+            return None
+        cache_key, _, _delegated_exp = resolved
+        entry = self._lookup_cached_entry(cache_key, now=now)
+        if entry is None:
+            return None
+        return self._finish_from_cached_entry(entry, now=now, client_ip=client_ip, defer_touch=True)
+
+    @staticmethod
+    def _check_delegated_exp(delegated_exp: int | None, now: datetime) -> None:
+        if delegated_exp is None:
+            return
+        current = _as_utc(now) or now
+        if current.timestamp() >= delegated_exp:
+            raise ModelServiceUnauthorizedError("token is missing, expired or revoked")
+
+    @staticmethod
+    def _model_not_found_error(model: str) -> ModelServiceNotFoundError:
+        display = model if len(model) <= 100 else f"{model[:100]}..."
+        return ModelServiceNotFoundError(f"no model service for '{display}'")
+
+    def authorize_request_for_http(
+        self, request: AuthorizeRequest, *, cluster_id: str | None = None
+    ) -> tuple[AuthorizeResult, str, _PendingTouch | None]:
+        """Authorize a gateway request, deferring any claimed touch for a background task."""
+        return self._authorize_request_impl(request, cluster_id=cluster_id, defer_touch=True)
+
     def authorize_request(self, request: AuthorizeRequest, *, cluster_id: str | None = None) -> AuthorizeResult:
+        result, _user_id_hash, _pending_touch = self._authorize_request_impl(
+            request, cluster_id=cluster_id, defer_touch=False
+        )
+        return result
+
+    def _authorize_request_fallback(
+        self,
+        request: AuthorizeRequest,
+        *,
+        cluster_id: str | None,
+        defer_touch: bool,
+    ) -> tuple[AuthorizeResult, str, _PendingTouch | None]:
+        now = tokens_module.utcnow()
         with read_only_scope():
             token = self.tokens.validate(request.token, ip=request.client_ip, touch=False)
             if token is None:
@@ -637,7 +918,11 @@ class ModelService:
             # A model service is scoped to one cluster, so the request's cluster
             # selects the group. Decision D2: never reveal that a model exists but is
             # forbidden.
-            groups = self.groups.list_active_by_name(request.model, cluster_id=cluster_id)
+            groups = (
+                []
+                if len(request.model) > 100
+                else self.groups.list_active_by_name(request.model, cluster_id=cluster_id)
+            )
             group = None
             candidates: list = []
             for candidate in groups:
@@ -645,11 +930,19 @@ class ModelService:
                 if accessible:
                     group, candidates = candidate, accessible
                     break
-        self.tokens.touch_if_stale(token, ip=request.client_ip)
+        pending_touch: _PendingTouch | None = None
+        if defer_touch and type(self.tokens) is ModelTokenService:
+            if self.tokens.claim_touch(token.id, last_used_at=token.last_used_at, now=now):
+                if group is None:
+                    self.tokens.execute_claimed_touch(token.id, when=now, ip=request.client_ip)
+                else:
+                    pending_touch = (token.id, now, request.client_ip)
+        else:
+            self.tokens.touch_if_stale(token, ip=request.client_ip)
         if group is None:
-            raise ModelServiceNotFoundError(f"no model service for '{request.model}'")
+            raise self._model_not_found_error(request.model)
         selected = select_member(candidates, group.selection_policy, user_id=user.id, group_id=group.id)
-        return AuthorizeResult(
+        result = AuthorizeResult(
             user_id=user.id,
             token_id=token.id,
             group_id=group.id,
@@ -662,6 +955,158 @@ class ModelService:
             target_port=selected.target_port,
             endpoint_kind=selected.endpoint_kind,
         )
+        return result, hashlib.sha256(user.id.encode()).hexdigest()[:32], pending_touch
+
+    def _authorize_request_impl(
+        self,
+        request: AuthorizeRequest,
+        *,
+        cluster_id: str | None,
+        defer_touch: bool,
+    ) -> tuple[AuthorizeResult, str, _PendingTouch | None]:
+        if not self._can_use_collapsed_authz_path():
+            return self._authorize_request_fallback(request, cluster_id=cluster_id, defer_touch=defer_touch)
+
+        now = tokens_module.utcnow()
+        resolved = self._authz_cache_key(
+            raw_token=request.token,
+            model=request.model,
+            cluster_id=cluster_id,
+            now=now,
+        )
+        if resolved is None:
+            raise ModelServiceUnauthorizedError("token is missing, expired or revoked")
+        cache_key, (token_hash, token_id, expected_user_id), delegated_exp = resolved
+
+        use_cache = self._authz_cache_ttl > 0 and self._authz_cache_max_entries > 0 and len(request.model) <= 100
+        is_leader = False
+        flight_event: threading.Event | None = None
+        if use_cache:
+            now_mono = time.monotonic()
+            existing_event: threading.Event | None = None
+            cached_entry: _CachedAuthzEntry | None = None
+            with self._authz_cache_lock:
+                cached_entry = self._lookup_cached_entry_locked(cache_key, now=now, now_mono=now_mono)
+                if cached_entry is None:
+                    existing_event = self._inflight.get(cache_key)
+                    if existing_event is None:
+                        flight_event = threading.Event()
+                        self._inflight[cache_key] = flight_event
+                        is_leader = True
+            if cached_entry is not None:
+                return self._finish_from_cached_entry(
+                    cached_entry, now=now, client_ip=request.client_ip, defer_touch=defer_touch
+                )
+            if not is_leader and existing_event is not None:
+                existing_event.wait(timeout=5.0)
+                now = tokens_module.utcnow()
+                self._check_delegated_exp(delegated_exp, now)
+                entry = self._lookup_cached_entry(cache_key, now=now)
+                if entry is not None:
+                    return self._finish_from_cached_entry(
+                        entry, now=now, client_ip=request.client_ip, defer_touch=defer_touch
+                    )
+
+        try:
+            epoch_before = model_authz_epoch()
+            snapshot = self.groups.load_authz_snapshot(
+                token_hash=token_hash,
+                token_id=token_id,
+                expected_user_id=expected_user_id,
+                model_name=request.model,
+                cluster_id=cluster_id,
+                now=now,
+                include_rbac=True,
+            )
+            token_user = snapshot.token_user
+            if token_user is None:
+                raise ModelServiceUnauthorizedError("token is missing, expired or revoked")
+            if delegated_exp is not None:
+                self._check_delegated_exp(delegated_exp, tokens_module.utcnow())
+
+            claimed = self.tokens.claim_touch(
+                token_user.token_id,
+                last_used_at=token_user.last_used_at,
+                now=now,
+            )
+            if not snapshot.groups:
+                if claimed:
+                    self.tokens.execute_claimed_touch(token_user.token_id, when=now, ip=request.client_ip)
+                raise self._model_not_found_error(request.model)
+
+            principal = self._principal_from_snapshot(snapshot)
+            group = None
+            for candidate in snapshot.groups:
+                resource = ResourceRef(
+                    resource_type="model_service_group",
+                    resource_id=candidate.id,
+                    cluster_id=candidate.cluster_id or "",
+                )
+                if authorize(principal, INFERENCE_PERMISSION, resource=resource).allowed:
+                    group = candidate
+                    break
+            if group is None:
+                if claimed:
+                    self.tokens.execute_claimed_touch(token_user.token_id, when=now, ip=request.client_ip)
+                raise self._model_not_found_error(request.model)
+
+            user_id_hash = hashlib.sha256(token_user.user_id.encode()).hexdigest()[:32]
+            entry = _CachedAuthzEntry(
+                epoch=epoch_before,
+                expires_mono=time.monotonic() + self._authz_cache_ttl,
+                token_id=token_user.token_id,
+                user_id=token_user.user_id,
+                user_id_hash=user_id_hash,
+                token_expires_at=_as_utc(token_user.token_expires_at),
+                group_id=group.id,
+                group_name=group.name,
+                model_ref=group.model_ref,
+                selection_policy=group.selection_policy,
+                members=group.members,
+            )
+            if use_cache:
+                self._store_cached_entry(cache_key, entry, epoch_before=epoch_before)
+
+            if delegated_exp is not None:
+                try:
+                    self._check_delegated_exp(delegated_exp, tokens_module.utcnow())
+                except ModelServiceUnauthorizedError:
+                    if claimed:
+                        self.tokens.release_touch_claim(token_user.token_id, claimed_at=now)
+                    raise
+
+            pending_touch: _PendingTouch | None = (
+                (token_user.token_id, now, request.client_ip) if (claimed and defer_touch) else None
+            )
+            if claimed and not defer_touch:
+                self.tokens.execute_claimed_touch(token_user.token_id, when=now, ip=request.client_ip)
+
+            selected = select_member(
+                group.members,
+                group.selection_policy,
+                user_id=token_user.user_id,
+                group_id=group.id,
+            )
+            result = AuthorizeResult(
+                user_id=token_user.user_id,
+                token_id=token_user.token_id,
+                group_id=group.id,
+                group_name=group.name,
+                model_ref=group.model_ref,
+                cluster_id=selected.cluster_id,
+                execution_id=selected.execution_id,
+                target_namespace=selected.target_namespace,
+                target_service=selected.target_service,
+                target_port=selected.target_port,
+                endpoint_kind=selected.endpoint_kind,
+            )
+            return result, user_id_hash, pending_touch
+        finally:
+            if is_leader and flight_event is not None:
+                with self._authz_cache_lock:
+                    if self._inflight.get(cache_key) is flight_event:
+                        self._inflight.pop(cache_key, None)
+                flight_event.set()
 
     # --- usage ---------------------------------------------------------------
     def usage_analytics(

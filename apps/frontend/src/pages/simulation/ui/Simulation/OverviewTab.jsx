@@ -18,6 +18,7 @@ import {
     AlertTriangle,
     ArrowUpRight,
     Clock3,
+    Cpu,
     Database,
     Gauge,
     Layers,
@@ -41,7 +42,7 @@ import {
 import { cn } from '../../../../shared/lib/cn';
 import {
     Badge,
-    CHART_SERIES,
+    Button,
     ChartContainer,
     ChartLegend,
     ChartTooltip,
@@ -51,18 +52,26 @@ import {
     Panel,
     SectionLabel,
     StatCard,
+    TimeAxisZoomViewport,
     ToggleGroup,
+    computeTimeExtent,
+    useSimulationChartPalette,
+    useTimeAxisZoom,
 } from '../../../../shared/ui';
 import {
+    buildSimulationSectionAlerts,
     displayName,
     formatCount,
-    formatDecimal,
     formatDurationSeconds,
     formatEnergyWh,
     formatMilliseconds,
     formatNumber,
+    formatPostRunTabLabel,
     formatWatts,
     numberAt,
+    resolveCachedInputTokenShare,
+    resolveDeviceMetric,
+    resolvePostRunTabNavigation,
     verdictBadgeProps,
 } from '../../model/presentation';
 
@@ -246,6 +255,18 @@ function firstFinite(...values) {
     return null;
 }
 
+const TPOT_MEAN_PATHS = [
+    'tpot_ms.mean',
+    'tpot_ms.avg',
+    'tpot.mean_ms',
+    'tpot.avg_ms',
+    'tpot.mean',
+    'tpot.avg',
+    'inter_token_latency.avg',
+    'tpot_mean_ms',
+    'tpot_ms',
+];
+
 function windowMetrics(source = {}, fallback = {}) {
     return {
         totalRequests: numberAt(source, ['total_requests', 'request_count', 'requests_total'])
@@ -286,8 +307,8 @@ function windowMetrics(source = {}, fallback = {}) {
             ?? numberAt(fallback, ['tpot_ms.p90', 'tpot.p90_ms', 'tpot.p90', 'tpot_p90_ms']),
         tpotP99: numberAt(source, ['tpot_ms.p99', 'tpot.p99_ms', 'tpot.p99', 'tpot_p99_ms'])
             ?? numberAt(fallback, ['tpot_ms.p99', 'tpot.p99_ms', 'tpot.p99', 'tpot_p99_ms']),
-        tpotMeasuredRatio: numberAt(source, ['tpot.measured_ratio', 'tpot_measured_ratio'])
-            ?? numberAt(fallback, ['tpot.measured_ratio', 'tpot_measured_ratio']),
+        tpotMean: numberAt(source, TPOT_MEAN_PATHS)
+            ?? numberAt(fallback, TPOT_MEAN_PATHS),
     };
 }
 
@@ -320,12 +341,12 @@ function pointRelativeSeconds(point, originMs, fallbackIdx) {
 }
 
 const LATENCY_STAT_DESCRIPTORS = [
-    { key: 'min', label: 'Min', color: CHART_SERIES[0], strokeWidth: 1.25, strokeDasharray: '2 3', strokeOpacity: 0.65 },
-    { key: 'p50', label: 'P50', color: CHART_SERIES[0], strokeWidth: 2, strokeDasharray: undefined, strokeOpacity: 1 },
-    { key: 'mean', label: 'Mean', color: CHART_SERIES[3], strokeWidth: 1.75, strokeDasharray: '6 2', strokeOpacity: 0.95 },
-    { key: 'p90', label: 'P90', color: CHART_SERIES[1], strokeWidth: 1.5, strokeDasharray: '4 3', strokeOpacity: 1 },
-    { key: 'p99', label: 'P99', color: CHART_SERIES[4], strokeWidth: 1.75, strokeDasharray: undefined, strokeOpacity: 0.95 },
-    { key: 'max', label: 'Max', color: CHART_SERIES[4], strokeWidth: 1.25, strokeDasharray: '2 2', strokeOpacity: 0.65 },
+    { key: 'min', label: 'Min', strokeWidth: 1.25, strokeDasharray: '2 3', strokeOpacity: 0.65 },
+    { key: 'p50', label: 'P50', strokeWidth: 2, strokeDasharray: undefined, strokeOpacity: 1 },
+    { key: 'mean', label: 'Mean', strokeWidth: 1.75, strokeDasharray: '6 2', strokeOpacity: 0.95 },
+    { key: 'p90', label: 'P90', strokeWidth: 1.5, strokeDasharray: '4 3', strokeOpacity: 1 },
+    { key: 'p99', label: 'P99', strokeWidth: 1.75, strokeDasharray: undefined, strokeOpacity: 0.95 },
+    { key: 'max', label: 'Max', strokeWidth: 1.25, strokeDasharray: '2 2', strokeOpacity: 0.65 },
 ];
 
 const LATENCY_STAT_OPACITY_BY_KEY = Object.fromEntries(
@@ -345,7 +366,7 @@ const STAT_KEY_ALIASES = {
 
 const COLD_COMPARISON_METRICS = [
     { key: 'ttft', label: 'TTFT', unit: 'ms' },
-    { key: 'tpot', label: 'TPOT', unit: 'ms/tok' },
+    { key: 'tpot', label: 'TPOT', unit: 'ms' },
     { key: 'e2e', label: 'E2E', unit: 'ms' },
 ];
 
@@ -715,6 +736,26 @@ function computeSteadyStateEnergyWh(clientSeries, serverTelemetry, runManifest, 
     return integrated && totalWs > 0 ? totalWs / 3600 : null;
 }
 
+function extractPowerAvgPeak(source, fallbackAvg, fallbackPeak) {
+    const candidates = [
+        source?.gpu_power_watts,
+        source?.xpu_power_watts,
+        source?.power_watts,
+        source?.accelerator_power_watts,
+    ];
+    let avgW = null;
+    let peakW = null;
+    for (const stat of candidates) {
+        if (stat === null || stat === undefined) continue;
+        if (avgW === null) avgW = firstFinite(stat?.mean, stat?.avg, stat);
+        if (peakW === null) peakW = firstFinite(stat?.max, stat?.peak, stat);
+    }
+    return {
+        avgW: firstFinite(avgW, fallbackAvg),
+        peakW: firstFinite(peakW, fallbackPeak),
+    };
+}
+
 function buildPowerBreakdown({
     serverTelemetry,
     clientSeries,
@@ -726,11 +767,15 @@ function buildPowerBreakdown({
 }) {
     const perPod = Array.isArray(serverTelemetry?.per_pod) ? serverTelemetry.per_pod : [];
     const powerRows = [];
+    let rowScope = null;
+    let hasRowAvg = false;
+    let hasRowPeak = false;
+
     for (const pod of perPod) {
-        const powerStat = pod.gpu_power_watts || pod.power_watts || pod.accelerator_power_watts;
-        const avgW = firstFinite(powerStat?.mean, powerStat?.avg, pod.avg_power_watts);
-        const peakW = firstFinite(powerStat?.max, powerStat?.peak, pod.peak_power_watts, avgW);
+        const { avgW, peakW } = extractPowerAvgPeak(pod, pod?.avg_power_watts, pod?.peak_power_watts);
         if (avgW !== null || peakW !== null) {
+            if (avgW !== null) hasRowAvg = true;
+            if (peakW !== null) hasRowPeak = true;
             powerRows.push({
                 name: pod.pod || pod.device || 'Pod',
                 avg_w: avgW ?? 0,
@@ -738,26 +783,60 @@ function buildPowerBreakdown({
             });
         }
     }
+    if (powerRows.length > 0) {
+        rowScope = 'pod';
+    } else {
+        const perNode = Array.isArray(serverTelemetry?.per_node) ? serverTelemetry.per_node : [];
+        for (const node of perNode) {
+            const { avgW, peakW } = extractPowerAvgPeak(node, node?.avg_power_watts, node?.peak_power_watts);
+            if (avgW !== null || peakW !== null) {
+                if (avgW !== null) hasRowAvg = true;
+                if (peakW !== null) hasRowPeak = true;
+                powerRows.push({
+                    name: node.node || 'Node',
+                    avg_w: avgW ?? 0,
+                    peak_w: peakW ?? avgW ?? 0,
+                });
+            }
+        }
+        if (powerRows.length > 0) {
+            rowScope = 'node';
+        }
+    }
 
-    const summaryPower = serverTelemetry?.summary?.gpu_power_watts
-        || serverTelemetry?.summary?.power_watts
-        || serverTelemetry?.summary?.accelerator_power_watts
-        || serverTelemetry?.power_summary
-        || {};
-    const avgPowerW = firstFinite(
+    const summaryPower = extractPowerAvgPeak(serverTelemetry?.summary);
+    const powerSummary = serverTelemetry?.power_summary;
+    let avgPowerW = firstFinite(
         serverTelemetry?.energy?.accelerator_avg_power_watts,
-        summaryPower.mean,
-        summaryPower.avg,
+        summaryPower.avgW,
+        powerSummary?.mean,
+        powerSummary?.avg,
         serverTelemetry?.power?.avg_watts,
         serverTelemetry?.energy?.avg_power_watts,
     );
-    const peakPowerW = firstFinite(
+    let peakPowerW = firstFinite(
         serverTelemetry?.energy?.accelerator_peak_power_watts,
-        summaryPower.max,
-        summaryPower.peak,
+        summaryPower.peakW,
+        powerSummary?.max,
+        powerSummary?.peak,
         serverTelemetry?.power?.peak_watts,
         serverTelemetry?.energy?.peak_power_watts,
     );
+    if (avgPowerW === null && powerRows.length > 0 && hasRowAvg) {
+        avgPowerW = powerRows.reduce((sum, row) => sum + row.avg_w, 0);
+    }
+    if (peakPowerW === null && powerRows.length > 0 && (hasRowPeak || hasRowAvg)) {
+        peakPowerW = powerRows.reduce((sum, row) => sum + row.peak_w, 0);
+    }
+    if (powerRows.length === 0 && (avgPowerW !== null || peakPowerW !== null)) {
+        powerRows.push({
+            name: 'Cluster Total',
+            avg_w: avgPowerW ?? 0,
+            peak_w: peakPowerW ?? avgPowerW ?? 0,
+        });
+        rowScope = 'summary';
+    }
+
     const fullEnergyWh = firstFinite(
         serverTelemetry?.energy?.accelerator_energy_wh,
         serverTelemetry?.energy_wh,
@@ -785,6 +864,7 @@ function buildPowerBreakdown({
 
     return {
         rows: powerRows.slice(0, 12),
+        rowScope,
         avgPowerW,
         peakPowerW,
         totalEnergyWh,
@@ -882,11 +962,6 @@ function sparseDotProp(data, dataKey, color) {
     };
 }
 
-function formatMsPerTok(value) {
-    const formatted = formatMilliseconds(value);
-    return formatted === '—' ? '—' : `${formatted}/tok`;
-}
-
 function filterTooltipRows(payload) {
     if (!Array.isArray(payload)) return [];
     const rows = [];
@@ -910,12 +985,10 @@ function buildTimeSeriesTooltip(unit) {
         return (
             <ChartTooltip title={`Elapsed ${formatNumber(label)} s`}>
                 {rows.map((item) => {
-                    const value = unit === 'ms/tok'
-                        ? formatMsPerTok(item.value)
-                        : unit === 'ms'
-                            ? formatMilliseconds(item.value)
-                            : formatNumber(item.value);
-                    const rowUnit = (unit === 'ms' || unit === 'ms/tok' || value === '—') ? '' : ` ${unit}`;
+                    const value = unit === 'ms'
+                        ? formatMilliseconds(item.value)
+                        : formatNumber(item.value);
+                    const rowUnit = (unit === 'ms' || value === '—') ? '' : ` ${unit}`;
                     const statKey = String(item.dataKey || '').split('_').pop();
                     const rowOpacity = item.strokeOpacity ?? LATENCY_STAT_OPACITY_BY_KEY[statKey] ?? 1;
                     return (
@@ -939,8 +1012,6 @@ function ComparisonLatencyTooltip({ active, payload, label }) {
     const rows = filterTooltipRows(payload);
     if (!rows.length) return null;
     const category = label ?? rows[0]?.payload?.metric ?? '';
-    const metricUnit = rows[0]?.payload?.unit
-        || (String(category).toUpperCase().includes('TPOT') ? 'ms/tok' : 'ms');
     return (
         <ChartTooltip title={String(category)}>
             {rows.map((item) => (
@@ -948,7 +1019,7 @@ function ComparisonLatencyTooltip({ active, payload, label }) {
                     key={item.dataKey}
                     color={item.color}
                     label={item.name}
-                    value={metricUnit === 'ms/tok' ? formatMsPerTok(item.value) : formatMilliseconds(item.value)}
+                    value={formatMilliseconds(item.value)}
                 />
             ))}
         </ChartTooltip>
@@ -977,12 +1048,76 @@ function PowerTooltip({ active, payload, label }) {
 const QpsTooltip = buildTimeSeriesTooltip('req/s');
 const TokTooltip = buildTimeSeriesTooltip('tok/s');
 const LatencyTooltip = buildTimeSeriesTooltip('ms');
-const TpotTooltip = buildTimeSeriesTooltip('ms/tok');
+const TpotTooltip = buildTimeSeriesTooltip('ms');
 const ConcurrencyTooltip = buildTimeSeriesTooltip('req');
 
 const EMPTY_OBJ = {};
 
-export function OverviewTab({ task, telemetry, analysisWindow = 'profiling', onSelectTab, onOpenErrorInspector }) {
+function renderOverviewPhaseOverlays(
+    zoom,
+    warmupEndSeconds,
+    warmupLabel,
+    hasGraceDrain,
+    dispatchDurationSeconds,
+    drainEndSeconds,
+    drainLabel,
+    includeAreas = true,
+) {
+    const warmupArea = includeAreas && warmupEndSeconds > 0 ? zoom.clampArea(0, warmupEndSeconds) : null;
+    const drainArea = includeAreas && hasGraceDrain && drainEndSeconds !== null && drainEndSeconds > dispatchDurationSeconds
+        ? zoom.clampArea(dispatchDurationSeconds, drainEndSeconds)
+        : null;
+    return (
+        <>
+            {warmupArea && (
+                <ReferenceArea x1={warmupArea.x1} x2={warmupArea.x2} fill="var(--text-muted)" fillOpacity={0.08} ifOverflow="hidden" />
+            )}
+            {warmupEndSeconds > 0 && zoom.isLineVisible(warmupEndSeconds) && (
+                <ReferenceLine
+                    x={warmupEndSeconds}
+                    stroke="var(--text-muted)"
+                    strokeDasharray="4 4"
+                    ifOverflow="hidden"
+                    label={warmupLabel}
+                />
+            )}
+            {drainArea && (
+                <ReferenceArea x1={drainArea.x1} x2={drainArea.x2} fill="var(--text-muted)" fillOpacity={0.06} ifOverflow="hidden" />
+            )}
+            {hasGraceDrain && zoom.isLineVisible(dispatchDurationSeconds) && (
+                <ReferenceLine
+                    x={dispatchDurationSeconds}
+                    stroke="var(--text-muted)"
+                    strokeDasharray="4 3"
+                    ifOverflow="hidden"
+                    label={drainLabel}
+                />
+            )}
+        </>
+    );
+}
+
+export function OverviewTab({
+    task,
+    telemetry,
+    analysisWindow = 'profiling',
+    computing = false,
+    telemetryLoading = false,
+    onSelectTab,
+    onOpenErrorInspector,
+}) {
+    const isComputing = Boolean(computing || telemetryLoading);
+    const sectionAlerts = useMemo(
+        () => (isComputing ? {} : buildSimulationSectionAlerts(task, telemetry, analysisWindow)),
+        [isComputing, task, telemetry, analysisWindow],
+    );
+    const palette = useSimulationChartPalette();
+    const chartSeries = palette.series;
+    const lineSeries = palette.lineSeries;
+    const themedLatencyStatDescriptors = useMemo(
+        () => LATENCY_STAT_DESCRIPTORS.map((stat) => ({ ...stat, color: palette.latencyStats[stat.key] })),
+        [palette],
+    );
     const [throughputMode, setThroughputMode] = useState('qps');
     const [latencyMode, setLatencyMode] = useState('ttft');
     const [selectedLatencyStats, setSelectedLatencyStats] = useState(DEFAULT_LATENCY_STATS);
@@ -998,6 +1133,8 @@ export function OverviewTab({ task, telemetry, analysisWindow = 'profiling', onS
         || hwProfile?.metric_group
         || hwProfile?.display_name
         || 'Accelerator';
+    const devicePowerExpr = resolveDeviceMetric(serverTelemetry, 'power');
+    const devicePowerAggExpr = resolveDeviceMetric(serverTelemetry, 'power', { aggregated: true });
 
     const windows = clientSeries.windows ?? forensics.windows ?? EMPTY_OBJ;
     const profilingRaw = windows.profiling ?? clientSeries.summary ?? task?.result?.summary ?? EMPTY_OBJ;
@@ -1027,6 +1164,16 @@ export function OverviewTab({ task, telemetry, analysisWindow = 'profiling', onS
             : verdict.severity === 'healthy'
                 ? 'success'
                 : 'neutral';
+    const activeBottleneckFindings = (Array.isArray(forensics.findings) ? forensics.findings : []).filter((f) => {
+        const sev = String(f?.severity || '').trim().toLowerCase();
+        const code = String(f?.code || '').trim().toLowerCase();
+        return code !== 'healthy' && ['critical', 'crit', 'high', 'warning', 'warn', 'medium'].includes(sev);
+    });
+    const verdictCodeNorm = String(verdict?.code || '').trim().toLowerCase();
+    const verdictSevNorm = String(verdict?.severity || '').trim().toLowerCase();
+    const hasDetectedBottlenecks = activeBottleneckFindings.length > 0
+        || (Boolean(verdictCodeNorm) && verdictCodeNorm !== 'healthy')
+        || ['critical', 'crit', 'high', 'warning', 'warn', 'medium'].includes(verdictSevNorm);
 
     const backendOptions = task?.simulation?.backend_options || task?.backend_options || {};
     const configuredSlos = resolveConfiguredSlos(task, telemetry);
@@ -1120,9 +1267,6 @@ export function OverviewTab({ task, telemetry, analysisWindow = 'profiling', onS
     const drainEndSeconds = hasGraceDrain
         ? (lastSeriesT !== null && lastSeriesT > dispatchDurationSeconds ? Math.min(lastSeriesT, totalDurationSeconds) : totalDurationSeconds)
         : null;
-    const drainSubtitleSuffix = hasGraceDrain
-        ? ` · Drain starts at ${formatDecimal(dispatchDurationSeconds)}s`
-        : '';
     const { warmupLabel, drainLabel } = buildBoundaryLabels({
         timeSeries,
         totalDurationSeconds,
@@ -1131,35 +1275,60 @@ export function OverviewTab({ task, telemetry, analysisWindow = 'profiling', onS
         hasGraceDrain,
     });
 
+    const cachedInputWarmupSeconds = firstFinite(
+        clientSeries.warmup_seconds,
+        windows.warmup?.duration_seconds,
+        backendOptions.warmup_seconds,
+    );
+    const cachedInputDrainSeconds = hasGraceDrain ? Number(dispatchDurationSeconds) : null;
+    const cachedInputInfo = useMemo(
+        () => resolveCachedInputTokenShare({
+            telemetry,
+            forensics,
+            analysisWindow,
+            warmupEndSeconds: cachedInputWarmupSeconds,
+            drainStartSeconds: cachedInputDrainSeconds,
+        }),
+        [telemetry, forensics, analysisWindow, cachedInputWarmupSeconds, cachedInputDrainSeconds],
+    );
+
+    const timeSeriesFullDomain = useMemo(() => computeTimeExtent(timeSeries, 't'), [timeSeries]);
+    const throughputZoom = useTimeAxisZoom({ fullDomain: timeSeriesFullDomain, resetKey: timeSeries });
+    const latencyZoom = useTimeAxisZoom({ fullDomain: timeSeriesFullDomain, resetKey: timeSeries });
+    const concurrencyZoom = useTimeAxisZoom({ fullDomain: timeSeriesFullDomain, resetKey: timeSeries });
+    const throughputChartData = throughputZoom.sliceData(timeSeries, 't');
+    const latencyChartData = latencyZoom.sliceData(timeSeries, 't');
+    const concurrencyChartData = concurrencyZoom.sliceData(timeSeries, 't');
+
     const hasConcurrencyServer = timeSeries.some((p) => p.server_running !== null);
     const hasConcurrencyClient = timeSeries.some((p) => p.client_inflight !== null);
     const configuredConcurrency = resolveConfiguredConcurrency(task, telemetry?.run_manifest);
     const maxObservedConcurrency = useMemo(() => {
         let maxVal = 0;
-        for (const point of timeSeries) {
+        for (const point of concurrencyChartData) {
             if (Number.isFinite(point.client_inflight)) maxVal = Math.max(maxVal, point.client_inflight);
             if (Number.isFinite(point.server_running)) maxVal = Math.max(maxVal, point.server_running);
         }
         return maxVal;
-    }, [timeSeries]);
+    }, [concurrencyChartData]);
     const concurrencyYMax = configuredConcurrency !== null
         ? Math.max(configuredConcurrency + 1, Math.ceil(Math.max(maxObservedConcurrency, configuredConcurrency) * 1.12))
         : null;
     const concurrencyLegendEntries = [
-        ...(hasConcurrencyClient ? [{ label: 'Client In-Flight Requests', color: CHART_SERIES[0] }] : []),
-        ...(hasConcurrencyServer ? [{ label: 'vLLM Running Requests', color: CHART_SERIES[1] }] : []),
+        ...(hasConcurrencyClient ? [{ label: 'Client In-Flight Requests', color: lineSeries[0] }] : []),
+        ...(hasConcurrencyServer ? [{ label: 'vLLM Running Requests', color: lineSeries[1] }] : []),
         ...(configuredConcurrency !== null
-            ? [{ label: `Configured Concurrency (${formatCount(configuredConcurrency)})`, color: CHART_SERIES[2] }]
+            ? [{ label: `Configured Concurrency (${formatCount(configuredConcurrency)})`, color: palette.thresholdStroke, dashed: true }]
             : []),
     ];
 
     const latencySloMs = latencyMode === 'ttft' ? ttftSloMs : latencyMode === 'tpot' ? tpotSloMs : e2eSloMs;
     const latencyLabel = latencyMode === 'ttft' ? 'TTFT' : latencyMode === 'tpot' ? 'TPOT' : 'E2E';
     const availableLatencyStats = useMemo(
-        () => LATENCY_STAT_DESCRIPTORS.filter((stat) =>
+        () => themedLatencyStatDescriptors.filter((stat) =>
             timeSeries.some((pt) => Number.isFinite(pt[`${latencyMode}_${stat.key}`])),
         ),
-        [timeSeries, latencyMode],
+        [timeSeries, latencyMode, themedLatencyStatDescriptors],
     );
     const availableLatencyStatKeys = useMemo(
         () => new Set(availableLatencyStats.map((stat) => stat.key)),
@@ -1186,7 +1355,7 @@ export function OverviewTab({ task, telemetry, analysisWindow = 'profiling', onS
     };
 
     const overviewLatencyYMax = computeOverviewLatencyYMax({
-        timeSeries,
+        timeSeries: latencyChartData,
         latencyMode,
         visibleStats: visibleLatencyStats,
         latencySloMs,
@@ -1195,8 +1364,8 @@ export function OverviewTab({ task, telemetry, analysisWindow = 'profiling', onS
     const showLatencyBand = visibleLatencyStatKeys.has('p50') && visibleLatencyStatKeys.has('p90');
     const visibleLatencyLabels = visibleLatencyStats.map((stat) => stat.label).join(', ');
     const latencySubtitle = showLatencyBand
-        ? `${latencyLabel} ${visibleLatencyLabels} with P50–P90 envelope${drainSubtitleSuffix}`
-        : `${latencyLabel} ${visibleLatencyLabels || 'stats'}${drainSubtitleSuffix}`;
+        ? `${latencyLabel} ${visibleLatencyLabels} with P50–P90 envelope`
+        : `${latencyLabel} ${visibleLatencyLabels || 'stats'}`;
     const latencyLegendEntries = [
         ...visibleLatencyStats.map((stat) => ({
             label: `${latencyLabel} ${stat.label}`,
@@ -1204,17 +1373,13 @@ export function OverviewTab({ task, telemetry, analysisWindow = 'profiling', onS
             opacity: stat.strokeOpacity,
         })),
         ...(latencySloMs !== null
-            ? [{ label: `SLO (${formatMilliseconds(latencySloMs)})`, color: CHART_SERIES[2] }]
+            ? [{ label: `SLO (${formatMilliseconds(latencySloMs)})`, color: palette.thresholdStroke, dashed: true }]
             : []),
     ];
 
     const coldStart = clientSeries.cold_start_comparison || null;
     const coldWindow = coldStart?.warmup ?? coldStart?.cold ?? warmupRaw ?? warmup;
     const steadyWindow = coldStart?.steady_state ?? coldStart?.steady ?? windows.profiling ?? active;
-    const coldStartSourceLabel = coldStart?.note
-        || ((coldStart?.mode === 'auto_10_percent' || coldStart?.mode === 'auto_10pct' || warmupEndSeconds <= 0)
-            ? 'Auto 10% warmup check'
-            : `Configured ${formatDurationSeconds(warmupEndSeconds)} warmup`);
 
     const coldComparisonSeriesByMetric = useMemo(
         () => Object.fromEntries(
@@ -1246,99 +1411,134 @@ export function OverviewTab({ task, telemetry, analysisWindow = 'profiling', onS
         ? (warmup ? `Warmup TTFT P50: ${formatMilliseconds(warmup.ttftP50)}` : null)
         : (full.rps !== null ? `Full Run: ${formatNumber(full.rps, ' req/s')}` : null);
 
+    const powerScopeSubtitle = powerInfo.rowScope === 'pod'
+        ? 'Per-pod average vs peak power (W)'
+        : powerInfo.rowScope === 'node'
+            ? 'Per-node average vs peak power (W)'
+            : powerInfo.rowScope === 'summary'
+                ? 'Cluster total average vs peak power (W)'
+                : 'Profile-driven serving power & trapezoidal energy integration';
+    const powerChartSubtitle = hwProfile?.display_name
+        ? `${hwProfile.display_name} · ${powerScopeSubtitle}`
+        : powerScopeSubtitle;
+
     return (
         <div className="space-y-6">
             {/* Automated Verdict Hero Card */}
-            <Panel tone="soft" className="space-y-4">
+            <Panel
+                id="o-verdict"
+                tone="soft"
+                computing={isComputing}
+                computingLabel="Computing overview metrics…"
+                className={cn('simulation-verdict-hero space-y-4 scroll-mt-16')}
+            >
                 <div className="flex flex-wrap items-start justify-between gap-4">
                     <div className="min-w-0 flex-1 space-y-2">
-                        <div className="flex flex-wrap items-center gap-1.5">
-                            <SectionLabel tone="cyan" className="mb-0">Overview · Automated Verdict</SectionLabel>
-                            <HelpTooltip
-                                label="Automated verdict help"
-                                align="start"
-                                iconSize={13}
-                                formula="Verdict = ArgMaxSeverity(SLO_Attainment, Error_Rate, Queue_Share, KV_Usage, Pod_Skew)"
-                            >
-                                Rule-based bottleneck classification combining client SLO attainment and Prometheus server telemetry. Summarizes the primary limit constraining throughput or tail latency.
-                            </HelpTooltip>
-                            {isFullWindow && (
-                                <Badge tone="info" size="xs">
-                                    Classification: Profiling Steady-State · KPIs: Full Run
-                                </Badge>
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                            <div className="flex flex-wrap items-center gap-1.5">
+                                <SectionLabel tone="cyan" className="mb-0">Overview · Automated Verdict</SectionLabel>
+                                <HelpTooltip
+                                    label="Automated verdict help"
+                                    align="start"
+                                    iconSize={13}
+                                    formula="Verdict = ArgMaxSeverity(SLO_Attainment, Error_Rate, Queue_Share, KV_Usage, Pod_Skew)"
+                                >
+                                    Rule-based bottleneck classification combining client SLO attainment and Prometheus server telemetry. Summarizes the primary limit constraining throughput or tail latency.
+                                </HelpTooltip>
+                                {isFullWindow && (
+                                    <Badge tone="info" size="xs">
+                                        Classification: Profiling Steady-State · KPIs: Full Run
+                                    </Badge>
+                                )}
+                            </div>
+                            {!isComputing && hasDetectedBottlenecks && onSelectTab && (
+                                <Button
+                                    variant="secondary"
+                                    size="xs"
+                                    onClick={() => onSelectTab('bottlenecks', 'b-verdict')}
+                                >
+                                    {activeBottleneckFindings.length > 0
+                                        ? `View Bottlenecks (${activeBottleneckFindings.length})`
+                                        : 'Open Bottlenecks'}
+                                    <ArrowUpRight className="h-3.5 w-3.5" aria-hidden="true" />
+                                </Button>
                             )}
                         </div>
-                        <div className="flex flex-wrap items-center gap-2">
-                            <span className="inline-flex items-center gap-1">
-                                <Badge tone={verdictBadge.tone} size="md">
-                                    {verdictBadge.label}
-                                </Badge>
-                                <HelpTooltip
-                                    label="Dominant limit help"
-                                    align="start"
-                                    iconSize={12}
-                                    formula="Primary_Limit = TopRankedFinding(Bottleneck_Rules) | 'Healthy'"
-                                >
-                                    Dominant bottleneck category identified for this run (for example Healthy, Queueing, KV Pressure, or Capacity Limit) from forensic thresholds.
-                                </HelpTooltip>
-                            </span>
-                            {verdict.severity && (
+                        {!isComputing && (
+                            <div className="flex flex-wrap items-center gap-2">
                                 <span className="inline-flex items-center gap-1">
-                                    <Badge tone={severityTone} size="sm">
-                                        {displayName(verdict.severity)}
+                                    <Badge tone={verdictBadge.tone} size="md">
+                                        {verdictBadge.label}
                                     </Badge>
                                     <HelpTooltip
-                                        label="Verdict severity help"
+                                        label="Dominant limit help"
                                         align="start"
                                         iconSize={12}
-                                        formula="Severity = max_i Severity(Finding_i) ∈ {Healthy, Warning, Critical}"
+                                        formula="Primary_Limit = TopRankedFinding(Bottleneck_Rules) | 'Healthy'"
                                     >
-                                        Overall impact level of the dominant limit (Healthy, Warning, or Critical) based on SLO violations, error rates, and saturation signals.
+                                        Dominant bottleneck category identified for this run (for example Healthy, Queueing, KV Pressure, or Capacity Limit) from forensic thresholds.
                                     </HelpTooltip>
                                 </span>
-                            )}
-                            {isClientOnly && (
-                                <span className="inline-flex items-center gap-1">
-                                    <Badge tone="warning" size="sm">Client-only verdict</Badge>
-                                    <HelpTooltip
-                                        label="Client-only verdict help"
-                                        align="start"
-                                        iconSize={12}
-                                        formula="Scope = 'client_only' iff Server_Telemetry = Unavailable"
-                                    >
-                                        Server-side Prometheus metrics were unavailable, so this verdict relies solely on client benchmark runner timing and error outcomes.
-                                    </HelpTooltip>
-                                </span>
-                            )}
-                            {isPartial && (
-                                <span className="inline-flex items-center gap-1">
-                                    <Badge tone="warning" size="sm">Partial Results</Badge>
-                                    <HelpTooltip
-                                        label="Partial results help"
-                                        align="start"
-                                        iconSize={12}
-                                        formula="Partial iff any Expected_Telemetry_Stream = Missing"
-                                    >
-                                        One or more telemetry artifacts were incomplete or omitted for this run; unaffected metrics remain valid.
-                                    </HelpTooltip>
-                                </span>
-                            )}
-                            {isLegacy && (
-                                <span className="inline-flex items-center gap-1">
-                                    <Badge tone="neutral" size="sm">Legacy run</Badge>
-                                    <HelpTooltip
-                                        label="Legacy run help"
-                                        align="start"
-                                        iconSize={12}
-                                        formula="Legacy iff Per_Bucket_Forensic_Streams = Absent"
-                                    >
-                                        Telemetry was reconstructed from a legacy task summary format without full per-bucket client or cluster forensic streams.
-                                    </HelpTooltip>
-                                </span>
-                            )}
-                        </div>
+                                {verdict.severity && (
+                                    <span className="inline-flex items-center gap-1">
+                                        <Badge tone={severityTone} size="sm">
+                                            {displayName(verdict.severity)}
+                                        </Badge>
+                                        <HelpTooltip
+                                            label="Verdict severity help"
+                                            align="start"
+                                            iconSize={12}
+                                            formula="Severity = max_i Severity(Finding_i) ∈ {Healthy, Warning, Critical}"
+                                        >
+                                            Overall impact level of the dominant limit (Healthy, Warning, or Critical) based on SLO violations, error rates, and saturation signals.
+                                        </HelpTooltip>
+                                    </span>
+                                )}
+                                {isClientOnly && (
+                                    <span className="inline-flex items-center gap-1">
+                                        <Badge tone="warning" size="sm">Client-only verdict</Badge>
+                                        <HelpTooltip
+                                            label="Client-only verdict help"
+                                            align="start"
+                                            iconSize={12}
+                                            formula="Scope = 'client_only' iff Server_Telemetry = Unavailable"
+                                        >
+                                            Server-side Prometheus metrics were unavailable, so this verdict relies solely on client benchmark runner timing and error outcomes.
+                                        </HelpTooltip>
+                                    </span>
+                                )}
+                                {isPartial && (
+                                    <span className="inline-flex items-center gap-1">
+                                        <Badge tone="warning" size="sm">Partial Results</Badge>
+                                        <HelpTooltip
+                                            label="Partial results help"
+                                            align="start"
+                                            iconSize={12}
+                                            formula="Partial iff any Expected_Telemetry_Stream = Missing"
+                                        >
+                                            One or more telemetry artifacts were incomplete or omitted for this run; unaffected metrics remain valid.
+                                        </HelpTooltip>
+                                    </span>
+                                )}
+                                {isLegacy && (
+                                    <span className="inline-flex items-center gap-1">
+                                        <Badge tone="neutral" size="sm">Legacy run</Badge>
+                                        <HelpTooltip
+                                            label="Legacy run help"
+                                            align="start"
+                                            iconSize={12}
+                                            formula="Legacy iff Per_Bucket_Forensic_Streams = Absent"
+                                        >
+                                            Telemetry was reconstructed from a legacy task summary format without full per-bucket client or cluster forensic streams.
+                                        </HelpTooltip>
+                                    </span>
+                                )}
+                            </div>
+                        )}
                         <p className="text-sm leading-relaxed text-theme-text">
-                            {verdict.reason || 'Diagnostic summary derived from recorded trace replay metrics.'}
+                            {isComputing
+                                ? 'Computing overview verdict and SLO summary…'
+                                : (verdict.reason || 'Diagnostic summary derived from recorded trace replay metrics.')}
                         </p>
                     </div>
                     <div className="grid grid-cols-1 gap-3 sm:grid-cols-3 shrink-0">
@@ -1396,6 +1596,8 @@ export function OverviewTab({ task, telemetry, analysisWindow = 'profiling', onS
                                             </span>
                                         </span>
                                     </HelpTooltip>
+                                ) : isComputing ? (
+                                    <span>—</span>
                                 ) : (
                                     <span>No SLOs configured</span>
                                 )}
@@ -1417,7 +1619,7 @@ export function OverviewTab({ task, telemetry, analysisWindow = 'profiling', onS
                                 {verdictThroughputRps !== null ? formatNumber(verdictThroughputRps, ' req/s') : '—'}
                             </div>
                             <div className="mt-0.5 text-[11px] text-theme-muted">
-                                {verdictThroughputHr !== null ? `${formatCount(verdictThroughputHr)} req/hr` : 'Rate unavailable'}
+                                {verdictThroughputHr !== null ? `${formatCount(verdictThroughputHr)} req/hr` : (isComputing ? '—' : 'Rate unavailable')}
                             </div>
                         </div>
                         <div className="rounded-lg border border-theme-border bg-theme-card px-4 py-3">
@@ -1458,18 +1660,45 @@ export function OverviewTab({ task, telemetry, analysisWindow = 'profiling', onS
                         <ul className="grid gap-2 md:grid-cols-2">
                             {evidenceItems.map((item, idx) => {
                                 const text = typeof item === 'string' ? item : (item.text || item.summary || item.message || '');
+                                const isStageBreakdownBullet = typeof item === 'string' && item.startsWith('Stage Breakdown');
+                                const isNixlEvidenceBullet = typeof item === 'string' && item.startsWith('NIXL ');
                                 const pairedFinding = Array.isArray(forensics.findings) ? forensics.findings[idx] : null;
-                                const targetTab = typeof item === 'object'
-                                    ? (item.target_tab ?? item.tab ?? pairedFinding?.tab ?? pairedFinding?.target_tab)
-                                    : (pairedFinding?.tab ?? pairedFinding?.target_tab ?? null);
+                                const pairedFindingCode = isStageBreakdownBullet
+                                    ? null
+                                    : (typeof item === 'object'
+                                        ? (item.finding_code ?? item.code ?? pairedFinding?.code ?? null)
+                                        : (pairedFinding?.code ?? null));
+                                const rawTab = isStageBreakdownBullet
+                                    ? 'serving'
+                                    : (isNixlEvidenceBullet
+                                        ? 'transfer'
+                                        : (typeof item === 'object'
+                                            ? (item.target_tab ?? item.tab ?? pairedFinding?.tab ?? pairedFinding?.target_tab)
+                                            : (pairedFinding?.tab ?? pairedFinding?.target_tab ?? null)));
+                                const rawAnchor = isStageBreakdownBullet
+                                    ? 's-latency'
+                                    : (isNixlEvidenceBullet
+                                        ? 'dt-nixl'
+                                        : (typeof item === 'object'
+                                            ? (item.anchor ?? item.target_anchor ?? pairedFinding?.anchor ?? pairedFinding?.target_anchor ?? null)
+                                            : (pairedFinding?.anchor ?? pairedFinding?.target_anchor ?? null)));
+                                const { tab: targetTab, anchor: targetAnchor } = resolvePostRunTabNavigation(
+                                    rawTab,
+                                    rawAnchor,
+                                    pairedFindingCode,
+                                );
                                 return (
                                     <li key={`${idx}-${targetTab || 'ev'}`}>
                                         <button
                                             type="button"
                                             disabled={!targetTab || !onSelectTab}
-                                            onClick={() => targetTab && onSelectTab?.(targetTab)}
+                                            onClick={() => targetTab && (
+                                                targetAnchor
+                                                    ? onSelectTab?.(targetTab, targetAnchor, { findingCode: pairedFindingCode })
+                                                    : onSelectTab?.(targetTab, null, { findingCode: pairedFindingCode })
+                                            )}
                                             className={cn(
-                                                'flex w-full items-start justify-between gap-3 rounded-lg border border-theme-border bg-theme-card px-3 py-2.5 text-left text-xs transition-colors',
+                                                'simulation-evidence-card flex w-full items-start justify-between gap-3 rounded-lg border border-theme-border bg-theme-card px-3 py-2.5 text-left text-xs transition-colors',
                                                 targetTab && onSelectTab
                                                     ? 'cursor-pointer hover:border-emerald-500/50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-500/50'
                                                     : 'cursor-default',
@@ -1477,8 +1706,8 @@ export function OverviewTab({ task, telemetry, analysisWindow = 'profiling', onS
                                         >
                                             <span className="leading-relaxed text-theme-text">{text}</span>
                                             {targetTab && (
-                                                <span className="inline-flex shrink-0 items-center gap-1 font-semibold text-emerald-600 dark:text-emerald-300">
-                                                    {displayName(targetTab)}
+                                                <span className="simulation-nav-link inline-flex shrink-0 items-center gap-1 font-semibold text-emerald-600 dark:text-emerald-300">
+                                                    {formatPostRunTabLabel(targetTab)}
                                                     <ArrowUpRight className="h-3.5 w-3.5" aria-hidden="true" />
                                                 </span>
                                             )}
@@ -1551,10 +1780,10 @@ export function OverviewTab({ task, telemetry, analysisWindow = 'profiling', onS
                                 formula: 'Output_Rate (tok/s) = Σ Output_Tokens / Effective_Window_s',
                             },
                             {
-                                label: 'Full Run (req/s)',
-                                value: formatNumber(full.rps, ' req/s'),
-                                help: 'Completed request rate averaged over the entire replay duration including warmup and drain.',
-                                formula: 'Full_Throughput = Total_Full_Requests / Effective_Full_Window_s',
+                                label: 'Goodput',
+                                value: formatNumber(active.goodputRps, ' req/s'),
+                                help: 'Rate of SLO-compliant non-error requests completed per second in the active analysis window.',
+                                formula: 'Goodput (req/s) = Good_Window_Requests / Effective_Window_s',
                             },
                         ]}
                     />
@@ -1586,25 +1815,23 @@ export function OverviewTab({ task, telemetry, analysisWindow = 'profiling', onS
                         compact
                         icon={<Activity className="h-4 w-4" />}
                         title="TPOT (P50)"
-                        help="Median Time per Output Token (ms/tok), mean per-request decode latency per generated token after TTFT (distinct from per-step ITL). Rising TPOT signals decode batch contention or memory-bandwidth saturation."
+                        help="Median Time per Output Token (ms), mean per-request decode latency per generated token after TTFT (distinct from per-step ITL). Rising TPOT signals decode batch contention or memory-bandwidth saturation."
                         helpFormula="TPOT_i = (t_last_token − t_first_token) / max(1, Output_Tokens − 1);  P50 = Quantile_0.50(TPOT)"
                         helpAlign="end"
-                        value={formatMsPerTok(active.tpotP50)}
+                        value={formatMilliseconds(active.tpotP50)}
                         tone={tpotSloMs !== null && active.tpotP90 !== null && active.tpotP90 > tpotSloMs ? 'warning' : 'neutral'}
                         details={[
                             {
                                 label: 'P90 / P99',
-                                value: `${formatMsPerTok(active.tpotP90)} / ${formatMsPerTok(active.tpotP99)}`,
-                                help: '90th and 99th percentile TPOT (ms/tok), capturing decode tail jitter.',
+                                value: `${formatMilliseconds(active.tpotP90)} / ${formatMilliseconds(active.tpotP99)}`,
+                                help: '90th and 99th percentile TPOT (ms), capturing decode tail jitter.',
                                 formula: 'Pq = Quantile_q(sorted(TPOT))  for q ∈ {0.90, 0.99}',
                             },
                             {
-                                label: 'Source',
-                                value: active.tpotMeasuredRatio !== null && active.tpotMeasuredRatio < 0.99
-                                    ? `${formatNumber(active.tpotMeasuredRatio * 100, '%')} measured`
-                                    : 'Measured',
-                                help: 'Share of requests with directly timestamped streaming token chunks versus fallback average decode calculation.',
-                                formula: 'Measured_Share (%) = (Requests_with_Token_Timestamps / Total_TPOT_Requests) × 100',
+                                label: 'Mean TPOT',
+                                value: formatMilliseconds(active.tpotMean),
+                                help: 'Arithmetic mean Time per Output Token (ms) across completed requests in the active analysis window.',
+                                formula: 'Mean_TPOT (ms) = (1 / N) Σ_i TPOT_i',
                             },
                         ]}
                     />
@@ -1634,17 +1861,42 @@ export function OverviewTab({ task, telemetry, analysisWindow = 'profiling', onS
                     />
                     <StatCard
                         compact
+                        icon={<Cpu className="h-4 w-4" />}
+                        title="Cached Input Token Share"
+                        help="Percentage of input (prompt) tokens in the active window served from prefix or external KV cache rather than recomputed during prefill."
+                        helpFormula='Cached_Input_Share (%) = sum(rate(vllm:prompt_tokens_by_source_total{source=~"local_cache_hit|external_kv_transfer"}[30s])) / sum(rate(vllm:prompt_tokens_by_source_total[30s])) * 100  (fallback: Client_Cached / Total_Input × 100)'
+                        helpAlign="end"
+                        value={cachedInputInfo.sharePct !== null ? formatNumber(cachedInputInfo.sharePct, '%') : (isComputing ? '—' : 'Unavailable')}
+                        details={[
+                            {
+                                label: 'Cached / Total Input',
+                                value: cachedInputInfo.cachedTokens !== null && cachedInputInfo.totalInputTokens !== null
+                                    ? `${formatCount(cachedInputInfo.cachedTokens)} / ${formatCount(cachedInputInfo.totalInputTokens)} tok`
+                                    : '—',
+                                help: 'Cached input tokens (local prefix cache hits plus external KV restore tokens) out of total prompt input tokens in the active window.',
+                                formula: 'Cached_Input = Σ (rate(vllm:prompt_tokens_by_source_total{source="local_cache_hit"}[30s]) + rate(vllm:prompt_tokens_by_source_total{source="external_kv_transfer"}[30s])) Δt',
+                            },
+                            {
+                                label: 'Uncached Compute',
+                                value: cachedInputInfo.uncachedSharePct !== null ? formatNumber(cachedInputInfo.uncachedSharePct, '%') : '—',
+                                help: 'Percentage of input (prompt) tokens in the active window requiring fresh prefill compute instead of cache reuse.',
+                                formula: 'Uncached_Share (%) = sum(rate(vllm:prompt_tokens_by_source_total{source="local_compute"}[30s])) / sum(rate(vllm:prompt_tokens_by_source_total[30s])) * 100',
+                            },
+                        ]}
+                    />
+                    <StatCard
+                        compact
                         icon={<Database className="h-4 w-4" />}
                         title="Peak KV Cache Usage"
                         help="Maximum KV-cache block usage (%) observed across serving engines from Prometheus telemetry. Values approaching 95–100% cause request queueing or preemptions."
-                        helpFormula="Peak_KV_Usage (%) = max_t ((Used_Device_KV_Blocks(t) / Total_Device_KV_Blocks) × 100)"
-                        helpAlign="end"
-                        value={peakKvPct !== null ? formatNumber(peakKvPct, '%') : 'Unavailable'}
+                        helpFormula="Peak_KV_Usage (%) = max_t(avg(vllm:kv_cache_usage_perc) * 100)  [fallback: vllm:gpu_cache_usage_perc]"
+                        helpAlign="start"
+                        value={peakKvPct !== null ? formatNumber(peakKvPct, '%') : (isComputing ? '—' : 'Unavailable')}
                         tone={peakKvPct !== null && peakKvPct >= 90 ? 'warning' : 'neutral'}
                         details={[
                             {
                                 label: 'Telemetry Scope',
-                                value: displayName(scope),
+                                value: isComputing ? '—' : displayName(scope),
                                 help: 'Indicates whether both client replay and server Prometheus telemetry were collected (Full) or only client metrics (Client Only).',
                                 formula: "Scope = 'full' iff Client_Stream ∧ Server_Telemetry else 'client_only'",
                             },
@@ -1652,7 +1904,7 @@ export function OverviewTab({ task, telemetry, analysisWindow = 'profiling', onS
                                 label: 'Mean Prefix Cache Hit Rate',
                                 value: formatNumber(serverTelemetry?.summary?.prefix_cache_hit_percent?.mean, '%'),
                                 help: 'Average percentage of prompt tokens served from the serving engine prefix cache rather than recomputed, lowering prefill compute load.',
-                                formula: 'Mean_Hit_Rate (%) = mean_t ((ΔCached_Prompt_Tokens / ΔTotal_Prompt_Tokens) × 100)',
+                                formula: 'Mean_Hit_Rate (%) = mean_t(sum(rate(vllm:prefix_cache_hits_total[30s])) / sum(rate(vllm:prefix_cache_queries_total[30s])) * 100)',
                             },
                         ]}
                     />
@@ -1661,21 +1913,21 @@ export function OverviewTab({ task, telemetry, analysisWindow = 'profiling', onS
                         icon={<Zap className="h-4 w-4" />}
                         title={`${accelLabel} Power & Energy`}
                         help={`Mean power draw (W) across allocated ${accelLabel.toLowerCase()} devices from cluster hardware telemetry. Tracks serving compute power demand during the run.`}
-                        helpFormula="Mean_Power (W) = mean_t (Σ_devices Power_W(t))"
-                        helpAlign="start"
-                        value={powerInfo.avgPowerW !== null ? formatWatts(powerInfo.avgPowerW) : 'Unavailable'}
+                        helpFormula={`Mean_Power (W) = mean_t(${devicePowerAggExpr})`}
+                        helpAlign="end"
+                        value={powerInfo.avgPowerW !== null ? formatWatts(powerInfo.avgPowerW) : (isComputing ? '—' : 'Unavailable')}
                         details={[
                             {
                                 label: 'Peak Power',
                                 value: formatWatts(powerInfo.peakPowerW),
                                 help: `Maximum instantaneous ${accelLabel.toLowerCase()} power draw (W) recorded during the run.`,
-                                formula: 'Peak_Power (W) = max_t (Σ_devices Power_W(t))',
+                                formula: `Peak_Power (W) = max_t(${devicePowerAggExpr})`,
                             },
                             {
                                 label: 'Total Energy',
                                 value: formatEnergyWh(powerInfo.totalEnergyWh),
                                 help: `Cumulative ${accelLabel.toLowerCase()} energy consumed (Wh) via trapezoidal integration across the telemetry window.`,
-                                formula: 'Energy_Wh = (1 / 3600) Σ 0.5 × (P_i + P_{i+1}) × Δt_i  (skipping Δt > 3×step)',
+                                formula: `Energy_Wh = (1 / 3600) Σ 0.5 × (P_i + P_{i+1}) × Δt_i  where P = ${devicePowerAggExpr}`,
                             },
                             {
                                 label: 'Efficiency',
@@ -1683,7 +1935,7 @@ export function OverviewTab({ task, telemetry, analysisWindow = 'profiling', onS
                                     ? `${formatNumber(powerInfo.outputTokPerWh)} tok/Wh`
                                     : '—',
                                 help: 'Generated output tokens per Watt-hour (tok/Wh); higher values indicate better decode energy efficiency.',
-                                formula: 'Efficiency (tok/Wh) = Total_Output_Tokens / Total_Accelerator_Energy_Wh',
+                                formula: `Efficiency (tok/Wh) = Total_Output_Tokens / Energy_Wh  (P = ${devicePowerAggExpr})`,
                             },
                         ]}
                     />
@@ -1695,10 +1947,16 @@ export function OverviewTab({ task, telemetry, analysisWindow = 'profiling', onS
                 {/* Chart 1: Throughput over Time */}
                 <ChartContainer
                     title="Throughput over Time"
-                    subtitle={`${warmupEndSeconds > 0 ? `Shaded warmup: 0–${formatDurationSeconds(warmupEndSeconds)}` : 'Full replay window'}${drainSubtitleSuffix}`}
+                    alerts={sectionAlerts['o-thr']}
+                    subtitle={throughputMode === 'qps'
+                        ? 'Arrived, completed, and SLO-compliant goodput request rates (req/s)'
+                        : 'Generated output token throughput (tok/s)'}
                     help="Time-series of arrived, completed, and SLO-compliant goodput request rates (req/s) or generated output throughput (tok/s) from client buckets. Falling goodput below arrived req/s indicates saturation or SLO breaches."
                     helpFormula="Arrived = ΔArrived / Δt;  Completed = ΔCompleted / Δt;  Goodput = ΔGood / Δt;  Output = Σ Out_Tokens / Δt"
                     helpAlign="start"
+                    computing={isComputing}
+                    computingLabel="Computing throughput timeline…"
+                    zoom={timeSeries.length > 0 ? throughputZoom : undefined}
                     actions={(
                         <ToggleGroup
                             size="xs"
@@ -1713,14 +1971,15 @@ export function OverviewTab({ task, telemetry, analysisWindow = 'profiling', onS
                 >
                     {timeSeries.length > 0 ? (
                         <>
-                            <div className="h-64 w-full">
+                            <TimeAxisZoomViewport zoom={throughputZoom} className="h-64 w-full">
                                 <ResponsiveContainer width="100%" height="100%">
-                                    <ComposedChart data={timeSeries} margin={{ top: 22, right: hasGraceDrain ? 44 : 16, left: 0, bottom: 8 }}>
+                                    <ComposedChart data={throughputChartData} margin={{ top: 22, right: hasGraceDrain ? 44 : 16, left: 0, bottom: 8 }}>
                                         <CartesianGrid stroke="var(--border-color)" strokeDasharray="3 3" vertical={false} />
                                         <XAxis
                                             dataKey="t"
                                             type="number"
-                                            domain={['dataMin', 'dataMax']}
+                                            domain={throughputZoom.xDomain}
+                                            allowDataOverflow={throughputZoom.isZoomed}
                                             tickFormatter={(v) => `${formatNumber(v)}s`}
                                             tick={AXIS_TICK}
                                             stroke="var(--border-color)"
@@ -1738,51 +1997,40 @@ export function OverviewTab({ task, telemetry, analysisWindow = 'profiling', onS
                                             }}
                                         />
                                         <Tooltip cursor={LINE_TOOLTIP_CURSOR} content={throughputMode === 'qps' ? <QpsTooltip /> : <TokTooltip />} />
-                                        {warmupEndSeconds > 0 && (
-                                            <ReferenceArea x1={0} x2={warmupEndSeconds} fill="var(--text-muted)" fillOpacity={0.08} />
-                                        )}
-                                        {warmupEndSeconds > 0 && (
-                                            <ReferenceLine
-                                                x={warmupEndSeconds}
-                                                stroke="var(--text-muted)"
-                                                strokeDasharray="4 4"
-                                                label={warmupLabel}
-                                            />
-                                        )}
-                                        {hasGraceDrain && drainEndSeconds !== null && drainEndSeconds > dispatchDurationSeconds && (
-                                            <ReferenceArea x1={dispatchDurationSeconds} x2={drainEndSeconds} fill="var(--text-muted)" fillOpacity={0.06} />
-                                        )}
-                                        {hasGraceDrain && (
-                                            <ReferenceLine
-                                                x={dispatchDurationSeconds}
-                                                stroke="var(--text-muted)"
-                                                strokeDasharray="4 3"
-                                                label={drainLabel}
-                                            />
+                                        {renderOverviewPhaseOverlays(
+                                            throughputZoom,
+                                            warmupEndSeconds,
+                                            warmupLabel,
+                                            hasGraceDrain,
+                                            dispatchDurationSeconds,
+                                            drainEndSeconds,
+                                            drainLabel,
                                         )}
                                         {throughputMode === 'qps' ? (
                                             <>
-                                                <Line type="monotone" dataKey="arrived_rps" name="Arrived" stroke={CHART_SERIES[1]} strokeWidth={1.75} connectNulls dot={sparseDotProp(timeSeries, 'arrived_rps', CHART_SERIES[1])} isAnimationActive={false} />
-                                                <Line type="monotone" dataKey="completed_rps" name="Completed" stroke={CHART_SERIES[0]} strokeWidth={2} connectNulls dot={sparseDotProp(timeSeries, 'completed_rps', CHART_SERIES[0])} isAnimationActive={false} />
-                                                <Line type="monotone" dataKey="goodput_rps" name="Goodput" stroke={CHART_SERIES[2]} strokeWidth={2} strokeDasharray="4 3" connectNulls dot={sparseDotProp(timeSeries, 'goodput_rps', CHART_SERIES[2])} isAnimationActive={false} />
+                                                <Area type="monotone" dataKey="completed_rps" name="Completed" stroke={palette.throughputQps.completed} fill={palette.throughputQps.completed} fillOpacity={0.22} strokeWidth={2} baseValue={0} connectNulls dot={sparseDotProp(throughputChartData, 'completed_rps', palette.throughputQps.completed)} isAnimationActive={false} />
+                                                <Area type="monotone" dataKey="goodput_rps" name="Goodput" stroke={palette.throughputQps.goodput} fill={palette.throughputQps.goodput} fillOpacity={0.28} strokeWidth={2} baseValue={0} connectNulls dot={sparseDotProp(throughputChartData, 'goodput_rps', palette.throughputQps.goodput)} isAnimationActive={false} />
+                                                <Line type="monotone" dataKey="arrived_rps" name="Arrived" stroke={palette.throughputQps.arrived} strokeWidth={1.75} connectNulls dot={sparseDotProp(throughputChartData, 'arrived_rps', palette.throughputQps.arrived)} isAnimationActive={false} />
                                             </>
                                         ) : (
-                                            <Area type="monotone" dataKey="output_tps" name="Output Throughput (tok/s)" stroke={CHART_SERIES[0]} fill={CHART_SERIES[0]} fillOpacity={0.16} strokeWidth={2} connectNulls dot={sparseDotProp(timeSeries, 'output_tps', CHART_SERIES[0])} isAnimationActive={false} />
+                                            <Area type="monotone" dataKey="output_tps" name="Output Throughput (tok/s)" stroke={chartSeries[0]} fill={palette.primaryFill} fillOpacity={0.16} strokeWidth={2} connectNulls dot={sparseDotProp(throughputChartData, 'output_tps', chartSeries[0])} isAnimationActive={false} />
                                         )}
                                     </ComposedChart>
                                 </ResponsiveContainer>
-                            </div>
+                            </TimeAxisZoomViewport>
                             {throughputMode === 'qps' && (
                                 <ChartLegend
                                     className="mt-3"
                                     entries={[
-                                        { label: 'Arrived (req/s)', color: CHART_SERIES[1] },
-                                        { label: 'Completed (req/s)', color: CHART_SERIES[0] },
-                                        { label: 'Goodput (req/s)', color: CHART_SERIES[2] },
+                                        { label: 'Arrived (req/s)', color: palette.throughputQps.arrived },
+                                        { label: 'Completed (req/s)', color: palette.throughputQps.completed },
+                                        { label: 'Goodput (req/s)', color: palette.throughputQps.goodput },
                                     ]}
                                 />
                             )}
                         </>
+                    ) : isComputing ? (
+                        <div className="min-h-[160px]" />
                     ) : (
                         <EmptyState title="No throughput timeline" message="Per-second client throughput samples were not recorded for this run." />
                     )}
@@ -1791,18 +2039,22 @@ export function OverviewTab({ task, telemetry, analysisWindow = 'profiling', onS
                 {/* Chart 2: Latency over Time */}
                 <ChartContainer
                     title="Latency over Time"
+                    alerts={sectionAlerts['o-perf']}
                     subtitle={latencySubtitle}
-                    help="Tracks selectable latency statistics (Min, P50, Mean, P90, P99, Max) and optional P50–P90 spread (ms, or ms/tok for TPOT) over elapsed time for TTFT, TPOT, or E2E, with optional SLO threshold line. Toggle tail stats off to zoom the Y-axis onto typical latency."
+                    help="Tracks selectable latency statistics (Min, P50, Mean, P90, P99, Max) and optional P50–P90 spread (ms) over elapsed time for TTFT, TPOT, or E2E, with optional SLO threshold line. Toggle tail stats off to zoom the Y-axis onto typical latency."
                     helpFormula="Stats = {Min, P50, Mean, P90, P99, Max}(Bucket);  Band = [P50, P90];  TTFT = t_1st − t_0;  TPOT = (t_last − t_1st) / max(1, Out − 1);  E2E = t_end − t_0"
                     helpAlign="end"
+                    computing={isComputing}
+                    computingLabel="Computing latency timeline…"
+                    zoom={hasLatencySeries ? latencyZoom : undefined}
                     actions={(
                         <div className="flex flex-wrap items-center justify-end gap-2">
                             <div
                                 role="group"
                                 aria-label="Latency statistics"
-                                className="inline-flex flex-wrap items-center gap-1 rounded-lg border border-theme-border bg-slate-100 dark:bg-slate-900 p-0.5"
+                                className="lens-stat-pill-group inline-flex flex-wrap items-center gap-1 rounded-lg border border-theme-border p-0.5"
                             >
-                                {LATENCY_STAT_DESCRIPTORS.map((stat) => {
+                                {themedLatencyStatDescriptors.map((stat) => {
                                     const isAvailable = availableLatencyStatKeys.has(stat.key);
                                     const isVisible = visibleLatencyStatKeys.has(stat.key);
                                     return (
@@ -1815,17 +2067,17 @@ export function OverviewTab({ task, telemetry, analysisWindow = 'profiling', onS
                                             title={!isAvailable ? 'Not available in legacy telemetry' : `Toggle ${stat.label}`}
                                             onClick={() => handleToggleLatencyStat(stat.key)}
                                             className={cn(
-                                                'inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[10px] font-medium transition-colors',
+                                                'lens-stat-pill inline-flex items-center gap-1 rounded-md border border-transparent px-1.5 py-0.5 text-[10px] font-medium transition-colors',
                                                 'focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-500/50',
                                                 !isAvailable
                                                     ? 'cursor-not-allowed opacity-40 text-theme-muted'
                                                     : isVisible
-                                                        ? 'bg-white dark:bg-slate-700 text-slate-900 dark:text-white shadow-sm'
+                                                        ? 'font-semibold text-slate-900 dark:text-white'
                                                         : 'text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200',
                                             )}
                                         >
                                             <span
-                                                className="h-2 w-2 rounded-full shrink-0"
+                                                className="lens-stat-pill-dot h-2 w-2 rounded-full shrink-0"
                                                 style={{ backgroundColor: stat.color, opacity: stat.strokeOpacity }}
                                                 aria-hidden="true"
                                             />
@@ -1839,7 +2091,7 @@ export function OverviewTab({ task, telemetry, analysisWindow = 'profiling', onS
                                     onClick={handleToggleAllLatencyStats}
                                     title={allAvailableLatencyStatsActive ? 'Reset to default stats (P50, Mean, P90)' : 'Select all available stats'}
                                     className={cn(
-                                        'rounded-md border-l border-theme-border px-1.5 py-0.5 text-[10px] font-semibold transition-colors',
+                                        'lens-stat-pill-action rounded-md border-l border-theme-border px-1.5 py-0.5 text-[10px] font-semibold transition-colors',
                                         'focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-500/50',
                                         'text-theme-muted hover:text-theme-text disabled:opacity-40 disabled:pointer-events-none',
                                     )}
@@ -1862,14 +2114,15 @@ export function OverviewTab({ task, telemetry, analysisWindow = 'profiling', onS
                 >
                     {hasLatencySeries ? (
                         <>
-                            <div className="h-64 w-full">
+                            <TimeAxisZoomViewport zoom={latencyZoom} className="h-64 w-full">
                                 <ResponsiveContainer width="100%" height="100%">
-                                    <ComposedChart data={timeSeries} margin={{ top: 22, right: hasGraceDrain ? 44 : 16, left: 0, bottom: 8 }}>
+                                    <ComposedChart data={latencyChartData} margin={{ top: 22, right: hasGraceDrain ? 44 : 16, left: 0, bottom: 8 }}>
                                         <CartesianGrid stroke="var(--border-color)" strokeDasharray="3 3" vertical={false} />
                                         <XAxis
                                             dataKey="t"
                                             type="number"
-                                            domain={['dataMin', 'dataMax']}
+                                            domain={latencyZoom.xDomain}
+                                            allowDataOverflow={latencyZoom.isZoomed}
                                             tickFormatter={(v) => `${formatNumber(v)}s`}
                                             tick={AXIS_TICK}
                                             stroke="var(--border-color)"
@@ -1880,7 +2133,7 @@ export function OverviewTab({ task, telemetry, analysisWindow = 'profiling', onS
                                             tick={AXIS_TICK}
                                             stroke="var(--border-color)"
                                             label={{
-                                                value: latencyMode === 'tpot' ? 'ms/tok' : 'ms',
+                                                value: 'ms',
                                                 angle: -90,
                                                 position: 'insideLeft',
                                                 fill: 'var(--text-muted)',
@@ -1888,38 +2141,25 @@ export function OverviewTab({ task, telemetry, analysisWindow = 'profiling', onS
                                             }}
                                         />
                                         <Tooltip cursor={LINE_TOOLTIP_CURSOR} content={latencyMode === 'tpot' ? <TpotTooltip /> : <LatencyTooltip />} />
-                                        {warmupEndSeconds > 0 && (
-                                            <ReferenceArea x1={0} x2={warmupEndSeconds} fill="var(--text-muted)" fillOpacity={0.08} />
-                                        )}
-                                        {warmupEndSeconds > 0 && (
-                                            <ReferenceLine
-                                                x={warmupEndSeconds}
-                                                stroke="var(--text-muted)"
-                                                strokeDasharray="4 4"
-                                                label={warmupLabel}
-                                            />
-                                        )}
-                                        {hasGraceDrain && drainEndSeconds !== null && drainEndSeconds > dispatchDurationSeconds && (
-                                            <ReferenceArea x1={dispatchDurationSeconds} x2={drainEndSeconds} fill="var(--text-muted)" fillOpacity={0.06} />
-                                        )}
-                                        {hasGraceDrain && (
-                                            <ReferenceLine
-                                                x={dispatchDurationSeconds}
-                                                stroke="var(--text-muted)"
-                                                strokeDasharray="4 3"
-                                                label={drainLabel}
-                                            />
+                                        {renderOverviewPhaseOverlays(
+                                            latencyZoom,
+                                            warmupEndSeconds,
+                                            warmupLabel,
+                                            hasGraceDrain,
+                                            dispatchDurationSeconds,
+                                            drainEndSeconds,
+                                            drainLabel,
                                         )}
                                         {latencySloMs !== null && (
                                             <ReferenceLine
                                                 y={latencySloMs}
-                                                stroke={CHART_SERIES[2]}
+                                                stroke={palette.thresholdStroke}
                                                 strokeDasharray="5 3"
                                                 ifOverflow="extendDomain"
                                                 label={{
                                                     value: `SLO: ${formatMilliseconds(latencySloMs)}`,
                                                     position: 'insideTopRight',
-                                                    fill: CHART_SERIES[2],
+                                                    fill: palette.thresholdStroke,
                                                     fontSize: 10,
                                                     fontWeight: 600,
                                                 }}
@@ -1944,7 +2184,7 @@ export function OverviewTab({ task, telemetry, analysisWindow = 'profiling', onS
                                                     stackId="band"
                                                     name={`${latencyLabel} P50–P90 band`}
                                                     stroke="none"
-                                                    fill={CHART_SERIES[1]}
+                                                    fill={chartSeries[1]}
                                                     fillOpacity={0.18}
                                                     connectNulls
                                                     tooltipType="none"
@@ -1965,14 +2205,14 @@ export function OverviewTab({ task, telemetry, analysisWindow = 'profiling', onS
                                                     strokeDasharray={stat.strokeDasharray}
                                                     strokeOpacity={stat.strokeOpacity}
                                                     connectNulls
-                                                    dot={sparseDotProp(timeSeries, dataKey, stat.color)}
+                                                    dot={sparseDotProp(latencyChartData, dataKey, stat.color)}
                                                     isAnimationActive={false}
                                                 />
                                             );
                                         })}
                                     </ComposedChart>
                                 </ResponsiveContainer>
-                            </div>
+                            </TimeAxisZoomViewport>
                             {latencyLegendEntries.length > 0 && (
                                 <ChartLegend
                                     className="mt-3"
@@ -1980,6 +2220,8 @@ export function OverviewTab({ task, telemetry, analysisWindow = 'profiling', onS
                                 />
                             )}
                         </>
+                    ) : isComputing ? (
+                        <div className="min-h-[160px]" />
                     ) : (
                         <EmptyState
                             title={`No ${latencyLabel} timeline`}
@@ -1993,21 +2235,26 @@ export function OverviewTab({ task, telemetry, analysisWindow = 'profiling', onS
                 {/* Chart 3: In-Flight Concurrency */}
                 <ChartContainer
                     title="In-Flight Concurrency"
-                    subtitle={`Client in-flight requests vs vLLM running requests${drainSubtitleSuffix}`}
+                    alerts={sectionAlerts['o-conc']}
+                    subtitle="Client in-flight requests vs vLLM running requests"
                     help="Compares client-side in-flight requests against server-side serving engine running requests over time. A persistent gap where client in-flight exceeds engine running requests indicates Inference Gateway / EPP buffering or engine waiting queue."
-                    helpFormula="Client_InFlight(t) = Σ 1[t_start ≤ t < t_complete];  Engine_Running(t) = Σ_pods Active_Running_Requests(t)"
+                    helpFormula="Client_InFlight(t) = Σ 1[t_start ≤ t < t_complete];  Engine_Running(t) = sum(vllm:num_requests_running)"
                     helpAlign="start"
+                    computing={isComputing}
+                    computingLabel="Computing concurrency…"
+                    zoom={(hasConcurrencyClient || hasConcurrencyServer) ? concurrencyZoom : undefined}
                 >
                     {(hasConcurrencyClient || hasConcurrencyServer) ? (
                         <>
-                            <div className="h-64 w-full">
+                            <TimeAxisZoomViewport zoom={concurrencyZoom} className="h-64 w-full">
                                 <ResponsiveContainer width="100%" height="100%">
-                                    <LineChart data={timeSeries} margin={{ top: 22, right: hasGraceDrain ? 44 : 16, left: 4, bottom: 8 }}>
+                                    <LineChart data={concurrencyChartData} margin={{ top: 22, right: hasGraceDrain ? 44 : 16, left: 4, bottom: 8 }}>
                                         <CartesianGrid stroke="var(--border-color)" strokeDasharray="3 3" vertical={false} />
                                         <XAxis
                                             dataKey="t"
                                             type="number"
-                                            domain={['dataMin', 'dataMax']}
+                                            domain={concurrencyZoom.xDomain}
+                                            allowDataOverflow={concurrencyZoom.isZoomed}
                                             tickFormatter={(v) => `${formatNumber(v)}s`}
                                             tick={AXIS_TICK}
                                             stroke="var(--border-color)"
@@ -2027,47 +2274,41 @@ export function OverviewTab({ task, telemetry, analysisWindow = 'profiling', onS
                                             }}
                                         />
                                         <Tooltip cursor={LINE_TOOLTIP_CURSOR} content={<ConcurrencyTooltip />} />
-                                        {warmupEndSeconds > 0 && (
-                                            <ReferenceLine
-                                                x={warmupEndSeconds}
-                                                stroke="var(--text-muted)"
-                                                strokeDasharray="4 4"
-                                                label={warmupLabel}
-                                            />
-                                        )}
-                                        {hasGraceDrain && (
-                                            <ReferenceLine
-                                                x={dispatchDurationSeconds}
-                                                stroke="var(--text-muted)"
-                                                strokeDasharray="4 3"
-                                                label={drainLabel}
-                                            />
+                                        {renderOverviewPhaseOverlays(
+                                            concurrencyZoom,
+                                            warmupEndSeconds,
+                                            warmupLabel,
+                                            hasGraceDrain,
+                                            dispatchDurationSeconds,
+                                            drainEndSeconds,
+                                            drainLabel,
+                                            false,
                                         )}
                                         {configuredConcurrency !== null && (
                                             <ReferenceLine
                                                 y={configuredConcurrency}
-                                                stroke={CHART_SERIES[2]}
+                                                stroke={palette.thresholdStroke}
                                                 strokeDasharray="6 4"
                                                 strokeWidth={1.5}
                                                 ifOverflow="extendDomain"
                                                 label={{
                                                     value: `Configured: ${formatCount(configuredConcurrency)}`,
                                                     position: 'insideTopRight',
-                                                    fill: CHART_SERIES[2],
+                                                    fill: palette.thresholdStroke,
                                                     fontSize: 10,
                                                     fontWeight: 600,
                                                 }}
                                             />
                                         )}
                                         {hasConcurrencyClient && (
-                                            <Line type="monotone" dataKey="client_inflight" name="Client In-Flight Requests" stroke={CHART_SERIES[0]} strokeWidth={2} connectNulls dot={sparseDotProp(timeSeries, 'client_inflight', CHART_SERIES[0])} isAnimationActive={false} />
+                                            <Line type="monotone" dataKey="client_inflight" name="Client In-Flight Requests" stroke={lineSeries[0]} strokeWidth={2} connectNulls dot={sparseDotProp(concurrencyChartData, 'client_inflight', lineSeries[0])} isAnimationActive={false} />
                                         )}
                                         {hasConcurrencyServer && (
-                                            <Line type="monotone" dataKey="server_running" name="vLLM Running Requests" stroke={CHART_SERIES[1]} strokeWidth={2} connectNulls dot={sparseDotProp(timeSeries, 'server_running', CHART_SERIES[1])} isAnimationActive={false} />
+                                            <Line type="monotone" dataKey="server_running" name="vLLM Running Requests" stroke={lineSeries[1]} strokeWidth={2} connectNulls dot={sparseDotProp(concurrencyChartData, 'server_running', lineSeries[1])} isAnimationActive={false} />
                                         )}
                                     </LineChart>
                                 </ResponsiveContainer>
-                            </div>
+                            </TimeAxisZoomViewport>
                             {concurrencyLegendEntries.length >= 2 && (
                                 <ChartLegend
                                     className="mt-3"
@@ -2075,6 +2316,8 @@ export function OverviewTab({ task, telemetry, analysisWindow = 'profiling', onS
                                 />
                             )}
                         </>
+                    ) : isComputing ? (
+                        <div className="min-h-[160px]" />
                     ) : (
                         <EmptyState title="Concurrency unavailable" message="In-flight request concurrency was not recorded for this run." />
                     )}
@@ -2083,10 +2326,13 @@ export function OverviewTab({ task, telemetry, analysisWindow = 'profiling', onS
                 {/* Chart 4: Warmup vs Steady-State Latency */}
                 <ChartContainer
                     title="Warmup vs Steady-State Latency"
-                    subtitle={`${coldStartSourceLabel} · ${activeColdMetricMeta.label} (${activeColdMetricMeta.unit}) across Min, P50, Mean, P90, P99, Max`}
+                    alerts={sectionAlerts['o-cold']}
+                    subtitle={`Warmup phase vs steady-state ${activeColdMetricMeta.label} (${activeColdMetricMeta.unit}) across Min, P50, Mean, P90, P99, Max`}
                     help={`Compares ${activeColdMetricMeta.label} Min, P50, Mean, P90, P99, and Max (${activeColdMetricMeta.unit}) during the initial warmup phase (or auto 10% window) against steady-state serving. Large ratios point to JIT compilation, cold prefix caches, or autoscaling lag.`}
                     helpFormula={`${activeColdMetricMeta.label}_Stats = {Min, P50, Mean, P90, P99, Max}(${activeColdMetricMeta.label}_slice);  Warmup_Ratio = Warmup_${activeColdMetricMeta.label}_P50 / Steady_State_${activeColdMetricMeta.label}_P50`}
                     helpAlign="end"
+                    computing={isComputing}
+                    computingLabel="Computing warmup comparison…"
                     actions={(coldToSteadyRatio !== null || availableColdMetrics.length > 1) ? (
                         <div className="flex flex-wrap items-center gap-2">
                             {coldToSteadyRatio !== null && (
@@ -2137,15 +2383,15 @@ export function OverviewTab({ task, telemetry, analysisWindow = 'profiling', onS
                                             label={{ value: activeColdMetricMeta.unit, angle: -90, position: 'insideLeft', fill: 'var(--text-muted)', fontSize: 10 }}
                                         />
                                         <Tooltip cursor={BAR_TOOLTIP_CURSOR} content={<ComparisonLatencyTooltip />} />
-                                        <Bar dataKey="cold" name="Warmup Phase" fill={CHART_SERIES[2]} radius={[6, 6, 0, 0]} maxBarSize={32} isAnimationActive={false} />
-                                        <Bar dataKey="steady" name="Steady-State" fill={CHART_SERIES[0]} radius={[6, 6, 0, 0]} maxBarSize={32} isAnimationActive={false} />
+                                        <Bar dataKey="cold" name="Warmup Phase" fill={chartSeries[0]} radius={[6, 6, 0, 0]} maxBarSize={32} isAnimationActive={false} />
+                                        <Bar dataKey="steady" name="Steady-State" fill={chartSeries[1]} radius={[6, 6, 0, 0]} maxBarSize={32} isAnimationActive={false} />
                                     </BarChart>
                                 </ResponsiveContainer>
                             </div>
                             <ChartLegend
                                 entries={[
-                                    { label: 'Warmup Phase', color: CHART_SERIES[2] },
-                                    { label: 'Steady-State', color: CHART_SERIES[0] },
+                                    { label: 'Warmup Phase', color: chartSeries[0] },
+                                    { label: 'Steady-State', color: chartSeries[1] },
                                 ]}
                             />
                             <div className="grid grid-cols-2 gap-3 text-xs">
@@ -2189,6 +2435,8 @@ export function OverviewTab({ task, telemetry, analysisWindow = 'profiling', onS
                                 </div>
                             </div>
                         </div>
+                    ) : isComputing ? (
+                        <div className="min-h-[160px]" />
                     ) : (
                         <EmptyState title="Comparison unavailable" message="Insufficient warmup or steady-state samples to compare warmup vs steady-state latency." />
                     )}
@@ -2198,10 +2446,19 @@ export function OverviewTab({ task, telemetry, analysisWindow = 'profiling', onS
             {/* Chart 5: Accelerator Power & Energy */}
             <ChartContainer
                 title={`${accelLabel} Power & Energy`}
-                subtitle={hwProfile?.display_name ? `${hwProfile.display_name} · Profile-driven telemetry` : 'Profile-driven serving power & trapezoidal energy integration'}
-                help={`Average and peak power draw (Watts) per serving pod or ${accelLabel.toLowerCase()} device from cluster telemetry. Large gaps between pods indicate uneven load or P/D stage power profiles.`}
-                helpFormula="Avg_Power_pod = mean_t Power_W(t);  Peak_Power_pod = max_t Power_W(t)"
+                alerts={sectionAlerts['o-power']}
+                subtitle={powerChartSubtitle}
+                help={`Average and peak power draw (Watts) per serving pod, node, or cluster aggregate from ${accelLabel.toLowerCase()} telemetry. Large gaps between pods or nodes indicate uneven load or P/D stage power profiles.`}
+                helpFormula={
+                    powerInfo.rowScope === 'node'
+                        ? `Avg_Power_node = mean_t(sum by (node) (${devicePowerExpr}));  Peak_Power_node = max_t(sum by (node) (${devicePowerExpr}))`
+                        : powerInfo.rowScope === 'summary'
+                            ? `Avg_Power = mean_t(${devicePowerAggExpr});  Peak_Power = max_t(${devicePowerAggExpr})`
+                            : `Avg_Power_pod = mean_t(sum by (pod) (${devicePowerExpr}));  Peak_Power_pod = max_t(sum by (pod) (${devicePowerExpr}))`
+                }
                 helpAlign="start"
+                computing={isComputing}
+                computingLabel="Collecting power telemetry…"
                 actions={(
                     <div className="flex flex-wrap items-center gap-2">
                         {powerInfo.totalEnergyWh !== null && (
@@ -2211,7 +2468,7 @@ export function OverviewTab({ task, telemetry, analysisWindow = 'profiling', onS
                                     label="Total energy badge help"
                                     align="end"
                                     iconSize={12}
-                                    formula="Energy_Wh = (1 / 3600) Σ 0.5 × (P_i + P_{i+1}) × Δt_i  (skipping Δt > 3×step)"
+                                    formula={`Energy_Wh = (1 / 3600) Σ 0.5 × (P_i + P_{i+1}) × Δt_i  where P = ${devicePowerAggExpr}`}
                                 >
                                     Total {accelLabel.toLowerCase()} energy consumed (Wh) integrated via trapezoidal rule over the serving telemetry window.
                                 </HelpTooltip>
@@ -2224,7 +2481,7 @@ export function OverviewTab({ task, telemetry, analysisWindow = 'profiling', onS
                                     label="Energy efficiency badge help"
                                     align="end"
                                     iconSize={12}
-                                    formula="Efficiency (tok/Wh) = Total_Output_Tokens / Total_Accelerator_Energy_Wh"
+                                    formula={`Efficiency (tok/Wh) = Total_Output_Tokens / Energy_Wh  (P = ${devicePowerAggExpr})`}
                                 >
                                     Output tokens generated per Watt-hour (tok/Wh); higher values reflect better throughput per unit of energy.
                                 </HelpTooltip>
@@ -2247,19 +2504,25 @@ export function OverviewTab({ task, telemetry, analysisWindow = 'profiling', onS
                                         label={{ value: 'W', angle: -90, position: 'insideLeft', fill: 'var(--text-muted)', fontSize: 10 }}
                                     />
                                     <Tooltip cursor={BAR_TOOLTIP_CURSOR} content={<PowerTooltip />} />
-                                    <Bar dataKey="avg_w" name="Average Power" fill={CHART_SERIES[0]} radius={[6, 6, 0, 0]} maxBarSize={50} isAnimationActive={false} />
-                                    <Bar dataKey="peak_w" name="Peak Power" fill={CHART_SERIES[2]} radius={[6, 6, 0, 0]} maxBarSize={50} isAnimationActive={false} />
+                                    <Bar dataKey="avg_w" name="Average Power" fill={chartSeries[0]} radius={[6, 6, 0, 0]} maxBarSize={50} isAnimationActive={false} />
+                                    <Bar dataKey="peak_w" name="Peak Power" fill={chartSeries[1]} radius={[6, 6, 0, 0]} maxBarSize={50} isAnimationActive={false} />
                                 </BarChart>
                             </ResponsiveContainer>
                         </div>
                         <ChartLegend
                             className="mt-3"
                             entries={[
-                                { label: 'Average Power (W)', color: CHART_SERIES[0] },
-                                { label: 'Peak Power (W)', color: CHART_SERIES[2] },
+                                { label: 'Average Power (W)', color: chartSeries[0] },
+                                { label: 'Peak Power (W)', color: chartSeries[1] },
                             ]}
                         />
                     </>
+                ) : isComputing ? (
+                    <div className="min-h-[160px]" />
+                ) : powerInfo.totalEnergyWh !== null ? (
+                    <p className="text-xs text-theme-muted">
+                        Total {accelLabel.toLowerCase()} energy ({formatEnergyWh(powerInfo.totalEnergyWh)}) reported above; average and peak power breakdown is unavailable for this run.
+                    </p>
                 ) : (
                     <EmptyState
                         icon={<Zap className="h-6 w-6" />}

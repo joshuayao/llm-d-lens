@@ -1,10 +1,45 @@
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
 import test from 'node:test';
 import React, { act } from 'react';
 import { createRoot } from 'react-dom/client';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { Area, AreaChart, Bar, BarChart, ComposedChart, Label, Line, LineChart, ReferenceArea, ReferenceLine, Scatter, ScatterChart, Tooltip, XAxis, YAxis, ZAxis } from 'recharts';
-import { CHART_SERIES, ChartContainer, ChartLegend, ToggleGroup } from '../../../../shared/ui';
+import {
+    Badge,
+    Button,
+    CHART_SERIES,
+    ChartContainer,
+    ChartLegend,
+    EmptyState,
+    Panel,
+    SIMULATION_DARK_CHART_PALETTE,
+    SIMULATION_LIGHT_CHART_PALETTE,
+    SIMULATION_LIGHT_CHART_SERIES,
+    SIMULATION_LIGHT_CHART_SERIES_EXTENDED,
+    SIMULATION_LIGHT_LINE_SERIES,
+    SIMULATION_LIGHT_LINE_SERIES_EXTENDED,
+    StatCard,
+    TimeAxisZoomControls,
+    TimeAxisZoomViewport,
+    ToggleGroup,
+    boxZoomTimeDomain,
+    buildHeatmapGradient,
+    clampTimeRefArea,
+    clampTimeViewDomain,
+    computeTimeExtent,
+    getSimulationChartPalette,
+    interpolateHeatmapColor,
+    isTimeRefLineVisible,
+    panTimeDomainByFraction,
+    readSimulationTheme,
+    resolveMinTimeSpan,
+    sliceTimeSeriesWithPadding,
+    useTimeAxisZoom,
+    useTimeAxisZoomMap,
+    zoomTimeDomainAtAnchor,
+} from '../../../../shared/ui';
 import {
     OverviewTab,
     buildColdComparisonBars,
@@ -16,6 +51,7 @@ import {
     toggleLatencyStatSelection,
 } from './OverviewTab';
 import { BottlenecksTab } from './BottlenecksTab';
+import { DataTransferTab } from './DataTransferTab';
 import { HardwareTab, resolveCacheHierarchy, resolveHardwareSummary, sanitizeEndpointUrl } from './HardwareTab';
 import { ServingTab, resolveEffectiveTokenLoadCv, resolveServingLatencySlo } from './ServingTab';
 import { RequestsTab } from './RequestsTab';
@@ -28,17 +64,30 @@ import {
     resolveWorkloadWindowData,
 } from './WorkloadTab';
 import { LatencyHeatmap } from './LatencyHeatmap';
+import { LatencyMetricTimeline } from './LatencyMetricTimeline';
 import { ConfigurationGroup, formatTaskPacing } from './ConfigurationGroup';
 import {
+    ErrorInspectorModal,
     LiveMonitorPanel,
     classifyLogLine,
     classifyLogLines,
     isLogErrorOrWarning,
     stripAnsi,
 } from './LiveMonitorPanel';
+import { DetailCard } from './DetailCard';
+import { JsonBlock } from './JsonBlock';
+import { StatisticsPanel } from './StatisticsPanel';
+import { MetricBars } from './MetricBars';
 import { CompareTooltip, MAX_COMPARE_RUNS, OverlaidChart, RunCompareDrawer } from './RunCompareDrawer';
 import SimulationDashboard, { createSimulationFormState } from '../SimulationDashboard';
-import SimulationTaskDetails from '../SimulationTaskDetails';
+import SimulationTaskDetails, {
+    AskAiModal,
+    LogsAndConfigTab,
+    buildBottleneckAskAiPrompt,
+    isSameBottleneckFinding,
+    loadSavedAskAiAnalysis,
+    summarizeAskAiHardwareContext,
+} from '../SimulationTaskDetails';
 import {
     buildRecordedFlowData,
     deriveLegacyTelemetryFromTask,
@@ -46,7 +95,41 @@ import {
 } from '../../model/presentation';
 
 function createTestDom() {
-    const makeNode = (tag, doc) => ({
+    const attachEventTarget = (target) => {
+        const listeners = new Map();
+        target.addEventListener = (type, fn) => {
+            if (!fn) return;
+            const list = listeners.get(type) || [];
+            if (!list.includes(fn)) list.push(fn);
+            listeners.set(type, list);
+        };
+        target.removeEventListener = (type, fn) => {
+            const list = listeners.get(type);
+            if (!list) return;
+            const next = list.filter((item) => item !== fn);
+            if (next.length > 0) listeners.set(type, next);
+            else listeners.delete(type);
+        };
+        target.dispatchEvent = (event) => {
+            const evt = event || {};
+            const list = [...(listeners.get(evt.type) || [])];
+            for (const fn of list) fn(evt);
+            return !evt.defaultPrevented;
+        };
+        return target;
+    };
+    const matchesSimpleSelector = (el, selector) => {
+        if (!el || el.nodeType !== 1) return false;
+        if (selector === '[data-zoom-plot="true"]') return el.attributes['data-zoom-plot'] === 'true';
+        if (selector === '[data-zoom-selection="true"]') return el.attributes['data-zoom-selection'] === 'true';
+        if (selector.startsWith('.')) {
+            const cls = selector.slice(1);
+            return String(el.attributes.class || el.className || '').split(/\s+/).includes(cls);
+        }
+        return false;
+    };
+    const makeNode = (tag, doc) => {
+        const node = attachEventTarget({
         nodeType: tag === '#text' ? 3 : tag === '#comment' ? 8 : 1,
         nodeName: tag.toUpperCase(),
         tagName: tag.toUpperCase(),
@@ -58,6 +141,29 @@ function createTestDom() {
         style: {},
         dataset: {},
         nodeValue: '',
+        get className() { return this.attributes.class || ''; },
+        set className(value) { this.attributes.class = String(value || ''); },
+        classList: {
+            contains(cls) {
+                return String(this._ownerNode?.attributes?.class || '').split(/\s+/).filter(Boolean).includes(cls);
+            },
+            add(...classes) {
+                const owner = this._ownerNode;
+                const set = new Set(String(owner.attributes.class || '').split(/\s+/).filter(Boolean));
+                for (const cls of classes) {
+                    if (cls) set.add(cls);
+                }
+                owner.attributes.class = Array.from(set).join(' ');
+            },
+            remove(...classes) {
+                const owner = this._ownerNode;
+                const removeSet = new Set(classes);
+                owner.attributes.class = String(owner.attributes.class || '')
+                    .split(/\s+/)
+                    .filter((cls) => cls && !removeSet.has(cls))
+                    .join(' ');
+            },
+        },
         get textContent() {
             if (this.nodeType === 3) return this.nodeValue || '';
             if (this.nodeType === 8) return '';
@@ -72,12 +178,16 @@ function createTestDom() {
             this.childNodes = text ? [doc.createTextNode(text)] : [];
             for (const child of this.childNodes) child.parentNode = this;
         },
-        addEventListener() {},
-        removeEventListener() {},
         setAttribute(key, value) { this.attributes[key] = String(value); },
         removeAttribute(key) { delete this.attributes[key]; },
         getAttribute(key) { return key in this.attributes ? this.attributes[key] : null; },
         hasAttribute(key) { return key in this.attributes; },
+        querySelector(selector) {
+            return findElements(this, (el) => el !== this && matchesSimpleSelector(el, selector))[0] || null;
+        },
+        querySelectorAll(selector) {
+            return findElements(this, (el) => el !== this && matchesSimpleSelector(el, selector));
+        },
         appendChild(child) {
             if (child.parentNode) child.parentNode.removeChild(child);
             child.parentNode = this;
@@ -120,6 +230,9 @@ function createTestDom() {
         closest() { return null; },
         remove() { this.parentNode?.removeChild(this); },
     });
+        node.classList._ownerNode = node;
+        return node;
+    };
     const pendingTimers = new Set();
     const trackedSetTimeout = (fn, delay, ...args) => {
         const handle = setTimeout(() => {
@@ -133,9 +246,7 @@ function createTestDom() {
         pendingTimers.delete(handle);
         clearTimeout(handle);
     };
-    const win = {
-        addEventListener() {},
-        removeEventListener() {},
+    const win = attachEventTarget({
         setTimeout: trackedSetTimeout,
         clearTimeout: trackedClearTimeout,
         setInterval,
@@ -147,7 +258,7 @@ function createTestDom() {
         HTMLElement: function HTMLElement() {},
         SVGElement: function SVGElement() {},
         Node: function Node() {},
-    };
+    });
     const doc = {
         nodeType: 9,
         hidden: true,
@@ -242,6 +353,7 @@ async function withMountedDom(t, fetchHandler, runScenario) {
     const prevSvg = globalThis.SVGElement;
     const prevFetch = globalThis.fetch;
     const prevResizeObserver = globalThis.ResizeObserver;
+    const prevMutationObserver = globalThis.MutationObserver;
     const prevGetComputedStyle = globalThis.getComputedStyle;
 
     const { doc, win, cleanupTimers } = createTestDom();
@@ -257,6 +369,13 @@ async function withMountedDom(t, fetchHandler, runScenario) {
         unobserve() {}
         disconnect() {}
     };
+    if (prevMutationObserver === undefined) {
+        globalThis.MutationObserver = class MutationObserver {
+            observe() {}
+            disconnect() {}
+            takeRecords() { return []; }
+        };
+    }
 
     const container = doc.createElement('div');
     doc.body.appendChild(container);
@@ -274,6 +393,7 @@ async function withMountedDom(t, fetchHandler, runScenario) {
         globalThis.fetch = prevFetch;
         if (prevGetComputedStyle === undefined) delete globalThis.getComputedStyle; else globalThis.getComputedStyle = prevGetComputedStyle;
         if (prevResizeObserver === undefined) delete globalThis.ResizeObserver; else globalThis.ResizeObserver = prevResizeObserver;
+        if (prevMutationObserver === undefined) delete globalThis.MutationObserver; else globalThis.MutationObserver = prevMutationObserver;
     });
 
     const findButton = (labelPattern) => findElements(
@@ -297,7 +417,7 @@ async function withMountedDom(t, fetchHandler, runScenario) {
         });
     };
 
-    await runScenario({ root, doc, findButton, clickButton, flush });
+    await runScenario({ root, doc, win, findButton, clickButton, flush });
 }
 
 function makeRichTask(overrides = {}) {
@@ -531,13 +651,16 @@ test('OverviewTab renders Verdict Hero Card, SLO & Goodput, Warmup vs Steady-Sta
     assert.match(fullHtml, /96\.50%/);
     assert.match(fullHtml, /Goodput/);
     assert.match(fullHtml, /13\.70 req\/s/);
-    assert.match(fullHtml, /Auto 10% warmup check/);
+    assert.match(fullHtml, /Arrived, completed, and SLO-compliant goodput request rates \(req\/s\)/);
+    assert.match(fullHtml, /Client in-flight requests vs vLLM running requests/);
+    assert.match(fullHtml, /Warmup phase vs steady-state TTFT \(ms\) across Min, P50, Mean, P90, P99, Max/);
+    assert.doesNotMatch(fullHtml, /Auto 10% warmup|Configured [^<]{0,40} warmup|Shaded warmup|shaded warmup|Drain starts at/);
     assert.match(fullHtml, /Warmup \/ Steady-State: 2\.92x/);
     assert.match(fullHtml, /XPU Power &amp; Energy/);
     assert.match(fullHtml, /310 W/);
     assert.match(fullHtml, /10\.30 Wh/);
 
-    // Configured warmup mode
+    // Configured warmup mode (including historical cold_start_comparison.note)
     const configuredHtml = renderToStaticMarkup(
         <OverviewTab
             task={makeRichTask()}
@@ -546,6 +669,7 @@ test('OverviewTab renders Verdict Hero Card, SLO & Goodput, Warmup vs Steady-Sta
                     ...makeRichTelemetry().client_series,
                     cold_start_comparison: {
                         mode: 'configured_warmup',
+                        note: 'Configured 1.0 min warmup: first 60s excluded',
                         cold_to_steady_ratio: 1.4,
                         warmup: { request_count: 150, duration_seconds: 15, ttft_ms: { p50: 210, p90: 410 } },
                         steady_state: { request_count: 1050, duration_seconds: 105, ttft_ms: { p50: 150, p90: 290 } },
@@ -556,7 +680,8 @@ test('OverviewTab renders Verdict Hero Card, SLO & Goodput, Warmup vs Steady-Sta
         />,
     );
     assert.match(configuredHtml, /Window Metrics · Profiling Steady-State/);
-    assert.match(configuredHtml, /Configured 15 s warmup/);
+    assert.match(configuredHtml, /Warmup phase vs steady-state TTFT \(ms\) across Min, P50, Mean, P90, P99, Max/);
+    assert.doesNotMatch(configuredHtml, /Configured [^<]{0,40} warmup|Auto 10% warmup|Shaded warmup|shaded warmup|Drain starts at/);
 
     // Interactive evidence links via Capture + findElement
     let overviewTree = null;
@@ -579,40 +704,123 @@ test('OverviewTab renders Verdict Hero Card, SLO & Goodput, Warmup vs Steady-Sta
     assert.deepEqual(selectedTabs, ['requests', 'bottlenecks']);
 });
 
-test('BottlenecksTab renders ranked findings, quantitative Per-Role Saturation Timeline, side-by-side cache charts, flat ttft_decomposition, pod_skew, and routing_vs_cache', () => {
+test('BottlenecksTab renders pure Verdict Summary (#b-verdict) and Ranked Bottleneck Findings sorted by severity without diagnostic charts, while ServingTab renders migrated Saturation, TTFT Decomposition, Cache Turns, Routing, and Pod Skew panels', () => {
     const richTelemetry = makeRichTelemetry();
-    const html = renderToStaticMarkup(<BottlenecksTab task={makeRichTask()} telemetry={richTelemetry} />);
+    const jumpCalls = [];
+    const html = renderToStaticMarkup(
+        <BottlenecksTab task={makeRichTask()} telemetry={richTelemetry} onSelectTab={(...args) => jumpCalls.push(args)} />,
+    );
+    assert.match(html, /id="b-verdict"/);
+    assert.match(html, /Bottlenecks · Automated Forensics Verdict/);
+    assert.match(html, /Ranked Bottleneck Findings/);
     assert.match(html, /KV cache pressure exceeded 90%/);
     assert.match(html, /Decode queue depth rose at 80s/);
     // Critical finding appears before warning finding
     assert.ok(html.indexOf('KV cache pressure exceeded 90%') < html.indexOf('Decode queue depth rose at 80s'));
-    // EPP summary chip + quantitative Decode Role card (no cryptic OK/Q/KV/EV/ER button table)
-    assert.match(html, /EPP Router: Healthy \(0 failed\)/);
-    assert.match(html, /Mean EPP load: 4/);
-    assert.match(html, /Decode Role/);
-    assert.match(html, /Peak Waiting:/);
-    assert.match(html, /18 reqs/);
-    assert.match(html, /Peak KV Cache:/);
-    assert.match(html, /92%/);
-    assert.match(html, /Preemptions:/);
-    assert.match(html, /Queueing.*50%/);
-    assert.match(html, /Evicting.*50%/);
-    assert.doesNotMatch(html, /simulation-bucket-cell/);
-    // Flat ttft_decomposition + pod_skew + routing_vs_cache
-    assert.match(html, /TTFT Stage Decomposition/);
-    assert.match(html, /Skew Ratio: 2\.40x/);
-    assert.match(html, /qwen-prefill-0/);
-    assert.match(html, /qwen-decode-0/);
-    assert.match(html, /EPP Predicted/);
-    assert.match(html, /64%/);
-    assert.match(html, /vLLM Actual/);
-    assert.match(html, /48\.50%/);
-    assert.match(html, /15\.50%/);
+    assert.match(html, /Critical: 1/);
+    assert.match(html, /Warning: 1/);
+    assert.doesNotMatch(html, /Per-Role Saturation Timeline/);
+    assert.doesNotMatch(html, /TTFT Stage Decomposition/);
+    assert.doesNotMatch(html, /Request Stage Latency Breakdown/);
+    assert.doesNotMatch(html, /Per-Pod Load Skew/);
 
-    // Inspect React tree for ComposedChart, dual axes, ReferenceArea bands, ReferenceLine, RoleSaturationTooltip, and t80 side-by-side grid
-    let bottlenecksTree = null;
-    function CaptureBottlenecks() {
-        bottlenecksTree = BottlenecksTab({
+    // Pure BottlenecksTab renders zero ChartContainer / Recharts charts and hides jump button if resolved tab is 'bottlenecks'
+    let pureBottlenecksTree = null;
+    function CapturePureBottlenecks() {
+        pureBottlenecksTree = BottlenecksTab({
+            task: makeRichTask(),
+            telemetry: {
+                ...richTelemetry,
+                forensics: {
+                    ...richTelemetry.forensics,
+                    findings: [
+                        ...richTelemetry.forensics.findings,
+                        { code: 'queue_wait', severity: 'warning', category: 'queueing', title: 'Queue Saturation Observed', tab: 'bottlenecks' },
+                        { code: 'custom_internal', severity: 'info', category: 'diag', title: 'Internal Bottleneck Note', tab: 'bottlenecks' },
+                        { code: 'healthy', severity: 'healthy', category: 'status', title: 'All other checks healthy', tab: 'overview', anchor: 'o-verdict' },
+                    ],
+                },
+            },
+            onSelectTab: (...args) => jumpCalls.push(args),
+        });
+        return null;
+    }
+    renderToStaticMarkup(<CapturePureBottlenecks />);
+    assert.equal(findAllElements(pureBottlenecksTree, (n) => n.type === ChartContainer).length, 0);
+    assert.equal(findAllElements(pureBottlenecksTree, (n) => n.type === ComposedChart || n.type === BarChart || n.type === AreaChart || n.type === LineChart).length, 0);
+    const jumpButtons = findAllElements(pureBottlenecksTree, (n) => n.type === Button);
+    assert.equal(jumpButtons.length, 3, 'Expected Open jump buttons for KV_PRESSURE_HIGH, remapped queue_wait, and healthy finding, omitting unmapped tab=bottlenecks');
+    jumpButtons.forEach((btn) => btn.props.onClick());
+    assert.deepEqual(jumpCalls, [
+        ['serving', null, { findingCode: 'KV_PRESSURE_HIGH' }],
+        ['serving', 's-saturation', { findingCode: 'queue_wait' }],
+        ['overview', 'o-verdict', { findingCode: 'healthy' }],
+    ]);
+
+    // Clean healthy empty state on BottlenecksTab when findings are empty
+    const emptyBottlenecksHtml = renderToStaticMarkup(
+        <BottlenecksTab telemetry={{ forensics: {}, server_telemetry: {} }} />,
+    );
+    assert.match(emptyBottlenecksHtml, /id="b-verdict"/);
+    assert.match(emptyBottlenecksHtml, /No critical bottlenecks detected/);
+
+    // Migrated charts render cleanly on ServingTab (#s-saturation, #s-ttft-decomp, #s-cache-turns, #s-routing, #s-pods)
+    const servingHtml = renderToStaticMarkup(<ServingTab task={makeRichTask()} telemetry={richTelemetry} />);
+    assert.match(servingHtml, /id="s-saturation"/);
+    assert.match(servingHtml, /id="s-ttft-decomp"/);
+    assert.match(servingHtml, /id="s-cache-turns"/);
+    assert.match(servingHtml, /id="s-routing"/);
+    assert.match(servingHtml, /id="s-pods"/);
+    // EPP summary chip + run-level Client Failed badge + quantitative Decode Role card
+    assert.match(servingHtml, /EPP Router: Healthy/);
+    assert.doesNotMatch(servingHtml, /EPP Router: Healthy \(0 failed\)/);
+    assert.match(servingHtml, /Client Failed: 15 \/ 1,350 \(1\.11%\)/);
+    assert.match(servingHtml, /Mean EPP load: 4/);
+    const zeroFailHtml = renderToStaticMarkup(
+        <ServingTab
+            task={makeRichTask()}
+            telemetry={{
+                ...richTelemetry,
+                client_series: {
+                    ...richTelemetry.client_series,
+                    windows: {
+                        profiling: { ...richTelemetry.client_series.windows.profiling, failed_requests: 0, error_rate_pct: 0 },
+                        full: { ...richTelemetry.client_series.windows.full, failed_requests: 0, error_rate_pct: 0 },
+                    },
+                    error_summary: { total_errors: 0, counts_by_code: {} },
+                },
+            }}
+        />,
+    );
+    assert.match(zeroFailHtml, /EPP Router: Healthy \(0 failed\)/);
+    assert.doesNotMatch(zeroFailHtml, /Client Failed:/);
+    assert.match(servingHtml, /Decode Role/);
+    assert.match(servingHtml, /Peak Running:/);
+    assert.match(servingHtml, /10 reqs/);
+    assert.match(servingHtml, /aria-label="Decode Role peak running help"/);
+    assert.match(servingHtml, /Peak Waiting:/);
+    assert.match(servingHtml, /18 reqs/);
+    assert.match(servingHtml, /Peak KV Cache:/);
+    assert.match(servingHtml, /92%/);
+    assert.match(servingHtml, /Preemptions:/);
+    assert.match(servingHtml, /Queueing.*50%/);
+    assert.match(servingHtml, /Evicting.*50%/);
+    assert.doesNotMatch(servingHtml, /simulation-bucket-cell/);
+    // Flat ttft_decomposition + pod_skew + routing_vs_cache
+    assert.match(servingHtml, /TTFT Stage Decomposition/);
+    assert.match(servingHtml, /Skew Ratio: 2\.40x/);
+    assert.match(servingHtml, /qwen-prefill-0/);
+    assert.match(servingHtml, /qwen-decode-0/);
+    assert.match(servingHtml, /EPP Predicted/);
+    assert.match(servingHtml, /64%/);
+    assert.match(servingHtml, /vLLM Actual/);
+    assert.match(servingHtml, /48\.50%/);
+    assert.match(servingHtml, /15\.50%/);
+
+    // Inspect ServingTab React tree for ComposedChart, dual axes, ReferenceArea bands, ReferenceLine, RoleSaturationTooltip
+    let servingTree = null;
+    function CaptureServing() {
+        servingTree = ServingTab({
             task: makeRichTask(),
             telemetry: {
                 ...richTelemetry,
@@ -626,17 +834,19 @@ test('BottlenecksTab renders ranked findings, quantitative Per-Role Saturation T
         });
         return null;
     }
-    renderToStaticMarkup(<CaptureBottlenecks />);
+    renderToStaticMarkup(<CaptureServing />);
 
-    // Single engine role (Decode) uses full-width grid-cols-1
+    // Single engine role (Decode) uses full-width grid-cols-1 inside #s-saturation
+    const satSection = findElement(servingTree, (n) => n.props?.id === 's-saturation');
+    assert.ok(satSection, 'Expected #s-saturation section in ServingTab');
     const singleRoleGrid = findElement(
-        bottlenecksTree,
+        satSection,
         (n) => n.type === 'div' && typeof n.props?.className === 'string' && n.props.className.includes('grid-cols-1') && Boolean(findElement(n, (c) => c.type === ComposedChart)),
     );
     assert.ok(singleRoleGrid, 'Expected full-width grid-cols-1 for single engine role');
 
     const satChart = findElement(
-        bottlenecksTree,
+        satSection,
         (n) => n.type === ComposedChart && Boolean(findElement(n, (c) => c.type === Area && c.props?.dataKey === 'waiting')),
     );
     assert.ok(satChart, 'Expected dual-axis ComposedChart for Decode Role');
@@ -685,32 +895,52 @@ test('BottlenecksTab renders ranked findings, quantitative Per-Role Saturation T
     );
     assert.match(satTipHtml, /60–120s/);
     assert.match(satTipHtml, /Evicting/);
-    assert.match(satTipHtml, /Running Requests/);
-    assert.match(satTipHtml, /Waiting Requests/);
+    assert.match(satTipHtml, /Peak Running/);
+    assert.match(satTipHtml, /Peak Waiting/);
     assert.match(satTipHtml, /KV Cache Usage \(%\)/);
     assert.match(satTipHtml, /92%/);
     assert.match(satTipHtml, /Preemptions/);
-    assert.match(satTipHtml, /Failed Requests/);
+    assert.match(satTipHtml, /Client Failed in Bucket/);
 
-    // t80: Multi-Turn Prefix Cache Reuse + EPP Predicted vs vLLM Actual share a single lg:grid-cols-2 row
-    const cacheRowGrid = findElement(
-        bottlenecksTree,
-        (n) => n.type === 'div' && typeof n.props?.className === 'string' && n.props.className.includes('lg:grid-cols-2'),
+    const satTipWithBucketTotalHtml = renderToStaticMarkup(
+        satTooltip.props.content.type({
+            active: true,
+            label: 90,
+            payload: [
+                {
+                    dataKey: 'running',
+                    payload: {
+                        label: '60–120s',
+                        status: 'queueing',
+                        running: 10,
+                        waiting: 4,
+                        kv_pct: 62,
+                        preemptions: 0,
+                        failed_requests: 2,
+                        total_requests: 54,
+                    },
+                },
+            ],
+        }),
     );
-    assert.ok(cacheRowGrid, 'Expected t80 lg:grid-cols-2 row wrapper');
-    const rowCharts = findAllElements(cacheRowGrid, (n) => n.type === ChartContainer);
-    assert.equal(rowCharts.length, 2, 'Expected both cache ChartContainers inside the same lg:grid-cols-2 grid');
-    assert.equal(rowCharts[0].props.title, 'Multi-Turn Prefix Cache Reuse');
-    assert.equal(rowCharts[0].props.helpAlign, 'start');
-    assert.match(rowCharts[0].props.className, /\bmin-w-0\b/);
-    assert.equal(rowCharts[1].props.title, 'EPP Predicted vs vLLM Actual Prefix Cache Hit Rate');
-    assert.equal(rowCharts[1].props.helpAlign, 'end');
-    assert.match(rowCharts[1].props.className, /\bmin-w-0\b/);
+    assert.match(satTipWithBucketTotalHtml, /Client Failed in Bucket/);
+    assert.match(satTipWithBucketTotalHtml, /2 \/ 54 \(3\.70%\)/);
+
+    // #s-cache-turns and #s-routing are mounted inside #s-kvreuse and #s-load respectively
+    const cacheTurnsAnchor = findElement(servingTree, (n) => n.props?.id === 's-cache-turns');
+    const routingAnchor = findElement(servingTree, (n) => n.props?.id === 's-routing');
+    assert.ok(cacheTurnsAnchor, 'Expected #s-cache-turns in ServingTab');
+    assert.ok(routingAnchor, 'Expected #s-routing in ServingTab');
+    const cacheChart = findElement(cacheTurnsAnchor, (n) => n.type === ChartContainer);
+    const routingChart = findElement(routingAnchor, (n) => n.type === ChartContainer);
+    assert.equal(cacheChart.props.title, 'Multi-Turn Prefix Cache Reuse');
+    assert.equal(cacheChart.props.helpAlign, 'start');
+    assert.equal(routingChart.props.title, 'EPP Predicted vs vLLM Actual Prefix Cache Hit Rate');
 
     // Disaggregated P/D (2 engine roles) renders side-by-side xl:grid-cols-2 + contiguous ReferenceArea merging
     let pdTree = null;
-    function CapturePdBottlenecks() {
-        pdTree = BottlenecksTab({
+    function CapturePdServing() {
+        pdTree = ServingTab({
             telemetry: makeRichTelemetry({
                 forensics: {
                     ...richTelemetry.forensics,
@@ -726,12 +956,13 @@ test('BottlenecksTab renders ranked findings, quantitative Per-Role Saturation T
         });
         return null;
     }
-    renderToStaticMarkup(<CapturePdBottlenecks />);
+    renderToStaticMarkup(<CapturePdServing />);
     const pdHtml = renderToStaticMarkup(pdTree);
     assert.match(pdHtml, /Prefill Role/);
     assert.match(pdHtml, /Decode Role/);
+    const pdSatSection = findElement(pdTree, (n) => n.props?.id === 's-saturation');
     const pdGrid = findElement(
-        pdTree,
+        pdSatSection,
         (n) => n.type === 'div' && typeof n.props?.className === 'string' && n.props.className.includes('xl:grid-cols-2') && Boolean(findElement(n, (c) => c.type === ComposedChart)),
     );
     assert.ok(pdGrid, 'Expected xl:grid-cols-2 grid for disaggregated Prefill + Decode roles');
@@ -745,7 +976,7 @@ test('BottlenecksTab renders ranked findings, quantitative Per-Role Saturation T
 
     // Legacy nested { roles: { ... } } format + worker role label
     const legacyHtml = renderToStaticMarkup(
-        <BottlenecksTab
+        <ServingTab
             telemetry={makeRichTelemetry({
                 forensics: {
                     ...richTelemetry.forensics,
@@ -766,10 +997,11 @@ test('BottlenecksTab renders ranked findings, quantitative Per-Role Saturation T
     assert.match(legacyHtml, /Aggregated Worker/);
     assert.match(legacyHtml, /Healthy.*100%/);
 
-    // Client-only fallback when Prometheus unavailable (client is sole role)
+    // Client-only fallback when Prometheus unavailable (client is sole role) still renders #s-saturation below unavailable banner
     const clientFallbackHtml = renderToStaticMarkup(
-        <BottlenecksTab
+        <ServingTab
             telemetry={makeRichTelemetry({
+                server_telemetry: { available: false, status: 'unavailable' },
                 forensics: {
                     ...richTelemetry.forensics,
                     timeline_buckets: [
@@ -780,22 +1012,23 @@ test('BottlenecksTab renders ranked findings, quantitative Per-Role Saturation T
             })}
         />,
     );
+    assert.match(clientFallbackHtml, /Server telemetry unavailable/);
+    assert.match(clientFallbackHtml, /id="s-saturation"/);
     assert.match(clientFallbackHtml, /Client-Only Saturation Fallback/);
     assert.match(clientFallbackHtml, /Server queue depth and KV cache saturation telemetry require Prometheus/);
     assert.match(clientFallbackHtml, /Failed Requests: 4/);
 
-    // Empty timeline_buckets & empty routing_vs_cache state
-    const emptyHtml = renderToStaticMarkup(
-        <BottlenecksTab telemetry={{ forensics: {}, server_telemetry: {} }} />,
+    // Empty timeline_buckets & empty routing_vs_cache state on ServingTab
+    const emptyServingHtml = renderToStaticMarkup(
+        <ServingTab telemetry={{ forensics: {}, server_telemetry: { available: true, status: 'available' } }} />,
     );
-    assert.match(emptyHtml, /No critical bottlenecks detected/);
-    assert.match(emptyHtml, /Per-role saturation timeline unavailable/);
-    assert.match(emptyHtml, /EPP vs vLLM cache comparison unavailable/);
+    assert.match(emptyServingHtml, /Per-role saturation timeline unavailable/);
+    assert.match(emptyServingHtml, /EPP vs vLLM cache comparison unavailable/);
 
     // Degenerate 1-bucket start_seconds === end_seconds (0..0s) & string bucket_index: "0"
     let degenerateTree = null;
-    function CaptureDegenerateBottlenecks() {
-        degenerateTree = BottlenecksTab({
+    function CaptureDegenerateServing() {
+        degenerateTree = ServingTab({
             telemetry: makeRichTelemetry({
                 forensics: {
                     ...richTelemetry.forensics,
@@ -816,7 +1049,7 @@ test('BottlenecksTab renders ranked findings, quantitative Per-Role Saturation T
         });
         return null;
     }
-    renderToStaticMarkup(<CaptureDegenerateBottlenecks />);
+    renderToStaticMarkup(<CaptureDegenerateServing />);
     const degenerateChart = findElement(
         degenerateTree,
         (n) => n.type === ComposedChart && Boolean(findElement(n, (c) => c.type === ReferenceArea)),
@@ -830,8 +1063,8 @@ test('BottlenecksTab renders ranked findings, quantitative Per-Role Saturation T
 
     // String bucket_index without start_seconds/end_seconds must coerce numerically (not "01" / "00.5")
     let stringIdxTree = null;
-    function CaptureStringIdxBottlenecks() {
-        stringIdxTree = BottlenecksTab({
+    function CaptureStringIdxServing() {
+        stringIdxTree = ServingTab({
             telemetry: makeRichTelemetry({
                 forensics: {
                     ...richTelemetry.forensics,
@@ -843,9 +1076,10 @@ test('BottlenecksTab renders ranked findings, quantitative Per-Role Saturation T
         });
         return null;
     }
-    renderToStaticMarkup(<CaptureStringIdxBottlenecks />);
+    renderToStaticMarkup(<CaptureStringIdxServing />);
     const stringIdxHtml = renderToStaticMarkup(stringIdxTree);
-    const strChart = findElement(stringIdxTree, (n) => n.type === ComposedChart);
+    const strSatSection = findElement(stringIdxTree, (n) => n.props?.id === 's-saturation');
+    const strChart = findElement(strSatSection, (n) => n.type === ComposedChart);
     assert.equal(strChart.props.data[0].t, 0.5);
     assert.equal(strChart.props.data[0].start_seconds, 0);
     assert.equal(strChart.props.data[0].end_seconds, 1);
@@ -935,20 +1169,22 @@ test('RequestsTab renders replay fidelity, normalized LatencyHeatmap, Bailian se
             onOpenErrorInspector={() => {}}
         />,
     );
+    assert.match(html, /id="r-fidelity"/);
     assert.match(html, /Trace Replay Fidelity · Rate/);
     assert.match(html, /Schedule Drift \(ms\)/);
     assert.match(html, /TTFT by Time and Input Sequence Length/);
     assert.match(html, /TPOT by Time and Output Sequence Length/);
     assert.match(html, /Sessions over Time/);
     assert.match(html, /Correlated: 1,100 \/ 1,200 \(91\.60%\)/);
-    assert.match(html, /One row per concurrent session slot/);
-    assert.match(html, /shaded span = warmup/);
+    assert.match(html, /One row per concurrent session slot · Requests packed into slots · a slot is reused once its last request finished/);
+    assert.doesNotMatch(html, /shaded span = warmup/);
     assert.match(html, /cold \(&lt;10%\)/);
     assert.match(html, /partial \(10–70%\)/);
     assert.match(html, /warm \(≥70%\)/);
     assert.match(html, /3 slots at peak · 3 requests · 3 sessions/);
     assert.match(html, />S1</);
     assert.match(html, />S3</);
+    assert.match(html, /id="r-errors"/);
     assert.match(html, /Error Breakdown &amp; Drill-Down/);
     assert.match(html, /HTTP 503/);
 
@@ -1315,7 +1551,7 @@ test('OverviewTab, BottlenecksTab, and RequestsTab handle leading null buckets, 
     assert.equal(dotForIso1?.type, 'circle');
     assert.equal(dotForNull, null);
 
-    // 4. BottlenecksTab single non-null routing point -> visible dot config
+    // 4. ServingTab #s-routing single non-null routing point -> visible dot config
     const singleRoutingTelemetry = makeRichTelemetry({
         forensics: {
             ...makeRichTelemetry().forensics,
@@ -1330,13 +1566,13 @@ test('OverviewTab, BottlenecksTab, and RequestsTab handle leading null buckets, 
             },
         },
     });
-    let bottleneckTree = null;
-    function CaptureSingleBottlenecks() {
-        bottleneckTree = BottlenecksTab({ telemetry: singleRoutingTelemetry });
+    let servingRoutingTree = null;
+    function CaptureSingleRouting() {
+        servingRoutingTree = ServingTab({ telemetry: singleRoutingTelemetry });
         return null;
     }
-    renderToStaticMarkup(<CaptureSingleBottlenecks />);
-    const vllmLine = findElement(bottleneckTree, (n) => n.props?.dataKey === 'vllm_hit_pct');
+    renderToStaticMarkup(<CaptureSingleRouting />);
+    const vllmLine = findElement(servingRoutingTree, (n) => n.props?.dataKey === 'vllm_hit_pct');
     assert.equal(typeof vllmLine.props.dot, 'object');
     assert.ok(vllmLine.props.dot.r > 0);
 
@@ -1559,6 +1795,7 @@ test('ServingTab renders sticky sub-category pill bar and all 10 Serving sub-cat
         'All',
         'Topology &amp; Replay',
         'Latency',
+        'Saturation',
         'Engine · vLLM',
         'Load',
         'KV Cache',
@@ -1574,6 +1811,7 @@ test('ServingTab renders sticky sub-category pill bar and all 10 Serving sub-cat
     for (const heading of [
         'Topology &amp; Traffic Replay',
         'Latency · Server &amp; Stage Breakdown',
+        'Saturation · Per-Role Timeline',
         'Engine · vLLM',
         'Load · Inference Gateway &amp; EPP Routing',
         'KV Cache · Capacity &amp; Usage',
@@ -1609,7 +1847,7 @@ test('ServingTab renders sticky sub-category pill bar and all 10 Serving sub-cat
         walk(node.props?.children);
     };
     walk(capturedServingTree);
-    assert.equal(pillTabs.length, 11);
+    assert.equal(pillTabs.length, 12);
 });
 
 test('RequestsTab uses fidelity_series and OverviewTab marks send-vs-drain boundary when drain >= 3s', () => {
@@ -1655,7 +1893,9 @@ test('RequestsTab uses fidelity_series and OverviewTab marks send-vs-drain bound
     const reqHtml = renderToStaticMarkup(
         <RequestsTab task={drainTask} telemetry={drainTelemetry} analysisWindow="full" />,
     );
-    assert.match(reqHtml, /Send window: 0–19\.67s · Grace drain: 19\.67–49\.88s \(in-flight completion\)/);
+    assert.match(reqHtml, /Target trace arrival rate vs actual dispatched \/ completed rate/);
+    assert.match(reqHtml, /Client dispatch skew relative to trace schedule/);
+    assert.doesNotMatch(reqHtml, /Grace drain:|Send window:|· drain /);
     assert.match(reqHtml, /Send: 0–19\.67s/);
 
     let requestsTree = null;
@@ -1675,7 +1915,9 @@ test('RequestsTab uses fidelity_series and OverviewTab marks send-vs-drain bound
     const overviewHtml = renderToStaticMarkup(
         <OverviewTab task={drainTask} telemetry={drainTelemetry} analysisWindow="full" />,
     );
-    assert.match(overviewHtml, /Drain starts at 19\.67s/);
+    assert.match(overviewHtml, /Arrived, completed, and SLO-compliant goodput request rates \(req\/s\)/);
+    assert.match(overviewHtml, /Client in-flight requests vs vLLM running requests/);
+    assert.doesNotMatch(overviewHtml, /Drain starts at|Shaded warmup|shaded warmup/);
 
     let overviewTree = null;
     function CaptureOverview() {
@@ -1848,9 +2090,16 @@ test('ServingTab renders topology-aware multi-tier KV Offload cards on aggregate
         },
     });
 
-    const html = renderToStaticMarkup(<ServingTab telemetry={aggOffloadTelemetry} />);
+    const calls = [];
+    let capturedTree = null;
+    function CaptureServingAgg() {
+        capturedTree = ServingTab({ telemetry: aggOffloadTelemetry, onSelectTab: (...args) => calls.push(args) });
+        return null;
+    }
+    const html = renderToStaticMarkup(<ServingTab telemetry={aggOffloadTelemetry} onSelectTab={() => {}} />);
+    renderToStaticMarkup(<CaptureServingAgg />);
     assert.match(html, /KV Offload · Multi-Tier Usage &amp; Offload/);
-    assert.match(html, /P\/D NIXL: N\/A \(Aggregated\)/);
+    assert.doesNotMatch(html, /P\/D NIXL: N\/A \(Aggregated\)/);
     assert.match(html, /VRAM KV Cache Usage/);
     assert.match(html, /CPU KV Cache Usage/);
     assert.match(html, /NVMe KV Cache Usage/);
@@ -1861,16 +2110,25 @@ test('ServingTab renders topology-aware multi-tier KV Offload cards on aggregate
     assert.match(html, /128 MB|128 MiB/);
     assert.match(html, /KV Offload Lookup Sync Delay \(P95\)/);
     assert.match(html, /3\.40 ms/);
+    assert.match(html, /Inspect KV Offload &amp; Restore/);
     assert.doesNotMatch(html, /NIXL KV Transfer Throughput/);
     assert.doesNotMatch(html, /NIXL KV Transfer Failures/);
     assert.doesNotMatch(html, /Not enabled/);
+
+    const jumpBtn = findElement(
+        capturedTree,
+        (n) => typeof n.props?.onClick === 'function' && /Inspect KV Offload &amp; Restore|Inspect KV Offload & Restore/.test(renderToStaticMarkup(n)),
+    );
+    assert.ok(jumpBtn, 'Expected Inspect KV Offload & Restore jump button in #s-offload');
+    jumpBtn.props.onClick();
+    assert.deepEqual(calls, [['transfer', 'dt-offload']]);
 });
 
-test('ServingTab #s-offload separates 3-tier KV cache usage (%) chart from data movement throughput (MiB/s) chart', () => {
-    const captureServing = (telemetry) => {
+test('ServingTab #s-offload renders 3-tier KV cache usage (%) chart and compact transfer summary strip with Data Transfer jump links', () => {
+    const captureServing = (telemetry, onSelectTab = () => {}) => {
         let tree = null;
         function Capture() {
-            tree = ServingTab({ telemetry });
+            tree = ServingTab({ telemetry, onSelectTab });
             return null;
         }
         renderToStaticMarkup(<Capture />);
@@ -1915,7 +2173,7 @@ test('ServingTab #s-offload separates 3-tier KV cache usage (%) chart from data 
         },
     });
 
-    const aggHtml = renderToStaticMarkup(<ServingTab telemetry={multiTierAggTelemetry} />);
+    const aggHtml = renderToStaticMarkup(<ServingTab telemetry={multiTierAggTelemetry} onSelectTab={() => {}} />);
     assert.match(aggHtml, /VRAM KV Cache Usage/);
     assert.match(aggHtml, /68\.40%/);
     assert.match(aggHtml, /CPU KV Cache Usage/);
@@ -1923,9 +2181,12 @@ test('ServingTab #s-offload separates 3-tier KV cache usage (%) chart from data 
     assert.match(aggHtml, /NVMe KV Cache Usage/);
     assert.match(aggHtml, /18\.60%/);
     assert.match(aggHtml, /KV Cache Usage by Tier/);
-    assert.match(aggHtml, /KV Offload &amp; Restore Throughput/);
+    assert.match(aggHtml, /KV Transfer &amp; Offload Summary/);
+    assert.match(aggHtml, /100 MiB\/s/);
+    assert.match(aggHtml, /50 MiB\/s/);
 
-    const aggTree = captureServing(multiTierAggTelemetry);
+    const aggCalls = [];
+    const aggTree = captureServing(multiTierAggTelemetry, (...args) => aggCalls.push(args));
     const offloadSectionAgg = findElement(aggTree, (n) => n.type === 'section' && n.props?.id === 's-offload');
     assert.ok(offloadSectionAgg);
 
@@ -1960,33 +2221,20 @@ test('ServingTab #s-offload separates 3-tier KV cache usage (%) chart from data 
     assert.match(tierTooltipHtml, /34\.40%/);
     assert.match(tierTooltipHtml, /22\.20%/);
 
-    const aggThroughputCard = findElement(offloadSectionAgg, (n) => n.type === ChartContainer && n.props?.title === 'KV Offload & Restore Throughput');
-    assert.ok(aggThroughputCard, 'Expected KV Offload & Restore Throughput chart in #s-offload');
-    const throughputYAxesAgg = findAllElements(aggThroughputCard, (n) => n.type === YAxis);
-    assert.equal(throughputYAxesAgg.length, 1, 'Expected single YAxis (MiB/s) on throughput chart without right % axis');
-    assert.equal(throughputYAxesAgg[0].props.label.value, 'MiB/s');
-    const throughputLinesAgg = findAllElements(aggThroughputCard, (n) => n.type === Line);
-    assert.deepEqual(
-        throughputLinesAgg.map((l) => l.props.dataKey),
-        ['kv_offload_mbps', 'kv_restore_mbps'],
+    assert.equal(
+        findElement(offloadSectionAgg, (n) => n.type === ChartContainer && n.props?.title === 'KV Offload & Restore Throughput') ?? null,
+        null,
+        'Heavy throughput time-series chart moved to DataTransferTab #dt-offload',
     );
-    assert.equal(throughputLinesAgg.some((l) => l.props.dataKey === 'cpu_kv_pct'), false);
-    const throughputTooltip = findElement(aggThroughputCard, (n) => n.type === Tooltip);
-    const throughputTooltipHtml = renderToStaticMarkup(
-        React.cloneElement(throughputTooltip.props.content, {
-            active: true,
-            label: 5,
-            payload: [
-                { dataKey: 'kv_offload_mbps', name: 'KV Offload (MiB/s)', value: 200, color: CHART_SERIES[0] },
-                { dataKey: 'kv_restore_mbps', name: 'KV Restore (MiB/s)', value: 100, color: CHART_SERIES[1] },
-            ],
-        }),
+    const aggOffloadJump = findElement(
+        offloadSectionAgg,
+        (n) => typeof n.props?.onClick === 'function' && /Inspect KV Offload/.test(renderToStaticMarkup(n)),
     );
-    assert.match(throughputTooltipHtml, /200 MiB\/s/);
-    assert.match(throughputTooltipHtml, /100 MiB\/s/);
-    assert.doesNotMatch(throughputTooltipHtml, /%/);
+    assert.ok(aggOffloadJump);
+    aggOffloadJump.props.onClick();
+    assert.deepEqual(aggCalls, [['transfer', 'dt-offload']]);
 
-    // Disaggregated / NIXL mode also separates charts and includes nixl_mbps only in throughput chart
+    // Disaggregated / NIXL mode shows concise P/D NIXL summary strip + both jump buttons
     const nixlTelemetry = makeRichTelemetry({
         server_telemetry: {
             ...multiTierAggTelemetry.server_telemetry,
@@ -2002,18 +2250,16 @@ test('ServingTab #s-offload separates 3-tier KV cache usage (%) chart from data 
             })),
         },
     });
-    const nixlTree = captureServing(nixlTelemetry);
+    const nixlCalls = [];
+    const nixlTree = captureServing(nixlTelemetry, (...args) => nixlCalls.push(args));
     const offloadSectionNixl = findElement(nixlTree, (n) => n.type === 'section' && n.props?.id === 's-offload');
-    const nixlThroughputCard = findElement(
+    const nixlJump = findElement(
         offloadSectionNixl,
-        (n) => n.type === ChartContainer && n.props?.title === 'KV Offload, Restore & NIXL Transfer Throughput',
+        (n) => typeof n.props?.onClick === 'function' && /Inspect NIXL Transfer/.test(renderToStaticMarkup(n)),
     );
-    assert.ok(nixlThroughputCard);
-    assert.equal(findAllElements(nixlThroughputCard, (n) => n.type === YAxis).length, 1);
-    assert.deepEqual(
-        findAllElements(nixlThroughputCard, (n) => n.type === Line).map((l) => l.props.dataKey),
-        ['kv_offload_mbps', 'kv_restore_mbps', 'nixl_mbps'],
-    );
+    assert.ok(nixlJump, 'Expected Inspect NIXL Transfer jump button in #s-offload on P/D runs');
+    nixlJump.props.onClick();
+    assert.deepEqual(nixlCalls, [['transfer', 'dt-nixl']]);
 });
 
 test('SystemTab renders v3 server_telemetry.system and energy host metrics', () => {
@@ -2233,7 +2479,7 @@ test('SimulationTaskDetails displays Grace period from run_manifest.replay and s
                 full: { duration_seconds: 20 },
             },
         },
-        server_telemetry: { ...base.server_telemetry, per_pod: [], series: [] },
+        server_telemetry: { ...base.server_telemetry, per_pod: [], series: [], energy: null, summary: {} },
         run_manifest: {
             execution_started_at: '2026-01-01T00:00:00Z',
             backend: 'trace-replayer',
@@ -2440,9 +2686,9 @@ test('ServingTab renders topology-aware EPP Predicted Prefix Cache Hit Rate on a
     assert.match(disaggHtml, /16\.88%/);
 });
 
-test('BottlenecksTab computes 0..100 epp_hit_pct per series point from router token rates without treating null as zero', () => {
+test('ServingTab #s-routing computes 0..100 epp_hit_pct per series point from router token rates without treating null as zero', () => {
     const base = makeRichTelemetry();
-    const bottlenecksTelemetry = {
+    const routingTelemetry = {
         ...base,
         forensics: {
             ...base.forensics,
@@ -2472,21 +2718,21 @@ test('BottlenecksTab computes 0..100 epp_hit_pct per series point from router to
         },
     };
 
-    const html = renderToStaticMarkup(<BottlenecksTab telemetry={bottlenecksTelemetry} />);
+    const html = renderToStaticMarkup(<ServingTab telemetry={routingTelemetry} />);
     assert.match(html, /16\.88%/);
     assert.doesNotMatch(html, /0\.17%/);
 
     let capturedTree = null;
-    function CaptureBottlenecks() {
-        capturedTree = BottlenecksTab({ telemetry: bottlenecksTelemetry });
+    function CaptureServingRouting() {
+        capturedTree = ServingTab({ telemetry: routingTelemetry });
         return null;
     }
-    renderToStaticMarkup(<CaptureBottlenecks />);
+    renderToStaticMarkup(<CaptureServingRouting />);
     const routingChart = findElement(
         capturedTree,
         (n) => Array.isArray(n.props?.data) && typeof n.props.data[0]?.epp_hit_pct === 'number',
     );
-    assert.ok(routingChart, 'Expected Router / EPP Cache View vs vLLM Reality chart');
+    assert.ok(routingChart, 'Expected Router / EPP Cache View vs vLLM Reality chart in ServingTab #s-routing');
     assert.ok(Math.abs(routingChart.props.data[0].epp_hit_pct - 16.879) < 1e-6);
     assert.equal(routingChart.props.data[1].epp_hit_pct, null);
     assert.equal(routingChart.props.data[1].vllm_hit_pct, 15.0);
@@ -2541,7 +2787,7 @@ test('OverviewTab, BottlenecksTab, RequestsTab, and SystemTab render role="toolt
     };
     const task = makeRichTask();
 
-    // 1. OverviewTab: Verdict banner, 7 StatCards + detail rows, 5 charts, clickable Error Rate card without nested <button>
+    // 1. OverviewTab: Verdict banner, 8 StatCards + detail rows, 5 charts, clickable Error Rate card without nested <button>
     const overviewHtml = renderToStaticMarkup(
         <OverviewTab
             task={task}
@@ -2563,6 +2809,7 @@ test('OverviewTab, BottlenecksTab, RequestsTab, and SystemTab render role="toolt
         'Error Rate help',
         'Peak KV Cache Usage help',
         'XPU Power &amp; Energy help',
+        'Cached Input Token Share help',
         'Throughput over Time help',
         'Latency over Time help',
         'In-Flight Concurrency help',
@@ -2571,21 +2818,35 @@ test('OverviewTab, BottlenecksTab, RequestsTab, and SystemTab render role="toolt
         assert.match(overviewHtml, new RegExp(`aria-label="${label}"`));
     }
 
-    // 2. BottlenecksTab: Findings, timeline legend + Role header, TTFT decomposition stages, follow-up stats, EPP vs vLLM, per-pod headers
+    // 2. BottlenecksTab (pure): Verdict Summary + Ranked Findings tooltips without nested <button> tags
     const bottlenecksHtml = renderToStaticMarkup(
         <BottlenecksTab telemetry={fullTelemetry} onSelectTab={() => {}} />,
     );
     assertNoNestedButtons(bottlenecksHtml, 'BottlenecksTab');
     const bottlenecksTooltips = (bottlenecksHtml.match(/role="tooltip"/g) || []).length;
-    assert.ok(bottlenecksTooltips >= 25, `Expected comprehensive tooltips on BottlenecksTab, got ${bottlenecksTooltips}`);
+    assert.ok(bottlenecksTooltips >= 6, `Expected pure verdict & findings tooltips on BottlenecksTab, got ${bottlenecksTooltips}`);
     for (const label of [
+        'Automated forensics verdict help',
+        'Primary limit help',
+        'Verdict severity help',
         'Ranked Bottleneck Findings help',
+        'Finding severity help',
+    ]) {
+        assert.match(bottlenecksHtml, new RegExp(`aria-label="(?:${label})"`));
+    }
+
+    // 2b. ServingTab migrated sections: timeline legend + Role header, TTFT decomposition stages, follow-up stats, EPP vs vLLM, per-pod headers
+    const servingMigratedHtml = renderToStaticMarkup(
+        <ServingTab telemetry={fullTelemetry} onSelectTab={() => {}} />,
+    );
+    assertNoNestedButtons(servingMigratedHtml, 'ServingTab migrated sections');
+    for (const label of [
         'Per-Role Saturation Timeline help',
         'Serving role help',
         'TTFT Stage Decomposition help',
-        'Prefill Time help',
-        'Queue Time help',
-        'Client / Gateway / Network help',
+        'Prefill Execution help',
+        'Queue Wait help',
+        'Gateway &amp; Routing Overhead help',
         'Follow-up turns count help',
         'EPP Predicted hit help',
         'vLLM Actual hit help',
@@ -2593,11 +2854,17 @@ test('OverviewTab, BottlenecksTab, RequestsTab, and SystemTab render role="toolt
         'Pod column help',
         'Peak KV Cache \\(%\\)|Pod peak KV column help',
     ]) {
-        assert.match(bottlenecksHtml, new RegExp(`aria-label="(?:${label})"`));
+        assert.match(servingMigratedHtml, new RegExp(`aria-label="(?:${label})"`));
     }
-    assert.match(bottlenecksHtml, /overflow-x-auto lg:overflow-visible/);
-    assert.ok(
-        bottlenecksHtml.indexOf('aria-label="Serving role help"') < bottlenecksHtml.indexOf('overflow-x-auto'),
+    assert.match(servingMigratedHtml, /overflow-x-auto lg:overflow-visible/);
+    const satStart = servingMigratedHtml.indexOf('id="s-saturation"');
+    const satKvReuseIdx = servingMigratedHtml.indexOf('id="s-kvreuse"', satStart);
+    const satSlice = servingMigratedHtml.slice(satStart, satKvReuseIdx !== -1 ? satKvReuseIdx : undefined);
+    const roleHelpIdx = satSlice.indexOf('aria-label="Serving role help"');
+    assert.ok(roleHelpIdx !== -1, 'Expected Serving role help inside #s-saturation');
+    assert.equal(
+        satSlice.slice(0, roleHelpIdx).includes('overflow-x-auto'),
+        false,
         'Expected Serving role help to remain outside any horizontally scrollable wrapper',
     );
 
@@ -4791,7 +5058,8 @@ test('RequestsTab renders clientSeries.slot_lanes with S1..Sn rows, 3-tier legen
         />,
     );
     assert.match(html, /Sessions over Time/);
-    assert.match(html, /One row per concurrent session slot · Requests packed into slots · a slot is reused once its last request finished · shaded span = warmup/);
+    assert.match(html, /One row per concurrent session slot · Requests packed into slots · a slot is reused once its last request finished/);
+    assert.doesNotMatch(html, /shaded span = warmup/);
     assert.match(html, /cold \(&lt;10%\)/);
     assert.match(html, /partial \(10–70%\)/);
     assert.match(html, /warm \(≥70%\)/);
@@ -5886,7 +6154,8 @@ test('LatencyHeatmap renders inside ChartContainer with theme-aware SVG, legend,
         />,
     );
     assert.match(requestsHtml, /Per-request TTFT \(ms\) by elapsed time and input sequence length \(tokens\)/);
-    assert.match(requestsHtml, /Per-request TPOT \(ms\/tok\) by elapsed time and output sequence length \(tokens\)/);
+    assert.match(requestsHtml, /Per-request TPOT \(ms\) by elapsed time and output sequence length \(tokens\)/);
+    assert.doesNotMatch(requestsHtml, /ms\/tok|\/tok\b/i);
     assert.match(requestsHtml, /24 × 16 grid · 19 requests \(legacy binned fallback\)/);
 
     // Interactive hover tooltip and clamping in mounted DOM
@@ -6055,7 +6324,7 @@ test('LatencyHeatmap and normalizeHeatmapData ignore null/empty bounds and prese
     });
 });
 
-test('BottlenecksTab #b-stage-breakdown renders Request Stage Latency Breakdown with P50/P90 toggle, share pills, peak-shift banner, engine-agnostic tooltips, and client-fallback gating', async (t) => {
+test('ServingTab #s-latency consolidates Request Stage Latency Breakdown with P50/P90 toggle, Dominant badge, share pills, peak-shift banner, engine-agnostic tooltips, and client-fallback rendering', async (t) => {
     const stageBreakdownPayload = {
         available: true,
         source: 'server_telemetry',
@@ -6115,36 +6384,42 @@ test('BottlenecksTab #b-stage-breakdown renders Request Stage Latency Breakdown 
         },
     });
 
-    const html = renderToStaticMarkup(<BottlenecksTab telemetry={serverTelemetry} onSelectTab={() => {}} />);
-    assertNoNestedButtons(html, 'BottlenecksTab stage breakdown');
-    assert.match(html, /id="b-stage-breakdown"/);
+    const html = renderToStaticMarkup(<ServingTab telemetry={serverTelemetry} onSelectTab={() => {}} />);
+    assertNoNestedButtons(html, 'ServingTab stage breakdown');
+    assert.match(html, /id="s-latency"/);
     assert.match(html, /Request Stage Latency Breakdown/);
-    assert.match(html, /Stacked P50 stage latencies \(EPP Scheduling \+ Queue Time \+ Prefill Time \+ Decode Time\)/);
-    assert.match(html, /Dominant: Decode Time · 85\.90%/);
+    assert.match(html, /Stacked P50 stage latencies \(EPP Scheduling \+ Queue Wait \+ Prefill Execution \+ Decode Generation\)/);
+    assert.match(html, /Dominant: Decode Generation · 85\.90%/);
+    assert.match(html, /Peak Shift/);
     assert.match(html, /Peak window at t=40s shifted dominant stage from Decode Time to Queue Time/);
     assert.match(html, /Stage Share Summary \(P50\)/);
-    assert.match(html, /Client \/ Gateway \/ Network/);
-    assert.match(html, /Serving · Latency/);
+    assert.match(html, /Gateway &amp; Routing Overhead/);
+    assert.doesNotMatch(html, />Serving · Latency</);
 
-    // Verify engine-agnostic tooltips in Request Stage Latency Breakdown (no raw vllm:... metric names)
-    const stageSectionStart = html.indexOf('id="b-stage-breakdown"');
+    // Verify engine-agnostic prose/titles in Request Stage Latency Breakdown while formulas cite exact PromQL sources
+    const stageSectionStart = html.indexOf('Request Stage Latency Breakdown');
     const ttftSectionStart = html.indexOf('TTFT Stage Decomposition');
     const stageCardHtml = html.slice(stageSectionStart, ttftSectionStart);
-    assert.doesNotMatch(stageCardHtml, /vllm:/i);
-    assert.doesNotMatch(stageCardHtml, /\bRouter\b/i);
+    const stageCardProseHtml = stageCardHtml.replace(/<span\b[^>]*\blens-help-formula\b[\s\S]*?<\/code><\/span>/g, '');
+    assert.doesNotMatch(stageCardProseHtml, /vllm:/i);
+    assert.doesNotMatch(stageCardProseHtml, /\bRouter\b/i);
+    assert.match(stageCardHtml, /llm_d_epp_scheduler_e2e_duration_seconds/);
+    assert.match(stageCardHtml, /vllm:request_queue_time_seconds/);
+    assert.match(stageCardHtml, /vllm:request_prefill_time_seconds/);
+    assert.match(stageCardHtml, /vllm:request_decode_time_seconds/);
 
-    // Verify stacked AreaChart series order & CHART_SERIES[3],[2],[0],[1] colors
-    let bottlenecksTree = null;
-    function CaptureBottlenecksStage() {
-        bottlenecksTree = BottlenecksTab({ telemetry: serverTelemetry, onSelectTab: () => {} });
+    // Verify stacked AreaChart series order & sequential CHART_SERIES[0..3] colors
+    let servingTree = null;
+    function CaptureServingStage() {
+        servingTree = ServingTab({ telemetry: serverTelemetry, onSelectTab: () => {} });
         return null;
     }
-    renderToStaticMarkup(<CaptureBottlenecksStage />);
+    renderToStaticMarkup(<CaptureServingStage />);
     const stageChart = findElement(
-        bottlenecksTree,
+        servingTree,
         (n) => n.type === AreaChart && Boolean(findElement(n, (c) => c.type === Area && c.props?.dataKey === 'epp_sched_ms')),
     );
-    assert.ok(stageChart, 'Expected stacked AreaChart in BottlenecksTab #b-stage-breakdown');
+    assert.ok(stageChart, 'Expected stacked AreaChart in ServingTab #s-latency');
     const stageAreas = [];
     const walkAreas = (node) => {
         if (!node) return;
@@ -6155,9 +6430,9 @@ test('BottlenecksTab #b-stage-breakdown renders Request Stage Latency Breakdown 
     };
     walkAreas(stageChart);
     assert.deepEqual(stageAreas.map((a) => a.props.dataKey), ['epp_sched_ms', 'queue_ms', 'prefill_ms', 'decode_ms']);
-    assert.deepEqual(stageAreas.map((a) => a.props.stroke), [CHART_SERIES[3], CHART_SERIES[2], CHART_SERIES[0], CHART_SERIES[1]]);
+    assert.deepEqual(stageAreas.map((a) => a.props.stroke), [CHART_SERIES[0], CHART_SERIES[1], CHART_SERIES[2], CHART_SERIES[3]]);
 
-    // Client-fallback mode hides Serving · Latency deep-link and renders client-estimated stages
+    // Client-fallback mode renders unavailable banner AND STILL renders #s-latency client-estimated stages below it
     const clientOnlyTelemetry = makeRichTelemetry({
         forensics: {
             ...makeRichTelemetry().forensics,
@@ -6194,12 +6469,40 @@ test('BottlenecksTab #b-stage-breakdown renders Request Stage Latency Breakdown 
         },
         server_telemetry: { available: false, status: 'unavailable' },
     });
-    const clientHtml = renderToStaticMarkup(<BottlenecksTab telemetry={clientOnlyTelemetry} onSelectTab={() => {}} />);
-    assert.doesNotMatch(clientHtml, /Serving · Latency/);
+    const clientHtml = renderToStaticMarkup(<ServingTab telemetry={clientOnlyTelemetry} onSelectTab={() => {}} />);
+    assert.match(clientHtml, /Server telemetry unavailable/);
+    assert.match(clientHtml, /id="s-latency"/);
     assert.match(clientHtml, /Client TTFT \(Unattributed\)/);
-    assert.match(clientHtml, /Decode Time \(Est\.\)/);
-    assert.match(clientHtml, /Dominant: Decode Time · 88\.20%/);
-    assert.doesNotMatch(clientHtml, /vllm:/i);
+    assert.match(clientHtml, /Decode Generation \(Est\.\)/);
+    assert.match(clientHtml, /Dominant: Decode Generation · 88\.20%/);
+    const clientProseHtml = clientHtml.replace(/<span\b[^>]*\blens-help-formula\b[\s\S]*?<\/code><\/span>/g, '');
+    assert.doesNotMatch(clientProseHtml, /vllm:/i);
+    const clientStageStart = clientHtml.indexOf('id="s-latency"');
+    const clientStageEnd = clientHtml.indexOf('TTFT Stage Decomposition');
+    const clientStageSlice = clientHtml.slice(clientStageStart, clientStageEnd !== -1 ? clientStageEnd : undefined);
+    assert.doesNotMatch(clientStageSlice, /vllm:/i);
+
+    // Client-only fallback renders #s-latency, #s-ttft-decomp, and #s-saturation below unavailable banner when all 3 have data
+    const clientAllThreeHtml = renderToStaticMarkup(
+        <ServingTab
+            telemetry={{
+                ...clientOnlyTelemetry,
+                forensics: {
+                    ...clientOnlyTelemetry.forensics,
+                    ttft_decomposition: {
+                        available: true,
+                        mean: { available: true, prefill_time_ms: 95, queue_time_ms: 35, gateway_overhead_ms: 15 },
+                    },
+                    timeline_buckets: makeRichTelemetry().forensics.timeline_buckets,
+                },
+            }}
+            onSelectTab={() => {}}
+        />,
+    );
+    assert.match(clientAllThreeHtml, /Server telemetry unavailable/);
+    assert.match(clientAllThreeHtml, /id="s-latency"/);
+    assert.match(clientAllThreeHtml, /id="s-ttft-decomp"/);
+    assert.match(clientAllThreeHtml, /id="s-saturation"/);
 
     const clientSummaryOnlyTelemetry = {
         ...clientOnlyTelemetry,
@@ -6218,7 +6521,7 @@ test('BottlenecksTab #b-stage-breakdown renders Request Stage Latency Breakdown 
         },
     };
 
-    // Interactive P50 -> P90 toggle + finding anchor forwarding + client_fallback dominant_e2e_stage_p90=null guard
+    // Interactive P50 -> P90 toggle + client_fallback dominant_e2e_stage_p90=null guard
     const summaryOnlyTelemetry = {
         ...serverTelemetry,
         sessions_summary: null,
@@ -6255,42 +6558,34 @@ test('BottlenecksTab #b-stage-breakdown renders Request Stage Latency Breakdown 
             series: [],
         },
     };
-    const jumps = [];
     await withMountedDom(t, async () => Response.json({}), async ({ root, doc, clickButton, flush }) => {
         await act(async () => {
             root.render(
-                <BottlenecksTab
+                <ServingTab
                     telemetry={summaryOnlyTelemetry}
-                    onSelectTab={(tab, anchor) => jumps.push({ tab, anchor })}
+                    onSelectTab={() => {}}
                 />,
             );
         });
         await flush();
         assert.match(doc.body.textContent, /Stage Share Summary \(P50\)/);
-        assert.match(doc.body.textContent, /Dominant: Decode Time · 85\.90%/);
+        assert.match(doc.body.textContent, /Dominant: Decode Generation · 85\.90%/);
 
         await clickButton(/^P90$/);
         await flush();
         assert.match(doc.body.textContent, /Stacked P90 stage latencies/);
         assert.match(doc.body.textContent, /Stage Share Summary \(P90\)/);
-        assert.match(doc.body.textContent, /Dominant: Queue Time · 53\.60%/);
-
-        await clickButton(/Serving · Latency/);
-        await clickButton(/Open Serving/);
-        assert.deepEqual(jumps, [
-            { tab: 'serving', anchor: 's-latency' },
-            { tab: 'serving', anchor: 's-latency' },
-        ]);
+        assert.match(doc.body.textContent, /Dominant: Queue Wait · 53\.60%/);
 
         // Re-render in client_fallback mode where dominant_e2e_stage_p90 is null:
-        // P50 shows Dominant: Decode Time · 88.20%, and P90 must NOT fall back to P50's dominant_e2e_stage
+        // P50 shows Dominant: Decode Generation · 88.20%, and P90 must NOT fall back to P50's dominant_e2e_stage
         await act(async () => {
-            root.render(<BottlenecksTab telemetry={clientSummaryOnlyTelemetry} onSelectTab={() => {}} />);
+            root.render(<ServingTab telemetry={clientSummaryOnlyTelemetry} onSelectTab={() => {}} />);
         });
         await flush();
         await clickButton(/^P50$/);
         await flush();
-        assert.match(doc.body.textContent, /Dominant: Decode Time · 88\.20%/);
+        assert.match(doc.body.textContent, /Dominant: Decode Generation · 88\.20%/);
         await clickButton(/^P90$/);
         await flush();
         assert.doesNotMatch(doc.body.textContent, /Dominant:/);
@@ -6310,7 +6605,7 @@ test('BottlenecksTab #b-stage-breakdown renders Request Stage Latency Breakdown 
             },
         };
         await act(async () => {
-            root.render(<BottlenecksTab telemetry={partialP90SliceTelemetry} onSelectTab={() => {}} />);
+            root.render(<ServingTab telemetry={partialP90SliceTelemetry} onSelectTab={() => {}} />);
         });
         await flush();
         await clickButton(/^P90$/);
@@ -6337,15 +6632,15 @@ test('BottlenecksTab #b-stage-breakdown renders Request Stage Latency Breakdown 
             },
         },
     });
-    const p90OnlyStageHtml = renderToStaticMarkup(<BottlenecksTab telemetry={p90OnlyStageTelemetry} onSelectTab={() => {}} />);
+    const p90OnlyStageHtml = renderToStaticMarkup(<ServingTab telemetry={p90OnlyStageTelemetry} onSelectTab={() => {}} />);
     assert.match(p90OnlyStageHtml, /Stacked P90 stage latencies/);
     assert.match(p90OnlyStageHtml, /Stage Share Summary \(P90\)/);
-    assert.match(p90OnlyStageHtml, /Dominant: Queue Time · 53\.60%/);
+    assert.match(p90OnlyStageHtml, /Dominant: Queue Wait · 53\.60%/);
     assert.match(p90OnlyStageHtml, /disabled=""[^>]*>P50</);
 
     // Trigger C: Mean-only client_fallback renders Stage Share Summary (Mean)
     const meanOnlyClientHtml = renderToStaticMarkup(
-        <BottlenecksTab
+        <ServingTab
             telemetry={makeRichTelemetry({
                 forensics: {
                     ...makeRichTelemetry().forensics,
@@ -6403,7 +6698,7 @@ test('ServingTab #s-latency supports P50/P90 toggle, dynamic subtitle, engine-ag
     const html = renderToStaticMarkup(<ServingTab telemetry={p90ServingTelemetry} />);
     assertNoNestedButtons(html, 'ServingTab P50/P90');
     assert.match(html, /id="s-latency" class="space-y-4 scroll-mt-16"/);
-    assert.match(html, /Stacked P50 stage latencies \(EPP Scheduling \+ Queue Time \+ Prefill Time \+ Decode Time\)/);
+    assert.match(html, /Stacked P50 stage latencies \(EPP Scheduling \+ Queue Wait \+ Prefill Execution \+ Decode Generation\)/);
     assert.match(html, /aria-pressed="true"[^>]*>P50</);
     assert.match(html, /aria-pressed="false"[^>]*>P90</);
     assert.doesNotMatch(
@@ -6430,7 +6725,7 @@ test('ServingTab #s-latency supports P50/P90 toggle, dynamic subtitle, engine-ag
         },
     };
     const p90OnlyHtml = renderToStaticMarkup(<ServingTab telemetry={p90OnlyTelemetry} />);
-    assert.match(p90OnlyHtml, /Stacked P90 stage latencies \(EPP Scheduling \+ Queue Time \+ Prefill Time \+ Decode Time\)/);
+    assert.match(p90OnlyHtml, /Stacked P90 stage latencies \(EPP Scheduling \+ Queue Wait \+ Prefill Execution \+ Decode Generation\)/);
     assert.match(p90OnlyHtml, /aria-pressed="true"[^>]*>P90</);
 
     let capturedP90Tree = null;
@@ -6452,6 +6747,13 @@ test('ServingTab #s-latency supports P50/P90 toggle, dynamic subtitle, engine-ag
     // Strip series & flow triggers in withMountedDom so Recharts ResponsiveContainer / FlowMap aren't mounted in mock DOM
     const scrollOnlyTelemetry = {
         ...base,
+        forensics: {
+            ...base.forensics,
+            timeline_buckets: [],
+            ttft_decomposition: { available: false },
+            pod_skew: {},
+            routing_vs_cache: {},
+        },
         client_series: { ...base.client_series, buckets: [], windows: {} },
         server_telemetry: {
             ...base.server_telemetry,
@@ -6466,25 +6768,44 @@ test('ServingTab #s-latency supports P50/P90 toggle, dynamic subtitle, engine-ag
         });
         await flush();
 
-        // Switch away from 'all' category so #s-latency unmounts, then trigger scrollAnchor="s-latency"
+        // Switch away from 'all' category so #s-latency and #s-saturation unmount, then trigger ANY scrollAnchor
         await clickButton(/^Engine · vLLM$/);
         await flush();
         assert.equal(findElements(doc.body, (el) => el.getAttribute('id') === 's-latency').length, 0);
+        assert.equal(findElements(doc.body, (el) => el.getAttribute('id') === 's-saturation').length, 0);
 
         await act(async () => {
-            root.render(<ServingTab telemetry={scrollOnlyTelemetry} scrollAnchor="s-latency" />);
+            root.render(<ServingTab telemetry={scrollOnlyTelemetry} scrollAnchor="s-saturation" />);
         });
         await flush();
+        assert.equal(findElements(doc.body, (el) => el.getAttribute('id') === 's-saturation').length, 1);
         assert.equal(findElements(doc.body, (el) => el.getAttribute('id') === 's-latency').length, 1);
     });
 });
 
-test('SimulationTaskDetails deep-links from Bottlenecks Serving · Latency to Serving #s-latency with smooth scroll', async (t) => {
+test('SimulationTaskDetails deep-links from Overview Automated Verdict -> Bottlenecks and from Bottlenecks -> Serving #s-latency with smooth scroll and transient highlight', async (t) => {
     const task = makeRichTask({ id: 'sim-anchor-1' });
     const baseRich = makeRichTelemetry();
     const telemetryPayload = makeRichTelemetry({
         forensics: {
             ...baseRich.forensics,
+            findings: [
+                {
+                    code: 'stage_dominance',
+                    severity: 'warning',
+                    category: 'Stage Attribution',
+                    title: 'Decode Time dominates E2E latency',
+                    tab: 'serving',
+                    anchor: 's-latency',
+                },
+                {
+                    code: 'queue_wait',
+                    severity: 'info',
+                    category: 'Queueing',
+                    title: 'Mild decode queueing observed',
+                    tab: 'bottlenecks',
+                },
+            ],
             ttft_decomposition: { available: false },
             routing_vs_cache: {},
             pod_skew: {},
@@ -6550,14 +6871,29 @@ test('SimulationTaskDetails deep-links from Bottlenecks Serving · Latency to Se
             await flush();
             await flush();
 
-            await clickButton(/^Bottlenecks$/);
+            // Overview · Automated Verdict renders View Bottlenecks (1) CTA -> Bottlenecks #b-verdict
+            await clickButton(/View Bottlenecks \(1\)/);
             await flush();
-            await clickButton(/Serving · Latency/);
+            await flush();
+            assert.ok(scrolled.some((entry) => entry.id === 'b-verdict' && entry.opts?.block === 'start'));
+
+            // Bottlenecks finding card jumps to Serving #s-latency with smooth scroll and transient highlight
+            await clickButton(/Open Serving/);
             await flush();
             await flush();
 
             assert.ok(scrolled.some((entry) => entry.id === 's-latency' && entry.opts?.block === 'start'));
+            const sLatencyEl = doc.getElementById('s-latency');
+            assert.ok(sLatencyEl);
+            assert.ok(sLatencyEl.classList.contains('ring-2'));
+            assert.ok(sLatencyEl.classList.contains('ring-emerald-500/60'));
             assert.match(doc.body.textContent, /Request Stage Latency Breakdown/);
+
+            // Switching to another tab clears the transient highlight cleanly via clearAnchorHighlight()
+            await clickButton(/^Overview$/);
+            await flush();
+            assert.equal(sLatencyEl.classList.contains('ring-2'), false);
+            assert.equal(sLatencyEl.classList.contains('ring-emerald-500/60'), false);
         },
     );
 });
@@ -6586,14 +6922,20 @@ function extractTooltipElements(html) {
         }
         if (closeStart !== -1) {
             const innerHtml = html.slice(openEnd, closeStart);
+            const formulaTagIdx = innerHtml.search(/<span\b[^>]*\blens-help-formula\b/);
+            const proseHtml = formulaTagIdx !== -1 ? innerHtml.slice(0, formulaTagIdx) : innerHtml;
+            const formulaHtml = formulaTagIdx !== -1 ? innerHtml.slice(formulaTagIdx) : '';
             const text = innerHtml.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim();
-            results.push({ outerHtml: html.slice(match.index, closeStart + 7), innerHtml, text });
+            const proseText = proseHtml.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim();
+            const formulaText = formulaHtml.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim();
+            results.push({ outerHtml: html.slice(match.index, closeStart + 7), innerHtml, text, proseText, formulaText });
         }
     }
     return results;
 }
 
 const ENGINE_SPECIFIC_TOOLTIP_RE = /vllm:|sglang:|trtllm:|--kv-cache-metrics-sample|\bvllm\b/i;
+const FORMULA_FORBIDDEN_RE = /sglang:|trtllm:|--kv-cache-metrics-sample|DCGM_FI_|hw_gpu_|hw_memory_|hw_power_|hw_temperature_|xpum_|rocm_smi_|habana_/i;
 
 test('All post-run tabs and RunCompareDrawer render .lens-help-formula below prose and contain zero engine-specific identifiers in role="tooltip"', async (t) => {
     const task = makeRichTask();
@@ -6688,6 +7030,8 @@ test('All post-run tabs and RunCompareDrawer render .lens-help-formula below pro
         ['BottlenecksTab', renderToStaticMarkup(<BottlenecksTab telemetry={base} onSelectTab={() => {}} />)],
         ['ServingTab (disaggregated)', renderToStaticMarkup(<ServingTab telemetry={servingRichTelemetry} />)],
         ['ServingTab (aggregated)', renderToStaticMarkup(<ServingTab telemetry={servingAggregatedTelemetry} />)],
+        ['DataTransferTab (disaggregated)', renderToStaticMarkup(<DataTransferTab task={task} telemetry={servingRichTelemetry} onSelectTab={() => {}} />)],
+        ['DataTransferTab (aggregated)', renderToStaticMarkup(<DataTransferTab task={task} telemetry={servingAggregatedTelemetry} onSelectTab={() => {}} />)],
         ['RequestsTab', renderToStaticMarkup(<RequestsTab task={task} telemetry={base} analysisWindow="profiling" onOpenErrorInspector={() => {}} />)],
         ['SystemTab', renderToStaticMarkup(<SystemTab telemetry={base} />)],
         ['HardwareTab', renderToStaticMarkup(<HardwareTab task={task} telemetry={base} onSelectTab={() => {}} />)],
@@ -6711,19 +7055,34 @@ test('All post-run tabs and RunCompareDrawer render .lens-help-formula below pro
 
         for (const tip of tooltips) {
             assert.doesNotMatch(
-                tip.text,
+                tip.proseText,
                 ENGINE_SPECIFIC_TOOLTIP_RE,
-                `Found forbidden engine-specific identifier in ${tabName} tooltip: ${tip.text}`,
+                `Found forbidden engine-specific identifier in ${tabName} tooltip prose: ${tip.proseText}`,
             );
+            if (tip.formulaText) {
+                assert.doesNotMatch(
+                    tip.formulaText,
+                    FORMULA_FORBIDDEN_RE,
+                    `Found forbidden non-neutral/hardcoded metric in ${tabName} tooltip formula: ${tip.formulaText}`,
+                );
+            }
         }
     }
 
+    assert.match(tabRenders[0][1], /vllm:kv_cache_usage_perc/);
+    assert.match(tabRenders[1][1], /TopRankedFinding/);
+    assert.match(tabRenders[2][1], /vllm:num_requests_running/);
+    assert.match(tabRenders[2][1], /vllm:time_to_first_token_seconds_bucket/);
+    assert.match(tabRenders[4][1], /vllm:nixl_bytes_transferred_sum/);
+    assert.match(tabRenders[7][1], /node_cpu_seconds_total/);
+    assert.match(tabRenders[8][1], /kube_node_status_capacity/);
+
     // Verify kvResidencyCharts and ServingTab sample rate formula details explicitly
     const servingHtml = tabRenders[2][1];
-    assert.match(servingHtml, /1 \/ Sampling_Fraction/);
-    assert.match(servingHtml, /ΔKV_Block_Idle_Before_Evict_Buckets/);
-    assert.match(servingHtml, /ΔKV_Block_Lifetime_Buckets/);
-    assert.match(servingHtml, /ΔKV_Block_Reuse_Gap_Buckets/);
+    assert.match(servingHtml, /Sampling_Fraction/);
+    assert.match(servingHtml, /vllm:kv_block_idle_before_evict_seconds_bucket/);
+    assert.match(servingHtml, /vllm:kv_block_lifetime_seconds_bucket/);
+    assert.match(servingHtml, /vllm:kv_block_reuse_gap_seconds_bucket/);
 
     // Verify RunCompareDrawer renders .lens-help-formula below prose and zero engine-specific identifiers
     const tasksById = {
@@ -6759,17 +7118,19 @@ test('All post-run tabs and RunCompareDrawer render .lens-help-formula below pro
             assert.ok(formulaBlocks.length >= 4, `Expected .lens-help-formula blocks in RunCompareDrawer, got ${formulaBlocks.length}`);
 
             for (const tip of tooltips) {
-                assert.doesNotMatch(
-                    tip.textContent,
-                    ENGINE_SPECIFIC_TOOLTIP_RE,
-                    `Found forbidden engine-specific identifier in RunCompareDrawer tooltip: ${tip.textContent}`,
-                );
                 const formulaChild = findElements(
                     tip,
                     (el) => String(el.getAttribute('class') || '').includes('lens-help-formula'),
                 )[0];
+                const formulaText = formulaChild ? formulaChild.textContent : '';
+                const proseOnlyText = formulaText ? tip.textContent.replace(formulaText, '').trim() : tip.textContent;
+                assert.doesNotMatch(
+                    proseOnlyText,
+                    ENGINE_SPECIFIC_TOOLTIP_RE,
+                    `Found forbidden engine-specific identifier in RunCompareDrawer tooltip prose: ${proseOnlyText}`,
+                );
                 if (formulaChild) {
-                    const formulaText = formulaChild.textContent;
+                    assert.doesNotMatch(formulaText, FORMULA_FORBIDDEN_RE);
                     const proseLen = tip.textContent.indexOf(formulaText);
                     assert.ok(proseLen > 0, `Expected prose before .lens-help-formula in RunCompareDrawer tooltip: ${tip.textContent}`);
                     assert.match(formulaText, /^Formula/);
@@ -7189,8 +7550,9 @@ test('OverviewTab and BottlenecksTab categorical charts render category titles a
         }),
     );
     assert.match(tpotTipHtml, /TPOT P90/);
-    assert.match(tpotTipHtml, /45 ms\/tok/);
-    assert.match(tpotTipHtml, /28 ms\/tok/);
+    assert.match(tpotTipHtml, /45 ms/);
+    assert.match(tpotTipHtml, /28 ms/);
+    assert.doesNotMatch(tpotTipHtml, /ms\/tok|\/tok\b/i);
     assert.doesNotMatch(tpotTipHtml, /Elapsed|NaN/);
 
     // 2. Accelerator Power & Energy (categorical BarChart)
@@ -7237,8 +7599,8 @@ test('OverviewTab and BottlenecksTab categorical charts render category titles a
     assert.match(latencyTimeTipHtml, /130 ms/);
     assert.doesNotMatch(latencyTimeTipHtml, /NaN/);
 
-    // 4. BottlenecksTab: TTFT Stage Decomposition (categorical) & Request Stage Latency Breakdown (time-series)
-    const bottlenecksTelemetry = {
+    // 4. ServingTab: TTFT Stage Decomposition (categorical) & Request Stage Latency Breakdown (time-series)
+    const servingStageTelemetry = {
         ...base,
         forensics: {
             ...base.forensics,
@@ -7252,37 +7614,37 @@ test('OverviewTab and BottlenecksTab categorical charts render category titles a
             },
         },
     };
-    let bottlenecksTree = null;
-    function CaptureBottlenecksCharts() {
-        bottlenecksTree = BottlenecksTab({ telemetry: bottlenecksTelemetry });
+    let servingStageTree = null;
+    function CaptureServingCharts() {
+        servingStageTree = ServingTab({ telemetry: servingStageTelemetry });
         return null;
     }
-    renderToStaticMarkup(<CaptureBottlenecksCharts />);
+    renderToStaticMarkup(<CaptureServingCharts />);
 
     const ttftDecompChart = findElement(
-        bottlenecksTree,
-        (n) => n.type === BarChart && Array.isArray(n.props?.data) && n.props.data.some((d) => d.stat === 'P90'),
+        servingStageTree,
+        (n) => n.type === BarChart && Array.isArray(n.props?.data) && n.props.data.some((d) => d.stat === 'P50' || d.stat === 'Mean'),
     );
-    assert.ok(ttftDecompChart, 'Expected TTFT Stage Decomposition BarChart');
+    assert.ok(ttftDecompChart, 'Expected TTFT Stage Decomposition BarChart in ServingTab');
     const ttftDecompTooltip = findElement(ttftDecompChart, (n) => n.type === Tooltip);
     const ttftDecompTipHtml = renderToStaticMarkup(
         ttftDecompTooltip.props.content.type({
             active: true,
-            label: 'P90',
+            label: 'Mean',
             payload: [
-                { dataKey: 'prefill_ms', name: 'Prefill Time', color: CHART_SERIES[0], value: 210, payload: { stat: 'P90' } },
-                { dataKey: 'queue_ms', name: 'Queue Time', color: CHART_SERIES[2], value: 110, payload: { stat: 'P90' } },
-                { dataKey: 'overhead_ms', name: 'Client / Gateway / EPP Overhead', color: CHART_SERIES[1], value: 25, payload: { stat: 'P90' } },
+                { dataKey: 'prefill_ms', name: 'Prefill Execution', color: CHART_SERIES[0], value: 210, payload: { stat: 'Mean' } },
+                { dataKey: 'queue_ms', name: 'Queue Wait', color: CHART_SERIES[2], value: 110, payload: { stat: 'Mean' } },
+                { dataKey: 'gateway_overhead_ms', name: 'Gateway & Routing Overhead', color: CHART_SERIES[1], value: 25, payload: { stat: 'Mean' } },
             ],
         }),
     );
-    assert.match(ttftDecompTipHtml, /P90/);
+    assert.match(ttftDecompTipHtml, /Mean/);
     assert.match(ttftDecompTipHtml, /210 ms/);
     assert.match(ttftDecompTipHtml, /345 ms/);
     assert.doesNotMatch(ttftDecompTipHtml, /Elapsed|NaN/);
 
     const stageSeriesChart = findElement(
-        bottlenecksTree,
+        servingStageTree,
         (n) => n.type === AreaChart && Boolean(findElement(n, (c) => c.type === Area && c.props?.dataKey === 'prefill_ms')),
     );
     assert.ok(stageSeriesChart, 'Expected Request Stage Latency Breakdown AreaChart');
@@ -7292,8 +7654,8 @@ test('OverviewTab and BottlenecksTab categorical charts render category titles a
             active: true,
             label: 12.5,
             payload: [
-                { dataKey: 'prefill_ms', name: 'Prefill Time', color: CHART_SERIES[0], value: 95 },
-                { dataKey: 'decode_ms', name: 'Decode Time', color: CHART_SERIES[1], value: 400 },
+                { dataKey: 'prefill_ms', name: 'Prefill Execution', color: CHART_SERIES[0], value: 95 },
+                { dataKey: 'decode_ms', name: 'Decode Generation', color: CHART_SERIES[1], value: 400 },
             ],
         }),
     );
@@ -7401,14 +7763,14 @@ test('OverviewTab In-Flight Concurrency chart renders configured concurrency ref
         (n) => n.type === ReferenceLine && n.props?.y === 64,
     );
     assert.ok(configuredRefLine, 'Expected horizontal ReferenceLine at y=64');
-    assert.equal(configuredRefLine.props.stroke, CHART_SERIES[2]);
+    assert.equal(configuredRefLine.props.stroke, SIMULATION_DARK_CHART_PALETTE.thresholdStroke);
     assert.equal(configuredRefLine.props.strokeDasharray, '6 4');
     assert.equal(configuredRefLine.props.strokeWidth, 1.5);
     assert.equal(configuredRefLine.props.ifOverflow, 'extendDomain');
     assert.deepEqual(configuredRefLine.props.label, {
         value: 'Configured: 64',
         position: 'insideTopRight',
-        fill: CHART_SERIES[2],
+        fill: SIMULATION_DARK_CHART_PALETTE.thresholdStroke,
         fontSize: 10,
         fontWeight: 600,
     });
@@ -7419,7 +7781,7 @@ test('OverviewTab In-Flight Concurrency chart renders configured concurrency ref
     assert.deepEqual(configuredConcurrencyLegend.props.entries, [
         { label: 'Client In-Flight Requests', color: CHART_SERIES[0] },
         { label: 'vLLM Running Requests', color: CHART_SERIES[1] },
-        { label: 'Configured Concurrency (64)', color: CHART_SERIES[2] },
+        { label: 'Configured Concurrency (64)', color: SIMULATION_DARK_CHART_PALETTE.thresholdStroke, dashed: true },
     ]);
 
     // 2. Client-only concurrency + configured concurrency -> 2 legend entries (>= 2) still renders ChartLegend
@@ -7438,7 +7800,7 @@ test('OverviewTab In-Flight Concurrency chart renders configured concurrency ref
     assert.ok(clientOnlyConcurrencyLegend, 'Expected ChartLegend with client in-flight + configured concurrency');
     assert.deepEqual(clientOnlyConcurrencyLegend.props.entries, [
         { label: 'Client In-Flight Requests', color: CHART_SERIES[0] },
-        { label: 'Configured Concurrency (64)', color: CHART_SERIES[2] },
+        { label: 'Configured Concurrency (64)', color: SIMULATION_DARK_CHART_PALETTE.thresholdStroke, dashed: true },
     ]);
 
     // 3. Unconfigured fixed-schedule run & trace-replayer with threads: 32 -> no ReferenceLine, no explicit domain, no configured legend
@@ -8148,7 +8510,7 @@ test('ServingTab & OverviewTab render SLO reference lines with Y-axis headroom, 
                 full: { duration_seconds: 20 },
             },
         },
-        server_telemetry: { ...base.server_telemetry, flow_components: [], per_pod: [], per_endpoint: [], router: {}, series: [] },
+        server_telemetry: { ...base.server_telemetry, flow_components: [], per_pod: [], per_endpoint: [], router: {}, series: [], energy: null, summary: {} },
     };
     await withMountedDom(
         t,
@@ -8256,10 +8618,14 @@ test('ServingTab #s-cache renders HBM KV Cache Usage over Time and KV Cache Tier
     assert.match(hbmOnlyHtml, /Not configured/);
     const sCacheSlice = hbmOnlyHtml.slice(hbmOnlyHtml.indexOf('id="s-cache"'), hbmOnlyHtml.indexOf('id="s-kvreuse"'));
     for (const tip of extractTooltipElements(sCacheSlice)) {
-        assert.doesNotMatch(tip.text, /\bvllm\b|vllm:/i);
+        assert.doesNotMatch(tip.proseText, /\bvllm\b|vllm:/i);
+        assert.doesNotMatch(tip.formulaText, FORMULA_FORBIDDEN_RE);
     }
+    assert.match(sCacheSlice, /vllm:kv_cache_usage_perc/);
+    assert.match(sCacheSlice, /vllm:cache_config_info/);
     const cacheChartsSlice = sCacheSlice.slice(sCacheSlice.indexOf('HBM KV Cache Usage over Time'));
-    assert.doesNotMatch(cacheChartsSlice, /\bvllm\b|vllm:/i);
+    const cacheChartsProse = cacheChartsSlice.replace(/<span\b[^>]*\blens-help-formula\b[\s\S]*?<\/code><\/span>/g, '');
+    assert.doesNotMatch(cacheChartsProse, /\bvllm\b|vllm:/i);
 
     let capturedHbmTree = null;
     function CaptureHbmOnly() {
@@ -8387,9 +8753,10 @@ test('LatencyHeatmap renders semantic Color legend for TTFT/TPOT and handles uni
             }}
         />,
     );
-    assert.match(tpotHtml, /Color: Avg TPOT \(ms\/tok\)/);
-    assert.match(tpotHtml, /Low \(12 ms\/tok\)/);
-    assert.match(tpotHtml, /High \(48 ms\/tok\)/);
+    assert.match(tpotHtml, /Color: Avg TPOT \(ms\)/);
+    assert.match(tpotHtml, /Low \(12 ms\)/);
+    assert.match(tpotHtml, /High \(48 ms\)/);
+    assert.doesNotMatch(tpotHtml, /ms\/tok|\/tok\b/i);
 
     const uniformTtftHtml = renderToStaticMarkup(
         <LatencyHeatmap
@@ -8468,7 +8835,7 @@ test('RequestsTab Turns per Session formats singular/plural turn ticks and sets 
     assert.match(tooltipHtml, /40 sessions/);
 });
 
-test('BottlenecksTab renders Mean TTFT bar, granular residual pills/tooltip, caveat banner, no 0 ms phantom pills, KV Transfer (NIXL), and reconciliation note', () => {
+test('ServingTab renders v2 Mean TTFT horizontal stacked bar, marginal quantiles table, skew/alpha notes, Stage Share Summary Mean selector, and reconciliation note', async (t) => {
     const base = makeRichTelemetry();
     const pdTelemetry = {
         ...base,
@@ -8476,20 +8843,29 @@ test('BottlenecksTab renders Mean TTFT bar, granular residual pills/tooltip, cav
             ...base.forensics,
             stage_latency_breakdown: {
                 available: true,
+                decomposition_version: 2,
+                is_role_separated_pd: true,
+                pd_offload_ratio: 0.75,
+                primary_slice: 'mean',
                 source: 'server_telemetry',
                 has_kv_transfer_series: true,
+                has_decode_ttft_step_series: true,
                 has_p90_series: true,
                 dominant_e2e_stage: 'decode_time',
                 dominant_ttft_stage: 'prefill_time',
+                dominant_e2e_stage_p90: 'kv_transfer',
                 p50: {
                     available: true,
+                    additive: false,
                     epp_scheduling_ms: 4.0,
                     queue_time_ms: 25.0,
-                    kv_transfer_ms: 18.0,
                     prefill_time_ms: 110.0,
-                    decode_time_ms: 500.0,
-                    engine_overhead_ms: 12.0,
+                    kv_transfer_ms: 18.0,
+                    decode_ttft_step_ms: 12.0,
                     gateway_overhead_ms: null,
+                    decode_time_ms: 500.0,
+                    server_ttft_clamped: true,
+                    caveat: 'Server TTFT quantile hit the 10 s Prometheus histogram ceiling; see Mean slice for unclamped exact additive attribution.',
                     ttft_stage_ms: 169.0,
                     total_stage_ms: 669.0,
                     reconciliation: {
@@ -8499,48 +8875,71 @@ test('BottlenecksTab renders Mean TTFT bar, granular residual pills/tooltip, cav
                         e2e_gap_pct: -21.3,
                         quantile_non_additive: true,
                     },
-                    share_of_e2e_pct: { decode_time: 74.7, prefill_time: 16.4, queue_time: 3.7, kv_transfer: 2.7, engine_overhead: 1.8, epp_scheduling: 0.6 },
-                    share_of_ttft_pct: { prefill_time: 65.1, queue_time: 14.8, kv_transfer: 10.7, engine_overhead: 7.1, epp_scheduling: 2.4 },
+                    share_of_e2e_pct: { decode_time: 74.7, prefill_time: 16.4, queue_time: 3.7, kv_transfer: 2.7, decode_ttft_step: 1.8, epp_scheduling: 0.6 },
+                    share_of_ttft_pct: { prefill_time: 65.1, queue_time: 14.8, kv_transfer: 10.7, decode_ttft_step: 7.1, epp_scheduling: 2.4 },
                 },
                 p90: {
                     available: true,
+                    additive: false,
                     epp_scheduling_ms: 8.0,
                     queue_time_ms: 45.0,
-                    kv_transfer_ms: 32.0,
                     prefill_time_ms: 190.0,
-                    decode_time_ms: 750.0,
-                    engine_overhead_ms: 35.0,
+                    kv_transfer_ms: 400.0,
+                    decode_ttft_step_ms: 35.0,
                     gateway_overhead_ms: null,
-                    ttft_stage_ms: 310.0,
-                    total_stage_ms: 1060.0,
-                    share_of_e2e_pct: { decode_time: 70.8 },
-                    share_of_ttft_pct: { prefill_time: 61.3 },
+                    decode_time_ms: 300.0,
+                    ttft_stage_ms: 678.0,
+                    total_stage_ms: 978.0,
+                    share_of_e2e_pct: { kv_transfer: 40.9, decode_time: 30.7, prefill_time: 19.4 },
+                    share_of_ttft_pct: { kv_transfer: 59.0 },
                 },
                 mean: {
                     available: true,
+                    additive: true,
                     epp_scheduling_ms: 5.0,
-                    queue_time_ms: 30.0,
-                    kv_transfer_ms: 20.0,
+                    queue_time_ms: 0,
                     prefill_time_ms: 120.0,
+                    kv_transfer_ms: 30.0,
+                    decode_ttft_step_ms: 14.0,
+                    gateway_overhead_ms: 0,
                     decode_time_ms: 510.0,
-                    engine_overhead_ms: 14.0,
-                    gateway_overhead_ms: 11.0,
-                    ttft_stage_ms: 200.0,
-                    total_stage_ms: 710.0,
-                    share_of_e2e_pct: { decode_time: 71.8 },
-                    share_of_ttft_pct: { prefill_time: 60.0 },
+                    client_ttft_ms: 155.0,
+                    ttft_skew_ms: -14.0,
+                    server_ttft_overrun_ms: 14.0,
+                    ttft_stage_ms: 169.0,
+                    total_stage_ms: 679.0,
+                    share_of_e2e_pct: { decode_time: 75.1, prefill_time: 17.7, kv_transfer: 4.4, decode_ttft_step: 2.1, epp_scheduling: 0.7 },
+                    share_of_ttft_pct: { prefill_time: 71.0, kv_transfer: 17.8, decode_ttft_step: 8.3, epp_scheduling: 3.0 },
                 },
                 series: [
-                    { t: 5, epp_sched_ms: 4.0, queue_ms: 25.0, kv_transfer_ms: 18.0, prefill_ms: 110.0, decode_ms: 500.0 },
+                    { t: 5, epp_sched_ms: 4.0, queue_ms: 25.0, prefill_ms: 110.0, kv_transfer_ms: 18.0, decode_ttft_step_ms: 12.0, decode_ms: 500.0 },
                 ],
             },
             ttft_decomposition: {
                 available: true,
+                decomposition_version: 2,
+                is_role_separated_pd: true,
+                pd_offload_ratio: 0.75,
                 source: 'server_telemetry',
-                caveat: 'Server TTFT quantile hit the 10 s histogram ceiling; unmeasured engine tail is attributed to Server TTFT Residual.',
-                p50: { prefill_ms: 110.0, queue_ms: 25.0, kv_transfer_ms: 18.0, epp_scheduling_ms: 4.0, engine_overhead_ms: 12.0, gateway_overhead_ms: null },
-                p90: { prefill_ms: 190.0, queue_ms: 45.0, kv_transfer_ms: 32.0, epp_scheduling_ms: 8.0, engine_overhead_ms: 35.0, gateway_overhead_ms: null },
-                mean: { prefill_ms: 120.0, queue_ms: 30.0, kv_transfer_ms: 20.0, epp_scheduling_ms: 5.0, engine_overhead_ms: 14.0, gateway_overhead_ms: 11.0 },
+                caveat: 'Server TTFT quantile hit the 10 s Prometheus histogram ceiling; see Mean slice for unclamped exact additive attribution.',
+                mean: {
+                    available: true,
+                    additive: true,
+                    epp_scheduling_ms: 5.0,
+                    queue_ms: 0,
+                    prefill_ms: 120.0,
+                    kv_transfer_ms: 30.0,
+                    decode_ttft_step_ms: 14.0,
+                    gateway_overhead_ms: 0,
+                    client_ttft_ms: 155.0,
+                    ttft_skew_ms: -14.0,
+                    server_ttft_overrun_ms: 14.0,
+                },
+                marginal_quantiles: [
+                    { id: 'client_ttft', label: 'Client TTFT', conditional_offload: false, min_ms: 42.0, p50_ms: 140.0, mean_ms: 155.0, p90_ms: 280.0, p99_ms: 420.0, max_ms: 510.0 },
+                    { id: 'prefill_pod_ttft', label: 'Prefill Pod TTFT', conditional_offload: true, min_ms: null, p50_ms: 135.0, mean_ms: 160.0, p90_ms: 300.0, p99_ms: 450.0, max_ms: null },
+                    { id: 'kv_transfer', label: 'KV Transfer (NIXL)', conditional_offload: true, min_ms: null, p50_ms: 24.0, mean_ms: 40.0, p90_ms: 80.0, p99_ms: 120.0, max_ms: null },
+                ],
             },
         },
         server_telemetry: {
@@ -8549,133 +8948,149 @@ test('BottlenecksTab renders Mean TTFT bar, granular residual pills/tooltip, cav
         },
     };
 
-    const html = renderToStaticMarkup(<BottlenecksTab telemetry={pdTelemetry} onSelectTab={() => {}} />);
+    const html = renderToStaticMarkup(<ServingTab telemetry={pdTelemetry} onSelectTab={() => {}} />);
     assert.match(html, /KV Transfer \(NIXL\)/);
-    assert.match(html, /E2E reconciliation: stage sum \(669 ms\) vs Client E2E \(850 ms\)/);
-    assert.match(html, /Server TTFT quantile hit the 10 s histogram ceiling/);
-    assert.match(html, /Engine \/ API Overhead/);
-    // Nullable gateway_overhead_ms on P50 must NOT render a phantom 0 ms pill in TTFT Stage Decomposition
+    assert.match(html, /Decode First-Token/);
+    assert.match(html, /Stage Share Summary \(Mean\)/);
+    assert.match(html, /Dominant: Decode Generation · 75\.10%/);
+    assert.match(html, /Server TTFT quantile hit the 10 s Prometheus histogram ceiling/);
+    assert.match(html, /Remote prefill offload ratio α = 75%/);
+    assert.match(html, /exceeds Client Mean TTFT \(155 ms\) by 14 ms due to scrape-window skew/);
+    assert.match(html, /Measured Component Quantiles \(Non-Additive Reference\)/);
+    assert.match(html, /Prefill Pod TTFT/);
+    assert.match(html, /\(offloaded reqs\)/);
+    assert.doesNotMatch(html, /Server TTFT Residual|Decode Handoff|Prefill Engine \/ API Overhead/);
+
+    // Zero-ms stages (queue_ms=0, gateway_overhead_ms=0) must NOT render phantom 0 ms pills in TTFT Stage Decomposition
     const ttftSection = html.slice(html.indexOf('TTFT Stage Decomposition'));
-    const ttftSectionBody = ttftSection.slice(0, ttftSection.indexOf('Multi-Turn Prefix Cache Reuse') > 0 ? ttftSection.indexOf('Multi-Turn Prefix Cache Reuse') : undefined);
+    const ttftSectionBody = ttftSection.slice(0, ttftSection.indexOf('Measured Component Quantiles') > 0 ? ttftSection.indexOf('Measured Component Quantiles') : undefined);
     const ttftPillsHtml = ttftSectionBody.slice(ttftSectionBody.indexOf('mt-3 grid'));
-    assert.doesNotMatch(ttftPillsHtml, /Client \/ Gateway \/ Network/);
+    assert.doesNotMatch(ttftPillsHtml, />Prefill Queue</);
+    assert.doesNotMatch(ttftPillsHtml, />Gateway &amp; Routing Overhead</);
     assert.doesNotMatch(ttftPillsHtml, />\s*0 ms\s*</);
 
+    // Interactive Mean | P50 | P90 summary selector keeps Dominant badge and Stage Share Summary synchronized
+    // (Strip chart series / decomposition bar / flow triggers so Recharts ResponsiveContainer is not mounted in mock DOM)
+    const cleanDomTelemetry = {
+        ...pdTelemetry,
+        forensics: {
+            ...pdTelemetry.forensics,
+            stage_latency_breakdown: {
+                ...pdTelemetry.forensics.stage_latency_breakdown,
+                series: [],
+            },
+            ttft_decomposition: { available: false },
+            routing_vs_cache: {},
+            pod_skew: {},
+            timeline_buckets: [],
+        },
+        client_series: { buckets: [], windows: {} },
+        server_telemetry: { available: true, status: 'available', series: [], role_series: [], per_pod: [] },
+    };
+    await withMountedDom(t, async () => Response.json({}), async ({ root, doc, clickButton, flush }) => {
+        await act(async () => {
+            root.render(<ServingTab telemetry={cleanDomTelemetry} onSelectTab={() => {}} />);
+        });
+        await flush();
+        assert.match(doc.body.textContent, /Stage Share Summary \(Mean\)/);
+        assert.match(doc.body.textContent, /Dominant: Decode Generation · 75\.10%/);
+
+        await clickButton(/^P90$/);
+        await flush();
+        assert.match(doc.body.textContent, /Stage Share Summary \(P90\)/);
+        assert.match(doc.body.textContent, /Dominant: KV Transfer \(NIXL\) · 40\.90%/);
+
+        await clickButton(/^P50$/);
+        await flush();
+        assert.match(doc.body.textContent, /Stage Share Summary \(P50\)/);
+        assert.match(doc.body.textContent, /E2E reconciliation: stage sum \(669 ms\) vs Client E2E \(850 ms\)/);
+
+        await clickButton(/^Mean$/);
+        await flush();
+        assert.match(doc.body.textContent, /Stage Share Summary \(Mean\)/);
+    });
+
     let capturedTree = null;
-    function CaptureBottlenecks() {
-        capturedTree = BottlenecksTab({ telemetry: pdTelemetry, onSelectTab: () => {} });
+    function CaptureServing() {
+        capturedTree = ServingTab({ telemetry: pdTelemetry, onSelectTab: () => {} });
         return null;
     }
-    renderToStaticMarkup(<CaptureBottlenecks />);
-    const ttftBarChart = findElement(capturedTree, (n) => n.type === BarChart && Array.isArray(n.props?.data) && n.props.data.some((r) => r.stat === 'Mean'));
-    assert.ok(ttftBarChart, 'Expected TTFT Stage Decomposition BarChart with Mean slice');
-    assert.deepEqual(ttftBarChart.props.data.map((r) => r.stat), ['P50', 'Mean', 'P90']);
+    renderToStaticMarkup(<CaptureServing />);
+    const ttftBarChart = findElement(capturedTree, (n) => n.type === BarChart && n.props?.layout === 'vertical' && Array.isArray(n.props?.data) && n.props.data.some((r) => r.stat === 'Mean'));
+    assert.ok(ttftBarChart, 'Expected horizontal stacked TTFT Stage Decomposition BarChart with Mean slice');
+    assert.deepEqual(ttftBarChart.props.data.map((r) => r.stat), ['Mean']);
 
     const ttftTooltip = findElement(ttftBarChart, (n) => n.type === Tooltip);
-    const meanRow = ttftBarChart.props.data.find((r) => r.stat === 'Mean');
-    // Legacy residual_ms caller still renders residual sub-rows
-    const tooltipHtml = renderToStaticMarkup(
+    const meanRow = ttftBarChart.props.data[0];
+    const skewTooltipHtml = renderToStaticMarkup(
         React.cloneElement(ttftTooltip.props.content, {
             active: true,
             label: 'Mean',
             payload: [
-                { dataKey: 'prefill_ms', name: 'Prefill Time', value: meanRow.prefill_ms, color: CHART_SERIES[0], payload: meanRow },
-                { dataKey: 'residual_ms', name: 'Server & Gateway Residual', value: meanRow.residual_ms, color: CHART_SERIES[3], payload: meanRow },
+                { dataKey: 'prefill_ms', name: 'Prefill Execution', value: meanRow.prefill_ms, color: CHART_SERIES[0], fillOpacity: 1, payload: meanRow },
+                { dataKey: 'queue_ms', name: 'Prefill Queue', value: 0, color: CHART_SERIES[2], fillOpacity: 1, payload: meanRow },
+                { dataKey: 'kv_transfer_ms', name: 'KV Transfer (NIXL)', value: meanRow.kv_transfer_ms, color: CHART_SERIES[4], fillOpacity: 1, payload: meanRow },
+                { dataKey: 'decode_ttft_step_ms', name: 'Decode First-Token', value: meanRow.decode_ttft_step_ms, color: CHART_SERIES[1], fillOpacity: 1, payload: meanRow },
             ],
         }),
     );
-    assert.match(tooltipHtml, /Server TTFT Residual/);
-    assert.match(tooltipHtml, /Client \/ Gateway \/ Network/);
-    assert.match(tooltipHtml, /EPP Scheduling/);
-
-    // Granular non-legacy payload MUST NOT duplicate residual_ms sub-rows and MUST filter 0 ms rows
-    const granularTooltipHtml = renderToStaticMarkup(
-        React.cloneElement(ttftTooltip.props.content, {
-            active: true,
-            label: 'Mean',
-            payload: [
-                { dataKey: 'prefill_ms', name: 'Prefill Time', value: meanRow.prefill_ms, color: CHART_SERIES[0], fillOpacity: 1, payload: meanRow },
-                { dataKey: 'queue_ms', name: 'Queue Time', value: 0, color: CHART_SERIES[2], fillOpacity: 1, payload: meanRow },
-                { dataKey: 'gateway_overhead_ms', name: 'Client / Gateway / Network', value: meanRow.gateway_overhead_ms, color: CHART_SERIES[3], fillOpacity: 0.45, payload: meanRow },
-            ],
-        }),
-    );
-    assert.match(granularTooltipHtml, /Prefill Time/);
-    assert.match(granularTooltipHtml, /Client \/ Gateway \/ Network/);
-    assert.doesNotMatch(granularTooltipHtml, /Queue Time/);
-    assert.doesNotMatch(granularTooltipHtml, /Server TTFT Residual/);
-    assert.match(granularTooltipHtml, /opacity:0\.45/);
+    assert.match(skewTooltipHtml, /Prefill Execution/);
+    assert.match(skewTooltipHtml, /Decode First-Token/);
+    assert.match(skewTooltipHtml, /Stages Sum/);
+    assert.match(skewTooltipHtml, /Client TTFT/);
+    assert.match(skewTooltipHtml, /-14 ms/);
+    assert.doesNotMatch(skewTooltipHtml, /Prefill Queue/);
 });
 
-test('BottlenecksTab renders granular P/D TTFT decomposition bars, ChartLegend opacity swatches, zero-suppressed pills, and enriched Stage Share tooltip', () => {
+test('ServingTab renders 6-layer P/D stage AreaChart with palette.extended safety and sequential TTFT bar', () => {
     const base = makeRichTelemetry();
-    const pdGranularTelemetry = {
+    const pdV2Telemetry = {
         ...base,
         forensics: {
             ...base.forensics,
             stage_latency_breakdown: {
                 available: true,
+                decomposition_version: 2,
+                is_role_separated_pd: true,
+                primary_slice: 'mean',
                 source: 'server_telemetry',
                 has_kv_transfer_series: true,
-                p50: {
+                has_decode_ttft_step_series: true,
+                mean: {
                     available: true,
-                    epp_scheduling_ms: 0.25,
-                    queue_time_ms: 0,
-                    kv_transfer_ms: 393.896,
-                    prefill_time_ms: 366.359,
-                    decode_first_step_ms: 38.491,
-                    prefill_engine_overhead_ms: 131.055,
-                    decode_handoff_overhead_ms: 133.883,
-                    engine_overhead_ms: 303.429,
-                    gateway_overhead_ms: 0,
-                    decode_time_ms: 5552.356,
-                    ttft_stage_ms: 1063.959,
-                    total_stage_ms: 6616.315,
-                    share_of_e2e_pct: { decode_time: 83.9 },
-                    share_of_ttft_pct: { prefill_time: 34.4 },
+                    additive: true,
+                    epp_scheduling_ms: 0.3,
+                    queue_time_ms: 12.0,
+                    prefill_time_ms: 420.0,
+                    kv_transfer_ms: 390.0,
+                    decode_ttft_step_ms: 85.0,
+                    gateway_overhead_ms: 25.0,
+                    decode_time_ms: 4500.0,
+                    client_ttft_ms: 932.3,
+                    ttft_stage_ms: 932.3,
+                    total_stage_ms: 5432.3,
+                    share_of_e2e_pct: { decode_time: 82.8 },
+                    share_of_ttft_pct: { prefill_time: 45.1 },
                 },
-                p90: {
-                    available: true,
-                    epp_scheduling_ms: 0.446,
-                    queue_time_ms: 0,
-                    kv_transfer_ms: 1777.468,
-                    prefill_time_ms: 2143.608,
-                    decode_first_step_ms: 270.0,
-                    prefill_engine_overhead_ms: 644.258,
-                    decode_handoff_overhead_ms: 750.528,
-                    engine_overhead_ms: 1664.786,
-                    gateway_overhead_ms: 115.502,
-                    decode_time_ms: 11349.861,
-                    ttft_stage_ms: 5701.829,
-                    total_stage_ms: 17051.69,
-                    share_of_e2e_pct: { decode_time: 66.6 },
-                    share_of_ttft_pct: { prefill_time: 37.6 },
-                },
+                series: [
+                    { t: 5, epp_sched_ms: 0.3, queue_ms: 12.0, prefill_ms: 420.0, kv_transfer_ms: 390.0, decode_ttft_step_ms: 85.0, decode_ms: 4500.0 },
+                ],
             },
             ttft_decomposition: {
                 available: true,
+                decomposition_version: 2,
+                is_role_separated_pd: true,
                 source: 'server_telemetry',
-                p50: {
-                    prefill_ms: 366.359,
-                    decode_first_step_ms: 38.491,
-                    queue_ms: 0,
-                    kv_transfer_ms: 393.896,
-                    prefill_engine_overhead_ms: 131.055,
-                    decode_handoff_overhead_ms: 133.883,
-                    epp_scheduling_ms: 0.25,
-                    engine_overhead_ms: 303.429,
-                    gateway_overhead_ms: 0,
-                },
-                p90: {
-                    prefill_ms: 2143.608,
-                    decode_first_step_ms: 270.0,
-                    queue_ms: 0,
-                    kv_transfer_ms: 1777.468,
-                    prefill_engine_overhead_ms: 644.258,
-                    decode_handoff_overhead_ms: 750.528,
-                    epp_scheduling_ms: 0.446,
-                    engine_overhead_ms: 1664.786,
-                    gateway_overhead_ms: 115.502,
+                mean: {
+                    available: true,
+                    additive: true,
+                    epp_scheduling_ms: 0.3,
+                    queue_ms: 12.0,
+                    prefill_ms: 420.0,
+                    kv_transfer_ms: 390.0,
+                    decode_ttft_step_ms: 85.0,
+                    gateway_overhead_ms: 25.0,
+                    client_ttft_ms: 932.3,
                 },
             },
         },
@@ -8685,31 +9100,22 @@ test('BottlenecksTab renders granular P/D TTFT decomposition bars, ChartLegend o
         },
     };
 
-    const html = renderToStaticMarkup(<BottlenecksTab telemetry={pdGranularTelemetry} onSelectTab={() => {}} />);
-    // Enriched Stage Share Summary tooltip for Server TTFT Residual (engine-neutral)
-    assert.match(html, /Decode First-Step Compute \+ Prefill Engine \/ API Overhead \+ Decode Handoff \/ SSE Overhead/);
-    assert.match(html, /Decode First-Step Compute/);
-    assert.match(html, /Prefill Engine \/ API Overhead/);
-    assert.match(html, /Decode Handoff \/ SSE Overhead/);
+    const html = renderToStaticMarkup(<ServingTab telemetry={pdV2Telemetry} onSelectTab={() => {}} />);
+    assert.match(html, /Prefill Queue/);
+    assert.match(html, /Prefill Execution/);
+    assert.match(html, /KV Transfer \(NIXL\)/);
+    assert.match(html, /Decode First-Token/);
+    assert.match(html, /Gateway &amp; Routing Overhead/);
     assert.match(html, /opacity:0\.45/);
 
-    const ttftSection = html.slice(html.indexOf('TTFT Stage Decomposition'));
-    const ttftSectionBody = ttftSection.slice(0, ttftSection.indexOf('Multi-Turn Prefix Cache Reuse') > 0 ? ttftSection.indexOf('Multi-Turn Prefix Cache Reuse') : undefined);
-    // queue_ms is 0 across both P50 and P90 -> zero-suppressed from chart legend and subtitle
-    assert.doesNotMatch(ttftSectionBody, /Queue Time/);
-    // gateway_overhead_ms is 0 on P50 (primaryRow) -> suppressed from summary pills (even though P90 has 115.5ms in legend)
-    const ttftPillsHtml = ttftSectionBody.slice(ttftSectionBody.indexOf('mt-3 grid'));
-    assert.doesNotMatch(ttftPillsHtml, /Client \/ Gateway \/ Network/);
-    assert.doesNotMatch(ttftPillsHtml, /Server TTFT Residual/);
-
-    let capturedTree = null;
-    function CaptureGranular() {
-        capturedTree = BottlenecksTab({ telemetry: pdGranularTelemetry, onSelectTab: () => {} });
+    let servingTree = null;
+    function CaptureServing() {
+        servingTree = ServingTab({ telemetry: pdV2Telemetry, onSelectTab: () => {} });
         return null;
     }
-    renderToStaticMarkup(<CaptureGranular />);
-    const ttftBarChart = findElement(capturedTree, (n) => n.type === BarChart && Array.isArray(n.props?.data) && n.props.data.some((r) => r.has_pd_sub_split));
-    assert.ok(ttftBarChart, 'Expected granular P/D BarChart');
+    renderToStaticMarkup(<CaptureServing />);
+    const ttftBarChart = findElement(servingTree, (n) => n.type === BarChart && n.props?.layout === 'vertical');
+    assert.ok(ttftBarChart, 'Expected vertical-layout horizontal stacked BarChart');
     const bars = [];
     const walkBars = (node) => {
         if (!node) return;
@@ -8722,110 +9128,68 @@ test('BottlenecksTab renders granular P/D TTFT decomposition bars, ChartLegend o
     assert.deepEqual(
         bars.map((b) => [b.props.dataKey, b.props.fillOpacity]),
         [
-            ['prefill_ms', 1],
-            ['decode_first_step_ms', 0.45],
-            ['kv_transfer_ms', 1],
-            ['prefill_engine_overhead_ms', 1],
-            ['decode_handoff_overhead_ms', 0.45],
             ['epp_scheduling_ms', 1],
+            ['queue_ms', 1],
+            ['prefill_ms', 1],
+            ['kv_transfer_ms', 1],
+            ['decode_ttft_step_ms', 1],
             ['gateway_overhead_ms', 0.45],
         ],
     );
+    assert.ok(bars.every((b) => typeof b.props.fill === 'string' && b.props.fill.startsWith('#')), 'All 6 bars must receive defined palette colors');
+
+    // ServingTab 6-layer P/D AreaChart must also use palette.extended so 6th layer never gets undefined
+    const stageAreaChart = findElement(
+        servingTree,
+        (n) => n.type === AreaChart && Boolean(findElement(n, (c) => c.type === Area && c.props?.dataKey === 'decode_ttft_step_ms')),
+    );
+    assert.ok(stageAreaChart, 'Expected 6-layer AreaChart in ServingTab');
+    const areas = [];
+    const walkAreas = (node) => {
+        if (!node) return;
+        if (Array.isArray(node)) { node.forEach(walkAreas); return; }
+        if (typeof node !== 'object') return;
+        if (node.type === Area) areas.push(node);
+        walkAreas(node.props?.children);
+    };
+    walkAreas(stageAreaChart);
+    assert.equal(areas.length, 6);
+    assert.ok(areas.every((a) => typeof a.props.stroke === 'string' && a.props.stroke.startsWith('#')), 'All 6 ServingTab Area layers must have defined stroke colors');
 });
 
-test('BottlenecksTab renders 6-slice TTFT Stage Decomposition (Min/P50/Mean/P90/P99/Max), anchors pills to P50, shows slice_note tooltip, and guards EmptyState (t113)', () => {
+test('ServingTab renders legacy read-only P50 fallback with Legacy Server Residual and suppresses #s-ttft-decomp on client_fallback when unavailable', () => {
     const base = makeRichTelemetry();
-    const sixSliceTelemetry = {
+    const legacyPersistedTelemetry = {
         ...base,
         forensics: {
             ...base.forensics,
             stage_latency_breakdown: {
                 available: true,
                 source: 'server_telemetry',
-                has_kv_transfer_series: true,
-                min: { available: true, source: 'client_fallback', ttft_unattributed_ms: 88.25, ttft_stage_ms: 88.25, client_ttft_ms: 88.25, decode_time_ms: 210.0, slice_note: 'Server stage histograms do not expose single-request minimums; showing exact client Min TTFT.' },
-                p50: { available: true, epp_scheduling_ms: 0.25, queue_time_ms: 10.0, kv_transfer_ms: 350.0, prefill_time_ms: 300.0, decode_first_step_ms: 38.0, prefill_engine_overhead_ms: 120.0, decode_handoff_overhead_ms: 130.0, engine_overhead_ms: 288.0, gateway_overhead_ms: 0, decode_time_ms: 4500.0 },
-                mean: { available: true, epp_scheduling_ms: 0.3, queue_time_ms: 15.0, kv_transfer_ms: 420.0, prefill_time_ms: 400.0, decode_first_step_ms: 42.0, prefill_engine_overhead_ms: 145.0, decode_handoff_overhead_ms: 155.0, engine_overhead_ms: 342.0, gateway_overhead_ms: 0, decode_time_ms: 4800.0 },
-                p90: { available: true, epp_scheduling_ms: 0.45, queue_time_ms: 25.0, kv_transfer_ms: 900.0, prefill_time_ms: 1100.0, decode_first_step_ms: 180.0, prefill_engine_overhead_ms: 320.0, decode_handoff_overhead_ms: 410.0, engine_overhead_ms: 910.0, gateway_overhead_ms: 40.0, decode_time_ms: 8000.0 },
-                p99: { available: true, epp_scheduling_ms: 0.7, queue_time_ms: 40.0, kv_transfer_ms: 1400.0, prefill_time_ms: 1750.0, decode_first_step_ms: 240.0, prefill_engine_overhead_ms: 450.0, decode_handoff_overhead_ms: 560.0, engine_overhead_ms: 1250.0, gateway_overhead_ms: 85.0, decode_time_ms: 9800.0 },
-                max: { available: true, epp_scheduling_ms: 0.9, queue_time_ms: 50.0, kv_transfer_ms: 1650.0, prefill_time_ms: 2050.0, engine_overhead_ms: 2200.0, gateway_overhead_ms: null, decode_time_ms: 11200.0, slice_note: 'Server histograms do not report per-request max; stages reflect peak-window P99 bounds reconciled to exact client Max TTFT.' },
+                p50: { available: true, epp_scheduling_ms: 2.0, queue_time_ms: 15.0, prefill_time_ms: 250.0, engine_overhead_ms: 45.0, gateway_overhead_ms: 12.0, decode_time_ms: 900.0 },
             },
             ttft_decomposition: {
                 available: true,
                 source: 'server_telemetry',
-                min: { available: true, source: 'client_fallback', ttft_unattributed_ms: 88.25, client_ttft_ms: 88.25, slice_note: 'Server stage histograms do not expose single-request minimums; showing exact client Min TTFT.' },
-                p50: { available: true, prefill_ms: 300.0, decode_first_step_ms: 38.0, queue_ms: 10.0, kv_transfer_ms: 350.0, prefill_engine_overhead_ms: 120.0, decode_handoff_overhead_ms: 130.0, epp_scheduling_ms: 0.25, engine_overhead_ms: 288.0, gateway_overhead_ms: 0 },
-                mean: { available: true, prefill_ms: 400.0, decode_first_step_ms: 42.0, queue_ms: 15.0, kv_transfer_ms: 420.0, prefill_engine_overhead_ms: 145.0, decode_handoff_overhead_ms: 155.0, epp_scheduling_ms: 0.3, engine_overhead_ms: 342.0, gateway_overhead_ms: 0 },
-                p90: { available: true, prefill_ms: 1100.0, decode_first_step_ms: 180.0, queue_ms: 25.0, kv_transfer_ms: 900.0, prefill_engine_overhead_ms: 320.0, decode_handoff_overhead_ms: 410.0, epp_scheduling_ms: 0.45, engine_overhead_ms: 910.0, gateway_overhead_ms: 40.0 },
-                p99: { available: true, prefill_ms: 1750.0, decode_first_step_ms: 240.0, queue_ms: 40.0, kv_transfer_ms: 1400.0, prefill_engine_overhead_ms: 450.0, decode_handoff_overhead_ms: 560.0, epp_scheduling_ms: 0.7, engine_overhead_ms: 1250.0, gateway_overhead_ms: 85.0 },
-                max: { available: true, prefill_ms: 2050.0, queue_ms: 50.0, kv_transfer_ms: 1650.0, epp_scheduling_ms: 0.9, engine_overhead_ms: 2200.0, gateway_overhead_ms: null, slice_note: 'Server histograms do not report per-request max; stages reflect peak-window P99 bounds reconciled to exact client Max TTFT.' },
+                p50: { available: true, epp_scheduling_ms: 2.0, queue_ms: 15.0, prefill_ms: 250.0, engine_overhead_ms: 45.0, gateway_overhead_ms: 12.0, client_ttft_ms: 324.0 },
             },
         },
     };
 
-    const html = renderToStaticMarkup(<BottlenecksTab telemetry={sixSliceTelemetry} onSelectTab={() => {}} />);
-    assert.match(html, /Min, P50, Mean, P90, P99, and Max/);
-    assert.match(html, /Unattributed TTFT/);
-    // Routine slice_note must NOT hoist into top-level caveat banner
-    assert.doesNotMatch(html, /Server stage histograms do not expose single-request minimums/);
+    const legacyHtml = renderToStaticMarkup(<ServingTab telemetry={legacyPersistedTelemetry} onSelectTab={() => {}} />);
+    assert.match(legacyHtml, /Legacy run without server Mean histograms; showing persisted non-additive P50 stage estimates/);
+    assert.match(legacyHtml, /Legacy Server Residual/);
+    assert.match(legacyHtml, /250 ms/);
+    assert.match(legacyHtml, /45 ms/);
+    assert.doesNotMatch(legacyHtml, /Decode First-Token/);
 
-    const ttftSection = html.slice(html.indexOf('TTFT Stage Decomposition'));
-    const ttftSectionBody = ttftSection.slice(0, ttftSection.indexOf('Multi-Turn Prefix Cache Reuse') > 0 ? ttftSection.indexOf('Multi-Turn Prefix Cache Reuse') : undefined);
-    const ttftPillsHtml = ttftSectionBody.slice(ttftSectionBody.indexOf('mt-3 grid'));
-    // Primary summary pills MUST remain anchored to P50 (300 ms Prefill, 10 ms Queue, 350 ms NIXL), NOT Min (88.25 ms)
-    assert.match(ttftPillsHtml, /300 ms/);
-    assert.match(ttftPillsHtml, /350 ms/);
-    assert.doesNotMatch(ttftPillsHtml, /88\.25 ms/);
-
-    let capturedTree = null;
-    function CaptureSixSlice() {
-        capturedTree = BottlenecksTab({ telemetry: sixSliceTelemetry, onSelectTab: () => {} });
-        return null;
-    }
-    renderToStaticMarkup(<CaptureSixSlice />);
-    const ttftBarChart = findElement(capturedTree, (n) => n.type === BarChart && Array.isArray(n.props?.data) && n.props.data.some((r) => r.stat === 'P99'));
-    assert.ok(ttftBarChart, 'Expected 6-slice TTFT Stage Decomposition BarChart');
-    assert.deepEqual(ttftBarChart.props.data.map((r) => r.stat), ['Min', 'P50', 'Mean', 'P90', 'P99', 'Max']);
-    assert.equal(ttftBarChart.props.barCategoryGap, '25%');
-
-    const xAxis = findElement(ttftBarChart, (n) => n.type === XAxis);
-    assert.equal(xAxis?.props?.interval, 0);
-
-    const bars = [];
-    const walkBars = (node) => {
-        if (!node) return;
-        if (Array.isArray(node)) { node.forEach(walkBars); return; }
-        if (typeof node !== 'object') return;
-        if (node.type === Bar) bars.push(node);
-        walkBars(node.props?.children);
-    };
-    walkBars(ttftBarChart);
-    assert.ok(bars.every((b) => b.props.maxBarSize === 50), 'All 6-slice bars must use maxBarSize={50}');
-    const unattrBar = bars.find((b) => b.props.dataKey === 'client_unattributed_ms');
-    assert.equal(unattrBar?.props?.fill, CHART_SERIES[2]);
-    assert.equal(unattrBar?.props?.fillOpacity, 0.38);
-
-    const ttftTooltip = findElement(ttftBarChart, (n) => n.type === Tooltip);
-    const minRow = ttftBarChart.props.data.find((r) => r.stat === 'Min');
-    const minTipHtml = renderToStaticMarkup(
-        React.cloneElement(ttftTooltip.props.content, {
-            active: true,
-            label: 'Min',
-            payload: [
-                { dataKey: 'client_unattributed_ms', name: 'Unattributed TTFT', value: minRow.client_unattributed_ms, color: CHART_SERIES[2], fillOpacity: 0.38, payload: minRow },
-            ],
-        }),
-    );
-    assert.match(minTipHtml, /88\.25 ms/);
-    assert.match(minTipHtml, /Server stage histograms do not expose single-request minimums/);
-    assert.doesNotMatch(minTipHtml, /\bvllm\b|\bsglang\b|\btrtllm\b/i);
-
-    // EmptyState guard: client-only run with ttft_decomposition.available=false renders EmptyState even when client_series has 6 stats
+    // Client-only fallback renders #s-latency (client_fallback) below unavailable banner while omitting unavailable #s-ttft-decomp
     const unavailableTelemetry = {
         ...base,
         forensics: {
             ...base.forensics,
             ttft_decomposition: { available: false },
+            timeline_buckets: [],
             stage_latency_breakdown: {
                 available: true,
                 source: 'client_fallback',
@@ -8834,8 +9198,10 @@ test('BottlenecksTab renders 6-slice TTFT Stage Decomposition (Min/P50/Mean/P90/
         },
         server_telemetry: { available: false, status: 'unavailable' },
     };
-    const unavailableHtml = renderToStaticMarkup(<BottlenecksTab telemetry={unavailableTelemetry} onSelectTab={() => {}} />);
-    assert.match(unavailableHtml, /Stage decomposition unavailable/);
+    const unavailableHtml = renderToStaticMarkup(<ServingTab telemetry={unavailableTelemetry} onSelectTab={() => {}} />);
+    assert.match(unavailableHtml, /Server telemetry unavailable/);
+    assert.match(unavailableHtml, /id="s-latency"/);
+    assert.doesNotMatch(unavailableHtml, /id="s-ttft-decomp"/);
 });
 
 test('ServingTab shares Request Stage Latency Breakdown parity, guards legacy pooled P/D KPIs + banner, and blocks client_fallback Decode leak', () => {
@@ -9228,9 +9594,10 @@ test('ServingTab & BottlenecksTab heal historical P/D artifacts across A1-A3, B1
         ['decode_kv_pct', 'prefill_kv_pct', 'cpu_kv_pct', 'disk_kv_pct'],
     );
 
-    // Tooltip & engine-agnostic check on ServingTab + BottlenecksTab
+    // Tooltip & engine-agnostic prose check on ServingTab + BottlenecksTab
     for (const tip of extractTooltipElements(servingHtml)) {
-        assert.doesNotMatch(tip.text, ENGINE_SPECIFIC_TOOLTIP_RE, `Forbidden engine term in tooltip: ${tip.text}`);
+        assert.doesNotMatch(tip.proseText, ENGINE_SPECIFIC_TOOLTIP_RE, `Forbidden engine term in tooltip prose: ${tip.proseText}`);
+        assert.doesNotMatch(tip.formulaText, FORMULA_FORBIDDEN_RE);
         if (tip.innerHtml.includes('lens-help-formula')) {
             const formulaIdx = tip.innerHtml.search(/<span\b[^>]*\blens-help-formula\b/);
             const proseBefore = tip.innerHtml.slice(0, formulaIdx).replace(/<[^>]+>/g, '').trim();
@@ -9238,23 +9605,20 @@ test('ServingTab & BottlenecksTab heal historical P/D artifacts across A1-A3, B1
         }
     }
 
-    // BottlenecksTab A3 healing: Multi-Turn Prefix Cache Reuse + EPP Predicted vs vLLM Actual
-    let bnTree = null;
-    function CaptureHistoricalBn() {
-        bnTree = BottlenecksTab({ telemetry: historicalPdTelemetry });
-        return null;
-    }
-    renderToStaticMarkup(<CaptureHistoricalBn />);
-    const bnHtml = renderToStaticMarkup(bnTree);
-    const cacheBarChart = findElement(
-        bnTree,
-        (n) => n.type === BarChart && Boolean(findElement(n, (c) => c.type === 'Bar' || c.props?.dataKey === 'cached_tps')),
+    // ServingTab A3 healing: deduplicated #s-cache-turns summary strip (2.55K / 2.96K tok/s) + #s-routing EPP Predicted vs vLLM Actual
+    const cacheTurnsSection = findElement(pdTree, (n) => n.props?.id === 's-cache-turns');
+    assert.ok(cacheTurnsSection, 'Expected #s-cache-turns inside ServingTab #s-kvreuse');
+    assert.equal(
+        findAllElements(cacheTurnsSection, (n) => n.type === BarChart).length,
+        0,
+        'Expected single-bar Prompt Token Throughput BarChart suppressed when Prompt Token Sources over Time series is present',
     );
-    assert.ok(cacheBarChart, 'Expected Prompt Token Throughput BarChart in BottlenecksTab');
-    assert.ok(Math.abs(cacheBarChart.props.data[0].cached_tps - 2550.8) < 0.2);
-    assert.ok(Math.abs(cacheBarChart.props.data[0].fresh_tps - 2964.4) < 0.2);
-    assert.match(bnHtml, /46\.18%/);
-    assert.match(bnHtml, /0\.40%/);
+    const cacheTurnsHtml = renderToStaticMarkup(cacheTurnsSection);
+    assert.match(cacheTurnsHtml, /Prefix Cache vs Prefill Compute/);
+    assert.match(cacheTurnsHtml, /2\.55K tok\/s/);
+    assert.match(cacheTurnsHtml, /2\.96K tok\/s/);
+    assert.match(servingHtml, /46\.18%/);
+    assert.match(servingHtml, /0\.40%/);
 });
 
 test('ServingTab & BottlenecksTab preserve canonical role_separated P/D and aggregated runs without false healing (t102)', () => {
@@ -9824,7 +10188,7 @@ test('LogsAndConfigTab displays trajectory start min/max ratios including 0 and 
             telemetry: {
                 ...base,
                 client_series: { ...base.client_series, buckets: [], cold_start_comparison: null },
-                server_telemetry: { ...base.server_telemetry, per_pod: [], series: [] },
+                server_telemetry: { ...base.server_telemetry, per_pod: [], series: [], energy: null, summary: {} },
                 run_manifest: {
                     execution_started_at: '2026-01-01T00:00:00Z',
                     backend: 'aiperf',
@@ -9844,7 +10208,7 @@ test('LogsAndConfigTab displays trajectory start min/max ratios including 0 and 
             telemetry: {
                 ...base,
                 client_series: { ...base.client_series, buckets: [], cold_start_comparison: null },
-                server_telemetry: { ...base.server_telemetry, per_pod: [], series: [] },
+                server_telemetry: { ...base.server_telemetry, per_pod: [], series: [], energy: null, summary: {} },
                 run_manifest: {
                     execution_started_at: '2026-01-01T00:00:00Z',
                     backend: 'aiperf',
@@ -9861,7 +10225,7 @@ test('LogsAndConfigTab displays trajectory start min/max ratios including 0 and 
             telemetry: {
                 ...base,
                 client_series: { ...base.client_series, buckets: [], cold_start_comparison: null },
-                server_telemetry: { ...base.server_telemetry, per_pod: [], series: [] },
+                server_telemetry: { ...base.server_telemetry, per_pod: [], series: [], energy: null, summary: {} },
                 run_manifest: null,
             },
         },
@@ -10343,7 +10707,7 @@ test('OverviewTab Latency over Time renders 6 stat pills, default P50/Mean/P90, 
         { label: 'TTFT P50', color: CHART_SERIES[0], opacity: 1 },
         { label: 'TTFT Mean', color: CHART_SERIES[3], opacity: 0.95 },
         { label: 'TTFT P90', color: CHART_SERIES[1], opacity: 1 },
-        { label: 'SLO (200 ms)', color: CHART_SERIES[2] },
+        { label: 'SLO (200 ms)', color: SIMULATION_DARK_CHART_PALETTE.thresholdStroke, dashed: true },
     ]);
 
     // Default YAxis domain excludes Max (1100) and P99 (460), zooming onto P50/Mean/P90 & SLO (200 ms -> 224)
@@ -10494,7 +10858,7 @@ test('buildColdComparisonBars extracts all 6 canonical stats in monotonic order 
 
     const tpotBars = buildColdComparisonBars(modernCold, modernSteady, 'tpot');
     assert.deepEqual(tpotBars.map((b) => b.metric), ['TPOT Min', 'TPOT P50', 'TPOT Mean', 'TPOT P90', 'TPOT P99', 'TPOT Max']);
-    assert.ok(tpotBars.every((b) => b.unit === 'ms/tok'));
+    assert.ok(tpotBars.every((b) => b.unit === 'ms'));
 
     const e2eBars = buildColdComparisonBars(modernCold, modernSteady, 'e2e');
     assert.deepEqual(e2eBars.map((b) => b.metric), ['E2E Min', 'E2E P50', 'E2E Mean', 'E2E P90', 'E2E P99', 'E2E Max']);
@@ -10589,8 +10953,8 @@ test('OverviewTab Chart 4 renders 6 stats, windows fallback, ToggleGroup switchi
     renderToStaticMarkup(<CaptureModernChart4 />);
     const chart4Card = findElement(tree, (n) => n.type === ChartContainer && n.props?.title === 'Warmup vs Steady-State Latency');
     assert.ok(chart4Card, 'Expected Chart 4 ChartContainer');
-    assert.match(chart4Card.props.subtitle, /Configured 12 s warmup/);
-    assert.match(chart4Card.props.subtitle, /TTFT \(ms\)/);
+    assert.equal(chart4Card.props.subtitle, 'Warmup phase vs steady-state TTFT (ms) across Min, P50, Mean, P90, P99, Max');
+    assert.doesNotMatch(chart4Card.props.subtitle, /Configured .* warmup|Auto 10% warmup/);
     assert.match(chart4Card.props.help, /Min, P50, Mean, P90, P99, and Max/);
     assert.match(chart4Card.props.helpFormula, /Min, P50, Mean, P90, P99, Max/);
 
@@ -10646,14 +11010,15 @@ test('OverviewTab Chart 4 renders 6 stats, windows fallback, ToggleGroup switchi
             active: true,
             label: 'TPOT Mean',
             payload: [
-                { dataKey: 'cold', name: 'Warmup Phase', color: CHART_SERIES[2], value: 33.456, payload: { metric: 'TPOT Mean', unit: 'ms/tok' } },
-                { dataKey: 'steady', name: 'Steady-State', color: CHART_SERIES[0], value: 21.5, payload: { metric: 'TPOT Mean', unit: 'ms/tok' } },
+                { dataKey: 'cold', name: 'Warmup Phase', color: CHART_SERIES[2], value: 33.456, payload: { metric: 'TPOT Mean', unit: 'ms' } },
+                { dataKey: 'steady', name: 'Steady-State', color: CHART_SERIES[0], value: 21.5, payload: { metric: 'TPOT Mean', unit: 'ms' } },
             ],
         }),
     );
     assert.match(tpotMeanHtml, /TPOT Mean/);
-    assert.match(tpotMeanHtml, /33\.46 ms\/tok/);
-    assert.match(tpotMeanHtml, /21\.50 ms\/tok/);
+    assert.match(tpotMeanHtml, /33\.46 ms/);
+    assert.match(tpotMeanHtml, /21\.50 ms/);
+    assert.doesNotMatch(tpotMeanHtml, /ms\/tok|\/tok\b/i);
 
     // 2. Fallback to raw windows.warmup & windows.profiling when cold_start_comparison is absent
     const windowsFallbackTelemetry = {
@@ -10724,7 +11089,7 @@ test('OverviewTab Chart 4 renders 6 stats, windows fallback, ToggleGroup switchi
         ['TTFT P50', 'TTFT P90'],
     );
 
-    // 4. Interactive ToggleGroup switching between TTFT, TPOT (ms/tok), and E2E (ms) in mounted DOM
+    // 4. Interactive ToggleGroup switching between TTFT, TPOT (ms), and E2E (ms) in mounted DOM
     await withMountedDom(t, async () => Response.json({}), async ({ root, doc }) => {
         const origCreateElement = doc.createElement.bind(doc);
         doc.createElement = (tag) => {
@@ -10747,7 +11112,8 @@ test('OverviewTab Chart 4 renders 6 stats, windows fallback, ToggleGroup switchi
         await act(async () => {
             reactProps(chart4TpotBtn).onClick?.({ preventDefault() {}, stopPropagation() {} });
         });
-        assert.match(doc.body.textContent, /TPOT \(ms\/tok\) across Min, P50, Mean, P90, P99, Max/);
+        assert.match(doc.body.textContent, /TPOT \(ms\) across Min, P50, Mean, P90, P99, Max/);
+        assert.doesNotMatch(doc.body.textContent, /ms\/tok|\/tok\b/i);
         assert.match(doc.body.textContent, /Warmup \/ Steady-State: 1\.50x/);
         assert.doesNotMatch(doc.body.textContent, /NaN/);
 
@@ -10990,8 +11356,8 @@ test('WorkloadTab renders 6 sections, 0/2-decimal formatting, numeric CDF XAxis,
     assert.ok(findElement(scatterCard, (n) => n.type === ZAxis), 'Expected ZAxis on ScatterChart');
     const scatters = findAllElements(scatterCard, (n) => n.type === Scatter);
     assert.equal(scatters.length, 3);
-    assert.equal(scatters[0].props.fill, CHART_SERIES[1]);
-    assert.equal(scatters[1].props.fill, CHART_SERIES[0]);
+    assert.equal(scatters[0].props.fill, CHART_SERIES[0]);
+    assert.equal(scatters[1].props.fill, CHART_SERIES[1]);
     assert.equal(scatters[2].props.fill, CHART_SERIES[2]);
     const diagRefLine = findElement(scatterCard, (n) => n.type === ReferenceLine);
     assert.ok(diagRefLine, 'Expected OSL = ISL ReferenceLine');
@@ -11057,8 +11423,13 @@ test('WorkloadTab renders 6 sections, 0/2-decimal formatting, numeric CDF XAxis,
     assert.match(fullHtml, /Reusable Prefix Share: 15%/);
 
     const fullConcTimeline = findElement(fullTree, (n) => n.type === ChartContainer && cTitleMatch(n, 'In-Flight Concurrency over Time'));
+    assert.equal(fullConcTimeline.props.subtitle, 'Time-weighted average and peak simultaneous in-flight requests per bucket');
+    assert.doesNotMatch(fullConcTimeline.props.subtitle, /shaded warmup/i);
     assert.ok(findElement(fullConcTimeline, (n) => n.type === ReferenceArea), 'Expected warmup ReferenceArea in full window');
     assert.ok(findElement(fullConcTimeline, (n) => n.type === ReferenceLine), 'Expected warmup ReferenceLine in full window');
+    const fullRateTimeline = findElement(fullTree, (n) => n.type === ChartContainer && cTitleMatch(n, 'Arrival vs Completion Rate over Time'));
+    assert.equal(fullRateTimeline.props.subtitle, 'Offered arrival rate vs completed request throughput per bucket');
+    assert.doesNotMatch(fullRateTimeline.props.subtitle, /shaded warmup/i);
 
     // Interactive ToggleGroup switching Count <-> Share % in mounted DOM
     await withMountedDom(t, async () => Response.json({}), async ({ root, doc }) => {
@@ -11164,7 +11535,7 @@ test('WorkloadTab handles legacy summary fallback and empty telemetry cleanly (t
     assert.doesNotMatch(synthHtml, /undefined|NaN/);
 });
 
-test('SimulationTaskDetails wires Workload tab right after Overview and updates on window toggle (t109)', async (t) => {
+test('SimulationTaskDetails wires Workload tab immediately before Hardware and updates on window toggle (t109, t168)', async (t) => {
     const task = makeRichTask({ id: 'sim-workload-1', name: 'workload-run' });
     const telemetry = makeWorkloadTelemetry();
     const prevLocation = globalThis.window?.location;
@@ -11211,7 +11582,7 @@ test('SimulationTaskDetails wires Workload tab right after Overview and updates 
             const tabButtons = findElements(doc.body, (el) => el.tagName === 'BUTTON' && el.getAttribute('role') === 'tab');
             assert.deepEqual(
                 tabButtons.map((b) => b.textContent.trim()),
-                ['Overview', 'Workload', 'Bottlenecks', 'Serving', 'Requests', 'System', 'Hardware', 'Logs & Configuration'],
+                ['Overview', 'Bottlenecks', 'Serving', 'Data Transfer', 'Requests', 'System', 'Workload', 'Hardware', 'Logs & Configuration'],
             );
 
             await clickButton(/^Workload$/);
@@ -12677,4 +13048,7686 @@ test('sanitizeEndpointUrl and HardwareTab/SimulationTaskDetails strip credential
     );
     assert.match(fallbackHwMarkup, /https:\/\/api\.example\.com:8443\/v1/);
     assert.doesNotMatch(fallbackHwMarkup, /supersecret|api_key|sig=123|sess=abc|#frag/);
+});
+
+test('OverviewTab Throughput over Time QPS chart renders Completed and Goodput filled Areas below Arrived Line with synchronized legend and tooltip (t136)', () => {
+    let overviewTree = null;
+    function CaptureOverview() {
+        overviewTree = OverviewTab({
+            task: makeRichTask(),
+            telemetry: makeRichTelemetry(),
+            analysisWindow: 'profiling',
+        });
+        return null;
+    }
+    renderToStaticMarkup(<CaptureOverview />);
+
+    const throughputCard = findElement(
+        overviewTree,
+        (n) => n.type === ChartContainer && n.props?.title === 'Throughput over Time',
+    );
+    assert.ok(throughputCard, 'Expected Throughput over Time ChartContainer');
+
+    const chart = findElement(throughputCard, (n) => n.type === ComposedChart);
+    assert.ok(chart, 'Expected ComposedChart inside Throughput over Time');
+
+    const seriesElements = findAllElements(chart, (n) => n.type === Area || n.type === Line);
+    assert.equal(seriesElements.length, 3, 'Expected 3 QPS series in Throughput over Time');
+    assert.deepEqual(
+        seriesElements.map((s) => s.props.dataKey),
+        ['completed_rps', 'goodput_rps', 'arrived_rps'],
+        'Expected JSX/SVG render order: Completed Area, Goodput Area, Arrived Line (on top)',
+    );
+
+    const [completedSeries, goodputSeries, arrivedSeries] = seriesElements;
+
+    assert.equal(completedSeries.type, Area);
+    assert.equal(completedSeries.props.stroke, CHART_SERIES[2]);
+    assert.equal(completedSeries.props.fill, CHART_SERIES[2]);
+    assert.ok(completedSeries.props.fillOpacity > 0 && completedSeries.props.fillOpacity < 1);
+    assert.equal(completedSeries.props.baseValue, 0);
+    assert.equal(completedSeries.props.stackId, undefined);
+    assert.equal(completedSeries.props.strokeDasharray, undefined);
+
+    assert.equal(goodputSeries.type, Area);
+    assert.equal(goodputSeries.props.stroke, CHART_SERIES[0]);
+    assert.equal(goodputSeries.props.fill, CHART_SERIES[0]);
+    assert.ok(goodputSeries.props.fillOpacity > 0 && goodputSeries.props.fillOpacity < 1);
+    assert.equal(goodputSeries.props.baseValue, 0);
+    assert.equal(goodputSeries.props.stackId, undefined);
+    assert.equal(goodputSeries.props.strokeDasharray, undefined);
+
+    assert.equal(arrivedSeries.type, Line);
+    assert.equal(arrivedSeries.props.stroke, CHART_SERIES[1]);
+
+    const legend = findElement(throughputCard, (n) => n.type === ChartLegend);
+    assert.ok(legend, 'Expected ChartLegend below Throughput over Time plot');
+    assert.deepEqual(legend.props.entries, [
+        { label: 'Arrived (req/s)', color: CHART_SERIES[1] },
+        { label: 'Completed (req/s)', color: CHART_SERIES[2] },
+        { label: 'Goodput (req/s)', color: CHART_SERIES[0] },
+    ]);
+
+    const qpsTooltip = findElement(throughputCard, (n) => n.type === Tooltip);
+    assert.ok(qpsTooltip, 'Expected Tooltip in Throughput over Time chart');
+    const tipHtml = renderToStaticMarkup(
+        qpsTooltip.props.content.type({
+            active: true,
+            label: 10,
+            payload: [
+                { dataKey: 'completed_rps', name: 'Completed', color: CHART_SERIES[2], value: 13.5 },
+                { dataKey: 'goodput_rps', name: 'Goodput', color: CHART_SERIES[0], value: 13.1 },
+                { dataKey: 'arrived_rps', name: 'Arrived', color: CHART_SERIES[1], value: 14.0 },
+            ],
+        }),
+    );
+    assert.match(tipHtml, /Elapsed 10 s/);
+    assert.match(tipHtml, new RegExp(`background-color:${CHART_SERIES[2]}[^>]*>[\\s\\S]*?Completed[\\s\\S]*?13\\.50 req\\/s`));
+    assert.match(tipHtml, new RegExp(`background-color:${CHART_SERIES[0]}[^>]*>[\\s\\S]*?Goodput[\\s\\S]*?13\\.10 req\\/s`));
+    assert.match(tipHtml, new RegExp(`background-color:${CHART_SERIES[1]}[^>]*>[\\s\\S]*?Arrived[\\s\\S]*?14 req\\/s`));
+});
+
+test('OverviewTab Latency statistics pill group uses semantic lens-stat-pill classes and Light/Dark CSS contrast without overriding series dots (t137)', () => {
+    const richTask = { id: 'sim-t137-1', simulation: { backend: 'aiperf', backend_options: { warmup_seconds: 0 } } };
+    const richTelemetry = {
+        ...makeRichTelemetry(),
+        client_series: {
+            ...makeRichTelemetry().client_series,
+            warmup_seconds: 0,
+            buckets: [
+                { mid_seconds: 5, ttft: { min: 12, p50: 80, mean: 92, p90: 140, p99: 210, max: 350 } },
+                { mid_seconds: 15, ttft: { min: 14, p50: 85, mean: 95, p90: 150, p99: 220, max: 380 } },
+            ],
+        },
+    };
+
+    let tree = null;
+    function CaptureOverview() {
+        tree = OverviewTab({ task: richTask, telemetry: richTelemetry, analysisWindow: 'profiling' });
+        return null;
+    }
+    renderToStaticMarkup(<CaptureOverview />);
+
+    const latCard = findElement(tree, (n) => n.type === ChartContainer && n.props?.title === 'Latency over Time');
+    assert.ok(latCard, 'Expected Latency over Time ChartContainer');
+
+    const statGroup = findElement(latCard, (n) => n.props?.role === 'group' && n.props?.['aria-label'] === 'Latency statistics');
+    assert.ok(statGroup, 'Expected Latency statistics pill group');
+    const groupClass = String(statGroup.props.className || '');
+    assert.match(groupClass, /\blens-stat-pill-group\b/);
+    assert.doesNotMatch(groupClass, /\blens-toggle-group\b/);
+    assert.doesNotMatch(groupClass, /\bbg-slate-100\b/);
+
+    const buttons = findAllElements(statGroup, (n) => n.type === 'button');
+    assert.equal(buttons.length, 7);
+    const statPills = buttons.slice(0, 6);
+    const actionBtn = buttons[6];
+
+    for (const pill of statPills) {
+        const pillClass = String(pill.props.className || '');
+        assert.match(pillClass, /\blens-stat-pill\b/);
+        assert.doesNotMatch(pillClass, /\blens-toggle-option\b/);
+        assert.doesNotMatch(pillClass, /\bbg-white\b/);
+        assert.doesNotMatch(pillClass, /\bshadow-sm\b/);
+        assert.equal(typeof pill.props['aria-pressed'], 'boolean');
+        const dot = findElement(pill, (c) => c.type === 'span' && /\blens-stat-pill-dot\b/.test(String(c.props?.className || '')));
+        assert.ok(dot, 'Expected lens-stat-pill-dot swatch inside stat pill');
+        assert.ok(dot.props.style?.backgroundColor, 'Expected inline series backgroundColor on stat pill dot');
+    }
+
+    assert.match(String(actionBtn.props.className || ''), /\blens-stat-pill-action\b/);
+
+    // Verify Light and Dark CSS contracts in index.css
+    const cssPath = path.resolve(import.meta.dirname, '../../../../app/styles/index.css');
+    const cssSource = fs.readFileSync(cssPath, 'utf8');
+
+    // Light mode: McKinsey architectural track (#EEF2F6) and active pill (#EBF0FF + #2251FF border), not white-on-white
+    const lightGroupMatch = cssSource.match(/html:not\(\.dark\)\s+div\.lens-stat-pill-group\[role="group"\][^}]*\{([^}]*)\}/);
+    assert.ok(lightGroupMatch, 'Expected Light mode .lens-stat-pill-group rule in index.css');
+    assert.match(lightGroupMatch[1], /background-color:\s*#EEF2F6\s*!important;/i);
+    assert.match(lightGroupMatch[1], /border-color:\s*#D5DCE6\s*!important;/i);
+
+    const lightActiveMatch = cssSource.match(/html:not\(\.dark\)\s+\.lens-stat-pill-group\s+\.lens-stat-pill\[aria-pressed="true"\]\s*\{([^}]*)\}/);
+    assert.ok(lightActiveMatch, 'Expected Light mode active .lens-stat-pill[aria-pressed="true"] rule');
+    assert.match(lightActiveMatch[1], /background-color:\s*#EBF0FF\s*!important;/i);
+    assert.match(lightActiveMatch[1], /border-color:\s*#2251FF\s*!important;/i);
+    assert.match(lightActiveMatch[1], /color:\s*#1939B7\s*!important;/i);
+
+    const lightInactiveMatch = cssSource.match(/html:not\(\.dark\)\s+\.lens-stat-pill-group\s+\.lens-stat-pill:not\(\[aria-pressed="true"\]\):not\(:disabled\)\s*\{([^}]*)\}/);
+    assert.ok(lightInactiveMatch, 'Expected Light mode inactive .lens-stat-pill rule');
+    assert.match(lightInactiveMatch[1], /background-color:\s*transparent\s*!important;/);
+    assert.match(lightInactiveMatch[1], /color:\s*#253746\s*!important;/i);
+
+    // Light and Dark action divider button rules
+    assert.match(cssSource, /html:not\(\.dark\)\s+\.lens-stat-pill-group\s+\.lens-stat-pill-action\s*\{[^}]*border-left-color:\s*#D5DCE6\s*!important;/i);
+    assert.match(cssSource, /html\.dark\s+\.lens-stat-pill-group\s+\.lens-stat-pill-action\s*\{[^}]*border-left-color:\s*#334155\s*!important;/);
+
+    // Dark mode: distinct container (#0f172a) and active pill (#334155)
+    assert.match(cssSource, /html\.dark\s+div\.lens-stat-pill-group\[role="group"\]/);
+    assert.match(cssSource, /html\.dark\s+\.lens-stat-pill-group\s+\.lens-stat-pill\[aria-pressed="true"\]\s*\{[^}]*background-color:\s*#334155\s*!important;/);
+
+    // Must never override child span/dot colors with a wildcard * { color: ... } rule
+    assert.doesNotMatch(cssSource, /\.lens-stat-pill[^\n{]*\*/);
+});
+
+function relativeLuminance(hex) {
+    const clean = hex.replace('#', '');
+    const channels = [0, 2, 4].map((offset) => {
+        const srgb = Number.parseInt(clean.slice(offset, offset + 2), 16) / 255;
+        return srgb <= 0.03928 ? srgb / 12.92 : ((srgb + 0.055) / 1.055) ** 2.4;
+    });
+    return 0.2126 * channels[0] + 0.7152 * channels[1] + 0.0722 * channels[2];
+}
+
+function wcagContrastRatio(fgHex, bgHex) {
+    const l1 = relativeLuminance(fgHex);
+    const l2 = relativeLuminance(bgHex);
+    const lighter = Math.max(l1, l2);
+    const darker = Math.min(l1, l2);
+    return (lighter + 0.05) / (darker + 0.05);
+}
+
+test('McKinsey Light Mode scoped CSS tokens, WCAG AA contrast >= 4.5:1, and invariance guards (t138)', () => {
+    const cssPath = path.resolve(import.meta.dirname, '../../../../app/styles/index.css');
+    const cssSource = fs.readFileSync(cssPath, 'utf8');
+
+    // Scoped custom properties + Tailwind v4 --color-theme-* overrides
+    const scopedMatch = cssSource.match(/html:not\(\.dark\)\s+\.simulation-details-page,\s*html:not\(\.dark\)\s+\.simulation-postrun-portal\s*\{([^}]*)\}/);
+    assert.ok(scopedMatch, 'Expected scoped McKinsey Light Mode token block for .simulation-details-page and .simulation-postrun-portal');
+    const scopedBlock = scopedMatch[1];
+    for (const [prop, hex] of [
+        ['--bg-primary', '#F4F6F9'],
+        ['--bg-secondary', '#EEF2F6'],
+        ['--bg-card', '#FFFFFF'],
+        ['--bg-hover', '#E6ECF2'],
+        ['--border-color', '#D5DCE6'],
+        ['--text-primary', '#051C2C'],
+        ['--text-secondary', '#253746'],
+        ['--text-muted', '#5A6B7C'],
+        ['--brand-accent', '#2251FF'],
+        ['--brand-accent-hover', '#1F40E6'],
+        ['--brand-accent-bg', '#EBF0FF'],
+        ['--color-theme-bg', '#F4F6F9'],
+        ['--color-theme-card', '#FFFFFF'],
+        ['--color-theme-border', '#D5DCE6'],
+        ['--color-theme-text', '#051C2C'],
+        ['--color-theme-muted', '#5A6B7C'],
+    ]) {
+        assert.match(scopedBlock, new RegExp(`${prop}:\\s*${hex};`, 'i'), `Expected ${prop}: ${hex} in scoped Light Mode block`);
+    }
+
+    // Primary tablist excludes Serving, Workload, and Data transfer sub-category tablists
+    assert.match(
+        cssSource,
+        /html:not\(\.dark\)\s+\.simulation-details-page\s+\[role="tablist"\]:not\(\[aria-label="Serving sub-categories"\]\):not\(\[aria-label="Workload sub-categories"\]\):not\(\[aria-label="Data transfer sub-categories"\]\)\s+\[role="tab"\]\[aria-selected="true"\]/,
+    );
+    assert.match(cssSource, /html:not\(\.dark\)\s+\.simulation-details-page\s+\[aria-label="Serving sub-categories"\]\s+\[role="tab"\]\[aria-selected="true"\]/);
+    assert.match(cssSource, /html:not\(\.dark\)\s+\.simulation-details-page\s+\[aria-label="Workload sub-categories"\]\s+\[role="tab"\]\[aria-selected="true"\]/);
+    assert.match(cssSource, /html:not\(\.dark\)\s+\.simulation-details-page\s+\[aria-label="Data transfer sub-categories"\]\s+\[role="tab"\]\[aria-selected="true"\]/);
+
+    // M-1: Amber/Red/Rose AA deepening inside scoped post-run Light Mode
+    assert.match(cssSource, /html:not\(\.dark\)\s+\.simulation-details-page\s+\[class~="text-amber-600"\][\s\S]*?color:\s*#92400E\s*!important;/i);
+    assert.match(cssSource, /html:not\(\.dark\)\s+\.simulation-details-page\s+\[class~="text-red-600"\][\s\S]*?color:\s*#B91C1C\s*!important;/i);
+    assert.match(cssSource, /html:not\(\.dark\)\s+\.simulation-details-page\s+\[class~="text-emerald-600"\][\s\S]*?color:\s*#047857\s*!important;/i);
+
+    // M-2a/d & recommendation label: placed AFTER scoped [class~="text-emerald-600"]
+    const emeraldIdx = cssSource.search(/html:not\(\.dark\)\s+\.simulation-details-page\s+\[class~="text-emerald-600"\]/);
+    const navLinkIdx = cssSource.search(/html:not\(\.dark\)\s+\.simulation-details-page\s+\.simulation-nav-link/);
+    const brandBadgeIdx = cssSource.search(/html:not\(\.dark\)\s+\.simulation-details-page\s+\.simulation-brand-badge/);
+    const recLabelIdx = cssSource.search(/html:not\(\.dark\)\s+\.simulation-details-page\s+\.simulation-recommendation-label/);
+    assert.ok(
+        emeraldIdx > 0 && navLinkIdx > emeraldIdx && brandBadgeIdx > emeraldIdx && recLabelIdx > emeraldIdx,
+        'Expected .simulation-nav-link, .simulation-brand-badge, and .simulation-recommendation-label after [class~="text-emerald-600"]',
+    );
+    assert.match(cssSource, /html:not\(\.dark\)\s+\.simulation-details-page\s+\.simulation-row-selected\s+\.simulation-brand-badge\s*\{[^}]*background-color:\s*#FFFFFF\s*!important;/i);
+
+    // M-2b & M-2c: Neutral icon wells and portal inner card shadow flatten
+    assert.match(cssSource, /html:not\(\.dark\)\s+\.simulation-details-page\s+\[class~="bg-slate-100"\][\s\S]*?background-color:\s*#EEF2F6\s*!important;/i);
+    assert.match(cssSource, /html:not\(\.dark\)\s+\.simulation-postrun-portal\s+\[class\*="shadow-"\]:not\(\.lens-chart-tooltip\):not\(\.lens-help-tooltip\):not\(\.lens-multiselect-menu\):not\(\[role="menu"\]\)\s*\{\s*box-shadow:\s*none\s*!important;/);
+
+    // N-1: Global Light Mode tooltip contract rules remain untouched
+    assert.match(cssSource, /html:not\(\.dark\)\s+\.lens-chart-tooltip\s*\{\s*background-color:\s*rgba\(255,\s*255,\s*255,\s*0\.96\);/);
+    assert.match(cssSource, /html:not\(\.dark\)\s+\.lens-help-tooltip\s*\{\s*background-color:\s*rgba\(255,\s*255,\s*255,\s*0\.96\);/);
+
+    // :root, html.dark, and CHART_SERIES remain untouched
+    assert.match(cssSource, /:root\s*\{[\s\S]*?--bg-primary:\s*#f8f9fb;[\s\S]*?--brand-accent:\s*#037ffc;/);
+    assert.match(cssSource, /\.dark\s*\{[\s\S]*?--bg-primary:\s*#020617;[\s\S]*?--brand-accent:\s*#34d399;/);
+    assert.deepEqual(CHART_SERIES, ['#059669', '#0284c7', '#d97706', '#7c3aed', '#db2777']);
+
+    // Programmatic WCAG 2.1 AA (>= 4.5:1) contrast verification across all McKinsey Light Mode fg/bg pairs
+    const contrastPairs = [
+        ['#051C2C', '#FFFFFF'],
+        ['#051C2C', '#F4F6F9'],
+        ['#051C2C', '#EEF2F6'],
+        ['#051C2C', '#E6ECF2'],
+        ['#051C2C', '#EBF0FF'],
+        ['#253746', '#FFFFFF'],
+        ['#253746', '#F4F6F9'],
+        ['#253746', '#EEF2F6'],
+        ['#253746', '#E6ECF2'],
+        ['#5A6B7C', '#FFFFFF'],
+        ['#5A6B7C', '#F4F6F9'],
+        ['#5A6B7C', '#EEF2F6'],
+        ['#5A6B7C', '#E6ECF2'],
+        ['#FFFFFF', '#2251FF'],
+        ['#FFFFFF', '#1F40E6'],
+        ['#FFFFFF', '#B45309'],
+        ['#FFFFFF', '#B91C1C'],
+        ['#2251FF', '#FFFFFF'],
+        ['#2251FF', '#F4F6F9'],
+        ['#2251FF', '#EEF2F6'],
+        ['#1F40E6', '#FFFFFF'],
+        ['#1F40E6', '#F4F6F9'],
+        ['#1F40E6', '#EBF0FF'],
+        ['#1939B7', '#FFFFFF'],
+        ['#1939B7', '#EBF0FF'],
+        ['#1939B7', '#DCE5FF'],
+        ['#047857', '#FFFFFF'],
+        ['#047857', '#ECFDF5'],
+        ['#92400E', '#FFFFFF'],
+        ['#92400E', '#FFF7ED'],
+        ['#92400E', '#F4F6F9'],
+        ['#B91C1C', '#FFFFFF'],
+        ['#B91C1C', '#FEF2F2'],
+        ['#B91C1C', '#FFE4E6'],
+        ['#B91C1C', '#F4F6F9'],
+        ['#6D28D9', '#FFFFFF'],
+        ['#6D28D9', '#EDE9FE'],
+    ];
+    for (const [fg, bg] of contrastPairs) {
+        const ratio = wcagContrastRatio(fg, bg);
+        assert.ok(ratio >= 4.5, `Expected WCAG AA >= 4.5:1 for ${fg} on ${bg}, got ${ratio.toFixed(2)}:1`);
+    }
+});
+
+test('Post-run helper components use Light/Dark theme tokens and semantic hooks render cleanly (t138)', async (t) => {
+    // 1. Dark-only slate fixes in DetailCard, JsonBlock, StatisticsPanel, MetricBars
+    const detailHtml = renderToStaticMarkup(<DetailCard label="Window" value="60 s" detail="Steady state" />);
+    const jsonHtml = renderToStaticMarkup(<JsonBlock value={{ ok: true }} />);
+    const statsHtml = renderToStaticMarkup(<StatisticsPanel title="Latency" values={{ p50: 42, p99: 120 }} />);
+    const barsHtml = renderToStaticMarkup(<MetricBars series={[{ label: 'TTFT', values: { p50: 40, p99: 100 } }]} />);
+
+    for (const [name, html] of [
+        ['DetailCard', detailHtml],
+        ['JsonBlock', jsonHtml],
+        ['StatisticsPanel', statsHtml],
+        ['MetricBars', barsHtml],
+    ]) {
+        const unprefixedDarkClass = html.match(/(?:^|["'\s])(?:border-slate-800|bg-slate-900(?:\/\d+)?|bg-slate-950(?:\/\d+)?|divide-slate-800|bg-slate-800)(?=["'\s])/);
+        assert.equal(unprefixedDarkClass, null, `${name} should not emit dark-only unprefixed slate class: ${unprefixedDarkClass?.[0]}`);
+    }
+    assert.match(detailHtml, /\bborder-theme-border\b/);
+    assert.match(detailHtml, /\bbg-theme-card\b/);
+    assert.match(detailHtml, /\btext-theme-text\b/);
+    assert.match(jsonHtml, /\bbg-theme-bg\b/);
+    assert.match(statsHtml, /\bdivide-theme-border\b/);
+    assert.match(barsHtml, /\bbg-theme-bg\b/);
+
+    // 2. Semantic CSS hooks in post-run tabs
+    const richTask = makeRichTask();
+    const richTelemetry = makeRichTelemetry();
+    const overviewHtml = renderToStaticMarkup(<OverviewTab task={richTask} telemetry={richTelemetry} onSelectTab={() => {}} />);
+    assert.match(overviewHtml, /\bsimulation-verdict-hero\b/);
+    assert.match(overviewHtml, /\bsimulation-evidence-card\b/);
+    assert.match(overviewHtml, /\bsimulation-nav-link\b/);
+
+    const bottlenecksHtml = renderToStaticMarkup(<BottlenecksTab task={richTask} telemetry={richTelemetry} />);
+    assert.match(bottlenecksHtml, /\bsimulation-recommendation-box\b/);
+    assert.match(bottlenecksHtml, /\bsimulation-recommendation-label\b/);
+
+    const servingHtml = renderToStaticMarkup(
+        <ServingTab
+            telemetry={{
+                ...richTelemetry,
+                server_telemetry: {
+                    ...richTelemetry.server_telemetry,
+                    grafana_links: [{ label: 'vLLM Dashboard', url: 'https://grafana.example.com/d/vllm' }],
+                },
+            }}
+        />,
+    );
+    assert.match(servingHtml, /\bsimulation-evidence-card\b/);
+
+    const hardwareHtml = renderToStaticMarkup(<HardwareTab telemetry={richTelemetry} onSelectTab={() => {}} />);
+    assert.match(hardwareHtml, /\bsimulation-nav-link\b/);
+
+    const systemHtml = renderToStaticMarkup(
+        <SystemTab
+            telemetry={{
+                ...richTelemetry,
+                server_telemetry: {
+                    ...richTelemetry.server_telemetry,
+                    per_node: [{ node: 'worker-node-01', roles: ['decode'], pods: ['vllm-0'] }],
+                },
+            }}
+            initialNode="worker-node-01"
+        />,
+    );
+    assert.match(systemHtml, /\bsimulation-row-selected\b/);
+    assert.match(systemHtml, /\bsimulation-brand-badge\b/);
+
+    // 3. Portals render .simulation-postrun-portal on dialog root
+    await withMountedDom(
+        t,
+        async () => Response.json({ items: [], total: 0, counts_by_code: { all: 0 }, issues: [] }),
+        async ({ root, doc, flush }) => {
+            await act(async () => {
+                root.render(
+                    <>
+                        <RunCompareDrawer isOpen onClose={() => {}} taskIds={['sim-1', 'sim-2']} tasksById={{}} />
+                        <ErrorInspectorModal isOpen onClose={() => {}} taskId="sim-1" initialFilter="all" isRunning={false} />
+                        <AskAiModal isOpen onClose={() => {}} task={richTask} taskId="sim-1" />
+                    </>,
+                );
+            });
+            await flush();
+            const dialogs = findElements(doc.body, (el) => el.getAttribute('role') === 'dialog');
+            assert.equal(dialogs.length, 3, 'Expected all 3 post-run portals to render dialogs');
+            for (const dialog of dialogs) {
+                assert.match(dialog.getAttribute('class') || '', /\bsimulation-postrun-portal\b/);
+            }
+        },
+    );
+});
+
+function buildHexColor(digits) {
+    return `${String.fromCharCode(35)}${digits}`;
+}
+
+function rgbTripleToHex([r, g, b]) {
+    return `${String.fromCharCode(35)}${[r, g, b].map((v) => v.toString(16).padStart(2, '0')).join('')}`;
+}
+
+function withLightDocument(fn) {
+    const prevDoc = globalThis.document;
+    globalThis.document = {
+        documentElement: {
+            classList: {
+                contains: () => false,
+            },
+        },
+    };
+    try {
+        return fn();
+    } finally {
+        if (prevDoc === undefined) delete globalThis.document;
+        else globalThis.document = prevDoc;
+    }
+}
+
+test('McKinsey Light Mode chart palette contract, dual Scale A/B scales, dark preservation, and WCAG contrast >= 3.0 / 4.5 / 8.0 (t139, t140, t141, t142, t143, t146, t149)', () => {
+    const skyBlue = buildHexColor('0095D9');
+    const royalBlue = buildHexColor('2251FF');
+    const navy = buildHexColor('16325C');
+    const black = buildHexColor('111827');
+    const indigo = buildHexColor('5E60CE');
+    const slate = buildHexColor('64748B');
+    const deepCerulean = buildHexColor('0284C7');
+    const petrolTeal = buildHexColor('007A87');
+    const ochre = buildHexColor('B45309');
+    const nearBlackA = buildHexColor('051C2C');
+    const nearBlackB = buildHexColor('06263D');
+
+    const expectedLightLineSeries = [skyBlue, royalBlue, navy, black, indigo];
+    const expectedLightLineExtended = [...expectedLightLineSeries, slate, petrolTeal, ochre];
+    const expectedLightAreaSeries = [skyBlue, royalBlue, navy, indigo, slate];
+    const expectedLightAreaExtended = [...expectedLightAreaSeries, deepCerulean, petrolTeal, black, ochre];
+
+    assert.deepEqual(
+        CHART_SERIES,
+        [buildHexColor('059669'), buildHexColor('0284c7'), buildHexColor('d97706'), buildHexColor('7c3aed'), buildHexColor('db2777')],
+    );
+    assert.deepEqual(SIMULATION_LIGHT_LINE_SERIES, expectedLightLineSeries);
+    assert.deepEqual(SIMULATION_LIGHT_LINE_SERIES_EXTENDED, expectedLightLineExtended);
+    assert.deepEqual(SIMULATION_LIGHT_CHART_SERIES, expectedLightAreaSeries);
+    assert.deepEqual(SIMULATION_LIGHT_CHART_SERIES_EXTENDED, expectedLightAreaExtended);
+
+    // Dark Mode 100% invariance
+    assert.equal(SIMULATION_DARK_CHART_PALETTE.theme, 'dark');
+    assert.deepEqual(SIMULATION_DARK_CHART_PALETTE.series, CHART_SERIES);
+    assert.equal(SIMULATION_DARK_CHART_PALETTE.areaSeries, SIMULATION_DARK_CHART_PALETTE.series);
+    assert.equal(SIMULATION_DARK_CHART_PALETTE.lineSeries, SIMULATION_DARK_CHART_PALETTE.series);
+    assert.equal(SIMULATION_DARK_CHART_PALETTE.areaExtended, SIMULATION_DARK_CHART_PALETTE.extended);
+    assert.equal(SIMULATION_DARK_CHART_PALETTE.lineExtended, SIMULATION_DARK_CHART_PALETTE.extended);
+    assert.equal(SIMULATION_DARK_CHART_PALETTE.primaryFill, CHART_SERIES[0]);
+    assert.equal(SIMULATION_DARK_CHART_PALETTE.tertiaryLabelInk, CHART_SERIES[2]);
+    assert.equal(SIMULATION_DARK_CHART_PALETTE.thresholdStroke, buildHexColor('94a3b8'));
+    assert.equal(SIMULATION_DARK_CHART_PALETTE.status.slo, buildHexColor('94a3b8'));
+    assert.equal(SIMULATION_DARK_CHART_PALETTE.status.sloAlert, buildHexColor('94a3b8'));
+    assert.equal(SIMULATION_DARK_CHART_PALETTE.status.evicting, CHART_SERIES[4]);
+    assert.equal(SIMULATION_DARK_CHART_PALETTE.status.error, CHART_SERIES[4]);
+    assert.deepEqual(SIMULATION_DARK_CHART_PALETTE.throughputQps, {
+        completed: CHART_SERIES[2],
+        goodput: CHART_SERIES[0],
+        arrived: CHART_SERIES[1],
+    });
+    assert.deepEqual(SIMULATION_DARK_CHART_PALETTE.latencyStats, {
+        min: CHART_SERIES[0],
+        p50: CHART_SERIES[0],
+        mean: CHART_SERIES[3],
+        p90: CHART_SERIES[1],
+        p99: CHART_SERIES[4],
+        max: CHART_SERIES[4],
+    });
+
+    assert.equal(SIMULATION_LIGHT_CHART_PALETTE.theme, 'light');
+    assert.equal(SIMULATION_LIGHT_CHART_PALETTE.series, SIMULATION_LIGHT_CHART_SERIES);
+    assert.equal(SIMULATION_LIGHT_CHART_PALETTE.extended, SIMULATION_LIGHT_CHART_SERIES_EXTENDED);
+    assert.equal(SIMULATION_LIGHT_CHART_PALETTE.areaSeries, SIMULATION_LIGHT_CHART_SERIES);
+    assert.equal(SIMULATION_LIGHT_CHART_PALETTE.areaExtended, SIMULATION_LIGHT_CHART_SERIES_EXTENDED);
+    assert.equal(SIMULATION_LIGHT_CHART_PALETTE.lineSeries, SIMULATION_LIGHT_LINE_SERIES);
+    assert.equal(SIMULATION_LIGHT_CHART_PALETTE.lineExtended, SIMULATION_LIGHT_LINE_SERIES_EXTENDED);
+    assert.equal(SIMULATION_LIGHT_CHART_PALETTE.primaryFill, skyBlue);
+    assert.equal(SIMULATION_LIGHT_CHART_PALETTE.tertiaryLabelInk, buildHexColor('0369A1'));
+    assert.equal(SIMULATION_LIGHT_CHART_PALETTE.thresholdStroke, buildHexColor('475569'));
+    assert.deepEqual(SIMULATION_LIGHT_CHART_PALETTE.throughputQps, {
+        completed: skyBlue,
+        goodput: royalBlue,
+        arrived: black,
+    });
+    assert.deepEqual(SIMULATION_LIGHT_CHART_PALETTE.latencyStats, {
+        min: slate,
+        p50: skyBlue,
+        mean: royalBlue,
+        p90: navy,
+        p99: black,
+        max: indigo,
+    });
+    assert.deepEqual(SIMULATION_LIGHT_CHART_PALETTE.status, {
+        healthy: skyBlue,
+        queueing: royalBlue,
+        kv_pressure: navy,
+        evicting: buildHexColor('B91C1C'),
+        error: buildHexColor('B91C1C'),
+        slo: buildHexColor('475569'),
+        sloAlert: buildHexColor('475569'),
+        unknown: slate,
+    });
+    assert.deepEqual(SIMULATION_LIGHT_CHART_PALETTE.cacheTier, {
+        cold: navy,
+        partial: royalBlue,
+        warm: skyBlue,
+    });
+    assert.equal(SIMULATION_LIGHT_CHART_PALETTE.phase.warmupStroke, ochre);
+    assert.deepEqual(SIMULATION_LIGHT_CHART_PALETTE.heatmapStops, [
+        [0, 149, 217],
+        [34, 81, 255],
+        [25, 57, 183],
+        [22, 50, 92],
+    ]);
+
+    // Scale A vs Scale B placement invariants:
+    // - Scale A puts black at index 3 and latencyStats.p99;
+    // - Scale B pushes black to index 7 (after 7 filled colors) and omits it from 5-slot series & cacheTier;
+    // - Petrol Teal appears only in extended tails (lineExtended[6], extended[6]).
+    const normalizedAreaSeries = SIMULATION_LIGHT_CHART_SERIES.map((c) => c.toUpperCase());
+    assert.equal(normalizedAreaSeries.includes(petrolTeal), false, 'SIMULATION_LIGHT_CHART_SERIES must exclude Petrol Teal');
+    assert.equal(normalizedAreaSeries.includes(black), false, `SIMULATION_LIGHT_CHART_SERIES must exclude ${black}`);
+    assert.equal(normalizedAreaSeries.includes(nearBlackA), false, 'SIMULATION_LIGHT_CHART_SERIES must exclude near-black');
+    assert.equal(normalizedAreaSeries.includes(nearBlackB), false, 'SIMULATION_LIGHT_CHART_SERIES must exclude near-black');
+    assert.equal(SIMULATION_LIGHT_CHART_SERIES_EXTENDED[6].toUpperCase(), petrolTeal);
+    assert.equal(SIMULATION_LIGHT_CHART_SERIES_EXTENDED[7].toUpperCase(), black);
+    assert.equal(SIMULATION_LIGHT_LINE_SERIES[3].toUpperCase(), black);
+    assert.equal(SIMULATION_LIGHT_LINE_SERIES_EXTENDED[6].toUpperCase(), petrolTeal);
+    for (const [label, colors] of [
+        ['throughputQps', Object.values(SIMULATION_LIGHT_CHART_PALETTE.throughputQps)],
+        ['cacheTier', Object.values(SIMULATION_LIGHT_CHART_PALETTE.cacheTier)],
+        ['status', Object.values(SIMULATION_LIGHT_CHART_PALETTE.status)],
+        ['default latencyStats (p50/mean/p90)', [
+            SIMULATION_LIGHT_CHART_PALETTE.latencyStats.p50,
+            SIMULATION_LIGHT_CHART_PALETTE.latencyStats.mean,
+            SIMULATION_LIGHT_CHART_PALETTE.latencyStats.p90,
+        ]],
+    ]) {
+        assert.equal(
+            colors.some((c) => c.toUpperCase() === petrolTeal),
+            false,
+            `${label} must not contain Petrol Teal ${petrolTeal}`,
+        );
+    }
+    for (const [label, colors] of [
+        ['cacheTier', Object.values(SIMULATION_LIGHT_CHART_PALETTE.cacheTier)],
+        ['status', Object.values(SIMULATION_LIGHT_CHART_PALETTE.status)],
+    ]) {
+        assert.equal(
+            colors.some((c) => c.toUpperCase() === black),
+            false,
+            `${label} must not contain ${black}`,
+        );
+    }
+
+    assert.equal(getSimulationChartPalette('light'), SIMULATION_LIGHT_CHART_PALETTE);
+    assert.equal(getSimulationChartPalette('dark'), SIMULATION_DARK_CHART_PALETTE);
+    assert.equal(getSimulationChartPalette(undefined), SIMULATION_DARK_CHART_PALETTE);
+
+    // Fallback safety when document is undefined or documentElement lacks classList
+    assert.equal(readSimulationTheme(), 'dark');
+    withLightDocument(() => {
+        assert.equal(readSimulationTheme(), 'light');
+    });
+
+    const whiteBg = buildHexColor('FFFFFF');
+    const slatePageBg = buildHexColor('F4F6F9');
+
+    // WCAG 1.4.11 non-text graphics contrast >= 3.0:1 on white card surface for EVERY color in BOTH Light Mode scales
+    const lightGraphicHexes = [
+        ...SIMULATION_LIGHT_CHART_PALETTE.series,
+        ...SIMULATION_LIGHT_CHART_PALETTE.extended,
+        ...SIMULATION_LIGHT_CHART_PALETTE.lineSeries,
+        ...SIMULATION_LIGHT_CHART_PALETTE.lineExtended,
+        SIMULATION_LIGHT_CHART_PALETTE.primaryFill,
+        SIMULATION_LIGHT_CHART_PALETTE.tertiaryLabelInk,
+        SIMULATION_LIGHT_CHART_PALETTE.thresholdStroke,
+        ...Object.values(SIMULATION_LIGHT_CHART_PALETTE.throughputQps),
+        ...Object.values(SIMULATION_LIGHT_CHART_PALETTE.latencyStats),
+        ...Object.values(SIMULATION_LIGHT_CHART_PALETTE.status),
+        ...Object.values(SIMULATION_LIGHT_CHART_PALETTE.cacheTier),
+        SIMULATION_LIGHT_CHART_PALETTE.phase.warmupStroke,
+        ...SIMULATION_LIGHT_CHART_PALETTE.heatmapStops.map(rgbTripleToHex),
+    ];
+    const lightFillAndStatusHexes = [
+        ...SIMULATION_LIGHT_CHART_PALETTE.series,
+        SIMULATION_LIGHT_CHART_PALETTE.primaryFill,
+        SIMULATION_LIGHT_CHART_PALETTE.tertiaryLabelInk,
+        SIMULATION_LIGHT_CHART_PALETTE.thresholdStroke,
+        SIMULATION_LIGHT_CHART_PALETTE.throughputQps.completed,
+        SIMULATION_LIGHT_CHART_PALETTE.throughputQps.goodput,
+        ...Object.values(SIMULATION_LIGHT_CHART_PALETTE.status),
+        ...Object.values(SIMULATION_LIGHT_CHART_PALETTE.cacheTier),
+        SIMULATION_LIGHT_CHART_PALETTE.phase.warmupStroke,
+        ...SIMULATION_LIGHT_CHART_PALETTE.heatmapStops.map(rgbTripleToHex),
+    ];
+    const forbiddenNearBlack = new Set([
+        nearBlackA.toUpperCase(),
+        nearBlackB.toUpperCase(),
+        black.toUpperCase(),
+    ]);
+    for (const fg of lightFillAndStatusHexes) {
+        assert.equal(
+            forbiddenNearBlack.has(String(fg).toUpperCase()),
+            false,
+            `SIMULATION_LIGHT_CHART_PALETTE area/status/cacheTier series must not contain near-black ${fg}`,
+        );
+    }
+    assert.equal(SIMULATION_LIGHT_CHART_PALETTE.throughputQps.arrived, black);
+    for (const fg of lightGraphicHexes) {
+        const ratio = wcagContrastRatio(fg, whiteBg);
+        assert.ok(ratio >= 3.0, `Expected WCAG graphics >= 3.0:1 for ${fg} on ${whiteBg}, got ${ratio.toFixed(2)}:1`);
+    }
+
+    // WCAG 1.4.3 AA text contrast >= 4.5:1 for tertiaryLabelInk on white card and slate page surfaces
+    for (const bg of [whiteBg, slatePageBg]) {
+        const ratio = wcagContrastRatio(SIMULATION_LIGHT_CHART_PALETTE.tertiaryLabelInk, bg);
+        assert.ok(ratio >= 4.5, `Expected WCAG AA >= 4.5:1 for tertiaryLabelInk on ${bg}, got ${ratio.toFixed(2)}:1`);
+    }
+
+    // WCAG AAA text contrast >= 8.0:1 for .lens-section-label on white card and slate page surfaces
+    const sectionLabelInk = buildHexColor('1939B7');
+    for (const bg of [whiteBg, slatePageBg]) {
+        const ratio = wcagContrastRatio(sectionLabelInk, bg);
+        assert.ok(ratio >= 8.0, `Expected >= 8.0:1 for .lens-section-label on ${bg}, got ${ratio.toFixed(2)}:1`);
+    }
+});
+
+test('McKinsey Light Mode renders updated chart series, semantic colors, and hook-free tooltips across all simulation tabs and helpers (t139, t149)', () => {
+    const LP = SIMULATION_LIGHT_CHART_PALETTE;
+    const LS = LP.series;
+    const LL = LP.lineSeries;
+
+    const overviewTask = makeRichTask({
+        simulation: {
+            duration_seconds: 120,
+            backend: 'aiperf',
+            backend_options: {
+                warmup_seconds: 15,
+                ttft_slo: 0.5,
+                tpot_slo: 0.05,
+                e2e_slo: 4.0,
+                concurrency: 64,
+            },
+        },
+    });
+    const baseRich = makeRichTelemetry();
+    const overviewTelemetry = {
+        ...baseRich,
+        client_series: {
+            ...baseRich.client_series,
+            buckets: [
+                {
+                    time_seconds: 10,
+                    arrived_rps: 14.0,
+                    completed_rps: 13.5,
+                    goodput_rps: 13.1,
+                    output_tps: 680,
+                    client_inflight: 12,
+                    ttft: { min: 35, p50: 130, mean: 140, p90: 290, p99: 480, max: 620 },
+                },
+                {
+                    time_seconds: 20,
+                    arrived_rps: 14.5,
+                    completed_rps: 14.2,
+                    goodput_rps: 13.7,
+                    output_tps: 710,
+                    client_inflight: 14,
+                    ttft: { min: 32, p50: 125, mean: 136, p90: 280, p99: 460, max: 590 },
+                },
+            ],
+        },
+        server_telemetry: {
+            ...baseRich.server_telemetry,
+            per_pod: [{ pod: 'vllm-0', gpu_power_watts: { mean: 310, max: 355 } }],
+            series: [
+                { elapsed_seconds: 10, running_requests: 10, waiting_requests: 2, kv_cache_usage_percent: 68, ttft_p50_ms: 95, ttft_p90_ms: 140, gpu_utilization_percent: 80, gpu_power_watts: 305 },
+                { elapsed_seconds: 20, running_requests: 12, waiting_requests: 3, kv_cache_usage_percent: 72, ttft_p50_ms: 105, ttft_p90_ms: 155, gpu_utilization_percent: 84, gpu_power_watts: 320 },
+            ],
+        },
+    };
+
+    withLightDocument(() => {
+        // 1. OverviewTab (QPS order, Latency over Time SLO + 6 stats, Concurrency, Warmup vs Steady-State, Power)
+        let overviewTree = null;
+        function CaptureOverview() {
+            overviewTree = OverviewTab({ task: overviewTask, telemetry: overviewTelemetry, analysisWindow: 'profiling' });
+            return null;
+        }
+        renderToStaticMarkup(<CaptureOverview />);
+
+        const thrCard = findElement(overviewTree, (n) => cTitleMatch(n, 'Throughput over Time'));
+        const thrSeries = findAllElements(thrCard, (n) => n.type === Area || n.type === Line);
+        assert.deepEqual(thrSeries.map((s) => s.props.dataKey), ['completed_rps', 'goodput_rps', 'arrived_rps']);
+        assert.equal(thrSeries[0].props.stroke, LP.throughputQps.completed);
+        assert.equal(thrSeries[0].props.fill, LP.throughputQps.completed);
+        assert.equal(thrSeries[1].props.stroke, LP.throughputQps.goodput);
+        assert.equal(thrSeries[1].props.fill, LP.throughputQps.goodput);
+        assert.equal(thrSeries[2].props.stroke, LP.throughputQps.arrived);
+        assert.deepEqual(findElement(thrCard, (n) => n.type === ChartLegend).props.entries, [
+            { label: 'Arrived (req/s)', color: LP.throughputQps.arrived },
+            { label: 'Completed (req/s)', color: LP.throughputQps.completed },
+            { label: 'Goodput (req/s)', color: LP.throughputQps.goodput },
+        ]);
+
+        const latCard = findElement(overviewTree, (n) => cTitleMatch(n, 'Latency over Time'));
+        const latSloLine = findElement(latCard, (n) => n.type === ReferenceLine && /SLO/.test(String(n.props?.label?.value || '')));
+        assert.equal(latSloLine?.props?.stroke, LP.thresholdStroke);
+        assert.equal(latSloLine?.props?.label?.fill, LP.thresholdStroke);
+        const latLegend = findElement(latCard, (n) => n.type === ChartLegend);
+        assert.ok(latLegend.props.entries.some((e) => e.color === LP.thresholdStroke && e.dashed === true));
+        const latBand = findElement(latCard, (n) => n.type === Area && String(n.props?.dataKey || '').endsWith('_band'));
+        assert.equal(latBand?.props?.fill, LS[1]);
+        const statDots = findAllElements(latCard, (n) => n.type === 'span' && /\blens-stat-pill-dot\b/.test(String(n.props?.className || '')));
+        assert.deepEqual(
+            statDots.map((d) => d.props.style?.backgroundColor),
+            [LP.latencyStats.min, LP.latencyStats.p50, LP.latencyStats.mean, LP.latencyStats.p90, LP.latencyStats.p99, LP.latencyStats.max],
+        );
+        const latLines = findAllElements(latCard, (n) => n.type === Line);
+        assert.deepEqual(
+            latLines.map((l) => l.props.stroke),
+            [LP.latencyStats.p50, LP.latencyStats.mean, LP.latencyStats.p90],
+        );
+        assert.deepEqual(
+            latLines.map((l) => l.props.stroke),
+            [buildHexColor('0095D9'), buildHexColor('2251FF'), buildHexColor('16325C')],
+        );
+        assert.equal(LP.latencyStats.p99, buildHexColor('111827'));
+
+        const concCard = findElement(overviewTree, (n) => cTitleMatch(n, 'In-Flight Concurrency'));
+        const concRefLine = findElement(concCard, (n) => n.type === ReferenceLine && n.props?.y === 64);
+        assert.equal(concRefLine?.props?.stroke, LP.thresholdStroke);
+        assert.equal(concRefLine?.props?.label?.fill, LP.thresholdStroke);
+        const concLegend = findElement(concCard, (n) => n.type === ChartLegend);
+        assert.ok(concLegend.props.entries.some((e) => /Configured Concurrency/.test(e.label) && e.color === LP.thresholdStroke && e.dashed === true));
+        const concLines = findAllElements(concCard, (n) => n.type === Line);
+        assert.equal(concLines.find((l) => l.props.dataKey === 'client_inflight')?.props?.stroke, LL[0]);
+        assert.equal(concLines.find((l) => l.props.dataKey === 'server_running')?.props?.stroke, LL[1]);
+
+        const warmupCard = findElement(overviewTree, (n) => cTitleMatch(n, 'Warmup vs Steady-State Latency'));
+        const warmupBars = findAllElements(warmupCard, (n) => n.type === Bar);
+        assert.equal(warmupBars.find((b) => b.props.dataKey === 'cold')?.props?.fill, LS[0]);
+        assert.equal(warmupBars.find((b) => b.props.dataKey === 'steady')?.props?.fill, LS[1]);
+
+        const powerCard = findElement(overviewTree, (n) => n.type === ChartContainer && /Power & Energy/.test(String(n.props?.title || '')));
+        const powerBars = findAllElements(powerCard, (n) => n.type === Bar);
+        assert.equal(powerBars.find((b) => b.props.dataKey === 'avg_w')?.props?.fill, LS[0]);
+        assert.equal(powerBars.find((b) => b.props.dataKey === 'peak_w')?.props?.fill, LS[1]);
+
+        // Verify Output TPS mode wires primaryFill in OverviewTab source
+        const overviewSrc = fs.readFileSync(path.resolve(import.meta.dirname, 'OverviewTab.jsx'), 'utf8');
+        assert.match(overviewSrc, /dataKey="output_tps"[^>]*stroke=\{chartSeries\[0\]\}[^>]*fill=\{palette\.primaryFill\}/);
+
+        // 2. ServingTab migrated panels (bands, status dots/bars, hook-free Role/Client tooltips, Failed Requests, multi-stage TTFT extended palette)
+        const pdSubSplitTelemetry = {
+            ...baseRich,
+            forensics: {
+                ...baseRich.forensics,
+                timeline_buckets: [
+                    ...baseRich.forensics.timeline_buckets,
+                    { bucket_index: 2, start_seconds: 120, end_seconds: 180, role: 'client', state: 'error', failed_requests: 5 },
+                ],
+                stage_latency_breakdown: {
+                    available: true,
+                    decomposition_version: 2,
+                    is_role_separated_pd: true,
+                    primary_slice: 'mean',
+                    source: 'server_telemetry',
+                    has_kv_transfer_series: true,
+                    has_decode_ttft_step_series: true,
+                    mean: { available: true, additive: true, epp_scheduling_ms: 0.25, queue_time_ms: 10.0, prefill_time_ms: 300.0, kv_transfer_ms: 350.0, decode_ttft_step_ms: 42.0, gateway_overhead_ms: 25.0, decode_time_ms: 4500.0 },
+                },
+                ttft_decomposition: {
+                    available: true,
+                    decomposition_version: 2,
+                    is_role_separated_pd: true,
+                    source: 'server_telemetry',
+                    mean: { available: true, additive: true, epp_scheduling_ms: 0.25, queue_ms: 10.0, prefill_ms: 300.0, kv_transfer_ms: 350.0, decode_ttft_step_ms: 42.0, gateway_overhead_ms: 25.0 },
+                },
+            },
+        };
+        let servingSatTree = null;
+        function CaptureServingSat() {
+            servingSatTree = ServingTab({ task: overviewTask, telemetry: pdSubSplitTelemetry, onSelectTab: () => {} });
+            return servingSatTree;
+        }
+        const servingSatHtml = renderToStaticMarkup(<CaptureServingSat />);
+        assert.match(servingSatHtml, new RegExp(`background-color:${LP.status.queueing}`));
+        assert.match(servingSatHtml, new RegExp(`background-color:${LP.status.evicting}`));
+        const satBands = findAllElements(servingSatTree, (n) => n.type === ReferenceArea);
+        assert.ok(satBands.some((b) => b.props.fill === LP.status.queueing));
+        assert.ok(satBands.some((b) => b.props.fill === LP.status.evicting));
+
+        const satTooltip = findElement(servingSatTree, (n) => n.type === Tooltip && n.props?.content?.type?.name === 'RoleSaturationTooltip');
+        const satTipHtml = renderToStaticMarkup(
+            satTooltip.props.content.type({
+                active: true,
+                label: 30,
+                palette: satTooltip.props.content.props.palette,
+                payload: [{ payload: { label: '0–60s', status: 'queueing', running: 8, waiting: 12, kv_pct: 74 } }],
+            }),
+        );
+        assert.match(satTipHtml, new RegExp(`background-color:${LS[0]}`));
+        assert.match(satTipHtml, new RegExp(`background-color:${LS[1]}`));
+        assert.match(satTipHtml, new RegExp(`background-color:${LS[2]}`));
+
+        // Direct-call without explicit palette prop still works hook-free in Light Mode
+        const directSatTipHtml = renderToStaticMarkup(
+            satTooltip.props.content.type({
+                active: true,
+                label: 30,
+                payload: [{ payload: { label: '0–60s', status: 'queueing', running: 8, waiting: 12, kv_pct: 74 } }],
+            }),
+        );
+        assert.match(directSatTipHtml, new RegExp(`background-color:${LS[0]}`));
+
+        const ttftCard = findElement(servingSatTree, (n) => cTitleMatch(n, 'TTFT Stage Decomposition'));
+        const ttftBars = findAllElements(ttftCard, (n) => n.type === Bar);
+        const decFirstBar = ttftBars.find((b) => b.props.dataKey === 'decode_ttft_step_ms');
+        const gwBar = ttftBars.find((b) => b.props.dataKey === 'gateway_overhead_ms');
+        assert.equal(decFirstBar?.props?.fill, LP.extended[4]);
+        assert.equal(decFirstBar?.props?.fillOpacity, 1);
+        assert.equal(gwBar?.props?.fill, LP.extended[5]);
+        assert.equal(gwBar?.props?.fillOpacity, 1);
+
+        // Client fallback Failed Requests bar & tooltip -> LP.status.error
+        const clientOnlyTelemetry = {
+            ...baseRich,
+            server_telemetry: { available: false, status: 'unavailable' },
+            forensics: {
+                ...baseRich.forensics,
+                timeline_buckets: [
+                    { bucket_index: 0, start_seconds: 0, end_seconds: 60, role: 'client', state: 'error', failed_requests: 5 },
+                ],
+            },
+        };
+        let clientServingTree = null;
+        function CaptureClientServing() {
+            clientServingTree = ServingTab({ task: overviewTask, telemetry: clientOnlyTelemetry, onSelectTab: () => {} });
+            return null;
+        }
+        renderToStaticMarkup(<CaptureClientServing />);
+        const failedBar = findElement(clientServingTree, (n) => n.type === Bar && n.props?.dataKey === 'failed_requests');
+        assert.equal(failedBar?.props?.fill, LP.status.error);
+        const clientTooltip = findElement(clientServingTree, (n) => n.type === Tooltip && n.props?.content?.type?.name === 'ClientSaturationTooltip');
+        const clientTipHtml = renderToStaticMarkup(
+            clientTooltip.props.content.type({
+                active: true,
+                label: 30,
+                payload: [{ payload: { label: '0–60s', status: 'error', failed_requests: 5 } }],
+            }),
+        );
+        assert.match(clientTipHtml, new RegExp(`background-color:${LP.status.error}`));
+
+        // 3. RequestsTab (SlotSwimlaneChart rects/legend swatches, CDF SLO & Line)
+        const reqTelemetry = {
+            ...baseRich,
+            client_series: {
+                ...baseRich.client_series,
+                cdf: { ttft: [[120, 10], [240, 50], [480, 90]] },
+            },
+        };
+        let reqTree = null;
+        function CaptureRequests() {
+            reqTree = RequestsTab({ task: overviewTask, telemetry: reqTelemetry, analysisWindow: 'profiling' });
+            return reqTree;
+        }
+        const reqHtml = renderToStaticMarkup(<CaptureRequests />);
+        assert.match(reqHtml, new RegExp(`fill="${LP.cacheTier.warm}"`));
+        assert.match(reqHtml, new RegExp(`fill="${LP.cacheTier.partial}"`));
+        assert.match(reqHtml, new RegExp(`fill="${LP.cacheTier.cold}"`));
+        assert.match(reqHtml, new RegExp(`background-color:${LP.cacheTier.cold}`));
+        assert.match(reqHtml, new RegExp(`background-color:${LP.cacheTier.partial}`));
+        assert.match(reqHtml, new RegExp(`background-color:${LP.cacheTier.warm}`));
+
+        const cdfCard = findElement(reqTree, (n) => cTitleMatch(n, 'Cumulative Distribution Function (CDF)'));
+        assert.ok(cdfCard, 'Expected Cumulative Distribution Function (CDF) ChartContainer');
+        const cdfRefLine = findElement(cdfCard, (n) => n.type === ReferenceLine);
+        assert.equal(cdfRefLine?.props?.stroke, LP.thresholdStroke);
+        const cdfLine = findElement(cdfCard, (n) => n.type === Line);
+        assert.equal(cdfLine?.props?.stroke, LL[0]);
+
+        // 4. ServingTab (Server Latency SLO, HBM 90% Alert, KvTierTooltip, categorical series)
+        const servingTelemetry = {
+            ...baseRich,
+            forensics: {
+                ...baseRich.forensics,
+                verdict: { ...baseRich.forensics.verdict, slo: { ttft_s: 1.0, tpot_ms: 50, e2e_s: 2.0 } },
+            },
+            server_telemetry: {
+                ...baseRich.server_telemetry,
+                topology_mode: 'aggregated',
+                kv_offload: { host_configured: true, nvme_configured: true },
+                cache_config: {
+                    hbm_capacity_bytes: 10 * (1024 ** 3),
+                    cpu_capacity_bytes: 40 * (1024 ** 3),
+                    nvme_capacity_bytes: 100 * (1024 ** 3),
+                },
+                series: [
+                    {
+                        elapsed_seconds: 10,
+                        ttft_p50_ms: 95,
+                        ttft_p90_ms: 140,
+                        running_requests: 12,
+                        waiting_requests: 3,
+                        kv_cache_usage_percent: 70,
+                        cpu_kv_cache_usage_percent: 22,
+                        disk_kv_cache_usage_percent: 8,
+                        gpu_utilization_percent: 80,
+                        gpu_power_watts: 305,
+                    },
+                ],
+            },
+        };
+        let servingTree = null;
+        function CaptureServing() {
+            servingTree = ServingTab({ task: overviewTask, telemetry: servingTelemetry });
+            return null;
+        }
+        renderToStaticMarkup(<CaptureServing />);
+        const serverLatCard = findElement(servingTree, (n) => cTitleMatch(n, 'Server Latency over Time'));
+        const serverSloLine = findElement(serverLatCard, (n) => n.type === ReferenceLine);
+        assert.equal(serverSloLine?.props?.stroke, LP.thresholdStroke);
+        assert.equal(serverSloLine?.props?.label?.fill, LP.thresholdStroke);
+        const serverLatBand = findElement(serverLatCard, (n) => n.type === Area && String(n.props?.dataKey || '').endsWith('_band'));
+        assert.equal(serverLatBand?.props?.fill, LS[1]);
+        const serverLatLines = findAllElements(serverLatCard, (n) => n.type === Line);
+        assert.deepEqual(serverLatLines.map((l) => l.props.stroke), [LL[0], LL[1]]);
+        const serverSloLegend = findElement(serverLatCard, (n) => n.type === ChartLegend);
+        assert.ok(serverSloLegend.props.entries.some((e) => e.color === LP.thresholdStroke && e.dashed === true));
+
+        const queueCard = findElement(servingTree, (n) => cTitleMatch(n, 'Running vs Waiting Requests over Time'));
+        const queueLines = findAllElements(queueCard, (n) => n.type === Line);
+        assert.deepEqual(queueLines.map((l) => l.props.stroke), [LL[0], LL[1]]);
+
+        const hbmCard = findElement(servingTree, (n) => cTitleMatch(n, 'HBM KV Cache Usage over Time'));
+        const hbmAlertLine = findElement(hbmCard, (n) => n.type === ReferenceLine);
+        assert.equal(hbmAlertLine?.props?.stroke, LP.thresholdStroke);
+        assert.equal(hbmAlertLine?.props?.label?.fill, LP.thresholdStroke);
+        assert.equal(findElement(hbmCard, (n) => n.type === Line)?.props?.stroke, LL[0]);
+
+        const tierUsageCard = findElement(servingTree, (n) => cTitleMatch(n, 'KV Cache Usage by Tier'));
+        const tierUsageLines = findAllElements(tierUsageCard, (n) => n.type === Line);
+        assert.deepEqual(tierUsageLines.map((l) => l.props.stroke), [LL[0], LL[1], LL[2]]);
+
+        const kvTierTip = findElement(servingTree, (n) => n.type === Tooltip && n.props?.content?.type?.name === 'KvTierTooltip');
+        assert.ok(kvTierTip, 'Expected KvTierTooltip on KV Cache Tier Share chart');
+        const kvTipHtml = renderToStaticMarkup(
+            kvTierTip.props.content.type({
+                active: true,
+                label: 10,
+                payload: [{ payload: { hbm_share_pct: 60, kv_pct: 70, host_share_pct: 30, cpu_kv_pct: 22, nvme_share_pct: 10, disk_kv_pct: 8 } }],
+            }),
+        );
+        assert.match(kvTipHtml, new RegExp(`background-color:${LS[2]}`));
+        assert.match(kvTipHtml, new RegExp(`background-color:${LS[1]}`));
+        assert.match(kvTipHtml, new RegExp(`background-color:${LS[0]}`));
+
+        // 5. WorkloadTab (SectionLabel class, ISL/OSL CDF P50 tertiaryLabelInk, Scatter, hook-free tooltips)
+        const workloadTelemetry = makeWorkloadTelemetry();
+        let workloadTree = null;
+        function CaptureWorkloadLight() {
+            workloadTree = WorkloadTab({ task: overviewTask, telemetry: workloadTelemetry, analysisWindow: 'profiling' });
+            return workloadTree;
+        }
+        const workloadHtml = renderToStaticMarkup(<CaptureWorkloadLight />);
+        assert.match(workloadHtml, /lens-section-label[^>]*>Workload Profile · Profiling Steady-State</);
+
+        const islCdfCard = findElement(workloadTree, (n) => cTitleMatch(n, 'Request ISL CDF'));
+        const islP50Line = findElement(islCdfCard, (n) => n.type === ReferenceLine && /P50/.test(String(n.props?.label?.value || '')));
+        assert.equal(islP50Line?.props?.stroke, LS[1]);
+        assert.equal(islP50Line?.props?.label?.fill, LS[1]);
+
+        const oslCdfCard = findElement(workloadTree, (n) => cTitleMatch(n, 'Request OSL CDF'));
+        const oslP50Line = findElement(oslCdfCard, (n) => n.type === ReferenceLine && /P50/.test(String(n.props?.label?.value || '')));
+        assert.equal(oslP50Line?.props?.stroke, LS[1]);
+        assert.equal(oslP50Line?.props?.label?.fill, LS[1]);
+
+        const scatterCard = findElement(workloadTree, (n) => cTitleMatch(n, 'Input Sequence Length vs Output Sequence Length'));
+        const scatters = findAllElements(scatterCard, (n) => n.type === Scatter);
+        assert.deepEqual(scatters.map((s) => s.props.fill), [LS[0], LS[1], LS[2]]);
+        const scatterTip = findElement(scatterCard, (n) => n.type === Tooltip);
+        const scatterTipHtml = renderToStaticMarkup(
+            scatterTip.props.content.type({
+                active: true,
+                payload: [{ payload: { t: 10, isl: 1024, osl: 128, ratio: 0.125, regime: 'prefill_heavy', regimeLabel: 'Prefill-Heavy (<0.25×)' } }],
+            }),
+        );
+        assert.match(scatterTipHtml, new RegExp(`background-color:${LS[0]}`));
+
+        // 6. SystemTab (host metrics & By-NIC network plot use Light series)
+        const systemTelemetry = {
+            ...baseRich,
+            server_telemetry: {
+                ...baseRich.server_telemetry,
+                host_metrics: {
+                    ...baseRich.server_telemetry.host_metrics,
+                    series: [
+                        {
+                            elapsed_seconds: 10,
+                            host_cpu_usage_percent: 42,
+                            host_memory_available_gb: 182,
+                            host_disk_read_mbps: 120,
+                            host_disk_write_mbps: 45,
+                            host_power_watts: 240,
+                            gpu_power_watts: 300,
+                            network_interfaces: { eth0: { rx: 1e6, tx: 2e6 }, eth1: { rx: 3e6, tx: 4e6 } },
+                        },
+                    ],
+                },
+            },
+        };
+        let systemTree = null;
+        function CaptureSystem() {
+            systemTree = SystemTab({ telemetry: systemTelemetry, initialNic: '__by_nic__' });
+            return null;
+        }
+        renderToStaticMarkup(<CaptureSystem />);
+        const cpuCard = findElement(systemTree, (n) => cTitleMatch(n, 'Host CPU Utilization over Time'));
+        assert.equal(findElement(cpuCard, (n) => n.type === Line)?.props?.stroke, LL[0]);
+        const powerSysCard = findElement(systemTree, (n) => n.type === ChartContainer && /Host & XPU Power/.test(String(n.props?.title || '')));
+        const powerSysLines = findAllElements(powerSysCard, (n) => n.type === Line);
+        assert.deepEqual(powerSysLines.map((l) => l.props.stroke), [LL[0], LL[1]]);
+        const netCard = findElement(systemTree, (n) => cTitleMatch(n, 'Network RX / TX Throughput'));
+        const netLegend = findElement(netCard, (n) => n.type === ChartLegend);
+        assert.deepEqual(netLegend?.props?.entries?.map((e) => e.color), [LL[0], LL[1]]);
+
+        // 7. RunCompareDrawer OverlaidChart (uses Scale A lineSeries)
+        let compareTree = null;
+        function CaptureCompare() {
+            compareTree = OverlaidChart({
+                title: 'Compare Throughput',
+                data: [{ t: 10, run_0: 12, run_1: 15, run_2: 18, run_3: 20 }],
+                runs: [
+                    { taskId: 'r0', label: 'Run A' },
+                    { taskId: 'r1', label: 'Run B' },
+                    { taskId: 'r2', label: 'Run C' },
+                    { taskId: 'r3', label: 'Run D' },
+                ],
+                unit: ' req/s',
+            });
+            return null;
+        }
+        renderToStaticMarkup(<CaptureCompare />);
+        const compareLines = findAllElements(compareTree, (n) => n.type === Line);
+        assert.deepEqual(compareLines.map((l) => l.props.stroke), [LL[0], LL[1], LL[2], LL[3]]);
+        assert.equal(compareLines[3].props.stroke, buildHexColor('111827'));
+        assert.deepEqual(findElement(compareTree, (n) => n.type === ChartLegend).props.entries, [
+            { label: 'Run A', color: LL[0] },
+            { label: 'Run B', color: LL[1] },
+            { label: 'Run C', color: LL[2] },
+            { label: 'Run D', color: LL[3] },
+        ]);
+
+        // 8. MetricBars (Light Mode uses LS[0] inline backgroundColor, never bg-cyan-400)
+        const lightBarsHtml = renderToStaticMarkup(<MetricBars series={[{ label: 'TTFT', values: { p50: 40, p99: 100 } }]} />);
+        assert.match(lightBarsHtml, new RegExp(`background-color:${LS[0]}`));
+        assert.doesNotMatch(lightBarsHtml, /\bbg-cyan-400\b/);
+
+        // 9. LatencyHeatmap (McKinsey RGB stops + gradient)
+        const heatmapHtml = renderToStaticMarkup(
+            <LatencyHeatmap
+                title="TTFT by Time and Input Sequence Length"
+                metric="TTFT"
+                data={{
+                    sequence_length: 'input',
+                    minimum_metric_ms: 100,
+                    maximum_metric_ms: 300,
+                    cells: [
+                        { start_seconds: 0, end_seconds: 10, sequence_length_start: 64, sequence_length_end: 256, average_metric_ms: 100, request_count: 4 },
+                        { start_seconds: 10, end_seconds: 20, sequence_length_start: 256, sequence_length_end: 1024, average_metric_ms: 300, request_count: 6 },
+                    ],
+                }}
+            />,
+        );
+        assert.ok(heatmapHtml.includes(interpolateHeatmapColor(0, LP.heatmapStops)));
+        assert.ok(heatmapHtml.includes(interpolateHeatmapColor(1, LP.heatmapStops)));
+        assert.ok(heatmapHtml.includes(buildHeatmapGradient(LP.heatmapStops)));
+
+        // 10. LatencyMetricTimeline
+        let timelineTree = null;
+        function CaptureTimeline() {
+            timelineTree = LatencyMetricTimeline({
+                title: 'TTFT Timeline',
+                metric: 'TTFT',
+                data: [{ time_seconds: 10, request_arrival_rps: 14, average_latency_ms: 120, p95_latency_ms: 210 }],
+                color: LS[1],
+            });
+            return null;
+        }
+        renderToStaticMarkup(<CaptureTimeline />);
+        const arrivalArea = findElement(timelineTree, (n) => n.type === Area && n.props?.dataKey === 'request_arrival_rps');
+        assert.equal(arrivalArea?.props?.stroke, LS[0]);
+        assert.equal(arrivalArea?.props?.fill, LS[0]);
+    });
+
+    // Dark Mode invariance for MetricBars & BottlenecksTab multi-stage TTFT
+    const darkBarsHtml = renderToStaticMarkup(<MetricBars series={[{ label: 'TTFT', values: { p50: 40, p99: 100 } }]} />);
+    assert.match(darkBarsHtml, /\bbg-cyan-400\b/);
+    assert.doesNotMatch(darkBarsHtml, new RegExp(`background-color:${LS[0]}`));
+});
+
+test('Live Light <-> Dark MutationObserver updates simulation chart palettes immediately and disconnects on unmount (t139)', async (t) => {
+    const prevMutationObserver = globalThis.MutationObserver;
+    const observers = [];
+    globalThis.MutationObserver = class SpyMutationObserver {
+        constructor(callback) {
+            this.callback = callback;
+            this.observed = [];
+            this.disconnected = false;
+            observers.push(this);
+        }
+        observe(target, options) {
+            this.observed.push({ target, options });
+        }
+        disconnect() {
+            this.disconnected = true;
+        }
+    };
+    t.after(() => {
+        if (prevMutationObserver === undefined) delete globalThis.MutationObserver;
+        else globalThis.MutationObserver = prevMutationObserver;
+    });
+
+    await withMountedDom(
+        t,
+        async () => Response.json({}),
+        async ({ root, doc }) => {
+            const themeClasses = new Set(['dark']);
+            doc.documentElement.classList = {
+                contains: (cls) => themeClasses.has(cls),
+                add: (cls) => themeClasses.add(cls),
+                remove: (cls) => themeClasses.delete(cls),
+                toggle: (cls, force) => (force === undefined ? (themeClasses.has(cls) ? (themeClasses.delete(cls), false) : (themeClasses.add(cls), true)) : (force ? themeClasses.add(cls) : themeClasses.delete(cls), Boolean(force))),
+            };
+
+            const origCreateElement = doc.createElement.bind(doc);
+            doc.createElement = (tag) => {
+                const node = origCreateElement(tag);
+                node.getBoundingClientRect = () => ({ top: 0, left: 0, width: 0, height: 0, right: 0, bottom: 0 });
+                return node;
+            };
+
+            const richTask = makeRichTask();
+            const richTelemetry = makeRichTelemetry();
+
+            await act(async () => {
+                root.render(
+                    <>
+                        <OverviewTab task={richTask} telemetry={richTelemetry} analysisWindow="profiling" />
+                        <MetricBars series={[{ label: 'TTFT', values: { p50: 40, p99: 100 } }]} />
+                    </>,
+                );
+            });
+
+            assert.ok(observers.length >= 1, 'Expected MutationObserver to subscribe on mount');
+            assert.equal(observers[0].observed[0]?.target, doc.documentElement);
+
+            const getPillDotColors = () => findElements(
+                doc.body,
+                (el) => el.tagName === 'SPAN' && /\blens-stat-pill-dot\b/.test(el.getAttribute('class') || ''),
+            ).map((el) => el.style?.backgroundColor);
+
+            const darkStats = SIMULATION_DARK_CHART_PALETTE.latencyStats;
+            assert.deepEqual(
+                getPillDotColors(),
+                [darkStats.min, darkStats.p50, darkStats.mean, darkStats.p90, darkStats.p99, darkStats.max],
+            );
+
+            // Toggle Dark -> Light via html.dark class removal + MutationObserver notification
+            themeClasses.delete('dark');
+            await act(async () => {
+                for (const obs of observers) {
+                    if (!obs.disconnected) {
+                        obs.callback([{ type: 'attributes', attributeName: 'class', target: doc.documentElement }]);
+                    }
+                }
+            });
+
+            const lightStats = SIMULATION_LIGHT_CHART_PALETTE.latencyStats;
+            assert.deepEqual(
+                getPillDotColors(),
+                [lightStats.min, lightStats.p50, lightStats.mean, lightStats.p90, lightStats.p99, lightStats.max],
+            );
+            const lightBar = findElements(
+                doc.body,
+                (el) => el.tagName === 'DIV' && el.style?.backgroundColor === SIMULATION_LIGHT_CHART_PALETTE.series[0],
+            );
+            assert.ok(lightBar.length >= 1, 'Expected MetricBars bar to update to McKinsey Electric Royal Blue on Light toggle');
+
+            // Toggle Light -> Dark via html.dark class addition + MutationObserver notification
+            themeClasses.add('dark');
+            await act(async () => {
+                for (const obs of observers) {
+                    if (!obs.disconnected) {
+                        obs.callback([{ type: 'attributes', attributeName: 'class', target: doc.documentElement }]);
+                    }
+                }
+            });
+
+            assert.deepEqual(
+                getPillDotColors(),
+                [darkStats.min, darkStats.p50, darkStats.mean, darkStats.p90, darkStats.p99, darkStats.max],
+            );
+
+            // Verify RequestsTab SlotSwimlaneChart tooltip swatch updates in Light Mode (R2 L796)
+            themeClasses.delete('dark');
+            await act(async () => {
+                root.render(<RequestsTab task={richTask} telemetry={richTelemetry} analysisWindow="profiling" />);
+            });
+            const swimlaneSvg = findElements(
+                doc.body,
+                (el) => el.tagName === 'SVG' && /concurrent slot swimlane/.test(el.getAttribute('aria-label') || ''),
+            )[0];
+            assert.ok(swimlaneSvg, 'Expected SlotSwimlaneChart SVG in mounted Light Mode DOM');
+            const swimlaneBars = findElements(
+                swimlaneSvg,
+                (el) => el.tagName === 'RECT' && typeof reactProps(el).onMouseEnter === 'function',
+            );
+            assert.ok(swimlaneBars.length > 0, 'Expected interactive swimlane bars');
+            await act(async () => {
+                reactProps(swimlaneBars[0]).onMouseEnter({ clientX: 120, clientY: 60 });
+            });
+            const swimlaneTip = findElements(doc.body, (el) => String(el.getAttribute('class') || '').includes('lens-chart-tooltip'))[0];
+            assert.ok(swimlaneTip, 'Expected hovered SlotSwimlaneChart tooltip in Light Mode');
+            const tipSwatches = findElements(
+                swimlaneTip,
+                (el) => Boolean(el.style?.backgroundColor),
+            ).map((el) => el.style.backgroundColor);
+            const expectedLightTiers = Object.values(SIMULATION_LIGHT_CHART_PALETTE.cacheTier);
+            assert.ok(
+                tipSwatches.some((c) => expectedLightTiers.includes(c)),
+                `Expected Light Mode cacheTier tooltip swatch in ${JSON.stringify(tipSwatches)}`,
+            );
+
+            // Unmount must disconnect observer cleanly
+            await act(async () => {
+                root.unmount();
+            });
+            assert.ok(observers.every((obs) => obs.disconnected), 'Expected MutationObserver.disconnect() on unmount');
+        },
+    );
+});
+
+test('McKinsey Light Mode harmonizes SectionLabel eyebrows (.lens-section-label) and text-sky-500 icons via index.css cascade (t140)', () => {
+    const richTask = makeRichTask();
+    const richTelemetry = makeRichTelemetry();
+    const workloadTelemetry = makeWorkloadTelemetry();
+
+    const overviewHtml = renderToStaticMarkup(<OverviewTab task={richTask} telemetry={richTelemetry} analysisWindow="profiling" />);
+    const workloadHtml = renderToStaticMarkup(<WorkloadTab task={richTask} telemetry={workloadTelemetry} analysisWindow="profiling" />);
+    const servingHtml = renderToStaticMarkup(<ServingTab task={richTask} telemetry={richTelemetry} />);
+    const hardwareHtml = renderToStaticMarkup(<HardwareTab telemetry={richTelemetry} onSelectTab={() => {}} />);
+
+    assert.match(workloadHtml, /\blens-section-label\b[^>]*>Workload Profile · Profiling Steady-State</);
+    for (const [name, html] of [
+        ['OverviewTab', overviewHtml],
+        ['WorkloadTab', workloadHtml],
+        ['ServingTab', servingHtml],
+        ['HardwareTab', hardwareHtml],
+    ]) {
+        assert.match(html, /\blens-section-label\b/, `Expected ${name} <SectionLabel> elements to carry lens-section-label class`);
+    }
+
+    const cssPath = path.resolve(import.meta.dirname, '../../../../app/styles/index.css');
+    const cssSource = fs.readFileSync(cssPath, 'utf8');
+
+    const sectionLabelRuleRe = new RegExp(
+        `html:not\\(\\.dark\\)\\s+\\.simulation-details-page\\s+\\.lens-section-label,\\s*html:not\\(\\.dark\\)\\s+\\.simulation-postrun-portal\\s+\\.lens-section-label\\s*\\{[^}]*color:\\s*${buildHexColor('1939B7')}\\s*!important;`,
+        'i',
+    );
+    assert.match(cssSource, sectionLabelRuleRe, 'Expected scoped .lens-section-label McKinsey Royal Blue override in index.css');
+
+    const emeraldIdx = cssSource.search(/html:not\(\.dark\)\s+\.simulation-details-page\s+\[class~="text-emerald-600"\]/);
+    const sectionLabelIdx = cssSource.search(/html:not\(\.dark\)\s+\.simulation-details-page\s+\.lens-section-label/);
+    assert.ok(
+        emeraldIdx > 0 && sectionLabelIdx > emeraldIdx,
+        'Expected .lens-section-label rule strictly after scoped [class~="text-emerald-600"] in index.css',
+    );
+
+    assert.match(cssSource, /html:not\(\.dark\)\s+\.simulation-details-page\s+\[class~="text-sky-500"\]/);
+    assert.match(cssSource, /html:not\(\.dark\)\s+\.simulation-postrun-portal\s+\[class~="text-sky-500"\]/);
+});
+
+test('Pure chromatic McKinsey Light Mode regression: Scale B black pushed to index 7, QPS draw order/tooltip, Sessions cacheTier/swatch polish, Bottlenecks status dot/bar isolation, and Dark Mode invariance (t141, t142, t143, t148, t149)', async (t) => {
+    const blackHex = buildHexColor('111827');
+    const forbiddenHexes = [buildHexColor('051C2C'), buildHexColor('06263D'), blackHex];
+    const serializedGeneralLightAreaSeries = JSON.stringify({
+        series: SIMULATION_LIGHT_CHART_PALETTE.series,
+        areaSeries: SIMULATION_LIGHT_CHART_PALETTE.areaSeries,
+        primaryFill: SIMULATION_LIGHT_CHART_PALETTE.primaryFill,
+        tertiaryLabelInk: SIMULATION_LIGHT_CHART_PALETTE.tertiaryLabelInk,
+        throughputCompleted: SIMULATION_LIGHT_CHART_PALETTE.throughputQps.completed,
+        throughputGoodput: SIMULATION_LIGHT_CHART_PALETTE.throughputQps.goodput,
+        status: SIMULATION_LIGHT_CHART_PALETTE.status,
+        cacheTier: SIMULATION_LIGHT_CHART_PALETTE.cacheTier,
+        phase: SIMULATION_LIGHT_CHART_PALETTE.phase,
+        heatmapStops: SIMULATION_LIGHT_CHART_PALETTE.heatmapStops,
+    }).toUpperCase();
+    for (const forbidden of forbiddenHexes) {
+        assert.equal(
+            serializedGeneralLightAreaSeries.includes(forbidden.toUpperCase()),
+            false,
+            `Expected SIMULATION_LIGHT_CHART_PALETTE 5-slot area/bar/cacheTier/status series to exclude ${forbidden}`,
+        );
+    }
+    assert.equal(SIMULATION_LIGHT_CHART_PALETTE.extended.indexOf(blackHex), 7);
+    assert.equal(SIMULATION_LIGHT_CHART_PALETTE.lineSeries[3], blackHex);
+    assert.equal(SIMULATION_LIGHT_CHART_PALETTE.latencyStats.p99, blackHex);
+    assert.equal(SIMULATION_LIGHT_CHART_PALETTE.throughputQps.arrived, blackHex);
+
+    const richTask = makeRichTask({
+        simulation: {
+            duration_seconds: 120,
+            backend: 'aiperf',
+            backend_options: { warmup_seconds: 15, ttft_slo: 0.5, tpot_slo: 0.05, concurrency: 64 },
+        },
+    });
+    const richTelemetry = makeRichTelemetry();
+
+    // 1. Throughput over Time QPS: Light Mode vs Dark Mode
+    const checkThroughputMode = (expectedQps) => {
+        let overviewTree = null;
+        function CaptureOverview() {
+            overviewTree = OverviewTab({ task: richTask, telemetry: richTelemetry, analysisWindow: 'profiling' });
+            return null;
+        }
+        renderToStaticMarkup(<CaptureOverview />);
+        const thrCard = findElement(overviewTree, (n) => cTitleMatch(n, 'Throughput over Time'));
+        const thrSeries = findAllElements(thrCard, (n) => n.type === Area || n.type === Line);
+        assert.deepEqual(thrSeries.map((s) => s.props.dataKey), ['completed_rps', 'goodput_rps', 'arrived_rps']);
+        assert.equal(thrSeries[0].type, Area);
+        assert.equal(thrSeries[1].type, Area);
+        assert.equal(thrSeries[2].type, Line);
+        assert.equal(thrSeries[0].props.stroke, expectedQps.completed);
+        assert.equal(thrSeries[0].props.fill, expectedQps.completed);
+        assert.equal(thrSeries[1].props.stroke, expectedQps.goodput);
+        assert.equal(thrSeries[1].props.fill, expectedQps.goodput);
+        assert.equal(thrSeries[2].props.stroke, expectedQps.arrived);
+
+        const legend = findElement(thrCard, (n) => n.type === ChartLegend);
+        assert.deepEqual(legend.props.entries, [
+            { label: 'Arrived (req/s)', color: expectedQps.arrived },
+            { label: 'Completed (req/s)', color: expectedQps.completed },
+            { label: 'Goodput (req/s)', color: expectedQps.goodput },
+        ]);
+
+        const thrTooltip = findElement(thrCard, (n) => n.type === Tooltip);
+        const tipHtml = renderToStaticMarkup(
+            thrTooltip.props.content.type({
+                active: true,
+                label: 10,
+                payload: [
+                    { dataKey: 'completed_rps', name: 'Completed', value: 13.5, color: expectedQps.completed },
+                    { dataKey: 'goodput_rps', name: 'Goodput', value: 13.1, color: expectedQps.goodput },
+                    { dataKey: 'arrived_rps', name: 'Arrived', value: 14.0, color: expectedQps.arrived },
+                ],
+            }),
+        );
+        assert.match(tipHtml, new RegExp(`background-color:${expectedQps.completed}`));
+        assert.match(tipHtml, new RegExp(`background-color:${expectedQps.goodput}`));
+        assert.match(tipHtml, new RegExp(`background-color:${expectedQps.arrived}`));
+    };
+
+    withLightDocument(() => {
+        checkThroughputMode({
+            completed: buildHexColor('0095D9'),
+            goodput: buildHexColor('2251FF'),
+            arrived: buildHexColor('111827'),
+        });
+    });
+    checkThroughputMode(SIMULATION_DARK_CHART_PALETTE.throughputQps);
+
+    // 2 & 3. Sessions over Time (RequestsTab) + BottlenecksTab status dot/bar isolation in mounted Light vs Dark DOM
+    await withMountedDom(
+        t,
+        async () => Response.json({}),
+        async ({ root, doc }) => {
+            const themeClasses = new Set();
+            doc.documentElement.classList = {
+                contains: (cls) => themeClasses.has(cls),
+                add: (cls) => themeClasses.add(cls),
+                remove: (cls) => themeClasses.delete(cls),
+            };
+            const origCreateElement = doc.createElement.bind(doc);
+            doc.createElement = (tag) => {
+                const node = origCreateElement(tag);
+                node.getBoundingClientRect = () => ({ top: 0, left: 0, width: 0, height: 0, right: 0, bottom: 0 });
+                return node;
+            };
+
+            // Light Mode RequestsTab
+            await act(async () => {
+                root.render(<RequestsTab task={richTask} telemetry={richTelemetry} analysisWindow="profiling" />);
+            });
+            const lightFocusDiv = findElements(doc.body, (el) => el.getAttribute('tabIndex') === '0' || el.getAttribute('tabindex') === '0')[0];
+            assert.ok(lightFocusDiv, 'Expected focusable SlotSwimlaneChart wrapper');
+            const focusClass = lightFocusDiv.getAttribute('class') || '';
+            assert.doesNotMatch(focusClass, /focus-visible:ring-emerald-500\/40/);
+            assert.match(focusClass, /focus-visible:ring-\[var\(--brand-accent\)\]\/40/);
+
+            const lightSwatches = findElements(
+                lightFocusDiv.parentNode,
+                (el) => el.tagName === 'SPAN' && el.getAttribute('aria-hidden') === 'true' && Boolean(el.style?.backgroundColor),
+            );
+            assert.deepEqual(
+                lightSwatches.map((el) => el.style.backgroundColor),
+                [buildHexColor('16325C'), buildHexColor('2251FF'), buildHexColor('0095D9')],
+            );
+            for (const sw of lightSwatches) {
+                const tokens = (sw.getAttribute('class') || '').split(/\s+/);
+                assert.equal(tokens.some((c) => c === 'bg-rose-500' || c === 'bg-amber-500' || c === 'bg-emerald-500'), false);
+            }
+            const lightRectFills = findElements(
+                doc.body,
+                (el) => el.tagName === 'RECT' && Boolean(el.getAttribute('data-session-id')),
+            ).map((el) => el.getAttribute('fill'));
+            assert.ok(lightRectFills.includes(buildHexColor('16325C')));
+            assert.ok(lightRectFills.includes(buildHexColor('2251FF')));
+            assert.ok(lightRectFills.includes(buildHexColor('0095D9')));
+
+            // Hover a swimlane bar in Light Mode to verify tooltip cacheTier swatch
+            const hoverBar = findElements(
+                doc.body,
+                (el) => el.tagName === 'RECT' && typeof reactProps(el).onMouseEnter === 'function',
+            )[0];
+            await act(async () => {
+                reactProps(hoverBar).onMouseEnter({ clientX: 120, clientY: 60 });
+            });
+            const lightTip = findElements(doc.body, (el) => String(el.getAttribute('class') || '').includes('lens-chart-tooltip'))[0];
+            assert.ok(lightTip, 'Expected hovered Sessions over Time tooltip in Light Mode');
+            const lightTipSwatches = findElements(lightTip, (el) => Boolean(el.style?.backgroundColor)).map((el) => el.style.backgroundColor);
+            assert.ok(
+                lightTipSwatches.some((c) => [buildHexColor('16325C'), buildHexColor('2251FF'), buildHexColor('0095D9')].includes(c)),
+                `Expected McKinsey cacheTier color in tooltip swatches, got ${JSON.stringify(lightTipSwatches)}`,
+            );
+
+            // Dark Mode RequestsTab invariance
+            themeClasses.add('dark');
+            await act(async () => {
+                root.render(<RequestsTab task={richTask} telemetry={richTelemetry} analysisWindow="profiling" />);
+            });
+            const darkFocusDiv = findElements(doc.body, (el) => el.getAttribute('tabIndex') === '0' || el.getAttribute('tabindex') === '0')[0];
+            const darkSwatches = findElements(
+                darkFocusDiv.parentNode,
+                (el) => el.tagName === 'SPAN' && el.getAttribute('aria-hidden') === 'true' && Boolean(el.style?.backgroundColor),
+            );
+            const darkSwatchClasses = darkSwatches.flatMap((el) => (el.getAttribute('class') || '').split(/\s+/));
+            assert.ok(darkSwatchClasses.includes('bg-rose-500'));
+            assert.ok(darkSwatchClasses.includes('bg-amber-500'));
+            assert.ok(darkSwatchClasses.includes('bg-emerald-500'));
+            const darkRectFills = findElements(
+                doc.body,
+                (el) => el.tagName === 'RECT' && Boolean(el.getAttribute('data-session-id')),
+            ).map((el) => el.getAttribute('fill'));
+            assert.ok(darkRectFills.includes(SIMULATION_DARK_CHART_PALETTE.cacheTier.warm));
+
+            // Light Mode ServingTab #s-saturation: omits bg-emerald-500 / bg-sky-500 / bg-amber-500 / bg-red-500 / bg-red-600 on status dots & bars
+            // (Strip server_telemetry.per_pod / series so ECharts FlowMap / ResponsiveContainer aren't mounted in mock DOM)
+            const servingSaturationTelemetry = {
+                ...richTelemetry,
+                forensics: {
+                    ...richTelemetry.forensics,
+                    ttft_decomposition: { available: false },
+                    pod_skew: {},
+                    routing_vs_cache: {},
+                },
+                client_series: { ...richTelemetry.client_series, buckets: [], windows: {} },
+                server_telemetry: {
+                    ...richTelemetry.server_telemetry,
+                    summary: { kv_cache_usage_percent: { max: 92.4, mean: 72.1 } },
+                    per_pod: [],
+                    series: [],
+                },
+            };
+            themeClasses.delete('dark');
+            await act(async () => {
+                root.render(<ServingTab task={richTask} telemetry={servingSaturationTelemetry} onSelectTab={() => {}} />);
+            });
+            const lightStatusEls = findElements(
+                doc.body,
+                (el) => Boolean(el.style?.backgroundColor) && Object.values(SIMULATION_LIGHT_CHART_PALETTE.status).includes(el.style.backgroundColor),
+            );
+            assert.ok(lightStatusEls.length > 0, 'Expected Light Mode ServingTab status dot/bar elements');
+            for (const el of lightStatusEls) {
+                const tokens = (el.getAttribute('class') || '').split(/\s+/);
+                assert.equal(
+                    tokens.some((c) => ['bg-emerald-500', 'bg-sky-500', 'bg-amber-500', 'bg-red-500', 'bg-red-600'].includes(c)),
+                    false,
+                    `Unexpected conflicting Tailwind bg class in Light Mode: ${tokens.join(' ')}`,
+                );
+            }
+
+            // Dark Mode ServingTab #s-saturation: preserves bg-emerald-500 / bg-sky-500 / bg-amber-500 / bg-red-500 / bg-red-600
+            themeClasses.add('dark');
+            await act(async () => {
+                root.render(<ServingTab task={richTask} telemetry={servingSaturationTelemetry} onSelectTab={() => {}} />);
+            });
+            const darkAllClasses = findElements(doc.body, () => true).flatMap((el) => (el.getAttribute('class') || '').split(/\s+/));
+            assert.ok(darkAllClasses.includes('bg-emerald-500'));
+            assert.ok(darkAllClasses.includes('bg-sky-500'));
+            assert.ok(darkAllClasses.includes('bg-amber-500'));
+            assert.ok(darkAllClasses.includes('bg-red-500'));
+            assert.ok(darkAllClasses.includes('bg-red-600'));
+        },
+    );
+});
+
+test('DataTransferTab #dt-nixl renders split single-axis NIXL bandwidth & latency timelines with 0-based palette colors, fallback derivation, and topology gating, while BottlenecksTab renders compact #b-nixl-summary callout', () => {
+    const nixlForensicsTelemetry = makeRichTelemetry({
+        server_telemetry: {
+            ...makeRichTelemetry().server_telemetry,
+            topology_mode: 'disaggregated',
+        },
+        forensics: {
+            ...makeRichTelemetry().forensics,
+            schema_version: 11,
+            findings: [
+                {
+                    code: 'nixl_saturated',
+                    severity: 'warning',
+                    category: 'interconnect',
+                    title: 'NIXL Bandwidth Saturated',
+                    tab: 'bottlenecks',
+                    anchor: 'b-nixl-bandwidth',
+                },
+            ],
+            nixl_bandwidth: {
+                available: true,
+                bw_unit: 'Gb/s',
+                status: 'bandwidth_saturated',
+                severity: 'warning',
+                summary: {
+                    agg_bw_mean_gbps: 14.25,
+                    agg_bw_p50_gbps: 13.8,
+                    agg_bw_p95_gbps: 21.4,
+                    agg_bw_max_gbps: 23.1,
+                    effective_bw_gbps: 18.6,
+                    effective_bw_latency_source: 'mean',
+                    concurrent_transfers_mean: 0.76,
+                    avg_payload_mb: 42.5,
+                    transfer_rate_mean_rps: 335.2,
+                    transfer_rate_peak_rps: 510.0,
+                    latency_mean_ms: 2.28,
+                    latency_p50_ms: 1.95,
+                    latency_p99_ms: 7.4,
+                    kv_transfer_share_ttft_pct: 22.4,
+                    tail_amplification: 3.79,
+                    bw_latency_slope_ratio: 1.92,
+                    failed_transfers_total: 0,
+                    failed_notifications_total: 0,
+                    expired_requests_total: 0,
+                    transfer_success_rate_pct: 100,
+                },
+                series: [
+                    { t: 10, agg_bw_gbps: 10.2, effective_bw_gbps: 17.5, container_net_dir_gbps: 0.35, latency_p50_ms: 1.8, latency_p99_ms: 5.1 },
+                    { t: 20, agg_bw_gbps: 21.4, effective_bw_gbps: 19.1, container_net_dir_gbps: 0.42, latency_p50_ms: 2.4, latency_p99_ms: 8.9 },
+                ],
+                coupling_buckets: [
+                    { bucket_index: 0, label: '10.0–15.0 Gb/s', bw_mean_gbps: 10.2, latency_p50_ms: 1.8, latency_p99_ms: 5.1, effective_bw_gbps: 17.5, sample_count: 4 },
+                    { bucket_index: 1, label: '15.0–22.0 Gb/s', bw_mean_gbps: 21.4, latency_p50_ms: 2.4, latency_p99_ms: 8.9, effective_bw_gbps: 19.1, sample_count: 5 },
+                ],
+                transport_signal: {
+                    classification: 'kernel_bypass_confirmed',
+                    nixl_mean_gbps: 14.25,
+                    container_dir_mean_gbps: 0.41,
+                    kernel_net_to_nixl_ratio: 0.029,
+                },
+                per_pod: {
+                    available: true,
+                    skew_ratio: 1.42,
+                    hotspot_pod: 'decode-0',
+                    pods: [
+                        { pod: 'decode-0', role: 'decode', mean_gbps: 8.2, peak_gbps: 12.1, share_pct: 57.5 },
+                        { pod: 'decode-1', role: 'decode', mean_gbps: 5.8, peak_gbps: 9.4, share_pct: 42.5 },
+                    ],
+                },
+                diagnosis: 'NIXL latency scaled with aggregate bandwidth.',
+                recommendations: ['Scale decode replicas across nodes.'],
+            },
+        },
+    });
+
+    const prevDocument = globalThis.document;
+    try {
+        const themeClasses = new Set();
+        globalThis.document = { documentElement: { classList: { contains: (cls) => themeClasses.has(cls) } } };
+
+        const captureTransfer = () => {
+            let captured = null;
+            function Capture() {
+                captured = DataTransferTab({ task: makeRichTask(), telemetry: nixlForensicsTelemetry, analysisWindow: 'profiling', onSelectTab: () => {} });
+                return null;
+            }
+            renderToStaticMarkup(<Capture />);
+            return captured;
+        };
+
+        for (const [mode, expectedPalette] of [
+            ['light', SIMULATION_LIGHT_CHART_PALETTE],
+            ['dark', SIMULATION_DARK_CHART_PALETTE],
+        ]) {
+            if (mode === 'dark') themeClasses.add('dark');
+            else themeClasses.delete('dark');
+
+            const html = renderToStaticMarkup(<DataTransferTab task={makeRichTask()} telemetry={nixlForensicsTelemetry} analysisWindow="profiling" onSelectTab={() => {}} />);
+            assert.match(html, /role="tablist" aria-label="Data transfer sub-categories"/);
+            assert.match(html, /id="dt-nixl"/);
+            assert.match(html, /NIXL KV Transfer Bandwidth &amp; Interconnect Diagnostics/);
+            assert.doesNotMatch(html, /Bandwidth Saturated/);
+            assert.doesNotMatch(html, /Kernel-Bypass RDMA Confirmed/);
+            assert.doesNotMatch(html, /Slope:/);
+            assert.doesNotMatch(html, /Skew:/);
+            assert.match(html, /14\.25 Gb\/s/);
+            assert.match(html, /18\.60 Gb\/s/);
+            assert.match(html, /42\.50 MB/);
+            assert.match(html, /Per-Pod NIXL Bandwidth/);
+
+            const tree = captureTransfer();
+            assert.equal(findAllElements(tree, (n) => n.type === Badge).length, 0, 'Expected zero decorative Badges in DataTransferTab');
+            const nixlSection = findElement(tree, (n) => n.props?.id === 'dt-nixl');
+            assert.ok(nixlSection);
+            const bwCard = findElement(nixlSection, (n) => n.type === ChartContainer && n.props?.title === 'NIXL Bandwidth over Time');
+            const latCard = findElement(nixlSection, (n) => n.type === ChartContainer && n.props?.title === 'NIXL Transfer Latency over Time');
+            assert.ok(bwCard, 'Expected NIXL Bandwidth over Time card in #dt-nixl');
+            assert.ok(latCard, 'Expected NIXL Transfer Latency over Time card in #dt-nixl');
+            const aggArea = findElement(bwCard, (n) => n.type === Area && n.props?.dataKey === 'agg_bw_gbps');
+            const effLine = findElement(bwCard, (n) => n.type === Line && n.props?.dataKey === 'effective_bw_gbps');
+            const netLine = findElement(bwCard, (n) => n.type === Line && n.props?.dataKey === 'container_net_dir_gbps');
+            const p50Line = findElement(latCard, (n) => n.type === Line && n.props?.dataKey === 'latency_p50_ms');
+            const p99Line = findElement(latCard, (n) => n.type === Line && n.props?.dataKey === 'latency_p99_ms');
+            assert.equal(aggArea?.props?.stroke, expectedPalette.series[0]);
+            assert.equal(effLine?.props?.stroke, expectedPalette.lineSeries[1]);
+            assert.equal(netLine?.props?.stroke, expectedPalette.lineSeries[2]);
+            assert.equal(p50Line?.props?.stroke, expectedPalette.lineSeries[0]);
+            assert.equal(p99Line?.props?.stroke, expectedPalette.lineSeries[1]);
+            if (mode === 'light') {
+                assert.equal(aggArea?.props?.stroke, buildHexColor('0095D9'));
+                assert.equal(effLine?.props?.stroke, buildHexColor('2251FF'));
+                assert.equal(netLine?.props?.stroke, buildHexColor('16325C'));
+                assert.equal(p50Line?.props?.stroke, buildHexColor('0095D9'));
+                assert.equal(p99Line?.props?.stroke, buildHexColor('2251FF'));
+            }
+            assert.equal(new Set([aggArea?.props?.stroke, effLine?.props?.stroke, netLine?.props?.stroke]).size, 3);
+            assert.equal(new Set([p50Line?.props?.stroke, p99Line?.props?.stroke]).size, 2);
+        }
+    } finally {
+        if (prevDocument === undefined) delete globalThis.document;
+        else globalThis.document = prevDocument;
+    }
+
+    // Legacy pre-t145 fallback (no forensics.nixl_bandwidth, no per-pod NIXL) renders Transport & Reliability Diagnostics
+    const legacyFallbackTelemetry = makeRichTelemetry({
+        forensics: {
+            ...makeRichTelemetry().forensics,
+            nixl_bandwidth: undefined,
+        },
+        server_telemetry: {
+            ...makeRichTelemetry().server_telemetry,
+            topology_mode: 'disaggregated',
+            series: [
+                {
+                    elapsed_seconds: 15,
+                    nixl_transfer_bytes_per_second: 10e9,
+                    nixl_transfer_rate_rps: 250,
+                    nixl_transfer_latency_mean_ms: 2.0,
+                    nixl_transfer_latency_p50_ms: 1.7,
+                    nixl_transfer_latency_p99_ms: 4.5,
+                    nixl_failed_transfer_rate_rps: 0,
+                    nixl_expired_request_rate_rps: 0,
+                },
+            ],
+        },
+    });
+    const fallbackHtml = renderToStaticMarkup(<DataTransferTab task={makeRichTask()} telemetry={legacyFallbackTelemetry} onSelectTab={() => {}} />);
+    assert.match(fallbackHtml, /id="dt-nixl"/);
+    assert.match(fallbackHtml, /Transport &amp; Reliability Diagnostics/);
+    assert.match(fallbackHtml, /80 Gb\/s/);
+    assert.doesNotMatch(fallbackHtml, /Transport Signal Unavailable/);
+    assert.match(fallbackHtml, /Per-pod NIXL metrics were not collected for this run/);
+
+    // Disaggregated with no NIXL telemetry shows notice; aggregated omits Aggregated Topology badge
+    const pdEmptyNixlHtml = renderToStaticMarkup(
+        <DataTransferTab
+            task={makeRichTask()}
+            telemetry={{ server_telemetry: { available: true, status: 'available', topology_mode: 'disaggregated', series: [], per_pod: [{ pod: 'prefill-0', role: 'prefill' }] }, forensics: {} }}
+        />,
+    );
+    assert.match(pdEmptyNixlHtml, /id="dt-nixl"/);
+    assert.match(pdEmptyNixlHtml, /NIXL KV transfer metrics were not collected for this disaggregated run/);
+
+    const aggEmptyNixlHtml = renderToStaticMarkup(
+        <DataTransferTab
+            task={makeRichTask()}
+            telemetry={{ server_telemetry: { available: true, status: 'available', topology_mode: 'aggregated', series: [] }, forensics: {} }}
+        />,
+    );
+    assert.match(aggEmptyNixlHtml, /id="dt-nixl"/);
+    assert.doesNotMatch(aggEmptyNixlHtml, /Aggregated Topology/);
+    assert.match(aggEmptyNixlHtml, /NIXL P→D KV transfer is not active on aggregated deployments/);
+
+    // BottlenecksTab omits #b-nixl-summary and #b-nixl-bandwidth (consolidated into DataTransferTab #dt-nixl) and normalizes legacy finding links
+    const bottleneckCalls = [];
+    let bottleneckTree = null;
+    function CaptureBottlenecks() {
+        bottleneckTree = BottlenecksTab({
+            task: makeRichTask(),
+            telemetry: nixlForensicsTelemetry,
+            analysisWindow: 'profiling',
+            onSelectTab: (...args) => bottleneckCalls.push(args),
+        });
+        return null;
+    }
+    const bottlenecksHtml = renderToStaticMarkup(
+        <BottlenecksTab task={makeRichTask()} telemetry={nixlForensicsTelemetry} analysisWindow="profiling" onSelectTab={() => {}} />,
+    );
+    renderToStaticMarkup(<CaptureBottlenecks />);
+    assert.doesNotMatch(bottlenecksHtml, /id="b-nixl-bandwidth"/);
+    assert.doesNotMatch(bottlenecksHtml, /id="b-nixl-summary"/);
+    assert.match(bottlenecksHtml, /Open Data Transfer/);
+
+    const findingJumpBtn = findElement(
+        bottleneckTree,
+        (n) => typeof n.props?.onClick === 'function' && /Open Data Transfer/.test(renderToStaticMarkup(n)),
+    );
+    assert.ok(findingJumpBtn);
+    findingJumpBtn.props.onClick();
+    assert.deepEqual(bottleneckCalls, [
+        ['transfer', 'dt-nixl', { findingCode: 'nixl_saturated' }],
+    ]);
+});
+
+test('DataTransferTab supports sticky sub-category filtering, synchronous scrollAnchor reset, #dt-offload, and #dt-network RDMA/TCP diagnostics', async (t) => {
+    const telemetry = makeRichTelemetry({
+        client_series: {
+            ...makeRichTelemetry().client_series,
+            warmup_seconds: 0,
+        },
+        server_telemetry: {
+            ...makeRichTelemetry().server_telemetry,
+            topology_mode: 'disaggregated',
+            derived: {
+                offloaded_bytes: 536870912,
+                restored_bytes: 134217728,
+            },
+            per_node: [
+                {
+                    node: 'node-rdma-01',
+                    network_receive_bytes_per_second: { mean: 1.5e9, max: 2.2e9 },
+                    network_transmit_bytes_per_second: { mean: 1.1e9, max: 1.8e9 },
+                    network_interfaces: [
+                        { device: 'mlx5_0', rx_bytes_per_second: { mean: 1.3e9 }, tx_bytes_per_second: { mean: 1.0e9 } },
+                        { device: 'eth0', rx_bytes_per_second: { mean: 0.2e9 }, tx_bytes_per_second: { mean: 0.1e9 } },
+                    ],
+                },
+            ],
+            series: [
+                {
+                    elapsed_seconds: 10,
+                    nixl_transfer_bytes_per_second: 12e9,
+                    nixl_transfer_rate_rps: 300,
+                    nixl_transfer_latency_mean_ms: 1.5,
+                    kv_offload_bytes_per_second: 104857600,
+                    kv_restore_bytes_per_second: 52428800,
+                    kv_offload_time_seconds_per_second: 0.4,
+                    kv_restore_time_seconds_per_second: 0.2,
+                    kv_offload_lookup_latency_p95_ms: 3.2,
+                    engine_prompt_external_tps: 450,
+                    network_transmit_bytes_per_second: 0.2e9,
+                    network_receive_bytes_per_second: 0.3e9,
+                    host_network_transmit_bytes_per_second: 1.1e9,
+                    host_network_receive_bytes_per_second: 1.5e9,
+                },
+                {
+                    elapsed_seconds: 20,
+                    nixl_transfer_bytes_per_second: 14e9,
+                    nixl_transfer_rate_rps: 350,
+                    nixl_transfer_latency_mean_ms: 1.6,
+                    kv_offload_bytes_per_second: 209715200,
+                    kv_restore_bytes_per_second: 104857600,
+                    kv_offload_time_seconds_per_second: 0.5,
+                    kv_restore_time_seconds_per_second: 0.3,
+                    kv_offload_lookup_latency_p95_ms: 3.8,
+                    engine_prompt_external_tps: 550,
+                    network_transmit_bytes_per_second: 0.25e9,
+                    network_receive_bytes_per_second: 0.35e9,
+                    host_network_transmit_bytes_per_second: 1.2e9,
+                    host_network_receive_bytes_per_second: 1.6e9,
+                },
+            ],
+        },
+        forensics: {
+            ...makeRichTelemetry().forensics,
+            schema_version: 11,
+            nixl_bandwidth: {
+                available: true,
+                bw_unit: 'Gb/s',
+                status: 'healthy',
+                severity: 'info',
+                summary: { agg_bw_mean_gbps: 104.0, effective_bw_gbps: 200.0 },
+                transport_signal: {
+                    classification: 'kernel_bypass_confirmed',
+                    scope: 'engine_pods',
+                    nixl_mean_gbps: 104.0,
+                    container_tx_mean_gbps: 1.8,
+                    container_rx_mean_gbps: 2.6,
+                    container_dir_mean_gbps: 2.6,
+                    kernel_net_to_nixl_ratio: 0.025,
+                },
+            },
+        },
+    });
+
+    const sysCalls = [];
+    let tree = null;
+    function CaptureDataTransfer() {
+        tree = DataTransferTab({
+            task: makeRichTask(),
+            telemetry,
+            analysisWindow: 'profiling',
+            onSelectTab: (...args) => sysCalls.push(args),
+        });
+        return null;
+    }
+    const html = renderToStaticMarkup(
+        <DataTransferTab task={makeRichTask()} telemetry={telemetry} analysisWindow="profiling" onSelectTab={() => {}} />,
+    );
+    renderToStaticMarkup(<CaptureDataTransfer />);
+
+    assert.match(html, /id="dt-nixl"/);
+    assert.match(html, /id="dt-offload"/);
+    assert.match(html, /id="dt-network"/);
+    assert.match(html, /External KV Lookup P95/);
+    assert.match(html, /3\.50 ms/);
+    assert.match(html, /Kernel-Bypass RDMA/);
+    assert.match(html, /104 Gb\/s/);
+    assert.match(html, /node-rdma-01/);
+    assert.match(html, /mlx5_0/);
+    assert.doesNotMatch(html, />Engine Pods</);
+    assert.doesNotMatch(html, />Active</);
+    assert.equal(findAllElements(tree, (n) => n.type === Badge).length, 0, 'Expected zero decorative Badges in DataTransferTab');
+
+    // Verify single YAxis on #dt-offload and #dt-network charts
+    const offloadSection = findElement(tree, (n) => n.type === 'section' && n.props?.id === 'dt-offload');
+    const networkSection = findElement(tree, (n) => n.type === 'section' && n.props?.id === 'dt-network');
+    for (const chart of findAllElements(offloadSection, (n) => n.type === ChartContainer)) {
+        assert.equal(findAllElements(chart, (n) => n.type === YAxis).length, 1);
+    }
+    for (const chart of findAllElements(networkSection, (n) => n.type === ChartContainer)) {
+        assert.equal(findAllElements(chart, (n) => n.type === YAxis).length, 1);
+    }
+
+    // Verify Per-Node & NIC System drilldown passes { node }
+    const nodeJumpBtn = findAllElements(
+        networkSection,
+        (n) => typeof n.props?.onClick === 'function' && /View Host NICs in System/.test(renderToStaticMarkup(n)),
+    ).pop();
+    assert.ok(nodeJumpBtn);
+    nodeJumpBtn.props.onClick();
+    assert.deepEqual(sysCalls, [['system', null, { node: 'node-rdma-01' }]]);
+
+    // Verify Light/Dark palette parity on #dt-network overlay chart
+    const prevDocument = globalThis.document;
+    try {
+        const themeClasses = new Set();
+        globalThis.document = { documentElement: { classList: { contains: (cls) => themeClasses.has(cls) } } };
+        for (const [mode, expectedPalette] of [
+            ['light', SIMULATION_LIGHT_CHART_PALETTE],
+            ['dark', SIMULATION_DARK_CHART_PALETTE],
+        ]) {
+            if (mode === 'dark') themeClasses.add('dark');
+            else themeClasses.delete('dark');
+            let themedTree = null;
+            function CaptureThemed() {
+                themedTree = DataTransferTab({ task: makeRichTask(), telemetry, analysisWindow: 'profiling' });
+                return null;
+            }
+            renderToStaticMarkup(<CaptureThemed />);
+            const netSec = findElement(themedTree, (n) => n.type === 'section' && n.props?.id === 'dt-network');
+            const nixlLine = findElement(netSec, (n) => n.type === Line && n.props?.dataKey === 'nixl_gbps');
+            const txLine = findElement(netSec, (n) => n.type === Line && n.props?.dataKey === 'container_tx_gbps');
+            const rxLine = findElement(netSec, (n) => n.type === Line && n.props?.dataKey === 'container_rx_gbps');
+            const kvLine = findElement(netSec, (n) => n.type === Line && n.props?.dataKey === 'kv_tier_gbps');
+            const hostLine = findElement(netSec, (n) => n.type === Line && n.props?.dataKey === 'host_dir_gbps');
+            assert.equal(nixlLine?.props?.stroke, expectedPalette.lineSeries[0]);
+            assert.equal(txLine?.props?.stroke, expectedPalette.lineSeries[1]);
+            assert.equal(rxLine?.props?.stroke, expectedPalette.lineSeries[2]);
+            assert.equal(kvLine?.props?.stroke, expectedPalette.lineSeries[3]);
+            assert.equal(hostLine?.props?.stroke, expectedPalette.lineSeries[4]);
+        }
+    } finally {
+        if (prevDocument === undefined) delete globalThis.document;
+        else globalThis.document = prevDocument;
+    }
+
+    // Mounted DOM: sub-category pill filtering & synchronous scrollAnchor reset (strip series so Recharts ResponsiveContainer isn't mounted in mock DOM)
+    const domOnlyTelemetry = {
+        ...telemetry,
+        server_telemetry: {
+            ...telemetry.server_telemetry,
+            series: [],
+        },
+        forensics: {
+            ...telemetry.forensics,
+            nixl_bandwidth: undefined,
+        },
+    };
+    await withMountedDom(t, async () => Response.json({}), async ({ root, doc, clickButton, flush }) => {
+        await act(async () => {
+            root.render(<DataTransferTab task={makeRichTask()} telemetry={domOnlyTelemetry} />);
+        });
+        await flush();
+        assert.equal(findElements(doc.body, (el) => el.getAttribute('id') === 'dt-nixl').length, 1);
+        assert.equal(findElements(doc.body, (el) => el.getAttribute('id') === 'dt-offload').length, 1);
+        assert.equal(findElements(doc.body, (el) => el.getAttribute('id') === 'dt-network').length, 1);
+
+        await clickButton(/KV Tier Offload & Restore/);
+        await flush();
+        assert.equal(findElements(doc.body, (el) => el.getAttribute('id') === 'dt-nixl').length, 0);
+        assert.equal(findElements(doc.body, (el) => el.getAttribute('id') === 'dt-offload').length, 1);
+
+        await act(async () => {
+            root.render(<DataTransferTab task={makeRichTask()} telemetry={domOnlyTelemetry} scrollAnchor="dt-nixl" />);
+        });
+        await flush();
+        assert.equal(
+            findElements(doc.body, (el) => el.getAttribute('id') === 'dt-nixl').length,
+            1,
+            'Expected synchronous scrollAnchor reset to restore #dt-nixl',
+        );
+    });
+});
+
+test('ServingTab #s-offload displays concise P/D NIXL summary strip with Gb/s, Eff BW, Payload, failures, analysisWindow=full, and jump links without decorative P/D NIXL badge', () => {
+    const telemetry = makeRichTelemetry({
+        server_telemetry: {
+            ...makeRichTelemetry().server_telemetry,
+            topology_mode: 'disaggregated',
+            summary: {
+                ...makeRichTelemetry().server_telemetry.summary,
+                nixl_transfer_bytes_per_second: { mean: 10e9, max: 16e9 },
+                nixl_transfer_rate_rps: { mean: 250, max: 400 },
+                nixl_transfer_latency_mean_ms: { mean: 2.0 },
+                nixl_transfer_latency_p95_ms: { mean: 4.8 },
+                nixl_failed_transfer_rate_rps: { mean: 0 },
+                nixl_failed_notification_rate_rps: { mean: 0 },
+                nixl_expired_request_rate_rps: { mean: 0.5 },
+            },
+            series: [
+                {
+                    elapsed_seconds: 20,
+                    kv_offload_bytes_per_second: 10485760,
+                    nixl_transfer_bytes_per_second: 10e9,
+                    nixl_transfer_rate_rps: 250,
+                    nixl_transfer_latency_mean_ms: 2.0,
+                    nixl_expired_request_rate_rps: 0.5,
+                },
+                {
+                    elapsed_seconds: 25,
+                    kv_offload_bytes_per_second: 10485760,
+                    nixl_transfer_bytes_per_second: 16e9,
+                    nixl_transfer_rate_rps: 400,
+                    nixl_transfer_latency_mean_ms: 2.0,
+                    nixl_expired_request_rate_rps: 0.5,
+                },
+            ],
+        },
+    });
+    const calls = [];
+    let tree = null;
+    function CaptureServing() {
+        tree = ServingTab({ task: makeRichTask(), telemetry, onSelectTab: (...args) => calls.push(args) });
+        return null;
+    }
+    const html = renderToStaticMarkup(<ServingTab task={makeRichTask()} telemetry={telemetry} onSelectTab={() => {}} />);
+    renderToStaticMarkup(<CaptureServing />);
+    assert.match(html, /KV Transfer &amp; Offload Summary/);
+    assert.match(html, /P\/D NIXL Transfer/);
+    assert.match(html, /104 \/ 128 Gb\/s/);
+    assert.match(html, /160 Gb\/s/);
+    assert.match(html, /Eff BW:/);
+    assert.match(html, /Payload:/);
+    assert.match(html, /40 MB/);
+    assert.match(html, /Failures:/);
+    assert.match(html, /Expired:/);
+
+    const offloadBtn = findElement(
+        tree,
+        (n) => typeof n.props?.onClick === 'function' && /Inspect KV Offload/.test(renderToStaticMarkup(n)),
+    );
+    const nixlBtn = findElement(
+        tree,
+        (n) => typeof n.props?.onClick === 'function' && /Inspect NIXL Transfer/.test(renderToStaticMarkup(n)),
+    );
+    assert.ok(offloadBtn && nixlBtn);
+    offloadBtn.props.onClick();
+    nixlBtn.props.onClick();
+    assert.deepEqual(calls, [
+        ['transfer', 'dt-offload'],
+        ['transfer', 'dt-nixl'],
+    ]);
+
+    // analysisWindow="full" selects forensics.nixl_bandwidth.summary_full in ServingTab
+    const windowedTelemetry = makeRichTelemetry({
+        server_telemetry: {
+            ...makeRichTelemetry().server_telemetry,
+            topology_mode: 'disaggregated',
+            summary: {
+                ...makeRichTelemetry().server_telemetry.summary,
+                nixl_transfer_bytes_per_second: { mean: 12e9, max: 18e9 },
+            },
+        },
+        forensics: {
+            ...makeRichTelemetry().forensics,
+            schema_version: 11,
+            nixl_bandwidth: {
+                available: true,
+                bw_unit: 'Gb/s',
+                status: 'healthy',
+                severity: 'info',
+                summary: {
+                    agg_bw_mean_gbps: 14.5,
+                    agg_bw_max_gbps: 20.0,
+                    effective_bw_gbps: 19.2,
+                    avg_payload_mb: 44.0,
+                    expired_requests_total: 0,
+                    failed_notifications_total: 0,
+                },
+                summary_full: {
+                    agg_bw_mean_gbps: 9.25,
+                    agg_bw_max_gbps: 18.0,
+                    effective_bw_gbps: 15.4,
+                    avg_payload_mb: 38.5,
+                    expired_requests_total: 2,
+                    failed_notifications_total: 1,
+                },
+            },
+        },
+    });
+    const fullServingHtml = renderToStaticMarkup(
+        <ServingTab task={makeRichTask()} telemetry={windowedTelemetry} analysisWindow="full" />,
+    );
+    assert.match(fullServingHtml, /9\.25 \/ 18 Gb\/s/);
+    assert.match(fullServingHtml, /15\.40 Gb\/s/);
+    assert.match(fullServingHtml, /38\.50 MB/);
+
+    const aggServingHtml = renderToStaticMarkup(
+        <ServingTab
+            task={makeRichTask()}
+            telemetry={{ server_telemetry: { available: true, status: 'available', topology_mode: 'aggregated', series: [], summary: {} }, forensics: {} }}
+        />,
+    );
+    assert.doesNotMatch(aggServingHtml, /P\/D NIXL: N\/A \(Aggregated\)/);
+});
+
+test('OverviewTab renders #o-verdict, View Bottlenecks CTA only when bottlenecks exist, routes Stage Breakdown to serving#s-latency, and propagates findingCode', () => {
+    const calls = [];
+    let tree = null;
+    const telemetry = makeRichTelemetry({
+        forensics: {
+            ...makeRichTelemetry().forensics,
+            verdict: {
+                code: 'kv_cache_eviction',
+                severity: 'warning',
+                status: 'degraded',
+                headline: 'Degraded by interconnect',
+                evidence: [
+                    'Stage Breakdown: KV transfer accounted for 28% of TTFT.',
+                    'NIXL backpressure observed on decode workers.',
+                    'Legacy NIXL link finding.',
+                    'TTFT P90 stayed below 500 ms.',
+                ],
+            },
+            findings: [
+                { code: 'stage_ttft', severity: 'warning', tab: 'bottlenecks', title: 'High TTFT' },
+                { code: 'nixl_backpressure_v10', severity: 'warning', tab: 'transfer', anchor: 'dt-nixl', title: 'NIXL Backpressure v10' },
+                { code: 'nixl_backpressure_legacy', severity: 'info', tab: 'bottlenecks', anchor: 'b-nixl-bandwidth', title: 'NIXL Legacy' },
+                { code: 'ttft_ok', severity: 'healthy', tab: 'requests', title: 'TTFT OK' },
+            ],
+        },
+    });
+    function CaptureOverview() {
+        tree = OverviewTab({
+            task: makeRichTask(),
+            telemetry,
+            analysisWindow: 'profiling',
+            onSelectTab: (...args) => calls.push(args),
+        });
+        return null;
+    }
+    renderToStaticMarkup(<CaptureOverview />);
+    const html = renderToStaticMarkup(tree);
+    assert.match(html, /id="o-verdict"/);
+    assert.match(html, /View Bottlenecks \(2\)/);
+    assert.match(html, /Data Transfer/);
+    const viewBottlenecksBtn = findElement(tree, (n) => n.type === Button && /View Bottlenecks \(2\)/.test(renderToStaticMarkup(n)));
+    const stageBtn = findElement(tree, (n) => n.type === 'button' && /Stage Breakdown:/.test(renderToStaticMarkup(n)));
+    const nixlV10Btn = findElement(tree, (n) => n.type === 'button' && /NIXL backpressure observed/.test(renderToStaticMarkup(n)));
+    const legacyNixlBtn = findElement(tree, (n) => n.type === 'button' && /Legacy NIXL link finding/.test(renderToStaticMarkup(n)));
+    const noAnchorBtn = findElement(tree, (n) => n.type === 'button' && /TTFT P90 stayed below 500 ms/.test(renderToStaticMarkup(n)));
+    assert.ok(viewBottlenecksBtn && stageBtn && nixlV10Btn && legacyNixlBtn && noAnchorBtn);
+    viewBottlenecksBtn.props.onClick();
+    stageBtn.props.onClick();
+    nixlV10Btn.props.onClick();
+    legacyNixlBtn.props.onClick();
+    noAnchorBtn.props.onClick();
+    assert.deepEqual(calls, [
+        ['bottlenecks', 'b-verdict'],
+        ['serving', 's-latency', { findingCode: null }],
+        ['transfer', 'dt-nixl', { findingCode: 'nixl_backpressure_v10' }],
+        ['transfer', 'dt-nixl', { findingCode: 'nixl_backpressure_legacy' }],
+        ['requests', null, { findingCode: 'ttft_ok' }],
+    ]);
+
+    // Healthy run omits the View Bottlenecks CTA on #o-verdict
+    const healthyHtml = renderToStaticMarkup(
+        <OverviewTab
+            task={makeRichTask()}
+            telemetry={makeRichTelemetry({
+                forensics: {
+                    ...makeRichTelemetry().forensics,
+                    verdict: { code: 'healthy', severity: 'healthy', label: 'Healthy', reason: 'Nominal', evidence: [] },
+                    findings: [{ code: 'healthy', severity: 'healthy', title: 'All systems nominal', tab: 'overview', anchor: 'o-verdict' }],
+                },
+            })}
+            analysisWindow="profiling"
+            onSelectTab={() => {}}
+        />,
+    );
+    assert.doesNotMatch(healthyHtml, /View Bottlenecks|Open Bottlenecks/);
+});
+
+test('McKinsey Light Mode renders sequential 0-based palette colors across all 8 user-named charts (t153)', () => {
+    const LP = SIMULATION_LIGHT_CHART_PALETTE;
+    const LS = LP.series;
+    const LL = LP.lineSeries;
+    const matchTitle = (n, re) => n.type === ChartContainer && re.test(String(n.props?.title || ''));
+
+    withLightDocument(() => {
+        const baseTask = makeRichTask();
+        const baseTel = makeRichTelemetry();
+
+        // 1 & 2 (WorkloadTab): Decode Intensity (series[0], series[1]) & Turns per Session Distribution (series[0])
+        const workloadTel = {
+            ...baseTel,
+            client_series: {
+                ...(baseTel.client_series || {}),
+                prompt_length_buckets: [
+                    { label: '128–256', count: 10, ratio_p50: 0.45, ratio_mean: 0.52 },
+                    { label: '256–512', count: 12, ratio_p50: 0.30, ratio_mean: 0.35 },
+                ],
+            },
+            sessions_summary: {
+                available: true,
+                turn_distribution: [
+                    { turns: 1, sessions: 8 },
+                    { turns: 2, sessions: 4 },
+                ],
+            },
+        };
+        let workloadTree = null;
+        function CaptureWorkloadSeq() {
+            workloadTree = WorkloadTab({ task: baseTask, telemetry: workloadTel, analysisWindow: 'full' });
+            return null;
+        }
+        renderToStaticMarkup(<CaptureWorkloadSeq />);
+        const decodeIntensityCard = findElement(workloadTree, (n) => matchTitle(n, /^Decode Intensity \(OSL \/ ISL Ratio\) by Input Sequence Length$/));
+        assert.ok(decodeIntensityCard, 'Expected Decode Intensity chart in WorkloadTab');
+        const decodeBars = findAllElements(decodeIntensityCard, (n) => n.type === Bar);
+        assert.equal(decodeBars.find((b) => b.props.dataKey === 'ratio_p50')?.props?.fill, LS[0]);
+        assert.equal(decodeBars.find((b) => b.props.dataKey === 'ratio_mean')?.props?.fill, LS[1]);
+
+        const workloadTurnsCard = findElement(workloadTree, (n) => matchTitle(n, /^Turns per Session Distribution$/));
+        assert.ok(workloadTurnsCard, 'Expected Turns per Session Distribution chart in WorkloadTab');
+        const workloadTurnsBars = findAllElements(workloadTurnsCard, (n) => n.type === Bar);
+        assert.equal(workloadTurnsBars.find((b) => b.props.dataKey === 'sessions')?.props?.fill, LS[0]);
+
+        // 2 & 8 (RequestsTab): Turns per Session (series[0]) & Schedule Drift Distribution (series[0])
+        const requestsTel = {
+            ...baseTel,
+            sessions_summary: {
+                available: true,
+                turn_distribution: [
+                    { turns: 1, count: 6 },
+                    { turns: 2, count: 5 },
+                ],
+            },
+            client_series: {
+                ...(baseTel.client_series || {}),
+                s_time_drift_ms: [1.2, 3.4],
+                drift_histogram: [
+                    { label: '0–5ms', count: 15 },
+                    { label: '5–10ms', count: 3 },
+                ],
+            },
+        };
+        let requestsTree = null;
+        function CaptureRequestsSeq() {
+            requestsTree = RequestsTab({ task: baseTask, telemetry: requestsTel, analysisWindow: 'profiling' });
+            return null;
+        }
+        renderToStaticMarkup(<CaptureRequestsSeq />);
+        const reqTurnsCard = findElement(requestsTree, (n) => matchTitle(n, /^Turns per Session$/));
+        assert.ok(reqTurnsCard, 'Expected Turns per Session chart in RequestsTab');
+        const reqTurnsBars = findAllElements(reqTurnsCard, (n) => n.type === Bar);
+        assert.equal(reqTurnsBars.find((b) => b.props.dataKey === 'count')?.props?.fill, LS[0]);
+
+        const driftCard = findElement(requestsTree, (n) => matchTitle(n, /^Schedule Drift Distribution$/));
+        assert.ok(driftCard, 'Expected Schedule Drift Distribution chart in RequestsTab');
+        const driftBars = findAllElements(driftCard, (n) => n.type === Bar);
+        assert.equal(driftBars.find((b) => b.props.dataKey === 'count')?.props?.fill, LS[0]);
+
+        // 3, 4, 5, 6 (ServingTab): Prompt Token Throughput (series[0,1]), Prefix Cache Hit Rate over Time (series[0..3]),
+        // Prompt Token Sources over Time (series[0..2]), Serving XPUs · Power (W) (lineSeries[0])
+        const servingTel = {
+            ...baseTel,
+            server_telemetry: {
+                ...(baseTel.server_telemetry || {}),
+                available: true,
+                status: 'available',
+                series: [
+                    {
+                        elapsed_seconds: 0,
+                        engine_prompt_local_cache_tps: 300,
+                        engine_prompt_external_tps: 100,
+                        engine_prompt_local_compute_tps: 550,
+                        engine_prompt_recomputed_tps: 50,
+                        prefix_cache_hit_percent: 30,
+                        external_prefix_cache_hit_percent: 10,
+                        gpu_power_watts: 320,
+                    },
+                    {
+                        elapsed_seconds: 10,
+                        engine_prompt_local_cache_tps: 350,
+                        engine_prompt_external_tps: 150,
+                        engine_prompt_local_compute_tps: 450,
+                        engine_prompt_recomputed_tps: 50,
+                        prefix_cache_hit_percent: 35,
+                        external_prefix_cache_hit_percent: 15,
+                        gpu_power_watts: 340,
+                    },
+                ],
+                summary: {
+                    ...(baseTel.server_telemetry?.summary || {}),
+                    engine_prompt_local_cache_tps: { mean: 325 },
+                    engine_prompt_external_tps: { mean: 125 },
+                    engine_prompt_local_compute_tps: { mean: 500 },
+                    gpu_power_watts: { mean: 330, max: 340 },
+                },
+            },
+        };
+        let servingTree = null;
+        function CaptureServingSeq() {
+            servingTree = ServingTab({ task: baseTask, telemetry: servingTel });
+            return null;
+        }
+        renderToStaticMarkup(<CaptureServingSeq />);
+
+        const servingPromptCard = findElement(servingTree, (n) => matchTitle(n, /^Prompt Token Throughput: Prefix Cache vs Prefill Compute$/));
+        assert.ok(servingPromptCard, 'Expected Prompt Token Throughput chart in ServingTab');
+        const servingPromptAreas = findAllElements(servingPromptCard, (n) => n.type === Area);
+        assert.equal(servingPromptAreas.find((a) => a.props.dataKey === 'prompt_cached_tps')?.props?.stroke, LS[0]);
+        assert.equal(servingPromptAreas.find((a) => a.props.dataKey === 'prompt_fresh_tps')?.props?.stroke, LS[1]);
+
+        const hitRateCard = findElement(servingTree, (n) => matchTitle(n, /^Prefix Cache Hit Rate over Time$/));
+        assert.ok(hitRateCard, 'Expected Prefix Cache Hit Rate over Time chart in ServingTab');
+        const hitRateAreas = findAllElements(hitRateCard, (n) => n.type === Area);
+        assert.equal(hitRateAreas.find((a) => a.props.dataKey === 'prefix_hit_pct')?.props?.stroke, LS[0]);
+        assert.equal(hitRateAreas.find((a) => a.props.dataKey === 'ext_hit_pct')?.props?.stroke, LS[1]);
+        assert.equal(hitRateAreas.find((a) => a.props.dataKey === 'recompute_pct')?.props?.stroke, LS[2]);
+        assert.equal(hitRateAreas.find((a) => a.props.dataKey === 'cold_new_pct')?.props?.stroke, LS[3]);
+
+        const sourcesCard = findElement(servingTree, (n) => matchTitle(n, /^Prompt Token Sources over Time$/));
+        assert.ok(sourcesCard, 'Expected Prompt Token Sources over Time chart in ServingTab');
+        const sourcesAreas = findAllElements(sourcesCard, (n) => n.type === Area);
+        assert.equal(sourcesAreas.find((a) => a.props.dataKey === 'prompt_local_cache_tps')?.props?.stroke, LS[0]);
+        assert.equal(sourcesAreas.find((a) => a.props.dataKey === 'prompt_external_tps')?.props?.stroke, LS[1]);
+        assert.equal(sourcesAreas.find((a) => a.props.dataKey === 'prompt_fresh_tps')?.props?.stroke, LS[2]);
+
+        const servingPowerCard = findElement(servingTree, (n) => matchTitle(n, /^Serving .*Power \(W\)$/));
+        assert.ok(servingPowerCard, 'Expected Serving XPUs · Power (W) chart in ServingTab');
+        const servingPowerLine = findElement(servingPowerCard, (n) => n.type === Line && n.props?.dataKey === 'accel_power_w');
+        assert.equal(servingPowerLine?.props?.stroke, LL[0]);
+
+        // 3b (ServingTab #s-cache-turns): deduplicates BarChart when Prompt Token Sources over Time is present, and uses series[0], series[1] on fallback BarChart when absent
+        const cacheTurnsWithSeries = findElement(servingTree, (n) => n.props?.id === 's-cache-turns');
+        assert.ok(cacheTurnsWithSeries, 'Expected #s-cache-turns in ServingTab');
+        assert.equal(findAllElements(cacheTurnsWithSeries, (n) => n.type === BarChart).length, 0);
+
+        const servingFallbackTel = {
+            ...servingTel,
+            server_telemetry: {
+                ...servingTel.server_telemetry,
+                series: [],
+            },
+        };
+        let servingFallbackTree = null;
+        function CaptureServingFallbackSeq() {
+            servingFallbackTree = ServingTab({ task: baseTask, telemetry: servingFallbackTel });
+            return null;
+        }
+        renderToStaticMarkup(<CaptureServingFallbackSeq />);
+        const fallbackCacheTurns = findElement(servingFallbackTree, (n) => n.props?.id === 's-cache-turns');
+        const promptFlowBars = findAllElements(fallbackCacheTurns, (n) => n.type === Bar && (n.props?.dataKey === 'cached_tps' || n.props?.dataKey === 'fresh_tps'));
+        assert.equal(promptFlowBars.find((b) => b.props.dataKey === 'cached_tps')?.props?.fill, LS[0]);
+        assert.equal(promptFlowBars.find((b) => b.props.dataKey === 'fresh_tps')?.props?.fill, LS[1]);
+
+        // 6 (OverviewTab): Power & Energy avg_w / peak_w (series[0], series[1])
+        const overviewTel = {
+            ...servingTel,
+            server_telemetry: {
+                ...servingTel.server_telemetry,
+                per_pod: [{ pod: 'vllm-0', gpu_power_watts: { mean: 330, max: 340 } }],
+                power: { available: true, avg_watts: 330, peak_watts: 340 },
+            },
+        };
+        let overviewTree = null;
+        function CaptureOverviewSeq() {
+            overviewTree = OverviewTab({ task: baseTask, telemetry: overviewTel, analysisWindow: 'profiling' });
+            return null;
+        }
+        renderToStaticMarkup(<CaptureOverviewSeq />);
+        const overviewPowerCard = findElement(overviewTree, (n) => matchTitle(n, /Power & Energy/));
+        assert.ok(overviewPowerCard, 'Expected Power & Energy chart in OverviewTab');
+        const overviewPowerBars = findAllElements(overviewPowerCard, (n) => n.type === Bar);
+        assert.equal(overviewPowerBars.find((b) => b.props.dataKey === 'avg_w')?.props?.fill, LS[0]);
+        assert.equal(overviewPowerBars.find((b) => b.props.dataKey === 'peak_w')?.props?.fill, LS[1]);
+
+        // 6 (SystemTab): Host & Accelerator Power (lineSeries[0], lineSeries[1])
+        const systemTel = {
+            ...baseTel,
+            server_telemetry: {
+                ...(baseTel.server_telemetry || {}),
+                available: true,
+                status: 'available',
+                host_metrics: {
+                    ...(baseTel.server_telemetry?.host_metrics || {}),
+                    available: true,
+                    series: [
+                        { elapsed_seconds: 0, host_power_watts: 220, gpu_power_watts: 320 },
+                        { elapsed_seconds: 10, host_power_watts: 240, gpu_power_watts: 340 },
+                    ],
+                },
+                summary: {
+                    ...(baseTel.server_telemetry?.summary || {}),
+                    host_power_watts: { mean: 230, max: 240 },
+                    gpu_power_watts: { mean: 330, max: 340 },
+                },
+            },
+        };
+        let systemTree = null;
+        function CaptureSystemSeq() {
+            systemTree = SystemTab({ telemetry: systemTel });
+            return null;
+        }
+        renderToStaticMarkup(<CaptureSystemSeq />);
+        const systemPowerCard = findElement(systemTree, (n) => matchTitle(n, /^Host & .*Power$/));
+        assert.ok(systemPowerCard, 'Expected Host & Accelerator Power chart in SystemTab');
+        const systemPowerLines = findAllElements(systemPowerCard, (n) => n.type === Line);
+        assert.equal(systemPowerLines.find((l) => l.props.dataKey === 'host_power_w')?.props?.stroke, LL[0]);
+        assert.equal(systemPowerLines.find((l) => l.props.dataKey === 'accel_power_w')?.props?.stroke, LL[1]);
+
+        // 7 (DataTransferTab): NIXL Bandwidth over Time (series[0], lineSeries[1..2]), NIXL Transfer Latency over Time (lineSeries[0..1]), and NIXL Bandwidth vs Transfer Latency Coupling (series[0..1])
+        const nixlTel = {
+            ...baseTel,
+            server_telemetry: {
+                ...(baseTel.server_telemetry || {}),
+                available: true,
+                status: 'available',
+                topology_mode: 'disaggregated',
+            },
+            forensics: {
+                ...(baseTel.forensics || {}),
+                nixl_bandwidth: {
+                    available: true,
+                    schema_version: 11,
+                    series: [
+                        { t: 0, agg_bw_gbps: 12, effective_bw_gbps: 10, container_net_dir_gbps: 11, latency_p50_ms: 4.5, latency_p99_ms: 9.2 },
+                        { t: 10, agg_bw_gbps: 24, effective_bw_gbps: 20, container_net_dir_gbps: 22, latency_p50_ms: 5.5, latency_p99_ms: 11.4 },
+                    ],
+                    coupling_buckets: [
+                        { bucket_index: 0, label: '0–15 Gb/s', bw_mean_gbps: 12, latency_p50_ms: 4.5, latency_p99_ms: 9.2, effective_bw_gbps: 10, sample_count: 4 },
+                        { bucket_index: 1, label: '15–30 Gb/s', bw_mean_gbps: 24, latency_p50_ms: 5.5, latency_p99_ms: 11.4, effective_bw_gbps: 20, sample_count: 5 },
+                    ],
+                    summary: { agg_bw_mean_gbps: 18, effective_bw_gbps: 15, latency_p50_ms: 5.0, latency_p99_ms: 10.3 },
+                },
+            },
+        };
+        let transferTree = null;
+        function CaptureTransferSeq() {
+            transferTree = DataTransferTab({ task: baseTask, telemetry: nixlTel, analysisWindow: 'full' });
+            return null;
+        }
+        renderToStaticMarkup(<CaptureTransferSeq />);
+        const nixlSec = findElement(transferTree, (n) => n.props?.id === 'dt-nixl');
+        const nixlBwCard = findElement(nixlSec, (n) => matchTitle(n, /^NIXL Bandwidth over Time$/));
+        const nixlLatCard = findElement(nixlSec, (n) => matchTitle(n, /^NIXL Transfer Latency over Time$/));
+        assert.ok(nixlBwCard, 'Expected NIXL Bandwidth over Time chart in DataTransferTab');
+        assert.ok(nixlLatCard, 'Expected NIXL Transfer Latency over Time chart in DataTransferTab');
+        assert.equal(findElement(nixlBwCard, (n) => n.type === Area && n.props?.dataKey === 'agg_bw_gbps')?.props?.stroke, LS[0]);
+        assert.equal(findElement(nixlBwCard, (n) => n.type === Line && n.props?.dataKey === 'effective_bw_gbps')?.props?.stroke, LL[1]);
+        assert.equal(findElement(nixlBwCard, (n) => n.type === Line && n.props?.dataKey === 'container_net_dir_gbps')?.props?.stroke, LL[2]);
+        assert.equal(findElement(nixlLatCard, (n) => n.type === Line && n.props?.dataKey === 'latency_p50_ms')?.props?.stroke, LL[0]);
+        assert.equal(findElement(nixlLatCard, (n) => n.type === Line && n.props?.dataKey === 'latency_p99_ms')?.props?.stroke, LL[1]);
+        const couplingCard = findElement(transferTree, (n) => matchTitle(n, /^NIXL Bandwidth vs Transfer Latency Coupling$/));
+        assert.ok(couplingCard, 'Expected NIXL Bandwidth vs Transfer Latency Coupling chart in DataTransferTab');
+        const couplingBars = findAllElements(couplingCard, (n) => n.type === Bar);
+        assert.equal(couplingBars.find((b) => b.props.dataKey === 'latency_p50_ms')?.props?.fill, LS[0]);
+        assert.equal(couplingBars.find((b) => b.props.dataKey === 'latency_p99_ms')?.props?.fill, LS[1]);
+    });
+});
+
+test('OverviewTab, ServingTab, RequestsTab, LatencyHeatmap, and RunCompareDrawer display all TPOT units in ms and never ms/tok (t151)', async (t) => {
+    const task = makeRichTask();
+    const telemetry = makeRichTelemetry();
+
+    // 1. OverviewTab
+    const overviewHtml = renderToStaticMarkup(
+        <OverviewTab task={task} telemetry={telemetry} analysisWindow="profiling" />,
+    );
+    assert.match(overviewHtml, /Median Time per Output Token \(ms\)/);
+    assert.doesNotMatch(overviewHtml, /ms\/tok|\/tok\b/i);
+
+    // 2. ServingTab (StatCard, vLLM TPOT over Time chart & legend)
+    const servingTelemetry = {
+        ...telemetry,
+        server_telemetry: {
+            ...telemetry.server_telemetry,
+            series: [
+                { elapsed_seconds: 10, tpot_p50_ms: 19.5, tpot_p90_ms: 34.0 },
+                { elapsed_seconds: 20, tpot_p50_ms: 21.0, tpot_p90_ms: 36.5 },
+            ],
+        },
+    };
+    let servingTree = null;
+    function CaptureServing() {
+        servingTree = ServingTab({ task, telemetry: servingTelemetry, analysisWindow: 'profiling' });
+        return null;
+    }
+    renderToStaticMarkup(<CaptureServing />);
+    const servingHtml = renderToStaticMarkup(
+        <ServingTab task={task} telemetry={servingTelemetry} analysisWindow="profiling" />,
+    );
+    assert.match(servingHtml, /Server TPOT \(P50\)/);
+    assert.match(servingHtml, /Server TPOT P50 and P90 \(ms\)/);
+    assert.match(servingHtml, /TPOT P50 \(ms\)/);
+    assert.match(servingHtml, /TPOT P90 \(ms\)/);
+    assert.doesNotMatch(servingHtml, /ms\/tok|\/tok\b/i);
+    const vllmTpotCard = findElement(servingTree, (n) => n.type === ChartContainer && n.props?.title === 'vLLM TPOT over Time');
+    assert.ok(vllmTpotCard, 'Expected vLLM TPOT over Time ChartContainer');
+    const yAxis = findElement(vllmTpotCard, (n) => n.type === YAxis);
+    assert.equal(yAxis?.props?.label?.value, 'ms');
+
+    // 3. RequestsTab (percentile table, heatmap, CDF)
+    const requestsHtml = renderToStaticMarkup(
+        <RequestsTab task={task} telemetry={telemetry} analysisWindow="profiling" />,
+    );
+    assert.match(requestsHtml, /Time per Output Token \(ms\)/);
+    assert.doesNotMatch(requestsHtml, /ms\/tok|\/tok\b/i);
+
+    // 4. LatencyHeatmap (scatter points)
+    const heatmapHtml = renderToStaticMarkup(
+        <LatencyHeatmap
+            title="TPOT by Time and Output Sequence Length"
+            metric="TPOT"
+            data={{
+                sequence_length: 'output',
+                duration_seconds: 20,
+                minimum_metric_ms: 14,
+                maximum_metric_ms: 42,
+                points: [
+                    { t: 2, seq: 64, ms: 14 },
+                    { t: 10, seq: 256, ms: 42 },
+                ],
+            }}
+        />,
+    );
+    assert.match(heatmapHtml, /Color: TPOT \(ms\)/);
+    assert.match(heatmapHtml, /Low \(14 ms\)/);
+    assert.match(heatmapHtml, /High \(42 ms\)/);
+    assert.doesNotMatch(heatmapHtml, /ms\/tok|\/tok\b/i);
+
+    // 5. RunCompareDrawer (summary table & OverlaidChart / CompareTooltip TPOT unit)
+    const tasksById = {
+        'cmp-1': { id: 'cmp-1', name: 'run-alpha', status: 'completed' },
+        'cmp-2': { id: 'cmp-2', name: 'run-beta', status: 'completed' },
+    };
+    const cmpTel1 = {
+        ...telemetry,
+        client_series: {
+            ...telemetry.client_series,
+            buckets: [],
+            windows: {
+                profiling: {
+                    throughput_rps: 10,
+                    output_tok_per_s: 400,
+                    ttft_ms: { p50: 110, p90: 210, p99: 310 },
+                    tpot_ms: { p50: 21.5, p90: 38.0, p99: 52.0 },
+                },
+            },
+        },
+        server_telemetry: { ...telemetry.server_telemetry, series: [], role_series: [] },
+    };
+    const cmpTel2 = {
+        ...telemetry,
+        client_series: {
+            ...telemetry.client_series,
+            buckets: [],
+            windows: {
+                profiling: {
+                    throughput_rps: 12,
+                    output_tok_per_s: 480,
+                    ttft_ms: { p50: 100, p90: 190, p99: 280 },
+                    tpot_ms: { p50: 19.0, p90: 33.0, p99: 45.0 },
+                },
+            },
+        },
+        server_telemetry: { ...telemetry.server_telemetry, series: [], role_series: [] },
+    };
+    await withMountedDom(
+        t,
+        async (url) => {
+            if (url.includes('/cmp-1/telemetry')) return Response.json(cmpTel1);
+            if (url.includes('/cmp-2/telemetry')) return Response.json(cmpTel2);
+            return Response.json({});
+        },
+        async ({ root, doc, flush }) => {
+            await act(async () => {
+                root.render(
+                    <RunCompareDrawer
+                        isOpen
+                        onClose={() => {}}
+                        taskIds={['cmp-1', 'cmp-2']}
+                        tasksById={tasksById}
+                    />,
+                );
+            });
+            await flush();
+            await flush();
+            const tpotRow = findElements(doc.body, (el) => el.tagName === 'TR' && el.textContent.includes('TPOT P50'))[0];
+            assert.ok(tpotRow, 'Expected TPOT P50 row in RunCompareDrawer');
+            assert.match(tpotRow.textContent, /21\.50 ms/);
+            assert.match(tpotRow.textContent, /19 ms/);
+            assert.match(doc.body.textContent, /Time per Output Token \(TPOT, ms\) over elapsed run time/);
+            assert.doesNotMatch(doc.body.textContent, /ms\/tok|\/tok\b/i);
+        },
+    );
+    const compareTpotTipHtml = renderToStaticMarkup(
+        <CompareTooltip
+            active
+            label={10}
+            unit=" ms"
+            payload={[
+                { dataKey: 'run_0', name: 'run-alpha', color: CHART_SERIES[0], value: 21.5 },
+                { dataKey: 'run_1', name: 'run-beta', color: CHART_SERIES[1], value: 19.0 },
+            ]}
+        />,
+    );
+    assert.match(compareTpotTipHtml, /21\.50 ms/);
+    assert.match(compareTpotTipHtml, /19 ms/);
+    assert.doesNotMatch(compareTpotTipHtml, /ms\/tok|\/tok\b/i);
+});
+
+test('ChartLegend dashed swatch and all post-run threshold reference lines, inline labels, and legend swatches use thresholdStroke in Light and Dark modes (t152)', () => {
+    const lightThreshold = buildHexColor('475569');
+    const darkThreshold = buildHexColor('94a3b8');
+    assert.equal(SIMULATION_LIGHT_CHART_PALETTE.thresholdStroke, lightThreshold);
+    assert.equal(SIMULATION_DARK_CHART_PALETTE.thresholdStroke, darkThreshold);
+    assert.equal(SIMULATION_LIGHT_CHART_PALETTE.status.slo, lightThreshold);
+    assert.equal(SIMULATION_LIGHT_CHART_PALETTE.status.sloAlert, lightThreshold);
+    assert.equal(SIMULATION_DARK_CHART_PALETTE.status.slo, darkThreshold);
+    assert.equal(SIMULATION_DARK_CHART_PALETTE.status.sloAlert, darkThreshold);
+
+    const legendHtml = renderToStaticMarkup(
+        <ChartLegend
+            entries={[
+                { label: 'Primary Series', color: SIMULATION_LIGHT_CHART_PALETTE.series[0] },
+                { label: 'SLO Threshold', color: lightThreshold, dashed: true },
+            ]}
+        />,
+    );
+    assert.match(legendHtml, /rounded-sm/);
+    assert.match(legendHtml, /border-t-2 border-dashed/);
+    assert.match(legendHtml, new RegExp(`border-color:${lightThreshold}`, 'i'));
+
+    const richTask = makeRichTask({
+        simulation: {
+            duration_seconds: 120,
+            backend: 'aiperf',
+            backend_options: {
+                warmup_seconds: 15,
+                ttft_slo: 0.5,
+                tpot_slo: 0.05,
+                e2e_slo: 4.0,
+                concurrency: 64,
+            },
+        },
+    });
+    const base = makeRichTelemetry();
+    const richTelemetry = {
+        ...base,
+        client_series: {
+            ...base.client_series,
+            cdf: { ttft: [[120, 10], [240, 50], [480, 90]] },
+            prompt_length_buckets: [
+                { label: '128–256', count: 10, ratio_p50: 0.45, ratio_mean: 0.52 },
+                { label: '256–512', count: 12, ratio_p50: 0.30, ratio_mean: 0.35 },
+            ],
+        },
+        server_telemetry: {
+            ...base.server_telemetry,
+            topology_mode: 'disaggregated',
+            summary_by_role: {
+                prefill: { kv_cache_usage_percent: { mean: 45, max: 50 } },
+                decode: { kv_cache_usage_percent: { mean: 70, max: 75 } },
+            },
+            series: [
+                {
+                    elapsed_seconds: 10,
+                    ttft_p50_ms: 95,
+                    ttft_p90_ms: 140,
+                    running_requests: 12,
+                    waiting_requests: 3,
+                    kv_cache_usage_percent: 70,
+                },
+            ],
+            role_series: [
+                {
+                    role: 'decode',
+                    elapsed_seconds: 10,
+                    running_requests: 12,
+                    waiting_requests: 3,
+                    kv_cache_usage_percent: 70,
+                    decode_kv_cache_usage_percent: 70,
+                    prefill_kv_cache_usage_percent: 45,
+                },
+            ],
+        },
+    };
+
+    const assertThresholdsForTheme = (expectedStroke) => {
+        let overviewTree = null;
+        function CaptureOverview() {
+            overviewTree = OverviewTab({ task: richTask, telemetry: richTelemetry, analysisWindow: 'profiling' });
+            return null;
+        }
+        renderToStaticMarkup(<CaptureOverview />);
+
+        const latCard = findElement(overviewTree, (n) => n.type === ChartContainer && n.props?.title === 'Latency over Time');
+        const latSlo = findElement(latCard, (n) => n.type === ReferenceLine && /SLO/.test(String(n.props?.label?.value || '')));
+        assert.equal(latSlo?.props?.stroke, expectedStroke);
+        assert.equal(latSlo?.props?.label?.fill, expectedStroke);
+        const latLegend = findElement(latCard, (n) => n.type === ChartLegend);
+        assert.ok(latLegend.props.entries.some((e) => /^SLO /.test(e.label) && e.color === expectedStroke && e.dashed === true));
+
+        const concCard = findElement(overviewTree, (n) => n.type === ChartContainer && n.props?.title === 'In-Flight Concurrency');
+        const concRef = findElement(concCard, (n) => n.type === ReferenceLine && n.props?.y === 64);
+        assert.equal(concRef?.props?.stroke, expectedStroke);
+        assert.equal(concRef?.props?.label?.fill, expectedStroke);
+        const concLegend = findElement(concCard, (n) => n.type === ChartLegend);
+        assert.ok(concLegend.props.entries.some((e) => /^Configured Concurrency/.test(e.label) && e.color === expectedStroke && e.dashed === true));
+
+        let servingTree = null;
+        function CaptureServing() {
+            servingTree = ServingTab({ task: richTask, telemetry: richTelemetry });
+            return null;
+        }
+        renderToStaticMarkup(<CaptureServing />);
+        const serverLatCard = findElement(servingTree, (n) => n.type === ChartContainer && n.props?.title === 'Server Latency over Time');
+        const serverSlo = findElement(serverLatCard, (n) => n.type === ReferenceLine);
+        assert.equal(serverSlo?.props?.stroke, expectedStroke);
+        assert.equal(serverSlo?.props?.label?.fill, expectedStroke);
+        const serverLegend = findElement(serverLatCard, (n) => n.type === ChartLegend);
+        assert.ok(serverLegend.props.entries.some((e) => /SLO/.test(e.label) && e.color === expectedStroke && e.dashed === true));
+
+        const hbmCard = findElement(servingTree, (n) => n.type === ChartContainer && n.props?.title === 'HBM KV Cache Usage over Time');
+        const hbmAlert = findElement(hbmCard, (n) => n.type === ReferenceLine && n.props?.y === 90);
+        assert.equal(hbmAlert?.props?.stroke, expectedStroke);
+        assert.equal(hbmAlert?.props?.label?.fill, expectedStroke);
+        const hbmLegend = findElement(hbmCard, (n) => n.type === ChartLegend);
+        assert.ok(hbmLegend.props.entries.some((e) => e.label === '90% Alert' && e.color === expectedStroke && e.dashed === true));
+
+        const satChart = findElement(servingTree, (n) => n.type === ComposedChart && Boolean(findElement(n, (c) => c.type === Area && c.props?.dataKey === 'waiting')));
+        const kv90Ref = findElement(satChart, (n) => n.type === ReferenceLine && n.props?.y === 90);
+        assert.equal(kv90Ref?.props?.stroke, expectedStroke);
+        assert.equal(kv90Ref?.props?.label?.fill, expectedStroke);
+        const satLegend = findAllElements(servingTree, (n) => n.type === ChartLegend)
+            .find((leg) => leg.props?.entries?.some((e) => e.label === 'KV 90% Threshold'));
+        assert.ok(satLegend, 'Expected KV 90% Threshold dashed entry in ServingTab role saturation legend');
+        assert.ok(satLegend.props.entries.some((e) => e.label === 'KV 90% Threshold' && e.color === expectedStroke && e.dashed === true));
+
+        let workloadTree = null;
+        function CaptureWorkload() {
+            workloadTree = WorkloadTab({ task: richTask, telemetry: richTelemetry, analysisWindow: 'profiling' });
+            return null;
+        }
+        renderToStaticMarkup(<CaptureWorkload />);
+        const decodeCard = findElement(workloadTree, (n) => n.type === ChartContainer && /Decode Intensity/.test(String(n.props?.title || '')));
+        const prefillThresh = findElement(decodeCard, (n) => n.type === ReferenceLine && n.props?.y === 0.25);
+        const decodeThresh = findElement(decodeCard, (n) => n.type === ReferenceLine && n.props?.y === 1.0);
+        assert.equal(prefillThresh?.props?.stroke, expectedStroke);
+        assert.equal(prefillThresh?.props?.label?.fill, expectedStroke);
+        assert.equal(decodeThresh?.props?.stroke, expectedStroke);
+        assert.equal(decodeThresh?.props?.label?.fill, expectedStroke);
+
+        let requestsTree = null;
+        function CaptureRequests() {
+            requestsTree = RequestsTab({ task: richTask, telemetry: richTelemetry, analysisWindow: 'profiling' });
+            return null;
+        }
+        renderToStaticMarkup(<CaptureRequests />);
+        const cdfCard = findElement(requestsTree, (n) => n.type === ChartContainer && n.props?.title === 'Cumulative Distribution Function (CDF)');
+        const cdfSlo = findElement(cdfCard, (n) => n.type === ReferenceLine);
+        assert.equal(cdfSlo?.props?.stroke, expectedStroke);
+    };
+
+    withLightDocument(() => {
+        assertThresholdsForTheme(lightThreshold);
+    });
+    assertThresholdsForTheme(darkThreshold);
+});
+
+test('OverviewTab Window Metrics renders 8 StatCards with Request Throughput Goodput detail and window-aware Cached Input Token Share (t154, t155)', () => {
+    const task = makeRichTask();
+    const base = makeRichTelemetry();
+    const telemetry = {
+        ...base,
+        client_series: {
+            ...base.client_series,
+            warmup_seconds: 10,
+            windows: {
+                ...base.client_series.windows,
+                profiling: {
+                    ...base.client_series.windows.profiling,
+                    throughput_rps: 14.2,
+                    goodput_rps: 13.7,
+                    output_tok_per_s: 710.5,
+                },
+                full: {
+                    ...base.client_series.windows.full,
+                    throughput_rps: 12.8,
+                    goodput_rps: 12.1,
+                    output_tok_per_s: 640.0,
+                },
+            },
+        },
+        server_telemetry: {
+            ...base.server_telemetry,
+            topology_mode: 'disaggregated',
+            step_seconds: 5,
+            role_series: [
+                {
+                    elapsed_seconds: 5,
+                    prefill_engine_prompt_local_cache_tps: 0,
+                    prefill_engine_prompt_external_tps: 0,
+                    prefill_engine_prompt_local_compute_tps: 1000,
+                },
+                {
+                    elapsed_seconds: 10,
+                    prefill_engine_prompt_local_cache_tps: 500,
+                    prefill_engine_prompt_external_tps: 100,
+                    prefill_engine_prompt_local_compute_tps: 400,
+                },
+            ],
+            // Polluted combined series must not double-count decode
+            series: [
+                {
+                    elapsed_seconds: 5,
+                    engine_prompt_local_cache_tps: 9000,
+                    engine_prompt_local_compute_tps: 100,
+                },
+                {
+                    elapsed_seconds: 10,
+                    engine_prompt_local_cache_tps: 9000,
+                    engine_prompt_local_compute_tps: 100,
+                },
+            ],
+        },
+    };
+
+    const assertWindowCards = (analysisWindow, expectedWindowLabel, expectedGoodput, expectedShare, expectedCounts, expectedUncached) => {
+        let tree = null;
+        function Capture() {
+            tree = OverviewTab({ task, telemetry, analysisWindow });
+            return null;
+        }
+        renderToStaticMarkup(<Capture />);
+        const html = renderToStaticMarkup(
+            <OverviewTab task={task} telemetry={telemetry} analysisWindow={analysisWindow} />,
+        );
+        assert.match(html, new RegExp(`Window Metrics · ${expectedWindowLabel}`));
+        assert.doesNotMatch(html, /Full Run \(req\/s\)/);
+
+        const windowSection = findElement(
+            tree,
+            (n) => n.type === 'section' && n.props?.['aria-label'] === 'Overview KPI summary',
+        );
+        const cards = findAllElements(windowSection, (n) => n.type === StatCard);
+        assert.equal(cards.length, 8, `Expected 8 StatCards in Window Metrics for ${analysisWindow}`);
+
+        const throughputCard = cards.find((c) => c.props?.title === 'Request Throughput');
+        assert.ok(throughputCard, 'Expected Request Throughput StatCard');
+        assert.equal(throughputCard.props.details.length, 2);
+        assert.equal(throughputCard.props.details[0].label, 'Output Throughput');
+        assert.equal(throughputCard.props.details[1].label, 'Goodput');
+        assert.equal(throughputCard.props.details[1].value, expectedGoodput);
+        assert.equal(
+            throughputCard.props.details[1].formula,
+            'Goodput (req/s) = Good_Window_Requests / Effective_Window_s',
+        );
+
+        const cachedCard = cards.find((c) => c.props?.title === 'Cached Input Token Share');
+        assert.ok(cachedCard, 'Expected Cached Input Token Share StatCard');
+        assert.equal(cachedCard.props.helpAlign, 'end');
+        assert.equal(cachedCard.props.value, expectedShare);
+        assert.equal(cachedCard.props.details[0].label, 'Cached / Total Input');
+        assert.equal(cachedCard.props.details[0].value, expectedCounts);
+        assert.equal(cachedCard.props.details[1].label, 'Uncached Compute');
+        assert.equal(cachedCard.props.details[1].value, expectedUncached);
+    };
+
+    assertWindowCards('profiling', 'Profiling Steady-State', '13.70 req/s', '60%', '3,000 / 5,000 tok', '40%');
+    assertWindowCards('full', 'Full Run', '12.10 req/s', '30%', '3,000 / 10,000 tok', '70%');
+
+    const unavailableHtml = renderToStaticMarkup(
+        <OverviewTab
+            task={task}
+            telemetry={makeRichTelemetry({
+                server_telemetry: { available: false, status: 'unavailable' },
+            })}
+            analysisWindow="profiling"
+        />,
+    );
+    assert.match(unavailableHtml, /Cached Input Token Share[\s\S]*?Unavailable/);
+});
+
+test('OverviewTab Window Metrics TPOT (P50) card displays Mean TPOT in ms across Profiling Steady-State and Full Run without Source or measured (t156)', () => {
+    const task = makeRichTask();
+    const base = makeRichTelemetry();
+    const telemetry = {
+        ...base,
+        client_series: {
+            ...base.client_series,
+            windows: {
+                ...base.client_series.windows,
+                profiling: {
+                    ...base.client_series.windows.profiling,
+                    tpot_ms: { avg: 22.45, p50: 20, p90: 38, p99: 52 },
+                    tpot_measured_ratio: 0.72,
+                },
+                full: {
+                    ...base.client_series.windows.full,
+                    tpot_ms: { mean: 26.8, p50: 24, p90: 41, p99: 60 },
+                    tpot: { measured_ratio: 0.85 },
+                },
+            },
+        },
+    };
+
+    const assertTpotCard = (analysisWindow, expectedWindowLabel, expectedP50, expectedTail, expectedMean) => {
+        let tree = null;
+        function Capture() {
+            tree = OverviewTab({ task, telemetry, analysisWindow });
+            return null;
+        }
+        renderToStaticMarkup(<Capture />);
+
+        const windowSection = findElement(
+            tree,
+            (n) => n.type === 'section' && n.props?.['aria-label'] === 'Overview KPI summary',
+        );
+        assert.ok(windowSection, `Expected Overview KPI summary section for ${analysisWindow}`);
+        const sectionHtml = renderToStaticMarkup(windowSection);
+        assert.match(sectionHtml, new RegExp(`Window Metrics · ${expectedWindowLabel}`));
+
+        const cards = findAllElements(windowSection, (n) => n.type === StatCard);
+        const tpotCard = cards.find((c) => c.props?.title === 'TPOT (P50)');
+        assert.ok(tpotCard, `Expected TPOT (P50) StatCard for ${analysisWindow}`);
+        assert.equal(tpotCard.props.value, expectedP50);
+        assert.equal(tpotCard.props.details.length, 2);
+        assert.equal(tpotCard.props.details[0].label, 'P90 / P99');
+        assert.equal(tpotCard.props.details[0].value, expectedTail);
+        assert.equal(tpotCard.props.details[1].label, 'Mean TPOT');
+        assert.equal(tpotCard.props.details[1].value, expectedMean);
+        assert.equal(
+            tpotCard.props.details[1].help,
+            'Arithmetic mean Time per Output Token (ms) across completed requests in the active analysis window.',
+        );
+        assert.equal(tpotCard.props.details[1].formula, 'Mean_TPOT (ms) = (1 / N) Σ_i TPOT_i');
+
+        const cardHtml = renderToStaticMarkup(tpotCard);
+        assert.match(cardHtml, /TPOT \(P50\)/);
+        assert.match(cardHtml, /P90 \/ P99/);
+        assert.match(cardHtml, /Mean TPOT/);
+        assert.match(cardHtml, new RegExp(expectedMean.replace('.', '\\.')));
+        assert.doesNotMatch(cardHtml, /\bSource\b|measured/i);
+    };
+
+    assertTpotCard('profiling', 'Profiling Steady-State', '20 ms', '38 ms / 52 ms', '22.45 ms');
+    assertTpotCard('full', 'Full Run', '24 ms', '41 ms / 60 ms', '26.80 ms');
+
+    // Verify object tpot_ms without mean/avg does not break numberAt and scalar tpot_ms fallback still resolves
+    const scalarFallbackTelemetry = {
+        ...base,
+        client_series: {
+            ...base.client_series,
+            windows: {
+                profiling: { p50: 20, tpot_ms: { p50: 20, p90: 38, p99: 52 } },
+                full: { tpot_ms: 29.5 },
+            },
+        },
+    };
+    let fallbackTree = null;
+    function CaptureFallback() {
+        fallbackTree = OverviewTab({ task, telemetry: scalarFallbackTelemetry, analysisWindow: 'profiling' });
+        return null;
+    }
+    renderToStaticMarkup(<CaptureFallback />);
+    const fallbackTpotCard = findAllElements(fallbackTree, (n) => n.type === StatCard)
+        .find((c) => c.props?.title === 'TPOT (P50)');
+    assert.ok(fallbackTpotCard);
+    assert.equal(fallbackTpotCard.props.details[1].label, 'Mean TPOT');
+    assert.equal(fallbackTpotCard.props.details[1].value, '29.50 ms');
+});
+
+test('DataTransferTab #dt-nixl splits bandwidth and latency into side-by-side time-synchronized single-axis charts with dedicated tooltips and independent empty states (t157)', () => {
+    const task = makeRichTask();
+    const base = makeRichTelemetry();
+    const makeNixlTelemetry = (series, extraSummary = {}) => ({
+        ...base,
+        server_telemetry: {
+            ...base.server_telemetry,
+            available: true,
+            status: 'available',
+            topology_mode: 'disaggregated',
+        },
+        forensics: {
+            ...base.forensics,
+            schema_version: 11,
+            nixl_bandwidth: {
+                available: true,
+                bw_unit: 'Gb/s',
+                status: 'healthy',
+                severity: 'info',
+                summary: {
+                    agg_bw_mean_gbps: 15.0,
+                    effective_bw_gbps: 18.2,
+                    latency_p50_ms: 2.1,
+                    latency_p99_ms: 6.4,
+                    ...extraSummary,
+                },
+                series,
+                coupling_buckets: [],
+                transport_signal: { classification: 'kernel_bypass_confirmed', nixl_mean_gbps: 15.0, container_dir_mean_gbps: 0.4 },
+                per_pod: { available: false, pods: [] },
+            },
+        },
+    });
+
+    const fullSeriesTelemetry = makeNixlTelemetry([
+        { t: 10, agg_bw_gbps: 12.5, effective_bw_gbps: 17.8, container_net_dir_gbps: 0.4, avg_payload_mb: 32.5, latency_p50_ms: 1.9, latency_p99_ms: 5.2, transfer_rate_rps: 240.5 },
+        { t: 20, agg_bw_gbps: 17.5, effective_bw_gbps: 18.6, container_net_dir_gbps: 0.5, avg_payload_mb: 38.0, latency_p50_ms: 2.3, latency_p99_ms: 7.6, transfer_rate_rps: 310.0 },
+    ]);
+
+    const prevDocument = globalThis.document;
+    try {
+        const themeClasses = new Set();
+        globalThis.document = { documentElement: { classList: { contains: (cls) => themeClasses.has(cls) } } };
+
+        const captureTransfer = (tel) => {
+            let captured = null;
+            function Capture() {
+                captured = DataTransferTab({ task, telemetry: tel, analysisWindow: 'profiling', onSelectTab: () => {} });
+                return null;
+            }
+            renderToStaticMarkup(<Capture />);
+            return captured;
+        };
+
+        for (const [mode, expectedPalette] of [
+            ['light', SIMULATION_LIGHT_CHART_PALETTE],
+            ['dark', SIMULATION_DARK_CHART_PALETTE],
+        ]) {
+            if (mode === 'dark') themeClasses.add('dark');
+            else themeClasses.delete('dark');
+
+            const tree = captureTransfer(fullSeriesTelemetry);
+            const nixlSection = findElement(tree, (n) => n.props?.id === 'dt-nixl');
+            assert.ok(nixlSection, 'Expected #dt-nixl section');
+
+            // Old combined dual-axis chart is gone; zero yAxisId="right" anywhere in #dt-nixl
+            assert.equal(
+                findElement(nixlSection, (n) => n.type === ChartContainer && n.props?.title === 'NIXL Bandwidth & Transfer Latency over Time'),
+                undefined,
+            );
+            assert.equal(
+                findAllElements(nixlSection, (n) => n.props?.yAxisId === 'right').length,
+                0,
+                `Expected zero yAxisId="right" elements in #dt-nixl (${mode})`,
+            );
+
+            // Side-by-side xl:grid-cols-2 grid holding both charts
+            const timelineGrid = findElement(
+                nixlSection,
+                (n) => n.type === 'div'
+                    && typeof n.props?.className === 'string'
+                    && n.props.className.includes('xl:grid-cols-2')
+                    && Boolean(findElement(n, (c) => c.type === ChartContainer && c.props?.title === 'NIXL Bandwidth over Time'))
+                    && Boolean(findElement(n, (c) => c.type === ChartContainer && c.props?.title === 'NIXL Transfer Latency over Time')),
+            );
+            assert.ok(timelineGrid, `Expected xl:grid-cols-2 grid containing both NIXL timeline cards (${mode})`);
+
+            const bwCard = findElement(timelineGrid, (n) => n.type === ChartContainer && n.props?.title === 'NIXL Bandwidth over Time');
+            const latCard = findElement(timelineGrid, (n) => n.type === ChartContainer && n.props?.title === 'NIXL Transfer Latency over Time');
+
+            // Both charts share syncId="nixl-timeline" and have single Y-axes
+            const bwChart = findElement(bwCard, (n) => n.type === ComposedChart);
+            const latChart = findElement(latCard, (n) => n.type === LineChart || n.type === ComposedChart);
+            assert.equal(bwChart?.props?.syncId, 'nixl-timeline');
+            assert.equal(latChart?.props?.syncId, 'nixl-timeline');
+
+            const bwYAxes = findAllElements(bwChart, (n) => n.type === YAxis);
+            const latYAxes = findAllElements(latChart, (n) => n.type === YAxis);
+            assert.equal(bwYAxes.length, 1);
+            assert.equal(latYAxes.length, 1);
+            assert.equal(bwYAxes[0].props.yAxisId, undefined);
+            assert.equal(latYAxes[0].props.yAxisId, undefined);
+            assert.equal(bwYAxes[0].props.label?.value, 'Gb/s');
+            assert.equal(latYAxes[0].props.label?.value, 'ms');
+
+            // 0-based sequential McKinsey palette & legends
+            const bwLegend = findElement(bwCard, (n) => n.type === ChartLegend);
+            assert.deepEqual(
+                bwLegend?.props?.entries?.map((e) => e.color),
+                [expectedPalette.series[0], expectedPalette.lineSeries[1], expectedPalette.lineSeries[2]],
+            );
+            const latLegend = findElement(latCard, (n) => n.type === ChartLegend);
+            assert.deepEqual(
+                latLegend?.props?.entries?.map((e) => e.color),
+                [expectedPalette.lineSeries[0], expectedPalette.lineSeries[1]],
+            );
+
+            // Dedicated tooltips: Bandwidth vs Latency separation
+            const bwTooltipEl = findElement(bwChart, (n) => n.type === Tooltip)?.props?.content;
+            const latTooltipEl = findElement(latChart, (n) => n.type === Tooltip)?.props?.content;
+            assert.ok(bwTooltipEl && latTooltipEl);
+
+            const samplePoint = fullSeriesTelemetry.forensics.nixl_bandwidth.series[0];
+            const bwTipActiveHtml = renderToStaticMarkup(
+                React.cloneElement(bwTooltipEl, { active: true, label: 10, payload: [{ payload: samplePoint }] }),
+            );
+            assert.match(bwTipActiveHtml, /Aggregate NIXL Bandwidth/);
+            assert.match(bwTipActiveHtml, /12\.50 Gb\/s/);
+            assert.match(bwTipActiveHtml, /Effective Transfer Bandwidth/);
+            assert.match(bwTipActiveHtml, /17\.80 Gb\/s/);
+            assert.match(bwTipActiveHtml, /Container Net max\(TX,RX\)/);
+            assert.match(bwTipActiveHtml, /0\.40 Gb\/s/);
+            assert.match(bwTipActiveHtml, /Avg KV Payload/);
+            assert.match(bwTipActiveHtml, /32\.50 MB/);
+            assert.doesNotMatch(bwTipActiveHtml, /NIXL Latency P50|NIXL Latency P99|Transfer Rate/);
+
+            const latTipActiveHtml = renderToStaticMarkup(
+                React.cloneElement(latTooltipEl, { active: true, label: 10, payload: [{ payload: samplePoint }] }),
+            );
+            assert.match(latTipActiveHtml, /NIXL Latency P50/);
+            assert.match(latTipActiveHtml, /1\.90 ms/);
+            assert.match(latTipActiveHtml, /NIXL Latency P99/);
+            assert.match(latTipActiveHtml, /5\.20 ms/);
+            assert.match(latTipActiveHtml, /Transfer Rate/);
+            assert.match(latTipActiveHtml, /240\.50 xfer\/s/);
+            assert.doesNotMatch(latTipActiveHtml, /Aggregate NIXL Bandwidth|Effective Transfer Bandwidth|Container Net/);
+
+            assert.equal(
+                renderToStaticMarkup(React.cloneElement(bwTooltipEl, { active: false, label: 10, payload: [{ payload: samplePoint }] })),
+                '',
+            );
+            assert.equal(
+                renderToStaticMarkup(React.cloneElement(latTooltipEl, { active: true, label: 10, payload: [] })),
+                '',
+            );
+        }
+
+        // Independent EmptyState handling: latency-only vs bandwidth-only series
+        const latOnlyTree = captureTransfer(makeNixlTelemetry([
+            { t: 10, latency_p50_ms: 2.0, latency_p99_ms: 5.5 },
+        ]));
+        const latOnlyBwCard = findElement(latOnlyTree, (n) => n.type === ChartContainer && n.props?.title === 'NIXL Bandwidth over Time');
+        const latOnlyLatCard = findElement(latOnlyTree, (n) => n.type === ChartContainer && n.props?.title === 'NIXL Transfer Latency over Time');
+        assert.equal(findElement(latOnlyBwCard, (n) => n.type === EmptyState)?.props?.title, 'NIXL bandwidth time series unavailable');
+        assert.ok(findElement(latOnlyLatCard, (n) => n.type === LineChart || n.type === ComposedChart));
+
+        const bwOnlyTree = captureTransfer(makeNixlTelemetry([
+            { t: 10, agg_bw_gbps: 14.0, effective_bw_gbps: 16.5 },
+        ]));
+        const bwOnlyBwCard = findElement(bwOnlyTree, (n) => n.type === ChartContainer && n.props?.title === 'NIXL Bandwidth over Time');
+        const bwOnlyLatCard = findElement(bwOnlyTree, (n) => n.type === ChartContainer && n.props?.title === 'NIXL Transfer Latency over Time');
+        assert.ok(findElement(bwOnlyBwCard, (n) => n.type === ComposedChart));
+        assert.equal(findElement(bwOnlyLatCard, (n) => n.type === EmptyState)?.props?.title, 'NIXL latency time series unavailable');
+    } finally {
+        if (prevDocument === undefined) delete globalThis.document;
+        else globalThis.document = prevDocument;
+    }
+});
+
+test('OverviewTab Window Metrics and HardwareTab Hardware Overview preserve updated card order, helpAlign, and Prometheus Node Capacity copy (t158, t159)', () => {
+    const task = makeRichTask({
+        endpoint_mode: 'deployment',
+        endpoint_cluster_name: 'cluster-alpha',
+        endpoint_namespace: 'llm-d-pd',
+        model_name: 'Qwen/Qwen3-32B',
+    });
+    const telemetry = makeRichTelemetry({
+        run_manifest: {
+            execution_started_at: '2026-01-01T00:00:00Z',
+            hardware_profile: {
+                id: 'intel-xpu',
+                display_name: 'Intel Data Center Max',
+                vendor: 'Intel',
+                metric_group: 'XPU',
+            },
+        },
+        server_telemetry: {
+            ...makeRichTelemetry().server_telemetry,
+            available: true,
+            status: 'available',
+            per_node: [
+                {
+                    node: 'node-1',
+                    roles: ['worker'],
+                    pods: ['worker-0'],
+                    allocated_accelerators: 4,
+                    accelerator_capacity: 8,
+                    accelerator_allocatable: 8,
+                    accelerator_model: 'Intel Data Center Max 1550',
+                },
+            ],
+            per_pod: [
+                {
+                    pod: 'worker-0',
+                    node: 'node-1',
+                    role: 'worker',
+                    allocated_accelerators: 4,
+                },
+            ],
+        },
+    });
+
+    let overviewTree = null;
+    function CaptureOverview() {
+        overviewTree = OverviewTab({ task, telemetry, analysisWindow: 'profiling' });
+        return null;
+    }
+    renderToStaticMarkup(<CaptureOverview />);
+    const overviewSection = findElement(
+        overviewTree,
+        (n) => n.type === 'section' && n.props?.['aria-label'] === 'Overview KPI summary',
+    );
+    const overviewCards = findAllElements(overviewSection, (n) => n.type === StatCard);
+    assert.deepEqual(
+        overviewCards.map((c) => c.props?.title),
+        [
+            'Completed / SLO-Compliant Requests',
+            'Request Throughput',
+            'TTFT (P50)',
+            'TPOT (P50)',
+            'Error Rate',
+            'Cached Input Token Share',
+            'Peak KV Cache Usage',
+            'XPU Power & Energy',
+        ],
+    );
+    assert.deepEqual(
+        overviewCards.map((c) => c.props?.helpAlign),
+        ['start', 'end', 'start', 'end', 'start', 'end', 'start', 'end'],
+    );
+
+    const overviewHtml = renderToStaticMarkup(
+        <OverviewTab task={task} telemetry={telemetry} analysisWindow="profiling" />,
+    );
+    const overviewOrderOffsets = [
+        overviewHtml.indexOf('Error Rate'),
+        overviewHtml.indexOf('Cached Input Token Share'),
+        overviewHtml.indexOf('Peak KV Cache Usage'),
+        overviewHtml.indexOf('XPU Power &amp; Energy'),
+    ];
+    assert.ok(overviewOrderOffsets.every((idx) => idx >= 0), 'Expected all Row 2 Overview cards in rendered HTML');
+    assert.ok(overviewOrderOffsets[0] < overviewOrderOffsets[1], 'Expected Error Rate before Cached Input Token Share');
+    assert.ok(overviewOrderOffsets[1] < overviewOrderOffsets[2], 'Expected Cached Input Token Share before Peak KV Cache Usage');
+    assert.ok(overviewOrderOffsets[2] < overviewOrderOffsets[3], 'Expected Peak KV Cache Usage before Power & Energy');
+
+    let hardwareTree = null;
+    function CaptureHardware() {
+        hardwareTree = HardwareTab({ task, telemetry, onSelectTab: () => {} });
+        return null;
+    }
+    renderToStaticMarkup(<CaptureHardware />);
+    const hardwareSection = findElement(
+        hardwareTree,
+        (n) => n.type === 'section' && n.props?.['aria-labelledby'] === 'hardware-overview-heading',
+    );
+    const hardwareCards = findAllElements(hardwareSection, (n) => n.type === StatCard);
+    assert.deepEqual(
+        hardwareCards.map((c) => c.props?.title),
+        [
+            'Target Environment',
+            'Serving Nodes & Pods',
+            'Accelerator Profile',
+            'Allocated Accelerators & Device Memory',
+            'Host Compute & Memory',
+        ],
+    );
+    assert.deepEqual(
+        hardwareCards.map((c) => c.props?.helpAlign),
+        ['start', 'center', 'center', 'center', 'end'],
+    );
+
+    const hardwareHtml = renderToStaticMarkup(
+        <HardwareTab task={task} telemetry={telemetry} onSelectTab={() => {}} />,
+    );
+    const hardwareOrderOffsets = [
+        hardwareHtml.indexOf('Target Environment'),
+        hardwareHtml.indexOf('Serving Nodes &amp; Pods'),
+        hardwareHtml.indexOf('Accelerator Profile'),
+        hardwareHtml.indexOf('Allocated Accelerators &amp; Device Memory'),
+        hardwareHtml.indexOf('Host Compute &amp; Memory'),
+    ];
+    assert.ok(hardwareOrderOffsets.every((idx) => idx >= 0), 'Expected all 5 Hardware Overview cards in rendered HTML');
+    assert.ok(hardwareOrderOffsets[0] < hardwareOrderOffsets[1], 'Expected Target Environment before Serving Nodes & Pods');
+    assert.ok(hardwareOrderOffsets[1] < hardwareOrderOffsets[2], 'Expected Serving Nodes & Pods before Accelerator Profile');
+    assert.ok(hardwareOrderOffsets[2] < hardwareOrderOffsets[3], 'Expected Accelerator Profile before Allocated Accelerators & Device Memory');
+    assert.ok(hardwareOrderOffsets[3] < hardwareOrderOffsets[4], 'Expected Allocated Accelerators & Device Memory before Host Compute & Memory');
+
+    assert.match(hardwareHtml, /kube_node_status_capacity/);
+    assert.match(hardwareHtml, /kube_node_status_allocatable/);
+    assert.match(hardwareHtml, /cluster telemetry/);
+    assert.doesNotMatch(hardwareHtml, /status\.capacity\[accel_resource\]/);
+});
+
+test('HardwareTab Hardware Architecture & Interconnect Topology renders merged homogeneous groups, active-only NICs, dynamic RDMA/TCP/Mixed fabric, allocated vs idle slots, and theme-token parity (t161, t166)', () => {
+    // Verify Light & Dark palette.topology tokens are frozen and complete (including 9 v2 tokens), and HardwareTab.jsx contains zero raw hexes or template class strings
+    assert.equal(Object.isFrozen(SIMULATION_LIGHT_CHART_PALETTE.topology), true);
+    assert.equal(Object.isFrozen(SIMULATION_DARK_CHART_PALETTE.topology), true);
+    assert.deepEqual(
+        Object.keys(SIMULATION_LIGHT_CHART_PALETTE.topology).sort(),
+        Object.keys(SIMULATION_DARK_CHART_PALETTE.topology).sort(),
+    );
+    for (const key of [
+        'controlBg',
+        'controlBorder',
+        'controlText',
+        'controlSubText',
+        'controlLinkStroke',
+        'numaDomainBg',
+        'rcHeaderBg',
+        'rcHeaderBorder',
+        'rcHeaderText',
+    ]) {
+        assert.ok(key in SIMULATION_LIGHT_CHART_PALETTE.topology, `Missing light palette.topology.${key}`);
+        assert.ok(key in SIMULATION_DARK_CHART_PALETTE.topology, `Missing dark palette.topology.${key}`);
+    }
+    const hardwareTabSrc = fs.readFileSync(
+        path.resolve(import.meta.dirname, 'HardwareTab.jsx'),
+        'utf8',
+    );
+    assert.doesNotMatch(hardwareTabSrc, /#[0-9a-fA-F]{3,8}\b/, 'HardwareTab.jsx must use palette.topology tokens instead of raw hex literals');
+    assert.doesNotMatch(hardwareTabSrc, /className=\{\s*`[^`]*\$\{/, 'HardwareTab.jsx must use cn() instead of template literal classNames');
+
+    // 1. 4 identical nodes merge into 1 homogeneous group card; virtual/down/idle NICs excluded; allocated vs idle tiles & profile-driven XPU label
+    const makeNode = (name, ibTx) => ({
+        node: name,
+        roles: ['worker'],
+        pods: [`${name}-srv-0`],
+        cpu_sockets: 2,
+        cpu_model: 'AMD EPYC 9654',
+        cpu_cores_per_socket: 96,
+        cpu_capacity_cores: 192,
+        memory_capacity_bytes: 1024 * 1024 ** 3,
+        numa_nodes: 2,
+        numa_memory_bytes: [512 * 1024 ** 3, 512 * 1024 ** 3],
+        accelerator_model: 'XPU Flex 1550',
+        allocated_accelerators: 2,
+        accelerator_capacity: 4,
+        devices: [
+            { device_id: '0', pci_bdf: '0000:1a:00.0', pci_domain: '0000:1a', allocated: true, model: 'XPU Flex 1550' },
+            { device_id: '1', pci_bdf: '0000:1a:00.1', pci_domain: '0000:1a', allocated: true, model: 'XPU Flex 1550' },
+            { device_id: '2', pci_bdf: '0000:3b:00.0', pci_domain: '0000:3b', allocated: false, model: 'XPU Flex 1550' },
+            { device_id: '3', pci_bdf: '0000:3b:00.1', pci_domain: '0000:3b', allocated: false, model: 'XPU Flex 1550' },
+        ],
+        network_interfaces: [
+            { device: 'lo', rx_bytes_per_second: { mean: 1e7 }, tx_bytes_per_second: { mean: 1e7 }, up: true },
+            { device: 'cali0', rx_bytes_per_second: { mean: 5e6 }, tx_bytes_per_second: { mean: 5e6 }, up: true },
+            { device: 'eno1', rx_bytes_per_second: { mean: 0 }, tx_bytes_per_second: { mean: 0 }, speed_gbps: 10, up: true },
+            { device: 'ens2f1', rx_bytes_per_second: { mean: 2e8 }, tx_bytes_per_second: { mean: 2e8 }, speed_gbps: 100, up: false, operstate: 'down' },
+            {
+                device: 'mlx5_0',
+                rdma: true,
+                up: true,
+                speed_gbps: 400,
+                mtu_bytes: 9000,
+                rdma_rx_bytes_per_second: { mean: 4e9, max: 5e9 },
+                rdma_tx_bytes_per_second: { mean: ibTx, max: ibTx * 1.1 },
+            },
+        ],
+    });
+
+    const homogRdmaTelemetry = makeRichTelemetry({
+        run_manifest: {
+            target: { endpoint_mode: 'deployment', cluster_name: 'c1', namespace: 'ns1' },
+            hardware_profile: { id: 'xpu', display_name: 'XPU', metric_group: 'XPU' },
+        },
+        forensics: {
+            nixl_bandwidth: {
+                available: true,
+                bw_unit: 'Gb/s',
+                summary: { agg_bw_mean_gbps: 128.0 },
+                transport_signal: {
+                    classification: 'kernel_bypass_confirmed',
+                    nixl_mean_gbps: 128.0,
+                    kernel_net_to_nixl_ratio: 0.02,
+                },
+            },
+        },
+        server_telemetry: {
+            available: true,
+            status: 'available',
+            per_node: [
+                makeNode('smc-18', 4.0e9),
+                makeNode('smc-19', 4.1e9),
+                makeNode('smc-20', 3.9e9),
+                makeNode('smc-22', 4.2e9),
+            ],
+        },
+    });
+
+    const rdmaHtml = renderToStaticMarkup(
+        <HardwareTab task={makeRichTask({ endpoint_mode: 'deployment' })} telemetry={homogRdmaTelemetry} onSelectTab={() => {}} />,
+    );
+    assertNoNestedButtons(rdmaHtml, 'HardwareTab topology homogeneous RDMA');
+
+    // Section placement: Hardware Overview -> Hardware Architecture & Interconnect Topology -> Node Hardware Specifications
+    const overviewIdx = rdmaHtml.indexOf('Hardware Overview');
+    const topoIdx = rdmaHtml.indexOf('Hardware Architecture &amp; Interconnect Topology');
+    const nodeTableIdx = rdmaHtml.indexOf('Node Hardware Specifications');
+    assert.ok(overviewIdx >= 0 && topoIdx > overviewIdx && nodeTableIdx > topoIdx);
+
+    assert.equal((rdmaHtml.match(/data-testid="topology-node-group-card"/g) || []).length, 1, '4 identical nodes must merge into 1 card');
+    assert.match(rdmaHtml, /4× Worker Nodes — smc-18, smc-19, smc-20, smc-22/);
+    assert.match(rdmaHtml, /RDMA Data Plane Fabric — InfiniBand \/ RoCE/);
+    assert.match(rdmaHtml, /Allocated XPU/);
+    assert.match(rdmaHtml, /Unallocated \/ Idle XPU/);
+    assert.equal((rdmaHtml.match(/data-testid="topology-device-allocated"/g) || []).length, 2);
+    assert.equal((rdmaHtml.match(/data-testid="topology-device-idle"/g) || []).length, 2);
+    assert.match(rdmaHtml, /mlx5_0/);
+    assert.doesNotMatch(rdmaHtml, />lo</);
+    assert.doesNotMatch(rdmaHtml, />cali0</);
+    assert.doesNotMatch(rdmaHtml, />eno1</);
+    assert.doesNotMatch(rdmaHtml, />ens2f1</);
+
+    // 2. Heterogeneous Prefill vs Decode nodes render 2 separate group cards with TCP transport
+    const heteroTcpTelemetry = makeRichTelemetry({
+        run_manifest: {
+            target: { endpoint_mode: 'deployment', cluster_name: 'c1', namespace: 'ns1', topology_mode: 'disaggregated' },
+            hardware_profile: { id: 'neutral', display_name: 'Neural Accel', metric_group: 'NPU' },
+        },
+        forensics: {
+            nixl_bandwidth: {
+                available: true,
+                bw_unit: 'Gb/s',
+                summary: { agg_bw_mean_gbps: 10.0 },
+                transport_signal: {
+                    classification: 'tcp_fallback_suspected',
+                    nixl_mean_gbps: 10.0,
+                    kernel_net_to_nixl_ratio: 0.95,
+                },
+            },
+        },
+        server_telemetry: {
+            available: true,
+            status: 'available',
+            topology_mode: 'disaggregated',
+            per_node: [
+                {
+                    node: 'p-node-0',
+                    roles: ['prefill'],
+                    allocated_accelerators: 4,
+                    accelerator_capacity: 4,
+                    network_interfaces: [
+                        { device: 'eth0', rx_bytes_per_second: { mean: 1.2e9 }, tx_bytes_per_second: { mean: 1.0e9 }, speed_gbps: 25, up: true },
+                    ],
+                },
+                {
+                    node: 'd-node-0',
+                    roles: ['decode'],
+                    allocated_accelerators: 2,
+                    accelerator_capacity: 4,
+                    network_interfaces: [
+                        { device: 'eth0', rx_bytes_per_second: { mean: 1.1e9 }, tx_bytes_per_second: { mean: 0.9e9 }, speed_gbps: 25, up: true },
+                    ],
+                },
+            ],
+        },
+    });
+    const tcpHtml = renderToStaticMarkup(
+        <HardwareTab task={makeRichTask({ endpoint_mode: 'deployment' })} telemetry={heteroTcpTelemetry} onSelectTab={() => {}} />,
+    );
+    assertNoNestedButtons(tcpHtml, 'HardwareTab topology heterogeneous TCP');
+    assert.equal((tcpHtml.match(/data-testid="topology-node-group-card"/g) || []).length, 2);
+    assert.match(tcpHtml, /p-node-0 — Prefill Node/);
+    assert.match(tcpHtml, /d-node-0 — Decode Node/);
+    assert.match(tcpHtml, /TCP \/ Ethernet Data Plane — Kernel Socket Path/);
+    assert.match(tcpHtml, /Allocated NPU/);
+    assert.doesNotMatch(tcpHtml, /RDMA Data Plane Fabric/);
+    assert.doesNotMatch(tcpHtml, /\bGPU\b/);
+
+    // 3. Mixed transport switches dynamically to Mixed Data Plane
+    const mixedTelemetry = makeRichTelemetry({
+        forensics: {
+            nixl_bandwidth: {
+                available: true,
+                bw_unit: 'Gb/s',
+                summary: { agg_bw_mean_gbps: 45.0 },
+                transport_signal: {
+                    classification: 'inconclusive',
+                    nixl_mean_gbps: 45.0,
+                    kernel_net_to_nixl_ratio: 0.55,
+                },
+            },
+        },
+        server_telemetry: {
+            available: true,
+            status: 'available',
+            per_node: [
+                {
+                    node: 'mix-node-0',
+                    roles: ['worker'],
+                    allocated_accelerators: 2,
+                },
+            ],
+        },
+    });
+    const mixedHtml = renderToStaticMarkup(
+        <HardwareTab task={makeRichTask({ endpoint_mode: 'deployment' })} telemetry={mixedTelemetry} onSelectTab={() => {}} />,
+    );
+    assert.match(mixedHtml, /Mixed Data Plane — NIXL \+ Kernel Ethernet/);
+    assert.match(mixedHtml, /Active Data Plane Interface/);
+
+    // 4. v2 NUMA domain columns, 4-RC PCIe clustering, Gen5 switch bars, and co-located RDMA NICs
+    const v2Buses = ['2b', '2f', '3c', '40', 'ac', 'b0', 'bd', 'c1'];
+    const makeV2Node = (nodeName, nics) => ({
+        node: nodeName,
+        roles: ['worker'],
+        cpu_logical_threads: 224,
+        architecture: 'amd64',
+        memory_capacity_bytes: 1024 * 1024 ** 3,
+        accelerator_model: 'XPU B60',
+        allocated_accelerators: 8,
+        accelerator_capacity: 8,
+        devices: v2Buses.map((bus, idx) => ({
+            device_id: `${idx}`,
+            pci_bdf: `0000:${bus}:00.0`,
+            pci_link_gen: 5,
+            pci_lanes: 8,
+            allocated: true,
+            model: 'XPU B60',
+        })),
+        network_interfaces: nics,
+    });
+    const v2Telemetry = makeRichTelemetry({
+        run_manifest: {
+            target: { endpoint_mode: 'deployment', cluster_name: 'c1', namespace: 'ns1', topology_mode: 'aggregated' },
+            hardware_profile: { id: 'xpu', display_name: 'XPU', metric_group: 'XPU' },
+        },
+        forensics: {
+            nixl_bandwidth: {
+                available: true,
+                bw_unit: 'Gb/s',
+                summary: { agg_bw_mean_gbps: 200.0 },
+                transport_signal: { classification: 'kernel_bypass_confirmed', nixl_mean_gbps: 200.0, kernel_net_to_nixl_ratio: 0.01 },
+            },
+        },
+        server_telemetry: {
+            available: true,
+            status: 'available',
+            per_pod: [
+                { pod: 'epp-0', role: 'epp', node: 'ctrl-0' },
+                { pod: 'w-0', role: 'worker', node: 'smc-18', allocated_accelerators: 8 },
+            ],
+            per_node: [
+                makeV2Node('smc-18', [
+                    { device: 'enp3s0f1np1', speed_gbps: 10, mtu_bytes: 1500, up: true, rx_bytes_per_second: { mean: 5e6 } },
+                    { device: 'mlx5_0', ib_device: 'mlx5_0', hca_type: 'MT4129', rdma: true, up: true, speed_gbps: 400 },
+                    { device: 'mlx5_1', ib_device: 'mlx5_1', hca_type: 'MT4129', rdma: true, up: true, speed_gbps: 400 },
+                    { device: 'mlx5_2', ib_device: 'mlx5_2', hca_type: 'MT4129', rdma: true, up: true, speed_gbps: 400 },
+                    { device: 'mlx5_3', ib_device: 'mlx5_3', hca_type: 'MT4129', rdma: true, up: true, speed_gbps: 400 },
+                ]),
+                makeV2Node('smc-19', [
+                    { device: 'enp3s0f1np1', speed_gbps: 10, mtu_bytes: 1500, up: true, rx_bytes_per_second: { mean: 4e6 } },
+                    { device: 'ens1006np0', ib_device: 'mlx5_0', hca_type: 'MT4129', rdma: true, up: true, speed_gbps: 400, mtu_bytes: 9000 },
+                    { device: 'ens2005np0', ib_device: 'mlx5_1', hca_type: 'MT4129', rdma: true, up: true, speed_gbps: 400, mtu_bytes: 9000 },
+                    { device: 'ens3007np0', ib_device: 'mlx5_2', hca_type: 'MT4129', rdma: true, up: true, speed_gbps: 400, mtu_bytes: 9000 },
+                    { device: 'ens5008np0', ib_device: 'mlx5_3', hca_type: 'MT4129', rdma: true, up: true, speed_gbps: 400, mtu_bytes: 9000 },
+                ]),
+            ],
+        },
+    });
+    const v2Html = renderToStaticMarkup(
+        <HardwareTab task={makeRichTask({ endpoint_mode: 'deployment' })} telemetry={v2Telemetry} onSelectTab={() => {}} />,
+    );
+    assertNoNestedButtons(v2Html, 'HardwareTab v2 NUMA RC topology');
+    assert.equal((v2Html.match(/data-testid="topology-control-plane"/g) || []).length, 1);
+    assert.match(v2Html, /ctrl-0 — Control \/ Routing Plane/);
+    assert.equal((v2Html.match(/data-testid="topology-numa-domain"/g) || []).length, 2);
+    assert.equal((v2Html.match(/data-testid="topology-pcie-rc"/g) || []).length, 4);
+    assert.equal((v2Html.match(/data-testid="topology-active-nic"/g) || []).length, 4);
+    assert.match(v2Html, /PCIe Root Complex 1 \(Bus 0x2b–0x2f\)/);
+    assert.match(v2Html, /PCIe Root Complex 4 \(Bus 0xbd–0xc1\)/);
+    assert.match(v2Html, /PCIe Gen5 Switch \(×16\)/);
+    assert.match(v2Html, /title="PCIe Gen5 Switch \(×16 upstream · ×8 per endpoint\)"/);
+    assert.match(v2Html, /0000:2b:00\.0 · Gen5 ×8/);
+    assert.match(v2Html, /DIMM NUMA 0/);
+    assert.match(v2Html, /DIMM NUMA 1/);
+    assert.doesNotMatch(v2Html, />enp3s0f1np1</);
+
+    // BDF-less device tile still renders compact endpoint link spec (Gen5 ×8) without leading separator
+    const bdfLessTelemetry = makeRichTelemetry({
+        server_telemetry: {
+            available: true,
+            status: 'available',
+            per_node: [
+                {
+                    node: 'bdf-less-node',
+                    roles: ['worker'],
+                    devices: [
+                        { device_id: '0', pci_link_gen: 5, pci_lanes: 8, allocated: true },
+                    ],
+                },
+            ],
+        },
+    });
+    const bdfLessHtml = renderToStaticMarkup(
+        <HardwareTab task={makeRichTask({ endpoint_mode: 'deployment' })} telemetry={bdfLessTelemetry} onSelectTab={() => {}} />,
+    );
+    assert.match(bdfLessHtml, />Gen5 ×8</);
+});
+
+test('OverviewTab Accelerator Power & Energy renders per-pod, per-node fallback, summary fallback, and true empty state (t163)', () => {
+    const captureOverview = (telemetryOverride) => {
+        let tree = null;
+        function Capture() {
+            tree = OverviewTab({
+                task: makeRichTask(),
+                telemetry: telemetryOverride,
+                analysisWindow: 'profiling',
+            });
+            return null;
+        }
+        renderToStaticMarkup(<Capture />);
+        const html = renderToStaticMarkup(
+            <OverviewTab task={makeRichTask()} telemetry={telemetryOverride} analysisWindow="profiling" />,
+        );
+        const powerCard = findElement(tree, (n) => n.type === ChartContainer && /Power & Energy/.test(String(n.props?.title || '')));
+        const barChart = findElement(powerCard, (n) => n.type === BarChart);
+        return { html, tree, powerCard, barChart };
+    };
+
+    // (a) Per-pod power rendering + legacy KPI sum fallback when summary/energy absent
+    const basePod = makeRichTelemetry();
+    const podTel = {
+        ...basePod,
+        server_telemetry: {
+            ...basePod.server_telemetry,
+            energy: undefined,
+            summary: { kv_cache_usage_percent: { max: 70 } },
+            per_pod: [
+                { pod: 'worker-0', role: 'worker', gpu_power_watts: { mean: 280, max: 350 } },
+                { pod: 'worker-1', role: 'worker', gpu_power_watts: { mean: 310, max: 420 } },
+            ],
+            per_node: [
+                { node: 'node-0', gpu_power_watts: { mean: 590, max: 770 } },
+            ],
+        },
+    };
+    const podRes = captureOverview(podTel);
+    assert.ok(podRes.barChart, 'Expected BarChart for per-pod power');
+    assert.match(String(podRes.powerCard.props.subtitle), /Per-pod average vs peak power \(W\)/);
+    assert.deepEqual(podRes.barChart.props.data, [
+        { name: 'worker-0', avg_w: 280, peak_w: 350 },
+        { name: 'worker-1', avg_w: 310, peak_w: 420 },
+    ]);
+    assert.doesNotMatch(podRes.html, /Per-device power metrics were not reported/);
+    assert.match(podRes.html, /590 W/);
+    assert.match(podRes.html, /770 W/);
+
+    // (b) Per-node power fallback when per_pod lacks power
+    const nodeTel = {
+        ...basePod,
+        server_telemetry: {
+            ...basePod.server_telemetry,
+            energy: undefined,
+            summary: { kv_cache_usage_percent: { max: 70 } },
+            per_pod: [
+                { pod: 'worker-0', role: 'worker', kv_cache_usage_percent: { mean: 40 } },
+            ],
+            per_node: [
+                { node: 'gpu-node-0', gpu_power_watts: { mean: 240, max: 320 } },
+                { node: 'gpu-node-1', power_watts: { avg: 260, peak: 340 } },
+            ],
+        },
+    };
+    const nodeRes = captureOverview(nodeTel);
+    assert.ok(nodeRes.barChart, 'Expected BarChart for per-node power fallback');
+    assert.match(String(nodeRes.powerCard.props.subtitle), /Per-node average vs peak power \(W\)/);
+    assert.deepEqual(nodeRes.barChart.props.data, [
+        { name: 'gpu-node-0', avg_w: 240, peak_w: 320 },
+        { name: 'gpu-node-1', avg_w: 260, peak_w: 340 },
+    ]);
+    assert.doesNotMatch(nodeRes.html, /Per-device power metrics were not reported/);
+    assert.match(nodeRes.html, /500 W/);
+    assert.match(nodeRes.html, /660 W/);
+
+    // (c) Summary/energy-only power fallback when both per_pod and per_node lack power
+    const summaryTel = {
+        ...basePod,
+        server_telemetry: {
+            ...basePod.server_telemetry,
+            energy: {
+                accelerator_avg_power_watts: 415,
+                accelerator_peak_power_watts: 520,
+                accelerator_energy_wh: 4.5,
+                output_tokens_per_wh: 120,
+            },
+            summary: { kv_cache_usage_percent: { max: 70 } },
+            per_pod: [{ pod: 'worker-0', role: 'worker' }],
+            per_node: [{ node: 'gpu-node-0' }],
+        },
+    };
+    const summaryRes = captureOverview(summaryTel);
+    assert.ok(summaryRes.barChart, 'Expected BarChart for summary-only power fallback');
+    assert.match(String(summaryRes.powerCard.props.subtitle), /Cluster total average vs peak power \(W\)/);
+    assert.deepEqual(summaryRes.barChart.props.data, [
+        { name: 'Cluster Total', avg_w: 415, peak_w: 520 },
+    ]);
+    assert.doesNotMatch(summaryRes.html, /Per-device power metrics were not reported/);
+
+    // (d) True empty state when no power metrics exist anywhere
+    const emptyTel = {
+        ...basePod,
+        server_telemetry: {
+            available: true,
+            status: 'available',
+            summary: { kv_cache_usage_percent: { max: 50 } },
+            per_pod: [{ pod: 'worker-0', role: 'worker' }],
+            per_node: [{ node: 'gpu-node-0' }],
+            series: [],
+        },
+    };
+    const emptyRes = captureOverview(emptyTel);
+    assert.ok(!emptyRes.barChart);
+    assert.match(emptyRes.html, /Per-device power metrics were not reported by the cluster exporter for this run\./);
+
+    // (e) SystemTab merges server_telemetry.series gpu_power_watts when host_metrics.series lacks it
+    const sysWithSplitSeries = {
+        run_manifest: { execution_started_at: '2026-01-01T00:00:00Z' },
+        server_telemetry: {
+            available: true,
+            status: 'available',
+            host_metrics: {
+                available: true,
+                nodes: ['node-0'],
+                series: [
+                    { elapsed_seconds: 0, host_cpu_usage_percent: 25, host_power_watts: 300 },
+                    { elapsed_seconds: 10, host_cpu_usage_percent: 35, host_power_watts: 330 },
+                ],
+            },
+            per_node: [
+                { node: 'node-0', roles: ['worker'], pods: ['worker-0'], gpu_power_watts: { mean: 220, max: 260 } },
+            ],
+            series: [
+                { elapsed_seconds: 0, gpu_power_watts: 210 },
+                { elapsed_seconds: 10, gpu_power_watts: 230 },
+            ],
+        },
+    };
+    let sysTree = null;
+    function CaptureSystem() {
+        sysTree = SystemTab({ telemetry: sysWithSplitSeries });
+        return null;
+    }
+    renderToStaticMarkup(<CaptureSystem />);
+    const sysPowerCard = findElement(sysTree, (n) => n.type === ChartContainer && /Host & .* Power/.test(String(n.props?.title || '')));
+    assert.ok(sysPowerCard, 'Expected Host & Accelerator Power chart in SystemTab');
+    const sysPowerLines = findAllElements(sysPowerCard, (n) => n.type === Line);
+    assert.equal(sysPowerLines.some((l) => l.props?.dataKey === 'host_power_w'), true);
+    assert.equal(sysPowerLines.some((l) => l.props?.dataKey === 'accel_power_w'), true);
+    const sysHtml = renderToStaticMarkup(<SystemTab telemetry={sysWithSplitSeries} />);
+    assert.doesNotMatch(sysHtml, /Power telemetry unavailable/);
+    assert.match(sysHtml, /220 W/);
+});
+
+test('ServingTab #s-saturation self-heals isolated client error buckets (v13 & legacy cached), displays single run-level Client Failed badge, and preserves genuine >=50% outage buckets (t165)', () => {
+    const build24Buckets = ({ withBucketTotals }) => {
+        const failedCountsByBucket = new Map([
+            [2, 2],
+            [6, 1],
+            [11, 2],
+            [17, 1],
+            [21, 2],
+        ]);
+        const buckets = [];
+        for (let i = 0; i < 24; i += 1) {
+            const start = i * 5;
+            const end = (i + 1) * 5;
+            const failed = failedCountsByBucket.get(i) ?? 0;
+            const bucketTotal = i === 2 ? 54 : 52;
+            const bucketErrPct = (100 * failed) / bucketTotal;
+            const totalFields = withBucketTotals
+                ? { total_requests: bucketTotal, error_rate_pct: Number(bucketErrPct.toFixed(2)) }
+                : {};
+
+            // Underlying true states across 24 buckets:
+            // Prefill: 12 healthy (0..11), 12 queueing (12..23)
+            // Decode: 12 healthy (0..11), 6 queueing (12..17), 6 kv_pressure (18..23)
+            const prefillWaiting = i >= 12 ? 3 : 0;
+            const decodeWaiting = i >= 12 ? 5 : 0;
+            const decodeKv = i >= 18 ? 92 : 65;
+
+            buckets.push({
+                bucket_index: i,
+                start_seconds: start,
+                end_seconds: end,
+                role: 'epp',
+                state: failed > 0 ? 'error' : 'healthy',
+                running: 10,
+                waiting: 0,
+                failed_requests: failed,
+                ...totalFields,
+            });
+            buckets.push({
+                bucket_index: i,
+                start_seconds: start,
+                end_seconds: end,
+                role: 'prefill',
+                state: failed > 0 ? 'error' : (prefillWaiting > 0 ? 'queueing' : 'healthy'),
+                running: 6,
+                waiting: prefillWaiting,
+                kv_cache_pct: 48,
+                preemptions: 0,
+                failed_requests: failed,
+                ...totalFields,
+            });
+            buckets.push({
+                bucket_index: i,
+                start_seconds: start,
+                end_seconds: end,
+                role: 'decode',
+                state: failed > 0 ? 'error' : (decodeKv >= 90 ? 'kv_pressure' : (decodeWaiting > 0 ? 'queueing' : 'healthy')),
+                running: 8,
+                waiting: decodeWaiting,
+                kv_cache_pct: decodeKv,
+                preemptions: 0,
+                failed_requests: failed,
+                ...totalFields,
+            });
+        }
+        return buckets;
+    };
+
+    const makeTelemetry = (withBucketTotals) => ({
+        telemetry_scope: 'full',
+        forensics: {
+            telemetry_scope: 'full',
+            findings: [],
+            timeline_buckets: build24Buckets({ withBucketTotals }),
+        },
+        client_series: {
+            duration_seconds: 120,
+            windows: {
+                full: {
+                    total_requests: 1265,
+                    successful_requests: 1257,
+                    failed_requests: 8,
+                    error_rate_pct: 0.63,
+                },
+            },
+        },
+        server_telemetry: {
+            available: true,
+            status: 'available',
+            topology_mode: 'disaggregated',
+        },
+    });
+
+    for (const [mode, withBucketTotals] of [['v13', true], ['legacy', false]]) {
+        const telemetry = makeTelemetry(withBucketTotals);
+        let tree = null;
+        function Capture() {
+            tree = ServingTab({ task: makeRichTask(), telemetry });
+            return tree;
+        }
+        const html = renderToStaticMarkup(<Capture />);
+
+        // Header shows healthy EPP Router + single Client Failed badge with exact count and 0.63% rate
+        assert.match(html, /EPP Router: Healthy/, `${mode}: expected EPP Router: Healthy`);
+        assert.doesNotMatch(html, /EPP Router: Error/, `${mode}: must not mark EPP Router Error`);
+        assert.doesNotMatch(html, /EPP Router: 8 failed reqs/, `${mode}: must not stamp failed reqs on EPP`);
+        assert.match(html, /Client Failed: 8 \/ 1,265 \(0\.63%\)/, `${mode}: expected run-level Client Failed badge`);
+        assert.equal((html.match(/Client Failed:/g) || []).length, 1, `${mode}: expected exactly one Client Failed badge`);
+
+        // Per-role cards must NOT stamp Failed: 8
+        assert.doesNotMatch(html, />Failed: 8</, `${mode}: per-role cards must not stamp Failed: 8`);
+
+        // Error share in Per-Role Saturation Timeline must be 0% (no Error 20.83%!)
+        assert.doesNotMatch(html, /Error 20\.83%/, `${mode}: Error share must not be 20.83%`);
+        assert.doesNotMatch(html, /0\/24|5\/24 buckets/, `${mode}: no Error bucket title expected`);
+        assert.doesNotMatch(html, /<span[^>]*>Error<\/span><span[^>]*>[\d.]+%<\/span>/, `${mode}: no Error time-in-state chip expected`);
+
+        // Underlying Healthy / Queueing / KV Pressure states preserved across all 24 buckets
+        assert.match(html, /Healthy<\/span><span[^>]*>50%<\/span>/, `${mode}: expected 50% Healthy`);
+        assert.match(html, /Queueing<\/span><span[^>]*>50%<\/span>/, `${mode}: expected 50% Queueing on Prefill`);
+        assert.match(html, /Queueing<\/span><span[^>]*>25%<\/span>/, `${mode}: expected 25% Queueing on Decode`);
+        assert.match(html, /KV Pressure<\/span><span[^>]*>25%<\/span>/, `${mode}: expected 25% KV Pressure on Decode`);
+
+        // Verify normalized chart series have zero 'error' points across all 24 buckets per role
+        const charts = findAllElements(tree, (n) => n.type === ComposedChart);
+        assert.equal(charts.length, 2, `${mode}: expected Prefill and Decode ComposedCharts`);
+        for (const chart of charts) {
+            assert.equal(chart.props.data.length, 24, `${mode}: expected 24 buckets`);
+            assert.ok(chart.props.data.every((pt) => pt.status !== 'error'), `${mode}: expected zero error buckets`);
+        }
+
+        // RoleSaturationTooltip displays Client Failed in Bucket: 2 / 54 (3.70%)
+        const satTooltip = findElement(charts[0], (n) => n.type === Tooltip);
+        const bucket2Point = charts[0].props.data[2];
+        const tipHtml = renderToStaticMarkup(
+            satTooltip.props.content.type({
+                active: true,
+                label: bucket2Point.t,
+                payload: [{ dataKey: 'running', payload: bucket2Point }],
+            }),
+        );
+        assert.match(tipHtml, /Client Failed in Bucket/, `${mode}: expected Client Failed in Bucket label`);
+        if (withBucketTotals) {
+            assert.match(tipHtml, /2 \/ 54 \(3\.70%\)/, `${mode}: expected 2 / 54 (3.70%)`);
+        } else {
+            assert.match(tipHtml, />2</, `${mode}: expected count 2 when bucket total absent`);
+        }
+    }
+
+    // Genuine outage bucket: 30 / 40 failed (75%) triggers Error state and EPP Router: Error
+    const outageTelemetry = {
+        telemetry_scope: 'full',
+        forensics: {
+            telemetry_scope: 'full',
+            findings: [],
+            timeline_buckets: [
+                { bucket_index: 0, start_seconds: 0, end_seconds: 30, role: 'epp', state: 'healthy', running: 8, waiting: 0, failed_requests: 0, total_requests: 40, error_rate_pct: 0 },
+                { bucket_index: 1, start_seconds: 30, end_seconds: 60, role: 'epp', state: 'error', running: 4, waiting: 0, failed_requests: 30, total_requests: 40, error_rate_pct: 75 },
+                { bucket_index: 0, start_seconds: 0, end_seconds: 30, role: 'decode', state: 'healthy', running: 8, waiting: 0, kv_cache_pct: 40, preemptions: 0, failed_requests: 0, total_requests: 40, error_rate_pct: 0 },
+                { bucket_index: 1, start_seconds: 30, end_seconds: 60, role: 'decode', state: 'error', running: 4, waiting: 2, kv_cache_pct: 55, preemptions: 0, failed_requests: 30, total_requests: 40, error_rate_pct: 75 },
+            ],
+        },
+        client_series: {
+            duration_seconds: 60,
+            windows: {
+                full: { total_requests: 80, successful_requests: 50, failed_requests: 30, error_rate_pct: 37.5 },
+            },
+        },
+        server_telemetry: { available: true, status: 'available', topology_mode: 'aggregated' },
+    };
+    let outageTree = null;
+    function CaptureOutage() {
+        outageTree = ServingTab({ task: makeRichTask(), telemetry: outageTelemetry });
+        return outageTree;
+    }
+    const outageHtml = renderToStaticMarkup(<CaptureOutage />);
+    assert.match(outageHtml, /EPP Router: Error/);
+    assert.match(outageHtml, /Client Failed: 30 \/ 80 \(37\.50%\)/);
+    assert.match(outageHtml, /Error<\/span><span[^>]*>50%<\/span>/);
+    const outageChart = findElement(outageTree, (n) => n.type === ComposedChart);
+    assert.equal(outageChart.props.data[0].status, 'healthy');
+    assert.equal(outageChart.props.data[1].status, 'error');
+    const outageTooltip = findElement(outageChart, (n) => n.type === Tooltip);
+    const outageTipHtml = renderToStaticMarkup(
+        outageTooltip.props.content.type({
+            active: true,
+            label: outageChart.props.data[1].t,
+            payload: [{ dataKey: 'running', payload: outageChart.props.data[1] }],
+        }),
+    );
+    assert.match(outageTipHtml, /Client Failed in Bucket/);
+    assert.match(outageTipHtml, /30 \/ 40 \(75\.00%\)/);
+});
+
+
+test('Time-axis zoom domain-math helpers handle extent, clamping, anchor zoom, pan, box-zoom, padding slice, and ref overlays', () => {
+    // computeTimeExtent
+    assert.deepEqual(computeTimeExtent([{ t: 10 }, { t: 0 }, { t: 50 }]), [0, 50]);
+    assert.deepEqual(computeTimeExtent([{ sec: 2 }, { sec: 8 }], 'sec'), [2, 8]);
+    assert.deepEqual(computeTimeExtent([], 't', [5, 25]), [5, 25]);
+    assert.equal(computeTimeExtent([{ t: 10 }]), null);
+    assert.equal(computeTimeExtent([{ t: null }, { t: undefined }, { t: '' }]), null);
+    assert.equal(computeTimeExtent([{ t: 10 }, { t: 10 }]), null);
+
+    // resolveMinTimeSpan
+    assert.equal(resolveMinTimeSpan(0, 1000), 2);
+    assert.equal(resolveMinTimeSpan(0, 10), 0.05);
+    assert.equal(resolveMinTimeSpan(0, 0.02), 0.02);
+    assert.equal(resolveMinTimeSpan(10, 10), 0);
+
+    // clampTimeViewDomain
+    assert.deepEqual(clampTimeViewDomain(20, 40, 0, 100), [20, 40]);
+    assert.deepEqual(clampTimeViewDomain(-10, 10, 0, 100), [0, 20]);
+    assert.deepEqual(clampTimeViewDomain(90, 115, 0, 100), [75, 100]);
+    assert.equal(clampTimeViewDomain(0, 99.6, 0, 100), null); // >= 99.5% snaps to null
+    const minClamped = clampTimeViewDomain(50, 50.01, 0, 100);
+    assert.ok(minClamped && Math.abs((minClamped[1] - minClamped[0]) - resolveMinTimeSpan(0, 100)) < 1e-9);
+
+    // zoomTimeDomainAtAnchor
+    const zoomedIn = zoomTimeDomainAtAnchor(null, [0, 100], 0.25, -120);
+    assert.ok(zoomedIn && zoomedIn[0] > 0 && zoomedIn[1] < 100);
+    // Anchor at 25% of [0, 100] = 25 remains at 25% of zoomedIn
+    const anchorAfter = zoomedIn[0] + 0.25 * (zoomedIn[1] - zoomedIn[0]);
+    assert.ok(Math.abs(anchorAfter - 25) < 1e-6);
+    // Zooming out from unzoomed or back past >= 98% snaps to null
+    assert.equal(zoomTimeDomainAtAnchor(zoomedIn, [0, 100], 0.25, 120), null);
+    assert.equal(zoomTimeDomainAtAnchor([1, 74], [0, 100], 0.5, 120), null);
+    // Zero deltaY keeps current state
+    assert.equal(zoomTimeDomainAtAnchor(null, [0, 100], 0.5, 0), null);
+    assert.deepEqual(zoomTimeDomainAtAnchor([20, 60], [0, 100], 0.5, 0), [20, 60]);
+
+    // panTimeDomainByFraction
+    assert.deepEqual(panTimeDomainByFraction([20, 40], [0, 100], -0.5), [30, 50]);
+    assert.deepEqual(panTimeDomainByFraction([20, 40], [0, 100], 2), [0, 20]); // clamped at left
+    assert.deepEqual(panTimeDomainByFraction([20, 40], [0, 100], -10), [80, 100]); // clamped at right
+    assert.equal(panTimeDomainByFraction(null, [0, 100], 0.2), null);
+
+    // boxZoomTimeDomain
+    assert.deepEqual(boxZoomTimeDomain(null, [0, 100], 0.2, 0.5), [20, 50]);
+    assert.deepEqual(boxZoomTimeDomain([20, 50], [0, 100], 0.5, 0.1), [23, 35]);
+
+    // sliceTimeSeriesWithPadding
+    const rows = [{ t: 0 }, { t: 10 }, { t: 20 }, { t: 30 }, { t: 40 }, { t: 50 }];
+    assert.equal(sliceTimeSeriesWithPadding(rows, null, 't'), rows);
+    assert.deepEqual(
+        sliceTimeSeriesWithPadding(rows, [15, 35], 't', { includeBoundaryPadding: true }).map((r) => r.t),
+        [10, 20, 30, 40],
+    );
+    assert.deepEqual(
+        sliceTimeSeriesWithPadding(rows, [15, 35], 't', { includeBoundaryPadding: false }).map((r) => r.t),
+        [20, 30],
+    );
+
+    // clampTimeRefArea & isTimeRefLineVisible
+    assert.deepEqual(clampTimeRefArea(0, 30, null), { x1: 0, x2: 30 });
+    assert.deepEqual(clampTimeRefArea(0, 30, [10, 25]), { x1: 10, x2: 25 });
+    assert.equal(clampTimeRefArea(0, 10, [15, 25]), null);
+    assert.equal(isTimeRefLineVisible(50, null), true);
+    assert.equal(isTimeRefLineVisible(20, [10, 30]), true);
+    assert.equal(isTimeRefLineVisible(35, [10, 30]), false);
+});
+
+test('TimeAxisZoomViewport and TimeAxisZoomControls support zoomIn/zoomOut, wheel zoom, box-select, pan mode, Shift+drag pan, reset, and mode reset on unzoom', async (t) => {
+    await withMountedDom(t, async () => Response.json({}), async ({ root, doc, win, findButton, clickButton }) => {
+        const series = Array.from({ length: 101 }, (_, i) => ({ t: i, v: i * 2 }));
+        const zoomRef = { current: null };
+
+        function ZoomHarness() {
+            const zoom = useTimeAxisZoom({ fullDomain: computeTimeExtent(series, 't') });
+            React.useEffect(() => {
+                zoomRef.current = zoom;
+            });
+            const visible = zoom.sliceData(series, 't');
+            return (
+                <ChartContainer title="Harness Chart" zoom={zoom}>
+                    <TimeAxisZoomViewport zoom={zoom}>
+                        <div data-testid="visible-count">{visible.length}</div>
+                    </TimeAxisZoomViewport>
+                </ChartContainer>
+            );
+        }
+
+        const findAriaButton = (label) => findElements(
+            doc.body,
+            (el) => el.tagName === 'BUTTON' && el.attributes['aria-label'] === label,
+        )[0] || null;
+
+        await act(async () => {
+            root.render(<ZoomHarness />);
+        });
+
+        assert.equal(zoomRef.current.isZoomed, false);
+        assert.equal(zoomRef.current.mode, 'box');
+
+        const zoomOutInitial = findAriaButton('Zoom out time axis');
+        const zoomInInitial = findAriaButton('Zoom in time axis');
+        assert.ok(zoomOutInitial, 'Expected Zoom out time axis button when unzoomed');
+        assert.ok(zoomInInitial, 'Expected Zoom in time axis button when unzoomed');
+        assert.equal(Boolean(reactProps(zoomOutInitial).disabled), true, 'Zoom out must be disabled when unzoomed');
+        assert.match(String(zoomOutInitial.attributes.class || ''), /opacity-40/);
+        assert.match(String(zoomOutInitial.attributes.class || ''), /cursor-not-allowed/);
+        assert.equal(Boolean(reactProps(zoomInInitial).disabled), false, 'Zoom in must be enabled when unzoomed');
+        assert.equal(zoomOutInitial.attributes.title, 'Zoom out time axis');
+        assert.equal(zoomInInitial.attributes.title, 'Zoom in time axis');
+
+        assert.equal(findButton(/^Box$/), null, 'Box button must be hidden when unzoomed');
+        assert.equal(findButton(/^Pan$/), null, 'Pan button must be hidden when unzoomed');
+        assert.equal(findButton(/^Reset$/), null, 'Reset button must be hidden when unzoomed');
+
+        const viewport = findElements(
+            doc.body,
+            (el) => el.tagName === 'DIV' && typeof reactProps(el).onMouseDown === 'function' && typeof reactProps(el).onDoubleClick === 'function',
+        )[0];
+        assert.ok(viewport, 'Expected TimeAxisZoomViewport root div');
+        assert.match(String(viewport.attributes.class || ''), /cursor-crosshair/);
+        assert.doesNotMatch(String(viewport.attributes.class || ''), /cursor-grab/);
+
+        // 0. Click Zoom In (+) -> immediately zooms around center 0.5, enables Zoom Out (-), reveals Box | Pan | Reset
+        await act(async () => {
+            await reactProps(zoomInInitial).onClick({ preventDefault() {}, stopPropagation() {} });
+        });
+        assert.equal(zoomRef.current.isZoomed, true);
+        assert.ok(zoomRef.current.viewDomain[0] > 0 && zoomRef.current.viewDomain[1] < 100);
+        assert.ok(Math.abs(((zoomRef.current.viewDomain[0] + zoomRef.current.viewDomain[1]) / 2) - 50) < 1e-6);
+
+        const zoomOutEnabled = findAriaButton('Zoom out time axis');
+        assert.equal(Boolean(reactProps(zoomOutEnabled).disabled), false, 'Zoom out must be enabled once zoomed');
+        const boxRevealed = findButton(/^Box$/);
+        const panRevealed = findButton(/^Pan$/);
+        assert.ok(boxRevealed, 'Box button must appear after zooming');
+        assert.ok(panRevealed, 'Pan button must appear after zooming');
+        assert.ok(findButton(/^Reset$/), 'Reset button must appear after zooming');
+        assert.equal(boxRevealed.attributes.title, 'Drag on chart to zoom into selected time range');
+        assert.equal(panRevealed.attributes.title, 'Drag on chart to pan left/right across timeline');
+
+        // Switch to Pan mode -> cursor switches to grab, then click Zoom Out (-) -> unzooms, hides Box|Pan|Reset, resets mode to 'box'
+        await clickButton(/^Pan$/);
+        assert.equal(zoomRef.current.mode, 'pan');
+        assert.match(String(viewport.attributes.class || ''), /cursor-grab/);
+        await act(async () => {
+            await reactProps(findAriaButton('Zoom out time axis')).onClick({ preventDefault() {}, stopPropagation() {} });
+        });
+        assert.equal(zoomRef.current.isZoomed, false);
+        assert.equal(zoomRef.current.mode, 'box');
+        assert.equal(Boolean(reactProps(findAriaButton('Zoom out time axis')).disabled), true);
+        assert.equal(findButton(/^Box$/), null);
+        assert.equal(findButton(/^Pan$/), null);
+        assert.equal(findButton(/^Reset$/), null);
+        assert.match(String(viewport.attributes.class || ''), /cursor-crosshair/);
+
+        // 1. Wheel zoom in around cursor X anchor -> calls preventDefault(), zooms in, shows Box | Pan | Reset
+        let wheelDefaultPrevented = false;
+        await act(async () => {
+            viewport.dispatchEvent({
+                type: 'wheel',
+                cancelable: true,
+                deltaY: -120,
+                clientX: 198, // (198 - 56) / 568 = 0.25 anchor
+                clientY: 100,
+                preventDefault() { wheelDefaultPrevented = true; },
+            });
+        });
+        assert.equal(wheelDefaultPrevented, true, 'Wheel inside plot must call preventDefault()');
+        assert.equal(zoomRef.current.isZoomed, true);
+        assert.ok(findButton(/^Box$/), 'Box button must appear after wheel zooming');
+        assert.ok(findButton(/^Pan$/), 'Pan button must appear after wheel zooming');
+        assert.ok(findButton(/^Reset$/), 'Reset button must appear after zooming');
+        const spanAfterOneWheel = zoomRef.current.viewDomain[1] - zoomRef.current.viewDomain[0];
+        assert.ok(spanAfterOneWheel < 100);
+
+        // Repeated wheel zoom-in clamps at minSpan
+        for (let i = 0; i < 30; i += 1) {
+            await act(async () => {
+                viewport.dispatchEvent({
+                    type: 'wheel',
+                    cancelable: true,
+                    deltaY: -120,
+                    clientX: 340,
+                    clientY: 100,
+                    preventDefault() {},
+                });
+            });
+        }
+        const minSpan = resolveMinTimeSpan(0, 100);
+        assert.ok(Math.abs((zoomRef.current.viewDomain[1] - zoomRef.current.viewDomain[0]) - minSpan) < 1e-6);
+
+        // Switch to Pan, then Reset via Reset button -> hides controls and resets mode to 'box'
+        await clickButton(/^Pan$/);
+        assert.equal(zoomRef.current.mode, 'pan');
+        await clickButton(/^Reset$/);
+        assert.equal(zoomRef.current.isZoomed, false);
+        assert.equal(zoomRef.current.mode, 'box');
+        assert.equal(findButton(/^Box$/), null);
+        assert.equal(findButton(/^Pan$/), null);
+        assert.equal(findButton(/^Reset$/), null);
+
+        // Wheel zoom in once, switch to Pan, then wheel zoom out -> snaps back to unzoomed and resets mode to 'box'
+        await act(async () => {
+            viewport.dispatchEvent({
+                type: 'wheel',
+                cancelable: true,
+                deltaY: -120,
+                clientX: 340,
+                clientY: 100,
+                preventDefault() {},
+            });
+        });
+        assert.equal(zoomRef.current.isZoomed, true);
+        await clickButton(/^Pan$/);
+        assert.equal(zoomRef.current.mode, 'pan');
+        await act(async () => {
+            viewport.dispatchEvent({
+                type: 'wheel',
+                cancelable: true,
+                deltaY: 120,
+                clientX: 340,
+                clientY: 100,
+                preventDefault() {},
+            });
+        });
+        assert.equal(zoomRef.current.isZoomed, false);
+        assert.equal(zoomRef.current.mode, 'box');
+        assert.equal(findButton(/^Reset$/), null);
+
+        // setViewDomain(null) while zoomed in Pan mode also resets mode to 'box'
+        await act(async () => {
+            zoomRef.current.zoomIn();
+        });
+        await clickButton(/^Pan$/);
+        assert.equal(zoomRef.current.mode, 'pan');
+        await act(async () => {
+            zoomRef.current.setViewDomain(null);
+        });
+        assert.equal(zoomRef.current.isZoomed, false);
+        assert.equal(zoomRef.current.mode, 'box');
+
+        // 2. Box-select drag < 6px does not zoom
+        const vpProps = reactProps(viewport);
+        await act(async () => {
+            vpProps.onMouseDown({ button: 0, clientX: 200, clientY: 100, shiftKey: false, preventDefault() {} });
+        });
+        await act(async () => {
+            win.dispatchEvent({ type: 'mousemove', clientX: 203 });
+            win.dispatchEvent({ type: 'mouseup', clientX: 203 });
+        });
+        assert.equal(zoomRef.current.isZoomed, false);
+
+        // Box-select drag >= 6px draws [data-zoom-selection="true"] and zooms on mouseup
+        await act(async () => {
+            vpProps.onMouseDown({ button: 0, clientX: 56 + 142, clientY: 100, shiftKey: false, preventDefault() {} });
+        });
+        await act(async () => {
+            win.dispatchEvent({ type: 'mousemove', clientX: 56 + 426 });
+        });
+        const selOverlay = findElements(doc.body, (el) => el.attributes['data-zoom-selection'] === 'true')[0];
+        assert.ok(selOverlay, 'Expected [data-zoom-selection="true"] overlay while dragging');
+        await act(async () => {
+            win.dispatchEvent({ type: 'mouseup', clientX: 56 + 426 });
+        });
+        assert.equal(findElements(doc.body, (el) => el.attributes['data-zoom-selection'] === 'true').length, 0);
+        assert.equal(zoomRef.current.isZoomed, true);
+        assert.ok(Math.abs(zoomRef.current.viewDomain[0] - 25) < 1e-6);
+        assert.ok(Math.abs(zoomRef.current.viewDomain[1] - 75) < 1e-6);
+
+        // 3. Pan mode toggle + drag pan within [0, 100]
+        await clickButton(/^Pan$/);
+        const panBtn = findButton(/^Pan$/);
+        assert.equal(panBtn.attributes['aria-pressed'], 'true');
+        assert.match(String(viewport.attributes.class || ''), /cursor-grab/);
+        await act(async () => {
+            reactProps(viewport).onMouseDown({ button: 0, clientX: 300, clientY: 100, shiftKey: false, preventDefault() {} });
+        });
+        await act(async () => {
+            // Drag left by 20% of 568px -> shifts window right by +10s (from [25, 75] to [35, 85])
+            win.dispatchEvent({ type: 'mousemove', clientX: 300 - 568 * 0.2 });
+            win.dispatchEvent({ type: 'mouseup', clientX: 300 - 568 * 0.2 });
+        });
+        assert.ok(Math.abs(zoomRef.current.viewDomain[0] - 35) < 1e-4);
+        assert.ok(Math.abs(zoomRef.current.viewDomain[1] - 85) < 1e-4);
+
+        // 4. Switch back to Box mode and test Shift+drag pan
+        await clickButton(/^Box$/);
+        assert.equal(findButton(/^Box$/).attributes['aria-pressed'], 'true');
+        assert.match(String(viewport.attributes.class || ''), /cursor-crosshair/);
+        await act(async () => {
+            reactProps(viewport).onMouseDown({ button: 0, clientX: 300, clientY: 100, shiftKey: true, preventDefault() {} });
+        });
+        await act(async () => {
+            // Drag right by 20% of 568px -> shifts window left by -10s (from [35, 85] back to [25, 75])
+            win.dispatchEvent({ type: 'mousemove', clientX: 300 + 568 * 0.2 });
+            win.dispatchEvent({ type: 'mouseup', clientX: 300 + 568 * 0.2 });
+        });
+        assert.ok(Math.abs(zoomRef.current.viewDomain[0] - 25) < 1e-4);
+        assert.ok(Math.abs(zoomRef.current.viewDomain[1] - 75) < 1e-4);
+
+        // 5. Double-click while in Pan mode resets zoom and resets mode to 'box'
+        await clickButton(/^Pan$/);
+        assert.equal(zoomRef.current.mode, 'pan');
+        await act(async () => {
+            reactProps(viewport).onDoubleClick({});
+        });
+        assert.equal(zoomRef.current.isZoomed, false);
+        assert.equal(zoomRef.current.mode, 'box');
+        assert.equal(findButton(/^Box$/), null);
+        assert.equal(findButton(/^Pan$/), null);
+        assert.equal(findButton(/^Reset$/), null);
+    });
+});
+
+test('useTimeAxisZoomMap exposes zoomIn/zoomOut per chart and resets mode to box whenever unzoomed', async (t) => {
+    await withMountedDom(t, async () => Response.json({}), async ({ root }) => {
+        const ctrlRef = { current: null };
+
+        function MapHarness({ resetKey, fullDomain = [0, 100] }) {
+            const zoomMap = useTimeAxisZoomMap({ resetKey });
+            const ctrl = zoomMap.forChart('chart-a', { fullDomain });
+            React.useEffect(() => {
+                ctrlRef.current = ctrl;
+            });
+            return <div data-mode={ctrl.mode} data-zoomed={String(ctrl.isZoomed)} />;
+        }
+
+        await act(async () => {
+            root.render(<MapHarness resetKey="k1" />);
+        });
+        assert.equal(ctrlRef.current.isZoomed, false);
+        assert.equal(ctrlRef.current.mode, 'box');
+
+        // Calling setMode('pan') while unzoomed keeps mode as 'box'
+        await act(async () => {
+            ctrlRef.current.setMode('pan');
+        });
+        assert.equal(ctrlRef.current.mode, 'box');
+
+        // zoomIn zooms around center 0.5; switching to 'pan' works while zoomed
+        await act(async () => {
+            ctrlRef.current.zoomIn();
+        });
+        assert.equal(ctrlRef.current.isZoomed, true);
+        assert.ok(ctrlRef.current.viewDomain[0] > 0 && ctrlRef.current.viewDomain[1] < 100);
+        await act(async () => {
+            ctrlRef.current.setMode('pan');
+        });
+        assert.equal(ctrlRef.current.mode, 'pan');
+
+        // zoomOut back to full snaps to null and resets mode to 'box'
+        await act(async () => {
+            ctrlRef.current.zoomOut();
+        });
+        assert.equal(ctrlRef.current.isZoomed, false);
+        assert.equal(ctrlRef.current.mode, 'box');
+
+        // Shifting fullDomain out of range while zoomed in 'pan' must not resurrect 'pan' on next zoomIn
+        await act(async () => {
+            ctrlRef.current.zoomIn();
+        });
+        await act(async () => {
+            ctrlRef.current.setMode('pan');
+        });
+        assert.equal(ctrlRef.current.mode, 'pan');
+        await act(async () => {
+            root.render(<MapHarness resetKey="k1" fullDomain={[200, 300]} />);
+        });
+        assert.equal(ctrlRef.current.isZoomed, false);
+        assert.equal(ctrlRef.current.mode, 'box');
+        await act(async () => {
+            ctrlRef.current.zoomIn();
+        });
+        assert.equal(ctrlRef.current.isZoomed, true);
+        assert.equal(ctrlRef.current.mode, 'box');
+
+        // zoomIn -> pan -> resetKey change resets both viewDomain and mode
+        await act(async () => {
+            ctrlRef.current.setMode('pan');
+        });
+        assert.equal(ctrlRef.current.mode, 'pan');
+        await act(async () => {
+            root.render(<MapHarness resetKey="k2" />);
+        });
+        assert.equal(ctrlRef.current.isZoomed, false);
+        assert.equal(ctrlRef.current.mode, 'box');
+    });
+});
+
+test('DataTransferTab links NIXL Throughput and NIXL Latency charts in lockstep on zoom, pan, and reset', async (t) => {
+    const telemetry = makeRichTelemetry({
+        server_telemetry: {
+            ...makeRichTelemetry().server_telemetry,
+            topology_mode: 'disaggregated',
+        },
+        forensics: {
+            ...makeRichTelemetry().forensics,
+            schema_version: 11,
+            nixl_bandwidth: {
+                available: true,
+                bw_unit: 'Gb/s',
+                status: 'healthy',
+                severity: 'healthy',
+                summary: {
+                    agg_bw_mean_gbps: 15,
+                    effective_bw_gbps: 18,
+                    latency_p50_ms: 1.4,
+                    latency_p99_ms: 3.1,
+                },
+                series: [
+                    { t: 0, agg_bw_gbps: 12, effective_bw_gbps: 14, latency_p50_ms: 1.1, latency_p99_ms: 2.0 },
+                    { t: 10, agg_bw_gbps: 18, effective_bw_gbps: 19, latency_p50_ms: 1.3, latency_p99_ms: 2.4 },
+                    { t: 20, agg_bw_gbps: 24, effective_bw_gbps: 25, latency_p50_ms: 1.5, latency_p99_ms: 2.9 },
+                    { t: 30, agg_bw_gbps: 20, effective_bw_gbps: 21, latency_p50_ms: 1.2, latency_p99_ms: 2.3 },
+                    { t: 40, agg_bw_gbps: 15, effective_bw_gbps: 16, latency_p50_ms: 1.0, latency_p99_ms: 1.9 },
+                ],
+                coupling_buckets: [
+                    { bucket_index: 0, label: '10–15 Gb/s', bw_mean_gbps: 12, latency_p50_ms: 1.1, latency_p99_ms: 2.0, sample_count: 4 },
+                ],
+                per_pod: {
+                    available: true,
+                    pods: [
+                        { pod: 'decode-0', role: 'decode', mean_gbps: 8.2, peak_gbps: 12.1, share_pct: 57.5 },
+                        { pod: 'decode-1', role: 'decode', mean_gbps: 5.8, peak_gbps: 9.4, share_pct: 42.5 },
+                    ],
+                },
+            },
+        },
+    });
+
+    await withMountedDom(t, async () => Response.json({}), async ({ root, doc }) => {
+        const origCreateElement = doc.createElement.bind(doc);
+        doc.createElement = (tag) => {
+            const node = origCreateElement(tag);
+            node.getBoundingClientRect = () => ({ top: 0, left: 0, width: 0, height: 0, right: 0, bottom: 0 });
+            return node;
+        };
+        await act(async () => {
+            root.render(<DataTransferTab task={makeRichTask()} telemetry={telemetry} />);
+        });
+
+        // Both NIXL charts initially render Zoom In (+) enabled and Zoom Out (-) disabled, with Box/Pan/Reset hidden
+        const zoomInButtons = findElements(doc.body, (el) => el.tagName === 'BUTTON' && el.attributes['aria-label'] === 'Zoom in time axis');
+        const zoomOutButtons = findElements(doc.body, (el) => el.tagName === 'BUTTON' && el.attributes['aria-label'] === 'Zoom out time axis');
+        assert.ok(zoomInButtons.length >= 2, 'Expected Zoom in buttons for both NIXL charts');
+        assert.ok(zoomOutButtons.length >= 2, 'Expected Zoom out buttons for both NIXL charts');
+        for (const btn of zoomOutButtons) {
+            assert.equal(Boolean(reactProps(btn).disabled), true, 'Zoom out must be disabled when unzoomed');
+        }
+        assert.equal(findElements(doc.body, (el) => el.tagName === 'BUTTON' && el.textContent.trim() === 'Box').length, 0);
+        assert.equal(findElements(doc.body, (el) => el.tagName === 'BUTTON' && el.textContent.trim() === 'Pan').length, 0);
+        assert.equal(findElements(doc.body, (el) => el.tagName === 'BUTTON' && el.textContent.trim() === 'Reset').length, 0);
+
+        const viewports = findElements(doc.body, (el) => String(el.attributes.class || '').includes('select-none'));
+        assert.ok(viewports.length >= 2, 'Expected TimeAxisZoomViewport for both NIXL charts');
+        for (const vp of viewports) {
+            vp.getBoundingClientRect = () => ({ top: 0, left: 0, width: 640, height: 320, right: 640, bottom: 320 });
+        }
+
+        // Click Zoom In (+) on the first NIXL chart -> BOTH NIXL charts enable Zoom Out (-) and show Box | Pan | Reset in lockstep
+        await act(async () => {
+            await reactProps(zoomInButtons[0]).onClick({ preventDefault() {}, stopPropagation() {} });
+        });
+        const boxButtons = findElements(doc.body, (el) => el.tagName === 'BUTTON' && el.textContent.trim() === 'Box');
+        const panButtons = findElements(doc.body, (el) => el.tagName === 'BUTTON' && el.textContent.trim() === 'Pan');
+        const resetButtons = findElements(doc.body, (el) => el.tagName === 'BUTTON' && el.textContent.trim() === 'Reset');
+        assert.equal(boxButtons.length, 2, 'Zooming one NIXL chart must reveal Box on both');
+        assert.equal(panButtons.length, 2, 'Zooming one NIXL chart must reveal Pan on both');
+        assert.equal(resetButtons.length, 2, 'Zooming one NIXL chart must reveal Reset on both');
+
+        // Clicking Reset on the second NIXL chart resets both and hides Box | Pan | Reset
+        await act(async () => {
+            await reactProps(resetButtons[1]).onClick({ preventDefault() {}, stopPropagation() {} });
+        });
+        assert.equal(findElements(doc.body, (el) => el.tagName === 'BUTTON' && el.textContent.trim() === 'Reset').length, 0, 'Resetting paired NIXL chart must clear both');
+        assert.equal(findElements(doc.body, (el) => el.tagName === 'BUTTON' && el.textContent.trim() === 'Box').length, 0);
+
+        // Wheel-zoom the first NIXL chart -> BOTH show Reset, then clicking Zoom Out (-) on the second resets both
+        await act(async () => {
+            viewports[0].dispatchEvent({
+                type: 'wheel',
+                cancelable: true,
+                deltaY: -120,
+                clientX: 300,
+                clientY: 100,
+                preventDefault() {},
+            });
+        });
+        assert.equal(findElements(doc.body, (el) => el.tagName === 'BUTTON' && el.textContent.trim() === 'Reset').length, 2);
+        const zoomOutAfterWheel = findElements(doc.body, (el) => el.tagName === 'BUTTON' && el.attributes['aria-label'] === 'Zoom out time axis');
+        await act(async () => {
+            await reactProps(zoomOutAfterWheel[1]).onClick({ preventDefault() {}, stopPropagation() {} });
+        });
+        assert.equal(findElements(doc.body, (el) => el.tagName === 'BUTTON' && el.textContent.trim() === 'Reset').length, 0, 'Zooming out paired NIXL chart must clear both');
+    });
+});
+
+test('LatencyHeatmap and SlotSwimlaneChart update on zoom/reset and drag-release does not toggle SlotSwimlaneChart session selection', async (t) => {
+    const heatmapPoints = [
+        { t: 0, seq: 128, ms: 100 },
+        { t: 25, seq: 256, ms: 140 },
+        { t: 50, seq: 384, ms: 180 },
+        { t: 75, seq: 512, ms: 210 },
+        { t: 100, seq: 256, ms: 120 },
+    ];
+
+    await withMountedDom(t, async () => Response.json({}), async ({ root, doc, findButton, clickButton }) => {
+        await act(async () => {
+            root.render(
+                <LatencyHeatmap
+                    title="TTFT Heatmap"
+                    data={{ points: heatmapPoints, duration_seconds: 100 }}
+                    metric="ttft_ms"
+                />,
+            );
+        });
+        const viewport = findElements(
+            doc.body,
+            (el) => el.tagName === 'DIV' && typeof reactProps(el).onMouseDown === 'function' && typeof reactProps(el).onDoubleClick === 'function',
+        )[0];
+        assert.ok(viewport, 'Expected TimeAxisZoomViewport in LatencyHeatmap');
+        assert.equal(findButton(/^Reset$/), null);
+
+        await act(async () => {
+            viewport.dispatchEvent({
+                type: 'wheel',
+                cancelable: true,
+                deltaY: -120,
+                clientX: 300,
+                clientY: 100,
+                preventDefault() {},
+            });
+        });
+        assert.ok(findButton(/^Reset$/), 'Expected Reset button after zooming LatencyHeatmap');
+        await clickButton(/^Reset$/);
+        assert.equal(findButton(/^Reset$/), null);
+    });
+});
+
+test('SlotSwimlaneChart updates on zoom/reset and box-select drag-release does not toggle session selection', async (t) => {
+    // SlotSwimlaneChart inside RequestsTab: box-select drag release must NOT toggle session selection
+    const requestsTelemetry = {
+        telemetry_scope: 'full',
+        forensics: {
+            telemetry_scope: 'full',
+        },
+        client_series: {
+            duration_seconds: 100,
+            buckets: [],
+            slot_lanes: {
+                items: [
+                    { slot: 0, session_id: 'sess-a', start_s: 0, end_s: 20, tier: 'hot', cache_hit_pct: 90, isl: 128, osl: 64 },
+                    { slot: 1, session_id: 'sess-b', start_s: 30, end_s: 60, tier: 'warm', cache_hit_pct: 40, isl: 256, osl: 128 },
+                    { slot: 0, session_id: 'sess-c', start_s: 70, end_s: 100, tier: 'cold', cache_hit_pct: 0, isl: 512, osl: 64 },
+                ],
+            },
+        },
+    };
+
+    await withMountedDom(t, async () => Response.json({}), async ({ root, doc, win, findButton, clickButton }) => {
+        await act(async () => {
+            root.render(<RequestsTab task={makeRichTask()} telemetry={requestsTelemetry} />);
+        });
+        const viewport = findElements(
+            doc.body,
+            (el) => el.tagName === 'DIV' && typeof reactProps(el).onMouseDown === 'function' && typeof reactProps(el).onDoubleClick === 'function',
+        )[0];
+        assert.ok(viewport, 'Expected TimeAxisZoomViewport in SlotSwimlaneChart');
+
+        // Box-select drag across plot
+        await act(async () => {
+            reactProps(viewport).onMouseDown({ button: 0, clientX: 100, clientY: 100, shiftKey: false, preventDefault() {} });
+        });
+        await act(async () => {
+            win.dispatchEvent({ type: 'mousemove', clientX: 400 });
+            win.dispatchEvent({ type: 'mouseup', clientX: 400 });
+        });
+        assert.ok(findButton(/^Reset$/), 'Expected SlotSwimlaneChart to zoom on box-select drag');
+
+        // Simulate synthetic click firing on a bar right after drag release: must be suppressed
+        const bars = findElements(doc.body, (el) => el.tagName === 'RECT' && reactProps(el).onClick);
+        if (bars.length > 0) {
+            await act(async () => {
+                reactProps(bars[0]).onClick({ stopPropagation() {} });
+            });
+            assert.equal(findButton(/Clear session/i), null, 'Drag release must not accidentally select a session');
+        }
+        await clickButton(/^Reset$/);
+        assert.equal(findButton(/^Reset$/), null);
+    });
+});
+
+test('Non-time categorical/histogram charts render zero TimeAxisZoomControls and SSR across all tabs succeeds cleanly', () => {
+    const telemetry = {
+        telemetry_scope: 'full',
+        forensics: { telemetry_scope: 'full', findings: [], timeline_buckets: [] },
+        client_series: {
+            duration_seconds: 60,
+            buckets: [],
+            isl_histogram: [{ bin: '0-128', count: 10 }, { bin: '128-256', count: 5 }],
+            osl_histogram: [{ bin: '0-64', count: 8 }, { bin: '64-128', count: 7 }],
+        },
+        kv_transfer: {
+            nixl_available: false,
+            coupling_buckets: [{ bucket: '0-1', count: 4 }],
+            per_pod: [{ pod: 'decode-0', bandwidth_gbps: 12 }],
+        },
+        server_telemetry: { available: true, status: 'available', topology_mode: 'aggregated' },
+    };
+
+    const htmls = [
+        renderToStaticMarkup(<OverviewTab task={makeRichTask()} telemetry={telemetry} />),
+        renderToStaticMarkup(<BottlenecksTab task={makeRichTask()} telemetry={telemetry} />),
+        renderToStaticMarkup(<DataTransferTab task={makeRichTask()} telemetry={telemetry} />),
+        renderToStaticMarkup(<HardwareTab task={makeRichTask()} telemetry={telemetry} />),
+        renderToStaticMarkup(<ServingTab task={makeRichTask()} telemetry={telemetry} />),
+        renderToStaticMarkup(<RequestsTab task={makeRichTask()} telemetry={telemetry} />),
+        renderToStaticMarkup(<SystemTab task={makeRichTask()} telemetry={telemetry} />),
+        renderToStaticMarkup(<WorkloadTab task={makeRichTask()} telemetry={telemetry} />),
+        renderToStaticMarkup(<LatencyMetricTimeline title="Empty" data={[]} metric="ttft_ms" />),
+    ];
+
+    for (const html of htmls) {
+        assert.ok(typeof html === 'string' && html.length > 0);
+        // With zero time-series points in this fixture, zero TimeAxisZoomControls should render
+        assert.doesNotMatch(html, /Time axis zoom mode/);
+        assert.doesNotMatch(html, /Zoom in time axis/);
+        assert.doesNotMatch(html, /Zoom out time axis/);
+    }
+});
+
+test('TTFT Stage Decomposition MsStackTooltip swatches, opacity, and order match Bar and ChartLegend in both Light and Dark Mode (t169)', async (t) => {
+    const base = makeRichTelemetry();
+    const pdTelemetry = {
+        ...base,
+        forensics: {
+            ...base.forensics,
+            stage_latency_breakdown: {
+                available: true,
+                decomposition_version: 2,
+                is_role_separated_pd: true,
+                primary_slice: 'mean',
+                source: 'server_telemetry',
+                has_kv_transfer_series: true,
+                has_decode_ttft_step_series: true,
+                mean: {
+                    available: true,
+                    additive: true,
+                    epp_scheduling_ms: 4.0,
+                    queue_time_ms: 12.0,
+                    prefill_time_ms: 420.0,
+                    kv_transfer_ms: 390.0,
+                    decode_ttft_step_ms: 85.0,
+                    gateway_overhead_ms: 25.0,
+                    decode_time_ms: 4500.0,
+                    client_ttft_ms: 936.0,
+                    ttft_stage_ms: 936.0,
+                    total_stage_ms: 5436.0,
+                },
+                series: [
+                    { t: 5, epp_sched_ms: 4.0, queue_ms: 12.0, prefill_ms: 420.0, kv_transfer_ms: 390.0, decode_ttft_step_ms: 85.0, decode_ms: 4500.0 },
+                ],
+            },
+            ttft_decomposition: {
+                available: true,
+                decomposition_version: 2,
+                is_role_separated_pd: true,
+                source: 'server_telemetry',
+                mean: {
+                    available: true,
+                    additive: true,
+                    epp_scheduling_ms: 4.0,
+                    queue_ms: 12.0,
+                    prefill_ms: 420.0,
+                    kv_transfer_ms: 390.0,
+                    decode_ttft_step_ms: 85.0,
+                    gateway_overhead_ms: 25.0,
+                    client_ttft_ms: 936.0,
+                },
+            },
+        },
+        server_telemetry: {
+            ...base.server_telemetry,
+            metric_sources: { vllm_stage_latencies: 'role_separated' },
+        },
+    };
+
+    const normalizeColor = (value) => {
+        if (!value) return '';
+        const str = String(value).trim().toLowerCase();
+        const rgbMatch = /^rgb\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)\s*\)$/.exec(str);
+        if (rgbMatch) {
+            return rgbTripleToHex([Number(rgbMatch[1]), Number(rgbMatch[2]), Number(rgbMatch[3])]).toLowerCase();
+        }
+        return str;
+    };
+
+    await withMountedDom(t, async () => Response.json({}), async ({ root, doc }) => {
+        const extractRenderedSwatches = async (element) => {
+            await act(async () => {
+                root.render(element);
+            });
+            const swatchNodes = findElements(
+                doc.body,
+                (el) => el.tagName === 'SPAN' && Boolean(el.style?.backgroundColor),
+            );
+            return swatchNodes.map((swatch) => {
+                const labelEl = swatch.parentNode?.childNodes?.find((node) => node !== swatch);
+                const opacityVal = swatch.style.opacity === '' || swatch.style.opacity === undefined
+                    ? 1
+                    : Number(swatch.style.opacity);
+                return {
+                    label: (labelEl?.textContent || swatch.parentNode?.textContent || '').trim(),
+                    backgroundColor: normalizeColor(swatch.style.backgroundColor),
+                    opacity: opacityVal,
+                };
+            });
+        };
+
+        const verifyMode = async (mode, expectedPalette, expectedGatewayOpacity) => {
+            doc.documentElement.classList = {
+                contains: (cls) => mode === 'dark' && cls === 'dark',
+            };
+            let capturedTree = null;
+            function CaptureServing() {
+                capturedTree = ServingTab({ task: makeRichTask(), telemetry: pdTelemetry, onSelectTab: () => {} });
+                return null;
+            }
+            renderToStaticMarkup(<CaptureServing />);
+
+            const ttftCard = findElement(
+                capturedTree,
+                (n) => n.type === ChartContainer && n.props?.title === 'TTFT Stage Decomposition',
+            );
+            assert.ok(ttftCard, `Expected TTFT Stage Decomposition ChartContainer in ${mode} mode`);
+
+            const ttftBarChart = findElement(ttftCard, (n) => n.type === BarChart && n.props?.layout === 'vertical');
+            assert.ok(ttftBarChart, `Expected horizontal stacked BarChart in ${mode} mode`);
+            const meanRow = ttftBarChart.props.data[0];
+
+            const bars = findAllElements(ttftBarChart, (n) => n.type === Bar);
+            assert.equal(bars.length, 6);
+            const barSpecs = bars.map((bar, idx) => ({
+                dataKey: bar.props.dataKey,
+                label: bar.props.name,
+                color: normalizeColor(bar.props.fill),
+                opacity: bar.props.fillOpacity ?? 1,
+                expectedPaletteColor: normalizeColor(expectedPalette.extended[idx % expectedPalette.extended.length]),
+            }));
+            for (const spec of barSpecs) {
+                assert.equal(spec.color, spec.expectedPaletteColor, `Bar ${spec.dataKey} color mismatch in ${mode} mode`);
+            }
+            assert.equal(barSpecs[barSpecs.length - 1].dataKey, 'gateway_overhead_ms');
+            assert.equal(barSpecs[barSpecs.length - 1].opacity, expectedGatewayOpacity);
+
+            const legendNode = findElement(ttftCard, (n) => n.type === ChartLegend);
+            assert.ok(legendNode, `Expected ChartLegend in ${mode} mode`);
+            const legendSwatches = await extractRenderedSwatches(legendNode);
+            assert.deepEqual(
+                legendSwatches,
+                barSpecs.map(({ label, color, opacity }) => ({ label, backgroundColor: color, opacity })),
+                `ChartLegend swatches must match Bar fill/fillOpacity/order in ${mode} mode`,
+            );
+
+            // Simulate Recharts Bar tooltip payload: omits fillOpacity, shuffles order, and passes stale/wrong color
+            const ttftTooltip = findElement(ttftBarChart, (n) => n.type === Tooltip);
+            assert.ok(ttftTooltip, `Expected Tooltip in ${mode} mode`);
+            const staleColor = buildHexColor('123456');
+            const shuffledRechartsPayload = [...bars].reverse().map((bar) => ({
+                dataKey: bar.props.dataKey,
+                name: bar.props.name,
+                value: meanRow[bar.props.dataKey],
+                color: staleColor,
+                payload: meanRow,
+            }));
+            const tooltipElement = React.cloneElement(ttftTooltip.props.content, {
+                active: true,
+                label: 'Mean',
+                payload: shuffledRechartsPayload,
+            });
+            const tooltipSwatches = await extractRenderedSwatches(tooltipElement);
+            assert.deepEqual(
+                tooltipSwatches,
+                legendSwatches,
+                `MsStackTooltip swatches, opacity, and stage order must match ChartLegend and Bar 100% in ${mode} mode`,
+            );
+
+            // Backward-compatibility check when barDefs is omitted: falls back to item.fill ?? item.color and item.fillOpacity ?? TTFT_BAR_OPACITY_BY_KEY
+            const fallbackElement = React.cloneElement(ttftTooltip.props.content, {
+                barDefs: undefined,
+                active: true,
+                label: 'Mean',
+                payload: [
+                    {
+                        dataKey: 'gateway_overhead_ms',
+                        name: 'Gateway & Routing Overhead',
+                        value: meanRow.gateway_overhead_ms,
+                        fill: barSpecs[barSpecs.length - 1].color,
+                        color: staleColor,
+                        payload: meanRow,
+                    },
+                ],
+            });
+            const fallbackSwatches = await extractRenderedSwatches(fallbackElement);
+            assert.deepEqual(fallbackSwatches, [
+                {
+                    label: 'Gateway & Routing Overhead',
+                    backgroundColor: barSpecs[barSpecs.length - 1].color,
+                    opacity: 0.45,
+                },
+            ]);
+        };
+
+        await verifyMode('light', SIMULATION_LIGHT_CHART_PALETTE, 1);
+        await verifyMode('dark', SIMULATION_DARK_CHART_PALETTE, 0.45);
+    });
+});
+
+test('t172: ServingTab #s-saturation renders Peak Running KPI, conditional Avg Active/Waiting, Peak Source split, and heals legacy fractional buckets', () => {
+    const engineLeakRe = /vllm:|sglang:|trtllm:|--kv-cache-metrics-sample|\bvllm\b/i;
+
+    // 1. v14 payload with burst_reconciled, counter_reconciled, gauge, and EPP running_mean
+    const v14Telemetry = makeRichTelemetry({
+        forensics: {
+            ...makeRichTelemetry().forensics,
+            timeline_buckets: [
+                { bucket_index: 0, start_seconds: 0, end_seconds: 75, role: 'epp', state: 'healthy', running: 0.72, running_mean: 0.72, waiting: 0, waiting_mean: 0, running_source: 'router_metric' },
+                { bucket_index: 0, start_seconds: 0, end_seconds: 75, role: 'prefill', state: 'healthy', running: 4, running_mean: 0.04, waiting: 0, waiting_mean: 0, running_source: 'burst_reconciled', kv_cache_pct: 12 },
+                { bucket_index: 1, start_seconds: 75, end_seconds: 150, role: 'prefill', state: 'healthy', running: 1, running_mean: 0.03, waiting: 0, waiting_mean: 0, running_source: 'counter_reconciled', kv_cache_pct: 10 },
+                { bucket_index: 0, start_seconds: 0, end_seconds: 75, role: 'decode', state: 'queueing', running: 8, running_mean: 6.2, waiting: 1, waiting_mean: 0.11, running_source: 'gauge', kv_cache_pct: 64 },
+                { bucket_index: 1, start_seconds: 75, end_seconds: 150, role: 'decode', state: 'healthy', running: 6, running_mean: 5.97, waiting: 0, waiting_mean: 0, running_source: 'gauge', kv_cache_pct: 60 },
+            ],
+        },
+    });
+    let v14Tree = null;
+    function CaptureV14() {
+        v14Tree = ServingTab({ task: makeRichTask(), telemetry: v14Telemetry, onSelectTab: () => {} });
+        return v14Tree;
+    }
+    const v14Html = renderToStaticMarkup(<CaptureV14 />);
+    assert.match(v14Html, /Peak Running:.*?4 reqs/);
+    assert.match(v14Html, /Peak Running:.*?8 reqs/);
+    assert.match(v14Html, /Peak Waiting:.*?1 reqs/);
+    assert.match(v14Html, /Mean EPP load: 0\.72/);
+    assert.match(v14Html, /aria-label="Prefill Role peak running help"/);
+    assert.match(v14Html, /aria-label="Decode Role peak running help"/);
+
+    // Peak Running HelpTooltip prose stays engine-agnostic while formula cites PromQL metrics
+    const peakRunTip = findAllElements(
+        v14Tree,
+        (n) => typeof n.props?.label === 'string' && n.props.label.includes('peak running help'),
+    );
+    assert.equal(peakRunTip.length, 2);
+    for (const tip of peakRunTip) {
+        const body = renderToStaticMarkup(tip);
+        for (const extracted of extractTooltipElements(body)) {
+            assert.doesNotMatch(extracted.proseText, engineLeakRe);
+        }
+        assert.doesNotMatch(tip.props.formula || '', /sglang:|trtllm:|--kv-cache-metrics-sample/i);
+        assert.match(tip.props.formula || '', /vllm:num_requests_running/);
+        assert.match(tip.props.formula || '', /vllm:request_success_total/);
+    }
+
+    const charts = findAllElements(v14Tree, (n) => n.type === ComposedChart);
+    assert.equal(charts.length, 2);
+    const prefillTooltip = findElement(charts[0], (n) => n.type === Tooltip);
+    const prefillB0Tip = renderToStaticMarkup(
+        prefillTooltip.props.content.type({
+            active: true,
+            label: charts[0].props.data[0].t,
+            payload: [{ dataKey: 'running', payload: charts[0].props.data[0] }],
+        }),
+    );
+    assert.match(prefillB0Tip, /Peak Running/);
+    assert.match(prefillB0Tip, />4</);
+    assert.match(prefillB0Tip, /Avg Active/);
+    assert.match(prefillB0Tip, />0\.04</);
+    assert.match(prefillB0Tip, /Peak Source/);
+    assert.match(prefillB0Tip, /Arrival burst × server duration/);
+    assert.doesNotMatch(prefillB0Tip, /Avg Waiting/);
+
+    const prefillB1Tip = renderToStaticMarkup(
+        prefillTooltip.props.content.type({
+            active: true,
+            label: charts[0].props.data[1].t,
+            payload: [{ dataKey: 'running', payload: charts[0].props.data[1] }],
+        }),
+    );
+    assert.match(prefillB1Tip, /Server counter lower bound/);
+
+    const decodeTooltip = findElement(charts[1], (n) => n.type === Tooltip);
+    const decodeB0Tip = renderToStaticMarkup(
+        decodeTooltip.props.content.type({
+            active: true,
+            label: charts[1].props.data[0].t,
+            payload: [{ dataKey: 'running', payload: charts[1].props.data[0] }],
+        }),
+    );
+    assert.match(decodeB0Tip, /Avg Active/);
+    assert.match(decodeB0Tip, />6\.20</);
+    assert.match(decodeB0Tip, /Avg Waiting/);
+    assert.match(decodeB0Tip, />0\.11</);
+    assert.doesNotMatch(decodeB0Tip, /Peak Source/);
+
+    // Small diff (< 0.05) hides Avg Active
+    const decodeB1Tip = renderToStaticMarkup(
+        decodeTooltip.props.content.type({
+            active: true,
+            label: charts[1].props.data[1].t,
+            payload: [{ dataKey: 'running', payload: charts[1].props.data[1] }],
+        }),
+    );
+    assert.doesNotMatch(decodeB1Tip, /Avg Active/);
+
+    // 2. Legacy v13 unversioned dual-fractional self-healing (running=0.11, waiting=0.11) + non-outage error healing
+    const legacyTelemetry = makeRichTelemetry({
+        forensics: {
+            ...makeRichTelemetry().forensics,
+            timeline_buckets: [
+                { bucket_index: 0, start_seconds: 0, end_seconds: 75, role: 'epp', state: 'healthy', running: 0.64, waiting: 0 },
+                { bucket_index: 0, start_seconds: 0, end_seconds: 75, role: 'prefill', state: 'error', running: 0.11, waiting: 0.11, kv_cache_pct: 14, failed_requests: 1, total_requests: 50 },
+            ],
+        },
+        client_series: {
+            ...makeRichTelemetry().client_series,
+            windows: {
+                full: { total_requests: 100, successful_requests: 99, failed_requests: 1, error_rate_pct: 1 },
+            },
+        },
+    });
+    let legacyTree = null;
+    function CaptureLegacy() {
+        legacyTree = ServingTab({ task: makeRichTask(), telemetry: legacyTelemetry, onSelectTab: () => {} });
+        return legacyTree;
+    }
+    const legacyHtml = renderToStaticMarkup(<CaptureLegacy />);
+    assert.match(legacyHtml, /Mean EPP load: 0\.64/);
+    assert.match(legacyHtml, /Peak Running:.*?1 reqs/);
+    assert.match(legacyHtml, /Peak Waiting:.*?1 reqs/);
+    const legacyChart = findElement(legacyTree, (n) => n.type === ComposedChart);
+    const healedPt = legacyChart.props.data[0];
+    assert.equal(healedPt.running, 1);
+    assert.equal(healedPt.running_mean, 0.11);
+    assert.equal(healedPt.running_source, 'legacy_healed');
+    assert.equal(healedPt.waiting, 1);
+    assert.equal(healedPt.waiting_mean, 0.11);
+    assert.equal(healedPt.status, 'queueing');
+
+    const legacyTooltip = findElement(legacyChart, (n) => n.type === Tooltip);
+    const healedTip = renderToStaticMarkup(
+        legacyTooltip.props.content.type({
+            active: true,
+            label: healedPt.t,
+            payload: [{ dataKey: 'running', payload: healedPt }],
+        }),
+    );
+    assert.match(healedTip, /Peak Running/);
+    assert.match(healedTip, /Avg Active/);
+    assert.match(healedTip, /Avg Waiting/);
+    assert.match(healedTip, />0\.11</);
+    assert.doesNotMatch(healedTip, /Peak Source/);
+});
+
+test('t171: 9-color dark extended palette, v17 8-stage epp_bounded swatch parity (Light & Dark), and v16 7-stage unbounded_residual caveat + Dominant badge', async (t) => {
+    // 1. Dark extended palette has 9 distinct colors while preserving CHART_SERIES (5)
+    assert.equal(CHART_SERIES.length, 5);
+    assert.deepEqual(SIMULATION_DARK_CHART_PALETTE.series, CHART_SERIES);
+    assert.equal(SIMULATION_DARK_CHART_PALETTE.extended.length, 9);
+    assert.equal(new Set(SIMULATION_DARK_CHART_PALETTE.extended.map((c) => c.toLowerCase())).size, 9);
+    assert.deepEqual(
+        SIMULATION_DARK_CHART_PALETTE.extended.slice(5).map((c) => c.toLowerCase()),
+        [
+            buildHexColor('14b8a6'),
+            buildHexColor('818cf8'),
+            buildHexColor('f97316'),
+            buildHexColor('94a3b8'),
+        ],
+    );
+
+    const base = makeRichTelemetry();
+    const v17Telemetry = {
+        ...base,
+        forensics: {
+            ...base.forensics,
+            stage_latency_breakdown: {
+                available: true,
+                decomposition_version: 3,
+                gateway_attribution_mode: 'epp_bounded',
+                epp_stage_source: 'epp_processing',
+                window_alignment: 'prometheus_counter_delta',
+                is_role_separated_pd: true,
+                primary_slice: 'mean',
+                dominant_e2e_stage: 'gateway_overhead',
+                source: 'server_telemetry',
+                has_kv_transfer_series: true,
+                has_decode_ttft_step_series: true,
+                mean: {
+                    available: true,
+                    additive: true,
+                    epp_stage_source: 'epp_processing',
+                    gateway_attribution_mode: 'epp_bounded',
+                    epp_processing_ms: 14.4,
+                    epp_scheduling_ms: 0.214,
+                    epp_render_ms: 12.42,
+                    queue_time_ms: 0.015,
+                    prefill_time_ms: 75.85,
+                    prefill_api_overhead_ms: 14.195,
+                    prefill_ipc_parse_ms: 11.605,
+                    prefill_http_asgi_ms: 2.59,
+                    in_cluster_routing_ms: 6.95,
+                    kv_transfer_ms: 16.08,
+                    decode_ttft_step_ms: 63.3,
+                    decode_queue_ms: 37.76,
+                    decode_prefill_ms: 24.57,
+                    nixl_post_ms: 0.32,
+                    gateway_overhead_ms: 118.649,
+                    decode_time_ms: 310.0,
+                    client_ttft_ms: 309.439,
+                    ttft_stage_ms: 309.439,
+                    total_stage_ms: 619.439,
+                    share_of_e2e_pct: {
+                        epp_processing: 2.3,
+                        epp_scheduling: null,
+                        queue_time: 0.0,
+                        prefill_time: 12.2,
+                        prefill_api_overhead: 2.3,
+                        in_cluster_routing: 1.1,
+                        kv_transfer: 2.6,
+                        decode_ttft_step: 10.2,
+                        gateway_overhead: 19.2,
+                        decode_time: 50.0,
+                    },
+                    share_of_ttft_pct: {
+                        epp_processing: 4.7,
+                        epp_scheduling: null,
+                        queue_time: 0.0,
+                        prefill_time: 24.5,
+                        prefill_api_overhead: 4.6,
+                        in_cluster_routing: 2.2,
+                        kv_transfer: 5.2,
+                        decode_ttft_step: 20.5,
+                        gateway_overhead: 38.3,
+                    },
+                },
+                series: [
+                    { t: 5, epp_sched_ms: 0.214, queue_ms: 0.015, prefill_ms: 75.85, kv_transfer_ms: 16.08, decode_ttft_step_ms: 63.3, decode_ms: 310 },
+                ],
+            },
+            ttft_decomposition: {
+                available: true,
+                decomposition_version: 3,
+                gateway_attribution_mode: 'epp_bounded',
+                epp_stage_source: 'epp_processing',
+                window_alignment: 'prometheus_counter_delta',
+                is_role_separated_pd: true,
+                source: 'server_telemetry',
+                mean: {
+                    available: true,
+                    additive: true,
+                    epp_stage_source: 'epp_processing',
+                    gateway_attribution_mode: 'epp_bounded',
+                    epp_processing_ms: 14.4,
+                    epp_scheduling_ms: 0.214,
+                    epp_render_ms: 12.42,
+                    queue_ms: 0.015,
+                    prefill_ms: 75.85,
+                    prefill_api_overhead_ms: 14.195,
+                    prefill_ipc_parse_ms: 11.605,
+                    prefill_http_asgi_ms: 2.59,
+                    in_cluster_routing_ms: 6.95,
+                    kv_transfer_ms: 16.08,
+                    decode_ttft_step_ms: 63.3,
+                    decode_queue_ms: 37.76,
+                    decode_prefill_ms: 24.57,
+                    nixl_post_ms: 0.32,
+                    gateway_overhead_ms: 118.649,
+                    client_ttft_ms: 309.439,
+                },
+                marginal_quantiles: [
+                    { id: 'client_ttft', label: 'Client TTFT', conditional_offload: false, min_ms: 42, p50_ms: 265, mean_ms: 309.44, p90_ms: 480, p99_ms: 690, max_ms: 910 },
+                    { id: 'epp_ttft', label: 'EPP Request TTFT', conditional_offload: false, min_ms: null, p50_ms: 175, mean_ms: 190.79, p90_ms: 290, p99_ms: 410, max_ms: null },
+                    { id: 'epp_processing', label: 'EPP Processing', conditional_offload: false, min_ms: null, p50_ms: 12, mean_ms: 14.4, p90_ms: 22, p99_ms: 34, max_ms: null },
+                    { id: 'prefill_pod_http', label: 'Prefill Pod HTTP', conditional_offload: false, min_ms: null, p50_ms: 85, mean_ms: 90.06, p90_ms: 135, p99_ms: 195, max_ms: null },
+                ],
+            },
+        },
+        server_telemetry: {
+            ...base.server_telemetry,
+            metric_sources: { vllm_stage_latencies: 'role_separated' },
+        },
+    };
+
+    const normalizeColor = (value) => {
+        if (!value) return '';
+        const str = String(value).trim().toLowerCase();
+        const rgbMatch = /^rgb\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)\s*\)$/.exec(str);
+        if (rgbMatch) {
+            return rgbTripleToHex([Number(rgbMatch[1]), Number(rgbMatch[2]), Number(rgbMatch[3])]).toLowerCase();
+        }
+        return str;
+    };
+
+    await withMountedDom(t, async () => Response.json({}), async ({ root, doc }) => {
+        const extractSwatches = async (element) => {
+            await act(async () => {
+                root.render(element);
+            });
+            return findElements(doc.body, (el) => el.tagName === 'SPAN' && Boolean(el.style?.backgroundColor)).map((swatch) => {
+                const labelEl = swatch.parentNode?.childNodes?.find((node) => node !== swatch);
+                return {
+                    label: (labelEl?.textContent || swatch.parentNode?.textContent || '').trim(),
+                    backgroundColor: normalizeColor(swatch.style.backgroundColor),
+                    opacity: swatch.style.opacity === '' || swatch.style.opacity === undefined ? 1 : Number(swatch.style.opacity),
+                };
+            });
+        };
+
+        for (const [mode, expectedPalette, expectedGwOpacity] of [
+            ['light', SIMULATION_LIGHT_CHART_PALETTE, 1],
+            ['dark', SIMULATION_DARK_CHART_PALETTE, 0.45],
+        ]) {
+            doc.documentElement.classList = { contains: (cls) => mode === 'dark' && cls === 'dark' };
+            let capturedTree = null;
+            function CaptureV17() {
+                capturedTree = ServingTab({ task: makeRichTask(), telemetry: v17Telemetry, onSelectTab: () => {} });
+                return capturedTree;
+            }
+            const html = renderToStaticMarkup(<CaptureV17 />);
+
+            assert.match(html, /Dominant: External Gateway, AuthZ &amp; Network/);
+            assert.match(html, /EPP Request TTFT/);
+            assert.match(html, /Prefill Pod HTTP/);
+            assert.match(html, /Prefill API &amp; HTTP Overhead/);
+            assert.match(html, /In-Cluster P\/D Routing &amp; Sidecar/);
+            // Single active EPP stage (no double-counting EPP Scheduling pill alongside EPP Processing)
+            const ttftSection = html.slice(html.indexOf('TTFT Stage Decomposition'));
+            const ttftBody = ttftSection.slice(0, ttftSection.indexOf('Measured Component Quantiles'));
+            assert.match(ttftBody, /EPP Processing/);
+            assert.doesNotMatch(ttftBody, />EPP Scheduling</);
+
+            const ttftCard = findElement(capturedTree, (n) => n.type === ChartContainer && n.props?.title === 'TTFT Stage Decomposition');
+            const ttftBarChart = findElement(ttftCard, (n) => n.type === BarChart && n.props?.layout === 'vertical');
+            const meanRow = ttftBarChart.props.data[0];
+            const bars = findAllElements(ttftBarChart, (n) => n.type === Bar);
+            assert.equal(bars.length, 8);
+            const barColors = bars.map((b) => normalizeColor(b.props.fill));
+            assert.equal(new Set(barColors).size, 8, `All 8 v17 bars must have distinct colors in ${mode} mode`);
+            for (let idx = 0; idx < bars.length; idx += 1) {
+                assert.equal(barColors[idx], normalizeColor(expectedPalette.extended[idx]));
+            }
+            assert.equal(bars[7].props.fillOpacity ?? 1, expectedGwOpacity);
+
+            const legendSwatches = await extractSwatches(findElement(ttftCard, (n) => n.type === ChartLegend));
+            const ttftTooltip = findElement(ttftBarChart, (n) => n.type === Tooltip);
+            const tooltipSwatches = await extractSwatches(React.cloneElement(ttftTooltip.props.content, {
+                active: true,
+                label: 'Mean',
+                payload: [...bars].reverse().map((bar) => ({
+                    dataKey: bar.props.dataKey,
+                    name: bar.props.name,
+                    value: meanRow[bar.props.dataKey],
+                    color: buildHexColor('123456'),
+                    payload: meanRow,
+                })),
+            }));
+            assert.deepEqual(tooltipSwatches, legendSwatches);
+        }
+    });
+
+    // 2. v15 unbounded_residual (7-stage + honest caveat + Dominant badge; never mislabeled "Gateway & Routing Overhead")
+    const v16ResidualTelemetry = {
+        ...base,
+        forensics: {
+            ...base.forensics,
+            stage_latency_breakdown: {
+                available: true,
+                decomposition_version: 3,
+                gateway_attribution_mode: 'unbounded_residual',
+                epp_stage_source: 'epp_scheduling',
+                window_alignment: 'rate_weighted_series',
+                is_role_separated_pd: true,
+                primary_slice: 'mean',
+                dominant_e2e_stage: 'gateway_overhead',
+                source: 'server_telemetry',
+                caveat: 'EPP request TTFT and EPP processing duration were not collected in this snapshot; Ingress, AuthZ & Proxy Residual bundles external gateway, authentication, and network latency together with EPP processing, Prefill HTTP overhead, and in-cluster routing sidecar hops. Refresh telemetry or re-run to separate them.',
+                mean: {
+                    available: true,
+                    additive: true,
+                    epp_stage_source: 'epp_scheduling',
+                    gateway_attribution_mode: 'unbounded_residual',
+                    epp_scheduling_ms: 0.214,
+                    queue_time_ms: 0.015,
+                    prefill_time_ms: 76.373,
+                    prefill_api_overhead_ms: 10.517,
+                    in_cluster_routing_ms: null,
+                    kv_transfer_ms: 16.028,
+                    decode_ttft_step_ms: 63.223,
+                    gateway_overhead_ms: 143.069,
+                    decode_time_ms: 120.0,
+                    client_ttft_ms: 309.439,
+                    ttft_stage_ms: 309.439,
+                    total_stage_ms: 429.439,
+                    share_of_e2e_pct: { gateway_overhead: 33.3, prefill_time: 17.8, decode_time: 27.9 },
+                    share_of_ttft_pct: { gateway_overhead: 46.2, prefill_time: 24.7 },
+                },
+            },
+            ttft_decomposition: {
+                available: true,
+                decomposition_version: 3,
+                gateway_attribution_mode: 'unbounded_residual',
+                epp_stage_source: 'epp_scheduling',
+                is_role_separated_pd: true,
+                source: 'server_telemetry',
+                caveat: 'EPP request TTFT and EPP processing duration were not collected in this snapshot; Ingress, AuthZ & Proxy Residual bundles external gateway, authentication, and network latency together with EPP processing, Prefill HTTP overhead, and in-cluster routing sidecar hops. Refresh telemetry or re-run to separate them.',
+                mean: {
+                    available: true,
+                    additive: true,
+                    epp_stage_source: 'epp_scheduling',
+                    gateway_attribution_mode: 'unbounded_residual',
+                    epp_scheduling_ms: 0.214,
+                    queue_ms: 0.015,
+                    prefill_ms: 76.373,
+                    prefill_api_overhead_ms: 10.517,
+                    in_cluster_routing_ms: null,
+                    kv_transfer_ms: 16.028,
+                    decode_ttft_step_ms: 63.223,
+                    gateway_overhead_ms: 143.069,
+                    client_ttft_ms: 309.439,
+                },
+            },
+        },
+        server_telemetry: {
+            ...base.server_telemetry,
+            metric_sources: { vllm_stage_latencies: 'role_separated' },
+        },
+    };
+    const v16Html = renderToStaticMarkup(<ServingTab task={makeRichTask()} telemetry={v16ResidualTelemetry} onSelectTab={() => {}} />);
+    assert.match(v16Html, /Dominant: Ingress, AuthZ &amp; Proxy Residual · 33\.30%/);
+    assert.match(v16Html, /Ingress, AuthZ &amp; Proxy Residual/);
+    assert.match(v16Html, /EPP request TTFT and EPP processing duration were not collected in this snapshot/);
+    assert.doesNotMatch(v16Html, /Gateway &amp; Routing Overhead/);
+});
+
+test('t179: Panel and ChartContainer render computing overlay, obscured body, and unblurred header when computing or loading', () => {
+    for (const [label, Component] of [
+        ['Panel', Panel],
+        ['ChartContainer', ChartContainer],
+    ]) {
+        for (const propSet of [
+            { computing: true },
+            { loading: true },
+            { computing: true, computingLabel: 'Analyzing trace replay…' },
+        ]) {
+            const expectedLabel = propSet.computingLabel || 'Computing…';
+            const html = renderToStaticMarkup(
+                <Component title={`${label} Header`} {...propSet}>
+                    <button type="button">Interactive Body</button>
+                </Component>,
+            );
+            assert.match(html, /aria-busy="true"/, `${label} must set aria-busy="true"`);
+            assert.match(html, /data-computing-overlay="true"/, `${label} must render computing overlay`);
+            assert.match(html, /role="status"/, `${label} overlay must have role="status"`);
+            assert.match(html, /aria-live="polite"/, `${label} overlay must have aria-live="polite"`);
+            assert.match(html, /animate-spin/, `${label} overlay must render spinning icon`);
+            assert.match(html, new RegExp(expectedLabel), `${label} must show computingLabel`);
+            assert.match(html, new RegExp(`${label} Header`), `${label} header title must stay visible`);
+
+            const headerIdx = html.indexOf(`${label} Header`);
+            const blurIdx = html.indexOf('blur-[2px]');
+            assert.ok(headerIdx !== -1 && blurIdx !== -1 && headerIdx < blurIdx, `${label} header must stay unblurred outside obscured body`);
+            assert.match(html, /aria-hidden="true"[^>]*class="[^"]*opacity-35[^"]*blur-\[2px\][^"]*pointer-events-none/, `${label} body must be obscured and non-interactive`);
+        }
+
+        for (const idleProps of [{}, { computing: false, loading: false }]) {
+            const idleHtml = renderToStaticMarkup(
+                <Component title={`${label} Idle`} {...idleProps}>
+                    <button type="button">Interactive Body</button>
+                </Component>,
+            );
+            assert.doesNotMatch(idleHtml, /data-computing-overlay="true"/, `${label} must not render overlay when idle`);
+            assert.doesNotMatch(idleHtml, /aria-busy="true"/, `${label} must not set aria-busy="true" when idle`);
+            assert.doesNotMatch(idleHtml, /blur-\[2px\]/, `${label} body must not be blurred when idle`);
+            assert.doesNotMatch(idleHtml, /pointer-events-none/, `${label} body must remain interactive when idle`);
+            assert.match(idleHtml, />Interactive Body</, `${label} body must render normally when idle`);
+        }
+    }
+});
+
+test('t179: OverviewTab and BottlenecksTab show computing overlays and suppress premature verdicts/unavailable messages', () => {
+    const emptyTelemetry = {
+        server_telemetry: { status: 'unavailable', series: [], per_pod: [], summary: {} },
+        client_series: { buckets: [], windows: {} },
+        forensics: { findings: [], verdict: {} },
+    };
+    const task = makeRichTask({ status: 'post_processing' });
+
+    for (const propSet of [{ computing: true }, { telemetryLoading: true }]) {
+        const overviewHtml = renderToStaticMarkup(
+            <OverviewTab task={task} telemetry={emptyTelemetry} analysisWindow="profiling" {...propSet} />,
+        );
+        assert.match(overviewHtml, /data-computing-overlay="true"/);
+        assert.match(overviewHtml, /animate-spin/);
+        assert.match(overviewHtml, /aria-busy="true"/);
+        assert.doesNotMatch(overviewHtml, /Server-side Prometheus metrics were unavailable/);
+        assert.doesNotMatch(overviewHtml, /Client-only verdict/);
+        assert.doesNotMatch(overviewHtml, /Client Only Legacy/);
+        assert.doesNotMatch(overviewHtml, /\bHealthy\b/);
+        assert.doesNotMatch(overviewHtml, /unavailable/i);
+
+        const bottlenecksHtml = renderToStaticMarkup(
+            <BottlenecksTab telemetry={emptyTelemetry} {...propSet} onSelectTab={() => {}} />,
+        );
+        assert.match(bottlenecksHtml, /data-computing-overlay="true"/);
+        assert.match(bottlenecksHtml, /animate-spin/);
+        assert.match(bottlenecksHtml, /aria-busy="true"/);
+        assert.doesNotMatch(bottlenecksHtml, /No critical bottlenecks detected/);
+        assert.doesNotMatch(bottlenecksHtml, /Client-only verdict/);
+        assert.doesNotMatch(bottlenecksHtml, />Healthy</);
+    }
+});
+
+test('t179: ServingTab, DataTransferTab, WorkloadTab, HardwareTab, SystemTab, and RequestsTab show computing overlays without premature empty/unavailable text', () => {
+    const emptyTelemetry = {
+        server_telemetry: { status: 'unavailable', series: [], per_pod: [], summary: {} },
+        client_series: { buckets: [], windows: {}, workload: {} },
+        forensics: { findings: [], verdict: {} },
+    };
+    const task = makeRichTask({ status: 'post_processing' });
+
+    const cases = [
+        {
+            name: 'ServingTab',
+            render: (props) => <ServingTab task={task} telemetry={emptyTelemetry} analysisWindow="profiling" onSelectTab={() => {}} {...props} />,
+            forbidden: [/Server telemetry unavailable/i],
+        },
+        {
+            name: 'DataTransferTab',
+            render: (props) => <DataTransferTab task={task} telemetry={emptyTelemetry} analysisWindow="profiling" onSelectTab={() => {}} {...props} />,
+            forbidden: [/Server telemetry unavailable/i],
+        },
+        {
+            name: 'WorkloadTab',
+            render: (props) => <WorkloadTab task={task} telemetry={emptyTelemetry} analysisWindow="profiling" {...props} />,
+            forbidden: [/Workload profile unavailable/i, /Summary fallback/i],
+        },
+        {
+            name: 'HardwareTab',
+            render: (props) => <HardwareTab task={task} telemetry={emptyTelemetry} onSelectTab={() => {}} {...props} />,
+            forbidden: [/Node &amp; pod hardware inventory unavailable/i, /Node & pod hardware inventory unavailable/i, /Not reported/i],
+        },
+        {
+            name: 'SystemTab',
+            render: (props) => <SystemTab task={task} telemetry={emptyTelemetry} analysisWindow="profiling" {...props} />,
+            forbidden: [/Host system metrics unavailable/i],
+        },
+        {
+            name: 'RequestsTab',
+            render: (props) => <RequestsTab task={task} telemetry={emptyTelemetry} analysisWindow="profiling" {...props} />,
+            forbidden: [/No request errors recorded/i, /Full Run fallback/i],
+        },
+    ];
+
+    for (const entry of cases) {
+        for (const propSet of [{ computing: true }, { telemetryLoading: true }]) {
+            const html = renderToStaticMarkup(entry.render(propSet));
+            assert.match(html, /data-computing-overlay="true"/, `${entry.name} must show computing overlay`);
+            assert.match(html, /animate-spin/, `${entry.name} must show spinning icon`);
+            assert.match(html, /aria-busy="true"/, `${entry.name} must set aria-busy="true"`);
+            for (const pattern of entry.forbidden) {
+                assert.doesNotMatch(html, pattern, `${entry.name} must not render premature fallback ${pattern}`);
+            }
+        }
+    }
+});
+
+test('t179: RunCompareDrawer shows computing overlays while comparison telemetry is pending and clears them on resolution', async (t) => {
+    const tasksById = {
+        'sim-cmp-1': makeRichTask({ id: 'sim-cmp-1', name: 'cmp-baseline' }),
+        'sim-cmp-2': makeRichTask({ id: 'sim-cmp-2', name: 'cmp-candidate' }),
+    };
+    const base = makeRichTelemetry();
+    const stripSeries = (tel) => ({
+        ...tel,
+        client_series: { ...tel.client_series, buckets: [] },
+        server_telemetry: { ...tel.server_telemetry, series: [] },
+    });
+
+    let resolveOne = null;
+    let resolveTwo = null;
+    const p1 = new Promise((resolve) => { resolveOne = resolve; });
+    const p2 = new Promise((resolve) => { resolveTwo = resolve; });
+
+    await withMountedDom(
+        t,
+        async (url) => {
+            if (url.includes('/sim-cmp-1/telemetry')) {
+                await p1;
+                return Response.json(stripSeries(base));
+            }
+            if (url.includes('/sim-cmp-2/telemetry')) {
+                await p2;
+                return Response.json(stripSeries({
+                    ...base,
+                    forensics: {
+                        ...base.forensics,
+                        verdict: { ...base.forensics.verdict, throughput_rps: 18.0, goodput_rps: 17.5, attainment_pct: 99.0 },
+                    },
+                    client_series: {
+                        ...base.client_series,
+                        windows: {
+                            ...base.client_series.windows,
+                            profiling: {
+                                ...base.client_series.windows.profiling,
+                                throughput_rps: 18.0,
+                            },
+                        },
+                    },
+                }));
+            }
+            return Response.json({});
+        },
+        async ({ root, doc, flush }) => {
+            await act(async () => {
+                root.render(
+                    <RunCompareDrawer
+                        isOpen
+                        onClose={() => {}}
+                        taskIds={['sim-cmp-1', 'sim-cmp-2']}
+                        tasksById={tasksById}
+                    />,
+                );
+            });
+            await flush();
+
+            assert.match(doc.body.textContent, /KPI Comparison Matrix/);
+            assert.match(doc.body.textContent, /Configuration Comparison/);
+            assert.equal(
+                findElements(doc.body, (el) => el.textContent?.trim() === 'Healthy').length,
+                0,
+                'RunCompareDrawer must not render Healthy badge while loading',
+            );
+            const pendingOverlays = findElements(doc.body, (el) => el.getAttribute?.('data-computing-overlay') === 'true');
+            assert.ok(pendingOverlays.length >= 2, 'Expected computing overlays on comparison panels while telemetry fetch is pending');
+            const pendingSpinners = findElements(doc.body, (el) => String(el.getAttribute?.('class') || el.className || '').includes('animate-spin'));
+            assert.ok(pendingSpinners.length >= 2, 'Expected spinning icons on comparison panels while telemetry fetch is pending');
+
+            await act(async () => {
+                resolveOne();
+                resolveTwo();
+            });
+            await flush();
+            await flush();
+
+            const resolvedOverlays = findElements(doc.body, (el) => el.getAttribute?.('data-computing-overlay') === 'true');
+            assert.equal(resolvedOverlays.length, 0, 'Expected all computing overlays to disappear once comparison telemetry resolves');
+            assert.match(doc.body.textContent, /cmp-baseline/);
+            assert.match(doc.body.textContent, /cmp-candidate/);
+            assert.match(doc.body.textContent, /18 req\/s/);
+        },
+    );
+});
+
+test('t179: SimulationTaskDetails shows computing overlays while getTaskTelemetry is pending and clears them on resolution', async (t) => {
+    const taskPayload = makeRichTask({
+        id: 'sim-e2e-computing-1',
+        name: 'e2e-computing-run',
+        status: 'completed',
+    });
+    const base = makeRichTelemetry();
+    const resolvedTelemetry = {
+        ...base,
+        client_series: {
+            ...base.client_series,
+            buckets: [],
+            cold_start_comparison: null,
+            windows: {
+                profiling: { duration_seconds: 20 },
+                full: { duration_seconds: 20 },
+            },
+        },
+        server_telemetry: { ...base.server_telemetry, per_pod: [], series: [], energy: null, summary: {} },
+    };
+
+    let resolveTelemetry = null;
+    const telemetryGate = new Promise((resolve) => { resolveTelemetry = resolve; });
+
+    await withMountedDom(
+        t,
+        async (url) => {
+            if (url.includes('/telemetry')) {
+                await telemetryGate;
+                return Response.json(resolvedTelemetry);
+            }
+            if (url.includes('/tasks/sim-e2e-computing-1')) {
+                return Response.json({ task: taskPayload });
+            }
+            return Response.json({ items: [], backends: [] });
+        },
+        async ({ root, doc, flush }) => {
+            globalThis.window.location = new URL('http://localhost/?taskId=sim-e2e-computing-1');
+            await act(async () => {
+                root.render(<SimulationTaskDetails onNavigate={() => {}} />);
+            });
+            await flush();
+
+            const pendingOverlays = findElements(doc.body, (el) => el.getAttribute?.('data-computing-overlay') === 'true');
+            assert.ok(pendingOverlays.length >= 1, 'Expected computing overlays while getTaskTelemetry is pending');
+            const pendingBusy = findElements(doc.body, (el) => el.getAttribute?.('aria-busy') === 'true');
+            assert.ok(pendingBusy.length >= 1, 'Expected aria-busy="true" on active panels while getTaskTelemetry is pending');
+            const pendingSpinners = findElements(doc.body, (el) => String(el.getAttribute?.('class') || el.className || '').includes('animate-spin'));
+            assert.ok(pendingSpinners.length >= 1, 'Expected animate-spin icon while getTaskTelemetry is pending');
+
+            assert.doesNotMatch(doc.body.textContent, /Server-side Prometheus metrics were unavailable/);
+            assert.doesNotMatch(doc.body.textContent, /Client-only verdict/);
+            assert.doesNotMatch(doc.body.textContent, /Legacy run \(client-only\)/);
+            assert.doesNotMatch(doc.body.textContent, /Client Only Legacy/);
+            assert.doesNotMatch(doc.body.textContent, /\bHealthy\b/);
+
+            await act(async () => {
+                resolveTelemetry();
+            });
+            await flush();
+            await flush();
+
+            const resolvedOverlays = findElements(doc.body, (el) => el.getAttribute?.('data-computing-overlay') === 'true');
+            assert.equal(resolvedOverlays.length, 0, 'Expected computing overlays to disappear once getTaskTelemetry resolves');
+            assert.match(doc.body.textContent, /e2e-computing-run/);
+        },
+    );
+});
+
+test('t179: ServingTab and DataTransferTab with populated telemetry + computing={true} do not nest data-computing-overlay inside aria-hidden="true"', () => {
+    const populatedTelemetry = makeRichTelemetry();
+    const task = makeRichTask({ status: 'completed' });
+
+    const assertNoNestedOverlay = (html, label) => {
+        const tagRe = /<\/?([a-zA-Z0-9-]+)([^>]*)>/g;
+        const voidTags = new Set(['area', 'base', 'br', 'col', 'embed', 'hr', 'img', 'input', 'link', 'meta', 'param', 'source', 'track', 'wbr', 'path', 'circle', 'rect', 'line', 'polygon', 'polyline', 'ellipse']);
+        const ariaHiddenStack = [];
+        let overlayCount = 0;
+        let match;
+        while ((match = tagRe.exec(html)) !== null) {
+            const full = match[0];
+            const tag = match[1].toLowerCase();
+            const attrs = match[2] || '';
+            if (full.startsWith('</')) {
+                ariaHiddenStack.pop();
+                continue;
+            }
+            const selfClosing = full.endsWith('/>') || voidTags.has(tag);
+            const isAriaHidden = /aria-hidden="true"/.test(attrs);
+            if (/data-computing-overlay="true"/.test(attrs)) {
+                overlayCount += 1;
+                assert.equal(
+                    ariaHiddenStack.some(Boolean),
+                    false,
+                    `${label}: data-computing-overlay must not be nested inside aria-hidden="true"`,
+                );
+            }
+            if (!selfClosing) {
+                ariaHiddenStack.push(isAriaHidden);
+            }
+        }
+        assert.ok(overlayCount >= 1, `${label}: expected at least one computing overlay`);
+    };
+
+    const servingHtml = renderToStaticMarkup(
+        <ServingTab task={task} telemetry={populatedTelemetry} analysisWindow="profiling" computing onSelectTab={() => {}} />,
+    );
+    assertNoNestedOverlay(servingHtml, 'ServingTab');
+
+    const transferHtml = renderToStaticMarkup(
+        <DataTransferTab task={task} telemetry={populatedTelemetry} analysisWindow="profiling" computing onSelectTab={() => {}} />,
+    );
+    assertNoNestedOverlay(transferHtml, 'DataTransferTab');
+});
+
+test('t182: All 7 tabs render critical/warning chart alert badges with portal popover interactions, zero badges on healthy charts, and suppress badges when computing', async (t) => {
+    const task = makeRichTask({
+        endpoint_mode: 'deployment',
+        endpoint_deployment_name: 'qwen-pd',
+        simulation: {
+            duration_seconds: 120,
+            backend_options: {
+                warmup_seconds: 15,
+                ttft_slo: 0.5,
+                tpot_slo: 0.05,
+                e2e_slo: 4.0,
+                error_rate_slo: 1.0,
+            },
+        },
+    });
+
+    const anomalousTelemetry = makeRichTelemetry({
+        forensics: {
+            telemetry_scope: 'full',
+            verdict: {
+                code: 'critical',
+                severity: 'critical',
+                attainment_pct: 68.0,
+                throughput_rps: 10.0,
+                goodput_rps: 6.8,
+                slo: { ttft_s: 0.5, tpot_ms: 50, error_rate_pct: 1.0 },
+            },
+            findings: [
+                {
+                    code: 'ttft_gateway_overhead',
+                    severity: 'critical',
+                    anchor: 's-ttft-decomp',
+                    value: '40.4% (162 ms)',
+                    title: 'External Gateway overhead dominates TTFT',
+                },
+                {
+                    code: 'pod_skew',
+                    severity: 'warning',
+                    anchor: 's-pods',
+                    role: 'prefill',
+                    value: '1.69x',
+                    title: 'Prefill pod skew',
+                },
+                {
+                    code: 'error_rate',
+                    severity: 'warning',
+                    anchor: 'r-errors',
+                    value: '1.71%',
+                    title: 'Elevated error rate',
+                },
+            ],
+            timeline_buckets: [
+                {
+                    bucket_index: 0,
+                    start_seconds: 0,
+                    end_seconds: 30,
+                    role: 'prefill',
+                    state: 'healthy',
+                    running: 4,
+                    waiting: 0,
+                    running_source: 'burst_reconciled',
+                },
+            ],
+            ttft_decomposition: {
+                mean: {
+                    client_ttft_ms: 400,
+                    external_gateway_ms: 162,
+                    prefill_ms: 180,
+                    queue_ms: 58,
+                    share_of_ttft_pct: { external_gateway: 40.4 },
+                },
+            },
+            routing_vs_cache: {
+                epp_expected_hit_pct: 88.9,
+                vllm_actual_hit_pct: 38.7,
+                gap_pct: 50.2,
+            },
+            pod_skew: {
+                skew_ratio: 1.69,
+                pods: [
+                    { pod: 'qwen-prefill-0', role: 'prefill', request_rate_rps: 8.4, running_mean: 2.1, peak_kv_pct: 42 },
+                    { pod: 'qwen-prefill-1', role: 'prefill', request_rate_rps: 1.6, running_mean: 0.4, peak_kv_pct: 18 },
+                ],
+            },
+            nixl_bandwidth: {
+                summary: {
+                    available: true,
+                    aggregate_gbps_mean: 12.4,
+                    effective_gbps_mean: 9.8,
+                    failed_transfers_total: 3,
+                },
+                transport_signal: {
+                    nixl_mean_gbps: 4.0,
+                    kernel_net_to_nixl_ratio: 0.78,
+                },
+                series: [],
+                per_pod: [],
+            },
+        },
+        client_series: {
+            bucket_seconds: 30,
+            duration_seconds: 120,
+            warmup_seconds: 15,
+            buckets: [
+                { t: 15, arrived_rps: 10, completed_rps: 9.5, goodput_rps: 6.5, ttft_p50_ms: 210, tpot_p50_ms: 24, e2e_p50_ms: 1200, in_flight_avg: 8, in_flight_max: 14 },
+                { t: 45, arrived_rps: 10, completed_rps: 9.8, goodput_rps: 6.8, ttft_p50_ms: 220, tpot_p50_ms: 25, e2e_p50_ms: 1250, in_flight_avg: 9, in_flight_max: 16 },
+            ],
+            windows: {
+                warmup: { duration_seconds: 15, ttft_ms: { p50: 420 }, tpot_ms: { p50: 25 }, e2e_ms: { p50: 1500 } },
+                profiling: {
+                    duration_seconds: 105,
+                    slo_attainment_pct: 68.0,
+                    error_rate_pct: 1.71,
+                    throughput_rps: 10.0,
+                    goodput_rps: 6.8,
+                    drift_ms: { p50: 45, p95: 310 },
+                    ttft_ms: { p50: 140 },
+                    tpot_ms: { p50: 24 },
+                    e2e_ms: { p50: 1200 },
+                    timeline: [{ t: 15, in_flight_avg: 8, in_flight_max: 14, arrived_rps: 10, completed_rps: 9.8 }],
+                    isl: { p50: 512, mean: 512, p90: 1024, histogram: [{ label: '512', count: 10 }] },
+                    osl: { p50: 128, mean: 128, p90: 256, histogram: [{ label: '128', count: 10 }] },
+                },
+                full: {
+                    duration_seconds: 120,
+                    slo_attainment_pct: 68.0,
+                    error_rate_pct: 1.71,
+                    drift_ms: { p50: 45, p95: 310 },
+                    ttft_ms: { p50: 160 },
+                    timeline: [{ t: 15, in_flight_avg: 8, in_flight_max: 14, arrived_rps: 10, completed_rps: 9.8 }],
+                },
+            },
+        },
+        server_telemetry: {
+            available: true,
+            status: 'available',
+            summary: {
+                kv_cache_usage_percent: { max: 93.2, mean: 72.1 },
+                vllm_preemptions_total: { max: 4 },
+                kv_offload_lookup_latency_p95_ms: { p95: 42.5, mean: 31.0 },
+                host_cpu_usage_percent: { max: 94.0, mean: 68.0 },
+                host_memory_usage_percent: { max: 92.5, mean: 78.0 },
+                gpu_temperature_celsius: { max: 87.5, mean: 74.0 },
+            },
+            host_metrics: {
+                cpu_usage_percent: { max: 94.0, mean: 68.0 },
+                memory_usage_percent: { max: 92.5, mean: 78.0 },
+                series: [
+                    { t: 15, cpu_pct: 70, mem_pct: 78, mem_used_bytes: 78e9, mem_avail_bytes: 22e9, net_rx_bytes_s: 1e8, net_tx_bytes_s: 1e8, host_power_w: 420 },
+                    { t: 45, cpu_pct: 94, mem_pct: 92.5, mem_used_bytes: 92.5e9, mem_avail_bytes: 7.5e9, net_rx_bytes_s: 2e8, net_tx_bytes_s: 2e8, host_power_w: 460 },
+                ],
+            },
+            system: {
+                cpu_peak_pct: 94.0,
+                mem_peak_pct: 92.5,
+                gpu_temp_peak_c: 87.5,
+            },
+            per_pod: [
+                { pod: 'qwen-prefill-0', role: 'prefill', request_rate_rps: 8.4, kv_cache_usage_percent: { max: 42 } },
+                { pod: 'qwen-prefill-1', role: 'prefill', request_rate_rps: 1.6, kv_cache_usage_percent: { max: 18 } },
+            ],
+            per_node: [
+                { node: 'node-0', cpu_usage_percent: { max: 94.0, mean: 68.0 }, memory_usage_percent: { max: 92.5, mean: 78.0 } },
+            ],
+            series: [
+                { t: 15, running_requests: 8, waiting_requests: 0, kv_cache_usage_percent: null },
+                { t: 45, running_requests: 10, waiting_requests: 1, kv_cache_usage_percent: null },
+            ],
+            device_telemetry: { devices: [], profiles: [] },
+        },
+        run_manifest: { target: { endpoint_mode: 'deployment', deployment_name: 'qwen-pd' } },
+    });
+
+    // 1. SSR checks across all 7 tabs for critical & warning badges + conditional-mount fallbacks
+    const overviewHtml = renderToStaticMarkup(<OverviewTab task={task} telemetry={anomalousTelemetry} analysisWindow="profiling" />);
+    assert.match(overviewHtml, /data-chart-alert="critical"/, 'OverviewTab should render critical badge (o-perf)');
+    assert.match(overviewHtml, /data-chart-alert="warning"/, 'OverviewTab should render warning badge (o-thr / o-cold)');
+
+    const servingHtml = renderToStaticMarkup(<ServingTab task={task} telemetry={anomalousTelemetry} analysisWindow="profiling" onSelectTab={() => {}} />);
+    assert.match(servingHtml, /data-chart-alert="critical"/, 'ServingTab should render critical badge (s-ttft-decomp)');
+    assert.match(servingHtml, /data-chart-alert="warning"/, 'ServingTab should render warning badges (s-saturation, s-routing, s-pods, s-cache, s-evict)');
+    assert.match(servingHtml, /aria-label="KV Cache issues:/, 'ServingTab #s-cache fallback badge should render when KV series is absent');
+    assert.match(servingHtml, /aria-label="KV Eviction issues:/, 'ServingTab #s-evict fallback badge should render when preemption series is absent');
+
+    const transferHtml = renderToStaticMarkup(<DataTransferTab task={task} telemetry={anomalousTelemetry} analysisWindow="profiling" onSelectTab={() => {}} />);
+    assert.match(transferHtml, /data-chart-alert="critical"/, 'DataTransferTab should render critical badge (dt-nixl)');
+    assert.match(transferHtml, /data-chart-alert="warning"/, 'DataTransferTab should render warning badges (dt-offload / dt-network)');
+
+    const workloadHtml = renderToStaticMarkup(<WorkloadTab task={task} telemetry={anomalousTelemetry} analysisWindow="profiling" />);
+    assert.match(workloadHtml, /data-chart-alert="warning"/, 'WorkloadTab should render warning badge (w-conc drift >= 250ms)');
+
+    const requestsHtml = renderToStaticMarkup(<RequestsTab task={task} telemetry={anomalousTelemetry} analysisWindow="profiling" />);
+    assert.match(requestsHtml, /data-chart-alert="warning"/, 'RequestsTab should render warning badges (r-fidelity / r-errors)');
+
+    const systemHtml = renderToStaticMarkup(<SystemTab task={task} telemetry={anomalousTelemetry} analysisWindow="profiling" />);
+    assert.match(systemHtml, /data-chart-alert="warning"/, 'SystemTab should render warning badges (y-cpu / y-mem-disk / y-power)');
+
+    const hardwareMissingAccelTelemetry = {
+        ...anomalousTelemetry,
+        server_telemetry: {
+            ...anomalousTelemetry.server_telemetry,
+            summary: {
+                ...anomalousTelemetry.server_telemetry.summary,
+                gpu_temperature_celsius: undefined,
+            },
+            system: {
+                ...anomalousTelemetry.server_telemetry.system,
+                gpu_temp_peak_c: undefined,
+            },
+        },
+    };
+    const hardwareMissingAccelHtml = renderToStaticMarkup(<HardwareTab task={task} telemetry={hardwareMissingAccelTelemetry} onSelectTab={() => {}} />);
+    assert.match(hardwareMissingAccelHtml, /data-chart-alert="warning"/, 'HardwareTab should render warning badge on topology panel when accelerator telemetry is unavailable');
+    assert.match(hardwareMissingAccelHtml, /aria-label="Hardware Architecture &amp; Interconnect Topology issues:/, 'HardwareTab topology panel badge should carry panel aria-label when topology groups exist');
+
+    const hardwareNoTopologyTelemetry = {
+        ...hardwareMissingAccelTelemetry,
+        server_telemetry: {
+            ...hardwareMissingAccelTelemetry.server_telemetry,
+            per_node: [],
+        },
+    };
+    const hardwareNoTopologyHtml = renderToStaticMarkup(<HardwareTab task={task} telemetry={hardwareNoTopologyTelemetry} onSelectTab={() => {}} />);
+    assert.match(hardwareNoTopologyHtml, /data-chart-alert="warning"/, 'HardwareTab should render fallback warning badge when topology is absent');
+    assert.match(hardwareNoTopologyHtml, /aria-label="Hardware Overview issues:/, 'HardwareTab fallback badge should render in Hardware Overview header');
+
+    // 2. computing={true} suppresses ALL [data-chart-alert] badges across all 7 tabs
+    for (const [name, node] of [
+        ['OverviewTab', <OverviewTab key="o" task={task} telemetry={anomalousTelemetry} analysisWindow="profiling" computing />],
+        ['ServingTab', <ServingTab key="s" task={task} telemetry={anomalousTelemetry} analysisWindow="profiling" computing onSelectTab={() => {}} />],
+        ['DataTransferTab', <DataTransferTab key="d" task={task} telemetry={anomalousTelemetry} analysisWindow="profiling" computing onSelectTab={() => {}} />],
+        ['WorkloadTab', <WorkloadTab key="w" task={task} telemetry={anomalousTelemetry} analysisWindow="profiling" computing />],
+        ['RequestsTab', <RequestsTab key="r" task={task} telemetry={anomalousTelemetry} analysisWindow="profiling" computing />],
+        ['SystemTab', <SystemTab key="y" task={task} telemetry={anomalousTelemetry} analysisWindow="profiling" computing />],
+        ['HardwareTab', <HardwareTab key="h" task={task} telemetry={hardwareMissingAccelTelemetry} computing onSelectTab={() => {}} />],
+        ['HardwareTab (no topology)', <HardwareTab key="hn" task={task} telemetry={hardwareNoTopologyTelemetry} computing onSelectTab={() => {}} />],
+    ]) {
+        const computingHtml = renderToStaticMarkup(node);
+        assert.doesNotMatch(computingHtml, /data-chart-alert="/, `${name} must suppress alert badges while computing=true`);
+    }
+
+    // 3. Healthy telemetry renders ZERO [data-chart-alert] badges across all 7 tabs
+    const healthyTelemetry = {
+        forensics: {
+            verdict: { code: 'healthy', severity: 'healthy', attainment_pct: 99.2, throughput_rps: 12.0, goodput_rps: 11.9 },
+            findings: [],
+            timeline_buckets: [
+                { bucket_index: 0, start_seconds: 0, end_seconds: 30, role: 'decode', state: 'healthy', running: 4, waiting: 0, running_source: 'gauge' },
+            ],
+            routing_vs_cache: { epp_expected_hit_pct: 52.0, vllm_actual_hit_pct: 48.0, gap_pct: 4.0 },
+            pod_skew: {
+                skew_ratio: 1.08,
+                pods: [
+                    { pod: 'worker-0', role: 'worker', request_rate_rps: 6.2, running_mean: 2.0, kv_cache_peak_pct: 45 },
+                    { pod: 'worker-1', role: 'worker', request_rate_rps: 5.8, running_mean: 1.9, kv_cache_peak_pct: 42 },
+                ],
+            },
+        },
+        client_series: {
+            bucket_seconds: 30,
+            duration_seconds: 120,
+            warmup_seconds: 15,
+            windows: {
+                warmup: { duration_seconds: 15, ttft_ms: { p50: 110 } },
+                profiling: {
+                    duration_seconds: 105,
+                    slo_attainment_pct: 99.2,
+                    error_rate_pct: 0,
+                    drift_ms: { p50: 4, p95: 12 },
+                    ttft_ms: { p50: 105 },
+                    timeline: [{ t: 15, in_flight_avg: 4, in_flight_max: 6, arrived_rps: 12, completed_rps: 12 }],
+                    isl: { p50: 512, mean: 512, p90: 1024, histogram: [{ label: '512', count: 10 }] },
+                    osl: { p50: 128, mean: 128, p90: 256, histogram: [{ label: '128', count: 10 }] },
+                },
+                full: { duration_seconds: 120, slo_attainment_pct: 99.2, error_rate_pct: 0, drift_ms: { p50: 4, p95: 12 } },
+            },
+        },
+        server_telemetry: {
+            available: true,
+            status: 'available',
+            summary: {
+                kv_cache_usage_percent: { max: 45.0, mean: 35.0 },
+                vllm_preemptions_total: { max: 0 },
+                host_cpu_usage_percent: { max: 42.0, mean: 30.0 },
+                host_memory_usage_percent: { max: 51.0, mean: 48.0 },
+                gpu_temperature_celsius: { max: 62.0, mean: 55.0 },
+                gpu_utilization_percent: { max: 78.0, mean: 65.0 },
+            },
+            host_metrics: {
+                cpu_usage_percent: { max: 42.0, mean: 30.0 },
+                memory_usage_percent: { max: 51.0, mean: 48.0 },
+                series: [{ t: 15, cpu_pct: 30, mem_pct: 48, mem_used_bytes: 48e9, mem_avail_bytes: 52e9 }],
+            },
+            per_node: [{ node: 'node-0', cpu_usage_percent: { max: 42.0 }, memory_usage_percent: { max: 51.0 } }],
+            device_telemetry: { devices: [], profiles: [{ vendor: 'nvidia', status: 'available' }] },
+        },
+    };
+    for (const [name, node] of [
+        ['OverviewTab', <OverviewTab key="o" task={task} telemetry={healthyTelemetry} analysisWindow="profiling" />],
+        ['ServingTab', <ServingTab key="s" task={task} telemetry={healthyTelemetry} analysisWindow="profiling" onSelectTab={() => {}} />],
+        ['DataTransferTab', <DataTransferTab key="d" task={task} telemetry={healthyTelemetry} analysisWindow="profiling" onSelectTab={() => {}} />],
+        ['WorkloadTab', <WorkloadTab key="w" task={task} telemetry={healthyTelemetry} analysisWindow="profiling" />],
+        ['RequestsTab', <RequestsTab key="r" task={task} telemetry={healthyTelemetry} analysisWindow="profiling" />],
+        ['SystemTab', <SystemTab key="y" task={task} telemetry={healthyTelemetry} analysisWindow="profiling" />],
+        ['HardwareTab', <HardwareTab key="h" task={task} telemetry={healthyTelemetry} onSelectTab={() => {}} />],
+    ]) {
+        const healthyHtml = renderToStaticMarkup(node);
+        assert.doesNotMatch(healthyHtml, /data-chart-alert="/, `${name} must render zero alert badges on healthy telemetry`);
+    }
+
+    // 4. Mounted DOM portal popover interactions: click, hover, focus, and Escape close
+    // (Strip series/warmup/power arrays so Recharts ResponsiveContainer isn't mounted in mock DOM)
+    const mountedOverviewTelemetry = {
+        ...anomalousTelemetry,
+        client_series: {
+            bucket_seconds: 30,
+            duration_seconds: 120,
+            warmup_seconds: 15,
+            buckets: [],
+            windows: {
+                profiling: {
+                    duration_seconds: 105,
+                    slo_attainment_pct: 68.0,
+                    error_rate_pct: 1.71,
+                    throughput_rps: 10.0,
+                    goodput_rps: 6.8,
+                },
+            },
+        },
+        server_telemetry: {},
+    };
+    await withMountedDom(t, async () => Response.json({}), async ({ root, doc, win, flush }) => {
+        await act(async () => {
+            root.render(<OverviewTab task={task} telemetry={mountedOverviewTelemetry} analysisWindow="profiling" />);
+        });
+        await flush();
+
+        const criticalBadge = findElements(doc.body, (el) => el.getAttribute?.('data-chart-alert') === 'critical')[0];
+        const warningBadge = findElements(doc.body, (el) => el.getAttribute?.('data-chart-alert') === 'warning')[0];
+        assert.ok(criticalBadge, 'Expected mounted critical alert badge');
+        assert.ok(warningBadge, 'Expected mounted warning alert badge');
+
+        // Click opens compact bulleted portal popover
+        await act(async () => {
+            reactProps(criticalBadge).onClick?.({ preventDefault() {}, stopPropagation() {} });
+        });
+        let popover = findElements(doc.body, (el) => el.getAttribute?.('data-chart-alert-popover') === 'critical')[0];
+        assert.ok(popover, 'Click should open critical portal popover');
+        const bullets = findElements(popover, (el) => el.tagName === 'LI');
+        assert.ok(bullets.length >= 1, 'Popover should render bulleted issue list');
+        assert.match(popover.textContent, /External Gateway: 40\.4% of TTFT/);
+
+        // Escape closes popover
+        await act(async () => {
+            win.dispatchEvent({ type: 'keydown', key: 'Escape' });
+        });
+        assert.equal(
+            findElements(doc.body, (el) => Boolean(el.getAttribute?.('data-chart-alert-popover'))).length,
+            0,
+            'Escape should close alert popover',
+        );
+
+        // Hover opens and mouseLeave closes popover
+        await act(async () => {
+            reactProps(warningBadge).onMouseEnter?.({});
+        });
+        popover = findElements(doc.body, (el) => el.getAttribute?.('data-chart-alert-popover') === 'warning')[0];
+        assert.ok(popover, 'Hover should open warning portal popover');
+        await act(async () => {
+            reactProps(warningBadge).onMouseLeave?.({});
+        });
+        assert.equal(
+            findElements(doc.body, (el) => Boolean(el.getAttribute?.('data-chart-alert-popover'))).length,
+            0,
+            'MouseLeave should close alert popover',
+        );
+
+        // Focus opens and blur closes popover
+        await act(async () => {
+            reactProps(warningBadge).onFocus?.({});
+        });
+        assert.equal(
+            findElements(doc.body, (el) => el.getAttribute?.('data-chart-alert-popover') === 'warning').length,
+            1,
+            'Focus should open warning portal popover',
+        );
+        await act(async () => {
+            reactProps(warningBadge).onBlur?.({});
+        });
+        assert.equal(
+            findElements(doc.body, (el) => Boolean(el.getAttribute?.('data-chart-alert-popover'))).length,
+            0,
+            'Blur should close alert popover',
+        );
+    });
+});
+
+test('t183: BottlenecksTab renders per-bottleneck Ask AI button with aria-label and invokes onAskAiBottleneck with exact finding', async (t) => {
+    const gatewayFinding = {
+        code: 'ttft_gateway_overhead',
+        severity: 'critical',
+        category: 'gateway',
+        role: 'prefill',
+        stage: 'ttft',
+        anchor: 's-ttft-decomp',
+        tab: 'serving',
+        title: 'External Gateway overhead dominates TTFT',
+        description: 'Client-observed TTFT exceeds server-side prefill + queue latency by 162 ms.',
+        evidence: [
+            { metric: 'Gateway Share', value: '40.4%' },
+            'External Gateway Mean: 162 ms',
+        ],
+        recommendation: 'Inspect ingress TLS termination and EPP routing hops.',
+    };
+    const podSkewFinding = {
+        code: 'pod_skew',
+        severity: 'warning',
+        category: 'routing',
+        role: 'prefill',
+        anchor: 's-pods',
+        tab: 'serving',
+        title: 'Prefill pod skew',
+        description: 'One prefill replica is handling significantly higher request rate.',
+        metric: 'Skew Ratio',
+        value: '1.69x',
+        recommendation: 'Verify EPP load-aware scoring weights.',
+    };
+    const healthyFinding = {
+        code: 'healthy',
+        severity: 'healthy',
+        category: 'status',
+        title: 'Decode latency nominal',
+        tab: 'overview',
+    };
+
+    const telemetry = makeRichTelemetry({
+        forensics: {
+            telemetry_scope: 'full',
+            verdict: { code: 'ttft_gateway_overhead', severity: 'critical', reason: 'Gateway overhead' },
+            findings: [podSkewFinding, gatewayFinding, healthyFinding],
+        },
+    });
+
+    // Prompt builder includes finding metadata, all evidence formats, recommendation, and caps at <= 4000 chars
+    const gatewayPrompt = buildBottleneckAskAiPrompt(gatewayFinding);
+    assert.match(gatewayPrompt, /External Gateway overhead dominates TTFT/);
+    assert.match(gatewayPrompt, /ttft_gateway_overhead/);
+    assert.match(gatewayPrompt, /Critical/);
+    assert.match(gatewayPrompt, /Gateway Share: 40\.4%/);
+    assert.match(gatewayPrompt, /External Gateway Mean: 162 ms/);
+    assert.match(gatewayPrompt, /Inspect ingress TLS termination and EPP routing hops\./);
+    assert.doesNotMatch(gatewayPrompt, /pod_skew/);
+    assert.ok(gatewayPrompt.length <= 4000);
+
+    const skewPrompt = buildBottleneckAskAiPrompt(podSkewFinding);
+    assert.match(skewPrompt, /Skew Ratio: 1\.69x/);
+    assert.match(skewPrompt, /Verify EPP load-aware scoring weights\./);
+    assert.ok(skewPrompt.length <= 4000);
+
+    const oversizedPrompt = buildBottleneckAskAiPrompt({
+        ...gatewayFinding,
+        description: 'X'.repeat(5000),
+    });
+    assert.ok(oversizedPrompt.length <= 4000, `Expected capped prompt <= 4000 chars, got ${oversizedPrompt.length}`);
+    assert.match(oversizedPrompt, /External Gateway overhead dominates TTFT/);
+    assert.match(oversizedPrompt, /focused root-cause analysis/i);
+
+    const clickedFindings = [];
+    await withMountedDom(
+        t,
+        async () => Response.json({}),
+        async ({ root, doc, flush }) => {
+            await act(async () => {
+                root.render(
+                    <BottlenecksTab
+                        telemetry={telemetry}
+                        onSelectTab={() => {}}
+                        onAskAiBottleneck={(finding) => clickedFindings.push(finding)}
+                    />,
+                );
+            });
+            await flush();
+
+            const askButtons = findElements(
+                doc.body,
+                (el) => el.tagName === 'BUTTON' && el.hasAttribute?.('data-ask-ai-finding'),
+            );
+            assert.equal(askButtons.length, 3, 'Expected every bottleneck finding card to render an Ask AI button');
+
+            const gatewayBtn = askButtons.find((el) => el.getAttribute('data-ask-ai-finding') === 'ttft_gateway_overhead');
+            const skewBtn = askButtons.find((el) => el.getAttribute('data-ask-ai-finding') === 'pod_skew');
+            const healthyBtn = askButtons.find((el) => el.getAttribute('data-ask-ai-finding') === 'healthy');
+            assert.ok(gatewayBtn && skewBtn && healthyBtn);
+            assert.equal(gatewayBtn.getAttribute('aria-label'), 'Ask AI about External Gateway overhead dominates TTFT');
+            assert.equal(skewBtn.getAttribute('aria-label'), 'Ask AI about Prefill pod skew');
+            assert.equal(healthyBtn.getAttribute('aria-label'), 'Ask AI about Decode latency nominal');
+
+            await act(async () => {
+                reactProps(gatewayBtn).onClick?.({ preventDefault() {}, stopPropagation() {} });
+                reactProps(skewBtn).onClick?.({ preventDefault() {}, stopPropagation() {} });
+            });
+
+            assert.equal(clickedFindings.length, 2);
+            assert.equal(clickedFindings[0].code, 'ttft_gateway_overhead');
+            assert.equal(clickedFindings[1].code, 'pod_skew');
+        },
+    );
+});
+
+test('t183: AskAiModal runs focused single-bottleneck analysis, switches bottlenecks cleanly, and pre-fills without provider', async (t) => {
+    const gatewayFinding = {
+        code: 'ttft_gateway_overhead',
+        severity: 'critical',
+        category: 'gateway',
+        role: 'prefill',
+        stage: 'ttft',
+        title: 'External Gateway overhead dominates TTFT',
+        description: 'Gateway roundtrip adds 162 ms to TTFT.',
+        evidence: [{ metric: 'Gateway Share', value: '40.4%' }],
+        recommendation: 'Co-locate gateway with inference cluster.',
+    };
+    const podSkewFinding = {
+        code: 'pod_skew',
+        severity: 'warning',
+        category: 'routing',
+        role: 'prefill',
+        title: 'Prefill pod skew',
+        description: 'Prefill pod 0 receives 5x traffic.',
+        metric: 'Skew Ratio',
+        value: '1.69x',
+        recommendation: 'Tune EPP queue-depth scoring.',
+    };
+
+    const createMemoryStorage = () => {
+        const data = new Map();
+        return {
+            getItem: (k) => (data.has(k) ? data.get(k) : null),
+            setItem: (k, v) => data.set(k, String(v)),
+            removeItem: (k) => data.delete(k),
+        };
+    };
+
+    // 1. Configured provider: StrictMode auto-submits single bottleneck once, suppresses generic full-run prompt,
+    // renders context banner + Bottleneck user label, and re-opening with pod_skew submits fresh pod_skew prompt.
+    let providersConfigured = true;
+    const analysisBodies = [];
+    await withMountedDom(
+        t,
+        async (url, init) => {
+            const target = String(url);
+            if (target.includes('/api/v1/ai-providers')) {
+                return Response.json({
+                    items: providersConfigured
+                        ? [{ id: 'prov-1', name: 'OpenAI', model: 'gpt-4o', provider_type: 'openai' }]
+                        : [],
+                });
+            }
+            if (target.includes('/ai-analysis')) {
+                const body = JSON.parse(init?.body || '{}');
+                analysisBodies.push(body);
+                return Response.json({
+                    analysis: `Root cause response #${analysisBodies.length}`,
+                    provider_name: 'OpenAI',
+                    model: 'gpt-4o',
+                    generated_at: '2026-06-01T00:00:00Z',
+                    telemetry_scope: 'full',
+                });
+            }
+            return Response.json({});
+        },
+        async ({ root, doc, win, flush }) => {
+            const storage = createMemoryStorage();
+            win.localStorage = storage;
+            const task = makeRichTask({ id: 'sim-t183-1', model_name: 'Qwen/Qwen3-8B' });
+            const gatewayQuery = {
+                nonce: 1,
+                finding: gatewayFinding,
+                title: gatewayFinding.title,
+                code: gatewayFinding.code,
+                severity: gatewayFinding.severity,
+                category: gatewayFinding.category,
+                role: gatewayFinding.role,
+                prompt: buildBottleneckAskAiPrompt(gatewayFinding),
+            };
+            const skewQuery = {
+                nonce: 2,
+                finding: podSkewFinding,
+                title: podSkewFinding.title,
+                code: podSkewFinding.code,
+                severity: podSkewFinding.severity,
+                category: podSkewFinding.category,
+                role: podSkewFinding.role,
+                prompt: buildBottleneckAskAiPrompt(podSkewFinding),
+            };
+
+            let currentQuery = gatewayQuery;
+            const handleConsume = (nonce) => {
+                if (currentQuery && (nonce == null || currentQuery.nonce === nonce)) {
+                    currentQuery = null;
+                }
+            };
+
+            await act(async () => {
+                root.render(
+                    <React.StrictMode>
+                        <AskAiModal
+                            isOpen
+                            onClose={() => {}}
+                            task={task}
+                            taskId="sim-t183-1"
+                            onNavigate={() => {}}
+                            pendingBottleneckQuery={currentQuery}
+                            onConsumeBottleneckQuery={handleConsume}
+                        />
+                    </React.StrictMode>,
+                );
+            });
+            await flush();
+            await flush();
+
+            assert.equal(analysisBodies.length, 1, 'Expected single focused submission without double-submit or generic auto-analysis');
+            assert.match(analysisBodies[0].question, /External Gateway overhead dominates TTFT/);
+            assert.match(analysisBodies[0].question, /ttft_gateway_overhead/);
+            assert.match(analysisBodies[0].question, /Gateway Share: 40\.4%/);
+            assert.match(analysisBodies[0].question, /Co-locate gateway with inference cluster\./);
+            assert.doesNotMatch(analysisBodies[0].question, /pod_skew/);
+
+            const ctxPill = findElements(
+                doc.body,
+                (el) => el.getAttribute?.('data-ask-ai-bottleneck-context') === 'ttft_gateway_overhead',
+            )[0];
+            assert.ok(ctxPill, 'Expected bottleneck context banner for ttft_gateway_overhead');
+            assert.match(doc.body.textContent, /Bottleneck · External Gateway overhead dominates TTFT/);
+            assert.match(doc.body.textContent, /Root cause response #1/);
+            assert.equal(
+                loadSavedAskAiAnalysis('sim-t183-1', storage)?.messages[0]?.bottleneckContext?.code,
+                'ttft_gateway_overhead',
+            );
+
+            // Close modal
+            await act(async () => {
+                root.render(
+                    <React.StrictMode>
+                        <AskAiModal
+                            isOpen={false}
+                            onClose={() => {}}
+                            task={task}
+                            taskId="sim-t183-1"
+                            onNavigate={() => {}}
+                            pendingBottleneckQuery={null}
+                            onConsumeBottleneckQuery={handleConsume}
+                        />
+                    </React.StrictMode>,
+                );
+            });
+            await flush();
+
+            // Re-open with pod_skew
+            currentQuery = skewQuery;
+            await act(async () => {
+                root.render(
+                    <React.StrictMode>
+                        <AskAiModal
+                            isOpen
+                            onClose={() => {}}
+                            task={task}
+                            taskId="sim-t183-1"
+                            onNavigate={() => {}}
+                            pendingBottleneckQuery={currentQuery}
+                            onConsumeBottleneckQuery={handleConsume}
+                        />
+                    </React.StrictMode>,
+                );
+            });
+            await flush();
+            await flush();
+
+            assert.equal(analysisBodies.length, 2, 'Expected fresh submission when opening a second bottleneck');
+            assert.match(analysisBodies[1].question, /Prefill pod skew/);
+            assert.match(analysisBodies[1].question, /pod_skew/);
+            assert.match(analysisBodies[1].question, /Skew Ratio: 1\.69x/);
+            assert.doesNotMatch(analysisBodies[1].question, /ttft_gateway_overhead/);
+            const skewPill = findElements(
+                doc.body,
+                (el) => el.getAttribute?.('data-ask-ai-bottleneck-context') === 'pod_skew',
+            )[0];
+            assert.ok(skewPill, 'Expected bottleneck context banner for pod_skew');
+            assert.match(doc.body.textContent, /Bottleneck · External Gateway overhead dominates TTFT/);
+            assert.match(doc.body.textContent, /Root cause response #1/);
+            assert.match(doc.body.textContent, /Bottleneck · Prefill pod skew/);
+            assert.match(doc.body.textContent, /Root cause response #2/);
+            const savedAfterSecond = loadSavedAskAiAnalysis('sim-t183-1', storage);
+            assert.equal(savedAfterSecond?.messages?.length, 4, 'Expected prior messages preserved alongside new bottleneck exchange');
+            assert.equal(savedAfterSecond?.messages?.[0]?.bottleneckContext?.code, 'ttft_gateway_overhead');
+            assert.equal(savedAfterSecond?.messages?.[2]?.bottleneckContext?.code, 'pod_skew');
+
+            // Re-analyze clears active bottleneck context banner and runs full-run analysis
+            const reanalyzeBtn = findElements(
+                doc.body,
+                (el) => el.tagName === 'BUTTON' && /\bRe-analyze\b/.test(el.textContent),
+            )[0];
+            assert.ok(reanalyzeBtn, 'Expected Re-analyze button');
+            await act(async () => {
+                reactProps(reanalyzeBtn).onClick?.({ preventDefault() {}, stopPropagation() {} });
+            });
+            await flush();
+            await flush();
+            assert.equal(
+                findElements(doc.body, (el) => Boolean(el.getAttribute?.('data-ask-ai-bottleneck-context'))).length,
+                0,
+                'Re-analyze should clear active bottleneck context banner',
+            );
+            assert.equal(analysisBodies.length, 3);
+            assert.equal(analysisBodies[2].question, undefined, 'Re-analyze should submit full-run analysis without question');
+
+            // Clear clears saved messages and active bottleneck context banner
+            currentQuery = { ...gatewayQuery, nonce: 4 };
+            await act(async () => {
+                root.render(
+                    <React.StrictMode>
+                        <AskAiModal
+                            isOpen
+                            onClose={() => {}}
+                            task={task}
+                            taskId="sim-t183-1"
+                            onNavigate={() => {}}
+                            pendingBottleneckQuery={currentQuery}
+                            onConsumeBottleneckQuery={handleConsume}
+                        />
+                    </React.StrictMode>,
+                );
+            });
+            await flush();
+            await flush();
+            assert.equal(
+                findElements(doc.body, (el) => el.getAttribute?.('data-ask-ai-bottleneck-context') === 'ttft_gateway_overhead').length,
+                1,
+            );
+            const clearBtn = findElements(
+                doc.body,
+                (el) => el.tagName === 'BUTTON' && /\bClear\b/.test(el.textContent),
+            )[0];
+            assert.ok(clearBtn, 'Expected Clear button');
+            await act(async () => {
+                reactProps(clearBtn).onClick?.({ preventDefault() {}, stopPropagation() {} });
+            });
+            await flush();
+            assert.equal(
+                findElements(doc.body, (el) => Boolean(el.getAttribute?.('data-ask-ai-bottleneck-context'))).length,
+                0,
+                'Clear should clear active bottleneck context banner',
+            );
+            assert.equal(loadSavedAskAiAnalysis('sim-t183-1', storage), null);
+
+            // 2. No provider configured: does not call /ai-analysis, shows notice + pre-filled textarea
+            providersConfigured = false;
+            const noProviderCallsBefore = analysisBodies.length;
+            const noProviderQuery = { ...gatewayQuery, nonce: 3 };
+            currentQuery = noProviderQuery;
+
+            await act(async () => {
+                root.render(
+                    <AskAiModal
+                        isOpen
+                        onClose={() => {}}
+                        task={makeRichTask({ id: 'sim-t183-noprovider' })}
+                        taskId="sim-t183-noprovider"
+                        onNavigate={() => {}}
+                        pendingBottleneckQuery={currentQuery}
+                        onConsumeBottleneckQuery={handleConsume}
+                    />,
+                );
+            });
+            await flush();
+            await flush();
+
+            assert.equal(analysisBodies.length, noProviderCallsBefore, 'Must not call /ai-analysis without provider');
+            assert.match(doc.body.textContent, /No External AI Provider configured/);
+            assert.match(doc.body.textContent, /Configure External Providers/);
+            const noProviderCtx = findElements(
+                doc.body,
+                (el) => el.getAttribute?.('data-ask-ai-bottleneck-context') === 'ttft_gateway_overhead',
+            )[0];
+            assert.ok(noProviderCtx, 'Expected bottleneck context banner even without provider');
+            const textarea = findElements(doc.body, (el) => el.tagName === 'TEXTAREA')[0];
+            assert.ok(textarea, 'Expected composer textarea to remain visible when pre-filled without provider');
+            const textareaValue = textarea.value ?? reactProps(textarea).value ?? '';
+            assert.match(textareaValue, /External Gateway overhead dominates TTFT/);
+            assert.match(textareaValue, /ttft_gateway_overhead/);
+        },
+    );
+});
+
+test('t183: SimulationTaskDetails Bottlenecks tab Ask AI flow targets clicked finding and resets on general Ask AI', async (t) => {
+    const taskPayload = makeRichTask({ id: 'sim-t183-e2e', model_name: 'Qwen/Qwen3-8B', status: 'completed' });
+    const telemetryPayload = makeRichTelemetry({
+        forensics: {
+            telemetry_scope: 'full',
+            verdict: { code: 'ttft_gateway_overhead', severity: 'critical', reason: 'Gateway overhead' },
+            findings: [
+                {
+                    code: 'ttft_gateway_overhead',
+                    severity: 'critical',
+                    category: 'gateway',
+                    title: 'External Gateway overhead dominates TTFT',
+                    evidence: [{ metric: 'Gateway Share', value: '40.4%' }],
+                    recommendation: 'Reduce gateway hops.',
+                },
+                {
+                    code: 'pod_skew',
+                    severity: 'warning',
+                    category: 'routing',
+                    title: 'Prefill pod skew',
+                    evidence: [{ metric: 'Skew Ratio', value: '1.69x' }],
+                    recommendation: 'Rebalance prefill pods.',
+                },
+            ],
+        },
+        client_series: {
+            bucket_seconds: 30,
+            duration_seconds: 120,
+            warmup_seconds: 15,
+            buckets: [],
+            windows: { profiling: { duration_seconds: 105 }, full: { duration_seconds: 120 } },
+        },
+        server_telemetry: { available: true, status: 'available', per_pod: [], series: [], summary: {} },
+    });
+
+    const aiRequests = [];
+    await withMountedDom(
+        t,
+        async (url, init) => {
+            const target = String(url);
+            if (target.includes('/telemetry')) return Response.json(telemetryPayload);
+            if (target.includes('/tasks/sim-t183-e2e/ai-analysis')) {
+                const body = JSON.parse(init?.body || '{}');
+                aiRequests.push(body);
+                return Response.json({
+                    analysis: `Diagnosis #${aiRequests.length}`,
+                    provider_name: 'OpenAI',
+                    model: 'gpt-4o',
+                    generated_at: '2026-06-01T00:00:00Z',
+                });
+            }
+            if (target.includes('/tasks/sim-t183-e2e')) return Response.json({ task: taskPayload });
+            if (target.includes('/api/v1/ai-providers')) {
+                return Response.json({ items: [{ id: 'prov-1', name: 'OpenAI', model: 'gpt-4o', provider_type: 'openai' }] });
+            }
+            return Response.json({ items: [], backends: [] });
+        },
+        async ({ root, doc, win, flush }) => {
+            const storageMap = new Map();
+            win.localStorage = {
+                getItem: (k) => (storageMap.has(k) ? storageMap.get(k) : null),
+                setItem: (k, v) => storageMap.set(k, String(v)),
+                removeItem: (k) => storageMap.delete(k),
+            };
+            win.location = new URL('http://localhost/?taskId=sim-t183-e2e');
+            await act(async () => {
+                root.render(<SimulationTaskDetails onNavigate={() => {}} />);
+            });
+            await flush();
+            await flush();
+
+            const bottlenecksTab = findElements(
+                doc.body,
+                (el) => el.getAttribute?.('role') === 'tab' && /Bottlenecks/.test(el.textContent),
+            )[0];
+            assert.ok(bottlenecksTab, 'Expected Bottlenecks tab');
+            await act(async () => {
+                reactProps(bottlenecksTab).onClick?.({ preventDefault() {}, stopPropagation() {} });
+            });
+            await flush();
+
+            const skewAskBtn = findElements(
+                doc.body,
+                (el) => el.tagName === 'BUTTON' && el.getAttribute?.('data-ask-ai-finding') === 'pod_skew',
+            )[0];
+            assert.ok(skewAskBtn, 'Expected Ask AI button on pod_skew finding card');
+            await act(async () => {
+                reactProps(skewAskBtn).onClick?.({ preventDefault() {}, stopPropagation() {} });
+            });
+            await flush();
+            await flush();
+
+            assert.equal(aiRequests.length, 1);
+            assert.match(aiRequests[0].question, /Prefill pod skew/);
+            assert.match(aiRequests[0].question, /Skew Ratio: 1\.69x/);
+            assert.doesNotMatch(aiRequests[0].question, /ttft_gateway_overhead/);
+
+            const closeDrawerBtn = findElements(
+                doc.body,
+                (el) => el.tagName === 'BUTTON' && el.getAttribute?.('aria-label') === 'Close Ask AI drawer',
+            )[0];
+            assert.ok(closeDrawerBtn, 'Expected Close Ask AI drawer button');
+            await act(async () => {
+                reactProps(closeDrawerBtn).onClick?.({ preventDefault() {}, stopPropagation() {} });
+            });
+            await flush();
+
+            const topAskBtn = findElements(
+                doc.body,
+                (el) => el.tagName === 'BUTTON' && String(el.className || '').includes('simulation-ask-ai-button'),
+            )[0];
+            assert.ok(topAskBtn, 'Expected top-level Ask AI button');
+            await act(async () => {
+                reactProps(topAskBtn).onClick?.({ preventDefault() {}, stopPropagation() {} });
+            });
+            await flush();
+            await flush();
+
+            assert.equal(aiRequests.length, 1, 'General Ask AI click should not re-trigger bottleneck query');
+            assert.equal(
+                findElements(doc.body, (el) => Boolean(el.getAttribute?.('data-ask-ai-bottleneck-context'))).length,
+                0,
+                'General Ask AI click should not render a stale bottleneck context banner',
+            );
+        },
+    );
+});
+
+test('t183: AskAiModal preserves in-flight request when a new pendingBottleneckQuery arrives while loading and pre-fills prompt without wiping', async (t) => {
+    const gatewayFinding = {
+        code: 'ttft_gateway_overhead',
+        severity: 'critical',
+        title: 'External Gateway overhead dominates TTFT',
+        evidence: [{ metric: 'Gateway Share', value: '40.4%' }],
+    };
+    const podSkewFinding = {
+        code: 'pod_skew',
+        severity: 'warning',
+        title: 'Prefill pod skew',
+        evidence: [{ metric: 'Skew Ratio', value: '1.69x' }],
+    };
+
+    let resolveFirstRequest = null;
+    let firstAborted = false;
+    let resolveFollowUp = null;
+    let followUpAborted = false;
+    const seenRequests = [];
+
+    await withMountedDom(
+        t,
+        async (url, init) => {
+            const target = String(url);
+            if (target.includes('/api/v1/ai-providers')) {
+                return Response.json({
+                    items: [{ id: 'prov-1', name: 'OpenAI', model: 'gpt-4o', provider_type: 'openai' }],
+                });
+            }
+            if (target.includes('/ai-analysis')) {
+                const body = JSON.parse(init?.body || '{}');
+                const idx = seenRequests.length;
+                seenRequests.push(body);
+                if (idx === 0) {
+                    await new Promise((resolve) => {
+                        resolveFirstRequest = resolve;
+                        init?.signal?.addEventListener('abort', () => {
+                            firstAborted = true;
+                            resolve();
+                        }, { once: true });
+                    });
+                    return Response.json({ analysis: 'First bottleneck response completed', provider_name: 'OpenAI', model: 'gpt-4o' });
+                }
+                await new Promise((resolve) => {
+                    resolveFollowUp = resolve;
+                    init?.signal?.addEventListener('abort', () => {
+                        followUpAborted = true;
+                        resolve();
+                    }, { once: true });
+                });
+                return Response.json({ analysis: 'Follow-up response completed', provider_name: 'OpenAI', model: 'gpt-4o' });
+            }
+            return Response.json({});
+        },
+        async ({ root, doc, flush }) => {
+            const task = makeRichTask({ id: 'sim-t183-inflight' });
+            const q1 = {
+                nonce: 10,
+                finding: gatewayFinding,
+                title: gatewayFinding.title,
+                code: gatewayFinding.code,
+                severity: gatewayFinding.severity,
+                prompt: buildBottleneckAskAiPrompt(gatewayFinding),
+            };
+            const q2 = {
+                nonce: 11,
+                finding: podSkewFinding,
+                title: podSkewFinding.title,
+                code: podSkewFinding.code,
+                severity: podSkewFinding.severity,
+                prompt: buildBottleneckAskAiPrompt(podSkewFinding),
+            };
+            const q3 = {
+                nonce: 12,
+                finding: gatewayFinding,
+                title: gatewayFinding.title,
+                code: gatewayFinding.code,
+                severity: gatewayFinding.severity,
+                prompt: buildBottleneckAskAiPrompt(gatewayFinding),
+            };
+
+            let currentQuery = q1;
+            const consume = (nonce) => {
+                if (currentQuery && (nonce == null || currentQuery.nonce === nonce)) {
+                    currentQuery = null;
+                }
+            };
+
+            await act(async () => {
+                root.render(
+                    <AskAiModal
+                        isOpen
+                        onClose={() => {}}
+                        task={task}
+                        taskId="sim-t183-inflight"
+                        onNavigate={() => {}}
+                        pendingBottleneckQuery={currentQuery}
+                        onConsumeBottleneckQuery={consume}
+                    />,
+                );
+            });
+            await flush();
+
+            assert.equal(seenRequests.length, 1, 'Expected first bottleneck request to start');
+            assert.ok(resolveFirstRequest, 'Expected first request to be in flight');
+
+            // Deliver second bottleneck query while request #1 is still in flight
+            currentQuery = q2;
+            await act(async () => {
+                root.render(
+                    <AskAiModal
+                        isOpen
+                        onClose={() => {}}
+                        task={task}
+                        taskId="sim-t183-inflight"
+                        onNavigate={() => {}}
+                        pendingBottleneckQuery={currentQuery}
+                        onConsumeBottleneckQuery={consume}
+                    />,
+                );
+            });
+            await flush();
+
+            assert.equal(firstAborted, false, 'In-flight request must NOT be aborted by incoming bottleneck query');
+            assert.equal(seenRequests.length, 1, 'Must NOT start a second request while first is in flight');
+            assert.equal(
+                findElements(doc.body, (el) => el.getAttribute?.('data-ask-ai-bottleneck-context') === 'ttft_gateway_overhead').length,
+                1,
+                'In-flight request banner should remain ttft_gateway_overhead',
+            );
+            const textareaDuringFirst = findElements(doc.body, (el) => el.tagName === 'TEXTAREA')[0];
+            assert.match(textareaDuringFirst.value ?? reactProps(textareaDuringFirst).value ?? '', /pod_skew/);
+
+            // Let first request finish cleanly
+            await act(async () => {
+                resolveFirstRequest();
+            });
+            await flush();
+            await flush();
+            assert.match(doc.body.textContent, /First bottleneck response completed/);
+
+            // Now send a typed follow-up (clearQuestionInput: true), then deliver q3 while follow-up is in flight
+            const textareaBeforeFollowUp = findElements(doc.body, (el) => el.tagName === 'TEXTAREA')[0];
+            await act(async () => {
+                reactProps(textareaBeforeFollowUp).onChange?.({ target: { value: 'Summarize KV usage' } });
+            });
+            const sendBtn = findElements(
+                doc.body,
+                (el) => el.tagName === 'BUTTON' && /\bSend\b/.test(el.textContent),
+            )[0];
+            await act(async () => {
+                reactProps(sendBtn).onClick?.({ preventDefault() {}, stopPropagation() {} });
+            });
+            await flush();
+            assert.equal(seenRequests.length, 2, 'Expected follow-up request to start');
+            assert.ok(resolveFollowUp);
+
+            currentQuery = q3;
+            await act(async () => {
+                root.render(
+                    <AskAiModal
+                        isOpen
+                        onClose={() => {}}
+                        task={task}
+                        taskId="sim-t183-inflight"
+                        onNavigate={() => {}}
+                        pendingBottleneckQuery={currentQuery}
+                        onConsumeBottleneckQuery={consume}
+                    />,
+                );
+            });
+            await flush();
+
+            // Resolve follow-up; pre-filled q3 prompt must survive clearQuestionInput
+            await act(async () => {
+                resolveFollowUp();
+            });
+            await flush();
+            await flush();
+
+            assert.equal(followUpAborted, false, 'Follow-up request must not be aborted');
+            assert.equal(seenRequests.length, 2);
+            assert.match(doc.body.textContent, /Follow-up response completed/);
+            const textareaAfterFollowUp = findElements(doc.body, (el) => el.tagName === 'TEXTAREA')[0];
+            assert.match(
+                textareaAfterFollowUp.value ?? reactProps(textareaAfterFollowUp).value ?? '',
+                /ttft_gateway_overhead/,
+                'Resolving follow-up must not wipe newly pre-filled bottleneck prompt',
+            );
+        },
+    );
+});
+
+test('LogsAndConfigTab Auto-scroll locks Task & Runner Logs to bottom by default, supports user toggle, and pauses on manual scroll up (t188)', async (t) => {
+    const makeLogLines = (count) => Array.from({ length: count }, (_, idx) => `10:18:${String(idx).padStart(2, '0')}.000 INFO line-${idx + 1}`);
+
+    await withMountedDom(
+        t,
+        async () => Response.json({}),
+        async ({ root, doc, win, flush }) => {
+            const pendingRaf = new Map();
+            let nextRafId = 1;
+            win.requestAnimationFrame = (callback) => {
+                const id = nextRafId++;
+                pendingRaf.set(id, callback);
+                return id;
+            };
+            win.cancelAnimationFrame = (id) => {
+                pendingRaf.delete(id);
+            };
+            const flushAll = async () => {
+                const callbacks = Array.from(pendingRaf.values());
+                pendingRaf.clear();
+                await act(async () => {
+                    for (const callback of callbacks) callback();
+                });
+                await flush();
+            };
+
+            const origCreateElement = doc.createElement.bind(doc);
+            doc.createElement = (tag) => {
+                const node = origCreateElement(tag);
+                if (tag === 'div') {
+                    node.scrollTop = 0;
+                    let explicitScrollHeight = null;
+                    Object.defineProperty(node, 'scrollHeight', {
+                        configurable: true,
+                        get() {
+                            if (explicitScrollHeight !== null) return explicitScrollHeight;
+                            if (node.getAttribute('role') === 'log') {
+                                return Math.max(node.clientHeight, node.childNodes.length * 40);
+                            }
+                            return node.clientHeight;
+                        },
+                        set(value) {
+                            explicitScrollHeight = value;
+                        },
+                    });
+                }
+                return node;
+            };
+
+            const renderLogs = async (lineCount, runnerLines = [], computing = false) => {
+                await act(async () => {
+                    root.render(
+                        <LogsAndConfigTab
+                            task={makeRichTask({
+                                id: 'sim-autoscroll-1',
+                                logs: makeLogLines(lineCount),
+                            })}
+                            telemetry={{
+                                runner_logs: runnerLines,
+                            }}
+                            artifacts={[]}
+                            computing={computing}
+                        />,
+                    );
+                });
+            };
+
+            const getAutoScrollCheckbox = () => {
+                const label = findElements(
+                    doc.body,
+                    (el) => el.tagName === 'LABEL' && el.textContent.includes('Auto-scroll'),
+                )[0];
+                assert.ok(label, 'Expected Auto-scroll checkbox label');
+                const input = findElements(
+                    label,
+                    (el) => el.tagName === 'INPUT' && reactProps(el).type === 'checkbox',
+                )[0];
+                assert.ok(input, 'Expected Auto-scroll checkbox input');
+                return input;
+            };
+
+            const getLogViewport = () => {
+                const viewport = findElements(
+                    doc.body,
+                    (el) => el.tagName === 'DIV' && el.getAttribute('role') === 'log',
+                )[0];
+                assert.ok(viewport, 'Expected role="log" viewport element');
+                return viewport;
+            };
+
+            // 1. Initial mount: Auto-scroll checked by default and scrollTop set to scrollHeight
+            await renderLogs(12);
+            const checkboxInitial = getAutoScrollCheckbox();
+            assert.equal(Boolean(checkboxInitial.checked), true, 'Auto-scroll must be checked by default');
+            const viewportInitial = getLogViewport();
+            assert.equal(viewportInitial.scrollHeight, 480);
+            assert.equal(viewportInitial.scrollTop, 480, 'Initial mount should scroll logs to bottom');
+
+            // Programmatic scroll guard: an async scroll event firing before rAF clears must not uncheck Auto-scroll
+            await act(async () => {
+                reactProps(viewportInitial).onScroll?.({ currentTarget: { ...viewportInitial, scrollTop: 0, scrollHeight: 480, clientHeight: 320 } });
+            });
+            assert.equal(Boolean(getAutoScrollCheckbox().checked), true, 'Programmatic scroll guard must ignore scroll events before rAF');
+
+            await flushAll();
+
+            // 2. Incoming log lines while Auto-scroll is enabled continue locking to bottom
+            await renderLogs(15, ['10:19:00.000 INFO runner-1', '10:19:01.000 INFO runner-2']);
+            await flushAll();
+            assert.equal(getLogViewport().scrollHeight, 680);
+            assert.equal(getLogViewport().scrollTop, 680, 'New log lines must auto-scroll to new bottom');
+
+            // 3. Unchecking Auto-scroll preserves user scrollTop when new log lines arrive
+            await act(async () => {
+                reactProps(getAutoScrollCheckbox()).onChange({ target: { checked: false } });
+            });
+            await flushAll();
+            assert.equal(Boolean(getAutoScrollCheckbox().checked), false);
+            getLogViewport().scrollTop = 240;
+
+            await renderLogs(18, ['10:19:00.000 INFO runner-1', '10:19:01.000 INFO runner-2', '10:19:02.000 INFO runner-3']);
+            await flushAll();
+            assert.equal(getLogViewport().scrollHeight, 840);
+            assert.equal(getLogViewport().scrollTop, 240, 'Disabled Auto-scroll must preserve user scrollTop on log updates');
+
+            // 4. Re-checking Auto-scroll immediately snaps scrollTop to bottom and resumes locking
+            await act(async () => {
+                reactProps(getAutoScrollCheckbox()).onChange({ target: { checked: true } });
+            });
+            await flushAll();
+            assert.equal(Boolean(getAutoScrollCheckbox().checked), true);
+            assert.equal(getLogViewport().scrollTop, 840, 'Re-enabling Auto-scroll must snap immediately to bottom');
+
+            await renderLogs(20, ['10:19:00.000 INFO runner-1', '10:19:01.000 INFO runner-2', '10:19:02.000 INFO runner-3']);
+            await flushAll();
+            assert.equal(getLogViewport().scrollHeight, 920);
+            assert.equal(getLogViewport().scrollTop, 920, 'Re-enabled Auto-scroll must continue locking on new logs');
+
+            // 5. Manual scroll upward (> 32px above bottom) pauses Auto-scroll and preserves scrollTop
+            const viewportBeforeScroll = getLogViewport();
+            viewportBeforeScroll.scrollTop = 180;
+            await act(async () => {
+                reactProps(viewportBeforeScroll).onScroll({ currentTarget: viewportBeforeScroll });
+            });
+            await flushAll();
+            assert.equal(Boolean(getAutoScrollCheckbox().checked), false, 'Scrolling up > 32px must uncheck Auto-scroll');
+
+            await renderLogs(22, ['10:19:00.000 INFO runner-1', '10:19:01.000 INFO runner-2', '10:19:02.000 INFO runner-3']);
+            await flushAll();
+            assert.equal(getLogViewport().scrollHeight, 1000);
+            assert.equal(getLogViewport().scrollTop, 180, 'Paused Auto-scroll after manual scroll-up must preserve scrollTop');
+
+            // 6. Non-overflowing viewport does not pause Auto-scroll on scroll event, and computing=true->false re-snaps
+            await act(async () => {
+                reactProps(getAutoScrollCheckbox()).onChange({ target: { checked: true } });
+            });
+            await flushAll();
+            await renderLogs(4, [], true);
+            await flushAll();
+            const nonOverflowViewport = getLogViewport();
+            assert.equal(nonOverflowViewport.scrollHeight, 320);
+            await act(async () => {
+                reactProps(nonOverflowViewport).onScroll({ currentTarget: nonOverflowViewport });
+            });
+            await flushAll();
+            assert.equal(Boolean(getAutoScrollCheckbox().checked), true, 'Non-overflowing logs must keep Auto-scroll enabled');
+
+            await renderLogs(12, [], false);
+            await flushAll();
+            assert.equal(getLogViewport().scrollHeight, 480);
+            assert.equal(getLogViewport().scrollTop, 480, 'Finishing computing overlay must snap newly mounted viewport to bottom');
+        },
+    );
+});
+
+test('t187: HardwareTab and ServingTab render numeric Host CPU & Local Storage KV capacities, fallback usage, Node Local Disk, and preserve helpFormula', () => {
+    const base = makeRichTelemetry();
+    const task = makeRichTask();
+
+    // 1. Positive cpu_capacity_bytes (32 GiB) with per-replica breakdown, disabled nvme_capacity_bytes (0 B), and Node Local Disk
+    const configuredCpuTelemetry = {
+        ...base,
+        server_telemetry: {
+            ...base.server_telemetry,
+            per_node: [
+                {
+                    node: 'smc-18',
+                    roles: ['decode'],
+                    allocated_accelerators: 4,
+                    filesystem_avail_bytes: 1607575898084.9,
+                    filesystem_size_bytes: 3776651378688.0,
+                },
+            ],
+            summary: {
+                ...base.server_telemetry.summary,
+                cpu_cache_usage_percent: { mean: 4.5, max: 9.68 },
+                disk_cache_usage_percent: { mean: 0, max: 0 },
+            },
+            cache_config: {
+                hbm_capacity_bytes: 64 * (1024 ** 3),
+                hbm_capacity_tokens: 131072,
+                cpu_capacity_bytes: 34359738368,
+                cpu_capacity_per_replica_bytes: 8589934592,
+                cpu_capacity_replica_count: 4,
+                cpu_capacity_tokens: null,
+                host_kv_configured: true,
+                nvme_capacity_bytes: 0,
+                nvme_kv_configured: false,
+            },
+            series: [
+                {
+                    elapsed_seconds: 5,
+                    kv_cache_usage_percent: 50,
+                    cpu_cache_usage_percent: 4.5,
+                    disk_cache_usage_percent: 0,
+                },
+            ],
+        },
+    };
+
+    const hwPositiveHtml = renderToStaticMarkup(
+        <HardwareTab task={task} telemetry={configuredCpuTelemetry} onSelectTab={() => {}} />,
+    );
+    assertNoNestedButtons(hwPositiveHtml, 'HardwareTab t187 positive CPU KV');
+    assert.match(hwPositiveHtml, /Host CPU KV Offload Capacity/);
+    assert.match(hwPositiveHtml, /32 GiB/);
+    assert.match(hwPositiveHtml, /Configured \(8 GiB × 4 engines\)/);
+    assert.match(hwPositiveHtml, /Peak CPU KV Usage/);
+    assert.match(hwPositiveHtml, /9\.7%/);
+    assert.match(hwPositiveHtml, /Local Storage KV Capacity/);
+    assert.match(hwPositiveHtml, /0 B/);
+    assert.match(hwPositiveHtml, /Disabled \(0 B\)/);
+    assert.match(hwPositiveHtml, /Node Local Disk/);
+    assert.match(hwPositiveHtml, /1\.46 TiB free \/ 3\.43 TiB/);
+    assert.doesNotMatch(hwPositiveHtml, /Not configured/);
+
+    let hwTree = null;
+    function CaptureHwPositive() {
+        hwTree = HardwareTab({ task, telemetry: configuredCpuTelemetry, onSelectTab: () => {} });
+        return null;
+    }
+    renderToStaticMarkup(<CaptureHwPositive />);
+    const hostKvCard = findElement(hwTree, (n) => n.type === StatCard && n.props?.title === 'Host CPU KV Offload Capacity');
+    const diskKvCard = findElement(hwTree, (n) => n.type === StatCard && n.props?.title === 'Local Storage KV Capacity');
+    assert.ok(hostKvCard, 'Expected Host CPU KV Offload Capacity StatCard');
+    assert.ok(diskKvCard, 'Expected Local Storage KV Capacity StatCard');
+    assert.equal(
+        hostKvCard.props.helpFormula,
+        'Host_CPU_KV = vllm:cache_config_info{num_cpu_blocks × block_size}  [or lmcache:local_cpu_max_bytes]',
+    );
+    assert.equal(
+        diskKvCard.props.helpFormula,
+        'Storage_KV = lmcache:local_disk_max_bytes ?? disk_capacity_bytes',
+    );
+
+    const servingPositiveHtml = renderToStaticMarkup(
+        <ServingTab telemetry={configuredCpuTelemetry} onSelectTab={() => {}} />,
+    );
+    assert.match(servingPositiveHtml, /CPU Capacity/);
+    assert.match(servingPositiveHtml, /32 GiB/);
+    assert.match(servingPositiveHtml, /NVMe Capacity/);
+    assert.match(servingPositiveHtml, /0 B/);
+
+    // 2. External endpoint / Prometheus-only fallback (host_kv_configured: true, cpu_capacity_bytes: null, max: 9.68%)
+    const externalFallbackTelemetry = {
+        ...base,
+        server_telemetry: {
+            ...base.server_telemetry,
+            summary: {
+                ...base.server_telemetry.summary,
+                cpu_cache_usage_percent: { max: 9.68 },
+            },
+            cache_config: {
+                hbm_capacity_tokens: 65536,
+                cpu_capacity_bytes: null,
+                host_kv_configured: true,
+                nvme_capacity_bytes: 0,
+                nvme_kv_configured: false,
+            },
+            series: [
+                {
+                    elapsed_seconds: 5,
+                    kv_cache_usage_percent: 45,
+                    cpu_cache_usage_percent: 9.68,
+                },
+            ],
+        },
+    };
+    const hwExternalHtml = renderToStaticMarkup(
+        <HardwareTab task={task} telemetry={externalFallbackTelemetry} onSelectTab={() => {}} />,
+    );
+    assert.doesNotMatch(hwExternalHtml, /Active \(9\.7% peak\)/);
+    assert.match(hwExternalHtml, /Configured \(capacity unreported\)/);
+    assert.match(hwExternalHtml, /Peak CPU KV Usage/);
+    assert.match(hwExternalHtml, /9\.7%/);
+    assert.doesNotMatch(hwExternalHtml, /Not configured/);
+    const servingExternalHtml = renderToStaticMarkup(
+        <ServingTab telemetry={externalFallbackTelemetry} onSelectTab={() => {}} />,
+    );
+    assert.doesNotMatch(servingExternalHtml, /Active \(9\.7% peak\)/);
+    assert.match(servingExternalHtml, /CPU Capacity/);
+    assert.match(servingExternalHtml, /Active/);
+
+    // 3. Unconfigured state (cpu_capacity_bytes: 0/null, host_kv_configured: false, nvme_kv_configured: false) -> 0 B (Disabled (0 B))
+    const unconfiguredTelemetry = {
+        ...base,
+        server_telemetry: {
+            ...base.server_telemetry,
+            cache_config: {
+                hbm_capacity_tokens: 32768,
+                cpu_capacity_bytes: null,
+                host_kv_configured: false,
+                nvme_capacity_bytes: 0,
+                nvme_kv_configured: false,
+            },
+        },
+    };
+    const hwUnconfiguredHtml = renderToStaticMarkup(
+        <HardwareTab task={task} telemetry={unconfiguredTelemetry} onSelectTab={() => {}} />,
+    );
+    assert.match(hwUnconfiguredHtml, /0 B/);
+    assert.match(hwUnconfiguredHtml, /Disabled \(0 B\)/);
+    assert.match(hwUnconfiguredHtml, /0 tokens/);
+    assert.doesNotMatch(hwUnconfiguredHtml, /Not configured/);
+});
+
+test('t189: AskAiModal uses widened default drawer width, toggles expand/restore header button, and renders full-width overflow-safe markdown cards', async (t) => {
+    const createMemoryStorage = () => {
+        const data = new Map();
+        return {
+            getItem: (k) => (data.has(k) ? data.get(k) : null),
+            setItem: (k, v) => data.set(k, String(v)),
+            removeItem: (k) => data.delete(k),
+        };
+    };
+
+    const gfmTableMarkdown = [
+        '### Bottleneck Diagnosis',
+        '',
+        '| Stage | Metric | Observed | Baseline | Delta | Impact | Recommendation |',
+        '| --- | --- | --- | --- | --- | --- | --- |',
+        '| TTFT | Gateway Share | 40.4% | 8.0% | +32.4% | Critical | Co-locate gateway with inference pods |',
+    ].join('\n');
+
+    await withMountedDom(
+        t,
+        async (url) => {
+            const target = String(url);
+            if (target.includes('/api/v1/ai-providers')) {
+                return Response.json({
+                    items: [{ id: 'prov-1', name: 'OpenAI', model: 'gpt-4o', provider_type: 'openai' }],
+                });
+            }
+            if (target.includes('/ai-analysis')) {
+                return Response.json({
+                    analysis: gfmTableMarkdown,
+                    provider_name: 'OpenAI',
+                    model: 'gpt-4o',
+                    generated_at: '2026-06-01T00:00:00Z',
+                    telemetry_scope: 'full',
+                });
+            }
+            return Response.json({});
+        },
+        async ({ root, doc, win, flush }) => {
+            const storage = createMemoryStorage();
+            win.localStorage = storage;
+            const task = makeRichTask({ id: 'sim-t189-width', model_name: 'Qwen/Qwen3-32B' });
+
+            await act(async () => {
+                root.render(
+                    <AskAiModal
+                        isOpen
+                        onClose={() => {}}
+                        task={task}
+                        taskId="sim-t189-width"
+                        onNavigate={() => {}}
+                    />,
+                );
+            });
+            await flush();
+            await flush();
+
+            const getDialog = () => findElements(doc.body, (el) => el.getAttribute('role') === 'dialog')[0];
+            const getExpandButton = () => findElements(
+                doc.body,
+                (el) => el.tagName === 'BUTTON' && (
+                    el.getAttribute('aria-label') === 'Expand Ask AI drawer width'
+                    || el.getAttribute('aria-label') === 'Restore default drawer width'
+                ),
+            )[0];
+
+            const dialogDefault = getDialog();
+            assert.ok(dialogDefault, 'Expected AskAiModal dialog');
+            const defaultClass = dialogDefault.getAttribute('class') || '';
+            for (const token of ['sm:w-[680px]', 'md:w-[820px]', 'lg:w-[960px]', 'xl:w-[1080px]', 'sm:max-w-[92vw]']) {
+                assert.ok(defaultClass.includes(token), `Expected default dialog class to include ${token}, got: ${defaultClass}`);
+            }
+            assert.ok(!defaultClass.includes('sm:w-[580px]'), 'Old narrow sm:w-[580px] class must be removed');
+            assert.ok(!defaultClass.includes('lg:w-[660px]'), 'Old narrow lg:w-[660px] class must be removed');
+
+            const expandBtn = getExpandButton();
+            assert.ok(expandBtn, 'Expected header expand toggle button');
+            assert.equal(expandBtn.getAttribute('aria-label'), 'Expand Ask AI drawer width');
+            assert.equal(expandBtn.getAttribute('aria-pressed'), 'false');
+            assert.equal(expandBtn.getAttribute('title'), 'Expand width');
+
+            // Toggle to expanded width
+            await act(async () => {
+                reactProps(expandBtn).onClick?.({ preventDefault() {}, stopPropagation() {} });
+            });
+            await flush();
+
+            const expandedClass = getDialog().getAttribute('class') || '';
+            for (const token of ['sm:w-[92vw]', 'lg:w-[1280px]', '2xl:w-[1440px]', 'sm:max-w-[95vw]']) {
+                assert.ok(expandedClass.includes(token), `Expected expanded dialog class to include ${token}, got: ${expandedClass}`);
+            }
+            const restoreBtn = getExpandButton();
+            assert.equal(restoreBtn.getAttribute('aria-label'), 'Restore default drawer width');
+            assert.equal(restoreBtn.getAttribute('aria-pressed'), 'true');
+            assert.equal(restoreBtn.getAttribute('title'), 'Restore default width');
+
+            // Send a follow-up so both user bubble and assistant <article> are mounted
+            const textarea = findElements(doc.body, (el) => el.tagName === 'TEXTAREA')[0];
+            assert.ok(textarea, 'Expected follow-up textarea');
+            await act(async () => {
+                reactProps(textarea).onChange?.({ target: { value: 'Compare gateway vs prefill latency across pods.' } });
+            });
+            const sendBtn = findElements(
+                doc.body,
+                (el) => el.tagName === 'BUTTON' && /\bSend\b/.test(el.textContent),
+            )[0];
+            assert.ok(sendBtn, 'Expected Send button');
+            await act(async () => {
+                reactProps(sendBtn).onClick?.({ preventDefault() {}, stopPropagation() {} });
+            });
+            await flush();
+            await flush();
+
+            const articles = findElements(doc.body, (el) => el.tagName === 'ARTICLE');
+            assert.ok(articles.length >= 1, 'Expected assistant <article> message cards');
+            for (const article of articles) {
+                const articleClass = article.getAttribute('class') || '';
+                assert.ok(articleClass.includes('w-full') && articleClass.includes('min-w-0'), `Expected w-full min-w-0 on assistant <article>, got: ${articleClass}`);
+                assert.doesNotMatch(articleClass, /\bmax-w-/, 'Assistant <article> must not have an artificial max-w-* cap');
+
+                const mdBody = findElements(
+                    article,
+                    (el) => String(el.getAttribute('class') || '').split(/\s+/).includes('markdown-body'),
+                )[0];
+                assert.ok(mdBody, 'Expected .markdown-body container inside assistant <article>');
+                const mdClass = mdBody.getAttribute('class') || '';
+                assert.ok(
+                    mdClass.includes('w-full') && mdClass.includes('min-w-0') && mdClass.includes('overflow-x-auto'),
+                    `Expected w-full min-w-0 overflow-x-auto on .markdown-body, got: ${mdClass}`,
+                );
+            }
+
+            const userBubble = findElements(
+                doc.body,
+                (el) => el.tagName === 'DIV' && el.textContent.includes('Compare gateway vs prefill latency across pods.') && String(el.getAttribute('class') || '').includes('ml-auto'),
+            )[0];
+            assert.ok(userBubble, 'Expected user message bubble');
+            const userClass = userBubble.getAttribute('class') || '';
+            assert.ok(userClass.includes('max-w-[85%]') && userClass.includes('lg:max-w-2xl'), `Expected proportioned user bubble classes, got: ${userClass}`);
+
+            // Toggle back to default width
+            await act(async () => {
+                reactProps(getExpandButton()).onClick?.({ preventDefault() {}, stopPropagation() {} });
+            });
+            await flush();
+
+            const restoredClass = getDialog().getAttribute('class') || '';
+            for (const token of ['sm:w-[680px]', 'md:w-[820px]', 'lg:w-[960px]', 'xl:w-[1080px]', 'sm:max-w-[92vw]']) {
+                assert.ok(restoredClass.includes(token), `Expected restored dialog class to include ${token}, got: ${restoredClass}`);
+            }
+            assert.equal(getExpandButton().getAttribute('aria-pressed'), 'false');
+            assert.equal(getExpandButton().getAttribute('aria-label'), 'Expand Ask AI drawer width');
+        },
+    );
+});
+
+test('t190: Host CPU KV Offload Capacity and Device HBM KV Capacity never duplicate usage percentages or token counts', () => {
+    const base = makeRichTelemetry();
+    const task = makeRichTask();
+
+    const captureHwCard = (telemetry, cardTitle) => {
+        let tree = null;
+        function Capture() {
+            tree = HardwareTab({ task, telemetry, onSelectTab: () => {} });
+            return null;
+        }
+        renderToStaticMarkup(<Capture />);
+        return findElement(tree, (n) => n.type === StatCard && n.props?.title === cardTitle);
+    };
+
+    const captureServingCard = (telemetry, cardTitle) => {
+        let tree = null;
+        function Capture() {
+            tree = ServingTab({ telemetry, onSelectTab: () => {} });
+            return null;
+        }
+        renderToStaticMarkup(<Capture />);
+        return findElement(tree, (n) => n.type === StatCard && n.props?.title === cardTitle);
+    };
+
+    // Branch A: host_kv_configured with 5.5% peak usage and no cpu_capacity_bytes
+    const branchATelemetry = {
+        ...base,
+        server_telemetry: {
+            ...base.server_telemetry,
+            summary: {
+                ...base.server_telemetry.summary,
+                cpu_cache_usage_percent: { max: 5.5 },
+            },
+            cache_config: {
+                hbm_capacity_tokens: 65536,
+                cpu_capacity_bytes: null,
+                cpu_capacity_tokens: null,
+                host_kv_configured: true,
+                nvme_capacity_bytes: 0,
+                nvme_kv_configured: false,
+            },
+            series: [
+                {
+                    elapsed_seconds: 5,
+                    kv_cache_usage_percent: 45,
+                    cpu_cache_usage_percent: 5.5,
+                },
+            ],
+        },
+    };
+
+    const branchAHwCard = captureHwCard(branchATelemetry, 'Host CPU KV Offload Capacity');
+    assert.ok(branchAHwCard, 'Expected Host CPU KV Offload Capacity StatCard');
+    assert.equal(branchAHwCard.props.value, 'Active');
+    assert.deepEqual(
+        branchAHwCard.props.details.map((d) => [d.label, d.value]),
+        [
+            ['Offload Status', 'Configured (capacity unreported)'],
+            ['Peak CPU KV Usage', '5.5%'],
+        ],
+    );
+    const branchAHwCardHtml = renderToStaticMarkup(branchAHwCard);
+    assert.doesNotMatch(branchAHwCardHtml, /Active \(5\.5% peak\)/);
+    assert.equal(branchAHwCardHtml.match(/5\.5%/g)?.length ?? 0, 1, 'Expected 5.5% to appear only once on Host CPU KV Offload Capacity card');
+
+    // Device HBM KV Capacity with hbm_capacity_tokens and no hbm_capacity_bytes should not repeat token count
+    const hbmTokenOnlyCard = captureHwCard(branchATelemetry, 'Device HBM KV Capacity');
+    assert.ok(hbmTokenOnlyCard, 'Expected Device HBM KV Capacity StatCard');
+    assert.equal(hbmTokenOnlyCard.props.value, '65,536 tokens');
+    const hbmTokenOnlyHtml = renderToStaticMarkup(hbmTokenOnlyCard);
+    assert.equal(hbmTokenOnlyHtml.match(/65,536 tokens/g)?.length ?? 0, 1, 'Expected 65,536 tokens to appear only once on Device HBM KV Capacity card');
+
+    const branchAServingCard = captureServingCard(branchATelemetry, 'CPU KV Cache Usage');
+    assert.ok(branchAServingCard, 'Expected CPU KV Cache Usage StatCard in ServingTab');
+    assert.deepEqual(
+        branchAServingCard.props.details.map((d) => [d.label, d.value]),
+        [
+            ['Peak', '5.50%'],
+            ['CPU Capacity', 'Active'],
+        ],
+    );
+
+    // Branch B (without usage %): cpu_capacity_tokens without cpu_capacity_bytes omits duplicate Token Capacity detail
+    const branchBNoUsageTelemetry = {
+        ...base,
+        server_telemetry: {
+            ...base.server_telemetry,
+            summary: {
+                ...base.server_telemetry.summary,
+                cpu_cache_usage_percent: null,
+            },
+            cache_config: {
+                hbm_capacity_bytes: 64 * (1024 ** 3),
+                cpu_capacity_bytes: null,
+                cpu_capacity_tokens: 16384,
+                host_kv_configured: true,
+                nvme_capacity_bytes: 0,
+                nvme_kv_configured: false,
+            },
+        },
+    };
+    const branchBNoUsageCard = captureHwCard(branchBNoUsageTelemetry, 'Host CPU KV Offload Capacity');
+    assert.ok(branchBNoUsageCard);
+    assert.equal(branchBNoUsageCard.props.value, '16,384 tokens');
+    assert.deepEqual(
+        branchBNoUsageCard.props.details.map((d) => [d.label, d.value]),
+        [['Offload Status', 'Configured']],
+    );
+    const branchBNoUsageHtml = renderToStaticMarkup(branchBNoUsageCard);
+    assert.equal(branchBNoUsageHtml.match(/16,384 tokens/g)?.length ?? 0, 1, 'Expected 16,384 tokens to appear only once without usage %');
+
+    // Branch B (with usage %): cpu_capacity_tokens without cpu_capacity_bytes shows Peak CPU KV Usage instead of duplicate tokens
+    const branchBWithUsageTelemetry = {
+        ...branchBNoUsageTelemetry,
+        server_telemetry: {
+            ...branchBNoUsageTelemetry.server_telemetry,
+            summary: {
+                ...branchBNoUsageTelemetry.server_telemetry.summary,
+                cpu_cache_usage_percent: { max: 5.5 },
+            },
+        },
+    };
+    const branchBWithUsageCard = captureHwCard(branchBWithUsageTelemetry, 'Host CPU KV Offload Capacity');
+    assert.ok(branchBWithUsageCard);
+    assert.equal(branchBWithUsageCard.props.value, '16,384 tokens');
+    assert.deepEqual(
+        branchBWithUsageCard.props.details.map((d) => [d.label, d.value]),
+        [
+            ['Offload Status', 'Configured'],
+            ['Peak CPU KV Usage', '5.5%'],
+        ],
+    );
+    const branchBWithUsageHtml = renderToStaticMarkup(branchBWithUsageCard);
+    assert.equal(branchBWithUsageHtml.match(/16,384 tokens/g)?.length ?? 0, 1, 'Expected 16,384 tokens to appear only once with usage %');
+    assert.equal(branchBWithUsageHtml.match(/5\.5%/g)?.length ?? 0, 1, 'Expected 5.5% to appear only once with token capacity');
+});
+
+test('t191: summarizeAskAiHardwareContext, buildBottleneckAskAiPrompt backward compatibility, and isSameBottleneckFinding matching', () => {
+    const xpuTelemetry = makeRichTelemetry({
+        server_telemetry: {
+            available: true,
+            status: 'available',
+            hardware_profiles: [
+                {
+                    display_name: 'Intel GPU',
+                    metric_group: 'XPU',
+                    models: ['Intel Arc Pro B60 Graphics'],
+                },
+            ],
+            per_node: [
+                {
+                    node: 'xpu-node-0',
+                    roles: ['decode'],
+                    allocated_accelerators: 4,
+                    accelerator_capacity: 8,
+                    gpu_memory_total_bytes: 96 * (1024 ** 3),
+                    memory_capacity_bytes: 256 * (1024 ** 3),
+                    devices: [
+                        { device_id: '0', pci_link_gen: 5, pci_lanes: 8, allocated: true },
+                        { device_id: '1', pci_link_gen: 5, pci_lanes: 8, allocated: true },
+                    ],
+                    network_interfaces: [
+                        { device: 'mlx5_0', rdma: true, up: true, speed_gbps: 400 },
+                    ],
+                },
+            ],
+            cache_config: {
+                hbm_capacity_bytes: 96 * (1024 ** 3),
+                cpu_capacity_bytes: 32 * (1024 ** 3),
+                host_kv_configured: true,
+                nvme_capacity_bytes: 0,
+                nvme_kv_configured: false,
+            },
+        },
+    });
+    const xpuSummary = summarizeAskAiHardwareContext(xpuTelemetry, makeRichTask());
+    assert.equal(xpuSummary.hasInventory, true);
+    assert.equal(xpuSummary.badgeText, 'Intel Arc Pro B60 Graphics · 4/8 XPU · Gen5 ×8 · RDMA 400GbE');
+    assert.match(xpuSummary.contextBlock, /Hardware Context:/);
+    assert.match(xpuSummary.contextBlock, /4\/8 XPU allocated, 4 idle/);
+    assert.match(xpuSummary.contextBlock, /PCIe Gen5 ×8/);
+    assert.match(xpuSummary.contextBlock, /mlx5_0 \(400GbE\)/);
+    assert.match(xpuSummary.contextBlock, /Host CPU KV Offload 32 GiB/);
+
+    // Neutral / custom NPU profile never hardcodes GPU or vendor strings
+    const npuTelemetry = {
+        server_telemetry: {
+            available: true,
+            status: 'available',
+            hardware_profile: {
+                id: 'custom-npu',
+                display_name: 'Neural Accel',
+                device_classes: [{ metric_group: 'NPU' }],
+                models: ['Accel-V2'],
+            },
+            per_node: [
+                {
+                    node: 'npu-0',
+                    allocated_accelerators: 2,
+                    accelerator_capacity: 4,
+                    network_interfaces: [{ device: 'eth0', rdma: false, up: true, speed_gbps: 100 }],
+                },
+            ],
+        },
+    };
+    const npuSummary = summarizeAskAiHardwareContext(npuTelemetry, { id: 'npu-task' });
+    assert.equal(npuSummary.hasInventory, true);
+    assert.equal(npuSummary.badgeText, 'Accel-V2 · 2/4 NPU · TCP 100GbE');
+    assert.doesNotMatch(npuSummary.badgeText, /GPU|NVIDIA|CUDA/i);
+
+    // Unknown profile falls back neutrally to Accelerator when counts exist, and empty when nothing reported
+    const emptySummary = summarizeAskAiHardwareContext(null, { id: 'empty-task' });
+    assert.equal(emptySummary.hasInventory, false);
+    assert.equal(emptySummary.badgeText, '');
+    assert.equal(emptySummary.contextBlock, '');
+
+    const finding = {
+        code: 'kv_cache_pressure',
+        severity: 'critical',
+        category: 'memory',
+        role: 'decode',
+        title: 'KV cache pressure exceeded threshold',
+        description: 'HBM KV utilization reached 94%.',
+        evidence: [{ metric: 'KV Cache Peak', value: '94.0%' }],
+        recommendation: 'Enable Host CPU KV offloading or scale decode replicas.',
+    };
+
+    // 1-arg backward compatibility: no Hardware Context section injected
+    const prompt1Arg = buildBottleneckAskAiPrompt(finding);
+    assert.doesNotMatch(prompt1Arg, /Hardware Context:/);
+    assert.match(prompt1Arg, /KV cache pressure exceeded threshold/);
+
+    // 2-arg with summary object: injects Hardware Context and hardware-aware tuning guidance
+    const prompt2Arg = buildBottleneckAskAiPrompt(finding, xpuSummary);
+    assert.match(prompt2Arg, /Hardware Context:/);
+    assert.match(prompt2Arg, /Intel Arc Pro B60 Graphics/);
+    assert.match(prompt2Arg, /4\/8 XPU allocated, 4 idle/);
+    assert.match(prompt2Arg, /idle accelerator slots, interconnect, VRAM\/host KV memory hierarchy/i);
+    assert.ok(prompt2Arg.length <= 4000);
+
+    // isSameBottleneckFinding edge cases
+    assert.equal(
+        isSameBottleneckFinding(
+            { code: '  POD_SKEW ', role: ' Prefill ', title: 'Prefill pod skew' },
+            { code: 'pod_skew', role: 'prefill', title: 'Different display title' },
+        ),
+        true,
+        'Same normalized code and role should match',
+    );
+    assert.equal(
+        isSameBottleneckFinding(
+            { code: 'pod_skew', role: 'prefill', title: 'Prefill pod skew' },
+            { code: 'pod_skew', role: 'decode', title: 'Decode pod skew' },
+        ),
+        false,
+        'Same code with different role must remain distinct',
+    );
+    assert.equal(
+        isSameBottleneckFinding(
+            { code: '', role: 'decode', title: '  Queue Depth Spike ' },
+            { title: 'queue depth spike', role: 'DECODE' },
+        ),
+        true,
+        'Fallback to normalized (title, role) when code is empty',
+    );
+    assert.equal(
+        isSameBottleneckFinding(
+            { code: '', title: 'Queue Depth Spike' },
+            { code: '', title: 'Queue Depth Spike' },
+        ),
+        true,
+        'Fallback to normalized title when code and role are empty',
+    );
+    assert.equal(
+        isSameBottleneckFinding(null, { code: 'pod_skew' }),
+        false,
+    );
+});
+
+test('t191: AskAiModal surfaces hardware badge/prompt, reuses/scrolls/highlights existing bottleneck answer with 0 API calls, distinguishes roles, and supports Re-analyze & Regenerate', async (t) => {
+    const prefillSkew = {
+        code: 'pod_skew',
+        severity: 'warning',
+        category: 'routing',
+        role: 'prefill',
+        title: 'Prefill pod skew',
+        description: 'Prefill pod 0 receives disproportionate traffic.',
+        evidence: [{ metric: 'Prefill Skew', value: '1.85x' }],
+        recommendation: 'Adjust EPP queue scoring.',
+    };
+    const decodeSkew = {
+        code: 'pod_skew',
+        severity: 'critical',
+        category: 'routing',
+        role: 'decode',
+        title: 'Decode pod skew',
+        description: 'Decode pod 0 saturates while peer pods sit idle.',
+        evidence: [{ metric: 'Decode Skew', value: '2.40x' }],
+        recommendation: 'Spread decode requests across idle XPU slots.',
+    };
+
+    const telemetryPayload = makeRichTelemetry({
+        forensics: {
+            telemetry_scope: 'full',
+            verdict: { code: 'pod_skew', severity: 'critical', reason: 'Pod skew detected' },
+            findings: [prefillSkew, decodeSkew],
+        },
+        client_series: {
+            bucket_seconds: 30,
+            duration_seconds: 120,
+            warmup_seconds: 15,
+            buckets: [],
+            windows: { profiling: { duration_seconds: 105 }, full: { duration_seconds: 120 } },
+        },
+        server_telemetry: {
+            available: true,
+            status: 'available',
+            hardware_profiles: [
+                {
+                    display_name: 'Intel GPU',
+                    metric_group: 'XPU',
+                    models: ['Intel Arc Pro B60 Graphics'],
+                },
+            ],
+            per_node: [
+                {
+                    node: 'xpu-node-0',
+                    roles: ['prefill', 'decode'],
+                    allocated_accelerators: 4,
+                    accelerator_capacity: 8,
+                    gpu_memory_total_bytes: 96 * (1024 ** 3),
+                    memory_capacity_bytes: 256 * (1024 ** 3),
+                    devices: [{ device_id: '0', pci_link_gen: 5, pci_lanes: 8, allocated: true }],
+                    network_interfaces: [{ device: 'mlx5_0', rdma: true, up: true, speed_gbps: 400 }],
+                },
+            ],
+            cache_config: {
+                hbm_capacity_bytes: 96 * (1024 ** 3),
+                cpu_capacity_bytes: 32 * (1024 ** 3),
+                host_kv_configured: true,
+                nvme_capacity_bytes: 0,
+                nvme_kv_configured: false,
+            },
+            per_pod: [],
+            series: [],
+            summary: {},
+        },
+    });
+    const taskPayload = makeRichTask({ id: 'sim-t191-reuse', model_name: 'Qwen/Qwen3-32B', status: 'completed' });
+
+    const aiRequests = [];
+    let resolveProvidersDeferred = null;
+    let holdProvidersPending = false;
+    let failNextAnalysis = false;
+
+    await withMountedDom(
+        t,
+        async (url, init) => {
+            const target = String(url);
+            if (target.includes('/telemetry')) return Response.json(telemetryPayload);
+            if (target.includes('/tasks/sim-t191-reuse/ai-analysis')) {
+                const body = JSON.parse(init?.body || '{}');
+                aiRequests.push(body);
+                if (failNextAnalysis) {
+                    failNextAnalysis = false;
+                    return Response.json({ detail: 'Upstream provider timeout' }, { status: 502 });
+                }
+                return Response.json({
+                    analysis: `Diagnosis #${aiRequests.length} for ${body.question ? 'bottleneck' : 'full-run'}`,
+                    provider_name: 'OpenAI',
+                    model: 'gpt-4o',
+                    generated_at: '2026-06-01T00:00:00Z',
+                    telemetry_scope: 'full',
+                });
+            }
+            if (target.includes('/tasks/sim-t191-reuse')) return Response.json({ task: taskPayload });
+            if (target.includes('/api/v1/ai-providers')) {
+                if (holdProvidersPending) {
+                    await new Promise((resolve) => {
+                        resolveProvidersDeferred = resolve;
+                    });
+                }
+                return Response.json({ items: [{ id: 'prov-1', name: 'OpenAI', model: 'gpt-4o', provider_type: 'openai' }] });
+            }
+            return Response.json({ items: [], backends: [] });
+        },
+        async ({ root, doc, win, flush }) => {
+            const storageMap = new Map();
+            win.localStorage = {
+                getItem: (k) => (storageMap.has(k) ? storageMap.get(k) : null),
+                setItem: (k, v) => storageMap.set(k, String(v)),
+                removeItem: (k) => storageMap.delete(k),
+            };
+            win.location = new URL('http://localhost/?taskId=sim-t191-reuse');
+
+            const scrollCalls = [];
+            const origCreateElement = doc.createElement.bind(doc);
+            doc.createElement = (tag) => {
+                const node = origCreateElement(tag);
+                if (tag === 'article' || tag === 'div') {
+                    node.scrollIntoView = (opts) => {
+                        scrollCalls.push({
+                            tag: node.tagName,
+                            msgIndex: node.getAttribute?.('data-ask-ai-msg-index') ?? null,
+                            opts,
+                        });
+                    };
+                }
+                return node;
+            };
+
+            await act(async () => {
+                root.render(<SimulationTaskDetails onNavigate={() => {}} />);
+            });
+            await flush();
+            await flush();
+
+            const bottlenecksTab = findElements(
+                doc.body,
+                (el) => el.getAttribute?.('role') === 'tab' && /Bottlenecks/.test(el.textContent),
+            )[0];
+            assert.ok(bottlenecksTab, 'Expected Bottlenecks tab');
+            await act(async () => {
+                reactProps(bottlenecksTab).onClick?.({ preventDefault() {}, stopPropagation() {} });
+            });
+            await flush();
+
+            const askButtons = findElements(
+                doc.body,
+                (el) => el.tagName === 'BUTTON' && el.getAttribute?.('data-ask-ai-finding') === 'pod_skew',
+            );
+            assert.equal(askButtons.length, 2, 'Expected two pod_skew Ask AI buttons (prefill & decode)');
+            const prefillBtn = askButtons.find((b) => b.getAttribute('aria-label') === 'Ask AI about Prefill pod skew');
+            const decodeBtn = askButtons.find((b) => b.getAttribute('aria-label') === 'Ask AI about Decode pod skew');
+            assert.ok(prefillBtn && decodeBtn);
+
+            // Test 1: First click on Prefill pod skew -> 1 API call with hardware context + hardware badge in modal
+            await act(async () => {
+                reactProps(prefillBtn).onClick?.({ preventDefault() {}, stopPropagation() {} });
+            });
+            await flush();
+            await flush();
+
+            assert.equal(aiRequests.length, 1);
+            assert.match(aiRequests[0].question, /Prefill pod skew/);
+            assert.match(aiRequests[0].question, /Hardware Context:/);
+            assert.match(aiRequests[0].question, /Intel Arc Pro B60 Graphics/);
+            assert.match(aiRequests[0].question, /4\/8 XPU allocated, 4 idle/);
+
+            const hwBadge = findElements(
+                doc.body,
+                (el) => el.getAttribute?.('data-ask-ai-hardware-summary') === 'true',
+            )[0];
+            assert.ok(hwBadge, 'Expected hardware summary badge inside AskAiModal');
+            assert.match(hwBadge.textContent, /Intel Arc Pro B60 Graphics · 4\/8 XPU · Gen5 ×8 · RDMA 400GbE/);
+
+            // Verify category/role/code/title/severity persisted on user message
+            const savedAfterFirst = loadSavedAskAiAnalysis('sim-t191-reuse', win.localStorage);
+            assert.equal(savedAfterFirst?.messages?.[0]?.bottleneckContext?.code, 'pod_skew');
+            assert.equal(savedAfterFirst?.messages?.[0]?.bottleneckContext?.role, 'prefill');
+            assert.equal(savedAfterFirst?.messages?.[0]?.bottleneckContext?.category, 'routing');
+
+            // Test 3a: Close modal and click Decode pod skew (same code, different role) -> 2nd API call
+            const closeBtn1 = findElements(
+                doc.body,
+                (el) => el.tagName === 'BUTTON' && el.getAttribute?.('aria-label') === 'Close Ask AI drawer',
+            )[0];
+            await act(async () => {
+                reactProps(closeBtn1).onClick?.({ preventDefault() {}, stopPropagation() {} });
+            });
+            await flush();
+
+            await act(async () => {
+                reactProps(decodeBtn).onClick?.({ preventDefault() {}, stopPropagation() {} });
+            });
+            await flush();
+            await flush();
+
+            assert.equal(aiRequests.length, 2, 'Same code with different role (decode vs prefill) must run fresh analysis');
+            assert.match(aiRequests[1].question, /Decode pod skew/);
+            assert.match(aiRequests[1].question, /Role: decode/);
+
+            // Test 2 & 3b: Close modal, hold providers pending, re-click Prefill pod skew ->
+            // resolves immediately without waiting on providers, scrolls to index 1, highlights it, and makes 0 new API calls!
+            const closeBtn2 = findElements(
+                doc.body,
+                (el) => el.tagName === 'BUTTON' && el.getAttribute?.('aria-label') === 'Close Ask AI drawer',
+            )[0];
+            await act(async () => {
+                reactProps(closeBtn2).onClick?.({ preventDefault() {}, stopPropagation() {} });
+            });
+            await flush();
+
+            holdProvidersPending = true;
+            scrollCalls.length = 0;
+            await act(async () => {
+                reactProps(prefillBtn).onClick?.({ preventDefault() {}, stopPropagation() {} });
+            });
+            await flush();
+
+            assert.equal(aiRequests.length, 2, 'Re-clicking already-analyzed bottleneck A must make ZERO new API calls');
+            const highlightedPrefill = findElements(
+                doc.body,
+                (el) => el.tagName === 'ARTICLE' && el.getAttribute?.('data-ask-ai-highlighted') === 'true',
+            );
+            assert.equal(highlightedPrefill.length, 1);
+            assert.equal(highlightedPrefill[0].getAttribute('data-ask-ai-msg-index'), '1');
+            assert.ok(
+                scrollCalls.some((c) => c.tag === 'ARTICLE' && c.msgIndex === '1' && c.opts?.block === 'start'),
+                `Expected smooth scrollIntoView on bottleneck A article (index 1), saw: ${JSON.stringify(scrollCalls)}`,
+            );
+            assert.ok(
+                !scrollCalls.some((c) => c.tag === 'DIV' && c.msgIndex === null),
+                'Must not override targeted scroll with bottom scrollIntoView',
+            );
+
+            // Finish pending providers load cleanly
+            holdProvidersPending = false;
+            await act(async () => {
+                resolveProvidersDeferred?.();
+            });
+            await flush();
+
+            // Re-click Decode pod skew while modal is STILL open -> scrolls to index 3, highlights it, 0 new API calls!
+            scrollCalls.length = 0;
+            await act(async () => {
+                reactProps(decodeBtn).onClick?.({ preventDefault() {}, stopPropagation() {} });
+            });
+            await flush();
+
+            assert.equal(aiRequests.length, 2, 'Re-clicking already-analyzed bottleneck B while open must make ZERO new API calls');
+            const highlightedDecode = findElements(
+                doc.body,
+                (el) => el.tagName === 'ARTICLE' && el.getAttribute?.('data-ask-ai-highlighted') === 'true',
+            );
+            assert.equal(highlightedDecode.length, 1);
+            assert.equal(highlightedDecode[0].getAttribute('data-ask-ai-msg-index'), '3');
+            assert.ok(
+                scrollCalls.some((c) => c.tag === 'ARTICLE' && c.msgIndex === '3' && c.opts?.block === 'start'),
+            );
+
+            // Follow-up after existing-bottleneck jump must still scroll to bottom (no leaked suppressNextBottomScrollRef)
+            scrollCalls.length = 0;
+            const followUpInput = findElements(doc.body, (el) => el.tagName === 'TEXTAREA')[0];
+            assert.ok(followUpInput, 'Expected follow-up textarea');
+            await act(async () => {
+                reactProps(followUpInput).onChange?.({ target: { value: 'Check RDMA headroom for decode scaling.' } });
+            });
+            const sendFollowUpBtn = findElements(
+                doc.body,
+                (el) => el.tagName === 'BUTTON' && /\bSend\b/.test(el.textContent),
+            )[0];
+            await act(async () => {
+                reactProps(sendFollowUpBtn).onClick?.({ preventDefault() {}, stopPropagation() {} });
+            });
+            await flush();
+            await flush();
+            assert.equal(aiRequests.length, 3, 'Follow-up after existing-bottleneck jump should submit');
+            assert.ok(
+                scrollCalls.some((c) => c.tag === 'DIV' && c.msgIndex === null && c.opts?.block === 'nearest'),
+                `Expected follow-up append to scroll messagesEndRef to bottom, saw: ${JSON.stringify(scrollCalls)}`,
+            );
+
+            // Test 4a: Failed per-turn Regenerate must NOT highlight or scroll stale turn and must show alert
+            failNextAnalysis = true;
+            scrollCalls.length = 0;
+            const regenPrefillBtn = findElements(
+                doc.body,
+                (el) => el.tagName === 'BUTTON' && el.getAttribute?.('data-ask-ai-regenerate-turn') === '1',
+            )[0];
+            assert.ok(regenPrefillBtn, 'Expected per-turn Regenerate button for bottleneck A');
+            await act(async () => {
+                reactProps(regenPrefillBtn).onClick?.({ preventDefault() {}, stopPropagation() {} });
+            });
+            await flush();
+            await flush();
+
+            assert.equal(aiRequests.length, 4, 'Failed Regenerate attempt should have made request #4');
+            assert.equal(
+                findElements(doc.body, (el) => el.getAttribute?.('data-ask-ai-highlighted') === 'true').length,
+                0,
+                'Failed per-turn Regenerate must not highlight stale answer',
+            );
+            assert.ok(
+                !scrollCalls.some((c) => c.tag === 'ARTICLE' && c.msgIndex === '1'),
+                'Failed per-turn Regenerate must not scroll stale answer over error banner',
+            );
+            assert.match(doc.body.textContent, /Upstream provider timeout/);
+
+            // Test 4b: Successful per-turn Regenerate on bottleneck A updates in place and highlights turn
+            await act(async () => {
+                reactProps(regenPrefillBtn).onClick?.({ preventDefault() {}, stopPropagation() {} });
+            });
+            await flush();
+            await flush();
+
+            assert.equal(aiRequests.length, 5, 'Clicking per-turn Regenerate must trigger a fresh API call');
+            assert.match(aiRequests[4].question, /Prefill pod skew/);
+            assert.match(doc.body.textContent, /Diagnosis #5 for bottleneck/);
+            assert.equal(
+                findElements(doc.body, (el) => el.tagName === 'ARTICLE' && el.getAttribute?.('data-ask-ai-highlighted') === 'true')[0]?.getAttribute('data-ask-ai-msg-index'),
+                '1',
+                'Successful per-turn Regenerate should highlight updated bottleneck A answer',
+            );
+
+            // Test 4c: Clicking explicit header Re-analyze triggers fresh regeneration (callCount becomes 6)
+            const reanalyzeBtn = findElements(
+                doc.body,
+                (el) => el.tagName === 'BUTTON' && /\bRe-analyze\b/.test(el.textContent),
+            )[0];
+            assert.ok(reanalyzeBtn, 'Expected header Re-analyze button');
+            await act(async () => {
+                reactProps(reanalyzeBtn).onClick?.({ preventDefault() {}, stopPropagation() {} });
+            });
+            await flush();
+            await flush();
+
+            assert.equal(aiRequests.length, 6, 'Clicking explicit Re-analyze must trigger a fresh API call');
+            assert.equal(aiRequests[5].question, undefined);
+            assert.match(doc.body.textContent, /Diagnosis #6 for full-run/);
+        },
+    );
 });
