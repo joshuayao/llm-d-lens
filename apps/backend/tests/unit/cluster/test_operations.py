@@ -1584,7 +1584,21 @@ def test_gateway_authz_is_a_manifest_operation_with_ssar_checks(monkeypatch):
         )
         if provider == "istio":
             dr = next(doc for doc in authz.apply.manifests if doc.get("kind") == "DestinationRule")
-            assert dr["spec"]["trafficPolicy"] == {"connectionPool": {"http": {"idleTimeout": "90s"}}}
+            assert dr["spec"]["trafficPolicy"] == {
+                "connectionPool": {
+                    "tcp": {
+                        "maxConnections": 1024,
+                        "connectTimeout": "2s",
+                        "tcpKeepalive": {"time": "60s", "interval": "15s", "probes": 4},
+                    },
+                    "http": {
+                        "idleTimeout": "90s",
+                        "http1MaxPendingRequests": 1024,
+                        "http2MaxRequests": 1024,
+                        "maxRequestsPerConnection": 0,
+                    },
+                }
+            }
         expected_checks = {
             (verb, "", resource, None, "namespace")
             for resource in ("services", "endpoints")
