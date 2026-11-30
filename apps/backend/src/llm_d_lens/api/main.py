@@ -44,6 +44,7 @@ from llm_d_lens.configuration import router as configuration_router
 from llm_d_lens.configuration.router import legacy_router as legacy_configuration_router
 from llm_d_lens.dashboard.collector import reset_collector
 from llm_d_lens.dashboard.router import router as dashboard_router
+from llm_d_lens.db.settings import shutdown_embedded_postgres
 from llm_d_lens.db.system_router import router as system_database_router
 from llm_d_lens.deploy.guide_planning import router as guide_planning_router
 from llm_d_lens.deploy.remote_deploy import router as remote_deploy_router
@@ -329,6 +330,10 @@ async def _auth_shutdown() -> None:
         _welcome_check_task = None
     _welcome_check_stop = None
     reset_collector()
+    try:
+        shutdown_embedded_postgres()
+    except Exception:  # noqa: BLE001 - shutdown must not fail on embedded DB cleanup
+        logger.warning("embedded PostgreSQL did not stop cleanly", exc_info=True)
 
 
 app.include_router(simulation_router)

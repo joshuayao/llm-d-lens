@@ -1,0 +1,82 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    profiles: ["bundled-db"]
+    restart: unless-stopped
+    stop_grace_period: 30s
+    security_opt:
+      - no-new-privileges:true
+    environment:
+      POSTGRES_DB: ${DB_NAME:-lens}
+      POSTGRES_USER: ${DB_USER:-lens}
+      POSTGRES_PASSWORD: ${DB_EMBEDDED_PASSWORD:-}
+    volumes:
+      - lens_pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", 'pg_isready -U "$$POSTGRES_USER" -d "$$POSTGRES_DB"']
+      interval: 5s
+      timeout: 5s
+      retries: 10
+      start_period: 10s
+
+  app:
+    profiles: ["default"]
+    image: ${LENS_IMAGE:-ghcr.io/llm-d-incubation/llm-d-lens:latest}
+    pull_policy: ${LENS_PULL_POLICY:-missing}
+    init: true
+    stop_grace_period: 30s
+    restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    ports:
+      - "${APP_BIND_HOST:-0.0.0.0}:${APP_PORT:-3000}:${APP_PORT:-3000}"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    depends_on:
+      postgres:
+        condition: service_healthy
+        required: false
+    environment:
+      BACKEND_PORT: ${APP_PORT:-3000}
+      ENABLE_HTTPS: ${ENABLE_HTTPS:-1}
+      LENS_DATA_DIR: /var/lib/lens
+      LENS_CACHE_DIR: /var/cache/lens
+      LENS_LOG_DIR: /var/log/lens
+      LLM_D_BENCH_DB_BOOTSTRAP_FILE: /var/lib/lens/db-bootstrap.json
+      LLM_D_BENCH_EMBEDDED_DB_DIR: /var/lib/lens/db/data
+      LENS_DB_ENGINE: ${LENS_DB_ENGINE:-postgresql}
+      LENS_DB_HOST: ${LENS_DB_HOST:-}
+      LENS_DB_PORT: ${LENS_DB_PORT:-}
+      LENS_DB_NAME: ${LENS_DB_NAME:-${DB_NAME:-lens}}
+      LENS_DB_USER: ${LENS_DB_USER:-${DB_USER:-lens}}
+      LENS_DB_PASSWORD: ${LENS_DB_PASSWORD:-}
+      LENS_AUTO_MIGRATE: ${LENS_AUTO_MIGRATE:-0}
+      LENS_PUBLIC_HOST: ${LENS_PUBLIC_HOST:-}
+      LENS_MODEL_GATEWAY_AUTHZ_TLS_INSECURE: ${LENS_MODEL_GATEWAY_AUTHZ_TLS_INSECURE:-}
+      KUBECONFIG: ${KUBECONFIG:-}
+      LENS_KUBECONFIG_EGRESS_ALLOWLIST: ${LENS_KUBECONFIG_EGRESS_ALLOWLIST:-}
+      LLM_D_BENCH_DATABASE_URL: ${LLM_D_BENCH_DATABASE_URL:-}
+      HTTP_PROXY: ${HTTP_PROXY:-}
+      HTTPS_PROXY: ${HTTPS_PROXY:-}
+      NO_PROXY: ${NO_PROXY:-}
+      http_proxy: ${http_proxy:-}
+      https_proxy: ${https_proxy:-}
+      no_proxy: ${no_proxy:-}
+      SSL_CERT_FILE: ${SSL_CERT_FILE:-}
+      REQUESTS_CA_BUNDLE: ${REQUESTS_CA_BUNDLE:-}
+      NODE_EXTRA_CA_CERTS: ${NODE_EXTRA_CA_CERTS:-}
+      TLS_CA_FILE: ${TLS_CA_FILE:-}
+    volumes:
+      - lens_data:/var/lib/lens
+      - lens_cache:/var/cache/lens
+      - lens_logs:/var/log/lens
+      - lens_certs:/etc/lens/certs:ro
+
+volumes:
+  lens_data:
+  lens_cache:
+  lens_logs:
+  lens_certs:
+  lens_pgdata:

@@ -18,6 +18,7 @@ in sync.
 from __future__ import annotations
 
 import argparse
+import ipaddress
 import sys
 from urllib.parse import quote
 
@@ -31,17 +32,45 @@ from llm_d_lens.db.system_router import (
 )
 
 
+def _validate_and_format_host(host: str) -> str:
+    if not host:
+        raise ValueError("database host must not be empty")
+    if host.startswith("-"):
+        raise ValueError("database host must not start with '-'")
+    if any(ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7F or ch in "/?#@\\" for ch in host):
+        raise ValueError("database host contains invalid characters")
+    if host.startswith("[") or host.endswith("]"):
+        if not (host.startswith("[") and host.endswith("]")):
+            raise ValueError("database host has unmatched brackets")
+        inner = host[1:-1]
+        try:
+            ipaddress.IPv6Address(inner)
+        except ipaddress.AddressValueError as exc:
+            raise ValueError(f"invalid IPv6 database host: {host!r}") from exc
+        return host
+    if "[" in host or "]" in host:
+        raise ValueError("database host contains unexpected brackets")
+    if ":" in host:
+        try:
+            ipaddress.IPv6Address(host)
+        except ipaddress.AddressValueError as exc:
+            raise ValueError(f"invalid database host (unexpected ':'): {host!r}") from exc
+        return f"[{host}]"
+    return host
+
+
 def _build_external_database_url(
     engine: str, *, username: str, password: str, host: str, port: str, dbname: str
 ) -> str:
+    formatted_host = _validate_and_format_host(host)
     auth = ""
     if username:
-        auth = quote(username)
+        auth = quote(username, safe="")
         if password:
-            auth += f":{quote(password)}"
+            auth += f":{quote(password, safe='')}"
         auth += "@"
     port_suffix = f":{port}" if port else ""
-    return f"{engine}://{auth}{host}{port_suffix}/{dbname}"
+    return f"{engine}://{auth}{formatted_host}{port_suffix}/{quote(dbname, safe='')}"
 
 
 def _parse_args(argv: list[str] | None) -> argparse.Namespace:
@@ -85,14 +114,18 @@ def main(argv: list[str] | None = None) -> int:
         if args.mode != "external" or not args.host or not args.dbname:
             print("error: --test-connection requires --mode external, --host, and --dbname", file=sys.stderr)
             return 2
-        database_url = _build_external_database_url(
-            args.engine,
-            username=args.username,
-            password=args.password,
-            host=args.host,
-            port=args.port,
-            dbname=args.dbname,
-        )
+        try:
+            database_url = _build_external_database_url(
+                args.engine,
+                username=args.username,
+                password=args.password,
+                host=args.host,
+                port=args.port,
+                dbname=args.dbname,
+            )
+        except ValueError as error:
+            print(f"error: {error}", file=sys.stderr)
+            return 2
         try:
             _probe_external_connection(database_url)
         except Exception as error:  # noqa: BLE001 -- top-level CLI boundary, surface any failure as a clean message
@@ -109,14 +142,18 @@ def main(argv: list[str] | None = None) -> int:
         if not args.host or not args.dbname:
             print("error: --mode external requires --host and --dbname", file=sys.stderr)
             return 2
-        database_url = _build_external_database_url(
-            args.engine,
-            username=args.username,
-            password=args.password,
-            host=args.host,
-            port=args.port,
-            dbname=args.dbname,
-        )
+        try:
+            database_url = _build_external_database_url(
+                args.engine,
+                username=args.username,
+                password=args.password,
+                host=args.host,
+                port=args.port,
+                dbname=args.dbname,
+            )
+        except ValueError as error:
+            print(f"error: {error}", file=sys.stderr)
+            return 2
     else:
         database_url = None
 

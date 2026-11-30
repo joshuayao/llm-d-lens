@@ -307,3 +307,24 @@ def test_build_engine_applies_pool_settings_only_to_non_sqlite(monkeypatch, tmp_
         assert file_engine.pool._timeout != 15.0
     finally:
         file_engine.dispose()
+
+
+def test_app_shutdown_stops_embedded_postgres_gracefully(monkeypatch):
+    import asyncio
+
+    from llm_d_lens.api import main as api_main
+
+    calls: list[str] = []
+    monkeypatch.setattr(api_main, "reset_collector", lambda: calls.append("reset_collector"))
+    monkeypatch.setattr(api_main, "shutdown_embedded_postgres", lambda: calls.append("shutdown_embedded_postgres"))
+
+    asyncio.run(api_main._auth_shutdown())
+    assert calls == ["reset_collector", "shutdown_embedded_postgres"]
+
+    def _fail_shutdown() -> None:
+        calls.append("shutdown_failed")
+        raise RuntimeError("cleanup error")
+
+    monkeypatch.setattr(api_main, "shutdown_embedded_postgres", _fail_shutdown)
+    asyncio.run(api_main._auth_shutdown())
+    assert calls == ["reset_collector", "shutdown_embedded_postgres", "reset_collector", "shutdown_failed"]

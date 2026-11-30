@@ -1,0 +1,870 @@
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import {
+  chmodSync,
+  copyFileSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
+import { execFileSync, spawnSync } from 'node:child_process';
+
+const REPO_ROOT = resolve('.');
+const INSTALLER_PATH = resolve('scripts/LensInstaller-Docker.sh');
+const RUN_BACKEND_PATH = resolve('hack/run-backend.sh');
+const CERT_SCRIPT_PATH = resolve('hack/generate-self-signed-cert.sh');
+
+const BASH32_FORBIDDEN = [
+  { name: 'declare -A', pattern: /\bdeclare\s+-A\b/ },
+  { name: 'mapfile', pattern: /\bmapfile\b/ },
+  { name: 'readarray', pattern: /\breadarray\b/ },
+  { name: '${var,,}', pattern: /\$\{[A-Za-z_][A-Za-z0-9_]*,,/ },
+  { name: '${var^^}', pattern: /\$\{[A-Za-z_][A-Za-z0-9_]*\^\^/ },
+  { name: '|&', pattern: /\|&/ },
+  { name: 'coproc', pattern: /\bcoproc\b/ },
+  { name: 'date +%N', pattern: /date[^#\n]*%N/ },
+  { name: 'sed -i', pattern: /\bsed\s+-i\b/ },
+  { name: 'readlink -f', pattern: /\breadlink\s+-f\b/ },
+];
+
+function stripCommentLines(source) {
+  return source
+    .split('\n')
+    .filter(line => !/^\s*#/.test(line))
+    .join('\n');
+}
+
+function assertBash32Portable(filePath, { allowHostnameDashI = false } = {}) {
+  const raw = readFileSync(filePath, 'utf8');
+  const code = stripCommentLines(raw);
+  for (const rule of BASH32_FORBIDDEN) {
+    assert.equal(
+      rule.pattern.test(code),
+      false,
+      `${filePath} must not use non-Bash-3.2/non-POSIX construct: ${rule.name}`,
+    );
+  }
+  if (!allowHostnameDashI) {
+    assert.equal(
+      /\bhostname\s+-I\b/.test(code),
+      false,
+      `${filePath} must not use GNU-only 'hostname -I'`,
+    );
+  }
+}
+
+function extractEmbeddedHeredoc(scriptText, filename) {
+  const startMarker = `# BEGIN EMBEDDED ${filename}`;
+  const endMarker = `# END EMBEDDED ${filename}`;
+  const startIdx = scriptText.indexOf(startMarker);
+  const endIdx = scriptText.indexOf(endMarker);
+  assert.notEqual(startIdx, -1, `Missing ${startMarker} in ${INSTALLER_PATH}`);
+  assert.notEqual(endIdx, -1, `Missing ${endMarker} in ${INSTALLER_PATH}`);
+  const block = scriptText.slice(startIdx + startMarker.length, endIdx);
+  const lines = block.split('\n');
+  // lines[0] is empty after startMarker, lines[1] is "    cat <<'__LENS_...__' > \"$1\""
+  const catIdx = lines.findIndex(line => /^\s*cat\s+<<'__LENS_/.test(line));
+  assert.notEqual(catIdx, -1, `Missing heredoc start inside ${startMarker}`);
+  const eofIdx = lines.findIndex((line, i) => i > catIdx && /^__LENS_.*__$/.test(line));
+  assert.notEqual(eofIdx, -1, `Missing heredoc terminator inside ${startMarker}`);
+  return lines.slice(catIdx + 1, eofIdx).join('\n') + '\n';
+}
+
+function makeTempDir(t, prefix = 'lens-docker-test-') {
+  const dir = mkdtempSync(join(tmpdir(), prefix));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  return dir;
+}
+
+function createMockBin(root, { dockerLogPath, imageExists = true, certsExist = true, repoDigest = 'ghcr.io/llm-d-incubation/llm-d-lens@sha256:deadbeef' } = {}) {
+  const binDir = join(root, 'mock-bin');
+  mkdirSync(binDir, { recursive: true });
+
+  const dockerScript = `#!/usr/bin/env bash
+set -euo pipefail
+log_file="${dockerLogPath}"
+printf '%s\n' "$*" >> "$log_file"
+
+if [[ "\${1:-}" == "info" ]]; then
+  if [[ "\${2:-}" == "--format" && "\${3:-}" == "{{.Architecture}}" ]]; then
+    echo "x86_64"
+    exit 0
+  fi
+  if [[ "\${2:-}" == "--format" && "\${3:-}" == "{{.SecurityOptions}}" ]]; then
+    echo "[name=seccomp,profile=builtin]"
+    exit 0
+  fi
+  exit 0
+fi
+
+if [[ "\${1:-}" == "network" && "\${2:-}" == "inspect" ]]; then
+  exit 0
+fi
+
+if [[ "\${1:-}" == "image" && "\${2:-}" == "inspect" ]]; then
+  exit ${imageExists ? '0' : '1'}
+fi
+
+if [[ "\${1:-}" == "inspect" ]]; then
+  if [[ -n "${repoDigest}" ]]; then
+    echo "${repoDigest}"
+  fi
+  exit 0
+fi
+
+if [[ "\${1:-}" == "volume" ]]; then
+  exit 0
+fi
+
+if [[ "\${1:-}" == "compose" ]]; then
+  shift
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --project-directory|--env-file|-f) shift 2 ;;
+      *) break ;;
+    esac
+  done
+  case "\${1:-}" in
+    version)
+      echo "2.29.1"
+      exit 0
+      ;;
+    ps)
+      if [[ "\${2:-}" == "-q" ]]; then
+        echo "mock-container-id"
+      else
+        echo "NAME   STATUS"
+        echo "app    running (healthy)"
+      fi
+      exit 0
+      ;;
+    run)
+      # Consume stdin if any (e.g. kubeconfig sync or BYO TLS certs)
+      if [[ ! -t 0 ]]; then
+        cat > "${join(root, 'last-docker-run-stdin.txt')}"
+      fi
+      if [[ "${certsExist ? '1' : '0'}" == "0" && "$*" == *"test -s /etc/lens/certs/prism.crt"* ]]; then
+        exit 1
+      fi
+      exit 0
+      ;;
+    exec)
+      shift
+      if [[ "$*" == *"initial_admin.txt"* && "$*" == *"test -f"* ]]; then
+        exit 0
+      fi
+      if [[ "$*" == *"cat /var/lib/lens/credentials/initial_admin.txt"* ]]; then
+        echo "username: admin"
+        echo "password: mock-password"
+        exit 0
+      fi
+      exit 0
+      ;;
+    up|stop|restart|down|pull|build|logs)
+      exit 0
+      ;;
+  esac
+fi
+
+exit 0
+`;
+  writeFileSync(join(binDir, 'docker'), dockerScript);
+  chmodSync(join(binDir, 'docker'), 0o755);
+
+  const curlScript = `#!/usr/bin/env bash
+exit 0
+`;
+  writeFileSync(join(binDir, 'curl'), curlScript);
+  chmodSync(join(binDir, 'curl'), 0o755);
+
+  // Stub ss/lsof/nc so port_in_use reports free ports deterministically.
+  writeFileSync(join(binDir, 'ss'), '#!/usr/bin/env bash\nexit 0\n');
+  chmodSync(join(binDir, 'ss'), 0o755);
+
+  return binDir;
+}
+
+test('shell scripts pass bash -n and strict Bash 3.2 portability lint', t => {
+  const scripts = [
+    { path: INSTALLER_PATH, allowHostnameDashI: false },
+    { path: RUN_BACKEND_PATH, allowHostnameDashI: false },
+    { path: CERT_SCRIPT_PATH, allowHostnameDashI: true },
+  ];
+  const entrypoint = resolve('deploy/docker-entrypoint.sh');
+  if (existsSync(entrypoint)) {
+    scripts.push({ path: entrypoint, allowHostnameDashI: false });
+  }
+
+  for (const entry of scripts) {
+    execFileSync('bash', ['-n', entry.path]);
+    assertBash32Portable(entry.path, { allowHostnameDashI: entry.allowHostnameDashI });
+  }
+
+  // Also check generated lensctl syntax & Bash 3.2 portability.
+  const dir = makeTempDir(t);
+  execFileSync('bash', ['-c', 'source "$1"; write_lensctl "$2"', 'test', INSTALLER_PATH, join(dir, 'lensctl')]);
+  execFileSync('bash', ['-n', join(dir, 'lensctl')]);
+  assertBash32Portable(join(dir, 'lensctl'));
+});
+
+test('release stamp and release check manage LENS_SOURCE_VERSION without sed -i', t => {
+  const dir = makeTempDir(t);
+  const copy = join(dir, 'LensInstaller-Docker.sh');
+  copyFileSync(INSTALLER_PATH, copy);
+  chmodSync(copy, 0o755);
+
+  execFileSync('bash', [copy, 'release', 'check', 'main']);
+
+  execFileSync('bash', [copy, 'release', 'stamp', 'v0.4.2']);
+  execFileSync('bash', [copy, 'release', 'check', 'v0.4.2']);
+  assert.equal((statSync(copy).mode & 0o111) !== 0, true, 'stamped installer remains executable');
+
+  const mismatch = spawnSync('bash', [copy, 'release', 'check', 'main'], { encoding: 'utf8' });
+  assert.notEqual(mismatch.status, 0);
+
+  const invalid = spawnSync('bash', [copy, 'release', 'stamp', 'not-a-version'], { encoding: 'utf8' });
+  assert.notEqual(invalid.status, 0);
+
+  const defaults = execFileSync(
+    'bash',
+    ['-c', 'source "$1"; printf "%s:%s\\n" "$(default_tag_for_source_version)" "$(default_ref_for_source_version)"', 'test', copy],
+    { encoding: 'utf8' },
+  ).trim();
+  assert.equal(defaults, 'v0.4.2:v0.4.2');
+});
+
+test('help, --no-apt, piped execution, and truncated pipe protection work', () => {
+  const help = execFileSync('bash', [INSTALLER_PATH, '--help'], { encoding: 'utf8' });
+  assert.match(help, /--mode MODE/);
+  assert.match(help, /--kube-rewrite-localhost/);
+  assert.match(help, /--docker-network/);
+
+  const raw = readFileSync(INSTALLER_PATH, 'utf8');
+  const piped = spawnSync('bash', ['-s', '--', '--help'], { input: raw, encoding: 'utf8' });
+  assert.equal(piped.status, 0, piped.stderr);
+
+  const truncated = raw.split('\n').slice(0, -2).join('\n');
+  const truncatedRes = spawnSync('bash', ['-s', '--', '--help'], { input: truncated, encoding: 'utf8' });
+  assert.notEqual(truncatedRes.status, 0, 'truncated pipe must not succeed');
+
+  const noApt = execFileSync(
+    'bash',
+    ['-c', 'source "$1"; parse_args --no-apt --app-port 3456 --backend-port 4567; printf "%s:%s\\n" "$APP_PORT" "$BACKEND_PORT"', 'test', INSTALLER_PATH],
+    { encoding: 'utf8' },
+  );
+  assert.match(noApt, /Ignoring --no-apt/);
+  assert.match(noApt, /4567:4567/);
+});
+
+test('CLI validation rejects invalid options, missing external DB params in --silent, and non-empty install dir', t => {
+  const dir = makeTempDir(t);
+  const nonEmpty = join(dir, 'existing');
+  mkdirSync(nonEmpty);
+  writeFileSync(join(nonEmpty, 'file.txt'), 'occupied\n');
+
+  const cases = [
+    ['--mode invalid', /Invalid --mode/],
+    ['--pull bogus', /Invalid --pull/],
+    ['--db-mode sqlite', /Invalid --db-mode/],
+    ['--db-engine sqlite', /Invalid --db-engine/],
+    ['--kube-mount-mode copy', /Invalid --kube-mount-mode/],
+    ['--silent --db-mode external', /requires --db-host, --db-port, --db-name, and --db-user/],
+    ['--tls-cert /nonexistent/cert.pem', /must be provided together/],
+  ];
+
+  for (const [argStr, expectedErr] of cases) {
+    const res = spawnSync('bash', [INSTALLER_PATH, ...argStr.split(' ')], { encoding: 'utf8' });
+    assert.notEqual(res.status, 0, `Expected failure for: ${argStr}`);
+    assert.match(res.stderr, expectedErr, `Unexpected stderr for ${argStr}: ${res.stderr}`);
+  }
+
+  const nonEmptyRes = spawnSync(
+    'bash',
+    [INSTALLER_PATH, '--silent', '--install-dir', nonEmpty],
+    { encoding: 'utf8' },
+  );
+  assert.notEqual(nonEmptyRes.status, 0);
+  assert.match(nonEmptyRes.stderr, /not empty/);
+});
+
+test('embedded compose.yaml and compose.kube.yaml stay byte-identical to deploy/', t => {
+  const installerText = readFileSync(INSTALLER_PATH, 'utf8');
+  const embeddedCompose = extractEmbeddedHeredoc(installerText, 'compose.yaml');
+  const embeddedKube = extractEmbeddedHeredoc(installerText, 'compose.kube.yaml');
+
+  const deployComposePath = resolve('deploy/compose.yaml');
+  const deployKubePath = resolve('deploy/compose.kube.yaml');
+  assert.equal(existsSync(deployComposePath), true, 'deploy/compose.yaml must exist for byte-exact parity check');
+  assert.equal(existsSync(deployKubePath), true, 'deploy/compose.kube.yaml must exist for byte-exact parity check');
+
+  assert.equal(embeddedCompose, readFileSync(deployComposePath, 'utf8'), 'embedded compose.yaml drifted from deploy/compose.yaml');
+  assert.equal(embeddedKube, readFileSync(deployKubePath, 'utf8'), 'embedded compose.kube.yaml drifted from deploy/compose.kube.yaml');
+
+  // Verify the Bash writer helper emits identical bytes.
+  const dir = makeTempDir(t);
+  execFileSync('bash', ['-c', 'source "$1"; write_embedded_compose_yaml "$2"; write_embedded_compose_kube_yaml "$3"',
+    'test', INSTALLER_PATH, join(dir, 'compose.yaml'), join(dir, 'compose.kube.yaml')]);
+  assert.equal(readFileSync(join(dir, 'compose.yaml'), 'utf8'), readFileSync(deployComposePath, 'utf8'));
+  assert.equal(readFileSync(join(dir, 'compose.kube.yaml'), 'utf8'), readFileSync(deployKubePath, 'utf8'));
+});
+
+test('project name slug generation matches default vs custom install directories', () => {
+  const out = execFileSync(
+    'bash',
+    [
+      '-c',
+      'source "$1"; printf "%s\\n%s\\n" "$(compute_project_name "$HOME/llm-d-lens")" "$(compute_project_name "/tmp/My Custom_Dir")"',
+      'test',
+      INSTALLER_PATH,
+    ],
+    { encoding: 'utf8' },
+  ).trim().split('\n');
+  assert.equal(out[0], 'lens');
+  assert.match(out[1], /^lens-my-custom-dir-[0-9a-f]{8}$/);
+});
+
+test('default silent install with mocked docker generates 0600 .env, 0755 lensctl, network overlay, and lifecycle commands work', t => {
+  const root = makeTempDir(t);
+  const installDir = join(root, 'lens-inst');
+  const dockerLog = join(root, 'docker.log');
+  const binDir = createMockBin(root, { dockerLogPath: dockerLog });
+  const env = {
+    ...process.env,
+    PATH: `${binDir}:${process.env.PATH}`,
+    HOME: root,
+    QUIET_LOGO: '1',
+  };
+
+  const installRes = spawnSync(
+    'bash',
+    [
+      INSTALLER_PATH,
+      '--mode', 'default',
+      '--silent',
+      '--install-dir', installDir,
+      '--app-port', '4321',
+      '--image', 'localhost:5000/llm-d-lens:test',
+      '--pull', 'never',
+      '--docker-network', 'kind',
+      '--public-host', '192.0.2.10',
+    ],
+    { encoding: 'utf8', env },
+  );
+  assert.equal(installRes.status, 0, `Installer failed:\n${installRes.stdout}\n${installRes.stderr}`);
+
+  const envPath = join(installDir, '.env');
+  const ctlPath = join(installDir, 'lensctl');
+  const metaPath = join(installDir, '.lens-install.json');
+  const netOverlayPath = join(installDir, 'compose.network.yaml');
+
+  assert.equal(statSync(envPath).mode & 0o777, 0o600, '.env must have mode 0600');
+  assert.equal((statSync(ctlPath).mode & 0o111) !== 0, true, 'lensctl must be executable');
+  execFileSync('bash', ['-n', ctlPath]);
+  assertBash32Portable(ctlPath);
+
+  const envContent = readFileSync(envPath, 'utf8');
+  assert.match(envContent, /^COMPOSE_PROFILES=default,bundled-db$/m);
+  assert.match(envContent, /^APP_PORT=4321$/m);
+  assert.match(envContent, /^LENS_IMAGE=localhost:5000\/llm-d-lens:test$/m);
+  assert.match(envContent, /^LENS_PULL_POLICY=never$/m);
+  assert.match(envContent, /^LENS_PUBLIC_HOST=192\.0\.2\.10$/m);
+  assert.match(envContent, /^LENS_MODEL_GATEWAY_AUTHZ_TLS_INSECURE=1$/m);
+  const pwMatch = envContent.match(/^LENS_DB_PASSWORD=([0-9a-f]{48})$/m);
+  assert.ok(pwMatch, 'LENS_DB_PASSWORD must be a 48-char hex string');
+  assert.match(envContent, /^DB_NAME=lens$/m);
+  assert.match(envContent, /^DB_USER=lens$/m);
+  assert.match(envContent, new RegExp(`^DB_EMBEDDED_PASSWORD=${pwMatch[1]}$`, 'm'));
+  assert.equal(installRes.stdout.includes(pwMatch[1]), false, 'DB password must not be echoed to stdout');
+
+  const meta = JSON.parse(readFileSync(metaPath, 'utf8'));
+  assert.equal(meta.mode, 'default');
+  assert.equal(meta.dbMode, 'embedded');
+  assert.equal(meta.enableHttps, true);
+
+  const netOverlay = readFileSync(netOverlayPath, 'utf8');
+  assert.match(netOverlay, /name: "kind"/);
+  assert.match(netOverlay, /external: true/);
+
+  const dockerCalls = readFileSync(dockerLog, 'utf8');
+  assert.match(dockerCalls, /run --rm -T --no-deps .*-v .*_lens_certs:\/tmp\/lens-certs-rw:rw .*generate-self-signed-cert\.sh .* \/tmp\/lens-certs-rw/);
+  assert.equal(dockerCalls.includes('/etc/lens/certs:rw'), false, 'must not mount lens_certs onto /etc/lens/certs:rw');
+  assert.match(dockerCalls, /compose .* -f .*compose\.network\.yaml up -d/);
+  assert.match(installRes.stderr, /LENS_MODEL_GATEWAY_AUTHZ_TLS_INSECURE=1/);
+
+  // Exercise lensctl subcommands against mock docker.
+  const creds = execFileSync('bash', [ctlPath, 'admin-credentials'], { encoding: 'utf8', env });
+  assert.match(creds, /username: admin/);
+
+  const status = execFileSync('bash', [ctlPath, 'status'], { encoding: 'utf8', env });
+  assert.match(status, /Mode:\s+default/);
+
+  execFileSync('bash', [ctlPath, 'upgrade', '--tag', 'v0.9.0'], { encoding: 'utf8', env });
+  const updatedEnv = readFileSync(envPath, 'utf8');
+  assert.match(updatedEnv, /^LENS_IMAGE_TAG=v0\.9\.0$/m);
+  assert.match(updatedEnv, /^LENS_IMAGE=ghcr\.io\/llm-d-incubation\/llm-d-lens:v0\.9\.0$/m);
+  const upgradedMeta = JSON.parse(readFileSync(metaPath, 'utf8'));
+  assert.equal(upgradedMeta.image, 'ghcr.io/llm-d-incubation/llm-d-lens:v0.9.0');
+  assert.match(upgradedMeta.updatedAt, /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$/);
+
+  // Verify compose.override.yaml is picked up when present.
+  writeFileSync(join(installDir, 'compose.override.yaml'), 'services:\n  app:\n    environment:\n      EXTRA: "1"\n');
+  execFileSync('bash', [ctlPath, 'status'], { encoding: 'utf8', env });
+  assert.match(readFileSync(dockerLog, 'utf8'), /compose\.override\.yaml/);
+
+  execFileSync('bash', [ctlPath, 'uninstall', '--purge', '--purge-db', '-y'], { encoding: 'utf8', env });
+  assert.equal(existsSync(installDir), false, 'purge uninstall must remove installDir');
+});
+
+test('kubeconfig rewrite-localhost transforms loopback servers and adds tls-server-name without insecure-skip-tls-verify', t => {
+  const root = makeTempDir(t);
+  const installDir = join(root, 'lens-kube');
+  const dockerLog = join(root, 'docker.log');
+  const binDir = createMockBin(root, { dockerLogPath: dockerLog });
+  const kubeFile = join(root, 'kubeconfig.yaml');
+  writeFileSync(
+    kubeFile,
+    `apiVersion: v1
+kind: Config
+clusters:
+- cluster:
+    certificate-authority-data: LS0t
+    server: https://127.0.0.1:6443
+  name: kind-local
+- cluster:
+    certificate-authority-data: LS0t
+    server: https://localhost:7443
+  name: minikube-local
+- cluster:
+    certificate-authority-data: LS0t
+    server: https://10.20.30.40:6443
+  name: remote-cluster
+contexts: []
+users: []
+`,
+  );
+
+  // Stub kubectl so kubeconfig_flatten_raw works deterministically even without host kubectl.
+  writeFileSync(join(binDir, 'kubectl'), `#!/usr/bin/env bash\ncat "$KUBECONFIG"\n`);
+  chmodSync(join(binDir, 'kubectl'), 0o755);
+
+  const env = { ...process.env, PATH: `${binDir}:${process.env.PATH}`, HOME: root, QUIET_LOGO: '1' };
+  const installRes = spawnSync(
+    'bash',
+    [
+      INSTALLER_PATH,
+      '--silent',
+      '--no-start',
+      '--no-https',
+      '--install-dir', installDir,
+      '--pull', 'never',
+      '--mount-kube',
+      '--kubeconfig', kubeFile,
+      '--kube-rewrite-localhost',
+    ],
+    { encoding: 'utf8', env },
+  );
+  assert.equal(installRes.status, 0, `${installRes.stdout}\n${installRes.stderr}`);
+
+  const stagedInput = readFileSync(join(root, 'last-docker-run-stdin.txt'), 'utf8');
+  assert.match(stagedInput, /server: https:\/\/host\.docker\.internal:6443/);
+  assert.match(stagedInput, /server: https:\/\/host\.docker\.internal:7443/);
+  assert.match(stagedInput, /server: https:\/\/10\.20\.30\.40:6443/);
+  assert.equal((stagedInput.match(/tls-server-name: localhost/g) || []).length, 2);
+  assert.equal(/insecure-skip-tls-verify/.test(stagedInput), false);
+
+  const exported = execFileSync(
+    'bash',
+    [join(installDir, 'lensctl'), 'kubeconfig', 'export', '--rewrite-localhost'],
+    { encoding: 'utf8', env },
+  );
+  assert.equal(exported, stagedInput);
+});
+
+test('hack/run-backend.sh supports BACKEND_RELOAD=1 and BACKEND_RELOAD_DIRS', t => {
+  const root = makeTempDir(t);
+  mkdirSync(join(root, 'hack'), { recursive: true });
+  mkdirSync(join(root, 'bin'), { recursive: true });
+  copyFileSync(RUN_BACKEND_PATH, join(root, 'hack/run-backend.sh'));
+  copyFileSync(resolve('hack/storage-env.sh'), join(root, 'hack/storage-env.sh'));
+
+  writeFileSync(
+    join(root, 'bin/python'),
+    `#!/usr/bin/env bash
+if [[ "$1" == -c ]]; then exit 0; fi
+if [[ "$2" == llm_d_lens.db.bootstrap_cli ]]; then exit 0; fi
+printf '%s\n' "$@"
+`,
+  );
+  chmodSync(join(root, 'bin/python'), 0o755);
+
+  const reloadRes = spawnSync('bash', [join(root, 'hack/run-backend.sh')], {
+    encoding: 'utf8',
+    env: {
+      ...process.env,
+      PYTHON_BIN: join(root, 'bin/python'),
+      BACKEND_RELOAD: '1',
+      BACKEND_RELOAD_DIRS: '/app/apps/backend/src, /app/apps/lens/lens',
+    },
+  });
+  assert.equal(reloadRes.status, 0, reloadRes.stderr);
+  const args = reloadRes.stdout.trim().split('\n');
+  assert.equal(args.includes('--reload'), true);
+  assert.deepEqual(
+    args.reduce((acc, cur, idx) => (cur === '--reload-dir' ? [...acc, args[idx + 1]] : acc), []),
+    ['/app/apps/backend/src', '/app/apps/lens/lens'],
+  );
+
+  const defaultRes = spawnSync('bash', [join(root, 'hack/run-backend.sh')], {
+    encoding: 'utf8',
+    env: { ...process.env, PYTHON_BIN: join(root, 'bin/python'), BACKEND_RELOAD: '' },
+  });
+  assert.equal(defaultRes.status, 0, defaultRes.stderr);
+  assert.equal(defaultRes.stdout.includes('--reload'), false);
+});
+
+test('hack/generate-self-signed-cert.sh supports TLS_EXTRA_SANS and portable IP fallback', t => {
+  const hasOpenssl = spawnSync('which', ['openssl'], { encoding: 'utf8' }).status === 0;
+  if (!hasOpenssl) {
+    t.skip('openssl not installed on host');
+    return;
+  }
+  const root = makeTempDir(t);
+  const certDir = join(root, 'certs');
+  const out = execFileSync('bash', [CERT_SCRIPT_PATH, '192.0.2.55', certDir], {
+    encoding: 'utf8',
+    env: { ...process.env, TLS_EXTRA_SANS: 'DNS:backend' },
+  });
+  assert.match(out, /TLS_CERT_FILE=.*\/prism\.crt/);
+  const certText = execFileSync('openssl', ['x509', '-in', join(certDir, 'prism.crt'), '-noout', '-text'], {
+    encoding: 'utf8',
+  });
+  assert.match(certText, /IP Address:192\.0\.2\.55/);
+  assert.match(certText, /DNS:backend/);
+  assert.match(certText, /DNS:localhost/);
+
+  // IPv6 literal formatting
+  const ipv6Dir = join(root, 'certs-v6');
+  execFileSync('bash', [CERT_SCRIPT_PATH, 'fe80::1', ipv6Dir], { encoding: 'utf8' });
+  const v6Text = execFileSync('openssl', ['x509', '-in', join(ipv6Dir, 'prism.crt'), '-noout', '-text'], {
+    encoding: 'utf8',
+  });
+  assert.match(v6Text, /IP Address:FE80:0:0:0:0:0:0:1/i);
+
+  // Reject unsafe HOST and TLS_EXTRA_SANS injections
+  for (const badHost of ['/CN=evil', 'a,DNS:evil', '-dash', 'bad host']) {
+    const res = spawnSync('bash', [CERT_SCRIPT_PATH, badHost, join(root, 'bad-host')], { encoding: 'utf8' });
+    assert.notEqual(res.status, 0, `Expected cert script to reject HOST=${badHost}`);
+  }
+  for (const badSan of ['URI:http://evil', 'DNS:-bad', 'DNS:a/b', 'DNS:a=b']) {
+    const res = spawnSync('bash', [CERT_SCRIPT_PATH, '192.0.2.55', join(root, 'bad-san')], {
+      encoding: 'utf8',
+      env: { ...process.env, TLS_EXTRA_SANS: badSan },
+    });
+    assert.notEqual(res.status, 0, `Expected cert script to reject TLS_EXTRA_SANS=${badSan}`);
+  }
+});
+
+test('security validation rejects argument, git scheme, network, and .env newline injections', t => {
+  const dir = makeTempDir(t);
+  const badArgs = [
+    [['--mode', 'dev', '--repo', 'ext::evil-helper'], /Unsupported git remote helper scheme/],
+    [['--mode', 'dev', '--repo=--upload-pack=evil'], /must not start with '-'/],
+    [['--mode', 'dev', '--ref=--help'], /must not start with '-'/],
+    [['--image=--help'], /must not start with '-'/],
+    [['--docker-network=--help'], /Invalid --docker-network/],
+    [['--docker-network', 'bad net'], /Invalid --docker-network/],
+    [['--db-user=-evil'], /must not start with '-'/],
+    [['--db-name=evil\nname'], /newline/],
+    [['--db-password=pw\nLENS_KUBECONFIG_EGRESS_ALLOWLIST=127.0.0.1'], /newline/],
+    [['--tls-host', 'evil/CN=x'], /must not contain/],
+  ];
+  for (const [args, pattern] of badArgs) {
+    const res = spawnSync('bash', [INSTALLER_PATH, ...args], {
+      encoding: 'utf8',
+      env: { ...process.env, HOME: dir, QUIET_LOGO: '1' },
+    });
+    assert.notEqual(res.status, 0, `Expected failure for ${args.join(' ')}`);
+    assert.match(res.stderr, pattern, `Unexpected stderr for ${args.join(' ')}: ${res.stderr}`);
+  }
+});
+
+test('backslash, dollar, and quote values in .env roundtrip cleanly through lensctl', t => {
+  const root = makeTempDir(t);
+  const installDir = join(root, 'lens-env-rt');
+  const dockerLog = join(root, 'docker.log');
+  const binDir = createMockBin(root, { dockerLogPath: dockerLog });
+  const trickyPw = 'dom\\user$1"q';
+  const env = {
+    ...process.env,
+    PATH: `${binDir}:${process.env.PATH}`,
+    HOME: root,
+    QUIET_LOGO: '1',
+  };
+
+  const installRes = spawnSync(
+    'bash',
+    [
+      INSTALLER_PATH,
+      '--silent',
+      '--no-start',
+      '--no-https',
+      '--install-dir', installDir,
+      '--pull', 'never',
+      '--db-mode', 'external',
+      '--db-host', 'db.example.internal',
+      '--db-port', '5432',
+      '--db-name', 'lens',
+      '--db-user', 'lens',
+      '--db-password', trickyPw,
+    ],
+    { encoding: 'utf8', env },
+  );
+  assert.equal(installRes.status, 0, `${installRes.stdout}\n${installRes.stderr}`);
+
+  const loaded = execFileSync(
+    'bash',
+    [
+      '-c',
+      'ROOT_DIR="$1"; ENV_FILE="$ROOT_DIR/.env"; source <(sed -n "/^unescape_dq_value()/,/^load_env_file$/p" "$ROOT_DIR/lensctl" | sed "$d"); has_newline_or_cr() { return 1; }; fail() { echo "$*" >&2; }; load_env_file; printf "%s" "$LENS_DB_PASSWORD"',
+      'test',
+      installDir,
+    ],
+    { encoding: 'utf8', env },
+  );
+  assert.equal(loaded, trickyPw);
+});
+
+test('--tls-ca-file stages ca.crt and honors LENS_MODEL_GATEWAY_AUTHZ_TLS_INSECURE=0 override', t => {
+  const root = makeTempDir(t);
+  const installDir = join(root, 'lens-ca');
+  const dockerLog = join(root, 'docker.log');
+  const binDir = createMockBin(root, { dockerLogPath: dockerLog });
+  const caFile = join(root, 'ca.crt');
+  writeFileSync(caFile, '-----BEGIN CERTIFICATE-----\nMOCK\n-----END CERTIFICATE-----\n');
+
+  const env = {
+    ...process.env,
+    PATH: `${binDir}:${process.env.PATH}`,
+    HOME: root,
+    QUIET_LOGO: '1',
+    LENS_MODEL_GATEWAY_AUTHZ_TLS_INSECURE: '0',
+  };
+  const res = spawnSync(
+    'bash',
+    [
+      INSTALLER_PATH,
+      '--silent',
+      '--no-start',
+      '--install-dir', installDir,
+      '--pull', 'never',
+      '--tls-ca-file', caFile,
+    ],
+    { encoding: 'utf8', env },
+  );
+  assert.equal(res.status, 0, `${res.stdout}\n${res.stderr}`);
+  const envContent = readFileSync(join(installDir, '.env'), 'utf8');
+  assert.match(envContent, /^TLS_CA_FILE=\/etc\/lens\/certs\/ca\.crt$/m);
+  assert.match(envContent, /^LENS_MODEL_GATEWAY_AUTHZ_TLS_INSECURE=0$/m);
+  const dockerCalls = readFileSync(dockerLog, 'utf8');
+  assert.equal(dockerCalls.includes('/tmp/lens-certs-rw/ca.crt'), true);
+  assert.equal(dockerCalls.includes('/etc/lens/certs:rw'), false);
+});
+
+test('repeated lensctl kubeconfig sync and export work after initial install without --mount-kube', t => {
+  const root = makeTempDir(t);
+  const installDir = join(root, 'lens-k8s-repeat');
+  const dockerLog = join(root, 'docker.log');
+  const binDir = createMockBin(root, { dockerLogPath: dockerLog });
+  const kube1 = join(root, 'k1.yaml');
+  const kube2 = join(root, 'k2.yaml');
+  writeFileSync(kube1, 'apiVersion: v1\nclusters:\n- cluster:\n    server: https://127.0.0.1:6443\n  name: c1\n');
+  writeFileSync(kube2, 'apiVersion: v1\nclusters:\n- cluster:\n    server: https://127.0.0.1:7443\n  name: c2\n');
+  writeFileSync(join(binDir, 'kubectl'), '#!/usr/bin/env bash\ncat "$KUBECONFIG"\n');
+  chmodSync(join(binDir, 'kubectl'), 0o755);
+
+  const env = { ...process.env, PATH: `${binDir}:${process.env.PATH}`, HOME: root, QUIET_LOGO: '1' };
+  execFileSync(
+    'bash',
+    [INSTALLER_PATH, '--silent', '--no-start', '--no-https', '--install-dir', installDir, '--pull', 'never'],
+    { env },
+  );
+
+  const ctl = join(installDir, 'lensctl');
+  execFileSync('bash', [ctl, 'kubeconfig', 'sync', '--kubeconfig', kube1, '--rewrite-localhost'], { env });
+  const envAfterSync1 = readFileSync(join(installDir, '.env'), 'utf8');
+  assert.match(envAfterSync1, new RegExp(`^HOST_KUBECONFIG=${kube1.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}$`, 'm'));
+  assert.match(envAfterSync1, /^KUBECONFIG=\/var\/lib\/lens\/kube\/config$/m);
+
+  // Second sync & export with no --kubeconfig flag must use persisted HOST_KUBECONFIG, not container path.
+  execFileSync('bash', [ctl, 'kubeconfig', 'sync'], { env });
+  const exported1 = execFileSync('bash', [ctl, 'kubeconfig', 'export', '--rewrite-localhost'], { encoding: 'utf8', env });
+  assert.match(exported1, /host\.docker\.internal:6443/);
+
+  // Caller KUBECONFIG overrides persisted HOST_KUBECONFIG cleanly.
+  const exported2 = execFileSync('bash', [ctl, 'kubeconfig', 'export', '--rewrite-localhost'], {
+    encoding: 'utf8',
+    env: { ...env, KUBECONFIG: kube2 },
+  });
+  assert.match(exported2, /host\.docker\.internal:7443/);
+});
+
+test('dev mode status drift check and uninstall --purge safety guards protect dirty repos and unmanaged source-dir', t => {
+  const root = makeTempDir(t);
+  const srcDir = join(root, 'repo');
+  const installDir = join(root, 'lens-dev');
+  const dockerLog = join(root, 'docker.log');
+  const binDir = createMockBin(root, { dockerLogPath: dockerLog });
+
+  // Create minimal Lens repo checkout
+  mkdirSync(join(srcDir, 'apps/backend'), { recursive: true });
+  mkdirSync(join(srcDir, 'apps/lens'), { recursive: true });
+  mkdirSync(join(srcDir, 'deploy'), { recursive: true });
+  writeFileSync(join(srcDir, 'package.json'), '{}\n');
+  writeFileSync(join(srcDir, 'apps/backend/pyproject.toml'), '[project]\nname="b"\n');
+  writeFileSync(join(srcDir, 'apps/lens/pyproject.toml'), '[project]\nname="l"\n');
+  writeFileSync(join(srcDir, 'deploy/compose.yaml'), 'services: {}\n');
+  writeFileSync(join(srcDir, 'deploy/compose.dev.yaml'), 'services: {}\n');
+
+  const env = { ...process.env, PATH: `${binDir}:${process.env.PATH}`, HOME: root, QUIET_LOGO: '1' };
+  const res = spawnSync(
+    'bash',
+    [INSTALLER_PATH, '--mode', 'dev', '--silent', '--no-start', '--no-https', '--source-dir', srcDir, '--install-dir', installDir],
+    { encoding: 'utf8', env },
+  );
+  assert.equal(res.status, 0, `${res.stdout}\n${res.stderr}`);
+
+  const ctl = join(installDir, 'lensctl');
+  // 1. Refuse purge if .lens-install.json is missing, without calling docker compose down
+  const metaPath = join(installDir, '.lens-install.json');
+  const metaBackup = readFileSync(metaPath, 'utf8');
+  rmSync(metaPath);
+  const logBefore = readFileSync(dockerLog, 'utf8');
+  const missingMetaRes = spawnSync('bash', [ctl, 'uninstall', '--purge', '-y'], { encoding: 'utf8', env });
+  assert.notEqual(missingMetaRes.status, 0);
+  assert.match(missingMetaRes.stderr, /missing .*\.lens-install\.json/);
+  assert.equal(readFileSync(dockerLog, 'utf8'), logBefore, 'must not stop containers or delete volumes when purge check fails');
+
+  // 2. Refuse purge if unmanaged source-dir is inside installDir
+  writeFileSync(metaPath, metaBackup.replace(srcDir, join(installDir, 'nested-src')));
+  // Also update .env LENS_SOURCE_DIR to nested-src
+  const envPath = join(installDir, '.env');
+  const envOrig = readFileSync(envPath, 'utf8');
+  writeFileSync(envPath, envOrig.replace(`LENS_SOURCE_DIR=${srcDir}`, `LENS_SOURCE_DIR=${join(installDir, 'nested-src')}`));
+  const nestedRes = spawnSync('bash', [ctl, 'uninstall', '--purge', '-y'], { encoding: 'utf8', env });
+  assert.notEqual(nestedRes.status, 0);
+  assert.match(nestedRes.stderr, /unmanaged --source-dir/);
+
+  // 3. Restore and verify managed dirty git tree guard
+  writeFileSync(envPath, envOrig);
+  writeFileSync(metaPath, metaBackup.replace('"sourceManaged": false', '"sourceManaged": true'));
+  mkdirSync(join(installDir, 'src'), { recursive: true });
+  execFileSync('git', ['-C', join(installDir, 'src'), 'init', '-q']);
+  writeFileSync(join(installDir, 'src/dirty.txt'), 'uncommitted\n');
+  const dirtyRes = spawnSync('bash', [ctl, 'uninstall', '--purge', '-y'], { encoding: 'utf8', env });
+  assert.notEqual(dirtyRes.status, 0);
+  assert.match(dirtyRes.stderr, /uncommitted git changes/);
+
+  // 4. --force overrides dirty guard, and unmanaged srcDir remains untouched
+  writeFileSync(metaPath, metaBackup);
+  execFileSync('bash', [ctl, 'uninstall', '--purge', '--force', '-y'], { env });
+  assert.equal(existsSync(installDir), false);
+  assert.equal(existsSync(srcDir), true, 'unmanaged source-dir must never be deleted');
+});
+
+test('TLS volume staging and lensctl ensure_tls_certs never mount lens_certs at /etc/lens/certs:rw', t => {
+  const installerText = readFileSync(INSTALLER_PATH, 'utf8');
+  assert.equal(
+    installerText.includes('/etc/lens/certs:rw'),
+    false,
+    'LensInstaller-Docker.sh must not mount lens_certs at /etc/lens/certs:rw',
+  );
+  assert.match(extractEmbeddedHeredoc(installerText, 'compose.yaml'), /lens_certs:\/etc\/lens\/certs:ro/);
+
+  const root = makeTempDir(t);
+  const ctlDir = join(root, 'ctl-check');
+  mkdirSync(ctlDir);
+  execFileSync('bash', ['-c', 'source "$1"; write_lensctl "$2"', 'test', INSTALLER_PATH, join(ctlDir, 'lensctl')]);
+  const ctlText = readFileSync(join(ctlDir, 'lensctl'), 'utf8');
+  assert.equal(
+    ctlText.includes('/etc/lens/certs:rw'),
+    false,
+    'generated lensctl must not mount lens_certs at /etc/lens/certs:rw',
+  );
+
+  // Exercise BYO cert/key/CA staging in setup_tls_volume() and missing-cert regen in ensure_tls_certs().
+  const installDir = join(root, 'lens-byo');
+  const dockerLog = join(root, 'docker.log');
+  const binDir = createMockBin(root, { dockerLogPath: dockerLog, certsExist: false });
+  const certFile = join(root, 'prism.crt');
+  const keyFile = join(root, 'prism.key');
+  const caFile = join(root, 'ca.crt');
+  writeFileSync(certFile, '-----BEGIN CERTIFICATE-----\nCERT\n-----END CERTIFICATE-----\n');
+  writeFileSync(keyFile, '-----BEGIN PRIVATE KEY-----\nKEY\n-----END PRIVATE KEY-----\n');
+  writeFileSync(caFile, '-----BEGIN CERTIFICATE-----\nCA\n-----END CERTIFICATE-----\n');
+
+  const env = { ...process.env, PATH: `${binDir}:${process.env.PATH}`, HOME: root, QUIET_LOGO: '1' };
+  const res = spawnSync(
+    'bash',
+    [
+      INSTALLER_PATH,
+      '--silent',
+      '--no-start',
+      '--install-dir', installDir,
+      '--pull', 'never',
+      '--tls-cert', certFile,
+      '--tls-key', keyFile,
+      '--tls-ca-file', caFile,
+    ],
+    { encoding: 'utf8', env },
+  );
+  assert.equal(res.status, 0, `${res.stdout}\n${res.stderr}`);
+
+  const installCalls = readFileSync(dockerLog, 'utf8');
+  assert.equal(installCalls.includes('/etc/lens/certs:rw'), false);
+  assert.match(installCalls, /_lens_certs:\/tmp\/lens-certs-rw:rw .*\/tmp\/lens-certs-rw\/prism\.crt/);
+  assert.match(installCalls, /_lens_certs:\/tmp\/lens-certs-rw:rw .*umask 077 && mkdir -p \/tmp\/lens-certs-rw && cat > \/tmp\/lens-certs-rw\/prism\.key && chmod 600 \/tmp\/lens-certs-rw\/prism\.key/);
+  assert.match(installCalls, /_lens_certs:\/tmp\/lens-certs-rw:rw .*\/tmp\/lens-certs-rw\/ca\.crt/);
+
+  // Clear log and invoke `lensctl start` with certsExist=false to exercise ensure_tls_certs().
+  writeFileSync(dockerLog, '');
+  execFileSync('bash', [join(installDir, 'lensctl'), 'start'], { env });
+  const startCalls = readFileSync(dockerLog, 'utf8');
+  assert.equal(startCalls.includes('/etc/lens/certs:rw'), false);
+  assert.match(startCalls, /run --rm -T --no-deps .*-v .*_lens_certs:\/tmp\/lens-certs-rw:rw .*generate-self-signed-cert\.sh .* \/tmp\/lens-certs-rw/);
+});
+
+test('lensctl status exits 0 in default mode when docker inspect returns empty RepoDigests', t => {
+  const root = makeTempDir(t);
+  const installDir = join(root, 'lens-local-img');
+  const dockerLog = join(root, 'docker.log');
+  const binDir = createMockBin(root, { dockerLogPath: dockerLog, repoDigest: '' });
+  const env = { ...process.env, PATH: `${binDir}:${process.env.PATH}`, HOME: root, QUIET_LOGO: '1' };
+
+  const installRes = spawnSync(
+    'bash',
+    [
+      INSTALLER_PATH,
+      '--mode', 'default',
+      '--silent',
+      '--no-start',
+      '--no-https',
+      '--install-dir', installDir,
+      '--image', 'llm-d-lens:local-only',
+      '--pull', 'never',
+    ],
+    { encoding: 'utf8', env },
+  );
+  assert.equal(installRes.status, 0, `${installRes.stdout}\n${installRes.stderr}`);
+
+  const statusRes = spawnSync('bash', [join(installDir, 'lensctl'), 'status'], { encoding: 'utf8', env });
+  assert.equal(statusRes.status, 0, `lensctl status failed:\n${statusRes.stdout}\n${statusRes.stderr}`);
+  assert.match(statusRes.stdout, /Mode:\s+default/);
+  assert.match(statusRes.stdout, /Image:\s+llm-d-lens:local-only/);
+  assert.equal(statusRes.stdout.includes('Digest:'), false);
+});

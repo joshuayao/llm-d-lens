@@ -19,6 +19,23 @@ const httpsOptions =
 // proxied requests need https:// targets too when TLS is enabled.
 const proxyScheme = httpsOptions ? 'https' : 'http'
 const backendPort = process.env.BACKEND_PORT || process.env.SERVER_PORT || process.env.PORT || 3000
+const usePolling =
+  process.env.VITE_USE_POLLING === '1' || process.env.VITE_USE_POLLING?.toLowerCase() === 'true'
+const watchOptions = {
+  ignored: ['**/.venv/**', '**/node_modules/**', '**/dist/**', '**/.git/**'],
+  ...(usePolling ? { usePolling: true, interval: Number(process.env.VITE_POLL_INTERVAL) || 300 } : {}),
+}
+const hmrHost = process.env.VITE_HMR_HOST
+const rawHmrClientPort = process.env.VITE_HMR_CLIENT_PORT
+const hmrClientPort = rawHmrClientPort ? Number(rawHmrClientPort) : undefined
+const validHmrClientPort = Number.isFinite(hmrClientPort) && hmrClientPort > 0 ? hmrClientPort : undefined
+const hmrOptions =
+  hmrHost || validHmrClientPort
+    ? {
+        ...(hmrHost ? { host: hmrHost } : {}),
+        ...(validHmrClientPort ? { clientPort: validHmrClientPort } : {}),
+      }
+    : undefined
 
 // https://vite.dev/config/
 export default defineConfig({
@@ -29,9 +46,8 @@ export default defineConfig({
     port: Number(process.env.VITE_PORT) || 5173,
     strictPort: true,
     https: httpsOptions,
-    watch: {
-      ignored: ['**/.venv/**', '**/node_modules/**', '**/dist/**', '**/.git/**'],
-    },
+    ...(hmrOptions ? { hmr: hmrOptions } : {}),
+    watch: watchOptions,
     proxy: {
       '/api/cluster-overview': {
         target: process.env.VITE_AUTH_PROXY_TARGET || `${proxyScheme}://localhost:${backendPort}`,

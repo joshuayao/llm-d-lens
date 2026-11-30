@@ -1,9 +1,45 @@
 ---
 title: 升级
-description: 将现有的 Lens 安装升级到更新版本。
+description: 升级或卸载现有的 Lens 安装。
 ---
 
-## 升级基于安装程序的部署
+## 升级基于 Docker 的部署（`lensctl upgrade`）
+
+Docker 安装器会在 `$INSTALL_DIR/lensctl` 生成生命周期控制器，支持在保留所有命名卷（`lens_data`、`lens_certs`、`lens_cache`、`lens_logs` 和 `lens_pgdata`）的前提下进行原地升级。
+
+### `default` 模式
+
+```bash
+"$HOME/llm-d-lens/lensctl" upgrade [--image REF | --tag TAG]
+```
+
+1. 记录当前运行中的镜像引用和 repo digest 作为回滚目标。
+2. 拉取目标镜像（`--image` / `--tag`，或 `.env` 中配置的镜像）。
+3. 在替换运行中的 `app` 容器之前先执行 Alembic 数据库迁移（`alembic -c alembic.ini upgrade head`）；若迁移失败，运行中的容器保持不变。
+4. 在保留所有命名卷的前提下重建 `app` 容器，并等待 `/api/health` 与 `/api/config` 就绪。若失败，会输出容器日志及引用上一镜像 digest 的精确回滚命令。
+
+### `dev` 模式
+
+```bash
+"$HOME/llm-d-lens/lensctl" upgrade [--pull-source]
+```
+
+- **安装器托管的克隆仓库**（`$INSTALL_DIR/src`）：校验 Git 工作区干净后执行 `git pull --ff-only`，重建变更的开发镜像层，执行 Alembic 迁移并重建容器。
+- **用户指定的 `--source-dir` 检出目录**：除非显式传入 `--pull-source`，否则跳过 `git pull`；直接重建变更的开发镜像层、执行迁移并重建容器。
+
+### 卸载基于 Docker 的部署（`lensctl uninstall`）
+
+`lensctl uninstall` 默认采用安全保留策略：
+
+```bash
+"$HOME/llm-d-lens/lensctl" uninstall [--keep-data | --purge] [--keep-db | --purge-db] [--remove-images] [-y|--yes]
+```
+
+- 交互模式会分别提示是否保留应用数据与配置（默认 `--keep-data`）以及内置 PostgreSQL 卷（默认 `--keep-db`；外部数据库不会被修改）。
+- 非交互模式（`-y` / `--yes`）默认保留数据卷与数据库卷，除非显式传入 `--purge` 和/或 `--purge-db`。
+- 在 `dev` 模式下，`lensctl uninstall --purge` 绝不会删除用户通过 `--source-dir` 指定的源码目录。
+
+## 升级基于 Ubuntu 在线安装程序的部署
 
 在线安装器仅支持全新安装，会拒绝非空目录。重新运行它不是升级或回滚流程，
 请勿通过删除现有安装来绕过检查。

@@ -233,6 +233,51 @@ Written into the install directory by the Ubuntu installer:
 | `lensctl.sh stop` | Stop the installed deployment's services. |
 | `lensctl.sh uninstall` | Uninstall; `--keep-data` / `--purge` control data, `--keep-db` / `--purge-db` control the embedded database. |
 
+### `LensInstaller-Docker.sh` (Cross-OS Docker Installer)
+
+Deploys Lens in containers on Linux (`amd64`/`arm64`), macOS (Intel/Apple Silicon), and Windows WSL2 using Docker Engine and Compose v2 (`>= 2.20.0`).
+
+| Flag | Default | Purpose |
+| --- | --- | --- |
+| `--mode default\|dev` | `default` | Run pre-built `default` mode or live-mounted `dev` mode. |
+| `--silent`, `-y` | Interactive | Non-interactive install using defaults/flags only. |
+| `--install-dir DIR` | `$HOME/llm-d-lens` | Target directory for `.env`, `compose.yaml`, and `lensctl`. |
+| `--app-port PORT` | `3000` | Web app/API port (`--backend-port` accepted as alias). |
+| `--frontend-port PORT` | `5173` | Vite dev server port (`dev` mode only). |
+| `--no-https` | HTTPS enabled | Serve plain HTTP instead of auto-generated self-signed TLS. |
+| `--tls-host HOST` | Auto-detected LAN IP | Additional SAN host for self-signed TLS certificates. |
+| `--tls-cert FILE` / `--tls-key FILE` | Auto-generated | Import custom TLS cert/key into `lens_certs`. |
+| `--tls-ca-file FILE` | Unset | Custom CA bundle; disables `LENS_MODEL_GATEWAY_AUTHZ_TLS_INSECURE=1`. |
+| `--no-start` | Start after install | Install without starting services. |
+| `--db-mode embedded\|external` | `embedded` | Use Compose-managed `postgres:16-alpine` or an external database. |
+| `--db-engine`, `--db-host`, `--db-port`, `--db-name`, `--db-user`, `--db-password` | `postgresql` / `lens` | External database connection settings. |
+| `--image REF`, `--registry REG`, `--tag TAG` | `ghcr.io/llm-d-incubation/llm-d-lens:latest` | Override image reference, registry prefix, or tag (`default` mode). |
+| `--pull always\|missing\|never` | `missing` | Image pull policy (`--pull never` for local builds). |
+| `--platform PLAT` | Auto-detected | Target container platform (`linux/amd64` or `linux/arm64`). |
+| `--source-dir DIR`, `--repo URL`, `--ref REF`, `--no-build` | `$INSTALL_DIR/src` / `main` | `dev` mode source checkout and build options. |
+| `--mount-kube`, `--kubeconfig FILE`, `--kube-rewrite-localhost`, `--docker-network NET` | Opt-in / `0` | Kubeconfig sync, localhost rewrite (`tls-server-name: localhost`), and Docker network attachment. |
+| `--public-host HOST` | Auto-detected LAN IP | Set `LENS_PUBLIC_HOST` for cluster-to-Lens `ext_authz` callbacks. |
+| `-h`, `--help` | — | Show every option. |
+
+### `$INSTALL_DIR/lensctl` (Docker Deployment Controller)
+
+Written into `$INSTALL_DIR` by `scripts/LensInstaller-Docker.sh`:
+
+| Command | Purpose |
+| --- | --- |
+| `lensctl start` | Ensure TLS certs/DB bootstrap, run `docker compose up -d`, wait for `/api/health` and `/api/config`. |
+| `lensctl stop` | Gracefully stop Compose services (`docker compose stop`). |
+| `lensctl restart [svc]` | Restart all services or a specific service (`app`, `frontend`, `backend`, `postgres`) and re-check readiness. |
+| `lensctl status` | Show service health, published URLs, active image/digest or mounted `LENS_SOURCE_DIR`, and dependency drift warnings. |
+| `lensctl logs [-f] [--tail N] [svc]` | Stream `docker compose logs` for `app`, `frontend`, `backend`, or `postgres`. |
+| `lensctl upgrade [options]` | `default`: pull image, run Alembic migration, recreate `app`, record rollback digest. `dev`: `git pull --ff-only` (or `--pull-source`), rebuild changed layers, migrate. |
+| `lensctl rebuild [svc]` | Rebuild `backend` and/or `frontend` dev images with cached layers (`dev` mode). |
+| `lensctl uninstall [flags]` | Stop/remove containers and network; `--keep-data`/`--keep-db` (default) vs `--purge`/`--purge-db`, `--remove-images`, `-y`/`--yes`. |
+| `lensctl doctor` | Run Docker, Compose v2, architecture, port, volume, TLS, DB, kubeconfig, and WSL2 `/mnt/` diagnostics. |
+| `lensctl admin-credentials` | Print `/var/lib/lens/credentials/initial_admin.txt` (mode `0600`) from the container if still present. |
+| `lensctl kubeconfig sync` | Flatten host `$KUBECONFIG` and stream into `/var/lib/lens/kube/config` (mode `0600` in `lens_data`). |
+| `lensctl kubeconfig export [--rewrite-localhost]` | Print a flattened (and optionally rewritten) kubeconfig to stdout for pasting/uploading into the Web UI. |
+
 ### `LensInstaller-Ubuntu-x86_64-online.sh`
 
 Download from `main` or a release tag containing the online installer; the script selects its embedded version. Only new or empty install directories are accepted. There is no version override or upgrade mode.

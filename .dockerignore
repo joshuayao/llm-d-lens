@@ -33,3 +33,14 @@ apps/frontend/dist
 # Large directories
 private
 .git
+
+# Python and local runtime artifacts
+.venv
+.dev-pids
+.dev-logs
+.dev-tls
+.prism-pids
+.pytest_cache
+certs
+__pycache__
+*.pyc

@@ -46,7 +46,48 @@ for arg in "$@"; do
     esac
 done
 
-HOST="${POSITIONAL[0]:-$(hostname -I 2>/dev/null | awk '{print $1}')}"
+detect_host_ip() {
+    local ip=""
+    if ip="$(hostname -I 2>/dev/null | awk '{print $1}')" && [[ -n "$ip" ]]; then
+        printf '%s\n' "$ip"
+        return 0
+    fi
+    if command -v ip >/dev/null 2>&1; then
+        ip="$(ip route get 1.1.1.1 2>/dev/null | awk '/src/ {for (i=1; i<=NF; i++) if ($i=="src") {print $(i+1); exit}}' || true)"
+        if [[ -n "$ip" ]]; then
+            printf '%s\n' "$ip"
+            return 0
+        fi
+    fi
+    if command -v ipconfig >/dev/null 2>&1; then
+        ip="$(ipconfig getifaddr en0 2>/dev/null || ipconfig getifaddr en1 2>/dev/null || true)"
+        if [[ -n "$ip" ]]; then
+            printf '%s\n' "$ip"
+            return 0
+        fi
+    fi
+    if command -v route >/dev/null 2>&1 && command -v ifconfig >/dev/null 2>&1; then
+        local iface=""
+        iface="$(route -n get default 2>/dev/null | awk '/interface:/ {print $2; exit}' || true)"
+        if [[ -n "$iface" ]]; then
+            ip="$(ifconfig "$iface" 2>/dev/null | awk '/inet / {print $2; exit}' || true)"
+            if [[ -n "$ip" ]]; then
+                printf '%s\n' "$ip"
+                return 0
+            fi
+        fi
+    fi
+    if command -v hostname >/dev/null 2>&1; then
+        ip="$(hostname -i 2>/dev/null | awk '{print $1}' || true)"
+        if [[ -n "$ip" && "$ip" != "127.0.0.1" && "$ip" != "::1" ]]; then
+            printf '%s\n' "$ip"
+            return 0
+        fi
+    fi
+    return 1
+}
+
+HOST="${POSITIONAL[0]:-$(detect_host_ip || true)}"
 OUT_DIR="${POSITIONAL[1]:-./certs}"
 DAYS="${TLS_CERT_DAYS:-825}"
 
@@ -56,17 +97,60 @@ if [[ -z "$HOST" ]]; then
     exit 1
 fi
 
+_ipv4_re='^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$'
+_ipv6_re='^[0-9A-Fa-f:]+$'
+_dns_re='^[A-Za-z0-9*]([A-Za-z0-9.-]*[A-Za-z0-9])?$'
+_san_re='^(DNS|IP):[A-Za-z0-9.*:-]+$'
+
+if [[ "$HOST" =~ $_ipv4_re ]] || { [[ "$HOST" == *:* ]] && [[ "$HOST" =~ $_ipv6_re ]]; }; then
+    HOST_SAN="IP:$HOST"
+elif [[ "$HOST" =~ $_dns_re ]]; then
+    HOST_SAN="DNS:$HOST"
+else
+    echo "Invalid host or IP for TLS certificate: '$HOST'" >&2
+    exit 1
+fi
+
+VALIDATED_EXTRA_SANS=()
+if [[ -n "${TLS_EXTRA_SANS:-}" ]]; then
+    IFS=',' read -r -a _extra_sans <<< "$TLS_EXTRA_SANS"
+    for entry in "${_extra_sans[@]}"; do
+        entry="${entry#"${entry%%[![:space:]]*}"}"
+        entry="${entry%"${entry##*[![:space:]]}"}"
+        [[ -n "$entry" ]] || continue
+        _val="${entry#*:}"
+        if ! [[ "$entry" =~ $_san_re ]] || [[ "$_val" == -* ]]; then
+            echo "Invalid TLS_EXTRA_SANS entry: '$entry' (expected DNS:<host> or IP:<addr>)" >&2
+            exit 1
+        fi
+        VALIDATED_EXTRA_SANS+=("$entry")
+    done
+fi
+
 mkdir -p "$OUT_DIR"
 KEY_FILE="$OUT_DIR/prism.key"
 CERT_FILE="$OUT_DIR/prism.crt"
+
+cert_has_requested_sans() {
+    local cert_text
+    cert_text="$(openssl x509 -in "$CERT_FILE" -noout -text 2>/dev/null || true)"
+    [[ -n "$cert_text" ]] || return 1
+    printf '%s\n' "$cert_text" | grep -qF -- "$HOST" || return 1
+    local entry val
+    for entry in ${VALIDATED_EXTRA_SANS[@]+"${VALIDATED_EXTRA_SANS[@]}"}; do
+        val="${entry#*:}"
+        printf '%s\n' "$cert_text" | grep -qF -- "$val" || return 1
+    done
+    return 0
+}
 
 # Reuse an existing cert if it's already valid for this host and not expired,
 # unless the caller explicitly asked to regenerate.
 if [[ "$FORCE" != "1" && -s "$CERT_FILE" && -s "$KEY_FILE" ]] \
     && openssl x509 -in "$CERT_FILE" -noout -checkend 86400 >/dev/null 2>&1 \
-    && openssl x509 -in "$CERT_FILE" -noout -text 2>/dev/null | grep -qF "$HOST"; then
-    echo "TLS_CERT_FILE=$(cd "$OUT_DIR" && pwd)/prism.crt"
-    echo "TLS_KEY_FILE=$(cd "$OUT_DIR" && pwd)/prism.key"
+    && cert_has_requested_sans; then
+    echo "TLS_CERT_FILE=$(cd "$OUT_DIR" && pwd -P)/prism.crt"
+    echo "TLS_KEY_FILE=$(cd "$OUT_DIR" && pwd -P)/prism.key"
     exit 0
 fi
 
@@ -74,20 +158,27 @@ fi
 # matching SAN entry, so add the target as an IP SAN if it looks like one,
 # otherwise as a DNS SAN; always include localhost/127.0.0.1 too so the same
 # cert also works over an SSH port-forward.
-if [[ "$HOST" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-    SAN="IP:$HOST,DNS:localhost,IP:127.0.0.1"
-else
-    SAN="DNS:$HOST,DNS:localhost,IP:127.0.0.1"
-fi
+SAN="${HOST_SAN},DNS:localhost,IP:127.0.0.1"
 
-openssl req -x509 -nodes -newkey rsa:2048 \
-    -keyout "$KEY_FILE" \
-    -out "$CERT_FILE" \
-    -days "$DAYS" \
-    -subj "/CN=$HOST" \
-    -addext "subjectAltName=$SAN" >/dev/null 2>&1
+for entry in ${VALIDATED_EXTRA_SANS[@]+"${VALIDATED_EXTRA_SANS[@]}"}; do
+    case ",$SAN," in
+        *,"$entry",*) ;;
+        *) SAN="$SAN,$entry" ;;
+    esac
+done
+
+(
+    umask 077
+    openssl req -x509 -nodes -newkey rsa:2048 \
+        -keyout "$KEY_FILE" \
+        -out "$CERT_FILE" \
+        -days "$DAYS" \
+        -subj "/CN=$HOST" \
+        -addext "subjectAltName=$SAN" >/dev/null 2>&1
+)
 
 chmod 600 "$KEY_FILE"
+chmod 644 "$CERT_FILE"
 
-echo "TLS_CERT_FILE=$(cd "$OUT_DIR" && pwd)/prism.crt"
-echo "TLS_KEY_FILE=$(cd "$OUT_DIR" && pwd)/prism.key"
+echo "TLS_CERT_FILE=$(cd "$OUT_DIR" && pwd -P)/prism.crt"
+echo "TLS_KEY_FILE=$(cd "$OUT_DIR" && pwd -P)/prism.key"

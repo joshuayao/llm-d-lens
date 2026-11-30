@@ -61,8 +61,19 @@ def save_bootstrap_config(config: DatabaseBootstrapConfig) -> None:
     path = _bootstrap_config_path()
     path.parent.mkdir(parents=True, exist_ok=True)
     temporary = path.with_suffix(f".{uuid4()}.tmp")
+    payload = config.model_dump_json(by_alias=True, indent=2)
     try:
-        temporary.write_text(config.model_dump_json(by_alias=True, indent=2), encoding="utf-8")
+        fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        handle = None
+        try:
+            os.chmod(fd, 0o600)
+            handle = os.fdopen(fd, "w", encoding="utf-8")
+        except BaseException:
+            if handle is None:
+                os.close(fd)
+            raise
+        with handle:
+            handle.write(payload)
         os.replace(temporary, path)
     finally:
         temporary.unlink(missing_ok=True)

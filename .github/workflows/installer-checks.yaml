@@ -5,6 +5,11 @@ on:
     branches: [main]
     paths:
       - 'scripts/*Installer*'
+      - 'deploy/compose*.yaml'
+      - 'deploy/docker-entrypoint.sh'
+      - 'hack/run-backend.sh'
+      - 'hack/generate-self-signed-cert.sh'
+      - 'hack/tests/docker-installer.test.mjs'
       - 'apps/backend/src/llm_d_lens/infrastructure/hostos/**'
       - '.github/workflows/installer-checks.yaml'
   push:
@@ -19,6 +24,9 @@ jobs:
     runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '22'
       - name: Check embedded source version
         run: |
           expected=main
@@ -26,10 +34,21 @@ jobs:
             expected="$GITHUB_REF_NAME"
           fi
           bash scripts/LensInstaller-Ubuntu-x86_64-online.sh release check "$expected"
+          bash scripts/LensInstaller-Docker.sh release check "$expected"
       - name: Check shell syntax and lint
         run: |
           bash -n scripts/LensInstaller-Ubuntu-x86_64-online.sh
+          bash -n scripts/LensInstaller-Docker.sh
+          bash -n hack/run-backend.sh
+          bash -n hack/generate-self-signed-cert.sh
+          if [[ -f deploy/docker-entrypoint.sh ]]; then
+            bash -n deploy/docker-entrypoint.sh
+            shellcheck -x --severity=warning deploy/docker-entrypoint.sh
+          fi
           shellcheck -x --severity=warning scripts/LensInstaller-Ubuntu-x86_64-online.sh
+          shellcheck -x --severity=warning scripts/LensInstaller-Docker.sh
+          shellcheck -x --severity=warning hack/run-backend.sh
+          shellcheck -x --severity=warning hack/generate-self-signed-cert.sh
       - name: Check standalone help and rejected version override
         run: |
           bash scripts/LensInstaller-Ubuntu-x86_64-online.sh --help
@@ -40,6 +59,12 @@ jobs:
           fi
           if bash scripts/LensInstaller-Ubuntu-x86_64-online.sh --ref main; then
             echo "The installer must reject version overrides." >&2
+            exit 1
+          fi
+          bash scripts/LensInstaller-Docker.sh --help >/dev/null
+          cat scripts/LensInstaller-Docker.sh | bash -s -- --help >/dev/null
+          if head -n -1 scripts/LensInstaller-Docker.sh | bash -s -- --help; then
+            echo "An incomplete streamed Docker installer must not execute." >&2
             exit 1
           fi
       - name: Verify private Python provisioning on Ubuntu 22.04
@@ -59,7 +84,7 @@ jobs:
           PYTHONPATH=apps/backend/src python3 -m llm_d_lens.infrastructure.hostos check --installer ubuntu
           PYTHONPATH=apps/backend/src python3 -m llm_d_lens.infrastructure.hostos info
           PYTHONPATH=apps/backend/src python3 -m llm_d_lens.infrastructure.hostos packages missing
-      - name: Check generated lensctl.sh
+      - name: Check generated lensctl.sh and Docker lensctl
         run: |
           workdir="$(mktemp -d)"
           INSTALL_DIR="$workdir" bash -c '
@@ -68,3 +93,12 @@ jobs:
           '
           bash -n "$workdir/lensctl.sh"
           shellcheck -x --severity=warning "$workdir/lensctl.sh"
+          docker_dir="$(mktemp -d)"
+          bash -c '
+            source scripts/LensInstaller-Docker.sh
+            write_lensctl "$1/lensctl"
+          ' _ "$docker_dir"
+          bash -n "$docker_dir/lensctl"
+          shellcheck -x --severity=warning "$docker_dir/lensctl"
+      - name: Run Docker installer unit and contract tests
+        run: node --test hack/tests/docker-installer.test.mjs

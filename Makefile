@@ -2,6 +2,8 @@
 IMAGE ?= lens
 VERSION ?= $(shell git describe --tags --always --dirty 2>/dev/null || echo "dev")
 PLATFORMS ?= linux/amd64,linux/arm64
+TARGET ?= prod
+PUSH ?= 0
 
 # Container engine: docker buildx if present, else podman. Override with
 # CONTAINER_TOOL=podman to force one.
@@ -87,10 +89,12 @@ verify-full: ## Run all local checks with compact output and per-check logs
 ##@ Container
 
 .PHONY: image-build
-image-build: ## Build multi-arch container image (local only)
+image-build: ## Build multi-arch container image (set TARGET=prod, PUSH=1 to push)
 ifeq ($(CONTAINER_TOOL),docker)
 	docker buildx build \
 		--platform $(PLATFORMS) \
+		--target $(TARGET) \
+		$(if $(filter 1 true yes,$(PUSH)),--push,) \
 		--tag $(IMAGE):$(VERSION) \
 		--tag $(IMAGE):latest \
 		-f deploy/Dockerfile \
@@ -99,7 +103,11 @@ else
 	podman manifest rm $(IMAGE):$(VERSION) 2>/dev/null || true
 	podman build \
 		--platform $(PLATFORMS) \
+		--target $(TARGET) \
 		--manifest $(IMAGE):$(VERSION) \
 		-f deploy/Dockerfile \
 		.
+ifneq ($(filter 1 true yes,$(PUSH)),)
+	podman manifest push $(IMAGE):$(VERSION) docker://$(IMAGE):$(VERSION)
+endif
 endif

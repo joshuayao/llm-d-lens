@@ -26,8 +26,20 @@ if [[ -n "${TLS_CERT_FILE:-}" && -n "${TLS_KEY_FILE:-}" ]]; then
     TLS_ARGS+=(--ssl-ca-certs "$TLS_CA_FILE")
   fi
 fi
+RELOAD_ARGS=()
+if [[ "${BACKEND_RELOAD:-0}" == "1" ]]; then
+  RELOAD_ARGS+=(--reload)
+  if [[ -n "${BACKEND_RELOAD_DIRS:-}" ]]; then
+    IFS=',' read -r -a _reload_dirs <<< "$BACKEND_RELOAD_DIRS"
+    for _dir in "${_reload_dirs[@]}"; do
+      _dir="${_dir#"${_dir%%[![:space:]]*}"}"
+      _dir="${_dir%"${_dir##*[![:space:]]}"}"
+      [[ -n "$_dir" ]] && RELOAD_ARGS+=(--reload-dir "$_dir")
+    done
+  fi
+fi
 export PRISM_MCP_URL="${PRISM_MCP_URL:-$SCHEME://127.0.0.1:$BACKEND_PORT/api/assistant/mcp}"
 exec "$PYTHON" -m uvicorn llm_d_lens.api:app \
   --host "${BACKEND_HOST:-${SERVER_HOST:-${HOST:-0.0.0.0}}}" \
   --port "$BACKEND_PORT" \
-  --timeout-keep-alive "${BACKEND_KEEP_ALIVE_TIMEOUT:-120}" ${TLS_ARGS[@]+"${TLS_ARGS[@]}"}
+  --timeout-keep-alive "${BACKEND_KEEP_ALIVE_TIMEOUT:-120}" ${TLS_ARGS[@]+"${TLS_ARGS[@]}"} ${RELOAD_ARGS[@]+"${RELOAD_ARGS[@]}"}

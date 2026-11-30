@@ -1,9 +1,45 @@
 ---
 title: Upgrade
-description: Upgrade an existing Lens installation to a newer version.
+description: Upgrade or uninstall an existing Lens installation.
 ---
 
-## Upgrading an installer-based deployment
+## Upgrading a Docker-based deployment (`lensctl upgrade`)
+
+The Docker installer writes `$INSTALL_DIR/lensctl`, which supports in-place upgrades while preserving all named volumes (`lens_data`, `lens_certs`, `lens_cache`, `lens_logs`, and `lens_pgdata`).
+
+### `default` mode
+
+```bash
+"$HOME/llm-d-lens/lensctl" upgrade [--image REF | --tag TAG]
+```
+
+1. Captures the currently running image reference and repo digest as a rollback target.
+2. Pulls the target image (`--image` / `--tag`, or the configured image in `.env`).
+3. Runs pre-upgrade Alembic migrations (`alembic -c alembic.ini upgrade head`) before replacing the running `app` container; if migration fails, the running container is left untouched.
+4. Recreates `app` while preserving all named volumes and waits for `/api/health` and `/api/config`. On failure, prints container logs and the exact rollback command referencing the previous image digest.
+
+### `dev` mode
+
+```bash
+"$HOME/llm-d-lens/lensctl" upgrade [--pull-source]
+```
+
+- For **installer-managed clones** (`$INSTALL_DIR/src`): verifies a clean Git working tree, runs `git pull --ff-only`, rebuilds changed dev layers, runs Alembic migrations, and recreates containers.
+- For **existing `--source-dir` checkouts**: skips `git pull` unless `--pull-source` is passed; rebuilds changed dev layers, runs Alembic migrations, and recreates containers.
+
+### Uninstalling a Docker-based deployment (`lensctl uninstall`)
+
+`lensctl uninstall` is safe by default:
+
+```bash
+"$HOME/llm-d-lens/lensctl" uninstall [--keep-data | --purge] [--keep-db | --purge-db] [--remove-images] [-y|--yes]
+```
+
+- Interactive mode prompts separately for app data/config (`--keep-data` default) and the embedded PostgreSQL volume (`--keep-db` default; external databases are never modified).
+- Non-interactive mode (`-y` / `--yes`) keeps both data and database volumes unless `--purge` and/or `--purge-db` are explicitly passed.
+- In `dev` mode, `lensctl uninstall --purge` never deletes a user-supplied `--source-dir`.
+
+## Upgrading an Ubuntu online-installer deployment
 
 The online installer supports fresh installations only and refuses nonempty
 directories. Re-running it is not an upgrade or rollback procedure.

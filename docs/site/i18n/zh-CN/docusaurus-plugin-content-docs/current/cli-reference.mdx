@@ -230,6 +230,51 @@ TARGET_NODE=node-a KUBECONFIG="$HOME/.kube/config" hack/lens-local.sh check
 | `lensctl.sh stop` | 停止已安装部署的服务。 |
 | `lensctl.sh uninstall` | 卸载；`--keep-data` / `--purge` 控制数据，`--keep-db` / `--purge-db` 控制内置数据库。 |
 
+### `LensInstaller-Docker.sh`（跨系统 Docker 安装器）
+
+使用 Docker Engine 和 Compose v2（`>= 2.20.0`）在 Linux（`amd64`/`arm64`）、macOS（Intel/Apple Silicon）和 Windows WSL2 上容器化部署 Lens。
+
+| 标志 | 默认值 | 用途 |
+| --- | --- | --- |
+| `--mode default\|dev` | `default` | 运行预构建 `default` 模式或源码挂载 `dev` 模式。 |
+| `--silent`, `-y` | 交互模式 | 仅使用默认值/标志进行非交互式安装。 |
+| `--install-dir DIR` | `$HOME/llm-d-lens` | `.env`、`compose.yaml` 和 `lensctl` 的安装目录。 |
+| `--app-port PORT` | `3000` | Web 应用/API 端口（兼容别名 `--backend-port`）。 |
+| `--frontend-port PORT` | `5173` | Vite 开发服务器端口（仅 `dev` 模式）。 |
+| `--no-https` | 启用 HTTPS | 使用明文 HTTP，而非自动生成的自签名 TLS。 |
+| `--tls-host HOST` | 自动检测的局域网 IP | 为自签名 TLS 证书追加 SAN 主机名。 |
+| `--tls-cert FILE` / `--tls-key FILE` | 自动生成 | 将自定义 TLS 证书/私钥导入 `lens_certs`。 |
+| `--tls-ca-file FILE` | 未设置 | 自定义 CA 证书包；设置后关闭 `LENS_MODEL_GATEWAY_AUTHZ_TLS_INSECURE=1`。 |
+| `--no-start` | 安装后启动 | 安装但不启动服务。 |
+| `--db-mode embedded\|external` | `embedded` | 使用 Compose 托管的 `postgres:16-alpine` 或外部数据库。 |
+| `--db-engine`、`--db-host`、`--db-port`、`--db-name`、`--db-user`、`--db-password` | `postgresql` / `lens` | 外部数据库连接参数。 |
+| `--image REF`、`--registry REG`、`--tag TAG` | `ghcr.io/llm-d-incubation/llm-d-lens:latest` | 覆盖镜像引用、仓库前缀或 tag（`default` 模式）。 |
+| `--pull always\|missing\|never` | `missing` | 镜像拉取策略（本地构建测试使用 `--pull never`）。 |
+| `--platform PLAT` | 自动检测 | 目标容器平台（`linux/amd64` 或 `linux/arm64`）。 |
+| `--source-dir DIR`、`--repo URL`、`--ref REF`、`--no-build` | `$INSTALL_DIR/src` / `main` | `dev` 模式源码检出与构建选项。 |
+| `--mount-kube`、`--kubeconfig FILE`、`--kube-rewrite-localhost`、`--docker-network NET` | 按需 / `0` | Kubeconfig 同步、localhost 重写（`tls-server-name: localhost`）及 Docker 网络附加。 |
+| `--public-host HOST` | 自动检测的局域网 IP | 设置 `LENS_PUBLIC_HOST` 用于集群到 Lens 的 `ext_authz` 回调。 |
+| `-h`、`--help` | — | 显示所有选项。 |
+
+### `$INSTALL_DIR/lensctl`（Docker 部署控制器）
+
+由 `scripts/LensInstaller-Docker.sh` 写入 `$INSTALL_DIR`：
+
+| 命令 | 用途 |
+| --- | --- |
+| `lensctl start` | 确保 TLS 证书与数据库初始化完成，执行 `docker compose up -d`，等待 `/api/health` 和 `/api/config` 就绪。 |
+| `lensctl stop` | 优雅停止 Compose 服务（`docker compose stop`）。 |
+| `lensctl restart [svc]` | 重启全部服务或指定服务（`app`、`frontend`、`backend`、`postgres`）并重新检查就绪状态。 |
+| `lensctl status` | 显示服务健康状态、访问 URL、当前镜像/digest 或挂载的 `LENS_SOURCE_DIR` 以及依赖漂移告警。 |
+| `lensctl logs [-f] [--tail N] [svc]` | 查看 `app`、`frontend`、`backend` 或 `postgres` 的 `docker compose logs`。 |
+| `lensctl upgrade [options]` | `default`：拉取镜像、执行 Alembic 迁移、重建 `app` 并记录回滚 digest。`dev`：`git pull --ff-only`（或 `--pull-source`）、重建变更层并迁移。 |
+| `lensctl rebuild [svc]` | 使用缓存层重建 `backend` 和/或 `frontend` 开发镜像（`dev` 模式）。 |
+| `lensctl uninstall [flags]` | 停止并移除容器和网络；`--keep-data`/`--keep-db`（默认）或 `--purge`/`--purge-db`、`--remove-images`、`-y`/`--yes`。 |
+| `lensctl doctor` | 运行 Docker、Compose v2、架构、端口、卷、TLS、数据库、kubeconfig 及 WSL2 `/mnt/` 诊断。 |
+| `lensctl admin-credentials` | 从容器内输出 `/var/lib/lens/credentials/initial_admin.txt`（权限 `0600`，若仍存在）。 |
+| `lensctl kubeconfig sync` | 扁平化宿主机 `$KUBECONFIG` 并写入 `/var/lib/lens/kube/config`（`lens_data` 内权限 `0600`）。 |
+| `lensctl kubeconfig export [--rewrite-localhost]` | 将扁平化（及可选重写）后的 kubeconfig 输出到 stdout，便于粘贴/上传至 Web 控制台。 |
+
 ### `LensInstaller-Ubuntu-x86_64-online.sh`
 
 从 `main` 或包含在线安装器的发布标签下载；脚本自行选择内嵌版本。只能安装到新建或空目录，不支持覆盖版本或就地升级。

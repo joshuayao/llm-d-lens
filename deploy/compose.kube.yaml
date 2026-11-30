@@ -1,0 +1,14 @@
+services:
+  app:
+    environment:
+      KUBECONFIG: /etc/lens/kube/config
+    volumes:
+      - "${HOST_KUBECONFIG:-${HOME}/.kube/config}:/etc/lens/kube/config:ro"
+
+  backend:
+    profiles: ["dev"]
+    image: ${LENS_DEV_BACKEND_IMAGE:-${COMPOSE_PROJECT_NAME:-lens}-backend:dev}
+    environment:
+      KUBECONFIG: /etc/lens/kube/config
+    volumes:
+      - "${HOST_KUBECONFIG:-${HOME}/.kube/config}:/etc/lens/kube/config:ro"

@@ -182,3 +182,124 @@ def test_embedded_password_is_persisted_and_enforced(monkeypatch, tmp_path):
             pass
     finally:
         wrong_engine.dispose()
+
+
+def test_external_database_url_percent_encodes_slashes_in_credentials_and_dbname(monkeypatch):
+    from sqlalchemy.engine import make_url
+
+    sample_pw = "p@ss/word+1:2"  # noqa: S105 -- test fixture, not a real credential
+    url = bootstrap_cli._build_external_database_url(
+        "postgresql",
+        username="ops/admin",
+        password=sample_pw,
+        host="db.example.com",
+        port="5432",
+        dbname="lens/prod",
+    )
+    assert url == "postgresql://ops%2Fadmin:p%40ss%2Fword%2B1%3A2@db.example.com:5432/lens%2Fprod"
+    parsed = make_url(url)
+    assert parsed.username == "ops/admin"
+    assert parsed.password == sample_pw
+    assert parsed.database == "lens/prod"
+
+    probed_pw = "abc/def+ghi"  # noqa: S105 -- test fixture, not a real credential
+    probed_urls: list[str] = []
+    monkeypatch.setattr(bootstrap_cli, "_probe_external_connection", probed_urls.append)
+    exit_code = bootstrap_cli.main(
+        [
+            "--test-connection",
+            "--mode",
+            "external",
+            "--engine",
+            "postgresql",
+            "--host",
+            "db.example.com",
+            "--port",
+            "5432",
+            "--dbname",
+            "lens",
+            "--username",
+            "ops/admin",
+            "--password",
+            probed_pw,
+        ]
+    )
+    assert exit_code == 0
+    assert len(probed_urls) == 1
+    assert "%2F" in probed_urls[0]
+    assert make_url(probed_urls[0]).password == probed_pw
+
+
+def test_external_database_url_validates_host_and_brackets_ipv6(monkeypatch, tmp_path):
+    from sqlalchemy.engine import make_url
+
+    from llm_d_lens.db.bootstrap_config import DatabaseBootstrapConfig, save_bootstrap_config
+
+    for bad_host in (
+        "",
+        "-evil.example.com",
+        "db.example.com/path",
+        "db.example.com?ssl=1",
+        "db.example.com#frag",
+        "user@db.example.com",
+        "db example.com",
+        "db\n.example.com",
+        "db.example.com:5432",
+        "[::1",
+        "[not-ipv6]",
+    ):
+        with pytest.raises(ValueError):
+            bootstrap_cli._build_external_database_url(
+                "postgresql",
+                username="lens",
+                password="pw",  # noqa: S106 -- test fixture, not a real credential
+                host=bad_host,
+                port="5432",
+                dbname="lens",
+            )
+
+    assert (
+        bootstrap_cli.main(
+            [
+                "--test-connection",
+                "--mode",
+                "external",
+                "--host",
+                "bad/host",
+                "--dbname",
+                "lens",
+            ]
+        )
+        == 2
+    )
+
+    bare_ipv6_url = bootstrap_cli._build_external_database_url(
+        "postgresql",
+        username="lens",
+        password="pw",  # noqa: S106 -- test fixture, not a real credential
+        host="::1",
+        port="5432",
+        dbname="lens",
+    )
+    assert bare_ipv6_url == "postgresql://lens:pw@[::1]:5432/lens"
+    assert make_url(bare_ipv6_url).host == "::1"
+
+    bracketed_ipv6_url = bootstrap_cli._build_external_database_url(
+        "postgresql",
+        username="lens",
+        password="pw",  # noqa: S106 -- test fixture, not a real credential
+        host="[2001:db8::1]",
+        port="5432",
+        dbname="lens",
+    )
+    assert bracketed_ipv6_url == "postgresql://lens:pw@[2001:db8::1]:5432/lens"
+    assert make_url(bracketed_ipv6_url).host == "2001:db8::1"
+
+    bootstrap_file = tmp_path / "secure" / "db-bootstrap.json"
+    monkeypatch.setenv("LLM_D_BENCH_DB_BOOTSTRAP_FILE", str(bootstrap_file))
+    old_umask = os.umask(0o022)
+    try:
+        save_bootstrap_config(DatabaseBootstrapConfig(mode="embedded"))
+    finally:
+        os.umask(old_umask)
+    assert (bootstrap_file.stat().st_mode & 0o777) == 0o600

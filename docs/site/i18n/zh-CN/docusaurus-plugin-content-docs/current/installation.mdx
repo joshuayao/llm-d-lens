@@ -7,11 +7,88 @@ description: 在线安装 Lens、从源码运行，或仅安装独立的 llmd CL
 
 | 安装方式 | 包含内容 | 前置依赖 | 跳转到 |
 | --- | --- | --- | --- |
+| **Docker 安装器** | 跨系统容器化的 Lens Web 控制台、统一 Python 后端（`llm_d_lens`）、内置/外部 PostgreSQL、TLS 以及 `POST /api/mcp`（支持 `default` 或 `dev` 热重载模式） | Docker Engine + Compose v2（`>= 2.20.0`），支持 Linux（`amd64`/`arm64`）、macOS（Intel/Apple Silicon）或 Windows WSL2 | [使用 Docker 安装](#使用-docker-安装) |
 | **在线安装** | 打包后的 Lens Web 控制台、统一 Python 后端（`llm_d_lens`）、内置/外部 PostgreSQL、TLS 以及面向外部智能体的 `POST /api/mcp` | Ubuntu 22.04+（x86_64） | [在线安装](#在线安装) |
 | **从源码运行** | 开发模式（`Vite :5173` + Python `:3000`）或单端口生产构建（`npm run build && npm start`）的完整 Lens 栈 | Git 仓库、Node.js、Python 3.11+、PostgreSQL | [从源码安装与运行](#从源码安装与运行) |
 | **独立 `llmd` CLI** | 无需集群管理员权限、按命名空间运行的 `llmd` 引擎（`apps/lens`，包名 `llm-d-lens-engine`）——**无需 Lens 服务器、数据库或 Node** | Python 3.11+、`PyYAML`，以及 `kubectl`/`oc`、`helm`、`git`、`kustomize` | [安装独立 `llmd` CLI](#安装独立-llmd-cli) |
 
-如需从编码或运维智能体（`opencode`、Claude Code、Cursor、OpenAI Codex CLI）驱动 Lens，请通过**在线安装**或**从源码运行**部署 Lens 服务器，然后按 [MCP 集成](/mcp) 连接到 `POST /api/mcp`。
+如需从编码或运维智能体（`opencode`、Claude Code、Cursor、OpenAI Codex CLI）驱动 Lens，请通过 **Docker 安装器**、**在线安装**或**从源码运行**部署 Lens 服务器，然后按 [MCP 集成](/mcp) 连接到 `POST /api/mcp`。
+
+## 使用 Docker 安装
+
+`scripts/LensInstaller-Docker.sh` 可在 **Linux**（`amd64`/`arm64`）、**macOS**（Intel `x86_64` 与 Apple Silicon `arm64`，通过 Docker Desktop、OrbStack 或 Colima）以及 **Windows WSL2**（Docker Desktop WSL2 集成或 WSL2 内的 Docker Engine）上通过容器部署 Lens。前置要求为 **Docker Engine** 和 **Docker Compose v2（`>= 2.20.0`）**——不支持旧版 `docker-compose` v1。`default` 模式下宿主机无需安装 Python、Node.js 或 OpenSSL。
+
+:::warning Windows WSL2 文件系统性能提示
+在 `dev` 模式下，请将代码仓库放在 WSL2 Linux 文件系统内（例如 `$HOME/src/llm-d-lens`），不要放在 `/mnt/c/...` 下。Windows `/mnt/` 9p 挂载会显著降低 I/O 性能并导致 `inotify` 文件监听失效。
+:::
+
+### `default` 模式（预构建镜像）
+
+`default` 模式运行单容器生产版 Lens 应用（启用 `--db-mode embedded` 时附带 `postgres:16-alpine` 容器），无需克隆仓库或安装宿主机工具链：
+
+```bash
+curl -fsSL "https://raw.githubusercontent.com/llm-d-incubation/llm-d-lens/main/scripts/LensInstaller-Docker.sh" | bash
+```
+
+目前尚未启用自动化 CI 镜像发布。如需使用本地构建的镜像端到端测试 `default` 模式，请先构建 `prod` 目标并传入 `--pull never`：
+
+```bash
+docker buildx build --load --target prod -t llm-d-lens:local -f deploy/Dockerfile .
+bash scripts/LensInstaller-Docker.sh \
+  --mode default \
+  --image llm-d-lens:local \
+  --pull never
+```
+
+### `dev` 模式（挂载本地源码）
+
+`dev` 模式会克隆仓库（或通过 `--source-dir` 复用现有本地检出），使用缓存的依赖层构建开发镜像，并将源码目录挂载进容器以支持 **Vite HMR**（端口 `5173`）和 **FastAPI `uvicorn --reload`**（端口 `3000`）。容器依赖隔离在 `/opt/lens-venv` 和 `/app/node_modules` 中，不会与宿主机的 `.venv` 或 `node_modules` 冲突：
+
+```bash
+# 克隆到 $INSTALL_DIR/src 并启动热重载栈
+bash scripts/LensInstaller-Docker.sh --mode dev
+
+# 复用现有的本地仓库检出
+bash scripts/LensInstaller-Docker.sh --mode dev --source-dir "$PWD"
+```
+
+### 常用 Docker 安装器选项
+
+| 参数 | 默认值 | 说明 |
+| --- | --- | --- |
+| `--mode default\|dev` | `default` | 运行预构建 `default` 模式或源码挂载 `dev` 模式。 |
+| `--silent`, `-y` | 交互模式 | 非交互式安装（若缺少必需的外部数据库参数则会失败）。 |
+| `--install-dir DIR` | `$HOME/llm-d-lens` | `.env`、`compose.yaml` 和 `lensctl` 的安装目录。 |
+| `--app-port PORT` | `3000` | 统一应用/API 端口（兼容别名 `--backend-port`）。 |
+| `--frontend-port PORT` | `5173` | Vite 开发服务器端口（仅 `dev` 模式）。 |
+| `--no-https` | 启用 HTTPS | 使用明文 HTTP，而非自动生成的自签名 TLS。 |
+| `--tls-host HOST` | 自动检测的局域网 IP | 为自签名 TLS 证书追加 SAN 主机名。 |
+| `--tls-cert FILE` / `--tls-key FILE` | 自动生成 | 将自定义 TLS 证书/私钥导入 `lens_certs` 卷。 |
+| `--tls-ca-file FILE` | 未设置 | 自定义 CA 证书包；设置后将关闭默认的 `LENS_MODEL_GATEWAY_AUTHZ_TLS_INSECURE=1`。 |
+| `--db-mode embedded\|external` | `embedded` | 使用 Compose 托管的 `postgres:16-alpine` 或外部数据库。 |
+| `--image REF` | `ghcr.io/llm-d-incubation/llm-d-lens:latest` | 完整镜像覆盖（`default` 模式）。 |
+| `--registry REG` / `--tag TAG` | `ghcr.io/llm-d-incubation` / `latest` | 覆盖镜像仓库前缀或 tag（`default` 模式）。 |
+| `--pull always\|missing\|never` | `missing` | 镜像拉取策略（本地构建测试使用 `--pull never`）。 |
+| `--source-dir DIR` | `$INSTALL_DIR/src` | 复用现有本地仓库检出（`dev` 模式）。 |
+| `--mount-kube` | 交互提示 / `0` | 按需将宿主机 `$KUBECONFIG` 扁平化同步到 `/var/lib/lens/kube/config`。 |
+| `--kube-rewrite-localhost` | `0` | 将 `127.0.0.1`/`localhost` API 服务器重写为 `host.docker.internal` 并设置 `tls-server-name: localhost`。 |
+| `--docker-network NET` | 未设置 | 将 `app`/`backend` 加入现有 Docker 网络（例如 `kind`）。 |
+| `--public-host HOST` | 自动检测的局域网 IP | 设置 `LENS_PUBLIC_HOST` 用于集群到 Lens 的 `ext_authz` 回调。 |
+
+启用自签名自动 HTTPS 时，Docker 安装器会设置 `LENS_MODEL_GATEWAY_AUTHZ_TLS_INSECURE=1`，因为集群默认不信任自签名证书。这是面向开发环境的便利设置，会禁用模型网关内部 `lens-authz` 跳的证书校验，网络攻击者可能借此冒充 authz 并伪造身份。请仅在可信网络中使用，或通过 `--tls-ca-file` 提供受信任的 CA。
+
+### 初始凭据、生命周期管理与 Kubernetes 连通性
+
+- **初始管理员凭据**：`initial_admin.txt`（权限 `0600`）保存在 `lens_data` 卷中，可通过以下命令查看一次：
+  ```bash
+  "$HOME/llm-d-lens/lensctl" admin-credentials
+  ```
+- **生命周期管理**：使用 `"$HOME/llm-d-lens/lensctl"`（支持 `start`、`stop`、`restart`、`status`、`logs`、`upgrade`、`rebuild`、`doctor`、`uninstall`）。详见 [CLI 参考](/cli-reference) 与 [升级](/upgrade)。
+- **Kubernetes 连通性**：
+  - 远程集群可直接通过 Web 控制台上传 kubeconfig，无需挂载宿主机目录。
+  - 本地 `kind`/`k3d` 集群可通过 `--docker-network kind` 加入集群网络并上传 `kind get kubeconfig --internal`，或运行 `lensctl kubeconfig export --rewrite-localhost` 后将输出粘贴到 Web 控制台。
+  - 如需在容器内同步 CLI 上下文，可运行 `lensctl kubeconfig sync`。
+  - 云厂商 exec 认证插件（`gke-gcloud-auth-plugin`、`aws eks get-token`、`kubelogin`）需基于基础镜像扩展安装对应云 CLI，并通过 `$INSTALL_DIR/compose.override.yaml` 只读挂载云凭据。
 
 ## 在线安装
 

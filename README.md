@@ -67,6 +67,22 @@ In the Web GUI, Lens manages these areas from one console:
 
 ### Path 1: Web GUI (Server + Console)
 
+#### Cross-OS Docker Installer (Linux `amd64`/`arm64`, macOS Intel/Apple Silicon, Windows WSL2)
+
+Use `scripts/LensInstaller-Docker.sh` with Docker Engine and Compose v2 (`>= 2.20.0`) to deploy Lens without host Node.js or Python toolchains:
+
+```bash
+# Default mode (pre-built image, interactive)
+curl -fsSL "https://raw.githubusercontent.com/llm-d-incubation/llm-d-lens/main/scripts/LensInstaller-Docker.sh" | bash
+
+# Dev mode (live-mounted source with Vite HMR + uvicorn --reload)
+bash scripts/LensInstaller-Docker.sh --mode dev --source-dir "$PWD"
+```
+
+> **Note:** Automated CI image publishing is not yet enabled; for `default` mode, build a local image first (`docker buildx build --load --target prod -t llm-d-lens:local -f deploy/Dockerfile .`) and pass `--image llm-d-lens:local --pull never`. See [Installation](https://llm-d-incubation.github.io/llm-d-lens/installation#install-with-docker) for prerequisites, WSL2 `/mnt/` guidance, Kubernetes connectivity, and `lensctl` lifecycle commands.
+
+#### Ubuntu Bare-Metal Online Installer
+
 On Ubuntu 22.04+ (x86_64), use the online installer without cloning the repository.
 It provisions Node (for building the frontend), compatible Python, an embedded PostgreSQL database, TLS, and the unified Python application:
 

@@ -7,11 +7,88 @@ description: Install Lens online, run from source, or install only the standalon
 
 | Install option | What you get | Requirements | Jump to |
 | --- | --- | --- | --- |
+| **Docker installer** | Cross-OS containerized Lens Web GUI, unified Python backend (`llm_d_lens`), embedded/external PostgreSQL, TLS, and `POST /api/mcp` (`default` or `dev` live-reload mode) | Docker Engine + Compose v2 (`>= 2.20.0`) on Linux (`amd64`/`arm64`), macOS (Intel/Apple Silicon), or Windows WSL2 | [Install with Docker](#install-with-docker) |
 | **Online installer** | Packaged Lens Web GUI, unified Python backend (`llm_d_lens`), embedded/external PostgreSQL, TLS, and `POST /api/mcp` for external agents | Ubuntu 22.04+ (x86_64) | [Install online](#install-online) |
 | **From source** | Development (`Vite :5173` + Python `:3000`) or production single-port (`npm run build && npm start`) Lens stack | Git checkout, Node.js, Python 3.11+, PostgreSQL | [Install and run from source](#install-and-run-from-source) |
 | **Standalone `llmd` CLI** | Cluster-admin-free, namespace-scoped `llmd` engine (`apps/lens`, `llm-d-lens-engine`) — **no Lens server, database, or Node required** | Python 3.11+, `PyYAML`, plus `kubectl`/`oc`, `helm`, `git`, `kustomize` | [Install standalone `llmd` CLI](#install-standalone-llmd-cli) |
 
-To drive Lens from coding or ops agents (`opencode`, Claude Code, Cursor, OpenAI Codex CLI), install the Lens server via the **Online installer** or **From source**, then connect your agent to `POST /api/mcp` using [MCP integration](/mcp).
+To drive Lens from coding or ops agents (`opencode`, Claude Code, Cursor, OpenAI Codex CLI), install the Lens server via the **Docker installer**, **Online installer**, or **From source**, then connect your agent to `POST /api/mcp` using [MCP integration](/mcp).
+
+## Install with Docker
+
+`scripts/LensInstaller-Docker.sh` deploys Lens in containers across **Linux** (`amd64`/`arm64`), **macOS** (Intel `x86_64` and Apple Silicon `arm64` via Docker Desktop, OrbStack, or Colima), and **Windows WSL2** (Docker Desktop with WSL2 integration or Docker Engine inside WSL2). It requires **Docker Engine** and **Docker Compose v2 (`>= 2.20.0`)** — legacy `docker-compose` v1 is not supported. Host Python, Node.js, and OpenSSL are not required in `default` mode.
+
+:::warning Windows WSL2 filesystem performance
+In `dev` mode, keep your repository inside the WSL2 Linux filesystem (for example, `$HOME/src/llm-d-lens`) rather than `/mnt/c/...`. Windows `/mnt/` 9p mounts degrade I/O performance and break `inotify` file watching.
+:::
+
+### `default` mode (pre-built image)
+
+`default` mode runs the production single-container Lens app (plus an optional `postgres:16-alpine` container when `--db-mode embedded` is active) without cloning the repository or installing host toolchains:
+
+```bash
+curl -fsSL "https://raw.githubusercontent.com/llm-d-incubation/llm-d-lens/main/scripts/LensInstaller-Docker.sh" | bash
+```
+
+Automated CI image publishing is not yet enabled. To test `default` mode end-to-end with a locally built image, build the `prod` target first and pass `--pull never`:
+
+```bash
+docker buildx build --load --target prod -t llm-d-lens:local -f deploy/Dockerfile .
+bash scripts/LensInstaller-Docker.sh \
+  --mode default \
+  --image llm-d-lens:local \
+  --pull never
+```
+
+### `dev` mode (live-mounted source)
+
+`dev` mode clones the repository (or reuses an existing checkout with `--source-dir`), builds dev-targeted images with cached dependency layers, and bind-mounts source directories for live **Vite HMR** (port `5173`) and **FastAPI `uvicorn --reload`** (port `3000`). Container dependencies live in `/opt/lens-venv` and `/app/node_modules`, isolated from host `.venv` and `node_modules`:
+
+```bash
+# Clone into $INSTALL_DIR/src and start hot-reload stack
+bash scripts/LensInstaller-Docker.sh --mode dev
+
+# Reuse an existing local checkout
+bash scripts/LensInstaller-Docker.sh --mode dev --source-dir "$PWD"
+```
+
+### Key Docker installer options
+
+| Flag | Default | Description |
+| --- | --- | --- |
+| `--mode default\|dev` | `default` | Run pre-built `default` mode or live-mounted `dev` mode. |
+| `--silent`, `-y` | Interactive | Non-interactive install (fails if required external DB params are missing). |
+| `--install-dir DIR` | `$HOME/llm-d-lens` | Target directory for `.env`, `compose.yaml`, and `lensctl`. |
+| `--app-port PORT` | `3000` | Unified app/API port (`--backend-port` accepted as alias). |
+| `--frontend-port PORT` | `5173` | Vite dev server port (`dev` mode only). |
+| `--no-https` | HTTPS enabled | Serve plain HTTP instead of auto-generated self-signed TLS. |
+| `--tls-host HOST` | Auto-detected LAN IP | Additional SAN host for self-signed TLS certificates. |
+| `--tls-cert FILE` / `--tls-key FILE` | Auto-generated | Import custom TLS cert/key into the `lens_certs` volume. |
+| `--tls-ca-file FILE` | Unset | Custom CA bundle; disables `LENS_MODEL_GATEWAY_AUTHZ_TLS_INSECURE=1` default. |
+| `--db-mode embedded\|external` | `embedded` | Use Compose-managed `postgres:16-alpine` or an external database. |
+| `--image REF` | `ghcr.io/llm-d-incubation/llm-d-lens:latest` | Full image override (`default` mode). |
+| `--registry REG` / `--tag TAG` | `ghcr.io/llm-d-incubation` / `latest` | Override registry prefix or image tag (`default` mode). |
+| `--pull always\|missing\|never` | `missing` | Image pull policy (`--pull never` for local builds). |
+| `--source-dir DIR` | `$INSTALL_DIR/src` | Reuse an existing local checkout (`dev` mode). |
+| `--mount-kube` | Prompt / `0` | Opt-in staged sync of host `$KUBECONFIG` into `/var/lib/lens/kube/config`. |
+| `--kube-rewrite-localhost` | `0` | Rewrite `127.0.0.1`/`localhost` API servers to `host.docker.internal` with `tls-server-name: localhost`. |
+| `--docker-network NET` | Unset | Attach `app`/`backend` to an existing Docker network (for example, `kind`). |
+| `--public-host HOST` | Auto-detected LAN IP | Set `LENS_PUBLIC_HOST` for cluster-to-Lens `ext_authz` callbacks. |
+
+When auto-HTTPS is enabled with a self-signed certificate, the Docker installer sets `LENS_MODEL_GATEWAY_AUTHZ_TLS_INSECURE=1` because the cluster does not trust the self-signed certificate. This is a development convenience that disables certificate verification for the Gateway's internal `lens-authz` hop, so a network attacker could impersonate authz and forge identity. Use it only on a trusted network, or provide a trusted CA via `--tls-ca-file`.
+
+### Initial credentials, lifecycle, and Kubernetes connectivity
+
+- **Initial admin credentials**: `initial_admin.txt` (mode `0600`) lives inside the `lens_data` volume. View it once with:
+  ```bash
+  "$HOME/llm-d-lens/lensctl" admin-credentials
+  ```
+- **Lifecycle management**: Use `"$HOME/llm-d-lens/lensctl"` (`start`, `stop`, `restart`, `status`, `logs`, `upgrade`, `rebuild`, `doctor`, `uninstall`). See [CLI Reference](/cli-reference) and [Upgrade](/upgrade).
+- **Kubernetes connectivity**:
+  - For remote clusters, upload kubeconfigs directly in the Web UI with no host mount needed.
+  - For local `kind`/`k3d` clusters, attach Lens with `--docker-network kind` and upload `kind get kubeconfig --internal`, or run `lensctl kubeconfig export --rewrite-localhost` and paste the output into the Web UI.
+  - For CLI/context sync inside the container, run `lensctl kubeconfig sync`.
+  - For cloud exec plugins (`gke-gcloud-auth-plugin`, `aws eks get-token`, `kubelogin`), extend the base image with the cloud CLI and mount cloud credentials read-only via `$INSTALL_DIR/compose.override.yaml`.
 
 ## Install online
 
