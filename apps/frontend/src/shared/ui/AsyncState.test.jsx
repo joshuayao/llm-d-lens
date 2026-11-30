@@ -3,6 +3,7 @@ import test, { describe } from 'node:test';
 import React from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { AsyncState } from './AsyncState.jsx';
+import { ModulePage } from './ModulePage.jsx';
 import { Toast } from './Toast.jsx';
 import { Boxes, Search } from 'lucide-react';
 import { HelpTooltip, Input, Select } from './FormControls.jsx';
@@ -114,5 +115,48 @@ describe("Form controls", () => {
         assert.match(select, /appearance-none/);
         assert.match(select, /<select[^>]*aria-label="Cluster"/);
         assert.match(select, /value="a" selected=""/);
+    });
+});
+
+describe("ModulePage loading overlay", () => {
+    test('default non-loading state keeps main interactive without overlay', () => {
+        const html = renderToStaticMarkup(
+            <ModulePage>
+                <button type="button">Cluster action</button>
+            </ModulePage>,
+        );
+        assert.match(html, /<main\b[^>]*>/);
+        assert.doesNotMatch(html, /\sinert(?:=|\s|>)/);
+        assert.doesNotMatch(html, /\saria-busy=/);
+        assert.doesNotMatch(html, /pointer-events-none/);
+        assert.doesNotMatch(html, /role="status"/);
+        assert.match(html, /Cluster action/);
+    });
+
+    test('loading state marks main inert and busy and renders sticky status overlay with Spinner', () => {
+        const html = renderToStaticMarkup(
+            <ModulePage loading loadingLabel="Loading cluster status…">
+                <button type="button">Cluster action</button>
+            </ModulePage>,
+        );
+        assert.match(html, /<main\b[^>]*inert=""/);
+        assert.match(html, /<main\b[^>]*aria-busy="true"/);
+        assert.match(html, /<main\b[^>]*pointer-events-none/);
+        assert.match(html, /<main\b[^>]*select-none/);
+        assert.match(html, /role="status"[^>]*aria-live="polite"/);
+        assert.match(html, /absolute inset-0 z-30/);
+        assert.match(html, /sticky top-0/);
+        assert.match(html, /animate-spin/);
+        assert.match(html, /Loading cluster status…/);
+    });
+
+    test('loading state uses default Loading label when loadingLabel is omitted', () => {
+        const html = renderToStaticMarkup(
+            <ModulePage loading>
+                <div>Workspace</div>
+            </ModulePage>,
+        );
+        assert.match(html, /Loading…/);
+        assert.match(html, /role="status"/);
     });
 });

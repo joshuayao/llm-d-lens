@@ -1,7 +1,9 @@
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
 import test from 'node:test';
 import React from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
+import { clusterOverviewRequestKey, isClusterStatusLoading } from './clusterPlan.js';
 import { CleanupHandoffPanel, PermissionHandoffPanel } from './PermissionHandoffPanel.jsx';
 import { MonitoringAdminScriptPanel } from './ClusterMonitoringStack/ClusterStackOperationProgress.jsx';
 
@@ -1054,4 +1056,127 @@ test('MonitoringAdminScriptPanel auto-expands operation details when script is p
     );
     assert.match(emptyScriptHtml, /data-permission-handoff=""/);
     assert.doesNotMatch(emptyScriptHtml, /<details/);
+});
+
+test('isClusterStatusLoading covers initial load, cluster switch, explicit refresh, silent polling, errors, and empty list', () => {
+    // Initial cluster list load.
+    assert.equal(isClusterStatusLoading({
+        clustersLoading: true,
+        clustersRefreshing: false,
+        selectedId: '',
+        overviewGeneration: 0,
+        settledOverviewKey: '',
+    }), true);
+
+    // Zero 1-frame flicker when cluster list finishes and selects a cluster before overview settles.
+    assert.equal(isClusterStatusLoading({
+        clustersLoading: false,
+        clustersRefreshing: false,
+        selectedId: 'cluster-1',
+        overviewGeneration: 0,
+        settledOverviewKey: '',
+    }), true);
+
+    // Overview settled for selected cluster -> interactive.
+    const settledKey = clusterOverviewRequestKey('cluster-1', 0);
+    assert.equal(isClusterStatusLoading({
+        clustersLoading: false,
+        clustersRefreshing: false,
+        selectedId: 'cluster-1',
+        overviewGeneration: 0,
+        settledOverviewKey: settledKey,
+    }), false);
+
+    // Silent background polling keeps clustersRefreshing false and generation unchanged.
+    assert.equal(isClusterStatusLoading({
+        clustersLoading: false,
+        clustersRefreshing: false,
+        selectedId: 'cluster-1',
+        overviewGeneration: 0,
+        settledOverviewKey: settledKey,
+    }), false);
+
+    // Switching selected cluster immediately enters loading until new overview settles.
+    assert.equal(isClusterStatusLoading({
+        clustersLoading: false,
+        clustersRefreshing: false,
+        selectedId: 'cluster-2',
+        overviewGeneration: 0,
+        settledOverviewKey: settledKey,
+    }), true);
+    assert.equal(isClusterStatusLoading({
+        clustersLoading: false,
+        clustersRefreshing: false,
+        selectedId: 'cluster-2',
+        overviewGeneration: 0,
+        settledOverviewKey: clusterOverviewRequestKey('cluster-2', 0),
+    }), false);
+
+    // Explicit refresh blocks during cluster list reload AND during same-cluster overview reload.
+    assert.equal(isClusterStatusLoading({
+        clustersLoading: false,
+        clustersRefreshing: true,
+        selectedId: 'cluster-2',
+        overviewGeneration: 0,
+        settledOverviewKey: clusterOverviewRequestKey('cluster-2', 0),
+    }), true);
+    assert.equal(isClusterStatusLoading({
+        clustersLoading: false,
+        clustersRefreshing: false,
+        selectedId: 'cluster-2',
+        overviewGeneration: 1,
+        settledOverviewKey: clusterOverviewRequestKey('cluster-2', 0),
+    }), true);
+    assert.equal(isClusterStatusLoading({
+        clustersLoading: false,
+        clustersRefreshing: false,
+        selectedId: 'cluster-2',
+        overviewGeneration: 1,
+        settledOverviewKey: clusterOverviewRequestKey('cluster-2', 1),
+    }), false);
+
+    // Aborted switch c1 -> c2 (clears settledOverviewKey) -> c1 remains loading until c1 settles again.
+    assert.equal(isClusterStatusLoading({
+        clustersLoading: false,
+        clustersRefreshing: false,
+        selectedId: 'cluster-1',
+        overviewGeneration: 0,
+        settledOverviewKey: '',
+    }), true);
+
+    // Error settlement and empty cluster list never trap the user.
+    assert.equal(isClusterStatusLoading({
+        clustersLoading: false,
+        clustersRefreshing: false,
+        selectedId: '',
+        overviewGeneration: 0,
+        settledOverviewKey: '',
+    }), false);
+    assert.equal(isClusterStatusLoading({
+        clustersLoading: false,
+        clustersRefreshing: false,
+        selectedId: 'cluster-missing',
+        overviewGeneration: 0,
+        settledOverviewKey: clusterOverviewRequestKey('cluster-missing', 0),
+    }), false);
+});
+
+test('OptimizationClusterOverview wires ModulePage loading, silent polling, and keeps modals outside ModulePage', () => {
+    const source = fs.readFileSync(new URL('./OptimizationClusterOverview.jsx', import.meta.url), 'utf8');
+    assert.match(source, /<ModulePage className="cluster-page" loading=\{clusterStatusLoading\} loadingLabel="Loading cluster status…">/);
+    assert.match(source, /usePolling\(\(\) => refreshClusters\(\{ quiet: true \}\)\)/);
+    assert.match(source, /if \(clusterStatusLoading\) setOpenActions\(null\);/);
+    assert.match(source, /setSettledOverviewKey\(''\);/);
+    assert.match(source, /\{!clusterStatusLoading && openActions\?\.id === cluster\.id && createPortal\(/);
+
+    const modulePageClose = source.indexOf('</ModulePage>');
+    const createWizardUse = source.indexOf('<CreateClusterWizard');
+    const editModalUse = source.indexOf('<EditClusterModal');
+    const deleteModalUse = source.indexOf('isOpen={!!deleteTarget}');
+    const maintenanceModalUse = source.indexOf('isOpen={!!maintenanceConfirm}');
+    assert.ok(modulePageClose !== -1);
+    assert.ok(createWizardUse > modulePageClose);
+    assert.ok(editModalUse > modulePageClose);
+    assert.ok(deleteModalUse > modulePageClose);
+    assert.ok(maintenanceModalUse > modulePageClose);
 });

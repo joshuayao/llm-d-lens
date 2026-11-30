@@ -463,3 +463,26 @@ export function planSummary(plan = {}) {
             : 'No deployment spec',
     };
 }
+
+/**
+ * Stable request key for a foreground cluster overview fetch.
+ */
+export function clusterOverviewRequestKey(selectedId, generation = 0) {
+    return selectedId ? `${generation}:${selectedId}` : '';
+}
+
+/**
+ * Derive whether the Cluster page should block interactions for a foreground
+ * cluster list or selected-cluster overview load.
+ */
+export function isClusterStatusLoading({
+    clustersLoading = false,
+    clustersRefreshing = false,
+    selectedId = '',
+    overviewGeneration = 0,
+    settledOverviewKey = '',
+} = {}) {
+    if (clustersLoading || clustersRefreshing) return true;
+    const expectedKey = clusterOverviewRequestKey(selectedId, overviewGeneration);
+    return Boolean(expectedKey) && settledOverviewKey !== expectedKey;
+}

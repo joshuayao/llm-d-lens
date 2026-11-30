@@ -12,6 +12,7 @@ import { FormError } from '../../../shared/ui/FormError';
 import { CreateClusterWizard } from './CreateClusterWizard';
 import { EditClusterModal } from './EditClusterModal';
 import { deleteCluster, parseDeleteCleanupHandoff } from './clusterPermissionBackend';
+import { clusterOverviewRequestKey, isClusterStatusLoading } from './clusterPlan';
 import { CleanupHandoffPanel } from './PermissionHandoffPanel';
 import { storePendingModelMarketCluster } from '../../model-market';
 import { PermissionGate, useAuth } from '../../auth';
@@ -229,6 +230,8 @@ export default function OptimizationClusterOverview({ onNavigate, onToggleMobile
     const [selectedId, setSelectedId] = useState('');
     const [overview, setOverview] = useState(null);
     const [overviewByCluster, setOverviewByCluster] = useState({});
+    const [overviewGeneration, setOverviewGeneration] = useState(0);
+    const [settledOverviewKey, setSettledOverviewKey] = useState('');
     const [expandedNodeName, setExpandedNodeName] = useState(null);
     const [error, setError] = useState('');
     const [showCreate, setShowCreate] = useState(false);
@@ -246,6 +249,8 @@ export default function OptimizationClusterOverview({ onNavigate, onToggleMobile
     const [maintenanceConfirm, setMaintenanceConfirm] = useState(null);
 
     const preferredClusterId = useRef(initialClusterId || '');
+    const foregroundReloadTokenRef = useRef(0);
+    const previousSelectedIdRef = useRef('');
     const handledInitialAction = useRef(false);
     const handledEditAction = useRef(false);
     const fetchClusters = useCallback(async ({ signal }) => {
@@ -255,25 +260,48 @@ export default function OptimizationClusterOverview({ onNavigate, onToggleMobile
     const selectAvailableCluster = useCallback((items) => {
         const preferredId = preferredClusterId.current;
         preferredClusterId.current = '';
+        const shouldReloadOverview = foregroundReloadTokenRef.current > 0;
+        foregroundReloadTokenRef.current = 0;
         const ready = items.filter((cluster) => cluster.ready);
         setSelectedId((current) => {
             if (current && ready.some((cluster) => cluster.id === current)) return current;
             if (preferredId && items.some((cluster) => cluster.id === preferredId)) return preferredId;
             return ready[0]?.id || '';
         });
+        if (shouldReloadOverview) {
+            setOverviewGeneration((current) => current + 1);
+        }
     }, []);
-    const { items: clusters, loading: clustersLoading, error: clusterListError, load: refreshClusters } = useResourceList(fetchClusters, {
+    const {
+        items: clusters,
+        loading: clustersLoading,
+        refreshing: clustersRefreshing,
+        error: clusterListError,
+        load: refreshClusters,
+    } = useResourceList(fetchClusters, {
         onLoaded: selectAvailableCluster,
         errorFallback: 'Failed to load clusters',
         retainOnError: true,
     });
     usePolling(() => refreshClusters({ quiet: true }));
 
+    const loadClusters = useCallback(async (preferredId = '') => {
+        preferredClusterId.current = preferredId;
+        const token = foregroundReloadTokenRef.current + 1;
+        foregroundReloadTokenRef.current = token;
+        try {
+            return await refreshClusters();
+        } finally {
+            if (foregroundReloadTokenRef.current === token) {
+                foregroundReloadTokenRef.current = 0;
+            }
+        }
+    }, [refreshClusters]);
+
     useEffect(() => {
         if (!initialClusterId) return;
-        preferredClusterId.current = initialClusterId;
-        refreshClusters();
-    }, [initialClusterId, refreshClusters]);
+        loadClusters(initialClusterId);
+    }, [initialClusterId, loadClusters]);
 
     useEffect(() => {
         if (initialAction !== 'create' || handledInitialAction.current || !can('cluster:cluster:create')) return;
@@ -289,30 +317,61 @@ export default function OptimizationClusterOverview({ onNavigate, onToggleMobile
         setEditTarget(target);
     }, [clusters, initialAction, initialClusterId, can]);
 
-    const loadClusters = (preferredId = '') => {
-        preferredClusterId.current = preferredId;
-        return refreshClusters();
-    };
-
     useEffect(() => {
-        if (!selectedId) { setOverview(null); return undefined; }
+        if (!selectedId) {
+            previousSelectedIdRef.current = '';
+            setOverview(null);
+            setError('');
+            setSettledOverviewKey('');
+            return undefined;
+        }
+        const requestKey = clusterOverviewRequestKey(selectedId, overviewGeneration);
+        const controller = new AbortController();
         let cancelled = false;
+        let isInitialForeground = true;
+        let inFlight = false;
+
+        if (previousSelectedIdRef.current !== selectedId) {
+            previousSelectedIdRef.current = selectedId;
+            setOverview(null);
+        }
+        setError('');
+        setSettledOverviewKey('');
+
         const poll = async () => {
+            if (inFlight || cancelled) return;
+            inFlight = true;
+            const markSettled = isInitialForeground;
+            isInitialForeground = false;
             try {
-                const payload = await request(`/api/cluster/overview?clusterId=${encodeURIComponent(selectedId)}`);
-                if (!cancelled) {
+                const payload = await request(
+                    `/api/cluster/overview?clusterId=${encodeURIComponent(selectedId)}`,
+                    { signal: controller.signal },
+                );
+                if (!cancelled && !controller.signal.aborted) {
                     setOverview(payload);
                     setError('');
                     setOverviewByCluster((current) => ({ ...current, [selectedId]: payload }));
                 }
             } catch (nextError) {
-                if (!cancelled) setError(nextError.message);
+                if (!cancelled && !controller.signal.aborted && nextError?.name !== 'AbortError') {
+                    setError(nextError.message);
+                }
+            } finally {
+                inFlight = false;
+                if (markSettled && !cancelled && !controller.signal.aborted) {
+                    setSettledOverviewKey(requestKey);
+                }
             }
         };
         poll();
         const interval = window.setInterval(poll, 5000);
-        return () => { cancelled = true; window.clearInterval(interval); };
-    }, [selectedId]);
+        return () => {
+            cancelled = true;
+            controller.abort();
+            window.clearInterval(interval);
+        };
+    }, [selectedId, overviewGeneration]);
 
     // Every *other* registered cluster's overview is also polled (at a
     // slower cadence, since it's only needed for the sidebar's status dot,
@@ -583,8 +642,21 @@ export default function OptimizationClusterOverview({ onNavigate, onToggleMobile
         return 'Ready';
     };
 
+    const clusterStatusLoading = isClusterStatusLoading({
+        clustersLoading,
+        clustersRefreshing,
+        selectedId,
+        overviewGeneration,
+        settledOverviewKey,
+    });
+
+    useEffect(() => {
+        if (clusterStatusLoading) setOpenActions(null);
+    }, [clusterStatusLoading]);
+
     return (
-        <ModulePage className="cluster-page">
+        <Fragment>
+        <ModulePage className="cluster-page" loading={clusterStatusLoading} loadingLabel="Loading cluster status…">
                 <ModuleHeader
                     icon={Network}
                     title="Clusters"
@@ -706,12 +778,12 @@ export default function OptimizationClusterOverview({ onNavigate, onToggleMobile
                                                         }}
                                                         className="inline-flex items-center justify-center rounded-lg border border-slate-700/70 bg-slate-900/40 p-1.5 text-slate-300 hover:bg-slate-800/60 transition-colors"
                                                         aria-haspopup="menu"
-                                                        aria-expanded={openActions?.id === cluster.id}
+                                                        aria-expanded={!clusterStatusLoading && openActions?.id === cluster.id}
                                                         aria-label="Actions"
                                                     >
                                                         <MoreVertical size={15} />
                                                     </button>
-                                                    {openActions?.id === cluster.id && createPortal(
+                                                    {!clusterStatusLoading && openActions?.id === cluster.id && createPortal(
                                                         <>
                                                             <div className="fixed inset-0 z-[290]" onClick={() => setOpenActions(null)} />
                                                             <div
@@ -1211,6 +1283,7 @@ export default function OptimizationClusterOverview({ onNavigate, onToggleMobile
                 </>}
                     </div>
                 </div>
+        </ModulePage>
 
         {showCreate && (
             <CreateClusterWizard
@@ -1297,6 +1370,6 @@ export default function OptimizationClusterOverview({ onNavigate, onToggleMobile
                     </ul>
                 </div>
             </Modal>
-        </ModulePage>
+        </Fragment>
     );
 }
