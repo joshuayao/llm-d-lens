@@ -200,10 +200,13 @@ to_lower() {
 }
 
 expand_tilde() {
-    local p="$1"
+    local p="$1" tilde='~' rest
     case "$p" in
-        "~") printf '%s\n' "$HOME" ;;
-        "~/"*) printf '%s/%s\n' "$HOME" "${p#~/}" ;;
+        "$tilde") printf '%s\n' "$HOME" ;;
+        "$tilde/"*)
+            rest=${p#"$tilde/"}
+            printf '%s/%s\n' "${HOME%/}" "$rest"
+            ;;
         *) printf '%s\n' "$p" ;;
     esac
 }
@@ -1496,10 +1499,13 @@ validate_safe_token() {
 }
 
 abs_path() {
-    local p="$1"
+    local p="$1" tilde='~' rest
     case "$p" in
-        "~") p="$HOME" ;;
-        "~/"*) p="$HOME/${p#~/}" ;;
+        "$tilde") p="$HOME" ;;
+        "$tilde/"*)
+            rest=${p#"$tilde/"}
+            p="${HOME%/}/$rest"
+            ;;
     esac
     case "$p" in
         /*) ;;

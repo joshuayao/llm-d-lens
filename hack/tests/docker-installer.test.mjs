@@ -868,3 +868,52 @@ test('lensctl status exits 0 in default mode when docker inspect returns empty R
   assert.match(statusRes.stdout, /Image:\s+llm-d-lens:local-only/);
   assert.equal(statusRes.stdout.includes('Digest:'), false);
 });
+
+test('expand_tilde and lensctl abs_path handle ~, ~/, subpaths, spaces, and ~user cleanly', t => {
+  const root = makeTempDir(t);
+  const ctlPath = join(root, 'lensctl');
+  execFileSync('bash', ['-c', 'source "$1"; write_lensctl "$2"', 'test', INSTALLER_PATH, ctlPath]);
+
+  const fakeHome = join(root, 'home dir');
+  mkdirSync(fakeHome);
+
+  const expandOut = execFileSync(
+    'bash',
+    [
+      '-c',
+      'source "$1"; for p in "~" "~/" "~/a/b" "~/my dir/sub file" "~user/a" "/abs/path"; do printf "%s\\n" "$(expand_tilde "$p")"; done',
+      'test',
+      INSTALLER_PATH,
+    ],
+    { encoding: 'utf8', env: { ...process.env, HOME: fakeHome } },
+  ).trimEnd().split('\n');
+
+  assert.deepEqual(expandOut, [
+    fakeHome,
+    `${fakeHome}/`,
+    `${fakeHome}/a/b`,
+    `${fakeHome}/my dir/sub file`,
+    '~user/a',
+    '/abs/path',
+  ]);
+
+  // Also verify lensctl's embedded abs_path expands ~/ subpaths and spaces properly.
+  const absOut = execFileSync(
+    'bash',
+    [
+      '-c',
+      'source <(sed -n "/^abs_path()/,/^}/p" "$1"); for p in "~" "~/" "~/a/b" "~/my dir/sub file" "~user/a"; do printf "%s\\n" "$(abs_path "$p")"; done',
+      'test',
+      ctlPath,
+    ],
+    { encoding: 'utf8', cwd: root, env: { ...process.env, HOME: fakeHome } },
+  ).trimEnd().split('\n');
+
+  assert.deepEqual(absOut, [
+    fakeHome,
+    fakeHome,
+    `${fakeHome}/a/b`,
+    `${fakeHome}/my dir/sub file`,
+    join(root, '~user/a'),
+  ]);
+});
