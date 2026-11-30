@@ -1855,3 +1855,188 @@ def test_ext_authz_immediate_revocation_across_token_user_group_member_and_grant
     stored.status = "disabled"
     auth.user_dao.save(stored)
     assert call_authz(raw2).status_code == 401
+
+
+def test_read_only_scope_and_batched_member_queries_for_model_listing_and_analytics(monkeypatch):
+    from datetime import timedelta
+
+    from llm_d_lens.auth.service import default_service
+    from llm_d_lens.db.dao import base as dao_base
+    from llm_d_lens.db.dao.cluster import ClusterDao
+    from llm_d_lens.db.dao.model_access_token import ModelAccessTokenDao
+    from llm_d_lens.db.engine import get_session_factory
+    from llm_d_lens.model_service.contracts import UsageRecord, utcnow
+
+    auth = default_service()
+    auth.ensure_builtin_roles()
+    c1 = ClusterDao().create("batch-cluster-1", "", "apiVersion: v1\nkind: Config").id
+    c2 = ClusterDao().create("batch-cluster-2", "", "apiVersion: v1\nkind: Config").id
+    targets = {
+        "exec-b1": SimpleNamespace(
+            execution_id="exec-b1",
+            cluster_id=c1,
+            namespace="ns1",
+            service="svc-1-epp",
+            port=8000,
+            endpoint_kind="llm-d-epp",
+            model_ref="Qwen/B1",
+            status="ready",
+            display_name="B1",
+            name="b1",
+            model="Qwen/B1",
+        ),
+        "exec-b2": SimpleNamespace(
+            execution_id="exec-b2",
+            cluster_id=c2,
+            namespace="ns2",
+            service="svc-2-epp",
+            port=8000,
+            endpoint_kind="llm-d-epp",
+            model_ref="Qwen/B2",
+            status="ready",
+            display_name="B2",
+            name="b2",
+            model="Qwen/B2",
+        ),
+    }
+    monkeypatch.setattr("llm_d_lens.model_service.service.resolve_execution_target", lambda eid: targets[eid])
+    monkeypatch.setattr("llm_d_lens.model_service.targets.resolve_execution_target", lambda eid: targets[eid])
+
+    service = ModelService(auth_service=auth)
+    user = _create_user("batch-user")
+    other = _create_user("no-models-user")
+    op_user = _create_user("batch-op")
+    end_user_role = auth.require_role("end-user")
+    auth.add_user_binding(user.id, end_user_role.id, scope_type="cluster", scope_cluster_id=c1)
+    auth.add_user_binding(user.id, end_user_role.id, scope_type="cluster", scope_cluster_id=c2)
+    operator = Principal(
+        user_id=op_user.id,
+        username=op_user.username,
+        bindings=(RoleBinding(role="admin", scope_type=ScopeType.GLOBAL),),
+        role_permissions={"admin": frozenset({"model-service:group:share"})},
+        role_self_scoped={"admin": frozenset()},
+    )
+    g1 = service.create_group(GroupCreateRequest(name="m-batch-1", clusterId=c1), created_by=None)
+    g2 = service.create_group(GroupCreateRequest(name="m-batch-2", clusterId=c2), created_by=None)
+    m1 = service.create_member(MemberCreateRequest(group_id=g1.id, execution_id="exec-b1"), published_by=None)
+    m2 = service.create_member(MemberCreateRequest(group_id=g2.id, execution_id="exec-b2"), published_by=None)
+    service.grant_access(g1.id, ModelGrantRequest(subjectType="user", subjectId=user.id), principal=operator)
+    service.grant_access(g2.id, ModelGrantRequest(subjectType="user", subjectId=user.id), principal=operator)
+    tok, raw = service.tokens.create(user.id)
+    stale_time = utcnow() - timedelta(seconds=120)
+    ModelAccessTokenDao().touch(tok.id, when=stale_time, ip="10.0.0.1")
+    service.usage.create(
+        UsageRecord(
+            request_id="req-batch-1",
+            user_id=user.id,
+            token_id=tok.id,
+            group_id=g1.id,
+            group_name=g1.name,
+            cluster_id=c1,
+            input_tokens=5,
+            output_tokens=7,
+        )
+    )
+
+    assert service.members.list_by_groups([]) == []
+    assert {m.id for m in service.members.list_by_groups([g1.id, g2.id, g1.id], status="active")} == {m1.id, m2.id}
+
+    real_factory = get_session_factory()
+    opened = 0
+
+    def counting_factory():
+        nonlocal opened
+        opened += 1
+        return real_factory()
+
+    monkeypatch.setattr(dao_base, "get_session_factory", lambda: counting_factory)
+
+    # list_models_for_user uses 1 read_only_scope checkout across multiple groups.
+    opened = 0
+    assert {g.id for g in service.list_models_for_user(user.id)} == {g1.id, g2.id}
+    assert opened == 1
+
+    # list_model_entries_for_user uses 1 read_only_scope checkout and skips list_clusters() when empty.
+    opened = 0
+    entries = service.list_model_entries_for_user(user.id)
+    assert len(entries) == 2
+    assert opened == 1
+
+    cluster_list_calls = 0
+
+    def spy_list_clusters():
+        nonlocal cluster_list_calls
+        cluster_list_calls += 1
+        return []
+
+    monkeypatch.setattr("llm_d_lens.cluster.registry.list_clusters", spy_list_clusters)
+    opened = 0
+    assert service.list_model_entries_for_user(other.id) == []
+    assert opened == 1
+    assert cluster_list_calls == 0
+
+    # list_models_for_token: 1 read_only_scope checkout + 1 post-scope touch_if_stale write when stale,
+    # then 1 checkout when fresh; invalid token returns None with 0 writes.
+    opened = 0
+    token_groups = service.list_models_for_token(raw, ip="10.0.0.2")
+    assert token_groups is not None and {g.id for g in token_groups} == {g1.id, g2.id}
+    assert opened == 2  # 1 read_only_scope + 1 atomic touch_if_stale update
+    opened = 0
+    assert service.list_models_for_token(raw, ip="10.0.0.2") is not None
+    assert opened == 1  # fresh token: touch_if_stale skips DB write
+    assert service.list_models_for_token("lens-mk-invalid", ip="10.0.0.2") is None
+
+    # usage_analytics uses 1 read_only_scope checkout.
+    opened = 0
+    analytics = service.usage_analytics(cluster_ids=[c1])
+    assert analytics["totals"]["requests"] == 1
+    assert opened == 1
+
+
+def test_model_service_router_handlers_do_not_block_event_loop(monkeypatch):
+    import asyncio
+    import time
+
+    import httpx
+
+    from llm_d_lens.model_service import router as router_module
+
+    def slow_entries(_user_id: str):
+        time.sleep(0.15)
+        return []
+
+    def slow_token_models(_raw: str, *, ip=None):  # noqa: ARG001
+        time.sleep(0.15)
+        return []
+
+    def slow_analytics(**_kwargs):
+        time.sleep(0.15)
+        return {"totals": {}, "series": [], "groups": [], "facets": {}}
+
+    monkeypatch.setattr(router_module._service, "list_model_entries_for_user", slow_entries)
+    monkeypatch.setattr(router_module._service, "list_models_for_token", slow_token_models)
+    monkeypatch.setattr(router_module._service, "usage_analytics", slow_analytics)
+
+    async def run_concurrent():
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
+
+            async def timed_get(path: str, headers: dict[str, str] | None = None):
+                resp = await client.get(path, headers=headers)
+                return resp, time.monotonic()
+
+            (pub_resp, pub_done), (health1, h1_done) = await asyncio.gather(
+                timed_get("/v1/models", headers={"authorization": "Bearer lens-mk-test"}),
+                timed_get("/api/health"),
+            )
+            (ana_resp, ana_done), (health2, h2_done) = await asyncio.gather(
+                timed_get("/api/v1/model-service/admin/usage/analytics"),
+                timed_get("/api/health"),
+            )
+            return (pub_resp, pub_done, health1, h1_done), (ana_resp, ana_done, health2, h2_done)
+
+    (pub_resp, pub_done, health1, h1_done), (ana_resp, ana_done, health2, h2_done) = asyncio.run(run_concurrent())
+    assert pub_resp.status_code == 200 and health1.status_code == 200
+    assert h1_done < pub_done
+    assert ana_resp.status_code == 200 and health2.status_code == 200
+    assert h2_done < ana_done

@@ -260,7 +260,9 @@ async def test_uninstall_only_removes_this_registration_gateway_resources(monkey
     argv = deletions[0]
     assert argv[argv.index("-n") + 1] == gateway_namespace_for("cluster-a")
     assert "-A" not in argv
-    assert not {"gatewayclass", "inferencepool", "namespace"} & set(argv[2].split(","))
+    kinds = set(argv[2].split(","))
+    assert "destinationrule" in kinds
+    assert not {"gatewayclass", "inferencepool", "namespace"} & kinds
 
 
 @pytest.mark.asyncio
@@ -282,6 +284,41 @@ async def test_gateway_install_does_not_register_a_global_istio_auth_provider(mo
     manifest = [body for argv, body in calls if list(argv[:3]) == ["kubectl", "apply", "-f"]][-1]
     assert "kind: EnvoyFilter" in manifest
     assert "meshConfig" not in manifest
+
+
+@pytest.mark.asyncio
+async def test_istio_install_keeps_plaintext_destination_rule_and_deletes_only_without_authz(monkeypatch):
+    calls: list = []
+    monkeypatch.setattr(
+        gateway_ops_module,
+        "get_cluster",
+        lambda _: SimpleNamespace(gateway_authz_host="10.0.0.9", gateway_namespace="lens-gateway"),
+    )
+    monkeypatch.setattr(gateway_ops_module.hostinfo, "current_serving_port", lambda: 8084)
+    monkeypatch.setattr(gateway_ops_module.hostinfo, "current_serving_tls", lambda: False)
+    monkeypatch.delenv("LENS_MODEL_GATEWAY_AUTHZ_TLS_INSECURE", raising=False)
+    monkeypatch.setattr(gateway_ops_module, "apply_gateway_crds", AsyncMock(return_value={}))
+    monkeypatch.setattr(gateway_ops_module, "ensure_istioctl", lambda _: "istioctl")
+
+    operation = await _service(calls=calls).install_inference_gateway("cluster-a", "istio")
+    assert operation.status == "succeeded"
+    manifest = [body for argv, body in calls if list(argv[:3]) == ["kubectl", "apply", "-f"]][-1]
+    assert "kind: DestinationRule" in manifest
+    assert "idleTimeout: 90s" in manifest
+    assert "insecureSkipVerify" not in manifest
+    assert not [argv for argv, _ in calls if list(argv[:3]) == ["kubectl", "delete", "destinationrule"]]
+
+    calls.clear()
+    monkeypatch.setattr(
+        gateway_ops_module,
+        "get_cluster",
+        lambda _: SimpleNamespace(gateway_authz_host=None, gateway_namespace="lens-gateway"),
+    )
+    operation = await _service(calls=calls).install_inference_gateway("cluster-a", "istio", install_prerequisites=False)
+    assert operation.status == "succeeded"
+    deletes = [argv for argv, _ in calls if list(argv[:3]) == ["kubectl", "delete", "destinationrule"]]
+    assert len(deletes) == 1
+    assert deletes[0][3] == gateway_ops_module.AUTHZ_TLS_DR_NAME
 
 
 @pytest.mark.asyncio

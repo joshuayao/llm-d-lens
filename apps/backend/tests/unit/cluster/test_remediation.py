@@ -1034,8 +1034,33 @@ def test_render_admin_script_includes_gateway_authz_without_requiring_gateway_ma
     assert match is not None
     decoded = base64.b64decode(match.group(1)).decode("utf-8")
     assert "kind: EnvoyFilter" in decoded
+    assert "kind: DestinationRule" in decoded
+    assert "idleTimeout: 90s" in decoded
+    assert "insecureSkipVerify" not in decoded
     assert "kind: Service" in decoded
     assert "kind: Endpoints" in decoded
+
+
+def test_render_admin_cleanup_script_guards_istio_destinationrule_with_crd_check():
+    rendered = render_admin_cleanup_script(
+        cluster_id="1234abcd",
+        operations=[
+            CleanupOperation(
+                id="gateway.authz_tls_dr",
+                title="Delete Istio DestinationRule shared-gw/lens-authz-tls",
+                kind="destinationrule.networking.istio.io",
+                name="lens-authz-tls",
+                namespace="shared-gw",
+                required=False,
+            )
+        ],
+        marker_namespace="lens-edit",
+    )
+    assert "if kubectl get crd destinationrules.networking.istio.io >/dev/null 2>&1; then" in rendered.script
+    assert (
+        "kubectl delete destinationrule.networking.istio.io lens-authz-tls --namespace shared-gw --ignore-not-found=true"
+        in rendered.script
+    )
 
 
 def test_command_bash_s_uses_single_quoted_heredoc_and_falls_back_on_delimiter_or_cr(tmp_path):

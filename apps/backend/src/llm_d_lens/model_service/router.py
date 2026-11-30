@@ -37,6 +37,7 @@ from llm_d_lens.auth.contracts import Principal, ResourceRef
 from llm_d_lens.auth.policy import authorize
 from llm_d_lens.cluster.registry import extract_url_host, gateway_lock
 from llm_d_lens.core.exceptions import ForbiddenError
+from llm_d_lens.db.dao.base import read_only_scope
 from llm_d_lens.deploy.usage import register_usage_probe
 from llm_d_lens.model_service.contracts import (
     AuthorizeRequest,
@@ -255,13 +256,14 @@ def _handle_remediation_error(error: GatewayOpsError) -> Response:
 )
 async def list_tokens(request: Request) -> dict:
     user_id = _user_id(request)
-    return {"items": [token.api_payload() for token in _service.tokens.list_for_user(user_id, include_revoked=False)]}
+    tokens = await asyncio.to_thread(_service.tokens.list_for_user, user_id, include_revoked=False)
+    return {"items": [token.api_payload() for token in tokens]}
 
 
 @router.post("/tokens", status_code=201, summary="Create a model access token; plaintext returned once.")
 async def create_token(request: Request, body: TokenCreateRequest) -> dict:
     user_id = _user_id(request)
-    token, raw = _service.tokens.create(user_id, name=body.name)
+    token, raw = await asyncio.to_thread(_service.tokens.create, user_id, name=body.name)
     payload = token.api_payload()
     payload["token"] = raw
     logger.info("event=model_token_created user_id=%s token_id=%s", user_id, token.id)
@@ -272,7 +274,7 @@ async def create_token(request: Request, body: TokenCreateRequest) -> dict:
 async def regenerate_token(request: Request, body: TokenCreateRequest | None = None) -> dict:
     user_id = _user_id(request)
     name = body.name if body is not None else "default"
-    token, raw = _service.tokens.regenerate(user_id, name=name)
+    token, raw = await asyncio.to_thread(_service.tokens.regenerate, user_id, name=name)
     payload = token.api_payload()
     payload["token"] = raw
     logger.info("event=model_token_regenerated user_id=%s token_id=%s", user_id, token.id)
@@ -288,7 +290,7 @@ async def regenerate_token(request: Request, body: TokenCreateRequest | None = N
 )
 async def revoke_token(token_id: str, request: Request) -> Response:
     user_id = _user_id(request)
-    if not _service.tokens.revoke(user_id, token_id):
+    if not await asyncio.to_thread(_service.tokens.revoke, user_id, token_id):
         raise HTTPException(status_code=404, detail=f"token not found: {token_id}")
     logger.info("event=model_token_revoked user_id=%s token_id=%s", user_id, token_id)
     return Response(status_code=204)
@@ -308,7 +310,7 @@ async def revoke_token(token_id: str, request: Request) -> Response:
 )
 async def list_models(request: Request) -> dict:
     user_id = _user_id(request)
-    return {"items": _service.list_model_entries_for_user(user_id)}
+    return {"items": await asyncio.to_thread(_service.list_model_entries_for_user, user_id)}
 
 
 @router.get(
@@ -384,11 +386,12 @@ async def public_list_models(request: Request) -> Response:
     visibility rule as ext_authz).
     """
     token = _request_token(request)
-    client_ip = request.client.host if request.client else None
-    record = await asyncio.to_thread(_service.tokens.validate, token, ip=client_ip)
-    if record is None:
+    if not token:
         return problem(401, "Invalid token", "token is missing, expired or revoked", "token_invalid")
-    groups = await asyncio.to_thread(_service.list_models_for_user, record.user_id)
+    client_ip = request.client.host if request.client else None
+    groups = await asyncio.to_thread(_service.list_models_for_token, token, ip=client_ip)
+    if groups is None:
+        return problem(401, "Invalid token", "token is missing, expired or revoked", "token_invalid")
     data = [
         {
             "id": group.name,
@@ -409,7 +412,9 @@ async def public_list_models(request: Request) -> Response:
 )
 async def usage_records(request: Request, limit: int = 100, offset: int = 0) -> dict:
     user_id = _user_id(request)
-    records = _service.usage.list_for_user(user_id, limit=min(max(limit, 1), 500), offset=max(offset, 0))
+    records = await asyncio.to_thread(
+        _service.usage.list_for_user, user_id, limit=min(max(limit, 1), 500), offset=max(offset, 0)
+    )
     return {"items": [record.api_payload() for record in records]}
 
 
@@ -422,7 +427,9 @@ async def usage_records(request: Request, limit: int = 100, offset: int = 0) -> 
 async def usage_timeseries(request: Request, days: int = 30) -> dict:
     user_id = _user_id(request)
     since = datetime.now(tz=None) - timedelta(days=max(1, min(days, 365)))
-    records = _service.usage.list_for_user(user_id, since=since.replace(tzinfo=None), limit=10000)
+    records = await asyncio.to_thread(
+        _service.usage.list_for_user, user_id, since=since.replace(tzinfo=None), limit=10000
+    )
     return {"items": _daily_totals(records)}
 
 
@@ -463,9 +470,10 @@ def _daily_totals(records) -> list[dict]:
 )
 async def admin_list_groups(request: Request) -> dict:
     principal = current_principal(request)
+    all_groups = await asyncio.to_thread(_service.list_groups)
     groups = [
         group
-        for group in _service.list_groups()
+        for group in all_groups
         if resource_readable(
             principal,
             permission="model-service:group:read",
@@ -492,7 +500,9 @@ async def admin_list_groups(request: Request) -> dict:
 async def admin_create_group(request: Request, body: GroupCreateRequest, background: BackgroundTasks) -> dict:
     try:
         principal = current_principal(request)
-        group = _service.create_group(body, created_by=owner_for_create(principal), principal=principal)
+        group = await asyncio.to_thread(
+            _service.create_group, body, created_by=owner_for_create(principal), principal=principal
+        )
     except ModelServiceNotFoundError as error:
         raise HTTPException(status_code=404, detail=str(error)) from error
     except ModelServiceConflictError as error:
@@ -521,7 +531,9 @@ async def admin_create_group(request: Request, body: GroupCreateRequest, backgro
 async def admin_publish_group(request: Request, body: GroupPublishRequest, background: BackgroundTasks) -> dict:
     try:
         principal = current_principal(request)
-        group = _service.publish_group(body, created_by=owner_for_create(principal), principal=principal)
+        group = await asyncio.to_thread(
+            _service.publish_group, body, created_by=owner_for_create(principal), principal=principal
+        )
     except ModelServiceNotFoundError as error:
         raise HTTPException(status_code=404, detail=str(error)) from error
     except ModelServiceConflictError as error:
@@ -544,7 +556,9 @@ async def admin_publish_group(request: Request, body: GroupPublishRequest, backg
     operation_id="get_model_service_group",
 )
 async def admin_get_group(group_id: str, request: Request) -> dict:
-    group = _service.require_group_access(group_id, current_principal(request), "model-service:group:read")
+    group = await asyncio.to_thread(
+        _service.require_group_access, group_id, current_principal(request), "model-service:group:read"
+    )
     return group.api_payload()
 
 
@@ -556,7 +570,7 @@ async def admin_get_group(group_id: str, request: Request) -> dict:
     operation_id="list_model_service_access",
 )
 async def list_model_access(group_id: str, request: Request) -> dict:
-    return {"items": _service.list_access(group_id, principal=current_principal(request))}
+    return {"items": await asyncio.to_thread(_service.list_access, group_id, principal=current_principal(request))}
 
 
 @admin_router.get(
@@ -568,7 +582,7 @@ async def list_model_access(group_id: str, request: Request) -> dict:
     operation_id="list_model_service_access_options",
 )
 async def model_access_options(group_id: str, request: Request) -> dict:
-    return _service.access_options(group_id, principal=current_principal(request))
+    return await asyncio.to_thread(_service.access_options, group_id, principal=current_principal(request))
 
 
 @admin_router.post(
@@ -583,7 +597,7 @@ async def model_access_options(group_id: str, request: Request) -> dict:
     operation_id="grant_model_service_access",
 )
 async def grant_model_access(group_id: str, body: ModelGrantRequest, request: Request) -> dict:
-    return _service.grant_access(group_id, body, principal=current_principal(request))
+    return await asyncio.to_thread(_service.grant_access, group_id, body, principal=current_principal(request))
 
 
 @admin_router.delete(
@@ -596,8 +610,35 @@ async def grant_model_access(group_id: str, body: ModelGrantRequest, request: Re
     operation_id="revoke_model_service_access",
 )
 async def revoke_model_access(group_id: str, binding_id: str, request: Request) -> Response:
-    _service.revoke_access(group_id, binding_id, principal=current_principal(request))
+    await asyncio.to_thread(_service.revoke_access, group_id, binding_id, principal=current_principal(request))
     return Response(status_code=204)
+
+
+def _group_cluster_ids(group_id: str) -> list[str]:
+    with read_only_scope():
+        previous = _service.groups.get(group_id)
+        cluster_ids = [member.cluster_id for member in _service.list_members(group_id)]
+    if previous and previous.cluster_id:
+        cluster_ids.append(previous.cluster_id)
+    return cluster_ids
+
+
+def _list_member_payloads(group_id: str | None, principal: Principal | None) -> list[dict]:
+    with read_only_scope():
+        members = filter_by_cluster(_service.list_members(group_id), lambda member: member.cluster_id, principal)
+        items = []
+        for member in members:
+            payload = member.api_payload()
+            payload["name"] = execution_name(member.execution_id) or member.execution_id
+            items.append(payload)
+        return items
+
+
+def _load_member_and_group(member_id: str):
+    with read_only_scope():
+        loaded_member = _service.members.get(member_id)
+        loaded_group = _service.groups.get(loaded_member.group_id) if loaded_member is not None else None
+    return loaded_member, loaded_group
 
 
 @admin_router.put(
@@ -616,7 +657,7 @@ async def revoke_model_access(group_id: str, binding_id: str, request: Request) 
 async def admin_update_traffic(group_id: str, body: TrafficUpdateRequest, request: Request) -> dict:
     principal = current_principal(request)
     try:
-        members = _service.update_traffic(group_id, body, principal=principal)
+        members = await asyncio.to_thread(_service.update_traffic, group_id, body, principal=principal)
     except ModelServiceNotFoundError as error:
         raise HTTPException(status_code=404, detail=str(error)) from error
     except ModelServiceConflictError as error:
@@ -654,12 +695,9 @@ async def admin_update_traffic(group_id: str, body: TrafficUpdateRequest, reques
 )
 async def admin_update_group(group_id: str, body: GroupUpdateRequest, request: Request) -> dict:
     principal = current_principal(request)
-    previous = _service.groups.get(group_id)
-    cluster_ids = [member.cluster_id for member in _service.list_members(group_id)]
-    if previous and previous.cluster_id:
-        cluster_ids.append(previous.cluster_id)
+    cluster_ids = await asyncio.to_thread(_group_cluster_ids, group_id)
     try:
-        group = _service.update_group(group_id, body, principal=principal)
+        group = await asyncio.to_thread(_service.update_group, group_id, body, principal=principal)
     except ModelServiceNotFoundError as error:
         raise HTTPException(status_code=404, detail=str(error)) from error
     except ModelServiceConflictError as error:
@@ -688,12 +726,10 @@ async def admin_update_group(group_id: str, body: GroupUpdateRequest, request: R
 )
 async def admin_set_group_status(group_id: str, body: GroupStatusRequest, request: Request) -> dict:
     principal = current_principal(request)
-    previous = _service.groups.get(group_id)
-    cluster_ids = [member.cluster_id for member in _service.list_members(group_id)]
-    if previous and previous.cluster_id:
-        cluster_ids.append(previous.cluster_id)
+    cluster_ids = await asyncio.to_thread(_group_cluster_ids, group_id)
     try:
-        group = _service.update_group(
+        group = await asyncio.to_thread(
+            _service.update_group,
             group_id,
             GroupUpdateRequest(status=body.status),
             principal=principal,
@@ -733,18 +769,29 @@ async def admin_delete_group(group_id: str, request: Request) -> Response:
     principal = current_principal(request)
     handoff_payload: dict[str, Any] | None = None
     try:
-        group = _service.require_empty_group(
-            group_id, principal=principal, required_permission="model-service:group:remove"
+        group = await asyncio.to_thread(
+            _service.require_empty_group,
+            group_id,
+            principal=principal,
+            required_permission="model-service:group:remove",
         )
         async with gateway_lock(group.cluster_id):
-            group = _service.require_empty_group(
-                group_id, principal=principal, required_permission="model-service:group:remove"
+            group = await asyncio.to_thread(
+                _service.require_empty_group,
+                group_id,
+                principal=principal,
+                required_permission="model-service:group:remove",
             )
             try:
                 await _gateway_ops.remove_model_route(group)
             except GatewayAdminHandoffRequired as error:
                 handoff_payload = error.handoff.api_payload()
-            _service.delete_group(group_id, principal=principal, required_permission="model-service:group:remove")
+            await asyncio.to_thread(
+                _service.delete_group,
+                group_id,
+                principal=principal,
+                required_permission="model-service:group:remove",
+            )
     except ModelServiceNotFoundError as error:
         raise HTTPException(status_code=404, detail=str(error)) from error
     except ModelServiceConflictError as error:
@@ -784,7 +831,7 @@ async def admin_delete_group(group_id: str, request: Request) -> Response:
 async def admin_set_providers_status(group_id: str, body: ProvidersStatusRequest, request: Request) -> dict:
     principal = current_principal(request)
     try:
-        members = _service.set_providers_status(group_id, body, principal=principal)
+        members = await asyncio.to_thread(_service.set_providers_status, group_id, body, principal=principal)
     except ModelServiceNotFoundError as error:
         raise HTTPException(status_code=404, detail=str(error)) from error
     except ModelServiceConflictError as error:
@@ -808,14 +855,7 @@ async def admin_set_providers_status(group_id: str, body: ProvidersStatusRequest
     operation_id="list_model_service_members",
 )
 async def admin_list_members(request: Request, group_id: str | None = None) -> dict:
-    principal = current_principal(request)
-    members = filter_by_cluster(_service.list_members(group_id), lambda member: member.cluster_id, principal)
-    items = []
-    for member in members:
-        payload = member.api_payload()
-        payload["name"] = execution_name(member.execution_id) or member.execution_id
-        items.append(payload)
-    return {"items": items}
+    return {"items": await asyncio.to_thread(_list_member_payloads, group_id, current_principal(request))}
 
 
 @admin_router.get(
@@ -830,7 +870,7 @@ async def admin_list_members(request: Request, group_id: str | None = None) -> d
     operation_id="list_publishable_deployments",
 )
 async def admin_publishable_deployments(request: Request) -> dict:
-    items = _service.list_publishable_deployments(current_principal(request))
+    items = await asyncio.to_thread(_service.list_publishable_deployments, current_principal(request))
     return {"items": [item.api_payload() for item in items]}
 
 
@@ -849,7 +889,9 @@ async def admin_publishable_deployments(request: Request) -> dict:
 async def admin_create_member(request: Request, body: MemberCreateRequest, background: BackgroundTasks) -> dict:
     principal = current_principal(request)
     try:
-        member = _service.create_member(body, published_by=owner_for_create(principal), principal=principal)
+        member = await asyncio.to_thread(
+            _service.create_member, body, published_by=owner_for_create(principal), principal=principal
+        )
     except ModelServiceNotFoundError as error:
         raise HTTPException(status_code=404, detail=str(error)) from error
     except ModelServiceConflictError as error:
@@ -874,7 +916,7 @@ async def admin_create_member(request: Request, body: MemberCreateRequest, backg
 async def admin_update_member(member_id: str, body: MemberUpdateRequest, request: Request) -> dict:
     principal = current_principal(request)
     try:
-        member = _service.update_member(member_id, body, principal=principal)
+        member = await asyncio.to_thread(_service.update_member, member_id, body, principal=principal)
     except ModelServiceNotFoundError as error:
         raise HTTPException(status_code=404, detail=str(error)) from error
     except ModelServiceConflictError as error:
@@ -902,13 +944,14 @@ async def admin_update_member(member_id: str, body: MemberUpdateRequest, request
 )
 async def admin_delete_member(member_id: str, background: BackgroundTasks, request: Request) -> Response:
     principal = current_principal(request)
-    member = _service.members.get(member_id)
-    group = _service.groups.get(member.group_id) if member is not None else None
-    _service.delete_member(member_id, principal=principal)
+    member, group = await asyncio.to_thread(_load_member_and_group, member_id)
+    await asyncio.to_thread(_service.delete_member, member_id, principal=principal)
     if member is None:
         return Response(status_code=204)
     remaining_members = [
-        item for item in _service.list_members(member.group_id) if item.cluster_id == member.cluster_id
+        item
+        for item in await asyncio.to_thread(_service.list_members, member.group_id)
+        if item.cluster_id == member.cluster_id
     ]
     try:
         handoff = await _gateway_ops.record_member_deletion(
@@ -962,7 +1005,8 @@ async def admin_usage_analytics(
     group_id: Annotated[list[str] | None, Query()] = None,
     cluster_id: Annotated[list[str] | None, Query()] = None,
 ) -> dict:
-    return _service.usage_analytics(
+    return await asyncio.to_thread(
+        _service.usage_analytics,
         since=_parse_dt(since),
         until=_parse_dt(until),
         interval=interval,
@@ -988,8 +1032,11 @@ async def admin_usage(
     limit: int = 100,
 ) -> dict:
     effective_cluster_ids = effective_cluster_filter(current_principal(request), cluster_id)
-    records = _service.usage.list_all(
-        group_ids=group_id, cluster_ids=effective_cluster_ids, limit=min(max(limit, 1), 500)
+    records = await asyncio.to_thread(
+        _service.usage.list_all,
+        group_ids=group_id,
+        cluster_ids=effective_cluster_ids,
+        limit=min(max(limit, 1), 500),
     )
     return {"items": [record.api_payload() for record in records]}
 
@@ -1023,10 +1070,11 @@ async def admin_gateway_status(request: Request) -> dict:
 async def admin_gateway_reconcile(request: Request, background: BackgroundTasks) -> dict:
     principal = current_principal(request)
     allowed = visible_cluster_ids(principal)
+    members = await asyncio.to_thread(_service.members.list_all)
     cluster_ids = sorted(
         {
             member.cluster_id
-            for member in _service.members.list_all()
+            for member in members
             if member.status == "active"
             and (allowed is None or member.cluster_id in allowed)
             and (

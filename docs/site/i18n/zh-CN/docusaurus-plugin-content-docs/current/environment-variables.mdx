@@ -25,6 +25,9 @@ description: 用于配置 Lens 后端、数据库、模型服务网关、智能�
 | `LLM_D_BENCH_DATABASE_URL` | 使用外部数据库时的连接字符串。必须显式包含 TCP 端口（例如 `:5432`）；Unix socket DSN 不受此限制。 | —（必填，无默认值） |
 | `LLM_D_BENCH_EMBEDDED_DB_DIR` / `LLM_D_BENCH_EMBEDDED_DB_PASSWORD` | 内置数据库的数据目录和密码。 | `LLM_D_BENCH_EMBEDDED_DB_DIR`：`~/.llm-d-lens/db/data`<br />`LLM_D_BENCH_EMBEDDED_DB_PASSWORD`：—（必填，无默认值） |
 | `LLM_D_BENCH_DB_BOOTSTRAP_FILE` | 首次启动引导时应用的可选 SQL/种子文件。 | `~/.llm-d-lens/db-bootstrap.json` |
+| `LLM_D_BENCH_DB_POOL_SIZE` | 非 SQLite 数据库的 SQLAlchemy `QueuePool` 常驻连接池大小（整数 >= `1`）。 | `20` |
+| `LLM_D_BENCH_DB_MAX_OVERFLOW` | 非 SQLite 数据库在 `LLM_D_BENCH_DB_POOL_SIZE` 之外允许的最大溢出连接数（整数 >= `0`）。 | `20` |
+| `LLM_D_BENCH_DB_POOL_TIMEOUT` | 非 SQLite 数据库等待从连接池获取连接的超时秒数（数值 > `0`）。 | `30.0` |
 
 ## 模型服务网关（共享的 llm-d Gateway）
 
@@ -41,7 +44,7 @@ description: 用于配置 Lens 后端、数据库、模型服务网关、智能�
 | `LENS_GATEWAY_EXPOSURE_INTERVAL_SECONDS` | Lens 为每个集群已暴露的 Gateway 端口重新建立公共 `0.0.0.0` 隧道的间隔。 | `60` |
 | `LENS_GATEWAY_USAGE_INTERVAL_SECONDS` | Lens 将每个集群 Prometheus 中的 llm-d EPP token 计数同步到用量台账的间隔。设为 `0` 可禁用。 | `60` |
 | `LENS_WELCOME_CHECK_INTERVAL_SECONDS` | Lens 刷新并保存欢迎页问题快照的间隔。设为 `0` 可禁用后台检查。 | `60` |
-| `LENS_MODEL_GATEWAY_AUTHZ_TLS_INSECURE` | 让 Istio 共享 Gateway 向 `lens-authz` Service 发起 TLS，但**跳过证书校验**。仅在 Lens 通过 HTTPS 提供 authz、且 Istio 无法验证该证书（例如本地自签名证书）时需要。**安全警告：** 这会让链路上的攻击者冒充 authz 服务、伪造授权结果并注入身份头；只能用于可信的本地/开发网络，绝不能用于生产。关闭该开关时，Lens 会删除这个不校验证书的 DestinationRule。`hack/lens-local.sh` 与安装器生成的 `lensctl.sh` 在通过 HTTPS 提供服务时会自动启用。只有在 authz 使用纯 HTTP，或集群信任该证书时才应关闭；否则 authz 会 fail closed。 | 未设置（自动 HTTPS 时为 `1`） |
+| `LENS_MODEL_GATEWAY_AUTHZ_TLS_INSECURE` | 让 Istio 共享 Gateway 向 `lens-authz` Service 发起 TLS，但**跳过证书校验**。仅在 Lens 通过 HTTPS 提供 authz、且 Istio 无法验证该证书（例如本地自签名证书）时需要。**安全警告：** 这会让链路上的攻击者冒充 authz 服务、伪造授权结果并注入身份头；只能用于可信的本地/开发网络，绝不能用于生产。关闭该开关时，Lens 会从 `lens-authz-tls` DestinationRule 中移除不安全的 `tls` 覆盖配置，同时保留其 `connectionPool.http.idleTimeout: 90s` 设置。`hack/lens-local.sh` 与安装器生成的 `lensctl.sh` 在通过 HTTPS 提供服务时会自动启用。只有在 authz 使用纯 HTTP，或集群信任该证书时才应关闭；否则 authz 会 fail closed。 | 未设置（自动 HTTPS 时为 `1`） |
 
 `ext_authz` 主机按集群通过 `gatewayAuthzHost`（创建/编辑集群表单 → `GET /api/cluster/lens-hosts`）配置，并自动指向 Lens 的实时服务端口，而集群内的 `lens-authz` Service 端口固定为 `8081`。Inference Payload Processor (IPP) 的 Helm chart 和版本无法通过环境变量配置——它们是 `llm_d_lens/versions/__init__.py` 中固定的常量（`oci://ghcr.io/llm-d/charts/payload-processor`），版本号固定在 `llm_d_lens/versions/llm_d_stack.yaml` 中。
 

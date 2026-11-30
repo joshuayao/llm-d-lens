@@ -5,6 +5,8 @@ Design reference: docs/design/model-service-design.md#6-domain-model
 
 from __future__ import annotations
 
+from collections.abc import Iterable
+
 from sqlalchemy import select
 
 from llm_d_lens.db.dao.base import BaseDao
@@ -46,6 +48,17 @@ class ModelServiceMemberDao(BaseDao):
     def list_by_group(self, group_id: str, *, status: str | None = None) -> list[ModelServiceMember]:
         with self._read_only() as session:
             stmt = select(ModelServiceMemberRow).where(ModelServiceMemberRow.group_id == group_id)
+            if status is not None:
+                stmt = stmt.where(ModelServiceMemberRow.status == status)
+            stmt = stmt.order_by(ModelServiceMemberRow.id)
+            return [row.to_dto() for row in session.scalars(stmt)]
+
+    def list_by_groups(self, group_ids: Iterable[str], *, status: str | None = None) -> list[ModelServiceMember]:
+        ids = list(dict.fromkeys(group_ids))
+        if not ids:
+            return []
+        with self._read_only() as session:
+            stmt = select(ModelServiceMemberRow).where(ModelServiceMemberRow.group_id.in_(ids))
             if status is not None:
                 stmt = stmt.where(ModelServiceMemberRow.status == status)
             stmt = stmt.order_by(ModelServiceMemberRow.id)

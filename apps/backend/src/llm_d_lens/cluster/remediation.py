@@ -101,6 +101,10 @@ _CLEANUP_KIND_SPECS: dict[str, tuple[str, str | None]] = {
         "envoyfilter.networking.istio.io",
         "envoyfilters.networking.istio.io",
     ),
+    "destinationrule.networking.istio.io": (
+        "destinationrule.networking.istio.io",
+        "destinationrules.networking.istio.io",
+    ),
 }
 
 _CLUSTER_SCOPED_CLEANUP_KINDS = frozenset({"namespace", "clusterrole", "clusterrolebinding"})

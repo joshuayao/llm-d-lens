@@ -21,6 +21,9 @@ client = TestClient(app)
 def _clean_env(monkeypatch, tmp_path):
     monkeypatch.delenv("LLM_D_BENCH_DATABASE_URL", raising=False)
     monkeypatch.delenv("LLM_D_BENCH_DB_MODE", raising=False)
+    monkeypatch.delenv("LLM_D_BENCH_DB_POOL_SIZE", raising=False)
+    monkeypatch.delenv("LLM_D_BENCH_DB_MAX_OVERFLOW", raising=False)
+    monkeypatch.delenv("LLM_D_BENCH_DB_POOL_TIMEOUT", raising=False)
     monkeypatch.setenv("LLM_D_BENCH_DB_BOOTSTRAP_FILE", str(tmp_path / "db-bootstrap.json"))
     yield
     # The POST handler under test mutates os.environ directly (that is the
@@ -213,3 +216,94 @@ def test_post_migration_failure_returns_409_and_does_not_persist(monkeypatch):
     )
     assert response.status_code == 409
     assert system_router.load_bootstrap_config() is None
+
+
+def test_database_settings_pool_defaults_overrides_and_validation(monkeypatch, tmp_path):
+    from llm_d_lens.db.settings import DatabaseSettings, DatabaseSettingsError
+
+    monkeypatch.setenv("LLM_D_BENCH_DB_MODE", "embedded")
+    monkeypatch.setenv("LLM_D_BENCH_EMBEDDED_DB_DIR", str(tmp_path))
+    defaults = DatabaseSettings.from_environment()
+    assert defaults.pool_size == 20
+    assert defaults.max_overflow == 20
+    assert defaults.pool_timeout == 30.0
+
+    monkeypatch.setenv("LLM_D_BENCH_DB_POOL_SIZE", "32")
+    monkeypatch.setenv("LLM_D_BENCH_DB_MAX_OVERFLOW", "0")
+    monkeypatch.setenv("LLM_D_BENCH_DB_POOL_TIMEOUT", "12.5")
+    overridden = DatabaseSettings.from_environment()
+    assert overridden.pool_size == 32
+    assert overridden.max_overflow == 0
+    assert overridden.pool_timeout == 12.5
+
+    for env_key, bad_value in (
+        ("LLM_D_BENCH_DB_POOL_SIZE", "0"),
+        ("LLM_D_BENCH_DB_POOL_SIZE", "-4"),
+        ("LLM_D_BENCH_DB_POOL_SIZE", "not-an-int"),
+        ("LLM_D_BENCH_DB_MAX_OVERFLOW", "-1"),
+        ("LLM_D_BENCH_DB_MAX_OVERFLOW", "abc"),
+        ("LLM_D_BENCH_DB_POOL_TIMEOUT", "0"),
+        ("LLM_D_BENCH_DB_POOL_TIMEOUT", "-2.5"),
+        ("LLM_D_BENCH_DB_POOL_TIMEOUT", "nan"),
+        ("LLM_D_BENCH_DB_POOL_TIMEOUT", "inf"),
+        ("LLM_D_BENCH_DB_POOL_TIMEOUT", "bad"),
+    ):
+        monkeypatch.setenv(env_key, bad_value)
+        with pytest.raises(DatabaseSettingsError):
+            DatabaseSettings.from_environment()
+        monkeypatch.delenv(env_key, raising=False)
+
+
+def test_build_engine_applies_pool_settings_only_to_non_sqlite(monkeypatch, tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+
+    from sqlalchemy import text
+    from sqlalchemy.pool import QueuePool, StaticPool
+
+    from llm_d_lens.db import engine as db_engine
+    from llm_d_lens.db.settings import DatabaseSettings
+
+    settings = DatabaseSettings(
+        mode="external",
+        external_url="postgresql+psycopg://user:pass@127.0.0.1:5432/lens",
+        embedded_data_directory=tmp_path,
+        pool_size=24,
+        max_overflow=12,
+        pool_timeout=15.0,
+    )
+    pg_engine = db_engine.build_engine(settings)
+    try:
+        assert isinstance(pg_engine.pool, QueuePool)
+        assert pg_engine.pool.size() == 24
+        assert pg_engine.pool._max_overflow == 12
+        assert pg_engine.pool._timeout == 15.0
+    finally:
+        pg_engine.dispose()
+
+    # In-memory SQLite omits QueuePool kwargs and uses StaticPool + check_same_thread=False.
+    monkeypatch.setattr(db_engine, "resolve_database_url", lambda _settings: "sqlite:///:memory:")
+    mem_engine = db_engine.build_engine(settings)
+    try:
+        assert isinstance(mem_engine.pool, StaticPool)
+        with mem_engine.connect() as conn:
+            assert conn.execute(text("SELECT 1")).scalar() == 1
+
+        def _query_one() -> int | None:
+            with mem_engine.connect() as thread_conn:
+                return thread_conn.execute(text("SELECT 1")).scalar()
+
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            assert executor.submit(_query_one).result() == 1
+    finally:
+        mem_engine.dispose()
+
+    # File-backed SQLite omits PostgreSQL QueuePool sizing kwargs (retains SQLAlchemy defaults).
+    db_file = tmp_path / "test.db"
+    monkeypatch.setattr(db_engine, "resolve_database_url", lambda _settings: f"sqlite:///{db_file}")
+    file_engine = db_engine.build_engine(settings)
+    try:
+        assert file_engine.pool.size() != 24
+        assert file_engine.pool._max_overflow != 12
+        assert file_engine.pool._timeout != 15.0
+    finally:
+        file_engine.dispose()

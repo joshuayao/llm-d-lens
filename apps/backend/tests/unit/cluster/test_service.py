@@ -1931,6 +1931,7 @@ async def test_delete_cluster_protects_existing_secret_shared_gateway_rotated_se
     assert ("gateway.gateway.networking.k8s.io", "custom-gw") in deleted_kinds_and_names
     assert ("configmap", "custom-gw-config") in deleted_kinds_and_names
     assert ("envoyfilter.networking.istio.io", "custom-gw-authz") in deleted_kinds_and_names
+    assert ("destinationrule.networking.istio.io", "lens-authz-tls") in deleted_kinds_and_names
     assert ("service", "lens-authz") in deleted_kinds_and_names
     assert ("endpoints", "lens-authz") in deleted_kinds_and_names
     assert ("daemonset.apps", "lens-node-sysctl") in deleted_kinds_and_names
@@ -2426,6 +2427,7 @@ def test_shared_gateway_cleanup_skips_oversized_companion_names():
     assert "gateway.resource" in op_ids
     assert "gateway.istio_config" not in op_ids
     assert "gateway.authz_policy" not in op_ids
+    assert "gateway.authz_tls_dr" in op_ids
     assert "gateway.authz_service" in op_ids
     rendered = render_admin_cleanup_script(
         cluster_id="1234abcd",

@@ -1324,7 +1324,9 @@ curl -s localhost:8899/v1/completions -H 'Content-Type: application/json' \
   verification. This is an explicit local-development escape hatch: a
   man-in-the-middle can impersonate the authz service and forge approval and
   identity headers, so never enable it on an untrusted network or in production.
-  The DestinationRule is removed when the switch is disabled. The legacy
+  Disabling the switch removes the insecure `tls` override from the
+  `lens-authz-tls` DestinationRule while keeping its
+  `connectionPool.http.idleTimeout: "90s"` setting. The legacy
   `istio_authz_overlay` renderer remains for compatibility but is not used by
   Gateway installation. Lens must be cluster-reachable (default bind `0.0.0.0`).
   **gke is unsupported:** its managed Gateway lacks a Gateway API ext_authz

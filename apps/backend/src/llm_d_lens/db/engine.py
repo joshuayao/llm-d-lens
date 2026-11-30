@@ -11,8 +11,12 @@ you with these pragmas) used exclusively by the test suite.
 
 from __future__ import annotations
 
+from typing import Any
+
 from sqlalchemy import Engine, create_engine, event
+from sqlalchemy.engine import make_url
 from sqlalchemy.orm import Session, sessionmaker
+from sqlalchemy.pool import StaticPool
 
 from llm_d_lens.db.settings import DatabaseSettings, resolve_database_url
 
@@ -27,13 +31,20 @@ def _is_sqlite(url: str) -> bool:
 def build_engine(settings: DatabaseSettings | None = None) -> Engine:
     settings = settings or DatabaseSettings.from_environment()
     url = resolve_database_url(settings)
-    engine = create_engine(
-        url,
-        isolation_level="READ COMMITTED" if not _is_sqlite(url) else "SERIALIZABLE",
-        pool_size=10,
-        max_overflow=5,
-        pool_pre_ping=True,
-    )
+    is_sqlite = _is_sqlite(url)
+    engine_kwargs: dict[str, Any] = {
+        "isolation_level": "SERIALIZABLE" if is_sqlite else "READ COMMITTED",
+        "pool_pre_ping": True,
+    }
+    if is_sqlite:
+        engine_kwargs["connect_args"] = {"check_same_thread": False}
+        if make_url(url).database in (None, "", ":memory:"):
+            engine_kwargs["poolclass"] = StaticPool
+    else:
+        engine_kwargs["pool_size"] = settings.pool_size
+        engine_kwargs["max_overflow"] = settings.max_overflow
+        engine_kwargs["pool_timeout"] = settings.pool_timeout
+    engine = create_engine(url, **engine_kwargs)
     if _is_sqlite(url):
         # SQLite defaults to foreign_keys=OFF and DEFERRED transactions; both
         # need to be corrected for it to be a faithful stand-in for

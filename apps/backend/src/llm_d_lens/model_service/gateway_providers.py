@@ -20,7 +20,7 @@ import tempfile
 from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
-from typing import Literal
+from typing import Any, Literal
 
 import yaml
 
@@ -591,21 +591,22 @@ def render_gateway_ext_auth(
                 },
             }
         )
+        traffic_policy: dict[str, Any] = {
+            "connectionPool": {"http": {"idleTimeout": "90s"}},
+        }
         if authz_tls_insecure:
-            documents.append(
-                {
-                    "apiVersion": "networking.istio.io/v1",
-                    "kind": "DestinationRule",
-                    "metadata": {"name": AUTHZ_TLS_DR_NAME, "namespace": namespace, "labels": labels},
-                    "spec": {
-                        "host": service,
-                        "trafficPolicy": {
-                            "tls": {"mode": "SIMPLE", "insecureSkipVerify": True},
-                            "connectionPool": {"http": {"idleTimeout": "90s"}},
-                        },
-                    },
-                }
-            )
+            traffic_policy["tls"] = {"mode": "SIMPLE", "insecureSkipVerify": True}
+        documents.append(
+            {
+                "apiVersion": "networking.istio.io/v1",
+                "kind": "DestinationRule",
+                "metadata": {"name": AUTHZ_TLS_DR_NAME, "namespace": namespace, "labels": labels},
+                "spec": {
+                    "host": service,
+                    "trafficPolicy": traffic_policy,
+                },
+            }
+        )
     return documents
 
 

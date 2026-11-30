@@ -1077,21 +1077,33 @@ def test_auth_middleware_skips_validate_on_ext_authz_and_model_tokens_without_in
         assert ext_resp.headers.get("x-request-id") == "req-ext-1"
         assert validate_calls == []
 
-        # 2. lens-mk-* model token skips AuthService.validate on protected routes and never falls through
-        #    to x-prism-internal-* headers, returning 401 immediately.
-        protected_resp = client.get(
-            protected_path,
-            headers={
-                "authorization": "Bearer lens-mk-test-token",
-                "x-prism-principal-id": admin.id,
-                "x-prism-internal-ts": str(ts),
-                "x-prism-internal-sig": sig,
-                "x-request-id": "req-mk-1",
-            },
-        )
-        assert protected_resp.status_code == 401
-        assert protected_resp.headers.get("x-request-id") == "req-mk-1"
-        assert validate_calls == []
+        # 2. Model tokens (lens-mk-* and delegated-run lens-mkrd1.*) skip AuthService.validate
+        #    on protected routes and never fall through to x-prism-internal-* headers.
+        for idx, model_token in enumerate(("lens-mk-test-token", "lens-mkrd1.delegated-test-token"), start=1):
+            protected_resp = client.get(
+                protected_path,
+                headers={
+                    "authorization": f"Bearer {model_token}",
+                    "x-prism-principal-id": admin.id,
+                    "x-prism-internal-ts": str(ts),
+                    "x-prism-internal-sig": sig,
+                    "x-request-id": f"req-mk-{idx}",
+                },
+            )
+            assert protected_resp.status_code == 401
+            assert protected_resp.headers.get("x-request-id") == f"req-mk-{idx}"
+            assert validate_calls == []
+
+            plain_resp = client.get(
+                protected_path,
+                headers={
+                    "authorization": f"Bearer {model_token}",
+                    "x-request-id": f"req-mk-plain-{idx}",
+                },
+            )
+            assert plain_resp.status_code == 401
+            assert plain_resp.headers.get("x-request-id") == f"req-mk-plain-{idx}"
+            assert validate_calls == []
 
         # 3. Non-model Bearer token still invokes AuthService.validate on sibling non-ext_authz paths.
         sibling_resp = client.get(

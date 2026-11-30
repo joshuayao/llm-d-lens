@@ -1512,7 +1512,7 @@ def test_gateway_authz_is_a_manifest_operation_with_ssar_checks(monkeypatch):
         (
             "envoy-ai-gateway",
             "gateway.envoyproxy.io",
-            "securitypolicies",
+            ("securitypolicies",),
             (
                 "gateway.namespace",
                 "gateway.crds",
@@ -1524,12 +1524,17 @@ def test_gateway_authz_is_a_manifest_operation_with_ssar_checks(monkeypatch):
         (
             "agentgateway",
             "agentgateway.dev",
-            "agentgatewaypolicies",
+            ("agentgatewaypolicies",),
             ("gateway.namespace", "gateway.crds", "gateway.provider.0", "gateway.provider.1"),
         ),
-        ("istio", "networking.istio.io", "envoyfilters", ("gateway.namespace", "gateway.crds", "gateway.provider.0")),
+        (
+            "istio",
+            "networking.istio.io",
+            ("envoyfilters", "destinationrules"),
+            ("gateway.namespace", "gateway.crds", "gateway.provider.0"),
+        ),
     ]
-    for provider, extra_group, extra_resource, expected_deps in provider_expectations:
+    for provider, extra_group, extra_resources, expected_deps in provider_expectations:
         ops = build_operations(
             _gateway_plan(provider, gateway={"authzHost": "lens.example.test:9000"}),
             cluster_id=CLUSTER_ID,
@@ -1553,11 +1558,18 @@ def test_gateway_authz_is_a_manifest_operation_with_ssar_checks(monkeypatch):
                 authz_tls_insecure=False,
             )
         )
+        if provider == "istio":
+            dr = next(doc for doc in authz.apply.manifests if doc.get("kind") == "DestinationRule")
+            assert dr["spec"]["trafficPolicy"] == {"connectionPool": {"http": {"idleTimeout": "90s"}}}
         expected_checks = {
             (verb, "", resource, None, "namespace")
             for resource in ("services", "endpoints")
             for verb in ("get", "create", "update", "patch")
-        } | {(verb, extra_group, extra_resource, None, "namespace") for verb in ("get", "create", "update", "patch")}
+        } | {
+            (verb, extra_group, extra_resource, None, "namespace")
+            for extra_resource in extra_resources
+            for verb in ("get", "create", "update", "patch")
+        }
         assert _check_tuples(authz) == expected_checks
         assert all(c.namespace is None and c.name is None for c in authz.requirement.checks)
 
@@ -1565,7 +1577,8 @@ def test_gateway_authz_is_a_manifest_operation_with_ssar_checks(monkeypatch):
     istio_tls = _by_id(
         build_operations(_gateway_plan("istio", gateway={"authzHost": "lens.example.test"}), cluster_id=CLUSTER_ID)
     )["gateway.authz"]
-    assert any(doc.get("kind") == "DestinationRule" for doc in istio_tls.apply.manifests)
+    dr_tls = next(doc for doc in istio_tls.apply.manifests if doc.get("kind") == "DestinationRule")
+    assert dr_tls["spec"]["trafficPolicy"]["tls"] == {"mode": "SIMPLE", "insecureSkipVerify": True}
     assert ("create", "networking.istio.io", "destinationrules", None, "namespace") in _check_tuples(istio_tls)
 
 

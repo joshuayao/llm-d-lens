@@ -2227,8 +2227,8 @@ class GatewayOpsService:
                     actor=actor,
                 )
             return self._finish(operation, ok=False, message=(applied.stderr or "apply failed").strip())
-        if provider == "istio" and not (authz_host and authz_tls_insecure):
-            # Do not leave an insecure TLS exception behind after it is disabled.
+        if provider == "istio" and not authz_host:
+            # Do not leave a stale DestinationRule behind when ext_authz is disabled.
             with suppress(Exception):
                 await self._kubectl(
                     cluster_id,
@@ -2424,7 +2424,7 @@ class GatewayOpsService:
         )
         try:
             policy_kinds = {
-                "istio": ",envoyfilter,authorizationpolicy",
+                "istio": ",envoyfilter,destinationrule,authorizationpolicy",
                 "envoy-ai-gateway": ",envoyproxy,clienttrafficpolicy,securitypolicy",
                 "agentgateway": ",agentgatewaypolicy",
                 "gke": "",

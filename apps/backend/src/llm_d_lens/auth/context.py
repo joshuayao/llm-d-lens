@@ -33,7 +33,11 @@ SESSION_COOKIE = "prism_session"
 CSRF_COOKIE = "prism_csrf"
 CSRF_HEADER = "x-prism-csrf"
 _EXT_AUTHZ_PATH_PREFIX = "/api/v1/internal/model-gateway/authorize"
-_MODEL_TOKEN_PREFIX = "lens-mk-"  # noqa: S105 - public token prefix, not a secret
+_MODEL_TOKEN_PREFIXES = ("lens-mk-", "lens-mkrd1.")  # noqa: S105 - public token prefixes, not secrets
+
+
+def _is_model_token(token: str) -> bool:
+    return token.startswith(_MODEL_TOKEN_PREFIXES)
 
 
 def _is_ext_authz_path(path: str) -> bool:
@@ -262,7 +266,7 @@ class AuthContextMiddleware(BaseHTTPMiddleware):
             # Forwarded credentials remain authoritative even when an internal
             # adapter also signs the request. Never upgrade a PAT or model token.
             if token:
-                if not token.startswith(_MODEL_TOKEN_PREFIX):
+                if not _is_model_token(token):
                     principal = await asyncio.to_thread(default_service().validate, token)
             elif (
                 request.headers.get("x-prism-principal-id")

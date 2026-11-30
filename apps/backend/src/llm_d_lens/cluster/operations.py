@@ -692,7 +692,7 @@ def _gateway_exposure_operation(plan: ProvisioningPlan) -> Operation:
     )
 
 
-def _gateway_authz_checks(plan: ProvisioningPlan, *, authz_tls_insecure: bool) -> tuple[CheckRule, ...]:
+def _gateway_authz_checks(plan: ProvisioningPlan) -> tuple[CheckRule, ...]:
     verbs = ("get", "create", "update", "patch")
     checks = {
         CheckRule(verb=verb, api_group="", resource=resource, scope="namespace")
@@ -712,14 +712,10 @@ def _gateway_authz_checks(plan: ProvisioningPlan, *, authz_tls_insecure: bool) -
         )
     elif provider == "istio":
         checks.update(
-            CheckRule(verb=verb, api_group="networking.istio.io", resource="envoyfilters", scope="namespace")
+            CheckRule(verb=verb, api_group="networking.istio.io", resource=resource, scope="namespace")
+            for resource in ("envoyfilters", "destinationrules")
             for verb in verbs
         )
-        if authz_tls_insecure:
-            checks.update(
-                CheckRule(verb=verb, api_group="networking.istio.io", resource="destinationrules", scope="namespace")
-                for verb in verbs
-            )
     return tuple(sorted(checks, key=_check_sort_key))
 
 
@@ -770,7 +766,7 @@ def _gateway_authz_operation(
             manifests=tuple(documents),
             namespace=plan.gateway.namespace,
         ),
-        requirement=OperationRequirement(checks=_gateway_authz_checks(plan, authz_tls_insecure=tls_insecure)),
+        requirement=OperationRequirement(checks=_gateway_authz_checks(plan)),
         depends_on=tuple(dependencies),
     )
 

@@ -2682,6 +2682,7 @@ def _shared_gateway_cleanup_ops(
     inotify_enabled: bool,
 ) -> list[Any]:
     from llm_d_lens.cluster.remediation import CleanupOperation  # noqa: PLC0415
+    from llm_d_lens.model_service.gateway_providers import AUTHZ_TLS_DR_NAME  # noqa: PLC0415
 
     def _companion_op(
         *,
@@ -2722,13 +2723,21 @@ def _shared_gateway_cleanup_ops(
             )
         )
         if authz_host:
-            companions.append(
-                _companion_op(
-                    op_id="gateway.authz_policy",
-                    title=f"Delete Istio EnvoyFilter {gateway_namespace}/{gateway_name}-authz",
-                    kind="envoyfilter.networking.istio.io",
-                    name=f"{gateway_name}-authz",
-                )
+            companions.extend(
+                [
+                    _companion_op(
+                        op_id="gateway.authz_policy",
+                        title=f"Delete Istio EnvoyFilter {gateway_namespace}/{gateway_name}-authz",
+                        kind="envoyfilter.networking.istio.io",
+                        name=f"{gateway_name}-authz",
+                    ),
+                    _companion_op(
+                        op_id="gateway.authz_tls_dr",
+                        title=f"Delete Istio DestinationRule {gateway_namespace}/{AUTHZ_TLS_DR_NAME}",
+                        kind="destinationrule.networking.istio.io",
+                        name=AUTHZ_TLS_DR_NAME,
+                    ),
+                ]
             )
     elif provider == "envoy-ai-gateway":
         companions.extend(

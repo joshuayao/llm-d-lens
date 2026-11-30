@@ -24,6 +24,7 @@ explicit opt-in for the test suite (see llm_d_lens/db/engine.py).
 
 from __future__ import annotations
 
+import math
 import os
 import shutil
 from dataclasses import dataclass
@@ -57,6 +58,32 @@ class DatabaseSettingsError(Exception):
     """Raised when the configured database connection can't be resolved/started."""
 
 
+def _parse_env_int(name: str, default: int, *, minimum: int) -> int:
+    raw = os.environ.get(name)
+    if raw is None or not raw.strip():
+        return default
+    try:
+        value = int(raw.strip())
+    except ValueError as exc:
+        raise DatabaseSettingsError(f"invalid {name}: {raw!r} (expected integer >= {minimum})") from exc
+    if value < minimum:
+        raise DatabaseSettingsError(f"invalid {name}: {value} (expected integer >= {minimum})")
+    return value
+
+
+def _parse_env_float(name: str, default: float) -> float:
+    raw = os.environ.get(name)
+    if raw is None or not raw.strip():
+        return default
+    try:
+        value = float(raw.strip())
+    except ValueError as exc:
+        raise DatabaseSettingsError(f"invalid {name}: {raw!r} (expected number > 0)") from exc
+    if not math.isfinite(value) or value <= 0:
+        raise DatabaseSettingsError(f"invalid {name}: {raw!r} (expected finite number > 0)")
+    return value
+
+
 @dataclass(frozen=True)
 class DatabaseSettings:
     mode: DatabaseMode
@@ -71,6 +98,9 @@ class DatabaseSettings:
     # time (see bootstrap_config.py). None means "stay on pgserver's default
     # trust auth, no password" -- the hack/lens-local.sh local-dev case.
     embedded_password: str | None = None
+    pool_size: int = 20
+    max_overflow: int = 20
+    pool_timeout: float = 30.0
 
     @classmethod
     def from_environment(cls) -> DatabaseSettings:
@@ -97,11 +127,17 @@ class DatabaseSettings:
         embedded_data_directory = (
             Path(os.environ.get("LLM_D_BENCH_EMBEDDED_DB_DIR", str(_DB_DATA_DIRECTORY_DEFAULT))).expanduser().resolve()
         )
+        pool_size = _parse_env_int("LLM_D_BENCH_DB_POOL_SIZE", 20, minimum=1)
+        max_overflow = _parse_env_int("LLM_D_BENCH_DB_MAX_OVERFLOW", 20, minimum=0)
+        pool_timeout = _parse_env_float("LLM_D_BENCH_DB_POOL_TIMEOUT", 30.0)
         return cls(
             mode=mode,
             external_url=external_url,
             embedded_data_directory=embedded_data_directory,
             embedded_password=embedded_password if mode == "embedded" else None,
+            pool_size=pool_size,
+            max_overflow=max_overflow,
+            pool_timeout=pool_timeout,
         )
 
 

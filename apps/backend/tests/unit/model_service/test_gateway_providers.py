@@ -298,7 +298,11 @@ def test_istio_authz_tls_insecure_renders_destination_rule():
 
 def test_istio_authz_tls_verification_is_on_by_default():
     docs = _ext_auth_docs("istio")
-    assert not any(doc["kind"] == "DestinationRule" for doc in docs)
+    rule = next(doc for doc in docs if doc["kind"] == "DestinationRule")
+    assert rule["metadata"]["name"] == "lens-authz-tls"
+    assert rule["spec"]["host"] == "lens-authz.lens-gateway.svc.cluster.local"
+    assert rule["spec"]["trafficPolicy"] == {"connectionPool": {"http": {"idleTimeout": "90s"}}}
+    assert "tls" not in rule["spec"]["trafficPolicy"]
 
 
 def test_ext_auth_uses_each_provider_policy_kind():
