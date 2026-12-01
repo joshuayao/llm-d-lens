@@ -30,7 +30,7 @@ def test_deployment_tools_declare_honest_annotations():
 def test_serving_image_reads_modelserver_container():
     plan = load_plan()
     assert serving_image(plan["plannedDeployment"]["content"], plan["deployment"]["readinessDeployments"]) == (
-        "ghcr.io/llm-d/llm-d-xpu:v1.0.0"
+        "docker.io/vllm/vllm-openai-xpu:v0.31.0"
     )
 
 
@@ -116,7 +116,7 @@ async def test_plan_infers_accelerator_and_repeats_guide_image_in_render(api, ct
     assert payload["resolved_configuration"]["accelerator"] == "xpu"
     assert payload["resolved_configuration"]["guideVariant"] == "base"
     (render,) = api.called("POST", "/configurations/render")
-    assert render["candidate_config"]["runtime"]["image"] == "ghcr.io/llm-d/llm-d-xpu:v1.0.0"
+    assert render["candidate_config"]["runtime"]["image"] == "docker.io/vllm/vllm-openai-xpu:v0.31.0"
     assert render["candidate_config"]["candidate_source"] == {"name": "manual"}
     assert api.called("POST", "/deployments/runs") == []
 
@@ -130,7 +130,7 @@ async def test_plan_passes_runtime_image_override_to_guide_and_render(api, ctx):
         assert body["runtimeImage"] == image
         plan = load_plan()
         plan["plannedDeployment"]["content"] = plan["plannedDeployment"]["content"].replace(
-            "ghcr.io/llm-d/llm-d-xpu:v1.0.0", image
+            "docker.io/vllm/vllm-openai-xpu:v0.31.0", image
         )
         return plan
 
