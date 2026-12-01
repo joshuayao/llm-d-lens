@@ -23,7 +23,7 @@ from llm_d_lens.model_cache.contracts import (
     hf_cache_path,
 )
 from llm_d_lens.model_cache.jobs import ModelCacheJobError
-from llm_d_lens.model_cache.store import ModelCacheStore, default_store
+from llm_d_lens.model_cache.store import ModelCacheStore, ModelCacheStoreError, default_store
 from llm_d_lens.storage.contracts import StorageVolume, StorageVolumeKind, StorageVolumePurpose
 from llm_d_lens.storage.service import get_ready_volume
 
@@ -96,6 +96,29 @@ class ModelCacheEntryExistsError(Exception):
         super().__init__(f"'{entry.source.display_name()}' is already on this storage volume (status: {entry.status})")
 
 
+def _is_missing_entry_error(store: ModelCacheStore, entry_id: str, error: ModelCacheStoreError) -> bool:
+    """Return True when a store save failure reflects a concurrently deleted record."""
+    if "model cache entry not found" in str(error).lower():
+        return True
+    try:
+        return store.get(entry_id) is None
+    except Exception:
+        return False
+
+
+def _save_if_present(store: ModelCacheStore, entry: ModelCacheEntry) -> ModelCacheEntry | None:
+    """Save ``entry`` unless it was concurrently removed from ``store``."""
+    if store.get(entry.id) is None:
+        return None
+    try:
+        saved = store.save(entry)
+    except ModelCacheStoreError as error:
+        if _is_missing_entry_error(store, entry.id, error):
+            return None
+        raise
+    return entry if saved is None else saved
+
+
 def _overall_status(entry: ModelCacheEntry) -> ModelCacheEntryStatus:
     statuses = {progress.status for progress in entry.node_progress}
     if not statuses:
@@ -110,13 +133,14 @@ def _overall_status(entry: ModelCacheEntry) -> ModelCacheEntryStatus:
 async def _refresh(entry: ModelCacheEntry, *, store: ModelCacheStore) -> ModelCacheEntry | None:
     """Refresh an in-progress entry from its live Job(s); called lazily on read.
 
-    Returns ``None`` if a delete Job finished successfully, in which case the
-    entry record has already been removed from the store. Also self-heals a
+    Returns ``None`` if a delete Job finished successfully or the entry was
+    concurrently deleted from the store while polling Jobs. Also self-heals a
     ``deleting`` entry whose delete Job was never actually created (see
     ``jobs.ensure_delete_started``), which would otherwise be stuck forever
     since the frontend disables its own Delete button once an entry is
     already ``deleting``.
     """
+    before = entry.model_copy(deep=True)
     if entry.status == ModelCacheEntryStatus.READY and any(
         progress.status in _IN_PROGRESS_STATUSES for progress in entry.node_progress
     ):
@@ -127,16 +151,34 @@ async def _refresh(entry: ModelCacheEntry, *, store: ModelCacheStore) -> ModelCa
     volume = get_or_none_volume(entry.storage_volume_id)
     if volume is None:
         return entry
-    action = "delete" if entry.status == ModelCacheEntryStatus.DELETING else "download"
-    if entry.status == ModelCacheEntryStatus.DELETING:
+    poll_status = entry.status
+    expected_db_statuses = {before.status, poll_status}
+    action = "delete" if poll_status == ModelCacheEntryStatus.DELETING else "download"
+    if poll_status == ModelCacheEntryStatus.DELETING:
         try:
             entry = await jobs.ensure_delete_started(entry, volume=volume)
         except ModelCacheJobError as error:
+            latest = store.get(entry.id)
+            if latest is None:
+                return None
+            if latest.status not in expected_db_statuses:
+                return latest
             entry.status = ModelCacheEntryStatus.FAILED
             entry.failure_detail = f"delete failed: {str(error)[:480]}"
-            store.save(entry)
-            return entry
+            return _save_if_present(store, entry)
+        latest = store.get(entry.id)
+        if latest is None:
+            return None
+        if latest.status not in expected_db_statuses:
+            return latest
     entry = await jobs.poll_progress(entry, volume=volume, action=action)
+    latest = store.get(entry.id)
+    if latest is None:
+        return None
+    if latest.status not in expected_db_statuses:
+        # Guard against overwriting a concurrent lifecycle transition (e.g.
+        # DOWNLOADING -> DELETING) with stale Job polling state.
+        return latest
     status = _overall_status(entry)
     if status == ModelCacheEntryStatus.READY and entry.status == ModelCacheEntryStatus.DELETING:
         store.delete(entry.id)
@@ -146,8 +188,9 @@ async def _refresh(entry: ModelCacheEntry, *, store: ModelCacheStore) -> ModelCa
         if status == ModelCacheEntryStatus.FAILED:
             failed_nodes = [progress.node for progress in entry.node_progress if progress.status == "failed"]
             entry.failure_detail = f"failed on node(s): {', '.join(sorted(failed_nodes))}"
-    store.save(entry)
-    return entry
+    if entry == before:
+        return entry
+    return _save_if_present(store, entry)
 
 
 def get_or_none_volume(volume_id: str) -> StorageVolume | None:
@@ -235,26 +278,36 @@ class ModelCacheService:
         if volume is None:
             entry.status = ModelCacheEntryStatus.FAILED
             entry.failure_detail = "storage volume no longer exists"
-            self._store.save(entry)
+            _save_if_present(self._store, entry)
             return
         if StorageVolumePurpose.MODEL_CACHE not in volume.purposes:
             entry.status = ModelCacheEntryStatus.FAILED
             entry.failure_detail = "storage volume is not configured for model-cache purpose"
-            self._store.save(entry)
+            _save_if_present(self._store, entry)
             return
         entry.status = ModelCacheEntryStatus.DOWNLOADING
-        self._store.save(entry)
+        saved = _save_if_present(self._store, entry)
+        if saved is None:
+            return
+        entry = saved
         # ``retry()`` trims node_progress down to only the previously-failed
         # nodes before flipping the entry back to PENDING; forward that
         # restriction here so a retry only re-downloads on those nodes
         # instead of re-targeting every ready node from scratch.
         retry_nodes = [progress.node for progress in entry.node_progress] or None
         try:
-            entry = await jobs.start_download(entry, volume=volume, nodes=retry_nodes)
+            updated = await jobs.start_download(entry, volume=volume, nodes=retry_nodes)
+            error_detail = None
         except ModelCacheJobError as error:
-            entry.status = ModelCacheEntryStatus.FAILED
-            entry.failure_detail = str(error)[:500]
-        self._store.save(entry)
+            updated = entry
+            error_detail = str(error)[:500]
+        latest = self._store.get(entry_id)
+        if latest is None or latest.status != ModelCacheEntryStatus.DOWNLOADING:
+            return
+        if error_detail is not None:
+            updated.status = ModelCacheEntryStatus.FAILED
+            updated.failure_detail = error_detail
+        _save_if_present(self._store, updated)
 
     def retry(self, entry_id: str) -> ModelCacheEntry:
         entry = self._store.get(entry_id)
@@ -315,7 +368,7 @@ class ModelCacheService:
             return entry
         entry.status = ModelCacheEntryStatus.DELETING
         entry.failure_detail = None
-        return self._store.save(entry)
+        return _save_if_present(self._store, entry)
 
     async def provision_delete(self, entry_id: str) -> None:
         entry = self._store.get(entry_id)
@@ -327,12 +380,18 @@ class ModelCacheService:
             self._store.delete(entry.id)
             return
         try:
-            entry = await jobs.start_delete(entry, volume=volume)
-            self._store.save(entry)
+            updated = await jobs.start_delete(entry, volume=volume)
+            error_detail = None
         except ModelCacheJobError as error:
-            entry.status = ModelCacheEntryStatus.FAILED
-            entry.failure_detail = f"delete failed: {str(error)[:480]}"
-            self._store.save(entry)
+            updated = entry
+            error_detail = f"delete failed: {str(error)[:480]}"
+        latest = self._store.get(entry_id)
+        if latest is None or latest.status != ModelCacheEntryStatus.DELETING:
+            return
+        if error_detail is not None:
+            updated.status = ModelCacheEntryStatus.FAILED
+            updated.failure_detail = error_detail
+        _save_if_present(self._store, updated)
 
     async def compute_pending_sync(self, entries: list[ModelCacheEntry]) -> dict[str, list[str]]:
         """Return, per entry, cluster nodes never targeted by its downloads.
@@ -379,10 +438,18 @@ class ModelCacheService:
         if StorageVolumePurpose.MODEL_CACHE not in volume.purposes:
             return entry
         missing = await jobs.missing_nodes(entry, volume)
+        latest = self._store.get(entry_id)
+        if latest is None:
+            raise ModelCacheNotFoundError(f"model cache entry not found: {entry_id}")
+        if latest.status in _BUSY_STATUSES:
+            return latest
         if not missing:
-            return entry
-        entry.status = ModelCacheEntryStatus.DOWNLOADING
-        return self._store.save(entry)
+            return latest
+        latest.status = ModelCacheEntryStatus.DOWNLOADING
+        saved = _save_if_present(self._store, latest)
+        if saved is None:
+            raise ModelCacheNotFoundError(f"model cache entry not found: {entry_id}")
+        return saved
 
     async def provision_new_nodes(self, entry_id: str) -> None:
         entry = self._store.get(entry_id)
@@ -392,29 +459,39 @@ class ModelCacheService:
         if volume is None:
             entry.status = ModelCacheEntryStatus.FAILED
             entry.failure_detail = "storage volume no longer exists"
-            self._store.save(entry)
+            _save_if_present(self._store, entry)
             return
         if StorageVolumePurpose.MODEL_CACHE not in volume.purposes:
             entry.status = ModelCacheEntryStatus.FAILED
             entry.failure_detail = "storage volume is not configured for model-cache purpose"
-            self._store.save(entry)
+            _save_if_present(self._store, entry)
             return
         try:
             updated = await jobs.start_download_for_new_nodes(entry, volume=volume)
+            error_detail = None
         except ModelCacheJobError as error:
-            entry.status = ModelCacheEntryStatus.FAILED
-            entry.failure_detail = str(error)[:500]
-            self._store.save(entry)
+            updated = None
+            error_detail = str(error)[:500]
+        latest = self._store.get(entry_id)
+        if latest is None or latest.status != ModelCacheEntryStatus.DOWNLOADING:
+            return
+        if error_detail is not None:
+            latest.status = ModelCacheEntryStatus.FAILED
+            latest.failure_detail = error_detail
+            _save_if_present(self._store, latest)
             return
         # ``updated`` is None if another reader already synced this entry's
         # nodes between ``sync_nodes`` and here (or it had nothing to sync
         # after all); restore it to whatever _refresh() would compute next
-        # read rather than leaving it stuck at DOWNLOADING with no Jobs.
+        # read rather than leaving it stuck at DOWNLOADING with no Jobs,
+        # without clobbering any downloading nodes added concurrently to ``latest``.
         if updated is None:
-            entry.status = _overall_status(entry)
-            self._store.save(entry)
+            overall = _overall_status(latest)
+            if overall != latest.status:
+                latest.status = overall
+                _save_if_present(self._store, latest)
             return
-        self._store.save(updated)
+        _save_if_present(self._store, updated)
 
     async def sync_all_nodes(self, *, cluster_id: str | None = None) -> list[ModelCacheEntry]:
         """One-click fix for every entry whose volume gained cluster nodes it
@@ -427,7 +504,10 @@ class ModelCacheService:
         for entry in self._store.list():
             if cluster_id and entry.cluster_id != cluster_id:
                 continue
-            synced = await self.sync_nodes(entry.id)
+            try:
+                synced = await self.sync_nodes(entry.id)
+            except ModelCacheNotFoundError:
+                continue
             if synced.status == ModelCacheEntryStatus.DOWNLOADING:
                 changed.append(synced)
         return changed
@@ -451,8 +531,10 @@ class ModelCacheService:
         elapsed = 0.0
         while elapsed < _DELETE_WAIT_TIMEOUT_SECONDS:
             try:
-                await self.get(entry_id)
+                current = await self.get(entry_id)
             except ModelCacheNotFoundError:
+                return
+            if current.status != ModelCacheEntryStatus.DELETING:
                 return
             await asyncio.sleep(_DELETE_WAIT_POLL_SECONDS)
             elapsed += _DELETE_WAIT_POLL_SECONDS
@@ -467,7 +549,10 @@ class ModelCacheService:
         the caller (``storage.service.delete``) tears down the volume itself.
         """
         for entry in self.list_entries_for_volume(storage_volume_id):
-            remaining = await self.request_delete(entry.id, keep_files=keep_files)
+            try:
+                remaining = await self.request_delete(entry.id, keep_files=keep_files)
+            except ModelCacheNotFoundError:
+                continue
             if remaining is not None:
                 await self.provision_delete(remaining.id)
                 await self._wait_until_removed(remaining.id)

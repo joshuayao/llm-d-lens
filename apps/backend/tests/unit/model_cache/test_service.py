@@ -1,5 +1,6 @@
 """Tests for the Model Cache service layer."""
 
+import asyncio
 from types import SimpleNamespace
 
 import pytest
@@ -9,6 +10,7 @@ from llm_d_lens.model_cache import service as service_module
 from llm_d_lens.model_cache.contracts import (
     HuggingFaceSource,
     ModelCacheCreateRequest,
+    ModelCacheEntry,
     ModelCacheEntryStatus,
     ModelSource,
     ModelSourceKind,
@@ -23,7 +25,7 @@ from llm_d_lens.model_cache.service import (
     ModelCacheVolumePurposeError,
     ModelCatalogNotSupportedError,
 )
-from llm_d_lens.model_cache.store import ModelCacheStore
+from llm_d_lens.model_cache.store import ModelCacheStore, ModelCacheStoreError
 from llm_d_lens.storage.contracts import (
     LocalDiskSpec,
     StorageVolume,
@@ -1008,3 +1010,679 @@ def test_cluster_token_source_falls_back_when_cluster_has_none(monkeypatch):
         registry, "get_cluster", lambda _cid: SimpleNamespace(hf_token_secret_namespace=None, hf_token_secret_name=None)
     )
     assert service_module._cluster_token_source("cluster-a").mode == TokenSourceMode.NONE
+
+
+def _make_entry(
+    *,
+    entry_id: str = "model-cache-test01",
+    volume_id: str = "vol-1",
+    repo_id: str = "org/model",
+    status: ModelCacheEntryStatus = ModelCacheEntryStatus.READY,
+    node_progress: list[NodeDownloadStatus] | None = None,
+) -> ModelCacheEntry:
+    return ModelCacheEntry(
+        id=entry_id,
+        clusterId="cluster-1",
+        storageVolumeId=volume_id,
+        source=ModelSource(kind=ModelSourceKind.HUGGINGFACE, huggingface=HuggingFaceSource(repoId=repo_id)),
+        cachePath=f"hub/models--{repo_id.replace('/', '--')}",
+        status=status,
+        nodeProgress=node_progress or [],
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("initial_status", [ModelCacheEntryStatus.DOWNLOADING, ModelCacheEntryStatus.DELETING])
+async def test_refresh_concurrent_delete_during_poll_progress_is_clean(monkeypatch, service, initial_status):
+    volume = _volume()
+    monkeypatch.setattr(service_module, "get_or_none_volume", lambda _volume_id: volume)
+    monkeypatch.setattr(service_module, "_DELETE_WAIT_POLL_SECONDS", 0)
+
+    async def fake_ensure_delete_started(entry, *, volume):
+        return entry
+
+    monkeypatch.setattr(jobs_module, "ensure_delete_started", fake_ensure_delete_started)
+
+    async def fake_poll_progress(entry, *, volume, action):
+        # Simulate another poll/delete removing the entry while kubectl was in flight.
+        service._store.delete(entry.id)
+        entry.node_progress = [NodeDownloadStatus(node="*", status="failed")]
+        return entry
+
+    monkeypatch.setattr(jobs_module, "poll_progress", fake_poll_progress)
+
+    # 1) Direct _refresh returns None without raising ModelCacheStoreError.
+    entry = _make_entry(
+        entry_id="model-cache-race-1",
+        volume_id=volume.id,
+        repo_id="org/m1",
+        status=initial_status,
+        node_progress=[NodeDownloadStatus(node="*", status="downloading")],
+    )
+    service._store.create(entry)
+    assert await service_module._refresh(entry, store=service._store) is None
+    assert service._store.get(entry.id) is None
+
+    # 2) get() raises ModelCacheNotFoundError.
+    entry_get = _make_entry(
+        entry_id="model-cache-race-2",
+        volume_id=volume.id,
+        repo_id="org/m2",
+        status=initial_status,
+        node_progress=[NodeDownloadStatus(node="*", status="downloading")],
+    )
+    service._store.create(entry_get)
+    with pytest.raises(ModelCacheNotFoundError):
+        await service.get(entry_get.id)
+
+    # 3) list() skips the concurrently deleted entry cleanly.
+    entry_list = _make_entry(
+        entry_id="model-cache-race-3",
+        volume_id=volume.id,
+        repo_id="org/m3",
+        status=initial_status,
+        node_progress=[NodeDownloadStatus(node="*", status="downloading")],
+    )
+    service._store.create(entry_list)
+    assert await service.list() == []
+
+    # 4) _wait_until_removed returns cleanly with 0 errors.
+    entry_wait = _make_entry(
+        entry_id="model-cache-race-4",
+        volume_id=volume.id,
+        repo_id="org/m4",
+        status=initial_status,
+        node_progress=[NodeDownloadStatus(node="*", status="downloading")],
+    )
+    service._store.create(entry_wait)
+    await service._wait_until_removed(entry_wait.id)
+    assert service._store.get(entry_wait.id) is None
+
+
+@pytest.mark.asyncio
+async def test_refresh_concurrent_delete_during_ensure_delete_started_error_path(monkeypatch, service):
+    volume = _volume()
+    monkeypatch.setattr(service_module, "get_or_none_volume", lambda _volume_id: volume)
+    monkeypatch.setattr(service_module, "_DELETE_WAIT_POLL_SECONDS", 0)
+
+    async def fake_ensure_delete_started(entry, *, volume):
+        service._store.delete(entry.id)
+        raise jobs_module.ModelCacheJobError("delete job disappeared")
+
+    monkeypatch.setattr(jobs_module, "ensure_delete_started", fake_ensure_delete_started)
+
+    entry = _make_entry(
+        entry_id="model-cache-eds-1",
+        volume_id=volume.id,
+        repo_id="org/eds-1",
+        status=ModelCacheEntryStatus.DELETING,
+        node_progress=[NodeDownloadStatus(node="*", status="ready")],
+    )
+    service._store.create(entry)
+    assert await service_module._refresh(entry, store=service._store) is None
+
+    entry_get = _make_entry(
+        entry_id="model-cache-eds-2",
+        volume_id=volume.id,
+        repo_id="org/eds-2",
+        status=ModelCacheEntryStatus.DELETING,
+        node_progress=[NodeDownloadStatus(node="*", status="ready")],
+    )
+    service._store.create(entry_get)
+    with pytest.raises(ModelCacheNotFoundError):
+        await service.get(entry_get.id)
+
+    entry_list = _make_entry(
+        entry_id="model-cache-eds-3",
+        volume_id=volume.id,
+        repo_id="org/eds-3",
+        status=ModelCacheEntryStatus.DELETING,
+        node_progress=[NodeDownloadStatus(node="*", status="ready")],
+    )
+    service._store.create(entry_list)
+    assert await service.list() == []
+
+    entry_wait = _make_entry(
+        entry_id="model-cache-eds-4",
+        volume_id=volume.id,
+        repo_id="org/eds-4",
+        status=ModelCacheEntryStatus.DELETING,
+        node_progress=[NodeDownloadStatus(node="*", status="ready")],
+    )
+    service._store.create(entry_wait)
+    await service._wait_until_removed(entry_wait.id)
+    assert service._store.get(entry_wait.id) is None
+
+
+@pytest.mark.asyncio
+async def test_refresh_skips_redundant_save_and_does_not_clobber_deleting(monkeypatch, service):
+    volume = _volume()
+    monkeypatch.setattr(service_module, "get_or_none_volume", lambda _volume_id: volume)
+
+    entry = _make_entry(
+        entry_id="model-cache-save-1",
+        volume_id=volume.id,
+        status=ModelCacheEntryStatus.DOWNLOADING,
+        node_progress=[
+            NodeDownloadStatus(node="node-1", status="ready"),
+            NodeDownloadStatus(node="node-2", status="downloading"),
+        ],
+    )
+    service._store.create(entry)
+
+    save_calls = []
+    real_save = service._store.save
+
+    def spy_save(item):
+        save_calls.append(item.status)
+        return real_save(item)
+
+    monkeypatch.setattr(service._store, "save", spy_save)
+
+    async def noop_poll_progress(current, *, volume, action):
+        return current
+
+    monkeypatch.setattr(jobs_module, "poll_progress", noop_poll_progress)
+    refreshed = await service.get(entry.id)
+    assert refreshed.status == ModelCacheEntryStatus.DOWNLOADING
+    assert save_calls == []
+
+    # Now simulate a concurrent request_delete() flipping the entry to DELETING
+    # while a download poll_progress is in flight and observes all nodes ready.
+    async def clobbering_poll_progress(current, *, volume, action):
+        await service.request_delete(current.id, keep_files=False)
+        current.node_progress = [
+            NodeDownloadStatus(node="node-1", status="ready"),
+            NodeDownloadStatus(node="node-2", status="ready"),
+        ]
+        return current
+
+    monkeypatch.setattr(jobs_module, "poll_progress", clobbering_poll_progress)
+    save_calls.clear()
+    refreshed_after_delete = await service_module._refresh(service._store.get(entry.id), store=service._store)
+    assert refreshed_after_delete is not None
+    assert refreshed_after_delete.status == ModelCacheEntryStatus.DELETING
+    assert service._store.get(entry.id).status == ModelCacheEntryStatus.DELETING
+    # Only request_delete saved DELETING; _refresh did NOT overwrite it.
+    assert save_calls == [ModelCacheEntryStatus.DELETING]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("keep_files", [False, True])
+async def test_delete_entries_for_volume_ignores_concurrent_removal_before_request_delete(
+    monkeypatch, service, keep_files
+):
+    volume = _volume()
+    entry = _make_entry(
+        entry_id="model-cache-vol-race",
+        volume_id=volume.id,
+        status=ModelCacheEntryStatus.READY,
+        node_progress=[NodeDownloadStatus(node="*", status="ready")],
+    )
+    service._store.create(entry)
+    monkeypatch.setattr(service_module, "get_or_none_volume", lambda _volume_id: volume)
+
+    real_list_for_volume = service.list_entries_for_volume
+
+    def list_then_delete(volume_id):
+        items = real_list_for_volume(volume_id)
+        for item in items:
+            service._store.delete(item.id)
+        return items
+
+    monkeypatch.setattr(service, "list_entries_for_volume", list_then_delete)
+    await service.delete_entries_for_volume(volume.id, keep_files=keep_files)
+    assert service._store.list_for_volume(volume.id) == []
+
+
+@pytest.mark.asyncio
+async def test_request_delete_missing_id_raises_and_race_before_save_returns_none(monkeypatch, service):
+    with pytest.raises(ModelCacheNotFoundError):
+        await service.request_delete("missing-id")
+    with pytest.raises(ModelCacheNotFoundError):
+        await service.request_delete("missing-id", keep_files=True)
+
+    entry = _make_entry(
+        entry_id="model-cache-req-race",
+        status=ModelCacheEntryStatus.READY,
+        node_progress=[NodeDownloadStatus(node="*", status="ready")],
+    )
+    service._store.create(entry)
+
+    def racing_save(item):
+        service._store.delete(item.id)
+        raise ModelCacheStoreError(f"model cache entry not found: {item.id}")
+
+    monkeypatch.setattr(service._store, "save", racing_save)
+    result = await service.request_delete(entry.id, keep_files=False)
+    assert result is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("raise_job_error", [False, True])
+async def test_provision_delete_handles_concurrent_deletion(monkeypatch, service, raise_job_error):
+    volume = _volume()
+    entry = _make_entry(
+        entry_id="model-cache-pd-race",
+        volume_id=volume.id,
+        status=ModelCacheEntryStatus.DELETING,
+        node_progress=[NodeDownloadStatus(node="*", status="ready")],
+    )
+    service._store.create(entry)
+    monkeypatch.setattr(service_module, "get_or_none_volume", lambda _volume_id: volume)
+
+    async def fake_start_delete(current, *, volume):
+        service._store.delete(current.id)
+        if raise_job_error:
+            raise jobs_module.ModelCacheJobError("delete failed")
+        current.node_progress = [NodeDownloadStatus(node="*", status="downloading")]
+        return current
+
+    monkeypatch.setattr(jobs_module, "start_delete", fake_start_delete)
+    await service.provision_delete(entry.id)
+    assert service._store.get(entry.id) is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("raise_job_error", [False, True])
+async def test_provision_handles_concurrent_deletion_and_deleting_transition(monkeypatch, service, raise_job_error):
+    volume = _volume()
+    monkeypatch.setattr(service_module, "get_or_none_volume", lambda _volume_id: volume)
+
+    # 1) Concurrent deletion during start_download.
+    deleted_entry = _make_entry(
+        entry_id="model-cache-prov-del",
+        volume_id=volume.id,
+        repo_id="org/prov-del",
+        status=ModelCacheEntryStatus.PENDING,
+    )
+    service._store.create(deleted_entry)
+
+    async def start_download_then_delete(current, *, volume, nodes=None):
+        service._store.delete(current.id)
+        if raise_job_error:
+            raise jobs_module.ModelCacheJobError("boom")
+        current.node_progress = [NodeDownloadStatus(node="*", status="downloading")]
+        return current
+
+    monkeypatch.setattr(jobs_module, "start_download", start_download_then_delete)
+    await service.provision(deleted_entry.id)
+    assert service._store.get(deleted_entry.id) is None
+
+    # 2) Concurrent transition to DELETING during start_download must not be clobbered.
+    deleting_entry = _make_entry(
+        entry_id="model-cache-prov-deleting",
+        volume_id=volume.id,
+        repo_id="org/prov-deleting",
+        status=ModelCacheEntryStatus.PENDING,
+    )
+    service._store.create(deleting_entry)
+
+    async def start_download_then_flip_deleting(current, *, volume, nodes=None):
+        stored = service._store.get(current.id)
+        stored.status = ModelCacheEntryStatus.DELETING
+        service._store.save(stored)
+        if raise_job_error:
+            raise jobs_module.ModelCacheJobError("boom")
+        current.node_progress = [NodeDownloadStatus(node="*", status="downloading")]
+        return current
+
+    monkeypatch.setattr(jobs_module, "start_download", start_download_then_flip_deleting)
+    await service.provision(deleting_entry.id)
+    assert service._store.get(deleting_entry.id).status == ModelCacheEntryStatus.DELETING
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("outcome", ["updated", "none", "error"])
+async def test_provision_new_nodes_handles_concurrent_deletion_and_deleting(monkeypatch, service, outcome):
+    volume = _volume()
+    monkeypatch.setattr(service_module, "get_or_none_volume", lambda _volume_id: volume)
+
+    # 1) Concurrent deletion during start_download_for_new_nodes.
+    deleted_entry = _make_entry(
+        entry_id=f"model-cache-pnn-del-{outcome}",
+        volume_id=volume.id,
+        repo_id=f"org/pnn-del-{outcome}",
+        status=ModelCacheEntryStatus.DOWNLOADING,
+        node_progress=[NodeDownloadStatus(node="node-1", status="ready")],
+    )
+    service._store.create(deleted_entry)
+
+    async def start_new_nodes_then_delete(current, *, volume):
+        service._store.delete(current.id)
+        if outcome == "error":
+            raise jobs_module.ModelCacheJobError("boom")
+        if outcome == "none":
+            return None
+        current.node_progress.append(NodeDownloadStatus(node="node-2", status="downloading"))
+        return current
+
+    monkeypatch.setattr(jobs_module, "start_download_for_new_nodes", start_new_nodes_then_delete)
+    await service.provision_new_nodes(deleted_entry.id)
+    assert service._store.get(deleted_entry.id) is None
+
+    # 2) Concurrent DELETING transition must not be clobbered.
+    deleting_entry = _make_entry(
+        entry_id=f"model-cache-pnn-deleting-{outcome}",
+        volume_id=volume.id,
+        repo_id=f"org/pnn-deleting-{outcome}",
+        status=ModelCacheEntryStatus.DOWNLOADING,
+        node_progress=[NodeDownloadStatus(node="node-1", status="ready")],
+    )
+    service._store.create(deleting_entry)
+
+    async def start_new_nodes_then_request_delete(current, *, volume):
+        await service.request_delete(current.id, keep_files=False)
+        if outcome == "error":
+            raise jobs_module.ModelCacheJobError("boom")
+        if outcome == "none":
+            return None
+        current.node_progress.append(NodeDownloadStatus(node="node-2", status="downloading"))
+        return current
+
+    monkeypatch.setattr(jobs_module, "start_download_for_new_nodes", start_new_nodes_then_request_delete)
+    await service.provision_new_nodes(deleting_entry.id)
+    assert service._store.get(deleting_entry.id).status == ModelCacheEntryStatus.DELETING
+
+
+@pytest.mark.asyncio
+async def test_sync_nodes_and_sync_all_nodes_handle_concurrent_deletion(monkeypatch, service):
+    volume = _volume()
+    monkeypatch.setattr(service_module, "get_or_none_volume", lambda _volume_id: volume)
+
+    gone_entry = _make_entry(
+        entry_id="model-cache-sync-gone",
+        volume_id=volume.id,
+        repo_id="org/sync-gone",
+        status=ModelCacheEntryStatus.READY,
+        node_progress=[NodeDownloadStatus(node="node-1", status="ready")],
+    )
+    live_entry = _make_entry(
+        entry_id="model-cache-sync-live",
+        volume_id=volume.id,
+        repo_id="org/sync-live",
+        status=ModelCacheEntryStatus.READY,
+        node_progress=[NodeDownloadStatus(node="node-1", status="ready")],
+    )
+    service._store.create(gone_entry)
+    service._store.create(live_entry)
+
+    async def fake_missing_nodes(current, _volume):
+        if current.id == gone_entry.id:
+            service._store.delete(current.id)
+        return ["node-2"]
+
+    monkeypatch.setattr(jobs_module, "missing_nodes", fake_missing_nodes)
+
+    changed = await service.sync_all_nodes()
+    assert [item.id for item in changed] == [live_entry.id]
+    assert service._store.get(live_entry.id).status == ModelCacheEntryStatus.DOWNLOADING
+
+    # Direct sync_nodes on a concurrently deleted entry raises ModelCacheNotFoundError.
+    direct_gone = _make_entry(
+        entry_id="model-cache-sync-direct",
+        volume_id=volume.id,
+        repo_id="org/sync-direct",
+        status=ModelCacheEntryStatus.READY,
+        node_progress=[NodeDownloadStatus(node="node-1", status="ready")],
+    )
+    service._store.create(direct_gone)
+
+    async def missing_then_delete(current, _volume):
+        service._store.delete(current.id)
+        return ["node-2"]
+
+    monkeypatch.setattr(jobs_module, "missing_nodes", missing_then_delete)
+    with pytest.raises(ModelCacheNotFoundError):
+        await service.sync_nodes(direct_gone.id)
+
+
+@pytest.mark.asyncio
+async def test_real_non_not_found_store_errors_are_reraised(monkeypatch, service):
+    volume = _volume()
+    monkeypatch.setattr(service_module, "get_or_none_volume", lambda _volume_id: volume)
+
+    entry = _make_entry(
+        entry_id="model-cache-real-err",
+        volume_id=volume.id,
+        status=ModelCacheEntryStatus.DOWNLOADING,
+        node_progress=[NodeDownloadStatus(node="*", status="downloading")],
+    )
+    service._store.create(entry)
+
+    def fail_save(_item):
+        raise ModelCacheStoreError("database disk full")
+
+    monkeypatch.setattr(service._store, "save", fail_save)
+
+    async def finish_poll(current, *, volume, action):
+        current.node_progress = [NodeDownloadStatus(node="*", status="ready")]
+        return current
+
+    monkeypatch.setattr(jobs_module, "poll_progress", finish_poll)
+    with pytest.raises(ModelCacheStoreError, match="database disk full"):
+        await service_module._refresh(entry, store=service._store)
+
+    entry_pd = _make_entry(
+        entry_id="model-cache-real-err-pd",
+        volume_id=volume.id,
+        repo_id="org/real-err-pd",
+        status=ModelCacheEntryStatus.DELETING,
+        node_progress=[NodeDownloadStatus(node="*", status="ready")],
+    )
+    service._store.create(entry_pd)
+
+    async def fake_start_delete(current, *, volume):
+        current.node_progress = [NodeDownloadStatus(node="*", status="downloading")]
+        return current
+
+    monkeypatch.setattr(jobs_module, "start_delete", fake_start_delete)
+    with pytest.raises(ModelCacheStoreError, match="database disk full"):
+        await service.provision_delete(entry_pd.id)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("race_phase", ["provision_delete", "wait_until_removed"])
+async def test_delete_entries_for_volume_planned_entry_concurrent_poll_race_e2e(monkeypatch, service, race_phase):
+    """End-to-end simulation of deleting a volume with a planned
+    ``model-cache-<cluster_id>`` entry while a concurrent ``list()``/``get()``
+    poll observes the finished delete Job and removes the store record.
+    """
+    volume = _volume(clusterId="ca37ffce")
+    planned_entry = _make_entry(
+        entry_id="model-cache-ca37ffce",
+        volume_id=volume.id,
+        status=ModelCacheEntryStatus.READY,
+        node_progress=[NodeDownloadStatus(node="*", status="ready")],
+    )
+    service._store.create(planned_entry)
+    monkeypatch.setattr(service_module, "get_or_none_volume", lambda _volume_id: volume)
+    monkeypatch.setattr(service_module, "_DELETE_WAIT_POLL_SECONDS", 0)
+
+    delete_entered_target = asyncio.Event()
+    poll_removed_entry = asyncio.Event()
+
+    async def fake_ensure_delete_started(current, *, volume):
+        return current
+
+    monkeypatch.setattr(jobs_module, "ensure_delete_started", fake_ensure_delete_started)
+
+    if race_phase == "provision_delete":
+
+        async def fake_start_delete(current, *, volume):
+            delete_entered_target.set()
+            await poll_removed_entry.wait()
+            current.node_progress = [NodeDownloadStatus(node="*", status="downloading")]
+            return current
+
+        async def fake_poll_progress(current, *, volume, action):
+            current.node_progress = [NodeDownloadStatus(node="*", status="ready")]
+            return current
+
+        monkeypatch.setattr(jobs_module, "start_delete", fake_start_delete)
+        monkeypatch.setattr(jobs_module, "poll_progress", fake_poll_progress)
+
+        async def concurrent_poll():
+            await delete_entered_target.wait()
+            items = await service.list()
+            assert items == []
+            poll_removed_entry.set()
+
+        await asyncio.gather(
+            service.delete_entries_for_volume(volume.id, keep_files=False),
+            concurrent_poll(),
+        )
+    else:
+
+        async def fake_start_delete(current, *, volume):
+            current.node_progress = [NodeDownloadStatus(node="*", status="downloading")]
+            return current
+
+        poll_calls = {"count": 0}
+
+        async def fake_poll_progress(current, *, volume, action):
+            poll_calls["count"] += 1
+            if poll_calls["count"] == 1:
+                # _wait_until_removed's first get() call pauses here while a
+                # concurrent list()/get() poll completes the deletion.
+                delete_entered_target.set()
+                await poll_removed_entry.wait()
+                return current
+            current.node_progress = [NodeDownloadStatus(node="*", status="ready")]
+            return current
+
+        monkeypatch.setattr(jobs_module, "start_delete", fake_start_delete)
+        monkeypatch.setattr(jobs_module, "poll_progress", fake_poll_progress)
+
+        async def concurrent_poll():
+            await delete_entered_target.wait()
+            with pytest.raises(ModelCacheNotFoundError):
+                await service.get(planned_entry.id)
+            poll_removed_entry.set()
+
+        await asyncio.gather(
+            service.delete_entries_for_volume(volume.id, keep_files=False),
+            concurrent_poll(),
+        )
+
+    assert service._store.get(planned_entry.id) is None
+
+
+@pytest.mark.asyncio
+async def test_void_save_fake_store_compatibility(monkeypatch):
+    class _VoidSaveStore:
+        def __init__(self):
+            self._entries: dict[str, ModelCacheEntry] = {}
+
+        def create(self, item: ModelCacheEntry) -> ModelCacheEntry:
+            self._entries[item.id] = item.model_copy(deep=True)
+            return item
+
+        def get(self, entry_id: str) -> ModelCacheEntry | None:
+            found = self._entries.get(entry_id)
+            return found.model_copy(deep=True) if found is not None else None
+
+        def list(self) -> list[ModelCacheEntry]:
+            return [item.model_copy(deep=True) for item in self._entries.values()]
+
+        def save(self, item: ModelCacheEntry) -> None:
+            self._entries[item.id] = item.model_copy(deep=True)
+
+        def delete(self, entry_id: str) -> None:
+            self._entries.pop(entry_id, None)
+
+    store = _VoidSaveStore()
+    svc = ModelCacheService(store)
+    volume = _volume()
+    monkeypatch.setattr(service_module, "get_or_none_volume", lambda _volume_id: volume)
+
+    # 1) provision() must not abort when store.save() returns None.
+    pending = _make_entry(
+        entry_id="model-cache-void-1",
+        volume_id=volume.id,
+        status=ModelCacheEntryStatus.PENDING,
+    )
+    store.create(pending)
+    start_download_calls = []
+
+    async def fake_start_download(current, *, volume, nodes=None):
+        start_download_calls.append(current.id)
+        current.node_progress = [NodeDownloadStatus(node="*", status="downloading")]
+        return current
+
+    monkeypatch.setattr(jobs_module, "start_download", fake_start_download)
+    await svc.provision(pending.id)
+    assert start_download_calls == [pending.id]
+    assert store.get(pending.id).status == ModelCacheEntryStatus.DOWNLOADING
+
+    # 2) _refresh() via get() must return the updated entry instead of 404.
+    async def fake_poll_progress(current, *, volume, action):
+        current.node_progress = [NodeDownloadStatus(node="*", status="ready")]
+        return current
+
+    monkeypatch.setattr(jobs_module, "poll_progress", fake_poll_progress)
+    refreshed = await svc.get(pending.id)
+    assert refreshed.status == ModelCacheEntryStatus.READY
+
+    # 3) request_delete() must return the DELETING entry instead of None.
+    requested = await svc.request_delete(pending.id, keep_files=False)
+    assert requested is not None
+    assert requested.status == ModelCacheEntryStatus.DELETING
+
+
+@pytest.mark.asyncio
+async def test_provision_new_nodes_none_preserves_concurrent_downloading_nodes(monkeypatch, service):
+    volume = _volume()
+    monkeypatch.setattr(service_module, "get_or_none_volume", lambda _volume_id: volume)
+
+    entry = _make_entry(
+        entry_id="model-cache-pnn-preserve",
+        volume_id=volume.id,
+        status=ModelCacheEntryStatus.DOWNLOADING,
+        node_progress=[NodeDownloadStatus(node="node-1", status="ready")],
+    )
+    service._store.create(entry)
+
+    async def fake_start_new_nodes(current, *, volume):
+        # Simulate another concurrent sync adding node-2 as downloading in the store.
+        latest = service._store.get(current.id)
+        latest.node_progress.append(NodeDownloadStatus(node="node-2", status="downloading"))
+        service._store.save(latest)
+
+    monkeypatch.setattr(jobs_module, "start_download_for_new_nodes", fake_start_new_nodes)
+    await service.provision_new_nodes(entry.id)
+
+    saved = service._store.get(entry.id)
+    assert saved.status == ModelCacheEntryStatus.DOWNLOADING
+    assert [p.node for p in saved.node_progress] == ["node-1", "node-2"]
+    assert saved.node_progress[1].status == "downloading"
+
+
+@pytest.mark.asyncio
+async def test_wait_until_removed_exits_immediately_when_entry_leaves_deleting(monkeypatch, service):
+    volume = _volume()
+    entry = _make_entry(
+        entry_id="model-cache-wait-failed",
+        volume_id=volume.id,
+        status=ModelCacheEntryStatus.DELETING,
+        node_progress=[NodeDownloadStatus(node="*", status="ready")],
+    )
+    service._store.create(entry)
+    monkeypatch.setattr(service_module, "get_or_none_volume", lambda _volume_id: volume)
+
+    async def fake_ensure_delete_started(current, *, volume):
+        raise jobs_module.ModelCacheJobError("kubectl failed")
+
+    monkeypatch.setattr(jobs_module, "ensure_delete_started", fake_ensure_delete_started)
+
+    sleep_calls = []
+
+    async def fail_if_slept(seconds):
+        sleep_calls.append(seconds)
+        raise AssertionError("_wait_until_removed should not sleep once status leaves DELETING")
+
+    monkeypatch.setattr(service_module.asyncio, "sleep", fail_if_slept)
+
+    await service._wait_until_removed(entry.id)
+    assert sleep_calls == []
+    assert service._store.get(entry.id).status == ModelCacheEntryStatus.FAILED
