@@ -564,7 +564,13 @@ async def list_deployment_runtime_classes(
     ]
     if capabilities.get("restricted"):
         warnings.append(
-            "RuntimeClass discovery is restricted for this kubeconfig; using node-default or manual selection."
+            "RuntimeClass discovery is restricted for this kubeconfig (403 Forbidden); "
+            "auto mode uses the unverified profile suggestion when defined, or use node-default or manual selection."
+        )
+    elif capabilities.get("nodes_restricted"):
+        warnings.append(
+            "Node discovery is restricted for this kubeconfig (403 Forbidden); "
+            "matching nodes for RuntimeClass placement could not be verified."
         )
     return {
         "items": items,

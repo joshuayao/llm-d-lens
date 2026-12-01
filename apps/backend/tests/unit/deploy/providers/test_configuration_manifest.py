@@ -1642,3 +1642,108 @@ def test_manifest_baseline_endpoint_port_resolution_and_ranking():
         )
         == "http://pd-baseline.ns.svc.cluster.local:8000"
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "accelerator,resources,existing,policy,capabilities,expected",
+    [
+        (
+            "nvidia",
+            {"limits": {"nvidia.com/gpu": "1"}},
+            None,
+            {"mode": "auto"},
+            {"items": [{"metadata": {"name": "nvidia"}}], "nodes": [{"metadata": {"name": "gpu-1"}}]},
+            "nvidia",
+        ),
+        (
+            "nvidia",
+            {"limits": {"nvidia.com/gpu": "1"}},
+            None,
+            {"mode": "auto"},
+            {"items": [], "nodes": [{"metadata": {"name": "gpu-1"}}]},
+            None,
+        ),
+        (
+            "nvidia",
+            {"limits": {"nvidia.com/gpu": "1"}},
+            None,
+            {"mode": "auto"},
+            {"items": [], "nodes": [], "restricted": True},
+            "nvidia",
+        ),
+        (
+            "nvidia",
+            {"claims": [{"name": "gpu"}]},
+            None,
+            {"mode": "auto"},
+            {"items": [], "nodes": [], "restricted": True},
+            None,
+        ),
+        (
+            "intel-xpu",
+            {"limits": {"gpu.intel.com/i915": "1"}},
+            None,
+            {"mode": "auto"},
+            {"items": [], "nodes": [], "restricted": True},
+            None,
+        ),
+        (
+            "nvidia",
+            {"limits": {"nvidia.com/gpu": "1"}},
+            "custom-rc",
+            {"mode": "auto"},
+            {"items": [], "nodes": [], "restricted": True},
+            "custom-rc",
+        ),
+        (
+            "nvidia",
+            {"limits": {"nvidia.com/gpu": "1"}},
+            None,
+            {"mode": "named", "name": "manual-rc"},
+            {"items": [], "nodes": [], "restricted": True},
+            "manual-rc",
+        ),
+        (
+            "nvidia",
+            {"limits": {"nvidia.com/gpu": "1"}},
+            "nvidia",
+            {"mode": "node-default"},
+            {"items": [], "nodes": [], "restricted": True},
+            None,
+        ),
+    ],
+)
+async def test_configuration_manifest_adapter_applies_runtime_class_under_restricted_discovery(
+    monkeypatch, tmp_path, accelerator, resources, existing, policy, capabilities, expected
+):
+    manifest = yaml.safe_dump(
+        {
+            "kind": "Pod",
+            "spec": {
+                **({"runtimeClassName": existing} if existing else {}),
+                "containers": [{"name": "modelserver", "resources": resources}],
+            },
+        }
+    )
+    source = tmp_path / "source.yaml"
+    source.write_text(manifest, encoding="utf-8")
+    delegate = SimpleNamespace(
+        _accelerator=accelerator,
+        render=AsyncMock(
+            return_value=GuideDeploymentArtifact(
+                guide_id="baseline-vllm",
+                artifact_hash="source",
+                manifest_ref=str(source),
+                manifest_checksum="sha256:source",
+            )
+        ),
+    )
+    monkeypatch.setattr(configuration_manifest, "discover_runtime_classes", AsyncMock(return_value=capabilities))
+    adapter = ConfigurationManifestAdapter(delegate, _Runner(), "llmd-", 5, tmp_path / "output")
+    artifact = await adapter.render(
+        GuideDefinition("baseline-vllm", "source", "hash", "stable"),
+        {"_runtime_class_policy": policy, "_cluster_id": "cluster-a"},
+    )
+    rendered = yaml.safe_load(Path(artifact.manifest_ref).read_text(encoding="utf-8"))
+    assert rendered["spec"].get("runtimeClassName") == expected

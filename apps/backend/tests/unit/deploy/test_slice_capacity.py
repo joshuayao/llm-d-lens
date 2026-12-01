@@ -210,3 +210,39 @@ def test_redact_kubectl_error_strips_tokens_secrets_and_kubeconfig_paths():
     assert "Bearer [REDACTED]" in redacted
     assert "--kubeconfig=[REDACTED]" in redacted
     assert "[KUBECONFIG_PATH]" in redacted
+
+
+def test_synthetic_inventory_from_prometheus_nvidia_skyocean_allocatable_and_allocated():
+    from llm_d_lens.cluster.service import PrometheusNodeInventory
+    from llm_d_lens.deploy.slice_capacity import free_node_capacity, synthetic_inventory_from_prometheus
+
+    inv = PrometheusNodeInventory(
+        reachable=True,
+        all_nodes=[
+            {
+                "name": "skyocean",
+                "role": "worker",
+                "ready": True,
+                "schedulingDisabled": False,
+                "cpu": 128,
+                "memoryBytes": 512 * 1024**3,
+                "gpuByProfile": {"nvidia": 8},
+                "gpuModelsByProfile": {"nvidia": ["NVIDIA H100 80GB HBM3"]},
+            }
+        ],
+        allocatable_by_node={
+            "skyocean": {"cpu": 124, "memoryBytes": 500 * 1024**3, "gpuByProfile": {"nvidia": 8}},
+        },
+        allocated_gpu_by_node={"skyocean": 2},
+    )
+
+    nodes, pods = synthetic_inventory_from_prometheus(inv)
+    assert len(nodes) == 1
+    assert nodes[0]["metadata"]["name"] == "skyocean"
+    assert nodes[0]["status"]["allocatable"]["nvidia.com/gpu"] == "8"
+    assert len(pods) == 1
+    assert pods[0]["spec"]["nodeName"] == "skyocean"
+    assert pods[0]["spec"]["containers"][0]["resources"]["requests"] == {"nvidia.com/gpu": "2"}
+
+    free, _labels = free_node_capacity(nodes, pods)
+    assert free["skyocean"]["nvidia.com/gpu"] == 6.0

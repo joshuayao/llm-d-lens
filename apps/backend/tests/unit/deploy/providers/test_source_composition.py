@@ -441,3 +441,88 @@ def test_configuration_render_accepts_readonly_source_snapshot(monkeypatch):
         result.deployable_configuration.content["officialGuide"]["renderedManifest"]
         == value["officialGuide"]["renderedManifest"]
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "accelerator,resources,capabilities,expected",
+    [
+        (
+            "nvidia",
+            {"limits": {"nvidia.com/gpu": "1"}},
+            {"items": [], "nodes": [], "restricted": True},
+            "nvidia",
+        ),
+        (
+            "nvidia",
+            {"limits": {"nvidia.com/gpu": "1"}},
+            {"items": [], "nodes": [{"metadata": {"name": "gpu-1"}}]},
+            None,
+        ),
+        (
+            "nvidia",
+            {"limits": {"nvidia.com/gpu": "1"}},
+            {"items": [{"metadata": {"name": "nvidia"}}], "nodes": [{"metadata": {"name": "gpu-1"}}]},
+            "nvidia",
+        ),
+        (
+            "nvidia",
+            {"claims": [{"name": "gpu"}]},
+            {"items": [], "nodes": [], "restricted": True},
+            None,
+        ),
+        (
+            "intel-xpu",
+            {"limits": {"gpu.intel.com/i915": "1"}},
+            {"items": [], "nodes": [], "restricted": True},
+            None,
+        ),
+    ],
+)
+async def test_source_composition_render_applies_runtime_class_on_restricted_cluster(
+    monkeypatch, tmp_path, accelerator, resources, capabilities, expected
+):
+    from pathlib import Path
+
+    import llm_d_lens.deploy.providers.configuration_manifest as module
+
+    monkeypatch.setattr(module, "configured_target_node", lambda: None)
+    monkeypatch.setattr(module, "instrument_manifest", lambda artifact, _: artifact)
+    monkeypatch.setattr(module, "register_artifacts", lambda *args, **kwargs: None)
+    monkeypatch.setattr(module, "discover_runtime_classes", AsyncMock(return_value=capabilities))
+
+    model_doc = _deployment(
+        volumes=[{"name": "cache", "persistentVolumeClaim": {"claimName": "cache-pvc"}}],
+        mounts=[{"name": "cache", "mountPath": "/model-cache", "readOnly": True}],
+    )
+    model_doc["spec"]["template"]["spec"]["containers"][0]["resources"] = resources
+    router_docs = router_documents()
+    for doc in router_docs:
+        doc["metadata"].pop("namespace", None)
+    manifest_text = _manifest(model_doc) + "\n---\n" + yaml.safe_dump_all(router_docs, sort_keys=False)
+
+    value = content()
+    value["officialGuide"]["source"]["accelerator"] = accelerator
+    value["officialGuide"]["renderedManifest"] = manifest_text
+    value["officialGuide"]["manifestChecksum"] = text_checksum(manifest_text)
+    value["_deployment_namespace"] = "llmd-owned"
+    value["_cluster_id"] = "cluster-1"
+    value["_runtime_class_policy"] = {"mode": "auto"}
+
+    adapter = SourceCompositionAdapter(AsyncMock(), "llmd-", 30, output_root=tmp_path)
+    artifact = await adapter.render(adapter.discover(), value)
+    manifest_path = Path(artifact.manifest_ref)
+    assert manifest_path.name == "source-router-scoped.yaml"
+    rendered_docs = list(yaml.safe_load_all(manifest_path.read_text(encoding="utf-8")))
+    model_rendered = next(
+        doc for doc in rendered_docs if doc["kind"] == "Deployment" and doc["metadata"]["name"] == "guide-decode"
+    )
+    router_rendered = next(
+        doc for doc in rendered_docs if doc["kind"] == "Deployment" and doc["metadata"]["name"] == "router-epp"
+    )
+    assert model_rendered["spec"]["template"]["spec"].get("runtimeClassName") == expected
+    assert "runtimeClassName" not in router_rendered["spec"]["template"]["spec"]
+    if expected and capabilities.get("restricted"):
+        assert any(
+            "restricted" in warning.lower() for warning in artifact.deployment_contract["runtimeClass"]["warnings"]
+        )

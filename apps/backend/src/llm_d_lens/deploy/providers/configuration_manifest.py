@@ -826,6 +826,7 @@ class ConfigurationManifestAdapter:
                 capabilities,
                 accelerator=overrides.get("hardware_profile")
                 or source.get("accelerator")
+                or overrides.get("accelerator")
                 or getattr(self._delegate, "_accelerator", None)
                 or getattr(getattr(self._delegate, "_policy", None), "accelerator", None),
             )

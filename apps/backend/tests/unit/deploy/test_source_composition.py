@@ -2613,3 +2613,221 @@ def test_apply_cluster_static_tolerations_supports_dra_profiles_and_cp_plus_gpu_
 
     for dep in (dra_docs[0], dra_docs[2], epp):
         assert dep["spec"]["template"]["spec"]["tolerations"] == [intel_tol]
+
+
+def test_check_target_403_and_prometheus_unavailable_degrades_gracefully_for_gpu_and_constrained_workloads(monkeypatch):
+    from llm_d_lens.cluster.service import PrometheusNodeInventory
+    from llm_d_lens.deploy import slice_capacity
+
+    async def session(*_):
+        return SimpleNamespace(server_id="fixture")
+
+    async def kubectl_403(args, **kwargs):
+        return SimpleNamespace(ok=False, stdout="", stderr="Error from server (Forbidden): is forbidden")
+
+    unreachable_inv = PrometheusNodeInventory(reachable=False)
+    monkeypatch.setattr(composition, "validate_planning_session", session)
+    monkeypatch.setattr(composition, "run_kubectl", kubectl_403)
+    monkeypatch.setattr(
+        slice_capacity, "fetch_prometheus_node_inventory", lambda _cid: asyncio.sleep(0, result=unreachable_inv)
+    )
+
+    body = {"clusterId": "fixture", "clusterSessionId": "session"}
+
+    # Unconstrained NVIDIA GPU demand -> succeeds with available=None, level="unverified".
+    unconstrained = [workload(replicas=1)]
+    unconstrained[0]["spec"]["template"]["spec"]["containers"][0]["resources"] = {"limits": {"nvidia.com/gpu": 2}}
+    result = asyncio.run(composition.check_target(None, body, unconstrained))
+    assert result["demand"] == {"nvidia.com/gpu": 2.0}
+    assert result["available"] is None
+    assert result["level"] == "unverified"
+    assert any("403" in w and "Prometheus" in w and "Kubernetes" in w for w in result["warnings"])
+    assert any("unverified" in note.lower() for note in result["unmodeled"])
+    assert len(result["unmodeled"]) == len(dict.fromkeys(result["unmodeled"]))
+
+    # Constrained Deployment (nodeSelector) -> succeeds via placement_preflight(complete=False).
+    constrained = deepcopy(unconstrained)
+    constrained[0]["spec"]["template"]["spec"]["nodeSelector"] = {"nvidia.com/gpu.product": "NVIDIA-H100"}
+    constrained_result = asyncio.run(composition.check_target(None, body, constrained))
+    assert constrained_result["available"] is None
+    assert constrained_result["level"] == "unverified"
+    assert "Cluster inventory is incomplete or inaccessible" in constrained_result["unmodeled"]
+    assert any("unverified" in note.lower() for note in constrained_result["unmodeled"])
+    assert len(constrained_result["unmodeled"]) == len(dict.fromkeys(constrained_result["unmodeled"]))
+
+    # Constrained DisaggregatedSet -> also succeeds with complete=False unmodeled note.
+    disagg = [
+        {
+            "apiVersion": "llm-d.ai/v1alpha1",
+            "kind": "DisaggregatedSet",
+            "metadata": {"name": "disagg", "namespace": "cache"},
+            "spec": {
+                "slices": 1,
+                "roles": [
+                    {
+                        "name": "decode",
+                        "spec": {
+                            "replicas": 1,
+                            "leaderWorkerTemplate": {
+                                "size": 1,
+                                "workerTemplate": {
+                                    "spec": {
+                                        "containers": [
+                                            {"name": "modelserver", "resources": {"limits": {"nvidia.com/gpu": 2}}}
+                                        ]
+                                    }
+                                },
+                            },
+                        },
+                    }
+                ],
+            },
+        }
+    ]
+    disagg_result = asyncio.run(composition.check_target(None, body, disagg))
+    assert disagg_result["demand"] == {"nvidia.com/gpu": 2.0}
+    assert disagg_result["available"] is None
+    assert disagg_result["level"] == "unverified"
+    assert "Cluster inventory is incomplete or inaccessible" in disagg_result["unmodeled"]
+
+
+@pytest.mark.parametrize(
+    "overview_case",
+    ["raises", "empty", "ambiguous", "missing_usable_gpu", "insufficient_usable_gpu"],
+)
+def test_check_target_403_and_prometheus_unavailable_degrades_cleanly_for_dra(monkeypatch, overview_case):
+    from llm_d_lens.cluster.service import PrometheusNodeInventory
+    from llm_d_lens.deploy import slice_capacity
+
+    parsed = dra_workloads()
+    body = {"clusterId": "fixture", "clusterSessionId": "session"}
+
+    async def session(*_):
+        return SimpleNamespace(server_id="fixture")
+
+    async def kubectl_403(args, **kwargs):
+        return SimpleNamespace(ok=False, stdout="", stderr="Error from server (Forbidden): is forbidden")
+
+    async def overview(_):
+        if overview_case == "raises":
+            raise RuntimeError("overview unavailable")
+        if overview_case == "empty":
+            return {"hardware": {}}
+        if overview_case == "ambiguous":
+            return {
+                "hardware": {
+                    "accelerators": [{"id": "intel-xpu", "gpuCount": 4}, {"id": "nvidia", "gpuCount": 2}],
+                    "usableGpuCount": 4,
+                }
+            }
+        if overview_case == "insufficient_usable_gpu":
+            return {"hardware": {"accelerators": [{"id": "intel-xpu", "gpuCount": 4}], "usableGpuCount": 1}}
+        return {"hardware": {"accelerators": [{"id": "intel-xpu", "gpuCount": 4}], "usableGpuCount": None}}
+
+    unreachable_inv = PrometheusNodeInventory(reachable=False)
+    monkeypatch.setattr(composition, "validate_planning_session", session)
+    monkeypatch.setattr(composition, "run_kubectl", kubectl_403)
+    monkeypatch.setattr(
+        slice_capacity, "fetch_prometheus_node_inventory", lambda _cid: asyncio.sleep(0, result=unreachable_inv)
+    )
+    monkeypatch.setattr("llm_d_lens.cluster.registry.require_cluster", lambda _: SimpleNamespace(id="fixture"))
+    monkeypatch.setattr("llm_d_lens.cluster.service.build_overview", overview)
+
+    result = asyncio.run(composition.check_target(None, body, parsed))
+    assert result["demand"] == {"dra:intel-xpu": 2}
+    assert result["available"] is None
+    assert result["level"] == "unverified"
+    assert "DRA allocation" in result["unmodeled"]
+    assert any("unverified" in note.lower() for note in result["unmodeled"])
+    assert any("403" in w and "Prometheus" in w for w in result["warnings"])
+
+    # When inventory_source != "unavailable", strict DRA verification remains enforced.
+    async def kubectl_ok(args, **kwargs):
+        return SimpleNamespace(ok=True, stdout='{"items": []}')
+
+    monkeypatch.setattr(composition, "run_kubectl", kubectl_ok)
+    with pytest.raises((GuideError, RuntimeError)):
+        asyncio.run(composition.check_target(None, body, parsed))
+
+
+def test_check_target_403_fallback_regressions_401_502_insufficient_gpus_and_budget(monkeypatch):
+    from llm_d_lens.cluster.service import PrometheusNodeInventory
+    from llm_d_lens.deploy import slice_capacity
+
+    parsed = [workload(replicas=1)]
+    parsed[0]["spec"]["template"]["spec"]["containers"][0]["resources"] = {"limits": {"nvidia.com/gpu": 2}}
+    body = {"clusterId": "fixture", "clusterSessionId": "session"}
+
+    async def session(*_):
+        return SimpleNamespace(server_id="fixture")
+
+    monkeypatch.setattr(composition, "validate_planning_session", session)
+
+    # 401 still raises 401.
+    async def kubectl_401(args, **kwargs):
+        return SimpleNamespace(ok=False, stdout="", stderr="error: You must be logged in to the server (Unauthorized)")
+
+    monkeypatch.setattr(composition, "run_kubectl", kubectl_401)
+    with pytest.raises(GuideError) as exc_401:
+        asyncio.run(composition.check_target(None, body, parsed))
+    assert exc_401.value.status == 401
+
+    # Non-403 failure (e.g. API server unreachable) still raises 502.
+    async def kubectl_502(args, **kwargs):
+        return SimpleNamespace(ok=False, stdout="", stderr="Unable to connect to the server: dial tcp: i/o timeout")
+
+    monkeypatch.setattr(composition, "run_kubectl", kubectl_502)
+    with pytest.raises(GuideError) as exc_502:
+        asyncio.run(composition.check_target(None, body, parsed))
+    assert exc_502.value.status == 502
+
+    # Mixed 403 on nodes + 502 on pods must NOT mask the 502 as a 403 fallback.
+    async def kubectl_nodes_403_pods_502(args, **kwargs):
+        if args[1] == "nodes":
+            return SimpleNamespace(ok=False, stdout="", stderr="Error from server (Forbidden): is forbidden")
+        return SimpleNamespace(ok=False, stdout="", stderr="Unable to connect to the server: dial tcp: i/o timeout")
+
+    monkeypatch.setattr(composition, "run_kubectl", kubectl_nodes_403_pods_502)
+    with pytest.raises(GuideError) as exc_mixed:
+        asyncio.run(composition.check_target(None, body, parsed))
+    assert exc_mixed.value.status == 502
+
+    # Reachable Prometheus with insufficient GPUs still raises GuideError.
+    insufficient_inv = PrometheusNodeInventory(
+        reachable=True,
+        all_nodes=[
+            {
+                "name": "gpu-1",
+                "role": "worker",
+                "ready": True,
+                "schedulingDisabled": False,
+                "cpu": 16,
+                "memoryBytes": 64 * 1024 * 1024 * 1024,
+                "gpuByProfile": {"nvidia": 2},
+                "gpuModelsByProfile": {"nvidia": ["NVIDIA-H100"]},
+            }
+        ],
+        allocatable_by_node={
+            "gpu-1": {"cpu": 16, "memoryBytes": 64 * 1024 * 1024 * 1024, "gpuByProfile": {"nvidia": 2}}
+        },
+        allocated_gpu_by_node={"gpu-1": 1},
+    )
+
+    async def kubectl_403(args, **kwargs):
+        return SimpleNamespace(ok=False, stdout="", stderr="Error from server (Forbidden): is forbidden")
+
+    monkeypatch.setattr(composition, "run_kubectl", kubectl_403)
+    monkeypatch.setattr(
+        slice_capacity, "fetch_prometheus_node_inventory", lambda _cid: asyncio.sleep(0, result=insufficient_inv)
+    )
+    with pytest.raises(GuideError, match="only 1 currently available"):
+        asyncio.run(composition.check_target(None, body, parsed))
+
+    # maxDevices budget violation still raises GuideError even under 403 + Prometheus unavailable.
+    unreachable_inv = PrometheusNodeInventory(reachable=False)
+    monkeypatch.setattr(
+        slice_capacity, "fetch_prometheus_node_inventory", lambda _cid: asyncio.sleep(0, result=unreachable_inv)
+    )
+    budget_body = {**body, "deploymentIntent": {"maxDevices": 1}}
+    with pytest.raises(GuideError, match="above the budget"):
+        asyncio.run(composition.check_target(None, budget_body, parsed))

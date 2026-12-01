@@ -1384,13 +1384,15 @@ async def check_target(
         if not response.ok and is_unauthorized_result(response):
             raise GuideError("Cluster kubeconfig is unauthorized (401).", 401)
     inventory_source = "kubernetes"
-    if not nodes.ok or not pods.ok:
-        if (not nodes.ok and is_forbidden_result(nodes)) or (not pods.ok and is_forbidden_result(pods)):
+    failing = [response for response in (nodes, pods) if not response.ok]
+    if failing:
+        if all(is_forbidden_result(response) for response in failing):
             try:
                 node_items, pod_items = await prometheus_inventory_nodes_and_pods(session.server_id)
-            except ClusterInventoryForbiddenError as error:
-                raise GuideError("Could not verify current cluster device availability.", 403) from error
-            inventory_source = "prometheus"
+                inventory_source = "prometheus"
+            except ClusterInventoryForbiddenError:
+                inventory_source = "unavailable"
+                node_items, pod_items = [], []
         else:
             raise GuideError("Could not verify current cluster device availability.", 502)
     else:
@@ -1411,7 +1413,13 @@ async def check_target(
     if constrained:
         from .placement_preflight import placement_preflight
 
-        placement = placement_preflight(parsed, node_items, pod_items, inventory_source=inventory_source)
+        placement = placement_preflight(
+            parsed,
+            node_items,
+            pod_items,
+            complete=inventory_source != "unavailable",
+            inventory_source=inventory_source,
+        )
         if placement["status"] == "fail":
             raise GuideError(
                 "Placement validation failed: " + "; ".join(item["message"] for item in placement["errors"])
@@ -1423,6 +1431,16 @@ async def check_target(
         unmodeled.extend(placement.get("unmodeled") or [])
     if inventory_source == "prometheus" and not any("prometheus" in note.lower() for note in unmodeled):
         unmodeled.append("Node capacity derived from Prometheus metrics (cluster-wide Kubernetes read restricted).")
+    elif inventory_source == "unavailable":
+        warnings.append(
+            "Cluster-wide node and device availability could not be verified because Kubernetes node/pod "
+            "listing is restricted (403) and Prometheus metrics are unavailable; scheduling capacity will "
+            "be enforced by Kubernetes at deploy time."
+        )
+        unmodeled.append(
+            "Cluster-wide device availability unverified "
+            "(Kubernetes node/pod listing restricted and Prometheus unavailable)."
+        )
     for node in node_items:
         if node.get("spec", {}).get("unschedulable") or not any(
             condition.get("type") == "Ready" and condition.get("status") == "True"
@@ -1438,11 +1456,11 @@ async def check_target(
                 available[key] -= value
     dra_profiles = {key.removeprefix("dra:") for key in demand if key.startswith("dra:")}
     overview: dict | None = None
-    if dra_profiles or forbidden_device_classes:
+    if (dra_profiles and inventory_source != "unavailable") or forbidden_device_classes:
         from llm_d_lens.cluster import registry
         from llm_d_lens.cluster.service import build_overview
 
-        if dra_profiles:
+        if dra_profiles and inventory_source != "unavailable":
             overview = await build_overview(registry.require_cluster(session.server_id))
         else:
             try:
@@ -1453,7 +1471,7 @@ async def check_target(
     hardware = (overview or {}).get("hardware") or {}
     detected = {item["id"] for item in hardware.get("accelerators", []) if (item.get("gpuCount") or 0) > 0}
     dra_verified = False
-    if dra_profiles:
+    if dra_profiles and inventory_source != "unavailable":
         if len(dra_profiles) != 1 or detected != dra_profiles:
             raise GuideError("DRA availability requires an unambiguous matching cluster hardware profile.")
         profile_id = next(iter(dra_profiles))
@@ -1478,16 +1496,19 @@ async def check_target(
             warnings.append(f"Could not verify external DeviceClass/{dc_name} (403 Forbidden).")
     if dra_verified and _all_dra_claims_verified(parsed, device_class_to_profile, dra_profiles):
         unmodeled = [item for item in unmodeled if item != "DRA allocation"]
+    elif dra_profiles:
+        unmodeled.append("DRA allocation")
     unmodeled = list(dict.fromkeys(unmodeled))
-    for key, count in demand.items():
-        if count > available[key]:
-            raise GuideError(f"{key}: requires {count:g}; only {max(0, available[key]):g} currently available.")
+    if inventory_source != "unavailable":
+        for key, count in demand.items():
+            if count > available[key]:
+                raise GuideError(f"{key}: requires {count:g}; only {max(0, available[key]):g} currently available.")
     return {
         "demand": demand,
-        "available": dict(available),
+        "available": None if inventory_source == "unavailable" else dict(available),
         "warnings": warnings,
         "unmodeled": unmodeled,
-        "level": "device-count",
+        "level": "unverified" if inventory_source == "unavailable" else "device-count",
     }
 
 

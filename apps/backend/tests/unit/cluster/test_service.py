@@ -5437,3 +5437,141 @@ async def test_fetch_prometheus_node_inventory_queries_unfiltered_taints_and_pre
     assert node["pressureConditions"] == ["DiskPressure"]
     assert node["blockingTaints"] == [{"key": "dedicated", "value": "llm", "effect": "NoExecute"}]
     assert node["schedulable"] is False
+
+
+def test_resolve_ksm_node_and_sample_node_case_insensitive_nvidia_dcgm():
+    from llm_d_lens.hardware.registry import get_profile
+
+    assert service._resolve_ksm_node("SkyOcean", {"skyocean"}) == "skyocean"
+    assert service._resolve_ksm_node("SkyOcean.corp.local", {"skyocean"}) == "skyocean"
+    assert service._resolve_ksm_node("SkyOcean", {"skyocean.corp.local"}) == "skyocean.corp.local"
+    # Exact match takes priority over case-insensitive / short-name matches
+    assert service._resolve_ksm_node("skyocean", {"skyocean", "skyocean.corp.local"}) == "skyocean"
+    assert service._resolve_ksm_node("SkyOcean", {"skyocean", "skyocean.corp.local"}) == "skyocean"
+    # Ambiguous matches return ""
+    assert service._resolve_ksm_node("SkyOcean", {"skyocean.zone1", "skyocean.zone2"}) == ""
+    assert service._resolve_ksm_node("SKYOCEAN", {"SkyOcean", "skyocean"}) == ""
+    assert service._resolve_ksm_node("a.ZONE1", {"a.zone1", "A.zone1"}) == ""
+
+    nvidia_profile = get_profile("nvidia")
+    known = {"skyocean"}
+    for key in ("Hostname", "hostname", "HOSTNAME", "HostName"):
+        assert (
+            service._resolve_sample_node(
+                {key: "SkyOcean", "gpu": "0", "UUID": "GPU-0"},
+                profile=nvidia_profile,
+                known_nodes=known,
+            )
+            == "skyocean"
+        )
+    assert (
+        service._resolve_sample_node(
+            {"HOSTNAME": "SkyOcean.corp.local", "gpu": "0"},
+            profile=nvidia_profile,
+            known_nodes=known,
+        )
+        == "skyocean"
+    )
+
+
+def test_synthesize_nodes_from_prometheus_nvidia_case_insensitive_dcgm_and_ksm_resources():
+    inv = service.synthesize_nodes_from_prometheus(
+        kube_node_info=[{"metric": {"node": "skyocean"}, "value": [1, "1"]}],
+        kube_node_ready=[{"metric": {"node": "skyocean", "condition": "Ready", "status": "true"}, "value": [1, "1"]}],
+        kube_node_capacity=[
+            {"metric": {"node": "skyocean", "resource": "cpu"}, "value": [1, "128"]},
+            {"metric": {"node": "skyocean", "resource": "memory"}, "value": [1, str(512 * 1024**3)]},
+        ],
+        kube_node_allocatable=[
+            {"metric": {"node": "skyocean", "resource": "cpu"}, "value": [1, "124"]},
+            {"metric": {"node": "skyocean", "resource": "memory"}, "value": [1, str(500 * 1024**3)]},
+        ],
+        device_samples_by_profile={
+            "nvidia": {
+                "utilization": [
+                    {
+                        "metric": {
+                            "Hostname": "SkyOcean",
+                            "gpu": str(i),
+                            "UUID": f"GPU-uuid-{i}",
+                            "pci_bus_id": f"00000000:1{i}:00.0",
+                            "modelName": "NVIDIA H100 80GB HBM3",
+                        },
+                        "value": [1, str(10 + i)],
+                    }
+                    for i in range(4)
+                ]
+            }
+        },
+    )
+
+    assert len(inv.nodes) == 1
+    node = inv.nodes[0]
+    assert node["name"] == "skyocean"
+    assert node["gpuCount"] == 4
+    assert node["gpuByProfile"] == {"nvidia": 4}
+    assert node["gpuModelsByProfile"] == {"nvidia": ["NVIDIA H100 80GB HBM3"]}
+    assert inv.allocatable_by_node["skyocean"]["gpuByProfile"] == {"nvidia": 4}
+    assert len(node["gpus"]) == 4
+
+
+@pytest.mark.asyncio
+async def test_fetch_prometheus_node_inventory_nvidia_ksm_sanitized_and_raw_resources(monkeypatch):
+    import re
+
+    pod_regex = service._ksm_pod_gpu_resource_regex()
+    assert re.fullmatch(pod_regex, "nvidia_com_gpu")
+    assert re.fullmatch(pod_regex, "nvidia.com/gpu")
+
+    for resource_name in ("nvidia_com_gpu", "nvidia.com/gpu"):
+
+        def handler(request: httpx.Request, *, _res: str = resource_name) -> httpx.Response:
+            if request.url.path == "/-/ready":
+                return httpx.Response(200, text="Ready\n")
+            if request.url.path == "/api/v1/query":
+                q = request.url.params.get("query", "")
+                data: list[dict[str, object]] = []
+                if q in {"kube_node_info", 'kube_node_status_condition{condition="Ready",status="true"}'}:
+                    data = [{"metric": {"node": "skyocean"}, "value": [1, "1"]}]
+                elif q == "kube_node_status_capacity":
+                    data = [{"metric": {"node": "skyocean", "resource": _res}, "value": [1, "8"]}]
+                elif q == "kube_node_status_allocatable":
+                    data = [{"metric": {"node": "skyocean", "resource": _res}, "value": [1, "6"]}]
+                elif "kube_pod_container_resource_requests" in q:
+                    assert re.search(r"nvidia\\\\\.com/gpu", q)
+                    assert "nvidia_com_gpu" in q
+                    data = [{"metric": {"node": "SkyOcean", "resource": _res}, "value": [1, "2"]}]
+                elif q == "DCGM_FI_DEV_GPU_UTIL":
+                    data = [
+                        {
+                            "metric": {
+                                "Hostname": "SkyOcean.corp.local",
+                                "gpu": str(i),
+                                "UUID": f"GPU-{i}",
+                                "pci_bus_id": f"0000:1{i}:00.0",
+                                "modelName": "NVIDIA H100 80GB HBM3",
+                            },
+                            "value": [1, "25"],
+                        }
+                        for i in range(4)
+                    ]
+                return httpx.Response(200, json={"status": "success", "data": {"result": data}})
+            return httpx.Response(404)
+
+        endpoint = service._make_prometheus_endpoint("http://10.0.0.5:30900", "node_port")
+        monkeypatch.setattr(
+            service,
+            "_create_prometheus_client",
+            lambda ep, timeout=5.0, _h=handler: httpx.AsyncClient(
+                base_url=ep.base_url, transport=httpx.MockTransport(_h), timeout=timeout
+            ),
+        )
+
+        inv = await service.fetch_prometheus_node_inventory("c-nv", endpoint=endpoint)
+        assert inv.reachable is True
+        assert inv.nodes[0]["gpuByProfile"] == {"nvidia": 8}
+        assert inv.nodes[0]["gpuModelsByProfile"] == {"nvidia": ["NVIDIA H100 80GB HBM3"]}
+        assert len(inv.gpu_devices) == 4
+        assert inv.allocatable_by_node["skyocean"]["gpuByProfile"] == {"nvidia": 6}
+        assert inv.allocated_gpu_by_node == {"skyocean": 2}
+        assert inv.allocated_gpu_count == 2

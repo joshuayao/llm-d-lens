@@ -1501,3 +1501,93 @@ async def test_client_namespace_policy_exact_stripped_and_multi_case_active_exec
     with pytest.raises(ValueError, match="already used by an active deployment"):
         await prepared_plans.consume(manager, multi_req)
     manager._schedule_run.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_prepared_plan_and_placement_preflight_accept_runtime_class_on_403(monkeypatch):
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    import yaml
+
+    from llm_d_lens.deploy import prepared_plans
+    from llm_d_lens.deploy.placement_preflight import placement_preflight
+    from llm_d_lens.deploy.slice_capacity import ClusterInventoryForbiddenError
+
+    manifest = yaml.safe_dump(
+        {
+            "apiVersion": "apps/v1",
+            "kind": "Deployment",
+            "metadata": {"name": "model"},
+            "spec": {
+                "replicas": 1,
+                "template": {
+                    "spec": {
+                        "runtimeClassName": "nvidia",
+                        "containers": [{"name": "modelserver", "resources": {"limits": {"nvidia.com/gpu": "1"}}}],
+                    }
+                },
+            },
+        }
+    )
+    node = {
+        "metadata": {"name": "gpu-1"},
+        "status": {
+            "conditions": [{"type": "Ready", "status": "True"}],
+            "allocatable": {"cpu": "16", "memory": "64Gi", "nvidia.com/gpu": "4", "pods": "100"},
+        },
+    }
+    docs = list(yaml.safe_load_all(manifest))
+
+    # Direct placement_preflight accepts runtimeClassName="nvidia" when runtime_classes is None (403)
+    direct_403 = placement_preflight(docs, [node], [], runtime_classes=None)
+    assert direct_403["errors"] == []
+    assert direct_403["status"] == "pass"
+    assert "RuntimeClass scheduling and overhead" in direct_403["unmodeled"]
+
+    # Unrestricted without RuntimeClass/nvidia still fails with RUNTIMECLASS_UNAVAILABLE
+    direct_missing = placement_preflight(docs, [node], [], runtime_classes=[])
+    assert direct_missing["status"] == "fail"
+    assert any(err["code"] == "RUNTIMECLASS_UNAVAILABLE" for err in direct_missing["errors"])
+
+    # prepared_plans.preflight degrades to status="unknown" (not "fail") on runtimeclasses 403
+    plan = DeploymentPreparedPlan(
+        cluster_id="cluster-1",
+        digest="sha256:rc-403",
+        payload={
+            "artifacts": [
+                {
+                    "manifest": manifest,
+                    "context": {"namespace": "llmd-ns"},
+                    "artifact": {"guide_id": "source-composition", "deployment_contract": {}},
+                }
+            ]
+        },
+        preflight={},
+    )
+
+    async def fake_inventory(_cluster_id, resource):
+        if resource == "runtimeclasses":
+            raise ClusterInventoryForbiddenError("runtimeclasses is forbidden")
+        return []
+
+    monkeypatch.setattr(
+        prepared_plans, "fetch_cluster_nodes_and_pods", AsyncMock(return_value=([node], [], "kubernetes"))
+    )
+    monkeypatch.setattr(prepared_plans, "inventory", fake_inventory)
+    monkeypatch.setattr(prepared_plans, "_namespace_bootstrapped", AsyncMock(return_value=True))
+    monkeypatch.setattr(prepared_plans, "scoped_runner", lambda _cid: SimpleNamespace())
+
+    report_403 = await prepared_plans.preflight(plan)
+    assert report_403["errors"] == []
+    assert report_403["status"] == "unknown"
+    assert "RuntimeClass inspection is restricted (403)" in report_403["unmodeled"]
+    assert "RuntimeClass scheduling and overhead" in report_403["unmodeled"]
+
+    async def fake_inventory_unrestricted(_cluster_id, _resource):
+        return []
+
+    monkeypatch.setattr(prepared_plans, "inventory", fake_inventory_unrestricted)
+    report_unrestricted_missing = await prepared_plans.preflight(plan)
+    assert report_unrestricted_missing["status"] == "fail"
+    assert any(err["code"] == "RUNTIMECLASS_UNAVAILABLE" for err in report_unrestricted_missing["errors"])

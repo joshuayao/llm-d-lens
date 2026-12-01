@@ -29,7 +29,12 @@ from llm_d_lens.configuration.optimization_policy import resolve_optimization_po
 from llm_d_lens.core.exceptions import DomainError
 from llm_d_lens.deploy.providers.hardware_profile import pin_runtime_image, resolve_cluster_vllm_image
 from llm_d_lens.hardware.registry import all_profiles
-from llm_d_lens.hardware.resolver import resolve_by_accelerator_key, resolve_by_device_class, resolve_by_resource
+from llm_d_lens.hardware.resolver import (
+    deployment_mode,
+    resolve_by_accelerator_key,
+    resolve_by_device_class,
+    resolve_by_resource,
+)
 from llm_d_lens.infrastructure.kubernetes import (
     CONTROL_PLANE_TAINT_KEYS,
     common_cluster_static_tolerations,
@@ -321,7 +326,20 @@ def runtime_class_for_accelerator(cluster: dict | None, accelerator: str) -> str
             for key in ("name", "handler")
         ):
             return runtime["name"]
-    return None
+    if cluster.get("runtimeClassesVerified") is not False:
+        return None
+    accelerators = (cluster.get("allocatable") or {}).get("accelerators") or {}
+    if any((resolved := resolve_by_resource(key)) is not None and resolved.id == profile.id for key in accelerators):
+        req_model: str | None = "extended-resource"
+    elif (cluster.get("accelerator") or {}).get("source") == "kubernetes-dra":
+        req_model = "dra"
+    else:
+        req_model = None
+    try:
+        mode = deployment_mode(profile, request_model=req_model)
+    except ValueError:
+        return None
+    return mode.get("runtime_class_name") or None
 
 
 def quantity_number(value) -> float:
@@ -1082,11 +1100,13 @@ def plan_documents(
         warnings.append(model_estimate["assumption"])
     runtime_class = runtime_class_for_accelerator(cluster, requested.get("accelerator", ""))
     if runtime_class:
+        applied_runtime_class = False
         for workload in workloads:
             pod = workload["pod"]
             if pod.get("runtimeClassName"):
                 continue
             pod["runtimeClassName"] = runtime_class
+            applied_runtime_class = True
             patches.append(
                 {
                     "op": "add",
@@ -1096,6 +1116,11 @@ def plan_documents(
                         f"run under the {runtime_class} container runtime so the container can access the accelerator"
                     ),
                 }
+            )
+        if applied_runtime_class and cluster and cluster.get("runtimeClassesVerified") is False:
+            warnings.append(
+                f"Could not verify RuntimeClass {runtime_class} in the selected cluster "
+                "(cluster-scoped RuntimeClass read returned 403 Forbidden); applied profile default unverified."
             )
     if cluster and cluster.get("nodes"):
         k8s_nodes = [_k8s_node_from_cluster_entry(node) for node in cluster["nodes"] if isinstance(node, Mapping)]

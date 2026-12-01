@@ -151,16 +151,24 @@ def validate_runtime_class_policy(policy: dict) -> None:
         raise ValueError("RuntimeClass name is only allowed in named mode")
 
 
-def select_runtime_class(policy: dict, classes: list[dict], *, suggested: str | None = None) -> str | None:
+def select_runtime_class(
+    policy: dict,
+    classes: list[dict],
+    *,
+    suggested: str | None = None,
+    restricted: bool = False,
+) -> str | None:
     validate_runtime_class_policy(policy)
     mode = policy.get("mode", "auto")
     name = policy.get("name")
     available = {item.get("metadata", {}).get("name") for item in classes}
     if mode == "named":
-        if name not in available:
+        if name not in available and not restricted:
             raise ValueError(f"RuntimeClass {name!r} is not available in the target cluster")
         return name
-    return suggested if mode == "auto" and suggested in available else None
+    if mode == "auto" and suggested and (suggested in available or restricted):
+        return suggested
+    return None
 
 
 async def discover_runtime_classes(cluster_id: str) -> dict:
@@ -182,7 +190,8 @@ async def discover_runtime_classes(cluster_id: str) -> dict:
     except Exception as error:
         raise ValueError("RuntimeClass discovery requires a resolvable target cluster") from error
 
-    restricted = False
+    rc_restricted = False
+    nodes_restricted = False
     try:
         rc_response = await scoped_runner(cluster_id).run(
             ["kubectl", "get", "runtimeclasses.node.k8s.io", "-o", "json"]
@@ -196,7 +205,7 @@ async def discover_runtime_classes(cluster_id: str) -> dict:
         if is_unauthorized_result(rc_response):
             raise ClusterInventoryAuthError("Cluster kubeconfig is unauthorized (401).")
         if is_forbidden_result(rc_response):
-            restricted = True
+            rc_restricted = True
             items: list[dict] = []
         else:
             raise ValueError(
@@ -226,7 +235,7 @@ async def discover_runtime_classes(cluster_id: str) -> dict:
                 nodes, _pods = await prometheus_inventory_nodes_and_pods(cluster_id)
             except ClusterInventoryForbiddenError:
                 nodes = []
-                restricted = True
+                nodes_restricted = True
         else:
             raise ValueError("Unable to discover nodes in the target cluster; check connectivity and read permissions")
     else:
@@ -239,8 +248,10 @@ async def discover_runtime_classes(cluster_id: str) -> dict:
             raise ValueError("Invalid discovery response for nodes") from error
 
     result: dict = {"items": items, "nodes": nodes}
-    if restricted:
+    if rc_restricted:
         result["restricted"] = True
+    if nodes_restricted:
+        result["nodes_restricted"] = True
     return result
 
 
@@ -255,6 +266,8 @@ def prepare_runtime_class_manifest(
     validate_runtime_class_policy(policy)
     classes = capabilities.get("items", [])
     nodes = capabilities.get("nodes", [])
+    rc_restricted = bool(capabilities.get("restricted"))
+    nodes_restricted = bool(capabilities.get("nodes_restricted") or rc_restricted)
     report = {
         "policy": policy,
         "workloads": [],
@@ -286,23 +299,46 @@ def prepare_runtime_class_manifest(
                     selection = {"mode": "named", "name": existing}
                 else:
                     suggested_pod = {**pod}
-                    apply_runtime_class(suggested_pod, accelerator=accelerator, runtime_classes=classes)
+                    apply_runtime_class(
+                        suggested_pod,
+                        accelerator=accelerator,
+                        runtime_classes=classes,
+                        allow_unverified=rc_restricted,
+                    )
                     suggested = suggested_pod.get("runtimeClassName")
-            selected = select_runtime_class(selection, classes, suggested=suggested)
+            selected = select_runtime_class(selection, classes, suggested=suggested, restricted=rc_restricted)
             if selected:
-                runtime = next(item for item in classes if item.get("metadata", {}).get("name") == selected)
-                selector = (runtime.get("scheduling") or {}).get("nodeSelector") or {}
-                pod_selector = pod.get("nodeSelector") or {}
-                if any(key in pod_selector and pod_selector[key] != value for key, value in selector.items()):
-                    raise ValueError(f"RuntimeClass {selected!r} conflicts with the workload node selector")
-                combined = {**pod_selector, **selector}
-                target_node = pod.get("nodeName") or configured_target_node()
-                if not any(
-                    all(node.get("metadata", {}).get("labels", {}).get(key) == value for key, value in combined.items())
-                    and (not target_node or node.get("metadata", {}).get("name") == target_node)
-                    for node in nodes
-                ):
-                    raise ValueError(f"RuntimeClass {selected!r} has no nodes matching the workload placement")
+                runtime = next((item for item in classes if item.get("metadata", {}).get("name") == selected), None)
+                if runtime is None:
+                    warning = (
+                        "RuntimeClass discovery was restricted (403 Forbidden); "
+                        "RuntimeClass existence, nodeSelector constraints, and node matching could not be verified."
+                    )
+                    if warning not in report["warnings"]:
+                        report["warnings"].append(warning)
+                else:
+                    selector = (runtime.get("scheduling") or {}).get("nodeSelector") or {}
+                    pod_selector = pod.get("nodeSelector") or {}
+                    if any(key in pod_selector and pod_selector[key] != value for key, value in selector.items()):
+                        raise ValueError(f"RuntimeClass {selected!r} conflicts with the workload node selector")
+                    combined = {**pod_selector, **selector}
+                    target_node = pod.get("nodeName") or configured_target_node()
+                    if nodes_restricted and not nodes:
+                        warning = (
+                            "Node discovery was restricted (403 Forbidden); "
+                            "matching nodes for RuntimeClass placement could not be verified."
+                        )
+                        if warning not in report["warnings"]:
+                            report["warnings"].append(warning)
+                    elif not any(
+                        all(
+                            node.get("metadata", {}).get("labels", {}).get(key) == value
+                            for key, value in combined.items()
+                        )
+                        and (not target_node or node.get("metadata", {}).get("name") == target_node)
+                        for node in nodes
+                    ):
+                        raise ValueError(f"RuntimeClass {selected!r} has no nodes matching the workload placement")
             if selected != existing:
                 changed = True
                 if selected:
@@ -328,29 +364,39 @@ def apply_runtime_class(
     accelerator: str | None = None,
     access_mode: str | None = None,
     runtime_classes: list[dict] | None = None,
+    allow_unverified: bool = False,
 ) -> None:
+    from llm_d_lens.deploy.providers.shared_memory import _model_container
+
     profile = active_profile(accelerator)
-    if profile is None or pod_spec.get("runtimeClassName") or runtime_classes is None:
+    if profile is None or pod_spec.get("runtimeClassName") or (runtime_classes is None and not allow_unverified):
         return
-    container = next((item for item in pod_spec.get("containers", []) if item.get("name") == "modelserver"), None)
-    if container is None:
+    model_containers = [item for item in pod_spec.get("containers", []) if _model_container(item)]
+    if not model_containers:
         return
-    resources = container.get("resources") or {}
-    resource_keys = {key for section in ("limits", "requests") for key in resources.get(section, {})}
+    resource_keys = {
+        key
+        for container in model_containers
+        for section in ("limits", "requests")
+        for key in (container.get("resources") or {}).get(section, {})
+    }
+    has_claims = any((container.get("resources") or {}).get("claims") for container in model_containers)
     declared_resources = {name for mode in profile.deployment.modes.values() for name in mode.get("resource_names", [])}
     if profile.deployment.resource_name:
         declared_resources.add(profile.deployment.resource_name)
     if resource_keys & declared_resources:
         model = "extended-resource"
-    elif resources.get("claims"):
+    elif has_claims:
         model = "dra"
     else:
         return
     mode = deployment_mode(profile, access_mode, request_model=model)
-    if mode.get("runtime_class_name") and any(
-        item.get("metadata", {}).get("name") == mode["runtime_class_name"] for item in runtime_classes
+    runtime_class_name = mode.get("runtime_class_name")
+    if runtime_class_name and (
+        allow_unverified
+        or any(item.get("metadata", {}).get("name") == runtime_class_name for item in (runtime_classes or []))
     ):
-        pod_spec["runtimeClassName"] = mode["runtime_class_name"]
+        pod_spec["runtimeClassName"] = runtime_class_name
 
 
 def _image_repository(image: str) -> str:

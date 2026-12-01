@@ -65,6 +65,26 @@ async def test_runtime_classes_api_reports_discovery_failure(monkeypatch):
     assert error.value.status_code == 503
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "capabilities,expected_fragment",
+    [
+        ({"items": [], "nodes": [], "restricted": True}, "auto mode uses the unverified profile suggestion"),
+        (
+            {"items": [{"metadata": {"name": "nvidia"}}], "nodes": [], "nodes_restricted": True},
+            "Node discovery is restricted",
+        ),
+    ],
+)
+async def test_runtime_classes_api_reports_restricted_warnings(monkeypatch, capabilities, expected_fragment):
+    from unittest.mock import AsyncMock
+
+    monkeypatch.setattr(router, "require_cluster_access", lambda _principal, _cluster_id: None)
+    monkeypatch.setattr(router, "discover_runtime_classes", AsyncMock(return_value=capabilities))
+    result = await router.list_deployment_runtime_classes("cluster-a", accelerator="nvidia", access_mode="plugin")
+    assert any(expected_fragment in warning for warning in result["warnings"])
+
+
 def test_deployment_run_route_requires_request_body_not_cluster_query():
     route = next(route for route in router.router.routes if route.path.endswith("/runs") and "POST" in route.methods)
     assert route.endpoint is router.create_run

@@ -505,3 +505,249 @@ def test_deploy_service_preserves_official_guide_manifests_and_applies_cluster_p
     asyncio.run(service.create(request))
     assert len(seen_overrides) == 2
     assert all("runtime" not in item for item in seen_overrides)
+
+
+@pytest.mark.parametrize(
+    "policy,classes,suggested,restricted,expected",
+    [
+        ({"mode": "auto"}, [], "nvidia", False, None),
+        ({"mode": "auto"}, [], "nvidia", True, "nvidia"),
+        ({"mode": "auto"}, [], None, True, None),
+        ({"mode": "node-default"}, [{"metadata": {"name": "nvidia"}}], "nvidia", True, None),
+        ({"mode": "named", "name": "custom"}, [], "nvidia", True, "custom"),
+    ],
+)
+def test_select_runtime_class_handles_restricted_clusters(policy, classes, suggested, restricted, expected):
+    assert (
+        hardware_profile.select_runtime_class(policy, classes, suggested=suggested, restricted=restricted) == expected
+    )
+
+
+@pytest.mark.parametrize(
+    "accelerator,container,resources,runtime_classes,allow_unverified,expected",
+    [
+        ("nvidia", {"name": "vllm"}, {"limits": {"nvidia.com/gpu": "1"}}, [], True, "nvidia"),
+        ("nvidia", {"name": "modelserver"}, {"limits": {"nvidia.com/gpu": "1"}}, [], False, None),
+        ("nvidia", {"name": "modelserver"}, {"limits": {"nvidia.com/gpu": "1"}}, None, False, None),
+        ("nvidia", {"name": "modelserver"}, {"claims": [{"name": "gpu"}]}, [], True, None),
+        ("intel-xpu", {"name": "modelserver"}, {"limits": {"gpu.intel.com/i915": "1"}}, [], True, None),
+        ("intel-xpu", {"name": "modelserver"}, {"claims": [{"name": "gpu"}]}, [], True, None),
+        ("nvidia", {"name": "router"}, {"limits": {"nvidia.com/gpu": "1"}}, [], True, None),
+    ],
+)
+def test_apply_runtime_class_restricted_and_container_matching(
+    accelerator, container, resources, runtime_classes, allow_unverified, expected
+):
+    pod = {"containers": [{**container, "resources": resources}]}
+    hardware_profile.apply_runtime_class(
+        pod,
+        accelerator=accelerator,
+        runtime_classes=runtime_classes,
+        allow_unverified=allow_unverified,
+    )
+    assert pod.get("runtimeClassName") == expected
+
+
+def test_prepare_runtime_class_manifest_handles_restricted_discovery():
+    two_model_pods = yaml.safe_dump_all(
+        [
+            {
+                "kind": "Deployment",
+                "metadata": {"name": "prefill"},
+                "spec": {
+                    "template": {
+                        "spec": {"containers": [{"name": "vllm", "resources": {"limits": {"nvidia.com/gpu": "1"}}}]}
+                    }
+                },
+            },
+            {
+                "kind": "Deployment",
+                "metadata": {"name": "decode"},
+                "spec": {
+                    "template": {
+                        "spec": {
+                            "containers": [{"name": "modelserver", "resources": {"limits": {"nvidia.com/gpu": "1"}}}]
+                        }
+                    }
+                },
+            },
+            {"kind": "Pod", "metadata": {"name": "router"}, "spec": {"containers": [{"name": "router"}]}},
+        ]
+    )
+    restricted_caps = {"items": [], "nodes": [], "restricted": True}
+    rendered, report = hardware_profile.prepare_runtime_class_manifest(
+        two_model_pods,
+        {"mode": "auto"},
+        restricted_caps,
+        accelerator="nvidia",
+    )
+    docs = list(yaml.safe_load_all(rendered))
+    assert docs[0]["spec"]["template"]["spec"]["runtimeClassName"] == "nvidia"
+    assert docs[1]["spec"]["template"]["spec"]["runtimeClassName"] == "nvidia"
+    assert "runtimeClassName" not in docs[2]["spec"]
+    restricted_warnings = [w for w in report["warnings"] if "restricted" in w.lower()]
+    assert len(restricted_warnings) == 1
+
+    # Unrestricted cluster without RuntimeClass/nvidia leaves runtimeClassName unset
+    unrestricted_rendered, _ = hardware_profile.prepare_runtime_class_manifest(
+        two_model_pods,
+        {"mode": "auto"},
+        {"items": [], "nodes": [{"metadata": {"name": "n1"}}]},
+        accelerator="nvidia",
+    )
+    unrestricted_docs = list(yaml.safe_load_all(unrestricted_rendered))
+    assert "runtimeClassName" not in unrestricted_docs[0]["spec"]["template"]["spec"]
+
+    # DRA and intel-xpu do not inject runtimeClassName under restricted discovery
+    dra_manifest = yaml.safe_dump(
+        {
+            "kind": "Pod",
+            "spec": {"containers": [{"name": "modelserver", "resources": {"claims": [{"name": "gpu"}]}}]},
+        }
+    )
+    for acc in ("nvidia", "intel-xpu"):
+        dra_out, _ = hardware_profile.prepare_runtime_class_manifest(
+            dra_manifest, {"mode": "auto"}, restricted_caps, accelerator=acc
+        )
+        assert "runtimeClassName" not in yaml.safe_load(dra_out)["spec"]
+
+    # auto preserves existing, named allows unverified, node-default drops existing
+    existing_manifest = yaml.safe_dump(
+        {
+            "kind": "Pod",
+            "spec": {
+                "runtimeClassName": "custom-existing",
+                "containers": [{"name": "modelserver", "resources": {"limits": {"nvidia.com/gpu": "1"}}}],
+            },
+        }
+    )
+    auto_preserved, _ = hardware_profile.prepare_runtime_class_manifest(
+        existing_manifest, {"mode": "auto"}, restricted_caps, accelerator="nvidia"
+    )
+    assert yaml.safe_load(auto_preserved)["spec"]["runtimeClassName"] == "custom-existing"
+
+    named_out, _ = hardware_profile.prepare_runtime_class_manifest(
+        existing_manifest, {"mode": "named", "name": "manual-rc"}, restricted_caps, accelerator="nvidia"
+    )
+    assert yaml.safe_load(named_out)["spec"]["runtimeClassName"] == "manual-rc"
+
+    node_default_out, _ = hardware_profile.prepare_runtime_class_manifest(
+        existing_manifest, {"mode": "node-default"}, restricted_caps, accelerator="nvidia"
+    )
+    assert "runtimeClassName" not in yaml.safe_load(node_default_out)["spec"]
+
+    # When runtime is known but nodes are empty under restricted discovery, nodeSelector conflict still raises
+    # while missing node match degrades to a single warning.
+    partial_caps = {
+        "items": [{"metadata": {"name": "custom"}, "scheduling": {"nodeSelector": {"pool": "gpu"}}}],
+        "nodes": [],
+        "restricted": True,
+    }
+    ok_pod = yaml.safe_dump({"kind": "Pod", "spec": {"containers": [{"name": "modelserver"}]}})
+    _, partial_report = hardware_profile.prepare_runtime_class_manifest(
+        ok_pod, {"mode": "named", "name": "custom"}, partial_caps
+    )
+    assert len([w for w in partial_report["warnings"] if "restricted" in w.lower()]) == 1
+
+    conflict_pod = yaml.safe_dump(
+        {"kind": "Pod", "spec": {"containers": [{"name": "modelserver"}], "nodeSelector": {"pool": "other"}}}
+    )
+    with pytest.raises(ValueError, match="conflicts"):
+        hardware_profile.prepare_runtime_class_manifest(conflict_pod, {"mode": "named", "name": "custom"}, partial_caps)
+
+
+@pytest.mark.asyncio
+async def test_nodes_restricted_without_rc_403_preserves_unrestricted_runtime_class_selection(monkeypatch):
+    import json
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    from llm_d_lens.deploy import slice_capacity
+
+    monkeypatch.setattr("llm_d_lens.infrastructure.kubernetes.kubeconfig_environment", lambda _cid, strict: {})
+    monkeypatch.setattr(
+        slice_capacity,
+        "prometheus_inventory_nodes_and_pods",
+        AsyncMock(side_effect=slice_capacity.ClusterInventoryForbiddenError("nodes forbidden")),
+    )
+
+    manifest = yaml.safe_dump(
+        {
+            "kind": "Deployment",
+            "metadata": {"name": "model"},
+            "spec": {
+                "template": {
+                    "spec": {"containers": [{"name": "modelserver", "resources": {"limits": {"nvidia.com/gpu": "1"}}}]}
+                }
+            },
+        }
+    )
+
+    # 1. runtimeclasses succeeds with items=[], nodes (+ Prometheus) returns 403 -> nodes_restricted=True, restricted not set
+    class EmptyRcNodes403Runner:
+        async def run(self, cmd, timeout=30):
+            if cmd[:3] == ["kubectl", "get", "runtimeclasses.node.k8s.io"]:
+                return SimpleNamespace(returncode=0, stdout=json.dumps({"items": []}), stderr="")
+            return SimpleNamespace(returncode=1, stdout="", stderr="nodes is forbidden")
+
+    monkeypatch.setattr("llm_d_lens.infrastructure.kubernetes.scoped_runner", lambda _cid: EmptyRcNodes403Runner())
+    empty_caps = await hardware_profile.discover_runtime_classes("cluster-1")
+    assert empty_caps == {"items": [], "nodes": [], "nodes_restricted": True}
+    rendered_empty, _ = hardware_profile.prepare_runtime_class_manifest(
+        manifest, {"mode": "auto"}, empty_caps, accelerator="nvidia"
+    )
+    assert "runtimeClassName" not in yaml.safe_load(rendered_empty)["spec"]["template"]["spec"]
+    with pytest.raises(ValueError, match="not available"):
+        hardware_profile.prepare_runtime_class_manifest(
+            manifest, {"mode": "named", "name": "nvidia"}, empty_caps, accelerator="nvidia"
+        )
+
+    # 2. runtimeclasses succeeds with items=[nvidia], nodes (+ Prometheus) returns 403 -> selects nvidia with node warning
+    class NvidiaRcNodes403Runner:
+        async def run(self, cmd, timeout=30):
+            if cmd[:3] == ["kubectl", "get", "runtimeclasses.node.k8s.io"]:
+                return SimpleNamespace(
+                    returncode=0,
+                    stdout=json.dumps(
+                        {"items": [{"metadata": {"name": "nvidia"}, "scheduling": {"nodeSelector": {"gpu": "true"}}}]}
+                    ),
+                    stderr="",
+                )
+            return SimpleNamespace(returncode=1, stdout="", stderr="nodes is forbidden")
+
+    monkeypatch.setattr("llm_d_lens.infrastructure.kubernetes.scoped_runner", lambda _cid: NvidiaRcNodes403Runner())
+    nvidia_caps = await hardware_profile.discover_runtime_classes("cluster-1")
+    assert nvidia_caps == {
+        "items": [{"metadata": {"name": "nvidia"}, "scheduling": {"nodeSelector": {"gpu": "true"}}}],
+        "nodes": [],
+        "nodes_restricted": True,
+    }
+    rendered_nvidia, report_nvidia = hardware_profile.prepare_runtime_class_manifest(
+        manifest, {"mode": "auto"}, nvidia_caps, accelerator="nvidia"
+    )
+    assert yaml.safe_load(rendered_nvidia)["spec"]["template"]["spec"]["runtimeClassName"] == "nvidia"
+    assert any("Node discovery was restricted" in w for w in report_nvidia["warnings"])
+
+
+def test_apply_runtime_class_handles_multi_container_pods():
+    # Sidecar first + model container second
+    sidecar_first = {
+        "containers": [
+            {"name": "routing-proxy", "resources": {"limits": {"cpu": "1"}}},
+            {"name": "vllm", "resources": {"limits": {"nvidia.com/gpu": "1"}}},
+        ]
+    }
+    hardware_profile.apply_runtime_class(sidecar_first, accelerator="nvidia", runtime_classes=[], allow_unverified=True)
+    assert sidecar_first["runtimeClassName"] == "nvidia"
+
+    # Two model containers where the first lacks GPU resources and the second holds them
+    two_model_containers = {
+        "containers": [
+            {"name": "modelserver", "resources": {"limits": {"cpu": "1"}}},
+            {"name": "vllm", "resources": {"limits": {"nvidia.com/gpu": "1"}}},
+        ]
+    }
+    hardware_profile.apply_runtime_class(
+        two_model_containers, accelerator="nvidia", runtime_classes=[], allow_unverified=True
+    )
+    assert two_model_containers["runtimeClassName"] == "nvidia"

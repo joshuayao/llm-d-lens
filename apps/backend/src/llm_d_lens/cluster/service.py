@@ -866,10 +866,47 @@ def _resolve_ksm_node(candidate: str, known_nodes: set[str] | None) -> str:
         return cleaned
     if cleaned in known_nodes:
         return cleaned
+    cleaned_lower = cleaned.lower()
+    ci_exact = [name for name in known_nodes if name.lower() == cleaned_lower]
+    if len(ci_exact) == 1:
+        return ci_exact[0]
+    if len(ci_exact) > 1:
+        return ""
     short = cleaned.split(".", 1)[0]
     matches = [name for name in known_nodes if name.split(".", 1)[0] == short]
     if len(matches) == 1:
         return matches[0]
+    if len(matches) > 1:
+        return ""
+    short_lower = short.lower()
+    ci_matches = [name for name in known_nodes if name.split(".", 1)[0].lower() == short_lower]
+    if len(ci_matches) == 1:
+        return ci_matches[0]
+    return ""
+
+
+def _resolve_node_from_label_keys(
+    labels: Mapping[str, Any],
+    candidate_keys: Sequence[str],
+    known_nodes: set[str] | None = None,
+) -> str:
+    """Resolve a node name from candidate label keys (exact keys first, then case-insensitive)."""
+    for key in candidate_keys:
+        raw = str(labels.get(key) or "").strip()
+        if raw:
+            resolved = _resolve_ksm_node(raw, known_nodes) if known_nodes else raw
+            if resolved:
+                return resolved
+    for key in candidate_keys:
+        key_lower = key.lower()
+        for label_key, label_val in labels.items():
+            if str(label_key).lower() != key_lower:
+                continue
+            raw = str(label_val or "").strip()
+            if raw:
+                resolved = _resolve_ksm_node(raw, known_nodes) if known_nodes else raw
+                if resolved:
+                    return resolved
     return ""
 
 
@@ -881,13 +918,9 @@ def _build_instance_to_node_map(
     for sample in samples:
         labels = sample.get("metric") or {}
         instance = str(labels.get("instance") or "")
-        raw_node = str(
-            labels.get("nodename") or labels.get("node") or labels.get("hostname") or labels.get("Hostname") or ""
-        )
-        if instance and raw_node:
-            resolved = _resolve_ksm_node(raw_node, known_nodes) if known_nodes else raw_node
-            if resolved:
-                mapping[instance] = resolved
+        resolved = _resolve_node_from_label_keys(labels, ("nodename", "node", "hostname", "Hostname"), known_nodes)
+        if instance and resolved:
+            mapping[instance] = resolved
     return mapping
 
 
@@ -902,12 +935,11 @@ def _resolve_node_from_exporter_labels(
     ip_to_node: Mapping[str, str] | None = None,
     known_nodes: set[str] | None = None,
 ) -> str:
-    for key in ("node", "kubernetes_node", "nodename", "hostname", "Hostname", "host"):
-        raw = str(labels.get(key) or "").strip()
-        if raw:
-            resolved = _resolve_ksm_node(raw, known_nodes) if known_nodes else raw
-            if resolved:
-                return resolved
+    resolved = _resolve_node_from_label_keys(
+        labels, ("node", "kubernetes_node", "nodename", "hostname", "Hostname", "host"), known_nodes
+    )
+    if resolved:
+        return resolved
     instance = str(labels.get("instance") or "").strip()
     if instance:
         if instance_to_node and instance in instance_to_node:
@@ -1174,12 +1206,9 @@ def _resolve_sample_node(
         if key not in candidate_keys:
             candidate_keys.append(key)
 
-    for key in candidate_keys:
-        raw = str(labels.get(key) or "").strip()
-        if raw:
-            resolved = _resolve_ksm_node(raw, known_nodes) if known_nodes else raw
-            if resolved:
-                return resolved
+    resolved = _resolve_node_from_label_keys(labels, candidate_keys, known_nodes)
+    if resolved:
+        return resolved
 
     if pci_to_node:
         pci_label = (telemetry.label_schema or {}).get("pci") if telemetry is not None else None
@@ -1855,7 +1884,8 @@ def synthesize_nodes_from_prometheus(
     allocated_gpu_by_node: dict[str, int] = {}
     for sample in kube_pod_gpu_requests:
         labels = sample.get("metric") or {}
-        node = str(labels.get("node") or "").strip()
+        raw_node = str(labels.get("node") or "").strip()
+        node = _resolve_ksm_node(raw_node, all_node_names) if all_node_names else raw_node
         resource = str(labels.get("resource") or "").strip()
         val = _prometheus_sample_value(sample)
         if not node or not resource or val is None or val <= 0:

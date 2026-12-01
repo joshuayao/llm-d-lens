@@ -1247,3 +1247,156 @@ def test_plan_documents_supports_dra_slices_and_cp_plus_gpu_only_workers():
     intel_tol = {"key": "intel.com/gpu", "operator": "Exists", "effect": "NoSchedule"}
     assert plan["documents"][1]["spec"]["template"]["spec"]["tolerations"] == [intel_tol]
     assert plan["documents"][2]["spec"]["template"]["spec"]["tolerations"] == [intel_tol]
+
+
+def test_runtime_class_for_accelerator_and_plan_documents_restricted_403(monkeypatch):
+    monkeypatch.delenv("PRISM_GPU_PCI_ALLOWLIST", raising=False)
+    monkeypatch.delenv("PRISM_K8S_TARGET_NODE", raising=False)
+
+    # Unrestricted with RuntimeClass/nvidia -> "nvidia"
+    assert (
+        guide.runtime_class_for_accelerator(
+            {
+                "allocatable": {"accelerators": {"nvidia.com/gpu": 4}},
+                "runtimeClasses": [{"name": "nvidia", "handler": "nvidia"}],
+                "runtimeClassesVerified": True,
+            },
+            "gpu",
+        )
+        == "nvidia"
+    )
+    # Unrestricted without RuntimeClass/nvidia -> None
+    for verified_flag in (True, None):
+        cluster_no_rc = {
+            "allocatable": {"accelerators": {"nvidia.com/gpu": 4}},
+            "runtimeClasses": [],
+            **({"runtimeClassesVerified": verified_flag} if verified_flag is not None else {}),
+        }
+        assert guide.runtime_class_for_accelerator(cluster_no_rc, "gpu") is None
+
+    # 403 restricted: nvidia extended-resource -> "nvidia"; nvidia DRA -> None; intel-xpu -> None
+    assert (
+        guide.runtime_class_for_accelerator(
+            {
+                "allocatable": {"accelerators": {"nvidia.com/gpu": 4}},
+                "runtimeClasses": [],
+                "runtimeClassesVerified": False,
+            },
+            "gpu",
+        )
+        == "nvidia"
+    )
+    assert (
+        guide.runtime_class_for_accelerator(
+            {
+                "allocatable": {"accelerators": {}},
+                "accelerator": {"vendor": "nvidia", "source": "kubernetes-dra"},
+                "runtimeClasses": [],
+                "runtimeClassesVerified": False,
+            },
+            "gpu",
+        )
+        is None
+    )
+    for xpu_cluster in (
+        {
+            "allocatable": {"accelerators": {"gpu.intel.com/i915": 4}},
+            "runtimeClasses": [],
+            "runtimeClassesVerified": False,
+        },
+        {
+            "allocatable": {"accelerators": {}},
+            "accelerator": {"vendor": "intel", "source": "kubernetes-dra"},
+            "runtimeClasses": [],
+            "runtimeClassesVerified": False,
+        },
+    ):
+        assert guide.runtime_class_for_accelerator(xpu_cluster, "xpu") is None
+
+    # plan_documents applies nvidia runtimeClassName with warning on 403, and skips on unrestricted without nvidia
+    machine = {"cpu": {"logicalCores": 64}, "memoryGiB": 512, "accelerator": {"count": 4, "memoryGiB": 80}}
+    requested = {"guide": "optimized-baseline", "accelerator": "gpu", "replicas": 1, "tensorParallelSize": 2}
+    restricted_plan = guide.plan_documents(
+        [deployment()],
+        "Qwen/Qwen3-0.6B",
+        machine,
+        {
+            "allocatable": {"accelerators": {"nvidia.com/gpu": 4}},
+            "runtimeClasses": [],
+            "runtimeClassesVerified": False,
+            "preflightPassed": True,
+        },
+        requested,
+    )
+    assert restricted_plan["documents"][0]["spec"]["template"]["spec"]["runtimeClassName"] == "nvidia"
+    assert any(
+        p["path"].endswith("/runtimeClassName") and p["value"] == "nvidia" for p in restricted_plan["planningPatch"]
+    )
+    assert restricted_plan["validation"]["status"] == "warnings"
+    assert any("RuntimeClass" in w and "403 Forbidden" in w for w in restricted_plan["validation"]["warnings"])
+
+    unrestricted_empty_plan = guide.plan_documents(
+        [deployment()],
+        "Qwen/Qwen3-0.6B",
+        machine,
+        {
+            "allocatable": {"accelerators": {"nvidia.com/gpu": 4}},
+            "runtimeClasses": [],
+            "runtimeClassesVerified": True,
+            "preflightPassed": True,
+        },
+        requested,
+    )
+    assert "runtimeClassName" not in unrestricted_empty_plan["documents"][0]["spec"]["template"]["spec"]
+    assert not any("RuntimeClass" in w for w in unrestricted_empty_plan["validation"]["warnings"])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "rc_result,expected_verified,expected_classes",
+    [
+        (
+            {"ok": True, "stdout": '{"items": [{"metadata": {"name": "nvidia"}, "handler": "nvidia"}]}', "stderr": ""},
+            True,
+            [{"name": "nvidia", "handler": "nvidia"}],
+        ),
+        (
+            {"ok": True, "stdout": '{"items": []}', "stderr": ""},
+            True,
+            [],
+        ),
+        (
+            {
+                "ok": False,
+                "stdout": "",
+                "stderr": "Error from server (Forbidden): runtimeclasses.node.k8s.io is forbidden",
+            },
+            False,
+            [],
+        ),
+    ],
+)
+async def test_discover_local_cluster_sets_runtime_classes_verified(
+    monkeypatch, rc_result, expected_verified, expected_classes
+):
+    import json
+    from types import SimpleNamespace
+
+    async def fake_kubectl(argv, **_kwargs):
+        if argv[0] == "version":
+            return SimpleNamespace(ok=True, stdout='{"serverVersion": {"gitVersion": "v1.35.0"}}', stderr="")
+        if argv[:2] == ["get", "nodes"]:
+            return SimpleNamespace(
+                ok=True,
+                stdout=json.dumps({"items": [{"metadata": {"name": "w1"}, "status": {"allocatable": {"cpu": "8"}}}]}),
+                stderr="",
+            )
+        if argv[:2] == ["get", "runtimeclasses.node.k8s.io"]:
+            return SimpleNamespace(**rc_result)
+        return SimpleNamespace(ok=True, stdout='{"items": []}', stderr="")
+
+    monkeypatch.setattr(sources, "run_kubectl", fake_kubectl)
+    profile = await sources.discover_local_cluster(None)
+    assert profile is not None
+    assert profile["runtimeClassesVerified"] is expected_verified
+    assert profile["runtimeClasses"] == expected_classes
