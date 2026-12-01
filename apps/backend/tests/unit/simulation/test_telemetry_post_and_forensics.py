@@ -12953,7 +12953,7 @@ def test_build_prometheus_metrics_descriptor_profiles_mixed_and_neutral_fallback
             "device_info": "count(DCGM_FI_DEV_GPU_UTIL)",
         },
         "pod": {
-            "gpu_cache_usage": "vllm:gpu_cache_usage_perc",
+            "gpu_cache_usage": "vllm:kv_cache_usage_perc | vllm:gpu_cache_usage_perc",
             "gpu_memory_usage": "vllm:gpu_memory_usage_bytes",
         },
     }
@@ -12969,7 +12969,7 @@ def test_build_prometheus_metrics_descriptor_profiles_mixed_and_neutral_fallback
     assert mixed_desc["device"]["device_info"] == "hw_gpu_info | DCGM_FI_DEV_GPU_UTIL"
     assert mixed_desc["device_aggregated"]["device_info"] == "count(hw_gpu_info) | count(DCGM_FI_DEV_GPU_UTIL)"
     assert mixed_desc["pod"] == {
-        "gpu_cache_usage": "vllm:gpu_cache_usage_perc",
+        "gpu_cache_usage": "vllm:kv_cache_usage_perc | vllm:gpu_cache_usage_perc",
         "gpu_memory_usage": "vllm:gpu_memory_usage_bytes",
     }
 
@@ -13041,7 +13041,9 @@ async def test_saved_run_prometheus_metrics_auto_enrichment_and_service_no_rescr
     assert cleaned_nv is not None
     assert cleaned_nv["prometheus_metrics"]["profiles"] == ["nvidia"]
     assert cleaned_nv["prometheus_metrics"]["device"]["power"] == "DCGM_FI_DEV_POWER_USAGE"
-    assert cleaned_nv["prometheus_metrics"]["pod"]["gpu_cache_usage"] == "vllm:gpu_cache_usage_perc"
+    assert cleaned_nv["prometheus_metrics"]["pod"]["gpu_cache_usage"] == (
+        "vllm:kv_cache_usage_perc | vllm:gpu_cache_usage_perc"
+    )
 
     cleaned_dev_tel = telemetry_post.sanitize_server_telemetry(
         {"status": "available", "device_telemetry": {"profiles": [{"id": "intel-xpu"}]}, "series": []}
@@ -14297,3 +14299,182 @@ def test_local_manifest_kv_capacity_enrichment_multiconnector_and_idempotency(mo
     assert hcc["cpu_capacity_per_replica_bytes"] == 8 * gib
     assert hcc["cpu_capacity_replica_count"] == 2
     assert any("ORDER BY" in sql and "deployment_batches.created_at DESC" in sql for sql in seen_fallback_sql)
+
+
+@pytest.mark.asyncio
+async def test_capture_and_refresh_pass_host_window_to_prevent_double_clock_offset(monkeypatch) -> None:
+    """capture_server_telemetry & refresh_persisted_server_telemetry pass host_window for clock-offset guard."""
+    import httpx
+
+    task = _make_task(
+        "f114749c",
+        endpoint_mode="deployment",
+        endpoint_cluster_id="c-a100",
+        endpoint_namespace="ns-a100",
+        endpoint_deployment_execution_id="exec-a100",
+        duration_seconds=120,
+    ).model_copy(
+        update={
+            "execution_started_at": "2026-12-01T01:15:20Z",
+            "completed_at": "2026-12-01T01:18:27Z",
+        }
+    )
+
+    monkeypatch.setattr(
+        profiling_service,
+        "_deployment_target",
+        lambda *_a, **_kw: (SimpleNamespace(guide="inference-scheduling"), "ns-a100", "c-a100"),
+    )
+    monkeypatch.setattr(
+        profiling_service,
+        "_prometheus_endpoint",
+        AsyncMock(return_value=PrometheusEndpoint(base_url="http://prom:9090", source="explicit_url")),
+    )
+    monkeypatch.setattr(
+        profiling_service,
+        "_discover_components",
+        AsyncMock(return_value={"epp": [], "prefill": [], "decode": ["vllm-0"]}),
+    )
+    monkeypatch.setattr(profiling_service, "_prometheus_clock_offset", AsyncMock(return_value=-279.44))
+
+    win_start = "2026-12-01T01:11:44Z"
+    win_end = "2026-12-01T01:13:46Z"
+    win_start_ep = profiling_service._iso_timestamp(win_start).timestamp()
+    win_end_ep = profiling_service._iso_timestamp(win_end).timestamp()
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/api/v1/query":
+            return httpx.Response(200, json={"status": "success", "data": {"result": []}})
+        if request.url.path == "/api/v1/query_range":
+            q = request.url.params.get("query", "")
+            s_ep = profiling_service._iso_timestamp(request.url.params.get("start", "")).timestamp()
+            e_ep = profiling_service._iso_timestamp(request.url.params.get("end", "")).timestamp()
+            if abs(s_ep - win_start_ep) < 1.0 and abs(e_ep - win_end_ep) < 1.0:
+                if "vllm:request_success_total" in q and "finished_reason" not in q and "by (pod)" not in q:
+                    return httpx.Response(
+                        200,
+                        json={
+                            "status": "success",
+                            "data": {"result": [{"metric": {}, "values": [[win_start_ep, "5.0"]]}]},
+                        },
+                    )
+                if "vllm:num_requests_running" in q:
+                    return httpx.Response(
+                        200,
+                        json={
+                            "status": "success",
+                            "data": {"result": [{"metric": {"pod": "vllm-0"}, "values": [[win_start_ep, "2"]]}]},
+                        },
+                    )
+            return httpx.Response(200, json={"status": "success", "data": {"result": []}})
+        return httpx.Response(404)
+
+    monkeypatch.setattr(
+        profiling_service,
+        "create_prometheus_client",
+        lambda *_a, **_kw: httpx.AsyncClient(transport=httpx.MockTransport(handler), base_url="http://prom:9090"),
+    )
+
+    captured = await telemetry_post.capture_server_telemetry(
+        task,
+        start_iso=win_start,
+        end_iso=win_end,
+        client_series={"duration_seconds": 122.0},
+    )
+    assert captured["status"] == "available"
+    assert captured["clock_alignment"]["offset_seconds"] == pytest.approx(-279.44)
+    assert captured["clock_alignment"]["applied_offset_seconds"] == pytest.approx(0.0)
+    assert captured["summary"]["request_rate_rps"]["mean"] == pytest.approx(5.0)
+
+    # refresh_persisted_server_telemetry also avoids double subtraction
+    stale = {
+        "schema_version": 2,
+        "status": "available",
+        "window": {"start": win_start, "end": win_end},
+        "series": [],
+        "summary": {},
+    }
+    refreshed = await telemetry_post.refresh_persisted_server_telemetry(task, stale, {"duration_seconds": 122.0})
+    assert refreshed["status"] == "available"
+    assert refreshed["clock_alignment"]["applied_offset_seconds"] == pytest.approx(0.0)
+    assert refreshed["summary"]["request_rate_rps"]["mean"] == pytest.approx(5.0)
+
+    # _snapshot_card_weight & _backfill_per_node count only allocated=True entries in device_telemetry.devices
+    snap_partial = {
+        "status": "available",
+        "nodes": ["skyocean"],
+        "per_pod": [{"pod": "vllm-0", "role": "worker", "node": "skyocean"}],
+        "device_telemetry": {
+            "scope": "node-exporter",
+            "devices": [
+                {"node": "skyocean", "device_id": "0000:35:00.0", "pci_bdf": "0000:35:00.0", "allocated": False},
+                {"node": "skyocean", "device_id": "0000:36:00.0", "pci_bdf": "0000:36:00.0", "allocated": True},
+            ],
+        },
+        "series": [],
+        "summary": {},
+    }
+    assert telemetry_post._snapshot_card_weight(snap_partial) == pytest.approx(1.0)
+    telemetry_post._backfill_per_node(snap_partial)
+    assert snap_partial["per_node"][0]["allocated_accelerators"] == 1
+    assert [d["allocated"] for d in snap_partial["per_node"][0]["devices"]] == [False, True]
+
+    # _merge_observability_snapshots merges shared-node device_telemetry["devices"] without dropping allocated=True
+    ts0 = "2026-12-01T01:11:44Z"
+    ts1 = "2026-12-01T01:13:46Z"
+    merged_devs_snap = telemetry_post._merge_observability_snapshots(
+        [
+            {
+                "status": "available",
+                "namespace": "ns-a",
+                "window": {"start": ts0, "end": ts1},
+                "step_seconds": 5,
+                "series": [{"timestamp": ts0, "running_requests": 1.0}],
+                "summary": {},
+                "device_telemetry": {
+                    "scope": "node-exporter",
+                    "devices": [
+                        {
+                            "node": "skyocean",
+                            "device_id": "0000:36:00.0",
+                            "pci_bdf": "00000000:36:00.0",
+                            "allocated": False,
+                        }
+                    ],
+                },
+            },
+            {
+                "status": "available",
+                "namespace": "ns-b",
+                "window": {"start": ts0, "end": ts1},
+                "step_seconds": 5,
+                "series": [{"timestamp": ts0, "running_requests": 2.0}],
+                "summary": {},
+                "device_telemetry": {
+                    "scope": "node-exporter",
+                    "devices": [
+                        {
+                            "node": "skyocean",
+                            "device_id": "0000:36:00.0",
+                            "pci_bdf": "0000:36:00.0",
+                            "pci_domain": "0000:36",
+                            "model": "NVIDIA A100-SXM4-80GB",
+                            "pod": "decode-0",
+                            "role": "decode",
+                            "allocated": True,
+                        }
+                    ],
+                },
+            },
+        ],
+        start_iso=ts0,
+        end_iso=ts1,
+    )
+    merged_devs = merged_devs_snap["device_telemetry"]["devices"]
+    assert len(merged_devs) == 1
+    assert merged_devs[0]["allocated"] is True
+    assert merged_devs[0]["pci_bdf"] == "0000:36:00.0"
+    assert merged_devs[0]["pod"] == "decode-0"
+    assert merged_devs[0]["role"] == "decode"
+    assert merged_devs[0]["model"] == "NVIDIA A100-SXM4-80GB"
+    assert merged_devs_snap["device_telemetry"]["scope"] == "node-exporter"

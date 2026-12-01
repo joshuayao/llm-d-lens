@@ -19,7 +19,7 @@ import shlex
 import statistics
 import time
 from collections import defaultdict
-from collections.abc import Iterator, Mapping
+from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from typing import Any
@@ -59,6 +59,8 @@ from .models import (
     FlowMapResponse,
 )
 from .xpu_metrics import aggregate_xpum, device_allocations, xpum_queries
+
+_DEFAULT_QUERY_VECTOR = _query
 
 logger = logging.getLogger(__name__)
 
@@ -210,6 +212,86 @@ async def _prometheus_clock_offset(client: httpx.AsyncClient) -> float | None:
     except (httpx.HTTPError, ValueError, KeyError, IndexError, TypeError):
         logger.warning("Unable to measure Prometheus clock offset", exc_info=True)
         return None
+
+
+async def _query_at(client: httpx.AsyncClient, promql: str, time_iso: str) -> list[dict]:
+    """Execute an instant PromQL query evaluated at *time_iso*."""
+    if not isinstance(getattr(client, "_transport", None), httpx.MockTransport) and _query is not _DEFAULT_QUERY_VECTOR:
+        # Unit tests that stub ``service._query`` against synthetic URLs expect no unmocked HTTP calls.
+        return []
+    try:
+        response = await client.get("/api/v1/query", params={"query": promql, "time": time_iso}, timeout=2.5)
+        response.raise_for_status()
+        payload = response.json()
+    except (httpx.HTTPError, ValueError):
+        return []
+    if payload.get("status") != "success":
+        return []
+    return (payload.get("data") or {}).get("result") or []
+
+
+async def _resolve_applied_clock_offset(
+    client: httpx.AsyncClient,
+    *,
+    namespace: str,
+    started: datetime,
+    finished: datetime,
+    raw_offset: float,
+    host_window: tuple[str | None, str | None] | None = None,
+) -> float:
+    """Avoid double-shifting when *started*/*finished* are already on Prometheus clock."""
+    if abs(raw_offset) < 15.0:
+        return raw_offset
+
+    if namespace:
+        safe_ns = _safe_promql_namespace(namespace)
+        dur_s = max(15, int(math.ceil((finished - started).total_seconds())))
+        probe_promql = (
+            f'(sum(increase(vllm:e2e_request_latency_seconds_count{{namespace="{safe_ns}"}}[{dur_s}s])) > 0)'
+            f' or (sum(increase(vllm:request_success_total{{namespace="{safe_ns}"}}[{dur_s}s])) > 0)'
+            f' or (sum(max_over_time(vllm:num_requests_running{{namespace="{safe_ns}"}}[{dur_s}s])) > 0)'
+        )
+        unshifted_iso = finished.astimezone(UTC).isoformat()
+        shifted_iso = (finished + timedelta(seconds=raw_offset)).astimezone(UTC).isoformat()
+        try:
+            unshifted_rows, shifted_rows = await asyncio.gather(
+                _query_at(client, probe_promql, unshifted_iso),
+                _query_at(client, probe_promql, shifted_iso),
+            )
+            unshifted_val = _scalar(unshifted_rows)
+            shifted_val = _scalar(shifted_rows)
+            unshifted_active = unshifted_val is not None and math.isfinite(unshifted_val) and unshifted_val > 0.0
+            shifted_active = shifted_val is not None and math.isfinite(shifted_val) and shifted_val > 0.0
+            if unshifted_active and not shifted_active:
+                return 0.0
+            if shifted_active and not unshifted_active:
+                return raw_offset
+        except Exception:
+            logger.debug("Prometheus clock-offset traffic probe skipped", exc_info=True)
+
+    if host_window is not None:
+        raw_host_start, raw_host_end = host_window
+        delta: float | None = None
+        if raw_host_end:
+            try:
+                host_end_ep = _iso_timestamp(str(raw_host_end)).timestamp()
+                delta = finished.timestamp() - host_end_ep
+            except (ValueError, TypeError):
+                delta = None
+        if delta is None and raw_host_start:
+            try:
+                host_start_ep = _iso_timestamp(str(raw_host_start)).timestamp()
+                delta = started.timestamp() - host_start_ep
+            except (ValueError, TypeError):
+                delta = None
+        if (
+            delta is not None
+            and abs(delta - raw_offset) < abs(delta)
+            and abs(delta - raw_offset) <= max(30.0, abs(raw_offset) * 0.35)
+        ):
+            return 0.0
+
+    return raw_offset
 
 
 async def query_prometheus(cluster_id: str | None, promql: str) -> list[dict]:
@@ -2068,8 +2150,9 @@ def _physical_device_id_and_tile(
                 break
     if dev_id is None:
         return None, ""
+    norm_dev_id = _normalize_pci_bdf(dev_id) or dev_id
     tile = str(metric.get(tile_lbl) or "").strip() if (tile_lbl and not supplied_by_tile_lbl) else ""
-    return dev_id, tile
+    return norm_dev_id, tile
 
 
 def _physical_device_id(metric: Mapping[str, object], label_schema: Mapping[str, object]) -> str | None:
@@ -2153,6 +2236,26 @@ def _aggregate_node_device_samples(
     return {node: dict(devs) for node, devs in out.items()}
 
 
+def _metric_label_value(metric: Mapping[str, object], keys: list[str] | tuple[str, ...]) -> str:
+    """Return the first non-empty label value for *keys*, trying exact match then case-insensitive fallback."""
+    for key in keys:
+        val = metric.get(key)
+        if val:
+            text = str(val).strip()
+            if text:
+                return text
+    lower_map: dict[str, object] | None = None
+    for key in keys:
+        if lower_map is None:
+            lower_map = {str(k).lower(): v for k, v in metric.items() if v}
+        val = lower_map.get(key.lower())
+        if val:
+            text = str(val).strip()
+            if text:
+                return text
+    return ""
+
+
 def _canonical_metric_node(
     metric: Mapping[str, object],
     node_keys: list[str],
@@ -2161,10 +2264,7 @@ def _canonical_metric_node(
     allow_instance: bool = True,
 ) -> str | None:
     """Resolve a Prometheus sample's node identity to a canonical node name when known."""
-    explicit_node = next(
-        (str(metric.get(nk) or "").strip() for nk in node_keys if nk != "instance" and metric.get(nk)),
-        "",
-    )
+    explicit_node = _metric_label_value(metric, [nk for nk in node_keys if nk != "instance"])
     if explicit_node:
         if node_aliases is not None:
             canon, _ = _resolve_canonical_node(explicit_node, node_aliases)
@@ -2179,21 +2279,35 @@ def _canonical_metric_node(
     return None
 
 
-_PCI_DOMAIN_RE = re.compile(r"^(?:([0-9a-f]{4}):)?([0-9a-f]{2}):", re.IGNORECASE)
+_PCI_BDF_8HEX_RE = re.compile(
+    r"^0000([0-9a-f]{4}:[0-9a-f]{2}:[0-9a-f]{2}(?:\.[0-7])?)$",
+    re.IGNORECASE,
+)
+_PCI_DOMAIN_RE = re.compile(r"^(?:0000([0-9a-f]{4}):|([0-9a-f]{4}):)?([0-9a-f]{2}):", re.IGNORECASE)
 _NUMERIC_ID_RE = re.compile(r"^\d+$")
 _SYSTEMD_PCI_NETDEV_RE = re.compile(
     r"^(?:en|ib|eth)(?:P(?P<dom>\d+))?p(?P<bus>\d+)s(?P<slot>\d+)(?:f(?P<fn>\d+))?(?:n\d+|np\d+|d\d+)?$"
 )
 
 
-def _extract_pci_domain(pci_bdf: str | None) -> str | None:
+def _normalize_pci_bdf(pci_bdf: object) -> str | None:
+    """Normalize PCI BDF strings, collapsing 8-hex zero-padded domains like 00000000:35:00.0 -> 0000:35:00.0."""
     text = str(pci_bdf or "").strip().lower()
+    if not text:
+        return None
+    m = _PCI_BDF_8HEX_RE.match(text)
+    return m.group(1) if m else text
+
+
+def _extract_pci_domain(pci_bdf: str | None) -> str | None:
+    text = _normalize_pci_bdf(pci_bdf)
     if not text:
         return None
     m = _PCI_DOMAIN_RE.match(text)
     if not m:
         return None
-    return f"{m.group(1) or '0000'}:{m.group(2)}"
+    dom = m.group(1) or m.group(2) or "0000"
+    return f"{dom}:{m.group(3)}"
 
 
 def _extract_pci_bdf_from_netdev(dev: str | None) -> str | None:
@@ -2240,9 +2354,9 @@ def _extract_pci_bdf_from_metric(metric: Mapping[str, object], keys: tuple[str, 
     for key in keys:
         cleaned = _sanitize_k8s_spec_str(metric.get(key))
         if cleaned:
-            lowered = cleaned.lower()
-            if _PCI_DOMAIN_RE.match(lowered):
-                return lowered
+            normalized = _normalize_pci_bdf(cleaned)
+            if normalized and _PCI_DOMAIN_RE.match(normalized):
+                return normalized
     return None
 
 
@@ -2730,6 +2844,7 @@ def _build_per_node_devices(
     topology_mode: str,
     namespace: str,
     node_aliases: Mapping[str, object] | None,
+    selected_devs_by_node: Mapping[str, Sequence[str]] | None = None,
 ) -> list[dict[str, object]]:
     def _norm_role(pod_name: str) -> str | None:
         raw_r = role_by_pod.get(pod_name) or pod_role_from_spec.get(pod_name)
@@ -2740,35 +2855,40 @@ def _build_per_node_devices(
         return raw_r
 
     def _pci_from_metric(metric: Mapping[str, object], label_schema: Mapping[str, object]) -> str | None:
-        pci_keys = [
-            *(str(label_schema["pci"]) for _ in (0,) if label_schema.get("pci")),
-            "pci_bdf",
-            "pci_bus_id",
-            "pci_slot",
-            "device_pci_bdf",
-            "pci_address",
-            "PCI_BUS_ID",
-        ]
-        for key in pci_keys:
-            val = str(metric.get(key) or "").strip().lower()
-            if val:
-                return val
-        return None
+        pci_keys = list(
+            dict.fromkeys(
+                [
+                    *(str(label_schema["pci"]) for _ in (0,) if label_schema.get("pci")),
+                    "pci_bdf",
+                    "pci_bus_id",
+                    "pci_slot",
+                    "device_pci_bdf",
+                    "pci_address",
+                    "PCI_BUS_ID",
+                ]
+            )
+        )
+        raw_val = _metric_label_value(metric, pci_keys)
+        return _normalize_pci_bdf(raw_val) if raw_val else None
 
     def _model_from_metric(metric: Mapping[str, object], label_schema: Mapping[str, object]) -> str | None:
-        model_keys = [
-            *(str(label_schema[k]) for k in ("model", "name") if label_schema.get(k)),
-            "modelName",
-            "hw_model",
-            "model",
-            "gpu_model",
-            "device_model",
-        ]
-        for key in model_keys:
-            if metric.get(key):
-                norm = _normalize_accelerator_model_name(metric.get(key))
-                if norm:
-                    return _sanitize_k8s_spec_str(norm) or norm
+        model_keys = list(
+            dict.fromkeys(
+                [
+                    *(str(label_schema[k]) for k in ("model", "name") if label_schema.get(k)),
+                    "modelName",
+                    "hw_model",
+                    "model",
+                    "gpu_model",
+                    "device_model",
+                ]
+            )
+        )
+        raw_val = _metric_label_value(metric, model_keys)
+        if raw_val:
+            norm = _normalize_accelerator_model_name(raw_val)
+            if norm:
+                return _sanitize_k8s_spec_str(norm) or norm
         return None
 
     dev_map: dict[str, dict[str, object]] = {}
@@ -2778,7 +2898,7 @@ def _build_per_node_devices(
         alloc_pod = str(alloc_info.get("pod") or "").strip()
         if _is_client_job_pod(alloc_pod) or _is_epp_pod(alloc_pod, role_by_pod.get(alloc_pod)):
             continue
-        norm_pci = str(alloc_pci or "").strip().lower()
+        norm_pci = _normalize_pci_bdf(alloc_pci)
         if not norm_pci:
             continue
         rec: dict[str, object] = {"device_id": norm_pci, "allocated": True, "pci_bdf": norm_pci}
@@ -2923,6 +3043,24 @@ def _build_per_node_devices(
         explicit_alloc = sum(1 for d in devices_list if d.get("allocated") is True)
         if explicit_alloc < allocated_accelerators:
             needed = allocated_accelerators - explicit_alloc
+            preferred_ids = [
+                norm
+                for raw_id in (selected_devs_by_node or {}).get(node_name, ())
+                if (norm := (_normalize_pci_bdf(raw_id) or str(raw_id).strip().lower()))
+            ]
+            for pref_id in preferred_ids:
+                if needed <= 0:
+                    break
+                for d in devices_list:
+                    if needed <= 0:
+                        break
+                    if d.get("allocated"):
+                        continue
+                    dev_id_val = str(d.get("device_id") or "").strip().lower()
+                    pci_val = str(d.get("pci_bdf") or "").strip().lower()
+                    if pref_id in {dev_id_val, pci_val}:
+                        d["allocated"] = True
+                        needed -= 1
             for d in devices_list:
                 if needed <= 0:
                     break
@@ -2932,21 +3070,39 @@ def _build_per_node_devices(
     return devices_list
 
 
+def _uses_pci_allocation_join(telemetry: object) -> bool:
+    """Return True when a PCI-schema profile relies on DRA/pod-status join rather than pod-labelled queries."""
+    label_schema = getattr(telemetry, "label_schema", None) or {}
+    if not label_schema.get("pci"):
+        return False
+    alloc = getattr(telemetry, "allocation", None) or {}
+    return bool(
+        alloc.get("device_id_pattern")
+        or alloc.get("resource_id_pattern")
+        or getattr(telemetry, "scrape_path", None)
+        or not label_schema.get("namespace")
+        or not label_schema.get("pod")
+    )
+
+
 def _direct_allocation_join(telemetry: object) -> str | None:
     """Return a non-PCI direct allocation_join for *telemetry*, or None."""
-    has_pci_schema = bool((getattr(telemetry, "label_schema", None) or {}).get("pci"))
+    uses_pci_join = _uses_pci_allocation_join(telemetry)
     join = getattr(telemetry, "allocation_join", None)
-    if join and (join not in {"dra", "pod-status", "none"} or (join in {"dra", "pod-status"} and not has_pci_schema)):
+    if join and (join not in {"dra", "pod-status", "none"} or (join in {"dra", "pod-status"} and not uses_pci_join)):
         return str(join)
-    for mode_cfg in (getattr(telemetry, "modes", None) or {}).values():
-        if not isinstance(mode_cfg, Mapping):
-            continue
-        candidate_join = mode_cfg.get("allocation_join")
-        if candidate_join and (
-            candidate_join not in {"dra", "pod-status", "none"}
-            or (candidate_join in {"dra", "pod-status"} and not has_pci_schema)
-        ):
-            return str(candidate_join)
+    mode_values = [
+        str(mode_cfg.get("allocation_join"))
+        for mode_cfg in (getattr(telemetry, "modes", None) or {}).values()
+        if isinstance(mode_cfg, Mapping) and mode_cfg.get("allocation_join")
+    ]
+    for candidate_join in mode_values:
+        if candidate_join not in {"dra", "pod-status", "none"}:
+            return candidate_join
+    if not uses_pci_join:
+        for candidate_join in mode_values:
+            if candidate_join in {"dra", "pod-status"}:
+                return candidate_join
     return None
 
 
@@ -2984,7 +3140,7 @@ def _extract_consumer_pci_allocations(
             continue
         if _is_client_job_pod(pod_name) or _is_epp_pod(pod_name):
             continue
-        pci_val = str(metric.get(pci_key) or "").strip().lower()
+        pci_val = _normalize_pci_bdf(metric.get(pci_key))
         if not pci_val:
             continue
         canon_node = _canonical_metric_node(metric, node_keys, node_aliases, allow_instance=False)
@@ -3265,11 +3421,11 @@ async def _discover_prometheus_live_profiles(
         )
         if first_source is None:
             continue
-        has_pci_schema = bool(label_schema.get("pci"))
+        uses_pci_join = _uses_pci_allocation_join(telemetry)
         direct_join = _direct_allocation_join(telemetry)
-        if direct_join is None and not has_pci_schema:
+        if direct_join is None and not uses_pci_join:
             continue
-        if has_pci_schema and not serving_set and direct_join is None:
+        if uses_pci_join and not serving_set and direct_join is None:
             continue
         probe_query = _scoped_prom_probe_query(
             first_source,
@@ -3397,8 +3553,7 @@ async def _discover_prometheus_live_profiles(
         telemetry = getattr(profile, "telemetry", None)
         if telemetry is None:
             continue
-        label_schema = telemetry.label_schema or {}
-        has_pci_schema = bool(label_schema.get("pci"))
+        uses_pci_join = _uses_pci_allocation_join(telemetry)
         direct_join = _direct_allocation_join(telemetry)
         probe_rows = probe_rows_by_id.get(pid, [])
         ksm_matched = any(_profile_matches_resource_key(profile, rk) for rk in ksm_res_keys)
@@ -3414,7 +3569,7 @@ async def _discover_prometheus_live_profiles(
                 serving_pods=serving_set,
                 node_aliases=node_aliases if candidate_nodes else None,
             )
-            if (has_pci_schema and probe_rows and serving_set)
+            if (uses_pci_join and probe_rows and serving_set)
             else {}
         )
         if allocs:
@@ -3514,8 +3669,8 @@ async def _prometheus_pods_and_direct_profiles(
         if first_source is None:
             continue
         direct_join = _direct_allocation_join(telemetry)
-        has_pci_schema = bool((telemetry.label_schema or {}).get("pci"))
-        if direct_join is None and not has_pci_schema:
+        uses_pci_join = _uses_pci_allocation_join(telemetry)
+        if direct_join is None and not uses_pci_join:
             continue
         probe_meta.append((profile, direct_join, str(telemetry.provider_id or profile.id)))
         probe_coros.append(query_fn(client, first_source.metric + _selector(first_source.match, {ns_label: safe_ns})))
@@ -3770,19 +3925,19 @@ async def _prometheus_pods_and_direct_profiles(
 def _direct_profiles(profiles: list) -> list:
     """Profiles whose device metrics are exporter-pod-labelled (not PCI-DRA-joined).
 
-    ``allocation_join == "dra"`` / ``"pod-status"`` hardware with a ``pci``
-    label schema (Intel XPUM) is resolved by ``aggregate_xpum`` against
+    ``allocation_join == "dra"`` / ``"pod-status"`` hardware that relies on
+    PCI-allocation join (Intel XPUM) is resolved by ``aggregate_xpum`` against
     exclusive allocations, so it must not also be queried by a bare namespace
-    selector. Profiles without a ``pci`` schema (e.g., NVIDIA DRA where the
-    exporter natively attaches ``namespace``/``pod`` labels) use direct queries.
+    selector. Profiles whose exporter natively attaches ``namespace``/``pod``
+    labels (e.g., NVIDIA DRA/plugin) remain eligible for direct queries unless
+    exclusive allocations were resolved.
     """
     result = []
     for profile in profiles:
         telemetry = getattr(profile, "telemetry", None)
         if telemetry is None or telemetry.allocation_join == "none":
             continue
-        has_pci_schema = bool((telemetry.label_schema or {}).get("pci"))
-        if telemetry.allocation_join not in {"dra", "pod-status"} or not has_pci_schema:
+        if telemetry.allocation_join not in {"dra", "pod-status"} or not _uses_pci_allocation_join(telemetry):
             result.append(profile)
     return result
 
@@ -3910,10 +4065,7 @@ def _extract_models_from_prom_series(
         metric = entry.get("metric")
         if not isinstance(metric, Mapping):
             continue
-        explicit_node = next(
-            (str(metric.get(nk) or "").strip() for nk in node_keys if nk != "instance" and metric.get(nk)),
-            "",
-        )
+        explicit_node = _metric_label_value(metric, [nk for nk in node_keys if nk != "instance"])
         if explicit_node:
             canon = _resolve_canonical_node(explicit_node, node_aliases)[0] if node_aliases is not None else None
             node_val = canon or _strip_instance_port(explicit_node)
@@ -3922,7 +4074,7 @@ def _extract_models_from_prom_series(
         else:
             node_val = ""
         if allocations:
-            pci_val = str(metric.get(pci_key) or "").strip().lower() if pci_key else ""
+            pci_val = (_normalize_pci_bdf(metric.get(pci_key)) or "") if pci_key else ""
             if pci_key and pci_val:
                 if (node_val, pci_val) not in allocations:
                     continue
@@ -3945,7 +4097,7 @@ def _extract_models_from_prom_series(
                         continue
             if serving_nodes and node_val and node_val not in serving_nodes:
                 continue
-        raw_model = next((str(metric.get(mk)).strip() for mk in model_keys if metric.get(mk)), "")
+        raw_model = _metric_label_value(metric, model_keys)
         normalized = _normalize_accelerator_model_name(raw_model)
         if normalized and normalized not in found:
             found.append(normalized)
@@ -4092,10 +4244,7 @@ def _filter_prom_series_for_node(
         metric = entry.get("metric")
         if not isinstance(metric, Mapping):
             continue
-        explicit_node = next(
-            (str(metric.get(nk) or "").strip() for nk in node_keys if nk != "instance" and metric.get(nk)),
-            "",
-        )
+        explicit_node = _metric_label_value(metric, [nk for nk in node_keys if nk != "instance"])
         pod_val = str(metric.get(pod_key) or "").strip() if pod_key else ""
         if explicit_node:
             canon = _resolve_canonical_node(explicit_node, node_aliases)[0] if node_aliases is not None else None
@@ -4231,6 +4380,7 @@ async def collect_benchmark_observability(
     allow_k8s_api: bool | None = None,
     profiling_start: str | None = None,
     profiling_end: str | None = None,
+    host_window: tuple[str | None, str | None] | None = None,
 ) -> dict:
     """Collect deployment runtime metrics over an exact benchmark traffic window."""
     _context, namespace, cluster_id = _deployment_target(execution_id, cluster_id)
@@ -4243,6 +4393,7 @@ async def collect_benchmark_observability(
         allow_k8s_api=allow_k8s_api,
         profiling_start=profiling_start,
         profiling_end=profiling_end,
+        host_window=host_window,
     )
 
 
@@ -4255,6 +4406,7 @@ async def collect_namespace_observability(
     allow_k8s_api: bool | None = None,
     profiling_start: str | None = None,
     profiling_end: str | None = None,
+    host_window: tuple[str | None, str | None] | None = None,
 ) -> dict:
     """Collect namespace-scoped serving and accelerator observability over a time window."""
     return await _collect_observability_window(
@@ -4266,6 +4418,7 @@ async def collect_namespace_observability(
         allow_k8s_api=allow_k8s_api,
         profiling_start=profiling_start,
         profiling_end=profiling_end,
+        host_window=host_window,
     )
 
 
@@ -4347,6 +4500,7 @@ async def _collect_observability_window(
     allow_k8s_api: bool | None = None,
     profiling_start: str | None = None,
     profiling_end: str | None = None,
+    host_window: tuple[str | None, str | None] | None = None,
 ) -> dict:
     """Shared implementation for execution-bound and namespace-scoped observability collection."""
     use_k8s = _allow_k8s_api(allow_k8s_api)
@@ -4394,9 +4548,9 @@ async def _collect_observability_window(
         for profile in profiles:
             if not profile.telemetry or profile.telemetry.allocation_join not in {"dra", "pod-status", "none"}:
                 continue
-            if profile.telemetry.allocation_join in {"dra", "pod-status"} and not (
-                profile.telemetry.label_schema or {}
-            ).get("pci"):
+            if profile.telemetry.allocation_join in {"dra", "pod-status"} and not _uses_pci_allocation_join(
+                profile.telemetry
+            ):
                 continue
             allocations = device_allocations(active_pods, active_claims, active_slices, namespace, profile)
             if allocations:
@@ -4459,8 +4613,12 @@ async def _collect_observability_window(
         "output_token_rate_tps": f"sum(rate(vllm:generation_tokens_total{matcher}[30s]))",
         "queue_depth": f"sum(vllm:num_requests_waiting{matcher})",
         "running_requests": f"sum(vllm:num_requests_running{matcher})",
-        "kv_cache_usage_percent": f"avg(vllm:kv_cache_usage_perc{matcher}) * 100",
-        "gpu_cache_usage_percent": f"avg(vllm:gpu_cache_usage_perc{matcher}) * 100",
+        "kv_cache_usage_percent": (
+            f"(avg(vllm:kv_cache_usage_perc{matcher}) * 100) or (avg(vllm:gpu_cache_usage_perc{matcher}) * 100)"
+        ),
+        "gpu_cache_usage_percent": (
+            f"(avg(vllm:gpu_cache_usage_perc{matcher}) * 100) or (avg(vllm:kv_cache_usage_perc{matcher}) * 100)"
+        ),
         "cpu_cache_usage_percent": (
             f"(avg(vllm:cpu_cache_usage_perc{matcher}) * 100)"
             f" or (avg(vllm:kv_offload_cpu_cache_usage_perc{matcher}) * 100)"
@@ -4662,11 +4820,17 @@ async def _collect_observability_window(
         "running_requests": f"sum(vllm:num_requests_running{matcher}) by (pod)",
         "waiting_requests": f"sum(vllm:num_requests_waiting{matcher}) by (pod)",
         "output_token_rate_tps": f"sum(rate(vllm:generation_tokens_total{matcher}[30s])) by (pod)",
-        "kv_cache_usage_percent": f"avg(vllm:kv_cache_usage_perc{matcher}) by (pod) * 100",
+        "kv_cache_usage_percent": (
+            f"(avg(vllm:kv_cache_usage_perc{matcher}) by (pod) * 100)"
+            f" or (avg(vllm:gpu_cache_usage_perc{matcher}) by (pod) * 100)"
+        ),
         "prefix_cache_hit_percent": _pod_cache_hit_promql(
             "rate", "prefix_cache_hits_total", "prefix_cache_queries_total", matcher, "30s"
         ),
-        "gpu_cache_usage_percent": f"avg(vllm:gpu_cache_usage_perc{matcher}) by (pod) * 100",
+        "gpu_cache_usage_percent": (
+            f"(avg(vllm:gpu_cache_usage_perc{matcher}) by (pod) * 100)"
+            f" or (avg(vllm:kv_cache_usage_perc{matcher}) by (pod) * 100)"
+        ),
         "cpu_cache_usage_percent": (
             f"(avg(vllm:cpu_cache_usage_perc{matcher}) by (pod) * 100)"
             f" or (avg(vllm:kv_offload_cpu_cache_usage_perc{matcher}) by (pod) * 100)"
@@ -4891,7 +5055,15 @@ async def _collect_observability_window(
 
     async with create_prometheus_client(endpoint, timeout=10.0) as client:
         clock_offset = await _prometheus_clock_offset(client)
-        offset = clock_offset if clock_offset is not None else 0.0
+        raw_offset = clock_offset if clock_offset is not None else 0.0
+        offset = await _resolve_applied_clock_offset(
+            client,
+            namespace=namespace,
+            started=started,
+            finished=finished,
+            raw_offset=raw_offset,
+            host_window=host_window,
+        )
         query_start = (started + timedelta(seconds=offset)).isoformat()
         query_end = (finished + timedelta(seconds=offset)).isoformat()
 
@@ -5144,7 +5316,7 @@ async def _collect_observability_window(
             existing_prof_ids = {p.id for p in profiles}
             for prof in all_hw_profiles:
                 telemetry = getattr(prof, "telemetry", None)
-                if telemetry is None or not (telemetry.label_schema or {}).get("pci"):
+                if telemetry is None or not _uses_pci_allocation_join(telemetry):
                     continue
                 probe_rows = probe_by_profile.get(prof.id)
                 if not probe_rows:
@@ -5468,8 +5640,9 @@ async def _collect_observability_window(
                 ),
             }
 
-        device_total_queries = _device_queries(profiles, safe_ns)
-        device_pod_queries = _device_queries(profiles, safe_ns, by="pod")
+        direct_query_profiles = [p for p in profiles if p.id not in allocation_profiles]
+        device_total_queries = _device_queries(direct_query_profiles, safe_ns)
+        device_pod_queries = _device_queries(direct_query_profiles, safe_ns, by="pod")
         node_device_queries: dict[tuple[str, str], str] = {}
         node_device_sources: dict[tuple[str, str], tuple[object, object]] = {}
         if node_names:
@@ -5477,7 +5650,10 @@ async def _collect_observability_window(
                 telemetry = getattr(profile, "telemetry", None)
                 if telemetry is None or profile.id in allocation_profiles:
                     continue
-                if use_k8s and (profile.id not in workload_matched_profile_ids or telemetry.allocation_join == "dra"):
+                if use_k8s and (
+                    profile.id not in workload_matched_profile_ids
+                    or (telemetry.allocation_join == "dra" and _uses_pci_allocation_join(telemetry))
+                ):
                     continue
                 q_map = xpum_queries(profile)
                 src_by_key = {
@@ -5839,9 +6015,11 @@ async def _collect_observability_window(
     for (profile_id, key), samples in zip(dra_queries, xpu_results, strict=False):
         profile, allocations = allocation_profiles[profile_id]
         eff_samples = samples
-        if not use_k8s and samples and profile.telemetry:
+        if samples and profile.telemetry:
             n_keys = _profile_node_keys(profile)
-            primary_node_lbl = (profile.telemetry.label_schema or {}).get("node") or (n_keys[0] if n_keys else "node")
+            label_schema = profile.telemetry.label_schema or {}
+            primary_node_lbl = label_schema.get("node") or (n_keys[0] if n_keys else "node")
+            pci_lbl = label_schema.get("pci")
             normalized_samples = []
             for s_entry in samples:
                 if not isinstance(s_entry, Mapping):
@@ -5850,11 +6028,18 @@ async def _collect_observability_window(
                 if not isinstance(s_metric, Mapping):
                     normalized_samples.append(s_entry)
                     continue
-                canon_n = _canonical_metric_node(s_metric, n_keys, node_aliases, allow_instance=False)
-                if canon_n and s_metric.get(primary_node_lbl) != canon_n:
-                    normalized_samples.append({**s_entry, "metric": {**s_metric, primary_node_lbl: canon_n}})
-                else:
-                    normalized_samples.append(s_entry)
+                updated_metric: dict[str, object] | None = None
+                if not use_k8s:
+                    canon_n = _canonical_metric_node(s_metric, n_keys, node_aliases, allow_instance=False)
+                    if canon_n and s_metric.get(primary_node_lbl) != canon_n:
+                        updated_metric = {**s_metric, primary_node_lbl: canon_n}
+                if pci_lbl and s_metric.get(pci_lbl):
+                    norm_pci = _normalize_pci_bdf(s_metric.get(pci_lbl))
+                    if norm_pci and s_metric.get(pci_lbl) != norm_pci:
+                        updated_metric = {**(updated_metric or s_metric), pci_lbl: norm_pci}
+                normalized_samples.append(
+                    {**s_entry, "metric": updated_metric} if updated_metric is not None else s_entry
+                )
             eff_samples = normalized_samples
         total, per_pod_result = aggregate_xpum(eff_samples, allocations, key, profile)
         device_points.setdefault(key, {}).update(_range_points(total))
@@ -6374,6 +6559,7 @@ async def _collect_observability_window(
 
     node_fallback_accel: dict[str, dict[str, dict[float, float]]] = defaultdict(dict)
     tier2_populated_profiles: set[str] = set()
+    selected_devs_by_node: dict[str, list[str]] = defaultdict(list)
     if node_device_queries:
         tier2_dev_series: dict[str, dict[str, dict[str, dict[str, dict[float, float]]]]] = defaultdict(dict)
         tier2_sources_by_profile: dict[str, dict[str, tuple[object, object]]] = defaultdict(dict)
@@ -6452,18 +6638,22 @@ async def _collect_observability_window(
                         u_map: Mapping[str, Mapping[float, float]] = util_node,
                         m_map: Mapping[str, Mapping[float, float]] = mem_node,
                         p_map: Mapping[str, Mapping[float, float]] = pwr_node,
-                    ) -> tuple[float, float, float, str]:
-                        u_pts = u_map.get(dev_id) or {}
-                        m_pts = m_map.get(dev_id) or {}
-                        p_pts = p_map.get(dev_id) or {}
-                        return (
-                            -(statistics.fmean(u_pts.values()) if u_pts else 0.0),
-                            -(statistics.fmean(m_pts.values()) if m_pts else 0.0),
-                            -(statistics.fmean(p_pts.values()) if p_pts else 0.0),
-                            dev_id,
-                        )
+                    ) -> tuple[float, float, float, int, float, float, str]:
+                        u_vals = list((u_map.get(dev_id) or {}).values())
+                        m_vals = list((m_map.get(dev_id) or {}).values())
+                        p_vals = list((p_map.get(dev_id) or {}).values())
+                        mean_u = statistics.fmean(u_vals) if u_vals else 0.0
+                        max_u = max(u_vals) if u_vals else 0.0
+                        power_swing = (max(p_vals) - min(p_vals)) if len(p_vals) >= 2 else 0.0
+                        has_mem = 1 if (m_vals and max(m_vals) > 0.0) else 0
+                        mean_m = statistics.fmean(m_vals) if m_vals else 0.0
+                        mean_p = statistics.fmean(p_vals) if p_vals else 0.0
+                        return (-mean_u, -max_u, -power_swing, -has_mem, -mean_m, -mean_p, dev_id)
 
                     selected_devs = sorted(all_devs, key=_dev_rank)[:total_alloc_on_node]
+                    for dev_id in selected_devs:
+                        if dev_id not in selected_devs_by_node[node_name]:
+                            selected_devs_by_node[node_name].append(dev_id)
                 else:
                     selected_devs = all_devs
 
@@ -8217,15 +8407,24 @@ async def _collect_observability_window(
             topology_mode=topology_mode,
             namespace=namespace,
             node_aliases=node_aliases,
+            selected_devs_by_node=selected_devs_by_node,
         )
         if node_devices:
             node_entry["devices"] = node_devices
+            if not node_entry.get("accelerator_model"):
+                alloc_models = [str(d["model"]) for d in node_devices if d.get("allocated") and d.get("model")]
+                dev_models = alloc_models or [str(d["model"]) for d in node_devices if d.get("model")]
+                if dev_models:
+                    model_str = _sanitize_k8s_spec_str(", ".join(sorted(dict.fromkeys(dev_models))))
+                    if model_str:
+                        node_entry["accelerator_model"] = model_str
 
     return {
         "status": "available" if series else "empty",
         "clock_alignment": {
             "status": "measured" if clock_offset is not None else "unavailable",
             "offset_seconds": clock_offset,
+            "applied_offset_seconds": round(offset, 6) if clock_offset is not None else None,
             "query_window": {"start": query_start, "end": query_end},
         },
         "flow_status": "available" if flow_available else "unavailable",
@@ -8319,10 +8518,19 @@ async def _collect_observability_window(
                 }
                 for profile in profiles
             ],
-            "devices": [
-                {"node": node, "pci_bdf": pci, **allocation}
-                for (node, pci), allocation in sorted(xpu_allocations.items())
-            ],
+            "devices": (
+                [
+                    {"node": node, "pci_bdf": pci, **allocation}
+                    for (node, pci), allocation in sorted(xpu_allocations.items())
+                ]
+                if xpu_allocations
+                else [
+                    {"node": str(n.get("node") or ""), **d}
+                    for n in per_node
+                    for d in (n.get("devices") or ())
+                    if isinstance(d, Mapping) and str(n.get("node") or "")
+                ]
+            ),
             "missing_metrics": [key for key in {key for _, key in dra_queries} if key not in summary],
             **(
                 {

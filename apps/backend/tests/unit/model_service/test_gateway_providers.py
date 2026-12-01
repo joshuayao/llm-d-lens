@@ -112,6 +112,47 @@ def test_render_inference_gateway_istio_uses_configmap_and_extproc_label():
     assert "nodePort: 30998" in config["data"]["service"]
 
 
+def test_render_inference_gateway_agentgateway_uses_agentgateway_parameters():
+    docs = _docs(
+        render_inference_gateway(
+            namespace="lens-gateway",
+            gateway_name="lens-inference-gateway",
+            provider="agentgateway",
+            service_type="NodePort",
+            service_port=30997,
+        )
+    )
+    gateway = next(doc for doc in docs if doc["kind"] == "Gateway")
+    assert gateway["spec"]["infrastructure"]["parametersRef"] == {
+        "group": "agentgateway.dev",
+        "kind": "AgentgatewayParameters",
+        "name": "lens-inference-gateway-params",
+    }
+    params = next(doc for doc in docs if doc["kind"] == "AgentgatewayParameters")
+    assert params["apiVersion"] == "agentgateway.dev/v1alpha1"
+    assert params["metadata"]["name"] == "lens-inference-gateway-params"
+    assert params["metadata"]["namespace"] == "lens-gateway"
+    assert params["spec"] == {
+        "service": {
+            "spec": {
+                "type": "NodePort",
+                "ports": [{"name": "http", "port": 80, "nodePort": 30997}],
+            }
+        }
+    }
+
+    lb_docs = _docs(
+        render_inference_gateway(
+            namespace="lens-gateway",
+            gateway_name="lens-inference-gateway",
+            provider="agentgateway",
+            service_type="LoadBalancer",
+        )
+    )
+    lb_params = next(doc for doc in lb_docs if doc["kind"] == "AgentgatewayParameters")
+    assert lb_params["spec"] == {"service": {"spec": {"type": "LoadBalancer"}}}
+
+
 def test_render_inference_gateway_istio_extproc_label_without_service_type():
     docs = _docs(
         render_inference_gateway(namespace="lens-gateway", gateway_name="lens-inference-gateway", provider="istio")

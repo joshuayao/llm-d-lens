@@ -5130,3 +5130,30 @@ async def test_build_overview_restricted_cache_fast_path_invalidation_and_rbac_p
     assert "c-inv-2" in service._RESTRICTED_CLUSTER_CACHE
     service.invalidate_monitoring_cache()
     assert service._RESTRICTED_CLUSTER_CACHE == {}
+
+
+def test_shared_gateway_cleanup_ops_includes_agentgateway_parameters():
+    from llm_d_lens.cluster.remediation import render_admin_cleanup_script
+
+    ops = service._shared_gateway_cleanup_ops(
+        gateway_namespace="lens-gateway",
+        gateway_name="lens-inference-gateway",
+        provider="agentgateway",
+        authz_host=None,
+        inotify_enabled=False,
+    )
+    by_id = {op.id: op for op in ops}
+    assert "gateway.agentgateway_params" in by_id
+    params_op = by_id["gateway.agentgateway_params"]
+    assert params_op.kind == "agentgatewayparameters.agentgateway.dev"
+    assert params_op.name == "lens-inference-gateway-params"
+    assert params_op.namespace == "lens-gateway"
+    assert params_op.required is False
+
+    rendered = render_admin_cleanup_script(
+        cluster_id="cluster-a",
+        operations=ops,
+        marker_namespace="lens-edit",
+    )
+    assert "kubectl get crd agentgatewayparameters.agentgateway.dev" in rendered.script
+    assert "kubectl delete agentgatewayparameters.agentgateway.dev lens-inference-gateway-params" in rendered.script

@@ -5758,3 +5758,561 @@ async def test_v17_profiling_window_ttft_summary_clock_offset_and_bounds(monkeyp
     assert tws["means_ms"]["epp_render"] == pytest.approx(12.42)
     assert tws["quantiles_ms"]["epp_ttft"]["p50"] == pytest.approx(140.0)
     assert "p99" not in tws["quantiles_ms"]["epp_ttft"]
+
+
+@pytest.mark.asyncio
+async def test_clock_offset_double_subtraction_guard_probe_and_host_window(monkeypatch):
+    """Guard against double-subtracting clock_offset when window already came from Prometheus clock."""
+    import httpx
+
+    monkeypatch.setattr(service, "_deployment_target", lambda *_: (object(), "ns-f114", "c-f114"))
+    monkeypatch.setattr(
+        service,
+        "_prometheus_endpoint",
+        AsyncMock(return_value=PrometheusEndpoint(base_url="http://prom:9090", source="explicit_url")),
+    )
+    monkeypatch.setattr(
+        service,
+        "_discover_components",
+        AsyncMock(return_value={"epp": [], "prefill": [], "decode": ["vllm-0"]}),
+    )
+    monkeypatch.setattr(service, "list_resources", AsyncMock(return_value=[]))
+
+    raw_offset = -279.44
+    # f114749c-like timestamps: artifact window is ALREADY on Prometheus time, host_window is +279.44s ahead.
+    win_start = "2026-12-01T01:11:44Z"
+    win_end = "2026-12-01T01:13:46Z"
+    win_start_ep = service._iso_timestamp(win_start).timestamp()
+    win_end_ep = service._iso_timestamp(win_end).timestamp()
+    host_window = ("2026-12-01T01:15:20Z", "2026-12-01T01:18:27Z")
+
+    # 1. Prometheus traffic probe sees activity at unshifted win_end and none at shifted win_end + raw_offset
+    probe_times_seen: list[str] = []
+    range_windows_seen: list[tuple[str, str]] = []
+
+    def handler_probe(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/api/v1/query":
+            q = request.url.params.get("query", "")
+            if q == "time()":
+                # Not called when _prometheus_clock_offset is patched, kept for completeness.
+                return httpx.Response(
+                    200, json={"status": "success", "data": {"resultType": "scalar", "result": [0, "0"]}}
+                )
+            t_param = request.url.params.get("time")
+            if t_param is not None and "vllm:e2e_request_latency_seconds_count" in q:
+                probe_times_seen.append(t_param)
+                t_ep = service._iso_timestamp(t_param).timestamp()
+                if abs(t_ep - win_end_ep) < 1.0:
+                    return httpx.Response(
+                        200, json={"status": "success", "data": {"result": [{"metric": {}, "value": [t_ep, "42"]}]}}
+                    )
+                return httpx.Response(200, json={"status": "success", "data": {"result": []}})
+            return httpx.Response(200, json={"status": "success", "data": {"result": []}})
+        if request.url.path == "/api/v1/query_range":
+            q = request.url.params.get("query", "")
+            s_param = request.url.params.get("start", "")
+            e_param = request.url.params.get("end", "")
+            range_windows_seen.append((s_param, e_param))
+            if "vllm:request_success_total" in q and "finished_reason" not in q and "by (pod)" not in q:
+                return httpx.Response(
+                    200,
+                    json={
+                        "status": "success",
+                        "data": {"result": [{"metric": {}, "values": [[win_start_ep, "4.0"], [win_end_ep, "4.0"]]}]},
+                    },
+                )
+            if "vllm:num_requests_running" in q:
+                return httpx.Response(
+                    200,
+                    json={
+                        "status": "success",
+                        "data": {"result": [{"metric": {"pod": "vllm-0"}, "values": [[win_start_ep, "2"]]}]},
+                    },
+                )
+            return httpx.Response(200, json={"status": "success", "data": {"result": []}})
+        return httpx.Response(404)
+
+    monkeypatch.setattr(service, "_prometheus_clock_offset", AsyncMock(return_value=raw_offset))
+    monkeypatch.setattr(
+        service,
+        "create_prometheus_client",
+        lambda *_a, **_kw: httpx.AsyncClient(transport=httpx.MockTransport(handler_probe), base_url="http://prom:9090"),
+    )
+
+    res_probe = await service.collect_benchmark_observability(
+        "exec-f114",
+        win_start,
+        win_end,
+        allow_k8s_api=False,
+    )
+    assert len(probe_times_seen) == 2
+    assert res_probe["status"] == "available"
+    assert res_probe["clock_alignment"]["offset_seconds"] == pytest.approx(raw_offset)
+    assert res_probe["clock_alignment"]["applied_offset_seconds"] == pytest.approx(0.0)
+    assert service._iso_timestamp(res_probe["clock_alignment"]["query_window"]["start"]).timestamp() == pytest.approx(
+        win_start_ep
+    )
+    assert service._iso_timestamp(res_probe["clock_alignment"]["query_window"]["end"]).timestamp() == pytest.approx(
+        win_end_ep
+    )
+    assert res_probe["series"][0]["timestamp"] == win_start
+    assert res_probe["summary"]["request_rate_rps"]["mean"] == pytest.approx(4.0)
+
+    # 2. When traffic probe is inconclusive (both empty), host_window proximity check still catches Prometheus-clock window
+    def handler_host_fallback(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/api/v1/query":
+            return httpx.Response(200, json={"status": "success", "data": {"result": []}})
+        return handler_probe(request)
+
+    monkeypatch.setattr(
+        service,
+        "create_prometheus_client",
+        lambda *_a, **_kw: httpx.AsyncClient(
+            transport=httpx.MockTransport(handler_host_fallback), base_url="http://prom:9090"
+        ),
+    )
+    res_host = await service.collect_benchmark_observability(
+        "exec-f114",
+        win_start,
+        win_end,
+        allow_k8s_api=False,
+        host_window=host_window,
+    )
+    assert res_host["clock_alignment"]["offset_seconds"] == pytest.approx(raw_offset)
+    assert res_host["clock_alignment"]["applied_offset_seconds"] == pytest.approx(0.0)
+    assert res_host["series"][0]["timestamp"] == win_start
+    assert res_host["summary"]["request_rate_rps"]["mean"] == pytest.approx(4.0)
+
+    # 3. Local-host aiperf run: window IS on backend host clock (~01:16:23Z..01:18:25Z), so raw_offset MUST be applied
+    local_start = "2026-12-01T01:16:23Z"
+    local_end = "2026-12-01T01:18:25Z"
+    local_start_ep = service._iso_timestamp(local_start).timestamp()
+    local_end_ep = service._iso_timestamp(local_end).timestamp()
+
+    def handler_local_host(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/api/v1/query":
+            return httpx.Response(200, json={"status": "success", "data": {"result": []}})
+        if request.url.path == "/api/v1/query_range":
+            q = request.url.params.get("query", "")
+            s_ep = service._iso_timestamp(request.url.params.get("start", "")).timestamp()
+            e_ep = service._iso_timestamp(request.url.params.get("end", "")).timestamp()
+            if abs(s_ep - (local_start_ep + raw_offset)) < 1.0 and abs(e_ep - (local_end_ep + raw_offset)) < 1.0:
+                if "vllm:request_success_total" in q and "finished_reason" not in q and "by (pod)" not in q:
+                    return httpx.Response(
+                        200,
+                        json={
+                            "status": "success",
+                            "data": {"result": [{"metric": {}, "values": [[local_start_ep + raw_offset, "6.0"]]}]},
+                        },
+                    )
+                if "vllm:num_requests_running" in q:
+                    return httpx.Response(
+                        200,
+                        json={
+                            "status": "success",
+                            "data": {
+                                "result": [
+                                    {"metric": {"pod": "vllm-0"}, "values": [[local_start_ep + raw_offset, "2"]]}
+                                ]
+                            },
+                        },
+                    )
+            return httpx.Response(200, json={"status": "success", "data": {"result": []}})
+        return httpx.Response(404)
+
+    monkeypatch.setattr(
+        service,
+        "create_prometheus_client",
+        lambda *_a, **_kw: httpx.AsyncClient(
+            transport=httpx.MockTransport(handler_local_host), base_url="http://prom:9090"
+        ),
+    )
+    res_local = await service.collect_benchmark_observability(
+        "exec-f114",
+        local_start,
+        local_end,
+        allow_k8s_api=False,
+        host_window=host_window,
+    )
+    assert res_local["clock_alignment"]["offset_seconds"] == pytest.approx(raw_offset)
+    assert res_local["clock_alignment"]["applied_offset_seconds"] == pytest.approx(raw_offset)
+    assert service._iso_timestamp(res_local["clock_alignment"]["query_window"]["start"]).timestamp() == pytest.approx(
+        local_start_ep + raw_offset
+    )
+    assert res_local["series"][0]["timestamp"] == local_start
+    assert res_local["summary"]["request_rate_rps"]["mean"] == pytest.approx(6.0)
+
+
+@pytest.mark.asyncio
+async def test_nvidia_lowercase_hostname_8hex_pci_and_model_name(monkeypatch):
+    """Lowercase hostname, 8-hex zero-padded pci_bus_id, and modelName resolve consistently across views."""
+    from llm_d_lens.hardware.registry import get_profile
+
+    nvidia_prof = get_profile("nvidia")
+    assert (
+        service._canonical_metric_node({"hostname": "skyocean"}, ["Hostname"], None, allow_instance=False) == "skyocean"
+    )
+    assert service._normalize_pci_bdf("00000000:35:00.0") == "0000:35:00.0"
+    assert service._extract_pci_domain("00000000:35:00.0") == "0000:35"
+
+    monkeypatch.setattr(
+        service,
+        "_prometheus_endpoint",
+        AsyncMock(return_value=PrometheusEndpoint(base_url="http://127.0.0.1:19090", source="explicit_url")),
+    )
+    monkeypatch.setattr(service, "list_resources", AsyncMock(side_effect=AssertionError("No K8s list_resources")))
+    monkeypatch.setattr(service, "_discover_epp_service", AsyncMock(side_effect=AssertionError("No K8s EPP")))
+    monkeypatch.setattr(service, "_hardware_profiles", lambda: [nvidia_prof])
+
+    dcgm_labels = {
+        "hostname": "skyocean",
+        "pci_bus_id": "00000000:35:00.0",
+        "gpu": "0",
+        "UUID": "GPU-111",
+        "modelName": "NVIDIA A100-SXM4-80GB",
+        "namespace": "gpu-operator",
+        "pod": "dcgm-exporter-xyz",
+    }
+
+    async def fake_query(_client, promql):
+        if "kube_pod_labels" in promql:
+            return [{"metric": {"pod": "vllm-0", "label_llm_d_ai_role": "decode"}, "value": [1000, "1"]}]
+        if "kube_pod_info" in promql:
+            return [{"metric": {"pod": "vllm-0", "namespace": "ns-nv-pci", "node": "skyocean"}, "value": [1000, "1"]}]
+        if "kube_pod_container_resource_requests" in promql:
+            return [{"metric": {"pod": "vllm-0", "container": "vllm", "resource": "nvidia_com_gpu"}, "value": [1, "1"]}]
+        if "DCGM_FI_DEV_GPU_UTIL" in promql and 'namespace="ns-nv-pci"' not in promql:
+            return [{"metric": dcgm_labels, "value": [1000, "65.0"]}]
+        return []
+
+    async def fake_range(_client, promql, _start, _end, _step):
+        if "vllm:num_requests_running" in promql:
+            return [{"metric": {"pod": "vllm-0"}, "values": [[1000, "1"]]}]
+        if 'namespace="ns-nv-pci"' in promql:
+            return []
+        if "DCGM_FI_DEV_GPU_UTIL" in promql:
+            return [{"metric": dcgm_labels, "values": [[1000, "65.0"]]}]
+        return []
+
+    monkeypatch.setattr(service, "_query", fake_query)
+    monkeypatch.setattr(service, "_query_range", fake_range)
+
+    res = await service.collect_namespace_observability(
+        "c-nv-pci",
+        "ns-nv-pci",
+        "1970-01-01T00:16:40Z",
+        "1970-01-01T00:17:00Z",
+        allow_k8s_api=False,
+    )
+    assert res["per_node"][0]["accelerator_model"] == "NVIDIA A100-SXM4-80GB"
+    dev = res["per_node"][0]["devices"][0]
+    assert dev["device_id"] == "0000:35:00.0"
+    assert dev["pci_bdf"] == "0000:35:00.0"
+    assert dev["pci_domain"] == "0000:35"
+    assert dev["model"] == "NVIDIA A100-SXM4-80GB"
+    assert dev["allocated"] is True
+    assert res["device_telemetry"]["devices"] == [{"node": "skyocean", **dev}]
+
+
+@pytest.mark.asyncio
+async def test_tier2_7gpu_partially_allocated_consistent_active_device_and_power_swing_tiebreak(monkeypatch):
+    """7-GPU node with allocated=1 picks active gpu=1 (not idle gpu=0 with higher VRAM) across all views."""
+    from llm_d_lens.hardware.registry import get_profile
+
+    nvidia_prof = get_profile("nvidia")
+    monkeypatch.setattr(
+        service,
+        "_prometheus_endpoint",
+        AsyncMock(return_value=PrometheusEndpoint(base_url="http://127.0.0.1:19090", source="explicit_url")),
+    )
+    monkeypatch.setattr(service, "list_resources", AsyncMock(side_effect=AssertionError("No K8s list_resources")))
+    monkeypatch.setattr(service, "_discover_epp_service", AsyncMock(side_effect=AssertionError("No K8s EPP")))
+    monkeypatch.setattr(service, "_hardware_profiles", lambda: [nvidia_prof])
+
+    def _dcgm_lbl(idx: int) -> dict[str, str]:
+        pci = f"00000000:{0x35 + idx:02x}:00.0"
+        return {
+            "hostname": "skyocean",
+            "pci_bus_id": pci,
+            "gpu": str(idx),
+            "UUID": f"GPU-{idx}",
+            "modelName": "NVIDIA A100-SXM4-80GB",
+            "namespace": "gpu-operator",
+            "pod": "dcgm-exporter-ds",
+        }
+
+    async def fake_query(_client, promql):
+        if "kube_pod_labels" in promql:
+            return [{"metric": {"pod": "vllm-decode-0", "label_llm_d_ai_role": "decode"}, "value": [1000, "1"]}]
+        if "kube_pod_info" in promql:
+            return [
+                {"metric": {"pod": "vllm-decode-0", "namespace": "ns-7gpu", "node": "skyocean"}, "value": [1000, "1"]}
+            ]
+        if "kube_pod_container_resource_requests" in promql:
+            return [
+                {
+                    "metric": {"pod": "vllm-decode-0", "container": "vllm", "resource": "nvidia_com_gpu"},
+                    "value": [1, "1"],
+                }
+            ]
+        if "DCGM_FI_DEV_GPU_UTIL" in promql and 'namespace="ns-7gpu"' not in promql:
+            return [{"metric": _dcgm_lbl(i), "value": [1000, "0"]} for i in range(7)]
+        return []
+
+    include_util = {"enabled": True}
+
+    async def fake_range(_client, promql, _start, _end, _step):
+        if "vllm:num_requests_running" in promql:
+            return [{"metric": {"pod": "vllm-decode-0"}, "values": [[1000, "1"], [1005, "1"]]}]
+        if 'namespace="ns-7gpu"' in promql:
+            return []
+        if "DCGM_FI_DEV_GPU_UTIL" in promql:
+            if not include_util["enabled"]:
+                return []
+            return [
+                {
+                    "metric": _dcgm_lbl(i),
+                    "values": [[1000, "48.8"], [1005, "100.0"]] if i == 1 else [[1000, "0.0"], [1005, "0.0"]],
+                }
+                for i in range(7)
+            ]
+        if "DCGM_FI_DEV_POWER_USAGE" in promql:
+            return [
+                {
+                    "metric": _dcgm_lbl(i),
+                    "values": (
+                        [[1000, "142.6"], [1005, "275.0"]]
+                        if i == 1
+                        else [[1000, "112.3"], [1005, "112.3"]]
+                        if i == 0
+                        else [[1000, "35.0"], [1005, "35.0"]]
+                    ),
+                }
+                for i in range(7)
+            ]
+        if "DCGM_FI_DEV_FB_USED" in promql:
+            return [
+                {
+                    "metric": _dcgm_lbl(i),
+                    "values": (
+                        [[1000, "75430"], [1005, "75430"]]
+                        if i == 0
+                        else [[1000, "73730"], [1005, "73730"]]
+                        if i == 1
+                        else [[1000, "0"], [1005, "0"]]
+                    ),
+                }
+                for i in range(7)
+            ]
+        return []
+
+    monkeypatch.setattr(service, "_query", fake_query)
+    monkeypatch.setattr(service, "_query_range", fake_range)
+
+    # Part 1: Utilization + power + FB_USED -> gpu=1 (0000:36:00.0) wins across summary, series, per_pod, per_node, device_telemetry
+    res = await service.collect_namespace_observability(
+        "c-7gpu",
+        "ns-7gpu",
+        "1970-01-01T00:16:40Z",
+        "1970-01-01T00:17:00Z",
+        allow_k8s_api=False,
+    )
+    assert res["summary"]["gpu_utilization_percent"]["mean"] == pytest.approx(74.4)
+    assert res["summary"]["gpu_utilization_percent"]["max"] == pytest.approx(100.0)
+    assert res["summary"]["gpu_power_watts"]["mean"] == pytest.approx(208.8)
+    assert res["summary"]["gpu_framebuffer_used_bytes"]["mean"] == pytest.approx(73730 * 1024 * 1024)
+    assert res["per_pod"][0]["gpu_utilization_percent"]["mean"] == pytest.approx(74.4)
+    assert res["per_node"][0]["gpu_power_watts"]["mean"] == pytest.approx(208.8)
+    devs_by_pci = {d["pci_bdf"]: d for d in res["per_node"][0]["devices"]}
+    assert devs_by_pci["0000:36:00.0"]["allocated"] is True
+    assert devs_by_pci["0000:35:00.0"]["allocated"] is False
+    assert sum(1 for d in res["per_node"][0]["devices"] if d["allocated"]) == 1
+    dt_devs_by_pci = {d["pci_bdf"]: d for d in res["device_telemetry"]["devices"]}
+    assert dt_devs_by_pci["0000:36:00.0"]["allocated"] is True
+    assert dt_devs_by_pci["0000:35:00.0"]["allocated"] is False
+
+    # Part 2: Utilization absent -> dynamic power swing on gpu=1 beats flat idle gpu=0 with slightly higher static VRAM
+    include_util["enabled"] = False
+    res_no_util = await service.collect_namespace_observability(
+        "c-7gpu",
+        "ns-7gpu",
+        "1970-01-01T00:16:40Z",
+        "1970-01-01T00:17:00Z",
+        allow_k8s_api=False,
+    )
+    assert res_no_util["summary"]["gpu_power_watts"]["mean"] == pytest.approx(208.8)
+    assert res_no_util["summary"]["gpu_framebuffer_used_bytes"]["mean"] == pytest.approx(73730 * 1024 * 1024)
+    no_util_devs = {d["pci_bdf"]: d for d in res_no_util["per_node"][0]["devices"]}
+    assert no_util_devs["0000:36:00.0"]["allocated"] is True
+    assert no_util_devs["0000:35:00.0"]["allocated"] is False
+
+
+@pytest.mark.asyncio
+async def test_vllm_v1_kv_cache_and_v0_gpu_cache_fallback(monkeypatch):
+    """Both vLLM V1 (kv_cache_usage_perc) and V0 (gpu_cache_usage_perc) populate cache usage metrics."""
+    monkeypatch.setattr(service, "_deployment_target", lambda *_: (object(), "ns-kv", "c-kv"))
+    monkeypatch.setattr(
+        service,
+        "_prometheus_endpoint",
+        AsyncMock(return_value=PrometheusEndpoint(base_url="http://127.0.0.1:19090", source="explicit_url")),
+    )
+    monkeypatch.setattr(
+        service,
+        "_discover_components",
+        AsyncMock(return_value={"epp": [], "prefill": [], "decode": ["w-0"]}),
+    )
+    monkeypatch.setattr(service, "list_resources", AsyncMock(return_value=[]))
+    monkeypatch.setattr(service, "_query", AsyncMock(return_value=[]))
+    monkeypatch.setattr(service, "_prometheus_clock_offset", AsyncMock(return_value=0.0))
+
+    mode = {"v1": True}
+
+    async def fake_range(_client, promql, _start, _end, _step):
+        if "vllm:num_requests_running" in promql:
+            return [{"metric": {"pod": "w-0"}, "values": [[1000, "1"]]}]
+        if mode["v1"] and "vllm:kv_cache_usage_perc" in promql:
+            return [{"metric": {"pod": "w-0"}, "values": [[1000, "62.5"]]}]
+        if (not mode["v1"]) and "vllm:gpu_cache_usage_perc" in promql:
+            return [{"metric": {"pod": "w-0"}, "values": [[1000, "48.0"]]}]
+        return []
+
+    monkeypatch.setattr(service, "_query_range", fake_range)
+
+    res_v1 = await service.collect_benchmark_observability("exec-kv", "1970-01-01T00:16:40Z", "1970-01-01T00:17:00Z")
+    assert res_v1["summary"]["kv_cache_usage_percent"]["mean"] == pytest.approx(62.5)
+    assert res_v1["summary"]["gpu_cache_usage_percent"]["mean"] == pytest.approx(62.5)
+    assert res_v1["per_pod"][0]["kv_cache_usage_percent"]["mean"] == pytest.approx(62.5)
+    assert res_v1["per_pod"][0]["gpu_cache_usage_percent"]["mean"] == pytest.approx(62.5)
+
+    mode["v1"] = False
+    res_v0 = await service.collect_benchmark_observability("exec-kv", "1970-01-01T00:16:40Z", "1970-01-01T00:17:00Z")
+    assert res_v0["summary"]["kv_cache_usage_percent"]["mean"] == pytest.approx(48.0)
+    assert res_v0["summary"]["gpu_cache_usage_percent"]["mean"] == pytest.approx(48.0)
+    assert res_v0["per_pod"][0]["kv_cache_usage_percent"]["mean"] == pytest.approx(48.0)
+    assert res_v0["per_pod"][0]["gpu_cache_usage_percent"]["mean"] == pytest.approx(48.0)
+
+
+@pytest.mark.asyncio
+async def test_nvidia_dra_and_live_discovery_with_pci_bus_id_keep_direct_paths(monkeypatch):
+    """Adding pci: pci_bus_id to nvidia.json must not route NVIDIA DRA or live DCGM into XPUM PCI join."""
+    import httpx
+
+    from llm_d_lens.hardware.registry import get_profile
+
+    nvidia_prof = get_profile("nvidia")
+    xpu_prof = get_profile("intel-xpu")
+    assert nvidia_prof is not None and xpu_prof is not None
+
+    # 1. _discover_prometheus_live_profiles with consumer-labeled NVIDIA 8-hex pci_bus_id
+    async def fake_live_query(_client, promql):
+        if "DCGM_FI_DEV_GPU_UTIL" in promql:
+            return [
+                {
+                    "metric": {
+                        "namespace": "ns-nv-live",
+                        "pod": "nv-w-0",
+                        "hostname": "skyocean",
+                        "pci_bus_id": "00000000:35:00.0",
+                        "modelName": "NVIDIA A100-SXM4-80GB",
+                    },
+                    "value": [1, "82.0"],
+                }
+            ]
+        return []
+
+    async with httpx.AsyncClient() as client:
+        selected, allocs = await service._discover_prometheus_live_profiles(
+            client,
+            ["ns-nv-live"],
+            {"nv-w-0"},
+            [nvidia_prof, xpu_prof],
+            query_fn=fake_live_query,
+        )
+    assert [p.id for p in selected] == ["nvidia"]
+    assert selected[0].telemetry.allocation_join == "extended-resource"
+    assert allocs == {}
+
+    # 2. NVIDIA DRA (use_k8s=True with ResourceClaim + ResourceSlice) keeps direct pod-labelled DCGM queries
+    monkeypatch.setattr(
+        service,
+        "_prometheus_endpoint",
+        AsyncMock(return_value=PrometheusEndpoint(base_url="http://127.0.0.1:19090", source="explicit_url")),
+    )
+    monkeypatch.setattr(
+        service,
+        "_discover_components",
+        AsyncMock(return_value={"epp": [], "prefill": [], "decode": ["nv-dra-0"]}),
+    )
+    monkeypatch.setattr(service, "_hardware_profiles", lambda: [nvidia_prof])
+
+    async def fake_k8s(kind, **_kwargs):
+        if kind == "pods":
+            return [
+                {
+                    "metadata": {"name": "nv-dra-0", "uid": "uid-nv-0", "namespace": "ns-nv-dra"},
+                    "spec": {"nodeName": "skyocean", "containers": [{"name": "vllm"}]},
+                }
+            ]
+        if kind == "resourceclaims.resource.k8s.io":
+            return [
+                {
+                    "metadata": {"name": "claim-nv-0", "namespace": "ns-nv-dra"},
+                    "status": {
+                        "reservedFor": [{"resource": "pods", "name": "nv-dra-0", "uid": "uid-nv-0"}],
+                        "allocation": {
+                            "devices": {
+                                "results": [{"driver": "gpu.nvidia.com", "pool": "skyocean", "device": "gpu-0"}]
+                            }
+                        },
+                    },
+                }
+            ]
+        if kind == "resourceslices.resource.k8s.io":
+            return [
+                {
+                    "spec": {
+                        "driver": "gpu.nvidia.com",
+                        "nodeName": "skyocean",
+                        "pool": {"name": "skyocean"},
+                        "devices": [{"name": "gpu-0", "attributes": {"pciAddress": {"string": "00000000:35:00.0"}}}],
+                    }
+                }
+            ]
+        return []
+
+    seen_range_queries: list[str] = []
+
+    async def fake_dra_range(_client, promql, _start, _end, _step):
+        seen_range_queries.append(promql)
+        if "vllm:num_requests_running" in promql:
+            return [{"metric": {"pod": "nv-dra-0"}, "values": [[1000, "1"]]}]
+        if "DCGM_FI_DEV_GPU_UTIL" in promql and 'namespace="ns-nv-dra"' in promql:
+            return [
+                {
+                    "metric": {
+                        "namespace": "ns-nv-dra",
+                        "pod": "nv-dra-0",
+                        "hostname": "skyocean",
+                        "pci_bus_id": "00000000:35:00.0",
+                        "modelName": "NVIDIA A100-SXM4-80GB",
+                    },
+                    "values": [[1000, "78.5"]],
+                }
+            ]
+        return []
+
+    monkeypatch.setattr(service, "list_resources", fake_k8s)
+    monkeypatch.setattr(service, "_query", AsyncMock(return_value=[]))
+    monkeypatch.setattr(service, "_query_range", fake_dra_range)
+
+    res_dra = await service.collect_namespace_observability(
+        "c-nv-dra",
+        "ns-nv-dra",
+        "1970-01-01T00:16:40Z",
+        "1970-01-01T00:17:00Z",
+        allow_k8s_api=True,
+    )
+    assert any('DCGM_FI_DEV_GPU_UTIL{namespace="ns-nv-dra"}' in q for q in seen_range_queries)
+    assert res_dra["summary"]["gpu_utilization_percent"]["mean"] == pytest.approx(78.5)
+    assert res_dra["per_pod"][0]["gpu_utilization_percent"]["mean"] == pytest.approx(78.5)
+    assert res_dra["device_telemetry"]["scope"] == "exporter-pod-labels"

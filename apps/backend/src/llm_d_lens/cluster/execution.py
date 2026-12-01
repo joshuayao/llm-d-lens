@@ -616,69 +616,7 @@ _GATEWAY_WAIT_SLICE_SECONDS = 15
 _POLL_COMMAND_SLICE_SECONDS = 30
 _DNS1123_LABEL_RE = re.compile(r"^[a-z0-9]([-a-z0-9]*[a-z0-9])?$")
 _DNS1123_SUBDOMAIN_RE = re.compile(r"^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$")
-_NODE_PORT_RE = re.compile(r"nodePort:\s*(\d+)")
-
-
-def _gateway_manifest_istio_hint(operation: Any) -> bool | None:
-    """Return whether ``operation`` targets Istio from its manifests, or ``None`` if inconclusive."""
-    manifests = getattr(getattr(operation, "apply", None), "manifests", None) or ()
-    for document in manifests:
-        if not isinstance(document, Mapping) or document.get("kind") != "GatewayClass":
-            continue
-        spec = document.get("spec")
-        controller = str((spec.get("controllerName") if isinstance(spec, Mapping) else "") or "").lower()
-        return "istio" in controller
-    for document in manifests:
-        if not isinstance(document, Mapping) or document.get("kind") != "Gateway":
-            continue
-        spec = document.get("spec")
-        class_name = str((spec.get("gatewayClassName") if isinstance(spec, Mapping) else "") or "").strip().lower()
-        if class_name:
-            return class_name == "istio"
-        metadata = document.get("metadata")
-        labels = metadata.get("labels") if isinstance(metadata, Mapping) else None
-        provider_label = (
-            str((labels.get("lens.ai/gateway-provider") if isinstance(labels, Mapping) else "") or "").strip().lower()
-        )
-        if provider_label:
-            return provider_label == "istio"
-    return None
-
-
-def _gateway_payload_is_istio(gateway_obj: Mapping[str, Any] | None) -> bool:
-    if not isinstance(gateway_obj, Mapping):
-        return False
-    spec = gateway_obj.get("spec")
-    if isinstance(spec, Mapping):
-        class_name = str(spec.get("gatewayClassName") or "").strip().lower()
-        if class_name:
-            return class_name == "istio"
-    metadata = gateway_obj.get("metadata")
-    labels = metadata.get("labels") if isinstance(metadata, Mapping) else None
-    if isinstance(labels, Mapping):
-        provider_label = str(labels.get("lens.ai/gateway-provider") or "").strip().lower()
-        if provider_label:
-            return provider_label == "istio"
-    return False
-
-
-def _gateway_node_port(operation: Any) -> int | None:
-    manifests = getattr(getattr(operation, "apply", None), "manifests", None) or ()
-    for document in manifests:
-        if not isinstance(document, Mapping) or document.get("kind") != "ConfigMap":
-            continue
-        data = document.get("data")
-        if not isinstance(data, Mapping):
-            continue
-        service = data.get("service")
-        if not isinstance(service, str):
-            continue
-        match = _NODE_PORT_RE.search(service)
-        if match is not None:
-            value = int(match.group(1))
-            if 30000 <= value <= 32767:
-                return value
-    return None
+_NODEPORT_CAPABLE_PROVIDERS = frozenset({"istio", "envoy-ai-gateway", "agentgateway"})
 
 
 def _gateway_wait_target(wait: Any) -> tuple[str, str] | None:
@@ -692,6 +630,8 @@ def _gateway_wait_target(wait: Any) -> tuple[str, str] | None:
     if sep != "/" or kind != "gateway" or not name or "/" in name:
         return None
     if len(name) > 246 or not _DNS1123_SUBDOMAIN_RE.fullmatch(name):
+        return None
+    if any(len(label) > 63 for label in name.split(".")):
         return None
     return name, namespace
 
@@ -713,42 +653,78 @@ def _parse_kubectl_json_object(stdout: str | None) -> dict[str, Any] | None:
     return payload
 
 
-def _gateway_has_address_not_assigned(gateway_obj: Mapping[str, Any] | None) -> bool:
+def _gateway_has_condition(
+    gateway_obj: Mapping[str, Any] | None,
+    *,
+    condition_type: str,
+    status: str,
+    reason: str | None = None,
+) -> bool:
     if not isinstance(gateway_obj, Mapping):
         return False
-    status = gateway_obj.get("status")
-    if not isinstance(status, Mapping):
+    status_obj = gateway_obj.get("status")
+    if not isinstance(status_obj, Mapping):
         return False
-    conditions = status.get("conditions")
+    conditions = status_obj.get("conditions")
     if not isinstance(conditions, list):
         return False
     for condition in conditions:
         if not isinstance(condition, Mapping):
             continue
-        if (
-            condition.get("type") == "Programmed"
-            and str(condition.get("status")) == "False"
-            and condition.get("reason") == "AddressNotAssigned"
-        ):
-            return True
+        if condition.get("type") != condition_type or str(condition.get("status")) != status:
+            continue
+        if reason is not None and condition.get("reason") != reason:
+            continue
+        return True
     return False
 
 
-async def _maybe_fallback_istio_gateway_to_nodeport(
+def _gateway_has_address_not_assigned(gateway_obj: Mapping[str, Any] | None) -> bool:
+    return _gateway_has_condition(
+        gateway_obj,
+        condition_type="Programmed",
+        status="False",
+        reason="AddressNotAssigned",
+    )
+
+
+def _gateway_is_accepted(gateway_obj: Mapping[str, Any] | None) -> bool:
+    return _gateway_has_condition(gateway_obj, condition_type="Accepted", status="True")
+
+
+def _service_has_pending_load_balancer(service_obj: Mapping[str, Any] | None) -> bool:
+    if not isinstance(service_obj, Mapping):
+        return False
+    spec = service_obj.get("spec")
+    if not isinstance(spec, Mapping) or spec.get("type") != "LoadBalancer":
+        return False
+    status = service_obj.get("status")
+    lb = status.get("loadBalancer") if isinstance(status, Mapping) else None
+    ingress = lb.get("ingress") if isinstance(lb, Mapping) else None
+    return not ingress
+
+
+async def _maybe_fallback_gateway_to_nodeport(
     runner: Any,
     operation: Any,
     wait: Any,
     *,
     deadline: float,
+    failed_slices: int = 1,
 ) -> bool:
     if getattr(operation, "id", None) != "gateway.manifests":
         return False
     parsed_target = _gateway_wait_target(wait)
     if parsed_target is None:
         return False
-    istio_hint = _gateway_manifest_istio_hint(operation)
-    if istio_hint is False:
+    manifests = getattr(getattr(operation, "apply", None), "manifests", None) or ()
+    manifest_provider = _remediation.detect_gateway_provider_from_manifests(manifests)
+    if manifest_provider is not None and manifest_provider not in _NODEPORT_CAPABLE_PROVIDERS:
         return False
+    if manifest_provider is not None:
+        explicit_service_type, _ = _remediation.gateway_manifest_service_config(manifests, manifest_provider)
+        if explicit_service_type and explicit_service_type.lower() in {"nodeport", "clusterip"}:
+            return False
     remaining_seconds = deadline - time.monotonic()
     if remaining_seconds <= 0:
         return False
@@ -763,53 +739,54 @@ async def _maybe_fallback_istio_gateway_to_nodeport(
     if get_result.returncode != 0:
         return False
     gateway_obj = _parse_kubectl_json_object(get_result.stdout)
-    if istio_hint is None and not _gateway_payload_is_istio(gateway_obj):
+    provider = manifest_provider or _remediation.detect_gateway_provider_from_payload(gateway_obj)
+    if provider not in _NODEPORT_CAPABLE_PROVIDERS:
+        return False
+    explicit_service_type, node_port = _remediation.gateway_manifest_service_config(manifests, provider)
+    if explicit_service_type and explicit_service_type.lower() in {"nodeport", "clusterip"}:
         return False
     if not _gateway_has_address_not_assigned(gateway_obj):
-        return False
+        if failed_slices < 2 or not _gateway_is_accepted(gateway_obj):
+            return False
+        svc_query = _remediation.gateway_backing_service_query(provider, gateway_name, gateway_namespace)
+        if svc_query is None:
+            return False
+        remaining_seconds = deadline - time.monotonic()
+        if remaining_seconds <= 0:
+            return False
+        svc_namespace, svc_selector = svc_query
+        svc_slice = min(max(1, int(remaining_seconds)), _GATEWAY_WAIT_SLICE_SECONDS)
+        svc_result = await _run_wait_command(
+            runner,
+            ["kubectl", "get", "svc", "-l", svc_selector, "--namespace", svc_namespace, "-o", "json"],
+            operation_id=operation.id,
+            timeout=svc_slice + _WAIT_SUBPROCESS_GRACE_SECONDS,
+        )
+        if svc_result.returncode != 0:
+            return False
+        if not _service_has_pending_load_balancer(_parse_kubectl_json_object(svc_result.stdout)):
+            return False
     if time.monotonic() >= deadline:
         return False
     import yaml  # noqa: PLC0415
 
-    config_name = f"{gateway_name}-config"
-    node_port = _gateway_node_port(operation)
-    service_lines = ["spec:", "  type: NodePort"]
-    if node_port is not None:
-        service_lines.extend(
-            [
-                "  ports:",
-                "  - name: http",
-                "    port: 80",
-                f"    nodePort: {node_port}",
-            ]
+    try:
+        resource_doc, patch_dict = _remediation.gateway_nodeport_fallback_spec(
+            provider,
+            gateway_name,
+            gateway_namespace,
+            node_port,
         )
-    config_map = {
-        "apiVersion": "v1",
-        "kind": "ConfigMap",
-        "metadata": {"name": config_name, "namespace": gateway_namespace},
-        "data": {"service": "\n".join(service_lines) + "\n"},
-    }
+    except AdminScriptValidationError:
+        return False
     await _run_operation_command(
         runner,
         ["kubectl", "apply", "--namespace", gateway_namespace, "-f", "-"],
         operation_id=operation.id,
-        input=yaml.safe_dump(config_map, sort_keys=False),
+        input=yaml.safe_dump(resource_doc, sort_keys=False),
         timeout=60,
     )
-    patch_payload = json.dumps(
-        {
-            "spec": {
-                "infrastructure": {
-                    "parametersRef": {
-                        "group": "",
-                        "kind": "ConfigMap",
-                        "name": config_name,
-                    }
-                }
-            }
-        },
-        separators=(",", ":"),
-    )
+    patch_payload = json.dumps(patch_dict, separators=(",", ":"))
     await _run_operation_command(
         runner,
         [
@@ -831,6 +808,7 @@ async def _maybe_fallback_istio_gateway_to_nodeport(
 async def _wait_for_operation(runner: Any, operation: Any, wait: Any) -> None:
     deadline = time.monotonic() + max(1, int(wait.timeout_seconds))
     nodeport_retried = False
+    failed_gateway_slices = 0
     while True:
         remaining = max(1, int(deadline - time.monotonic()))
         if wait.kind == "node-label":
@@ -867,18 +845,18 @@ async def _wait_for_operation(runner: Any, operation: Any, wait: Any) -> None:
             )
             if result.returncode == 0:
                 return
-            if (
-                wait.kind == "gateway-programmed"
-                and not nodeport_retried
-                and await _maybe_fallback_istio_gateway_to_nodeport(
+            if wait.kind == "gateway-programmed":
+                failed_gateway_slices += 1
+                if not nodeport_retried and await _maybe_fallback_gateway_to_nodeport(
                     runner,
                     operation,
                     wait,
                     deadline=deadline,
-                )
-            ):
-                nodeport_retried = True
-                continue
+                    failed_slices=failed_gateway_slices,
+                ):
+                    nodeport_retried = True
+                    deadline = time.monotonic() + max(1, int(wait.timeout_seconds))
+                    continue
         if time.monotonic() >= deadline:
             raise OperationWaitFailedError(operation.id, wait.kind)
         await asyncio.sleep(1)

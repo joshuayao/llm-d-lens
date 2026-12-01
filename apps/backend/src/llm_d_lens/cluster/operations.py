@@ -596,6 +596,10 @@ def _gateway_manifest_checks(plan: ProvisioningPlan) -> tuple[CheckRule, ...]:
                 scope="namespace",
             )
         )
+        checks.update(
+            CheckRule(verb=verb, api_group="agentgateway.dev", resource="agentgatewayparameters", scope="namespace")
+            for verb in ("get", "create", "update", "patch")
+        )
     elif provider == "istio":
         checks.add(
             CheckRule(

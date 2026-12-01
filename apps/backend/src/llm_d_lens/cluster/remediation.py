@@ -28,6 +28,14 @@ from typing import Any
 import yaml
 
 from llm_d_lens.hardware.service import NFD_FEATURE_RULES_CRD
+from llm_d_lens.model_service.gateway_providers import (
+    AGENTGATEWAY_API,
+    AGENTGATEWAY_API_GROUP,
+    ENVOY_GATEWAY_API,
+    ENVOY_GATEWAY_API_GROUP,
+    GATEWAY_PROVIDER_LABEL,
+    _envoy_service,
+)
 
 from .operations import ChartCRDSource, NfdCoexistence, Operation, OperationApply, OperationWait
 from .plan import ProvisioningPlan, plan_hash, plan_hash16
@@ -98,6 +106,10 @@ _CLEANUP_KIND_SPECS: dict[str, tuple[str, str | None]] = {
     "agentgatewaypolicy.agentgateway.dev": (
         "agentgatewaypolicy.agentgateway.dev",
         "agentgatewaypolicies.agentgateway.dev",
+    ),
+    "agentgatewayparameters.agentgateway.dev": (
+        "agentgatewayparameters.agentgateway.dev",
+        "agentgatewayparameters.agentgateway.dev",
     ),
     "envoyfilter.networking.istio.io": (
         "envoyfilter.networking.istio.io",
@@ -391,86 +403,354 @@ def _timeout_arg(timeout_seconds: int) -> str:
     return f" --timeout={int(timeout_seconds)}s"
 
 
-def _gateway_is_istio(operation: Operation) -> bool:
-    for document in operation.apply.manifests:
-        if not isinstance(document, Mapping) or document.get("kind") != "GatewayClass":
-            continue
-        spec = document.get("spec") or {}
-        controller = str(spec.get("controllerName") or "").lower()
-        return "istio" in controller
-    return False
+_NODEPORT_CAPABLE_PROVIDERS = frozenset({"istio", "envoy-ai-gateway", "agentgateway"})
+_KNOWN_GATEWAY_PROVIDERS = _NODEPORT_CAPABLE_PROVIDERS | frozenset({"gke"})
 
 
-def _gateway_node_port(operation: Operation) -> int | None:
-    for document in operation.apply.manifests:
-        if not isinstance(document, Mapping) or document.get("kind") != "ConfigMap":
-            continue
-        data = document.get("data") or {}
-        service = data.get("service")
-        if not isinstance(service, str):
-            continue
-        match = re.search(r"nodePort:\s*(\d+)", service)
-        if match is not None:
-            value = int(match.group(1))
-            if 30000 <= value <= 32767:
-                return value
+def _classify_gateway_controller(controller_name: str) -> str:
+    lowered = controller_name.strip().lower()
+    if "istio" in lowered:
+        return "istio"
+    if "envoyproxy" in lowered or "envoy-ai-gateway" in lowered:
+        return "envoy-ai-gateway"
+    if "agentgateway" in lowered:
+        return "agentgateway"
+    if "gke" in lowered:
+        return "gke"
+    return "unknown"
+
+
+def _classify_gateway_class(class_name: str) -> str:
+    lowered = class_name.strip().lower()
+    if lowered in _KNOWN_GATEWAY_PROVIDERS:
+        return lowered
+    if lowered.startswith("gke"):
+        return "gke"
+    return "unknown"
+
+
+def detect_gateway_provider_from_payload(gateway_obj: Mapping[str, Any] | None) -> str | None:
+    """Detect the gateway provider from a ``Gateway`` manifest or live JSON object."""
+    if not isinstance(gateway_obj, Mapping):
+        return None
+    metadata = gateway_obj.get("metadata")
+    labels = metadata.get("labels") if isinstance(metadata, Mapping) else None
+    if isinstance(labels, Mapping):
+        provider_label = str(labels.get(GATEWAY_PROVIDER_LABEL) or "").strip().lower()
+        if provider_label:
+            return provider_label if provider_label in _KNOWN_GATEWAY_PROVIDERS else "unknown"
+    spec = gateway_obj.get("spec")
+    if isinstance(spec, Mapping):
+        class_name = str(spec.get("gatewayClassName") or "").strip()
+        if class_name:
+            return _classify_gateway_class(class_name)
     return None
 
 
+def detect_gateway_provider_from_manifests(manifests: Iterable[Any]) -> str | None:
+    """Detect the gateway provider from ``operation.apply.manifests``, or ``None`` if inconclusive."""
+    docs = [doc for doc in manifests if isinstance(doc, Mapping)]
+    for document in docs:
+        if document.get("kind") != "GatewayClass":
+            continue
+        spec = document.get("spec")
+        controller = str((spec.get("controllerName") if isinstance(spec, Mapping) else "") or "").strip()
+        if controller:
+            return _classify_gateway_controller(controller)
+    for document in docs:
+        if document.get("kind") != "Gateway":
+            continue
+        detected = detect_gateway_provider_from_payload(document)
+        if detected is not None:
+            return detected
+    return None
+
+
+def _valid_node_port(value: Any) -> int | None:
+    if type(value) is int and 30000 <= value <= 32767:
+        return value
+    return None
+
+
+def _extract_node_port_from_ports(ports: Any) -> int | None:
+    if not isinstance(ports, list):
+        return None
+    for entry in ports:
+        if isinstance(entry, Mapping):
+            port = _valid_node_port(entry.get("nodePort"))
+            if port is not None:
+                return port
+    return None
+
+
+def _referenced_parameters_name(docs: list[Mapping[str, Any]], expected_kind: str) -> str | None:
+    for document in docs:
+        if document.get("kind") != "Gateway":
+            continue
+        spec = document.get("spec")
+        infra = spec.get("infrastructure") if isinstance(spec, Mapping) else None
+        ref = infra.get("parametersRef") if isinstance(infra, Mapping) else None
+        if isinstance(ref, Mapping) and ref.get("kind") == expected_kind:
+            name = str(ref.get("name") or "").strip()
+            if name:
+                return name
+    return None
+
+
+def _manifest_metadata_name(document: Mapping[str, Any]) -> Any:
+    metadata = document.get("metadata")
+    return metadata.get("name") if isinstance(metadata, Mapping) else None
+
+
+def gateway_manifest_service_config(
+    manifests: Iterable[Any],
+    provider: str | None,
+) -> tuple[str | None, int | None]:
+    """Return ``(service_type, node_port)`` configured in ``manifests`` for ``provider``."""
+    docs = [doc for doc in manifests if isinstance(doc, Mapping)]
+    if provider == "istio":
+        ref_name = _referenced_parameters_name(docs, "ConfigMap")
+        for document in docs:
+            if document.get("kind") != "ConfigMap":
+                continue
+            if ref_name is not None and _manifest_metadata_name(document) != ref_name:
+                continue
+            data = document.get("data")
+            if not isinstance(data, Mapping):
+                continue
+            service = data.get("service")
+            if not isinstance(service, str):
+                continue
+            service_type: str | None = None
+            node_port: int | None = None
+            try:
+                parsed = yaml.safe_load(service)
+            except yaml.YAMLError:
+                parsed = None
+            if isinstance(parsed, Mapping):
+                spec = parsed.get("spec")
+                if isinstance(spec, Mapping):
+                    raw_type = str(spec.get("type") or "").strip()
+                    if raw_type:
+                        service_type = raw_type
+                    node_port = _extract_node_port_from_ports(spec.get("ports"))
+            if service_type is None:
+                type_match = re.search(r"type:\s*([A-Za-z]+)", service)
+                if type_match is not None:
+                    service_type = type_match.group(1)
+            if node_port is None:
+                port_match = re.search(r"nodePort:\s*(\d+)", service)
+                if port_match is not None:
+                    node_port = _valid_node_port(int(port_match.group(1)))
+            if service_type is not None or node_port is not None:
+                return service_type, node_port
+        return None, None
+    if provider == "envoy-ai-gateway":
+        ref_name = _referenced_parameters_name(docs, "EnvoyProxy")
+        for document in docs:
+            if document.get("kind") != "EnvoyProxy":
+                continue
+            if ref_name is not None and _manifest_metadata_name(document) != ref_name:
+                continue
+            spec = document.get("spec")
+            provider_cfg = spec.get("provider") if isinstance(spec, Mapping) else None
+            kube_cfg = provider_cfg.get("kubernetes") if isinstance(provider_cfg, Mapping) else None
+            envoy_svc = kube_cfg.get("envoyService") if isinstance(kube_cfg, Mapping) else None
+            if not isinstance(envoy_svc, Mapping):
+                continue
+            raw_type = str(envoy_svc.get("type") or "").strip() or None
+            patch = envoy_svc.get("patch")
+            patch_value = patch.get("value") if isinstance(patch, Mapping) else None
+            patch_spec = patch_value.get("spec") if isinstance(patch_value, Mapping) else None
+            patch_ports = patch_spec.get("ports") if isinstance(patch_spec, Mapping) else None
+            node_port = _extract_node_port_from_ports(patch_ports)
+            if raw_type is not None or node_port is not None:
+                return raw_type, node_port
+        return None, None
+    if provider == "agentgateway":
+        ref_name = _referenced_parameters_name(docs, "AgentgatewayParameters")
+        for document in docs:
+            if document.get("kind") != "AgentgatewayParameters":
+                continue
+            if ref_name is not None and _manifest_metadata_name(document) != ref_name:
+                continue
+            spec = document.get("spec")
+            service_cfg = spec.get("service") if isinstance(spec, Mapping) else None
+            service_spec = service_cfg.get("spec") if isinstance(service_cfg, Mapping) else None
+            if not isinstance(service_spec, Mapping):
+                continue
+            raw_type = str(service_spec.get("type") or "").strip() or None
+            node_port = _extract_node_port_from_ports(service_spec.get("ports"))
+            if raw_type is not None or node_port is not None:
+                return raw_type, node_port
+        return None, None
+    return None, None
+
+
+def gateway_backing_service_query(provider: str, gateway_name: str, namespace: str) -> tuple[str, str] | None:
+    """Return ``(service_namespace, label_selector)`` for the Gateway's data-plane Service."""
+    if provider in {"istio", "agentgateway"}:
+        return namespace, f"gateway.networking.k8s.io/gateway-name={gateway_name}"
+    if provider == "envoy-ai-gateway":
+        return (
+            "envoy-gateway-system",
+            f"gateway.envoyproxy.io/owning-gateway-name={gateway_name},"
+            f"gateway.envoyproxy.io/owning-gateway-namespace={namespace}",
+        )
+    return None
+
+
+def gateway_nodeport_fallback_spec(
+    provider: str,
+    gateway_name: str,
+    namespace: str,
+    node_port: int | None = None,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Build ``(resource_manifest, gateway_patch_dict)`` to switch a Gateway to NodePort."""
+    safe_gateway_name = _validate_resource_name(gateway_name, "gateway name")
+    safe_namespace = _validate_namespace(namespace, "gateway namespace")
+    valid_port = _valid_node_port(node_port)
+    if node_port is not None and valid_port is None:
+        raise AdminScriptValidationError(
+            f"gateway nodePort must be an integer between 30000 and 32767, got {node_port!r}"
+        )
+    if provider == "istio":
+        resource_name = _validate_resource_name(f"{safe_gateway_name}-config", "gateway fallback resource name")
+        service_lines = ["spec:", "  type: NodePort"]
+        if valid_port is not None:
+            service_lines.extend(["  ports:", "  - name: http", "    port: 80", f"    nodePort: {valid_port}"])
+        resource_doc: dict[str, Any] = {
+            "apiVersion": "v1",
+            "kind": "ConfigMap",
+            "metadata": {"name": resource_name, "namespace": safe_namespace},
+            "data": {"service": "\n".join(service_lines) + "\n"},
+        }
+        ref = {"group": "", "kind": "ConfigMap", "name": resource_name}
+    elif provider == "envoy-ai-gateway":
+        resource_name = _validate_resource_name(f"{safe_gateway_name}-proxy", "gateway fallback resource name")
+        resource_doc = {
+            "apiVersion": ENVOY_GATEWAY_API,
+            "kind": "EnvoyProxy",
+            "metadata": {"name": resource_name, "namespace": safe_namespace},
+            "spec": {
+                "provider": {
+                    "type": "Kubernetes",
+                    "kubernetes": {"envoyService": _envoy_service("NodePort", valid_port)},
+                }
+            },
+        }
+        ref = {"group": ENVOY_GATEWAY_API_GROUP, "kind": "EnvoyProxy", "name": resource_name}
+    elif provider == "agentgateway":
+        resource_name = _validate_resource_name(f"{safe_gateway_name}-params", "gateway fallback resource name")
+        service_spec: dict[str, Any] = {"type": "NodePort"}
+        if valid_port is not None:
+            service_spec["ports"] = [{"name": "http", "port": 80, "nodePort": valid_port}]
+        resource_doc = {
+            "apiVersion": AGENTGATEWAY_API,
+            "kind": "AgentgatewayParameters",
+            "metadata": {"name": resource_name, "namespace": safe_namespace},
+            "spec": {"service": {"spec": service_spec}},
+        }
+        ref = {"group": AGENTGATEWAY_API_GROUP, "kind": "AgentgatewayParameters", "name": resource_name}
+    else:
+        raise AdminScriptValidationError(f"gateway provider {provider!r} does not support NodePort fallback")
+    patch_dict = {"spec": {"infrastructure": {"parametersRef": ref}}}
+    return resource_doc, patch_dict
+
+
 def _render_gateway_programmed_wait(wait: OperationWait, operation: Operation) -> list[str]:
-    """Wait for Gateway.Programmed, retrying Istio with a NodePort service."""
+    """Wait for Gateway.Programmed, retrying NodePort-capable providers on missing LoadBalancer."""
     base = _render_wait(wait)
-    if not _gateway_is_istio(operation):
+    provider = detect_gateway_provider_from_manifests(operation.apply.manifests)
+    if provider not in _NODEPORT_CAPABLE_PROVIDERS:
+        return base
+    explicit_service_type, node_port = gateway_manifest_service_config(operation.apply.manifests, provider)
+    if explicit_service_type and explicit_service_type.lower() in {"nodeport", "clusterip"}:
         return base
     target = _validate_target(wait.target, "wait target")
+    kind, name = _target_parts(target, "wait target")
+    if kind != "gateway":
+        return base
+    _validate_resource_name(name, "gateway name")
     namespace = _validate_namespace(wait.namespace or "", "namespace")
-    name = target.split("/", 1)[1]
-    config_name = f"{name}-config"
-    node_port = _gateway_node_port(operation)
-    service_lines = ["    spec:", "      type: NodePort"]
-    if node_port is not None:
-        service_lines += [
-            "      ports:",
-            "      - name: http",
-            "        port: 80",
-            f"        nodePort: {node_port}",
-        ]
-    patch = json.dumps(
-        {
-            "spec": {
-                "infrastructure": {
-                    "parametersRef": {
-                        "group": "",
-                        "kind": "ConfigMap",
-                        "name": config_name,
-                    }
-                }
-            }
-        },
-        separators=(",", ":"),
-    )
+    timeout_seconds = int(wait.timeout_seconds)
+    if timeout_seconds <= 0:
+        raise AdminScriptValidationError("wait timeout must be positive")
+    svc_query = gateway_backing_service_query(provider, name, namespace)
+    if svc_query is None:
+        return base
+    svc_namespace, svc_selector = svc_query
+    _validate_namespace(svc_namespace, "gateway service namespace")
+    _validate_selector(svc_selector, "gateway service selector")
+    resource_doc, patch_dict = gateway_nodeport_fallback_spec(provider, name, namespace, node_port)
+    _validate_resource_name(str(resource_doc["metadata"]["name"]), "gateway fallback resource name")
+    resource_yaml = yaml.safe_dump(resource_doc, sort_keys=False, default_flow_style=False, width=4096)
+    resource_yaml_lines = resource_yaml.rstrip("\n").splitlines()
+    patch_json = json.dumps(patch_dict, separators=(",", ":"))
+    q_target = _quote(target, "wait target")
+    ns_arg = _namespace_arg(namespace)
+    q_svc_ns = _quote(svc_namespace, "gateway service namespace")
+    q_svc_selector = _quote(svc_selector, "gateway service selector")
+    q_reason_jp = _quote('jsonpath={.status.conditions[?(@.type=="Programmed")].reason}', "jsonpath")
+    q_message_jp = _quote('jsonpath={.status.conditions[?(@.type=="Programmed")].message}', "jsonpath")
+    q_accepted_jp = _quote('jsonpath={.status.conditions[?(@.type=="Accepted")].status}', "jsonpath")
+    q_svc_type_jp = _quote("jsonpath={.items[0].spec.type}", "jsonpath")
+    q_svc_ingress_jp = _quote("jsonpath={.items[0].status.loadBalancer.ingress}", "jsonpath")
+    svc_query_prefix = f"kubectl get svc -l {q_svc_selector} --namespace {q_svc_ns}"
     return [
-        f"if ! {base[0]}; then",
-        f'  reason="$(kubectl get {_quote(target, "wait target")}{_namespace_arg(namespace)} '
-        '-o jsonpath=\'{.status.conditions[?(@.type=="Programmed")].reason}\' 2>/dev/null || true)"',
-        '  if [[ "$reason" == "AddressNotAssigned" ]]; then',
-        "    printf 'Gateway has no address; retrying with NodePort...\\n' >&2",
-        f"    kubectl apply{_namespace_arg(namespace)} -f - <<'LENS_GATEWAY_NODEPORT'",
-        "apiVersion: v1",
-        "kind: ConfigMap",
-        "metadata:",
-        f"  name: {config_name}",
-        f"  namespace: {namespace}",
-        "data:",
-        "  service: |",
-        *service_lines,
-        "LENS_GATEWAY_NODEPORT",
-        f"    kubectl patch {_quote(target, 'wait target')}{_namespace_arg(namespace)} "
-        f"--type=merge -p {_quote(patch, 'gateway patch')}",
-        f"    {base[0]}",
-        "  else",
-        f'    die "Timed out waiting for {target} to be Programmed (reason: ${{reason:-unknown}})"',
+        f"gw_deadline=$((SECONDS + {timeout_seconds}))",
+        "gw_programmed=0",
+        "gw_nodeport_retried=0",
+        "gw_lb_pending=0",
+        "while (( SECONDS < gw_deadline )); do",
+        "  gw_remaining=$((gw_deadline - SECONDS))",
+        "  (( gw_remaining > 0 )) || break",
+        "  gw_slice=$(( gw_remaining < 15 ? gw_remaining : 15 ))",
+        f"  if kubectl wait --for=condition=Programmed {q_target}{ns_arg} "
+        '--timeout="${gw_slice}s" >/dev/null 2>&1; then',
+        "    gw_programmed=1",
+        "    break",
         "  fi",
+        "  if (( ! gw_nodeport_retried )); then",
+        f'    gw_reason="$(kubectl get {q_target}{ns_arg} -o {q_reason_jp} 2>/dev/null || true)"',
+        f'    gw_accepted="$(kubectl get {q_target}{ns_arg} -o {q_accepted_jp} 2>/dev/null || true)"',
+        "    gw_fallback_trigger=0",
+        '    if [[ "$gw_reason" == "AddressNotAssigned" ]]; then',
+        "      gw_fallback_trigger=1",
+        '    elif [[ "$gw_accepted" == "True" ]]; then',
+        f'      gw_svc_type="$({svc_query_prefix} -o {q_svc_type_jp} 2>/dev/null || true)"',
+        f'      gw_svc_ingress="$({svc_query_prefix} -o {q_svc_ingress_jp} 2>/dev/null || true)"',
+        '      if [[ "$gw_svc_type" == "LoadBalancer" && '
+        '( -z "$gw_svc_ingress" || "$gw_svc_ingress" == "[]" ) ]]; then',
+        "        gw_lb_pending=$((gw_lb_pending + 1))",
+        "        if (( gw_lb_pending >= 2 )); then",
+        "          gw_fallback_trigger=1",
+        "        fi",
+        "      else",
+        "        gw_lb_pending=0",
+        "      fi",
+        "    else",
+        "      gw_lb_pending=0",
+        "    fi",
+        "    if (( gw_fallback_trigger )); then",
+        "      printf 'Gateway has no address (%s); retrying with NodePort...\\n' "
+        '"${gw_reason:-LoadBalancerPending}" >&2',
+        f"      kubectl apply{ns_arg} -f - <<'LENS_GATEWAY_NODEPORT'",
+        *resource_yaml_lines,
+        "LENS_GATEWAY_NODEPORT",
+        f"      kubectl patch {q_target}{ns_arg} --type=merge -p {_quote(patch_json, 'gateway patch')}",
+        "      gw_nodeport_retried=1",
+        f"      gw_deadline=$((SECONDS + {timeout_seconds}))",
+        "      continue",
+        "    fi",
+        "  fi",
+        "  sleep 1",
+        "done",
+        "if (( ! gw_programmed )); then",
+        f'  gw_reason="$(kubectl get {q_target}{ns_arg} -o {q_reason_jp} 2>/dev/null || true)"',
+        f'  gw_message="$(kubectl get {q_target}{ns_arg} -o {q_message_jp} 2>/dev/null || true)"',
+        f'  die "Timed out waiting for {target} to be Programmed '
+        '(reason: ${gw_reason:-unknown}${gw_message:+: $gw_message})"',
         "fi",
     ]
 

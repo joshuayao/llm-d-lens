@@ -352,3 +352,28 @@ def test_capabilities_version_is_stable_across_calls():
     first = TestClient(app).get("/api/v1/hardware/capabilities").json()["version"]
     second = TestClient(app).get("/api/v1/hardware/capabilities").json()["version"]
     assert first == second
+
+
+def test_bundled_nvidia_profile_telemetry_schema_and_pod_metrics():
+    profile = get_profile("nvidia")
+    assert profile is not None and profile.telemetry is not None
+    assert profile.telemetry.label_schema == {
+        "node": "Hostname",
+        "pci": "pci_bus_id",
+        "device": "gpu",
+        "uuid": "UUID",
+        "namespace": "namespace",
+        "pod": "pod",
+        "name": "modelName",
+        "model": "modelName",
+        "fallback_device": "UUID",
+    }
+    assert profile.telemetry.allocation["node_labels"] == [
+        "Hostname",
+        "hostname",
+        "node",
+        "nodename",
+        "k8s_node_name",
+    ]
+    assert profile.telemetry.pod_metrics["gpu_cache_usage"] == "vllm:kv_cache_usage_perc | vllm:gpu_cache_usage_perc"
+    discovery.validate_profile_payload(profile.to_dict())

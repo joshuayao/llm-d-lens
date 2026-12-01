@@ -3179,7 +3179,7 @@ def test_istio_gateway_manifests_working_loadbalancer_skips_nodeport_fallback():
     ]
 
 
-@pytest.mark.parametrize("provider", ["envoy-ai-gateway", "gke"])
+@pytest.mark.parametrize("provider", ["gke"])
 def test_non_istio_gateways_and_malformed_inputs_never_trigger_istio_nodeport_fallback(monkeypatch, provider):
     import asyncio
 
@@ -3277,11 +3277,300 @@ def test_non_istio_gateways_and_malformed_inputs_never_trigger_istio_nodeport_fa
             ),
             _address_not_assigned_gateway_json(),
         ),
+        (
+            OperationWait(
+                kind="gateway-programmed",
+                target=f"gateway/{'a' * 64}",
+                namespace="lens-gateway",
+                timeout_seconds=20,
+            ),
+            _address_not_assigned_gateway_json(),
+        ),
+        (
+            OperationWait(
+                kind="gateway-programmed",
+                target=f"gateway/{'a' * 60}",
+                namespace="lens-gateway",
+                timeout_seconds=20,
+            ),
+            _address_not_assigned_gateway_json(),
+        ),
     ):
         bad_runner = _NonIstioWaitFailRunner(stdout=bad_stdout)
         with pytest.raises(execution.OperationWaitFailedError):
             asyncio.run(execution._wait_for_operation(bad_runner, istio_op, bad_wait))
         assert not any(call["argv"][:2] in {("kubectl", "apply"), ("kubectl", "patch")} for call in bad_runner.calls)
+
+
+def test_envoy_and_agentgateway_manifests_fall_back_to_nodeport_and_preserve_port(monkeypatch):
+    import asyncio
+
+    import yaml
+
+    async def fake_sleep(_seconds: float) -> None:
+        return None
+
+    monkeypatch.setattr(execution.asyncio, "sleep", fake_sleep)
+
+    class _ProviderFallbackRunner(_OperationRunner):
+        def __init__(self, *, gateway_json: str):
+            super().__init__()
+            self.gateway_json = gateway_json
+            self.patched = False
+
+        async def run(self, argv, *, input=None, timeout=None, **_kwargs):  # noqa: A002
+            cmd = tuple(argv)
+            self.calls.append({"argv": cmd, "input": input, "timeout": timeout})
+            if cmd[:3] == ("kubectl", "wait", "--for=condition=Programmed"):
+                if self.patched:
+                    return CommandResult(cmd, 0, "condition met", "")
+                return CommandResult(cmd, 1, "", "timed out")
+            if cmd[:3] == ("kubectl", "get", "gateway/lens-gateway"):
+                return CommandResult(cmd, 0, self.gateway_json, "")
+            if cmd[:2] == ("kubectl", "patch"):
+                self.patched = True
+                return CommandResult(cmd, 0, "patched", "")
+            return CommandResult(cmd, 0, "", "")
+
+    # 1. Envoy AI Gateway default + LoadBalancer with port=30080
+    cluster_envoy = _cluster("envoy-fallback-default")
+    state_envoy = _store_plan_state(
+        cluster_envoy,
+        gateway={"provider": "envoy-ai-gateway", "namespace": "lens-gateway", "name": "lens-gateway"},
+    )
+    op_envoy = next(
+        op
+        for op in cluster_router.build_operations(state_envoy.plan, cluster_id=cluster_envoy.id)
+        if op.id == "gateway.manifests"
+    )
+    runner_envoy = _ProviderFallbackRunner(
+        gateway_json=_address_not_assigned_gateway_json(gateway_class_name="envoy-ai-gateway")
+    )
+    asyncio.run(execution.execute_user_operation(cluster_envoy.id, op_envoy, runner=runner_envoy))
+    envoy_doc = yaml.safe_load(runner_envoy.calls[3]["input"])
+    assert envoy_doc == {
+        "apiVersion": "gateway.envoyproxy.io/v1alpha1",
+        "kind": "EnvoyProxy",
+        "metadata": {"name": "lens-gateway-proxy", "namespace": "lens-gateway"},
+        "spec": {"provider": {"type": "Kubernetes", "kubernetes": {"envoyService": {"type": "NodePort"}}}},
+    }
+    assert json.loads(runner_envoy.calls[4]["argv"][7]) == {
+        "spec": {
+            "infrastructure": {
+                "parametersRef": {
+                    "group": "gateway.envoyproxy.io",
+                    "kind": "EnvoyProxy",
+                    "name": "lens-gateway-proxy",
+                }
+            }
+        }
+    }
+
+    monkeypatch.setenv("LENS_GATEWAY_SERVICE_TYPE", "LoadBalancer")
+    cluster_envoy_np = _cluster("envoy-fallback-nodeport")
+    state_envoy_np = _store_plan_state(
+        cluster_envoy_np,
+        gateway={"provider": "envoy-ai-gateway", "namespace": "lens-gateway", "name": "lens-gateway", "port": 30080},
+    )
+    op_envoy_np = next(
+        op
+        for op in cluster_router.build_operations(state_envoy_np.plan, cluster_id=cluster_envoy_np.id)
+        if op.id == "gateway.manifests"
+    )
+    monkeypatch.delenv("LENS_GATEWAY_SERVICE_TYPE", raising=False)
+    runner_envoy_np = _ProviderFallbackRunner(
+        gateway_json=_address_not_assigned_gateway_json(gateway_class_name="envoy-ai-gateway")
+    )
+    asyncio.run(execution.execute_user_operation(cluster_envoy_np.id, op_envoy_np, runner=runner_envoy_np))
+    envoy_np_doc = yaml.safe_load(runner_envoy_np.calls[3]["input"])
+    assert envoy_np_doc["spec"]["provider"]["kubernetes"]["envoyService"] == {
+        "type": "NodePort",
+        "patch": {"type": "StrategicMerge", "value": {"spec": {"ports": [{"port": 80, "nodePort": 30080}]}}},
+    }
+
+    # 2. Agentgateway default + LoadBalancer with port=30081
+    cluster_agw = _cluster("agw-fallback-default")
+    state_agw = _store_plan_state(
+        cluster_agw,
+        gateway={"provider": "agentgateway", "namespace": "lens-gateway", "name": "lens-gateway"},
+    )
+    op_agw = next(
+        op
+        for op in cluster_router.build_operations(state_agw.plan, cluster_id=cluster_agw.id)
+        if op.id == "gateway.manifests"
+    )
+    runner_agw = _ProviderFallbackRunner(
+        gateway_json=_address_not_assigned_gateway_json(gateway_class_name="agentgateway")
+    )
+    asyncio.run(execution.execute_user_operation(cluster_agw.id, op_agw, runner=runner_agw))
+    agw_doc = yaml.safe_load(runner_agw.calls[3]["input"])
+    assert agw_doc == {
+        "apiVersion": "agentgateway.dev/v1alpha1",
+        "kind": "AgentgatewayParameters",
+        "metadata": {"name": "lens-gateway-params", "namespace": "lens-gateway"},
+        "spec": {"service": {"spec": {"type": "NodePort"}}},
+    }
+    assert json.loads(runner_agw.calls[4]["argv"][7]) == {
+        "spec": {
+            "infrastructure": {
+                "parametersRef": {
+                    "group": "agentgateway.dev",
+                    "kind": "AgentgatewayParameters",
+                    "name": "lens-gateway-params",
+                }
+            }
+        }
+    }
+
+    monkeypatch.setenv("LENS_GATEWAY_SERVICE_TYPE", "LoadBalancer")
+    cluster_agw_np = _cluster("agw-fallback-nodeport")
+    state_agw_np = _store_plan_state(
+        cluster_agw_np,
+        gateway={"provider": "agentgateway", "namespace": "lens-gateway", "name": "lens-gateway", "port": 30081},
+    )
+    op_agw_np = next(
+        op
+        for op in cluster_router.build_operations(state_agw_np.plan, cluster_id=cluster_agw_np.id)
+        if op.id == "gateway.manifests"
+    )
+    monkeypatch.delenv("LENS_GATEWAY_SERVICE_TYPE", raising=False)
+    runner_agw_np = _ProviderFallbackRunner(
+        gateway_json=_address_not_assigned_gateway_json(gateway_class_name="agentgateway")
+    )
+    asyncio.run(execution.execute_user_operation(cluster_agw_np.id, op_agw_np, runner=runner_agw_np))
+    agw_np_doc = yaml.safe_load(runner_agw_np.calls[3]["input"])
+    assert agw_np_doc["spec"]["service"]["spec"] == {
+        "type": "NodePort",
+        "ports": [{"name": "http", "port": 80, "nodePort": 30081}],
+    }
+
+
+@pytest.mark.parametrize(
+    ("provider", "expected_svc_ns"),
+    [
+        ("istio", "lens-gateway"),
+        ("envoy-ai-gateway", "envoy-gateway-system"),
+        ("agentgateway", "lens-gateway"),
+    ],
+)
+def test_gateway_manifests_backing_lb_pending_falls_back_after_two_slices(monkeypatch, provider, expected_svc_ns):
+    import asyncio
+
+    async def fake_sleep(_seconds: float) -> None:
+        return None
+
+    monkeypatch.setattr(execution.asyncio, "sleep", fake_sleep)
+
+    cluster = _cluster(f"pending-lb-{provider}")
+    state = _store_plan_state(
+        cluster,
+        gateway={"provider": provider, "namespace": "lens-gateway", "name": "lens-gateway"},
+    )
+    gw_op = next(
+        op for op in cluster_router.build_operations(state.plan, cluster_id=cluster.id) if op.id == "gateway.manifests"
+    )
+
+    pending_gateway = json.dumps(
+        {
+            "apiVersion": "gateway.networking.k8s.io/v1",
+            "kind": "Gateway",
+            "metadata": {"name": "lens-gateway", "namespace": "lens-gateway"},
+            "spec": {"gatewayClassName": provider},
+            "status": {
+                "conditions": [
+                    {"type": "Accepted", "status": "True", "reason": "Accepted"},
+                    {"type": "Programmed", "status": "False", "reason": "Pending"},
+                ]
+            },
+        }
+    )
+    pending_svc = json.dumps(
+        {
+            "apiVersion": "v1",
+            "kind": "List",
+            "items": [{"spec": {"type": "LoadBalancer"}, "status": {"loadBalancer": {}}}],
+        }
+    )
+
+    class _PendingLbRunner(_OperationRunner):
+        def __init__(self):
+            super().__init__()
+            self.patched = False
+
+        async def run(self, argv, *, input=None, timeout=None, **_kwargs):  # noqa: A002
+            cmd = tuple(argv)
+            self.calls.append({"argv": cmd, "input": input, "timeout": timeout})
+            if cmd[:2] == ("kubectl", "wait"):
+                if self.patched:
+                    return CommandResult(cmd, 0, "condition met", "")
+                return CommandResult(cmd, 1, "", "timed out")
+            if cmd[:3] == ("kubectl", "get", "gateway/lens-gateway"):
+                return CommandResult(cmd, 0, pending_gateway, "")
+            if cmd[:3] == ("kubectl", "get", "svc"):
+                assert expected_svc_ns in cmd
+                return CommandResult(cmd, 0, pending_svc, "")
+            if cmd[:2] == ("kubectl", "patch"):
+                self.patched = True
+                return CommandResult(cmd, 0, "patched", "")
+            return CommandResult(cmd, 0, "", "")
+
+    runner = _PendingLbRunner()
+    asyncio.run(execution.execute_user_operation(cluster.id, gw_op, runner=runner))
+    assert runner.patched is True
+    assert len([c for c in runner.calls if c["argv"][:2] == ("kubectl", "wait")]) == 3
+    assert len([c for c in runner.calls if c["argv"][:3] == ("kubectl", "get", "svc")]) == 1
+
+
+@pytest.mark.parametrize("provider", ["istio", "envoy-ai-gateway", "agentgateway"])
+@pytest.mark.parametrize("service_type", ["NodePort", "ClusterIP"])
+def test_gateway_manifests_explicit_nodeport_or_clusterip_skips_fallback(monkeypatch, provider, service_type):
+    import asyncio
+
+    now = [3000.0]
+
+    def fake_monotonic() -> float:
+        return now[0]
+
+    async def fake_sleep(seconds: float) -> None:
+        now[0] += seconds
+
+    monkeypatch.setattr(execution.time, "monotonic", fake_monotonic)
+    monkeypatch.setattr(execution.asyncio, "sleep", fake_sleep)
+
+    cluster = _cluster(f"explicit-{provider}-{service_type}")
+    state = _store_plan_state(
+        cluster,
+        gateway={
+            "provider": provider,
+            "namespace": "lens-gateway",
+            "name": "lens-gateway",
+            "serviceType": service_type,
+        },
+    )
+    gw_op = next(
+        op for op in cluster_router.build_operations(state.plan, cluster_id=cluster.id) if op.id == "gateway.manifests"
+    )
+
+    class _TimeoutOnlyRunner(_OperationRunner):
+        async def run(self, argv, *, input=None, timeout=None, **_kwargs):  # noqa: A002
+            cmd = tuple(argv)
+            self.calls.append({"argv": cmd, "input": input, "timeout": timeout})
+            if cmd[:2] == ("kubectl", "wait"):
+                slice_sec = int(cmd[-1].removeprefix("--timeout=").removesuffix("s"))
+                now[0] += slice_sec
+                return CommandResult(cmd, 1, "", "timed out")
+            return CommandResult(cmd, 0, "", "")
+
+    runner = _TimeoutOnlyRunner()
+    wait = OperationWait(
+        kind="gateway-programmed",
+        target="gateway/lens-gateway",
+        namespace="lens-gateway",
+        timeout_seconds=20,
+    )
+    with pytest.raises(execution.OperationWaitFailedError):
+        asyncio.run(execution._wait_for_operation(runner, gw_op, wait))
+    assert all(call["argv"][:2] == ("kubectl", "wait") for call in runner.calls)
 
 
 @pytest.mark.parametrize(

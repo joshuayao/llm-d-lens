@@ -2997,7 +2997,7 @@ def test_live_collector_snapshot_attaches_prometheus_metrics_by_profile(tmp_path
     assert pm_nvidia["profiles"] == ["nvidia"]
     assert pm_nvidia["device"]["vram"] == "(DCGM_FI_DEV_FB_USED + DCGM_FI_DEV_FB_FREE) * 1048576"
     assert pm_nvidia["device"]["device_info"] == "DCGM_FI_DEV_GPU_UTIL"
-    assert pm_nvidia["pod"]["gpu_cache_usage"] == "vllm:gpu_cache_usage_perc"
+    assert pm_nvidia["pod"]["gpu_cache_usage"] == "vllm:kv_cache_usage_perc | vllm:gpu_cache_usage_perc"
 
     # 4. Multi-profile -> deduplicated " | " join
     collector._hw_profiles = [intel, nvidia]

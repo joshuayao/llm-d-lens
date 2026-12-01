@@ -1144,31 +1144,72 @@ class GatewayOpsService:
 
         Envoy Gateway stores it on the ``EnvoyProxy`` (``envoyService.type``); Istio
         stores it on the ``ConfigMap`` referenced by ``infrastructure.parametersRef``
-        (``data.service``). Lets the automatic NodePort fallback for clusters without
-        a LoadBalancer survive reconciles that do not repeat it.
+        (``data.service``); Agentgateway stores it on ``AgentgatewayParameters``
+        (``spec.service.spec.type``). Lets the automatic NodePort fallback for
+        clusters without a LoadBalancer survive reconciles that do not repeat it.
         """
+        if provider not in {"istio", "agentgateway", "envoy-ai-gateway"}:
+            return None
+        try:
+            safe_namespace = _validate_dns1123_label(namespace, "namespace")
+            safe_name = _validate_dns1123_subdomain(name, "name")
+        except GatewayValidationError:
+            return None
         try:
             ref = await self._kubectl(
                 cluster_id,
-                ["get", "gateway", name, "-n", namespace, "-o", "jsonpath={.spec.infrastructure.parametersRef.name}"],
+                [
+                    "get",
+                    "gateway",
+                    safe_name,
+                    "-n",
+                    safe_namespace,
+                    "-o",
+                    "jsonpath={.spec.infrastructure.parametersRef.name}",
+                ],
                 timeout=15,
             )
         except (FileNotFoundError, TimeoutError, OSError):
             return None
-        target = (ref.stdout or "").strip() if ref.returncode == 0 else ""
-        if not target:
+        raw_target = (ref.stdout or "").strip() if ref.returncode == 0 else ""
+        if not raw_target:
             return None
+        try:
+            target = _validate_dns1123_subdomain(raw_target, "parametersRef.name")
+        except GatewayValidationError:
+            return None
+        allowed_types = frozenset({"LoadBalancer", "NodePort", "ClusterIP"})
         if provider == "istio":
             try:
                 config = await self._kubectl(
                     cluster_id,
-                    ["get", "configmap", target, "-n", namespace, "-o", "jsonpath={.data.service}"],
+                    ["get", "configmap", target, "-n", safe_namespace, "-o", "jsonpath={.data.service}"],
                     timeout=15,
                 )
             except (FileNotFoundError, TimeoutError, OSError):
                 return None
             match = re.search(r"type:\s*([A-Za-z]+)", config.stdout or "") if config.returncode == 0 else None
-            return match.group(1) if match else None
+            service_type = match.group(1) if match else None
+            return service_type if service_type in allowed_types else None
+        if provider == "agentgateway":
+            try:
+                params = await self._kubectl(
+                    cluster_id,
+                    [
+                        "get",
+                        "agentgatewayparameters",
+                        target,
+                        "-n",
+                        safe_namespace,
+                        "-o",
+                        "jsonpath={.spec.service.spec.type}",
+                    ],
+                    timeout=15,
+                )
+            except (FileNotFoundError, TimeoutError, OSError):
+                return None
+            service_type = (params.stdout or "").strip() if params.returncode == 0 else ""
+            return service_type if service_type in allowed_types else None
         try:
             service = await self._kubectl(
                 cluster_id,
@@ -1177,7 +1218,7 @@ class GatewayOpsService:
                     "envoyproxy",
                     target,
                     "-n",
-                    namespace,
+                    safe_namespace,
                     "-o",
                     "jsonpath={.spec.provider.kubernetes.envoyService.type}",
                 ],
@@ -1185,7 +1226,8 @@ class GatewayOpsService:
             )
         except (FileNotFoundError, TimeoutError, OSError):
             return None
-        return (service.stdout or "").strip() or None if service.returncode == 0 else None
+        service_type = (service.stdout or "").strip() if service.returncode == 0 else ""
+        return service_type if service_type in allowed_types else None
 
     async def _gateway_address_unassigned(self, cluster_id: str, namespace: str, name: str) -> bool:
         """True when the Gateway is not Programmed specifically for lack of an address."""
@@ -2426,7 +2468,7 @@ class GatewayOpsService:
             policy_kinds = {
                 "istio": ",envoyfilter,destinationrule,authorizationpolicy",
                 "envoy-ai-gateway": ",envoyproxy,clienttrafficpolicy,securitypolicy",
-                "agentgateway": ",agentgatewaypolicy",
+                "agentgateway": ",agentgatewaypolicy,agentgatewayparameters",
                 "gke": "",
             }
             first = await self._kubectl(

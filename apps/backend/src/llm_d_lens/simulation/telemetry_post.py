@@ -86,7 +86,11 @@ _NET_DEV_EXCL_RE = re.compile(
     r"^(?:lo|veth.*|cali.*|cilium.*|flannel.*|cni.*|docker.*|virbr.*|br-.*|kube-ipvs.*|tunl.*|vxlan.*|genev.*|wg.*)$",
     re.IGNORECASE,
 )
-_PCI_DOMAIN_RE = re.compile(r"^(?:([0-9a-f]{4}):)?([0-9a-f]{2}):", re.IGNORECASE)
+_PCI_BDF_8HEX_RE = re.compile(
+    r"^0000([0-9a-f]{4}:[0-9a-f]{2}:[0-9a-f]{2}(?:\.[0-7])?)$",
+    re.IGNORECASE,
+)
+_PCI_DOMAIN_RE = re.compile(r"^(?:0000([0-9a-f]{4}):|([0-9a-f]{4}):)?([0-9a-f]{2}):", re.IGNORECASE)
 _PER_NODE_STRING_SPEC_KEYS = frozenset(
     {
         "accelerator_model",
@@ -237,14 +241,23 @@ def _sanitize_nonneg_float(value: Any) -> int | float | None:
     return int(rounded) if rounded.is_integer() else rounded
 
 
-def _extract_pci_domain(pci_bdf: str | None) -> str | None:
+def _normalize_pci_bdf(pci_bdf: Any) -> str | None:
     text = str(pci_bdf or "").strip().lower()
+    if not text:
+        return None
+    m = _PCI_BDF_8HEX_RE.match(text)
+    return m.group(1) if m else text
+
+
+def _extract_pci_domain(pci_bdf: str | None) -> str | None:
+    text = _normalize_pci_bdf(pci_bdf)
     if not text:
         return None
     m = _PCI_DOMAIN_RE.match(text)
     if not m:
         return None
-    return f"{m.group(1) or '0000'}:{m.group(2)}"
+    dom = m.group(1) or m.group(2) or "0000"
+    return f"{dom}:{m.group(3)}"
 
 
 def _sanitize_numa_memory_bytes(raw: Any) -> list[int]:
@@ -267,9 +280,9 @@ def _sanitize_node_devices(raw: Any, topology_mode: str | None) -> list[dict[str
         if not isinstance(item, Mapping):
             continue
         raw_pci = _sanitize_spec_str(item.get("pci_bdf"))
-        pci_bdf = raw_pci.lower() if raw_pci else None
+        pci_bdf = _normalize_pci_bdf(raw_pci) if raw_pci else None
         raw_dev_id = _sanitize_spec_str(item.get("device_id"))
-        device_id = (raw_dev_id.lower() if raw_dev_id else None) or pci_bdf
+        device_id = (_normalize_pci_bdf(raw_dev_id) if raw_dev_id else None) or pci_bdf
         if not device_id:
             continue
         key = pci_bdf or device_id
@@ -4772,6 +4785,7 @@ def _backfill_per_node(server_telemetry: dict[str, Any]) -> None:
             1
             for dev in allocated_devices
             if str(dev.get("node") or "").strip() == node_name
+            and dev.get("allocated") is not False
             and not is_client_job_pod(str(dev.get("pod") or ""))
             and not is_epp_pod(str(dev.get("pod") or ""))
         )
@@ -4813,12 +4827,12 @@ def _backfill_per_node(server_telemetry: dict[str, Any]) -> None:
             if pod_name and (is_client_job_pod(pod_name) or is_epp_pod(pod_name, str(dev.get("role") or ""))):
                 continue
             pci_bdf = _sanitize_spec_str(dev.get("pci_bdf"))
-            pci_norm = pci_bdf.lower() if pci_bdf else None
+            pci_norm = _normalize_pci_bdf(pci_bdf) if pci_bdf else None
             dev_id = _sanitize_spec_str(dev.get("device_id"))
-            dev_id_norm = (dev_id.lower() if dev_id else None) or pci_norm
+            dev_id_norm = (_normalize_pci_bdf(dev_id) if dev_id else None) or pci_norm
             if not dev_id_norm:
                 continue
-            entry: dict[str, Any] = {"device_id": dev_id_norm, "allocated": True}
+            entry: dict[str, Any] = {"device_id": dev_id_norm, "allocated": bool(dev.get("allocated", True))}
             if pci_norm:
                 entry["pci_bdf"] = pci_norm
                 dom = _extract_pci_domain(pci_norm)
@@ -6660,7 +6674,9 @@ def _snapshot_card_weight(snap: Mapping[str, Any]) -> float | None:
             return float(total_cards)
     dev_tel = snap.get("device_telemetry")
     if isinstance(dev_tel, Mapping) and isinstance(dev_tel.get("devices"), list) and dev_tel["devices"]:
-        return float(len(dev_tel["devices"]))
+        alloc_devs = [d for d in dev_tel["devices"] if isinstance(d, Mapping) and d.get("allocated") is not False]
+        if alloc_devs:
+            return float(len(alloc_devs))
     per_node = snap.get("per_node")
     if isinstance(per_node, list):
         node_cards = sum(
@@ -7475,8 +7491,8 @@ def _merge_observability_snapshots(
         )
     )
 
-    merged_devices: list[dict[str, Any]] = []
-    seen_devices: set[tuple[str, str]] = set()
+    merged_devices_map: dict[tuple[str, str], dict[str, Any]] = {}
+    merged_devices_unkeyed: list[dict[str, Any]] = []
     for snap in snapshots:
         dev_tel = snap.get("device_telemetry")
         if not isinstance(dev_tel, Mapping):
@@ -7484,12 +7500,41 @@ def _merge_observability_snapshots(
         for dev in dev_tel.get("devices") or ():
             if not isinstance(dev, Mapping):
                 continue
-            key = (str(dev.get("node") or ""), str(dev.get("pci_bdf") or ""))
-            if key != ("", "") and key in seen_devices:
+            node_val = str(dev.get("node") or "").strip()
+            raw_pci = dev.get("pci_bdf")
+            norm_pci = _normalize_pci_bdf(raw_pci) if raw_pci else None
+            raw_dev_id = dev.get("device_id")
+            norm_dev_id = _normalize_pci_bdf(raw_dev_id) if raw_dev_id else None
+            ident = norm_pci or norm_dev_id or ""
+            if not node_val and not ident:
+                merged_devices_unkeyed.append(dict(dev))
                 continue
-            if key != ("", ""):
-                seen_devices.add(key)
-            merged_devices.append(dict(dev))
+            key = (node_val, ident)
+            existing_dev = merged_devices_map.get(key)
+            if existing_dev is None:
+                entry = dict(dev)
+                if norm_pci:
+                    entry["pci_bdf"] = norm_pci
+                if norm_dev_id:
+                    entry["device_id"] = norm_dev_id
+                merged_devices_map[key] = entry
+            else:
+                if "allocated" in existing_dev or "allocated" in dev:
+                    existing_dev["allocated"] = bool(existing_dev.get("allocated", True)) or bool(
+                        dev.get("allocated", True)
+                    )
+                for field in ("device_id", "pci_bdf", "pci_domain", "model", "pod", "role"):
+                    if not existing_dev.get(field) and dev.get(field):
+                        if field == "pci_bdf" and norm_pci:
+                            existing_dev[field] = norm_pci
+                        elif field == "device_id" and norm_dev_id:
+                            existing_dev[field] = norm_dev_id
+                        else:
+                            existing_dev[field] = dev[field]
+                for int_field in ("pci_link_gen", "pci_lanes", "numa_node"):
+                    if existing_dev.get(int_field) is None and dev.get(int_field) is not None:
+                        existing_dev[int_field] = dev[int_field]
+    merged_devices = [*merged_devices_map.values(), *merged_devices_unkeyed]
 
     merged_cache_engines: list[Any] = []
     cache_sum_keys = (
@@ -7765,7 +7810,17 @@ def _merge_observability_snapshots(
     if merged_pods:
         merged["pods"] = merged_pods
     if merged_devices:
-        merged["device_telemetry"] = {"scope": "allocated-device", "devices": merged_devices}
+        dev_scopes = [
+            str((snap.get("device_telemetry") or {}).get("scope") or "")
+            for snap in snapshots
+            if isinstance(snap.get("device_telemetry"), Mapping)
+        ]
+        merged_scope = (
+            "allocated-device"
+            if "allocated-device" in dev_scopes
+            else next((s for s in dev_scopes if s and s != "unavailable"), "allocated-device")
+        )
+        merged["device_telemetry"] = {"scope": merged_scope, "devices": merged_devices}
     if merged_hardware:
         merged["hardware"] = merged_hardware
     if merged_ttft_window_summary is not None:
@@ -7818,13 +7873,17 @@ def _resolve_capture_targets(
     return []
 
 
-def _supports_profiling_window_kwargs(fn: Any) -> bool:
+def _supports_kwarg(fn: Any, kwarg_name: str) -> bool:
     try:
         sig = inspect.signature(fn)
     except (TypeError, ValueError):
         return False
     params = sig.parameters
-    return "profiling_start" in params or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+    return kwarg_name in params or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+
+
+def _supports_profiling_window_kwargs(fn: Any) -> bool:
+    return _supports_kwarg(fn, "profiling_start")
 
 
 def _derive_profiling_window(
@@ -7883,6 +7942,23 @@ async def capture_server_telemetry(
         target_deployments=target_deployments,
     )
     profiling_start, profiling_end = _derive_profiling_window(start_iso, end_iso, client_series, task)
+    host_started_at = getattr(task, "execution_started_at", None) or getattr(task, "started_at", None)
+    raw_completed_at = getattr(task, "completed_at", None)
+    host_window: tuple[str | None, str | None] | None = None
+    if host_started_at or raw_completed_at:
+        host_completed_at = (
+            str(raw_completed_at) if raw_completed_at else datetime.now(UTC).isoformat().replace("+00:00", "Z")
+        )
+        host_window = (str(host_started_at) if host_started_at else None, host_completed_at)
+
+    def _build_collect_extra_kw(fn: Any) -> dict[str, Any]:
+        kw: dict[str, Any] = {}
+        if profiling_start and profiling_end and _supports_profiling_window_kwargs(fn):
+            kw["profiling_start"] = profiling_start
+            kw["profiling_end"] = profiling_end
+        if host_window is not None and _supports_kwarg(fn, "host_window"):
+            kw["host_window"] = host_window
+        return kw
 
     server_telemetry: dict[str, Any] = {
         "status": "unavailable",
@@ -7896,25 +7972,13 @@ async def capture_server_telemetry(
             if len(targets) == 1:
                 q_cluster, q_ns, q_exec = targets[0]
                 if q_exec:
-                    extra_kw = (
-                        {"profiling_start": profiling_start, "profiling_end": profiling_end}
-                        if profiling_start
-                        and profiling_end
-                        and _supports_profiling_window_kwargs(collect_benchmark_observability)
-                        else {}
-                    )
+                    extra_kw = _build_collect_extra_kw(collect_benchmark_observability)
                     server_telemetry = await asyncio.wait_for(
                         collect_benchmark_observability(q_exec, start_iso, end_iso, cluster_id=q_cluster, **extra_kw),
                         timeout=_PROM_TOTAL_TIMEOUT_SECONDS,
                     )
                 elif q_ns:
-                    extra_kw = (
-                        {"profiling_start": profiling_start, "profiling_end": profiling_end}
-                        if profiling_start
-                        and profiling_end
-                        and _supports_profiling_window_kwargs(collect_namespace_observability)
-                        else {}
-                    )
+                    extra_kw = _build_collect_extra_kw(collect_namespace_observability)
                     server_telemetry = await asyncio.wait_for(
                         collect_namespace_observability(q_cluster, q_ns, start_iso, end_iso, **extra_kw),
                         timeout=_PROM_TOTAL_TIMEOUT_SECONDS,
@@ -7925,24 +7989,12 @@ async def capture_server_telemetry(
                     t_cluster: str | None, t_ns: str | None, t_exec: str | None
                 ) -> dict[str, Any]:
                     if t_exec:
-                        extra_kw = (
-                            {"profiling_start": profiling_start, "profiling_end": profiling_end}
-                            if profiling_start
-                            and profiling_end
-                            and _supports_profiling_window_kwargs(collect_benchmark_observability)
-                            else {}
-                        )
+                        extra_kw = _build_collect_extra_kw(collect_benchmark_observability)
                         coro = collect_benchmark_observability(
                             t_exec, start_iso, end_iso, cluster_id=t_cluster, **extra_kw
                         )
                     else:
-                        extra_kw = (
-                            {"profiling_start": profiling_start, "profiling_end": profiling_end}
-                            if profiling_start
-                            and profiling_end
-                            and _supports_profiling_window_kwargs(collect_namespace_observability)
-                            else {}
-                        )
+                        extra_kw = _build_collect_extra_kw(collect_namespace_observability)
                         coro = collect_namespace_observability(t_cluster, str(t_ns), start_iso, end_iso, **extra_kw)
                     return await asyncio.wait_for(coro, timeout=_PROM_TOTAL_TIMEOUT_SECONDS)
 

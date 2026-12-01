@@ -83,10 +83,10 @@
       "power": { "metric": "DCGM_FI_DEV_POWER_USAGE", "unit": "watt", "output_unit": "watt", "aggregation": "sum", "tile_aggregation": "sum" },
       "temperature": { "metric": "DCGM_FI_DEV_GPU_TEMP", "unit": "celsius", "output_unit": "celsius", "aggregation": "avg", "tile_aggregation": "avg" }
     },
-    "label_schema": { "node": "Hostname", "device": "gpu", "uuid": "UUID", "namespace": "namespace", "pod": "pod", "name": "modelName", "fallback_device": "UUID" },
+    "label_schema": { "node": "Hostname", "pci": "pci_bus_id", "device": "gpu", "uuid": "UUID", "namespace": "namespace", "pod": "pod", "name": "modelName", "model": "modelName", "fallback_device": "UUID" },
     "allocation_join": "none",
     "pod_metrics": {
-      "gpu_cache_usage": "vllm:gpu_cache_usage_perc",
+      "gpu_cache_usage": "vllm:kv_cache_usage_perc | vllm:gpu_cache_usage_perc",
       "gpu_memory_usage": "vllm:gpu_memory_usage_bytes"
     },
     "scrape_path": null,
@@ -94,7 +94,7 @@
     "allocation": {
       "drivers": ["gpu.nvidia.com"],
       "pci_attributes": ["pciAddress", "resource.kubernetes.io/pciBusID"],
-      "node_labels": ["Hostname", "node"],
+      "node_labels": ["Hostname", "hostname", "node", "nodename", "k8s_node_name"],
       "device_id_pattern": ""
     },
     "modes": {

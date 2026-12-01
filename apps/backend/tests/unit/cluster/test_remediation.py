@@ -741,7 +741,7 @@ def test_script_has_no_handoff_identity_or_user_secret():
     assert "KUBECONFIG" not in generated.script
 
 
-def test_istio_gateway_wait_is_300s_and_falls_back_to_nodeport():
+def test_istio_gateway_wait_is_300s_and_falls_back_to_nodeport(tmp_path):
     plan = _plan(
         gateway={
             "provider": "istio",
@@ -752,17 +752,21 @@ def test_istio_gateway_wait_is_300s_and_falls_back_to_nodeport():
     generated = _render(plan, ["gateway.crds", "gateway.provider.0", "gateway.manifests"])
 
     script = generated.script
+    assert "gw_deadline=$((SECONDS + 300))" in script
+    assert "gw_slice=$(( gw_remaining < 15 ? gw_remaining : 15 ))" in script
     assert "kubectl wait --for=condition=Programmed gateway/lens-gateway" in script
-    assert "--timeout=300s" in script
-    assert 'reason="$(kubectl get gateway/lens-gateway' in script
+    assert 'gw_reason="$(kubectl get gateway/lens-gateway' in script
     assert '"AddressNotAssigned"' in script
     assert "retrying with NodePort" in script
     assert "kind: ConfigMap" in script
     assert "type: NodePort" in script
     assert "kubectl patch gateway/lens-gateway" in script
-    assert script.count("kubectl wait --for=condition=Programmed gateway/lens-gateway") == 2
     # A failed fallback still leaves partial state for a safe rerun.
     assert "trap 'write_marker partial || true' ERR" in script
+    script_path = tmp_path / "istio-admin.sh"
+    script_path.write_text(script)
+    syntax = subprocess.run(["bash", "-n", str(script_path)], capture_output=True, text=True, check=False)
+    assert syntax.returncode == 0, syntax.stderr
 
 
 def test_cleanup_marker_name_dns1123_and_long_id_fallback():
@@ -1902,4 +1906,388 @@ def test_nvidia_admin_script_nfd_coexistence_no_crd_dual_bundled_and_fail_closed
     crd_err_dir.mkdir()
     res, _, marker, _, _ = _run_nvidia_nfd_remediation_scenario(crd_err_dir, deployments_tsv=standalone_row, crd_exit=1)
     assert res.returncode != 0
+    assert 'status: "partial"' in marker.read_text()
+
+
+def _render_gateway_manifests_only(plan):
+    operations = _operations(plan)
+    gw_op = next(op for op in operations if op.id == "gateway.manifests")
+    return render_admin_operations_script(
+        cluster_id=CLUSTER_ID,
+        plan=plan,
+        operations=operations,
+        admin_operation_ids=["gateway.manifests"],
+        completed_operation_ids=gw_op.depends_on,
+    )
+
+
+def test_gateway_programmed_wait_supports_all_providers_and_respects_service_type(tmp_path, monkeypatch):
+    monkeypatch.delenv("LENS_GATEWAY_SERVICE_TYPE", raising=False)
+
+    # Envoy AI Gateway (default + LoadBalancer with explicit port)
+    envoy_default = _render_gateway_manifests_only(
+        _plan(gateway={"provider": "envoy-ai-gateway", "namespace": "lens-gateway", "name": "lens-gateway"})
+    )
+    assert "kind: EnvoyProxy" in envoy_default.script
+    assert "name: lens-gateway-proxy" in envoy_default.script
+    assert '"group":"gateway.envoyproxy.io","kind":"EnvoyProxy","name":"lens-gateway-proxy"' in envoy_default.script
+    assert "gateway.envoyproxy.io/owning-gateway-name=lens-gateway" in envoy_default.script
+    assert "--namespace envoy-gateway-system" in envoy_default.script
+
+    envoy_lb = _render_gateway_manifests_only(
+        _plan(
+            gateway={
+                "provider": "envoy-ai-gateway",
+                "namespace": "lens-gateway",
+                "name": "lens-gateway",
+                "serviceType": "LoadBalancer",
+                "port": 30080,
+            }
+        )
+    )
+    assert "nodePort: 30080" in envoy_lb.script
+    assert "type: NodePort" in envoy_lb.script
+
+    # Agentgateway (default + LoadBalancer with explicit port)
+    agw_default = _render_gateway_manifests_only(
+        _plan(gateway={"provider": "agentgateway", "namespace": "lens-gateway", "name": "lens-gateway"})
+    )
+    assert "apiVersion: agentgateway.dev/v1alpha1" in agw_default.script
+    assert "kind: AgentgatewayParameters" in agw_default.script
+    assert "name: lens-gateway-params" in agw_default.script
+    assert (
+        '"group":"agentgateway.dev","kind":"AgentgatewayParameters","name":"lens-gateway-params"' in agw_default.script
+    )
+
+    agw_lb = _render_gateway_manifests_only(
+        _plan(
+            gateway={
+                "provider": "agentgateway",
+                "namespace": "lens-gateway",
+                "name": "lens-gateway",
+                "serviceType": "LoadBalancer",
+                "port": 30081,
+            }
+        )
+    )
+    assert "nodePort: 30081" in agw_lb.script
+    assert "type: NodePort" in agw_lb.script
+
+    # GKE never gets NodePort fallback
+    gke_script = _render_gateway_manifests_only(
+        _plan(gateway={"provider": "gke", "namespace": "lens-gateway", "name": "lens-gateway"})
+    ).script
+    assert "AddressNotAssigned" not in gke_script
+    assert "LENS_GATEWAY_NODEPORT" not in gke_script
+
+    # Explicit NodePort or ClusterIP skips NodePort fallback for all NodePort-capable providers
+    for provider in ("istio", "envoy-ai-gateway", "agentgateway"):
+        for service_type in ("NodePort", "ClusterIP"):
+            generated = _render_gateway_manifests_only(
+                _plan(
+                    gateway={
+                        "provider": provider,
+                        "namespace": "lens-gateway",
+                        "name": "lens-gateway",
+                        "serviceType": service_type,
+                    }
+                )
+            )
+            assert "AddressNotAssigned" not in generated.script
+            assert "LENS_GATEWAY_NODEPORT" not in generated.script
+            script_file = tmp_path / f"{provider}-{service_type}.sh"
+            script_file.write_text(generated.script)
+            syntax = subprocess.run(["bash", "-n", str(script_file)], capture_output=True, text=True, check=False)
+            assert syntax.returncode == 0, syntax.stderr
+
+    for idx, text in enumerate((envoy_default.script, envoy_lb.script, agw_default.script, agw_lb.script)):
+        script_file = tmp_path / f"gw-{idx}.sh"
+        script_file.write_text(text)
+        syntax = subprocess.run(["bash", "-n", str(script_file)], capture_output=True, text=True, check=False)
+        assert syntax.returncode == 0, syntax.stderr
+
+
+def test_gateway_programmed_wait_rejects_oversized_fallback_resource_name():
+    long_name = "a" * 250
+    operation = _custom_operation(
+        "gateway.manifests",
+        apply=OperationApply(
+            kind="manifests",
+            manifests=(
+                {
+                    "apiVersion": "gateway.networking.k8s.io/v1",
+                    "kind": "GatewayClass",
+                    "metadata": {"name": "istio"},
+                    "spec": {"controllerName": "istio.io/gateway-controller"},
+                },
+            ),
+            namespace="lens-gateway",
+            wait=(
+                OperationWait(
+                    kind="gateway-programmed",
+                    target=f"gateway/{long_name}",
+                    namespace="lens-gateway",
+                    timeout_seconds=30,
+                ),
+            ),
+        ),
+    )
+    with pytest.raises(AdminScriptValidationError, match="DNS-1123 subdomain"):
+        render_admin_operations_script(
+            cluster_id=CLUSTER_ID,
+            plan=_plan(),
+            operations=[operation],
+            admin_operation_ids=[operation.id],
+        )
+
+
+def test_gateway_fallback_helpers_handle_malformed_metadata_and_invalid_names():
+    from llm_d_lens.cluster.remediation import gateway_manifest_service_config, gateway_nodeport_fallback_spec
+
+    for provider, kind in (
+        ("istio", "ConfigMap"),
+        ("envoy-ai-gateway", "EnvoyProxy"),
+        ("agentgateway", "AgentgatewayParameters"),
+    ):
+        manifests = (
+            {
+                "kind": "Gateway",
+                "spec": {"infrastructure": {"parametersRef": {"kind": kind, "name": "gw-ref"}}},
+            },
+            {"kind": kind, "metadata": ["not-a-mapping"]},
+        )
+        assert gateway_manifest_service_config(manifests, provider) == (None, None)
+
+    for bad_name, bad_ns in (
+        ("a" * 60, "lens-gateway"),
+        ("--flag", "lens-gateway"),
+        ("lens-gateway", "--flag"),
+    ):
+        with pytest.raises(AdminScriptValidationError):
+            gateway_nodeport_fallback_spec("istio", bad_name, bad_ns)
+
+
+def _run_gateway_wait_bash_scenario(
+    tmp_path: Path,
+    script_text: str,
+    *,
+    scenario: str,
+    gateway_reason: str = "AddressNotAssigned",
+    gateway_message: str = "no address",
+    gateway_accepted: str = "True",
+    svc_type: str = "LoadBalancer",
+    svc_ingress: str = "",
+    fast_sleep: bool = True,
+) -> tuple[subprocess.CompletedProcess, Path, Path]:
+    import sys
+
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    state_dir = tmp_path / "state"
+    state_dir.mkdir()
+    marker_file = tmp_path / "marker.yaml"
+    kubectl = bindir / "kubectl"
+    kubectl.write_text(
+        f"""#!{sys.executable}
+import json, os, sys
+from pathlib import Path
+
+args = sys.argv[1:]
+state = Path(os.environ["STATE_DIR"])
+with (state / "calls.jsonl").open("a") as log:
+    log.write(json.dumps(args) + "\\n")
+
+cmd = args[0] if args else ""
+if cmd == "apply":
+    file_arg = args[args.index("-f") + 1] if "-f" in args else "-"
+    content = sys.stdin.read() if file_arg == "-" else Path(file_arg).read_text()
+    if "lens-admin-handoff-" in content:
+        Path(os.environ["MARKER_FILE"]).write_text(content)
+    else:
+        idx = len(list(state.glob("apply_*.yaml")))
+        (state / f"apply_{{idx}}.yaml").write_text(content)
+    sys.exit(0)
+
+if cmd == "patch":
+    (state / "patched").write_text("1")
+    with (state / "patches.jsonl").open("a") as p:
+        p.write(json.dumps(args) + "\\n")
+    sys.exit(0)
+
+if cmd == "wait":
+    if os.environ["SCENARIO"] == "working_lb":
+        sys.exit(0)
+    if os.environ["SCENARIO"] == "always_fail":
+        sys.exit(1)
+    if (state / "patched").exists():
+        sys.exit(0)
+    sys.exit(1)
+
+if cmd == "get":
+    res = args[1] if len(args) > 1 else ""
+    out = args[args.index("-o") + 1] if "-o" in args else ""
+    if res.startswith("gateway/"):
+        if "Programmed" in out and ".reason" in out:
+            print(os.environ["GW_REASON"])
+        elif "Programmed" in out and ".message" in out:
+            print(os.environ["GW_MESSAGE"])
+        elif "Accepted" in out:
+            print(os.environ["GW_ACCEPTED"])
+        sys.exit(0)
+    if res == "svc":
+        if ".spec.type" in out:
+            print(os.environ["SVC_TYPE"])
+        elif ".loadBalancer.ingress" in out:
+            print(os.environ["SVC_INGRESS"])
+        sys.exit(0)
+    sys.exit(0)
+
+sys.exit(0)
+"""
+    )
+    kubectl.chmod(0o755)
+    if fast_sleep:
+        sleep = bindir / "sleep"
+        sleep.write_text("#!/usr/bin/env bash\n/bin/sleep 0.02\n")
+        sleep.chmod(0o755)
+    script = tmp_path / "admin.sh"
+    script.write_text(script_text)
+    syntax = subprocess.run(["bash", "-n", str(script)], capture_output=True, text=True, check=False)
+    assert syntax.returncode == 0, syntax.stderr
+    env = {
+        **os.environ,
+        "PATH": f"{bindir}:{os.environ['PATH']}",
+        "STATE_DIR": str(state_dir),
+        "MARKER_FILE": str(marker_file),
+        "SCENARIO": scenario,
+        "GW_REASON": gateway_reason,
+        "GW_MESSAGE": gateway_message,
+        "GW_ACCEPTED": gateway_accepted,
+        "SVC_TYPE": svc_type,
+        "SVC_INGRESS": svc_ingress,
+    }
+    res = subprocess.run(["bash", str(script)], env=env, capture_output=True, text=True, timeout=15)
+    return res, state_dir, marker_file
+
+
+def test_gateway_wait_bash_working_loadbalancer(tmp_path):
+    generated = _render_gateway_manifests_only(
+        _plan(gateway={"provider": "envoy-ai-gateway", "namespace": "lens-gateway", "name": "lens-gateway"})
+    )
+    res, state, marker = _run_gateway_wait_bash_scenario(tmp_path, generated.script, scenario="working_lb")
+    assert res.returncode == 0, res.stderr
+    assert not (state / "patched").exists()
+    assert len(list(state.glob("apply_*.yaml"))) == 1
+    assert 'status: "complete"' in marker.read_text()
+
+
+@pytest.mark.parametrize(
+    ("provider", "expected_kind", "expected_name"),
+    [
+        ("istio", "ConfigMap", "lens-gateway-config"),
+        ("envoy-ai-gateway", "EnvoyProxy", "lens-gateway-proxy"),
+        ("agentgateway", "AgentgatewayParameters", "lens-gateway-params"),
+    ],
+)
+def test_gateway_wait_bash_address_not_assigned_fallback(tmp_path, provider, expected_kind, expected_name):
+    import yaml
+
+    generated = _render_gateway_manifests_only(
+        _plan(gateway={"provider": provider, "namespace": "lens-gateway", "name": "lens-gateway"})
+    )
+    res, state, marker = _run_gateway_wait_bash_scenario(
+        tmp_path,
+        generated.script,
+        scenario="fallback",
+        gateway_reason="AddressNotAssigned",
+    )
+    assert res.returncode == 0, res.stderr
+    assert (state / "patched").exists()
+    fallback_doc = yaml.safe_load((state / "apply_1.yaml").read_text())
+    assert fallback_doc["kind"] == expected_kind
+    assert fallback_doc["metadata"]["name"] == expected_name
+    assert 'status: "complete"' in marker.read_text()
+
+
+@pytest.mark.parametrize(
+    ("provider", "expected_kind", "expected_svc_ns"),
+    [
+        ("istio", "ConfigMap", "lens-gateway"),
+        ("envoy-ai-gateway", "EnvoyProxy", "envoy-gateway-system"),
+        ("agentgateway", "AgentgatewayParameters", "lens-gateway"),
+    ],
+)
+def test_gateway_wait_bash_pending_loadbalancer_service_fallback(tmp_path, provider, expected_kind, expected_svc_ns):
+    import json
+
+    import yaml
+
+    generated = _render_gateway_manifests_only(
+        _plan(gateway={"provider": provider, "namespace": "lens-gateway", "name": "lens-gateway"})
+    )
+    res, state, marker = _run_gateway_wait_bash_scenario(
+        tmp_path,
+        generated.script,
+        scenario="fallback",
+        gateway_reason="Pending",
+        gateway_accepted="True",
+        svc_type="LoadBalancer",
+        svc_ingress="[]",
+    )
+    assert res.returncode == 0, res.stderr
+    assert (state / "patched").exists()
+    calls = [json.loads(line) for line in (state / "calls.jsonl").read_text().splitlines()]
+    svc_gets = [c for c in calls if c[:2] == ["get", "svc"]]
+    assert len(svc_gets) == 4  # 2 checks x (type + ingress)
+    assert expected_svc_ns in svc_gets[0]
+    fallback_doc = yaml.safe_load((state / "apply_1.yaml").read_text())
+    assert fallback_doc["kind"] == expected_kind
+    assert 'status: "complete"' in marker.read_text()
+
+
+def test_gateway_wait_bash_non_address_failure_writes_partial_marker(tmp_path):
+    operation = _custom_operation(
+        "gateway.manifests",
+        apply=OperationApply(
+            kind="manifests",
+            manifests=(
+                {
+                    "apiVersion": "gateway.networking.k8s.io/v1",
+                    "kind": "GatewayClass",
+                    "metadata": {"name": "envoy-ai-gateway"},
+                    "spec": {"controllerName": "gateway.envoyproxy.io/gatewayclass-controller"},
+                },
+            ),
+            namespace="lens-gateway",
+            wait=(
+                OperationWait(
+                    kind="gateway-programmed",
+                    target="gateway/lens-gateway",
+                    namespace="lens-gateway",
+                    timeout_seconds=2,
+                ),
+            ),
+        ),
+    )
+    generated = render_admin_operations_script(
+        cluster_id=CLUSTER_ID,
+        plan=_plan(gateway={"provider": "envoy-ai-gateway", "namespace": "lens-gateway", "name": "lens-gateway"}),
+        operations=[operation],
+        admin_operation_ids=[operation.id],
+    )
+    res, state, marker = _run_gateway_wait_bash_scenario(
+        tmp_path,
+        generated.script,
+        scenario="always_fail",
+        gateway_reason="Invalid",
+        gateway_message="invalid listener",
+        gateway_accepted="False",
+        fast_sleep=False,
+    )
+    assert res.returncode != 0
+    assert not (state / "patched").exists()
+    assert len(list(state.glob("apply_*.yaml"))) == 1
+    assert (
+        "Timed out waiting for gateway/lens-gateway to be Programmed (reason: Invalid: invalid listener)" in res.stderr
+    )
     assert 'status: "partial"' in marker.read_text()

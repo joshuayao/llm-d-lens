@@ -266,6 +266,27 @@ async def test_uninstall_only_removes_this_registration_gateway_resources(monkey
 
 
 @pytest.mark.asyncio
+async def test_uninstall_agentgateway_includes_agentgatewayparameters(monkeypatch):
+    calls: list = []
+    monkeypatch.setattr(
+        gateway_ops_module,
+        "get_cluster",
+        lambda _: SimpleNamespace(
+            gateway_namespace="lens-gateway",
+            gateway_provider="agentgateway",
+            gateway_name="lens-inference-gateway",
+            gateway_port=None,
+        ),
+    )
+    operation = await _service(calls=calls).uninstall_inference_gateway("cluster-a")
+    assert operation.status == "succeeded"
+    deletions = [argv for argv, _ in calls if list(argv[:2]) == ["kubectl", "delete"]]
+    assert len(deletions) == 1
+    kinds = set(deletions[0][2].split(","))
+    assert {"agentgatewaypolicy", "agentgatewayparameters"} <= kinds
+
+
+@pytest.mark.asyncio
 async def test_gateway_install_does_not_register_a_global_istio_auth_provider(monkeypatch):
     calls: list = []
     monkeypatch.setattr(
@@ -6664,3 +6685,83 @@ def test_handoff_transport_preserves_independent_proxy(tmp_path, proxy, secure):
             patch = json.loads(patches[0][patches[0].index("-p") + 1])
             assert patch[0]["value"] == "--secure-serving=false"
         assert any(argv[:2] == ["rollout", "status"] for argv in calls)
+
+
+@pytest.mark.asyncio
+async def test_existing_gateway_service_type_supports_all_providers():
+    class _ProviderServiceTypeRunner(_FakeRunner):
+        async def run(self, argv, *, cwd=None, env=None, input=None, timeout=10):  # noqa: A002
+            self.calls.append((argv, input))
+            if any("infrastructure.parametersRef.name" in str(arg) for arg in argv):
+                return _Result(stdout="lens-inference-gateway-ref")
+            if list(argv[:3]) == ["kubectl", "get", "configmap"]:
+                return _Result(stdout="spec:\n  type: NodePort\n")
+            if list(argv[:3]) == ["kubectl", "get", "agentgatewayparameters"]:
+                assert "jsonpath={.spec.service.spec.type}" in argv
+                return _Result(stdout="NodePort")
+            if list(argv[:3]) == ["kubectl", "get", "envoyproxy"]:
+                assert "jsonpath={.spec.provider.kubernetes.envoyService.type}" in argv
+                return _Result(stdout="ClusterIP")
+            return _Result(returncode=1)
+
+    calls: list = []
+    service = _service(calls=calls, runner_cls=_ProviderServiceTypeRunner)
+    assert await service.existing_gateway_service_type("cluster-a", "ns", "gw", "istio") == "NodePort"
+    assert await service.existing_gateway_service_type("cluster-a", "ns", "gw", "agentgateway") == "NodePort"
+    assert await service.existing_gateway_service_type("cluster-a", "ns", "gw", "envoy-ai-gateway") == "ClusterIP"
+    calls.clear()
+    assert await service.existing_gateway_service_type("cluster-a", "ns", "gw", "gke") is None
+    assert calls == []
+
+
+@pytest.mark.asyncio
+async def test_existing_gateway_service_type_rejects_malformed_inputs_and_unlisted_types():
+    class _MalformedServiceTypeRunner(_FakeRunner):
+        def __init__(self, calls: list, *, ref_name: str, svc_type: str) -> None:
+            super().__init__(calls)
+            self.ref_name = ref_name
+            self.svc_type = svc_type
+
+        async def run(self, argv, *, cwd=None, env=None, input=None, timeout=10):  # noqa: A002
+            self.calls.append((argv, input))
+            if any("infrastructure.parametersRef.name" in str(arg) for arg in argv):
+                return _Result(stdout=self.ref_name)
+            return _Result(stdout=self.svc_type)
+
+    # Flag-like / malformed name or namespace fails closed before calling kubectl.
+    bad_calls: list = []
+    bad_service = _service(calls=bad_calls)
+    for ns, gw in (("--all-namespaces", "gw"), ("bad/ns", "gw"), ("ns", "--flag"), ("ns", "bad..name")):
+        assert await bad_service.existing_gateway_service_type("cluster-a", ns, gw, "istio") is None
+    assert bad_calls == []
+
+    # Flag-like cluster parametersRef.name fails closed before second kubectl call.
+    for ref in ("--all-namespaces", "--kubeconfig=/etc/passwd", "../secret"):
+        calls: list = []
+        svc = GatewayOpsService(
+            operations=GatewayOperationDao(),
+            members=ModelServiceMemberDao(),
+            groups=ModelServiceGroupDao(),
+            runner_factory=lambda _cid, _r=ref, _c=calls: _MalformedServiceTypeRunner(
+                _c, ref_name=_r, svc_type="NodePort"
+            ),
+        )
+        assert await svc.existing_gateway_service_type("cluster-a", "ns", "gw", "agentgateway") is None
+        assert len(calls) == 1
+
+    # Unlisted / multiline service types return None instead of leaking into YAML rendering.
+    for provider, raw_type in (
+        ("agentgateway", "NodePort\nextra: true"),
+        ("envoy-ai-gateway", "ExternalName"),
+        ("istio", "spec:\n  type: ExternalName\n"),
+    ):
+        calls = []
+        svc = GatewayOpsService(
+            operations=GatewayOperationDao(),
+            members=ModelServiceMemberDao(),
+            groups=ModelServiceGroupDao(),
+            runner_factory=lambda _cid, _t=raw_type, _c=calls: _MalformedServiceTypeRunner(
+                _c, ref_name="gw-ref", svc_type=_t
+            ),
+        )
+        assert await svc.existing_gateway_service_type("cluster-a", "ns", "gw", provider) is None

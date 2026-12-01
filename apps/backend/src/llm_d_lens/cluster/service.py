@@ -2765,15 +2765,24 @@ def _shared_gateway_cleanup_ops(
                     name=f"{gateway_name}-authz",
                 )
             )
-    elif provider == "agentgateway" and authz_host:
+    elif provider == "agentgateway":
         companions.append(
             _companion_op(
-                op_id="gateway.authz_policy",
-                title=f"Delete AgentgatewayPolicy {gateway_namespace}/{gateway_name}-authz",
-                kind="agentgatewaypolicy.agentgateway.dev",
-                name=f"{gateway_name}-authz",
+                op_id="gateway.agentgateway_params",
+                title=f"Delete AgentgatewayParameters {gateway_namespace}/{gateway_name}-params",
+                kind="agentgatewayparameters.agentgateway.dev",
+                name=f"{gateway_name}-params",
             )
         )
+        if authz_host:
+            companions.append(
+                _companion_op(
+                    op_id="gateway.authz_policy",
+                    title=f"Delete AgentgatewayPolicy {gateway_namespace}/{gateway_name}-authz",
+                    kind="agentgatewaypolicy.agentgateway.dev",
+                    name=f"{gateway_name}-authz",
+                )
+            )
     if authz_host:
         companions.extend(
             [

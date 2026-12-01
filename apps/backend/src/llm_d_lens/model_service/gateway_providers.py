@@ -36,6 +36,9 @@ GATEWAY_API_GROUP = "gateway.networking.k8s.io"
 ENVOY_GATEWAY_API = "gateway.envoyproxy.io/v1alpha1"
 #: Bare API group for ``EnvoyProxy`` parametersRef ``group``.
 ENVOY_GATEWAY_API_GROUP = "gateway.envoyproxy.io"
+AGENTGATEWAY_API = "agentgateway.dev/v1alpha1"
+#: Bare API group for ``AgentgatewayParameters`` parametersRef ``group``.
+AGENTGATEWAY_API_GROUP = "agentgateway.dev"
 #: Bare API group for ``backendRefs[].group`` / ``ReferenceGrant.to[].group``.
 INFERENCE_POOL_API_GROUP = "inference.networking.k8s.io"
 BASE_MODEL_HEADER = "X-Gateway-Base-Model-Name"
@@ -334,8 +337,9 @@ def render_inference_gateway(
     The whole cluster shares one Gateway; deployments and model routes reference it.
     ``service_type`` (e.g. ``NodePort`` on a cluster with no LoadBalancer) sets the
     generated data-plane Service type through the provider's own mechanism: an
-    ``EnvoyProxy`` for Envoy Gateway, or a ``ConfigMap`` ``infrastructure.parametersRef``
-    for Istio (matching llm-d's gateway recipes).
+    ``EnvoyProxy`` for Envoy Gateway, an ``AgentgatewayParameters`` for Agentgateway,
+    or a ``ConfigMap`` ``infrastructure.parametersRef`` for Istio (matching llm-d's
+    gateway recipes).
     """
     spec = provider_spec(provider)
     labels = {MANAGED_LABEL: MANAGED_VALUE, GATEWAY_PROVIDER_LABEL: spec.key}
@@ -391,6 +395,26 @@ def render_inference_gateway(
                 "kind": "ConfigMap",
                 "metadata": {"name": config_name, "namespace": namespace, "labels": labels},
                 "data": {"service": "\n".join(service_spec) + "\n"},
+            }
+        )
+    elif service_type and spec.key == "agentgateway":
+        params_name = f"{gateway_name}-params"
+        gateway_spec["infrastructure"] = {
+            "parametersRef": {
+                "group": AGENTGATEWAY_API_GROUP,
+                "kind": "AgentgatewayParameters",
+                "name": params_name,
+            }
+        }
+        service_spec_doc: dict[str, Any] = {"type": service_type}
+        if service_port:
+            service_spec_doc["ports"] = [{"name": "http", "port": 80, "nodePort": service_port}]
+        documents.append(
+            {
+                "apiVersion": AGENTGATEWAY_API,
+                "kind": "AgentgatewayParameters",
+                "metadata": {"name": params_name, "namespace": namespace, "labels": labels},
+                "spec": {"service": {"spec": service_spec_doc}},
             }
         )
     documents.append(

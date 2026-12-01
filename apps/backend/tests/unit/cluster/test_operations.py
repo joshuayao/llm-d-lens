@@ -1783,6 +1783,15 @@ def test_gateway_manifest_checks_include_a_provider_crd_read():
     assert ("get", "networking.istio.io", "virtualservices", None, "namespace") in checks
 
 
+def test_gateway_manifest_checks_include_agentgateway_parameters():
+    manifests = _by_id(build_operations(_gateway_plan("agentgateway"), cluster_id=CLUSTER_ID))["gateway.manifests"]
+    checks = _check_tuples(manifests)
+
+    assert ("get", "agentgateway.dev", "agentgatewaybackends", None, "namespace") in checks
+    for verb in ("get", "create", "update", "patch"):
+        assert (verb, "agentgateway.dev", "agentgatewayparameters", None, "namespace") in checks
+
+
 def _cache_plan(**overrides):
     storage = overrides.pop(
         "storage",
