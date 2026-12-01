@@ -17,6 +17,7 @@ import {
     CheckCircle2,
     Cpu,
     Database,
+    Download,
     Globe,
     HardDrive,
     KeyRound,
@@ -76,6 +77,7 @@ import {
     nextExecutionCompleted,
     planInvalidatesRun,
     proxyFieldsFromCluster,
+    resolveStackRowStatus,
     resumeStepForPlan,
     saveExecutionToken,
     saveResumeDraftId,
@@ -2215,21 +2217,12 @@ export function CreateClusterWizard({ onClose, onCreated }) {
                                         <SectionLabel tone="blue" uppercase={false} className="text-[11px] font-semibold">{group.title}</SectionLabel>
                                         <dl className="space-y-2 text-xs">
                                             {group.rows.map((row) => {
-                                                let state = null;
-                                                let message = null;
-                                                if (row.download) {
-                                                    if (versionsDownloading || versionsDownloadStatus?.[row.download]) {
-                                                        state = versionsDownloadStatus?.[row.download]?.state || 'starting';
-                                                    }
-                                                } else if (row.crd) {
-                                                    const value = crdStatus?.[row.crd];
-                                                    if (value) state = value === 'ready' ? 'ready' : 'missing';
-                                                } else if (row.lws) {
-                                                    if (lwsStatus) {
-                                                        state = lwsStatus.installing ? 'installing' : lwsStatus.ready ? 'ready' : 'missing';
-                                                        message = lwsStatus.installing ? null : lwsStatus.message || null;
-                                                    }
-                                                }
+                                                const rowStatus = resolveStackRowStatus(row, {
+                                                    versionsDownloading,
+                                                    versionsDownloadStatus,
+                                                    crdStatus,
+                                                    lwsStatus,
+                                                });
                                                 return (
                                                     <div key={row.label} className="flex gap-3">
                                                         <dt className="flex w-72 shrink-0 items-center gap-1.5 text-theme-muted">
@@ -2247,20 +2240,32 @@ export function CreateClusterWizard({ onClose, onCreated }) {
                                                         </dt>
                                                         <dd className="flex min-w-0 flex-1 items-center gap-2 text-theme-text">
                                                             <span className="min-w-0 flex-1 break-words">{row.value || '—'}</span>
-                                                            {message && (
-                                                                <span className="max-w-[40ch] truncate text-[10px] text-rose-300" title={message}>{message}</span>
-                                                            )}
-                                                            {state && (
-                                                                <span className="flex shrink-0 items-center gap-1 text-theme-muted" title={message || undefined}>
-                                                                    {state === 'ready' ? (
-                                                                        <Check size={13} className="text-emerald-400" />
-                                                                    ) : state === 'failed' || state === 'missing' ? (
-                                                                        <AlertTriangle size={13} className="text-rose-400" />
-                                                                    ) : (
-                                                                        <Spinner size="xs" />
-                                                                    )}
-                                                                    <span>{state}</span>
+                                                            {rowStatus?.errorMessage && (
+                                                                <span
+                                                                    className="max-w-[40ch] truncate text-[10px] text-red-700 dark:text-red-300"
+                                                                    title={rowStatus.errorMessage}
+                                                                >
+                                                                    {rowStatus.errorMessage}
                                                                 </span>
+                                                            )}
+                                                            {rowStatus && (
+                                                                <Badge
+                                                                    tone={rowStatus.tone}
+                                                                    size="xs"
+                                                                    className="shrink-0"
+                                                                    title={rowStatus.tooltip || undefined}
+                                                                >
+                                                                    {rowStatus.state === 'ready' ? (
+                                                                        <Check size={11} aria-hidden="true" />
+                                                                    ) : rowStatus.state === 'failed' ? (
+                                                                        <AlertTriangle size={11} aria-hidden="true" />
+                                                                    ) : rowStatus.spinning ? (
+                                                                        <Spinner size="xs" className="text-current dark:text-current" />
+                                                                    ) : rowStatus.state === 'to_be_installed' ? (
+                                                                        <Download size={11} aria-hidden="true" />
+                                                                    ) : null}
+                                                                    <span>{rowStatus.label}</span>
+                                                                </Badge>
                                                             )}
                                                         </dd>
                                                     </div>

@@ -1152,3 +1152,82 @@ export function shouldShowSetupProgress({
         (state) => state === 'user_done' || state === 'lens_done' || state === 'failed',
     );
 }
+
+function stackRowStatus(state, label, tone, { spinning = false, errorMessage = null, tooltip = null } = {}) {
+    return { state, label, tone, spinning, errorMessage, tooltip };
+}
+
+/**
+ * Resolve the status badge and optional error/tooltip metadata for a row in the
+ * Create Cluster wizard Step 4 (`llm-d stack`) table.
+ */
+export function resolveStackRowStatus(
+    row,
+    {
+        versionsDownloading = false,
+        versionsDownloadStatus = null,
+        crdStatus = null,
+        lwsStatus = null,
+    } = {},
+) {
+    if (!row || typeof row !== 'object') return null;
+
+    if (row.download) {
+        const entry = versionsDownloadStatus?.[row.download];
+        if (!versionsDownloading && !entry) return null;
+        const rawState = entry?.state || (versionsDownloading ? 'starting' : null);
+        if (!rawState) return null;
+        if (rawState === 'ready' || rawState === 'done') {
+            return stackRowStatus('ready', 'Ready', 'success');
+        }
+        if (rawState === 'failed') {
+            const error = entry?.error || null;
+            return stackRowStatus('failed', 'Failed', 'danger', { errorMessage: error, tooltip: error });
+        }
+        if (rawState === 'downloading') {
+            return stackRowStatus('downloading', 'Downloading', 'warning', { spinning: true });
+        }
+        if (rawState === 'starting') {
+            return stackRowStatus('starting', 'Starting', 'warning', { spinning: true });
+        }
+        if (rawState === 'idle') {
+            return versionsDownloading
+                ? stackRowStatus('starting', 'Starting', 'warning', { spinning: true })
+                : stackRowStatus('to_be_installed', 'To be downloaded', 'info', {
+                    tooltip: 'Will be downloaded when clicking Next',
+                });
+        }
+        return stackRowStatus(rawState, rawState, 'warning', { spinning: true });
+    }
+
+    if (row.crd) {
+        const value = crdStatus?.[row.crd];
+        if (!value) return null;
+        if (value === 'ready') return stackRowStatus('ready', 'Installed', 'success');
+        if (value === 'installing') return stackRowStatus('installing', 'Installing', 'warning', { spinning: true });
+        if (value === 'failed') return stackRowStatus('failed', 'Failed', 'danger');
+        if (value === 'unknown') {
+            return stackRowStatus('to_be_installed', 'To be installed', 'info', {
+                tooltip: 'Will be checked and installed during Execute if needed',
+            });
+        }
+        return stackRowStatus('to_be_installed', 'To be installed', 'info', {
+            tooltip: 'Will be installed during Execute',
+        });
+    }
+
+    if (row.lws) {
+        if (!lwsStatus) return null;
+        if (lwsStatus.installing) return stackRowStatus('installing', 'Installing', 'warning', { spinning: true });
+        if (lwsStatus.ready) return stackRowStatus('ready', 'Installed', 'success');
+        if (lwsStatus.failed || lwsStatus.state === 'failed') {
+            const msg = lwsStatus.message || null;
+            return stackRowStatus('failed', 'Failed', 'danger', { errorMessage: msg, tooltip: msg });
+        }
+        return stackRowStatus('to_be_installed', 'To be installed', 'info', {
+            tooltip: lwsStatus.message || 'Will be installed during Execute',
+        });
+    }
+
+    return null;
+}

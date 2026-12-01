@@ -46,6 +46,7 @@ import {
     planToWizardFields,
     plannedStorageVolumeName,
     proxyFieldsFromCluster,
+    resolveStackRowStatus,
     resumeStepForPlan,
     saveExecutionToken,
     saveResumeDraftId,
@@ -1992,4 +1993,179 @@ test('vllmImageValidationError gates versions step and round-trips through wizar
     assert.equal(wizardSource.includes('modelServerImages.intel'), false);
     assert.match(wizardSource, /selectedAcceleratorIds\.map\(\(vendorId\)/);
     assert.match(wizardSource, /vllmImageValidationError\(wizardState\)/);
+});
+
+test('resolveStackRowStatus covers CRD, LWS, download, and plain rows cleanly', () => {
+    // Non-status rows (Gateway, Model server images, missing row) -> null.
+    assert.equal(resolveStackRowStatus(null), null);
+    assert.equal(resolveStackRowStatus({ label: 'Provider — Istio', value: '1.25.0' }), null);
+    assert.equal(resolveStackRowStatus({ label: 'NVIDIA', value: 'vllm:latest' }), null);
+
+    // CRD rows.
+    const crdRow = { label: 'Kubernetes Gateway API', crd: 'gateway_api' };
+    assert.equal(resolveStackRowStatus(crdRow, { crdStatus: null }), null);
+    assert.equal(resolveStackRowStatus(crdRow, { crdStatus: {} }), null);
+    assert.deepEqual(
+        resolveStackRowStatus(crdRow, { crdStatus: { gateway_api: 'ready' } }),
+        { state: 'ready', label: 'Installed', tone: 'success', spinning: false, errorMessage: null, tooltip: null },
+    );
+    assert.deepEqual(
+        resolveStackRowStatus(crdRow, { crdStatus: { gateway_api: 'missing' } }),
+        {
+            state: 'to_be_installed',
+            label: 'To be installed',
+            tone: 'info',
+            spinning: false,
+            errorMessage: null,
+            tooltip: 'Will be installed during Execute',
+        },
+    );
+    assert.deepEqual(
+        resolveStackRowStatus(crdRow, { crdStatus: { gateway_api: 'unknown' } }),
+        {
+            state: 'to_be_installed',
+            label: 'To be installed',
+            tone: 'info',
+            spinning: false,
+            errorMessage: null,
+            tooltip: 'Will be checked and installed during Execute if needed',
+        },
+    );
+    assert.deepEqual(
+        resolveStackRowStatus(crdRow, { crdStatus: { gateway_api: 'installing' } }),
+        { state: 'installing', label: 'Installing', tone: 'warning', spinning: true, errorMessage: null, tooltip: null },
+    );
+    assert.deepEqual(
+        resolveStackRowStatus(crdRow, { crdStatus: { gateway_api: 'failed' } }),
+        { state: 'failed', label: 'Failed', tone: 'danger', spinning: false, errorMessage: null, tooltip: null },
+    );
+
+    // LWS rows.
+    const lwsRow = { label: 'LeaderWorkerSet (LWS) controller', lws: true };
+    assert.equal(resolveStackRowStatus(lwsRow, { lwsStatus: null }), null);
+    assert.deepEqual(
+        resolveStackRowStatus(lwsRow, { lwsStatus: { ready: true } }),
+        { state: 'ready', label: 'Installed', tone: 'success', spinning: false, errorMessage: null, tooltip: null },
+    );
+    assert.deepEqual(
+        resolveStackRowStatus(lwsRow, { lwsStatus: { installing: true, message: 'Installing...' } }),
+        { state: 'installing', label: 'Installing', tone: 'warning', spinning: true, errorMessage: null, tooltip: null },
+    );
+    assert.deepEqual(
+        resolveStackRowStatus(lwsRow, {
+            lwsStatus: {
+                ready: false,
+                crd: 'missing',
+                controller: 'missing',
+                message: 'LeaderWorkerSet is not installed on this cluster',
+            },
+        }),
+        {
+            state: 'to_be_installed',
+            label: 'To be installed',
+            tone: 'info',
+            spinning: false,
+            errorMessage: null,
+            tooltip: 'LeaderWorkerSet is not installed on this cluster',
+        },
+    );
+    assert.deepEqual(
+        resolveStackRowStatus(lwsRow, {
+            lwsStatus: { ready: false, crd: 'unknown', controller: 'unknown', message: 'forbidden' },
+        }),
+        {
+            state: 'to_be_installed',
+            label: 'To be installed',
+            tone: 'info',
+            spinning: false,
+            errorMessage: null,
+            tooltip: 'forbidden',
+        },
+    );
+    assert.deepEqual(
+        resolveStackRowStatus(lwsRow, { lwsStatus: { ready: false, failed: true, message: 'helm install failed' } }),
+        {
+            state: 'failed',
+            label: 'Failed',
+            tone: 'danger',
+            spinning: false,
+            errorMessage: 'helm install failed',
+            tooltip: 'helm install failed',
+        },
+    );
+    assert.deepEqual(
+        resolveStackRowStatus(lwsRow, { lwsStatus: { state: 'failed', message: 'timeout' } }),
+        {
+            state: 'failed',
+            label: 'Failed',
+            tone: 'danger',
+            spinning: false,
+            errorMessage: 'timeout',
+            tooltip: 'timeout',
+        },
+    );
+
+    // Download rows.
+    const dlRow = { label: 'llm-d', download: 'llmD' };
+    assert.equal(resolveStackRowStatus(dlRow, { versionsDownloading: false, versionsDownloadStatus: null }), null);
+    assert.deepEqual(
+        resolveStackRowStatus(dlRow, { versionsDownloading: true, versionsDownloadStatus: null }),
+        { state: 'starting', label: 'Starting', tone: 'warning', spinning: true, errorMessage: null, tooltip: null },
+    );
+    assert.deepEqual(
+        resolveStackRowStatus(dlRow, {
+            versionsDownloading: true,
+            versionsDownloadStatus: { llmD: { state: 'idle' } },
+        }),
+        { state: 'starting', label: 'Starting', tone: 'warning', spinning: true, errorMessage: null, tooltip: null },
+    );
+    assert.deepEqual(
+        resolveStackRowStatus(dlRow, {
+            versionsDownloading: false,
+            versionsDownloadStatus: { llmD: { state: 'idle' } },
+        }),
+        {
+            state: 'to_be_installed',
+            label: 'To be downloaded',
+            tone: 'info',
+            spinning: false,
+            errorMessage: null,
+            tooltip: 'Will be downloaded when clicking Next',
+        },
+    );
+    assert.deepEqual(
+        resolveStackRowStatus(dlRow, {
+            versionsDownloading: true,
+            versionsDownloadStatus: { llmD: { state: 'downloading' } },
+        }),
+        { state: 'downloading', label: 'Downloading', tone: 'warning', spinning: true, errorMessage: null, tooltip: null },
+    );
+    assert.deepEqual(
+        resolveStackRowStatus(dlRow, {
+            versionsDownloading: false,
+            versionsDownloadStatus: { llmD: { state: 'ready' } },
+        }),
+        { state: 'ready', label: 'Ready', tone: 'success', spinning: false, errorMessage: null, tooltip: null },
+    );
+    assert.deepEqual(
+        resolveStackRowStatus(dlRow, {
+            versionsDownloading: false,
+            versionsDownloadStatus: { llmD: { state: 'done' } },
+        }),
+        { state: 'ready', label: 'Ready', tone: 'success', spinning: false, errorMessage: null, tooltip: null },
+    );
+    assert.deepEqual(
+        resolveStackRowStatus(dlRow, {
+            versionsDownloading: false,
+            versionsDownloadStatus: { llmD: { state: 'failed', error: 'network timeout' } },
+        }),
+        {
+            state: 'failed',
+            label: 'Failed',
+            tone: 'danger',
+            spinning: false,
+            errorMessage: 'network timeout',
+            tooltip: 'network timeout',
+        },
+    );
 });

@@ -35,7 +35,9 @@ from llm_d_lens.model_service.gateway_providers import (
     ENVOY_GATEWAY_API_GROUP,
     GATEWAY_PROVIDER_LABEL,
     _envoy_service,
+    validate_istioctl_version,
 )
+from llm_d_lens.versions import gateway_provider_version
 
 from .operations import ChartCRDSource, NfdCoexistence, Operation, OperationApply, OperationWait
 from .plan import ProvisioningPlan, plan_hash, plan_hash16
@@ -1004,18 +1006,264 @@ def _render_helm_command_with_nfd_coexistence(
     return lines
 
 
+def _resolve_command_tool(apply: OperationApply, operation_id: str, argv: list[str]) -> str | None:
+    if apply.kind != "command":
+        if apply.tool is not None or apply.tool_version is not None:
+            raise AdminScriptValidationError(
+                f"admin operation {operation_id!r} does not support tool resolution for apply kind {apply.kind!r}"
+            )
+        return None
+    tool = apply.tool
+    tool_version = apply.tool_version
+    if tool is None:
+        if tool_version is not None:
+            raise AdminScriptValidationError(f"admin operation {operation_id!r} specifies tool_version without tool")
+        if argv[0] == "istioctl":
+            raw_version = gateway_provider_version("istio")
+            if not isinstance(raw_version, str):
+                raise AdminScriptValidationError(
+                    f"admin operation {operation_id!r} has invalid istioctl version {raw_version!r}"
+                )
+            try:
+                return validate_istioctl_version(raw_version)
+            except ValueError as error:
+                raise AdminScriptValidationError(
+                    f"admin operation {operation_id!r} has invalid istioctl version {raw_version!r}: {error}"
+                ) from error
+        return None
+    if tool != "istioctl":
+        raise AdminScriptValidationError(f"admin operation {operation_id!r} requires unsupported tool {tool!r}")
+    if argv[0] != "istioctl":
+        raise AdminScriptValidationError(
+            f"admin operation {operation_id!r} tool {tool!r} does not match command {argv[0]!r}"
+        )
+    if not isinstance(tool_version, str):
+        raise AdminScriptValidationError(
+            f"admin operation {operation_id!r} has invalid {tool} version {tool_version!r}"
+        )
+    try:
+        return validate_istioctl_version(tool_version)
+    except ValueError as error:
+        raise AdminScriptValidationError(
+            f"admin operation {operation_id!r} has invalid {tool} version {tool_version!r}: {error}"
+        ) from error
+
+
+def _istioctl_helper_lines() -> list[str]:
+    return [
+        'LENS_ISTIOCTL_BIN=""',
+        'LENS_ISTIOCTL_STAGED=""',
+        "trap 'exit 130' INT",
+        "trap 'exit 143' TERM",
+        "",
+        "_lens_istioctl_cache_safe() {",
+        '  local cache_parent="$1" cache_root="$2" version="$3" p=""',
+        '  if [[ -n "$cache_parent" && -L "$cache_parent" ]]; then',
+        "    return 1",
+        "  fi",
+        "  for p in \\",
+        '    "$cache_root" \\',
+        '    "${cache_root}/tools" \\',
+        '    "${cache_root}/tools/istioctl" \\',
+        '    "${cache_root}/tools/istioctl/${version}" \\',
+        '    "${cache_root}/tools/istioctl/${version}/istioctl"; do',
+        '    if [[ -L "$p" ]]; then',
+        "      return 1",
+        "    fi",
+        "  done",
+        "  return 0",
+        "}",
+        "",
+        "ensure_istioctl() {",
+        '  local version="$1"',
+        '  LENS_ISTIOCTL_BIN=""',
+        '  local path_istioctl=""',
+        '  if path_istioctl="$(command -v istioctl 2>/dev/null)"; then',
+        '    local version_out=""',
+        '    version_out="$("$path_istioctl" version --remote=false 2>/dev/null || true)"',
+        '    if [[ -n "$version_out" ]] && awk -v ver="$version" \'',
+        '      BEGIN { found = 0; re = "[0-9A-Za-z._-]" }',
+        "      {",
+        "        line = $0",
+        "        n = length(ver)",
+        "        while ((idx = index(line, ver)) > 0) {",
+        '          before = (idx == 1) ? "" : substr(line, idx - 1, 1)',
+        "          after = substr(line, idx + n, 1)",
+        '          if ((before == "" || before !~ re) && (after == "" || after !~ re)) {',
+        "            found = 1",
+        "          }",
+        "          line = substr(line, idx + 1)",
+        "        }",
+        "      }",
+        "      END { exit (found ? 0 : 1) }",
+        '    \' <<< "$version_out"; then',
+        '      LENS_ISTIOCTL_BIN="$path_istioctl"',
+        "      return 0",
+        "    fi",
+        "  fi",
+        '  local cache_base="" cache_parent="" cache_root="" cache_dir="" cache_bin="" cache_unsafe=0',
+        '  if [[ -n "${LENS_CACHE_DIR:-}" ]]; then',
+        '    cache_base="$LENS_CACHE_DIR"',
+        '    while [[ "$cache_base" == */ && "$cache_base" != "/" ]]; do cache_base="${cache_base%/}"; done',
+        '    cache_root="$cache_base"',
+        '  elif [[ -n "${XDG_CACHE_HOME:-}" ]]; then',
+        '    cache_base="$XDG_CACHE_HOME"',
+        '    while [[ "$cache_base" == */ && "$cache_base" != "/" ]]; do cache_base="${cache_base%/}"; done',
+        '    cache_parent="$cache_base"',
+        '    cache_root="${cache_base}/lens"',
+        '  elif [[ -n "${HOME:-}" ]]; then',
+        '    cache_base="$HOME"',
+        '    while [[ "$cache_base" == */ && "$cache_base" != "/" ]]; do cache_base="${cache_base%/}"; done',
+        '    cache_parent="${cache_base}/.cache"',
+        '    cache_root="${cache_parent}/lens"',
+        "  fi",
+        '  if [[ -n "$cache_root" ]]; then',
+        '    if [[ "$cache_base" != /* || "$cache_base" == "/" ]]; then',
+        "      cache_unsafe=1",
+        "    else",
+        '      case "$cache_base" in',
+        "        */..|*/../*) cache_unsafe=1 ;;",
+        "      esac",
+        "    fi",
+        '    cache_dir="${cache_root}/tools/istioctl/${version}"',
+        '    cache_bin="${cache_dir}/istioctl"',
+        '    if (( ! cache_unsafe )) && _lens_istioctl_cache_safe "$cache_parent" "$cache_root" "$version"; then',
+        '      if [[ -f "$cache_bin" && ! -L "$cache_bin" && -s "$cache_bin" && -x "$cache_bin" ]]; then',
+        '        LENS_ISTIOCTL_BIN="$cache_bin"',
+        "        return 0",
+        "      fi",
+        "    else",
+        "      cache_unsafe=1",
+        "    fi",
+        "  fi",
+        '  local os_name="" arch_name=""',
+        '  case "$(uname -s)" in',
+        '    Linux) os_name="linux" ;;',
+        '    Darwin) os_name="osx" ;;',
+        "  esac",
+        '  case "$(uname -m)" in',
+        '    x86_64|amd64) arch_name="amd64" ;;',
+        '    aarch64|arm64) arch_name="arm64" ;;',
+        '    armv7*) arch_name="armv7" ;;',
+        "  esac",
+        '  local url="https://github.com/istio/istio/releases/download/'
+        '${version}/istioctl-${version}-${os_name:-unknown}-${arch_name:-unknown}.tar.gz"',
+        '  local archive="${TMP_DIR}/istioctl-${version}.tar.gz"',
+        '  local extract_dir="${TMP_DIR}/istioctl-extract-${version}"',
+        '  local extracted="${extract_dir}/istioctl"',
+        "  local extract_ok=0",
+        '  if [[ -n "$os_name" && -n "$arch_name" ]]; then',
+        "    local downloaded=0",
+        "    if command -v curl >/dev/null 2>&1; then",
+        '      if curl -fsSL --retry 3 --proto \'=https\' --tlsv1.2 -o "$archive" "$url"; then',
+        "        downloaded=1",
+        "      fi",
+        "    elif command -v wget >/dev/null 2>&1; then",
+        '      local wget_help=""',
+        '      wget_help="$(wget --help 2>&1 || true)"',
+        '      if [[ "$wget_help" == *"--https-only"* ]]; then',
+        '        if wget -q --https-only -O "$archive" "$url"; then',
+        "          downloaded=1",
+        "        fi",
+        '      elif wget -q -O "$archive" "$url"; then',
+        "        downloaded=1",
+        "      fi",
+        "    fi",
+        '    if (( downloaded )) && [[ -s "$archive" ]]; then',
+        '      local archive_list="" member="" unsafe_entry=0 line=""',
+        '      if archive_list="$(tar -tzf "$archive" 2>/dev/null)"; then',
+        "        while IFS= read -r line; do",
+        '          [[ -z "$line" ]] && continue',
+        '          case "$line" in',
+        "            /*|..|../*|*/..|*/../*|*\\\\*)",
+        "              unsafe_entry=1",
+        "              break",
+        "              ;;",
+        "          esac",
+        '          if [[ "$line" == "istioctl" || "$line" == "./istioctl" ]]; then',
+        '            if [[ -n "$member" ]]; then',
+        "              unsafe_entry=1",
+        "              break",
+        "            fi",
+        '            member="$line"',
+        "          fi",
+        '        done <<< "$archive_list"',
+        '        if (( ! unsafe_entry )) && [[ -n "$member" ]]; then',
+        '          rm -rf -- "$extract_dir"',
+        '          if mkdir -p -- "$extract_dir" 2>/dev/null \\',
+        '            && tar -xOzf "$archive" -- "$member" > "$extracted" 2>/dev/null \\',
+        '            && [[ -f "$extracted" && ! -L "$extracted" && -s "$extracted" ]] \\',
+        '            && chmod 700 -- "$extracted" 2>/dev/null; then',
+        "            extract_ok=1",
+        "          else",
+        '            rm -f -- "$extracted" 2>/dev/null || true',
+        "          fi",
+        "        fi",
+        "      fi",
+        "    fi",
+        "  fi",
+        "  if (( extract_ok )); then",
+        '    if [[ -n "$cache_root" ]]; then',
+        "      if (( ! cache_unsafe )) \\",
+        '        && _lens_istioctl_cache_safe "$cache_parent" "$cache_root" "$version" \\',
+        '        && mkdir -p -- "$cache_dir" 2>/dev/null \\',
+        '        && _lens_istioctl_cache_safe "$cache_parent" "$cache_root" "$version" \\',
+        '        && [[ -d "$cache_dir" && -w "$cache_dir" && ! -L "$cache_bin" && ! -d "$cache_bin" ]]; then',
+        '        local staged=""',
+        '        if staged="$(mktemp "${cache_dir}/.istioctl.XXXXXX" 2>/dev/null)"; then',
+        '          LENS_ISTIOCTL_STAGED="$staged"',
+        '          if cp -- "$extracted" "$staged" 2>/dev/null \\',
+        '            && chmod 700 -- "$staged" 2>/dev/null \\',
+        '            && [[ ! -L "$cache_bin" && ! -d "$cache_bin" ]] \\',
+        '            && mv -f -- "$staged" "$cache_bin" 2>/dev/null; then',
+        '            LENS_ISTIOCTL_STAGED=""',
+        '            LENS_ISTIOCTL_BIN="$cache_bin"',
+        "            return 0",
+        "          fi",
+        '          rm -f -- "$staged" 2>/dev/null || true',
+        '          LENS_ISTIOCTL_STAGED=""',
+        "        fi",
+        "      fi",
+        "      printf 'Warning: could not cache istioctl %s at %s; using temporary binary.\\n'"
+        ' "$version" "$cache_dir" >&2',
+        "    fi",
+        '    if mkdir -p -- "${TMP_DIR}/bin" 2>/dev/null \\',
+        '      && mv -f -- "$extracted" "${TMP_DIR}/bin/istioctl" 2>/dev/null \\',
+        '      && chmod 700 -- "${TMP_DIR}/bin/istioctl" 2>/dev/null; then',
+        '      LENS_ISTIOCTL_BIN="${TMP_DIR}/bin/istioctl"',
+        "      return 0",
+        "    fi",
+        "  fi",
+        '  if [[ -n "$path_istioctl" ]]; then',
+        "    printf 'Warning: could not download istioctl %s; using existing istioctl at %s.\\n'"
+        ' "$version" "$path_istioctl" >&2',
+        '    LENS_ISTIOCTL_BIN="$path_istioctl"',
+        "    return 0",
+        "  fi",
+        '  die "istioctl ${version} is not installed and could not be downloaded from ${url};'
+        ' install istioctl ${version} on PATH and re-run."',
+        "}",
+    ]
+
+
 def _render_command(apply: OperationApply, operation_id: str) -> list[str]:
     if not apply.argv:
         raise AdminScriptValidationError(f"admin command operation {operation_id!r} has no argv")
     argv = [_text(argument, "command argument") for argument in apply.argv]
+    istioctl_version = _resolve_command_tool(apply, operation_id, argv)
     if argv[0] == "helm":
         if any(argument.startswith("--set") for argument in argv[1:]):
             raise AdminScriptValidationError(f"admin helm operation {operation_id!r} must use --values, never --set")
         if argv[1:3] != ["upgrade", "--install"]:
             raise AdminScriptValidationError(f"admin helm operation {operation_id!r} must use 'helm upgrade --install'")
     lines: list[str] = []
+    if istioctl_version is not None:
+        lines.append(f"ensure_istioctl {shlex.quote(istioctl_version)}")
+        command_str = '"$LENS_ISTIOCTL_BIN"' if len(argv) == 1 else f'"$LENS_ISTIOCTL_BIN" {shlex.join(argv[1:])}'
+    else:
+        command_str = shlex.join(argv)
     if apply.stdin is None:
-        lines.append(shlex.join(argv))
+        lines.append(command_str)
         return lines
     stdin = _text_stripped(apply.stdin, f"{operation_id} stdin")
     if argv == ["bash", "-s"]:
@@ -1047,7 +1295,7 @@ def _render_command(apply: OperationApply, operation_id: str) -> list[str]:
         command = shlex.join(rewritten).replace(shlex.quote(placeholder), f'"${{{variable}}}"')
         lines.append(command)
     else:
-        lines.append(f'{shlex.join(argv)} < "${{{variable}}}"')
+        lines.append(f'{command_str} < "${{{variable}}}"')
     return lines
 
 
@@ -1105,6 +1353,9 @@ def _marker_lines(marker_namespace: str, marker_name: str, plan_hash16_value: st
         "}",
         "",
         "cleanup() {",
+        '  if [[ -n "${LENS_ISTIOCTL_STAGED:-}" ]]; then',
+        '    rm -f -- "$LENS_ISTIOCTL_STAGED" 2>/dev/null || true',
+        "  fi",
         '  rm -rf -- "$TMP_DIR"',
         "}",
         "",
@@ -1113,6 +1364,7 @@ def _marker_lines(marker_namespace: str, marker_name: str, plan_hash16_value: st
         "  local completed_at",
         '  completed_at="$(date -u +%Y-%m-%dT%H:%M:%SZ)"',
         "  (( MARKER_WRITTEN || MARKER_WRITING )) && return 0",
+        "  command -v kubectl >/dev/null 2>&1 || return 1",
         "  MARKER_WRITING=1",
         '  cat > "$TMP_DIR/marker.yaml" <<MARKER_YAML',
         "apiVersion: v1",
@@ -1286,6 +1538,9 @@ def render_admin_operations_script(
         *_marker_lines(marker_namespace, marker_name, plan_hash16(plan)),
         "",
     ]
+    uses_helm = False
+    uses_istioctl = False
+    body_lines: list[str] = []
     source_digests: dict[str, str] = {}
     for operation in ordered:
         apply = operation.apply
@@ -1295,16 +1550,29 @@ def render_admin_operations_script(
             raise AdminScriptValidationError(
                 f"user-owned secret operation {operation.id!r} cannot enter the admin script"
             )
+        if apply.kind != "command" and (apply.tool is not None or apply.tool_version is not None):
+            raise AdminScriptValidationError(
+                f"admin operation {operation.id!r} does not support tool resolution for apply kind {apply.kind!r}"
+            )
         if apply.apply_options is not None and apply.apply_options.delete_before_apply:
             raise AdminScriptValidationError(
                 f"admin operation {operation.id!r} uses delete_before_apply; "
                 "admin scripts never delete existing objects"
             )
+        if (
+            apply.kind == "helm"
+            or (apply.kind == "command" and apply.argv and apply.argv[0] == "helm")
+            or any(wait.kind == "helm" for wait in apply.wait)
+            or operation.id == "gateway.ipp"
+        ):
+            uses_helm = True
+        if apply.kind == "command" and (apply.tool == "istioctl" or (apply.argv and apply.argv[0] == "istioctl")):
+            uses_istioctl = True
         if rbac_placement == "before_storage_pvc" and operation.id == "storage.pvc":
-            lines.extend(rbac_lines)
-        lines.append(f"# operation: {operation.id} - {operation.title}")
+            body_lines.extend(rbac_lines)
+        body_lines.append(f"# operation: {operation.id} - {operation.title}")
         if operation.depends_on:
-            lines.append(f"# depends on: {','.join(operation.depends_on)}")
+            body_lines.append(f"# depends on: {','.join(operation.depends_on)}")
         op_lines: list[str] = []
         ext_var: str | None = None
         bun_var: str | None = None
@@ -1315,7 +1583,7 @@ def render_admin_operations_script(
                     f"admin operation {operation.id!r} cannot use nfd_coexistence with apply kind {apply.kind!r}"
                 )
             ext_var, bun_var = _render_nfd_detection(
-                lines,
+                body_lines,
                 operation_id=operation.id,
                 coexistence=coexistence,
             )
@@ -1336,7 +1604,7 @@ def render_admin_operations_script(
                 validate_crd_yaml(resolved.yaml, operation.id)
             except AdminScriptValidationError as error:
                 raise AdminScriptSourceUnavailableError(str(error)) from error
-            lines.append(f"# source: {source.oci_ref}@{source.version} {resolved.digest}")
+            body_lines.append(f"# source: {source.oci_ref}@{source.version} {resolved.digest}")
             _render_yaml_apply(
                 op_lines,
                 operation_id=operation.id,
@@ -1371,31 +1639,40 @@ def render_admin_operations_script(
             else:
                 skip_condition = skip_clauses
             quoted_id = _quote(operation.id, "operation id")
-            lines.append(f"if {skip_condition}; then")
-            lines.append(f"  printf 'Driver already ready for %s; skipping install.\\n' {quoted_id} >&2")
-            lines.append("else")
-            lines.extend(op_lines)
-            lines.append("fi")
+            body_lines.append(f"if {skip_condition}; then")
+            body_lines.append(f"  printf 'Driver already ready for %s; skipping install.\\n' {quoted_id} >&2")
+            body_lines.append("else")
+            body_lines.extend(op_lines)
+            body_lines.append("fi")
         else:
-            lines.extend(op_lines)
-        lines.append(f"append_done {_quote(operation.id, 'operation id')}")
+            body_lines.extend(op_lines)
+        body_lines.append(f"append_done {_quote(operation.id, 'operation id')}")
         if operation.id == "monitoring.stack":
             from llm_d_lens.monitoring.cluster_stack.service import (  # noqa: PLC0415
                 render_nodeport_discovery_snippet,
             )
 
-            lines.extend(
+            body_lines.extend(
                 render_nodeport_discovery_snippet(
                     monitoring_namespace=plan.monitoring.namespace,
                     emit_marker_vars=True,
                 )
             )
-        lines.append("")
+        body_lines.append("")
         if rbac_placement == "after_storage_namespace" and operation.id == "storage.namespace":
-            lines.extend(rbac_lines)
+            body_lines.extend(rbac_lines)
 
     if rbac_placement == "before_marker":
-        lines.extend(rbac_lines)
+        body_lines.extend(rbac_lines)
+
+    lines.append('command -v kubectl >/dev/null 2>&1 || die "kubectl is required on PATH to run this script."')
+    if uses_helm:
+        lines.append('command -v helm >/dev/null 2>&1 || die "helm is required on PATH to run this script."')
+    lines.append("")
+    if uses_istioctl:
+        lines.extend(_istioctl_helper_lines())
+        lines.append("")
+    lines.extend(body_lines)
 
     lines.extend(
         [

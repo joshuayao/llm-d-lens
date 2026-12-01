@@ -147,6 +147,30 @@ def _stage_label(
     return _STAGE_LABELS.get(stage_key, stage_key)
 
 
+def _is_decode_e2e_slo_breach(
+    *,
+    e2e_slo_ms: float | None,
+    e2e_p90: float | None,
+    e2e_avg: float | None,
+    e2e_max: float | None,
+    decode_ms: float | None,
+    attainment_pct: float | None,
+) -> bool:
+    """Return True when client E2E latency or corroborating Decode duration breaches E2E SLO."""
+    if e2e_slo_ms is None:
+        return False
+    if (e2e_p90 is not None and e2e_p90 > e2e_slo_ms) or (e2e_avg is not None and e2e_avg > e2e_slo_ms):
+        return True
+    if e2e_max is not None and e2e_max <= e2e_slo_ms:
+        return False
+    if decode_ms is None:
+        return False
+    low_attainment = attainment_pct is not None and attainment_pct < 95.0
+    if decode_ms > e2e_slo_ms and (e2e_p90 is None or low_attainment):
+        return True
+    return bool(low_attainment and decode_ms >= 0.8 * e2e_slo_ms)
+
+
 _PD_POOLED_CAVEAT = (
     "Legacy P/D server telemetry pooled Prefill and Decode histograms together, "
     "distorting per-stage quantiles. Showing Client E2E/TTFT split with measured EPP "
@@ -1030,6 +1054,7 @@ class ForensicsAnalyzer:
         e2e_slo_s = _finite(options.get("e2e_slo"))
         ttft_slo_ms = ttft_slo_s * 1000.0 if ttft_slo_s is not None else None
         tpot_slo_ms = tpot_slo_s * 1000.0 if tpot_slo_s is not None else None
+        e2e_slo_ms = e2e_slo_s * 1000.0 if e2e_slo_s is not None else None
 
         req_count = int(steady.get("request_count") or 0)
         succ_count = int(steady.get("successful_requests") or 0)
@@ -1045,7 +1070,12 @@ class ForensicsAnalyzer:
         ttft_p99 = _finite(ttft_dist.get("p99"))
         ttft_max = _finite(ttft_dist.get("max"))
         tpot_p90 = _finite((steady.get("tpot_ms") or {}).get("p90"))
-        e2e_p90 = _finite((steady.get("e2e_ms") or {}).get("p90"))
+        e2e_dist = steady.get("e2e_ms") or {}
+        e2e_avg = _finite(e2e_dist.get("avg"))
+        if e2e_avg is None:
+            e2e_avg = _finite(e2e_dist.get("mean"))
+        e2e_p90 = _finite(e2e_dist.get("p90"))
+        e2e_max = _finite(e2e_dist.get("max"))
         drift_p90 = _finite((steady.get("drift_ms") or {}).get("p90"))
 
         # Filter server series to steady-state window where timestamps align
@@ -1121,6 +1151,7 @@ class ForensicsAnalyzer:
             stage_latency_breakdown.get(slb_primary_key) if slb_primary_key in {"p50", "p90", "mean"} else {}
         ) or {}
         slb_p50 = stage_latency_breakdown.get("p50") or {}
+        slb_mean = stage_latency_breakdown.get("mean") or {}
         slb_p90 = stage_latency_breakdown.get("p90") or {}
         slb_dom_e2e = stage_latency_breakdown.get("dominant_e2e_stage")
         slb_dom_ttft = stage_latency_breakdown.get("dominant_ttft_stage")
@@ -1763,6 +1794,14 @@ class ForensicsAnalyzer:
                 prefill_e2e_pct = round(prefill_stage_share * 100.0, 1)
             elif stage_latency_breakdown.get("source") != "server_telemetry" and ttft_ratio is not None:
                 prefill_e2e_pct = round(ttft_ratio * 100.0, 1)
+        is_decode_dominated_ttft_tail = (
+            decode_e2e_pct is not None
+            and decode_e2e_pct >= 80.0
+            and (
+                (prefill_e2e_pct is not None and prefill_e2e_pct <= 15.0)
+                or (ttft_ratio is not None and ttft_ratio < 0.15)
+            )
+        )
 
         if ttft_slo_ms is not None:
             r5 = ttft_p90 is not None and ttft_p90 > ttft_slo_ms
@@ -1880,6 +1919,26 @@ class ForensicsAnalyzer:
                     f"TTFT P90 ({ttft_p90:.0f} ms) breached SLO in pooled P/D telemetry; "
                     f"Decode (D) experienced queueing ({d_clause}){p_note}."
                 )
+            elif is_decode_dominated_ttft_tail:
+                dec_lbl = (
+                    "Decode (D) Time" if (is_disaggregated and has_decode_role and server_available) else "Decode Time"
+                )
+                if r5_prefill_ms is not None and r5_prefill_share_ttft is not None:
+                    e2e_note = f", {r5_prefill_share_e2e:.1f}% of E2E" if r5_prefill_share_e2e is not None else ""
+                    pre_lbl = "Prefill (P) Time" if (is_disaggregated and has_prefill_role) else "Prefill Time"
+                    pre_detail = f" ({pre_lbl} {r5_prefill_ms:.0f} ms, {r5_prefill_share_ttft:.1f}% of TTFT{e2e_note})"
+                else:
+                    pre_detail = ""
+                if ttft_slo_ms is not None:
+                    r5_reason = (
+                        f"TTFT P90 ({ttft_p90:.0f} ms vs {ttft_slo_ms:.0f} ms SLO) exceeded the TTFT SLO{pre_detail}, "
+                        f"while {dec_lbl} dominated {decode_e2e_pct:.1f}% of total E2E latency."
+                    )
+                else:
+                    r5_reason = (
+                        f"TTFT P90 ({ttft_p90:.0f} ms) exceeded the 2000 ms TTFT threshold{pre_detail}, "
+                        f"while {dec_lbl} dominated {decode_e2e_pct:.1f}% of total E2E latency."
+                    )
             elif r5_prefill_ms is not None and r5_prefill_share_ttft is not None:
                 e2e_note = f", {r5_prefill_share_e2e:.1f}% of E2E" if r5_prefill_share_e2e is not None else ""
                 role_prefix = "Prefill (P) compute" if (is_disaggregated and has_prefill_role) else "prefill compute"
@@ -1925,6 +1984,18 @@ class ForensicsAnalyzer:
             if (tpot_slo_ms is not None and tpot_p90 is not None)
             else (tpot_p90 is not None and tpot_p90 > 100.0)
         )
+        r6_slice = slb_p90 if (slb_p90.get("available") and slb_p90.get("decode_time_ms") is not None) else slb_primary
+        r6_decode_ms = r6_slice.get("decode_time_ms")
+        r6_decode_share_e2e = (r6_slice.get("share_of_e2e_pct") or {}).get("decode_time")
+        r6_share_pct = r6_decode_share_e2e if r6_decode_share_e2e is not None else decode_e2e_pct
+        r6_decode_mean_ms = _finite(slb_mean.get("decode_time_ms")) if slb_mean.get("available") else None
+        r6_decode_p90_ms = _finite(slb_p90.get("decode_time_ms")) if slb_p90.get("available") else None
+        r6_mean_share_pct = (
+            _finite((slb_mean.get("share_of_e2e_pct") or {}).get("decode_time")) if slb_mean.get("available") else None
+        )
+        r6_p90_share_pct = (
+            _finite((slb_p90.get("share_of_e2e_pct") or {}).get("decode_time")) if slb_p90.get("available") else None
+        )
         r6_decode_batch_saturation = (
             decode_e2e_pct is not None
             and decode_e2e_pct >= 85.0
@@ -1940,13 +2011,23 @@ class ForensicsAnalyzer:
                 )
             )
         )
+        r6_decode_e2e_breach = (
+            decode_e2e_pct is not None
+            and decode_e2e_pct >= 80.0
+            and _is_decode_e2e_slo_breach(
+                e2e_slo_ms=e2e_slo_ms,
+                e2e_p90=e2e_p90,
+                e2e_avg=e2e_avg,
+                e2e_max=e2e_max,
+                decode_ms=r6_decode_ms,
+                attainment_pct=attainment_pct,
+            )
+        )
         r6 = (
-            tpot_exceeded and (ttft_ok or decode_dominant or (decode_e2e_pct is not None and decode_e2e_pct >= 65.0))
-        ) or r6_decode_batch_saturation
-        r6_slice = slb_p90 if (slb_p90.get("available") and slb_p90.get("decode_time_ms") is not None) else slb_primary
-        r6_decode_ms = r6_slice.get("decode_time_ms")
-        r6_decode_share_e2e = (r6_slice.get("share_of_e2e_pct") or {}).get("decode_time")
-        r6_share_pct = r6_decode_share_e2e if r6_decode_share_e2e is not None else decode_e2e_pct
+            (tpot_exceeded and (ttft_ok or decode_dominant or (decode_e2e_pct is not None and decode_e2e_pct >= 65.0)))
+            or r6_decode_batch_saturation
+            or r6_decode_e2e_breach
+        )
         if r6:
             ttft_tail_note = (
                 f" with secondary TTFT tail interference ({ttft_p90:.0f} ms vs {ttft_slo_ms:.0f} ms SLO)"
@@ -1970,6 +2051,66 @@ class ForensicsAnalyzer:
                         f"TPOT P90 ({tpot_p90:.1f} ms) indicates {decode_lbl} throughput/bandwidth bottleneck"
                         f"{ttft_tail_note}."
                     )
+            elif r6_decode_e2e_breach and e2e_slo_ms is not None:
+                dec_gen_lbl = (
+                    "Decode (D) generation"
+                    if (is_disaggregated and has_decode_role and server_available)
+                    else "Decode generation"
+                )
+                time_parts: list[str] = []
+                if r6_decode_mean_ms is not None and r6_mean_share_pct is not None:
+                    time_parts.append(f"mean {r6_decode_mean_ms:.0f} ms, {r6_mean_share_pct:.1f}% of E2E")
+                elif r6_decode_mean_ms is not None:
+                    time_parts.append(f"mean {r6_decode_mean_ms:.0f} ms")
+                if r6_decode_p90_ms is not None and r6_p90_share_pct is not None:
+                    time_parts.append(f"P90 {r6_decode_p90_ms:.0f} ms, {r6_p90_share_pct:.1f}% of E2E")
+                elif r6_decode_p90_ms is not None:
+                    time_parts.append(f"P90 {r6_decode_p90_ms:.0f} ms")
+                elif not time_parts and r6_decode_ms is not None and r6_share_pct is not None:
+                    slice_prefix = f"{slb_primary_key.upper()} " if slb_primary_key == "p50" else ""
+                    time_parts.append(f"{slice_prefix}{r6_decode_ms:.0f} ms, {r6_share_pct:.1f}% of E2E")
+                elif not time_parts and r6_share_pct is not None:
+                    time_parts.append(f"{r6_share_pct:.1f}% of E2E")
+                dec_paren = f" ({'; '.join(time_parts)})" if time_parts else ""
+                e2e_actual = (
+                    f"E2E P90 {e2e_p90:.0f} ms vs {e2e_slo_ms:.0f} ms"
+                    if e2e_p90 is not None
+                    else (
+                        f"E2E mean {e2e_avg:.0f} ms vs {e2e_slo_ms:.0f} ms"
+                        if e2e_avg is not None
+                        else f"{e2e_slo_ms:.0f} ms"
+                    )
+                )
+                if tpot_p90 is not None and tpot_slo_ms is not None:
+                    tpot_clause = (
+                        f" even though per-token TPOT P90 ({tpot_p90:.1f} ms) "
+                        f"stayed within the {tpot_slo_ms:.0f} ms TPOT SLO"
+                    )
+                elif tpot_p90 is not None:
+                    tpot_clause = f" while TPOT P90 stayed at {tpot_p90:.1f} ms"
+                else:
+                    tpot_clause = ""
+                ttft_tail_clause = (
+                    f"; secondary TTFT tail breach observed ({ttft_p90:.0f} ms vs {ttft_slo_ms:.0f} ms SLO)"
+                    if ttft_slo_breached
+                    else ""
+                )
+                client_e2e_breached = (e2e_p90 is not None and e2e_p90 > e2e_slo_ms) or (
+                    e2e_avg is not None and e2e_avg > e2e_slo_ms
+                )
+                if client_e2e_breached:
+                    e2e_impact = f"drove E2E latency past the E2E SLO ({e2e_actual}; attainment {attainment_pct:.1f}%)"
+                elif e2e_max is not None and e2e_max > e2e_slo_ms:
+                    e2e_impact = (
+                        f"drove tail E2E latency (max {e2e_max:.0f} ms) past the {e2e_slo_ms:.0f} ms E2E SLO budget "
+                        f"({e2e_actual}; attainment {attainment_pct:.1f}%)"
+                    )
+                else:
+                    e2e_impact = (
+                        f"pressured the {e2e_slo_ms:.0f} ms E2E SLO budget "
+                        f"({e2e_actual}; attainment {attainment_pct:.1f}%)"
+                    )
+                r6_reason = f"{dec_gen_lbl} time{dec_paren} {e2e_impact}{tpot_clause}{ttft_tail_clause}."
             else:
                 decode_detail = (
                     f"Decode Time {r6_decode_ms:.0f} ms, {r6_share_pct:.1f}% of E2E"
@@ -2003,6 +2144,9 @@ class ForensicsAnalyzer:
                 "decode_time_p90_ms": slb_p90.get("decode_time_ms"),
                 "decode_share_of_e2e_pct": r6_decode_share_e2e,
                 "dominant_e2e_stage": slb_dom_e2e,
+                "e2e_p90_ms": e2e_p90,
+                "e2e_slo_ms": e2e_slo_ms,
+                "decode_e2e_breach": r6_decode_e2e_breach,
             },
             r6_reason,
         )
@@ -2022,9 +2166,11 @@ class ForensicsAnalyzer:
             if (
                 (
                     decode_e2e_pct is not None
-                    and prefill_e2e_pct is not None
                     and decode_e2e_pct >= 80.0
-                    and prefill_e2e_pct <= 15.0
+                    and (
+                        (prefill_e2e_pct is not None and prefill_e2e_pct <= 15.0)
+                        or (prefill_e2e_pct is None and ttft_ratio is not None and ttft_ratio < 0.15)
+                    )
                 )
                 or (not server_available and ttft_ratio is not None and ttft_ratio < 0.15)
                 or (
@@ -2156,13 +2302,23 @@ class ForensicsAnalyzer:
                     "gateway_overhead",
                 }:
                     verdict_role = "prefill"
-                    label = "Prefill (P) Compute Bound"
-                    primary_stage = "Prefill (P) Compute"
+                    if is_decode_dominated_ttft_tail:
+                        label = "Prefill (P) TTFT Tail Bound"
+                        primary_stage = "Prefill (P) TTFT Tail"
+                    else:
+                        label = "Prefill (P) Compute Bound"
+                        primary_stage = "Prefill (P) Compute"
+                elif is_decode_dominated_ttft_tail:
+                    label = "TTFT Tail SLO Bound"
+                    primary_stage = "TTFT Tail"
             elif verdict_code == "routing_cache_miss" and skew_role is not None:
                 verdict_role = skew_role
                 role_lbl = _role_display_label(verdict_role)
                 label = f"{role_lbl} Routing / Load-Skew Bound"
                 primary_stage = f"{role_lbl} EPP / Load Balancing"
+        elif verdict_code == "prefill_bound" and is_decode_dominated_ttft_tail:
+            label = "TTFT Tail SLO Bound"
+            primary_stage = "TTFT Tail" if not server_available else "Prefill TTFT Tail"
 
         nixl_bandwidth = self._build_nixl_bandwidth(
             server_available=server_available,
@@ -2194,6 +2350,11 @@ class ForensicsAnalyzer:
             ttft_p90=ttft_p90,
             ttft_slo_ms=ttft_slo_ms,
             tpot_p90=tpot_p90,
+            e2e_p90=e2e_p90,
+            e2e_avg=e2e_avg,
+            e2e_max=e2e_max,
+            e2e_slo_ms=e2e_slo_ms,
+            attainment_pct=attainment_pct,
             pod_skew_ratio=pod_skew_ratio,
             pod_skew_is_triggered=pod_skew_is_triggered,
             pod_skew_detail=pod_skew_detail,
@@ -4879,6 +5040,11 @@ class ForensicsAnalyzer:
         queue_depth_max: float = 0.0,
         ttft_p90: float | None,
         tpot_p90: float | None,
+        e2e_p90: float | None = None,
+        e2e_avg: float | None = None,
+        e2e_max: float | None = None,
+        e2e_slo_ms: float | None = None,
+        attainment_pct: float | None = None,
         pod_skew_ratio: float | None,
         pod_skew_is_triggered: bool | None = None,
         pod_skew_detail: dict[str, Any] | None = None,
@@ -6387,21 +6553,6 @@ class ForensicsAnalyzer:
                 )
 
         has_issue = any(f["severity"] in {"critical", "warning"} for f in findings)
-        if not has_issue:
-            findings.append(
-                {
-                    "severity": "healthy",
-                    "code": "healthy",
-                    "title": "No significant bottlenecks detected",
-                    "category": "Overall",
-                    "tab": "overview",
-                    "anchor": "o-verdict",
-                    "metric": "ttft_p90_ms",
-                    "value": f"{ttft_p90:.0f} ms" if ttft_p90 is not None else "N/A",
-                    "recommendation": "System is operating within thresholds with headroom for higher traffic.",
-                }
-            )
-
         existing_codes = {f.get("code") for f in findings}
         if slb.get("available") and slb_primary.get("available") and slb_dom_e2e in {"decode_time", "prefill_time"}:
             e2e_shares = slb_primary.get("share_of_e2e_pct") or {}
@@ -6453,23 +6604,113 @@ class ForensicsAnalyzer:
                 and "high_tpot" not in existing_codes
             ):
                 dec_ms = slb_primary.get("decode_time_ms") or 0.0
+                dec_p90_ms = _finite(slb_p90.get("decode_time_ms")) if slb_p90.get("available") else None
+                p90_dec_share = (
+                    _finite((slb_p90.get("share_of_e2e_pct") or {}).get("decode_time"))
+                    if slb_p90.get("available")
+                    else None
+                )
+                decode_e2e_breached = _is_decode_e2e_slo_breach(
+                    e2e_slo_ms=e2e_slo_ms,
+                    e2e_p90=e2e_p90,
+                    e2e_avg=e2e_avg,
+                    e2e_max=e2e_max,
+                    decode_ms=dec_p90_ms if dec_p90_ms is not None else dec_ms,
+                    attainment_pct=attainment_pct,
+                )
+                decode_e2e_severe = (
+                    e2e_slo_ms is not None
+                    and e2e_p90 is not None
+                    and e2e_p90 > e2e_slo_ms
+                    and ((attainment_pct is not None and attainment_pct < 80.0) or e2e_p90 >= 1.5 * e2e_slo_ms)
+                )
+                decode_is_80_plus = dom_share >= 80.0 or (p90_dec_share is not None and p90_dec_share >= 80.0)
+                if (decode_is_80_plus and (verdict_code == "decode_bound" or decode_e2e_breached)) or (
+                    verdict_code == "decode_bound"
+                ):
+                    dec_dom_sev = "critical" if (decode_is_80_plus and decode_e2e_severe) else "warning"
+                else:
+                    dec_dom_sev = dom_sev
                 dom_role = "decode" if (is_disaggregated and has_decode_role and server_available) else None
-                dom_rec = (
-                    "Scale decode replicas (Decode (D)) or tune Decode tensor parallelism, batching, or quantization "
-                    "if lower E2E latency is needed."
-                    if is_disaggregated
-                    else (
-                        "Inspect Serving -> Latency stage breakdown; tune tensor parallelism, batching, "
-                        "or P/D disaggregation if lower E2E latency is needed."
-                        if server_available
+                dom_evidence = list(breakdown_chips)
+                if decode_e2e_breached and e2e_slo_ms is not None:
+                    dec_stage_lbl = "Decode (D) Time" if dom_role == "decode" else "Decode Time"
+                    p90_note = (
+                        f", P90 {dec_p90_ms:.0f} ms" if (dec_p90_ms is not None and slb_primary_key != "p90") else ""
+                    )
+                    e2e_cmp = (
+                        f"E2E P90 {e2e_p90:.0f} ms vs {e2e_slo_ms:.0f} ms E2E SLO"
+                        if e2e_p90 is not None
                         else (
-                            "Server histograms were unavailable; collect Prometheus stage metrics to isolate "
-                            "prefill vs queue wait alongside Decode Time."
+                            f"E2E mean {e2e_avg:.0f} ms vs {e2e_slo_ms:.0f} ms E2E SLO"
+                            if e2e_avg is not None
+                            else f"{e2e_slo_ms:.0f} ms E2E SLO"
                         )
                     )
-                )
+                    client_e2e_breached = (e2e_p90 is not None and e2e_p90 > e2e_slo_ms) or (
+                        e2e_avg is not None and e2e_avg > e2e_slo_ms
+                    )
+                    if client_e2e_breached:
+                        dom_e2e_phrase = f"and drove requests past the {e2e_slo_ms:.0f} ms E2E SLO ({e2e_cmp})"
+                        rec_e2e_prefix = f"exceeded the {e2e_slo_ms:.0f} ms E2E SLO"
+                    elif e2e_max is not None and e2e_max > e2e_slo_ms:
+                        dom_e2e_phrase = (
+                            f"and drove tail E2E latency (max {e2e_max:.0f} ms) past the {e2e_slo_ms:.0f} ms "
+                            f"E2E SLO budget ({e2e_cmp})"
+                        )
+                        rec_e2e_prefix = f"drove tail E2E latency past the {e2e_slo_ms:.0f} ms E2E SLO budget"
+                    else:
+                        dom_e2e_phrase = f"and pressured the {e2e_slo_ms:.0f} ms E2E SLO budget ({e2e_cmp})"
+                        rec_e2e_prefix = f"pressured the {e2e_slo_ms:.0f} ms E2E SLO budget"
+                    dom_desc = (
+                        f"{dec_stage_lbl} ({dec_ms:.0f} ms{p90_note}) accounted for {dom_share:.1f}% of E2E latency "
+                        f"{dom_e2e_phrase}."
+                    )
+                    if dec_p90_ms is not None and slb_primary_key != "p90":
+                        p90_pct_txt = f" ({p90_dec_share:.1f}% of E2E)" if p90_dec_share is not None else ""
+                        dom_evidence.append(f"Decode P90: {dec_p90_ms:.0f} ms{p90_pct_txt}")
+                    if e2e_p90 is not None:
+                        dom_evidence.append(f"E2E P90: {e2e_p90:.0f} ms vs {e2e_slo_ms:.0f} ms SLO")
+                    dom_rec = (
+                        f"Decode (D) generation time {rec_e2e_prefix}; boost Decode throughput "
+                        "by scaling Decode (D) replicas, increasing tensor parallelism, enabling FP8/INT8 quantization "
+                        "or speculative decoding, tuning batching (max_num_seqs), or capping max output tokens / "
+                        "reasoning length."
+                        if is_disaggregated
+                        else (
+                            f"Decode generation time {rec_e2e_prefix}; boost decode throughput "
+                            "via higher tensor parallelism, FP8/INT8 quantization, speculative decoding, or P/D "
+                            "disaggregation, tune batching (max_num_seqs), or cap max output tokens / reasoning length."
+                            if server_available
+                            else (
+                                f"Decode generation time {rec_e2e_prefix}; boost decode "
+                                "throughput (tensor parallelism, quantization, speculative decoding, batching), cap "
+                                "max output tokens, and collect server stage metrics."
+                            )
+                        )
+                    )
+                else:
+                    dom_desc = (
+                        f"{'Decode (D) Time' if dom_role == 'decode' else 'Decode Time'} ({dec_ms:.0f} ms) "
+                        f"contributed {dom_share:.1f}% of total E2E stage duration "
+                        f"({slb_primary.get('total_stage_ms') or 0:.0f} ms)."
+                    )
+                    dom_rec = (
+                        "Scale decode replicas (Decode (D)) or tune Decode tensor parallelism, batching, or "
+                        "quantization if lower E2E latency is needed."
+                        if is_disaggregated
+                        else (
+                            "Inspect Serving -> Latency stage breakdown; tune tensor parallelism, batching, "
+                            "or P/D disaggregation if lower E2E latency is needed."
+                            if server_available
+                            else (
+                                "Server histograms were unavailable; collect Prometheus stage metrics to isolate "
+                                "prefill vs queue wait alongside Decode Time."
+                            )
+                        )
+                    )
                 dom_finding: dict[str, Any] = {
-                    "severity": dom_sev,
+                    "severity": dec_dom_sev,
                     "code": "stage_dominance",
                     "title": (
                         f"Decode (D) Time accounted for {dom_share:.1f}% of E2E latency"
@@ -6481,12 +6722,8 @@ class ForensicsAnalyzer:
                     "anchor": dom_anchor,
                     "metric": "decode_share_of_e2e_pct",
                     "value": f"{dom_share:.1f}% ({dec_ms:.0f} ms)",
-                    "description": (
-                        f"{'Decode (D) Time' if dom_role == 'decode' else 'Decode Time'} ({dec_ms:.0f} ms) "
-                        f"contributed {dom_share:.1f}% of total E2E stage duration "
-                        f"({slb_primary.get('total_stage_ms') or 0:.0f} ms)."
-                    ),
-                    "evidence": breakdown_chips,
+                    "description": dom_desc,
+                    "evidence": dom_evidence,
                     "recommendation": dom_rec,
                 }
                 if dom_role is not None:
@@ -6614,7 +6851,30 @@ class ForensicsAnalyzer:
                 shift_finding["role"] = shift_role
             findings.append(shift_finding)
 
-        findings.sort(key=lambda f: _SEVERITY_ORDER.get(str(f.get("severity") or "info"), 3))
+        if not any(f["severity"] in {"critical", "warning"} for f in findings):
+            findings.append(
+                {
+                    "severity": "healthy",
+                    "code": "healthy",
+                    "title": "No significant bottlenecks detected",
+                    "category": "Overall",
+                    "tab": "overview",
+                    "anchor": "o-verdict",
+                    "metric": "ttft_p90_ms",
+                    "value": f"{ttft_p90:.0f} ms" if ttft_p90 is not None else "N/A",
+                    "recommendation": "System is operating within thresholds with headroom for higher traffic.",
+                }
+            )
+
+        def _finding_sort_key(f: dict[str, Any]) -> tuple[int, int]:
+            sev_rank = _SEVERITY_ORDER.get(str(f.get("severity") or "info"), 3)
+            code = str(f.get("code") or "")
+            is_primary_decode = verdict_code == "decode_bound" and (
+                code == "high_tpot" or (code == "stage_dominance" and f.get("metric") == "decode_share_of_e2e_pct")
+            )
+            return (sev_rank, 0 if is_primary_decode else 1)
+
+        findings.sort(key=_finding_sort_key)
         return findings
 
     def _build_timeline_buckets(

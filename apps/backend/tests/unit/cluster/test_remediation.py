@@ -1588,7 +1588,11 @@ def test_gateway_ipp_renders_and_executes_in_admin_remediation_script(
     import yaml
 
     from llm_d_lens.cluster.remediation import _heredoc_name
-    from llm_d_lens.versions import inference_payload_processor_chart, inference_payload_processor_version
+    from llm_d_lens.versions import (
+        gateway_provider_version,
+        inference_payload_processor_chart,
+        inference_payload_processor_version,
+    )
 
     plan = _plan(
         gateway={
@@ -1621,7 +1625,10 @@ def test_gateway_ipp_renders_and_executes_in_admin_remediation_script(
     marker = tmp_path / "marker.yaml"
 
     istioctl = bindir / "istioctl"
-    istioctl.write_text("#!/usr/bin/env bash\nexit 0\n")
+    istio_ver = gateway_provider_version("istio")
+    istioctl.write_text(
+        f'#!/usr/bin/env bash\nif [[ "$1" == "version" ]]; then echo "client version: {istio_ver}"; fi\nexit 0\n'
+    )
     istioctl.chmod(0o755)
 
     kubectl = bindir / "kubectl"
@@ -1660,11 +1667,16 @@ def test_gateway_ipp_renders_and_executes_in_admin_remediation_script(
 
     script_path = tmp_path / "admin.sh"
     script_path.write_text(script)
+    isolated_home = tmp_path / "home"
+    isolated_home.mkdir()
     res = subprocess.run(
         ["bash", str(script_path)],
         env={
             **os.environ,
             "PATH": f"{bindir}:{os.environ['PATH']}",
+            "HOME": str(isolated_home),
+            "XDG_CACHE_HOME": str(isolated_home / ".cache"),
+            "LENS_CACHE_DIR": "",
             "CMD_LOG": str(cmd_log),
             "MARKER_OUT": str(marker),
             "RECORD_DIR": str(record),
@@ -2291,3 +2303,969 @@ def test_gateway_wait_bash_non_address_failure_writes_partial_marker(tmp_path):
         "Timed out waiting for gateway/lens-gateway to be Programmed (reason: Invalid: invalid listener)" in res.stderr
     )
     assert 'status: "partial"' in marker.read_text()
+
+
+def _istioctl_operation(
+    operation_id: str = "gateway.provider.0",
+    *,
+    argv: tuple[str, ...] = (
+        "istioctl",
+        "install",
+        "-y",
+        "--set",
+        "values.pilot.env.ENABLE_GATEWAY_API_INFERENCE_EXTENSION=true",
+    ),
+    tool: str | None = "istioctl",
+    tool_version: str | None = "1.29.4",
+    stdin: str | None = None,
+) -> Operation:
+    return _custom_operation(
+        operation_id,
+        apply=OperationApply(
+            kind="command",
+            argv=argv,
+            stdin=stdin,
+            tool=tool,
+            tool_version=tool_version,
+        ),
+    )
+
+
+def _write_fake_istioctl_tarball(
+    archive_path: Path,
+    *,
+    version: str = "1.29.4",
+    member_name: str = "istioctl",
+    symlink_target: str | None = None,
+    extra_traversal_member: str | None = None,
+    empty_binary: bool = False,
+) -> Path:
+    import io
+
+    archive_path.parent.mkdir(parents=True, exist_ok=True)
+    script_bytes = (
+        b""
+        if empty_binary
+        else (
+            "#!/usr/bin/env bash\n"
+            "set -e\n"
+            'if [[ "$1" == "version" ]]; then\n'
+            f'  echo "client version: {version}"\n'
+            "  exit 0\n"
+            "fi\n"
+            'printf "%s\\t%s\\n" "$0" "$*" >> "$ISTIOCTL_LOG"\n'
+            'if [[ -n "${ISTIOCTL_STDIN_LOG:-}" && ! -t 0 ]]; then\n'
+            '  cat > "$ISTIOCTL_STDIN_LOG"\n'
+            "fi\n"
+        ).encode()
+    )
+    with tarfile.open(archive_path, "w:gz") as tf:
+        if extra_traversal_member is not None:
+            extra_info = tarfile.TarInfo(name=extra_traversal_member)
+            extra_data = b"pwned\n"
+            extra_info.size = len(extra_data)
+            tf.addfile(extra_info, io.BytesIO(extra_data))
+        if symlink_target is not None:
+            sym_info = tarfile.TarInfo(name=member_name)
+            sym_info.type = tarfile.SYMTYPE
+            sym_info.linkname = symlink_target
+            tf.addfile(sym_info)
+        else:
+            info = tarfile.TarInfo(name=member_name)
+            info.size = len(script_bytes)
+            info.mode = 0o755
+            tf.addfile(info, io.BytesIO(script_bytes))
+    return archive_path
+
+
+def _setup_isolated_bin(bindir: Path, *, exclude: set[str] | frozenset[str] = frozenset()) -> Path:
+    import shutil
+
+    bindir.mkdir(parents=True, exist_ok=True)
+    needed_tools = (
+        "awk",
+        "base64",
+        "bash",
+        "cat",
+        "chmod",
+        "cp",
+        "curl",
+        "date",
+        "gzip",
+        "mkdir",
+        "mktemp",
+        "mv",
+        "printf",
+        "rm",
+        "tar",
+        "uname",
+        "wget",
+    )
+    for tool_name in needed_tools:
+        if tool_name in exclude:
+            continue
+        resolved = shutil.which(tool_name)
+        if resolved:
+            dest = bindir / tool_name
+            if not dest.exists():
+                dest.symlink_to(resolved)
+    return bindir
+
+
+def _install_fake_kubectl(bindir: Path) -> None:
+    kubectl = bindir / "kubectl"
+    kubectl.write_text(
+        "#!/usr/bin/env bash\n"
+        "set -e\n"
+        'if [[ "$1" == "apply" ]]; then\n'
+        '  cat > "${MARKER_CAPTURE}"\n'
+        '  printf "marker\\n" >> "${MARKER_COUNT_FILE}"\n'
+        "fi\n"
+        "exit 0\n"
+    )
+    kubectl.chmod(0o755)
+
+
+def test_istioctl_validation_rejects_invalid_inputs_and_resolves_bare_istioctl(monkeypatch):
+    # Invalid tool / version combinations raise AdminScriptValidationError.
+    invalid_applies = [
+        OperationApply(
+            kind="manifests",
+            manifests=({"apiVersion": "v1", "kind": "ConfigMap", "metadata": {"name": "a"}},),
+            tool="istioctl",
+            tool_version="1.29.4",
+        ),
+        OperationApply(
+            kind="helm", argv=("helm", "upgrade", "--install", "x", "chart"), tool="istioctl", tool_version="1.29.4"
+        ),
+        OperationApply(
+            kind="manifests",
+            manifests=({"apiVersion": "v1", "kind": "ConfigMap", "metadata": {"name": "a"}},),
+            tool_version="1.29.4",
+        ),
+        OperationApply(kind="command", argv=("true",), tool=None, tool_version="1.29.4"),
+        OperationApply(
+            kind="command", argv=("helm", "upgrade", "--install", "x", "chart"), tool="helm", tool_version="3.14.0"
+        ),
+        OperationApply(
+            kind="command", argv=("kubectl", "apply", "-f", "x.yaml"), tool="istioctl", tool_version="1.29.4"
+        ),
+        OperationApply(kind="command", argv=("istioctl", "install", "-y"), tool="istioctl", tool_version=None),
+        OperationApply(kind="command", argv=("istioctl", "install", "-y"), tool="istioctl", tool_version=""),
+        OperationApply(kind="command", argv=("istioctl", "install", "-y"), tool="istioctl", tool_version="v1.29.4"),
+        OperationApply(kind="command", argv=("istioctl", "install", "-y"), tool="istioctl", tool_version="../1.29.4"),
+        OperationApply(kind="command", argv=("istioctl", "install", "-y"), tool="istioctl", tool_version="1.29.4;id"),
+    ]
+    for apply in invalid_applies:
+        op = _custom_operation("bad.op", apply=apply)
+        with pytest.raises(AdminScriptValidationError):
+            render_admin_operations_script(
+                cluster_id=CLUSTER_ID,
+                plan=_plan(),
+                operations=[op],
+                admin_operation_ids=[op.id],
+            )
+
+    # Bare istioctl without tool resolves pinned gateway_provider_version("istio") and emits ensure_istioctl.
+    bare_op = _istioctl_operation(tool=None, tool_version=None)
+    rendered = render_admin_operations_script(
+        cluster_id=CLUSTER_ID,
+        plan=_plan(),
+        operations=[bare_op],
+        admin_operation_ids=[bare_op.id],
+    )
+    assert "ensure_istioctl ()" not in rendered.script
+    assert rendered.script.count("ensure_istioctl() {") == 1
+    assert "ensure_istioctl 1.29.4" in rendered.script
+    assert '"$LENS_ISTIOCTL_BIN" install -y' in rendered.script
+
+    # If pinned version is missing/invalid, bare istioctl fails closed.
+    monkeypatch.setattr("llm_d_lens.cluster.remediation.gateway_provider_version", lambda _p: None)
+    with pytest.raises(AdminScriptValidationError):
+        render_admin_operations_script(
+            cluster_id=CLUSTER_ID,
+            plan=_plan(),
+            operations=[bare_op],
+            admin_operation_ids=[bare_op.id],
+        )
+
+
+def test_ensure_istioctl_helper_emitted_once_only_when_used_and_preserves_stdin(tmp_path):
+    no_istio = _custom_operation("cmd.true", apply=OperationApply(kind="command", argv=("true",)))
+    no_istio_script = render_admin_operations_script(
+        cluster_id=CLUSTER_ID,
+        plan=_plan(),
+        operations=[no_istio],
+        admin_operation_ids=[no_istio.id],
+    ).script
+    assert "ensure_istioctl" not in no_istio_script
+    assert "command -v kubectl >/dev/null 2>&1 || die" in no_istio_script
+    assert "command -v helm >/dev/null 2>&1 || die" not in no_istio_script
+
+    helm_wait_op = _custom_operation(
+        "cmd.helm_wait",
+        apply=OperationApply(
+            kind="command",
+            argv=("true",),
+            wait=(OperationWait(kind="helm", target="widget", namespace="team-a"),),
+        ),
+    )
+    helm_wait_script = render_admin_operations_script(
+        cluster_id=CLUSTER_ID,
+        plan=_plan(),
+        operations=[helm_wait_op],
+        admin_operation_ids=[helm_wait_op.id],
+    ).script
+    assert "command -v helm >/dev/null 2>&1 || die" in helm_wait_script
+
+    istio_ipp_script = _render(
+        _plan(
+            gateway={
+                "provider": "istio",
+                "namespace": "lens-gateway",
+                "namespaceMode": "create",
+                "name": "lens-gateway",
+            }
+        ),
+        ["gateway.namespace", "gateway.crds", "gateway.provider.0", "gateway.manifests", "gateway.ipp"],
+    ).script
+    assert "command -v helm >/dev/null 2>&1 || die" in istio_ipp_script
+
+    op1 = _istioctl_operation(
+        "istio.first", argv=("istioctl", "install", "-y"), stdin="apiVersion: install.istio.io/v1alpha1\n"
+    )
+    op2 = _istioctl_operation("istio.second", argv=("istioctl", "verify-install"))
+    multi_script = render_admin_operations_script(
+        cluster_id=CLUSTER_ID,
+        plan=_plan(),
+        operations=[op1, op2],
+        admin_operation_ids=[op1.id, op2.id],
+    ).script
+    assert multi_script.count("ensure_istioctl() {") == 1
+    assert multi_script.count("ensure_istioctl 1.29.4") == 2
+    assert '"$LENS_ISTIOCTL_BIN" install -y < "${LENS_STDIN_' in multi_script
+    assert '"$LENS_ISTIOCTL_BIN" verify-install' in multi_script
+    assert "$(ensure_istioctl" not in multi_script
+    syntax = subprocess.run(["bash", "-n"], input=multi_script, capture_output=True, text=True, check=False)
+    assert syntax.returncode == 0, syntax.stderr
+
+
+@pytest.mark.parametrize("member_name", ["istioctl", "./istioctl"])
+def test_istioctl_downloads_persists_to_cache_and_second_run_hits_cache(tmp_path, member_name):
+    op = _istioctl_operation(stdin="kind: IstioOperator\n")
+    generated = render_admin_operations_script(
+        cluster_id=CLUSTER_ID,
+        plan=_plan(),
+        operations=[op],
+        admin_operation_ids=[op.id],
+    )
+    script_path = tmp_path / "admin.sh"
+    script_path.write_text(generated.script)
+
+    archive = _write_fake_istioctl_tarball(
+        tmp_path / "dist" / "istioctl.tar.gz", version="1.29.4", member_name=member_name
+    )
+    bindir = _setup_isolated_bin(tmp_path / "bin", exclude={"istioctl", "curl", "wget", "helm"})
+    _install_fake_kubectl(bindir)
+    curl_log = tmp_path / "curl.log"
+    curl = bindir / "curl"
+    curl.write_text(
+        "#!/usr/bin/env bash\n"
+        "set -e\n"
+        'printf "%s\\n" "$*" >> "$CURL_LOG"\n'
+        'out=""\n'
+        'prev=""\n'
+        'for arg in "$@"; do\n'
+        '  if [[ "$prev" == "-o" ]]; then out="$arg"; fi\n'
+        '  prev="$arg"\n'
+        "done\n"
+        'cp "$FAKE_ARCHIVE" "$out"\n'
+    )
+    curl.chmod(0o755)
+
+    xdg_cache = tmp_path / "xdg-cache"
+    tmp_work = tmp_path / "tmp-work"
+    tmp_work.mkdir()
+    marker = tmp_path / "marker.yaml"
+    marker_count = tmp_path / "marker-count.txt"
+    istioctl_log = tmp_path / "istioctl.log"
+    stdin_log = tmp_path / "istioctl-stdin.yaml"
+    env = {
+        "PATH": str(bindir),
+        "HOME": str(tmp_path / "home"),
+        "XDG_CACHE_HOME": str(xdg_cache),
+        "TMPDIR": str(tmp_work),
+        "FAKE_ARCHIVE": str(archive),
+        "CURL_LOG": str(curl_log),
+        "MARKER_CAPTURE": str(marker),
+        "MARKER_COUNT_FILE": str(marker_count),
+        "ISTIOCTL_LOG": str(istioctl_log),
+        "ISTIOCTL_STDIN_LOG": str(stdin_log),
+    }
+
+    first = subprocess.run(["bash", str(script_path)], env=env, capture_output=True, text=True, timeout=15)
+    assert first.returncode == 0, first.stderr
+    cached_bin = xdg_cache / "lens" / "tools" / "istioctl" / "1.29.4" / "istioctl"
+    assert cached_bin.is_file() and not cached_bin.is_symlink()
+    assert os.access(cached_bin, os.X_OK)
+    assert "https://github.com/istio/istio/releases/download/1.29.4/istioctl-1.29.4-" in curl_log.read_text()
+    assert "--proto =https --tlsv1.2" in curl_log.read_text()
+    assert (
+        f"{cached_bin}\tinstall -y --set values.pilot.env.ENABLE_GATEWAY_API_INFERENCE_EXTENSION=true"
+        in istioctl_log.read_text()
+    )
+    assert stdin_log.read_text() == "kind: IstioOperator\n"
+    assert 'status: "complete"' in marker.read_text()
+    assert marker_count.read_text().splitlines() == ["marker"]
+    assert list(tmp_work.iterdir()) == []
+
+    # Second run: curl configured to fail, must hit persistent cache without invoking curl.
+    curl.write_text("#!/usr/bin/env bash\necho 'curl should not run' >&2\nexit 1\n")
+    curl.chmod(0o755)
+    istioctl_log.unlink()
+    marker.unlink()
+    marker_count.unlink()
+    second = subprocess.run(["bash", str(script_path)], env=env, capture_output=True, text=True, timeout=15)
+    assert second.returncode == 0, second.stderr
+    assert (
+        f"{cached_bin}\tinstall -y --set values.pilot.env.ENABLE_GATEWAY_API_INFERENCE_EXTENSION=true"
+        in istioctl_log.read_text()
+    )
+    assert 'status: "complete"' in marker.read_text()
+    assert list(tmp_work.iterdir()) == []
+
+
+def test_istioctl_unwritable_cache_and_empty_home_fallback_to_tmp_dir(tmp_path):
+    op = _istioctl_operation()
+    generated = render_admin_operations_script(
+        cluster_id=CLUSTER_ID,
+        plan=_plan(),
+        operations=[op],
+        admin_operation_ids=[op.id],
+    )
+    script_path = tmp_path / "admin.sh"
+    script_path.write_text(generated.script)
+
+    archive = _write_fake_istioctl_tarball(tmp_path / "dist" / "istioctl.tar.gz", version="1.29.4")
+    bindir = _setup_isolated_bin(tmp_path / "bin", exclude={"istioctl", "curl", "wget", "helm"})
+    _install_fake_kubectl(bindir)
+    curl = bindir / "curl"
+    curl.write_text(
+        "#!/usr/bin/env bash\n"
+        "set -e\n"
+        'out=""; prev=""\n'
+        'for arg in "$@"; do\n'
+        '  if [[ "$prev" == "-o" ]]; then out="$arg"; fi\n'
+        '  prev="$arg"\n'
+        "done\n"
+        'cp "$FAKE_ARCHIVE" "$out"\n'
+    )
+    curl.chmod(0o755)
+
+    # 1. Empty HOME (no LENS_CACHE_DIR, no XDG_CACHE_HOME)
+    tmp_work_1 = tmp_path / "tmp-work-1"
+    tmp_work_1.mkdir()
+    istioctl_log_1 = tmp_path / "istioctl-1.log"
+    marker_1 = tmp_path / "marker-1.yaml"
+    res1 = subprocess.run(
+        ["bash", str(script_path)],
+        env={
+            "PATH": str(bindir),
+            "HOME": "",
+            "TMPDIR": str(tmp_work_1),
+            "FAKE_ARCHIVE": str(archive),
+            "MARKER_CAPTURE": str(marker_1),
+            "MARKER_COUNT_FILE": str(tmp_path / "mc1.txt"),
+            "ISTIOCTL_LOG": str(istioctl_log_1),
+        },
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
+    assert res1.returncode == 0, res1.stderr
+    assert "/bin/istioctl\tinstall -y" in istioctl_log_1.read_text()
+    assert 'status: "complete"' in marker_1.read_text()
+    assert list(tmp_work_1.iterdir()) == []
+
+    # 2. Read-only LENS_CACHE_DIR (chmod 0o555) falls back cleanly to $TMP_DIR/bin/istioctl
+    ro_cache = tmp_path / "ro-cache"
+    ro_cache.mkdir()
+    ro_cache.chmod(0o555)
+    tmp_work_2 = tmp_path / "tmp-work-2"
+    tmp_work_2.mkdir()
+    istioctl_log_2 = tmp_path / "istioctl-2.log"
+    marker_2 = tmp_path / "marker-2.yaml"
+    try:
+        res2 = subprocess.run(
+            ["bash", str(script_path)],
+            env={
+                "PATH": str(bindir),
+                "HOME": str(tmp_path / "home"),
+                "LENS_CACHE_DIR": str(ro_cache),
+                "TMPDIR": str(tmp_work_2),
+                "FAKE_ARCHIVE": str(archive),
+                "MARKER_CAPTURE": str(marker_2),
+                "MARKER_COUNT_FILE": str(tmp_path / "mc2.txt"),
+                "ISTIOCTL_LOG": str(istioctl_log_2),
+            },
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+    finally:
+        ro_cache.chmod(0o755)
+    assert res2.returncode == 0, res2.stderr
+    assert "could not cache istioctl 1.29.4" in res2.stderr
+    assert "/bin/istioctl\tinstall -y" in istioctl_log_2.read_text()
+    assert 'status: "complete"' in marker_2.read_text()
+    assert list(tmp_work_2.iterdir()) == []
+
+
+def test_istioctl_symlink_cache_defense_never_executes_or_overwrites_target(tmp_path):
+    op = _istioctl_operation()
+    generated = render_admin_operations_script(
+        cluster_id=CLUSTER_ID,
+        plan=_plan(),
+        operations=[op],
+        admin_operation_ids=[op.id],
+    )
+    script_path = tmp_path / "admin.sh"
+    script_path.write_text(generated.script)
+
+    archive = _write_fake_istioctl_tarball(tmp_path / "dist" / "istioctl.tar.gz", version="1.29.4")
+    bindir = _setup_isolated_bin(tmp_path / "bin", exclude={"istioctl", "curl", "wget", "helm"})
+    _install_fake_kubectl(bindir)
+    curl = bindir / "curl"
+    curl.write_text(
+        "#!/usr/bin/env bash\n"
+        "set -e\n"
+        'out=""; prev=""\n'
+        'for arg in "$@"; do\n'
+        '  if [[ "$prev" == "-o" ]]; then out="$arg"; fi\n'
+        '  prev="$arg"\n'
+        "done\n"
+        'cp "$FAKE_ARCHIVE" "$out"\n'
+    )
+    curl.chmod(0o755)
+
+    # Case A: cached binary itself is a symlink to a victim executable
+    cache_a = tmp_path / "cache-a"
+    ver_dir_a = cache_a / "tools" / "istioctl" / "1.29.4"
+    ver_dir_a.mkdir(parents=True)
+    victim = tmp_path / "victim-bin"
+    victim.write_text('#!/usr/bin/env bash\necho VICTIM_RAN > "$VICTIM_MARKER"\nexit 0\n')
+    victim.chmod(0o755)
+    original_victim = victim.read_text()
+    (ver_dir_a / "istioctl").symlink_to(victim)
+    victim_marker = tmp_path / "victim-ran"
+    istioctl_log_a = tmp_path / "istioctl-a.log"
+    marker_a = tmp_path / "marker-a.yaml"
+
+    res_a = subprocess.run(
+        ["bash", str(script_path)],
+        env={
+            "PATH": str(bindir),
+            "LENS_CACHE_DIR": str(cache_a),
+            "FAKE_ARCHIVE": str(archive),
+            "MARKER_CAPTURE": str(marker_a),
+            "MARKER_COUNT_FILE": str(tmp_path / "mca.txt"),
+            "ISTIOCTL_LOG": str(istioctl_log_a),
+            "VICTIM_MARKER": str(victim_marker),
+        },
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
+    assert res_a.returncode == 0, res_a.stderr
+    assert not victim_marker.exists()
+    assert victim.read_text() == original_victim
+    assert (ver_dir_a / "istioctl").is_symlink()
+    assert "/bin/istioctl\tinstall -y" in istioctl_log_a.read_text()
+    assert "could not cache istioctl 1.29.4" in res_a.stderr
+
+    # Case B: cache version directory is a symlink to another directory
+    cache_b = tmp_path / "cache-b"
+    (cache_b / "tools" / "istioctl").mkdir(parents=True)
+    evil_dir = tmp_path / "evil-dir"
+    evil_dir.mkdir()
+    (cache_b / "tools" / "istioctl" / "1.29.4").symlink_to(evil_dir)
+    istioctl_log_b = tmp_path / "istioctl-b.log"
+    res_b = subprocess.run(
+        ["bash", str(script_path)],
+        env={
+            "PATH": str(bindir),
+            "LENS_CACHE_DIR": str(cache_b),
+            "FAKE_ARCHIVE": str(archive),
+            "MARKER_CAPTURE": str(tmp_path / "marker-b.yaml"),
+            "MARKER_COUNT_FILE": str(tmp_path / "mcb.txt"),
+            "ISTIOCTL_LOG": str(istioctl_log_b),
+        },
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
+    assert res_b.returncode == 0, res_b.stderr
+    assert list(evil_dir.iterdir()) == []
+    assert "/bin/istioctl\tinstall -y" in istioctl_log_b.read_text()
+
+
+def test_istioctl_path_matching_token_boundaries_and_air_gapped_fallback(tmp_path):
+    op = _istioctl_operation(tool_version="1.29.2")
+    generated = render_admin_operations_script(
+        cluster_id=CLUSTER_ID,
+        plan=_plan(),
+        operations=[op],
+        admin_operation_ids=[op.id],
+    )
+    script_path = tmp_path / "admin.sh"
+    script_path.write_text(generated.script)
+
+    # 1. Exact version on PATH is reused without downloading.
+    bindir_match = _setup_isolated_bin(tmp_path / "bin-match", exclude={"istioctl", "curl", "wget", "helm"})
+    _install_fake_kubectl(bindir_match)
+    (bindir_match / "curl").write_text("#!/usr/bin/env bash\necho 'curl should not run' >&2\nexit 1\n")
+    (bindir_match / "curl").chmod(0o755)
+    path_istioctl = bindir_match / "istioctl"
+    path_istioctl.write_text(
+        "#!/usr/bin/env bash\n"
+        'if [[ "$1" == "version" ]]; then echo "client version: 1.29.2"; exit 0; fi\n'
+        'printf "%s\\t%s\\n" "$0" "$*" >> "$ISTIOCTL_LOG"\n'
+    )
+    path_istioctl.chmod(0o755)
+    log_match = tmp_path / "match.log"
+    marker_match = tmp_path / "marker-match.yaml"
+    res_match = subprocess.run(
+        ["bash", str(script_path)],
+        env={
+            "PATH": str(bindir_match),
+            "HOME": str(tmp_path / "home-match"),
+            "MARKER_CAPTURE": str(marker_match),
+            "MARKER_COUNT_FILE": str(tmp_path / "mc-match.txt"),
+            "ISTIOCTL_LOG": str(log_match),
+        },
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
+    assert res_match.returncode == 0, res_match.stderr
+    assert f"{path_istioctl}\tinstall -y" in log_match.read_text()
+    assert 'status: "complete"' in marker_match.read_text()
+
+    # 2. Mismatched boundary versions (1.29.20, 1.29.2-rc.1) do NOT count as a match;
+    #    when download fails, air-gapped fallback warns and uses PATH istioctl.
+    for reported_ver in ("1.29.20", "1.29.2-rc.1"):
+        case_dir = tmp_path / f"mismatch-{reported_ver}"
+        bindir = _setup_isolated_bin(case_dir / "bin", exclude={"istioctl", "curl", "wget", "helm"})
+        _install_fake_kubectl(bindir)
+        (bindir / "curl").write_text("#!/usr/bin/env bash\necho 'offline' >&2\nexit 6\n")
+        (bindir / "curl").chmod(0o755)
+        mismatch_bin = bindir / "istioctl"
+        mismatch_bin.write_text(
+            "#!/usr/bin/env bash\n"
+            f'if [[ "$1" == "version" ]]; then echo "client version: {reported_ver}"; exit 0; fi\n'
+            'printf "%s\\t%s\\n" "$0" "$*" >> "$ISTIOCTL_LOG"\n'
+        )
+        mismatch_bin.chmod(0o755)
+        log_file = case_dir / "istioctl.log"
+        marker = case_dir / "marker.yaml"
+        res = subprocess.run(
+            ["bash", str(script_path)],
+            env={
+                "PATH": str(bindir),
+                "HOME": str(case_dir / "home"),
+                "MARKER_CAPTURE": str(marker),
+                "MARKER_COUNT_FILE": str(case_dir / "mc.txt"),
+                "ISTIOCTL_LOG": str(log_file),
+            },
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        assert res.returncode == 0, res.stderr
+        assert f"using existing istioctl at {mismatch_bin}" in res.stderr
+        assert f"{mismatch_bin}\tinstall -y" in log_file.read_text()
+        assert 'status: "complete"' in marker.read_text()
+
+
+def test_istioctl_download_failure_without_path_istioctl_writes_partial_marker_once(tmp_path):
+    op = _istioctl_operation()
+    generated = render_admin_operations_script(
+        cluster_id=CLUSTER_ID,
+        plan=_plan(),
+        operations=[op],
+        admin_operation_ids=[op.id],
+    )
+    script_path = tmp_path / "admin.sh"
+    script_path.write_text(generated.script)
+
+    bindir = _setup_isolated_bin(tmp_path / "bin", exclude={"istioctl", "curl", "wget", "helm"})
+    _install_fake_kubectl(bindir)
+    (bindir / "curl").write_text("#!/usr/bin/env bash\necho 'network unreachable' >&2\nexit 7\n")
+    (bindir / "curl").chmod(0o755)
+    marker = tmp_path / "marker.yaml"
+    marker_count = tmp_path / "marker-count.txt"
+    res = subprocess.run(
+        ["bash", str(script_path)],
+        env={
+            "PATH": str(bindir),
+            "HOME": str(tmp_path / "home"),
+            "MARKER_CAPTURE": str(marker),
+            "MARKER_COUNT_FILE": str(marker_count),
+        },
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
+    assert res.returncode != 0
+    assert (
+        "istioctl 1.29.4 is not installed and could not be downloaded from https://github.com/istio/istio/releases/download/1.29.4/"
+        in res.stderr
+    )
+    assert 'status: "partial"' in marker.read_text()
+    assert 'status: "complete"' not in marker.read_text()
+    assert marker_count.read_text().splitlines() == ["marker"]
+
+
+def test_istioctl_rejects_unsafe_archives_and_requires_upfront_kubectl_and_helm(tmp_path):
+    op = _istioctl_operation()
+    generated = render_admin_operations_script(
+        cluster_id=CLUSTER_ID,
+        plan=_plan(),
+        operations=[op],
+        admin_operation_ids=[op.id],
+    )
+    script_path = tmp_path / "admin.sh"
+    script_path.write_text(generated.script)
+
+    # 1. Unsafe archives (symlink member or traversal entry) fail closed with partial marker
+    for idx, archive_kwargs in enumerate(
+        [
+            {"symlink_target": "/etc/passwd"},
+            {"extra_traversal_member": "../escape"},
+        ]
+    ):
+        case_dir = tmp_path / f"unsafe-{idx}"
+        archive = _write_fake_istioctl_tarball(case_dir / "bad.tar.gz", **archive_kwargs)
+        bindir = _setup_isolated_bin(case_dir / "bin", exclude={"istioctl", "curl", "wget", "helm"})
+        _install_fake_kubectl(bindir)
+        (bindir / "curl").write_text(
+            '#!/usr/bin/env bash\nset -e\nout=""; prev=""\n'
+            'for a in "$@"; do [[ "$prev" == "-o" ]] && out="$a"; prev="$a"; done\n'
+            'cp "$FAKE_ARCHIVE" "$out"\n'
+        )
+        (bindir / "curl").chmod(0o755)
+        marker = case_dir / "marker.yaml"
+        res = subprocess.run(
+            ["bash", str(script_path)],
+            env={
+                "PATH": str(bindir),
+                "HOME": str(case_dir / "home"),
+                "FAKE_ARCHIVE": str(archive),
+                "MARKER_CAPTURE": str(marker),
+                "MARKER_COUNT_FILE": str(case_dir / "mc.txt"),
+            },
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        assert res.returncode != 0
+        assert 'status: "partial"' in marker.read_text()
+
+    # 2. Missing kubectl fails upfront
+    no_kubectl_bin = _setup_isolated_bin(tmp_path / "no-kubectl-bin", exclude={"kubectl", "helm", "istioctl"})
+    no_kubectl_res = subprocess.run(
+        ["bash", str(script_path)],
+        env={"PATH": str(no_kubectl_bin), "HOME": str(tmp_path / "h1")},
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
+    assert no_kubectl_res.returncode != 0
+    assert "kubectl is required on PATH to run this script." in no_kubectl_res.stderr
+    assert "command not found" not in no_kubectl_res.stderr
+
+    # 3. Missing helm fails upfront ONLY when script has a helm operation
+    helm_op = _custom_operation(
+        "helm.op",
+        apply=OperationApply(
+            kind="helm",
+            argv=("helm", "upgrade", "--install", "x", "oci://example.com/chart", "--values", "-"),
+            stdin="key: val\n",
+        ),
+    )
+    helm_script = render_admin_operations_script(
+        cluster_id=CLUSTER_ID,
+        plan=_plan(),
+        operations=[helm_op],
+        admin_operation_ids=[helm_op.id],
+    ).script
+    assert 'command -v helm >/dev/null 2>&1 || die "helm is required on PATH to run this script."' in helm_script
+    helm_script_path = tmp_path / "helm-admin.sh"
+    helm_script_path.write_text(helm_script)
+    no_helm_bin = _setup_isolated_bin(tmp_path / "no-helm-bin", exclude={"helm", "istioctl"})
+    _install_fake_kubectl(no_helm_bin)
+    helm_marker = tmp_path / "helm-marker.yaml"
+    no_helm_res = subprocess.run(
+        ["bash", str(helm_script_path)],
+        env={
+            "PATH": str(no_helm_bin),
+            "MARKER_CAPTURE": str(helm_marker),
+            "MARKER_COUNT_FILE": str(tmp_path / "helm-mc.txt"),
+        },
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
+    assert no_helm_res.returncode != 0
+    assert "helm is required on PATH to run this script." in no_helm_res.stderr
+    assert 'status: "partial"' in helm_marker.read_text()
+
+
+def test_istioctl_uses_wget_fallback_and_home_cache_when_curl_missing(tmp_path):
+    op = _istioctl_operation()
+    generated = render_admin_operations_script(
+        cluster_id=CLUSTER_ID,
+        plan=_plan(),
+        operations=[op],
+        admin_operation_ids=[op.id],
+    )
+    script_path = tmp_path / "admin.sh"
+    script_path.write_text(generated.script)
+
+    archive = _write_fake_istioctl_tarball(tmp_path / "dist" / "istioctl.tar.gz", version="1.29.4")
+    bindir = _setup_isolated_bin(tmp_path / "bin", exclude={"istioctl", "curl", "wget", "helm"})
+    _install_fake_kubectl(bindir)
+    wget = bindir / "wget"
+    wget.write_text(
+        "#!/usr/bin/env bash\n"
+        "set -e\n"
+        'out=""; prev=""\n'
+        'for arg in "$@"; do\n'
+        '  if [[ "$prev" == "-O" ]]; then out="$arg"; fi\n'
+        '  prev="$arg"\n'
+        "done\n"
+        'cp "$FAKE_ARCHIVE" "$out"\n'
+    )
+    wget.chmod(0o755)
+
+    home_dir = tmp_path / "home"
+    marker = tmp_path / "marker.yaml"
+    istioctl_log = tmp_path / "istioctl.log"
+    res = subprocess.run(
+        ["bash", str(script_path)],
+        env={
+            "PATH": str(bindir),
+            "HOME": str(home_dir),
+            "FAKE_ARCHIVE": str(archive),
+            "MARKER_CAPTURE": str(marker),
+            "MARKER_COUNT_FILE": str(tmp_path / "mc.txt"),
+            "ISTIOCTL_LOG": str(istioctl_log),
+        },
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
+    assert res.returncode == 0, res.stderr
+    cached_bin = home_dir / ".cache" / "lens" / "tools" / "istioctl" / "1.29.4" / "istioctl"
+    assert cached_bin.is_file() and os.access(cached_bin, os.X_OK)
+    assert f"{cached_bin}\tinstall -y" in istioctl_log.read_text()
+    assert 'status: "complete"' in marker.read_text()
+
+
+def test_istioctl_cache_path_hardening_and_backslash_archive_and_wget_https_only(tmp_path):
+    op = _istioctl_operation()
+    generated = render_admin_operations_script(
+        cluster_id=CLUSTER_ID,
+        plan=_plan(),
+        operations=[op],
+        admin_operation_ids=[op.id],
+    )
+    script_path = tmp_path / "admin.sh"
+    script_path.write_text(generated.script)
+
+    archive = _write_fake_istioctl_tarball(tmp_path / "dist" / "istioctl.tar.gz", version="1.29.4")
+    bindir = _setup_isolated_bin(tmp_path / "bin", exclude={"istioctl", "curl", "wget", "helm"})
+    _install_fake_kubectl(bindir)
+    (bindir / "curl").write_text(
+        "#!/usr/bin/env bash\n"
+        "set -e\n"
+        'out=""; prev=""\n'
+        'for arg in "$@"; do [[ "$prev" == "-o" ]] && out="$arg"; prev="$arg"; done\n'
+        'cp "$FAKE_ARCHIVE" "$out"\n'
+    )
+    (bindir / "curl").chmod(0o755)
+
+    # 1. Trailing // symlink bypass on LENS_CACHE_DIR
+    evil_target = tmp_path / "evil-slash-target"
+    evil_target.mkdir()
+    sym_cache = tmp_path / "sym-cache"
+    sym_cache.symlink_to(evil_target)
+    log_slash = tmp_path / "log-slash.txt"
+    res_slash = subprocess.run(
+        ["bash", str(script_path)],
+        env={
+            "PATH": str(bindir),
+            "LENS_CACHE_DIR": f"{sym_cache}//",
+            "FAKE_ARCHIVE": str(archive),
+            "MARKER_CAPTURE": str(tmp_path / "m-slash.yaml"),
+            "MARKER_COUNT_FILE": str(tmp_path / "mc-slash.txt"),
+            "ISTIOCTL_LOG": str(log_slash),
+        },
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
+    assert res_slash.returncode == 0, res_slash.stderr
+    assert list(evil_target.iterdir()) == []
+    assert "/bin/istioctl\tinstall -y" in log_slash.read_text()
+
+    # 2. Symlinked HOME/.cache and symlinked XDG_CACHE_HOME
+    evil_home_cache = tmp_path / "evil-home-cache"
+    evil_home_cache.mkdir()
+    fake_home = tmp_path / "home-with-sym"
+    fake_home.mkdir()
+    (fake_home / ".cache").symlink_to(evil_home_cache)
+    log_home_sym = tmp_path / "log-home-sym.txt"
+    res_home_sym = subprocess.run(
+        ["bash", str(script_path)],
+        env={
+            "PATH": str(bindir),
+            "HOME": str(fake_home),
+            "FAKE_ARCHIVE": str(archive),
+            "MARKER_CAPTURE": str(tmp_path / "m-hsym.yaml"),
+            "MARKER_COUNT_FILE": str(tmp_path / "mc-hsym.txt"),
+            "ISTIOCTL_LOG": str(log_home_sym),
+        },
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
+    assert res_home_sym.returncode == 0, res_home_sym.stderr
+    assert list(evil_home_cache.iterdir()) == []
+    assert "/bin/istioctl\tinstall -y" in log_home_sym.read_text()
+
+    evil_xdg = tmp_path / "evil-xdg"
+    evil_xdg.mkdir()
+    xdg_sym = tmp_path / "xdg-sym"
+    xdg_sym.symlink_to(evil_xdg)
+    log_xdg_sym = tmp_path / "log-xdg-sym.txt"
+    res_xdg_sym = subprocess.run(
+        ["bash", str(script_path)],
+        env={
+            "PATH": str(bindir),
+            "XDG_CACHE_HOME": f"{xdg_sym}/",
+            "FAKE_ARCHIVE": str(archive),
+            "MARKER_CAPTURE": str(tmp_path / "m-xsym.yaml"),
+            "MARKER_COUNT_FILE": str(tmp_path / "mc-xsym.txt"),
+            "ISTIOCTL_LOG": str(log_xdg_sym),
+        },
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
+    assert res_xdg_sym.returncode == 0, res_xdg_sym.stderr
+    assert list(evil_xdg.iterdir()) == []
+    assert "/bin/istioctl\tinstall -y" in log_xdg_sym.read_text()
+
+    # 3. Relative, option-like, traversal, and root cache paths fall back to TMP_DIR
+    for idx, bad_cache in enumerate((".", "-u", str(tmp_path / "a" / ".." / "b"), "/")):
+        cwd_dir = tmp_path / f"cwd-{idx}"
+        cwd_dir.mkdir()
+        log_bad = tmp_path / f"log-bad-{idx}.txt"
+        res_bad = subprocess.run(
+            ["bash", str(script_path)],
+            cwd=cwd_dir,
+            env={
+                "PATH": str(bindir),
+                "LENS_CACHE_DIR": bad_cache,
+                "FAKE_ARCHIVE": str(archive),
+                "MARKER_CAPTURE": str(tmp_path / f"m-bad-{idx}.yaml"),
+                "MARKER_COUNT_FILE": str(tmp_path / f"mc-bad-{idx}.txt"),
+                "ISTIOCTL_LOG": str(log_bad),
+            },
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        assert res_bad.returncode == 0, res_bad.stderr
+        assert list(cwd_dir.iterdir()) == []
+        assert "/bin/istioctl\tinstall -y" in log_bad.read_text()
+        assert "could not cache istioctl 1.29.4" in res_bad.stderr
+
+    # 4. Existing directory at cache_bin prevents mv-into-dir and falls back to TMP_DIR
+    dir_cache = tmp_path / "dir-cache"
+    cache_bin_as_dir = dir_cache / "tools" / "istioctl" / "1.29.4" / "istioctl"
+    cache_bin_as_dir.mkdir(parents=True)
+    log_dir_bin = tmp_path / "log-dir-bin.txt"
+    res_dir_bin = subprocess.run(
+        ["bash", str(script_path)],
+        env={
+            "PATH": str(bindir),
+            "LENS_CACHE_DIR": str(dir_cache),
+            "FAKE_ARCHIVE": str(archive),
+            "MARKER_CAPTURE": str(tmp_path / "m-dbin.yaml"),
+            "MARKER_COUNT_FILE": str(tmp_path / "mc-dbin.txt"),
+            "ISTIOCTL_LOG": str(log_dir_bin),
+        },
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
+    assert res_dir_bin.returncode == 0, res_dir_bin.stderr
+    assert cache_bin_as_dir.is_dir()
+    assert list(cache_bin_as_dir.iterdir()) == []
+    assert "/bin/istioctl\tinstall -y" in log_dir_bin.read_text()
+
+    # 5. Backslash in tarball member name is rejected fail-closed
+    backslash_archive = _write_fake_istioctl_tarball(
+        tmp_path / "dist" / "backslash.tar.gz",
+        extra_traversal_member="foo\\bar",
+    )
+    marker_bs = tmp_path / "m-bs.yaml"
+    res_bs = subprocess.run(
+        ["bash", str(script_path)],
+        env={
+            "PATH": str(bindir),
+            "LENS_CACHE_DIR": str(tmp_path / "bs-cache"),
+            "FAKE_ARCHIVE": str(backslash_archive),
+            "MARKER_CAPTURE": str(marker_bs),
+            "MARKER_COUNT_FILE": str(tmp_path / "mc-bs.txt"),
+        },
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
+    assert res_bs.returncode != 0
+    assert 'status: "partial"' in marker_bs.read_text()
+
+    # 6. GNU wget supporting --https-only receives --https-only
+    wget_bin = _setup_isolated_bin(tmp_path / "wget-bin", exclude={"istioctl", "curl", "wget", "helm"})
+    _install_fake_kubectl(wget_bin)
+    wget_log = tmp_path / "wget.log"
+    (wget_bin / "wget").write_text(
+        "#!/usr/bin/env bash\n"
+        "set -e\n"
+        'if [[ "$1" == "--help" ]]; then echo "  --https-only  enforce https"; exit 0; fi\n'
+        'printf "%s\\n" "$*" >> "$WGET_LOG"\n'
+        'out=""; prev=""\n'
+        'for arg in "$@"; do [[ "$prev" == "-O" ]] && out="$arg"; prev="$arg"; done\n'
+        'cp "$FAKE_ARCHIVE" "$out"\n'
+    )
+    (wget_bin / "wget").chmod(0o755)
+    res_wget = subprocess.run(
+        ["bash", str(script_path)],
+        env={
+            "PATH": str(wget_bin),
+            "LENS_CACHE_DIR": str(tmp_path / "wget-cache"),
+            "FAKE_ARCHIVE": str(archive),
+            "WGET_LOG": str(wget_log),
+            "MARKER_CAPTURE": str(tmp_path / "m-wget.yaml"),
+            "MARKER_COUNT_FILE": str(tmp_path / "mc-wget.txt"),
+            "ISTIOCTL_LOG": str(tmp_path / "log-wget.txt"),
+        },
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
+    assert res_wget.returncode == 0, res_wget.stderr
+    assert "--https-only" in wget_log.read_text()

@@ -821,7 +821,7 @@ async def test_service_get_task_telemetry_auto_rederives_stale_v1_and_respects_w
         assert persisted_after["buckets"][4]["ttft"]["p50"] is not None
         persisted_forensics = json.loads((report_dir / "forensics.json").read_text(encoding="utf-8"))
         assert persisted_forensics["telemetry_scope"] == "client_only"
-        assert persisted_forensics["schema_version"] == telemetry_post.FORENSICS_SCHEMA_VERSION == 17
+        assert persisted_forensics["schema_version"] == telemetry_post.FORENSICS_SCHEMA_VERSION == 18
         assert (report_dir / "index.html").read_text(encoding="utf-8") != "<html>stale</html>"
 
         # 3. Read-only failure while persisting stale refresh is tolerated gracefully
@@ -897,7 +897,7 @@ def test_forensics_rejects_bogus_queue_bound_on_zero_waiting_samples(tmp_path: P
     }
 
     forensics = analyze_forensics(task, client_series=client_series, server_telemetry=server_telemetry)
-    assert forensics["schema_version"] == telemetry_post.FORENSICS_SCHEMA_VERSION == 17
+    assert forensics["schema_version"] == telemetry_post.FORENSICS_SCHEMA_VERSION == 18
     assert forensics["verdict"]["code"] == "healthy"
     assert not any(f.get("code") == "queue_wait" and f.get("value") == "0%" for f in forensics["findings"])
     q_rule = next(r for r in forensics["rules_evaluated"] if r["code"] == "queue_bound")
@@ -1396,7 +1396,7 @@ async def test_service_get_task_telemetry_refreshes_stale_v2_server_telemetry_an
         assert tel_a["server_telemetry"]["system"]["cpu_peak_pct"] == 50.0
         assert tel_a["server_telemetry"]["derived"]["offloaded_bytes"] == 2500
         assert tel_a["client_series"]["schema_version"] == 15
-        assert tel_a["forensics"]["schema_version"] == 17
+        assert tel_a["forensics"]["schema_version"] == 18
 
         # Case B: Re-seed v2 and return fresh Prometheus series -> updates persisted server-telemetry.json
         (report_dir / "server-telemetry.json").write_text(json.dumps(saved_v2_srv), encoding="utf-8")
@@ -1553,7 +1553,7 @@ def test_forensics_kv_pressure_context_aware_recommendations() -> None:
         ],
     }
     res1 = analyze_forensics(task, client_series=client, server_telemetry=srv_active_high_util)
-    assert res1["schema_version"] == 17
+    assert res1["schema_version"] == 18
     rec1 = _finding(res1, "kv_pressure")["recommendation"]
     assert "enable cpu kv offload" not in rec1.lower()
     assert "CPU KV offload is active (peak 45.2%)" in rec1
@@ -1831,9 +1831,9 @@ async def test_service_get_task_telemetry_refreshes_stale_v3_forensics_when_reco
         await service.save_task(task)
 
         tel = await service.get_task_telemetry(task_id)
-        assert tel["forensics"]["schema_version"] == telemetry_post.FORENSICS_SCHEMA_VERSION == 17
+        assert tel["forensics"]["schema_version"] == telemetry_post.FORENSICS_SCHEMA_VERSION == 18
         persisted = json.loads((report_dir / "forensics.json").read_text(encoding="utf-8"))
-        assert persisted["schema_version"] == 17
+        assert persisted["schema_version"] == 18
     finally:
         service.reset_service_state()
 
@@ -3210,7 +3210,7 @@ def test_forensics_stage_latency_breakdown_server_client_zero_guards_and_series_
         ],
     }
     res = analyze_forensics(task, client_series=client, server_telemetry=srv)
-    assert res["schema_version"] == 17
+    assert res["schema_version"] == 18
     slb = res["stage_latency_breakdown"]
     assert slb["available"] is True
     assert slb["source"] == "server_telemetry"
@@ -3498,7 +3498,7 @@ def test_forensics_ec80a90a_decode_dominant_regression_and_r5_r6_arbitration() -
     }
 
     res_ec80 = analyze_forensics(task, client_series=client_ec80, server_telemetry=srv_ec80)
-    assert res_ec80["schema_version"] == 17
+    assert res_ec80["schema_version"] == 18
     assert res_ec80["verdict"]["code"] == "decode_bound"
     assert res_ec80["verdict"]["label"] == "Decode Bound"
     assert res_ec80["verdict"]["primary_stage"] == "Decode Generation"
@@ -6912,7 +6912,7 @@ def test_forensics_v2_pd_offload_ratio_skew_and_missing_stages() -> None:
     }
 
     res = analyze_forensics(task, client_series=client, server_telemetry=srv_e0a7)
-    assert res["schema_version"] == 17
+    assert res["schema_version"] == 18
     slb = res["stage_latency_breakdown"]
     td = res["ttft_decomposition"]
     assert slb["decomposition_version"] == 3
@@ -9826,7 +9826,7 @@ def test_nixl_bandwidth_non_pd_unavailable_and_legacy_without_per_pod() -> None:
         "per_pod": [{"pod": "vllm-worker-0", "role": "worker"}],
     }
     res_non_pd = analyze_forensics(_make_task("a1450001"), client_series=client, server_telemetry=srv_non_pd)
-    assert res_non_pd["schema_version"] == 17
+    assert res_non_pd["schema_version"] == 18
     nb_non_pd = res_non_pd["nixl_bandwidth"]
     assert nb_non_pd["available"] is False
     assert nb_non_pd["bw_unit"] == "Gb/s"
@@ -11505,7 +11505,7 @@ def test_v14_per_pod_series_sanitization_clamping_and_role_filtering() -> None:
 def test_v15_energy_metrics_from_tier2_power_and_per_node_fallback() -> None:
     """v15 populates energy stats from Tier 2 gpu_power_watts and falls back to per_node on legacy runs."""
     assert telemetry_post.SERVER_TELEMETRY_SCHEMA_VERSION == 17
-    assert telemetry_post.FORENSICS_SCHEMA_VERSION == 17
+    assert telemetry_post.FORENSICS_SCHEMA_VERSION == 18
 
     tier2_raw = {
         "status": "available",
@@ -11689,7 +11689,7 @@ def test_forensics_timeline_buckets_low_error_rate_preserves_underlying_states(t
     }
 
     forensics = analyze_forensics(task, client_series=client_series, server_telemetry=server_telemetry)
-    assert forensics["schema_version"] == telemetry_post.FORENSICS_SCHEMA_VERSION == 17
+    assert forensics["schema_version"] == telemetry_post.FORENSICS_SCHEMA_VERSION == 18
     cells = forensics["timeline_buckets"]
 
     expected_engine_states = ["healthy"] * 6 + ["queueing"] * 6 + ["kv_pressure"] * 6 + ["evicting"] * 6
@@ -12708,7 +12708,7 @@ def test_v17_forensics_epp_bounded_and_v16_tier2_steady_and_redaction() -> None:
         "series": [],
     }
     res_pd = analyze_forensics(task, client_series=client, server_telemetry=srv_v17_pd)
-    assert res_pd["schema_version"] == 17
+    assert res_pd["schema_version"] == 18
     assert res_pd["ttft_decomposition"]["decomposition_version"] == 3
     slb_pd = res_pd["stage_latency_breakdown"]
     assert slb_pd["gateway_attribution_mode"] == "epp_bounded"
@@ -13291,10 +13291,10 @@ def test_promql_escaping_identifier_validation_and_pod_key_sanitization() -> Non
 
 
 def test_v17_forensics_schema_links_and_n2_pod_skew() -> None:
-    """Verify FORENSICS_SCHEMA_VERSION == 17, tab != 'bottlenecks' invariant, and N-aware pod_skew_triggered."""
+    """Verify FORENSICS_SCHEMA_VERSION == 18, tab != 'bottlenecks' invariant, and N-aware pod_skew_triggered."""
     from llm_d_lens.simulation.forensics import pod_skew_triggered
 
-    assert telemetry_post.FORENSICS_SCHEMA_VERSION == 17
+    assert telemetry_post.FORENSICS_SCHEMA_VERSION == 18
 
     # 1. Direct unit checks for N-aware pod_skew_triggered
     assert pod_skew_triggered(1.69, 2, 0.77) is True
@@ -13329,7 +13329,7 @@ def test_v17_forensics_schema_links_and_n2_pod_skew() -> None:
         server_telemetry=srv_n2,
         sessions_summary={"followup_turn_stats": {"followup_regression_pct": 33.0}},
     )
-    assert res_n2["schema_version"] == 17
+    assert res_n2["schema_version"] == 18
     assert res_n2["verdict"]["code"] == "routing_cache_miss"
     assert res_n2["verdict"]["role"] == "prefill"
     r7 = next(r for r in res_n2["rules_evaluated"] if r["code"] == "routing_cache_miss")
@@ -14478,3 +14478,230 @@ async def test_capture_and_refresh_pass_host_window_to_prevent_double_clock_offs
     assert merged_devs[0]["role"] == "decode"
     assert merged_devs[0]["model"] == "NVIDIA A100-SXM4-80GB"
     assert merged_devs_snap["device_telemetry"]["scope"] == "node-exporter"
+
+
+def test_forensics_decode_e2e_slo_breach_ttft_tail_and_ranking() -> None:
+    """Verify Case A (22bdc964 decode-dominated E2E SLO breach), Case B (TTFT tail label), genuine prefill, and #1 ranking."""
+    # Case A: Disaggregated P/D run modeled on 22bdc964 where Decode dominates ~97.8% of E2E,
+    # E2E SLO (30s) is severely breached (P90 ~59.6s, attainment 42.6%), TPOT P90 (36.1 ms <= 50 ms) is healthy,
+    # and TTFT P90 (1417 ms > 1000 ms) + Prefill P90 (1395 ms > 1000 ms) also breach TTFT SLO.
+    task_a = _make_task(
+        "22bdc964",
+        backend_options={"ttft_slo": 1.0, "tpot_slo": 0.05, "e2e_slo": 30.0, "error_rate_slo": 2.0},
+    )
+    client_a = _base_forensics_client(ttft_p90=1417.0, tpot_p90=36.08, e2e_p90=59610.7)
+    client_a["windows"]["full"]["error_rate_pct"] = 0.52
+    client_a["windows"]["full"]["slo_attainment_pct"] = 42.56
+    client_a["windows"]["full"]["ttft_ms"] = {"avg": 684.0, "p50": 411.3, "p90": 1417.0}
+    client_a["windows"]["full"]["tpot_ms"] = {"avg": 32.0, "p50": 31.7, "p90": 36.08}
+    client_a["windows"]["full"]["e2e_ms"] = {"avg": 30318.5, "p50": 26436.0, "p90": 59610.7}
+
+    srv_a = _pd_base_server(
+        metric_sources={"vllm_stage_latencies": "role_separated"},
+        per_pod=[
+            {"pod": "p-0", "role": "prefill", "request_rate_rps": {"mean": 0.65}},
+            {"pod": "p-1", "role": "prefill", "request_rate_rps": {"mean": 0.14}},
+            {"pod": "d-0", "role": "decode", "request_rate_rps": {"mean": 0.40}},
+            {"pod": "d-1", "role": "decode", "request_rate_rps": {"mean": 0.38}},
+        ],
+        series_points=[{"timestamp": "1970-01-01T00:16:45Z", "queue_depth": 0.0, "kv_cache_usage_percent": 35.0}],
+        role_points=[],
+        summary={
+            "kv_cache_usage_percent": {"mean": 30.0, "max": 40.0},
+            "queue_depth": {"mean": 0.0, "max": 0.0},
+            "prefix_cache_hit_percent": {"mean": 43.2},
+            "nixl_transfer_latency_mean_ms": {"mean": 33.0},
+            "nixl_post_latency_mean_ms": {"mean": 1.0},
+            "nixl_transfer_latency_p90_ms": {"mean": 50.0},
+        },
+        summary_by_role={
+            "prefill": {
+                "vllm_queue_time_mean_ms": {"mean": 7.0},
+                "vllm_prefill_time_mean_ms": {"mean": 375.3},
+                "vllm_ttft_mean_ms": {"mean": 428.0},
+                "vllm_queue_time_p90_ms": {"mean": 20.0},
+                "vllm_prefill_time_p90_ms": {"mean": 1395.3},
+                "vllm_ttft_p90_ms": {"mean": 1415.3},
+            },
+            "decode": {
+                "vllm_queue_time_mean_ms": {"mean": 10.0},
+                "vllm_prefill_time_mean_ms": {"mean": 140.0},
+                "vllm_ttft_mean_ms": {"mean": 158.0},
+                "vllm_decode_time_mean_ms": {"mean": 30256.6},
+                "vllm_queue_time_p90_ms": {"mean": 25.0},
+                "vllm_prefill_time_p90_ms": {"mean": 180.0},
+                "vllm_ttft_p90_ms": {"mean": 210.0},
+                "vllm_decode_time_p90_ms": {"mean": 64546.8},
+            },
+        },
+    )
+    srv_a["derived"] = {"avoided_prefill_ratio": 90.0}
+
+    res_a = analyze_forensics(task_a, client_series=client_a, server_telemetry=srv_a)
+    assert res_a["schema_version"] == 18
+    assert res_a["verdict"]["code"] == "decode_bound"
+    assert res_a["verdict"]["label"] == "Decode (D) Bound"
+    assert res_a["verdict"]["primary_stage"] == "Decode (D) Generation"
+    assert res_a["verdict"]["role"] == "decode"
+    assert res_a["verdict"]["severity"] == "critical"
+    assert "30257 ms" in res_a["verdict"]["reason"]
+    assert "64547 ms" in res_a["verdict"]["reason"]
+    assert "36.1 ms" in res_a["verdict"]["reason"]
+    assert "30000 ms" in res_a["verdict"]["reason"]
+    assert "1417 ms" in res_a["verdict"]["reason"]
+
+    # Decode stage_dominance must be critical and ranked #1 ahead of error_rate, high_ttft, pod_skew, cache_miss_gap
+    assert res_a["findings"][0]["code"] == "stage_dominance"
+    assert res_a["findings"][0]["severity"] == "critical"
+    assert res_a["findings"][0]["metric"] == "decode_share_of_e2e_pct"
+    assert "30000 ms E2E SLO" in res_a["findings"][0]["description"]
+    rec_a = res_a["findings"][0]["recommendation"].lower()
+    assert "speculative decoding" in rec_a
+    assert "max_num_seqs" in rec_a
+    assert "output tokens" in rec_a
+    finding_codes_a = [f["code"] for f in res_a["findings"]]
+    for secondary in ("error_rate", "high_ttft", "pod_skew", "cache_miss_gap"):
+        assert secondary in finding_codes_a
+        assert finding_codes_a.index("stage_dominance") < finding_codes_a.index(secondary)
+
+    # Non-severe E2E SLO breach (warning severity) also places Decode stage_dominance #1 ahead of error_rate/high_ttft
+    client_a_warn = json.loads(json.dumps(client_a))
+    client_a_warn["windows"]["full"]["slo_attainment_pct"] = 86.0
+    client_a_warn["windows"]["full"]["e2e_ms"] = {"avg": 22000.0, "p50": 20000.0, "p90": 33000.0}
+    srv_a_warn = json.loads(json.dumps(srv_a))
+    srv_a_warn["summary_by_role"]["decode"]["vllm_decode_time_mean_ms"]["mean"] = 21000.0
+    srv_a_warn["summary_by_role"]["decode"]["vllm_decode_time_p90_ms"]["mean"] = 31500.0
+    res_a_warn = analyze_forensics(task_a, client_series=client_a_warn, server_telemetry=srv_a_warn)
+    assert res_a_warn["verdict"]["code"] == "decode_bound"
+    assert res_a_warn["findings"][0]["code"] == "stage_dominance"
+    assert res_a_warn["findings"][0]["severity"] == "warning"
+
+    # Case B: E2E SLO OK & TPOT OK, only TTFT P90 > TTFT SLO, yet Decode >= 80% of E2E and Prefill <= 15% of E2E
+    task_b = _make_task(
+        "ca5eb001",
+        backend_options={"ttft_slo": 1.0, "tpot_slo": 0.05, "e2e_slo": 30.0, "error_rate_slo": 2.0},
+    )
+    client_b = _base_forensics_client(ttft_p90=1350.0, tpot_p90=30.0, e2e_p90=18000.0)
+    client_b["windows"]["full"]["slo_attainment_pct"] = 92.0
+    client_b["windows"]["full"]["ttft_ms"] = {"avg": 400.0, "p50": 300.0, "p90": 1350.0}
+    client_b["windows"]["full"]["e2e_ms"] = {"avg": 11000.0, "p50": 10000.0, "p90": 18000.0}
+    srv_b_pd = json.loads(json.dumps(srv_a))
+    srv_b_pd["summary_by_role"]["prefill"]["vllm_prefill_time_p90_ms"]["mean"] = 1280.0
+    srv_b_pd["summary_by_role"]["decode"]["vllm_decode_time_mean_ms"]["mean"] = 10500.0
+    srv_b_pd["summary_by_role"]["decode"]["vllm_decode_time_p90_ms"]["mean"] = 16500.0
+    res_b_pd = analyze_forensics(task_b, client_series=client_b, server_telemetry=srv_b_pd)
+    assert res_b_pd["verdict"]["code"] == "prefill_bound"
+    assert res_b_pd["verdict"]["label"] == "Prefill (P) TTFT Tail Bound"
+    assert res_b_pd["verdict"]["primary_stage"] == "Prefill (P) TTFT Tail"
+    assert "TTFT SLO" in res_b_pd["verdict"]["reason"]
+    assert "91.0%" in res_b_pd["verdict"]["reason"]
+
+    # Case B aggregated (no prefill role) -> TTFT Tail SLO Bound
+    srv_b_agg = {
+        "status": "available",
+        "topology_mode": "aggregated",
+        "series": [{"timestamp": "1970-01-01T00:16:45Z", "kv_cache_usage_percent": 30.0, "queue_depth": 0.0}],
+        "summary": {
+            "kv_cache_usage_percent": {"mean": 30.0, "max": 30.0},
+            "queue_depth": {"mean": 0.0, "max": 0.0},
+            "vllm_queue_time_p50_ms": {"mean": 20.0},
+            "vllm_prefill_time_p50_ms": {"mean": 300.0},
+            "vllm_decode_time_p50_ms": {"mean": 9600.0},
+            "vllm_queue_time_p90_ms": {"mean": 40.0},
+            "vllm_prefill_time_p90_ms": {"mean": 1280.0},
+            "vllm_decode_time_p90_ms": {"mean": 16500.0},
+        },
+    }
+    res_b_agg = analyze_forensics(task_b, client_series=client_b, server_telemetry=srv_b_agg)
+    assert res_b_agg["verdict"]["code"] == "prefill_bound"
+    assert res_b_agg["verdict"]["label"] == "TTFT Tail SLO Bound"
+    assert res_b_agg["verdict"]["primary_stage"] == "Prefill TTFT Tail"
+    assert "TTFT SLO" in res_b_agg["verdict"]["reason"]
+    assert "92." in res_b_agg["verdict"]["reason"]
+
+    # Genuine Prefill Compute Bound (prefill > 15% of E2E and ttft_ratio >= 0.15) stays "Prefill (P) Compute Bound"
+    client_pre = _base_forensics_client(ttft_p90=2500.0, tpot_p90=25.0, e2e_p90=4000.0)
+    client_pre["windows"]["full"]["slo_attainment_pct"] = 60.0
+    client_pre["windows"]["full"]["ttft_ms"] = {"avg": 1800.0, "p50": 1600.0, "p90": 2500.0}
+    client_pre["windows"]["full"]["e2e_ms"] = {"avg": 3000.0, "p50": 2800.0, "p90": 4000.0}
+    srv_pre_pd = json.loads(json.dumps(srv_a))
+    srv_pre_pd["summary_by_role"]["prefill"]["vllm_prefill_time_mean_ms"]["mean"] = 1700.0
+    srv_pre_pd["summary_by_role"]["prefill"]["vllm_ttft_mean_ms"]["mean"] = 1750.0
+    srv_pre_pd["summary_by_role"]["prefill"]["vllm_prefill_time_p90_ms"]["mean"] = 2400.0
+    srv_pre_pd["summary_by_role"]["prefill"]["vllm_ttft_p90_ms"]["mean"] = 2450.0
+    srv_pre_pd["summary_by_role"]["decode"]["vllm_decode_time_mean_ms"]["mean"] = 1200.0
+    srv_pre_pd["summary_by_role"]["decode"]["vllm_decode_time_p90_ms"]["mean"] = 1500.0
+    res_pre = analyze_forensics(task_b, client_series=client_pre, server_telemetry=srv_pre_pd)
+    assert res_pre["verdict"]["code"] == "prefill_bound"
+    assert res_pre["verdict"]["label"] == "Prefill (P) Compute Bound"
+
+    # Healthy run with Prometheus vllm_decode_time_p90_ms > e2e_slo_ms (histogram overshoot) stays healthy
+    client_healthy_overshoot = _base_forensics_client(ttft_p90=600.0, tpot_p90=30.0, e2e_p90=27500.0)
+    client_healthy_overshoot["windows"]["full"]["slo_attainment_pct"] = 98.0
+    client_healthy_overshoot["windows"]["full"]["e2e_ms"] = {"avg": 15000.0, "p50": 14000.0, "p90": 27500.0}
+    srv_healthy_overshoot = {
+        "status": "available",
+        "topology_mode": "aggregated",
+        "series": [{"timestamp": "1970-01-01T00:16:45Z", "kv_cache_usage_percent": 30.0, "queue_depth": 0.0}],
+        "summary": {
+            "kv_cache_usage_percent": {"mean": 30.0, "max": 30.0},
+            "queue_depth": {"mean": 0.0, "max": 0.0},
+            "vllm_queue_time_p50_ms": {"mean": 20.0},
+            "vllm_prefill_time_p50_ms": {"mean": 200.0},
+            "vllm_decode_time_p50_ms": {"mean": 13500.0},
+            "vllm_queue_time_p90_ms": {"mean": 30.0},
+            "vllm_prefill_time_p90_ms": {"mean": 450.0},
+            "vllm_decode_time_p90_ms": {"mean": 30500.0},
+        },
+    }
+    res_healthy_overshoot = analyze_forensics(
+        task_b, client_series=client_healthy_overshoot, server_telemetry=srv_healthy_overshoot
+    )
+    assert res_healthy_overshoot["verdict"]["code"] == "healthy"
+
+    # Case B with attainment < 95% due to TTFT tail while client e2e_max <= e2e_slo_ms stays prefill_bound (no decode E2E breach)
+    client_b_max_ok = json.loads(json.dumps(client_b))
+    client_b_max_ok["windows"]["full"]["e2e_ms"] = {"avg": 11000.0, "p50": 10000.0, "p90": 18000.0, "max": 26000.0}
+    srv_b_max_ok = json.loads(json.dumps(srv_b_pd))
+    srv_b_max_ok["summary_by_role"]["decode"]["vllm_decode_time_p90_ms"]["mean"] = 25000.0
+    res_b_max_ok = analyze_forensics(task_b, client_series=client_b_max_ok, server_telemetry=srv_b_max_ok)
+    assert res_b_max_ok["verdict"]["code"] == "prefill_bound"
+    assert res_b_max_ok["verdict"]["label"] == "Prefill (P) TTFT Tail Bound"
+
+    # P90-only aggregated decode_bound (slb_mean unavailable) must not mislabel P90 as "mean" or repeat P90
+    client_p90_only = _base_forensics_client(ttft_p90=600.0, tpot_p90=35.0, e2e_p90=59610.7)
+    client_p90_only["windows"]["full"]["slo_attainment_pct"] = 42.56
+    client_p90_only["windows"]["full"]["e2e_ms"] = {"p90": 59610.7}
+    srv_p90_only = {
+        "status": "available",
+        "topology_mode": "aggregated",
+        "series": [{"timestamp": "1970-01-01T00:16:45Z", "kv_cache_usage_percent": 30.0, "queue_depth": 0.0}],
+        "summary": {
+            "kv_cache_usage_percent": {"mean": 30.0, "max": 30.0},
+            "queue_depth": {"mean": 0.0, "max": 0.0},
+            "vllm_queue_time_p90_ms": {"mean": 20.0},
+            "vllm_prefill_time_p90_ms": {"mean": 800.0},
+            "vllm_decode_time_p90_ms": {"mean": 64546.8},
+        },
+    }
+    res_p90_only = analyze_forensics(task_b, client_series=client_p90_only, server_telemetry=srv_p90_only)
+    assert res_p90_only["verdict"]["code"] == "decode_bound"
+    assert "mean 64547" not in res_p90_only["verdict"]["reason"]
+    assert "P90 64547 ms" in res_p90_only["verdict"]["reason"]
+    dom_p90_only = _finding(res_p90_only, "stage_dominance")
+    assert "(64547 ms, P90 64547 ms)" not in dom_p90_only["description"]
+
+    # Monotonic severity order: critical non-decode finding must stay ahead of warning decode finding
+    task_sev_mono = _make_task(
+        "de000001",
+        backend_options={"ttft_slo": 1.0, "tpot_slo": 0.05, "e2e_slo": 30.0, "error_rate_slo": 10.0},
+    )
+    client_sev_mono = json.loads(json.dumps(client_a_warn))
+    client_sev_mono["windows"]["full"]["error_rate_pct"] = 6.0  # critical error_rate (>= 5%), but < 10% r1 threshold
+    res_sev_mono = analyze_forensics(task_sev_mono, client_series=client_sev_mono, server_telemetry=srv_a_warn)
+    assert res_sev_mono["verdict"]["code"] == "decode_bound"
+    assert res_sev_mono["findings"][0]["code"] == "error_rate"
+    assert res_sev_mono["findings"][0]["severity"] == "critical"
+    assert res_sev_mono["findings"][1]["code"] == "stage_dominance"
+    assert res_sev_mono["findings"][1]["severity"] == "warning"
+    assert res_sev_mono["verdict"]["severity"] == "critical"
