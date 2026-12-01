@@ -230,6 +230,10 @@ class NvidiaProvider:
         options = dict(mode.options or {})
         feature_rules = tuple(rule.to_manifest() for rule in driver.nfd_feature_rules)
         runner = k8s.scoped_runner(cluster_id)
+        try:
+            await k8s.ensure_cluster_schedulable(runner=runner, cluster_id=cluster_id)
+        except k8s.ClusterUnschedulableError as error:
+            raise GpuDriverError(str(error), status_code=422) from error
         nfd_state: NfdState | None = None
         if options.get("nfd_enabled") or feature_rules:
             try:
@@ -246,6 +250,35 @@ class NvidiaProvider:
                 raise GpuDriverError(str(error), status_code=403) from error
             except NfdAccessError as error:
                 raise GpuDriverError(str(error), status_code=502) from error
+        if access_mode == "dra":
+            argv += [
+                "--set",
+                "kubeletPlugin.tolerations[0].operator=Exists",
+                "--set",
+                "kubeletPlugin.tolerations[0].effect=NoSchedule",
+                "--set",
+                "controller.tolerations[0].key=node-role.kubernetes.io/control-plane",
+                "--set",
+                "controller.tolerations[0].operator=Exists",
+                "--set",
+                "controller.tolerations[1].key=node-role.kubernetes.io/master",
+                "--set",
+                "controller.tolerations[1].operator=Exists",
+            ]
+        else:
+            argv += [
+                "--set",
+                "tolerations[0].operator=Exists",
+                "--set",
+                "tolerations[0].effect=NoSchedule",
+            ]
+            if options.get("nfd_enabled"):
+                argv += [
+                    "--set",
+                    "nfd.worker.tolerations[0].operator=Exists",
+                    "--set",
+                    "nfd.worker.tolerations[0].effect=NoSchedule",
+                ]
         if options.get("nfd_enabled"):
             nfd_enabled_value = "false" if (nfd_state is not None and nfd_state.external_nfd) else "true"
             argv += ["--set", f"nfd.enabled={nfd_enabled_value}"]
@@ -256,6 +289,7 @@ class NvidiaProvider:
         runtime_class = options.get("runtime_class_name")
         if runtime_class:
             argv += ["--set", f"runtimeClassName={runtime_class}"]
+        await k8s.recover_pending_helm_release(runner, release, namespace)
         try:
             result = await runner.run(argv, timeout=_APPLY_TIMEOUT_SECONDS)
         except (CommandTimeoutError, TimeoutError) as error:

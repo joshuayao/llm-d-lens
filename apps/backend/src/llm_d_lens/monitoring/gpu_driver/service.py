@@ -212,7 +212,9 @@ _INTEL_DRA_NAMESPACE = "intel-gpu-resource-driver"
 
 def intel_dra_values(mode: object | None) -> str:
     options = dict(getattr(mode, "options", {}) or {})
-    kubelet_plugin: dict[str, Any] = {}
+    kubelet_plugin: dict[str, Any] = {
+        "tolerations": [dict(t) for t in k8s.DAEMONSET_NOSCHEDULE_TOLERATIONS],
+    }
     if "privileged" in options:
         kubelet_plugin["privileged"] = bool(options["privileged"])
     if "health_monitoring_enabled" in options:
@@ -220,9 +222,7 @@ def intel_dra_values(mode: object | None) -> str:
     node_selector = options.get("node_selector")
     if isinstance(node_selector, dict) and node_selector:
         kubelet_plugin["nodeSelector"] = {str(k): str(v) for k, v in node_selector.items()}
-    values: dict[str, Any] = {}
-    if kubelet_plugin:
-        values["kubeletPlugin"] = kubelet_plugin
+    values: dict[str, Any] = {"kubeletPlugin": kubelet_plugin}
     return yaml.safe_dump(values, sort_keys=False)
 
 
@@ -318,8 +318,14 @@ async def _intel_install_driver(access_mode: GpuAccessMode, *, cluster_id: str |
     driver = profile.driver if profile is not None else None
     mode = driver.mode(access_mode) if driver is not None else None
     try:
+        try:
+            await k8s.ensure_cluster_schedulable(runner=k8s.scoped_runner(cluster_id), cluster_id=cluster_id)
+        except k8s.ClusterUnschedulableError as error:
+            raise GpuDriverError(str(error), status_code=422) from error
         await _ensure_intel_gpu_hardware_detected(cluster_id)
         if mode is not None and mode.chart_version and mode.manifest_ref:
+            runner = k8s.scoped_runner(cluster_id)
+            await k8s.recover_pending_helm_release(runner, _INTEL_DRA_RELEASE, _INTEL_DRA_NAMESPACE)
             argv = [
                 "helm",
                 "upgrade",
@@ -329,13 +335,14 @@ async def _intel_install_driver(access_mode: GpuAccessMode, *, cluster_id: str |
                 "--namespace",
                 _INTEL_DRA_NAMESPACE,
                 "--create-namespace",
+                "--cleanup-on-fail",
                 "--version",
                 mode.chart_version,
             ]
             if mode.repo:
                 argv += ["--repo", mode.repo]
             argv += ["--values", "-"]
-            result = await k8s.scoped_runner(cluster_id).run(
+            result = await runner.run(
                 argv,
                 input=intel_dra_values(mode),
                 timeout=_APPLY_TIMEOUT_SECONDS,

@@ -1832,7 +1832,15 @@ def test_nvidia_admin_script_nfd_coexistence_bare_and_standalone(tmp_path):
     res, record, _, merged, _ = _run_nvidia_nfd_remediation_scenario(bare_dir)
     assert res.returncode == 0, res.stderr
     assert (record / "values_count").read_text() == "1"
-    assert merged == {"nfd": {"enabled": True}, "gfd": {"enabled": True}, "runtimeClassName": "nvidia"}
+    assert merged == {
+        "tolerations": [{"operator": "Exists", "effect": "NoSchedule"}],
+        "nfd": {
+            "enabled": True,
+            "worker": {"tolerations": [{"operator": "Exists", "effect": "NoSchedule"}]},
+        },
+        "gfd": {"enabled": True},
+        "runtimeClassName": "nvidia",
+    }
     assert not (record / "rule.yaml").exists()
 
     # (b) Standalone NFD (node-feature-discovery/nfd-master with app=nfd) + CRD
@@ -1893,7 +1901,10 @@ def test_nvidia_admin_script_nfd_coexistence_no_crd_dual_bundled_and_fail_closed
     )
     assert res.returncode == 0, res.stderr
     assert (record / "values_count").read_text() == "1"
-    assert merged["nfd"] == {"enabled": True}
+    assert merged["nfd"] == {
+        "enabled": True,
+        "worker": {"tolerations": [{"operator": "Exists", "effect": "NoSchedule"}]},
+    }
 
     # (e) Scaled-to-0 external ignored + explicit Helm marker overrides name prefix
     prec_dir = tmp_path / "prec"
@@ -3269,3 +3280,247 @@ def test_istioctl_cache_path_hardening_and_backslash_archive_and_wget_https_only
     )
     assert res_wget.returncode == 0, res_wget.stderr
     assert "--https-only" in wget_log.read_text()
+
+
+def test_admin_script_emits_pending_helm_recovery_without_breaking_nfd_or_validation(tmp_path):
+    # 1. NFD-coexistence helm op defines recover_pending_helm_release once and calls it once before helm upgrade
+    plan = _plan(accelerators=[{"vendor": "nvidia", "mode": "plugin", "rbac": ["escalation"]}])
+    generated = _render(plan, ["accelerator.nvidia.plugin.0"])
+    syntax = subprocess.run(["bash", "-n"], input=generated.script, text=True, capture_output=True, check=False)
+    assert syntax.returncode == 0, syntax.stderr
+    assert generated.script.count("recover_pending_helm_release() {") == 1
+    assert generated.script.count("recover_pending_helm_release nvidia-device-plugin kube-system") == 1
+    assert generated.script.index(
+        "recover_pending_helm_release nvidia-device-plugin kube-system"
+    ) < generated.script.index("helm upgrade --install nvidia-device-plugin")
+
+    # 2. Execute generated script with stub helm reporting pending-upgrade -> rolls back before upgrade
+    bindir = _fake_execution_bin(tmp_path / "bin")
+    cmd_log = tmp_path / "helm_cmds.log"
+    record = tmp_path / "record"
+    record.mkdir()
+    marker = tmp_path / "marker.yaml"
+    (bindir / "helm").write_text(
+        f"""#!/usr/bin/env bash
+set -e
+printf "helm %s\\n" "$*" >> {str(cmd_log)!r}
+if [[ "$1" == "status" ]]; then
+  printf 'STATUS: pending-upgrade\\n'
+  exit 0
+fi
+if [[ "$1" == "history" ]]; then
+  printf -- '- revision: 4\\n  status: deployed\\n- revision: 5\\n  status: pending-upgrade\\n'
+  exit 0
+fi
+previous=""
+for argument in "$@"; do
+  if [[ "$previous" == "--values" ]]; then
+    [[ -f "$argument" ]] && printf 'yes' >"$RECORD_DIR/exists"
+    stat -c '%a' "$argument" >"$RECORD_DIR/mode"
+    cp "$argument" "$RECORD_DIR/content"
+    printf '%s' "$argument" >"$RECORD_DIR/path"
+  fi
+  previous="$argument"
+done
+exit 0
+""",
+        encoding="utf-8",
+    )
+    (bindir / "helm").chmod(0o755)
+    script_path = tmp_path / "admin.sh"
+    script_path.write_text(generated.script, encoding="utf-8")
+    res = subprocess.run(
+        ["bash", str(script_path)],
+        env={
+            **os.environ,
+            "PATH": f"{bindir}:{os.environ['PATH']}",
+            "MARKER_CAPTURE": str(marker),
+            "MARKER_STDIN": str(marker),
+            "RECORD_DIR": str(record),
+        },
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
+    assert res.returncode == 0, res.stderr
+    cmds = cmd_log.read_text(encoding="utf-8").splitlines()
+    rb_idx = next(
+        i
+        for i, line in enumerate(cmds)
+        if line == "helm rollback nvidia-device-plugin 4 --namespace kube-system --cleanup-on-fail"
+    )
+    up_idx = next(i for i, line in enumerate(cmds) if line.startswith("helm upgrade --install nvidia-device-plugin"))
+    assert rb_idx < up_idx
+
+    # 3. Validation errors remain strictly enforced
+    bad_subcmd = _custom_operation(
+        "helm.bad_subcmd",
+        apply=OperationApply(kind="helm", argv=("helm", "install", "rel", "chart", "--values", "-"), stdin="a: 1\n"),
+    )
+    with pytest.raises(AdminScriptValidationError):
+        render_admin_operations_script(
+            cluster_id=CLUSTER_ID,
+            plan=_plan(),
+            operations=[bad_subcmd],
+            admin_operation_ids=[bad_subcmd.id],
+        )
+
+    bad_stdin = _custom_operation(
+        "helm.bad_stdin",
+        apply=OperationApply(kind="helm", argv=("helm", "upgrade", "--install", "rel", "chart"), stdin="a: 1\n"),
+    )
+    with pytest.raises(AdminScriptValidationError):
+        render_admin_operations_script(
+            cluster_id=CLUSTER_ID,
+            plan=_plan(),
+            operations=[bad_stdin],
+            admin_operation_ids=[bad_stdin.id],
+        )
+
+    from llm_d_lens.cluster.operations import NfdCoexistence
+
+    bad_nfd_no_stdin = _custom_operation(
+        "helm.bad_nfd_no_stdin",
+        apply=OperationApply(
+            kind="helm",
+            argv=("helm", "upgrade", "--install", "rel", "chart", "--namespace", "ns"),
+            stdin=None,
+            nfd_coexistence=NfdCoexistence(
+                release_name="rel", release_namespace="ns", disable_values={"nfd": {"enabled": False}}
+            ),
+        ),
+    )
+    with pytest.raises(AdminScriptValidationError):
+        render_admin_operations_script(
+            cluster_id=CLUSTER_ID,
+            plan=_plan(),
+            operations=[bad_nfd_no_stdin],
+            admin_operation_ids=[bad_nfd_no_stdin.id],
+        )
+
+    for bad_argv in (
+        ("helm", "upgrade", "--install", "-n", "", "rel", "chart", "--values", "-"),
+        ("helm", "upgrade", "--install", "--", "-bad", "chart", "--values", "-"),
+    ):
+        bad_target = _custom_operation(
+            "helm.bad_target",
+            apply=OperationApply(kind="helm", argv=bad_argv, stdin="a: 1\n"),
+        )
+        with pytest.raises(AdminScriptValidationError):
+            render_admin_operations_script(
+                cluster_id=CLUSTER_ID,
+                plan=_plan(),
+                operations=[bad_target],
+                admin_operation_ids=[bad_target.id],
+            )
+
+
+def test_admin_script_schedulability_gate_gating_and_disk_pressure_diagnostics(tmp_path):
+    import os
+    import shlex
+    import subprocess
+
+    # 1. Manifest-only operation without rollout/helm/gateway-programmed/driver-status waits omits gate.
+    ns_only = _custom_operation(
+        "ns.only",
+        apply=OperationApply(
+            kind="manifests",
+            manifests=({"apiVersion": "v1", "kind": "Namespace", "metadata": {"name": "demo-ns"}},),
+        ),
+    )
+    ns_script = render_admin_operations_script(
+        cluster_id=CLUSTER_ID,
+        plan=_plan(),
+        operations=[ns_only],
+        admin_operation_ids=[ns_only.id],
+    ).script
+    assert "check_cluster_schedulability" not in ns_script
+
+    # 2. Helm / istioctl / rollout / gateway-programmed / driver-status operations emit and invoke the gate.
+    helm_op = _custom_operation(
+        "helm.gated",
+        apply=OperationApply(
+            kind="helm",
+            argv=("helm", "upgrade", "--install", "rel", "chart", "--namespace", "ns", "--values", "-"),
+            stdin="replicas: 1\n",
+        ),
+    )
+    rollout_op = _custom_operation(
+        "rollout.gated",
+        apply=OperationApply(
+            kind="manifests",
+            manifests=({"apiVersion": "v1", "kind": "Namespace", "metadata": {"name": "demo-ns"}},),
+            wait=(OperationWait(kind="rollout", target="deployment/app", namespace="demo-ns", timeout_seconds=30),),
+        ),
+    )
+    for gated_op in (helm_op, rollout_op):
+        script = render_admin_operations_script(
+            cluster_id=CLUSTER_ID,
+            plan=_plan(),
+            operations=[gated_op],
+            admin_operation_ids=[gated_op.id],
+        ).script
+        assert "jq" not in script and "python3" not in script and "python " not in script
+        assert "check_cluster_schedulability() {" in script
+        assert "\ncheck_cluster_schedulability\n" in script
+        assert subprocess.run(["bash", "-n", "-"], input=script, text=True, check=False).returncode == 0
+
+    # 3. Runtime fail-fast when 0/1 healthy nodes remain due to DiskPressure (with nodefs/imagefs + evictionHard),
+    # and warn-and-continue when 1/2 healthy nodes remain.
+    gated_script = render_admin_operations_script(
+        cluster_id=CLUSTER_ID,
+        plan=_plan(),
+        operations=[helm_op],
+        admin_operation_ids=[helm_op.id],
+    ).script
+
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    helm_log = tmp_path / "helm.log"
+    (bin_dir / "helm").write_text(
+        f"#!/usr/bin/env bash\nprintf '%s\\n' \"$*\" >> {shlex.quote(str(helm_log))}\nexit 0\n",
+        encoding="utf-8",
+    )
+    (bin_dir / "helm").chmod(0o755)
+    (bin_dir / "kubectl").write_text(
+        "#!/usr/bin/env bash\n"
+        'if [[ "$1" == "get" && "$2" == "nodes" ]]; then\n'
+        '  if [[ "${MOCK_NODES_MODE:-unhealthy}" == "unhealthy" ]]; then\n'
+        '    printf "node-a\\tfalse\\tTrue\\tTrue\\tFalse\\tFalse\\tFalse\\tnode.kubernetes.io/disk-pressure=:NoSchedule;\\n"\n'
+        "  else\n"
+        '    printf "node-a\\tfalse\\tTrue\\tTrue\\tFalse\\tFalse\\tFalse\\tnode.kubernetes.io/disk-pressure=:NoSchedule;\\n"\n'
+        '    printf "node-b\\tfalse\\tTrue\\tFalse\\tFalse\\tFalse\\tFalse\\t\\n"\n'
+        "  fi\n"
+        "  exit 0\n"
+        "fi\n"
+        'if [[ "$1" == "get" && "$2" == "--raw" && "$3" == *"/proxy/stats/summary" ]]; then\n'
+        '  printf \'%s\\n\' \'{"node":{"fs":{"availableBytes":1073741824,"capacityBytes":10737418240},"runtime":{"imageFs":{"availableBytes":2147483648,"capacityBytes":10737418240}}}}\'\n'
+        "  exit 0\n"
+        "fi\n"
+        'if [[ "$1" == "get" && "$2" == "--raw" && "$3" == *"/proxy/configz" ]]; then\n'
+        '  printf \'%s\\n\' \'{"kubeletconfig":{"evictionHard":{"nodefs.available":"10%","imagefs.available":"15%"}}}\'\n'
+        "  exit 0\n"
+        "fi\n"
+        "exit 0\n",
+        encoding="utf-8",
+    )
+    (bin_dir / "kubectl").chmod(0o755)
+
+    env_fail = {**os.environ, "PATH": f"{bin_dir}:{os.environ.get('PATH', '')}", "MOCK_NODES_MODE": "unhealthy"}
+    fail_run = subprocess.run(
+        ["bash", "-s"], input=gated_script, text=True, capture_output=True, env=env_fail, check=False
+    )
+    assert fail_run.returncode != 0
+    assert "0/1 schedulable healthy nodes" in fail_run.stderr
+    assert "DiskPressure=True" in fail_run.stderr
+    assert "nodefs: 1.0/10.0 GiB (10.0% free)" in fail_run.stderr
+    assert "evictionHard: nodefs.available=10%" in fail_run.stderr
+    assert not helm_log.exists()
+
+    env_partial = {**os.environ, "PATH": f"{bin_dir}:{os.environ.get('PATH', '')}", "MOCK_NODES_MODE": "partial"}
+    partial_run = subprocess.run(
+        ["bash", "-s"], input=gated_script, text=True, capture_output=True, env=env_partial, check=False
+    )
+    assert partial_run.returncode == 0, partial_run.stderr
+    assert "Warning: 1/2 schedulable healthy nodes" in partial_run.stderr
+    assert "upgrade --install rel chart" in helm_log.read_text(encoding="utf-8")

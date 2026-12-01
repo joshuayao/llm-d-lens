@@ -531,6 +531,12 @@ class NvidiaGpuProvider:
             r"nodeSelector.feature\.node\.kubernetes\.io/pci-10de\.present=true",
         ]
         argv += ["--set", f"runtimeClassName={_runtime_class_name()}"]
+        argv += [
+            "--set",
+            "tolerations[0].operator=Exists",
+            "--set",
+            "tolerations[0].effect=NoSchedule",
+        ]
         argv += ["--namespace", request.namespace, "--create-namespace"]
         return argv
 
@@ -705,6 +711,7 @@ class NvidiaGpuProvider:
             },
             "nodeSelector": _node_label_selector(),
             "runtimeClassName": _runtime_class_name(),
+            "tolerations": [dict(t) for t in k8s.DAEMONSET_NOSCHEDULE_TOLERATIONS],
         }
         values_yaml = yaml.safe_dump(values_dict, sort_keys=False).rstrip()
         dashboard_json = json.dumps(dashboard_manifest(mon_ns))
@@ -744,6 +751,10 @@ class NvidiaGpuProvider:
             'TMP_DIR="$(mktemp -d)"',
             "trap 'rm -rf -- \"$TMP_DIR\"' EXIT",
             "",
+            *k8s.render_helm_pending_recovery_function(),
+            "",
+            *k8s.render_node_schedulability_preflight_function(),
+            "",
             f"DS_LIST=\"$(kubectl get daemonset --all-namespaces -o jsonpath='{ds_jsonpath}')\"",
             (
                 'EXISTING_DS="$(printf \'%s\\n\' "$DS_LIST" '
@@ -773,11 +784,14 @@ class NvidiaGpuProvider:
             '  cat <<\'LENS_DCGM_VALUES\' | sed "s/[\'\\"]*__SM_ENABLED__[\'\\"]*/${SM_ENABLED}/" >"$VALUES_FILE"',
             values_yaml,
             "LENS_DCGM_VALUES",
+            "  check_cluster_schedulability",
+            '  recover_pending_helm_release "$RELEASE_NAME" "$TARGET_NS"',
             '  helm upgrade --install "$RELEASE_NAME" "$CHART_NAME" \\',
             '    --repo "$CHART_REPO" \\',
             '    --version "$CHART_VERSION" \\',
             '    --namespace "$TARGET_NS" \\',
             "    --create-namespace \\",
+            "    --cleanup-on-fail \\",
             '    --values "$VALUES_FILE" \\',
             "    --wait \\",
             "    --timeout 5m",

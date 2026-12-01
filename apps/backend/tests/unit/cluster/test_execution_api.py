@@ -1172,10 +1172,12 @@ def test_executor_helm_and_command_use_exact_argv_and_stdin():
     asyncio.run(execution.execute_user_operation(cluster.id, helm, runner=runner))
     asyncio.run(execution.execute_user_operation(cluster.id, command, runner=runner))
 
-    assert runner.calls[0]["argv"] == helm.apply.argv
-    assert runner.calls[0]["input"] == "replicas: 1\n"
-    assert runner.calls[1]["argv"] == command.apply.argv
-    assert runner.calls[1]["input"] == "ignored"
+    assert runner.calls[0]["argv"] == ("kubectl", "get", "nodes", "-o", "json")
+    assert runner.calls[1]["argv"] == ("helm", "status", "release", "--namespace", "default", "-o", "json")
+    assert runner.calls[2]["argv"] == helm.apply.argv
+    assert runner.calls[2]["input"] == "replicas: 1\n"
+    assert runner.calls[3]["argv"] == command.apply.argv
+    assert runner.calls[3]["input"] == "ignored"
 
 
 def test_execute_requires_token_after_admin_handoff_and_preserves_ledger(monkeypatch):
@@ -3724,8 +3726,9 @@ def test_executor_istio_provider_resolves_istioctl_in_worker_thread_and_executes
 
     assert resolver_calls == [(expected_version, resolver_calls[0][1])]
     assert resolver_calls[0][1] != main_thread
-    assert len(runner.calls) == 2
-    install_call, rollout_call = runner.calls
+    assert len(runner.calls) == 3
+    nodes_call, install_call, rollout_call = runner.calls
+    assert nodes_call["argv"] == ("kubectl", "get", "nodes", "-o", "json")
     assert install_call["argv"] == (str(resolved_bin), *provider_op.apply.argv[1:])
     assert install_call["timeout"] == 900
     assert rollout_call["argv"][:4] == ("kubectl", "rollout", "status", "deployment/istiod")
@@ -3743,7 +3746,7 @@ def test_executor_istio_provider_resolves_istioctl_in_worker_thread_and_executes
     )
     override_runner = _OperationRunner()
     asyncio.run(execution.execute_user_operation(cluster.id, override_op, runner=override_runner))
-    assert override_runner.calls[0]["timeout"] == 120
+    assert override_runner.calls[1]["timeout"] == 120
 
     # Patching gateway_providers.ensure_istioctl directly also works when execution.ensure_istioctl is default.
     monkeypatch.setattr(execution, "ensure_istioctl", execution._DEFAULT_ENSURE_ISTIOCTL)
@@ -3759,7 +3762,7 @@ def test_executor_istio_provider_resolves_istioctl_in_worker_thread_and_executes
     seam_runner = _OperationRunner()
     asyncio.run(execution.execute_user_operation(cluster.id, provider_op, runner=seam_runner))
     assert gw_calls == [expected_version]
-    assert seam_runner.calls[0]["argv"][0] == str(gw_bin)
+    assert seam_runner.calls[1]["argv"][0] == str(gw_bin)
 
     # Full /operations/gateway.provider.0/execute API happy path.
     api_cluster = _cluster("istio-provider-api")
@@ -3780,8 +3783,9 @@ def test_executor_istio_provider_resolves_istioctl_in_worker_thread_and_executes
         )
         assert resp.status_code == 200, resp.text
         assert resp.json()["status"] == "user_done"
-        assert api_runner.calls[0]["argv"][0] == str(gw_bin)
-        assert api_runner.calls[0]["timeout"] == 900
+        assert api_runner.calls[0]["argv"] == ("kubectl", "get", "nodes", "-o", "json")
+        assert api_runner.calls[1]["argv"][0] == str(gw_bin)
+        assert api_runner.calls[1]["timeout"] == 900
 
 
 def test_executor_tool_validation_fails_closed_without_invoking_resolver_or_runner(monkeypatch):
@@ -4170,9 +4174,13 @@ async def test_execute_user_operation_nfd_coexistence_scenarios():
     bare_runner = _NfdExecRunner()
     await execution.execute_user_operation(cluster.id, nvidia_op, runner=bare_runner)
     assert not any(call["argv"][:2] == ("kubectl", "apply") for call in bare_runner.calls)
-    bare_helm = next(call for call in bare_runner.calls if call["argv"][0] == "helm")
+    bare_helm = next(call for call in bare_runner.calls if call["argv"][:3] == ("helm", "upgrade", "--install"))
     assert yaml.safe_load(bare_helm["input"]) == {
-        "nfd": {"enabled": True},
+        "tolerations": [{"operator": "Exists", "effect": "NoSchedule"}],
+        "nfd": {
+            "enabled": True,
+            "worker": {"tolerations": [{"operator": "Exists", "effect": "NoSchedule"}]},
+        },
         "gfd": {"enabled": True},
         "runtimeClassName": "nvidia",
     }
@@ -4187,9 +4195,13 @@ async def test_execute_user_operation_nfd_coexistence_scenarios():
     apply_calls = [call for call in ext_runner.calls if call["argv"][:2] == ("kubectl", "apply")]
     assert len(apply_calls) == 1
     assert "lens-nvidia-pci-present" in (apply_calls[0]["input"] or "")
-    ext_helm = next(call for call in ext_runner.calls if call["argv"][0] == "helm")
+    ext_helm = next(call for call in ext_runner.calls if call["argv"][:3] == ("helm", "upgrade", "--install"))
     assert yaml.safe_load(ext_helm["input"]) == {
-        "nfd": {"enabled": False},
+        "tolerations": [{"operator": "Exists", "effect": "NoSchedule"}],
+        "nfd": {
+            "enabled": False,
+            "worker": {"tolerations": [{"operator": "Exists", "effect": "NoSchedule"}]},
+        },
         "gfd": {"enabled": True},
         "runtimeClassName": "nvidia",
     }
@@ -4215,8 +4227,11 @@ async def test_execute_user_operation_nfd_coexistence_scenarios():
     )
     await execution.execute_user_operation(cluster.id, nvidia_op, runner=dual_runner)
     assert any(call["argv"][:2] == ("kubectl", "apply") for call in dual_runner.calls)
-    dual_helm = next(call for call in dual_runner.calls if call["argv"][0] == "helm")
-    assert yaml.safe_load(dual_helm["input"])["nfd"] == {"enabled": False}
+    dual_helm = next(call for call in dual_runner.calls if call["argv"][:3] == ("helm", "upgrade", "--install"))
+    assert yaml.safe_load(dual_helm["input"])["nfd"] == {
+        "enabled": False,
+        "worker": {"tolerations": [{"operator": "Exists", "effect": "NoSchedule"}]},
+    }
 
     # (d) Bundled-only NFD with ready plugin DaemonSet skips cleanly; unready keeps nfd.enabled: true.
     bundled_ready_runner = _NfdExecRunner(
@@ -4251,8 +4266,13 @@ async def test_execute_user_operation_nfd_coexistence_scenarios():
         ],
     )
     await execution.execute_user_operation(cluster.id, nvidia_op, runner=bundled_unready_runner)
-    bundled_helm = next(call for call in bundled_unready_runner.calls if call["argv"][0] == "helm")
-    assert yaml.safe_load(bundled_helm["input"])["nfd"] == {"enabled": True}
+    bundled_helm = next(
+        call for call in bundled_unready_runner.calls if call["argv"][:3] == ("helm", "upgrade", "--install")
+    )
+    assert yaml.safe_load(bundled_helm["input"])["nfd"] == {
+        "enabled": True,
+        "worker": {"tolerations": [{"operator": "Exists", "effect": "NoSchedule"}]},
+    }
 
     # (e) 403 Forbidden during NFD scan fails closed as OperationPermissionError.
     forbidden_runner = _NfdExecRunner(
@@ -4262,3 +4282,276 @@ async def test_execute_user_operation_nfd_coexistence_scenarios():
     )
     with pytest.raises(execution.OperationPermissionError):
         await execution.execute_user_operation(cluster.id, nvidia_op, runner=forbidden_runner)
+
+
+@pytest.mark.asyncio
+async def test_extract_helm_upgrade_target_and_recover_pending_helm_release():
+    from llm_d_lens.infrastructure.kubernetes import extract_helm_upgrade_target, recover_pending_helm_release
+
+    assert extract_helm_upgrade_target(["helm", "upgrade", "--install", "rel", "chart"]) == ("rel", "default")
+    assert extract_helm_upgrade_target(
+        ["helm", "upgrade", "--install", "-n", "ns1", "--values", "v.yaml", "rel", "chart"]
+    ) == ("rel", "ns1")
+    assert extract_helm_upgrade_target(
+        ["helm", "upgrade", "--install", "--namespace=ns2", "--version", "1.0.0", "rel", "chart"]
+    ) == ("rel", "ns2")
+    assert extract_helm_upgrade_target(["helm", "upgrade", "--install", "-n=ns3", "rel", "chart"]) == ("rel", "ns3")
+    assert extract_helm_upgrade_target(
+        ["helm", "upgrade", "--install", "--kube-tls-server-name", "api.internal", "rel", "chart"]
+    ) == ("rel", "default")
+    assert extract_helm_upgrade_target(["helm", "upgrade", "--install", "--", "rel", "chart"]) == ("rel", "default")
+    assert extract_helm_upgrade_target(["helm", "install", "rel", "chart"]) is None
+    assert extract_helm_upgrade_target(["helm", "upgrade", "rel", "chart"]) is None
+    assert extract_helm_upgrade_target(["helm", "upgrade", "--install", "--namespace", "ns1"]) is None
+    assert extract_helm_upgrade_target(["helm", "upgrade", "--install", "-n", "", "rel", "chart"]) is None
+    assert extract_helm_upgrade_target(["helm", "upgrade", "--install", "--namespace=", "rel", "chart"]) is None
+    assert extract_helm_upgrade_target(["helm", "upgrade", "--install", "-n", "   ", "rel", "chart"]) is None
+    assert extract_helm_upgrade_target(["helm", "upgrade", "--install", "-n=--bad", "rel", "chart"]) is None
+    assert extract_helm_upgrade_target(["helm", "upgrade", "--install", "--", "-bad", "chart"]) is None
+    assert extract_helm_upgrade_target(["helm", "upgrade", "--install", "rel,extra", "chart"]) is None
+
+    class _HelmStubRunner:
+        def __init__(
+            self,
+            *,
+            status_rc: int = 0,
+            status_stdout: str = "",
+            history_rc: int = 0,
+            history_stdout: str | None = None,
+            history: list[dict] | None = None,
+            rollback_rc: int = 0,
+            uninstall_rc: int = 0,
+        ) -> None:
+            self.status_rc = status_rc
+            self.status_stdout = status_stdout
+            self.history_rc = history_rc
+            self.history_stdout = history_stdout
+            self.history = history if history is not None else []
+            self.rollback_rc = rollback_rc
+            self.uninstall_rc = uninstall_rc
+            self.calls: list[list[str]] = []
+
+        async def run(self, argv, *, input=None, timeout=None, **_kwargs):  # noqa: A002
+            del input, timeout
+            self.calls.append(list(argv))
+            if argv[:2] == ["helm", "status"]:
+                return CommandResult(tuple(argv), self.status_rc, self.status_stdout, "")
+            if argv[:2] == ["helm", "history"]:
+                body = self.history_stdout if self.history_stdout is not None else json.dumps(self.history)
+                return CommandResult(tuple(argv), self.history_rc, body, "")
+            if argv[:2] == ["helm", "rollback"]:
+                return CommandResult(tuple(argv), self.rollback_rc, "", "")
+            if argv[:2] == ["helm", "uninstall"]:
+                return CommandResult(tuple(argv), self.uninstall_rc, "", "")
+            return CommandResult(tuple(argv), 0, "", "")
+
+    # Invalid / empty release or namespace never invokes helm or kubectl
+    invalid_runner = _HelmStubRunner(status_stdout=json.dumps({"info": {"status": "pending-install"}}))
+    for bad_rel, bad_ns in (
+        ("", "ns"),
+        ("-A", "ns"),
+        ("rel,extra", "ns"),
+        ("rel", ""),
+        ("rel", "   "),
+        ("rel", "Bad_NS"),
+    ):
+        assert await recover_pending_helm_release(invalid_runner, bad_rel, bad_ns) is None
+    assert invalid_runner.calls == []
+
+    # Healthy / absent / invalid JSON -> None
+    assert await recover_pending_helm_release(_HelmStubRunner(status_rc=1), "rel", "ns") is None
+    assert await recover_pending_helm_release(_HelmStubRunner(status_stdout="not-json"), "rel", "ns") is None
+    assert (
+        await recover_pending_helm_release(
+            _HelmStubRunner(status_stdout=json.dumps({"info": {"status": "deployed"}})), "rel", "ns"
+        )
+        is None
+    )
+
+    # pending-upgrade with deployed history -> rolls back to highest deployed revision
+    rb_runner = _HelmStubRunner(
+        status_stdout=json.dumps({"info": {"status": "pending-upgrade"}}),
+        history=[
+            {"revision": 1, "status": "superseded"},
+            {"revision": 2, "status": "deployed"},
+            {"revision": 3, "status": "pending-upgrade"},
+        ],
+    )
+    assert await recover_pending_helm_release(rb_runner, "rel", "ns") == "rolled_back"
+    assert rb_runner.calls[2] == ["helm", "rollback", "rel", "2", "--namespace", "ns", "--cleanup-on-fail"]
+
+    # pending-rollback with superseded fallback -> rolls back to highest superseded revision
+    sup_runner = _HelmStubRunner(
+        status_stdout=json.dumps({"info": {"status": "pending-rollback"}}),
+        history=[{"revision": 1, "status": "superseded"}, {"revision": 2, "status": "pending-rollback"}],
+    )
+    assert await recover_pending_helm_release(sup_runner, "rel", "ns") == "rolled_back"
+    assert sup_runner.calls[2] == ["helm", "rollback", "rel", "1", "--namespace", "ns", "--cleanup-on-fail"]
+
+    # rollback failure -> deletes ONLY pending secrets
+    rb_fail_runner = _HelmStubRunner(
+        status_stdout=json.dumps({"info": {"status": "pending-upgrade"}}),
+        history=[{"revision": 2, "status": "deployed"}],
+        rollback_rc=1,
+    )
+    assert await recover_pending_helm_release(rb_fail_runner, "rel", "ns") == "deleted_pending_secrets"
+    assert rb_fail_runner.calls[3] == [
+        "kubectl",
+        "delete",
+        "secret",
+        "--namespace",
+        "ns",
+        "-l",
+        "owner=helm,name=rel,status in (pending-install,pending-upgrade,pending-rollback)",
+        "--ignore-not-found",
+    ]
+
+    # helm history failure or invalid JSON on pending-upgrade falls back to pending-secret cleanup, NEVER helm uninstall
+    hist_fail_runner = _HelmStubRunner(
+        status_stdout=json.dumps({"info": {"status": "pending-upgrade"}}),
+        history_rc=1,
+    )
+    assert await recover_pending_helm_release(hist_fail_runner, "rel", "ns") == "deleted_pending_secrets"
+    assert not any(cmd[:2] == ["helm", "uninstall"] for cmd in hist_fail_runner.calls)
+    assert hist_fail_runner.calls[2][0] == "kubectl"
+
+    hist_bad_json_runner = _HelmStubRunner(
+        status_stdout=json.dumps({"info": {"status": "pending-rollback"}}),
+        history_stdout="{not-json",
+    )
+    assert await recover_pending_helm_release(hist_bad_json_runner, "rel", "ns") == "deleted_pending_secrets"
+    assert not any(cmd[:2] == ["helm", "uninstall"] for cmd in hist_bad_json_runner.calls)
+
+    # pending-upgrade with no prior deployed/superseded revision -> uninstalls
+    empty_hist_runner = _HelmStubRunner(
+        status_stdout=json.dumps({"info": {"status": "pending-upgrade"}}),
+        history=[{"revision": 1, "status": "pending-upgrade"}],
+    )
+    assert await recover_pending_helm_release(empty_hist_runner, "rel", "ns") == "uninstalled"
+    assert empty_hist_runner.calls[2] == ["helm", "uninstall", "rel", "--namespace", "ns"]
+
+    # pending-install -> uninstalls, or deletes ONLY pending secrets on uninstall failure
+    pi_runner = _HelmStubRunner(status_stdout=json.dumps({"info": {"status": "pending-install"}}))
+    assert await recover_pending_helm_release(pi_runner, "rel", "ns") == "uninstalled"
+    assert pi_runner.calls[1] == ["helm", "uninstall", "rel", "--namespace", "ns"]
+
+    pi_fail_runner = _HelmStubRunner(status_stdout=json.dumps({"info": {"status": "pending-install"}}), uninstall_rc=1)
+    assert await recover_pending_helm_release(pi_fail_runner, "rel", "ns") == "deleted_pending_secrets"
+    assert pi_fail_runner.calls[2] == [
+        "kubectl",
+        "delete",
+        "secret",
+        "--namespace",
+        "ns",
+        "-l",
+        "owner=helm,name=rel,status in (pending-install,pending-upgrade,pending-rollback)",
+        "--ignore-not-found",
+    ]
+
+    # Integration with execute_user_operation for both kind="helm" and kind="command"
+    cluster = _cluster("exec-helm-recovery")
+    for kind in ("helm", "command"):
+        op_runner = _HelmStubRunner(
+            status_stdout=json.dumps({"info": {"status": "pending-upgrade"}}),
+            history=[{"revision": 4, "status": "deployed"}],
+        )
+        op = _custom_operation(
+            f"{kind}.recovery",
+            apply=OperationApply(
+                kind=kind,
+                argv=("helm", "upgrade", "--install", "rel", "chart", "--namespace", "ns", "--values", "-"),
+                stdin="replicas: 1\n",
+            ),
+        )
+        await execution.execute_user_operation(cluster.id, op, runner=op_runner)
+        rb_idx = next(i for i, cmd in enumerate(op_runner.calls) if cmd[:2] == ["helm", "rollback"])
+        up_idx = next(i for i, cmd in enumerate(op_runner.calls) if cmd[:3] == ["helm", "upgrade", "--install"])
+        assert rb_idx < up_idx
+
+
+@pytest.mark.asyncio
+async def test_execute_user_operation_fails_fast_422_when_cluster_unschedulable(monkeypatch):
+    monkeypatch.setattr(execution, "ensure_istioctl", lambda _v: "/usr/local/bin/istioctl")
+
+    unhealthy_nodes = {
+        "items": [
+            {
+                "metadata": {"name": "worker-1"},
+                "spec": {"taints": [{"key": "node.kubernetes.io/disk-pressure", "effect": "NoSchedule"}]},
+                "status": {
+                    "conditions": [
+                        {"type": "Ready", "status": "True"},
+                        {"type": "DiskPressure", "status": "True"},
+                    ]
+                },
+            }
+        ]
+    }
+
+    class _UnschedulableRunner:
+        def __init__(self) -> None:
+            self.calls: list[tuple[str, ...]] = []
+
+        async def run(self, argv, **_kwargs):
+            self.calls.append(tuple(argv))
+            if tuple(argv) == ("kubectl", "get", "nodes", "-o", "json"):
+                return CommandResult(tuple(argv), 0, json.dumps(unhealthy_nodes), "")
+            if "--raw" in argv and "/proxy/stats/summary" in argv[-1]:
+                return CommandResult(
+                    tuple(argv),
+                    0,
+                    json.dumps(
+                        {
+                            "node": {
+                                "fs": {"availableBytes": 536870912, "capacityBytes": 10737418240},
+                            }
+                        }
+                    ),
+                    "",
+                )
+            if "--raw" in argv and "/proxy/configz" in argv[-1]:
+                return CommandResult(
+                    tuple(argv),
+                    0,
+                    json.dumps({"kubeletconfig": {"evictionHard": {"nodefs.available": "10%"}}}),
+                    "",
+                )
+            raise AssertionError(f"unexpected execution after schedulability gate: {argv}")
+
+    cluster = _cluster("exec-unschedulable")
+    for op in (
+        _custom_operation(
+            "helm.blocked",
+            apply=OperationApply(
+                kind="helm",
+                argv=("helm", "upgrade", "--install", "rel", "chart", "--namespace", "ns", "--values", "-"),
+                stdin="a: 1\n",
+            ),
+        ),
+        _custom_operation(
+            "cmd.helm.blocked",
+            apply=OperationApply(
+                kind="command",
+                argv=("helm", "upgrade", "--install", "rel", "chart", "--namespace", "ns", "--values", "-"),
+                stdin="a: 1\n",
+            ),
+        ),
+        _custom_operation(
+            "istio.blocked",
+            apply=OperationApply(
+                kind="command",
+                argv=("istioctl", "install", "-y"),
+                tool="istioctl",
+                tool_version="1.29.4",
+            ),
+        ),
+    ):
+        runner = _UnschedulableRunner()
+        with pytest.raises(execution.OperationExecutionError) as exc:
+            await execution.execute_user_operation(cluster.id, op, runner=runner)
+        assert exc.value.status_code == 422
+        assert exc.value.code == "cluster_unschedulable"
+        assert exc.value.operation_id == op.id
+        assert "0/1 schedulable healthy nodes" in exc.value.message
+        assert "DiskPressure=True" in exc.value.message
+        assert not any(cmd[0] in {"helm", "istioctl"} for cmd in runner.calls)

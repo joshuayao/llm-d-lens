@@ -505,6 +505,90 @@ def test_render_node_inotify_daemonset_sets_limit():
     assert doc["metadata"]["namespace"] == "lens-gateway"
     spec = doc["spec"]["template"]["spec"]
     assert spec["hostPID"] is True
+    assert spec["tolerations"] == [{"operator": "Exists", "effect": "NoSchedule"}]
     container = spec["containers"][0]
     assert container["securityContext"]["privileged"] is True
     assert "fs.inotify.max_user_instances=4096" in container["command"][-1]
+
+
+def test_gateway_provider_specs_and_envoy_values_include_control_plane_tolerations():
+    from llm_d_lens.model_service.gateway_providers import ENVOY_AI_GATEWAY_VALUES
+
+    istio_cmd = PROVIDER_SPECS["istio"].install_commands[0]
+    assert "values.pilot.tolerations[0].key=node-role.kubernetes.io/control-plane" in istio_cmd
+    assert "values.pilot.tolerations[0].operator=Exists" in istio_cmd
+    assert "values.pilot.tolerations[1].key=node-role.kubernetes.io/master" in istio_cmd
+    assert "values.pilot.tolerations[1].operator=Exists" in istio_cmd
+
+    envoy_values = yaml.safe_load(ENVOY_AI_GATEWAY_VALUES.read_text(encoding="utf-8"))
+    expected = [
+        {"key": "node-role.kubernetes.io/control-plane", "operator": "Exists"},
+        {"key": "node-role.kubernetes.io/master", "operator": "Exists"},
+    ]
+    assert envoy_values["deployment"]["pod"]["tolerations"] == expected
+    assert envoy_values["certgen"]["job"]["tolerations"] == expected
+
+
+def test_render_inference_gateway_wires_tolerations_and_strips_kubelet_conditions():
+    input_tolerations = [
+        {"key": "node-role.kubernetes.io/control-plane", "operator": "Exists"},
+        {"key": "nvidia.com/gpu", "operator": "Equal", "value": "present", "effect": "NoSchedule"},
+        {"key": "node.kubernetes.io/disk-pressure", "operator": "Exists", "effect": "NoSchedule"},
+    ]
+    expected_tolerations = [
+        {"key": "node-role.kubernetes.io/control-plane", "operator": "Exists"},
+        {"key": "nvidia.com/gpu", "operator": "Equal", "value": "present", "effect": "NoSchedule"},
+    ]
+
+    # EnvoyProxy emitted even when service_type is None (omitting envoyService)
+    envoy_docs = _docs(
+        render_inference_gateway(
+            namespace="lens-gateway",
+            gateway_name="lens-inference-gateway",
+            provider="envoy-ai-gateway",
+            tolerations=input_tolerations,
+        )
+    )
+    envoy_proxy = next(doc for doc in envoy_docs if doc["kind"] == "EnvoyProxy")
+    k8s_cfg = envoy_proxy["spec"]["provider"]["kubernetes"]
+    assert "envoyService" not in k8s_cfg
+    assert k8s_cfg["envoyDeployment"]["pod"]["tolerations"] == expected_tolerations
+
+    # Istio ConfigMap emitted with data.deployment even when service_type is None
+    istio_docs = _docs(
+        render_inference_gateway(
+            namespace="lens-gateway",
+            gateway_name="lens-inference-gateway",
+            provider="istio",
+            tolerations=input_tolerations,
+        )
+    )
+    istio_cm = next(doc for doc in istio_docs if doc["kind"] == "ConfigMap")
+    assert "service" not in istio_cm["data"]
+    assert yaml.safe_load(istio_cm["data"]["deployment"]) == {
+        "spec": {"template": {"spec": {"tolerations": expected_tolerations}}}
+    }
+
+    # AgentgatewayParameters emitted with spec.deployment even when service_type is None
+    agw_docs = _docs(
+        render_inference_gateway(
+            namespace="lens-gateway",
+            gateway_name="lens-inference-gateway",
+            provider="agentgateway",
+            tolerations=input_tolerations,
+        )
+    )
+    agw_params = next(doc for doc in agw_docs if doc["kind"] == "AgentgatewayParameters")
+    assert "service" not in agw_params["spec"]
+    assert agw_params["spec"]["deployment"] == {"spec": {"template": {"spec": {"tolerations": expected_tolerations}}}}
+
+    # When only kubelet condition taints are passed and service_type is None, no parameter resource is emitted
+    condition_only = _docs(
+        render_inference_gateway(
+            namespace="lens-gateway",
+            gateway_name="lens-inference-gateway",
+            provider="envoy-ai-gateway",
+            tolerations=[{"key": "node.kubernetes.io/memory-pressure", "operator": "Exists", "effect": "NoSchedule"}],
+        )
+    )
+    assert all(doc["kind"] != "EnvoyProxy" for doc in condition_only)

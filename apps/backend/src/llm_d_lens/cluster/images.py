@@ -21,7 +21,7 @@ from typing import Any
 
 from llm_d_lens.cluster.registry import validate_container_image_ref
 from llm_d_lens.hardware.resolver import resolve_by_accelerator_key
-from llm_d_lens.infrastructure.kubernetes import scoped_runner
+from llm_d_lens.infrastructure.kubernetes import DAEMONSET_NOSCHEDULE_TOLERATIONS, scoped_runner
 from llm_d_lens.versions import (
     inference_payload_processor_image,
     router_epp_image,
@@ -140,7 +140,7 @@ def render_image_puller_daemonset(images: list[str], *, namespace: str, name: st
                 "metadata": {"labels": {"app": name}},
                 "spec": {
                     "hostPID": True,
-                    "tolerations": [{"operator": "Exists"}],
+                    "tolerations": [dict(t) for t in DAEMONSET_NOSCHEDULE_TOLERATIONS],
                     "containers": containers,
                 },
             },

@@ -7,6 +7,14 @@ from typing import Any
 from llm_d_lens.configuration.disaggregated_set import resource_requests, workload_pods
 from llm_d_lens.deploy.slice_capacity import _quantity_map
 from llm_d_lens.deploy.slice_capacity import slice_capacity as slice_capacity
+from llm_d_lens.infrastructure.kubernetes import extract_node_conditions, extract_node_taints
+
+_PRESSURE_LABELS = (
+    ("diskPressure", "DiskPressure"),
+    ("memoryPressure", "MemoryPressure"),
+    ("pidPressure", "PIDPressure"),
+    ("networkUnavailable", "NetworkUnavailable"),
+)
 
 
 def max_feasible_slices(capacity: dict[str, Any], policy: dict | None) -> int | None:
@@ -42,19 +50,10 @@ def _expression_matches(expression: dict, labels: dict) -> bool:
     raise ValueError(f"Unsupported node affinity operator: {operator}")
 
 
-def node_matches(pod: dict, node: dict) -> bool:
-    metadata, spec = node.get("metadata", {}), node.get("spec", {})
-    labels = metadata.get("labels", {})
-    if spec.get("unschedulable") or not any(
-        condition.get("type") == "Ready" and condition.get("status") == "True"
-        for condition in node.get("status", {}).get("conditions", [])
-    ):
-        return False
-    if pod.get("nodeName") and pod["nodeName"] != metadata.get("name"):
-        return False
-    if any(labels.get(key) != value for key, value in pod.get("nodeSelector", {}).items()):
-        return False
-    for taint in spec.get("taints", []):
+def _untolerated_blocking_taints(pod: dict, node: dict) -> list[dict[str, str]]:
+    untolerated: list[dict[str, str]] = []
+    tolerations = pod.get("tolerations", [])
+    for taint in extract_node_taints(node):
         if taint.get("effect") not in {"NoSchedule", "NoExecute"}:
             continue
         if not any(
@@ -66,9 +65,44 @@ def node_matches(pod: dict, node: dict) -> bool:
                 and toleration.get("key") == taint.get("key")
                 and toleration.get("value", "") == taint.get("value", "")
             )
-            for toleration in pod.get("tolerations", [])
+            for toleration in tolerations
         ):
-            return False
+            untolerated.append(taint)
+    return untolerated
+
+
+def _node_blocker_details(pod: dict, nodes: list[dict]) -> list[str]:
+    details: list[str] = []
+    for index, node in enumerate(nodes):
+        name = str((node.get("metadata") or {}).get("name") or f"node-{index}")
+        conds = extract_node_conditions(node)
+        reasons: list[str] = []
+        if not conds["ready"]:
+            reasons.append("NotReady")
+        if conds["unschedulable"]:
+            reasons.append("cordoned")
+        for field_name, cond_label in _PRESSURE_LABELS:
+            if conds[field_name]:
+                reasons.append(f"{cond_label}=True")
+        for taint in _untolerated_blocking_taints(pod, node):
+            reasons.append(f"untolerated taint {taint['key']}:{taint['effect']}")
+        if reasons:
+            details.append(f"{name}: {', '.join(reasons)}")
+    return details
+
+
+def node_matches(pod: dict, node: dict) -> bool:
+    metadata = node.get("metadata", {})
+    labels = metadata.get("labels", {})
+    conds = extract_node_conditions(node)
+    if conds["unschedulable"] or not conds["ready"] or any(conds[field_name] for field_name, _ in _PRESSURE_LABELS):
+        return False
+    if pod.get("nodeName") and pod["nodeName"] != metadata.get("name"):
+        return False
+    if any(labels.get(key) != value for key, value in pod.get("nodeSelector", {}).items()):
+        return False
+    if _untolerated_blocking_taints(pod, node):
+        return False
     required = pod.get("affinity", {}).get("nodeAffinity", {}).get("requiredDuringSchedulingIgnoredDuringExecution")
     if required is not None:
         return any(
@@ -192,13 +226,19 @@ def placement_preflight(
                 eligible.append(name)
         candidates.append(eligible)
         if not eligible:
+            blocker_details = _node_blocker_details(pod, nodes)
+            message = (
+                f"No eligible node can fit this Pod's requests ({'; '.join(blocker_details)})."
+                if blocker_details
+                else "No eligible node can fit this Pod's requests."
+            )
             errors.append(
                 {
                     "code": "NO_NODE_FITS_POD",
                     "role": item["role"],
                     "slice": item["slice"],
                     "field": "disaggregatedSet",
-                    "message": "No eligible node can fit this Pod's requests.",
+                    "message": message,
                 }
             )
         if topology:

@@ -6,6 +6,144 @@ const OPTIONAL_ABSENT_DIAGNOSTIC_CODES = new Set([
 const ABNORMAL_MONITORING_STATUSES = new Set(['degraded', 'unreachable', 'failed']);
 const AFFECTED_COMPONENT_STATUSES = new Set(['degraded', 'missing', 'unreachable', 'failed']);
 const NOTICE_MONITORING_STATUSES = new Set(['degraded', 'absent', 'unreachable', 'failed']);
+const KUBELET_CONDITION_TAINT_PREFIX = 'node.kubernetes.io/';
+const BLOCKING_TAINT_EFFECTS = new Set(['NoSchedule', 'NoExecute']);
+const PRESSURE_FLAG_MAP = [
+    ['diskPressure', 'DiskPressure'],
+    ['memoryPressure', 'MemoryPressure'],
+    ['pidPressure', 'PIDPressure'],
+    ['networkUnavailable', 'NetworkUnavailable'],
+];
+const PRESSURE_TAINT_TO_CONDITION = {
+    'node.kubernetes.io/disk-pressure': 'DiskPressure',
+    'node.kubernetes.io/memory-pressure': 'MemoryPressure',
+    'node.kubernetes.io/pid-pressure': 'PIDPressure',
+    'node.kubernetes.io/network-unavailable': 'NetworkUnavailable',
+};
+
+function normalizeTaint(taint) {
+    if (!taint || typeof taint !== 'object') return null;
+    const key = String(taint.key || '').trim();
+    if (!key) return null;
+    return {
+        key,
+        value: taint.value == null ? '' : String(taint.value),
+        effect: String(taint.effect || '').trim(),
+    };
+}
+
+export function nodeConditionTaints(node) {
+    if (!node || typeof node !== 'object') return [];
+    if (Array.isArray(node.conditionTaints)) {
+        return node.conditionTaints.map(normalizeTaint).filter(Boolean);
+    }
+    if (!Array.isArray(node.taints)) return [];
+    return node.taints
+        .map(normalizeTaint)
+        .filter((taint) => taint && taint.key.startsWith(KUBELET_CONDITION_TAINT_PREFIX));
+}
+
+function unexpectedNodeConditionTaints(node) {
+    const taints = nodeConditionTaints(node);
+    if (!node?.schedulingDisabled) return taints;
+    return taints.filter((taint) => taint.key !== 'node.kubernetes.io/unschedulable');
+}
+
+export function nodePressureConditions(node) {
+    if (!node || typeof node !== 'object') return [];
+    const conditions = [];
+    const seen = new Set();
+    const add = (label) => {
+        const clean = String(label || '').trim();
+        if (!clean || seen.has(clean)) return;
+        seen.add(clean);
+        conditions.push(clean);
+    };
+    if (Array.isArray(node.pressureConditions)) {
+        for (const item of node.pressureConditions) add(item);
+    }
+    for (const [flagKey, label] of PRESSURE_FLAG_MAP) {
+        if (node[flagKey]) add(label);
+    }
+    for (const taint of nodeConditionTaints(node)) {
+        const mapped = PRESSURE_TAINT_TO_CONDITION[taint.key];
+        if (mapped) add(mapped);
+    }
+    return conditions;
+}
+
+export function nodeStaticBlockingTaints(node) {
+    if (!node || typeof node !== 'object') return [];
+    const source = Array.isArray(node.blockingTaints)
+        ? node.blockingTaints
+        : Array.isArray(node.taints)
+            ? node.taints
+            : [];
+    return source
+        .map(normalizeTaint)
+        .filter(
+            (taint) =>
+                taint
+                && !taint.key.startsWith(KUBELET_CONDITION_TAINT_PREFIX)
+                && BLOCKING_TAINT_EFFECTS.has(taint.effect),
+        );
+}
+
+export function nodeHealthStatus(node) {
+    if (!node?.ready) return 'failed';
+    if (nodePressureConditions(node).length > 0 || unexpectedNodeConditionTaints(node).length > 0) {
+        return 'degraded';
+    }
+    if (node?.schedulingDisabled) return 'pending';
+    if (node?.schedulable === false) return 'degraded';
+    return 'ready';
+}
+
+function formatNodeSchedulingReasons(node) {
+    const reasons = [];
+    if (!node?.ready) reasons.push('NotReady');
+    if (node?.schedulingDisabled) reasons.push('Cordoned');
+    for (const cond of nodePressureConditions(node)) {
+        reasons.push(`${cond}=True`);
+    }
+    for (const taint of unexpectedNodeConditionTaints(node)) {
+        reasons.push(taint.effect ? `${taint.key}:${taint.effect}` : taint.key);
+    }
+    if (reasons.length === 0 && node?.schedulable === false) {
+        reasons.push('Unschedulable');
+    }
+    if (reasons.length === 0) return '';
+    return `${node?.name || 'unknown'} (${reasons.join(', ')})`;
+}
+
+export function describeNodeSchedulingNotice(nodes) {
+    if (!Array.isArray(nodes) || nodes.length === 0) return null;
+    const totalCount = nodes.length;
+    const healthyCount = nodes.filter((node) => nodeHealthStatus(node) === 'ready').length;
+    const pressuredOrTainted = nodes.filter(
+        (node) => nodePressureConditions(node).length > 0 || unexpectedNodeConditionTaints(node).length > 0,
+    );
+
+    if (healthyCount === 0) {
+        return {
+            tone: 'danger',
+            title: `0/${totalCount} healthy schedulable nodes available`,
+            message: 'New pods and Helm releases cannot be scheduled until node readiness, cordons, or pressure conditions are resolved.',
+            affectedNodes: nodes.map(formatNodeSchedulingReasons).filter(Boolean),
+        };
+    }
+
+    if (pressuredOrTainted.length > 0) {
+        return {
+            tone: 'warning',
+            title: `${healthyCount}/${totalCount} healthy schedulable nodes available`,
+            message: 'Some nodes have active kubelet pressure conditions or condition taints and will reject new pods until resolved.',
+            affectedNodes: pressuredOrTainted.map(formatNodeSchedulingReasons).filter(Boolean),
+        };
+    }
+
+    return null;
+}
 
 function formatComponentName(name) {
     return String(name || '').replace(/_/g, ' ').trim();
@@ -146,6 +284,9 @@ export function clusterHealthIsAbnormal(overviewPayload) {
     const hardware = kubernetes.hardware || {};
     const nodesReady = nodes.filter((node) => node.ready).length;
     const nodesTotal = nodes.length;
+    const hasNodePressureOrConditionTaint = nodes.some(
+        (node) => nodePressureConditions(node).length > 0 || unexpectedNodeConditionTaints(node).length > 0,
+    );
     const readyNodes = nodes.filter((node) => node.ready);
     const actualCpuCores = readyNodes.reduce((sum, node) => sum + (node.cpu || 0), 0);
     const actualMemoryBytes = readyNodes.reduce((sum, node) => sum + (node.memoryBytes || 0), 0);
@@ -156,6 +297,7 @@ export function clusterHealthIsAbnormal(overviewPayload) {
 
     return Boolean(
         nodesReady < nodesTotal
+        || hasNodePressureOrConditionTaint
         || underProvisioned(actualCpuCores, hardware.cpuCores ?? 0)
         || underProvisioned(actualMemoryBytes, hardware.memoryBytes ?? 0)
         || underProvisioned(actualGpuCount, hardware.gpuCount ?? 0)

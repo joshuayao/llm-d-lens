@@ -1259,11 +1259,23 @@ def test_intel_render_install_script_flag_ordering_and_double_dash_safety(
             if current and current[0] in {"kubectl", "helm"}:
                 kubectl_and_helm_cmds.append(current)
 
-    expected_cmd_count = (9 if existing_monitoring else 16) + (8 if access_mode in (None, "dra") else 7)
+    expected_cmd_count = (14 if existing_monitoring else 21) + (8 if access_mode in (None, "dra") else 7) + 5
     assert len(kubectl_and_helm_cmds) == expected_cmd_count, (
         f"Expected {expected_cmd_count} kubectl/helm cmds, got {len(kubectl_and_helm_cmds)}: {kubectl_and_helm_cmds!r}"
     )
-    valid_subcommands = {"get", "create", "label", "apply", "upgrade", "template"}
+    valid_subcommands = {
+        "get",
+        "create",
+        "label",
+        "apply",
+        "upgrade",
+        "template",
+        "status",
+        "history",
+        "rollback",
+        "uninstall",
+        "delete",
+    }
     for cmd_tokens in kubectl_and_helm_cmds:
         assert len(cmd_tokens) >= 2, f"Missing subcommand in {cmd_tokens!r}"
         assert cmd_tokens[1] in valid_subcommands, f"Unexpected subcommand in {cmd_tokens!r}"
@@ -2129,3 +2141,196 @@ exit 0
     for forbidden_key in ("uid", "resourceVersion", "creationTimestamp", "ownerReferences"):
         assert forbidden_key not in tmpl_cm["metadata"]
     assert not tmpl_cm["metadata"].get("annotations")
+
+
+def test_intel_render_install_script_recovers_pending_helm_and_uses_cleanup_on_fail(tmp_path: Path):
+    import os
+    import subprocess
+
+    script = IntelGpuProvider().render_install_script(
+        namespace="intel-xpumd",
+        access_mode="dra",
+        monitoring_namespace="obs-mon",
+        monitoring_release="llmd",
+        existing_monitoring=False,
+    )
+    _assert_bash_syntax(script)
+    assert "--cleanup-on-fail" in script
+
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    helm_log = tmp_path / "helm.log"
+    (bin_dir / "kubectl").write_text("#!/usr/bin/env bash\nexit 0\n", encoding="utf-8")
+    (bin_dir / "kubectl").chmod(0o755)
+    (bin_dir / "helm").write_text(
+        f"""#!/usr/bin/env bash
+set -euo pipefail
+echo "helm $*" >> {str(helm_log)!r}
+if [[ "$1" == "status" ]]; then
+  printf 'STATUS: pending-install\\n'
+  exit 0
+fi
+exit 0
+""",
+        encoding="utf-8",
+    )
+    (bin_dir / "helm").chmod(0o755)
+
+    env = dict(os.environ, PATH=f"{bin_dir}:{os.environ.get('PATH', '')}")
+    proc = subprocess.run(["bash", "-s"], input=script, text=True, env=env, capture_output=True, check=False)
+    assert proc.returncode == 0, proc.stderr
+    cmds = helm_log.read_text(encoding="utf-8").splitlines()
+    un_idx = next(i for i, line in enumerate(cmds) if line == "helm uninstall xpumd --namespace intel-xpumd")
+    up_idx = next(i for i, line in enumerate(cmds) if line.startswith("helm upgrade --install xpumd"))
+    assert un_idx < up_idx
+    assert "--cleanup-on-fail" in cmds[up_idx]
+
+
+def test_intel_gpu_tolerations_and_schedulability_fail_fast(tmp_path: Path):
+    import os
+    import subprocess
+
+    import yaml
+
+    provider = IntelGpuProvider()
+    argv = provider.install_argv(
+        AcceleratorInstallRequest(),
+        monitoring_namespace="llm-d-monitoring",
+        monitoring_release="llmd",
+    )
+    assert "tolerations[0].operator=Exists" in argv
+    assert "tolerations[0].effect=NoSchedule" in argv
+
+    script = provider.render_install_script(namespace="intel-xpumd", access_mode="dra")
+    _assert_bash_syntax(script)
+    assert "check_cluster_schedulability" in script
+
+    values_block = script.split("LENS_XPUMD_VALUES")[1]
+    parsed_vals = yaml.safe_load(values_block.split("\n", 1)[1])
+    assert parsed_vals["tolerations"] == [{"operator": "Exists", "effect": "NoSchedule"}]
+
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    helm_log = tmp_path / "helm.log"
+    (bin_dir / "kubectl").write_text(
+        """#!/usr/bin/env bash
+set -euo pipefail
+if [[ "$1" == "get" && "$2" == "daemonset" ]]; then exit 0; fi
+if [[ "$1" == "get" && "$2" == "nodes" ]]; then
+  printf 'xpu-1\\tfalse\\tTrue\\tTrue\\tFalse\\tFalse\\tFalse\\tnode.kubernetes.io/disk-pressure=:NoSchedule;\\n'
+  exit 0
+fi
+exit 0
+""",
+        encoding="utf-8",
+    )
+    (bin_dir / "kubectl").chmod(0o755)
+    (bin_dir / "helm").write_text(
+        f'#!/usr/bin/env bash\necho "helm $*" >> {str(helm_log)!r}\nexit 0\n',
+        encoding="utf-8",
+    )
+    (bin_dir / "helm").chmod(0o755)
+    env = dict(os.environ, PATH=f"{bin_dir}:{os.environ.get('PATH', '')}")
+    proc = subprocess.run(["bash", "-s"], input=script, text=True, env=env, capture_output=True)
+    assert proc.returncode == 1
+    assert "0/1 schedulable healthy nodes" in proc.stderr
+    assert not helm_log.exists()
+
+
+@pytest.mark.asyncio
+async def test_accelerator_service_blocks_422_on_unschedulable_and_recovers_pending_release(monkeypatch):
+    from unittest.mock import AsyncMock
+
+    from llm_d_lens.monitoring.accelerator import service as accel_service
+    from llm_d_lens.monitoring.accelerator.errors import AcceleratorError
+    from llm_d_lens.monitoring.accelerator.models import AcceleratorOperationResponse
+    from llm_d_lens.monitoring.service_links import MonitoringAccessResult
+
+    class _PressuredRunner(FakeRunner):
+        async def run(self, argv: list[str], timeout: float = 10) -> CommandResult:
+            if argv[:3] == ["kubectl", "get", "--raw"]:
+                return _result(argv, stderr="Forbidden", returncode=1)
+            if argv[:3] == ["kubectl", "get", "nodes"] and "-l" not in argv:
+                return _result(
+                    argv,
+                    json.dumps(
+                        {
+                            "items": [
+                                {
+                                    "metadata": {"name": "gpu-node-1"},
+                                    "status": {
+                                        "allocatable": {"gpu.intel.com/monitoring": "1"},
+                                        "conditions": [
+                                            {"type": "Ready", "status": "True"},
+                                            {"type": "DiskPressure", "status": "True"},
+                                        ],
+                                    },
+                                }
+                            ]
+                        }
+                    ),
+                )
+            return await super().run(argv, timeout)
+
+    _patch_runner(monkeypatch, _PressuredRunner(installed=False))
+    monkeypatch.setattr(
+        accel_service,
+        "probe_monitoring_access",
+        AsyncMock(
+            return_value=MonitoringAccessResult(reachable=True, access_mode="admin", can_manage=True, context="ctx")
+        ),
+    )
+    monkeypatch.setattr(
+        accel_service,
+        "_monitoring_snapshot",
+        AsyncMock(
+            return_value=ClusterStackStatusResponse(
+                cluster=ClusterSummary(context="ctx", reachable=True, platform="kubernetes"),
+                namespace="llm-d-monitoring",
+                release=HelmReleaseSummary(name="llmd", status="deployed"),
+                status="ready",
+                message="ready",
+                observed_at=datetime.now(UTC),
+            )
+        ),
+    )
+
+    with pytest.raises(AcceleratorError) as exc_info:
+        await accel_service.install(
+            AcceleratorInstallRequest(accelerator="intel_gpu", namespace="intel-xpumd", access_mode="dra"),
+            idempotency_key="k-block",
+            cluster_id="c-dp",
+        )
+    assert exc_info.value.status_code == 422
+    assert exc_info.value.code == "NO_SCHEDULABLE_NODES"
+
+    # Healthy cluster calls recover_pending_helm_release before operations.create
+    _patch_runner(monkeypatch, FakeRunner(installed=False))
+    events: list[str] = []
+
+    async def fake_recover(_runner, release, namespace):
+        events.append(f"recover:{release}:{namespace}")
+        return "uninstalled"
+
+    async def fake_create(request, **_kwargs):
+        events.append("create")
+        return AcceleratorOperationResponse(
+            operation_id="d" * 32,
+            status="queued",
+            phase="preflight",
+            accelerator=request.accelerator,
+            access_mode=request.access_mode,
+            namespace=request.namespace,
+        )
+
+    monkeypatch.setattr(kubernetes_module, "recover_pending_helm_release", fake_recover)
+    monkeypatch.setattr(accel_service, "_ensure_namespace", AsyncMock())
+    monkeypatch.setattr(IntelGpuProvider, "prepare_nodes", AsyncMock())
+    monkeypatch.setattr(accel_service.operations, "create", fake_create)
+
+    await accel_service.install(
+        AcceleratorInstallRequest(accelerator="intel_gpu", namespace="intel-xpumd", access_mode="dra"),
+        idempotency_key="k-ok",
+        cluster_id="c-ok",
+    )
+    assert events == ["recover:xpumd:intel-xpumd", "create"]

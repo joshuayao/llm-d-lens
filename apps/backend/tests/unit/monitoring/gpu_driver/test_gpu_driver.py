@@ -248,3 +248,97 @@ def test_install_endpoint(monkeypatch):
     assert response.status_code == 202
     body = response.json()
     assert body["applied"] is True
+
+
+@pytest.mark.asyncio
+async def test_install_dra_recovers_pending_helm_release_and_passes_cleanup_on_fail(monkeypatch):
+    class StuckHelmRunner(FakeRunner):
+        def __init__(self, *, status: str) -> None:
+            super().__init__()
+            self.status = status
+            self.commands: list[list[str]] = []
+
+        async def run(self, argv: list[str], timeout: float = 10, **_kwargs: object) -> CommandResult:
+            self.commands.append(list(argv))
+            if argv[:2] == ["helm", "status"]:
+                return _result(argv, json.dumps({"info": {"status": self.status}}))
+            if argv[:2] == ["helm", "history"]:
+                return _result(
+                    argv,
+                    json.dumps([{"revision": 1, "status": "deployed"}, {"revision": 2, "status": self.status}]),
+                )
+            if argv[:2] in (["helm", "rollback"], ["helm", "uninstall"]):
+                return _result(argv, "ok")
+            return await super().run(argv, timeout, **_kwargs)
+
+    rb_runner = StuckHelmRunner(status="pending-upgrade")
+    _patch_runner(monkeypatch, rb_runner)
+    res_rb = await gpu_driver_service.install("dra", cluster_id=None, hardware="intel-xpu")
+    assert res_rb.applied is True
+    rb_idx = next(i for i, cmd in enumerate(rb_runner.commands) if cmd[:2] == ["helm", "rollback"])
+    up_idx = next(i for i, cmd in enumerate(rb_runner.commands) if cmd[:3] == ["helm", "upgrade", "--install"])
+    assert rb_idx < up_idx
+    assert rb_runner.commands[rb_idx] == [
+        "helm",
+        "rollback",
+        "intel-gpu-resource-driver",
+        "1",
+        "--namespace",
+        "intel-gpu-resource-driver",
+        "--cleanup-on-fail",
+    ]
+    assert "--cleanup-on-fail" in rb_runner.commands[up_idx]
+
+    pi_runner = StuckHelmRunner(status="pending-install")
+    _patch_runner(monkeypatch, pi_runner)
+    res_pi = await gpu_driver_service.install("dra", cluster_id=None, hardware="intel-xpu")
+    assert res_pi.applied is True
+    un_idx = next(i for i, cmd in enumerate(pi_runner.commands) if cmd[:2] == ["helm", "uninstall"])
+    up_idx2 = next(i for i, cmd in enumerate(pi_runner.commands) if cmd[:3] == ["helm", "upgrade", "--install"])
+    assert un_idx < up_idx2
+
+
+def test_intel_dra_values_always_sets_daemonset_noschedule_tolerations():
+    import yaml
+
+    parsed = yaml.safe_load(gpu_driver_service.intel_dra_values(None))
+    assert parsed == {
+        "kubeletPlugin": {
+            "tolerations": [{"operator": "Exists", "effect": "NoSchedule"}],
+        }
+    }
+
+
+@pytest.mark.asyncio
+async def test_install_blocks_422_on_zero_schedulable_nodes(monkeypatch):
+    class _PressuredRunner(FakeRunner):
+        async def run(self, argv: list[str], timeout: float = 10, **_kwargs: object) -> CommandResult:
+            del timeout
+            if argv[:3] == ["kubectl", "get", "nodes"] and "-l" not in argv:
+                return _result(
+                    argv,
+                    json.dumps(
+                        {
+                            "items": [
+                                {
+                                    "metadata": {"name": "node-1"},
+                                    "status": {
+                                        "conditions": [
+                                            {"type": "Ready", "status": "True"},
+                                            {"type": "DiskPressure", "status": "True"},
+                                        ]
+                                    },
+                                }
+                            ]
+                        }
+                    ),
+                )
+            return await super().run(argv, 10)
+
+    runner = _PressuredRunner()
+    _patch_runner(monkeypatch, runner)
+    with pytest.raises(gpu_driver_service.GpuDriverError) as exc_info:
+        await gpu_driver_service.install("dra", cluster_id=None, hardware="intel-xpu")
+    assert exc_info.value.status_code == 422
+    assert "0/1 schedulable healthy nodes" in str(exc_info.value)
+    assert runner.applied == []

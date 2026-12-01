@@ -5157,3 +5157,283 @@ def test_shared_gateway_cleanup_ops_includes_agentgateway_parameters():
     )
     assert "kubectl get crd agentgatewayparameters.agentgateway.dev" in rendered.script
     assert "kubectl delete agentgatewayparameters.agentgateway.dev lens-inference-gateway-params" in rendered.script
+
+
+def test_node_summary_reports_pressure_conditions_and_taints():
+    from llm_d_lens.cluster.models import NodeSummary
+
+    # Backward-compatible validation of legacy NodeSummary payloads without new fields.
+    legacy = NodeSummary.model_validate(
+        {
+            "name": "legacy-1",
+            "version": "v1.31.0",
+            "osImage": "Ubuntu 24.04",
+            "ready": True,
+        }
+    )
+    assert legacy.schedulable is True
+    assert legacy.pressure_conditions == []
+    assert legacy.taints == []
+
+    pressured_node = {
+        "metadata": {"name": "worker-pressure", "labels": {}},
+        "spec": {
+            "taints": [
+                {"key": "node.kubernetes.io/disk-pressure", "effect": "NoSchedule"},
+                {"key": "nvidia.com/gpu", "value": "present", "effect": "NoSchedule"},
+                {"key": "tier", "value": "batch", "effect": "PreferNoSchedule"},
+            ]
+        },
+        "status": {
+            "conditions": [
+                {"type": "Ready", "status": "True"},
+                {"type": "DiskPressure", "status": "True"},
+                {"type": "MemoryPressure", "status": "True"},
+                {"type": "PIDPressure", "status": "False"},
+                {"type": "NetworkUnavailable", "status": "True"},
+            ]
+        },
+    }
+    summary = service._node_summary(pressured_node)
+    validated = NodeSummary.model_validate(summary)
+    assert summary["diskPressure"] is True
+    assert summary["memoryPressure"] is True
+    assert summary["pidPressure"] is False
+    assert summary["networkUnavailable"] is True
+    assert summary["pressureConditions"] == ["DiskPressure", "MemoryPressure", "NetworkUnavailable"]
+    assert summary["schedulable"] is False
+    assert len(summary["taints"]) == 3
+    assert summary["conditionTaints"] == [
+        {"key": "node.kubernetes.io/disk-pressure", "value": "", "effect": "NoSchedule"}
+    ]
+    assert summary["blockingTaints"] == [
+        {"key": "node.kubernetes.io/disk-pressure", "value": "", "effect": "NoSchedule"},
+        {"key": "nvidia.com/gpu", "value": "present", "effect": "NoSchedule"},
+    ]
+    assert validated.disk_pressure is True
+    assert validated.schedulable is False
+
+    # Static accelerator taints alone keep schedulable=True when node is healthy.
+    static_gpu_node = {
+        "metadata": {"name": "worker-gpu", "labels": {}},
+        "spec": {
+            "taints": [
+                {"key": "nvidia.com/gpu", "value": "present", "effect": "NoSchedule"},
+                {"key": "tier", "value": "gpu", "effect": "PreferNoSchedule"},
+            ]
+        },
+        "status": {"conditions": [{"type": "Ready", "status": "True"}]},
+    }
+    gpu_summary = service._node_summary(static_gpu_node)
+    assert gpu_summary["pressureConditions"] == []
+    assert gpu_summary["conditionTaints"] == []
+    assert gpu_summary["blockingTaints"] == [{"key": "nvidia.com/gpu", "value": "present", "effect": "NoSchedule"}]
+    assert gpu_summary["schedulable"] is True
+
+    # Pressure taint cross-check triggers DiskPressure even when condition entry is omitted.
+    taint_only_pressure = {
+        "metadata": {"name": "worker-taint-pressure", "labels": {}},
+        "spec": {"taints": [{"key": "node.kubernetes.io/disk-pressure", "effect": "NoSchedule"}]},
+        "status": {"conditions": [{"type": "Ready", "status": "True"}]},
+    }
+    taint_summary = service._node_summary(taint_only_pressure)
+    assert taint_summary["diskPressure"] is True
+    assert taint_summary["pressureConditions"] == ["DiskPressure"]
+    assert taint_summary["schedulable"] is False
+
+
+def test_synthesize_nodes_from_prometheus_pressure_and_taints_respects_ksm_0_1_gauge():
+    from llm_d_lens.cluster.models import NodeSummary
+
+    inv = service.synthesize_nodes_from_prometheus(
+        kube_node_info=[
+            {"metric": {"node": "worker-1"}, "value": [1, "1"]},
+            {"metric": {"node": "worker-healthy"}, "value": [1, "1"]},
+            {"metric": {"node": "cp-exec"}, "value": [1, "1"]},
+        ],
+        kube_node_role=[{"metric": {"node": "cp-exec", "role": "control-plane"}, "value": [1, "1"]}],
+        kube_node_ready=[
+            {"metric": {"node": "worker-1", "condition": "Ready", "status": "true"}, "value": [1, "1"]},
+            {"metric": {"node": "worker-healthy", "condition": "Ready", "status": "true"}, "value": [1, "1"]},
+            {"metric": {"node": "cp-exec", "condition": "Ready", "status": "true"}, "value": [1, "1"]},
+        ],
+        kube_node_pressure=[
+            {"metric": {"node": "worker-1", "condition": "DiskPressure", "status": "true"}, "value": [1, "1"]},
+            # KSM 0-value series must NEVER be treated as active pressure.
+            {"metric": {"node": "worker-1", "condition": "MemoryPressure", "status": "true"}, "value": [1, "0"]},
+            {"metric": {"node": "worker-healthy", "condition": "DiskPressure", "status": "true"}, "value": [1, "0"]},
+        ],
+        kube_node_taint=[
+            {
+                "metric": {
+                    "node": "worker-1",
+                    "key": "node.kubernetes.io/disk-pressure",
+                    "value": "",
+                    "effect": "NoSchedule",
+                },
+                "value": [1, "1"],
+            },
+            {
+                "metric": {
+                    "node": "worker-1",
+                    "key": "nvidia.com/gpu",
+                    "value": "present",
+                    "effect": "NoSchedule",
+                },
+                "value": [1, "1"],
+            },
+            {
+                "metric": {
+                    "node": "worker-1",
+                    "key": "tier",
+                    "value": "batch",
+                    "effect": "PreferNoSchedule",
+                },
+                "value": [1, "1"],
+            },
+            {
+                "metric": {
+                    "node": "worker-1",
+                    "key": "dedicated",
+                    "value": "llm",
+                    "effect": "NoExecute",
+                },
+                "value": [1, "1"],
+            },
+            # KSM 0-value taint series must NEVER be treated as active.
+            {
+                "metric": {
+                    "node": "worker-1",
+                    "key": "node.kubernetes.io/pid-pressure",
+                    "value": "",
+                    "effect": "NoSchedule",
+                },
+                "value": [1, "0"],
+            },
+            {
+                "metric": {
+                    "node": "worker-healthy",
+                    "key": "node.kubernetes.io/memory-pressure",
+                    "value": "",
+                    "effect": "NoSchedule",
+                },
+                "value": [1, "0"],
+            },
+            # Control-plane NoExecute taint does not mark control_plane_tainted (requires effect == NoSchedule).
+            {
+                "metric": {
+                    "node": "cp-exec",
+                    "key": "node-role.kubernetes.io/control-plane",
+                    "value": "",
+                    "effect": "NoExecute",
+                },
+                "value": [1, "1"],
+            },
+        ],
+    )
+
+    by_name = {node["name"]: node for node in inv.all_nodes}
+    for node in inv.all_nodes:
+        NodeSummary.model_validate(node)
+
+    w1 = by_name["worker-1"]
+    assert w1["diskPressure"] is True
+    assert w1["memoryPressure"] is False
+    assert w1["pidPressure"] is False
+    assert w1["pressureConditions"] == ["DiskPressure"]
+    assert w1["conditionTaints"] == [{"key": "node.kubernetes.io/disk-pressure", "value": "", "effect": "NoSchedule"}]
+    assert len(w1["taints"]) == 4
+    assert w1["blockingTaints"] == [
+        {"key": "node.kubernetes.io/disk-pressure", "value": "", "effect": "NoSchedule"},
+        {"key": "nvidia.com/gpu", "value": "present", "effect": "NoSchedule"},
+        {"key": "dedicated", "value": "llm", "effect": "NoExecute"},
+    ]
+    assert w1["schedulable"] is False
+
+    healthy = by_name["worker-healthy"]
+    assert healthy["diskPressure"] is False
+    assert healthy["memoryPressure"] is False
+    assert healthy["pressureConditions"] == []
+    assert healthy["taints"] == []
+    assert healthy["conditionTaints"] == []
+    assert healthy["blockingTaints"] == []
+    assert healthy["schedulable"] is True
+
+    # cp-exec had only NoExecute (not NoSchedule), so role remains worker and blockingTaints captures it.
+    assert by_name["cp-exec"]["role"] == "worker"
+    assert by_name["cp-exec"]["blockingTaints"] == [
+        {"key": "node-role.kubernetes.io/control-plane", "value": "", "effect": "NoExecute"}
+    ]
+
+
+@pytest.mark.asyncio
+async def test_fetch_prometheus_node_inventory_queries_unfiltered_taints_and_pressure(monkeypatch):
+    seen_queries: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/-/ready":
+            return httpx.Response(200, text="Ready\n")
+        if request.url.path == "/api/v1/query":
+            q = request.url.params.get("query", "")
+            seen_queries.append(q)
+            data: list[dict[str, object]] = []
+            if q == "kube_node_info":
+                data = [{"metric": {"node": "worker-a"}, "value": [1, "1"]}]
+            elif q == 'kube_node_status_condition{condition="Ready",status="true"}':
+                data = [{"metric": {"node": "worker-a", "condition": "Ready", "status": "true"}, "value": [1, "1"]}]
+            elif q == "kube_node_spec_taint":
+                data = [
+                    {
+                        "metric": {"node": "worker-a", "key": "dedicated", "value": "llm", "effect": "NoExecute"},
+                        "value": [1, "1"],
+                    },
+                    {
+                        "metric": {
+                            "node": "worker-a",
+                            "key": "node.kubernetes.io/memory-pressure",
+                            "value": "",
+                            "effect": "NoSchedule",
+                        },
+                        "value": [1, "0"],
+                    },
+                ]
+            elif (
+                q
+                == 'kube_node_status_condition{condition=~"DiskPressure|MemoryPressure|PIDPressure|NetworkUnavailable",status="true"}'
+            ):
+                data = [
+                    {
+                        "metric": {"node": "worker-a", "condition": "DiskPressure", "status": "true"},
+                        "value": [1, "1"],
+                    },
+                    {
+                        "metric": {"node": "worker-a", "condition": "PIDPressure", "status": "true"},
+                        "value": [1, "0"],
+                    },
+                ]
+            return httpx.Response(200, json={"status": "success", "data": {"result": data}})
+        return httpx.Response(404)
+
+    endpoint = service._make_prometheus_endpoint("http://10.0.0.5:30900", "node_port")
+    monkeypatch.setattr(
+        service,
+        "_create_prometheus_client",
+        lambda ep, timeout=5.0: httpx.AsyncClient(
+            base_url=ep.base_url, transport=httpx.MockTransport(handler), timeout=timeout
+        ),
+    )
+
+    inv = await service.fetch_prometheus_node_inventory("c-pressure", endpoint=endpoint)
+    assert "kube_node_spec_taint" in seen_queries
+    assert (
+        'kube_node_status_condition{condition=~"DiskPressure|MemoryPressure|PIDPressure|NetworkUnavailable",status="true"}'
+        in seen_queries
+    )
+    assert len(inv.nodes) == 1
+    node = inv.nodes[0]
+    assert node["diskPressure"] is True
+    assert node["pidPressure"] is False
+    assert node["memoryPressure"] is False
+    assert node["pressureConditions"] == ["DiskPressure"]
+    assert node["blockingTaints"] == [{"key": "dedicated", "value": "llm", "effect": "NoExecute"}]
+    assert node["schedulable"] is False

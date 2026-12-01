@@ -1081,7 +1081,11 @@ def test_nvidia_plugin_uses_helm_values_and_a_daemonset_rollout():
     assert "https://nvidia.github.io/k8s-device-plugin" in operation.apply.argv
     assert "0.17.4" in operation.apply.argv
     assert yaml.safe_load(operation.apply.stdin) == {
-        "nfd": {"enabled": True},
+        "tolerations": [{"operator": "Exists", "effect": "NoSchedule"}],
+        "nfd": {
+            "enabled": True,
+            "worker": {"tolerations": [{"operator": "Exists", "effect": "NoSchedule"}]},
+        },
         "gfd": {"enabled": True},
         "runtimeClassName": "nvidia",
     }
@@ -1115,7 +1119,16 @@ def test_nvidia_dra_uses_helm_values_and_the_dra_daemonset_rollout():
     assert "--values" in operation.apply.argv
     assert "--set" not in operation.apply.argv
     assert operation.apply.argv[3:5] == ("nvidia-dra-driver-gpu", "nvidia-dra-driver-gpu")
-    assert yaml.safe_load(operation.apply.stdin) == {"gpuResourcesEnabledOverride": True}
+    assert yaml.safe_load(operation.apply.stdin) == {
+        "gpuResourcesEnabledOverride": True,
+        "kubeletPlugin": {"tolerations": [{"operator": "Exists", "effect": "NoSchedule"}]},
+        "controller": {
+            "tolerations": [
+                {"key": "node-role.kubernetes.io/control-plane", "operator": "Exists"},
+                {"key": "node-role.kubernetes.io/master", "operator": "Exists"},
+            ]
+        },
+    }
     assert operation.depends_on == ()
     assert operation.apply.nfd_coexistence is not None
     assert operation.apply.nfd_coexistence.release_name == "nvidia-dra-driver-gpu"
@@ -1258,6 +1271,7 @@ def test_intel_dra_installs_nfd_and_waits_for_its_daemonset():
     )
     assert yaml.safe_load(driver.apply.stdin) == {
         "kubeletPlugin": {
+            "tolerations": [{"operator": "Exists", "effect": "NoSchedule"}],
             "privileged": True,
             "healthMonitoring": {"enabled": False},
             "nodeSelector": {"intel.feature.node.kubernetes.io/gpu": "true"},
@@ -1338,6 +1352,17 @@ def test_envoy_provider_operations_use_values_stdin_without_set():
     assert first.namespace == "envoy-gateway-system"
     assert operations["gateway.provider.1"].depends_on == ("gateway.provider.0",)
     assert operations["gateway.provider.2"].depends_on == ("gateway.provider.1",)
+    aieg = operations["gateway.provider.2"]
+    assert "--set" not in aieg.apply.argv
+    assert aieg.apply.argv[aieg.apply.argv.index("--values") + 1] == "-"
+    assert yaml.safe_load(aieg.apply.stdin) == {
+        "controller": {
+            "tolerations": [
+                {"key": "node-role.kubernetes.io/control-plane", "operator": "Exists"},
+                {"key": "node-role.kubernetes.io/master", "operator": "Exists"},
+            ]
+        }
+    }
 
 
 def test_agentgateway_provider_operation_converts_set_to_values_stdin():
@@ -1349,7 +1374,15 @@ def test_agentgateway_provider_operation_converts_set_to_values_stdin():
     assert "--values" in main.apply.argv
     assert main.apply.argv[main.apply.argv.index("--values") + 1] == "-"
     assert "--wait" in main.apply.argv
-    assert yaml.safe_load(main.apply.stdin) == {"inferenceExtension": {"enabled": True}}
+    assert yaml.safe_load(main.apply.stdin) == {
+        "inferenceExtension": {"enabled": True},
+        "controller": {
+            "tolerations": [
+                {"key": "node-role.kubernetes.io/control-plane", "operator": "Exists"},
+                {"key": "node-role.kubernetes.io/master", "operator": "Exists"},
+            ]
+        },
+    }
     assert main.namespace == "agentgateway-system"
     assert main.depends_on == ("gateway.provider.0",)
 
@@ -1365,6 +1398,14 @@ def test_istio_keeps_istioctl_set_and_has_a_rollout_wait():
         "-y",
         "--set",
         "values.pilot.env.ENABLE_GATEWAY_API_INFERENCE_EXTENSION=true",
+        "--set",
+        "values.pilot.tolerations[0].key=node-role.kubernetes.io/control-plane",
+        "--set",
+        "values.pilot.tolerations[0].operator=Exists",
+        "--set",
+        "values.pilot.tolerations[1].key=node-role.kubernetes.io/master",
+        "--set",
+        "values.pilot.tolerations[1].operator=Exists",
     )
     assert operation.apply.stdin is None
     assert operation.apply.wait == (
@@ -1517,7 +1558,13 @@ def test_lws_operations_use_b_prime_metadata_and_helm_values():
     assert "--wait" in controller.apply.argv
     assert "--set" not in controller.apply.argv
     assert controller.apply.argv[-2:] == ("--values", "-")
-    assert yaml.safe_load(controller.apply.stdin) == {"enableDisaggregatedSet": True}
+    assert yaml.safe_load(controller.apply.stdin) == {
+        "enableDisaggregatedSet": True,
+        "tolerations": [
+            {"key": "node-role.kubernetes.io/control-plane", "operator": "Exists"},
+            {"key": "node-role.kubernetes.io/master", "operator": "Exists"},
+        ],
+    }
     assert controller.depends_on == ("lws.crds", "lws.namespace")
     assert controller.apply.wait[0].kind == "helm"
 
@@ -2608,3 +2655,42 @@ def test_images_prepull_operation_and_admin_script_use_custom_vllm_image():
     explicit_yaml = yaml.safe_dump(explicit_op.apply.manifests[0])
     assert "ghcr.io/example/explicit-override:v1" in explicit_yaml
     assert custom_image not in explicit_yaml
+
+
+def test_t208_gateway_manifests_ipp_and_shared_model_cache_job_tolerations():
+    from llm_d_lens.infrastructure.kubernetes import BASELINE_CONTROL_PLANE_TOLERATIONS
+
+    expected_cp = [dict(t) for t in BASELINE_CONTROL_PLANE_TOLERATIONS]
+
+    # Gateway manifests wire control-plane tolerations when service_type is set.
+    envoy_manifests = _by_id(build_operations(_gateway_plan("envoy-ai-gateway"), cluster_id=CLUSTER_ID))[
+        "gateway.manifests"
+    ].apply.manifests
+    envoy_proxy = next(doc for doc in envoy_manifests if doc["kind"] == "EnvoyProxy")
+    assert envoy_proxy["spec"]["provider"]["kubernetes"]["envoyDeployment"]["pod"]["tolerations"] == expected_cp
+
+    agw_manifests = _by_id(build_operations(_gateway_plan("agentgateway"), cluster_id=CLUSTER_ID))[
+        "gateway.manifests"
+    ].apply.manifests
+    agw_params = next(doc for doc in agw_manifests if doc["kind"] == "AgentgatewayParameters")
+    assert agw_params["spec"]["deployment"]["spec"]["template"]["spec"]["tolerations"] == expected_cp
+
+    # IPP script emits & calls check_cluster_schedulability and recover_pending_helm_release,
+    # includes control-plane tolerations in probe_patch, and uses zero jq/python3.
+    ipp_op = _by_id(build_operations(_gateway_plan("istio"), cluster_id=CLUSTER_ID))["gateway.ipp"]
+    script = ipp_op.apply.stdin or ""
+    assert "jq" not in script and "python3" not in script and "python " not in script
+    assert "check_cluster_schedulability() {" in script
+    assert "recover_pending_helm_release() {" in script
+    assert script.index("\ncheck_cluster_schedulability\n") < script.index("helm upgrade --install lens-ipp ")
+    assert script.index("recover_pending_helm_release lens-ipp lens-gateway") < script.index(
+        "helm upgrade --install lens-ipp "
+    )
+    assert json.dumps(expected_cp, separators=(",", ":")) in script
+
+    # Shared-volume model-cache.job includes control-plane tolerations (never node.kubernetes.io/*).
+    nfs_plan = _cache_plan()
+    cache_op = _by_id(build_operations(nfs_plan, cluster_id=CLUSTER_ID))["model-cache.job"]
+    job_tolerations = cache_op.apply.manifests[0]["spec"]["template"]["spec"]["tolerations"]
+    assert job_tolerations == expected_cp
+    assert all(not str(t.get("key", "")).startswith("node.kubernetes.io/") for t in job_tolerations)

@@ -185,6 +185,12 @@ class _NfdScenarioRunner:
             return CommandResult(
                 tuple(argv), 0, "nodefeaturerule.nfd.k8s-sigs.io/lens-nvidia-pci-present configured", ""
             )
+        if list(argv[:3]) == ["kubectl", "get", "nodes"]:
+            return CommandResult(tuple(argv), 0, json.dumps({"items": []}), "")
+        if list(argv[:3]) == ["kubectl", "get", "--raw"]:
+            return CommandResult(tuple(argv), 1, "", "Forbidden")
+        if argv[0] == "helm" and len(argv) >= 2 and argv[1] == "status":
+            return CommandResult(tuple(argv), 1, "", "Error: release: not found")
         if argv[0] == "helm":
             return CommandResult(tuple(argv), 0, "ok", "")
         raise AssertionError(f"unexpected command: {argv}")
@@ -209,7 +215,7 @@ async def test_install_driver_standalone_nfd_applies_rule_and_disables_bundled_n
     applied_yaml = apply_calls[0][1] or ""
     assert "lens-nvidia-pci-present" in applied_yaml
     assert '"0302"' in applied_yaml or "'0302'" in applied_yaml or "0302" in applied_yaml
-    helm_call = [call[0] for call in runner.calls if call[0][0] == "helm"][0]
+    helm_call = [call[0] for call in runner.calls if call[0][:3] == ("helm", "upgrade", "--install")][0]
     assert "nfd.enabled=false" in helm_call
     assert "nfd.enabled=true" not in helm_call
 
@@ -231,7 +237,7 @@ async def test_install_driver_standalone_nfd_without_crd_warns_and_still_disable
     assert response.applied is True
     assert not any(call[0][:2] == ("kubectl", "apply") for call in runner.calls)
     assert "nodefeaturerules.nfd.k8s-sigs.io" in caplog.text
-    helm_call = [call[0] for call in runner.calls if call[0][0] == "helm"][0]
+    helm_call = [call[0] for call in runner.calls if call[0][:3] == ("helm", "upgrade", "--install")][0]
     assert "nfd.enabled=false" in helm_call
 
 
@@ -253,7 +259,10 @@ async def test_install_driver_dual_nfd_and_bundled_only_nfd_and_dra_and_preceden
     monkeypatch.setattr(nvidia.k8s, "scoped_runner", lambda cluster_id=None: dual_runner)
     await nvidia.NvidiaProvider().install_driver("plugin", cluster_id=None)
     assert any(call[0][:2] == ("kubectl", "apply") for call in dual_runner.calls)
-    assert "nfd.enabled=false" in [call[0] for call in dual_runner.calls if call[0][0] == "helm"][0]
+    assert (
+        "nfd.enabled=false"
+        in [call[0] for call in dual_runner.calls if call[0][:3] == ("helm", "upgrade", "--install")][0]
+    )
 
     # Bundled-only NFD -> keeps nfd.enabled=true and does not apply NodeFeatureRule.
     bundled_runner = _NfdScenarioRunner(
@@ -270,7 +279,10 @@ async def test_install_driver_dual_nfd_and_bundled_only_nfd_and_dra_and_preceden
     monkeypatch.setattr(nvidia.k8s, "scoped_runner", lambda cluster_id=None: bundled_runner)
     await nvidia.NvidiaProvider().install_driver("plugin", cluster_id=None)
     assert not any(call[0][:2] == ("kubectl", "apply") for call in bundled_runner.calls)
-    assert "nfd.enabled=true" in [call[0] for call in bundled_runner.calls if call[0][0] == "helm"][0]
+    assert (
+        "nfd.enabled=true"
+        in [call[0] for call in bundled_runner.calls if call[0][:3] == ("helm", "upgrade", "--install")][0]
+    )
 
     # Scaled-to-0 external nfd-master is ignored; explicit Helm marker overrides name-prefix.
     scaled_and_marker_runner = _NfdScenarioRunner(
@@ -291,7 +303,10 @@ async def test_install_driver_dual_nfd_and_bundled_only_nfd_and_dra_and_preceden
     monkeypatch.setattr(nvidia.k8s, "scoped_runner", lambda cluster_id=None: scaled_and_marker_runner)
     await nvidia.NvidiaProvider().install_driver("plugin", cluster_id=None)
     assert any(call[0][:2] == ("kubectl", "apply") for call in scaled_and_marker_runner.calls)
-    assert "nfd.enabled=false" in [call[0] for call in scaled_and_marker_runner.calls if call[0][0] == "helm"][0]
+    assert (
+        "nfd.enabled=false"
+        in [call[0] for call in scaled_and_marker_runner.calls if call[0][:3] == ("helm", "upgrade", "--install")][0]
+    )
 
     # DRA mode with external NFD -> applies NodeFeatureRule without passing nfd.enabled to helm.
     dra_runner = _NfdScenarioRunner(
@@ -302,7 +317,7 @@ async def test_install_driver_dual_nfd_and_bundled_only_nfd_and_dra_and_preceden
     monkeypatch.setattr(nvidia.k8s, "scoped_runner", lambda cluster_id=None: dra_runner)
     await nvidia.NvidiaProvider().install_driver("dra", cluster_id=None)
     assert any(call[0][:2] == ("kubectl", "apply") for call in dra_runner.calls)
-    dra_helm = [call[0] for call in dra_runner.calls if call[0][0] == "helm"][0]
+    dra_helm = [call[0] for call in dra_runner.calls if call[0][:3] == ("helm", "upgrade", "--install")][0]
     assert not any("nfd.enabled" in arg for arg in dra_helm)
 
 
@@ -323,3 +338,65 @@ async def test_install_driver_fails_closed_on_nfd_rbac_errors(monkeypatch, stder
         await nvidia.NvidiaProvider().install_driver("plugin", cluster_id=None)
     assert excinfo.value.status_code == expected_status
     assert not any(call[0][0] == "helm" for call in runner.calls)
+
+
+@pytest.mark.asyncio
+async def test_install_driver_emits_tolerations_recovers_pending_helm_and_blocks_on_disk_pressure(monkeypatch):
+    # 1. Plugin mode emits plugin + nfd.worker NoSchedule tolerations and runs helm status before upgrade
+    plugin_runner = _NfdScenarioRunner(deployments=[])
+    monkeypatch.setattr(nvidia.k8s, "scoped_runner", lambda cluster_id=None: plugin_runner)
+    await nvidia.NvidiaProvider().install_driver("plugin", cluster_id=None)
+    plugin_helm = [call[0] for call in plugin_runner.calls if call[0][:3] == ("helm", "upgrade", "--install")][0]
+    assert "tolerations[0].operator=Exists" in plugin_helm
+    assert "tolerations[0].effect=NoSchedule" in plugin_helm
+    assert "nfd.worker.tolerations[0].operator=Exists" in plugin_helm
+    assert "nfd.worker.tolerations[0].effect=NoSchedule" in plugin_helm
+    status_idx = next(i for i, c in enumerate(plugin_runner.calls) if c[0][:2] == ("helm", "status"))
+    upgrade_idx = next(i for i, c in enumerate(plugin_runner.calls) if c[0][:3] == ("helm", "upgrade", "--install"))
+    assert status_idx < upgrade_idx
+
+    # 2. DRA mode emits kubeletPlugin + controller control-plane/master tolerations
+    dra_runner = _NfdScenarioRunner(deployments=[])
+    monkeypatch.setattr(nvidia.k8s, "scoped_runner", lambda cluster_id=None: dra_runner)
+    await nvidia.NvidiaProvider().install_driver("dra", cluster_id=None)
+    dra_helm = [call[0] for call in dra_runner.calls if call[0][:3] == ("helm", "upgrade", "--install")][0]
+    assert "kubeletPlugin.tolerations[0].operator=Exists" in dra_helm
+    assert "kubeletPlugin.tolerations[0].effect=NoSchedule" in dra_helm
+    assert "controller.tolerations[0].key=node-role.kubernetes.io/control-plane" in dra_helm
+    assert "controller.tolerations[0].operator=Exists" in dra_helm
+    assert "controller.tolerations[1].key=node-role.kubernetes.io/master" in dra_helm
+    assert "controller.tolerations[1].operator=Exists" in dra_helm
+
+    # 3. 0/1 DiskPressure node fails fast with 422 before Helm/NFD mutations
+    class _PressuredRunner(_NfdScenarioRunner):
+        async def run(self, argv, *, input=None, timeout=10):  # noqa: A002
+            if list(argv[:3]) == ["kubectl", "get", "nodes"]:
+                return CommandResult(
+                    tuple(argv),
+                    0,
+                    json.dumps(
+                        {
+                            "items": [
+                                {
+                                    "metadata": {"name": "gpu-1"},
+                                    "status": {
+                                        "conditions": [
+                                            {"type": "Ready", "status": "True"},
+                                            {"type": "DiskPressure", "status": "True"},
+                                        ]
+                                    },
+                                }
+                            ]
+                        }
+                    ),
+                    "",
+                )
+            return await super().run(argv, input=input, timeout=timeout)
+
+    dp_runner = _PressuredRunner()
+    monkeypatch.setattr(nvidia.k8s, "scoped_runner", lambda cluster_id=None: dp_runner)
+    with pytest.raises(GpuDriverError) as exc_info:
+        await nvidia.NvidiaProvider().install_driver("plugin", cluster_id=None)
+    assert exc_info.value.status_code == 422
+    assert "0/1 schedulable healthy nodes" in str(exc_info.value)
+    assert not any(call[0][0] == "helm" for call in dp_runner.calls)

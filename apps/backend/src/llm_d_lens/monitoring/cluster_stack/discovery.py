@@ -64,6 +64,15 @@ def _resource_ready(item: dict[str, Any]) -> tuple[int | None, int | None, list[
     return None, None, diagnostics
 
 
+def _is_terminal_pod(item: dict[str, Any]) -> bool:
+    if item.get("kind") != "Pod":
+        return False
+    status = item.get("status") or {}
+    phase = str(status.get("phase") or "")
+    reason = str(status.get("reason") or "")
+    return phase in {"Succeeded", "Failed"} or reason == "Evicted"
+
+
 def _pod_ready(item: dict[str, Any]) -> tuple[int, int, list[ComponentDiagnostic]]:
     metadata = item.get("metadata") or {}
     status = item.get("status") or {}
@@ -71,10 +80,10 @@ def _pod_ready(item: dict[str, Any]) -> tuple[int, int, list[ComponentDiagnostic
     name = str(metadata.get("name") or "")
     container_statuses = status.get("containerStatuses") or []
     total = len(container_statuses) or len(spec.get("containers") or [])
-    ready = sum(1 for container in container_statuses if container.get("ready"))
+    ready = 0 if _is_terminal_pod(item) else sum(1 for container in container_statuses if container.get("ready"))
     diagnostics: list[ComponentDiagnostic] = []
     for container in container_statuses[:3]:
-        if container.get("ready"):
+        if container.get("ready") and not _is_terminal_pod(item):
             continue
         waiting = (container.get("state") or {}).get("waiting")
         terminated = (container.get("state") or {}).get("terminated")
@@ -88,6 +97,8 @@ def _pod_ready(item: dict[str, Any]) -> tuple[int, int, list[ComponentDiagnostic
                     resource=f"pod/{name}",
                 )
             )
+    if _is_terminal_pod(item):
+        total = max(total, 1)
     return ready, total, diagnostics
 
 
@@ -98,10 +109,16 @@ def _component(
     source: str = "llmd",
 ) -> ClusterStackComponent:
     pods = [item for item in resources if item.get("kind") == "Pod"]
+    active_pods = [item for item in pods if not _is_terminal_pod(item)]
     workloads = [item for item in resources if item.get("kind") in {"Deployment", "StatefulSet", "DaemonSet"}]
     if not pods and not workloads:
         return ClusterStackComponent(name=name, status="missing", source="none")
-    readiness = [_pod_ready(item) for item in pods] if pods else [_resource_ready(item) for item in workloads]
+    if active_pods:
+        readiness = [_pod_ready(item) for item in active_pods]
+    elif workloads:
+        readiness = [_resource_ready(item) for item in workloads]
+    else:
+        readiness = [_pod_ready(item) for item in pods]
     desired_values = [value for _, value, _ in readiness if value is not None]
     ready_values = [value for value, _, _ in readiness if value is not None]
     diagnostics = [diagnostic for _, _, entries in readiness for diagnostic in entries]
@@ -219,8 +236,28 @@ def _exclude_local_and_scaled_zero(
         meta = item.get("metadata") or {}
         if meta.get("namespace") == namespace:
             continue
-        if item.get("kind") in {"Deployment", "StatefulSet"} and (item.get("spec") or {}).get("replicas") == 0:
-            continue
+        kind = item.get("kind")
+        status = item.get("status") or {}
+        if kind in {"Deployment", "StatefulSet"}:
+            if (item.get("spec") or {}).get("replicas") == 0:
+                continue
+            if int(status.get("readyReplicas", 0) or 0) <= 0:
+                continue
+        elif kind == "DaemonSet":
+            if int(status.get("numberReady", 0) or 0) <= 0:
+                continue
+        elif kind == "Pod":
+            if _is_terminal_pod(item):
+                continue
+            conditions = status.get("conditions") or []
+            if any(
+                isinstance(cond, dict) and cond.get("type") == "Ready" and cond.get("status") != "True"
+                for cond in conditions
+            ):
+                continue
+            ready, total, _ = _pod_ready(item)
+            if total <= 0 or ready < total:
+                continue
         filtered.append(item)
     return filtered
 

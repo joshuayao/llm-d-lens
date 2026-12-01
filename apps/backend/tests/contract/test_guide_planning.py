@@ -1022,3 +1022,228 @@ def test_plan_route_required_mode_allows_unverified_dra_device_classes_with_warn
     assert any("Could not verify DRA device class gpu.intel.com" in w for w in result["validation"]["warnings"])
     assert result["plannedDeployment"]["content"]
     assert result["deploymentBundle"]
+
+
+def test_cluster_profile_includes_conditions_and_unschedulable():
+    profile = sources.cluster_profile(
+        {"serverVersion": {"gitVersion": "v1.35.0"}},
+        {
+            "items": [
+                {
+                    "metadata": {"name": "n1"},
+                    "spec": {"unschedulable": True, "taints": [{"key": "dedicated", "effect": "NoSchedule"}]},
+                    "status": {
+                        "conditions": [
+                            {"type": "Ready", "status": "True"},
+                            {"type": "DiskPressure", "status": "True"},
+                        ],
+                        "allocatable": {"cpu": "8", "memory": "32Gi"},
+                    },
+                }
+            ]
+        },
+    )
+    assert profile["nodes"][0]["unschedulable"] is True
+    assert profile["nodes"][0]["conditions"] == [
+        {"type": "Ready", "status": "True"},
+        {"type": "DiskPressure", "status": "True"},
+    ]
+
+
+def test_plan_documents_merges_static_tolerations_on_worker_and_leader_templates_without_condition_taints():
+    lws = {
+        "kind": "LeaderWorkerSet",
+        "metadata": {"name": "lws-model"},
+        "spec": {
+            "replicas": 1,
+            "leaderWorkerTemplate": {
+                "size": 2,
+                "leaderTemplate": {
+                    "spec": {
+                        "containers": [
+                            {
+                                "name": "modelserver",
+                                "args": ["example/model", "--tensor-parallel-size=1"],
+                                "resources": {"limits": {"nvidia.com/gpu": 1}},
+                            }
+                        ]
+                    }
+                },
+                "workerTemplate": {
+                    "spec": {
+                        "tolerations": [{"key": "user.io/keep", "operator": "Exists", "effect": "NoSchedule"}],
+                        "containers": [
+                            {
+                                "name": "modelserver",
+                                "args": ["example/model", "--tensor-parallel-size=1"],
+                                "resources": {"limits": {"nvidia.com/gpu": 1}},
+                            }
+                        ],
+                    }
+                },
+            },
+        },
+    }
+    epp = {
+        "kind": "Deployment",
+        "metadata": {"name": "epp-proxy"},
+        "spec": {"replicas": 1, "template": {"spec": {"containers": [{"name": "epp", "image": "epp:v1"}]}}},
+    }
+    cluster = sources.cluster_profile(
+        {"serverVersion": {"gitVersion": "v1.35.0"}},
+        {
+            "items": [
+                {
+                    "metadata": {"name": "cpu-1"},
+                    "status": {
+                        "conditions": [{"type": "Ready", "status": "True"}],
+                        "allocatable": {"cpu": "16", "memory": "64Gi"},
+                    },
+                },
+                {
+                    "metadata": {"name": "gpu-pressured"},
+                    "spec": {
+                        "taints": [
+                            {"key": "node.kubernetes.io/disk-pressure", "effect": "NoSchedule"},
+                            {"key": "nvidia.com/gpu", "effect": "NoSchedule"},
+                        ]
+                    },
+                    "status": {
+                        "conditions": [
+                            {"type": "Ready", "status": "True"},
+                            {"type": "DiskPressure", "status": "True"},
+                        ],
+                        "allocatable": {"cpu": "16", "memory": "64Gi", "nvidia.com/gpu": "4"},
+                    },
+                },
+                {
+                    "metadata": {"name": "gpu-healthy"},
+                    "spec": {
+                        "taints": [
+                            {"key": "nvidia.com/gpu", "effect": "NoSchedule"},
+                        ]
+                    },
+                    "status": {
+                        "conditions": [{"type": "Ready", "status": "True"}],
+                        "allocatable": {"cpu": "16", "memory": "64Gi", "nvidia.com/gpu": "4"},
+                    },
+                },
+            ]
+        },
+    )
+    machine = {"cpu": {"logicalCores": 32}, "memoryGiB": 128, "accelerator": {"count": 4}}
+    plan = guide.plan_documents([lws, epp], "Qwen/Qwen3-0.6B", machine, cluster, {"guide": "optimized-baseline"})
+
+    gpu_tol = {"key": "nvidia.com/gpu", "operator": "Exists", "effect": "NoSchedule"}
+    planned_lws = plan["documents"][0]
+    leader_tols = planned_lws["spec"]["leaderWorkerTemplate"]["leaderTemplate"]["spec"]["tolerations"]
+    worker_tols = planned_lws["spec"]["leaderWorkerTemplate"]["workerTemplate"]["spec"]["tolerations"]
+    assert leader_tols == [gpu_tol]
+    assert worker_tols == [
+        {"key": "user.io/keep", "operator": "Exists", "effect": "NoSchedule"},
+        gpu_tol,
+    ]
+    # Non-GPU deployment on mixed CPU+GPU cluster does NOT get GPU-only taint toleration
+    planned_epp = plan["documents"][1]
+    assert "tolerations" not in planned_epp["spec"]["template"]["spec"]
+
+    tol_patches = [p for p in plan["planningPatch"] if p["path"].endswith("/tolerations")]
+    assert {p["path"] for p in tol_patches} == {
+        "/documents/0/spec/leaderWorkerTemplate/leaderTemplate/spec/tolerations",
+        "/documents/0/spec/leaderWorkerTemplate/workerTemplate/spec/tolerations",
+    }
+
+    # Second pass when tolerations are already present emits NO new toleration patches.
+    replan = guide.plan_documents(
+        deepcopy(plan["documents"]), "Qwen/Qwen3-0.6B", machine, cluster, {"guide": "optimized-baseline"}
+    )
+    assert [p for p in replan["planningPatch"] if p["path"].endswith("/tolerations")] == []
+
+
+def test_plan_documents_supports_dra_slices_and_cp_plus_gpu_only_workers():
+    dra_claim = {
+        "apiVersion": "resource.k8s.io/v1",
+        "kind": "ResourceClaimTemplate",
+        "metadata": {"name": "xpu-claim", "namespace": "default"},
+        "spec": {
+            "spec": {
+                "devices": {
+                    "requests": [{"name": "accelerator", "exactly": {"deviceClassName": "gpu.intel.com", "count": 1}}]
+                }
+            }
+        },
+    }
+    dra_dep = {
+        "kind": "Deployment",
+        "metadata": {"name": "model-dra"},
+        "spec": {
+            "replicas": 1,
+            "template": {
+                "spec": {
+                    "resourceClaims": [{"name": "xpu", "resourceClaimTemplateName": "xpu-claim"}],
+                    "containers": [
+                        {
+                            "name": "modelserver",
+                            "args": ["example/model", "--tensor-parallel-size=1"],
+                            "resources": {"claims": [{"name": "xpu"}]},
+                        }
+                    ],
+                }
+            },
+        },
+    }
+    epp = {
+        "kind": "Deployment",
+        "metadata": {"name": "epp-proxy"},
+        "spec": {"replicas": 1, "template": {"spec": {"containers": [{"name": "epp", "image": "epp:v1"}]}}},
+    }
+    cluster = sources.cluster_profile(
+        {"serverVersion": {"gitVersion": "v1.35.0"}},
+        {
+            "items": [
+                {
+                    "metadata": {"name": "cp-1"},
+                    "spec": {"taints": [{"key": "node-role.kubernetes.io/control-plane", "effect": "NoSchedule"}]},
+                    "status": {
+                        "conditions": [{"type": "Ready", "status": "True"}],
+                        "allocatable": {"cpu": "8", "memory": "32Gi"},
+                    },
+                },
+                {
+                    "metadata": {
+                        "name": "xpu-1",
+                        "labels": {"intel.feature.node.kubernetes.io/gpu": "true"},
+                    },
+                    "spec": {"taints": [{"key": "intel.com/gpu", "effect": "NoSchedule"}]},
+                    "status": {
+                        "conditions": [{"type": "Ready", "status": "True"}],
+                        "allocatable": {"cpu": "32", "memory": "128Gi"},
+                    },
+                },
+            ]
+        },
+        device_classes={"items": [{"metadata": {"name": "gpu.intel.com"}}]},
+        resource_slices={
+            "items": [
+                {
+                    "metadata": {"name": "xpu-1-slice"},
+                    "spec": {
+                        "nodeName": "xpu-1",
+                        "driver": "gpu.intel.com",
+                        "devices": [{"name": "card0", "capacity": {"memory": {"value": "48Gi"}}}],
+                    },
+                }
+            ]
+        },
+    )
+    machine = {"cpu": {"logicalCores": 32}, "memoryGiB": 128, "accelerator": {"count": 1, "memoryGiB": 48}}
+    plan = guide.plan_documents(
+        [dra_claim, dra_dep, epp],
+        "Qwen/Qwen3-0.6B",
+        machine,
+        cluster,
+        {"guide": "optimized-baseline", "accelerator": "xpu"},
+    )
+    intel_tol = {"key": "intel.com/gpu", "operator": "Exists", "effect": "NoSchedule"}
+    assert plan["documents"][1]["spec"]["template"]["spec"]["tolerations"] == [intel_tol]
+    assert plan["documents"][2]["spec"]["template"]["spec"]["tolerations"] == [intel_tol]

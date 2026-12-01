@@ -5,7 +5,7 @@ import { usePolling } from '../../../shared/lib/usePolling';
 import { useResourceList } from '../../../shared/lib/useResourceList';
 import { Fragment, useCallback, useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
-import { Activity, AlertCircle, Boxes, ChevronDown, ChevronUp, Cpu, Gpu, HardDrive, MemoryStick, MoreVertical, Network, Pencil, Plus, Rocket, Server, Trash2, Webcam } from 'lucide-react';
+import { Activity, AlertCircle, AlertTriangle, Boxes, ChevronDown, ChevronUp, Cpu, Gpu, HardDrive, MemoryStick, MoreVertical, Network, Pencil, Plus, Rocket, Server, Trash2, Webcam } from 'lucide-react';
 import { Badge, Button, EmptyState, Input, Label, Modal, Panel, SectionLabel, Select, Textarea, ModuleHeader, ModulePage } from '../../../shared/ui';
 import { HelpTooltip } from '../../../shared/ui/FormControls';
 import { FormError } from '../../../shared/ui/FormError';
@@ -20,8 +20,13 @@ import { VIEW_PERMISSIONS } from '../../auth/permissions';
 import {
     clusterHealthIsAbnormal,
     describeMonitoringNotice,
+    describeNodeSchedulingNotice,
     monitoringCardDisplay,
     monitoringMetricStatus,
+    nodeConditionTaints,
+    nodeHealthStatus,
+    nodePressureConditions,
+    nodeStaticBlockingTaints,
 } from './ClusterMonitoringStack/preflightPresentation';
 
 function request(path, options = {}) {
@@ -538,11 +543,18 @@ export default function OptimizationClusterOverview({ onNavigate, onToggleMobile
             setMaintenanceConfirm(null);
         }
     };
+    const healthySchedulableNodes = nodes.filter((node) => nodeHealthStatus(node) === 'ready').length;
+    const pressuredOrTaintedNodeCount = nodes.filter((node) => nodeHealthStatus(node) === 'degraded').length;
     const workersMetric = nodesTotal === 0
         ? { status: 'absent', label: 'No workers' }
-        : nodesReady === nodesTotal
-            ? { status: 'ready', label: 'Ready' }
-            : { status: 'degraded', label: 'Degraded' };
+        : healthySchedulableNodes === 0 && (pressuredOrTaintedNodeCount > 0 || nodes.some((node) => node.schedulingDisabled))
+            ? { status: 'failed', label: 'Unschedulable' }
+            : nodesReady < nodesTotal || pressuredOrTaintedNodeCount > 0
+                ? { status: 'degraded', label: 'Degraded' }
+                : { status: 'ready', label: 'Ready' };
+    const workersDetail = nodesTotal > 0 && healthySchedulableNodes < nodesTotal
+        ? `${healthySchedulableNodes}/${nodesTotal} schedulable`
+        : undefined;
     // Hardware totals from the backend (`hardware.cpuCores`, etc.) sum every
     // *registered* worker node's capacity, including ones currently
     // NotReady/offline -- i.e. the cluster's "planned" capacity. The
@@ -623,6 +635,7 @@ export default function OptimizationClusterOverview({ onNavigate, onToggleMobile
         telemetrySource,
         prometheusReachable,
     });
+    const nodeSchedulingNotice = describeNodeSchedulingNotice(nodes);
 
     const hasClusterAbnormality = Boolean(clusterHealthIsAbnormal(overview));
 
@@ -889,9 +902,39 @@ export default function OptimizationClusterOverview({ onNavigate, onToggleMobile
                             </PermissionGate>
                         </div>
                     )}
+                    {nodeSchedulingNotice && (
+                        <div
+                            role={nodeSchedulingNotice.tone === 'danger' ? 'alert' : 'status'}
+                            className={cn(
+                                'flex items-start gap-2.5 rounded-2xl border px-5 py-4 text-sm',
+                                nodeSchedulingNotice.tone === 'danger'
+                                    ? 'border-red-500/35 bg-red-500/10 text-red-900 dark:text-red-200'
+                                    : 'border-amber-500/30 bg-amber-500/10 text-amber-900 dark:text-amber-200',
+                            )}
+                        >
+                            <AlertTriangle
+                                className={cn(
+                                    'mt-0.5 h-4 w-4 shrink-0',
+                                    nodeSchedulingNotice.tone === 'danger'
+                                        ? 'text-red-500 dark:text-red-400'
+                                        : 'text-amber-500 dark:text-amber-400',
+                                )}
+                                aria-hidden="true"
+                            />
+                            <div className="min-w-0 space-y-0.5">
+                                <p className="font-medium">{nodeSchedulingNotice.title}</p>
+                                <p className="text-xs opacity-90">{nodeSchedulingNotice.message}</p>
+                                {nodeSchedulingNotice.affectedNodes?.length > 0 && (
+                                    <p className="text-[11px] opacity-80">
+                                        Affected nodes: {nodeSchedulingNotice.affectedNodes.join('; ')}
+                                    </p>
+                                )}
+                            </div>
+                        </div>
+                    )}
                     <section className="flex flex-col gap-3">
                         <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-3">
-                            <ClusterMetricCard icon={<Server size={13} />} title="Workers" value={nodesReady} unit={`/ ${nodesTotal}`} status={workersMetric} />
+                            <ClusterMetricCard icon={<Server size={13} />} title="Workers" value={nodesReady} unit={`/ ${nodesTotal}`} status={workersMetric} detail={workersDetail} />
                             <ClusterMetricCard icon={<Cpu size={13} />} title="CPU" value={cpuDisplay.value} unit={cpuDisplay.unit} status={cpuMetric} usagePercent={hardware.cpuUsagePercent} showUsageBar />
                             <ClusterMetricCard icon={<MemoryStick size={13} />} title="Memory" value={memoryDisplay.value} unit={memoryDisplay.unit} status={memoryMetric} usagePercent={hardware.memoryUsagePercent} showUsageBar />
                             <ClusterMetricCard icon={<Gpu size={13} />} title="Deployable GPU" value={gpuDisplay.value} unit={gpuDisplay.unit} status={gpuMetric} usagePercent={hardware.gpuUsagePercent} showUsageBar />
@@ -983,6 +1026,37 @@ export default function OptimizationClusterOverview({ onNavigate, onToggleMobile
                                             const nodeGpus = getNodeGpus(node);
                                             const gpuCount = node.gpuCount || nodeGpus.length;
                                             const isMaintenance = Boolean(node.schedulingDisabled);
+                                            const pressureConditions = nodePressureConditions(node);
+                                            const conditionTaints = nodeConditionTaints(node);
+                                            const staticBlockingTaints = nodeStaticBlockingTaints(node);
+                                            const allTaints = Array.isArray(node.taints) && node.taints.length > 0
+                                                ? node.taints
+                                                : [...conditionTaints, ...staticBlockingTaints];
+                                            const formatTaint = (taint) => {
+                                                const kv = taint?.value ? `${taint.key}=${taint.value}` : String(taint?.key || '');
+                                                return taint?.effect ? `${kv}:${taint.effect}` : kv;
+                                            };
+                                            const fullTaintTooltip = allTaints.length > 0
+                                                ? `Taints: ${allTaints.map(formatTaint).join(', ')}`
+                                                : undefined;
+                                            const visibleBlockingTaints = [
+                                                ...conditionTaints.filter(
+                                                    (taint) =>
+                                                        (taint.effect === 'NoSchedule' || taint.effect === 'NoExecute')
+                                                        && !(isMaintenance && taint.key === 'node.kubernetes.io/unschedulable'),
+                                                ),
+                                                ...staticBlockingTaints,
+                                            ];
+                                            const healthStatus = nodeHealthStatus(node);
+                                            const healthLabel = healthStatus === 'failed'
+                                                ? 'Not ready'
+                                                : healthStatus === 'degraded'
+                                                    ? (pressureConditions.length > 0
+                                                        ? `Degraded (${pressureConditions.join(', ')})`
+                                                        : 'Degraded (condition taint)')
+                                                    : healthStatus === 'pending'
+                                                        ? 'Maintenance (cordoned)'
+                                                        : 'Ready';
                                             const gpuPanelId = `worker-gpus-${String(node.name || 'node').replace(/[^a-zA-Z0-9_-]/g, '_')}`;
                                             const toggleNodeExpanded = () => setExpandedNodeName((current) => (current === node.name ? null : node.name));
                                             const nodeFallbackModel = Object.values(node.gpuModelsByProfile || {})
@@ -1011,7 +1085,7 @@ export default function OptimizationClusterOverview({ onNavigate, onToggleMobile
                                                             )}
                                                         </td>
                                                         <td className="px-5 py-3">
-                                                            <div className="flex items-center gap-2">
+                                                            <div className="flex flex-wrap items-center gap-2">
                                                                 <button
                                                                     type="button"
                                                                     onClick={(event) => {
@@ -1034,17 +1108,39 @@ export default function OptimizationClusterOverview({ onNavigate, onToggleMobile
                                                                 <span
                                                                     className={cn(
                                                                         'h-1.5 w-1.5 shrink-0 rounded-full motion-safe:animate-pulse [animation-duration:2.4s]',
-                                                                        statusDotClass(node.ready ? 'ready' : 'failed'),
+                                                                        statusDotClass(healthStatus),
                                                                     )}
-                                                                    title={node.ready ? 'Ready' : 'Not ready'}
-                                                                    aria-label={node.ready ? 'Ready' : 'Not ready'}
+                                                                    title={healthLabel}
+                                                                    aria-label={healthLabel}
                                                                 />
                                                                 <span className="font-mono text-[15px] text-theme-text">{node.name}</span>
                                                                 {isMaintenance && (
-                                                                    <Badge tone="warning" size="xs" className="rounded-full">
+                                                                    <Badge tone="warning" size="xs" className="rounded-full" title={fullTaintTooltip}>
                                                                         Maintenance
                                                                     </Badge>
                                                                 )}
+                                                                {pressureConditions.map((condition) => (
+                                                                    <Badge
+                                                                        key={condition}
+                                                                        tone="danger"
+                                                                        size="xs"
+                                                                        className="rounded-full"
+                                                                        title={fullTaintTooltip || `${condition}=True`}
+                                                                    >
+                                                                        {condition}
+                                                                    </Badge>
+                                                                ))}
+                                                                {visibleBlockingTaints.map((taint, taintIdx) => (
+                                                                    <Badge
+                                                                        key={`${taint.key}-${taint.value}-${taint.effect}-${taintIdx}`}
+                                                                        tone="warning"
+                                                                        size="xs"
+                                                                        className="rounded-full"
+                                                                        title={fullTaintTooltip}
+                                                                    >
+                                                                        {formatTaint(taint)}
+                                                                    </Badge>
+                                                                ))}
                                                             </div>
                                                         </td>
                                                         <td className="px-5 py-3"><UtilizationBar capacity={`${formatCores(node.cpu)} cores`} value={node.cpuUsagePercent} /></td>

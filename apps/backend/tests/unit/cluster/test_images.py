@@ -58,6 +58,12 @@ def test_render_puller_daemonset_pulls_every_image_privileged():
     assert "privileged: true" in manifest
     assert "hostPID: true" in manifest
 
+    import yaml
+
+    parsed = yaml.safe_load(manifest)
+    tolerations = parsed["spec"]["template"]["spec"]["tolerations"]
+    assert tolerations == [{"operator": "Exists", "effect": "NoSchedule"}]
+
 
 def test_prepull_images_uses_custom_vllm_image_instead_of_profile_defaults():
     custom = "registry.internal:5000/org/vllm:v0.8.5"

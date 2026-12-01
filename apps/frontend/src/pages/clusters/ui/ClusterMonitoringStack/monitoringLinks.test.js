@@ -28,12 +28,17 @@ import {
     checkTone,
     clusterHealthIsAbnormal,
     describeMonitoringNotice,
+    describeNodeSchedulingNotice,
     getNonAdminAcceleratorAction,
     getNonAdminClusterStackAction,
     isOptionalAbsentComponent,
     monitoringCardDisplay,
     monitoringIsAbnormal,
     monitoringMetricStatus,
+    nodeConditionTaints,
+    nodeHealthStatus,
+    nodePressureConditions,
+    nodeStaticBlockingTaints,
     summarizeMonitoringComponents,
 } from './preflightPresentation.js';
 
@@ -839,4 +844,104 @@ test('monitoring backend clients forward custom monitoringNamespace across clust
     } finally {
         globalThis.fetch = previousFetch;
     }
+});
+
+test('node pressure and taint helpers classify node health, scheduling notices, and cluster health', () => {
+    const pressuredNode = {
+        name: 'worker-disk',
+        ready: true,
+        schedulingDisabled: false,
+        diskPressure: true,
+        pressureConditions: ['DiskPressure'],
+        taints: [
+            { key: 'node.kubernetes.io/disk-pressure', value: '', effect: 'NoSchedule' },
+            { key: 'nvidia.com/gpu', value: 'present', effect: 'NoSchedule' },
+            { key: 'tier', value: 'batch', effect: 'PreferNoSchedule' },
+        ],
+        conditionTaints: [{ key: 'node.kubernetes.io/disk-pressure', value: '', effect: 'NoSchedule' }],
+        blockingTaints: [
+            { key: 'node.kubernetes.io/disk-pressure', value: '', effect: 'NoSchedule' },
+            { key: 'nvidia.com/gpu', value: 'present', effect: 'NoSchedule' },
+        ],
+        schedulable: false,
+    };
+    const healthyGpuNode = {
+        name: 'worker-gpu',
+        ready: true,
+        schedulingDisabled: false,
+        pressureConditions: [],
+        taints: [
+            { key: 'nvidia.com/gpu', value: 'present', effect: 'NoSchedule' },
+            { key: 'tier', value: 'gpu', effect: 'PreferNoSchedule' },
+        ],
+        conditionTaints: [],
+        blockingTaints: [{ key: 'nvidia.com/gpu', value: 'present', effect: 'NoSchedule' }],
+        schedulable: true,
+    };
+    const cordonedNode = {
+        name: 'worker-maint',
+        ready: true,
+        schedulingDisabled: true,
+        conditionTaints: [{ key: 'node.kubernetes.io/unschedulable', value: '', effect: 'NoSchedule' }],
+        schedulable: false,
+    };
+    const notReadyNode = {
+        name: 'worker-down',
+        ready: false,
+        schedulable: false,
+    };
+
+    assert.deepEqual(nodePressureConditions(pressuredNode), ['DiskPressure']);
+    assert.deepEqual(nodePressureConditions({ diskPressure: true, memoryPressure: true }), ['DiskPressure', 'MemoryPressure']);
+    assert.deepEqual(nodeConditionTaints(pressuredNode), [
+        { key: 'node.kubernetes.io/disk-pressure', value: '', effect: 'NoSchedule' },
+    ]);
+    assert.deepEqual(nodeStaticBlockingTaints(pressuredNode), [
+        { key: 'nvidia.com/gpu', value: 'present', effect: 'NoSchedule' },
+    ]);
+    assert.deepEqual(nodeStaticBlockingTaints(healthyGpuNode), [
+        { key: 'nvidia.com/gpu', value: 'present', effect: 'NoSchedule' },
+    ]);
+
+    assert.equal(nodeHealthStatus(notReadyNode), 'failed');
+    assert.equal(nodeHealthStatus(pressuredNode), 'degraded');
+    assert.equal(nodeHealthStatus(cordonedNode), 'pending');
+    assert.equal(nodeHealthStatus(healthyGpuNode), 'ready');
+
+    assert.equal(describeNodeSchedulingNotice([]), null);
+    assert.equal(describeNodeSchedulingNotice([healthyGpuNode]), null);
+
+    const allBlocked = describeNodeSchedulingNotice([pressuredNode]);
+    assert.equal(allBlocked.tone, 'danger');
+    assert.match(allBlocked.title, /^0\/1 healthy schedulable nodes available/);
+    assert.match(allBlocked.affectedNodes[0], /worker-disk.*DiskPressure=True/);
+
+    const partialBlocked = describeNodeSchedulingNotice([pressuredNode, healthyGpuNode]);
+    assert.equal(partialBlocked.tone, 'warning');
+    assert.match(partialBlocked.title, /^1\/2 healthy schedulable nodes available/);
+    assert.equal(partialBlocked.affectedNodes.length, 1);
+
+    // clusterHealthIsAbnormal flags pressure or condition taints even when ready=true and diskUsagePercent < 75.
+    assert.equal(
+        clusterHealthIsAbnormal({
+            kubernetes: {
+                monitoringRequired: false,
+                nodes: [{ ...pressuredNode, cpu: 8, memoryBytes: 16e9, gpuCount: 1 }],
+                hardware: { cpuCores: 8, memoryBytes: 16e9, gpuCount: 1, diskUsagePercent: 40 },
+                components: { monitoring: { status: 'ready', installed: true } },
+            },
+        }),
+        true,
+    );
+    assert.equal(
+        clusterHealthIsAbnormal({
+            kubernetes: {
+                monitoringRequired: false,
+                nodes: [{ ...healthyGpuNode, cpu: 8, memoryBytes: 16e9, gpuCount: 1 }],
+                hardware: { cpuCores: 8, memoryBytes: 16e9, gpuCount: 1, diskUsagePercent: 40 },
+                components: { monitoring: { status: 'ready', installed: true } },
+            },
+        }),
+        false,
+    );
 });

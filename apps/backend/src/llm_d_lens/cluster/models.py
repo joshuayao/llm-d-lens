@@ -355,12 +355,27 @@ class GpuDeviceSummary(StrictModel):
     vram_bandwidth_percent: float = Field(default=0.0, alias="vramBandwidthPercent")
 
 
+class NodeTaintSummary(StrictModel):
+    key: str
+    value: str = ""
+    effect: str = ""
+
+
 class NodeSummary(StrictModel):
     name: str
     version: str
     os_image: str = Field(alias="osImage")
     ready: bool
     scheduling_disabled: bool = Field(default=False, alias="schedulingDisabled")
+    disk_pressure: bool = Field(default=False, alias="diskPressure")
+    memory_pressure: bool = Field(default=False, alias="memoryPressure")
+    pid_pressure: bool = Field(default=False, alias="pidPressure")
+    network_unavailable: bool = Field(default=False, alias="networkUnavailable")
+    pressure_conditions: list[str] = Field(default_factory=list, alias="pressureConditions")
+    taints: list[NodeTaintSummary] = Field(default_factory=list)
+    condition_taints: list[NodeTaintSummary] = Field(default_factory=list, alias="conditionTaints")
+    blocking_taints: list[NodeTaintSummary] = Field(default_factory=list, alias="blockingTaints")
+    schedulable: bool = True
     cpu: float = 0.0
     cpu_usage_percent: float | None = Field(default=None, alias="cpuUsagePercent")
     memory_bytes: int = Field(default=0, alias="memoryBytes")

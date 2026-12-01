@@ -28,6 +28,11 @@ from typing import Any
 import yaml
 
 from llm_d_lens.hardware.service import NFD_FEATURE_RULES_CRD
+from llm_d_lens.infrastructure.kubernetes import (
+    extract_helm_upgrade_target,
+    render_helm_pending_recovery_function,
+    render_node_schedulability_preflight_function,
+)
 from llm_d_lens.model_service.gateway_providers import (
     AGENTGATEWAY_API,
     AGENTGATEWAY_API_GROUP,
@@ -950,6 +955,8 @@ def _render_helm_command_with_nfd_coexistence(
     ext_var: str,
     coexistence: NfdCoexistence,
 ) -> list[str]:
+    if apply.stdin is None:
+        raise AdminScriptValidationError(f"admin helm operation {operation_id!r} must use values stdin")
     base_lines = _render_command(apply, operation_id)
     if len(base_lines) < 2:
         raise AdminScriptValidationError(f"admin helm operation {operation_id!r} must use values stdin")
@@ -1251,11 +1258,19 @@ def _render_command(apply: OperationApply, operation_id: str) -> list[str]:
         raise AdminScriptValidationError(f"admin command operation {operation_id!r} has no argv")
     argv = [_text(argument, "command argument") for argument in apply.argv]
     istioctl_version = _resolve_command_tool(apply, operation_id, argv)
+    helm_target: tuple[str, str] | None = None
     if argv[0] == "helm":
         if any(argument.startswith("--set") for argument in argv[1:]):
             raise AdminScriptValidationError(f"admin helm operation {operation_id!r} must use --values, never --set")
         if argv[1:3] != ["upgrade", "--install"]:
             raise AdminScriptValidationError(f"admin helm operation {operation_id!r} must use 'helm upgrade --install'")
+        helm_target = extract_helm_upgrade_target(argv)
+        if helm_target is None:
+            raise AdminScriptValidationError(
+                f"admin helm operation {operation_id!r} must specify a valid Helm release and namespace"
+            )
+        _validate_resource_name(helm_target[0], "helm release")
+        _validate_namespace(helm_target[1], "helm namespace")
     lines: list[str] = []
     if istioctl_version is not None:
         lines.append(f"ensure_istioctl {shlex.quote(istioctl_version)}")
@@ -1263,6 +1278,11 @@ def _render_command(apply: OperationApply, operation_id: str) -> list[str]:
     else:
         command_str = shlex.join(argv)
     if apply.stdin is None:
+        if helm_target is not None:
+            release, namespace = helm_target
+            lines.append(
+                f"recover_pending_helm_release {_quote(release, 'helm release')} {_quote(namespace, 'helm namespace')}"
+            )
         lines.append(command_str)
         return lines
     stdin = _text_stripped(apply.stdin, f"{operation_id} stdin")
@@ -1286,6 +1306,11 @@ def _render_command(apply: OperationApply, operation_id: str) -> list[str]:
         if not any(argv[index] in {"--values", "-f"} and argv[index + 1] == "-" for index in range(len(argv) - 1)):
             raise AdminScriptValidationError(
                 f"admin helm operation {operation_id!r} must read stdin through --values -"
+            )
+        if helm_target is not None:
+            release, namespace = helm_target
+            lines.append(
+                f"recover_pending_helm_release {_quote(release, 'helm release')} {_quote(namespace, 'helm namespace')}"
             )
         placeholder = "__LENS_STDIN_FILE__"
         rewritten = [
@@ -1665,12 +1690,31 @@ def render_admin_operations_script(
     if rbac_placement == "before_marker":
         body_lines.extend(rbac_lines)
 
+    needs_schedulability_gate = (
+        uses_helm
+        or uses_istioctl
+        or any(
+            wait.kind in {"rollout", "helm", "gateway-programmed", "driver-status"}
+            for operation in ordered
+            for wait in operation.apply.wait
+        )
+    )
+
     lines.append('command -v kubectl >/dev/null 2>&1 || die "kubectl is required on PATH to run this script."')
     if uses_helm:
         lines.append('command -v helm >/dev/null 2>&1 || die "helm is required on PATH to run this script."')
     lines.append("")
+    if needs_schedulability_gate:
+        lines.extend(render_node_schedulability_preflight_function())
+        lines.append("")
+    if uses_helm:
+        lines.extend(render_helm_pending_recovery_function())
+        lines.append("")
     if uses_istioctl:
         lines.extend(_istioctl_helper_lines())
+        lines.append("")
+    if needs_schedulability_gate:
+        lines.append("check_cluster_schedulability")
         lines.append("")
     lines.extend(body_lines)
 

@@ -17,6 +17,7 @@ from typing import Any
 import yaml
 
 from llm_d_lens.infrastructure.kubernetes import (
+    DAEMONSET_NOSCHEDULE_TOLERATIONS,
     cluster_info,
     current_context,
     get_namespace,
@@ -25,6 +26,8 @@ from llm_d_lens.infrastructure.kubernetes import (
     helm_status,
     label_node,
     list_resources,
+    render_helm_pending_recovery_function,
+    render_node_schedulability_preflight_function,
     scoped_runner,
     validate_namespace,
 )
@@ -760,6 +763,10 @@ class IntelGpuProvider:
             f"grafana.namespace={monitoring_namespace}",
             "--set",
             "config.service.pipelines.metrics.exporters={intel_xpu_info,prometheus}",
+            "--set",
+            "tolerations[0].operator=Exists",
+            "--set",
+            "tolerations[0].effect=NoSchedule",
             "--namespace",
             request.namespace,
         ]
@@ -1052,6 +1059,7 @@ class IntelGpuProvider:
         values_dict = {
             "gpuAccess": effective_mode,
             "nodeSelector": node_selector,
+            "tolerations": [dict(t) for t in DAEMONSET_NOSCHEDULE_TOLERATIONS],
             "prometheus": {
                 "monitor": "__SM_ENABLED__",
                 "release": mon_rel,
@@ -1149,6 +1157,10 @@ class IntelGpuProvider:
             'TMP_DIR="$(mktemp -d)"',
             "trap 'rm -rf -- \"$TMP_DIR\"' EXIT",
             "",
+            *render_helm_pending_recovery_function(),
+            "",
+            *render_node_schedulability_preflight_function(),
+            "",
             f"DS_LIST=\"$(kubectl get daemonset --all-namespaces -o jsonpath='{ds_jsonpath}')\"",
             (
                 'EXISTING_DS="$(printf \'%s\\n\' "$DS_LIST" '
@@ -1174,10 +1186,13 @@ class IntelGpuProvider:
             ),
             values_yaml,
             "LENS_XPUMD_VALUES",
+            "  check_cluster_schedulability",
+            '  recover_pending_helm_release "$RELEASE_NAME" "$TARGET_NS"',
             '  helm upgrade --install "$RELEASE_NAME" "$CHART_REPO" \\',
             '    --version "$CHART_VERSION" \\',
             '    --namespace "$TARGET_NS" \\',
             "    --create-namespace \\",
+            "    --cleanup-on-fail \\",
             '    --values "$VALUES_FILE" \\',
             "    --wait \\",
             "    --timeout 5m",

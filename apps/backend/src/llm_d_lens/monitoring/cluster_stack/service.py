@@ -22,9 +22,17 @@ from pydantic import ValidationError
 from sqlalchemy.exc import SQLAlchemyError
 
 from llm_d_lens.infrastructure.kubernetes import (
+    BASELINE_CONTROL_PLANE_TOLERATIONS,
+    DAEMONSET_NOSCHEDULE_TOLERATIONS,
     PortForwardError,
+    check_cluster_schedulability,
+    common_cluster_static_tolerations,
     ensure_port_forward,
     kubeconfig_environment,
+    merge_tolerations,
+    render_helm_pending_recovery_function,
+    render_node_schedulability_preflight_function,
+    render_static_taint_tolerations_overlay_function,
     scoped_runner,
 )
 from llm_d_lens.infrastructure.kubernetes import validate_namespace as validate_namespace
@@ -851,6 +859,42 @@ async def preflight(
         )
     )
     warnings = []
+    active_runner = _runner(cluster_id)
+    if active_runner is not None and callable(getattr(active_runner, "run", None)):
+        sched_report = await check_cluster_schedulability(
+            runner=active_runner,
+            cluster_id=cluster_id,
+            enrich_disk_pressure=True,
+        )
+        if sched_report is not None:
+            if sched_report.total_nodes > 0 and not sched_report.has_schedulable_node:
+                checks.append(
+                    PreflightCheck(
+                        name="node_schedulability",
+                        passed=False,
+                        blocking=True,
+                        message=sched_report.summary,
+                    )
+                )
+            elif sched_report.unschedulable_nodes:
+                checks.append(
+                    PreflightCheck(
+                        name="node_schedulability",
+                        passed=False,
+                        blocking=False,
+                        message=sched_report.summary,
+                    )
+                )
+                warnings.append(sched_report.summary)
+            else:
+                checks.append(
+                    PreflightCheck(
+                        name="node_schedulability",
+                        passed=True,
+                        blocking=True,
+                        message=sched_report.summary,
+                    )
+                )
     if request.mode == "individual":
         warnings.append("Workload namespaces must be labeled for this individual monitoring stack")
     if reinstalling_existing:
@@ -878,7 +922,7 @@ async def preflight(
         if request.enable_tls:
             command.append("--enable-tls")
     return ClusterStackPreflightResponse(
-        allowed=all(check.passed for check in checks),
+        allowed=all(check.passed for check in checks if check.blocking),
         status=snapshot.status,
         checks=checks,
         warnings=warnings,
@@ -897,11 +941,32 @@ def _resolve_configured_node_ports_for_cluster(cluster_id: str | None) -> tuple[
     return prom_np, graf_np
 
 
+async def _best_effort_cluster_nodes(cluster_id: str | None) -> list[Mapping[str, Any]]:
+    active_runner = _runner(cluster_id)
+    if active_runner is None or not callable(getattr(active_runner, "run", None)):
+        return []
+    try:
+        res = await active_runner.run(["kubectl", "get", "nodes", "-o", "json"], timeout=15)
+    except (FileNotFoundError, TimeoutError, OSError):
+        return []
+    if getattr(res, "returncode", 1) != 0:
+        return []
+    try:
+        payload = json.loads(getattr(res, "stdout", "") or "{}")
+    except (json.JSONDecodeError, TypeError, ValueError):
+        return []
+    items = payload.get("items") if isinstance(payload, Mapping) else None
+    if not isinstance(items, list):
+        return []
+    return [item for item in items if isinstance(item, Mapping)]
+
+
 def _render_online_installer_script(
     request: ClusterStackInstallRequest,
     *,
     upstream_script: Path,
     cluster_id: str | None = None,
+    extra_tolerations: Sequence[Mapping[str, Any]] | None = None,
 ) -> str:
     """Render an online installer wrapper applying multi-namespace overrides, KSM detection & RBAC."""
     mon_ns = validate_namespace(request.namespace or DEFAULT_MONITORING_NAMESPACE)
@@ -913,6 +978,7 @@ def _render_online_installer_script(
         grafana_node_port=graf_np,
         individual=(request.mode == "individual"),
         enable_tls=bool(request.enable_tls),
+        extra_tolerations=extra_tolerations,
     )
     upstream_dir_q = shlex.quote(str(upstream_script.parent))
     rel_q = shlex.quote(KUBE_PROMETHEUS_STACK_RELEASE)
@@ -961,11 +1027,13 @@ def _write_online_installer_script(
     *,
     upstream_script: Path,
     cluster_id: str | None = None,
+    extra_tolerations: Sequence[Mapping[str, Any]] | None = None,
 ) -> Path:
     script_body = _render_online_installer_script(
         request,
         upstream_script=upstream_script,
         cluster_id=cluster_id,
+        extra_tolerations=extra_tolerations,
     )
     installer_dir = prism_temp_root("cluster-stack-installers")
     installer_dir.mkdir(parents=True, exist_ok=True)
@@ -1000,23 +1068,31 @@ async def install(
         for check in result.checks:
             if check.name == "permissions" and not check.passed:
                 raise ClusterStackError("INSUFFICIENT_PERMISSIONS", check.message, status_code=403)
-        if result.status == "ready":
+        if not resolved_request.reinstall and result.status == "ready":
             raise ClusterStackError("ALREADY_INSTALLED", "Monitoring stack is already installed", status_code=409)
-        if result.status == "degraded":
+        if not resolved_request.reinstall and result.status == "degraded":
             raise ClusterStackError(
                 "RESIDUAL_RESOURCES_FOUND",
                 "Monitoring resources already exist and require manual repair",
                 status_code=409,
             )
+        for check in result.checks:
+            if check.name == "node_schedulability" and not check.passed and check.blocking:
+                raise ClusterStackError("NO_SCHEDULABLE_NODES", check.message, status_code=422)
         raise ClusterStackError("PREFLIGHT_FAILED", "Monitoring installation preflight failed", status_code=400)
     snapshot = await get_status(resolved_ns, cluster_id=cluster_id)
     upstream_script = await installer_path(cluster_id)
     if upstream_script is None:
         raise ClusterStackError("PREFLIGHT_FAILED", "llm-d monitoring installer is unavailable", status_code=400)
+    nodes = await _best_effort_cluster_nodes(cluster_id)
+    extra_tolerations = (
+        common_cluster_static_tolerations(nodes, include_control_plane_baseline=False) if nodes else None
+    )
     script = _write_online_installer_script(
         resolved_request,
         upstream_script=upstream_script,
         cluster_id=cluster_id,
+        extra_tolerations=extra_tolerations,
     )
     try:
         operation = await operations.create(
@@ -1254,7 +1330,14 @@ def _build_stack_values_dict(
     ns_hash: str | None,
     individual: bool = False,
     enable_tls: bool = False,
+    extra_tolerations: Sequence[Mapping[str, Any]] | None = None,
 ) -> dict[str, Any]:
+    pod_tolerations = merge_tolerations(
+        BASELINE_CONTROL_PLANE_TOLERATIONS,
+        extra_tolerations or (),
+        strip_kubelet_conditions=True,
+    )
+
     if individual:
         label_match = {"matchLabels": {"monitoring-ns": mon_ns}}
         prom_spec: dict[str, Any] = {
@@ -1280,6 +1363,8 @@ def _build_stack_values_dict(
         }
         search_namespace = "ALL"
 
+    prom_spec["tolerations"] = [dict(t) for t in pod_tolerations]
+
     if enable_tls:
         prom_spec["web"] = {
             "tlsConfig": {
@@ -1289,6 +1374,7 @@ def _build_stack_values_dict(
         }
 
     grafana_cfg: dict[str, Any] = {
+        "tolerations": [dict(t) for t in pod_tolerations],
         "sidecar": {
             "dashboards": {
                 "enabled": True,
@@ -1296,7 +1382,7 @@ def _build_stack_values_dict(
                 "labelValue": "1",
                 "searchNamespace": search_namespace,
             }
-        }
+        },
     }
     if enable_tls:
         prom_svc_name = (
@@ -1321,7 +1407,10 @@ def _build_stack_values_dict(
             }
         }
 
-    ksm_subchart: dict[str, Any] = {"enabled": "__KSM_ENABLED__"}
+    ksm_subchart: dict[str, Any] = {
+        "enabled": "__KSM_ENABLED__",
+        "tolerations": [dict(t) for t in pod_tolerations],
+    }
     values_dict: dict[str, Any] = {}
     if ns_hash is not None:
         values_dict["fullnameOverride"] = f"{rel_name}-{ns_hash}"
@@ -1330,19 +1419,34 @@ def _build_stack_values_dict(
 
     values_dict.update(
         {
-            "prometheusOperator": {"enabled": "__OP_ENABLED__"},
+            "prometheusOperator": {
+                "enabled": "__OP_ENABLED__",
+                "tolerations": [dict(t) for t in pod_tolerations],
+                "admissionWebhooks": {
+                    "patch": {
+                        "tolerations": [dict(t) for t in pod_tolerations],
+                    }
+                },
+            },
             "nodeExporter": {"enabled": "__NE_ENABLED__"},
             "kubeStateMetrics": {"enabled": "__KSM_ENABLED__"},
             "prometheus": {"prometheusSpec": prom_spec},
             "grafana": grafana_cfg,
             "kube-state-metrics": ksm_subchart,
-            "alertmanager": {"enabled": True},
+            "alertmanager": {
+                "enabled": True,
+                "alertmanagerSpec": {
+                    "tolerations": [dict(t) for t in pod_tolerations],
+                },
+            },
         }
     )
+    ne_subchart: dict[str, Any] = {
+        "tolerations": [dict(t) for t in DAEMONSET_NOSCHEDULE_TOLERATIONS],
+    }
     if ns_hash is not None:
-        values_dict["prometheus-node-exporter"] = {
-            "fullnameOverride": f"{rel_name}-{ns_hash}-ne",
-        }
+        ne_subchart["fullnameOverride"] = f"{rel_name}-{ns_hash}-ne"
+    values_dict["prometheus-node-exporter"] = ne_subchart
     return values_dict
 
 
@@ -1420,6 +1524,7 @@ def render_monitoring_stack_script(
     extra_dashboards: Mapping[str, str] | None = None,
     individual: bool = False,
     enable_tls: bool = False,
+    extra_tolerations: Sequence[Mapping[str, Any]] | None = None,
 ) -> str:
     """Render a self-contained bash script to install/reconcile kube-prometheus-stack."""
     mon_ns = validate_namespace(namespace)
@@ -1440,6 +1545,7 @@ def render_monitoring_stack_script(
             ns_hash=None,
             individual=individual,
             enable_tls=enable_tls,
+            extra_tolerations=extra_tolerations,
         ),
         sort_keys=False,
     ).rstrip()
@@ -1451,6 +1557,7 @@ def render_monitoring_stack_script(
                 ns_hash=ns_hash,
                 individual=individual,
                 enable_tls=enable_tls,
+                extra_tolerations=extra_tolerations,
             ),
             sort_keys=False,
         ).rstrip()
@@ -1554,6 +1661,53 @@ def render_monitoring_stack_script(
             "fi",
         ]
 
+    op_jp = (
+        "{range .items[*]}"
+        '{.metadata.namespace}{"\\t"}'
+        '{.kind}{"\\t"}'
+        '{.metadata.name}{"\\t"}'
+        '{.metadata.labels.app\\.kubernetes\\.io/name}{"\\t"}'
+        '{.spec.replicas}{"\\t"}'
+        '{.status.readyReplicas}{"\\t"}'
+        '{.status.conditions[?(@.type=="Ready")].status}{"\\t"}'
+        '{.status.phase}{"\\t"}'
+        '{.status.reason}{"\\n"}'
+        "{end}"
+    )
+    op_awk = (
+        '$1 != "" && $1 != ns && tolower($3) !~ /admission/ '
+        "&& (tolower($3) ~ /(prometheus-stack-operator|prometheus-operator)/ "
+        "|| tolower($4) ~ /(prometheus-stack-operator|prometheus-operator)/) "
+        '&& ((($2 == "Deployment" || ($2 == "" && $6 != "")) '
+        '&& $6 ~ /^[0-9]+$/ && ($6 + 0) > 0 && ($5 == "" || ($5 + 0) > 0)) '
+        '|| (($2 == "Pod" || ($2 == "" && $7 != "")) '
+        '&& $7 == "True" && $8 != "Succeeded" && $8 != "Failed" && $9 != "Evicted")) '
+        '{ print $1 "/" $3; exit }'
+    )
+    ne_jp = (
+        "{range .items[*]}"
+        '{.metadata.namespace}{"\\t"}'
+        '{.kind}{"\\t"}'
+        '{.metadata.name}{"\\t"}'
+        '{.metadata.labels.app}{"\\t"}'
+        '{.metadata.labels.app\\.kubernetes\\.io/name}{"\\t"}'
+        '{.status.numberReady}{"\\t"}'
+        '{.status.conditions[?(@.type=="Ready")].status}{"\\t"}'
+        '{.status.phase}{"\\t"}'
+        '{.status.reason}{"\\n"}'
+        "{end}"
+    )
+    ne_awk = (
+        '$1 != "" && $1 != ns '
+        "&& (tolower($3) ~ /(node-exporter|nodeexporter)/ "
+        "|| tolower($4) ~ /(node-exporter|nodeexporter)/ "
+        "|| tolower($5) ~ /(node-exporter|nodeexporter)/) "
+        '&& ((($2 == "DaemonSet" || ($2 == "" && $6 != "")) '
+        "&& $6 ~ /^[0-9]+$/ && ($6 + 0) > 0) "
+        '|| (($2 == "Pod" || ($2 == "" && $7 != "")) '
+        '&& $7 == "True" && $8 != "Succeeded" && $8 != "Failed" && $9 != "Evicted")) '
+        '{ print $1 "/" $3; exit }'
+    )
     ksm_jp = (
         "{range .items[*]}"
         '{.metadata.namespace}{"\\t"}'
@@ -1591,19 +1745,22 @@ def render_monitoring_stack_script(
         'TMP_DIR="$(mktemp -d)"',
         "trap 'rm -rf -- \"$TMP_DIR\"' EXIT",
         "",
+        *render_helm_pending_recovery_function(),
+        "",
+        *render_node_schedulability_preflight_function(),
+        "",
+        *render_static_taint_tolerations_overlay_function(),
+        "",
         *ns_and_legacy_lines,
         "",
         'OP_ENABLED="true"',
         (
-            'ALL_OP_ITEMS="$(kubectl get pods,deployments --all-namespaces '
-            '-o jsonpath=\'{range .items[*]}{.metadata.namespace}{"\\t"}'
-            '{.metadata.name}{"\\t"}{.metadata.labels.app\\.kubernetes\\.io/name}'
-            '{"\\n"}{end}\' 2>/dev/null || true)"'
+            'ALL_OP_ITEMS="$(kubectl get deployments,pods --all-namespaces '
+            f"-o jsonpath='{op_jp}' 2>/dev/null || true)\""
         ),
         (
             'EXISTING_OPERATOR="$(printf \'%s\\n\' "$ALL_OP_ITEMS" '
-            "| awk -F'\\t' -v ns=\"$MONITORING_NS\" '$1 != ns && tolower($2) !~ /admission/' "
-            "| grep -iE '(prometheus-stack-operator|prometheus-operator)' | head -n 1 || true)\""
+            f"| awk -F'\\t' -v ns=\"$MONITORING_NS\" '{op_awk}' || true)\""
         ),
         'if [[ -n "$EXISTING_OPERATOR" ]]; then',
         '  echo "Detected existing Prometheus Operator ($EXISTING_OPERATOR); disabling bundled prometheusOperator."',
@@ -1611,16 +1768,10 @@ def render_monitoring_stack_script(
         "fi",
         "",
         'NE_ENABLED="true"',
-        (
-            'ALL_NE_ITEMS="$(kubectl get pods,daemonsets --all-namespaces '
-            '-o jsonpath=\'{range .items[*]}{.metadata.namespace}{"\\t"}'
-            '{.metadata.name}{"\\t"}{.metadata.labels.app}{"\\t"}'
-            '{.metadata.labels.app\\.kubernetes\\.io/name}{"\\n"}{end}\' 2>/dev/null || true)"'
-        ),
+        (f"ALL_NE_ITEMS=\"$(kubectl get daemonsets,pods --all-namespaces -o jsonpath='{ne_jp}' 2>/dev/null || true)\""),
         (
             'EXISTING_NODE_EXPORTER="$(printf \'%s\\n\' "$ALL_NE_ITEMS" '
-            "| awk -F'\\t' -v ns=\"$MONITORING_NS\" '$1 != ns' "
-            "| grep -iE '(node-exporter|nodeexporter)' | head -n 1 || true)\""
+            f"| awk -F'\\t' -v ns=\"$MONITORING_NS\" '{ne_awk}' || true)\""
         ),
         'if [[ -n "$EXISTING_NODE_EXPORTER" ]]; then',
         '  echo "Detected existing node-exporter ($EXISTING_NODE_EXPORTER); disabling bundled nodeExporter."',
@@ -1644,14 +1795,37 @@ def render_monitoring_stack_script(
         *tls_lines,
         *values_emit_lines,
         "",
+        "check_cluster_schedulability",
+        'EXTRA_TOLERATIONS_FILE="$TMP_DIR/extra-tolerations.yaml"',
+        'rm -f -- "$EXTRA_TOLERATIONS_FILE"',
+        'build_static_taint_tolerations_overlay "$EXTRA_TOLERATIONS_FILE"',
+        "HELM_EXTRA_VALUES=()",
+        'if [[ -s "$EXTRA_TOLERATIONS_FILE" ]]; then',
+        '  HELM_EXTRA_VALUES=(--values "$EXTRA_TOLERATIONS_FILE")',
+        "fi",
+        'recover_pending_helm_release "$RELEASE" "$MONITORING_NS"',
+        "",
+        "helm_rc=0",
         'helm upgrade --install "$RELEASE" "$CHART_NAME" \\',
         '  --repo "$CHART_REPO" \\',
         '  --version "$CHART_VERSION" \\',
         '  --namespace "$MONITORING_NS" \\',
         "  --create-namespace \\",
+        "  --cleanup-on-fail \\",
         '  --values "$VALUES_FILE" \\',
+        '  ${HELM_EXTRA_VALUES[@]+"${HELM_EXTRA_VALUES[@]}"} \\',
         "  --wait \\",
-        "  --timeout 10m",
+        "  --timeout 10m || helm_rc=$?",
+        "if (( helm_rc != 0 )); then",
+        '  echo "Helm upgrade/install failed (exit code $helm_rc); diagnostics for namespace $MONITORING_NS:" >&2',
+        '  kubectl get pods -n "$MONITORING_NS" -o wide >&2 || true',
+        (
+            '  kubectl get events -n "$MONITORING_NS" --field-selector type=Warning '
+            "--sort-by=.lastTimestamp 2>/dev/null | tail -n 20 >&2 || true"
+        ),
+        "  check_cluster_schedulability --warn-only || true",
+        '  exit "$helm_rc"',
+        "fi",
         "",
         (
             "for crd in servicemonitors.monitoring.coreos.com "

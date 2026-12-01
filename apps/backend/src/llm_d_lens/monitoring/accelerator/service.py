@@ -13,6 +13,7 @@ import httpx
 from llm_d_lens.cluster.registry import get_cluster_monitoring_settings
 from llm_d_lens.hardware.registry import all_profiles
 from llm_d_lens.hardware.resolver import resolve_by_accelerator_key
+from llm_d_lens.infrastructure import kubernetes as k8s
 from llm_d_lens.infrastructure.kubernetes import (
     PortForwardError,
     create_namespace,
@@ -681,7 +682,48 @@ async def preflight(
                 warnings=["Use the Orchestration administrator exporter script handoff for non-admin clusters."],
             )
     monitoring_snapshot = await _monitoring_snapshot(cluster_id, monitoring_namespace=request.monitoring_namespace)
-    return await provider.preflight(request, cluster_id, monitoring_status=monitoring_snapshot)
+    response = await provider.preflight(request, cluster_id, monitoring_status=monitoring_snapshot)
+    try:
+        active_runner = k8s.scoped_runner(cluster_id)
+    except FileNotFoundError:
+        active_runner = None
+    if active_runner is not None:
+        sched_report = await k8s.check_cluster_schedulability(
+            runner=active_runner,
+            cluster_id=cluster_id,
+            enrich_disk_pressure=True,
+        )
+        if sched_report is not None:
+            if sched_report.total_nodes > 0 and not sched_report.has_schedulable_node:
+                response.checks.append(
+                    PreflightCheck(
+                        name="node_schedulability",
+                        passed=False,
+                        blocking=True,
+                        message=sched_report.summary,
+                    )
+                )
+                response.allowed = False
+            elif sched_report.unschedulable_nodes:
+                response.checks.append(
+                    PreflightCheck(
+                        name="node_schedulability",
+                        passed=False,
+                        blocking=False,
+                        message=sched_report.summary,
+                    )
+                )
+                response.warnings.append(sched_report.summary)
+            else:
+                response.checks.append(
+                    PreflightCheck(
+                        name="node_schedulability",
+                        passed=True,
+                        blocking=True,
+                        message=sched_report.summary,
+                    )
+                )
+    return response
 
 
 def get_admin_script(
@@ -824,6 +866,9 @@ async def install(
             )
     result = await preflight(request, cluster_id=cluster_id)
     if not result.allowed:
+        for check in result.checks:
+            if check.name == "node_schedulability" and not check.passed and check.blocking:
+                raise AcceleratorError("NO_SCHEDULABLE_NODES", check.message, status_code=422)
         raise AcceleratorError(
             "PREFLIGHT_FAILED", "Accelerator observability installation preflight failed", status_code=400
         )
@@ -844,6 +889,13 @@ async def install(
     )
     await _ensure_namespace(request.namespace, access_mode=request.access_mode, cluster_id=cluster_id)
     await provider.prepare_nodes(cluster_id, access_mode=request.access_mode)
+    cap = provider.capability()
+    try:
+        active_runner = k8s.scoped_runner(cluster_id)
+    except FileNotFoundError:
+        active_runner = None
+    if active_runner is not None:
+        await k8s.recover_pending_helm_release(active_runner, cap.release_name, request.namespace)
     argv = provider.install_argv(request, monitoring_namespace=namespace, monitoring_release=release)
     configure_monitoring = getattr(provider, "configure_monitoring", None)
     post_install = (lambda: configure_monitoring(namespace, cluster_id)) if callable(configure_monitoring) else None

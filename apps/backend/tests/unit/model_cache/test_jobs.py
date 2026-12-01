@@ -837,3 +837,196 @@ async def test_jobs_target_aligned_local_disk_and_nfs_namespace_and_set_plan_has
         argv[:2] == ["kubectl", "logs"] and argv[argv.index("--namespace") + 1] == "lens-edit"
         for argv, _ in runner.calls
     )
+
+
+def test_job_manifest_and_scan_manifest_strip_kubelet_condition_tolerations():
+    entry = _entry()
+    volume = _nfs_volume()
+    static_tol = {"key": "nvidia.com/gpu", "operator": "Exists", "effect": "NoSchedule"}
+    cond_tol = {"key": "node.kubernetes.io/disk-pressure", "operator": "Exists", "effect": "NoSchedule"}
+
+    dl_manifest = _job_manifest(
+        entry,
+        volume,
+        node="*",
+        command=["echo", "hi"],
+        action="download",
+        tolerations=[static_tol, cond_tol],
+    )
+    assert dl_manifest["spec"]["template"]["spec"]["tolerations"] == [static_tol]
+
+    scan_manifest = jobs_module._scan_job_manifest(
+        volume,
+        node="*",
+        tolerations=[static_tol, cond_tol],
+    )
+    assert scan_manifest["spec"]["template"]["spec"]["tolerations"] == [static_tol]
+
+    cond_only_manifest = _job_manifest(
+        entry,
+        volume,
+        node="*",
+        command=["echo", "hi"],
+        action="download",
+        tolerations=[cond_tol],
+    )
+    assert "tolerations" not in cond_only_manifest["spec"]["template"]["spec"]
+
+
+@pytest.mark.asyncio
+async def test_start_download_local_disk_single_node_control_plane_fallback_and_gpu_tolerations(monkeypatch):
+    import json as json_module
+
+    class _CaptureRunner:
+        def __init__(self) -> None:
+            self.calls: list[tuple[list[str], str | None]] = []
+
+        async def run(self, argv, **kwargs):
+            self.calls.append((list(argv), kwargs.get("input")))
+            if argv[:3] == ["kubectl", "get", "job"]:
+                return FakeResult(1, stderr="not found")
+            return FakeResult(0)
+
+    runner = _CaptureRunner()
+    monkeypatch.setattr(jobs_module, "scoped_runner", lambda cluster_id: runner)
+
+    # Single-node control-plane cluster: primary schedulable list is empty, fallback targets healthy control-plane node.
+    cp_tol = {"key": "node-role.kubernetes.io/control-plane", "operator": "Exists", "effect": "NoSchedule"}
+
+    async def fake_cp_only(_cluster_id):
+        return [
+            StorageNodeSummary(
+                name="cp-single",
+                ready=True,
+                schedulable=False,
+                cordoned=False,
+                pressureConditions=[],
+                staticTolerations=[cp_tol],
+            ),
+            StorageNodeSummary(
+                name="cp-pressured",
+                ready=True,
+                schedulable=False,
+                cordoned=False,
+                pressureConditions=["DiskPressure"],
+                staticTolerations=[cp_tol],
+            ),
+        ]
+
+    monkeypatch.setattr(jobs_module, "discover_nodes", fake_cp_only)
+    entry = _entry()
+    volume = _local_disk_volume()
+    result = await start_download(entry, volume=volume)
+    assert [p.node for p in result.node_progress] == ["cp-single"]
+    applied_manifests = [
+        json_module.loads(payload) for argv, payload in runner.calls if argv[:2] == ["kubectl", "apply"] and payload
+    ]
+    assert len(applied_manifests) == 1
+    assert applied_manifests[0]["spec"]["template"]["spec"]["tolerations"] == [cp_tol]
+
+    # GPU worker with static taint receives its static toleration (and skips condition taints).
+    runner.calls.clear()
+    gpu_tol = {"key": "nvidia.com/gpu", "operator": "Exists", "effect": "NoSchedule"}
+
+    async def fake_gpu_cluster(_cluster_id):
+        return [
+            StorageNodeSummary(
+                name="gpu-worker",
+                ready=True,
+                schedulable=True,
+                staticTolerations=[gpu_tol],
+            )
+        ]
+
+    monkeypatch.setattr(jobs_module, "discover_nodes", fake_gpu_cluster)
+    await start_download(_entry(), volume=volume)
+    gpu_manifests = [
+        json_module.loads(payload) for argv, payload in runner.calls if argv[:2] == ["kubectl", "apply"] and payload
+    ]
+    assert gpu_manifests[0]["spec"]["template"]["spec"]["tolerations"] == [gpu_tol]
+
+
+@pytest.mark.asyncio
+async def test_shared_volume_download_delete_scan_attach_common_static_tolerations_and_degrade_gracefully(monkeypatch):
+    import json as json_module
+
+    class _CaptureRunner:
+        def __init__(self) -> None:
+            self.calls: list[tuple[list[str], str | None]] = []
+
+        async def run(self, argv, **kwargs):
+            self.calls.append((list(argv), kwargs.get("input")))
+            if argv[:3] == ["kubectl", "get", "job"]:
+                return FakeResult(1, stderr="not found")
+            return FakeResult(0)
+
+    runner = _CaptureRunner()
+    monkeypatch.setattr(jobs_module, "scoped_runner", lambda cluster_id: runner)
+
+    gpu_tol = {"key": "nvidia.com/gpu", "operator": "Exists", "effect": "NoSchedule"}
+    cp_tol = {"key": "node-role.kubernetes.io/control-plane", "operator": "Exists", "effect": "NoSchedule"}
+
+    async def fake_gpu_only_cluster(_cluster_id):
+        return [
+            StorageNodeSummary(name="gpu-1", ready=True, schedulable=True, staticTolerations=[gpu_tol]),
+            StorageNodeSummary(name="gpu-2", ready=True, schedulable=True, staticTolerations=[gpu_tol]),
+            # Pressured node should not restrict or leak tolerations
+            StorageNodeSummary(
+                name="cp-pressured",
+                ready=True,
+                schedulable=False,
+                pressureConditions=["DiskPressure"],
+                staticTolerations=[cp_tol],
+            ),
+        ]
+
+    monkeypatch.setattr(jobs_module, "discover_nodes", fake_gpu_only_cluster)
+    nfs_vol = _nfs_volume()
+    entry = _entry()
+    await start_download(entry, volume=nfs_vol)
+    await start_delete(entry, volume=nfs_vol)
+
+    async def fake_list_resources(*args, **kwargs):
+        return [{"metadata": {"name": f"model-cache-scan-{nfs_vol.id}"}, "status": {"succeeded": 1}}]
+
+    monkeypatch.setattr(jobs_module, "list_resources", fake_list_resources)
+    await jobs_module.scan_existing_models(nfs_vol, cluster_id="cluster-1")
+
+    applied_manifests = [
+        json_module.loads(payload) for argv, payload in runner.calls if argv[:2] == ["kubectl", "apply"] and payload
+    ]
+    assert len(applied_manifests) == 3
+    for manifest in applied_manifests:
+        assert manifest["spec"]["template"]["spec"]["tolerations"] == [gpu_tol]
+
+    # When discover_nodes fails on shared volumes, start_download/start_delete/scan degrade gracefully to [].
+    runner.calls.clear()
+
+    async def failing_discover(_cluster_id):
+        raise FileNotFoundError("no kubeconfig")
+
+    monkeypatch.setattr(jobs_module, "discover_nodes", failing_discover)
+    await start_download(_entry(), volume=nfs_vol)
+    degraded_manifests = [
+        json_module.loads(payload) for argv, payload in runner.calls if argv[:2] == ["kubectl", "apply"] and payload
+    ]
+    assert "tolerations" not in degraded_manifests[0]["spec"]["template"]["spec"]
+
+    # Control-plane + GPU-only-workers cluster: healthy cp-1 (schedulable=False) must NOT wipe out
+    # common gpu-1/gpu-2 static tolerations for shared-volume Jobs, and nodes=[] preserves nodes=None behavior.
+    runner.calls.clear()
+
+    async def fake_cp_plus_gpu_workers(_cluster_id):
+        return [
+            StorageNodeSummary(name="cp-1", ready=True, schedulable=False, staticTolerations=[cp_tol]),
+            StorageNodeSummary(name="gpu-1", ready=True, schedulable=True, staticTolerations=[gpu_tol]),
+            StorageNodeSummary(name="gpu-2", ready=True, schedulable=True, staticTolerations=[gpu_tol]),
+        ]
+
+    monkeypatch.setattr(jobs_module, "discover_nodes", fake_cp_plus_gpu_workers)
+    await start_download(_entry(), volume=nfs_vol, nodes=[])
+    cp_gpu_manifests = [
+        json_module.loads(payload) for argv, payload in runner.calls if argv[:2] == ["kubectl", "apply"] and payload
+    ]
+    assert len(cp_gpu_manifests) == 1
+    assert cp_gpu_manifests[0]["spec"]["template"]["spec"]["tolerations"] == [gpu_tol]

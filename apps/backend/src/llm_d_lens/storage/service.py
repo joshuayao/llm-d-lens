@@ -16,17 +16,25 @@ import logging
 import re
 import shlex
 import time
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable, Mapping, Sequence
 from typing import TYPE_CHECKING, Any, Literal
 
 from aiohttp import ClientError
 from kubernetes.aio.client.exceptions import ApiException
 
 from llm_d_lens.infrastructure.kubernetes import (
+    BASELINE_CONTROL_PLANE_TOLERATIONS,
+    CONTROL_PLANE_TAINT_KEYS,
+    extract_node_conditions,
+    extract_node_taints,
+    is_kubelet_condition_taint,
     kubeconfig_environment,
     list_resources,
+    merge_tolerations,
     namespace_exists,
     scoped_runner,
+    static_tolerations_for_node,
+    taint_to_toleration,
 )
 from llm_d_lens.infrastructure.kubernetes.api import query_resource
 from llm_d_lens.infrastructure.kubernetes.auth import CliAuthenticationRequiredError
@@ -1139,6 +1147,82 @@ async def discover_storage_classes(cluster_id: str) -> list[StorageClassSummary]
     return [summary for summary in summaries if summary.name]
 
 
+_PRESSURE_FIELD_TO_CONDITION = (
+    ("diskPressure", "DiskPressure"),
+    ("memoryPressure", "MemoryPressure"),
+    ("pidPressure", "PIDPressure"),
+    ("networkUnavailable", "NetworkUnavailable"),
+)
+_PRESSURE_TAINT_TO_CONDITION = {
+    "node.kubernetes.io/disk-pressure": "DiskPressure",
+    "node.kubernetes.io/memory-pressure": "MemoryPressure",
+    "node.kubernetes.io/pid-pressure": "PIDPressure",
+    "node.kubernetes.io/network-unavailable": "NetworkUnavailable",
+}
+
+
+def _normalize_taint_list(raw_taints: Any) -> list[dict[str, str]]:
+    if not isinstance(raw_taints, Sequence) or isinstance(raw_taints, (str, bytes)):
+        return []
+    taints: list[dict[str, str]] = []
+    for taint in raw_taints:
+        if not isinstance(taint, Mapping):
+            continue
+        key = str(taint.get("key") or "").strip()
+        if not key:
+            continue
+        raw_value = taint.get("value")
+        value = "" if raw_value is None else str(raw_value)
+        effect = str(taint.get("effect") or "").strip()
+        taints.append({"key": key, "value": value, "effect": effect})
+    return taints
+
+
+def _build_prometheus_storage_node_summary(node: Mapping[str, Any]) -> StorageNodeSummary:
+    name = str(node["name"])
+    ready = bool(node.get("ready", False))
+    cordoned = bool(node.get("schedulingDisabled", False))
+    raw_pressure = node.get("pressureConditions")
+    pressure_conditions = (
+        [str(cond) for cond in raw_pressure if str(cond)]
+        if isinstance(raw_pressure, Sequence) and not isinstance(raw_pressure, (str, bytes))
+        else []
+    )
+    taints = _normalize_taint_list(node.get("taints"))
+    condition_taints = _normalize_taint_list(node.get("conditionTaints"))
+    all_taints = [*taints, *condition_taints]
+    for taint in all_taints:
+        mapped_pressure = _PRESSURE_TAINT_TO_CONDITION.get(taint["key"])
+        if mapped_pressure and mapped_pressure not in pressure_conditions:
+            pressure_conditions.append(mapped_pressure)
+        if taint["key"] == "node.kubernetes.io/unschedulable":
+            cordoned = True
+    has_control_plane_taint = any(
+        taint["key"] in CONTROL_PLANE_TAINT_KEYS and taint["effect"] in ("NoSchedule", "NoExecute") for taint in taints
+    )
+    has_condition_taint = any(is_kubelet_condition_taint(taint["key"]) for taint in all_taints)
+    legacy_control_plane = node.get("role") == "control-plane" and node.get("taints") is None
+    schedulable = (
+        not has_control_plane_taint
+        and not legacy_control_plane
+        and not cordoned
+        and not pressure_conditions
+        and not has_condition_taint
+    )
+    static_tolerations = merge_tolerations(
+        [tol for taint in taints if (tol := taint_to_toleration(taint)) is not None],
+        strip_kubelet_conditions=True,
+    )
+    return StorageNodeSummary(
+        name=name,
+        ready=ready,
+        schedulable=schedulable,
+        cordoned=cordoned,
+        pressureConditions=pressure_conditions,
+        staticTolerations=static_tolerations,
+    )
+
+
 async def discover_nodes(cluster_id: str) -> list[StorageNodeSummary]:
     try:
         items = await _list_cluster_resources_strict("nodes", cluster_id=cluster_id)
@@ -1148,36 +1232,43 @@ async def discover_nodes(cluster_id: str) -> list[StorageNodeSummary]:
         inventory = await fetch_prometheus_node_inventory(cluster_id)
         if not inventory.reachable:
             return []
-        return [
-            StorageNodeSummary(
-                name=str(node["name"]),
-                ready=bool(node.get("ready", False)),
-                schedulable=(node.get("role") != "control-plane" and not bool(node.get("schedulingDisabled", False))),
-            )
-            for node in inventory.all_nodes
-            if node.get("name")
-        ]
+        return [_build_prometheus_storage_node_summary(node) for node in inventory.all_nodes if node.get("name")]
     nodes = []
     for item in items:
         name = str((item.get("metadata") or {}).get("name") or "")
         if not name:
             continue
-        conditions = (item.get("status") or {}).get("conditions") or []
-        ready = any(condition.get("type") == "Ready" and condition.get("status") == "True" for condition in conditions)
-        taints = (item.get("spec") or {}).get("taints") or []
+        conds = extract_node_conditions(item)
+        taints = extract_node_taints(item)
+        ready = conds["ready"]
+        cordoned = conds["unschedulable"]
+        pressure_conditions = [
+            cond_label for field_name, cond_label in _PRESSURE_FIELD_TO_CONDITION if conds[field_name]
+        ]
         # A control-plane-only node is tainted NoSchedule/NoExecute so that
         # untolerated Pods never land there; single-node dev clusters (kind,
         # minikube) remove that taint so the control-plane node can also run
-        # workloads ("both a control node and a worker"). Model Cache download/
-        # delete Jobs set no tolerations, so a node this reports as
-        # unschedulable would never actually run one -- see
-        # model_cache/jobs.py::_target_nodes, which excludes these nodes.
-        schedulable = not any(
-            taint.get("key") in ("node-role.kubernetes.io/control-plane", "node-role.kubernetes.io/master")
-            and taint.get("effect") in ("NoSchedule", "NoExecute")
+        # workloads ("both a control node and a worker"). Also mark nodes
+        # unschedulable when cordoned, under Kubelet pressure, or bearing any
+        # active ``node.kubernetes.io/*`` condition taint.
+        has_control_plane_taint = any(
+            taint["key"] in CONTROL_PLANE_TAINT_KEYS and taint["effect"] in ("NoSchedule", "NoExecute")
             for taint in taints
         )
-        nodes.append(StorageNodeSummary(name=name, ready=ready, schedulable=schedulable))
+        has_condition_taint = any(is_kubelet_condition_taint(taint["key"]) for taint in taints)
+        schedulable = (
+            not has_control_plane_taint and not cordoned and not pressure_conditions and not has_condition_taint
+        )
+        nodes.append(
+            StorageNodeSummary(
+                name=name,
+                ready=ready,
+                schedulable=schedulable,
+                cordoned=cordoned,
+                pressureConditions=pressure_conditions,
+                staticTolerations=static_tolerations_for_node(item),
+            )
+        )
     return nodes
 
 
@@ -2079,6 +2170,7 @@ def render_storage_cleanup_script(
     *,
     keep_model_files: bool,
     pv_only: bool = False,
+    extra_tolerations: Sequence[Mapping[str, Any]] | None = None,
 ) -> str:
     """Render an idempotent Orchestration administrator cleanup script for one storage volume."""
     ns = pvc_namespace(volume)
@@ -2146,6 +2238,11 @@ def render_storage_cleanup_script(
         safe_paths = [path for entry in entries if (path := _safe_relative_cache_path(entry.cache_path)) is not None]
         if safe_paths and volume.pvc_name:
             cleanup_job_name = f"lens-storage-cleanup-{volume.id}"[:63].rstrip("-")
+            cleanup_tolerations = merge_tolerations(
+                BASELINE_CONTROL_PLANE_TOLERATIONS,
+                extra_tolerations or (),
+                strip_kubelet_conditions=True,
+            )
             cleanup_job = {
                 "apiVersion": "batch/v1",
                 "kind": "Job",
@@ -2164,6 +2261,7 @@ def render_storage_cleanup_script(
                         "metadata": {"labels": {"prism.ai/storage-volume-id": volume.id}},
                         "spec": {
                             "restartPolicy": "Never",
+                            "tolerations": cleanup_tolerations,
                             "containers": [
                                 {
                                     "name": "cleanup",

@@ -5504,7 +5504,7 @@ async def test_install_ipp_zero_set_flags_flag_injection_and_secret_redaction(mo
 
     class _HelmCaptureRunner:
         async def run(self, argv, **_kw):
-            if argv[0] == "helm":
+            if argv[:3] == ["helm", "upgrade", "--install"]:
                 recorded_helm_argv.append(list(argv))
                 if "-f" in argv:
                     with open(argv[argv.index("-f") + 1], encoding="utf-8") as fh:
@@ -6765,3 +6765,188 @@ async def test_existing_gateway_service_type_rejects_malformed_inputs_and_unlist
             ),
         )
         assert await svc.existing_gateway_service_type("cluster-a", "ns", "gw", provider) is None
+
+
+@pytest.mark.asyncio
+async def test_t208_gateway_ops_schedulability_pending_recovery_and_tolerations(monkeypatch):
+    import os
+    import subprocess
+
+    from llm_d_lens.infrastructure.kubernetes import BASELINE_CONTROL_PLANE_TOLERATIONS
+
+    # 1. AgentgatewayParameters is accepted by _validate_manifest_document (#4405 NIT).
+    assert "AgentgatewayParameters" in gateway_ops_module._ALLOWED_APPLY_KINDS
+    gateway_ops_module._validate_manifest_document(
+        {"apiVersion": "agentgateway.dev/v1alpha1", "kind": "AgentgatewayParameters", "metadata": {"name": "gw-params"}}
+    )
+
+    # 2. install_inference_gateway & install_ipp fail fast on 0/N healthy nodes.
+    unhealthy_nodes = {
+        "items": [
+            {
+                "metadata": {"name": "node-1"},
+                "spec": {"taints": [{"key": "node.kubernetes.io/disk-pressure", "effect": "NoSchedule"}]},
+                "status": {
+                    "conditions": [
+                        {"type": "Ready", "status": "True"},
+                        {"type": "DiskPressure", "status": "True"},
+                    ]
+                },
+            }
+        ]
+    }
+    monkeypatch.setattr(
+        gateway_ops_module,
+        "get_cluster",
+        lambda cid: SimpleNamespace(
+            id=cid,
+            gateway_provider="agentgateway",
+            gateway_namespace="lens-gateway",
+            gateway_name="lens-inference-gateway",
+            gateway_port=None,
+        ),
+    )
+    monkeypatch.setattr(gateway_ops_module, "read_kubeconfig", lambda _cid: None)
+    monkeypatch.setattr(gateway_ops_module, "apply_gateway_crds", AsyncMock(return_value={}))
+
+    class _UnschedulableGwRunner:
+        def __init__(self) -> None:
+            self.calls: list[list[str]] = []
+
+        async def run(self, argv, **_kw):
+            self.calls.append(list(argv))
+            if list(argv) == ["kubectl", "get", "nodes", "-o", "json"]:
+                return _Result(stdout=json.dumps(unhealthy_nodes))
+            return _Result()
+
+    unsched_runner = _UnschedulableGwRunner()
+    unsched_svc = GatewayOpsService(runner_factory=lambda _cid: unsched_runner)
+    gw_fail = await unsched_svc.install_inference_gateway("cluster-unsched", "agentgateway")
+    assert gw_fail.status == "failed"
+    assert "0/1 schedulable healthy nodes" in gw_fail.message
+    assert not any(c[0] in {"helm", "istioctl"} for c in unsched_runner.calls)
+
+    ipp_fail = await unsched_svc.install_ipp("cluster-unsched")
+    assert ipp_fail.status == "failed"
+    assert "0/1 schedulable healthy nodes" in ipp_fail.message
+    assert not any(c[0] == "helm" for c in unsched_runner.calls)
+
+    # 3. Healthy GPU-only cluster: injects temp -f controller tolerations for agentgateway + aieg,
+    # recovers pending Helm release, cleans up temp files, and passes GPU static toleration to Gateway + IPP.
+    gpu_only_nodes = {
+        "items": [
+            {
+                "metadata": {"name": "gpu-1"},
+                "spec": {"taints": [{"key": "nvidia.com/gpu", "value": "present", "effect": "NoSchedule"}]},
+                "status": {"conditions": [{"type": "Ready", "status": "True"}]},
+            }
+        ]
+    }
+
+    created_temp_files: list[str] = []
+    real_ntf = gateway_ops_module.tempfile.NamedTemporaryFile
+
+    def track_ntf(*args, **kwargs):
+        h = real_ntf(*args, **kwargs)
+        created_temp_files.append(h.name)
+        return h
+
+    monkeypatch.setattr(gateway_ops_module.tempfile, "NamedTemporaryFile", track_ntf)
+
+    class _ProviderCaptureRunner:
+        def __init__(self) -> None:
+            self.calls: list[tuple[list[str], str | None]] = []
+            self.helm_values: dict[str, dict] = {}
+            self.rollbacks: list[list[str]] = []
+
+        async def run(self, argv, *, input=None, **_kw):  # noqa: A002
+            self.calls.append((list(argv), input))
+            if list(argv) == ["kubectl", "get", "nodes", "-o", "json"]:
+                return _Result(stdout=json.dumps(gpu_only_nodes))
+            if list(argv[:2]) == ["helm", "status"]:
+                release = argv[2]
+                if release in {"agentgateway", "aieg", "lens-ipp"}:
+                    return _Result(stdout=json.dumps({"info": {"status": "pending-upgrade"}}))
+                return _Result(returncode=1)
+            if list(argv[:2]) == ["helm", "history"]:
+                return _Result(stdout=json.dumps([{"revision": 2, "status": "deployed"}]))
+            if list(argv[:2]) == ["helm", "rollback"]:
+                self.rollbacks.append(list(argv))
+                return _Result()
+            if list(argv[:3]) == ["helm", "upgrade", "--install"]:
+                release = argv[3]
+                if "-f" in argv:
+                    with open(argv[argv.index("-f") + 1], encoding="utf-8") as fh:
+                        self.helm_values[release] = yaml.safe_load(fh)
+                return _Result()
+            if list(argv[:3]) == ["kubectl", "get", "gateway"]:
+                return _Result(stdout="True")
+            return _Result(stdout="applied")
+
+    agw_runner = _ProviderCaptureRunner()
+    agw_svc = GatewayOpsService(runner_factory=lambda _cid: agw_runner)
+    agw_op = await agw_svc.install_inference_gateway("cluster-agw", "agentgateway")
+    assert agw_op.status == "succeeded"
+    assert any(rb[2] == "agentgateway" for rb in agw_runner.rollbacks)
+    assert any(rb[2] == "lens-ipp" for rb in agw_runner.rollbacks)
+    agw_helm_cmd = next(
+        argv
+        for argv, _ in agw_runner.calls
+        if argv[:3] == ["helm", "upgrade", "--install"] and argv[3] == "agentgateway"
+    )
+    assert "--set" not in agw_helm_cmd
+    expected_gpu_tol = {"key": "nvidia.com/gpu", "operator": "Equal", "value": "present", "effect": "NoSchedule"}
+    expected_ctrl_tols = [*[dict(t) for t in BASELINE_CONTROL_PLANE_TOLERATIONS], expected_gpu_tol]
+    assert agw_runner.helm_values["agentgateway"] == {
+        "controller": {"tolerations": expected_ctrl_tols},
+        "inferenceExtension": {"enabled": True},
+    }
+    # Gateway manifest applied with AgentgatewayParameters carrying GPU static toleration even when service_type is None.
+    gw_apply = [body for argv, body in agw_runner.calls if list(argv[:3]) == ["kubectl", "apply", "-f"] and body][-1]
+    gw_docs = [d for d in yaml.safe_load_all(gw_apply) if d]
+    agw_params = next(d for d in gw_docs if d["kind"] == "AgentgatewayParameters")
+    assert agw_params["spec"]["deployment"]["spec"]["template"]["spec"]["tolerations"] == [expected_gpu_tol]
+    # IPP probe_patch includes baseline + GPU static tolerations.
+    ipp_patch_cmd = next(
+        argv for argv, _ in agw_runner.calls if argv[:3] == ["kubectl", "patch", "deploy"] and argv[3] == "lens-ipp"
+    )
+    ipp_patch = json.loads(ipp_patch_cmd[ipp_patch_cmd.index("-p") + 1])
+    assert ipp_patch["spec"]["template"]["spec"]["tolerations"] == expected_ctrl_tols
+    assert created_temp_files and all(not os.path.exists(p) for p in created_temp_files)
+
+    # Also verify aieg controller tolerations injection.
+    aieg_runner = _ProviderCaptureRunner()
+    aieg_svc = GatewayOpsService(runner_factory=lambda _cid: aieg_runner)
+    aieg_op = await aieg_svc.install_inference_gateway("cluster-aieg", "envoy-ai-gateway", install_ipp=False)
+    assert aieg_op.status == "succeeded"
+    assert aieg_runner.helm_values["aieg"] == {"controller": {"tolerations": expected_ctrl_tols}}
+    assert any(rb[2] == "aieg" for rb in aieg_runner.rollbacks)
+
+    # 4. _build_handoff_script emits & calls schedulability gate, pending Helm recovery, and IPP probe tolerations.
+    handoff_script = GatewayOpsService._build_handoff_script(
+        cluster_id="cluster-agw",
+        gw_ns="lens-gateway",
+        mode="gateway_repair",
+        desired_hash="c" * 64,
+        marker_namespace="lens-edit",
+        marker_name="lens-ms-handoff-" + "c" * 16,
+        apply_docs=[{"apiVersion": "v1", "kind": "Namespace", "metadata": {"name": "lens-gateway"}}],
+        delete_items=[],
+        epp_targets=[],
+        ipp_release={
+            "name": "lens-ipp",
+            "chart": "oci://ghcr.io/llm-d/charts/payload-processor",
+            "version": "0.1.0",
+            "valuesYaml": "payloadProcessor:\n  name: lens-ipp\n",
+            "restart": False,
+        },
+    )
+    assert "jq" not in handoff_script and "python3" not in handoff_script and "python " not in handoff_script
+    assert "check_cluster_schedulability() {" in handoff_script
+    assert "recover_pending_helm_release() {" in handoff_script
+    assert handoff_script.index("\ncheck_cluster_schedulability\n") < handoff_script.index("kubectl apply -f - <<")
+    assert handoff_script.index("recover_pending_helm_release lens-ipp lens-gateway") < handoff_script.index(
+        "helm upgrade --install lens-ipp "
+    )
+    assert json.dumps([dict(t) for t in BASELINE_CONTROL_PLANE_TOLERATIONS], separators=(",", ":")) in handoff_script
+    subprocess.run(["bash", "-n", "-"], input=handoff_script, text=True, check=True)

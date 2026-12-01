@@ -247,8 +247,11 @@ class StorageNodeSummary(StrictModel):
     # acting as a worker) reports False here; a single-node dev cluster where
     # the control-plane taint has been removed reports True. See
     # storage/service.py::discover_nodes for how this is derived from the
-    # node's ``spec.taints``.
+    # node's ``spec.taints``, cordon state, and pressure conditions.
     schedulable: bool = True
+    cordoned: bool = False
+    pressure_conditions: list[str] = Field(default_factory=list, alias="pressureConditions")
+    static_tolerations: list[dict[str, str]] = Field(default_factory=list, alias="staticTolerations")
 
 
 class StoragePermissionRule(StrictModel):

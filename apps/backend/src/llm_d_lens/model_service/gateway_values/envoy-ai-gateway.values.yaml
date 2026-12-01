@@ -37,3 +37,17 @@ config:
         - group: inference.networking.k8s.io
           kind: InferencePool
           version: v1
+deployment:
+  pod:
+    tolerations:
+      - key: node-role.kubernetes.io/control-plane
+        operator: Exists
+      - key: node-role.kubernetes.io/master
+        operator: Exists
+certgen:
+  job:
+    tolerations:
+      - key: node-role.kubernetes.io/control-plane
+        operator: Exists
+      - key: node-role.kubernetes.io/master
+        operator: Exists

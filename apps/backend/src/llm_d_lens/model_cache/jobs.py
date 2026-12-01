@@ -17,13 +17,14 @@ import json
 import logging
 import os
 import shlex
-from collections.abc import Callable
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
+from typing import Any
 
-from llm_d_lens.infrastructure.kubernetes import list_resources, scoped_runner
+from llm_d_lens.infrastructure.kubernetes import list_resources, merge_tolerations, scoped_runner
 from llm_d_lens.infrastructure.process import CommandRunner
 from llm_d_lens.model_cache.contracts import ModelCacheEntry, ModelSourceKind, NodeDownloadStatus, TokenSourceMode
-from llm_d_lens.storage.contracts import StorageVolume, StorageVolumeKind
+from llm_d_lens.storage.contracts import StorageNodeSummary, StorageVolume, StorageVolumeKind
 from llm_d_lens.storage.service import discover_nodes, pvc_namespace
 
 logger = logging.getLogger(__name__)
@@ -161,6 +162,7 @@ def _job_manifest(
     action: str,
     include_proxy_env: bool = True,
     plan_hash: str | None = None,
+    tolerations: Sequence[Mapping[str, Any]] | None = None,
 ) -> dict:
     namespace = _pvc_namespace(volume)
     job_name = _job_name(entry, node=node, action=action)
@@ -179,6 +181,10 @@ def _job_manifest(
     }
     if node != _ALL_NODES_KEY:
         pod_spec["nodeSelector"] = {"kubernetes.io/hostname": node}
+    if tolerations:
+        cleaned_tolerations = merge_tolerations(tolerations, strip_kubelet_conditions=True)
+        if cleaned_tolerations:
+            pod_spec["tolerations"] = cleaned_tolerations
     labels = {
         "prism.ai/model-cache-entry-id": entry.id,
         "prism.ai/storage-volume-id": volume.id,
@@ -298,15 +304,56 @@ async def delete_jobs_for_entry(entry: ModelCacheEntry, *, volume: StorageVolume
         logger.exception("event=model_cache_entry_job_cleanup_failed entry_id=%s", entry.id)
 
 
+def _select_local_disk_nodes(nodes: Sequence[StorageNodeSummary]) -> list[StorageNodeSummary]:
+    primary = [node for node in nodes if node.ready and node.schedulable]
+    if primary:
+        return primary
+    # Single-node control-plane fallback: target ready, uncordoned, pressure-free
+    # control-plane nodes that carry static tolerations (e.g. control-plane:NoSchedule).
+    return [
+        node
+        for node in nodes
+        if node.ready and not node.cordoned and not node.pressure_conditions and node.static_tolerations
+    ]
+
+
+def _common_static_tolerations(nodes: Sequence[StorageNodeSummary]) -> list[dict[str, str]]:
+    healthy = [node for node in nodes if node.ready and node.schedulable]
+    if not healthy:
+        healthy = [node for node in nodes if node.ready and not node.cordoned and not node.pressure_conditions]
+    if not healthy:
+        return []
+    per_node = [merge_tolerations(node.static_tolerations, strip_kubelet_conditions=True) for node in healthy]
+
+    def _tol_key(tol: Mapping[str, Any]) -> tuple[Any, ...]:
+        return (
+            tol.get("key"),
+            tol.get("operator"),
+            tol.get("value"),
+            tol.get("effect"),
+            tol.get("tolerationSeconds"),
+        )
+
+    common_keys = {_tol_key(tol) for tol in per_node[0]}
+    for tlist in per_node[1:]:
+        common_keys &= {_tol_key(tol) for tol in tlist}
+    return [dict(tol) for tol in per_node[0] if _tol_key(tol) in common_keys]
+
+
+async def _best_effort_discover_nodes(cluster_id: str) -> list[StorageNodeSummary]:
+    try:
+        return await discover_nodes(cluster_id)
+    except Exception:
+        logger.debug("event=model_cache_node_discovery_skipped cluster_id=%s", cluster_id, exc_info=True)
+        return []
+
+
 async def _ready_schedulable_node_names(cluster_id: str) -> list[str]:
     nodes = await discover_nodes(cluster_id)
-    # Skip control-plane-only nodes: they're tainted NoSchedule/NoExecute and
-    # these Jobs set no tolerations, so a Pod targeted at one would sit stuck
-    # Pending forever (see ``StorageNodeSummary.schedulable`` and
-    # ``storage/service.py::discover_nodes`` for how this is computed). A
-    # single-node dev cluster whose sole node is both control-plane and
-    # worker (taint removed) is still included, since it's schedulable.
-    return [node.name for node in nodes if node.ready and node.schedulable]
+    return [node.name for node in _select_local_disk_nodes(nodes)]
+
+
+_DEFAULT_READY_SCHEDULABLE_NODE_NAMES = _ready_schedulable_node_names
 
 
 async def _target_nodes(entry: ModelCacheEntry, volume: StorageVolume) -> list[str]:
@@ -314,6 +361,43 @@ async def _target_nodes(entry: ModelCacheEntry, volume: StorageVolume) -> list[s
         return [_ALL_NODES_KEY]
     target_names = await _ready_schedulable_node_names(entry.cluster_id)
     return target_names or [_ALL_NODES_KEY]
+
+
+async def _target_nodes_and_tolerations(
+    entry: ModelCacheEntry,
+    volume: StorageVolume,
+    *,
+    explicit_nodes: list[str] | None = None,
+) -> tuple[list[str], dict[str, list[dict[str, str]]]]:
+    if volume.kind != StorageVolumeKind.LOCAL_DISK:
+        target = explicit_nodes if explicit_nodes is not None else [_ALL_NODES_KEY]
+        discovered = await _best_effort_discover_nodes(entry.cluster_id)
+        common = _common_static_tolerations(discovered)
+        return target, {node: [dict(tol) for tol in common] for node in target}
+
+    if explicit_nodes is not None:
+        discovered = await _best_effort_discover_nodes(entry.cluster_id)
+        by_name = {
+            node.name: merge_tolerations(node.static_tolerations, strip_kubelet_conditions=True) for node in discovered
+        }
+        return explicit_nodes, {node: by_name[node] for node in explicit_nodes if node in by_name}
+
+    if _ready_schedulable_node_names is not _DEFAULT_READY_SCHEDULABLE_NODE_NAMES:
+        target = (await _ready_schedulable_node_names(entry.cluster_id)) or [_ALL_NODES_KEY]
+        discovered = await _best_effort_discover_nodes(entry.cluster_id)
+        by_name = {
+            node.name: merge_tolerations(node.static_tolerations, strip_kubelet_conditions=True) for node in discovered
+        }
+        return target, {node: by_name[node] for node in target if node in by_name}
+
+    discovered = await discover_nodes(entry.cluster_id)
+    selected = _select_local_disk_nodes(discovered)
+    if selected:
+        return [node.name for node in selected], {
+            node.name: merge_tolerations(node.static_tolerations, strip_kubelet_conditions=True) for node in selected
+        }
+    common = _common_static_tolerations(discovered)
+    return [_ALL_NODES_KEY], {_ALL_NODES_KEY: common}
 
 
 async def _ensure_token_secret(entry: ModelCacheEntry, *, namespace: str) -> None:
@@ -402,6 +486,7 @@ async def launch_cache_jobs(
     command_for_entry: Callable[[ModelCacheEntry], list[str]],
     append: bool = False,
     plan_hash: str | None = None,
+    tolerations_by_node: Mapping[str, Sequence[Mapping[str, Any]]] | None = None,
 ) -> ModelCacheEntry:
     """Apply per-node Jobs, publishing in-progress only after all submissions succeed.
 
@@ -418,6 +503,7 @@ async def launch_cache_jobs(
             command=command_for_entry(entry),
             action=action,
             plan_hash=plan_hash,
+            tolerations=(tolerations_by_node or {}).get(node),
         )
         await _apply_job(manifest, cluster_id=entry.cluster_id)
     for progress in entry.node_progress:
@@ -439,14 +525,15 @@ async def start_download(
     by retry, which re-targets just the previously-failed nodes).
     """
     await _ensure_token_secret(entry, namespace=_pvc_namespace(volume))
-    nodes = nodes or await _target_nodes(entry, volume)
+    target, tolerations_by_node = await _target_nodes_and_tolerations(entry, volume, explicit_nodes=nodes or None)
     return await launch_cache_jobs(
         entry,
         volume=volume,
-        nodes=nodes,
+        nodes=target,
         action="download",
         command_for_entry=_download_command,
         plan_hash=plan_hash,
+        tolerations_by_node=tolerations_by_node,
     )
 
 
@@ -501,6 +588,7 @@ async def start_download_for_new_nodes(entry: ModelCacheEntry, *, volume: Storag
     if not new_nodes:
         return None
     await _ensure_token_secret(entry, namespace=_pvc_namespace(volume))
+    _, tolerations_by_node = await _target_nodes_and_tolerations(entry, volume, explicit_nodes=new_nodes)
     return await launch_cache_jobs(
         entry,
         volume=volume,
@@ -508,6 +596,7 @@ async def start_download_for_new_nodes(entry: ModelCacheEntry, *, volume: Storag
         action="download",
         command_for_entry=_download_command,
         append=True,
+        tolerations_by_node=tolerations_by_node,
     )
 
 
@@ -515,13 +604,15 @@ async def start_delete(
     entry: ModelCacheEntry, *, volume: StorageVolume, nodes: list[str] | None = None
 ) -> ModelCacheEntry:
     """Create the delete Job(s) for an entry, mirroring ``start_download``'s topology."""
-    nodes = nodes or [progress.node for progress in entry.node_progress] or await _target_nodes(entry, volume)
+    explicit = nodes or [progress.node for progress in entry.node_progress] or None
+    target, tolerations_by_node = await _target_nodes_and_tolerations(entry, volume, explicit_nodes=explicit)
     return await launch_cache_jobs(
         entry,
         volume=volume,
-        nodes=nodes,
+        nodes=target,
         action="delete",
         command_for_entry=_delete_command,
+        tolerations_by_node=tolerations_by_node,
     )
 
 
@@ -672,7 +763,12 @@ def _scan_job_name(volume: StorageVolume, *, node: str) -> str:
     return f"model-cache-scan-{volume.id}{suffix}"[:63].rstrip("-")
 
 
-def _scan_job_manifest(volume: StorageVolume, *, node: str) -> dict:
+def _scan_job_manifest(
+    volume: StorageVolume,
+    *,
+    node: str,
+    tolerations: Sequence[Mapping[str, Any]] | None = None,
+) -> dict:
     namespace = _pvc_namespace(volume)
     job_name = _scan_job_name(volume, node=node)
     pod_spec: dict = {
@@ -689,6 +785,10 @@ def _scan_job_manifest(volume: StorageVolume, *, node: str) -> dict:
     }
     if node != _ALL_NODES_KEY:
         pod_spec["nodeSelector"] = {"kubernetes.io/hostname": node}
+    if tolerations:
+        cleaned_tolerations = merge_tolerations(tolerations, strip_kubelet_conditions=True)
+        if cleaned_tolerations:
+            pod_spec["tolerations"] = cleaned_tolerations
     return {
         "apiVersion": "batch/v1",
         "kind": "Job",
@@ -763,15 +863,31 @@ async def scan_existing_models(volume: StorageVolume, *, cluster_id: str) -> dic
     """
     if not volume.pvc_name:
         return {}
-    nodes = (
-        [_ALL_NODES_KEY]
-        if volume.kind != StorageVolumeKind.LOCAL_DISK
-        else (await _ready_schedulable_node_names(cluster_id) or [_ALL_NODES_KEY])
-    )
+    if volume.kind != StorageVolumeKind.LOCAL_DISK:
+        nodes = [_ALL_NODES_KEY]
+        discovered = await _best_effort_discover_nodes(cluster_id)
+        common = _common_static_tolerations(discovered)
+        tolerations_by_node = {_ALL_NODES_KEY: common}
+    elif _ready_schedulable_node_names is not _DEFAULT_READY_SCHEDULABLE_NODE_NAMES:
+        nodes = (await _ready_schedulable_node_names(cluster_id)) or [_ALL_NODES_KEY]
+        discovered = await _best_effort_discover_nodes(cluster_id)
+        by_name = {n.name: merge_tolerations(n.static_tolerations, strip_kubelet_conditions=True) for n in discovered}
+        tolerations_by_node = {n: by_name[n] for n in nodes if n in by_name}
+    else:
+        discovered = await discover_nodes(cluster_id)
+        selected = _select_local_disk_nodes(discovered)
+        if selected:
+            nodes = [n.name for n in selected]
+            tolerations_by_node = {
+                n.name: merge_tolerations(n.static_tolerations, strip_kubelet_conditions=True) for n in selected
+            }
+        else:
+            nodes = [_ALL_NODES_KEY]
+            tolerations_by_node = {_ALL_NODES_KEY: _common_static_tolerations(discovered)}
     namespace = _pvc_namespace(volume)
     found: dict[str, list[str]] = {}
     for node in nodes:
-        manifest = _scan_job_manifest(volume, node=node)
+        manifest = _scan_job_manifest(volume, node=node, tolerations=tolerations_by_node.get(node))
         job_name = manifest["metadata"]["name"]
         try:
             await _apply_job(manifest, cluster_id=cluster_id)

@@ -2362,3 +2362,171 @@ async def test_sole_vs_sibling_volume_namespace_cleanup_permissions_and_delete(m
     assert not any(c[:3] == ["kubectl", "get", "pvc"] for c in calls)
     assert not any(c[:3] == ["kubectl", "delete", "namespace"] for c in calls)
     del other_cluster_vol
+
+
+@pytest.mark.asyncio
+async def test_discover_nodes_populates_cordoned_pressure_and_static_tolerations(monkeypatch):
+    async def fake_list_resources(resource, *, cluster_id=None, **kwargs):
+        assert resource == "nodes"
+        return [
+            {
+                "metadata": {"name": "cordoned-worker"},
+                "spec": {
+                    "unschedulable": True,
+                    "taints": [{"key": "dedicated", "value": "gpu", "effect": "NoSchedule"}],
+                },
+                "status": {"conditions": [{"type": "Ready", "status": "True"}]},
+            },
+            {
+                "metadata": {"name": "pressured-worker"},
+                "spec": {
+                    "taints": [
+                        {"key": "node.kubernetes.io/disk-pressure", "effect": "NoSchedule"},
+                        {"key": "custom/evict", "effect": "NoExecute"},
+                    ]
+                },
+                "status": {
+                    "conditions": [
+                        {"type": "Ready", "status": "True"},
+                        {"type": "DiskPressure", "status": "True"},
+                    ]
+                },
+            },
+            {
+                "metadata": {"name": "gpu-worker"},
+                "spec": {
+                    "taints": [
+                        {"key": "nvidia.com/gpu", "value": "present", "effect": "NoSchedule"},
+                        {"key": "custom/evict", "effect": "NoExecute"},
+                    ]
+                },
+                "status": {"conditions": [{"type": "Ready", "status": "True"}]},
+            },
+            {
+                "metadata": {"name": "cp-node"},
+                "spec": {"taints": [{"key": "node-role.kubernetes.io/control-plane", "effect": "NoSchedule"}]},
+                "status": {"conditions": [{"type": "Ready", "status": "True"}]},
+            },
+        ]
+
+    monkeypatch.setattr(storage_service, "list_resources", fake_list_resources)
+    nodes = {n.name: n for n in await discover_nodes("cluster-1")}
+
+    assert nodes["cordoned-worker"].schedulable is False
+    assert nodes["cordoned-worker"].cordoned is True
+    assert nodes["cordoned-worker"].static_tolerations == [
+        {"key": "dedicated", "operator": "Equal", "value": "gpu", "effect": "NoSchedule"}
+    ]
+
+    assert nodes["pressured-worker"].schedulable is False
+    assert nodes["pressured-worker"].pressure_conditions == ["DiskPressure"]
+    assert nodes["pressured-worker"].static_tolerations == []
+
+    assert nodes["gpu-worker"].schedulable is True
+    assert nodes["gpu-worker"].cordoned is False
+    assert nodes["gpu-worker"].pressure_conditions == []
+    assert nodes["gpu-worker"].static_tolerations == [
+        {"key": "nvidia.com/gpu", "operator": "Equal", "value": "present", "effect": "NoSchedule"}
+    ]
+
+    assert nodes["cp-node"].schedulable is False
+    assert nodes["cp-node"].static_tolerations == [
+        {"key": "node-role.kubernetes.io/control-plane", "operator": "Exists", "effect": "NoSchedule"}
+    ]
+
+
+@pytest.mark.asyncio
+async def test_discover_nodes_prometheus_fallback_computes_pressure_cordoned_and_tolerations(monkeypatch):
+    from llm_d_lens.cluster.service import PrometheusNodeInventory
+
+    async def _raise_403(*_args, **_kwargs):
+        raise storage_service.StoragePermissionError("403 forbidden")
+
+    async def _fake_prom_inventory(_cluster_id):
+        return PrometheusNodeInventory(
+            reachable=True,
+            all_nodes=[
+                {
+                    "name": "gpu-prom",
+                    "ready": True,
+                    "role": "worker",
+                    "schedulingDisabled": False,
+                    "pressureConditions": [],
+                    "conditionTaints": [],
+                    "taints": [{"key": "nvidia.com/gpu", "value": "", "effect": "NoSchedule"}],
+                },
+                {
+                    "name": "pressured-prom",
+                    "ready": True,
+                    "role": "worker",
+                    "schedulingDisabled": False,
+                    "pressureConditions": ["DiskPressure"],
+                    "conditionTaints": [
+                        {"key": "node.kubernetes.io/disk-pressure", "value": "", "effect": "NoSchedule"}
+                    ],
+                    "taints": [{"key": "node.kubernetes.io/disk-pressure", "value": "", "effect": "NoSchedule"}],
+                },
+                {
+                    "name": "cp-prom",
+                    "ready": True,
+                    "role": "control-plane",
+                    "schedulingDisabled": False,
+                    "pressureConditions": [],
+                    "conditionTaints": [],
+                    "taints": [{"key": "node-role.kubernetes.io/control-plane", "value": "", "effect": "NoSchedule"}],
+                },
+            ],
+        )
+
+    monkeypatch.setattr(storage_service, "_list_cluster_resources_strict", _raise_403)
+    monkeypatch.setattr("llm_d_lens.cluster.service.fetch_prometheus_node_inventory", _fake_prom_inventory)
+
+    nodes = {n.name: n for n in await discover_nodes("cluster-1")}
+    assert nodes["gpu-prom"].schedulable is True
+    assert nodes["gpu-prom"].cordoned is False
+    assert nodes["gpu-prom"].pressure_conditions == []
+    assert nodes["gpu-prom"].static_tolerations == [
+        {"key": "nvidia.com/gpu", "operator": "Exists", "effect": "NoSchedule"}
+    ]
+
+    assert nodes["pressured-prom"].schedulable is False
+    assert nodes["pressured-prom"].pressure_conditions == ["DiskPressure"]
+    assert nodes["pressured-prom"].static_tolerations == []
+
+    assert nodes["cp-prom"].schedulable is False
+    assert nodes["cp-prom"].static_tolerations == [
+        {"key": "node-role.kubernetes.io/control-plane", "operator": "Exists", "effect": "NoSchedule"}
+    ]
+
+
+def test_render_storage_cleanup_script_includes_baseline_and_extra_tolerations_without_conditions(monkeypatch):
+    import json as json_module
+    from types import SimpleNamespace
+
+    vol = _nfs_volume(
+        id="storage-cleanup-tols",
+        status=StorageVolumeStatus.READY,
+        pvcName="prism-storage-storage-cleanup-tols",
+        pvName="prism-storage-storage-cleanup-tols",
+    )
+    monkeypatch.setattr(
+        "llm_d_lens.model_cache.service.list_entries_for_volume",
+        lambda _vid: [SimpleNamespace(cache_path="hub/models--org--demo")],
+    )
+    script = storage_service.render_storage_cleanup_script(
+        vol,
+        keep_model_files=False,
+        extra_tolerations=[
+            {"key": "nvidia.com/gpu", "operator": "Exists", "effect": "NoSchedule"},
+            {"key": "node.kubernetes.io/disk-pressure", "operator": "Exists", "effect": "NoSchedule"},
+        ],
+    )
+    marker = "kubectl apply -f - <<'EOF'\n"
+    start = script.index(marker) + len(marker)
+    end = script.index("\nEOF\n", start)
+    job_manifest = json_module.loads(script[start:end])
+    tolerations = job_manifest["spec"]["template"]["spec"]["tolerations"]
+    assert {"key": "node-role.kubernetes.io/control-plane", "operator": "Exists"} in tolerations
+    assert {"key": "node-role.kubernetes.io/master", "operator": "Exists"} in tolerations
+    assert {"key": "nvidia.com/gpu", "operator": "Exists", "effect": "NoSchedule"} in tolerations
+    assert all(not str(t.get("key") or "").startswith("node.kubernetes.io/") for t in tolerations)

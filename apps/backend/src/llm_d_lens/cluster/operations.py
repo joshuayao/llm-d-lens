@@ -16,6 +16,7 @@ accelerator drivers/NFD; stack CRDs; LeaderWorkerSet; and storage identities.
 from __future__ import annotations
 
 import hashlib
+import inspect
 import json
 import os
 import re
@@ -39,6 +40,12 @@ from llm_d_lens.hardware.providers.nvidia import (
 )
 from llm_d_lens.hardware.registry import get_profile
 from llm_d_lens.hardware.resolver import resolve_by_accelerator_key
+from llm_d_lens.infrastructure.kubernetes import (
+    BASELINE_CONTROL_PLANE_TOLERATIONS,
+    DAEMONSET_NOSCHEDULE_TOLERATIONS,
+    render_helm_pending_recovery_function,
+    render_node_schedulability_preflight_function,
+)
 from llm_d_lens.model_cache.contracts import (
     HuggingFaceSource,
     ModelCacheEntry,
@@ -483,12 +490,29 @@ def _rewrite_provider_command(command: tuple[str, ...]) -> tuple[tuple[str, ...]
             and index + 1 < len(argv)
             and argv[index + 1] == "inferenceExtension.enabled=true"
         ):
-            stdin = "inferenceExtension:\n  enabled: true\n"
+            stdin = yaml.safe_dump(
+                {
+                    "inferenceExtension": {"enabled": True},
+                    "controller": {"tolerations": [dict(t) for t in BASELINE_CONTROL_PLANE_TOLERATIONS]},
+                },
+                sort_keys=False,
+            )
             rewritten += ["--values", "-"]
             index += 2
             continue
         rewritten.append(token)
         index += 1
+    if (
+        stdin is None
+        and "--install" in rewritten
+        and rewritten.index("--install") + 1 < len(rewritten)
+        and rewritten[rewritten.index("--install") + 1] == "aieg"
+    ):
+        stdin = yaml.safe_dump(
+            {"controller": {"tolerations": [dict(t) for t in BASELINE_CONTROL_PLANE_TOLERATIONS]}},
+            sort_keys=False,
+        )
+        rewritten += ["--values", "-"]
     if "--wait" not in rewritten:
         rewritten.append("--wait")
     return tuple(rewritten), stdin
@@ -630,6 +654,7 @@ def _gateway_manifests_operation(plan: ProvisioningPlan, provider_ids: tuple[str
                 provider=plan.gateway.provider,
                 service_type=service_type,
                 service_port=plan.gateway.port,
+                tolerations=BASELINE_CONTROL_PLANE_TOLERATIONS if service_type else None,
             )
         )
         if document and document.get("kind") != "Namespace"
@@ -887,6 +912,7 @@ def _render_ipp_install_script(
             "spec": {
                 "template": {
                     "spec": {
+                        "tolerations": [dict(t) for t in BASELINE_CONTROL_PLANE_TOLERATIONS],
                         "containers": [
                             {
                                 "name": "payload-processor",
@@ -903,7 +929,7 @@ def _render_ipp_install_script(
                                     "failureThreshold": 3,
                                 },
                             }
-                        ]
+                        ],
                     }
                 }
             }
@@ -916,6 +942,10 @@ def _render_ipp_install_script(
         "umask 077",
         'TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/lens-ipp.XXXXXX")"',
         "trap 'rm -rf -- \"$TMP_DIR\"' EXIT",
+        *render_node_schedulability_preflight_function(),
+        *render_helm_pending_recovery_function(),
+        "check_cluster_schedulability",
+        f"recover_pending_helm_release {shlex.quote(_IPP_RELEASE_NAME)} {shlex.quote(safe_ns)}",
         f"cat > \"$TMP_DIR/ipp-values.yaml\" <<'{delimiter}'",
         *values_yaml.splitlines(),
         delimiter,
@@ -1176,7 +1206,13 @@ def _lws_operations(plan: ProvisioningPlan) -> list[Operation]:
                 "--values",
                 "-",
             ),
-            stdin="enableDisaggregatedSet: true\n",
+            stdin=yaml.safe_dump(
+                {
+                    "enableDisaggregatedSet": True,
+                    "tolerations": [dict(t) for t in BASELINE_CONTROL_PLANE_TOLERATIONS],
+                },
+                sort_keys=False,
+            ),
             namespace=LWS_NAMESPACE,
             wait=(
                 OperationWait(
@@ -1576,8 +1612,15 @@ def _nvidia_values(mode: object, access_mode: str) -> str:
         # Required by the 25.8.0 chart's validation; without it `helm upgrade`
         # rejects the release even though the default is intended.
         values["gpuResourcesEnabledOverride"] = True
+        values["kubeletPlugin"] = {"tolerations": [dict(t) for t in DAEMONSET_NOSCHEDULE_TOLERATIONS]}
+        values["controller"] = {"tolerations": [dict(t) for t in BASELINE_CONTROL_PLANE_TOLERATIONS]}
+    else:
+        values["tolerations"] = [dict(t) for t in DAEMONSET_NOSCHEDULE_TOLERATIONS]
     if options.get("nfd_enabled"):
-        values["nfd"] = {"enabled": True}
+        nfd_values: dict[str, Any] = {"enabled": True}
+        if access_mode != "dra":
+            nfd_values["worker"] = {"tolerations": [dict(t) for t in DAEMONSET_NOSCHEDULE_TOLERATIONS]}
+        values["nfd"] = nfd_values
     if options.get("gfd_enabled"):
         values["gfd"] = {"enabled": True}
     if options.get("device_plugin_all_nodes"):
@@ -1591,7 +1634,9 @@ def _nvidia_values(mode: object, access_mode: str) -> str:
 
 def _intel_dra_values(mode: object) -> str:
     options = dict(getattr(mode, "options", {}) or {})
-    kubelet_plugin: dict[str, Any] = {}
+    kubelet_plugin: dict[str, Any] = {
+        "tolerations": [dict(t) for t in DAEMONSET_NOSCHEDULE_TOLERATIONS],
+    }
     if "privileged" in options:
         kubelet_plugin["privileged"] = bool(options["privileged"])
     if "health_monitoring_enabled" in options:
@@ -1599,9 +1644,7 @@ def _intel_dra_values(mode: object) -> str:
     node_selector = options.get("node_selector")
     if isinstance(node_selector, dict) and node_selector:
         kubelet_plugin["nodeSelector"] = {str(k): str(v) for k, v in node_selector.items()}
-    values: dict[str, Any] = {}
-    if kubelet_plugin:
-        values["kubeletPlugin"] = kubelet_plugin
+    values: dict[str, Any] = {"kubeletPlugin": kubelet_plugin}
     return yaml.safe_dump(values, sort_keys=False)
 
 
@@ -2216,6 +2259,9 @@ def _model_cache_job_operation(
             lens_action="model-cache-jobs",
         )
 
+    job_kwargs: dict[str, Any] = {}
+    if "tolerations" in inspect.signature(model_cache_job_manifest).parameters:
+        job_kwargs["tolerations"] = BASELINE_CONTROL_PLANE_TOLERATIONS
     manifest = model_cache_job_manifest(
         entry,
         volume,
@@ -2224,7 +2270,11 @@ def _model_cache_job_operation(
         action="download",
         include_proxy_env=False,
         plan_hash=current_plan_hash16,
+        **job_kwargs,
     )
+    pod_spec = manifest.setdefault("spec", {}).setdefault("template", {}).setdefault("spec", {})
+    if not pod_spec.get("tolerations"):
+        pod_spec["tolerations"] = [dict(t) for t in BASELINE_CONTROL_PLANE_TOLERATIONS]
     return Operation(
         id="model-cache.job",
         step="model-cache",

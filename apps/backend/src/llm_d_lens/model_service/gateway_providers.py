@@ -17,7 +17,7 @@ import os
 import re
 import tarfile
 import tempfile
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from typing import Any, Literal
@@ -25,6 +25,7 @@ from typing import Any, Literal
 import yaml
 
 from llm_d_lens.infrastructure.hostos import current_host
+from llm_d_lens.infrastructure.kubernetes import DAEMONSET_NOSCHEDULE_TOLERATIONS, merge_tolerations
 from llm_d_lens.infrastructure.network import hostinfo
 from llm_d_lens.model_service.contracts import MAX_BACKEND_WEIGHT
 from llm_d_lens.versions import gateway_provider_version
@@ -169,7 +170,21 @@ PROVIDER_SPECS: dict[str, ProviderSpec] = {
         gateway_class="istio",
         controller_name="istio.io/gateway-controller",
         install_commands=(
-            ("istioctl", "install", "-y", "--set", "values.pilot.env.ENABLE_GATEWAY_API_INFERENCE_EXTENSION=true"),
+            (
+                "istioctl",
+                "install",
+                "-y",
+                "--set",
+                "values.pilot.env.ENABLE_GATEWAY_API_INFERENCE_EXTENSION=true",
+                "--set",
+                "values.pilot.tolerations[0].key=node-role.kubernetes.io/control-plane",
+                "--set",
+                "values.pilot.tolerations[0].operator=Exists",
+                "--set",
+                "values.pilot.tolerations[1].key=node-role.kubernetes.io/master",
+                "--set",
+                "values.pilot.tolerations[1].operator=Exists",
+            ),
         ),
     ),
     "agentgateway": ProviderSpec(
@@ -327,6 +342,7 @@ def render_inference_gateway(
     buffer_limit: str = "50Mi",
     service_type: str | None = None,
     service_port: int | None = None,
+    tolerations: Sequence[Mapping[str, Any]] | None = None,
     authz_host: str | None = None,
     authz_port: int | None = None,
     authz_cluster_id: str | None = None,
@@ -342,6 +358,7 @@ def render_inference_gateway(
     gateway recipes).
     """
     spec = provider_spec(provider)
+    safe_tolerations = merge_tolerations(tolerations or (), strip_kubelet_conditions=True)
     labels = {MANAGED_LABEL: MANAGED_VALUE, GATEWAY_PROVIDER_LABEL: spec.key}
     gateway_labels = dict(labels)
     if spec.key == "istio":
@@ -361,7 +378,7 @@ def render_inference_gateway(
             "spec": {"controllerName": spec.controller_name},
         },
     ]
-    if service_type and spec.envoy_client_traffic_policy:
+    if (service_type or safe_tolerations) and spec.envoy_client_traffic_policy:
         proxy_name = f"{gateway_name}-proxy"
         gateway_spec["infrastructure"] = {
             "parametersRef": {
@@ -370,6 +387,11 @@ def render_inference_gateway(
                 "name": proxy_name,
             }
         }
+        kubernetes_cfg: dict[str, Any] = {}
+        if service_type:
+            kubernetes_cfg["envoyService"] = _envoy_service(service_type, service_port)
+        if safe_tolerations:
+            kubernetes_cfg["envoyDeployment"] = {"pod": {"tolerations": safe_tolerations}}
         documents.append(
             {
                 "apiVersion": ENVOY_GATEWAY_API,
@@ -378,26 +400,32 @@ def render_inference_gateway(
                 "spec": {
                     "provider": {
                         "type": "Kubernetes",
-                        "kubernetes": {"envoyService": _envoy_service(service_type, service_port)},
+                        "kubernetes": kubernetes_cfg,
                     }
                 },
             }
         )
-    elif service_type and spec.key == "istio":
+    elif (service_type or safe_tolerations) and spec.key == "istio":
         config_name = f"{gateway_name}-config"
         gateway_spec["infrastructure"] = {"parametersRef": {"group": "", "kind": "ConfigMap", "name": config_name}}
-        service_spec = ["spec:", f"  type: {service_type}"]
-        if service_port:
-            service_spec += ["  ports:", "  - name: http", "    port: 80", f"    nodePort: {service_port}"]
+        cm_data: dict[str, str] = {}
+        if service_type:
+            service_spec = ["spec:", f"  type: {service_type}"]
+            if service_port:
+                service_spec += ["  ports:", "  - name: http", "    port: 80", f"    nodePort: {service_port}"]
+            cm_data["service"] = "\n".join(service_spec) + "\n"
+        if safe_tolerations:
+            deployment_doc = {"spec": {"template": {"spec": {"tolerations": safe_tolerations}}}}
+            cm_data["deployment"] = yaml.safe_dump(deployment_doc, sort_keys=False)
         documents.append(
             {
                 "apiVersion": "v1",
                 "kind": "ConfigMap",
                 "metadata": {"name": config_name, "namespace": namespace, "labels": labels},
-                "data": {"service": "\n".join(service_spec) + "\n"},
+                "data": cm_data,
             }
         )
-    elif service_type and spec.key == "agentgateway":
+    elif (service_type or safe_tolerations) and spec.key == "agentgateway":
         params_name = f"{gateway_name}-params"
         gateway_spec["infrastructure"] = {
             "parametersRef": {
@@ -406,15 +434,20 @@ def render_inference_gateway(
                 "name": params_name,
             }
         }
-        service_spec_doc: dict[str, Any] = {"type": service_type}
-        if service_port:
-            service_spec_doc["ports"] = [{"name": "http", "port": 80, "nodePort": service_port}]
+        params_spec: dict[str, Any] = {}
+        if service_type:
+            service_spec_doc: dict[str, Any] = {"type": service_type}
+            if service_port:
+                service_spec_doc["ports"] = [{"name": "http", "port": 80, "nodePort": service_port}]
+            params_spec["service"] = {"spec": service_spec_doc}
+        if safe_tolerations:
+            params_spec["deployment"] = {"spec": {"template": {"spec": {"tolerations": safe_tolerations}}}}
         documents.append(
             {
                 "apiVersion": AGENTGATEWAY_API,
                 "kind": "AgentgatewayParameters",
                 "metadata": {"name": params_name, "namespace": namespace, "labels": labels},
-                "spec": {"service": {"spec": service_spec_doc}},
+                "spec": params_spec,
             }
         )
     documents.append(
@@ -863,7 +896,7 @@ def render_node_inotify_daemonset(limit: int, namespace: str, image: str | None 
                 "metadata": {"labels": {"app": NODE_SYSCTL_NAME}},
                 "spec": {
                     "hostPID": True,
-                    "tolerations": [{"operator": "Exists"}],
+                    "tolerations": [dict(t) for t in DAEMONSET_NOSCHEDULE_TOLERATIONS],
                     "containers": [
                         {
                             "name": "sysctl",

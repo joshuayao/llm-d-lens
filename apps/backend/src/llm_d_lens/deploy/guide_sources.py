@@ -457,12 +457,16 @@ def cluster_profile(
 ) -> dict:
     node_profiles, totals = [], {"cpu": 0, "memoryGiB": 0, "accelerators": {}}
     for node in nodes.get("items", []):
-        allocatable = node.get("status", {}).get("allocatable", {})
+        status = node.get("status") or {}
+        spec = node.get("spec") or {}
+        allocatable = status.get("allocatable", {})
         node_profiles.append(
             {
                 "name": node.get("metadata", {}).get("name"),
                 "labels": node.get("metadata", {}).get("labels", {}),
-                "taints": node.get("spec", {}).get("taints", []),
+                "taints": spec.get("taints", []),
+                "conditions": status.get("conditions", []),
+                "unschedulable": bool(spec.get("unschedulable", False)),
                 "allocatable": allocatable,
             }
         )

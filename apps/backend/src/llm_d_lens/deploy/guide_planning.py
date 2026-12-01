@@ -9,7 +9,9 @@ import math
 import os
 import re
 import time
+from collections.abc import Mapping
 from copy import deepcopy
+from typing import Any
 
 import yaml
 from fastapi import APIRouter, Query, Request
@@ -28,6 +30,14 @@ from llm_d_lens.core.exceptions import DomainError
 from llm_d_lens.deploy.providers.hardware_profile import pin_runtime_image, resolve_cluster_vllm_image
 from llm_d_lens.hardware.registry import all_profiles
 from llm_d_lens.hardware.resolver import resolve_by_accelerator_key, resolve_by_device_class, resolve_by_resource
+from llm_d_lens.infrastructure.kubernetes import (
+    CONTROL_PLANE_TAINT_KEYS,
+    common_cluster_static_tolerations,
+    extract_node_conditions,
+    extract_node_taints,
+    is_kubelet_condition_taint,
+    merge_tolerations,
+)
 from llm_d_lens.versions import router_pd_sidecar_image
 
 from .guide_runtime import apply_runtime_overrides, configure_cpu_cache, configure_model_server, runtime_overrides
@@ -392,6 +402,202 @@ def pin_model_server_image(
         cluster_vllm_image=cluster_vllm_image,
         explicit_override=explicit_override,
     )
+
+
+def _planning_pod_specs(documents: list[dict]) -> list[tuple[dict, dict, str]]:
+    """Return ``(document, pod_spec, pod_pointer)`` for all workload pod templates."""
+    targets: list[tuple[dict, dict, str]] = []
+    for document_index, document in enumerate(documents):
+        if not isinstance(document, dict):
+            continue
+        kind = document.get("kind")
+        spec = document.get("spec")
+        if not isinstance(spec, dict):
+            continue
+        if kind in {"Deployment", "StatefulSet"}:
+            pod = (spec.get("template") or {}).get("spec")
+            if isinstance(pod, dict):
+                targets.append((document, pod, f"/documents/{document_index}/spec/template/spec"))
+        elif kind == "LeaderWorkerSet":
+            template = spec.get("leaderWorkerTemplate")
+            if isinstance(template, dict):
+                for key in ("workerTemplate", "leaderTemplate"):
+                    pod = (template.get(key) or {}).get("spec")
+                    if isinstance(pod, dict):
+                        targets.append(
+                            (document, pod, f"/documents/{document_index}/spec/leaderWorkerTemplate/{key}/spec")
+                        )
+        elif kind == "DisaggregatedSet":
+            for role_index, role in enumerate(spec.get("roles") or []):
+                if not isinstance(role, dict):
+                    continue
+                role_spec = role.get("spec")
+                if not isinstance(role_spec, dict):
+                    continue
+                template = role_spec.get("leaderWorkerTemplate")
+                if isinstance(template, dict):
+                    for key in ("workerTemplate", "leaderTemplate"):
+                        pod = (template.get(key) or {}).get("spec")
+                        if isinstance(pod, dict):
+                            targets.append(
+                                (
+                                    document,
+                                    pod,
+                                    f"/documents/{document_index}/spec/roles/{role_index}/spec/leaderWorkerTemplate/{key}/spec",
+                                )
+                            )
+    return targets
+
+
+def _k8s_node_from_cluster_entry(node_entry: Mapping[str, Any]) -> dict[str, Any]:
+    if "metadata" in node_entry or "spec" in node_entry or "status" in node_entry:
+        return dict(node_entry)
+    return {
+        "metadata": {
+            "name": node_entry.get("name"),
+            "labels": node_entry.get("labels") or {},
+        },
+        "spec": {
+            "taints": node_entry.get("taints") or [],
+            "unschedulable": bool(node_entry.get("unschedulable", False)),
+        },
+        "status": {
+            "conditions": node_entry.get("conditions") or [],
+            "allocatable": node_entry.get("allocatable") or {},
+        },
+    }
+
+
+def _pod_accelerator_requirements(
+    document: dict,
+    pod: dict,
+    documents: list[dict],
+) -> tuple[set[str], set[str]]:
+    req_resources: set[str] = set()
+    for container in [*(pod.get("containers") or []), *(pod.get("initContainers") or [])]:
+        if not isinstance(container, Mapping):
+            continue
+        resources = container.get("resources") or {}
+        if not isinstance(resources, Mapping):
+            continue
+        for group in ("limits", "requests"):
+            entries = resources.get(group) or {}
+            if not isinstance(entries, Mapping):
+                continue
+            for key, value in entries.items():
+                if resolve_by_resource(key) and quantity_number(value) > 0:
+                    req_resources.add(str(key))
+
+    dra_drivers: set[str] = set()
+    claims = [
+        doc
+        for doc in documents
+        if isinstance(doc, Mapping) and doc.get("kind") in {"ResourceClaimTemplate", "ResourceClaim"}
+    ]
+    namespace = (document.get("metadata") or {}).get("namespace", "default")
+    for reference in pod.get("resourceClaims") or []:
+        if not isinstance(reference, Mapping):
+            continue
+        claim_name = reference.get("resourceClaimTemplateName") or reference.get("resourceClaimName")
+        if not claim_name:
+            continue
+        claim = next(
+            (
+                item
+                for item in claims
+                if (item.get("metadata") or {}).get("name") == claim_name
+                and (item.get("metadata") or {}).get("namespace", "default") == namespace
+            ),
+            None,
+        )
+        if not claim:
+            continue
+        claim_spec = claim.get("spec") or {}
+        if claim.get("kind") == "ResourceClaimTemplate":
+            claim_spec = claim_spec.get("spec") or {}
+        for req in (claim_spec.get("devices") or {}).get("requests") or []:
+            if not isinstance(req, Mapping):
+                continue
+            choices = [req["exactly"]] if req.get("exactly") else req.get("firstAvailable", [req])
+            for choice in choices:
+                if not isinstance(choice, Mapping):
+                    continue
+                device_class = str(choice.get("deviceClassName") or "")
+                if device_class and resolve_by_device_class(device_class):
+                    dra_drivers.add(device_class)
+    return req_resources, dra_drivers
+
+
+def _prefer_non_control_plane_healthy_nodes(nodes: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    healthy: list[dict[str, Any]] = []
+    for node in nodes:
+        conds = extract_node_conditions(node)
+        if not conds["ready"] or conds["unschedulable"]:
+            continue
+        if any(conds[f] for f in ("diskPressure", "memoryPressure", "pidPressure", "networkUnavailable")):
+            continue
+        taints = extract_node_taints(node)
+        if any(is_kubelet_condition_taint(t["key"]) for t in taints):
+            continue
+        healthy.append(node)
+    non_cp = [
+        node
+        for node in healthy
+        if not any(
+            t["key"] in CONTROL_PLANE_TAINT_KEYS and t["effect"] in {"NoSchedule", "NoExecute"}
+            for t in extract_node_taints(node)
+        )
+    ]
+    return non_cp if non_cp else healthy
+
+
+def _matching_nodes_for_pod(
+    document: dict,
+    pod: dict,
+    documents: list[dict],
+    k8s_nodes: list[dict[str, Any]],
+    cluster: Mapping[str, Any],
+) -> list[dict[str, Any]]:
+    candidates = list(k8s_nodes)
+    node_name = pod.get("nodeName")
+    if node_name:
+        candidates = [n for n in candidates if (n.get("metadata") or {}).get("name") == node_name]
+    node_selector = pod.get("nodeSelector")
+    if isinstance(node_selector, Mapping) and node_selector:
+        candidates = [
+            n
+            for n in candidates
+            if all(((n.get("metadata") or {}).get("labels") or {}).get(k) == v for k, v in node_selector.items())
+        ]
+    req_resources, dra_drivers = _pod_accelerator_requirements(document, pod, documents)
+    if req_resources:
+        candidates = [
+            n
+            for n in candidates
+            if all(
+                quantity_number(((n.get("status") or {}).get("allocatable") or {}).get(key)) > 0
+                for key in req_resources
+            )
+        ]
+    if dra_drivers:
+        dra_profile_ids = {p.id for d in dra_drivers if (p := resolve_by_device_class(d)) is not None}
+        slices = cluster.get("resourceSlices") or []
+        slice_nodes = {
+            s.get("nodeName")
+            for s in slices
+            if isinstance(s, Mapping)
+            and s.get("nodeName")
+            and (
+                s.get("driver") in dra_drivers
+                or (
+                    (slice_profile := resolve_by_device_class(str(s.get("driver") or ""))) is not None
+                    and slice_profile.id in dra_profile_ids
+                )
+            )
+        }
+        if slice_nodes:
+            candidates = [n for n in candidates if (n.get("metadata") or {}).get("name") in slice_nodes]
+    return _prefer_non_control_plane_healthy_nodes(candidates)
 
 
 def plan_documents(
@@ -891,6 +1097,25 @@ def plan_documents(
                     ),
                 }
             )
+    if cluster and cluster.get("nodes"):
+        k8s_nodes = [_k8s_node_from_cluster_entry(node) for node in cluster["nodes"] if isinstance(node, Mapping)]
+        for document, pod, pod_pointer in _planning_pod_specs(documents):
+            matching_nodes = _matching_nodes_for_pod(document, pod, documents, k8s_nodes, cluster)
+            auto_tolerations = common_cluster_static_tolerations(matching_nodes, include_control_plane_baseline=False)
+            if not auto_tolerations:
+                continue
+            raw_existing = pod.get("tolerations")
+            existing = raw_existing if isinstance(raw_existing, list) else []
+            baseline_existing = merge_tolerations(existing)
+            merged_tolerations = merge_tolerations(existing, auto_tolerations)
+            if len(merged_tolerations) > len(baseline_existing):
+                replace(
+                    pod,
+                    "tolerations",
+                    merged_tolerations,
+                    pod_pointer + "/tolerations",
+                    "tolerate static node taints on matching healthy cluster nodes",
+                )
     demand = validate_manifest_capacity(documents, available, basis, errors)
     if cluster and not cluster.get("preflightPassed"):
         errors.append("Kubernetes preflight did not pass.")

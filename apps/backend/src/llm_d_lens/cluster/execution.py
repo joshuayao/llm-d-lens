@@ -31,6 +31,12 @@ from llm_d_lens.hardware.service import (
     detect_nfd_state,
     merge_helm_values,
 )
+from llm_d_lens.infrastructure.kubernetes import (
+    ClusterUnschedulableError,
+    ensure_cluster_schedulable,
+    extract_helm_upgrade_target,
+    recover_pending_helm_release,
+)
 from llm_d_lens.infrastructure.process import CommandResult
 from llm_d_lens.model_service import gateway_providers as _gateway_providers
 
@@ -1005,6 +1011,18 @@ async def _apply_operation_nfd_rules(
         ) from error
 
 
+async def _ensure_cluster_schedulable_for_op(runner: Any, operation_id: str) -> None:
+    try:
+        await ensure_cluster_schedulable(runner=runner)
+    except ClusterUnschedulableError as error:
+        raise OperationExecutionError(
+            error.report.summary,
+            status_code=422,
+            code="cluster_unschedulable",
+            operation_id=operation_id,
+        ) from error
+
+
 async def _execute_operation_apply(
     cluster_id: str,
     operation: Any,
@@ -1025,10 +1043,14 @@ async def _execute_operation_apply(
             if apply.apply_options is not None and apply.apply_options.timeout_seconds > 0
             else None
         )
-        is_long_command = getattr(apply, "tool", None) == "istioctl" or (
-            bool(apply.argv) and apply.argv[0] in {"helm", "istioctl"}
-        )
+        is_istioctl = getattr(apply, "tool", None) == "istioctl" or (bool(apply.argv) and apply.argv[0] == "istioctl")
+        is_long_command = is_istioctl or (bool(apply.argv) and apply.argv[0] == "helm")
         timeout = configured_timeout or (900 if is_long_command else 300)
+        helm_target = extract_helm_upgrade_target(argv)
+        if helm_target is not None or is_istioctl:
+            await _ensure_cluster_schedulable_for_op(runner, operation.id)
+        if helm_target is not None:
+            await recover_pending_helm_release(runner, helm_target[0], helm_target[1])
         await _run_operation_command(
             runner,
             argv,
@@ -1040,6 +1062,7 @@ async def _execute_operation_apply(
     if apply.kind == "helm":
         _reject_unexpected_tool(operation.id, apply)
         argv = _validate_argv(operation.id, getattr(apply, "argv", None))
+        await _ensure_cluster_schedulable_for_op(runner, operation.id)
         configured_timeout = (
             int(apply.apply_options.timeout_seconds)
             if apply.apply_options is not None and apply.apply_options.timeout_seconds > 0
@@ -1063,6 +1086,9 @@ async def _execute_operation_apply(
                     )
                 if nfd_coexistence.disable_values:
                     stdin_values = merge_helm_values(stdin_values, nfd_coexistence.disable_values)
+        helm_target = extract_helm_upgrade_target(argv)
+        if helm_target is not None:
+            await recover_pending_helm_release(runner, helm_target[0], helm_target[1])
         await _run_operation_command(
             runner,
             argv,

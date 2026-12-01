@@ -2360,3 +2360,256 @@ def test_compose_pd_disaggregation_native_cpu_cache_and_precise_router_clears_hf
         assert epp_cfg["plugins"][0]["parameters"]["modelName"] == "Qwen/Qwen3-0.6B"
 
     asyncio.run(run())
+
+
+def test_apply_cluster_static_tolerations_covers_lws_leader_and_gpu_vs_non_gpu_workloads():
+    gpu_tol = {"key": "nvidia.com/gpu", "operator": "Exists", "effect": "NoSchedule"}
+    nodes = [
+        {
+            "metadata": {"name": "cpu-1"},
+            "status": {
+                "conditions": [{"type": "Ready", "status": "True"}],
+                "allocatable": {"cpu": "16"},
+            },
+        },
+        {
+            "metadata": {"name": "gpu-1"},
+            "spec": {
+                "taints": [
+                    {"key": "nvidia.com/gpu", "effect": "NoSchedule"},
+                    {"key": "node.kubernetes.io/disk-pressure", "effect": "NoSchedule"},
+                ]
+            },
+            "status": {
+                "conditions": [
+                    {"type": "Ready", "status": "True"},
+                    {"type": "DiskPressure", "status": "True"},
+                ],
+                "allocatable": {"nvidia.com/gpu": "4"},
+            },
+        },
+        {
+            "metadata": {"name": "gpu-2"},
+            "spec": {"taints": [{"key": "nvidia.com/gpu", "effect": "NoSchedule"}]},
+            "status": {
+                "conditions": [{"type": "Ready", "status": "True"}],
+                "allocatable": {"nvidia.com/gpu": "4"},
+            },
+        },
+    ]
+    lws = {
+        "apiVersion": "leaderworkerset.x-k8s.io/v1",
+        "kind": "LeaderWorkerSet",
+        "metadata": {"name": "pd-lws", "namespace": "cache"},
+        "spec": {
+            "replicas": 1,
+            "leaderWorkerTemplate": {
+                "size": 2,
+                "leaderTemplate": {
+                    "spec": {"containers": [{"name": "modelserver", "resources": {"limits": {"nvidia.com/gpu": 1}}}]}
+                },
+                "workerTemplate": {
+                    "spec": {
+                        "tolerations": [{"key": "user.example/keep", "operator": "Exists", "effect": "NoSchedule"}],
+                        "containers": [{"name": "modelserver", "resources": {"limits": {"nvidia.com/gpu": 1}}}],
+                    }
+                },
+            },
+        },
+    }
+    epp = {
+        "apiVersion": "apps/v1",
+        "kind": "Deployment",
+        "metadata": {"name": "epp-router", "namespace": "cache"},
+        "spec": {"replicas": 1, "template": {"spec": {"containers": [{"name": "epp", "image": "epp:v1"}]}}},
+    }
+    parsed = [lws, epp]
+    composition._apply_cluster_static_tolerations(parsed, nodes)
+
+    leader_tols = lws["spec"]["leaderWorkerTemplate"]["leaderTemplate"]["spec"]["tolerations"]
+    worker_tols = lws["spec"]["leaderWorkerTemplate"]["workerTemplate"]["spec"]["tolerations"]
+    assert leader_tols == [gpu_tol]
+    assert worker_tols == [
+        {"key": "user.example/keep", "operator": "Exists", "effect": "NoSchedule"},
+        gpu_tol,
+    ]
+    assert "tolerations" not in epp["spec"]["template"]["spec"]
+
+
+def test_compose_injects_tolerations_before_checksum_reuses_nodes_and_preserves_final_yaml(source_tree, monkeypatch):
+    node_get_calls = 0
+    nodes_payload = {
+        "items": [
+            {
+                "metadata": {"name": "gpu-only-1"},
+                "spec": {"taints": [{"key": "nvidia.com/gpu", "effect": "NoSchedule"}]},
+                "status": {
+                    "conditions": [{"type": "Ready", "status": "True"}],
+                    "allocatable": {"nvidia.com/gpu": "4", "cpu": "16", "pods": "110"},
+                },
+            }
+        ]
+    }
+
+    async def authorized(request, body):
+        return source_tree, await catalog_module.inventory(source_tree)
+
+    async def binding(request, body):
+        return BINDING
+
+    async def session(*_):
+        return SimpleNamespace(server_id="fixture")
+
+    async def fake_kubectl(args, **kwargs):
+        nonlocal node_get_calls
+        if args[:2] == ["get", "nodes"]:
+            node_get_calls += 1
+            return SimpleNamespace(ok=True, stdout=json.dumps(nodes_payload), stderr="")
+        if args[:2] == ["get", "pods"]:
+            return SimpleNamespace(ok=True, stdout='{"items":[]}', stderr="")
+        return SimpleNamespace(ok=True, stdout='{"items":[]}', stderr="")
+
+    monkeypatch.setattr(composition, "authorized_inventory", authorized)
+    monkeypatch.setattr(composition, "model_binding", binding)
+    monkeypatch.setattr(composition, "validate_planning_session", session)
+    monkeypatch.setattr(composition, "run_kubectl", fake_kubectl)
+
+    async def run():
+        catalog = await catalog_module.inventory(source_tree)
+        body = {
+            "commit": catalog["commit"],
+            "clusterId": "fixture",
+            "clusterSessionId": "session",
+            "namespace": "cache",
+            "units": [{"path": "guides/optimized-baseline/modelserver/overlay"}],
+            "validateCluster": False,
+        }
+        result = await composition.compose(None, body)
+        # Reused prefetched nodes between compose() and check_target(): only 1 kubectl get nodes call.
+        assert node_get_calls == 1
+        rendered_docs = list(yaml.safe_load_all(result["files"][0]["content"]))
+        dep = next(d for d in rendered_docs if d["kind"] == "Deployment")
+        assert dep["spec"]["template"]["spec"]["tolerations"] == [
+            {"key": "nvidia.com/gpu", "operator": "Exists", "effect": "NoSchedule"}
+        ]
+
+        # User finalConfiguration edits (removing tolerations) are preserved verbatim.
+        edited_yaml = result["files"][0]["content"].replace(
+            "effect: NoSchedule\n        key: nvidia.com/gpu\n        operator: Exists",
+            "effect: PreferNoSchedule\n        key: custom.io/user\n        operator: Exists",
+        )
+        edited_yaml_docs = list(yaml.safe_load_all(result["files"][0]["content"]))
+        for d in edited_yaml_docs:
+            if d["kind"] == "Deployment":
+                d["spec"]["template"]["spec"]["tolerations"] = [
+                    {"key": "custom.io/user", "operator": "Exists", "effect": "PreferNoSchedule"}
+                ]
+        edited_body = {
+            **body,
+            "finalConfiguration": {
+                "baseChecksum": result["compositionChecksum"],
+                "content": yaml.safe_dump_all(edited_yaml_docs, sort_keys=False),
+            },
+        }
+        regenerated = await composition.compose(None, edited_body)
+        regen_docs = list(yaml.safe_load_all(regenerated["files"][0]["content"]))
+        regen_dep = next(d for d in regen_docs if d["kind"] == "Deployment")
+        assert regen_dep["spec"]["template"]["spec"]["tolerations"] == [
+            {"key": "custom.io/user", "operator": "Exists", "effect": "PreferNoSchedule"}
+        ]
+        del edited_yaml
+
+    asyncio.run(run())
+
+
+def test_check_target_fails_fast_when_zero_healthy_schedulable_nodes_remain(monkeypatch):
+    async def session(*_):
+        return SimpleNamespace(server_id="fixture")
+
+    pressured_nodes = [
+        {
+            "metadata": {"name": "node-disk"},
+            "status": {
+                "conditions": [
+                    {"type": "Ready", "status": "True"},
+                    {"type": "DiskPressure", "status": "True"},
+                ],
+                "allocatable": {"nvidia.com/gpu": "4", "pods": "110"},
+            },
+        }
+    ]
+
+    async def kubectl_zero_healthy(args, **kwargs):
+        if args[1] == "nodes":
+            return SimpleNamespace(ok=True, stdout=json.dumps({"items": pressured_nodes}))
+        return SimpleNamespace(ok=True, stdout='{"items":[]}')
+
+    monkeypatch.setattr(composition, "validate_planning_session", session)
+    monkeypatch.setattr(composition, "run_kubectl", kubectl_zero_healthy)
+    parsed = [workload()]
+    body = {"clusterId": "fixture", "clusterSessionId": "session"}
+    with pytest.raises(GuideError, match="0/1 schedulable healthy nodes available.*DiskPressure=True"):
+        asyncio.run(composition.check_target(None, body, parsed))
+
+    # Partial pressure (1 healthy + 1 pressured) succeeds.
+    mixed_nodes = [
+        *pressured_nodes,
+        {
+            "metadata": {"name": "node-ok"},
+            "status": {
+                "conditions": [{"type": "Ready", "status": "True"}],
+                "allocatable": {"nvidia.com/gpu": "4", "pods": "110"},
+            },
+        },
+    ]
+
+    async def kubectl_partial(args, **kwargs):
+        if args[1] == "nodes":
+            return SimpleNamespace(ok=True, stdout=json.dumps({"items": mixed_nodes}))
+        return SimpleNamespace(ok=True, stdout='{"items":[]}')
+
+    monkeypatch.setattr(composition, "run_kubectl", kubectl_partial)
+    res = asyncio.run(composition.check_target(None, body, parsed))
+    assert res["level"] == "device-count"
+
+
+def test_apply_cluster_static_tolerations_supports_dra_profiles_and_cp_plus_gpu_only_workers():
+    intel_tol = {"key": "intel.com/gpu", "operator": "Exists", "effect": "NoSchedule"}
+    nodes = [
+        {
+            "metadata": {"name": "cp-1"},
+            "spec": {"taints": [{"key": "node-role.kubernetes.io/control-plane", "effect": "NoSchedule"}]},
+            "status": {
+                "conditions": [{"type": "Ready", "status": "True"}],
+                "allocatable": {"cpu": "8"},
+            },
+        },
+        {
+            "metadata": {"name": "xpu-1", "labels": {"intel.feature.node.kubernetes.io/gpu": "true"}},
+            "spec": {"taints": [{"key": "intel.com/gpu", "effect": "NoSchedule"}]},
+            "status": {
+                "conditions": [{"type": "Ready", "status": "True"}],
+                "allocatable": {"cpu": "32"},
+            },
+        },
+        {
+            "metadata": {"name": "xpu-2", "labels": {"intel.feature.node.kubernetes.io/gpu": "true"}},
+            "spec": {"taints": [{"key": "intel.com/gpu", "effect": "NoSchedule"}]},
+            "status": {
+                "conditions": [{"type": "Ready", "status": "True"}],
+                "allocatable": {"cpu": "32"},
+            },
+        },
+    ]
+    dra_docs = dra_workloads()
+    epp = {
+        "apiVersion": "apps/v1",
+        "kind": "Deployment",
+        "metadata": {"name": "epp-proxy", "namespace": "cache"},
+        "spec": {"replicas": 1, "template": {"spec": {"containers": [{"name": "epp", "image": "epp:v1"}]}}},
+    }
+    parsed = [*dra_docs, epp]
+    composition._apply_cluster_static_tolerations(parsed, nodes)
+
+    for dep in (dra_docs[0], dra_docs[2], epp):
+        assert dep["spec"]["template"]["spec"]["tolerations"] == [intel_tol]

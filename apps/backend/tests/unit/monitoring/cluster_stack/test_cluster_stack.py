@@ -576,25 +576,27 @@ echo "kubectl $*" >> {str(log_file)!r}
 if [[ "$1" == "get" && "$2" == "namespace" ]]; then
   exit 1
 fi
-if [[ "$1" == "get" && "$2" == "pods,deployments" ]]; then
+if [[ "$1" == "get" && "$2" == "deployments,pods" ]]; then
   if [[ "${{DENY_ALL_NS:-0}}" == "1" ]]; then
     echo "Error from server (Forbidden)" >&2
     exit 1
   fi
-  if [[ "${{EXTERNAL_OP:-0}}" == "1" ]]; then
-    printf 'other-ns\\text-prometheus-operator\\tprometheus-operator\\n'
-  else
-    printf 'obs-mon\\tllmd-operator\\tprometheus-operator\\n'
+  if [[ "$*" != *".metadata.labels.app}}"* ]]; then
+    if [[ "${{EXTERNAL_OP:-0}}" == "1" ]]; then
+      printf 'other-ns\\tDeployment\\text-prometheus-operator\\tprometheus-operator\\t1\\t1\\t\\n'
+    else
+      printf 'obs-mon\\tDeployment\\tllmd-operator\\tprometheus-operator\\t1\\t1\\t\\n'
+    fi
   fi
   exit 0
 fi
-if [[ "$1" == "get" && "$2" == "pods,daemonsets" ]]; then
+if [[ "$1" == "get" && "$2" == "daemonsets,pods" ]]; then
   if [[ "${{DENY_ALL_NS:-0}}" == "1" ]]; then
     echo "Error from server (Forbidden)" >&2
     exit 1
   fi
   if [[ "${{EXTERNAL_NE:-0}}" == "1" ]]; then
-    printf 'kube-system\\tprom-node-exporter\\tnode-exporter\\n'
+    printf 'kube-system\\tDaemonSet\\tprom-node-exporter\\tnode-exporter\\tnode-exporter\\t1\\t\\n'
   fi
   exit 0
 fi
@@ -2256,19 +2258,19 @@ if [[ "$1" == "get" && "$2" == "statefulset" ]]; then
   fi
   exit 1
 fi
-if [[ "$1" == "get" && "$2" == "pods,deployments" ]]; then
-  if [[ "${{EXTERNAL_ADMISSION_POD:-0}}" == "1" ]]; then
-    printf 'other-mon\\tllmd-1234abcd-admission-create-jw9k2\\tkube-prometheus-stack-prometheus-operator\\n'
-  fi
-  exit 0
-fi
-if [[ "$1" == "get" && "$2" == "pods,daemonsets" ]]; then
+if [[ "$1" == "get" && "$2" == "daemonsets,pods" ]]; then
   if [[ "${{EXTERNAL_SUFFIXED_NE:-0}}" == "1" ]]; then
-    printf 'other-mon\\tllmd-1234abcd-ne\\t\\tprometheus-node-exporter\\n'
+    printf 'other-mon\\tDaemonSet\\tllmd-1234abcd-ne\\t\\tprometheus-node-exporter\\t1\\t\\n'
   fi
   exit 0
 fi
 if [[ "$1" == "get" && "$2" == "deployments,pods" ]]; then
+  if [[ "$*" != *".metadata.labels.app}}"* ]]; then
+    if [[ "${{EXTERNAL_ADMISSION_POD:-0}}" == "1" ]]; then
+      printf 'other-mon\\tPod\\tllmd-1234abcd-admission-create-jw9k2\\tkube-prometheus-stack-prometheus-operator\\t\\t\\tTrue\\n'
+    fi
+    exit 0
+  fi
   if [[ "${{KSM_MODE:-none}}" == "ready_deploy_other" ]]; then
     printf 'llm-d-monitoring\\tDeployment\\tllmd-kube-state-metrics\\tkube-state-metrics\\t\\t1\\t1\\t\\n'
   elif [[ "${{KSM_MODE:-none}}" == "ready_suffixed_other" ]]; then
@@ -2321,7 +2323,8 @@ done
     assert "fullnameOverride" not in def_vals
     assert "fullnameOverride" not in def_vals["grafana"]
     assert "fullnameOverride" not in def_vals["kube-state-metrics"]
-    assert "prometheus-node-exporter" not in def_vals
+    assert "fullnameOverride" not in def_vals["prometheus-node-exporter"]
+    assert def_vals["prometheus-node-exporter"]["tolerations"] == [{"operator": "Exists", "effect": "NoSchedule"}]
     assert def_vals["kubeStateMetrics"]["enabled"] is True
     def_rbac = [d for d in yaml.safe_load_all(applied_file.read_text(encoding="utf-8")) if isinstance(d, dict)]
     def_crb = next(d for d in def_rbac if d.get("kind") == "ClusterRoleBinding")
@@ -2366,7 +2369,8 @@ done
         assert "fullnameOverride" not in leg_vals
         assert "fullnameOverride" not in leg_vals["grafana"]
         assert "fullnameOverride" not in leg_vals["kube-state-metrics"]
-        assert "prometheus-node-exporter" not in leg_vals
+        assert "fullnameOverride" not in leg_vals["prometheus-node-exporter"]
+        assert leg_vals["prometheus-node-exporter"]["tolerations"] == [{"operator": "Exists", "effect": "NoSchedule"}]
         leg_rbac = [d for d in yaml.safe_load_all(applied_file.read_text(encoding="utf-8")) if isinstance(d, dict)]
         leg_crb = next(d for d in leg_rbac if d.get("kind") == "ClusterRoleBinding")
         assert leg_crb["metadata"]["name"] == f"{METRICS_READER_BINDING}-{expected_hash}"
@@ -2782,3 +2786,638 @@ async def test_discovery_recognizes_suffixed_workloads_and_external_kube_state()
     assert _is_kube_state_metrics_resource(FakeRunner._deployment("router-ksm")) is False
     assert _is_node_exporter_resource(FakeRunner._daemonset(f"llmd-{ns_hash}-ne")) is True
     assert _is_kube_state_metrics_resource(FakeRunner._deployment(f"llmd-{ns_hash}-ksm")) is True
+
+
+def test_monitoring_script_ignores_dead_pods_and_requires_ready_workloads(tmp_path: Path):
+    import subprocess
+
+    import yaml
+
+    from llm_d_lens.monitoring.cluster_stack.service import render_monitoring_stack_script
+
+    script = render_monitoring_stack_script(namespace="obs-mon")
+    _assert_bash_syntax(script)
+
+    values_copy = tmp_path / "captured-values.yaml"
+    kubectl_script = """#!/usr/bin/env bash
+set -euo pipefail
+if [[ "$1" == "get" && "$2" == "namespace" ]]; then exit 1; fi
+if [[ "$1" == "get" && "$2" == "deployments,pods" ]]; then
+  if [[ "$*" != *".metadata.labels.app}"* ]]; then
+    printf '%s' "${OP_ITEMS:-}"
+  fi
+  exit 0
+fi
+if [[ "$1" == "get" && "$2" == "daemonsets,pods" ]]; then
+  printf '%s' "${NE_ITEMS:-}"
+  exit 0
+fi
+if [[ "$1" == "apply" ]]; then
+  cat >/dev/null
+  exit 0
+fi
+exit 0
+"""
+    helm_script = f"""#!/usr/bin/env bash
+set -euo pipefail
+if [[ "$1" == "status" ]]; then exit 1; fi
+while [[ $# -gt 0 ]]; do
+  if [[ "$1" == "--values" ]]; then
+    cp "$2" {str(values_copy)!r}
+    shift 2
+  else
+    shift
+  fi
+done
+"""
+    _, env = _setup_stub_bin(tmp_path, kubectl_body=kubectl_script, helm_body=helm_script)
+
+    # Dead (Completed/Evicted/0-Ready, including Evicted with stale Ready=True) pods and 0-Ready Deployment/DaemonSet in another namespace must NOT disable bundled components
+    env_dead = dict(
+        env,
+        OP_ITEMS=(
+            "other-ns\tPod\tprom-prometheus-operator-completed\tprometheus-operator\t\t\tFalse\tSucceeded\t\n"
+            "other-ns\tPod\tprom-prometheus-operator-evicted\tprometheus-operator\t\t\t\tFailed\tEvicted\n"
+            "other-ns\tPod\tprom-prometheus-operator-evicted-stale\tprometheus-operator\t\t\tTrue\tFailed\tEvicted\n"
+            "other-ns\tDeployment\tprom-prometheus-operator\tprometheus-operator\t1\t0\t\t\t\n"
+            "other-ns\tDeployment\tprom-prometheus-operator-scaled0\tprometheus-operator\t0\t0\t\t\t\n"
+        ),
+        NE_ITEMS=(
+            "kube-system\tPod\tnode-exporter-completed\tnode-exporter\tprometheus-node-exporter\t\tFalse\tSucceeded\t\n"
+            "kube-system\tPod\tnode-exporter-evicted\tnode-exporter\tprometheus-node-exporter\t\t\tFailed\tEvicted\n"
+            "kube-system\tPod\tnode-exporter-evicted-stale\tnode-exporter\tprometheus-node-exporter\t\tTrue\tFailed\tEvicted\n"
+            "kube-system\tDaemonSet\tnode-exporter-unready\tnode-exporter\tprometheus-node-exporter\t0\t\t\t\n"
+        ),
+    )
+    proc_dead = subprocess.run(["bash", "-s"], input=script, text=True, env=env_dead, capture_output=True, check=False)
+    assert proc_dead.returncode == 0, proc_dead.stderr
+    vals_dead = yaml.safe_load(values_copy.read_text(encoding="utf-8"))
+    assert vals_dead["prometheusOperator"]["enabled"] is True
+    assert vals_dead["nodeExporter"]["enabled"] is True
+
+    # Ready Deployment / DaemonSet in another namespace disables bundled components
+    env_ready_workload = dict(
+        env,
+        OP_ITEMS=(
+            "other-ns\tPod\tprom-prometheus-operator-evicted\tprometheus-operator\t\t\tTrue\tFailed\tEvicted\n"
+            "other-ns\tDeployment\tprom-prometheus-operator\tprometheus-operator\t1\t1\t\t\t\n"
+        ),
+        NE_ITEMS=(
+            "kube-system\tPod\tnode-exporter-evicted\tnode-exporter\tprometheus-node-exporter\t\tTrue\tFailed\tEvicted\n"
+            "kube-system\tDaemonSet\tnode-exporter\tnode-exporter\tprometheus-node-exporter\t1\t\t\t\n"
+        ),
+    )
+    proc_wl = subprocess.run(
+        ["bash", "-s"], input=script, text=True, env=env_ready_workload, capture_output=True, check=False
+    )
+    assert proc_wl.returncode == 0, proc_wl.stderr
+    vals_wl = yaml.safe_load(values_copy.read_text(encoding="utf-8"))
+    assert vals_wl["prometheusOperator"]["enabled"] is False
+    assert vals_wl["nodeExporter"]["enabled"] is False
+
+    # Ready Pod (Ready == "True" and non-terminal phase) in another namespace disables bundled components
+    env_ready_pod = dict(
+        env,
+        OP_ITEMS="other-ns\tPod\tprom-prometheus-operator-run\tprometheus-operator\t\t\tTrue\tRunning\t\n",
+        NE_ITEMS="kube-system\tPod\tnode-exporter-run\tnode-exporter\tprometheus-node-exporter\t\tTrue\tRunning\t\n",
+    )
+    proc_pod = subprocess.run(
+        ["bash", "-s"], input=script, text=True, env=env_ready_pod, capture_output=True, check=False
+    )
+    assert proc_pod.returncode == 0, proc_pod.stderr
+    vals_pod = yaml.safe_load(values_copy.read_text(encoding="utf-8"))
+    assert vals_pod["prometheusOperator"]["enabled"] is False
+    assert vals_pod["nodeExporter"]["enabled"] is False
+
+
+def test_monitoring_script_pending_helm_recovery_node_pressure_and_failure_diagnostics(tmp_path: Path):
+    import subprocess
+
+    from llm_d_lens.monitoring.cluster_stack.service import render_monitoring_stack_script
+
+    script = render_monitoring_stack_script(namespace="obs-mon")
+    _assert_bash_syntax(script)
+    assert "--cleanup-on-fail" in script
+
+    cmd_log = tmp_path / "calls.log"
+    kubectl_script = f"""#!/usr/bin/env bash
+set -euo pipefail
+echo "kubectl $*" >> {str(cmd_log)!r}
+if [[ "$1" == "get" && "$2" == "namespace" ]]; then exit 1; fi
+if [[ "$1" == "get" && "$2" == "nodes" ]]; then
+  printf '%s' "${{NODE_PRESSURE_ROWS:-}}"
+  exit 0
+fi
+if [[ "$1" == "get" && "$2" == "pods" ]]; then
+  printf 'NAME READY STATUS NODE\\nllmd-prom-0 0/1 Pending worker-1\\n'
+  exit 0
+fi
+if [[ "$1" == "get" && "$2" == "events" ]]; then
+  printf 'LAST SEEN TYPE REASON MESSAGE\\n1m Warning FailedScheduling 0/1 nodes had DiskPressure\\n'
+  exit 0
+fi
+if [[ "$1" == "apply" ]]; then
+  cat >/dev/null
+  exit 0
+fi
+exit 0
+"""
+    helm_script = f"""#!/usr/bin/env bash
+set -euo pipefail
+echo "helm $*" >> {str(cmd_log)!r}
+if [[ "$1" == "status" ]]; then
+  if [[ -n "${{HELM_STATUS_TEXT:-}}" ]]; then
+    printf '%s\\n' "$HELM_STATUS_TEXT"
+    exit 0
+  fi
+  exit 1
+fi
+if [[ "$1" == "history" ]]; then
+  if [[ "${{HISTORY_FAIL:-0}}" == "1" ]]; then exit 1; fi
+  printf '%s' "${{HELM_HISTORY_YAML:-}}"
+  exit 0
+fi
+if [[ "$1" == "rollback" ]]; then
+  if [[ "${{ROLLBACK_FAIL:-0}}" == "1" ]]; then exit 1; fi
+  exit 0
+fi
+if [[ "$1" == "uninstall" ]]; then
+  if [[ "${{UNINSTALL_FAIL:-0}}" == "1" ]]; then exit 1; fi
+  exit 0
+fi
+if [[ "$1" == "upgrade" ]]; then
+  if [[ "${{UPGRADE_RC:-0}}" != "0" ]]; then
+    exit "$UPGRADE_RC"
+  fi
+  exit 0
+fi
+exit 0
+"""
+    _, env = _setup_stub_bin(tmp_path, kubectl_body=kubectl_script, helm_body=helm_script)
+
+    # 1. pending-upgrade rolls back to highest deployed revision before upgrade
+    cmd_log.write_text("", encoding="utf-8")
+    env_rb = dict(
+        env,
+        HELM_STATUS_TEXT="NAME: llmd\nSTATUS: pending-upgrade",
+        HELM_HISTORY_YAML=(
+            "- revision: 1\n  status: superseded\n"
+            "- revision: 2\n  status: deployed\n"
+            "- revision: 3\n  status: pending-upgrade\n"
+        ),
+    )
+    proc_rb = subprocess.run(["bash", "-s"], input=script, text=True, env=env_rb, capture_output=True, check=False)
+    assert proc_rb.returncode == 0, proc_rb.stderr
+    log_rb = cmd_log.read_text(encoding="utf-8").splitlines()
+    rb_idx = next(i for i, line in enumerate(log_rb) if line.startswith("helm rollback llmd 2 --namespace obs-mon"))
+    up_idx = next(i for i, line in enumerate(log_rb) if line.startswith("helm upgrade --install llmd"))
+    assert rb_idx < up_idx
+    assert "--cleanup-on-fail" in log_rb[rb_idx]
+    assert "--wait" not in log_rb[rb_idx]
+    assert "--cleanup-on-fail" in log_rb[up_idx]
+    assert not any("kubectl delete secret" in line for line in log_rb)
+
+    # 2. rollback failure falls back to deleting ONLY pending secrets
+    cmd_log.write_text("", encoding="utf-8")
+    env_rb_fail = dict(env_rb, HELM_STATUS_TEXT="STATUS: pending-rollback", ROLLBACK_FAIL="1")
+    proc_rb_fail = subprocess.run(
+        ["bash", "-s"], input=script, text=True, env=env_rb_fail, capture_output=True, check=False
+    )
+    assert proc_rb_fail.returncode == 0, proc_rb_fail.stderr
+    log_rb_fail = cmd_log.read_text(encoding="utf-8")
+    assert (
+        "kubectl delete secret --namespace obs-mon "
+        "-l owner=helm,name=llmd,status in (pending-install,pending-upgrade,pending-rollback) "
+        "--ignore-not-found"
+    ) in log_rb_fail
+
+    # 2b. helm history failure on pending-upgrade falls back to pending-secret cleanup, NEVER helm uninstall
+    cmd_log.write_text("", encoding="utf-8")
+    env_hist_fail = dict(env, HELM_STATUS_TEXT="STATUS: pending-upgrade", HISTORY_FAIL="1")
+    proc_hist_fail = subprocess.run(
+        ["bash", "-s"], input=script, text=True, env=env_hist_fail, capture_output=True, check=False
+    )
+    assert proc_hist_fail.returncode == 0, proc_hist_fail.stderr
+    log_hist_fail = cmd_log.read_text(encoding="utf-8")
+    assert "helm uninstall" not in log_hist_fail
+    assert (
+        "kubectl delete secret --namespace obs-mon "
+        "-l owner=helm,name=llmd,status in (pending-install,pending-upgrade,pending-rollback) "
+        "--ignore-not-found"
+    ) in log_hist_fail
+
+    # 3. pending-install uninstalls cleanly without --wait
+    cmd_log.write_text("", encoding="utf-8")
+    env_pi = dict(env, HELM_STATUS_TEXT="STATUS: pending-install")
+    proc_pi = subprocess.run(["bash", "-s"], input=script, text=True, env=env_pi, capture_output=True, check=False)
+    assert proc_pi.returncode == 0, proc_pi.stderr
+    log_pi = cmd_log.read_text(encoding="utf-8").splitlines()
+    un_line = next(line for line in log_pi if line.startswith("helm uninstall llmd --namespace obs-mon"))
+    assert "--wait" not in un_line
+
+    # 4. healthy deployed release is a recovery no-op
+    cmd_log.write_text("", encoding="utf-8")
+    env_dep = dict(env, HELM_STATUS_TEXT="STATUS: deployed")
+    proc_dep = subprocess.run(["bash", "-s"], input=script, text=True, env=env_dep, capture_output=True, check=False)
+    assert proc_dep.returncode == 0, proc_dep.stderr
+    log_dep = cmd_log.read_text(encoding="utf-8")
+    assert "helm rollback" not in log_dep
+    assert "helm uninstall" not in log_dep
+    assert "kubectl delete secret" not in log_dep
+
+    # 5. Partial node pressure warning emitted and helm failure diagnostics preserve original non-zero exit code
+    cmd_log.write_text("", encoding="utf-8")
+    env_fail = dict(
+        env,
+        NODE_PRESSURE_ROWS=(
+            "worker-healthy\tfalse\tTrue\tFalse\tFalse\tFalse\tFalse\t\n"
+            "worker-1\tfalse\tTrue\tTrue\tFalse\tFalse\tFalse\t\n"
+            "worker-2\tfalse\tTrue\tFalse\tTrue\tFalse\tFalse\t\n"
+        ),
+        UPGRADE_RC="42",
+    )
+    proc_fail = subprocess.run(["bash", "-s"], input=script, text=True, env=env_fail, capture_output=True, check=False)
+    assert proc_fail.returncode == 42
+    assert "worker-1: DiskPressure=True" in proc_fail.stderr
+    assert "worker-2: MemoryPressure=True" in proc_fail.stderr
+    assert "llmd-prom-0 0/1 Pending worker-1" in proc_fail.stderr
+    assert "FailedScheduling" in proc_fail.stderr
+
+    # 6. Bash recover_pending_helm_release rejects empty/malformed release or namespace without calling helm/kubectl
+    from llm_d_lens.infrastructure.kubernetes import render_helm_pending_recovery_function
+
+    cmd_log.write_text("", encoding="utf-8")
+    guard_script = "\n".join(
+        [
+            "#!/usr/bin/env bash",
+            "set -euo pipefail",
+            *render_helm_pending_recovery_function(),
+            'recover_pending_helm_release "" "obs-mon"',
+            'recover_pending_helm_release "-A" "obs-mon"',
+            'recover_pending_helm_release "rel,extra" "obs-mon"',
+            'recover_pending_helm_release "llmd" ""',
+            'recover_pending_helm_release "llmd" "Bad_NS"',
+        ]
+    )
+    proc_guard = subprocess.run(
+        ["bash", "-s"], input=guard_script, text=True, env=env, capture_output=True, check=False
+    )
+    assert proc_guard.returncode == 0, proc_guard.stderr
+    assert cmd_log.read_text(encoding="utf-8") == ""
+
+
+@pytest.mark.asyncio
+async def test_discovery_ignores_dead_and_unready_external_resources():
+    class DeadExternalRunner:
+        def __init__(self, *, include_healthy_external: bool = False) -> None:
+            self.include_healthy_external = include_healthy_external
+
+        async def run(self, argv: list[str], timeout: float = 10) -> CommandResult:
+            del timeout
+            cmd = " ".join(argv)
+            if cmd == "kubectl config current-context":
+                return _result(argv, "kind-test\n")
+            if cmd == "kubectl cluster-info":
+                return _result(argv, "running")
+            if cmd.startswith("kubectl get clusterversion"):
+                return _result(argv, returncode=1)
+            if cmd.startswith("helm status"):
+                return _result(argv, json.dumps({"version": 1, "info": {"status": "deployed"}}))
+            if cmd.startswith("helm list"):
+                return _result(argv, json.dumps([{"chart": "kube-prometheus-stack-72.6.2"}]))
+            if "app.kubernetes.io/instance=llmd" in cmd:
+                return _result(
+                    argv,
+                    json.dumps(
+                        {
+                            "items": [
+                                FakeRunner._deployment("llmd-grafana"),
+                                FakeRunner._deployment("llmd-kube-state-metrics"),
+                            ]
+                        }
+                    ),
+                )
+            if "app.kubernetes.io/name in (prometheus,alertmanager)" in cmd:
+                return _result(
+                    argv,
+                    json.dumps(
+                        {
+                            "items": [
+                                FakeRunner._statefulset(
+                                    "prometheus-llmd-kube-prometheus-stack-prometheus", "prometheus"
+                                ),
+                                FakeRunner._statefulset(
+                                    "alertmanager-llmd-kube-prometheus-stack-alertmanager", "alertmanager"
+                                ),
+                            ]
+                        }
+                    ),
+                )
+            if "pods,deployments" in cmd:
+                items = [
+                    {
+                        "kind": "Pod",
+                        "metadata": {
+                            "name": "ext-prometheus-operator-completed",
+                            "namespace": "other-ns",
+                            "labels": {"app.kubernetes.io/name": "prometheus-operator"},
+                        },
+                        "status": {
+                            "phase": "Succeeded",
+                            "containerStatuses": [{"name": "op", "ready": False}],
+                        },
+                    },
+                    {
+                        "kind": "Pod",
+                        "metadata": {
+                            "name": "ext-prometheus-operator-evicted",
+                            "namespace": "other-ns",
+                            "labels": {"app.kubernetes.io/name": "prometheus-operator"},
+                        },
+                        "status": {
+                            "phase": "Failed",
+                            "reason": "Evicted",
+                            "containerStatuses": [{"name": "op", "ready": True}],
+                        },
+                    },
+                    {
+                        "kind": "Deployment",
+                        "metadata": {
+                            "name": "ext-prometheus-operator-unready",
+                            "namespace": "other-ns",
+                            "labels": {"app.kubernetes.io/name": "prometheus-operator"},
+                        },
+                        "spec": {"replicas": 1},
+                        "status": {"replicas": 1, "readyReplicas": 0},
+                    },
+                ]
+                if self.include_healthy_external:
+                    items.append(
+                        {
+                            "kind": "Deployment",
+                            "metadata": {
+                                "name": "ext-prometheus-operator-live",
+                                "namespace": "other-ns",
+                                "labels": {"app.kubernetes.io/name": "prometheus-operator"},
+                            },
+                            "spec": {"replicas": 1},
+                            "status": {"replicas": 1, "readyReplicas": 1},
+                        }
+                    )
+                return _result(argv, json.dumps({"items": items}))
+            if "pods,daemonsets" in cmd:
+                items = [
+                    {
+                        "kind": "Pod",
+                        "metadata": {
+                            "name": "ext-node-exporter-dead",
+                            "namespace": "kube-system",
+                            "labels": {"app": "node-exporter"},
+                        },
+                        "status": {
+                            "phase": "Failed",
+                            "reason": "Evicted",
+                            "containerStatuses": [{"name": "ne", "ready": False}],
+                        },
+                    },
+                    {
+                        "kind": "DaemonSet",
+                        "metadata": {
+                            "name": "ext-node-exporter-unready",
+                            "namespace": "kube-system",
+                            "labels": {"app": "node-exporter"},
+                        },
+                        "status": {"desiredNumberScheduled": 1, "numberReady": 0},
+                    },
+                ]
+                if self.include_healthy_external:
+                    items.append(
+                        {
+                            "kind": "DaemonSet",
+                            "metadata": {
+                                "name": "ext-node-exporter-live",
+                                "namespace": "kube-system",
+                                "labels": {"app": "node-exporter"},
+                            },
+                            "status": {"desiredNumberScheduled": 1, "numberReady": 1},
+                        }
+                    )
+                return _result(argv, json.dumps({"items": items}))
+            if "grafana_dashboard=1" in cmd:
+                return _result(
+                    argv, json.dumps({"items": [{"kind": "ConfigMap", "metadata": {"name": "llm-d-overview"}}]})
+                )
+            if cmd.startswith("kubectl get crd"):
+                return _result(argv, "crd")
+            raise AssertionError(f"Unexpected cmd: {cmd}")
+
+    dead_only = await discover_cluster_stack("llm-d-monitoring", DeadExternalRunner(include_healthy_external=False))
+    dead_comps = {c.name: c for c in dead_only.components}
+    assert dead_comps["prometheus_operator"].status == "missing"
+    assert dead_comps["node_exporter"].status == "missing"
+    assert dead_only.status == "degraded"
+
+    with_live = await discover_cluster_stack("llm-d-monitoring", DeadExternalRunner(include_healthy_external=True))
+    live_comps = {c.name: c for c in with_live.components}
+    assert live_comps["prometheus_operator"].status == "external"
+    assert live_comps["node_exporter"].status == "external"
+    assert with_live.status == "ready"
+
+
+def test_cluster_stack_values_tolerations_and_no_yaml_anchors():
+    import yaml
+
+    from llm_d_lens.monitoring.cluster_stack.service import _build_stack_values_dict
+
+    values = _build_stack_values_dict(
+        rel_name="llmd",
+        mon_ns="llm-d-monitoring",
+        ns_hash=None,
+        extra_tolerations=[
+            {"key": "nvidia.com/gpu", "operator": "Equal", "value": "present", "effect": "NoSchedule"},
+            {"key": "node.kubernetes.io/disk-pressure", "operator": "Exists", "effect": "NoSchedule"},
+        ],
+    )
+    expected_pod_tols = [
+        {"key": "node-role.kubernetes.io/control-plane", "operator": "Exists"},
+        {"key": "node-role.kubernetes.io/master", "operator": "Exists"},
+        {"key": "nvidia.com/gpu", "operator": "Equal", "value": "present", "effect": "NoSchedule"},
+    ]
+    assert values["prometheusOperator"]["tolerations"] == expected_pod_tols
+    assert values["prometheusOperator"]["admissionWebhooks"]["patch"]["tolerations"] == expected_pod_tols
+    assert values["prometheus"]["prometheusSpec"]["tolerations"] == expected_pod_tols
+    assert values["grafana"]["tolerations"] == expected_pod_tols
+    assert values["kube-state-metrics"]["tolerations"] == expected_pod_tols
+    assert values["alertmanager"]["alertmanagerSpec"]["tolerations"] == expected_pod_tols
+    assert values["prometheus-node-exporter"]["tolerations"] == [{"operator": "Exists", "effect": "NoSchedule"}]
+
+    dumped = yaml.safe_dump(values, sort_keys=False)
+    assert "&id" not in dumped
+    assert "*id" not in dumped
+    assert "node.kubernetes.io/disk-pressure" not in dumped
+
+
+def test_render_monitoring_stack_script_schedulability_gate_and_static_overlay(tmp_path: Path):
+    import subprocess
+
+    import yaml
+
+    from llm_d_lens.monitoring.cluster_stack.service import render_monitoring_stack_script
+
+    script = render_monitoring_stack_script(namespace="obs-mon")
+    _assert_bash_syntax(script)
+    assert " --set" not in script
+    assert "python" not in script
+
+    helm_log = tmp_path / "helm.log"
+    extra_copy = tmp_path / "extra.yaml"
+    kubectl_script = """#!/usr/bin/env bash
+set -euo pipefail
+if [[ "$1" == "get" && "$2" == "namespace" ]]; then exit 1; fi
+if [[ "$1" == "get" && "$2" == "nodes" ]]; then
+  printf '%s' "${NODES_OUT:-}"
+  exit 0
+fi
+if [[ "$1" == "apply" ]]; then cat >/dev/null; fi
+exit 0
+"""
+    helm_script = f"""#!/usr/bin/env bash
+set -euo pipefail
+echo "helm $*" >> {str(helm_log)!r}
+while [[ $# -gt 0 ]]; do
+  if [[ "$1" == "--values" ]]; then
+    if [[ "$2" == *"extra-tolerations.yaml" ]]; then
+      cp "$2" {str(extra_copy)!r}
+    fi
+    shift 2
+  else
+    shift
+  fi
+done
+"""
+    _, env = _setup_stub_bin(tmp_path, kubectl_body=kubectl_script, helm_body=helm_script)
+
+    # 1. 0/1 DiskPressure aborts before Helm
+    helm_log.write_text("", encoding="utf-8")
+    env_block = dict(
+        env,
+        NODES_OUT="n1\tfalse\tTrue\tTrue\tFalse\tFalse\tFalse\tnode.kubernetes.io/disk-pressure=:NoSchedule;\n",
+    )
+    proc_block = subprocess.run(["bash", "-s"], input=script, text=True, env=env_block, capture_output=True)
+    assert proc_block.returncode == 1
+    assert "0/1 schedulable healthy nodes" in proc_block.stderr
+    assert "helm upgrade" not in helm_log.read_text(encoding="utf-8")
+
+    # 2. Healthy GPU-only node triggers extra-tolerations.yaml --values overlay
+    helm_log.write_text("", encoding="utf-8")
+    env_gpu = dict(
+        env,
+        NODES_OUT="gpu-1\tfalse\tTrue\tFalse\tFalse\tFalse\tFalse\tnvidia.com/gpu=true:NoSchedule;\n",
+    )
+    proc_gpu = subprocess.run(["bash", "-s"], input=script, text=True, env=env_gpu, capture_output=True)
+    assert proc_gpu.returncode == 0, proc_gpu.stderr
+    assert "extra-tolerations.yaml" in helm_log.read_text(encoding="utf-8")
+    assert extra_copy.exists()
+    overlay = yaml.safe_load(extra_copy.read_text(encoding="utf-8"))
+    assert any(t.get("key") == "nvidia.com/gpu" for t in overlay["grafana"]["tolerations"])
+
+
+@pytest.mark.asyncio
+async def test_cluster_stack_install_blocks_with_422_on_zero_schedulable_nodes(monkeypatch, tmp_path: Path):
+    from datetime import UTC, datetime
+
+    from llm_d_lens.monitoring.cluster_stack import service as stack_service
+    from llm_d_lens.monitoring.cluster_stack.models import (
+        ClusterStackStatusResponse,
+        ClusterSummary,
+        HelmReleaseSummary,
+    )
+    from llm_d_lens.monitoring.service_links import MonitoringAccessResult
+
+    installer = tmp_path / "install.sh"
+    installer.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    installer.chmod(0o755)
+
+    class _PressuredRunner:
+        async def run(self, argv: list[str], timeout: float = 10) -> CommandResult:
+            del timeout
+            if argv[:3] == ["kubectl", "get", "nodes"]:
+                return _result(
+                    argv,
+                    json.dumps(
+                        {
+                            "items": [
+                                {
+                                    "metadata": {"name": "node-1"},
+                                    "status": {
+                                        "conditions": [
+                                            {"type": "Ready", "status": "True"},
+                                            {"type": "DiskPressure", "status": "True"},
+                                        ]
+                                    },
+                                }
+                            ]
+                        }
+                    ),
+                )
+            return _result(argv, returncode=1)
+
+    monkeypatch.setattr(stack_service.runner, "executable", lambda name: f"/usr/bin/{name}")
+    monkeypatch.setattr(stack_service, "installer_path", lambda _cid=None: _async_val(installer))
+    monkeypatch.setattr(stack_service, "_runner", lambda _cid: _PressuredRunner())
+    monkeypatch.setattr(
+        stack_service,
+        "probe_monitoring_access",
+        lambda *_a, **_kw: _async_val(
+            MonitoringAccessResult(reachable=True, access_mode="admin", can_manage=True, context="ctx")
+        ),
+    )
+    monkeypatch.setattr(
+        stack_service,
+        "discover_cluster_stack",
+        lambda *_a, **_kw: _async_val(
+            ClusterStackStatusResponse(
+                cluster=ClusterSummary(context="ctx", reachable=True, platform="kubernetes"),
+                namespace="llm-d-monitoring",
+                release=HelmReleaseSummary(),
+                status="absent",
+                message="absent",
+                observed_at=datetime.now(UTC),
+            )
+        ),
+    )
+
+    pf = await stack_service.preflight(ClusterStackInstallRequest(), cluster_id="c-dp")
+    assert pf.allowed is False
+    checks = {c.name: c for c in pf.checks}
+    assert checks["node_schedulability"].passed is False
+    assert checks["node_schedulability"].blocking is True
+
+    with pytest.raises(stack_service.ClusterStackError) as exc_info:
+        await stack_service.install(ClusterStackInstallRequest(), idempotency_key="k-dp", cluster_id="c-dp")
+    assert exc_info.value.status_code == 422
+    assert exc_info.value.code == "NO_SCHEDULABLE_NODES"
+
+    # Reinstall on degraded stack with 0/1 healthy nodes also raises 422 NO_SCHEDULABLE_NODES (not 409)
+    monkeypatch.setattr(
+        stack_service,
+        "discover_cluster_stack",
+        lambda *_a, **_kw: _async_val(
+            ClusterStackStatusResponse(
+                cluster=ClusterSummary(context="ctx", reachable=True, platform="kubernetes"),
+                namespace="llm-d-monitoring",
+                release=HelmReleaseSummary(),
+                status="degraded",
+                message="degraded",
+                observed_at=datetime.now(UTC),
+            )
+        ),
+    )
+    with pytest.raises(stack_service.ClusterStackError) as exc_reinstall:
+        await stack_service.install(
+            ClusterStackInstallRequest(reinstall=True),
+            idempotency_key="k-dp-reinstall",
+            cluster_id="c-dp",
+        )
+    assert exc_reinstall.value.status_code == 422
+    assert exc_reinstall.value.code == "NO_SCHEDULABLE_NODES"
