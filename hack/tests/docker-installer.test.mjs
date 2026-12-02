@@ -135,6 +135,24 @@ if [[ "\${1:-}" == "inspect" ]]; then
 fi
 
 if [[ "\${1:-}" == "volume" ]]; then
+  # Volumes listed (one per line) in existing-volumes.txt exist; rm drops them.
+  volumes_file="${join(root, 'existing-volumes.txt')}"
+  touch "$volumes_file"
+  action="\${2:-}"
+  shift 2 || true
+  [[ "\${1:-}" == "--" ]] && shift
+  case "$action" in
+    inspect)
+      grep -qxF -- "\${1:-}" "$volumes_file"
+      exit $?
+      ;;
+    rm)
+      for vol in "$@"; do
+        grep -vxF -- "$vol" "$volumes_file" > "$volumes_file.tmp" || true
+        mv "$volumes_file.tmp" "$volumes_file"
+      done
+      ;;
+  esac
   exit 0
 fi
 
@@ -435,6 +453,78 @@ test('default silent install with mocked docker generates 0600 .env, 0755 lensct
 
   execFileSync('bash', [ctlPath, 'uninstall', '--purge', '--purge-db', '-y'], { encoding: 'utf8', env });
   assert.equal(existsSync(installDir), false, 'purge uninstall must remove installDir');
+});
+
+test('purge uninstall keeping the bundled DB preserves its password and master key, and reinstall reuses or refuses safely', t => {
+  const root = makeTempDir(t);
+  const installDir = join(root, 'lens-reinstall');
+  const dockerLog = join(root, 'docker.log');
+  const volumesFile = join(root, 'existing-volumes.txt');
+  const binDir = createMockBin(root, { dockerLogPath: dockerLog });
+  const env = { ...process.env, PATH: `${binDir}:${process.env.PATH}`, HOME: root, QUIET_LOGO: '1' };
+  delete env.DB_EMBEDDED_PASSWORD;
+  const installArgs = [INSTALLER_PATH, '--silent', '--no-start', '--no-https', '--install-dir', installDir, '--pull', 'never'];
+
+  const first = spawnSync('bash', installArgs, { encoding: 'utf8', env });
+  assert.equal(first.status, 0, `${first.stdout}\n${first.stderr}`);
+  const firstEnv = readFileSync(join(installDir, '.env'), 'utf8');
+  const password = firstEnv.match(/^DB_EMBEDDED_PASSWORD=([0-9a-f]{48})$/m)[1];
+  const project = firstEnv.match(/^COMPOSE_PROJECT_NAME=(.+)$/m)[1];
+  const pgVol = `${project}_lens_pgdata`;
+  const dataVol = `${project}_lens_data`;
+  writeFileSync(volumesFile, `${pgVol}\n${dataVol}\n${project}_lens_certs\n`);
+
+  // Non-interactive --purge keeps the DB (no --purge-db), so lens_data and the password stay too.
+  writeFileSync(dockerLog, '');
+  execFileSync('bash', [join(installDir, 'lensctl'), 'uninstall', '--purge', '-y'], { encoding: 'utf8', env });
+  const credsPath = join(installDir, '.lens-db-credentials.env');
+  assert.deepEqual(execFileSync('ls', ['-A', installDir], { encoding: 'utf8' }).trim().split('\n'), ['.lens-db-credentials.env']);
+  assert.equal(statSync(credsPath).mode & 0o777, 0o600);
+  assert.match(readFileSync(credsPath, 'utf8'), new RegExp(`^DB_EMBEDDED_PASSWORD=${password}$`, 'm'));
+  assert.deepEqual(readFileSync(volumesFile, 'utf8').trim().split('\n').sort(), [dataVol, pgVol].sort());
+
+  // Reinstall into the same directory reuses the kept password without the auto-generated banner.
+  const again = spawnSync('bash', installArgs, { encoding: 'utf8', env });
+  assert.equal(again.status, 0, `${again.stdout}\n${again.stderr}`);
+  assert.match(readFileSync(join(installDir, '.env'), 'utf8'), new RegExp(`^DB_EMBEDDED_PASSWORD=${password}$`, 'm'));
+  assert.equal(existsSync(credsPath), false, 'kept credentials file must be removed once .env is written');
+  assert.match(again.stdout, /Reused the embedded database password/);
+  assert.equal(again.stdout.includes('Generated a random'), false);
+  assert.equal(`${again.stdout}${again.stderr}`.includes(password), false, 'password must never be printed');
+
+  // Purge with --purge-db removes everything, including lens_data.
+  execFileSync('bash', [join(installDir, 'lensctl'), 'uninstall', '--purge', '--purge-db', '-y'], { encoding: 'utf8', env });
+  assert.equal(existsSync(installDir), false);
+  assert.equal(readFileSync(volumesFile, 'utf8').trim(), '');
+
+  // A stale DB volume with an unknown password stops a silent install before anything is written or pulled.
+  writeFileSync(volumesFile, `${pgVol}\n`);
+  writeFileSync(dockerLog, '');
+  const refused = spawnSync('bash', installArgs, { encoding: 'utf8', env });
+  assert.notEqual(refused.status, 0);
+  assert.match(refused.stderr, /original password \(DB_EMBEDDED_PASSWORD=\.\.\. or --db-embedded-password/);
+  assert.match(refused.stderr, new RegExp(`docker volume rm -- ${pgVol}`));
+  assert.match(refused.stderr, /master key/);
+  assert.equal(existsSync(installDir), false);
+  assert.equal(/compose .*(pull|up|run)/.test(readFileSync(dockerLog, 'utf8')), false);
+
+  // Supplying the original password explicitly proceeds and uses it.
+  const supplied = spawnSync('bash', installArgs, {
+    encoding: 'utf8',
+    env: { ...env, DB_EMBEDDED_PASSWORD: 'original-secret' },
+  });
+  assert.equal(supplied.status, 0, `${supplied.stdout}\n${supplied.stderr}`);
+  assert.match(readFileSync(join(installDir, '.env'), 'utf8'), /^DB_EMBEDDED_PASSWORD=original-secret$/m);
+  assert.equal(supplied.stdout.includes('Generated a random'), false);
+
+  // Kept passwords with quotes, backslashes, dollars, and spaces roundtrip through env_format_value/read_env_value.
+  const tricky = 'a b\\c$1"q\'#';
+  const roundtrip = execFileSync(
+    'bash',
+    ['-c', 'source "$1"; f="$2/creds.env"; printf "DB_EMBEDDED_PASSWORD=%s\\n" "$(env_format_value "$3")" > "$f"; read_env_value "$f" DB_EMBEDDED_PASSWORD', 'test', INSTALLER_PATH, root, tricky],
+    { encoding: 'utf8' },
+  );
+  assert.equal(roundtrip, tricky);
 });
 
 test('kubeconfig rewrite-localhost transforms loopback servers and adds tls-server-name without insecure-skip-tls-verify', t => {
@@ -789,7 +879,8 @@ test('dev mode status drift check and uninstall --purge safety guards protect di
   // 4. --force overrides dirty guard, and unmanaged srcDir remains untouched
   writeFileSync(metaPath, metaBackup);
   execFileSync('bash', [ctl, 'uninstall', '--purge', '--force', '-y'], { env });
-  assert.equal(existsSync(installDir), false);
+  // The bundled DB is kept without --purge-db, so only its saved credentials remain.
+  assert.deepEqual(execFileSync('ls', ['-A', installDir], { encoding: 'utf8' }).trim().split('\n'), ['.lens-db-credentials.env']);
   assert.equal(existsSync(srcDir), true, 'unmanaged source-dir must never be deleted');
 });
 
@@ -1014,6 +1105,10 @@ test('build-time proxy and mirror forwarding works cleanly without secret leakag
     `#!/usr/bin/env bash
 if [[ "\${1:-}" == "compose" ]]; then
   printf 'ENV:%s|%s|%s\n' "\${HTTP_PROXY:-}" "\${https_proxy:-}" "\${PIP_INDEX_URL:-}" > "${join(root, 'rebuild-env.txt')}"
+fi
+# No volumes from earlier installs exist.
+if [[ "\${1:-}" == "volume" && "\${2:-}" == "inspect" ]]; then
+  exit 1
 fi
 exit 0
 `,

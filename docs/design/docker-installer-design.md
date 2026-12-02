@@ -72,7 +72,7 @@ Installation writes an executable `$INSTALL_DIR/lensctl` script that wraps `dock
 | `lensctl logs [-f] [--tail N] [svc]` | Streams `docker compose logs` for `app` or `postgres`. | Streams logs for `frontend`, `backend`, or `postgres`. |
 | `lensctl upgrade [options]` | Pulls new image (`--image` / `--tag`), runs pre-upgrade Alembic migration, recreates `app` preserving all volumes, records new digest, prints rollback digest on failure. | For installer-cloned repos: verifies clean git tree, runs `git pull --ff-only`, rebuilds changed dev layers, runs Alembic migration, recreates containers. For `--source-dir` checkouts: skips `git pull` unless `--pull-source` is passed; rebuilds and migrates. |
 | `lensctl rebuild [svc]` | Not applicable (exits cleanly with guidance to use `upgrade`). | Rebuilds `backend` and/or `frontend` dev images with cached layers and recreates containers. |
-| `lensctl uninstall [flags]` | Stops/removes containers and network. Supports `--keep-data` (default), `--purge`, `--keep-db` (default), `--purge-db`, `--remove-images`, `-y`/`--yes`. | Same; never deletes a user-supplied `--source-dir`. For an installer-cloned `$INSTALL_DIR/src`, asks before removing on `--purge` (refuses if uncommitted git changes exist unless `--force`). |
+| `lensctl uninstall [flags]` | Stops/removes containers and network. Supports `--keep-data` (default), `--purge`, `--keep-db` (default), `--purge-db`, `--remove-images`, `-y`/`--yes`. `--purge` with a kept bundled DB also keeps `lens_data` and the DB password (Section 4.5). | Same; never deletes a user-supplied `--source-dir`. For an installer-cloned `$INSTALL_DIR/src`, asks before removing on `--purge` (refuses if uncommitted git changes exist unless `--force`). |
 | `lensctl doctor` | Runs Docker daemon, Compose v2, architecture, port, volume, TLS, DB, and kubeconfig connectivity diagnostics. | Same, plus host-mount path checks (e.g., WSL2 `/mnt/` warning), UID/GID alignment check, and dependency-drift check. |
 | `lensctl admin-credentials` | Prints `/var/lib/lens/credentials/initial_admin.txt` directly from the `app` container if present (mode `0600`; informs user if already removed after password change). | Same, reading from the `backend` container. |
 | `lensctl kubeconfig sync` | Flattens host `$KUBECONFIG` and streams it into `/var/lib/lens/kube/config` (mode `0600`, owned by `lens:lens` inside `lens_data`) with optional `127.0.0.1` -> `host.docker.internal` + `tls-server-name` rewrite (Section 6). | Same. |
@@ -101,7 +101,7 @@ Every relevant flag from `scripts/LensInstaller-Ubuntu-x86_64-online.sh` maps di
 | `--db-name NAME` | `DB_NAME` | `lens` | Both | Parity. |
 | `--db-user USER` | `DB_USER` | `lens` (embedded) | Both | Parity. |
 | `--db-password VALUE` | `DB_PASSWORD` | Unset | Both | Parity (external mode; prefer env var over CLI arg). |
-| `--db-embedded-password VALUE` | `DB_EMBEDDED_PASSWORD` | Auto-generated 24-byte hex (`48` hex chars) | Both | Parity. Used for Compose-managed `postgres` user password. |
+| `--db-embedded-password VALUE` | `DB_EMBEDDED_PASSWORD` | Auto-generated 24-byte hex (`48` hex chars) | Both | Parity. Used for Compose-managed `postgres` user password. When `<project>_lens_pgdata` or `<project>_lens_data` already exists, the installer reuses the password kept by `lensctl uninstall --purge` (see Section 4.5) instead of generating one, and never guesses when no password is known (Section 4.5). |
 | `--image REF` | `LENS_IMAGE` | `${LENS_IMAGE_REGISTRY}/${LENS_IMAGE_REPO}:${LENS_IMAGE_TAG}` | `default` | Full image override (e.g. `localhost:5000/llm-d-lens:test`). |
 | `--registry REG` | `LENS_IMAGE_REGISTRY` | `ghcr.io/llm-d-incubation` | `default` | Registry/org prefix override. |
 | `--tag TAG` | `LENS_IMAGE_TAG` | `latest` | `default` | Image tag override. |
@@ -346,6 +346,7 @@ $INSTALL_DIR/
 ├── .lens-install.json    # Install metadata: mode, installer version, image ref & digest, timestamps
 ├── compose.yaml          # Materialized from installer heredoc (default mode) or repo deploy/compose.yaml
 ├── compose.kube.yaml     # Present only when --kube-mount-mode direct is requested
+├── .lens-db-credentials.env # Only file left by `lensctl uninstall --purge` when the bundled DB is kept (mode 0600)
 └── lensctl               # Mode 0755 executable lifecycle CLI
 ```
 
@@ -359,7 +360,7 @@ Compose project name (`COMPOSE_PROJECT_NAME`) defaults to `lens` for `$HOME/llm-
 | `<project>_lens_certs` | `/etc/lens/certs:ro` (`app`, `backend`, `frontend`) | `TLS_CERT_FILE`, `TLS_KEY_FILE` | `prism.crt` (`0644`), `prism.key` (`0600`), optional `ca.crt` (`0644`), owned by `lens:lens`. Kept separate from `lens_data` so `frontend` in `dev` mode can serve HTTPS without ever mounting `lens_data` credentials. |
 | `<project>_lens_cache` | `/var/cache/lens` | `LENS_CACHE_DIR=/var/cache/lens` | `tmp/` (`LENS_SCRATCH_DIR`), `tmp/runtime/` (`LENS_RUNTIME_DIR`), `tools/istioctl/`, `helm-charts/`, `guide-sources/`, `repos/`, `backends/`, `tokenizers/`. Safe to prune. |
 | `<project>_lens_logs` | `/var/log/lens` | `LENS_LOG_DIR=/var/log/lens` | File-backed service logs (`service/`). Container stdout/stderr is also captured by Docker and exposed via `lensctl logs`. |
-| `<project>_lens_pgdata` | `/var/lib/postgresql/data` (on `postgres`) | `PGDATA` | Bundled PostgreSQL cluster files (`DB_MODE=embedded` only). Separate volume guarantees `--keep-db` / `--purge-db` independence from `--keep-data` / `--purge`. |
+| `<project>_lens_pgdata` | `/var/lib/postgresql/data` (on `postgres`) | `PGDATA` | Bundled PostgreSQL cluster files (`DB_MODE=embedded` only). Separate volume guarantees `--keep-db` / `--purge-db` independence from `--keep-data` / `--purge`. PostgreSQL applies `POSTGRES_PASSWORD` only on first initialization, so the volume stays bound to its original password. |
 
 #### `credentials/initial_admin.txt` Access Model
 
@@ -427,13 +428,24 @@ Mirrors `scripts/LensInstaller-Ubuntu-x86_64-online.sh:1298-1350` safe-by-defaul
 
 1. Interactive mode prompts separately for:
    - App data & config (`--keep-data` default `[Y/n]` vs `--purge`).
-   - Bundled database volume (`--keep-db` default `[y/N]` delete vs `--purge-db`, only prompted when `DB_MODE=embedded`; external DBs are never modified).
+   - Bundled database volume (only prompted when `DB_MODE=embedded`; external DBs are never modified). After keeping app data, the prompt is "delete?" with default `[y/N]` (`--keep-db`). After choosing purge, it defaults to `[Y/n]` (`--purge-db`), because purging deletes the `.env` password and the `lens_data` master key that the database depends on.
 2. Non-interactive (`-y`/`--yes` or no TTY) defaults to keeping both data and DB unless `--purge` and/or `--purge-db` are explicitly passed.
 3. Runs `docker compose down` (stops and removes containers and the Compose network, preserving volumes).
 4. Conditionally removes:
    - On `--purge`: `docker volume rm <project>_lens_data <project>_lens_certs <project>_lens_cache <project>_lens_logs` and removes `$INSTALL_DIR` (after safety check refusing `/`, `$HOME`, or active git working tree).
    - On `--purge-db` (embedded only): `docker volume rm <project>_lens_pgdata`.
+   - On `--purge` while the bundled database is kept (embedded mode without `--purge-db`, including `--purge -y`): keeps `<project>_lens_data` as well, because its `credentials/master_key.json` decrypts provider secrets stored in the database and its `db-bootstrap.json` holds the database DSN. Removes `lens_certs`, `lens_cache`, and `lens_logs`, first writes `$INSTALL_DIR/.lens-db-credentials.env` (mode `0600`: `COMPOSE_PROJECT_NAME`, `DB_NAME`, `DB_USER`, `DB_EMBEDDED_PASSWORD`), then deletes everything else in `$INSTALL_DIR`. It prints the `docker volume rm` and `rm -rf` commands that remove the kept state.
    - On `--remove-images`: removes the Lens image(s) referenced by `.env` (leaves base `postgres:16-alpine` unless unused).
+
+#### Reinstalling over existing embedded database volumes
+
+Before cloning, pulling, building, or writing any file, the installer checks (embedded mode only) whether `<project>_lens_pgdata` or `<project>_lens_data` already exists for the target directory (same directory means same project name):
+
+1. An explicitly supplied `--db-embedded-password` / `DB_EMBEDDED_PASSWORD` always wins; it must be the original password (a warning notes any difference from the kept file).
+2. Otherwise the password from `$INSTALL_DIR/.lens-db-credentials.env` is reused, and `DB_USER` is restored from it. `validate_install_dir` treats a directory holding only that file as empty. The file is removed once `.env` is written. The final summary reports a reused password and never shows the "generated a random password" message for it.
+3. Otherwise the password is unknown. Silent installs fail with the exact `docker volume rm -- <volumes>` command and a hint to pass the original password. Interactive installs offer: enter the original password (hidden), delete the listed volumes after a second `[y/N]` confirmation, or abort (default). Passwords are never printed.
+
+When `lens_pgdata` exists without `lens_data`, the installer warns that provider secrets stored in that database can no longer be decrypted (a new master key is generated) and must be entered again. A complete earlier `$INSTALL_DIR/.env` is never read for the password: `validate_install_dir` refuses any other non-empty directory, so `lensctl start` remains the way to restart a kept installation.
 
 ---
 
@@ -618,7 +630,7 @@ This makes `host.docker.internal` resolve across **macOS**, **Windows WSL2**, an
   - `$INSTALL_DIR/.env`: mode `0600` (contains DB credentials and config; never echoed to stdout or install logs).
   - Inside `lens_certs`: `/etc/lens/certs/prism.key` mode `0600` owned by `lens:lens`.
   - Inside `lens_data`: `/var/lib/lens/credentials/initial_admin.txt`, `/var/lib/lens/credentials/master_key.json`, `/var/lib/lens/db-bootstrap.json`, and optional `/var/lib/lens/kube/config` remain mode `0600` owned by `lens:lens`.
-- **Random bundled DB passwords**: When `--db-mode embedded` runs without `--db-embedded-password` / `DB_EMBEDDED_PASSWORD`, the installer generates a 24-byte hex random password (`openssl rand -hex 24` or `/dev/urandom` hex fallback — 48 URL-safe hex characters), never using a hardcoded static password.
+- **Random bundled DB passwords**: When `--db-mode embedded` runs without `--db-embedded-password` / `DB_EMBEDDED_PASSWORD`, the installer generates a 24-byte hex random password (`openssl rand -hex 24` or `/dev/urandom` hex fallback — 48 URL-safe hex characters), never using a hardcoded static password. Existing database volumes never receive a generated password; see Section 4.5.
 - **Process-list safety**: Container DB setup passes credentials via environment variables (`LENS_DB_PASSWORD`, `POSTGRES_PASSWORD`) rather than shell-visible CLI arguments wherever supported, and `bootstrap_cli` receives credentials only inside the isolated container namespace during one-shot bootstrap.
 - **Self-signed TLS warning parity**: Preserves the explicit warning when `LENS_MODEL_GATEWAY_AUTHZ_TLS_INSECURE=1` is enabled for auto-HTTPS (`docs/site/.../installation.mdx:96`).
 
@@ -711,6 +723,7 @@ CI image building and publishing workflows are **explicitly excluded** from Phas
    - `lensctl admin-credentials` displays the generated credentials; file mode inside container is `0600`; password is not printed in `docker compose logs`.
    - Create a configuration/record, run `lensctl restart` and `lensctl upgrade --image localhost:5000/llm-d-lens:test`, confirm data and DB persist and `alembic current` matches `head`.
    - Verify `lensctl uninstall --keep-data --keep-db -y` preserves `lens_data` and `lens_pgdata`; then verify `lensctl uninstall --purge --purge-db -y` cleans up `lens_data`, `lens_certs`, `lens_cache`, `lens_logs`, `lens_pgdata`, and `$INSTALL_DIR`.
+   - Verify `lensctl uninstall --purge -y` keeps `lens_pgdata`, `lens_data`, and only `$INSTALL_DIR/.lens-db-credentials.env`; a reinstall into the same directory reuses the password, the backend connects, and stored provider secrets still decrypt. With that file removed, a silent reinstall fails before pulling.
 4. Repeat smoke test with `--db-mode external` against a separate standalone PostgreSQL container (including a password containing `/` to verify `bootstrap_cli.py` URL encoding) and with `--no-https`.
 5. Verify standalone `docker run --rm -p 8080:8080 llm-d-lens:local` on `linux/amd64` boots cleanly via embedded DB fallback and serves `/` and `/api/health` (preserving the [repository-layout.md](repository-layout.md) contract).
 

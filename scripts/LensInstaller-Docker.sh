@@ -9,6 +9,9 @@ LENS_SOURCE_VERSION="main"
 REPOSITORY="llm-d-incubation/llm-d-lens"
 PIPE_ENTRY=0
 [[ -n "${BASH_SOURCE[0]:-}" ]] || PIPE_ENTRY=1
+# Written by `lensctl uninstall --purge` when the bundled database volume is
+# kept, so a reinstall into the same directory can reuse its password.
+DB_CREDENTIALS_FILE_NAME=".lens-db-credentials.env"
 
 # ---- Colors & styling --------------------------------------------------------
 if [[ -t 1 ]]; then
@@ -91,6 +94,7 @@ init_defaults() {
     DB_PASSWORD="${DB_PASSWORD:-}"
     DB_EMBEDDED_PASSWORD="${DB_EMBEDDED_PASSWORD:-}"
     DB_EMBEDDED_PASSWORD_AUTOGEN=0
+    DB_EMBEDDED_PASSWORD_REUSED=0
 
     LENS_IMAGE_REGISTRY="${LENS_IMAGE_REGISTRY:-ghcr.io/llm-d-incubation}"
     LENS_IMAGE_REPO="${LENS_IMAGE_REPO:-llm-d-lens}"
@@ -168,7 +172,9 @@ Database:
   --db-name NAME                Database name (default: lens)
   --db-user USER                Database username (default: lens in embedded mode)
   --db-password VALUE           External database password (prefer DB_PASSWORD env var)
-  --db-embedded-password VALUE  Embedded PostgreSQL password (prefer DB_EMBEDDED_PASSWORD env var)
+  --db-embedded-password VALUE  Embedded PostgreSQL password (prefer DB_EMBEDDED_PASSWORD env var).
+                                Reusing an existing <project>_lens_pgdata volume requires its
+                                original password; the installer stops instead of guessing.
 
 Images (default mode) & source (dev mode):
   --image REF                   Full container image reference (overrides registry/tag)
@@ -762,11 +768,147 @@ validate_install_dir() {
         exit 1
     fi
     if [[ -e "$INSTALL_DIR" ]]; then
-        if [[ ! -d "$INSTALL_DIR" ]] || [[ -n "$(ls -A "$INSTALL_DIR" 2>/dev/null)" ]]; then
+        local entries=""
+        [[ -d "$INSTALL_DIR" ]] && entries="$(ls -A "$INSTALL_DIR" 2>/dev/null || true)"
+        # A directory holding only the credentials kept by a previous
+        # `lensctl uninstall --purge` (database kept) counts as empty.
+        if [[ ! -d "$INSTALL_DIR" ]] || [[ -n "$entries" && "$entries" != "$DB_CREDENTIALS_FILE_NAME" ]]; then
             fail "Install directory already exists and is not empty: $INSTALL_DIR"
             exit 1
         fi
     fi
+}
+
+# read_env_value FILE KEY -> prints the value of KEY written by env_format_value.
+read_env_value() {
+    local file="$1" key="$2" line val
+    line="$(grep -E "^${key}=" "$file" 2>/dev/null | tail -n 1 || true)"
+    [[ -n "$line" ]] || return 1
+    val="${line#*=}"
+    case "$val" in
+        \"*\")
+            val="${val#\"}"
+            val="${val%\"}"
+            val="$(_LENS_DQ="$val" awk '
+            BEGIN {
+                s = ENVIRON["_LENS_DQ"]; out = ""
+                for (i = 1; i <= length(s); i++) {
+                    c = substr(s, i, 1)
+                    if (c == "\\" && i < length(s)) {
+                        n = substr(s, i + 1, 1)
+                        if (n == "\\" || n == "\"" || n == "$") { out = out n; i++; continue }
+                    }
+                    out = out c
+                }
+                printf "%s", out
+            }')"
+            ;;
+        \'*\')
+            val="${val#\'}"
+            val="${val%\'}"
+            ;;
+    esac
+    printf '%s' "$val"
+}
+
+# Volumes from an earlier install of this directory that are bound to the
+# embedded database password: lens_pgdata (PostgreSQL only applies
+# POSTGRES_PASSWORD on first initdb) and lens_data (db-bootstrap.json stores the
+# DSN, and master_key.json decrypts provider secrets kept in the database).
+check_existing_embedded_db() {
+    [[ "$DB_MODE" == "embedded" ]] || return 0
+    local project pg_vol data_vol have_pg=0 have_data=0 stale=""
+    local creds_file="$INSTALL_DIR/$DB_CREDENTIALS_FILE_NAME" kept_pw="" kept_user="" kept_name=""
+    project="$(compute_project_name "$INSTALL_DIR")"
+    pg_vol="${project}_lens_pgdata"
+    data_vol="${project}_lens_data"
+
+    if [[ -f "$creds_file" ]]; then
+        kept_pw="$(read_env_value "$creds_file" DB_EMBEDDED_PASSWORD || true)"
+        kept_user="$(read_env_value "$creds_file" DB_USER || true)"
+        kept_name="$(read_env_value "$creds_file" DB_NAME || true)"
+    fi
+
+    docker volume inspect -- "$pg_vol" >/dev/null 2>&1 && have_pg=1
+    docker volume inspect -- "$data_vol" >/dev/null 2>&1 && have_data=1
+    [[ "$have_pg" == 1 ]] && stale="$pg_vol"
+    [[ "$have_data" == 1 ]] && stale="${stale:+$stale }$data_vol"
+    [[ -n "$stale" ]] || return 0
+
+    step "Existing database volumes"
+    info "Found volume(s) from a previous installation in $INSTALL_DIR: $stale"
+    if [[ -n "$kept_user" && -z "$DB_USER" ]]; then
+        DB_USER="$kept_user"
+    fi
+    if [[ -n "$kept_user" && "$DB_USER" != "$kept_user" ]] || [[ -n "$kept_name" && "$DB_NAME" != "$kept_name" ]]; then
+        warn "The existing database was created as user '$kept_user', database '$kept_name'; other --db-user/--db-name values will not match it."
+    fi
+    if [[ "$have_pg" == 1 && "$have_data" == 0 ]]; then
+        warn "$pg_vol exists but $data_vol (with the master key) does not: provider secrets stored in that database (for example LDAP bind passwords) can no longer be decrypted and must be entered again."
+    fi
+
+    if [[ -n "$DB_EMBEDDED_PASSWORD" ]]; then
+        if [[ -n "$kept_pw" && "$kept_pw" != "$DB_EMBEDDED_PASSWORD" ]]; then
+            warn "The supplied embedded database password differs from the one saved in $creds_file; the existing database still requires its original password."
+        fi
+        info "Using the supplied embedded database password; it must match the password the existing volume(s) were created with."
+        return 0
+    fi
+    if [[ -n "$kept_pw" ]]; then
+        DB_EMBEDDED_PASSWORD="$kept_pw"
+        DB_EMBEDDED_PASSWORD_REUSED=1
+        ok "Reusing the embedded database password saved by the previous uninstall ($creds_file)."
+        return 0
+    fi
+
+    local rm_cmd="docker volume rm -- $stale"
+    if [[ "$SILENT" == 1 ]]; then
+        fail "Existing volume(s) $stale are bound to the original embedded database password, which is unknown."
+        fail "A newly generated password would not match them (PostgreSQL keeps the password set at first initialization)."
+        fail "Either re-run with the original password (DB_EMBEDDED_PASSWORD=... or --db-embedded-password ...),"
+        fail "or delete the old data and start with an empty database: $rm_cmd"
+        exit 1
+    fi
+
+    warn "These volume(s) are bound to the original embedded database password; a newly generated password would not match them."
+    printf '    1) Enter the original embedded database password\n'
+    printf '    2) Delete %s and start with an empty database (all data in them is lost)\n' "$stale"
+    printf '    3) Abort\n'
+    local choice
+    while true; do
+        choice="$(ask "Choose" "3")"
+        case "$choice" in
+            1)
+                while [[ -z "$DB_EMBEDDED_PASSWORD" ]]; do
+                    read -r -s -p "$(printf '%s?%s Original embedded database password %s(hidden)%s ' "$CYAN$BOLD" "$RESET" "$DIM" "$RESET")" DB_EMBEDDED_PASSWORD || true
+                    echo
+                done
+                if has_newline_or_cr "$DB_EMBEDDED_PASSWORD"; then
+                    fail "The embedded database password must not contain newline or carriage return characters."
+                    exit 1
+                fi
+                return 0
+                ;;
+            2)
+                if ! confirm "Permanently delete $stale" "N"; then
+                    continue
+                fi
+                # shellcheck disable=SC2086 # $stale is a space-separated list of validated volume names.
+                if ! docker volume rm -- $stale >/dev/null; then
+                    fail "Could not delete $stale (still used by a container?). Remove it manually: $rm_cmd"
+                    exit 1
+                fi
+                rm -f -- "$creds_file"
+                ok "Deleted $stale"
+                return 0
+                ;;
+            3)
+                warn "Aborted by user."
+                exit 1
+                ;;
+            *) warn "Enter 1, 2, or 3." ;;
+        esac
+    done
 }
 
 # ---- Preflight checks (Section 2.4) ------------------------------------------
@@ -1435,6 +1577,10 @@ prepare_install_files() {
     } > "$env_file"
     umask "$old_umask"
     ok "Wrote $env_file (mode 0600)"
+    if [[ "$DB_MODE" == "embedded" ]]; then
+        # .env now carries the embedded password; drop the uninstall copy.
+        rm -f -- "$INSTALL_DIR/$DB_CREDENTIALS_FILE_NAME"
+    fi
 
     local now_ts src_managed_json="false" https_json="false"
     now_ts="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
@@ -2169,8 +2315,15 @@ cmd_uninstall() {
     if [[ "$DB_MODE" == "embedded" && "$db_mode" == "ask" ]]; then
         if [[ -t 0 ]]; then
             local db_reply=""
-            read -r -p "Delete the bundled PostgreSQL volume (${COMPOSE_PROJECT_NAME}_lens_pgdata)? [y/N] " db_reply || true
-            db_reply="${db_reply:-N}"
+            if [[ "$mode" == "purge" ]]; then
+                # Purging the install deletes the .env password and the lens_data
+                # master key, so purging the database too is the coherent default.
+                read -r -p "Also delete the bundled PostgreSQL volume (${COMPOSE_PROJECT_NAME}_lens_pgdata)? Keeping it also keeps ${COMPOSE_PROJECT_NAME}_lens_data and the database password for a reinstall. [Y/n] " db_reply || true
+                db_reply="${db_reply:-Y}"
+            else
+                read -r -p "Delete the bundled PostgreSQL volume (${COMPOSE_PROJECT_NAME}_lens_pgdata)? [y/N] " db_reply || true
+                db_reply="${db_reply:-N}"
+            fi
             case "$db_reply" in
                 [Yy]*) db_mode="purge" ;;
                 *) db_mode="keep" ;;
@@ -2236,16 +2389,57 @@ cmd_uninstall() {
     fi
 
     if [[ "$mode" == "purge" ]]; then
+        # A kept bundled database stays usable only with its password (from
+        # .env) and the master key in lens_data that decrypts provider secrets
+        # stored in it, so keep both alongside it.
+        local keep_db_state=0
+        [[ "$DB_MODE" == "embedded" && "$db_mode" != "purge" ]] && keep_db_state=1
+
         log "Removing Lens data volumes..."
-        docker volume rm -- \
-            "${COMPOSE_PROJECT_NAME}_lens_data" \
-            "${COMPOSE_PROJECT_NAME}_lens_certs" \
-            "${COMPOSE_PROJECT_NAME}_lens_cache" \
-            "${COMPOSE_PROJECT_NAME}_lens_logs" >/dev/null 2>&1 || true
+        if [[ "$keep_db_state" == 1 ]]; then
+            docker volume rm -- \
+                "${COMPOSE_PROJECT_NAME}_lens_certs" \
+                "${COMPOSE_PROJECT_NAME}_lens_cache" \
+                "${COMPOSE_PROJECT_NAME}_lens_logs" >/dev/null 2>&1 || true
+        else
+            docker volume rm -- \
+                "${COMPOSE_PROJECT_NAME}_lens_data" \
+                "${COMPOSE_PROJECT_NAME}_lens_certs" \
+                "${COMPOSE_PROJECT_NAME}_lens_cache" \
+                "${COMPOSE_PROJECT_NAME}_lens_logs" >/dev/null 2>&1 || true
+        fi
 
         cd / || exit 1
-        rm -rf -- "$ROOT_DIR"
-        ok "Purged installation at $ROOT_DIR."
+        if [[ "$keep_db_state" == 1 ]]; then
+            # Write the credentials before deleting anything else so a failure
+            # cannot lose the only copy of the password.
+            local creds_name=".lens-db-credentials.env" creds_file old_umask
+            local db_pw="${DB_EMBEDDED_PASSWORD:-${LENS_DB_PASSWORD:-}}"
+            creds_file="$ROOT_DIR/$creds_name"
+            if [[ -z "$db_pw" ]]; then
+                warn "No embedded database password found in $ENV_FILE; a reinstall will need the original password."
+            fi
+            old_umask="$(umask)"
+            umask 077
+            rm -f -- "$creds_file"
+            {
+                printf '# Kept by lensctl uninstall --purge with the bundled database; reused by a reinstall into this directory.\n'
+                printf 'COMPOSE_PROJECT_NAME=%s\n' "$(env_format_value "$COMPOSE_PROJECT_NAME")"
+                printf 'DB_NAME=%s\n' "$(env_format_value "${DB_NAME:-lens}")"
+                printf 'DB_USER=%s\n' "$(env_format_value "${DB_USER:-lens}")"
+                printf 'DB_EMBEDDED_PASSWORD=%s\n' "$(env_format_value "$db_pw")"
+            } > "$creds_file"
+            chmod 600 "$creds_file"
+            umask "$old_umask"
+            find "$ROOT_DIR" -mindepth 1 -maxdepth 1 ! -name "$creds_name" -exec rm -rf -- {} +
+            ok "Purged installation at $ROOT_DIR; kept the bundled database."
+            warn "Kept ${COMPOSE_PROJECT_NAME}_lens_pgdata (database) and ${COMPOSE_PROJECT_NAME}_lens_data (master key that decrypts provider secrets stored in the database)."
+            warn "Saved the database password to $creds_file (mode 0600); reinstalling into $ROOT_DIR reuses it."
+            warn "To delete everything instead: docker volume rm -- ${COMPOSE_PROJECT_NAME}_lens_pgdata ${COMPOSE_PROJECT_NAME}_lens_data && rm -rf -- $ROOT_DIR"
+        else
+            rm -rf -- "$ROOT_DIR"
+            ok "Purged installation at $ROOT_DIR."
+        fi
     else
         ok "Containers removed; data volumes and $ROOT_DIR preserved."
     fi
@@ -2685,6 +2879,7 @@ install_main() {
     validate_install_dir
     preflight_checks
     check_ports_preflight
+    check_existing_embedded_db
     acquire_dev_source
     prepare_install_files
     prepare_images
@@ -2698,6 +2893,8 @@ install_main() {
     fi
     if [[ "$DB_MODE" == "embedded" && "$DB_EMBEDDED_PASSWORD_AUTOGEN" == 1 ]]; then
         info "Generated a random 48-char embedded database password (stored in $INSTALL_DIR/.env with mode 0600)."
+    elif [[ "$DB_MODE" == "embedded" && "$DB_EMBEDDED_PASSWORD_REUSED" == 1 ]]; then
+        info "Reused the embedded database password of the existing database volume (stored in $INSTALL_DIR/.env with mode 0600)."
     fi
     info "Manage with: $INSTALL_DIR/lensctl {start|stop|restart|status|logs|upgrade|rebuild|uninstall|doctor|admin-credentials|kubeconfig}"
 

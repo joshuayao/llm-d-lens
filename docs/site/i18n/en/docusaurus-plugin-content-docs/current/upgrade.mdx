@@ -35,8 +35,10 @@ The Docker installer writes `$INSTALL_DIR/lensctl`, which supports in-place upgr
 "$HOME/llm-d-lens/lensctl" uninstall [--keep-data | --purge] [--keep-db | --purge-db] [--remove-images] [-y|--yes]
 ```
 
-- Interactive mode prompts separately for app data/config (`--keep-data` default) and the embedded PostgreSQL volume (`--keep-db` default; external databases are never modified).
+- Interactive mode prompts separately for app data/config (`--keep-data` default) and the embedded PostgreSQL volume (external databases are never modified). The database prompt defaults to keeping it, except after choosing to purge the app data, where it defaults to deleting it too.
 - Non-interactive mode (`-y` / `--yes`) keeps both data and database volumes unless `--purge` and/or `--purge-db` are explicitly passed.
+- `--purge` without `--purge-db` keeps the embedded PostgreSQL volume usable: it also keeps the `lens_data` volume (its master key decrypts provider secrets stored in the database) and leaves only `$INSTALL_DIR/.lens-db-credentials.env` (mode `0600`) with the database password. Reinstalling into the same directory reuses that password.
+- When the installer finds an existing embedded database volume whose password is unknown, it stops before changing anything. Supply the original password with `DB_EMBEDDED_PASSWORD` / `--db-embedded-password`, or delete the old volumes with the `docker volume rm` command it prints.
 - In `dev` mode, `lensctl uninstall --purge` never deletes a user-supplied `--source-dir`.
 
 ## Upgrading an Ubuntu online-installer deployment

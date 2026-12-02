@@ -35,8 +35,10 @@ Docker 安装器会在 `$INSTALL_DIR/lensctl` 生成生命周期控制器，支�
 "$HOME/llm-d-lens/lensctl" uninstall [--keep-data | --purge] [--keep-db | --purge-db] [--remove-images] [-y|--yes]
 ```
 
-- 交互模式会分别提示是否保留应用数据与配置（默认 `--keep-data`）以及内置 PostgreSQL 卷（默认 `--keep-db`；外部数据库不会被修改）。
+- 交互模式会分别提示是否保留应用数据与配置（默认 `--keep-data`）以及内置 PostgreSQL 卷（外部数据库不会被修改）。数据库提示默认保留该卷；但若已选择清除应用数据，则默认一并删除数据库卷。
 - 非交互模式（`-y` / `--yes`）默认保留数据卷与数据库卷，除非显式传入 `--purge` 和/或 `--purge-db`。
+- 仅传入 `--purge` 而未传入 `--purge-db` 时，内置 PostgreSQL 卷保持可用：同时保留 `lens_data` 卷（其中的主密钥用于解密数据库中存储的提供方密钥），并在安装目录中仅保留记录数据库密码的 `$INSTALL_DIR/.lens-db-credentials.env`（权限 `0600`）。重新安装到同一目录时会复用该密码。
+- 若安装器发现已有内置数据库卷但不知道其密码，会在做出任何改动前停止。请通过 `DB_EMBEDDED_PASSWORD` / `--db-embedded-password` 提供原密码，或使用安装器打印的 `docker volume rm` 命令删除旧卷。
 - 在 `dev` 模式下，`lensctl uninstall --purge` 绝不会删除用户通过 `--source-dir` 指定的源码目录。
 
 ## 升级基于 Ubuntu 在线安装程序的部署
