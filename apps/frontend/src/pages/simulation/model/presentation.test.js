@@ -6,7 +6,7 @@ import {
     POST_RUN_TAB_LABELS,
     TTFT_BAR_OPACITY_BY_KEY,
     backendOptionValue,
-    buildForensicsPoolView,
+    buildModelServicePoolSummary,
     buildHardwareTopologyModel,
     buildKvOffloadTransferView,
     buildNetworkDataPlaneView,
@@ -46,6 +46,8 @@ import {
     resolveNodeLocalDiskSummary,
     resolvePodMetric,
     resolvePostRunTabNavigation,
+    resolveTelemetryPools,
+    scopeTelemetryToPool,
     selectByteRateUnitScale,
     selectByteUnitScale,
     stageAreaLayers,
@@ -4665,24 +4667,59 @@ const MULTI_POOL_FORENSICS = {
     },
 };
 
-test('buildForensicsPoolView scopes verdict and findings per InferencePool', () => {
-    const service = buildForensicsPoolView(MULTI_POOL_FORENSICS);
-    assert.equal(service.isMultiPool, true);
-    assert.equal(service.bottleneckPoolId, 'ns-pd');
-    assert.equal(service.selectedPool, null);
-    assert.equal(service.verdict.label, 'Decode Bound');
-    assert.equal(service.findings.length, 1);
+test('buildModelServicePoolSummary and scopeTelemetryToPool swap pool-level data only', () => {
+    const summary = buildModelServicePoolSummary(MULTI_POOL_FORENSICS);
+    assert.equal(summary.isMultiPool, true);
+    assert.equal(summary.bottleneckPoolId, 'ns-pd');
+    assert.equal(buildModelServicePoolSummary({ verdict: { code: 'healthy' } }).isMultiPool, false);
+    assert.equal(buildModelServicePoolSummary(undefined).isMultiPool, false);
 
-    const agg = buildForensicsPoolView(MULTI_POOL_FORENSICS, 'ns-agg');
-    assert.equal(agg.selectedPool.name, 'baseline');
-    assert.equal(agg.verdict.code, 'healthy');
-    assert.deepEqual(agg.findings, []);
-    assert.equal(buildForensicsPoolView(MULTI_POOL_FORENSICS, 'ns-pd').caveat, 'inferred');
+    const telemetry = {
+        forensics: MULTI_POOL_FORENSICS,
+        client_series: { windows: { full: { request_count: 92 } } },
+        server_telemetry: {
+            status: 'available',
+            energy: { accelerator_avg_power_watts: 480 },
+            router: { epp_ttft_mean_ms: { mean: 420 } },
+            summary: { gpu_power_watts: { mean: 480 }, kv_cache_usage_percent: { mean: 30 } },
+            series: [{ timestamp: 't0', gpu_power_watts: 480, kv_cache_usage_percent: 30 }],
+            cache_config: { hbm_capacity_tokens: 1000 },
+            pools: [
+                {
+                    pool: { id: 'ns-agg', name: 'baseline', request_share_pct: 60, attribution: 'namespace_inferred' },
+                    router: {},
+                    summary: { kv_cache_usage_percent: { mean: 20 } },
+                    series: [{ timestamp: 't0', kv_cache_usage_percent: 20 }],
+                },
+                { pool: { id: 'ns-pd', name: 'pd', request_share_pct: 40 }, router: {}, summary: {}, series: [] },
+            ],
+        },
+    };
+    const pools = resolveTelemetryPools(telemetry);
+    assert.deepEqual(pools.map((p) => [p.id, p.meta.request_share_pct]), [['ns-agg', 60], ['ns-pd', 40]]);
 
-    // Single-pool and legacy payloads keep the top-level verdict untouched.
-    const single = buildForensicsPoolView({ verdict: { code: 'healthy' }, findings: [] }, 'ns-agg');
-    assert.equal(single.isMultiPool, false);
-    assert.equal(single.selectedPool, null);
-    assert.equal(single.verdict.code, 'healthy');
-    assert.equal(buildForensicsPoolView(undefined).isMultiPool, false);
+    const agg = scopeTelemetryToPool(telemetry, 'ns-agg');
+    assert.equal(agg.pool_scope.name, 'baseline');
+    assert.equal(agg.forensics.verdict.code, 'healthy');
+    assert.deepEqual(agg.forensics.findings, []);
+    assert.equal(agg.forensics.service_summary, MULTI_POOL_FORENSICS.service_summary);
+    // Pool-level server telemetry replaces the merged one; absent pool keys are not leaked from the merge.
+    assert.deepEqual(agg.server_telemetry.router, {});
+    assert.equal(agg.server_telemetry.cache_config, undefined);
+    assert.equal(agg.server_telemetry.summary.kv_cache_usage_percent.mean, 20);
+    // Accelerator power, energy and client series stay Model Service-wide.
+    assert.equal(agg.server_telemetry.summary.gpu_power_watts.mean, 480);
+    assert.equal(agg.server_telemetry.series[0].gpu_power_watts, 480);
+    assert.equal(agg.server_telemetry.series[0].kv_cache_usage_percent, 20);
+    assert.equal(agg.server_telemetry.energy.accelerator_avg_power_watts, 480);
+    assert.equal(agg.client_series, telemetry.client_series);
+    assert.equal(scopeTelemetryToPool(telemetry, 'ns-pd').forensics.pool_scope.caveat, 'inferred');
+    assert.equal(scopeTelemetryToPool(telemetry, 'ns-pd').server_telemetry.series[0].gpu_power_watts, 480);
+
+    // Service scope, unknown pools and single-pool payloads are returned untouched.
+    assert.equal(scopeTelemetryToPool(telemetry, ''), telemetry);
+    assert.equal(scopeTelemetryToPool(telemetry, 'nope'), telemetry);
+    const single = { forensics: { verdict: { code: 'healthy' } }, server_telemetry: {} };
+    assert.deepEqual(resolveTelemetryPools(single), []);
+    assert.equal(scopeTelemetryToPool(single, 'ns-agg'), single);
 });

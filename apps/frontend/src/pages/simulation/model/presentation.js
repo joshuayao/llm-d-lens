@@ -768,24 +768,88 @@ export function verdictBadgeProps(verdict) {
 }
 
 // A Model Service may route to several InferencePools. forensics.pools holds one analysis per
-// pool and forensics.service_summary the request split and bottleneck ranking. With no pool
-// selected the top-level verdict and findings (bottleneck pool, tagged with pool) are used.
-export function buildForensicsPoolView(forensics, poolId = '') {
+// pool, forensics.service_summary the request split and bottleneck ranking, and
+// server_telemetry.pools the pool-scoped telemetry views (same data the offline HTML report uses).
+const POOL_SCOPED_TELEMETRY_KEYS = [
+    'topology_mode', 'namespace', 'series', 'summary', 'summary_by_role', 'per_pod', 'per_endpoint',
+    'per_pod_series', 'role_series', 'router', 'derived', 'metric_sources', 'cache_config', 'ttft_window_summary',
+];
+const POOL_SCOPED_FORENSICS_KEYS = [
+    'verdict', 'findings', 'stage_latency_breakdown', 'ttft_decomposition', 'routing_vs_cache',
+    'pod_skew', 'timeline_buckets', 'nixl_bandwidth', 'rules_evaluated',
+];
+// Accelerator and host metrics stay Model Service-wide (aggregate GPU / power), even in a pool scope.
+const SERVICE_LEVEL_SERVER_METRIC_RE = /^(?:host_|gpu_(?:utilization|power|temperature|framebuffer|memory)|memory_io_throughput$)/;
+
+export function buildModelServicePoolSummary(forensics) {
     const summary = forensics && typeof forensics.service_summary === 'object' ? forensics.service_summary : null;
     const pools = Array.isArray(forensics?.pools) ? forensics.pools.filter((p) => p?.pool?.id) : [];
     const rows = pools.length >= 2 && Array.isArray(summary?.pools) ? summary.pools.filter((p) => p?.id) : [];
-    const selected = poolId ? pools.find((p) => String(p.pool.id) === String(poolId)) || null : null;
     return {
         isMultiPool: rows.length >= 2,
         rows,
         bottleneckPoolId: summary?.bottleneck_pool_id ?? null,
         reason: summary?.reason ?? null,
         attribution: summary?.attribution ?? null,
-        selectedPool: selected ? selected.pool : null,
-        caveat: selected?.caveat ?? null,
-        verdict: (selected ? selected.verdict : forensics?.verdict) ?? {},
-        findings: (selected ? selected.findings : forensics?.findings) ?? [],
     };
+}
+
+export function resolveTelemetryPools(telemetry) {
+    const forensics = telemetry?.forensics;
+    const fPools = Array.isArray(forensics?.pools) ? forensics.pools.filter((p) => p?.pool?.id) : [];
+    if (fPools.length < 2) return [];
+    const views = Array.isArray(telemetry?.server_telemetry?.pools) ? telemetry.server_telemetry.pools : [];
+    const rows = Array.isArray(forensics?.service_summary?.pools) ? forensics.service_summary.pools : [];
+    return fPools.map((fp) => {
+        const id = String(fp.pool.id);
+        const view = views.find((v) => v?.pool && String(v.pool.id) === id) || null;
+        const row = rows.find((r) => r && String(r.id) === id) || null;
+        const meta = { ...(view?.pool || {}), ...fp.pool };
+        if (meta.request_share_pct == null && row?.request_share_pct != null) meta.request_share_pct = row.request_share_pct;
+        return { id, meta, forensics: fp, view };
+    });
+}
+
+function withServiceLevelSummary(poolSummary, serviceSummary) {
+    const out = { ...(poolSummary && typeof poolSummary === 'object' ? poolSummary : {}) };
+    for (const [key, val] of Object.entries(serviceSummary && typeof serviceSummary === 'object' ? serviceSummary : {})) {
+        if (SERVICE_LEVEL_SERVER_METRIC_RE.test(key)) out[key] = val;
+    }
+    return out;
+}
+
+function withServiceLevelSeries(poolSeries, serviceSeries) {
+    const svc = Array.isArray(serviceSeries) ? serviceSeries.filter((pt) => pt && typeof pt === 'object') : [];
+    const pickService = (pt) => Object.fromEntries(
+        Object.entries(pt || {}).filter(([key]) => key === 'timestamp' || key === 't' || SERVICE_LEVEL_SERVER_METRIC_RE.test(key)),
+    );
+    const pool = Array.isArray(poolSeries) ? poolSeries.filter((pt) => pt && typeof pt === 'object') : [];
+    if (pool.length === 0) return svc.map(pickService);
+    const svcByTs = new Map(svc.map((pt) => [String(pt.timestamp ?? pt.t ?? ''), pt]));
+    return pool.map((pt) => ({ ...pt, ...pickService(svcByTs.get(String(pt.timestamp ?? pt.t ?? ''))) }));
+}
+
+// Returns telemetry scoped to one pool: pool-level server telemetry and forensics replace the
+// merged ones; client series, nodes, hardware and energy stay Model Service-wide.
+export function scopeTelemetryToPool(telemetry, poolId) {
+    if (!poolId || !telemetry || typeof telemetry !== 'object') return telemetry;
+    const pool = resolveTelemetryPools(telemetry).find((p) => p.id === String(poolId));
+    if (!pool) return telemetry;
+    const baseSt = telemetry.server_telemetry && typeof telemetry.server_telemetry === 'object' ? telemetry.server_telemetry : {};
+    const st = { ...baseSt };
+    if (pool.view) {
+        for (const key of POOL_SCOPED_TELEMETRY_KEYS) {
+            if (Object.prototype.hasOwnProperty.call(pool.view, key)) st[key] = pool.view[key];
+            else delete st[key];
+        }
+        st.summary = withServiceLevelSummary(pool.view.summary, baseSt.summary);
+        st.series = withServiceLevelSeries(pool.view.series, baseSt.series);
+    }
+    if (!st.topology_mode && pool.meta.topology_mode) st.topology_mode = pool.meta.topology_mode;
+    const scope = { ...pool.meta, caveat: pool.forensics.caveat ?? null };
+    const forensics = { ...(telemetry.forensics || {}), pool_scope: scope };
+    for (const key of POOL_SCOPED_FORENSICS_KEYS) forensics[key] = pool.forensics[key];
+    return { ...telemetry, server_telemetry: st, forensics, pool_scope: scope };
 }
 
 export function alertSeverityProps(severity) {

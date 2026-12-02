@@ -90,6 +90,7 @@ from .telemetry_post import (
     redact_manifest_payload,
     redact_secret_text,
     refresh_persisted_server_telemetry,
+    resolve_pool_views,
     resolve_target_deployments,
     sanitize_server_telemetry,
     synthesize_workload_fallback,
@@ -1167,6 +1168,12 @@ async def get_task_telemetry(
             lock = artifact_locks.setdefault(task.id, asyncio.Lock())
             async with lock:
                 await _persist()
+    if isinstance(server_telemetry, dict) and server_telemetry.get("status") != "unavailable":
+        # Multi-pool Model Services: serve pool-scoped views with request shares (inferred by
+        # namespace for older artifacts) so the workspace can scope tabs to one pool.
+        pool_views = resolve_pool_views(server_telemetry)
+        if pool_views:
+            server_telemetry = {**server_telemetry, "pools": pool_views}
     target_deployments = await resolve_target_deployments(task)
     capabilities = {
         "has_server_telemetry": bool(

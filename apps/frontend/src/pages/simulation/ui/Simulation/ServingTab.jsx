@@ -2488,6 +2488,8 @@ export function ServingTab({
     const promptCacheSplitSeries = useMemo(() => normalizeStageStackSeries(series, PROMPT_CACHE_STACK_KEYS), [series]);
     const promptSourceSeries = useMemo(() => normalizeStageStackSeries(series, PROMPT_SOURCE_STACK_KEYS), [series]);
     const forensics = telemetry?.forensics ?? EMPTY_OBJ;
+    // Pool scope (multi-pool Model Service): client rows stay Model Service-wide.
+    const poolScope = telemetry?.pool_scope ?? null;
     const stageView = useMemo(
         () => buildStageLatencyView(forensics, serverTelemetry, telemetry?.client_series),
         [forensics, serverTelemetry, telemetry?.client_series],
@@ -4053,7 +4055,7 @@ export function ServingTab({
                                                 {marginalQuantiles.map((mq) => (
                                                     <tr key={mq.id || mq.label} className="hover:bg-theme-card/50">
                                                         <td className="px-2.5 py-1.5 font-medium text-theme-text">
-                                                            <span>{mq.label}</span>
+                                                            <span>{poolScope && mq.id === 'client_ttft' ? `${mq.label} (Model Service-wide)` : mq.label}</span>
                                                             {mq.conditional_offload && (
                                                                 <span className="ml-1.5 text-[10px] font-normal text-theme-muted">(offloaded reqs)</span>
                                                             )}
@@ -6031,7 +6033,9 @@ export function ServingTab({
                                     <EmptyState
                                         icon={<Network className="h-6 w-6" />}
                                         title="EPP telemetry unavailable"
-                                        message="Traffic either targeted a pod directly or EPP metrics were not scraped in this namespace."
+                                        message={poolScope?.attribution === 'namespace_inferred'
+                                            ? 'This run recorded EPP metrics only as a Model Service aggregate, so they cannot be shown per pool. Select Model Service to view them.'
+                                            : 'Traffic either targeted a pod directly or EPP metrics were not scraped in this namespace.'}
                                     />
                                 )}
                             </Panel>

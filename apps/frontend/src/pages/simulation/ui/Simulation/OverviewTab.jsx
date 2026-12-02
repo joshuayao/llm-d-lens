@@ -74,6 +74,7 @@ import {
     resolvePostRunTabNavigation,
     verdictBadgeProps,
 } from '../../model/presentation';
+import { ModelServicePoolsPanel } from './BottlenecksTab';
 
 const AXIS_TICK = { fill: 'var(--text-muted)', fontSize: 10 };
 const BAR_TOOLTIP_CURSOR = { fill: 'var(--chart-cursor-fill, rgba(148, 163, 184, 0.10))' };
@@ -1104,9 +1105,13 @@ export function OverviewTab({
     computing = false,
     telemetryLoading = false,
     onSelectTab,
+    onSelectPool = null,
     onOpenErrorInspector,
 }) {
     const isComputing = Boolean(computing || telemetryLoading);
+    // Pool scope: client KPIs and charts still cover every pool of the Model Service.
+    const poolScope = telemetry?.pool_scope ?? null;
+    const serviceWideSuffix = poolScope ? ' · Model Service-wide' : '';
     const sectionAlerts = useMemo(
         () => (isComputing ? {} : buildSimulationSectionAlerts(task, telemetry, analysisWindow)),
         [isComputing, task, telemetry, analysisWindow],
@@ -1542,6 +1547,11 @@ export function OverviewTab({
                         </p>
                     </div>
                     <div className="grid grid-cols-1 gap-3 sm:grid-cols-3 shrink-0">
+                        {poolScope && (
+                            <p className="text-[11px] text-theme-muted sm:col-span-3" data-service-wide-label="true">
+                                Client metrics below cover the whole Model Service.
+                            </p>
+                        )}
                         <div className="rounded-lg border border-theme-border bg-theme-card px-4 py-3">
                             <div className="flex items-center gap-1 text-[10px] font-semibold uppercase tracking-wider text-theme-muted">
                                 <span>SLO Attainment</span>
@@ -1720,6 +1730,8 @@ export function OverviewTab({
                 )}
             </Panel>
 
+            {!poolScope && !isComputing && <ModelServicePoolsPanel forensics={forensics} onSelectPool={onSelectPool} />}
+
             {/* Summary KPI Tiles */}
             <section aria-label="Overview KPI summary">
                 <div className="mb-2 flex items-center justify-between gap-2">
@@ -1727,6 +1739,11 @@ export function OverviewTab({
                         <SectionLabel tone="emerald" className="mb-0">
                             Window Metrics · {windowLabel}
                         </SectionLabel>
+                        {poolScope && (
+                            <Badge tone="neutral" size="xs" data-service-wide-label="true">
+                                Request, latency, error and power metrics: Model Service-wide
+                            </Badge>
+                        )}
                         <HelpTooltip
                             label="Analysis window help"
                             align="start"
@@ -1948,9 +1965,9 @@ export function OverviewTab({
                 <ChartContainer
                     title="Throughput over Time"
                     alerts={sectionAlerts['o-thr']}
-                    subtitle={throughputMode === 'qps'
+                    subtitle={`${throughputMode === 'qps'
                         ? 'Arrived, completed, and SLO-compliant goodput request rates (req/s)'
-                        : 'Generated output token throughput (tok/s)'}
+                        : 'Generated output token throughput (tok/s)'}${serviceWideSuffix}`}
                     help="Time-series of arrived, completed, and SLO-compliant goodput request rates (req/s) or generated output throughput (tok/s) from client buckets. Falling goodput below arrived req/s indicates saturation or SLO breaches."
                     helpFormula="Arrived = ΔArrived / Δt;  Completed = ΔCompleted / Δt;  Goodput = ΔGood / Δt;  Output = Σ Out_Tokens / Δt"
                     helpAlign="start"
@@ -2040,7 +2057,7 @@ export function OverviewTab({
                 <ChartContainer
                     title="Latency over Time"
                     alerts={sectionAlerts['o-perf']}
-                    subtitle={latencySubtitle}
+                    subtitle={`${latencySubtitle}${serviceWideSuffix}`}
                     help="Tracks selectable latency statistics (Min, P50, Mean, P90, P99, Max) and optional P50–P90 spread (ms) over elapsed time for TTFT, TPOT, or E2E, with optional SLO threshold line. Toggle tail stats off to zoom the Y-axis onto typical latency."
                     helpFormula="Stats = {Min, P50, Mean, P90, P99, Max}(Bucket);  Band = [P50, P90];  TTFT = t_1st − t_0;  TPOT = (t_last − t_1st) / max(1, Out − 1);  E2E = t_end − t_0"
                     helpAlign="end"
@@ -2236,7 +2253,9 @@ export function OverviewTab({
                 <ChartContainer
                     title="In-Flight Concurrency"
                     alerts={sectionAlerts['o-conc']}
-                    subtitle="Client in-flight requests vs vLLM running requests"
+                    subtitle={poolScope
+                        ? 'Model Service client in-flight requests vs this pool\'s vLLM running requests'
+                        : 'Client in-flight requests vs vLLM running requests'}
                     help="Compares client-side in-flight requests against server-side serving engine running requests over time. A persistent gap where client in-flight exceeds engine running requests indicates Inference Gateway / EPP buffering or engine waiting queue."
                     helpFormula="Client_InFlight(t) = Σ 1[t_start ≤ t < t_complete];  Engine_Running(t) = sum(vllm:num_requests_running)"
                     helpAlign="start"
@@ -2327,7 +2346,7 @@ export function OverviewTab({
                 <ChartContainer
                     title="Warmup vs Steady-State Latency"
                     alerts={sectionAlerts['o-cold']}
-                    subtitle={`Warmup phase vs steady-state ${activeColdMetricMeta.label} (${activeColdMetricMeta.unit}) across Min, P50, Mean, P90, P99, Max`}
+                    subtitle={`Warmup phase vs steady-state ${activeColdMetricMeta.label} (${activeColdMetricMeta.unit}) across Min, P50, Mean, P90, P99, Max${serviceWideSuffix}`}
                     help={`Compares ${activeColdMetricMeta.label} Min, P50, Mean, P90, P99, and Max (${activeColdMetricMeta.unit}) during the initial warmup phase (or auto 10% window) against steady-state serving. Large ratios point to JIT compilation, cold prefix caches, or autoscaling lag.`}
                     helpFormula={`${activeColdMetricMeta.label}_Stats = {Min, P50, Mean, P90, P99, Max}(${activeColdMetricMeta.label}_slice);  Warmup_Ratio = Warmup_${activeColdMetricMeta.label}_P50 / Steady_State_${activeColdMetricMeta.label}_P50`}
                     helpAlign="end"

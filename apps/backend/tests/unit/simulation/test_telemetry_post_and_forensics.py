@@ -14930,3 +14930,39 @@ def test_forensics_legacy_multi_pool_artifact_drops_mixed_routing_residual() -> 
     single = analyze_forensics(task, client_series=client, server_telemetry=_pd_pool_snapshot())
     assert "pools" not in single and "service_summary" not in single
     assert single["ttft_decomposition"]["mean"]["in_cluster_routing_ms"] is not None
+
+
+@pytest.mark.asyncio
+async def test_service_get_task_telemetry_serves_pool_views_for_multi_pool_runs(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from llm_d_lens.simulation import service
+
+    monkeypatch.setenv("LENS_DATA_DIR", str(tmp_path / "data"))
+    service.reset_service_state()
+    try:
+        task_id = "f1900003"
+        task = _make_task(task_id, duration_seconds=60)
+        task_dir = service.task_root() / task_id
+        task.task_dir = str(task_dir)
+        report_dir = task_dir / "artifacts" / "report"
+        report_dir.mkdir(parents=True, exist_ok=True)
+        client = _base_forensics_client()
+        client["schema_version"] = telemetry_post.CLIENT_SERIES_SCHEMA_VERSION
+        (report_dir / "client-series.json").write_text(json.dumps(client), encoding="utf-8")
+        merged = _merged_two_pool_telemetry(with_pools=False)
+        merged["schema_version"] = telemetry_post.SERVER_TELEMETRY_SCHEMA_VERSION
+        (report_dir / "server-telemetry.json").write_text(json.dumps(merged), encoding="utf-8")
+        await service.save_task(task)
+
+        tel = await service.get_task_telemetry(task_id)
+        pools = tel["server_telemetry"]["pools"]
+        assert [p["pool"]["name"] for p in pools] == ["optimized-baseline", "pd-disaggregation"]
+        assert [p["pool"]["request_share_pct"] for p in pools] == [pytest.approx(60.0), pytest.approx(40.0)]
+        assert [p["pool"]["id"] for p in tel["forensics"]["pools"]] == [_AGG_NS, _PD_NS]
+        # Inferred views are served, not persisted into the stored artifact.
+        persisted = json.loads((report_dir / "server-telemetry.json").read_text(encoding="utf-8"))
+        assert "pools" not in persisted
+    finally:
+        service.reset_service_state()
