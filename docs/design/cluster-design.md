@@ -703,7 +703,7 @@ llm-d-benchmark version/commit [87d03da…] (default = current _BENCHMARK_REVISI
 
 ── Model-service data plane (pinned version set per cluster; optional) ──────────
 Gateway provider             [istio ▾]  (istio | gke | agentgateway | envoy-ai-gateway)
-Gateway / provider version   [1.29.4]
+Gateway / provider version   [1.29.10]
 GIE / Gateway API CRD        [v1.6.2]
 LeaderWorkerSet              [v1.0.0]  (DisaggregatedSet API for P/D)
 llm-d Router version         [v1.0.0]  (EPP / Proxy chart or image)

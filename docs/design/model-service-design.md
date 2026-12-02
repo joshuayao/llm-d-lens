@@ -1074,7 +1074,7 @@ One Gateway per cluster; **one HTTPRoute per model service**, whose
 
 - **Istio:** install with
   `istioctl install -y --set values.pilot.env.ENABLE_GATEWAY_API_INFERENCE_EXTENSION=true`
-  (the llm-d guide pins 1.29.4). Lens renders
+  (the llm-d guide pins 1.29.4; Lens pins the 1.29.10 patch release). Lens renders
   `istio.io/enable-inference-extproc: "true"` on the Gateway; the recipe
   requires it for EPP inference ext_proc.
 

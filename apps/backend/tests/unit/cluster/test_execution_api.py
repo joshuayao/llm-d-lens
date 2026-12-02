@@ -3798,19 +3798,19 @@ def test_executor_tool_validation_fails_closed_without_invoking_resolver_or_runn
 
     invalid_applies = [
         # Unknown / empty / non-str tool on command
-        OperationApply(kind="command", argv=("istioctl", "install"), tool="foo", tool_version="1.29.4"),
-        OperationApply(kind="command", argv=("istioctl", "install"), tool="", tool_version="1.29.4"),
-        OperationApply(kind="command", argv=("istioctl", "install"), tool=123, tool_version="1.29.4"),  # type: ignore[arg-type]
+        OperationApply(kind="command", argv=("istioctl", "install"), tool="foo", tool_version="1.29.10"),
+        OperationApply(kind="command", argv=("istioctl", "install"), tool="", tool_version="1.29.10"),
+        OperationApply(kind="command", argv=("istioctl", "install"), tool=123, tool_version="1.29.10"),  # type: ignore[arg-type]
         # tool="istioctl" with missing or invalid tool_version
         OperationApply(kind="command", argv=("istioctl", "install"), tool="istioctl", tool_version=None),
         OperationApply(kind="command", argv=("istioctl", "install"), tool="istioctl", tool_version=""),
-        OperationApply(kind="command", argv=("istioctl", "install"), tool="istioctl", tool_version="v1.29.4"),
-        OperationApply(kind="command", argv=("istioctl", "install"), tool="istioctl", tool_version="../1.29.4"),
-        OperationApply(kind="command", argv=("istioctl", "install"), tool="istioctl", tool_version="1.29.4\n"),
+        OperationApply(kind="command", argv=("istioctl", "install"), tool="istioctl", tool_version="v1.29.10"),
+        OperationApply(kind="command", argv=("istioctl", "install"), tool="istioctl", tool_version="../1.29.10"),
+        OperationApply(kind="command", argv=("istioctl", "install"), tool="istioctl", tool_version="1.29.10\n"),
         # tool="istioctl" with mismatched argv[0]
-        OperationApply(kind="command", argv=("kubectl", "get", "pods"), tool="istioctl", tool_version="1.29.4"),
+        OperationApply(kind="command", argv=("kubectl", "get", "pods"), tool="istioctl", tool_version="1.29.10"),
         # tool=None with unexpected tool_version
-        OperationApply(kind="command", argv=("kubectl", "get", "pods"), tool=None, tool_version="1.29.4"),
+        OperationApply(kind="command", argv=("kubectl", "get", "pods"), tool=None, tool_version="1.29.10"),
         # Empty / invalid argv on command and helm
         OperationApply(kind="command", argv=()),
         OperationApply(kind="command", argv=("   ",)),
@@ -3819,7 +3819,7 @@ def test_executor_tool_validation_fails_closed_without_invoking_resolver_or_runn
         OperationApply(kind="helm", argv=("",)),
         # tool or tool_version set on non-command kinds
         OperationApply(kind="helm", argv=("helm", "list"), tool="istioctl"),
-        OperationApply(kind="helm", argv=("helm", "list"), tool_version="1.29.4"),
+        OperationApply(kind="helm", argv=("helm", "list"), tool_version="1.29.10"),
         OperationApply(
             kind="manifests",
             manifests=({"apiVersion": "v1", "kind": "Namespace", "metadata": {"name": "x"}},),
@@ -3828,10 +3828,10 @@ def test_executor_tool_validation_fails_closed_without_invoking_resolver_or_runn
         OperationApply(
             kind="manifests",
             manifests=({"apiVersion": "v1", "kind": "Namespace", "metadata": {"name": "x"}},),
-            tool_version="1.29.4",
+            tool_version="1.29.10",
         ),
         OperationApply(kind="manifests_from_chart", tool="istioctl"),
-        OperationApply(kind="manifests_from_chart", tool_version="1.29.4"),
+        OperationApply(kind="manifests_from_chart", tool_version="1.29.10"),
     ]
 
     for index, bad_apply in enumerate(invalid_applies):
@@ -3864,7 +3864,7 @@ def test_executor_istioctl_resolution_runtime_failures_return_502(monkeypatch):
             kind="command",
             argv=("istioctl", "install", "-y"),
             tool="istioctl",
-            tool_version="1.29.4",
+            tool_version="1.29.10",
         ),
     )
 
@@ -3877,7 +3877,7 @@ def test_executor_istioctl_resolution_runtime_failures_return_502(monkeypatch):
     assert fail_exc.value.status_code == 502
     assert fail_exc.value.code == "operation_failed"
     assert fail_exc.value.operation_id == "gateway.provider.0"
-    assert "could not obtain istioctl 1.29.4" in fail_exc.value.message
+    assert "could not obtain istioctl 1.29.10" in fail_exc.value.message
     assert runner.calls == []
 
     for bad_return in (None, "", "   ", 123, b"/tmp/istioctl"):
@@ -3933,7 +3933,7 @@ def test_validate_istioctl_version_and_ensure_istioctl_rejects_bad_versions_befo
     http_calls: list[str] = []
     _install_fake_httpx(monkeypatch, lambda url: http_calls.append(url) or b"")
 
-    for valid in ("1.29.4", "1.29.0-alpha.0", "1.29.0-rc1", "1.29.0-beta.1.2"):
+    for valid in ("1.29.10", "1.29.0-alpha.0", "1.29.0-rc1", "1.29.0-beta.1.2"):
         assert validate_istioctl_version(valid) == valid
 
     for invalid in (
@@ -3941,17 +3941,17 @@ def test_validate_istioctl_version_and_ensure_istioctl_rejects_bad_versions_befo
         123,
         "",
         "   ",
-        "v1.29.4",
+        "v1.29.10",
         "1.29",
-        "1.29.4\n",
-        "../1.29.4",
-        "1.29.4/foo",
-        "1.29.4\\foo",
-        "1.29.4?a=1",
-        "1.29.4#frag",
-        "1.29.4%20",
-        "1.29.4-",
-        "1.29.4-rc..1",
+        "1.29.10\n",
+        "../1.29.10",
+        "1.29.10/foo",
+        "1.29.10\\foo",
+        "1.29.10?a=1",
+        "1.29.10#frag",
+        "1.29.10%20",
+        "1.29.10-",
+        "1.29.10-rc..1",
         "1.29." + "0" * 60,
     ):
         with pytest.raises(ValueError, match="invalid istioctl version"):
@@ -3985,7 +3985,7 @@ def test_ensure_istioctl_extracts_single_binary_caches_and_rejects_symlinks(monk
         http_calls: list[str] = []
         _install_fake_httpx(monkeypatch, lambda url, _b=archive_bytes, _c=http_calls: _c.append(url) or _b)
 
-        binary_path = ensure_istioctl("1.29.4")
+        binary_path = ensure_istioctl("1.29.10")
         assert binary_path.is_file()
         assert binary_path.read_bytes() == payload
         assert os.access(binary_path, os.X_OK)
@@ -3993,20 +3993,20 @@ def test_ensure_istioctl_extracts_single_binary_caches_and_rejects_symlinks(monk
         assert len(http_calls) == 1
 
         # Cache hit skips HTTP download.
-        cached_path = ensure_istioctl("1.29.4")
+        cached_path = ensure_istioctl("1.29.10")
         assert cached_path == binary_path
         assert len(http_calls) == 1
 
     # Symlinked binary (broken or valid) and symlinked cache root are rejected.
     sym_cache = tmp_path / "sym-cache"
     monkeypatch.setenv("LENS_CACHE_DIR", str(sym_cache))
-    root = sym_cache / "tools" / "istioctl" / "1.29.4"
+    root = sym_cache / "tools" / "istioctl" / "1.29.10"
     root.mkdir(parents=True)
     target = tmp_path / "outside"
     target.write_text("evil", encoding="utf-8")
     (root / expected_name).symlink_to(target)
     with pytest.raises(RuntimeError, match="symlink"):
-        ensure_istioctl("1.29.4")
+        ensure_istioctl("1.29.10")
 
     sym_root_cache = tmp_path / "sym-root-cache"
     monkeypatch.setenv("LENS_CACHE_DIR", str(sym_root_cache))
@@ -4014,16 +4014,16 @@ def test_ensure_istioctl_extracts_single_binary_caches_and_rejects_symlinks(monk
     parent.mkdir(parents=True)
     outside_dir = tmp_path / "outside-dir"
     outside_dir.mkdir()
-    symlink_root = parent / "1.29.4"
+    symlink_root = parent / "1.29.10"
     symlink_root.symlink_to(outside_dir)
     with pytest.raises(ValueError, match="escapes its root"):
-        ensure_istioctl("1.29.4")
+        ensure_istioctl("1.29.10")
 
     from llm_d_lens.infrastructure.storage import paths as storage_paths
 
     monkeypatch.setattr(storage_paths, "storage_path", lambda *_args: symlink_root)
     with pytest.raises(RuntimeError, match="symlink"):
-        ensure_istioctl("1.29.4")
+        ensure_istioctl("1.29.10")
 
 
 def test_ensure_istioctl_rejects_malicious_and_malformed_archives(monkeypatch, tmp_path):
@@ -4067,8 +4067,8 @@ def test_ensure_istioctl_rejects_malicious_and_malformed_archives(monkeypatch, t
         monkeypatch.setenv("LENS_CACHE_DIR", str(cache_dir))
         _install_fake_httpx(monkeypatch, lambda _url, _b=archive_bytes: _b)
         with pytest.raises((RuntimeError, tarfile.TarError, EOFError)):
-            ensure_istioctl("1.29.4")
-        version_dir = cache_dir / "tools" / "istioctl" / "1.29.4"
+            ensure_istioctl("1.29.10")
+        version_dir = cache_dir / "tools" / "istioctl" / "1.29.10"
         assert not version_dir.exists()
 
     # Truncated compressed stream after valid tar header leaves no binary and no leftover .tmp files.
@@ -4078,8 +4078,8 @@ def test_ensure_istioctl_rejects_malicious_and_malformed_archives(monkeypatch, t
     monkeypatch.setenv("LENS_CACHE_DIR", str(trunc_cache))
     _install_fake_httpx(monkeypatch, lambda _url: truncated_bytes)
     with pytest.raises((RuntimeError, tarfile.TarError, EOFError, OSError)):
-        ensure_istioctl("1.29.4")
-    version_dir = trunc_cache / "tools" / "istioctl" / "1.29.4"
+        ensure_istioctl("1.29.10")
+    version_dir = trunc_cache / "tools" / "istioctl" / "1.29.10"
     if version_dir.exists():
         assert list(version_dir.iterdir()) == []
 
@@ -4110,7 +4110,7 @@ def test_ensure_istioctl_concurrent_downloads_succeed_cleanly(monkeypatch, tmp_p
     _install_fake_httpx(monkeypatch, concurrent_get)
 
     with ThreadPoolExecutor(max_workers=2) as pool:
-        first, second = list(pool.map(ensure_istioctl, ["1.29.4", "1.29.4"]))
+        first, second = list(pool.map(ensure_istioctl, ["1.29.10", "1.29.10"]))
 
     assert first == second
     assert first.is_file()
@@ -4542,7 +4542,7 @@ async def test_execute_user_operation_fails_fast_422_when_cluster_unschedulable(
                 kind="command",
                 argv=("istioctl", "install", "-y"),
                 tool="istioctl",
-                tool_version="1.29.4",
+                tool_version="1.29.10",
             ),
         ),
     ):
