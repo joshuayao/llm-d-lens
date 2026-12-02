@@ -6,6 +6,7 @@ import {
     POST_RUN_TAB_LABELS,
     TTFT_BAR_OPACITY_BY_KEY,
     backendOptionValue,
+    buildForensicsPoolView,
     buildHardwareTopologyModel,
     buildKvOffloadTransferView,
     buildNetworkDataPlaneView,
@@ -4647,4 +4648,41 @@ test('t187: resolveKvTierCapacityDisplay and resolveNodeLocalDiskSummary resolve
     assert.equal(unconfiguredNullDisplay.localStorage.primaryValue, '0 B');
     assert.equal(unconfiguredNullDisplay.localStorage.statusLabel, 'Disabled (0 B)');
     assert.equal(resolveNodeLocalDiskSummary({ per_node: [] }), null);
+});
+
+const MULTI_POOL_FORENSICS = {
+    verdict: { code: 'decode_bound', label: 'Decode Bound', severity: 'critical', pool: { id: 'ns-pd', name: 'pd' } },
+    findings: [{ code: 'stage_dominance', severity: 'critical', pool: 'ns-pd', pool_name: 'pd' }],
+    pools: [
+        { pool: { id: 'ns-agg', name: 'baseline' }, verdict: { code: 'healthy', severity: 'healthy' }, findings: [] },
+        { pool: { id: 'ns-pd', name: 'pd' }, verdict: { code: 'decode_bound', severity: 'critical' }, findings: [{ code: 'x' }], caveat: 'inferred' },
+    ],
+    service_summary: {
+        bottleneck_pool_id: 'ns-pd',
+        reason: 'Pool pd ranks first',
+        attribution: 'namespace_inferred',
+        pools: [{ id: 'ns-agg', request_share_pct: 60 }, { id: 'ns-pd', request_share_pct: 40 }],
+    },
+};
+
+test('buildForensicsPoolView scopes verdict and findings per InferencePool', () => {
+    const service = buildForensicsPoolView(MULTI_POOL_FORENSICS);
+    assert.equal(service.isMultiPool, true);
+    assert.equal(service.bottleneckPoolId, 'ns-pd');
+    assert.equal(service.selectedPool, null);
+    assert.equal(service.verdict.label, 'Decode Bound');
+    assert.equal(service.findings.length, 1);
+
+    const agg = buildForensicsPoolView(MULTI_POOL_FORENSICS, 'ns-agg');
+    assert.equal(agg.selectedPool.name, 'baseline');
+    assert.equal(agg.verdict.code, 'healthy');
+    assert.deepEqual(agg.findings, []);
+    assert.equal(buildForensicsPoolView(MULTI_POOL_FORENSICS, 'ns-pd').caveat, 'inferred');
+
+    // Single-pool and legacy payloads keep the top-level verdict untouched.
+    const single = buildForensicsPoolView({ verdict: { code: 'healthy' }, findings: [] }, 'ns-agg');
+    assert.equal(single.isMultiPool, false);
+    assert.equal(single.selectedPool, null);
+    assert.equal(single.verdict.code, 'healthy');
+    assert.equal(buildForensicsPoolView(undefined).isMultiPool, false);
 });

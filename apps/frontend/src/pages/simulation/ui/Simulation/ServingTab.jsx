@@ -3758,13 +3758,16 @@ export function ServingTab({
                 title="TTFT Stage Decomposition"
                 alerts={sectionAlerts['s-ttft-decomp']}
                 subtitle={(() => {
+                    // Multi-pool Model Services: the top-level decomposition is the bottleneck pool's.
+                    const decompPool = ttftDecomp.pool && typeof ttftDecomp.pool === 'object' ? ttftDecomp.pool : null;
+                    const poolPrefix = decompPool ? `Bottleneck pool ${decompPool.name || decompPool.id} · ` : '';
                     if (ttftDecompView.rows.length === 0) {
-                        return 'EPP Processing / Scheduling + Prefill Queue / Queue Wait + Prefill Execution + API & Routing + KV Transfer (NIXL) + Decode First-Token + Gateway / Residual';
+                        return `${poolPrefix}EPP Processing / Scheduling + Prefill Queue / Queue Wait + Prefill Execution + API & Routing + KV Transfer (NIXL) + Decode First-Token + Gateway / Residual`;
                     }
                     if (ttftDecompView.isLegacyReadOnly) {
-                        return `Legacy read-only stage estimates (${ttftDecompView.barDefs.map((b) => b.label).join(' + ')})`;
+                        return `${poolPrefix}Legacy read-only stage estimates (${ttftDecompView.barDefs.map((b) => b.label).join(' + ')})`;
                     }
-                    return `Exact additive Mean TTFT (${ttftDecompView.barDefs.map((b) => b.label).join(' + ')})`;
+                    return `${poolPrefix}Exact additive Mean TTFT (${ttftDecompView.barDefs.map((b) => b.label).join(' + ')})`;
                 })()}
                 help="Exact additive Mean TTFT decomposition across sequential, non-overlapping wall-clock stages (computed from engine histogram sums divided by request counts), paired with a non-additive per-component marginal quantile reference table."
                 helpFormula={(() => {

@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-import React, { useMemo } from 'react';
+import React, { useMemo, useState } from 'react';
 import { ArrowUpRight, CheckCircle2, Sparkles } from 'lucide-react';
 import { cn } from '../../../../shared/lib/cn';
 import {
@@ -22,11 +22,16 @@ import {
     HelpTooltip,
     Panel,
     SectionLabel,
+    ToggleGroup,
 } from '../../../../shared/ui';
 import {
+    buildForensicsPoolView,
     displayName,
     formatCount,
+    formatMilliseconds,
+    formatNumber,
     formatPostRunTabLabel,
+    formatStageName,
     resolvePostRunTabNavigation,
     verdictBadgeProps,
 } from '../../model/presentation';
@@ -60,18 +65,89 @@ function findingRoleBadge(role) {
     return FINDING_ROLE_BADGES[role.trim().toLowerCase()] || null;
 }
 
-function normalizeFindings(forensics) {
-    const raw = Array.isArray(forensics?.findings) ? forensics.findings : [];
+function normalizeFindings(rawFindings) {
+    const raw = Array.isArray(rawFindings) ? rawFindings : [];
     const order = { critical: 0, crit: 0, high: 0, warning: 1, warn: 1, medium: 1, info: 2, low: 2, healthy: 3, ok: 3 };
     return [...raw].sort(
         (a, b) => (order[String(a?.severity || '').toLowerCase()] ?? 2) - (order[String(b?.severity || '').toLowerCase()] ?? 2),
     );
 }
 
+function ModelServicePoolsPanel({ poolView, poolScope, onSelectPool }) {
+    const options = [
+        { value: '', label: 'Model Service' },
+        ...poolView.rows.map((row) => ({
+            value: String(row.id),
+            label: row.request_share_pct != null ? `${row.name || row.id} · ${formatNumber(row.request_share_pct, '%')}` : (row.name || row.id),
+        })),
+    ];
+    return (
+        <Panel
+            id="b-pools"
+            title="Model Service Pools"
+            tone="subtle"
+            className="scroll-mt-16"
+            help="Each InferencePool behind the route has its own EPP and topology. EPP latency, engine stages, TTFT decomposition and saturation are analyzed per pool; the bottleneck pool ranks first by verdict severity weighted by its request share. Client metrics cover the whole Model Service."
+            helpAlign="start"
+        >
+            <div className="space-y-3">
+                <ToggleGroup options={options} value={poolScope} onChange={onSelectPool} size="xs" />
+                {poolView.reason && <p className="text-sm text-theme-text">{poolView.reason}</p>}
+                <div className="overflow-x-auto">
+                    <table className="w-full text-xs">
+                        <thead>
+                            <tr className="text-left text-theme-muted">
+                                <th className="py-1 pr-3 font-semibold">Pool</th>
+                                <th className="py-1 pr-3 font-semibold">Topology</th>
+                                <th className="py-1 pr-3 text-right font-semibold">Request share</th>
+                                <th className="py-1 pr-3 font-semibold">Verdict</th>
+                                <th className="py-1 pr-3 font-semibold">Dominant TTFT stage</th>
+                                <th className="py-1 pr-3 text-right font-semibold">Pool EPP TTFT (mean)</th>
+                                <th className="py-1 text-right font-semibold">Stage TTFT (mean)</th>
+                            </tr>
+                        </thead>
+                        <tbody>
+                            {poolView.rows.map((row) => {
+                                const badge = verdictBadgeProps({ code: row.verdict_code, label: row.verdict_label, severity: row.severity });
+                                const isPd = row.topology_mode === 'disaggregated';
+                                return (
+                                    <tr key={row.id} className="border-t border-theme-border" data-pool-row={row.id}>
+                                        <td className="py-1.5 pr-3 font-semibold text-theme-text">
+                                            <span className="inline-flex items-center gap-1.5">
+                                                {row.name || row.id}
+                                                {row.id === poolView.bottleneckPoolId && <Badge tone="warning" size="sm">Bottleneck</Badge>}
+                                            </span>
+                                        </td>
+                                        <td className="py-1.5 pr-3">{isPd ? 'P/D' : 'Aggregated'}</td>
+                                        <td className="py-1.5 pr-3 text-right font-mono">{formatNumber(row.request_share_pct, '%')}</td>
+                                        <td className="py-1.5 pr-3"><Badge tone={badge.tone} size="sm">{badge.label}</Badge></td>
+                                        <td className="py-1.5 pr-3">{formatStageName(row.dominant_ttft_stage, 'server_telemetry', { isRoleSeparatedPd: isPd })}</td>
+                                        <td className="py-1.5 pr-3 text-right font-mono">{formatMilliseconds(row.epp_ttft_mean_ms)}</td>
+                                        <td className="py-1.5 text-right font-mono">{formatMilliseconds(row.ttft_stage_mean_ms)}</td>
+                                    </tr>
+                                );
+                            })}
+                        </tbody>
+                    </table>
+                </div>
+                {poolView.caveat && <p className="text-xs text-theme-muted">{poolView.caveat}</p>}
+                {!poolView.caveat && poolView.attribution === 'namespace_inferred' && (
+                    <p className="text-xs text-theme-muted">
+                        Pools were inferred by namespace from an artifact collected before per-pool telemetry; EPP metrics in it are a Model Service aggregate.
+                    </p>
+                )}
+            </div>
+        </Panel>
+    );
+}
+
 export function BottlenecksTab({ telemetry, computing = false, telemetryLoading = false, onSelectTab, onAskAiBottleneck }) {
     const isComputing = Boolean(computing || telemetryLoading);
     const forensics = telemetry?.forensics ?? EMPTY_OBJ;
-    const verdict = forensics.verdict ?? EMPTY_OBJ;
+    const [poolScope, setPoolScope] = useState('');
+    const poolView = useMemo(() => buildForensicsPoolView(forensics, poolScope), [forensics, poolScope]);
+    const verdict = poolView.verdict ?? EMPTY_OBJ;
+    const verdictPool = !poolView.selectedPool && verdict.pool && typeof verdict.pool === 'object' ? verdict.pool : null;
     const serverTelemetry = telemetry?.server_telemetry ?? EMPTY_OBJ;
     const capabilities = telemetry?.capabilities ?? EMPTY_OBJ;
 
@@ -86,7 +162,7 @@ export function BottlenecksTab({ telemetry, computing = false, telemetryLoading 
 
     const verdictBadge = verdictBadgeProps(verdict);
     const verdictRoleBadge = findingRoleBadge(verdict.role);
-    const findings = useMemo(() => normalizeFindings(forensics), [forensics]);
+    const findings = useMemo(() => normalizeFindings(poolView.findings), [poolView.findings]);
 
     const counts = useMemo(() => {
         const next = { critical: 0, warning: 0, info: 0, healthy: 0 };
@@ -110,6 +186,9 @@ export function BottlenecksTab({ telemetry, computing = false, telemetryLoading 
 
     return (
         <div className="space-y-6">
+            {poolView.isMultiPool && !isComputing && (
+                <ModelServicePoolsPanel poolView={poolView} poolScope={poolScope} onSelectPool={setPoolScope} />
+            )}
             {/* Automated Forensics Verdict & Diagnosis Summary Header */}
             <Panel
                 id="b-verdict"
@@ -164,6 +243,16 @@ export function BottlenecksTab({ telemetry, computing = false, telemetryLoading 
                                 {verdictRoleBadge && (
                                     <Badge tone={verdictRoleBadge.tone} size="sm">
                                         {verdictRoleBadge.label}
+                                    </Badge>
+                                )}
+                                {verdictPool && (
+                                    <Badge tone="info" size="sm">
+                                        Bottleneck pool: {verdictPool.name || verdictPool.id}
+                                    </Badge>
+                                )}
+                                {poolView.selectedPool && (
+                                    <Badge tone="info" size="sm">
+                                        Pool: {poolView.selectedPool.name || poolView.selectedPool.id}
                                     </Badge>
                                 )}
                                 {isClientOnly && (
@@ -301,6 +390,11 @@ export function BottlenecksTab({ telemetry, computing = false, telemetryLoading 
                                             {roleBadge && (
                                                 <Badge tone={roleBadge.tone} size="sm">
                                                     {roleBadge.label}
+                                                </Badge>
+                                            )}
+                                            {finding.pool_name && !poolView.selectedPool && (
+                                                <Badge tone="neutral" size="sm">
+                                                    Pool: {finding.pool_name}
                                                 </Badge>
                                             )}
                                             <h4 className="text-sm font-semibold text-theme-text">

@@ -763,6 +763,40 @@ test('BottlenecksTab renders pure Verdict Summary (#b-verdict) and Ranked Bottle
     );
     assert.match(emptyBottlenecksHtml, /id="b-verdict"/);
     assert.match(emptyBottlenecksHtml, /No critical bottlenecks detected/);
+    assert.doesNotMatch(emptyBottlenecksHtml, /Model Service Pools/);
+
+    // Multi-pool Model Service: pool split table, bottleneck pool and per-finding pool badges
+    const multiPoolHtml = renderToStaticMarkup(
+        <BottlenecksTab
+            telemetry={{
+                server_telemetry: { status: 'available' },
+                forensics: {
+                    telemetry_scope: 'full',
+                    verdict: { code: 'decode_bound', label: 'Decode Bound', severity: 'critical', pool: { id: 'ns-pd', name: 'pd-disaggregation' } },
+                    findings: [{ code: 'stage_dominance', title: 'Decode dominates', severity: 'critical', pool: 'ns-pd', pool_name: 'pd-disaggregation' }],
+                    pools: [
+                        { pool: { id: 'ns-agg', name: 'optimized-baseline' }, verdict: { code: 'healthy' }, findings: [] },
+                        { pool: { id: 'ns-pd', name: 'pd-disaggregation' }, verdict: { code: 'decode_bound' }, findings: [] },
+                    ],
+                    service_summary: {
+                        bottleneck_pool_id: 'ns-pd',
+                        reason: 'Pool pd-disaggregation ranks first.',
+                        pools: [
+                            { id: 'ns-agg', name: 'optimized-baseline', topology_mode: 'aggregated', request_share_pct: 57.4, severity: 'healthy', verdict_code: 'healthy' },
+                            { id: 'ns-pd', name: 'pd-disaggregation', topology_mode: 'disaggregated', request_share_pct: 42.6, severity: 'critical', verdict_label: 'Decode Bound', dominant_ttft_stage: 'in_cluster_routing', epp_ttft_mean_ms: 600 },
+                        ],
+                    },
+                },
+            }}
+        />,
+    );
+    assert.match(multiPoolHtml, /id="b-pools"/);
+    assert.match(multiPoolHtml, /Model Service Pools/);
+    assert.match(multiPoolHtml, /optimized-baseline · 57\.40%/);
+    assert.match(multiPoolHtml, /data-pool-row="ns-pd"/);
+    assert.match(multiPoolHtml, /In-Cluster P\/D Routing &amp; Sidecar/);
+    assert.match(multiPoolHtml, /Bottleneck pool: pd-disaggregation/);
+    assert.match(multiPoolHtml, /Pool: pd-disaggregation/);
 
     // Migrated charts render cleanly on ServingTab (#s-saturation, #s-ttft-decomp, #s-cache-turns, #s-routing, #s-pods)
     const servingHtml = renderToStaticMarkup(<ServingTab task={makeRichTask()} telemetry={richTelemetry} />);

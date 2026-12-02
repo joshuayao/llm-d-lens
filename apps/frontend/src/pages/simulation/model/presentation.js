@@ -767,6 +767,27 @@ export function verdictBadgeProps(verdict) {
     return { label, tone };
 }
 
+// A Model Service may route to several InferencePools. forensics.pools holds one analysis per
+// pool and forensics.service_summary the request split and bottleneck ranking. With no pool
+// selected the top-level verdict and findings (bottleneck pool, tagged with pool) are used.
+export function buildForensicsPoolView(forensics, poolId = '') {
+    const summary = forensics && typeof forensics.service_summary === 'object' ? forensics.service_summary : null;
+    const pools = Array.isArray(forensics?.pools) ? forensics.pools.filter((p) => p?.pool?.id) : [];
+    const rows = pools.length >= 2 && Array.isArray(summary?.pools) ? summary.pools.filter((p) => p?.id) : [];
+    const selected = poolId ? pools.find((p) => String(p.pool.id) === String(poolId)) || null : null;
+    return {
+        isMultiPool: rows.length >= 2,
+        rows,
+        bottleneckPoolId: summary?.bottleneck_pool_id ?? null,
+        reason: summary?.reason ?? null,
+        attribution: summary?.attribution ?? null,
+        selectedPool: selected ? selected.pool : null,
+        caveat: selected?.caveat ?? null,
+        verdict: (selected ? selected.verdict : forensics?.verdict) ?? {},
+        findings: (selected ? selected.findings : forensics?.findings) ?? [],
+    };
+}
+
 export function alertSeverityProps(severity) {
     const normalized = String(severity || '').trim().toLowerCase();
     if (['crit', 'critical', 'error', 'danger'].includes(normalized)) return { label: 'Critical', tone: 'danger' };
