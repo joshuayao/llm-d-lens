@@ -8,13 +8,28 @@ FROM ${NODE_IMAGE} AS frontend-deps
 
 WORKDIR /app
 
+ARG NPM_CONFIG_REGISTRY
+
 COPY package.json package-lock.json ./
 COPY docs/site/package.json ./docs/site/package.json
 COPY apps/frontend/package.json ./apps/frontend/package.json
 COPY packages/shared/package.json ./packages/shared/package.json
 
-RUN npm ci --ignore-scripts \
-    && sha256sum /app/package-lock.json > /opt/lens-frontend-deps.sha256
+RUN --mount=type=secret,id=npm_config_registry set -eu; \
+    if [ -s /run/secrets/npm_config_registry ]; then \
+        NPM_CONFIG_REGISTRY="$(tr -d '\r\n' < /run/secrets/npm_config_registry)"; \
+        export NPM_CONFIG_REGISTRY; \
+    elif [ -n "${NPM_CONFIG_REGISTRY:-}" ]; then \
+        if printf '%s' "${NPM_CONFIG_REGISTRY}" | grep -Eq '://[^/@]*@'; then \
+            echo "ERROR: NPM_CONFIG_REGISTRY build-arg must not contain URL credentials; use BuildKit secret 'npm_config_registry'." >&2; \
+            exit 1; \
+        fi; \
+    fi; \
+    if [ -z "${NPM_CONFIG_REGISTRY:-}" ]; then unset NPM_CONFIG_REGISTRY; fi; \
+    npm_cache="$(mktemp -d /tmp/lens-npm-cache.XXXXXX)"; \
+    trap 'rm -rf -- "${npm_cache}"' EXIT; \
+    NPM_CONFIG_CACHE="${npm_cache}" npm ci --ignore-scripts; \
+    sha256sum /app/package-lock.json > /opt/lens-frontend-deps.sha256
 
 # ------------------------------------------------------------------------------
 # Stage 2: frontend-build — Production SPA bundle for the prod image
@@ -72,7 +87,10 @@ ARG KUBECTL_VERSION=v1.36.0
 ARG HELM_VERSION=v3.17.3
 ARG INCLUDE_EMBEDDED_DB=auto
 
-RUN set -eux; \
+RUN set -eu; \
+    if [[ -z "${http_proxy:-}" && -n "${HTTP_PROXY:-}" ]]; then export http_proxy="${HTTP_PROXY}"; fi; \
+    if [[ -z "${https_proxy:-}" && -n "${HTTPS_PROXY:-}" ]]; then export https_proxy="${HTTPS_PROXY}"; fi; \
+    if [[ -z "${no_proxy:-}" && -n "${NO_PROXY:-}" ]]; then export no_proxy="${NO_PROXY}"; fi; \
     arch="${TARGETARCH:-$(dpkg --print-architecture)}"; \
     apt-get update; \
     apt-get install -y --no-install-recommends \
@@ -95,8 +113,31 @@ RUN set -eux; \
     install -m 0755 "/tmp/linux-${arch}/helm" /usr/local/bin/helm; \
     rm -rf /tmp/helm.tar.gz /tmp/helm.tar.gz.sha256 "/tmp/linux-${arch}"
 
-RUN python -m venv /opt/lens-venv \
-    && /opt/lens-venv/bin/python -m pip install --no-cache-dir --upgrade \
+ARG PIP_INDEX_URL
+ARG PIP_EXTRA_INDEX_URL
+ARG NVIDIA_PIP_INDEX_URL
+
+RUN --mount=type=secret,id=pip_index_url \
+    --mount=type=secret,id=pip_extra_index_url \
+    set -eu; \
+    if [[ -s /run/secrets/pip_index_url ]]; then \
+        PIP_INDEX_URL="$(tr -d '\r\n' < /run/secrets/pip_index_url)"; \
+        export PIP_INDEX_URL; \
+    elif [[ -n "${PIP_INDEX_URL:-}" && "${PIP_INDEX_URL}" =~ ://[^/@]*@ ]]; then \
+        echo "ERROR: PIP_INDEX_URL build-arg must not contain URL credentials; use BuildKit secret 'pip_index_url'." >&2; \
+        exit 1; \
+    fi; \
+    [[ -n "${PIP_INDEX_URL:-}" ]] || unset PIP_INDEX_URL; \
+    if [[ -s /run/secrets/pip_extra_index_url ]]; then \
+        PIP_EXTRA_INDEX_URL="$(tr -d '\r\n' < /run/secrets/pip_extra_index_url)"; \
+        export PIP_EXTRA_INDEX_URL; \
+    elif [[ -n "${PIP_EXTRA_INDEX_URL:-}" && "${PIP_EXTRA_INDEX_URL}" =~ ://[^/@]*@ ]]; then \
+        echo "ERROR: PIP_EXTRA_INDEX_URL build-arg must not contain URL credentials; use BuildKit secret 'pip_extra_index_url'." >&2; \
+        exit 1; \
+    fi; \
+    [[ -n "${PIP_EXTRA_INDEX_URL:-}" ]] || unset PIP_EXTRA_INDEX_URL; \
+    python -m venv /opt/lens-venv; \
+    /opt/lens-venv/bin/python -m pip install --no-cache-dir --retries 10 --timeout 120 --upgrade \
         "pip>=24" \
         "setuptools>=69" \
         "wheel>=0.43"
@@ -112,7 +153,34 @@ ENV PATH="/opt/lens-venv/bin:$PATH" \
 COPY apps/backend/pyproject.toml ./apps/backend/pyproject.toml
 COPY apps/lens/pyproject.toml apps/lens/README.md ./apps/lens/
 
-RUN set -eux; \
+RUN --mount=type=secret,id=pip_index_url \
+    --mount=type=secret,id=pip_extra_index_url \
+    --mount=type=secret,id=nvidia_pip_index_url \
+    set -eu; \
+    if [[ -s /run/secrets/pip_index_url ]]; then \
+        PIP_INDEX_URL="$(tr -d '\r\n' < /run/secrets/pip_index_url)"; \
+        export PIP_INDEX_URL; \
+    elif [[ -n "${PIP_INDEX_URL:-}" && "${PIP_INDEX_URL}" =~ ://[^/@]*@ ]]; then \
+        echo "ERROR: PIP_INDEX_URL build-arg must not contain URL credentials; use BuildKit secret 'pip_index_url'." >&2; \
+        exit 1; \
+    fi; \
+    [[ -n "${PIP_INDEX_URL:-}" ]] || unset PIP_INDEX_URL; \
+    if [[ -s /run/secrets/pip_extra_index_url ]]; then \
+        PIP_EXTRA_INDEX_URL="$(tr -d '\r\n' < /run/secrets/pip_extra_index_url)"; \
+        export PIP_EXTRA_INDEX_URL; \
+    elif [[ -n "${PIP_EXTRA_INDEX_URL:-}" && "${PIP_EXTRA_INDEX_URL}" =~ ://[^/@]*@ ]]; then \
+        echo "ERROR: PIP_EXTRA_INDEX_URL build-arg must not contain URL credentials; use BuildKit secret 'pip_extra_index_url'." >&2; \
+        exit 1; \
+    fi; \
+    [[ -n "${PIP_EXTRA_INDEX_URL:-}" ]] || unset PIP_EXTRA_INDEX_URL; \
+    if [[ -s /run/secrets/nvidia_pip_index_url ]]; then \
+        NVIDIA_PIP_INDEX_URL="$(tr -d '\r\n' < /run/secrets/nvidia_pip_index_url)"; \
+        export NVIDIA_PIP_INDEX_URL; \
+    elif [[ -n "${NVIDIA_PIP_INDEX_URL:-}" && "${NVIDIA_PIP_INDEX_URL}" =~ ://[^/@]*@ ]]; then \
+        echo "ERROR: NVIDIA_PIP_INDEX_URL build-arg must not contain URL credentials; use BuildKit secret 'nvidia_pip_index_url'." >&2; \
+        exit 1; \
+    fi; \
+    [[ -n "${NVIDIA_PIP_INDEX_URL:-}" ]] || unset NVIDIA_PIP_INDEX_URL; \
     arch="${TARGETARCH:-$(dpkg --print-architecture)}"; \
     mkdir -p /app/apps/backend/src/llm_d_lens /app/apps/lens/lens; \
     touch /app/apps/backend/src/llm_d_lens/__init__.py /app/apps/lens/lens/__init__.py; \
@@ -128,9 +196,34 @@ RUN set -eux; \
         0|false|no) backend_spec="/app/apps/backend[ldap]" ;; \
         *) echo "Unsupported INCLUDE_EMBEDDED_DB=${INCLUDE_EMBEDDED_DB}" >&2; exit 1 ;; \
     esac; \
-    /opt/lens-venv/bin/python -m pip install --no-cache-dir \
+    wheel_dir="$(mktemp -d /tmp/nvidia-wheels.XXXXXX)"; \
+    trap 'rm -rf "${wheel_dir}"' EXIT; \
+    aisimulate_req="$(/opt/lens-venv/bin/python -c 'import pathlib, re, sys, tomllib; deps = tomllib.loads(pathlib.Path("/app/apps/backend/pyproject.toml").read_text(encoding="utf-8")).get("project", {}).get("dependencies", []); m = [d.strip() for d in deps if isinstance(d, str) and re.match(r"^\s*aisimulate(?=$|[\s\[<>=!~;@])", d, re.IGNORECASE)]; sys.exit(f"Expected <=1 aisimulate dep, got {len(m)}") if len(m) > 1 else None; req = m[0] if m else ""; sys.exit("Invalid aisimulate dep") if req.startswith("-") or any(c in req for c in ("\n", "\r", "\0")) else print(req)')"; \
+    pip_find_args=(); \
+    if [[ -n "${aisimulate_req}" ]]; then \
+        nvidia_index="${NVIDIA_PIP_INDEX_URL:-https://pypi.nvidia.com}"; \
+        ( \
+            unset PIP_EXTRA_INDEX_URL; \
+            export PIP_INDEX_URL="${nvidia_index}"; \
+            exec /opt/lens-venv/bin/python -m pip download \
+                --no-cache-dir \
+                --retries 10 \
+                --timeout 120 \
+                --no-deps \
+                --only-binary=aisimulate \
+                --dest "${wheel_dir}" \
+                -- "${aisimulate_req}"; \
+        ); \
+        pip_find_args=(--find-links "${wheel_dir}" --only-binary=aisimulate); \
+    fi; \
+    /opt/lens-venv/bin/python -m pip install \
+        --no-cache-dir \
+        --retries 10 \
+        --timeout 120 \
+        "${pip_find_args[@]}" \
         -e "${backend_spec}" \
         -e /app/apps/lens; \
+    /opt/lens-venv/bin/python -m pip check; \
     sha256sum /app/apps/backend/pyproject.toml /app/apps/lens/pyproject.toml > /opt/lens-python-deps.sha256
 
 # ------------------------------------------------------------------------------
@@ -142,15 +235,36 @@ WORKDIR /app
 
 ARG LENS_UID=1000
 ARG LENS_GID=1000
+ARG PIP_INDEX_URL
+ARG PIP_EXTRA_INDEX_URL
 
-RUN /opt/lens-venv/bin/python -m pip install --no-cache-dir \
+RUN --mount=type=secret,id=pip_index_url \
+    --mount=type=secret,id=pip_extra_index_url \
+    set -eu; \
+    if [[ -s /run/secrets/pip_index_url ]]; then \
+        PIP_INDEX_URL="$(tr -d '\r\n' < /run/secrets/pip_index_url)"; \
+        export PIP_INDEX_URL; \
+    elif [[ -n "${PIP_INDEX_URL:-}" && "${PIP_INDEX_URL}" =~ ://[^/@]*@ ]]; then \
+        echo "ERROR: PIP_INDEX_URL build-arg must not contain URL credentials; use BuildKit secret 'pip_index_url'." >&2; \
+        exit 1; \
+    fi; \
+    [[ -n "${PIP_INDEX_URL:-}" ]] || unset PIP_INDEX_URL; \
+    if [[ -s /run/secrets/pip_extra_index_url ]]; then \
+        PIP_EXTRA_INDEX_URL="$(tr -d '\r\n' < /run/secrets/pip_extra_index_url)"; \
+        export PIP_EXTRA_INDEX_URL; \
+    elif [[ -n "${PIP_EXTRA_INDEX_URL:-}" && "${PIP_EXTRA_INDEX_URL}" =~ ://[^/@]*@ ]]; then \
+        echo "ERROR: PIP_EXTRA_INDEX_URL build-arg must not contain URL credentials; use BuildKit secret 'pip_extra_index_url'." >&2; \
+        exit 1; \
+    fi; \
+    [[ -n "${PIP_EXTRA_INDEX_URL:-}" ]] || unset PIP_EXTRA_INDEX_URL; \
+    /opt/lens-venv/bin/python -m pip install --no-cache-dir --retries 10 --timeout 120 \
         "watchfiles>=0.24,<2" \
         -e "/app/apps/backend[dev]" \
         -e "/app/apps/lens[dev]"
 
 COPY deploy/docker-entrypoint.sh ./deploy/docker-entrypoint.sh
 
-RUN set -eux; \
+RUN set -eu; \
     chmod 0755 /app/deploy/docker-entrypoint.sh; \
     if ! getent group "${LENS_GID}" >/dev/null 2>&1; then \
         groupadd -g "${LENS_GID}" lens; \
@@ -186,8 +300,8 @@ COPY --from=frontend-build /app/apps/frontend/dist ./apps/frontend/dist
 COPY hack/run-backend.sh hack/storage-env.sh hack/generate-self-signed-cert.sh ./hack/
 COPY deploy/docker-entrypoint.sh ./deploy/docker-entrypoint.sh
 
-RUN set -eux; \
-    /opt/lens-venv/bin/python -m pip install --no-cache-dir --no-deps --no-build-isolation \
+RUN set -eu; \
+    /opt/lens-venv/bin/python -m pip install --no-cache-dir --retries 10 --timeout 120 --no-deps --no-build-isolation \
         -e /app/apps/backend \
         -e /app/apps/lens; \
     chmod 0755 \

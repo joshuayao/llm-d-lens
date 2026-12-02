@@ -366,11 +366,11 @@ Compose project name (`COMPOSE_PROJECT_NAME`) defaults to `lens` for `$HOME/llm-
 `apps/backend/src/llm_d_lens/auth/bootstrap.py:58-70` writes the generated first-run admin password to `<LENS_DATA_DIR>/credentials/initial_admin.txt` with mode `0600` (and deletes it once the password is changed). The startup banner logs only the file path, never the password. Because `/var/lib/lens` lives in a Docker named volume, `lensctl start` prints:
 
 ```text
-[lens] Initial administrator credentials are stored in /var/lib/lens/credentials/initial_admin.txt (mode 0600).
-[lens] View once with: /path/to/lensctl admin-credentials
+[lensctl] Initial administrator credentials are stored inside container lens-app-1 (service 'app') at /var/lib/lens/credentials/initial_admin.txt (mode 0600).
+[lensctl] View once with: /path/to/lensctl admin-credentials
 ```
 
-`lensctl admin-credentials` executes `docker compose exec -T app cat /var/lib/lens/credentials/initial_admin.txt` directly to the operator's terminal without copying secrets to world-readable host files or container logs.
+In `dev` mode, it prints the `backend` container instead (e.g., `lens-backend-1 (service 'backend')`). `lensctl admin-credentials` executes `docker compose exec -T app cat /var/lib/lens/credentials/initial_admin.txt` (or `backend` in `dev` mode) directly to the operator's terminal without copying secrets to world-readable host files or container logs.
 
 ### 4.3 Database Bootstrap and Schema Migration Contract (Critical Boot Path)
 

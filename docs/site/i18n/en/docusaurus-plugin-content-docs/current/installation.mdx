@@ -79,7 +79,7 @@ When auto-HTTPS is enabled with a self-signed certificate, the Docker installer 
 
 ### Initial credentials, lifecycle, and Kubernetes connectivity
 
-- **Initial admin credentials**: `initial_admin.txt` (mode `0600`) lives inside the `lens_data` volume. View it once with:
+- **Initial admin credentials**: `/var/lib/lens/credentials/initial_admin.txt` (mode `0600`) lives inside the `app` container (`default` mode) or `backend` container (`dev` mode) (mounted from the `lens_data` volume), not on the host filesystem. View it once with:
   ```bash
   "$HOME/llm-d-lens/lensctl" admin-credentials
   ```

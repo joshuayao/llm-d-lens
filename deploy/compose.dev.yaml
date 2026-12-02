@@ -8,9 +8,16 @@ services:
       args:
         LENS_UID: ${LENS_UID:-1000}
         LENS_GID: ${LENS_GID:-1000}
-        HTTP_PROXY: ${HTTP_PROXY:-}
-        HTTPS_PROXY: ${HTTPS_PROXY:-}
-        NO_PROXY: ${NO_PROXY:-}
+        HTTP_PROXY:
+        HTTPS_PROXY:
+        NO_PROXY:
+        http_proxy:
+        https_proxy:
+        no_proxy:
+      secrets:
+        - pip_index_url
+        - pip_extra_index_url
+        - nvidia_pip_index_url
     init: true
     stop_grace_period: 30s
     restart: unless-stopped
@@ -79,9 +86,14 @@ services:
       args:
         LENS_UID: ${LENS_UID:-1000}
         LENS_GID: ${LENS_GID:-1000}
-        HTTP_PROXY: ${HTTP_PROXY:-}
-        HTTPS_PROXY: ${HTTPS_PROXY:-}
-        NO_PROXY: ${NO_PROXY:-}
+        HTTP_PROXY:
+        HTTPS_PROXY:
+        NO_PROXY:
+        http_proxy:
+        https_proxy:
+        no_proxy:
+      secrets:
+        - npm_config_registry
     init: true
     stop_grace_period: 30s
     restart: unless-stopped
@@ -127,3 +139,13 @@ services:
       - "${LENS_SOURCE_DIR:-..}/tsconfig.base.json:/app/tsconfig.base.json:ro"
       - "${LENS_SOURCE_DIR:-..}/eslint.config.js:/app/eslint.config.js:ro"
       - lens_certs:/etc/lens/certs:ro
+
+secrets:
+  pip_index_url:
+    environment: PIP_INDEX_URL
+  pip_extra_index_url:
+    environment: PIP_EXTRA_INDEX_URL
+  nvidia_pip_index_url:
+    environment: NVIDIA_PIP_INDEX_URL
+  npm_config_registry:
+    environment: NPM_CONFIG_REGISTRY

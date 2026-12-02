@@ -274,7 +274,7 @@ Written into `$INSTALL_DIR` by `scripts/LensInstaller-Docker.sh`:
 | `lensctl rebuild [svc]` | Rebuild `backend` and/or `frontend` dev images with cached layers (`dev` mode). |
 | `lensctl uninstall [flags]` | Stop/remove containers and network; `--keep-data`/`--keep-db` (default) vs `--purge`/`--purge-db`, `--remove-images`, `-y`/`--yes`. |
 | `lensctl doctor` | Run Docker, Compose v2, architecture, port, volume, TLS, DB, kubeconfig, and WSL2 `/mnt/` diagnostics. |
-| `lensctl admin-credentials` | Print `/var/lib/lens/credentials/initial_admin.txt` (mode `0600`) from the container if still present. |
+| `lensctl admin-credentials` | Print `/var/lib/lens/credentials/initial_admin.txt` (mode `0600`) from inside the `app` container (`default` mode) or `backend` container (`dev` mode) (mounted from `lens_data`, not on the host filesystem), if still present. |
 | `lensctl kubeconfig sync` | Flatten host `$KUBECONFIG` and stream into `/var/lib/lens/kube/config` (mode `0600` in `lens_data`). |
 | `lensctl kubeconfig export [--rewrite-localhost]` | Print a flattened (and optionally rewritten) kubeconfig to stdout for pasting/uploading into the Web UI. |
 

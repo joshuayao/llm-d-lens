@@ -82,7 +82,17 @@ function makeTempDir(t, prefix = 'lens-docker-test-') {
   return dir;
 }
 
-function createMockBin(root, { dockerLogPath, imageExists = true, certsExist = true, repoDigest = 'ghcr.io/llm-d-incubation/llm-d-lens@sha256:deadbeef' } = {}) {
+function createMockBin(
+  root,
+  {
+    dockerLogPath,
+    imageExists = true,
+    certsExist = true,
+    repoDigest = 'ghcr.io/llm-d-incubation/llm-d-lens@sha256:deadbeef',
+    containerName = '/lens-app-1',
+    initialAdminExists = true,
+  } = {},
+) {
   const binDir = join(root, 'mock-bin');
   mkdirSync(binDir, { recursive: true });
 
@@ -112,6 +122,12 @@ if [[ "\${1:-}" == "image" && "\${2:-}" == "inspect" ]]; then
 fi
 
 if [[ "\${1:-}" == "inspect" ]]; then
+  if [[ "$*" == *"{{.Name}}"* ]]; then
+    if [[ -n "${containerName}" ]]; then
+      echo "${containerName}"
+    fi
+    exit 0
+  fi
   if [[ -n "${repoDigest}" ]]; then
     echo "${repoDigest}"
   fi
@@ -157,7 +173,7 @@ if [[ "\${1:-}" == "compose" ]]; then
     exec)
       shift
       if [[ "$*" == *"initial_admin.txt"* && "$*" == *"test -f"* ]]; then
-        exit 0
+        exit ${initialAdminExists ? '0' : '1'}
       fi
       if [[ "$*" == *"cat /var/lib/lens/credentials/initial_admin.txt"* ]]; then
         echo "username: admin"
@@ -916,4 +932,317 @@ test('expand_tilde and lensctl abs_path handle ~, ~/, subpaths, spaces, and ~use
     `${fakeHome}/my dir/sub file`,
     join(root, '~user/a'),
   ]);
+});
+
+test('build-time proxy and mirror forwarding works cleanly without secret leakage', t => {
+  const root = makeTempDir(t);
+  const srcDir = join(root, 'repo');
+  const installDir = join(root, 'lens-proxy-dev');
+  const dockerLog = join(root, 'docker.log');
+  const binDir = createMockBin(root, { dockerLogPath: dockerLog });
+
+  mkdirSync(join(srcDir, 'apps/backend'), { recursive: true });
+  mkdirSync(join(srcDir, 'apps/lens'), { recursive: true });
+  mkdirSync(join(srcDir, 'deploy'), { recursive: true });
+  writeFileSync(join(srcDir, 'package.json'), '{}\n');
+  writeFileSync(join(srcDir, 'apps/backend/pyproject.toml'), '[project]\nname="b"\n');
+  writeFileSync(join(srcDir, 'apps/lens/pyproject.toml'), '[project]\nname="l"\n');
+  copyFileSync(resolve('deploy/compose.yaml'), join(srcDir, 'deploy/compose.yaml'));
+  copyFileSync(resolve('deploy/compose.dev.yaml'), join(srcDir, 'deploy/compose.dev.yaml'));
+
+  const secretProxy = 'http://proxyuser:supersecretpass@proxy.example.internal:8080';
+  const env = {
+    ...process.env,
+    PATH: `${binDir}:${process.env.PATH}`,
+    HOME: root,
+    QUIET_LOGO: '1',
+    HTTP_PROXY: secretProxy,
+    HTTPS_PROXY: secretProxy,
+    NO_PROXY: 'localhost,127.0.0.1',
+    http_proxy: secretProxy,
+    https_proxy: secretProxy,
+    no_proxy: 'localhost,127.0.0.1',
+    PIP_INDEX_URL: 'https://pipuser:pipsecret@pypi.example.internal/simple',
+    NVIDIA_PIP_INDEX_URL: 'https://nvuser:nvsecret@nvidia.example.internal/simple',
+    NPM_CONFIG_REGISTRY: 'https://npmuser:npmsecret@npm.example.internal/',
+  };
+
+  const installRes = spawnSync(
+    'bash',
+    [
+      INSTALLER_PATH,
+      '--mode', 'dev',
+      '--silent',
+      '--no-start',
+      '--no-https',
+      '--source-dir', srcDir,
+      '--install-dir', installDir,
+    ],
+    { encoding: 'utf8', env },
+  );
+  assert.equal(installRes.status, 0, `${installRes.stdout}\n${installRes.stderr}`);
+
+  const combinedLogs = `${installRes.stdout}\n${installRes.stderr}`;
+  assert.equal(combinedLogs.includes('supersecretpass'), false, 'installer logs must never print proxy password');
+  assert.equal(combinedLogs.includes('pipsecret'), false, 'installer logs must never print pip mirror password');
+  assert.equal(combinedLogs.includes('nvsecret'), false, 'installer logs must never print NVIDIA mirror password');
+  assert.equal(combinedLogs.includes('npmsecret'), false, 'installer logs must never print npm registry password');
+
+  const envPath = join(installDir, '.env');
+  assert.equal(statSync(envPath).mode & 0o777, 0o600, '.env must have mode 0600');
+  const envContent = readFileSync(envPath, 'utf8');
+  assert.match(envContent, /^HTTP_PROXY=/m);
+  assert.match(envContent, /^http_proxy=/m);
+  assert.equal(envContent.includes('PIP_INDEX_URL='), false, 'build-time mirror URLs must not be persisted into .env');
+  assert.equal(envContent.includes('NVIDIA_PIP_INDEX_URL='), false);
+  assert.equal(envContent.includes('NPM_CONFIG_REGISTRY='), false);
+
+  // Control characters / newlines in proxy variables must be rejected.
+  const badProxyRes = spawnSync(
+    'bash',
+    [INSTALLER_PATH, '--silent', '--no-start', '--install-dir', join(root, 'bad-proxy'), '--pull', 'never'],
+    { encoding: 'utf8', env: { ...env, HTTP_PROXY: 'http://bad\nINJECTED=1' } },
+  );
+  assert.notEqual(badProxyRes.status, 0);
+  assert.match(badProxyRes.stderr, /HTTP_PROXY.*newline/);
+
+  // lensctl rebuild preserves explicit caller proxy overrides over .env values and keeps .env fallbacks.
+  const ctlPath = join(installDir, 'lensctl');
+  const overrideProxy = 'http://override:9090';
+  writeFileSync(
+    join(binDir, 'docker'),
+    `#!/usr/bin/env bash
+if [[ "\${1:-}" == "compose" ]]; then
+  printf 'ENV:%s|%s|%s\n' "\${HTTP_PROXY:-}" "\${https_proxy:-}" "\${PIP_INDEX_URL:-}" > "${join(root, 'rebuild-env.txt')}"
+fi
+exit 0
+`,
+  );
+  chmodSync(join(binDir, 'docker'), 0o755);
+  execFileSync('bash', [ctlPath, 'rebuild', 'backend'], {
+    encoding: 'utf8',
+    env: { ...env, HTTP_PROXY: overrideProxy, https_proxy: '' },
+  });
+  const rebuildEnv = readFileSync(join(root, 'rebuild-env.txt'), 'utf8').trim();
+  assert.equal(rebuildEnv, `ENV:${overrideProxy}|${secretProxy}|https://pipuser:pipsecret@pypi.example.internal/simple`);
+
+  // Non-proxied host (all 6 proxy vars unset) succeeds cleanly and writes no proxy lines to .env.
+  const noProxyDir = join(root, 'lens-noproxy');
+  const noProxyEnv = { ...env };
+  for (const k of [
+    'HTTP_PROXY', 'HTTPS_PROXY', 'NO_PROXY',
+    'http_proxy', 'https_proxy', 'no_proxy',
+    'PIP_INDEX_URL', 'PIP_EXTRA_INDEX_URL', 'NVIDIA_PIP_INDEX_URL', 'NPM_CONFIG_REGISTRY',
+  ]) {
+    delete noProxyEnv[k];
+  }
+  const noProxyRes = spawnSync(
+    'bash',
+    [INSTALLER_PATH, '--silent', '--no-start', '--no-https', '--install-dir', noProxyDir, '--pull', 'never'],
+    { encoding: 'utf8', env: noProxyEnv },
+  );
+  assert.equal(noProxyRes.status, 0, `${noProxyRes.stdout}\n${noProxyRes.stderr}`);
+  const noProxyEnvFile = readFileSync(join(noProxyDir, '.env'), 'utf8');
+  assert.equal(/^(HTTP_PROXY|HTTPS_PROXY|NO_PROXY|http_proxy|https_proxy|no_proxy)=/m.test(noProxyEnvFile), false);
+
+  // Dockerfile contract: no proxy ARG declarations (BuildKit predefined), no ENV proxy/mirror leaks, no set -x,
+  // BuildKit secret mounts + credentialed build-arg guard, ephemeral npm cache, and env-based NVIDIA wheel download.
+  const dockerfile = readFileSync(resolve('deploy/Dockerfile'), 'utf8');
+  assert.equal(/^\s*ARG\s+(HTTP_PROXY|HTTPS_PROXY|NO_PROXY|http_proxy|https_proxy|no_proxy)\b/m.test(dockerfile), false);
+  assert.equal(/^\s*ENV\s+[^\n]*(HTTP_PROXY|HTTPS_PROXY|NO_PROXY|http_proxy|https_proxy|no_proxy|PIP_INDEX_URL|PIP_EXTRA_INDEX_URL|NVIDIA_PIP_INDEX_URL|NPM_CONFIG_REGISTRY)\b/m.test(dockerfile), false);
+  assert.equal(dockerfile.includes('set -eux'), false, 'deploy/Dockerfile must not enable set -x tracing that could leak URLs');
+  assert.match(dockerfile, /--mount=type=secret,id=pip_index_url/);
+  assert.match(dockerfile, /--mount=type=secret,id=nvidia_pip_index_url/);
+  assert.match(dockerfile, /--mount=type=secret,id=npm_config_registry/);
+  assert.match(dockerfile, /NPM_CONFIG_CACHE=/);
+  assert.match(dockerfile, /unset PIP_EXTRA_INDEX_URL/);
+  assert.match(dockerfile, /--only-binary=aisimulate/);
+  assert.match(dockerfile, /tomllib/);
+
+  // compose.dev.yaml contract: forwards both case proxy args and optional BuildKit secret mirrors without empty defaults.
+  const composeDev = readFileSync(resolve('deploy/compose.dev.yaml'), 'utf8');
+  for (const key of ['HTTP_PROXY:', 'HTTPS_PROXY:', 'NO_PROXY:', 'http_proxy:', 'https_proxy:', 'no_proxy:', 'pip_index_url', 'pip_extra_index_url', 'nvidia_pip_index_url', 'npm_config_registry']) {
+    assert.equal(composeDev.includes(key), true, `deploy/compose.dev.yaml must forward ${key}`);
+  }
+});
+
+test('lensctl start and admin-credentials report container-qualified initial_admin.txt paths in default and dev modes', t => {
+  const root = makeTempDir(t);
+  const defaultDir = join(root, 'lens-default');
+  const dockerLog = join(root, 'docker.log');
+
+  // 1. Default mode (service 'app') with resolved container name.
+  const binDefaultNamed = createMockBin(join(root, 'bin-default-named'), {
+    dockerLogPath: dockerLog,
+    containerName: '/lens-default-app-1',
+    initialAdminExists: true,
+  });
+  const envDefaultNamed = { ...process.env, PATH: `${binDefaultNamed}:${process.env.PATH}`, HOME: root, QUIET_LOGO: '1' };
+  const installDefault = spawnSync(
+    'bash',
+    [INSTALLER_PATH, '--mode', 'default', '--silent', '--no-start', '--no-https', '--install-dir', defaultDir, '--pull', 'never'],
+    { encoding: 'utf8', env: envDefaultNamed },
+  );
+  assert.equal(installDefault.status, 0, `${installDefault.stdout}\n${installDefault.stderr}`);
+
+  const startDefaultNamed = execFileSync('bash', [join(defaultDir, 'lensctl'), 'start'], { encoding: 'utf8', env: envDefaultNamed });
+  assert.match(
+    startDefaultNamed,
+    /Initial administrator credentials are stored inside container lens-default-app-1 \(service 'app'\) at \/var\/lib\/lens\/credentials\/initial_admin\.txt \(mode 0600\)\./,
+  );
+
+  // Default mode with empty and invalid docker inspect fallback.
+  for (const [label, badName] of [['empty', ''], ['invalid', 'bad/name@invalid']]) {
+    const binFallback = createMockBin(join(root, `bin-default-${label}`), {
+      dockerLogPath: dockerLog,
+      containerName: badName,
+      initialAdminExists: true,
+    });
+    const envFallback = { ...process.env, PATH: `${binFallback}:${process.env.PATH}`, HOME: root, QUIET_LOGO: '1' };
+    const startFallback = execFileSync('bash', [join(defaultDir, 'lensctl'), 'start'], { encoding: 'utf8', env: envFallback });
+    assert.match(
+      startFallback,
+      /Initial administrator credentials are stored inside the 'app' container at \/var\/lib\/lens\/credentials\/initial_admin\.txt \(mode 0600\)\./,
+    );
+  }
+
+  // admin-credentials when initial_admin.txt is absent: resolved name and empty fallback.
+  const binAbsentNamed = createMockBin(join(root, 'bin-absent-named'), {
+    dockerLogPath: dockerLog,
+    containerName: '/lens-default-app-1',
+    initialAdminExists: false,
+  });
+  const absentNamed = execFileSync(
+    'bash',
+    [join(defaultDir, 'lensctl'), 'admin-credentials'],
+    { encoding: 'utf8', env: { ...process.env, PATH: `${binAbsentNamed}:${process.env.PATH}`, HOME: root, QUIET_LOGO: '1' } },
+  );
+  assert.match(
+    absentNamed,
+    /Initial admin credentials file is not present inside container lens-default-app-1 \(service 'app'\) at \/var\/lib\/lens\/credentials\/initial_admin\.txt/,
+  );
+
+  const binAbsentEmpty = createMockBin(join(root, 'bin-absent-empty'), {
+    dockerLogPath: dockerLog,
+    containerName: '',
+    initialAdminExists: false,
+  });
+  const absentEmpty = execFileSync(
+    'bash',
+    [join(defaultDir, 'lensctl'), 'admin-credentials'],
+    { encoding: 'utf8', env: { ...process.env, PATH: `${binAbsentEmpty}:${process.env.PATH}`, HOME: root, QUIET_LOGO: '1' } },
+  );
+  assert.match(
+    absentEmpty,
+    /Initial admin credentials file is not present inside the 'app' container at \/var\/lib\/lens\/credentials\/initial_admin\.txt/,
+  );
+
+  // 2. Dev mode (service 'backend') with resolved container name and empty/invalid fallback.
+  const srcDir = join(root, 'repo');
+  const devDir = join(root, 'lens-dev');
+  mkdirSync(join(srcDir, 'apps/backend'), { recursive: true });
+  mkdirSync(join(srcDir, 'apps/lens'), { recursive: true });
+  mkdirSync(join(srcDir, 'deploy'), { recursive: true });
+  writeFileSync(join(srcDir, 'package.json'), '{}\n');
+  writeFileSync(join(srcDir, 'apps/backend/pyproject.toml'), '[project]\nname="b"\n');
+  writeFileSync(join(srcDir, 'apps/lens/pyproject.toml'), '[project]\nname="l"\n');
+  copyFileSync(resolve('deploy/compose.yaml'), join(srcDir, 'deploy/compose.yaml'));
+  copyFileSync(resolve('deploy/compose.dev.yaml'), join(srcDir, 'deploy/compose.dev.yaml'));
+
+  const binDevNamed = createMockBin(join(root, 'bin-dev-named'), {
+    dockerLogPath: dockerLog,
+    containerName: '/lens-dev-backend-1',
+    initialAdminExists: true,
+  });
+  const envDevNamed = { ...process.env, PATH: `${binDevNamed}:${process.env.PATH}`, HOME: root, QUIET_LOGO: '1' };
+  const installDev = spawnSync(
+    'bash',
+    [INSTALLER_PATH, '--mode', 'dev', '--silent', '--no-start', '--no-https', '--source-dir', srcDir, '--install-dir', devDir],
+    { encoding: 'utf8', env: envDevNamed },
+  );
+  assert.equal(installDev.status, 0, `${installDev.stdout}\n${installDev.stderr}`);
+
+  const startDevNamed = execFileSync('bash', [join(devDir, 'lensctl'), 'start'], { encoding: 'utf8', env: envDevNamed });
+  assert.match(
+    startDevNamed,
+    /Initial administrator credentials are stored inside container lens-dev-backend-1 \(service 'backend'\) at \/var\/lib\/lens\/credentials\/initial_admin\.txt \(mode 0600\)\./,
+  );
+
+  for (const [label, badName] of [['empty', ''], ['invalid', 'bad/name@invalid']]) {
+    const binDevFallback = createMockBin(join(root, `bin-dev-${label}`), {
+      dockerLogPath: dockerLog,
+      containerName: badName,
+      initialAdminExists: true,
+    });
+    const envDevFallback = { ...process.env, PATH: `${binDevFallback}:${process.env.PATH}`, HOME: root, QUIET_LOGO: '1' };
+    const startDevFallback = execFileSync('bash', [join(devDir, 'lensctl'), 'start'], { encoding: 'utf8', env: envDevFallback });
+    assert.match(
+      startDevFallback,
+      /Initial administrator credentials are stored inside the 'backend' container at \/var\/lib\/lens\/credentials\/initial_admin\.txt \(mode 0600\)\./,
+    );
+  }
+});
+
+test('kubeconfig staging and direct mount messages clarify container-internal paths', t => {
+  const root = makeTempDir(t);
+  const dockerLog = join(root, 'docker.log');
+  const binDir = createMockBin(root, { dockerLogPath: dockerLog });
+  const kubeFile = join(root, 'kubeconfig');
+  writeFileSync(kubeFile, 'apiVersion: v1\nkind: Config\nclusters: []\ncontexts: []\nusers: []\n');
+  const env = { ...process.env, PATH: `${binDir}:${process.env.PATH}`, HOME: root, QUIET_LOGO: '1' };
+
+  // Staged mode via installer --mount-kube and lensctl kubeconfig sync.
+  const stagedDir = join(root, 'lens-kube-staged');
+  const stagedInstall = spawnSync(
+    'bash',
+    [
+      INSTALLER_PATH,
+      '--silent',
+      '--no-start',
+      '--no-https',
+      '--install-dir', stagedDir,
+      '--pull', 'never',
+      '--mount-kube',
+      '--kubeconfig', kubeFile,
+    ],
+    { encoding: 'utf8', env },
+  );
+  assert.equal(stagedInstall.status, 0, `${stagedInstall.stdout}\n${stagedInstall.stderr}`);
+  assert.match(
+    stagedInstall.stdout,
+    /Staged kubeconfig in Docker volume [A-Za-z0-9_-]+_lens_data \(container path \/var\/lib\/lens\/kube\/config, mode 0600\)/,
+  );
+
+  const syncOut = execFileSync(
+    'bash',
+    [join(stagedDir, 'lensctl'), 'kubeconfig', 'sync', '--kubeconfig', kubeFile],
+    { encoding: 'utf8', env },
+  );
+  assert.match(
+    syncOut,
+    /Kubeconfig staged in Docker volume [A-Za-z0-9_-]+_lens_data \(container path \/var\/lib\/lens\/kube\/config, mode 0600\)\./,
+  );
+
+  // Direct mount mode via installer --mount-kube --kube-mount-mode direct.
+  const directDir = join(root, 'lens-kube-direct');
+  const directInstall = spawnSync(
+    'bash',
+    [
+      INSTALLER_PATH,
+      '--silent',
+      '--no-start',
+      '--no-https',
+      '--install-dir', directDir,
+      '--pull', 'never',
+      '--mount-kube',
+      '--kube-mount-mode', 'direct',
+      '--kubeconfig', kubeFile,
+    ],
+    { encoding: 'utf8', env },
+  );
+  assert.equal(directInstall.status, 0, `${directInstall.stdout}\n${directInstall.stderr}`);
+  assert.match(
+    directInstall.stdout,
+    /Direct kubeconfig mount configured \(.* -> container path \/etc\/lens\/kube\/config:ro\)/,
+  );
 });

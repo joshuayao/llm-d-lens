@@ -88,12 +88,23 @@ verify-full: ## Run all local checks with compact output and per-check logs
 
 ##@ Container
 
+comma := ,
+BUILD_ARG_VARS := HTTP_PROXY HTTPS_PROXY NO_PROXY http_proxy https_proxy no_proxy
+BUILD_ARG_FLAGS := $(foreach var,$(BUILD_ARG_VARS),$(if $(strip $($(var))),--build-arg $(var)))
+BUILD_SECRET_FLAGS := \
+	$(if $(strip $(NVIDIA_PIP_INDEX_URL)),--secret id=nvidia_pip_index_url$(comma)env=NVIDIA_PIP_INDEX_URL) \
+	$(if $(strip $(PIP_INDEX_URL)),--secret id=pip_index_url$(comma)env=PIP_INDEX_URL) \
+	$(if $(strip $(PIP_EXTRA_INDEX_URL)),--secret id=pip_extra_index_url$(comma)env=PIP_EXTRA_INDEX_URL) \
+	$(if $(strip $(NPM_CONFIG_REGISTRY)),--secret id=npm_config_registry$(comma)env=NPM_CONFIG_REGISTRY)
+
 .PHONY: image-build
 image-build: ## Build multi-arch container image (set TARGET=prod, PUSH=1 to push)
 ifeq ($(CONTAINER_TOOL),docker)
 	docker buildx build \
 		--platform $(PLATFORMS) \
 		--target $(TARGET) \
+		$(BUILD_ARG_FLAGS) \
+		$(BUILD_SECRET_FLAGS) \
 		$(if $(filter 1 true yes,$(PUSH)),--push,) \
 		--tag $(IMAGE):$(VERSION) \
 		--tag $(IMAGE):latest \
@@ -104,6 +115,8 @@ else
 	podman build \
 		--platform $(PLATFORMS) \
 		--target $(TARGET) \
+		$(BUILD_ARG_FLAGS) \
+		$(BUILD_SECRET_FLAGS) \
 		--manifest $(IMAGE):$(VERSION) \
 		-f deploy/Dockerfile \
 		.

@@ -79,7 +79,7 @@ bash scripts/LensInstaller-Docker.sh --mode dev --source-dir "$PWD"
 
 ### 初始凭据、生命周期管理与 Kubernetes 连通性
 
-- **初始管理员凭据**：`initial_admin.txt`（权限 `0600`）保存在 `lens_data` 卷中，可通过以下命令查看一次：
+- **初始管理员凭据**：`/var/lib/lens/credentials/initial_admin.txt`（权限 `0600`）保存在 `app` 容器（`default` 模式）或 `backend` 容器（`dev` 模式）内部（挂载自 `lens_data` 卷），而非宿主机文件系统中。可通过以下命令查看一次：
   ```bash
   "$HOME/llm-d-lens/lensctl" admin-credentials
   ```

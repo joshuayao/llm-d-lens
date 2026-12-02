@@ -746,6 +746,13 @@ validate_inputs() {
             exit 1
         fi
     fi
+
+    if [[ -n "${HTTP_PROXY:-}" ]]; then reject_control_chars "$HTTP_PROXY" "HTTP_PROXY"; fi
+    if [[ -n "${HTTPS_PROXY:-}" ]]; then reject_control_chars "$HTTPS_PROXY" "HTTPS_PROXY"; fi
+    if [[ -n "${NO_PROXY:-}" ]]; then reject_control_chars "$NO_PROXY" "NO_PROXY"; fi
+    if [[ -n "${http_proxy:-}" ]]; then reject_control_chars "$http_proxy" "http_proxy"; fi
+    if [[ -n "${https_proxy:-}" ]]; then reject_control_chars "$https_proxy" "https_proxy"; fi
+    if [[ -n "${no_proxy:-}" ]]; then reject_control_chars "$no_proxy" "no_proxy"; fi
 }
 
 validate_install_dir() {
@@ -1419,6 +1426,12 @@ prepare_install_files() {
         [[ -n "$resolved_host_kube" ]] && printf 'HOST_KUBECONFIG=%s\n' "$(env_format_value "$resolved_host_kube")"
         [[ -n "$container_kubeconfig" ]] && printf 'KUBECONFIG=%s\n' "$(env_format_value "$container_kubeconfig")"
         [[ -n "$LENS_EXTRA_DOCKER_NETWORK" ]] && printf 'LENS_EXTRA_DOCKER_NETWORK=%s\n' "$(env_format_value "$LENS_EXTRA_DOCKER_NETWORK")"
+        if [[ -n "${HTTP_PROXY:-}" ]]; then printf 'HTTP_PROXY=%s\n' "$(env_format_value "$HTTP_PROXY")"; fi
+        if [[ -n "${HTTPS_PROXY:-}" ]]; then printf 'HTTPS_PROXY=%s\n' "$(env_format_value "$HTTPS_PROXY")"; fi
+        if [[ -n "${NO_PROXY:-}" ]]; then printf 'NO_PROXY=%s\n' "$(env_format_value "$NO_PROXY")"; fi
+        if [[ -n "${http_proxy:-}" ]]; then printf 'http_proxy=%s\n' "$(env_format_value "$http_proxy")"; fi
+        if [[ -n "${https_proxy:-}" ]]; then printf 'https_proxy=%s\n' "$(env_format_value "$https_proxy")"; fi
+        if [[ -n "${no_proxy:-}" ]]; then printf 'no_proxy=%s\n' "$(env_format_value "$no_proxy")"; fi
     } > "$env_file"
     umask "$old_umask"
     ok "Wrote $env_file (mode 0600)"
@@ -1462,6 +1475,12 @@ ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
 ENV_FILE="$ROOT_DIR/.env"
 META_FILE="$ROOT_DIR/.lens-install.json"
 CALLER_KUBECONFIG="${KUBECONFIG:-}"
+CALLER_HTTP_PROXY="${HTTP_PROXY:-}"
+CALLER_HTTPS_PROXY="${HTTPS_PROXY:-}"
+CALLER_NO_PROXY="${NO_PROXY:-}"
+CALLER_http_proxy="${http_proxy:-}"
+CALLER_https_proxy="${https_proxy:-}"
+CALLER_no_proxy="${no_proxy:-}"
 
 log()  { printf '\033[1;36m[lensctl]\033[0m %s\n' "$*"; }
 ok()   { printf '\033[1;36m[lensctl]\033[0m \033[32m✔\033[0m %s\n' "$*"; }
@@ -1596,6 +1615,13 @@ load_env_file() {
 }
 
 load_env_file
+
+if [[ -n "$CALLER_HTTP_PROXY" ]]; then export HTTP_PROXY="$CALLER_HTTP_PROXY"; fi
+if [[ -n "$CALLER_HTTPS_PROXY" ]]; then export HTTPS_PROXY="$CALLER_HTTPS_PROXY"; fi
+if [[ -n "$CALLER_NO_PROXY" ]]; then export NO_PROXY="$CALLER_NO_PROXY"; fi
+if [[ -n "$CALLER_http_proxy" ]]; then export http_proxy="$CALLER_http_proxy"; fi
+if [[ -n "$CALLER_https_proxy" ]]; then export https_proxy="$CALLER_https_proxy"; fi
+if [[ -n "$CALLER_no_proxy" ]]; then export no_proxy="$CALLER_no_proxy"; fi
 
 COMPOSE_PROJECT_NAME="${COMPOSE_PROJECT_NAME:-lens}"
 LENS_INSTALL_MODE="${LENS_INSTALL_MODE:-default}"
@@ -1836,6 +1862,20 @@ check_dev_manifest_drift() {
     fi
 }
 
+resolve_app_container_name() {
+    local cid="${1:-}" cname="" name_re='^[a-zA-Z0-9][a-zA-Z0-9_.-]*$'
+    if [[ -z "$cid" ]]; then
+        cid="$(dc ps -q "$APP_SVC" 2>/dev/null | head -n1 || true)"
+    fi
+    [[ -n "$cid" ]] || return 0
+    cname="$(docker inspect --format '{{.Name}}' "$cid" 2>/dev/null | head -n1 || true)"
+    cname="${cname#/}"
+    if [[ "$cname" =~ $name_re ]]; then
+        printf '%s\n' "$cname"
+    fi
+    return 0
+}
+
 print_urls_and_creds() {
     local scheme="http" lan_ip
     [[ "$ENABLE_HTTPS" == "1" ]] && scheme="https"
@@ -1860,7 +1900,13 @@ print_urls_and_creds() {
         warn "LENS_MODEL_GATEWAY_AUTHZ_TLS_INSECURE=1 is active: Gateway ext_authz TLS verification is disabled for self-signed HTTPS. Set 0 with a trusted CA for production."
     fi
     if dc exec -T "$APP_SVC" test -f /var/lib/lens/credentials/initial_admin.txt >/dev/null 2>&1; then
-        log "Initial administrator credentials are stored in /var/lib/lens/credentials/initial_admin.txt (mode 0600)."
+        local cname=""
+        cname="$(resolve_app_container_name)"
+        if [[ -n "$cname" ]]; then
+            log "Initial administrator credentials are stored inside container $cname (service '$APP_SVC') at /var/lib/lens/credentials/initial_admin.txt (mode 0600)."
+        else
+            log "Initial administrator credentials are stored inside the '$APP_SVC' container at /var/lib/lens/credentials/initial_admin.txt (mode 0600)."
+        fi
         log "View once with: $ROOT_DIR/lensctl admin-credentials"
     fi
 }
@@ -2206,14 +2252,19 @@ cmd_uninstall() {
 }
 
 cmd_admin_credentials() {
-    local cid
-    cid="$(dc ps -q "$APP_SVC" 2>/dev/null || true)"
+    local cid cname=""
+    cid="$(dc ps -q "$APP_SVC" 2>/dev/null | head -n1 || true)"
     if [[ -z "$cid" ]]; then
         fail "$APP_SVC container is not running. Start Lens first with: $ROOT_DIR/lensctl start"
         exit 1
     fi
     if ! dc exec -T "$APP_SVC" test -f /var/lib/lens/credentials/initial_admin.txt >/dev/null 2>&1; then
-        log "Initial admin credentials file is not present (it is automatically removed after the first password change)."
+        cname="$(resolve_app_container_name "$cid")"
+        if [[ -n "$cname" ]]; then
+            log "Initial admin credentials file is not present inside container $cname (service '$APP_SVC') at /var/lib/lens/credentials/initial_admin.txt (it is automatically removed after the first password change)."
+        else
+            log "Initial admin credentials file is not present inside the '$APP_SVC' container at /var/lib/lens/credentials/initial_admin.txt (it is automatically removed after the first password change)."
+        fi
         return 0
     fi
     dc exec -T "$APP_SVC" cat /var/lib/lens/credentials/initial_admin.txt
@@ -2321,7 +2372,7 @@ cmd_kubeconfig() {
             update_env_var HOST_KUBECONFIG "$src"
             update_env_var KUBECONFIG "/var/lib/lens/kube/config"
             update_env_var LENS_KUBE_MOUNT_MODE "staged"
-            ok "Kubeconfig staged at /var/lib/lens/kube/config (mode 0600)."
+            ok "Kubeconfig staged in Docker volume ${COMPOSE_PROJECT_NAME}_lens_data (container path /var/lib/lens/kube/config, mode 0600)."
             if [[ "$prev_mode" != "staged" ]] && [[ -n "$(dc ps -q "$APP_SVC" 2>/dev/null || true)" ]]; then
                 log "Run '$ROOT_DIR/lensctl start' to recreate running containers with KUBECONFIG=/var/lib/lens/kube/config."
             fi
@@ -2547,7 +2598,7 @@ setup_kubeconfig_volume() {
         exit 1
     fi
     if [[ "$LENS_KUBE_MOUNT_MODE" == "direct" ]]; then
-        ok "Direct kubeconfig mount configured ($src -> /etc/lens/kube/config:ro)"
+        ok "Direct kubeconfig mount configured ($src -> container path /etc/lens/kube/config:ro)"
         return 0
     fi
     step "Staging flattened kubeconfig into ${COMPOSE_PROJECT_NAME}_lens_data"
@@ -2564,7 +2615,7 @@ setup_kubeconfig_volume() {
             --entrypoint bash "$app_svc" \
             -c 'umask 077 && mkdir -p /var/lib/lens/kube && cat > /var/lib/lens/kube/config && chmod 600 /var/lib/lens/kube/config'
     fi
-    ok "Staged kubeconfig at /var/lib/lens/kube/config (mode 0600)"
+    ok "Staged kubeconfig in Docker volume ${COMPOSE_PROJECT_NAME}_lens_data (container path /var/lib/lens/kube/config, mode 0600)"
 }
 
 # ---- Release stamp / check ---------------------------------------------------

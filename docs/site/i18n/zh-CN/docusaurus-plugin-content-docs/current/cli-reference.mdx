@@ -271,7 +271,7 @@ TARGET_NODE=node-a KUBECONFIG="$HOME/.kube/config" hack/lens-local.sh check
 | `lensctl rebuild [svc]` | 使用缓存层重建 `backend` 和/或 `frontend` 开发镜像（`dev` 模式）。 |
 | `lensctl uninstall [flags]` | 停止并移除容器和网络；`--keep-data`/`--keep-db`（默认）或 `--purge`/`--purge-db`、`--remove-images`、`-y`/`--yes`。 |
 | `lensctl doctor` | 运行 Docker、Compose v2、架构、端口、卷、TLS、数据库、kubeconfig 及 WSL2 `/mnt/` 诊断。 |
-| `lensctl admin-credentials` | 从容器内输出 `/var/lib/lens/credentials/initial_admin.txt`（权限 `0600`，若仍存在）。 |
+| `lensctl admin-credentials` | 从 `app` 容器（`default` 模式）或 `backend` 容器（`dev` 模式）内部输出 `/var/lib/lens/credentials/initial_admin.txt`（权限 `0600`，挂载自 `lens_data` 卷而非宿主机文件系统，若仍存在）。 |
 | `lensctl kubeconfig sync` | 扁平化宿主机 `$KUBECONFIG` 并写入 `/var/lib/lens/kube/config`（`lens_data` 内权限 `0600`）。 |
 | `lensctl kubeconfig export [--rewrite-localhost]` | 将扁平化（及可选重写）后的 kubeconfig 输出到 stdout，便于粘贴/上传至 Web 控制台。 |
 
