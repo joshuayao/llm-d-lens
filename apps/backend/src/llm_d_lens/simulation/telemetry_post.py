@@ -1038,8 +1038,66 @@ def sanitize_server_telemetry(server_telemetry: dict[str, Any] | None) -> dict[s
     raw_pools = cleaned.get("pools")
     if isinstance(raw_pools, list):
         cleaned["pools"] = [_sanitize_pool_view(view) for view in raw_pools if isinstance(view, Mapping)]
+        cleaned = _remerge_misaligned_pool_series(cleaned)
 
     return cleaned
+
+
+def _has_misaligned_merged_series(server_telemetry: Mapping[str, Any]) -> bool:
+    """True when a merged series holds several samples per scrape step (unaligned multi-target merge)."""
+    series = server_telemetry.get("series")
+    if not isinstance(series, list) or len(series) < 2:
+        return False
+    raw_step = server_telemetry.get("step_seconds")
+    step = (
+        float(raw_step)
+        if isinstance(raw_step, (int, float)) and not isinstance(raw_step, bool) and raw_step > 0
+        else 5.0
+    )
+    epochs = sorted(ep for pt in series if isinstance(pt, Mapping) and (ep := _iso_epoch_seconds(pt.get("timestamp"))))
+    return any((b - a) < step / 2.0 for a, b in zip(epochs, epochs[1:], strict=False))
+
+
+def _remerge_misaligned_pool_series(cleaned: dict[str, Any]) -> dict[str, Any]:
+    """Re-merge time series of stored multi-pool artifacts collected before timestamp alignment.
+
+    Only artifacts that kept each target's own telemetry (``pools`` collected per target) can be
+    re-merged; older artifacts with nothing but the merged series are left unchanged.
+    """
+    views = cleaned.get("pools")
+    if (
+        not isinstance(views, list)
+        or len(views) < 2
+        or not all(
+            isinstance(v, Mapping)
+            and (v.get("pool") or {}).get("attribution") == "collected"
+            and isinstance(v.get("series"), list)
+            for v in views
+        )
+        or not _has_misaligned_merged_series(cleaned)
+    ):
+        return cleaned
+    window = cleaned.get("window") if isinstance(cleaned.get("window"), Mapping) else {}
+    snapshots: list[dict[str, Any]] = []
+    for view in views:
+        snap = {k: v for k, v in view.items() if k != "pool"}
+        snap["nodes"] = sorted(
+            {str(p.get("node")) for p in (view.get("per_pod") or ()) if isinstance(p, Mapping) and p.get("node")}
+        )
+        snapshots.append(snap)
+    remerged = _merge_observability_snapshots(
+        snapshots,
+        start_iso=str(window.get("start") or ""),
+        end_iso=str(window.get("end") or ""),
+    )
+    out = dict(cleaned)
+    for key in ("series", "role_series", "router", "summary_by_role"):
+        if remerged.get(key):
+            out[key] = remerged[key]
+    if "per_pod_series" in remerged:
+        out["per_pod_series"] = remerged["per_pod_series"]
+    out["summary"] = {**(cleaned.get("summary") or {}), **(remerged.get("summary") or {})}
+    return out
 
 
 # Per-InferencePool views. A Model Service can route to several InferencePools (one per
@@ -7521,6 +7579,108 @@ def _merge_ttft_window_summaries(snapshots: list[Mapping[str, Any]]) -> dict[str
     }
 
 
+def _iso_epoch_seconds(value: Any) -> float | None:
+    try:
+        return datetime.fromisoformat(str(value).strip().replace("Z", "+00:00")).timestamp()
+    except (TypeError, ValueError):
+        return None
+
+
+def _snapshot_time_series(snap: Mapping[str, Any]) -> list[tuple[str, str | None, list[Any]]]:
+    """Return every timestamped series of a snapshot as ``(kind, node, points)``."""
+    out: list[tuple[str, str | None, list[Any]]] = []
+    for kind in ("series", "role_series", "per_pod_series"):
+        if isinstance(snap.get(kind), list):
+            out.append((kind, None, snap[kind]))
+    derived = snap.get("derived")
+    if isinstance(derived, Mapping) and isinstance(derived.get("role_series"), list):
+        out.append(("derived.role_series", None, derived["role_series"]))
+    pns = snap.get("per_node_series")
+    if isinstance(pns, Mapping):
+        for node, pts in pns.items():
+            if isinstance(pts, list):
+                out.append(("per_node_series", str(node), pts))
+    return out
+
+
+def _align_snapshot_timestamps(snapshots: list[dict[str, Any]], *, start_iso: str) -> list[dict[str, Any]]:
+    """Snap sample timestamps of several targets onto shared step buckets before merging.
+
+    Each target is scraped separately, so the same step lands a few microseconds apart per
+    target and an exact-timestamp merge never combines them. Samples are bucketed by the
+    nearest step boundary from the window start; every bucket takes the earliest original
+    timestamp. A sample whose bucket is already used by the same series keeps its own
+    timestamp, so two samples of one target are never merged together.
+    """
+    steps = [
+        float(snap["step_seconds"])
+        for snap in snapshots
+        if isinstance(snap.get("step_seconds"), (int, float))
+        and not isinstance(snap.get("step_seconds"), bool)
+        and snap["step_seconds"] > 0
+    ]
+    step = max(steps) if steps else 5.0
+    epochs = [
+        ep
+        for snap in snapshots
+        for _kind, _node, pts in _snapshot_time_series(snap)
+        for pt in pts
+        if isinstance(pt, Mapping) and (ep := _iso_epoch_seconds(pt.get("timestamp"))) is not None
+    ]
+    if not epochs:
+        return snapshots
+    anchor = _iso_epoch_seconds(start_iso)
+    if anchor is None:
+        anchor = min(epochs)
+
+    def _bucket(ep: float) -> int:
+        return int(math.floor((ep - anchor) / step + 0.5))
+
+    canonical: dict[int, tuple[float, str]] = {}
+    for snap in snapshots:
+        for _kind, _node, pts in _snapshot_time_series(snap):
+            for pt in pts:
+                if not isinstance(pt, Mapping):
+                    continue
+                ts_str = str(pt.get("timestamp") or "").strip()
+                ep = _iso_epoch_seconds(ts_str)
+                if ep is None:
+                    continue
+                b = _bucket(ep)
+                if b not in canonical or ep < canonical[b][0]:
+                    canonical[b] = (ep, ts_str)
+
+    def _realign(pts: list[Any]) -> list[Any]:
+        used: set[int] = set()
+        out: list[Any] = []
+        for pt in pts:
+            ep = _iso_epoch_seconds(pt.get("timestamp")) if isinstance(pt, Mapping) else None
+            if ep is None:
+                out.append(pt)
+                continue
+            b = _bucket(ep)
+            if b in used:
+                out.append(pt)
+                continue
+            used.add(b)
+            out.append({**pt, "timestamp": canonical[b][1]})
+        return out
+
+    aligned: list[dict[str, Any]] = []
+    for snap in snapshots:
+        new_snap = dict(snap)
+        for kind, node, pts in _snapshot_time_series(snap):
+            if kind == "per_node_series":
+                new_snap["per_node_series"] = dict(new_snap["per_node_series"])
+                new_snap["per_node_series"][node] = _realign(pts)
+            elif kind == "derived.role_series":
+                new_snap["derived"] = {**new_snap["derived"], "role_series": _realign(pts)}
+            else:
+                new_snap[kind] = _realign(pts)
+        aligned.append(new_snap)
+    return aligned
+
+
 def _merge_observability_snapshots(
     snapshots: list[dict[str, Any]],
     *,
@@ -7530,6 +7690,7 @@ def _merge_observability_snapshots(
     """Merge available namespace-scoped Prometheus snapshots into one unified snapshot."""
     if len(snapshots) == 1:
         return dict(snapshots[0])
+    snapshots = _align_snapshot_timestamps(snapshots, start_iso=start_iso)
 
     merged_nodes = sorted(
         {str(n).strip() for snap in snapshots for n in (snap.get("nodes") or ()) if str(n or "").strip()}

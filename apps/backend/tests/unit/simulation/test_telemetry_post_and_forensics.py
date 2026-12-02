@@ -14966,3 +14966,104 @@ async def test_service_get_task_telemetry_serves_pool_views_for_multi_pool_runs(
         assert "pools" not in persisted
     finally:
         service.reset_service_state()
+
+
+def _skewed_target_snapshot(namespace: str, *, micro: str, power: float, util: float, kv: float, pods: int) -> dict:
+    points = [
+        {
+            "timestamp": f"2026-01-01T00:00:{sec:02d}.130{micro}Z",
+            "gpu_power_watts": power,
+            "gpu_utilization_percent": util,
+            "request_rate_rps": 1.0,
+            "kv_cache_usage_percent": kv,
+        }
+        for sec in (0, 5, 10)
+    ]
+    pod_names = [f"{namespace}-pod-{i}" for i in range(pods)]
+    return {
+        "status": "available",
+        "namespace": namespace,
+        "step_seconds": 5,
+        "nodes": [f"{namespace}-node"],
+        "series": points,
+        "summary": {},
+        "per_pod": [{"pod": name, "role": "worker", "node": f"{namespace}-node"} for name in pod_names],
+        "per_pod_series": [
+            {"timestamp": pt["timestamp"], "pods": {name: {"request_rate_rps": 1.0} for name in pod_names}}
+            for pt in points
+        ],
+        "role_series": [{"timestamp": pt["timestamp"], "decode_request_rate_rps": 1.0} for pt in points],
+        "per_node_series": {
+            f"{namespace}-node": [{"timestamp": pt["timestamp"], "gpu_power_watts": power} for pt in points]
+        },
+    }
+
+
+def test_merge_aligns_skewed_target_timestamps_before_aggregating() -> None:
+    snap_a = _skewed_target_snapshot("ns-a", micro="619", power=480.0, util=20.0, kv=10.0, pods=1)
+    snap_b = _skewed_target_snapshot("ns-b", micro="578", power=240.0, util=40.0, kv=40.0, pods=3)
+    merged = telemetry_post._merge_observability_snapshots(
+        [snap_a, snap_b], start_iso="2026-01-01T00:00:00Z", end_iso="2026-01-01T00:00:15Z"
+    )
+    series = merged["series"]
+    # One point per step, not one per target and step.
+    assert len(series) == 3
+    assert series[0]["timestamp"] == "2026-01-01T00:00:00.130578Z"
+    for pt in series:
+        assert pt["gpu_power_watts"] == pytest.approx(720.0)  # additive: summed
+        assert pt["request_rate_rps"] == pytest.approx(2.0)
+        # Utilisation keeps its card/pod-weighted mean (no card counts here: 1 vs 3 pods), never summed.
+        assert pt["gpu_utilization_percent"] == pytest.approx((20.0 * 1 + 40.0 * 3) / 4)
+        assert pt["kv_cache_usage_percent"] == pytest.approx((10.0 * 1 + 40.0 * 3) / 4)  # pod-weighted mean
+    assert merged["summary"]["gpu_power_watts"]["mean"] == pytest.approx(720.0)
+    assert len(merged["per_pod_series"]) == 3
+    assert len(merged["per_pod_series"][0]["pods"]) == 4
+    assert len(merged["role_series"]) == 3
+    assert merged["role_series"][0]["decode_request_rate_rps"] == pytest.approx(2.0)
+    assert {node: len(pts) for node, pts in merged["per_node_series"].items()} == {"ns-a-node": 3, "ns-b-node": 3}
+
+    # Two samples of the same target inside one step are never merged together.
+    dense = _skewed_target_snapshot("ns-a", micro="619", power=480.0, util=20.0, kv=10.0, pods=1)
+    dense["series"].insert(1, {**dense["series"][0], "timestamp": "2026-01-01T00:00:01.130619Z"})
+    merged_dense = telemetry_post._merge_observability_snapshots(
+        [dense, snap_b], start_iso="2026-01-01T00:00:00Z", end_iso="2026-01-01T00:00:15Z"
+    )
+    assert len(merged_dense["series"]) == 4
+    assert merged_dense["series"][1]["timestamp"] == "2026-01-01T00:00:01.130619Z"
+    assert merged_dense["series"][1]["gpu_power_watts"] == pytest.approx(480.0)
+
+    # Single-target merges stay untouched.
+    assert telemetry_post._merge_observability_snapshots(
+        [snap_a], start_iso="2026-01-01T00:00:00Z", end_iso="2026-01-01T00:00:15Z"
+    ) == dict(snap_a)
+
+
+def test_sanitize_remerges_stored_misaligned_series_only_when_per_target_views_exist() -> None:
+    snap_a = _skewed_target_snapshot("ns-a", micro="619", power=480.0, util=20.0, kv=10.0, pods=1)
+    snap_b = _skewed_target_snapshot("ns-b", micro="578", power=240.0, util=40.0, kv=40.0, pods=3)
+    # A stored artifact from before alignment: one merged point per target and step.
+    broken_series = sorted(snap_a["series"] + snap_b["series"], key=lambda pt: pt["timestamp"])
+    stored = {
+        "status": "available",
+        "step_seconds": 5,
+        "window": {"start": "2026-01-01T00:00:00Z", "end": "2026-01-01T00:00:15Z"},
+        "namespaces": ["ns-a", "ns-b"],
+        "series": broken_series,
+        "summary": {"gpu_power_watts": {"mean": 360.0}, "host_cpu_usage_percent": {"mean": 5.0}},
+        "per_pod": snap_a["per_pod"] + snap_b["per_pod"],
+    }
+    legacy = telemetry_post.sanitize_server_telemetry(dict(stored))
+    assert len(legacy["series"]) == 6  # nothing per target to re-merge from: left as is
+
+    with_views = dict(stored)
+    with_views["pools"] = [
+        telemetry_post.build_pool_view(snap_a, execution_id="exec-a"),
+        telemetry_post.build_pool_view(snap_b, execution_id="exec-b"),
+    ]
+    fixed = telemetry_post.sanitize_server_telemetry(with_views)
+    assert len(fixed["series"]) == 3
+    assert fixed["series"][0]["gpu_power_watts"] == pytest.approx(720.0)
+    assert fixed["summary"]["gpu_power_watts"]["mean"] == pytest.approx(720.0)
+    assert fixed["summary"]["host_cpu_usage_percent"]["mean"] == 5.0
+    # Idempotent once aligned.
+    assert telemetry_post.sanitize_server_telemetry(fixed)["series"] == fixed["series"]
