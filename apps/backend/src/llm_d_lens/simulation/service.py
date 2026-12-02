@@ -2527,6 +2527,7 @@ def _build_telemetry_evidence_pack(
                 "pod_skew": forensics.get("pod_skew"),
                 "ttft_decomposition": forensics.get("ttft_decomposition"),
                 "routing_vs_cache": forensics.get("routing_vs_cache"),
+                "service_summary": forensics.get("service_summary"),
             }
         )
         if forensics_out:

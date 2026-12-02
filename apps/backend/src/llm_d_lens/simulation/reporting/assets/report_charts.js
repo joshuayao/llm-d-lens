@@ -88,6 +88,8 @@
 
   let state = {
     data: null,
+    baseData: null,
+    poolScope: "",
     page: "overview",
     windowMode: "profiling",
     latencyMetric: "all",
@@ -13438,6 +13440,171 @@
     };
   }
 
+  // Model Services may route to several InferencePools. forensics.pools holds one analysis per
+  // pool and server_telemetry.pools the matching pool-scoped telemetry; selecting a pool scope
+  // overlays both onto the report data so every page shows that pool's server-side view.
+  const POOL_SCOPED_TELEMETRY_KEYS = [
+    "topology_mode", "namespace", "series", "summary", "summary_by_role", "per_pod", "per_endpoint",
+    "per_pod_series", "role_series", "router", "derived", "metric_sources", "cache_config", "ttft_window_summary",
+  ];
+  const POOL_SCOPED_FORENSICS_KEYS = [
+    "verdict", "findings", "stage_latency_breakdown", "ttft_decomposition", "routing_vs_cache",
+    "pod_skew", "timeline_buckets", "nixl_bandwidth", "rules_evaluated",
+  ];
+
+  function resolveReportPools(base) {
+    const f = (base && base.forensics) || {};
+    const st = (base && base.server_telemetry) || {};
+    const fPools = Array.isArray(f.pools) ? f.pools.filter((p) => p && p.pool && p.pool.id) : [];
+    if (fPools.length < 2) return [];
+    const views = Array.isArray(st.pools) ? st.pools : [];
+    return fPools.map((fp) => {
+      const id = String(fp.pool.id);
+      const view = views.find((v) => v && v.pool && String(v.pool.id) === id) || null;
+      return { id, meta: fp.pool, forensics: fp, view };
+    });
+  }
+
+  function scopedReportData(base, poolId) {
+    const pool = poolId ? resolveReportPools(base).find((p) => p.id === poolId) : null;
+    if (!pool) return base;
+    const st = { ...(base.server_telemetry || {}) };
+    if (pool.view) {
+      for (const key of POOL_SCOPED_TELEMETRY_KEYS) {
+        if (Object.prototype.hasOwnProperty.call(pool.view, key)) st[key] = pool.view[key];
+        else delete st[key];
+      }
+    }
+    if (!st.topology_mode && pool.meta.topology_mode) st.topology_mode = pool.meta.topology_mode;
+    const f = { ...(base.forensics || {}) };
+    for (const key of POOL_SCOPED_FORENSICS_KEYS) f[key] = pool.forensics[key];
+    f.pool_scope = { ...pool.meta, caveat: pool.forensics.caveat || null };
+    return { ...base, server_telemetry: st, forensics: f };
+  }
+
+  function poolScopeLabel(meta) {
+    const name = (meta && (meta.name || meta.id)) || "pool";
+    return isFiniteMetric(meta && meta.request_share_pct) ? `${name} · ${pct(meta.request_share_pct)}` : name;
+  }
+
+  function setPoolScope(poolId) {
+    if (!state.baseData) state.baseData = state.data;
+    state.poolScope = poolId || "";
+    state.data = scopedReportData(state.baseData, state.poolScope);
+    renderHeader();
+    renderAllPages();
+  }
+
+  function renderPoolScopeBar() {
+    const base = state.baseData || state.data;
+    const pools = resolveReportPools(base);
+    if (pools.length < 2) return null;
+    const ss = (base.forensics && base.forensics.service_summary) || {};
+    const current = state.poolScope || "";
+    const options = [{ id: "", label: "Model Service" }, ...pools.map((p) => ({ id: p.id, label: poolScopeLabel(p.meta) }))];
+    const seg = el(
+      "div",
+      { className: "seg", role: "group", "aria-label": "Report scope" },
+      options.map((opt) => el("button", {
+        type: "button",
+        className: opt.id === current ? "active" : "",
+        "data-pool-scope": opt.id || "service",
+        textContent: opt.label,
+        onClick: () => setPoolScope(opt.id),
+      }))
+    );
+    const active = pools.find((p) => p.id === current) || null;
+    let note;
+    if (!active) {
+      const bName = ss.bottleneck_pool_name ? ` (${ss.bottleneck_pool_name})` : "";
+      note = `Client latency, throughput and errors cover all ${pools.length} InferencePools. Verdict, findings and stage breakdowns describe the bottleneck pool${bName}; select a pool for its own EPP, engine-stage and saturation views.`;
+    } else {
+      const topo = active.meta.topology_mode === "disaggregated" ? "P/D disaggregated" : "aggregated";
+      note = `Pool ${active.meta.name || active.id} (${topo}): server telemetry, stage breakdown and diagnosis for this pool only. Client-side metrics stay Model Service-wide.`;
+      if (active.forensics.caveat) note += ` ${active.forensics.caveat}`;
+    }
+    return el("div", { className: "pool-scope-bar", "data-pool-scope-bar": "true" }, [
+      el("span", { className: "kpi-label", textContent: "Scope" }),
+      seg,
+      el("div", { className: "kpi-sub pool-scope-note", textContent: note }),
+    ]);
+  }
+
+  function renderServicePoolsSection(ss) {
+    const rows = (Array.isArray(ss.pools) ? ss.pools : []).filter((p) => p && p.id);
+    const palette = activeLinePalette();
+    const useRates = rows.every((p) => isFiniteMetric(p.request_rate_rps));
+    const segs = rows.map((p, i) => ({
+      label: p.name || p.id,
+      value: useRates ? Number(p.request_rate_rps) : (isFiniteMetric(p.request_share_pct) ? Number(p.request_share_pct) : 0),
+      color: palette[i % palette.length],
+    }));
+    const hasSplit = segs.some((s) => s.value > 0);
+    const split = hasSplit
+      ? el("div", { "data-pool-split": "true" }, [
+          HorizontalStackedBar({
+            segments: segs,
+            compact: true,
+            formatValue: (v) => fmtDec(v),
+            unitLabel: useRates ? " req/s" : "%",
+            headerText: "Request split across InferencePools",
+            noteText: "Completed-request rate of each pool's worker/decode pods.",
+          }),
+          renderHbarLegend(rows.map((p, i) => ({ label: `${p.name || p.id} ${pct(p.request_share_pct)}`, color: segs[i].color }))),
+        ])
+      : null;
+    const bottleneckId = ss.bottleneck_pool_id;
+    const columns = [
+      {
+        label: "Pool",
+        key: "name",
+        render: (_v, row) => el("span", null, [
+          el("strong", { textContent: row.name || row.id }),
+          row.id === bottleneckId ? el("span", { className: "badge warn", style: "margin-left:6px;", textContent: "Bottleneck" }) : null,
+        ]),
+      },
+      { label: "Topology", key: "topology_mode", format: (v) => (v === "disaggregated" ? "P/D" : "Aggregated") },
+      { label: "Request Share", key: "request_share_pct", num: true, format: (v) => pct(v) },
+      {
+        label: "Verdict",
+        key: "verdict_label",
+        render: (_v, row) => {
+          const sev = String(row.severity || "healthy").toLowerCase();
+          const cls = sev === "critical" ? "crit" : (sev === "warning" ? "warn" : "good");
+          return el("span", { className: `badge ${cls}`, textContent: row.verdict_label || row.verdict_code || "Healthy" });
+        },
+      },
+      {
+        label: "Dominant TTFT Stage",
+        key: "dominant_ttft_stage",
+        format: (v, row) => (v ? stageDisplayLabel(v, "server_telemetry", row.topology_mode === "disaggregated") : "N/A"),
+      },
+      { label: "Pool EPP TTFT (Mean)", key: "epp_ttft_mean_ms", num: true, format: (v) => msFmt(v) },
+      { label: "Stage TTFT (Mean)", key: "ttft_stage_mean_ms", num: true, format: (v) => msFmt(v) },
+    ];
+    const table = makeSortableTable(columns, rows, { onRowClick: (row) => setPoolScope(row.id) });
+    const gapNote = isFiniteMetric(ss.client_to_epp_gap_ms)
+      ? `Client Mean TTFT ${msFmt(ss.client_ttft_mean_ms)} vs traffic-weighted pool EPP TTFT ${msFmt(ss.traffic_weighted_epp_ttft_mean_ms)} (gateway & network ${msFmt(ss.client_to_epp_gap_ms)}).`
+      : null;
+    const inferredNote = ss.attribution === "namespace_inferred"
+      ? "Pools were inferred by namespace from an artifact collected before per-pool telemetry; EPP metrics in it are a Model Service aggregate."
+      : null;
+    return makeSection(
+      "b-pools",
+      "Model Service Pools",
+      `${rows.length} InferencePools behind one route · diagnosis runs per pool`,
+      el("div", { style: "display:flex;flex-direction:column;gap:10px;" }, [
+        ss.reason ? el("div", { textContent: ss.reason }) : null,
+        split,
+        table,
+        gapNote ? el("div", { className: "kpi-sub", textContent: gapNote }) : null,
+        inferredNote ? el("div", { className: "kpi-sub", textContent: inferredNote }) : null,
+      ]),
+      null,
+      "Each InferencePool has its own EPP and topology. Pool-specific metrics (EPP latency, engine stages, TTFT decomposition, saturation) are analyzed per pool; the bottleneck pool ranks first by verdict severity weighted by its request share."
+    );
+  }
+
   function renderBottlenecks(pageNode) {
     const d = state.data;
     const f = d.forensics || {};
@@ -13478,6 +13645,11 @@
     const isClientOnlyVerdict = f.telemetry_scope === "client_only";
     const isPartialVerdict = Boolean(f.partial || (d.task && d.task.artifacts_incomplete));
     const isLegacyVerdict = Boolean(f.schema_version && Number(f.schema_version) < 17);
+    const verdictPool = verdict.pool && typeof verdict.pool === "object" && !f.pool_scope ? verdict.pool : null;
+    const serviceSummary = f.service_summary && typeof f.service_summary === "object" ? f.service_summary : null;
+    if (!f.pool_scope && serviceSummary && Array.isArray(serviceSummary.pools) && serviceSummary.pools.length >= 2) {
+      pageNode.appendChild(renderServicePoolsSection(serviceSummary));
+    }
 
     const sevChips = [];
     if (critCount > 0) sevChips.push(el("span", { className: "badge crit", textContent: `${critCount} Critical` }));
@@ -13502,6 +13674,7 @@
             helpBadge("Finding Severity"),
           ]),
           verdictRoleSpec ? el("span", { className: `badge ${verdictRoleSpec.cls}`.trim(), textContent: verdictRoleSpec.label }) : null,
+          verdictPool ? el("span", { className: "badge info", textContent: `Bottleneck pool: ${poolScopeLabel(verdictPool)}` }) : null,
           isClientOnlyVerdict ? el("span", { className: "badge", textContent: "Client-only verdict" }) : null,
           isPartialVerdict ? el("span", { className: "badge warn", textContent: "Partial Results" }) : null,
           isLegacyVerdict ? el("span", { className: "badge", textContent: "Legacy run" }) : null,
@@ -13556,6 +13729,7 @@
                 el("strong", { textContent: item.title || item.code || "Finding" }),
                 item.category ? el("span", { className: "badge", textContent: item.category }) : null,
                 roleSpec ? el("span", { className: `badge ${roleSpec.cls}`.trim(), textContent: roleSpec.label }) : null,
+                item.pool_name && !f.pool_scope ? el("span", { className: "badge", textContent: `Pool: ${item.pool_name}` }) : null,
                 !hasEvidenceList && metricLine ? el("span", { className: "badge", textContent: metricLine }) : null,
                 showJumpBtn
                   ? el("button", {
@@ -14958,13 +15132,14 @@
       const barTitleText = decompView.activeSliceKey === "mean"
         ? "Mean TTFT Attribution (Exact Additive _sum / _count)"
         : `${decompView.activeSliceKey.toUpperCase()} TTFT Stage Estimates (Non-Additive)`;
+      const clientTtftLbl = f.pool_scope ? "Model Service Client TTFT" : "Client TTFT";
       const barTotalText = isSkewed && isFiniteMetric(s0.client_ttft_ms)
-        ? `Stages Sum: ${msFmt(stagesSum)} (Client TTFT: ${msFmt(s0.client_ttft_ms)})`
+        ? `Stages Sum: ${msFmt(stagesSum)} (${clientTtftLbl}: ${msFmt(s0.client_ttft_ms)})`
         : (isFiniteMetric(s0.client_ttft_ms) && decompView.activeSliceKey === "mean" && Math.abs(stagesSum - s0.client_ttft_ms) > 0.05
-            ? `Stages Sum: ${msFmt(stagesSum)} (Client TTFT: ${msFmt(s0.client_ttft_ms)})`
+            ? `Stages Sum: ${msFmt(stagesSum)} (${clientTtftLbl}: ${msFmt(s0.client_ttft_ms)})`
             : `Total: ${msFmt(stagesSum)}`);
       const barNoteText = [
-        isFiniteMetric(s0.client_ttft_ms) ? `Client TTFT: ${msFmt(s0.client_ttft_ms)}` : null,
+        isFiniteMetric(s0.client_ttft_ms) ? `${clientTtftLbl}: ${msFmt(s0.client_ttft_ms)}` : null,
         isSkewed ? `Skew: ${msFmt(s0.ttft_skew_ms)} (unscaled engine means)` : null,
         s0.slice_note || null,
       ].filter(Boolean).join(" · ");
@@ -20884,6 +21059,8 @@
     ];
     const nodes = pages.map((p) => {
       const div = el("div", { className: `report-page${state.page === p.id ? " active" : ""}`, "data-page": p.id });
+      const scopeBar = renderPoolScopeBar();
+      if (scopeBar) div.appendChild(scopeBar);
       p.render(div);
       return div;
     });
@@ -21017,6 +21194,7 @@
     const badges = [el("span", { className: "badge info", textContent: t.status || "completed" })];
     if (t.artifacts_incomplete || f.partial) badges.push(el("span", { className: "badge warn", textContent: "Partial Results" }));
     if (f.telemetry_scope) badges.push(el("span", { className: "badge", textContent: f.telemetry_scope }));
+    if (f.pool_scope) badges.push(el("span", { className: "badge info", textContent: `Pool: ${f.pool_scope.name || f.pool_scope.id}` }));
     document.getElementById("status-badges").replaceChildren(...badges);
   }
 
@@ -21036,6 +21214,7 @@
 
   async function init() {
     state.data = await loadEmbeddedData();
+    state.baseData = state.data;
     renderHeader();
     renderAllPages();
 

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import math
 import statistics
 from datetime import datetime
@@ -12,8 +13,11 @@ from .telemetry_post import (
     FORENSICS_SCHEMA_VERSION,
     is_client_job_pod,
     is_epp_pod,
+    resolve_pool_views,
     sanitize_server_telemetry,
 )
+
+logger = logging.getLogger(__name__)
 
 _VERDICT_LABELS: dict[str, tuple[str, str, str]] = {
     "error_saturation": ("Error / Saturation Failure", "critical", "Client / Serving Errors"),
@@ -953,6 +957,7 @@ class ForensicsAnalyzer:
         warmup_seconds: float | None = None,
         partial: bool = False,
         legacy: bool = False,
+        pool_scope: bool = False,
     ) -> dict[str, Any]:
         options = task.simulation.backend_options
         eff_warmup = (
@@ -1145,6 +1150,7 @@ class ForensicsAnalyzer:
             per_pod=per_pod,
             raw_marginal_out=raw_marginal_inputs,
             ttft_window_summary=ttft_window_summary,
+            pool_scope=pool_scope,
         )
         slb_primary_key = stage_latency_breakdown.get("primary_slice")
         slb_primary = (
@@ -2719,6 +2725,7 @@ class ForensicsAnalyzer:
         per_pod: list[dict[str, Any]] | None = None,
         raw_marginal_out: dict[str, Any] | None = None,
         ttft_window_summary: dict[str, Any] | None = None,
+        pool_scope: bool = False,
     ) -> dict[str, Any]:
         derived_map = derived if isinstance(derived, dict) else {}
 
@@ -3433,7 +3440,8 @@ class ForensicsAnalyzer:
                 "gateway_overhead": gw_ms,
                 "decode_time": decode_ms,
             }
-            if total_stage is not None and total_stage > 0.0:
+            # A pool-scoped slice without its own decode stage cannot attribute E2E shares.
+            if total_stage is not None and total_stage > 0.0 and not (pool_scope and decode_ms is None):
                 share_e2e = {
                     k: (round(v / total_stage * 100.0, 1) if v is not None else None) for k, v in e2e_map.items()
                 }
@@ -4144,8 +4152,14 @@ class ForensicsAnalyzer:
                     and any(_role_stage_val(r, k) is not None for r in ("prefill", "decode") for k in mean_server_keys)
                 )
             )
+
+            # Client latencies cover every pool of the Model Service, so a pool-scoped
+            # breakdown is bounded by the pool's own EPP TTFT, never by the client residual.
+            def _srv_client(value: float | None) -> float | None:
+                return None if pool_scope else value
+
             if has_server_mean:
-                mean_slice = _slice_from_mode("mean", client_ttft_avg, client_e2e_avg)
+                mean_slice = _slice_from_mode("mean", _srv_client(client_ttft_avg), _srv_client(client_e2e_avg))
             elif client_ttft_avg is not None:
                 mean_slice = _build_client_fallback_slice(
                     client_ttft_avg,
@@ -4156,9 +4170,9 @@ class ForensicsAnalyzer:
             else:
                 mean_slice = _empty_slice("unavailable")
 
-            p50_slice = _slice_from_mode("p50", client_ttft_p50, client_e2e_p50)
-            p90_slice = _slice_from_mode("p90", client_ttft_p90, client_e2e_p90)
-            p99_slice = _slice_from_mode("p99", client_ttft_p99, client_e2e_p99)
+            p50_slice = _slice_from_mode("p50", _srv_client(client_ttft_p50), _srv_client(client_e2e_p50))
+            p90_slice = _slice_from_mode("p90", _srv_client(client_ttft_p90), _srv_client(client_e2e_p90))
+            p99_slice = _slice_from_mode("p99", _srv_client(client_ttft_p99), _srv_client(client_e2e_p99))
             if not p99_slice["available"] and client_ttft_p99 is not None:
                 p99_slice = _build_client_fallback_slice(
                     client_ttft_p99,
@@ -8696,8 +8710,12 @@ def analyze_forensics(
     partial: bool = False,
     legacy: bool = False,
 ) -> dict[str, Any]:
-    """Run deterministic bottleneck analysis and return the ``forensics.json`` payload."""
-    return ForensicsAnalyzer().analyze(
+    """Run deterministic bottleneck analysis and return the ``forensics.json`` payload.
+
+    Model Services that route to several InferencePools are analyzed once per pool on the
+    pool's own telemetry; see :func:`_apply_pool_attribution` for the service-level result.
+    """
+    result = ForensicsAnalyzer().analyze(
         task,
         client_series=client_series,
         server_telemetry=server_telemetry,
@@ -8706,3 +8724,194 @@ def analyze_forensics(
         partial=partial,
         legacy=legacy,
     )
+    if result.get("telemetry_scope") == "client_only":
+        return result
+    views = resolve_pool_views(sanitize_server_telemetry(server_telemetry))
+    if len(views) < 2:
+        return result
+    pool_results: list[tuple[dict[str, Any], dict[str, Any]]] = []
+    for view in views:
+        meta = dict(view.get("pool") or {})
+        try:
+            pool_result = ForensicsAnalyzer().analyze(
+                task,
+                client_series=client_series,
+                server_telemetry=view,
+                sessions_summary=sessions_summary,
+                warmup_seconds=warmup_seconds,
+                partial=partial,
+                legacy=legacy,
+                pool_scope=True,
+            )
+        except Exception:
+            logger.warning("Per-pool forensics failed for task %s pool %s", task.id, meta.get("id"), exc_info=True)
+            continue
+        pool_results.append((meta, pool_result))
+    if len(pool_results) < 2:
+        return result
+    return _apply_pool_attribution(result, pool_results)
+
+
+_POOL_SEVERITY_WEIGHT: dict[str, float] = {"critical": 3.0, "warning": 2.0, "info": 1.0, "healthy": 0.0}
+_POOL_RESULT_KEYS = (
+    "verdict",
+    "findings",
+    "stage_latency_breakdown",
+    "ttft_decomposition",
+    "routing_vs_cache",
+    "pod_skew",
+    "timeline_buckets",
+    "nixl_bandwidth",
+    "rules_evaluated",
+)
+_POOL_INFERRED_CAVEAT = (
+    "This artifact recorded EPP (router) metrics only as a Model Service aggregate, so this pool's "
+    "breakdown covers its engine stages only and omits EPP processing and the in-cluster routing residual."
+)
+
+
+def _pool_ref(meta: dict[str, Any]) -> dict[str, Any]:
+    return {k: meta.get(k) for k in ("id", "name", "namespace", "topology_mode", "request_share_pct")}
+
+
+def _apply_pool_attribution(
+    result: dict[str, Any],
+    pool_results: list[tuple[dict[str, Any], dict[str, Any]]],
+) -> dict[str, Any]:
+    """Attach per-pool analyses and a service summary that names the bottleneck pool.
+
+    The bottleneck is ranked by verdict severity weighted by the pool's request share, then by
+    its share-weighted mean stage latency. Top-level diagnosis fields (verdict, findings and
+    stage/TTFT breakdowns) are replaced by the bottleneck pool's, tagged with ``pool``, because
+    the merged analysis would subtract one pool's stages from another pool's EPP latency.
+    Client windows, timeline buckets, pod skew and NIXL views stay service-level.
+    """
+    n_pools = len(pool_results)
+    entries: list[dict[str, Any]] = []
+    pools_out: list[dict[str, Any]] = []
+    for meta, pr in pool_results:
+        verdict = pr.get("verdict") if isinstance(pr.get("verdict"), dict) else {}
+        slb = pr.get("stage_latency_breakdown") if isinstance(pr.get("stage_latency_breakdown"), dict) else {}
+        mean_sl = slb.get("mean") if isinstance(slb.get("mean"), dict) else {}
+        share = _finite(meta.get("request_share_pct"))
+        weight = share / 100.0 if share is not None else 1.0 / n_pools
+        severity = str(verdict.get("severity") or "healthy").lower()
+        latency = _finite(mean_sl.get("total_stage_ms")) or _finite(mean_sl.get("ttft_stage_ms"))
+        entries.append(
+            {
+                **_pool_ref(meta),
+                "display_name": meta.get("display_name"),
+                "execution_id": meta.get("execution_id"),
+                "attribution": meta.get("attribution"),
+                "request_rate_rps": meta.get("request_rate_rps"),
+                "request_share_source": meta.get("request_share_source"),
+                "verdict_code": verdict.get("code"),
+                "verdict_label": verdict.get("label"),
+                "severity": severity,
+                "role": verdict.get("role"),
+                "dominant_ttft_stage": slb.get("dominant_ttft_stage"),
+                "dominant_e2e_stage": slb.get("dominant_e2e_stage"),
+                "epp_ttft_mean_ms": _finite(mean_sl.get("epp_ttft_ms")),
+                "ttft_stage_mean_ms": _finite(mean_sl.get("ttft_stage_ms")),
+                "total_stage_mean_ms": _finite(mean_sl.get("total_stage_ms")),
+                "in_cluster_routing_mean_ms": _finite(mean_sl.get("in_cluster_routing_ms")),
+                "impact_score": round(_POOL_SEVERITY_WEIGHT.get(severity, 1.0) * weight, 4),
+                "weighted_latency_ms": round(latency * weight, 3) if latency is not None else None,
+            }
+        )
+        pool_out: dict[str, Any] = {"pool": dict(meta)}
+        for key in _POOL_RESULT_KEYS:
+            pool_out[key] = pr.get(key)
+        if meta.get("attribution") == "namespace_inferred":
+            pool_out["caveat"] = _POOL_INFERRED_CAVEAT
+        pools_out.append(pool_out)
+
+    ranking = sorted(
+        range(n_pools),
+        key=lambda i: (-entries[i]["impact_score"], -(entries[i]["weighted_latency_ms"] or 0.0), i),
+    )
+    b_idx = ranking[0]
+    b_meta, b_result = pool_results[b_idx]
+    b_entry = entries[b_idx]
+    b_name = b_entry.get("name") or b_entry.get("id") or "pool"
+    b_share = b_entry.get("request_share_pct")
+    share_txt = f" ({b_share:.0f}% of requests)" if isinstance(b_share, (int, float)) else ""
+    reason = (
+        f"Pool {b_name}{share_txt} ranks first by verdict severity weighted by request share "
+        f"({b_entry.get('verdict_label') or b_entry.get('verdict_code') or 'Healthy'})."
+    )
+
+    client_ttft_mean = _finite(
+        ((result.get("ttft_decomposition") or {}).get("client_ttft_mean_ms"))
+        if isinstance(result.get("ttft_decomposition"), dict)
+        else None
+    )
+    epp_pairs = [
+        (e["epp_ttft_mean_ms"], _finite(e.get("request_share_pct")))
+        for e in entries
+        if e.get("epp_ttft_mean_ms") is not None
+    ]
+    weighted_epp: float | None = None
+    if len(epp_pairs) == n_pools and all(w is not None for _, w in epp_pairs):
+        total_w = sum(float(w) for _, w in epp_pairs if w is not None)
+        if total_w > 0.0:
+            weighted_epp = round(sum(v * float(w) for v, w in epp_pairs if w is not None) / total_w, 3)
+    attributions = {e.get("attribution") for e in entries}
+    service_summary = {
+        "scope": "model_service",
+        "pool_count": n_pools,
+        "attribution": attributions.pop() if len(attributions) == 1 else "mixed",
+        "bottleneck_pool_id": b_entry.get("id"),
+        "bottleneck_pool_name": b_name,
+        "ranking": [entries[i].get("id") for i in ranking],
+        "reason": reason,
+        "pools": entries,
+        "client_ttft_mean_ms": client_ttft_mean,
+        "traffic_weighted_epp_ttft_mean_ms": weighted_epp,
+        "client_to_epp_gap_ms": (
+            round(client_ttft_mean - weighted_epp, 3)
+            if (client_ttft_mean is not None and weighted_epp is not None)
+            else None
+        ),
+    }
+
+    out = dict(result)
+    b_ref = _pool_ref(b_meta)
+    b_verdict = dict(b_result.get("verdict") or {})
+    if b_verdict.get("reason"):
+        b_verdict["reason"] = f"Pool {b_name}{share_txt}: {b_verdict['reason']}"
+    b_verdict["pool"] = b_ref
+    out["verdict"] = b_verdict
+    for key in ("stage_latency_breakdown", "ttft_decomposition", "routing_vs_cache"):
+        val = b_result.get(key)
+        out[key] = {**val, "pool": b_ref} if isinstance(val, dict) else val
+    out["rules_evaluated"] = b_result.get("rules_evaluated")
+
+    # Findings identical in every pool come from service-wide client data; keep them once untagged.
+    def _finding_key(item: dict[str, Any]) -> tuple[str, str]:
+        return (str(item.get("code") or ""), str(item.get("description") or ""))
+
+    per_pool_keys = [
+        {_finding_key(f) for f in (pr.get("findings") or ()) if isinstance(f, dict)} for _, pr in pool_results
+    ]
+    shared_keys = set.intersection(*per_pool_keys) if per_pool_keys else set()
+    merged_findings: list[dict[str, Any]] = []
+    emitted_shared: set[tuple[str, str]] = set()
+    for idx in ranking:
+        meta, pr = pool_results[idx]
+        for item in pr.get("findings") or ():
+            if not isinstance(item, dict):
+                continue
+            key = _finding_key(item)
+            if key in shared_keys:
+                if key in emitted_shared:
+                    continue
+                emitted_shared.add(key)
+                merged_findings.append(dict(item))
+            else:
+                merged_findings.append({**item, "pool": meta.get("id"), "pool_name": meta.get("name")})
+    issue_findings = [f for f in merged_findings if f.get("code") != "healthy"]
+    out["findings"] = issue_findings or merged_findings[:1]
+    out["pools"] = pools_out
+    out["service_summary"] = service_summary
+    return out

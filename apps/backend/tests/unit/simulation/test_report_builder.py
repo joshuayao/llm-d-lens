@@ -293,8 +293,8 @@ def test_html_report_help_badges_and_csp_safety(sim_env: Path) -> None:
         forensics={"verdict": {"code": "healthy", "label": "Healthy"}},
     )
 
-    assert report_builder.REPORT_TEMPLATE_VERSION_MARKER == "<!-- lens-report-v79 -->"
-    assert "<!-- lens-report-v79 -->" in html_text
+    assert report_builder.REPORT_TEMPLATE_VERSION_MARKER == "<!-- lens-report-v80 -->"
+    assert "<!-- lens-report-v80 -->" in html_text
     assert _EXPECTED_CSP in html_text
     assert ".help-icon" in html_text
     assert ".tooltip.help-tip" in html_text
@@ -1085,7 +1085,7 @@ async def test_legacy_html_without_v3_marker_triggers_rebuild(
     from llm_d_lens.simulation.reporting import builder as report_builder
     from llm_d_lens.simulation.telemetry_post import CLIENT_SERIES_SCHEMA_VERSION, FORENSICS_SCHEMA_VERSION
 
-    assert report_builder.REPORT_TEMPLATE_VERSION_MARKER == "<!-- lens-report-v79 -->"
+    assert report_builder.REPORT_TEMPLATE_VERSION_MARKER == "<!-- lens-report-v80 -->"
     task = _make_task("00000010")
     report_dir = Path(task.task_dir) / "artifacts" / "report"
     report_dir.mkdir(parents=True, exist_ok=True)
@@ -1430,8 +1430,8 @@ def test_html_report_v7_preserves_kv_block_eviction_and_residency_telemetry(sim_
         forensics={"verdict": {"code": "healthy", "label": "Healthy"}},
     )
 
-    assert report_builder.REPORT_TEMPLATE_VERSION_MARKER == "<!-- lens-report-v79 -->"
-    assert "<!-- lens-report-v79 -->" in html_text
+    assert report_builder.REPORT_TEMPLATE_VERSION_MARKER == "<!-- lens-report-v80 -->"
+    assert "<!-- lens-report-v80 -->" in html_text
     embedded = _extract_embedded_report_json(html_text)
     st = embedded["server_telemetry"]
     assert st["cache_config"]["kv_cache_metrics_enabled"] is True
@@ -1528,8 +1528,8 @@ def test_html_report_stacked_area_charts_and_prefill_decode_naming(sim_env: Path
         forensics={"verdict": {"code": "healthy", "label": "Healthy"}},
     )
 
-    assert report_builder.REPORT_TEMPLATE_VERSION_MARKER == "<!-- lens-report-v79 -->"
-    assert "<!-- lens-report-v79 -->" in html_text
+    assert report_builder.REPORT_TEMPLATE_VERSION_MARKER == "<!-- lens-report-v80 -->"
+    assert "<!-- lens-report-v80 -->" in html_text
     assert _EXPECTED_CSP in html_text
     assert ".tooltip.stack-tip" in html_text
     for forbidden in ("innerHTML", "outerHTML", "insertAdjacentHTML", "eval(", "fetch("):
@@ -1692,8 +1692,8 @@ def test_html_report_v9_token_flow_charts_full_width_and_csp(sim_env: Path) -> N
         forensics={"verdict": {"code": "healthy", "label": "Healthy"}},
     )
 
-    assert report_builder.REPORT_TEMPLATE_VERSION_MARKER == "<!-- lens-report-v79 -->"
-    assert "<!-- lens-report-v79 -->" in html_text
+    assert report_builder.REPORT_TEMPLATE_VERSION_MARKER == "<!-- lens-report-v80 -->"
+    assert "<!-- lens-report-v80 -->" in html_text
     assert _EXPECTED_CSP in html_text
     for forbidden in ("innerHTML", "outerHTML", "insertAdjacentHTML", "eval(", "fetch("):
         assert forbidden not in html_text
@@ -1949,8 +1949,8 @@ def test_html_report_v10_system_page_per_node_and_trimming(sim_env: Path) -> Non
         forensics={"verdict": {"code": "healthy", "label": "Healthy"}},
     )
 
-    assert report_builder.REPORT_TEMPLATE_VERSION_MARKER == "<!-- lens-report-v79 -->"
-    assert "<!-- lens-report-v79 -->" in html_text
+    assert report_builder.REPORT_TEMPLATE_VERSION_MARKER == "<!-- lens-report-v80 -->"
+    assert "<!-- lens-report-v80 -->" in html_text
     assert _EXPECTED_CSP in html_text
     for forbidden in ("innerHTML", "outerHTML", "insertAdjacentHTML", "eval(", "fetch("):
         assert forbidden not in html_text
@@ -2426,8 +2426,8 @@ def test_html_report_v11_slot_lanes_and_requests_swimlane(sim_env: Path) -> None
         server_telemetry=_sample_server_telemetry(),
         forensics={"verdict": {"code": "healthy", "label": "Healthy"}},
     )
-    assert report_builder.REPORT_TEMPLATE_VERSION_MARKER == "<!-- lens-report-v79 -->"
-    assert "<!-- lens-report-v79 -->" in html_text
+    assert report_builder.REPORT_TEMPLATE_VERSION_MARKER == "<!-- lens-report-v80 -->"
+    assert "<!-- lens-report-v80 -->" in html_text
     assert _EXPECTED_CSP in html_text
     for forbidden in ("innerHTML", "outerHTML", "insertAdjacentHTML", "eval(", "fetch("):
         assert forbidden not in html_text
@@ -2740,8 +2740,8 @@ def test_html_report_v12_unified_fine_grained_svg_heatmap(sim_env: Path) -> None
         server_telemetry=_sample_server_telemetry(),
         forensics={"verdict": {"code": "healthy", "label": "Healthy"}},
     )
-    assert report_builder.REPORT_TEMPLATE_VERSION_MARKER == "<!-- lens-report-v79 -->"
-    assert "<!-- lens-report-v79 -->" in html_text
+    assert report_builder.REPORT_TEMPLATE_VERSION_MARKER == "<!-- lens-report-v80 -->"
+    assert "<!-- lens-report-v80 -->" in html_text
     assert _EXPECTED_CSP in html_text
     for forbidden in ("innerHTML", "outerHTML", "insertAdjacentHTML", "eval(", "fetch("):
         assert forbidden not in html_text
@@ -2951,8 +2951,8 @@ def test_html_report_v14_bottlenecks_stage_latency_breakdown(sim_env: Path) -> N
     charts_js = assets_dir.joinpath("report_charts.js").read_text(encoding="utf-8")
 
     # 1. Template version, subnav order, and valid CSS theme variables
-    assert report_builder.REPORT_TEMPLATE_VERSION_MARKER == "<!-- lens-report-v79 -->"
-    assert "<!-- lens-report-v79 -->" in template_html
+    assert report_builder.REPORT_TEMPLATE_VERSION_MARKER == "<!-- lens-report-v80 -->"
+    assert "<!-- lens-report-v80 -->" in template_html
     b_verdict_pos = template_html.find('<a href="#b-verdict" data-page="bottlenecks">Verdict &amp; Findings</a>')
     s_lat_pos = template_html.find('<a href="#s-latency" data-page="serving">Latency &amp; Stage Breakdown</a>')
     s_ttft_pos = template_html.find('<a href="#s-ttft-decomp" data-page="serving">TTFT Decomposition</a>')
@@ -3108,7 +3108,7 @@ def test_html_report_v14_bottlenecks_stage_latency_breakdown(sim_env: Path) -> N
         server_telemetry=_sample_server_telemetry(),
         forensics=forensics_payload,
     )
-    assert "<!-- lens-report-v79 -->" in html_text
+    assert "<!-- lens-report-v80 -->" in html_text
     assert _EXPECTED_CSP in html_text
     for forbidden in ("innerHTML", "outerHTML", "insertAdjacentHTML", "eval(", "fetch("):
         assert forbidden not in html_text
@@ -3358,8 +3358,8 @@ def test_html_report_v15_help_formulas_engine_agnostic_and_dom_safety(sim_env: P
     charts_js = assets_dir.joinpath("report_charts.js").read_text(encoding="utf-8")
 
     # 1. Version marker, CSS classes, widened tooltip max-width, and zero unsafe DOM sinks
-    assert report_builder.REPORT_TEMPLATE_VERSION_MARKER == "<!-- lens-report-v79 -->"
-    assert "<!-- lens-report-v79 -->" in template_html
+    assert report_builder.REPORT_TEMPLATE_VERSION_MARKER == "<!-- lens-report-v80 -->"
+    assert "<!-- lens-report-v80 -->" in template_html
     assert "max-width: 360px" in template_html
     for css_cls in (".help-tip-formula-wrap", ".help-tip-formula-label", ".help-tip-formula"):
         assert css_cls in template_html
@@ -3459,7 +3459,7 @@ process.stdout.write(JSON.stringify({ texts: ctx.HELP_TEXTS, formulas: ctx.HELP_
             "routing_vs_cache": {"epp_expected_hit_pct": 85.0, "vllm_actual_hit_pct": 70.0, "gap_pct": 15.0},
         },
     )
-    assert "<!-- lens-report-v79 -->" in html_text
+    assert "<!-- lens-report-v80 -->" in html_text
     embedded = _extract_embedded_report_json(html_text)
     charts_js_path = Path(str(assets_dir.joinpath("report_charts.js")))
 
@@ -3720,8 +3720,8 @@ def test_render_html_report_log_severity_classifier_and_highlighting(sim_env: Pa
         forensics={"verdict": {"code": "healthy", "label": "Healthy", "severity": "info"}},
     )
     assert "supersecret-indented-token" not in html_text
-    assert report_builder.REPORT_TEMPLATE_VERSION_MARKER == "<!-- lens-report-v79 -->"
-    assert "<!-- lens-report-v79 -->" in html_text
+    assert report_builder.REPORT_TEMPLATE_VERSION_MARKER == "<!-- lens-report-v80 -->"
+    assert "<!-- lens-report-v80 -->" in html_text
     assert ".log-line-err { color: var(--crit); }" in html_text
     assert ".log-line-warn { color: var(--warn); }" in html_text
     for forbidden in ("innerHTML", "outerHTML", "insertAdjacentHTML", "eval(", "fetch("):
@@ -4100,8 +4100,8 @@ def test_render_html_report_warmup_and_drain_boundary_labels(sim_env: Path) -> N
         server_telemetry=_sample_server_telemetry(),
         forensics={"verdict": {"code": "healthy", "label": "Healthy"}},
     )
-    assert report_builder.REPORT_TEMPLATE_VERSION_MARKER == "<!-- lens-report-v79 -->"
-    assert "<!-- lens-report-v79 -->" in html_text
+    assert report_builder.REPORT_TEMPLATE_VERSION_MARKER == "<!-- lens-report-v80 -->"
+    assert "<!-- lens-report-v80 -->" in html_text
     for forbidden in ("innerHTML", "outerHTML", "insertAdjacentHTML", "eval(", "document.write"):
         assert forbidden not in html_text
 
@@ -4464,8 +4464,8 @@ def test_html_report_v20_serving_flow_banner_and_grafana_subtitle_cleanup(sim_en
         server_telemetry=server_with_pods,
         forensics={"verdict": {"code": "healthy", "label": "Healthy"}},
     )
-    assert report_builder.REPORT_TEMPLATE_VERSION_MARKER == "<!-- lens-report-v79 -->"
-    assert "<!-- lens-report-v79 -->" in html_with_pods
+    assert report_builder.REPORT_TEMPLATE_VERSION_MARKER == "<!-- lens-report-v80 -->"
+    assert "<!-- lens-report-v80 -->" in html_with_pods
 
     html_no_pods = render_html_report(
         task,
@@ -4658,8 +4658,8 @@ def test_html_report_v21_configured_concurrency_reference_line(sim_env: Path) ->
         server_telemetry=_sample_server_telemetry(),
         forensics={"verdict": {"code": "healthy", "label": "Healthy"}},
     )
-    assert report_builder.REPORT_TEMPLATE_VERSION_MARKER == "<!-- lens-report-v79 -->"
-    assert "<!-- lens-report-v79 -->" in html_conc
+    assert report_builder.REPORT_TEMPLATE_VERSION_MARKER == "<!-- lens-report-v80 -->"
+    assert "<!-- lens-report-v80 -->" in html_conc
     for forbidden in ("innerHTML", "outerHTML", "insertAdjacentHTML", "eval(", "document.write"):
         assert forbidden not in html_conc
 
@@ -4900,11 +4900,11 @@ def test_html_report_v22_saturation_timeline_and_cache_routing_grid(sim_env: Pat
 
     from llm_d_lens.simulation.reporting import builder as report_builder
 
-    assert report_builder.REPORT_TEMPLATE_VERSION_MARKER == "<!-- lens-report-v79 -->"
+    assert report_builder.REPORT_TEMPLATE_VERSION_MARKER == "<!-- lens-report-v80 -->"
     assets_dir = importlib.resources.files("llm_d_lens.simulation.reporting").joinpath("assets")
     template_html = assets_dir.joinpath("report_template.html").read_text(encoding="utf-8")
     charts_js = assets_dir.joinpath("report_charts.js").read_text(encoding="utf-8")
-    assert "<!-- lens-report-v79 -->" in template_html
+    assert "<!-- lens-report-v80 -->" in template_html
     for css_cls in (
         ".sat-role-card",
         ".sat-state-bar",
@@ -5056,7 +5056,7 @@ def test_html_report_v22_saturation_timeline_and_cache_routing_grid(sim_env: Pat
         server_telemetry=_sample_server_telemetry(),
         forensics=forensics_disagg,
     )
-    assert "<!-- lens-report-v79 -->" in html_disagg
+    assert "<!-- lens-report-v80 -->" in html_disagg
     for forbidden in ("innerHTML", "outerHTML", "insertAdjacentHTML", "eval(", "document.write"):
         assert forbidden not in html_disagg
 
@@ -5528,11 +5528,11 @@ def test_html_report_v23_serving_slo_and_kv_tier_share(sim_env: Path) -> None:
 
     from llm_d_lens.simulation.reporting import builder as report_builder
 
-    assert report_builder.REPORT_TEMPLATE_VERSION_MARKER == "<!-- lens-report-v79 -->"
+    assert report_builder.REPORT_TEMPLATE_VERSION_MARKER == "<!-- lens-report-v80 -->"
     assets_dir = importlib.resources.files("llm_d_lens.simulation.reporting").joinpath("assets")
     template_html = assets_dir.joinpath("report_template.html").read_text(encoding="utf-8")
     charts_js = assets_dir.joinpath("report_charts.js").read_text(encoding="utf-8")
-    assert "<!-- lens-report-v79 -->" in template_html
+    assert "<!-- lens-report-v80 -->" in template_html
     for css_cls in (".kv-tier-grid", ".kv-tier-pill", ".kv-tier-head", ".kv-tier-val", ".kv-tier-sub"):
         assert css_cls in template_html
     for token in (
@@ -5649,7 +5649,7 @@ def test_html_report_v23_serving_slo_and_kv_tier_share(sim_env: Path) -> None:
             }
         },
     )
-    assert "<!-- lens-report-v79 -->" in html_slo
+    assert "<!-- lens-report-v80 -->" in html_slo
     for forbidden in ("innerHTML", "outerHTML", "insertAdjacentHTML", "eval(", "document.write"):
         assert forbidden not in html_slo
     embedded_slo = json.loads(
@@ -6013,7 +6013,7 @@ def test_html_report_v25_pd_stage_latency_ttft_decomp_and_client_fallback(sim_en
     assert CLIENT_SERIES_SCHEMA_VERSION >= 9
     assert FORENSICS_SCHEMA_VERSION >= 8
     assert SERVER_TELEMETRY_SCHEMA_VERSION >= 8
-    assert report_builder.REPORT_TEMPLATE_VERSION_MARKER == "<!-- lens-report-v79 -->"
+    assert report_builder.REPORT_TEMPLATE_VERSION_MARKER == "<!-- lens-report-v80 -->"
 
     node_bin = shutil.which("node")
     if not node_bin:
@@ -6311,7 +6311,7 @@ def test_html_report_v25_pd_stage_latency_ttft_decomp_and_client_fallback(sim_en
         },
     }
     html_pd = render_html_report(t_pd, client_series=cs_pd, server_telemetry=st_pd, forensics=forensics_pd)
-    assert "<!-- lens-report-v79 -->" in html_pd
+    assert "<!-- lens-report-v80 -->" in html_pd
     emb_pd = _extract_embedded_report_json(html_pd)
 
     # 2. Legacy pooled P/D with NIXL
@@ -6606,7 +6606,7 @@ def test_html_report_v26_swimlane_height_parity(sim_env: Path) -> None:
     """v26 offline HTML report: SwimlaneCanvas matches sibling .chart-box height at low concurrency and caps scroll at 360px."""
     from llm_d_lens.simulation.reporting import builder as report_builder
 
-    assert report_builder.REPORT_TEMPLATE_VERSION_MARKER == "<!-- lens-report-v79 -->"
+    assert report_builder.REPORT_TEMPLATE_VERSION_MARKER == "<!-- lens-report-v80 -->"
 
     node_bin = shutil.which("node")
     if not node_bin:
@@ -6643,7 +6643,7 @@ def test_html_report_v26_swimlane_height_parity(sim_env: Path) -> None:
         forensics={"verdict": {"code": "healthy", "title": "Healthy"}, "findings": []},
         client_series=cs,
     )
-    assert "<!-- lens-report-v79 -->" in html_text
+    assert "<!-- lens-report-v80 -->" in html_text
     embedded = _extract_embedded_report_json(html_text)
 
     assets_dir = importlib.resources.files("llm_d_lens.simulation.reporting").joinpath("assets")
@@ -6893,7 +6893,7 @@ def test_historical_trace_replayer_bundle_and_stale_refresh_succeeds(sim_env: Pa
     _refresh_stale_report_for_bundle(task, raw_task_dir, report_dir, simulation_service.task_root())
     refreshed_forensics = json.loads((report_dir / "forensics.json").read_text(encoding="utf-8"))
     assert refreshed_forensics["schema_version"] == FORENSICS_SCHEMA_VERSION
-    assert "<!-- lens-report-v79 -->" in (report_dir / "index.html").read_text(encoding="utf-8")
+    assert "<!-- lens-report-v80 -->" in (report_dir / "index.html").read_text(encoding="utf-8")
 
     bundle = build_bundle_tar_gz(task)
     assert bundle.is_file()
@@ -6903,7 +6903,7 @@ def test_html_report_v27_offload_multi_tier_usage_and_split_charts(sim_env: Path
     """v27 offline HTML report: #s-offload shows VRAM/CPU/NVMe tier usage KPIs and separates % tier usage from MiB/s throughput."""
     from llm_d_lens.simulation.reporting import builder as report_builder
 
-    assert report_builder.REPORT_TEMPLATE_VERSION_MARKER == "<!-- lens-report-v79 -->"
+    assert report_builder.REPORT_TEMPLATE_VERSION_MARKER == "<!-- lens-report-v80 -->"
 
     node_bin = shutil.which("node")
     if not node_bin:
@@ -6977,7 +6977,7 @@ def test_html_report_v27_offload_multi_tier_usage_and_split_charts(sim_env: Path
         client_series=_sample_client_series(),
         server_telemetry=srv_agg,
     )
-    assert "<!-- lens-report-v79 -->" in html_agg
+    assert "<!-- lens-report-v80 -->" in html_agg
 
     # Case B: Disaggregated / NIXL topology with missing CPU & NVMe tiers
     task_nixl = _make_task("00000041", name="Disagg NIXL Offload")
@@ -7011,7 +7011,7 @@ def test_html_report_v27_offload_multi_tier_usage_and_split_charts(sim_env: Path
         client_series=_sample_client_series(),
         server_telemetry=srv_nixl,
     )
-    assert "<!-- lens-report-v79 -->" in html_nixl
+    assert "<!-- lens-report-v80 -->" in html_nixl
 
     vm_harness = r"""
 const fs = require("fs");
@@ -7266,8 +7266,8 @@ def test_v28_summary_csv_tpot_unit_pd_peak_kv_and_template_css(sim_env: Path) ->
 
     assets_dir = importlib.resources.files("llm_d_lens.simulation.reporting").joinpath("assets")
     template_html = assets_dir.joinpath("report_template.html").read_text(encoding="utf-8")
-    assert report_builder.REPORT_TEMPLATE_VERSION_MARKER == "<!-- lens-report-v79 -->"
-    assert template_html.splitlines()[1].strip() == "<!-- lens-report-v79 -->"
+    assert report_builder.REPORT_TEMPLATE_VERSION_MARKER == "<!-- lens-report-v80 -->"
+    assert template_html.splitlines()[1].strip() == "<!-- lens-report-v80 -->"
     for css_token in (".badge.violet", ".finding-evidence-row", ".finding-evidence-chip", ".turn-analysis-card"):
         assert css_token in template_html
 
@@ -7406,7 +7406,7 @@ def test_html_report_v29_granular_ttft_decomp_and_opacity(sim_env: Path) -> None
     """v29 offline HTML report: v2 non-overlapping TTFT bar, sub-300ms bucket guard, legacy read-only fallback, and engine-neutral help."""
     from llm_d_lens.simulation.reporting import builder as report_builder
 
-    assert report_builder.REPORT_TEMPLATE_VERSION_MARKER == "<!-- lens-report-v79 -->"
+    assert report_builder.REPORT_TEMPLATE_VERSION_MARKER == "<!-- lens-report-v80 -->"
 
     node_bin = shutil.which("node")
     if not node_bin:
@@ -7585,7 +7585,7 @@ def test_html_report_v29_granular_ttft_decomp_and_opacity(sim_env: Path) -> None
         },
     }
     html_explicit = render_html_report(t_explicit, client_series=cs, server_telemetry=st_pd, forensics=f_explicit)
-    assert "<!-- lens-report-v79 -->" in html_explicit
+    assert "<!-- lens-report-v80 -->" in html_explicit
     emb_explicit = _extract_embedded_report_json(html_explicit)
 
     # Case B: v2 synthesis from summary_by_role without forensics.stage_latency_breakdown
@@ -8185,7 +8185,7 @@ def test_html_report_v30_six_slice_ttft_decomp_and_historical_synthesis(sim_env:
     """v30 offline HTML report: additive Mean TTFT bar, non-additive marginal quantiles, unfabricated Min/Max, EmptyState guard, and XSS-safe tooltips."""
     from llm_d_lens.simulation.reporting import builder as report_builder
 
-    assert report_builder.REPORT_TEMPLATE_VERSION_MARKER == "<!-- lens-report-v79 -->"
+    assert report_builder.REPORT_TEMPLATE_VERSION_MARKER == "<!-- lens-report-v80 -->"
 
     node_bin = shutil.which("node")
     if not node_bin:
@@ -8196,7 +8196,7 @@ def test_html_report_v30_six_slice_ttft_decomp_and_historical_synthesis(sim_env:
     charts_js = assets_dir.joinpath("report_charts.js").read_text(encoding="utf-8")
     charts_js_path = Path(str(assets_dir.joinpath("report_charts.js")))
 
-    assert template_html.splitlines()[1].strip() == "<!-- lens-report-v79 -->"
+    assert template_html.splitlines()[1].strip() == "<!-- lens-report-v80 -->"
     assert ".stack-tip-note" in template_html
     assert ".ttft-quantiles-table" in template_html
     assert '"Measured Component Quantiles":' in charts_js
@@ -8416,7 +8416,7 @@ def test_html_report_v30_six_slice_ttft_decomp_and_historical_synthesis(sim_env:
         server_telemetry=st_stub,
         forensics=f_explicit,
     )
-    assert "<!-- lens-report-v79 -->" in html_explicit
+    assert "<!-- lens-report-v80 -->" in html_explicit
     emb_explicit = _extract_embedded_report_json(html_explicit)
 
     # Case B: Historical synthesis when forensics.stage_latency_breakdown is absent
@@ -8837,7 +8837,7 @@ def test_html_report_v31_latency_over_time_6_stat_selector(sim_env: Path) -> Non
     from llm_d_lens.simulation.reporting import builder as report_builder
     from llm_d_lens.simulation.telemetry_post import build_client_series
 
-    assert report_builder.REPORT_TEMPLATE_VERSION_MARKER == "<!-- lens-report-v79 -->"
+    assert report_builder.REPORT_TEMPLATE_VERSION_MARKER == "<!-- lens-report-v80 -->"
 
     node_bin = shutil.which("node")
     if not node_bin:
@@ -8848,7 +8848,7 @@ def test_html_report_v31_latency_over_time_6_stat_selector(sim_env: Path) -> Non
     charts_js = assets_dir.joinpath("report_charts.js").read_text(encoding="utf-8")
     charts_js_path = Path(str(assets_dir.joinpath("report_charts.js")))
 
-    assert template_html.splitlines()[1].strip() == "<!-- lens-report-v79 -->"
+    assert template_html.splitlines()[1].strip() == "<!-- lens-report-v80 -->"
     assert ".pill-btn:disabled, .pill-btn.muted" in template_html
     assert ".perf-controls" in template_html
     for forbidden in ("innerHTML", "outerHTML", "insertAdjacentHTML", "eval(", "fetch("):
@@ -8898,7 +8898,7 @@ def test_html_report_v31_latency_over_time_6_stat_selector(sim_env: Path) -> Non
         server_telemetry=_sample_server_telemetry(),
         forensics={"verdict": {"code": "healthy", "label": "Healthy"}},
     )
-    assert "<!-- lens-report-v79 -->" in html_full
+    assert "<!-- lens-report-v80 -->" in html_full
     for forbidden in ("innerHTML", "outerHTML", "insertAdjacentHTML", "eval(", "fetch("):
         assert forbidden not in html_full
     emb_full = _extract_embedded_report_json(html_full)
@@ -9198,7 +9198,7 @@ def test_html_report_v32_warmup_vs_steady_state_6_stat_chart(sim_env: Path) -> N
     from llm_d_lens.simulation.service import _build_telemetry_evidence_pack
     from llm_d_lens.simulation.telemetry_post import build_client_series
 
-    assert report_builder.REPORT_TEMPLATE_VERSION_MARKER == "<!-- lens-report-v79 -->"
+    assert report_builder.REPORT_TEMPLATE_VERSION_MARKER == "<!-- lens-report-v80 -->"
 
     node_bin = shutil.which("node")
     if not node_bin:
@@ -9209,7 +9209,7 @@ def test_html_report_v32_warmup_vs_steady_state_6_stat_chart(sim_env: Path) -> N
     charts_js = assets_dir.joinpath("report_charts.js").read_text(encoding="utf-8")
     charts_js_path = Path(str(assets_dir.joinpath("report_charts.js")))
 
-    assert template_html.splitlines()[1].strip() == "<!-- lens-report-v79 -->"
+    assert template_html.splitlines()[1].strip() == "<!-- lens-report-v80 -->"
     for forbidden in ("innerHTML", "outerHTML", "insertAdjacentHTML", "eval(", "fetch("):
         assert forbidden not in charts_js
     for help_key in (
@@ -9320,7 +9320,7 @@ def test_html_report_v32_warmup_vs_steady_state_6_stat_chart(sim_env: Path) -> N
         server_telemetry=_sample_server_telemetry(),
         forensics={"verdict": {"code": "healthy", "label": "Healthy"}},
     )
-    assert "<!-- lens-report-v79 -->" in html_full
+    assert "<!-- lens-report-v80 -->" in html_full
     for forbidden in ("innerHTML", "outerHTML", "insertAdjacentHTML", "eval(", "fetch("):
         assert forbidden not in html_full
     emb_full = _extract_embedded_report_json(html_full)
@@ -9789,7 +9789,7 @@ def test_html_report_v33_workload_page_and_node_dom(sim_env: Path) -> None:
     """v33 offline report renders the Workload tab across profiling/full windows, multi-turn/single-turn, and legacy fallbacks."""
     from llm_d_lens.simulation.reporting import builder as report_builder
 
-    assert report_builder.REPORT_TEMPLATE_VERSION_MARKER == "<!-- lens-report-v79 -->"
+    assert report_builder.REPORT_TEMPLATE_VERSION_MARKER == "<!-- lens-report-v80 -->"
 
     node_bin = shutil.which("node")
     if not node_bin:
@@ -9800,7 +9800,7 @@ def test_html_report_v33_workload_page_and_node_dom(sim_env: Path) -> None:
     charts_js = assets_dir.joinpath("report_charts.js").read_text(encoding="utf-8")
     charts_js_path = Path(str(assets_dir.joinpath("report_charts.js")))
 
-    assert template_html.splitlines()[1].strip() == "<!-- lens-report-v79 -->"
+    assert template_html.splitlines()[1].strip() == "<!-- lens-report-v80 -->"
     for forbidden in ("innerHTML", "outerHTML", "insertAdjacentHTML", "eval(", "fetch("):
         assert forbidden not in charts_js
 
@@ -9939,7 +9939,7 @@ def test_html_report_v33_workload_page_and_node_dom(sim_env: Path) -> None:
         server_telemetry=_sample_server_telemetry(),
         forensics={"verdict": {"code": "healthy", "label": "Healthy"}},
     )
-    assert "<!-- lens-report-v79 -->" in html_rich
+    assert "<!-- lens-report-v80 -->" in html_rich
     emb_rich = _extract_embedded_report_json(html_rich)
 
     # 2. Single-turn fallback-to-full payload
@@ -10330,7 +10330,7 @@ def test_html_report_v34_per_node_and_per_nic_system_page(sim_env: Path) -> None
     """v34 offline report supports synchronized per-node System charts, per-NIC Network RX/TX, select persistence, and legacy fallback."""
     from llm_d_lens.simulation.reporting import builder as report_builder
 
-    assert report_builder.REPORT_TEMPLATE_VERSION_MARKER == "<!-- lens-report-v79 -->"
+    assert report_builder.REPORT_TEMPLATE_VERSION_MARKER == "<!-- lens-report-v80 -->"
 
     node_bin = shutil.which("node")
     if not node_bin:
@@ -10341,7 +10341,7 @@ def test_html_report_v34_per_node_and_per_nic_system_page(sim_env: Path) -> None
     charts_js = assets_dir.joinpath("report_charts.js").read_text(encoding="utf-8")
     charts_js_path = Path(str(assets_dir.joinpath("report_charts.js")))
 
-    assert template_html.splitlines()[1].strip() == "<!-- lens-report-v79 -->"
+    assert template_html.splitlines()[1].strip() == "<!-- lens-report-v80 -->"
     for forbidden in ("innerHTML", "outerHTML", "insertAdjacentHTML", "eval(", "fetch("):
         assert forbidden not in charts_js
         assert forbidden not in template_html
@@ -11052,7 +11052,7 @@ def test_html_report_v35_adaptive_system_units(sim_env: Path) -> None:
     """v35 offline report scales System bytes & byte-rates adaptively across B..PiB and B/s..PiB/s."""
     from llm_d_lens.simulation.reporting import builder as report_builder
 
-    assert report_builder.REPORT_TEMPLATE_VERSION_MARKER == "<!-- lens-report-v79 -->"
+    assert report_builder.REPORT_TEMPLATE_VERSION_MARKER == "<!-- lens-report-v80 -->"
 
     node_bin = shutil.which("node")
     if not node_bin:
@@ -11063,7 +11063,7 @@ def test_html_report_v35_adaptive_system_units(sim_env: Path) -> None:
     charts_js = assets_dir.joinpath("report_charts.js").read_text(encoding="utf-8")
     charts_js_path = Path(str(assets_dir.joinpath("report_charts.js")))
 
-    assert template_html.splitlines()[1].strip() == "<!-- lens-report-v79 -->"
+    assert template_html.splitlines()[1].strip() == "<!-- lens-report-v80 -->"
     for key in (
         "Host Memory Usage",
         "Disk I/O & Capacity",
@@ -11550,8 +11550,8 @@ def test_html_report_v38_per_request_scatter_and_window_toggle(sim_env: Path) ->
     charts_js_path = Path(str(assets_dir.joinpath("report_charts.js")))
     charts_js = charts_js_path.read_text(encoding="utf-8")
 
-    assert report_builder.REPORT_TEMPLATE_VERSION_MARKER == "<!-- lens-report-v79 -->"
-    assert template_html.splitlines()[1].strip() == "<!-- lens-report-v79 -->"
+    assert report_builder.REPORT_TEMPLATE_VERSION_MARKER == "<!-- lens-report-v80 -->"
+    assert template_html.splitlines()[1].strip() == "<!-- lens-report-v80 -->"
     assert '<a href="#r-buckets" data-page="requests">Buckets &amp; Scatter</a>' in template_html
 
     for key in (
@@ -11726,7 +11726,7 @@ def test_html_report_v38_per_request_scatter_and_window_toggle(sim_env: Path) ->
         server_telemetry=_sample_server_telemetry(),
         forensics={"verdict": {"code": "healthy", "label": "Healthy"}},
     )
-    assert "<!-- lens-report-v79 -->" in html_text
+    assert "<!-- lens-report-v80 -->" in html_text
     for forbidden in ("innerHTML", "outerHTML", "insertAdjacentHTML", "eval(", "fetch("):
         assert forbidden not in html_text
 
@@ -11988,8 +11988,8 @@ def test_html_report_v39_responsive_charts_and_reflow(sim_env: Path) -> None:
     template_html = Path(str(assets_dir.joinpath("report_template.html"))).read_text(encoding="utf-8")
     charts_js_path = Path(str(assets_dir.joinpath("report_charts.js")))
 
-    assert report_builder.REPORT_TEMPLATE_VERSION_MARKER == "<!-- lens-report-v79 -->"
-    assert template_html.splitlines()[1].strip() == "<!-- lens-report-v79 -->"
+    assert report_builder.REPORT_TEMPLATE_VERSION_MARKER == "<!-- lens-report-v80 -->"
+    assert template_html.splitlines()[1].strip() == "<!-- lens-report-v80 -->"
     for css_snippet in (
         ".grid-2 > :last-child:nth-child(odd)",
         ".chart-box svg, .sat-chart-wrap svg, .report-page svg",
@@ -12723,8 +12723,8 @@ def test_v40_swimlane_session_highlighting_node_vm() -> None:
     template_html = Path(str(assets_dir.joinpath("report_template.html"))).read_text(encoding="utf-8")
     charts_js_path = Path(str(assets_dir.joinpath("report_charts.js")))
 
-    assert report_builder.REPORT_TEMPLATE_VERSION_MARKER == "<!-- lens-report-v79 -->"
-    assert template_html.splitlines()[1].strip() == "<!-- lens-report-v79 -->"
+    assert report_builder.REPORT_TEMPLATE_VERSION_MARKER == "<!-- lens-report-v80 -->"
+    assert template_html.splitlines()[1].strip() == "<!-- lens-report-v80 -->"
 
     vm_harness = r"""
 const fs = require("fs");
@@ -13165,7 +13165,7 @@ def test_v41_workload_config_section_and_node_dom(sim_env: Path) -> None:
     """v41 Workload page renders #w-config parity summary across concurrency, fixed-schedule, unbounded, and summary-only runs."""
     from llm_d_lens.simulation.reporting import builder as report_builder
 
-    assert report_builder.REPORT_TEMPLATE_VERSION_MARKER == "<!-- lens-report-v79 -->"
+    assert report_builder.REPORT_TEMPLATE_VERSION_MARKER == "<!-- lens-report-v80 -->"
 
     node_bin = shutil.which("node")
     if not node_bin:
@@ -13176,7 +13176,7 @@ def test_v41_workload_config_section_and_node_dom(sim_env: Path) -> None:
     charts_js = assets_dir.joinpath("report_charts.js").read_text(encoding="utf-8")
     charts_js_path = Path(str(assets_dir.joinpath("report_charts.js")))
 
-    assert template_html.splitlines()[1].strip() == "<!-- lens-report-v79 -->"
+    assert template_html.splitlines()[1].strip() == "<!-- lens-report-v80 -->"
     w_cfg_pos = template_html.find('href="#w-config" data-page="workload">Configuration</a>')
     w_kpi_pos = template_html.find('href="#w-kpis" data-page="workload">Summary</a>')
     assert 0 < w_cfg_pos < w_kpi_pos
@@ -13280,7 +13280,7 @@ def test_v41_workload_config_section_and_node_dom(sim_env: Path) -> None:
             server_telemetry=_sample_server_telemetry(),
             forensics={"verdict": {"code": "healthy", "label": "Healthy"}},
         )
-        assert "<!-- lens-report-v79 -->" in html_text
+        assert "<!-- lens-report-v80 -->" in html_text
         return _extract_embedded_report_json(html_text)
 
     emb_conc = _build_payload("00000047")
@@ -13617,8 +13617,8 @@ def test_v42_hardware_page_and_node_dom(sim_env: Path) -> None:
     charts_js_path = Path(str(assets_dir.joinpath("report_charts.js")))
 
     # 1. Template version marker, sidebar nav-group order, and zero unsafe DOM sinks
-    assert report_builder.REPORT_TEMPLATE_VERSION_MARKER == "<!-- lens-report-v79 -->"
-    assert "<!-- lens-report-v79 -->" in template_html
+    assert report_builder.REPORT_TEMPLATE_VERSION_MARKER == "<!-- lens-report-v80 -->"
+    assert "<!-- lens-report-v80 -->" in template_html
     for forbidden in (
         "innerHTML",
         "outerHTML",
@@ -13803,7 +13803,7 @@ def test_v42_hardware_page_and_node_dom(sim_env: Path) -> None:
         server_telemetry=server_full,
         run_manifest=manifest_full,
     )
-    assert "<!-- lens-report-v79 -->" in html_full
+    assert "<!-- lens-report-v80 -->" in html_full
     emb_full = _extract_embedded_report_json(html_full)
     assert emb_full["task"]["hardware"] == "8xH100-SXM5-80GB"
 
@@ -14173,8 +14173,8 @@ def test_v43_throughput_over_time_area_and_arrived_node_dom(sim_env: Path) -> No
     template_html = assets_dir.joinpath("report_template.html").read_text(encoding="utf-8")
     charts_js_path = Path(str(assets_dir.joinpath("report_charts.js")))
 
-    assert report_builder.REPORT_TEMPLATE_VERSION_MARKER == "<!-- lens-report-v79 -->"
-    assert "<!-- lens-report-v79 -->" in template_html
+    assert report_builder.REPORT_TEMPLATE_VERSION_MARKER == "<!-- lens-report-v80 -->"
+    assert "<!-- lens-report-v80 -->" in template_html
 
     node_bin = shutil.which("node")
     assert node_bin is not None, "Node.js is required to validate report_charts.js"
@@ -14221,7 +14221,7 @@ def test_v43_throughput_over_time_area_and_arrived_node_dom(sim_env: Path) -> No
         if bucket_seconds is not None:
             cs["bucket_seconds"] = bucket_seconds
         html_out = render_html_report(task, client_series=cs, server_telemetry=_sample_server_telemetry())
-        assert "<!-- lens-report-v79 -->" in html_out
+        assert "<!-- lens-report-v80 -->" in html_out
         return _extract_embedded_report_json(html_out)
 
     emb_full = _build_payload(
@@ -14599,8 +14599,8 @@ def test_v44_latency_stat_dots_and_light_mode_pills_node_dom(sim_env: Path) -> N
     template_html = assets_dir.joinpath("report_template.html").read_text(encoding="utf-8")
     charts_js_path = Path(str(assets_dir.joinpath("report_charts.js")))
 
-    assert report_builder.REPORT_TEMPLATE_VERSION_MARKER == "<!-- lens-report-v79 -->"
-    assert template_html.splitlines()[1].strip() == "<!-- lens-report-v79 -->"
+    assert report_builder.REPORT_TEMPLATE_VERSION_MARKER == "<!-- lens-report-v80 -->"
+    assert template_html.splitlines()[1].strip() == "<!-- lens-report-v80 -->"
 
     task = _make_task("00000044")
     cs = {
@@ -14648,7 +14648,7 @@ def test_v44_latency_stat_dots_and_light_mode_pills_node_dom(sim_env: Path) -> N
         },
     }
     html_out = render_html_report(task, client_series=cs, server_telemetry=_sample_server_telemetry())
-    assert "<!-- lens-report-v79 -->" in html_out
+    assert "<!-- lens-report-v80 -->" in html_out
 
     # Light Mode pill contrast and stat-dot CSS assertions in rendered HTML
     assert "display: inline-flex; align-items: center; gap: 5px;" in html_out
@@ -14924,8 +14924,8 @@ def test_v45_mckinsey_light_mode_report_tokens_contrast_and_invariance(sim_env: 
     template_html = assets_dir.joinpath("report_template.html").read_text(encoding="utf-8")
     charts_js = assets_dir.joinpath("report_charts.js").read_text(encoding="utf-8")
 
-    assert report_builder.REPORT_TEMPLATE_VERSION_MARKER == "<!-- lens-report-v79 -->"
-    assert template_html.splitlines()[1].strip() == "<!-- lens-report-v79 -->"
+    assert report_builder.REPORT_TEMPLATE_VERSION_MARKER == "<!-- lens-report-v80 -->"
+    assert template_html.splitlines()[1].strip() == "<!-- lens-report-v80 -->"
 
     # 1. Verify Dark Mode :root block is 100% preserved
     root_match = re.search(r":root\s*\{([^}]*)\}", template_html, re.DOTALL)
@@ -14979,7 +14979,7 @@ def test_v45_mckinsey_light_mode_report_tokens_contrast_and_invariance(sim_env: 
     # 3. Render an HTML report and assert Light Mode component overrides & @media print
     task = _make_task("00000045")
     html_out = render_html_report(task, server_telemetry=_sample_server_telemetry())
-    assert "<!-- lens-report-v79 -->" in html_out
+    assert "<!-- lens-report-v80 -->" in html_out
     for expected_css in (
         'html[data-theme="light"] .nav-btn.active {',
         "background: #EBF0FF; color: #1939B7; box-shadow: inset 3px 0 0 0 #2251FF;",
@@ -15091,8 +15091,8 @@ def test_v46_mckinsey_light_mode_chart_series_colors_and_live_toggle(sim_env: Pa
     template_html = assets_dir.joinpath("report_template.html").read_text(encoding="utf-8")
     charts_js_path = Path(str(assets_dir.joinpath("report_charts.js")))
 
-    assert report_builder.REPORT_TEMPLATE_VERSION_MARKER == "<!-- lens-report-v79 -->"
-    assert template_html.splitlines()[1].strip() == "<!-- lens-report-v79 -->"
+    assert report_builder.REPORT_TEMPLATE_VERSION_MARKER == "<!-- lens-report-v80 -->"
+    assert template_html.splitlines()[1].strip() == "<!-- lens-report-v80 -->"
 
     # Programmatic WCAG 2.1 checks for Light Mode chart palette & label ink
     for fg in ("#0369A1", "#2251FF", "#007A87", "#64748B", "#5E60CE", "#B45309", "#B91C1C"):
@@ -15320,7 +15320,7 @@ def test_v46_mckinsey_light_mode_chart_series_colors_and_live_toggle(sim_env: Pa
     }
 
     html_out = render_html_report(task, client_series=cs, server_telemetry=st, forensics=forensics)
-    assert "<!-- lens-report-v79 -->" in html_out
+    assert "<!-- lens-report-v80 -->" in html_out
     emb_payload = _extract_embedded_report_json(html_out)
 
     node_bin = shutil.which("node")
@@ -15617,8 +15617,8 @@ def test_v47_mckinsey_pure_chromatic_light_mode_regression() -> None:
     template_html = assets_dir.joinpath("report_template.html").read_text(encoding="utf-8")
     charts_js = assets_dir.joinpath("report_charts.js").read_text(encoding="utf-8")
 
-    assert report_builder.REPORT_TEMPLATE_VERSION_MARKER == "<!-- lens-report-v79 -->"
-    assert template_html.splitlines()[1].strip() == "<!-- lens-report-v79 -->"
+    assert report_builder.REPORT_TEMPLATE_VERSION_MARKER == "<!-- lens-report-v80 -->"
+    assert template_html.splitlines()[1].strip() == "<!-- lens-report-v80 -->"
     assert "--text: #051C2C;" in template_html
 
     light_const_patterns = {
@@ -15768,7 +15768,7 @@ def test_html_report_v48_ttft_full_stage_reconciliation_and_decode_label() -> No
     from llm_d_lens.simulation.reporting import builder as report_builder
     from llm_d_lens.simulation.reporting.builder import render_html_report
 
-    assert report_builder.REPORT_TEMPLATE_VERSION_MARKER == "<!-- lens-report-v79 -->"
+    assert report_builder.REPORT_TEMPLATE_VERSION_MARKER == "<!-- lens-report-v80 -->"
 
     node_bin = shutil.which("node")
     if not node_bin:
@@ -15779,7 +15779,7 @@ def test_html_report_v48_ttft_full_stage_reconciliation_and_decode_label() -> No
     charts_js = assets_dir.joinpath("report_charts.js").read_text(encoding="utf-8")
     charts_js_path = Path(str(assets_dir.joinpath("report_charts.js")))
 
-    assert template_html.splitlines()[1].strip() == "<!-- lens-report-v79 -->"
+    assert template_html.splitlines()[1].strip() == "<!-- lens-report-v80 -->"
     for obsolete_sym in (
         "Decode First-Step Compute",
         "Decode_First_Step",
@@ -15971,7 +15971,7 @@ def test_html_report_v48_ttft_full_stage_reconciliation_and_decode_label() -> No
         server_telemetry=st_pd,
         forensics=f_pd_v2,
     )
-    assert "<!-- lens-report-v79 -->" in html_pd
+    assert "<!-- lens-report-v80 -->" in html_pd
     emb_pd = _extract_embedded_report_json(html_pd)
 
     # Case 2: Aggregated Single-Pool v2 with negative ttft_skew_ms (engine sum > Client TTFT)
@@ -16355,7 +16355,7 @@ def test_html_report_v49_nixl_bandwidth_and_fallback(sim_env: Path) -> None:
     from llm_d_lens.simulation.reporting import builder as report_builder
     from llm_d_lens.simulation.reporting.builder import _compact_report_payload, render_html_report
 
-    assert report_builder.REPORT_TEMPLATE_VERSION_MARKER == "<!-- lens-report-v79 -->"
+    assert report_builder.REPORT_TEMPLATE_VERSION_MARKER == "<!-- lens-report-v80 -->"
 
     node_bin = shutil.which("node")
     if not node_bin:
@@ -16366,7 +16366,7 @@ def test_html_report_v49_nixl_bandwidth_and_fallback(sim_env: Path) -> None:
     charts_js = assets_dir.joinpath("report_charts.js").read_text(encoding="utf-8")
     charts_js_path = Path(str(assets_dir.joinpath("report_charts.js")))
 
-    assert template_html.splitlines()[1].strip() == "<!-- lens-report-v79 -->"
+    assert template_html.splitlines()[1].strip() == "<!-- lens-report-v80 -->"
     assert '<a href="#b-nixl-bandwidth" data-page="bottlenecks">NIXL Bandwidth</a>' not in template_html
     for sub_id in ("#dt-nixl", "#dt-offload", "#dt-network"):
         assert f'href="{sub_id}" data-page="transfer"' in template_html
@@ -16681,7 +16681,7 @@ def test_html_report_v49_nixl_bandwidth_and_fallback(sim_env: Path) -> None:
     html_fresh = render_html_report(
         _make_task("00000049", name="v54 Fresh NIXL"), client_series=cs_pd, server_telemetry=st_pd, forensics=f_pd
     )
-    assert "<!-- lens-report-v79 -->" in html_fresh
+    assert "<!-- lens-report-v80 -->" in html_fresh
 
     # Case D: Legacy v10 forensics payload (byte-scaled GB/s without bw_unit) -> scaled * 8 to Gb/s without double-multiplying v11
     f_legacy_v10 = {
@@ -17542,7 +17542,7 @@ def test_v55_sequential_mckinsey_chart_colors_all_8_user_named(sim_env: Path) ->
     from llm_d_lens.simulation.reporting import builder as report_builder
     from llm_d_lens.simulation.reporting.builder import render_html_report
 
-    assert report_builder.REPORT_TEMPLATE_VERSION_MARKER == "<!-- lens-report-v79 -->"
+    assert report_builder.REPORT_TEMPLATE_VERSION_MARKER == "<!-- lens-report-v80 -->"
 
     node_bin = shutil.which("node")
     if not node_bin:
@@ -17778,7 +17778,7 @@ def test_v55_sequential_mckinsey_chart_colors_all_8_user_named(sim_env: Path) ->
         sessions_summary=sessions_summary,
         forensics=forensics,
     )
-    assert "<!-- lens-report-v79 -->" in html_out
+    assert "<!-- lens-report-v80 -->" in html_out
     emb_payload = _extract_embedded_report_json(html_out)
 
     vm_harness = """
@@ -18145,8 +18145,8 @@ def test_tpot_ms_unit_unification_and_slo_formatting_v56(sim_env: Path) -> None:
         forensics={"verdict": {"code": "healthy", "label": "Healthy", "severity": "info"}},
     )
     for html_doc in (html_50ms, html_1500ms):
-        assert report_builder.REPORT_TEMPLATE_VERSION_MARKER == "<!-- lens-report-v79 -->"
-        assert "<!-- lens-report-v79 -->" in html_doc
+        assert report_builder.REPORT_TEMPLATE_VERSION_MARKER == "<!-- lens-report-v80 -->"
+        assert "<!-- lens-report-v80 -->" in html_doc
         assert "ms/tok" not in html_doc
 
     emb_50 = _extract_embedded_report_json(html_50ms)
@@ -18309,7 +18309,7 @@ def test_v57_threshold_lines_dark_gray_regression() -> None:
     from llm_d_lens.simulation.reporting import builder as report_builder
     from llm_d_lens.simulation.reporting.builder import render_html_report
 
-    assert report_builder.REPORT_TEMPLATE_VERSION_MARKER == "<!-- lens-report-v79 -->"
+    assert report_builder.REPORT_TEMPLATE_VERSION_MARKER == "<!-- lens-report-v80 -->"
 
     node_bin = shutil.which("node")
     assert node_bin is not None, "Node.js is required to validate report_charts.js threshold styling"
@@ -18456,7 +18456,7 @@ def test_v57_threshold_lines_dark_gray_regression() -> None:
     }
 
     html_out = render_html_report(task, client_series=cs, server_telemetry=st, forensics=forensics)
-    assert "<!-- lens-report-v79 -->" in html_out
+    assert "<!-- lens-report-v80 -->" in html_out
     emb_payload = _extract_embedded_report_json(html_out)
 
     vm_harness = r"""
@@ -18708,7 +18708,7 @@ def test_v58_overview_kpis_goodput_and_cached_input_token_share() -> None:
     from llm_d_lens.simulation.reporting import builder as report_builder
     from llm_d_lens.simulation.reporting.builder import render_html_report
 
-    assert report_builder.REPORT_TEMPLATE_VERSION_MARKER == "<!-- lens-report-v79 -->"
+    assert report_builder.REPORT_TEMPLATE_VERSION_MARKER == "<!-- lens-report-v80 -->"
 
     node_bin = shutil.which("node")
     assert node_bin is not None, "Node.js is required to validate report_charts.js #o-kpis behavior"
@@ -18825,7 +18825,7 @@ def test_v58_overview_kpis_goodput_and_cached_input_token_share() -> None:
     }
 
     html_out = render_html_report(task, client_series=cs_agg, server_telemetry=st_agg, forensics=forensics)
-    assert "<!-- lens-report-v79 -->" in html_out
+    assert "<!-- lens-report-v80 -->" in html_out
     assert "grid-kpis.grid-kpis-4" in html_out
     emb_agg = _extract_embedded_report_json(html_out)
 
@@ -19292,7 +19292,7 @@ def test_v59_overview_tpot_mean_and_window_toggle() -> None:
     from llm_d_lens.simulation.reporting import builder as report_builder
     from llm_d_lens.simulation.reporting.builder import render_html_report
 
-    assert report_builder.REPORT_TEMPLATE_VERSION_MARKER == "<!-- lens-report-v79 -->"
+    assert report_builder.REPORT_TEMPLATE_VERSION_MARKER == "<!-- lens-report-v80 -->"
 
     node_bin = shutil.which("node")
     assert node_bin is not None, "Node.js is required to validate report_charts.js #o-kpis TPOT behavior"
@@ -19359,7 +19359,7 @@ def test_v59_overview_tpot_mean_and_window_toggle() -> None:
     }
 
     html_out = render_html_report(task, client_series=cs_payload, forensics=forensics)
-    assert "<!-- lens-report-v79 -->" in html_out
+    assert "<!-- lens-report-v80 -->" in html_out
     embedded = _extract_embedded_report_json(html_out)
 
     vm_harness = r"""
@@ -19642,7 +19642,7 @@ def test_nixl_split_single_axis_charts_v60(sim_env: Path) -> None:
     from llm_d_lens.simulation.reporting import builder as report_builder
     from llm_d_lens.simulation.reporting.builder import render_html_report
 
-    assert report_builder.REPORT_TEMPLATE_VERSION_MARKER == "<!-- lens-report-v79 -->"
+    assert report_builder.REPORT_TEMPLATE_VERSION_MARKER == "<!-- lens-report-v80 -->"
 
     node_bin = shutil.which("node")
     if not node_bin:
@@ -19652,7 +19652,7 @@ def test_nixl_split_single_axis_charts_v60(sim_env: Path) -> None:
     template_html = assets_dir.joinpath("report_template.html").read_text(encoding="utf-8")
     charts_js_path = Path(str(assets_dir.joinpath("report_charts.js")))
     charts_js = charts_js_path.read_text(encoding="utf-8")
-    assert template_html.splitlines()[1].strip() == "<!-- lens-report-v79 -->"
+    assert template_html.splitlines()[1].strip() == "<!-- lens-report-v80 -->"
     assert "DualAxisBandwidthLatencySVG" not in charts_js
     assert '"NIXL Bandwidth & Transfer Latency over Time"' not in charts_js
 
@@ -19738,8 +19738,8 @@ def test_nixl_split_single_axis_charts_v60(sim_env: Path) -> None:
     html_no_lat = render_html_report(
         _make_task("00000061", name="v60 NIXL No Latency"), client_series=cs, server_telemetry=st, forensics=f_no_lat
     )
-    assert "<!-- lens-report-v79 -->" in html_full
-    assert "<!-- lens-report-v79 -->" in html_no_lat
+    assert "<!-- lens-report-v80 -->" in html_full
+    assert "<!-- lens-report-v80 -->" in html_no_lat
 
     vm_harness = r"""
 const fs = require("fs");
@@ -20000,8 +20000,8 @@ def test_v62_hardware_topology_and_active_nics(sim_env: Path) -> None:
     charts_js_path = Path(str(assets_dir.joinpath("report_charts.js")))
 
     # 1. Version marker & zero v61 remnants + --topo-* light/dark CSS tokens + sidebar subnav
-    assert report_builder.REPORT_TEMPLATE_VERSION_MARKER == "<!-- lens-report-v79 -->"
-    assert "<!-- lens-report-v79 -->" in template_html
+    assert report_builder.REPORT_TEMPLATE_VERSION_MARKER == "<!-- lens-report-v80 -->"
+    assert "<!-- lens-report-v80 -->" in template_html
     stale_marker = "lens-report-v" + "61"
     assert stale_marker not in template_html
     assert stale_marker not in Path(report_builder.__file__).read_text(encoding="utf-8")
@@ -20549,8 +20549,8 @@ def test_v63_flow_per_pod_cache_hit_and_replay_series(sim_env: Path) -> None:
     template_html = assets_dir.joinpath("report_template.html").read_text(encoding="utf-8")
     charts_js_path = Path(str(assets_dir.joinpath("report_charts.js")))
 
-    assert report_builder.REPORT_TEMPLATE_VERSION_MARKER == "<!-- lens-report-v79 -->"
-    assert "<!-- lens-report-v79 -->" in template_html
+    assert report_builder.REPORT_TEMPLATE_VERSION_MARKER == "<!-- lens-report-v80 -->"
+    assert "<!-- lens-report-v80 -->" in template_html
     stale_marker = "lens-report-v" + "62"
     assert stale_marker not in template_html
 
@@ -20728,7 +20728,7 @@ def test_v63_flow_per_pod_cache_hit_and_replay_series(sim_env: Path) -> None:
         server_telemetry=server_with_per_pod_series,
         forensics={"verdict": {"code": "healthy", "label": "Healthy"}},
     )
-    assert "<!-- lens-report-v79 -->" in html_out
+    assert "<!-- lens-report-v80 -->" in html_out
     embedded = _extract_embedded_report_json(html_out)
     assert len(embedded["server_telemetry"].get("per_pod_series") or []) == 2
 
@@ -20988,8 +20988,8 @@ def test_v64_overview_power_per_pod_per_node_and_summary_fallback(sim_env: Path)
     template_html = assets_dir.joinpath("report_template.html").read_text(encoding="utf-8")
     charts_js_path = Path(str(assets_dir.joinpath("report_charts.js")))
 
-    assert report_builder.REPORT_TEMPLATE_VERSION_MARKER == "<!-- lens-report-v79 -->"
-    assert "<!-- lens-report-v79 -->" in template_html
+    assert report_builder.REPORT_TEMPLATE_VERSION_MARKER == "<!-- lens-report-v80 -->"
+    assert "<!-- lens-report-v80 -->" in template_html
     stale_marker = "lens-report-v" + "63"
     assert stale_marker not in template_html
     assert stale_marker not in Path(report_builder.__file__).read_text(encoding="utf-8")
@@ -21003,7 +21003,7 @@ def test_v64_overview_power_per_pod_per_node_and_summary_fallback(sim_env: Path)
             server_telemetry=server_tel,
             forensics={"verdict": {"code": "healthy", "label": "Healthy"}},
         )
-        assert "<!-- lens-report-v79 -->" in html_out
+        assert "<!-- lens-report-v80 -->" in html_out
         return _extract_embedded_report_json(html_out)
 
     pod_payload = build_embedded(
@@ -21235,7 +21235,7 @@ def test_v65_honest_saturation_timeline_and_self_healing(sim_env: Path) -> None:
     """Offline v65 self-heals isolated client error buckets and displays honest run-level failure rates."""
     import llm_d_lens.simulation.reporting.builder as report_builder
 
-    assert report_builder.REPORT_TEMPLATE_VERSION_MARKER == "<!-- lens-report-v79 -->"
+    assert report_builder.REPORT_TEMPLATE_VERSION_MARKER == "<!-- lens-report-v80 -->"
     assets_dir = importlib.resources.files("llm_d_lens.simulation.reporting").joinpath("assets")
     charts_js_path = Path(str(assets_dir.joinpath("report_charts.js")))
     charts_js = charts_js_path.read_text(encoding="utf-8")
@@ -21505,8 +21505,8 @@ def test_v65_honest_saturation_timeline_and_self_healing(sim_env: Path) -> None:
         },
     )
 
-    assert "<!-- lens-report-v79 -->" in html_v13
-    assert "<!-- lens-report-v79 -->" in html_legacy
+    assert "<!-- lens-report-v80 -->" in html_v13
+    assert "<!-- lens-report-v80 -->" in html_legacy
 
     vm_harness = r"""
 const fs = require("fs");
@@ -21797,10 +21797,10 @@ def test_v66_hardware_topology_v2_and_v16_compaction(sim_env: Path) -> None:
         render_html_report,
     )
 
-    assert report_builder.REPORT_TEMPLATE_VERSION_MARKER == "<!-- lens-report-v79 -->"
+    assert report_builder.REPORT_TEMPLATE_VERSION_MARKER == "<!-- lens-report-v80 -->"
     assets_dir = importlib.resources.files("llm_d_lens.simulation.reporting").joinpath("assets")
     template_html = assets_dir.joinpath("report_template.html").read_text(encoding="utf-8")
-    assert template_html.splitlines()[1].strip() == "<!-- lens-report-v79 -->"
+    assert template_html.splitlines()[1].strip() == "<!-- lens-report-v80 -->"
     nav_pages = re.findall(r'<div class="nav-group[^"]*" data-page="([^"]+)">', template_html)
     assert nav_pages == [
         "overview",
@@ -22008,7 +22008,7 @@ def test_v66_hardware_topology_v2_and_v16_compaction(sim_env: Path) -> None:
             },
         },
     )
-    assert "<!-- lens-report-v79 -->" in html_smc
+    assert "<!-- lens-report-v80 -->" in html_smc
 
     # Rule A explicit pci_bdf NIC placement + mixed unassigned idle slots + 0-device NIC-only node
     html_edge = render_html_report(
@@ -22246,7 +22246,7 @@ def test_html_report_v67_svg_time_zoom_and_crosshair(sim_env: Path) -> None:
     """v67 offline report wires time-axis zoom/pan/reset/syncGroup/crosshair across all 6 SVG primitives and excludes non-time charts."""
     from llm_d_lens.simulation.reporting import builder as report_builder
 
-    assert report_builder.REPORT_TEMPLATE_VERSION_MARKER == "<!-- lens-report-v79 -->"
+    assert report_builder.REPORT_TEMPLATE_VERSION_MARKER == "<!-- lens-report-v80 -->"
 
     node_bin = shutil.which("node")
     if not node_bin:
@@ -22410,7 +22410,7 @@ def test_html_report_v67_svg_time_zoom_and_crosshair(sim_env: Path) -> None:
         server_telemetry=full_server_telemetry,
         forensics=full_forensics,
     )
-    assert "<!-- lens-report-v79 -->" in html_full
+    assert "<!-- lens-report-v80 -->" in html_full
     assert ".chart-zoom-btn:disabled { opacity: 0.4; cursor: not-allowed; }" in html_full
     assert ".chart-zoom-bar { display: none !important; }" in html_full
 
@@ -22443,7 +22443,7 @@ def test_html_report_v67_svg_time_zoom_and_crosshair(sim_env: Path) -> None:
             ],
         },
     )
-    assert "<!-- lens-report-v79 -->" in html_client_only
+    assert "<!-- lens-report-v80 -->" in html_client_only
 
     vm_harness = r"""
 const fs = require("fs");
@@ -22990,7 +22990,7 @@ def test_v68_peak_running_kpi_tooltip_y_axis_and_legacy_healing() -> None:
     from llm_d_lens.simulation.reporting import builder as report_builder
     from llm_d_lens.simulation.reporting.builder import render_html_report
 
-    assert report_builder.REPORT_TEMPLATE_VERSION_MARKER == "<!-- lens-report-v79 -->"
+    assert report_builder.REPORT_TEMPLATE_VERSION_MARKER == "<!-- lens-report-v80 -->"
 
     node_bin = shutil.which("node")
     assert node_bin is not None, "Node.js is required to validate report_charts.js v68 behavior"
@@ -23101,7 +23101,7 @@ def test_v68_peak_running_kpi_tooltip_y_axis_and_legacy_healing() -> None:
         ],
     }
     html_v14 = render_html_report(v14_task, client_series=v14_cs, server_telemetry=v14_st, forensics=v14_forensics)
-    assert "<!-- lens-report-v79 -->" in html_v14
+    assert "<!-- lens-report-v80 -->" in html_v14
 
     legacy_forensics = {
         "schema_version": 13,
@@ -23353,7 +23353,7 @@ def test_v69_ttft_v3_epp_bounded_unbounded_residual_legacy_and_aggregated() -> N
     from llm_d_lens.simulation.reporting import builder as report_builder
     from llm_d_lens.simulation.reporting.builder import render_html_report
 
-    assert report_builder.REPORT_TEMPLATE_VERSION_MARKER == "<!-- lens-report-v79 -->"
+    assert report_builder.REPORT_TEMPLATE_VERSION_MARKER == "<!-- lens-report-v80 -->"
 
     node_bin = shutil.which("node")
     assert node_bin is not None, "Node.js is required to validate report_charts.js v69 behavior"
@@ -23363,7 +23363,7 @@ def test_v69_ttft_v3_epp_bounded_unbounded_residual_legacy_and_aggregated() -> N
     charts_js = assets_dir.joinpath("report_charts.js").read_text(encoding="utf-8")
     charts_js_path = Path(str(assets_dir.joinpath("report_charts.js")))
 
-    assert template_html.splitlines()[1].strip() == "<!-- lens-report-v79 -->"
+    assert template_html.splitlines()[1].strip() == "<!-- lens-report-v80 -->"
     syntax_proc = subprocess.run(
         [node_bin, "--check", str(charts_js_path)], capture_output=True, text=True, check=False
     )
@@ -23604,7 +23604,7 @@ def test_v69_ttft_v3_epp_bounded_unbounded_residual_legacy_and_aggregated() -> N
     html_v17 = render_html_report(
         _make_task("00000171", name="v69 EPP Bounded"), client_series=cs_base, server_telemetry=st_pd, forensics=f_v17
     )
-    assert "<!-- lens-report-v79 -->" in html_v17
+    assert "<!-- lens-report-v80 -->" in html_v17
 
     # Case 2: v16 unbounded_residual (7-stage P/D + honest caveat)
     v16_caveat = (
@@ -24357,10 +24357,10 @@ def test_v71_pcie_switch_width_and_endpoint_tile_spec(sim_env: Path) -> None:
     from llm_d_lens.simulation.reporting import builder as report_builder
     from llm_d_lens.simulation.reporting.builder import render_html_report
 
-    assert report_builder.REPORT_TEMPLATE_VERSION_MARKER == "<!-- lens-report-v79 -->"
+    assert report_builder.REPORT_TEMPLATE_VERSION_MARKER == "<!-- lens-report-v80 -->"
     assets_dir = importlib.resources.files("llm_d_lens.simulation.reporting").joinpath("assets")
     template_html = assets_dir.joinpath("report_template.html").read_text(encoding="utf-8")
-    assert template_html.splitlines()[1].strip() == "<!-- lens-report-v79 -->"
+    assert template_html.splitlines()[1].strip() == "<!-- lens-report-v80 -->"
     assert (
         ".topo-accel-sub {\n  font-size: 10px;\n  font-family: var(--mono);\n  overflow: hidden;\n  text-overflow: ellipsis;\n  white-space: nowrap;\n}"
         in template_html
@@ -24416,7 +24416,7 @@ def test_v71_pcie_switch_width_and_endpoint_tile_spec(sim_env: Path) -> None:
         },
         forensics={"verdict": {"code": "healthy", "label": "Healthy"}},
     )
-    assert "<!-- lens-report-v79 -->" in html_smc18
+    assert "<!-- lens-report-v80 -->" in html_smc18
 
     # Case 2: Single endpoint (Gen5 x8) + Case 3: 2x x4 -> x8 + Case 4: 2x x16 -> x16 + Case 5: BDF-less Gen5 x8
     html_variants = render_html_report(
@@ -24524,7 +24524,7 @@ def test_v71_pcie_switch_width_and_endpoint_tile_spec(sim_env: Path) -> None:
         },
         forensics={"verdict": {"code": "healthy", "label": "Healthy"}},
     )
-    assert "<!-- lens-report-v79 -->" in html_variants
+    assert "<!-- lens-report-v80 -->" in html_variants
 
     node_bin = shutil.which("node")
     if not node_bin:
@@ -24733,7 +24733,7 @@ def test_v72_dynamic_prometheus_formulas_and_zero_hardcode(sim_env: Path) -> Non
     from llm_d_lens.simulation.reporting import builder as report_builder
     from llm_d_lens.simulation.reporting.builder import build_report_artifacts, render_html_report
 
-    assert report_builder.REPORT_TEMPLATE_VERSION_MARKER == "<!-- lens-report-v79 -->"
+    assert report_builder.REPORT_TEMPLATE_VERSION_MARKER == "<!-- lens-report-v80 -->"
 
     node_bin = shutil.which("node")
     assert node_bin is not None, "Node.js is required to validate report_charts.js v72 dynamic formulas"
@@ -24743,7 +24743,7 @@ def test_v72_dynamic_prometheus_formulas_and_zero_hardcode(sim_env: Path) -> Non
     charts_js = assets_dir.joinpath("report_charts.js").read_text(encoding="utf-8")
     charts_js_path = Path(str(assets_dir.joinpath("report_charts.js")))
 
-    assert template_html.splitlines()[1].strip() == "<!-- lens-report-v79 -->"
+    assert template_html.splitlines()[1].strip() == "<!-- lens-report-v80 -->"
     syntax_proc = subprocess.run(
         [node_bin, "--check", str(charts_js_path)], capture_output=True, text=True, check=False
     )
@@ -24858,19 +24858,19 @@ def test_v72_dynamic_prometheus_formulas_and_zero_hardcode(sim_env: Path) -> Non
     cs = _sample_client_series()
     task_intel = _make_task("00000073", name="v72 Intel XPU")
     html_intel = render_html_report(task_intel, client_series=cs, server_telemetry=_server_with_pm(intel_pm))
-    assert "<!-- lens-report-v79 -->" in html_intel
+    assert "<!-- lens-report-v80 -->" in html_intel
 
     task_nvidia = _make_task("00000074", name="v72 NVIDIA")
     html_nvidia = render_html_report(task_nvidia, client_series=cs, server_telemetry=_server_with_pm(nvidia_pm))
-    assert "<!-- lens-report-v79 -->" in html_nvidia
+    assert "<!-- lens-report-v80 -->" in html_nvidia
 
     task_mixed = _make_task("00000075", name="v72 Mixed")
     html_mixed = render_html_report(task_mixed, client_series=cs, server_telemetry=_server_with_pm(mixed_pm))
-    assert "<!-- lens-report-v79 -->" in html_mixed
+    assert "<!-- lens-report-v80 -->" in html_mixed
 
     task_neutral = _make_task("00000076", name="v72 Neutral")
     html_neutral = render_html_report(task_neutral, client_series=cs, server_telemetry=_server_with_pm(None))
-    assert "<!-- lens-report-v79 -->" in html_neutral
+    assert "<!-- lens-report-v80 -->" in html_neutral
 
     # c8329df1-style legacy payload (hardware_profiles without prometheus_metrics) via build_report_artifacts
     task_legacy = _make_task("00000077", name="v72 Legacy c8329df1")
@@ -24881,7 +24881,7 @@ def test_v72_dynamic_prometheus_formulas_and_zero_hardcode(sim_env: Path) -> Non
     )
     persisted_srv = json.loads(written["server_telemetry"].read_text(encoding="utf-8"))
     html_legacy = written["report_html"].read_text(encoding="utf-8")
-    assert "<!-- lens-report-v79 -->" in html_legacy
+    assert "<!-- lens-report-v80 -->" in html_legacy
     legacy_embedded = _extract_embedded_report_json(html_legacy)
     legacy_auto_enriched = bool(
         isinstance(persisted_srv.get("prometheus_metrics"), dict)
@@ -25243,7 +25243,7 @@ def test_v73_pure_bottlenecks_serving_migration_navigation_and_overview_link(sim
     from llm_d_lens.simulation.reporting import builder as report_builder
     from llm_d_lens.simulation.reporting.builder import render_html_report
 
-    assert report_builder.REPORT_TEMPLATE_VERSION_MARKER == "<!-- lens-report-v79 -->"
+    assert report_builder.REPORT_TEMPLATE_VERSION_MARKER == "<!-- lens-report-v80 -->"
 
     node_bin = shutil.which("node")
     assert node_bin is not None, "Node.js is required to validate report_charts.js v73"
@@ -25253,7 +25253,7 @@ def test_v73_pure_bottlenecks_serving_migration_navigation_and_overview_link(sim
     charts_js = assets_dir.joinpath("report_charts.js").read_text(encoding="utf-8")
     charts_js_path = Path(str(assets_dir.joinpath("report_charts.js")))
 
-    assert template_html.splitlines()[1].strip() == "<!-- lens-report-v79 -->"
+    assert template_html.splitlines()[1].strip() == "<!-- lens-report-v80 -->"
     assert ".anchor-highlight" in template_html
 
     # Sidebar #nav-list structure: bottlenecks has ONLY #b-verdict; serving has all migrated anchors + updated labels
@@ -25468,7 +25468,7 @@ def test_v73_pure_bottlenecks_serving_migration_navigation_and_overview_link(sim
         sessions_summary={"available": True},
         forensics=forensics_v17,
     )
-    assert "<!-- lens-report-v79 -->" in html_v17
+    assert "<!-- lens-report-v80 -->" in html_v17
 
     # Case 2: Healthy run (info-only finding, 0 critical/warning) -> omits Bottlenecks link on #o-verdict
     forensics_healthy = {
@@ -25763,12 +25763,12 @@ def test_html_report_v75_no_phase_window_subtitle_clutter(sim_env: Path) -> None
     """v75 offline report strips phase-window subtitle clutter while preserving boundary markers."""
     from llm_d_lens.simulation.reporting import builder as report_builder
 
-    assert report_builder.REPORT_TEMPLATE_VERSION_MARKER == "<!-- lens-report-v79 -->"
+    assert report_builder.REPORT_TEMPLATE_VERSION_MARKER == "<!-- lens-report-v80 -->"
     assets_dir = importlib.resources.files("llm_d_lens.simulation.reporting").joinpath("assets")
     template_html = assets_dir.joinpath("report_template.html").read_text(encoding="utf-8")
     charts_js_path = Path(str(assets_dir.joinpath("report_charts.js")))
     charts_js = charts_js_path.read_text(encoding="utf-8")
-    assert template_html.splitlines()[1].strip() == "<!-- lens-report-v79 -->"
+    assert template_html.splitlines()[1].strip() == "<!-- lens-report-v80 -->"
 
     for forbidden in (
         "Drain starts at",
@@ -25890,7 +25890,7 @@ def test_html_report_v75_no_phase_window_subtitle_clutter(sim_env: Path) -> None
         server_telemetry={"available": False},
         forensics={"verdict": {"code": "healthy", "label": "Healthy"}},
     )
-    assert "<!-- lens-report-v79 -->" in html_populated
+    assert "<!-- lens-report-v80 -->" in html_populated
 
     task_unavail = _make_task("00000076", name="v75 Clean Subtitles Unavailable")
     cs_unavail = {
@@ -25910,7 +25910,7 @@ def test_html_report_v75_no_phase_window_subtitle_clutter(sim_env: Path) -> None
         server_telemetry={"available": False},
         forensics={"verdict": {"code": "healthy", "label": "Healthy"}},
     )
-    assert "<!-- lens-report-v79 -->" in html_unavail
+    assert "<!-- lens-report-v80 -->" in html_unavail
 
     vm_harness = r"""
 const fs = require("fs");
@@ -26088,12 +26088,12 @@ def test_html_report_v76_section_issue_badges_and_anomalies(sim_env: Path) -> No
     """v76 offline report renders critical/warning exclamation badges for bottlenecks and data sanity anomalies."""
     from llm_d_lens.simulation.reporting import builder as report_builder
 
-    assert report_builder.REPORT_TEMPLATE_VERSION_MARKER == "<!-- lens-report-v79 -->"
+    assert report_builder.REPORT_TEMPLATE_VERSION_MARKER == "<!-- lens-report-v80 -->"
     assets_dir = importlib.resources.files("llm_d_lens.simulation.reporting").joinpath("assets")
     template_html = assets_dir.joinpath("report_template.html").read_text(encoding="utf-8")
     charts_js_path = Path(str(assets_dir.joinpath("report_charts.js")))
     charts_js = charts_js_path.read_text(encoding="utf-8")
-    assert template_html.splitlines()[1].strip() == "<!-- lens-report-v79 -->"
+    assert template_html.splitlines()[1].strip() == "<!-- lens-report-v80 -->"
 
     for css_tok in (
         ".issue-badge",
@@ -26250,7 +26250,7 @@ def test_html_report_v76_section_issue_badges_and_anomalies(sim_env: Path) -> No
         server_telemetry=st_bottleneck,
         forensics=forensics_bottleneck,
     )
-    assert "<!-- lens-report-v79 -->" in html_bottleneck
+    assert "<!-- lens-report-v80 -->" in html_bottleneck
 
     # 2. Pure data sanity anomalies (zero critical/warning findings)
     task_sanity = _make_task("00000078", name="v76 Data Sanity Anomalies")
@@ -26756,11 +26756,11 @@ def test_html_report_v77_hardware_topology_layout_and_tiles(sim_env: Path) -> No
     from llm_d_lens.simulation.reporting import builder as report_builder
     from llm_d_lens.simulation.reporting.builder import render_html_report
 
-    assert report_builder.REPORT_TEMPLATE_VERSION_MARKER == "<!-- lens-report-v79 -->"
+    assert report_builder.REPORT_TEMPLATE_VERSION_MARKER == "<!-- lens-report-v80 -->"
     assets_dir = importlib.resources.files("llm_d_lens.simulation.reporting").joinpath("assets")
     template_html = assets_dir.joinpath("report_template.html").read_text(encoding="utf-8")
     charts_js_path = Path(str(assets_dir.joinpath("report_charts.js")))
-    assert template_html.splitlines()[1].strip() == "<!-- lens-report-v79 -->"
+    assert template_html.splitlines()[1].strip() == "<!-- lens-report-v80 -->"
 
     # 1. CSS checks: RC box card, centered RC header, CSS Grid children (no cols-wrap flex), 1180px media query, fabric drop grid, dark/light tokens
     for css_tok in ("--topo-pci-box-bg:", "--topo-pci-box-border:"):
@@ -27193,11 +27193,11 @@ def test_html_report_v78_hardware_kv_capacity_numeric_rendering(sim_env: Path) -
     from llm_d_lens.simulation.reporting import builder as report_builder
     from llm_d_lens.simulation.reporting.builder import render_html_report
 
-    assert report_builder.REPORT_TEMPLATE_VERSION_MARKER == "<!-- lens-report-v79 -->"
+    assert report_builder.REPORT_TEMPLATE_VERSION_MARKER == "<!-- lens-report-v80 -->"
     assets_dir = importlib.resources.files("llm_d_lens.simulation.reporting").joinpath("assets")
     template_html = assets_dir.joinpath("report_template.html").read_text(encoding="utf-8")
     charts_js_path = Path(str(assets_dir.joinpath("report_charts.js")))
-    assert template_html.splitlines()[1].strip() == "<!-- lens-report-v79 -->"
+    assert template_html.splitlines()[1].strip() == "<!-- lens-report-v80 -->"
 
     gib = 1024**3
     tib = 1024**4
@@ -27748,3 +27748,180 @@ def test_v79_refresh_persisted_server_telemetry_preserves_cache_config_enrichmen
         assert persisted_srv["cache_config"]["cpu_capacity_bytes"] == 32 * gib
         embedded = _extract_embedded_report_json(html_path.read_text(encoding="utf-8"))
         assert embedded["server_telemetry"]["cache_config"]["cpu_capacity_bytes"] == 32 * gib
+
+
+def test_html_report_multi_pool_scope_selector_and_service_section(sim_env: Path) -> None:
+    """Multi-pool Model Services embed pool views, render the pool split and switch pages to one pool's scope."""
+    task = _make_task("0000f001")
+    base_srv = _sample_server_telemetry()
+    server = {
+        **base_srv,
+        "status": "available",
+        "topology_mode": "disaggregated",
+        "namespaces": ["ns-agg", "ns-pd"],
+        "per_pod": [
+            {"pod": "optimized-baseline-epp-67bf98c-2jgxz", "role": "epp", "namespace": "ns-agg"},
+            {"pod": "base-vllm-0", "role": "worker", "namespace": "ns-agg", "request_rate_rps": {"mean": 0.6}},
+            {"pod": "pd-disaggregation-epp-7f4c487d7b-g2tpw", "role": "epp", "namespace": "ns-pd"},
+            {"pod": "pd-prefill-0", "role": "prefill", "namespace": "ns-pd", "request_rate_rps": {"mean": 0.5}},
+            {"pod": "pd-decode-0", "role": "decode", "namespace": "ns-pd", "request_rate_rps": {"mean": 0.4}},
+        ],
+    }
+
+    def _pool_forensics(pool_id: str, name: str, topo: str, share: float, label: str, severity: str) -> dict:
+        return {
+            "pool": {"id": pool_id, "name": name, "topology_mode": topo, "request_share_pct": share},
+            "verdict": {"code": "decode_bound", "label": label, "severity": severity, "reason": f"{name} reason"},
+            "findings": [{"code": "stage_dominance", "title": f"{name} finding", "severity": severity}],
+            "stage_latency_breakdown": {"available": False},
+            "ttft_decomposition": {"available": False},
+        }
+
+    pool_rows = [
+        {
+            "id": "ns-agg",
+            "name": "optimized-baseline",
+            "topology_mode": "aggregated",
+            "request_share_pct": 60.0,
+            "request_rate_rps": 0.6,
+            "verdict_label": "Agg Verdict",
+            "severity": "warning",
+            "dominant_ttft_stage": "prefill_time",
+        },
+        {
+            "id": "ns-pd",
+            "name": "pd-disaggregation",
+            "topology_mode": "disaggregated",
+            "request_share_pct": 40.0,
+            "request_rate_rps": 0.4,
+            "verdict_label": "PD Verdict",
+            "severity": "critical",
+            "dominant_ttft_stage": "in_cluster_routing",
+            "epp_ttft_mean_ms": 600.0,
+        },
+    ]
+    forensics = {
+        "telemetry_scope": "full",
+        "verdict": {
+            "code": "decode_bound",
+            "label": "PD Verdict",
+            "severity": "critical",
+            "reason": "Pool pd-disaggregation: reason",
+            "pool": {"id": "ns-pd", "name": "pd-disaggregation", "request_share_pct": 40.0},
+        },
+        "findings": [
+            {
+                "code": "stage_dominance",
+                "title": "PD finding",
+                "severity": "critical",
+                "pool": "ns-pd",
+                "pool_name": "pd-disaggregation",
+            }
+        ],
+        "pools": [
+            _pool_forensics("ns-agg", "optimized-baseline", "aggregated", 60.0, "Agg Verdict", "warning"),
+            _pool_forensics("ns-pd", "pd-disaggregation", "disaggregated", 40.0, "PD Verdict", "critical"),
+        ],
+        "service_summary": {
+            "pool_count": 2,
+            "attribution": "namespace_inferred",
+            "bottleneck_pool_id": "ns-pd",
+            "bottleneck_pool_name": "pd-disaggregation",
+            "reason": "Pool pd-disaggregation ranks first.",
+            "pools": pool_rows,
+        },
+    }
+    html_text = render_html_report(
+        task, client_series=_sample_client_series(), server_telemetry=server, forensics=forensics
+    )
+    embedded = _extract_embedded_report_json(html_text)
+    embedded_pools = embedded["server_telemetry"]["pools"]
+    assert [p["pool"]["name"] for p in embedded_pools] == ["optimized-baseline", "pd-disaggregation"]
+    assert [p["pool"]["request_share_pct"] for p in embedded_pools] == [60.0, 40.0]
+
+    node_bin = shutil.which("node")
+    if node_bin is None:
+        return
+    assets_dir = importlib.resources.files("llm_d_lens.simulation.reporting").joinpath("assets")
+    charts_js_path = Path(str(assets_dir.joinpath("report_charts.js")))
+    harness = r"""
+const fs = require("fs");
+const vm = require("vm");
+const payloadJson = fs.readFileSync(0, "utf8");
+function makeNode(tag, text) {
+  const attrs = {};
+  const node = {
+    tagName: String(tag || "div").toUpperCase(), children: [], style: {}, className: "", textContent: text || "",
+    clientWidth: 640, _listeners: {},
+    classList: { add() {}, remove() {}, toggle() {} },
+    setAttribute(k, v) { attrs[k] = String(v); if (k === "class") node.className = String(v); },
+    getAttribute(k) { return k === "class" ? node.className : (attrs[k] ?? null); },
+    appendChild(c) { if (c != null) node.children.push(typeof c === "string" ? makeNode("#text", c) : c); return c; },
+    append(...items) { for (const i of items) if (i != null) node.appendChild(i); },
+    replaceChildren(...items) { node.children = []; node.append(...items); },
+    addEventListener(ev, fn) { (node._listeners[ev] = node._listeners[ev] || []).push(fn); },
+    closest() { return null; }, querySelectorAll() { return []; },
+    getContext() { return { scale() {}, fillRect() {}, fillText() {}, clearRect() {}, beginPath() {}, moveTo() {}, lineTo() {}, stroke() {} }; },
+    getBoundingClientRect() { return { left: 0, top: 0, bottom: 10, width: 640, height: 200 }; },
+  };
+  return node;
+}
+const ids = {};
+for (const id of ["chart-tooltip", "report-root", "report-title", "report-meta", "status-badges", "sidebar-toggle", "sidebar", "theme-toggle", "print-btn", "window-toggle", "nav-list"]) ids[id] = makeNode("div");
+ids["lens-report-data"] = makeNode("script", payloadJson);
+const document = {
+  documentElement: makeNode("html"),
+  getElementById(id) { return ids[id] || makeNode("div"); },
+  createElement(tag) { return makeNode(tag); },
+  createElementNS(_ns, tag) { return makeNode(tag); },
+  createTextNode(txt) { return makeNode("#text", txt); },
+  querySelectorAll() { return []; },
+};
+const context = {
+  console, document,
+  window: { devicePixelRatio: 1, innerWidth: 1280, innerHeight: 800, print() {} },
+  getComputedStyle: () => ({ getPropertyValue: () => "#93a4bd" }),
+  URL, Blob, Response, DecompressionStream: globalThis.DecompressionStream, atob,
+};
+function pageText(pageId) {
+  const page = ids["report-root"].children.find((n) => n.getAttribute("data-page") === pageId);
+  if (!page) throw new Error("page not rendered: " + pageId);
+  const texts = [];
+  (function walk(n) { if (!n) return; if (n.textContent) texts.push(n.textContent); for (const c of n.children || []) walk(c); })(page);
+  return { page, text: texts.join("\n") };
+}
+function findByAttr(root, key, val) {
+  let hit = null;
+  (function walk(n) { if (!n || hit) return; if (n.getAttribute && n.getAttribute(key) === val) { hit = n; return; } for (const c of n.children || []) walk(c); })(root);
+  return hit;
+}
+(async () => {
+  vm.runInNewContext(fs.readFileSync(process.argv[1], "utf8"), context);
+  await new Promise((r) => setTimeout(r, 20));
+  const svc = pageText("bottlenecks");
+  for (const needle of ["Scope", "Model Service", "optimized-baseline · 60%", "Model Service Pools", "Bottleneck", "Bottleneck pool: pd-disaggregation · 40%", "Pool: pd-disaggregation", "In-Cluster P/D Routing & Sidecar"]) {
+    if (!svc.text.includes(needle)) throw new Error("service scope missing: " + needle);
+  }
+  if (!pageText("serving").text.includes("Model Service")) throw new Error("scope bar missing on serving page");
+  const btn = findByAttr(svc.page, "data-pool-scope", "ns-agg");
+  if (!btn) throw new Error("pool scope button missing");
+  btn._listeners.click.forEach((fn) => fn({ target: btn }));
+  const pool = pageText("bottlenecks");
+  if (!pool.text.includes("Agg Verdict") || !pool.text.includes("optimized-baseline finding")) throw new Error("pool verdict not shown");
+  if (pool.text.includes("Model Service Pools")) throw new Error("service section must hide in pool scope");
+  if (!pool.text.includes("Pool optimized-baseline (aggregated)")) throw new Error("pool scope note missing");
+  const badges = [];
+  (function walk(n) { if (!n) return; if (n.textContent) badges.push(n.textContent); for (const c of n.children || []) walk(c); })(ids["status-badges"]);
+  if (!badges.includes("Pool: optimized-baseline")) throw new Error("header pool badge missing");
+})().catch((err) => { console.error(err); process.exit(1); });
+"""
+    proc = subprocess.run(
+        [node_bin, "-e", harness, str(charts_js_path)],
+        input=json.dumps(embedded),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, (
+        f"Multi-pool report runtime check failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+    )

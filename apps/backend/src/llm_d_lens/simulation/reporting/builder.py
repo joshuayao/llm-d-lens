@@ -46,6 +46,7 @@ from ..telemetry_post import (
     redact_manifest_payload,
     redact_secret_text,
     refresh_persisted_server_telemetry,
+    resolve_pool_views,
     sanitize_per_pod_series,
     sanitize_server_telemetry,
     synthesize_workload_fallback,
@@ -54,7 +55,7 @@ from ..traces import BaseTrace
 
 MAX_HTML_REPORT_BYTES = 10 * 1024 * 1024
 GZIP_HTML_THRESHOLD_BYTES = 5 * 1024 * 1024
-REPORT_TEMPLATE_VERSION_MARKER = "<!-- lens-report-v79 -->"
+REPORT_TEMPLATE_VERSION_MARKER = "<!-- lens-report-v80 -->"
 _MAX_REPORT_NICS = 16
 _ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;]*m")
 _LEADING_HORIZONTAL_WS_RE = re.compile(r"^[ \t]*")
@@ -940,14 +941,25 @@ def _compact_report_payload(
                 else pts
                 for node_name, pts in kept_nodes[:max_pod_series]
             }
+        for pool_view in st.get("pools") or ():
+            if not isinstance(pool_view, dict):
+                continue
+            for key in ("series", "role_series", "per_pod_series"):
+                if isinstance(pool_view.get(key), list):
+                    pool_view[key] = _downsample_list(pool_view[key], max_points)
+            if isinstance(pool_view.get("per_pod"), list):
+                pool_view["per_pod"] = pool_view["per_pod"][:max_pod_series]
 
     ss = compacted.get("sessions_summary")
     if isinstance(ss, dict) and isinstance(ss.get("lanes"), list):
         ss["lanes"] = ss["lanes"][:max_lanes]
 
     fr = compacted.get("forensics")
-    if isinstance(fr, dict):
-        nixl_bw = fr.get("nixl_bandwidth")
+    fr_scopes = [fr] if isinstance(fr, dict) else []
+    if isinstance(fr, dict) and isinstance(fr.get("pools"), list):
+        fr_scopes.extend(item for item in fr["pools"] if isinstance(item, dict))
+    for fr_scope in fr_scopes:
+        nixl_bw = fr_scope.get("nixl_bandwidth")
         if isinstance(nixl_bw, dict):
             if isinstance(nixl_bw.get("series"), list) and len(nixl_bw["series"]) > max_points:
                 nixl_bw["series"] = _downsample_list(nixl_bw["series"], max_points)
@@ -997,6 +1009,9 @@ def render_html_report(
     server_telemetry = sanitize_server_telemetry(server_telemetry)
     if isinstance(server_telemetry, dict) and server_telemetry.get("status") != "unavailable":
         server_telemetry = enrich_cache_config_from_local_deployment(server_telemetry, task)
+        pool_views = resolve_pool_views(server_telemetry)
+        if pool_views:
+            server_telemetry = {**server_telemetry, "pools": pool_views}
     options = _plain_json_value(task.simulation.backend_options) or {}
     error_samples, error_counts = _collect_error_samples(records, limit=200)
     manifest = run_manifest or render_run_manifest(task, server_telemetry=server_telemetry)

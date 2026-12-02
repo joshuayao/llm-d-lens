@@ -76,7 +76,7 @@ _SAFE_ACCOUNTING_KEYS = frozenset(
 _PROM_TOTAL_TIMEOUT_SECONDS = 30.0
 REPORT_SCHEMA_VERSION = 15
 CLIENT_SERIES_SCHEMA_VERSION = REPORT_SCHEMA_VERSION
-FORENSICS_SCHEMA_VERSION = 18
+FORENSICS_SCHEMA_VERSION = 19
 SERVER_TELEMETRY_SCHEMA_VERSION = 17
 _MAX_EPP_TTFT_MS = 600_000.0
 _MAX_NICS_PER_NODE = 16
@@ -1035,7 +1035,372 @@ def sanitize_server_telemetry(server_telemetry: dict[str, Any] | None) -> dict[s
         fallback=raw_pm if isinstance(raw_pm, Mapping) else None,
     )
 
+    raw_pools = cleaned.get("pools")
+    if isinstance(raw_pools, list):
+        cleaned["pools"] = [_sanitize_pool_view(view) for view in raw_pools if isinstance(view, Mapping)]
+
     return cleaned
+
+
+# Per-InferencePool views. A Model Service can route to several InferencePools (one per
+# deployment namespace), each with its own EPP and topology. Collection captures one
+# snapshot per pool; ``pools`` keeps the pool-scoped part of each snapshot so forensics
+# and reports can attribute EPP, stage and saturation metrics per pool.
+_POOL_VIEW_KEYS = (
+    "status",
+    "reason",
+    "source",
+    "topology_mode",
+    "namespace",
+    "window",
+    "step_seconds",
+    "clock_alignment",
+    "guide_type",
+    "series",
+    "summary",
+    "summary_by_role",
+    "per_pod",
+    "per_endpoint",
+    "per_pod_series",
+    "role_series",
+    "router",
+    "derived",
+    "metric_sources",
+    "cache_config",
+    "ttft_window_summary",
+)
+_POOL_VIEW_DROPPED_DERIVED_KEYS = frozenset({"role_series", "token_flow"})
+_POOL_META_STR_KEYS = ("id", "name", "display_name", "namespace", "execution_id", "topology_mode", "attribution")
+_EPP_POD_POOL_NAME_RE = re.compile(r"^(?P<base>.+?)-epp(?:-[a-z0-9]{4,12}){0,2}$")
+_POOL_ADDITIVE_POD_METRICS = (
+    "request_rate_rps",
+    "failed_request_rate_rps",
+    "input_token_rate_tps",
+    "output_token_rate_tps",
+    "running_requests",
+    "waiting_requests",
+    "preemptions_per_second",
+    "engine_prompt_local_cache_tps",
+    "engine_prompt_local_compute_tps",
+    "engine_prompt_external_tps",
+    "gpu_power_watts",
+)
+_POOL_REQUEST_POD_METRICS = frozenset({"request_rate_rps", "failed_request_rate_rps"})
+_POOL_MEAN_POD_METRICS = (
+    "kv_cache_usage_percent",
+    "prefix_cache_hit_percent",
+    "external_prefix_cache_hit_percent",
+    "gpu_cache_usage_percent",
+    "cpu_cache_usage_percent",
+    "gpu_utilization_percent",
+)
+_TWS_PD_KEY_PREFIXES = ("prefill_", "decode_", "nixl_", "pd_decision")
+_TWS_AGG_KEY_PREFIXES = ("engine_",)
+
+
+def _sanitize_pool_view(view: Mapping[str, Any]) -> dict[str, Any]:
+    body = {k: v for k, v in view.items() if k not in {"pool", "pools"}}
+    cleaned = sanitize_server_telemetry(body) or {}
+    cleaned.pop("prometheus_metrics", None)
+    raw_meta = view.get("pool") if isinstance(view.get("pool"), Mapping) else {}
+    meta: dict[str, Any] = {}
+    for key in _POOL_META_STR_KEYS:
+        clean = _sanitize_spec_str(raw_meta.get(key))
+        if clean is not None:
+            meta[key] = clean
+    for key in ("request_rate_rps", "request_share_pct"):
+        clean_num = _sanitize_nonneg_float(raw_meta.get(key))
+        if clean_num is not None:
+            meta[key] = clean_num
+    cleaned["pool"] = meta
+    return cleaned
+
+
+def pool_name_from_pods(per_pod: Any) -> str | None:
+    """Derive the InferencePool name from its EPP pod (``<pool>-epp-<rs>-<id>``)."""
+    for item in per_pod or ():
+        if not isinstance(item, Mapping):
+            continue
+        pod_name = str(item.get("pod") or "").strip()
+        if not pod_name or not is_epp_pod(pod_name, str(item.get("role") or "")):
+            continue
+        match = _EPP_POD_POOL_NAME_RE.match(pod_name.lower())
+        if match:
+            return match.group("base")
+    return None
+
+
+def build_pool_view(
+    snapshot: Mapping[str, Any],
+    *,
+    execution_id: str | None = None,
+    display_name: str | None = None,
+) -> dict[str, Any]:
+    """Keep the pool-scoped part of one namespace snapshot, tagged with pool identity."""
+    view: dict[str, Any] = {key: copy.deepcopy(snapshot[key]) for key in _POOL_VIEW_KEYS if key in snapshot}
+    if isinstance(view.get("derived"), Mapping):
+        view["derived"] = {k: v for k, v in view["derived"].items() if k not in _POOL_VIEW_DROPPED_DERIVED_KEYS}
+    namespace = str(snapshot.get("namespace") or "").strip() or None
+    if namespace and isinstance(view.get("per_pod"), list):
+        view["per_pod"] = [
+            {**item, "namespace": item.get("namespace") or namespace} if isinstance(item, Mapping) else item
+            for item in view["per_pod"]
+        ]
+    name = pool_name_from_pods(view.get("per_pod")) or display_name or namespace or execution_id
+    view["pool"] = {
+        key: val
+        for key, val in {
+            "id": namespace or execution_id or name,
+            "name": name,
+            "display_name": display_name,
+            "namespace": namespace,
+            "execution_id": execution_id,
+            "topology_mode": snapshot.get("topology_mode") or "aggregated",
+            "attribution": "collected",
+        }.items()
+        if val
+    }
+    return view
+
+
+def _pool_engine_pods(view: Mapping[str, Any]) -> list[Mapping[str, Any]]:
+    return [
+        item
+        for item in (view.get("per_pod") or ())
+        if isinstance(item, Mapping)
+        and not is_client_job_pod(str(item.get("pod") or ""))
+        and not is_epp_pod(str(item.get("pod") or ""), str(item.get("role") or ""))
+    ]
+
+
+def _stat_field(stat: Any, field: str) -> float | None:
+    if isinstance(stat, Mapping):
+        return _finite_float(stat.get(field))
+    return _finite_float(stat) if field == "mean" else None
+
+
+def _pool_request_rate(view: Mapping[str, Any]) -> tuple[float | None, str | None]:
+    """Requests served by a pool: completed-request rate of its worker/decode pods."""
+    rates = [
+        val
+        for item in _pool_engine_pods(view)
+        if str(item.get("role") or "").strip().lower() != "prefill"
+        and (val := _stat_field(item.get("request_rate_rps"), "mean")) is not None
+    ]
+    if rates:
+        return sum(rates), "engine_pods"
+    for container, label in ((view.get("router"), "router"), (view.get("summary"), "summary")):
+        if isinstance(container, Mapping):
+            val = _stat_field(container.get("request_rate_rps"), "mean")
+            if val is not None:
+                return val, label
+    return None, None
+
+
+def _summary_from_pool_pods(engine_pods: list[Mapping[str, Any]]) -> dict[str, dict[str, float]]:
+    roles = [str(p.get("role") or "").strip().lower() for p in engine_pods]
+    has_decode = "decode" in roles
+    summary: dict[str, dict[str, float]] = {}
+    for key in _POOL_ADDITIVE_POD_METRICS:
+        skip_prefill = key in _POOL_REQUEST_POD_METRICS and has_decode
+        pods = [p for p, role in zip(engine_pods, roles, strict=True) if not (skip_prefill and role == "prefill")]
+        means = [v for p in pods if (v := _stat_field(p.get(key), "mean")) is not None]
+        maxes = [v for p in pods if (v := _stat_field(p.get(key), "max")) is not None]
+        if means:
+            summary[key] = {"mean": sum(means), **({"max": sum(maxes)} if maxes else {})}
+    for key in _POOL_MEAN_POD_METRICS:
+        means = [v for p in engine_pods if (v := _stat_field(p.get(key), "mean")) is not None]
+        maxes = [v for p in engine_pods if (v := _stat_field(p.get(key), "max")) is not None]
+        if means:
+            summary[key] = {"mean": statistics.fmean(means), **({"max": max(maxes)} if maxes else {})}
+    return summary
+
+
+def _series_from_pool_frames(frames: list[dict[str, Any]], pod_roles: Mapping[str, str]) -> list[dict[str, Any]]:
+    has_decode = "decode" in pod_roles.values()
+    series: list[dict[str, Any]] = []
+    for frame in frames:
+        point: dict[str, Any] = {"timestamp": frame["timestamp"]}
+        pods = frame.get("pods") or {}
+        for key in _POOL_ADDITIVE_POD_METRICS:
+            vals = [
+                float(m[key])
+                for pod_name, m in pods.items()
+                if pod_name in pod_roles
+                and _is_finite_num(m.get(key))
+                and not (key in _POOL_REQUEST_POD_METRICS and has_decode and pod_roles[pod_name] == "prefill")
+            ]
+            if vals:
+                point[key] = sum(vals)
+        for key in _POOL_MEAN_POD_METRICS:
+            vals = [
+                float(m[key]) for pod_name, m in pods.items() if pod_name in pod_roles and _is_finite_num(m.get(key))
+            ]
+            if vals:
+                point[key] = statistics.fmean(vals)
+        if len(point) > 1:
+            series.append(point)
+    return series
+
+
+def _split_ttft_window_summary(tws: Any, prefixes: tuple[str, ...], *, keep_alpha: bool) -> dict[str, Any] | None:
+    if not isinstance(tws, Mapping):
+        return None
+    out: dict[str, Any] = {k: copy.deepcopy(tws[k]) for k in ("source", "window") if k in tws}
+    for section in ("counts", "means_ms", "quantiles_ms"):
+        block = tws.get(section)
+        if isinstance(block, Mapping):
+            out[section] = {k: copy.deepcopy(v) for k, v in block.items() if str(k).startswith(prefixes)}
+    if not (out.get("means_ms") or out.get("quantiles_ms")):
+        return None
+    if keep_alpha and "alpha" in tws:
+        out["alpha"] = tws["alpha"]
+    return out
+
+
+def _infer_pool_views_by_namespace(server_telemetry: Mapping[str, Any]) -> list[dict[str, Any]]:
+    """Rebuild per-pool views from a merged multi-namespace artifact that predates ``pools``.
+
+    Only data that can be attributed unambiguously is kept: pods, endpoints and per-pod
+    series by namespace; role-separated P/D stages and the P/D part of the TTFT window
+    summary go to the only disaggregated pool, engine stages to the only aggregated pool.
+    Router (EPP) metrics were merged across pools and are not attributed.
+    """
+    namespaces = [str(ns).strip() for ns in (server_telemetry.get("namespaces") or ()) if str(ns or "").strip()]
+    if len(set(namespaces)) < 2:
+        return []
+    per_pod = [
+        item
+        for item in (server_telemetry.get("per_pod") or ())
+        if isinstance(item, Mapping) and not is_client_job_pod(str(item.get("pod") or ""))
+    ]
+    groups: dict[str, list[Mapping[str, Any]]] = {}
+    for ns in dict.fromkeys(namespaces):
+        pods = [p for p in per_pod if str(p.get("namespace") or "").strip() == ns]
+        if _pool_engine_pods({"per_pod": pods}):
+            groups[ns] = pods
+    if len(groups) < 2:
+        return []
+    topo = {
+        ns: (
+            "disaggregated"
+            if any(str(p.get("role") or "").strip().lower() == "prefill" for p in pods)
+            else "aggregated"
+        )
+        for ns, pods in groups.items()
+    }
+    disagg = [ns for ns, mode in topo.items() if mode == "disaggregated"]
+    agg = [ns for ns, mode in topo.items() if mode == "aggregated"]
+    sole_pd = disagg[0] if len(disagg) == 1 else None
+    sole_agg = agg[0] if len(agg) == 1 else None
+    tws = server_telemetry.get("ttft_window_summary")
+    raw_frames = server_telemetry.get("per_pod_series")
+    if not isinstance(raw_frames, list):
+        raw_frames = []
+    merged_summary = server_telemetry.get("summary") if isinstance(server_telemetry.get("summary"), Mapping) else {}
+    merged_derived = server_telemetry.get("derived") if isinstance(server_telemetry.get("derived"), Mapping) else {}
+
+    views: list[dict[str, Any]] = []
+    for ns, pods in groups.items():
+        engine_pods = _pool_engine_pods({"per_pod": pods})
+        pod_roles = {str(p.get("pod")): str(p.get("role") or "").strip().lower() for p in engine_pods if p.get("pod")}
+        frames = [
+            {"timestamp": str(frame.get("timestamp")), "pods": kept}
+            for frame in raw_frames
+            if isinstance(frame, Mapping)
+            and frame.get("timestamp")
+            and isinstance(frame.get("pods"), Mapping)
+            and (
+                kept := {
+                    name: dict(m) for name, m in frame["pods"].items() if name in pod_roles and isinstance(m, Mapping)
+                }
+            )
+        ]
+        summary = _summary_from_pool_pods(engine_pods)
+        view: dict[str, Any] = {
+            key: copy.deepcopy(server_telemetry[key])
+            for key in ("status", "source", "window", "step_seconds", "clock_alignment", "guide_type")
+            if key in server_telemetry
+        }
+        view.update(
+            {
+                "namespace": ns,
+                "topology_mode": topo[ns],
+                "per_pod": [copy.deepcopy(dict(p)) for p in pods],
+                "per_endpoint": [
+                    copy.deepcopy(dict(ep))
+                    for ep in (server_telemetry.get("per_endpoint") or ())
+                    if isinstance(ep, Mapping) and str(ep.get("namespace") or "").strip() == ns
+                ],
+                "per_pod_series": frames,
+                "series": _series_from_pool_frames(frames, pod_roles),
+                "summary": summary,
+                "router": {},
+                "summary_by_role": {},
+                "role_series": [],
+                "derived": {},
+                "metric_sources": {},
+            }
+        )
+        if ns == sole_pd:
+            for key in ("summary_by_role", "role_series", "metric_sources"):
+                if key in server_telemetry:
+                    view[key] = copy.deepcopy(server_telemetry[key])
+            view["derived"] = {
+                k: copy.deepcopy(v)
+                for k, v in merged_derived.items()
+                if k in {"role_summary", "prompt_tokens_by_role_source"}
+            }
+            for key, stat in merged_summary.items():
+                if str(key).startswith("nixl_"):
+                    summary[str(key)] = copy.deepcopy(stat)
+            split_tws = _split_ttft_window_summary(tws, _TWS_PD_KEY_PREFIXES, keep_alpha=True)
+        elif ns == sole_agg:
+            view["metric_sources"] = {"vllm_stage_latencies": "aggregated_namespace"}
+            split_tws = _split_ttft_window_summary(tws, _TWS_AGG_KEY_PREFIXES, keep_alpha=False)
+        else:
+            split_tws = None
+        if split_tws is not None:
+            view["ttft_window_summary"] = split_tws
+        name = pool_name_from_pods(pods) or ns
+        view["pool"] = {
+            "id": ns,
+            "name": name,
+            "namespace": ns,
+            "topology_mode": topo[ns],
+            "attribution": "namespace_inferred",
+        }
+        views.append(view)
+    return views
+
+
+def resolve_pool_views(server_telemetry: Mapping[str, Any] | None) -> list[dict[str, Any]]:
+    """Return one telemetry view per InferencePool with request shares, or ``[]`` for single-pool runs.
+
+    Collected ``pools`` are used when present; older merged multi-namespace artifacts fall
+    back to namespace inference (``pool.attribution == "namespace_inferred"``).
+    """
+    if not isinstance(server_telemetry, Mapping):
+        return []
+    raw = server_telemetry.get("pools")
+    views = (
+        [dict(v) for v in raw if isinstance(v, Mapping) and isinstance(v.get("pool"), Mapping)]
+        if isinstance(raw, list)
+        else []
+    )
+    if len(views) < 2:
+        views = _infer_pool_views_by_namespace(server_telemetry)
+    if len(views) < 2:
+        return []
+    rates: list[tuple[float | None, str | None]] = [_pool_request_rate(v) for v in views]
+    total = sum(r for r, _ in rates if r is not None)
+    for view, (rate, source) in zip(views, rates, strict=True):
+        meta = dict(view["pool"])
+        meta["request_rate_rps"] = round(rate, 6) if rate is not None else None
+        meta["request_share_pct"] = round(rate / total * 100.0, 2) if (rate is not None and total > 0.0) else None
+        meta["request_share_source"] = source
+        view["pool"] = meta
+    return views
 
 
 def _is_sensitive_key(key: str) -> bool:
@@ -8002,7 +8367,7 @@ async def capture_server_telemetry(
                     *(_collect_target(t_cluster, t_ns, t_exec) for t_cluster, t_ns, t_exec in targets),
                     return_exceptions=True,
                 )
-                valid_snaps: list[tuple[str, dict[str, Any]]] = []
+                valid_snaps: list[tuple[str, dict[str, Any], str | None]] = []
                 partial_warnings: list[str] = []
                 first_exc: Exception | None = None
                 for (t_cluster, t_ns, t_exec), res in zip(targets, raw_results, strict=True):
@@ -8030,13 +8395,15 @@ async def capture_server_telemetry(
                         if first_exc is None:
                             first_exc = res
                     elif isinstance(res, Mapping):
-                        valid_snaps.append((target_label, dict(res)))
+                        valid_snaps.append((target_label, dict(res), t_exec))
                 if not valid_snaps and first_exc is not None:
                     raise first_exc
                 available_snaps: list[dict[str, Any]] = []
-                for target_label, snap in valid_snaps:
+                available_execs: list[str | None] = []
+                for target_label, snap, snap_exec in valid_snaps:
                     if snap.get("status") == "available" or snap.get("series"):
                         available_snaps.append(snap)
+                        available_execs.append(snap_exec)
                     else:
                         eff_label = str(snap.get("namespace") or target_label)
                         reason = redact_secret_text(str(snap.get("reason") or "")) or "unavailable"
@@ -8050,6 +8417,19 @@ async def capture_server_telemetry(
                         start_iso=start_iso,
                         end_iso=end_iso,
                     )
+                    target_names = {
+                        str(dep.get("execution_id")): str(dep.get("name") or "").strip() or None
+                        for dep in (target_deployments or ())
+                        if isinstance(dep, Mapping) and dep.get("execution_id")
+                    }
+                    server_telemetry["pools"] = [
+                        build_pool_view(
+                            snap,
+                            execution_id=snap_exec,
+                            display_name=target_names.get(snap_exec) if snap_exec else None,
+                        )
+                        for snap, snap_exec in zip(available_snaps, available_execs, strict=True)
+                    ]
                 elif len(available_snaps) == 1:
                     server_telemetry = dict(available_snaps[0])
                 elif valid_snaps:

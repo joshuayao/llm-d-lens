@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import json
 from contextlib import asynccontextmanager
 from dataclasses import replace
@@ -821,7 +822,7 @@ async def test_service_get_task_telemetry_auto_rederives_stale_v1_and_respects_w
         assert persisted_after["buckets"][4]["ttft"]["p50"] is not None
         persisted_forensics = json.loads((report_dir / "forensics.json").read_text(encoding="utf-8"))
         assert persisted_forensics["telemetry_scope"] == "client_only"
-        assert persisted_forensics["schema_version"] == telemetry_post.FORENSICS_SCHEMA_VERSION == 18
+        assert persisted_forensics["schema_version"] == telemetry_post.FORENSICS_SCHEMA_VERSION == 19
         assert (report_dir / "index.html").read_text(encoding="utf-8") != "<html>stale</html>"
 
         # 3. Read-only failure while persisting stale refresh is tolerated gracefully
@@ -897,7 +898,7 @@ def test_forensics_rejects_bogus_queue_bound_on_zero_waiting_samples(tmp_path: P
     }
 
     forensics = analyze_forensics(task, client_series=client_series, server_telemetry=server_telemetry)
-    assert forensics["schema_version"] == telemetry_post.FORENSICS_SCHEMA_VERSION == 18
+    assert forensics["schema_version"] == telemetry_post.FORENSICS_SCHEMA_VERSION == 19
     assert forensics["verdict"]["code"] == "healthy"
     assert not any(f.get("code") == "queue_wait" and f.get("value") == "0%" for f in forensics["findings"])
     q_rule = next(r for r in forensics["rules_evaluated"] if r["code"] == "queue_bound")
@@ -1396,7 +1397,7 @@ async def test_service_get_task_telemetry_refreshes_stale_v2_server_telemetry_an
         assert tel_a["server_telemetry"]["system"]["cpu_peak_pct"] == 50.0
         assert tel_a["server_telemetry"]["derived"]["offloaded_bytes"] == 2500
         assert tel_a["client_series"]["schema_version"] == 15
-        assert tel_a["forensics"]["schema_version"] == 18
+        assert tel_a["forensics"]["schema_version"] == 19
 
         # Case B: Re-seed v2 and return fresh Prometheus series -> updates persisted server-telemetry.json
         (report_dir / "server-telemetry.json").write_text(json.dumps(saved_v2_srv), encoding="utf-8")
@@ -1553,7 +1554,7 @@ def test_forensics_kv_pressure_context_aware_recommendations() -> None:
         ],
     }
     res1 = analyze_forensics(task, client_series=client, server_telemetry=srv_active_high_util)
-    assert res1["schema_version"] == 18
+    assert res1["schema_version"] == 19
     rec1 = _finding(res1, "kv_pressure")["recommendation"]
     assert "enable cpu kv offload" not in rec1.lower()
     assert "CPU KV offload is active (peak 45.2%)" in rec1
@@ -1831,9 +1832,9 @@ async def test_service_get_task_telemetry_refreshes_stale_v3_forensics_when_reco
         await service.save_task(task)
 
         tel = await service.get_task_telemetry(task_id)
-        assert tel["forensics"]["schema_version"] == telemetry_post.FORENSICS_SCHEMA_VERSION == 18
+        assert tel["forensics"]["schema_version"] == telemetry_post.FORENSICS_SCHEMA_VERSION == 19
         persisted = json.loads((report_dir / "forensics.json").read_text(encoding="utf-8"))
-        assert persisted["schema_version"] == 18
+        assert persisted["schema_version"] == 19
     finally:
         service.reset_service_state()
 
@@ -3210,7 +3211,7 @@ def test_forensics_stage_latency_breakdown_server_client_zero_guards_and_series_
         ],
     }
     res = analyze_forensics(task, client_series=client, server_telemetry=srv)
-    assert res["schema_version"] == 18
+    assert res["schema_version"] == 19
     slb = res["stage_latency_breakdown"]
     assert slb["available"] is True
     assert slb["source"] == "server_telemetry"
@@ -3498,7 +3499,7 @@ def test_forensics_ec80a90a_decode_dominant_regression_and_r5_r6_arbitration() -
     }
 
     res_ec80 = analyze_forensics(task, client_series=client_ec80, server_telemetry=srv_ec80)
-    assert res_ec80["schema_version"] == 18
+    assert res_ec80["schema_version"] == 19
     assert res_ec80["verdict"]["code"] == "decode_bound"
     assert res_ec80["verdict"]["label"] == "Decode Bound"
     assert res_ec80["verdict"]["primary_stage"] == "Decode Generation"
@@ -4632,6 +4633,15 @@ async def test_capture_server_telemetry_merges_multi_namespace_model_service_and
     assert merged["pods"] == ["vllm-a-0", "vllm-b-0"]
     assert merged["nodes"] == ["node-1", "node-2"]
     assert merged["warnings"] == ["warn-a", "warn-b"]
+    # One pool-scoped view per collected target keeps pool identity and its own telemetry.
+    assert [(v["pool"]["id"], v["pool"]["execution_id"]) for v in merged["pools"]] == [
+        ("ns-a", "exec-a"),
+        ("ns-b", "exec-b"),
+    ]
+    assert {v["pool"]["attribution"] for v in merged["pools"]} == {"collected"}
+    assert merged["pools"][1]["summary"]["request_rate_rps"]["mean"] == pytest.approx(3.0)
+    assert [p["pod"] for p in merged["pools"][0]["per_pod"]] == ["vllm-a-0"]
+    assert "per_node" not in merged["pools"][0]
 
     # Weighted GPU utilization by card count (2 cards @ 80% in ns-a, 1 card @ 20% in ns-b -> 60%)
     # and end-to-end collect_post_run_telemetry integration.
@@ -6912,7 +6922,7 @@ def test_forensics_v2_pd_offload_ratio_skew_and_missing_stages() -> None:
     }
 
     res = analyze_forensics(task, client_series=client, server_telemetry=srv_e0a7)
-    assert res["schema_version"] == 18
+    assert res["schema_version"] == 19
     slb = res["stage_latency_breakdown"]
     td = res["ttft_decomposition"]
     assert slb["decomposition_version"] == 3
@@ -9826,7 +9836,7 @@ def test_nixl_bandwidth_non_pd_unavailable_and_legacy_without_per_pod() -> None:
         "per_pod": [{"pod": "vllm-worker-0", "role": "worker"}],
     }
     res_non_pd = analyze_forensics(_make_task("a1450001"), client_series=client, server_telemetry=srv_non_pd)
-    assert res_non_pd["schema_version"] == 18
+    assert res_non_pd["schema_version"] == 19
     nb_non_pd = res_non_pd["nixl_bandwidth"]
     assert nb_non_pd["available"] is False
     assert nb_non_pd["bw_unit"] == "Gb/s"
@@ -11505,7 +11515,7 @@ def test_v14_per_pod_series_sanitization_clamping_and_role_filtering() -> None:
 def test_v15_energy_metrics_from_tier2_power_and_per_node_fallback() -> None:
     """v15 populates energy stats from Tier 2 gpu_power_watts and falls back to per_node on legacy runs."""
     assert telemetry_post.SERVER_TELEMETRY_SCHEMA_VERSION == 17
-    assert telemetry_post.FORENSICS_SCHEMA_VERSION == 18
+    assert telemetry_post.FORENSICS_SCHEMA_VERSION == 19
 
     tier2_raw = {
         "status": "available",
@@ -11689,7 +11699,7 @@ def test_forensics_timeline_buckets_low_error_rate_preserves_underlying_states(t
     }
 
     forensics = analyze_forensics(task, client_series=client_series, server_telemetry=server_telemetry)
-    assert forensics["schema_version"] == telemetry_post.FORENSICS_SCHEMA_VERSION == 18
+    assert forensics["schema_version"] == telemetry_post.FORENSICS_SCHEMA_VERSION == 19
     cells = forensics["timeline_buckets"]
 
     expected_engine_states = ["healthy"] * 6 + ["queueing"] * 6 + ["kv_pressure"] * 6 + ["evicting"] * 6
@@ -12708,7 +12718,7 @@ def test_v17_forensics_epp_bounded_and_v16_tier2_steady_and_redaction() -> None:
         "series": [],
     }
     res_pd = analyze_forensics(task, client_series=client, server_telemetry=srv_v17_pd)
-    assert res_pd["schema_version"] == 18
+    assert res_pd["schema_version"] == 19
     assert res_pd["ttft_decomposition"]["decomposition_version"] == 3
     slb_pd = res_pd["stage_latency_breakdown"]
     assert slb_pd["gateway_attribution_mode"] == "epp_bounded"
@@ -13291,10 +13301,10 @@ def test_promql_escaping_identifier_validation_and_pod_key_sanitization() -> Non
 
 
 def test_v17_forensics_schema_links_and_n2_pod_skew() -> None:
-    """Verify FORENSICS_SCHEMA_VERSION == 18, tab != 'bottlenecks' invariant, and N-aware pod_skew_triggered."""
+    """Verify FORENSICS_SCHEMA_VERSION == 19, tab != 'bottlenecks' invariant, and N-aware pod_skew_triggered."""
     from llm_d_lens.simulation.forensics import pod_skew_triggered
 
-    assert telemetry_post.FORENSICS_SCHEMA_VERSION == 18
+    assert telemetry_post.FORENSICS_SCHEMA_VERSION == 19
 
     # 1. Direct unit checks for N-aware pod_skew_triggered
     assert pod_skew_triggered(1.69, 2, 0.77) is True
@@ -13329,7 +13339,7 @@ def test_v17_forensics_schema_links_and_n2_pod_skew() -> None:
         server_telemetry=srv_n2,
         sessions_summary={"followup_turn_stats": {"followup_regression_pct": 33.0}},
     )
-    assert res_n2["schema_version"] == 18
+    assert res_n2["schema_version"] == 19
     assert res_n2["verdict"]["code"] == "routing_cache_miss"
     assert res_n2["verdict"]["role"] == "prefill"
     r7 = next(r for r in res_n2["rules_evaluated"] if r["code"] == "routing_cache_miss")
@@ -14538,7 +14548,7 @@ def test_forensics_decode_e2e_slo_breach_ttft_tail_and_ranking() -> None:
     srv_a["derived"] = {"avoided_prefill_ratio": 90.0}
 
     res_a = analyze_forensics(task_a, client_series=client_a, server_telemetry=srv_a)
-    assert res_a["schema_version"] == 18
+    assert res_a["schema_version"] == 19
     assert res_a["verdict"]["code"] == "decode_bound"
     assert res_a["verdict"]["label"] == "Decode (D) Bound"
     assert res_a["verdict"]["primary_stage"] == "Decode (D) Generation"
@@ -14705,3 +14715,218 @@ def test_forensics_decode_e2e_slo_breach_ttft_tail_and_ranking() -> None:
     assert res_sev_mono["findings"][1]["code"] == "stage_dominance"
     assert res_sev_mono["findings"][1]["severity"] == "warning"
     assert res_sev_mono["verdict"]["severity"] == "critical"
+
+
+# Multi-pool Model Services: one HTTPRoute rule splitting traffic across InferencePools.
+_AGG_NS = "llmd-agg-ns"
+_PD_NS = "llmd-pd-ns"
+
+
+def _agg_pool_snapshot(*, epp_ttft: float = 300.0, engine_exec: float = 200.0, rate: float = 0.6) -> dict:
+    return {
+        "status": "available",
+        "namespace": _AGG_NS,
+        "topology_mode": "aggregated",
+        "window": {"start": "1970-01-01T00:16:40Z", "end": "1970-01-01T00:17:40Z"},
+        "router": {"epp_ttft_mean_ms": {"mean": epp_ttft}, "epp_processing_mean_ms": {"mean": 10.0}},
+        "summary": {
+            "vllm_decode_time_mean_ms": {"mean": 900.0},
+            "kv_cache_usage_percent": {"mean": 20.0, "max": 30.0},
+            "queue_depth": {"mean": 0.0, "max": 0.0},
+        },
+        "per_pod": [
+            {"pod": "optimized-baseline-epp-67bf98c-2jgxz", "role": "epp"},
+            {"pod": "optimized-baseline-vllm-0", "role": "worker", "request_rate_rps": {"mean": rate, "max": 1.0}},
+        ],
+        "ttft_window_summary": {
+            "source": "prometheus_counter_delta",
+            "window": {"start": "1970-01-01T00:16:40Z", "end": "1970-01-01T00:17:40Z", "warmup_seconds": 0.0},
+            "means_ms": {
+                "epp_ttft": epp_ttft,
+                "epp_processing": 10.0,
+                "engine_queue": 5.0,
+                "engine_exec": engine_exec,
+                "engine_ttft": engine_exec + 15.0,
+            },
+            "counts": {"epp_ttft": 60.0, "engine_ttft": 60.0},
+            "quantiles_ms": {},
+        },
+        "series": [],
+    }
+
+
+def _pd_pool_snapshot(*, epp_ttft: float = 600.0, rate: float = 0.4) -> dict:
+    snap = _v17_mean_pd_server(epp_ttft=epp_ttft)
+    snap["namespace"] = _PD_NS
+    snap["per_pod"] = [
+        {"pod": "pd-disaggregation-epp-7f4c487d7b-g2tpw", "role": "epp"},
+        {"pod": "pd-prefill-0", "role": "prefill", "request_rate_rps": {"mean": rate + 0.1}},
+        {"pod": "pd-decode-0", "role": "decode", "request_rate_rps": {"mean": rate}},
+    ]
+    return snap
+
+
+def _merged_two_pool_telemetry(*, with_pools: bool) -> dict:
+    agg, pd = _agg_pool_snapshot(), _pd_pool_snapshot()
+    merged = copy.deepcopy(pd)
+    merged["namespaces"] = [_AGG_NS, _PD_NS]
+    merged["namespace"] = f"{_AGG_NS}, {_PD_NS}"
+    merged["per_pod"] = [{**p, "namespace": _AGG_NS} for p in agg["per_pod"]] + [
+        {**p, "namespace": _PD_NS} for p in pd["per_pod"]
+    ]
+    # Merged EPP TTFT mixes both pools; only the per-pool views can attribute it.
+    merged["router"]["epp_ttft_mean_ms"] = {"mean": 420.0}
+    merged["ttft_window_summary"]["means_ms"].update(
+        {"epp_ttft": 420.0, "engine_queue": 5.0, "engine_exec": 200.0, "engine_ttft": 215.0}
+    )
+    if with_pools:
+        merged["pools"] = [
+            telemetry_post.build_pool_view(agg, execution_id="exec-agg", display_name="Baseline"),
+            telemetry_post.build_pool_view(pd, execution_id="exec-pd"),
+        ]
+    return merged
+
+
+def test_resolve_pool_views_single_pool_and_collected_pools() -> None:
+    assert telemetry_post.resolve_pool_views(_pd_pool_snapshot()) == []
+    assert telemetry_post.resolve_pool_views(None) == []
+
+    views = telemetry_post.resolve_pool_views(
+        telemetry_post.sanitize_server_telemetry(_merged_two_pool_telemetry(with_pools=True))
+    )
+    assert [v["pool"]["name"] for v in views] == ["optimized-baseline", "pd-disaggregation"]
+    agg_meta, pd_meta = views[0]["pool"], views[1]["pool"]
+    assert agg_meta["id"] == _AGG_NS and agg_meta["execution_id"] == "exec-agg"
+    assert agg_meta["display_name"] == "Baseline"
+    assert agg_meta["attribution"] == "collected" and agg_meta["topology_mode"] == "aggregated"
+    assert pd_meta["topology_mode"] == "disaggregated"
+    # Requests served = worker/decode completed-request rate (prefill excluded).
+    assert agg_meta["request_share_pct"] == pytest.approx(60.0)
+    assert pd_meta["request_share_pct"] == pytest.approx(40.0)
+    assert agg_meta["request_share_source"] == "engine_pods"
+    assert views[0]["router"]["epp_ttft_mean_ms"]["mean"] == 300.0
+    assert views[1]["router"]["epp_ttft_mean_ms"]["mean"] == 600.0
+    assert "prometheus_metrics" not in views[0]
+
+
+def test_resolve_pool_views_infers_legacy_pools_by_namespace() -> None:
+    merged = _merged_two_pool_telemetry(with_pools=False)
+    views = telemetry_post.resolve_pool_views(merged)
+    assert [v["pool"]["name"] for v in views] == ["optimized-baseline", "pd-disaggregation"]
+    agg_view, pd_view = views
+    assert {v["pool"]["attribution"] for v in views} == {"namespace_inferred"}
+    assert agg_view["topology_mode"] == "aggregated" and pd_view["topology_mode"] == "disaggregated"
+    assert [p["pod"] for p in agg_view["per_pod"]] == [
+        "optimized-baseline-epp-67bf98c-2jgxz",
+        "optimized-baseline-vllm-0",
+    ]
+    # Merged EPP metrics are not attributable to one pool.
+    assert agg_view["router"] == {} and pd_view["router"] == {}
+    assert "epp_ttft" not in pd_view["ttft_window_summary"]["means_ms"]
+    assert set(agg_view["ttft_window_summary"]["means_ms"]) == {"engine_queue", "engine_exec", "engine_ttft"}
+    assert "engine_exec" not in pd_view["ttft_window_summary"]["means_ms"]
+    assert pd_view["ttft_window_summary"]["means_ms"]["prefill_exec"] == 80.0
+    # Role-separated P/D data belongs to the only disaggregated pool.
+    assert pd_view["summary_by_role"] and not agg_view["summary_by_role"]
+    assert pd_view["summary"]["request_rate_rps"]["mean"] == pytest.approx(0.4)
+    assert agg_view["pool"]["request_share_pct"] == pytest.approx(60.0)
+
+
+def test_forensics_multi_pool_decomposes_each_pool_against_its_own_epp() -> None:
+    task = _make_task("f1900001", backend_options={"ttft_slo": 1.0, "tpot_slo": 0.05})
+    client = _base_forensics_client(ttft_p90=900.0, e2e_p90=2000.0)
+    client["windows"]["full"]["ttft_ms"] = {"avg": 450.0, "p50": 400.0, "p90": 900.0}
+    client["windows"]["full"]["e2e_ms"] = {"avg": 1500.0, "p50": 1400.0, "p90": 2000.0}
+    res = analyze_forensics(task, client_series=client, server_telemetry=_merged_two_pool_telemetry(with_pools=True))
+
+    pools = {p["pool"]["name"]: p for p in res["pools"]}
+    assert set(pools) == {"optimized-baseline", "pd-disaggregation"}
+    pd_mean = pools["pd-disaggregation"]["ttft_decomposition"]["mean"]
+    # 600 - (EPP 10 + prefill queue 1 + exec 80 + API 15 + KV 15 + decode first token 30) = 449 ms.
+    assert pd_mean["epp_ttft_ms"] == 600.0
+    assert pd_mean["in_cluster_routing_ms"] == pytest.approx(
+        600.0
+        - sum(
+            pd_mean[k]
+            for k in (
+                "epp_processing_ms",
+                "queue_time_ms",
+                "prefill_time_ms",
+                "prefill_api_overhead_ms",
+                "kv_transfer_ms",
+                "decode_ttft_step_ms",
+            )
+        ),
+        abs=0.01,
+    )
+    # Pool scope never uses the service-wide client TTFT as a residual.
+    assert pd_mean["gateway_overhead_ms"] is None
+    agg_mean = pools["optimized-baseline"]["ttft_decomposition"]["mean"]
+    assert agg_mean["epp_ttft_ms"] == 300.0
+    assert agg_mean["kv_transfer_ms"] is None
+    assert agg_mean["in_cluster_routing_ms"] == pytest.approx(
+        300.0
+        - agg_mean["epp_processing_ms"]
+        - agg_mean["queue_time_ms"]
+        - agg_mean["prefill_time_ms"]
+        - (agg_mean["prefill_api_overhead_ms"] or 0.0),
+        abs=0.01,
+    )
+
+    summary = res["service_summary"]
+    assert summary["pool_count"] == 2 and summary["attribution"] == "collected"
+    shares = {p["name"]: p["request_share_pct"] for p in summary["pools"]}
+    assert shares == {"optimized-baseline": pytest.approx(60.0), "pd-disaggregation": pytest.approx(40.0)}
+    assert summary["traffic_weighted_epp_ttft_mean_ms"] == pytest.approx(0.6 * 300.0 + 0.4 * 600.0)
+    assert summary["client_to_epp_gap_ms"] == pytest.approx(450.0 - 420.0)
+    assert summary["ranking"][0] == summary["bottleneck_pool_id"]
+    # Top-level diagnosis is the bottleneck pool's, tagged with that pool.
+    assert res["verdict"]["pool"]["id"] == summary["bottleneck_pool_id"]
+    assert res["ttft_decomposition"]["pool"]["id"] == summary["bottleneck_pool_id"]
+    assert res["verdict"]["reason"].startswith(f"Pool {summary['bottleneck_pool_name']}")
+
+
+def test_forensics_multi_pool_bottleneck_ranking_weights_severity_by_share() -> None:
+    from llm_d_lens.simulation.forensics import _apply_pool_attribution
+
+    def _pool_result(severity: str, total_ms: float) -> dict:
+        return {
+            "verdict": {"code": "x", "label": severity, "severity": severity, "reason": "r"},
+            "findings": [
+                {"code": "error_rate", "description": "shared client finding", "severity": "warning"},
+                {"code": f"own_{severity}", "description": severity, "severity": severity},
+            ],
+            "stage_latency_breakdown": {"mean": {"total_stage_ms": total_ms}},
+            "ttft_decomposition": {"mean": {}},
+        }
+
+    pools = [
+        ({"id": "a", "name": "a", "request_share_pct": 90.0}, _pool_result("warning", 100.0)),
+        ({"id": "b", "name": "b", "request_share_pct": 10.0}, _pool_result("critical", 5000.0)),
+    ]
+    out = _apply_pool_attribution({"ttft_decomposition": {"client_ttft_mean_ms": 10.0}}, pools)
+    # 2 x 0.9 outranks 3 x 0.1: a warning on most traffic beats a critical on little traffic.
+    assert out["service_summary"]["bottleneck_pool_id"] == "a"
+    codes = [(f["code"], f.get("pool")) for f in out["findings"]]
+    assert codes.count(("error_rate", None)) == 1
+    assert ("own_warning", "a") in codes and ("own_critical", "b") in codes
+
+
+def test_forensics_legacy_multi_pool_artifact_drops_mixed_routing_residual() -> None:
+    task = _make_task("f1900002", backend_options={"ttft_slo": 1.0, "tpot_slo": 0.05})
+    client = _base_forensics_client(ttft_p90=900.0, e2e_p90=2000.0)
+    client["windows"]["full"]["ttft_ms"] = {"avg": 450.0, "p50": 400.0, "p90": 900.0}
+    merged = _merged_two_pool_telemetry(with_pools=False)
+    res = analyze_forensics(task, client_series=client, server_telemetry=merged)
+    pd_pool = next(p for p in res["pools"] if p["pool"]["topology_mode"] == "disaggregated")
+    assert pd_pool["caveat"]
+    pd_mean = pd_pool["ttft_decomposition"]["mean"]
+    assert pd_mean["in_cluster_routing_ms"] is None
+    assert pd_mean["gateway_overhead_ms"] is None
+    assert pd_mean["prefill_time_ms"] is not None and pd_mean["kv_transfer_ms"] is not None
+    assert res["service_summary"]["attribution"] == "namespace_inferred"
+
+    # Single-pool runs keep the existing payload shape.
+    single = analyze_forensics(task, client_series=client, server_telemetry=_pd_pool_snapshot())
+    assert "pools" not in single and "service_summary" not in single
+    assert single["ttft_decomposition"]["mean"]["in_cluster_routing_ms"] is not None
