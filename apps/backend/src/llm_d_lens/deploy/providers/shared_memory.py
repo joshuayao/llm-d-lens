@@ -41,6 +41,20 @@ def _pod_specs(document: dict[str, Any]) -> list[dict[str, Any]]:
     return []
 
 
+def _workload_pod_specs(document: dict[str, Any]) -> list[dict[str, Any]]:
+    """Pod templates including DisaggregatedSet role leader/worker templates."""
+    pods = _pod_specs(document)
+    if document.get("kind") != "DisaggregatedSet":
+        return pods
+    for role in (document.get("spec") or {}).get("roles") or []:
+        template = (role.get("spec") or {}).get("leaderWorkerTemplate") or {}
+        for key in ("leaderTemplate", "workerTemplate"):
+            spec = (template.get(key) or {}).get("spec")
+            if isinstance(spec, dict):
+                pods.append(spec)
+    return pods
+
+
 def _model_container(container: dict[str, Any]) -> bool:
     if container.get("name") in _MODEL_CONTAINERS:
         return True
@@ -48,8 +62,8 @@ def _model_container(container: dict[str, Any]) -> bool:
     return any(marker in invocation for marker in ("vllm serve", "vllm.entrypoints.", "sglang.launch_server"))
 
 
-def prepare_shared_memory_manifest(manifest: str, *, exact: bool = False) -> tuple[str, dict[str, Any]]:
-    """Preserve explicit mounts; supply missing ones only for ordinary rendering."""
+def prepare_shared_memory_manifest(manifest: str) -> tuple[str, dict[str, Any]]:
+    """Preserve explicit mounts and host IPC; supply missing model-server mounts."""
     documents = list(yaml.safe_load_all(manifest))
     warnings: list[str] = []
     mounts: list[dict[str, Any]] = []
@@ -64,7 +78,7 @@ def prepare_shared_memory_manifest(manifest: str, *, exact: bool = False) -> tup
                 visit(item)
             return
         identity = f"{document.get('kind')}/{document.get('metadata', {}).get('name', '<unnamed>')}"
-        for pod in _pod_specs(document):
+        for pod in _workload_pod_specs(document):
             volumes = pod.get("volumes") or []
             added_volume: dict[str, Any] | None = None
             for container in pod.get("containers") or []:
@@ -111,13 +125,6 @@ def prepare_shared_memory_manifest(manifest: str, *, exact: bool = False) -> tup
                         f"{label}: hostIPC is enabled; host shared memory is preserved, not isolated per Pod."
                     )
                     continue
-                if exact:
-                    entry["mode"] = "missing"
-                    warnings.append(
-                        f"{label}: published manifest has no /dev/shm mount; the runtime may provide only 64 MiB. "
-                        "Exact manifest preserved; update the configuration before deployment if more space is needed."
-                    )
-                    continue
                 if added_volume is None:
                     name = "lens-shm"
                     suffix = 1
@@ -137,9 +144,7 @@ def prepare_shared_memory_manifest(manifest: str, *, exact: bool = False) -> tup
     return (yaml.safe_dump_all(documents, sort_keys=False) if added else manifest), report
 
 
-def prepare_shared_memory(
-    artifact: GuideDeploymentArtifact, output_root: Path, *, exact: bool
-) -> GuideDeploymentArtifact:
+def prepare_shared_memory(artifact: GuideDeploymentArtifact, output_root: Path) -> GuideDeploymentArtifact:
     """Prepare deployment-owned output, never the source Guide checkout."""
     if not artifact.manifest_ref:
         return artifact
@@ -147,7 +152,7 @@ def prepare_shared_memory(
     directory_artifact = reference.is_dir()
     path = reference / "manifest.yaml" if directory_artifact else reference
     manifest = path.read_text(encoding="utf-8")
-    rendered, report = prepare_shared_memory_manifest(manifest, exact=exact)
+    rendered, report = prepare_shared_memory_manifest(manifest)
     if not report["mounts"]:
         return artifact
     for warning in report["warnings"]:
@@ -176,7 +181,7 @@ def prepare_shared_memory(
     return replace(
         artifact,
         manifest_ref=str(reference if directory_artifact else path),
-        manifest_checksum=artifact.manifest_checksum if directory_artifact or exact else checksum,
+        manifest_checksum=artifact.manifest_checksum if directory_artifact else checksum,
         artifact_hash=stable_hash({"provider": artifact.artifact_hash, "sharedMemory": report}),
         deployment_contract={**artifact.deployment_contract, "sharedMemory": report},
     )

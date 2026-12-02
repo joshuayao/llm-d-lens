@@ -156,8 +156,9 @@ Pods or exact published manifests: create a new deployment to apply changed sett
 Check the model-server command and logs when diagnosing KV-cache capacity errors.
 
 Lens checks `/dev/shm` in rendered model-server Pods across all deployment
-providers. Ordinary rendering adds a per-Pod, memory-backed `emptyDir` with a
-**4 GiB** limit when the mount is missing and host IPC is not enabled.
+providers, including DisaggregatedSet role templates. Lens adds a per-Pod,
+memory-backed `emptyDir` with a **4 GiB** limit when the mount is missing and
+host IPC is not enabled.
 `baseline-vllm` also defaults to 4 GiB. This avoids the container runtime's
 default 64 MiB shared-memory limit without enabling host IPC or changing
 the upstream Guide checkout.
@@ -169,8 +170,8 @@ and deployment diagnostics (`snapshot.shared_memory`). An omitted `sizeLimit`
 on a memory-backed volume does not mean a 64 MiB limit or unlimited usable memory.
 Duplicate `/dev/shm` mounts and invalid volume bindings are rejected.
 
-Exact published manifests (`officialGuide`) are checked but never receive an
-automatic shared-memory mount; missing mounts produce warnings instead.
+Published Guide manifests (`officialGuide`) receive the same missing-mount
+completion; the saved Configuration is not modified.
 The report is also retained in the deployment artifact's
 `rendered_payload.value.deployment_contract.sharedMemory`.
 Volumes consume memory as used, not their full limit up front; account for

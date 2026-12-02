@@ -689,9 +689,9 @@ Shared-memory preparation is recorded under
 `diagnostics.value.snapshot.shared_memory`. The report contains `defaultSizeLimit`
 (`4Gi`), `addedMounts`, per-container `mounts`, `warnings`, and `manifestChecksum`
 for the shared-memory preparation stage (before later placement or tracing).
-Ordinary renders complete missing model-server `/dev/shm` mounts; existing mounts
-and host IPC are retained. Published `officialGuide` manifests are checked without
-shared-memory mutation. Warnings are also logged; invalid or duplicate mount
+Renders, including published `officialGuide` manifests and DisaggregatedSet role
+templates, complete missing model-server `/dev/shm` mounts; existing mounts and
+host IPC are retained. Warnings are also logged; invalid or duplicate mount
 bindings fail rendering. This does not change the supplied Configuration artifact.
 
 `get(execution_id)` returns `DeploymentExecution`, not another status DTO.

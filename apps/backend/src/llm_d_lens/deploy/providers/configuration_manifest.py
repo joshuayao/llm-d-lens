@@ -41,6 +41,7 @@ from llm_d_lens.deploy.providers.hardware_profile import (
 from llm_d_lens.deploy.providers.shared_memory import (
     _model_container,
     _pod_specs,
+    _workload_pod_specs,
     prepare_shared_memory,
 )
 from llm_d_lens.deploy.providers.target_node import apply_placement, configured_target_node, write_pinned_manifest
@@ -258,19 +259,6 @@ def _ensure_termination_grace_period(pod: dict[str, Any], required_seconds: int)
     return True
 
 
-def _graceful_shutdown_pod_specs(document: dict[str, Any]) -> list[dict[str, Any]]:
-    pods = list(_pod_specs(document))
-    if document.get("kind") != "DisaggregatedSet":
-        return pods
-    for role in (document.get("spec") or {}).get("roles") or []:
-        template = (role.get("spec") or {}).get("leaderWorkerTemplate") or {}
-        for key in ("leaderTemplate", "workerTemplate"):
-            spec = (template.get(key) or {}).get("spec")
-            if isinstance(spec, dict):
-                pods.append(spec)
-    return pods
-
-
 def prepare_graceful_shutdown_manifest(manifest: str) -> tuple[str, dict[str, Any]]:
     documents = list(yaml.safe_load_all(manifest))
     entries: list[dict[str, Any]] = []
@@ -287,7 +275,7 @@ def prepare_graceful_shutdown_manifest(manifest: str) -> tuple[str, dict[str, An
                 visit(item)
             return
         identity = f"{document.get('kind')}/{document.get('metadata', {}).get('name', '<unnamed>')}"
-        for pod in _graceful_shutdown_pod_specs(document):
+        for pod in _workload_pod_specs(document):
             for container in pod.get("containers") or []:
                 label = f"{identity}/{container.get('name', '<unnamed>')}"
                 detected, updated, kv_warnings = _apply_kv_transfer_config(container, label)
@@ -771,7 +759,7 @@ class ConfigurationManifestAdapter:
             )
         artifact = prepare_graceful_shutdown(artifact, self._output_root)
         artifact = prepare_single_slice_disaggregated_set(artifact, self._output_root)
-        artifact = prepare_shared_memory(artifact, self._output_root, exact=self._is_exact(overrides))
+        artifact = prepare_shared_memory(artifact, self._output_root)
         if "_model_cache_dependencies" in overrides:
             from llm_d_lens.deploy.providers.storage_mount import validate_cached_model_arguments
 

@@ -110,8 +110,8 @@ Lens 就会保持**进行中**，不会自动清理。预算从各容器实际�
 定向自定义参数优先，未设置的字段保留上游默认值。这不会重写现有 Pod 或精确发布的清单；
 需要创建新部署才能应用变更。排查 KV cache 容量错误时，应核对模型容器启动命令及日志。
 
-Lens 会检查所有部署 provider 渲染的模型服务 Pod 的 `/dev/shm`。普通渲染中，
-如果缺少挂载且未启用主机 IPC，会补充每个 Pod 独立的内存型 `emptyDir`，上限为
+Lens 会检查所有部署 provider 渲染的模型服务 Pod（包括 DisaggregatedSet 角色模板）的
+`/dev/shm`。如果缺少挂载且未启用主机 IPC，会补充每个 Pod 独立的内存型 `emptyDir`，上限为
 **4 GiB**；`baseline-vllm` 的默认值也为 4 GiB。这避免了容器运行时默认的
 64 MiB 共享内存限制，不会启用主机 IPC，也不会修改上游 Guide 仓库。
 
@@ -120,7 +120,7 @@ Lens 会检查所有部署 provider 渲染的模型服务 Pod 的 `/dev/shm`。�
 部署诊断（`snapshot.shared_memory`）中记录警告。内存卷省略 `sizeLimit` 并不表示
 上限为 64 MiB，也不表示内存无限可用。重复的 `/dev/shm` 挂载和无效卷绑定会被拒绝。
 
-原样发布清单（`officialGuide`）只检查，不自动补充共享内存挂载；缺少挂载时记录警告。
+发布的 Guide 清单（`officialGuide`）同样会补充缺失的挂载；已保存的 Configuration 不会被修改。
 检查报告也保存在部署产物的
 `rendered_payload.value.deployment_contract.sharedMemory` 中。
 卷按实际使用量消耗内存，而非提前占用整个上限；规划 Pod 内存时应将共享内存计入。

@@ -72,18 +72,16 @@ def test_missing_mount_is_added_once_without_overwriting_volumes_or_sidecars():
     assert prepare_shared_memory_manifest(rendered)[0] == rendered
 
 
-@pytest.mark.parametrize("exact,host_ipc", [(True, False), (False, True), (True, True)])
-def test_exact_manifest_and_host_ipc_are_not_silently_changed(exact, host_ipc):
+def test_host_ipc_is_not_silently_changed():
     pod = _pod()
-    if host_ipc:
-        pod["hostIPC"] = True
+    pod["hostIPC"] = True
     manifest = _manifest(pod)
 
-    rendered, report = prepare_shared_memory_manifest(manifest, exact=exact)
+    rendered, report = prepare_shared_memory_manifest(manifest)
 
     assert rendered == manifest
     assert report["addedMounts"] == 0
-    assert report["mounts"][0]["mode"] == ("hostIPC" if host_ipc else "missing")
+    assert report["mounts"][0]["mode"] == "hostIPC"
     assert report["warnings"]
 
 
@@ -107,7 +105,9 @@ def test_invalid_shm_binding_fails_explicitly(error):
         prepare_shared_memory_manifest(_manifest(pod))
 
 
-@pytest.mark.parametrize("kind", ["Pod", "Deployment", "StatefulSet", "DaemonSet", "Job", "CronJob", "LeaderWorkerSet"])
+@pytest.mark.parametrize(
+    "kind", ["Pod", "Deployment", "StatefulSet", "DaemonSet", "Job", "CronJob", "LeaderWorkerSet", "DisaggregatedSet"]
+)
 def test_all_pod_templates_receive_independent_mounts(kind):
     pod = _pod()
     document = {"kind": kind, "metadata": {"name": "model"}}
@@ -120,12 +120,19 @@ def test_all_pod_templates_receive_independent_mounts(kind):
                 "workerTemplate": {"spec": deepcopy(pod)},
             }
         }
+    elif kind == "DisaggregatedSet":
+        document["spec"] = {
+            "roles": [
+                {"name": role, "spec": {"leaderWorkerTemplate": {"size": 2, "workerTemplate": {"spec": deepcopy(pod)}}}}
+                for role in ("prefill", "decode")
+            ]
+        }
     elif kind == "CronJob":
         document["spec"] = {"jobTemplate": {"spec": {"template": {"spec": pod}}}}
     else:
         document["spec"] = {"template": {"spec": pod}}
     rendered, report = prepare_shared_memory_manifest(yaml.safe_dump({"kind": "List", "items": [document]}))
-    assert report["addedMounts"] == (2 if kind == "LeaderWorkerSet" else 1)
+    assert report["addedMounts"] == (2 if kind in {"LeaderWorkerSet", "DisaggregatedSet"} else 1)
     assert "sizeLimit: 4Gi" in rendered
 
 
@@ -187,23 +194,24 @@ async def test_wrapper_prepares_the_manifest_consumed_by_provider(monkeypatch, t
     assert diagnostics["shared_memory"] == artifact.deployment_contract["sharedMemory"]
 
 
-def test_exact_artifact_warns_and_keeps_source_bytes_and_checksum(tmp_path, caplog):
+def test_file_artifact_is_prepared_in_output_without_touching_source(tmp_path):
     source = tmp_path / "published.yaml"
     original = _manifest(_pod())
     source.write_text(original)
     artifact = GuideDeploymentArtifact(
         "optimized-baseline", "hash", manifest_ref=str(source), manifest_checksum="saved"
     )
-    prepared = prepare_shared_memory(artifact, tmp_path / "output", exact=True)
-    assert prepared.manifest_ref == artifact.manifest_ref
-    assert prepared.manifest_checksum == "saved"
+    prepared = prepare_shared_memory(artifact, tmp_path / "output")
+    rendered = Path(prepared.manifest_ref).read_text()
+    assert prepared.manifest_ref != artifact.manifest_ref
+    assert prepared.manifest_checksum == text_checksum(rendered)
     assert source.read_text() == original
-    assert prepared.deployment_contract["sharedMemory"]["warnings"]
-    assert "Exact manifest preserved" in caplog.text
+    assert "sizeLimit: 4Gi" in rendered
+    assert prepared.deployment_contract["sharedMemory"]["addedMounts"] == 1
 
 
 @pytest.mark.asyncio
-async def test_published_wrapper_checks_without_adding_shared_memory(monkeypatch, tmp_path):
+async def test_published_wrapper_adds_missing_shared_memory(monkeypatch, tmp_path):
     manifest = _manifest(_pod())
     monkeypatch.setattr(
         "llm_d_lens.deploy.providers.configuration_manifest.validate_configuration_manifest_content",
@@ -224,10 +232,11 @@ async def test_published_wrapper_checks_without_adding_shared_memory(monkeypatch
         {"officialGuide": {}, "_deployment_namespace": "llmd-test"},
     )
     rendered = Path(artifact.manifest_ref).read_text()
-    assert "lens-shm" not in rendered
+    pod = yaml.safe_load(rendered)["spec"]["template"]["spec"]
+    assert {"name": "lens-shm", "emptyDir": {"medium": "Memory", "sizeLimit": "4Gi"}} in pod["volumes"]
+    assert {"name": "lens-shm", "mountPath": "/dev/shm"} in pod["containers"][0]["volumeMounts"]
     assert artifact.manifest_checksum == text_checksum(rendered)
-    assert artifact.deployment_contract["sharedMemory"]["warnings"]
-    assert artifact.deployment_contract["sharedMemory"]["addedMounts"] == 0
+    assert artifact.deployment_contract["sharedMemory"]["addedMounts"] == 1
     assert artifact.deployment_contract["gracefulShutdown"]["containers"]
 
 
