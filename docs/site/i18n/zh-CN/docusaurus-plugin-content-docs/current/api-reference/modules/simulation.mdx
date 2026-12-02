@@ -880,7 +880,7 @@ asyncio.run(main())
       - `warmup_seconds`（`float`，可选）：覆盖预热窗口秒数，用于即时重算 Steady-State 与 Full Run 对比
     - 权限：`simulation:task:read` + `require_cluster_access`
 
-    响应：`200 OK`，返回持久化的 `forensics`、`summary`、`client_series`（含用于槽位紧凑型 **Sessions over Time** 泳道图的 schema v5 `client_series.slot_lanes`）、`server_telemetry`（在采集硬件遥测时包含 `accelerator_summary` 以及 `hardware_profiles[].models` / `hardware_profiles[].allocated_accelerators`）与 `sessions_summary`（按 `section` 裁剪）。
+    响应：`200 OK`，返回持久化的 `forensics`、`summary`、`client_series`（含用于槽位紧凑型 **Sessions over Time** 泳道图的 schema v5 `client_series.slot_lanes`）、`server_telemetry`（在采集硬件遥测时包含 `accelerator_summary` 以及 `hardware_profiles[].models` / `hardware_profiles[].allocated_accelerators`）与 `sessions_summary`（按 `section` 裁剪）。对于路由到多个 InferencePool 的 Model Service，`forensics.pools[]` 包含每个 Pool 的分析结果，`forensics.service_summary` 包含请求分流与瓶颈 Pool，`server_telemetry.pools[]` 包含按 Pool 划分的遥测。
   </TabItem>
   <TabItem value="python-api" label="Python API">
 

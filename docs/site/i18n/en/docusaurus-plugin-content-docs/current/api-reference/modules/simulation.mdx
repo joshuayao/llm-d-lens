@@ -898,7 +898,7 @@ Retrieve persisted post-run telemetry, forensics verdict, and section-filtered d
       - `warmup_seconds` (`float`, optional): override the warmup window in seconds for on-the-fly Steady-State vs Full Run recalculation
     - Permissions: `simulation:task:read` + `require_cluster_access`
 
-    Response: `200 OK` with persisted `forensics`, `summary`, `client_series` (including schema v5 `client_series.slot_lanes` for slot-packed **Sessions over Time** swimlanes), `server_telemetry` (including `accelerator_summary` and `hardware_profiles[].models` / `hardware_profiles[].allocated_accelerators` when hardware telemetry is collected), and `sessions_summary` (scoped to `section`).
+    Response: `200 OK` with persisted `forensics`, `summary`, `client_series` (including schema v5 `client_series.slot_lanes` for slot-packed **Sessions over Time** swimlanes), `server_telemetry` (including `accelerator_summary` and `hardware_profiles[].models` / `hardware_profiles[].allocated_accelerators` when hardware telemetry is collected), and `sessions_summary` (scoped to `section`). For Model Services that route to several InferencePools, `forensics.pools[]` holds one analysis per pool, `forensics.service_summary` holds the request split and bottleneck pool, and `server_telemetry.pools[]` holds pool-scoped telemetry.
   </TabItem>
   <TabItem value="python-api" label="Python API">
 

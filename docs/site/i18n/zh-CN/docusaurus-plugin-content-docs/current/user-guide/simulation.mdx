@@ -75,6 +75,17 @@ AIPerf 运行始终启用 `--use-server-token-count`、`--slice-duration 1.0` �
 - 点击 **Compare Runs** 并排对比 2–3 次运行（配置对比中包含 `grace_period_seconds`）。
 - 点击 **Download HTML Report** 一键下载零外链离线单文件交互式 HTML 报告（完整对齐 9 个页面，包含随活跃窗口切换同步更新的 **Overview** Summary KPI、**Request Throughput**、**Output Throughput**、**Goodput** 与 **Cached Input Token Share**，以及 **Serving** 标签页的 **Topology & Traffic Replay**（在 **Summary** 与 **Replay** 模式下展示单 Pod 前缀缓存命中率与外部前缀缓存命中率）、独立的 **Data Transfer（数据传输）** 页面（`#dt-nixl`、`#dt-offload`、`#dt-network`）、**Workload** 标签页的 **Workload & Replay Configuration** 区域及其 `ISL vs OSL` 散点图和包含 **Hardware Architecture & Interconnect Topology** 架构图的 **Hardware** 页面），或从下拉菜单下载 **Download Full Bundle (.tar.gz)**、**Summary CSV**、**Forensics JSON** 及单项产物。
 
+### 包含多个 InferencePool 的 Model Service
+
+一个 Model Service 路由可以把流量分配到多个 InferencePool，每个 InferencePool 有自己的 EPP 和拓扑（例如一个聚合式 Pool 和一个 P/D 分离式 Pool）。Lens 按 Pool 采集遥测，并区分两个层级：
+
+- **Model Service 级**：客户端 TTFT、ITL、E2E、吞吐与错误率，总请求速率，加速器利用率，以及各 Pool 之间的**请求分流**（每个 Pool 的 worker 或 decode Pod 完成请求所占比例）。
+- **Pool 级**：EPP 延迟（TTFT、处理、调度、排队）、引擎阶段、KV 传输、P/D 路由、TTFT 分解及其路由残差、前缀与 KV 缓存命中，以及按角色的饱和度。每个 Pool 的分解只用该 Pool 的 EPP TTFT 减去该 Pool 自己的阶段，并使用该 Pool 的拓扑标签。
+
+瓶颈诊断按 Pool 分别运行。**Bottlenecks** 标签页新增 **Model Service Pools** 表格，展示请求分流、各 Pool 的结论和主导 TTFT 阶段，并指出瓶颈 Pool：按结论严重程度乘以请求占比排名第一的 Pool。顶层结论、发现和阶段分解描述该 Pool，并带有 Pool 标记。使用 Pool 选择器（离线 HTML 报告中的 **Scope** 栏）查看单个 Pool 的服务端遥测、分解和诊断；客户端指标始终是 Model Service 整体。单 Pool 运行不受影响。
+
+在按 Pool 采集遥测之前完成的运行，在重新生成报告时会按命名空间拆分。这类运行的 EPP 指标只记录了 Model Service 汇总值，因此各 Pool 的分解只包含引擎阶段，不包含 EPP 处理和集群内路由残差。
+
 ### 交互式时间轴控制
 
 所有 Trace Replayer 时序图表——包括 **Replay Monitor** 实时流图、测试后工作台各标签页以及离线 HTML 报告——均支持交互式时间轴导航：

@@ -78,6 +78,17 @@ Use the workspace toolbar to:
 - Click **Compare Runs** to compare 2–3 runs side by side (including `grace_period_seconds` in run configuration).
 - Click **Download HTML Report** for a zero-dependency, offline single-file interactive HTML report with full 9-page parity (including the **Overview** Summary KPIs synced with the active window toggle, **Request Throughput**, **Output Throughput**, **Goodput**, and **Cached Input Token Share**; the **Serving** tab's **Topology & Traffic Replay** with per-pod prefix cache hit rate and external prefix cache hit rate in **Summary** and **Replay** modes; the dedicated **Data Transfer** page with `#dt-nixl`, `#dt-offload`, and `#dt-network`; the **Workload** tab's **Workload & Replay Configuration** section and `ISL vs OSL` scatter chart; and the **Hardware** page including the **Hardware Architecture & Interconnect Topology** diagram), or use the dropdown for **Download Full Bundle (.tar.gz)**, **Summary CSV**, **Forensics JSON**, and individual artifacts.
 
+### Model Services with several InferencePools
+
+A Model Service route can split traffic across several InferencePools, each with its own EPP and topology (for example one aggregated pool and one P/D disaggregated pool). Lens collects telemetry per pool and keeps the two levels apart:
+
+- **Model Service level**: client TTFT, ITL, E2E, throughput and error rate, total request rate, accelerator utilization, and the **request split** across pools (each pool's share of completed requests on its worker or decode pods).
+- **Pool level**: EPP latency (TTFT, processing, scheduling, queue), engine stages, KV transfer, P/D routing, TTFT decomposition and its routing residual, prefix and KV cache hit, and per-role saturation. Each pool's decomposition subtracts only that pool's stages from that pool's EPP TTFT and uses that pool's topology labels.
+
+Bottleneck diagnosis runs once per pool. The **Bottlenecks** tab adds a **Model Service Pools** table with the request split, each pool's verdict and dominant TTFT stage, and names the bottleneck pool: the pool ranked first by verdict severity weighted by its request share. The top-level verdict, findings and stage breakdowns describe that pool and carry a pool badge. Use the pool selector (the **Scope** bar in the offline HTML report) to view one pool's server telemetry, decomposition and diagnosis; client-side metrics stay Model Service-wide. Single-pool runs are unchanged.
+
+Runs collected before per-pool telemetry are split by namespace when the report is regenerated. Their EPP metrics were recorded only as a Model Service aggregate, so pool decompositions show engine stages only and omit EPP processing and the in-cluster routing residual.
+
 ### Interactive time-axis controls
 
 All Trace Replayer time-series charts—across **Replay Monitor** live charts, post-run workspace tabs, and the offline HTML report—support interactive timeline navigation:
