@@ -82,7 +82,7 @@ AIPerf 运行始终启用 `--use-server-token-count`、`--slice-duration 1.0` �
 - **Model Service 级**：客户端 TTFT、ITL、E2E、吞吐与错误率，总请求速率，加速器利用率，以及各 Pool 之间的**请求分流**（每个 Pool 的 worker 或 decode Pod 完成请求所占比例）。
 - **Pool 级**：EPP 延迟（TTFT、处理、调度、排队）、引擎阶段、KV 传输、P/D 路由、TTFT 分解及其路由残差、前缀与 KV 缓存命中，以及按角色的饱和度。每个 Pool 的分解只用该 Pool 的 EPP TTFT 减去该 Pool 自己的阶段，并使用该 Pool 的拓扑标签。
 
-瓶颈诊断按 Pool 分别运行。**Bottlenecks** 标签页新增 **Model Service Pools** 表格，展示请求分流、各 Pool 的结论和主导 TTFT 阶段，并指出瓶颈 Pool：按结论严重程度乘以请求占比排名第一的 Pool。顶层结论、发现和阶段分解描述该 Pool，并带有 Pool 标记。使用运行结果工具栏中的 **Scope** 选择器（或离线 HTML 报告中的 **Scope** 栏）在所有标签页中查看单个 Pool：**Overview**、**Bottlenecks**、**Serving** 和 **Data Transfer** 会切换为该 Pool 的服务端遥测、分解和诊断。客户端延迟、吞吐与错误、加速器功耗，以及 **Requests**、**Workload**、**System** 和 **Hardware** 标签页始终是 Model Service 整体，并带有相应标注。单 Pool 运行不受影响。
+瓶颈诊断按 Pool 分别运行。**Bottlenecks** 标签页新增 **Model Service Pools** 表格，展示请求分流、各 Pool 的结论和主导 TTFT 阶段，并指出瓶颈 Pool：按结论严重程度乘以请求占比排名第一的 Pool。顶层结论、发现和阶段分解描述该 Pool，并带有 Pool 标记。使用运行结果工具栏中的 **Scope** 选择器（或离线 HTML 报告中的 **Scope** 栏）查看单个 Pool：**Overview**、**Bottlenecks**、**Serving**、**Data Transfer**、**System** 和 **Hardware** 会切换为该 Pool 的服务端遥测、Pod、节点、加速器、功耗与能耗、分解和诊断。同时运行其他 Pool 的 Pod 的节点会标记为共享节点，因为其节点级指标无法拆分。客户端延迟、吞吐与错误始终是 Model Service 整体，并带有相应标注。请求没有归属到具体 Pool，因此在 **Requests**、**Workload** 和 **Logs & Configuration** 上选择器不可用，这些标签页始终显示 Model Service；切换回其他标签页时会恢复之前选择的 Pool。单 Pool 运行不受影响。
 
 在按 Pool 采集遥测之前完成的运行，在重新生成报告时会按命名空间拆分。这类运行的 EPP 指标只记录了 Model Service 汇总值，因此各 Pool 的分解只包含引擎阶段，不包含 EPP 处理和集群内路由残差。
 

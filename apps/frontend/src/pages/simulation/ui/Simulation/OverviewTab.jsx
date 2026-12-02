@@ -765,6 +765,7 @@ function buildPowerBreakdown({
     activeOutputTokens,
     fullOutputTokens,
     warmupSeconds,
+    poolScoped = false,
 }) {
     const perPod = Array.isArray(serverTelemetry?.per_pod) ? serverTelemetry.per_pod : [];
     const powerRows = [];
@@ -853,13 +854,14 @@ function buildPowerBreakdown({
         && profilingEnergyWh > 0
         && activeOutputTokens !== null;
     const totalEnergyWh = useProfilingEnergy ? profilingEnergyWh : fullEnergyWh;
+    // Client output tokens cover every pool, so a pool scope uses the pool's own engine token rate.
     const fullTokPerWh = firstFinite(
         serverTelemetry?.energy?.output_tokens_per_wh,
-        fullEnergyWh && fullEnergyWh > 0 && fullOutputTokens !== null
+        !poolScoped && fullEnergyWh && fullEnergyWh > 0 && fullOutputTokens !== null
             ? fullOutputTokens / fullEnergyWh
             : null,
     );
-    const outputTokPerWh = useProfilingEnergy
+    const outputTokPerWh = useProfilingEnergy && !poolScoped
         ? activeOutputTokens / profilingEnergyWh
         : fullTokPerWh;
 
@@ -1249,8 +1251,9 @@ export function OverviewTab({
             activeOutputTokens: active.totalOutputTokens,
             fullOutputTokens: full.totalOutputTokens,
             warmupSeconds: warmupEndSeconds,
+            poolScoped: Boolean(poolScope),
         }),
-        [serverTelemetry, clientSeries, telemetry?.run_manifest, analysisWindow, active.totalOutputTokens, full.totalOutputTokens, warmupEndSeconds],
+        [serverTelemetry, clientSeries, telemetry?.run_manifest, analysisWindow, active.totalOutputTokens, full.totalOutputTokens, warmupEndSeconds, poolScope],
     );
 
     const timeSeries = useMemo(
@@ -1741,7 +1744,7 @@ export function OverviewTab({
                         </SectionLabel>
                         {poolScope && (
                             <Badge tone="neutral" size="xs" data-service-wide-label="true">
-                                Request, latency, error and power metrics: Model Service-wide
+                                Request, latency and error metrics: Model Service-wide
                             </Badge>
                         )}
                         <HelpTooltip
@@ -1928,7 +1931,7 @@ export function OverviewTab({
                     <StatCard
                         compact
                         icon={<Zap className="h-4 w-4" />}
-                        title={`${accelLabel} Power & Energy`}
+                        title={poolScope ? `${accelLabel} Power & Energy · Pool ${poolScope.name || poolScope.id}` : `${accelLabel} Power & Energy`}
                         help={`Mean power draw (W) across allocated ${accelLabel.toLowerCase()} devices from cluster hardware telemetry. Tracks serving compute power demand during the run.`}
                         helpFormula={`Mean_Power (W) = mean_t(${devicePowerAggExpr})`}
                         helpAlign="end"
@@ -2464,7 +2467,7 @@ export function OverviewTab({
 
             {/* Chart 5: Accelerator Power & Energy */}
             <ChartContainer
-                title={`${accelLabel} Power & Energy`}
+                title={poolScope ? `${accelLabel} Power & Energy · Pool ${poolScope.name || poolScope.id}` : `${accelLabel} Power & Energy`}
                 alerts={sectionAlerts['o-power']}
                 subtitle={powerChartSubtitle}
                 help={`Average and peak power draw (Watts) per serving pod, node, or cluster aggregate from ${accelLabel.toLowerCase()} telemetry. Large gaps between pods or nodes indicate uneven load or P/D stage power profiles.`}

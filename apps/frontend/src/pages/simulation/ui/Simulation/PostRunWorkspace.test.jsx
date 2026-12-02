@@ -20865,8 +20865,8 @@ test('Post-run workspace scope selector: hidden for single-pool runs, scopes eve
             assert.match(text, /baseline verdict reason/);
             assert.doesNotMatch(text, /Model Service Pools/);
             assert.match(text, /Client metrics below cover the whole Model Service\./);
-            assert.match(text, /Request, latency, error and power metrics: Model Service-wide/);
-            assert.match(text, /Pool optimized-baseline \(aggregated\): server telemetry, stage breakdown and diagnosis for this pool only/);
+            assert.match(text, /Request, latency and error metrics: Model Service-wide/);
+            assert.match(text, /Pool optimized-baseline \(aggregated\): server telemetry, pods, nodes, accelerators, stage breakdown and diagnosis for this pool only/);
             assert.match(text, /EPP metrics were recorded only as a Model Service aggregate\./);
 
             // Scope persists across tab switches.
@@ -20875,6 +20875,18 @@ test('Post-run workspace scope selector: hidden for single-pool runs, scopes eve
             assert.match(doc.body.textContent, /Baseline pool finding/);
             assert.doesNotMatch(doc.body.textContent, /Service-level PD finding/);
             assert.match(doc.body.textContent, /Pool: optimized-baseline/);
+
+            // Requests cannot be split: selector disabled, Model Service shown, pool choice remembered.
+            await clickButton(/^Requests$/);
+            await flush();
+            const disabledPool = findButton(/^optimized-baseline · 56\.68%$/);
+            assert.equal(Boolean(reactProps(disabledPool).disabled), true);
+            assert.match(doc.body.textContent, /Requests are not attributed to pools; showing Model Service\./);
+            assert.doesNotMatch(doc.body.textContent, /for this pool only/);
+            await clickButton(/^Bottlenecks$/);
+            await flush();
+            assert.match(doc.body.textContent, /Baseline pool finding/);
+            assert.equal(Boolean(reactProps(findButton(/^optimized-baseline · 56\.68%$/)).disabled), false);
 
             // Back to Model Service restores the bottleneck-pool view.
             await clickButton(/^Model Service$/);
@@ -20893,6 +20905,66 @@ test('ServingTab in a namespace-inferred pool scope explains missing EPP data in
     assert.match(html, /recorded EPP metrics only as a Model Service aggregate, so they cannot be shown per pool/);
     const serviceHtml = renderToStaticMarkup(<ServingTab task={makeRichTask()} telemetry={makeMultiPoolTelemetry()} />);
     assert.doesNotMatch(serviceHtml, /cannot be shown per pool/);
+});
+
+function withNodeLevelData(telemetry, { sharedNode = false } = {}) {
+    const pdNode = sharedNode ? 'smc-18' : 'smc-22';
+    const nodeRow = (node, pods, hostW) => ({
+        node,
+        pods,
+        allocated_accelerators: pods.length,
+        accelerator_model: 'Accel-X',
+        memory_total_bytes: 1e12,
+        cpu_usage_percent: { mean: 4, max: 6 },
+        host_power_watts: { mean: hostW, max: hostW + 20 },
+        devices: [{ node, pci_bdf: `${node}-0`, allocated: true, model: 'Accel-X' }],
+    });
+    const perNode = sharedNode
+        ? [nodeRow('smc-18', ['base-worker', 'pd-decode'], 1500)]
+        : [nodeRow('smc-18', ['base-worker'], 1461), nodeRow('smc-22', ['pd-decode'], 1551)];
+    const perPod = [
+        { pod: 'base-worker', role: 'worker', namespace: 'ns-agg', node: 'smc-18', gpu_power_watts: { mean: 481.95, max: 517.6 } },
+        { pod: 'pd-decode', role: 'decode', namespace: 'ns-pd', node: pdNode, gpu_power_watts: { mean: 241.07, max: 250.1 } },
+    ];
+    const st = telemetry.server_telemetry;
+    return {
+        ...telemetry,
+        server_telemetry: {
+            ...st,
+            nodes: perNode.map((r) => r.node),
+            per_node: perNode,
+            per_pod: perPod,
+            hardware_profiles: [{ id: 'accel', display_name: 'Accel', models: ['Accel-X'] }],
+            energy: { accelerator_avg_power_watts: 723, accelerator_energy_wh: 72.3 },
+            pools: st.pools.map((v) => ({ ...v, per_pod: perPod.filter((p) => p.namespace === v.pool.id) })),
+        },
+    };
+}
+
+test('System, Hardware and Overview power follow the pool scope; shared nodes are flagged, not split', () => {
+    const multi = withNodeLevelData(makeMultiPoolTelemetry());
+    const pd = scopeTelemetryToPool(multi, 'ns-pd');
+    const systemHtml = renderToStaticMarkup(<SystemTab telemetry={pd} />);
+    assert.match(systemHtml, /smc-22/);
+    assert.doesNotMatch(systemHtml, /smc-18/);
+    assert.doesNotMatch(systemHtml, /data-shared-node-note/);
+    const hardwareHtml = renderToStaticMarkup(<HardwareTab task={makeRichTask()} telemetry={pd} />);
+    assert.match(hardwareHtml, /smc-22/);
+    assert.doesNotMatch(hardwareHtml, /smc-18/);
+
+    // Overview power card uses the same pool scope as the per-pod rows.
+    const overviewHtml = renderToStaticMarkup(<OverviewTab task={makeRichTask()} telemetry={pd} />);
+    assert.match(overviewHtml, /Power &amp; Energy · Pool pd-disaggregation/);
+    assert.match(overviewHtml, /241\.07 W/);
+    assert.doesNotMatch(overviewHtml, /723/);
+    const serviceOverview = renderToStaticMarkup(<OverviewTab task={makeRichTask()} telemetry={multi} />);
+    assert.doesNotMatch(serviceOverview, /Power &amp; Energy · Pool/);
+
+    const shared = scopeTelemetryToPool(withNodeLevelData(makeMultiPoolTelemetry(), { sharedNode: true }), 'ns-agg');
+    const sharedSystem = renderToStaticMarkup(<SystemTab telemetry={shared} />);
+    assert.match(sharedSystem, /Shared node smc-18: also runs pods of other pools/);
+    const sharedHardware = renderToStaticMarkup(<HardwareTab task={makeRichTask()} telemetry={shared} />);
+    assert.match(sharedHardware, /Shared node smc-18: also runs pods of other pools/);
 });
 
 test('Post-run workspace hides the pool scope selector for single-pool runs', async (t) => {

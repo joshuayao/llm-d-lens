@@ -82,6 +82,7 @@ import {
     numberAt,
     resolvePostRunTabNavigation,
     resolveTelemetryPools,
+    SERVICE_ONLY_POST_RUN_TABS,
     scenarioDisplayName,
     scopeTelemetryToPool,
     taskBackend,
@@ -2775,7 +2776,10 @@ export default function SimulationTaskDetails({ onNavigate }) {
     );
     // Multi-pool Model Services: one workspace-level scope (Model Service or one InferencePool).
     const telemetryPools = useMemo(() => resolveTelemetryPools(effectiveTelemetry), [effectiveTelemetry]);
-    const activePool = telemetryPools.find((p) => p.id === poolScope) || null;
+    // Requests, Workload and Logs cannot be split by pool: the scope is Model Service there, and the
+    // remembered pool choice comes back on the other tabs.
+    const serviceOnlyHint = telemetryPools.length > 1 ? (SERVICE_ONLY_POST_RUN_TABS[postTab] ?? null) : null;
+    const activePool = serviceOnlyHint ? null : (telemetryPools.find((p) => p.id === poolScope) || null);
     const scopedTelemetry = useMemo(
         () => (activePool ? scopeTelemetryToPool(effectiveTelemetry, activePool.id) : effectiveTelemetry),
         [activePool, effectiveTelemetry],
@@ -3062,24 +3066,34 @@ export default function SimulationTaskDetails({ onNavigate }) {
                                     </HelpTooltip>
                                 </span>
                                 {telemetryPools.length > 1 && (
-                                    <span className="inline-flex items-center gap-1.5" data-pool-scope-selector="true">
+                                    <span
+                                        className="inline-flex items-center gap-1.5"
+                                        data-pool-scope-selector="true"
+                                        data-pool-scope-disabled={serviceOnlyHint ? 'true' : undefined}
+                                        title={serviceOnlyHint || undefined}
+                                    >
                                         <span className="text-xs text-theme-muted">Scope</span>
                                         <ToggleGroup
                                             value={activePool ? activePool.id : ''}
                                             onChange={setPoolScope}
                                             options={[
-                                                { value: '', label: 'Model Service' },
+                                                { value: '', label: 'Model Service', disabled: Boolean(serviceOnlyHint) },
                                                 ...telemetryPools.map((p) => ({
                                                     value: p.id,
+                                                    disabled: Boolean(serviceOnlyHint),
                                                     label: isFiniteMetricValue(p.meta.request_share_pct)
                                                         ? `${p.meta.name || p.id} · ${formatNumber(p.meta.request_share_pct, '%')}`
                                                         : (p.meta.name || p.id),
                                                 })),
                                             ]}
                                         />
-                                        <HelpTooltip label="Scope help" align="start" iconSize={12}>
-                                            This Model Service routes to several InferencePools. Select a pool to view its own EPP, engine-stage, cache, saturation and diagnosis data. Client latency, throughput and errors always cover the whole Model Service.
-                                        </HelpTooltip>
+                                        {serviceOnlyHint ? (
+                                            <span className="text-xs text-theme-muted" data-pool-scope-hint="true">{serviceOnlyHint}</span>
+                                        ) : (
+                                            <HelpTooltip label="Scope help" align="start" iconSize={12}>
+                                                This Model Service routes to several InferencePools. Select a pool to view its own EPP, engine stages, cache, saturation, nodes, accelerators and diagnosis. Client latency, throughput and errors always cover the whole Model Service.
+                                            </HelpTooltip>
+                                        )}
                                     </span>
                                 )}
                                 {telemetryLoading && <Spinner size="sm" />}
@@ -3196,7 +3210,7 @@ export default function SimulationTaskDetails({ onNavigate }) {
 
                     {activePool && (
                         <p className="text-xs text-theme-muted" data-pool-scope-note="true">
-                            {`Pool ${activePool.meta.name || activePool.id} (${activePool.meta.topology_mode === 'disaggregated' ? 'P/D disaggregated' : 'aggregated'}): server telemetry, stage breakdown and diagnosis for this pool only. Client latency, throughput, errors, accelerator power and the Requests, Workload, System and Hardware tabs cover the whole Model Service.`}
+                            {`Pool ${activePool.meta.name || activePool.id} (${activePool.meta.topology_mode === 'disaggregated' ? 'P/D disaggregated' : 'aggregated'}): server telemetry, pods, nodes, accelerators, stage breakdown and diagnosis for this pool only. Client latency, throughput and errors cover the whole Model Service.`}
                             {activePool.forensics.caveat ? ` ${activePool.forensics.caveat}` : ''}
                         </p>
                     )}
@@ -3289,7 +3303,7 @@ export default function SimulationTaskDetails({ onNavigate }) {
                     {postTab === 'system' && (
                         <SystemTab
                             task={task}
-                            telemetry={effectiveTelemetry}
+                            telemetry={scopedTelemetry}
                             analysisWindow={analysisWindow}
                             computing={telemetryComputing}
                             initialNode={systemInitialNode}
@@ -3298,7 +3312,7 @@ export default function SimulationTaskDetails({ onNavigate }) {
                     {postTab === 'hardware' && (
                         <HardwareTab
                             task={task}
-                            telemetry={effectiveTelemetry}
+                            telemetry={scopedTelemetry}
                             computing={telemetryComputing}
                             onSelectTab={handleSelectTab}
                         />

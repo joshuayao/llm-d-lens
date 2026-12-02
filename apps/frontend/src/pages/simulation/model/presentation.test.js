@@ -4674,27 +4674,7 @@ test('buildModelServicePoolSummary and scopeTelemetryToPool swap pool-level data
     assert.equal(buildModelServicePoolSummary({ verdict: { code: 'healthy' } }).isMultiPool, false);
     assert.equal(buildModelServicePoolSummary(undefined).isMultiPool, false);
 
-    const telemetry = {
-        forensics: MULTI_POOL_FORENSICS,
-        client_series: { windows: { full: { request_count: 92 } } },
-        server_telemetry: {
-            status: 'available',
-            energy: { accelerator_avg_power_watts: 480 },
-            router: { epp_ttft_mean_ms: { mean: 420 } },
-            summary: { gpu_power_watts: { mean: 480 }, kv_cache_usage_percent: { mean: 30 } },
-            series: [{ timestamp: 't0', gpu_power_watts: 480, kv_cache_usage_percent: 30 }],
-            cache_config: { hbm_capacity_tokens: 1000 },
-            pools: [
-                {
-                    pool: { id: 'ns-agg', name: 'baseline', request_share_pct: 60, attribution: 'namespace_inferred' },
-                    router: {},
-                    summary: { kv_cache_usage_percent: { mean: 20 } },
-                    series: [{ timestamp: 't0', kv_cache_usage_percent: 20 }],
-                },
-                { pool: { id: 'ns-pd', name: 'pd', request_share_pct: 40 }, router: {}, summary: {}, series: [] },
-            ],
-        },
-    };
+    const telemetry = makeTwoPoolNodeTelemetry();
     const pools = resolveTelemetryPools(telemetry);
     assert.deepEqual(pools.map((p) => [p.id, p.meta.request_share_pct]), [['ns-agg', 60], ['ns-pd', 40]]);
 
@@ -4707,14 +4687,8 @@ test('buildModelServicePoolSummary and scopeTelemetryToPool swap pool-level data
     assert.deepEqual(agg.server_telemetry.router, {});
     assert.equal(agg.server_telemetry.cache_config, undefined);
     assert.equal(agg.server_telemetry.summary.kv_cache_usage_percent.mean, 20);
-    // Accelerator power, energy and client series stay Model Service-wide.
-    assert.equal(agg.server_telemetry.summary.gpu_power_watts.mean, 480);
-    assert.equal(agg.server_telemetry.series[0].gpu_power_watts, 480);
-    assert.equal(agg.server_telemetry.series[0].kv_cache_usage_percent, 20);
-    assert.equal(agg.server_telemetry.energy.accelerator_avg_power_watts, 480);
     assert.equal(agg.client_series, telemetry.client_series);
     assert.equal(scopeTelemetryToPool(telemetry, 'ns-pd').forensics.pool_scope.caveat, 'inferred');
-    assert.equal(scopeTelemetryToPool(telemetry, 'ns-pd').server_telemetry.series[0].gpu_power_watts, 480);
 
     // Service scope, unknown pools and single-pool payloads are returned untouched.
     assert.equal(scopeTelemetryToPool(telemetry, ''), telemetry);
@@ -4722,4 +4696,110 @@ test('buildModelServicePoolSummary and scopeTelemetryToPool swap pool-level data
     const single = { forensics: { verdict: { code: 'healthy' } }, server_telemetry: {} };
     assert.deepEqual(resolveTelemetryPools(single), []);
     assert.equal(scopeTelemetryToPool(single, 'ns-agg'), single);
+});
+
+function makeTwoPoolNodeTelemetry({ sharedNode = false } = {}) {
+    const pdNode = sharedNode ? 'node-a' : 'node-b';
+    const nodeRow = (node, pods, hostW, gpuW) => ({
+        node,
+        pods,
+        allocated_accelerators: pods.length,
+        accelerator_model: 'Accel-X',
+        memory_total_bytes: 1000,
+        filesystem_size_bytes: 500,
+        cpu_usage_percent: { mean: 10, max: 20 },
+        memory_used_bytes: { mean: 100 },
+        memory_available_bytes: { mean: 900 },
+        host_power_watts: { mean: hostW, max: hostW + 10 },
+        gpu_power_watts: { mean: gpuW, max: gpuW + 5 },
+        devices: [
+            { node, pci_bdf: `${node}-0`, allocated: true },
+            { node, pci_bdf: `${node}-1`, allocated: true, pod: pods.includes('pd-decode') ? 'pd-decode' : null },
+        ],
+    });
+    const perNode = sharedNode
+        ? [nodeRow('node-a', ['base-worker', 'pd-decode'], 1500, 900)]
+        : [nodeRow('node-a', ['base-worker'], 1400, 480), nodeRow('node-b', ['pd-decode'], 1600, 240)];
+    const nodeSeries = (node, host) => [{ timestamp: '2026-01-01T00:00:00.130Z', host_power_watts: host, cpu_usage_percent: 10, gpu_power_watts: 480 }];
+    return {
+        forensics: MULTI_POOL_FORENSICS,
+        client_series: { windows: { full: { request_count: 92 } } },
+        server_telemetry: {
+            status: 'available',
+            nodes: perNode.map((r) => r.node),
+            energy: { accelerator_avg_power_watts: 720, accelerator_energy_wh: 72, host_avg_power_watts: 3000, host_energy_wh: 300 },
+            router: { epp_ttft_mean_ms: { mean: 420 } },
+            summary: { gpu_power_watts: { mean: 720 }, kv_cache_usage_percent: { mean: 30 } },
+            series: [{ timestamp: 't0', gpu_power_watts: 720, kv_cache_usage_percent: 30 }],
+            cache_config: { hbm_capacity_tokens: 1000 },
+            hardware_profiles: [{ id: 'accel', models: ['Accel-X'], allocated_accelerators: 3 }],
+            device_telemetry: { scope: 'allocated-device', devices: perNode.flatMap((r) => r.devices) },
+            per_node: perNode,
+            per_node_series: Object.fromEntries(perNode.map((r) => [r.node, nodeSeries(r.node, r.host_power_watts.mean)])),
+            system: { available: true, cpu_avg_pct: 50, nodes: perNode.map((r) => r.node) },
+            per_pod: [
+                { pod: 'base-epp-abc12-xyz12', role: 'epp', namespace: 'ns-agg' },
+                { pod: 'base-worker', role: 'worker', namespace: 'ns-agg', node: 'node-a', gpu_power_watts: { mean: 480, max: 500 }, output_token_rate_tps: { mean: 240 } },
+                { pod: 'pd-decode', role: 'decode', namespace: 'ns-pd', node: pdNode, gpu_power_watts: { mean: 240, max: 250 }, output_token_rate_tps: { mean: 120 } },
+            ],
+            pools: [
+                {
+                    pool: { id: 'ns-agg', name: 'baseline', request_share_pct: 60, attribution: 'namespace_inferred' },
+                    router: {},
+                    summary: { kv_cache_usage_percent: { mean: 20 } },
+                    series: [{ timestamp: 't0', kv_cache_usage_percent: 20 }],
+                    per_pod: [
+                        { pod: 'base-epp-abc12-xyz12', role: 'epp', namespace: 'ns-agg' },
+                        { pod: 'base-worker', role: 'worker', namespace: 'ns-agg', node: 'node-a' },
+                    ],
+                },
+                {
+                    pool: { id: 'ns-pd', name: 'pd', request_share_pct: 40 },
+                    router: {},
+                    summary: {},
+                    series: [],
+                    per_pod: [{ pod: 'pd-decode', role: 'decode', namespace: 'ns-pd', node: pdNode }],
+                },
+            ],
+        },
+    };
+}
+
+test('scopeTelemetryToPool filters nodes, devices, power and energy to the pool', () => {
+    const telemetry = makeTwoPoolNodeTelemetry();
+    const pd = scopeTelemetryToPool(telemetry, 'ns-pd').server_telemetry;
+    assert.deepEqual(pd.per_node.map((r) => r.node), ['node-b']);
+    assert.deepEqual(Object.keys(pd.per_node_series), ['node-b']);
+    assert.deepEqual(pd.nodes, ['node-b']);
+    assert.deepEqual(pd.device_telemetry.devices.map((d) => d.pci_bdf), ['node-b-0', 'node-b-1']);
+    assert.equal(pd.system.scope, 'pool');
+    assert.deepEqual(pd.system.nodes, ['node-b']);
+    assert.deepEqual(pd.system.shared_nodes, []);
+    assert.equal(pd.system.host_power_watts, 1600);
+    assert.equal(pd.system.mem_total_bytes, 1000);
+    // Accelerator power and energy are the pool's pods, consistent with the per-pod rows.
+    assert.equal(pd.summary.gpu_power_watts.mean, 240);
+    assert.equal(pd.energy.accelerator_avg_power_watts, 240);
+    assert.equal(pd.energy.accelerator_energy_wh, 24);
+    assert.equal(pd.energy.output_tokens_per_wh, (120 * 3600) / 240);
+    assert.equal(pd.hardware_profiles[0].allocated_accelerators, 1);
+    assert.equal(pd.series[0].host_power_watts, 1600);
+    const agg = scopeTelemetryToPool(telemetry, 'ns-agg').server_telemetry;
+    assert.deepEqual(agg.per_node.map((r) => r.node), ['node-a']);
+    assert.equal(agg.summary.gpu_power_watts.mean, 480);
+    assert.equal(agg.series[0].kv_cache_usage_percent, 20);
+});
+
+test('scopeTelemetryToPool keeps shared nodes whole and flags them instead of splitting node metrics', () => {
+    const telemetry = makeTwoPoolNodeTelemetry({ sharedNode: true });
+    const scoped = scopeTelemetryToPool(telemetry, 'ns-agg');
+    const st = scoped.server_telemetry;
+    assert.deepEqual(scoped.pool_scope.shared_nodes, ['node-a']);
+    assert.deepEqual(st.system.shared_nodes, ['node-a']);
+    assert.deepEqual(st.per_node[0].shared_with_pools, ['pd']);
+    // Pod lists and pod-owned devices are filtered; node-level host power stays the whole node.
+    assert.deepEqual(st.per_node[0].pods, ['base-worker']);
+    assert.deepEqual(st.device_telemetry.devices.map((d) => d.pci_bdf), ['node-a-0']);
+    assert.equal(st.system.host_power_watts, 1500);
+    assert.equal(st.summary.gpu_power_watts.mean, 480);
 });

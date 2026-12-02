@@ -1247,6 +1247,8 @@ export function HardwareTab({ task, telemetry, onSelectTab, computing = false, t
     const palette = useSimulationChartPalette();
     const topo = palette.topology;
     const info = useMemo(() => resolveHardwareSummary(task, telemetry), [task, telemetry]);
+    // Pool scope: nodes shared with other pools keep node-level (not per-pool) metrics.
+    const sharedNodes = Array.isArray(telemetry?.pool_scope?.shared_nodes) ? telemetry.pool_scope.shared_nodes : EMPTY_ARR;
     const topologyModel = useMemo(() => buildHardwareTopologyModel(task, telemetry), [task, telemetry]);
     const deviceInfoExpr = resolveDeviceMetric(info.serverTelemetry, 'device_info');
     const deviceVramExpr = resolveDeviceMetric(info.serverTelemetry, 'vram');
@@ -1297,6 +1299,11 @@ export function HardwareTab({ task, telemetry, onSelectTab, computing = false, t
 
     return (
         <div className="space-y-6">
+            {sharedNodes.length > 0 && (
+                <p className="text-xs text-theme-muted" data-shared-node-note="true">
+                    {`Shared node${sharedNodes.length > 1 ? 's' : ''} ${sharedNodes.join(', ')}: ${'also runs pods of other pools, so node capacity, allocation and node-level accelerator data cover every pool on it.'}`}
+                </p>
+            )}
             {/* Section 1: Hardware Overview (5 StatCards) */}
             <section className="space-y-3" aria-labelledby="hardware-overview-heading">
                 <div className="flex items-center gap-1.5">

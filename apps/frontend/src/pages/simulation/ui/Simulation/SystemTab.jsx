@@ -484,6 +484,8 @@ export function SystemTab({ task = null, telemetry, analysisWindow = 'profiling'
     const [ioView, setIoView] = useState(null);
 
     const serverTelemetry = telemetry?.server_telemetry ?? EMPTY_OBJ;
+    // Pool scope: nodes shared with other pools keep node-level (not per-pool) metrics.
+    const sharedNodes = Array.isArray(telemetry?.pool_scope?.shared_nodes) ? telemetry.pool_scope.shared_nodes : EMPTY_ARR;
     const devicePowerAggExpr = resolveDeviceMetric(serverTelemetry, 'power', { aggregated: true });
     const deviceUtilAggExpr = resolveDeviceMetric(serverTelemetry, 'utilization', { aggregated: true });
     const deviceTempAggExpr = resolveDeviceMetric(serverTelemetry, 'temperature', { aggregated: true });
@@ -1152,6 +1154,11 @@ export function SystemTab({ task = null, telemetry, analysisWindow = 'profiling'
 
     return (
         <div className="space-y-6">
+            {sharedNodes.length > 0 && (
+                <p className="text-xs text-theme-muted" data-shared-node-note="true">
+                    {`Shared node${sharedNodes.length > 1 ? 's' : ''} ${sharedNodes.join(', ')}: ${'also runs pods of other pools, so its host CPU, memory, disk, network and power metrics cover every pool on it.'}`}
+                </p>
+            )}
             {/* Target Nodes & Node Scope Selector */}
             {nodeList.length > 0 && (
                 <Panel padding="sm" className="flex flex-wrap items-center justify-between gap-3">

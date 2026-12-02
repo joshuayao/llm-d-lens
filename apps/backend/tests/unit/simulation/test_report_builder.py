@@ -27761,10 +27761,33 @@ def test_html_report_multi_pool_scope_selector_and_service_section(sim_env: Path
         "namespaces": ["ns-agg", "ns-pd"],
         "per_pod": [
             {"pod": "optimized-baseline-epp-67bf98c-2jgxz", "role": "epp", "namespace": "ns-agg"},
-            {"pod": "base-vllm-0", "role": "worker", "namespace": "ns-agg", "request_rate_rps": {"mean": 0.6}},
+            {
+                "pod": "base-vllm-0",
+                "role": "worker",
+                "namespace": "ns-agg",
+                "node": "node-agg",
+                "request_rate_rps": {"mean": 0.6},
+            },
             {"pod": "pd-disaggregation-epp-7f4c487d7b-g2tpw", "role": "epp", "namespace": "ns-pd"},
-            {"pod": "pd-prefill-0", "role": "prefill", "namespace": "ns-pd", "request_rate_rps": {"mean": 0.5}},
-            {"pod": "pd-decode-0", "role": "decode", "namespace": "ns-pd", "request_rate_rps": {"mean": 0.4}},
+            {
+                "pod": "pd-prefill-0",
+                "role": "prefill",
+                "namespace": "ns-pd",
+                "node": "node-pd",
+                "request_rate_rps": {"mean": 0.5},
+            },
+            {
+                "pod": "pd-decode-0",
+                "role": "decode",
+                "namespace": "ns-pd",
+                "node": "node-pd",
+                "request_rate_rps": {"mean": 0.4},
+            },
+        ],
+        "nodes": ["node-agg", "node-pd"],
+        "per_node": [
+            {"node": "node-agg", "pods": ["base-vllm-0"], "host_power_watts": {"mean": 1400.0}},
+            {"node": "node-pd", "pods": ["pd-prefill-0", "pd-decode-0"], "host_power_watts": {"mean": 1600.0}},
         ],
     }
 
@@ -27908,6 +27931,16 @@ function findByAttr(root, key, val) {
   btn._listeners.click.forEach((fn) => fn({ target: btn }));
   const pool = pageText("bottlenecks");
   if (!pool.text.includes("Agg Verdict") || !pool.text.includes("optimized-baseline finding")) throw new Error("pool verdict not shown");
+  const sys = pageText("system").text;
+  if (!sys.includes("node-agg") || sys.includes("node-pd")) throw new Error("system page not filtered to pool nodes");
+  const req = pageText("requests");
+  const reqBtn = findByAttr(req.page, "data-pool-scope", "ns-agg");
+  if (!reqBtn || reqBtn.getAttribute("disabled") !== "disabled") throw new Error("requests scope must be disabled");
+  if (!req.text.includes("Requests are not attributed to pools; showing Model Service.")) throw new Error("requests hint missing");
+  const reqSvc = findByAttr(req.page, "data-pool-scope", "service");
+  if (!reqSvc || !String(reqSvc.className).includes("active")) throw new Error("requests must show Model Service");
+  const agBtn = findByAttr(pageText("bottlenecks").page, "data-pool-scope", "ns-agg");
+  if (!agBtn || !String(agBtn.className).includes("active")) throw new Error("pool choice must persist on splittable pages");
   if (pool.text.includes("Model Service Pools")) throw new Error("service section must hide in pool scope");
   if (!pool.text.includes("Pool optimized-baseline (aggregated)")) throw new Error("pool scope note missing");
   const badges = [];
