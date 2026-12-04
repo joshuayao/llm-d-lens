@@ -1930,16 +1930,37 @@ def test_generated_grafana_jsonpath_is_valid_kubectl_syntax(tmp_path):
     }
     fixture_path = tmp_path / "deployment.json"
     fixture_path.write_text(json.dumps(fixture), encoding="utf-8")
+    # An empty kubeconfig forces kubectl to stay offline: the runner has no
+    # cluster, and local commands must not fall back to localhost:8080.
+    kubeconfig = tmp_path / "kubeconfig"
+    kubeconfig.write_text("", encoding="utf-8")
+    env = {**os.environ, "KUBECONFIG": str(kubeconfig)}
+    # `create --dry-run=client` still needs API discovery to map the kind, even
+    # with --validate=false. `label --local` renders the same fixture and runs
+    # the same jsonpath printer without contacting a server.
+    command = [kubectl, "label", "--local", "--dry-run=client", "-f", str(fixture_path), "lens-check=true"]
     result = subprocess.run(
-        [kubectl, "create", "-f", str(fixture_path), "--dry-run=client", "-o", f"jsonpath={expression}"],
+        [*command, "-o", f"jsonpath={expression}"],
         capture_output=True,
         text=True,
         timeout=15,
+        env=env,
     )
     assert result.returncode == 0, result.stderr
     assert "LABEL=release" in result.stdout
     assert "LABEL_VALUE=monitoring" in result.stdout
     assert "grafana_datasource" not in result.stdout
+    # Guard against a command that accepts the flag but never parses the
+    # expression: an unclosed action must be rejected locally.
+    invalid = subprocess.run(
+        [*command, "-o", "jsonpath={.metadata.name"],
+        capture_output=True,
+        text=True,
+        timeout=15,
+        env=env,
+    )
+    assert invalid.returncode != 0
+    assert "jsonpath" in invalid.stderr.lower()
 
 
 def test_admin_bash_prometheus_detects_name_only_query_service(tmp_path):
