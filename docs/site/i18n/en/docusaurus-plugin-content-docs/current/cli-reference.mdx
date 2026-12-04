@@ -220,7 +220,7 @@ No dedicated target-node configuration file is loaded, and targets are not persi
 
 The target is exported to the backend contract `PRISM_K8S_TARGET_NODE`. That variable also remains a fallback when `TARGET_NODE` is unset. When `KUBECONFIG` is unset, Kubernetes uses its normal configuration lookup. `stop`, `status`, `clean`, and `install-node` do not perform target-node checks; target flags are rejected for those commands.
 
-Hardware discovery stays in the backend and hardware profiles. The launcher does not discover an Intel-specific PCI allowlist; an explicitly supplied `PRISM_GPU_PCI_ALLOWLIST` is preserved. It also does not inject deployment-runtime defaults: without overrides, the backend uses namespace prefix `llmd-`, readiness timeout 900 seconds, command timeout 300 seconds, and retains failed namespaces. Explicit `LLM_D_BENCH_*` overrides remain supported by their existing consumers.
+Hardware discovery stays in the backend and hardware profiles. The launcher does not discover an Intel-specific PCI allowlist; an explicitly supplied `PRISM_GPU_PCI_ALLOWLIST` is preserved. It also does not inject deployment-runtime defaults: without overrides, the backend uses a namespace claimed from the `lens-deploy-NN` pool, readiness timeout 900 seconds, command timeout 300 seconds, and retains failed namespaces. Explicit `LLM_D_BENCH_*` overrides remain supported by their existing consumers.
 
 ### `lensctl.sh` (installed deployments)
 

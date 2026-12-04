@@ -12,7 +12,6 @@ from pydantic import ValidationError
 
 from llm_d_lens.deploy.contracts import DeploymentCaseStatus, DeploymentStatus
 from llm_d_lens.deploy.providers.hardware_profile import runtime_image
-from llm_d_lens.deploy.runtime.composition import build_namespace_factory
 from llm_d_lens.deploy.standard_kubernetes_service import (
     StandardKubernetesServiceRequest,
     build_standard_kubernetes_service_configuration,
@@ -136,12 +135,6 @@ def test_standard_kubernetes_service_configuration_is_an_immutable_baseline_arti
     }
     assert configuration.provenance["deployment_name"] == "qwen3-8b-20260904"
     assert "namespace_policy" not in configuration.provenance
-    deployment_request = SimpleNamespace(
-        provenance={"guide_id": configuration.provider_ref},
-        deployment_policy=SimpleNamespace(value={"namespace_policy": configuration.provenance.get("namespace_policy")}),
-        configuration_artifacts=[SimpleNamespace(content=json.dumps(configuration.content))],
-    )
-    assert build_namespace_factory("llmd-")(deployment_request).startswith("llmd-baseline-vllm-2-4-")
     assert {item["name"]: item["value"] for item in configuration.content["customParameters"]} == {
         "gpu-memory-utilization": "0.85",
         "enable-prefix-caching": "false",
@@ -349,7 +342,7 @@ def test_baseline_vllm_renders_boolean_arguments_as_cli_flags():
 def test_baseline_vllm_accepts_the_standard_model_market_namespace():
     from llm_d_lens.deploy.providers.baseline_vllm import BaselineVllmAdapter
 
-    adapter = BaselineVllmAdapter(None, "llmd-", 900, None)
+    adapter = BaselineVllmAdapter(None, "lens-deploy-", 900, None)
 
     assert adapter._namespace({"namespace": "standard-4-1-20260904081451502388"}) == "standard-4-1-20260904081451502388"
 
@@ -1282,12 +1275,12 @@ async def test_start_run_consumes_verified_namespace_for_single_case_only(monkey
     from llm_d_lens.deploy.contracts import DeployableConfiguration, DeploymentRunCreateRequest
     from llm_d_lens.deploy.run_store import JsonDeploymentRunStore
 
-    monkeypatch.setenv("LLM_D_BENCH_NAMESPACE_PREFIX", "llmd-")
+    monkeypatch.setenv("LLM_D_BENCH_NAMESPACE_PREFIX", "lens-deploy-")
     monkeypatch.setattr(cluster_registry, "get_cluster", lambda _cid: None)
     capabilities.clear_verified_namespaces()
     capabilities.record_verified_namespace(
         "cluster-a",
-        "llmd-verified-target",
+        "lens-deploy-76",
         agentic_deployment_run_id="agentic-run-9",
     )
 
@@ -1319,8 +1312,8 @@ async def test_start_run_consumes_verified_namespace_for_single_case_only(monkey
         },
     )
     run = await manager.start_run(req)
-    assert run.provenance["target_namespace"] == "llmd-verified-target"
-    assert run.cases[0].create_request.deployment_policy.value["namespace_policy"] == {"exact": "llmd-verified-target"}
+    assert run.provenance["target_namespace"] == "lens-deploy-76"
+    assert run.cases[0].create_request.deployment_policy.value["namespace_policy"] == {"exact": "lens-deploy-76"}
 
     # Second run with same agentic_deployment_run_id does NOT reuse consumed namespace
     run2 = await manager.start_run(req)
@@ -1328,9 +1321,7 @@ async def test_start_run_consumes_verified_namespace_for_single_case_only(monkey
     assert run2.cases[0].create_request.deployment_policy.value.get("namespace_policy") is None
 
     # Multi-case run never shares one verified namespace across cases
-    capabilities.record_verified_namespace(
-        "cluster-a", "llmd-verified-target", agentic_deployment_run_id="agentic-multi"
-    )
+    capabilities.record_verified_namespace("cluster-a", "lens-deploy-76", agentic_deployment_run_id="agentic-multi")
     multi_req = DeploymentRunCreateRequest(
         configurations=[config, config],
         provenance={
@@ -1407,7 +1398,7 @@ async def test_deployment_permission_routes_delegate_and_map_errors(monkeypatch)
         lambda _body: asyncio.sleep(0, result={"status": "sufficient", "sufficient": True}),
     )
     res = await router.check_deployment_permissions_route(
-        DeploymentPermissionCheckRequest(cluster_id="cluster-a", namespace="llmd-test")
+        DeploymentPermissionCheckRequest(cluster_id="cluster-a", namespace="lens-deploy-74")
     )
     assert res["sufficient"] is True
 
@@ -1416,7 +1407,7 @@ async def test_deployment_permission_routes_delegate_and_map_errors(monkeypatch)
 
     monkeypatch.setattr(router, "generate_deployment_bootstrap_script", raise_401)
     resp_401 = await router.generate_deployment_permission_remediation(
-        DeploymentPermissionCheckRequest(cluster_id="cluster-a", namespace="llmd-test")
+        DeploymentPermissionCheckRequest(cluster_id="cluster-a", namespace="lens-deploy-74")
     )
     assert isinstance(resp_401, JSONResponse)
     assert resp_401.status_code == 401
@@ -1451,7 +1442,7 @@ async def test_router_preserves_401_and_redacts_kubectl_errors(monkeypatch):
 
     exec_ctx = SimpleNamespace(
         execution_id="exec-401",
-        namespace="llmd-401",
+        namespace="lens-deploy-60",
         cluster_id="cluster-a",
         run_id="run-1",
         case_id="case-1",
@@ -1567,7 +1558,7 @@ async def test_permission_check_records_bootstrapped_namespace_and_start_run_ver
     )
     from llm_d_lens.deploy.run_store import JsonDeploymentRunStore
 
-    monkeypatch.setenv("LLM_D_BENCH_NAMESPACE_PREFIX", "llmd-")
+    monkeypatch.setenv("LLM_D_BENCH_NAMESPACE_PREFIX", "lens-deploy-")
     capabilities.clear_verified_namespaces()
     monkeypatch.setattr(router, "current_principal", lambda _req: SimpleNamespace(user_id="alice"))
     monkeypatch.setattr(router, "owner_for_create", lambda _p: "alice")
@@ -1579,7 +1570,7 @@ async def test_permission_check_records_bootstrapped_namespace_and_start_run_ver
             "status": "sufficient",
             "sufficient": True,
             "clusterId": "cluster-a",
-            "namespace": "llmd-admin-preview-12345678",
+            "namespace": "lens-deploy-62",
             "namespaceExists": False,
             "marker": {"present": False, "status": "missing"},
         }
@@ -1609,7 +1600,7 @@ async def test_permission_check_records_bootstrapped_namespace_and_start_run_ver
             "status": "sufficient",
             "sufficient": True,
             "clusterId": "cluster-a",
-            "namespace": "llmd-bootstrapped-ns",
+            "namespace": "lens-deploy-64",
             "namespaceExists": True,
             "marker": {"present": True, "status": "completed"},
         }
@@ -1618,7 +1609,7 @@ async def test_permission_check_records_bootstrapped_namespace_and_start_run_ver
     await router.check_deployment_permissions_route(
         capabilities.DeploymentPermissionCheckRequest(
             cluster_id="cluster-a",
-            namespace="llmd-bootstrapped-ns",
+            namespace="lens-deploy-64",
             agentic_deployment_run_id="agentic-nonadmin-1",
             deployment_name="nonadmin-deploy",
         ),
@@ -1630,7 +1621,7 @@ async def test_permission_check_records_bootstrapped_namespace_and_start_run_ver
             owner_user_id="alice",
             agentic_deployment_run_id="agentic-nonadmin-1",
         )
-        == "llmd-bootstrapped-ns"
+        == "lens-deploy-64"
     )
 
     # 2b. Stale marker (clusterId/namespace mismatch) is NEVER recorded even if namespaceExists=True
@@ -1640,7 +1631,7 @@ async def test_permission_check_records_bootstrapped_namespace_and_start_run_ver
             "sufficient": True,
             "canCreateNamespaces": False,
             "clusterId": "cluster-a",
-            "namespace": "llmd-stale-ns",
+            "namespace": "lens-deploy-73",
             "namespaceExists": True,
             "marker": {"present": False, "status": "stale"},
         }
@@ -1649,7 +1640,7 @@ async def test_permission_check_records_bootstrapped_namespace_and_start_run_ver
     await router.check_deployment_permissions_route(
         capabilities.DeploymentPermissionCheckRequest(
             cluster_id="cluster-a",
-            namespace="llmd-stale-ns",
+            namespace="lens-deploy-73",
             agentic_deployment_run_id="agentic-stale-1",
         ),
         None,
@@ -1670,7 +1661,7 @@ async def test_permission_check_records_bootstrapped_namespace_and_start_run_ver
             "sufficient": True,
             "canCreateNamespaces": True,
             "clusterId": "cluster-a",
-            "namespace": "llmd-existing-unbootstrapped",
+            "namespace": "lens-deploy-69",
             "namespaceExists": True,
             "marker": {"present": False, "status": "missing"},
         }
@@ -1679,7 +1670,7 @@ async def test_permission_check_records_bootstrapped_namespace_and_start_run_ver
     await router.check_deployment_permissions_route(
         capabilities.DeploymentPermissionCheckRequest(
             cluster_id="cluster-a",
-            namespace="llmd-existing-unbootstrapped",
+            namespace="lens-deploy-69",
             agentic_deployment_run_id="agentic-admin-hijack-1",
         ),
         None,
@@ -1718,7 +1709,7 @@ async def test_permission_check_records_bootstrapped_namespace_and_start_run_ver
     )
 
     async def marker_present(cluster_id, namespace, **_kwargs):
-        return cluster_id == "cluster-a" and namespace == "llmd-marker-verified"
+        return cluster_id == "cluster-a" and namespace == "lens-deploy-70"
 
     monkeypatch.setattr(capabilities, "is_bootstrap_marker_present", marker_present)
 
@@ -1739,42 +1730,43 @@ async def test_permission_check_records_bootstrapped_namespace_and_start_run_ver
                 "cluster_session_id": "s-1",
                 "deployment_name": "qwen-svc",
                 "agentic_deployment_run_id": "agentic-explicit-1",
-                "target_namespace": "llmd-marker-verified",
+                "target_namespace": "lens-deploy-70",
             },
         ),
         owner_user_id="alice",
     )
-    assert created.provenance["target_namespace"] == "llmd-marker-verified"
-    assert created.cases[0].create_request.deployment_policy.value["namespace_policy"] == {
-        "exact": "llmd-marker-verified"
-    }
+    assert created.provenance["target_namespace"] == "lens-deploy-70"
+    assert created.cases[0].create_request.deployment_policy.value["namespace_policy"] == {"exact": "lens-deploy-70"}
 
-    # Unbootstrapped target_namespace on Admin cluster is stripped rather than pinned
-    unpinned = await manager.start_run(
-        DeploymentRunCreateRequest(
-            configurations=[config],
-            provenance={
-                "cluster_session_id": "s-1",
-                "deployment_name": "qwen-admin",
-                "agentic_deployment_run_id": "agentic-explicit-2",
-                "target_namespace": "llmd-unbootstrapped-preview",
-            },
-        ),
-        owner_user_id="alice",
-    )
-    assert "target_namespace" not in unpinned.provenance
-    assert (unpinned.cases[0].create_request.deployment_policy.value or {}).get("namespace_policy") is None
+    # On a registered cluster a target_namespace without this Lens's pool claim is rejected
+    from llm_d_lens.deploy import namespace_pool
+
+    with monkeypatch.context() as scoped:
+        scoped.setattr(namespace_pool, "pool_managed", lambda _cid: True)
+        with pytest.raises(namespace_pool.NamespaceClaimLostError):
+            await manager.start_run(
+                DeploymentRunCreateRequest(
+                    configurations=[config],
+                    provenance={
+                        "cluster_session_id": "s-1",
+                        "deployment_name": "qwen-admin",
+                        "agentic_deployment_run_id": "agentic-explicit-2",
+                        "target_namespace": "lens-deploy-75",
+                    },
+                ),
+                owner_user_id="alice",
+            )
 
     # Re-records consumed namespace if active_owner collision raises on same cluster
     capabilities.record_verified_namespace(
         "cluster-a",
-        "llmd-collision-ns",
+        "lens-deploy-68",
         owner_user_id="alice",
         agentic_deployment_run_id="agentic-retry-1",
     )
     same_cluster_exec = SimpleNamespace(
         execution_id="exec-same",
-        namespace="llmd-collision-ns",
+        namespace="lens-deploy-68",
         status=DeploymentStatus.READY,
         provenance={"cluster_server_id": "cluster-a"},
     )
@@ -1796,7 +1788,7 @@ async def test_permission_check_records_bootstrapped_namespace_and_start_run_ver
             owner_user_id="alice",
             agentic_deployment_run_id="agentic-retry-1",
         )
-        == "llmd-collision-ns"
+        == "lens-deploy-68"
     )
 
 
@@ -1859,7 +1851,7 @@ async def test_deploy_and_agentic_approve_map_admin_setup_required_to_403_and_al
         "status": "admin_required",
         "sufficient": False,
         "clusterId": "cluster-nonadmin",
-        "namespace": "llmd-pd-target",
+        "namespace": "lens-deploy-72",
         "adminOperations": [{"id": "deploy.rbac", "step": 2, "title": "Grant RBAC", "executor": "admin"}],
         "missing": [],
     }
@@ -1890,7 +1882,7 @@ async def test_deploy_and_agentic_approve_map_admin_setup_required_to_403_and_al
     assert deploy_resp.status_code == 403
     deploy_body = json.loads(deploy_resp.body)
     assert deploy_body["code"] == "deployment_admin_setup_required"
-    assert deploy_body["namespace"] == "llmd-pd-target"
+    assert deploy_body["namespace"] == "lens-deploy-72"
     assert deploy_body["adminOperations"] == report["adminOperations"]
 
     # 2. POST /api/agentic-deployments/{run_id}/approve maps to 403 AND keeps run AWAITING_APPROVAL for retry
@@ -1948,7 +1940,7 @@ async def test_deploy_and_agentic_approve_map_admin_setup_required_to_403_and_al
     assert approve_resp.status_code == 403
     approve_body = json.loads(approve_resp.body)
     assert approve_body["code"] == "deployment_admin_setup_required"
-    assert approve_body["namespace"] == "llmd-pd-target"
+    assert approve_body["namespace"] == "lens-deploy-72"
     assert agentic_run.status == AgenticDeploymentStatus.AWAITING_APPROVAL
 
     retried = await agentic_router.approve_agentic_deployment(agentic_run.id, None, approval)
@@ -2089,8 +2081,8 @@ async def test_list_orphan_namespaces_and_clean_case_map_403_409_and_401(monkeyp
     monkeypatch.setattr(router._store, "get_run", lambda _rid: None)
     handoff_payload = {
         "phase1Completed": True,
-        "namespace": "llmd-case-1",
-        "adminCleanup": {"detail": "Admin cleanup needed", "script": "kubectl delete ns llmd-case-1"},
+        "namespace": "lens-deploy-65",
+        "adminCleanup": {"detail": "Admin cleanup needed", "script": "kubectl delete ns lens-deploy-65"},
     }
 
     class _Worker409:
@@ -2104,7 +2096,7 @@ async def test_list_orphan_namespaces_and_clean_case_map_403_409_and_401(monkeyp
     case_body = json.loads(case_resp_409.body)
     assert case_body["code"] == "deployment_cleanup_permission_denied"
     assert case_body["phase1Completed"] is True
-    assert case_body["namespace"] == "llmd-case-1"
+    assert case_body["namespace"] == "lens-deploy-65"
 
     class _Worker401:
         async def clean_case(self, _run_id, _case_id, *, preserve_rendered_overlay=False):
@@ -2131,7 +2123,7 @@ async def test_get_execution_pods_403_phase1_cleanup_and_prometheus_fallback(mon
     phase1_diag = SimpleNamespace(value={"cleanup": {"phase1": {"phase1Completed": True}}})
     cleaned_ctx = SimpleNamespace(
         execution_id="exec-cleaned",
-        namespace="llmd-cleaned",
+        namespace="lens-deploy-66",
         cluster_id="cluster-1",
         cluster_session_id=None,
         execution=SimpleNamespace(diagnostics=phase1_diag),
@@ -2144,13 +2136,13 @@ async def test_get_execution_pods_403_phase1_cleanup_and_prometheus_fallback(mon
     monkeypatch.setattr(slice_capacity, "prometheus_inventory_nodes_and_pods", prom_should_not_run)
 
     res_cleaned = await router.get_execution_pods("exec-cleaned")
-    assert res_cleaned == {"execution_id": "exec-cleaned", "namespace": "llmd-cleaned", "pods": []}
+    assert res_cleaned == {"execution_id": "exec-cleaned", "namespace": "lens-deploy-66", "pods": []}
     assert "error" not in res_cleaned
 
     # 2. Phase 1 cleanup completed resolved via _store.get_execution fallback when context lacks .execution
     store_ctx = SimpleNamespace(
         execution_id="exec-cleaned-store",
-        namespace="llmd-cleaned-store",
+        namespace="lens-deploy-67",
         cluster_id="cluster-1",
         cluster_session_id=None,
     )
@@ -2158,13 +2150,13 @@ async def test_get_execution_pods_403_phase1_cleanup_and_prometheus_fallback(mon
     monkeypatch.setattr(router._store, "get_execution", lambda _eid: SimpleNamespace(diagnostics=phase1_diag))
 
     res_store_cleaned = await router.get_execution_pods("exec-cleaned-store")
-    assert res_store_cleaned == {"execution_id": "exec-cleaned-store", "namespace": "llmd-cleaned-store", "pods": []}
+    assert res_store_cleaned == {"execution_id": "exec-cleaned-store", "namespace": "lens-deploy-67", "pods": []}
     assert "error" not in res_store_cleaned
 
     # 3. Not cleaned + Prometheus succeeds -> filter to context.namespace and map into pod schema
     active_ctx = SimpleNamespace(
         execution_id="exec-active",
-        namespace="llmd-active",
+        namespace="lens-deploy-61",
         cluster_id="cluster-1",
         cluster_session_id=None,
         execution=SimpleNamespace(diagnostics=None),
@@ -2180,7 +2172,7 @@ async def test_get_execution_pods_403_phase1_cleanup_and_prometheus_fallback(mon
         {
             "metadata": {
                 "name": "vllm-decode-0",
-                "namespace": "llmd-active",
+                "namespace": "lens-deploy-61",
                 "labels": {"app": "vllm"},
                 "creationTimestamp": "2026-11-27T00:00:00Z",
             },
@@ -2197,11 +2189,11 @@ async def test_get_execution_pods_403_phase1_cleanup_and_prometheus_fallback(mon
     res_prom = await router.get_execution_pods("exec-active")
     assert "error" not in res_prom
     assert res_prom["execution_id"] == "exec-active"
-    assert res_prom["namespace"] == "llmd-active"
+    assert res_prom["namespace"] == "lens-deploy-61"
     assert res_prom["pods"] == [
         {
             "name": "vllm-decode-0",
-            "namespace": "llmd-active",
+            "namespace": "lens-deploy-61",
             "labels": {"app": "vllm"},
             "phase": "Running",
             "ready": False,
@@ -2229,7 +2221,7 @@ async def test_get_execution_pods_403_phase1_cleanup_and_prometheus_fallback(mon
     res_prom_default_only = await router.get_execution_pods("exec-active")
     assert res_prom_default_only == {
         "execution_id": "exec-active",
-        "namespace": "llmd-active",
+        "namespace": "lens-deploy-61",
         "pods": [],
         "error": "Pod status is restricted by cluster RBAC permissions for this namespace.",
     }
@@ -2244,7 +2236,7 @@ async def test_get_execution_pods_403_phase1_cleanup_and_prometheus_fallback(mon
     res_rbac_err = await router.get_execution_pods("exec-active")
     assert res_rbac_err == {
         "execution_id": "exec-active",
-        "namespace": "llmd-active",
+        "namespace": "lens-deploy-61",
         "pods": [],
         "error": "Pod status is restricted by cluster RBAC permissions for this namespace.",
     }
@@ -2254,7 +2246,7 @@ async def test_get_execution_pods_403_phase1_cleanup_and_prometheus_fallback(mon
     # 6. Missing cluster_id -> clean RBAC error without calling Prometheus
     no_cluster_ctx = SimpleNamespace(
         execution_id="exec-no-cluster",
-        namespace="llmd-no-cluster",
+        namespace="lens-deploy-71",
         cluster_id=None,
         cluster_session_id=None,
         execution=SimpleNamespace(diagnostics=None),
@@ -2263,7 +2255,7 @@ async def test_get_execution_pods_403_phase1_cleanup_and_prometheus_fallback(mon
     res_no_cluster = await router.get_execution_pods("exec-no-cluster")
     assert res_no_cluster == {
         "execution_id": "exec-no-cluster",
-        "namespace": "llmd-no-cluster",
+        "namespace": "lens-deploy-71",
         "pods": [],
         "error": "Pod status is restricted by cluster RBAC permissions for this namespace.",
     }
@@ -2281,7 +2273,7 @@ async def test_get_execution_pod_logs_403_graceful_messages(monkeypatch):
 
     active_ctx = SimpleNamespace(
         execution_id="exec-active",
-        namespace="llmd-active",
+        namespace="lens-deploy-61",
         cluster_id="cluster-1",
         cluster_session_id=None,
         execution=SimpleNamespace(diagnostics=None),
@@ -2295,7 +2287,7 @@ async def test_get_execution_pod_logs_403_graceful_messages(monkeypatch):
 
     cleaned_ctx = SimpleNamespace(
         execution_id="exec-cleaned",
-        namespace="llmd-cleaned",
+        namespace="lens-deploy-66",
         cluster_id="cluster-1",
         cluster_session_id=None,
         execution=SimpleNamespace(

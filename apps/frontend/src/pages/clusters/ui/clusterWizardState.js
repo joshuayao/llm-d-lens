@@ -53,9 +53,21 @@ export const GATEWAY_DEFAULTS = {
 export const STORAGE_NAMESPACE = 'llm-d-bench-storage';
 export const STORAGE_NAMESPACE_PREFIX = 'lens-storage';
 export const MONITORING_NAMESPACE = 'llm-d-monitoring';
+export const LENS_NAMESPACE_PREFIX = 'lens-system';
 
 export const CAPACITY_PATTERN = /^\d+(Gi|Mi|Ti)$/;
 export const REPO_ID_PATTERN = /^[\w.-]+\/[\w.-]+$/;
+export const LENS_NAMESPACE_POOL_PREFIX = 'lens-deploy-';
+export const PROTECTED_LENS_NAMESPACES = new Set([
+    'default',
+    'kube-system',
+    'kube-public',
+    'kube-node-lease',
+    'istio-system',
+    'envoy-gateway-system',
+    'envoy-ai-gateway-system',
+    'agentgateway-system',
+]);
 const DNS1123_LABEL_PATTERN = /^[a-z0-9]([-a-z0-9]*[a-z0-9])?$/;
 
 export function defaultStorageNamespace(clusterId) {
@@ -73,6 +85,49 @@ export function storageNamespaceValid(namespace) {
     const value = text(namespace);
     if (!value) return true;
     return value.length <= 63 && DNS1123_LABEL_PATTERN.test(value);
+}
+
+/** Default unified Lens namespace: ``lens-system-<short uuid>``. */
+export function defaultLensNamespace(clusterId) {
+    const raw = text(clusterId).toLowerCase();
+    const maxSuffixLength = 63 - LENS_NAMESPACE_PREFIX.length - 1;
+    const cleaned = raw
+        .replace(/[^a-z0-9]+/g, '-')
+        .replace(/^-+|-+$/g, '')
+        .slice(0, maxSuffixLength)
+        .replace(/-+$/g, '');
+    return cleaned ? `${LENS_NAMESPACE_PREFIX}-${cleaned}` : LENS_NAMESPACE_PREFIX;
+}
+
+export function lensNamespaceValidationError(namespace, { kubeconfigNamespace = '' } = {}) {
+    const value = text(namespace);
+    if (!value) return 'Lens namespace is required.';
+    if (value.length > 63 || !DNS1123_LABEL_PATTERN.test(value)) {
+        return 'Lens namespace must be a valid DNS-1123 label (lowercase letters, numbers, and hyphens, max 63 characters).';
+    }
+    if (value.startsWith(LENS_NAMESPACE_POOL_PREFIX)) {
+        return `${LENS_NAMESPACE_POOL_PREFIX}* namespaces are reserved for Lens deployments. Choose another Lens namespace.`;
+    }
+    if (PROTECTED_LENS_NAMESPACES.has(value) && value !== text(kubeconfigNamespace)) {
+        return `${value} is a protected cluster namespace. Choose another Lens namespace.`;
+    }
+    return '';
+}
+
+export function lensNamespaceValid(namespace, options = {}) {
+    return Boolean(text(namespace)) && !lensNamespaceValidationError(namespace, options);
+}
+
+/**
+ * The effective Lens namespace on resume: the namespace recorded on the draft
+ * cluster is authoritative because the plan may not exist yet or may predate
+ * the unified namespace field. Fall back to the stored plan and finally to the
+ * per-cluster default.
+ */
+export function resolveLensNamespace({ cluster, plan } = {}) {
+    return text(cluster?.lensNamespace)
+        || text(plan?.lensNamespace ?? plan?.lens_namespace)
+        || defaultLensNamespace(cluster?.id);
 }
 
 function text(value) {
@@ -599,6 +654,7 @@ export function planToWizardFields(plan = {}) {
     }
 
     return {
+        lensNamespace: text(plan.lensNamespace ?? plan.lens_namespace) || undefined,
         gatewayProvider: gateway.provider || undefined,
         gatewayServiceType: gateway.serviceType ?? undefined,
         gatewayNamespace: gateway.namespace || undefined,
@@ -676,7 +732,8 @@ export function resumeStepForPlan(plan, { hasCluster = false, finished = false, 
 }
 
 export function storageSpecValid(state = {}) {
-    if (!storageNamespaceValid(state.storageNamespace)) return false;
+    const namespace = text(state.lensNamespace) || text(state.storageNamespace);
+    if (!storageNamespaceValid(namespace)) return false;
     if (state.storageKind === 'local-disk') return text(state.hostPath).startsWith('/');
     if (state.storageKind === 'nfs') {
         return Boolean(text(state.nfsServer) && text(state.nfsPath).startsWith('/'));
@@ -685,8 +742,11 @@ export function storageSpecValid(state = {}) {
 }
 
 export function hfTokenSecretValid(state = {}) {
+    const namespace = state.hfTokenExternal
+        ? text(state.secretNamespace)
+        : (text(state.lensNamespace) || text(state.secretNamespace));
     return Boolean(
-        text(state.secretNamespace)
+        namespace
         && text(state.secretName)
         && (text(state.hfToken) || state.hfTokenSaved || state.hfTokenExternal),
     );
@@ -774,7 +834,7 @@ function validateMonitoringUrl(raw, label, { required = false } = {}) {
 
 /** Return an actionable error message for the wizard's monitoring section, or empty string when valid. */
 export function monitoringValidationError(state = {}) {
-    const namespace = text(state.monitoringNamespace);
+    const namespace = text(state.lensNamespace) || text(state.monitoringNamespace);
     if (namespace && (namespace.length > 63 || !DNS1123_LABEL_PATTERN.test(namespace))) {
         return 'Monitoring namespace must be a valid DNS-1123 label (lowercase letters, numbers, and hyphens, max 63 characters).';
     }
@@ -836,7 +896,10 @@ export function storageStepValid(state = {}) {
 export function wizardStepCanAdvance(stepId, state = {}) {
     switch (stepId) {
         case 'basics':
-            return Boolean(text(state.name)) && (Boolean(state.file) || Boolean(state.clusterId));
+            return Boolean(text(state.name))
+                && (Boolean(state.file) || Boolean(state.clusterId))
+                && (!text(state.lensNamespace)
+                    || lensNamespaceValid(state.lensNamespace, { kubeconfigNamespace: state.kubeconfigNamespace }));
         case 'proxy':
             return state.proxyMode === 'auto'
                 || Boolean(text(state.httpProxy) || text(state.httpsProxy) || text(state.noProxy));
@@ -886,31 +949,35 @@ function acceleratorsFromState(state) {
 export function planConfigFromWizardState(state = {}) {
     const storageReady = storageStepValid(state);
     const accelerators = acceleratorsFromState(state);
-    const kubeconfigNs = text(state.kubeconfigNamespace);
-    const secretNamespace = text(state.secretNamespace)
-        || kubeconfigNs
-        || (state.clusterId ? `${STORAGE_NAMESPACE}-${state.clusterId}` : '');
-    const secretNamespaceMode = state.secretNamespaceMode || (kubeconfigNs ? 'existing' : 'create');
-    const storageNamespace = text(state.storageNamespace) || defaultStorageNamespace(state.clusterId);
-    const storageNamespaceMode = state.storageNamespaceMode
-        || ((kubeconfigNs && storageNamespace === kubeconfigNs) ? 'existing' : 'create');
+    const lensNamespace = text(state.lensNamespace) || defaultLensNamespace(state.clusterId);
+    // Every namespaced component uses the one Lens namespace. Legacy per-step
+    // namespace state is intentionally ignored so an old default cannot win.
+    // An external pre-existing HF Secret is the exception: it is not installed
+    // by Lens and keeps its explicit namespace/name.
+    const hfTokenExternal = Boolean(state.hfTokenExternal);
+    const secretName = text(state.secretName);
+    const secretNamespace = hfTokenExternal ? (text(state.secretNamespace) || lensNamespace) : lensNamespace;
+    const secretNamespaceMode = hfTokenExternal ? 'existing' : 'create';
+    const storageNamespace = lensNamespace;
+    const storageNamespaceMode = 'create';
     const explicitHandoffNs = text(state.handoffNamespace);
     const handoffNamespace = (explicitHandoffNs && explicitHandoffNs !== 'default')
         ? explicitHandoffNs
-        : ((secretNamespaceMode === 'existing' ? secretNamespace : '') || kubeconfigNs || 'default');
-    const monitoringMode = text(state.monitoringMode) === 'existing' ? 'existing' : 'managed';
-    const monitoringNamespace = text(state.monitoringNamespace) || defaultMonitoringNamespace(state.clusterId);
+        : lensNamespace;
+    const monitoringMode = 'managed';
+    const monitoringNamespace = lensNamespace;
     const installAcceleratorExporters = state.installAcceleratorExporters === undefined
         ? true
         : Boolean(state.installAcceleratorExporters);
 
     return {
+        lensNamespace,
         gateway: {
             provider: state.gatewayProvider || 'istio',
-            // Keep the backend-normalized effective namespace on subsequent
-            // saves; only fall back to the default for a brand-new plan.
-            namespace: state.gatewayNamespace || GATEWAY_DEFAULTS.namespace,
-            namespaceMode: GATEWAY_DEFAULTS.namespaceMode,
+            // Every namespaced Lens component, including the shared Gateway,
+            // installs in the cluster's one lens namespace.
+            namespace: lensNamespace,
+            namespaceMode: 'create',
             name: state.gatewayName || GATEWAY_DEFAULTS.name,
             publicUrl: state.gatewayPublicUrl,
             port: state.gatewayPort,
@@ -933,8 +1000,8 @@ export function planConfigFromWizardState(state = {}) {
             }
             : { kind: 'none' },
         hfTokenSecret: {
-            tokenSource: 'create-secret',
-            secretName: state.secretName,
+            tokenSource: hfTokenExternal && secretName ? `existing-secret:${secretName}` : 'create-secret',
+            secretName,
             secretNamespace,
             secretNamespaceMode,
         },
@@ -969,8 +1036,8 @@ export function planConfigFromWizardState(state = {}) {
             enabled: true,
             mode: monitoringMode,
             namespace: monitoringNamespace,
-            prometheusUrl: monitoringMode === 'existing' ? (text(state.prometheusUrl) || null) : null,
-            grafanaUrl: monitoringMode === 'existing' ? (text(state.grafanaUrl) || null) : null,
+            prometheusUrl: null,
+            grafanaUrl: null,
             prometheusNodePort: monitoringMode === 'managed' ? (text(state.prometheusNodePort) || null) : null,
             grafanaNodePort: monitoringMode === 'managed' ? (text(state.grafanaNodePort) || null) : null,
             host: monitoringMode === 'managed' ? (text(state.monitoringHost) || null) : null,
@@ -995,6 +1062,7 @@ export function planSyncFromPermissionReport(report, { currentPlanHash } = {}) {
         plan,
         planHash,
         planVersion,
+        lensNamespace: fields.lensNamespace || null,
         secretNamespace: fields.secretNamespace || null,
         secretNamespaceMode: fields.secretNamespaceMode || null,
         storageNamespace: fields.storageNamespace || null,
@@ -1019,6 +1087,7 @@ export function clusterDetailSyncForReport(detail, { reportPlanHash = null, curr
             plan: null,
             planHash: null,
             planVersion: null,
+            lensNamespace: null,
             secretNamespace: null,
             secretNamespaceMode: null,
             storageNamespace: null,
@@ -1049,6 +1118,7 @@ export function clusterDetailSyncForReport(detail, { reportPlanHash = null, curr
         planVersion: alignPlan && detail.planVersion !== undefined && detail.planVersion !== null
             ? detail.planVersion
             : null,
+        lensNamespace: fields.lensNamespace || null,
         secretNamespace: fields.secretNamespace || null,
         secretNamespaceMode: fields.secretNamespaceMode || null,
         storageNamespace: fields.storageNamespace || null,

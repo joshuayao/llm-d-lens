@@ -26,7 +26,7 @@ import TabItem from '@theme/TabItem';
 
 `hfTokenSecret` 返回该集群 HF_TOKEN Secret 的命名空间和名称；集群没有该 Secret 时为 `null`。接口只返回位置信息，令牌值保存在目标集群上，不会由 API 返回。
 
-`ClusterRecord` 还包含 `vllmImage`（`string | null`，自定义 OCI 镜像引用；使用所选硬件配置文件的 `runtime_image` 默认值时为 `null`）以及监控配置字段：`monitoringMode`（`"managed"` 或 `"existing"`）、`monitoringNamespace`（默认 `"llm-d-monitoring"`）、`prometheusUrl`、`grafanaUrl`、`prometheusNodePort` 和 `grafanaNodePort`。
+`ClusterRecord` 还包含 `lensNamespace`（统一 Lens 命名空间，默认 `lens-system-<集群短 ID>`）、`vllmImage`（`string | null`，自定义 OCI 镜像引用；使用所选硬件配置文件的 `runtime_image` 默认值时为 `null`）以及监控配置字段：`monitoringMode`（`"managed"` 或 `"existing"`）、`monitoringNamespace`（集群计划中与统一 Lens 命名空间一致）、`prometheusUrl`、`grafanaUrl`、`prometheusNodePort` 和 `grafanaNodePort`。
 
     ```json
     {
@@ -48,7 +48,7 @@ import TabItem from '@theme/TabItem';
           "llmDRepoPath": "/cache/llm-d/v0.3.0",
           "llmDBenchmarkRepoPath": "/cache/llm-d-benchmark/main",
           "hfTokenSecret": {
-            "namespace": "llm-d-bench-storage-44395349",
+            "namespace": "lens-system-44395349",
             "name": "hf-token-c758ced0"
           },
           "draft": false
@@ -81,8 +81,11 @@ import TabItem from '@theme/TabItem';
     **`GET /api/cluster/clusters/{cluster_id}`**
 
     返回 `ClusterDetailResponse`：
-    `{cluster, plan, planHash, planVersion, draftHfTokenSaved, executionOperations, executionCompletedAt, executionCompletedPlanHash}`。
+    `{cluster, plan, planHash, planVersion, draftHfTokenSaved, executionOperations, executionCompletedAt, executionCompletedPlanHash, lensNamespaceImmutable}`。
 
+    - `lensNamespaceImmutable`：`boolean`，表示统一 Lens 命名空间已不可更改（集群已
+      finalize、执行已开始或 operation ledger 非空）。为 true 时应禁用向导字段或
+      **Edit cluster** 控件。
     - `draftHfTokenSaved`：`boolean`，表示当前调用方是否已为该 draft 集群保存加密的
       draft Hugging Face token（active 集群或由其他用户保存时始终为 `false`；token
       本身永远不会通过 GET 返回）。
@@ -191,6 +194,7 @@ llm-d 组件版本由 Lens 技术栈配置文件固定（参见[获取支持的 
     - `name`（`string`，表单字段）：集群显示名称。
     - `description`（`string`，表单字段，可选）：自由格式描述。
     - `file`（`file`，表单字段）：UTF-8 编码的 kubeconfig 上传文件。
+    - `lensNamespace`（`string`，表单字段，可选）：保存该集群所有带命名空间 Lens 组件的统一命名空间（DNS-1123 标签，最多 63 个字符）。不能是受保护的集群命名空间（kubeconfig 自身命名空间除外），也不能使用保留的 `lens-deploy-` 池前缀；无效值返回 `422 invalid_lens_namespace`。省略时计划默认使用 `lens-system-<集群短 ID>`。
     - `proxy`（`string`，表单字段，可选）：与 `ProxyConfigDTO` 匹配的 JSON 字符串。
     - `llmDRef`（`string`，表单字段，可选）：已忽略 —— `llm-d` 版本来自技术栈配置文件。
     - `llmDBenchmarkRef`（`string`，表单字段，可选）：已忽略 —— `llm-d-benchmark` 版本来自技术栈配置文件。
@@ -209,6 +213,7 @@ llm-d 组件版本由 Lens 技术栈配置文件固定（参见[获取支持的 
       "name": "Primary cluster",
       "description": "Shared production GPU cluster",
       "file": "<uploaded kubeconfig.yaml UTF-8 file>",
+      "lensNamespace": "lens-system-1234abcd",
       "proxy": "{"mode":"custom","httpProxy":"http://proxy.example:3128","httpsProxy":"http://proxy.example:3128","noProxy":"127.0.0.1,localhost,.svc"}",
       "llmDRef": "v0.3.0",
       "llmDBenchmarkRef": "main",
@@ -234,6 +239,7 @@ llm-d 组件版本由 Lens 技术栈配置文件固定（参见[获取支持的 
         },
         "llmDRef": "v0.3.0",
         "llmDBenchmarkRef": "main",
+        "lensNamespace": "lens-system-1234abcd",
         "draft": true
       },
       "sessionId": "f4c15c0a-8c1f-4eb7-b4d7-ef83f22c2e9b"
@@ -263,6 +269,7 @@ llm-d 组件版本由 Lens 技术栈配置文件固定（参见[获取支持的 
         no_proxy="127.0.0.1,localhost,.svc",
         llm_d_ref="v0.3.0",
         llm_d_lensmark_ref="main",
+        lens_namespace="lens-system-1234abcd",
         vllm_image="ghcr.io/example/vllm:v0.8.0",
         draft=True,
     )
@@ -276,11 +283,13 @@ llm-d 组件版本由 Lens 技术栈配置文件固定（参见[获取支持的 
 
 修改集群的可编辑设置（名称、描述、代理、Gateway 和 inotify 设置）。kubeconfig 和 draft 状态不在此补丁契约范围内；使用 `POST /execution/complete` finalize。版本字段（`llmDRef`、`llmDBenchmarkRef`、`routerVersion`、`gieVersion`、`ippVersion`）由服务端根据技术栈配置文件管理，输入时会被忽略。
 
-Gateway 命名空间前缀会附加该 Lens 集群注册的稳定短 ID。注册 ID 为 `1234abcd` 时，
-默认命名空间为 `lens-gateway-1234abcd`；`gatewayNamespace: "custom"` 会解析为
-`custom-1234abcd`。再次传入带后缀的值不会重复添加。集群响应返回实际命名空间，
-以前使用共享 `lens-gateway` 默认值的记录也遵循此规则。
-`service.update_cluster_settings(..., gateway_namespace="custom")` 的行为相同。
+Gateway 位于集群的统一 Lens 命名空间。注册 ID 为 `1234abcd` 时默认 Lens 命名空间为
+`lens-system-1234abcd`，`gatewayNamespace` 会被规范化为同一命名空间。
+`lensNamespace` 用于修改统一命名空间，集群响应返回实际生效值。集群 finalize、执行已开始
+或 operation ledger 非空后，`lensNamespace` 不可更改；此时修改会返回
+`409 lens_namespace_immutable`。重写 draft plan 的 PATCH 还会返回 `plan`、`planHash`
+和 `planVersion`，使向导立即采用新的 hash。
+`service.update_cluster_settings(..., lens_namespace="lens-system-custom")` 的行为相同。
 
 <Tabs>
   <TabItem value="rest-api" label="REST API">
@@ -293,14 +302,15 @@ Gateway 命名空间前缀会附加该 Lens 集群注册的稳定短 ID。注册
     - `proxy`（`ProxyConfigDTO`，可选）
     - `llmDRef`（`string`，可选）
     - `llmDBenchmarkRef`（`string`，可选）
+    - `lensNamespace`（`string`，可选）：保存所有带命名空间 Lens 组件的统一命名空间（DNS-1123 标签，最多 63 个字符）。不能是受保护的集群命名空间（kubeconfig 自身命名空间除外），也不能使用保留的 `lens-deploy-` 池前缀；集群 finalize、执行已开始或 ledger 非空后不可更改（`409 lens_namespace_immutable`）；无效值返回 `422 invalid_lens_namespace`。
     - `gatewayProvider`（`string`，可选）：当集群尚未设置供应商时可赋值一次；设置后不可更改，传入不同值会返回 `422 gateway_provider_immutable`。
-    - `gatewayNamespace`（`string`，可选）：最多 63 个字符的命名空间前缀，会附加注册的稳定短 ID。
+    - `gatewayNamespace`（`string`，可选）：会规范化为统一 Lens 命名空间，最多 63 个字符。
     - `gatewayPort`（`integer`，可选）
     - `gatewayPublicUrl`（`string`，可选）：外部可达的网关主机/IP —— Lens 会自动添加暴露端口；为空时将自动推导。
     - `gatewayAuthzHost`（`string`）：该集群用来访问 Lens 的主机/IP（对于带有 Lens 地址钩子的供应商为必填；Lens 会自动添加自身服务端口；为空时会自动填入该主机地址）。
     - `inotifyMaxUserInstances`（`integer`，可选）：应用于每个节点的每用户 inotify 实例数上限（默认 `8192`）。
     - `monitoringMode`（`string`，可选）：`"managed"` 或 `"existing"`。
-    - `monitoringNamespace`（`string`，可选）：监控栈命名空间（默认 `"llm-d-monitoring"`）。
+    - `monitoringNamespace`（`string`，可选）：监控栈命名空间；集群计划中与统一 Lens 命名空间一致。
     - `prometheusUrl`（`string`，可选）：显式 HTTP/HTTPS Prometheus URL；传入 `""` 或 `null` 可清除。
     - `grafanaUrl`（`string`，可选）：显式 HTTP/HTTPS Grafana URL；传入 `""` 或 `null` 可清除。
     - `prometheusNodePort`（`integer`，可选）：Prometheus NodePort（`30000`–`32767`）；传入 `null` 可清除。
@@ -325,7 +335,7 @@ Gateway 命名空间前缀会附加该 Lens 集群注册的稳定短 ID。注册
     }
     ```
 
-    响应：`CreateClusterResponse`，包含更新后的记录。
+    响应：`CreateClusterResponse`，包含更新后的记录。当补丁重写 draft plan 时，响应还会包含 `plan`、`planHash` 和 `planVersion`；否则这些字段为 `null`。
 
     ```json
     {
@@ -345,7 +355,10 @@ Gateway 命名空间前缀会附加该 Lens 集群注册的稳定短 ID。注册
         "llmDBenchmarkRef": "main",
         "draft": false
       },
-      "sessionId": null
+      "sessionId": null,
+      "plan": null,
+      "planHash": null,
+      "planVersion": null
     }
     ```
   </TabItem>
@@ -398,7 +411,7 @@ Gateway 命名空间前缀会附加该 Lens 集群注册的稳定短 ID。注册
 
     ```json
     {
-      "namespace": "llm-d-bench-storage-44395349",
+      "namespace": "lens-system-44395349",
       "name": "hf-token-c758ced0"
     }
     ```
@@ -419,7 +432,7 @@ Gateway 命名空间前缀会附加该 Lens 集群注册的稳定短 ID。注册
         service.update_hf_token_secret(
             cluster,
             "hf_rotatedTokenValue",
-            namespace="llm-d-bench-storage-44395349",
+            namespace="lens-system-44395349",
             name="hf-token-rotated",
         )
     )
@@ -535,13 +548,15 @@ plan 是 Lens 状态；保存它不会变更目标集群。
 
     接受 `ProvisioningPlan` JSON body 和可选 `If-Match: <planHash>`。仅 draft
     可用；active 集群返回 `409 cluster_not_draft`，过期 `If-Match` 返回
-    `409 plan_conflict`。若 `stack` 中省略 `plan.stack.vllmImage`（可选 OCI 容器镜像引用，需包含 `:tag` 或 `@sha256:` 摘要），则保留现有值；若显式设为 `null` 或 `""`，则清除为 `null`（使用所选硬件配置文件的 `runtime_image` 默认值）。`plan.monitoring.autoDiscovered` 用于记录运行时发现的端点字段
+    `409 plan_conflict`。`plan.lensNamespace`（长度不超过 63 的 DNS-1123 标签，默认
+    `lens-system-<集群短 ID>`）是保存所有带命名空间 Lens 组件的唯一命名空间；不能是
+    受保护的集群命名空间（kubeconfig 自身命名空间除外），也不能使用保留的
+    `lens-deploy-` 前缀。规范化会将 Gateway、存储、HF token Secret、监控和镜像预拉取
+    命名空间强制设为它。执行已开始或 operation ledger 非空后修改会返回
+    `409 lens_namespace_immutable`。
+    若 `stack` 中省略 `plan.stack.vllmImage`（可选 OCI 容器镜像引用，需包含 `:tag` 或 `@sha256:` 摘要），则保留现有值；若显式设为 `null` 或 `""`，则清除为 `null`（使用所选硬件配置文件的 `runtime_image` 默认值）。`plan.monitoring.autoDiscovered` 用于记录运行时发现的端点字段
     （`prometheusUrl`、`grafanaUrl`、`prometheusNodePort`、`grafanaNodePort`、`host`），
-    且不会改变 `planHash`。当 `tokenSource` 为 `create-secret` 且命名空间为空或默认
-    `llm-d-bench-storage*` 时，该路由会自动将 `secretNamespace` 对齐到 edit
-    kubeconfig 经 SSAR 验证的可写命名空间（将 `secretNamespaceMode` 设为
-    `existing` 并对齐默认的 `handoff.namespace`），同时保留显式自定义命名空间和
-    `existing-secret:*`，并在 Kubernetes 不可达时优雅回退。
+    且不会改变 `planHash`。
   </TabItem>
   <TabItem value="python-api" label="Python API">
     ```python
@@ -558,6 +573,48 @@ plan 是 Lens 状态；保存它不会变更目标集群。
   </TabItem>
 </Tabs>
 
+### 安装前检测组件
+
+按组件特征跨命名空间查找计划将安装的所有组件。不会安装任何内容，响应还包含当前部署命名空间池状态。
+
+<Tabs>
+  <TabItem value="rest-api" label="REST API">
+    **`GET /api/cluster/clusters/{cluster_id}/component-detection`**
+
+    响应（`ComponentDetectionResponse`）：
+
+    ```json
+    {
+      "planHash": "8f14e45fceea167a",
+      "components": [
+        {"key": "gateway:istio", "title": "Istio", "state": "skipped-existing", "namespace": "istio-system", "version": "1.29.10", "requiredVersion": "1.29.10", "detail": null, "action": "skip"},
+        {"key": "ipp", "title": "Inference Payload Processor", "state": "absent", "namespace": "lens-system-1234abcd", "version": null, "requiredVersion": "v1.0.0", "detail": null, "action": "install"}
+      ],
+      "skipped": ["gateway:istio"],
+      "install": ["ipp"],
+      "errors": [],
+      "adminRequired": [],
+      "pool": {"available": 20, "adminRequired": false}
+    }
+    ```
+
+    版本不一致或不健康的组件出现在 `errors` 中；Lens 无法检查的组件出现在
+    `adminRequired` 中，由管理员脚本重新检测。
+  </TabItem>
+  <TabItem value="python-api" label="Python API">
+    ```python
+    import asyncio
+
+    from llm_d_lens.cluster import component_detection, guard
+    from llm_d_lens.infrastructure.kubernetes import scoped_runner
+
+    state = guard.require_plan("cluster-a", None)
+    results = asyncio.run(component_detection.detect_components(scoped_runner("cluster-a"), state.plan))
+    print(component_detection.detection_summary(results))
+    ```
+  </TabItem>
+</Tabs>
+
 ### 检查 operation 权限
 
 <Tabs>
@@ -567,10 +624,10 @@ plan 是 Lens 状态；保存它不会变更目标集群。
     返回 `OperationReport`：
     `{planHash, planVersion, plan, status, sufficient, userOperations, adminOperations, lensOperations, blockedOperations, missing, marker, remediation}`。
     `status` 为 `ready`、`admin_required` 或 `blocked`。该检查绝不会变更目标
-    Kubernetes 集群；对于具有更新权限的空闲 draft 集群，它可能会在 Lens 状态中
-    将符合条件的默认 `create-secret` / `handoff` 命名空间自动对齐到 edit
-    kubeconfig 的可写命名空间，并返回更新后的 `plan`、`planHash` 和
-    `planVersion`。该检查会对远端 overlay operation 执行集群级通配符 SSAR 探测
+    Kubernetes 集群。它会先跨命名空间检测组件：版本符合要求且健康的组件会从拆分中
+    移除，版本不一致或不健康的组件变为 blocked，无法判断的组件变为需要管理员先检测的
+    operation。部署命名空间池待处理时会追加合成的 `namespace-pool.admin` 管理员
+    operation。该检查会对远端 overlay operation 执行集群级通配符 SSAR 探测
     （`*/*/*`），并应用反向依赖闭包提升，将编排平台管理员 operation 的所有未完成、
     可提升上游依赖一并提升至 `adminOperations`。
   </TabItem>
@@ -832,7 +889,7 @@ plan 是 Lens 状态；保存它不会变更目标集群。
 
 ### 获取 LeaderWorkerSet 状态
 
-报告集群上是否存在固定版本的 LeaderWorkerSet CRD 和控制器。
+报告集群上是否存在固定版本的 LeaderWorkerSet CRD 和控制器。`namespace` 是检测到的控制器命名空间（通常为统一 Lens 命名空间；复用已有安装时可能是其他命名空间）。
 
 <Tabs>
   <TabItem value="rest-api" label="REST API">
@@ -844,7 +901,7 @@ plan 是 Lens 状态；保存它不会变更目标集群。
       "crd": "ready",
       "controller": "ready",
       "version": "v1.0.0",
-      "namespace": "lws-system",
+      "namespace": "lens-system-1234abcd",
       "message": ""
     }
     ```
@@ -946,17 +1003,75 @@ plan 是 Lens 状态；保存它不会变更目标集群。
   </TabItem>
 </Tabs>
 
+### 预览集群删除
+
+在确认前查看每个独立删除选项会移除的内容。选项默认均为 `false`，与确认对话框中未勾选的复选框一致。
+
+<Tabs>
+  <TabItem value="rest-api" label="REST API">
+    **`GET /api/cluster/clusters/{cluster_id}/deletion-preview`**
+
+    查询参数：
+    - `cleanDeployments`（`boolean`，默认 `false`）
+    - `deleteLensNamespace`（`boolean`，默认 `false`）
+    - `deleteCrds`（`boolean`，默认 `false`）
+
+    响应（`ClusterDeletionPreviewResponse`）：
+
+    ```json
+    {
+      "clusterId": "cluster-a",
+      "deployments": [
+        {"executionId": "exec-1", "runId": "run-1", "namespace": "lens-deploy-01", "status": "running", "displayName": "qwen", "modelServices": ["Qwen service"]}
+      ],
+      "deploymentNamespaces": ["lens-deploy-01"],
+      "lensNamespace": "lens-system-1234abcd",
+      "crds": ["leaderworkersets.leaderworkerset.x-k8s.io"],
+      "crdsNotDeleted": [
+        {"name": "gateways.gateway.networking.k8s.io", "component": "gateway.crds", "reason": "Gateway API already existed when the cluster was registered; its CRDs are not deleted"}
+      ],
+      "operations": [],
+      "notDeleted": [
+        {"name": "gateway:istio", "component": "Istio", "reason": "Istio already existed when the cluster was registered; it is not deleted"}
+      ],
+      "modelServices": [],
+      "warnings": [
+        {"code": "deployments_kept", "message": "1 deployment will be left running outside Lens management and continue using cluster GPUs."}
+      ],
+      "options": {"cleanDeployments": false, "deleteLensNamespace": false, "deleteCrds": false}
+    }
+    ```
+
+    `notDeleted` 列出 Lens 会保留的组件，`crdsNotDeleted` 列出 Lens 不会删除的已知
+    CRD 候选及原因，`warnings` 覆盖风险组合，包括 `lens_namespace_preexisting` 和
+    `lens_namespace_protected`。部署池命名空间永远不会被删除。
+  </TabItem>
+  <TabItem value="python-api" label="Python API">
+    ```python
+    import asyncio
+
+    from llm_d_lens.cluster import registry, service
+
+    cluster = registry.require_cluster("cluster-a")
+    preview = asyncio.run(service.deletion_preview(
+        cluster, clean_deployments=False, delete_lens_namespace=False, delete_crds=False,
+    ))
+    print(preview["warnings"], preview["notDeleted"])
+    ```
+  </TabItem>
+</Tabs>
+
 ### 删除集群
 
 删除由 Lens 管理的集群记录，并清理相关状态。仅当需要将集群从 Lens 中彻底移除时才应使用此操作。
 
 删除采用两阶段清理流程，使仅拥有命名空间级 `edit` kubeconfig 的用户在遇到需要编排平台管理员权限的集群级或跨命名空间清理时不会被阻塞：
 
-- **阶段 A（使用已保存的 kubeconfig 尽力清理）**：Lens 删除其有权限清理的资源，包括注册独立的 Gateway 命名空间（通常为 `lens-gateway-<cluster-id>`）；若使用共享/已有 Gateway 命名空间（`namespaceMode: "existing"` 或不可删除命名空间），则仅删除 Lens 自有的 Gateway 资源（`gateway.gateway.networking.k8s.io/<gateway_name>` 及尽力清理的 provider/authz/`lens-node-sysctl` 配套资源）。对于 `HF_TOKEN` Secret，永远不会删除 `existing-secret:*` 及其 `existing` 模式命名空间；`create-secret` 且为 `create` 模式的命名空间在非受保护/非共享时直接作为 `hf-secret.namespace` 删除，创建后轮换的 HF Secret 仅删除 Secret 本身（不删除命名空间），无计划的旧版外部 Secret 命名空间仅在 Lens 自有或移除后仅剩系统注入对象时删除。受保护命名空间（`default`、`kube-system`、`kube-public`、`kube-node-lease`、`istio-system`、`envoy-gateway-system`、`envoy-ai-gateway-system`、`agentgateway-system`）、`lens-gateway`、`llm-d-bench-storage` 以及 kubeconfig/handoff 命名空间永远不会被删除。对于草稿集群，仍挂在其上的存储卷也会连同其 `PersistentVolumeClaim` 和 `PersistentVolume` 对象一起删除（底层 NFS 或主机路径文件因 `Retain` 回收策略而保留）。
+- **三个相互独立的选项（默认均为 `false`）**：`cleanDeployments` 清理池命名空间中的部署资源并保留命名空间、其 RBAC 和标记；`deleteLensNamespace` 删除 Lens 命名空间及其中所有组件；`deleteCrds` 仅删除 Lens 能够证明由自己创建的集群级 CRD。检测时已存在的 CRD 和被跳过的组件永远不会删除。任何选项都不会删除部署池命名空间（`lens-deploy-*`）。受保护命名空间（`default`、`kube-system`、`kube-public`、`kube-node-lease`、`istio-system`、`envoy-gateway-system`、`envoy-ai-gateway-system`、`agentgateway-system`）、kubeconfig/handoff 命名空间以及 `existing-secret:*` Secret 永远不会被删除。该集群的模型服务成员记录会被移除，Envoy AI Gateway 的 per-Gateway filter-config Secret 仅在无归属时删除。对于草稿集群，仍挂在其上的存储卷也会连同其 `PersistentVolumeClaim` 和 `PersistentVolume` 对象一起删除（底层 NFS 或主机路径文件因 `Retain` 回收策略而保留）。
 - **阶段 B（编排平台管理员交接）**：如果任何必需的清理操作因 `403`/RBAC 权限不足而失败，Lens 会在 `marker.namespace` 中检查完成标记 `ConfigMap`（`lens-admin-cleanup-<cluster_id>`），验证其 `clusterId`、`status: "completed"`、`cleanupDigest` 及所有未验证操作。若尚未完成，Lens 返回 `409 cluster_admin_cleanup_required`（RFC-7807），并在响应中包含幂等清理脚本 `script`、`cleanupDigest`、`operations`、`completedOperations`、`marker`、`canVerifyMarker` 和 `confirmRequired`，供编排平台管理员执行脚本后重试删除。
 - **离线/不可达回退**：如果删除时集群不可达，Lens 返回 `502 cluster_gateway_cleanup_failed`，并在错误载荷中附带幂等 `script` 和 `cleanupDigest`。传入 `confirmAdminCleanup=true` 可确认已完成手动清理并移除 Lens 注册记录。
 
-非草稿集群如果仍有可用部署或存储卷，即使传入 `confirmAdminCleanup=true` 也始终会返回 `409`（`cluster_has_available_deployments` 或 `cluster_has_storage_volumes`）。
+非草稿集群如果仍有存储卷，即使传入 `confirmAdminCleanup=true` 也始终会返回 `409 cluster_has_storage_volumes`。部署不会阻止删除；`cleanDeployments` 会清理其资源，否则保留运行并给出警告。
 
 如果可以直接提供临时编排平台管理员 kubeconfig，仍可使用 `POST /api/cluster/clusters/{cluster_id}/cleanup` 作为替代方案。
 
@@ -967,12 +1082,15 @@ plan 是 Lens 状态；保存它不会变更目标集群。
     请求：无请求体。
 
     - `cluster_id`（`string`，路径参数）：目标集群 id。
+    - `cleanDeployments`（`boolean`，查询参数，默认 `false`）：清理池命名空间中的部署资源；命名空间、RBAC 和标记保留。
+    - `deleteLensNamespace`（`boolean`，查询参数，默认 `false`）：删除 Lens 命名空间及其中所有组件。
+    - `deleteCrds`（`boolean`，查询参数，默认 `false`）：仅删除 Lens 能够证明由自己安装的集群级 CRD。
     - `confirmAdminCleanup`（`boolean`，查询参数，默认 `false`）：当标记不可验证（`canVerifyMarker: false`）或集群不可达（`502`）时，设为 `true` 表示确认编排平台管理员已执行清理脚本。
 
     响应：`204 No Content`。此端点不返回 JSON 响应体。
 
     失败：
-    - `409 cluster_has_available_deployments` 或 `409 cluster_has_storage_volumes`：已完成注册的集群仍有对应资源。
+    - `409 cluster_has_storage_volumes`：已完成注册的集群仍有存储卷。部署由 `cleanDeployments` 清理，否则保留并给出警告。
     - `409 cluster_admin_cleanup_required`：必需的远端清理需要编排平台管理员权限（包含 `script`、`cleanupDigest`、`operations`、`completedOperations`、`marker`、`canVerifyMarker` 和 `confirmRequired`）。
     - `502 cluster_gateway_cleanup_failed`：集群不可达或必需清理失败且未传 `confirmAdminCleanup=true`（可用时包含 `script` 和 `cleanupDigest`）。
   </TabItem>
@@ -985,7 +1103,13 @@ plan 是 Lens 状态；保存它不会变更目标集群。
     from llm_d_lens.cluster import service
 
     async def main() -> None:
-        await service.delete_cluster("cluster-a", confirm_admin_cleanup=False)
+        await service.delete_cluster(
+            "cluster-a",
+            clean_deployments=False,
+            delete_lens_namespace=False,
+            delete_crds=False,
+            confirm_admin_cleanup=False,
+        )
 
     asyncio.run(main())
     ```

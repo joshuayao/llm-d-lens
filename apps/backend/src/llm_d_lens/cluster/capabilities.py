@@ -19,8 +19,6 @@ if TYPE_CHECKING:
 __all__ = [
     "ALL_UNITS",
     "CAPABILITY_UNITS",
-    "STORAGE_NAMESPACE",
-    "STORAGE_NAMESPACE_PREFIX",
     "CapabilityUnit",
     "CheckRule",
     "NonResourceCheck",
@@ -134,10 +132,6 @@ INTEL_DRIVER_NAMESPACES: dict[str, tuple[str, ...]] = {
 }
 #: Fixed namespace used by the LWS operation catalog.
 LWS_NAMESPACE = "lws-system"
-#: Legacy fixed storage namespace retained for backward compatibility.
-STORAGE_NAMESPACE = "llm-d-bench-storage"
-#: Prefix/fallback for cluster-scoped default PVC namespaces.
-STORAGE_NAMESPACE_PREFIX = "lens-storage"
 #: The image pre-pull DaemonSet is hard-coded to this namespace (see
 #: ``cluster/images.py::IMAGES_NAMESPACE``); the plan must not disagree.
 IMAGES_NAMESPACE = "lens-images"
@@ -567,19 +561,11 @@ def _installer_namespaces_for_unit(unit_id: str, plan: ProvisioningPlan) -> tupl
 
     namespaces: set[str] = set()
     if unit_id.startswith("gateway."):
-        provider = plan.gateway.provider
-        namespaces.update(GATEWAY_INSTALL_NAMESPACES.get(provider, ()))
-    elif unit_id == "accelerator.nvidia":
-        for accelerator in plan.accelerators:
-            if accelerator.vendor == "nvidia":
-                namespaces.update(NVIDIA_DRIVER_NAMESPACES.get(accelerator.mode, ()))
-    elif unit_id == "accelerator.intel":
-        for accelerator in plan.accelerators:
-            if accelerator.vendor == "intel":
-                namespaces.update(INTEL_DRIVER_NAMESPACES.get(accelerator.mode, ()))
-    elif unit_id == "stack.lws" and plan.stack.lws_enabled:
-        namespaces.add(LWS_NAMESPACE)
-    return tuple(sorted(namespaces))
+        # The unified lens namespace holds the provider, Gateway and ext_authz.
+        namespaces.add(plan.lens_namespace)
+    elif unit_id in {"accelerator.nvidia", "accelerator.intel"} or unit_id == "stack.lws" and plan.stack.lws_enabled:
+        namespaces.add(plan.lens_namespace)
+    return tuple(sorted(ns for ns in namespaces if ns))
 
 
 def _check_rules_for_plan_unit(unit: CapabilityUnit, plan: ProvisioningPlan) -> tuple[CheckRule, ...]:
@@ -651,27 +637,26 @@ def installer_namespaces_for_plan(plan: ProvisioningPlan) -> tuple[str, ...]:
     """Fixed namespaces the selected provider installers create themselves."""
 
     namespaces: set[str] = set()
-    namespaces.update(GATEWAY_INSTALL_NAMESPACES.get(plan.gateway.provider, ()))
+    if plan.gateway.provider and plan.gateway.provider != "gke":
+        namespaces.add(plan.lens_namespace)
     for accelerator in plan.accelerators:
-        if accelerator.vendor == "nvidia":
-            namespaces.update(NVIDIA_DRIVER_NAMESPACES.get(accelerator.mode, ()))
-        elif accelerator.vendor == "intel":
-            namespaces.update(INTEL_DRIVER_NAMESPACES.get(accelerator.mode, ()))
+        if accelerator.vendor in {"nvidia", "intel"}:
+            namespaces.add(plan.lens_namespace)
     if plan.stack.lws_enabled:
-        namespaces.add(LWS_NAMESPACE)
-    return tuple(sorted(namespaces))
+        namespaces.add(plan.lens_namespace)
+    return tuple(sorted(ns for ns in namespaces if ns))
 
 
 def _storage_namespace_for_plan(plan: ProvisioningPlan) -> str | None:
     if plan.storage.kind == "none":
         return None
-    return plan.storage.namespace or STORAGE_NAMESPACE_PREFIX
+    return plan.storage.namespace or plan.lens_namespace
 
 
 def _model_cache_namespace_for_plan(plan: ProvisioningPlan) -> str | None:
     if not plan.model_cache.enabled:
         return None
-    return plan.storage.namespace or STORAGE_NAMESPACE_PREFIX
+    return plan.storage.namespace or plan.lens_namespace
 
 
 def unit_namespaces(plan: ProvisioningPlan) -> dict[str, tuple[str, ...]]:
@@ -689,15 +674,14 @@ def unit_namespaces(plan: ProvisioningPlan) -> dict[str, tuple[str, ...]]:
     model_cache_namespace = _model_cache_namespace_for_plan(plan)
     hf_namespace = plan.hf_token_secret.secret_namespace or None
     images_namespace = plan.stack.images_namespace or None
-    lws_namespace = LWS_NAMESPACE if plan.stack.lws_enabled else None
+    lws_namespace = plan.lens_namespace if plan.stack.lws_enabled else None
 
-    nvidia_namespaces: set[str] = set()
-    intel_namespaces: set[str] = set()
-    for accelerator in plan.accelerators:
-        if accelerator.vendor == "nvidia":
-            nvidia_namespaces.update(NVIDIA_DRIVER_NAMESPACES.get(accelerator.mode, ()))
-        elif accelerator.vendor == "intel":
-            intel_namespaces.update(INTEL_DRIVER_NAMESPACES.get(accelerator.mode, ()))
+    nvidia_namespaces: set[str] = (
+        {plan.lens_namespace} if any(accelerator.vendor == "nvidia" for accelerator in plan.accelerators) else set()
+    )
+    intel_namespaces: set[str] = (
+        {plan.lens_namespace} if any(accelerator.vendor == "intel" for accelerator in plan.accelerators) else set()
+    )
 
     plan_namespaces = tuple(
         sorted(
@@ -720,15 +704,7 @@ def unit_namespaces(plan: ProvisioningPlan) -> dict[str, tuple[str, ...]]:
         )
     )
 
-    gateway_namespaces = tuple(
-        sorted(
-            {
-                namespace
-                for namespace in (gateway_namespace, *GATEWAY_INSTALL_NAMESPACES.get(plan.gateway.provider, ()))
-                if namespace
-            }
-        )
-    )
+    gateway_namespaces = (plan.lens_namespace,)
 
     mapping: dict[str, tuple[str, ...]] = dict.fromkeys(CAPABILITY_UNITS, ())
     mapping.update(
@@ -741,7 +717,7 @@ def unit_namespaces(plan: ProvisioningPlan) -> dict[str, tuple[str, ...]]:
             "gateway.gke": (gateway_namespace,) if gateway_namespace else (),
             "accelerator.nvidia": tuple(sorted(nvidia_namespaces)),
             "accelerator.intel": tuple(sorted(intel_namespaces)),
-            "stack.lws": (LWS_NAMESPACE,) if plan.stack.lws_enabled else (),
+            "stack.lws": (lws_namespace,) if lws_namespace else (),
             "cache.hf-secret.create": (hf_namespace,) if hf_namespace else (),
             "cache.hf-secret.read": (hf_namespace,) if hf_namespace else (),
             "cache.prepull": (images_namespace,) if images_namespace else (),

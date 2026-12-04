@@ -460,3 +460,66 @@ export function parseDeploymentCleanupHandoff(error) {
             || 'pending_admin_cleanup',
     };
 }
+
+/** The configuration page renews its namespace claim this often while it is open (the Lease lasts 30 minutes). */
+export const NAMESPACE_CLAIM_HEARTBEAT_MS = 5 * 60 * 1000;
+const namespaceClaimUrl = (claimId, action) => `/api/v1/deployments/namespace-claims/${encodeURIComponent(claimId)}/${action}`;
+
+/** Lock a deployment pool namespace (lens-deploy-NN) for the deployment being configured. */
+export function claimDeploymentNamespace(clusterId) {
+    return postJson('/api/v1/deployments/namespace-claims', { cluster_id: clusterId });
+}
+
+/** Heartbeat: extends the claim, or moves it to another namespace when it was lost (`reallocated`). */
+export function renewDeploymentNamespaceClaim(clusterId, claimId) {
+    return postJson(namespaceClaimUrl(claimId, 'renew'), { cluster_id: clusterId });
+}
+
+/** Release a configuration's claim; `keepalive` lets the request finish while the page unloads. */
+export function releaseDeploymentNamespaceClaim(clusterId, claimId, { keepalive = false } = {}) {
+    return postJson(namespaceClaimUrl(claimId, 'release'), { cluster_id: clusterId }, keepalive ? { keepalive: true } : {});
+}
+
+/** Re-read the namespace pool after an Orchestration administrator ran the pool script. */
+export function verifyDeploymentNamespacePool(clusterId) {
+    return postJson('/api/v1/deployments/namespace-pool/verify', { cluster_id: clusterId });
+}
+
+/** Render the pool administrator script, optionally for an explicit Kubernetes subject. */
+export function generateDeploymentNamespacePoolScript(clusterId, subjectOverride = null) {
+    return postJson('/api/v1/deployments/namespace-pool/admin-script', {
+        cluster_id: clusterId,
+        ...(subjectOverride ? { subject_override: subjectOverride } : {}),
+    });
+}
+
+export function isNamespacePoolExhaustedError(error) {
+    return (error?.code || error?.body?.code) === 'namespace_pool_exhausted';
+}
+
+export function isNamespaceClaimLostError(error) {
+    return (error?.code || error?.body?.code) === 'namespace_claim_lost';
+}
+
+/** Shape a pool-exhausted error (or pool status) for DeploymentPermissionHandoff. */
+export function namespacePoolHandoff(source) {
+    const body = source?.body && typeof source.body === 'object' ? source.body : (source || {});
+    const script = body.adminScript || {};
+    const pool = body.pool || body;
+    return {
+        clusterId: body.clusterId || pool.clusterId || '',
+        script: script.script || '',
+        filename: script.scriptFilename || script.filename || 'lens-deploy-pool.sh',
+        instructions: script.instructions || 'Ask an Orchestration administrator to run this idempotent script once, then verify the pool.',
+        identity: script.identity || null,
+        subjectRequired: Boolean(script.subjectRequired),
+        namespaces: Array.isArray(script.namespaces) ? script.namespaces : [],
+        warnings: Array.isArray(pool.warnings) ? pool.warnings : [],
+        message: body.detail || '',
+    };
+}
+
+/** Ask Lens to add the next ten pool namespaces; the response carries an administrator script when needed. */
+export function expandDeploymentNamespacePool(clusterId) {
+    return postJson('/api/v1/deployments/namespace-pool/expand', { cluster_id: clusterId });
+}

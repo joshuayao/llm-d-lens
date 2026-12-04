@@ -523,6 +523,22 @@ async def test_delete_cleans_resources_then_removes_only_that_record(deployment_
 
 
 @pytest.mark.asyncio
+async def test_delete_stops_the_execution_endpoint_port_forward(deployment_store, worker_factory, monkeypatch):
+    service = FakeDeploymentService()
+    worker_factory(service)
+    stopped: list[tuple] = []
+
+    async def fake_stop(namespace, service_name, remote_port, *, address=None, cluster_id=None):
+        stopped.append((namespace, service_name, remote_port, address, cluster_id))
+
+    monkeypatch.setattr("llm_d_lens.infrastructure.kubernetes.stop_port_forward_for", fake_stop)
+
+    await executions.delete_execution("execution-ready")
+
+    assert stopped == [("qwen-ready", "vllm", 8000, None, "cluster-1")]
+
+
+@pytest.mark.asyncio
 async def test_delete_without_namespace_cleanup_keeps_cluster_resources(deployment_store, worker_factory):
     service = FakeDeploymentService()
     worker_factory(service)
@@ -1302,19 +1318,19 @@ async def test_delete_execution_and_delete_run_return_409_cleanup_handoff(
     handoff_payload = {
         "executionId": "execution-ready",
         "clusterId": "cluster-1",
-        "namespace": "llmd-qwen-ready",
+        "namespace": "lens-deploy-65",
         "phase1Completed": True,
         "deletedInNamespace": ["deployments.apps", "services"],
         "adminCleanup": {
             "clusterId": "cluster-1",
-            "namespace": "llmd-qwen-ready",
+            "namespace": "lens-deploy-65",
             "cleanupDigest": "a" * 64,
             "operations": [
                 {
                     "id": "cleanup.namespace",
-                    "title": "Delete Namespace llmd-qwen-ready",
+                    "title": "Delete Namespace lens-deploy-65",
                     "kind": "namespace",
-                    "name": "llmd-qwen-ready",
+                    "name": "lens-deploy-65",
                     "namespace": None,
                 }
             ],
@@ -1382,7 +1398,7 @@ async def test_cleanup_verify_rejects_force_delete_when_marker_verifiable_and_de
     from llm_d_lens.deploy import orphans
 
     execution = deployment_store.get_execution("execution-ready").model_copy(
-        update={"namespace": "llmd-qwen-ready", "provenance": {"cluster_server_id": "cluster-1"}}
+        update={"namespace": "lens-deploy-65", "provenance": {"cluster_server_id": "cluster-1"}}
     )
     deployment_store.save_execution(execution)
     service = FakeDeploymentService()
@@ -1459,10 +1475,10 @@ async def test_guide_service_clean_triggers_phase1_handoff_on_403_and_raises_on_
             return {"cleaned_up": False, "error": self._err}
 
     adapter = _Adapter()
-    adapter._err = 'namespaces "llmd-ns" is forbidden'
+    adapter._err = 'namespaces "lens-deploy-64" is forbidden'
     catalog = GuideCatalog([])
     monkeypatch.setattr(catalog, "get_adapter", lambda _ref: adapter)
-    svc = GuideAdapterDeploymentService(catalog, lambda _req: "llmd-ns", log_archive=None)
+    svc = GuideAdapterDeploymentService(catalog, lambda _req: "lens-deploy-64", log_archive=None)
     monkeypatch.setattr(orphans, "is_deletable_deployment_namespace", lambda _ns, cluster_id=None: True)
     monkeypatch.setattr(
         orphans,
@@ -1472,7 +1488,7 @@ async def test_guide_service_clean_triggers_phase1_handoff_on_403_and_raises_on_
             result={
                 "executionId": "exec-clean",
                 "clusterId": "cluster-1",
-                "namespace": "llmd-ns",
+                "namespace": "lens-deploy-64",
                 "phase1Completed": True,
                 "deletedInNamespace": ["deployments.apps"],
                 "adminCleanup": {"detail": "Admin cleanup needed"},
@@ -1480,7 +1496,7 @@ async def test_guide_service_clean_triggers_phase1_handoff_on_403_and_raises_on_
         ),
     )
 
-    execution = _execution("exec-clean", DeploymentStatus.READY, "llmd-ns")
+    execution = _execution("exec-clean", DeploymentStatus.READY, "lens-deploy-64")
     with pytest.raises(DeploymentCleanupPermissionDenied):
         await svc.clean(execution)
 
@@ -1534,24 +1550,47 @@ async def test_start_run_ignores_unverified_target_namespace_and_enforces_owner_
     )
     alice = UserDao().create(UserRecord(username="alice-ns-test"))
     bob = UserDao().create(UserRecord(username="bob-ns-test"))
-    # 1. Unverified target_namespace in provenance is stripped & ignored
+    # 1. A target_namespace without a pool claim is rejected; a claim held by another user is refused too
+    from llm_d_lens.db.dao.cluster import ClusterDao, DeploymentNamespaceDao
+    from llm_d_lens.deploy import namespace_pool
+    from llm_d_lens.deploy.contracts import DeploymentPoolNamespace, PoolNamespaceState
+
     unverified_req = DeploymentRunCreateRequest(
         configurations=[cfg],
         provenance={
             "cluster_session_id": "sess-1",
             "cluster_server_id": "cluster-a",
             "deployment_name": "dep-1",
-            "target_namespace": "llmd-spoofed",
+            "target_namespace": "lens-deploy-66",
         },
     )
-    run_unverified = await svc.start_run(unverified_req, owner_user_id=alice.id)
-    assert "target_namespace" not in run_unverified.provenance
-    assert (run_unverified.cases[0].create_request.deployment_policy.value or {}).get("namespace_policy") is None
+    with monkeypatch.context() as scoped:
+        scoped.setattr(namespace_pool, "pool_managed", lambda _cid: True)
+        with pytest.raises(namespace_pool.NamespaceClaimLostError):
+            await svc.start_run(unverified_req, owner_user_id=alice.id)
+        dao = ClusterDao()
+        scoped.setattr(dao, "_new_cluster_id", lambda _: "cluster-a")
+        dao.create("test", "", "")
+        DeploymentNamespaceDao().save(
+            DeploymentPoolNamespace(
+                cluster_id="cluster-a",
+                namespace="lens-deploy-66",
+                number=66,
+                state=PoolNamespaceState.LOCKED,
+                holder_draft_id="claim-bob",
+                owner_user_id=bob.id,
+            )
+        )
+        unverified_req.provenance["namespace_claim_id"] = "claim-bob"
+        with pytest.raises(namespace_pool.NamespaceClaimLostError, match="another user"):
+            await svc.start_run(unverified_req, owner_user_id=alice.id)
+        assert dao.delete("cluster-a")
+        assert DeploymentNamespaceDao().list("cluster-a") == []
 
     # 2. Cross-user verified namespace cannot be consumed by bob
     capabilities.record_verified_namespace(
         "cluster-a",
-        "llmd-alice-ns",
+        "lens-deploy-60",
         owner_user_id=alice.id,
         deployment_name="dep-alice",
     )
@@ -1567,7 +1606,7 @@ async def test_start_run_ignores_unverified_target_namespace_and_enforces_owner_
     assert run_bob.provenance.get("target_namespace") is None
 
     # 3. Active namespace ownership rejects start_run for alice
-    deployment_store.save_execution(_execution("exec-busy", DeploymentStatus.READY, "llmd-alice-ns"))
+    deployment_store.save_execution(_execution("exec-busy", DeploymentStatus.READY, "lens-deploy-60"))
     with pytest.raises(ValueError, match="already used by an active deployment"):
         await svc.start_run(bob_req, owner_user_id=alice.id)
 
@@ -1634,7 +1673,7 @@ async def test_failed_and_killed_deployments_clean_in_namespace_on_403_and_pass_
             return SimpleNamespace(accepted=True, reasons=[])
 
         async def cleanup(self, _exec, _artifact, *, force=False):
-            return {"cleaned_up": False, "error": 'namespaces "llmd-test-ns" is forbidden'}
+            return {"cleaned_up": False, "error": 'namespaces "lens-deploy-67" is forbidden'}
 
     archive = service_mod.ExecutionLogArchive(tmp_path / "logs")
 
@@ -1642,13 +1681,15 @@ async def test_failed_and_killed_deployments_clean_in_namespace_on_403_and_pass_
     adapter_fail = _FakeAdapter(mode="readiness_fail")
     catalog_fail = GuideCatalog([])
     monkeypatch.setattr(catalog_fail, "get_adapter", lambda _ref: adapter_fail)
-    svc_fail = service_mod.GuideAdapterDeploymentService(catalog_fail, lambda _req: "llmd-test-ns", log_archive=archive)
+    svc_fail = service_mod.GuideAdapterDeploymentService(
+        catalog_fail, lambda _req: "lens-deploy-67", log_archive=archive
+    )
     prepared_artifact = await adapter_fail.render(None, {})
     monkeypatch.setattr(
         prepared_plans,
         "execution_artifact",
         lambda _req: _async_val(
-            (prepared_artifact, {"namespace": "llmd-test-ns", "runtime": {}, "data_plane": "standalone_router"})
+            (prepared_artifact, {"namespace": "lens-deploy-67", "runtime": {}, "data_plane": "standalone_router"})
         ),
     )
     json_artifact = _artifact().model_copy(update={"media_type": "application/json"})
@@ -1658,7 +1699,7 @@ async def test_failed_and_killed_deployments_clean_in_namespace_on_403_and_pass_
         provenance={"cluster_server_id": "cluster-42", "_prepared_plan_id": "plan-1"},
     )
     failed_exec = await svc_fail.create(req_prepared)
-    assert validated_calls == [("llmd-test-ns", "cluster-42")]
+    assert validated_calls == [("lens-deploy-67", "cluster-42")]
     assert failed_exec.status == DeploymentStatus.FAILED
     cleanup_diag = failed_exec.diagnostics.value["cleanup"]
     assert cleanup_diag["cleaned_up"] is False
@@ -1669,7 +1710,7 @@ async def test_failed_and_killed_deployments_clean_in_namespace_on_403_and_pass_
     adapter_exc = _FakeAdapter(mode="create_exception")
     catalog_exc = GuideCatalog([])
     monkeypatch.setattr(catalog_exc, "get_adapter", lambda _ref: adapter_exc)
-    svc_exc = service_mod.GuideAdapterDeploymentService(catalog_exc, lambda _req: "llmd-exc-ns", log_archive=archive)
+    svc_exc = service_mod.GuideAdapterDeploymentService(catalog_exc, lambda _req: "lens-deploy-62", log_archive=archive)
     req_exc = DeploymentCreateRequest(
         configuration_artifacts=[json_artifact],
         deployment_policy=VersionedPayload(schema_version="v1", value={"deployment_name": "qwen-2"}),
@@ -1684,7 +1725,7 @@ async def test_failed_and_killed_deployments_clean_in_namespace_on_403_and_pass_
     adapter_ok = _FakeAdapter(mode="ready")
     catalog_ok = GuideCatalog([])
     monkeypatch.setattr(catalog_ok, "get_adapter", lambda _ref: adapter_ok)
-    svc_ok = service_mod.GuideAdapterDeploymentService(catalog_ok, lambda _req: "llmd-kill-ns", log_archive=archive)
+    svc_ok = service_mod.GuideAdapterDeploymentService(catalog_ok, lambda _req: "lens-deploy-63", log_archive=archive)
     req_ok = DeploymentCreateRequest(
         configuration_artifacts=[json_artifact],
         deployment_policy=VersionedPayload(schema_version="v1", value={"deployment_name": "qwen-3"}),
@@ -1700,9 +1741,9 @@ async def test_failed_and_killed_deployments_clean_in_namespace_on_403_and_pass_
     assert killed_exec.diagnostics.value["cleanup"]["in_namespace_cleaned"] is True
     assert killed_exec.diagnostics.value["cleanup"]["cleaned_up"] is False
     assert cleaned_namespaces == [
-        ("cluster-42", "llmd-test-ns"),
-        ("cluster-42", "llmd-exc-ns"),
-        ("cluster-42", "llmd-kill-ns"),
+        ("cluster-42", "lens-deploy-67"),
+        ("cluster-42", "lens-deploy-62"),
+        ("cluster-42", "lens-deploy-63"),
     ]
 
 
@@ -1713,7 +1754,7 @@ async def test_cleanup_verify_enforces_stored_digest_and_marker_requirement(depl
     from llm_d_lens.deploy.capabilities import DeploymentClusterAuthError
     from llm_d_lens.deploy.executions import DeploymentExecutionConflictError
 
-    exec_rec = _execution("exec-dig", DeploymentStatus.READY, "llmd-dig-ns").model_copy(
+    exec_rec = _execution("exec-dig", DeploymentStatus.READY, "lens-deploy-61").model_copy(
         update={
             "provenance": {"cluster_server_id": "cluster-a"},
             "diagnostics": VersionedPayload(
@@ -2465,3 +2506,120 @@ async def test_local_only_delete_ignores_unsafe_kubeconfig_while_namespace_delet
     assert deployment_store.get_run(run_id) is None
     assert auth_service.list_resource_shares("deployment_execution", exec_id) == []
     assert auth_service.list_resource_shares("deployment_run", run_id) == []
+
+
+@pytest.mark.asyncio
+async def test_clean_refuses_to_release_pool_when_ownership_was_not_attempted(deployment_store, monkeypatch):
+    from llm_d_lens.deploy import service as service_module
+    from llm_d_lens.deploy.contracts import DeploymentCleanupNotAttemptedError
+    from llm_d_lens.deploy.providers.guide_catalog import GuideCatalog
+    from llm_d_lens.deploy.service import GuideAdapterDeploymentService
+
+    class _Adapter:
+        async def diagnostics(self, _exec):
+            return {}
+
+        async def cleanup(self, _exec, _artifact, *, force=False):
+            raise DeploymentCleanupNotAttemptedError("Namespace is not owned by this deployment")
+
+    adapter = _Adapter()
+    catalog = GuideCatalog([])
+    monkeypatch.setattr(catalog, "get_adapter", lambda _ref: adapter)
+    svc = GuideAdapterDeploymentService(catalog, lambda _req: "lens-deploy-01", log_archive=None)
+    released: list[bool] = []
+
+    async def fake_release(_execution, *, cleaned_up):
+        released.append(cleaned_up)
+
+    monkeypatch.setattr(service_module, "_release_pool_namespace", fake_release)
+    execution = deployment_store.get_execution("execution-ready").model_copy(update={"namespace": "lens-deploy-01"})
+    deployment_store.save_execution(execution)
+
+    with pytest.raises(DeploymentCleanupNotAttemptedError):
+        await svc.clean(execution)
+
+    assert released == []
+    assert deployment_store.get_execution("execution-ready").status == DeploymentStatus.READY
+
+
+@pytest.mark.asyncio
+async def test_clean_stops_port_forward_after_a_cleanup_attempt(deployment_store, monkeypatch):
+    from llm_d_lens.deploy import service as service_module
+    from llm_d_lens.deploy.providers.guide_catalog import GuideCatalog
+    from llm_d_lens.deploy.service import GuideAdapterDeploymentService
+
+    class _Adapter:
+        async def diagnostics(self, _exec):
+            return {}
+
+        async def cleanup(self, _exec, _artifact, *, force=False):
+            return {"cleaned_up": False, "error": "partial cleanup"}
+
+    adapter = _Adapter()
+    catalog = GuideCatalog([])
+    monkeypatch.setattr(catalog, "get_adapter", lambda _ref: adapter)
+    svc = GuideAdapterDeploymentService(catalog, lambda _req: "lens-deploy-64", log_archive=None)
+    stopped: list[str] = []
+
+    async def fake_stop(context):
+        stopped.append(context.execution_id)
+
+    async def fake_release(_execution, *, cleaned_up):
+        return None
+
+    monkeypatch.setattr(executions, "_stop_execution_port_forward", fake_stop)
+    monkeypatch.setattr(service_module, "_release_pool_namespace", fake_release)
+    execution = _execution("exec-clean", DeploymentStatus.READY, "lens-deploy-64")
+    deployment_store.save_execution(execution)
+
+    await svc.clean(execution)
+
+    assert stopped == ["exec-clean"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("namespace", "expect_satellite_delete"),
+    [("lens-deploy-65", False), ("llmd-qwen-custom", True)],
+)
+async def test_clean_keeps_pool_satellite_pv_but_removes_non_pool_satellite_pv(
+    monkeypatch, namespace, expect_satellite_delete
+):
+    from llm_d_lens.deploy import executions as execution_module
+    from llm_d_lens.deploy import orphans
+    from llm_d_lens.deploy import service as deploy_service
+
+    deleted: list[tuple] = []
+
+    async def _delete_satellite_pv(*args, **_kwargs):
+        deleted.append(args)
+        return {"deleted": True}
+
+    monkeypatch.setattr(orphans, "delete_satellite_pv", _delete_satellite_pv)
+
+    async def _release(execution, *, cleaned_up):
+        return None
+
+    async def _stop(_execution):
+        return None
+
+    monkeypatch.setattr(deploy_service, "_release_pool_namespace", _release)
+    monkeypatch.setattr(execution_module, "_stop_execution_port_forward", _stop)
+
+    service = deploy_service.GuideAdapterDeploymentService(None, None)
+    service._store = lambda execution: execution  # type: ignore[method-assign]
+    service._archive_snapshot = lambda *_a, **_kw: None  # type: ignore[method-assign]
+
+    class _Adapter:
+        async def diagnostics(self, _provider_execution):
+            return {}
+
+        async def cleanup(self, _provider_execution, _artifact, *, force):
+            return {"cleaned_up": True}
+
+    execution = _execution("execution-satellite", DeploymentStatus.READY, namespace)
+    service._provider_executions[execution.execution_id] = (_Adapter(), SimpleNamespace(), {})
+
+    await service.clean(execution)
+
+    assert bool(deleted) is expect_satellite_delete

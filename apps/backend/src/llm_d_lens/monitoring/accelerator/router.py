@@ -46,6 +46,24 @@ def _http_error(error: AcceleratorError) -> HTTPException:
     return HTTPException(status_code=error.status_code, detail=error.detail())
 
 
+def _target_namespace(accelerator: str, namespace: str | None, cluster_id: str | None) -> str:
+    """Pick an explicitly requested namespace, else the cluster lens namespace."""
+    explicit = (namespace or "").strip()
+    if explicit:
+        return validate_namespace(explicit)
+    if cluster_id:
+        try:
+            from llm_d_lens.cluster import registry  # noqa: PLC0415
+
+            cluster = registry.get_cluster(cluster_id)
+        except Exception:  # noqa: BLE001 - fall back to the provider default
+            cluster = None
+        lens_namespace = getattr(cluster, "lens_namespace", None) if cluster is not None else None
+        if lens_namespace:
+            return validate_namespace(str(lens_namespace))
+    return validate_namespace(get_provider(accelerator).capability().default_namespace)
+
+
 @router.get(
     "",
     response_model=AcceleratorCapabilitiesResponse,
@@ -75,7 +93,7 @@ async def list_accelerators() -> AcceleratorCapabilitiesResponse:
 async def status(
     accelerator: str,
     http_request: Request,
-    namespace: Annotated[str, Query(max_length=63)] = "intel-xpumd",
+    namespace: Annotated[str | None, Query(max_length=63)] = None,
     access_mode: Annotated[GpuAccess | None, Query()] = None,
     monitoring_namespace: Annotated[str | None, Query(max_length=63)] = None,
     cluster_id: str | None = Query(default=None, max_length=64),
@@ -89,7 +107,7 @@ async def status(
     try:
         return await get_status(
             accelerator,
-            validate_namespace(namespace),
+            _target_namespace(accelerator, namespace, cluster_id),
             access_mode,
             monitoring_namespace=monitoring_namespace,
             cluster_id=cluster_id,
@@ -141,6 +159,10 @@ async def installation_preflight(
                 "Request accelerator does not match the path accelerator",
                 status_code=422,
             )
+        explicit_namespace = request.namespace if "namespace" in request.model_fields_set else None
+        request = request.model_copy(
+            update={"namespace": _target_namespace(accelerator, explicit_namespace, cluster_id)}
+        )
         return await preflight(request, cluster_id=cluster_id)
     except AcceleratorError as error:
         raise _http_error(error) from error
@@ -176,6 +198,10 @@ async def create_installation(
                 "Request accelerator does not match the path accelerator",
                 status_code=422,
             )
+        explicit_namespace = request.namespace if "namespace" in request.model_fields_set else None
+        request = request.model_copy(
+            update={"namespace": _target_namespace(accelerator, explicit_namespace, cluster_id)}
+        )
         return await install(request, idempotency_key=idempotency_key, cluster_id=cluster_id)
     except AcceleratorError as error:
         raise _http_error(error) from error
@@ -264,7 +290,7 @@ async def admin_script(
     try:
         return get_admin_script(
             accelerator,
-            namespace=namespace,
+            namespace=_target_namespace(accelerator, namespace, cluster_id),
             access_mode=access_mode,
             monitoring_namespace=monitoring_namespace,
             cluster_id=cluster_id,
@@ -296,10 +322,10 @@ async def recheck(
         require_cluster_access_fn=require_cluster_access,
     )
     try:
-        target_ns = namespace or get_provider(accelerator).capability().default_namespace
+        target_ns = _target_namespace(accelerator, namespace, cluster_id)
         return await recheck_accelerator(
             accelerator,
-            validate_namespace(target_ns),
+            target_ns,
             access_mode,
             monitoring_namespace=monitoring_namespace,
             cluster_id=cluster_id,

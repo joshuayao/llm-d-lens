@@ -258,7 +258,7 @@ async def test_uninstall_only_removes_this_registration_gateway_resources(monkey
     deletions = [argv for argv, _ in calls if list(argv[:2]) == ["kubectl", "delete"]]
     assert len(deletions) == 1
     argv = deletions[0]
-    assert argv[argv.index("-n") + 1] == gateway_namespace_for("cluster-a")
+    assert argv[argv.index("-n") + 1] == "lens-gateway"
     assert "-A" not in argv
     kinds = set(argv[2].split(","))
     assert "destinationrule" in kinds
@@ -702,7 +702,7 @@ async def test_resolve_log_target_for_ipp(monkeypatch):
         ),
     )
     namespace, name = await service.resolve_log_target("cluster-a", component="ipp", namespace=None, name=None)
-    assert (namespace, name) == (gateway_namespace_for("cluster-a"), "lens-ipp")
+    assert (namespace, name) == ("lens-gateway", "lens-ipp")
 
 
 @pytest.mark.asyncio
@@ -4346,7 +4346,7 @@ def test_handoff_script_mode_scoped_prune_and_gateway_discovery_syntax():
         gw_provider="envoy-ai-gateway",
     )
     subprocess.run(["bash", "-n", "-"], input=envoy_script, text=True, check=True)
-    assert "envoy-gateway-system" in envoy_script
+    assert 'svc_ns="$GATEWAY_NAMESPACE"' in envoy_script
     assert "gateway.envoyproxy.io/owning-gateway-name=$GATEWAY_NAME" in envoy_script
     assert 'kubectl get service "$svc_name" -n "$svc_ns"' in envoy_script
 
@@ -5252,7 +5252,7 @@ async def test_prometheus_ksm_details_scaled_zero_envoy_prefix_ssrf_and_status(m
                 ]
             return []
         if scenario["mode"] == "envoy_running":
-            if 'namespace="envoy-gateway-system"' in promql and "envoy-.*lens-inference-gateway.*" in promql:
+            if 'namespace="lens-gateway-c1"' in promql and "envoy-.*lens-inference-gateway.*" in promql:
                 if promql.startswith("kube_deployment_spec_replicas"):
                     return [{"metric": {"deployment": "envoy-lens-gateway-c1"}, "value": [1, "1"]}]
                 if promql.startswith("kube_deployment_status_replicas_available"):
@@ -6950,3 +6950,57 @@ async def test_t208_gateway_ops_schedulability_pending_recovery_and_tolerations(
     )
     assert json.dumps([dict(t) for t in BASELINE_CONTROL_PLANE_TOLERATIONS], separators=(",", ":")) in handoff_script
     subprocess.run(["bash", "-n", "-"], input=handoff_script, text=True, check=True)
+
+
+@pytest.mark.asyncio
+async def test_install_inference_gateway_rewrites_provider_commands_into_the_lens_namespace(monkeypatch):
+    calls: list = []
+    monkeypatch.setattr(
+        gateway_ops_module,
+        "get_cluster",
+        lambda _: SimpleNamespace(gateway_namespace="lens-gateway", gateway_authz_host=None),
+    )
+    monkeypatch.setattr(gateway_ops_module, "apply_gateway_crds", AsyncMock(return_value={}))
+
+    operation = await _service(calls=calls).install_inference_gateway("cluster-a", "envoy-ai-gateway")
+    assert operation.status == "succeeded"
+    helm = [argv for argv, _ in calls if argv[0] == "helm" and "upgrade" in argv]
+    assert helm
+    for argv in helm:
+        assert "envoy-gateway-system" not in argv
+        assert "envoy-ai-gateway-system" not in argv
+        namespace_flag = "-n" if "-n" in argv else "--namespace"
+        assert argv[argv.index(namespace_flag) + 1] == "lens-gateway"
+
+
+def test_provider_values_render_the_lens_namespace_for_eg():
+    from pathlib import Path
+
+    from llm_d_lens.model_service import gateway_ops as gateway_ops_module
+
+    argv, temp_path = gateway_ops_module.GatewayOpsService._prepare_provider_helm_argv(
+        [
+            "helm",
+            "upgrade",
+            "--install",
+            "eg",
+            "oci://docker.io/envoyproxy/gateway-helm",
+            "--version",
+            "v1.8.1",
+            "-n",
+            "envoy-gateway-system",
+            "-f",
+            str(gateway_ops_module.ENVOY_AI_GATEWAY_VALUES),
+        ],
+        [],
+        namespace="lens-system-cbf0ddbd",
+    )
+    try:
+        assert temp_path is not None
+        text = Path(temp_path).read_text(encoding="utf-8")
+        assert "ai-gateway-controller.lens-system-cbf0ddbd.svc.cluster.local" in text
+        assert "envoy-ai-gateway-system.svc.cluster.local" not in text
+        assert str(gateway_ops_module.ENVOY_AI_GATEWAY_VALUES) not in argv
+    finally:
+        if temp_path:
+            Path(temp_path).unlink(missing_ok=True)

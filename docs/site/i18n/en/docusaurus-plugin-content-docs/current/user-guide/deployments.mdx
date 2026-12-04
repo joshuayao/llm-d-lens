@@ -261,7 +261,9 @@ converted into model grants.
 
 1. In the deployment row, open the actions menu and select **Delete deployment**.
 2. In **Delete deployment**, review **Execution ID**, **Cluster**, and **Namespace**.
-3. Leave **Also delete the Kubernetes namespace** checked if you want Lens to remove the namespace and everything inside it, or clear it to remove only the deployment record.
+3. Confirm the deletion. Lens removes only this deployment's resources, keeps the
+   pool namespace, its RBAC, and its marker, and immediately releases the
+   namespace claim so it can be reused.
 4. In **Type `<phrase>` to confirm**, enter the exact confirmation phrase shown in the dialog.
 5. Click **Delete deployment**.
 6. If you do not want to continue, click **Cancel**.
@@ -704,22 +706,41 @@ The Overview and 3D tabs show each role’s transport and local CPU cache separa
 
 When a cluster uses a namespace-scoped Non-Admin (`edit`) kubeconfig, cluster-wide Kubernetes inventory reads (`kubectl get nodes`, `kubectl get pods --all-namespaces`) may return `403 Forbidden`. During deployment planning, slice placement, and target checks, Lens automatically falls back to Prometheus-synthesized node and allocatable accelerator inventory so hardware-profile-driven GPU/XPU scheduling and capacity checks continue without `403` failures. Real `401 Unauthorized` kubeconfig errors are never masked and are surfaced immediately so you can refresh or replace the cluster credentials.
 
-## Per-Namespace Preflight & Orchestration Administrator Namespace Setup
+## Namespace claim and Orchestration Administrator setup
 
-Each deployment targets its own dedicated Kubernetes namespace (`<deployment-ns>`). Before deploying, Lens runs a per-namespace SubjectAccessReview (SSAR) preflight check:
+Deployments use the cluster's pooled namespaces (`lens-deploy-NN`). When you open
+the configuration page, Lens claims the first free pool namespace and shows it on
+the review. The page renews the claim every five minutes while it is open,
+regardless of user activity, and releases it when you leave or cancel. If the
+claim is lost (for example the page was closed for more than 30 minutes), Lens
+allocates another namespace and asks you to review the plan again before
+deploying.
 
-- **Admin kubeconfig**: When all required namespace, workload, and RBAC checks pass, deployment proceeds directly with no extra steps.
-- **Non-Admin (`edit`) kubeconfig**: If `<deployment-ns>` or its namespace-scoped RBAC is missing, Lens pauses at **Orchestration administrator namespace setup** and generates a self-contained, idempotent bash bootstrap script (with zero plaintext secrets).
-  1. Download or copy the bootstrap script and have an orchestration administrator run it. The script creates the `Namespace`, a namespace-scoped `Role` and `RoleBinding` for the detected kubeconfig identity (or an explicit subject override if auto-detection is unavailable), the per-namespace EPP `system:auth-delegator` `ClusterRoleBinding`, an optional static `PersistentVolume` and bound `PersistentVolumeClaim` when storage is configured, and a non-secret `lens-deployment-bootstrap` marker `ConfigMap`.
+Before deploying, Lens runs a per-namespace SubjectAccessReview (SSAR) preflight
+check:
+
+- **Admin kubeconfig**: When all required namespace, workload, RBAC, and Lease
+  checks pass, deployment proceeds directly with no extra steps.
+- **Non-Admin (`edit`) kubeconfig**: If the claimed namespace or its
+  namespace-scoped RBAC is missing, Lens pauses at **Orchestration administrator
+  namespace setup** and generates a self-contained, idempotent bash bootstrap
+  script (with zero plaintext secrets).
+  1. Download or copy the bootstrap script and have an orchestration administrator run it. The script authorizes the namespace with a namespace-scoped `Role` and `RoleBinding` for the detected kubeconfig identity (or an explicit subject override if auto-detection is unavailable), the per-namespace EPP `system:auth-delegator` `ClusterRoleBinding`, an optional static `PersistentVolume` and bound `PersistentVolumeClaim` when storage is configured, and a non-secret `lens-deployment-bootstrap` marker `ConfigMap`. RoleBindings are created only when absent, so a hand-made binding with extra subjects is never overwritten.
   2. Click **Re-check & Deploy** to verify the bootstrap marker and permissions.
-  3. Once verified, Lens deploys the workloads into `<deployment-ns>`, copies `HF_TOKEN` from `hf_token_secret_namespace` if configured, and enables namespace-scoped `ServiceMonitor`/`PodMonitor` resources.
+  3. Once verified, Lens deploys the workloads into the claimed namespace, copies `HF_TOKEN` from the cluster's lens-namespace Secret if configured, and enables namespace-scoped `ServiceMonitor`/`PodMonitor` resources.
 
-## Two-Phase Deployment Deletion on Non-Admin clusters
+When no pool namespace is available, Lens must expand the pool. If your
+kubeconfig can create namespaces, Lens adds the next ten; otherwise the page
+shows the same kind of administrator handoff for the `lens-deploy-NN` pool
+script. Verify the pool after the script runs.
 
-Deleting a deployment on a Non-Admin (`edit`) cluster uses a two-phase flow:
+## Deployment deletion on Non-Admin clusters
 
-1. Lens first deletes all in-namespace workload and configuration resources inside `<deployment-ns>`.
-2. If deleting the `Namespace` or its per-namespace `ClusterRoleBinding` returns `403 Forbidden`, Lens presents the **Orchestration administrator namespace cleanup** handoff. Download or copy the generated cleanup script for an orchestration administrator to run, then click **Re-check & Delete** to confirm removal and delete the Lens deployment record. (If marker verification is unavailable, **Confirm & Delete Record** removes the Lens record after manual cleanup.)
+Deleting a deployment keeps its pool namespace and authorization:
+
+1. Lens first deletes all in-namespace workload and configuration resources inside the claimed namespace.
+2. If any required resource cannot be deleted (`403 Forbidden`), Lens presents the **Orchestration administrator namespace cleanup** handoff. Download or copy the generated cleanup script for an orchestration administrator to run, then click **Re-check & Delete** to confirm removal and delete the Lens deployment record. (If marker verification is unavailable, **Confirm & Delete Record** removes the Lens record after manual cleanup.)
+3. Lens releases the namespace claim immediately after cleanup, even when cleanup failed; a namespace that is not empty is marked unavailable instead of being reused.
 
 ## Related references
 

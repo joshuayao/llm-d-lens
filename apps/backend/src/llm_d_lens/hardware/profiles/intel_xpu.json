@@ -28,7 +28,8 @@
         "daemonset_matchers": [
           { "name_contains": "intel-gpu-resource-driver" },
           { "namespace": "intel-gpu-resource-driver" },
-          { "label": "app.kubernetes.io/name=intel-gpu-resource-driver" }
+          { "label": "app.kubernetes.io/name=intel-gpu-resource-driver" },
+          { "template_label": "app=intel-gpu-resource-driver" }
         ],
         "options": {
           "privileged": true,

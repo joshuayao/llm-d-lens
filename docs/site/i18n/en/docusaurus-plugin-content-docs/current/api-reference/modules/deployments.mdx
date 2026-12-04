@@ -1618,7 +1618,8 @@ asyncio.run(main())
 ### Start a standard vLLM deployment run
 
 Start a Standard Kubernetes Service deployment run using Lens's allowlisted vLLM contract.
-The generated namespace uses the backend's configured deployment prefix (for example, `llmd-baseline-vllm-...`).
+The deployment runs in a namespace claimed from the cluster's `lens-deploy-NN`
+pool; the request does not generate a new namespace.
 Standard vLLM deployments use the baseline adapter for rollout readiness and cleanup; they do not require a published Guide manifest's `readinessDeployments` contract.
 Only registered Model Cache storage is accepted. It requires a ready entry for the selected model and serves it offline using the entry's downloaded revision; a conflicting custom vLLM `revision` is rejected. Requests using `local-cache` or direct `pvc` storage fail validation. Shared creation preflight also revalidates model/revision readiness and local-disk node synchronization through `llm_d_lens.deploy.providers.storage_mount.require_cached_model`. Ordinary provider rendering mounts the registered cache read-only for serving; `cacheOffline=false` cannot disable its offline flags. Exact published manifests are not covered by those rendering guarantees. Missing or incomplete models must be downloaded or synchronized through Model Cache.
 The generated run defaults to preferring replicas on one node without making it mandatory. `placement_replicas` also supports required co-location, balanced distribution, or required separation across model-server Pods in the same rendered manifest. For required co-location, `placement_node_label` can restrict the Pods to a selected cluster node by its `kubernetes.io/hostname` label; the label is checked against that cluster before deployment. Tensor-parallel accelerator claims are requested by each model-server Pod, keeping its TP devices in that Pod. Agentic planning inherits the same fields and applies the selected preset on approval.
@@ -3244,7 +3245,12 @@ print(removed["success"], removed["namespace"])
 
 ### List orphan deployment namespaces
 
-List namespaces on a cluster that match the deployment namespace prefix but are not referenced by any v1 Lens execution record and do not hold a Lens engine instance. These are leftovers from records deleted without namespace cleanup, or from a rebuilt database. Namespaces holding a Lens engine instance are not listed; the scan fails if it cannot check a candidate namespace for engine instances.
+List pool namespaces (`lens-deploy-NN`) that hold resources no v1 Lens execution
+references and no Lens engine instance, and whose claim Lease is absent or held by
+this Lens installation and cluster. These are leftovers from records deleted
+without cleanup, or from a rebuilt database. Empty namespaces, namespaces claimed
+by another holder, and uncheckable namespaces are not listed; the scan fails if it
+cannot check a candidate namespace for engine instances.
 
 <Tabs>
   <TabItem value="rest-api" label="REST API">
@@ -3253,14 +3259,14 @@ List namespaces on a cluster that match the deployment namespace prefix but are 
     Query parameters:
     - `cluster_id` (`string`, required): the cluster to scan.
 
-    Response: the deployment prefix and the orphan namespaces.
+    Response: the deployment pool prefix and the orphan namespaces.
 
     ```json
     {
       "clusterId": "cluster-a",
-      "prefix": "llmd-",
+      "prefix": "lens-deploy-",
       "items": [
-        { "name": "llmd-optimized-baseline-1-1-20260918032423139529", "createdAt": "2026-09-18T03:24:23Z", "phase": "Active" }
+        { "name": "lens-deploy-07", "createdAt": "2026-09-18T03:24:23Z", "phase": "Active" }
       ]
     }
     ```
@@ -3279,7 +3285,7 @@ List namespaces on a cluster that match the deployment namespace prefix but are 
 
 ### Clean orphan deployment namespaces
 
-Delete the given orphan namespaces (and the InferencePool/EPP/model server inside them). Names outside the deployment prefix, still referenced by a v1 Lens execution record, or holding a Lens engine instance are refused rather than deleted. Cleanup also refuses any namespace it cannot check for engine instances and reports a per-namespace failure.
+Clean the given orphan pool namespaces (their InferencePool/EPP/model server resources) and release this Lens installation's Lease. Names outside the pool prefix, still referenced by a v1 Lens execution record, holding a Lens engine instance, or claimed by another holder are refused rather than cleaned. Cleanup also refuses any namespace it cannot inventory and reports a per-namespace failure. The namespaces themselves are never deleted.
 
 <Tabs>
   <TabItem value="rest-api" label="REST API">
@@ -3287,21 +3293,21 @@ Delete the given orphan namespaces (and the InferencePool/EPP/model server insid
 
     Request body (`CleanOrphansRequest`):
     - `clusterId` (`string`, required)
-    - `namespaces` (`string[]`, required): the orphan namespaces to delete.
+    - `namespaces` (`string[]`, required): the orphan pool namespaces to clean.
 
     ```json
     {
       "clusterId": "cluster-a",
-      "namespaces": ["llmd-optimized-baseline-1-1-20260918032423139529"]
+      "namespaces": ["lens-deploy-07"]
     }
     ```
 
-    Response: deleted names and any per-namespace failures.
+    Response: cleaned names and any per-namespace failures.
 
     ```json
     {
       "clusterId": "cluster-a",
-      "cleaned": ["llmd-optimized-baseline-1-1-20260918032423139529"],
+      "cleaned": ["lens-deploy-07"],
       "failed": []
     }
     ```
@@ -3313,9 +3319,7 @@ Delete the given orphan namespaces (and the InferencePool/EPP/model server insid
     from llm_d_lens.deploy.orphans import clean_orphan_namespaces
 
     cleaned, failed = asyncio.run(
-        clean_orphan_namespaces(
-            "cluster-a", ["llmd-optimized-baseline-1-1-20260918032423139529"]
-        )
+        clean_orphan_namespaces("cluster-a", ["lens-deploy-07"])
     )
     print({"cleaned": cleaned, "failed": failed})
     ```
@@ -3767,12 +3771,50 @@ Non-Admin (`edit`) cluster kubeconfigs use per-namespace SSAR preflight, idempot
 
 | Endpoint | Contract |
 | --- | --- |
-| `POST /api/v1/deployments/permission-check` | Accepts `cluster_id` (`clusterId`), `namespace`, `deployment_name`, `provider_ref`, `storage_volume_id`, `uses_storage`, and optional `manifest`, `namespace_labels` (`namespaceLabels`), `agentic_deployment_run_id` (`agenticDeploymentRunId`), `prepared_plan_id` (`preparedPlanId`), `uses_lws`, `uses_router`, `epp_service_accounts`, and `subject_override` (`subjectOverride`). Runs per-namespace SSAR checks and returns `sufficient`, `status` (`sufficient` or `admin_required`), `identity` (`overrideRequired`), `missing`, `adminOperations`, `userOperations`, and `warnings`. Real `401` kubeconfig failures return `401 kubeconfig_unauthorized`. |
-| `POST /api/v1/deployments/permission-remediation` | Accepts the same target fields plus optional `subject_override` (`subjectOverride`, with `kind`, `name`, `namespace`) when `identity.overrideRequired` is `true`. Returns a self-contained, idempotent bash script (`set -euo pipefail`, `umask 077`, zero plaintext secrets) that creates the `Namespace`, namespace-scoped `Role`/`RoleBinding`, EPP `system:auth-delegator` `ClusterRoleBinding`, optional static `PersistentVolume` and bound `PersistentVolumeClaim`, and `lens-deployment-bootstrap` marker `ConfigMap`. |
-| `POST /api/v1/deployments/admin-handoff/verify` | Accepts the target fields plus optional `expected_digest` (`expectedDigest`). Verifies the `lens-deployment-bootstrap` marker `ConfigMap` and required namespace-scoped SSAR permissions in `<deployment-ns>`, returning `verified`, `sufficient`, `status` (`verified`, `pending`, or `stale`), `remainingOperations`, `missing`, `marker`, `warnings`, and `message`. |
-| `POST /api/v1/deployments/executions/{execution_id}/cleanup-verify` | Accepts `cleanupDigest` (`cleanup_digest`), `deleteRecordOnVerify` (`delete_record_on_verify`), and `forceDeleteRecord` (`force_delete_record`). Verifies that `<deployment-ns>` and its per-namespace `ClusterRoleBinding` have been removed after running the cleanup script (or deletes the record when `forceDeleteRecord` is `true` and `canVerifyMarker` is `false`), returning `verified`, `deleted`, `status` (`deleted`, `verified`, or `pending_admin_cleanup`), `remainingOperations`, `marker`, `canVerifyMarker`, `warnings`, and `message`. |
+| `GET /api/v1/deployments/namespace-pool` | Query: `cluster_id` (required), `refresh` (default `true`; `false` serves the cached state). Returns the pool prefix, total and per-state counts, `available`, `lowWatermark`, `leaseDurationSeconds`, `warnings`, and each namespace's `state` (`available`, `locked`, `occupied`, `pending_authorization`, `unavailable`), `exists`, `detail`, and `heldByThisLens`. |
+| `POST /api/v1/deployments/namespace-pool/initialize` | Creates and authorizes the initial 20 pool namespaces with the kubeconfig's own permissions; returns the pool status plus an administrator script for anything left pending. |
+| `POST /api/v1/deployments/namespace-pool/expand` | Adds the next ten pool numbers, skipping existing non-empty namespaces, and returns the pool status plus an administrator script when Lens cannot create them. |
+| `POST /api/v1/deployments/namespace-pool/admin-script` | Renders the administrator script for pending pool namespaces, optionally for an explicit `subject_override`. |
+| `POST /api/v1/deployments/namespace-pool/verify` | Re-reads the pool after an administrator ran the script and reports whether at least one namespace is available (`verified`). |
+| `POST /api/v1/deployments/namespace-claims` | Body: `cluster_id`. Locks the first free pool namespace for a deployment draft and returns `claimId`, `namespace`, `state`, `leaseDurationSeconds`, `expiresAt`, `warnings`, and `available`. A pool-exhausted error carries `adminScript`. |
+| `POST /api/v1/deployments/namespace-claims/{claim_id}/renew` | Heartbeat for the claim. Extends the Lease, relocks it when it expired, or reallocates another namespace with `reallocated: true`, `previousNamespace`, and `message`. |
+| `POST /api/v1/deployments/namespace-claims/{claim_id}/release` | Releases a configuration claim immediately and returns whether the namespace went back to the pool. An occupied claim must be deleted through its deployment instead. |
+| `POST /api/v1/deployments/permission-check` | Accepts `cluster_id` (`clusterId`), `namespace`, optional `namespace_claim_id` (`namespaceClaimId`), `deployment_name`, `provider_ref`, `storage_volume_id`, `uses_storage`, and optional `manifest`, `namespace_labels` (`namespaceLabels`), `agentic_deployment_run_id` (`agenticDeploymentRunId`), `prepared_plan_id` (`preparedPlanId`), `uses_lws`, `uses_router`, `epp_service_accounts`, and `subject_override` (`subjectOverride`). Runs per-namespace SSAR checks, including the Lease verbs and the pool emptiness inventory, and returns `sufficient`, `status` (`sufficient` or `admin_required`), `identity` (`overrideRequired`), `missing`, `adminOperations`, `userOperations`, and `warnings`. Real `401` kubeconfig failures return `401 kubeconfig_unauthorized`. |
+| `POST /api/v1/deployments/permission-remediation` | Accepts the same target fields plus optional `subject_override` (`subjectOverride`, with `kind`, `name`, `namespace`) when `identity.overrideRequired` is `true`. Returns a self-contained, idempotent bash script (`set -euo pipefail`, `umask 077`, zero plaintext secrets) that authorizes the claimed pool namespace with a namespace-scoped `Role`/`RoleBinding`, EPP `system:auth-delegator` `ClusterRoleBinding`, optional static `PersistentVolume` and bound `PersistentVolumeClaim`, and `lens-deployment-bootstrap` marker `ConfigMap`. It never creates the pool namespace itself. |
+| `POST /api/v1/deployments/admin-handoff/verify` | Accepts the target fields plus optional `expected_digest` (`expectedDigest`). Verifies the `lens-deployment-bootstrap` marker `ConfigMap` and required namespace-scoped SSAR permissions in the claimed namespace, returning `verified`, `sufficient`, `status` (`verified`, `pending`, or `stale`), `remainingOperations`, `missing`, `marker`, `warnings`, and `message`. |
+| `POST /api/v1/deployments/executions/{execution_id}/cleanup-verify` | Accepts `cleanupDigest` (`cleanup_digest`), `deleteRecordOnVerify` (`delete_record_on_verify`), and `forceDeleteRecord` (`force_delete_record`). Verifies that the deployment's resources were removed after running the cleanup script (or deletes the record when `forceDeleteRecord` is `true` and `canVerifyMarker` is `false`), returning `verified`, `deleted`, `status` (`deleted`, `verified`, or `pending_admin_cleanup`), `remainingOperations`, `marker`, `canVerifyMarker`, `warnings`, and `message`. The pool namespace, its RBAC, and its marker are kept. |
+
+### Deployment namespace pool and claims
+
+The cluster's pool is a set of fixed, cluster-global names `lens-deploy-01` …
+`lens-deploy-NN` (initial 20, expanded by ten). The Kubernetes Lease
+`lens-namespace-claim` in each namespace is authoritative; the
+`deployment_namespaces` table only caches the observed state.
+
+- `POST /namespace-claims` locks the first available namespace for a deployment
+  draft. A claim is `locked` and expires 30 minutes after its last renewal (env
+  `LENS_DEPLOY_NAMESPACE_LEASE_SECONDS`); while the configuration page is open
+  the client renews it every five minutes. Submitting the deployment changes it
+  to `occupied`, which never expires.
+- A lost claim reallocates (`reallocated: true`) and the deployment plan must be
+  reviewed again. `POST /namespace-claims/{claim_id}/release` releases a
+  configuration immediately; deleting a deployment releases its claim
+  immediately but keeps the namespace, RBAC, and marker.
+- `GET /namespace-pool` with `refresh=true` re-reads the cluster, including a
+  namespace inventory. An incomplete inventory keeps a namespace unavailable
+  rather than showing it as free.
+- `POST /namespace-pool/expand` adds ten numbers. `LENS_DEPLOY_NAMESPACE_LOW_WATERMARK`
+  (default 3) controls the low-availability warning; more than 100 namespaces
+  also warns.
+- `LENS_DEPLOY_NAMESPACE_BASELINE_OBJECTS` adds `kind/name` entries that do not
+  make a namespace non-empty, alongside the built-in Kubernetes, OpenShift,
+  Istio, and Lens baselines.
+
+Deployment validation accepts only a claimed pool namespace (`namespace_claim_id`
+is the ownership proof) or a backend allocation. The old `LLM_D_BENCH_NAMESPACE_PREFIX`
+and `llmd-*` namespaces are gone.
 
 ### Handoff Error Responses (`409 Conflict`)
 
 - **`409 cleanup_marker_verification_required`**: Returned by `POST /api/v1/deployments/executions/{execution_id}/cleanup-verify` when `forceDeleteRecord` is `true` while `canVerifyMarker` is `true` and marker verification has not passed.
-- **`409 deployment_cleanup_permission_denied`**: Returned by `DELETE /api/v1/deployments/executions/{execution_id}` and `DELETE /api/v1/deployments/runs/{run_id}` after in-namespace resources are deleted if `Namespace` or `ClusterRoleBinding` deletion returns `403 Forbidden`. The RFC-7807 `extra` payload includes top-level `executionId`, `clusterId`, `namespace`, `phase1Completed`, `deletedInNamespace`, and `adminCleanup` (`clusterId`, `namespace`, `cleanupDigest`, `operations`, `completedOperations`, `script`, `scriptFilename`, `filename`, `instructions`, `marker`, `canVerifyMarker`, `confirmRequired`, `warnings`, `detail`) for Phase-2 cleanup handoff.
+- **`409 deployment_cleanup_permission_denied`**: Returned by `DELETE /api/v1/deployments/executions/{execution_id}` and `DELETE /api/v1/deployments/runs/{run_id}` when a required cleanup resource cannot be deleted (`403 Forbidden`). The RFC-7807 `extra` payload includes top-level `executionId`, `clusterId`, `namespace`, `phase1Completed`, `deletedInNamespace`, and `adminCleanup` (`clusterId`, `namespace`, `cleanupDigest`, `operations`, `completedOperations`, `script`, `scriptFilename`, `filename`, `instructions`, `marker`, `canVerifyMarker`, `confirmRequired`, `warnings`, `detail`) for Phase-2 cleanup handoff. The pool namespace is always kept; Lens releases its claim immediately after cleanup, even when cleanup failed.

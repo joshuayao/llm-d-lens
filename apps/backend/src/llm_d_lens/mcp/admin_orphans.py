@@ -1,4 +1,4 @@
-"""Orphan namespace cleanup: delete only what Lens itself lists as orphaned and the caller can name with evidence."""
+"""Orphan pool namespace cleanup: clean only resources Lens lists and the caller can name with evidence."""
 
 from __future__ import annotations
 
@@ -35,7 +35,7 @@ async def list_orphans(ctx: ToolContext, cluster_id: str) -> dict[str, Any]:
 
 
 async def delete_orphans(ctx: ToolContext, cluster_id: str, namespaces: list[tuple[str, str]]) -> dict[str, Any]:
-    """Delete namespaces named with their creation time; every pair must match Lens's current orphan listing."""
+    """Clean resources in pool namespaces named with their creation time; every pair must match Lens's listing."""
     for name, _ in namespaces:
         refuse_protected(name, field="namespaces")
     page = await ctx.api.request("GET", "/deployments/orphans", params={"cluster_id": cluster_id})
@@ -44,7 +44,7 @@ async def delete_orphans(ctx: ToolContext, cluster_id: str, namespaces: list[tup
         if name not in listed:
             raise ToolError(
                 "conflict_state",
-                f"Lens does not list '{name}' as an orphan on cluster {cluster_id}; nothing was deleted.",
+                f"Lens does not list '{name}' as an orphan on cluster {cluster_id}; nothing was cleaned.",
                 field="namespaces",
                 hint="Call orphan_resource_list for the current candidates.",
             )
@@ -53,7 +53,7 @@ async def delete_orphans(ctx: ToolContext, cluster_id: str, namespaces: list[tup
             raise ToolError(
                 "conflict_state",
                 f"'{name}' cannot be confirmed: its created_at is missing or differs from the one given, so it may be "
-                "a newer namespace reusing the name; nothing was deleted.",
+                "a newer namespace reusing the name; nothing was cleaned.",
                 field="namespaces",
                 hint="Re-read the candidates and pass the exact created_at.",
             )

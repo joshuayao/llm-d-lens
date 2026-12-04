@@ -128,6 +128,41 @@ test('buildPlan fills backend defaults for empty and disabled state', () => {
     assert.deepEqual(plan.spec, {});
 });
 
+test('buildPlan emits the unified lens namespace for every namespaced component', () => {
+    const plan = buildPlan({
+        lensNamespace: 'my-lens',
+        gateway: { provider: 'istio', namespace: 'old-gateway', name: 'lens-gateway' },
+        storage: {
+            kind: 'local-disk',
+            namespace: 'old-storage',
+            namespaceMode: 'existing',
+            capacity: '10Gi',
+            hostPath: '/data',
+        },
+        hfTokenSecret: {
+            tokenSource: 'create-secret',
+            secretName: 'hf-token',
+            secretNamespace: 'old-secret',
+            secretNamespaceMode: 'existing',
+        },
+        stack: {
+            imagePrepullEnabled: true,
+            images: ['ghcr.io/example/router:v1'],
+            imagesNamespace: 'old-images',
+        },
+        monitoring: { enabled: true, mode: 'managed', namespace: 'old-monitoring' },
+    });
+    assert.equal(plan.lensNamespace, 'my-lens');
+    assert.equal(plan.gateway.namespace, 'my-lens');
+    assert.equal(plan.gateway.namespaceMode, 'create');
+    assert.equal(plan.storage.namespace, 'my-lens');
+    assert.equal(plan.storage.namespaceMode, 'create');
+    assert.equal(plan.hfTokenSecret.secretNamespace, 'my-lens');
+    assert.equal(plan.hfTokenSecret.secretNamespaceMode, 'create');
+    assert.equal(plan.stack.imagesNamespace, 'my-lens');
+    assert.equal(plan.monitoring.namespace, 'my-lens');
+});
+
 test('buildPlan accepts grouped and flat handoff namespace fields', () => {
     assert.deepEqual(buildPlan({ handoff: { namespace: 'lens-edit' } }).handoff, { namespace: 'lens-edit' });
     assert.deepEqual(buildPlan({ handoffNamespace: 'team-ns' }).handoff, { namespace: 'team-ns' });

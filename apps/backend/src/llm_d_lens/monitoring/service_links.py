@@ -262,7 +262,11 @@ def _load_cluster_plan_preserving_monitoring(cluster: Any) -> tuple[Any, str | N
 
     raw = ClusterDao().get_provisioning_plan(cluster.id)
     try:
-        monitoring = normalize_monitoring_plan(raw.get("monitoring") if isinstance(raw, Mapping) else None)
+        monitoring = normalize_monitoring_plan(
+            raw.get("monitoring") if isinstance(raw, Mapping) else None,
+            cluster_id=cluster.id,
+            lens_namespace=getattr(cluster, "lens_namespace", None),
+        )
     except PlanValidationError:
         monitoring = MonitoringPlan()
     plan = ProvisioningPlan(
@@ -430,14 +434,20 @@ def sync_cluster_monitoring_namespace(cluster_id: str | None, namespace: str) ->
         return False
 
     plan, _plan_hash = _load_cluster_plan_preserving_monitoring(cluster)
+    cluster_lens_namespace = str(getattr(cluster, "lens_namespace", "") or "").strip()
+    target_namespace = cluster_lens_namespace or cleaned
     current_ns = str(getattr(plan.monitoring, "namespace", "") or "").strip()
-    if current_ns == cleaned:
+    if current_ns == target_namespace:
         return False
 
     payload = plan.monitoring.model_dump(mode="json", by_alias=True)
-    payload["namespace"] = cleaned
+    payload["namespace"] = target_namespace
     try:
-        normalized = normalize_monitoring_plan(payload)
+        normalized = normalize_monitoring_plan(
+            payload,
+            cluster_id=cluster_id,
+            lens_namespace=cluster_lens_namespace or None,
+        )
         registry.update_cluster_monitoring(
             cluster_id,
             normalized.model_dump(mode="json", by_alias=True),

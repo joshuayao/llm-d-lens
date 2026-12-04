@@ -18,9 +18,11 @@ import asyncio
 import base64
 import hashlib
 import json
+import logging
 import re
 import time
 from collections.abc import Iterable, Mapping, Sequence
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
@@ -61,6 +63,7 @@ __all__ = [
     "evaluate_operations",
     "probe_live_monitoring_satisfaction",
     "promote_admin_dependencies",
+    "storage_operator_check_rules",
     "storage_operator_role_binding_manifest",
     "storage_operator_role_manifest",
     "validate_operation_split",
@@ -72,6 +75,7 @@ CHUNK_SIZE = 50
 TOTAL_BUDGET_SECONDS = 60.0
 #: In-process report cache TTL.
 CACHE_TTL_SECONDS = 60.0
+logger = logging.getLogger(__name__)
 #: A non-resource review key starts with this marker so it cannot collide with
 #: a resource key.
 _NON_RESOURCE = "nonresource"
@@ -585,55 +589,93 @@ async def check_storage_pvc_namespaces(
     )
 
 
+@dataclass(frozen=True)
+class _StorageOperatorGrant:
+    """One least-privilege storage-operator permission.
+
+    ``resource_names`` narrows the verbs to the fixed model-cache token Secret
+    name. ``create`` is deliberately left unrestricted because Kubernetes RBAC
+    cannot scope a create request by object name; ``kubectl apply`` needs it
+    only when ``llm-d-hf-token`` does not exist yet.
+    """
+
+    api_group: str
+    resource: str
+    verbs: tuple[str, ...]
+    subresource: str | None = None
+    resource_names: tuple[str, ...] = ()
+
+
 STORAGE_OPERATOR_ROLE_NAME = "lens-storage-operator"
+#: The fixed Secret model-cache Jobs materialize in their own namespace. Keep
+#: this in sync with ``cluster/capabilities.py::MODEL_CACHE_TOKEN_SECRET``.
+_STORAGE_TOKEN_SECRET = "llm-d-hf-token"  # noqa: S105 - Kubernetes Secret name, not a credential
 _SA_PREFIX = "system:serviceaccount:"
 _DNS1123_LABEL_RE = re.compile(r"^[a-z0-9]([-a-z0-9]*[a-z0-9])?\Z")
 _SUBJECT_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:@/-]{0,252}\Z")
 
-_STORAGE_OPERATOR_VERBS: tuple[str, ...] = (
-    "get",
-    "list",
-    "watch",
-    "create",
-    "update",
-    "patch",
-    "delete",
-)
-
-_STORAGE_OPERATOR_ROLE_RULES: tuple[tuple[tuple[str, ...], tuple[str, ...], tuple[str, ...]], ...] = (
-    (
-        ("",),
-        (
-            "persistentvolumeclaims",
-            "pods",
-            "pods/log",
-            "secrets",
-            "configmaps",
-            "events",
-            "serviceaccounts",
-        ),
-        _STORAGE_OPERATOR_VERBS,
-    ),
-    (
-        ("batch",),
-        ("jobs",),
-        _STORAGE_OPERATOR_VERBS,
+#: Derived from what storage + model-cache code actually does in the lens
+#: namespace. Sources: storage/service.py::create_volume_objects,
+#: _probe_k8s_pvc_and_pv, _delete_namespaced_volume_objects,
+#: delete_volume_objects; model_cache/jobs.py::_apply_job,
+#: delete_jobs_for_volume, delete_jobs_for_entry, poll_progress, tail_logs,
+#: scan_existing_models, _ensure_token_secret.
+_STORAGE_OPERATOR_GRANTS: tuple[_StorageOperatorGrant, ...] = (
+    _StorageOperatorGrant("", "persistentvolumeclaims", ("get", "list", "create", "patch", "delete")),
+    _StorageOperatorGrant("", "pods", ("get", "list")),
+    _StorageOperatorGrant("", "pods", ("get",), subresource="log"),
+    # ``kubectl apply`` after ``_apply_job`` deletes/recreates Jobs.
+    _StorageOperatorGrant("batch", "jobs", ("get", "list", "create", "patch", "delete")),
+    # Creating the fixed token Secret cannot be name-scoped in RBAC.
+    _StorageOperatorGrant("", "secrets", ("create",)),
+    # Reading/updating an existing token Secret can be name-scoped.
+    _StorageOperatorGrant(
+        "",
+        "secrets",
+        ("get", "update", "patch"),
+        resource_names=(_STORAGE_TOKEN_SECRET,),
     ),
 )
 
-_STORAGE_OPERATOR_CHECK_RULES: tuple[CheckRule, ...] = (
-    *(
-        CheckRule(verb=verb, api_group="", resource="persistentvolumeclaims", scope="namespace")
-        for verb in ("get", "list", "create", "patch", "delete")
-    ),
-    *(CheckRule(verb=verb, api_group="batch", resource="jobs", scope="namespace") for verb in _STORAGE_OPERATOR_VERBS),
-    *(CheckRule(verb=verb, api_group="", resource="pods", scope="namespace") for verb in ("get", "list", "watch")),
-    CheckRule(verb="get", api_group="", resource="pods", scope="namespace", subresource="log"),
-    *(
-        CheckRule(verb=verb, api_group="", resource="secrets", scope="namespace")
-        for verb in ("get", "create", "update", "patch", "delete")
-    ),
+
+def _storage_operator_role_rules() -> list[dict[str, Any]]:
+    """Collapse the grant specification into Kubernetes RBAC rules."""
+    grouped: dict[tuple[str, tuple[str, ...], tuple[str, ...]], set[str]] = {}
+    for grant in _STORAGE_OPERATOR_GRANTS:
+        resource = f"{grant.resource}/{grant.subresource}" if grant.subresource else grant.resource
+        grouped.setdefault((grant.api_group, grant.verbs, grant.resource_names), set()).add(resource)
+    rules: list[dict[str, Any]] = []
+    for (api_group, verbs, resource_names), resources in sorted(grouped.items()):
+        rule: dict[str, Any] = {
+            "apiGroups": [api_group],
+            "resources": sorted(resources),
+            "verbs": list(verbs),
+        }
+        if resource_names:
+            rule["resourceNames"] = list(resource_names)
+        rules.append(rule)
+    return rules
+
+
+_STORAGE_OPERATOR_ROLE_RULES: tuple[dict[str, Any], ...] = tuple(_storage_operator_role_rules())
+
+_STORAGE_OPERATOR_CHECK_RULES: tuple[CheckRule, ...] = tuple(
+    CheckRule(
+        verb=verb,
+        api_group=grant.api_group,
+        resource=grant.resource,
+        subresource=grant.subresource,
+        scope="namespace",
+        name=(grant.resource_names[0] if len(grant.resource_names) == 1 else None),
+    )
+    for grant in _STORAGE_OPERATOR_GRANTS
+    for verb in grant.verbs
 )
+
+
+def storage_operator_check_rules(namespace: str) -> tuple[CheckRule, ...]:
+    """Storage-operator checks scoped to ``namespace`` (the Role's source of truth)."""
+    return tuple(replace(rule, namespace=namespace) for rule in _STORAGE_OPERATOR_CHECK_RULES)
 
 
 def _is_valid_dns1123_label(value: Any) -> bool:
@@ -651,11 +693,16 @@ def _storage_operator_role_grants(
     resource: str,
     subresource: str | None,
     verb: str,
+    name: str | None = None,
 ) -> bool:
     target_resource = f"{resource}/{subresource}" if subresource else resource
-    for api_groups, resources, verbs in _STORAGE_OPERATOR_ROLE_RULES:
-        if api_group in api_groups and target_resource in resources and verb in verbs:
-            return True
+    for grant in _STORAGE_OPERATOR_GRANTS:
+        grant_resource = f"{grant.resource}/{grant.subresource}" if grant.subresource else grant.resource
+        if grant.api_group != api_group or grant_resource != target_resource or verb not in grant.verbs:
+            continue
+        if grant.resource_names and name not in grant.resource_names:
+            continue
+        return True
     return False
 
 
@@ -921,22 +968,17 @@ def storage_operator_role_manifest(namespace: str) -> dict[str, Any]:
             "namespace": validated_ns,
             "labels": {"app.kubernetes.io/managed-by": "lens"},
         },
-        "rules": [
-            {
-                "apiGroups": list(api_groups),
-                "resources": list(resources),
-                "verbs": list(verbs),
-            }
-            for api_groups, resources, verbs in _STORAGE_OPERATOR_ROLE_RULES
-        ],
+        "rules": [dict(rule) for rule in _STORAGE_OPERATOR_ROLE_RULES],
     }
 
 
-def storage_operator_role_binding_manifest(
+def _role_binding_manifest(
     namespace: str,
     identity: Mapping[str, Any] | None,
+    *,
+    role_name: str,
 ) -> dict[str, Any] | None:
-    """Build the per-namespace ``RoleBinding/lens-storage-operator`` manifest, or ``None`` if unknown."""
+    """Build a RoleBinding for one detected kubeconfig subject, or ``None``."""
     validated_ns = _require_dns1123_label(namespace, "namespace")
     if identity is None or not isinstance(identity, Mapping):
         return None
@@ -972,17 +1014,123 @@ def storage_operator_role_binding_manifest(
         "apiVersion": "rbac.authorization.k8s.io/v1",
         "kind": "RoleBinding",
         "metadata": {
-            "name": STORAGE_OPERATOR_ROLE_NAME,
+            "name": role_name,
             "namespace": validated_ns,
             "labels": {"app.kubernetes.io/managed-by": "lens"},
         },
         "roleRef": {
             "apiGroup": "rbac.authorization.k8s.io",
             "kind": "Role",
-            "name": STORAGE_OPERATOR_ROLE_NAME,
+            "name": role_name,
         },
         "subjects": [subject_entry],
     }
+
+
+def storage_operator_role_binding_manifest(
+    namespace: str,
+    identity: Mapping[str, Any] | None,
+) -> dict[str, Any] | None:
+    """Build the per-namespace ``RoleBinding/lens-storage-operator`` manifest, or ``None`` if unknown."""
+    return _role_binding_manifest(namespace, identity, role_name=STORAGE_OPERATOR_ROLE_NAME)
+
+
+LENS_NAMESPACE_OPERATOR_ROLE_NAME = "lens-namespace-operator"
+
+
+#: RBAC ``resourceNames`` narrows these verbs; ``create``/``list``/``watch``
+#: cannot be name-scoped (a create names the object in the request, and list/
+#: watch select whole collections).
+_NAME_SCOPED_VERBS = frozenset({"get", "update", "patch", "delete"})
+
+
+def namespace_operator_role_manifest(
+    namespace: str,
+    checks: Sequence[CheckRule],
+) -> dict[str, Any]:
+    """Build a namespaced Role covering exactly the supplied plan checks.
+
+    Named checks (for example ``get``/``patch`` on one HF token Secret) are
+    emitted as ``resourceNames`` rules. The same verb is left unscoped when
+    any check for it is unnamed or the verb cannot be name-scoped, so the Role
+    never grants broader access than the plan checks require.
+    """
+    validated_ns = _require_dns1123_label(namespace, "namespace")
+    named: dict[tuple[str, str, str], set[str]] = {}
+    unscoped: set[tuple[str, str, str]] = set()
+    for check in checks:
+        if check.scope != "namespace":
+            continue
+        resource = check.resource
+        if check.subresource:
+            resource = f"{resource}/{check.subresource}"
+        key = (check.api_group, resource, check.verb)
+        if check.name:
+            named.setdefault(key, set()).add(check.name)
+        else:
+            unscoped.add(key)
+    rules: list[dict[str, Any]] = []
+    for key in sorted(set(named) | unscoped):
+        api_group, resource, verb = key
+        rule: dict[str, Any] = {
+            "apiGroups": [api_group],
+            "resources": [resource],
+            "verbs": [verb],
+        }
+        if key not in unscoped and verb in _NAME_SCOPED_VERBS and named[key]:
+            rule["resourceNames"] = sorted(named[key])
+        rules.append(rule)
+    return {
+        "apiVersion": "rbac.authorization.k8s.io/v1",
+        "kind": "Role",
+        "metadata": {
+            "name": LENS_NAMESPACE_OPERATOR_ROLE_NAME,
+            "namespace": validated_ns,
+            "labels": {"app.kubernetes.io/managed-by": "lens"},
+        },
+        "rules": rules,
+    }
+
+
+def namespace_operator_role_binding_manifest(
+    namespace: str,
+    identity: Mapping[str, Any] | None,
+    *,
+    role_name: str = LENS_NAMESPACE_OPERATOR_ROLE_NAME,
+) -> dict[str, Any] | None:
+    """Build the RoleBinding for a detected kubeconfig subject, or ``None`` if unknown."""
+    return _role_binding_manifest(namespace, identity, role_name=role_name)
+
+
+async def check_namespace_operator_permissions(
+    cluster_id: str,
+    namespace: str,
+    checks: Sequence[CheckRule],
+    *,
+    kubeconfig_path: str | None = None,
+    runner: Any | None = None,
+    timeout_seconds: float = 10.0,
+) -> bool:
+    """Return ``True`` iff every supplied namespaced check passes in ``namespace``."""
+    _validate_egress(cluster_id, kubeconfig_path=kubeconfig_path, runner=runner)
+    if not _is_valid_dns1123_label(namespace):
+        return False
+    keys = [_resource_key(rule, namespace) for rule in checks if rule.scope == "namespace"]
+    if not keys:
+        return True
+    try:
+        active_runner = runner if runner is not None else _default_runner(cluster_id)
+        answers = await _run_checks(
+            keys,
+            runner=active_runner,
+            kubeconfig_path=kubeconfig_path,
+            deadline=time.monotonic() + timeout_seconds,
+        )
+    except (CapabilityCheckUnavailable, EgressBlockedError):
+        raise
+    except Exception as exc:
+        raise CapabilityCheckUnavailable(f"Namespace operator permission check failed: {exc}") from exc
+    return all(answers.get(key) is True for key in keys)
 
 
 class OperationReport(BaseModel):
@@ -1162,6 +1310,58 @@ async def _read_marker(
     }
     if monitoring_marker:
         marker["monitoring"] = monitoring_marker
+    from .component_detection import (  # noqa: PLC0415
+        merge_created_crds,
+        merge_namespace_ownership,
+        read_marker_components,
+        read_marker_created_crds,
+        read_marker_namespaces,
+    )
+
+    components = read_marker_components(data)
+    created_crds = read_marker_created_crds(data)
+    namespaces = read_marker_namespaces(data)
+    if components or created_crds or namespaces:
+        if components:
+            marker["components"] = components
+        if created_crds:
+            marker["createdCrds"] = created_crds
+        if namespaces:
+            marker["namespaces"] = namespaces
+        try:
+            from llm_d_lens.db.dao.cluster import ClusterDao  # noqa: PLC0415
+
+            dao = ClusterDao()
+
+            def _persist(stored: dict[str, Any]) -> dict[str, Any]:
+                authoritative = stored.get("authoritative")
+                authoritative = dict(authoritative) if isinstance(authoritative, Mapping) else {}
+                for key, entry in components.items():
+                    # Only healthy/installed marker states are authoritative; error
+                    # or absent states must be re-detected before they block a user.
+                    state = str(entry.get("state") or "installed")
+                    if state not in {"running", "skipped-existing", "installed"}:
+                        continue
+                    previous = authoritative.get(key) if isinstance(authoritative.get(key), Mapping) else {}
+                    merged = {
+                        **previous,
+                        "namespace": entry.get("namespace"),
+                        "version": entry.get("version"),
+                        "requiredVersion": entry.get("requiredVersion"),
+                        "controllerNamespace": entry.get("controllerNamespace") or previous.get("controllerNamespace"),
+                        "state": state,
+                        "source": "admin",
+                        "updatedAt": datetime.now(UTC).isoformat(),
+                    }
+                    authoritative[key] = merged
+                updated = dict(stored)
+                updated["authoritative"] = authoritative
+                updated = merge_created_crds(updated, created_crds)
+                return merge_namespace_ownership(updated, namespaces)
+
+            dao.mutate_component_detections(cluster_id, _persist)
+        except Exception:  # noqa: BLE001 - caching marker results must not fail the status read
+            logger.warning("Could not cache component detections for cluster %s", cluster_id, exc_info=True)
     return marker
 
 
@@ -1617,9 +1817,9 @@ async def evaluate_operations(
             remaining_keys: list[tuple[str, ...]] = []
             for key in denied_keys_by_id.get(op_id, []):
                 if key[0] == _RESOURCE:
-                    _, verb, api_group, resource, subresource, namespace, _name = key
+                    _, verb, api_group, resource, subresource, namespace, name = key
                     if namespace == storage_ns and _storage_operator_role_grants(
-                        api_group, resource, subresource, verb
+                        api_group, resource, subresource, verb, name
                     ):
                         continue
                 remaining_keys.append(key)

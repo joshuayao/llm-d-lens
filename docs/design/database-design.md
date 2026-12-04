@@ -262,11 +262,35 @@ Corresponds to `llm_d_lens.cluster.registry.Cluster` (actual implemented fields,
 | `llm_d_lensmark_ref` | String(128) | NULL |  |  | - | `llm_d_lensmark_ref` |
 | `llm_d_repo_path` | Text | NULL |  |  | - | `llm_d_repo_path` |
 | `llm_d_lensmark_repo_path` | Text | NULL |  |  | - | `llm_d_lensmark_repo_path` |
+| `lens_namespace` | String(63) | NULL |  |  | - | The unified namespace that holds every namespaced Lens component; defaults to `lens-system-<short id>` for new plans (migration `d4f9b2e6a8c1`) |
+| `component_detections` | JSON/JSONB | NULL |  |  | - | Detection cache, durable component locations, `crdsCreated` ownership proof, namespace creation proof, and per-run install decisions (migration `d4f9b2e6a8c1`) |
 | `created_at` | DateTime(timezone=True) | NOT NULL |  |  | `func.now()` |  |
 | `updated_at` | DateTime(timezone=True) | NOT NULL |  |  | `func.now()` | `onupdate=func.now()` |
 | `version_id` | Integer | NOT NULL |  |  | `1` | Optimistic-lock version number (SQLAlchemy `version_id_col`); see §6.7 for the concurrent dirty-write prevention mechanism |
 
 Unique constraint: `uq_clusters_name(name)`. This is the root table and has no foreign keys to other tables; it is referenced by the 10 relationship lines in the diagram in §5.1 (plus the newly added `simulation_tasks.endpoint_cluster_id`).
+
+##### 5.4.1a `deployment_namespaces`
+
+**Function**: per-cluster cache of the deployment namespace pool. The
+Kubernetes Lease `lens-namespace-claim` inside each `lens-deploy-NN` namespace is
+the source of truth for locking; these rows record the last observed state and
+the Lens deployment draft that holds the claim. The table is additive
+(migration `c3e8a1f5b7d2`) and cascades with its cluster.
+
+| Column name | SQLAlchemy type | Nullable | PK | FK | Default | Description |
+|---|---|---|---|---|---|---|
+| `cluster_id` | String(8) | NOT NULL | ✅ | `clusters.id` **CASCADE** | - | Owning cluster registration |
+| `namespace` | String(63) | NOT NULL | ✅ | - | - | Canonical `lens-deploy-NN` name |
+| `number` | Integer | NOT NULL |  |  | - | Numeric part of `namespace` |
+| `state` | String(32) | NOT NULL |  |  | - | `available`, `locked`, `occupied`, `pending_authorization`, or `unavailable`; indexed |
+| `exists` | Boolean | NOT NULL |  |  | `True` | Whether the namespace exists in the cluster |
+| `holder_draft_id` | String(64) | NULL |  |  | - | Deployment draft id recorded from the Lease holder |
+| `owner_user_id` | String(36) | NULL |  | `users.id` **SET NULL** | - | Owner of the claim; clears when the user is removed |
+| `detail` | Text | NULL |  |  | - | Why the namespace is unavailable or pending |
+| `updated_at` | DateTime(timezone=True) | NOT NULL |  |  | - | Last successful observation |
+
+Primary key: `(cluster_id, namespace)`. Index: `(state)`.
 
 ##### 5.4.2 `storage_volumes`
 
@@ -1227,10 +1251,11 @@ worker failures retain a stack trace in the backend log.
 
 ### 7. Persisted domain records
 
-Core tables cover clusters, storage volumes, model-cache entries, external
-providers, configuration artifacts, deployment batches/jobs/evidence, evaluation
-runs/workflows/cases, Agentic benchmark records, monitoring operations and
-Simulation tasks. Their field mappings are listed in §5.4.
+Core tables cover clusters, the deployment namespace pool, storage volumes,
+model-cache entries, external providers, configuration artifacts, deployment
+batches/jobs/evidence, evaluation runs/workflows/cases, Agentic benchmark
+records, monitoring operations and Simulation tasks. Their field mappings are
+listed in §5.4.
 
 Authentication, model-service and other domain extensions use the same DAO and
 transaction boundary. Their exact tables live in

@@ -63,7 +63,13 @@ class FakeRunner:
             return _result(argv, json.dumps({"items": self.daemonsets}))
         if command.startswith("kubectl get nodes"):
             return _result(argv, json.dumps({"items": self.gpu_labelled_nodes}))
-        if command.startswith("kubectl apply -k") or command.startswith("helm upgrade --install"):
+        if command.startswith("kubectl apply -k"):
+            from pathlib import Path as _Path
+
+            overlay = _Path(argv[-1]) / "kustomization.yaml"
+            self.applied.append(overlay.read_text() if overlay.exists() else command)
+            return _result(argv, "applied")
+        if command.startswith("helm upgrade --install"):
             self.applied.append(command)
             return _result(argv, "applied")
         return _result(argv, returncode=1, stderr=f"unexpected command: {command}")
@@ -121,9 +127,11 @@ async def test_install_dra_applies_nfd_then_dra_manifest(monkeypatch):
     assert response.applied is True
     assert len(runner.applied) == 3
     assert "deployments/nfd?ref=" in runner.applied[0]
+    assert "namespace: lens-system" in runner.applied[0]
     assert "node-feature-rules" in runner.applied[1]
     assert "helm upgrade --install intel-gpu-resource-driver" in runner.applied[2]
     assert "--version 0.11.0" in runner.applied[2]
+    assert "--namespace lens-system" in runner.applied[2]
 
 
 @pytest.mark.asyncio
@@ -148,8 +156,10 @@ async def test_install_plugin_applies_three_manifests_in_order(monkeypatch):
     assert response.applied is True
     assert len(runner.applied) == 3
     assert "deployments/nfd?ref=" in runner.applied[0]
+    assert "namespace: lens-system" in runner.applied[0]
     assert "node-feature-rules" in runner.applied[1]
     assert "gpu_plugin/overlays/nfd_labeled_nodes" in runner.applied[2]
+    assert "namespace: lens-system" in runner.applied[2]
 
 
 @pytest.mark.asyncio
@@ -284,7 +294,7 @@ async def test_install_dra_recovers_pending_helm_release_and_passes_cleanup_on_f
         "intel-gpu-resource-driver",
         "1",
         "--namespace",
-        "intel-gpu-resource-driver",
+        "lens-system",
         "--cleanup-on-fail",
     ]
     assert "--cleanup-on-fail" in rb_runner.commands[up_idx]

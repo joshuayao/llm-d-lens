@@ -158,7 +158,7 @@ test('candidate bridge resolves sourceNamespace from localDisk, nfs, or default 
         entry,
         { id: 'v-default', localDisk: { hostPath: '/models' } },
     );
-    assert.equal(fallbackDraft.sourceNamespace, 'llm-d-bench-storage');
+    assert.equal(fallbackDraft.sourceNamespace, 'lens-system');
 });
 
 test('explicitly disabled tool calling becomes a disabling source flag', () => {

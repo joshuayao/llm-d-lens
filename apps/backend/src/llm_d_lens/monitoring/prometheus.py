@@ -401,6 +401,7 @@ def _update_cluster_monitoring_metadata(
     updater = getattr(registry, "update_cluster_monitoring", None)
     if updater is None:
         return
+    cluster = registry.get_cluster(cluster_id)
 
     existing_monitoring: dict[str, Any] = {}
     try:
@@ -482,7 +483,11 @@ def _update_cluster_monitoring_metadata(
     payload["autoDiscovered"] = sorted(auto_discovered)
 
     try:
-        normalized_payload = normalize_monitoring_plan(payload).model_dump(mode="json", by_alias=True)
+        normalized_payload = normalize_monitoring_plan(
+            payload,
+            cluster_id=cluster_id,
+            lens_namespace=cluster.lens_namespace if cluster is not None else None,
+        ).model_dump(mode="json", by_alias=True)
     except (ValueError, ValidationError):
         logger.warning("Refusing to persist invalid monitoring plan for cluster %s", cluster_id, exc_info=True)
         return

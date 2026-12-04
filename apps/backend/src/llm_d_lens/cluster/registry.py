@@ -24,7 +24,6 @@ from __future__ import annotations
 import asyncio
 import base64
 import contextlib
-import hashlib
 import ipaddress
 import json
 import logging
@@ -350,16 +349,18 @@ def gateway_lock(cluster_id: str) -> asyncio.Lock:
 
 
 def gateway_namespace_for(cluster_id: str, namespace: str | None = None) -> str:
-    """Scope a Gateway namespace prefix to a stable Lens cluster-registration ID."""
+    """Return the unified lens namespace used by the shared Gateway and data plane."""
     if not cluster_id:
         raise ValueError("cluster id is required for Gateway namespace isolation")
-    suffix = (
-        cluster_id if re.fullmatch(r"[0-9a-f]{8}", cluster_id) else hashlib.sha256(cluster_id.encode()).hexdigest()[:8]
-    )
-    prefix = namespace or "lens-gateway"
-    if prefix.endswith(f"-{suffix}"):
-        return prefix
-    return f"{prefix[:54].rstrip('-')}-{suffix}"
+    cluster = get_cluster(cluster_id)
+    lens_namespace = getattr(cluster, "lens_namespace", None) if cluster is not None else None
+    if lens_namespace:
+        return lens_namespace
+    if namespace:
+        return namespace
+    from llm_d_lens.cluster.plan import default_lens_namespace  # noqa: PLC0415 - avoid an import cycle
+
+    return default_lens_namespace(cluster_id)
 
 
 @dataclass(frozen=True)
@@ -399,6 +400,8 @@ class Cluster:
     # step): one shared Gateway installed at cluster creation, provider selectable
     # (istio/gke/agentgateway/envoy-ai-gateway). See
     # docs/design/model-service-design.md#lens-model-service-design-per-cluster-native-llm-d section 5.
+    #: One namespace that holds every namespaced Lens component for this cluster.
+    lens_namespace: str | None = None
     gateway_provider: str | None = None
     gateway_namespace: str | None = None
     gateway_name: str | None = None
@@ -432,7 +435,12 @@ class Cluster:
     grafana_node_port: int | None = None
 
     def __post_init__(self) -> None:
-        object.__setattr__(self, "gateway_namespace", gateway_namespace_for(self.id, self.gateway_namespace))
+        # One user-chosen, cluster-global namespace for every Lens component.
+        if not self.lens_namespace:
+            from llm_d_lens.cluster.plan import default_lens_namespace  # noqa: PLC0415 - avoid an import cycle
+
+            object.__setattr__(self, "lens_namespace", default_lens_namespace(self.id))
+        object.__setattr__(self, "gateway_namespace", self.lens_namespace)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -456,6 +464,7 @@ class Cluster:
                 else None
             ),
             "draft": self.draft,
+            "lensNamespace": self.lens_namespace,
             "gatewayProvider": self.gateway_provider,
             "gatewayNamespace": self.gateway_namespace,
             "gatewayName": self.gateway_name,
@@ -522,6 +531,7 @@ class Cluster:
                 else None
             ),
             draft=bool(data.get("draft", False)),
+            lens_namespace=str(data.get("lensNamespace")) if data.get("lensNamespace") else None,
             gateway_provider=str(data.get("gatewayProvider")) if data.get("gatewayProvider") else None,
             gateway_namespace=str(data.get("gatewayNamespace")) if data.get("gatewayNamespace") else None,
             gateway_name=str(data.get("gatewayName")) if data.get("gatewayName") else None,
@@ -647,6 +657,7 @@ def create_cluster(
     gie_version: str | None = None,
     ipp_version: str | None = None,
     vllm_image: str | None = None,
+    lens_namespace: str | None = None,
     draft: bool = False,
     owner_user_id: str | None = None,
 ) -> Cluster:
@@ -672,6 +683,7 @@ def create_cluster(
         gie_version=gie_version,
         ipp_version=ipp_version,
         vllm_image=vllm_image,
+        lens_namespace=lens_namespace,
         draft=draft,
         owner_user_id=owner_user_id,
     )
@@ -1157,7 +1169,9 @@ def persist_discovered_monitoring_endpoints(
             "host": resolved_host,
             "installAcceleratorExporters": monitoring.install_accelerator_exporters,
             "autoDiscovered": sorted(auto_discovered),
-        }
+        },
+        cluster_id=cluster.id,
+        lens_namespace=cluster.lens_namespace,
     )
     monitoring_payload = normalized.model_dump(mode="json", by_alias=True)
     updated = _dao().update_monitoring_plan(
@@ -1389,8 +1403,12 @@ def delete_draft_hf_token(cluster_id: str) -> None:
 
 
 def delete_cluster(cluster_id: str) -> bool:
-    """Remove a cluster's DB row and any materialized kubeconfig cache file."""
-    removed = _dao().delete(cluster_id)
+    """Remove a cluster row, its cluster-scoped model-service state, and cached files.
+
+    The DB changes commit together; the kubeconfig cache file and draft HF token
+    are removed only after that commit succeeds.
+    """
+    removed = bool(_dao().delete_with_model_service_state(cluster_id)["cluster"])
     (_kubeconfig_cache_directory() / f"{cluster_id}.kubeconfig").unlink(missing_ok=True)
     delete_draft_hf_token(cluster_id)
     return removed

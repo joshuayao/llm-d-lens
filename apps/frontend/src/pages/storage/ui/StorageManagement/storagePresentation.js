@@ -129,8 +129,8 @@ export function volumeTitle(item) {
 }
 
 export function volumeNamespace(item) {
-    if (!item) return 'llm-d-bench-storage';
-    return item.dynamicPvc?.namespace || item.localDisk?.namespace || item.nfs?.namespace || 'llm-d-bench-storage';
+    if (!item) return '—';
+    return item.namespace || item.dynamicPvc?.namespace || item.localDisk?.namespace || item.nfs?.namespace || '—';
 }
 
 export function shortId(id) {

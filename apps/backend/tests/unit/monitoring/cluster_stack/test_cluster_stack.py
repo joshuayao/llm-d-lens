@@ -1209,7 +1209,12 @@ async def test_cluster_stack_service_non_admin_links_preflight_script_and_rechec
     assert exc_info.value.code == "INSUFFICIENT_PERMISSIONS"
 
     # 3. _load_cluster_plan_preserving_monitoring + get_admin_script + marker persistence
-    fake_cluster = SimpleNamespace(id="abcd1234", gateway_public_url="https://gw.local", gateway_port=30080)
+    fake_cluster = SimpleNamespace(
+        id="abcd1234",
+        gateway_public_url="https://gw.local",
+        gateway_port=30080,
+        lens_namespace="my-lens",
+    )
     monkeypatch.setattr(cluster_registry, "get_cluster", lambda cid: fake_cluster if cid == "abcd1234" else None)
     monkeypatch.setattr(cluster_registry, "cluster_kubeconfig_namespace", lambda _cid: "team-a")
     monkeypatch.setattr(guard, "load_plan", lambda _cid: None)
@@ -1228,7 +1233,7 @@ async def test_cluster_stack_service_non_admin_links_preflight_script_and_rechec
 
     script_resp = await stack_service.get_admin_script(cluster_id="abcd1234")
     _assert_bash_syntax(script_resp.script)
-    assert script_resp.namespace == "obs-mon"
+    assert script_resp.namespace == "my-lens"
     assert script_resp.marker_namespace == "team-a"
     assert script_resp.marker_name == "lens-monitoring-handoff-abcd1234"
 
@@ -1263,7 +1268,7 @@ async def test_cluster_stack_service_non_admin_links_preflight_script_and_rechec
 
     marker = await read_and_persist_monitoring_marker("abcd1234", runner=MarkerRunner())
     assert marker is not None and marker["persisted"] is True
-    assert persisted_calls == [("abcd1234", "obs-mon", 31900, 31300, "10.20.30.40")]
+    assert persisted_calls == [("abcd1234", "my-lens", 31900, 31300, "10.20.30.40")]
 
     # Equal NodePorts are rejected cleanly
     persisted_calls.clear()
@@ -1286,7 +1291,7 @@ async def test_cluster_stack_service_non_admin_links_preflight_script_and_rechec
 
     marker_eq = await read_and_persist_monitoring_marker("abcd1234", runner=EqualPortRunner())
     assert marker_eq is not None
-    assert persisted_calls == [("abcd1234", "obs-mon", None, None, "10.20.30.40")]
+    assert persisted_calls == [("abcd1234", "my-lens", None, None, "10.20.30.40")]
 
     # 4. recheck_cluster_stack invalidates caches, reads marker, returns ClusterStackRecheckResponse
     async def fake_read_marker(_cid):
@@ -1709,7 +1714,12 @@ async def test_cluster_stack_custom_monitoring_namespace_resolution_and_registry
         "installAcceleratorExporters": True,
         "autoDiscovered": ["prometheusUrl", "grafanaUrl"],
     }
-    fake_cluster = SimpleNamespace(id="2790b2ae", gateway_public_url=None, gateway_port=None)
+    fake_cluster = SimpleNamespace(
+        id="2790b2ae",
+        gateway_public_url=None,
+        gateway_port=None,
+        lens_namespace="my-lens",
+    )
     monkeypatch.setattr(cluster_registry, "get_cluster", lambda cid: fake_cluster if cid == "2790b2ae" else None)
     monkeypatch.setattr(guard, "load_plan", lambda _cid: None)
     monkeypatch.setattr(ClusterDao, "get_provisioning_plan", lambda _self, _cid: {"monitoring": dict(current_mon_plan)})
@@ -1831,16 +1841,14 @@ async def test_cluster_stack_custom_monitoring_namespace_resolution_and_registry
         await captured_verifier["fn"]("custom-install-ns")
         assert updated_plans == []
 
-        # Ready verification syncs cluster.monitoring_namespace while preserving URLs
+        # Ready verification must not move the monitoring stack away from the
+        # unified Lens namespace; the loaded plan already resolves to my-lens.
         status_by_ns["custom-install-ns"] = "ready"
         await captured_verifier["fn"]("custom-install-ns")
-        assert len(updated_plans) == 1
-        assert updated_plans[0][0] == "2790b2ae"
-        assert updated_plans[0][1]["namespace"] == "custom-install-ns"
-        assert updated_plans[0][1]["prometheusUrl"] == "http://10.0.0.5:30900"
-        assert updated_plans[0][2] is False
+        assert updated_plans == []
 
-        # 4. Recheck on an absent custom namespace does NOT clobber; recheck on a ready custom namespace DOES sync
+        # 4. Recheck on an absent or differently named namespace does NOT clobber
+        # the unified Lens namespace.
         updated_plans.clear()
         status_by_ns["absent-other-ns"] = "absent"
         rc_absent = client.post(
@@ -1852,8 +1860,7 @@ async def test_cluster_stack_custom_monitoring_namespace_resolution_and_registry
         status_by_ns["ready-other-ns"] = "ready"
         rc_ready = client.post("/api/v1/monitoring/cluster-stack/recheck?cluster_id=2790b2ae&namespace=ready-other-ns")
         assert rc_ready.status_code == 200
-        assert len(updated_plans) == 1
-        assert updated_plans[0][1]["namespace"] == "ready-other-ns"
+        assert updated_plans == []
 
 
 @pytest.mark.asyncio
@@ -1891,7 +1898,12 @@ async def test_online_install_reinstall_preserves_nodeports_applies_rbac_and_upd
         "installAcceleratorExporters": True,
         "autoDiscovered": ["prometheusUrl", "grafanaUrl", "host"],
     }
-    fake_cluster = SimpleNamespace(id="c-reinstall", gateway_public_url=None, gateway_port=None)
+    fake_cluster = SimpleNamespace(
+        id="c-reinstall",
+        gateway_public_url=None,
+        gateway_port=None,
+        lens_namespace="my-lens",
+    )
     monkeypatch.setattr(cluster_registry, "get_cluster", lambda cid: fake_cluster if cid == "c-reinstall" else None)
     monkeypatch.setattr(guard, "load_plan", lambda _cid: None)
     monkeypatch.setattr(ClusterDao, "get_provisioning_plan", lambda _self, _cid: {"monitoring": dict(current_mon_plan)})
@@ -2100,23 +2112,6 @@ async def test_online_install_reinstall_preserves_nodeports_applies_rbac_and_upd
     assert updated_calls[0][1]["grafanaNodePort"] == 31301
     assert updated_calls[0][2] is False
 
-    # 3. Existing-mode cluster does NOT patch services or overwrite external URLs during verify_status
-    updated_calls.clear()
-    reconcile_runner.patch_commands.clear()
-    current_mon_plan.update(
-        {
-            "mode": "existing",
-            "namespace": "custom-obs-ns",
-            "prometheusUrl": "https://ext-prom.example.com",
-            "grafanaUrl": "https://ext-graf.example.com",
-            "prometheusNodePort": None,
-            "grafanaNodePort": None,
-        }
-    )
-    await stack_service.verify_status("custom-obs-ns", cluster_id="c-reinstall")
-    assert reconcile_runner.patch_commands == []
-    assert updated_calls == []
-
     # 4. Explicit user-configured monitoring.host is preserved (never overwritten by node InternalIP)
     #    and SSRF-blocked node IP is skipped in favor of next valid node IP.
     updated_calls.clear()
@@ -2161,7 +2156,7 @@ async def test_online_install_reinstall_preserves_nodeports_applies_rbac_and_upd
     monkeypatch.setattr(
         cluster_plan,
         "normalize_monitoring_plan",
-        lambda _p: (_ for _ in ()).throw(cluster_plan.PlanValidationError("invalid monitoring plan")),
+        lambda _p, **_kwargs: (_ for _ in ()).throw(cluster_plan.PlanValidationError("invalid monitoring plan")),
     )
     assert await stack_service._reconcile_managed_post_install("c-reinstall", "custom-obs-ns", reconcile_runner) is None
     assert updated_calls == []

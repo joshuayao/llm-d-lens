@@ -5,7 +5,7 @@ import reactRefresh from 'eslint-plugin-react-refresh'
 import tseslint from 'typescript-eslint'
 
 export default tseslint.config(
-  { ignores: ['**/dist/**', 'docs/**/.docusaurus/**', 'docs/**/build/**', '.venv/**'] },
+  { ignores: ['**/dist/**', 'docs/**/.docusaurus/**', 'docs/**/build/**', '**/.venv/**'] },
   {
     files: ['hack/reuse/**/*.mjs'],
     extends: [js.configs.recommended],

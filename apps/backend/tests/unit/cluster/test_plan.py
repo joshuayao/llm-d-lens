@@ -5,7 +5,6 @@ import json
 import pytest
 
 from llm_d_lens.cluster.plan import (
-    MONITORING_MODES,
     MONITORING_NAMESPACE,
     MONITORING_NAMESPACE_PREFIX,
     PLAN_VERSION,
@@ -16,7 +15,6 @@ from llm_d_lens.cluster.plan import (
     ProvisioningPlan,
     canonical_plan_json,
     default_monitoring_namespace,
-    default_storage_namespace,
     effective_namespaces,
     normalize_monitoring_plan,
     normalize_plan,
@@ -27,6 +25,7 @@ from llm_d_lens.cluster.plan import (
 from llm_d_lens.versions import lws_version
 
 CLUSTER_ID = "0123456789abcdef"
+LENS_NAMESPACE = f"lens-system-{CLUSTER_ID}"
 
 
 def _plan_data() -> dict:
@@ -104,7 +103,7 @@ def test_normalize_fills_defaults_and_is_stable():
 
     assert plan.plan_version == PLAN_VERSION
     assert plan.hf_token_secret.secret_name == "hf-token-01234567"  # noqa: S105 - a Kubernetes Secret name
-    assert plan.storage.namespace == "lens-storage"
+    assert plan.storage.namespace == LENS_NAMESPACE
 
     again = normalize_plan(plan, cluster_id=CLUSTER_ID)
     assert again == plan
@@ -181,31 +180,27 @@ def test_accelerator_rbac_string_is_normalized_to_a_sorted_list():
     assert plan.accelerators[0].rbac == ["cluster", "namespaced"]
 
 
-def test_local_disk_and_nfs_default_storage_namespace_and_accept_custom_dns1123_labels():
+def test_storage_and_hf_always_use_the_lens_namespace():
     assert STORAGE_NAMESPACE == "llm-d-bench-storage"
     assert STORAGE_NAMESPACE_PREFIX == "lens-storage"
-    expected_default_ns = f"lens-storage-{CLUSTER_ID}"
 
     local = _normalized(storage={"kind": "local-disk", "hostPath": "/var/cache/models", "capacity": "50Gi"})
-    assert local.storage.namespace == expected_default_ns
+    assert local.storage.namespace == LENS_NAMESPACE
     assert local.storage.namespace_mode == "create"
 
-    local_empty = _normalized(
-        storage={"kind": "local-disk", "namespace": "", "hostPath": "/var/cache/models", "capacity": "50Gi"}
-    )
-    assert local_empty.storage.namespace == expected_default_ns
-    assert local_empty.storage.namespace_mode == "create"
-
-    local_existing_mode = _normalized(
+    # Any old per-component namespace input is ignored in favour of the lens namespace.
+    legacy_named = _normalized(
         storage={
             "kind": "local-disk",
+            "namespace": "team-inference",
             "namespaceMode": "existing",
             "hostPath": "/var/cache/models",
             "capacity": "50Gi",
         }
     )
-    assert local_existing_mode.storage.namespace == expected_default_ns
-    assert local_existing_mode.storage.namespace_mode == "existing"
+    assert legacy_named.storage.namespace == LENS_NAMESPACE
+    assert legacy_named.storage.namespace_mode == "create"
+    assert plan_hash(legacy_named) == plan_hash(local)
 
     nfs = _normalized(
         storage={
@@ -215,73 +210,67 @@ def test_local_disk_and_nfs_default_storage_namespace_and_accept_custom_dns1123_
             "capacity": "50Gi",
         }
     )
-    assert nfs.storage.namespace == expected_default_ns
-    assert nfs.storage.namespace_mode == "create"
+    assert nfs.storage.namespace == LENS_NAMESPACE
 
+    # A plan without a cluster id defaults to the bare lens-system prefix.
     omitted_cluster_plan = normalize_plan(
         {
             **_plan_data(),
-            "hfTokenSecret": {"tokenSource": "existing-secret:shared-hf-token", "secretNamespace": "lens-gateway"},
+            "hfTokenSecret": {"tokenSource": "create-secret", "secretName": "hf-token"},
             "storage": {"kind": "local-disk", "hostPath": "/var/cache/models", "capacity": "50Gi"},
         }
     )
-    assert omitted_cluster_plan.storage.namespace == STORAGE_NAMESPACE_PREFIX
+    assert omitted_cluster_plan.lens_namespace == "lens-system"
+    assert omitted_cluster_plan.storage.namespace == "lens-system"
     assert omitted_cluster_plan.storage.namespace_mode == "create"
 
-    assert default_storage_namespace(None) == "lens-storage"
-    assert default_storage_namespace("") == "lens-storage"
-    assert default_storage_namespace("   ---   ") == "lens-storage"
-    assert default_storage_namespace("Cluster_Upper.01--") == "lens-storage-cluster-upper-01"
-    long_ns = default_storage_namespace("a" * 49 + "-b" + "c" * 30)
-    assert len(long_ns) <= 63
-    assert not long_ns.endswith("-")
-
-    local_custom = _normalized(
+    # A user-chosen Lens namespace forces every namespaced component, including
+    # values left over from legacy per-component fields.
+    custom = _normalized(
+        lensNamespace="my-lens",
+        gateway={"provider": "envoy-ai-gateway", "namespace": "old-gateway", "name": "lens-gateway"},
         storage={
             "kind": "local-disk",
-            "namespace": "team-inference",
+            "namespace": "old-storage",
             "namespaceMode": "existing",
             "hostPath": "/var/cache/models",
             "capacity": "50Gi",
-        }
+        },
+        hfTokenSecret={
+            "tokenSource": "create-secret",
+            "secretName": "hf-token",
+            "secretNamespace": "old-secret",
+            "secretNamespaceMode": "existing",
+        },
+        monitoring={"enabled": True, "mode": "managed", "namespace": "old-monitoring"},
+        stack={"imagePrepullEnabled": True, "imagesNamespace": "old-images"},
     )
-    assert local_custom.storage.namespace == "team-inference"
-    assert local_custom.storage.namespace_mode == "existing"
-    assert plan_hash(local_custom) != plan_hash(local)
+    assert custom.lens_namespace == "my-lens"
+    assert custom.gateway.namespace == "my-lens"
+    assert custom.storage.namespace == "my-lens"
+    assert custom.hf_token_secret.secret_namespace == "my-lens"  # noqa: S105 - namespace value, not a credential
+    assert custom.monitoring.namespace == "my-lens"
+    assert custom.stack.images_namespace == "my-lens"
 
-    nfs_custom = _normalized(
-        storage={
-            "kind": "nfs",
-            "namespace": "team-nfs",
-            "namespaceMode": "create",
-            "nfsServer": "nfs.example.test",
-            "nfsPath": "/exports/models",
-            "capacity": "50Gi",
-        }
-    )
-    assert nfs_custom.storage.namespace == "team-nfs"
-    assert nfs_custom.storage.namespace_mode == "create"
-
-    for invalid_ns in ("Lens-Edit", "   ", "team-inference\n", "-bad", "a" * 64):
+    for invalid_lens in ("Lens-Edit", "   ", "team-inference\n", "-bad", "a" * 64):
         with pytest.raises(PlanValidationError):
-            _normalized(
-                storage={
-                    "kind": "local-disk",
-                    "namespace": invalid_ns,
-                    "hostPath": "/var/cache/models",
-                    "capacity": "50Gi",
-                }
-            )
+            _normalized(lensNamespace=invalid_lens)
+    for reserved_lens in ("kube-system", "lens-deploy-01"):
+        with pytest.raises(PlanValidationError):
+            _normalized(lensNamespace=reserved_lens)
+    # A kubeconfig-owned protected namespace is still allowed.
+    allowed = normalize_plan(
+        {**_plan_data(), "lensNamespace": "kube-system"},
+        cluster_id=CLUSTER_ID,
+        kubeconfig_namespace="kube-system",
+    )
+    assert allowed.lens_namespace == "kube-system"
 
 
-def test_effective_namespaces_uses_custom_storage_namespace_for_model_cache():
-    from llm_d_lens.cluster.plan import effective_namespaces
-
+def test_effective_namespaces_uses_the_lens_namespace_for_model_cache():
     plan = _normalized(
         storage={
             "kind": "local-disk",
-            "namespace": "team-inference",
-            "namespaceMode": "existing",
             "hostPath": "/var/cache/models",
             "capacity": "50Gi",
             "purposes": ["model-cache"],
@@ -294,16 +283,17 @@ def test_effective_namespaces_uses_custom_storage_namespace_for_model_cache():
         },
     )
     namespaces = effective_namespaces(plan)
-    assert namespaces["storage"] == "team-inference"
-    assert namespaces["model_cache"] == "team-inference"
+    assert namespaces["lens"] == LENS_NAMESPACE
+    assert namespaces["storage"] == LENS_NAMESPACE
+    assert namespaces["model_cache"] == LENS_NAMESPACE
 
     unnormalized_default = plan.model_copy(update={"storage": plan.storage.model_copy(update={"namespace": None})})
-    assert effective_namespaces(unnormalized_default)["model_cache"] == STORAGE_NAMESPACE_PREFIX
+    assert effective_namespaces(unnormalized_default)["model_cache"] == LENS_NAMESPACE
 
 
-def test_dynamic_pvc_requires_a_namespace():
-    with pytest.raises(PlanValidationError):
-        _normalized(storage={"kind": "dynamic-pvc", "capacity": "50Gi", "storageClass": "standard"})
+def test_dynamic_pvc_lands_in_the_lens_namespace():
+    plan = _normalized(storage={"kind": "dynamic-pvc", "capacity": "50Gi", "storageClass": "standard"})
+    assert plan.storage.namespace == LENS_NAMESPACE
 
 
 def test_invalid_gateway_port_is_rejected():
@@ -507,23 +497,15 @@ def test_invalid_storage_kind_is_rejected():
         _normalized(storage={"kind": "ephemeral"})
 
 
-def test_images_default_to_the_fixed_images_namespace():
-    # M1/M2 temporary limitation: the execution side is hard-coded to
-    # ``lens-images``; custom namespaces land with M2/M3.
+def test_images_install_in_the_lens_namespace():
     plan = _normalized(stack={"images": ["ghcr.io/example/router:v1"]})
     assert plan.stack.images == ["ghcr.io/example/router:v1"]
-    assert plan.stack.images_namespace == "lens-images"
-    # The default wizard enables pre-pull and lets Lens create its fixed
-    # namespace, so it does not depend on the namespace pre-existing.
+    assert plan.stack.images_namespace == LENS_NAMESPACE
     assert plan.stack.images_namespace_mode == "create"
 
-    existing = _normalized(
-        stack={"imagePrepullEnabled": True, "imagesNamespaceMode": "existing"},
-    )
-    assert existing.stack.images_namespace_mode == "existing"
-
-    with pytest.raises(PlanValidationError):
-        _normalized(stack={"imagesNamespace": "other-images"})
+    # An old explicit images namespace is ignored.
+    legacy = _normalized(stack={"imagePrepullEnabled": True, "imagesNamespace": "other-images"})
+    assert legacy.stack.images_namespace == LENS_NAMESPACE
 
 
 def test_accelerator_rbac_is_resolved_from_the_hardware_profile():
@@ -659,26 +641,12 @@ def test_kind_specific_storage_fields_must_match_the_kind():
 
 def test_kubernetes_names_are_validated():
     cases = [
-        {"gateway": {"provider": "gke", "namespace": "Lens-Gateway", "name": "lens-gateway"}},
-        {"gateway": {"provider": "gke", "namespace": "lens-gateway", "name": "lens/gateway"}},
-        {"gateway": {"provider": "gke", "namespace": "lens-gateway\n", "name": "lens-gateway"}},
-        {"hfTokenSecret": {"tokenSource": "existing-secret:shared/token", "secretNamespace": "lens-gateway"}},
-        {
-            "hfTokenSecret": {
-                "tokenSource": "create-secret",
-                "secretName": "Shared_Token",
-                "secretNamespace": "lens-gateway",
-            }
-        },
-        {"hfTokenSecret": {"tokenSource": "create-secret", "secretNamespace": "lens-gateway\n"}},
-        {
-            "storage": {
-                "kind": "dynamic-pvc",
-                "namespace": "Lens-Storage",
-                "capacity": "10Gi",
-                "storageClass": "standard",
-            }
-        },
+        {"lensNamespace": "Lens-Gateway"},
+        {"lensNamespace": "lens/gateway"},
+        {"lensNamespace": "lens-gateway\n"},
+        {"gateway": {"provider": "gke", "name": "lens/gateway"}},
+        {"hfTokenSecret": {"tokenSource": "existing-secret:shared/token"}},
+        {"hfTokenSecret": {"tokenSource": "create-secret", "secretName": "Shared_Token"}},
     ]
     for overrides in cases:
         with pytest.raises(PlanValidationError):
@@ -809,7 +777,7 @@ def test_plan_rejects_secret_values():
 
 
 def test_storage_volume_id_defaults_to_the_cluster_identity():
-    assert PLAN_VERSION == 5
+    assert PLAN_VERSION == 6
     plan = _normalized(storage={"kind": "local-disk", "hostPath": "/data/models", "capacity": "50Gi"})
 
     assert plan.storage.volume_id == f"storage-{CLUSTER_ID}"
@@ -933,7 +901,7 @@ def _enabled_cache_overrides(**overrides):
 def test_model_cache_entry_id_defaults_and_is_hashed():
     plan = _normalized(**_enabled_cache_overrides())
 
-    assert plan.plan_version == 5
+    assert plan.plan_version == 6
     assert plan.model_cache.entry_id == f"model-cache-{CLUSTER_ID}"
     assert normalize_plan(plan, cluster_id=CLUSTER_ID).model_cache.entry_id == plan.model_cache.entry_id
 
@@ -982,61 +950,38 @@ def test_default_monitoring_namespace_formatting_sanitization_and_bounds():
     assert long_ns == "lens-monitoring-" + ("a" * 46)
 
 
-def test_monitoring_plan_defaults_and_null_coercion():
-    assert PLAN_VERSION == 5
+def test_monitoring_plan_defaults_to_the_lens_namespace_and_managed_mode():
+    assert PLAN_VERSION == 6
     assert MONITORING_NAMESPACE == "llm-d-monitoring"
-    assert MONITORING_MODES == ("managed", "existing")
-    expected_default_ns = f"lens-monitoring-{CLUSTER_ID}"
 
-    # Direct MonitoringPlan() construction without cluster_id preserves legacy default.
+    # Direct model construction keeps its own default, but normalization always
+    # points the managed stack at the lens namespace.
     assert MonitoringPlan().namespace == MONITORING_NAMESPACE
-    assert normalize_monitoring_plan(None) == MonitoringPlan()
-    assert normalize_monitoring_plan(normalize_monitoring_plan(None), cluster_id="283db094").namespace == (
-        MONITORING_NAMESPACE
-    )
-    assert normalize_monitoring_plan(None, cluster_id=CLUSTER_ID).namespace == expected_default_ns
+    assert normalize_monitoring_plan(None).namespace == "lens-system"
+    assert normalize_monitoring_plan(None, cluster_id=CLUSTER_ID).namespace == LENS_NAMESPACE
+    assert normalize_monitoring_plan(None, cluster_id=CLUSTER_ID, lens_namespace="my-lens").namespace == "my-lens"
 
     default_plan = _normalized()
-    assert default_plan.monitoring == MonitoringPlan(namespace=expected_default_ns)
+    assert default_plan.monitoring == MonitoringPlan(namespace=LENS_NAMESPACE)
     assert default_plan.monitoring.enabled is True
     assert default_plan.monitoring.mode == "managed"
-    assert default_plan.monitoring.namespace == expected_default_ns
+    assert default_plan.monitoring.namespace == LENS_NAMESPACE
     assert default_plan.monitoring.install_accelerator_exporters is True
 
     coerced = _normalized(monitoring=None)
     assert coerced.monitoring == default_plan.monitoring
     assert plan_hash(coerced) == plan_hash(default_plan)
 
-    omitted_ns = _normalized(monitoring={"mode": "managed"})
-    assert omitted_ns.monitoring.namespace == expected_default_ns
-    assert plan_hash(omitted_ns) == plan_hash(default_plan)
-
-    blank_ns = _normalized(monitoring={"mode": "managed", "namespace": "   "})
-    assert blank_ns.monitoring.namespace == expected_default_ns
-    assert plan_hash(blank_ns) == plan_hash(default_plan)
-
-    # Explicit legacy and custom namespaces are preserved and idempotent across re-normalization.
-    legacy_explicit = _normalized(monitoring={"mode": "managed", "namespace": "llm-d-monitoring"})
-    assert legacy_explicit.monitoring.namespace == "llm-d-monitoring"
-    assert normalize_plan(legacy_explicit, cluster_id=CLUSTER_ID).monitoring.namespace == "llm-d-monitoring"
-    assert plan_hash(normalize_plan(legacy_explicit, cluster_id=CLUSTER_ID)) == plan_hash(legacy_explicit)
-
-    custom_explicit = _normalized(monitoring={"mode": "managed", "namespace": "custom-obs"})
-    assert custom_explicit.monitoring.namespace == "custom-obs"
-    assert normalize_plan(custom_explicit, cluster_id=CLUSTER_ID).monitoring.namespace == "custom-obs"
-
-    assert normalize_plan(default_plan, cluster_id="different-cluster").monitoring.namespace == expected_default_ns
-
-    # Without cluster_id, omitted/blank monitoring namespaces still resolve to llm-d-monitoring.
-    no_cluster_data = {
-        **_plan_data(),
-        "hfTokenSecret": {"tokenSource": "existing-secret:shared-hf-token", "secretNamespace": "lens-gateway"},
-        "storage": {"kind": "none"},
-    }
-    no_cluster_plan = normalize_plan(no_cluster_data, cluster_id="")
-    assert no_cluster_plan.monitoring.namespace == MONITORING_NAMESPACE
-    assert normalize_monitoring_plan({"mode": "managed"}).namespace == MONITORING_NAMESPACE
-    assert normalize_monitoring_plan({"mode": "managed", "namespace": "  "}).namespace == MONITORING_NAMESPACE
+    for monitoring in (
+        {"mode": "managed"},
+        {"mode": "managed", "namespace": "   "},
+        {"mode": "existing", "namespace": "llm-d-monitoring"},
+        {"mode": "existing", "namespace": "custom-obs"},
+    ):
+        plan = _normalized(monitoring=monitoring)
+        assert plan.monitoring.namespace == LENS_NAMESPACE
+        assert plan.monitoring.mode == "managed"
+        assert plan_hash(plan) == plan_hash(default_plan)
 
 
 def test_normalize_monitoring_plan_accepts_valid_inputs_and_hashes_stably():
@@ -1054,8 +999,8 @@ def test_normalize_monitoring_plan_accepts_valid_inputs_and_hashes_stably():
         }
     )
 
-    assert custom.monitoring.mode == "existing"
-    assert custom.monitoring.namespace == default_monitoring_namespace(CLUSTER_ID)
+    assert custom.monitoring.mode == "managed"
+    assert custom.monitoring.namespace == LENS_NAMESPACE
     assert custom.monitoring.prometheus_url == "https://[fd00::1]:9090/prom"
     assert custom.monitoring.grafana_url == "http://10.0.0.15:30300"
     assert custom.monitoring.prometheus_node_port == 30090
@@ -1071,7 +1016,6 @@ def test_normalize_monitoring_plan_accepts_valid_inputs_and_hashes_stably():
     [
         {"enabled": False},
         {"mode": "external"},
-        {"namespace": "Bad_Namespace"},
         {"prometheusUrl": "ftp://10.0.0.5:9090"},
         {"prometheusUrl": "http://user:pass@10.0.0.5:9090"},
         {"prometheusUrl": "http://10.0.0.5:9090?query=1"},
@@ -1176,15 +1120,15 @@ def test_normalize_plan_rejects_managed_monitoring_nodeport_colliding_with_gatew
     with pytest.raises(PlanValidationError, match="gateway.port"):
         _normalized(monitoring={"mode": "managed", "grafanaNodePort": 30080})
 
-    # Existing mode points at an external monitoring stack, so gateway port does not collide.
-    existing = _normalized(
-        monitoring={
-            "mode": "existing",
-            "prometheusUrl": "http://10.0.0.5:30080",
-            "prometheusNodePort": 30080,
-        }
-    )
-    assert existing.monitoring.prometheus_node_port == 30080
+    # "existing" is normalized to the managed stack, so the collision still applies.
+    with pytest.raises(PlanValidationError, match="gateway.port"):
+        _normalized(
+            monitoring={
+                "mode": "existing",
+                "prometheusUrl": "http://10.0.0.5:30080",
+                "prometheusNodePort": 30080,
+            }
+        )
 
 
 def test_persist_discovered_monitoring_endpoints_host_priority_and_hash_invariance(monkeypatch):

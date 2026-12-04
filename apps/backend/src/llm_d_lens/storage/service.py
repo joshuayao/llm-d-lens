@@ -67,7 +67,6 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
-DEFAULT_STORAGE_NAMESPACE = "llm-d-bench-storage"
 _VERIFY_PVC_WAIT_SECONDS = 6.0
 _VERIFY_PVC_POLL_INTERVAL = 1.0
 _VERIFY_DELETE_PV_WAIT_SECONDS = 2.0
@@ -261,6 +260,41 @@ def cluster_kubeconfig_namespace(cluster_id: str) -> str | None:
         return None
 
 
+def storage_namespace_for_cluster(cluster_id: str) -> str:
+    """Return the cluster's unified lens namespace, where storage objects live."""
+    from llm_d_lens.cluster import registry  # noqa: PLC0415 - avoid an import cycle
+    from llm_d_lens.cluster.plan import default_lens_namespace  # noqa: PLC0415
+
+    try:
+        cluster = registry.get_cluster(cluster_id)
+    except Exception:  # noqa: BLE001 - storage can resolve without a registered cluster
+        cluster = None
+    lens_namespace = getattr(cluster, "lens_namespace", None) if cluster is not None else None
+    return str(lens_namespace or default_lens_namespace(cluster_id))
+
+
+def _request_storage_namespace(request: StorageVolumeCreateRequest) -> str:
+    """Resolve the namespace a create request writes to."""
+    if request.dynamic_pvc is not None:
+        return request.dynamic_pvc.namespace
+    if request.local_disk is not None and request.local_disk.namespace:
+        return request.local_disk.namespace
+    if request.nfs is not None and request.nfs.namespace:
+        return request.nfs.namespace
+    return storage_namespace_for_cluster(request.cluster_id)
+
+
+def resolve_create_request_namespace(request: StorageVolumeCreateRequest) -> StorageVolumeCreateRequest:
+    """Fill a create request's missing namespace with the cluster's lens namespace."""
+    default_namespace = storage_namespace_for_cluster(request.cluster_id)
+    updates: dict[str, Any] = {}
+    if request.local_disk is not None and not request.local_disk.namespace:
+        updates["local_disk"] = request.local_disk.model_copy(update={"namespace": default_namespace})
+    if request.nfs is not None and not request.nfs.namespace:
+        updates["nfs"] = request.nfs.model_copy(update={"namespace": default_namespace})
+    return request.model_copy(update=updates) if updates else request
+
+
 def pvc_namespace(volume: StorageVolume) -> str:
     if volume.kind == StorageVolumeKind.DYNAMIC_PVC and volume.dynamic_pvc:
         return volume.dynamic_pvc.namespace
@@ -268,7 +302,7 @@ def pvc_namespace(volume: StorageVolume) -> str:
         return volume.local_disk.namespace
     if volume.kind == StorageVolumeKind.NFS and volume.nfs and volume.nfs.namespace:
         return volume.nfs.namespace
-    return DEFAULT_STORAGE_NAMESPACE
+    return storage_namespace_for_cluster(volume.cluster_id)
 
 
 #: Backward-compatible alias for callers that imported the old private name.
@@ -329,17 +363,16 @@ def reusable_volume(volume: StorageVolume | None, request: StorageVolumeCreateRe
     if request.kind == StorageVolumeKind.LOCAL_DISK:
         if request.local_disk is None or volume.local_disk is None:
             return False
-        return volume.local_disk.host_path == request.local_disk.host_path and (
-            volume.local_disk.namespace or DEFAULT_STORAGE_NAMESPACE
-        ) == (request.local_disk.namespace or DEFAULT_STORAGE_NAMESPACE)
+        return volume.local_disk.host_path == request.local_disk.host_path and pvc_namespace(
+            volume
+        ) == _request_storage_namespace(request)
     if request.kind == StorageVolumeKind.NFS:
         if request.nfs is None or volume.nfs is None:
             return False
         return (
             volume.nfs.server == request.nfs.server
             and volume.nfs.path == request.nfs.path
-            and (volume.nfs.namespace or DEFAULT_STORAGE_NAMESPACE)
-            == (request.nfs.namespace or DEFAULT_STORAGE_NAMESPACE)
+            and pvc_namespace(volume) == _request_storage_namespace(request)
         )
     if request.kind == StorageVolumeKind.DYNAMIC_PVC:
         return volume.dynamic_pvc == request.dynamic_pvc
@@ -949,15 +982,285 @@ def _satellite_pvc_manifest(volume: StorageVolume, *, namespace: str) -> dict:
     }
 
 
+_QUANTITY_UNIT_BYTES = {
+    "Ki": 1024,
+    "Mi": 1024**2,
+    "Gi": 1024**3,
+    "Ti": 1024**4,
+    "Pi": 1024**5,
+    "Ei": 1024**6,
+}
+
+
+def _quantity_bytes(value: Any) -> int | None:
+    """Parse a Kubernetes binary-suffix quantity (``200Gi``, ``102400Mi``) into bytes."""
+    match = re.fullmatch(r"(\d+)(Ki|Mi|Gi|Ti|Pi|Ei)?", str(value or "").strip())
+    if not match:
+        return None
+    return int(match.group(1)) * _QUANTITY_UNIT_BYTES.get(match.group(2) or "", 1)
+
+
+def _canonical_quantity(value: Any) -> str:
+    """Return the canonical form Kubernetes stores for the quantity (bash parity)."""
+    raw = str(value or "").strip()
+    total = _quantity_bytes(raw)
+    if total is None:
+        return raw
+    for unit in ("Ei", "Pi", "Ti", "Gi", "Mi", "Ki"):
+        factor = _QUANTITY_UNIT_BYTES[unit]
+        if total and total % factor == 0:
+            return f"{total // factor}{unit}"
+    return str(total)
+
+
+def _quantities_equal(left: Any, right: Any) -> bool:
+    if str(left or "") == str(right or ""):
+        return True
+    left_bytes = _quantity_bytes(left)
+    right_bytes = _quantity_bytes(right)
+    return left_bytes is not None and right_bytes is not None and left_bytes == right_bytes
+
+
+def _satellite_spec_matches(existing: Mapping[str, Any], desired: Mapping[str, Any]) -> bool:
+    """Whether an existing satellite PV still points at the desired source/size/access mode.
+
+    Real PVs omit empty optional fields (``storageClassName``), and the API
+    server canonicalizes quantities and may reorder access modes, so compare
+    normalized values instead of the raw manifest strings.
+    """
+    existing_spec = existing.get("spec") or {}
+    desired_spec = desired.get("spec") or {}
+    if not _quantities_equal(
+        (existing_spec.get("capacity") or {}).get("storage"),
+        (desired_spec.get("capacity") or {}).get("storage"),
+    ):
+        return False
+    if sorted(existing_spec.get("accessModes") or []) != sorted(desired_spec.get("accessModes") or []):
+        return False
+    if (existing_spec.get("storageClassName") or "") != (desired_spec.get("storageClassName") or ""):
+        return False
+    if existing_spec.get("persistentVolumeReclaimPolicy") != desired_spec.get("persistentVolumeReclaimPolicy"):
+        return False
+    if "nfs" in desired_spec:
+        existing_nfs = existing_spec.get("nfs") or {}
+        desired_nfs = desired_spec["nfs"]
+        return existing_nfs.get("server") == desired_nfs.get("server") and existing_nfs.get("path") == desired_nfs.get(
+            "path"
+        )
+    if "hostPath" in desired_spec:
+        return (existing_spec.get("hostPath") or {}).get("path") == desired_spec["hostPath"].get("path")
+    return False
+
+
+async def _get_cluster_object(runner: Any, argv: Sequence[str]) -> dict[str, Any] | None:
+    result = await runner.run(list(argv), timeout=15)
+    if not result.ok:
+        detail = (result.stderr or result.stdout or "").strip()
+        if _is_unauthorized_error_text(detail):
+            raise StorageUnauthorizedError(_redact_storage_error(detail))
+        if _is_forbidden_error_text(detail):
+            raise StoragePermissionError(_redact_storage_error(detail))
+        raise StorageVolumeProvisionError(_redact_storage_error(detail or "kubectl get failed"))
+    text = (result.stdout or "").strip()
+    if not text:
+        return None
+    try:
+        payload = json.loads(text)
+    except ValueError as error:
+        raise StorageVolumeProvisionError("Kubernetes returned invalid JSON") from error
+    return payload if isinstance(payload, dict) else None
+
+
+async def satellite_storage_status(
+    volume: StorageVolume,
+    *,
+    namespace: str,
+    cluster_id: str,
+    runner: Any = None,
+) -> dict[str, Any]:
+    """Inspect the satellite PV/PVC and explain whether it can bind or needs a reset.
+
+    The PV is Lens-owned only when it carries this volume's
+    ``prism.ai/storage-volume-id`` label. A Released PV (or one whose claimRef
+    UID no longer matches the live PVC) is the pool-reuse failure mode: the
+    claimRef must be cleared before Kubernetes can bind the new PVC.
+    """
+    active = runner or scoped_runner(cluster_id)
+    desired_pv = _satellite_pv_manifest(volume, namespace=namespace)
+    pv_name = desired_pv["metadata"]["name"]
+    pvc_name = _pvc_name(volume)
+    pv_forbidden = False
+    pvc_forbidden = False
+    try:
+        existing_pv = await _get_cluster_object(
+            active, ["kubectl", "get", "pv", pv_name, "--ignore-not-found=true", "-o", "json"]
+        )
+    except StoragePermissionError:
+        existing_pv = None
+        pv_forbidden = True
+    try:
+        existing_pvc = await _get_cluster_object(
+            active,
+            ["kubectl", "get", "pvc", pvc_name, "--namespace", namespace, "--ignore-not-found=true", "-o", "json"],
+        )
+    except StoragePermissionError:
+        existing_pvc = None
+        pvc_forbidden = True
+    pv_phase = str((existing_pv or {}).get("status", {}).get("phase") or "") or None
+    pvc_phase = str((existing_pvc or {}).get("status", {}).get("phase") or "") or None
+    pvc_uid = str(((existing_pvc or {}).get("metadata") or {}).get("uid") or "") or None
+    claim_ref = ((existing_pv or {}).get("spec") or {}).get("claimRef") or {}
+    claim_uid = str(claim_ref.get("uid") or "") or None
+    pv_labels = ((existing_pv or {}).get("metadata") or {}).get("labels") or {}
+    pvc_labels = ((existing_pvc or {}).get("metadata") or {}).get("labels") or {}
+    foreign = False
+    spec_matches = True
+    needs_reset = False
+    claim_needs_clear = False
+    reason: str | None = None
+    if existing_pv is not None and pv_labels.get("prism.ai/storage-volume-id") != volume.id:
+        foreign = True
+        reason = (
+            f"PersistentVolume {pv_name} exists but is not labelled as Lens storage volume {volume.id}; "
+            "refusing to modify it."
+        )
+    elif existing_pvc is not None and pvc_labels.get("prism.ai/storage-volume-id") != volume.id:
+        foreign = True
+        reason = (
+            f"PersistentVolumeClaim {namespace}/{pvc_name} exists but is not labelled as Lens storage volume "
+            f"{volume.id}; refusing to modify it."
+        )
+    elif existing_pv is not None:
+        spec_matches = _satellite_spec_matches(existing_pv, desired_pv)
+        if not spec_matches:
+            needs_reset = True
+            reason = (
+                f"Satellite PersistentVolume {pv_name} no longer matches the requested source/capacity/access "
+                "mode; Lens will delete and recreate it."
+            )
+        else:
+            stale_claim = (
+                pv_phase == "Released"
+                or bool(claim_uid and pvc_uid and claim_uid != pvc_uid)
+                or bool(claim_uid and not pvc_uid)
+            )
+            if stale_claim:
+                needs_reset = True
+                claim_needs_clear = True
+                reason = (
+                    f"Satellite PersistentVolume {pv_name} is {pv_phase or 'stale'} and its claimRef "
+                    f"UID {claim_uid or '<none>'} does not match the live PVC UID {pvc_uid or '<missing>'}; "
+                    "it must be reset before the PVC can bind."
+                )
+    pvc_volume_name = str(((existing_pvc or {}).get("spec") or {}).get("volumeName") or "") or None
+    pvc_bound = pvc_phase == "Bound" and pvc_volume_name == pv_name
+    pvc_needs_recreate = False
+    if existing_pvc is not None and not foreign:
+        if pvc_volume_name and pvc_volume_name != pv_name:
+            pvc_needs_recreate = True
+            needs_reset = True
+            reason = (
+                f"PersistentVolumeClaim {namespace}/{pvc_name} points at {pvc_volume_name}, not {pv_name}; "
+                "Lens will recreate it."
+            )
+        elif pvc_phase == "Lost":
+            pvc_needs_recreate = True
+            needs_reset = True
+            reason = f"PersistentVolumeClaim {namespace}/{pvc_name} is Lost; Lens will recreate it."
+    if pv_forbidden and reason is None:
+        reason = (
+            f"The kubeconfig cannot read PersistentVolume {pv_name}; the Orchestration administrator bootstrap "
+            "script will inspect and reset it if needed."
+        )
+    if pvc_forbidden and reason is None:
+        reason = (
+            f"The kubeconfig cannot read PersistentVolumeClaim {namespace}/{pvc_name}; the Orchestration "
+            "administrator bootstrap script will inspect and bind it."
+        )
+    return {
+        "pvName": pv_name,
+        "pvcName": pvc_name,
+        "pvPhase": pv_phase,
+        "pvcPhase": pvc_phase,
+        "pvcBound": pvc_bound,
+        "pvcNeedsRecreate": pvc_needs_recreate,
+        "pvNeedsReset": needs_reset,
+        "pvExists": existing_pv is not None,
+        "pvNeedsClaimClear": claim_needs_clear,
+        "pvSpecMatches": spec_matches,
+        "foreign": foreign,
+        "pvForbidden": pv_forbidden,
+        "pvcForbidden": pvc_forbidden,
+        "reason": reason,
+    }
+
+
+async def reconcile_satellite_volume(
+    volume: StorageVolume,
+    *,
+    namespace: str,
+    cluster_id: str,
+    runner: Any = None,
+) -> dict[str, Any]:
+    """Make a reused namespace's satellite PV/PVC bindable again.
+
+    A Released satellite PV keeps the previous deployment's claimRef UID, and
+    ``kubectl apply`` alone is a no-op on it, so the new PVC stays Pending
+    forever. Clear the stale claimRef when the spec still matches; delete and
+    recreate Lens-owned objects when the spec differs. Foreign PVs/PVCs are
+    never touched.
+    """
+    status = await satellite_storage_status(volume, namespace=namespace, cluster_id=cluster_id, runner=runner)
+    if status["foreign"]:
+        raise StorageVolumeProvisionError(str(status["reason"]))
+    active = runner or scoped_runner(cluster_id)
+    pv_name = str(status["pvName"])
+    pvc_name = str(status["pvcName"])
+    pv_exists = bool(status.get("pvExists", True))
+    spec_matches = bool(status["pvSpecMatches"])
+    if pv_exists and not spec_matches:
+        # Recreate both objects from the desired manifests.
+        await _delete_satellite_object(active, "pvc", pvc_name, namespace=namespace)
+        await _delete_satellite_object(active, "pv", pv_name)
+    else:
+        if status.get("pvcNeedsRecreate"):
+            await _delete_satellite_object(active, "pvc", pvc_name, namespace=namespace)
+        if pv_exists and status.get("pvNeedsClaimClear"):
+            patch = json.dumps({"spec": {"claimRef": None}})
+            result = await active.run(
+                ["kubectl", "patch", "pv", pv_name, "--type=merge", "-p", patch],
+                timeout=15,
+            )
+            if not result.ok:
+                raise StorageVolumeProvisionError(
+                    _redact_storage_error(result.stderr or result.stdout or "kubectl patch pv failed")
+                )
+    return status
+
+
+async def _delete_satellite_object(runner: Any, kind: str, name: str, *, namespace: str | None = None) -> None:
+    argv = ["kubectl", "delete", kind, name, "--ignore-not-found=true"]
+    if namespace:
+        argv += ["--namespace", namespace]
+    result = await runner.run(argv, timeout=30)
+    if not result.ok:
+        detail = (result.stderr or result.stdout or "").strip()
+        if _is_unauthorized_error_text(detail):
+            raise StorageUnauthorizedError(_redact_storage_error(detail))
+        if _is_forbidden_error_text(detail):
+            raise StoragePermissionError(_redact_storage_error(detail))
+        raise StorageVolumeProvisionError(_redact_storage_error(detail or f"kubectl delete {kind}/{name} failed"))
+
+
 async def ensure_mount_in_namespace(volume: StorageVolume, *, namespace: str, cluster_id: str) -> str:
     """Make ``volume`` mountable by a Pod in ``namespace``; returns the PVC name to use.
 
     PersistentVolumeClaims are namespace-scoped, but every Deploy provider
     runs each deployment in its own dynamically-created namespace (see
     ``deploy/service.py``'s ``namespace_factory``), which is virtually never
-    the fixed namespace (``llm-d-bench-storage`` by default, see
-    ``_pvc_namespace``) that the volume's own PVC/PV were registered into by
-    Storage. A Pod cannot reference a PVC from a different namespace, so
+    the cluster's lens namespace (see ``_pvc_namespace``) that the volume's
+    own PVC/PV were registered into by Storage. A Pod cannot reference a PVC
+    from a different namespace, so
     without this, any Deploy that mounts a Storage volume fails scheduling
     with "persistentvolumeclaim ... not found" (reproduced live on the
     sprocean cluster, 2026-09-04, for an ``nfs`` Model Cache volume).
@@ -989,6 +1292,7 @@ async def ensure_mount_in_namespace(volume: StorageVolume, *, namespace: str, cl
             "to its own distinct underlying volume, so a second PVC would be empty."
         )
     await _ensure_namespace(namespace, cluster_id=cluster_id)
+    await reconcile_satellite_volume(volume, namespace=namespace, cluster_id=cluster_id)
     manifests = [
         _satellite_pv_manifest(volume, namespace=namespace),
         _satellite_pvc_manifest(volume, namespace=namespace),
@@ -1596,7 +1900,7 @@ def build_storage_volume_from_plan(
     pvc_name = f"prism-storage-{volume_id}"
     pv_name = None if kind == StorageVolumeKind.DYNAMIC_PVC else pvc_name
 
-    target_namespace = plan.storage.namespace or DEFAULT_STORAGE_NAMESPACE
+    target_namespace = plan.storage.namespace or plan.lens_namespace or storage_namespace_for_cluster(cluster_id)
     local_disk = (
         LocalDiskSpec(hostPath=plan.storage.host_path, namespace=target_namespace)
         if kind == StorageVolumeKind.LOCAL_DISK and plan.storage.host_path
@@ -1673,25 +1977,33 @@ def _rule_to_permission_rule(rule: CheckRule) -> StoragePermissionRule:
     )
 
 
-def _storage_scan_job_rules(namespace: str) -> list[CheckRule]:
-    from llm_d_lens.cluster.capabilities import CheckRule
+def _storage_operator_check_rules(namespace: str) -> list[CheckRule]:
+    """The storage-operator Role's checks, scoped to ``namespace``.
 
-    return [
-        CheckRule(verb="create", api_group="batch", resource="jobs", scope="namespace", namespace=namespace),
-        CheckRule(verb="get", api_group="batch", resource="jobs", scope="namespace", namespace=namespace),
-        CheckRule(verb="list", api_group="batch", resource="jobs", scope="namespace", namespace=namespace),
-        CheckRule(verb="delete", api_group="batch", resource="jobs", scope="namespace", namespace=namespace),
-        CheckRule(verb="get", api_group="", resource="pods", scope="namespace", namespace=namespace),
-        CheckRule(verb="list", api_group="", resource="pods", scope="namespace", namespace=namespace),
-        CheckRule(
-            verb="get",
-            api_group="",
-            resource="pods",
-            subresource="log",
-            scope="namespace",
-            namespace=namespace,
-        ),
-    ]
+    ``cluster/evaluator.py`` derives the Role and these SSAR checks from one
+    grant specification so a preflight can never pass while the installed Role
+    is missing a permission.
+    """
+    from llm_d_lens.cluster.evaluator import storage_operator_check_rules  # noqa: PLC0415
+
+    return list(storage_operator_check_rules(namespace))
+
+
+def _storage_scan_job_rules(namespace: str) -> list[CheckRule]:
+    """Job/Pod checks used by model-cache download, delete and scan flows."""
+    return [rule for rule in _storage_operator_check_rules(namespace) if rule.resource in {"jobs", "pods"}]
+
+
+def _storage_delete_rules(namespace: str) -> list[CheckRule]:
+    """Namespaced cleanup checks: PVC list/delete plus the Job/Pod rights."""
+    rules: list[CheckRule] = []
+    for rule in _storage_operator_check_rules(namespace):
+        if rule.resource == "secrets":
+            continue
+        if rule.resource == "persistentvolumeclaims" and rule.verb not in {"list", "delete"}:
+            continue
+        rules.append(rule)
+    return rules
 
 
 async def can_run_storage_scan_jobs(cluster_id: str, namespace: str) -> bool:
@@ -1900,11 +2212,10 @@ async def check_create_volume_permissions(
     from llm_d_lens.cluster.capabilities import CheckRule
 
     ns = pvc_namespace(volume)
-    pvc_rules = [
-        CheckRule(verb="get", api_group="", resource="persistentvolumeclaims", scope="namespace", namespace=ns),
-        CheckRule(verb="create", api_group="", resource="persistentvolumeclaims", scope="namespace", namespace=ns),
-        CheckRule(verb="patch", api_group="", resource="persistentvolumeclaims", scope="namespace", namespace=ns),
-    ]
+    storage_rules = _storage_operator_check_rules(ns)
+    if volume.kind not in (StorageVolumeKind.LOCAL_DISK, StorageVolumeKind.NFS):
+        storage_rules = [rule for rule in storage_rules if rule.resource == "persistentvolumeclaims"]
+    pvc_rules = [rule for rule in storage_rules if rule.resource == "persistentvolumeclaims"]
     pv_rules = (
         [
             CheckRule(verb="get", api_group="", resource="persistentvolumes", scope="cluster"),
@@ -1914,9 +2225,6 @@ async def check_create_volume_permissions(
         if volume.kind in (StorageVolumeKind.LOCAL_DISK, StorageVolumeKind.NFS)
         else []
     )
-    job_rules = (
-        _storage_scan_job_rules(ns) if volume.kind in (StorageVolumeKind.LOCAL_DISK, StorageVolumeKind.NFS) else []
-    )
     try:
         ns_exists = await namespace_exists(ns, cluster_id=cluster_id)
     except FileNotFoundError:
@@ -1924,7 +2232,7 @@ async def check_create_volume_permissions(
     except Exception:
         ns_exists = False
     ns_rule = CheckRule(verb="create", api_group="", resource="namespaces", scope="cluster") if not ns_exists else None
-    all_rules = [*pvc_rules, *pv_rules, *job_rules, *([ns_rule] if ns_rule is not None else [])]
+    all_rules = [*storage_rules, *pv_rules, *([ns_rule] if ns_rule is not None else [])]
 
     try:
         answers = await _submit_storage_ssar(cluster_id, all_rules)
@@ -1952,7 +2260,7 @@ async def check_create_volume_permissions(
             ns_exists = True
 
     missing: list[StoragePermissionRule] = []
-    for rule in [*pvc_rules, *pv_rules, *job_rules]:
+    for rule in [*storage_rules, *pv_rules]:
         if not _allowed(rule):
             missing.append(_rule_to_permission_rule(rule))
     if not ns_exists and ns_rule is not None and not _allowed(ns_rule):
@@ -1977,38 +2285,23 @@ async def check_delete_volume_permissions(
     ns = pvc_namespace(volume)
     rules: list[CheckRule] = []
     if volume.pvc_name:
+        rules.extend([rule for rule in _storage_delete_rules(ns) if rule.resource == "persistentvolumeclaims"])
+    if volume.pvc_name and volume.kind in (StorageVolumeKind.LOCAL_DISK, StorageVolumeKind.NFS):
+        # Satellite PVCs live in deployment pool namespaces; the actual cleanup
+        # lists/deletes by volume label across all namespaces.
         rules.extend(
             [
-                CheckRule(
-                    verb="delete",
-                    api_group="",
-                    resource="persistentvolumeclaims",
-                    scope="namespace",
-                    namespace=ns,
-                ),
-                CheckRule(
-                    verb="list",
-                    api_group="",
-                    resource="persistentvolumeclaims",
-                    scope="namespace",
-                    namespace=ns,
-                ),
+                CheckRule(verb="list", api_group="", resource="persistentvolumeclaims", scope="cluster"),
+                CheckRule(verb="delete", api_group="", resource="persistentvolumeclaims", scope="cluster"),
             ]
         )
+    if not keep_model_files and list_model_cache_refs(volume.id):
+        rules.extend([rule for rule in _storage_delete_rules(ns) if rule.resource in {"jobs", "pods"}])
     if volume.pv_name:
         rules.extend(
             [
                 CheckRule(verb="delete", api_group="", resource="persistentvolumes", scope="cluster"),
                 CheckRule(verb="list", api_group="", resource="persistentvolumes", scope="cluster"),
-            ]
-        )
-    if not keep_model_files and list_model_cache_refs(volume.id):
-        rules.extend(
-            [
-                CheckRule(verb="create", api_group="batch", resource="jobs", scope="namespace", namespace=ns),
-                CheckRule(verb="delete", api_group="batch", resource="jobs", scope="namespace", namespace=ns),
-                CheckRule(verb="get", api_group="batch", resource="jobs", scope="namespace", namespace=ns),
-                CheckRule(verb="list", api_group="batch", resource="jobs", scope="namespace", namespace=ns),
             ]
         )
     if is_deletable_storage_namespace(ns) and not _has_sibling_volumes_in_namespace(volume, store=store):
@@ -2085,7 +2378,10 @@ def render_storage_create_script(
         ]
         return "\n".join(lines) + "\n"
 
-    rbac_items: list[dict[str, Any]] = []
+    role_manifest: dict[str, Any] | None = None
+    binding_manifest: dict[str, Any] | None = None
+    role_name = ""
+    q_role = ""
     unknown_subject_comment_lines: list[str] = []
     if subject is not None:
         from llm_d_lens.cluster.evaluator import (  # noqa: PLC0415
@@ -2094,16 +2390,14 @@ def render_storage_create_script(
             storage_operator_role_manifest,
         )
 
-        role = storage_operator_role_manifest(ns)
+        role_manifest = storage_operator_role_manifest(ns)
+        role_name = STORAGE_OPERATOR_ROLE_NAME
+        q_role = shlex.quote(role_name)
         try:
-            binding = storage_operator_role_binding_manifest(ns, subject)
+            binding_manifest = storage_operator_role_binding_manifest(ns, subject)
         except ValueError:
-            binding = None
-        rbac_items.append(role)
-        if binding is not None:
-            rbac_items.append(binding)
-        else:
-            q_role = shlex.quote(STORAGE_OPERATOR_ROLE_NAME)
+            binding_manifest = None
+        if binding_manifest is None:
             unknown_subject_comment_lines = [
                 "# Subject could not be auto-detected from the kubeconfig; bind the Role manually:",
                 f'# kubectl -n "$NAMESPACE" create rolebinding {q_role} --role={q_role} '
@@ -2115,7 +2409,7 @@ def render_storage_create_script(
     manifest_list = {
         "apiVersion": "v1",
         "kind": "List",
-        "items": [*rbac_items, *([pv] if pv is not None else []), pvc],
+        "items": [*([role_manifest] if role_manifest is not None else []), *([pv] if pv is not None else []), pvc],
     }
     manifest_json = json.dumps(manifest_list, indent=2)
     lines = [
@@ -2135,21 +2429,43 @@ def render_storage_create_script(
         "kubectl apply -f - <<'LENS_STORAGE_EOF'",
         manifest_json,
         "LENS_STORAGE_EOF",
-        *unknown_subject_comment_lines,
-        "",
-        'echo "Waiting for PVC $NAMESPACE/$PVC_NAME to become Bound..."',
-        "for _ in $(seq 1 30); do",
-        '  phase="$(kubectl -n "$NAMESPACE" get pvc'
-        ' -o jsonpath=\'{.status.phase}\' -- "$PVC_NAME" 2>/dev/null || true)"',
-        '  if [ "$phase" = "Bound" ]; then',
-        '    echo "PVC $NAMESPACE/$PVC_NAME is Bound."',
-        "    exit 0",
-        "  fi",
-        "  sleep 2",
-        "done",
-        'echo "Timed out waiting for PVC $NAMESPACE/$PVC_NAME to bind (last phase: ${phase:-unknown})." >&2',
-        "exit 1",
     ]
+    if binding_manifest is not None:
+        binding_json = json.dumps(
+            {"apiVersion": "v1", "kind": "List", "items": [binding_manifest]},
+            indent=2,
+        )
+        lines.extend(
+            [
+                "# A hand-made RoleBinding with this name may carry extra subjects; never",
+                "# clobber it. Create our binding only when it is absent.",
+                f'if kubectl get rolebinding {q_role} --namespace "$NAMESPACE" >/dev/null 2>&1; then',
+                (f'  echo "RoleBinding {role_name} already exists in $NAMESPACE; leaving its subjects untouched."'),
+                "else",
+                "  kubectl apply -f - <<'LENS_STORAGE_RBAC_EOF'",
+                binding_json,
+                "LENS_STORAGE_RBAC_EOF",
+                "fi",
+            ]
+        )
+    lines.extend(
+        [
+            *unknown_subject_comment_lines,
+            "",
+            'echo "Waiting for PVC $NAMESPACE/$PVC_NAME to become Bound..."',
+            "for _ in $(seq 1 30); do",
+            '  phase="$(kubectl -n "$NAMESPACE" get pvc'
+            ' -o jsonpath=\'{.status.phase}\' -- "$PVC_NAME" 2>/dev/null || true)"',
+            '  if [ "$phase" = "Bound" ]; then',
+            '    echo "PVC $NAMESPACE/$PVC_NAME is Bound."',
+            "    exit 0",
+            "  fi",
+            "  sleep 2",
+            "done",
+            'echo "Timed out waiting for PVC $NAMESPACE/$PVC_NAME to bind (last phase: ${phase:-unknown})." >&2',
+            "exit 1",
+        ]
+    )
     return "\n".join(lines) + "\n"
 
 
@@ -2400,6 +2716,7 @@ async def verify_create_volume(
 ) -> StorageCreateVerifyResponse:
     """Verify Orchestration administrator setup for a new volume and register it in Lens."""
     assert request.volume_id is not None  # validated by StorageVolumeCreateVerifyRequest
+    request = resolve_create_request_namespace(request)
     existing = service.get(request.volume_id)
     if existing is not None:
         if reusable_volume(existing, request):
@@ -2713,38 +3030,12 @@ async def _can_run_user_scoped_delete(
     keep_model_files: bool,
 ) -> bool:
     """Return whether kubeconfig can clean up the volume's namespaced Jobs and PVC."""
-    from llm_d_lens.cluster.capabilities import CheckRule
-
     ns = pvc_namespace(volume)
-    rules: list[CheckRule] = []
+    rules = []
     if volume.pvc_name:
-        rules.extend(
-            [
-                CheckRule(
-                    verb="delete",
-                    api_group="",
-                    resource="persistentvolumeclaims",
-                    scope="namespace",
-                    namespace=ns,
-                ),
-                CheckRule(
-                    verb="list",
-                    api_group="",
-                    resource="persistentvolumeclaims",
-                    scope="namespace",
-                    namespace=ns,
-                ),
-            ]
-        )
+        rules.extend([rule for rule in _storage_delete_rules(ns) if rule.resource == "persistentvolumeclaims"])
     if not keep_model_files and list_model_cache_refs(volume.id):
-        rules.extend(
-            [
-                CheckRule(verb="create", api_group="batch", resource="jobs", scope="namespace", namespace=ns),
-                CheckRule(verb="delete", api_group="batch", resource="jobs", scope="namespace", namespace=ns),
-                CheckRule(verb="get", api_group="batch", resource="jobs", scope="namespace", namespace=ns),
-                CheckRule(verb="list", api_group="batch", resource="jobs", scope="namespace", namespace=ns),
-            ]
-        )
+        rules.extend([rule for rule in _storage_delete_rules(ns) if rule.resource in {"jobs", "pods"}])
     if not rules:
         return False
     try:

@@ -26,7 +26,7 @@ List Lens-managed clusters and optionally include draft records that have not be
 
 `hfTokenSecret` reports the namespace and name of the cluster's HF_TOKEN Secret, or `null` when the cluster has none. Only the location is returned; the token value stays on the target cluster and is never served by the API.
 
-`ClusterRecord` also includes `vllmImage` (`string | null`, custom OCI image reference or `null` when using the selected hardware profile's `runtime_image` default) and monitoring configuration fields: `monitoringMode` (`"managed"` or `"existing"`), `monitoringNamespace` (default `"llm-d-monitoring"`), `prometheusUrl`, `grafanaUrl`, `prometheusNodePort`, and `grafanaNodePort`.
+`ClusterRecord` also includes `lensNamespace` (the unified Lens namespace, default `lens-system-<short cluster id>`), `vllmImage` (`string | null`, custom OCI image reference or `null` when using the selected hardware profile's `runtime_image` default) and monitoring configuration fields: `monitoringMode` (`"managed"` or `"existing"`), `monitoringNamespace` (the cluster plan keeps it equal to the unified Lens namespace), `prometheusUrl`, `grafanaUrl`, `prometheusNodePort`, and `grafanaNodePort`.
 
     ```json
     {
@@ -48,7 +48,7 @@ List Lens-managed clusters and optionally include draft records that have not be
           "llmDRepoPath": "/cache/llm-d/v0.3.0",
           "llmDBenchmarkRepoPath": "/cache/llm-d-benchmark/main",
           "hfTokenSecret": {
-            "namespace": "llm-d-bench-storage-44395349",
+            "namespace": "lens-system-44395349",
             "name": "hf-token-c758ced0"
           },
           "draft": false
@@ -81,7 +81,12 @@ List Lens-managed clusters and optionally include draft records that have not be
     **`GET /api/cluster/clusters/{cluster_id}`**
 
     Returns `ClusterDetailResponse`:
-    `{cluster, plan, planHash, planVersion, draftHfTokenSaved, executionOperations, executionCompletedAt, executionCompletedPlanHash}`.
+    `{cluster, plan, planHash, planVersion, draftHfTokenSaved, executionOperations, executionCompletedAt, executionCompletedPlanHash, lensNamespaceImmutable}`.
+
+    - `lensNamespaceImmutable`: `boolean` indicating that the unified Lens
+      namespace can no longer change (the cluster is finalized, execution has
+      started, or the operation ledger is non-empty). Disable the wizard field
+      or **Edit cluster** control when true.
 
     - `draftHfTokenSaved`: `boolean` indicating whether the caller has an
       encrypted draft Hugging Face token saved for this draft cluster (always
@@ -193,6 +198,7 @@ llm-d component versions are fixed by the Lens stack profile (see [Get supported
     - `name` (`string`, form): cluster display name.
     - `description` (`string`, form, optional): free-form description.
     - `file` (`file`, form): UTF-8 kubeconfig upload.
+    - `lensNamespace` (`string`, form, optional): the unified namespace that holds every namespaced Lens component for this cluster (DNS-1123 label, at most 63 characters). It must not be a protected cluster namespace (unless it is the kubeconfig's own namespace) or use the reserved `lens-deploy-` pool prefix; invalid values return `422 invalid_lens_namespace`. When omitted the plan defaults to `lens-system-<short cluster id>`.
     - `proxy` (`string`, form, optional): JSON string matching `ProxyConfigDTO`.
     - `llmDRef` (`string`, form, optional): ignored — the `llm-d` version comes from the stack profile.
     - `llmDBenchmarkRef` (`string`, form, optional): ignored — the `llm-d-benchmark` version comes from the stack profile.
@@ -211,6 +217,7 @@ llm-d component versions are fixed by the Lens stack profile (see [Get supported
       "name": "Primary cluster",
       "description": "Shared production GPU cluster",
       "file": "<uploaded kubeconfig.yaml UTF-8 file>",
+      "lensNamespace": "lens-system-1234abcd",
       "proxy": "{"mode":"custom","httpProxy":"http://proxy.example:3128","httpsProxy":"http://proxy.example:3128","noProxy":"127.0.0.1,localhost,.svc"}",
       "llmDRef": "v0.3.0",
       "llmDBenchmarkRef": "main",
@@ -236,6 +243,7 @@ llm-d component versions are fixed by the Lens stack profile (see [Get supported
         },
         "llmDRef": "v0.3.0",
         "llmDBenchmarkRef": "main",
+        "lensNamespace": "lens-system-1234abcd",
         "draft": true
       },
       "sessionId": "f4c15c0a-8c1f-4eb7-b4d7-ef83f22c2e9b"
@@ -265,6 +273,7 @@ llm-d component versions are fixed by the Lens stack profile (see [Get supported
         no_proxy="127.0.0.1,localhost,.svc",
         llm_d_ref="v0.3.0",
         llm_d_lensmark_ref="main",
+        lens_namespace="lens-system-1234abcd",
         vllm_image="ghcr.io/example/vllm:v0.8.0",
         draft=True,
     )
@@ -277,13 +286,16 @@ llm-d component versions are fixed by the Lens stack profile (see [Get supported
 ### Update a cluster
 
 Patch a cluster's editable settings (name, description, proxy, gateway and inotify settings). The kubeconfig and draft state are not part of this patch contract; finalize with `POST /execution/complete`. Version fields (`llmDRef`, `llmDBenchmarkRef`, `routerVersion`, `gieVersion`, `ippVersion`) are server-managed from the stack profile and ignored on input.
-Gateway namespace prefixes are scoped to the stable Lens cluster-registration
-short ID. For registration `1234abcd`, the default becomes
-`lens-gateway-1234abcd`; `gatewayNamespace: "custom"` resolves to
-`custom-1234abcd`. Passing that suffixed value again does not append it twice.
-Cluster responses report the effective namespace, including existing records
-that previously used the shared `lens-gateway` default. This is also the behavior
-of `service.update_cluster_settings(..., gateway_namespace="custom")`.
+The Gateway is namespaced into the cluster's unified lens namespace. For
+registration `1234abcd` the default lens namespace is `lens-system-1234abcd`,
+and `gatewayNamespace` is normalized to that same namespace. `lensNamespace`
+changes the unified namespace; cluster responses report the effective values.
+`lensNamespace` is immutable once the cluster is finalized, its execution has
+started, or its operation ledger is non-empty; changing it then returns
+`409 lens_namespace_immutable`. A PATCH that rewrites the draft plan also returns
+`plan`, `planHash`, and `planVersion` so the wizard can adopt the new hash
+immediately. This is also the behavior of
+`service.update_cluster_settings(..., lens_namespace="lens-system-custom")`.
 
 <Tabs>
   <TabItem value="rest-api" label="REST API">
@@ -296,15 +308,16 @@ of `service.update_cluster_settings(..., gateway_namespace="custom")`.
     - `proxy` (`ProxyConfigDTO`, optional)
     - `llmDRef` (`string`, optional)
     - `llmDBenchmarkRef` (`string`, optional)
+    - `lensNamespace` (`string`, optional): unified namespace for every namespaced Lens component (DNS-1123 label, at most 63 characters). It must not be a protected cluster namespace (unless it is the kubeconfig's own namespace) or use the reserved `lens-deploy-` pool prefix, and it is immutable once the cluster is finalized, its execution has started, or its ledger is non-empty (`409 lens_namespace_immutable`). Invalid values return `422 invalid_lens_namespace`.
     - `gatewayProvider` (`string`, optional): may be assigned once when the cluster has no provider yet; after that it is immutable and a different value returns `422 gateway_provider_immutable`.
-    - `gatewayNamespace` (`string`, optional): namespace prefix, at most 63 characters; receives the registration's stable short-ID suffix.
+    - `gatewayNamespace` (`string`, optional): normalized to the unified lens namespace, at most 63 characters.
     - `gatewayPort` (`integer`, optional)
     - `gatewayPublicUrl` (`string`, optional): externally reachable Gateway host/IP — Lens adds the exposed port; empty derives it.
     - `draft`: not accepted. Sending it returns `400 draft_update_forbidden`.
     - `gatewayAuthzHost` (`string`): the host/IP this cluster uses to reach Lens (required for providers with a Lens address hook; Lens adds its own serving port; empty fills in this host's address).
     - `inotifyMaxUserInstances` (`integer`, optional): per-uid inotify instance limit applied to every node (default `8192`).
     - `monitoringMode` (`string`, optional): `"managed"` or `"existing"`.
-    - `monitoringNamespace` (`string`, optional): namespace for the monitoring stack (default `"llm-d-monitoring"`).
+    - `monitoringNamespace` (`string`, optional): namespace for the monitoring stack; the cluster plan keeps it equal to the unified lens namespace.
     - `prometheusUrl` (`string`, optional): explicit HTTP/HTTPS Prometheus URL; send `""` or `null` to clear.
     - `grafanaUrl` (`string`, optional): explicit HTTP/HTTPS Grafana URL; send `""` or `null` to clear.
     - `prometheusNodePort` (`integer`, optional): Prometheus NodePort (`30000`–`32767`); send `null` to clear.
@@ -328,7 +341,9 @@ of `service.update_cluster_settings(..., gateway_namespace="custom")`.
     }
     ```
 
-    Response: `CreateClusterResponse` with the updated record.
+    Response: `CreateClusterResponse` with the updated record. When the patch
+    rewrites the draft plan, the response also includes `plan`, `planHash`, and
+    `planVersion`; otherwise those fields are `null`.
 
     ```json
     {
@@ -348,7 +363,10 @@ of `service.update_cluster_settings(..., gateway_namespace="custom")`.
         "llmDBenchmarkRef": "main",
         "draft": false
       },
-      "sessionId": null
+      "sessionId": null,
+      "plan": null,
+      "planHash": null,
+      "planVersion": null
     }
     ```
   </TabItem>
@@ -401,7 +419,7 @@ Rotation rewrites only this cluster-level Secret. The namespace-local `llm-d-hf-
 
     ```json
     {
-      "namespace": "llm-d-bench-storage-44395349",
+      "namespace": "lens-system-44395349",
       "name": "hf-token-c758ced0"
     }
     ```
@@ -422,7 +440,7 @@ Rotation rewrites only this cluster-level Secret. The namespace-local `llm-d-hf-
         service.update_hf_token_secret(
             cluster,
             "hf_rotatedTokenValue",
-            namespace="llm-d-bench-storage-44395349",
+            namespace="lens-system-44395349",
             name="hf-token-rotated",
         )
     )
@@ -540,16 +558,17 @@ The plan is Lens state. Saving it never mutates the target cluster.
 
     Accepts a `ProvisioningPlan` JSON body and optional `If-Match: <planHash>`.
     Draft-only; an active cluster returns `409 cluster_not_draft`. A stale
-    `If-Match` returns `409 plan_conflict`. `plan.stack.vllmImage` (optional OCI container image reference requiring `:tag` or `@sha256:` digest) is preserved if omitted from `stack`, or cleared to `null` (the selected hardware profile's `runtime_image` default) when explicitly set to `null` or `""`. `plan.monitoring.autoDiscovered`
+    `If-Match` returns `409 plan_conflict`. `plan.lensNamespace` (DNS-1123 label
+    of at most 63 characters, default `lens-system-<short cluster id>`) is the
+    one namespace that holds every namespaced Lens component; it must not be a
+    protected cluster namespace (unless it is the kubeconfig's own namespace) or
+    use the reserved `lens-deploy-` prefix. Normalization forces the Gateway,
+    storage, HF token Secret, monitoring, and image pre-pull namespaces to it.
+    Changing it after execution has started or the operation ledger is non-empty
+    returns `409 lens_namespace_immutable`.
+    `plan.stack.vllmImage` (optional OCI container image reference requiring `:tag` or `@sha256:` digest) is preserved if omitted from `stack`, or cleared to `null` (the selected hardware profile's `runtime_image` default) when explicitly set to `null` or `""`. `plan.monitoring.autoDiscovered`
     tracks runtime-discovered endpoint fields (`prometheusUrl`, `grafanaUrl`,
     `prometheusNodePort`, `grafanaNodePort`, `host`) without changing `planHash`.
-    When `tokenSource` is `create-secret`
-    with an empty or default `llm-d-bench-storage*` namespace, the route
-    automatically aligns `secretNamespace` onto the edit kubeconfig's
-    SSAR-verified writable namespace (setting `secretNamespaceMode` to `existing`
-    and aligning default `handoff.namespace`), while preserving explicit custom
-    namespaces and `existing-secret:*` and falling back cleanly when Kubernetes
-    is unreachable.
   </TabItem>
   <TabItem value="python-api" label="Python API">
     ```python
@@ -567,6 +586,51 @@ The plan is Lens state. Saving it never mutates the target cluster.
   </TabItem>
 </Tabs>
 
+### Detect components before install
+
+Search for every component the stored plan would install by its signature across
+namespaces. Nothing is installed and the response also includes the current
+deployment namespace pool state.
+
+<Tabs>
+  <TabItem value="rest-api" label="REST API">
+    **`GET /api/cluster/clusters/{cluster_id}/component-detection`**
+
+    Response (`ComponentDetectionResponse`):
+
+    ```json
+    {
+      "planHash": "8f14e45fceea167a",
+      "components": [
+        {"key": "gateway:istio", "title": "Istio", "state": "skipped-existing", "namespace": "istio-system", "version": "1.29.10", "requiredVersion": "1.29.10", "detail": null, "action": "skip"},
+        {"key": "ipp", "title": "Inference Payload Processor", "state": "absent", "namespace": "lens-system-1234abcd", "version": null, "requiredVersion": "v1.0.0", "detail": null, "action": "install"}
+      ],
+      "skipped": ["gateway:istio"],
+      "install": ["ipp"],
+      "errors": [],
+      "adminRequired": [],
+      "pool": {"available": 20, "adminRequired": false}
+    }
+    ```
+
+    A version mismatch or unhealthy component appears in `errors`; a component
+    Lens cannot inspect appears in `adminRequired` and is detected again by the
+    administrator script.
+  </TabItem>
+  <TabItem value="python-api" label="Python API">
+    ```python
+    import asyncio
+
+    from llm_d_lens.cluster import component_detection, guard
+    from llm_d_lens.infrastructure.kubernetes import scoped_runner
+
+    state = guard.require_plan("cluster-a", None)
+    results = asyncio.run(component_detection.detect_components(scoped_runner("cluster-a"), state.plan))
+    print(component_detection.detection_summary(results))
+    ```
+  </TabItem>
+</Tabs>
+
 ### Check operation permissions
 
 <Tabs>
@@ -576,14 +640,16 @@ The plan is Lens state. Saving it never mutates the target cluster.
     Returns `OperationReport`:
     `{planHash, planVersion, plan, status, sufficient, userOperations, adminOperations, lensOperations, blockedOperations, missing, marker, remediation}`.
     `status` is `ready`, `admin_required`, or `blocked`. The check never mutates
-    the target Kubernetes cluster; for an idle draft cluster with update
-    permission, it may auto-align an eligible default `create-secret` /
-    `handoff` namespace in Lens state onto the edit kubeconfig's writable
-    namespace and return the updated `plan`, `planHash`, and `planVersion`.
-    The check includes a cluster-wide wildcard SSAR probe (`*/*/*`) for remote
-    overlay operations and applies reverse dependency closure promotion so any
-    unfinished, promotable upstream dependencies of an Orchestration
-    administrator operation are also promoted into `adminOperations`.
+    the target Kubernetes cluster. It first detects components across namespaces:
+    a healthy component at the required version is removed from the split,
+    a version mismatch or unhealthy component becomes blocked, and an
+    undeterminable component becomes an administrator operation that detects
+    first. A pending deployment namespace pool adds the synthetic
+    `namespace-pool.admin` administrator operation. The check includes a
+    cluster-wide wildcard SSAR probe (`*/*/*`) for remote overlay operations and
+    applies reverse dependency closure promotion so any unfinished, promotable
+    upstream dependencies of an Orchestration administrator operation are also
+    promoted into `adminOperations`.
   </TabItem>
   <TabItem value="python-api" label="Python API">
     ```python
@@ -861,7 +927,7 @@ Report whether the pinned Gateway API, Gateway API Inference Extension and llm-d
 
 ### Get LeaderWorkerSet status
 
-Report whether the pinned LeaderWorkerSet CRD and controller are present on the cluster.
+Report whether the pinned LeaderWorkerSet CRD and controller are present on the cluster. `namespace` is the detected controller namespace (normally the unified Lens namespace; a reused pre-existing installation may report another namespace).
 
 <Tabs>
   <TabItem value="rest-api" label="REST API">
@@ -873,7 +939,7 @@ Report whether the pinned LeaderWorkerSet CRD and controller are present on the 
       "crd": "ready",
       "controller": "ready",
       "version": "v1.0.0",
-      "namespace": "lws-system",
+      "namespace": "lens-system-1234abcd",
       "message": ""
     }
     ```
@@ -1005,17 +1071,77 @@ Check whether roles such as prefill and decode can be placed on whole free PCIe 
   </TabItem>
 </Tabs>
 
+### Preview cluster deletion
+
+Read what each independent deletion option would remove before confirming.
+Options default to `false`, matching the unchecked confirmation checkboxes.
+
+<Tabs>
+  <TabItem value="rest-api" label="REST API">
+    **`GET /api/cluster/clusters/{cluster_id}/deletion-preview`**
+
+    Query parameters:
+    - `cleanDeployments` (`boolean`, default `false`)
+    - `deleteLensNamespace` (`boolean`, default `false`)
+    - `deleteCrds` (`boolean`, default `false`)
+
+    Response (`ClusterDeletionPreviewResponse`):
+
+    ```json
+    {
+      "clusterId": "cluster-a",
+      "deployments": [
+        {"executionId": "exec-1", "runId": "run-1", "namespace": "lens-deploy-01", "status": "running", "displayName": "qwen", "modelServices": ["Qwen service"]}
+      ],
+      "deploymentNamespaces": ["lens-deploy-01"],
+      "lensNamespace": "lens-system-1234abcd",
+      "crds": ["leaderworkersets.leaderworkerset.x-k8s.io"],
+      "crdsNotDeleted": [
+        {"name": "gateways.gateway.networking.k8s.io", "component": "gateway.crds", "reason": "Gateway API already existed when the cluster was registered; its CRDs are not deleted"}
+      ],
+      "operations": [],
+      "notDeleted": [
+        {"name": "gateway:istio", "component": "Istio", "reason": "Istio already existed when the cluster was registered; it is not deleted"}
+      ],
+      "modelServices": [],
+      "warnings": [
+        {"code": "deployments_kept", "message": "1 deployment will be left running outside Lens management and continue using cluster GPUs."}
+      ],
+      "options": {"cleanDeployments": false, "deleteLensNamespace": false, "deleteCrds": false}
+    }
+    ```
+
+    `notDeleted` lists components Lens keeps, `crdsNotDeleted` lists known CRD
+    candidates it will not delete with the reason, and `warnings` covers risky
+    combinations including `lens_namespace_preexisting` and
+    `lens_namespace_protected`. Deployment pool namespaces are never deleted.
+  </TabItem>
+  <TabItem value="python-api" label="Python API">
+    ```python
+    import asyncio
+
+    from llm_d_lens.cluster import registry, service
+
+    cluster = registry.require_cluster("cluster-a")
+    preview = asyncio.run(service.deletion_preview(
+        cluster, clean_deployments=False, delete_lens_namespace=False, delete_crds=False,
+    ))
+    print(preview["warnings"], preview["notDeleted"])
+    ```
+  </TabItem>
+</Tabs>
+
 ### Delete a cluster
 
 Delete a Lens-managed cluster record and clean up related state. This should only be used when the cluster should be removed from Lens entirely.
 
 Deletion uses a two-phase cleanup flow so namespace-scoped `edit` kubeconfigs do not get stuck when cluster-scoped or cross-namespace cleanup requires orchestration administrator privileges:
 
-- **Step A (best-effort with stored kubeconfig)**: Lens removes the resources it is permitted to delete in the cluster, including the registration's isolated Gateway namespace (normally `lens-gateway-<cluster-id>`) or, for shared/existing Gateway namespaces (`namespaceMode: "existing"` or a non-deletable namespace), only Lens-owned Gateway resources (`gateway.gateway.networking.k8s.io/<gateway_name>` and best-effort provider/authz/`lens-node-sysctl` companions). For `HF_TOKEN` secrets, `existing-secret:*` and `existing`-mode secret namespaces are never deleted; `create-secret` resources with a `create`-mode namespace are deleted as `hf-secret.namespace` when not protected or shared, post-creation rotated HF Secrets are deleted at the Secret level only, and legacy plan-less external secret namespaces are deleted only when Lens-owned or empty of non-injected objects. Protected namespaces (`default`, `kube-system`, `kube-public`, `kube-node-lease`, `istio-system`, `envoy-gateway-system`, `envoy-ai-gateway-system`, `agentgateway-system`), `lens-gateway`, `llm-d-bench-storage`, and the kubeconfig/handoff namespace are never deleted. For a draft cluster, attached Storage volumes are also removed together with their `PersistentVolumeClaim` and `PersistentVolume` objects (underlying NFS or host-path files are kept because `Retain` is used).
+- **Three independent options (all default `false`)**: `cleanDeployments` cleans deployment resources in pool namespaces and keeps the namespaces, their RBAC, and markers; `deleteLensNamespace` deletes the lens namespace and every component inside it; `deleteCrds` deletes only cluster-scoped CRDs Lens can prove it created. CRDs that already existed at detection time, and components Lens skipped, are never deleted. Deployment pool namespaces (`lens-deploy-*`) are never deleted by any option. Protected namespaces (`default`, `kube-system`, `kube-public`, `kube-node-lease`, `istio-system`, `envoy-gateway-system`, `envoy-ai-gateway-system`, `agentgateway-system`), the kubeconfig/handoff namespace, and `existing-secret:*` Secrets are never deleted. Model-service member rows for this cluster are removed, and the Envoy AI Gateway per-Gateway filter-config Secret is deleted only when it is unowned. For a draft cluster, attached Storage volumes are also removed together with their `PersistentVolumeClaim` and `PersistentVolume` objects (underlying NFS or host-path files are kept because `Retain` is used).
 - **Step B (orchestration administrator handoff)**: If any required cleanup operations fail with `403` / RBAC errors, Lens checks for a completion marker `ConfigMap` (`lens-admin-cleanup-<cluster_id>`) in `marker.namespace` matching the expected `clusterId`, `status: "completed"`, `cleanupDigest`, and all unverified operations. If not yet completed, Lens returns `409` with code `cluster_admin_cleanup_required` (RFC-7807) containing the idempotent `script`, `cleanupDigest`, `operations`, `completedOperations`, `marker`, `canVerifyMarker`, and `confirmRequired` so an orchestration administrator can run the script and the user can retry deletion.
 - **Offline / unreachable fallback**: If the cluster is unreachable during deletion, Lens returns `502` with code `cluster_gateway_cleanup_failed` and includes the idempotent `script` and `cleanupDigest` in the error payload. Passing `confirmAdminCleanup=true` acknowledges manual cleanup and removes the Lens registration record.
 
-A non-draft cluster that still has available deployments or Storage volumes is always rejected with `409` (`cluster_has_available_deployments` or `cluster_has_storage_volumes`), even when `confirmAdminCleanup=true`.
+A non-draft cluster that still has Storage volumes is always rejected with `409 cluster_has_storage_volumes`, even when `confirmAdminCleanup=true`. Deployments do not block deletion; `cleanDeployments` removes their resources and otherwise they are kept with a warning.
 
 For clusters where a temporary orchestration administrator kubeconfig can be supplied directly, `POST /api/cluster/clusters/{cluster_id}/cleanup` remains available as an alternative.
 
@@ -1026,12 +1152,15 @@ For clusters where a temporary orchestration administrator kubeconfig can be sup
     Request: no request body.
 
     - `cluster_id` (`string`, path): target cluster id.
+    - `cleanDeployments` (`boolean`, query, default `false`): clean deployment resources in pool namespaces; namespaces, RBAC, and markers are kept.
+    - `deleteLensNamespace` (`boolean`, query, default `false`): delete the lens namespace and every component inside it.
+    - `deleteCrds` (`boolean`, query, default `false`): delete only cluster-scoped CRDs Lens can prove it installed.
     - `confirmAdminCleanup` (`boolean`, query, default `false`): when `true`, confirms that an orchestration administrator has already run the cleanup script when marker verification is unavailable (`canVerifyMarker: false`) or the cluster is unreachable (`502`).
 
     Response: `204 No Content`. This endpoint does not return a JSON body.
 
     Failure:
-    - `409 cluster_has_available_deployments` or `409 cluster_has_storage_volumes` if a finalized cluster still has those resources.
+    - `409 cluster_has_storage_volumes` if a finalized cluster still has Storage volumes. Deployments are cleaned by `cleanDeployments` or kept with a warning.
     - `409 cluster_admin_cleanup_required` if required remote cleanup needs orchestration administrator privileges (includes `script`, `cleanupDigest`, `operations`, `completedOperations`, `marker`, `canVerifyMarker`, and `confirmRequired`).
     - `502 cluster_gateway_cleanup_failed` if the cluster is unreachable or required cleanup failed without `confirmAdminCleanup=true` (includes `script` and `cleanupDigest` when available).
   </TabItem>
@@ -1044,7 +1173,13 @@ For clusters where a temporary orchestration administrator kubeconfig can be sup
     from llm_d_lens.cluster import service
 
     async def main() -> None:
-        await service.delete_cluster("cluster-a", confirm_admin_cleanup=False)
+        await service.delete_cluster(
+            "cluster-a",
+            clean_deployments=False,
+            delete_lens_namespace=False,
+            delete_crds=False,
+            confirm_admin_cleanup=False,
+        )
 
     asyncio.run(main())
     ```

@@ -541,10 +541,11 @@ async def model_binding(request, body: dict) -> dict:
     await require_internal_permission(request, f"/api/v1/storage/volumes/{volume_id}")
     volume = await get_volume(volume_id, request)
     namespace = (
-        (volume.get("dynamicPvc") or {}).get("namespace")
+        volume.get("namespace")
+        or (volume.get("dynamicPvc") or {}).get("namespace")
         or (volume.get("localDisk") or {}).get("namespace")
         or (volume.get("nfs") or {}).get("namespace")
-        or "llm-d-bench-storage"
+        or ""
     )
     if entry["clusterId"] != body["clusterId"] or volume["clusterId"] != body["clusterId"]:
         raise GuideError("Cached model and storage must belong to the selected cluster.")

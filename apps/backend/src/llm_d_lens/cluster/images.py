@@ -178,6 +178,25 @@ def _images_from_stored_plan(cluster_id: str) -> list[str]:
     return []
 
 
+def _images_namespace(cluster_id: str) -> str:
+    """The unified lens namespace for this cluster (legacy fallback if no plan)."""
+    with contextlib.suppress(Exception):
+        from llm_d_lens.cluster.guard import load_plan  # noqa: PLC0415
+
+        state = load_plan(cluster_id)
+        if state is not None:
+            namespace = state.plan.stack.images_namespace or state.plan.lens_namespace
+            if namespace:
+                return namespace
+    with contextlib.suppress(Exception):
+        from llm_d_lens.cluster.registry import get_cluster  # noqa: PLC0415
+
+        cluster = get_cluster(cluster_id)
+        if cluster is not None and cluster.lens_namespace:
+            return cluster.lens_namespace
+    return IMAGES_NAMESPACE
+
+
 async def start_image_prepull(
     cluster_id: str,
     accelerators: list[str],
@@ -199,9 +218,10 @@ async def start_image_prepull(
         return {"state": "idle", "desired": 0, "ready": 0, "nodes": [], "images": []}
     _LAST_IMAGES[cluster_id] = images
     runner = scoped_runner(cluster_id)
-    namespace_manifest = json.dumps({"apiVersion": "v1", "kind": "Namespace", "metadata": {"name": IMAGES_NAMESPACE}})
+    images_namespace = _images_namespace(cluster_id)
+    namespace_manifest = json.dumps({"apiVersion": "v1", "kind": "Namespace", "metadata": {"name": images_namespace}})
     await runner.run(["kubectl", "apply", "-f", "-"], input=namespace_manifest, timeout=_APPLY_TIMEOUT)
-    manifest = render_image_puller_daemonset(images, namespace=IMAGES_NAMESPACE, name=IMAGES_NAME, image=PULLER_IMAGE)
+    manifest = render_image_puller_daemonset(images, namespace=images_namespace, name=IMAGES_NAME, image=PULLER_IMAGE)
     await runner.run(["kubectl", "apply", "-f", "-"], input=manifest, timeout=_APPLY_TIMEOUT)
     return await image_prepull_status(cluster_id, images=images)
 
@@ -213,7 +233,7 @@ async def image_prepull_status(cluster_id: str, *, images: list[str] | None = No
         resolved_images = _images_from_stored_plan(cluster_id)
     runner = scoped_runner(cluster_id)
     result = await runner.run(
-        ["kubectl", "get", "daemonset", IMAGES_NAME, "-n", IMAGES_NAMESPACE, "-o", "json"],
+        ["kubectl", "get", "daemonset", IMAGES_NAME, "-n", _images_namespace(cluster_id), "-o", "json"],
         timeout=_QUERY_TIMEOUT,
     )
     if result.returncode != 0:
@@ -221,7 +241,7 @@ async def image_prepull_status(cluster_id: str, *, images: list[str] | None = No
     desired = int(json.loads(result.stdout).get("status", {}).get("desiredNumberScheduled") or 0)
 
     pods = await runner.run(
-        ["kubectl", "get", "pods", "-n", IMAGES_NAMESPACE, "-l", f"app={IMAGES_NAME}", "-o", "json"],
+        ["kubectl", "get", "pods", "-n", _images_namespace(cluster_id), "-l", f"app={IMAGES_NAME}", "-o", "json"],
         timeout=_QUERY_TIMEOUT,
     )
     # Per-image readiness, keyed by the container name `pull-<index>`.
@@ -274,6 +294,6 @@ async def stop_image_prepull(cluster_id: str) -> None:
     """Remove the puller DaemonSet (best effort)."""
     runner = scoped_runner(cluster_id)
     await runner.run(
-        ["kubectl", "delete", "daemonset", IMAGES_NAME, "-n", IMAGES_NAMESPACE, "--ignore-not-found=true"],
+        ["kubectl", "delete", "daemonset", IMAGES_NAME, "-n", _images_namespace(cluster_id), "--ignore-not-found=true"],
         timeout=_QUERY_TIMEOUT,
     )

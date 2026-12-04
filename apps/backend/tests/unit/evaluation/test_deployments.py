@@ -960,7 +960,47 @@ def _sample_guide_config(
     )
 
 
+#: (cluster_id, count) requests made to the deployment namespace pool by evaluation preflight.
+POOL_CAPACITY_CALLS: list[tuple[str, int]] = []
+
+
+def _seed_pool_claims(*namespaces: str, cluster_id: str = "cluster-1", owner: str = "alice") -> None:
+    """Record pool claims held by this Lens so the namespaces can be pinned explicitly."""
+    from unittest.mock import patch
+
+    from llm_d_lens.auth.records import UserRecord
+    from llm_d_lens.db.dao.cluster import ClusterDao, DeploymentNamespaceDao
+    from llm_d_lens.db.dao.user import UserDao
+    from llm_d_lens.deploy.contracts import DeploymentPoolNamespace, PoolNamespaceState
+    from llm_d_lens.deploy.namespace_pool import pool_number
+
+    dao = ClusterDao()
+    with patch.object(dao, "_new_cluster_id", return_value=cluster_id):
+        dao.create(cluster_id, "", "")
+    UserDao().create(UserRecord(id=owner, username=owner))
+    for namespace in namespaces:
+        DeploymentNamespaceDao().save(
+            DeploymentPoolNamespace(
+                cluster_id=cluster_id,
+                namespace=namespace,
+                number=pool_number(namespace),
+                state=PoolNamespaceState.LOCKED,
+                holder_draft_id=f"claim-{namespace}",
+                owner_user_id=owner,
+            )
+        )
+
+
 def _patch_create_evaluation_env(monkeypatch, tmp_path, artifacts_by_id, *, can_create_namespaces=False):
+    from llm_d_lens.deploy import namespace_pool
+
+    POOL_CAPACITY_CALLS.clear()
+    monkeypatch.setattr(router, "owner_for_create", lambda _: "alice")
+
+    async def _capacity(cluster_id, count=1, **_kwargs):
+        POOL_CAPACITY_CALLS.append((cluster_id, count))
+
+    monkeypatch.setattr(namespace_pool, "ensure_capacity", _capacity)
     monkeypatch.setenv("LENS_DATA_DIR", str(tmp_path))
     monkeypatch.setattr(router, "deployment_runtime_overrides", lambda *_: {})
     monkeypatch.setattr(
@@ -1016,8 +1056,8 @@ async def test_create_evaluation_preflight_deduplicates_groups_returns_403_then_
                 "sufficient": False,
                 "canCreateNamespaces": False,
                 "clusterId": req.cluster_id,
-                "namespace": "llmd-setup1",
-                "namespaces": ["llmd-setup1", "llmd-setup1-vllm", "llmd-setup2"],
+                "namespace": "lens-deploy-50",
+                "namespaces": ["lens-deploy-50", "lens-deploy-51", "lens-deploy-52"],
                 "identity": "user:edit",
                 "adminOperations": [],
                 "userOperations": [],
@@ -1064,14 +1104,30 @@ async def test_create_evaluation_preflight_deduplicates_groups_returns_403_then_
         ],
     }
 
-    resp = await router.create_evaluation(EvaluationCreateRequest(**request_body))
+    # Without pinned namespaces every deployment group gets a pool namespace when it deploys:
+    # preflight only checks pool capacity (3 groups; kubernetes-service reuses the guide pods).
+    queued = await router.create_evaluation(EvaluationCreateRequest(**request_body))
+    assert queued["status"] == "queued"
+    assert POOL_CAPACITY_CALLS == [("cluster-1", 1)]
+    assert recorded_targets == []
+    await tasks[queued["id"]]
+    saved.clear()
+
+    # Explicitly pinned (claimed) pool namespaces are permission-checked per deployment group.
+    verified_map = {
+        "setup-1:guide": "lens-deploy-47",
+        "setup-2:guide": "lens-deploy-49",
+        "setup-1:baseline:direct-vllm": "lens-deploy-48",
+    }
+    _seed_pool_claims(*verified_map.values())
+    request_body["namespace_claim_ids"] = {key: f"claim-{ns}" for key, ns in verified_map.items()}
+    resp = await router.create_evaluation(
+        EvaluationCreateRequest(**{**request_body, "target_namespaces": verified_map})
+    )
     assert resp.status_code == 403
     payload = json.loads(resp.body)
     assert payload["code"] == "deployment_admin_setup_required"
     assert saved == []
-    assert tasks == {}
-    # 3 distinct groups: setup-1:guide (2 scenarios deduplicated), setup-1:baseline:direct-vllm, setup-2:guide
-    # (kubernetes-service excluded!)
     assert [t.key for t in recorded_targets[0]] == [
         "setup-1:guide",
         "setup-2:guide",
@@ -1083,11 +1139,6 @@ async def test_create_evaluation_preflight_deduplicates_groups_returns_403_then_
     assert by_key["setup-1:baseline:direct-vllm"].uses_router is False
 
     sufficient_flag["value"] = True
-    verified_map = {
-        "setup-1:guide": "llmd-setup-1",
-        "setup-2:guide": "llmd-setup-2",
-        "setup-1:baseline:direct-vllm": "llmd-setup-1-vllm",
-    }
     workflow = await router.create_evaluation(
         EvaluationCreateRequest(**{**request_body, "target_namespaces": verified_map})
     )
@@ -1097,23 +1148,23 @@ async def test_create_evaluation_preflight_deduplicates_groups_returns_403_then_
 
     guide_cases = [c for c in workflow["cases"] if c.get("deployment_group_id") == "setup-1:guide"]
     assert len(guide_cases) == 2
-    assert all(c["target_namespace"] == "llmd-setup-1" for c in guide_cases)
+    assert all(c["target_namespace"] == "lens-deploy-47" for c in guide_cases)
     ks_cases = [c for c in workflow["cases"] if c.get("baseline_type") == "kubernetes-service"]
     assert all("target_namespace" not in c for c in ks_cases)
     direct_case = next(c for c in workflow["cases"] if c.get("deployment_group_id") == "setup-1:baseline:direct-vllm")
-    assert direct_case["target_namespace"] == "llmd-setup-1-vllm"
+    assert direct_case["target_namespace"] == "lens-deploy-48"
     deploy_req = router._evaluation_deployment_request(workflow, direct_case)
-    assert deploy_req.provenance["target_namespace"] == "llmd-setup-1-vllm"
+    assert deploy_req.provenance["target_namespace"] == "lens-deploy-48"
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("target_namespaces", "expected_code"),
     [
-        ({"unknown:guide": "llmd-valid-1"}, "invalid_target_namespace_key"),
+        ({"unknown:guide": "lens-deploy-54"}, "invalid_target_namespace_key"),
         ({"setup-1:guide": "kube-system"}, "protected_namespace"),
         ({"setup-1:guide": "not-prefixed"}, "invalid_namespace"),
-        ({"setup-1:guide": "llmd-same", "setup-2:guide": "llmd-same"}, "duplicate_namespace"),
+        ({"setup-1:guide": "lens-deploy-46", "setup-2:guide": "lens-deploy-46"}, "duplicate_namespace"),
     ],
 )
 async def test_create_evaluation_rejects_invalid_target_namespaces_422(
@@ -1122,12 +1173,13 @@ async def test_create_evaluation_rejects_invalid_target_namespaces_422(
     import json
 
     capabilities = _install_capabilities_target_compat(monkeypatch)
-    monkeypatch.setattr(capabilities, "_namespace_prefix", lambda: "llmd-")
+    monkeypatch.setattr(capabilities, "_namespace_prefix", lambda: "lens-deploy-")
     a1 = "00000000-0000-4000-8000-000000000111"
     a2 = "00000000-0000-4000-8000-000000000112"
     saved, tasks, _ = _patch_create_evaluation_env(
         monkeypatch, tmp_path, {a1: _sample_guide_config(), a2: _sample_guide_config()}
     )
+    _seed_pool_claims("lens-deploy-46", "lens-deploy-54")
     req = EvaluationCreateRequest(
         cluster_session_id="00000000-0000-4000-8000-000000000199",
         benchmark_plans=[
@@ -1135,6 +1187,7 @@ async def test_create_evaluation_rejects_invalid_target_namespaces_422(
             {"id": "setup-2", "configuration_artifact_id": a2, "include_baseline": False},
         ],
         target_namespaces=target_namespaces,
+        namespace_claim_ids={key: f"claim-{ns}" for key, ns in target_namespaces.items()},
     )
     resp = await router.create_evaluation(req)
     assert resp.status_code == 422
@@ -1165,13 +1218,46 @@ async def test_create_evaluation_propagates_401_and_503_without_handoff(
         raise exc_factory(capabilities)
 
     monkeypatch.setattr(capabilities, "check_deployment_permissions", failing_check)
+    _seed_pool_claims("lens-deploy-41")
     req = EvaluationCreateRequest(
         cluster_session_id="00000000-0000-4000-8000-000000000199",
         benchmark_plans=[{"id": "setup-1", "configuration_artifact_id": a1, "include_baseline": False}],
+        target_namespaces={"setup-1:guide": "lens-deploy-41"},
+        namespace_claim_ids={"setup-1:guide": "claim-lens-deploy-41"},
     )
     resp = await router.create_evaluation(req)
     assert resp.status_code == expected_status
     assert json.loads(resp.body)["code"] == expected_code
+    assert saved == []
+    assert tasks == {}
+
+
+@pytest.mark.asyncio
+async def test_create_evaluation_surfaces_pool_expansion_script_when_no_namespace_is_available(monkeypatch, tmp_path):
+    import json
+
+    from llm_d_lens.deploy import namespace_pool
+
+    a1 = "00000000-0000-4000-8000-000000000122"
+    saved, tasks, _ = _patch_create_evaluation_env(monkeypatch, tmp_path, {a1: _sample_guide_config()})
+
+    async def exhausted(_cluster_id, _count=1, **_kwargs):
+        raise namespace_pool.NamespacePoolExhaustedError(
+            "No deployment namespace is available.",
+            payload={"adminScript": {"script": "#!/usr/bin/env bash", "namespaces": ["lens-deploy-21"]}},
+        )
+
+    monkeypatch.setattr(namespace_pool, "ensure_capacity", exhausted)
+    resp = await router.create_evaluation(
+        EvaluationCreateRequest(
+            cluster_session_id="00000000-0000-4000-8000-000000000199",
+            benchmark_plans=[{"id": "setup-1", "configuration_artifact_id": a1, "include_baseline": False}],
+        )
+    )
+    assert resp.status_code == 409
+    body = json.loads(resp.body)
+    assert body["code"] == "namespace_pool_exhausted"
+    assert body["adminScript"]["namespaces"] == ["lens-deploy-21"]
     assert saved == []
     assert tasks == {}
 
@@ -1212,7 +1298,8 @@ async def test_confirm_evaluation_plans_preflights_frozen_ds_namespace_403_then_
     monkeypatch.setenv("LENS_DATA_DIR", str(tmp_path))
 
     ds_cfg = _sample_guide_config("pd-disaggregation", release_name=None, disaggregated=True)
-    frozen_ns = "llmd-ds-frozen"
+    frozen_ns = "lens-deploy-44"
+    _seed_pool_claims(frozen_ns)  # preparing the plan locked its pool namespace
     plan_obj = SimpleNamespace(
         id="plan-ds-1",
         digest="sha256:abc",
@@ -1360,7 +1447,7 @@ async def test_execute_evaluation_binds_unique_eval_case_id_and_handles_cleanup_
                 "kind": "guide",
                 "status": "queued",
                 "deployment_group_id": "p1:guide",
-                "target_namespace": "llmd-guide-ns",
+                "target_namespace": "lens-deploy-45",
                 "preserve_deployment": False,
                 "deployment_configuration": cfg_guide.model_dump(mode="json"),
             },
@@ -1369,12 +1456,15 @@ async def test_execute_evaluation_binds_unique_eval_case_id_and_handles_cleanup_
                 "kind": "baseline",
                 "status": "queued",
                 "deployment_group_id": "p1:baseline:direct-vllm",
-                "target_namespace": "llmd-base-ns",
+                "target_namespace": "lens-deploy-40",
                 "preserve_deployment": False,
                 "deployment_configuration": cfg_base.model_dump(mode="json"),
             },
         ],
     }
+    _seed_pool_claims("lens-deploy-45", "lens-deploy-40", owner="user-1")
+    for case in workflow["cases"]:
+        case["namespace_claim_id"] = f"claim-{case['target_namespace']}"
     router._save(workflow)
     monkeypatch.setattr(
         router.cluster_registry,
@@ -1389,10 +1479,10 @@ async def test_execute_evaluation_binds_unique_eval_case_id_and_handles_cleanup_
     # Guide has marker present; Baseline simulates expired >1h markerless namespace needing live SSAR
     async def fake_marker(cluster_id, ns):
         assert cluster_id == "cluster-1"
-        return ns == "llmd-guide-ns"
+        return ns == "lens-deploy-45"
 
     async def fake_live_check(req):
-        assert req.targets[0].namespace == "llmd-base-ns"
+        assert req.targets[0].namespace == "lens-deploy-40"
         return {"sufficient": True}
 
     monkeypatch.setattr(capabilities, "is_bootstrap_marker_present", fake_marker)
@@ -1418,12 +1508,12 @@ async def test_execute_evaluation_binds_unique_eval_case_id_and_handles_cleanup_
     executions = {
         "exec-1": SimpleNamespace(
             status=router.DeploymentStatus.READY,
-            namespace="llmd-guide-ns",
+            namespace="lens-deploy-45",
             endpoint=SimpleNamespace(url="http://g", baseline_url=None),
         ),
         "exec-2": SimpleNamespace(
             status=router.DeploymentStatus.READY,
-            namespace="llmd-base-ns",
+            namespace="lens-deploy-40",
             endpoint=SimpleNamespace(url="http://b", baseline_url=None),
         ),
     }
@@ -1456,7 +1546,7 @@ async def test_execute_evaluation_binds_unique_eval_case_id_and_handles_cleanup_
                     payload={
                         "executionId": "exec-1",
                         "clusterId": "cluster-1",
-                        "namespace": "llmd-guide-ns",
+                        "namespace": "lens-deploy-45",
                         "phase1Completed": True,
                         "adminCleanup": {"cleanupDigest": "a" * 64},
                     },
@@ -1481,8 +1571,8 @@ async def test_execute_evaluation_binds_unique_eval_case_id_and_handles_cleanup_
     await router._execute_evaluation(workflow_id)
 
     assert started_bindings == [
-        ("guide-1", f"eval:{workflow_id}:guide-1", "llmd-guide-ns", "llmd-guide-ns"),
-        ("baseline-1", f"eval:{workflow_id}:baseline-1", "llmd-base-ns", "llmd-base-ns"),
+        ("guide-1", f"eval:{workflow_id}:guide-1", "lens-deploy-45", "lens-deploy-45"),
+        ("baseline-1", f"eval:{workflow_id}:baseline-1", "lens-deploy-40", "lens-deploy-40"),
     ]
     final = router._get("workflow", workflow_id)
     assert final["status"] == "succeeded"
@@ -1524,7 +1614,7 @@ async def test_shared_pods_baseline_records_cleanup_handoff_and_excludes_phase1_
     }
     phase1_exec = SimpleNamespace(
         status=router.DeploymentStatus.READY,
-        namespace="llmd-guide-ns",
+        namespace="lens-deploy-45",
         endpoint=SimpleNamespace(url="http://g", baseline_url="http://ks"),
         diagnostics=SimpleNamespace(value={"cleanup": {"phase1": {"phase1Completed": True}}}),
     )
@@ -1562,7 +1652,7 @@ async def test_shared_pods_baseline_records_cleanup_handoff_and_excludes_phase1_
             assert remove_records_on_phase1_handoff is True
             raise router.DeploymentCleanupPermissionDenied(
                 "namespace deletion requires admin",
-                payload={"executionId": "exec-1", "namespace": "llmd-guide-ns", "phase1Completed": True},
+                payload={"executionId": "exec-1", "namespace": "lens-deploy-45", "phase1Completed": True},
             )
 
     monkeypatch.setattr(router, "_run_case_benchmark", fake_run_bench)
@@ -1606,13 +1696,13 @@ async def test_cancel_and_delete_workflow_handle_cleanup_permission_denied(monke
         async def cancel_evaluation_deployment(self, _dep_id):
             raise router.DeploymentCleanupPermissionDenied(
                 "admin namespace deletion required",
-                payload={"executionId": "exec-1", "namespace": "llmd-guide-ns", "phase1Completed": True},
+                payload={"executionId": "exec-1", "namespace": "lens-deploy-45", "phase1Completed": True},
             )
 
         async def delete_run(self, _dep_id):
             raise router.DeploymentCleanupPermissionDenied(
                 "admin namespace deletion required",
-                payload={"executionId": "exec-1", "namespace": "llmd-guide-ns", "phase1Completed": True},
+                payload={"executionId": "exec-1", "namespace": "lens-deploy-45", "phase1Completed": True},
             )
 
     monkeypatch.setattr(router, "deployment_run_manager", SimpleNamespace(worker_for_run=lambda *_: _Worker()))
@@ -1642,13 +1732,14 @@ async def test_retry_workflow_run_clears_phase1_namespace_retains_unused_and_pre
 
     capabilities = _install_capabilities_target_compat(monkeypatch)
     monkeypatch.setenv("LENS_DATA_DIR", str(tmp_path))
-    monkeypatch.setattr(capabilities, "_namespace_prefix", lambda: "llmd-")
+    monkeypatch.setattr(capabilities, "_namespace_prefix", lambda: "lens-deploy-")
 
     cfg = _sample_guide_config("optimized-baseline")
     workflow_id = "00000000-0000-4000-8000-000000000181"
     workflow = {
         "kind": "workflow",
         "id": workflow_id,
+        "owner_user_id": "alice",
         "status": "failed",
         "cluster_id": "cluster-1",
         "cluster_session_id": "00000000-0000-4000-8000-000000000199",
@@ -1658,7 +1749,7 @@ async def test_retry_workflow_run_clears_phase1_namespace_retains_unused_and_pre
                 "kind": "guide",
                 "status": "failed",
                 "deployment_group_id": "plan-1:guide",
-                "target_namespace": "llmd-case1",
+                "target_namespace": "lens-deploy-41",
                 "cleanup_status": "pending_admin_cleanup",
                 "cleanup_handoff": {"executionId": "exec-1"},
                 "cleanup_error": "old error",
@@ -1671,7 +1762,7 @@ async def test_retry_workflow_run_clears_phase1_namespace_retains_unused_and_pre
                 "kind": "guide",
                 "status": "queued",
                 "deployment_group_id": "plan-1:guide",
-                "target_namespace": "llmd-case1",
+                "target_namespace": "lens-deploy-41",
                 "cleanup_status": "pending_admin_cleanup",
                 "cleanup_handoff": {"executionId": "exec-1"},
                 "deployment_configuration": cfg.model_dump(mode="json"),
@@ -1681,7 +1772,7 @@ async def test_retry_workflow_run_clears_phase1_namespace_retains_unused_and_pre
                 "kind": "guide",
                 "status": "queued",
                 "deployment_group_id": "plan-2:guide",
-                "target_namespace": "llmd-case2",
+                "target_namespace": "lens-deploy-43",
                 "deployment_configuration": cfg.model_dump(mode="json"),
             },
         ],
@@ -1701,7 +1792,7 @@ async def test_retry_workflow_run_clears_phase1_namespace_retains_unused_and_pre
             get_run=lambda _id: None,
             get_execution=lambda _id: None,
             list_executions=lambda: [
-                SimpleNamespace(namespace="llmd-case1", status=router.DeploymentStatus.FAILED),
+                SimpleNamespace(namespace="lens-deploy-41", status=router.DeploymentStatus.FAILED),
             ],
         ),
     )
@@ -1717,11 +1808,11 @@ async def test_retry_workflow_run_clears_phase1_namespace_retains_unused_and_pre
                 "sufficient": False,
                 "canCreateNamespaces": False,
                 "clusterId": req.cluster_id,
-                "namespace": "llmd-case1-2",
-                "namespaces": ["llmd-case1-2", "llmd-case2"],
+                "namespace": "lens-deploy-42",
+                "namespaces": ["lens-deploy-42", "lens-deploy-43"],
                 "targets": [
-                    {"key": "plan-1:guide", "namespace": "llmd-case1-2", "sufficient": False},
-                    {"key": "plan-2:guide", "namespace": "llmd-case2", "sufficient": True},
+                    {"key": "plan-1:guide", "namespace": "lens-deploy-42", "sufficient": False},
+                    {"key": "plan-2:guide", "namespace": "lens-deploy-43", "sufficient": True},
                 ],
             }
         return {
@@ -1743,22 +1834,37 @@ async def test_retry_workflow_run_clears_phase1_namespace_retains_unused_and_pre
 
     monkeypatch.setattr(router, "_execute_evaluation", execute_noop)
 
+    from llm_d_lens.deploy import namespace_pool
+
+    capacity_calls = []
+
+    async def _capacity(cluster_id, count=1, **_kwargs):
+        capacity_calls.append((cluster_id, count))
+
+    monkeypatch.setattr(namespace_pool, "ensure_capacity", _capacity)
+    _seed_pool_claims("lens-deploy-42", "lens-deploy-43")
+
     resp = await router.retry_workflow_run(workflow_id)
     assert resp.status_code == 403
     assert json.loads(resp.body)["code"] == "deployment_admin_setup_required"
-    # Case 1 cleared its Phase-1 namespace (None -> auto-derive -2); Case 2 retained its unused namespace!
-    assert observed_targets[0] == [("plan-1:guide", None), ("plan-2:guide", "llmd-case2")]
+    # Case 1 cleared its Phase-1 namespace and takes a pool namespace when it deploys (capacity check);
+    # Case 2 retained its unused namespace, which is permission-checked.
+    assert capacity_calls == [("cluster-1", 1)]
+    assert observed_targets[0] == [("plan-2:guide", "lens-deploy-43")]
 
     sufficient_flag["value"] = True
     retried = await router.retry_workflow_run(
         workflow_id,
-        EvaluationRetryRequest(target_namespaces={"plan-1:guide": "llmd-case1-2"}),
+        EvaluationRetryRequest(
+            target_namespaces={"plan-1:guide": "lens-deploy-42"},
+            namespace_claim_ids={"plan-1:guide": "claim-lens-deploy-42"},
+        ),
     )
     assert retried["status"] == "queued"
     await tasks[workflow_id]
-    assert retried["cases"][0]["target_namespace"] == "llmd-case1-2"
-    assert retried["cases"][1]["target_namespace"] == "llmd-case1-2"
-    assert retried["cases"][2]["target_namespace"] == "llmd-case2"
+    assert retried["cases"][0]["target_namespace"] == "lens-deploy-42"
+    assert retried["cases"][1]["target_namespace"] == "lens-deploy-42"
+    assert retried["cases"][2]["target_namespace"] == "lens-deploy-43"
     for case in retried["cases"][:2]:
         assert "cleanup_status" not in case
         assert "cleanup_handoff" not in case
@@ -1840,6 +1946,7 @@ async def test_evaluation_cross_cluster_role_escalation_and_self_scope_blocked(m
     }
     router._save(confirm_wf)
     monkeypatch.setattr(router, "current_principal", lambda _req: cross_cluster_principal)
+    monkeypatch.setattr(router, "owner_for_create", lambda principal: getattr(principal, "user_id", None))
     with pytest.raises(ForbiddenError):
         await router.confirm_evaluation_plans(
             confirm_wf["id"],
@@ -1912,15 +2019,15 @@ async def test_stale_bootstrap_marker_rejected_in_preflight_and_execute_without_
         "sufficient": True,
         "canCreateNamespaces": False,
         "clusterId": "cluster-1",
-        "namespace": "llmd-stale-ns",
-        "namespaces": ["llmd-stale-ns"],
-        "marker": {"namespace": "llmd-stale-ns", "present": False, "status": "stale", "verified": False},
+        "namespace": "lens-deploy-53",
+        "namespaces": ["lens-deploy-53"],
+        "marker": {"namespace": "lens-deploy-53", "present": False, "status": "stale", "verified": False},
         "targets": [
             {
                 "key": "setup-1:guide",
-                "namespace": "llmd-stale-ns",
+                "namespace": "lens-deploy-53",
                 "sufficient": True,
-                "marker": {"namespace": "llmd-stale-ns", "present": False, "status": "stale", "verified": False},
+                "marker": {"namespace": "lens-deploy-53", "present": False, "status": "stale", "verified": False},
             }
         ],
     }
@@ -1932,10 +2039,12 @@ async def test_stale_bootstrap_marker_rejected_in_preflight_and_execute_without_
     monkeypatch.setattr(capabilities, "check_deployment_permissions", fake_check)
     monkeypatch.setattr(capabilities, "record_verified_namespace", lambda *a, **kw: recorded.append((a, kw)))
 
+    _seed_pool_claims("lens-deploy-53")
     req = EvaluationCreateRequest(
         cluster_session_id="00000000-0000-4000-8000-000000000399",
         benchmark_plans=[{"id": "setup-1", "configuration_artifact_id": a1, "include_baseline": False}],
-        target_namespaces={"setup-1:guide": "llmd-stale-ns"},
+        target_namespaces={"setup-1:guide": "lens-deploy-53"},
+        namespace_claim_ids={"setup-1:guide": "claim-lens-deploy-53"},
     )
     resp = await router.create_evaluation(req)
     assert resp.status_code == 403
@@ -1960,7 +2069,8 @@ async def test_stale_bootstrap_marker_rejected_in_preflight_and_execute_without_
                 "kind": "guide",
                 "status": "queued",
                 "deployment_group_id": "setup-1:guide",
-                "target_namespace": "llmd-stale-ns",
+                "target_namespace": "lens-deploy-53",
+                "namespace_claim_id": "claim-lens-deploy-53",
                 "deployment_configuration": cfg.model_dump(mode="json"),
             }
         ],

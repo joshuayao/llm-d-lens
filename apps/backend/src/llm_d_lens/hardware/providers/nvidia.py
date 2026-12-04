@@ -54,6 +54,22 @@ _HARDWARE_CHECK_POLL_INTERVAL_SECONDS = 5.0
 _LABEL = {"dra": "DRA driver", "plugin": "device plugin"}
 
 
+def lens_namespace(cluster_id: str | None) -> str:
+    """The cluster's unified Lens namespace for a hardware install."""
+    try:
+        from llm_d_lens.cluster.registry import get_cluster  # noqa: PLC0415
+
+        cluster = get_cluster(cluster_id) if cluster_id else None
+    except Exception:  # noqa: BLE001 - DB-less tests fall back to the prefix
+        cluster = None
+    namespace = getattr(cluster, "lens_namespace", None) if cluster is not None else None
+    if isinstance(namespace, str) and namespace.strip():
+        return namespace.strip()
+    from llm_d_lens.cluster.plan import default_lens_namespace  # noqa: PLC0415
+
+    return default_lens_namespace(cluster_id)
+
+
 def load_profiles() -> list[dict[str, Any]]:
     """Return the bundled NVIDIA profile payload(s)."""
     text = files("llm_d_lens.hardware").joinpath("profiles", "nvidia.json").read_text(encoding="utf-8")
@@ -199,10 +215,8 @@ class NvidiaProvider:
         mode = driver.mode(access_mode)
         if mode is None:
             raise GpuDriverError(f"NVIDIA {access_mode} access mode is not configured")
-        if access_mode == "dra":
-            namespace, release = _DRA_NAMESPACE, _DRA_RELEASE_NAME
-        else:
-            namespace, release = _DEFAULT_NAMESPACE, _RELEASE_NAME
+        release = _DRA_RELEASE_NAME if access_mode == "dra" else _RELEASE_NAME
+        namespace = lens_namespace(cluster_id)
         ref = mode.manifest_ref
         version = mode.chart_version
         repo = mode.repo

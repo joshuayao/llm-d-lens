@@ -2034,8 +2034,8 @@
         "scan_orphan_namespaces",
         "clean_orphan_namespaces"
       ],
-      "purpose": "Find and clean deployment namespaces matching LLM_D_BENCH_NAMESPACE_PREFIX that no longer have Lens execution records.",
-      "boundaries": "Only namespaces under the configured prefix and absent from every execution record are candidates; names still referenced by a Lens record are refused. Reuses scoped_runner. Served by GET /api/v1/deployments/orphans and POST /api/v1/deployments/orphans/clean (destructive).",
+      "purpose": "Find and clean resources in deployment pool namespaces (lens-deploy-NN) that this Lens installation no longer tracks.",
+      "boundaries": "Only fixed deployment pool namespaces from deploy/namespace_pool.py that no execution record references, that hold objects beyond cluster baselines, and whose claim Lease is absent or held by this Lens installation and cluster are scanned. Names outside the pool, still referenced by a Lens record, claimed by another Lens holder, holding a Lens engine instance, or unreadable are refused or skipped. Cleaning removes the namespace contents and this Lens's Lease through namespace_pool.clean_namespace_resources/release_after_cleanup; the pool namespace, its authorization and marker are kept. Reuses scoped_runner. Served by GET /api/v1/deployments/orphans and POST /api/v1/deployments/orphans/clean (destructive).",
       "examples": [
         "apps/backend/src/llm_d_lens/deploy/router.py"
       ],

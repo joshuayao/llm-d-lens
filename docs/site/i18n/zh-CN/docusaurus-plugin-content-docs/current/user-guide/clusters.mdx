@@ -37,13 +37,29 @@ ClusterRole、ClusterRoleBinding、替换 kubeconfig 或专用 Lens 身份。编
 
 最直接的配置是使用能够执行普通命名空间操作的 edit kubeconfig。某些集群级
 operation 可能需要编排平台管理员；Lens 会把它们作为单独的移交展示，而不是要求更宽的
-凭据。使用命名空间作用域的 `edit` ServiceAccount kubeconfig 时，Lens 会自动将
-默认的 `create-secret` HF token 和移交命名空间对齐到 edit kubeconfig 的可写
-命名空间（绝不会覆盖显式自定义命名空间或已有 secret），因此你无需手动修改命名空间。
-对于存储卷，Lens 默认将新建 PVC 放入专属的 `lens-storage-<cluster-id>` 命名空间
-（`create` 模式，例如 `lens-storage-283db094`）；针对非管理员用户，编排平台管理员
-引导脚本会自动在该命名空间中创建 `Role` 和 `RoleBinding`（`lens-storage-operator`），
-使 kubeconfig 无需手动配置 RBAC 即可管理其中的 PVC 和模型缓存 Job。
+凭据。
+
+每个集群的所有带命名空间的 Lens 组件都安装在一个命名空间中，并在向导中选择
+（**Lens namespace**，默认 `lens-system-<集群短 ID>`，例如
+`lens-system-283db094`）。其中包括 Gateway provider、共享 Gateway 与鉴权资源、
+IPP、LWS、加速器驱动与 exporter、监控栈、HF token Secret、存储 PVC 与模型缓存
+Job，以及镜像预拉取 DaemonSet。未显式指定命名空间的新存储卷也默认使用该命名空间。
+对于非管理员用户，编排平台管理员引导脚本会创建命名空间级 `Role` 和
+`RoleBinding`（存储使用 `lens-storage-operator`，并包含 `lens-namespace-operator`
+权限），使 kubeconfig 无需手动配置 RBAC。
+
+Lens 命名空间必须是长度不超过 63 的 DNS-1123 标签。它不能是受保护的集群命名空间
+（`default`、`kube-system`、`kube-public`、`kube-node-lease`、`istio-system`、
+`envoy-gateway-system`、`envoy-ai-gateway-system`、`agentgateway-system`），除非它是
+kubeconfig 自身命名空间；也不能使用保留的 `lens-deploy-` 池前缀。集群 finalize、
+执行已开始或 operation ledger 非空后，命名空间不可更改：**Edit cluster** 和保存计划
+会返回 `409 lens_namespace_immutable`，API 会报告 `lensNamespaceImmutable`。在向导
+中，不可变后步骤 1 字段会被禁用并显示说明；后续步骤以只读方式展示命名空间，但 HF
+token 步骤在引用已有外部 Secret 时会显示该 Secret 的显式命名空间。
+
+部署不会自行创建命名空间。配置部署时，Lens 会从集群的部署命名空间池
+（`lens-deploy-01` … `lens-deploy-NN`）中锁定一个命名空间；参见
+[部署命名空间](#部署命名空间)。
 
 ### 配置计划
 
@@ -52,17 +68,21 @@ operation 可能需要编排平台管理员；Lens 会把它们作为单独的�
 
 在 **llm-d stack** 步骤中，你可以按需使用自定义 OCI 容器镜像引用（需包含 `:tag` 或 `@sha256:` 摘要）覆盖 **vLLM image**（`vllmImage`）。留空时，默认镜像来自所选硬件配置文件（`runtime_image`）。镜像预拉取（包括直接管理员执行与编排平台管理员脚本）以及模型部署都会使用该集群镜像，其中单次部署的显式覆盖优先级最高，其次是集群 `vllmImage`，最后是硬件配置文件默认值。
 
-同样在 **llm-d stack** 步骤中，**Monitoring（监控）** 为必填配置，支持两种模式：
+同样在 **llm-d stack** 步骤中，**Monitoring（监控）** 为必填配置，且由 Lens 托管：
 
-- **`managed`（默认）**：安装托管的 `kube-prometheus-stack`（Prometheus、Grafana、
+- Lens 在集群的 Lens 命名空间中安装 `kube-prometheus-stack`（Prometheus、Grafana、
   `kube-state-metrics`、`node-exporter`、Alertmanager 和 Monitoring CRDs）、
   `llm-d` Grafana 仪表盘、集群级 `llm-d-prism-metrics-reader` RBAC，并协同安装
   所选加速器 exporter（由硬件 profile 驱动，例如 NVIDIA DCGM Exporter 或 Intel XPU
-  Manager）。可配置 Monitoring 命名空间（默认 `lens-monitoring-<cluster-id>`，例如 `lens-monitoring-283db094`）、可选的
-  Prometheus 与 Grafana NodePort（`30000`–`32767`）以及可选的 Monitoring 主机/IP。
-- **`existing`**：连接到已有 Prometheus 实例（`prometheusUrl` 必填，`grafanaUrl`
-  可选，可配置 Monitoring 命名空间，并提供开关以安装缺失的加速器 exporter 与
-  `llm-d-prism-metrics-reader` RBAC）。
+  Manager）。
+- 可配置可选的 Prometheus 与 Grafana NodePort（`30000`–`32767`）以及可选的
+  Monitoring 主机/IP。管理员设置完成后 Lens 会自动发现并持久化端点，因此创建向导
+  不再提供外部 Prometheus 模式。
+- Lens 命名空间中已存在且健康的监控栈会被复用；其他命名空间中的外部 Prometheus
+  不会被复用。已存在的 Prometheus Operator CRD 可以复用。
+- 安装前会执行**组件检测**：版本符合要求且健康的组件会跳过并记录其命名空间与版本；
+  版本不一致或组件不健康会阻止注册并显示可操作的错误；Lens 无法检查的组件会交给
+  管理员脚本重新检测。
 
 点击 **Preflight** 会打开 **Execute** 步骤并在那里先运行权限检查，评估
 edit kubeconfig 并拆分为：
@@ -169,7 +189,7 @@ draft，运行 **Preflight**，然后再次执行 operation 列表。仅有完�
 ## 修改集群设置
 
 1. 选择集群，点击 **Edit cluster（编辑集群）**。
-2. 修改名称、描述、代理、**HF_TOKEN secret**、**vLLM image**（`vllmImage`，或重置为空以使用所选硬件配置文件的 `runtime_image` 默认值）、模型网关设置或监控设置（**Monitoring mode（监控模式）**：`Managed` 或 `Existing`；在 `Existing` 模式下可配置外部 **Prometheus URL** 与可选 **Grafana URL**；在 `Managed` 模式下，端点和 NodePort 会自动发现并以只读方式展示）。
+2. 修改名称、描述、代理、**HF_TOKEN secret**、**vLLM image**（`vllmImage`，或重置为空以使用所选硬件配置文件的 `runtime_image` 默认值）、模型网关设置或监控设置。托管监控的端点与 NodePort 会自动发现并以只读方式展示；注册的 Lens 命名空间本身固定不变。
 3. 点击 **Save changes（保存更改）**，确认新值已显示。
 
 组件版本由 Lens 发布版本提供，不能在此处修改。
@@ -248,19 +268,51 @@ Clusters 页面仅展示基础设施健康状态和工作节点，不再显示�
 **进入维护模式只阻止新 Pod 调度，不会停止或迁移已有 Pod。**
 需要停机或迁移负载时，请另行安排。
 
+## 部署命名空间
+
+部署运行在一个固定命名空间池中（`lens-deploy-01` … `lens-deploy-NN`，初始
+20 个）。开始配置部署时，Lens 会锁定第一个空闲命名空间；页面打开期间每 5 分钟
+续期，取消或删除部署时立即释放。如果 Lens 失去锁，会改分配另一个命名空间并要求
+你重新审查已变更的计划。
+
+只有空命名空间才能复用。Kubernetes、OpenShift、Istio 或 Lens 自动注入的对象
+（`default` ServiceAccount 及其 token、`kube-root-ca.crt`、Istio CA ConfigMap、
+Lens RBAC/标记/Lease，以及就绪存储卷的 Bound satellite PVC）不计入占用。没有可用
+命名空间时，Lens 会扩容 10 个；当 kubeconfig 无权创建命名空间时，会显示管理员
+脚本。可用数量低于 3（可配置）或池总数超过 100 时，Lens 会给出警告。命名空间
+永远不会被删除：删除部署会保留其命名空间、RBAC 和标记。
+
+## 安装前的组件检测
+
+创建集群前，Lens 会按组件特征跨命名空间查找。版本符合要求且健康的组件会跳过，
+并记录其命名空间与版本。版本不一致或组件不健康会阻止注册，并在消息中列出现有版本
+与要求版本；Lens 永远不会升级已有组件。Lens 无法检查的组件会交给管理员脚本，
+由脚本先检测、仅在组件缺失时安装，并在完成标记中记录每个结果。
+
 ## 删除集群注册
 
 1. 打开集群的 **Actions → Delete cluster（操作 → 删除集群）**。
-2. 核对集群名称和删除警告。
-3. 点击 **Delete（删除）**。
-   - 如果当前 kubeconfig 有权限删除所有 Lens 自有资源，Lens 会直接清理这些资源并移除注册记录。
+2. 按需勾选三个相互独立的清理选项（默认全部不勾选）：清理池命名空间中的部署资源、
+   删除 Lens 命名空间及其组件、删除 Lens 能够证明由自己创建的集群级 CRD。保留部署
+   同时删除 Lens 命名空间或 CRD 时会收到警告，因为这些部署会停止工作。
+3. 查看预览：选项 1 会清理的部署与命名空间、选项 2 会删除的 Lens 命名空间、
+   Lens 会删除与保留的 CRD（附原因），以及会失去该集群 provider 的模型服务。
+4. 点击 **Delete（删除）**。
+   - 如果当前 kubeconfig 有权限删除所有选中资源，Lens 会直接清理这些资源并移除注册记录。
    - 如果命名空间级的 `edit` kubeconfig 无法删除集群级或跨命名空间资源（或集群不可达），弹窗会切换为 **Orchestration administrator cleanup required（需要编排平台管理员清理）**（离线时显示 **Cluster unreachable（集群不可达）**）。
-4. 当出现 **Orchestration administrator cleanup required（需要编排平台管理员清理）** 或 **Cluster unreachable（集群不可达）** 时：
+5. 当出现 **Orchestration administrator cleanup required（需要编排平台管理员清理）** 或 **Cluster unreachable（集群不可达）** 时：
    - 复制或下载幂等清理脚本，交给编排平台管理员执行。
    - 编排平台管理员执行完成后，点击 **Re-check & Delete（重新检查并删除）**（集群不可达时为 **Retry & Delete（重试并删除）**）以验证完成标记并移除注册记录。
    - 如果无法自动验证完成标记（`unconfirmed`）或集群不可达，勾选显式确认框并点击 **Confirm & Delete Record（确认并删除记录）** 以从 Lens 中移除注册记录。
 
-Lens 永远不会删除 `existing-secret:*` Secret、已有或共享命名空间（包括 `existing` 模式的 Gateway 或 Secret 命名空间）、裸 `lens-storage`、裸 `lens-monitoring` 或遗留的 `llm-d-bench-storage` 命名空间，以及受保护的系统命名空间（`default`、`kube-system`、`kube-public`、`kube-node-lease`、`istio-system`、`envoy-gateway-system`、`envoy-ai-gateway-system`、`agentgateway-system`）。由 Lens 创建的集群专属 `lens-storage-<cluster-id>` 以及 `managed` 模式下创建的 `lens-monitoring-<cluster-id>` 命名空间（未与其他集群共享时）可在清理时删除。删除启用 `managed` 监控的集群时，Lens 会清理托管的监控与加速器 exporter 资源（必要时通过两阶段编排平台管理员清理流程执行，同时保留同一 Kubernetes API Server 上与其他集群共享的资源）；在 `existing` 监控模式下，Lens 永远不会删除监控资源。对于仍在注册过程中的集群，向导期间创建的存储卷会连同其 PVC 和 PV 一起删除，而 NFS 或 hostPath 上的模型文件会保留。已完成注册且仍存在部署或存储卷的集群必须先删除这些资源才能删除。
+`lens_namespace_preexisting` 警告表示 Lens 无法证明该 Lens 命名空间由自己创建；
+选择选项 2 仍会删除它。`lens_namespace_protected` 警告表示该命名空间受保护，
+选项 2 不会删除它。Lens 只删除自己安装的组件；检测时已存在的组件会保留。部署池
+命名空间永远不会删除，该集群的模型服务成员记录会被移除，Envoy AI Gateway 的
+filter-config Secret 仅在无归属时删除。对于仍在注册过程中的集群，向导期间创建的
+存储卷会连同其 PVC 和 PV 一起删除，而 NFS 或 hostPath 上的模型文件会保留。已完成
+注册且仍存在存储卷的集群必须先删除这些卷才能删除（`409 cluster_has_storage_volumes`）。
+部署不会阻止删除：勾选**清理部署资源**时 Lens 会清理它们，否则保留运行并给出警告。
 
 ## 看不到集群
 

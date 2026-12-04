@@ -44,6 +44,7 @@ async def test_named_device_class_check_resolves_kind_and_cluster_scope(cluster_
     from llm_d_lens.infrastructure.kubernetes.commands import execute_sdk_command
 
     responses = {
+        "/api/v1": {"resources": []},
         "/apis": {"groups": [{"name": "resource.k8s.io", "preferredVersion": {"groupVersion": "resource.k8s.io/v1"}}]},
         "/apis/resource.k8s.io/v1": {
             "resources": [
@@ -63,7 +64,7 @@ async def test_named_device_class_check_resolves_kind_and_cluster_scope(cluster_
     assert result.ok, result.stderr
     assert result.stdout == "deviceclass/gpu.intel.com"
     assert cluster_api.calls[-1][0] == "/apis/resource.k8s.io/v1/deviceclasses/gpu.intel.com"
-    assert cluster_api.methods == ["GET", "GET", "GET"]
+    assert cluster_api.methods == ["GET"] * (3 if "." in kind else 4)
 
 
 @pytest.mark.asyncio
@@ -259,3 +260,25 @@ def test_backend_selection_precedence(monkeypatch, backend, legacy, reads, write
             monkeypatch.setenv(key, value)
     assert sdk_enabled() is reads
     assert sdk_writes_enabled() is writes
+
+
+@pytest.mark.asyncio
+async def test_combined_core_resource_types_resolve_like_kubectl(cluster_api):
+    from llm_d_lens.infrastructure.kubernetes.commands import execute_sdk_command
+
+    responses = {
+        "/api/v1/namespaces/ns/limitranges": {"items": [{"metadata": {"name": "limits"}}]},
+        "/api/v1/namespaces/ns/podtemplates": {"items": [{"metadata": {"name": "template"}}]},
+        "/api/v1/namespaces/ns/resourcequotas": {"items": [{"metadata": {"name": "quota"}}]},
+    }
+    cluster_api.response = lambda req: responses[req.path]
+    result = await execute_sdk_command(
+        ["kubectl", "get", "limitranges,podtemplates,resourcequotas", "-n", "ns", "-o", "json"],
+        kubeconfig=str(cluster_api.config),
+    )
+    assert result.ok, result.stderr
+    assert {item["metadata"]["name"] for item in json.loads(result.stdout)["items"]} == {
+        "limits",
+        "template",
+        "quota",
+    }

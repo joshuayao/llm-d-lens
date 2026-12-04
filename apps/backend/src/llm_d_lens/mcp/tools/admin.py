@@ -1,4 +1,4 @@
-"""Cluster-admin profile: shared components, the model gateway and orphan namespaces."""
+"""Cluster-admin profile: shared components, the model gateway and orphan pool namespace cleanup."""
 
 from __future__ import annotations
 
@@ -94,7 +94,7 @@ class DeleteOrphanResourcesInput(BaseModel):
     namespaces: list[OrphanNamespace] = Field(
         min_length=1,
         max_length=20,
-        description="Orphan namespaces to delete, taken from orphan_resource_list.",
+        description="Orphan pool namespaces whose resources to clean, taken from orphan_resource_list.",
     )
 
 
@@ -183,8 +183,8 @@ async def reconcile_model_gateway(ctx: ToolContext, args: ReconcileModelGatewayI
 
 @tool(
     "orphan_resource_list",
-    "[R] List the namespaces Lens considers orphaned on a cluster (no Lens deployment tracks them), with the "
-    "created_at that orphan_resource_delete needs.\n"
+    "[R] List deployment pool namespaces Lens considers orphaned on a cluster (no Lens deployment tracks them), "
+    "with the created_at that orphan_resource_delete needs. The namespaces themselves are never deleted.\n"
     "Side effects: none; resources: none; duration: synchronous; reversible: n/a.",
     ListOrphanResourcesInput,
     read_only=True,
@@ -196,11 +196,12 @@ async def list_orphan_resources(ctx: ToolContext, args: ListOrphanResourcesInput
 
 @tool(
     "orphan_resource_delete",
-    "[D] Delete namespaces that Lens lists as orphaned (no Lens deployment tracks them), by explicit name together "
-    "with the created_at Lens shows for it. Anything not currently listed as an orphan, or whose created_at differs, "
-    "refuses the whole call. Protected namespaces are never touched. List candidates with "
-    "orphan_resource_list; for your own deployments use resource_delete.\n"
-    "Side effects: deletes the namespaces and everything in them; resources: frees accelerators and disk; "
+    "[D] Clean resources (and this Lens's claim Lease) in pool namespaces Lens lists as orphaned (no Lens "
+    "deployment tracks them), by explicit name together with the created_at Lens shows for it. Anything not "
+    "currently listed as an orphan, whose created_at differs, or that is claimed/protected refuses the whole call. "
+    "Pool namespaces themselves are always kept. List candidates with orphan_resource_list; for your own "
+    "deployments use resource_delete.\n"
+    "Side effects: removes resources inside the selected pool namespaces; resources: frees accelerators and disk; "
     "duration: synchronous, up to minutes; reversible: no.",
     DeleteOrphanResourcesInput,
     read_only=False,

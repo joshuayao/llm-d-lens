@@ -674,6 +674,9 @@ class BenchmarkPlan(BaseModel):
 
 
 class EvaluationPlanConfirmation(BaseModel):
+    namespace_claim_ids: dict[str, str] = Field(
+        default_factory=dict, description="Claim IDs keyed like explicit target namespaces."
+    )
     plan_digests: dict[str, str] = Field(
         description="Exact plan ID to reviewed digest mapping returned by Evaluation creation."
     )
@@ -690,6 +693,9 @@ class EvaluationPlanConfirmation(BaseModel):
 
 
 class EvaluationRetryRequest(BaseModel):
+    namespace_claim_ids: dict[str, str] = Field(
+        default_factory=dict, description="Claim IDs keyed like explicit target namespaces."
+    )
     target_namespaces: dict[str, str] | None = Field(
         default=None,
         description=(
@@ -700,6 +706,9 @@ class EvaluationRetryRequest(BaseModel):
 
 
 class EvaluationCreateRequest(BaseModel):
+    namespace_claim_ids: dict[str, str] = Field(
+        default_factory=dict, description="Claim IDs keyed like explicit target namespaces."
+    )
     name: str = Field(default="Evaluation", min_length=1, max_length=200)
     cluster_session_id: str = Field(min_length=36, max_length=36)
     runtime: RuntimeSpec = Field(default_factory=RuntimeSpec)

@@ -32,10 +32,8 @@ from llm_d_lens.hardware.errors import HardwareProfileNotFoundError
 from llm_d_lens.hardware.models import HardwareProfile
 from llm_d_lens.hardware.providers.nvidia import (
     NVIDIA_DRA_DAEMONSET,
-    NVIDIA_DRA_NAMESPACE,
     NVIDIA_DRA_RELEASE,
     NVIDIA_PLUGIN_DAEMONSET,
-    NVIDIA_PLUGIN_NAMESPACE,
     NVIDIA_PLUGIN_RELEASE,
 )
 from llm_d_lens.hardware.registry import get_profile
@@ -75,7 +73,6 @@ from llm_d_lens.storage.contracts import (
 )
 from llm_d_lens.versions import (
     LWS_CHART,
-    LWS_NAMESPACE,
     LWS_RELEASE,
     gateway_provider_version,
     inference_payload_processor_chart,
@@ -118,6 +115,12 @@ __all__ = [
 ]
 
 GATEWAY_CRD_WAIT_TIMEOUT_SECONDS = 60
+#: CRD definitions installed from the pinned LeaderWorkerSet chart's ``crds`` directory.
+LWS_CRDS = (
+    "leaderworkersets.leaderworkerset.x-k8s.io",
+    "disaggregatedsets.disaggregatedset.x-k8s.io",
+    "disaggregatedsetrolescalers.disaggregatedset.x-k8s.io",
+)
 #: Placeholder for a user-owned Secret value; the executor injects the real
 #: token in memory and it never enters the plan, catalog, logs or script.
 HF_TOKEN_PLACEHOLDER = "__LENS_SECRET_HF_TOKEN__"  # noqa: S105 - placeholder, not a credential
@@ -234,6 +237,8 @@ class Operation:
     #: before Lens executes them directly; otherwise they fall back to the
     #: Orchestration administrator script.
     requires_cluster_wildcard: bool = False
+    #: Component detection key for the component this operation installs.
+    component_key: str | None = None
 
 
 def _check_sort_key(check: CheckRule) -> tuple:
@@ -439,6 +444,7 @@ def _gateway_crds_operation(plan: ProvisioningPlan) -> Operation:
                 _read_checks(resources=("customresourcedefinitions",), scope="cluster"),
             )
         ),
+        component_key="gateway.crds",
     )
 
 
@@ -456,15 +462,46 @@ def _gateway_unit_ids(plan: ProvisioningPlan) -> tuple[str, ...]:
     return tuple(sorted(selected & allowed))
 
 
-def _command_namespace(argv: tuple[str, ...] | list[str], provider: str) -> str | None:
+def _command_namespace(
+    argv: tuple[str, ...] | list[str], provider: str, lens_namespace: str | None = None
+) -> str | None:
     for index, token in enumerate(argv[:-1]):
         if token in ("-n", "--namespace"):
             return argv[index + 1]
+    if lens_namespace:
+        return lens_namespace
     namespaces = GATEWAY_INSTALL_NAMESPACES.get(provider, ())
     return namespaces[0] if namespaces else None
 
 
-def _rewrite_provider_command(command: tuple[str, ...]) -> tuple[tuple[str, ...], str | None]:
+def _rewrite_provider_namespace(argv: tuple[str, ...], lens_namespace: str) -> tuple[str, ...]:
+    """Point a provider install command at the cluster's unified lens namespace."""
+    if Path(argv[0]).name == "istioctl":
+        # The namespace root places the control plane in the lens namespace;
+        # istioNamespace repoints cross-namespace references (e.g. gateways).
+        return (
+            *argv,
+            "--set",
+            f"namespace={lens_namespace}",
+            "--set",
+            f"values.global.istioNamespace={lens_namespace}",
+        )
+    rewritten: list[str] = []
+    index = 0
+    while index < len(argv):
+        token = argv[index]
+        if token in ("-n", "--namespace") and index + 1 < len(argv):
+            rewritten.extend([token, lens_namespace])
+            index += 2
+            continue
+        rewritten.append(token)
+        index += 1
+    return tuple(rewritten)
+
+
+def _rewrite_provider_command(
+    command: tuple[str, ...], lens_namespace: str | None = None
+) -> tuple[tuple[str, ...], str | None]:
     """Replace Helm file/--set values with stdin values; keep istioctl as-is."""
 
     argv = list(command)
@@ -480,6 +517,8 @@ def _rewrite_provider_command(command: tuple[str, ...]) -> tuple[tuple[str, ...]
             path = Path(argv[index + 1])
             if path.is_file():
                 stdin = path.read_text(encoding="utf-8")
+                if lens_namespace:
+                    stdin = stdin.replace("__LENS_NAMESPACE__", lens_namespace)
                 rewritten += ["--values", "-"]
             else:
                 rewritten += [token, argv[index + 1]]
@@ -542,8 +581,9 @@ def _provider_operations(plan: ProvisioningPlan) -> list[Operation]:
     operations: list[Operation] = []
     previous: str | None = None
     for index, command in enumerate(spec.install_commands):
-        argv, stdin = _rewrite_provider_command(command)
-        namespace = _command_namespace(argv, plan.gateway.provider)
+        argv, stdin = _rewrite_provider_command(command, plan.lens_namespace)
+        argv = _rewrite_provider_namespace(argv, plan.lens_namespace)
+        namespace = _command_namespace(argv, plan.gateway.provider, plan.lens_namespace)
         if argv[0] == "helm":
             release = argv[argv.index("--install") + 1] if "--install" in argv else f"{plan.gateway.provider}-{index}"
             wait = (
@@ -584,6 +624,7 @@ def _provider_operations(plan: ProvisioningPlan) -> list[Operation]:
                 ),
                 requirement=OperationRequirement(checks=_gateway_provider_checks(plan)),
                 depends_on=(previous,) if previous else (),
+                component_key=f"gateway:{plan.gateway.provider}",
             )
         )
         previous = operation_id
@@ -690,7 +731,7 @@ def _gateway_manifests_operation(plan: ProvisioningPlan, provider_ids: tuple[str
 
 
 def _gateway_exposure_checks(plan: ProvisioningPlan) -> tuple[CheckRule, ...]:
-    service_ns = "envoy-gateway-system" if plan.gateway.provider == "envoy-ai-gateway" else plan.gateway.namespace
+    service_ns = plan.gateway.namespace
     checks = {
         CheckRule(verb=verb, api_group="", resource=resource, scope="namespace", namespace=service_ns)
         for resource in ("services", "pods")
@@ -1039,6 +1080,7 @@ def _gateway_ipp_operation(plan: ProvisioningPlan) -> Operation:
         ),
         requirement=OperationRequirement(checks=_gateway_ipp_checks(plan, gw_ns)),
         depends_on=("gateway.manifests",),
+        component_key="ipp",
     )
 
 
@@ -1090,6 +1132,7 @@ def _stack_crds_operation(plan: ProvisioningPlan) -> Operation | None:
                 _read_checks(resources=("customresourcedefinitions",), scope="cluster"),
             )
         ),
+        component_key="stack.crds",
     )
 
 
@@ -1110,6 +1153,7 @@ def _named_crd_checks(names: tuple[str, ...], verbs: tuple[str, ...]) -> tuple[C
 def _lws_operations(plan: ProvisioningPlan) -> list[Operation]:
     if not plan.stack.lws_enabled:
         return []
+    lens_namespace = plan.lens_namespace
 
     namespace = Operation(
         id="lws.namespace",
@@ -1123,7 +1167,7 @@ def _lws_operations(plan: ProvisioningPlan) -> list[Operation]:
                 {
                     "apiVersion": "v1",
                     "kind": "Namespace",
-                    "metadata": {"name": LWS_NAMESPACE},
+                    "metadata": {"name": lens_namespace},
                 },
             ),
             create_if_absent=True,
@@ -1139,11 +1183,7 @@ def _lws_operations(plan: ProvisioningPlan) -> list[Operation]:
     )
 
     version = plan.stack.lws_version or current_lws_version()
-    crd_names = (
-        "leaderworkersets.leaderworkerset.x-k8s.io",
-        "disaggregatedsets.disaggregatedset.x-k8s.io",
-        "disaggregatedsetrolescalers.disaggregatedset.x-k8s.io",
-    )
+    crd_names = LWS_CRDS
     crds = Operation(
         id="lws.crds",
         step="lws",
@@ -1178,6 +1218,7 @@ def _lws_operations(plan: ProvisioningPlan) -> list[Operation]:
             )
         ),
         depends_on=("lws.namespace",),
+        component_key="lws.crds",
     )
 
     controller = Operation(
@@ -1185,7 +1226,7 @@ def _lws_operations(plan: ProvisioningPlan) -> list[Operation]:
         step="lws",
         title="Install the LeaderWorkerSet controller",
         scope="cluster",
-        namespace=LWS_NAMESPACE,
+        namespace=lens_namespace,
         apply=OperationApply(
             kind="helm",
             argv=(
@@ -1197,7 +1238,7 @@ def _lws_operations(plan: ProvisioningPlan) -> list[Operation]:
                 "--version",
                 version,
                 "--namespace",
-                LWS_NAMESPACE,
+                lens_namespace,
                 "--create-namespace",
                 "--skip-crds",
                 "--wait",
@@ -1213,12 +1254,12 @@ def _lws_operations(plan: ProvisioningPlan) -> list[Operation]:
                 },
                 sort_keys=False,
             ),
-            namespace=LWS_NAMESPACE,
+            namespace=lens_namespace,
             wait=(
                 OperationWait(
                     kind="helm",
                     target=LWS_RELEASE,
-                    namespace=LWS_NAMESPACE,
+                    namespace=lens_namespace,
                     timeout_seconds=300,
                 ),
             ),
@@ -1242,6 +1283,7 @@ def _lws_operations(plan: ProvisioningPlan) -> list[Operation]:
             )
         ),
         depends_on=("lws.crds", "lws.namespace"),
+        component_key="lws",
     )
     return [namespace, crds, controller]
 
@@ -1506,6 +1548,35 @@ def _intel_node_label_selector(accelerators: list[AcceleratorPlan]) -> tuple[str
     return ",".join(f"{key}={value}" for key, value in selector.items()), timeout
 
 
+def _kustomize_namespace_script(ref: str, namespace: str) -> str:
+    """Apply a remote kustomize ref with a generated namespace override."""
+    kustomization = yaml.safe_dump(
+        {
+            "namespace": namespace,
+            "resources": [ref],
+            # The namespace transformer renames namespaced resources but not
+            # standalone Namespace objects from the base; delete those so the
+            # install stays inside the lens namespace.
+            "patches": [
+                {
+                    "target": {"kind": "Namespace"},
+                    "patch": "$patch: delete\napiVersion: v1\nkind: Namespace\nmetadata:\n  name: any\n",
+                }
+            ],
+        },
+        sort_keys=False,
+    )
+    return (
+        "set -euo pipefail\n"
+        'tmp="$(mktemp -d "${TMPDIR:-/tmp}/lens-kustomize.XXXXXX")"\n'
+        "trap 'rm -rf -- \"$tmp\"' EXIT\n"
+        "cat > \"$tmp/kustomization.yaml\" <<'LENS_KUSTOMIZATION'\n"
+        f"{kustomization}"
+        "LENS_KUSTOMIZATION\n"
+        'kubectl apply -k "$tmp"\n'
+    )
+
+
 def _intel_nfd_operations(plan: ProvisioningPlan, intel_items: list[AcceleratorPlan]) -> list[Operation]:
     profile = _accelerator_profile(intel_items[0])
     driver = profile.driver if profile is not None else None
@@ -1586,11 +1657,12 @@ def _intel_nfd_operations(plan: ProvisioningPlan, intel_items: list[AcceleratorP
                 step="gpu",
                 title="Install Node Feature Discovery" if index == 0 else "Apply Intel GPU NodeFeatureRules",
                 scope="cluster",
-                namespace=_NFD_NAMESPACE,
+                namespace=plan.lens_namespace,
                 apply=OperationApply(
                     kind="command",
-                    argv=("kubectl", "apply", "-k", ref),
-                    namespace=_NFD_NAMESPACE,
+                    argv=("bash", "-s"),
+                    stdin=_kustomize_namespace_script(ref, plan.lens_namespace),
+                    namespace=None,
                     wait=tuple(waits),
                 ),
                 requirement=OperationRequirement(checks=checks),
@@ -1600,6 +1672,7 @@ def _intel_nfd_operations(plan: ProvisioningPlan, intel_items: list[AcceleratorP
                 # (*/*/*) SSAR grant for direct execution, falling back to admin.
                 admin_only=False,
                 requires_cluster_wildcard=True,
+                component_key="nfd" if index == 0 else "nfd-rules",
             )
         )
     return operations
@@ -1661,10 +1734,9 @@ def _nvidia_driver_operation(
     if mode is None or not mode.manifest_ref:
         return None
 
-    if accelerator.mode == "dra":
-        namespace, release, daemonset = NVIDIA_DRA_NAMESPACE, NVIDIA_DRA_RELEASE, NVIDIA_DRA_DAEMONSET
-    else:
-        namespace, release, daemonset = NVIDIA_PLUGIN_NAMESPACE, NVIDIA_PLUGIN_RELEASE, NVIDIA_PLUGIN_DAEMONSET
+    release = NVIDIA_DRA_RELEASE if accelerator.mode == "dra" else NVIDIA_PLUGIN_RELEASE
+    daemonset = NVIDIA_DRA_DAEMONSET if accelerator.mode == "dra" else NVIDIA_PLUGIN_DAEMONSET
+    namespace = plan.lens_namespace
     argv = [
         "helm",
         "upgrade",
@@ -1729,6 +1801,7 @@ def _nvidia_driver_operation(
             )
         ),
         depends_on=depends_on,
+        component_key=f"accelerator:{getattr(profile, 'vendor', 'nvidia')}:{accelerator.mode}",
     )
 
 
@@ -1783,13 +1856,13 @@ def _intel_driver_operation(
             OperationWait(
                 kind="rollout",
                 target=f"daemonset/{_INTEL_DRA_DAEMONSET}",
-                namespace=_INTEL_DRA_NAMESPACE,
+                namespace=plan.lens_namespace,
             ),
         )
 
-    namespace = None if is_kustomize_overlay else _INTEL_DRA_NAMESPACE
+    namespace = None if is_kustomize_overlay else plan.lens_namespace
     if not is_kustomize_overlay:
-        target_namespace = namespace or _INTEL_DRA_NAMESPACE
+        target_namespace = plan.lens_namespace
         argv = [
             "helm",
             "upgrade",
@@ -1814,8 +1887,9 @@ def _intel_driver_operation(
     else:
         apply = OperationApply(
             kind="command",
-            argv=("kubectl", "apply", "-k", mode.manifest_ref),
-            namespace=namespace,
+            argv=("bash", "-s"),
+            stdin=_kustomize_namespace_script(mode.manifest_ref, plan.lens_namespace),
+            namespace=None,
             wait=waits,
             skip_if_driver_ready=skip_target,
         )
@@ -1853,6 +1927,7 @@ def _intel_driver_operation(
         # check succeeds, falling back to admin otherwise.
         admin_only=False,
         requires_cluster_wildcard=is_kustomize_overlay,
+        component_key=f"accelerator:{getattr(profile, 'vendor', 'intel')}:{accelerator.mode}",
     )
 
 
@@ -2179,13 +2254,15 @@ def _model_cache_job_operation(
     elif _needs_hf_secret_write(plan):
         dependencies.append("cache.hf-secret")
     checks = _combine_checks(
+        # Mirrors model_cache/jobs.py::_apply_job (delete/get/apply),
+        # delete_jobs_for_volume (list/delete), poll_progress/_await_scan_job
+        # (list) and tail_logs (get Pod logs). No watch/update is used.
         tuple(
             CheckRule(verb=verb, api_group="batch", resource="jobs", scope="namespace")
-            for verb in ("get", "list", "watch", "create", "update", "patch", "delete")
+            for verb in ("get", "list", "create", "patch", "delete")
         ),
-        tuple(
-            CheckRule(verb=verb, api_group="", resource="pods", scope="namespace") for verb in ("get", "list", "watch")
-        ),
+        tuple(CheckRule(verb=verb, api_group="", resource="pods", scope="namespace") for verb in ("get", "list")),
+        (CheckRule(verb="get", api_group="", resource="pods", scope="namespace", subresource="log"),),
         (
             CheckRule(
                 verb="get",
@@ -2336,7 +2413,6 @@ def _monitoring_operations(plan: ProvisioningPlan) -> list[Operation]:
     from llm_d_lens.monitoring.cluster_stack.service import (  # noqa: PLC0415
         KUBE_PROMETHEUS_STACK_RELEASE,
         render_accelerator_exporter_script,
-        render_metrics_reader_rbac_script,
         render_monitoring_stack_script,
     )
 
@@ -2403,43 +2479,9 @@ def _monitoring_operations(plan: ProvisioningPlan) -> list[Operation]:
                 depends_on=(),
                 executor="auto",
                 admin_only=False,
+                component_key="monitoring",
             )
         )
-    elif monitoring.install_accelerator_exporters:
-        rbac_checks = _combine_checks(
-            _cluster_checks(
-                ("clusterroles", "clusterrolebindings"),
-                api_group="rbac.authorization.k8s.io",
-                verbs=("get", "create", "update", "patch", "bind", "escalate"),
-            ),
-            _ns_checks(
-                ("prometheuses",),
-                api_group="monitoring.coreos.com",
-                verbs=("get", "list"),
-                namespace=monitoring_ns,
-            ),
-        )
-        operations.append(
-            Operation(
-                id="monitoring.rbac",
-                step="monitoring",
-                title="Ensure Prometheus metrics-reader RBAC",
-                scope="cluster",
-                namespace=monitoring_ns,
-                apply=OperationApply(
-                    kind="command",
-                    argv=("bash", "-s"),
-                    stdin=render_metrics_reader_rbac_script(monitoring_namespace=monitoring_ns),
-                    namespace=monitoring_ns,
-                    apply_options=ApplyOptions(timeout_seconds=120),
-                ),
-                requirement=OperationRequirement(checks=rbac_checks),
-                depends_on=(),
-                executor="auto",
-                admin_only=False,
-            )
-        )
-
     if monitoring.install_accelerator_exporters and plan.accelerators:
         modes_by_provider: dict[str, set[str]] = {}
         providers_by_id: dict[str, Any] = {}
@@ -2462,6 +2504,7 @@ def _monitoring_operations(plan: ProvisioningPlan) -> list[Operation]:
             if mode is None and selected_modes:
                 mode = sorted(selected_modes)[0]
 
+            exporter_namespace = plan.lens_namespace
             exporter_checks = _combine_checks(
                 _cluster_checks(("namespaces",), api_group="", verbs=("get", "create", "patch")),
                 _cluster_checks(("daemonsets",), api_group="apps", verbs=("get", "list")),
@@ -2471,19 +2514,19 @@ def _monitoring_operations(plan: ProvisioningPlan) -> list[Operation]:
                     ("daemonsets",),
                     api_group="apps",
                     verbs=("get", "list", "watch", "create", "update", "patch"),
-                    namespace=cap.default_namespace,
+                    namespace=exporter_namespace,
                 ),
                 _ns_checks(
                     ("services", "configmaps", "secrets", "serviceaccounts"),
                     api_group="",
                     verbs=("get", "list", "watch", "create", "update", "patch"),
-                    namespace=cap.default_namespace,
+                    namespace=exporter_namespace,
                 ),
                 _ns_checks(
                     ("servicemonitors",),
                     api_group="monitoring.coreos.com",
                     verbs=("get", "list", "watch", "create", "update", "patch"),
-                    namespace=cap.default_namespace,
+                    namespace=exporter_namespace,
                 ),
                 _ns_checks(
                     ("configmaps",),
@@ -2498,17 +2541,17 @@ def _monitoring_operations(plan: ProvisioningPlan) -> list[Operation]:
                     step="monitoring",
                     title=f"Install {cap.display_name} metrics exporter ({cap.release_name})",
                     scope="cluster",
-                    namespace=cap.default_namespace,
+                    namespace=exporter_namespace,
                     apply=OperationApply(
                         kind="command",
                         argv=("bash", "-s"),
                         stdin=render_accelerator_exporter_script(
                             provider_id,
+                            namespace=exporter_namespace,
                             access_mode=mode,
                             monitoring_namespace=monitoring_ns,
-                            existing_monitoring=(monitoring.mode == "existing"),
                         ),
-                        namespace=cap.default_namespace,
+                        namespace=exporter_namespace,
                         apply_options=ApplyOptions(timeout_seconds=600),
                     ),
                     requirement=OperationRequirement(checks=exporter_checks),
@@ -2517,6 +2560,7 @@ def _monitoring_operations(plan: ProvisioningPlan) -> list[Operation]:
                     depends_on=("monitoring.stack",) if monitoring.mode == "managed" else (),
                     executor="auto",
                     admin_only=False,
+                    component_key=f"exporter:{provider_id}",
                 )
             )
 
@@ -2538,6 +2582,28 @@ def _monitoring_operations(plan: ProvisioningPlan) -> list[Operation]:
     return operations
 
 
+def _pool_operation(plan: ProvisioningPlan, *, cluster_id: str | None) -> Operation | None:
+    """Initialize the fixed ``lens-deploy-NN`` namespace pool as part of creation.
+
+    Lens creates and authorizes what its kubeconfig may; pending namespaces are
+    surfaced as the Phase 1 pool administrator script. Lazy initialization stays
+    as a fallback for older drafts.
+    """
+    if not cluster_id:
+        return None
+    return Operation(
+        id="cluster.pool",
+        step="prepare",
+        title="Initialize the deployment namespace pool",
+        scope="cluster",
+        namespace=None,
+        apply=OperationApply(kind="lens"),
+        requirement=OperationRequirement(checks=()),
+        executor="lens",
+        lens_action="deployment-pool",
+    )
+
+
 def build_operations(
     plan: ProvisioningPlan,
     *,
@@ -2553,6 +2619,9 @@ def build_operations(
 
     namespace_planned = plan.gateway.namespace_mode == "create"
     operations: list[Operation] = []
+    pool = _pool_operation(plan, cluster_id=cluster_id)
+    if pool is not None:
+        operations.append(pool)
     if namespace_planned:
         operations.append(_gateway_namespace_operation(plan))
     if plan.runtime.inotify_enabled:

@@ -1322,6 +1322,7 @@ asyncio.run(main())
 ### 启动一次标准 vLLM 部署运行
 
 使用 Lens 的白名单 vLLM 契约，启动一次标准 Kubernetes 服务部署运行。
+部署运行在从集群 `lens-deploy-NN` 池声明的命名空间中；请求本身不会生成新命名空间。
 
 <Tabs>
   <TabItem value="rest-api" label="REST API">
@@ -2918,10 +2919,11 @@ print(removed["success"], removed["namespace"])
 
 ### 列出孤儿部署命名空间
 
-列出集群上匹配部署命名空间前缀、但没有被任何 v1 Lens 执行记录引用，
-且不包含 Lens 引擎实例的命名空间。这些是因记录被删除而未清理命名空间，
-或因数据库重建而遗留下来的。包含 Lens 引擎实例的命名空间不会被列出；
-如果无法检查某个候选命名空间是否包含引擎实例，扫描将失败。
+列出部署池命名空间（`lens-deploy-NN`）中仍持有资源、但没有被任何 v1 Lens 执行记录
+引用且不包含 Lens 引擎实例，并且其声明 Lease 缺失或由当前 Lens 安装与集群持有的
+命名空间。这些是因记录被删除而未清理，或因数据库重建而遗留下来的。空命名空间、
+被其他持有者声明的命名空间以及无法检查的命名空间不会被列出；如果无法检查某个候选
+命名空间是否包含引擎实例，扫描将失败。
 
 <Tabs>
   <TabItem value="rest-api" label="REST API">
@@ -2930,14 +2932,14 @@ print(removed["success"], removed["namespace"])
     查询参数：
     - `cluster_id`（`string`，必需）：要扫描的集群。
 
-    响应：部署前缀以及孤儿命名空间。
+    响应：部署池前缀以及孤儿命名空间。
 
     ```json
     {
       "clusterId": "cluster-a",
-      "prefix": "llmd-",
+      "prefix": "lens-deploy-",
       "items": [
-        { "name": "llmd-optimized-baseline-1-1-20260918032423139529", "createdAt": "2026-09-18T03:24:23Z", "phase": "Active" }
+        { "name": "lens-deploy-07", "createdAt": "2026-09-18T03:24:23Z", "phase": "Active" }
       ]
     }
     ```
@@ -2956,10 +2958,10 @@ print(removed["success"], removed["namespace"])
 
 ### 清理孤儿部署命名空间
 
-删除给定的孤儿命名空间（以及其中的 InferencePool/EPP/模型服务器）。
-超出部署前缀范围、仍被某个 v1 Lens 执行记录引用，或包含 Lens 引擎实例的
-命名空间会被拒绝而不会被删除。如果无法检查某个命名空间是否包含引擎实例，
-清理也会拒绝删除该命名空间，并返回对应的失败信息。
+清理给定的孤儿池命名空间（其中的 InferencePool/EPP/模型服务器资源）并释放当前
+Lens 安装的 Lease。超出池前缀范围、仍被某个 v1 Lens 执行记录引用、包含 Lens 引擎
+实例，或被其他持有者声明的命名空间会被拒绝而不会被清理。如果无法盘点某个命名空间，
+清理也会拒绝该命名空间，并返回对应的失败信息。命名空间本身永远不会被删除。
 
 <Tabs>
   <TabItem value="rest-api" label="REST API">
@@ -2972,7 +2974,7 @@ print(removed["success"], removed["namespace"])
     ```json
     {
       "clusterId": "cluster-a",
-      "namespaces": ["llmd-optimized-baseline-1-1-20260918032423139529"]
+      "namespaces": ["lens-deploy-07"]
     }
     ```
 
@@ -2981,7 +2983,7 @@ print(removed["success"], removed["namespace"])
     ```json
     {
       "clusterId": "cluster-a",
-      "cleaned": ["llmd-optimized-baseline-1-1-20260918032423139529"],
+      "cleaned": ["lens-deploy-07"],
       "failed": []
     }
     ```
@@ -2994,7 +2996,7 @@ print(removed["success"], removed["namespace"])
 
     cleaned, failed = asyncio.run(
         clean_orphan_namespaces(
-            "cluster-a", ["llmd-optimized-baseline-1-1-20260918032423139529"]
+            "cluster-a", ["lens-deploy-07"]
         )
     )
     print({"cleaned": cleaned, "failed": failed})
@@ -3457,12 +3459,44 @@ AIC 结果解析会在序列化前规范化缺失的可选数据值，并拒绝�
 
 | 端点 | 契约 |
 | --- | --- |
-| `POST /api/v1/deployments/permission-check` | 接收 `cluster_id`（`clusterId`）、`namespace`、`deployment_name`、`provider_ref`、`storage_volume_id`、`uses_storage`，以及可选的 `manifest`、`namespace_labels`（`namespaceLabels`）、`agentic_deployment_run_id`（`agenticDeploymentRunId`）、`prepared_plan_id`（`preparedPlanId`）、`uses_lws`、`uses_router`、`epp_service_accounts` 和 `subject_override`（`subjectOverride`）。执行按命名空间的 SSAR 检查，返回 `sufficient`、`status`（`sufficient` 或 `admin_required`）、`identity`（`overrideRequired`）、`missing`、`adminOperations`、`userOperations` 和 `warnings`。真实的 `401` kubeconfig 失败会返回 `401 kubeconfig_unauthorized`。 |
-| `POST /api/v1/deployments/permission-remediation` | 接收相同的目标字段，以及在 `identity.overrideRequired` 为 `true` 时可选的 `subject_override`（`subjectOverride`，包含 `kind`、`name`、`namespace`）。返回自包含、幂等的 bash 脚本（`set -euo pipefail`、`umask 077`、无明文密钥），用于创建 `Namespace`、命名空间级 `Role`/`RoleBinding`、EPP `system:auth-delegator` `ClusterRoleBinding`、可选静态 `PersistentVolume` 与绑定的 `PersistentVolumeClaim`，以及 `lens-deployment-bootstrap` 标记 `ConfigMap`。 |
-| `POST /api/v1/deployments/admin-handoff/verify` | 接收目标字段以及可选的 `expected_digest`（`expectedDigest`）。验证 `<deployment-ns>` 中的 `lens-deployment-bootstrap` 标记 `ConfigMap` 及所需的命名空间级 SSAR 权限，返回 `verified`、`sufficient`、`status`（`verified`、`pending` 或 `stale`）、`remainingOperations`、`missing`、`marker`、`warnings` 和 `message`。 |
-| `POST /api/v1/deployments/executions/{execution_id}/cleanup-verify` | 接收 `cleanupDigest`（`cleanup_digest`）、`deleteRecordOnVerify`（`delete_record_on_verify`）和 `forceDeleteRecord`（`force_delete_record`）。在运行清理脚本后验证 `<deployment-ns>` 及其按命名空间的 `ClusterRoleBinding` 已移除（或在 `canVerifyMarker` 为 `false` 且 `forceDeleteRecord` 为 `true` 时删除记录），返回 `verified`、`deleted`、`status`（`deleted`、`verified` 或 `pending_admin_cleanup`）、`remainingOperations`、`marker`、`canVerifyMarker`、`warnings` 和 `message`。 |
+| `GET /api/v1/deployments/namespace-pool` | 查询参数：`cluster_id`（必需）、`refresh`（默认 `true`；`false` 返回缓存状态）。返回池前缀、总数与各状态计数、`available`、`lowWatermark`、`leaseDurationSeconds`、`warnings`，以及每个命名空间的 `state`（`available`、`locked`、`occupied`、`pending_authorization`、`unavailable`）、`exists`、`detail` 和 `heldByThisLens`。 |
+| `POST /api/v1/deployments/namespace-pool/initialize` | 使用 kubeconfig 自身权限创建并授权初始 20 个池命名空间；返回池状态，以及仍待处理项的管理员脚本。 |
+| `POST /api/v1/deployments/namespace-pool/expand` | 新增接下来的十个池编号，跳过已存在且非空的命名空间；Lens 无法创建时返回池状态与管理员脚本。 |
+| `POST /api/v1/deployments/namespace-pool/admin-script` | 为待处理的池命名空间渲染管理员脚本，可传入显式 `subject_override`。 |
+| `POST /api/v1/deployments/namespace-pool/verify` | 管理员执行脚本后重新读取池，并报告是否至少有一个可用命名空间（`verified`）。 |
+| `POST /api/v1/deployments/namespace-claims` | 请求体：`cluster_id`。为部署草稿锁定第一个空闲池命名空间，返回 `claimId`、`namespace`、`state`、`leaseDurationSeconds`、`expiresAt`、`warnings` 和 `available`。池耗尽错误会携带 `adminScript`。 |
+| `POST /api/v1/deployments/namespace-claims/{claim_id}/renew` | 声明心跳。延长 Lease；过期时重新锁定；或改分配另一个命名空间，并返回 `reallocated: true`、`previousNamespace` 和 `message`。 |
+| `POST /api/v1/deployments/namespace-claims/{claim_id}/release` | 立即释放配置声明，并返回命名空间是否回到池中。已占用的声明必须通过删除其部署来释放。 |
+| `POST /api/v1/deployments/permission-check` | 接收 `cluster_id`（`clusterId`）、`namespace`、可选 `namespace_claim_id`（`namespaceClaimId`）、`deployment_name`、`provider_ref`、`storage_volume_id`、`uses_storage`，以及可选的 `manifest`、`namespace_labels`（`namespaceLabels`）、`agentic_deployment_run_id`（`agenticDeploymentRunId`）、`prepared_plan_id`（`preparedPlanId`）、`uses_lws`、`uses_router`、`epp_service_accounts` 和 `subject_override`（`subjectOverride`）。执行按命名空间的 SSAR 检查（包括 Lease 动词和池空盘检查），返回 `sufficient`、`status`（`sufficient` 或 `admin_required`）、`identity`（`overrideRequired`）、`missing`、`adminOperations`、`userOperations` 和 `warnings`。真实的 `401` kubeconfig 失败会返回 `401 kubeconfig_unauthorized`。 |
+| `POST /api/v1/deployments/permission-remediation` | 接收相同的目标字段，以及在 `identity.overrideRequired` 为 `true` 时可选的 `subject_override`（`subjectOverride`，包含 `kind`、`name`、`namespace`）。返回自包含、幂等的 bash 脚本（`set -euo pipefail`、`umask 077`、无明文密钥），用于为已声明的池命名空间授权：命名空间级 `Role`/`RoleBinding`、EPP `system:auth-delegator` `ClusterRoleBinding`、可选静态 `PersistentVolume` 与绑定的 `PersistentVolumeClaim`，以及 `lens-deployment-bootstrap` 标记 `ConfigMap`。它不会创建池命名空间本身。 |
+| `POST /api/v1/deployments/admin-handoff/verify` | 接收目标字段以及可选的 `expected_digest`（`expectedDigest`）。验证已声明命名空间中的 `lens-deployment-bootstrap` 标记 `ConfigMap` 及所需的命名空间级 SSAR 权限，返回 `verified`、`sufficient`、`status`（`verified`、`pending` 或 `stale`）、`remainingOperations`、`missing`、`marker`、`warnings` 和 `message`。 |
+| `POST /api/v1/deployments/executions/{execution_id}/cleanup-verify` | 接收 `cleanupDigest`（`cleanup_digest`）、`deleteRecordOnVerify`（`delete_record_on_verify`）和 `forceDeleteRecord`（`force_delete_record`）。在运行清理脚本后验证该部署的资源已移除（或在 `canVerifyMarker` 为 `false` 且 `forceDeleteRecord` 为 `true` 时删除记录），返回 `verified`、`deleted`、`status`（`deleted`、`verified` 或 `pending_admin_cleanup`）、`remainingOperations`、`marker`、`canVerifyMarker`、`warnings` 和 `message`。池命名空间、其 RBAC 和标记保留。 |
+
+### 部署命名空间池与声明
+
+集群池是一组固定、集群全局的名称 `lens-deploy-01` … `lens-deploy-NN`
+（初始 20 个，每次扩容 10 个）。每个命名空间中的 Kubernetes Lease
+`lens-namespace-claim` 是权威来源；`deployment_namespaces` 表只缓存观察到的状态。
+
+- `POST /namespace-claims` 为部署草稿锁定第一个可用命名空间。声明处于 `locked`
+  状态，自最后一次续期起 30 分钟过期（环境变量
+  `LENS_DEPLOY_NAMESPACE_LEASE_SECONDS`）；配置页面打开期间客户端每 5 分钟续期。
+  提交部署后变为 `occupied`，不再过期。
+- 声明丢失会重新分配（`reallocated: true`），部署计划必须重新审查。
+  `POST /namespace-claims/{claim_id}/release` 立即释放配置声明；删除部署会立即释放
+  声明，但保留命名空间、RBAC 和标记。
+- `GET /namespace-pool?refresh=true` 会重新读取集群（包括命名空间资源盘点）。盘点
+  不完整时命名空间保持不可用，而不会显示为空闲。
+- `POST /namespace-pool/expand` 新增十个编号。
+  `LENS_DEPLOY_NAMESPACE_LOW_WATERMARK`（默认 3）控制低可用警告；池超过 100 个时
+  也会警告。
+- `LENS_DEPLOY_NAMESPACE_BASELINE_OBJECTS` 追加 `kind/name` 条目，与内置的
+  Kubernetes、OpenShift、Istio 和 Lens 基线一起，不计入命名空间占用。
+
+部署校验只接受已声明的池命名空间（`namespace_claim_id` 是所有权证明）或后端分配。
+旧的 `LLM_D_BENCH_NAMESPACE_PREFIX` 和 `llmd-*` 命名空间已移除。
 
 ### 交接错误响应（`409 Conflict`）
 
 - **`409 cleanup_marker_verification_required`**：当 `canVerifyMarker` 为 `true` 且标记验证尚未通过时，若 `POST /api/v1/deployments/executions/{execution_id}/cleanup-verify` 收到 `forceDeleteRecord=true`，则返回此错误。
-- **`409 deployment_cleanup_permission_denied`**：当 `DELETE /api/v1/deployments/executions/{execution_id}` 或 `DELETE /api/v1/deployments/runs/{run_id}` 在删除命名空间内资源后，若删除 `Namespace` 或 `ClusterRoleBinding` 返回 `403 Forbidden` 时返回。RFC-7807 `extra` 载荷包含顶层字段 `executionId`、`clusterId`、`namespace`、`phase1Completed`、`deletedInNamespace` 和 `adminCleanup`（包含 `clusterId`、`namespace`、`cleanupDigest`、`operations`、`completedOperations`、`script`、`scriptFilename`、`filename`、`instructions`、`marker`、`canVerifyMarker`、`confirmRequired`、`warnings`、`detail`），用于第二阶段清理交接。
+- **`409 deployment_cleanup_permission_denied`**：当 `DELETE /api/v1/deployments/executions/{execution_id}` 或 `DELETE /api/v1/deployments/runs/{run_id}` 无法删除某个必需的清理资源（`403 Forbidden`）时返回。RFC-7807 `extra` 载荷包含顶层字段 `executionId`、`clusterId`、`namespace`、`phase1Completed`、`deletedInNamespace` 和 `adminCleanup`（包含 `clusterId`、`namespace`、`cleanupDigest`、`operations`、`completedOperations`、`script`、`scriptFilename`、`filename`、`instructions`、`marker`、`canVerifyMarker`、`confirmRequired`、`warnings`、`detail`），用于第二阶段清理交接。池命名空间始终保留；即使清理失败，Lens 也会在清理后立即释放其声明。

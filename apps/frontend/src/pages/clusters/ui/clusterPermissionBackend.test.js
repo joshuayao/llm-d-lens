@@ -12,6 +12,7 @@ import {
     permissionCheck,
     permissionDetails,
     permissionRemediation,
+    previewClusterDeletion,
     putPlan,
     saveDraftHfToken,
     verifyAdminHandoff,
@@ -194,7 +195,7 @@ test('getCluster forwards caller abort to the fetch request', async (t) => {
     await assert.rejects(pending, /navigation cancelled/);
 });
 
-test('deleteCluster sends DELETE and optional confirmAdminCleanup query param', async (t) => {
+test('deleteCluster sends DELETE and only the selected cleanup options', async (t) => {
     const calls = [];
     t.mock.method(globalThis, 'fetch', async (url, options) => {
         calls.push({ url, options });
@@ -203,11 +204,65 @@ test('deleteCluster sends DELETE and optional confirmAdminCleanup query param', 
 
     assert.deepEqual(await deleteCluster('a/b'), {});
     assert.deepEqual(await deleteCluster('c1', { confirmAdminCleanup: true }), {});
+    assert.deepEqual(
+        await deleteCluster('c2', {
+            confirmAdminCleanup: true,
+            cleanDeployments: true,
+            deleteLensNamespace: true,
+            deleteCrds: true,
+        }),
+        {},
+    );
 
     assert.equal(calls[0].url, '/api/cluster/clusters/a%2Fb');
     assert.equal(calls[0].options.method, 'DELETE');
     assert.equal(calls[1].url, '/api/cluster/clusters/c1?confirmAdminCleanup=true');
     assert.equal(calls[1].options.method, 'DELETE');
+    assert.equal(
+        calls[2].url,
+        '/api/cluster/clusters/c2?confirmAdminCleanup=true&cleanDeployments=true&deleteLensNamespace=true&deleteCrds=true',
+    );
+});
+
+test('previewClusterDeletion sends only the selected options', async (t) => {
+    const calls = [];
+    t.mock.method(globalThis, 'fetch', async (url, options) => {
+        calls.push({ url, options });
+        return Response.json({ clusterId: 'c1' });
+    });
+
+    const empty = {
+        clusterId: 'c1',
+        deployments: [],
+        crds: [],
+        crdsNotDeleted: [],
+        operations: [],
+        notDeleted: [],
+        warnings: [],
+    };
+    assert.deepEqual(await previewClusterDeletion('a/b'), empty);
+    assert.deepEqual(await previewClusterDeletion('c1', { deleteLensNamespace: true, deleteCrds: true }), empty);
+
+    assert.equal(calls[0].url, '/api/cluster/clusters/a%2Fb/deletion-preview');
+    assert.equal(calls[0].options?.method, undefined);
+    assert.equal(
+        calls[1].url,
+        '/api/cluster/clusters/c1/deletion-preview?deleteLensNamespace=true&deleteCrds=true',
+    );
+});
+
+test('previewClusterDeletion exposes operations and notDeleted lists', async (t) => {
+    t.mock.method(globalThis, 'fetch', async () =>
+        Response.json({
+            clusterId: 'c1',
+            operations: [{ id: 'gateway.namespace', title: 'Delete namespace' }],
+            notDeleted: [{ component: 'Intel GPU exporter', reason: 'pre-existing' }],
+        }),
+    );
+
+    const preview = await previewClusterDeletion('c1', { deleteLensNamespace: true });
+    assert.deepEqual(preview.operations, [{ id: 'gateway.namespace', title: 'Delete namespace' }]);
+    assert.deepEqual(preview.notDeleted, [{ component: 'Intel GPU exporter', reason: 'pre-existing' }]);
 });
 
 test('parseDeleteCleanupHandoff parses 409 admin cleanup and 502 unreachable handoffs', async (t) => {

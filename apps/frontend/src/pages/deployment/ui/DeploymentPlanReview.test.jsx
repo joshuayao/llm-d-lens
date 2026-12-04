@@ -257,27 +257,27 @@ test('DeploymentPermissionHandoff renders bootstrap setup, collapsible details, 
     const html = renderToStaticMarkup(
         <DeploymentPermissionHandoff
             mode="bootstrap"
-            namespace="llmd-qwen"
+            namespace="lens-deploy-16"
             report={{
                 status: 'admin_required',
                 sufficient: false,
-                namespace: 'llmd-qwen',
+                namespace: 'lens-deploy-16',
                 identity: { kind: 'unknown', overrideRequired: true },
                 adminOperations: [{ id: 'ns.create', title: 'Create namespace and RBAC' }],
                 userOperations: [{ id: 'deploy.apply', title: 'Apply deployment manifests' }],
                 missing: [{ operationId: 'ns.create', verb: 'create', resource: 'namespaces' }],
                 warnings: ['EPP metrics require ClusterRoleBinding'],
-                marker: { namespace: 'llmd-qwen', name: 'lens-deployment-bootstrap', status: 'missing' },
+                marker: { namespace: 'lens-deploy-16', name: 'lens-deployment-bootstrap', status: 'missing' },
             }}
             script={'#!/usr/bin/env bash\nkubectl apply -f -'}
-            filename="llmd-qwen-bootstrap.sh"
+            filename="lens-deploy-17.sh"
             onGenerateScript={() => {}}
             onPrimaryAction={() => {}}
             primaryActionLabel="Re-check &amp; Deploy"
         />,
     );
     assert.match(html, /Orchestration administrator namespace setup/);
-    assert.match(html, /llmd-qwen/);
+    assert.match(html, /lens-deploy-16/);
     assert.match(html, /Awaiting Orchestration administrator/);
     assert.match(html, /Kubernetes identity override/);
     assert.match(html, /placeholder="team-namespace"/);
@@ -303,7 +303,7 @@ test('DeploymentPermissionHandoff hides subject override when identity is detect
     const detectedBootstrap = renderToStaticMarkup(
         <DeploymentPermissionHandoff
             mode="bootstrap"
-            namespace="llmd-qwen"
+            namespace="lens-deploy-16"
             identity={{ kind: 'ServiceAccount', name: 'lens-sa', namespace: 'lens-edit', overrideRequired: false }}
             script="#!/usr/bin/env bash"
             onPrimaryAction={() => {}}
@@ -315,12 +315,12 @@ test('DeploymentPermissionHandoff hides subject override when identity is detect
     const verifiableCleanup = renderToStaticMarkup(
         <DeploymentPermissionHandoff
             mode="cleanup"
-            namespace="llmd-qwen"
+            namespace="lens-deploy-16"
             handoff={{
                 canVerifyMarker: true,
                 confirmRequired: false,
-                script: '#!/usr/bin/env bash\nkubectl delete ns llmd-qwen',
-                operations: [{ id: 'delete-ns', kind: 'Namespace', name: 'llmd-qwen' }],
+                script: '#!/usr/bin/env bash\nkubectl delete ns lens-deploy-16',
+                operations: [{ id: 'delete-ns', kind: 'Namespace', name: 'lens-deploy-16' }],
                 completedOperations: ['Deployment/qwen'],
                 marker: { namespace: 'lens-edit', name: 'lens-deploy-cleanup-1', status: 'missing' },
             }}
@@ -339,11 +339,11 @@ test('DeploymentPermissionHandoff hides subject override when identity is detect
     const unconfirmableCleanup = renderToStaticMarkup(
         <DeploymentPermissionHandoff
             mode="cleanup"
-            namespace="llmd-qwen"
+            namespace="lens-deploy-16"
             handoff={{
                 canVerifyMarker: false,
                 confirmRequired: true,
-                script: '#!/usr/bin/env bash\nkubectl delete ns llmd-qwen',
+                script: '#!/usr/bin/env bash\nkubectl delete ns lens-deploy-16',
                 operations: ['delete-namespace'],
             }}
             onPrimaryAction={() => {}}
@@ -378,7 +378,7 @@ test('DeploymentPermissionHandoff collapses operation details when verified in b
     const verifiedBootstrap = renderToStaticMarkup(
         <DeploymentPermissionHandoff
             mode="bootstrap"
-            namespace="llmd-qwen"
+            namespace="lens-deploy-16"
             report={{
                 status: 'verified',
                 sufficient: true,
@@ -399,7 +399,7 @@ test('DeploymentPermissionHandoff collapses operation details when verified in b
     const sufficientBootstrap = renderToStaticMarkup(
         <DeploymentPermissionHandoff
             mode="bootstrap"
-            namespace="llmd-qwen"
+            namespace="lens-deploy-16"
             report={{
                 sufficient: true,
                 adminOperations: [{ id: 'ns.create', title: 'Create namespace' }],
@@ -413,11 +413,11 @@ test('DeploymentPermissionHandoff collapses operation details when verified in b
     const verifiedCleanup = renderToStaticMarkup(
         <DeploymentPermissionHandoff
             mode="cleanup"
-            namespace="llmd-qwen"
+            namespace="lens-deploy-16"
             handoff={{
                 verified: true,
                 status: 'verified',
-                operations: [{ id: 'delete-ns', kind: 'Namespace', name: 'llmd-qwen' }],
+                operations: [{ id: 'delete-ns', kind: 'Namespace', name: 'lens-deploy-16' }],
             }}
             onPrimaryAction={() => {}}
         />,
@@ -428,10 +428,10 @@ test('DeploymentPermissionHandoff collapses operation details when verified in b
     const deletedCleanup = renderToStaticMarkup(
         <DeploymentPermissionHandoff
             mode="cleanup"
-            namespace="llmd-qwen"
+            namespace="lens-deploy-16"
             handoff={{
                 status: 'deleted',
-                operations: [{ id: 'delete-ns', kind: 'Namespace', name: 'llmd-qwen' }],
+                operations: [{ id: 'delete-ns', kind: 'Namespace', name: 'lens-deploy-16' }],
             }}
             onPrimaryAction={() => {}}
         />,
@@ -446,7 +446,7 @@ test('DeploymentSummary renders Orchestration administrator namespace setup when
             run={summaryRun()}
             draft={summaryDraft}
             adminHandoff={{
-                namespace: 'llmd-test',
+                namespace: 'lens-deploy-18',
                 report: { status: 'admin_required', adminOperations: [{ id: 'ns.create', title: 'Create namespace' }] },
                 script: '#!/usr/bin/env bash',
                 identity: { kind: 'ServiceAccount', overrideRequired: false },
@@ -537,9 +537,18 @@ function createTestDom() {
         focus() {},
         blur() {},
     });
+    const listeners = new Map();
     const win = {
-        addEventListener() {},
-        removeEventListener() {},
+        addEventListener(type, handler) {
+            if (!listeners.has(type)) listeners.set(type, new Set());
+            listeners.get(type).add(handler);
+        },
+        removeEventListener(type, handler) {
+            listeners.get(type)?.delete(handler);
+        },
+        dispatch(event) {
+            for (const handler of listeners.get(event.type) || []) handler(event);
+        },
         setInterval,
         clearInterval,
         requestAnimationFrame: (callback) => setTimeout(callback, 0),
@@ -613,7 +622,15 @@ async function withWorkflowDom(t, fetchHandler, runScenario) {
     globalThis.HTMLElement = win.HTMLElement;
     globalThis.SVGElement = win.SVGElement;
     globalThis.HTMLIFrameElement = win.HTMLIFrameElement;
-    globalThis.fetch = fetchHandler;
+    // The workflow locks a deployment pool namespace while it is open.
+    globalThis.fetch = async (url, options = {}) => {
+        if (fetchHandler.handlesNamespaceClaims) return fetchHandler(url, options);
+        if (String(url) === '/api/v1/deployments/namespace-claims') {
+            return jsonResponse({ claimId: 'claim-1', clusterId: 'cluster-a', namespace: 'lens-deploy-03', state: 'locked', warnings: [] });
+        }
+        if (String(url).startsWith('/api/v1/deployments/namespace-claims/')) return jsonResponse({ released: true });
+        return fetchHandler(url, options);
+    };
     Object.defineProperty(globalThis, 'sessionStorage', {
         configurable: true,
         value: {
@@ -654,7 +671,7 @@ async function withWorkflowDom(t, fetchHandler, runScenario) {
         doc.body,
         (el) => el.getAttribute('role') === 'alert',
     ).map((el) => el.textContent.trim());
-    await runScenario({ root, doc, findButton, clickButton, alerts });
+    await runScenario({ root, doc, win, findButton, clickButton, alerts });
 }
 
 function makeRestoredPlanRun() {
@@ -720,7 +737,7 @@ test('DeploymentWorkflow verifyBootstrapAndDeploy forwards verified namespace an
                 return jsonResponse({
                     sufficient: false,
                     status: 'admin_required',
-                    namespace: 'llmd-pending',
+                    namespace: 'lens-deploy-14',
                     identity: { kind: 'ServiceAccount', name: 'deployer', namespace: 'team-ns', overrideRequired: false },
                     adminOperations: [{ id: 'ns.create', title: 'Create namespace' }],
                 });
@@ -728,7 +745,7 @@ test('DeploymentWorkflow verifyBootstrapAndDeploy forwards verified namespace an
             if (url === '/api/v1/deployments/permission-remediation') {
                 return jsonResponse({
                     script: '#!/usr/bin/env bash\nkubectl apply -f -',
-                    namespace: 'llmd-bootstrapped-1',
+                    namespace: 'lens-deploy-10',
                     bootstrapDigest: 'digest-1',
                 });
             }
@@ -736,7 +753,7 @@ test('DeploymentWorkflow verifyBootstrapAndDeploy forwards verified namespace an
                 return jsonResponse({
                     verified: true,
                     status: 'verified',
-                    namespace: 'llmd-bootstrapped-1',
+                    namespace: 'lens-deploy-10',
                 });
             }
             if (url === '/api/agentic-deployments/run-plan-1/approve') {
@@ -766,7 +783,7 @@ test('DeploymentWorkflow verifyBootstrapAndDeploy forwards verified namespace an
             assert.deepEqual(approvePayloads[0], {
                 configuration_checksum: 'checksum-1',
                 endpoint: 'inference-gateway:80',
-                namespace: 'llmd-bootstrapped-1',
+                namespace: 'lens-deploy-10',
             });
             assert.equal(startedRuns.length, 1);
             assert.equal(startedRuns[0].deployment_run_id, 'exec-run-1');
@@ -785,7 +802,7 @@ test('DeploymentWorkflow verifyBootstrapAndDeploy surfaces 409 approve conflict 
                 return jsonResponse({
                     sufficient: false,
                     status: 'admin_required',
-                    namespace: 'llmd-bootstrapped-1',
+                    namespace: 'lens-deploy-10',
                     identity: { kind: 'ServiceAccount', name: 'deployer', namespace: 'team-ns', overrideRequired: false },
                     adminOperations: [{ id: 'ns.create', title: 'Create namespace' }],
                 });
@@ -793,14 +810,14 @@ test('DeploymentWorkflow verifyBootstrapAndDeploy surfaces 409 approve conflict 
             if (url === '/api/v1/deployments/permission-remediation') {
                 return jsonResponse({
                     script: '#!/usr/bin/env bash\nkubectl apply -f -',
-                    namespace: 'llmd-bootstrapped-1',
+                    namespace: 'lens-deploy-10',
                 });
             }
             if (url === '/api/v1/deployments/admin-handoff/verify') {
                 return jsonResponse({
                     verified: true,
                     status: 'verified',
-                    namespace: 'llmd-bootstrapped-1',
+                    namespace: 'lens-deploy-10',
                 });
             }
             if (url === '/api/agentic-deployments/run-plan-1/approve') {
@@ -845,7 +862,7 @@ test('DeploymentWorkflow deploy passes checked namespace to approve and opens ad
                 return jsonResponse({
                     sufficient: true,
                     status: 'sufficient',
-                    namespace: 'llmd-bootstrapped-1',
+                    namespace: 'lens-deploy-10',
                 });
             }
             if (url === '/api/agentic-deployments/run-plan-1/approve') {
@@ -853,7 +870,7 @@ test('DeploymentWorkflow deploy passes checked namespace to approve and opens ad
                 return jsonResponse({
                     code: 'deployment_admin_setup_required',
                     detail: 'Namespace setup is required before deploying.',
-                    namespace: 'llmd-bootstrapped-1',
+                    namespace: 'lens-deploy-10',
                     identity: { kind: 'ServiceAccount', name: 'deployer', namespace: 'team-ns', overrideRequired: false },
                     adminOperations: [{ id: 'ns.create', title: 'Create namespace and RBAC' }],
                     script: '#!/usr/bin/env bash\nkubectl apply -f -',
@@ -873,7 +890,7 @@ test('DeploymentWorkflow deploy passes checked namespace to approve and opens ad
             await clickButton(/^Confirm deployment$/);
 
             assert.equal(approvePayloads.length, 1);
-            assert.equal(approvePayloads[0].namespace, 'llmd-bootstrapped-1');
+            assert.equal(approvePayloads[0].namespace, 'lens-deploy-10');
             assert.match(doc.body.textContent, /Orchestration administrator namespace setup/);
             assert.ok(findButton(/Re-check & Deploy/), 'Expected adminHandoff Re-check & Deploy button to render');
             assert.equal(Boolean(reactProps(findButton(/^Confirm deployment$/)).disabled), true);
@@ -893,7 +910,7 @@ test('DeploymentWorkflow executeApprove auto-confirms prepared plan when preflig
                 return jsonResponse({
                     sufficient: true,
                     status: 'sufficient',
-                    namespace: 'llmd-pass-1',
+                    namespace: 'lens-deploy-13',
                 });
             }
             if (url === '/api/agentic-deployments/run-plan-1/approve') {
@@ -910,7 +927,7 @@ test('DeploymentWorkflow executeApprove auto-confirms prepared plan when preflig
                                     id: 'prep-pass-1',
                                     digest: 'sha256:prep-pass-1',
                                     preflight: { status: 'pass', errors: [], unmodeled: [] },
-                                    cases: [{ namespace: 'llmd-pass-1' }],
+                                    cases: [{ namespace: 'lens-deploy-13' }],
                                 },
                             },
                         },
@@ -940,12 +957,12 @@ test('DeploymentWorkflow executeApprove auto-confirms prepared plan when preflig
             assert.deepEqual(approvePayloads[0], {
                 configuration_checksum: 'checksum-1',
                 endpoint: 'inference-gateway:80',
-                namespace: 'llmd-pass-1',
+                namespace: 'lens-deploy-13',
             });
             assert.deepEqual(approvePayloads[1], {
                 configuration_checksum: 'checksum-1',
                 endpoint: 'inference-gateway:80',
-                namespace: 'llmd-pass-1',
+                namespace: 'lens-deploy-13',
                 prepared_plan_id: 'prep-pass-1',
                 expected_plan_digest: 'sha256:prep-pass-1',
                 acknowledge_unknown: false,
@@ -972,13 +989,13 @@ test('DeploymentWorkflow Non-Admin Re-check & Deploy clears adminHandoff on unkn
                     return jsonResponse({
                         sufficient: true,
                         status: 'sufficient',
-                        namespace: 'llmd-frozen-1',
+                        namespace: 'lens-deploy-11',
                     });
                 }
                 return jsonResponse({
                     sufficient: false,
                     status: 'admin_required',
-                    namespace: 'llmd-bootstrapped-1',
+                    namespace: 'lens-deploy-10',
                     identity: { kind: 'ServiceAccount', name: 'deployer', namespace: 'team-ns', overrideRequired: false },
                     adminOperations: [{ id: 'ns.create', title: 'Create namespace' }],
                 });
@@ -986,7 +1003,7 @@ test('DeploymentWorkflow Non-Admin Re-check & Deploy clears adminHandoff on unkn
             if (url === '/api/v1/deployments/permission-remediation') {
                 return jsonResponse({
                     script: '#!/usr/bin/env bash\nkubectl apply -f -',
-                    namespace: 'llmd-bootstrapped-1',
+                    namespace: 'lens-deploy-10',
                     bootstrapDigest: 'digest-unk-1',
                 });
             }
@@ -994,7 +1011,7 @@ test('DeploymentWorkflow Non-Admin Re-check & Deploy clears adminHandoff on unkn
                 return jsonResponse({
                     verified: true,
                     status: 'verified',
-                    namespace: 'llmd-bootstrapped-1',
+                    namespace: 'lens-deploy-10',
                 });
             }
             if (url === '/api/agentic-deployments/run-plan-1/approve') {
@@ -1015,7 +1032,7 @@ test('DeploymentWorkflow Non-Admin Re-check & Deploy clears adminHandoff on unkn
                                         errors: [],
                                         unmodeled: ['RuntimeClass inspection is restricted (403)'],
                                     },
-                                    cases: [{ namespace: 'llmd-frozen-1' }],
+                                    cases: [{ namespace: 'lens-deploy-11' }],
                                 },
                             },
                         },
@@ -1054,12 +1071,12 @@ test('DeploymentWorkflow Non-Admin Re-check & Deploy clears adminHandoff on unkn
 
             assert.equal(permissionCheckPayloads.length, 2);
             assert.equal(permissionCheckPayloads[1].prepared_plan_id, 'prep-unk-1');
-            assert.equal(permissionCheckPayloads[1].namespace, 'llmd-frozen-1');
+            assert.equal(permissionCheckPayloads[1].namespace, 'lens-deploy-11');
             assert.equal(approvePayloads.length, 2);
             assert.deepEqual(approvePayloads[1], {
                 configuration_checksum: 'checksum-1',
                 endpoint: 'inference-gateway:80',
-                namespace: 'llmd-frozen-1',
+                namespace: 'lens-deploy-11',
                 prepared_plan_id: 'prep-unk-1',
                 expected_plan_digest: 'sha256:prep-unk-1',
                 acknowledge_unknown: true,
@@ -1080,16 +1097,16 @@ test('DeploymentWorkflow clears adminHandoff and blocks confirm when prepared pl
                 return jsonResponse({
                     sufficient: false,
                     status: 'admin_required',
-                    namespace: 'llmd-bootstrapped-1',
+                    namespace: 'lens-deploy-10',
                     identity: { kind: 'ServiceAccount', name: 'deployer', namespace: 'team-ns', overrideRequired: false },
                     adminOperations: [{ id: 'ns.create', title: 'Create namespace' }],
                 });
             }
             if (url === '/api/v1/deployments/permission-remediation') {
-                return jsonResponse({ script: '#!/usr/bin/env bash', namespace: 'llmd-bootstrapped-1' });
+                return jsonResponse({ script: '#!/usr/bin/env bash', namespace: 'lens-deploy-10' });
             }
             if (url === '/api/v1/deployments/admin-handoff/verify') {
-                return jsonResponse({ verified: true, status: 'verified', namespace: 'llmd-bootstrapped-1' });
+                return jsonResponse({ verified: true, status: 'verified', namespace: 'lens-deploy-10' });
             }
             if (url === '/api/agentic-deployments/run-plan-1/approve') {
                 return jsonResponse({
@@ -1106,7 +1123,7 @@ test('DeploymentWorkflow clears adminHandoff and blocks confirm when prepared pl
                                     errors: [{ code: 'REQUIRED_CRD_UNAVAILABLE', message: 'DisaggregatedSet CRD is not installed' }],
                                     unmodeled: [],
                                 },
-                                cases: [{ namespace: 'llmd-bootstrapped-1' }],
+                                cases: [{ namespace: 'lens-deploy-10' }],
                             },
                         },
                     },
@@ -1136,12 +1153,12 @@ test('DeploymentWorkflow clears adminHandoff and blocks confirm when prepared pl
 
 test('DeploymentPermissionHandoff renders optional Dismiss button only when onDismiss is provided', () => {
     const withoutDismiss = renderToStaticMarkup(
-        <DeploymentPermissionHandoff mode="bootstrap" namespace="llmd-test" onPrimaryAction={() => {}} />,
+        <DeploymentPermissionHandoff mode="bootstrap" namespace="lens-deploy-18" onPrimaryAction={() => {}} />,
     );
     assert.doesNotMatch(withoutDismiss, />Dismiss<\/button>/);
 
     const withDismiss = renderToStaticMarkup(
-        <DeploymentPermissionHandoff mode="bootstrap" namespace="llmd-test" onPrimaryAction={() => {}} onDismiss={() => {}} />,
+        <DeploymentPermissionHandoff mode="bootstrap" namespace="lens-deploy-18" onPrimaryAction={() => {}} onDismiss={() => {}} />,
     );
     assert.match(withDismiss, />Dismiss<\/button>/);
 });
@@ -1161,7 +1178,7 @@ test('DeploymentWorkflow step-2 auto-confirm forwards frozenNamespace and preser
                 return jsonResponse({
                     sufficient: true,
                     status: 'sufficient',
-                    namespace: 'llmd-precheck-1',
+                    namespace: 'lens-deploy-15',
                 });
             }
             if (url === '/api/agentic-deployments/run-plan-1/approve') {
@@ -1178,7 +1195,7 @@ test('DeploymentWorkflow step-2 auto-confirm forwards frozenNamespace and preser
                                     id: 'prep-frozen-pass',
                                     digest: 'sha256:prep-frozen-pass',
                                     preflight: { status: 'pass', errors: [], unmodeled: [] },
-                                    cases: [{ namespace: 'llmd-frozen-pass' }],
+                                    cases: [{ namespace: 'lens-deploy-12' }],
                                 },
                             },
                         },
@@ -1199,7 +1216,7 @@ test('DeploymentWorkflow step-2 auto-confirm forwards frozenNamespace and preser
                 remediationPayloads.push(JSON.parse(options.body));
                 return jsonResponse({
                     script: '#!/usr/bin/env bash\nkubectl apply -f -',
-                    namespace: 'llmd-frozen-pass',
+                    namespace: 'lens-deploy-12',
                     bootstrapDigest: 'digest-frozen-pass',
                 });
             }
@@ -1208,7 +1225,7 @@ test('DeploymentWorkflow step-2 auto-confirm forwards frozenNamespace and preser
                 return jsonResponse({
                     verified: true,
                     status: 'verified',
-                    namespace: 'llmd-frozen-pass',
+                    namespace: 'lens-deploy-12',
                 });
             }
             throw new Error(`Unexpected fetch: ${url}`);
@@ -1230,18 +1247,18 @@ test('DeploymentWorkflow step-2 auto-confirm forwards frozenNamespace and preser
             await clickButton(/^Confirm deployment$/);
 
             assert.equal(approvePayloads.length, 2);
-            assert.equal(approvePayloads[1].namespace, 'llmd-frozen-pass');
+            assert.equal(approvePayloads[1].namespace, 'lens-deploy-12');
             assert.equal(approvePayloads[1].prepared_plan_id, 'prep-frozen-pass');
             assert.equal(remediationPayloads.length, 1);
             assert.equal(remediationPayloads[0].prepared_plan_id, 'prep-frozen-pass');
-            assert.equal(remediationPayloads[0].namespace, 'llmd-frozen-pass');
+            assert.equal(remediationPayloads[0].namespace, 'lens-deploy-12');
             assert.ok(findButton(/Re-check & Deploy/));
 
             await clickButton(/Re-check & Deploy/);
 
             assert.equal(verifyPayloads.length, 1);
             assert.equal(verifyPayloads[0].prepared_plan_id, 'prep-frozen-pass');
-            assert.equal(verifyPayloads[0].namespace, 'llmd-frozen-pass');
+            assert.equal(verifyPayloads[0].namespace, 'lens-deploy-12');
             assert.equal(approvePayloads.length, 3);
             assert.equal(approvePayloads[2].prepared_plan_id, 'prep-frozen-pass');
             assert.equal(startedRuns.length, 1);
@@ -1257,7 +1274,7 @@ test('DeploymentSummary disables Recheck resources while adminHandoff is generat
                 run={summaryRun()}
                 draft={summaryDraft}
                 adminHandoff={{
-                    namespace: 'llmd-test',
+                    namespace: 'lens-deploy-18',
                     report: { status: 'admin_required', adminOperations: [{ id: 'ns.create', title: 'Create namespace' }] },
                     ...flag,
                 }}
@@ -1417,4 +1434,134 @@ test('DeploymentPlanReview Checks tab falls back and merges sanitized preflight 
             assert.match(mergedScope.textContent, /Hardware scope note/);
         },
     );
+});
+
+test('DeploymentWorkflow locks a pool namespace while open, shows it and releases it on cancel', async (t) => {
+    const planRun = makeRestoredPlanRun();
+    const calls = [];
+    const handler = async (url, options = {}) => {
+        calls.push([url, options.body ? JSON.parse(options.body) : null]);
+        if (url === '/api/agentic-deployments/run-plan-1') return jsonResponse(planRun);
+        if (url === '/api/v1/deployments/namespace-claims') {
+            return jsonResponse({ claimId: 'claim-9', clusterId: 'cluster-a', namespace: 'lens-deploy-07', state: 'locked', warnings: ['Only 2 deployment namespace(s) are available (warning threshold 3).'] });
+        }
+        if (url === '/api/v1/deployments/namespace-claims/claim-9/release') return jsonResponse({ released: true });
+        throw new Error(`Unexpected fetch: ${url}`);
+    };
+    handler.handlesNamespaceClaims = true;
+    await withWorkflowDom(t, handler, async ({ root, doc, findButton }) => {
+        await act(async () => {
+            root.render(
+                <AuthContext.Provider value={{ can: () => true }}>
+                    <DeploymentWorkflow draft={workflowDraft} mode="manual" embedded />
+                </AuthContext.Provider>,
+            );
+        });
+        await act(async () => {});
+        assert.deepEqual(calls.find(([url]) => url === '/api/v1/deployments/namespace-claims')?.[1], { cluster_id: 'cluster-a' });
+        assert.match(doc.body.textContent, /lens-deploy-07/);
+        assert.match(doc.body.textContent, /Only 2 deployment namespace/);
+        assert.ok(findButton(/^Expand pool$/));
+        await act(async () => { root.render(<div />); });
+        assert.ok(calls.some(([url]) => url === '/api/v1/deployments/namespace-claims/claim-9/release'));
+    });
+});
+
+test('DeploymentWorkflow releases a claim that arrives after unmount', async t => {
+    const releases = [];
+    let resolveClaim;
+    const handler = async url => {
+        if (url === '/api/agentic-deployments/run-plan-1') return jsonResponse(makeRestoredPlanRun());
+        if (url === '/api/v1/deployments/namespace-claims') return new Promise(resolve => { resolveClaim = resolve; });
+        releases.push(url);
+        return jsonResponse({ released: true });
+    };
+    handler.handlesNamespaceClaims = true;
+    await withWorkflowDom(t, handler, async ({ root }) => {
+        await act(async () => { root.render(<AuthContext.Provider value={{ can: () => true }}>
+            <DeploymentWorkflow draft={workflowDraft} mode="manual" embedded />
+        </AuthContext.Provider>); });
+        assert.equal(typeof resolveClaim, 'function');
+        await act(async () => { root.render(null); });
+        await act(async () => { resolveClaim(jsonResponse({ claimId: 'late', namespace: 'lens-deploy-01' })); });
+        assert.ok(releases.includes('/api/v1/deployments/namespace-claims/late/release'));
+    });
+});
+
+test('DeploymentWorkflow shows the pool administrator script when no namespace is available', async (t) => {
+    const planRun = makeRestoredPlanRun();
+    const handler = async (url) => {
+        if (url === '/api/agentic-deployments/run-plan-1') return jsonResponse(planRun);
+        if (url === '/api/v1/deployments/namespace-claims') {
+            return jsonResponse({
+                code: 'namespace_pool_exhausted',
+                detail: 'No deployment namespace is available.',
+                pool: { warnings: [] },
+                adminScript: { script: '#!/usr/bin/env bash\nkubectl apply -f -', scriptFilename: 'lens-deploy-pool-cluster-a.sh', namespaces: ['lens-deploy-21', 'lens-deploy-22'], identity: { kind: 'User', name: 'dev', overrideRequired: false } },
+            }, 409);
+        }
+        if (url.startsWith('/api/v1/deployments/namespace-claims/')) return jsonResponse({ released: false });
+        throw new Error(`Unexpected fetch: ${url}`);
+    };
+    handler.handlesNamespaceClaims = true;
+    await withWorkflowDom(t, handler, async ({ root, doc, findButton }) => {
+        await act(async () => {
+            root.render(
+                <AuthContext.Provider value={{ can: () => true }}>
+                    <DeploymentWorkflow draft={workflowDraft} mode="manual" embedded />
+                </AuthContext.Provider>,
+            );
+        });
+        await act(async () => {});
+        assert.match(doc.body.textContent, /lens-deploy-21, lens-deploy-22/);
+        assert.ok(findButton(/Verify pool & continue/));
+    });
+});
+
+test('DeploymentWorkflow releases on pagehide and reclaims after a bfcache restore', async (t) => {
+    let claimCount = 0;
+    const releases = [];
+    const handler = async (url) => {
+        if (url === '/api/agentic-deployments/run-plan-1') return jsonResponse(makeRestoredPlanRun());
+        if (url === '/api/v1/deployments/namespace-claims') {
+            claimCount += 1;
+            return jsonResponse({
+                claimId: `claim-${claimCount}`,
+                clusterId: 'cluster-a',
+                namespace: `lens-deploy-0${claimCount}`,
+                state: 'locked',
+                warnings: [],
+            });
+        }
+        if (url.includes('/release')) {
+            releases.push(url);
+            return jsonResponse({ released: true });
+        }
+        throw new Error(`Unexpected fetch: ${url}`);
+    };
+    handler.handlesNamespaceClaims = true;
+    await withWorkflowDom(t, handler, async ({ root, doc, win }) => {
+        await act(async () => {
+            root.render(
+                <AuthContext.Provider value={{ can: () => true }}>
+                    <DeploymentWorkflow draft={workflowDraft} mode="manual" embedded />
+                </AuthContext.Provider>,
+            );
+        });
+        await act(async () => {});
+        assert.equal(claimCount, 1);
+        assert.match(doc.body.textContent, /lens-deploy-01/);
+
+        await act(async () => { win.dispatch({ type: 'pagehide' }); });
+
+        assert.ok(releases.includes('/api/v1/deployments/namespace-claims/claim-1/release'));
+        assert.doesNotMatch(doc.body.textContent, /lens-deploy-01/);
+
+        await act(async () => { win.dispatch({ type: 'pageshow', persisted: true }); });
+        await act(async () => {});
+
+        assert.equal(claimCount, 2);
+        assert.match(doc.body.textContent, /lens-deploy-02/);
+        assert.doesNotMatch(doc.body.textContent, /Could not renew the deployment namespace lock/);
+    });
 });

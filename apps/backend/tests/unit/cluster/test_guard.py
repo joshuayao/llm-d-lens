@@ -111,7 +111,7 @@ def test_load_plan_backfills_old_lws_version_into_the_hash(monkeypatch):
 
     state = guard.load_plan(cluster.id)
     assert state is not None
-    assert state.plan.plan_version == 5
+    assert state.plan.plan_version == 6
     assert state.plan.stack.lws_version
     assert state.plan_hash == plan_hashes(state.plan).plan_hash
 
@@ -273,3 +273,23 @@ def test_load_plan_accepts_legacy_plan_without_monitoring_key():
     assert state is not None
     assert state.requires_resave is False
     assert state.plan.monitoring.mode == "managed"
+
+
+def test_load_plan_uses_the_draft_lens_namespace_for_a_legacy_plan():
+    cluster = registry.create_cluster(
+        "legacy-lens-namespace",
+        "",
+        "kubeconfig: {}",
+        lens_namespace="my-lens",
+        draft=True,
+    )
+    raw = _plan().model_dump(mode="json", by_alias=True)
+    raw.pop("lensNamespace", None)
+    assert ClusterDao().set_provisioning_plan(cluster.id, raw) is True
+
+    state = guard.load_plan(cluster.id)
+    assert state is not None
+    assert state.plan.lens_namespace == "my-lens"
+    assert state.plan.gateway.namespace == "my-lens"
+    assert state.plan.hf_token_secret.secret_namespace == "my-lens"  # noqa: S105 - namespace value
+    assert state.plan.monitoring.namespace == "my-lens"

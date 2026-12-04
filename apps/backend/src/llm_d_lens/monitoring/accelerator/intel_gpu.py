@@ -714,17 +714,29 @@ class IntelGpuProvider:
         ``gpu.intel.com/*`` extended resources) so the xpumd DaemonSet nodeSelector
         matches without requiring NFD to have pre-labeled the nodes.
         """
+        nodes = await list_resources("nodes", cluster_id=cluster_id)
         if access_mode == "dra":
-            items = await list_resources("resourceslices", cluster_id=cluster_id)
-            node_names = _resource_slice_node_names(items)
+            slices = await list_resources("resourceslices", cluster_id=cluster_id)
+            node_names = _resource_slice_node_names(slices)
         else:
-            items = await list_resources("nodes", cluster_id=cluster_id)
-            node_names = _extended_resource_node_names(items)
+            node_names = _extended_resource_node_names(nodes)
+        labels_by_node = {
+            str((item.get("metadata") or {}).get("name") or ""): {
+                str(key): str(value) for key, value in ((item.get("metadata") or {}).get("labels") or {}).items()
+            }
+            for item in nodes
+        }
+        required = _gpu_node_label_selector()
         for node_name in sorted(node_names):
+            existing = labels_by_node.get(node_name, {})
+            missing = {key: value for key, value in required.items() if key not in existing}
+            if not missing:
+                continue
             label = await label_node(
                 node_name,
-                _gpu_node_label_selector(),
+                missing,
                 cluster_id=cluster_id,
+                overwrite=False,
             )
             if label.returncode != 0:
                 raise AcceleratorError(
@@ -892,11 +904,14 @@ class IntelGpuProvider:
             "kind: ServiceMonitor",
             "metadata:",
             "  name: lens-managed-xpumd",
-            "  namespace: ${EXISTING_NS}",
+            "  namespace: ${MONITORING_NS}",
             "  labels:",
             "    app.kubernetes.io/managed-by: lens",
             f"    release: {mon_rel}",
             "spec:",
+            "  namespaceSelector:",
+            "    matchNames:",
+            "      - ${EXISTING_NS}",
             "  selector:",
             "    matchLabels:",
             '      ${SM_SELECTOR_KEY}: "${SM_SELECTOR_VAL}"',
@@ -1054,7 +1069,6 @@ class IntelGpuProvider:
             raise ValueError(f"Unsupported Intel GPU access mode: {effective_mode!r}")
 
         node_selector = _gpu_node_label_selector()
-        label_args = " ".join(shlex.quote(f"{key}={value}") for key, value in node_selector.items())
 
         values_dict = {
             "gpuAccess": effective_mode,
@@ -1129,11 +1143,23 @@ class IntelGpuProvider:
                 f"  GPU_NODES=\"$(kubectl get nodes -o jsonpath='{nodes_jp}' 2>/dev/null "
                 f"| grep -E {alloc_re} | cut -f1 | awk 'NF && !seen[$0]++' || true)\""
             )
+        node_label_lines: list[str] = []
+        for key, value in node_selector.items():
+            escaped_key = key.replace(".", "\\.")
+            node_label_lines.extend(
+                [
+                    '    current_label="$(kubectl get node "$node_name" -o jsonpath=\''
+                    f"{{.metadata.labels.{escaped_key}}}"
+                    "' 2>/dev/null || true)\"",
+                    '    if [[ -z "$current_label" ]]; then kubectl label node -- "$node_name" '
+                    f"{shlex.quote(f'{key}={value}')}; fi",
+                ]
+            )
         prep_lines.extend(
             [
                 "  while IFS= read -r node_name; do",
                 '    [[ "$node_name" =~ ^[a-z0-9]([-a-z0-9.]*[a-z0-9])?$ ]] || continue',
-                f'    kubectl label --overwrite node -- "$node_name" {label_args}',
+                *node_label_lines,
                 '  done <<< "$GPU_NODES"',
             ]
         )

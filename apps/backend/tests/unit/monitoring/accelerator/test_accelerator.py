@@ -74,11 +74,13 @@ class FakeRunner:
         access_mode: GpuAccess = "dra",
         gpu_nodes: bool = True,
         degraded: bool = False,
+        gpu_node_labels: dict[str, str] | None = None,
     ) -> None:
         self.installed = installed
         self.access_mode = access_mode
         self.gpu_nodes = gpu_nodes
         self.degraded = degraded
+        self.gpu_node_labels = dict(gpu_node_labels or {})
         self.labeled_nodes: list[str] = []
 
     def executable(self, name: str) -> str | None:
@@ -126,7 +128,7 @@ class FakeRunner:
             if self.gpu_nodes:
                 items = [
                     {
-                        "metadata": {"name": "gpu-node-1"},
+                        "metadata": {"name": "gpu-node-1", "labels": self.gpu_node_labels},
                         "status": {"allocatable": {"gpu.intel.com/monitoring": "1"}},
                     }
                 ]
@@ -340,6 +342,41 @@ async def test_prepare_nodes_labels_gpu_nodes_for_dra(monkeypatch):
     await provider.prepare_nodes(None, access_mode="dra")
 
     assert runner.labeled_nodes == ["gpu-node-1"]
+
+
+@pytest.mark.asyncio
+async def test_prepare_nodes_lists_nodes_once_for_plugin(monkeypatch):
+    class _CountingRunner(FakeRunner):
+        node_list_calls = 0
+
+        async def run(self, argv, timeout=10):
+            if " ".join(argv).startswith("kubectl get nodes"):
+                self.node_list_calls += 1
+            return await super().run(argv, timeout)
+
+    provider = IntelGpuProvider()
+    runner = _patch_runner(monkeypatch, _CountingRunner(installed=False, access_mode="plugin", gpu_nodes=True))
+    await provider.prepare_nodes(None, access_mode="plugin")
+
+    assert runner.node_list_calls == 1
+    assert runner.labeled_nodes == ["gpu-node-1"]
+
+
+@pytest.mark.asyncio
+async def test_prepare_nodes_preserves_existing_gpu_node_labels(monkeypatch):
+    provider = IntelGpuProvider()
+    runner = _patch_runner(
+        monkeypatch,
+        FakeRunner(
+            installed=False,
+            access_mode="dra",
+            gpu_nodes=True,
+            gpu_node_labels={"intel.feature.node.kubernetes.io/gpu": "true"},
+        ),
+    )
+    await provider.prepare_nodes(None, access_mode="dra")
+
+    assert runner.labeled_nodes == []
 
 
 @pytest.mark.asyncio
@@ -1063,9 +1100,7 @@ def test_intel_render_install_script_managed_vs_existing_and_modes(tmp_path: Pat
     label_node_calls = [
         line for line in calls_dra.splitlines() if line.startswith("kubectl label") and " node " in line
     ]
-    assert label_node_calls == [
-        "kubectl label --overwrite node -- gpu-node-dra intel.feature.node.kubernetes.io/gpu=true"
-    ]
+    assert label_node_calls == ["kubectl label node -- gpu-node-dra intel.feature.node.kubernetes.io/gpu=true"]
     assert "helm upgrade --install xpumd oci://ghcr.io/intel/xpumanager/charts/xpumd" in calls_dra
     values_dra = yaml.safe_load(values_copy.read_text(encoding="utf-8"))
     assert values_dra["gpuAccess"] == "dra"
@@ -1085,7 +1120,7 @@ def test_intel_render_install_script_managed_vs_existing_and_modes(tmp_path: Pat
     assert proc_plugin.returncode == 0, proc_plugin.stderr
     calls_plugin = log_file.read_text(encoding="utf-8")
     assert "resource.kubernetes.io/admin-access" not in calls_plugin
-    assert "kubectl label --overwrite node -- gpu-node-plugin intel.feature.node.kubernetes.io/gpu=true" in calls_plugin
+    assert "kubectl label node -- gpu-node-plugin intel.feature.node.kubernetes.io/gpu=true" in calls_plugin
     assert "evil-node" not in calls_plugin
     values_plugin = yaml.safe_load(values_copy.read_text(encoding="utf-8"))
     assert values_plugin["gpuAccess"] == "plugin"
@@ -1141,8 +1176,9 @@ def test_intel_render_install_script_managed_vs_existing_and_modes(tmp_path: Pat
         assert sm_file.exists()
         sm_doc = yaml.safe_load(sm_file.read_text(encoding="utf-8"))
         assert sm_doc["metadata"]["name"] == "lens-managed-xpumd"
-        assert sm_doc["metadata"]["namespace"] == exp_ns
+        assert sm_doc["metadata"]["namespace"] == "obs-mon"
         assert sm_doc["metadata"]["labels"] == {"app.kubernetes.io/managed-by": "lens", "release": "llmd"}
+        assert sm_doc["spec"]["namespaceSelector"] == {"matchNames": [exp_ns]}
         assert sm_doc["spec"]["selector"]["matchLabels"] == exp_sel
         assert sm_doc["spec"]["endpoints"] == [{"port": exp_port, "path": "/metrics"}]
 
@@ -1259,7 +1295,7 @@ def test_intel_render_install_script_flag_ordering_and_double_dash_safety(
             if current and current[0] in {"kubectl", "helm"}:
                 kubectl_and_helm_cmds.append(current)
 
-    expected_cmd_count = (14 if existing_monitoring else 21) + (8 if access_mode in (None, "dra") else 7) + 5
+    expected_cmd_count = (14 if existing_monitoring else 21) + (8 if access_mode in (None, "dra") else 7) + 6
     assert len(kubectl_and_helm_cmds) == expected_cmd_count, (
         f"Expected {expected_cmd_count} kubectl/helm cmds, got {len(kubectl_and_helm_cmds)}: {kubectl_and_helm_cmds!r}"
     )
@@ -1291,7 +1327,7 @@ def test_intel_render_install_script_flag_ordering_and_double_dash_safety(
     node_label_cmds = [cmd for cmd in label_cmds if "node" in cmd]
     ns_label_cmds = [cmd for cmd in label_cmds if "namespace" in cmd]
     assert len(node_label_cmds) == 1
-    assert node_label_cmds[0].index("--overwrite") < node_label_cmds[0].index("--")
+    assert "--overwrite" not in node_label_cmds[0]
     assert node_label_cmds[0].index("--") < node_label_cmds[0].index("$node_name")
     if access_mode in (None, "dra"):
         assert len(ns_label_cmds) == 1
@@ -1320,10 +1356,10 @@ def test_intel_render_install_script_flag_ordering_and_double_dash_safety(
     calls = log_file.read_text(encoding="utf-8").splitlines()
     if access_mode in (None, "dra"):
         assert "kubectl label --overwrite namespace -- intel-xpumd resource.kubernetes.io/admin-access=true" in calls
-        assert "kubectl label --overwrite node -- gpu-node-dra intel.feature.node.kubernetes.io/gpu=true" in calls
+        assert "kubectl label node -- gpu-node-dra intel.feature.node.kubernetes.io/gpu=true" in calls
     else:
         assert not any("resource.kubernetes.io/admin-access" in line for line in calls)
-        assert "kubectl label --overwrite node -- gpu-node-plugin intel.feature.node.kubernetes.io/gpu=true" in calls
+        assert "kubectl label node -- gpu-node-plugin intel.feature.node.kubernetes.io/gpu=true" in calls
 
 
 @pytest.mark.parametrize(
@@ -2334,3 +2370,28 @@ async def test_accelerator_service_blocks_422_on_unschedulable_and_recovers_pend
         cluster_id="c-ok",
     )
     assert events == ["recover:xpumd:intel-xpumd", "create"]
+
+
+def test_target_namespace_honors_an_explicit_legacy_default():
+    import importlib
+
+    accelerator_router = importlib.import_module("llm_d_lens.monitoring.accelerator.router")
+    assert accelerator_router._target_namespace("intel_gpu", "intel-xpumd", "cluster-a") == "intel-xpumd"
+
+
+def test_intel_exporter_script_scrapes_from_the_lens_namespace_and_preserves_node_labels():
+    from llm_d_lens.monitoring.cluster_stack.service import render_accelerator_exporter_script
+
+    script = render_accelerator_exporter_script(
+        "intel_gpu",
+        namespace="lens-system-abc12345",
+        access_mode="dra",
+        monitoring_namespace="lens-system-abc12345",
+    )
+    assert "kind: ServiceMonitor" in script
+    assert "namespace: ${MONITORING_NS}" in script
+    assert "namespaceSelector:" in script
+    assert "matchNames:" in script
+    assert "kubectl label --overwrite node" not in script
+    assert 'current_label="$(kubectl get node' in script
+    assert 'if [[ -z "$current_label" ]]' in script

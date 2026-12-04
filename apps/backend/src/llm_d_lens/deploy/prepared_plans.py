@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 from copy import deepcopy
 from dataclasses import asdict
 from datetime import datetime
@@ -33,6 +34,8 @@ from llm_d_lens.infrastructure.artifacts.manifests import configuration_checksum
 from llm_d_lens.infrastructure.artifacts.store import register_artifacts
 from llm_d_lens.infrastructure.kubernetes import scoped_runner
 from llm_d_lens.infrastructure.storage.paths import storage_path
+
+logger = logging.getLogger(__name__)
 
 
 def requires_prepared_plan(configurations) -> bool:
@@ -83,6 +86,11 @@ async def _api_group_available(cluster_id: str, path: str) -> bool:
 
 
 async def _namespace_bootstrapped(cluster_id: str, namespace: str) -> bool:
+    from llm_d_lens.deploy.namespace_pool import is_pool_namespace
+
+    # Pool namespaces exist by design; their claim, access and emptiness are verified when locked.
+    if is_pool_namespace(namespace):
+        return True
     try:
         from llm_d_lens.deploy.capabilities import is_bootstrap_marker_present
     except ImportError:
@@ -372,8 +380,19 @@ async def prepare(manager, request, *, owner_user_id: str | None = None) -> Depl
             prepared_plan_id=None,
         )
         if verified_ns is None:
-            verified_ns = await resolve_bootstrapped_target_namespace(session.server_id, bound, case)
+            verified_ns = await resolve_bootstrapped_target_namespace(
+                session.server_id, bound, case, owner_user_id=owner_user_id
+            )
         if verified_ns:
+            from llm_d_lens.deploy.namespace_pool import validate_claim
+
+            validate_claim(
+                session.server_id,
+                verified_ns,
+                owner_user_id=owner_user_id,
+                claim_id=bound.provenance.get("namespace_claim_id"),
+            )
+            case.create_request.provenance["namespace_claim_id"] = bound.provenance.get("namespace_claim_id")
             ensure_namespace_not_used_by_active_execution(manager.store, verified_ns)
         bind_single_case_target_namespace(run, case, verified_ns)
     worker = manager._worker(run)
@@ -586,6 +605,8 @@ async def consume(manager, request, *, owner_user_id: str | None = None):
                 deployment_name=deployment_name_str,
                 prepared_plan_id=plan.id,
             )
+    occupied_claims: list[tuple[str, str]] = []
+    consumed = False
     try:
         from llm_d_lens.deploy.application import (
             ensure_namespace_not_used_by_active_execution,
@@ -597,6 +618,17 @@ async def consume(manager, request, *, owner_user_id: str | None = None):
             if isinstance(entry_ns, str) and entry_ns:
                 ensure_namespace_not_used_by_active_execution(manager.store, entry_ns)
         await _ensure_consume_permissions(plan, run, request, verified_ns=consumed_ns)
+        from llm_d_lens.deploy.namespace_pool import is_pool_namespace, occupy
+
+        # Check the name conflict before turning configuration locks into occupied, non-expiring ones.
+        ensure_unique_active_deployment_names(manager.store, plan.cluster_id, run)
+        for entry, case in zip(artifacts, run.cases, strict=True):
+            entry_ns = (entry.get("context") or {}).get("namespace")
+            if is_pool_namespace(entry_ns):
+                draft = case.create_request.provenance.get("namespace_claim_id") or case.create_request.request_id
+                # Submitting turns the configuration lock into an occupied, non-expiring claim.
+                await occupy(plan.cluster_id, entry_ns, draft_id=draft)
+                occupied_claims.append((str(entry_ns), str(draft)))
         run.provenance.update({"_prepared_plan_id": plan.id, "cluster_session_id": session.id})
         for index, case in enumerate(run.cases):
             case.create_request.provenance.update(
@@ -616,9 +648,22 @@ async def consume(manager, request, *, owner_user_id: str | None = None):
         else:
             ensure_unique_active_deployment_names(manager.store, plan.cluster_id, run)
             run_id = dao.consume(plan.id, plan.digest, run)
+        consumed = True
         saved = manager.store.get_run(run_id)
         worker = manager.worker_for_run(run_id)
     except BaseException:
+        if not consumed:
+            from llm_d_lens.deploy import namespace_pool
+
+            for namespace, draft in occupied_claims:
+                try:
+                    await namespace_pool.release_after_cleanup(
+                        plan.cluster_id, namespace, cleaned_up=True, draft_id=draft
+                    )
+                except Exception:
+                    logger.warning(
+                        "Could not release the rollback claim on %s after consume failed", namespace, exc_info=True
+                    )
         if consumed_ns:
             from llm_d_lens.deploy import capabilities
 

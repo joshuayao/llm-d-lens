@@ -217,7 +217,7 @@ TARGET_NODE=node-a KUBECONFIG="$HOME/.kube/config" hack/lens-local.sh check
 
 节点名称会导出为后端已有的 `PRISM_K8S_TARGET_NODE`。未设置 `TARGET_NODE` 时仍兼容该变量。未设置 `KUBECONFIG` 时使用 Kubernetes 正常的配置查找方式。`stop`、`status`、`clean` 和 `install-node` 不检查目标节点，也不接受目标节点相关参数。
 
-硬件发现由后端和硬件 profile 负责，启动器不再自动发现 Intel 专用的 PCI 白名单；显式设置的 `PRISM_GPU_PCI_ALLOWLIST` 会保留。启动器也不再注入部署运行时默认值：未覆盖时由后端使用命名空间前缀 `llmd-`、900 秒就绪超时、300 秒命令超时，并保留失败的命名空间。显式设置的 `LLM_D_BENCH_*` 参数仍由原有消费者支持。
+硬件发现由后端和硬件 profile 负责，启动器不再自动发现 Intel 专用的 PCI 白名单；显式设置的 `PRISM_GPU_PCI_ALLOWLIST` 会保留。启动器也不再注入部署运行时默认值：未覆盖时由后端从 `lens-deploy-NN` 池声明命名空间，使用 900 秒就绪超时、300 秒命令超时，并保留失败的命名空间。显式设置的 `LLM_D_BENCH_*` 参数仍由原有消费者支持。
 
 ### `lensctl.sh`（已安装的部署）
 

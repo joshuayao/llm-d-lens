@@ -6,12 +6,12 @@ import { useResourceList } from '../../../shared/lib/useResourceList';
 import { Fragment, useCallback, useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { Activity, AlertCircle, AlertTriangle, Boxes, ChevronDown, ChevronUp, Cpu, Gpu, HardDrive, MemoryStick, MoreVertical, Network, Pencil, Plus, Rocket, Server, Trash2, Webcam } from 'lucide-react';
-import { Badge, Button, EmptyState, Input, Label, Modal, Panel, SectionLabel, Select, Textarea, ModuleHeader, ModulePage } from '../../../shared/ui';
+import { Badge, Button, Checkbox, EmptyState, Input, Label, Modal, Panel, SectionLabel, Select, Textarea, ModuleHeader, ModulePage } from '../../../shared/ui';
 import { HelpTooltip } from '../../../shared/ui/FormControls';
 import { FormError } from '../../../shared/ui/FormError';
 import { CreateClusterWizard } from './CreateClusterWizard';
 import { EditClusterModal } from './EditClusterModal';
-import { deleteCluster, parseDeleteCleanupHandoff } from './clusterPermissionBackend';
+import { deleteCluster, parseDeleteCleanupHandoff, previewClusterDeletion } from './clusterPermissionBackend';
 import { clusterOverviewRequestKey, isClusterStatusLoading } from './clusterPlan';
 import { CleanupHandoffPanel } from './PermissionHandoffPanel';
 import { storePendingModelMarketCluster } from '../../model-market';
@@ -247,6 +247,14 @@ export default function OptimizationClusterOverview({ onNavigate, onToggleMobile
     const [deleteError, setDeleteError] = useState('');
     const [deleteHandoff, setDeleteHandoff] = useState(null);
     const [confirmAdminCleanup, setConfirmAdminCleanup] = useState(false);
+    const [deleteOptions, setDeleteOptions] = useState({
+        cleanDeployments: false,
+        deleteLensNamespace: false,
+        deleteCrds: false,
+    });
+    const [deletePreview, setDeletePreview] = useState(null);
+    const [deletePreviewLoading, setDeletePreviewLoading] = useState(false);
+    const [deletePreviewError, setDeletePreviewError] = useState('');
     const [editTarget, setEditTarget] = useState(null);
     const [selectedNodeNames, setSelectedNodeNames] = useState(() => new Set());
     const [maintenanceBusy, setMaintenanceBusy] = useState(false);
@@ -431,6 +439,14 @@ export default function OptimizationClusterOverview({ onNavigate, onToggleMobile
         setDeleteError('');
         setDeleteHandoff(null);
         setConfirmAdminCleanup(false);
+        setDeleteOptions({
+            cleanDeployments: false,
+            deleteLensNamespace: false,
+            deleteCrds: false,
+        });
+        setDeletePreview(null);
+        setDeletePreviewError('');
+        setDeletePreviewLoading(false);
     };
 
     const confirmDelete = (cluster) => {
@@ -444,6 +460,33 @@ export default function OptimizationClusterOverview({ onNavigate, onToggleMobile
         resetDeleteState();
     };
 
+    const toggleDeleteOption = (key) => {
+        setDeleteOptions((current) => ({ ...current, [key]: !current[key] }));
+    };
+
+    useEffect(() => {
+        if (!deleteTarget || deleteHandoff) return undefined;
+        let cancelled = false;
+        setDeletePreviewLoading(true);
+        setDeletePreviewError('');
+        previewClusterDeletion(deleteTarget.id, deleteOptions)
+            .then((payload) => {
+                if (!cancelled) setDeletePreview(payload);
+            })
+            .catch((nextError) => {
+                if (!cancelled) {
+                    setDeletePreview(null);
+                    setDeletePreviewError(nextError?.message || 'Could not load the deletion preview.');
+                }
+            })
+            .finally(() => {
+                if (!cancelled) setDeletePreviewLoading(false);
+            });
+        return () => {
+            cancelled = true;
+        };
+    }, [deleteTarget, deleteHandoff, deleteOptions]);
+
     const submitDelete = async ({ forceConfirm = false } = {}) => {
         if (!deleteTarget || deleting) return;
         setDeleting(true);
@@ -451,6 +494,7 @@ export default function OptimizationClusterOverview({ onNavigate, onToggleMobile
         try {
             await deleteCluster(deleteTarget.id, {
                 confirmAdminCleanup: Boolean(forceConfirm && confirmAdminCleanup),
+                ...deleteOptions,
             });
             setDeleteTarget(null);
             resetDeleteState();
@@ -1408,7 +1452,7 @@ export default function OptimizationClusterOverview({ onNavigate, onToggleMobile
                 title={deleteHandoff
                     ? (deleteHandoff.unreachable ? 'Cluster unreachable' : 'Orchestration administrator cleanup required')
                     : 'Delete cluster'}
-                size={deleteHandoff ? 'lg' : 'sm'}
+                size={deleteHandoff ? 'lg' : 'md'}
                 footer={deleteHandoff ? (
                     <>
                         <Button variant="secondary" onClick={closeDeleteModal} disabled={deleting}>Close</Button>
@@ -1419,7 +1463,14 @@ export default function OptimizationClusterOverview({ onNavigate, onToggleMobile
                 ) : (
                     <>
                         <Button variant="secondary" onClick={closeDeleteModal} disabled={deleting}>Cancel</Button>
-                        <Button variant="danger" onClick={() => submitDelete({ forceConfirm: false })} isLoading={deleting}>Delete</Button>
+                        <Button
+                            variant="danger"
+                            onClick={() => submitDelete({ forceConfirm: false })}
+                            isLoading={deleting}
+                            disabled={deletePreviewLoading || Boolean(deletePreviewError)}
+                        >
+                            Delete
+                        </Button>
                     </>
                 )}
             >
@@ -1433,12 +1484,166 @@ export default function OptimizationClusterOverview({ onNavigate, onToggleMobile
                         error={deleteError}
                     />
                 ) : (
-                    <div className="space-y-3">
+                    <div className="space-y-4">
                         <p className="text-sm text-theme-muted">
                             Delete <span className="font-semibold text-theme-text">{deleteTarget?.name || deleteTarget?.id}</span>?
                             Its kubeconfig and metadata will be permanently removed.
                         </p>
-                        <FormError message={deleteError} />
+                        {deletePreview?.modelServices?.length > 0 && (
+                            <div className="rounded-lg border border-theme-border bg-theme-bg/60 p-3">
+                                <p className="text-xs font-semibold text-theme-text">Model services affected</p>
+                                <ul className="mt-2 space-y-1.5 text-xs text-theme-muted">
+                                    {deletePreview.modelServices.map((service) => (
+                                        <li key={service.id}>
+                                            <span className="font-medium text-theme-text">{service.name}</span>
+                                            <span>
+                                                {' '}— removes {service.members.length}{' '}
+                                                provider{service.members.length === 1 ? '' : 's'} from this cluster
+                                            </span>
+                                            <span className="block font-mono text-[11px] text-theme-muted">
+                                                {service.members.map((member) => member.namespace).join(', ')}
+                                            </span>
+                                        </li>
+                                    ))}
+                                </ul>
+                                <p className="mt-2 text-xs text-theme-muted">
+                                    The model services stay. Any left without providers remain as empty model services.
+                                </p>
+                            </div>
+                        )}
+                        <div className="space-y-3">
+                            <p className="text-xs font-semibold text-theme-muted">Kubernetes cleanup</p>
+                            <label className="flex items-start gap-3 rounded-lg border border-theme-border bg-theme-bg/60 p-3">
+                                <Checkbox
+                                    checked={deleteOptions.cleanDeployments}
+                                    onChange={() => toggleDeleteOption('cleanDeployments')}
+                                    disabled={deleting}
+                                    className="mt-0.5"
+                                />
+                                <span className="min-w-0">
+                                    <span className="block text-sm font-medium text-theme-text">Clean deployment resources</span>
+                                    <span className="mt-0.5 block text-xs text-theme-muted">
+                                        Deletes the deployments&apos; resources and model-service wiring inside deployment
+                                        namespaces. Pool namespaces, RBAC and claim markers are kept.
+                                    </span>
+                                </span>
+                            </label>
+                            {deleteOptions.cleanDeployments && deletePreview?.deployments?.length > 0 && (
+                                <ul className="max-h-36 space-y-1 overflow-y-auto rounded-lg border border-theme-border bg-theme-bg/60 p-2.5 font-mono text-xs text-theme-text">
+                                    {deletePreview.deployments.map((deployment) => (
+                                        <li key={deployment.executionId} className="truncate">
+                                            {deployment.namespace}/{deployment.displayName}
+                                            {deployment.modelServices?.length > 0 && (
+                                                <span className="text-theme-muted">
+                                                    {' '}(model: {deployment.modelServices.join(', ')})
+                                                </span>
+                                            )}
+                                        </li>
+                                    ))}
+                                </ul>
+                            )}
+                            <label className="flex items-start gap-3 rounded-lg border border-theme-border bg-theme-bg/60 p-3">
+                                <Checkbox
+                                    checked={deleteOptions.deleteLensNamespace}
+                                    onChange={() => toggleDeleteOption('deleteLensNamespace')}
+                                    disabled={deleting}
+                                    className="mt-0.5"
+                                />
+                                <span className="min-w-0">
+                                    <span className="block text-sm font-medium text-theme-text">Delete the Lens namespace</span>
+                                    <span className="mt-0.5 block text-xs text-theme-muted">
+                                        Deletes every Lens component in{' '}
+                                        <span className="font-mono text-theme-text">{deletePreview?.lensNamespace || 'the lens namespace'}</span>.
+                                        Pre-existing components in other namespaces are untouched.
+                                    </span>
+                                </span>
+                            </label>
+                            <label className="flex items-start gap-3 rounded-lg border border-theme-border bg-theme-bg/60 p-3">
+                                <Checkbox
+                                    checked={deleteOptions.deleteCrds}
+                                    onChange={() => toggleDeleteOption('deleteCrds')}
+                                    disabled={deleting}
+                                    className="mt-0.5"
+                                />
+                                <span className="min-w-0">
+                                    <span className="block text-sm font-medium text-theme-text">Delete CRDs installed by Lens</span>
+                                    <span className="mt-0.5 block text-xs text-theme-muted">
+                                        Only CRDs Lens installed. CRDs that already existed when the cluster was registered are never deleted.
+                                    </span>
+                                </span>
+                            </label>
+                            {deleteOptions.deleteCrds && (
+                                <div className="space-y-2 rounded-lg border border-theme-border bg-theme-bg/60 p-2.5">
+                                    {deletePreviewLoading ? (
+                                        <p className="text-xs text-theme-muted">Checking CRD ownership…</p>
+                                    ) : deletePreview?.crds?.length > 0 ? (
+                                        <ul className="max-h-36 space-y-1 overflow-y-auto font-mono text-xs text-theme-text">
+                                            {deletePreview.crds.map((crd) => <li key={crd}>{crd}</li>)}
+                                        </ul>
+                                    ) : (
+                                        <p className="text-xs text-theme-muted">Lens cannot prove it installed any CRD on this cluster; none will be deleted.</p>
+                                    )}
+                                    {!deletePreviewLoading && deletePreview?.crdsNotDeleted?.length > 0 && (
+                                        <div className="border-t border-theme-border pt-2">
+                                            <p className="text-xs font-semibold text-theme-text">Not deleted</p>
+                                            <ul className="mt-1 space-y-1 text-xs text-theme-muted">
+                                                {deletePreview.crdsNotDeleted.map((entry, index) => (
+                                                    <li key={`${entry.component}-${entry.name || 'set'}-${index}`}>
+                                                        <span className="font-mono text-theme-text">{entry.name || entry.component}</span>
+                                                        {' — '}
+                                                        {entry.reason}
+                                                    </li>
+                                                ))}
+                                            </ul>
+                                        </div>
+                                    )}
+                                </div>
+                            )}
+                            {deletePreview?.operations?.length > 0 && (
+                                <div className="space-y-2 rounded-lg border border-theme-border bg-theme-bg/60 p-2.5">
+                                    <p className="text-xs font-semibold text-theme-text">Resources to delete</p>
+                                    <ul className="max-h-36 space-y-1 overflow-y-auto text-xs text-theme-muted">
+                                        {deletePreview.operations.map((operation) => (
+                                            <li key={operation.id}>
+                                                <span className="text-theme-text">{operation.title}</span>
+                                                {operation.namespace && (
+                                                    <span className="font-mono text-theme-muted"> {operation.namespace}/{operation.name}</span>
+                                                )}
+                                            </li>
+                                        ))}
+                                    </ul>
+                                </div>
+                            )}
+                            {deletePreview?.notDeleted?.length > 0 && (
+                                <div className="space-y-2 rounded-lg border border-theme-border bg-theme-bg/60 p-2.5">
+                                    <p className="text-xs font-semibold text-theme-text">Kept</p>
+                                    <ul className="max-h-36 space-y-1 overflow-y-auto text-xs text-theme-muted">
+                                        {deletePreview.notDeleted.map((entry, index) => (
+                                            <li key={`${entry.name || entry.component}-${index}`}>
+                                                <span className="font-mono text-theme-text">{entry.name || entry.component}</span>
+                                                {' — '}
+                                                {entry.reason}
+                                            </li>
+                                        ))}
+                                    </ul>
+                                </div>
+                            )}
+                        </div>
+                        {deletePreviewLoading && <p className="text-xs text-theme-muted">Loading deletion preview…</p>}
+                        {deletePreview?.warnings?.length > 0 && (
+                            <div className="space-y-2 rounded-lg border border-amber-300 bg-amber-50 p-3 dark:border-amber-500/40 dark:bg-amber-500/10">
+                                <div className="flex items-center gap-2 text-sm font-semibold text-amber-900 dark:text-amber-200">
+                                    <AlertTriangle size={14} />
+                                    Risk warnings
+                                </div>
+                                {deletePreview.warnings.map((warning) => (
+                                    <p key={warning.code} className="text-xs leading-relaxed text-amber-900 dark:text-amber-100">
+                                        {warning.message}
+                                    </p>
+                                ))}
+                            </div>
+                        )}
+                        <FormError message={deletePreviewError || deleteError} />
                     </div>
                 )}
             </Modal>

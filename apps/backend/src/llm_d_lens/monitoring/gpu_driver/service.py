@@ -21,7 +21,9 @@ has been validated.
 from __future__ import annotations
 
 import asyncio
+import tempfile
 import time
+from pathlib import Path
 from typing import Any
 
 import yaml
@@ -65,6 +67,42 @@ def _nfd_commands() -> list[list[str]]:
             f"{_NFD_BASE}/nfd/overlays/node-feature-rules?ref={_DEVICE_PLUGIN_RELEASE_REF}",
         )
     return [["apply", "-k", ref] for ref in refs]
+
+
+def _lens_namespace(cluster_id: str | None) -> str:
+    """The cluster's unified Lens namespace for driver/plugin installs."""
+    from llm_d_lens.hardware.providers.nvidia import lens_namespace  # noqa: PLC0415
+
+    return lens_namespace(cluster_id)
+
+
+async def _apply_kustomize_in_lens_namespace(ref: str, namespace: str, *, cluster_id: str | None) -> None:
+    """Apply a remote kustomize ref with a generated ``namespace:`` overlay."""
+    with tempfile.TemporaryDirectory(prefix="lens-kustomize-") as directory:
+        Path(directory, "kustomization.yaml").write_text(
+            yaml.safe_dump(
+                {
+                    "namespace": namespace,
+                    "resources": [ref],
+                    # The namespace transformer does not rename a standalone
+                    # Namespace object from the base; delete it.
+                    "patches": [
+                        {
+                            "target": {"kind": "Namespace"},
+                            "patch": ("$patch: delete\napiVersion: v1\nkind: Namespace\nmetadata:\n  name: any\n"),
+                        }
+                    ],
+                },
+                sort_keys=False,
+            ),
+            encoding="utf-8",
+        )
+        result = await run_kubectl(["apply", "-k", directory], timeout=_APPLY_TIMEOUT_SECONDS, cluster_id=cluster_id)
+    if result.returncode != 0:
+        raise GpuDriverError(
+            f"kubectl apply -k {ref} (namespace {namespace}) failed: "
+            f"{result.stderr.strip() or result.stdout.strip() or 'unknown error'}"
+        )
 
 
 def _gpu_node_label_selector() -> str:
@@ -258,13 +296,9 @@ async def _ensure_intel_gpu_hardware_detected(cluster_id: str | None) -> None:
     callers fail in under two minutes instead of exhausting a five minute
     "wait for ready" poll with no chance of success.
     """
+    namespace = _lens_namespace(cluster_id)
     for command in _NFD_COMMANDS:
-        result = await run_kubectl(command, timeout=_APPLY_TIMEOUT_SECONDS, cluster_id=cluster_id)
-        if result.returncode != 0:
-            raise GpuDriverError(
-                f"kubectl {' '.join(command)} failed: "
-                f"{result.stderr.strip() or result.stdout.strip() or 'unknown error'}"
-            )
+        await _apply_kustomize_in_lens_namespace(command[-1], namespace, cluster_id=cluster_id)
     deadline = time.monotonic() + _HARDWARE_CHECK_TIMEOUT_SECONDS
     while True:
         if await _any_node_has_intel_gpu(cluster_id):
@@ -325,7 +359,8 @@ async def _intel_install_driver(access_mode: GpuAccessMode, *, cluster_id: str |
         await _ensure_intel_gpu_hardware_detected(cluster_id)
         if mode is not None and mode.chart_version and mode.manifest_ref:
             runner = k8s.scoped_runner(cluster_id)
-            await k8s.recover_pending_helm_release(runner, _INTEL_DRA_RELEASE, _INTEL_DRA_NAMESPACE)
+            namespace = _lens_namespace(cluster_id)
+            await k8s.recover_pending_helm_release(runner, _INTEL_DRA_RELEASE, namespace)
             argv = [
                 "helm",
                 "upgrade",
@@ -333,7 +368,7 @@ async def _intel_install_driver(access_mode: GpuAccessMode, *, cluster_id: str |
                 _INTEL_DRA_RELEASE,
                 mode.manifest_ref,
                 "--namespace",
-                _INTEL_DRA_NAMESPACE,
+                namespace,
                 "--create-namespace",
                 "--cleanup-on-fail",
                 "--version",
@@ -353,13 +388,9 @@ async def _intel_install_driver(access_mode: GpuAccessMode, *, cluster_id: str |
                     f"{result.stderr.strip() or result.stdout.strip() or 'unknown error'}"
                 )
         else:
+            namespace = _lens_namespace(cluster_id)
             for command in _install_commands(access_mode):
-                result = await run_kubectl(command, timeout=_APPLY_TIMEOUT_SECONDS, cluster_id=cluster_id)
-                if result.returncode != 0:
-                    raise GpuDriverError(
-                        f"kubectl {' '.join(command)} failed: "
-                        f"{result.stderr.strip() or result.stdout.strip() or 'unknown error'}"
-                    )
+                await _apply_kustomize_in_lens_namespace(command[-1], namespace, cluster_id=cluster_id)
     except FileNotFoundError as error:
         raise GpuDriverError(str(error), status_code=400) from error
     except (CommandTimeoutError, TimeoutError) as error:

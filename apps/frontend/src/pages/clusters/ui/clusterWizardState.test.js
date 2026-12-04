@@ -30,6 +30,7 @@ import {
     handoffFallbackFromVerifyError,
     hfTokenSatisfiedForRun,
     hfTokenSecretValid,
+    lensNamespaceValidationError,
     loadExecutionToken,
     loadResumeDraftId,
     loadResumeStep,
@@ -46,6 +47,7 @@ import {
     planToWizardFields,
     plannedStorageVolumeName,
     proxyFieldsFromCluster,
+    resolveLensNamespace,
     resolveStackRowStatus,
     resumeStepForPlan,
     saveExecutionToken,
@@ -329,6 +331,7 @@ test('execution token survives a refresh per cluster and clears', () => {
 
 const FULL_STATE = {
     clusterId: 'cluster-1',
+    lensNamespace: 'lens-system-cluster-1',
     gatewayProvider: 'istio',
     gatewayPort: '30080',
     gatewayPublicUrl: '10.0.0.5',
@@ -355,7 +358,7 @@ const FULL_STATE = {
 test('planFromWizardState emits a valid plan with gateway defaults and the cache', () => {
     const plan = planFromWizardState(FULL_STATE);
     assert.equal(plan.gateway.provider, 'istio');
-    assert.equal(plan.gateway.namespace, GATEWAY_DEFAULTS.namespace);
+    assert.equal(plan.gateway.namespace, 'lens-system-cluster-1');
     assert.equal(plan.gateway.name, GATEWAY_DEFAULTS.name);
     assert.equal(plan.gateway.port, 30080);
     assert.deepEqual(plan.accelerators, [
@@ -366,7 +369,7 @@ test('planFromWizardState emits a valid plan with gateway defaults and the cache
     assert.deepEqual(plan.storage.purposes, ['model-cache']);
     assert.equal(plan.modelCache.enabled, true);
     assert.equal(plan.modelCache.storageVolumeRef, 'team-models');
-    assert.equal(plan.hfTokenSecret.secretNamespace, 'team-a');
+    assert.equal(plan.hfTokenSecret.secretNamespace, 'lens-system-cluster-1');
     assert.equal(plan.runtime.inotifyLimit, 4096);
     assert.equal(plan.stack.imagePrepullEnabled, true);
     assert.equal(plan.stack.routerVersion, 'router-v1');
@@ -374,11 +377,93 @@ test('planFromWizardState emits a valid plan with gateway defaults and the cache
     assert.equal(plan.stack.ippVersion, 'ipp-v1');
 });
 
-test('planFromWizardState keeps the backend effective gateway namespace on later saves', () => {
-    const plan = planFromWizardState({ ...FULL_STATE, gatewayNamespace: 'lens-gateway-abc123' });
-    assert.equal(plan.gateway.namespace, 'lens-gateway-abc123');
-    // Without a stored effective namespace a new plan starts from the default.
-    assert.equal(planFromWizardState(FULL_STATE).gateway.namespace, GATEWAY_DEFAULTS.namespace);
+test('planFromWizardState keeps the unified lens namespace on later saves', () => {
+    const plan = planFromWizardState({ ...FULL_STATE, lensNamespace: 'team-lens' });
+    assert.equal(plan.gateway.namespace, 'team-lens');
+    // Without an explicit lens namespace the wizard derives lens-system-<id>.
+    assert.equal(planFromWizardState({ ...FULL_STATE, lensNamespace: '' }).gateway.namespace, 'lens-system-cluster-1');
+});
+
+test('one lens namespace drives every namespaced component and survives re-edits', () => {
+    const stale = {
+        ...FULL_STATE,
+        gatewayNamespace: 'old-gateway',
+        secretNamespace: 'llm-d-bench-storage-cluster-1',
+        secretNamespaceMode: 'existing',
+        storageNamespace: 'lens-storage-cluster-1',
+        storageNamespaceMode: 'existing',
+        monitoringNamespace: 'lens-monitoring-cluster-1',
+    };
+    const assertAllUse = (namespace) => (plan) => {
+        assert.equal(plan.lensNamespace, namespace);
+        assert.equal(plan.gateway.namespace, namespace);
+        assert.equal(plan.storage.namespace, namespace);
+        assert.equal(plan.hfTokenSecret.secretNamespace, namespace);
+        assert.equal(plan.monitoring.namespace, namespace);
+        assert.equal(plan.stack.imagesNamespace, namespace);
+    };
+
+    const first = planFromWizardState({ ...stale, lensNamespace: 'my-lens' });
+    assertAllUse('my-lens')(first);
+
+    // Editing the Step 1 field again must immediately move every component.
+    const second = planFromWizardState({ ...stale, lensNamespace: 'my-lens-2' });
+    assertAllUse('my-lens-2')(second);
+
+    // The plan builder also carries the field so the backend cannot substitute
+    // the cluster-id default for the plan.
+    assert.equal(first.lensNamespace, 'my-lens');
+    assert.equal(planConfigFromWizardState({ ...stale, lensNamespace: 'my-lens' }).lensNamespace, 'my-lens');
+});
+
+test('resolveLensNamespace keeps the draft record namespace across reloads', () => {
+    // A draft registered with the user's value wins even before a plan exists.
+    assert.equal(resolveLensNamespace({ cluster: { id: 'cluster-1', lensNamespace: 'my-lens' } }), 'my-lens');
+    // A stored plan supplies it when the cluster payload is partial.
+    assert.equal(
+        resolveLensNamespace({ cluster: { id: 'cluster-1' }, plan: { lensNamespace: 'plan-lens' } }),
+        'plan-lens',
+    );
+    // Only a cluster with neither value falls back to lens-system-<id>.
+    assert.equal(resolveLensNamespace({ cluster: { id: 'cluster-1' } }), 'lens-system-cluster-1');
+});
+
+test('lensNamespaceValidationError mirrors backend DNS/protected/pool rules', () => {
+    assert.equal(lensNamespaceValidationError(''), 'Lens namespace is required.');
+    assert.match(lensNamespaceValidationError('Bad_NS'), /DNS-1123/);
+    assert.match(lensNamespaceValidationError('a'.repeat(64)), /63/);
+    assert.match(lensNamespaceValidationError('kube-system'), /protected/);
+    assert.match(lensNamespaceValidationError('lens-deploy-01'), /reserved/);
+    // The kubeconfig's own namespace is allowed even when it is protected.
+    assert.equal(lensNamespaceValidationError('kube-system', { kubeconfigNamespace: 'kube-system' }), '');
+    assert.equal(lensNamespaceValidationError('my-lens'), '');
+});
+
+test('existing external HF secrets keep their explicit namespace and name', () => {
+    const plan = planConfigFromWizardState({
+        ...FULL_STATE,
+        lensNamespace: 'my-lens',
+        hfTokenExternal: true,
+        secretNamespace: 'team-secrets',
+        secretName: 'shared-hf-token',
+        secretNamespaceMode: 'create',
+    });
+    assert.equal(plan.hfTokenSecret.tokenSource, 'existing-secret:shared-hf-token');
+    assert.equal(plan.hfTokenSecret.secretNamespace, 'team-secrets');
+    assert.equal(plan.hfTokenSecret.secretNamespaceMode, 'existing');
+    assert.equal(hfTokenSecretValid({ ...FULL_STATE, lensNamespace: 'my-lens', hfTokenExternal: true, secretNamespace: 'team-secrets' }), true);
+    assert.equal(hfTokenSecretValid({ ...FULL_STATE, lensNamespace: 'my-lens', hfTokenExternal: true, secretNamespace: '' }), false);
+});
+
+test('CreateClusterWizard disables and persists the namespace on a pristine draft only', () => {
+    const source = readFileSync(new URL('./CreateClusterWizard.jsx', import.meta.url), 'utf8');
+    assert.match(source, /const lensNamespaceImmutable = Boolean\(/);
+    assert.match(source, /disabled=\{lensNamespaceImmutable\}/);
+    assert.match(source, /The Lens namespace is fixed once the cluster is finalized or its plan starts executing/);
+    assert.match(source, /JSON\.stringify\(\{ lensNamespace: nextLensNamespace \}\)/);
+    assert.match(source, /setCluster\(patched\.cluster\)/);
+    assert.match(source, /if \('plan' in patched\)\s*\{\s*setPlan\(patched\.plan \|\| null\);\s*setPlanHash\(patched\.planHash \|\| null\);/);
+    assert.match(source, /The Lens namespace changed, but the plan could not be reloaded/);
 });
 
 test('planFromWizardState references the actual storage volume name', () => {
@@ -400,12 +485,12 @@ test('planFromWizardState keeps early steps valid by deferring storage and cache
     assert.equal(early.modelCache.storageVolumeRef, null);
     // The plan still carries the gateway/secret fields the backend requires.
     assert.equal(early.gateway.provider, 'istio');
-    assert.equal(early.hfTokenSecret.secretNamespace, 'team-a');
+    assert.equal(early.hfTokenSecret.secretNamespace, 'lens-system-cluster-1');
 });
 
-test('planFromWizardState falls back to the cluster-scoped secret namespace', () => {
+test('planFromWizardState places the HF secret in the lens namespace', () => {
     const plan = planFromWizardState({ ...FULL_STATE, secretNamespace: '' });
-    assert.equal(plan.hfTokenSecret.secretNamespace, 'llm-d-bench-storage-cluster-1');
+    assert.equal(plan.hfTokenSecret.secretNamespace, 'lens-system-cluster-1');
     assert.equal(plan.hfTokenSecret.secretNamespaceMode, 'create');
 });
 
@@ -548,6 +633,21 @@ test('fresh verify ledger drives operation progress instead of stale operations'
 
     assert.deepEqual(operationProgressForLedger(report, stale).map((item) => item.state), ['done', 'done']);
     assert.deepEqual(operationProgressForLedger(report, fresh).map((item) => item.state), ['done', 'pending']);
+});
+
+
+test('verified pool-only handoff is complete and does not auto-verify again', () => {
+    const handoff = {
+        status: 'complete',
+        adminOperations: [{ id: 'namespace-pool.admin', executor: 'admin', title: 'Deployment namespace pool' }],
+        remainingOperations: [],
+        marker: { status: 'complete', verified: true },
+    };
+    const ledger = { 'namespace-pool.admin': 'admin_done' };
+    assert.deepEqual(operationProgressForLedger(handoff, ledger).map((item) => item.state), ['done']);
+    assert.deepEqual(operationProgressForLedger(handoff, {}).map((item) => item.state), ['pending']);
+    assert.equal(shouldAutoVerifyHandoff(handoff, { hasToken: true, ledger }), false);
+    assert.equal(shouldAutoVerifyHandoff(handoff, { hasToken: true, ledger: {} }), true);
 });
 
 
@@ -743,16 +843,17 @@ test('CreateClusterWizard persists draft HF token on save/inline and omits stale
     );
 });
 
-test('kubeconfigNamespace defaults secretNamespace, existing mode, and handoff.namespace', () => {
+test('the unified Lens namespace drives the HF secret and handoff regardless of kubeconfig hints', () => {
     const plan = planFromWizardState({
         ...FULL_STATE,
         secretNamespace: '',
         kubeconfigNamespace: 'lens-edit',
     });
-    assert.equal(plan.hfTokenSecret.secretNamespace, 'lens-edit');
-    assert.equal(plan.hfTokenSecret.secretNamespaceMode, 'existing');
-    assert.equal(plan.handoff.namespace, 'lens-edit');
+    assert.equal(plan.hfTokenSecret.secretNamespace, 'lens-system-cluster-1');
+    assert.equal(plan.hfTokenSecret.secretNamespaceMode, 'create');
+    assert.equal(plan.handoff.namespace, 'lens-system-cluster-1');
 
+    // Legacy per-step namespace state cannot move the secret out of the Lens namespace.
     const customHandoff = planFromWizardState({
         ...FULL_STATE,
         secretNamespace: 'lens-edit',
@@ -760,10 +861,12 @@ test('kubeconfigNamespace defaults secretNamespace, existing mode, and handoff.n
         kubeconfigNamespace: 'lens-edit',
         handoffNamespace: 'custom-handoff',
     });
+    assert.equal(customHandoff.hfTokenSecret.secretNamespace, 'lens-system-cluster-1');
+    assert.equal(customHandoff.hfTokenSecret.secretNamespaceMode, 'create');
     assert.equal(customHandoff.handoff.namespace, 'custom-handoff');
 
     const restored = planToWizardFields(customHandoff);
-    assert.equal(restored.secretNamespaceMode, 'existing');
+    assert.equal(restored.secretNamespaceMode, 'create');
     assert.equal(restored.handoffNamespace, 'custom-handoff');
 });
 
@@ -981,6 +1084,7 @@ test('planSyncFromPermissionReport extracts aligned plan, hashes, and planChange
         plan: alignedPlan,
         planHash: 'hash-2',
         planVersion: 3,
+        lensNamespace: null,
         secretNamespace: 'lens-edit',
         secretNamespaceMode: 'existing',
         storageNamespace: null,
@@ -1007,6 +1111,7 @@ test('planSyncFromPermissionReport extracts aligned plan, hashes, and planChange
         plan: null,
         planHash: null,
         planVersion: null,
+        lensNamespace: null,
         secretNamespace: null,
         secretNamespaceMode: null,
         storageNamespace: null,
@@ -1020,17 +1125,17 @@ test('planSyncFromPermissionReport extracts aligned plan, hashes, and planChange
 test('CreateClusterWizard syncs auto-aligned plans across savePlan and all permissionCheck call sites', () => {
     const source = readFileSync(new URL('./CreateClusterWizard.jsx', import.meta.url), 'utf8');
 
-    // savePlan adopts secretNamespace and marks it touched alongside mode and handoff.
-    const savePlanMatch = source.match(/const savePlan = async \(\) => \{[\s\S]*?\n    \};/);
+    // savePlan adopts the backend-normalized secret namespace and mode.
+    const savePlanMatch = source.match(/const savePlan = async \(\) => \{[\s\S]*?\n {4}\};/);
     assert.ok(savePlanMatch);
-    assert.match(savePlanMatch[0], /savedPlan\.hfTokenSecret\?\.secretNamespace\)\s*\{[\s\S]*?setSecretNamespace\(savedPlan\.hfTokenSecret\.secretNamespace\)[\s\S]*?setSecretNamespaceTouched\(true\)/);
+    assert.match(savePlanMatch[0], /savedPlan\.hfTokenSecret\?\.secretNamespace\)\s*\{[\s\S]*?setSecretNamespace\(savedPlan\.hfTokenSecret\.secretNamespace\)/);
+    assert.equal(savePlanMatch[0].includes('setSecretNamespaceTouched'), false);
 
     // adoptPermissionCheckPlan syncs fields and clears stale run state when planChanged is true.
-    const adoptMatch = source.match(/const adoptPermissionCheckPlan = useCallback\(\(report, clusterId, currentPlanHash\) => \{[\s\S]*?\n    \}, \[\]\);/);
+    const adoptMatch = source.match(/const adoptPermissionCheckPlan = useCallback\(\(report, clusterId, currentPlanHash\) => \{[\s\S]*?\n {4}\}, \[\]\);/);
     assert.ok(adoptMatch);
     assert.match(adoptMatch[0], /planSyncFromPermissionReport\(report, \{ currentPlanHash \}\)/);
     assert.match(adoptMatch[0], /setSecretNamespace\(sync\.secretNamespace\)/);
-    assert.match(adoptMatch[0], /setSecretNamespaceTouched\(true\)/);
     assert.match(adoptMatch[0], /setSecretNamespaceMode\(sync\.secretNamespaceMode\)/);
     assert.match(adoptMatch[0], /setHandoffNamespace\(sync\.handoffNamespace\)/);
     assert.match(adoptMatch[0], /setPlanHash\(sync\.planHash\)/);
@@ -1064,6 +1169,7 @@ test('clusterDetailSyncForReport extracts ledger, draftHfTokenSaved, and safely 
         plan: null,
         planHash: null,
         planVersion: null,
+        lensNamespace: null,
         secretNamespace: null,
         secretNamespaceMode: null,
         storageNamespace: null,
@@ -1106,6 +1212,7 @@ test('clusterDetailSyncForReport extracts ledger, draftHfTokenSaved, and safely 
         plan: alignedPlan,
         planHash: 'hash-report',
         planVersion: 4,
+        lensNamespace: null,
         secretNamespace: 'lens-edit',
         secretNamespaceMode: 'existing',
         storageNamespace: 'lens-edit',
@@ -1488,7 +1595,7 @@ test('planConfigFromWizardState clears mode-irrelevant monitoring fields and pla
     assert.deepEqual(managedPlan.monitoring, {
         enabled: true,
         mode: 'managed',
-        namespace: 'obs-managed',
+        namespace: 'lens-system-cluster-1',
         prometheusUrl: null,
         grafanaUrl: null,
         prometheusNodePort: 30900,
@@ -1510,13 +1617,13 @@ test('planConfigFromWizardState clears mode-irrelevant monitoring fields and pla
     });
     assert.deepEqual(existingPlan.monitoring, {
         enabled: true,
-        mode: 'existing',
-        namespace: 'obs-existing',
-        prometheusUrl: 'https://prom.example.com',
-        grafanaUrl: 'https://grafana.example.com',
-        prometheusNodePort: null,
-        grafanaNodePort: null,
-        host: null,
+        mode: 'managed',
+        namespace: 'lens-system-cluster-1',
+        prometheusUrl: null,
+        grafanaUrl: null,
+        prometheusNodePort: 30900,
+        grafanaNodePort: 30300,
+        host: '10.0.0.5',
         installAcceleratorExporters: true,
     });
 
@@ -1557,7 +1664,7 @@ test('completeFailureAction preserves token for monitoring_* codes and CreateClu
     }
 
     const source = readFileSync(new URL('./CreateClusterWizard.jsx', import.meta.url), 'utf8');
-    const wizardStateBlock = source.match(/const wizardState = \{[\s\S]*?\n    \};/);
+    const wizardStateBlock = source.match(/const wizardState = \{[\s\S]*?\n {4}\};/);
     assert.ok(wizardStateBlock);
     for (const field of [
         'gatewayPort',
@@ -1579,7 +1686,7 @@ test('completeFailureAction preserves token for monitoring_* codes and CreateClu
     assert.match(source, /action\.reason === 'monitoring_failed'/);
 });
 
-test('storageNamespace defaults to lens-storage-<clusterId> in create mode, preserves explicit overrides and hfTokenSecret/handoff, and syncs cleanly', () => {
+test('storage/HF/handoff plan namespaces follow the unified Lens namespace and sync cleanly', () => {
     // 0. Constants and defaultStorageNamespace DNS-1123 formatting.
     assert.equal(STORAGE_NAMESPACE, 'llm-d-bench-storage');
     assert.equal(STORAGE_NAMESPACE_PREFIX, 'lens-storage');
@@ -1595,8 +1702,8 @@ test('storageNamespace defaults to lens-storage-<clusterId> in create mode, pres
     assert.equal(truncated.endsWith('-'), false);
     assert.equal(storageNamespaceValid(truncated), true);
 
-    // 1. With kubeconfigNamespace set (Non-Admin), storageNamespace still defaults to lens-storage-<clusterId> + 'create',
-    //    while hfTokenSecret and handoff.namespace keep their kubeconfigNamespace alignment.
+    // 1. With a kubeconfigNamespace hint (Non-Admin), storage, the HF secret and
+    //    handoff all use the unified Lens namespace.
     const nonAdminDefault = planFromWizardState({
         ...FULL_STATE,
         secretNamespace: '',
@@ -1604,14 +1711,14 @@ test('storageNamespace defaults to lens-storage-<clusterId> in create mode, pres
         storageNamespaceMode: '',
         kubeconfigNamespace: 'team-edit',
     });
-    assert.equal(nonAdminDefault.storage.namespace, 'lens-storage-cluster-1');
+    assert.equal(nonAdminDefault.storage.namespace, 'lens-system-cluster-1');
     assert.equal(nonAdminDefault.storage.namespaceMode, 'create');
-    assert.equal(nonAdminDefault.hfTokenSecret.secretNamespace, 'team-edit');
-    assert.equal(nonAdminDefault.hfTokenSecret.secretNamespaceMode, 'existing');
-    assert.equal(nonAdminDefault.handoff.namespace, 'team-edit');
+    assert.equal(nonAdminDefault.hfTokenSecret.secretNamespace, 'lens-system-cluster-1');
+    assert.equal(nonAdminDefault.hfTokenSecret.secretNamespaceMode, 'create');
+    assert.equal(nonAdminDefault.handoff.namespace, 'lens-system-cluster-1');
 
-    // 2. Without kubeconfigNamespace (Admin), storageNamespace also defaults to lens-storage-<clusterId> + 'create',
-    //    while hfTokenSecret keeps llm-d-bench-storage-<clusterId> and handoff defaults to 'default'.
+    // 2. Without a kubeconfigNamespace hint (Admin), the same Lens namespace is
+    //    still used for storage, the HF secret and handoff.
     const adminDefault = planFromWizardState({
         ...FULL_STATE,
         secretNamespace: '',
@@ -1619,41 +1726,45 @@ test('storageNamespace defaults to lens-storage-<clusterId> in create mode, pres
         storageNamespaceMode: '',
         kubeconfigNamespace: '',
     });
-    assert.equal(adminDefault.storage.namespace, 'lens-storage-cluster-1');
+    assert.equal(adminDefault.storage.namespace, 'lens-system-cluster-1');
     assert.equal(adminDefault.storage.namespaceMode, 'create');
-    assert.equal(adminDefault.hfTokenSecret.secretNamespace, 'llm-d-bench-storage-cluster-1');
+    assert.equal(adminDefault.hfTokenSecret.secretNamespace, 'lens-system-cluster-1');
     assert.equal(adminDefault.hfTokenSecret.secretNamespaceMode, 'create');
-    assert.equal(adminDefault.handoff.namespace, 'default');
+    assert.equal(adminDefault.handoff.namespace, 'lens-system-cluster-1');
 
-    // 3. Missing clusterId falls back to bare 'lens-storage' + 'create'.
+    // 3. Missing clusterId falls back to the bare 'lens-system' namespace.
     const missingClusterDefault = planFromWizardState({
         ...FULL_STATE,
         clusterId: '',
+        lensNamespace: '',
         storageNamespace: '',
         storageNamespaceMode: '',
         kubeconfigNamespace: 'team-edit',
     });
-    assert.equal(missingClusterDefault.storage.namespace, 'lens-storage');
+    assert.equal(missingClusterDefault.storage.namespace, 'lens-system');
     assert.equal(missingClusterDefault.storage.namespaceMode, 'create');
 
-    // 4. Explicit custom namespace ('team-inference') derives 'create', while explicit kubeconfigNamespace derives 'existing'.
+    // 4. Legacy per-step storage namespace state is ignored; the one Lens
+    //    namespace always wins, even when a kubeconfig hint is present.
     const customWithHint = planFromWizardState({
         ...FULL_STATE,
+        lensNamespace: 'team-lens',
         storageNamespace: 'team-inference',
-        storageNamespaceMode: '',
+        storageNamespaceMode: 'existing',
         kubeconfigNamespace: 'team-edit',
     });
-    assert.equal(customWithHint.storage.namespace, 'team-inference');
+    assert.equal(customWithHint.storage.namespace, 'team-lens');
     assert.equal(customWithHint.storage.namespaceMode, 'create');
 
     const explicitKubeconfigNs = planFromWizardState({
         ...FULL_STATE,
+        lensNamespace: 'team-lens',
         storageNamespace: 'team-edit',
-        storageNamespaceMode: '',
+        storageNamespaceMode: 'existing',
         kubeconfigNamespace: 'team-edit',
     });
-    assert.equal(explicitKubeconfigNs.storage.namespace, 'team-edit');
-    assert.equal(explicitKubeconfigNs.storage.namespaceMode, 'existing');
+    assert.equal(explicitKubeconfigNs.storage.namespace, 'team-lens');
+    assert.equal(explicitKubeconfigNs.storage.namespaceMode, 'create');
 
     // 5. Early-step storage.kind === 'none' does NOT poison storageNamespace or storageNamespaceMode.
     const earlyNoneFields = planToWizardFields({
@@ -1706,34 +1817,24 @@ test('storageNamespace defaults to lens-storage-<clusterId> in create mode, pres
 
     // 9. CreateClusterWizard wires defaultStorageNamespace(cluster.id) without kubeconfigNamespace prefill.
     const wizardSource = readFileSync(new URL('./CreateClusterWizard.jsx', import.meta.url), 'utf8');
-    assert.match(wizardSource, /const \[storageNamespace, setStorageNamespace\] = useState\(''\);/);
-    assert.match(
-        wizardSource,
-        /if \(storageNamespaceTouched \|\| !cluster\?\.id\) return;\s*setStorageNamespace\(defaultStorageNamespace\(cluster\.id\)\);\s*setStorageNamespaceMode\('create'\);\s*\}, \[cluster\?\.id, storageNamespaceTouched\]\);/,
-    );
-    assert.match(wizardSource, /setStorageNamespace\(''\);/);
+    assert.match(wizardSource, /const \[lensNamespace, setLensNamespace\] = useState\(''\);/);
+    assert.match(wizardSource, /id="wizard-lens-namespace"/);
     assert.match(wizardSource, /id="wizard-storage-namespace"/);
-    assert.match(wizardSource, /const effective = next\.trim\(\) \|\| defaultStorageNamespace\(cluster\?\.id\);/);
-    assert.match(wizardSource, /placeholder=\{defaultStorageNamespace\(cluster\?\.id\)\}/);
-    assert.match(wizardSource, /kubeconfigNamespace && effective === kubeconfigNamespace/);
-    assert.match(wizardSource, /savedPlan\.storage\?\.kind && savedPlan\.storage\.kind !== 'none'/);
-    assert.match(
-        wizardSource,
-        /plan\?\.storage\?\.namespace \|\| storageNamespace\.trim\(\) \|\| defaultStorageNamespace\(cluster\?\.id\)/,
-    );
+    assert.match(wizardSource, /value=\{lensNamespace\}/);
+    assert.match(wizardSource, /defaultLensNamespace\(cluster\.id\)/);
+    assert.match(wizardSource, /savedPlan\.lensNamespace/);
 
-    // 10. CreateStorageVolumeModal generates lens-storage-<8hex> once per mount via crypto.randomUUID and never prefills kubeconfigNamespace.
+    // 10. CreateStorageVolumeModal leaves the PVC namespace blank so the
+    // backend resolves the cluster's unified lens namespace.
     const modalSource = readFileSync(
         new URL('../../storage/ui/StorageManagement/CreateStorageVolumeModal.jsx', import.meta.url),
         'utf8',
     );
-    assert.match(modalSource, /const STORAGE_NAMESPACE_PREFIX = 'lens-storage';/);
-    assert.match(modalSource, /crypto\?\.randomUUID\?\.\(\)\?\.slice\(0, 8\)/);
-    assert.match(modalSource, /`\$\{STORAGE_NAMESPACE_PREFIX\}-\$\{shortId\}`/);
-    assert.match(modalSource, /const defaultNamespaceRef = useRef\(null\);/);
-    assert.match(modalSource, /const \[namespace, setNamespace\] = useState\(defaultNamespace\);/);
-    assert.equal(modalSource.split('placeholder={defaultNamespace}').length - 1, 2);
-    assert.equal(modalSource.split('namespace: trimmedNamespace || defaultNamespace').length - 1, 2);
+    assert.equal(modalSource.includes('STORAGE_NAMESPACE_PREFIX'), false);
+    assert.equal(modalSource.includes('generateDefaultStorageNamespace'), false);
+    assert.match(modalSource, /const \[namespace, setNamespace\] = useState\(''\);/);
+    assert.match(modalSource, /namespacePlaceholder/);
+    assert.equal(modalSource.includes('trimmedNamespace || defaultNamespace'), false);
     assert.equal(modalSource.includes('kubeconfigNamespace'), false);
     assert.equal(modalSource.includes('DEFAULT_STORAGE_NAMESPACE'), false);
     assert.equal(modalSource.includes('llm-d-bench-storage'), false);
@@ -1836,7 +1937,7 @@ test('full-privilege ready report skips handoff/marker verification and runtime-
     );
 });
 
-test('monitoringNamespace defaults to lens-monitoring-<clusterId>, preserves legacy/custom namespaces on resume, and keeps CreateClusterWizard free of hardcoded llm-d-monitoring', () => {
+test('monitoring defaults are retained but the plan always uses the unified Lens namespace, and CreateClusterWizard has no hardcoded llm-d-monitoring', () => {
     // 0. Constants and defaultMonitoringNamespace DNS-1123 formatting.
     assert.equal(MONITORING_NAMESPACE, 'llm-d-monitoring');
     assert.equal(MONITORING_NAMESPACE_PREFIX, 'lens-monitoring');
@@ -1856,7 +1957,7 @@ test('monitoringNamespace defaults to lens-monitoring-<clusterId>, preserves leg
     //    regardless of kubeconfigNamespace or mode, and falls back to 'lens-monitoring' when clusterId is missing.
     assert.equal(
         planConfigFromWizardState({ ...FULL_STATE, monitoringNamespace: '' }).monitoring.namespace,
-        'lens-monitoring-cluster-1',
+        'lens-system-cluster-1',
     );
     assert.equal(
         planFromWizardState({
@@ -1864,15 +1965,16 @@ test('monitoringNamespace defaults to lens-monitoring-<clusterId>, preserves leg
             monitoringNamespace: '   ',
             kubeconfigNamespace: 'team-edit',
         }).monitoring.namespace,
-        'lens-monitoring-cluster-1',
+        'lens-system-cluster-1',
     );
     assert.equal(
         planFromWizardState({
             ...FULL_STATE,
             clusterId: '',
+            lensNamespace: '',
             monitoringNamespace: '',
         }).monitoring.namespace,
-        'lens-monitoring',
+        'lens-system',
     );
     assert.equal(
         planFromWizardState({
@@ -1881,23 +1983,24 @@ test('monitoringNamespace defaults to lens-monitoring-<clusterId>, preserves leg
             monitoringNamespace: '',
             prometheusUrl: 'https://prom.example.com',
         }).monitoring.namespace,
-        'lens-monitoring-cluster-1',
+        'lens-system-cluster-1',
     );
 
-    // 2. Explicit legacy 'llm-d-monitoring' and custom namespaces survive planConfigFromWizardState / planFromWizardState.
+    // 2. Legacy 'llm-d-monitoring' and custom per-step namespaces cannot move
+    //    the monitoring stack out of the unified Lens namespace.
     assert.equal(
         planFromWizardState({
             ...FULL_STATE,
             monitoringNamespace: 'llm-d-monitoring',
         }).monitoring.namespace,
-        'llm-d-monitoring',
+        'lens-system-cluster-1',
     );
     assert.equal(
         planFromWizardState({
             ...FULL_STATE,
             monitoringNamespace: 'custom-obs',
         }).monitoring.namespace,
-        'custom-obs',
+        'lens-system-cluster-1',
     );
 
     // 3. planToWizardFields preserves resumed 'llm-d-monitoring', 'lens-monitoring-<clusterId>', and custom namespaces.
@@ -1939,26 +2042,15 @@ test('monitoringNamespace defaults to lens-monitoring-<clusterId>, preserves leg
     const wizardSource = readFileSync(new URL('./CreateClusterWizard.jsx', import.meta.url), 'utf8');
     assert.equal(wizardSource.includes('llm-d-monitoring'), false);
     assert.match(wizardSource, /const \[monitoringNamespace, setMonitoringNamespace\] = useState\(''\);/);
-    assert.match(wizardSource, /const \[monitoringNamespaceTouched, setMonitoringNamespaceTouched\] = useState\(false\);/);
+    assert.equal(wizardSource.includes('monitoringNamespaceTouched'), false);
     assert.match(
         wizardSource,
-        /if \(monitoringNamespaceTouched \|\| !cluster\?\.id\) return;\s*setMonitoringNamespace\(defaultMonitoringNamespace\(cluster\.id\)\);\s*\}, \[cluster\?\.id, monitoringNamespaceTouched\]\);/,
+        /if \(fields\.monitoringNamespace !== undefined\)\s*\{\s*setMonitoringNamespace\(fields\.monitoringNamespace\);\s*\}/,
     );
-    assert.match(
-        wizardSource,
-        /if \(fields\.monitoringNamespace !== undefined\)\s*\{\s*setMonitoringNamespace\(fields\.monitoringNamespace\);\s*setMonitoringNamespaceTouched\(true\);\s*\}/,
-    );
-    assert.match(wizardSource, /setMonitoringNamespace\(''\);\s*setMonitoringNamespaceTouched\(false\);/);
-    assert.equal(wizardSource.split('placeholder={defaultMonitoringNamespace(cluster?.id)}').length - 1, 2);
-    assert.equal(
-        wizardSource.split('setMonitoringNamespaceTouched(true);\n                                                    setMonitoringNamespace(event.target.value);').length - 1
-        + wizardSource.split('setMonitoringNamespaceTouched(true);\n                                                setMonitoringNamespace(event.target.value);').length - 1,
-        2,
-    );
-    assert.match(
-        wizardSource,
-        /const ns = mon\.namespace \|\| monitoringNamespace\.trim\(\) \|\| defaultMonitoringNamespace\(cluster\?\.id\);/,
-    );
+    assert.match(wizardSource, /setMonitoringNamespace\(''\);/);
+    assert.match(wizardSource, /id="wizard-lens-namespace"/);
+    assert.match(wizardSource, /Every namespaced Lens component|The Lens namespace is fixed/);
+    assert.match(wizardSource, /const ns = mon\.namespace \|\| lensNamespace \|\| '—';/);
 });
 
 test('vllmImageValidationError gates versions step and round-trips through wizard plan helpers', () => {

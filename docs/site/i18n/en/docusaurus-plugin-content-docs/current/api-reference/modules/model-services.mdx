@@ -1073,14 +1073,14 @@ the stable cluster-registration short ID.
           ],
           "gatewayProvider": "istio",
           "gatewayState": "installed",
-          "gatewayNamespace": "lens-gateway-1234abcd",
+          "gatewayNamespace": "lens-system-1234abcd",
           "gatewayName": "lens-inference-gateway",
           "gatewayReady": true,
           "gatewayRunning": true,
           "ippState": "installed",
           "ippReady": false,
           "ippName": "lens-ipp",
-          "ippNamespace": "lens-gateway-1234abcd",
+          "ippNamespace": "lens-system-1234abcd",
           "canManageGatewayInfra": true,
           "canManageGatewayConfig": true,
           "canReconcileRoutes": true,
@@ -1267,11 +1267,14 @@ Schedule a full data-plane reconciliation for every cluster that currently has a
 ### Install or reuse the shared Gateway
 
 Install (or reuse) the cluster's shared llm-d Gateway. The provider is user-selectable (`istio`, `gke`, `agentgateway`, `envoy-ai-gateway`); when omitted, the cluster record's pinned provider is used.
-The namespace defaults to `lens-gateway-<cluster-id>`; custom prefixes receive the
-same stable short-ID suffix. Gateway and IPP operations resolve that namespace
+The namespace is the cluster's unified Lens namespace (`lens_namespace`, default
+`lens-system-<short-id>`). Gateway and IPP operations resolve that namespace
 consistently. Istio authentication uses a namespace-local `EnvoyFilter` scoped to
 this Gateway's pods, with fail-closed HTTP external authorization; installation
-does not register a shared mesh-wide auth provider.
+does not register a shared mesh-wide auth provider. HTTPRoutes and the IPP
+model-map ConfigMaps also live in the unified Lens namespace; only
+InferencePool/EPP/model servers (and cross-namespace ReferenceGrants) live in the
+deployment pool namespaces.
 
 Existing unsuffixed resources are not adopted or removed. A NodePort owned by
 the old Gateway remains a conflict until an operator selects an available port
@@ -1301,7 +1304,7 @@ never another namespace, a shared GatewayClass, or deployment-owned InferencePoo
       "status": "succeeded",
       "clusterId": "1234abcd",
       "message": "shared Gateway ready (istio)",
-      "detailJson": { "provider": "istio", "namespace": "lens-gateway-1234abcd", "name": "lens-inference-gateway", "programmed": true },
+      "detailJson": { "provider": "istio", "namespace": "lens-system-1234abcd", "name": "lens-inference-gateway", "programmed": true },
       "createdAt": "2026-09-24T16:20:00Z",
       "finishedAt": "2026-09-24T16:20:12Z"
     }

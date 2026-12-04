@@ -350,7 +350,7 @@ function specPlan(config) {
  * the backend fills the remaining defaults during normalization.
  */
 export function buildPlan(config = {}) {
-    return {
+    const plan = {
         gateway: gatewayPlan(config),
         accelerators: acceleratorPlans(config),
         storage: storagePlan(config),
@@ -363,6 +363,31 @@ export function buildPlan(config = {}) {
         spec: specPlan(config),
         planVersion: firstDefined(config.planVersion, PLAN_VERSION),
     };
+    // One user-chosen Lens namespace holds every namespaced component. Emit it
+    // explicitly and make the component namespaces agree, so the backend cannot
+    // substitute the cluster-default namespace for this plan.
+    const lensNamespace = optionalString(firstDefined(config.lensNamespace, config.lens_namespace));
+    if (lensNamespace) {
+        plan.lensNamespace = lensNamespace;
+        plan.gateway = { ...plan.gateway, namespace: lensNamespace, namespaceMode: 'create' };
+        if (plan.storage.kind && plan.storage.kind !== 'none') {
+            plan.storage = { ...plan.storage, namespace: lensNamespace, namespaceMode: 'create' };
+        }
+        // An externally managed Secret keeps its explicit coordinates; a Secret
+        // Lens creates belongs to the unified Lens namespace.
+        if (!plan.hfTokenSecret.tokenSource?.startsWith('existing-secret:')) {
+            plan.hfTokenSecret = {
+                ...plan.hfTokenSecret,
+                secretNamespace: lensNamespace,
+                secretNamespaceMode: 'create',
+            };
+        }
+        plan.monitoring = { ...plan.monitoring, namespace: lensNamespace };
+        if (plan.stack.imagePrepullEnabled || plan.stack.images.length || plan.stack.imagesNamespace) {
+            plan.stack = { ...plan.stack, imagesNamespace: lensNamespace };
+        }
+    }
+    return plan;
 }
 
 function formatValue(value) {

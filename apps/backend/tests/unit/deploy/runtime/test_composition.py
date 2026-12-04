@@ -23,7 +23,6 @@ from llm_d_lens.deploy.runtime.composition import (
     _build_precise_prefix_cache_routing_provider,
     _build_tiered_prefix_cache_provider,
     build_deployment_service_from_environment,
-    build_namespace_factory,
 )
 
 
@@ -275,92 +274,6 @@ def test_registered_guide_allows_idempotent_namespace_cleanup(tmp_path: Path):
             namespace,
         ]
     )
-
-
-@pytest.mark.parametrize(
-    ("requested_prefix", "expected_prefix"),
-    [("llmd-team-", "llmd-team-2-4-"), (None, "llmd-baseline-vllm-2-4-")],
-)
-def test_namespace_factory_uses_only_allowed_request_prefix(requested_prefix, expected_prefix):
-    request = type(
-        "Request",
-        (),
-        {
-            "provenance": {"guide_id": "baseline-vllm"},
-            "deployment_policy": type(
-                "Policy",
-                (),
-                {
-                    "value": {"namespace_policy": {"prefix": requested_prefix}},
-                },
-            )(),
-            "configuration_artifacts": [
-                type(
-                    "Artifact",
-                    (),
-                    {
-                        "content": '{"decode":{"replicaCount":2,"tensorParallelSize":4}}',
-                    },
-                )()
-            ],
-        },
-    )()
-
-    namespace = build_namespace_factory("llmd-")(request)
-
-    assert namespace.startswith(expected_prefix)
-
-
-@pytest.mark.parametrize("requested_prefix", ["standard-", "other-llmd-", "LLMD-team-"])
-def test_namespace_factory_rejects_prefix_outside_allowlist(requested_prefix):
-    request = type(
-        "Request",
-        (),
-        {
-            "deployment_policy": type("Policy", (), {"value": {"namespace_policy": {"prefix": requested_prefix}}})(),
-            "configuration_artifacts": [type("Artifact", (), {"content": "{}"})()],
-        },
-    )()
-
-    with pytest.raises(RuntimeConfigurationError, match="namespace policy prefix is invalid"):
-        build_namespace_factory("llmd-")(request)
-
-
-def test_namespace_factory_includes_sanitized_deployment_name_within_dns_limit():
-    request = type(
-        "Request",
-        (),
-        {
-            "provenance": {"guide_id": "pd-disaggregation", "deployment_name": "Qwen3_PD-2p1d-tp2"},
-            "deployment_policy": type("Policy", (), {"value": {}})(),
-            "configuration_artifacts": [type("Artifact", (), {"content": "{}"})()],
-        },
-    )()
-
-    namespace = build_namespace_factory("llmd-")(request)
-
-    assert namespace.startswith("llmd-qwen3-pd-2p1d-tp2-")
-    assert len(namespace) <= 63
-
-    long_request = type(
-        "Request",
-        (),
-        {
-            "provenance": {"guide_id": "pd-disaggregation"},
-            "deployment_policy": type(
-                "Policy",
-                (),
-                {"value": {"deployment_name": "very-long-experiment-deployment-name-exceeding-limit-1234567890"}},
-            )(),
-            "configuration_artifacts": [type("Artifact", (), {"content": "{}"})()],
-        },
-    )()
-
-    long_namespace = build_namespace_factory("llmd-")(long_request)
-
-    assert long_namespace.startswith("llmd-very-long-experiment-")
-    assert len(long_namespace) <= 63
-    assert "--" not in long_namespace
 
 
 def test_registered_guide_helm_allows_only_planned_data_plane_values(tmp_path: Path):

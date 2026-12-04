@@ -4,11 +4,12 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import inspect
 import json
 import logging
 import os
 import threading
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Protocol
@@ -19,6 +20,7 @@ from llm_d_lens.core.hashing import stable_hash
 from llm_d_lens.deploy.contracts import (
     ConfigurationArtifact,
     DeploymentArtifact,
+    DeploymentCleanupNotAttemptedError,
     DeploymentCreateRequest,
     DeploymentEndpoint,
     DeploymentExecution,
@@ -40,7 +42,7 @@ from llm_d_lens.versions import router_chart_version
 
 logger = logging.getLogger(__name__)
 
-NamespaceFactory = Callable[[DeploymentCreateRequest], str]
+NamespaceFactory = Callable[[DeploymentCreateRequest], str | Awaitable[str]]
 
 #: Providers whose deployment contract either omits ``data_plane_kind`` (saved
 #: Configuration manifests) or renders the llm-d router chart, so their EPP
@@ -52,6 +54,69 @@ _ROUTER_PROVIDER_REFS = frozenset(
 # Workers build separate service instances for polling. Creation owns readiness
 # until deploy and its initial readiness check finish; polling must not race it.
 _creating_executions: dict[str, DeploymentExecution] = {}
+
+
+async def _occupy_pool_namespace(
+    request: DeploymentCreateRequest, namespace: str | None, *, prepared: bool
+) -> str | None:
+    """Mark the deployment's pool namespace ``occupied`` once its resources are about to be created.
+
+    A backend-allocated namespace whose Lease was lost is replaced by another
+    one; a reviewed plan or a user-claimed namespace fails instead so the user
+    sees the change before deploying.
+    """
+    from llm_d_lens.deploy.namespace_pool import NamespaceClaimLostError, acquire, is_pool_namespace, occupy
+
+    cluster_id = str((request.provenance or {}).get("cluster_server_id") or "").strip()
+    if not cluster_id or not is_pool_namespace(namespace):
+        return namespace
+    assert namespace is not None
+    try:
+        await occupy(
+            cluster_id, namespace, draft_id=(request.provenance or {}).get("namespace_claim_id") or request.request_id
+        )
+        return namespace
+    except NamespaceClaimLostError:
+        policy = (request.deployment_policy.value or {}).get("namespace_policy") or {}
+        if prepared or (isinstance(policy, dict) and policy.get("exact")):
+            raise
+    entry = await acquire(cluster_id, draft_id=request.request_id, occupied=True)
+    logger.warning("Deployment namespace %s was lost before creation; reallocated %s", namespace, entry.namespace)
+    return entry.namespace
+
+
+def _execution_storage_volume_id(execution: DeploymentExecution) -> str | None:
+    """The storage volume mounted by this execution, if its configuration records one."""
+    if not execution.configuration_artifacts:
+        return None
+    try:
+        content = json.loads(execution.configuration_artifacts[0].content or "{}")
+    except ValueError:
+        return None
+    runtime = content.get("runtime") if isinstance(content, dict) else None
+    if isinstance(runtime, dict) and isinstance(runtime.get("storageVolumeId"), str):
+        return runtime["storageVolumeId"].strip() or None
+    return None
+
+
+async def _release_pool_namespace(execution: DeploymentExecution, *, cleaned_up: bool) -> str | None:
+    """Delete this deployment's namespace Lease and return a warning when the namespace is not reusable."""
+    from llm_d_lens.deploy.namespace_pool import is_pool_namespace, release_after_cleanup
+
+    cluster_id = str((execution.provenance or {}).get("cluster_server_id") or "").strip()
+    if not cluster_id or not is_pool_namespace(execution.namespace):
+        return None
+    try:
+        return await release_after_cleanup(
+            cluster_id,
+            str(execution.namespace),
+            cleaned_up=cleaned_up,
+            draft_id=(execution.provenance or {}).get("namespace_claim_id") or execution.request_id,
+            exclude_execution_id=execution.execution_id,
+        )
+    except Exception as error:  # the deployment delete must not fail on pool bookkeeping
+        logger.warning("Releasing deployment namespace %s failed: %s", execution.namespace, error)
+        return f"Namespace {execution.namespace} could not be returned to the pool: {error}"
 
 
 def _initial_metadata(request: DeploymentCreateRequest) -> DeploymentMetadata:
@@ -363,8 +428,14 @@ async def _cleanup_failed_deployment(
     *,
     cluster_id: str | None,
     namespace: str | None,
+    execution_id: str | None = None,
+    draft_id: str | None = None,
 ) -> dict[str, Any]:
     """Run adapter cleanup and fall back to Phase-1 in-namespace deletion on 403 namespace delete."""
+    if execution_id:
+        provider_execution.setdefault("_lens_execution_id", execution_id)
+    if draft_id:
+        provider_execution.setdefault("_lens_draft_id", draft_id)
     cleanup = await adapter.cleanup(provider_execution, provider_artifact)
     if not isinstance(cleanup, dict) or cleanup.get("cleaned_up", False):
         return cleanup
@@ -451,6 +522,12 @@ class GuideAdapterDeploymentService:
         self._executions: dict[str, DeploymentExecution] = {}
         self._provider_executions: dict[str, tuple[GuideAdapter, GuideDeploymentArtifact, dict[str, Any]]] = {}
 
+    async def _resolve_namespace(self, request: DeploymentCreateRequest) -> str:
+        namespace = self._namespace_factory(request)
+        if inspect.isawaitable(namespace):
+            namespace = await namespace
+        return namespace
+
     async def prepare(self, request: DeploymentCreateRequest) -> tuple[GuideDeploymentArtifact, dict]:
         from llm_d_lens.deploy.providers.storage_mount import require_cached_model
 
@@ -466,7 +543,7 @@ class GuideAdapterDeploymentService:
         )
         if not validation.accepted:
             raise ValueError("; ".join(validation.reasons))
-        namespace = self._namespace_factory(request)
+        namespace = await self._resolve_namespace(request)
         overrides.update(
             {
                 "_deployment_namespace": namespace,
@@ -571,9 +648,15 @@ class GuideAdapterDeploymentService:
 
         provider_artifact: GuideDeploymentArtifact | None = None
         provider_execution: dict[str, Any] | None = None
-        namespace: str | None = prepared_context["namespace"] if prepared_context else self._namespace_factory(request)
+        namespace: str | None = (
+            prepared_context["namespace"] if prepared_context else await self._resolve_namespace(request)
+        )
+        occupied = False
         try:
             from llm_d_lens.deploy.providers.storage_mount import require_cached_model
+
+            namespace = await _occupy_pool_namespace(request, namespace, prepared=prepared_context is not None)
+            occupied = True
 
             overrides["_deployment_namespace"] = namespace
             overrides["_cluster_id"] = request.provenance.get("cluster_server_id")
@@ -717,6 +800,8 @@ class GuideAdapterDeploymentService:
                         provider_artifact,
                         cluster_id=cluster_id,
                         namespace=namespace,
+                        execution_id=execution_id,
+                        draft_id=(request.provenance or {}).get("namespace_claim_id") or request.request_id,
                     )
                 )
                 execution = DeploymentExecution(
@@ -783,6 +868,8 @@ class GuideAdapterDeploymentService:
                         provider_artifact,
                         cluster_id=request.provenance.get("cluster_server_id"),
                         namespace=namespace,
+                        execution_id=execution_id,
+                        draft_id=(request.provenance or {}).get("namespace_claim_id") or request.request_id,
                     )
                 except Exception as cleanup_error:
                     cleanup = {"cleaned_up": False, "error": str(cleanup_error)}
@@ -804,6 +891,9 @@ class GuideAdapterDeploymentService:
             )
             if isinstance(error, asyncio.CancelledError):
                 raise DeploymentCreationCancelled(failed) from error
+            if occupied and provider_execution is None:
+                # Nothing was created through the adapter: do not leave an occupied, non-expiring Lease.
+                await _release_pool_namespace(failed, cleaned_up=False)
             return failed
         finally:
             _creating_executions.pop(execution_id, None)
@@ -831,6 +921,8 @@ class GuideAdapterDeploymentService:
                 provider_artifact,
                 cluster_id=(execution.provenance or {}).get("cluster_server_id"),
                 namespace=execution.namespace,
+                execution_id=execution.execution_id,
+                draft_id=(execution.provenance or {}).get("namespace_claim_id") or execution.request_id,
             )
         except Exception as error:
             return self._store(
@@ -850,6 +942,10 @@ class GuideAdapterDeploymentService:
                 )
             )
         status = DeploymentStatus.CLEANED_UP if cleanup.get("cleaned_up", False) else DeploymentStatus.FAILED
+        if cleanup.get("cleaned_up", False):
+            warning = await _release_pool_namespace(execution, cleaned_up=True)
+            if warning:
+                cleanup = {**cleanup, "namespace_pool_warning": warning}
         updated = execution.model_copy(
             update={
                 "status": status,
@@ -890,6 +986,11 @@ class GuideAdapterDeploymentService:
             adapter, artifact, provider_execution = provider_state
         diagnostics = await adapter.diagnostics(provider_execution)
         self._archive_snapshot(execution.execution_id, "stopped", diagnostics)
+        provider_execution.setdefault("_lens_execution_id", execution.execution_id)
+        provider_execution.setdefault(
+            "_lens_draft_id",
+            (execution.provenance or {}).get("namespace_claim_id") or execution.request_id,
+        )
         stopped = await adapter.stop(provider_execution, artifact)
         return self._store(
             execution.model_copy(
@@ -910,8 +1011,9 @@ class GuideAdapterDeploymentService:
         provider_state = self._provider_executions.get(execution.execution_id)
         if provider_state is None and not self._has_provider_context(execution):
             # The execution failed before any cluster resource was created, so
-            # there is nothing to clean; just drop the record.
+            # there is nothing to clean; release any namespace claim and drop the record.
             self._provider_executions.pop(execution.execution_id, None)
+            await _release_pool_namespace(execution, cleaned_up=True)
             return self._store(
                 execution.model_copy(
                     update={
@@ -930,8 +1032,48 @@ class GuideAdapterDeploymentService:
             adapter, artifact, provider_execution = provider_state
         diagnostics = await adapter.diagnostics(provider_execution)
         self._archive_snapshot(execution.execution_id, "cleanup", diagnostics)
-        cleanup = await adapter.cleanup(provider_execution, artifact, force=True)
+        provider_execution.setdefault("_lens_execution_id", execution.execution_id)
+        provider_execution.setdefault(
+            "_lens_draft_id",
+            (execution.provenance or {}).get("namespace_claim_id") or execution.request_id,
+        )
+        try:
+            cleanup = await adapter.cleanup(provider_execution, artifact, force=True)
+        except DeploymentCleanupNotAttemptedError:
+            # Ownership/verification failed before any resource was touched.
+            # Keep the namespace Lease and pool state intact so the caller can
+            # fix the real condition and retry instead of losing the claim.
+            raise
+        except BaseException:
+            # Release the namespace Lease even when resource cleanup fails (the
+            # namespace is then marked unavailable until it is empty again).
+            await _release_pool_namespace(execution, cleaned_up=False)
+            raise
+        # Resources were cleaned (even if only partially): the old local tunnel
+        # must not survive a later record-deletion failure.
+        from llm_d_lens.deploy.executions import _stop_execution_port_forward  # noqa: PLC0415
+
+        await _stop_execution_port_forward(execution)
         cluster_id = str((execution.provenance or {}).get("cluster_server_id") or "") or None
+        if cluster_id and execution.namespace:
+            from llm_d_lens.deploy.namespace_pool import is_pool_namespace  # noqa: PLC0415
+
+            if not is_pool_namespace(execution.namespace):
+                # Pool namespaces keep their Bound satellite PVC/PV as baseline
+                # storage for reuse; only volume deletion removes those objects.
+                from llm_d_lens.deploy.orphans import delete_satellite_pv  # noqa: PLC0415
+
+                cleanup = {
+                    **cleanup,
+                    "satellite_pv": await delete_satellite_pv(
+                        cluster_id,
+                        execution.namespace,
+                        _execution_storage_volume_id(execution),
+                    ),
+                }
+        pool_warning = await _release_pool_namespace(execution, cleaned_up=bool(cleanup.get("cleaned_up", False)))
+        if pool_warning:
+            cleanup = {**cleanup, "namespace_pool_warning": pool_warning}
         if not cleanup.get("cleaned_up", False):
             from llm_d_lens.cluster.service import _is_forbidden_output, _is_unauthorized_output
             from llm_d_lens.deploy.capabilities import DeploymentClusterAuthError, redact_kubectl_error
@@ -1004,15 +1146,7 @@ class GuideAdapterDeploymentService:
                         or "Namespace cleanup requires Orchestration administrator privileges."
                     )
                     raise DeploymentCleanupPermissionDenied(detail, payload=existing_phase1)
-                storage_volume_id: str | None = None
-                if execution.configuration_artifacts:
-                    try:
-                        content = json.loads(execution.configuration_artifacts[0].content or "{}")
-                        runtime = content.get("runtime") if isinstance(content, dict) else None
-                        if isinstance(runtime, dict) and isinstance(runtime.get("storageVolumeId"), str):
-                            storage_volume_id = runtime["storageVolumeId"]
-                    except ValueError:
-                        storage_volume_id = None
+                storage_volume_id = _execution_storage_volume_id(execution)
                 router_rbac = (artifact.deployment_contract or {}).get("routerRbac") or ()
                 handoff = await prepare_deployment_cleanup_handoff(
                     execution_id=execution.execution_id,
@@ -1044,37 +1178,6 @@ class GuideAdapterDeploymentService:
                     handoff["adminCleanup"]["detail"],
                     payload=handoff,
                 )
-        elif cluster_id and execution.namespace:
-            from llm_d_lens.cluster.service import _is_unauthorized_output
-            from llm_d_lens.deploy.capabilities import DeploymentClusterAuthError, redact_kubectl_error
-            from llm_d_lens.deploy.orphans import is_deletable_deployment_namespace
-            from llm_d_lens.infrastructure.kubernetes import scoped_runner
-            from llm_d_lens.monitoring.deployment.service import _epp_auth_delegator_binding_name
-
-            if is_deletable_deployment_namespace(execution.namespace, cluster_id=cluster_id):
-                try:
-                    crb_res = await scoped_runner(cluster_id).run(
-                        [
-                            "kubectl",
-                            "delete",
-                            "clusterrolebinding",
-                            _epp_auth_delegator_binding_name(execution.namespace),
-                            "--ignore-not-found=true",
-                        ],
-                        timeout=30,
-                    )
-                    if _is_unauthorized_output(crb_res):
-                        raise DeploymentClusterAuthError(
-                            "Kubernetes cluster rejected kubeconfig credentials (401 Unauthorized)."
-                        )
-                except DeploymentClusterAuthError:
-                    raise
-                except Exception as crb_error:
-                    logger.debug(
-                        "Best-effort EPP auth-delegator CRB cleanup failed for %s: %s",
-                        execution.namespace,
-                        redact_kubectl_error(str(crb_error)),
-                    )
         overlay_removed = False
         if cleanup.get("cleaned_up", False) and not preserve_rendered_overlay:
             remove_overlay = getattr(adapter, "remove_rendered_overlay", None)

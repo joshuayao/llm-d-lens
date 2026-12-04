@@ -289,6 +289,7 @@ class Cluster:
     description: str
     created_at: str
     proxy: ProxyConfig | None = None  # new; see below
+    lens_namespace: str | None = None  # unified namespace for every namespaced Lens component
     llm_d_ref: str | None = None  # new: llm-d version or commit SHA
     llm_d_lensmark_ref: str | None = None  # new: llm-d-benchmark version or commit SHA
     data_plane: DataPlaneVersions | None = (
@@ -974,6 +975,238 @@ See the [database design](database-design.md) for relational boundaries.
 
 
 <!-- /design-part: wizard -->
+
+## Unified lens namespace and deployment namespace pool
+
+This section supersedes the earlier scattered per-component namespaces
+(`lens-gateway-<id8>`, `lens-monitoring-<id8>`, `lens-storage-<id8>`,
+`lens-images`, `lws-system`, provider namespaces, accelerator namespaces, and
+`llmd-*` deployment namespaces). It applies only to clusters registered with the
+current release. There is no migration: a cluster registered by an older release
+must be removed from Lens and registered again, and the permission preflight
+design describes the handoff.
+
+### Lens namespace
+
+One namespace per cluster holds every namespaced Lens component. The wizard asks
+for it in the basics step; the default is `lens-system-<short cluster id>` (for
+example `lens-system-283db094`) and the user may choose another DNS-1123 label.
+The plan field is `lensNamespace` and is mirrored to `clusters.lens_namespace`.
+
+`validate_lens_namespace` runs on `POST /clusters`, `PATCH /clusters/{id}`, and
+`PUT /plan`:
+
+- the value must be a DNS-1123 label of at most 63 characters;
+- it must not be one of the protected cluster namespaces
+  `default`, `kube-system`, `kube-public`, `kube-node-lease`, `istio-system`,
+  `envoy-gateway-system`, `envoy-ai-gateway-system`, or
+  `agentgateway-system` — except the kubeconfig's own namespace, which is
+  allowed because the identity already uses it and cleanup treats it as
+  non-deletable;
+- it must not use the reserved deployment pool prefix `lens-deploy-`.
+
+The Lens namespace is immutable once the cluster is finalized (`draft=false`),
+once its execution has started (an execution token or start timestamp exists),
+or once the operation ledger is non-empty. `PATCH /clusters/{id}` and
+`PUT /plan` return `409 lens_namespace_immutable` when a request tries to change
+it after that point. `GET /clusters/{id}` exposes
+`lensNamespaceImmutable` so clients can disable the control before submitting.
+
+In the wizard, the Step 1 field is disabled with an explanation once the server
+reports the namespace immutable. Every later step shows the Lens namespace
+read-only (the monitoring, storage, and image pre-pull fields cannot diverge from
+it); the HF token step shows the Secret's explicit namespace instead when it
+references an existing external Secret.
+
+Lens installs all of the following into that namespace:
+
+- the Gateway provider (Envoy AI Gateway, Istio, or Agent Gateway), the shared
+  `Gateway`, and the `ext_authz` resources;
+- the Inference Payload Processor (IPP);
+- LeaderWorkerSet (LWS);
+- Node Feature Discovery, DRA drivers, device plugins, and hardware exporters;
+- the managed monitoring stack and accelerator exporters;
+- Storage PVCs and model-cache Jobs, the HF token Secret, and the image pre-pull
+  DaemonSet.
+
+Cluster-scoped resources (CRDs, PVs, ClusterRoles, ClusterRoleBindings) are
+unaffected by the namespace choice. The IPP and the monitoring stack are
+Lens-owned: Lens always installs and reconciles them in the lens namespace and
+does not reuse a foreign Prometheus, although the Prometheus Operator CRDs may
+be reused.
+
+### Component detection before install
+
+Before installing anything, Lens searches for each component by its signature
+across all namespaces, not only the lens namespace. Detection uses API
+discovery, SelfSubjectAccessReview (SSAR) and direct reads; it installs nothing.
+
+| Detection result | Action |
+| --- | --- |
+| Present and working normally | Skip the install, record its namespace and version |
+| Present at a different version | Blocking error; never upgrade an existing component |
+| Present but unhealthy | Blocking error |
+| Confirmed absent | Install (Lens when the kubeconfig may, otherwise the administrator script) |
+| Undeterminable (insufficient permission) | The administrator script detects first and installs only when absent; it records each result in the handoff marker |
+
+"Working normally" requires all of the following:
+
+1. The component is present by its signature.
+2. The version matches the version Lens requires. Version sources are checked in
+   this order: Helm release, workload image tag or `app.kubernetes.io/version`,
+   then the CRD bundle-version annotation. If no source yields a version the
+   component is treated as version-unknown and blocked, not silently reused.
+3. Its Deployment or DaemonSet is ready (a DaemonSet covers all target nodes) and
+   has no recent restart loop.
+4. Functional checks pass where available: required CRDs are `Established`, serve
+   the API versions Lens uses, and carry the pinned bundle version; GatewayClass
+   is `Accepted`; the LWS webhook Service has endpoints; GPU resources are
+   allocatable or present in ResourceSlices; NFD labels exist on nodes; Prometheus
+   is Ready and queryable; IPP and `ext_authz` Services have endpoints.
+
+Additional rules:
+
+- A skipped component is removed from the operation list, so it is neither
+  permission-checked nor scripted.
+- Detection results are cached on the cluster row with a short TTL and durable
+  authoritative locations. Errors are not cached; the next evaluation re-detects
+  them so a fixed cluster is not stuck with an old failure.
+- The administrator script snapshots the cluster-scoped CRDs before an install
+  and records only CRDs it actually created. Cluster deletion uses that record as
+  ownership proof, together with the namespace creation proof recorded in the
+  handoff marker.
+- When a reused GatewayClass already exists, Lens does not install a second
+  provider copy; it records the namespace/controller location and reuses it.
+
+### Deployment namespace pool
+
+Deployments run in a per-cluster pool of fixed, cluster-global names
+`lens-deploy-01` … `lens-deploy-NN`. The initial pool is 20 namespaces. The pool
+is identified by name, not by the Lens cluster id, because the same Kubernetes
+cluster may be registered in more than one Lens installation. The database table
+`deployment_namespaces` caches each namespace's last observed state per cluster.
+
+Each pool namespace has one of these cached states: `available`, `locked`,
+`occupied`, `pending_authorization`, or `unavailable`.
+
+#### Claim Lease
+
+The source of truth for allocation is a `coordination.k8s.io/v1` Lease named
+`lens-namespace-claim` inside the namespace. The database is only a cache.
+
+- `holderIdentity` is `<Lens instance id>/<cluster id>/<deployment draft id>`.
+- `leaseDurationSeconds` defaults to 1800 seconds and is configurable with
+  `LENS_DEPLOY_NAMESPACE_LEASE_SECONDS`.
+- The annotation `lens.llm-d.ai/claim-state` is `locked` or `occupied`.
+- Lens claims a namespace when the user starts configuring a deployment: it
+  creates the Lease, or takes over an expired `locked` Lease with an
+  optimistic-concurrency update; a 409 or an unexpired/occupied Lease moves on to
+  the next number. After locking it re-checks that the namespace is empty.
+- While the configuration page is open the frontend renews the Lease every five
+  minutes, regardless of user activity or tab visibility. A `locked` Lease
+  expires 30 minutes after its last renewal; an `occupied` Lease never expires.
+- Submitting the deployment changes the Lease to `occupied` after checking the
+  holder and expiry. Cancelling the configuration or deleting the deployment
+  releases the Lease immediately; cleanup failure does not leave a lock behind.
+- Renewal or submission that finds the Lease lost relocks the same namespace when
+  it is still free, otherwise moves the deployment to another namespace and tells
+  the user to review the plan again. A deployment record can only release its own
+  Lease, never another holder's.
+
+The Lens instance id comes from `LENS_INSTANCE_ID`; when unset Lens generates one
+and persists it under its data directory so occupied Leases remain releasable
+after a restart.
+
+#### Empty namespace and self-heal
+
+A namespace is available only when it is empty. The emptiness inventory lists
+every listable namespaced type; an incomplete discovery (for example a broken
+aggregated API) keeps the namespace unavailable rather than treating it as empty.
+
+The following are baseline objects and do not make a namespace non-empty:
+
+- the Kubernetes-created `default` ServiceAccount, its token, and
+  `kube-root-ca.crt`; the OpenShift service CA ConfigMap; Istio CA ConfigMaps;
+- Lens's own Role/RoleBinding, bootstrap marker ConfigMap, and claim Lease;
+- a Bound satellite PVC of a ready Lens storage volume;
+- extra objects named by `LENS_DEPLOY_NAMESPACE_BASELINE_OBJECTS`
+  (comma-separated `kind/name` entries) for other mesh or policy controllers.
+
+A namespace that is unavailable only because of Lens-labelled satellite storage
+leftovers is self-healed by deleting those leftovers (never foreign resources)
+and re-observed. A namespace referenced by a non-terminal deployment or a model
+service member is never considered empty. Pool namespaces are never deleted, and
+deleting a deployment removes only that deployment's resources; the namespace,
+its RBAC, and its bootstrap marker stay for reuse.
+
+#### Expansion and warnings
+
+When no namespace is available, the pool must expand: Lens adds the next ten
+numbers (`lens-deploy-21` … `lens-deploy-30`) itself when the kubeconfig may
+create namespaces, otherwise it returns one administrator script for creation and
+authorization. Existing non-empty namespaces are skipped, so an expansion may add
+fewer than ten. The pool has no hard limit. When the available count falls below
+`LENS_DEPLOY_NAMESPACE_LOW_WATERMARK` (default 3) Lens warns before the pool is
+exhausted, and it warns when the pool holds more than 100 namespaces.
+
+#### Pool authorization
+
+Pool access is evaluated with SSAR. The per-namespace deployment Role includes
+the Lease verbs and the deployment, model-service, Router RBAC, and storage
+permissions; the EPP `system:auth-delegator` binding is part of "may deploy".
+RoleBindings are created only when absent so a hand-made binding with extra
+subjects is never clobbered. The pool is initialised by the admin script together
+with the cluster setup; a non-admin registration reports
+`namespace-pool.admin` until the pool has at least one available namespace.
+
+The pool is used by every deployment entry point: the UI, evaluation
+"deploy then test", agentic, MCP/assistant tools, and model services. There is no
+per-cluster namespace prefix and `LLM_D_BENCH_NAMESPACE_PREFIX` is removed.
+
+### Deployment and cluster deletion
+
+Deleting a deployment cleans only its own resources, keeps the namespace and its
+RBAC, deletes the claim Lease immediately, and re-checks emptiness. A namespace
+still holding foreign resources or a model-service reference becomes
+`unavailable` and is not allocated.
+
+Cluster deletion offers three independent options, all unchecked by default:
+
+1. clean deployment resources in pool namespaces (namespaces, RBAC, and markers
+   are kept);
+2. delete the lens namespace and every component inside it;
+3. delete cluster-scoped CRDs only when Lens can prove it created them (a CRD
+   that already existed at detection time is never deleted).
+
+`GET /clusters/{id}/deletion-preview` returns the operations, `notDeleted`
+reasons, CRD candidates and `crdsNotDeleted` reasons, the model services that lose
+this cluster's providers, and warnings for risky combinations (keeping
+deployments while deleting the lens namespace or the CRDs, and the
+`lens_namespace_preexisting` / `lens_namespace_protected` cases). Pool namespaces
+are never deleted by any option. Model-service membership rows for this cluster
+are removed, and the Envoy AI Gateway per-Gateway filter Secret is deleted only
+when it is unowned. Cleanup that the stored kubeconfig cannot perform produces one
+idempotent administrator script whose marker is verified before the record is
+removed.
+
+### Storage
+
+A standalone Storage volume with no explicit namespace defaults to the cluster's
+lens namespace, not a per-cluster `lens-storage-*` namespace and not the legacy
+`llm-d-bench-storage`. Deleting a volume removes every satellite PVC and PV
+labelled with its `prism.ai/storage-volume-id` across pool namespaces; the
+deployment-reuse path keeps a Bound satellite PVC so a redeploy needs no
+administrator intervention and resets a Released satellite PV before rebinding.
+
+### Environment variables
+
+| Variable | Default | Purpose |
+| --- | --- | --- |
+| `LENS_DEPLOY_NAMESPACE_LEASE_SECONDS` | `1800` | Claim Lease duration from the last renewal |
+| `LENS_DEPLOY_NAMESPACE_LOW_WATERMARK` | `3` | Warn when fewer namespaces are available |
+| `LENS_INSTANCE_ID` | generated and persisted | Identity used in Lease holder names |
+| `LENS_DEPLOY_NAMESPACE_BASELINE_OBJECTS` | empty | Extra `kind/name` baseline objects for emptiness checks |
+
 
 <!-- design-part: bootstrap -->
 

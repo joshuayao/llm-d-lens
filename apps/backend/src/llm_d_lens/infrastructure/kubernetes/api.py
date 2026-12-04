@@ -32,7 +32,7 @@ for _prefix, _namespaced, _names in (
         "/api/v1",
         True,
         "pods services secrets configmaps persistentvolumeclaims events "
-        "serviceaccounts endpoints replicationcontrollers",
+        "serviceaccounts endpoints replicationcontrollers limitranges podtemplates resourcequotas",
     ),
     ("/api/v1", False, "nodes namespaces persistentvolumes"),
     ("/apis/apps/v1", True, "deployments daemonsets statefulsets replicasets"),
@@ -121,6 +121,15 @@ async def resolve_resource(api, resource: str) -> Resource:
         builtin_group = builtin.prefix.split("/")[2] if builtin.prefix.startswith("/apis/") else ""
         if not group or group == builtin_group:
             return builtin
+    if not group:
+        # Core API resources that are not in the static table (for example a
+        # newly served core type) still need to resolve like kubectl does.
+        core_resources = (await request(api, "/api/v1")).get("resources", [])
+        for item in core_resources:
+            plural = item.get("name", "")
+            aliases = [plural, item.get("singularName"), item.get("kind", "").lower(), *item.get("shortNames", [])]
+            if "/" not in plural and name in aliases:
+                return Resource("/api/v1", plural, bool(item.get("namespaced")))
     groups = (await request(api, "/apis")).get("groups", [])
     preferred_versions: list[str] = []
     other_versions: list[str] = []
