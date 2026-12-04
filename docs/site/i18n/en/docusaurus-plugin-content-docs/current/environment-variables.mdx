@@ -103,10 +103,13 @@ These variables configure the standalone `llmd` engine CLI (`apps/lens`, package
 | `LLM_D_BENCH_DEPLOY_RUNTIME_ENABLED` | Enables local deployment resource creation. Set to `false` for a read-only process. | `true` |
 | `LLM_D_ROOT` | Local llm-d checkout containing `guides/`. | `$LENS_CACHE_DIR/llm-d` in local development |
 | `LLM_D_BENCH_KUBECTL_PATH` / `LLM_D_BENCH_HELM_PATH` / `LLM_D_BENCH_DOCKER_PATH` | Optional explicit executable paths for deployment tooling. | discovered from `PATH` |
-| `LLM_D_BENCH_NAMESPACE_PREFIX` | Prefix for namespaces created by the deployment runtime. | `llmd-` |
+| `LENS_DEPLOY_NAMESPACE_LEASE_SECONDS` | Claim Lease duration for a deployment pool namespace, counted from the last renewal. | `1800` |
+| `LENS_DEPLOY_NAMESPACE_LOW_WATERMARK` | Warn when fewer deployment pool namespaces than this are available. | `3` |
+| `LENS_INSTANCE_ID` | Stable identity of this Lens installation, written into pool Lease holder names. When unset Lens generates one and persists it under its data directory. | generated |
+| `LENS_DEPLOY_NAMESPACE_BASELINE_OBJECTS` | Comma-separated `kind/name` entries that do not make a pool namespace non-empty (for other mesh or policy controllers). | unset |
 | `LLM_D_BENCH_READINESS_TIMEOUT_SECONDS` / `LLM_D_BENCH_KUBECTL_TIMEOUT_SECONDS` | Deployment readiness and command timeouts. | `900` / `300` |
 | `LLM_D_BENCH_RETAIN_NAMESPACE_ON_FAILURE` | Retains failed deployment namespaces for troubleshooting. | `true` |
-| `LENS_IMAGE_PULLER_IMAGE` | Container image used by the `lens-image-puller` DaemonSet (`lens-images` namespace) to pre-pull runtime and router images onto cluster nodes via `nsenter`/`crictl`. | `busybox:1.36` |
+| `LENS_IMAGE_PULLER_IMAGE` | Container image used by the `lens-image-puller` DaemonSet (in the cluster's Lens namespace) to pre-pull runtime and router images onto cluster nodes via `nsenter`/`crictl`. | `busybox:1.36` |
 | `LENS_KUBECONFIG_EGRESS_ALLOWLIST` | Comma-separated hostnames or CIDRs permitted for kubeconfig API server connections in addition to the default egress policy (can allow loopback/link-local for local development, never cloud metadata endpoints). | unset |
 | `PRISM_MODEL_API_PUBLIC_HOST` | *(Legacy; unused in the current backend)* Passed through by `hack/lens-local.sh` for legacy port-forward listeners. | `""` |
 | `HTTP_PROXY` / `HTTPS_PROXY` / `NO_PROXY` | Standard proxy variables; the backend always adds each cluster's own API server host to `NO_PROXY` regardless of what's inherited, to avoid tunneling cluster-local traffic through an outbound proxy. | `HTTP_PROXY`: `""`<br />`HTTPS_PROXY`: `""`<br />`NO_PROXY`: `""` |

@@ -42,16 +42,35 @@ script, not a credential you install in Lens.
 
 The clearest setup uses an edit kubeconfig that can run normal namespaced
 operations. Some cluster-scoped operations may need an orchestration administrator. Lens shows
-those as a separate handoff instead of asking for broader credentials. When using a namespace-scoped `edit` ServiceAccount kubeconfig, Lens automatically
-aligns default `create-secret` HF token and handoff namespaces onto the edit
-kubeconfig's writable namespace (never overwriting explicit custom namespaces or
-existing secrets), so you do not have to change namespaces manually. For cluster-scoped
-or cross-namespace storage volumes, Lens defaults new PVCs to a dedicated
-`lens-storage-<cluster-id>` namespace (in `create` mode, e.g. `lens-storage-283db094`);
-for Non-Admin users, the Orchestration administrator bootstrap script automatically
-creates a per-namespace `Role` and `RoleBinding` (`lens-storage-operator`) so the
-kubeconfig can manage PVCs and model-cache Jobs in that namespace without manual
-RBAC setup.
+those as a separate handoff instead of asking for broader credentials.
+
+All namespaced Lens components install in one namespace per cluster, chosen in
+the wizard (**Lens namespace**, default `lens-system-<short cluster id>`, for
+example `lens-system-283db094`). That includes the Gateway provider, the shared
+Gateway and authentication resources, IPP, LWS, accelerator drivers and
+exporters, the monitoring stack, the HF token Secret, storage PVCs and
+model-cache Jobs, and the image pre-pull DaemonSet. New storage volumes without
+an explicit namespace default to this namespace. For Non-Admin users, the
+Orchestration administrator bootstrap script creates the per-namespace
+`Role` and `RoleBinding` (`lens-storage-operator` for storage, plus the
+`lens-namespace-operator` permissions) so the kubeconfig can manage them without
+manual RBAC setup.
+
+The Lens namespace must be a DNS-1123 label of at most 63 characters. It cannot
+be a protected cluster namespace (`default`, `kube-system`, `kube-public`,
+`kube-node-lease`, `istio-system`, `envoy-gateway-system`,
+`envoy-ai-gateway-system`, or `agentgateway-system`) unless it is the
+kubeconfig's own namespace, and it cannot use the reserved `lens-deploy-` pool
+prefix. Once the cluster is finalized, its execution has started, or its
+operation ledger is non-empty, the namespace is immutable: **Edit cluster** and
+saving a plan return `409 lens_namespace_immutable`, and the API reports
+`lensNamespaceImmutable`. In the wizard, the Step 1 field is disabled with an
+explanation once immutable; later steps show the namespace read-only, except the
+HF token step, which shows an existing external Secret's explicit namespace.
+
+Deployments do not create their own namespaces. Lens locks one namespace from
+the cluster's deployment namespace pool (`lens-deploy-01` … `lens-deploy-NN`)
+while you configure the deployment; see [Deployment namespaces](#deployment-namespaces).
 
 ### Configure the plan
 
@@ -61,18 +80,25 @@ anything on the target cluster. **Review** shows the saved plan preview
 
 Inside the **llm-d stack** step, you can optionally override the **vLLM image** (`vllmImage`) with a custom OCI container image reference (requiring a `:tag` or `@sha256:` digest). When left empty, the default comes from the selected hardware profile (`runtime_image`). Image pre-pull (both direct admin execution and Orchestration administrator scripts) and model deployments use this cluster image, with per-deployment explicit overrides taking highest precedence, followed by the cluster `vllmImage`, and then the hardware profile default.
 
-Also inside the **llm-d stack** step, **Monitoring** is mandatory and supports two modes:
+Also inside the **llm-d stack** step, **Monitoring** is mandatory and Lens-managed:
 
-- **`managed` (default)**: Installs `kube-prometheus-stack` (Prometheus, Grafana,
+- Lens installs `kube-prometheus-stack` (Prometheus, Grafana,
   `kube-state-metrics`, `node-exporter`, Alertmanager, and Monitoring CRDs),
   `llm-d` Grafana dashboards, cluster-wide `llm-d-prism-metrics-reader` RBAC,
   and co-installs the selected accelerator exporters (profile-driven, such as
-  NVIDIA DCGM Exporter or Intel XPU Manager). You can configure the Monitoring
-  namespace (default `lens-monitoring-<cluster-id>`, e.g. `lens-monitoring-283db094`), optional Prometheus and Grafana
-  NodePorts (`30000`–`32767`), and an optional Monitoring host/IP.
-- **`existing`**: Connects to an existing Prometheus instance (`prometheusUrl`
-  required, `grafanaUrl` optional, Monitoring namespace, and a toggle to install
-  missing accelerator exporters and `llm-d-prism-metrics-reader` RBAC).
+  NVIDIA DCGM Exporter or Intel XPU Manager) in the cluster's lens namespace.
+- You can configure optional Prometheus and Grafana NodePorts (`30000`–`32767`)
+  and an optional Monitoring host/IP. Lens discovers and persists the endpoints
+  after the administrator setup, so there is no external Prometheus mode in the
+  create wizard.
+- A healthy monitoring stack that already exists in the lens namespace is
+  reused; a foreign Prometheus in another namespace is not reused. The
+  Prometheus Operator CRDs may be reused when they already exist.
+- **Component detection** runs before install: a healthy component at the
+  required version is skipped and recorded with its namespace and version; a
+  different version or an unhealthy component blocks registration with an
+  actionable error; a component Lens cannot inspect is detected again by the
+  administrator script.
 
 Choose **Preflight** to open the **Execute** step
 and evaluate the plan against the edit kubeconfig, splitting it into:
@@ -209,7 +235,7 @@ Bootstrap changes the target machines. Check their addresses and roles before st
 ## Edit a cluster
 
 1. Select the cluster, then click **Edit cluster**.
-2. Change its name, description, proxy, **HF_TOKEN secret**, **vLLM image** (`vllmImage`, or reset it to empty to use the selected hardware profile's `runtime_image` default), model-gateway settings, or monitoring settings (**Monitoring mode**: `Managed` vs `Existing`, and in `Existing` mode, external **Prometheus URL** and optional **Grafana URL**; in `Managed` mode, endpoints and NodePorts are discovered automatically and displayed read-only).
+2. Change its name, description, proxy, **HF_TOKEN secret**, **vLLM image** (`vllmImage`, or reset it to empty to use the selected hardware profile's `runtime_image` default), model-gateway settings, or monitoring settings. Managed monitoring endpoints and NodePorts are discovered automatically and displayed read-only; the Lens namespace itself is fixed for the registration.
 3. Click **Save changes** and check that the updated values appear.
 
 Component versions are supplied by the Lens release and are not editable here.
@@ -310,19 +336,69 @@ or not configured, the overview banner provides role- and mode-appropriate guida
 **Cordon stops new pods from being scheduled; it does not stop or move existing pods.**
 Plan any required workload shutdown or migration separately.
 
+## Deployment namespaces
+
+Deployments run in a pool of fixed namespaces (`lens-deploy-01` …
+`lens-deploy-NN`, initially 20). Lens claims the first free namespace when you
+start configuring a deployment; the page renews the claim every five minutes
+while it is open, and releases it immediately when you cancel or delete the
+deployment. If Lens loses the claim, it allocates another namespace and asks you
+to review the changed plan again.
+
+A pool namespace is reusable only when it is empty. Lens ignores objects that
+Kubernetes, OpenShift, Istio, or Lens itself inject (the `default`
+ServiceAccount and its token, `kube-root-ca.crt`, Istio CA ConfigMaps, Lens
+RBAC/marker/Lease, and a Bound satellite PVC of a ready storage volume). When no
+namespace is available, Lens expands the pool by ten; an administrator script
+appears when the kubeconfig cannot create namespaces. Lens warns when fewer than
+three namespaces are available (configurable) and when the pool holds more than
+100. Namespaces are never deleted: deleting a deployment keeps its namespace,
+RBAC, and marker.
+
+## Component detection before install
+
+Before creating the cluster, Lens searches for each component by its signature
+across namespaces. A healthy component at the required version is skipped and
+recorded with its namespace and version. A different version or an unhealthy
+component blocks the registration with a message naming the current and required
+versions; Lens never upgrades an existing component. A component Lens cannot
+inspect is passed to the administrator script, which detects first and installs
+only when the component is absent, then records each result in its completion
+marker.
+
 ## Delete a cluster registration
 
 1. Open the cluster's **Actions → Delete cluster**.
-2. Check the cluster name and the deletion warning.
-3. Click **Delete**.
-   - If your kubeconfig has permission to delete all Lens-owned resources, Lens removes them and deletes the registration immediately.
+2. Choose any of the three independent cleanup options (all unchecked by
+   default): clean deployment resources in pool namespaces, delete the lens
+   namespace and its components, and delete the cluster-scoped CRDs Lens can
+   prove it created. Keeping deployments while deleting the lens namespace or
+   the CRDs is warned about because those deployments stop working.
+3. Review the preview: the deployments and namespaces option 1 would clean, the
+   lens namespace option 2 would delete, the CRDs Lens would delete and the CRDs
+   it keeps (with reasons), and the model services that lose this cluster's
+   providers.
+4. Click **Delete**.
+   - If your kubeconfig has permission to delete all selected resources, Lens removes them and deletes the registration immediately.
    - If your namespace-scoped `edit` kubeconfig cannot delete cluster-scoped or cross-namespace resources (or the cluster is unreachable), the modal switches to **Orchestration administrator cleanup required** (or **Cluster unreachable** when offline).
-4. When **Orchestration administrator cleanup required** or **Cluster unreachable** appears:
+5. When **Orchestration administrator cleanup required** or **Cluster unreachable** appears:
    - Copy or download the idempotent cleanup script and send it to an orchestration administrator to run.
    - Once the orchestration administrator runs the script, click **Re-check & Delete** (or **Retry & Delete** when unreachable) to verify the completion marker and remove the registration.
    - If the completion marker cannot be verified automatically (`unconfirmed`) or the cluster is unreachable, check the explicit confirmation box and click **Confirm & Delete Record** to remove the registration from Lens.
 
-Lens never deletes `existing-secret:*` secrets, existing or shared namespaces (including `existing`-mode Gateway or secret namespaces), bare `lens-storage`, bare `lens-monitoring`, or legacy `llm-d-bench-storage` namespaces, or protected system namespaces (`default`, `kube-system`, `kube-public`, `kube-node-lease`, `istio-system`, `envoy-gateway-system`, `envoy-ai-gateway-system`, `agentgateway-system`). Cluster-owned `lens-storage-<cluster-id>` and `lens-monitoring-<cluster-id>` namespaces created by Lens (when not shared with another cluster) are deletable during cleanup. When deleting a cluster with `managed` monitoring, Lens cleans up managed monitoring and accelerator exporter resources (using the two-phase orchestration administrator cleanup flow if needed, while preserving resources shared with another cluster on the same Kubernetes API server). In `existing` monitoring mode, Lens never deletes monitoring resources. For a cluster you are still registering, any storage volume created during the wizard is removed together with its PVC and PV, while model files on NFS or hostPath are kept. A fully registered cluster that still has deployments or storage volumes cannot be deleted until you delete those resources first.
+A `lens_namespace_preexisting` warning means Lens cannot prove it created the
+lens namespace, so selecting option 2 deletes it anyway; a
+`lens_namespace_protected` warning means the namespace is protected and option 2
+will not delete it. Lens deletes only components it installed; components that
+already existed at detection time are kept. Deployment pool namespaces are never
+deleted, model-service member rows for this cluster are removed, and the Envoy
+AI Gateway filter-config Secret is deleted only when it is unowned. For a cluster
+you are still registering, any storage volume created during the wizard is
+removed together with its PVC and PV, while model files on NFS or hostPath are
+kept. A fully registered cluster that still has storage volumes cannot be deleted
+until you delete them first (`409 cluster_has_storage_volumes`). Deployments do
+not block deletion: Lens cleans them when you select **clean deployment
+resources**, or leaves them running with a warning when you do not.
 
 ## Cannot see a cluster?
 

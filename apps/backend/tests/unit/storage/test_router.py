@@ -48,7 +48,7 @@ def _volume(**overrides) -> StorageVolume:
         "status": StorageVolumeStatus.READY,
         "capacity": "100Gi",
         "readOnly": True,
-        "localDisk": LocalDiskSpec(hostPath="/data/models"),
+        "localDisk": LocalDiskSpec(hostPath="/data/models", namespace="llm-d-bench-storage"),
         "pvcName": "prism-storage-abc",
     }
     defaults.update(overrides)
@@ -97,6 +97,16 @@ async def test_get_volume_returns_payload(service):
     payload = await storage_router.get_volume(volume.id)
     assert payload["id"] == volume.id
     assert payload["inUseCount"] == 0
+
+
+@pytest.mark.asyncio
+async def test_get_volume_payload_includes_resolved_storage_namespace(service):
+    volume = _volume(localDisk=LocalDiskSpec(hostPath="/data/models"))
+    service._store.create(volume)
+
+    payload = await storage_router.get_volume(volume.id)
+
+    assert payload["namespace"] == "lens-system-cluster-1"
 
 
 @pytest.mark.asyncio
@@ -776,7 +786,7 @@ async def test_preflight_create_checks_conflicts_and_renders_handoff_script(serv
     assert result["volumeId"] == "storage-handoff1"
     assert result["pvcName"] == "prism-storage-storage-handoff1"
     assert result["pvName"] == "prism-storage-storage-handoff1"
-    assert result["namespace"] == "llm-d-bench-storage"
+    assert result["namespace"] == "lens-system-cluster-1"
     assert result["scriptFilename"] == "lens-storage-setup-storage-handoff1.sh"
     assert "storage-handoff1" in result["script"]
     assert "Orchestration administrator" in result["instructions"]
@@ -1098,6 +1108,53 @@ async def test_verify_create_does_not_overwrite_existing_owner_and_redacts_error
 
 
 @pytest.mark.asyncio
+async def test_preflight_create_renders_rbac_when_only_the_model_cache_secret_is_missing(service, monkeypatch):
+    async def only_secret_missing(_cid, _volume):
+        return (
+            False,
+            [
+                StoragePermissionRule(
+                    verb="create",
+                    apiGroup="",
+                    resource="secrets",
+                    scope="namespace",
+                    namespace="lens-system-cluster-1",
+                )
+            ],
+            [],
+        )
+
+    async def fake_subject(_cid):
+        return {
+            "kind": "ServiceAccount",
+            "name": "runner",
+            "namespace": "team-inference",
+            "subject": "system:serviceaccount:team-inference:runner",
+            "source": "self_subject_review",
+            "overrideRequired": False,
+        }
+
+    monkeypatch.setattr(storage_router, "check_create_volume_permissions", only_secret_missing)
+    monkeypatch.setattr(storage_router, "detect_kubeconfig_subject", fake_subject)
+    request = StorageVolumeCreateRequest(
+        clusterId="cluster-1",
+        volumeId="storage-secret-only",
+        name="secret-only",
+        kind=StorageVolumeKind.LOCAL_DISK,
+        capacity="100Gi",
+        readOnly=True,
+        localDisk=LocalDiskSpec(hostPath="/data/models"),
+    )
+
+    result = await storage_router.preflight_storage_volume_create(request)
+
+    assert result["allowed"] is False
+    assert "PV-only" not in result["script"]
+    assert '"kind": "Role"' in result["script"]
+    assert '"kind": "RoleBinding"' in result["script"]
+
+
+@pytest.mark.asyncio
 async def test_preflight_create_no_auto_align_and_rbac_bootstrap_modes(service, monkeypatch):
     monkeypatch.setattr(storage_service, "cluster_kubeconfig_namespace", lambda _cid: "team-inference")
 
@@ -1165,22 +1222,31 @@ async def test_preflight_create_no_auto_align_and_rbac_bootstrap_modes(service, 
 
     monkeypatch.setattr(storage_router, "detect_kubeconfig_subject", fake_detect_subject)
 
-    # 1. Omitted namespace does NOT auto-align to kubeconfigNamespace; stays legacy llm-d-bench-storage
-    legacy_req = StorageVolumeCreateRequest(
+    # 1. Omitted namespace resolves to the cluster's unified lens namespace,
+    # not the kubeconfig hint or a legacy fixed storage namespace.
+    default_req = StorageVolumeCreateRequest(
         clusterId="cluster-1",
-        volumeId="storage-legacy1",
-        name="legacy-vol",
+        volumeId="storage-default1",
+        name="default-vol",
         kind=StorageVolumeKind.LOCAL_DISK,
         capacity="100Gi",
         readOnly=True,
         localDisk=LocalDiskSpec(hostPath="/data/models"),
     )
-    legacy_resp = await storage_router.preflight_storage_volume_create(legacy_req)
+    legacy_resp = await storage_router.preflight_storage_volume_create(default_req)
     assert legacy_resp["allowed"] is False
-    assert legacy_resp["namespace"] == "llm-d-bench-storage"
+    assert legacy_resp["namespace"] == "lens-system-cluster-1"
     assert "team-inference" not in legacy_resp["namespace"]
+    assert "llm-d-bench-storage" not in legacy_resp["namespace"]
     assert '"kind": "Role"' in legacy_resp["script"]
     assert '"kind": "RoleBinding"' in legacy_resp["script"]
+    from llm_d_lens.cluster.evaluator import (  # noqa: PLC0415 - test-only import
+        LENS_NAMESPACE_OPERATOR_ROLE_NAME,
+        STORAGE_OPERATOR_ROLE_NAME,
+    )
+
+    assert STORAGE_OPERATOR_ROLE_NAME in legacy_resp["script"]
+    assert LENS_NAMESPACE_OPERATOR_ROLE_NAME not in legacy_resp["script"]
     assert legacy_resp["warnings"] == []
 
     # 2. Managed lens-storage-<shortUUID> namespace with ServiceAccount subject renders full script + RBAC
@@ -1204,10 +1270,14 @@ async def test_preflight_create_no_auto_align_and_rbac_bootstrap_modes(service, 
     parsed = json.loads(heredoc)
     assert [item["kind"] for item in parsed["items"]] == [
         "Role",
-        "RoleBinding",
         "PersistentVolume",
         "PersistentVolumeClaim",
     ]
+    binding_heredoc = (
+        managed_resp["script"].split("<<'LENS_STORAGE_RBAC_EOF'\n", 1)[1].split("\nLENS_STORAGE_RBAC_EOF", 1)[0]
+    )
+    parsed_binding = json.loads(binding_heredoc)
+    assert [item["kind"] for item in parsed_binding["items"]] == ["RoleBinding"]
     assert managed_resp["warnings"] == []
 
     # 3. User subject renders Role + User RoleBinding; unknown subject appends warning + Role without RoleBinding
@@ -1223,7 +1293,15 @@ async def test_preflight_create_no_auto_align_and_rbac_bootstrap_modes(service, 
     parsed_user = json.loads(
         user_resp["script"].split("<<'LENS_STORAGE_EOF'\n", 1)[1].split("\nLENS_STORAGE_EOF", 1)[0]
     )
-    assert parsed_user["items"][1]["subjects"] == [
+    assert [item["kind"] for item in parsed_user["items"]] == [
+        "Role",
+        "PersistentVolume",
+        "PersistentVolumeClaim",
+    ]
+    user_binding = json.loads(
+        user_resp["script"].split("<<'LENS_STORAGE_RBAC_EOF'\n", 1)[1].split("\nLENS_STORAGE_RBAC_EOF", 1)[0]
+    )
+    assert user_binding["items"][0]["subjects"] == [
         {"kind": "User", "name": "dev-user", "apiGroup": "rbac.authorization.k8s.io"}
     ]
     assert user_resp["warnings"] == []

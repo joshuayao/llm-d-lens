@@ -19,6 +19,10 @@ def utcnow() -> datetime:
     return datetime.now(UTC)
 
 
+class DeploymentCleanupNotAttemptedError(ValueError):
+    """Cleanup refused before touching resources (ownership or verification failed)."""
+
+
 class DeploymentStatus(StrEnum):
     DRAFT = "draft"
     VALIDATED = "validated"
@@ -225,6 +229,30 @@ class DeploymentPreparedPlan(BaseModel):
     created_at: datetime = Field(default_factory=utcnow)
     status: Literal["prepared", "consumed"] = "prepared"
     run_id: str | None = None
+
+
+class PoolNamespaceState(StrEnum):
+    """Cached state of one deployment namespace pool member (the cluster Lease is authoritative)."""
+
+    AVAILABLE = "available"
+    LOCKED = "locked"
+    OCCUPIED = "occupied"
+    PENDING_AUTHORIZATION = "pending_authorization"
+    UNAVAILABLE = "unavailable"
+
+
+class DeploymentPoolNamespace(BaseModel):
+    """Lens database cache of one ``lens-deploy-NN`` namespace for a registered cluster."""
+
+    cluster_id: str
+    namespace: str
+    number: int
+    state: PoolNamespaceState
+    exists: bool = True
+    holder_draft_id: str | None = None
+    owner_user_id: str | None = None
+    detail: str | None = None
+    updated_at: datetime = Field(default_factory=utcnow)
 
 
 class ConfigurationArtifact(BaseModel):

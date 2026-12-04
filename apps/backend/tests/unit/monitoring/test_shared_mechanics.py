@@ -1051,7 +1051,7 @@ async def test_resolve_prometheus_endpoint_stale_url_nodeport_refresh_and_port_f
     assert updated_calls[0][0] == "c-stale-np"
     assert updated_calls[0][1]["prometheusUrl"] == "http://10.20.30.50:31090"
     assert updated_calls[0][1]["prometheusNodePort"] == 31090
-    assert updated_calls[0][1]["namespace"] == "custom-mon"
+    assert updated_calls[0][1]["namespace"] == "lens-system-c-stale-np"
     assert updated_calls[0][1]["mode"] == "managed"
     assert updated_calls[0][1]["grafanaUrl"] == "http://10.20.30.40:30300"
     assert updated_calls[0][2] is False
@@ -1091,7 +1091,7 @@ async def test_resolve_prometheus_endpoint_stale_url_nodeport_refresh_and_port_f
     assert len(updated_calls) == 1
     assert updated_calls[0][1]["prometheusUrl"] is None
     assert updated_calls[0][1]["prometheusNodePort"] is None
-    assert updated_calls[0][1]["namespace"] == "custom-mon"
+    assert updated_calls[0][1]["namespace"] == "lens-system-c-clusterip"
     assert updated_calls[0][1]["mode"] == "managed"
     assert updated_calls[0][1]["grafanaUrl"] == "http://10.20.30.40:30300"
     assert updated_calls[0][2] is False

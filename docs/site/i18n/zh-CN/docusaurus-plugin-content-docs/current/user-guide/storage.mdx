@@ -13,7 +13,7 @@ description: 管理部署所使用的模型缓存和共享存储卷。
 
 1. 打开**存储**，点击 **Storage volumes** 右侧的 **New storage volume**。
 2. 在**新建存储卷**中，选择目标**集群**。
-3. 按下表选择**类型**并填写对应的连接信息以及可选的 **PVC 命名空间**（DNS-1123 标签；对于 **hostPath** 和 **NFS**，Lens 默认使用 `lens-storage-<short-id>`，例如 `lens-storage-283db094`）。
+3. 按下表选择**类型**并填写对应的连接信息以及可选的 **PVC 命名空间**（DNS-1123 标签；对于 **hostPath** 和 **NFS**，Lens 默认使用集群的 Lens 命名空间，例如 `lens-system-283db094`）。
 4. 要存放下载的模型，将 **Purpose（用途）**设为 **Model cache（模型缓存）**，类型选择 **hostPath** 或 **NFS**。
 5. 填写**名称（可选）**和**容量**。名称只需在所选集群内唯一，因此每个集群都可以有自己的 `a100-model-cache`；在同一集群内重复使用某个名称会被拒绝，且不区分大小写。留空则由 Lens 自动生成名称。
 6. 如有需要，开启或关闭**挂载时只读**。
@@ -24,7 +24,7 @@ PersistentVolumeClaim 所需的**编排平台管理员**权限，Lens 会提供
 **编排平台管理员配置脚本**。当您选择已有命名空间且您的 kubeconfig 在该命名空间中
 已拥有 PVC 和 Job 权限时，该脚本为仅 PV（PV-only）模式，仅创建集群级 PersistentVolume；
 点击 **Re-check（重新检查）** 后，Lens 会在该命名空间中创建 PVC、验证绑定，并自动扫描已有模型。
-否则（包括默认的 `lens-storage-<short-id>` 命名空间），完整配置脚本还会为非管理员用户
+否则（包括默认的集群 Lens 命名空间），完整配置脚本还会为非管理员用户
 自动创建该命名空间的 `Role` 和 `RoleBinding`（`lens-storage-operator`），使您的 kubeconfig
 能够在其中管理 PVC 和模型缓存 Job。请让您的**编排平台管理员**在集群上运行完整配置脚本，
 然后点击 **Re-check（重新检查）** 以验证存储卷已就绪并将其注册到 Lens 中。
@@ -83,7 +83,7 @@ PersistentVolumeClaim 所需的**编排平台管理员**权限，Lens 会提供
 当您的 kubeconfig 在目标 PVC 命名空间中拥有 PVC 和 Job 权限时，该脚本为仅 PV（PV-only）模式，
 仅删除集群级 PersistentVolume；请让您的**编排平台管理员**在集群上运行该脚本，
 然后点击 **Re-check & Delete（重新检查并删除）**，由 Lens 在该命名空间中清理模型文件（如已请求）和 PVC 并移除记录。
-如果您删除的是 Lens 自有 `lens-storage-<short-id>` 命名空间中仅剩的存储卷且该命名空间已为空，Lens 也会一并清理该命名空间。
+删除存储卷会移除所有部署池命名空间中带有该卷 ID 标签的 satellite PVC 和 PV；池命名空间本身永远不会被删除。
 如果 Prometheus 不可用导致无法自动确认删除，您可以在运行脚本后使用手动确认回退选项。
 
 ## 模型缓存

@@ -45,6 +45,24 @@ def _cluster_not_ready(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def _lens_operator_allowed(monkeypatch):
+    async def allowed(*_args, **_kwargs):
+        return True
+
+    monkeypatch.setattr(cluster_router, "check_namespace_operator_permissions", allowed)
+
+
+@pytest.fixture(autouse=True)
+def _no_component_detection(monkeypatch):
+    """These tests exercise permission/handoff logic without a live cluster."""
+
+    async def _none(_cluster, _state, **_kwargs):
+        return {}
+
+    monkeypatch.setattr(cluster_router, "_fresh_component_detections", _none)
+
+
+@pytest.fixture(autouse=True)
 def _isolate_draft_hf_token_storage(monkeypatch, tmp_path):
     from llm_d_lens.auth import master_key
     from llm_d_lens.cluster.settings import ClusterSettings
@@ -113,7 +131,7 @@ def _operation_report(
     *,
     status: str = "admin_required",
     user_ids: tuple[str, ...] = (),
-    admin_ids: tuple[str, ...] = ("gateway.manifests",),
+    admin_ids: tuple[str, ...] = ("gateway.namespace", "gateway.manifests"),
     blocked_ids: tuple[str, ...] = (),
     marker: dict | None = None,
 ) -> OperationReport:
@@ -160,7 +178,7 @@ def test_put_plan_round_trips_and_rejects_a_stale_if_match():
     with TestClient(app) as client:
         first = _store_plan(client, cluster)
         assert first["plan"]["gateway"]["provider"] == "gke"
-        assert first["plan"]["planVersion"] == 5
+        assert first["plan"]["planVersion"] == 6
         assert first["plan"]["hfTokenSecret"]["secretName"] == f"hf-token-{cluster.id[:8]}"
         assert first["planHash"]
 
@@ -222,7 +240,7 @@ def test_put_plan_mirrors_legacy_columns():
     reloaded = registry.get_cluster(cluster.id)
     assert reloaded is not None
     assert reloaded.gateway_provider == "gke"
-    assert reloaded.gateway_namespace == registry.gateway_namespace_for(cluster.id, "lens-gateway")
+    assert reloaded.gateway_namespace == registry.get_cluster(cluster.id).lens_namespace
     assert reloaded.gateway_name == "lens-gateway"
     assert reloaded.gateway_public_url == "https://gateway.example.test"
     assert reloaded.gateway_port == 30080
@@ -231,7 +249,7 @@ def test_put_plan_mirrors_legacy_columns():
     assert reloaded.router_version == "v1.0.0"
     assert reloaded.gie_version == "v2.0.0"
     assert reloaded.ipp_version == "v3.0.0"
-    assert reloaded.hf_token_secret_namespace == "lens-gateway"  # noqa: S105 - namespace, not a secret
+    assert reloaded.hf_token_secret_namespace == registry.get_cluster(cluster.id).lens_namespace  # noqa: S105
     assert reloaded.hf_token_secret_name == f"hf-token-{cluster.id[:8]}"
 
 
@@ -248,7 +266,7 @@ def test_put_plan_stores_the_effective_gateway_namespace(monkeypatch):
         remediation = client.post(f"/api/cluster/clusters/{cluster.id}/permission-remediation")
 
     effective = registry.gateway_namespace_for(cluster.id, "lens-gateway")
-    assert effective != "lens-gateway"
+    assert effective == registry.get_cluster(cluster.id).lens_namespace
     assert stored["plan"]["gateway"]["namespace"] == effective
     state = guard.load_plan(cluster.id)
     assert state is not None
@@ -258,7 +276,7 @@ def test_put_plan_stores_the_effective_gateway_namespace(monkeypatch):
     # The remediation script hashes the same effective plan.
     assert remediation.status_code == 200, remediation.text
     assert remediation.json()["planHash"] == stored["planHash"]
-    assert remediation.json()["adminOperations"] == ["gateway.manifests"]
+    assert remediation.json()["adminOperations"] == ["gateway.namespace", "gateway.manifests"]
 
 
 def test_plan_routes_return_plan_missing_without_a_stored_plan():
@@ -423,7 +441,7 @@ def test_permission_remediation_returns_the_admin_operation_script(monkeypatch):
     body = response.json()
     assert body["filename"] == f"lens-admin-operations-{cluster.id[:8]}.sh"
     assert body["planHash"] == stored["planHash"]
-    assert body["adminOperations"] == ["gateway.manifests"]
+    assert body["adminOperations"] == ["gateway.namespace", "gateway.manifests"]
     assert body["marker"] == {
         "namespace": "default",
         "name": f"lens-admin-handoff-{stored['planHash'][:16]}",
@@ -438,7 +456,7 @@ def test_permission_remediation_returns_the_admin_operation_script(monkeypatch):
     events = audit.list(event_type="cluster_permission_remediation_rendered", cluster_id=cluster.id, limit=10)
     assert events
     assert events[0].detail["planHash"] == stored["planHash"]
-    assert events[0].detail["adminOperations"] == ["gateway.manifests"]
+    assert events[0].detail["adminOperations"] == ["gateway.namespace", "gateway.manifests"]
 
 
 def test_permission_remediation_registers_cluster_update_permission():
@@ -599,7 +617,7 @@ def _storage_record(cluster: registry.Cluster, **overrides) -> StorageVolume:
         "capacity": "50Gi",
         "readOnly": False,
         "purposes": [StorageVolumePurpose.MODEL_CACHE],
-        "localDisk": LocalDiskSpec(hostPath="/data/models", namespace=f"lens-storage-{cluster.id}"),
+        "localDisk": LocalDiskSpec(hostPath="/data/models", namespace=f"lens-system-{cluster.id}"),
     }
     values.update(overrides)
     return StorageVolume(**values)
@@ -950,7 +968,7 @@ def test_permission_check_maps_catalog_errors(monkeypatch):
         assert catalog.json()["code"] == "operation_invalid"
 
 
-def _verified_marker(state: dict, admin_ids: tuple[str, ...] = ("gateway.manifests",)) -> dict:
+def _verified_marker(state: dict, admin_ids: tuple[str, ...] = ("gateway.namespace", "gateway.manifests")) -> dict:
     return {
         "namespace": "default",
         "name": f"lens-admin-handoff-{state['planHash'][:16]}",
@@ -976,7 +994,7 @@ def test_admin_handoff_status_downgrades_complete_when_operations_remain(monkeyp
 
     assert response.status_code == 200, response.text
     assert response.json()["status"] == "partial"
-    assert response.json()["remainingOperations"] == ["gateway.manifests"]
+    assert response.json()["remainingOperations"] == ["gateway.namespace", "gateway.manifests"]
 
 
 def test_permission_check_includes_a_reclassified_failed_operation(monkeypatch):
@@ -994,7 +1012,10 @@ def test_permission_check_includes_a_reclassified_failed_operation(monkeypatch):
     assert response.status_code == 200, response.text
     assert response.json()["status"] == "admin_required"
     assert response.json()["userOperations"] == []
-    assert response.json()["adminOperations"] == [{"id": "gateway.manifests", "executor": "admin"}]
+    assert response.json()["adminOperations"] == [
+        {"id": "gateway.namespace", "executor": "admin"},
+        {"id": "gateway.manifests", "executor": "admin"},
+    ]
 
 
 def test_resplit_failed_operation_is_preserved_and_becomes_admin(monkeypatch):
@@ -1004,7 +1025,7 @@ def test_resplit_failed_operation_is_preserved_and_becomes_admin(monkeypatch):
         token = execution.acquire(cluster.id)
         assert execution.mark_operation(cluster.id, token, "inotify.daemonset", "user_done") is True
         assert execution.mark_operation(cluster.id, token, "gateway.manifests", "failed_permission") is True
-        marker = _verified_marker(stored, ("gateway.manifests",))
+        marker = _verified_marker(stored, ("gateway.namespace", "gateway.manifests"))
         _mock_operation_report(
             monkeypatch,
             _operation_report(stored, user_ids=("gateway.manifests",), admin_ids=(), marker=marker),
@@ -1017,10 +1038,11 @@ def test_resplit_failed_operation_is_preserved_and_becomes_admin(monkeypatch):
     assert response.json()["token"] == token
     assert execution.operations(cluster.id) == {
         "inotify.daemonset": "user_done",
+        "gateway.namespace": "admin_done",
         "gateway.manifests": "admin_done",
     }
-    assert status_response.json()["adminOperations"] == ["gateway.manifests"]
-    assert remediation.json()["adminOperations"] == ["gateway.manifests"]
+    assert status_response.json()["adminOperations"] == ["gateway.namespace", "gateway.manifests"]
+    assert remediation.json()["adminOperations"] == ["gateway.namespace", "gateway.manifests"]
 
 
 def test_admin_handoff_status_includes_a_reclassified_failed_operation(monkeypatch):
@@ -1036,8 +1058,8 @@ def test_admin_handoff_status_includes_a_reclassified_failed_operation(monkeypat
         response = client.get(f"/api/cluster/clusters/{cluster.id}/admin-handoff/status")
 
     assert response.status_code == 200, response.text
-    assert response.json()["adminOperations"] == ["gateway.manifests"]
-    assert response.json()["remainingOperations"] == ["gateway.manifests"]
+    assert response.json()["adminOperations"] == ["gateway.namespace", "gateway.manifests"]
+    assert response.json()["remainingOperations"] == ["gateway.namespace", "gateway.manifests"]
 
 
 def test_reclassified_handoff_requires_the_existing_run_token(monkeypatch):
@@ -1047,7 +1069,7 @@ def test_reclassified_handoff_requires_the_existing_run_token(monkeypatch):
         token = execution.acquire(cluster.id)
         assert execution.mark_operation(cluster.id, token, "gateway.manifests", "failed_permission") is True
         assert execution.release(cluster.id, token) is True
-        marker = _verified_marker(stored, ("gateway.manifests",))
+        marker = _verified_marker(stored, ("gateway.namespace", "gateway.manifests"))
         _mock_operation_report(
             monkeypatch,
             _operation_report(stored, user_ids=("gateway.manifests",), admin_ids=(), marker=marker),
@@ -1071,7 +1093,7 @@ def test_permission_remediation_includes_a_reclassified_failed_operation(monkeyp
         response = client.post(f"/api/cluster/clusters/{cluster.id}/permission-remediation")
 
     assert response.status_code == 200, response.text
-    assert response.json()["adminOperations"] == ["gateway.manifests"]
+    assert response.json()["adminOperations"] == ["gateway.namespace", "gateway.manifests"]
     assert "gateway.manifests" in response.json()["script"]
 
 
@@ -1119,9 +1141,12 @@ def test_admin_handoff_verify_returns_token_marks_admin_done_and_is_idempotent(m
         token = first_body["token"]
         assert token
         assert first_body["status"] == "complete"
-        assert first_body["adminOperations"] == ["gateway.manifests"]
+        assert first_body["adminOperations"] == ["gateway.namespace", "gateway.manifests"]
         assert first_body["remainingOperations"] == []
-        assert execution.operations(cluster.id) == {"gateway.manifests": "admin_done"}
+        assert execution.operations(cluster.id) == {
+            "gateway.namespace": "admin_done",
+            "gateway.manifests": "admin_done",
+        }
         assert execution.state(cluster.id)["token"] == token
 
         # A user operation reuses the token; a second verify must not acquire
@@ -1133,6 +1158,7 @@ def test_admin_handoff_verify_returns_token_marks_admin_done_and_is_idempotent(m
     assert second.json()["token"] == token
     assert execution.state(cluster.id)["token"] == token
     assert execution.operations(cluster.id) == {
+        "gateway.namespace": "admin_done",
         "gateway.manifests": "admin_done",
         "inotify.daemonset": "user_done",
     }
@@ -1166,7 +1192,7 @@ def test_admin_handoff_verify_rejects_incomplete_stale_and_unconfirmed_markers(m
             response = client.post(f"/api/cluster/clusters/{cluster.id}/admin-handoff/verify")
             assert response.status_code == 409, response.text
             assert response.json()["code"] == code
-            assert response.json()["remainingOperations"] == ["gateway.manifests"]
+            assert response.json()["remainingOperations"] == ["gateway.namespace", "gateway.manifests"]
             assert execution.state(cluster.id)["token"] is None
             assert execution.operations(cluster.id) == {}
 
@@ -1250,6 +1276,88 @@ def test_admin_handoff_verify_and_status_bypass_a_cached_missing_marker(monkeypa
     assert set(execution.operations(cluster.id)) == set(admin_ids)
 
 
+def test_permission_check_treats_verified_admin_done_operations_as_completed(monkeypatch):
+    cluster = _cluster("handoff-completed-check")
+    allowed_namespace = ""
+
+    class _SplitRunner(_MarkerRunner):
+        async def run(self, argv, *, input=None, timeout=None, env=None, **_kwargs):  # noqa: A002
+            if tuple(argv[:3]) == ("kubectl", "get", "configmap"):
+                return CommandResult(tuple(argv), 0, json.dumps({"data": self.marker}), "")
+            body = json.loads(input)
+            answered = []
+            for item in body["items"]:
+                attributes = (item.get("spec") or {}).get("resourceAttributes") or {}
+                allowed = attributes.get("resource") == "secrets" and attributes.get("namespace") == allowed_namespace
+                answered.append(
+                    {
+                        "apiVersion": "authorization.k8s.io/v1",
+                        "kind": "SelfSubjectAccessReview",
+                        "spec": item["spec"],
+                        "status": {"allowed": allowed},
+                    }
+                )
+            return CommandResult(
+                tuple(argv), 0, json.dumps({"apiVersion": "v1", "kind": "List", "items": answered}), ""
+            )
+
+    runner = _SplitRunner()
+    monkeypatch.setattr("llm_d_lens.cluster.evaluator._default_runner", lambda _cluster_id: runner)
+    monkeypatch.setattr("llm_d_lens.cluster.evaluator.validate_stored_cluster_egress", lambda _cluster_id: None)
+
+    with TestClient(app) as client:
+        stored = _store_plan(client, cluster)
+        allowed_namespace = stored["plan"]["lensNamespace"]
+        before = client.post(f"/api/cluster/clusters/{cluster.id}/permission-check")
+        assert before.status_code == 200, before.text
+        before_body = before.json()
+        admin_ids = [entry["id"] for entry in before_body["adminOperations"]]
+        assert admin_ids
+        assert "cache.hf-secret" in {entry["id"] for entry in before_body["userOperations"]}
+
+        runner.marker = {
+            "planHash": stored["planHash"],
+            "status": "complete",
+            "operations": ",".join(admin_ids),
+        }
+        # The verified marker alone is not enough: the run must have recorded
+        # admin_done before the operations count as completed.
+        before_verify = client.post(f"/api/cluster/clusters/{cluster.id}/permission-check")
+        assert before_verify.status_code == 200, before_verify.text
+        assert before_verify.json()["marker"]["verified"] is True
+        assert before_verify.json()["status"] == "admin_required"
+
+        verified = client.post(f"/api/cluster/clusters/{cluster.id}/admin-handoff/verify")
+        assert verified.status_code == 200, verified.text
+        assert execution.release(cluster.id, verified.json()["token"]) is True
+
+        after = client.post(f"/api/cluster/clusters/{cluster.id}/permission-check")
+        assert after.status_code == 200, after.text
+        after_body = after.json()
+        assert after_body["status"] == "ready"
+        assert after_body["sufficient"] is True
+        assert after_body["adminOperations"] == []
+        assert "cache.hf-secret" in {entry["id"] for entry in after_body["userOperations"]}
+        assert all(rule.get("operationId") not in admin_ids for rule in after_body["missing"])
+
+        # A changed plan hash no longer matches the old verified marker, so the
+        # administrator operations become required again.
+        updated = client.put(
+            f"/api/cluster/clusters/{cluster.id}/plan",
+            json=_plan_data(spec={"replicas": 2}),
+            headers={"If-Match": stored["planHash"]},
+        )
+        assert updated.status_code == 200, updated.text
+        assert updated.json()["planHash"] != stored["planHash"]
+        again = client.post(f"/api/cluster/clusters/{cluster.id}/permission-check")
+        assert again.status_code == 200, again.text
+        again_body = again.json()
+        assert again_body["marker"]["status"] == "stale"
+        assert again_body["status"] == "admin_required"
+        assert again_body["sufficient"] is False
+        assert {entry["id"] for entry in again_body["adminOperations"]} == set(admin_ids)
+
+
 def test_verify_reacquires_after_release_and_complete_and_rewrites_admin_done(monkeypatch):
     cluster = _cluster("handoff-reacquire-cluster")
 
@@ -1263,7 +1371,10 @@ def test_verify_reacquires_after_release_and_complete_and_rewrites_admin_done(mo
         second = client.post(f"/api/cluster/clusters/{cluster.id}/admin-handoff/verify")
         second_token = second.json()["token"]
         assert second_token != first_token
-        assert execution.operations(cluster.id) == {"gateway.manifests": "admin_done"}
+        assert execution.operations(cluster.id) == {
+            "gateway.namespace": "admin_done",
+            "gateway.manifests": "admin_done",
+        }
 
         assert execution.complete(cluster.id, second_token) is True
         third = client.post(f"/api/cluster/clusters/{cluster.id}/admin-handoff/verify")
@@ -1271,7 +1382,7 @@ def test_verify_reacquires_after_release_and_complete_and_rewrites_admin_done(mo
     assert third.status_code == 200, third.text
     third_token = third.json()["token"]
     assert third_token != second_token
-    assert execution.operations(cluster.id) == {"gateway.manifests": "admin_done"}
+    assert execution.operations(cluster.id) == {"gateway.namespace": "admin_done", "gateway.manifests": "admin_done"}
 
 
 def test_verify_takes_over_a_stale_token_and_rewrites_admin_done(monkeypatch):
@@ -1289,7 +1400,7 @@ def test_verify_takes_over_a_stale_token_and_rewrites_admin_done(monkeypatch):
     new_token = response.json()["token"]
     assert new_token != old_token
     assert execution.state(cluster.id)["token"] == new_token
-    assert execution.operations(cluster.id) == {"gateway.manifests": "admin_done"}
+    assert execution.operations(cluster.id) == {"gateway.namespace": "admin_done", "gateway.manifests": "admin_done"}
 
 
 def test_verify_releases_token_when_mark_operations_raises(monkeypatch):
@@ -1325,7 +1436,7 @@ def test_verify_keeps_the_token_and_ledger_when_audit_fails(monkeypatch):
     token = response.json()["token"]
     assert token
     assert execution.state(cluster.id)["token"] == token
-    assert execution.operations(cluster.id) == {"gateway.manifests": "admin_done"}
+    assert execution.operations(cluster.id) == {"gateway.namespace": "admin_done", "gateway.manifests": "admin_done"}
 
 
 def test_verify_treats_an_unknown_marker_as_unconfirmed(monkeypatch):
@@ -1415,7 +1526,7 @@ def test_put_plan_defaults_handoff_namespace_from_existing_secret_or_kubeconfig_
             client,
             plain_cluster,
             hfTokenSecret={
-                "tokenSource": "create-secret",
+                "tokenSource": "existing-secret:shared-hf-token",
                 "secretNamespace": "team-existing",
                 "secretNamespaceMode": "existing",
             },
@@ -1920,456 +2031,6 @@ class _NamespaceScopedRunner:
         return CommandResult(tuple(argv), 0, json.dumps({"apiVersion": "v1", "kind": "List", "items": answered}), "")
 
 
-def test_put_plan_auto_aligns_default_create_secret_and_handoff_preserving_draft_token(monkeypatch):
-    cluster = registry.create_cluster(
-        "put-auto-align",
-        "",
-        _kubeconfig_with_namespace("team-edit"),
-        draft=True,
-    )
-    monkeypatch.setattr("llm_d_lens.cluster.evaluator.validate_stored_cluster_egress", lambda _cid: None)
-    monkeypatch.setattr(
-        "llm_d_lens.cluster.evaluator._default_runner",
-        lambda _cid: _NamespaceScopedRunner(writable_ns="team-edit"),
-    )
-
-    with TestClient(app) as client:
-        assert (
-            client.put(
-                f"/api/cluster/clusters/{cluster.id}/draft-hf-token",
-                json={"token": "hf_keep_me_123"},
-            ).status_code
-            == 204
-        )
-
-        # 1. Empty secretNamespace ("") + default handoff aligns onto writable kubeconfig_ns.
-        res_empty = _store_plan(
-            client,
-            cluster,
-            hfTokenSecret={"tokenSource": "create-secret", "secretNamespace": ""},
-        )
-        assert res_empty["plan"]["hfTokenSecret"]["secretNamespace"] == "team-edit"
-        assert res_empty["plan"]["hfTokenSecret"]["secretNamespaceMode"] == "existing"
-        assert res_empty["plan"]["handoff"]["namespace"] == "team-edit"
-        reloaded = registry.get_cluster(cluster.id)
-        assert reloaded is not None
-        assert reloaded.hf_token_secret_namespace == "team-edit"  # noqa: S105 - namespace, not a secret
-        assert client.get(f"/api/cluster/clusters/{cluster.id}").json()["draftHfTokenSaved"] is True
-
-        # 2. Default "llm-d-bench-storage" + generated handoff aligns, preserving custom handoff when set.
-        res_default = _store_plan(
-            client,
-            cluster,
-            hfTokenSecret={
-                "tokenSource": "create-secret",
-                "secretNamespace": "llm-d-bench-storage",
-                "secretNamespaceMode": "create",
-            },
-            handoff={"namespace": f"llm-d-bench-storage-{cluster.id}"},
-        )
-        assert res_default["plan"]["hfTokenSecret"]["secretNamespace"] == "team-edit"
-        assert res_default["plan"]["hfTokenSecret"]["secretNamespaceMode"] == "existing"
-        assert res_default["plan"]["handoff"]["namespace"] == "team-edit"
-
-        # 3. Generated "llm-d-bench-storage-<id>" aligns, but explicit custom handoff.namespace is preserved.
-        res_custom_handoff = _store_plan(
-            client,
-            cluster,
-            hfTokenSecret={
-                "tokenSource": "create-secret",
-                "secretNamespace": f"llm-d-bench-storage-{cluster.id}",
-                "secretNamespaceMode": "create",
-            },
-            handoff={"namespace": "custom-handoff"},
-        )
-        assert res_custom_handoff["plan"]["hfTokenSecret"]["secretNamespace"] == "team-edit"
-        assert res_custom_handoff["plan"]["handoff"]["namespace"] == "custom-handoff"
-
-
-def test_put_plan_auto_align_respects_exclusions_ssar_denials_invalid_ns_and_offline(monkeypatch):
-    cluster = registry.create_cluster(
-        "put-no-align",
-        "",
-        _kubeconfig_with_namespace("team-edit"),
-        draft=True,
-    )
-    monkeypatch.setattr("llm_d_lens.cluster.evaluator.validate_stored_cluster_egress", lambda _cid: None)
-    monkeypatch.setattr(
-        "llm_d_lens.cluster.evaluator._default_runner",
-        lambda _cid: _NamespaceScopedRunner(writable_ns="team-edit"),
-    )
-
-    with TestClient(app) as client:
-        # 1. Custom secretNamespace is never overwritten.
-        custom = _store_plan(
-            client,
-            cluster,
-            hfTokenSecret={
-                "tokenSource": "create-secret",
-                "secretNamespace": "my-custom-ns",
-                "secretNamespaceMode": "create",
-            },
-        )
-        assert custom["plan"]["hfTokenSecret"]["secretNamespace"] == "my-custom-ns"
-        assert custom["plan"]["hfTokenSecret"]["secretNamespaceMode"] == "create"
-
-        # 2. existing-secret:* is never overwritten; empty secretNamespace on existing-secret still returns 400.
-        existing = _store_plan(
-            client,
-            cluster,
-            hfTokenSecret={
-                "tokenSource": "existing-secret:team-hf",
-                "secretNamespace": "llm-d-bench-storage",
-            },
-        )
-        assert existing["plan"]["hfTokenSecret"]["secretNamespace"] == "llm-d-bench-storage"
-        bad_existing = client.put(
-            f"/api/cluster/clusters/{cluster.id}/plan",
-            json=_plan_data(hfTokenSecret={"tokenSource": "existing-secret:team-hf", "secretNamespace": ""}),
-        )
-        assert bad_existing.status_code == 400, bad_existing.text
-        assert bad_existing.json()["code"] == "plan_invalid"
-
-        # Whitespace secretNamespace still returns 400 plan_invalid.
-        bad_ws = client.put(
-            f"/api/cluster/clusters/{cluster.id}/plan",
-            json=_plan_data(hfTokenSecret={"tokenSource": "create-secret", "secretNamespace": "   "}),
-        )
-        assert bad_ws.status_code == 400, bad_ws.text
-        assert bad_ws.json()["code"] == "plan_invalid"
-
-        # 3. Does not align when default namespace already allows cache.hf-secret.
-        async def _both_allowed(_cid, namespaces, **_kwargs):
-            return dict.fromkeys(namespaces, True)
-
-        with monkeypatch.context() as mp:
-            mp.setattr(cluster_router, "check_hf_secret_namespaces", _both_allowed)
-            kept = _store_plan(
-                client,
-                cluster,
-                hfTokenSecret={
-                    "tokenSource": "create-secret",
-                    "secretNamespace": "llm-d-bench-storage",
-                    "secretNamespaceMode": "create",
-                },
-            )
-        assert kept["plan"]["hfTokenSecret"]["secretNamespace"] == "llm-d-bench-storage"
-
-        # 4. Does not align when kubeconfig_ns denies any of get/create/patch.
-        patch_denying_runner = _NamespaceScopedRunner(writable_ns="team-edit", deny_verbs={"patch"})
-        runner_calls = 0
-
-        def _counting_runner(_cid):
-            nonlocal runner_calls
-            runner_calls += 1
-            return patch_denying_runner
-
-        monkeypatch.setattr("llm_d_lens.cluster.evaluator._default_runner", _counting_runner)
-        denied_patch = _store_plan(
-            client,
-            cluster,
-            hfTokenSecret={"tokenSource": "create-secret", "secretNamespace": ""},
-        )
-        assert runner_calls == 1
-        assert denied_patch["plan"]["hfTokenSecret"]["secretNamespace"] == f"llm-d-bench-storage-{cluster.id}"
-        assert denied_patch["plan"]["hfTokenSecret"]["secretNamespaceMode"] == "create"
-
-        # 5. Invalid/non-DNS-1123 kubeconfig_ns skips SSAR and keeps default.
-        monkeypatch.setattr(registry, "cluster_kubeconfig_namespace", lambda _cid: "Bad_Namespace\n")
-        invalid_ns = _store_plan(
-            client,
-            cluster,
-            hfTokenSecret={"tokenSource": "create-secret", "secretNamespace": ""},
-        )
-        assert runner_calls == 1
-        assert invalid_ns["plan"]["hfTokenSecret"]["secretNamespace"] == f"llm-d-bench-storage-{cluster.id}"
-        assert invalid_ns["plan"]["handoff"]["namespace"] == "default"
-
-        # 6. Offline/unreachable/egress-blocked K8s falls back cleanly without failing PUT /plan.
-        monkeypatch.setattr(registry, "cluster_kubeconfig_namespace", lambda _cid: "team-edit")
-
-        async def _offline(*_args, **_kwargs):
-            raise CapabilityCheckUnavailable("cluster offline")
-
-        monkeypatch.setattr(cluster_router, "check_hf_secret_namespaces", _offline)
-        offline_saved = _store_plan(
-            client,
-            cluster,
-            hfTokenSecret={"tokenSource": "create-secret", "secretNamespace": ""},
-        )
-        assert offline_saved["plan"]["hfTokenSecret"]["secretNamespace"] == f"llm-d-bench-storage-{cluster.id}"
-        assert offline_saved["plan"]["hfTokenSecret"]["secretNamespaceMode"] == "create"
-
-
-def test_permission_check_auto_aligns_legacy_draft_and_completes_e2e(monkeypatch):
-    from llm_d_lens.cluster.plan import normalize_plan, plan_hash
-
-    cluster = registry.create_cluster(
-        "resumed-legacy-draft",
-        "",
-        _kubeconfig_with_namespace("team-edit"),
-        draft=True,
-    )
-    runner = _NamespaceScopedRunner(writable_ns="team-edit", deny_admin=True)
-    monkeypatch.setattr("llm_d_lens.cluster.evaluator.validate_stored_cluster_egress", lambda _cid: None)
-    monkeypatch.setattr("llm_d_lens.cluster.evaluator._default_runner", lambda _cid: runner)
-
-    # Seed legacy stored plan directly via DAO (as if saved before auto-alignment).
-    legacy_plan = normalize_plan(
-        _plan_data(
-            hfTokenSecret={
-                "tokenSource": "create-secret",
-                "secretNamespace": f"llm-d-bench-storage-{cluster.id}",
-                "secretNamespaceMode": "create",
-            },
-            handoff={"namespace": "default"},
-        ),
-        cluster_id=cluster.id,
-    )
-    old_hash = plan_hash(legacy_plan)
-    assert ClusterDao().set_provisioning_plan(cluster.id, legacy_plan.model_dump(mode="json", by_alias=True)) is True
-    old_token = execution.acquire(cluster.id)
-    assert execution.mark_operation(cluster.id, old_token, "gateway.manifests", "admin_done") is True
-    assert execution.release(cluster.id, old_token) is True
-
-    with TestClient(app) as client:
-        assert (
-            client.put(
-                f"/api/cluster/clusters/{cluster.id}/draft-hf-token",
-                json={"token": "hf_resumed_secret_123"},
-            ).status_code
-            == 204
-        )
-
-        # POST /permission-check auto-aligns, clears stale ledger, preserves draft HF token, returns updated plan.
-        check = client.post(f"/api/cluster/clusters/{cluster.id}/permission-check")
-        assert check.status_code == 200, check.text
-        report = check.json()
-        assert report["planHash"] != old_hash
-        assert report["plan"]["hfTokenSecret"]["secretNamespace"] == "team-edit"
-        assert report["plan"]["hfTokenSecret"]["secretNamespaceMode"] == "existing"
-        assert report["plan"]["handoff"]["namespace"] == "team-edit"
-        user_ids = {entry["id"] for entry in report["userOperations"]}
-        admin_ids = [entry["id"] for entry in report["adminOperations"]]
-        assert "cache.hf-secret" in user_ids
-        assert "hf-secret.namespace" not in admin_ids
-        assert report["blockedOperations"] == []
-        assert execution.operations(cluster.id) == {}
-        assert client.get(f"/api/cluster/clusters/{cluster.id}").json()["draftHfTokenSaved"] is True
-        reloaded = registry.get_cluster(cluster.id)
-        assert reloaded is not None
-        assert reloaded.hf_token_secret_namespace == "team-edit"  # noqa: S105 - namespace, not a secret
-
-        # Downstream: remediation -> admin-handoff/verify -> execute -> complete with zero permission_check_stale.
-        remediation = client.post(f"/api/cluster/clusters/{cluster.id}/permission-remediation")
-        assert remediation.status_code == 200, remediation.text
-        assert remediation.json()["planHash"] == report["planHash"]
-
-        runner.marker = {
-            "planHash": report["planHash"],
-            "status": "complete",
-            "operations": ",".join(admin_ids),
-        }
-        verified = client.post(f"/api/cluster/clusters/{cluster.id}/admin-handoff/verify")
-        assert verified.status_code == 200, verified.text
-        exec_token = verified.json()["token"]
-
-        async def _ok_execute(*_args, **_kwargs):
-            return {"stdout": "ok"}
-
-        monkeypatch.setattr(execution, "execute_user_operation", _ok_execute)
-        monkeypatch.setattr(execution, "execute_lens_operation", _ok_execute)
-
-        for op in report["userOperations"]:
-            exec_resp = client.post(
-                f"/api/cluster/clusters/{cluster.id}/operations/{op['id']}/execute",
-                headers={"X-Lens-Plan-Hash": report["planHash"], "X-Lens-Execution-Token": exec_token},
-                json={"secretValues": {"HF_TOKEN": "hf_resumed_secret_123"}} if op["id"] == "cache.hf-secret" else {},
-            )
-            assert exec_resp.status_code == 200, exec_resp.text
-
-        complete = client.post(
-            f"/api/cluster/clusters/{cluster.id}/execution/complete",
-            headers={"X-Lens-Plan-Hash": report["planHash"], "X-Lens-Execution-Token": exec_token},
-        )
-        assert complete.status_code == 204, complete.text
-
-
-def test_permission_check_auto_align_guards_rbac_lock_draft_and_cas_races(monkeypatch):
-    from llm_d_lens.auth.contracts import cluster_binding, global_binding
-    from llm_d_lens.auth.permissions import BUILTIN_ROLE_PERMISSIONS, BUILTIN_ROLE_SELF_SCOPED
-    from llm_d_lens.auth.settings import AuthSettings
-    from llm_d_lens.cluster.plan import normalize_plan, plan_hash
-
-    owner = UserDao().create(UserRecord(username="pc-owner"))
-    viewer = UserDao().create(UserRecord(username="pc-viewer"))
-    maintainer = UserDao().create(UserRecord(username="pc-maintainer"))
-
-    def _seed_blocked_cluster(name: str, *, draft: bool = True):
-        c = registry.create_cluster(
-            name,
-            "",
-            _kubeconfig_with_namespace("team-edit"),
-            draft=draft,
-            owner_user_id=owner.id,
-        )
-        p = normalize_plan(
-            _plan_data(
-                hfTokenSecret={
-                    "tokenSource": "create-secret",
-                    "secretNamespace": f"llm-d-bench-storage-{c.id}",
-                    "secretNamespaceMode": "create",
-                },
-                handoff={"namespace": "default"},
-            ),
-            cluster_id=c.id,
-        )
-        assert ClusterDao().set_provisioning_plan(c.id, p.model_dump(mode="json", by_alias=True)) is True
-        return c, p, plan_hash(p)
-
-    monkeypatch.setattr("llm_d_lens.cluster.evaluator.validate_stored_cluster_egress", lambda _cid: None)
-    monkeypatch.setattr(
-        "llm_d_lens.cluster.evaluator._default_runner",
-        lambda _cid: _NamespaceScopedRunner(writable_ns="team-edit"),
-    )
-
-    with monkeypatch.context() as mp:
-        mp.setattr(cluster_router, "get_auth_settings", lambda: AuthSettings(auth_mode="local"))
-        # 1. Read-only viewer (cluster:cluster:read only) must NOT mutate stored plan.
-        c_rbac, _p_rbac, hash_rbac = _seed_blocked_cluster("pc-rbac-viewer")
-        viewer_principal = Principal(
-            user_id=viewer.id,
-            username="pc-viewer",
-            bindings=(global_binding("readonly"),),
-            role_permissions={"readonly": frozenset({"cluster:cluster:read"})},
-        )
-        mp.setattr(cluster_router, "current_principal", lambda _req: viewer_principal)
-        with TestClient(app) as client:
-            viewer_resp = client.post(f"/api/cluster/clusters/{c_rbac.id}/permission-check")
-        assert viewer_resp.status_code == 200, viewer_resp.text
-        assert viewer_resp.json()["planHash"] == hash_rbac
-        assert viewer_resp.json()["status"] == "blocked"
-        assert guard.load_plan(c_rbac.id).plan_hash == hash_rbac
-
-        # Owner with cluster:cluster:update CAN update; owner without it (e.g. end-user) or maintainer on another cluster CANNOT.
-        owner_updater = Principal(
-            user_id=owner.id,
-            username="pc-owner",
-            bindings=(global_binding("draft-owner"),),
-            role_permissions={"draft-owner": frozenset({"cluster:cluster:read", "cluster:cluster:update"})},
-        )
-        owner_readonly = Principal(
-            user_id=owner.id,
-            username="pc-owner",
-            bindings=(global_binding("end-user"),),
-            role_permissions={"end-user": BUILTIN_ROLE_PERMISSIONS["end-user"]},
-            role_self_scoped={"end-user": BUILTIN_ROLE_SELF_SCOPED["end-user"]},
-        )
-        other_cluster_maint = Principal(
-            user_id=maintainer.id,
-            username="pc-maintainer",
-            bindings=(cluster_binding("maintainer", "other999"),),
-            role_permissions={"maintainer": BUILTIN_ROLE_PERMISSIONS["maintainer"]},
-            role_self_scoped={"maintainer": BUILTIN_ROLE_SELF_SCOPED["maintainer"]},
-        )
-        assert cluster_router._can_update_cluster(owner_updater, c_rbac) is True
-        assert cluster_router._can_update_cluster(owner_readonly, c_rbac) is False
-        assert cluster_router._can_update_cluster(other_cluster_maint, c_rbac) is False
-
-        # Cluster-scoped maintainer (cluster:cluster:update on c_rbac) CAN auto-align.
-        maintainer_principal = Principal(
-            user_id=maintainer.id,
-            username="pc-maintainer",
-            bindings=(cluster_binding("maintainer", c_rbac.id),),
-            role_permissions={"maintainer": BUILTIN_ROLE_PERMISSIONS["maintainer"]},
-            role_self_scoped={"maintainer": BUILTIN_ROLE_SELF_SCOPED["maintainer"]},
-        )
-        mp.setattr(cluster_router, "current_principal", lambda _req: maintainer_principal)
-        with TestClient(app) as client:
-            maint_resp = client.post(f"/api/cluster/clusters/{c_rbac.id}/permission-check")
-        assert maint_resp.status_code == 200, maint_resp.text
-        assert maint_resp.json()["planHash"] != hash_rbac
-        assert maint_resp.json()["plan"]["hfTokenSecret"]["secretNamespace"] == "team-edit"
-
-    # 2. Non-draft (active) cluster skips auto-align write.
-    c_active, _p_active, hash_active = _seed_blocked_cluster("pc-non-draft", draft=False)
-    with TestClient(app) as client:
-        active_resp = client.post(f"/api/cluster/clusters/{c_active.id}/permission-check")
-    assert active_resp.status_code == 200, active_resp.text
-    assert active_resp.json()["planHash"] == hash_active
-    assert active_resp.json()["status"] == "blocked"
-
-    # 3. Active execution lock skips auto-align write.
-    c_locked, _p_locked, hash_locked = _seed_blocked_cluster("pc-locked")
-    lock_token = execution.acquire(c_locked.id)
-    try:
-        with TestClient(app) as client:
-            locked_resp = client.post(f"/api/cluster/clusters/{c_locked.id}/permission-check")
-        assert locked_resp.status_code == 200, locked_resp.text
-        assert locked_resp.json()["planHash"] == hash_locked
-        assert locked_resp.json()["status"] == "blocked"
-    finally:
-        execution.release(c_locked.id, lock_token)
-
-    # 4. Concurrent PUT /plan winning CAS returns original report without overwriting the concurrent plan.
-    c_race, _p_race, hash_race = _seed_blocked_cluster("pc-cas-race")
-    raced_plan = normalize_plan(
-        _plan_data(
-            hfTokenSecret={
-                "tokenSource": "create-secret",
-                "secretNamespace": "other-custom-ns",
-                "secretNamespaceMode": "create",
-            }
-        ),
-        cluster_id=c_race.id,
-    )
-    raced_hash = plan_hash(raced_plan)
-    orig_check_ns = cluster_router.check_hf_secret_namespaces
-
-    async def _racing_probe(cid, namespaces, **kwargs):
-        res = await orig_check_ns(cid, namespaces, **kwargs)
-        ClusterDao().set_provisioning_plan(cid, raced_plan.model_dump(mode="json", by_alias=True))
-        return res
-
-    monkeypatch.setattr(cluster_router, "check_hf_secret_namespaces", _racing_probe)
-    with TestClient(app) as client:
-        race_resp = client.post(f"/api/cluster/clusters/{c_race.id}/permission-check")
-    assert race_resp.status_code == 200, race_resp.text
-    assert race_resp.json()["planHash"] == hash_race
-    assert race_resp.json()["status"] == "blocked"
-    assert guard.load_plan(c_race.id).plan_hash == raced_hash
-
-    # 5. Concurrent POST /permission-check already wrote exact aligned plan -> re-evaluates read-only against latest.
-    c_same, p_same, _hash_same = _seed_blocked_cluster("pc-cas-same")
-    aligned_same = normalize_plan(
-        {
-            **p_same.model_dump(mode="json", by_alias=True),
-            "hfTokenSecret": {
-                "tokenSource": "create-secret",
-                "secretName": p_same.hf_token_secret.secret_name,
-                "secretNamespace": "team-edit",
-                "secretNamespaceMode": "existing",
-            },
-            "handoff": {"namespace": "team-edit"},
-        },
-        cluster_id=c_same.id,
-    )
-    aligned_same_hash = plan_hash(aligned_same)
-
-    async def _same_align_race_probe(cid, namespaces, **kwargs):
-        res = await orig_check_ns(cid, namespaces, **kwargs)
-        ClusterDao().set_provisioning_plan(cid, aligned_same.model_dump(mode="json", by_alias=True))
-        return res
-
-    monkeypatch.setattr(cluster_router, "check_hf_secret_namespaces", _same_align_race_probe)
-    with TestClient(app) as client:
-        same_resp = client.post(f"/api/cluster/clusters/{c_same.id}/permission-check")
-    assert same_resp.status_code == 200, same_resp.text
-    assert same_resp.json()["planHash"] == aligned_same_hash
-    assert same_resp.json()["plan"]["hfTokenSecret"]["secretNamespace"] == "team-edit"
-    assert "cache.hf-secret" in {e["id"] for e in same_resp.json()["userOperations"]}
-
-
 def test_get_cluster_legacy_monitoring_only_exposes_monitoring_fields_and_null_plan():
     cluster = registry.create_cluster("legacy-mon-api", "", "kubeconfig: {}", draft=False)
     registry.update_cluster_monitoring(
@@ -2421,8 +2082,8 @@ def test_put_plan_preserves_existing_monitoring_when_omitted_and_invalidates_cac
         saved = client.put(f"/api/cluster/clusters/{cluster.id}/plan", json=_plan_data())
         assert saved.status_code == 200, saved.text
         mon = saved.json()["plan"]["monitoring"]
-        assert mon["mode"] == "existing"
-        assert mon["namespace"] == "custom-obs"
+        assert mon["mode"] == "managed"
+        assert mon["namespace"] == registry.get_cluster(cluster.id).lens_namespace
         assert mon["prometheusUrl"] == "http://10.0.0.12:9090"
         assert mon["installAcceleratorExporters"] is False
 
@@ -2433,7 +2094,7 @@ def test_put_plan_preserves_existing_monitoring_when_omitted_and_invalidates_cac
         )
         assert replaced.status_code == 200, replaced.text
         assert replaced.json()["plan"]["monitoring"]["mode"] == "managed"
-        assert replaced.json()["plan"]["monitoring"]["namespace"] == "llm-d-monitoring"
+        assert replaced.json()["plan"]["monitoring"]["namespace"] == registry.get_cluster(cluster.id).lens_namespace
         assert replaced.json()["plan"]["monitoring"]["prometheusUrl"] is None
 
     assert invalidated_monitoring == [cluster.id, cluster.id]
@@ -2451,18 +2112,21 @@ def test_put_plan_defaults_monitoring_namespace_for_new_cluster_and_preserves_le
     with TestClient(app) as client:
         fresh_saved = client.put(f"/api/cluster/clusters/{fresh_cluster.id}/plan", json=_plan_data())
         assert fresh_saved.status_code == 200, fresh_saved.text
-        assert fresh_saved.json()["plan"]["monitoring"]["namespace"] == f"lens-monitoring-{fresh_cluster.id}"
+        assert fresh_saved.json()["plan"]["monitoring"]["namespace"] == f"lens-system-{fresh_cluster.id}"
 
         omitted_ns_saved = client.put(
             f"/api/cluster/clusters/{fresh_cluster.id}/plan",
             json=_plan_data(monitoring={"mode": "managed"}),
         )
         assert omitted_ns_saved.status_code == 200, omitted_ns_saved.text
-        assert omitted_ns_saved.json()["plan"]["monitoring"]["namespace"] == f"lens-monitoring-{fresh_cluster.id}"
+        assert omitted_ns_saved.json()["plan"]["monitoring"]["namespace"] == f"lens-system-{fresh_cluster.id}"
 
         legacy_saved = client.put(f"/api/cluster/clusters/{legacy_cluster.id}/plan", json=_plan_data())
         assert legacy_saved.status_code == 200, legacy_saved.text
-        assert legacy_saved.json()["plan"]["monitoring"]["namespace"] == "llm-d-monitoring"
+        assert (
+            legacy_saved.json()["plan"]["monitoring"]["namespace"]
+            == registry.get_cluster(legacy_cluster.id).lens_namespace
+        )
 
 
 def test_patch_cluster_checks_draft_execution_lock_and_forwards_monitoring_updates(monkeypatch):
@@ -2552,7 +2216,7 @@ def test_admin_handoff_status_previews_marker_monitoring_without_mutating_db(mon
             "name": f"lens-admin-handoff-{stored['planHash'][:16]}",
             "status": "complete",
             "verified": True,
-            "operations": ["gateway.manifests", "monitoring.stack"],
+            "operations": ["gateway.namespace", "gateway.manifests", "monitoring.stack"],
             "monitoring": {
                 "prometheusNodePort": 30900,
                 "grafanaNodePort": 30300,
@@ -2563,7 +2227,7 @@ def test_admin_handoff_status_previews_marker_monitoring_without_mutating_db(mon
             monkeypatch,
             _operation_report(
                 stored,
-                admin_ids=("gateway.manifests", "monitoring.stack"),
+                admin_ids=("gateway.namespace", "gateway.manifests", "monitoring.stack"),
                 marker=marker,
             ),
         )
@@ -2601,7 +2265,7 @@ def test_admin_handoff_verify_persists_discovered_endpoints_and_soft_warns(monke
             "name": f"lens-admin-handoff-{original_hash[:16]}",
             "status": "complete",
             "verified": True,
-            "operations": ["gateway.manifests", "monitoring.stack"],
+            "operations": ["gateway.namespace", "gateway.manifests", "monitoring.stack"],
             "monitoring": {
                 "prometheusNodePort": 30905,
                 "grafanaNodePort": 30305,
@@ -2612,7 +2276,7 @@ def test_admin_handoff_verify_persists_discovered_endpoints_and_soft_warns(monke
             monkeypatch,
             _operation_report(
                 stored,
-                admin_ids=("gateway.manifests", "monitoring.stack"),
+                admin_ids=("gateway.namespace", "gateway.manifests", "monitoring.stack"),
                 marker=marker,
             ),
         )
@@ -2747,7 +2411,7 @@ def test_admin_handoff_status_preview_filters_colliding_ports(monkeypatch):
             "name": f"lens-admin-handoff-{stored['planHash'][:16]}",
             "status": "complete",
             "verified": True,
-            "operations": ["gateway.manifests", "monitoring.stack"],
+            "operations": ["gateway.namespace", "gateway.manifests", "monitoring.stack"],
             "monitoring": {
                 "prometheusNodePort": 30900,
                 "grafanaNodePort": 30300,
@@ -2758,7 +2422,7 @@ def test_admin_handoff_status_preview_filters_colliding_ports(monkeypatch):
             monkeypatch,
             _operation_report(
                 stored,
-                admin_ids=("gateway.manifests", "monitoring.stack"),
+                admin_ids=("gateway.namespace", "gateway.manifests", "monitoring.stack"),
                 marker=marker,
             ),
         )
@@ -2838,13 +2502,27 @@ def test_live_prometheus_satisfaction_e2e_managed_mode_permission_check_status_a
                 marker=partial_marker,
             ),
         )
+        # A verified marker only satisfies the handoff together with the run
+        # ledger; seed the admin completions a previous verify would record.
+        token = execution.acquire(cluster.id)
+        assert execution.mark_operations(
+            cluster.id,
+            token,
+            {
+                "monitoring.stack": "admin_done",
+                "monitoring.accelerator.intel_gpu": "admin_done",
+            },
+        )
+        assert execution.release(cluster.id, token) is True
 
-        # 1. POST /permission-check updates ONLY report.marker (keeps status="admin_required", sufficient=False)
+        # 1. POST /permission-check reconciles live Prometheus first, so the
+        #    report and the marker agree on the satisfied admin operations.
         perm_resp = client.post(f"/api/cluster/clusters/{cluster.id}/permission-check")
         assert perm_resp.status_code == 200, perm_resp.text
         perm_body = perm_resp.json()
-        assert perm_body["status"] == "admin_required"
-        assert perm_body["sufficient"] is False
+        assert perm_body["status"] == "ready"
+        assert perm_body["sufficient"] is True
+        assert perm_body["adminOperations"] == []
         assert perm_body["marker"]["status"] == "complete"
         assert perm_body["marker"]["verified"] is True
         assert set(perm_body["marker"]["operations"]) == {
@@ -2890,103 +2568,6 @@ def test_live_prometheus_satisfaction_e2e_managed_mode_permission_check_status_a
             "monitoring.stack": "admin_done",
             "monitoring.accelerator.intel_gpu": "admin_done",
         }
-
-
-def test_live_prometheus_satisfaction_existing_mode_explicit_url_and_rbac_gate(monkeypatch):
-    import httpx
-
-    from llm_d_lens.monitoring import prometheus as prom_mod
-
-    cluster = registry.create_cluster(
-        "handoff-live-prom-existing",
-        "",
-        "apiVersion: v1\nkind: Config\nclusters:\n- name: c\n  cluster:\n    server: https://10.0.0.10:6443\n",
-        draft=True,
-    )
-    requested_urls: list[str] = []
-
-    def prom_handler(request: httpx.Request) -> httpx.Response:
-        requested_urls.append(str(request.url))
-        q = request.url.params.get("query", "")
-        if q == "count(DCGM_FI_DEV_GPU_UTIL)":
-            return httpx.Response(200, json={"status": "success", "data": {"result": [{"value": [0, "2"]}]}})
-        return httpx.Response(200, json={"status": "success", "data": {"result": []}})
-
-    monkeypatch.setattr(
-        prom_mod,
-        "create_prometheus_client",
-        lambda endpoint, *, timeout=5.0: httpx.AsyncClient(
-            base_url=str(endpoint),
-            timeout=timeout,
-            transport=httpx.MockTransport(prom_handler),
-        ),
-    )
-
-    with TestClient(app) as client:
-        stored = _store_plan(
-            client,
-            cluster,
-            accelerators=[{"vendor": "nvidia", "mode": "plugin"}],
-            monitoring={
-                "mode": "existing",
-                "namespace": "obs-mon",
-                "prometheusUrl": "http://10.0.0.99:9090",
-            },
-        )
-
-        # Case A: monitoring.rbac already in marker -> nvidia exporter satisfied via explicit URL -> verify succeeds
-        marker_rbac_done = {
-            "namespace": "default",
-            "name": f"lens-admin-handoff-{stored['planHash'][:16]}",
-            "status": "partial",
-            "verified": False,
-            "operations": ["monitoring.rbac"],
-        }
-        _mock_operation_report(
-            monkeypatch,
-            _operation_report(
-                stored,
-                admin_ids=("monitoring.rbac", "monitoring.accelerator.nvidia_gpu"),
-                marker=marker_rbac_done,
-            ),
-        )
-        status_ok = client.get(f"/api/cluster/clusters/{cluster.id}/admin-handoff/status")
-        assert status_ok.status_code == 200, status_ok.text
-        assert status_ok.json()["status"] == "complete"
-        assert status_ok.json()["remainingOperations"] == []
-        assert any(url.startswith("http://10.0.0.99:9090/") for url in requested_urls)
-
-        verify_ok = client.post(f"/api/cluster/clusters/{cluster.id}/admin-handoff/verify")
-        assert verify_ok.status_code == 200, verify_ok.text
-        assert verify_ok.json()["token"]
-        assert execution.release(cluster.id, verify_ok.json()["token"]) is True
-
-        # Case B: monitoring.rbac also missing -> exporter added, but RBAC cannot be spoofed -> 409 incomplete
-        marker_rbac_missing = {
-            "namespace": "default",
-            "name": f"lens-admin-handoff-{stored['planHash'][:16]}",
-            "status": "partial",
-            "verified": False,
-            "operations": [],
-        }
-        _mock_operation_report(
-            monkeypatch,
-            _operation_report(
-                stored,
-                admin_ids=("monitoring.rbac", "monitoring.accelerator.nvidia_gpu"),
-                marker=marker_rbac_missing,
-            ),
-        )
-        status_partial = client.get(f"/api/cluster/clusters/{cluster.id}/admin-handoff/status")
-        assert status_partial.status_code == 200, status_partial.text
-        assert status_partial.json()["status"] == "partial"
-        assert status_partial.json()["remainingOperations"] == ["monitoring.rbac"]
-        assert status_partial.json()["marker"]["operations"] == ["monitoring.accelerator.nvidia_gpu"]
-
-        verify_blocked = client.post(f"/api/cluster/clusters/{cluster.id}/admin-handoff/verify")
-        assert verify_blocked.status_code == 409, verify_blocked.text
-        assert verify_blocked.json()["code"] == "admin_handoff_incomplete"
-        assert verify_blocked.json()["remainingOperations"] == ["monitoring.rbac"]
 
 
 @pytest.mark.parametrize(
@@ -3175,7 +2756,7 @@ def test_put_plan_defaults_storage_to_lens_storage_cluster_id_without_auto_align
             writable_resources=("secrets", "persistentvolumeclaims"),
         ),
     )
-    expected_storage_ns = f"lens-storage-{cluster.id}"
+    expected_storage_ns = f"lens-system-{cluster.id}"
 
     with TestClient(app) as client:
         # 1. Default local-disk storage stays in lens-storage-<cluster.id> (create), while handoff uses kubeconfig hint.
@@ -3212,28 +2793,23 @@ def test_put_plan_defaults_storage_to_lens_storage_cluster_id_without_auto_align
                 "capacity": "50Gi",
             },
         )
-        assert custom["plan"]["storage"]["namespace"] == "team-cache"
+        assert custom["plan"]["storage"]["namespace"] == registry.get_cluster(cluster.id).lens_namespace
         assert custom["plan"]["storage"]["namespaceMode"] == "create"
 
-        # 3. Offline K8s keeps lens-storage-<cluster.id> cleanly while HF secret keeps its default.
-        async def _offline(*_args, **_kwargs):
-            raise CapabilityCheckUnavailable("cluster offline")
-
-        with monkeypatch.context() as mp:
-            mp.setattr(cluster_router, "check_hf_secret_namespaces", _offline)
-            offline = _store_plan(
-                client,
-                cluster,
-                storage={
-                    "kind": "local-disk",
-                    "hostPath": "/data/models",
-                    "capacity": "50Gi",
-                },
-                hfTokenSecret={"tokenSource": "create-secret", "secretNamespace": ""},
-            )
+        # 3. A plan without explicit namespaces still uses the lens namespace.
+        offline = _store_plan(
+            client,
+            cluster,
+            storage={
+                "kind": "local-disk",
+                "hostPath": "/data/models",
+                "capacity": "50Gi",
+            },
+            hfTokenSecret={"tokenSource": "create-secret", "secretNamespace": ""},
+        )
         assert offline["plan"]["storage"]["namespace"] == expected_storage_ns
         assert offline["plan"]["storage"]["namespaceMode"] == "create"
-        assert offline["plan"]["hfTokenSecret"]["secretNamespace"] == f"llm-d-bench-storage-{cluster.id}"
+        assert offline["plan"]["hfTokenSecret"]["secretNamespace"] == registry.get_cluster(cluster.id).lens_namespace
 
     # 4. Existing storage-{cluster_id} record in lens-storage-{cluster_id} is matched and reused cleanly.
     reuse_cluster = registry.create_cluster(
@@ -3246,7 +2822,7 @@ def test_put_plan_defaults_storage_to_lens_storage_cluster_id_without_auto_align
         _storage_record(
             reuse_cluster,
             id=f"storage-{reuse_cluster.id}",
-            localDisk=LocalDiskSpec(hostPath="/data/models", namespace=f"lens-storage-{reuse_cluster.id}"),
+            localDisk=LocalDiskSpec(hostPath="/data/models", namespace=f"lens-system-{reuse_cluster.id}"),
         )
     )
     with TestClient(app) as client:
@@ -3262,73 +2838,195 @@ def test_put_plan_defaults_storage_to_lens_storage_cluster_id_without_auto_align
             modelCache={"enabled": False, "storageVolumeRef": "team-models"},
         )
     assert reused_default["plan"]["storage"]["volumeId"] == existing_default.id
-    assert reused_default["plan"]["storage"]["namespace"] == f"lens-storage-{reuse_cluster.id}"
+    assert reused_default["plan"]["storage"]["namespace"] == f"lens-system-{reuse_cluster.id}"
 
 
-def test_permission_check_auto_aligns_hf_secret_without_touching_storage_namespace(monkeypatch):
-    from llm_d_lens.cluster.plan import normalize_plan, plan_hash
+def test_post_and_put_plan_keep_the_user_chosen_lens_namespace(monkeypatch):
+    monkeypatch.setattr(service, "validate_kubeconfig_egress", lambda *_a, **_kw: None)
 
-    cluster = registry.create_cluster(
-        "pc-hf-only-align",
-        "",
-        _kubeconfig_with_namespace("team-inference"),
-        draft=True,
-    )
-    runner = _NamespaceScopedRunner(
-        writable_ns="team-inference",
-        deny_admin=True,
-        writable_resources=("secrets", "persistentvolumeclaims", "jobs", "pods"),
-    )
-    monkeypatch.setattr("llm_d_lens.cluster.evaluator.validate_stored_cluster_egress", lambda _cid: None)
-    monkeypatch.setattr("llm_d_lens.cluster.evaluator._default_runner", lambda _cid: runner)
+    with TestClient(app) as client:
+        created = client.post(
+            "/api/cluster/clusters",
+            files={"file": ("kubeconfig.yaml", b"apiVersion: v1\nclusters: []\n", "text/yaml")},
+            data={"name": "custom-lens-namespace", "lensNamespace": "my-lens", "draft": "true"},
+        )
+        assert created.status_code == 201, created.text
+        cluster_id = created.json()["cluster"]["id"]
+        assert created.json()["cluster"]["lensNamespace"] == "my-lens"
+        assert registry.require_cluster(cluster_id).lens_namespace == "my-lens"
 
-    expected_storage_ns = f"lens-storage-{cluster.id}"
-    stored_plan = normalize_plan(
-        _plan_data(
-            gateway={"provider": "gke", "namespace": "team-inference", "namespaceMode": "existing", "name": "gw"},
+        # Legacy per-component namespaces (and the plan-level value) all resolve
+        # to the namespace chosen in Step 1.
+        saved = client.put(
+            f"/api/cluster/clusters/{cluster_id}/plan",
+            json=_plan_data(
+                lensNamespace="my-lens",
+                gateway={"provider": "gke", "namespace": "old-gateway", "name": "lens-gateway"},
+                storage={
+                    "kind": "local-disk",
+                    "namespace": "old-storage",
+                    "namespaceMode": "existing",
+                    "hostPath": "/data/models",
+                    "capacity": "50Gi",
+                    "purposes": ["model-cache"],
+                },
+                hfTokenSecret={
+                    "tokenSource": "create-secret",
+                    "secretName": "hf-token",
+                    "secretNamespace": "old-secret",
+                    "secretNamespaceMode": "existing",
+                },
+                monitoring={"enabled": True, "mode": "managed", "namespace": "old-monitoring"},
+                stack={
+                    "lwsEnabled": False,
+                    "crdsEnabled": False,
+                    "imagePrepullEnabled": True,
+                    "images": ["ghcr.io/example/router:v1"],
+                    "imagesNamespace": "old-images",
+                },
+            ),
+        )
+        assert saved.status_code == 200, saved.text
+        plan = saved.json()["plan"]
+        assert plan["lensNamespace"] == "my-lens"
+        assert plan["gateway"]["namespace"] == "my-lens"
+        assert plan["storage"]["namespace"] == "my-lens"
+        assert plan["hfTokenSecret"]["secretNamespace"] == "my-lens"
+        assert plan["monitoring"]["namespace"] == "my-lens"
+        assert plan["stack"]["imagesNamespace"] == "my-lens"
+        assert registry.require_cluster(cluster_id).lens_namespace == "my-lens"
+
+        # A later save that omits lensNamespace must reuse the draft's chosen
+        # namespace instead of resetting to lens-system-<cluster id>.
+        omitted = client.put(
+            f"/api/cluster/clusters/{cluster_id}/plan",
+            json=_plan_data(
+                gateway={"provider": "gke", "namespace": "lens-gateway", "name": "lens-gateway"},
+                storage={
+                    "kind": "local-disk",
+                    "hostPath": "/data/models",
+                    "capacity": "50Gi",
+                    "purposes": ["model-cache"],
+                },
+            ),
+        )
+        assert omitted.status_code == 200, omitted.text
+        omitted_plan = omitted.json()["plan"]
+        assert omitted_plan["lensNamespace"] == "my-lens"
+        assert omitted_plan["gateway"]["namespace"] == "my-lens"
+        assert omitted_plan["storage"]["namespace"] == "my-lens"
+        assert omitted_plan["hfTokenSecret"]["secretNamespace"] == "my-lens"
+        assert omitted_plan["monitoring"]["namespace"] == "my-lens"
+        assert registry.require_cluster(cluster_id).lens_namespace == "my-lens"
+
+
+def test_create_and_put_plan_reject_protected_or_pool_lens_namespaces(monkeypatch):
+    monkeypatch.setattr(service, "validate_kubeconfig_egress", lambda *_a, **_kw: None)
+
+    with TestClient(app) as client:
+        for bad_namespace in ("kube-system", "lens-deploy-01"):
+            rejected = client.post(
+                "/api/cluster/clusters",
+                files={"file": ("kubeconfig.yaml", b"apiVersion: v1\nclusters: []\n", "text/yaml")},
+                data={"name": f"bad-lens-{bad_namespace}", "lensNamespace": bad_namespace, "draft": "true"},
+            )
+            assert rejected.status_code == 422, rejected.text
+            assert rejected.json()["code"] == "invalid_lens_namespace"
+
+        # The kubeconfig's own namespace is allowed even when protected.
+        allowed = client.post(
+            "/api/cluster/clusters",
+            files={"file": ("kubeconfig.yaml", _kubeconfig_with_namespace("kube-system"), "text/yaml")},
+            data={"name": "kubeconfig-owned-lens", "lensNamespace": "kube-system", "draft": "true"},
+        )
+        assert allowed.status_code == 201, allowed.text
+        assert allowed.json()["cluster"]["lensNamespace"] == "kube-system"
+
+        cluster = registry.create_cluster("protected-plan-lens", "", "kubeconfig: {}", draft=True)
+        plan_rejected = client.put(
+            f"/api/cluster/clusters/{cluster.id}/plan",
+            json=_plan_data(lensNamespace="lens-deploy-02"),
+        )
+        assert plan_rejected.status_code == 400, plan_rejected.text
+        assert plan_rejected.json()["code"] == "plan_invalid"
+
+
+def test_patch_lens_namespace_only_on_pristine_draft_and_syncs_the_stored_plan(monkeypatch):
+    monkeypatch.setattr(service, "validate_kubeconfig_egress", lambda *_a, **_kw: None)
+
+    with TestClient(app) as client:
+        created = client.post(
+            "/api/cluster/clusters",
+            files={"file": ("kubeconfig.yaml", b"apiVersion: v1\nclusters: []\n", "text/yaml")},
+            data={"name": "patch-lens-namespace", "lensNamespace": "my-lens", "draft": "true"},
+        )
+        assert created.status_code == 201, created.text
+        cluster_id = created.json()["cluster"]["id"]
+        cluster = registry.require_cluster(cluster_id)
+        _store_plan(
+            client,
+            cluster,
             storage={
                 "kind": "local-disk",
                 "hostPath": "/data/models",
                 "capacity": "50Gi",
                 "purposes": ["model-cache"],
             },
-            hfTokenSecret={
-                "tokenSource": "create-secret",
-                "secretNamespace": f"llm-d-bench-storage-{cluster.id}",
-                "secretNamespaceMode": "create",
-            },
-            modelCache={
-                "enabled": True,
-                "repoId": "org/model",
-                "revision": "main",
-                "storageVolumeRef": "team-models",
-            },
-            handoff={"namespace": "default"},
-        ),
-        cluster_id=cluster.id,
-    )
-    old_hash = plan_hash(stored_plan)
-    assert ClusterDao().set_provisioning_plan(cluster.id, stored_plan.model_dump(mode="json", by_alias=True)) is True
+        )
 
-    with TestClient(app) as client:
-        check = client.post(f"/api/cluster/clusters/{cluster.id}/permission-check")
+        # A pristine draft may still change it; the stored plan moves with it.
+        patched = client.patch(f"/api/cluster/clusters/{cluster_id}", json={"lensNamespace": "my-lens-2"})
+        assert patched.status_code == 200, patched.text
+        assert patched.json()["cluster"]["lensNamespace"] == "my-lens-2"
+        assert patched.json()["cluster"]["gatewayNamespace"] == "my-lens-2"
+        # The PATCH response returns the rewritten plan so the wizard does not
+        # have to trust a second read for its If-Match hash.
+        assert patched.json()["plan"]["lensNamespace"] == "my-lens-2"
+        assert patched.json()["planHash"]
+        assert patched.json()["planVersion"]
+        plan = client.get(f"/api/cluster/clusters/{cluster_id}/plan").json()["plan"]
+        assert plan["lensNamespace"] == "my-lens-2"
+        assert plan["gateway"]["namespace"] == "my-lens-2"
+        assert plan["storage"]["namespace"] == "my-lens-2"
+        assert plan["hfTokenSecret"]["secretNamespace"] == "my-lens-2"
+        assert plan["monitoring"]["namespace"] == "my-lens-2"
 
-    assert check.status_code == 200, check.text
-    report = check.json()
-    assert report["planHash"] != old_hash
-    assert report["plan"]["storage"]["namespace"] == expected_storage_ns
-    assert report["plan"]["storage"]["namespaceMode"] == "create"
-    assert report["plan"]["hfTokenSecret"]["secretNamespace"] == "team-inference"
-    assert report["plan"]["hfTokenSecret"]["secretNamespaceMode"] == "existing"
-    assert report["plan"]["handoff"]["namespace"] == "team-inference"
-    assert report["status"] == "admin_required"
-    admin_ids = {entry["id"] for entry in report["adminOperations"]}
-    user_ids = {entry["id"] for entry in report["userOperations"]}
-    lens_ids = {entry["id"] for entry in report["lensOperations"]}
-    assert {"storage.namespace", "storage.pv", "storage.pvc"} <= admin_ids
-    assert {"cache.hf-secret", "model-cache.token-secret"} <= user_ids
-    assert "model-cache.job" in lens_ids
-    assert report["blockedOperations"] == []
+        # An active run wins the guard.
+        token = execution.acquire(cluster_id)
+        try:
+            active = client.patch(f"/api/cluster/clusters/{cluster_id}", json={"lensNamespace": "my-lens-3"})
+            assert active.status_code == 409, active.text
+            assert active.json()["code"] == "execution_in_progress"
+        finally:
+            execution.release(cluster_id, token)
+
+        # A plan that has already run an operation is immutable while still a draft.
+        assert client.get(f"/api/cluster/clusters/{cluster_id}").json()["lensNamespaceImmutable"] is False
+        assert ClusterDao().set_execution_operations(cluster_id, {"gateway.namespace": "admin_done"})
+        assert client.get(f"/api/cluster/clusters/{cluster_id}").json()["lensNamespaceImmutable"] is True
+        started = client.patch(f"/api/cluster/clusters/{cluster_id}", json={"lensNamespace": "my-lens-3"})
+        assert started.status_code == 409, started.text
+        assert started.json()["code"] == "lens_namespace_immutable"
+
+        # PUT /plan cannot bypass the same immutability rule.
+        plan_changed = client.put(
+            f"/api/cluster/clusters/{cluster_id}/plan",
+            json=_plan_data(lensNamespace="my-lens-3"),
+        )
+        assert plan_changed.status_code == 409, plan_changed.text
+        assert plan_changed.json()["code"] == "lens_namespace_immutable"
+
+        finalized = registry.create_cluster(
+            "finalized-lens-namespace",
+            "",
+            "kubeconfig: {}",
+            lens_namespace="final-lens",
+            draft=False,
+        )
+        rejected = client.patch(f"/api/cluster/clusters/{finalized.id}", json={"lensNamespace": "other-lens"})
+        assert rejected.status_code == 409, rejected.text
+        assert rejected.json()["code"] == "lens_namespace_immutable"
+        assert registry.require_cluster(finalized.id).lens_namespace == "final-lens"
 
 
 def test_non_admin_storage_rbac_remediation_verify_handoff_and_cluster_admin_zero_script_e2e(monkeypatch):
@@ -3343,7 +3041,7 @@ def test_non_admin_storage_rbac_remediation_verify_handoff_and_cluster_admin_zer
         _kubeconfig_with_namespace("team-inference"),
         draft=True,
     )
-    storage_ns = f"lens-storage-{cluster.id}"
+    storage_ns = f"lens-system-{cluster.id}"
 
     class _DynamicRbacRunner:
         def __init__(self) -> None:
@@ -3439,12 +3137,20 @@ def test_non_admin_storage_rbac_remediation_verify_handoff_and_cluster_admin_zer
         )
         assert stored["plan"]["storage"]["namespace"] == storage_ns
 
-        # 1. Pre-handoff permission-check -> admin_required (NOT blocked)
+        # 1. Pre-handoff permission-check: the user secret in the inaccessible lens
+        # namespace is blocked until the administrator grants access.
         pre_check = client.post(f"/api/cluster/clusters/{cluster.id}/permission-check")
         assert pre_check.status_code == 200, pre_check.text
         pre_body = pre_check.json()
-        assert pre_body["status"] == "admin_required"
-        assert pre_body["blockedOperations"] == []
+        assert pre_body["status"] == "blocked"
+        # The least-privilege storage Role no longer reads arbitrary Secrets,
+        # so the HF source Secret read remains blocked until the separate
+        # lens-namespace-operator Role is applied by the same script.
+        assert [entry["id"] for entry in pre_body["blockedOperations"]] == [
+            "cache.hf-secret",
+            "model-cache.token-secret",
+            "model-cache.job",
+        ]
         pre_admin_ids = [e["id"] for e in pre_body["adminOperations"]]
         assert {"storage.namespace", "storage.pv", "storage.pvc"} <= set(pre_admin_ids)
 
@@ -3452,7 +3158,7 @@ def test_non_admin_storage_rbac_remediation_verify_handoff_and_cluster_admin_zer
         rem = client.post(f"/api/cluster/clusters/{cluster.id}/permission-remediation")
         assert rem.status_code == 200, rem.text
         rem_body = rem.json()
-        assert rem_body["warnings"] == []
+        assert rem_body["warnings"] == ["3 user-owned operation(s) are blocked and are not in this script"]
         assert f"# storage RBAC: lens-storage-operator in {storage_ns}" in rem_body["script"]
         b64_blocks = re.findall(
             r"base64 -d >\"[^\"]+\" <<'LENS_BASE64_[0-9A-F]+'\n(.*?)\nLENS_BASE64_[0-9A-F]+",
@@ -3484,13 +3190,17 @@ def test_non_admin_storage_rbac_remediation_verify_handoff_and_cluster_admin_zer
         assert ledger["storage.pv"] == "admin_done"
         assert ledger["storage.pvc"] == "admin_done"
 
-        # 5. Post-verify permission-check keeps storage.pvc in adminOperations and cache ops unblocked
+        # 5. Post-verify permission-check treats the verified, admin_done storage
+        # operations as completed instead of administrator work, so cache ops unblock.
         post_check = client.post(f"/api/cluster/clusters/{cluster.id}/permission-check")
         assert post_check.status_code == 200, post_check.text
         post_body = post_check.json()
         assert post_body["blockedOperations"] == []
-        assert "storage.pvc" in {e["id"] for e in post_body["adminOperations"]}
+        assert post_body["status"] == "ready"
+        assert post_body["sufficient"] is True
+        assert post_body["adminOperations"] == []
         assert "storage.pvc" not in {e["id"] for e in post_body["userOperations"]}
+        assert "storage.pvc" not in {rule.get("operationId") for rule in post_body["missing"]}
         assert "model-cache.token-secret" in {e["id"] for e in post_body["userOperations"]}
         assert "model-cache.job" in {e["id"] for e in post_body["lensOperations"]}
 
@@ -3804,13 +3514,13 @@ def test_runtime_403_preserves_completed_upstream_user_done_and_passes_completed
                 status="ready",
                 user_ids=("gateway.namespace", "gateway.manifests"),
                 admin_ids=(),
-                marker=_verified_marker(stored, ("gateway.manifests",)),
+                marker=_verified_marker(stored, ("gateway.namespace", "gateway.manifests")),
             ),
         )
         verified = client.post(f"/api/cluster/clusters/{cluster.id}/admin-handoff/verify")
         assert verified.status_code == 200, verified.text
         assert execution.operations(cluster.id) == {
-            "gateway.namespace": "user_done",
+            "gateway.namespace": "admin_done",
             "gateway.manifests": "admin_done",
         }
 
@@ -4013,3 +3723,195 @@ def test_patch_cluster_vllm_image_atomic_execution_lock_prevents_toctou_race(mon
         finally:
             if acquired_tokens:
                 execution.release(cluster.id, acquired_tokens[0])
+
+
+def test_permission_check_reports_pool_admin_and_remediation_renders_the_pool_script(monkeypatch):
+    from llm_d_lens.deploy import namespace_pool
+
+    cluster = _cluster("pool-admin-cluster")
+    with TestClient(app) as client:
+        stored = _store_plan(client, cluster, gateway={"provider": "gke", "name": "lens-gateway"})
+        _mock_operation_report(
+            monkeypatch,
+            _operation_report(stored, status="ready", user_ids=("inotify.daemonset",), admin_ids=()),
+        )
+
+        async def pool_pending(_cluster_id: str) -> bool:
+            return True
+
+        async def fake_refresh(_cluster_id: str, **_kwargs):
+            return []
+
+        async def fake_status(_cluster_id: str, **_kwargs):
+            return {
+                "adminRequired": True,
+                "adminScript": {"script": "#!/usr/bin/env bash\nset -euo pipefail\necho pool-admin\n"},
+            }
+
+        monkeypatch.setattr(cluster_router, "_pool_admin_pending", pool_pending)
+        monkeypatch.setattr(namespace_pool, "refresh_pool", fake_refresh)
+        monkeypatch.setattr(namespace_pool, "pool_status", fake_status)
+
+        check = client.post(f"/api/cluster/clusters/{cluster.id}/permission-check")
+        assert check.status_code == 200, check.text
+        body = check.json()
+        assert body["status"] == "admin_required"
+        assert body["sufficient"] is False
+        assert any(entry["id"] == "namespace-pool.admin" for entry in body["adminOperations"])
+
+        remediation = client.post(f"/api/cluster/clusters/{cluster.id}/permission-remediation")
+        assert remediation.status_code == 200, remediation.text
+        script = remediation.json()["script"]
+        assert "echo pool-admin" in script
+        assert "namespace-pool.admin" not in script
+
+
+def test_admin_handoff_verify_accepts_pool_only_administrator_work(monkeypatch):
+    from llm_d_lens.deploy import namespace_pool
+
+    cluster = _cluster("pool-only-verify")
+    with TestClient(app) as client:
+        stored = _store_plan(client, cluster)
+
+        async def pool_pending(_cluster_id: str) -> bool:
+            return True
+
+        async def verify_pool(_cluster_id: str, **_kwargs):
+            return {"verified": True, "available": 20}
+
+        monkeypatch.setattr(cluster_router, "_pool_admin_pending", pool_pending)
+        monkeypatch.setattr(namespace_pool, "verify_pool", verify_pool)
+        _mock_operation_report(
+            monkeypatch,
+            _operation_report(
+                stored,
+                status="ready",
+                admin_ids=(),
+                marker=_verified_marker(stored, admin_ids=()),
+            ),
+        )
+
+        response = client.post(f"/api/cluster/clusters/{cluster.id}/admin-handoff/verify")
+        assert response.status_code == 200, response.text
+        body = response.json()
+        assert body["token"]
+        assert body["adminOperations"] == ["namespace-pool.admin"]
+        assert execution.operations(cluster.id) == {"namespace-pool.admin": "admin_done"}
+
+
+def test_permission_remediation_omits_lens_operator_rbac_when_already_allowed(monkeypatch):
+    cluster = _cluster("lens-rbac-allowed")
+    with TestClient(app) as client:
+        stored = _store_plan(client, cluster)
+        _mock_operation_report(monkeypatch, _operation_report(stored))
+
+        async def allowed(*_args, **_kwargs):
+            return True
+
+        async def subject(_cluster_id):
+            return {
+                "kind": "ServiceAccount",
+                "name": "lens-edit",
+                "namespace": "lens-edit",
+                "subject": "system:serviceaccount:lens-edit:lens-edit",
+                "source": "self_subject_review",
+                "overrideRequired": False,
+            }
+
+        monkeypatch.setattr(cluster_router, "check_namespace_operator_permissions", allowed)
+        monkeypatch.setattr(cluster_router, "detect_kubeconfig_subject", subject)
+        allowed_response = client.post(f"/api/cluster/clusters/{cluster.id}/permission-remediation")
+        assert allowed_response.status_code == 200, allowed_response.text
+        assert "lens-namespace-operator" not in allowed_response.json()["script"]
+
+        async def denied(*_args, **_kwargs):
+            return False
+
+        monkeypatch.setattr(cluster_router, "check_namespace_operator_permissions", denied)
+        denied_response = client.post(f"/api/cluster/clusters/{cluster.id}/permission-remediation")
+        assert denied_response.status_code == 200, denied_response.text
+        assert "lens-namespace-operator" in denied_response.json()["script"]
+
+
+def test_permission_check_classifies_cache_hf_secret_as_user_when_lens_role_allows(monkeypatch):
+    class _AllowedRunner:
+        async def run(self, argv, *, input=None, timeout=None, env=None, **_kwargs):  # noqa: A002
+            if tuple(argv[:3]) == ("kubectl", "get", "configmap"):
+                return CommandResult(tuple(argv), 1, "", "Error from server (NotFound): configmaps not found")
+            if tuple(argv[:3]) == ("kubectl", "get", "--raw"):
+                return CommandResult(tuple(argv), 0, json.dumps({"groups": []}), "")
+            body = json.loads(input)
+            answered = [
+                {
+                    "apiVersion": "authorization.k8s.io/v1",
+                    "kind": "SelfSubjectAccessReview",
+                    "spec": item["spec"],
+                    "status": {"allowed": True},
+                }
+                for item in body["items"]
+            ]
+            return CommandResult(
+                tuple(argv), 0, json.dumps({"apiVersion": "v1", "kind": "List", "items": answered}), ""
+            )
+
+    runner = _AllowedRunner()
+    monkeypatch.setattr("llm_d_lens.cluster.evaluator._default_runner", lambda _cluster_id: runner)
+    monkeypatch.setattr("llm_d_lens.cluster.evaluator.validate_stored_cluster_egress", lambda _cluster_id: None)
+    cluster = _cluster("lens-role-allows")
+    with TestClient(app) as client:
+        _store_plan(client, cluster)
+        response = client.post(f"/api/cluster/clusters/{cluster.id}/permission-check")
+    assert response.status_code == 200, response.text
+    body = response.json()
+    user_ids = [entry["id"] for entry in body["userOperations"]]
+    blocked_ids = [entry["id"] for entry in body["blockedOperations"]]
+    assert "cache.hf-secret" in user_ids
+    assert "cache.hf-secret" not in blocked_ids
+
+
+def test_component_detection_uses_authoritative_marker_results_for_unknown_live_detection(monkeypatch):
+    from llm_d_lens.cluster import component_detection
+    from llm_d_lens.deploy import namespace_pool
+    from llm_d_lens.infrastructure import kubernetes as kubernetes_module
+
+    cluster = _cluster("detection-marker-merge")
+    with TestClient(app) as client:
+        _store_plan(client, cluster, stack={"lwsEnabled": True, "crdsEnabled": False, "imagePrepullEnabled": False})
+        ClusterDao().mutate_component_detections(
+            cluster.id,
+            lambda _current: {
+                "authoritative": {
+                    "lws": {
+                        "state": "skipped-existing",
+                        "namespace": "lws-system",
+                        "version": "v1.0.0",
+                        "requiredVersion": "v1.0.0",
+                        "source": "admin",
+                    }
+                }
+            },
+        )
+
+        async def unknown(_runner, plan):
+            return {
+                spec.key: component_detection.ComponentDetection(
+                    key=spec.key,
+                    title=spec.title,
+                    state=component_detection.COMPONENT_STATE_UNKNOWN,
+                )
+                for spec in component_detection.component_specs(plan)
+            }
+
+        async def no_pool(*_args, **_kwargs):
+            return None
+
+        monkeypatch.setattr(component_detection, "detect_components", unknown)
+        monkeypatch.setattr(kubernetes_module, "scoped_runner", lambda _cluster_id: object())
+        monkeypatch.setattr(namespace_pool, "pool_status", no_pool)
+        response = client.get(f"/api/cluster/clusters/{cluster.id}/component-detection")
+
+    assert response.status_code == 200, response.text
+    lws = next(component for component in response.json()["components"] if component["key"] == "lws")
+    assert lws["state"] == component_detection.COMPONENT_STATE_SKIPPED
+    assert lws["namespace"] == "lws-system"
+    assert lws["version"] == "v1.0.0"

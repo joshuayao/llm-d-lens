@@ -12,7 +12,7 @@ async def test_verified_namespace_binding_pins_prepared_namespace_for_non_admin(
     from llm_d_lens.deploy.application import DeploymentRunManager
 
     capabilities.clear_verified_namespaces()
-    capabilities.record_verified_namespace("cluster", "llmd-granted", agentic_deployment_run_id="agentic-1")
+    capabilities.record_verified_namespace("cluster", "lens-deploy-68", agentic_deployment_run_id="agentic-1")
     case = SimpleNamespace(
         create_request=SimpleNamespace(
             provenance={}, deployment_policy=SimpleNamespace(value={"deployment_name": "demo"})
@@ -25,8 +25,8 @@ async def test_verified_namespace_binding_pins_prepared_namespace_for_non_admin(
     async with DeploymentRunManager.verified_namespace_binding(manager, run, request, "cluster", None):
         pass
 
-    assert case.create_request.deployment_policy.value["namespace_policy"] == {"exact": "llmd-granted"}
-    assert run.provenance["target_namespace"] == "llmd-granted"
+    assert case.create_request.deployment_policy.value["namespace_policy"] == {"exact": "lens-deploy-68"}
+    assert run.provenance["target_namespace"] == "lens-deploy-68"
 
 
 def test_plan_round_trip_and_atomic_run_creation():
@@ -584,7 +584,7 @@ async def test_consume_plan_only_without_configurations_verifies_digest_and_runs
         },
     )
     worker = SimpleNamespace(
-        prepare_case=AsyncMock(return_value=(artifact, {"namespace": "llmd-pd-bench", "runtime": {}}))
+        prepare_case=AsyncMock(return_value=(artifact, {"namespace": "lens-deploy-72", "runtime": {}}))
     )
     manager = SimpleNamespace(
         store=SimpleNamespace(get_run=Mock(return_value=run), create_run=Mock(), list_executions=Mock(return_value=[])),
@@ -601,7 +601,7 @@ async def test_consume_plan_only_without_configurations_verifies_digest_and_runs
 
     plan = await prepared_plans.prepare(manager, prepare_req)
     review = prepared_plans.public_plan(plan)
-    assert review["cases"][0]["namespace"] == "llmd-pd-bench"
+    assert review["cases"][0]["namespace"] == "lens-deploy-72"
     assert review["cases"][0]["deploymentName"] == "pd-bench"
 
     plan_only = DeploymentRunCreateRequest(
@@ -657,7 +657,7 @@ async def test_prepared_plan_preflight_handles_non_admin_403_fallbacks_and_401(m
             "artifacts": [
                 {
                     "manifest": manifest,
-                    "context": {"namespace": "llmd-bootstrapped"},
+                    "context": {"namespace": "lens-deploy-60"},
                     "artifact": {
                         "deployment_contract": {
                             "preparedStorage": [{"kind": "PersistentVolume", "metadata": {"name": "pv-sat"}}],
@@ -740,17 +740,17 @@ async def test_non_admin_provider_and_storage_mount_fixes(monkeypatch, tmp_path)
     async def runner_ok_403(cmd):
         if cmd[:3] == ["kubectl", "create", "namespace"]:
             return 1, "", "namespaces is forbidden"
-        if cmd == ["kubectl", "get", "serviceaccounts", "--namespace", "llmd-ns", "-o", "name"]:
+        if cmd == ["kubectl", "get", "serviceaccounts", "--namespace", "lens-deploy-69", "-o", "name"]:
             return 0, "serviceaccount/default\n", ""
         return 1, "", "unexpected"
 
-    assert await kubernetes.ensure_namespace_accessible(runner_ok_403, "llmd-ns") is True
+    assert await kubernetes.ensure_namespace_accessible(runner_ok_403, "lens-deploy-69") is True
 
     async def runner_401(cmd):
         return 1, "", "Unauthorized"
 
     with pytest.raises(slice_capacity.ClusterInventoryAuthError):
-        await kubernetes.ensure_namespace_accessible(runner_401, "llmd-ns")
+        await kubernetes.ensure_namespace_accessible(runner_401, "lens-deploy-69")
 
     # 2. storage_mount.resolve_mount skips ensure_mount_in_namespace when PVC is Bound
     volume = StorageVolume(
@@ -777,7 +777,7 @@ async def test_non_admin_provider_and_storage_mount_fixes(monkeypatch, tmp_path)
 
     monkeypatch.setattr("llm_d_lens.infrastructure.kubernetes.scoped_runner", lambda _cid: BoundPvcRunner())
     mount = await storage_mount.resolve_mount(
-        {"storageVolumeId": volume.id}, cluster_id="cluster-1", namespace="llmd-ns"
+        {"storageVolumeId": volume.id}, cluster_id="cluster-1", namespace="lens-deploy-69"
     )
     assert mount["volume_source"] == {"persistentVolumeClaim": {"claimName": "prism-storage-bound"}}
 
@@ -799,29 +799,33 @@ async def test_non_admin_provider_and_storage_mount_fixes(monkeypatch, tmp_path)
     # 4. ConfigurationManifestAdapter._check_prepared_namespace + SourceCompositionAdapter 403 handling
     manifest_file = tmp_path / "manifest.yaml"
     manifest_docs = [
-        {"apiVersion": "v1", "kind": "ServiceAccount", "metadata": {"name": "epp-sa", "namespace": "llmd-sc"}},
+        {
+            "apiVersion": "v1",
+            "kind": "ServiceAccount",
+            "metadata": {"name": "epp-sa", "namespace": "lens-deploy-manual"},
+        },
         {
             "apiVersion": "apps/v1",
             "kind": "Deployment",
-            "metadata": {"name": "epp", "namespace": "llmd-sc"},
+            "metadata": {"name": "epp", "namespace": "lens-deploy-manual"},
             "spec": {"template": {"spec": {"serviceAccountName": "epp-sa", "containers": [{"name": "epp"}]}}},
         },
         {
             "apiVersion": "rbac.authorization.k8s.io/v1",
             "kind": "ClusterRole",
-            "metadata": {"name": "llmd-sc-router-auth-0123456789ab"},
+            "metadata": {"name": "lens-deploy-manual-router-auth-0123456789ab"},
             "rules": [{"apiGroups": ["authentication.k8s.io"], "resources": ["tokenreviews"], "verbs": ["create"]}],
         },
         {
             "apiVersion": "rbac.authorization.k8s.io/v1",
             "kind": "ClusterRoleBinding",
-            "metadata": {"name": "llmd-sc-router-auth-0123456789ab"},
+            "metadata": {"name": "lens-deploy-manual-router-auth-0123456789ab"},
             "roleRef": {
                 "apiGroup": "rbac.authorization.k8s.io",
                 "kind": "ClusterRole",
-                "name": "llmd-sc-router-auth-0123456789ab",
+                "name": "lens-deploy-manual-router-auth-0123456789ab",
             },
-            "subjects": [{"kind": "ServiceAccount", "name": "epp-sa", "namespace": "llmd-sc"}],
+            "subjects": [{"kind": "ServiceAccount", "name": "epp-sa", "namespace": "lens-deploy-manual"}],
         },
     ]
     manifest_file.write_text(yaml.safe_dump_all(manifest_docs), encoding="utf-8")
@@ -854,7 +858,7 @@ async def test_non_admin_provider_and_storage_mount_fixes(monkeypatch, tmp_path)
             return 0, "ok", ""
         return 1, "", "unexpected"
 
-    adapter = cm_module.SourceCompositionAdapter(sc_runner, "llmd-", 30, output_root=tmp_path)
+    adapter = cm_module.SourceCompositionAdapter(sc_runner, "lens-deploy-", 30, output_root=tmp_path)
     artifact = cm_module.GuideDeploymentArtifact(
         guide_id="source-composition",
         artifact_hash="hash",
@@ -865,15 +869,18 @@ async def test_non_admin_provider_and_storage_mount_fixes(monkeypatch, tmp_path)
             "readinessDeployments": ["epp"],
             "endpoint": {"protocol": "http", "serviceName": "epp", "port": 80},
             "namespaceLabels": {"example.test/team": "ai"},
-            "preparedNamespace": {"metadata": {"name": "llmd-sc", "labels": {"lens.io/prepared-request": "req-1"}}},
-            "routerRbac": [{"kind": "ClusterRole", "name": "llmd-sc-router-auth-0123456789ab"}],
+            "preparedNamespace": {
+                "metadata": {"name": "lens-deploy-manual", "labels": {"lens.io/prepared-request": "req-1"}}
+            },
+            "routerRbac": [{"kind": "ClusterRole", "name": "lens-deploy-manual-router-auth-0123456789ab"}],
         },
     )
-    await adapter._check_prepared_namespace({"namespace": "llmd-sc"}, artifact)
-    await adapter.deploy(artifact, {"namespace": "llmd-sc", "provenance": {"cluster_server_id": "c1"}})
+    await adapter._check_prepared_namespace({"namespace": "lens-deploy-manual"}, artifact)
+    await adapter.deploy(artifact, {"namespace": "lens-deploy-manual", "provenance": {"cluster_server_id": "c1"}})
     assert not any(cmd[:3] == ["kubectl", "create", "--namespace"] for cmd in commands)
 
-    # cleanup ignores 403 on routerRbac get when super().cleanup succeeds
+    # A non-pool namespace may skip a forbidden cluster-scoped Router RBAC cleanup
+    # (pool namespaces have their own ownership-checked handoff tests).
     async def cleanup_runner(cmd):
         if cmd[:3] == ["kubectl", "delete", "namespace"]:
             return 0, "deleted", ""
@@ -881,13 +888,47 @@ async def test_non_admin_provider_and_storage_mount_fixes(monkeypatch, tmp_path)
             return 1, "", "is forbidden"
         if cmd[:3] == ["kubectl", "get", "configmap"]:
             return 0, json.dumps({"data": {"status": "completed", "preparedRequest": "req-1"}}), ""
-        if cmd[:3] == ["kubectl", "get", "clusterrole/llmd-sc-router-auth-0123456789ab"]:
+        if cmd[:3] == ["kubectl", "get", "clusterrole/lens-deploy-manual-router-auth-0123456789ab"]:
             return 1, "", "is forbidden"
         return 0, "", ""
 
-    cleanup_adapter = cm_module.SourceCompositionAdapter(cleanup_runner, "llmd-", 30, output_root=tmp_path)
-    cleanup_res = await cleanup_adapter.cleanup({"namespace": "llmd-sc"}, artifact)
+    cleanup_adapter = cm_module.SourceCompositionAdapter(cleanup_runner, "lens-deploy-", 30, output_root=tmp_path)
+    cleanup_res = await cleanup_adapter.cleanup({"namespace": "lens-deploy-manual"}, artifact)
     assert cleanup_res["cleaned_up"] is True
+
+    calls = []
+
+    async def admin_cleanup(cmd):
+        calls.append(cmd)
+        if cmd[1:3] == ["get", "namespace"]:
+            return 0, json.dumps({"metadata": {"uid": "uid1", "labels": {"lens.io/prepared-request": "req-1"}}}), ""
+        if cmd[1] == "get":
+            return (
+                0,
+                json.dumps(
+                    {
+                        "metadata": {
+                            "ownerReferences": [
+                                {"apiVersion": "v1", "kind": "Namespace", "name": "lens-deploy-manual", "uid": "uid1"}
+                            ]
+                        }
+                    }
+                ),
+                "",
+            )
+        return 0, "", ""
+
+    adapter = cm_module.SourceCompositionAdapter(admin_cleanup, "lens-deploy-", 30, output_root=tmp_path)
+    assert (await adapter.cleanup({"namespace": "lens-deploy-manual"}, artifact))["cleaned_up"]
+    assert [
+        "kubectl",
+        "wait",
+        "clusterrole/lens-deploy-manual-router-auth-0123456789ab",
+        "--namespace",
+        "lens-deploy-manual",
+        "--for=delete",
+        "--timeout=30s",
+    ] in calls
 
 
 @pytest.mark.asyncio
@@ -947,7 +988,7 @@ async def test_prepare_honors_verified_and_bootstrapped_target_namespace_and_rej
     from llm_d_lens.infrastructure.artifacts.manifests import configuration_checksum
 
     monkeypatch.setenv("LENS_DATA_DIR", str(tmp_path))
-    monkeypatch.setenv("LLM_D_BENCH_NAMESPACE_PREFIX", "llmd-")
+    monkeypatch.setenv("LLM_D_BENCH_NAMESPACE_PREFIX", "lens-deploy-")
     monkeypatch.setattr(cluster_registry, "get_cluster", lambda _cid: None)
     monkeypatch.setattr(cluster_registry, "cluster_kubeconfig_namespace", lambda _cid: None)
     monkeypatch.setattr(
@@ -1012,7 +1053,7 @@ async def test_prepare_honors_verified_and_bootstrapped_target_namespace_and_rej
         )
         ns = ((case.create_request.deployment_policy.value or {}).get("namespace_policy") or {}).get(
             "exact"
-        ) or "llmd-random-fallback"
+        ) or "lens-deploy-75"
         artifact = GuideDeploymentArtifact(
             guide_id="pd-disaggregation",
             artifact_hash="hash-1",
@@ -1023,56 +1064,82 @@ async def test_prepare_honors_verified_and_bootstrapped_target_namespace_and_rej
 
     worker = SimpleNamespace(prepare_case=AsyncMock(side_effect=fake_prepare_case))
 
+    # Target namespaces must be pool namespaces claimed by this Lens (the cluster is registered).
+    from llm_d_lens.auth.records import UserRecord
+    from llm_d_lens.db.dao.cluster import ClusterDao, DeploymentNamespaceDao
+    from llm_d_lens.db.dao.user import UserDao
+    from llm_d_lens.deploy import namespace_pool
+    from llm_d_lens.deploy.contracts import DeploymentPoolNamespace, PoolNamespaceState
+
+    monkeypatch.setattr(namespace_pool, "pool_managed", lambda _cid: True)
+    dao = ClusterDao()
+    monkeypatch.setattr(dao, "_new_cluster_id", lambda _: "cluster-a")
+    dao.create("test", "", "")
+    owner = UserDao().create(UserRecord(username="owner")).id
+    for claimed_ns in ("lens-deploy-74", "lens-deploy-61"):
+        DeploymentNamespaceDao().save(
+            DeploymentPoolNamespace(
+                cluster_id="cluster-a",
+                namespace=claimed_ns,
+                number=namespace_pool.pool_number(claimed_ns),
+                state=PoolNamespaceState.LOCKED,
+                holder_draft_id=f"claim-{claimed_ns}",
+                owner_user_id=owner,
+            )
+        )
+
     # 1. Verified namespace via peek_verified_namespace (non-destructive; still available for consume)
-    capabilities.record_verified_namespace("cluster-a", "llmd-peeked-ns", agentic_deployment_run_id="agentic-1")
+    capabilities.record_verified_namespace(
+        "cluster-a", "lens-deploy-74", agentic_deployment_run_id="agentic-1", owner_user_id=owner
+    )
     req1, run1 = build_request_and_run(agentic_run_id="agentic-1")
     monkeypatch.setattr(prepared_plans.DeploymentPlanService, "build_run", lambda *_args: run1)
     manager1 = SimpleNamespace(
         store=SimpleNamespace(list_executions=lambda: []),
         _worker=Mock(return_value=worker),
     )
-    plan1 = await prepared_plans.prepare(manager1, req1)
-    assert plan1.payload["artifacts"][0]["context"]["namespace"] == "llmd-peeked-ns"
-    assert plan1.payload["run"]["provenance"]["target_namespace"] == "llmd-peeked-ns"
+    req1.provenance["namespace_claim_id"] = "claim-lens-deploy-74"
+    plan1 = await prepared_plans.prepare(manager1, req1, owner_user_id=owner)
+    assert plan1.payload["artifacts"][0]["context"]["namespace"] == "lens-deploy-74"
+    assert plan1.payload["run"]["provenance"]["target_namespace"] == "lens-deploy-74"
     assert observed_prepare_policies[-1] == {
-        "namespace_policy": {"exact": "llmd-peeked-ns"},
-        "target_namespace": "llmd-peeked-ns",
+        "namespace_policy": {"exact": "lens-deploy-74"},
+        "target_namespace": "lens-deploy-74",
     }
-    assert capabilities.peek_verified_namespace("cluster-a", agentic_deployment_run_id="agentic-1") == "llmd-peeked-ns"
+    assert (
+        capabilities.peek_verified_namespace("cluster-a", agentic_deployment_run_id="agentic-1", owner_user_id=owner)
+        == "lens-deploy-74"
+    )
 
-    # 2. Fallback to explicit target_namespace + is_bootstrap_marker_present when not in memory map
-    async def marker_present(cluster_id, namespace, **_kwargs):
-        return cluster_id == "cluster-a" and namespace == "llmd-bootstrapped-ns"
-
-    monkeypatch.setattr(capabilities, "is_bootstrap_marker_present", marker_present)
-    req2, run2 = build_request_and_run(target_namespace="llmd-bootstrapped-ns", agentic_run_id="agentic-2")
+    # 2. An explicit target_namespace is pinned when this Lens holds its pool claim
+    req2, run2 = build_request_and_run(target_namespace="lens-deploy-61", agentic_run_id="agentic-2")
     monkeypatch.setattr(prepared_plans.DeploymentPlanService, "build_run", lambda *_args: run2)
-    plan2 = await prepared_plans.prepare(manager1, req2)
-    assert plan2.payload["artifacts"][0]["context"]["namespace"] == "llmd-bootstrapped-ns"
-    assert observed_prepare_policies[-1]["namespace_policy"] == {"exact": "llmd-bootstrapped-ns"}
+    req2.provenance["namespace_claim_id"] = "claim-lens-deploy-61"
+    plan2 = await prepared_plans.prepare(manager1, req2, owner_user_id=owner)
+    assert plan2.payload["artifacts"][0]["context"]["namespace"] == "lens-deploy-61"
+    assert observed_prepare_policies[-1]["namespace_policy"] == {"exact": "lens-deploy-61"}
 
-    # 3. Unverified target_namespace is stripped and not pinned
-    req3, run3 = build_request_and_run(target_namespace="llmd-unbootstrapped", agentic_run_id="agentic-3")
+    # 3. A target_namespace without a pool claim is rejected rather than deployed into
+    req3, run3 = build_request_and_run(target_namespace="lens-deploy-77", agentic_run_id="agentic-3")
     monkeypatch.setattr(prepared_plans.DeploymentPlanService, "build_run", lambda *_args: run3)
-    plan3 = await prepared_plans.prepare(manager1, req3)
-    assert plan3.payload["artifacts"][0]["context"]["namespace"] == "llmd-random-fallback"
-    assert "target_namespace" not in plan3.payload["run"]["provenance"]
-    assert "target_namespace" not in plan3.payload["run"]["cases"][0]["create_request"]["provenance"]
+    with pytest.raises(namespace_pool.NamespaceClaimLostError):
+        await prepared_plans.prepare(manager1, req3)
 
     # 4. Active execution collision on verified namespace is rejected before prepare_case
     active_exec = SimpleNamespace(
         execution_id="exec-live",
-        namespace="llmd-bootstrapped-ns",
+        namespace="lens-deploy-61",
         status=DeploymentStatus.READY,
     )
-    req4, run4 = build_request_and_run(target_namespace="llmd-bootstrapped-ns", agentic_run_id="agentic-4")
+    req4, run4 = build_request_and_run(target_namespace="lens-deploy-61", agentic_run_id="agentic-4")
     monkeypatch.setattr(prepared_plans.DeploymentPlanService, "build_run", lambda *_args: run4)
     manager_busy = SimpleNamespace(
         store=SimpleNamespace(list_executions=lambda: [active_exec]),
         _worker=Mock(return_value=worker),
     )
     with pytest.raises(ValueError, match="already used by an active deployment"):
-        await prepared_plans.prepare(manager_busy, req4)
+        req4.provenance["namespace_claim_id"] = "claim-lens-deploy-61"
+        await prepared_plans.prepare(manager_busy, req4, owner_user_id=owner)
 
 
 @pytest.mark.asyncio
@@ -1155,7 +1222,7 @@ async def test_preflight_allows_bootstrapped_satellite_pv_and_rejects_unbootstra
         }
         for name in ("disaggregatedsets.disaggregatedset.x-k8s.io", "leaderworkersets.leaderworkerset.x-k8s.io")
     ]
-    namespaces = [{"metadata": {"name": "llmd-bootstrapped"}}, {"metadata": {"name": "llmd-unbootstrapped"}}]
+    namespaces = [{"metadata": {"name": "lens-deploy-60"}}, {"metadata": {"name": "lens-deploy-77"}}]
     cluster_pvs: list[dict] = []
 
     class FakeRunner:
@@ -1176,22 +1243,22 @@ async def test_preflight_allows_bootstrapped_satellite_pv_and_rejects_unbootstra
     monkeypatch.setattr(
         prepared_plans,
         "_namespace_bootstrapped",
-        AsyncMock(side_effect=lambda _cid, ns: ns == "llmd-bootstrapped"),
+        AsyncMock(side_effect=lambda _cid, ns: ns == "lens-deploy-60"),
     )
 
     # 1. Bound to the selected bootstrapped namespace -> no false PERSISTENT_VOLUME_ALREADY_EXISTS
-    cluster_pvs[:] = [{"metadata": {"name": "pv-sat"}, "spec": {"claimRef": {"namespace": "llmd-bootstrapped"}}}]
-    ok_report = await prepared_plans.preflight(make_plan("llmd-bootstrapped"))
+    cluster_pvs[:] = [{"metadata": {"name": "pv-sat"}, "spec": {"claimRef": {"namespace": "lens-deploy-60"}}}]
+    ok_report = await prepared_plans.preflight(make_plan("lens-deploy-60"))
     assert ok_report["errors"] == []
 
     # 2. Bound to a different namespace -> still fails
     cluster_pvs[:] = [{"metadata": {"name": "pv-sat"}, "spec": {"claimRef": {"namespace": "other-ns"}}}]
-    foreign_report = await prepared_plans.preflight(make_plan("llmd-bootstrapped"))
+    foreign_report = await prepared_plans.preflight(make_plan("lens-deploy-60"))
     assert any(err["code"] == "PERSISTENT_VOLUME_ALREADY_EXISTS" for err in foreign_report["errors"])
 
     # 3. Bound to an unbootstrapped namespace -> still fails
-    cluster_pvs[:] = [{"metadata": {"name": "pv-sat"}, "spec": {"claimRef": {"namespace": "llmd-unbootstrapped"}}}]
-    unbootstrapped_report = await prepared_plans.preflight(make_plan("llmd-unbootstrapped"))
+    cluster_pvs[:] = [{"metadata": {"name": "pv-sat"}, "spec": {"claimRef": {"namespace": "lens-deploy-77"}}}]
+    unbootstrapped_report = await prepared_plans.preflight(make_plan("lens-deploy-77"))
     assert any(err["code"] == "PERSISTENT_VOLUME_ALREADY_EXISTS" for err in unbootstrapped_report["errors"])
 
 
@@ -1201,7 +1268,12 @@ async def test_consume_enforces_non_admin_permission_gate_and_consumes_verified_
     from unittest.mock import AsyncMock, Mock
 
     from llm_d_lens.cluster import registry as cluster_registry
-    from llm_d_lens.deploy import application, capabilities, prepared_plans
+    from llm_d_lens.deploy import application, capabilities, namespace_pool, prepared_plans
+
+    # Submitting turns each pool namespace claim into an occupied one.
+    occupied = AsyncMock()
+    monkeypatch.setattr(namespace_pool, "occupy", occupied)
+    monkeypatch.setattr(namespace_pool, "validate_claim", lambda _cid, ns, **_kw: ns)
     from llm_d_lens.deploy.contracts import (
         ConfigurationArtifact,
         DeploymentCase,
@@ -1212,7 +1284,7 @@ async def test_consume_enforces_non_admin_permission_gate_and_consumes_verified_
     from llm_d_lens.infrastructure.artifacts.manifests import configuration_checksum
 
     monkeypatch.setenv("LENS_DATA_DIR", str(tmp_path))
-    monkeypatch.setenv("LLM_D_BENCH_NAMESPACE_PREFIX", "llmd-")
+    monkeypatch.setenv("LLM_D_BENCH_NAMESPACE_PREFIX", "lens-deploy-")
     capabilities.clear_verified_namespaces()
 
     monkeypatch.setattr(
@@ -1286,7 +1358,7 @@ async def test_consume_enforces_non_admin_permission_gate_and_consumes_verified_
     )
     worker = SimpleNamespace(
         prepare_case=AsyncMock(
-            return_value=(artifact, {"namespace": "llmd-pd-target", "runtime": {"storageVolumeId": "vol-1"}})
+            return_value=(artifact, {"namespace": "lens-deploy-73", "runtime": {"storageVolumeId": "vol-1"}})
         )
     )
     stored_runs: dict[str, DeploymentRun] = {}
@@ -1315,7 +1387,7 @@ async def test_consume_enforces_non_admin_permission_gate_and_consumes_verified_
     # and restores any unrelated verified namespace binding if present
     capabilities.record_verified_namespace(
         "cluster-nonadmin",
-        "llmd-other-verified",
+        "lens-deploy-71",
         agentic_deployment_run_id="agentic-gate-1",
     )
     seen_perm_requests = []
@@ -1335,7 +1407,7 @@ async def test_consume_enforces_non_admin_permission_gate_and_consumes_verified_
     with pytest.raises(capabilities.DeploymentAdminSetupRequiredError) as setup_err:
         await prepared_plans.consume(manager, request)
     assert setup_err.value.code == "deployment_admin_setup_required"
-    assert setup_err.value.report["namespace"] == "llmd-pd-target"
+    assert setup_err.value.report["namespace"] == "lens-deploy-73"
     assert seen_perm_requests[0].uses_lws is True
     assert seen_perm_requests[0].uses_router is True
     assert seen_perm_requests[0].storage_volume_id == "vol-1"
@@ -1345,13 +1417,13 @@ async def test_consume_enforces_non_admin_permission_gate_and_consumes_verified_
     assert capabilities.peek_verified_namespace("cluster-nonadmin", prepared_plan_id=plan.id) is None
     assert (
         capabilities.consume_verified_namespace("cluster-nonadmin", agentic_deployment_run_id="agentic-gate-1")
-        == "llmd-other-verified"
+        == "lens-deploy-71"
     )
 
     # 2. After namespace bootstrap verification -> consume skips redundant check, consumes binding, and schedules run
     capabilities.record_verified_namespace(
         "cluster-nonadmin",
-        "llmd-pd-target",
+        "lens-deploy-73",
         prepared_plan_id=plan.id,
     )
     monkeypatch.setattr(
@@ -1359,10 +1431,30 @@ async def test_consume_enforces_non_admin_permission_gate_and_consumes_verified_
         "check_deployment_permissions",
         AsyncMock(side_effect=AssertionError("should not re-run SSAR when namespace was just verified")),
     )
+
+    # Occupied claims are released when consuming fails before the run exists.
+    release = AsyncMock()
+    monkeypatch.setattr(namespace_pool, "release_after_cleanup", release)
+    original_consume = prepared_plans.DeploymentPlanDao.consume
+
+    def fail_consume(_self, *_args, **_kwargs):
+        raise RuntimeError("consume failed")
+
+    monkeypatch.setattr(prepared_plans.DeploymentPlanDao, "consume", fail_consume)
+    with pytest.raises(RuntimeError, match="consume failed"):
+        await prepared_plans.consume(manager, request)
+    monkeypatch.setattr(prepared_plans.DeploymentPlanDao, "consume", original_consume)
+    assert release.await_count >= 1
+    assert release.await_args.args[1] == "lens-deploy-73"
+    assert release.await_args.kwargs["draft_id"] == occupied.await_args.kwargs["draft_id"]
+    assert release.await_args.kwargs["cleaned_up"] is True
+    assert capabilities.peek_verified_namespace("cluster-nonadmin", prepared_plan_id=plan.id) == "lens-deploy-73"
+
     saved = await prepared_plans.consume(manager, request)
     assert saved is not None
     manager._schedule_run.assert_called_once()
     assert capabilities.peek_verified_namespace("cluster-nonadmin", prepared_plan_id=plan.id) is None
+    assert occupied.await_count >= 1
 
 
 @pytest.mark.asyncio
@@ -1382,7 +1474,7 @@ async def test_consume_target_namespace_reconciles_between_prepare_and_consume(m
     from llm_d_lens.infrastructure.artifacts.manifests import configuration_checksum
 
     monkeypatch.setenv("LENS_DATA_DIR", str(tmp_path))
-    monkeypatch.setenv("LLM_D_BENCH_NAMESPACE_PREFIX", "llmd-")
+    monkeypatch.setenv("LLM_D_BENCH_NAMESPACE_PREFIX", "lens-deploy-")
     capabilities.clear_verified_namespaces()
     monkeypatch.setattr(cluster_registry, "get_cluster", lambda _cid: None)
     monkeypatch.setattr(cluster_registry, "cluster_kubeconfig_namespace", lambda _cid: None)
@@ -1456,7 +1548,7 @@ async def test_consume_target_namespace_reconciles_between_prepare_and_consume(m
         return config, run, manager
 
     # Case 1: prepare(none) -> consume(frozen_ns) succeeds (post-403 recovery retry passes frozen namespace)
-    cfg1, run1, mgr1 = make_case_and_manager("llmd-frozen-1")
+    cfg1, run1, mgr1 = make_case_and_manager("lens-deploy-65")
     monkeypatch.setattr(prepared_plans.DeploymentPlanService, "build_run", lambda *_args: run1)
     prep_req1 = DeploymentRunCreateRequest(
         configurations=[cfg1], provenance={"cluster_session_id": "sess-1", "cluster_server_id": "cluster-a"}
@@ -1469,20 +1561,20 @@ async def test_consume_target_namespace_reconciles_between_prepare_and_consume(m
         provenance={
             "cluster_session_id": "sess-1",
             "cluster_server_id": "cluster-a",
-            "target_namespace": "llmd-frozen-1",
+            "target_namespace": "lens-deploy-65",
         },
     )
     assert await prepared_plans.consume(mgr1, consume_req1) is not None
 
     # Case 2: prepare(frozen_ns) -> consume(none) succeeds
-    cfg2, run2, mgr2 = make_case_and_manager("llmd-frozen-2")
+    cfg2, run2, mgr2 = make_case_and_manager("lens-deploy-66")
     monkeypatch.setattr(prepared_plans.DeploymentPlanService, "build_run", lambda *_args: run2)
     prep_req2 = DeploymentRunCreateRequest(
         configurations=[cfg2],
         provenance={
             "cluster_session_id": "sess-1",
             "cluster_server_id": "cluster-a",
-            "target_namespace": "llmd-frozen-2",
+            "target_namespace": "lens-deploy-66",
         },
     )
     plan2 = await prepared_plans.prepare(mgr2, prep_req2)
@@ -1495,14 +1587,14 @@ async def test_consume_target_namespace_reconciles_between_prepare_and_consume(m
     assert await prepared_plans.consume(mgr2, consume_req2) is not None
 
     # Case 3: prepare(frozen_ns) -> consume(other_ns) MUST still reject
-    cfg3, run3, mgr3 = make_case_and_manager("llmd-frozen-3")
+    cfg3, run3, mgr3 = make_case_and_manager("lens-deploy-67")
     monkeypatch.setattr(prepared_plans.DeploymentPlanService, "build_run", lambda *_args: run3)
     prep_req3 = DeploymentRunCreateRequest(
         configurations=[cfg3],
         provenance={
             "cluster_session_id": "sess-1",
             "cluster_server_id": "cluster-a",
-            "target_namespace": "llmd-frozen-3",
+            "target_namespace": "lens-deploy-67",
         },
     )
     plan3 = await prepared_plans.prepare(mgr3, prep_req3)
@@ -1513,7 +1605,7 @@ async def test_consume_target_namespace_reconciles_between_prepare_and_consume(m
         provenance={
             "cluster_session_id": "sess-1",
             "cluster_server_id": "cluster-a",
-            "target_namespace": "llmd-other-ns",
+            "target_namespace": "lens-deploy-70",
         },
     )
     with pytest.raises(ValueError, match="prepare a new plan"):
@@ -1533,7 +1625,7 @@ async def test_client_namespace_policy_exact_stripped_and_multi_case_active_exec
     from llm_d_lens.infrastructure.artifacts.manifests import configuration_checksum
 
     monkeypatch.setenv("LENS_DATA_DIR", str(tmp_path))
-    monkeypatch.setenv("LLM_D_BENCH_NAMESPACE_PREFIX", "llmd-")
+    monkeypatch.setenv("LLM_D_BENCH_NAMESPACE_PREFIX", "lens-deploy-")
     monkeypatch.setattr(cluster_registry, "get_cluster", lambda _cid: None)
     monkeypatch.setattr(cluster_registry, "cluster_kubeconfig_namespace", lambda _cid: None)
     monkeypatch.setattr(
@@ -1553,27 +1645,27 @@ async def test_client_namespace_policy_exact_stripped_and_multi_case_active_exec
         checksum=configuration_checksum(content),
         provenance={
             "cluster_ref": {"id": "cluster-a"},
-            "namespace_policy": {"exact": "llmd-victim-ns", "prefix": "llmd-custom-"},
+            "namespace_policy": {"exact": "lens-deploy-79", "prefix": "lens-deploy-64-"},
         },
     )
     planned_cases = DeploymentConfigurationPlanner().plan(
         [cfg], run_id="run-1", provenance={"cluster_server_id": "cluster-a"}
     )
-    assert planned_cases[0].create_request.deployment_policy.value["namespace_policy"] == {"prefix": "llmd-custom-"}
+    assert planned_cases[0].create_request.deployment_policy.value["namespace_policy"] == {"prefix": "lens-deploy-64-"}
 
     # bind_single_case_target_namespace(..., None) also strips any residual exact policy
-    dummy_run = DeploymentRun(source_configurations=[cfg], provenance={"target_namespace": "llmd-victim"})
+    dummy_run = DeploymentRun(source_configurations=[cfg], provenance={"target_namespace": "lens-deploy-78"})
     planned_cases[0].create_request.deployment_policy.value["namespace_policy"] = {
-        "exact": "llmd-victim",
-        "prefix": "llmd-custom-",
+        "exact": "lens-deploy-78",
+        "prefix": "lens-deploy-64-",
     }
     application.bind_single_case_target_namespace(dummy_run, planned_cases[0], None)
-    assert planned_cases[0].create_request.deployment_policy.value["namespace_policy"] == {"prefix": "llmd-custom-"}
+    assert planned_cases[0].create_request.deployment_policy.value["namespace_policy"] == {"prefix": "lens-deploy-64-"}
 
     # 2. Multi-case consume() checks active execution ownership across all cases
     manifest_file = tmp_path / "ds.yaml"
     manifest_file.write_text("apiVersion: v1\nkind: Service\nmetadata:\n  name: router\n", encoding="utf-8")
-    ns_iter = iter(["llmd-case-1", "llmd-case-2-busy"])
+    ns_iter = iter(["lens-deploy-62", "lens-deploy-63"])
 
     async def fake_prepare_case(_case):
         return (
@@ -1587,7 +1679,7 @@ async def test_client_namespace_policy_exact_stripped_and_multi_case_active_exec
         )
 
     worker = SimpleNamespace(prepare_case=AsyncMock(side_effect=fake_prepare_case))
-    active_exec = SimpleNamespace(execution_id="exec-2", namespace="llmd-case-2-busy", status=DeploymentStatus.READY)
+    active_exec = SimpleNamespace(execution_id="exec-2", namespace="lens-deploy-63", status=DeploymentStatus.READY)
     manager = SimpleNamespace(
         store=SimpleNamespace(list_executions=lambda: [active_exec]),
         _worker=Mock(return_value=worker),
@@ -1661,7 +1753,7 @@ async def test_prepared_plan_and_placement_preflight_accept_runtime_class_on_403
             "artifacts": [
                 {
                     "manifest": manifest,
-                    "context": {"namespace": "llmd-ns"},
+                    "context": {"namespace": "lens-deploy-69"},
                     "artifact": {"guide_id": "source-composition", "deployment_contract": {}},
                 }
             ]

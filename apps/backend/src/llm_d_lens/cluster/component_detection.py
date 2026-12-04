@@ -1,0 +1,2393 @@
+"""Detect whether a Lens-managed component already exists elsewhere in the cluster.
+
+A new cluster must not install a second copy of a component an administrator
+already runs in another namespace. Detection searches by the component's
+signature *across namespaces*, then decides from the component's own state:
+
+* installed and working normally -> skip the install and remember its namespace
+  and version;
+* installed but a different version than Lens requires -> error (never upgrade);
+* installed but unhealthy -> error;
+* confirmed absent -> install (Lens when it has permission, otherwise the
+  administrator script);
+* cannot be determined (insufficient permission) -> the administrator script
+  detects first and installs only when absent.
+
+The three layers from the design are represented here:
+
+1. user permission: read inventories, API discovery and direct object reads;
+2. administrator script: :func:`render_admin_detection_lines` renders kubectl
+   only detection and records per-component results in the handoff marker;
+3. functional checks: GatewayClass ``Accepted``, ready DaemonSets/Deployments,
+   CRD ``Established``, NFD node labels and GPU resources.
+
+Hardware signatures and required versions come from the hardware profile or the
+provider/version catalog, never from a vendor branch in a consumer.
+"""
+
+# ruff: noqa: E501 - long strings are generated bash detection lines
+
+from __future__ import annotations
+
+import json
+import logging
+import re
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass, field
+from datetime import UTC, datetime, timedelta
+from typing import Any
+
+from llm_d_lens.infrastructure.process import CommandResult
+
+logger = logging.getLogger(__name__)
+
+__all__ = [
+    "COMPONENT_STATE_ABSENT",
+    "COMPONENT_STATE_INSTALLED",
+    "COMPONENT_STATE_RUNNING",
+    "COMPONENT_STATE_SKIPPED",
+    "COMPONENT_STATE_UNHEALTHY",
+    "COMPONENT_STATE_UNKNOWN",
+    "COMPONENT_STATE_VERSION_MISMATCH",
+    "COMPONENT_STATE_VERSION_UNKNOWN",
+    "ComponentDetection",
+    "DetectionSpec",
+    "component_specs",
+    "detect_component",
+    "detect_components",
+    "detection_payload",
+    "detection_summary",
+    "authoritative_components",
+    "authoritative_locations",
+    "merge_authoritative_results",
+    "run_component_decision",
+    "with_run_component_decision",
+    "fresh_components",
+    "marker_component_data",
+    "merge_created_crds",
+    "operation_component_key",
+    "operation_installs_crds",
+    "read_marker_components",
+    "read_marker_created_crds",
+    "read_marker_namespaces",
+    "merge_namespace_ownership",
+    "namespace_ownership",
+    "render_admin_detection_lines",
+]
+
+COMPONENT_STATE_RUNNING = "running"
+COMPONENT_STATE_SKIPPED = "skipped-existing"
+COMPONENT_STATE_INSTALLED = "installed"
+COMPONENT_STATE_VERSION_MISMATCH = "version-mismatch"
+COMPONENT_STATE_VERSION_UNKNOWN = "version-unknown"
+COMPONENT_STATE_UNHEALTHY = "unhealthy"
+COMPONENT_STATE_ABSENT = "absent"
+COMPONENT_STATE_UNKNOWN = "unknown"
+
+#: Worker/master workload names used by Node Feature Discovery installations.
+_NFD_WORKER_NAME_CONTAINS = ("node-feature-discovery-worker", "nfd-worker")
+_NFD_MASTER_NAME_CONTAINS = ("node-feature-discovery-master", "nfd-master")
+#: A workload with more restarts than this, recently, is considered unstable.
+_MAX_RESTARTS = 5
+#: A node/container-level crash that is unhealthy even before the restart count is high.
+_CRASH_WAITING_REASONS = frozenset(
+    {
+        "CrashLoopBackOff",
+        "RunContainerError",
+        "CreateContainerError",
+        "CreateContainerConfigError",
+    }
+)
+#: Only terminations inside this window count toward the restart-loop decision.
+_RECENT_RESTART_WINDOW = timedelta(minutes=15)
+
+_KUBECTL_TIMEOUT = 30
+_HELM_TIMEOUT = 30
+_VERSION_PREFIX_RE = re.compile(r"^[vV]")
+_SAFE_MARKER_KEY_RE = re.compile(r"[^A-Za-z0-9_.-]+")
+#: CRD annotations that carry the installed bundle/chart version, in priority order.
+_CRD_VERSION_ANNOTATIONS = (
+    "gateway.networking.k8s.io/bundle-version",
+    "operatorframework.io/bundle-version",
+    "olm.operatorframework.io/bundle-version",
+    "bundle-version",
+)
+#: API versions Lens' own manifests use for the required CRDs.
+_CRD_SERVED_VERSIONS = {
+    "gateways.gateway.networking.k8s.io": "v1",
+    "httproutes.gateway.networking.k8s.io": "v1",
+    "inferencepools.inference.networking.k8s.io": "v1",
+    "inferencemodelrewrites.llm-d.ai": "v1alpha2",
+    "leaderworkersets.leaderworkerset.x-k8s.io": "v1",
+    "disaggregatedsets.disaggregatedset.x-k8s.io": "v1",
+}
+
+
+@dataclass(frozen=True)
+class DetectionSpec:
+    """How to find one component and what Lens requires from it."""
+
+    key: str
+    title: str
+    namespace: str
+    kind: str  # deployment | daemonset | gatewayclass | nfd | monitoring
+    required_version: str | None = None
+    selector: tuple[tuple[str, str], ...] = ()
+    names: tuple[str, ...] = ()
+    name_contains: tuple[str, ...] = ()
+    release_names: tuple[str, ...] = ()
+    controller_name: str | None = None
+    #: Preferred object name when several objects match the same controller/signature.
+    preferred_name: str | None = None
+    api_group: str | None = None
+    driver: str | None = None
+    resource_prefix: str | None = None
+    service_name_contains: tuple[str, ...] = ()
+    optional: bool = False
+    #: The component is owned by Lens and always installed in the lens namespace;
+    #: it cannot be reused from elsewhere (the monitoring stack).
+    always_install: bool = False
+    #: Lens manages this component only in its plan/lens namespace. Other
+    #: namespaces are ignored; presence there is neither reused nor an error.
+    managed_namespace: bool = False
+    #: Alternative workload matchers (a workload matching ANY matcher matches).
+    #: Each mapping may contain name_contains, name, namespace, label or
+    #: template_label (pod-template labels) conditions.
+    matchers: tuple[Mapping[str, str], ...] = ()
+    #: Required node labels for a ``nfd-rules`` component.
+    node_labels: tuple[tuple[str, str], ...] = ()
+    #: Required CRDs and their pinned bundle-version markers for a ``crds`` component.
+    crd_versions: tuple[tuple[str, str | None], ...] = ()
+    #: Required served API versions keyed by CRD name.
+    crd_served_versions: tuple[tuple[str, str], ...] = ()
+
+
+@dataclass
+class ComponentDetection:
+    """Result of detecting one component."""
+
+    key: str
+    title: str
+    state: str
+    namespace: str | None = None
+    version: str | None = None
+    required_version: str | None = None
+    detail: str | None = None
+    #: Provider-controller namespace, when detection can locate it (Envoy Gateway ``eg``).
+    controller_namespace: str | None = None
+
+    @property
+    def is_skipped(self) -> bool:
+        return self.state in {COMPONENT_STATE_RUNNING, COMPONENT_STATE_SKIPPED, COMPONENT_STATE_INSTALLED}
+
+    @property
+    def is_error(self) -> bool:
+        return self.state in {
+            COMPONENT_STATE_VERSION_MISMATCH,
+            COMPONENT_STATE_VERSION_UNKNOWN,
+            COMPONENT_STATE_UNHEALTHY,
+        }
+
+    @property
+    def needs_install(self) -> bool:
+        return self.state == COMPONENT_STATE_ABSENT
+
+    @property
+    def unknown(self) -> bool:
+        return self.state == COMPONENT_STATE_UNKNOWN
+
+    def action(self) -> str:
+        if self.is_skipped:
+            return "skip"
+        if self.is_error:
+            return "error"
+        if self.needs_install:
+            return "install"
+        return "admin"
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "key": self.key,
+            "title": self.title,
+            "state": self.state,
+            "namespace": self.namespace,
+            "version": self.version,
+            "requiredVersion": self.required_version,
+            "detail": self.detail,
+            "action": self.action(),
+        }
+
+
+def _normalize_version(value: str | None) -> str | None:
+    if value is None:
+        return None
+    text = str(value).strip()
+    return _VERSION_PREFIX_RE.sub("", text) or None
+
+
+def _versions_match(detected: str | None, required: str | None) -> bool:
+    if required is None:
+        return True
+    if detected is None:
+        return False
+    return _normalize_version(detected) == _normalize_version(required)
+
+
+def _labels(item: Mapping[str, Any]) -> Mapping[str, str]:
+    return {str(k): str(v) for k, v in ((item.get("metadata") or {}).get("labels") or {}).items()}
+
+
+def _pod_template_labels(item: Mapping[str, Any]) -> Mapping[str, str]:
+    template = (item.get("spec") or {}).get("template") or {}
+    metadata = template.get("metadata") or {}
+    return {str(k): str(v) for k, v in (metadata.get("labels") or {}).items()}
+
+
+def _matches_matcher(item: Mapping[str, Any], matcher: Mapping[str, str]) -> bool:
+    metadata = item.get("metadata") or {}
+    name = str(metadata.get("name") or "").lower()
+    namespace = str(metadata.get("namespace") or "")
+    labels = _labels(item)
+    template_labels = _pod_template_labels(item)
+    for key, raw_value in matcher.items():
+        value = str(raw_value)
+        if key == "name_contains":
+            if value.lower() not in name:
+                return False
+        elif key == "name":
+            if value.lower() != name:
+                return False
+        elif key == "namespace":
+            if value != namespace:
+                return False
+        elif key == "label":
+            label_key, _, label_value = value.partition("=")
+            if labels.get(label_key) != label_value:
+                return False
+        elif key == "template_label":
+            label_key, _, label_value = value.partition("=")
+            if template_labels.get(label_key) != label_value:
+                return False
+        else:
+            return False
+    return bool(matcher)
+
+
+def _matches_workload(item: Mapping[str, Any], spec: DetectionSpec) -> bool:
+    if spec.matchers:
+        return any(_matches_matcher(item, matcher) for matcher in spec.matchers)
+    metadata = item.get("metadata") or {}
+    name = str(metadata.get("name") or "").lower()
+    if spec.names and name not in {value.lower() for value in spec.names}:
+        return False
+    if spec.name_contains and not any(token.lower() in name for token in spec.name_contains):
+        return False
+    labels = _labels(item)
+    return all(labels.get(key) == value for key, value in spec.selector)
+
+
+def _container_images(item: Mapping[str, Any]) -> list[str]:
+    pod_spec = ((item.get("spec") or {}).get("template") or {}).get("spec") or {}
+    return [
+        str((container or {}).get("image") or "").strip()
+        for container in (pod_spec.get("containers") or ())
+        if str((container or {}).get("image") or "").strip()
+    ]
+
+
+def _image_tag(image: str) -> str | None:
+    reference = image.split("@", 1)[0]
+    last = reference.rsplit("/", 1)[-1]
+    if ":" not in last:
+        return None
+    return last.rsplit(":", 1)[1].strip() or None
+
+
+def _workload_version(item: Mapping[str, Any]) -> str | None:
+    labels = _labels(item)
+    for key in ("app.kubernetes.io/version", "version"):
+        value = labels.get(key)
+        if value:
+            return value
+    for image in _container_images(item):
+        tag = _image_tag(image)
+        if tag:
+            return tag
+    return None
+
+
+def _deployment_ready(item: Mapping[str, Any]) -> tuple[bool, str | None]:
+    spec = item.get("spec") or {}
+    status = item.get("status") or {}
+    desired = int(spec.get("replicas", 1) or 1)
+    ready = int(status.get("readyReplicas") or 0)
+    generation = int((item.get("metadata") or {}).get("generation") or 0)
+    observed = int(status.get("observedGeneration") or generation or 0)
+    if generation and observed < generation:
+        return False, "the Deployment has not observed its latest spec"
+    if desired > 0 and ready < desired:
+        return False, f"only {ready}/{desired} replicas are ready"
+    return True, None
+
+
+def _selector_matches(labels: Mapping[str, str], selector: Mapping[str, str]) -> bool:
+    return bool(selector) and all(labels.get(key) == value for key, value in selector.items())
+
+
+def _termination_is_recent(container: Mapping[str, Any], now: datetime) -> bool:
+    terminated = (container.get("lastState") or {}).get("terminated") or {}
+    finished_at = str((terminated or {}).get("finishedAt") or "").strip()
+    if not finished_at:
+        return False
+    try:
+        finished = datetime.fromisoformat(finished_at.replace("Z", "+00:00"))
+    except ValueError:
+        return False
+    if finished.tzinfo is None:
+        finished = finished.replace(tzinfo=UTC)
+    return now - finished <= _RECENT_RESTART_WINDOW
+
+
+def _restart_reason(item: Mapping[str, Any], pods: Sequence[Mapping[str, Any]] | None, *, kind: str) -> str | None:
+    """A workload with a recent crash loop, not one that restarted long ago."""
+    if not pods:
+        return None
+    selector = ((item.get("spec") or {}).get("selector") or {}).get("matchLabels") or {}
+    if not isinstance(selector, Mapping) or not selector:
+        return None
+    namespace = str((item.get("metadata") or {}).get("namespace") or "")
+    now = datetime.now(UTC)
+    for pod in pods:
+        metadata = pod.get("metadata") or {}
+        if str(metadata.get("namespace") or "") != namespace:
+            continue
+        if not _selector_matches(_labels(pod), {str(k): str(v) for k, v in selector.items()}):
+            continue
+        for container in (pod.get("status") or {}).get("containerStatuses") or ():
+            container = container or {}
+            name = str(container.get("name") or "")
+            waiting = ((container.get("state") or {}).get("waiting") or {}).get("reason")
+            if str(waiting or "") in _CRASH_WAITING_REASONS:
+                return f"{kind} pod {metadata.get('name')} container {name} is waiting with {waiting}"
+            restarts = int(container.get("restartCount") or 0)
+            if restarts > _MAX_RESTARTS and not bool(container.get("ready")) and _termination_is_recent(container, now):
+                return f"{kind} pod {metadata.get('name')} container {name} restarted {restarts} times recently"
+    return None
+
+
+def _daemonset_ready(item: Mapping[str, Any]) -> tuple[bool, str | None]:
+    status = item.get("status") or {}
+    desired = int(status.get("desiredNumberScheduled") or 0)
+    ready = int(status.get("numberReady") or 0)
+    if desired <= 0:
+        return False, "the DaemonSet does not target any node"
+    if ready < desired:
+        return False, f"only {ready}/{desired} nodes are ready"
+    return True, None
+
+
+def _condition_accepted(item: Mapping[str, Any]) -> bool:
+    for condition in (item.get("status") or {}).get("conditions") or ():
+        if (condition or {}).get("type") == "Accepted" and str((condition or {}).get("status")) == "True":
+            return True
+    return False
+
+
+def _crd_version(item: Mapping[str, Any]) -> str | None:
+    annotations = {str(k): str(v) for k, v in ((item.get("metadata") or {}).get("annotations") or {}).items()}
+    for key in _CRD_VERSION_ANNOTATIONS:
+        value = annotations.get(key)
+        if value:
+            return value
+    return None
+
+
+def _crd_established(item: Mapping[str, Any]) -> bool:
+    for condition in (item.get("status") or {}).get("conditions") or ():
+        if (condition or {}).get("type") == "Established" and str((condition or {}).get("status")) == "True":
+            return True
+    return False
+
+
+def _release_chart_base(chart: str) -> str:
+    """Strip a Helm chart's version suffix (``name-1.2.3`` -> ``name``)."""
+    return re.sub(r"-\d+(?:\.\d+)*(?:[-+][0-9A-Za-z.-]+)?$", "", str(chart or "")).strip()
+
+
+def _release_name_matches(release: Mapping[str, Any], spec: DetectionSpec) -> bool:
+    if not spec.release_names:
+        return False
+    wanted = {str(name).lower() for name in spec.release_names}
+    aliases = {name.removesuffix("-chart") for name in wanted}
+    name = str(release.get("name") or "").lower()
+    chart_base = _release_chart_base(str(release.get("chart") or "")).lower()
+    return name in wanted or chart_base in wanted or name in aliases or chart_base in aliases
+
+
+def _release_version(release: Mapping[str, Any]) -> str | None:
+    for key in ("app_version", "appVersion"):
+        value = release.get(key)
+        if value:
+            return str(value)
+    chart = str(release.get("chart") or "")
+    match = re.search(r"(\d+(?:\.\d+)+(?:[-+][0-9A-Za-z.-]+)?)$", chart)
+    return match.group(1) if match else None
+
+
+def _helm_release_version(
+    releases: Sequence[Mapping[str, Any]], spec: DetectionSpec, namespace: str | None = None
+) -> str | None:
+    """Resolve the version from a release tied to the matched workload.
+
+    Prefer a release in the workload's namespace (and among those, the
+    configured release-name priority). Only fall back to a name-only match when
+    exactly one release matches; otherwise the workload labels/image decide, so
+    another namespace's similarly named release cannot supply the version.
+    """
+    if not spec.release_names:
+        return None
+    candidates = [release for release in releases if _release_name_matches(release, spec)]
+    if not candidates:
+        return None
+    priority = {str(name).lower(): index for index, name in enumerate(spec.release_names)}
+    same_namespace = [release for release in candidates if str(release.get("namespace") or "") == (namespace or "")]
+    pool = same_namespace if spec.managed_namespace else same_namespace or (candidates if len(candidates) == 1 else [])
+    if not pool:
+        return None
+    pool.sort(
+        key=lambda release: (
+            priority.get(str(release.get("name") or "").lower(), len(priority)),
+            str(release.get("name") or ""),
+        )
+    )
+    return _release_version(pool[0])
+
+
+@dataclass
+class _Inventory:
+    """Cluster-wide reads shared by every component; unreadable types stay unknown."""
+
+    runner: Any
+    deployments: list[Mapping[str, Any]] | None = None
+    daemonsets: list[Mapping[str, Any]] | None = None
+    services: list[Mapping[str, Any]] | None = None
+    endpoints: list[Mapping[str, Any]] | None = None
+    pods: list[Mapping[str, Any]] | None = None
+    gatewayclasses: list[Mapping[str, Any]] | None = None
+    resourceslices: list[Mapping[str, Any]] | None = None
+    nodes: list[Mapping[str, Any]] | None = None
+    crds: list[Mapping[str, Any]] | None = None
+    prometheuses: list[Mapping[str, Any]] | None = None
+    releases: list[Mapping[str, Any]] | None = None
+    api_groups: set[str] | None = None
+    unreadable: set[str] = field(default_factory=set)
+
+    async def _load(self, name: str, argv: Sequence[str]) -> list[Mapping[str, Any]] | None:
+        if name in self.unreadable:
+            return None
+        try:
+            result = await self.runner.run(list(argv), timeout=_KUBECTL_TIMEOUT)
+        except (FileNotFoundError, TimeoutError, OSError):
+            self.unreadable.add(name)
+            return None
+        if not isinstance(result, CommandResult):
+            self.unreadable.add(name)
+            return None
+        if result.returncode != 0:
+            message = f"{result.stderr or ''} {result.stdout or ''}".lower()
+            if "notfound" in message or "not found" in message or "doesn't have a resource type" in message:
+                return []
+            self.unreadable.add(name)
+            return None
+        try:
+            payload = json.loads(result.stdout or "{}")
+        except (TypeError, ValueError):
+            self.unreadable.add(name)
+            return None
+        items = payload.get("items") if isinstance(payload, Mapping) else None
+        if not isinstance(items, list):
+            self.unreadable.add(name)
+            return None
+        return [item for item in items if isinstance(item, Mapping)]
+
+    async def load_deployments(self):
+        if self.deployments is None:
+            self.deployments = await self._load(
+                "deployments", ["kubectl", "get", "deployments", "--all-namespaces", "-o", "json"]
+            )
+        return self.deployments
+
+    async def load_daemonsets(self):
+        if self.daemonsets is None:
+            self.daemonsets = await self._load(
+                "daemonsets", ["kubectl", "get", "daemonsets", "--all-namespaces", "-o", "json"]
+            )
+        return self.daemonsets
+
+    async def load_services(self):
+        if self.services is None:
+            self.services = await self._load(
+                "services", ["kubectl", "get", "services", "--all-namespaces", "-o", "json"]
+            )
+        return self.services
+
+    async def load_endpoints(self):
+        if self.endpoints is None:
+            self.endpoints = await self._load(
+                "endpoints", ["kubectl", "get", "endpoints", "--all-namespaces", "-o", "json"]
+            )
+        return self.endpoints
+
+    async def load_pods(self):
+        if self.pods is None:
+            self.pods = await self._load("pods", ["kubectl", "get", "pods", "--all-namespaces", "-o", "json"])
+        return self.pods
+
+    async def load_gatewayclasses(self):
+        if self.gatewayclasses is None:
+            self.gatewayclasses = await self._load("gatewayclasses", ["kubectl", "get", "gatewayclasses", "-o", "json"])
+        return self.gatewayclasses
+
+    async def load_resourceslices(self):
+        if self.resourceslices is None:
+            self.resourceslices = await self._load("resourceslices", ["kubectl", "get", "resourceslices", "-o", "json"])
+        return self.resourceslices
+
+    async def load_nodes(self):
+        if self.nodes is None:
+            self.nodes = await self._load("nodes", ["kubectl", "get", "nodes", "-o", "json"])
+        return self.nodes
+
+    async def load_crds(self):
+        if self.crds is None:
+            self.crds = await self._load("crds", ["kubectl", "get", "customresourcedefinitions", "-o", "json"])
+        return self.crds
+
+    async def load_prometheuses(self):
+        if self.prometheuses is None:
+            self.prometheuses = await self._load(
+                "prometheuses", ["kubectl", "get", "prometheuses", "--all-namespaces", "-o", "json"]
+            )
+        return self.prometheuses
+
+    async def load_api_groups(self) -> set[str] | None:
+        if self.api_groups is not None:
+            return self.api_groups
+        groups: set[str] = {""}
+        try:
+            result = await self.runner.run(["kubectl", "get", "--raw", "/apis"], timeout=_KUBECTL_TIMEOUT)
+        except (FileNotFoundError, TimeoutError, OSError):
+            return None
+        if not isinstance(result, CommandResult) or result.returncode != 0:
+            return None
+        try:
+            payload = json.loads(result.stdout or "{}")
+        except (TypeError, ValueError):
+            return None
+        for group in payload.get("groups") or ():
+            name = (group or {}).get("name")
+            if name:
+                groups.add(str(name))
+        self.api_groups = groups
+        return groups
+
+    async def load_releases(self) -> list[Mapping[str, Any]]:
+        if self.releases is not None:
+            return self.releases
+        try:
+            result = await self.runner.run(["helm", "list", "--all-namespaces", "-o", "json"], timeout=_HELM_TIMEOUT)
+        except (FileNotFoundError, TimeoutError, OSError):
+            self.releases = []
+            return self.releases
+        if not isinstance(result, CommandResult) or result.returncode != 0:
+            self.releases = []
+            return self.releases
+        try:
+            payload = json.loads(result.stdout or "[]")
+        except (TypeError, ValueError):
+            payload = []
+        self.releases = [item for item in payload if isinstance(item, Mapping)] if isinstance(payload, list) else []
+        return self.releases
+
+    async def has_api_group(self, group: str | None) -> bool:
+        if not group:
+            return True
+        groups = await self.load_api_groups()
+        return bool(groups and group in groups)
+
+
+def _plan_namespace(plan: Any) -> str:
+    namespace = str(getattr(plan, "lens_namespace", "") or "")
+    if namespace:
+        return namespace
+    gateway = getattr(plan, "gateway", None)
+    return str(getattr(gateway, "namespace", "") or "") or "default"
+
+
+def _gateway_specs(plan: Any) -> list[DetectionSpec]:
+    provider = getattr(getattr(plan, "gateway", None), "provider", "") or ""
+    if not provider or provider == "gke":
+        return []
+    from llm_d_lens.model_service.gateway_providers import provider_spec  # noqa: PLC0415
+    from llm_d_lens.versions import gateway_provider_version  # noqa: PLC0415
+
+    spec = provider_spec(provider)
+    required = {
+        "istio": gateway_provider_version("istio"),
+        "envoy-ai-gateway": gateway_provider_version("envoy-ai-gateway"),
+        "agentgateway": gateway_provider_version("agentgateway"),
+    }.get(provider)
+    release_names = {
+        # The AI Gateway control plane release is the version Lens requires;
+        # the Envoy Gateway base release may lag it.
+        "envoy-ai-gateway": ("aieg", "aieg-crd", "eg"),
+        "agentgateway": ("agentgateway", "agentgateway-crds"),
+        "istio": ("istiod",),
+    }.get(provider, ())
+    name_contains = {
+        "istio": ("istiod",),
+        "envoy-ai-gateway": ("ai-gateway", "envoy-ai-gateway", "envoy-gateway"),
+        "agentgateway": ("agentgateway",),
+    }.get(provider, ())
+    return [
+        DetectionSpec(
+            key=f"gateway:{provider}",
+            title=spec.display_name,
+            namespace=_plan_namespace(plan),
+            kind="gatewayclass",
+            required_version=required,
+            release_names=release_names,
+            controller_name=spec.controller_name,
+            preferred_name=spec.gateway_class,
+            name_contains=name_contains,
+            api_group="gateway.networking.k8s.io",
+        )
+    ]
+
+
+def _accelerator_specs(plan: Any) -> list[DetectionSpec]:
+    specs: list[DetectionSpec] = []
+    namespace = _plan_namespace(plan)
+    from llm_d_lens.hardware.registry import get_profile  # noqa: PLC0415
+    from llm_d_lens.hardware.resolver import resolve_by_accelerator_key  # noqa: PLC0415
+
+    for accelerator in getattr(plan, "accelerators", []) or []:
+        key = getattr(accelerator, "profile", None) or getattr(accelerator, "vendor", "")
+        try:
+            profile = get_profile(key)
+        except Exception:  # noqa: BLE001
+            profile = resolve_by_accelerator_key(key)
+        driver = getattr(profile, "driver", None)
+        mode = driver.mode(getattr(accelerator, "mode", "")) if driver is not None else None
+        if mode is None:
+            continue
+        vendor = getattr(profile, "vendor", "")
+        matchers = tuple(dict(matcher) for matcher in (getattr(mode, "daemonset_matchers", ()) or ()))
+        manifest_ref = str(getattr(mode, "manifest_ref", "") or "")
+        release_base = manifest_ref.rsplit("/", 1)[-1]
+        release_names = [release_base] if release_base else []
+        if release_base.endswith("-chart"):
+            release_names.append(release_base[: -len("-chart")])
+        access_mode = getattr(accelerator, "mode", "")
+        specs.append(
+            DetectionSpec(
+                key=f"accelerator:{vendor}:{access_mode}",
+                title=f"{vendor} {access_mode} driver",
+                namespace=namespace,
+                kind="daemonset",
+                required_version=getattr(mode, "chart_version", None) or None,
+                matchers=matchers,
+                release_names=tuple(name for name in release_names if name),
+                driver=(
+                    profile.device_classes[0]
+                    if access_mode == "dra" and getattr(profile, "device_classes", None)
+                    else None
+                ),
+                resource_prefix=(
+                    profile.resource_prefixes[0]
+                    if access_mode == "plugin" and getattr(profile, "resource_prefixes", None)
+                    else None
+                ),
+            )
+        )
+    return specs
+
+
+def _nfd_spec(plan: Any) -> DetectionSpec | None:
+    if not (getattr(plan, "accelerators", []) or []):
+        return None
+    return DetectionSpec(
+        key="nfd",
+        title="Node Feature Discovery",
+        namespace=_plan_namespace(plan),
+        kind="nfd",
+        name_contains=_NFD_WORKER_NAME_CONTAINS,
+        api_group="nfd.k8s-sigs.io",
+    )
+
+
+def _nfd_rules_spec(plan: Any) -> DetectionSpec | None:
+    """The profile labels Lens' NodeFeatureRules are responsible for."""
+    from llm_d_lens.hardware.registry import get_profile  # noqa: PLC0415
+    from llm_d_lens.hardware.resolver import resolve_by_accelerator_key  # noqa: PLC0415
+
+    labels: dict[str, str] = {}
+    for accelerator in getattr(plan, "accelerators", []) or []:
+        key = getattr(accelerator, "profile", None) or getattr(accelerator, "vendor", "")
+        try:
+            profile = get_profile(key)
+        except Exception:  # noqa: BLE001
+            profile = resolve_by_accelerator_key(key)
+        driver = getattr(profile, "driver", None)
+        refs = tuple(getattr(driver, "nfd_manifest_refs", ()) or ())
+        if not any("node-feature-rules" in str(ref) for ref in refs):
+            continue
+        selector = getattr(profile, "node_label_selector", None)
+        if selector is None:
+            selector = getattr(getattr(profile, "presence", None), "node_label_selector", None)
+        labels.update({str(k): str(v) for k, v in (selector or {}).items()})
+    if not labels:
+        return None
+    return DetectionSpec(
+        key="nfd-rules",
+        title="GPU NodeFeatureRules",
+        namespace=_plan_namespace(plan),
+        kind="nfd-rules",
+        node_labels=tuple(sorted(labels.items())),
+    )
+
+
+def _monitoring_specs(plan: Any) -> list[DetectionSpec]:
+    monitoring = getattr(plan, "monitoring", None)
+    if monitoring is None:
+        return []
+    namespace = _plan_namespace(plan)
+    specs: list[DetectionSpec] = []
+    if getattr(monitoring, "mode", "managed") == "managed":
+        specs.append(
+            DetectionSpec(
+                key="monitoring",
+                title="Cluster monitoring stack",
+                namespace=namespace,
+                kind="monitoring",
+                release_names=("kube-prometheus-stack",),
+                service_name_contains=("-prometheus",),
+                always_install=True,
+            )
+        )
+    if getattr(monitoring, "install_accelerator_exporters", True):
+        from llm_d_lens.hardware.registry import get_profile  # noqa: PLC0415
+        from llm_d_lens.monitoring.accelerator.registry import (  # noqa: PLC0415
+            get_registered_provider,
+            provider_id_for_profile,
+        )
+
+        seen: set[str] = set()
+        for accelerator in getattr(plan, "accelerators", []) or []:
+            key = getattr(accelerator, "profile", None) or getattr(accelerator, "vendor", "")
+            try:
+                profile = get_profile(key)
+            except Exception:  # noqa: BLE001 - resolve a vendor alias to its profile
+                from llm_d_lens.hardware.resolver import resolve_by_accelerator_key  # noqa: PLC0415
+
+                profile = resolve_by_accelerator_key(key)
+            if profile is None:
+                logger.warning("Exporter detection skipped for an unknown hardware profile %r", key)
+                continue
+            provider_id = provider_id_for_profile(profile)
+            if not provider_id or provider_id in seen:
+                continue
+            provider = get_registered_provider(provider_id)
+            if provider is None:
+                continue
+            capability = provider.capability()
+            seen.add(provider_id)
+            specs.append(
+                DetectionSpec(
+                    key=f"exporter:{provider_id}",
+                    title=f"{capability.display_name} metrics exporter",
+                    namespace=namespace,
+                    kind="daemonset",
+                    release_names=(capability.release_name,),
+                    name_contains=(capability.release_name,),
+                    selector=(("app.kubernetes.io/name", capability.release_name),),
+                )
+            )
+    return specs
+
+
+def _crd_pairs(
+    bundle_names: Mapping[str, Sequence[str]], versions: Mapping[str, str | None]
+) -> tuple[tuple[str, str | None], ...]:
+    return tuple((name, versions.get(bundle)) for bundle, names in bundle_names.items() for name in names)
+
+
+def _crd_served_versions(names: Sequence[str]) -> tuple[tuple[str, str], ...]:
+    return tuple((name, _CRD_SERVED_VERSIONS[name]) for name in names if name in _CRD_SERVED_VERSIONS)
+
+
+def _gateway_crd_specs(plan: Any) -> list[DetectionSpec]:
+    provider = getattr(getattr(plan, "gateway", None), "provider", "") or ""
+    if not provider or provider == "gke":
+        return []
+    from llm_d_lens.cluster.gateway_crds import REQUIRED_CRDS  # noqa: PLC0415
+    from llm_d_lens.versions import stack  # noqa: PLC0415
+
+    current = stack()
+    versions = {
+        "gateway_api": current.k8s_gateway_api,
+        "gateway_api_inference_extension": current.k8s_gateway_api_inference_extension,
+        "llm_d_router": current.llm_d_router,
+    }
+    return [
+        DetectionSpec(
+            key="gateway.crds",
+            title="Pinned Gateway API CRDs",
+            namespace=_plan_namespace(plan),
+            kind="crds",
+            crd_versions=_crd_pairs(REQUIRED_CRDS, versions),
+            crd_served_versions=_crd_served_versions([name for names in REQUIRED_CRDS.values() for name in names]),
+        )
+    ]
+
+
+def _stack_crd_specs(plan: Any) -> list[DetectionSpec]:
+    stack_config = getattr(plan, "stack", None)
+    if not getattr(stack_config, "crds_enabled", False):
+        return []
+    provider = getattr(getattr(plan, "gateway", None), "provider", "") or ""
+    from llm_d_lens.cluster.gateway_crds import REQUIRED_CRDS  # noqa: PLC0415
+    from llm_d_lens.versions import stack  # noqa: PLC0415
+
+    current = stack()
+    versions = {
+        "gateway_api": current.k8s_gateway_api,
+        "gateway_api_inference_extension": current.k8s_gateway_api_inference_extension,
+        "llm_d_router": current.llm_d_router,
+    }
+    selected = {
+        bundle: names for bundle, names in REQUIRED_CRDS.items() if not (provider == "gke" and bundle == "gateway_api")
+    }
+    return [
+        DetectionSpec(
+            key="stack.crds",
+            title="Pinned llm-d stack CRDs",
+            namespace=_plan_namespace(plan),
+            kind="crds",
+            crd_versions=_crd_pairs(selected, versions),
+            crd_served_versions=_crd_served_versions([name for names in selected.values() for name in names]),
+        )
+    ]
+
+
+def _lws_crd_spec(plan: Any) -> DetectionSpec | None:
+    stack_config = getattr(plan, "stack", None)
+    if not getattr(stack_config, "lws_enabled", False):
+        return None
+    from llm_d_lens.cluster.operations import LWS_CRDS  # noqa: PLC0415
+    from llm_d_lens.versions import lws_version  # noqa: PLC0415
+
+    version = getattr(stack_config, "lws_version", None) or lws_version()
+    return DetectionSpec(
+        key="lws.crds",
+        title="LeaderWorkerSet CRDs",
+        namespace=_plan_namespace(plan),
+        kind="crds",
+        required_version=version,
+        crd_versions=tuple((name, version) for name in LWS_CRDS),
+        crd_served_versions=_crd_served_versions(LWS_CRDS),
+    )
+
+
+def component_specs(plan: Any) -> tuple[DetectionSpec, ...]:
+    """Every component this plan may install, in install order."""
+    specs: list[DetectionSpec] = list(_gateway_specs(plan))
+    specs.extend(_gateway_crd_specs(plan))
+    specs.extend(_stack_crd_specs(plan))
+    lws_crds = _lws_crd_spec(plan)
+    if lws_crds is not None:
+        specs.append(lws_crds)
+    gateway = getattr(plan, "gateway", None)
+    provider = getattr(gateway, "provider", "") or ""
+    stack = getattr(plan, "stack", None)
+    if provider and provider != "gke":
+        from llm_d_lens.versions import inference_payload_processor_version  # noqa: PLC0415
+
+        specs.append(
+            DetectionSpec(
+                key="ipp",
+                title="Inference Payload Processor",
+                namespace=_plan_namespace(plan),
+                kind="deployment",
+                required_version=(getattr(stack, "ipp_version", None) or inference_payload_processor_version()),
+                name_contains=("payload-processor", "lens-ipp"),
+                release_names=("lens-ipp",),
+                service_name_contains=("payload-processor", "lens-ipp"),
+                managed_namespace=True,
+            )
+        )
+    if getattr(stack, "lws_enabled", False):
+        from llm_d_lens.versions import lws_version as current_lws_version  # noqa: PLC0415
+
+        specs.append(
+            DetectionSpec(
+                key="lws",
+                title="LeaderWorkerSet",
+                namespace=_plan_namespace(plan),
+                kind="deployment",
+                required_version=(getattr(stack, "lws_version", None) or current_lws_version()),
+                selector=(("app.kubernetes.io/name", "lws"),),
+                name_contains=("lws-controller", "lws"),
+                release_names=("lws",),
+                api_group="leaderworkerset.x-k8s.io",
+                service_name_contains=("webhook",),
+            )
+        )
+    specs.extend(_accelerator_specs(plan))
+    nfd = _nfd_spec(plan)
+    if nfd is not None:
+        specs.append(nfd)
+    nfd_rules = _nfd_rules_spec(plan)
+    if nfd_rules is not None:
+        specs.append(nfd_rules)
+    specs.extend(_monitoring_specs(plan))
+    return tuple(specs)
+
+
+def operation_component_key(operation: Any) -> str | None:
+    """Map an operation to the detection component it installs (if any)."""
+    explicit = getattr(operation, "component_key", None)
+    if explicit:
+        return str(explicit)
+    operation_id = str(getattr(operation, "id", ""))
+    if operation_id.startswith("gateway.provider."):
+        provider = getattr(operation, "component_provider", None)
+        return f"gateway:{provider}" if provider else None
+    if operation_id == "gateway.ipp":
+        return "ipp"
+    if operation_id == "lws.controller":
+        return "lws"
+    if operation_id == "monitoring.stack":
+        return "monitoring"
+    if operation_id.startswith("monitoring.accelerator."):
+        return f"exporter:{operation_id[len('monitoring.accelerator.') :]}"
+    if operation_id.startswith("accelerator.nvidia.") or operation_id.startswith("accelerator.intel."):
+        return str(getattr(operation, "component_key", "") or "") or None
+    return None
+
+
+def _version_or_error(
+    spec: DetectionSpec, namespace: str, version: str | None, *, healthy: bool, reason: str | None = None
+) -> ComponentDetection:
+    if spec.always_install:
+        # Monitoring is always installed by Lens in the lens namespace; a
+        # readable, healthy Prometheus there is simply Lens' own earlier install.
+        return ComponentDetection(
+            key=spec.key,
+            title=spec.title,
+            state=COMPONENT_STATE_SKIPPED,
+            namespace=namespace,
+            required_version=spec.required_version,
+        )
+    if spec.managed_namespace:
+        # Lens owns this component in its own namespace. A healthy copy at the
+        # required version is reused; anything else is reinstalled/upgraded
+        # there instead of being treated as a foreign component error.
+        if healthy and _versions_match(version, spec.required_version):
+            return ComponentDetection(
+                key=spec.key,
+                title=spec.title,
+                state=COMPONENT_STATE_SKIPPED,
+                namespace=namespace,
+                version=version,
+                required_version=spec.required_version,
+            )
+        return ComponentDetection(
+            key=spec.key,
+            title=spec.title,
+            state=COMPONENT_STATE_ABSENT,
+            namespace=namespace,
+            required_version=spec.required_version,
+            detail=(f"Lens manages {spec.title} in namespace {namespace}; it will be installed or upgraded there."),
+        )
+    if version is None and spec.required_version is not None:
+        return ComponentDetection(
+            key=spec.key,
+            title=spec.title,
+            state=COMPONENT_STATE_VERSION_UNKNOWN,
+            namespace=namespace,
+            required_version=spec.required_version,
+            detail=(
+                f"{spec.title} exists in namespace {namespace}, but its version cannot be read. "
+                "Ask an administrator to confirm the version before Lens uses it."
+            ),
+        )
+    if not _versions_match(version, spec.required_version):
+        return ComponentDetection(
+            key=spec.key,
+            title=spec.title,
+            state=COMPONENT_STATE_VERSION_MISMATCH,
+            namespace=namespace,
+            version=version,
+            required_version=spec.required_version,
+            detail=(
+                f"{spec.title} is installed in namespace {namespace} at version {version}, "
+                f"but Lens requires {spec.required_version}. Lens never upgrades an existing component."
+            ),
+        )
+    if not healthy:
+        return ComponentDetection(
+            key=spec.key,
+            title=spec.title,
+            state=COMPONENT_STATE_UNHEALTHY,
+            namespace=namespace,
+            version=version,
+            required_version=spec.required_version,
+            detail=f"{spec.title} in namespace {namespace} is not working normally: {reason or 'not ready'}.",
+        )
+    return ComponentDetection(
+        key=spec.key,
+        title=spec.title,
+        state=COMPONENT_STATE_SKIPPED,
+        namespace=namespace,
+        version=version,
+        required_version=spec.required_version,
+    )
+
+
+async def _service_endpoints_ready(
+    inventory: _Inventory, namespace: str, name_contains: Sequence[str]
+) -> tuple[bool, str | None]:
+    if not name_contains:
+        return True, None
+    services = await inventory.load_services()
+    endpoints = await inventory.load_endpoints()
+    if services is None or endpoints is None:
+        return True, None
+    matched = [
+        str((item.get("metadata") or {}).get("name") or "")
+        for item in services
+        if str((item.get("metadata") or {}).get("namespace") or "") == namespace
+        and any(token in str((item.get("metadata") or {}).get("name") or "").lower() for token in name_contains)
+    ]
+    if not matched:
+        return True, None
+    ready = {
+        str((item.get("metadata") or {}).get("name") or "")
+        for item in endpoints
+        if str((item.get("metadata") or {}).get("namespace") or "") == namespace
+        and any((subset or {}).get("addresses") for subset in (item.get("subsets") or ()))
+    }
+    return (any(name in ready for name in matched), "its Service has no ready endpoints")
+
+
+async def _detect_workload(inventory: _Inventory, spec: DetectionSpec, *, daemonset: bool) -> ComponentDetection:
+    items = await (inventory.load_daemonsets() if daemonset else inventory.load_deployments())
+    kind = "DaemonSets" if daemonset else "Deployments"
+    if items is None:
+        return ComponentDetection(
+            key=spec.key,
+            title=spec.title,
+            state=COMPONENT_STATE_UNKNOWN,
+            namespace=spec.namespace,
+            required_version=spec.required_version,
+            detail=f"Lens cannot list {kind}; an administrator must detect and install this component.",
+        )
+    matched = [
+        item
+        for item in items
+        if (not spec.managed_namespace or str((item.get("metadata") or {}).get("namespace") or "") == spec.namespace)
+        and _matches_workload(item, spec)
+    ]
+    if not matched:
+        return ComponentDetection(
+            key=spec.key,
+            title=spec.title,
+            state=COMPONENT_STATE_ABSENT,
+            namespace=spec.namespace,
+            required_version=spec.required_version,
+        )
+    item = matched[0]
+    namespace = str((item.get("metadata") or {}).get("namespace") or spec.namespace)
+    ready, reason = _daemonset_ready(item) if daemonset else _deployment_ready(item)
+    releases = await inventory.load_releases()
+    version = _helm_release_version(releases, spec, namespace) or _workload_version(item)
+    if version is None:
+        crds = await inventory.load_crds()
+        for crd in crds or ():
+            if spec.api_group and spec.api_group in str((crd.get("metadata") or {}).get("name") or ""):
+                version = _crd_version(crd)
+                if version:
+                    break
+    if ready:
+        endpoints_ok, endpoints_reason = await _service_endpoints_ready(
+            inventory, namespace, spec.service_name_contains
+        )
+        if not endpoints_ok:
+            ready, reason = False, endpoints_reason
+    if ready and spec.api_group:
+        groups = await inventory.load_api_groups()
+        if groups is not None and spec.api_group not in groups:
+            ready, reason = False, f"the {spec.api_group} API group is not served"
+    if ready:
+        restart = _restart_reason(
+            item,
+            await inventory.load_pods(),
+            kind="DaemonSet" if daemonset else "Deployment",
+        )
+        if restart:
+            ready, reason = False, restart
+    return _version_or_error(spec, namespace, version, healthy=ready, reason=reason)
+
+
+async def _detect_gatewayclass(inventory: _Inventory, spec: DetectionSpec) -> ComponentDetection:
+    gatewayclasses = await inventory.load_gatewayclasses()
+    if gatewayclasses is None:
+        return ComponentDetection(
+            key=spec.key,
+            title=spec.title,
+            state=COMPONENT_STATE_UNKNOWN,
+            namespace=spec.namespace,
+            required_version=spec.required_version,
+            detail="Lens cannot list GatewayClasses; an administrator must detect and install this component.",
+        )
+    matched = [
+        item
+        for item in gatewayclasses
+        if str((item.get("spec") or {}).get("controllerName") or "") == spec.controller_name
+    ]
+    if not matched:
+        return ComponentDetection(
+            key=spec.key,
+            title=spec.title,
+            state=COMPONENT_STATE_ABSENT,
+            namespace=spec.namespace,
+            required_version=spec.required_version,
+        )
+    # Envoy Gateway and Envoy AI Gateway can share a controller name; prefer
+    # the GatewayClass named for this provider instead of whichever sorts first.
+    wanted_names = {str(spec.preferred_name).lower()} if spec.preferred_name else set()
+    matched.sort(
+        key=lambda item: (
+            str((item.get("metadata") or {}).get("name") or "").lower() not in wanted_names,
+            str((item.get("metadata") or {}).get("name") or ""),
+        )
+    )
+    item = matched[0]
+    deployments = await inventory.load_deployments()
+    namespace = spec.namespace
+    deployment = None
+    if deployments is not None:
+        matching_deployments = [candidate for candidate in deployments if _matches_workload(candidate, spec)]
+        # Prefer the most specific signature (for example "ai-gateway" over
+        # "envoy-gateway" when both providers are installed).
+        tokens = [token.lower() for token in spec.name_contains]
+        matching_deployments.sort(
+            key=lambda candidate: min(
+                (
+                    index
+                    for index, token in enumerate(tokens)
+                    if token in str((candidate.get("metadata") or {}).get("name") or "").lower()
+                ),
+                default=len(tokens),
+            )
+        )
+        if matching_deployments:
+            deployment = matching_deployments[0]
+            namespace = str((deployment.get("metadata") or {}).get("namespace") or namespace)
+    controller_namespace = None
+    if spec.key == "gateway:envoy-ai-gateway":
+        if deployments is not None:
+            for candidate in deployments:
+                metadata = candidate.get("metadata") or {}
+                name = str(metadata.get("name") or "").lower()
+                candidate_namespace = str(metadata.get("namespace") or "")
+                # Envoy Gateway ships the controller Deployment as
+                # ``envoy-gateway`` in newer charts and ``eg``/``eg-controller``
+                # in others; both live in the eg controller namespace.
+                if "envoy-gateway" in name or name in {"eg", "eg-controller"}:
+                    controller_namespace = candidate_namespace or None
+                    if controller_namespace:
+                        break
+        releases = await inventory.load_releases()
+        if controller_namespace is None and releases is not None:
+            for release in releases:
+                if str(release.get("name") or "").lower() == "eg":
+                    controller_namespace = str(release.get("namespace") or "") or None
+                    if controller_namespace:
+                        break
+    else:
+        releases = await inventory.load_releases()
+    version = _helm_release_version(releases, spec, namespace)
+    if version is None and deployment is not None:
+        version = _workload_version(deployment)
+    result = _version_or_error(
+        spec,
+        namespace,
+        version,
+        healthy=_condition_accepted(item),
+        reason="its GatewayClass is not Accepted",
+    )
+    result.controller_namespace = controller_namespace
+    return result
+
+
+async def _detect_node_labels(inventory: _Inventory, spec: DetectionSpec) -> ComponentDetection:
+    nodes = await inventory.load_nodes()
+    if nodes is None:
+        return ComponentDetection(
+            key=spec.key,
+            title=spec.title,
+            state=COMPONENT_STATE_UNKNOWN,
+            namespace=spec.namespace,
+            required_version=spec.required_version,
+            detail="Lens cannot read nodes; an administrator must detect this component.",
+        )
+    required = tuple(spec.node_labels)
+    if not required:
+        return ComponentDetection(
+            key=spec.key,
+            title=spec.title,
+            state=COMPONENT_STATE_SKIPPED,
+            namespace=spec.namespace,
+        )
+    if any(all(_labels(node).get(key) == value for key, value in required) for node in (nodes or ())):
+        return ComponentDetection(
+            key=spec.key,
+            title=spec.title,
+            state=COMPONENT_STATE_SKIPPED,
+            namespace=spec.namespace,
+            detail="The profile's node labels are present.",
+        )
+    return ComponentDetection(
+        key=spec.key,
+        title=spec.title,
+        state=COMPONENT_STATE_ABSENT,
+        namespace=spec.namespace,
+        detail="The profile's NodeFeatureRules are not applied yet.",
+    )
+
+
+async def _detect_nfd(inventory: _Inventory, spec: DetectionSpec) -> ComponentDetection:
+    daemonsets = await inventory.load_daemonsets()
+    deployments = await inventory.load_deployments()
+    if daemonsets is None and deployments is None:
+        return ComponentDetection(
+            key=spec.key,
+            title=spec.title,
+            state=COMPONENT_STATE_UNKNOWN,
+            namespace=spec.namespace,
+            required_version=spec.required_version,
+            detail="Lens cannot read NFD workloads; an administrator must detect this component.",
+        )
+    workers = [
+        item
+        for item in (daemonsets or ())
+        if any(token in str((item.get("metadata") or {}).get("name") or "").lower() for token in spec.name_contains)
+    ]
+    if not workers:
+        return ComponentDetection(
+            key=spec.key,
+            title=spec.title,
+            state=COMPONENT_STATE_ABSENT,
+            namespace=spec.namespace,
+            required_version=spec.required_version,
+        )
+    item = workers[0]
+    namespace = str((item.get("metadata") or {}).get("namespace") or spec.namespace)
+    ready, reason = _daemonset_ready(item)
+    if not ready:
+        return ComponentDetection(
+            key=spec.key,
+            title=spec.title,
+            state=COMPONENT_STATE_UNHEALTHY,
+            namespace=namespace,
+            required_version=spec.required_version,
+            detail=f"Node Feature Discovery in namespace {namespace} is not working normally: {reason}.",
+        )
+    masters = [
+        candidate
+        for candidate in (deployments or ())
+        if str((candidate.get("metadata") or {}).get("namespace") or "") == namespace
+        and any(
+            token in str((candidate.get("metadata") or {}).get("name") or "").lower()
+            for token in _NFD_MASTER_NAME_CONTAINS
+        )
+    ]
+    for master in masters:
+        master_ready, master_reason = _deployment_ready(master)
+        if not master_ready:
+            return ComponentDetection(
+                key=spec.key,
+                title=spec.title,
+                state=COMPONENT_STATE_UNHEALTHY,
+                namespace=namespace,
+                required_version=spec.required_version,
+                detail=(
+                    f"Node Feature Discovery master in namespace {namespace} is not working normally: {master_reason}."
+                ),
+            )
+    return ComponentDetection(
+        key=spec.key,
+        title=spec.title,
+        state=COMPONENT_STATE_SKIPPED,
+        namespace=namespace,
+        required_version=spec.required_version,
+    )
+
+
+async def _detect_monitoring(inventory: _Inventory, spec: DetectionSpec) -> ComponentDetection:
+    prometheuses = await inventory.load_prometheuses()
+    if prometheuses is None:
+        return ComponentDetection(
+            key=spec.key,
+            title=spec.title,
+            state=COMPONENT_STATE_UNKNOWN,
+            namespace=spec.namespace,
+            required_version=spec.required_version,
+            detail="Lens cannot list Prometheus resources; an administrator must detect this component.",
+        )
+    matched = [
+        item for item in prometheuses if str((item.get("metadata") or {}).get("namespace") or "") == spec.namespace
+    ]
+    if not matched:
+        return ComponentDetection(
+            key=spec.key,
+            title=spec.title,
+            state=COMPONENT_STATE_ABSENT,
+            namespace=spec.namespace,
+            required_version=spec.required_version,
+        )
+    item = matched[0]
+    available = int((item.get("status") or {}).get("availableReplicas") or 0)
+    replicas = int((item.get("spec") or {}).get("replicas", 1) or 1)
+    if available < replicas:
+        return ComponentDetection(
+            key=spec.key,
+            title=spec.title,
+            state=COMPONENT_STATE_UNHEALTHY,
+            namespace=spec.namespace,
+            required_version=spec.required_version,
+            detail=f"Prometheus in namespace {spec.namespace} has only {available}/{replicas} replicas available.",
+        )
+    services = await inventory.load_services()
+    if services is not None and not any(
+        str((service.get("metadata") or {}).get("namespace") or "") == spec.namespace
+        and any(
+            token in str((service.get("metadata") or {}).get("name") or "").lower()
+            for token in spec.service_name_contains
+        )
+        for service in services
+    ):
+        return ComponentDetection(
+            key=spec.key,
+            title=spec.title,
+            state=COMPONENT_STATE_UNHEALTHY,
+            namespace=spec.namespace,
+            required_version=spec.required_version,
+            detail=f"Prometheus in namespace {spec.namespace} has no query Service.",
+        )
+    return _version_or_error(spec, spec.namespace, None, healthy=True)
+
+
+async def _detect_gpu(inventory: _Inventory, spec: DetectionSpec) -> ComponentDetection | None:
+    if not (spec.driver or spec.resource_prefix):
+        return None
+    nodes = await inventory.load_nodes()
+    slices = await inventory.load_resourceslices()
+    if nodes is None and slices is None:
+        return ComponentDetection(
+            key=spec.key,
+            title=spec.title,
+            state=COMPONENT_STATE_UNKNOWN,
+            namespace=spec.namespace,
+            required_version=spec.required_version,
+            detail="Lens cannot read nodes or DRA resources; an administrator must detect this component.",
+        )
+    if spec.driver and any(str((item.get("spec") or {}).get("driver") or "") == spec.driver for item in (slices or ())):
+        if spec.required_version is not None:
+            # The driver workload was not readable/matched, so its version
+            # cannot be confirmed from ResourceSlices alone.
+            return ComponentDetection(
+                key=spec.key,
+                title=spec.title,
+                state=COMPONENT_STATE_UNKNOWN,
+                namespace=spec.namespace,
+                required_version=spec.required_version,
+                detail=(
+                    "The DRA driver publishes ResourceSlices, but Lens cannot read its workload "
+                    "version; an administrator must detect this component."
+                ),
+            )
+        return ComponentDetection(
+            key=spec.key,
+            title=spec.title,
+            state=COMPONENT_STATE_SKIPPED,
+            namespace=spec.namespace,
+            required_version=spec.required_version,
+            detail="The DRA driver publishes ResourceSlices.",
+        )
+    if spec.resource_prefix and any(
+        any(str(key).startswith(spec.resource_prefix) for key in ((node.get("status") or {}).get("allocatable") or {}))
+        for node in (nodes or ())
+    ):
+        if spec.required_version is not None:
+            return ComponentDetection(
+                key=spec.key,
+                title=spec.title,
+                state=COMPONENT_STATE_UNKNOWN,
+                namespace=spec.namespace,
+                required_version=spec.required_version,
+                detail=(
+                    "Nodes advertise the accelerator resource, but Lens cannot read the driver "
+                    "workload version; an administrator must detect this component."
+                ),
+            )
+        return ComponentDetection(
+            key=spec.key,
+            title=spec.title,
+            state=COMPONENT_STATE_SKIPPED,
+            namespace=spec.namespace,
+            required_version=spec.required_version,
+            detail="Nodes advertise the accelerator resource.",
+        )
+    return None
+
+
+async def _detect_crds(inventory: _Inventory, spec: DetectionSpec) -> ComponentDetection:
+    crds = await inventory.load_crds()
+    if crds is None:
+        return ComponentDetection(
+            key=spec.key,
+            title=spec.title,
+            state=COMPONENT_STATE_UNKNOWN,
+            namespace=spec.namespace,
+            required_version=spec.required_version,
+            detail="Lens cannot list CustomResourceDefinitions; an administrator must detect this component.",
+        )
+    by_name = {str((item.get("metadata") or {}).get("name") or ""): item for item in (crds or ())}
+    for name, _pinned in spec.crd_versions:
+        item = by_name.get(name)
+        if item is None or not _crd_established(item):
+            return ComponentDetection(
+                key=spec.key,
+                title=spec.title,
+                state=COMPONENT_STATE_ABSENT,
+                namespace=spec.namespace,
+                required_version=spec.required_version,
+                detail=f"The required CRD {name} is missing or not Established.",
+            )
+    for name, served_version in spec.crd_served_versions:
+        versions = (by_name[name].get("spec") or {}).get("versions") or ()
+        if not any(
+            str((version or {}).get("name") or "") == served_version and bool((version or {}).get("served"))
+            for version in versions
+        ):
+            return ComponentDetection(
+                key=spec.key,
+                title=spec.title,
+                state=COMPONENT_STATE_VERSION_MISMATCH,
+                namespace=spec.namespace,
+                required_version=served_version,
+                detail=(f"The CRD {name} does not serve {served_version}, which Lens requires."),
+            )
+    detected_version: str | None = None
+    for name, pinned in spec.crd_versions:
+        marker = _crd_version(by_name[name])
+        if marker and detected_version is None:
+            detected_version = marker
+        if marker and pinned and not _versions_match(marker, pinned):
+            return ComponentDetection(
+                key=spec.key,
+                title=spec.title,
+                state=COMPONENT_STATE_VERSION_MISMATCH,
+                namespace=spec.namespace,
+                version=marker,
+                required_version=pinned,
+                detail=(
+                    f"The CRD {name} declares bundle version {marker}, but Lens requires {pinned}. "
+                    "Lens never downgrades an existing CRD bundle."
+                ),
+            )
+    return ComponentDetection(
+        key=spec.key,
+        title=spec.title,
+        state=COMPONENT_STATE_SKIPPED,
+        namespace=spec.namespace,
+        version=detected_version,
+        required_version=spec.required_version,
+    )
+
+
+async def detect_component(inventory: _Inventory, spec: DetectionSpec) -> ComponentDetection:
+    if spec.kind == "gatewayclass":
+        return await _detect_gatewayclass(inventory, spec)
+    if spec.kind == "nfd":
+        return await _detect_nfd(inventory, spec)
+    if spec.kind == "nfd-rules":
+        return await _detect_node_labels(inventory, spec)
+    if spec.kind == "crds":
+        return await _detect_crds(inventory, spec)
+    if spec.kind == "monitoring":
+        return await _detect_monitoring(inventory, spec)
+    if spec.kind == "daemonset":
+        if spec.driver or spec.resource_prefix:
+            # A present driver DaemonSet is judged on its own readiness/version;
+            # node GPU visibility is the fallback when no DaemonSet is found.
+            workload = await _detect_workload(inventory, spec, daemonset=True)
+            if workload.state != COMPONENT_STATE_ABSENT:
+                return workload
+            gpu = await _detect_gpu(inventory, spec)
+            return gpu if gpu is not None else workload
+        return await _detect_workload(inventory, spec, daemonset=True)
+    return await _detect_workload(inventory, spec, daemonset=False)
+
+
+async def detect_components(runner: Any, plan: Any) -> dict[str, ComponentDetection]:
+    """Detect every component the plan may install."""
+    inventory = _Inventory(runner=runner)
+    results: dict[str, ComponentDetection] = {}
+    for spec in component_specs(plan):
+        results[spec.key] = await detect_component(inventory, spec)
+    return results
+
+
+def detection_summary(results: Mapping[str, ComponentDetection]) -> dict[str, Any]:
+    components = [result.to_dict() for result in results.values()]
+    return {
+        "components": components,
+        "skipped": [item["key"] for item in components if item["action"] == "skip"],
+        "install": [item["key"] for item in components if item["action"] == "install"],
+        "errors": [item["key"] for item in components if item["action"] == "error"],
+        "adminRequired": [item["key"] for item in components if item["action"] == "admin"],
+    }
+
+
+def _marker_key(key: str) -> str:
+    return _SAFE_MARKER_KEY_RE.sub("-", key)[:200]
+
+
+def _authoritative_entry(result: ComponentDetection, *, source: str) -> dict[str, Any]:
+    return {
+        "namespace": result.namespace,
+        "version": result.version,
+        "requiredVersion": result.required_version,
+        "state": result.state,
+        "source": source,
+        "controllerNamespace": result.controller_namespace,
+        "updatedAt": datetime.now(UTC).isoformat(),
+    }
+
+
+def detection_payload(
+    results: Mapping[str, ComponentDetection],
+    plan_hash: str,
+    *,
+    existing: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Cache envelope plus authoritative locations for skipped/installed components.
+
+    Error results are deliberately not cached: they must be re-detected before
+    an operation is blocked so a user who fixed the cluster is not stuck for a
+    TTL. Authoritative locations do not expire and are kept separately. When
+    detection cannot determine a component, a previously recorded location
+    (for example from an administrator marker) is preserved.
+    """
+    cache_components = {key: result.to_dict() for key, result in results.items() if not result.is_error}
+    error_keys = [key for key, result in results.items() if result.is_error]
+    authoritative = authoritative_locations(existing)
+    for key, result in results.items():
+        if not (result.is_skipped or result.state == COMPONENT_STATE_RUNNING):
+            continue
+        previous = authoritative.get(key)
+        if previous is not None and previous.get("state") == COMPONENT_STATE_INSTALLED:
+            # Live detection cannot distinguish a Lens-installed component from
+            # one that predated Lens: it reports every healthy component as
+            # skipped-existing. Never downgrade the durable install record, or
+            # cluster deletion would later treat Lens-owned resources as
+            # pre-existing and keep them.
+            continue
+        entry = _authoritative_entry(result, source="lens")
+        if entry.get("controllerNamespace") is None and previous is not None:
+            entry["controllerNamespace"] = previous.get("controllerNamespace")
+        authoritative[key] = entry
+    # Start from the existing store so keys this function does not own (for
+    # example ``crdsCreated``) survive every re-detection and finalization.
+    payload: dict[str, Any] = dict(existing) if isinstance(existing, Mapping) else {}
+    payload["cache"] = {
+        "planHash": plan_hash,
+        "computedAt": datetime.now(UTC).isoformat(),
+        "components": cache_components,
+        # Errors are not cached as results; their presence forces the next
+        # evaluation to re-detect instead of trusting a stale failure.
+        "errorKeys": error_keys,
+    }
+    payload["authoritative"] = authoritative
+    return payload
+
+
+def authoritative_components(
+    results: Mapping[str, ComponentDetection],
+) -> dict[str, dict[str, Any]]:
+    return {key: _authoritative_entry(result, source="lens") for key, result in results.items()}
+
+
+def authoritative_locations(stored: Mapping[str, Any] | None) -> dict[str, dict[str, Any]]:
+    """Long-lived healthy component locations (Lens detection or administrator marker)."""
+    if not isinstance(stored, Mapping):
+        return {}
+    authoritative = stored.get("authoritative")
+    if not isinstance(authoritative, Mapping):
+        return {}
+    healthy = {COMPONENT_STATE_RUNNING, COMPONENT_STATE_SKIPPED, COMPONENT_STATE_INSTALLED}
+    return {
+        str(key): dict(value)
+        for key, value in authoritative.items()
+        if isinstance(value, Mapping) and str(value.get("state") or "") in healthy
+    }
+
+
+def merge_authoritative_results(
+    results: Mapping[str, ComponentDetection],
+    stored: Mapping[str, Any] | None,
+    specs: Sequence[DetectionSpec],
+) -> dict[str, ComponentDetection]:
+    """Replace undeterminable live results with persisted administrator locations."""
+    locations = authoritative_locations(stored)
+    if not locations:
+        return dict(results)
+    titles = {spec.key: spec.title for spec in specs}
+    merged = dict(results)
+    for key, entry in locations.items():
+        current = merged.get(key)
+        if current is not None and current.state != COMPONENT_STATE_UNKNOWN:
+            continue
+        title = current.title if current is not None else titles.get(key)
+        if title is None:
+            continue
+        source = str(entry.get("source") or "")
+        detail = (
+            "Using the previously recorded Lens component state."
+            if source == "lens"
+            else "Using the administrator handoff marker result."
+        )
+        merged[key] = ComponentDetection(
+            key=key,
+            title=title,
+            state=str(entry.get("state") or COMPONENT_STATE_SKIPPED),
+            namespace=str(entry.get("namespace") or "") or None,
+            version=str(entry.get("version") or "") or None,
+            required_version=str(entry.get("requiredVersion") or "") or None,
+            detail=detail,
+            controller_namespace=str(entry.get("controllerNamespace") or "") or None,
+        )
+    return merged
+
+
+def run_component_decision(stored: Mapping[str, Any] | None, token: str, key: str) -> dict[str, Any] | None:
+    """The install decision captured for one component earlier in this execution run."""
+    if not isinstance(stored, Mapping):
+        return None
+    decisions = stored.get("runDecisions")
+    if not isinstance(decisions, Mapping) or str(decisions.get("token") or "") != token:
+        return None
+    components = decisions.get("components")
+    if not isinstance(components, Mapping):
+        return None
+    entry = components.get(key)
+    return dict(entry) if isinstance(entry, Mapping) else None
+
+
+def with_run_component_decision(
+    stored: Mapping[str, Any] | None, token: str, key: str, entry: Mapping[str, Any]
+) -> dict[str, Any]:
+    """Return a copy of the detection store with this run's decision for ``key``."""
+    updated = dict(stored) if isinstance(stored, Mapping) else {}
+    decisions = updated.get("runDecisions")
+    if not isinstance(decisions, Mapping) or str(decisions.get("token") or "") != token:
+        components: dict[str, Any] = {}
+    else:
+        components = dict(decisions.get("components") or {})
+    components[key] = dict(entry)
+    updated["runDecisions"] = {"token": token, "components": components}
+    return updated
+
+
+def fresh_components(
+    stored: Mapping[str, Any] | None, plan_hash: str, *, ttl_seconds: int = 300
+) -> dict[str, dict[str, Any]] | None:
+    """Return fresh cache entries merged over authoritative locations for this plan.
+
+    Returns ``None`` when no fresh cache exists, so the caller re-detects;
+    authoritative locations alone are not treated as a complete detection.
+    """
+    cache = stored.get("cache") if isinstance(stored, Mapping) else None
+    if not isinstance(cache, Mapping) or cache.get("planHash") != plan_hash:
+        return None
+    computed_at = cache.get("computedAt")
+    components = cache.get("components")
+    if not isinstance(components, Mapping):
+        return None
+    if cache.get("errorKeys"):
+        # A previous run found an error component; re-detect rather than
+        # blocking the user from a cached failure they may have fixed.
+        return None
+    try:
+        moment = datetime.fromisoformat(str(computed_at).replace("Z", "+00:00"))
+    except (TypeError, ValueError):
+        return None
+    if moment.tzinfo is None:
+        moment = moment.replace(tzinfo=UTC)
+    if (datetime.now(UTC) - moment).total_seconds() > ttl_seconds:
+        return None
+    fresh = {str(key): dict(value) for key, value in components.items() if isinstance(value, Mapping)}
+    for key, entry in authoritative_locations(stored).items():
+        current = fresh.get(key)
+        if current is None or current.get("state") in {"absent", "unknown"}:
+            fresh[key] = dict(entry)
+    return fresh
+
+
+def marker_component_data(results: Mapping[str, ComponentDetection]) -> dict[str, str]:
+    """Per-component marker ConfigMap entries an administrator script writes back."""
+    data: dict[str, str] = {}
+    for key, result in results.items():
+        safe = _marker_key(key)
+        data[f"component.{safe}.key"] = key
+        data[f"component.{safe}.state"] = result.state
+        if result.namespace:
+            data[f"component.{safe}.namespace"] = result.namespace
+        if result.version:
+            data[f"component.{safe}.version"] = result.version
+        if result.required_version:
+            data[f"component.{safe}.requiredVersion"] = result.required_version
+        if result.detail:
+            data[f"component.{safe}.detail"] = result.detail[:1024]
+        if result.controller_namespace:
+            data[f"component.{safe}.controllerNamespace"] = result.controller_namespace
+    return data
+
+
+def read_marker_components(data: Mapping[str, Any]) -> dict[str, dict[str, Any]]:
+    """Parse per-component results out of an admin handoff marker ConfigMap.
+
+    Marker data keys are sanitized (dots/slashes/colons are not safe in a
+    ConfigMap key), so each entry carries the original component key in a
+    ``component.<safe>.key`` field and is re-keyed here.
+    """
+    raw_components: dict[str, dict[str, Any]] = {}
+    for raw_key, raw_value in (data or {}).items():
+        key = str(raw_key)
+        if not key.startswith("component."):
+            continue
+        remainder = key[len("component.") :]
+        component_key, _, field_name = remainder.rpartition(".")
+        if not component_key or not field_name:
+            continue
+        raw_components.setdefault(component_key, {})[field_name] = str(raw_value)
+    components: dict[str, dict[str, Any]] = {}
+    for safe, entry in raw_components.items():
+        original = str(entry.get("key") or safe)
+        components[original] = entry
+    return components
+
+
+def operation_installs_crds(operation: Any) -> bool:
+    """Whether a catalog operation may create cluster-scoped CRDs when it succeeds.
+
+    Only operations whose install source Lens controls are snapshotted, so an
+    invalid or arbitrary operation never triggers a Kubernetes read before its
+    own validation. Helm/manifests-from-chart catalog entries carry a component
+    key; the pinned apply operations are identified by id and CRD waits.
+    """
+    apply = getattr(operation, "apply", None)
+    if apply is None:
+        return False
+    operation_id = str(getattr(operation, "id", "") or "")
+    component_key = str(getattr(operation, "component_key", "") or "")
+    if operation_id in {"gateway.crds", "stack.crds", "lws.crds"}:
+        return True
+    if any(getattr(wait, "kind", None) == "crd-established" for wait in (getattr(apply, "wait", ()) or ())):
+        return bool(component_key)
+    if getattr(apply, "kind", None) in {"helm", "manifests_from_chart"}:
+        return bool(component_key)
+    manifests = getattr(apply, "manifests", ()) or ()
+    return any(
+        isinstance(document, Mapping) and document.get("kind") == "CustomResourceDefinition" for document in manifests
+    )
+
+
+def read_marker_namespaces(data: Mapping[str, Any]) -> dict[str, dict[str, Any]]:
+    """Parse namespace creation proof out of an admin handoff marker.
+
+    Marker keys are ``namespace.<safe>.name`` and
+    ``namespace.<safe>.createdByLens``; ConfigMap keys are sanitized, so the
+    original namespace name is carried in the ``name`` field.
+    """
+    raw: dict[str, dict[str, str]] = {}
+    for raw_key, raw_value in (data or {}).items():
+        key = str(raw_key)
+        if not key.startswith("namespace."):
+            continue
+        safe, _, field_name = key[len("namespace.") :].rpartition(".")
+        if not safe or not field_name:
+            continue
+        raw.setdefault(safe, {})[field_name] = str(raw_value)
+    entries: dict[str, dict[str, Any]] = {}
+    for entry in raw.values():
+        namespace = str(entry.get("name") or "").strip()
+        if not namespace:
+            continue
+        entries[namespace] = {
+            "createdByLens": str(entry.get("createdByLens") or "").strip().lower() == "true",
+            "source": "admin",
+        }
+    return entries
+
+
+def merge_namespace_ownership(
+    stored: Mapping[str, Any] | None, entries: Mapping[str, Mapping[str, Any]]
+) -> dict[str, Any]:
+    updated = dict(stored) if isinstance(stored, Mapping) else {}
+    namespaces = updated.get("namespaces")
+    namespaces = dict(namespaces) if isinstance(namespaces, Mapping) else {}
+    for namespace, entry in entries.items():
+        key = str(namespace)
+        previous = namespaces.get(key)
+        previous = dict(previous) if isinstance(previous, Mapping) else {}
+        merged = {**previous, **dict(entry)}
+        # Creation is sticky: a later "already existed" observation (for
+        # example a retry or another create_if_absent op in the unified lens
+        # namespace) must never erase proof that Lens created it.
+        merged["createdByLens"] = bool(previous.get("createdByLens")) or bool(entry.get("createdByLens"))
+        namespaces[key] = merged
+    updated["namespaces"] = namespaces
+    return updated
+
+
+def namespace_ownership(stored: Mapping[str, Any] | None, namespace: str) -> dict[str, Any] | None:
+    """Return the recorded ``createdByLens`` evidence for ``namespace``, if any."""
+    if not isinstance(stored, Mapping):
+        return None
+    namespaces = stored.get("namespaces")
+    if not isinstance(namespaces, Mapping):
+        return None
+    entry = namespaces.get(namespace)
+    return dict(entry) if isinstance(entry, Mapping) else None
+
+
+def merge_created_crds(stored: Mapping[str, Any] | None, created: Mapping[str, Sequence[str]]) -> dict[str, Any]:
+    """Union CRDs Lens created into the store's top-level ``crdsCreated`` map.
+
+    Deliberately does not touch ``authoritative``: creating the CRDs of a
+    non-final operation (for example ``lws.crds``) must not make the component
+    look installed and skip its final operation (``lws.controller``).
+    """
+    updated = dict(stored) if isinstance(stored, Mapping) else {}
+    existing = updated.get("crdsCreated")
+    mapping = dict(existing) if isinstance(existing, Mapping) else {}
+    for key, names in created.items():
+        if not key:
+            continue
+        current = mapping.get(key)
+        current_names = {str(name) for name in current} if isinstance(current, Sequence) else set()
+        mapping[str(key)] = sorted(current_names | {str(name) for name in names if name})
+    updated["crdsCreated"] = mapping
+    return updated
+
+
+def read_marker_created_crds(data: Mapping[str, Any]) -> dict[str, list[str]]:
+    """Parse ``crd.created.<safe>`` marker entries into component -> CRD names.
+
+    Values are ``<component key>|<original CRD name>`` because the ConfigMap key
+    itself is sanitized and cannot carry the component key or dotted CRD name.
+    """
+    created: dict[str, list[str]] = {}
+    for raw_key, raw_value in (data or {}).items():
+        if not str(raw_key).startswith("crd.created."):
+            continue
+        component, separator, name = str(raw_value).partition("|")
+        if not separator or not component or not name:
+            continue
+        created.setdefault(component, [])
+        if name not in created[component]:
+            created[component].append(name)
+    return created
+
+
+def _bash_quote(value: str) -> str:
+    return "'" + value.replace("'", "'\\''") + "'"
+
+
+def _bash_function_name(key: str) -> str:
+    return "lens_detect_" + re.sub(r"[^A-Za-z0-9]+", "_", key)
+
+
+def _matcher_label_columns(matchers: Sequence[Mapping[str, str]]) -> list[tuple[str, str]]:
+    columns: list[tuple[str, str]] = []
+    seen: set[tuple[str, str]] = set()
+    for matcher in matchers:
+        for kind in ("label", "template_label"):
+            raw = matcher.get(kind)
+            if not raw:
+                continue
+            key, _, _value = str(raw).partition("=")
+            if key and (kind, key) not in seen:
+                seen.add((kind, key))
+                columns.append((kind, key))
+    return columns
+
+
+def _bash_matcher_expression(matcher: Mapping[str, str], label_vars: Mapping[tuple[str, str], str]) -> str:
+    parts: list[str] = []
+    for key, raw_value in matcher.items():
+        value = str(raw_value)
+        if key == "name_contains":
+            parts.append(f'[[ "$item_name_lower" == *{_bash_quote(value.lower())}* ]]')
+        elif key == "name":
+            parts.append(f'[[ "$item_name_lower" == {_bash_quote(value.lower())} ]]')
+        elif key == "namespace":
+            parts.append(f'[[ "$item_ns" == {_bash_quote(value)} ]]')
+        elif key in {"label", "template_label"}:
+            label_key, _, label_value = value.partition("=")
+            variable = label_vars.get((key, label_key))
+            if variable is None:
+                parts.append("[[ 1 == 0 ]]")
+            else:
+                parts.append(f'[[ "${variable}" == {_bash_quote(label_value)} ]]')
+        else:
+            parts.append("[[ 1 == 0 ]]")
+    return " && ".join(parts) if parts else "[[ 1 == 0 ]]"
+
+
+def _matches_any_name_line(name_line: str, candidates: Sequence[str]) -> bool:
+    lowered = name_line.lower()
+    return any(token.lower() in lowered for token in candidates if token)
+
+
+def _render_detection_function(spec: DetectionSpec) -> list[str]:
+    function = _bash_function_name(spec.key)
+    required = _bash_quote(spec.required_version or "")
+    namespace = _bash_quote(spec.namespace)
+    ns = namespace
+    lines = [
+        f"{function}() {{",
+        "  lens_detect_reset",
+        f"  local required={required} ns={ns} key={_bash_quote(spec.key)} name='' version='' ready_reason=''",
+    ]
+    if spec.kind == "gatewayclass":
+        controller = _bash_quote(spec.controller_name or "")
+        candidates = [*spec.names, *spec.name_contains]
+        lines.extend(
+            [
+                f"  local controller={controller} row=''",
+                '  row="$(kubectl get gatewayclasses -o jsonpath=\'{range .items[*]}{.spec.controllerName}{"|"}{.metadata.name}{"\\n"}{end}\' 2>/dev/null | grep -F "$controller|" | head -n 1 || true)"',
+                *(
+                    [
+                        f"  local preferred={_bash_quote(spec.preferred_name)} preferred_controller=''",
+                        '  preferred_controller="$(kubectl get gatewayclass "$preferred" -o jsonpath=\'{.spec.controllerName}\' 2>/dev/null || true)"',
+                        '  if [[ "$preferred_controller" == "$controller" ]]; then row="$controller|$preferred"; fi',
+                    ]
+                    if spec.preferred_name
+                    else []
+                ),
+                '  if [[ -z "$row" ]]; then LENS_DETECT_STATE="absent"; lens_detect_record "$key" "$LENS_DETECT_STATE" "$ns" "" "$required"; return 0; fi',
+                '  name="${row#*|}"',
+                '  LENS_DETECT_STATE="skipped-existing"',
+                '  if [[ "$(kubectl get gatewayclass "$name" -o jsonpath=\'{.status.conditions[?(@.type=="Accepted")].status}\' 2>/dev/null || true)" != "True" ]]; then',
+                '    LENS_DETECT_STATE="unhealthy"; LENS_DETECT_DETAIL="GatewayClass $name is not Accepted"',
+                "  fi",
+            ]
+        )
+        if candidates:
+            lines.extend(
+                [
+                    "  found=''",
+                    "  for token in " + " ".join(_bash_quote(token.lower()) for token in candidates) + "; do",
+                    '    found="$(kubectl get deployments --all-namespaces -o jsonpath=\'{range .items[*]}{.metadata.namespace}/{.metadata.name}{"\\n"}{end}\' 2>/dev/null '
+                    '| grep -Fim1 "$token" || true)"',
+                    '    [[ -n "$found" ]] && break',
+                    "  done",
+                    '  if [[ -n "$found" ]]; then ns="${found%%/*}"; name="${found##*/}"; version="$(lens_workload_version deployment "$ns" "$name")"; fi',
+                ]
+            )
+        else:
+            lines.append('  version=""')
+        if spec.key == "gateway:envoy-ai-gateway":
+            lines.extend(
+                [
+                    "  controller_found=''",
+                    '  controller_found="$(kubectl get deployments --all-namespaces -o jsonpath=\'{range .items[*]}{.metadata.namespace}/{.metadata.name}{"\\n"}{end}\' 2>/dev/null '
+                    '| grep -Fim1 envoy-gateway || true)"',
+                    '  [[ -n "$controller_found" ]] && LENS_DETECT_CONTROLLER_NS="${controller_found%%/*}"',
+                ]
+            )
+    elif spec.kind == "monitoring":
+        lines.extend(
+            [
+                '  name="$(kubectl get prometheus -n "$ns" -o jsonpath=\'{.items[0].metadata.name}\' 2>/dev/null || true)"',
+                '  if [[ -z "$name" ]]; then LENS_DETECT_STATE="absent"; lens_detect_record "$key" "$LENS_DETECT_STATE" "$ns" "" "$required"; return 0; fi',
+                "  local available replicas",
+                '  available="$(kubectl get prometheus "$name" -n "$ns" -o jsonpath=\'{.status.availableReplicas}\' 2>/dev/null || true)"',
+                '  replicas="$(kubectl get prometheus "$name" -n "$ns" -o jsonpath=\'{.spec.replicas}\' 2>/dev/null || true)"',
+                '  replicas="${replicas:-1}"',
+                '  LENS_DETECT_STATE="skipped-existing"',
+                '  if [[ -z "$available" || "$available" -lt "$replicas" ]]; then',
+                '    LENS_DETECT_STATE="unhealthy"; LENS_DETECT_DETAIL="Prometheus $name is not ready"',
+                "  fi",
+            ]
+        )
+    elif spec.kind == "nfd":
+        worker_tokens = " ".join(_bash_quote(token.lower()) for token in _NFD_WORKER_NAME_CONTAINS)
+        master_tokens = " ".join(_bash_quote(token.lower()) for token in _NFD_MASTER_NAME_CONTAINS)
+        lines.extend(
+            [
+                "  local worker='' master=''",
+                "  for token in " + worker_tokens + "; do",
+                '    worker="$(kubectl get daemonsets --all-namespaces -o jsonpath=\'{range .items[*]}{.metadata.namespace}/{.metadata.name}{"\\n"}{end}\' 2>/dev/null | grep -Fim1 "$token" || true)"',
+                '    [[ -n "$worker" ]] && break',
+                "  done",
+                '  if [[ -z "$worker" ]]; then LENS_DETECT_STATE="absent"; lens_detect_record "$key" "$LENS_DETECT_STATE" "$ns" "" "$required"; return 0; fi',
+                '  ns="${worker%%/*}"; name="${worker##*/}"',
+                '  LENS_DETECT_STATE="skipped-existing"',
+                '  if ! lens_ds_ready "$ns" "$name"; then LENS_DETECT_STATE="unhealthy"; LENS_DETECT_DETAIL="$LENS_READY_REASON"; fi',
+                "  for token in " + master_tokens + "; do",
+                '    master="$(kubectl get deployments -n "$ns" -o jsonpath=\'{range .items[*]}{.metadata.name}{"\\n"}{end}\' 2>/dev/null | grep -Fim1 "$token" || true)"',
+                '    [[ -n "$master" ]] && break',
+                "  done",
+                '  if [[ -n "$master" ]] && ! lens_deploy_ready "$ns" "$master"; then LENS_DETECT_STATE="unhealthy"; LENS_DETECT_DETAIL="$LENS_READY_REASON"; fi',
+            ]
+        )
+    elif spec.kind == "nfd-rules":
+        selector = ",".join(f"{key}={value}" for key, value in spec.node_labels)
+        quoted_selector = _bash_quote(selector)
+        lines.extend(
+            [
+                f"  local selector={quoted_selector} matching=''",
+                '  matching="$(kubectl get nodes -l "$selector" -o name 2>/dev/null || true)"',
+                '  if [[ -n "$matching" ]]; then',
+                '    LENS_DETECT_STATE="skipped-existing"',
+                "  else",
+                '    LENS_DETECT_STATE="absent"',
+                '    LENS_DETECT_DETAIL="The profile NodeFeatureRules are not applied yet"',
+                "  fi",
+                '  lens_detect_record "$key" "$LENS_DETECT_STATE" "$ns" "" "$required"; return 0',
+            ]
+        )
+    elif spec.kind == "crds":
+        lines.append("  local missing=0 mismatch=0 marker='' version='' crd_required=''")
+        for name, pinned in spec.crd_versions:
+            quoted_name = _bash_quote(name)
+            quoted_pinned = _bash_quote(pinned or "")
+            lines.append(f"  crd_required={quoted_pinned}")
+            lines.append(f"  if ! kubectl get crd {quoted_name} >/dev/null 2>&1; then missing=1; fi")
+            lines.append(
+                f'  if [[ "$(kubectl get crd {quoted_name} -o jsonpath=\'{{.status.conditions[?(@.type=="Established")].status}}\' 2>/dev/null || true)" != "True" ]]; then missing=1; fi'
+            )
+            lines.append("  marker=''")
+            for annotation in _CRD_VERSION_ANNOTATIONS:
+                escaped = annotation.replace(".", "\\.")
+                lines.append(
+                    f'  if [[ -z "$marker" ]]; then marker="$(kubectl get crd {quoted_name} -o jsonpath=\'{{.metadata.annotations.{escaped}}}\' 2>/dev/null || true)"; fi'
+                )
+            lines.append(
+                '  if [[ -z "$version" && -n "$marker" ]]; then version="$marker"; required="$crd_required"; fi'
+            )
+            lines.append(
+                f'  if [[ -n "$marker" && -n "$crd_required" && "${{marker#[vV]}}" != "${{crd_required#[vV]}}" ]]; then mismatch=1; version="$marker"; required="$crd_required"; LENS_DETECT_DETAIL="CRD {name} declares $marker, Lens requires $crd_required"; fi'
+            )
+        for name, served_version in spec.crd_served_versions:
+            quoted_name = _bash_quote(name)
+            lines.append(
+                f'  if [[ "$(kubectl get crd {quoted_name} -o jsonpath=\'{{.spec.versions[?(@.name=="{served_version}")].served}}\' 2>/dev/null || true)" != "true" ]]; then mismatch=1; LENS_DETECT_DETAIL="CRD {name} does not serve {served_version}, which Lens requires"; fi'
+            )
+        lines.extend(
+            [
+                '  if [[ "$missing" == "1" ]]; then LENS_DETECT_STATE="absent"; lens_detect_record "$key" "$LENS_DETECT_STATE" "$ns" "$version" "$required"; return 0; fi',
+                '  if [[ "$mismatch" == "1" ]]; then LENS_DETECT_STATE="version-mismatch"; lens_detect_record "$key" "$LENS_DETECT_STATE" "$ns" "$version" "$required"; return 0; fi',
+                '  LENS_DETECT_STATE="skipped-existing"',
+                '  lens_detect_record "$key" "$LENS_DETECT_STATE" "$ns" "$version" "$required"; return 0',
+            ]
+        )
+    else:
+        kind = "daemonset" if spec.kind == "daemonset" else "deployment"
+        selector = ",".join(f"{key}={value}" for key, value in spec.selector)
+        candidates = [*spec.names, *spec.name_contains]
+        namespace_flag = ' -n "$ns"' if spec.managed_namespace else " --all-namespaces"
+        selector_flag = f" -l {_bash_quote(selector)}" if selector else ""
+        label_columns = _matcher_label_columns(spec.matchers)
+        label_vars = {column: f"item_{column[0]}_{index}" for index, column in enumerate(label_columns)}
+        columns = [".metadata.namespace", ".metadata.name"]
+        for label_kind, label_key in label_columns:
+            escaped_key = label_key.replace(".", "\\.")
+            prefix = ".metadata.labels" if label_kind == "label" else ".spec.template.metadata.labels"
+            columns.append(f"{prefix}.{escaped_key}")
+        column_paths = '{"\\u001f"}'.join(f"{{{column}}}" for column in columns)
+        read_variables = " ".join(["item_ns", "item_name", *label_vars.values()])
+        query = (
+            f"kubectl get {kind}s{namespace_flag}{selector_flag} "
+            f"-o jsonpath='{{range .items[*]}}{column_paths}{{\"\\n\"}}{{end}}'"
+        )
+        lines.append(f"  while IFS=$'\\x1f' read -r {read_variables}; do")
+        lines.append('    [[ -n "$item_ns" && -n "$item_name" ]] || continue')
+        lines.append('    item_name_lower="${item_name,,}"')
+        if spec.matchers:
+            lines.append("    matched=0")
+            for matcher in spec.matchers:
+                lines.append(f"    if {_bash_matcher_expression(matcher, label_vars)}; then matched=1; fi")
+            lines.append('    if (( matched )); then ns="$item_ns"; name="$item_name"; break; fi')
+        elif candidates:
+            lines.append("    for token in " + " ".join(_bash_quote(token.lower()) for token in candidates) + "; do")
+            lines.append(
+                '      if [[ "$item_name_lower" == *"$token"* ]]; then ns="$item_ns"; name="$item_name"; break 2; fi'
+            )
+            lines.append("    done")
+        else:
+            lines.append('    ns="$item_ns"; name="$item_name"; break')
+        lines.append(f"  done < <({query} 2>/dev/null || true)")
+        lines.append('  if [[ -z "$name" ]]; then')
+        fallback_lines: list[str] = []
+        if spec.driver or spec.resource_prefix:
+            fallback_lines.extend(
+                [
+                    "    slice_ok=0; node_ok=0; slice_driver=''; allocatable=''",
+                    '    slice_driver="$(kubectl get resourceslices -o jsonpath=\'{range .items[*]}{.spec.driver}{"\\n"}{end}\' 2>/dev/null)" && slice_ok=1',
+                    '    allocatable="$(kubectl get nodes -o jsonpath=\'{range .items[*]}{.status.allocatable}{"\\n"}{end}\' 2>/dev/null)" && node_ok=1',
+                    "    if (( !slice_ok && !node_ok )); then",
+                    '      LENS_DETECT_STATE="unknown"',
+                    '      LENS_DETECT_DETAIL="Lens cannot read nodes or DRA resources; an administrator must detect this component"',
+                    '      lens_detect_record "$key" "$LENS_DETECT_STATE" "$ns" "" "$required"; return 0',
+                    "    fi",
+                ]
+            )
+        if spec.driver:
+            fallback_lines.extend(
+                [
+                    f"    if printf '%s\\n' \"$slice_driver\" | grep -Fxq {_bash_quote(spec.driver)}; then",
+                    '      if [[ -n "$required" ]]; then',
+                    '        LENS_DETECT_STATE="unknown"',
+                    '        LENS_DETECT_DETAIL="The DRA driver publishes ResourceSlices, but Lens cannot read its workload version; an administrator must detect this component"',
+                    "      else",
+                    '        LENS_DETECT_STATE="skipped-existing"',
+                    '        LENS_DETECT_DETAIL="The DRA driver publishes ResourceSlices"',
+                    "      fi",
+                    '      lens_detect_record "$key" "$LENS_DETECT_STATE" "$ns" "" "$required"; return 0',
+                    "    fi",
+                ]
+            )
+        if spec.resource_prefix:
+            fallback_lines.extend(
+                [
+                    f"    if printf '%s\\n' \"$allocatable\" | grep -q {_bash_quote(spec.resource_prefix)}; then",
+                    '      if [[ -n "$required" ]]; then',
+                    '        LENS_DETECT_STATE="unknown"',
+                    '        LENS_DETECT_DETAIL="Nodes advertise the accelerator resource, but Lens cannot read the driver workload version; an administrator must detect this component"',
+                    "      else",
+                    '        LENS_DETECT_STATE="skipped-existing"',
+                    '        LENS_DETECT_DETAIL="Nodes advertise the accelerator resource"',
+                    "      fi",
+                    '      lens_detect_record "$key" "$LENS_DETECT_STATE" "$ns" "" "$required"; return 0',
+                    "    fi",
+                ]
+            )
+        fallback_lines.extend(
+            [
+                '    LENS_DETECT_STATE="absent"',
+                '    lens_detect_record "$key" "$LENS_DETECT_STATE" "$ns" "" "$required"; return 0',
+                "  fi",
+            ]
+        )
+        lines.extend(fallback_lines)
+        lines.extend(
+            [
+                f'  version="$(lens_workload_version {kind} "$ns" "$name")"',
+                '  LENS_DETECT_STATE="skipped-existing"',
+                f'  if ! lens_{"ds" if kind == "daemonset" else "deploy"}_ready "$ns" "$name"; then LENS_DETECT_STATE="unhealthy"; LENS_DETECT_DETAIL="$LENS_READY_REASON"; fi',
+                '  pod_statuses="$(kubectl get pods -n "$ns" -o jsonpath=\'{range .items[*]}POD{"\\u001f"}{.metadata.name}{"\\n"}{range .status.containerStatuses[*]}CTR{"\\u001f"}{.name}{"\\u001f"}{.ready}{"\\u001f"}{.restartCount}{"\\u001f"}{.state.waiting.reason}{"\\u001f"}{.lastState.terminated.finishedAt}{"\\n"}{end}{end}\' 2>/dev/null || true)"',
+                '  now_epoch="$(date -u +%s 2>/dev/null || true)"',
+                "  current_pod=''",
+                "  while IFS=$'\\x1f' read -r record_type field_one field_two field_three field_four field_five; do",
+                '    if [[ "$record_type" == "POD" ]]; then current_pod="$field_one"; continue; fi',
+                '    [[ "$record_type" == "CTR" ]] || continue',
+                '    pod_name="$current_pod"; container_name="$field_one"; container_ready="$field_two"',
+                '    restarts="$field_three"; waiting_reason="$field_four"; finished_at="$field_five"',
+                '    [[ "$pod_name" == "$name"-* ]] || continue',
+                '    case "$waiting_reason" in',
+                "      CrashLoopBackOff|RunContainerError|CreateContainerError|CreateContainerConfigError)",
+                '        LENS_DETECT_STATE="unhealthy"',
+                '        LENS_DETECT_DETAIL="pod $pod_name container $container_name is waiting with $waiting_reason"',
+                "        break 2 ;;",
+                "    esac",
+                '    if [[ "$container_ready" != "true" && "$restarts" =~ ^[0-9]+$ ]] && (( restarts > 5 )); then',
+                '      finished_epoch=""',
+                '      if [[ -n "$finished_at" && -n "$now_epoch" ]]; then',
+                '        finished_epoch="$(date -u -d "$finished_at" +%s 2>/dev/null || date -u -j -f "%Y-%m-%dT%H:%M:%SZ" "$finished_at" +%s 2>/dev/null || true)"',
+                "      fi",
+                '      if [[ -n "$finished_epoch" ]] && (( now_epoch - finished_epoch <= 900 )); then',
+                '        LENS_DETECT_STATE="unhealthy"',
+                '        LENS_DETECT_DETAIL="pod $pod_name container $container_name restarted $restarts times recently"',
+                "        break 2",
+                "      fi",
+                "    fi",
+                '  done <<< "$pod_statuses"',
+            ]
+        )
+    # Common version validation for every component except monitoring, which
+    # Lens always installs in its own lens namespace.
+    if spec.kind != "monitoring":
+        lines.extend(
+            [
+                '  detected_version="$version"',
+                '  version="${version#v}"; required="${required#v}"',
+                '  if [[ "$LENS_DETECT_STATE" == "skipped-existing" ]]; then',
+                '    if [[ -z "$version" && -n "$required" ]]; then',
+                '      LENS_DETECT_STATE="version-unknown"',
+                '      LENS_DETECT_DETAIL="component in $ns has no readable version; ask an administrator to confirm it"',
+                '    elif [[ -n "$required" && "$version" != "$required" ]]; then',
+                '      LENS_DETECT_STATE="version-mismatch"',
+                '      LENS_DETECT_DETAIL="found $version in $ns, Lens requires $required"',
+                "    fi",
+                "  fi",
+            ]
+        )
+    if spec.managed_namespace:
+        lines.extend(
+            [
+                '  if [[ "$LENS_DETECT_STATE" == "unhealthy" || "$LENS_DETECT_STATE" == "version-mismatch" || "$LENS_DETECT_STATE" == "version-unknown" ]]; then',
+                '    LENS_DETECT_STATE="absent"',
+                '    LENS_DETECT_DETAIL="Lens manages this component in $ns; it will be installed or upgraded there"',
+                "  fi",
+            ]
+        )
+    lines.extend(
+        [
+            '  lens_detect_record "$key" "$LENS_DETECT_STATE" "$ns" "${detected_version:-$version}" "$required"',
+            "  return 0",
+            "}",
+            "",
+        ]
+    )
+    return lines
+
+
+def render_admin_detection_lines(specs: Sequence[DetectionSpec]) -> list[str]:
+    """Render kubectl-only detection for the administrator script.
+
+    The script records ``component.<safe-key>.*`` marker entries. A healthy
+    existing component is skipped by the operation loop; a version mismatch or
+    unhealthy component stops the script so an administrator can decide. The
+    Lens reads the marker back and stores the results.
+    """
+    lines = [
+        "# --- component detection (administrator layer) ---",
+        "LENS_DETECT_STATE=''",
+        "LENS_DETECT_NS=''",
+        "LENS_DETECT_VERSION=''",
+        "LENS_DETECT_DETAIL=''",
+        "LENS_DETECT_CONTROLLER_NS=''",
+        "MARKER_COMPONENT_LINES=()",
+        "",
+        "lens_detect_reset() {",
+        "  LENS_DETECT_STATE=''",
+        "  LENS_DETECT_NS=''",
+        "  LENS_DETECT_VERSION=''",
+        "  LENS_DETECT_DETAIL=''",
+        "  LENS_DETECT_CONTROLLER_NS=''",
+        "}",
+        "",
+        "lens_detect_record() {",
+        '  local key="$1" state="$2" ns="$3" version="$4" required="$5" controller="${6:-$LENS_DETECT_CONTROLLER_NS}" line out=()',
+        '  LENS_DETECT_NS="$ns"',
+        '  for line in "${MARKER_COMPONENT_LINES[@]}"; do',
+        '    [[ "${line%%|*}" == "$key" ]] || out+=("$line")',
+        "  done",
+        '  out+=("$key|$state|$ns|$version|$required|$LENS_DETECT_DETAIL|$controller")',
+        '  MARKER_COMPONENT_LINES=("${out[@]}")',
+        "}",
+        "",
+        "# Update the marker entry after a successful install with its target location/version.",
+        "lens_component_installed() {",
+        '  local key="$1" required="$2" ns="${3:-$LENS_DETECT_NS}" line out=()',
+        '  for line in "${MARKER_COMPONENT_LINES[@]}"; do',
+        '    [[ "${line%%|*}" == "$key" ]] || out+=("$line")',
+        "  done",
+        '  out+=("$key|installed|$ns|$required|$required||")',
+        '  MARKER_COMPONENT_LINES=("${out[@]}")',
+        "}",
+        "",
+        "# Detect a component once per script run and remember the decision for all its operations.",
+        "lens_component_decide() {",
+        '  local key="$1" var="$2"',
+        '  if [[ -n "${!var+x}" ]]; then return 0; fi',
+        '  if ! lens_detect_component "$key"; then',
+        '    printf -v "$var" "%s" "unknown"',
+        "    return 0",
+        "  fi",
+        '  printf -v "$var" "%s" "$LENS_DETECT_STATE"',
+        '  printf -v "${var}_DETAIL" "%s" "$LENS_DETECT_DETAIL"',
+        '  printf -v "${var}_NS" "%s" "$LENS_DETECT_NS"',
+        "}",
+        "",
+        "lens_state_is_skip() { [[ \"$1\" == 'running' || \"$1\" == 'skipped-existing' ]]; }",
+        "lens_state_is_error() { [[ \"$1\" == 'version-mismatch' || \"$1\" == 'version-unknown' || \"$1\" == 'unhealthy' ]]; }",
+        "",
+        "lens_workload_version() {",
+        '  local kind="$1" ns="$2" name="$3" image ref last version',
+        '  version="$(kubectl get "$kind" "$name" -n "$ns" -o jsonpath=\'{.metadata.labels.app\\.kubernetes\\.io/version}\' 2>/dev/null || true)"',
+        '  if [[ -z "$version" ]]; then',
+        '    image="$(kubectl get "$kind" "$name" -n "$ns" -o jsonpath=\'{.spec.template.spec.containers[0].image}\' 2>/dev/null || true)"',
+        '    ref="${image%%@*}"',
+        '    last="${ref##*/}"',
+        '    if [[ "$last" == *:* ]]; then version="${last##*:}"; fi',
+        "  fi",
+        "  printf '%s' \"$version\"",
+        "}",
+        "",
+        "lens_deploy_ready() {",
+        '  local ns="$1" name="$2" ready desired',
+        '  ready="$(kubectl get deployment "$name" -n "$ns" -o jsonpath=\'{.status.readyReplicas}\' 2>/dev/null || true)"',
+        '  desired="$(kubectl get deployment "$name" -n "$ns" -o jsonpath=\'{.spec.replicas}\' 2>/dev/null || true)"',
+        '  desired="${desired:-1}"',
+        '  [[ "$ready" =~ ^[0-9]+$ && "$desired" =~ ^[0-9]+$ ]] || ready=0 desired=1',
+        '  if [[ -n "$ready" && "$ready" -ge "$desired" ]]; then return 0; fi',
+        '  LENS_READY_REASON="deployment $name has ${ready:-0}/${desired} ready replicas"',
+        "  return 1",
+        "}",
+        "",
+        "lens_ds_ready() {",
+        '  local ns="$1" name="$2" ready desired',
+        '  ready="$(kubectl get daemonset "$name" -n "$ns" -o jsonpath=\'{.status.numberReady}\' 2>/dev/null || true)"',
+        '  desired="$(kubectl get daemonset "$name" -n "$ns" -o jsonpath=\'{.status.desiredNumberScheduled}\' 2>/dev/null || true)"',
+        '  [[ "$ready" =~ ^[0-9]+$ && "$desired" =~ ^[0-9]+$ ]] || ready=0 desired=0',
+        '  if [[ -n "$ready" && -n "$desired" && "$ready" -ge "$desired" && "$desired" -gt 0 ]]; then return 0; fi',
+        '  LENS_READY_REASON="daemonset $name has ${ready:-0}/${desired:-0} ready nodes"',
+        "  return 1",
+        "}",
+        "",
+    ]
+    for spec in specs:
+        lines.extend(_render_detection_function(spec))
+    lines.extend(
+        [
+            "lens_detect_component() {",
+            '  case "$1" in',
+            *[f'    "{spec.key}") {_bash_function_name(spec.key)} ;;' for spec in specs],
+            "    *) return 1 ;;",
+            "  esac",
+            "}",
+            "",
+            "lens_component_skip() {",
+            '  lens_detect_component "$1" || return 1',
+            '  lens_state_is_skip "$LENS_DETECT_STATE"',
+            "}",
+            "",
+            "lens_component_fail() {",
+            '  lens_detect_component "$1" || return 1',
+            '  lens_state_is_error "$LENS_DETECT_STATE"',
+            "}",
+            "",
+            "# --- end component detection ---",
+            "",
+        ]
+    )
+    return lines

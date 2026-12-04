@@ -1,5 +1,6 @@
 """Tests for storage volume provisioning/deletion service logic."""
 
+import json
 from dataclasses import dataclass
 
 import pytest
@@ -47,7 +48,7 @@ class FakeRunner:
     async def run(self, argv, **kwargs):
         self.calls.append(list(argv))
         if self.ok and list(argv[:3]) == ["kubectl", "get", "pvc"]:
-            return FakeResult(0, stdout="Bound")
+            return FakeResult(0, stdout="Bound" if "jsonpath" in " ".join(str(arg) for arg in argv) else "")
         return FakeResult(0 if self.ok else 1, stderr="" if self.ok else "boom")
 
 
@@ -58,7 +59,7 @@ def _local_disk_volume(**overrides) -> StorageVolume:
         "kind": StorageVolumeKind.LOCAL_DISK,
         "capacity": "100Gi",
         "readOnly": True,
-        "localDisk": LocalDiskSpec(hostPath="/data/models"),
+        "localDisk": LocalDiskSpec(hostPath="/data/models", namespace="llm-d-bench-storage"),
     }
     defaults.update(overrides)
     return StorageVolume(**defaults)
@@ -71,7 +72,7 @@ def _nfs_volume(**overrides) -> StorageVolume:
         "kind": StorageVolumeKind.NFS,
         "capacity": "10Gi",
         "readOnly": False,
-        "nfs": NfsSpec(server="nfs.example.com", path="/export/shared-cache"),
+        "nfs": NfsSpec(server="nfs.example.com", path="/export/shared-cache", namespace="llm-d-bench-storage"),
     }
     defaults.update(overrides)
     return StorageVolume(**defaults)
@@ -156,9 +157,180 @@ async def test_ensure_mount_in_namespace_creates_satellite_pv_and_pvc_for_nfs(mo
         volume, namespace="llmd-optimized-baseline-1-1-xyz", cluster_id="cluster-1"
     )
     assert result == "prism-storage-abc"
-    assert len(runner.calls) == 2
-    assert runner.calls[0][:2] == ["kubectl", "apply"]
-    assert runner.calls[1][:3] == ["kubectl", "get", "pvc"]
+    assert any(call[:2] == ["kubectl", "apply"] for call in runner.calls)
+    assert any(call[:3] == ["kubectl", "get", "pvc"] for call in runner.calls)
+
+
+@pytest.mark.asyncio
+async def test_ensure_mount_in_namespace_resets_a_released_satellite_pv(monkeypatch):
+    """Pool reuse: a Released satellite PV must be reset before the new PVC can bind."""
+    volume = _nfs_volume(pvcName="prism-storage-abc")
+    namespace = "lens-deploy-01"
+    pv_name = storage_service._satellite_pv_name(volume, namespace=namespace)
+    desired = storage_service._satellite_pv_manifest(volume, namespace=namespace)
+    released = {
+        **desired,
+        "metadata": {
+            **desired["metadata"],
+            "uid": "pv-uid",
+        },
+        "spec": {
+            **desired["spec"],
+            "claimRef": {"namespace": namespace, "name": "prism-storage-abc", "uid": "old-uid"},
+        },
+        "status": {"phase": "Released"},
+    }
+    pvc_pending = {
+        "apiVersion": "v1",
+        "kind": "PersistentVolumeClaim",
+        "metadata": {
+            "name": "prism-storage-abc",
+            "namespace": namespace,
+            "uid": "new-uid",
+            "labels": {"prism.ai/storage-volume-id": volume.id},
+        },
+        "spec": {
+            "volumeName": pv_name,
+            "accessModes": ["ReadWriteMany"],
+            "resources": {"requests": {"storage": volume.capacity}},
+        },
+        "status": {"phase": "Pending"},
+    }
+    state = {"patched": False, "applied": False, "deleted": []}
+
+    class ReleasedRunner:
+        async def run(self, argv, **kwargs):
+            if argv[:2] == ["kubectl", "get"] and argv[2] == "pv":
+                return FakeResult(0, stdout=json.dumps(released))
+            if argv[:2] == ["kubectl", "get"] and argv[2] == "pvc":
+                if "jsonpath" in " ".join(argv):
+                    return FakeResult(0, stdout="Bound")
+                return FakeResult(0, stdout=json.dumps(pvc_pending))
+            if argv[:2] == ["kubectl", "patch"]:
+                state["patched"] = True
+                return FakeResult(0, stdout="patched")
+            if argv[:2] == ["kubectl", "apply"]:
+                state["applied"] = True
+                return FakeResult(0, stdout="applied")
+            if argv[:2] == ["kubectl", "delete"]:
+                state["deleted"].append(argv[2])
+                return FakeResult(0)
+            return FakeResult(0)
+
+    runner = ReleasedRunner()
+    monkeypatch.setattr(storage_service, "scoped_runner", lambda cluster_id: runner)
+
+    async def _no_op_namespace(namespace, *, cluster_id):
+        return None
+
+    monkeypatch.setattr(storage_service, "_ensure_namespace", _no_op_namespace)
+
+    await storage_service.ensure_mount_in_namespace(volume, namespace=namespace, cluster_id="cluster-1")
+
+    assert state["patched"] is True
+    assert state["applied"] is True
+    assert state["deleted"] == []
+
+
+@pytest.mark.asyncio
+async def test_ensure_mount_in_namespace_recreates_a_spec_mismatched_satellite_pv(monkeypatch):
+    volume = _nfs_volume(pvcName="prism-storage-abc", capacity="10Gi")
+    namespace = "lens-deploy-01"
+    desired = storage_service._satellite_pv_manifest(volume, namespace=namespace)
+    mismatched = {
+        **desired,
+        "metadata": {**desired["metadata"], "uid": "pv-uid"},
+        "spec": {**desired["spec"], "capacity": {"storage": "999Gi"}},
+        "status": {"phase": "Released"},
+    }
+    state = {"deleted": [], "applied": False}
+
+    class MismatchRunner:
+        async def run(self, argv, **kwargs):
+            if argv[:2] == ["kubectl", "get"] and argv[2] == "pv":
+                return FakeResult(0, stdout=json.dumps(mismatched))
+            if argv[:2] == ["kubectl", "get"] and argv[2] == "pvc":
+                if "jsonpath" in " ".join(argv):
+                    return FakeResult(0, stdout="Bound")
+                return FakeResult(0, stdout="")
+            if argv[:2] == ["kubectl", "delete"]:
+                state["deleted"].append(argv[2])
+                return FakeResult(0)
+            if argv[:2] == ["kubectl", "apply"]:
+                state["applied"] = True
+                return FakeResult(0, stdout="applied")
+            return FakeResult(0)
+
+    runner = MismatchRunner()
+    monkeypatch.setattr(storage_service, "scoped_runner", lambda cluster_id: runner)
+
+    async def _no_op_namespace(namespace, *, cluster_id):
+        return None
+
+    monkeypatch.setattr(storage_service, "_ensure_namespace", _no_op_namespace)
+
+    await storage_service.ensure_mount_in_namespace(volume, namespace=namespace, cluster_id="cluster-1")
+
+    assert state["deleted"] == ["pvc", "pv"]
+    assert state["applied"] is True
+
+
+def test_satellite_spec_matches_normalizes_api_defaults():
+    volume = _nfs_volume(capacity="100Gi")
+    desired = storage_service._satellite_pv_manifest(volume, namespace="lens-deploy-01")
+    existing = {**desired, "spec": {**desired["spec"]}}
+    # The API server omits an empty storageClassName and canonicalizes 102400Mi.
+    existing["spec"].pop("storageClassName")
+    existing["spec"]["capacity"] = {"storage": "102400Mi"}
+    existing["spec"]["accessModes"] = ["ReadWriteMany"]
+
+    assert storage_service._canonical_quantity("102400Mi") == "100Gi"
+    assert storage_service._satellite_spec_matches(existing, desired) is True
+
+
+@pytest.mark.asyncio
+async def test_reconcile_satellite_volume_does_not_patch_a_missing_pv(monkeypatch):
+    """A PVC-only reset must not attempt to patch a PV that no longer exists."""
+    volume = _nfs_volume()
+    status = {
+        "pvName": storage_service._satellite_pv_name(volume, namespace="lens-deploy-01"),
+        "pvcName": storage_service._pvc_name(volume),
+        "pvPhase": None,
+        "pvcPhase": "Lost",
+        "pvcBound": False,
+        "pvcNeedsRecreate": True,
+        "pvNeedsReset": True,
+        "pvExists": False,
+        "pvNeedsClaimClear": False,
+        "pvSpecMatches": True,
+        "foreign": False,
+        "pvForbidden": False,
+        "pvcForbidden": False,
+        "reason": "PersistentVolumeClaim is Lost; Lens will recreate it.",
+    }
+
+    async def _status(*_args, **_kwargs):
+        return dict(status)
+
+    monkeypatch.setattr(storage_service, "satellite_storage_status", _status)
+    runner = FakeRunner(ok=True)
+    monkeypatch.setattr(storage_service, "scoped_runner", lambda _cid: runner)
+
+    result = await storage_service.reconcile_satellite_volume(
+        volume, namespace="lens-deploy-01", cluster_id="cluster-1"
+    )
+
+    assert result["pvNeedsReset"] is True
+    assert not any(call[:2] == ["kubectl", "patch"] for call in runner.calls)
+    assert [
+        "kubectl",
+        "delete",
+        "pvc",
+        storage_service._pvc_name(volume),
+        "--ignore-not-found=true",
+        "--namespace",
+        "lens-deploy-01",
+    ] in runner.calls
 
 
 @pytest.mark.asyncio
@@ -1449,7 +1621,10 @@ async def test_pvc_namespace_manifests_reusable_and_build_from_plan_honor_namesp
     from llm_d_lens.cluster.plan import ProvisioningPlan
     from llm_d_lens.storage.contracts import StorageVolumeCreateRequest
 
-    local_default = _local_disk_volume(id="vol-def")
+    local_default = _local_disk_volume(
+        id="vol-def",
+        localDisk=LocalDiskSpec(hostPath="/data/models"),
+    )
     local_custom = _local_disk_volume(
         id="vol-custom",
         localDisk=LocalDiskSpec(hostPath="/data/models", namespace="lens-storage-283db094"),
@@ -1459,7 +1634,7 @@ async def test_pvc_namespace_manifests_reusable_and_build_from_plan_honor_namesp
         nfs=NfsSpec(server="nfs.example.com", path="/exports", namespace="team-inference"),
     )
 
-    assert storage_service.pvc_namespace(local_default) == "llm-d-bench-storage"
+    assert storage_service.pvc_namespace(local_default) == "lens-system-cluster-1"
     assert storage_service.pvc_namespace(local_custom) == "lens-storage-283db094"
     assert storage_service.pvc_namespace(nfs_custom) == "team-inference"
 
@@ -1468,14 +1643,15 @@ async def test_pvc_namespace_manifests_reusable_and_build_from_plan_honor_namesp
     assert _pv_manifest(nfs_custom)["spec"]["claimRef"]["namespace"] == "team-inference"
     assert _pvc_manifest(nfs_custom)["metadata"]["namespace"] == "team-inference"
 
-    # reusable_volume matches None <-> llm-d-bench-storage, distinguishes lens-storage-283db094
+    # reusable_volume matches an omitted namespace to the cluster lens namespace,
+    # and distinguishes an explicit lens-storage-283db094 request.
     req_default = StorageVolumeCreateRequest(
         clusterId="cluster-1",
         name="qwen-cache",
         kind=StorageVolumeKind.LOCAL_DISK,
         capacity="100Gi",
         readOnly=True,
-        localDisk=LocalDiskSpec(hostPath="/data/models", namespace="llm-d-bench-storage"),
+        localDisk=LocalDiskSpec(hostPath="/data/models"),
     )
     req_custom = StorageVolumeCreateRequest(
         clusterId="cluster-1",
@@ -1536,7 +1712,116 @@ async def test_pvc_namespace_manifests_reusable_and_build_from_plan_honor_namesp
         }
     )
     built_nfs = storage_service.build_storage_volume_from_plan(plan_nfs, cluster_id="c1")
-    assert built_nfs is not None and built_nfs.nfs.namespace == "llm-d-bench-storage"
+    assert built_nfs is not None and built_nfs.nfs.namespace == "lens-system-c1"
+
+
+def test_pvc_namespace_resolves_registered_cluster_lens_namespace(monkeypatch):
+    from types import SimpleNamespace
+
+    from llm_d_lens.cluster import registry
+
+    monkeypatch.setattr(registry, "get_cluster", lambda _cid: SimpleNamespace(lens_namespace="team-lens"))
+
+    volume = _local_disk_volume(localDisk=LocalDiskSpec(hostPath="/data/models"))
+
+    assert storage_service.pvc_namespace(volume) == "team-lens"
+    assert _pvc_manifest(volume)["metadata"]["namespace"] == "team-lens"
+    assert _pv_manifest(volume)["spec"]["claimRef"]["namespace"] == "team-lens"
+
+
+def test_resolve_create_request_namespace_fills_the_cluster_lens_namespace(monkeypatch):
+    from types import SimpleNamespace
+
+    from llm_d_lens.cluster import registry
+    from llm_d_lens.storage.contracts import StorageVolumeCreateRequest
+
+    monkeypatch.setattr(registry, "get_cluster", lambda _cid: SimpleNamespace(lens_namespace="team-lens"))
+
+    local = StorageVolumeCreateRequest(
+        clusterId="cluster-1",
+        name="local",
+        kind=StorageVolumeKind.LOCAL_DISK,
+        capacity="10Gi",
+        readOnly=True,
+        localDisk=LocalDiskSpec(hostPath="/data/models"),
+    )
+    nfs = StorageVolumeCreateRequest(
+        clusterId="cluster-1",
+        name="nfs",
+        kind=StorageVolumeKind.NFS,
+        capacity="10Gi",
+        readOnly=False,
+        nfs=NfsSpec(server="nfs.example.com", path="/exports"),
+    )
+
+    resolved_local = storage_service.resolve_create_request_namespace(local)
+    resolved_nfs = storage_service.resolve_create_request_namespace(nfs)
+
+    assert resolved_local.local_disk is not None and resolved_local.local_disk.namespace == "team-lens"
+    assert resolved_nfs.nfs is not None and resolved_nfs.nfs.namespace == "team-lens"
+    # The original request is left untouched.
+    assert local.local_disk is not None and local.local_disk.namespace is None
+    assert nfs.nfs is not None and nfs.nfs.namespace is None
+
+
+@pytest.mark.asyncio
+async def test_check_create_volume_permissions_targets_the_cluster_lens_namespace(monkeypatch):
+    from types import SimpleNamespace
+
+    from llm_d_lens.cluster import evaluator, registry
+
+    monkeypatch.setattr(registry, "get_cluster", lambda _cid: SimpleNamespace(lens_namespace="team-lens"))
+    monkeypatch.setattr(storage_service, "namespace_exists", lambda *_a, **_kw: _async_val(False))
+    captured: list[object] = []
+
+    async def ssar(_cid, rules):
+        captured.extend(rules)
+        return {
+            evaluator._resource_key(rule, rule.namespace if rule.scope == "namespace" else None): True for rule in rules
+        }
+
+    monkeypatch.setattr(storage_service, "_submit_storage_ssar", ssar)
+    volume = _local_disk_volume(localDisk=LocalDiskSpec(hostPath="/data/models"))
+
+    allowed, missing, warnings = await storage_service.check_create_volume_permissions("cluster-1", volume)
+
+    assert allowed is True
+    assert missing == []
+    assert warnings == []
+    namespaced_rules = [rule for rule in captured if rule.scope == "namespace"]
+    assert namespaced_rules
+    assert all(rule.namespace == "team-lens" for rule in namespaced_rules)
+
+
+@pytest.mark.asyncio
+async def test_model_cache_scan_ssar_succeeds_with_the_storage_operator_role(monkeypatch):
+    from llm_d_lens.cluster import evaluator
+    from llm_d_lens.cluster.evaluator import storage_operator_role_manifest
+
+    role = storage_operator_role_manifest("team-lens")
+
+    def allowed(rule) -> bool:
+        target = f"{rule.resource}/{rule.subresource}" if rule.subresource else rule.resource
+        for candidate in role["rules"]:
+            if rule.api_group not in candidate["apiGroups"] or target not in candidate["resources"]:
+                continue
+            if rule.verb not in candidate["verbs"]:
+                continue
+            names = candidate.get("resourceNames")
+            if names and rule.name not in names:
+                continue
+            return True
+        return False
+
+    async def ssar(_cid, rules):
+        return {
+            evaluator._resource_key(rule, rule.namespace if rule.scope == "namespace" else None): allowed(rule)
+            for rule in rules
+        }
+
+    monkeypatch.setattr(storage_service, "_submit_storage_ssar", ssar)
+
+    assert await storage_service.can_run_storage_scan_jobs("cluster-1", "team-lens") is True
 
 
 @pytest.mark.asyncio
@@ -1550,7 +1835,7 @@ async def test_check_create_volume_permissions_handles_403_namespace_get_with_wr
         answers = {}
         for rule in rules:
             key = evaluator._resource_key(rule, rule.namespace if rule.scope == "namespace" else None)
-            answers[key] = rule.resource in ("persistentvolumeclaims", "jobs", "pods")
+            answers[key] = rule.resource in ("persistentvolumeclaims", "jobs", "pods", "secrets")
         return answers
 
     monkeypatch.setattr(storage_service, "_submit_storage_ssar", ssar_edit_role)
@@ -1650,7 +1935,6 @@ def test_render_create_and_cleanup_scripts_pv_only_and_full_modes():
     parsed_sa = json.loads(heredoc_body)
     assert [item["kind"] for item in parsed_sa["items"]] == [
         "Role",
-        "RoleBinding",
         "PersistentVolume",
         "PersistentVolumeClaim",
     ]
@@ -1659,7 +1943,13 @@ def test_render_create_and_cleanup_scripts_pv_only_and_full_modes():
         "namespace": "lens-storage-283db094",
         "labels": {"app.kubernetes.io/managed-by": "lens"},
     }
-    assert parsed_sa["items"][1]["subjects"] == [
+    assert (
+        'if kubectl get rolebinding lens-storage-operator --namespace "$NAMESPACE" >/dev/null 2>&1; then' in sa_script
+    )
+    binding_body = sa_script.split("<<'LENS_STORAGE_RBAC_EOF'\n", 1)[1].split("\nLENS_STORAGE_RBAC_EOF", 1)[0]
+    parsed_binding = json.loads(binding_body)
+    assert [item["kind"] for item in parsed_binding["items"]] == ["RoleBinding"]
+    assert parsed_binding["items"][0]["subjects"] == [
         {"kind": "ServiceAccount", "name": "lens-sa", "namespace": "team-inference"}
     ]
     assert "ClusterRole" not in sa_script
@@ -1672,11 +1962,12 @@ def test_render_create_and_cleanup_scripts_pv_only_and_full_modes():
     parsed_user = json.loads(user_script.split("<<'LENS_STORAGE_EOF'\n", 1)[1].split("\nLENS_STORAGE_EOF", 1)[0])
     assert [item["kind"] for item in parsed_user["items"]] == [
         "Role",
-        "RoleBinding",
         "PersistentVolume",
         "PersistentVolumeClaim",
     ]
-    assert parsed_user["items"][1]["subjects"] == [
+    user_binding_body = user_script.split("<<'LENS_STORAGE_RBAC_EOF'\n", 1)[1].split("\nLENS_STORAGE_RBAC_EOF", 1)[0]
+    parsed_user_binding = json.loads(user_binding_body)
+    assert parsed_user_binding["items"][0]["subjects"] == [
         {"kind": "User", "name": "alice@example.com", "apiGroup": "rbac.authorization.k8s.io"}
     ]
 
@@ -1704,6 +1995,9 @@ def test_render_create_and_cleanup_scripts_pv_only_and_full_modes():
 
     # Full cleanup on lens-storage-283db094 conditionally removes RBAC + empty namespace
     managed_cleanup = storage_service.render_storage_cleanup_script(managed_vol, keep_model_files=True, pv_only=False)
+    assert "kubectl delete pvc --all-namespaces --ignore-not-found=true" in managed_cleanup
+    assert '-l "prism.ai/storage-volume-id=$VOLUME_ID"' in managed_cleanup
+    assert 'kubectl delete pv --ignore-not-found=true -l "prism.ai/storage-volume-id=$VOLUME_ID"' in managed_cleanup
     assert 'if [ -z "$(kubectl -n "$NAMESPACE" get pvc -o name 2>/dev/null || true)" ]; then' in managed_cleanup
     assert "delete rolebinding --ignore-not-found=true -- lens-storage-operator" in managed_cleanup
     assert "delete role --ignore-not-found=true -- lens-storage-operator" in managed_cleanup
@@ -2530,3 +2824,39 @@ def test_render_storage_cleanup_script_includes_baseline_and_extra_tolerations_w
     assert {"key": "node-role.kubernetes.io/master", "operator": "Exists"} in tolerations
     assert {"key": "nvidia.com/gpu", "operator": "Exists", "effect": "NoSchedule"} in tolerations
     assert all(not str(t.get("key") or "").startswith("node.kubernetes.io/") for t in tolerations)
+
+
+@pytest.mark.asyncio
+async def test_delete_preflight_checks_cluster_wide_pvc_for_satellites(monkeypatch):
+    from llm_d_lens.cluster import evaluator
+
+    monkeypatch.setattr(storage_service, "list_model_cache_refs", lambda _vid: [])
+    captured = []
+
+    async def ssar(_cid, rules):
+        captured.extend(rules)
+        return {
+            evaluator._resource_key(rule, rule.namespace if rule.scope == "namespace" else None): False
+            for rule in rules
+        }
+
+    monkeypatch.setattr(storage_service, "_submit_storage_ssar", ssar)
+    volume = _local_disk_volume(
+        localDisk=LocalDiskSpec(hostPath="/data/models", namespace="team-inference"),
+        pvcName="prism-storage-storage-sat",
+        pvName="prism-storage-storage-sat",
+    )
+
+    allowed, missing, _ = await storage_service.check_delete_volume_permissions(
+        "cluster-1",
+        volume,
+        keep_model_files=True,
+    )
+
+    assert allowed is False
+    cluster_pvc = [rule for rule in captured if rule.resource == "persistentvolumeclaims" and rule.scope == "cluster"]
+    assert {rule.verb for rule in cluster_pvc} == {"list", "delete"}
+    assert any(
+        rule["resource"] == "persistentvolumeclaims" and rule["scope"] == "cluster"
+        for rule in [item.model_dump(by_alias=True) for item in missing]
+    )

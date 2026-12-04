@@ -2172,6 +2172,11 @@ class AgenticDeploymentService:
                         "deployment_name": run.request.deployment_name,
                         "agentic_deployment_run_id": run.id,
                         **({"target_namespace": target_namespace} if target_namespace else {}),
+                        **(
+                            {"namespace_claim_id": approval.namespace_claim_id}
+                            if getattr(approval, "namespace_claim_id", None)
+                            else {}
+                        ),
                     },
                 ),
                 owner_user_id,

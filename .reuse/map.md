@@ -568,7 +568,7 @@ Entry: [apps/backend/src/llm_d_lens/model_service/gateway_providers.py](../apps/
 
 ## deployment-orphan-namespaces
 
-Find and clean deployment namespaces matching LLM_D_BENCH_NAMESPACE_PREFIX that no longer have Lens execution records.
+Find and clean resources in deployment pool namespaces (lens-deploy-NN) that this Lens installation no longer tracks.
 Entry: [apps/backend/src/llm_d_lens/deploy/orphans.py](../apps/backend/src/llm_d_lens/deploy/orphans.py) — `scan_orphan_namespaces`, `clean_orphan_namespaces`
 
 ## epp-token-usage-source

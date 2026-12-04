@@ -238,6 +238,110 @@ async def test_router_rbac_is_namespace_owned_and_never_overwrites_foreign_resou
         assert not live
 
 
+@pytest.mark.asyncio
+async def test_pool_cleanup_deletes_namespace_owned_router_rbac(tmp_path):
+    namespace = "lens-deploy-05"
+    owner = {"apiVersion": "v1", "kind": "Namespace", "name": namespace, "uid": "namespace-uid"}
+    role = f"{namespace}-router-auth-0123456789ab"
+    binding = f"{namespace}-router-auth-ba9876543210"
+    live = {
+        f"clusterrole/{role}": {
+            "apiVersion": "rbac.authorization.k8s.io/v1",
+            "kind": "ClusterRole",
+            "metadata": {"name": role, "ownerReferences": [owner]},
+        },
+        f"clusterrolebinding/{binding}": {
+            "apiVersion": "rbac.authorization.k8s.io/v1",
+            "kind": "ClusterRoleBinding",
+            "metadata": {"name": binding, "ownerReferences": [owner]},
+        },
+    }
+    deleted = []
+
+    async def command(argv):
+        if argv[:3] == ["kubectl", "delete", "namespace"]:
+            return 0, "", ""
+        if argv[:3] == ["kubectl", "get", "namespace"]:
+            return 0, json.dumps({"metadata": {"uid": owner["uid"]}}), ""
+        if argv[1] == "get":
+            return (0, json.dumps(live[argv[2]]), "") if argv[2] in live else (0, "", "")
+        if argv[1] == "delete":
+            deleted.append(argv[2])
+            return 0, "", ""
+        return 0, "", ""
+
+    adapter = SourceCompositionAdapter(AsyncMock(side_effect=command), "lens-deploy-", 30, output_root=tmp_path)
+    artifact = SimpleNamespace(
+        manifest_ref=str(tmp_path / "workload.yaml"),
+        deployment_contract={
+            "routerRbac": [
+                {"kind": "ClusterRole", "name": role},
+                {"kind": "ClusterRoleBinding", "name": binding},
+            ]
+        },
+    )
+
+    result = await adapter.cleanup({"namespace": namespace}, artifact)
+
+    assert result["cleaned_up"] is True
+    assert deleted == [f"clusterrole/{role}", f"clusterrolebinding/{binding}"]
+
+
+@pytest.mark.asyncio
+async def test_pool_cleanup_refuses_router_rbac_owned_by_someone_else(tmp_path):
+    namespace = "lens-deploy-06"
+    role = f"{namespace}-router-auth-0123456789ab"
+    live = {
+        f"clusterrole/{role}": {
+            "apiVersion": "rbac.authorization.k8s.io/v1",
+            "kind": "ClusterRole",
+            "metadata": {"name": role, "ownerReferences": []},
+        }
+    }
+    deleted = []
+
+    async def command(argv):
+        if argv[:3] == ["kubectl", "delete", "namespace"]:
+            return 0, "", ""
+        if argv[:3] == ["kubectl", "get", "namespace"]:
+            return 0, json.dumps({"metadata": {"uid": "namespace-uid"}}), ""
+        if argv[1] == "get":
+            return (0, json.dumps(live[argv[2]]), "") if argv[2] in live else (0, "", "")
+        if argv[1] == "delete":
+            deleted.append(argv[2])
+            return 0, "", ""
+        return 0, "", ""
+
+    adapter = SourceCompositionAdapter(AsyncMock(side_effect=command), "lens-deploy-", 30, output_root=tmp_path)
+    artifact = SimpleNamespace(
+        manifest_ref=str(tmp_path / "workload.yaml"),
+        deployment_contract={"routerRbac": [{"kind": "ClusterRole", "name": role}]},
+    )
+
+    result = await adapter.cleanup({"namespace": namespace}, artifact)
+
+    assert result["cleaned_up"] is False
+    assert "Refusing to delete unowned Router RBAC" in result["error"]
+    assert deleted == []
+
+
+def test_runtime_guard_allows_deleting_a_pool_router_rbac(tmp_path):
+    from llm_d_lens.deploy.runtime.composition import RestrictedKubectlRunner
+
+    guard = RestrictedKubectlRunner(tmp_path / "kubectl", "lens-deploy-")
+    for kind in ("clusterrole", "clusterrolebinding"):
+        guard._validate(
+            [
+                "kubectl",
+                "delete",
+                f"{kind}/lens-deploy-05-router-auth-0123456789ab",
+                "--namespace",
+                "lens-deploy-05",
+                "--ignore-not-found=true",
+            ]
+        )
+
+
 @pytest.mark.parametrize("change", ["owner", "namespace", "role", "resource"])
 def test_runtime_guard_rejects_unowned_or_privileged_cluster_resource_creation(tmp_path, change):
     from llm_d_lens.deploy.runtime.composition import RestrictedKubectlRunner

@@ -11,7 +11,6 @@ import shutil
 import stat
 from collections.abc import Mapping
 from dataclasses import dataclass
-from datetime import UTC, datetime
 from pathlib import Path
 from urllib.parse import urlparse
 
@@ -98,7 +97,6 @@ def _run_git(cwd: Path, *arguments: str) -> None:
 
 
 DEFAULT_RUNTIME_ENVIRONMENT = {
-    "LLM_D_BENCH_NAMESPACE_PREFIX": "llmd-",
     "LLM_D_BENCH_READINESS_TIMEOUT_SECONDS": "900",
     "LLM_D_BENCH_KUBECTL_TIMEOUT_SECONDS": "300",
     "LLM_D_BENCH_RETAIN_NAMESPACE_ON_FAILURE": "true",
@@ -178,11 +176,10 @@ class RuntimeEnvironment:
         helm_path = _optional_executable_file(values, "LLM_D_BENCH_HELM_PATH", "helm")
         docker_path = _optional_executable_file(values, "LLM_D_BENCH_DOCKER_PATH", "docker")
 
-        namespace_prefix = values["LLM_D_BENCH_NAMESPACE_PREFIX"]
-        if not namespace_prefix.endswith("-") or not namespace_prefix.replace("-", "").isalnum():
-            raise RuntimeConfigurationError(
-                "LLM_D_BENCH_NAMESPACE_PREFIX must be a lowercase alphanumeric prefix ending in '-'"
-            )
+        # Deployments run only in the fixed deployment namespace pool (lens-deploy-NN).
+        from llm_d_lens.deploy.namespace_pool import POOL_PREFIX
+
+        namespace_prefix = POOL_PREFIX
 
         return cls(
             manifest_root=manifest_root,
@@ -228,6 +225,9 @@ class RestrictedKubectlRunner:
 
     async def __call__(self, command: list[str]) -> tuple[int, str, str]:
         self._validate(command)
+        pooled = await self._pool_namespace_command(command)
+        if pooled is not None:
+            return pooled
         from llm_d_lens.infrastructure.kubernetes.commands import execute_sdk_command, sdk_enabled, sdk_writes_enabled
 
         if sdk_enabled():
@@ -269,6 +269,43 @@ class RestrictedKubectlRunner:
         if process.returncode:
             self._log_failure(command, process.returncode, transport="cli", pid=process.pid)
         return process.returncode, safe_stdout, safe_stderr
+
+    async def _pool_namespace_command(self, command: list[str]) -> tuple[int, str, str] | None:
+        """Pool namespaces are never created or deleted by a deployment.
+
+        They already exist when claimed; deleting a deployment removes only its
+        resources and keeps the namespace, its authorization and marker.
+        """
+        from llm_d_lens.deploy.namespace_pool import clean_namespace_resources, is_pool_namespace
+
+        operation = tuple(command[1:3])
+        if operation == ("create", "--filename") and len(command) == 4:
+            try:
+                document = yaml.safe_load(Path(command[3]).read_text(encoding="utf-8")) or {}
+            except (OSError, YAMLError):
+                return None
+            namespace = (document.get("metadata") or {}).get("name") if isinstance(document, dict) else None
+            operation = ("create", "namespace")
+        elif operation in {("create", "namespace"), ("delete", "namespace")} and len(command) >= 4:
+            namespace = command[3]
+        else:
+            return None
+        if not is_pool_namespace(namespace):
+            return None
+        from llm_d_lens.infrastructure.kubernetes import KubernetesCommandRunner
+
+        runner = KubernetesCommandRunner(self._environment or dict(os.environ))
+        if operation == ("create", "namespace"):
+            from llm_d_lens.deploy.capabilities import reconcile_pool_labels
+
+            labels = (document.get("metadata") or {}).get("labels") or {} if command[2] == "--filename" else {}
+            await reconcile_pool_labels(runner, namespace, labels)
+            self._record_evidence(command, 0, "pool namespace already exists")
+            return 0, f"namespace/{namespace} is a deployment pool namespace; creation skipped", ""
+        result = await clean_namespace_resources(runner, str(namespace))
+        status = 0 if result.get("cleaned_up") else 1
+        self._record_evidence(command, status, json.dumps(result, sort_keys=True))
+        return status, str(result.get("output") or ""), str(result.get("error") or "")
 
     def _log_failure(self, command: list[str], status: int, *, transport: str, pid: int | None = None) -> None:
         environment = self._environment if transport == "cli" and self._environment is not None else os.environ
@@ -474,7 +511,9 @@ class RestrictedKubectlRunner:
             rf"(?:clusterrole|clusterrolebinding)/{re.escape(namespace)}-router-auth-[a-f0-9]{{12}}", command[2]
         )
         if is_router_rbac and (
-            command[1] == "get"
+            command[1] == "delete"
+            and command[3:] == ["--namespace", namespace, "--ignore-not-found=true"]
+            or command[1] == "get"
             and command[3:] == ["--namespace", namespace, "--ignore-not-found=true", "-o", "json"]
             or command[1] == "wait"
             and command[3:6] == ["--namespace", namespace, "--for=delete"]
@@ -1347,79 +1386,25 @@ def _build_precise_prefix_cache_routing_provider(settings: RuntimeEnvironment) -
 
 
 def build_namespace_factory(namespace_prefix: str):
-    """Build DNS-safe namespaces unique to one Guide deployment request."""
+    """Resolve each deployment's namespace from the deployment namespace pool.
 
-    def namespace_factory(request) -> str:
-        policy = request.deployment_policy.value.get("namespace_policy") or {}
-        exact_namespace = policy.get("exact") if isinstance(policy, dict) else None
-        if exact_namespace is not None:
-            from llm_d_lens.deploy.capabilities import (
-                DeploymentCapabilityValidationError,
-                validate_deployment_namespace,
-            )
+    A request bound to a claimed pool namespace (``namespace_policy.exact``)
+    keeps it; any other request locks the next available pool namespace.
+    """
+    from llm_d_lens.deploy.namespace_pool import NamespacePoolError, allocate_for_request
 
-            if not isinstance(exact_namespace, str):
-                raise RuntimeConfigurationError("deployment namespace policy exact value is invalid")
-            cluster_id = (
-                str(request.provenance.get("cluster_server_id") or "")
-                if isinstance(getattr(request, "provenance", None), Mapping)
-                else ""
-            ) or None
-            try:
-                return validate_deployment_namespace(exact_namespace, cluster_id=cluster_id, prefix=namespace_prefix)
-            except DeploymentCapabilityValidationError as error:
-                raise RuntimeConfigurationError(str(error)) from error
-        requested_prefix = policy.get("prefix") if isinstance(policy, dict) else None
-        artifact = request.configuration_artifacts[0]
-        content = json.loads(artifact.content or "{}")
-        decode = content.get("decode") if isinstance(content, dict) else None
-        prefill = content.get("prefill") if isinstance(content, dict) else None
-        decode = decode if isinstance(decode, dict) else {}
-        prefill = prefill if isinstance(prefill, dict) else {}
-        replicas = int(decode.get("replicaCount", prefill.get("replicaCount", 1)))
-        tensor_parallelism = int(decode.get("tensorParallelSize", prefill.get("tensorParallelSize", 1)))
-        timestamp = datetime.now(UTC).strftime("%Y%m%d%H%M%S%f")
-        if requested_prefix is not None:
-            if (
-                not isinstance(requested_prefix, str)
-                or not re.fullmatch(r"[a-z0-9]+(?:-[a-z0-9]+)*-", requested_prefix)
-                or not requested_prefix.startswith(namespace_prefix)
-            ):
-                raise RuntimeConfigurationError("deployment namespace policy prefix is invalid")
-            suffix = f"{replicas}-{tensor_parallelism}-{timestamp}"
-            if len(requested_prefix) + len(suffix) > 63:
-                raise RuntimeConfigurationError(
-                    "deployment namespace policy prefix leaves no space for the namespace suffix"
-                )
-            return f"{requested_prefix}{suffix}"
-        guide_id = str(request.provenance["guide_id"])
-        raw_deployment_name = (
-            request.provenance.get("deployment_name")
-            if isinstance(getattr(request, "provenance", None), Mapping)
-            else None
-        ) or (
-            request.deployment_policy.value.get("deployment_name")
-            if isinstance(getattr(request.deployment_policy, "value", None), Mapping)
-            else None
-        )
-        normalized_name = (
-            re.sub(r"[^a-z0-9-]+", "-", str(raw_deployment_name).lower()).strip("-")
-            if isinstance(raw_deployment_name, str) and raw_deployment_name.strip()
-            else ""
-        )
-        if normalized_name:
-            name_suffix = f"-{timestamp}"
-            available_name_length = 63 - len(namespace_prefix) - len(name_suffix)
-            if available_name_length >= 1:
-                slug = normalized_name[:available_name_length].rstrip("-")
-                if slug:
-                    return f"{namespace_prefix}{slug}{name_suffix}"
-        suffix = f"-{replicas}-{tensor_parallelism}-{timestamp}"
-        available_guide_length = 63 - len(namespace_prefix) - len(suffix)
-        normalized_guide_id = re.sub(r"[^a-z0-9-]+", "-", guide_id.lower()).strip("-")
-        if not normalized_guide_id or available_guide_length < 1:
-            raise RuntimeConfigurationError("namespace prefix leaves no space for a registered Guide identifier")
-        return f"{namespace_prefix}{normalized_guide_id[:available_guide_length].rstrip('-')}{suffix}"
+    async def namespace_factory(request) -> str:
+        from llm_d_lens.deploy.capabilities import DeploymentCapabilityValidationError
+
+        try:
+            namespace = await allocate_for_request(request)
+        except DeploymentCapabilityValidationError as error:
+            raise RuntimeConfigurationError(str(error)) from error
+        except NamespacePoolError:
+            raise
+        if not namespace.startswith(namespace_prefix):
+            raise RuntimeConfigurationError("deployment namespace is outside the deployment namespace pool")
+        return namespace
 
     return namespace_factory
 

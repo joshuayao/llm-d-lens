@@ -20,6 +20,7 @@ from llm_d_lens.deploy.capabilities import (
     DeploymentClusterAuthError,
 )
 from llm_d_lens.deploy.guide_planning import GuideError
+from llm_d_lens.deploy.namespace_pool import NamespacePoolError
 from llm_d_lens.deploy.slice_capacity import ClusterInventoryAuthError
 
 from .configuration import planning_resource_request
@@ -463,6 +464,8 @@ async def approve_agentic_deployment(
         )
     except DeploymentAdminSetupRequiredError as error:
         return JSONResponse(status_code=403, content=error.to_response_payload())
+    except NamespacePoolError as error:
+        return JSONResponse(status_code=error.status_code, content=error.to_response_payload())
     except DeploymentCapabilityUnavailableError as error:
         return problem(503, "Cluster permission check unavailable", str(error), error.code)
     except GuideError as error:

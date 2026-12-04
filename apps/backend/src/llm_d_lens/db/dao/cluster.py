@@ -7,11 +7,12 @@ from datetime import UTC, datetime
 from typing import Any, Literal
 from uuid import uuid4
 
-from sqlalchemy import func, or_, select, update
+from sqlalchemy import delete, func, or_, select, update
 
 from llm_d_lens.cluster.registry import Cluster
 from llm_d_lens.db.dao.base import BaseDao, invalidate_model_authz_cache
 from llm_d_lens.db.models.cluster import ClusterRow
+from llm_d_lens.deploy.contracts import DeploymentPoolNamespace
 
 
 class ClusterDaoError(Exception):
@@ -20,6 +21,7 @@ class ClusterDaoError(Exception):
 
 _PLAN_MIRRORED_COLUMNS: frozenset[str] = frozenset(
     {
+        "lens_namespace",
         "gateway_provider",
         "gateway_namespace",
         "gateway_name",
@@ -61,12 +63,16 @@ class ClusterDao(BaseDao):
         gie_version: str | None = None,
         ipp_version: str | None = None,
         vllm_image: str | None = None,
+        lens_namespace: str | None = None,
         draft: bool = False,
         owner_user_id: str | None = None,
     ) -> Cluster:
         with self._transaction() as session:
             cluster_id = self._new_cluster_id(session)
             created_at = datetime.now(UTC)
+            from llm_d_lens.cluster.plan import default_lens_namespace  # noqa: PLC0415
+
+            effective_lens_namespace = lens_namespace or default_lens_namespace(cluster_id)
             row = ClusterRow(
                 id=cluster_id,
                 name=name,
@@ -80,8 +86,9 @@ class ClusterDao(BaseDao):
                 proxy_no_proxy=no_proxy or None,
                 llm_d_ref=llm_d_ref or None,
                 llm_d_lensmark_ref=llm_d_lensmark_ref or None,
+                lens_namespace=effective_lens_namespace,
                 gateway_provider=gateway_provider or None,
-                gateway_namespace=gateway_namespace or None,
+                gateway_namespace=gateway_namespace or effective_lens_namespace,
                 gateway_name=gateway_name or None,
                 gateway_public_url=gateway_public_url or None,
                 gateway_port=gateway_port or None,
@@ -147,6 +154,33 @@ class ClusterDao(BaseDao):
                 "gateway_public_url": row.gateway_public_url,
                 "kubeconfig": row.kubeconfig,
             }
+
+    def get_component_detections(self, cluster_id: str) -> dict[str, Any] | None:
+        """Return the last stored per-component detection results for ``cluster_id``."""
+        with self._read_only() as session:
+            row = session.get(ClusterRow, cluster_id)
+            return dict(row.component_detections or {}) if row is not None else None
+
+    def mutate_component_detections(
+        self,
+        cluster_id: str,
+        mutator: Callable[[dict[str, Any]], Mapping[str, Any] | None],
+    ) -> dict[str, Any] | None:
+        """Read-modify-write detections under a row lock; ``None`` when the cluster is unknown.
+
+        The mutator receives the current JSON object and returns the replacement;
+        returning ``None`` leaves the stored value unchanged. The row lock keeps
+        concurrent authoritative/run-decision updates from being lost.
+        """
+        with self._transaction() as session:
+            row = session.get(ClusterRow, cluster_id, with_for_update=True)
+            if row is None:
+                return None
+            current = dict(row.component_detections or {})
+            updated = mutator(current)
+            if updated is not None:
+                row.component_detections = dict(updated)
+            return dict(row.component_detections or {})
 
     def update_monitoring_plan(
         self,
@@ -521,13 +555,14 @@ class ClusterDao(BaseDao):
         cluster_id: str,
         *,
         monitoring_plan: Mapping[str, Any] | None = None,
+        provisioning_plan: Mapping[str, Any] | None = None,
         update_vllm_image: bool = False,
         vllm_image: str | None = None,
         invalidate_execution: bool = False,
         stale_before: datetime | None = None,
         **updates: object,
     ) -> Cluster | None:
-        """Patch a subset of a cluster's mutable columns and/or monitoring plan atomically."""
+        """Patch a subset of a cluster's mutable columns and/or plan atomically."""
         with self._transaction() as session:
             row = session.get(ClusterRow, cluster_id)
             if row is None:
@@ -550,6 +585,7 @@ class ClusterDao(BaseDao):
                 "llm_d_lensmark_repo_path",
                 "hf_token_secret_namespace",
                 "hf_token_secret_name",
+                "lens_namespace",
                 "gateway_provider",
                 "gateway_namespace",
                 "gateway_name",
@@ -576,6 +612,8 @@ class ClusterDao(BaseDao):
                     setattr(row, column_name, updates[public_name])
             if "kubeconfig" in updates:
                 row.kubeconfig = updates["kubeconfig"]
+            if provisioning_plan is not None:
+                row.provisioning_plan = dict(provisioning_plan)
             if monitoring_plan is not None or update_vllm_image:
                 raw = dict(row.provisioning_plan) if isinstance(row.provisioning_plan, Mapping) else {}
                 if monitoring_plan is not None:
@@ -605,6 +643,50 @@ class ClusterDao(BaseDao):
             invalidate_model_authz_cache()
         return deleted
 
+    def delete_with_model_service_state(self, cluster_id: str) -> dict[str, int]:
+        """Delete a cluster row and cluster-scoped model-service state atomically.
+
+        Provider rows and usage/gateway rows cannot outlive the cluster, but
+        user-created model services (groups) stay even when they become empty.
+        """
+        from llm_d_lens.db.models.model_service_gateway_operation import ModelServiceGatewayOperationRow  # noqa: PLC0415
+        from llm_d_lens.db.models.model_service_member import ModelServiceMemberRow  # noqa: PLC0415
+        from llm_d_lens.db.models.model_service_usage_snapshot import ModelServiceUsageSnapshotRow  # noqa: PLC0415
+        from llm_d_lens.db.models.usage_record import UsageRecordRow  # noqa: PLC0415
+
+        counts = {"cluster": 0, "members": 0, "gatewayOperations": 0, "usageSnapshots": 0, "usageRecords": 0}
+        with self._transaction() as session:
+            row = session.get(ClusterRow, cluster_id)
+            if row is None:
+                return counts
+            counts["members"] = int(
+                session.execute(
+                    delete(ModelServiceMemberRow).where(ModelServiceMemberRow.cluster_id == cluster_id)
+                ).rowcount
+                or 0
+            )
+            counts["gatewayOperations"] = int(
+                session.execute(
+                    delete(ModelServiceGatewayOperationRow).where(
+                        ModelServiceGatewayOperationRow.cluster_id == cluster_id
+                    )
+                ).rowcount
+                or 0
+            )
+            counts["usageSnapshots"] = int(
+                session.execute(
+                    delete(ModelServiceUsageSnapshotRow).where(ModelServiceUsageSnapshotRow.cluster_id == cluster_id)
+                ).rowcount
+                or 0
+            )
+            counts["usageRecords"] = int(
+                session.execute(delete(UsageRecordRow).where(UsageRecordRow.cluster_id == cluster_id)).rowcount or 0
+            )
+            session.delete(row)
+            counts["cluster"] = 1
+        invalidate_model_authz_cache()
+        return counts
+
     def name_taken(self, name: str, *, exclude_id: str | None = None) -> bool:
         with self._read_only() as session:
             stmt = select(ClusterRow.id).where(
@@ -613,3 +695,52 @@ class ClusterDao(BaseDao):
             if exclude_id is not None:
                 stmt = stmt.where(ClusterRow.id != exclude_id)
             return session.execute(stmt).first() is not None
+
+
+class DeploymentNamespaceDao(BaseDao):
+    """Per-cluster cache of the deployment namespace pool (the cluster Lease stays authoritative)."""
+
+    def list(self, cluster_id: str) -> list[DeploymentPoolNamespace]:
+        from llm_d_lens.db.models.deployment_namespace import DeploymentNamespaceRow
+
+        with self._read_only() as session:
+            rows = session.scalars(
+                select(DeploymentNamespaceRow)
+                .where(DeploymentNamespaceRow.cluster_id == cluster_id)
+                .order_by(DeploymentNamespaceRow.number)
+            ).all()
+            return [row.to_dto() for row in rows]
+
+    def get(self, cluster_id: str, namespace: str) -> DeploymentPoolNamespace | None:
+        from llm_d_lens.db.models.deployment_namespace import DeploymentNamespaceRow
+
+        with self._read_only() as session:
+            row = session.get(DeploymentNamespaceRow, (cluster_id, namespace))
+            return row.to_dto() if row else None
+
+    def find_by_draft(self, cluster_id: str, draft_id: str) -> DeploymentPoolNamespace | None:
+        from llm_d_lens.db.models.deployment_namespace import DeploymentNamespaceRow
+
+        with self._read_only() as session:
+            row = session.scalars(
+                select(DeploymentNamespaceRow).where(
+                    DeploymentNamespaceRow.cluster_id == cluster_id,
+                    DeploymentNamespaceRow.holder_draft_id == draft_id,
+                )
+            ).first()
+            return row.to_dto() if row else None
+
+    def save(self, entry: DeploymentPoolNamespace) -> DeploymentPoolNamespace:
+        """Insert or replace one cached pool namespace."""
+        from llm_d_lens.db.models.deployment_namespace import DeploymentNamespaceRow
+
+        entry = entry.model_copy(update={"updated_at": datetime.now(UTC)})
+        with self._transaction() as session:
+            row = session.get(DeploymentNamespaceRow, (entry.cluster_id, entry.namespace))
+            if row is None:
+                row = DeploymentNamespaceRow.from_dto(entry, cluster_id=entry.cluster_id, namespace=entry.namespace)
+                session.add(row)
+            else:
+                row.sync_from_dto(entry)
+            session.flush()
+            return row.to_dto()

@@ -59,6 +59,16 @@ Pinned contracts were checked against `kubernetes-sigs/lws` v1.0.0
 The routing preference is a weighted soft scorer on the prefill profile. Slice labels
 are logical identity, not proof of fabric locality or revision-safe P/D pairing.
 
+Agentic planning does not choose a namespace. Every execution entry point,
+including agentic planning, evaluation "deploy then test", MCP/assistant tools,
+and manual deployments, receives a namespace from the cluster's deployment
+namespace pool (`lens-deploy-NN`). The configuration page claims one namespace
+when it opens and renews the claim while it is open; approval carries
+`namespace_claim_id`, and submission turns the claim `occupied`. A lost claim
+reallocates the namespace and invalidates the reviewed plan, so the plan shown to
+the user always names the namespace that will be used. See the
+[cluster design](cluster-design.md#deployment-namespace-pool).
+
 <!-- design-part: architecture -->
 
 ## Agentic Deployment Architecture and Workflow

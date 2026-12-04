@@ -16,6 +16,7 @@ import asyncio
 import copy
 import difflib
 import json
+import logging
 import re
 from dataclasses import dataclass
 from pathlib import Path
@@ -36,6 +37,7 @@ from llm_d_lens.deploy.usage import DeploymentInUseError, active_usage_reason
 from llm_d_lens.infrastructure.kubernetes import run_kubectl
 
 _store: Any = None
+logger = logging.getLogger(__name__)
 # Serializes user-driven mutations of one deployment so a metadata edit and a
 # delete never interleave their read-modify-write cycles.
 _execution_locks: dict[str, asyncio.Lock] = {}
@@ -691,6 +693,41 @@ def list_storage_volume_usage(volume_id: str) -> list[str]:
                 continue
             runtime = _case_runtime(case)
             if str(runtime.get("storageVolumeId") or "") == volume_id:
+                matches.append(case.execution_id)
+    return matches
+
+
+def list_namespace_usage(
+    namespace: str,
+    *,
+    cluster_id: str | None = None,
+    exclude_execution_id: str | None = None,
+) -> list[str]:
+    """Return execution ids of non-terminal executions referencing ``namespace``.
+
+    A pool namespace must not be reported/allowed as available while a
+    non-deleted execution still points at it, even if the Lease was released.
+    Pool namespace names repeat across clusters, so callers must pass
+    ``cluster_id`` to avoid one cluster blocking another.
+    """
+    matches: list[str] = []
+    store = _get_store()
+    for run in store.list_runs():
+        run_provenance = getattr(run, "provenance", None) or {}
+        for case in run.cases:
+            if not case.execution_id or case.execution_id == exclude_execution_id:
+                continue
+            execution = store.get_execution(case.execution_id)
+            if execution is None or execution.status in _TERMINAL_STATUSES:
+                continue
+            if cluster_id is not None:
+                execution_provenance = getattr(execution, "provenance", None) or {}
+                owner_cluster = str(
+                    execution_provenance.get("cluster_server_id") or run_provenance.get("cluster_server_id") or ""
+                )
+                if owner_cluster != cluster_id:
+                    continue
+            if execution.namespace == namespace:
                 matches.append(case.execution_id)
     return matches
 
@@ -1735,6 +1772,42 @@ def _stored_cleanup_digest(execution: Any) -> str | None:
     return digest.strip() if isinstance(digest, str) and digest.strip() else None
 
 
+async def _stop_execution_port_forward(context: Any) -> None:
+    """Stop the host-side tunnel bound to an execution's endpoint, if any."""
+    from urllib.parse import urlparse
+
+    from llm_d_lens.infrastructure.kubernetes import stop_port_forward_for
+
+    endpoint = getattr(context, "endpoint", None)
+    raw = getattr(endpoint, "url", endpoint) or getattr(context, "forwarded_endpoint", None)
+    namespace = getattr(context, "namespace", None)
+    cluster_id = getattr(context, "cluster_id", None)
+    if cluster_id is None:
+        provenance = getattr(context, "provenance", None) or {}
+        if isinstance(provenance, dict):
+            cluster_id = provenance.get("cluster_server_id")
+    if not raw or not namespace:
+        return
+    parsed = urlparse(str(raw))
+    service = (parsed.hostname or "").split(".", 1)[0]
+    if not service or not parsed.port:
+        return
+    try:
+        await stop_port_forward_for(
+            str(namespace),
+            service,
+            parsed.port,
+            address=None,
+            cluster_id=str(cluster_id) if cluster_id else None,
+        )
+    except Exception:  # noqa: BLE001 - tunnel cleanup must not block record deletion
+        logger.debug(
+            "Could not stop port-forward for execution %s",
+            getattr(context, "execution_id", None),
+            exc_info=True,
+        )
+
+
 async def _delete_execution_records(
     context: DeploymentExecutionContext,
     *,
@@ -1749,6 +1822,7 @@ async def _delete_execution_records(
     if not context.run_id and not delete_namespace:
         target_store.delete_execution(context.execution_id)
         DeploymentRunWorker._revoke_execution_shares([context.execution_id])
+        await _stop_execution_port_forward(context)
         return
     manager = _get_run_manager()
     if delete_namespace:
@@ -1761,6 +1835,7 @@ async def _delete_execution_records(
             else DeploymentRunWorker(target_store, SimpleNamespace())
         )
     await worker.delete_case_execution(context.run_id, context.case_id, delete_namespace=delete_namespace)
+    await _stop_execution_port_forward(context)
 
 
 async def delete_execution(execution_id: str, *, delete_namespace: bool = True) -> None:

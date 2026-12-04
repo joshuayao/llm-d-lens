@@ -250,7 +250,7 @@ async def test_install_driver_dual_nfd_and_bundled_only_nfd_and_dra_and_preceden
             {
                 "metadata": {
                     "name": "nvidia-device-plugin-node-feature-discovery-master",
-                    "namespace": "kube-system",
+                    "namespace": "lens-system",
                     "annotations": {"meta.helm.sh/release-name": "nvidia-device-plugin"},
                 }
             },
@@ -270,7 +270,7 @@ async def test_install_driver_dual_nfd_and_bundled_only_nfd_and_dra_and_preceden
             {
                 "metadata": {
                     "name": "nvidia-device-plugin-node-feature-discovery-master",
-                    "namespace": "kube-system",
+                    "namespace": "lens-system",
                     "annotations": {"meta.helm.sh/release-name": "nvidia-device-plugin"},
                 }
             }
@@ -294,7 +294,7 @@ async def test_install_driver_dual_nfd_and_bundled_only_nfd_and_dra_and_preceden
             {
                 "metadata": {
                     "name": "nvidia-device-plugin-extra-nfd-master",
-                    "namespace": "kube-system",
+                    "namespace": "lens-system",
                     "annotations": {"meta.helm.sh/release-name": "other-release"},
                 }
             },

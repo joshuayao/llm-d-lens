@@ -229,7 +229,7 @@ def test_compare_and_set_draft_provisioning_plan_mirrors_columns_and_invalidates
 
     mirrored = {
         "gateway_provider": "istio",
-        "gateway_namespace": f"gw-ns-{cluster.id}",
+        "gateway_namespace": f"lens-system-{cluster.id}",
         "gateway_name": "gw-name",
         "gateway_public_url": "https://gw.example",
         "gateway_port": 30443,
@@ -262,7 +262,7 @@ def test_compare_and_set_draft_provisioning_plan_mirrors_columns_and_invalidates
     reloaded = dao.get(cluster.id)
     assert reloaded is not None
     assert reloaded.gateway_provider == "istio"
-    assert reloaded.gateway_namespace == f"gw-ns-{cluster.id}"
+    assert reloaded.gateway_namespace == f"lens-system-{cluster.id}"
     assert reloaded.gateway_name == "gw-name"
     assert reloaded.gateway_public_url == "https://gw.example"
     assert reloaded.gateway_port == 30443

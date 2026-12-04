@@ -1,4 +1,4 @@
-import { lazy, Suspense, useEffect, useEffectEvent, useRef, useState } from 'react';
+import { lazy, Suspense, useCallback, useEffect, useEffectEvent, useRef, useState } from 'react';
 import { AlertTriangle, ArrowLeft, ArrowRight, Box, CheckCircle2, ChevronDown, Circle, Cpu, Download, HardDrive, Info, Layers, Maximize2, Rocket, ScrollText, Server, ShieldCheck, SlidersHorizontal, Sparkles } from 'lucide-react';
 import { Badge, Button, EmptyState, LoadingState, Modal, ModulePage, Panel, Select, Spinner, SummaryStrip, WorkspaceHeader } from '../../../shared/ui';
 import { downloadBlob } from '../../../shared/lib/download';
@@ -15,7 +15,7 @@ import { DeploymentPodsLogsModal } from './DeploymentManagement/DeploymentPodsLo
 import { formatTimestamp } from '../../../shared/lib/formatTimestamp';
 import { listAIProviders } from '../../ai-providers';
 import { DeploymentRequirementsForm, PlanningProviderSelect } from './DeploymentRequirementsForm';
-import { DeploymentPermissionHandoff, DeploymentPlanReview } from './DeploymentPlanReview';
+import { DeploymentPermissionHandoff, DeploymentPlanReview, NamespacePoolHandoff } from './DeploymentPlanReview';
 import { MeasuredOptimizationControls } from './MeasuredOptimizationControls';
 import { OptimizationTable } from './OptimizationTable';
 import { optimizationRows } from '../model/deploymentPlan';
@@ -23,12 +23,20 @@ import {
     candidateEvidence,
     candidateLabel,
     checkDeploymentPermissions,
+    claimDeploymentNamespace,
     defaultRequirements,
     deploymentPermissionPayload,
     deploymentPlanningRequest,
+    expandDeploymentNamespacePool,
     generateDeploymentBootstrapScript,
     isDeploymentAdminSetupError,
+    isNamespaceClaimLostError,
+    isNamespacePoolExhaustedError,
+    NAMESPACE_CLAIM_HEARTBEAT_MS,
+    namespacePoolHandoff,
     OPTIMIZATION_CONTROLS,
+    releaseDeploymentNamespaceClaim,
+    renewDeploymentNamespaceClaim,
     requirementsFromRun,
     streamAgenticRecommendation,
     verifyDeploymentBootstrap,
@@ -298,6 +306,99 @@ export function DeploymentSummary({
     </section>;
 }
 
+/**
+ * Locks a deployment pool namespace while the configuration page is open.
+ *
+ * The claim is renewed every five minutes regardless of user activity or tab
+ * visibility, released when the page unmounts (cancel) and, best effort, when
+ * the browser page is closed. A lost claim moves to another namespace and the
+ * caller is told so it can invalidate a reviewed plan.
+ */
+function useNamespaceClaim(clusterId, enabled, { onReallocated } = {}) {
+    const [claim, setClaim] = useState(null);
+    const [pool, setPool] = useState(null);
+    const [claimError, setClaimError] = useState('');
+    const current = useRef(null);
+    const generation = useRef(null);
+    const notifyReallocated = useEffectEvent(value => onReallocated?.(value));
+    const acquire = useCallback(async () => {
+        const token = generation.current;
+        if (!token || token.pending || current.current) return current.current;
+        token.pending = true;
+        try {
+            const value = await claimDeploymentNamespace(clusterId);
+            if (generation.current !== token) {
+                await releaseDeploymentNamespaceClaim(clusterId, value.claimId, { keepalive: true }).catch(() => {});
+                return null;
+            }
+            current.current = value;
+            setClaim(value); setPool(null); setClaimError('');
+            return value;
+        } catch (failure) {
+            if (generation.current !== token) return null;
+            if (isNamespacePoolExhaustedError(failure)) setPool(namespacePoolHandoff(failure));
+            else setClaimError(failure.message || 'Could not reserve a deployment namespace.');
+            return null;
+        } finally {
+            token.pending = false;
+        }
+    }, [clusterId]);
+    useEffect(() => {
+        if (!enabled || !clusterId) return undefined;
+        const start = () => {
+            generation.current = {};
+            setPool(null); setClaimError('');
+            void acquire();
+        };
+        start();
+        const timer = setInterval(async () => {
+            const token = generation.current;
+            const held = current.current;
+            if (!held?.claimId || !token || token.renewing) return;
+            token.renewing = true;
+            try {
+                const value = await renewDeploymentNamespaceClaim(clusterId, held.claimId);
+                if (generation.current !== token || current.current !== held) return;
+                current.current = value; setClaim(value);
+                if (value.reallocated) notifyReallocated(value);
+            } catch (failure) {
+                if (generation.current !== token || current.current !== held) return;
+                if (isNamespacePoolExhaustedError(failure)) { current.current = null; setClaim(null); setPool(namespacePoolHandoff(failure)); }
+                else setClaimError(failure.message || 'Could not renew the deployment namespace lock.');
+            } finally {
+                token.renewing = false;
+            }
+        }, NAMESPACE_CLAIM_HEARTBEAT_MS);
+        const leave = () => {
+            generation.current = null;
+            const held = current.current;
+            current.current = null; setClaim(null);
+            if (held?.claimId) releaseDeploymentNamespaceClaim(clusterId, held.claimId, { keepalive: true }).catch(() => {});
+        };
+        const restore = event => { if (event.persisted && !generation.current) start(); };
+        window.addEventListener('pagehide', leave);
+        window.addEventListener('pageshow', restore);
+        return () => {
+            clearInterval(timer);
+            window.removeEventListener('pagehide', leave);
+            window.removeEventListener('pageshow', restore);
+            leave();
+        };
+    }, [acquire, clusterId, enabled]);
+    const expandPool = async () => {
+        try {
+            const status = await expandDeploymentNamespacePool(clusterId);
+            if (status?.adminRequired && status.adminScript?.script) setPool(namespacePoolHandoff(status));
+            if (current.current) setClaim({ ...current.current, warnings: status?.warnings || [], available: status?.available });
+        } catch (failure) {
+            setClaimError(failure.message || 'Could not expand the deployment namespace pool.');
+        }
+    };
+    /** A submit found the lock lost: take a new namespace (the plan must be reviewed again). */
+    const reclaim = async () => { current.current = null; setClaim(null); return acquire(); };
+    return { claim, pool, claimError, expandPool, reclaim, retry: acquire, setPool };
+}
+
 export function DeploymentWorkflow({ draft, mode = 'agentic', embedded = false, onBack, onDeploymentStarted, onSwitchToManual, onRestorePlan, restoreLabel = 'Return to previous plan' }) {
     const { can } = useAuth();
     const permitted = can('deployment:run:create');
@@ -317,6 +418,10 @@ export function DeploymentWorkflow({ draft, mode = 'agentic', embedded = false, 
     const [trialBusy, setTrialBusy] = useState(false);
     const [deploymentRun, setDeploymentRun] = useState(null), [logsDeployment, setLogsDeployment] = useState(null);
     const [adminHandoff, setAdminHandoff] = useState(null);
+    const namespace = useNamespaceClaim(draft?.clusterId, permitted && !restoring && !run?.deployment_run_id, {
+        onReallocated: value => { setApproval(null); setAdminHandoff(null); setError(value.message || `This deployment now uses namespace ${value.namespace}. Review the plan again.`); },
+    });
+    const claimedNamespace = namespace.claim?.namespace || '';
     const requestVersion = useRef(0);
     const abort = useRef(null), mounted = useRef(true);
     const autoStarted = useRef(null);
@@ -520,7 +625,7 @@ export function DeploymentWorkflow({ draft, mode = 'agentic', embedded = false, 
         setAdminHandoff(prev => (prev ? { ...prev, generating: true, error: '', ...(validOverride ? { subjectOverride: validOverride } : {}) } : prev));
         try {
             const remediation = await generateDeploymentBootstrapScript(buildPermissionPayload({
-                namespace: current?.namespace || approval?.namespace || approval?.prepared?.cases?.[0]?.namespace || undefined,
+                namespace: current?.namespace || approval?.namespace || approval?.prepared?.cases?.[0]?.namespace || claimedNamespace || undefined,
                 preparedPlanId: current?.preparedPlanId || approval?.prepared?.id || undefined,
                 subjectOverride: validOverride,
             }));
@@ -552,7 +657,7 @@ export function DeploymentWorkflow({ draft, mode = 'agentic', embedded = false, 
             preparedPlanId: body.preparedPlanId || body.prepared_plan_id || failure?.preparedPlanId || approval?.prepared?.id || null,
             report: body,
             verifyResult: null,
-            namespace: body.namespace || failure?.preparedNamespace || fallbackNamespace || approval?.prepared?.cases?.[0]?.namespace || '',
+            namespace: body.namespace || failure?.preparedNamespace || fallbackNamespace || approval?.prepared?.cases?.[0]?.namespace || claimedNamespace || '',
             identity: body.identity || null,
             subjectOverride: adminHandoff?.subjectOverride || null,
             script: typeof body.script === 'string' ? body.script : '',
@@ -571,10 +676,15 @@ export function DeploymentWorkflow({ draft, mode = 'agentic', embedded = false, 
     };
     const executeApprove = async (targetNamespace = '', activeVersion = requestVersion.current) => {
         const normalizedNamespace = typeof targetNamespace === 'string' ? targetNamespace.trim() : '';
+        // Only the claim that locked this exact namespace proves ownership; a restored plan may use another one.
+        const claimId = namespace.claim?.claimId && namespace.claim.namespace === normalizedNamespace
+            ? namespace.claim.claimId
+            : null;
         const basePayload = {
             configuration_checksum: approval.checksum,
             ...(plan?.source_bundle ? { endpoint } : {}),
             ...(normalizedNamespace ? { namespace: normalizedNamespace } : {}),
+            ...(claimId ? { namespace_claim_id: claimId } : {}),
         };
         let result = await api(`/api/agentic-deployments/${encodeURIComponent(run.id)}/approve`, {
             ...basePayload,
@@ -642,7 +752,8 @@ export function DeploymentWorkflow({ draft, mode = 'agentic', embedded = false, 
             setApproval(null); setAdminHandoff(null); setError('The configuration changed. Review the current plan before deploying.'); return;
         }
         const version = ++requestVersion.current;
-        let checkedNamespace = approval.namespace || approval.prepared?.cases?.[0]?.namespace || '';
+        let checkedNamespace = approval.namespace || approval.prepared?.cases?.[0]?.namespace || claimedNamespace || '';
+        if (!checkedNamespace) { setError(namespace.pool ? 'No deployment namespace is available. Ask an Orchestration administrator to run the pool script, then verify the pool.' : 'A deployment namespace is still being reserved. Try again in a moment.'); return; }
         setBusy(true); setError('');
         try {
             const checkResult = await checkDeploymentPermissions(buildPermissionPayload({
@@ -691,11 +802,27 @@ export function DeploymentWorkflow({ draft, mode = 'agentic', embedded = false, 
                 }
                 return;
             }
+            if (handleNamespaceFailure(failure)) return;
             setError(failure.message || 'Deployment failed.');
             setBusy(false);
         } finally {
             if (mounted.current && version === requestVersion.current) setBusy(false);
         }
+    };
+    /** Submit found the namespace lock lost or the pool empty: reallocate or show the pool script. */
+    const handleNamespaceFailure = (failure) => {
+        if (isNamespaceClaimLostError(failure)) {
+            setApproval(null);
+            setError(`${failure.message} A new deployment namespace is being allocated; review the plan again before deploying.`);
+            namespace.reclaim();
+            return true;
+        }
+        if (isNamespacePoolExhaustedError(failure)) {
+            namespace.setPool(namespacePoolHandoff(failure));
+            setError(failure.message);
+            return true;
+        }
+        return false;
     };
     const verifyBootstrapAndDeploy = async () => {
         if (!adminHandoff || adminHandoff.verifying) return;
@@ -756,6 +883,7 @@ export function DeploymentWorkflow({ draft, mode = 'agentic', embedded = false, 
                 }
                 return;
             }
+            if (handleNamespaceFailure(failure)) { setAdminHandoff(null); return; }
             if (verifyResult?.verified) {
                 setAdminHandoff(null);
                 setError(failure.message || 'Deployment approval failed.');
@@ -842,7 +970,7 @@ export function DeploymentWorkflow({ draft, mode = 'agentic', embedded = false, 
     const content = <section className="space-y-5">
         <WorkspaceHeader title={draft.modelTitle || draft.model?.split('/').at(-1) || 'New deployment'} icon={<Box size={20} />}
             badge={<Badge tone={mode === 'manual' ? 'info' : 'violet'} size="md">{mode === 'manual' ? <SlidersHorizontal size={12} /> : <Sparkles size={12} />}{mode === 'manual' ? 'Manual' : 'Agentic'} plan</Badge>}
-            subtitle={<><Server size={12} aria-hidden="true" /><span className="truncate">{draft.clusterName || draft.clusterId}</span>{draft.deploymentName && <><span aria-hidden="true">·</span><span className="truncate font-mono">{draft.deploymentName}</span></>}</>}
+            subtitle={<><Server size={12} aria-hidden="true" /><span className="truncate">{draft.clusterName || draft.clusterId}</span>{draft.deploymentName && <><span aria-hidden="true">·</span><span className="truncate font-mono">{draft.deploymentName}</span></>}{(approval?.prepared?.cases?.[0]?.namespace || claimedNamespace) && <><span aria-hidden="true">·</span><span className="truncate font-mono" title="Deployment namespace locked for this configuration">{approval?.prepared?.cases?.[0]?.namespace || claimedNamespace}</span></>}</>}
             backAction={onBack && <Button variant="ghost" size="sm" aria-label="Change setup" title={trialBusy ? 'Benchmark tests are starting; wait before leaving.' : 'Change setup'} disabled={trialBusy || (busy && Boolean(approval))} onClick={() => { if (editing && !window.confirm('Discard unapplied changes and return to setup?')) return; onBack(run?.deployment_run_id ? null : run); }}><ArrowLeft size={16} /></Button>}
             actions={<>{onRestorePlan && !run?.deployment_run_id && <Button variant="secondary" size="sm" disabled={trialBusy || (busy && Boolean(approval))} onClick={() => { if (editing && !window.confirm('Discard unapplied changes?')) return; onRestorePlan(run); }}><ArrowLeft size={14} />{restoreLabel}</Button>}
                 {!building && events.length > 0 && <Button variant="ghost" size="sm" onClick={() => setLogOpen(true)}><ScrollText size={14} />Planning log</Button>}
@@ -858,6 +986,14 @@ export function DeploymentWorkflow({ draft, mode = 'agentic', embedded = false, 
             { icon: editing ? AlertTriangle : checked ? ShieldCheck : AlertTriangle, tone: editing || !checked ? 'warning' : 'success', label: 'Status', value: editing ? 'Unapplied changes' : checked ? 'Ready to deploy' : 'Checks pending', detail: slaSummary(run) },
         ]} />}
         {error && <div className="space-y-2"><p className="text-sm font-semibold text-theme-text">{run?.deployment_run_id ? 'Deployment update needs attention' : run ? 'Your saved plan is preserved' : 'Unable to prepare the deployment plan'}</p><FormError message={error} /><p className="text-sm text-theme-muted">{run?.deployment_run_id ? 'The deployment may still be running. Check its execution status before taking further action.' : run ? 'Review the message, retry resource checks or adjust the workload and limits. No deployment starts without confirmation.' : 'Check the target and inputs, then build the plan again.'}</p>{mode === 'agentic' && onSwitchToManual && !run?.deployment_run_id && <Button variant="secondary" disabled={busy} onClick={onSwitchToManual}><SlidersHorizontal size={14} />Use Manual plan</Button>}</div>}
+        {namespace.claimError && <FormError message={namespace.claimError} />}
+        {namespace.claim?.warnings?.length > 0 && !run?.deployment_run_id && <div role="status" className="flex flex-wrap items-center gap-2 text-sm text-theme-muted"><AlertTriangle size={14} aria-hidden="true" />{namespace.claim.warnings.join(' ')}<Button size="xs" variant="secondary" onClick={namespace.expandPool}>Expand pool</Button></div>}
+        {namespace.pool && !run?.deployment_run_id && <NamespacePoolHandoff
+            clusterId={draft.clusterId}
+            handoff={namespace.pool}
+            onHandoffChange={namespace.setPool}
+            onVerified={async () => { if (await namespace.retry()) setError(''); }}
+        />}
         {!permitted && <EmptyState title="Deployment permission required" message="Ask an administrator for deployment-create access to this cluster." />}
         {restoring ? <LoadingState label="Restoring deployment plan" /> : ((!run && ((!autoGenerate && mode === 'agentic') || (!busy && error))) || changingRequirements) && <DeploymentRequirementsForm mode={mode} initialValue={requirements} runtime={run?.request} resourceEstimate={plan?.resource_estimate} onSubmit={generate} disabled={busy || !permitted} aiProviderConfigured={Boolean(provider)}>
             <PlanningProviderSelect provider={provider} providers={providers} onChange={setProvider} />

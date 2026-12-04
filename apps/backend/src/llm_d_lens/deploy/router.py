@@ -65,6 +65,7 @@ from llm_d_lens.deploy.executions import (
 from llm_d_lens.deploy.executions import (
     delete_execution as delete_execution_record,
 )
+from llm_d_lens.deploy.namespace_pool import NamespacePoolError
 from llm_d_lens.deploy.orphans import (
     OrphanCleanupError,
     OrphanScanPermissionDeniedError,
@@ -179,6 +180,8 @@ async def prepare_deployment_plan(request: DeploymentRunCreateRequest, http_requ
     except Exception as error:
         if _is_cluster_auth_error(error):
             return problem(401, "Kubeconfig unauthorized", str(error), "kubeconfig_unauthorized")
+        if isinstance(error, NamespacePoolError):
+            return JSONResponse(status_code=error.status_code, content=error.to_response_payload())
         if isinstance(error, ValueError):
             raise HTTPException(status_code=422, detail=str(error)) from error
         raise
@@ -482,6 +485,8 @@ async def create_run(request: DeploymentRunCreateRequest, http_request: Request 
     except Exception as error:
         if _is_cluster_auth_error(error):
             return problem(401, "Kubeconfig unauthorized", str(error), "kubeconfig_unauthorized")
+        if isinstance(error, NamespacePoolError):
+            return JSONResponse(status_code=error.status_code, content=error.to_response_payload())
         if isinstance(error, ValueError):
             raise HTTPException(status_code=409, detail=str(error)) from error
         raise
@@ -681,6 +686,8 @@ async def create_standard_kubernetes_service_run(
     except Exception as error:
         if _is_cluster_auth_error(error):
             return problem(401, "Kubeconfig unauthorized", str(error), "kubeconfig_unauthorized")
+        if isinstance(error, NamespacePoolError):
+            return JSONResponse(status_code=error.status_code, content=error.to_response_payload())
         if isinstance(error, ValueError):
             raise HTTPException(status_code=422, detail=str(error)) from error
         raise
@@ -1655,14 +1662,15 @@ async def list_cluster_deployments(cluster_id: str, request: Request = None):
 
 @router.get(
     "/orphans",
-    summary="List deployment namespaces on a cluster that no Lens record references.",
-    description="List namespaces under the deployment prefix with no execution record -- "
-    "leftovers from records deleted without namespace cleanup, or from a rebuilt database. "
-    "Namespaces holding a Lens engine instance are excluded; the scan fails if an instance check fails.",
+    summary="List deployment pool namespaces whose leftovers Lens can clean.",
+    description="List deployment pool namespaces that no Lens execution record references -- "
+    "leftovers from records deleted without resource cleanup, or from a rebuilt database. "
+    "Only pool namespaces Lens can safely clean are returned; namespaces holding a Lens engine instance are "
+    "excluded, and the scan fails if an instance check fails. The namespaces themselves are never deleted.",
     operation_id="list_orphan_deployment_namespaces",
 )
 async def list_orphan_namespaces(cluster_id: str, request: Request = None) -> dict:
-    """List namespaces under the deployment prefix with no Lens execution record."""
+    """List deployment pool namespaces with no Lens execution record whose leftovers Lens can clean."""
     principal = current_principal(request)
     require_cluster_access(principal, cluster_id)
     try:
@@ -1684,14 +1692,15 @@ async def list_orphan_namespaces(cluster_id: str, request: Request = None) -> di
 
 @router.post(
     "/orphans/clean",
-    summary="Delete selected orphan deployment namespaces.",
-    description="Delete the given orphan namespaces. Names outside the deployment prefix, or "
-    "still referenced by a Lens record, are refused rather than deleted. Namespaces holding a Lens engine "
-    "instance, or whose instance check fails, are also refused.",
+    summary="Clean resources in selected orphan deployment pool namespaces.",
+    description="Clean the resources (and release this Lens's claim Lease) in the given orphan deployment pool "
+    "namespaces. Names outside the pool, still referenced by a Lens record, holding a Lens engine instance, "
+    "claimed by another Lens holder, or whose claim/inventory cannot be read are refused. The pool namespaces "
+    "themselves are always kept.",
     operation_id="clean_orphan_deployment_namespaces",
 )
 async def clean_orphan_namespaces_route(body: CleanOrphansRequest, request: Request = None) -> dict:
-    """Delete the caller-selected orphan namespaces."""
+    """Clean resources and this Lens's claim Lease in the caller-selected orphan pool namespaces."""
     principal = current_principal(request)
     require_cluster_access(principal, body.cluster_id)
     logger.info(
@@ -2069,6 +2078,136 @@ async def verify_deployment_admin_handoff(
         return problem(error.status_code, "Invalid bootstrap verification request", str(error), error.code)
     except DeploymentCapabilityUnavailableError as error:
         return problem(503, "Cluster permission check unavailable", str(error), error.code)
+
+
+class NamespacePoolRequest(BaseModel):
+    model_config = ConfigDict(populate_by_name=True, extra="ignore")
+
+    cluster_id: str = Field(min_length=1, validation_alias=AliasChoices("cluster_id", "clusterId"))
+    subject_override: dict | None = Field(
+        default=None, validation_alias=AliasChoices("subject_override", "subjectOverride")
+    )
+
+
+async def _namespace_pool_call(http_request: Request, cluster_id: str, operation):
+    from llm_d_lens.deploy.namespace_pool import pool_managed
+
+    require_cluster_access(current_principal(http_request), cluster_id)
+    if not pool_managed(cluster_id):
+        return problem(404, "Cluster not found", "The deployment pool cluster was not found.", "cluster_not_found")
+    try:
+        return await operation()
+    except NamespacePoolError as error:
+        return JSONResponse(status_code=error.status_code, content=error.to_response_payload())
+    except DeploymentClusterAuthError as error:
+        return problem(401, "Kubeconfig unauthorized", str(error), "kubeconfig_unauthorized")
+    except DeploymentCapabilityValidationError as error:
+        return problem(error.status_code, "Invalid deployment namespace pool request", str(error), error.code)
+    except DeploymentCapabilityUnavailableError as error:
+        return problem(503, "Cluster permission check unavailable", str(error), error.code)
+
+
+@router.get(
+    "/namespace-pool",
+    operation_id="get_deployment_namespace_pool",
+    summary="Read the deployment namespace pool of a cluster",
+    description=(
+        "Return the state of the cluster's lens-deploy-NN deployment namespaces (available, locked, "
+        "occupied, pending_authorization, unavailable), the available count, low-availability and size warnings. "
+        "The pool is re-read from the cluster by default so a namespace with leftover resources is never shown "
+        "as available; refresh=false serves the cached state. Requires cluster access."
+    ),
+)
+async def get_namespace_pool(cluster_id: str, http_request: Request, refresh: bool = True):
+    from llm_d_lens.deploy import namespace_pool
+
+    async def operation():
+        if refresh:
+            return await namespace_pool.verify_pool(cluster_id)
+        return await namespace_pool.pool_status(cluster_id)
+
+    return await _namespace_pool_call(http_request, cluster_id, operation)
+
+
+@router.post("/namespace-pool/initialize")
+async def initialize_namespace_pool(body: NamespacePoolRequest, http_request: Request):
+    """Create and authorize the initial pool with the kubeconfig's permissions; script the rest."""
+    from llm_d_lens.deploy import namespace_pool
+
+    return await _namespace_pool_call(
+        http_request, body.cluster_id, lambda: namespace_pool.ensure_pool(body.cluster_id)
+    )
+
+
+@router.post("/namespace-pool/expand")
+async def expand_namespace_pool(body: NamespacePoolRequest, http_request: Request):
+    """Add the next ten pool namespaces; returns an administrator script when Lens cannot create them."""
+    from llm_d_lens.deploy import namespace_pool
+
+    return await _namespace_pool_call(
+        http_request, body.cluster_id, lambda: namespace_pool.expand_pool(body.cluster_id)
+    )
+
+
+@router.post("/namespace-pool/admin-script")
+async def namespace_pool_admin_script(body: NamespacePoolRequest, http_request: Request):
+    """Render the administrator script for pending pool namespaces, optionally for an explicit subject."""
+    from llm_d_lens.deploy import namespace_pool
+
+    return await _namespace_pool_call(
+        http_request,
+        body.cluster_id,
+        lambda: namespace_pool.pool_status(
+            body.cluster_id, include_script=True, subject_override=body.subject_override
+        ),
+    )
+
+
+@router.post("/namespace-pool/verify")
+async def verify_namespace_pool(body: NamespacePoolRequest, http_request: Request):
+    """Re-read the pool after an administrator ran the pool script."""
+    from llm_d_lens.deploy import namespace_pool
+
+    return await _namespace_pool_call(
+        http_request, body.cluster_id, lambda: namespace_pool.verify_pool(body.cluster_id)
+    )
+
+
+@router.post("/namespace-claims")
+async def claim_deployment_namespace(body: NamespacePoolRequest, http_request: Request):
+    """Lock a pool namespace for a deployment that is being configured."""
+    from llm_d_lens.deploy import namespace_pool
+
+    owner = owner_for_create(current_principal(http_request))
+    return await _namespace_pool_call(
+        http_request, body.cluster_id, lambda: namespace_pool.claim(body.cluster_id, owner_user_id=owner)
+    )
+
+
+@router.post("/namespace-claims/{claim_id}/renew")
+async def renew_deployment_namespace_claim(claim_id: str, body: NamespacePoolRequest, http_request: Request):
+    """Heartbeat while the configuration page is open; may move the claim to another namespace."""
+    from llm_d_lens.deploy import namespace_pool
+
+    owner = owner_for_create(current_principal(http_request))
+    return await _namespace_pool_call(
+        http_request,
+        body.cluster_id,
+        lambda: namespace_pool.renew(body.cluster_id, claim_id, owner_user_id=owner),
+    )
+
+
+@router.post("/namespace-claims/{claim_id}/release")
+async def release_deployment_namespace_claim(claim_id: str, body: NamespacePoolRequest, http_request: Request):
+    """Cancel a configuration: release its namespace Lease immediately."""
+    from llm_d_lens.deploy import namespace_pool
+
+    owner = owner_for_create(current_principal(http_request))
+    return await _namespace_pool_call(
+        http_request,
+        body.cluster_id,
+        lambda: namespace_pool.release_claim(body.cluster_id, claim_id, owner_user_id=owner),
+    )
 
 
 @router.post("/executions/{execution_id}/cleanup-verify")

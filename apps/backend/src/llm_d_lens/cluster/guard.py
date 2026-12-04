@@ -20,7 +20,7 @@ from . import execution
 from .errors import ClusterOverviewError
 from .evaluator import OperationReport
 from .plan import PlanHashes, PlanValidationError, ProvisioningPlan, normalize_plan, plan_hashes
-from .registry import is_monitoring_only_plan
+from .registry import cluster_kubeconfig_namespace, get_cluster, is_monitoring_only_plan
 
 __all__ = [
     "GuardError",
@@ -119,6 +119,13 @@ def load_plan(cluster_id: str) -> PlanState | None:
     # ``lwsVersion``) and their hash covers what the catalog will execute. An
     # invalid raw plan stays loadable so callers can return their explicit
     # ``plan_invalid`` response instead of a 500.
+    if isinstance(raw, Mapping) and "lensNamespace" not in raw and "lens_namespace" not in raw:
+        # A plan saved before the unified namespace existed keeps the namespace
+        # chosen on the draft record instead of falling back to the id default.
+        cluster = get_cluster(cluster_id)
+        if cluster is not None and cluster.lens_namespace:
+            raw = {**raw, "lensNamespace": cluster.lens_namespace}
+    kubeconfig_namespace = cluster_kubeconfig_namespace(cluster_id)
     gateway_raw = raw.get("gateway") if isinstance(raw, Mapping) else None
     model_cache_raw = raw.get("modelCache") if isinstance(raw, Mapping) else None
     model_cache_enabled = bool(model_cache_raw.get("enabled")) if isinstance(model_cache_raw, Mapping) else False
@@ -127,7 +134,7 @@ def load_plan(cluster_id: str) -> PlanState | None:
     )
     requires_resave = not (isinstance(gateway_raw, Mapping) and "serviceType" in gateway_raw) or missing_entry_id
     try:
-        plan = normalize_plan(raw, cluster_id=cluster_id)
+        plan = normalize_plan(raw, cluster_id=cluster_id, kubeconfig_namespace=kubeconfig_namespace)
     except (PlanValidationError, ValidationError) as error:
         raise ClusterOverviewError(
             "The stored provisioning plan is invalid; save the plan again",

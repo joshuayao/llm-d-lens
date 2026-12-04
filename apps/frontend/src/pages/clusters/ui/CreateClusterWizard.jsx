@@ -40,6 +40,7 @@ import {
     adminHandoffStatus,
     cancelExecution,
     completeExecution,
+    componentDetection,
     executeOperation,
     getCluster,
     permissionCheck,
@@ -59,10 +60,10 @@ import {
     clearExecutionToken,
     clearResumeState,
     clusterDetailSyncForReport,
-    defaultMonitoringNamespace,
-    defaultStorageNamespace,
+    defaultLensNamespace,
     executeDisabledReason,
     hfTokenSatisfiedForRun,
+    lensNamespaceValidationError,
     loadExecutionToken,
     loadResumeDraftId,
     loadResumeStep,
@@ -77,6 +78,7 @@ import {
     nextExecutionCompleted,
     planInvalidatesRun,
     proxyFieldsFromCluster,
+    resolveLensNamespace,
     resolveStackRowStatus,
     resumeStepForPlan,
     saveExecutionToken,
@@ -87,7 +89,6 @@ import {
     shouldClearResumeOnLoadError,
     shouldLoadHandoff,
     shouldShowSetupProgress,
-    storageNamespaceValid,
     adminVerificationReady,
     canRunPreflight,
     completeFailureAction,
@@ -325,6 +326,12 @@ export function CreateClusterWizard({ onClose, onCreated }) {
     const [gatewayProvider, setGatewayProvider] = useState('istio');
     // Backend-normalized effective Gateway coordinates from the stored plan.
     const [gatewayNamespace, setGatewayNamespace] = useState('');
+    const [lensNamespace, setLensNamespace] = useState('');
+    const [lensNamespaceTouched, setLensNamespaceTouched] = useState(false);
+    const [serverLensNamespaceImmutable, setServerLensNamespaceImmutable] = useState(false);
+    const [componentReport, setComponentReport] = useState(null);
+    const [componentReportBusy, setComponentReportBusy] = useState(false);
+    const [componentReportError, setComponentReportError] = useState('');
     const [gatewayName, setGatewayName] = useState('');
     const [gatewayServiceType, setGatewayServiceType] = useState('');
     const [gatewayPort, setGatewayPort] = useState('');
@@ -353,7 +360,6 @@ export function CreateClusterWizard({ onClose, onCreated }) {
     // Step 5 (index 4, llm-d stack): mandatory cluster monitoring configuration.
     const [monitoringMode, setMonitoringMode] = useState('managed');
     const [monitoringNamespace, setMonitoringNamespace] = useState('');
-    const [monitoringNamespaceTouched, setMonitoringNamespaceTouched] = useState(false);
     const [prometheusUrl, setPrometheusUrl] = useState('');
     const [grafanaUrl, setGrafanaUrl] = useState('');
     const [prometheusNodePort, setPrometheusNodePort] = useState('');
@@ -450,7 +456,6 @@ export function CreateClusterWizard({ onClose, onCreated }) {
     const [prewarmEnabled, setPrewarmEnabled] = useState(false);
     const [secretNamespace, setSecretNamespace] = useState('llm-d-bench-storage');
     const [secretNamespaceMode, setSecretNamespaceMode] = useState('');
-    const [secretNamespaceTouched, setSecretNamespaceTouched] = useState(false);
     const [handoffNamespace, setHandoffNamespace] = useState('');
     // Suffix the Secret name so two clusters sharing an API server never collide.
     const [secretName, setSecretName] = useState(() => `hf-token-${crypto.randomUUID().slice(0, 8)}`);
@@ -470,7 +475,6 @@ export function CreateClusterWizard({ onClose, onCreated }) {
     const [storageName, setStorageName] = useState('');
     const [storageNamespace, setStorageNamespace] = useState('');
     const [storageNamespaceMode, setStorageNamespaceMode] = useState('');
-    const [storageNamespaceTouched, setStorageNamespaceTouched] = useState(false);
     const [storageCapacity, setStorageCapacity] = useState('');
     const [hostPath, setHostPath] = useState('');
     const [nfsServer, setNfsServer] = useState('');
@@ -526,26 +530,37 @@ export function CreateClusterWizard({ onClose, onCreated }) {
         return () => { alive = false; };
     }, []);
 
-    // Default HF_TOKEN secret namespace uses the kubeconfig's readable namespace
-    // hint when available (so namespace-scoped edit ServiceAccounts use an
-    // existing writable namespace), or falls back to a per-cluster namespace.
+    // Readable namespace hint from the kubeconfig; the Lens namespace validator
+    // allows it even when it is otherwise a protected cluster namespace.
     const kubeconfigNamespace = cluster?.kubeconfigNamespace || k8sCheck?.kubeconfig_namespace || '';
-    useEffect(() => {
-        if (secretNamespaceTouched || !cluster?.id) return;
-        setSecretNamespace(kubeconfigNamespace || `llm-d-bench-storage-${cluster.id}`);
-        setSecretNamespaceMode(kubeconfigNamespace ? 'existing' : 'create');
-    }, [cluster?.id, kubeconfigNamespace, secretNamespaceTouched]);
 
+    // The unified Lens namespace is the one the user chose in Step 1. Prefer the
+    // namespace recorded on the draft (a reload may happen before the first plan
+    // save); fall back to the per-cluster default only for a brand-new draft.
+    const activeLensNamespace = resolveLensNamespace({ cluster });
     useEffect(() => {
-        if (storageNamespaceTouched || !cluster?.id) return;
-        setStorageNamespace(defaultStorageNamespace(cluster.id));
-        setStorageNamespaceMode('create');
-    }, [cluster?.id, storageNamespaceTouched]);
+        if (lensNamespaceTouched || !cluster?.id) return;
+        setLensNamespace(activeLensNamespace);
+    }, [cluster?.id, activeLensNamespace, lensNamespaceTouched]);
 
+    // Load read-only per-component detection and pool status when Review opens.
     useEffect(() => {
-        if (monitoringNamespaceTouched || !cluster?.id) return;
-        setMonitoringNamespace(defaultMonitoringNamespace(cluster.id));
-    }, [cluster?.id, monitoringNamespaceTouched]);
+        if (WIZARD_STEP_IDS[stepIndex] !== 'review' || !cluster?.id) return undefined;
+        let cancelled = false;
+        setComponentReportBusy(true);
+        setComponentReportError('');
+        componentDetection(cluster.id)
+            .then((report) => {
+                if (!cancelled) setComponentReport(report);
+            })
+            .catch((error) => {
+                if (!cancelled) setComponentReportError(errorMessage(error) || 'Could not detect existing components.');
+            })
+            .finally(() => {
+                if (!cancelled) setComponentReportBusy(false);
+            });
+        return () => { cancelled = true; };
+    }, [stepIndex, cluster?.id, planHash]);
 
     useEffect(() => {
         if (stepIndex !== 6 || !cluster || storageKind !== 'local-disk') return undefined;
@@ -588,6 +603,22 @@ export function CreateClusterWizard({ onClose, onCreated }) {
                 : hfSecretAlreadyCreated
                     ? 'secret already created'
                     : 'token required';
+    const hfSecretNamespace = hfTokenExternal
+        ? (plan?.hfTokenSecret?.secretNamespace || secretNamespace || lensNamespace)
+        : lensNamespace;
+    // The namespace is fixed once the cluster is finalized or its plan started
+    // executing; only a pristine draft may still change it.
+    const lensNamespaceImmutable = Boolean(
+        cluster
+        && (
+            serverLensNamespaceImmutable
+            || !cluster.draft
+            || executionCompleted
+            || Boolean(executionToken)
+            || Object.keys(operationLedger || {}).length > 0
+        ),
+    );
+    const lensNamespaceError = lensNamespaceValidationError(lensNamespace, { kubeconfigNamespace });
     const wizardState = {
         clusterId: cluster?.id,
         kubeconfigNamespace,
@@ -600,6 +631,7 @@ export function CreateClusterWizard({ onClose, onCreated }) {
         gatewayProvider,
         gatewayServiceType,
         gatewayNamespace,
+        lensNamespace,
         gatewayName,
         gatewayPort,
         gatewayPublicUrl,
@@ -647,8 +679,12 @@ export function CreateClusterWizard({ onClose, onCreated }) {
         permissionsFresh: !permissionReport?.planHash || permissionReport.planHash === planHash,
     };
     const canGoNext = wizardStepCanAdvance(WIZARD_STEP_IDS[stepIndex], wizardState);
+    const componentDetectionBlocked = (componentReport?.components || []).some(
+        (component) => component.action === 'error',
+    );
     const canExecute = Boolean(cluster?.id && plan)
         && wizardStepCanAdvance('review', wizardState)
+        && !componentDetectionBlocked
         && !finishing
         && !permissionBusy
         && !executionBlocked
@@ -683,6 +719,10 @@ export function CreateClusterWizard({ onClose, onCreated }) {
         if (fields.gatewayProvider !== undefined) setGatewayProvider(fields.gatewayProvider);
         if (fields.gatewayServiceType !== undefined) setGatewayServiceType(fields.gatewayServiceType || '');
         if (fields.gatewayNamespace !== undefined) setGatewayNamespace(fields.gatewayNamespace);
+        if (fields.lensNamespace !== undefined) {
+            setLensNamespace(fields.lensNamespace);
+            setLensNamespaceTouched(true);
+        }
         if (fields.gatewayName !== undefined) setGatewayName(fields.gatewayName);
         if (fields.gatewayPort !== undefined) setGatewayPort(fields.gatewayPort);
         if (fields.gatewayPublicUrl !== undefined) setGatewayPublicUrl(fields.gatewayPublicUrl || '');
@@ -697,7 +737,6 @@ export function CreateClusterWizard({ onClose, onCreated }) {
         if (fields.monitoringMode !== undefined) setMonitoringMode(fields.monitoringMode);
         if (fields.monitoringNamespace !== undefined) {
             setMonitoringNamespace(fields.monitoringNamespace);
-            setMonitoringNamespaceTouched(true);
         }
         if (fields.prometheusUrl !== undefined) setPrometheusUrl(fields.prometheusUrl || '');
         if (fields.grafanaUrl !== undefined) setGrafanaUrl(fields.grafanaUrl || '');
@@ -711,7 +750,6 @@ export function CreateClusterWizard({ onClose, onCreated }) {
         if (fields.storageVolumeId !== undefined) setStorageVolumeId(fields.storageVolumeId || '');
         if (fields.storageNamespace !== undefined) {
             setStorageNamespace(fields.storageNamespace);
-            setStorageNamespaceTouched(true);
         }
         if (fields.storageNamespaceMode !== undefined) {
             setStorageNamespaceMode(fields.storageNamespaceMode || '');
@@ -723,7 +761,6 @@ export function CreateClusterWizard({ onClose, onCreated }) {
         if (fields.nfsPath !== undefined) setNfsPath(fields.nfsPath || '');
         if (fields.secretNamespace !== undefined) {
             setSecretNamespace(fields.secretNamespace);
-            setSecretNamespaceTouched(true);
         }
         if (fields.secretNamespaceMode !== undefined) setSecretNamespaceMode(fields.secretNamespaceMode || '');
         if (fields.secretName !== undefined) setSecretName(fields.secretName);
@@ -740,19 +777,20 @@ export function CreateClusterWizard({ onClose, onCreated }) {
         const sync = planSyncFromPermissionReport(report, { currentPlanHash });
         if (sync.plan) {
             setPlan(sync.plan);
+            if (sync.lensNamespace) {
+                setLensNamespace(sync.lensNamespace);
+                setLensNamespaceTouched(true);
+            }
             if (sync.secretNamespace) {
                 setSecretNamespace(sync.secretNamespace);
-                setSecretNamespaceTouched(true);
             }
             if (sync.secretNamespaceMode) setSecretNamespaceMode(sync.secretNamespaceMode);
             if (sync.storageNamespace) {
                 setStorageNamespace(sync.storageNamespace);
-                setStorageNamespaceTouched(true);
             }
             if (sync.storageNamespaceMode) setStorageNamespaceMode(sync.storageNamespaceMode);
             if (sync.monitoringNamespace) {
                 setMonitoringNamespace(sync.monitoringNamespace);
-                setMonitoringNamespaceTouched(true);
             }
             if (sync.handoffNamespace) setHandoffNamespace(sync.handoffNamespace);
         }
@@ -795,10 +833,15 @@ export function CreateClusterWizard({ onClose, onCreated }) {
                     return;
                 }
                 setCluster(resumedCluster);
+                setServerLensNamespaceImmutable(Boolean(detail?.lensNamespaceImmutable));
                 setName(resumedCluster.name || '');
                 setDescription(resumedCluster.description || '');
                 const resumedFields = planToWizardFields(detail?.plan);
                 applyWizardFields(resumedFields);
+                // The draft record is authoritative for the user-chosen namespace;
+                // a plan may be missing (early draft) or predate the field.
+                setLensNamespace(resolveLensNamespace({ cluster: resumedCluster, plan: detail?.plan }));
+                setLensNamespaceTouched(true);
                 if (resumedFields.vllmImage === undefined && resumedCluster.vllmImage) {
                     setVllmImage(resumedCluster.vllmImage);
                 }
@@ -1002,19 +1045,20 @@ export function CreateClusterWizard({ onClose, onCreated }) {
         if (sync.alignPlan) {
             if (sync.plan) {
                 setPlan(sync.plan);
-                if (sync.secretNamespace) {
+                if (sync.lensNamespace) {
+                setLensNamespace(sync.lensNamespace);
+                setLensNamespaceTouched(true);
+            }
+            if (sync.secretNamespace) {
                     setSecretNamespace(sync.secretNamespace);
-                    setSecretNamespaceTouched(true);
                 }
                 if (sync.secretNamespaceMode) setSecretNamespaceMode(sync.secretNamespaceMode);
                 if (sync.storageNamespace) {
                     setStorageNamespace(sync.storageNamespace);
-                    setStorageNamespaceTouched(true);
                 }
                 if (sync.storageNamespaceMode) setStorageNamespaceMode(sync.storageNamespaceMode);
                 if (sync.monitoringNamespace) {
                     setMonitoringNamespace(sync.monitoringNamespace);
-                    setMonitoringNamespaceTouched(true);
                 }
                 if (sync.handoffNamespace) setHandoffNamespace(sync.handoffNamespace);
             }
@@ -1283,19 +1327,20 @@ export function CreateClusterWizard({ onClose, onCreated }) {
         const response = await putPlan(cluster.id, nextPlan, { ifMatch: planHash || undefined });
         const savedPlan = response.plan || nextPlan;
         setPlan(savedPlan);
+        if (savedPlan.lensNamespace || savedPlan.lens_namespace) {
+            setLensNamespace(savedPlan.lensNamespace || savedPlan.lens_namespace);
+        }
         // Adopt the backend-normalized effective gateway coordinates so later
         // saves and the Review view never fall back to the raw default.
         if (savedPlan.gateway?.namespace) setGatewayNamespace(savedPlan.gateway.namespace);
         if (savedPlan.gateway?.name) setGatewayName(savedPlan.gateway.name);
         if (savedPlan.hfTokenSecret?.secretNamespace) {
             setSecretNamespace(savedPlan.hfTokenSecret.secretNamespace);
-            setSecretNamespaceTouched(true);
         }
         if (savedPlan.hfTokenSecret?.secretNamespaceMode) setSecretNamespaceMode(savedPlan.hfTokenSecret.secretNamespaceMode);
         if (savedPlan.storage?.kind && savedPlan.storage.kind !== 'none') {
             if (savedPlan.storage.namespace) {
                 setStorageNamespace(savedPlan.storage.namespace);
-                setStorageNamespaceTouched(true);
             }
             if (savedPlan.storage.namespaceMode) setStorageNamespaceMode(savedPlan.storage.namespaceMode);
         }
@@ -1305,7 +1350,6 @@ export function CreateClusterWizard({ onClose, onCreated }) {
         if (savedPlan.stack?.ippVersion) setIppVersion(savedPlan.stack.ippVersion);
         if (savedPlan.monitoring?.namespace) {
             setMonitoringNamespace(savedPlan.monitoring.namespace);
-            setMonitoringNamespaceTouched(true);
         }
         const nextPlanHash = response.planHash || null;
         const planChanged = planInvalidatesRun(planHash, nextPlanHash);
@@ -1367,14 +1411,14 @@ export function CreateClusterWizard({ onClose, onCreated }) {
         setCluster(null);
         setK8sCheck(null);
         setFile(null);
+        setLensNamespace('');
+        setLensNamespaceTouched(false);
+        setServerLensNamespaceImmutable(false);
         setSecretNamespace('llm-d-bench-storage');
         setSecretNamespaceMode('');
-        setSecretNamespaceTouched(false);
         setStorageNamespace('');
         setStorageNamespaceMode('');
-        setStorageNamespaceTouched(false);
         setMonitoringNamespace('');
-        setMonitoringNamespaceTouched(false);
         setVllmImage('');
         setHandoffNamespace('');
         setHfToken('');
@@ -1391,6 +1435,57 @@ export function CreateClusterWizard({ onClose, onCreated }) {
             if (!canGoNext) return;
             // A resumed draft already exists; do not create a second one.
             if (cluster) {
+                const nextLensNamespace = lensNamespace.trim();
+                const currentLensNamespace = (cluster.lensNamespace || '').trim();
+                if (nextLensNamespace && nextLensNamespace !== currentLensNamespace) {
+                    if (lensNamespaceImmutable) {
+                        setError('The Lens namespace is fixed once the cluster is finalized or its plan starts executing.');
+                        return;
+                    }
+                    setBusy(true);
+                    try {
+                        const patched = await request(`/api/cluster/clusters/${encodeURIComponent(cluster.id)}`, {
+                            method: 'PATCH',
+                            body: JSON.stringify({ lensNamespace: nextLensNamespace }),
+                        });
+                        if (patched.cluster) {
+                            setCluster(patched.cluster);
+                            setLensNamespace(patched.cluster.lensNamespace || nextLensNamespace);
+                            setLensNamespaceTouched(true);
+                        }
+                        // The PATCH rewrites the stored plan namespace, so the
+                        // cached hash/report are stale. Prefer the refreshed plan
+                        // it returns; fall back to a detail read and surface a
+                        // failure instead of keeping a stale If-Match hash.
+                        if ('plan' in patched) {
+                            setPlan(patched.plan || null);
+                            setPlanHash(patched.planHash || null);
+                            setPlanVersion(patched.planVersion ?? null);
+                            setPermissionReport(null);
+                        } else {
+                            const detail = await getCluster(cluster.id).catch((error) => {
+                                setError(errorMessage(error, 'The Lens namespace changed, but the plan could not be reloaded. Retry to refresh it.'));
+                                return null;
+                            });
+                            if (!detail) {
+                                setPlan(null);
+                                setPlanHash(null);
+                                setPlanVersion(null);
+                                setPermissionReport(null);
+                                return;
+                            }
+                            setPlan(detail.plan || null);
+                            setPlanHash(detail.planHash || null);
+                            setPlanVersion(detail.planVersion ?? null);
+                            setPermissionReport(null);
+                        }
+                    } catch (nextError) {
+                        setError(errorMessage(nextError, 'Could not change the Lens namespace'));
+                        return;
+                    } finally {
+                        setBusy(false);
+                    }
+                }
                 setStepIndex(1);
                 saveResumeStep(WIZARD_STEP_IDS[1]);
                 return;
@@ -1402,6 +1497,9 @@ export function CreateClusterWizard({ onClose, onCreated }) {
                 body.append('name', name.trim());
                 body.append('description', description.trim());
                 body.append('file', file);
+                if (lensNamespace.trim()) {
+                    body.append('lensNamespace', lensNamespace.trim());
+                }
                 // Created as a draft: hidden from the main cluster list and
                 // excluded from the "has deployments/storage" delete guards
                 // until Execute finalizes it.
@@ -1984,6 +2082,26 @@ export function CreateClusterWizard({ onClose, onCreated }) {
                         <Textarea id="wizard-cluster-description" value={description} onChange={(event) => setDescription(event.target.value)} rows={3} placeholder="Optional description" />
                     </div>
                     <div>
+                        <Label htmlFor="wizard-lens-namespace">Lens namespace</Label>
+                        <Input
+                            id="wizard-lens-namespace"
+                            value={lensNamespace}
+                            disabled={lensNamespaceImmutable}
+                            onChange={(event) => {
+                                setLensNamespaceTouched(true);
+                                setLensNamespace(event.target.value);
+                            }}
+                            placeholder={cluster?.id ? defaultLensNamespace(cluster.id) : 'lens-system-<cluster id>'}
+                            error={Boolean(lensNamespace) && Boolean(lensNamespaceError)}
+                        />
+                        <FormError message={lensNamespace ? lensNamespaceError : ''} />
+                        <p className="mt-1 text-xs text-theme-muted">
+                            {lensNamespaceImmutable
+                                ? 'The Lens namespace is fixed once the cluster is finalized or its plan starts executing. Recreate the cluster to use a different namespace.'
+                                : 'Every namespaced Lens component for this cluster installs here. Existing components found elsewhere are skipped when they are healthy and the required version.'}
+                        </p>
+                    </div>
+                    <div>
                         <Label>Kubeconfig file</Label>
                         <div className="mb-2 flex gap-2 text-xs">
                             <label className="flex items-center gap-1.5">
@@ -2336,121 +2454,65 @@ export function CreateClusterWizard({ onClose, onCreated }) {
                     <Panel padding="sm" tone="soft" className="shadow-none" title="Monitoring & Observability">
                         <div className="space-y-4">
                             <p className="text-xs text-theme-muted">
-                                Cluster monitoring is required for every cluster. Choose whether Lens installs the
-                                managed Prometheus/Grafana stack during Execute or connects to an existing Prometheus.
+                                Lens always installs a managed Prometheus/Grafana stack into the cluster's Lens
+                                namespace. An existing Prometheus is never reused; only the Prometheus Operator CRDs
+                                may already be present.
                             </p>
-                            <div>
-                                <Label>Monitoring mode</Label>
-                                <ToggleGroup
-                                    value={monitoringMode}
-                                    onChange={(nextMode) => setMonitoringMode(nextMode)}
-                                    options={[
-                                        { value: 'managed', label: 'Managed monitoring stack' },
-                                        { value: 'existing', label: 'Use existing monitoring' },
-                                    ]}
-                                />
-                            </div>
-
-                            {monitoringMode === 'managed' ? (
-                                <div className="space-y-3">
-                                    <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
-                                        <div>
-                                            <Label htmlFor="wizard-monitoring-namespace">Monitoring namespace</Label>
-                                            <Input
-                                                id="wizard-monitoring-namespace"
-                                                value={monitoringNamespace}
-                                                onChange={(event) => {
-                                                    setMonitoringNamespaceTouched(true);
-                                                    setMonitoringNamespace(event.target.value);
-                                                }}
-                                                placeholder={defaultMonitoringNamespace(cluster?.id)}
-                                            />
-                                        </div>
-                                        <div>
-                                            <Label htmlFor="wizard-monitoring-host">Monitoring host / IP (optional)</Label>
-                                            <Input
-                                                id="wizard-monitoring-host"
-                                                value={monitoringHost}
-                                                onChange={(event) => setMonitoringHost(event.target.value)}
-                                                placeholder="Optional, e.g. 10.112.229.74"
-                                            />
-                                        </div>
-                                    </div>
-                                    <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
-                                        <div>
-                                            <Label htmlFor="wizard-prometheus-node-port">Prometheus NodePort (optional)</Label>
-                                            <Input
-                                                id="wizard-prometheus-node-port"
-                                                type="number"
-                                                min="30000"
-                                                max="32767"
-                                                value={prometheusNodePort}
-                                                onChange={(event) => setPrometheusNodePort(event.target.value)}
-                                                placeholder="Optional, 30000–32767"
-                                            />
-                                        </div>
-                                        <div>
-                                            <Label htmlFor="wizard-grafana-node-port">Grafana NodePort (optional)</Label>
-                                            <Input
-                                                id="wizard-grafana-node-port"
-                                                type="number"
-                                                min="30000"
-                                                max="32767"
-                                                value={grafanaNodePort}
-                                                onChange={(event) => setGrafanaNodePort(event.target.value)}
-                                                placeholder="Optional, 30000–32767"
-                                            />
-                                        </div>
-                                    </div>
-                                    <Checkbox
-                                        id="wizard-install-accelerator-exporters"
-                                        checked={installAcceleratorExporters}
-                                        onChange={(event) => setInstallAcceleratorExporters(event.target.checked)}
-                                        label="Co-install accelerator exporters for selected GPUs"
-                                    />
-                                </div>
-                            ) : (
-                                <div className="space-y-3">
-                                    <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
-                                        <div>
-                                            <Label htmlFor="wizard-prometheus-url">Prometheus URL</Label>
-                                            <Input
-                                                id="wizard-prometheus-url"
-                                                value={prometheusUrl}
-                                                onChange={(event) => setPrometheusUrl(event.target.value)}
-                                                placeholder="https://prometheus.example.com"
-                                            />
-                                        </div>
-                                        <div>
-                                            <Label htmlFor="wizard-grafana-url">Grafana URL (optional)</Label>
-                                            <Input
-                                                id="wizard-grafana-url"
-                                                value={grafanaUrl}
-                                                onChange={(event) => setGrafanaUrl(event.target.value)}
-                                                placeholder="Optional, e.g. https://grafana.example.com"
-                                            />
-                                        </div>
-                                    </div>
+                            <div className="space-y-3">
+                                <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
                                     <div>
                                         <Label htmlFor="wizard-monitoring-namespace">Monitoring namespace</Label>
                                         <Input
                                             id="wizard-monitoring-namespace"
-                                            value={monitoringNamespace}
-                                            onChange={(event) => {
-                                                setMonitoringNamespaceTouched(true);
-                                                setMonitoringNamespace(event.target.value);
-                                            }}
-                                            placeholder={defaultMonitoringNamespace(cluster?.id)}
+                                            value={lensNamespace}
+                                            disabled
+                                            readOnly
+                                            placeholder={cluster?.id ? defaultLensNamespace(cluster.id) : 'lens-system-<cluster id>'}
                                         />
                                     </div>
-                                    <Checkbox
-                                        id="wizard-install-accelerator-exporters"
-                                        checked={installAcceleratorExporters}
-                                        onChange={(event) => setInstallAcceleratorExporters(event.target.checked)}
-                                        label="Install missing accelerator exporters and metrics-reader RBAC"
-                                    />
+                                    <div>
+                                        <Label htmlFor="wizard-monitoring-host">Monitoring host / IP (optional)</Label>
+                                        <Input
+                                            id="wizard-monitoring-host"
+                                            value={monitoringHost}
+                                            onChange={(event) => setMonitoringHost(event.target.value)}
+                                            placeholder="Optional, e.g. 10.112.229.74"
+                                        />
+                                    </div>
                                 </div>
-                            )}
+                                <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
+                                    <div>
+                                        <Label htmlFor="wizard-prometheus-node-port">Prometheus NodePort (optional)</Label>
+                                        <Input
+                                            id="wizard-prometheus-node-port"
+                                            type="number"
+                                            min="30000"
+                                            max="32767"
+                                            value={prometheusNodePort}
+                                            onChange={(event) => setPrometheusNodePort(event.target.value)}
+                                            placeholder="Optional, 30000–32767"
+                                        />
+                                    </div>
+                                    <div>
+                                        <Label htmlFor="wizard-grafana-node-port">Grafana NodePort (optional)</Label>
+                                        <Input
+                                            id="wizard-grafana-node-port"
+                                            type="number"
+                                            min="30000"
+                                            max="32767"
+                                            value={grafanaNodePort}
+                                            onChange={(event) => setGrafanaNodePort(event.target.value)}
+                                            placeholder="Optional, 30000–32767"
+                                        />
+                                    </div>
+                                </div>
+                                <Checkbox
+                                    id="wizard-install-accelerator-exporters"
+                                    checked={installAcceleratorExporters}
+                                    onChange={(event) => setInstallAcceleratorExporters(event.target.checked)}
+                                    label="Co-install accelerator exporters for selected GPUs"
+                                />
+                            </div>
 
                             <FormError message={monitoringValidationError(wizardState)} />
                         </div>
@@ -2550,14 +2612,16 @@ export function CreateClusterWizard({ onClose, onCreated }) {
                                     <Label htmlFor="wizard-secret-namespace">HF_TOKEN secret namespace</Label>
                                     <Input
                                         id="wizard-secret-namespace"
-                                        value={secretNamespace}
-                                        onChange={(event) => {
-                                            setSecretNamespaceTouched(true);
-                                            setSecretNamespace(event.target.value);
-                                            setSecretNamespaceMode(kubeconfigNamespace ? 'existing' : 'create');
-                                        }}
-                                        placeholder={kubeconfigNamespace || 'llm-d-bench-storage-<cluster id>'}
+                                        value={hfSecretNamespace}
+                                        disabled
+                                        readOnly
+                                        placeholder={cluster?.id ? defaultLensNamespace(cluster.id) : 'lens-system-<cluster id>'}
                                     />
+                                    {hfTokenExternal && (
+                                        <p className="mt-1 text-[11px] text-theme-muted">
+                                            An existing external Secret keeps its explicit namespace; Lens does not create it.
+                                        </p>
+                                    )}
                                 </div>
                                 <div>
                                     <Label htmlFor="wizard-secret-name">Secret name</Label>
@@ -2656,30 +2720,14 @@ export function CreateClusterWizard({ onClose, onCreated }) {
                                     <Label htmlFor="wizard-storage-namespace">PVC namespace</Label>
                                     <Input
                                         id="wizard-storage-namespace"
-                                        value={storageNamespace}
-                                        error={!storageNamespaceValid(storageNamespace)}
-                                        onChange={(event) => {
-                                            const next = event.target.value;
-                                            const effective = next.trim() || defaultStorageNamespace(cluster?.id);
-                                            setStorageNamespaceTouched(true);
-                                            setStorageNamespace(next);
-                                            setStorageNamespaceMode(
-                                                kubeconfigNamespace && effective === kubeconfigNamespace
-                                                    ? 'existing'
-                                                    : 'create',
-                                            );
-                                        }}
-                                        placeholder={defaultStorageNamespace(cluster?.id)}
+                                        value={lensNamespace}
+                                        disabled
+                                        readOnly
+                                        placeholder={cluster?.id ? defaultLensNamespace(cluster.id) : 'lens-system-<cluster id>'}
                                     />
-                                    {!storageNamespaceValid(storageNamespace) ? (
-                                        <p className="mt-1 text-[11px] text-rose-600 dark:text-rose-400">
-                                            Namespace must be a valid DNS-1123 label (lowercase letters, numbers, and hyphens, max 63 characters).
-                                        </p>
-                                    ) : (
-                                        <p className="mt-1 text-[11px] text-theme-muted">
-                                            Namespace where the PVC and Model Cache Jobs run.
-                                        </p>
-                                    )}
+                                    <p className="mt-1 text-[11px] text-theme-muted">
+                                        Namespace where the PVC and Model Cache Jobs run (the Lens namespace).
+                                    </p>
                                 </div>
                             </div>
                             {storageKind === 'local-disk' && (
@@ -2851,7 +2899,7 @@ export function CreateClusterWizard({ onClose, onCreated }) {
                                 {(() => {
                                     const mon = plan?.monitoring || {};
                                     const mode = mon.mode || monitoringMode || 'managed';
-                                    const ns = mon.namespace || monitoringNamespace.trim() || defaultMonitoringNamespace(cluster?.id);
+                                    const ns = mon.namespace || lensNamespace || '—';
                                     const exporters = mon.installAcceleratorExporters ?? installAcceleratorExporters;
                                     const promUrl = mon.prometheusUrl || (mode === 'existing' ? prometheusUrl.trim() : '');
                                     const grafUrl = mon.grafanaUrl || (mode === 'existing' ? grafanaUrl.trim() : '');
@@ -2885,7 +2933,7 @@ export function CreateClusterWizard({ onClose, onCreated }) {
                                 })()}
                             </ReviewRow>
                             <ReviewRow label="HF_TOKEN secret">
-                                <span className="break-all font-mono text-[11px]">{`${secretNamespace.trim() || '—'}/${secretName.trim() || '—'}`}</span>
+                                <span className="break-all font-mono text-[11px]">{`${hfSecretNamespace.trim() || '—'}/${secretName.trim() || '—'}`}</span>
                                 <span className="ml-1.5 text-[11px] text-theme-muted">
                                     ({hfTokenStatusLabel})
                                 </span>
@@ -2893,7 +2941,7 @@ export function CreateClusterWizard({ onClose, onCreated }) {
                             <ReviewRow label="Storage">
                                 <span>{`${STORAGE_KIND_LABEL[storageKind] || storageKind} · ${storageCapacity.trim() || '—'} · `}</span>
                                 <span className="break-all font-mono text-[11px]">
-                                    {`${plan?.storage?.namespace || storageNamespace.trim() || defaultStorageNamespace(cluster?.id)}/${plannedStorageVolumeName(wizardState) || 'auto-named'}`}
+                                    {`${plan?.storage?.namespace || lensNamespace || '—'}/${plannedStorageVolumeName(wizardState) || 'auto-named'}`}
                                 </span>
                                 <span className="ml-1 break-all font-mono text-[11px] text-theme-muted">
                                     ({storageKind === 'local-disk' ? (hostPath.trim() || '—') : `${nfsServer.trim() || '—'}:${nfsPath.trim() || '—'}`})
@@ -2912,6 +2960,78 @@ export function CreateClusterWizard({ onClose, onCreated }) {
                                 )}
                             </ReviewRow>
                         </dl>
+                    </Panel>
+
+                    <Panel
+                        padding="sm"
+                        className="shadow-none"
+                        title={<PanelHeading icon={<Server size={14} />}>Existing component detection</PanelHeading>}
+                        actions={(
+                            <Button
+                                size="xs"
+                                variant="secondary"
+                                isLoading={componentReportBusy}
+                                onClick={() => {
+                                    if (!cluster?.id) return;
+                                    setComponentReportBusy(true);
+                                    setComponentReportError('');
+                                    componentDetection(cluster.id)
+                                        .then(setComponentReport)
+                                        .catch((error) => setComponentReportError(errorMessage(error) || 'Could not detect existing components.'))
+                                        .finally(() => setComponentReportBusy(false));
+                                }}
+                            >
+                                Re-detect
+                            </Button>
+                        )}
+                    >
+                        {componentReportError ? (
+                            <FormError message={componentReportError} />
+                        ) : null}
+                        {componentReportBusy && !componentReport ? (
+                            <Spinner size="sm" />
+                        ) : null}
+                        {componentReport ? (
+                            <div className="space-y-3">
+                                <ul className="divide-y divide-theme-border">
+                                    {(componentReport.components || []).map((component) => {
+                                        const tone = component.action === 'error'
+                                            ? 'danger'
+                                            : component.action === 'install'
+                                                ? 'info'
+                                                : component.action === 'skip'
+                                                    ? 'success'
+                                                    : 'warning';
+                                        const actionLabel = component.action === 'error'
+                                            ? 'Error'
+                                            : component.action === 'install'
+                                                ? 'Will install'
+                                                : component.action === 'skip'
+                                                    ? 'Skip (existing)'
+                                                    : 'Needs admin';
+                                        return (
+                                            <li key={component.key} className="flex flex-wrap items-start justify-between gap-2 py-2 first:pt-0 last:pb-0">
+                                                <div className="min-w-0">
+                                                    <p className="text-sm text-theme-text">{component.title}</p>
+                                                    <p className="mt-0.5 break-words text-[11px] text-theme-muted">
+                                                        {component.detail || (component.namespace
+                                                            ? `${component.namespace}${component.version ? ` · ${component.version}` : ''}`
+                                                            : component.requiredVersion ? `requires ${component.requiredVersion}` : 'Not detected')}
+                                                    </p>
+                                                </div>
+                                                <Badge tone={tone} size="xs">{actionLabel}</Badge>
+                                            </li>
+                                        );
+                                    })}
+                                </ul>
+                                {componentReport.pool ? (
+                                    <p className="text-[11px] text-theme-muted">
+                                        {`Deployment pool: ${componentReport.pool.available || 0} available of ${componentReport.pool.total || 0}`}
+                                        {componentReport.pool.adminRequired ? ' · administrator script required' : ''}
+                                    </p>
+                                ) : null}
+                            </div>
+                        ) : null}
                     </Panel>
                 </section>
             )}
@@ -3049,6 +3169,16 @@ export function CreateClusterWizard({ onClose, onCreated }) {
                                 warning={handoffWarning}
                             />
                         )}
+
+                    {componentDetectionBlocked && (
+                        <div role="alert" className="flex flex-wrap items-start gap-2 rounded-lg border border-rose-500/30 bg-rose-500/10 p-3 text-xs text-rose-700 dark:text-rose-200">
+                            <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" aria-hidden="true" />
+                            <span className="min-w-0 flex-1">
+                                Existing components are unhealthy or have a version mismatch. Resolve them, or ask an
+                                administrator to repair them, before executing.
+                            </span>
+                        </div>
+                    )}
 
                     {executeBlocker && (
                         <div role="status" className="flex flex-wrap items-start gap-2 rounded-lg border border-amber-500/30 bg-amber-500/10 p-3 text-xs text-amber-700 dark:text-amber-200">

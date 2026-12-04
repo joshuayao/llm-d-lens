@@ -271,17 +271,19 @@ The cluster's **Gateway** connects to the model frame, and **HTTPRoute** connect
 the deployment frames. Each component retains its own status indicator, help tooltip,
 and available actions.
 
-Each Lens cluster registration uses a stable isolated namespace, for example
-`lens-gateway-dcea6ee0`. Gateway, IPP, authentication and HTTPRoute resources live
-there; provider deployments keep their own namespaces. Custom Gateway namespace
-prefixes receive the same short-ID suffix.
+Each Lens cluster registration uses its unified Lens namespace, for example
+`lens-system-dcea6ee0`. The Gateway provider, shared Gateway, authentication
+resources, IPP, and monitoring stack live there. HTTPRoutes and the IPP model-map
+ConfigMaps also live there. Deployment provider resources (InferencePool, EPP,
+model server) and the cross-namespace ReferenceGrants live in the deployment
+pool namespace (`lens-deploy-NN`).
 
-Existing resources in an unsuffixed namespace are not moved or deleted
-automatically. When upgrading, install the isolated Gateway/IPP and use its
-published endpoint. If the previous Gateway still owns the configured NodePort,
-choose a free exposed port rather than taking it from another installation.
-Separate namespaces do not isolate backends sharing the same Lens database and
-cluster record; those backends must not run competing control loops.
+Existing resources in an old per-component namespace are not moved or deleted
+automatically. Re-register the cluster with the unified Lens namespace and use
+the newly published endpoint. If the previous Gateway still owns the configured
+NodePort, choose a free exposed port rather than taking it from another
+installation. Separate namespaces do not isolate backends sharing the same Lens
+database and cluster record; those backends must not run competing control loops.
 
 Multiple providers branch from the same HTTPRoute, not duplicate routes. Branch
 percentages show the saved, configured request shares, not observed traffic.

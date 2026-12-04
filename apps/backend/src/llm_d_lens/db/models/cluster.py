@@ -45,6 +45,7 @@ class ClusterRow(Base, DeclarativeDtoMixin):
         "llm_d_lensmark_repo_path": "llm_d_lensmark_repo_path",
         "hf_token_secret_namespace": "hf_token_secret_namespace",
         "hf_token_secret_name": "hf_token_secret_name",
+        "lens_namespace": "lens_namespace",
         "gateway_provider": "gateway_provider",
         "gateway_namespace": "gateway_namespace",
         "gateway_name": "gateway_name",
@@ -85,6 +86,11 @@ class ClusterRow(Base, DeclarativeDtoMixin):
     # The token itself is never stored outside the k8s Secret.
     hf_token_secret_namespace: Mapped[str | None] = mapped_column(String(253), nullable=True)
     hf_token_secret_name: Mapped[str | None] = mapped_column(String(253), nullable=True)
+    #: One namespace for every namespaced Lens component on this cluster.
+    lens_namespace: Mapped[str | None] = mapped_column(String(63), nullable=True)
+    #: ``{component_key: {state, namespace, version, ...}}`` read back from the
+    #: administrator handoff marker (or user-permission detection).
+    component_detections: Mapped[dict[str, Any] | None] = mapped_column(JSONVariant, nullable=True)
     # llm-d Gateway Mode data plane pinned per cluster (see registry.Cluster).
     gateway_provider: Mapped[str | None] = mapped_column(String(32), nullable=True)
     gateway_namespace: Mapped[str | None] = mapped_column(String(253), nullable=True)

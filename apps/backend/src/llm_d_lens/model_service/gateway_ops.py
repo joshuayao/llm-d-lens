@@ -80,6 +80,7 @@ from llm_d_lens.model_service.gateway_providers import (
     AUTHZ_TLS_DR_NAME,
     CLUSTER_LABEL,
     DEFAULT_PROVIDER,
+    ENVOY_AI_GATEWAY_VALUES,
     GATEWAY_API_GROUP,
     INFERENCE_MODEL_REWRITE_API,
     INFERENCE_MODEL_REWRITE_CRD,
@@ -1153,12 +1154,27 @@ class GatewayOpsService:
     def _prepare_provider_helm_argv(
         argv: list[str],
         cluster_static_tolerations: Sequence[Mapping[str, Any]],
+        *,
+        namespace: str,
     ) -> tuple[list[str], str | None]:
         """Inject controller tolerations via a temp ``-f`` values file for ``aieg`` and ``agentgateway``."""
         helm_target = extract_helm_upgrade_target(argv)
         if helm_target is None:
             return argv, None
         release, _namespace = helm_target
+        if release == "eg":
+            values_text = ENVOY_AI_GATEWAY_VALUES.read_text(encoding="utf-8")
+            values_text = values_text.replace("__LENS_NAMESPACE__", namespace)
+            handle = tempfile.NamedTemporaryFile(  # noqa: SIM115 - kept for helm -f
+                mode="w", suffix="-eg-values.yaml", delete=False, prefix="lens-"
+            )
+            values_path = handle.name
+            try:
+                handle.write(values_text)
+            finally:
+                handle.close()
+            rewritten = [values_path if token == str(ENVOY_AI_GATEWAY_VALUES) else token for token in argv]
+            return rewritten, values_path
         if release not in {"aieg", "agentgateway"}:
             return argv, None
         controller_tolerations = merge_tolerations(
@@ -1710,7 +1726,7 @@ class GatewayOpsService:
                         "get",
                         "svc",
                         "-n",
-                        "envoy-gateway-system",
+                        namespace,
                         "-l",
                         f"gateway.envoyproxy.io/owning-gateway-name={name}",
                         "-o",
@@ -1723,7 +1739,7 @@ class GatewayOpsService:
             if raise_auth_errors:
                 _raise_if_auth_error(result)
             service = (result.stdout or "").strip() if result.returncode == 0 else ""
-            return ("envoy-gateway-system", service) if service else None
+            return (namespace, service) if service else None
         return None
 
     async def _discover_gateway_service(
@@ -1932,7 +1948,7 @@ class GatewayOpsService:
                         "get",
                         "deploy",
                         "-n",
-                        "envoy-gateway-system",
+                        namespace,
                         "-l",
                         f"gateway.envoyproxy.io/owning-gateway-name={name}",
                         "-o",
@@ -1943,7 +1959,7 @@ class GatewayOpsService:
             except (FileNotFoundError, TimeoutError, OSError):
                 return None
             deploy = (result.stdout or "").strip() if result.returncode == 0 else ""
-            return ("envoy-gateway-system", deploy) if deploy else None
+            return (namespace, deploy) if deploy else None
         return None
 
     def _finish_non_admin_auth_error(self, operation: GatewayOperation, auth_error: str) -> GatewayOperation:
@@ -2268,10 +2284,15 @@ class GatewayOpsService:
                 except Exception as error:  # noqa: BLE001 - report download failures
                     return self._finish(operation, ok=False, message=f"could not obtain istioctl {version}: {error}")
                 install_commands = [(istioctl, *command[1:]) for command in install_commands]
+            from llm_d_lens.cluster.operations import _rewrite_provider_namespace  # noqa: PLC0415
+
+            install_commands = [_rewrite_provider_namespace(tuple(command), namespace) for command in install_commands]
             for raw_argv in install_commands:
                 base_argv = list(raw_argv)
                 helm_target = extract_helm_upgrade_target(base_argv)
-                argv, temp_values_path = self._prepare_provider_helm_argv(base_argv, cluster_static_tolerations)
+                argv, temp_values_path = self._prepare_provider_helm_argv(
+                    base_argv, cluster_static_tolerations, namespace=namespace
+                )
                 try:
                     if helm_target is not None:
                         await recover_pending_helm_release(
@@ -3788,18 +3809,18 @@ class GatewayOpsService:
             '      svc_name="${GATEWAY_NAME}-istio"',
             "    fi",
             '  elif [[ "$GATEWAY_PROVIDER" == "envoy-ai-gateway" ]]; then',
-            '    svc_name="$(kubectl get service -n envoy-gateway-system'
+            '    svc_name="$(kubectl get service -n "$GATEWAY_NAMESPACE"'
             ' -l "gateway.envoyproxy.io/owning-gateway-name=$GATEWAY_NAME,'
             'gateway.envoyproxy.io/owning-gateway-namespace=$GATEWAY_NAMESPACE"'
             " -o jsonpath='{.items[0].metadata.name}' 2>/dev/null || true)\"",
             '    if [[ -n "$svc_name" ]]; then',
-            '      svc_ns="envoy-gateway-system"',
+            '      svc_ns="$GATEWAY_NAMESPACE"',
             "    else",
-            '      svc_name="$(kubectl get service -n envoy-gateway-system'
+            '      svc_name="$(kubectl get service -n "$GATEWAY_NAMESPACE"'
             ' -l "gateway.envoyproxy.io/owning-gateway-name=$GATEWAY_NAME"'
             " -o jsonpath='{.items[0].metadata.name}' 2>/dev/null || true)\"",
             '      if [[ -n "$svc_name" ]]; then',
-            '        svc_ns="envoy-gateway-system"',
+            '        svc_ns="$GATEWAY_NAMESPACE"',
             "      else",
             '        svc_name="$(kubectl get service -n "$GATEWAY_NAMESPACE"'
             ' -l "gateway.networking.k8s.io/gateway-name=$GATEWAY_NAME"'
@@ -7099,18 +7120,18 @@ class GatewayOpsService:
                 }
                 if provider == "envoy-ai-gateway":
                     primary_promqls["ns_phase_envoy"] = (
-                        'kube_namespace_status_phase{namespace="envoy-gateway-system",phase="Active"}'
+                        f'kube_namespace_status_phase{{namespace="{gateway_ns}",phase="Active"}}'
                     )
                     primary_promqls["gw_spec_envoy"] = (
-                        'kube_deployment_spec_replicas{namespace="envoy-gateway-system",'
+                        f'kube_deployment_spec_replicas{{namespace="{gateway_ns}",'
                         f'deployment=~"envoy-.*{gw_re}.*",{dep_exclusion}}}'
                     )
                     primary_promqls["gw_avail_envoy"] = (
-                        'kube_deployment_status_replicas_available{namespace="envoy-gateway-system",'
+                        f'kube_deployment_status_replicas_available{{namespace="{gateway_ns}",'
                         f'deployment=~"envoy-.*{gw_re}.*",{dep_exclusion}}}'
                     )
                     primary_promqls["gw_pod_info_envoy"] = (
-                        f'kube_pod_info{{namespace="envoy-gateway-system",pod=~"envoy-.*{gw_re}.*",{pod_exclusion}}}'
+                        f'kube_pod_info{{namespace="{gateway_ns}",pod=~"envoy-.*{gw_re}.*",{pod_exclusion}}}'
                     )
 
                 keys = list(primary_promqls)
@@ -7157,7 +7178,7 @@ class GatewayOpsService:
                     ]
                     if provider == "envoy-ai-gateway":
                         gw_fallbacks.append(
-                            'kube_deployment_status_replicas_ready{namespace="envoy-gateway-system",'
+                            f'kube_deployment_status_replicas_ready{{namespace="{gateway_ns}",'
                             f'deployment=~"envoy-.*{gw_re}.*",{dep_exclusion}}}'
                         )
                     gw_fallbacks.extend(

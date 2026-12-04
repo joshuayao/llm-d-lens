@@ -22,7 +22,9 @@ route" 的提示信息。
 **原因：** Gateway 对应的 `LoadBalancer` Service 没有外部地址，因此 Envoy
 Gateway 永远不会为其分配地址。**解决方法：** 在云端集群上，由云厂商负责
 分配地址；在本地 kind 集群上，请安装 `cloud-provider-kind` 或 MetalLB。
-可以使用 `kubectl get svc -n envoy-gateway-system` 来检查。
+可以使用 `kubectl get svc -n <lens-namespace>` 来检查（例如
+`lens-system-1234abcd`）；注册前已存在并被复用的 provider 可能仍在
+`envoy-gateway-system`。
 
 ## InferencePool 对应的 HTTPRoute 出现 `ResolvedRefs=False`（`InvalidKind`）
 
@@ -33,8 +35,10 @@ Gateway 永远不会为其分配地址。**解决方法：** 在云端集群上�
 使用目标集群的 kubeconfig 执行：
 
 ```bash
+# 使用集群的统一 Lens 命名空间；注册前已存在并被复用的 provider 可能仍在
+# envoy-gateway-system。
 helm upgrade -i eg oci://docker.io/envoyproxy/gateway-helm \
-  --version v1.8.1 -n envoy-gateway-system --create-namespace \
+  --version v1.8.1 -n <lens-namespace> --create-namespace \
   -f https://raw.githubusercontent.com/envoyproxy/ai-gateway/v0.7.0/manifests/envoy-gateway-values.yaml \
   -f https://raw.githubusercontent.com/envoyproxy/ai-gateway/v0.7.0/examples/inference-pool/envoy-gateway-values-addon.yaml
 ```

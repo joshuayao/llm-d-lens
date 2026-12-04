@@ -679,6 +679,11 @@ async def approve_source_plan(
                 "plan_revision": run.revision,
                 "review_checksum": plan.configuration["checksum"],
                 **({"target_namespace": target_namespace} if target_namespace else {}),
+                **(
+                    {"namespace_claim_id": approval.namespace_claim_id}
+                    if getattr(approval, "namespace_claim_id", None)
+                    else {}
+                ),
             },
         ),
         owner_user_id,

@@ -11,6 +11,9 @@ import {
     generateDeploymentBootstrapScript,
     isDeploymentAdminSetupError,
     isDeploymentCleanupHandoffError,
+    isNamespaceClaimLostError,
+    isNamespacePoolExhaustedError,
+    namespacePoolHandoff,
     mergeBootstrapRemediationTargets,
     parseDeploymentAdminSetupError,
     parseDeploymentCleanupHandoff,
@@ -444,4 +447,21 @@ test('multi-target deploymentPermissionPayload, verify, remediation, and parsing
         'setup-1:guide': 'llmd-eval-1',
         'setup-2:guide': 'llmd-eval-2',
     });
+});
+
+test('namespace pool errors are recognized and shaped for the administrator handoff', () => {
+    const failure = { status: 409, code: 'namespace_pool_exhausted', body: {
+        code: 'namespace_pool_exhausted', detail: 'No deployment namespace is available.', clusterId: 'cluster-a',
+        pool: { warnings: ['low'] },
+        adminScript: { script: '#!/usr/bin/env bash', scriptFilename: 'lens-deploy-pool-cluster-a.sh', namespaces: ['lens-deploy-21'], subjectRequired: false },
+    } };
+    assert.equal(isNamespacePoolExhaustedError(failure), true);
+    assert.equal(isNamespaceClaimLostError(failure), false);
+    assert.equal(isNamespaceClaimLostError({ body: { code: 'namespace_claim_lost' } }), true);
+    const handoff = namespacePoolHandoff(failure);
+    assert.equal(handoff.clusterId, 'cluster-a');
+    assert.equal(handoff.filename, 'lens-deploy-pool-cluster-a.sh');
+    assert.deepEqual(handoff.namespaces, ['lens-deploy-21']);
+    assert.deepEqual(handoff.warnings, ['low']);
+    assert.equal(handoff.message, 'No deployment namespace is available.');
 });

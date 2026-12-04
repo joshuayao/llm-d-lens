@@ -31,7 +31,7 @@ config:
             - Route
       service:
         fqdn:
-          hostname: ai-gateway-controller.envoy-ai-gateway-system.svc.cluster.local
+          hostname: ai-gateway-controller.__LENS_NAMESPACE__.svc.cluster.local
           port: 1063
       backendResources:
         - group: inference.networking.k8s.io

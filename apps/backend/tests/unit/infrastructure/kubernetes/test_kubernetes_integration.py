@@ -47,7 +47,7 @@ async def test_storage_links_bound_volume_from_untyped_sdk_list_items(cluster_ap
         kind="local-disk",
         capacity="100Gi",
         readOnly=True,
-        localDisk={"hostPath": "/data/models"},
+        localDisk={"hostPath": "/data/models", "namespace": "llm-d-bench-storage"},
     )
 
     def response(request):

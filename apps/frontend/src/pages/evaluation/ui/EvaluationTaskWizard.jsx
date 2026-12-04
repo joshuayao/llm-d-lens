@@ -27,13 +27,15 @@ import { listModelCacheEntries } from "../../model-cache";
 import { loadCluster, loadClusterOverview, loadClusters, selectCluster } from "../../optimization";
 import { deleteConfigurationArtifact, loadConfigurationArtifacts, loadConfigurationCapabilities, saveConfiguration } from "../../optimization";
 import { startLocalDeployment, prepareLocalDeployment, executePreparedDeployment, deploymentRequiresReview } from "../../optimization";
-import { DeploymentPermissionHandoff } from "../../deployment/ui/DeploymentPlanReview";
+import { DeploymentPermissionHandoff, NamespacePoolHandoff } from "../../deployment/ui/DeploymentPlanReview";
 import {
     deploymentPermissionPayload,
     formatHandoffNamespace,
     generateDeploymentBootstrapScript,
     isDeploymentAdminSetupError,
+    isNamespacePoolExhaustedError,
     mergeBootstrapRemediationTargets,
+    namespacePoolHandoff,
     parseDeploymentAdminSetupError,
     verifiedTargetNamespacesMap,
     verifyDeploymentBootstrap,
@@ -462,6 +464,7 @@ export default function EvaluationTaskWizard({ onNavigate }) {
     const [busy, setBusy] = useState(false);
     const [preparedReview, setPreparedReview] = useState(null);
     const [adminHandoff, setAdminHandoff] = useState(null);
+    const [poolHandoff, setPoolHandoff] = useState(null);
     const [acknowledgeUnknown, setAcknowledgeUnknown] = useState(false);
     const [error, setError] = useState("");
     const mountedRef = useRef(true);
@@ -1504,6 +1507,10 @@ export default function EvaluationTaskWizard({ onNavigate }) {
             await submitEvaluationWorkflow(evaluationRequest, { version });
         } catch (nextError) {
             if (!mountedRef.current || version !== handoffVersionRef.current) return;
+            if (evaluationRequest && isNamespacePoolExhaustedError(nextError)) {
+                setPoolHandoff({ ...namespacePoolHandoff(nextError), clusterId: selectedClusterId || cluster.id, request: evaluationRequest });
+                return;
+            }
             if (evaluationRequest && isDeploymentAdminSetupError(nextError)) {
                 await openWizardAdminSetupFromError(nextError, {
                     mode: 'evaluation',
@@ -1703,6 +1710,32 @@ export default function EvaluationTaskWizard({ onNavigate }) {
             onSubjectOverrideChange={(next) => setAdminHandoff(prev => (prev ? { ...prev, subjectOverride: next } : prev))}
             onDismissAdminHandoff={resetAdminHandoff}
         />
+        {poolHandoff && (
+            <NamespacePoolHandoff
+                clusterId={poolHandoff.clusterId}
+                handoff={poolHandoff}
+                onHandoffChange={setPoolHandoff}
+                busy={busy}
+                actionLabel="Verify pool & create evaluation"
+                onDismiss={() => setPoolHandoff(null)}
+                onVerified={async () => {
+                    const pending = poolHandoff.request;
+                    setPoolHandoff(null);
+                    setError("");
+                    setBusy(true);
+                    const version = ++handoffVersionRef.current;
+                    try {
+                        await submitEvaluationWorkflow(pending, { version });
+                    } catch (failure) {
+                        if (!mountedRef.current) return;
+                        if (isNamespacePoolExhaustedError(failure)) setPoolHandoff({ ...namespacePoolHandoff(failure), clusterId: poolHandoff.clusterId, request: pending });
+                        else setError(failure.message || "Evaluation could not be created");
+                    } finally {
+                        if (mountedRef.current) setBusy(false);
+                    }
+                }}
+            />
+        )}
         {!preparedReview?.plan && adminHandoff && (
             <DeploymentPermissionHandoff
                 mode="bootstrap"
@@ -1729,7 +1762,7 @@ export default function EvaluationTaskWizard({ onNavigate }) {
         <Modal isOpen={Boolean(yamlArtifact)} onClose={() => setYamlArtifact(null)} title="Deployment Configuration YAML" subtitle="YAML editing supports annotations and formatting. Use Edit configuration for model, topology, runtime or storage changes." size="xl" footer={<>{yamlArtifact?.deployable_configuration?.content?.officialGuide?.deploymentBundle && <a className="mr-auto text-xs text-cyan-300 hover:underline" href={`/api/v1/configurations/artifacts/${encodeURIComponent(yamlArtifact.artifact_id)}/bundle`}>Download deployment bundle</a>}<Button variant="secondary" onClick={() => setYamlArtifact(null)}>Cancel</Button><Button disabled={yamlLoading || yamlSaving || !yamlText.trim()} onClick={saveEditedYaml}>{yamlSaving ? "Saving…" : "Save YAML"}</Button></>}>
             {yamlLoading ? <div className="flex h-72 items-center justify-center"><RefreshCw className="h-5 w-5 animate-spin text-cyan-300" /></div> : <textarea aria-label="Editable deployment YAML" value={yamlText} onChange={(event) => setYamlText(event.target.value)} spellCheck={false} className="h-[60vh] w-full resize-none rounded-xl border border-slate-700 bg-black/35 p-4 font-mono text-[10px] leading-5 text-slate-300 outline-none focus:border-cyan-500" />}
         </Modal>
-        {!preparedReview && !adminHandoff && !deployOnly && !(step === 1 && (configurationEditor || deployOnPublish)) && <footer className="grid grid-cols-1 items-center gap-4 py-4 sm:grid-cols-[minmax(0,1fr)_auto]">
+        {!preparedReview && !adminHandoff && !poolHandoff && !deployOnly && !(step === 1 && (configurationEditor || deployOnPublish)) && <footer className="grid grid-cols-1 items-center gap-4 py-4 sm:grid-cols-[minmax(0,1fr)_auto]">
             <p className={`min-w-0 break-words text-xs leading-5 ${error ? "text-rose-300" : busy ? "text-cyan-300" : "text-amber-300"}`}>{error ? "Review the issue above, then retry." : (busy ? "Creating evaluation and scheduling deployment…" : step === 0 ? (!canContinue && (targetMode === "existing" ? "Select an endpoint" : `Required: ${setupIssues.join(" · ")}`)) : step === 1 ? ((!canContinue || combinationErrors.length > 0) && (combinationErrors[0] || "Add or select a valid configuration")) : step === 2 ? (canContinue ? `${tests.length ? runCount / tests.length : 0} targets × ${tests.length} tests = ${runCount} runs · Sequential` : benchmarkErrors[0] || "Benchmark Plan has no selected tests") : null)}</p>
             <div className="flex min-w-0 flex-wrap items-center justify-end gap-2 sm:max-w-lg">
             {step > 0 && <button onClick={() => setStep((current) => targetMode === "existing" && current === 2 ? 0 : current - 1)} className="inline-flex h-9 items-center gap-1 rounded-lg border border-slate-700 px-4 text-xs"><ChevronLeft className="h-4 w-4" />Back</button>}

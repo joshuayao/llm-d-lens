@@ -11,6 +11,7 @@ import json
 import logging
 import tempfile
 from collections.abc import Callable, Iterable, Mapping, Sequence
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import TYPE_CHECKING, Annotated, Any
@@ -42,7 +43,7 @@ from llm_d_lens.cluster.evaluator import (
     OperationReport,
     _is_promotable_to_admin,
     apply_live_prometheus_satisfaction,
-    check_hf_secret_namespaces,
+    check_namespace_operator_permissions,
     check_storage_operator_permissions,
     detect_kubeconfig_subject,
     evaluate_operations,
@@ -53,11 +54,13 @@ from llm_d_lens.cluster.evaluator import (
 )
 from llm_d_lens.cluster.models import (
     AdminHandoffStatusResponse,
+    ClusterDeletionPreviewResponse,
     ClusterDetailResponse,
     ClusterRecord,
     ClusterSessionResponse,
     ClusterSettingsUpdateRequest,
     ClustersResponse,
+    ComponentDetectionResponse,
     CreateClusterResponse,
     DraftHfTokenRequest,
     ExecutionCancelRequest,
@@ -85,10 +88,8 @@ from llm_d_lens.cluster.plan import (
     _MONITORING_AUTO_DISCOVERED_FIELDS,
     DNS1123_LABEL,
     GATEWAY_SERVICE_TYPES,
-    STORAGE_NAMESPACE,
     PlanValidationError,
     ProvisioningPlan,
-    default_storage_namespace,
     normalize_monitoring_plan,
     normalize_plan,
     plan_hash,
@@ -99,6 +100,7 @@ from llm_d_lens.cluster.remediation import (
     render_admin_operations_script,
 )
 from llm_d_lens.core.exceptions import ForbiddenError
+from llm_d_lens.deploy.namespace_pool import POOL_ADMIN_OPERATION_ID
 
 if TYPE_CHECKING:
     from llm_d_lens.cluster import guard
@@ -182,6 +184,7 @@ def _record(
         llmDBenchmarkRef=cluster.llm_d_lensmark_ref,
         llmDRepoPath=cluster.llm_d_repo_path,
         llmDBenchmarkRepoPath=cluster.llm_d_lensmark_repo_path,
+        lensNamespace=cluster.lens_namespace,
         gatewayProvider=cluster.gateway_provider,
         gatewayNamespace=cluster.gateway_namespace,
         gatewayName=cluster.gateway_name,
@@ -432,6 +435,23 @@ def _guard_problem(error: guard.GuardError) -> ClusterOverviewError:
     )
 
 
+#: Clusters with an operation executing in this backend process. The supported
+#: runtime starts one uvicorn process (hack/run-backend.sh has no --workers and
+#: the container entry point passes through to it), so an in-process guard is
+#: sufficient; a multi-worker deployment would need a DB-level busy flag.
+_busy_clusters: set[str] = set()
+
+
+def _ensure_cluster_idle(cluster_id: str) -> None:
+    if cluster_id in _busy_clusters:
+        raise ClusterOverviewError(
+            "Another operation is already executing for this cluster",
+            status_code=409,
+            code="execution_in_progress",
+            title="Execution in progress",
+        )
+
+
 @contextlib.asynccontextmanager
 async def _execution_heartbeat(cluster_id: str, token: str | None):
     """Refresh the run lock while an operation executes."""
@@ -470,6 +490,7 @@ async def read_cluster(cluster_id: str, request: Request) -> ClusterDetailRespon
         execution_completed_at=_execution().completed_at(cluster.id),
         execution_completed_plan_hash=_execution().completed_plan_hash(cluster.id),
         draft_hf_token_saved=bool(cluster.draft and registry.has_draft_hf_token(cluster, actor_user_id=actor_user_id)),
+        lens_namespace_immutable=service.lens_namespace_is_immutable(cluster),
     )
 
 
@@ -563,47 +584,9 @@ def _validated_dns1123_namespace(value: Any) -> str | None:
     return value if DNS1123_LABEL.fullmatch(value) else None
 
 
-def _default_hf_secret_namespaces(cluster_id: str) -> frozenset[str]:
-    return frozenset({STORAGE_NAMESPACE, f"{STORAGE_NAMESPACE}-{cluster_id}"})
-
-
-def _is_auto_align_eligible_hf_secret(plan: ProvisioningPlan, *, cluster_id: str) -> bool:
-    secret = plan.hf_token_secret
-    return (
-        secret.token_source == "create-secret"  # noqa: S105 - token source value, not a credential
-        and secret.secret_namespace in (_default_hf_secret_namespaces(cluster_id) | {""})
-    )
-
-
-def _aligned_hf_secret_plan(
-    plan: ProvisioningPlan,
-    *,
-    cluster_id: str,
-    target_namespace: str,
-) -> ProvisioningPlan:
-    updates: dict[str, Any] = {
-        "hf_token_secret": plan.hf_token_secret.model_copy(
-            update={
-                "secret_namespace": target_namespace,
-                "secret_namespace_mode": "existing",
-            }
-        )
-    }
-    if plan.handoff.namespace in ({"", "default"} | _default_hf_secret_namespaces(cluster_id)):
-        updates["handoff"] = plan.handoff.model_copy(update={"namespace": target_namespace})
-    return plan.model_copy(update=updates)
-
-
-def _can_update_cluster(principal: Principal | None, cluster: registry.Cluster) -> bool:
-    if principal is None or get_auth_settings().disabled:
-        return True
-    if cluster.owner_user_id is not None and principal.user_id == cluster.owner_user_id:
-        return authorize(principal, "cluster:cluster:update").allowed
-    return authorize(principal, "cluster:cluster:update", target_cluster_id=cluster.id).allowed
-
-
 def _mirrored_plan_columns(plan: ProvisioningPlan) -> dict[str, Any]:
     return {
+        "lens_namespace": plan.lens_namespace,
         "gateway_provider": plan.gateway.provider,
         "gateway_namespace": plan.gateway.namespace,
         "gateway_name": plan.gateway.name,
@@ -620,38 +603,143 @@ def _mirrored_plan_columns(plan: ProvisioningPlan) -> dict[str, Any]:
 
 
 def _plan_hasher_for_cluster(cluster_id: str) -> Callable[[dict[str, Any]], str | None]:
+    cluster = registry.get_cluster(cluster_id)
+    fallback_lens_namespace = cluster.lens_namespace if cluster is not None else None
+    kubeconfig_namespace = registry.cluster_kubeconfig_namespace(cluster_id)
+
     def _hash_raw_plan(raw_plan: dict[str, Any]) -> str | None:
+        # Match guard.load_plan: a legacy plan without lensNamespace hashes with
+        # the namespace chosen on the draft, not the cluster-id default.
+        if (
+            fallback_lens_namespace
+            and isinstance(raw_plan, Mapping)
+            and "lensNamespace" not in raw_plan
+            and "lens_namespace" not in raw_plan
+        ):
+            raw_plan = {**raw_plan, "lensNamespace": fallback_lens_namespace}
         try:
-            return plan_hash(normalize_plan(raw_plan, cluster_id=cluster_id))
+            return plan_hash(
+                normalize_plan(
+                    raw_plan,
+                    cluster_id=cluster_id,
+                    kubeconfig_namespace=kubeconfig_namespace,
+                )
+            )
         except (PlanValidationError, ValidationError, TypeError, ValueError):
             return None
 
     return _hash_raw_plan
 
 
-async def _auto_align_hf_secret_plan(cluster_id: str, plan: ProvisioningPlan) -> ProvisioningPlan:
-    if not _is_auto_align_eligible_hf_secret(plan, cluster_id=cluster_id):
-        return plan
-    kubeconfig_ns = _validated_dns1123_namespace(registry.cluster_kubeconfig_namespace(cluster_id))
-    current_ns = plan.hf_token_secret.secret_namespace
-    if not kubeconfig_ns or kubeconfig_ns == current_ns:
-        return plan
+async def _fresh_component_detections(
+    cluster: registry.Cluster, state: Any, *, runner: Any | None = None
+) -> dict[str, dict[str, Any]]:
+    """Fresh per-component detection for this plan, running it when the cache is stale."""
+    from llm_d_lens.cluster import component_detection  # noqa: PLC0415
+    from llm_d_lens.db.dao.cluster import ClusterDao  # noqa: PLC0415
+    from llm_d_lens.infrastructure.kubernetes import scoped_runner  # noqa: PLC0415
+
+    stored = ClusterDao().get_component_detections(cluster.id)
+    fresh = component_detection.fresh_components(stored, state.plan_hash)
+    if fresh is not None:
+        return fresh
+    active = runner or scoped_runner(cluster.id)
+    results = await component_detection.detect_components(active, state.plan)
+    ClusterDao().mutate_component_detections(
+        cluster.id,
+        lambda current: component_detection.detection_payload(results, state.plan_hash, existing=current),
+    )
+    return {key: result.to_dict() for key, result in results.items()}
+
+
+def _lens_namespace_operator_checks(
+    operations: Sequence[Any], lens_namespace: str, admin_ids: Sequence[str]
+) -> tuple[Any, ...]:
+    """Namespaced checks the non-admin operations need in the lens namespace."""
+    from llm_d_lens.cluster.capabilities import CheckRule  # noqa: PLC0415
+
+    admin_set = set(admin_ids)
+    checks = set()
+    for operation in operations:
+        operation_id = str(getattr(operation, "id", ""))
+        if operation_id in admin_set or bool(getattr(operation, "admin_only", False)):
+            continue
+        operation_namespace = str(getattr(operation, "namespace", "") or "")
+        requirement = getattr(operation, "requirement", None)
+        for check in getattr(requirement, "checks", ()) or ():
+            namespace = str(getattr(check, "namespace", "") or operation_namespace)
+            if getattr(check, "scope", None) == "namespace" and namespace == lens_namespace:
+                checks.add(check)
+        if operation_id == "monitoring.verify":
+            for verb in ("get", "list"):
+                checks.add(
+                    CheckRule(
+                        verb=verb,
+                        api_group="",
+                        resource="services",
+                        scope="namespace",
+                        namespace=lens_namespace,
+                    )
+                )
+    return tuple(
+        sorted(
+            checks,
+            key=lambda check: (
+                check.api_group,
+                check.resource,
+                check.subresource or "",
+                check.verb,
+                check.name or "",
+            ),
+        )
+    )
+
+
+def _component_group_last_operation_id(operations: Sequence[Any], component_key: str) -> str | None:
+    """The final operation that installs one component (record installed only after it)."""
+    ids = [operation.id for operation in operations if getattr(operation, "component_key", None) == component_key]
+    return ids[-1] if ids else None
+
+
+async def _run_component_decision(
+    cluster: registry.Cluster,
+    state: Any,
+    token: str,
+    component_key: str,
+) -> dict[str, Any]:
+    """Return the pre-install decision captured for this component during this run.
+
+    Re-detecting between the operations that install one component would see the
+    half-installed result (for example an Envoy Gateway without the AI Gateway
+    CRDs) and could skip the remaining operations. The first decision is reused
+    for every operation of the component in the run.
+    """
+    from llm_d_lens.cluster import component_detection  # noqa: PLC0415
+    from llm_d_lens.db.dao.cluster import ClusterDao  # noqa: PLC0415
+
+    dao = ClusterDao()
+    stored = dao.get_component_detections(cluster.id)
+    cached = component_detection.run_component_decision(stored, token, component_key)
+    if cached is not None:
+        return cached
     try:
-        allowed = await check_hf_secret_namespaces(
-            cluster_id,
-            (current_ns, kubeconfig_ns),
-            timeout_seconds=10.0,
-        )
-    except Exception as exc:  # noqa: BLE001 - best-effort probe; offline/unreachable K8s keeps original plan
-        logger.debug(
-            "Skipping HF secret namespace auto-alignment for cluster %s: %s",
-            cluster_id,
-            exc,
-        )
-        return plan
-    if not allowed.get(current_ns, False) and allowed.get(kubeconfig_ns, False):
-        return _aligned_hf_secret_plan(plan, cluster_id=cluster_id, target_namespace=kubeconfig_ns)
-    return plan
+        detections = await _fresh_component_detections(cluster, state)
+    except Exception as error:  # noqa: BLE001 - undeterminable -> admin, never a blind install
+        detections = {
+            component_key: {
+                "state": "unknown",
+                "detail": f"Component detection failed: {error}",
+            }
+        }
+    entry = dict(detections.get(component_key) or {"state": "unknown", "detail": "component was not detected"})
+
+    def _apply_decision(current: dict[str, Any]) -> dict[str, Any] | None:
+        if component_detection.run_component_decision(current, token, component_key) is not None:
+            return None
+        return component_detection.with_run_component_decision(current, token, component_key, entry)
+
+    updated = dao.mutate_component_detections(cluster.id, _apply_decision) or {}
+    return component_detection.run_component_decision(updated, token, component_key) or entry
 
 
 def _execution_stale_before() -> datetime:
@@ -695,14 +783,6 @@ async def put_cluster_plan(
             title="Execution in progress",
             extra={"plan_hash": current.plan_hash} if current is not None else None,
         )
-    if (
-        payload.hf_token_secret.token_source == "create-secret"  # noqa: S105 - token source value
-        and payload.hf_token_secret.secret_namespace == ""
-    ):
-        hf_updates: dict[str, Any] = {"secret_namespace": f"{STORAGE_NAMESPACE}-{cluster.id}"}
-        if "secret_namespace_mode" not in payload.hf_token_secret.model_fields_set:
-            hf_updates["secret_namespace_mode"] = "create"  # noqa: S105 - namespace mode, not a credential
-        payload = payload.model_copy(update={"hf_token_secret": payload.hf_token_secret.model_copy(update=hf_updates)})
     need_existing_stack_vllm = (
         "stack" not in payload.model_fields_set or "vllm_image" not in payload.stack.model_fields_set
     )
@@ -721,7 +801,11 @@ async def put_cluster_plan(
         existing_monitoring = existing_raw.get("monitoring") if isinstance(existing_raw, dict) else None
         if isinstance(existing_monitoring, dict):
             try:
-                preserved_monitoring = normalize_monitoring_plan(existing_monitoring)
+                preserved_monitoring = normalize_monitoring_plan(
+                    existing_monitoring,
+                    cluster_id=cluster.id,
+                    lens_namespace=cluster.lens_namespace,
+                )
             except PlanValidationError:
                 preserved_monitoring = None
             if preserved_monitoring is not None:
@@ -730,7 +814,11 @@ async def put_cluster_plan(
         prior_mon = current.plan.monitoring if current is not None else None
         prior_auto = set(prior_mon.auto_discovered) if prior_mon is not None else set()
         try:
-            cand_mon = normalize_monitoring_plan(payload.monitoring, cluster_id=cluster.id)
+            cand_mon = normalize_monitoring_plan(
+                payload.monitoring,
+                cluster_id=cluster.id,
+                lens_namespace=cluster.lens_namespace,
+            )
         except PlanValidationError as error:
             raise ClusterOverviewError(
                 str(error),
@@ -752,8 +840,16 @@ async def put_cluster_plan(
         payload = payload.model_copy(
             update={"monitoring": payload.monitoring.model_copy(update={"auto_discovered": allowed_auto})}
         )
+    # A save that omits lensNamespace keeps the namespace chosen when the draft
+    # was registered; a plan save must never reset it to the cluster-id default.
+    if "lens_namespace" not in payload.model_fields_set and cluster.lens_namespace:
+        payload = payload.model_copy(update={"lens_namespace": cluster.lens_namespace})
     try:
-        normalized = normalize_plan(payload, cluster_id=cluster.id)
+        normalized = normalize_plan(
+            payload,
+            cluster_id=cluster.id,
+            kubeconfig_namespace=registry.cluster_kubeconfig_namespace(cluster.id),
+        )
     except PlanValidationError as error:
         raise ClusterOverviewError(
             str(error),
@@ -761,14 +857,20 @@ async def put_cluster_plan(
             code="plan_invalid",
             title="Provisioning plan is invalid",
         ) from error
-    # Persist the effective, cluster-scoped Gateway namespace so plan_hash,
-    # unit_namespaces, preflight and the remediation script all
-    # target the same namespace ``install_inference_gateway`` writes to (it
-    # applies ``gateway_namespace_for`` to whatever it is given).
-    effective_gateway_namespace = registry.gateway_namespace_for(cluster.id, normalized.gateway.namespace)
-    normalized = normalized.model_copy(
-        update={"gateway": normalized.gateway.model_copy(update={"namespace": effective_gateway_namespace})}
-    )
+    if (
+        cluster.lens_namespace
+        and normalized.lens_namespace != cluster.lens_namespace
+        and service.lens_namespace_is_immutable(cluster)
+    ):
+        raise ClusterOverviewError(
+            "The Lens namespace is fixed once the cluster is finalized or its plan starts executing",
+            status_code=409,
+            code="lens_namespace_immutable",
+            title="Lens namespace is immutable",
+        )
+    # The unified lens namespace is user-chosen and cluster-global; it is never
+    # suffixed or scoped per registration. Plan hash, unit_namespaces, preflight,
+    # execution and the remediation script all use the same namespace.
     if normalized.handoff.namespace == "default":
         explicit_existing_secret = (
             "secret_namespace_mode" in payload.hf_token_secret.model_fields_set
@@ -788,7 +890,6 @@ async def put_cluster_plan(
             title="Provisioning plan conflict",
             extra={"plan_hash": current.plan_hash} if current is not None else None,
         )
-    normalized = await _auto_align_hf_secret_plan(cluster.id, normalized)
     existing_volume = _matching_storage_volume(normalized, cluster.id)
     if existing_volume is not None:
         # Reuse the old record without renaming or recreating its PV/PVC.
@@ -874,6 +975,125 @@ async def put_cluster_plan(
     return _plan_response(stored)
 
 
+def _component_report_entry(operation: Any, executor: str, detail: str | None = None) -> dict[str, Any]:
+    entry: dict[str, Any] = {
+        "id": operation.id,
+        "step": operation.step,
+        "title": operation.title,
+        "executor": executor,
+        "dependsOn": list(operation.depends_on),
+        "userOwnedSecrets": list(operation.user_owned_secrets),
+        "userSecretFields": list(operation.user_secret_fields),
+        "secretCopy": operation.apply.secret_copy is not None,
+    }
+    if detail:
+        entry["missing"] = [{"operationId": operation.id, "reason": detail, "scope": "namespace"}]
+    return entry
+
+
+async def _plan_component_states(cluster: registry.Cluster, state: Any) -> dict[str, dict[str, Any]]:
+    """Detection states for this plan; a detection failure marks every component unknown."""
+    from llm_d_lens.cluster import component_detection  # noqa: PLC0415
+
+    specs = component_detection.component_specs(state.plan)
+    try:
+        detected = await _fresh_component_detections(cluster, state)
+    except Exception as error:  # noqa: BLE001 - undeterminable components must go to the admin script
+        logger.warning("Component detection for plan evaluation failed for %s: %s", cluster.id, error)
+        return {
+            spec.key: {
+                "state": component_detection.COMPONENT_STATE_UNKNOWN,
+                "detail": f"Component detection failed: {error}",
+            }
+            for spec in specs
+        }
+    return {spec.key: detected.get(spec.key, {}) for spec in specs}
+
+
+def _component_key_for(operation: Any) -> str | None:
+    from llm_d_lens.cluster import component_detection  # noqa: PLC0415
+
+    return getattr(operation, "component_key", None) or component_detection.operation_component_key(operation)
+
+
+def _component_state(states: Mapping[str, Mapping[str, Any]], key: str) -> str:
+    return str((states.get(key) or {}).get("state") or "")
+
+
+def _filter_skipped_component_operations(
+    operations: Sequence[Any], states: Mapping[str, Mapping[str, Any]]
+) -> list[Any]:
+    """Remove operations for healthy existing components so they are never checked or scripted."""
+    from llm_d_lens.cluster import component_detection  # noqa: PLC0415
+
+    skipped_ids = {
+        operation.id
+        for operation in operations
+        if _component_state(states, _component_key_for(operation) or "")
+        in {
+            component_detection.COMPONENT_STATE_SKIPPED,
+            component_detection.COMPONENT_STATE_RUNNING,
+            component_detection.COMPONENT_STATE_INSTALLED,
+        }
+    }
+    if not skipped_ids:
+        return list(operations)
+    return [
+        replace(
+            operation,
+            depends_on=tuple(dependency for dependency in operation.depends_on if dependency not in skipped_ids),
+        )
+        for operation in operations
+        if operation.id not in skipped_ids
+    ]
+
+
+def _apply_component_states(
+    operations: Sequence[Any],
+    report: OperationReport,
+    states: Mapping[str, Mapping[str, Any]],
+) -> OperationReport:
+    """Filter skipped installs and turn undetermined/error results into admin/blocked."""
+    from llm_d_lens.cluster import component_detection  # noqa: PLC0415
+
+    unknown_entries: list[dict[str, Any]] = []
+    blocked_entries: list[dict[str, Any]] = []
+    changed_ids: set[str] = set()
+    for operation in operations:
+        key = _component_key_for(operation)
+        if not key:
+            continue
+        state = str((states.get(key) or {}).get("state") or "")
+        if state == component_detection.COMPONENT_STATE_UNKNOWN:
+            unknown_entries.append(_component_report_entry(operation, "admin", (states.get(key) or {}).get("detail")))
+            changed_ids.add(operation.id)
+        elif state in {
+            component_detection.COMPONENT_STATE_VERSION_MISMATCH,
+            component_detection.COMPONENT_STATE_VERSION_UNKNOWN,
+            component_detection.COMPONENT_STATE_UNHEALTHY,
+        }:
+            blocked_entries.append(_component_report_entry(operation, "user", (states.get(key) or {}).get("detail")))
+            changed_ids.add(operation.id)
+    if not changed_ids:
+        return report
+
+    def _keep(entries: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        return [entry for entry in entries if entry.get("id") not in changed_ids]
+
+    admin = _keep(report.admin_operations) + unknown_entries
+    blocked = _keep(report.blocked_operations) + blocked_entries
+    return report.model_copy(
+        update={
+            "user_operations": _keep(report.user_operations),
+            "admin_operations": admin,
+            "lens_operations": _keep(report.lens_operations),
+            "blocked_operations": blocked,
+            "status": "blocked" if blocked else "admin_required" if admin else "ready",
+            "sufficient": not admin and not blocked,
+        }
+    )
+
+
 async def _evaluate_plan_operations(
     cluster: registry.Cluster,
     state: Any,
@@ -887,6 +1107,8 @@ async def _evaluate_plan_operations(
             cluster_id=cluster.id,
             storage_volume=_plan_storage_volume(state.plan, cluster.id),
         )
+        states = await _plan_component_states(cluster, state)
+        operations = _filter_skipped_component_operations(operations, states)
         report = await evaluate_operations(
             cluster.id,
             operations,
@@ -895,6 +1117,7 @@ async def _evaluate_plan_operations(
             handoff_namespace=state.plan.handoff.namespace,
             use_cache=use_cache,
         )
+        report = _apply_component_states(operations, report, states)
     except EgressBlockedError as error:
         raise _egress_blocked(error) from None
     except CapabilityCheckUnavailable as error:
@@ -989,6 +1212,23 @@ def _normalize_handoff_marker(marker: Mapping[str, Any], admin_ids: Sequence[str
     return updated
 
 
+def _handoff_completed_operation_ids(cluster_id: str, marker: Mapping[str, Any]) -> set[str]:
+    """Admin operations a verified handoff already completed for the current plan.
+
+    The marker is only ``verified`` when its plan hash matches the evaluated
+    plan, so a plan change makes its operations required again. The ledger must
+    also record ``admin_done``: a verified marker alone means the administrator
+    ran the script, but not that this cluster's run recorded the result.
+    """
+    if not marker.get("verified"):
+        return set()
+    marked = {str(item) for item in (marker.get("operations") or []) if item}
+    if not marked:
+        return set()
+    ledger = _execution().operations(cluster_id) or {}
+    return {operation_id for operation_id in marked if ledger.get(operation_id) == "admin_done"}
+
+
 def _report_with_reclassified_operations(
     cluster_id: str,
     operations: list[Any],
@@ -1003,7 +1243,9 @@ def _report_with_reclassified_operations(
         blocked_ids=blocked_ids,
     )
     normalized_marker = _normalize_handoff_marker(report.marker, closed_admin_ids)
-    if tuple(closed_admin_ids) == current_admin_ids and not reclassified:
+    completed_ids = _handoff_completed_operation_ids(cluster_id, normalized_marker)
+    remaining_admin_ids = [operation_id for operation_id in closed_admin_ids if operation_id not in completed_ids]
+    if tuple(remaining_admin_ids) == current_admin_ids and not reclassified:
         if normalized_marker != report.marker:
             return report.model_copy(update={"marker": normalized_marker})
         return report
@@ -1012,13 +1254,14 @@ def _report_with_reclassified_operations(
     existing_admin = {entry["id"]: entry for entry in report.admin_operations if "id" in entry}
     existing_user = {entry["id"]: entry for entry in report.user_operations if "id" in entry}
     admin_operations: list[dict[str, Any]] = []
-    for operation_id in closed_admin_ids:
+    for operation_id in remaining_admin_ids:
         if operation_id in existing_admin:
             admin_operations.append(existing_admin[operation_id])
         elif operation_id in existing_user:
             admin_operations.append({**existing_user[operation_id], "executor": "admin"})
         else:
             admin_operations.append({"id": operation_id, "executor": "admin"})
+    missing = [rule for rule in report.missing if rule.get("operationId") not in completed_ids]
     status = "blocked" if report.blocked_operations else ("admin_required" if admin_operations else "ready")
     return report.model_copy(
         update={
@@ -1026,6 +1269,7 @@ def _report_with_reclassified_operations(
             "sufficient": not admin_operations and not report.blocked_operations,
             "user_operations": user_operations,
             "admin_operations": admin_operations,
+            "missing": missing,
             "marker": normalized_marker,
         }
     )
@@ -1195,6 +1439,7 @@ async def _admin_handoff_state(
 ) -> tuple[list[Any], OperationReport, list[str], dict[str, Any], list[str], list[str]]:
     operations, report = await _evaluate_plan_operations(cluster, state, use_cache=False)
     ops_list = list(operations)
+    report = _with_pool_admin_required(report, await _pool_admin_pending(cluster.id))
     admin_ids, reclassified, _completed_ids = _effective_admin_operation_ids(
         cluster.id,
         ops_list,
@@ -1202,9 +1447,51 @@ async def _admin_handoff_state(
         blocked_ids=tuple(entry["id"] for entry in report.blocked_operations),
     )
     marker = await _reconcile_marker_live_prometheus(cluster, state.plan, report.marker, admin_ids)
-    marker = _normalize_handoff_marker(marker, admin_ids)
-    remaining = _remaining_admin_operations(marker, admin_ids)
+    real_admin_ids, _pool_admin = _split_pool_admin(admin_ids)
+    marker = _normalize_handoff_marker(marker, real_admin_ids)
+    remaining = _remaining_admin_operations(marker, real_admin_ids)
     return ops_list, report, admin_ids, marker, remaining, reclassified
+
+
+async def _pool_admin_pending(cluster_id: str) -> bool:
+    """Whether the deployment namespace pool still needs an administrator."""
+    try:
+        from llm_d_lens.deploy import namespace_pool  # noqa: PLC0415
+
+        status = await namespace_pool.pool_status(cluster_id, include_script=False)
+    except Exception:  # noqa: BLE001 - pool state must not break permission reporting
+        logger.debug("Could not read the deployment pool for %s", cluster_id, exc_info=True)
+        return False
+    return bool(status.get("adminRequired"))
+
+
+def _split_pool_admin(admin_ids: Sequence[str]) -> tuple[list[str], bool]:
+    """Separate real admin operations from the synthetic pool-admin requirement."""
+    return [operation_id for operation_id in admin_ids if operation_id != POOL_ADMIN_OPERATION_ID], (
+        POOL_ADMIN_OPERATION_ID in admin_ids
+    )
+
+
+def _with_pool_admin_required(report: OperationReport, pool_pending: bool) -> OperationReport:
+    if not pool_pending:
+        return report
+    if any(entry.get("id") == POOL_ADMIN_OPERATION_ID for entry in report.admin_operations):
+        return report
+    return report.model_copy(
+        update={
+            "admin_operations": [
+                *report.admin_operations,
+                {
+                    "id": POOL_ADMIN_OPERATION_ID,
+                    "executor": "admin",
+                    "title": "Deployment namespace pool",
+                    "missing": [],
+                },
+            ],
+            "status": "blocked" if report.status == "blocked" else "admin_required",
+            "sufficient": False,
+        }
+    )
 
 
 def _preview_handoff_monitoring(
@@ -1331,7 +1618,8 @@ async def verify_admin_handoff(cluster_id: str, request: Request) -> AdminHandof
         raise _plan_resave_required()
 
     operations, report, admin_ids, marker, _remaining, reclassified = await _admin_handoff_state(cluster, state)
-    if not admin_ids:
+    real_admin_ids, pool_admin = _split_pool_admin(admin_ids)
+    if not real_admin_ids and not pool_admin:
         raise ClusterOverviewError(
             "This plan has no Orchestration administrator operations",
             status_code=409,
@@ -1351,17 +1639,17 @@ async def verify_admin_handoff(cluster_id: str, request: Request) -> AdminHandof
             ),
         )
     marker_operations = set(marker.get("operations") or [])
-    if any(operation_id not in marker_operations for operation_id in admin_ids):
+    if any(operation_id not in marker_operations for operation_id in real_admin_ids):
         _raise_admin_handoff_error(
             {**marker, "status": "partial", "verified": False},
             plan_hash=report.plan_hash,
-            admin_ids=admin_ids,
+            admin_ids=real_admin_ids,
         )
 
     ids_to_mark = list(
         dict.fromkeys(
             [
-                *admin_ids,
+                *real_admin_ids,
                 *(op.id for op in operations if op.id in marker_operations and _is_promotable_to_admin(op)),
             ]
         )
@@ -1398,7 +1686,7 @@ async def verify_admin_handoff(cluster_id: str, request: Request) -> AdminHandof
                 code="execution_in_progress",
                 title="Execution in progress",
             ) from error
-    if acquired or not already_marked:
+    if ids_to_mark and (acquired or not already_marked):
         try:
             marked = execution.mark_operations(
                 cluster.id,
@@ -1486,10 +1774,44 @@ async def verify_admin_handoff(cluster_id: str, request: Request) -> AdminHandof
                 "healthy": False,
             }
 
+    pool_verified: bool | None = None
+    try:
+        from llm_d_lens.deploy import namespace_pool  # noqa: PLC0415
+        from llm_d_lens.infrastructure.kubernetes import scoped_runner  # noqa: PLC0415
+
+        pool_state = await namespace_pool.verify_pool(cluster.id, runner=scoped_runner(cluster.id))
+        pool_verified = bool(pool_state.get("verified"))
+    except Exception as error:  # noqa: BLE001 - pool refresh must not invalidate a verified handoff
+        logger.warning("Could not refresh the deployment pool after admin verification for %s: %s", cluster.id, error)
+    if pool_admin and pool_verified is not True:
+        if acquired:
+            execution.release(cluster.id, token)
+        raise ClusterOverviewError(
+            "The deployment namespace pool is not ready yet",
+            status_code=409,
+            code="admin_handoff_incomplete",
+            title="Orchestration administrator handoff is incomplete",
+            extra={
+                "planHash": report.plan_hash,
+                "adminOperations": [POOL_ADMIN_OPERATION_ID],
+            },
+        )
+    if pool_admin:
+        marked_pool = execution.mark_operations(cluster.id, token, {POOL_ADMIN_OPERATION_ID: "admin_done"})
+        if not marked_pool:
+            if acquired:
+                execution.release(cluster.id, token)
+            raise ClusterOverviewError(
+                "The execution state changed while verifying the Orchestration administrator handoff",
+                status_code=409,
+                code="execution_in_progress",
+                title="Execution in progress",
+            )
+
     return AdminHandoffStatusResponse(
         plan_hash=report.plan_hash,
         status=str(marker.get("status") or "complete"),
-        admin_operations=ids_to_mark,
+        admin_operations=[*ids_to_mark, *([POOL_ADMIN_OPERATION_ID] if pool_admin else [])],
         remaining_operations=[],
         marker=marker,
         warnings=warnings,
@@ -1515,71 +1837,6 @@ async def check_cluster_permissions(cluster_id: str, request: Request) -> Operat
 
     operations, report = await _evaluate_plan_operations(cluster, state, use_cache=False)
 
-    kubeconfig_ns = _validated_dns1123_namespace(registry.cluster_kubeconfig_namespace(cluster.id))
-    can_auto_align = (
-        cluster.draft
-        and _can_update_cluster(principal, cluster)
-        and not _execution_is_active(_execution().state(cluster.id))
-        and kubeconfig_ns is not None
-    )
-    wants_hf_align = (
-        can_auto_align
-        and any(entry.get("id") == "cache.hf-secret" for entry in report.blocked_operations)
-        and _is_auto_align_eligible_hf_secret(state.plan, cluster_id=cluster.id)
-        and kubeconfig_ns != state.plan.hf_token_secret.secret_namespace
-    )
-    if wants_hf_align:
-        align_hf = False
-        try:
-            allowed = await check_hf_secret_namespaces(
-                cluster.id,
-                (kubeconfig_ns,),
-                timeout_seconds=10.0,
-            )
-            align_hf = bool(allowed.get(kubeconfig_ns, False))
-        except Exception as exc:  # noqa: BLE001 - best-effort probe; keep original report on failure
-            logger.debug(
-                "Skipping HF secret auto-alignment probe during permission-check for cluster %s: %s",
-                cluster.id,
-                exc,
-            )
-
-        if align_hf:
-            aligned_plan = _aligned_hf_secret_plan(
-                state.plan,
-                cluster_id=cluster.id,
-                target_namespace=kubeconfig_ns,
-            )
-            aligned_hash = plan_hash(aligned_plan)
-            from llm_d_lens.db.dao.cluster import ClusterDao  # noqa: PLC0415 - keeps the router import light
-
-            cas_status = ClusterDao().compare_and_set_draft_provisioning_plan(
-                cluster.id,
-                _plan_payload(aligned_plan),
-                stale_before=_execution_stale_before(),
-                expected_plan_hash=state.plan_hash,
-                new_plan_hash=aligned_hash,
-                plan_hasher=_plan_hasher_for_cluster(cluster.id),
-                mirrored_columns={
-                    "hf_token_secret_namespace": aligned_plan.hf_token_secret.secret_namespace,
-                    "hf_token_secret_name": aligned_plan.hf_token_secret.secret_name,
-                },
-                invalidate_execution=True,
-            )
-            if cas_status == "updated":
-                clear_capability_cache()
-                reloaded = _guard().load_plan(cluster.id)
-                if reloaded is not None:
-                    state = reloaded
-                    operations, report = await _evaluate_plan_operations(cluster, state, use_cache=False)
-            elif cas_status == "plan_conflict":
-                latest = None
-                with contextlib.suppress(ClusterOverviewError):
-                    latest = _guard().load_plan(cluster.id)
-                if latest is not None and latest.plan_hash == aligned_hash:
-                    state = latest
-                    operations, report = await _evaluate_plan_operations(cluster, state, use_cache=False)
-
     report = _report_with_reclassified_operations(cluster.id, list(operations), report)
     reconciled_marker = await _reconcile_marker_live_prometheus(
         cluster,
@@ -1588,7 +1845,14 @@ async def check_cluster_permissions(cluster_id: str, request: Request) -> Operat
         [entry["id"] for entry in report.admin_operations],
     )
     if reconciled_marker != report.marker:
-        report = report.model_copy(update={"marker": reconciled_marker})
+        # Live Prometheus can satisfy a monitoring admin operation. Reclassify
+        # after reconciliation so the report does not contradict the marker.
+        report = _report_with_reclassified_operations(
+            cluster.id,
+            list(operations),
+            report.model_copy(update={"marker": reconciled_marker}),
+        )
+    report = _with_pool_admin_required(report, await _pool_admin_pending(cluster.id))
     return report.model_copy(
         update={
             "plan": _plan_payload(state.plan),
@@ -1596,6 +1860,62 @@ async def check_cluster_permissions(cluster_id: str, request: Request) -> Operat
                 "path": f"/api/cluster/clusters/{cluster.id}/permission-remediation",
             },
         }
+    )
+
+
+@router.get(
+    "/clusters/{cluster_id}/component-detection",
+    response_model=ComponentDetectionResponse,
+    summary="Detect existing Lens components and the deployment namespace pool.",
+    description=(
+        "Search for each component the stored plan would install by its signature across namespaces. "
+        "Returns skipped-existing components with their namespace and version, components Lens will install, "
+        "version-mismatch or unhealthy errors, components an administrator must detect, and the current "
+        "deployment namespace pool state. Nothing is installed."
+    ),
+    operation_id="detect_cluster_components",
+)
+async def detect_cluster_components(cluster_id: str, request: Request) -> ComponentDetectionResponse:
+    """Run read-only component detection and read the deployment namespace pool."""
+    cluster = registry.require_cluster(cluster_id)
+    require_cluster_or_owner_access(current_principal(request), cluster.id, cluster.owner_user_id)
+    state = _guard().load_plan(cluster.id)
+    if state is None:
+        raise _plan_missing()
+    from llm_d_lens.cluster import component_detection  # noqa: PLC0415
+    from llm_d_lens.deploy import namespace_pool  # noqa: PLC0415
+    from llm_d_lens.infrastructure.kubernetes import scoped_runner  # noqa: PLC0415
+
+    runner = scoped_runner(cluster.id)
+    live_results = await component_detection.detect_components(runner, state.plan)
+    from llm_d_lens.db.dao.cluster import ClusterDao  # noqa: PLC0415
+
+    stored = ClusterDao().get_component_detections(cluster.id)
+    results = component_detection.merge_authoritative_results(
+        live_results, stored, component_detection.component_specs(state.plan)
+    )
+    summary = component_detection.detection_summary(results)
+    pool: dict[str, Any] | None
+    try:
+        pool = await namespace_pool.pool_status(cluster.id, runner=runner, include_script=False)
+    except Exception:  # noqa: BLE001 - pool state must not hide component results
+        pool = None
+    if results:
+        try:
+            ClusterDao().mutate_component_detections(
+                cluster.id,
+                lambda current: component_detection.detection_payload(live_results, state.plan_hash, existing=current),
+            )
+        except Exception:  # noqa: BLE001 - detection caching is best effort
+            logger.warning("Could not cache component detections for %s", cluster.id, exc_info=True)
+    return ComponentDetectionResponse(
+        planHash=state.plan_hash,
+        components=summary["components"],
+        skipped=summary["skipped"],
+        install=summary["install"],
+        errors=summary["errors"],
+        adminRequired=summary["adminRequired"],
+        pool=pool,
     )
 
 
@@ -1623,14 +1943,30 @@ async def generate_cluster_permission_remediation(
         raise _plan_resave_required()
 
     operations, report = await _evaluate_plan_operations(cluster, state)
+    report = _with_pool_admin_required(report, await _pool_admin_pending(cluster.id))
     blocked_ids = tuple(entry["id"] for entry in report.blocked_operations)
-    admin_ids, _reclassified, completed_ids = _effective_admin_operation_ids(
+    effective_admin_ids, _reclassified, completed_ids = _effective_admin_operation_ids(
         cluster.id,
         operations,
         current_admin_ids=tuple(entry["id"] for entry in report.admin_operations),
         blocked_ids=blocked_ids,
     )
-    if not admin_ids:
+    admin_ids, _pool_admin = _split_pool_admin(effective_admin_ids)
+    params = inspect.signature(render_admin_operations_script).parameters
+    accepts_var_kw = any(param.kind == inspect.Parameter.VAR_KEYWORD for param in params.values())
+    pool_script: str | None = None
+    if "pool_script" in params or accepts_var_kw:
+        try:
+            from llm_d_lens.deploy import namespace_pool  # noqa: PLC0415
+            from llm_d_lens.infrastructure.kubernetes import scoped_runner  # noqa: PLC0415
+
+            runner = scoped_runner(cluster.id)
+            await namespace_pool.refresh_pool(cluster.id, runner=runner)
+            pool_status = await namespace_pool.pool_status(cluster.id, runner=runner, include_script=True)
+            pool_script = (pool_status.get("adminScript") or {}).get("script")
+        except Exception as error:  # noqa: BLE001 - pool state must not block the rest of the script
+            logger.warning("Could not render the deployment pool script for %s: %s", cluster.id, error)
+    if not admin_ids and not pool_script:
         raise ClusterOverviewError(
             "This plan has no Orchestration administrator operations",
             status_code=409,
@@ -1657,12 +1993,12 @@ async def generate_cluster_permission_remediation(
         "admin_operation_ids": admin_ids,
         "warnings": warnings,
     }
-    params = inspect.signature(render_admin_operations_script).parameters
-    accepts_var_kw = any(param.kind == inspect.Parameter.VAR_KEYWORD for param in params.values())
+    if pool_script:
+        remediation_kwargs["pool_script"] = pool_script
     if completed_ids and ("completed_operation_ids" in params or accepts_var_kw):
         remediation_kwargs["completed_operation_ids"] = completed_ids
     if state.plan.storage.kind != "none":
-        storage_ns = state.plan.storage.namespace or default_storage_namespace(cluster.id)
+        storage_ns = state.plan.storage.namespace or state.plan.lens_namespace
         if {"storage.pvc", "model-cache.token-secret", "model-cache.job"} & (set(admin_ids) | set(blocked_ids)):
             needs_storage_rbac = True
         else:
@@ -1690,6 +2026,35 @@ async def generate_cluster_permission_remediation(
                 remediation_kwargs["storage_rbac_namespace"] = storage_ns
             if "storage_rbac_subject" in params or accepts_var_kw:
                 remediation_kwargs["storage_rbac_subject"] = subject
+    lens_namespace = state.plan.lens_namespace
+    lens_operator_checks = _lens_namespace_operator_checks(operations, lens_namespace, admin_ids)
+    if lens_operator_checks and ("lens_rbac_namespace" in params or accepts_var_kw):
+        try:
+            lens_allowed = await check_namespace_operator_permissions(
+                cluster.id,
+                lens_namespace,
+                lens_operator_checks,
+                timeout_seconds=10.0,
+            )
+        except Exception:  # noqa: BLE001 - an unreadable SSAR must not omit needed grants
+            lens_allowed = False
+        if not lens_allowed:
+            try:
+                lens_subject = await detect_kubeconfig_subject(cluster.id)
+            except Exception:  # noqa: BLE001 - keep the Role, warn about binding
+                lens_subject = {
+                    "kind": "unknown",
+                    "name": None,
+                    "namespace": None,
+                    "subject": None,
+                    "source": "none",
+                    "overrideRequired": True,
+                }
+            remediation_kwargs["lens_rbac_namespace"] = lens_namespace
+            if "lens_rbac_subject" in params or accepts_var_kw:
+                remediation_kwargs["lens_rbac_subject"] = lens_subject
+            if "lens_rbac_checks" in params or accepts_var_kw:
+                remediation_kwargs["lens_rbac_checks"] = lens_operator_checks
     try:
         generated = await asyncio.to_thread(
             render_admin_operations_script,
@@ -2121,6 +2486,46 @@ def _validate_operation_secrets(
     return values
 
 
+def _recover_completed_admin_token(
+    cluster_id: str,
+    execution: Any,
+    admin_ids: Sequence[str],
+) -> tuple[str, bool]:
+    """Return ``(token, newly_acquired)`` when the admin handoff is already done.
+
+    Reuses an idle live run so completed ledger entries survive. When the
+    previous run is gone or stale, acquires a new token (which clears the
+    ledger) and restores both the admin completions and this plan's prior
+    ``user_done`` entries so later operations keep passing the handoff check.
+    """
+    current = execution.state(cluster_id) or {}
+    ledger = execution.operations(cluster_id) or {}
+    live_token = current.get("token")
+    if live_token and execution.refresh(cluster_id, live_token):
+        execution.mark_operations(cluster_id, live_token, dict.fromkeys(admin_ids, "admin_done"))
+        return live_token, False
+    restore_user_done = {op: status for op, status in ledger.items() if status == "user_done"}
+    try:
+        token = execution.acquire(cluster_id)
+    except execution.ExecutionInProgress as error:
+        raise ClusterOverviewError(
+            str(error),
+            status_code=409,
+            code="execution_in_progress",
+            title="Execution in progress",
+        ) from error
+    statuses = {**restore_user_done, **dict.fromkeys(admin_ids, "admin_done")}
+    if not execution.mark_operations(cluster_id, token, statuses):
+        execution.release(cluster_id, token)
+        raise ClusterOverviewError(
+            "Could not restore the verified Orchestration administrator run",
+            status_code=409,
+            code="execution_token_invalid",
+            title="Execution token invalid",
+        )
+    return token, True
+
+
 @router.post(
     "/clusters/{cluster_id}/operations/{operation_id}/execute",
     response_model=OperationExecuteResponse,
@@ -2177,7 +2582,20 @@ async def execute_cluster_operation(
             code="operation_not_found",
             title="Operation not found",
         )
-    _operations, report = await _evaluate_plan_operations(cluster, state, use_cache=False)
+    evaluated_operations, report = await _evaluate_plan_operations(cluster, state, use_cache=False)
+    reconciled_marker = await _reconcile_marker_live_prometheus(
+        cluster,
+        state.plan,
+        report.marker,
+        [entry["id"] for entry in report.admin_operations],
+    )
+    if reconciled_marker != report.marker:
+        # Token recovery must see the same marker the permission report shows.
+        report = _report_with_reclassified_operations(
+            cluster.id,
+            list(evaluated_operations),
+            report.model_copy(update={"marker": reconciled_marker}),
+        )
     try:
         guard_module.require_operation(report, operation_id)
     except guard_module.GuardError as error:
@@ -2189,6 +2607,7 @@ async def execute_cluster_operation(
         current_admin_ids=tuple(entry["id"] for entry in report.admin_operations),
         blocked_ids=tuple(entry["id"] for entry in report.blocked_operations),
     )
+    missing_admin: list[str] = []
     if admin_ids:
         ledger = execution.operations(cluster.id) or {}
         missing_admin = [admin_id for admin_id in admin_ids if ledger.get(admin_id) != "admin_done"]
@@ -2204,14 +2623,6 @@ async def execute_cluster_operation(
                     "remainingOperations": missing_admin,
                 },
             )
-    if admin_ids and not execution_token:
-        raise ClusterOverviewError(
-            "The Orchestration administrator handoff must be verified before user operations",
-            status_code=409,
-            code="admin_handoff_incomplete",
-            title="Orchestration administrator handoff is incomplete",
-            extra={"planHash": state.plan_hash, "adminOperations": admin_ids},
-        )
     if operation_id in admin_ids:
         raise _guard_problem(
             guard_module.GuardError(
@@ -2227,125 +2638,164 @@ async def execute_cluster_operation(
         cluster=cluster,
         actor_user_id=owner_for_create(principal),
     )
+    _ensure_cluster_idle(cluster.id)
+    _busy_clusters.add(cluster.id)
+    recovered_acquired = False
     try:
-        token, acquired = guard_module.begin_user_operation(
-            cluster.id,
-            plan_hash=plan_hash,
-            execution_token=execution_token,
-        )
-    except guard_module.GuardError as error:
-        raise _guard_problem(error) from error
-    except execution.ExecutionInProgress as error:
-        raise ClusterOverviewError(
-            str(error),
-            status_code=409,
-            code="execution_in_progress",
-            title="Execution in progress",
-        ) from error
-    if not acquired and not execution.refresh(cluster.id, token):
-        raise ClusterOverviewError(
-            "The execution token is stale or no longer owns the run",
-            status_code=409,
-            code="execution_token_invalid",
-            title="Execution token invalid",
-        )
-    try:
-        async with _execution_heartbeat(cluster.id, token):
-            await execution.execute_user_operation(
+        if admin_ids and not execution_token:
+            if not (report.marker or {}).get("verified"):
+                raise ClusterOverviewError(
+                    "The Orchestration administrator handoff must be verified before user operations",
+                    status_code=409,
+                    code="admin_handoff_incomplete",
+                    title="Orchestration administrator handoff is incomplete",
+                    extra={"planHash": state.plan_hash, "adminOperations": admin_ids},
+                )
+            # Every admin operation is already recorded admin_done and the marker is
+            # verified. The browser may have lost the run token (for example after a
+            # reload) even though the permission report is now `ready`. Recover the
+            # live run or acquire a new one and restore the admin_done ledger,
+            # without requiring the user to verify again.
+            execution_token, recovered_acquired = _recover_completed_admin_token(cluster.id, execution, admin_ids)
+        try:
+            token, acquired = guard_module.begin_user_operation(
                 cluster.id,
-                operation,
-                secret_values=values,
+                plan_hash=plan_hash,
+                execution_token=execution_token,
             )
-    except execution.OperationPermissionError as error:
-        if operation.user_owned_secrets:
-            execution.mark_operation(cluster.id, token, operation_id, "failed")
+        except guard_module.GuardError as error:
+            if recovered_acquired and execution_token:
+                execution.release(cluster.id, execution_token)
+            raise _guard_problem(error) from error
+        except execution.ExecutionInProgress as error:
+            if recovered_acquired and execution_token:
+                execution.release(cluster.id, execution_token)
+            raise ClusterOverviewError(
+                str(error),
+                status_code=409,
+                code="execution_in_progress",
+                title="Execution in progress",
+            ) from error
+        if not acquired and not execution.refresh(cluster.id, token):
+            if recovered_acquired:
+                execution.release(cluster.id, token)
+            raise ClusterOverviewError(
+                "The execution token is stale or no longer owns the run",
+                status_code=409,
+                code="execution_token_invalid",
+                title="Execution token invalid",
+            )
+        try:
+            async with _execution_heartbeat(cluster.id, token):
+                detections = None
+                record_component_installed = True
+                component_key = getattr(operation, "component_key", None)
+                if component_key:
+                    decision = await _run_component_decision(cluster, state, token, str(component_key))
+                    detections = {str(component_key): decision}
+                    record_component_installed = (
+                        _component_group_last_operation_id(operations, str(component_key)) == operation.id
+                    )
+                await execution.execute_user_operation(
+                    cluster.id,
+                    operation,
+                    secret_values=values,
+                    detections=detections,
+                    record_component_installed=record_component_installed,
+                )
+        except execution.OperationPermissionError as error:
+            if operation.user_owned_secrets:
+                execution.mark_operation(cluster.id, token, operation_id, "failed")
+                clear_capability_cache()
+                missing = _operation_missing_rules(operation)
+                return problem(
+                    409,
+                    "Operation blocked",
+                    "This operation needs user-owned secret access; fix the user's permissions before retrying",
+                    "operation_blocked",
+                    extra={
+                        "operationId": operation_id,
+                        "planHash": state.plan_hash,
+                        "blockedOperations": [{"id": operation_id, "executor": "user", "missing": missing}],
+                        "missing": missing,
+                    },
+                    headers={"X-Lens-Execution-Token": token},
+                )
+            execution.mark_operation(cluster.id, token, operation_id, "failed_permission")
             clear_capability_cache()
-            missing = _operation_missing_rules(operation)
+            try:
+                _ops, fresh = await _evaluate_plan_operations(cluster, state, use_cache=False)
+                fresh_admin_ids = tuple(entry["id"] for entry in fresh.admin_operations)
+                fresh_blocked_ids = tuple(entry["id"] for entry in fresh.blocked_operations)
+            except Exception:  # noqa: BLE001 - the permission error is still the primary response
+                fresh_admin_ids = ()
+                fresh_blocked_ids = ()
+            admin_ids, _reclassified, _completed_ids = _effective_admin_operation_ids(
+                cluster.id,
+                list(operations),
+                current_admin_ids=fresh_admin_ids,
+                extra_admin_ids=(operation_id,),
+                blocked_ids=fresh_blocked_ids,
+            )
             return problem(
-                409,
-                "Operation blocked",
-                "This operation needs user-owned secret access; fix the user's permissions before retrying",
-                "operation_blocked",
+                403,
+                "Kubernetes permission denied",
+                error.message,
+                "kubernetes_permission_denied",
                 extra={
                     "operationId": operation_id,
+                    "adminOperations": admin_ids,
                     "planHash": state.plan_hash,
-                    "blockedOperations": [{"id": operation_id, "executor": "user", "missing": missing}],
-                    "missing": missing,
+                    "remediation": {
+                        "path": f"/api/cluster/clusters/{cluster.id}/permission-remediation",
+                    },
                 },
                 headers={"X-Lens-Execution-Token": token},
             )
-        execution.mark_operation(cluster.id, token, operation_id, "failed_permission")
-        clear_capability_cache()
-        try:
-            _ops, fresh = await _evaluate_plan_operations(cluster, state, use_cache=False)
-            fresh_admin_ids = tuple(entry["id"] for entry in fresh.admin_operations)
-            fresh_blocked_ids = tuple(entry["id"] for entry in fresh.blocked_operations)
-        except Exception:  # noqa: BLE001 - the permission error is still the primary response
-            fresh_admin_ids = ()
-            fresh_blocked_ids = ()
-        admin_ids, _reclassified, _completed_ids = _effective_admin_operation_ids(
-            cluster.id,
-            list(operations),
-            current_admin_ids=fresh_admin_ids,
-            extra_admin_ids=(operation_id,),
-            blocked_ids=fresh_blocked_ids,
-        )
-        return problem(
-            403,
-            "Kubernetes permission denied",
-            error.message,
-            "kubernetes_permission_denied",
-            extra={
-                "operationId": operation_id,
-                "adminOperations": admin_ids,
-                "planHash": state.plan_hash,
-                "remediation": {
-                    "path": f"/api/cluster/clusters/{cluster.id}/permission-remediation",
-                },
-            },
-            headers={"X-Lens-Execution-Token": token},
-        )
-    except execution.OperationUnauthorizedError as error:
-        execution.mark_operation(cluster.id, token, operation_id, "failed")
-        execution.release(cluster.id, token)
-        raise ClusterOverviewError(
-            error.message,
-            status_code=401,
-            code="kubeconfig_unauthorized",
-            title="Kubeconfig unauthorized",
-        ) from error
-    except execution.OperationExecutionError as error:
-        execution.mark_operation(cluster.id, token, operation_id, "failed")
-        if acquired:
+        except execution.OperationUnauthorizedError as error:
+            execution.mark_operation(cluster.id, token, operation_id, "failed")
             execution.release(cluster.id, token)
-        raise ClusterOverviewError(
-            error.message,
-            status_code=error.status_code,
-            code=error.code,
-            title="Operation failed",
-            extra={"operationId": operation_id},
-        ) from error
-    except Exception:
-        if acquired:
-            execution.release(cluster.id, token)
-        raise
-    if not execution.mark_operation(cluster.id, token, operation_id, "user_done"):
-        if acquired:
-            execution.release(cluster.id, token)
-        raise ClusterOverviewError(
-            "The execution token is no longer valid",
-            status_code=409,
-            code="execution_token_invalid",
-            title="Execution token invalid",
+            raise ClusterOverviewError(
+                error.message,
+                status_code=401,
+                code="kubeconfig_unauthorized",
+                title="Kubeconfig unauthorized",
+            ) from error
+        except execution.OperationExecutionError as error:
+            execution.mark_operation(cluster.id, token, operation_id, "failed")
+            if acquired or recovered_acquired:
+                execution.release(cluster.id, token)
+            raise ClusterOverviewError(
+                error.message,
+                status_code=error.status_code,
+                code=error.code,
+                title="Operation failed",
+                extra={"operationId": operation_id},
+            ) from error
+        except Exception:
+            if acquired or recovered_acquired:
+                execution.release(cluster.id, token)
+            raise
+        if not execution.mark_operation(cluster.id, token, operation_id, "user_done"):
+            if acquired or recovered_acquired:
+                execution.release(cluster.id, token)
+            raise ClusterOverviewError(
+                "The execution token is no longer valid",
+                status_code=409,
+                code="execution_token_invalid",
+                title="Execution token invalid",
+            )
+        if response is not None:
+            response.headers["X-Lens-Execution-Token"] = token
+        return OperationExecuteResponse(
+            operation_id=operation_id,
+            status="user_done",
+            token=token,
+            result={},
         )
-    if response is not None:
-        response.headers["X-Lens-Execution-Token"] = token
-    return OperationExecuteResponse(
-        operation_id=operation_id,
-        status="user_done",
-        token=token,
-        result={},
-    )
+
+    finally:
+        _busy_clusters.discard(cluster.id)
 
 
 @router.post(
@@ -2450,6 +2900,10 @@ async def complete_cluster_execution(
         pre_synced_new_volume = (
             pre_synced is not None and pre_synced.cluster_id == cluster.id and pre_synced.id not in existing_volume_ids
         )
+    try:
+        await _fresh_component_detections(cluster, state)
+    except Exception as error:  # noqa: BLE001 - detection is best effort before the lens ops
+        logger.warning("Component detection before completion failed for %s: %s", cluster.id, error)
     for operation in operations:
         if operation.executor != "lens" or recorded.get(operation.id) == "lens_done":
             continue
@@ -2551,6 +3005,7 @@ async def create_cluster(
     proxy: str | None = Form(default=None),
     llm_d_ref: str | None = Form(default=None, alias="llmDRef"),
     llm_d_lensmark_ref: str | None = Form(default=None, alias="llmDBenchmarkRef"),
+    lens_namespace: str | None = Form(default=None, alias="lensNamespace", max_length=63),
     gateway_provider: str | None = Form(default=None, alias="gatewayProvider"),
     gateway_public_url: str | None = Form(default=None, alias="gatewayPublicUrl"),
     gateway_port: int | None = Form(default=None, alias="gatewayPort"),
@@ -2592,6 +3047,7 @@ async def create_cluster(
         no_proxy=proxy_config.no_proxy,
         llm_d_ref=(llm_d_ref or "").strip() or None,
         llm_d_lensmark_ref=(llm_d_lensmark_ref or "").strip() or None,
+        lens_namespace=(lens_namespace or "").strip() or None,
         gateway_provider=(gateway_provider or "").strip() or None,
         gateway_public_url=(gateway_public_url or "").strip() or None,
         gateway_port=gateway_port,
@@ -2692,8 +3148,15 @@ async def update_cluster(
                 status_code=422,
                 code="invalid_vllm_image",
             ) from error
+    lens_namespace_changing = bool(
+        prior is not None
+        and payload.lens_namespace is not None
+        and payload.lens_namespace.strip() != (prior.lens_namespace or "")
+    )
     needs_execution_guard = bool(
-        prior is not None and prior.draft and (monitoring_updates is not None or vllm_image_supplied)
+        prior is not None
+        and prior.draft
+        and (monitoring_updates is not None or vllm_image_supplied or lens_namespace_changing)
     )
     stale_before = _execution_stale_before() if needs_execution_guard else None
     if needs_execution_guard and _execution_is_active(_execution().state(prior.id)):
@@ -2702,6 +3165,13 @@ async def update_cluster(
             status_code=409,
             code="execution_in_progress",
             title="Execution in progress",
+        )
+    if lens_namespace_changing and service.lens_namespace_is_immutable(prior):
+        raise ClusterOverviewError(
+            "The Lens namespace is fixed once the cluster is finalized or its plan starts executing",
+            status_code=409,
+            code="lens_namespace_immutable",
+            title="Lens namespace is immutable",
         )
     # An explicitly empty Lens address means "auto": fill in this host's
     # reachable IP. The authz port is added later from Lens' own serving port.
@@ -2740,6 +3210,7 @@ async def update_cluster(
         no_proxy=payload.proxy.no_proxy if payload.proxy is not None else None,
         llm_d_ref=payload.llm_d_ref,
         llm_d_lensmark_ref=payload.llm_d_lensmark_ref,
+        lens_namespace=payload.lens_namespace,
         gateway_provider=payload.gateway_provider,
         gateway_namespace=payload.gateway_namespace,
         gateway_name=payload.gateway_name,
@@ -2786,12 +3257,16 @@ async def update_cluster(
         except Exception as error:  # noqa: BLE001 - best effort; cluster PATCH stands
             logger.warning("post-patch member health probe failed for %s: %s", cluster_id, error)
     is_ready = await service.cluster_is_ready(cluster)
+    state = _guard().load_plan(cluster.id)
     return CreateClusterResponse(
         cluster=_record(
             cluster,
             ready=is_ready,
             kubeconfig_namespace=registry.cluster_kubeconfig_namespace(cluster.id),
-        )
+        ),
+        plan=_plan_payload(state.plan) if state is not None else None,
+        plan_hash=state.plan_hash if state is not None else None,
+        plan_version=state.plan_version if state is not None else None,
     )
 
 
@@ -2985,6 +3460,38 @@ def _require_cluster_delete_access(principal: Principal | None, cluster: registr
             raise ForbiddenError("permission denied")
 
 
+@router.get(
+    "/clusters/{cluster_id}/deletion-preview",
+    response_model=ClusterDeletionPreviewResponse,
+    summary="Preview the resources a cluster deletion would clean up.",
+    description=(
+        "Preview the resources a cluster deletion would clean up. Returns the deployments that option 1 would "
+        "clean, the lens namespace option 2 would delete, the CRDs Lens can prove it installed for option 3 with "
+        "candidates it leaves undeleted and why, the model services that lose this cluster's providers, and the "
+        "warnings for risky option combinations. CRD ownership uses persisted proofs plus a best-effort read of "
+        "Helm release metadata. All options default to false, matching the unchecked confirmation checkboxes."
+    ),
+    operation_id="preview_cluster_deletion",
+)
+async def preview_cluster_deletion(
+    cluster_id: str,
+    request: Request = None,
+    clean_deployments: Annotated[bool, Query(alias="cleanDeployments")] = False,
+    delete_lens_namespace: Annotated[bool, Query(alias="deleteLensNamespace")] = False,
+    delete_crds: Annotated[bool, Query(alias="deleteCrds")] = False,
+) -> ClusterDeletionPreviewResponse:
+    cluster = registry.require_cluster(cluster_id)
+    _require_cluster_delete_access(current_principal(request), cluster)
+    return ClusterDeletionPreviewResponse.model_validate(
+        await service.deletion_preview(
+            cluster,
+            clean_deployments=clean_deployments,
+            delete_lens_namespace=delete_lens_namespace,
+            delete_crds=delete_crds,
+        )
+    )
+
+
 @router.post(
     "/clusters/{cluster_id}/cleanup",
     status_code=204,
@@ -3052,18 +3559,19 @@ async def _run_cluster_cleanup(cluster_id: str, runner: ScopedCommandRunner | No
     status_code=204,
     summary="Delete a Lens-managed cluster record and clean up related state.",
     description=(
-        "Delete a Lens-managed cluster record and clean up related state. "
-        "Deletes permitted cluster-owned resources using the stored kubeconfig. "
-        "If Orchestration administrator-only resources (such as an isolated Gateway namespace or shared Gateway "
-        "object) cannot be deleted by the stored kubeconfig, returns 409 cluster_admin_cleanup_required with an "
-        "idempotent Orchestration administrator cleanup script and ConfigMap marker verification metadata; re-calling "
-        "DELETE after running the script verifies the marker or resource absence and removes the cluster record. "
-        "Returns 502 cluster_gateway_cleanup_failed with an offline cleanup script when the cluster is "
-        "unreachable or fails with a non-permission error. Pass confirmAdminCleanup=true only when Orchestration "
-        "administrator cleanup was completed out-of-band without a readable verification marker or when the cluster is "
-        "permanently unreachable (non-draft deployment and Storage volume guards remain enforced). Protected "
-        "system namespaces, lens-gateway, lens-monitoring, lens-storage, llm-d-bench-storage, existing-secret:* "
-        "Secrets, and shared/existing Gateway namespaces are never deleted wholesale."
+        "Delete a Lens-managed cluster record and clean up only the three independent options: "
+        "cleanDeployments cleans deployment resources in deployment pool namespaces (the namespaces, their RBAC and "
+        "markers are kept), deleteLensNamespace deletes the lens namespace and all components inside it, and "
+        "deleteCrds deletes only CRDs Lens can prove it installed. All options default to false. Deployment pool "
+        "namespaces lens-deploy-* are never deleted. If Orchestration administrator-only resources cannot be deleted "
+        "by the stored kubeconfig, returns 409 cluster_admin_cleanup_required with one idempotent administrator "
+        "script and ConfigMap marker verification metadata; re-calling DELETE with the same options after running "
+        "the script verifies the marker or resource absence and removes the cluster record. Returns 502 "
+        "cluster_gateway_cleanup_failed with an offline cleanup script when the cluster is unreachable or fails "
+        "with a non-permission error. Pass confirmAdminCleanup=true only when cleanup was completed out-of-band "
+        "without a readable verification marker or when the cluster is permanently unreachable (the Storage volume "
+        "guard remains enforced). Protected system namespaces, other Lens installations' Leases/resources, "
+        "existing-secret:* Secrets, and shared/existing namespaces are never touched."
     ),
     operation_id="delete_cluster",
 )
@@ -3080,6 +3588,33 @@ async def delete_cluster(
             ),
         ),
     ] = False,
+    clean_deployments: Annotated[
+        bool,
+        Query(
+            alias="cleanDeployments",
+            description=(
+                "Clean deployment resources in deployment pool namespaces. The namespaces, their authorization and "
+                "claim markers are kept; only resources this Lens instance owns are touched."
+            ),
+        ),
+    ] = False,
+    delete_lens_namespace: Annotated[
+        bool,
+        Query(
+            alias="deleteLensNamespace",
+            description="Delete the lens namespace and every component inside it.",
+        ),
+    ] = False,
+    delete_crds: Annotated[
+        bool,
+        Query(
+            alias="deleteCrds",
+            description=(
+                "Delete cluster-scoped CRDs Lens can prove it installed. CRDs that already existed at detection "
+                "time (skipped-existing) are never deleted."
+            ),
+        ),
+    ] = False,
 ) -> Response:
     cluster = registry.require_cluster(cluster_id)
     principal = current_principal(request)
@@ -3088,6 +3623,9 @@ async def delete_cluster(
         await service.delete_cluster(
             cluster_id,
             confirm_admin_cleanup=confirm_admin_cleanup,
+            clean_deployments=clean_deployments,
+            delete_lens_namespace=delete_lens_namespace,
+            delete_crds=delete_crds,
             actor_user_id=principal.user_id if principal is not None and principal.user_id != "system" else None,
             actor_username=principal.username if principal is not None else "",
         )

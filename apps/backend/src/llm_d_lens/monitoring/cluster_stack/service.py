@@ -737,7 +737,11 @@ async def _reconcile_managed_post_install(
     base_monitoring["autoDiscovered"] = sorted(auto_discovered)
 
     try:
-        monitoring_payload = normalize_monitoring_plan(base_monitoring).model_dump(mode="json", by_alias=True)
+        monitoring_payload = normalize_monitoring_plan(
+            base_monitoring,
+            cluster_id=cluster_id,
+            lens_namespace=getattr(cluster, "lens_namespace", None) if cluster is not None else None,
+        ).model_dump(mode="json", by_alias=True)
     except (ValueError, ValidationError):
         logger.warning("Refusing to persist invalid monitoring plan for cluster %s", cluster_id, exc_info=True)
         return None

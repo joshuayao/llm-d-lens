@@ -213,12 +213,15 @@ Gateway、IPP、EPP 的 **View logs** 打开实时日志抽屉，默认采用 **
 集群 **Gateway** 连接模型框，HTTPRoute 分支连接各部署框，组件保留各自的状态、
 帮助提示和操作。
 
-每个 Lens 集群注册使用稳定的独立命名空间，例如 `lens-gateway-dcea6ee0`。
-Gateway、IPP、鉴权和 HTTPRoute 资源位于其中，提供方部署保留自身命名空间。
-自定义前缀同样附加短 ID。升级时不自动迁移或删除旧的无后缀资源：
-安装独立 Gateway/IPP 并使用其发布地址；旧 Gateway 占用 NodePort 时应选择空闲端口，
-不要抢占另一套安装的端口。命名空间不能隔离共享 Lens 数据库和集群记录的后端，
-这些后端不能运行相互竞争的控制循环。
+每个 Lens 集群注册使用其统一 Lens 命名空间，例如 `lens-system-dcea6ee0`。
+Gateway provider、共享 Gateway、鉴权资源、IPP 和监控栈位于其中，HTTPRoute 和
+IPP model-map ConfigMap 也位于其中。部署提供方资源（InferencePool、EPP、model server）
+以及跨命名空间 ReferenceGrant 位于部署池命名空间（`lens-deploy-NN`）。
+
+旧的按组件命名空间中的资源不会自动迁移或删除。请使用统一 Lens 命名空间重新注册集群，
+并使用新发布的地址；旧 Gateway 占用 NodePort 时应选择空闲端口，不要抢占另一套安装的
+端口。命名空间不能隔离共享 Lens 数据库和集群记录的后端，这些后端不能运行相互竞争的
+控制循环。
 
 多个提供方从同一个 HTTPRoute 分支，百分比表示保存的配置比例而非实测流量。
 权重为 0 和离线提供方显示虚线与 0%。已有的零权重 InferencePool 没有 Gateway

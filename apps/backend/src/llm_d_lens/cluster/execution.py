@@ -12,6 +12,7 @@ from __future__ import annotations
 import asyncio
 import inspect
 import json
+import logging
 import os
 import re
 import time
@@ -87,6 +88,7 @@ __all__ = [
 
 #: A run whose heartbeat is older than this can be taken over.
 EXECUTION_STALE_SECONDS = 300
+logger = logging.getLogger(__name__)
 #: Long-running steps refresh the heartbeat at this interval.
 HEARTBEAT_SECONDS = 30
 
@@ -1023,6 +1025,70 @@ async def _ensure_cluster_schedulable_for_op(runner: Any, operation_id: str) -> 
         ) from error
 
 
+async def _ensure_gatewayclass_ownership(
+    runner: Any,
+    operation_id: str,
+    document: Mapping[str, Any],
+) -> None:
+    """Reuse an existing matching GatewayClass; create it only when absent.
+
+    A different controller on the same name is a blocking conflict: Lens must
+    never modify an administrator-owned GatewayClass.
+    """
+    import yaml  # noqa: PLC0415
+
+    metadata = document.get("metadata") or {}
+    name = str(metadata.get("name") or "")
+    expected = str((document.get("spec") or {}).get("controllerName") or "")
+    if not name or not expected:
+        raise OperationExecutionError(
+            f"operation {operation_id!r} has an invalid GatewayClass manifest",
+            status_code=400,
+            code="operation_invalid",
+            operation_id=operation_id,
+        )
+    existing = await _run_wait_command(
+        runner,
+        ["kubectl", "get", "gatewayclass", name, "-o", "json"],
+        operation_id=operation_id,
+        timeout=30,
+    )
+    if existing.returncode == 0:
+        try:
+            payload = json.loads(existing.stdout or "{}")
+        except json.JSONDecodeError as error:
+            raise OperationExecutionError(
+                f"could not read GatewayClass {name!r}: {error}",
+                status_code=502,
+                code="operation_failed",
+                operation_id=operation_id,
+            ) from error
+        actual = str((payload.get("spec") or {}).get("controllerName") or "")
+        if actual != expected:
+            raise OperationExecutionError(
+                f"GatewayClass {name!r} already exists with controller {actual!r}; Lens requires {expected!r}",
+                status_code=409,
+                code="gatewayclass_conflict",
+                operation_id=operation_id,
+            )
+        return
+    message = f"{existing.stderr or ''} {existing.stdout or ''}".lower()
+    if "not found" not in message and "notfound" not in message:
+        raise OperationExecutionError(
+            f"could not read GatewayClass {name!r}: {existing.stderr or existing.stdout}",
+            status_code=502,
+            code="operation_failed",
+            operation_id=operation_id,
+        )
+    await _run_operation_command(
+        runner,
+        ["kubectl", "apply", "-f", "-"],
+        operation_id=operation_id,
+        input=yaml.safe_dump(document, sort_keys=False),
+        timeout=60,
+    )
+
+
 async def _execute_operation_apply(
     cluster_id: str,
     operation: Any,
@@ -1152,6 +1218,7 @@ async def _execute_operation_apply(
             if apply.apply_options is not None and apply.apply_options.timeout_seconds > 0
             else None
         )
+        crds_before = await _list_crd_names(runner)
         await _run_operation_command(
             runner,
             _apply_args(apply, namespace=apply.namespace, field_manager=field_manager),
@@ -1159,6 +1226,13 @@ async def _execute_operation_apply(
             input=resolved.yaml,
             timeout=configured_timeout or 300,
         )
+        crds_after = await _list_crd_names(runner)
+        if crds_before is not None and crds_after is not None:
+            created = crds_after - crds_before
+            declared = _declared_crd_names(operation, resolved_yaml=resolved.yaml)
+            if declared:
+                created &= declared
+            _record_created_crds(cluster_id, operation, created)
         return
     if apply.kind != "manifests":
         raise OperationExecutionError(
@@ -1176,6 +1250,16 @@ async def _execute_operation_apply(
             code="operation_invalid",
             operation_id=operation.id,
         )
+    if operation.id == "gateway.manifests":
+        gatewayclass = next(
+            (document for document in documents if document.get("kind") == "GatewayClass"),
+            None,
+        )
+        if gatewayclass is not None:
+            await _ensure_gatewayclass_ownership(runner, operation.id, gatewayclass)
+            documents = [document for document in documents if document.get("kind") != "GatewayClass"]
+        if not documents:
+            return
     if apply.inject_proxy_env:
         _inject_proxy_env(documents, cluster_id)
     copy_data = None
@@ -1220,6 +1304,7 @@ async def _execute_operation_apply(
                 timeout=30,
             )
             if existing.returncode == 0:
+                _record_namespace_ownership(cluster_id, check_namespace, created_by_lens=False)
                 return
     apply_namespace = None if all(document.get("kind") == "Namespace" for document in documents) else apply.namespace
     if apply.apply_options is not None and apply.apply_options.delete_before_apply:
@@ -1237,6 +1322,117 @@ async def _execute_operation_apply(
         input=yaml_text,
         timeout=300,
     )
+    if apply.create_if_absent and check_namespace:
+        _record_namespace_ownership(cluster_id, check_namespace, created_by_lens=True)
+
+
+def _record_namespace_ownership(cluster_id: str, namespace: str, *, created_by_lens: bool) -> None:
+    """Persist whether Lens created a namespace, for deletion ownership proof."""
+    try:
+        from llm_d_lens.cluster.component_detection import merge_namespace_ownership  # noqa: PLC0415
+        from llm_d_lens.db.dao.cluster import ClusterDao  # noqa: PLC0415
+
+        entry = {
+            "createdByLens": bool(created_by_lens),
+            "source": "lens",
+            "updatedAt": datetime.now(UTC).isoformat(),
+        }
+        ClusterDao().mutate_component_detections(
+            cluster_id, lambda stored: merge_namespace_ownership(stored, {namespace: entry})
+        )
+    except Exception:  # noqa: BLE001 - ownership evidence is best effort
+        logger.warning("Could not record namespace ownership for %s", namespace, exc_info=True)
+
+
+def _record_component_installed(cluster_id: str, operation: Any, detected: Mapping[str, Any]) -> None:
+    """Persist the installed component location separately from the short-lived cache."""
+    key = getattr(operation, "component_key", None)
+    if not key:
+        return
+    try:
+        entry = {
+            "namespace": getattr(operation, "namespace", None) or detected.get("namespace"),
+            "version": detected.get("requiredVersion") or detected.get("version"),
+            "requiredVersion": detected.get("requiredVersion"),
+            "state": "installed",
+            "source": "lens",
+            "updatedAt": datetime.now(UTC).isoformat(),
+        }
+
+        def _record(stored: dict[str, Any]) -> dict[str, Any]:
+            authoritative = stored.get("authoritative")
+            authoritative = dict(authoritative) if isinstance(authoritative, Mapping) else {}
+            previous = authoritative.get(key) if isinstance(authoritative.get(key), Mapping) else {}
+            merged = {**previous, **entry}
+            if previous.get("crdsCreated"):
+                merged["crdsCreated"] = previous["crdsCreated"]
+            authoritative[key] = merged
+            updated = dict(stored)
+            updated["authoritative"] = authoritative
+            return updated
+
+        ClusterDao().mutate_component_detections(cluster_id, _record)
+    except Exception:  # noqa: BLE001 - recording a location must not fail the install
+        logger.warning("Could not record installed component %s", key, exc_info=True)
+
+
+async def _list_crd_names(runner: Any) -> set[str] | None:
+    """Current CRD names, or None when they cannot be read (never assume absence)."""
+    try:
+        result = await runner.run(["kubectl", "get", "crd", "-o", "name"], timeout=30)
+    except (FileNotFoundError, TimeoutError, OSError):
+        return None
+    if result.returncode != 0:
+        return None
+    return {
+        line.strip().removeprefix("customresourcedefinition.apiextensions.k8s.io/")
+        for line in (result.stdout or "").splitlines()
+        if line.strip()
+    }
+
+
+def _declared_crd_names(operation: Any, *, resolved_yaml: str | None = None) -> set[str]:
+    """CRD names an operation declares it will install, when the source is known."""
+    import yaml  # noqa: PLC0415
+
+    from llm_d_lens.cluster.gateway_crds import REQUIRED_CRDS  # noqa: PLC0415
+    from llm_d_lens.cluster.operations import LWS_CRDS  # noqa: PLC0415
+
+    operation_id = str(getattr(operation, "id", "") or "")
+    if operation_id in {"gateway.crds", "stack.crds"}:
+        return {name for names in REQUIRED_CRDS.values() for name in names}
+    if operation_id == "lws.crds":
+        return set(LWS_CRDS)
+    documents: list[Any] = []
+    if resolved_yaml is not None:
+        try:
+            documents = list(yaml.safe_load_all(resolved_yaml))
+        except yaml.YAMLError:
+            return set()
+    apply = getattr(operation, "apply", None)
+    if apply is not None and getattr(apply, "kind", None) == "manifests":
+        documents = list(getattr(apply, "manifests", ()) or ())
+    return {
+        str((document.get("metadata") or {}).get("name") or "")
+        for document in documents
+        if isinstance(document, Mapping) and document.get("kind") == "CustomResourceDefinition"
+    } - {""}
+
+
+def _record_created_crds(cluster_id: str, operation: Any, created: set[str]) -> None:
+    """Persist CRDs this Lens operation created without claiming the component is installed."""
+    if not created:
+        return
+    key = str(getattr(operation, "component_key", "") or f"crd.{operation.id}")
+    from llm_d_lens.cluster.component_detection import merge_created_crds  # noqa: PLC0415
+
+    def _record(stored: dict[str, Any]) -> dict[str, Any]:
+        return merge_created_crds(stored, {key: sorted(created)})
+
+    try:
+        ClusterDao().mutate_component_detections(cluster_id, _record)
+    except Exception:  # noqa: BLE001 - recording CRD ownership must not fail the install
+        logger.warning("Could not record created CRDs for %s", key, exc_info=True)
 
 
 async def execute_user_operation(
@@ -1245,9 +1441,38 @@ async def execute_user_operation(
     *,
     secret_values: dict[str, str] | None = None,
     runner: Any | None = None,
+    detections: Mapping[str, Mapping[str, Any]] | None = None,
+    record_component_installed: bool = True,
 ) -> None:
-    """Apply one user operation and wait for its readiness checks."""
+    """Apply one user operation and wait for its readiness checks.
+
+    A component detected before install (see ``component_detection``) is skipped
+    when it is healthy, and a version mismatch or unhealthy component is an
+    error. An absent component installs normally; an undeterminable component
+    requires a verified administrator marker instead of a blind install.
+    """
     active_runner = runner or _operation_runner(cluster_id)
+    component_key = getattr(operation, "component_key", None)
+    detected: Mapping[str, Any] = {}
+    if component_key and detections is not None:
+        detected = detections.get(component_key) or {}
+        state = str(detected.get("state") or "")
+        if state in {"running", "skipped-existing", "installed"}:
+            return
+        if state in {"", "unknown"}:
+            # Undeterminable components must never fall through to a blind install.
+            ledger = ClusterDao().get_execution_operations(cluster_id) or {}
+            if ledger.get(operation.id) == "admin_done":
+                return
+            raise OperationPermissionError(operation.id)
+        if state in {"version-mismatch", "version-unknown", "unhealthy"}:
+            detail = detected.get("detail") or state
+            raise OperationExecutionError(
+                str(detail),
+                status_code=409,
+                code="component_detection_failed",
+                operation_id=operation.id,
+            )
     nfd_coexistence = getattr(operation.apply, "nfd_coexistence", None)
     cached_nfd_state: NfdState | None = None
     skip_target = getattr(operation.apply, "skip_if_driver_ready", None)
@@ -1272,6 +1497,13 @@ async def execute_user_operation(
     should_invalidate_discovery = operation.apply.kind == "manifests_from_chart" or any(
         getattr(wait, "kind", None) == "crd-established" for wait in (operation.apply.wait or ())
     )
+    from llm_d_lens.cluster.component_detection import operation_installs_crds  # noqa: PLC0415
+
+    # manifests_from_chart snapshots only after the chart source resolved, so an
+    # unavailable source never causes a Kubernetes read before it fails.
+    installs_crds = operation_installs_crds(operation) and operation.apply.kind != "manifests_from_chart"
+    crds_before = await _list_crd_names(active_runner) if installs_crds else None
+    declared_crds = _declared_crd_names(operation) if installs_crds else set()
     values = dict(secret_values or {})
     try:
         await _execute_operation_apply(
@@ -1281,8 +1513,17 @@ async def execute_user_operation(
             secret_values=values,
             nfd_state=cached_nfd_state,
         )
+        if installs_crds:
+            crds_after = await _list_crd_names(active_runner)
+            if crds_before is not None and crds_after is not None:
+                created = crds_after - crds_before
+                if declared_crds:
+                    created &= declared_crds
+                _record_created_crds(cluster_id, operation, created)
         for wait in operation.apply.wait:
             await _wait_for_operation(active_runner, operation, wait)
+        if component_key and record_component_installed:
+            _record_component_installed(cluster_id, operation, detected)
     finally:
         if should_invalidate_discovery:
             invalidator = (
@@ -1504,18 +1745,23 @@ async def execute_lens_operation(
                     svc_payload = {}
                 prom_port, graf_port = _extract_monitoring_service_ports(svc_payload)
 
-            nodes_result = await _run_wait_command(
-                active_runner,
-                ["kubectl", "get", "nodes", "-o", "json"],
-                operation_id=operation.id,
-                timeout=30,
-            )
-            if nodes_result.returncode == 0:
+            # Reading nodes is best effort: with the script-granted namespaced
+            # Role the edit identity may not have cluster-scoped node access.
+            try:
+                nodes_result = await active_runner.run(["kubectl", "get", "nodes", "-o", "json"], timeout=30)
+            except (FileNotFoundError, TimeoutError, OSError):
+                nodes_result = None
+            if isinstance(nodes_result, CommandResult) and nodes_result.returncode == 0:
                 try:
                     nodes_payload = json.loads(nodes_result.stdout or "{}")
                 except json.JSONDecodeError:
                     nodes_payload = {}
                 node_ip = registry.extract_url_host(_extract_node_ip(nodes_payload))
+            if node_ip is None:
+                try:
+                    node_ip = registry.kubeconfig_server_host(registry.read_kubeconfig(cluster_id))
+                except Exception:  # noqa: BLE001 - discovery host is best effort
+                    node_ip = None
 
             cluster = registry.get_cluster(cluster_id)
             if cluster is not None and (prom_port is not None or graf_port is not None or node_ip is not None):
@@ -1559,6 +1805,25 @@ async def execute_lens_operation(
                 code="monitoring_unhealthy",
                 operation_id=operation.id,
             )
+    elif action == "deployment-pool":
+        from llm_d_lens.deploy import namespace_pool  # noqa: PLC0415
+
+        try:
+            status = await namespace_pool.ensure_pool(cluster_id, runner=active_runner, include_script=True)
+        except namespace_pool.NamespacePoolError as error:
+            _raise_lens_error(
+                operation.id,
+                error,
+                fallback_message=f"deployment namespace pool initialization failed for cluster {cluster_id}",
+            )
+        except Exception as error:  # noqa: BLE001 - pool init is best effort; lazy allocation remains
+            logger.warning("Deployment namespace pool initialization for %s failed: %s", cluster_id, error)
+            return
+        if status.get("adminRequired") and status.get("adminScript"):
+            # The dedicated pool administrator script stays available from the
+            # pool status; creation does not fail because an administrator still
+            # has to authorize some namespaces.
+            logger.info("Deployment namespace pool for %s needs an administrator script", cluster_id)
     else:
         raise OperationExecutionError(
             f"unsupported Lens operation {action!r}",

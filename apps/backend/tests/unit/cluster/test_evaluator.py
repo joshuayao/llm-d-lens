@@ -268,7 +268,7 @@ async def test_model_cache_secret_reviews_use_the_source_and_job_namespaces():
     )
     allowed_coords = {
         ("shared-hf-token", "lens-gateway"),
-        (MODEL_CACHE_TOKEN_SECRET, f"lens-storage-{CLUSTER_ID}"),
+        (MODEL_CACHE_TOKEN_SECRET, f"lens-system-{CLUSTER_ID}"),
     }
     runner = FakeRunner(
         deny=lambda spec: (
@@ -303,7 +303,9 @@ async def test_installer_and_hf_secret_checks_use_their_own_namespaces():
     installer_secrets = [item for item in _secret_items(runner) if not _resource_attributes(item["spec"]).get("name")]
     hf_secrets = [item for item in _secret_items(runner) if _resource_attributes(item["spec"]).get("name")]
 
-    assert {_resource_attributes(item["spec"])["namespace"] for item in installer_secrets} == {"istio-system"}
+    assert {_resource_attributes(item["spec"])["namespace"] for item in installer_secrets} == {
+        f"lens-system-{CLUSTER_ID}"
+    }
     assert {_resource_attributes(item["spec"])["namespace"] for item in hf_secrets} == {"hf-space"}
 
 
@@ -352,9 +354,9 @@ async def test_overlapping_units_share_one_request_and_both_are_reported():
     # ``core.discovery`` probes every plan namespace and ``accelerator.nvidia``
     # probes the device-plugin namespace; the shared kube-system review is one
     # request attributed to both units.
-    assert ("get", "monitoring.coreos.com", "servicemonitors", "kube-system", "") in servicemonitor_keys
-    assert len([key for key in servicemonitor_keys if key[3] == "kube-system"]) == 1
-    assert set(unit_namespaces(plan)["core.discovery"]) >= {"lens-gateway", "kube-system"}
+    assert ("get", "monitoring.coreos.com", "servicemonitors", f"lens-system-{CLUSTER_ID}", "") in servicemonitor_keys
+    assert len([key for key in servicemonitor_keys if key[3] == f"lens-system-{CLUSTER_ID}"]) == 1
+    assert set(unit_namespaces(plan)["core.discovery"]) == {f"lens-system-{CLUSTER_ID}"}
 
     missing = _missing_units(report)
     assert set(missing) == {"core.discovery", "accelerator.nvidia"}
@@ -812,7 +814,7 @@ async def test_intel_dra_namespace_checks_are_bound_to_its_namespace():
         for item in call["items"]
         if "resourceAttributes" in item["spec"]
     }
-    assert "intel-gpu-resource-driver" in namespaces
+    assert f"lens-system-{CLUSTER_ID}" in namespaces
 
 
 @pytest.mark.asyncio
@@ -1209,82 +1211,6 @@ async def test_check_storage_pvc_namespaces_batches_verbs_and_enforces_egress(mo
         await check_storage_pvc_namespaces(CLUSTER_ID, ["lens-edit"], runner=FakeRunner(error=RuntimeError("boom")))
 
 
-@pytest.mark.asyncio
-async def test_custom_storage_namespace_targets_capabilities_and_non_admin_operation_split():
-    from llm_d_lens.cluster.capabilities import (
-        MODEL_CACHE_TOKEN_SECRET,
-        STORAGE_NAMESPACE,
-        STORAGE_NAMESPACE_PREFIX,
-        _model_cache_namespace_for_plan,
-        _storage_namespace_for_plan,
-        check_rules_for_plan,
-        unit_namespaces,
-    )
-    from llm_d_lens.cluster.evaluator import evaluate_operations
-    from llm_d_lens.cluster.operations import build_operations
-
-    assert STORAGE_NAMESPACE == "llm-d-bench-storage"
-    assert STORAGE_NAMESPACE_PREFIX == "lens-storage"
-
-    plan = _minimal_plan(
-        gateway={"provider": "gke", "namespace": "team-inference", "namespaceMode": "existing", "name": "gw"},
-        storage={
-            "kind": "local-disk",
-            "namespace": "team-inference",
-            "namespaceMode": "existing",
-            "hostPath": "/data/models",
-            "capacity": "50Gi",
-            "purposes": ["model-cache"],
-        },
-        hfTokenSecret={
-            "tokenSource": "create-secret",
-            "secretNamespace": "team-inference",
-            "secretNamespaceMode": "existing",
-        },
-        modelCache={"enabled": True, "repoId": "org/model", "revision": "main", "storageVolumeRef": "v"},
-    )
-    assert _model_cache_namespace_for_plan(plan) == "team-inference"
-    assert unit_namespaces(plan)["cache.job"] == ("team-inference",)
-    cache_secret_checks = {
-        (rule.verb, rule.namespace, rule.name)
-        for unit_id, rule in check_rules_for_plan(plan, ("cache.job",))
-        if unit_id == "cache.job" and rule.resource == "secrets"
-    }
-    assert (
-        "create",
-        "team-inference",
-        MODEL_CACHE_TOKEN_SECRET,
-    ) in cache_secret_checks
-
-    unnormalized_plan = plan.model_copy(update={"storage": plan.storage.model_copy(update={"namespace": None})})
-    assert _storage_namespace_for_plan(unnormalized_plan) == STORAGE_NAMESPACE_PREFIX
-    assert _model_cache_namespace_for_plan(unnormalized_plan) == STORAGE_NAMESPACE_PREFIX
-    assert any(
-        rule.resource == "secrets"
-        and rule.name == MODEL_CACHE_TOKEN_SECRET
-        and rule.namespace == STORAGE_NAMESPACE_PREFIX
-        for _unit, rule in check_rules_for_plan(unnormalized_plan, ("cache.job",))
-    )
-
-    operations = build_operations(plan, cluster_id=CLUSTER_ID)
-    runner = FakeRunner(
-        deny=lambda spec: (
-            _resource_attributes(spec).get("resource") in {"persistentvolumes", "nodes"}
-            or (_resource_attributes(spec).get("namespace", "") not in {"", "team-inference"})
-        ),
-    )
-    report = await evaluate_operations(CLUSTER_ID, operations, plan_hash="plan-hash", runner=runner)
-
-    admin_ids = {entry["id"] for entry in report.admin_operations}
-    user_ids = {entry["id"] for entry in report.user_operations}
-    lens_ids = {entry["id"] for entry in report.lens_operations}
-    assert "storage.namespace" not in admin_ids | user_ids | lens_ids
-    assert "storage.pv" in admin_ids
-    assert "storage.pvc" in user_ids
-    assert "model-cache.job" in lens_ids
-    assert report.blocked_operations == []
-
-
 def test_operation_report_plan_defaults_to_none():
     from datetime import UTC, datetime
 
@@ -1520,8 +1446,8 @@ async def test_monitoring_operations_admin_vs_user_dag_split_and_partial_rbac():
     # Must NOT raise OperationDependencyError because monitoring.accelerator.* does not depend on driver ops.
     partial_runner = FakeRunner(
         deny=lambda spec: (
-            _resource_attributes(spec).get("namespace") == f"lens-monitoring-{CLUSTER_ID}"
-            and _resource_attributes(spec).get("resource") == "configmaps"
+            _resource_attributes(spec).get("namespace") == f"lens-system-{CLUSTER_ID}"
+            and _resource_attributes(spec).get("resource") == "servicemonitors"
         )
     )
     partial_report = await evaluate_operations(
@@ -1531,7 +1457,6 @@ async def test_monitoring_operations_admin_vs_user_dag_split_and_partial_rbac():
         runner=partial_runner,
         use_cache=False,
     )
-    assert "accelerator.nvidia.plugin.0" in {op["id"] for op in partial_report.user_operations}
     assert {"monitoring.stack", "monitoring.accelerator.nvidia_gpu"} <= {
         op["id"] for op in partial_report.admin_operations
     }
@@ -2193,12 +2118,36 @@ def test_storage_operator_role_and_binding_manifests_and_rule_matcher():
         "namespace": "lens-storage-283db094",
         "labels": {"app.kubernetes.io/managed-by": "lens"},
     }
-    assert len(role["rules"]) == 2
+    actual_rules = {
+        (
+            tuple(rule["apiGroups"]),
+            tuple(rule["resources"]),
+            tuple(rule["verbs"]),
+            tuple(rule.get("resourceNames", ())),
+        )
+        for rule in role["rules"]
+    }
+    assert actual_rules == {
+        (("",), ("persistentvolumeclaims",), ("get", "list", "create", "patch", "delete"), ()),
+        (("",), ("pods",), ("get", "list"), ()),
+        (("",), ("pods/log",), ("get",), ()),
+        (("batch",), ("jobs",), ("get", "list", "create", "patch", "delete"), ()),
+        (("",), ("secrets",), ("create",), ()),
+        (("",), ("secrets",), ("get", "update", "patch"), ("llm-d-hf-token",)),
+    }
+    resources = {resource for rule in role["rules"] for resource in rule["resources"]}
+    assert resources.isdisjoint({"configmaps", "serviceaccounts", "events"})
+    for secret_rule in (rule for rule in role["rules"] if "secrets" in rule["resources"]):
+        assert secret_rule["verbs"].count("list") == 0
+        assert secret_rule["verbs"].count("watch") == 0
     assert _storage_operator_role_grants("", "pods", "log", "get") is True
     assert _storage_operator_role_grants("", "pods", "exec", "create") is False
     assert _storage_operator_role_grants("", "persistentvolumeclaims", "", "create") is True
     assert _storage_operator_role_grants("batch", "jobs", None, "delete") is True
-    assert _storage_operator_role_grants("", "secrets", "", "patch") is True
+    assert _storage_operator_role_grants("", "secrets", "", "patch", "llm-d-hf-token") is True
+    assert _storage_operator_role_grants("", "secrets", "", "patch") is False
+    assert _storage_operator_role_grants("", "secrets", "", "patch", "other-secret") is False
+    assert _storage_operator_role_grants("", "configmaps", None, "get") is False
     assert _storage_operator_role_grants("", "nodes", "", "get") is False
 
     for bad_ns in ("", "Bad-NS", "ns\n", "a" * 64):
@@ -2250,6 +2199,60 @@ def test_storage_operator_role_and_binding_manifests_and_rule_matcher():
             storage_operator_role_binding_manifest("lens-storage-283db094", bad_identity)
 
 
+def test_storage_operator_role_covers_the_model_cache_download_flow():
+    """Every Kubernetes call in model_cache/jobs.py is granted by the Role.
+
+    This is deliberately a hard-coded requirement list (not derived from the
+    Role) so a future Role edit that drops a verb fails here, not on a live
+    cluster.
+    """
+    from llm_d_lens.cluster.evaluator import storage_operator_role_manifest
+
+    role = storage_operator_role_manifest("team-lens")
+
+    def allowed(api_group: str, resource: str, subresource: str | None, verb: str, name: str | None) -> bool:
+        target = f"{resource}/{subresource}" if subresource else resource
+        for rule in role["rules"]:
+            if api_group not in rule["apiGroups"] or target not in rule["resources"] or verb not in rule["verbs"]:
+                continue
+            resource_names = rule.get("resourceNames")
+            if resource_names and name not in resource_names:
+                continue
+            return True
+        return False
+
+    required = [
+        # model_cache/jobs.py::_ensure_token_secret reads the source Secret and
+        # materializes the fixed llm-d-hf-token Secret.
+        ("", "secrets", None, "get", "llm-d-hf-token"),
+        ("", "secrets", None, "create", None),
+        ("", "secrets", None, "patch", "llm-d-hf-token"),
+        ("", "secrets", None, "update", "llm-d-hf-token"),
+        # _apply_job deletes, gets and applies Jobs.
+        ("batch", "jobs", None, "delete", None),
+        ("batch", "jobs", None, "get", None),
+        ("batch", "jobs", None, "create", None),
+        ("batch", "jobs", None, "patch", None),
+        # poll_progress/_await_scan_job list Jobs; tail_logs reads Pod logs.
+        ("batch", "jobs", None, "list", None),
+        ("", "pods", None, "get", None),
+        ("", "pods", None, "list", None),
+        ("", "pods", "log", "get", None),
+        # storage/service.py PVC/PV lifecycle in the lens namespace.
+        ("", "persistentvolumeclaims", None, "get", None),
+        ("", "persistentvolumeclaims", None, "list", None),
+        ("", "persistentvolumeclaims", None, "create", None),
+        ("", "persistentvolumeclaims", None, "patch", None),
+        ("", "persistentvolumeclaims", None, "delete", None),
+    ]
+    for requirement in required:
+        assert allowed(*requirement), requirement
+    # The storage Role must not grant read/list over every Secret.
+    assert allowed("", "secrets", None, "get", "hf-token-other") is False
+    assert allowed("", "secrets", None, "list", None) is False
+    assert allowed("", "secrets", None, "watch", None) is False
+
+
 @pytest.mark.asyncio
 async def test_check_storage_operator_permissions_batches_rules_and_enforces_egress(monkeypatch):
     from llm_d_lens.cluster.egress import EgressBlockedError
@@ -2258,7 +2261,7 @@ async def test_check_storage_operator_permissions_batches_rules_and_enforces_egr
     allow_runner = FakeRunner()
     assert await check_storage_operator_permissions(CLUSTER_ID, "lens-storage-283db094", runner=allow_runner) is True
     assert len(allow_runner.calls) == 1
-    assert len(allow_runner.calls[0]["items"]) == 21
+    assert len(allow_runner.calls[0]["items"]) == 17
 
     deny_pod_log = FakeRunner(
         deny=lambda spec: (
@@ -2420,140 +2423,33 @@ async def test_detect_kubeconfig_subject_covers_ssr_whoami_kubeconfig_cert_and_s
         await detect_kubeconfig_subject(CLUSTER_ID)
 
 
-@pytest.mark.asyncio
-async def test_evaluate_operations_defers_storage_rbac_pre_handoff_and_enforces_post_marker():
-    from llm_d_lens.cluster.evaluator import evaluate_operations
-    from llm_d_lens.cluster.operations import build_operations
+def test_namespace_operator_role_manifest_scopes_named_checks():
+    from llm_d_lens.cluster.capabilities import CheckRule
+    from llm_d_lens.cluster.evaluator import namespace_operator_role_manifest
 
-    storage_ns = f"lens-storage-{CLUSTER_ID}"
-    plan = _minimal_plan(
-        gateway={"provider": "gke", "namespace": "team-inference", "namespaceMode": "existing", "name": "gw"},
-        storage={
-            "kind": "local-disk",
-            "hostPath": "/data/models",
-            "capacity": "50Gi",
-            "purposes": ["model-cache"],
-        },
-        hfTokenSecret={
-            "tokenSource": "create-secret",
-            "secretNamespace": "team-inference",
-            "secretNamespaceMode": "existing",
-        },
-        modelCache={"enabled": True, "repoId": "org/model", "revision": "main", "storageVolumeRef": "v"},
-        handoff={"namespace": "team-inference"},
-    )
-    assert plan.storage.namespace == storage_ns
-    operations = build_operations(plan, cluster_id=CLUSTER_ID)
+    def check(verb: str, name: str | None = None) -> CheckRule:
+        return CheckRule(verb=verb, api_group="", resource="secrets", scope="namespace", name=name)
 
-    # 1. Pre-handoff (missing marker): storage_ns denials are deferred; status is admin_required (NOT blocked).
-    pre_runner = FakeRunner(
-        deny=lambda spec: _resource_attributes(spec).get("namespace", "") != "team-inference",
+    role = namespace_operator_role_manifest(
+        "lens-system-a",
+        [
+            check("get", "hf-token-1234"),
+            check("patch", "hf-token-1234"),
+            check("delete", "hf-token-1234"),
+            check("create", "hf-token-1234"),
+        ],
     )
-    pre_report = await evaluate_operations(
-        CLUSTER_ID,
-        operations,
-        plan_hash="hash-pre",
-        runner=pre_runner,
-    )
-    assert pre_report.status == "admin_required"
-    assert pre_report.blocked_operations == []
-    assert {"storage.namespace", "storage.pv", "storage.pvc"} <= {e["id"] for e in pre_report.admin_operations}
-    assert "model-cache.token-secret" in {e["id"] for e in pre_report.user_operations}
-    assert "model-cache.job" in {e["id"] for e in pre_report.lens_operations}
-    assert not any(
-        rule["operationId"] in {"model-cache.token-secret", "model-cache.job"} for rule in pre_report.missing
-    )
+    rules = {rule["verbs"][0]: rule for rule in role["rules"]}
+    assert rules["get"]["resourceNames"] == ["hf-token-1234"]
+    assert rules["patch"]["resourceNames"] == ["hf-token-1234"]
+    assert rules["delete"]["resourceNames"] == ["hf-token-1234"]
+    # create is named by the request itself and cannot use resourceNames.
+    assert "resourceNames" not in rules["create"]
 
-    # 2. External secret namespace denial stays blocked with only the external rule!
-    ext_plan = _minimal_plan(
-        gateway={"provider": "gke", "namespace": "team-inference", "namespaceMode": "existing", "name": "gw"},
-        storage={
-            "kind": "nfs",
-            "nfsServer": "nfs.example.test",
-            "nfsPath": "/exports/models",
-            "capacity": "50Gi",
-            "purposes": ["model-cache"],
-        },
-        hfTokenSecret={
-            "tokenSource": "existing-secret:locked-hf",
-            "secretNamespace": "locked-secrets",
-        },
-        modelCache={"enabled": True, "repoId": "org/model", "revision": "main", "storageVolumeRef": "v"},
+    mixed = namespace_operator_role_manifest(
+        "lens-system-a",
+        [check("get", "hf-token-1234"), check("get")],
     )
-    ext_ops = build_operations(ext_plan, cluster_id=CLUSTER_ID)
-    ext_report = await evaluate_operations(
-        CLUSTER_ID,
-        ext_ops,
-        plan_hash="hash-ext",
-        runner=pre_runner,
-    )
-    assert ext_report.status == "blocked"
-    blocked_by_id = {e["id"]: e for e in ext_report.blocked_operations}
-    assert "model-cache.token-secret" in blocked_by_id
-    assert "model-cache.job" not in blocked_by_id
-    assert "model-cache.job" in {e["id"] for e in ext_report.user_operations}
-    assert blocked_by_id["model-cache.token-secret"]["missing"] == [
-        {
-            "verb": "get",
-            "apiGroup": "",
-            "resource": "secrets",
-            "scope": "namespace",
-            "namespace": "locked-secrets",
-            "name": "locked-hf",
-        }
-    ]
-
-    # 3. Once marker["verified"] is True (e.g. unknown subject without RoleBinding), real SSAR blocks!
-    admin_op_ids = ",".join(e["id"] for e in pre_report.admin_operations)
-    verified_no_rbac_runner = MarkerRunner(
-        {"planHash": "hash-post", "status": "complete", "operations": admin_op_ids},
-        deny=lambda spec: _resource_attributes(spec).get("namespace", "") != "team-inference",
-    )
-    post_report = await evaluate_operations(
-        CLUSTER_ID,
-        operations,
-        plan_hash="hash-post",
-        handoff_namespace="team-inference",
-        runner=verified_no_rbac_runner,
-    )
-    assert post_report.marker["verified"] is True
-    assert post_report.status == "blocked"
-    assert {e["id"] for e in post_report.blocked_operations} == {"model-cache.token-secret", "model-cache.job"}
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("denied_group", "denied_resource", "denied_verb"),
-    [
-        ("apps", "deployments", "list"),
-        ("nfd.k8s-sigs.io", "nodefeaturerules", "create"),
-    ],
-)
-async def test_nvidia_driver_escalates_when_nfd_coexistence_permissions_are_denied(
-    denied_group: str,
-    denied_resource: str,
-    denied_verb: str,
-):
-    from llm_d_lens.cluster.evaluator import evaluate_operations
-    from llm_d_lens.cluster.operations import build_operations
-
-    plan = _minimal_plan(accelerators=[{"vendor": "nvidia", "mode": "plugin"}])
-    operations = build_operations(plan, cluster_id=CLUSTER_ID)
-    runner = FakeRunner(
-        deny=lambda spec: (
-            _resource_attributes(spec).get("group", "") == denied_group
-            and _resource_attributes(spec).get("resource", "") == denied_resource
-            and _resource_attributes(spec).get("verb", "") == denied_verb
-            and not _resource_attributes(spec).get("namespace")
-        )
-    )
-    report = await evaluate_operations(
-        CLUSTER_ID,
-        operations,
-        plan_hash="plan-hash-nfd-escalation",
-        runner=runner,
-        use_cache=False,
-    )
-    assert report.status == "admin_required"
-    assert "accelerator.nvidia.plugin.0" in {op["id"] for op in report.admin_operations}
-    assert "accelerator.nvidia.plugin.0" not in {op["id"] for op in report.user_operations}
+    mixed_rules = {rule["verbs"][0]: rule for rule in mixed["rules"]}
+    # An unnamed check for the same verb forces the broader (unscoped) grant.
+    assert "resourceNames" not in mixed_rules["get"]

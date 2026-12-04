@@ -19,7 +19,13 @@ import { cn } from '../../../shared/lib/cn';
 import { copyText } from '../../../shared/lib/clipboard';
 import { downloadBlob } from '../../../shared/lib/download';
 import { deploymentPlan, candidatePlan, overviewPlan, optimizationPlan, OPTIMIZATION_STATES } from '../model/deploymentPlan';
-import { candidateLabel, OPTIMIZATION_CONTROLS } from '../api/agenticDeploymentBackend';
+import {
+    candidateLabel,
+    generateDeploymentNamespacePoolScript,
+    namespacePoolHandoff,
+    OPTIMIZATION_CONTROLS,
+    verifyDeploymentNamespacePool,
+} from '../api/agenticDeploymentBackend';
 import { DeploymentPlanGraph } from './DeploymentPlanGraph';
 import DeploymentPlanScene from './DeploymentPlanScene';
 
@@ -346,6 +352,56 @@ function HandoffOperationRow({ entry, tone = 'danger', statusLabel, ariaLabel, r
  * Reusable Orchestration administrator script handoff for non-admin deployment creation
  * (mode="bootstrap") and two-phase deployment deletion (mode="cleanup").
  */
+/**
+ * Administrator handoff for the deployment namespace pool (initialization, grants or expansion).
+ * `handoff` comes from namespacePoolHandoff(); `onVerified` runs once the pool has an available namespace.
+ */
+export function NamespacePoolHandoff({ clusterId, handoff, onHandoffChange, onVerified, onDismiss, actionLabel = 'Verify pool & continue', busy = false }) {
+    const update = (patch) => onHandoffChange((prev) => (prev ? { ...prev, ...patch } : prev));
+    const generate = async (subjectOverride) => {
+        update({ generating: true, error: '' });
+        try {
+            const status = await generateDeploymentNamespacePoolScript(clusterId, subjectOverride);
+            update({ ...namespacePoolHandoff(status), generating: false, subjectOverride });
+        } catch (failure) {
+            update({ generating: false, error: failure.message || 'Could not generate the pool script.' });
+        }
+    };
+    const verify = async () => {
+        update({ verifying: true, error: '' });
+        try {
+            const status = await verifyDeploymentNamespacePool(clusterId);
+            if (!status?.verified) {
+                update({ verifying: false, error: 'No deployment namespace is available yet. Run the script, then verify again.' });
+                return;
+            }
+            update({ verifying: false });
+            await onVerified?.(status);
+        } catch (failure) {
+            update({ verifying: false, error: failure.message || 'Pool verification failed.' });
+        }
+    };
+    return <DeploymentPermissionHandoff
+        mode="bootstrap"
+        namespace={(handoff.namespaces || []).join(', ')}
+        script={handoff.script}
+        filename={handoff.filename}
+        instructions={handoff.instructions}
+        warnings={handoff.warnings}
+        error={handoff.error || handoff.message}
+        busy={busy}
+        identity={handoff.identity || (handoff.subjectRequired ? { kind: 'unknown', overrideRequired: true } : null)}
+        subjectOverride={handoff.subjectOverride || null}
+        onSubjectOverrideChange={(next) => update({ subjectOverride: next })}
+        onGenerateScript={generate}
+        generating={Boolean(handoff.generating)}
+        verifying={Boolean(handoff.verifying)}
+        onPrimaryAction={verify}
+        primaryActionLabel={actionLabel}
+        onDismiss={onDismiss}
+    />;
+}
+
 export function DeploymentPermissionHandoff({
     mode = 'bootstrap',
     report = null,

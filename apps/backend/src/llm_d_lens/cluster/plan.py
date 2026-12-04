@@ -45,6 +45,8 @@ from .registry import (
 __all__ = [
     "GATEWAY_PROVIDERS",
     "GATEWAY_SERVICE_TYPES",
+    "LENS_NAMESPACE_POOL_PREFIX",
+    "LENS_NAMESPACE_PREFIX",
     "MONITORING_MODES",
     "MONITORING_NAMESPACE",
     "MONITORING_NAMESPACE_PREFIX",
@@ -57,6 +59,7 @@ __all__ = [
     "HfTokenSecretPlan",
     "ModelCachePlan",
     "MonitoringPlan",
+    "PROTECTED_LENS_NAMESPACES",
     "PlanHashes",
     "PlanValidationError",
     "ProvisioningPlan",
@@ -64,25 +67,44 @@ __all__ = [
     "StackPlan",
     "StoragePlan",
     "canonical_plan_json",
+    "default_lens_namespace",
     "default_monitoring_namespace",
-    "default_storage_namespace",
     "effective_namespaces",
     "normalize_monitoring_plan",
     "normalize_plan",
     "plan_hash",
     "plan_hash16",
     "plan_hashes",
+    "validate_lens_namespace",
 ]
 
-PLAN_VERSION = 5
+PLAN_VERSION = 6
 MONITORING_NAMESPACE = DEFAULT_MONITORING_NAMESPACE
 #: Prefix used for cluster-scoped default monitoring namespaces (``lens-monitoring-<cluster_id>``).
 MONITORING_NAMESPACE_PREFIX = "lens-monitoring"
 
-#: Legacy fixed storage namespace retained for backward compatibility with
-#: unmigrated volume rows and default HF token secret coordinates.
+#: Prefix of the default unified Lens namespace (``lens-system-<short uuid>``).
+LENS_NAMESPACE_PREFIX = "lens-system"
+#: Reserved deployment namespace pool; the unified Lens namespace may not use it.
+LENS_NAMESPACE_POOL_PREFIX = "lens-deploy-"
+#: Cluster namespaces the unified Lens namespace may not take over.
+PROTECTED_LENS_NAMESPACES = frozenset(
+    {
+        "default",
+        "kube-system",
+        "kube-public",
+        "kube-node-lease",
+        "istio-system",
+        "envoy-gateway-system",
+        "envoy-ai-gateway-system",
+        "agentgateway-system",
+    }
+)
+
+#: Legacy fixed storage namespace retained only so cleanup protects unmigrated
+#: volume rows and old HF token secret coordinates.
 STORAGE_NAMESPACE = "llm-d-bench-storage"
-#: Prefix used for cluster-scoped default PVC namespaces (``lens-storage-<cluster_id>``).
+#: Legacy per-cluster PVC namespace prefix, retained only for cleanup protection.
 STORAGE_NAMESPACE_PREFIX = "lens-storage"
 #: The image pre-pull DaemonSet is hard-coded to this namespace (see
 #: ``cluster/images.py::IMAGES_NAMESPACE``); the plan must not disagree.
@@ -112,17 +134,21 @@ def default_monitoring_namespace(cluster_id: str | None = None) -> str:
     return f"{MONITORING_NAMESPACE_PREFIX}-{cleaned}"
 
 
-def default_storage_namespace(cluster_id: str | None = None) -> str:
-    """Return the default PVC namespace ``lens-storage-<cluster_id>`` (or ``lens-storage`` when empty)."""
+def default_lens_namespace(cluster_id: str | None = None) -> str:
+    """Return the default unified Lens namespace ``lens-system-<short uuid>``.
+
+    Every namespaced Lens component installs in this namespace. The wizard lets
+    the user edit it; this is only the default for a new draft cluster.
+    """
     raw = (cluster_id or "").strip().lower()
     if not raw:
-        return STORAGE_NAMESPACE_PREFIX
+        return LENS_NAMESPACE_PREFIX
     cleaned = re.sub(r"[^a-z0-9-]+", "-", raw).strip("-")
-    max_suffix = 63 - len(STORAGE_NAMESPACE_PREFIX) - 1
+    max_suffix = 63 - len(LENS_NAMESPACE_PREFIX) - 1
     cleaned = cleaned[:max_suffix].rstrip("-")
     if not cleaned:
-        return STORAGE_NAMESPACE_PREFIX
-    return f"{STORAGE_NAMESPACE_PREFIX}-{cleaned}"
+        return LENS_NAMESPACE_PREFIX
+    return f"{LENS_NAMESPACE_PREFIX}-{cleaned}"
 
 
 class PlanValidationError(ValueError):
@@ -279,6 +305,10 @@ class MonitoringPlan(StrictModel):
 
 
 class ProvisioningPlan(StrictModel):
+    #: One namespace that holds every namespaced Lens component for this cluster.
+    #: Empty means the default ``lens-system-<short uuid>``. The wizard asks for
+    #: it once; the component namespaces below always resolve to it.
+    lens_namespace: str = Field(default="", alias="lensNamespace")
     gateway: GatewayPlan = Field(default_factory=GatewayPlan)
     accelerators: list[AcceleratorPlan] = Field(default_factory=list)
     storage: StoragePlan = Field(default_factory=StoragePlan)
@@ -341,6 +371,28 @@ def _required_subdomain(value: str | None, field: str) -> str:
     return _validate_dns1123_subdomain(_required_exact(value, field), field)
 
 
+def validate_lens_namespace(
+    value: str | None,
+    *,
+    field: str = "lensNamespace",
+    kubeconfig_namespace: str | None = None,
+) -> str:
+    """Validate the one user-chosen Lens namespace.
+
+    It must be a DNS-1123 label, must not take over a protected cluster
+    namespace, and must not use the reserved ``lens-deploy-NN`` pool. The
+    kubeconfig's own namespace is allowed even when it is protected because it
+    is already used by the identity and is handled by the non-deletable logic.
+    """
+    namespace = _required_name(value, field)
+    allowed = (kubeconfig_namespace or "").strip()
+    if namespace in PROTECTED_LENS_NAMESPACES and namespace != allowed:
+        raise PlanValidationError(f"{field} must not use a protected cluster namespace")
+    if namespace.startswith(LENS_NAMESPACE_POOL_PREFIX):
+        raise PlanValidationError(f"{field} must not use the reserved {LENS_NAMESPACE_POOL_PREFIX}* pool")
+    return namespace
+
+
 def _validate_dns1123_label(value: str, field: str) -> str:
     """Reject anything that is not a Kubernetes DNS-1123 label (incl. newlines)."""
     if len(value) > 63 or not DNS1123_LABEL.fullmatch(value):
@@ -376,11 +428,13 @@ def _validate_capacity(value: str | None) -> str:
     return capacity
 
 
-def _normalize_gateway(gateway: GatewayPlan) -> GatewayPlan:
+def _normalize_gateway(gateway: GatewayPlan, *, lens_namespace: str) -> GatewayPlan:
     provider = _required(gateway.provider, "gateway.provider")
     if provider not in GATEWAY_PROVIDERS:
         raise PlanValidationError(f"unknown gateway provider {provider!r}")
-    namespace = _required_name(gateway.namespace, "gateway.namespace")
+    # Every namespaced Lens component, including the shared Gateway and ext_authz,
+    # installs in the cluster's one lens namespace.
+    namespace = lens_namespace
     name = _required_subdomain(gateway.name, "gateway.name")
     if gateway.port is not None and not 30000 <= gateway.port <= 32767:
         raise PlanValidationError("gateway.port must be between 30000 and 32767")
@@ -388,6 +442,7 @@ def _normalize_gateway(gateway: GatewayPlan) -> GatewayPlan:
         update={
             "provider": provider,
             "namespace": namespace,
+            "namespace_mode": "create" if lens_namespace else gateway.namespace_mode,
             "name": name,
             "public_url": _optional(gateway.public_url),
             "authz_host": _optional(gateway.authz_host),
@@ -461,7 +516,7 @@ def _normalize_accelerator(accelerator: AcceleratorPlan) -> AcceleratorPlan:
     )
 
 
-def _normalize_storage(storage: StoragePlan, *, cluster_id: str) -> StoragePlan:
+def _normalize_storage(storage: StoragePlan, *, cluster_id: str, lens_namespace: str) -> StoragePlan:
     volume_id = _exact_optional(storage.volume_id, "storage.volumeId")
     if volume_id is None and cluster_id:
         volume_id = f"storage-{cluster_id}"
@@ -503,7 +558,7 @@ def _normalize_storage(storage: StoragePlan, *, cluster_id: str) -> StoragePlan:
 
     namespace_mode = storage.namespace_mode
     if storage.kind == "dynamic-pvc":
-        namespace = _required_name(storage.namespace, "storage.namespace")
+        namespace = lens_namespace
         storage_class = _required_exact(storage.storage_class, "storage.storageClass")
         if storage.host_path or storage.nfs_server or storage.nfs_path:
             raise PlanValidationError("dynamic-pvc storage does not accept hostPath, nfsServer or nfsPath")
@@ -517,12 +572,8 @@ def _normalize_storage(storage: StoragePlan, *, cluster_id: str) -> StoragePlan:
         if "model-cache" in purposes:
             raise PlanValidationError("model-cache purpose cannot use dynamic-pvc storage")
     else:
-        if storage.namespace is None or storage.namespace == "":
-            namespace = default_storage_namespace(cluster_id)
-            if "namespace_mode" not in storage.model_fields_set:
-                namespace_mode = "create"
-        else:
-            namespace = _required_name(storage.namespace, "storage.namespace")
+        namespace = lens_namespace
+        namespace_mode = "create"
         storage_class = _optional(storage.storage_class)
         host_path = _exact_optional(storage.host_path, "storage.hostPath")
         nfs_server = _exact_optional(storage.nfs_server, "storage.nfsServer")
@@ -563,7 +614,7 @@ def _normalize_storage(storage: StoragePlan, *, cluster_id: str) -> StoragePlan:
     )
 
 
-def _normalize_hf_token_secret(secret: HfTokenSecretPlan, *, cluster_id: str) -> HfTokenSecretPlan:
+def _normalize_hf_token_secret(secret: HfTokenSecretPlan, *, cluster_id: str, lens_namespace: str) -> HfTokenSecretPlan:
     token_source = _required_exact(secret.token_source, "hfTokenSecret.tokenSource")
     secret_name = _exact_optional(secret.secret_name, "hfTokenSecret.secretName")
 
@@ -584,10 +635,16 @@ def _normalize_hf_token_secret(secret: HfTokenSecretPlan, *, cluster_id: str) ->
         raise PlanValidationError("hfTokenSecret.tokenSource must be 'create-secret' or 'existing-secret:<name>'")
 
     secret_name = _required_subdomain(secret_name, "hfTokenSecret.secretName")
-    secret_namespace = _required_name(secret.secret_namespace, "hfTokenSecret.secretNamespace")
-    # An existing Secret implies its namespace already exists; Lens has no
-    # reason to create (or relabel) it from this plan.
-    secret_namespace_mode = "existing" if token_source.startswith("existing-secret:") else secret.secret_namespace_mode
+    # Lens creates its own token Secret in the lens namespace. An existing
+    # externally managed Secret keeps an explicitly supplied namespace.
+    secret_namespace = lens_namespace
+    if token_source.startswith("existing-secret:"):
+        explicit_namespace = _exact_optional(secret.secret_namespace, "hfTokenSecret.secretNamespace")
+        if explicit_namespace:
+            secret_namespace = _required_name(explicit_namespace, "hfTokenSecret.secretNamespace")
+        secret_namespace_mode = "existing"  # noqa: S105 - namespace mode value
+    else:
+        secret_namespace_mode = "create"  # noqa: S105 - namespace mode value
     return secret.model_copy(
         update={
             "token_source": token_source,
@@ -648,7 +705,7 @@ def _normalize_model_cache(
     )
 
 
-def _normalize_stack(stack: StackPlan) -> StackPlan:
+def _normalize_stack(stack: StackPlan, *, lens_namespace: str) -> StackPlan:
     try:
         vllm_image = validate_container_image_ref(stack.vllm_image, field="stack.vllmImage")
     except ValueError as exc:
@@ -663,19 +720,9 @@ def _normalize_stack(stack: StackPlan) -> StackPlan:
         if image not in images:
             images.append(image)
     images_namespace = _exact_optional(stack.images_namespace, "stack.imagesNamespace")
-    if stack.image_prepull_enabled or images:
-        if images_namespace is None:
-            images_namespace = IMAGES_NAMESPACE
-        elif images_namespace != IMAGES_NAMESPACE:
-            # The execution side (cluster/images.py) is hard-coded to this
-            # namespace; accepting another value would make plan and execution
-            # disagree about the namespace to check.
-            raise PlanValidationError(f"stack.imagesNamespace must be {IMAGES_NAMESPACE!r}")
-        images_namespace = _required_name(images_namespace, "stack.imagesNamespace")
-    elif images_namespace is not None:
-        images_namespace = _required_name(images_namespace, "stack.imagesNamespace")
-        if images_namespace != IMAGES_NAMESPACE:
-            raise PlanValidationError(f"stack.imagesNamespace must be {IMAGES_NAMESPACE!r}")
+    # The pre-pull DaemonSet installs in the cluster's one lens namespace.
+    if stack.image_prepull_enabled or images or images_namespace is not None:
+        images_namespace = lens_namespace
     return stack.model_copy(
         update={
             "router_version": _optional(stack.router_version),
@@ -699,12 +746,20 @@ def normalize_monitoring_plan(
     monitoring: MonitoringPlan | Mapping[str, Any] | None,
     *,
     cluster_id: str = "",
+    lens_namespace: str | None = None,
 ) -> MonitoringPlan:
-    """Validate and normalize monitoring configuration against URL/NodePort/host rules."""
+    """Validate and normalize monitoring configuration against URL/NodePort/host rules.
+
+    When ``lens_namespace`` is supplied the monitoring stack is always installed
+    there as a Lens-managed stack; an existing Prometheus is never reused.
+    """
     if monitoring is None:
-        if (cluster_id or "").strip():
-            return MonitoringPlan(namespace=default_monitoring_namespace(cluster_id))
-        return MonitoringPlan(namespace=MONITORING_NAMESPACE)
+        namespace = (
+            _required_name(lens_namespace, "monitoring.namespace")
+            if lens_namespace is not None
+            else default_lens_namespace(cluster_id)
+        )
+        return MonitoringPlan(namespace=namespace)
     try:
         parsed = monitoring if isinstance(monitoring, MonitoringPlan) else MonitoringPlan.model_validate(monitoring)
     except ValidationError as exc:
@@ -713,10 +768,13 @@ def normalize_monitoring_plan(
     if parsed.enabled is False:
         raise PlanValidationError("monitoring.enabled must be true")
 
-    if not parsed.namespace.strip() or "namespace" not in parsed.model_fields_set:
-        namespace = default_monitoring_namespace(cluster_id) if (cluster_id or "").strip() else MONITORING_NAMESPACE
+    if lens_namespace is not None:
+        namespace = _required_name(lens_namespace, "monitoring.namespace")
     else:
-        namespace = _required_name(parsed.namespace, "monitoring.namespace")
+        namespace = default_lens_namespace(cluster_id)
+    # The monitoring stack always installs into the lens namespace as a
+    # Lens-managed stack; an existing Prometheus is never reused.
+    mode = "managed"
 
     try:
         prometheus_url = validate_monitoring_http_url(parsed.prometheus_url, field="monitoring.prometheusUrl")
@@ -768,6 +826,7 @@ def normalize_monitoring_plan(
     return parsed.model_copy(
         update={
             "namespace": namespace,
+            "mode": mode,
             "prometheus_url": prometheus_url,
             "grafana_url": grafana_url,
             "host": host,
@@ -780,6 +839,7 @@ def normalize_plan(
     plan: ProvisioningPlan | Mapping[str, Any],
     *,
     cluster_id: str = "",
+    kubeconfig_namespace: str | None = None,
 ) -> ProvisioningPlan:
     """Validate and normalize a plan against the execution contracts.
 
@@ -795,9 +855,18 @@ def normalize_plan(
 
     accelerators = [_normalize_accelerator(item) for item in parsed.accelerators]
     accelerators.sort(key=lambda item: (item.vendor, item.mode, item.model or ""))
-    storage = _normalize_storage(parsed.storage, cluster_id=cluster_id)
-    gateway = _normalize_gateway(parsed.gateway)
-    monitoring = normalize_monitoring_plan(parsed.monitoring, cluster_id=cluster_id)
+    lens_namespace = (
+        validate_lens_namespace(
+            parsed.lens_namespace,
+            field="lensNamespace",
+            kubeconfig_namespace=kubeconfig_namespace,
+        )
+        if "lens_namespace" in parsed.model_fields_set
+        else default_lens_namespace(cluster_id)
+    )
+    storage = _normalize_storage(parsed.storage, cluster_id=cluster_id, lens_namespace=lens_namespace)
+    gateway = _normalize_gateway(parsed.gateway, lens_namespace=lens_namespace)
+    monitoring = normalize_monitoring_plan(parsed.monitoring, cluster_id=cluster_id, lens_namespace=lens_namespace)
     if monitoring.mode == "managed" and gateway.port is not None:
         if monitoring.prometheus_node_port == gateway.port:
             raise PlanValidationError("monitoring.prometheusNodePort must not collide with gateway.port")
@@ -805,12 +874,17 @@ def normalize_plan(
             raise PlanValidationError("monitoring.grafanaNodePort must not collide with gateway.port")
     return parsed.model_copy(
         update={
+            "lens_namespace": lens_namespace,
             "gateway": gateway,
             "accelerators": accelerators,
             "storage": storage,
-            "hf_token_secret": _normalize_hf_token_secret(parsed.hf_token_secret, cluster_id=cluster_id),
+            "hf_token_secret": _normalize_hf_token_secret(
+                parsed.hf_token_secret,
+                cluster_id=cluster_id,
+                lens_namespace=lens_namespace,
+            ),
             "model_cache": _normalize_model_cache(parsed.model_cache, storage=storage, cluster_id=cluster_id),
-            "stack": _normalize_stack(parsed.stack),
+            "stack": _normalize_stack(parsed.stack, lens_namespace=lens_namespace),
             "handoff": _normalize_handoff(parsed.handoff),
             "monitoring": monitoring,
             "plan_version": PLAN_VERSION,
@@ -858,6 +932,8 @@ def effective_namespaces(plan: ProvisioningPlan) -> dict[str, str]:
     """
 
     entries: dict[str, str] = {}
+    if plan.lens_namespace:
+        entries["lens"] = plan.lens_namespace
     if plan.gateway.namespace:
         entries["gateway"] = plan.gateway.namespace
     if plan.storage.kind != "none" and plan.storage.namespace:
@@ -869,7 +945,7 @@ def effective_namespaces(plan: ProvisioningPlan) -> dict[str, str]:
     if plan.model_cache.enabled:
         # Model-cache Jobs run in the storage volume's namespace
         # (``model_cache/jobs.py::_pvc_namespace``).
-        entries["model_cache"] = plan.storage.namespace or STORAGE_NAMESPACE_PREFIX
+        entries["model_cache"] = plan.storage.namespace or plan.lens_namespace
     # Provider installers create their fixed system namespaces themselves; the
     # preflight and the plan-scoped RoleBindings must include them.
     for namespace in installer_namespaces_for_plan(plan):

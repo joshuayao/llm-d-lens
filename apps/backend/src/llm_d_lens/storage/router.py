@@ -50,6 +50,7 @@ from llm_d_lens.storage.service import (
     pvc_namespace,
     render_storage_cleanup_script,
     render_storage_create_script,
+    resolve_create_request_namespace,
     reusable_volume,
     storage_resource_statuses,
     verify_create_volume,
@@ -115,6 +116,10 @@ def _in_use_problem(execution_ids: list[str]):
 
 def _payload(volume: StorageVolume, *, nodes_added: list[str] | None = None) -> dict:
     payload = volume.api_payload(in_use_count=len(list_execution_refs(volume.id)))
+    # Resolved storage namespace: plan-based rows store it explicitly, while
+    # legacy rows (and requests without a namespace) resolve to the cluster's
+    # unified lens namespace.
+    payload["namespace"] = pvc_namespace(volume)
     payload["nodesAdded"] = nodes_added or []
     payload["modelCacheCount"] = len(list_model_cache_refs(volume.id))
     return payload
@@ -217,6 +222,7 @@ async def get_volume_resource_status(
 def _resolve_create_volume(
     request: StorageVolumeCreateRequest,
 ) -> tuple[StorageVolume | None, StorageVolume | None, object | None]:
+    request = resolve_create_request_namespace(request)
     requested_name = request.name.strip()
     name = requested_name or f"storage-{request.kind.value}"
     if request.volume_id:
@@ -331,7 +337,16 @@ async def preflight_storage_volume_create(
     warnings = list(warnings)
     can_manage_pvc = not any(rule.resource in ("persistentvolumeclaims", "namespaces") for rule in missing_permissions)
     can_run_jobs = not any(rule.resource in ("jobs", "pods") for rule in missing_permissions)
-    pv_only = volume.kind in (StorageVolumeKind.LOCAL_DISK, StorageVolumeKind.NFS) and can_manage_pvc and can_run_jobs
+    # If any namespaced storage-operator permission is missing (for example the
+    # model-cache token Secret), the full Role/RoleBinding script is required;
+    # a PV-only script would leave the user unable to run cache jobs.
+    can_manage_storage_rbac = not any(rule.scope == "namespace" for rule in missing_permissions)
+    pv_only = (
+        volume.kind in (StorageVolumeKind.LOCAL_DISK, StorageVolumeKind.NFS)
+        and can_manage_pvc
+        and can_run_jobs
+        and can_manage_storage_rbac
+    )
     if allowed:
         script = None
     else:

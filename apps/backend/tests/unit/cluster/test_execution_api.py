@@ -31,6 +31,8 @@ from llm_d_lens.model_service.gateway_contracts import GatewayOperation
 from llm_d_lens.model_service.gateway_ops import GatewayOpsService
 
 _ORIGINAL_EXECUTE_LENS_OPERATION = execution.execute_lens_operation
+_ORIGINAL_ENSURE_GATEWAYCLASS = execution._ensure_gatewayclass_ownership
+LENS_NAMESPACE = "lens-system-test"
 cluster_router = importlib.import_module("llm_d_lens.cluster.router")
 
 
@@ -40,7 +42,8 @@ def _cluster(name: str = "execution-api-cluster") -> registry.Cluster:
 
 def _plan_data(**overrides) -> dict:
     data = {
-        "gateway": {"provider": "gke", "namespace": "lens-gateway", "name": "lens-gateway"},
+        "lensNamespace": LENS_NAMESPACE,
+        "gateway": {"provider": "gke", "namespace": LENS_NAMESPACE, "name": "lens-gateway"},
         "accelerators": [],
         "storage": {"kind": "none"},
         "hfTokenSecret": {"tokenSource": "create-secret", "secretNamespace": "lens-gateway"},
@@ -151,6 +154,28 @@ def _noop_lens_operations(monkeypatch):
         return None
 
     monkeypatch.setattr(execution, "execute_lens_operation", noop)
+
+
+@pytest.fixture(autouse=True)
+def _stub_gatewayclass_ownership(monkeypatch):
+    async def noop(*_args, **_kwargs):
+        return None
+
+    monkeypatch.setattr(execution, "_ensure_gatewayclass_ownership", noop)
+
+
+@pytest.fixture(autouse=True)
+def _absent_component_detections(monkeypatch):
+    """Unit tests do not have a live cluster; treat components as not yet installed."""
+
+    class _AbsentDetections(dict):
+        def get(self, key, default=None):
+            return super().get(key, {"state": "absent"})
+
+    async def fake(_cluster, _state, **_kwargs):
+        return _AbsentDetections()
+
+    monkeypatch.setattr(cluster_router, "_fresh_component_detections", fake)
 
 
 @pytest.fixture(autouse=True)
@@ -432,7 +457,7 @@ def test_patch_never_finalizes_and_complete_sets_draft_false(monkeypatch):
         )
         token = execution.acquire(cluster.id)
         for operation in operations:
-            if operation.executor != "lens":
+            if operation.executor != "lens" or operation.id == "cluster.pool":
                 assert execution.mark_operation(cluster.id, token, operation.id, "user_done") is True
         finalized = client.post(
             f"/api/cluster/clusters/{cluster.id}/execution/complete",
@@ -464,7 +489,7 @@ def test_active_cluster_rejects_plan_change(monkeypatch):
             storage_volume=cluster_router._plan_storage_volume(state.plan, cluster.id),
         )
         for operation in operations:
-            if operation.executor != "lens":
+            if operation.executor != "lens" or operation.id == "cluster.pool":
                 assert execution.mark_operation(cluster.id, token, operation.id, "user_done") is True
         completed = client.post(
             f"/api/cluster/clusters/{cluster.id}/execution/complete",
@@ -539,7 +564,16 @@ def test_execute_user_operation_returns_token_and_records_user_done(monkeypatch)
     cluster = _cluster("execute-user-cluster")
     calls: list[tuple[str, dict]] = []
 
-    async def fake_execute(_cluster_id, operation, *, secret_values=None, runner=None):
+    async def fake_execute(
+        _cluster_id,
+        operation,
+        *,
+        secret_values=None,
+        runner=None,
+        plan=None,
+        detections=None,
+        record_component_installed=None,
+    ):
         calls.append((operation.id, dict(secret_values or {})))
         return
 
@@ -675,7 +709,7 @@ def test_execute_waits_for_admin_handoff_before_user_operation(monkeypatch):
 
     assert response.status_code == 409, response.text
     assert response.json()["code"] == "admin_handoff_incomplete"
-    assert response.json()["remainingOperations"] == ["cache.hf-secret"]
+    assert response.json()["remainingOperations"] == ["hf-secret.namespace", "cache.hf-secret"]
     assert execution.state(cluster.id)["token"] is None
 
 
@@ -683,7 +717,16 @@ def test_execute_rejects_and_injects_secret_values(monkeypatch):
     cluster = _cluster("execute-secret-cluster")
     captured: list[dict] = []
 
-    async def fake_execute(_cluster_id, operation, *, secret_values=None, runner=None):
+    async def fake_execute(
+        _cluster_id,
+        operation,
+        *,
+        secret_values=None,
+        runner=None,
+        plan=None,
+        detections=None,
+        record_component_installed=None,
+    ):
         captured.append(dict(secret_values or {}))
 
     monkeypatch.setattr(execution, "execute_user_operation", fake_execute)
@@ -729,7 +772,7 @@ def test_execute_maps_permission_401_and_wait_failures(monkeypatch):
         )
         assert denied.status_code == 403, denied.text
         assert denied.json()["code"] == "kubernetes_permission_denied"
-        assert denied.json()["adminOperations"] == ["gateway.manifests"]
+        assert denied.json()["adminOperations"] == ["gateway.namespace", "gateway.manifests"]
         assert "forbidden" not in (denied.json()["detail"] or "").lower()
         denied_token = denied.headers["X-Lens-Execution-Token"]
         execution.release(cluster.id, denied_token)
@@ -775,7 +818,7 @@ def test_complete_lens_failure_keeps_token_and_does_not_finalize(monkeypatch):
         )
         token = execution.acquire(cluster.id)
         for operation in operations:
-            if operation.executor != "lens":
+            if operation.executor != "lens" or operation.id == "cluster.pool":
                 assert execution.mark_operation(cluster.id, token, operation.id, "user_done") is True
         response = client.post(
             f"/api/cluster/clusters/{cluster.id}/execution/complete",
@@ -797,7 +840,9 @@ def test_complete_lens_permission_error_returns_403_clears_cache_and_keeps_token
         cache_clears.append(True)
         original_clear()
 
-    async def forbidden_lens(*_args, **_kwargs):
+    async def forbidden_lens(_cluster_id, _plan, operation, **_kwargs):
+        if operation.id == "cluster.pool":
+            return
         raise execution.OperationPermissionError("gateway.exposure")
 
     monkeypatch.setattr(cluster_router, "clear_capability_cache", spy_clear)
@@ -812,7 +857,7 @@ def test_complete_lens_permission_error_returns_403_clears_cache_and_keeps_token
         )
         token = execution.acquire(cluster.id)
         for operation in operations:
-            if operation.executor != "lens":
+            if operation.executor != "lens" or operation.id == "cluster.pool":
                 assert execution.mark_operation(cluster.id, token, operation.id, "user_done") is True
         response = client.post(
             f"/api/cluster/clusters/{cluster.id}/execution/complete",
@@ -831,7 +876,9 @@ def test_complete_lens_permission_error_returns_403_clears_cache_and_keeps_token
 def test_complete_lens_unauthorized_returns_401(monkeypatch):
     cluster = _cluster("complete-lens-401-cluster")
 
-    async def unauthorized_lens(*_args, **_kwargs):
+    async def unauthorized_lens(_cluster_id, _plan, operation, **_kwargs):
+        if operation.id == "cluster.pool":
+            return
         raise execution.OperationUnauthorizedError("gateway.exposure")
 
     monkeypatch.setattr(execution, "execute_lens_operation", unauthorized_lens)
@@ -845,7 +892,7 @@ def test_complete_lens_unauthorized_returns_401(monkeypatch):
         )
         token = execution.acquire(cluster.id)
         for operation in operations:
-            if operation.executor != "lens":
+            if operation.executor != "lens" or operation.id == "cluster.pool":
                 assert execution.mark_operation(cluster.id, token, operation.id, "user_done") is True
         response = client.post(
             f"/api/cluster/clusters/{cluster.id}/execution/complete",
@@ -873,7 +920,7 @@ def test_execute_lens_gateway_exposure_maps_auth_and_other_errors(monkeypatch, m
     cluster = _cluster(f"lens-exposure-map-{expected_exc.__name__}")
     state = _store_plan_state(
         cluster,
-        gateway={"provider": "gke", "namespace": "lens-gateway", "name": "lens-gateway", "port": 30080},
+        gateway={"provider": "gke", "namespace": LENS_NAMESPACE, "name": "lens-gateway", "port": 30080},
     )
     operation = next(
         op
@@ -902,7 +949,7 @@ def test_execute_lens_rejects_removed_gateway_authz_action(monkeypatch):
     state = _store_plan_state(cluster)
     removed = _custom_operation(
         "gateway.authz",
-        apply=OperationApply(kind="lens", namespace="lens-gateway"),
+        apply=OperationApply(kind="lens", namespace=LENS_NAMESPACE),
     )
     removed = removed.__class__(**{**removed.__dict__, "executor": "lens", "lens_action": "gateway-authz"})
     monkeypatch.setattr(execution, "execute_lens_operation", _ORIGINAL_EXECUTE_LENS_OPERATION)
@@ -1043,6 +1090,189 @@ def test_executor_create_if_absent_applies_when_namespace_is_missing():
     assert runner.calls[1]["argv"][:2] == ("kubectl", "apply")
 
 
+def test_executor_records_only_crds_absent_before_the_install_step():
+    import asyncio
+    from dataclasses import replace
+
+    cluster = _cluster("executor-crd-creation-record")
+    crd = {
+        "apiVersion": "apiextensions.k8s.io/v1",
+        "kind": "CustomResourceDefinition",
+        "metadata": {"name": "widgets.example.com"},
+        "spec": {"group": "example.com", "names": {"kind": "Widget", "plural": "widgets"}, "scope": "Namespaced"},
+    }
+    operation = replace(
+        _custom_operation(
+            "crd.install",
+            apply=OperationApply(kind="manifests", manifests=(crd,)),
+        ),
+        component_key="gateway:test",
+    )
+
+    class _Runner:
+        def __init__(self):
+            self.crd_reads = 0
+
+        async def run(self, argv, *, input=None, timeout=None):  # noqa: A002
+            cmd = [str(x) for x in argv]
+            if cmd[:3] == ["kubectl", "get", "crd"]:
+                self.crd_reads += 1
+                if self.crd_reads == 1:
+                    return CommandResult(tuple(cmd), 0, "", "")
+                return CommandResult(
+                    tuple(cmd),
+                    0,
+                    "customresourcedefinition.apiextensions.k8s.io/widgets.example.com\n",
+                    "",
+                )
+            return CommandResult(tuple(cmd), 0, "", "")
+
+    asyncio.run(execution.execute_user_operation(cluster.id, operation, runner=_Runner()))
+
+    stored = ClusterDao().get_component_detections(cluster.id) or {}
+    assert stored["crdsCreated"]["gateway:test"] == ["widgets.example.com"]
+    assert stored["authoritative"]["gateway:test"]["state"] == "installed"
+
+
+def test_crd_creation_is_recorded_before_a_later_wait_fails():
+    import asyncio
+    from dataclasses import replace
+
+    cluster = _cluster("executor-crd-wait-failure")
+    operation = replace(
+        _custom_operation(
+            "accelerator.nfd",
+            apply=OperationApply(
+                kind="command",
+                argv=("bash", "-s"),
+                wait=(OperationWait(kind="crd-established", target="crd/widgets.example.com", timeout_seconds=1),),
+            ),
+        ),
+        component_key="nfd",
+    )
+
+    class _Runner:
+        def __init__(self):
+            self.crd_reads = 0
+
+        async def run(self, argv, *, input=None, timeout=None):  # noqa: A002
+            cmd = [str(x) for x in argv]
+            if cmd[:3] == ["kubectl", "get", "crd"]:
+                self.crd_reads += 1
+                if self.crd_reads == 1:
+                    return CommandResult(tuple(cmd), 0, "", "")
+                return CommandResult(
+                    tuple(cmd),
+                    0,
+                    "customresourcedefinition.apiextensions.k8s.io/widgets.example.com\n",
+                    "",
+                )
+            if cmd[:2] == ["kubectl", "wait"]:
+                return CommandResult(tuple(cmd), 1, "", "timed out")
+            return CommandResult(tuple(cmd), 0, "", "")
+
+    with pytest.raises(execution.OperationWaitFailedError):
+        asyncio.run(execution.execute_user_operation(cluster.id, operation, runner=_Runner()))
+
+    stored = ClusterDao().get_component_detections(cluster.id) or {}
+    assert stored["crdsCreated"]["nfd"] == ["widgets.example.com"]
+
+
+def test_declared_crd_set_excludes_an_unrelated_concurrent_crd():
+    import asyncio
+    from dataclasses import replace
+
+    cluster = _cluster("executor-crd-declared-filter")
+    crd = {
+        "apiVersion": "apiextensions.k8s.io/v1",
+        "kind": "CustomResourceDefinition",
+        "metadata": {"name": "widgets.example.com"},
+        "spec": {"group": "example.com", "names": {"kind": "Widget", "plural": "widgets"}, "scope": "Namespaced"},
+    }
+    operation = replace(
+        _custom_operation("crd.install", apply=OperationApply(kind="manifests", manifests=(crd,))),
+        component_key="gateway:test",
+    )
+
+    class _Runner:
+        def __init__(self):
+            self.crd_reads = 0
+
+        async def run(self, argv, *, input=None, timeout=None):  # noqa: A002
+            cmd = [str(x) for x in argv]
+            if cmd[:3] == ["kubectl", "get", "crd"]:
+                self.crd_reads += 1
+                if self.crd_reads == 1:
+                    return CommandResult(tuple(cmd), 0, "", "")
+                return CommandResult(
+                    tuple(cmd),
+                    0,
+                    "customresourcedefinition.apiextensions.k8s.io/widgets.example.com\n"
+                    "customresourcedefinition.apiextensions.k8s.io/other.example.com\n",
+                    "",
+                )
+            return CommandResult(tuple(cmd), 0, "", "")
+
+    asyncio.run(execution.execute_user_operation(cluster.id, operation, runner=_Runner()))
+
+    stored = ClusterDao().get_component_detections(cluster.id) or {}
+    assert stored["crdsCreated"]["gateway:test"] == ["widgets.example.com"]
+    assert "other.example.com" not in stored["crdsCreated"]["gateway:test"]
+
+
+def test_crd_recording_does_not_mark_a_non_final_component_installed():
+    from types import SimpleNamespace
+
+    cluster = _cluster("executor-crd-non-final")
+    operation = SimpleNamespace(
+        id="lws.crds",
+        component_key="lws",
+        namespace=None,
+    )
+
+    execution._record_created_crds(
+        cluster.id,
+        operation,
+        {"leaderworkersets.leaderworkerset.x-k8s.io"},
+    )
+
+    stored = ClusterDao().get_component_detections(cluster.id) or {}
+    assert stored["crdsCreated"]["lws"] == ["leaderworkersets.leaderworkerset.x-k8s.io"]
+    assert "lws" not in stored.get("authoritative", {})
+
+
+def test_executor_does_not_record_crds_when_the_before_snapshot_fails():
+    import asyncio
+    from dataclasses import replace
+
+    cluster = _cluster("executor-crd-creation-unreadable")
+    crd = {
+        "apiVersion": "apiextensions.k8s.io/v1",
+        "kind": "CustomResourceDefinition",
+        "metadata": {"name": "widgets.example.com"},
+        "spec": {"group": "example.com", "names": {"kind": "Widget", "plural": "widgets"}, "scope": "Namespaced"},
+    }
+    operation = replace(
+        _custom_operation(
+            "crd.install",
+            apply=OperationApply(kind="manifests", manifests=(crd,)),
+        ),
+        component_key="gateway:test",
+    )
+
+    class _Runner:
+        async def run(self, argv, *, input=None, timeout=None):  # noqa: A002
+            cmd = [str(x) for x in argv]
+            if cmd[:3] == ["kubectl", "get", "crd"]:
+                return CommandResult(tuple(cmd), 1, "", "Forbidden")
+            return CommandResult(tuple(cmd), 0, "", "")
+
+    asyncio.run(execution.execute_user_operation(cluster.id, operation, runner=_Runner()))
+
+    stored = ClusterDao().get_component_detections(cluster.id) or {}
+    assert not stored.get("crdsCreated", {}).get("gateway:test")
+
+
 def test_executor_delete_before_apply_and_apply_options():
     import asyncio
 
@@ -1180,18 +1410,267 @@ def test_executor_helm_and_command_use_exact_argv_and_stdin():
     assert runner.calls[3]["input"] == "ignored"
 
 
-def test_execute_requires_token_after_admin_handoff_and_preserves_ledger(monkeypatch):
+def test_execute_recovers_token_after_admin_handoff_completed(monkeypatch):
     cluster = _cluster("execute-admin-token-cluster")
+    executed: list[str] = []
 
-    async def fake_execute(*_args, **_kwargs):
-        raise AssertionError("user operation must not run without the handoff token")
+    async def fake_execute(_cluster_id, operation, **_kwargs):
+        executed.append(operation.id)
 
     monkeypatch.setattr(execution, "execute_user_operation", fake_execute)
     with TestClient(app) as client:
         stored = _store_plan(client, cluster)
         state = _stored_state(cluster.id)
         token = execution.acquire(cluster.id)
-        assert execution.mark_operation(cluster.id, token, "cache.hf-secret", "admin_done") is True
+        assert (
+            execution.mark_operations(
+                cluster.id,
+                token,
+                {"cache.hf-secret": "admin_done", "hf-secret.namespace": "admin_done"},
+            )
+            is True
+        )
+        assert execution.release(cluster.id, token) is True
+        _mock_plan_evaluation(
+            monkeypatch,
+            _operation_report(
+                state,
+                status="admin_required",
+                user_ids=("gateway.manifests",),
+                admin_ids=("cache.hf-secret",),
+                marker={
+                    "namespace": "default",
+                    "name": "marker",
+                    "status": "complete",
+                    "verified": True,
+                    "operations": ["cache.hf-secret", "hf-secret.namespace"],
+                },
+            ),
+        )
+        response = client.post(
+            f"/api/cluster/clusters/{cluster.id}/operations/gateway.manifests/execute",
+            headers=_headers(stored["planHash"]),
+        )
+        assert response.status_code == 200, response.text
+        recovered = response.json()["token"]
+        assert recovered
+        assert executed == ["gateway.manifests"]
+        assert execution.operations(cluster.id) == {
+            "cache.hf-secret": "admin_done",
+            "hf-secret.namespace": "admin_done",
+            "gateway.manifests": "user_done",
+        }
+        assert execution.release(cluster.id, recovered) is True
+
+        # A live run whose token the browser lost is reused, not replaced.
+        executed.clear()
+        live = execution.acquire(cluster.id)
+        assert (
+            execution.mark_operations(
+                cluster.id,
+                live,
+                {"cache.hf-secret": "admin_done", "hf-secret.namespace": "admin_done"},
+            )
+            is True
+        )
+        live_without_header = client.post(
+            f"/api/cluster/clusters/{cluster.id}/operations/gateway.manifests/execute",
+            headers=_headers(stored["planHash"]),
+        )
+        assert live_without_header.status_code == 200, live_without_header.text
+        assert live_without_header.json()["token"] == live
+        assert execution.state(cluster.id)["token"] == live
+        assert executed == ["gateway.manifests"]
+        assert execution.operations(cluster.id) == {
+            "cache.hf-secret": "admin_done",
+            "hf-secret.namespace": "admin_done",
+            "gateway.manifests": "user_done",
+        }
+
+
+def test_execute_reconciles_live_prometheus_before_token_recovery(monkeypatch):
+    cluster = _cluster("execute-reconcile-recovery-cluster")
+    executed: list[str] = []
+
+    async def fake_execute(_cluster_id, operation, **_kwargs):
+        executed.append(operation.id)
+
+    async def fake_reconcile(_cluster, _plan, marker, admin_ids):
+        return {
+            **marker,
+            "status": "complete",
+            "verified": True,
+            "operations": [*admin_ids, "hf-secret.namespace"],
+        }
+
+    monkeypatch.setattr(execution, "execute_user_operation", fake_execute)
+    monkeypatch.setattr(cluster_router, "_reconcile_marker_live_prometheus", fake_reconcile)
+    with TestClient(app) as client:
+        stored = _store_plan(client, cluster)
+        state = _stored_state(cluster.id)
+        token = execution.acquire(cluster.id)
+        assert execution.mark_operations(
+            cluster.id,
+            token,
+            {"cache.hf-secret": "admin_done", "hf-secret.namespace": "admin_done"},
+        )
+        assert execution.release(cluster.id, token) is True
+        _mock_plan_evaluation(
+            monkeypatch,
+            _operation_report(
+                state,
+                status="admin_required",
+                user_ids=("gateway.manifests",),
+                admin_ids=("cache.hf-secret",),
+                marker={"namespace": "default", "name": "marker", "status": "partial", "verified": False},
+            ),
+        )
+
+        response = client.post(
+            f"/api/cluster/clusters/{cluster.id}/operations/gateway.manifests/execute",
+            headers=_headers(stored["planHash"]),
+        )
+
+        assert response.status_code == 200, response.text
+        assert executed == ["gateway.manifests"]
+        execution.release(cluster.id, response.json()["token"])
+
+
+def test_execute_rejects_a_concurrent_operation_in_the_same_worker(monkeypatch):
+    cluster = _cluster("execute-busy-cluster")
+    with TestClient(app) as client:
+        stored = _store_plan(client, cluster)
+        state = _stored_state(cluster.id)
+        _mock_plan_evaluation(
+            monkeypatch,
+            _operation_report(state, status="ready", user_ids=("gateway.manifests",)),
+        )
+        cluster_router._busy_clusters.add(cluster.id)
+        try:
+            response = client.post(
+                f"/api/cluster/clusters/{cluster.id}/operations/gateway.manifests/execute",
+                headers=_headers(stored["planHash"]),
+            )
+        finally:
+            cluster_router._busy_clusters.discard(cluster.id)
+
+        assert response.status_code == 409, response.text
+        assert response.json()["code"] == "execution_in_progress"
+
+
+def test_admin_operation_rejection_does_not_acquire_a_recovery_token(monkeypatch):
+    cluster = _cluster("execute-admin-rejected-cluster")
+    with TestClient(app) as client:
+        stored = _store_plan(client, cluster)
+        state = _stored_state(cluster.id)
+        token = execution.acquire(cluster.id)
+        assert execution.mark_operations(
+            cluster.id,
+            token,
+            {"cache.hf-secret": "admin_done", "hf-secret.namespace": "admin_done"},
+        )
+        assert execution.release(cluster.id, token) is True
+        _mock_plan_evaluation(
+            monkeypatch,
+            _operation_report(
+                state,
+                status="admin_required",
+                user_ids=("gateway.manifests",),
+                admin_ids=("cache.hf-secret",),
+                marker={"namespace": "default", "name": "marker", "status": "complete", "verified": True},
+            ),
+        )
+
+        response = client.post(
+            f"/api/cluster/clusters/{cluster.id}/operations/cache.hf-secret/execute",
+            headers=_headers(stored["planHash"]),
+        )
+
+        assert response.status_code == 409, response.text
+        assert response.json()["code"] == "admin_operation_required"
+        assert execution.state(cluster.id)["token"] in (None, "")
+
+
+def test_stale_recovery_restores_user_done_entries(monkeypatch):
+    from datetime import timedelta
+
+    cluster = _cluster("execute-stale-recovery-cluster")
+    executed: list[str] = []
+
+    async def fake_execute(_cluster_id, operation, **_kwargs):
+        executed.append(operation.id)
+
+    monkeypatch.setattr(execution, "execute_user_operation", fake_execute)
+    with TestClient(app) as client:
+        stored = _store_plan(client, cluster)
+        state = _stored_state(cluster.id)
+        token = execution.acquire(cluster.id)
+        assert execution.mark_operations(
+            cluster.id,
+            token,
+            {
+                "cache.hf-secret": "admin_done",
+                "hf-secret.namespace": "user_done",
+            },
+        )
+        # Force the existing run to be stale so recovery has to acquire anew.
+        assert ClusterDao().refresh_execution_heartbeat(
+            cluster.id,
+            token,
+            datetime.now(UTC) - timedelta(hours=1),
+        )
+        _mock_plan_evaluation(
+            monkeypatch,
+            _operation_report(
+                state,
+                status="admin_required",
+                user_ids=("gateway.manifests",),
+                admin_ids=("cache.hf-secret",),
+                marker={
+                    "namespace": "default",
+                    "name": "marker",
+                    "status": "complete",
+                    "verified": True,
+                    "operations": ["cache.hf-secret"],
+                },
+            ),
+        )
+
+        response = client.post(
+            f"/api/cluster/clusters/{cluster.id}/operations/gateway.manifests/execute",
+            headers=_headers(stored["planHash"]),
+        )
+
+        assert response.status_code == 200, response.text
+        recovered = response.json()["token"]
+        assert recovered != token
+        assert executed == ["gateway.manifests"]
+        operations = execution.operations(cluster.id)
+        assert operations["cache.hf-secret"] == "admin_done"
+        assert operations["hf-secret.namespace"] == "user_done"
+        assert operations["gateway.manifests"] == "user_done"
+        execution.release(cluster.id, recovered)
+
+
+def test_execute_without_token_requires_a_verified_marker_even_when_admin_done(monkeypatch):
+    cluster = _cluster("execute-admin-unverified-marker-cluster")
+
+    async def fake_execute(*_args, **_kwargs):
+        raise AssertionError("user operation must not run without a verified marker")
+
+    monkeypatch.setattr(execution, "execute_user_operation", fake_execute)
+    with TestClient(app) as client:
+        stored = _store_plan(client, cluster)
+        state = _stored_state(cluster.id)
+        token = execution.acquire(cluster.id)
+        assert (
+            execution.mark_operations(
+                cluster.id,
+                token,
+                {"cache.hf-secret": "admin_done", "hf-secret.namespace": "admin_done"},
+            )
+            is True
+        )
         assert execution.release(cluster.id, token) is True
         _mock_plan_evaluation(
             monkeypatch,
@@ -1202,24 +1681,14 @@ def test_execute_requires_token_after_admin_handoff_and_preserves_ledger(monkeyp
                 admin_ids=("cache.hf-secret",),
             ),
         )
-        missing_token = client.post(
+        response = client.post(
             f"/api/cluster/clusters/{cluster.id}/operations/gateway.manifests/execute",
             headers=_headers(stored["planHash"]),
         )
-        assert missing_token.status_code == 409, missing_token.text
-        assert missing_token.json()["code"] == "admin_handoff_incomplete"
-        assert execution.operations(cluster.id) == {"cache.hf-secret": "admin_done"}
 
-        live = execution.acquire(cluster.id)
-        assert execution.mark_operation(cluster.id, live, "cache.hf-secret", "admin_done") is True
-        live_without_header = client.post(
-            f"/api/cluster/clusters/{cluster.id}/operations/gateway.manifests/execute",
-            headers=_headers(stored["planHash"]),
-        )
-        assert live_without_header.status_code == 409, live_without_header.text
-        assert live_without_header.json()["code"] == "admin_handoff_incomplete"
-        assert execution.state(cluster.id)["token"] == live
-        assert execution.operations(cluster.id) == {"cache.hf-secret": "admin_done"}
+    assert response.status_code == 409, response.text
+    assert response.json()["code"] == "admin_handoff_incomplete"
+    assert execution.state(cluster.id)["token"] is None
 
 
 def test_execute_maps_a_live_token_without_header_to_409(monkeypatch):
@@ -1305,7 +1774,7 @@ def test_lens_gateway_exposure_uses_only_the_current_cluster_and_raises(monkeypa
     cluster = _cluster("exposure-cluster")
     state = _store_plan_state(
         cluster,
-        gateway={"provider": "gke", "namespace": "lens-gateway", "name": "lens-gateway", "port": 30080},
+        gateway={"provider": "gke", "namespace": LENS_NAMESPACE, "name": "lens-gateway", "port": 30080},
     )
     assert state.plan.gateway.port == 30080
     operation = next(
@@ -1384,7 +1853,7 @@ def test_first_user_operation_403_returns_token_and_verify_preserves_user_done(m
             "name": f"lens-admin-handoff-{stored['planHash'][:16]}",
             "status": "complete",
             "verified": True,
-            "operations": ["gateway.manifests"],
+            "operations": ["gateway.namespace", "gateway.manifests"],
         }
         _mock_plan_evaluation(
             monkeypatch, _operation_report(state, user_ids=("gateway.manifests",), admin_ids=(), marker=marker)
@@ -1397,6 +1866,7 @@ def test_first_user_operation_403_returns_token_and_verify_preserves_user_done(m
     assert verified.status_code == 200, verified.text
     assert execution.operations(cluster.id) == {
         "inotify.daemonset": "user_done",
+        "gateway.namespace": "admin_done",
         "gateway.manifests": "admin_done",
     }
 
@@ -1561,7 +2031,16 @@ def test_execute_auto_injects_draft_hf_token_and_preserves_overrides(monkeypatch
     cluster = _cluster("execute-draft-hf-cluster")
     captured: list[dict] = []
 
-    async def fake_execute(_cluster_id, operation, *, secret_values=None, runner=None):
+    async def fake_execute(
+        _cluster_id,
+        operation,
+        *,
+        secret_values=None,
+        runner=None,
+        plan=None,
+        detections=None,
+        record_component_installed=None,
+    ):
         captured.append(dict(secret_values or {}))
 
     monkeypatch.setattr(execution, "execute_user_operation", fake_execute)
@@ -1649,7 +2128,16 @@ def test_execute_secret_copy_operation_does_not_inject_draft_hf_token(monkeypatc
     cluster = _cluster("execute-secret-copy-cluster")
     captured: list[dict] = []
 
-    async def fake_execute(_cluster_id, operation, *, secret_values=None, runner=None):
+    async def fake_execute(
+        _cluster_id,
+        operation,
+        *,
+        secret_values=None,
+        runner=None,
+        plan=None,
+        detections=None,
+        record_component_installed=None,
+    ):
         captured.append(dict(secret_values or {}))
 
     monkeypatch.setattr(execution, "execute_user_operation", fake_execute)
@@ -1668,7 +2156,7 @@ def test_execute_secret_copy_operation_does_not_inject_draft_hf_token(monkeypatc
             namespace="cache-ns",
             secret_refs=("hf-secret",),
             secret_copy=SecretCopy(
-                source_namespace="lens-gateway",
+                source_namespace=LENS_NAMESPACE,
                 source_name="hf-token-source",
                 target_namespace="cache-ns",
                 target_name="hf-secret",
@@ -1726,7 +2214,16 @@ def test_execute_cross_user_isolation_blocks_auto_inject(monkeypatch, tmp_path):
     )
     captured: list[dict] = []
 
-    async def fake_execute(_cluster_id, operation, *, secret_values=None, runner=None):
+    async def fake_execute(
+        _cluster_id,
+        operation,
+        *,
+        secret_values=None,
+        runner=None,
+        plan=None,
+        detections=None,
+        record_component_installed=None,
+    ):
         captured.append(dict(secret_values or {}))
 
     monkeypatch.setattr(execution, "execute_user_operation", fake_execute)
@@ -1772,7 +2269,16 @@ def test_draft_hf_token_retained_on_cancel_and_deleted_on_complete(monkeypatch, 
     cluster = _cluster("cancel-complete-hf-cluster")
     captured: list[dict] = []
 
-    async def fake_execute(_cluster_id, operation, *, secret_values=None, runner=None):
+    async def fake_execute(
+        _cluster_id,
+        operation,
+        *,
+        secret_values=None,
+        runner=None,
+        plan=None,
+        detections=None,
+        record_component_installed=None,
+    ):
         captured.append(dict(secret_values or {}))
 
     async def _healthy(*_args, **_kwargs):
@@ -1894,8 +2400,8 @@ def test_execute_lens_monitoring_verify_error_codes(monkeypatch):
         asyncio.run(
             execution.execute_lens_operation(c_existing.id, state_existing.plan, verify_op, runner=_EmptyRunner())
         )
-    assert exc_missing.value.status_code == 400
-    assert exc_missing.value.code == "monitoring_prometheus_url_missing"
+    assert exc_missing.value.status_code == 502
+    assert exc_missing.value.code == "monitoring_discovery_failed"
 
     # 2. Managed mode with no discoverable endpoints -> 502 monitoring_discovery_failed
     c_managed = _cluster("mon-verify-managed-empty")
@@ -2031,7 +2537,7 @@ def test_complete_preserves_monitoring_error_codes_and_keeps_token(monkeypatch, 
         )
         token = execution.acquire(cluster.id)
         for operation in operations:
-            if operation.executor != "lens":
+            if operation.executor != "lens" or operation.id == "cluster.pool":
                 assert execution.mark_operation(cluster.id, token, operation.id, "user_done") is True
         response = client.post(
             f"/api/cluster/clusters/{cluster.id}/execution/complete",
@@ -2270,7 +2776,7 @@ def test_complete_execution_pre_syncs_local_disk_model_cache_and_schedules_scan(
     start_calls: list[tuple[str, str | None, str | None]] = []
 
     async def _allow_scan(_cluster_id, ns):
-        return ns == "lens-edit"
+        return ns == LENS_NAMESPACE
 
     async def _fake_scan(volume):
         scan_targets.append((volume.id, volume.local_disk.namespace if volume.local_disk else None))
@@ -2339,15 +2845,15 @@ def test_complete_execution_pre_syncs_local_disk_model_cache_and_schedules_scan(
         )
 
     assert completed.status_code == 204, completed.text
-    assert start_calls == [(f"model-cache-{cluster.id}", "lens-edit", plan_hash16(state.plan))]
+    assert start_calls == [(f"model-cache-{cluster.id}", LENS_NAMESPACE, plan_hash16(state.plan))]
     vol = default_storage_store().get(f"storage-{cluster.id}")
     assert vol is not None
     assert vol.kind == StorageVolumeKind.LOCAL_DISK
-    assert vol.local_disk is not None and vol.local_disk.namespace == "lens-edit"
+    assert vol.local_disk is not None and vol.local_disk.namespace == LENS_NAMESPACE
     mc_entry = default_mc_store().get(f"model-cache-{cluster.id}")
     assert mc_entry is not None
     assert mc_entry.status == ModelCacheEntryStatus.DOWNLOADING
-    assert scan_targets == [(f"storage-{cluster.id}", "lens-edit")]
+    assert scan_targets == [(f"storage-{cluster.id}", LENS_NAMESPACE)]
 
 
 def test_execute_lens_model_cache_jobs_rejects_cross_cluster_entry_and_volume(monkeypatch):
@@ -2506,7 +3012,7 @@ def test_executor_manifests_from_chart_happy_path_flags_waits_and_discovery_inva
     asyncio.run(execution.execute_user_operation(cluster.id, lws_crds, runner=runner))
 
     assert resolver_threads and resolver_threads[0] != main_thread
-    apply_call = runner.calls[0]
+    apply_call = next(call for call in runner.calls if call["argv"][:2] == ("kubectl", "apply"))
     assert apply_call["argv"] == (
         "kubectl",
         "apply",
@@ -2519,7 +3025,7 @@ def test_executor_manifests_from_chart_happy_path_flags_waits_and_discovery_inva
     )
     assert apply_call["input"] == crd_yaml
     assert apply_call["timeout"] == 300
-    wait_calls = [call["argv"] for call in runner.calls[1:]]
+    wait_calls = [call["argv"] for call in runner.calls if call["argv"][:2] == ("kubectl", "wait")]
     assert len(wait_calls) == 3
     assert all(call[:3] == ("kubectl", "wait", "--for=condition=Established") for call in wait_calls)
     # Discovery cache invalidation happens strictly AFTER all crd-established waits finish.
@@ -2728,8 +3234,9 @@ def test_executor_crd_established_invalidates_discovery_cache_on_success_and_par
     # 1. Happy path: apply -k + crd-established wait -> invalidates after wait.
     ok_runner = _OperationRunner()
     asyncio.run(execution.execute_user_operation(cluster.id, nfd_op, runner=ok_runner))
-    assert ok_runner.calls[0]["argv"][:3] == ("kubectl", "apply", "-k")
-    assert ok_runner.calls[1]["argv"][:3] == ("kubectl", "wait", "--for=condition=Established")
+    ok_calls = [call for call in ok_runner.calls if call["argv"][:3] != ("kubectl", "get", "crd")]
+    assert ok_calls[0]["argv"][:2] == ("bash", "-s")
+    assert ok_calls[1]["argv"][:3] == ("kubectl", "wait", "--for=condition=Established")
     assert events == [f"invalidate:{cluster.id}"]
 
     # 2. Partial apply failure: invalidates discovery cache and preserves OperationExecutionError.
@@ -2779,14 +3286,14 @@ def test_executor_create_if_absent_omits_namespace_flag_for_cluster_scoped_names
     cluster = _cluster("executor-ns-no-flag")
     state = _store_plan_state(
         cluster,
-        gateway={"provider": "gke", "namespace": "lens-gateway", "namespaceMode": "create", "name": "lens-gateway"},
+        gateway={"provider": "gke", "namespace": LENS_NAMESPACE, "namespaceMode": "create", "name": "lens-gateway"},
         stack={"lwsEnabled": True, "crdsEnabled": False, "imagePrepullEnabled": False},
     )
     operations = cluster_router.build_operations(state.plan, cluster_id=cluster.id)
 
     for op_id, expected_ns in (
         ("gateway.namespace", state.plan.gateway.namespace),
-        ("lws.namespace", "lws-system"),
+        ("lws.namespace", LENS_NAMESPACE),
     ):
         op = next(item for item in operations if item.id == op_id)
         runner = _OperationRunner(namespace_exists=False)
@@ -2851,7 +3358,7 @@ def test_wait_for_operation_slices_kubectl_timeout_with_subprocess_grace_buffer(
             OperationWait(
                 kind="gateway-programmed",
                 target="gateway/lens-gateway",
-                namespace="lens-gateway",
+                namespace=LENS_NAMESPACE,
                 timeout_seconds=300,
             ),
             "--timeout=15s",
@@ -2863,7 +3370,7 @@ def test_wait_for_operation_slices_kubectl_timeout_with_subprocess_grace_buffer(
             17,
         ),
         (
-            OperationWait(kind="helm", target="envoy-gateway", namespace="envoy-gateway-system", timeout_seconds=900),
+            OperationWait(kind="helm", target="envoy-gateway", namespace=LENS_NAMESPACE, timeout_seconds=900),
             None,
             40,
         ),
@@ -2972,7 +3479,7 @@ def test_istio_gateway_manifests_falls_back_to_nodeport_on_address_not_assigned(
     cluster = _cluster("istio-fallback-default")
     state = _store_plan_state(
         cluster,
-        gateway={"provider": "istio", "namespace": "lens-gateway", "name": "lens-gateway"},
+        gateway={"provider": "istio", "namespace": LENS_NAMESPACE, "name": "lens-gateway"},
     )
     gw_op = next(
         op for op in cluster_router.build_operations(state.plan, cluster_id=cluster.id) if op.id == "gateway.manifests"
@@ -2996,19 +3503,19 @@ def test_istio_gateway_manifests_falls_back_to_nodeport_on_address_not_assigned(
         "get",
         "gateway/lens-gateway",
         "--namespace",
-        "lens-gateway",
+        LENS_NAMESPACE,
         "-o",
         "json",
     )
     assert runner.calls[2]["timeout"] == 25
 
     cm_apply = runner.calls[3]
-    assert cm_apply["argv"] == ("kubectl", "apply", "--namespace", "lens-gateway", "-f", "-")
+    assert cm_apply["argv"] == ("kubectl", "apply", "--namespace", LENS_NAMESPACE, "-f", "-")
     cm_doc = yaml.safe_load(cm_apply["input"])
     assert cm_doc == {
         "apiVersion": "v1",
         "kind": "ConfigMap",
-        "metadata": {"name": "lens-gateway-config", "namespace": "lens-gateway"},
+        "metadata": {"name": "lens-gateway-config", "namespace": LENS_NAMESPACE},
         "data": {"service": "spec:\n  type: NodePort\n"},
     }
 
@@ -3018,7 +3525,7 @@ def test_istio_gateway_manifests_falls_back_to_nodeport_on_address_not_assigned(
         "patch",
         "gateway/lens-gateway",
         "--namespace",
-        "lens-gateway",
+        LENS_NAMESPACE,
         "--type=merge",
     )
     assert gw_patch["argv"][6] == "-p"
@@ -3039,7 +3546,7 @@ def test_istio_gateway_manifests_falls_back_to_nodeport_on_address_not_assigned(
     cluster_np = _cluster("istio-fallback-nodeport")
     state_np = _store_plan_state(
         cluster_np,
-        gateway={"provider": "istio", "namespace": "lens-gateway", "name": "lens-gateway", "port": 30080},
+        gateway={"provider": "istio", "namespace": LENS_NAMESPACE, "name": "lens-gateway", "port": 30080},
     )
     gw_op_np = next(
         op
@@ -3067,16 +3574,16 @@ def test_istio_gateway_manifests_falls_back_to_nodeport_on_address_not_assigned(
                 {
                     "apiVersion": "gateway.networking.k8s.io/v1",
                     "kind": "Gateway",
-                    "metadata": {"name": "lens-gateway", "namespace": "lens-gateway"},
+                    "metadata": {"name": "lens-gateway", "namespace": LENS_NAMESPACE},
                     "spec": {"listeners": [{"name": "http", "protocol": "HTTP", "port": 80}]},
                 },
             ),
-            namespace="lens-gateway",
+            namespace=LENS_NAMESPACE,
             wait=(
                 OperationWait(
                     kind="gateway-programmed",
                     target="gateway/lens-gateway",
-                    namespace="lens-gateway",
+                    namespace=LENS_NAMESPACE,
                     timeout_seconds=60,
                 ),
             ),
@@ -3109,7 +3616,7 @@ def test_istio_gateway_manifests_nodeport_fallback_retries_only_once_then_times_
     cluster = _cluster("istio-fallback-once")
     state = _store_plan_state(
         cluster,
-        gateway={"provider": "istio", "namespace": "lens-gateway", "name": "lens-gateway"},
+        gateway={"provider": "istio", "namespace": LENS_NAMESPACE, "name": "lens-gateway"},
     )
     gw_op = next(
         op for op in cluster_router.build_operations(state.plan, cluster_id=cluster.id) if op.id == "gateway.manifests"
@@ -3131,7 +3638,7 @@ def test_istio_gateway_manifests_nodeport_fallback_retries_only_once_then_times_
     short_wait = OperationWait(
         kind="gateway-programmed",
         target="gateway/lens-gateway",
-        namespace="lens-gateway",
+        namespace=LENS_NAMESPACE,
         timeout_seconds=40,
     )
     with pytest.raises(execution.OperationWaitFailedError) as exc_info:
@@ -3153,7 +3660,7 @@ def test_istio_gateway_manifests_nodeport_fallback_retries_only_once_then_times_
     tiny_wait = OperationWait(
         kind="gateway-programmed",
         target="gateway/lens-gateway",
-        namespace="lens-gateway",
+        namespace=LENS_NAMESPACE,
         timeout_seconds=10,
     )
     with pytest.raises(execution.OperationWaitFailedError):
@@ -3167,7 +3674,7 @@ def test_istio_gateway_manifests_working_loadbalancer_skips_nodeport_fallback():
     cluster = _cluster("istio-working-lb")
     state = _store_plan_state(
         cluster,
-        gateway={"provider": "istio", "namespace": "lens-gateway", "name": "lens-gateway"},
+        gateway={"provider": "istio", "namespace": LENS_NAMESPACE, "name": "lens-gateway"},
     )
     gw_op = next(
         op for op in cluster_router.build_operations(state.plan, cluster_id=cluster.id) if op.id == "gateway.manifests"
@@ -3199,7 +3706,7 @@ def test_non_istio_gateways_and_malformed_inputs_never_trigger_istio_nodeport_fa
     cluster = _cluster(f"non-istio-{provider}")
     state = _store_plan_state(
         cluster,
-        gateway={"provider": provider, "namespace": "lens-gateway", "name": "lens-gateway"},
+        gateway={"provider": provider, "namespace": LENS_NAMESPACE, "name": "lens-gateway"},
     )
     gw_op = next(
         op for op in cluster_router.build_operations(state.plan, cluster_id=cluster.id) if op.id == "gateway.manifests"
@@ -3227,7 +3734,7 @@ def test_non_istio_gateways_and_malformed_inputs_never_trigger_istio_nodeport_fa
     wait = OperationWait(
         kind="gateway-programmed",
         target="gateway/lens-gateway",
-        namespace="lens-gateway",
+        namespace=LENS_NAMESPACE,
         timeout_seconds=20,
     )
     with pytest.raises(execution.OperationWaitFailedError):
@@ -3248,7 +3755,7 @@ def test_non_istio_gateways_and_malformed_inputs_never_trigger_istio_nodeport_fa
                     "spec": {"controllerName": "istio.io/gateway-controller"},
                 },
             ),
-            namespace="lens-gateway",
+            namespace=LENS_NAMESPACE,
         ),
     )
     for bad_wait, bad_stdout in (
@@ -3256,7 +3763,7 @@ def test_non_istio_gateways_and_malformed_inputs_never_trigger_istio_nodeport_fa
             OperationWait(
                 kind="gateway-programmed",
                 target="gateway/lens-gateway",
-                namespace="lens-gateway",
+                namespace=LENS_NAMESPACE,
                 timeout_seconds=20,
             ),
             "{not-valid-json",
@@ -3265,7 +3772,7 @@ def test_non_istio_gateways_and_malformed_inputs_never_trigger_istio_nodeport_fa
             OperationWait(
                 kind="gateway-programmed",
                 target="lens-gateway",
-                namespace="lens-gateway",
+                namespace=LENS_NAMESPACE,
                 timeout_seconds=20,
             ),
             _address_not_assigned_gateway_json(),
@@ -3283,7 +3790,7 @@ def test_non_istio_gateways_and_malformed_inputs_never_trigger_istio_nodeport_fa
             OperationWait(
                 kind="gateway-programmed",
                 target=f"gateway/{'a' * 64}",
-                namespace="lens-gateway",
+                namespace=LENS_NAMESPACE,
                 timeout_seconds=20,
             ),
             _address_not_assigned_gateway_json(),
@@ -3292,7 +3799,7 @@ def test_non_istio_gateways_and_malformed_inputs_never_trigger_istio_nodeport_fa
             OperationWait(
                 kind="gateway-programmed",
                 target=f"gateway/{'a' * 60}",
-                namespace="lens-gateway",
+                namespace=LENS_NAMESPACE,
                 timeout_seconds=20,
             ),
             _address_not_assigned_gateway_json(),
@@ -3338,7 +3845,7 @@ def test_envoy_and_agentgateway_manifests_fall_back_to_nodeport_and_preserve_por
     cluster_envoy = _cluster("envoy-fallback-default")
     state_envoy = _store_plan_state(
         cluster_envoy,
-        gateway={"provider": "envoy-ai-gateway", "namespace": "lens-gateway", "name": "lens-gateway"},
+        gateway={"provider": "envoy-ai-gateway", "namespace": LENS_NAMESPACE, "name": "lens-gateway"},
     )
     op_envoy = next(
         op
@@ -3353,7 +3860,7 @@ def test_envoy_and_agentgateway_manifests_fall_back_to_nodeport_and_preserve_por
     assert envoy_doc == {
         "apiVersion": "gateway.envoyproxy.io/v1alpha1",
         "kind": "EnvoyProxy",
-        "metadata": {"name": "lens-gateway-proxy", "namespace": "lens-gateway"},
+        "metadata": {"name": "lens-gateway-proxy", "namespace": LENS_NAMESPACE},
         "spec": {"provider": {"type": "Kubernetes", "kubernetes": {"envoyService": {"type": "NodePort"}}}},
     }
     assert json.loads(runner_envoy.calls[4]["argv"][7]) == {
@@ -3372,7 +3879,7 @@ def test_envoy_and_agentgateway_manifests_fall_back_to_nodeport_and_preserve_por
     cluster_envoy_np = _cluster("envoy-fallback-nodeport")
     state_envoy_np = _store_plan_state(
         cluster_envoy_np,
-        gateway={"provider": "envoy-ai-gateway", "namespace": "lens-gateway", "name": "lens-gateway", "port": 30080},
+        gateway={"provider": "envoy-ai-gateway", "namespace": LENS_NAMESPACE, "name": "lens-gateway", "port": 30080},
     )
     op_envoy_np = next(
         op
@@ -3394,7 +3901,7 @@ def test_envoy_and_agentgateway_manifests_fall_back_to_nodeport_and_preserve_por
     cluster_agw = _cluster("agw-fallback-default")
     state_agw = _store_plan_state(
         cluster_agw,
-        gateway={"provider": "agentgateway", "namespace": "lens-gateway", "name": "lens-gateway"},
+        gateway={"provider": "agentgateway", "namespace": LENS_NAMESPACE, "name": "lens-gateway"},
     )
     op_agw = next(
         op
@@ -3409,7 +3916,7 @@ def test_envoy_and_agentgateway_manifests_fall_back_to_nodeport_and_preserve_por
     assert agw_doc == {
         "apiVersion": "agentgateway.dev/v1alpha1",
         "kind": "AgentgatewayParameters",
-        "metadata": {"name": "lens-gateway-params", "namespace": "lens-gateway"},
+        "metadata": {"name": "lens-gateway-params", "namespace": LENS_NAMESPACE},
         "spec": {"service": {"spec": {"type": "NodePort"}}},
     }
     assert json.loads(runner_agw.calls[4]["argv"][7]) == {
@@ -3428,7 +3935,7 @@ def test_envoy_and_agentgateway_manifests_fall_back_to_nodeport_and_preserve_por
     cluster_agw_np = _cluster("agw-fallback-nodeport")
     state_agw_np = _store_plan_state(
         cluster_agw_np,
-        gateway={"provider": "agentgateway", "namespace": "lens-gateway", "name": "lens-gateway", "port": 30081},
+        gateway={"provider": "agentgateway", "namespace": LENS_NAMESPACE, "name": "lens-gateway", "port": 30081},
     )
     op_agw_np = next(
         op
@@ -3450,9 +3957,9 @@ def test_envoy_and_agentgateway_manifests_fall_back_to_nodeport_and_preserve_por
 @pytest.mark.parametrize(
     ("provider", "expected_svc_ns"),
     [
-        ("istio", "lens-gateway"),
-        ("envoy-ai-gateway", "envoy-gateway-system"),
-        ("agentgateway", "lens-gateway"),
+        ("istio", LENS_NAMESPACE),
+        ("envoy-ai-gateway", LENS_NAMESPACE),
+        ("agentgateway", LENS_NAMESPACE),
     ],
 )
 def test_gateway_manifests_backing_lb_pending_falls_back_after_two_slices(monkeypatch, provider, expected_svc_ns):
@@ -3466,7 +3973,7 @@ def test_gateway_manifests_backing_lb_pending_falls_back_after_two_slices(monkey
     cluster = _cluster(f"pending-lb-{provider}")
     state = _store_plan_state(
         cluster,
-        gateway={"provider": provider, "namespace": "lens-gateway", "name": "lens-gateway"},
+        gateway={"provider": provider, "namespace": LENS_NAMESPACE, "name": "lens-gateway"},
     )
     gw_op = next(
         op for op in cluster_router.build_operations(state.plan, cluster_id=cluster.id) if op.id == "gateway.manifests"
@@ -3476,7 +3983,7 @@ def test_gateway_manifests_backing_lb_pending_falls_back_after_two_slices(monkey
         {
             "apiVersion": "gateway.networking.k8s.io/v1",
             "kind": "Gateway",
-            "metadata": {"name": "lens-gateway", "namespace": "lens-gateway"},
+            "metadata": {"name": "lens-gateway", "namespace": LENS_NAMESPACE},
             "spec": {"gatewayClassName": provider},
             "status": {
                 "conditions": [
@@ -3544,7 +4051,7 @@ def test_gateway_manifests_explicit_nodeport_or_clusterip_skips_fallback(monkeyp
         cluster,
         gateway={
             "provider": provider,
-            "namespace": "lens-gateway",
+            "namespace": LENS_NAMESPACE,
             "name": "lens-gateway",
             "serviceType": service_type,
         },
@@ -3567,7 +4074,7 @@ def test_gateway_manifests_explicit_nodeport_or_clusterip_skips_fallback(monkeyp
     wait = OperationWait(
         kind="gateway-programmed",
         target="gateway/lens-gateway",
-        namespace="lens-gateway",
+        namespace=LENS_NAMESPACE,
         timeout_seconds=20,
     )
     with pytest.raises(execution.OperationWaitFailedError):
@@ -3600,7 +4107,7 @@ def test_istio_gateway_nodeport_fallback_propagates_401_and_403_errors(stage, st
     cluster = _cluster(f"istio-auth-{stage}-{expected_exc.__name__}")
     state = _store_plan_state(
         cluster,
-        gateway={"provider": "istio", "namespace": "lens-gateway", "name": "lens-gateway"},
+        gateway={"provider": "istio", "namespace": LENS_NAMESPACE, "name": "lens-gateway"},
     )
     gw_op = next(
         op for op in cluster_router.build_operations(state.plan, cluster_id=cluster.id) if op.id == "gateway.manifests"
@@ -3712,7 +4219,7 @@ def test_executor_istio_provider_resolves_istioctl_in_worker_thread_and_executes
     cluster = _cluster("istio-provider-unit")
     state = _store_plan_state(
         cluster,
-        gateway={"provider": "istio", "namespace": "lens-gateway", "name": "lens-gateway"},
+        gateway={"provider": "istio", "namespace": LENS_NAMESPACE, "name": "lens-gateway"},
     )
     provider_op = next(
         op for op in cluster_router.build_operations(state.plan, cluster_id=cluster.id) if op.id == "gateway.provider.0"
@@ -3770,7 +4277,7 @@ def test_executor_istio_provider_resolves_istioctl_in_worker_thread_and_executes
         stored = _store_plan(
             client,
             api_cluster,
-            gateway={"provider": "istio", "namespace": "lens-gateway", "name": "lens-gateway"},
+            gateway={"provider": "istio", "namespace": LENS_NAMESPACE, "name": "lens-gateway"},
         )
         api_state = _stored_state(api_cluster.id)
         _mock_plan_evaluation(monkeypatch, _operation_report(api_state, user_ids=("gateway.provider.0",)))
@@ -3910,7 +4417,7 @@ def test_executor_istioctl_resolution_runtime_failures_return_502(monkeypatch):
         stored = _store_plan(
             client,
             api_cluster,
-            gateway={"provider": "istio", "namespace": "lens-gateway", "name": "lens-gateway"},
+            gateway={"provider": "istio", "namespace": LENS_NAMESPACE, "name": "lens-gateway"},
         )
         api_state = _stored_state(api_cluster.id)
         _mock_plan_evaluation(monkeypatch, _operation_report(api_state, user_ids=("gateway.provider.0",)))
@@ -4129,7 +4636,7 @@ async def test_execute_user_operation_nfd_coexistence_scenarios():
     cluster = _cluster("executor-nfd-coexistence")
     plan = normalize_plan(
         {
-            "gateway": {"provider": "gke", "namespace": "lens-gateway", "name": "lens-gateway"},
+            "gateway": {"provider": "gke", "namespace": LENS_NAMESPACE, "name": "lens-gateway"},
             "accelerators": [{"vendor": "nvidia", "mode": "plugin"}],
             "storage": {"kind": "none"},
             "hfTokenSecret": {"tokenSource": "existing-secret:hf", "secretNamespace": "lens-gateway"},
@@ -4213,14 +4720,14 @@ async def test_execute_user_operation_nfd_coexistence_scenarios():
             {
                 "metadata": {
                     "name": "nvidia-device-plugin-node-feature-discovery-master",
-                    "namespace": "kube-system",
+                    "namespace": plan.lens_namespace,
                     "annotations": {"meta.helm.sh/release-name": "nvidia-device-plugin"},
                 }
             },
         ],
         daemonsets=[
             {
-                "metadata": {"name": "nvidia-device-plugin", "namespace": "kube-system"},
+                "metadata": {"name": "nvidia-device-plugin", "namespace": plan.lens_namespace},
                 "status": {"desiredNumberScheduled": 1, "numberReady": 1},
             }
         ],
@@ -4239,14 +4746,14 @@ async def test_execute_user_operation_nfd_coexistence_scenarios():
             {
                 "metadata": {
                     "name": "nvidia-device-plugin-node-feature-discovery-master",
-                    "namespace": "kube-system",
+                    "namespace": plan.lens_namespace,
                     "annotations": {"meta.helm.sh/release-name": "nvidia-device-plugin"},
                 }
             }
         ],
         daemonsets=[
             {
-                "metadata": {"name": "nvidia-device-plugin", "namespace": "kube-system"},
+                "metadata": {"name": "nvidia-device-plugin", "namespace": plan.lens_namespace},
                 "status": {"desiredNumberScheduled": 1, "numberReady": 1},
             }
         ],
@@ -4259,7 +4766,7 @@ async def test_execute_user_operation_nfd_coexistence_scenarios():
             {
                 "metadata": {
                     "name": "nvidia-device-plugin-node-feature-discovery-master",
-                    "namespace": "kube-system",
+                    "namespace": plan.lens_namespace,
                     "annotations": {"meta.helm.sh/release-name": "nvidia-device-plugin"},
                 }
             }
@@ -4555,3 +5062,80 @@ async def test_execute_user_operation_fails_fast_422_when_cluster_unschedulable(
         assert "0/1 schedulable healthy nodes" in exc.value.message
         assert "DiskPressure=True" in exc.value.message
         assert not any(cmd[0] in {"helm", "istioctl"} for cmd in runner.calls)
+
+
+@pytest.mark.asyncio
+async def test_run_component_decision_is_captured_once_for_all_operations(monkeypatch):
+    from types import SimpleNamespace
+
+    cluster = _cluster("component-decision")
+    calls: list[int] = []
+
+    async def absent(_cluster, _state, **_kwargs):
+        calls.append(1)
+        return {"gateway:envoy-ai-gateway": {"state": "absent"}}
+
+    monkeypatch.setattr(cluster_router, "_fresh_component_detections", absent)
+    state = SimpleNamespace(plan=None, plan_hash="hash")
+    first = await cluster_router._run_component_decision(cluster, state, "run-token", "gateway:envoy-ai-gateway")
+
+    async def installed(_cluster, _state, **_kwargs):
+        calls.append(1)
+        return {"gateway:envoy-ai-gateway": {"state": "installed"}}
+
+    monkeypatch.setattr(cluster_router, "_fresh_component_detections", installed)
+    second = await cluster_router._run_component_decision(cluster, state, "run-token", "gateway:envoy-ai-gateway")
+    assert first == second == {"state": "absent"}
+    assert len(calls) == 1
+
+    operations = [
+        SimpleNamespace(id="gateway.provider.0", component_key="gateway:envoy-ai-gateway"),
+        SimpleNamespace(id="gateway.provider.1", component_key="gateway:envoy-ai-gateway"),
+        SimpleNamespace(id="gateway.provider.2", component_key="gateway:envoy-ai-gateway"),
+    ]
+    assert (
+        cluster_router._component_group_last_operation_id(operations, "gateway:envoy-ai-gateway")
+        == "gateway.provider.2"
+    )
+
+
+@pytest.mark.asyncio
+async def test_gatewayclass_ownership_reuses_matching_and_rejects_conflicts():
+    document = {
+        "apiVersion": "gateway.networking.k8s.io/v1",
+        "kind": "GatewayClass",
+        "metadata": {"name": "envoy-ai-gateway"},
+        "spec": {"controllerName": "gateway.envoyproxy.io/gatewayclass-controller"},
+    }
+
+    class _Runner:
+        def __init__(self, responses):
+            self.responses = list(responses)
+            self.calls: list[tuple[str, ...]] = []
+
+        async def run(self, argv, **_kwargs):
+            self.calls.append(tuple(argv))
+            return self.responses.pop(0)
+
+    matching = _Runner([CommandResult(("kubectl",), 0, json.dumps({"spec": document["spec"]}), "")])
+    await _ORIGINAL_ENSURE_GATEWAYCLASS(matching, "gateway.manifests", document)
+    assert len(matching.calls) == 1
+
+    conflict = _Runner(
+        [CommandResult(("kubectl",), 0, json.dumps({"spec": {"controllerName": "other.example/controller"}}), "")]
+    )
+    with pytest.raises(execution.OperationExecutionError) as error:
+        await _ORIGINAL_ENSURE_GATEWAYCLASS(conflict, "gateway.manifests", document)
+    assert error.value.code == "gatewayclass_conflict"
+
+    created = _Runner(
+        [
+            CommandResult(
+                ("kubectl",), 1, "", "Error from server (NotFound): gatewayclasses.gateway.networking.k8s.io not found"
+            ),
+            CommandResult(("kubectl",), 0, "", ""),
+        ]
+    )
+    await _ORIGINAL_ENSURE_GATEWAYCLASS(created, "gateway.manifests", document)
+    assert len(created.calls) == 2
+    assert created.calls[1][:3] == ("kubectl", "apply", "-f")

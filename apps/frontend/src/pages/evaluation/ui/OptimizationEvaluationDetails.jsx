@@ -1,13 +1,15 @@
 import { downloadBlob } from '../../../shared/lib/download';
 import { evaluationApi as api, confirmEvaluationPlans, evaluationPlanReview, retryEvaluationWorkflow } from '../model/client';
 import { DeploymentPlanReview } from './EvaluationTaskWizard';
-import { DeploymentPermissionHandoff } from '../../deployment/ui/DeploymentPlanReview';
+import { DeploymentPermissionHandoff, NamespacePoolHandoff } from '../../deployment/ui/DeploymentPlanReview';
 import {
     deploymentPermissionPayload,
     formatHandoffNamespace,
     generateDeploymentBootstrapScript,
     isDeploymentAdminSetupError,
+    isNamespacePoolExhaustedError,
     mergeBootstrapRemediationTargets,
+    namespacePoolHandoff,
     parseDeploymentAdminSetupError,
     verifiedTargetNamespacesMap,
     verifyDeploymentBootstrap,
@@ -360,6 +362,7 @@ export default function OptimizationEvaluationDetails({ onNavigate }) {
     const [reviewError, setReviewError] = useState('');
     const [acknowledgeUnknown, setAcknowledgeUnknown] = useState(false);
     const [adminHandoff, setAdminHandoff] = useState(null);
+    const [poolHandoff, setPoolHandoff] = useState(null);
     const mountedRef = useRef(true);
     const handoffVersionRef = useRef(0);
     const resetAdminHandoff = useCallback(() => {
@@ -585,6 +588,10 @@ export default function OptimizationEvaluationDetails({ onNavigate }) {
             await loadDetails();
         } catch (failure) {
             if (!mountedRef.current || version !== handoffVersionRef.current) return;
+            if (isNamespacePoolExhaustedError(failure)) {
+                setPoolHandoff({ ...namespacePoolHandoff(failure), retry: 'confirm' });
+                return;
+            }
             if (isDeploymentAdminSetupError(failure)) {
                 await openDetailsAdminSetupFromError(failure, {
                     mode: 'evaluation-confirm',
@@ -814,6 +821,10 @@ export default function OptimizationEvaluationDetails({ onNavigate }) {
             if (modelToken) setRetryTokens((current) => ({ ...current, [key]: "" }));
             await loadDetails();
         } catch (nextError) {
+            if (action === 'restart' && isNamespacePoolExhaustedError(nextError)) {
+                setPoolHandoff({ ...namespacePoolHandoff(nextError), retry: 'restart' });
+                return;
+            }
             if (action === 'restart' && isDeploymentAdminSetupError(nextError)) {
                 await openDetailsAdminSetupFromError(nextError, {
                     mode: 'evaluation-retry',
@@ -845,6 +856,22 @@ export default function OptimizationEvaluationDetails({ onNavigate }) {
             onSubjectOverrideChange={(next) => setAdminHandoff(prev => (prev ? { ...prev, subjectOverride: next } : prev))}
             onDismissAdminHandoff={resetAdminHandoff}
         />
+        {poolHandoff && (
+            <NamespacePoolHandoff
+                clusterId={poolHandoff.clusterId || details?.workflow?.cluster_id || ''}
+                handoff={poolHandoff}
+                onHandoffChange={setPoolHandoff}
+                busy={reviewBusy}
+                actionLabel={poolHandoff.retry === 'confirm' ? 'Verify pool & start evaluation' : 'Verify pool'}
+                onDismiss={() => setPoolHandoff(null)}
+                onVerified={async () => {
+                    const retry = poolHandoff.retry;
+                    setPoolHandoff(null);
+                    if (retry === 'confirm' && preparedReview?.workflow) await confirmReview();
+                    else await loadDetails();
+                }}
+            />
+        )}
         {!preparedReview?.plan && adminHandoff && (
             <DeploymentPermissionHandoff
                 mode="bootstrap"

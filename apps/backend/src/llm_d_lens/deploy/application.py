@@ -96,17 +96,35 @@ def single_case_namespace_lookup(request, case) -> tuple[str | None, str | None]
     )
 
 
-async def resolve_bootstrapped_target_namespace(cluster_id: str, request, case) -> str | None:
-    """Validate an explicit target_namespace and confirm its cluster bootstrap marker."""
+async def resolve_bootstrapped_target_namespace(
+    cluster_id: str, request, case, *, owner_user_id: str | None = None
+) -> str | None:
+    """Validate an explicit target_namespace: a pool namespace this owner holds a claim on."""
     from llm_d_lens.deploy import capabilities
+    from llm_d_lens.deploy.namespace_pool import validate_claim
 
     case_prov = case.create_request.provenance or {}
     requested_ns = request.provenance.get("target_namespace") or case_prov.get("target_namespace")
     if isinstance(requested_ns, str) and requested_ns.strip():
         validated_ns = capabilities.validate_deployment_namespace(requested_ns.strip(), cluster_id=cluster_id)
-        if await capabilities.is_bootstrap_marker_present(cluster_id, validated_ns):
-            return validated_ns
+        return validate_claim(
+            cluster_id, validated_ns, owner_user_id=owner_user_id, claim_id=request.provenance.get("namespace_claim_id")
+        )
     return None
+
+
+async def ensure_pool_capacity(cluster_id: str, run) -> None:
+    """Fail before persisting a run when the namespace pool cannot place its unbound cases."""
+    if cluster_registry.get_cluster(cluster_id) is None:
+        return
+    from llm_d_lens.deploy.namespace_pool import ensure_capacity
+
+    unbound = 0
+    for case in run.cases:
+        policy = (case.create_request.deployment_policy.value or {}).get("namespace_policy") or {}
+        if not (isinstance(policy, dict) and policy.get("exact")):
+            unbound += 1
+    await ensure_capacity(cluster_id, unbound)
 
 
 class DuplicateActiveDeploymentNameError(ValueError):
@@ -276,6 +294,7 @@ def bind_single_case_target_namespace(run, case, verified_ns: str | None) -> Non
         run.provenance.pop("target_namespace", None)
         if case.create_request.provenance is not None:
             case.create_request.provenance.pop("target_namespace", None)
+            case.create_request.provenance.pop("namespace_claim_id", None)
         policy_value = dict(case.create_request.deployment_policy.value or {})
         ns_policy = policy_value.get("namespace_policy")
         if isinstance(ns_policy, dict) and "exact" in ns_policy:
@@ -409,6 +428,7 @@ class DeploymentRunManager:
         request.provenance["deployment_source"] = cluster_deployment_source(session, deployment_source)
         run = DeploymentPlanService(self.store).build_run(request)
         async with self.verified_namespace_binding(run, request, session.server_id, owner_user_id):
+            await ensure_pool_capacity(session.server_id, run)
             with self._create_run_lock:
                 ensure_unique_active_deployment_names(self.store, session.server_id, run)
                 run = self.store.create_run(run)
@@ -441,8 +461,19 @@ class DeploymentRunManager:
         try:
             verified_ns = consumed_ns
             if verified_ns is None:
-                verified_ns = await resolve_bootstrapped_target_namespace(server_id, request, case)
+                verified_ns = await resolve_bootstrapped_target_namespace(
+                    server_id, request, case, owner_user_id=owner_user_id
+                )
             if verified_ns:
+                from llm_d_lens.deploy.namespace_pool import validate_claim
+
+                validate_claim(
+                    server_id,
+                    verified_ns,
+                    owner_user_id=owner_user_id,
+                    claim_id=request.provenance.get("namespace_claim_id"),
+                )
+                case.create_request.provenance["namespace_claim_id"] = request.provenance.get("namespace_claim_id")
                 ensure_namespace_not_used_by_active_execution(self.store, verified_ns)
             bind_single_case_target_namespace(run, case, verified_ns)
             yield

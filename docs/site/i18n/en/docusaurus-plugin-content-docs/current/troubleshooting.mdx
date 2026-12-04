@@ -24,7 +24,9 @@ seconds and retry, or check the install operation's log drawer for a
 **Cause:** the Gateway's `LoadBalancer` Service has no external address, so
 Envoy Gateway never assigns one. **Fix:** on cloud clusters the provider
 assigns it; on local kind clusters install `cloud-provider-kind` or MetalLB.
-Check with `kubectl get svc -n envoy-gateway-system`.
+Check with `kubectl get svc -n <lens-namespace>` (for example
+`lens-system-1234abcd`); a provider reused from before registration may still be
+in `envoy-gateway-system`.
 
 ## HTTPRoute `ResolvedRefs=False` (`InvalidKind`) for InferencePool
 
@@ -35,8 +37,10 @@ its inference-pool addon. Without it, routes to `InferencePool` return 500.
 Using the target cluster's kubeconfig, run:
 
 ```bash
+# Use the cluster's unified lens namespace; a reused pre-existing provider may
+# instead live in envoy-gateway-system.
 helm upgrade -i eg oci://docker.io/envoyproxy/gateway-helm \
-  --version v1.8.1 -n envoy-gateway-system --create-namespace \
+  --version v1.8.1 -n <lens-namespace> --create-namespace \
   -f https://raw.githubusercontent.com/envoyproxy/ai-gateway/v0.7.0/manifests/envoy-gateway-values.yaml \
   -f https://raw.githubusercontent.com/envoyproxy/ai-gateway/v0.7.0/examples/inference-pool/envoy-gateway-values-addon.yaml
 ```

@@ -2906,7 +2906,25 @@ def _clear_owned_case_namespace(
             sibling.pop("target_namespace", None)
 
 
+def _pool_claim_held(workflow: Mapping[str, Any], namespace: str, claim_id: str | None) -> bool:
+    """Only a pool namespace this workflow's owner claimed is pinned; otherwise the pool allocates one."""
+    from llm_d_lens.deploy.namespace_pool import NamespacePoolError, validate_claim
+
+    cluster_id = workflow.get("cluster_id")
+    if not cluster_id:
+        return False
+    try:
+        validate_claim(str(cluster_id), namespace, owner_user_id=workflow.get("owner_user_id"), claim_id=claim_id)
+    except NamespacePoolError:
+        return False
+    return True
+
+
 def _permission_preflight_error_response(error: Exception) -> JSONResponse | None:
+    from llm_d_lens.deploy.namespace_pool import NamespacePoolError
+
+    if isinstance(error, NamespacePoolError):
+        return JSONResponse(status_code=error.status_code, content=error.to_response_payload())
     if isinstance(error, DeploymentAdminSetupRequiredError):
         return JSONResponse(status_code=403, content=error.to_response_payload())
     if isinstance(error, (DeploymentClusterAuthError, ClusterInventoryAuthError)):
@@ -2951,17 +2969,28 @@ def _validate_requested_target_namespaces(
     *,
     cluster_id: str | None,
     cases: list[dict],
+    owner_user_id: str | None = None,
+    claim_ids: Mapping[str, str] | None = None,
 ) -> dict[str, str]:
     if not requested_namespaces:
         return {}
     valid_keys: set[str] = set()
+    frozen_by_key: dict[str, str] = {}
     for case in cases:
         if case.get("baseline_type") == "kubernetes-service":
             continue
         group_id = case.get("deployment_group_id") or case["id"]
         valid_keys.add(group_id)
         if case.get("prepared_plan_id"):
-            valid_keys.add(f"{group_id}:{case['prepared_plan_id']}")
+            from llm_d_lens.db.dao.deployment_plan import DeploymentPlanDao
+
+            plan_key = f"{group_id}:{case['prepared_plan_id']}"
+            valid_keys.add(plan_key)
+            plan = DeploymentPlanDao().get(case["prepared_plan_id"])
+            if plan and plan.cluster_id == cluster_id and plan.owner_user_id == owner_user_id:
+                artifacts = plan.payload.get("artifacts", [])
+                if len(artifacts) == 1 and (frozen := artifacts[0].get("context", {}).get("namespace")):
+                    frozen_by_key.update({group_id: frozen, plan_key: frozen})
     validated: dict[str, str] = {}
     seen_namespaces: set[str] = set()
     for raw_key, raw_ns in requested_namespaces.items():
@@ -2979,6 +3008,11 @@ def _validate_requested_target_namespaces(
                 status_code=422,
             )
         validated_ns = capabilities.validate_deployment_namespace(raw_ns, cluster_id=cluster_id)
+        if cluster_id and frozen_by_key.get(key) != validated_ns:
+            # Only a pool namespace this Lens holds a claim on can be pinned; otherwise the pool allocates one.
+            from llm_d_lens.deploy.namespace_pool import validate_claim
+
+            validate_claim(cluster_id, validated_ns, owner_user_id=owner_user_id, claim_id=(claim_ids or {}).get(key))
         if validated_ns in seen_namespaces:
             raise DeploymentCapabilityValidationError(
                 f"duplicate target namespace {validated_ns!r} across deployment groups",
@@ -3002,6 +3036,8 @@ def _apply_requested_target_namespaces(
         requested_namespaces,
         cluster_id=cluster_id,
         cases=workflow.get("cases", []),
+        owner_user_id=workflow.get("owner_user_id"),
+        claim_ids=workflow.get("namespace_claim_ids"),
     )
     if not validated:
         return {}
@@ -3017,6 +3053,9 @@ def _apply_requested_target_namespaces(
         target_ns = validated.get(plan_key) if plan_key and plan_key in validated else validated.get(group_id)
         if target_ns:
             case["target_namespace"] = target_ns
+            case["namespace_claim_id"] = (workflow.get("namespace_claim_ids") or {}).get(
+                plan_key if plan_key in validated else group_id
+            )
     return validated
 
 
@@ -3172,6 +3211,8 @@ async def _preflight_evaluation_permissions(
         requested_namespaces,
         cluster_id=cluster_id,
         cases=workflow.get("cases", []),
+        owner_user_id=owner_user_id,
+        claim_ids=workflow.get("namespace_claim_ids"),
     )
     if not cluster_id or cluster_registry.get_cluster(cluster_id) is None:
         return _apply_requested_target_namespaces(
@@ -3187,6 +3228,15 @@ async def _preflight_evaluation_permissions(
         include_prepared_plans=include_prepared_plans,
         only_pending=only_pending,
     )
+    # Cases without a namespace get one from the deployment namespace pool when they deploy; every
+    # available pool namespace already passed the deployment access check, so only capacity is checked.
+    from llm_d_lens.deploy.namespace_pool import ensure_capacity
+
+    unbound = [target for target in targets if not (target.namespace and target.namespace.strip())]
+    if unbound:
+        # The workflow awaits each deployment, benchmark and cleanup before starting the next group.
+        await ensure_capacity(cluster_id, 1)
+    targets = [target for target in targets if target.namespace and target.namespace.strip()]
     if not targets:
         return {}
     report = await capabilities.check_deployment_permissions(
@@ -3203,7 +3253,6 @@ async def _preflight_evaluation_permissions(
     if not resolved_by_key and len(targets) == 1 and report.get("namespace"):
         resolved_by_key = {targets[0].key: report["namespace"]}
 
-    can_create_ns = bool(report.get("canCreateNamespaces"))
     for case in workflow.get("cases", []):
         if case.get("baseline_type") == "kubernetes-service" or case.get("status") == "succeeded":
             continue
@@ -3220,7 +3269,7 @@ async def _preflight_evaluation_permissions(
         if not resolved_ns:
             continue
         explicitly_requested = group_id in validated or (plan_key is not None and plan_key in validated)
-        if not can_create_ns or explicitly_requested:
+        if plan_id or explicitly_requested:
             case["target_namespace"] = resolved_ns
             if plan_id:
                 capabilities.record_verified_namespace(
@@ -3332,8 +3381,14 @@ def _evaluation_deployment_request(workflow: dict, case: dict) -> DeploymentRunC
         "evaluation_case_id": case["id"],
         "preserve_deployment": bool(case.get("preserve_deployment")),
     }
-    if isinstance(target_ns, str) and target_ns.strip() and not case.get("prepared_plan_id"):
+    if (
+        isinstance(target_ns, str)
+        and target_ns.strip()
+        and not case.get("prepared_plan_id")
+        and _pool_claim_held(workflow, target_ns.strip(), case.get("namespace_claim_id"))
+    ):
         provenance["target_namespace"] = target_ns.strip()
+        provenance["namespace_claim_id"] = case.get("namespace_claim_id")
     return DeploymentRunCreateRequest(
         configurations=[configuration],
         runtime_binding=runtime_binding,
@@ -3451,7 +3506,12 @@ async def _execute_evaluation(workflow_id: str) -> None:
                 if ready_case is None:
                     deploy_req = _evaluation_deployment_request(workflow, case)
                     target_ns = case.get("target_namespace")
-                    if isinstance(target_ns, str) and target_ns.strip() and not case.get("prepared_plan_id"):
+                    if (
+                        isinstance(target_ns, str)
+                        and target_ns.strip()
+                        and not case.get("prepared_plan_id")
+                        and _pool_claim_held(workflow, target_ns.strip(), case.get("namespace_claim_id"))
+                    ):
                         target_ns = target_ns.strip()
                         binding_id = f"eval:{workflow['id']}:{case['id']}"
                         deploy_req.provenance["agentic_deployment_run_id"] = binding_id
@@ -8788,6 +8848,7 @@ async def create_evaluation(request: EvaluationCreateRequest, http_request: Requ
             raise HTTPException(status_code=409, detail=str(error)) from error
         case["deployment_configuration"] = baseline.model_dump(mode="json")
     try:
+        workflow["namespace_claim_ids"] = request.namespace_claim_ids
         _apply_requested_target_namespaces(
             workflow,
             request.target_namespaces,
@@ -8879,6 +8940,7 @@ async def confirm_evaluation_plans(workflow_id: str, request: EvaluationPlanConf
         ):
             raise HTTPException(status_code=409, detail="Preflight failed or unknown constraints were not acknowledged")
     try:
+        workflow["namespace_claim_ids"] = {**(workflow.get("namespace_claim_ids") or {}), **request.namespace_claim_ids}
         await _preflight_evaluation_permissions(
             workflow,
             cluster_id=workflow.get("cluster_id"),
@@ -8955,11 +9017,17 @@ async def retry_workflow_run(
         detail="evaluate workflow run is not accessible",
     )
     retry_request = request if isinstance(request, EvaluationRetryRequest) else EvaluationRetryRequest()
+    workflow["namespace_claim_ids"] = {
+        **(workflow.get("namespace_claim_ids") or {}),
+        **retry_request.namespace_claim_ids,
+    }
     try:
         requested_namespaces = _validate_requested_target_namespaces(
             retry_request.target_namespaces,
             cluster_id=workflow.get("cluster_id"),
             cases=workflow.get("cases", []),
+            owner_user_id=workflow.get("owner_user_id"),
+            claim_ids=workflow["namespace_claim_ids"],
         )
     except Exception as error:
         handled = _permission_preflight_error_response(error)
