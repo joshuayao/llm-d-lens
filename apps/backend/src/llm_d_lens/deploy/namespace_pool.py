@@ -1052,6 +1052,27 @@ def _target_numbers(entries: Iterable[DeploymentPoolNamespace], minimum_total: i
     return list(range(1, highest + 1))
 
 
+def known_pool_namespaces(cluster_id: str) -> list[str]:
+    """Pool namespace names Lens knows for a cluster without a cluster-wide namespace list.
+
+    The database cache covers namespaces Lens expanded beyond the initial pool;
+    the initial ``lens-deploy-01`` .. ``lens-deploy-20`` names are always
+    included so a fresh installation is scanned even before the first refresh.
+    Cached entries known not to exist or not to be authorized are omitted so a
+    pending expansion does not make the whole scan unreadable.
+    """
+    entries = _dao().list(cluster_id)
+    by_namespace = {entry.namespace: entry for entry in entries}
+    names = set()
+    for number in _target_numbers(entries, INITIAL_POOL_SIZE):
+        name = pool_namespace_name(number)
+        entry = by_namespace.get(name)
+        if entry is not None and (not entry.exists or entry.state == PoolNamespaceState.PENDING_AUTHORIZATION):
+            continue
+        names.add(name)
+    return sorted(names, key=lambda name: (pool_number(name) or 0, name))
+
+
 async def refresh_pool(cluster_id: str, *, runner: Any = None) -> list[DeploymentPoolNamespace]:
     """Re-read the pool under the cluster lock and self-heal Lens storage leftovers."""
     active = _runner_for(cluster_id, runner)

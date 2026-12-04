@@ -1813,19 +1813,28 @@ async def _delete_execution_records(
     *,
     delete_namespace: bool,
     store: Any | None = None,
+    clean_pool_namespace: bool = True,
 ) -> None:
     from types import SimpleNamespace
 
+    from llm_d_lens.deploy.namespace_pool import is_pool_namespace
     from llm_d_lens.deploy.worker import DeploymentRunWorker
 
     target_store = store if store is not None else _get_store()
-    if not context.run_id and not delete_namespace:
+    # A pool namespace always belongs to its deployment: deleting the record
+    # must clean the workloads and release the Lease even when the caller
+    # asked to keep the namespace. The flag only controls non-pool namespaces.
+    pool_cleanup = bool(clean_pool_namespace and context.namespace and is_pool_namespace(context.namespace))
+    cleanup_required = delete_namespace or pool_cleanup
+    if not context.run_id and not cleanup_required:
         target_store.delete_execution(context.execution_id)
         DeploymentRunWorker._revoke_execution_shares([context.execution_id])
         await _stop_execution_port_forward(context)
         return
+    if not context.run_id:
+        raise ValueError("deployment pool namespace cleanup requires an active deployment run")
     manager = _get_run_manager()
-    if delete_namespace:
+    if cleanup_required:
         worker = manager.worker_for_run(context.run_id)
     else:
         local_delete = getattr(manager, "worker_for_local_delete", None)
@@ -1834,7 +1843,7 @@ async def _delete_execution_records(
             if callable(local_delete)
             else DeploymentRunWorker(target_store, SimpleNamespace())
         )
-    await worker.delete_case_execution(context.run_id, context.case_id, delete_namespace=delete_namespace)
+    await worker.delete_case_execution(context.run_id, context.case_id, delete_namespace=cleanup_required)
     await _stop_execution_port_forward(context)
 
 
@@ -1842,9 +1851,12 @@ async def delete_execution(execution_id: str, *, delete_namespace: bool = True) 
     """Remove a deployment's Prism records, optionally cleaning its cluster resources first.
 
     A deployment still used by another module is never destroyed, and cleanup
-    failures keep the records so the delete can be retried. When
-    ``delete_namespace`` is false, the Kubernetes namespace and its workloads
-    are left running and only Prism's own records are dropped.
+    failures keep the records so the delete can be retried. Deleting a
+    deployment in a pool namespace always cleans its workloads and releases
+    the claim Lease while keeping the namespace, whichever value
+    ``delete_namespace`` takes. For any other namespace, a false
+    ``delete_namespace`` leaves the Kubernetes namespace and its workloads
+    running and only drops Prism's own records.
     """
     from llm_d_lens.deploy.runtime.composition import RuntimeConfigurationError
 
@@ -1890,7 +1902,9 @@ async def verify_execution_cleanup(
         if not context.namespace or not context.cluster_id:
             if delete_record_on_verify or force_delete_record:
                 try:
-                    await _delete_execution_records(context, delete_namespace=False, store=store)
+                    await _delete_execution_records(
+                        context, delete_namespace=False, store=store, clean_pool_namespace=False
+                    )
                 except auth_errors:
                     raise
                 except DeploymentInUseError as error:
@@ -1956,7 +1970,7 @@ async def verify_execution_cleanup(
             return {**verification, "deleted": False}
 
         try:
-            await _delete_execution_records(context, delete_namespace=False, store=store)
+            await _delete_execution_records(context, delete_namespace=False, store=store, clean_pool_namespace=False)
         except auth_errors:
             raise
         except DeploymentInUseError as error:

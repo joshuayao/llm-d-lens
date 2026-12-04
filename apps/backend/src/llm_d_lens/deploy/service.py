@@ -942,10 +942,12 @@ class GuideAdapterDeploymentService:
                 )
             )
         status = DeploymentStatus.CLEANED_UP if cleanup.get("cleaned_up", False) else DeploymentStatus.FAILED
-        if cleanup.get("cleaned_up", False):
-            warning = await _release_pool_namespace(execution, cleaned_up=True)
-            if warning:
-                cleanup = {**cleanup, "namespace_pool_warning": warning}
+        # A killed deployment no longer owns its pool namespace, so release the
+        # Lease after the cleanup attempt even when resource removal was only
+        # partial; the namespace is marked unavailable until it is empty again.
+        warning = await _release_pool_namespace(execution, cleaned_up=bool(cleanup.get("cleaned_up", False)))
+        if warning:
+            cleanup = {**cleanup, "namespace_pool_warning": warning}
         updated = execution.model_copy(
             update={
                 "status": status,
@@ -1055,10 +1057,12 @@ class GuideAdapterDeploymentService:
 
         await _stop_execution_port_forward(execution)
         cluster_id = str((execution.provenance or {}).get("cluster_server_id") or "") or None
+        pool_namespace = False
         if cluster_id and execution.namespace:
             from llm_d_lens.deploy.namespace_pool import is_pool_namespace  # noqa: PLC0415
 
-            if not is_pool_namespace(execution.namespace):
+            pool_namespace = is_pool_namespace(execution.namespace)
+            if not pool_namespace:
                 # Pool namespaces keep their Bound satellite PVC/PV as baseline
                 # storage for reuse; only volume deletion removes those objects.
                 from llm_d_lens.deploy.orphans import delete_satellite_pv  # noqa: PLC0415
@@ -1074,6 +1078,19 @@ class GuideAdapterDeploymentService:
         pool_warning = await _release_pool_namespace(execution, cleaned_up=bool(cleanup.get("cleaned_up", False)))
         if pool_warning:
             cleanup = {**cleanup, "namespace_pool_warning": pool_warning}
+        elif pool_namespace and cluster_id and not cleanup.get("cleaned_up", False):
+            # Pool cleanup keeps the namespace, so the provider's namespace-delete
+            # failure is not an administrator handoff: releasing the Lease already
+            # removed this deployment's resources and returned the namespace.
+            from llm_d_lens.deploy.namespace_pool import pool_managed  # noqa: PLC0415
+
+            if pool_managed(cluster_id):
+                cleanup = {
+                    **cleanup,
+                    "cleaned_up": True,
+                    "namespace_kept": True,
+                    "namespace_pool_released": True,
+                }
         if not cleanup.get("cleaned_up", False):
             from llm_d_lens.cluster.service import _is_forbidden_output, _is_unauthorized_output
             from llm_d_lens.deploy.capabilities import DeploymentClusterAuthError, redact_kubectl_error

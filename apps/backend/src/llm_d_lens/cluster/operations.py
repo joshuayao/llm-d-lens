@@ -87,6 +87,7 @@ from .capabilities import (
     GATEWAY_INSTALL_NAMESPACES,
     MODEL_CACHE_TOKEN_SECRET,
     CheckRule,
+    check_rules_for_plan,
     step_units,
 )
 from .gateway_crds import REQUIRED_CRDS, manifest_urls
@@ -97,6 +98,7 @@ from .images import (
     prepull_images,
     render_image_puller_daemonset,
 )
+from .models import LENS_HELM_RELEASE_LABELS
 from .plan import MONITORING_NAMESPACE, AcceleratorPlan, ProvisioningPlan, plan_hash16
 from .service import CLUSTER_ID_LABEL, LENS_NAMESPACE_LABELS
 
@@ -346,7 +348,7 @@ def _gateway_namespace_operation(plan: ProvisioningPlan) -> Operation:
     return Operation(
         id="gateway.namespace",
         step="gateway",
-        title="Create the gateway namespace",
+        title="Check the gateway namespace; create only if missing",
         scope="cluster",
         namespace=None,
         apply=OperationApply(kind="manifests", manifests=(manifest,), create_if_absent=True),
@@ -360,6 +362,7 @@ def _gateway_namespace_operation(plan: ProvisioningPlan) -> Operation:
         ),
         # Namespace creation is synchronous; there is no workload to roll out
         # or condition to wait for.
+        component_key=f"namespace:{plan.gateway.namespace}",
     )
 
 
@@ -399,6 +402,7 @@ def _inotify_operation(plan: ProvisioningPlan, *, gateway_namespace_planned: boo
         # A create-mode namespace operation owns the Namespace; the DaemonSet
         # must wait for it. An existing namespace needs no such edge.
         depends_on=("gateway.namespace",) if gateway_namespace_planned else (),
+        component_key="inotify",
     )
 
 
@@ -424,7 +428,10 @@ def _gateway_crds_operation(plan: ProvisioningPlan) -> Operation:
     return Operation(
         id="gateway.crds",
         step="gateway",
-        title="Install the pinned Gateway API CRDs",
+        title=(
+            "Check the shared Gateway's pinned Gateway API CRDs; install only if missing "
+            "(required even when the llm-d stack CRDs option is off)"
+        ),
         scope="cluster",
         namespace=None,
         apply=OperationApply(
@@ -552,6 +559,8 @@ def _rewrite_provider_command(
             sort_keys=False,
         )
         rewritten += ["--values", "-"]
+    if "--labels" not in rewritten:
+        rewritten += ["--labels", LENS_HELM_RELEASE_LABELS]
     if "--wait" not in rewritten:
         rewritten.append("--wait")
     return tuple(rewritten), stdin
@@ -610,7 +619,7 @@ def _provider_operations(plan: ProvisioningPlan) -> list[Operation]:
             Operation(
                 id=operation_id,
                 step="gateway",
-                title=f"Install {spec.display_name} ({index + 1}/{len(spec.install_commands)})",
+                title=f"Check {spec.display_name} ({index + 1}/{len(spec.install_commands)}); install only if missing",
                 scope="cluster",
                 namespace=namespace,
                 apply=OperationApply(
@@ -709,7 +718,7 @@ def _gateway_manifests_operation(plan: ProvisioningPlan, provider_ids: tuple[str
     return Operation(
         id="gateway.manifests",
         step="gateway",
-        title="Apply the shared inference Gateway",
+        title="Check the shared inference Gateway; apply only if missing",
         scope="mixed",
         namespace=plan.gateway.namespace,
         apply=OperationApply(
@@ -727,6 +736,7 @@ def _gateway_manifests_operation(plan: ProvisioningPlan, provider_ids: tuple[str
         ),
         requirement=OperationRequirement(checks=_gateway_manifest_checks(plan)),
         depends_on=tuple(dependencies),
+        component_key="gateway.manifests",
     )
 
 
@@ -943,6 +953,8 @@ def _render_ipp_install_script(
         shlex.quote(safe_chart),
         "--namespace",
         shlex.quote(safe_ns),
+        "--labels",
+        shlex.quote(LENS_HELM_RELEASE_LABELS),
     ]
     if safe_version:
         helm_parts.extend(["--version", shlex.quote(safe_version)])
@@ -1060,7 +1072,7 @@ def _gateway_ipp_operation(plan: ProvisioningPlan) -> Operation:
     return Operation(
         id="gateway.ipp",
         step="gateway",
-        title="Install the Inference Payload Processor (IPP)",
+        title="Check the Inference Payload Processor (IPP); install only if missing",
         scope="namespace",
         namespace=gw_ns,
         apply=OperationApply(
@@ -1116,7 +1128,7 @@ def _stack_crds_operation(plan: ProvisioningPlan) -> Operation | None:
     return Operation(
         id="stack.crds",
         step="crds",
-        title="Install the pinned stack CRDs",
+        title="Check the pinned llm-d stack CRDs (install only if missing)",
         scope="cluster",
         namespace=None,
         apply=OperationApply(kind="command", argv=tuple(argv), wait=waits),
@@ -1158,7 +1170,7 @@ def _lws_operations(plan: ProvisioningPlan) -> list[Operation]:
     namespace = Operation(
         id="lws.namespace",
         step="lws",
-        title="Create the LeaderWorkerSet namespace",
+        title="Check the LeaderWorkerSet namespace; create only if missing",
         scope="cluster",
         namespace=None,
         apply=OperationApply(
@@ -1180,6 +1192,7 @@ def _lws_operations(plan: ProvisioningPlan) -> list[Operation]:
                 resources=("namespaces",),
             )
         ),
+        component_key=f"namespace:{lens_namespace}",
     )
 
     version = plan.stack.lws_version or current_lws_version()
@@ -1187,7 +1200,7 @@ def _lws_operations(plan: ProvisioningPlan) -> list[Operation]:
     crds = Operation(
         id="lws.crds",
         step="lws",
-        title="Install the LeaderWorkerSet CRDs",
+        title="Check LeaderWorkerSet CRDs (install only if missing)",
         scope="cluster",
         namespace=None,
         apply=OperationApply(
@@ -1224,7 +1237,7 @@ def _lws_operations(plan: ProvisioningPlan) -> list[Operation]:
     controller = Operation(
         id="lws.controller",
         step="lws",
-        title="Install the LeaderWorkerSet controller",
+        title="Check the LeaderWorkerSet controller (install only if missing)",
         scope="cluster",
         namespace=lens_namespace,
         apply=OperationApply(
@@ -1240,6 +1253,8 @@ def _lws_operations(plan: ProvisioningPlan) -> list[Operation]:
                 "--namespace",
                 lens_namespace,
                 "--create-namespace",
+                "--labels",
+                LENS_HELM_RELEASE_LABELS,
                 "--skip-crds",
                 "--wait",
                 "--timeout",
@@ -1318,7 +1333,7 @@ def _hf_secret_namespace_operation(plan: ProvisioningPlan, *, cluster_id: str | 
     return Operation(
         id="hf-secret.namespace",
         step="hf-secret",
-        title="Create the HF token namespace",
+        title="Check the HF token namespace; create only if missing",
         scope="cluster",
         namespace=None,
         apply=OperationApply(kind="manifests", manifests=(manifest,), create_if_absent=True),
@@ -1331,6 +1346,7 @@ def _hf_secret_namespace_operation(plan: ProvisioningPlan, *, cluster_id: str | 
             )
         ),
         # Namespace creation is synchronous; there is nothing to wait for.
+        component_key=f"namespace:{plan.hf_token_secret.secret_namespace}",
     )
 
 
@@ -1358,13 +1374,13 @@ def _hf_secret_operation(plan: ProvisioningPlan, *, namespace_planned: bool) -> 
             secret_refs=(secret.secret_name,),
         ),
         requirement=OperationRequirement(
-            checks=_checks_from_step(
-                plan,
-                "hf-secret",
-                ("cache.hf-secret.create",),
-                resources=("secrets",),
-                scope="namespace",
-                verbs=("get", "create", "patch"),
+            # Use the plan-narrowed rules so the check names this plan's Secret.
+            # The lens-namespace-operator Role can then grant exactly
+            # ``hf-token-<cluster>`` instead of all Secrets in the namespace.
+            checks=tuple(
+                rule
+                for _unit_id, rule in check_rules_for_plan(plan, ("cache.hf-secret.create",))
+                if rule.verb in {"get", "create", "patch"} and rule.resource == "secrets" and rule.scope == "namespace"
             )
         ),
         depends_on=("hf-secret.namespace",) if namespace_planned else (),
@@ -1655,7 +1671,11 @@ def _intel_nfd_operations(plan: ProvisioningPlan, intel_items: list[AcceleratorP
             Operation(
                 id=operation_id,
                 step="gpu",
-                title="Install Node Feature Discovery" if index == 0 else "Apply Intel GPU NodeFeatureRules",
+                title=(
+                    "Check Node Feature Discovery (install only if missing)"
+                    if index == 0
+                    else "Check Intel GPU NodeFeatureRules (apply only if missing)"
+                ),
                 scope="cluster",
                 namespace=plan.lens_namespace,
                 apply=OperationApply(
@@ -1746,6 +1766,8 @@ def _nvidia_driver_operation(
         "--namespace",
         namespace,
         "--create-namespace",
+        "--labels",
+        LENS_HELM_RELEASE_LABELS,
     ]
     if mode.repo:
         argv += ["--repo", mode.repo]
@@ -1770,7 +1792,7 @@ def _nvidia_driver_operation(
     return Operation(
         id=f"accelerator.nvidia.{accelerator.mode}.{index}",
         step="gpu",
-        title=f"Install the NVIDIA {accelerator.mode} driver",
+        title=f"Check the NVIDIA {accelerator.mode} driver (install only if missing)",
         scope="cluster",
         namespace=namespace,
         apply=OperationApply(
@@ -1872,6 +1894,8 @@ def _intel_driver_operation(
             "--namespace",
             target_namespace,
             "--create-namespace",
+            "--labels",
+            LENS_HELM_RELEASE_LABELS,
         ]
         if mode.repo:
             argv += ["--repo", mode.repo]
@@ -1896,7 +1920,7 @@ def _intel_driver_operation(
     return Operation(
         id=f"accelerator.intel.{accelerator.mode}.{index}",
         step="gpu",
-        title=f"Install the Intel {accelerator.mode} driver",
+        title=f"Check the Intel {accelerator.mode} driver (install only if missing)",
         scope="cluster",
         namespace=namespace,
         apply=apply,
@@ -2405,22 +2429,35 @@ def _cluster_checks(
     )
 
 
-def _monitoring_operations(plan: ProvisioningPlan) -> list[Operation]:
+def _monitoring_operations(plan: ProvisioningPlan, *, cluster_id: str | None = None) -> list[Operation]:
     from llm_d_lens.monitoring.accelerator.registry import (  # noqa: PLC0415
         get_registered_provider,
         provider_id_for_profile,
     )
     from llm_d_lens.monitoring.cluster_stack.service import (  # noqa: PLC0415
+        GRAFANA_RELEASE,
         KUBE_PROMETHEUS_STACK_RELEASE,
         render_accelerator_exporter_script,
+        render_grafana_script,
         render_monitoring_stack_script,
     )
 
     monitoring = plan.monitoring
     monitoring_ns = monitoring.namespace or MONITORING_NAMESPACE
+    grafana_ns = monitoring.grafana_namespace or monitoring_ns
+    grafana_enabled_in_stack = grafana_ns == monitoring_ns
+    from llm_d_lens.monitoring.service_links import grafana_dashboard_placement  # noqa: PLC0415
+
+    dashboard_placement = grafana_dashboard_placement(
+        cluster_id,
+        default_namespace=monitoring_ns,
+        lens_namespace=plan.lens_namespace,
+    )
     operations: list[Operation] = []
 
-    if monitoring.mode == "managed":
+    if monitoring.enabled:
+        # The install is skipped at execution time when component detection finds
+        # a healthy existing stack in the chosen (possibly shared) namespace.
         auto_discovered = set(monitoring.auto_discovered)
         prom_node_port = None if "prometheusNodePort" in auto_discovered else monitoring.prometheus_node_port
         graf_node_port = None if "grafanaNodePort" in auto_discovered else monitoring.grafana_node_port
@@ -2460,7 +2497,7 @@ def _monitoring_operations(plan: ProvisioningPlan) -> list[Operation]:
             Operation(
                 id="monitoring.stack",
                 step="monitoring",
-                title="Install the cluster monitoring stack (Prometheus & Grafana)",
+                title="Check the cluster monitoring stack (Prometheus & Grafana); install only if missing",
                 scope="cluster",
                 namespace=monitoring_ns,
                 apply=OperationApply(
@@ -2471,6 +2508,7 @@ def _monitoring_operations(plan: ProvisioningPlan) -> list[Operation]:
                         release=KUBE_PROMETHEUS_STACK_RELEASE,
                         prometheus_node_port=prom_node_port,
                         grafana_node_port=graf_node_port,
+                        grafana_enabled=grafana_enabled_in_stack,
                     ),
                     namespace=monitoring_ns,
                     apply_options=ApplyOptions(timeout_seconds=900),
@@ -2480,6 +2518,67 @@ def _monitoring_operations(plan: ProvisioningPlan) -> list[Operation]:
                 executor="auto",
                 admin_only=False,
                 component_key="monitoring",
+            )
+        )
+        grafana_checks = _combine_checks(
+            _cluster_checks(("namespaces",), api_group="", verbs=("get", "create", "patch")),
+            _ns_checks(
+                ("deployments", "statefulsets", "daemonsets"),
+                api_group="apps",
+                verbs=("get", "list", "watch", "create", "update", "patch"),
+                namespace=grafana_ns,
+            ),
+            _ns_checks(
+                ("services", "configmaps", "secrets", "serviceaccounts"),
+                api_group="",
+                verbs=("get", "list", "watch", "create", "update", "patch"),
+                namespace=grafana_ns,
+            ),
+            _cluster_checks(
+                ("customresourcedefinitions",),
+                api_group="apiextensions.k8s.io",
+                verbs=("get", "list", "watch", "create", "update", "patch"),
+            ),
+        )
+        operations.append(
+            Operation(
+                id="monitoring.grafana",
+                step="monitoring",
+                title="Install or reuse the cluster Grafana",
+                scope="cluster",
+                namespace=grafana_ns,
+                apply=OperationApply(
+                    kind="command",
+                    argv=("bash", "-s"),
+                    stdin=render_grafana_script(
+                        namespace=grafana_ns,
+                        monitoring_namespace=monitoring_ns,
+                        release=GRAFANA_RELEASE,
+                        dashboard_label=dashboard_placement.label,
+                        dashboard_label_value=dashboard_placement.label_value,
+                    ),
+                    namespace=grafana_ns,
+                    apply_options=ApplyOptions(timeout_seconds=600),
+                ),
+                requirement=OperationRequirement(checks=grafana_checks),
+                depends_on=("monitoring.stack",),
+                executor="auto",
+                admin_only=False,
+                component_key="monitoring.grafana",
+            )
+        )
+        operations.append(
+            Operation(
+                id="monitoring.dashboards",
+                step="monitoring",
+                title="Provision Lens Grafana dashboards",
+                scope="cluster",
+                namespace=grafana_ns,
+                apply=OperationApply(kind="lens", namespace=grafana_ns),
+                requirement=OperationRequirement(checks=()),
+                depends_on=("monitoring.grafana",),
+                executor="lens",
+                lens_action="monitoring-dashboards",
             )
         )
     if monitoring.install_accelerator_exporters and plan.accelerators:
@@ -2539,7 +2638,7 @@ def _monitoring_operations(plan: ProvisioningPlan) -> list[Operation]:
                 Operation(
                     id=f"monitoring.accelerator.{provider_id}",
                     step="monitoring",
-                    title=f"Install {cap.display_name} metrics exporter ({cap.release_name})",
+                    title=f"Check {cap.display_name} metrics exporter ({cap.release_name}); install only if missing",
                     scope="cluster",
                     namespace=exporter_namespace,
                     apply=OperationApply(
@@ -2550,6 +2649,7 @@ def _monitoring_operations(plan: ProvisioningPlan) -> list[Operation]:
                             namespace=exporter_namespace,
                             access_mode=mode,
                             monitoring_namespace=monitoring_ns,
+                            cluster_id=cluster_id,
                         ),
                         namespace=exporter_namespace,
                         apply_options=ApplyOptions(timeout_seconds=600),
@@ -2557,7 +2657,7 @@ def _monitoring_operations(plan: ProvisioningPlan) -> list[Operation]:
                     requirement=OperationRequirement(checks=exporter_checks),
                     # Depend only on monitoring.stack (never on driver ops) so partial
                     # RBAC permutations cannot introduce an admin -> user edge.
-                    depends_on=("monitoring.stack",) if monitoring.mode == "managed" else (),
+                    depends_on=("monitoring.stack",) if monitoring.enabled else (),
                     executor="auto",
                     admin_only=False,
                     component_key=f"exporter:{provider_id}",
@@ -2662,6 +2762,6 @@ def build_operations(
     model_cache_job = _model_cache_job_operation(plan, cluster_id=cluster_id, storage_volume=storage_volume)
     if model_cache_job is not None:
         operations.append(model_cache_job)
-    operations.extend(_monitoring_operations(plan))
+    operations.extend(_monitoring_operations(plan, cluster_id=cluster_id))
     _validate_operation_requirements(operations)
     return _topological_order(operations)

@@ -550,6 +550,50 @@ async def test_delete_without_namespace_cleanup_keeps_cluster_resources(deployme
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("delete_namespace", [True, False])
+async def test_delete_pool_namespace_always_cleans_and_releases_the_claim(
+    deployment_store, worker_factory, delete_namespace
+):
+    service = FakeDeploymentService()
+    worker_factory(service)
+    execution = deployment_store.get_execution("execution-ready")
+    deployment_store.save_execution(execution.model_copy(update={"namespace": "lens-deploy-07"}))
+
+    await executions.delete_execution("execution-ready", delete_namespace=delete_namespace)
+
+    assert service.cleaned == ["execution-ready"]
+    assert deployment_store.get_execution("execution-ready") is None
+
+
+@pytest.mark.asyncio
+async def test_verify_cleanup_pool_record_removal_does_not_reclean(deployment_store, worker_factory, monkeypatch):
+    from llm_d_lens.deploy import orphans
+
+    service = FakeDeploymentService()
+    worker_factory(service)
+    execution = deployment_store.get_execution("execution-ready")
+    deployment_store.save_execution(execution.model_copy(update={"namespace": "lens-deploy-08"}))
+
+    async def verified_cleanup(**_kwargs):
+        return {
+            "verified": True,
+            "status": "verified",
+            "message": "cleaned",
+            "remainingOperations": [],
+            "marker": {"namespace": "lens-edit", "name": "m", "status": "verified", "verified": True},
+            "canVerifyMarker": True,
+            "warnings": [],
+        }
+
+    monkeypatch.setattr(orphans, "verify_deployment_cleanup", verified_cleanup)
+    result = await executions.verify_execution_cleanup("execution-ready", delete_record_on_verify=True)
+
+    assert result["deleted"] is True
+    assert service.cleaned == []
+    assert deployment_store.get_execution("execution-ready") is None
+
+
+@pytest.mark.asyncio
 async def test_delete_of_cleaned_deployment_skips_cluster_cleanup(deployment_store, worker_factory):
     service = FakeDeploymentService()
     worker_factory(service)
@@ -2540,6 +2584,51 @@ async def test_clean_refuses_to_release_pool_when_ownership_was_not_attempted(de
 
     assert released == []
     assert deployment_store.get_execution("execution-ready").status == DeploymentStatus.READY
+
+
+@pytest.mark.asyncio
+async def test_clean_treats_a_released_pool_namespace_as_cleaned(deployment_store, monkeypatch):
+    from llm_d_lens.deploy import service as service_module
+    from llm_d_lens.deploy.providers.guide_catalog import GuideCatalog
+    from llm_d_lens.deploy.service import GuideAdapterDeploymentService
+
+    class _Adapter:
+        async def diagnostics(self, _exec):
+            return {}
+
+        async def cleanup(self, _exec, _artifact, *, force=False):
+            return {"cleaned_up": False, "error": 'namespaces "lens-deploy-01" is forbidden'}
+
+    adapter = _Adapter()
+    catalog = GuideCatalog([])
+    monkeypatch.setattr(catalog, "get_adapter", lambda _ref: adapter)
+    svc = GuideAdapterDeploymentService(catalog, lambda _req: "lens-deploy-01", log_archive=None)
+    svc._store = lambda execution: execution  # type: ignore[method-assign]
+    svc._archive_snapshot = lambda *_a, **_kw: None  # type: ignore[method-assign]
+
+    released: list[bool] = []
+
+    async def fake_release(_execution, *, cleaned_up):
+        released.append(cleaned_up)
+
+    async def fake_stop(_execution):
+        return None
+
+    from llm_d_lens.deploy import namespace_pool
+
+    monkeypatch.setattr(service_module, "_release_pool_namespace", fake_release)
+    monkeypatch.setattr(executions, "_stop_execution_port_forward", fake_stop)
+    monkeypatch.setattr(namespace_pool, "pool_managed", lambda _cid: True)
+
+    execution = _execution("exec-pool-clean", DeploymentStatus.READY, "lens-deploy-01")
+    svc._provider_executions[execution.execution_id] = (adapter, SimpleNamespace(), {})
+
+    cleaned = await svc.clean(execution)
+
+    assert released == [False]
+    assert cleaned.status == DeploymentStatus.CLEANED
+    assert cleaned.diagnostics.value["cleanup"]["namespace_kept"] is True
+    assert cleaned.diagnostics.value["cleanup"]["namespace_pool_released"] is True
 
 
 @pytest.mark.asyncio

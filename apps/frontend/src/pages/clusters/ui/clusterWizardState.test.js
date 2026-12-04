@@ -38,6 +38,7 @@ import {
     monitoringValidationError,
     nextExecutionCompleted,
     operationLedgerForRun,
+    operationDone,
     operationProgressForLedger,
     permissionPanelVisible,
     planConfigFromWizardState,
@@ -399,7 +400,9 @@ test('one lens namespace drives every namespaced component and survives re-edits
         assert.equal(plan.gateway.namespace, namespace);
         assert.equal(plan.storage.namespace, namespace);
         assert.equal(plan.hfTokenSecret.secretNamespace, namespace);
-        assert.equal(plan.monitoring.namespace, namespace);
+        // The monitoring namespace is independent and keeps the user's value.
+        assert.equal(plan.monitoring.namespace, 'lens-monitoring-cluster-1');
+        assert.equal(plan.monitoring.grafanaNamespace, 'lens-monitoring-cluster-1');
         assert.equal(plan.stack.imagesNamespace, namespace);
     };
 
@@ -843,7 +846,7 @@ test('CreateClusterWizard persists draft HF token on save/inline and omits stale
     );
 });
 
-test('the unified Lens namespace drives the HF secret and handoff regardless of kubeconfig hints', () => {
+test('the unified Lens namespace drives the HF secret while handoff prefers the kubeconfig namespace', () => {
     const plan = planFromWizardState({
         ...FULL_STATE,
         secretNamespace: '',
@@ -851,7 +854,9 @@ test('the unified Lens namespace drives the HF secret and handoff regardless of 
     });
     assert.equal(plan.hfTokenSecret.secretNamespace, 'lens-system-cluster-1');
     assert.equal(plan.hfTokenSecret.secretNamespaceMode, 'create');
-    assert.equal(plan.handoff.namespace, 'lens-system-cluster-1');
+    // The completion marker must be readable by the edit identity, so the
+    // handoff prefers the kubeconfig's own namespace over the Lens namespace.
+    assert.equal(plan.handoff.namespace, 'lens-edit');
 
     // Legacy per-step namespace state cannot move the secret out of the Lens namespace.
     const customHandoff = planFromWizardState({
@@ -951,6 +956,24 @@ test('handoffFallbackFromVerifyError maps verify error codes to non-ready handof
         assert.equal(fallback.marker.status, expectedStatus);
         assert.equal(fallback.marker.verified, false);
     }
+});
+
+test('operationDone and operationProgressForLedger treat detection-satisfied operations as done', () => {
+    assert.equal(operationDone({ 'monitoring.stack': 'satisfied_detection' }, 'monitoring.stack'), true);
+    assert.equal(operationDone({ 'monitoring.stack': 'failed' }, 'monitoring.stack'), false);
+
+    const report = {
+        adminOperations: [{ id: 'monitoring.stack', title: 'Install monitoring' }],
+        userOperations: [{ id: 'cache.hf-secret', title: 'Write the HF token Secret' }],
+    };
+    const progress = operationProgressForLedger(report, {
+        'monitoring.stack': 'satisfied_detection',
+        'cache.hf-secret': 'user_done',
+    });
+    assert.deepEqual(progress.map((row) => [row.key, row.state]), [
+        ['monitoring.stack', 'done'],
+        ['cache.hf-secret', 'done'],
+    ]);
 });
 
 test('operationProgressForLedger includes deduplicated admin and user operations', () => {
@@ -1085,6 +1108,7 @@ test('planSyncFromPermissionReport extracts aligned plan, hashes, and planChange
         planHash: 'hash-2',
         planVersion: 3,
         lensNamespace: null,
+        grafanaNamespace: null,
         secretNamespace: 'lens-edit',
         secretNamespaceMode: 'existing',
         storageNamespace: null,
@@ -1117,6 +1141,7 @@ test('planSyncFromPermissionReport extracts aligned plan, hashes, and planChange
         storageNamespace: null,
         storageNamespaceMode: null,
         monitoringNamespace: null,
+        grafanaNamespace: null,
         handoffNamespace: null,
         planChanged: false,
     });
@@ -1166,6 +1191,7 @@ test('clusterDetailSyncForReport extracts ledger, draftHfTokenSaved, and safely 
         ledger: {},
         draftHfTokenSaved: null,
         alignPlan: false,
+        grafanaNamespace: null,
         plan: null,
         planHash: null,
         planVersion: null,
@@ -1213,6 +1239,7 @@ test('clusterDetailSyncForReport extracts ledger, draftHfTokenSaved, and safely 
         planHash: 'hash-report',
         planVersion: 4,
         lensNamespace: null,
+        grafanaNamespace: null,
         secretNamespace: 'lens-edit',
         secretNamespaceMode: 'existing',
         storageNamespace: 'lens-edit',
@@ -1595,7 +1622,8 @@ test('planConfigFromWizardState clears mode-irrelevant monitoring fields and pla
     assert.deepEqual(managedPlan.monitoring, {
         enabled: true,
         mode: 'managed',
-        namespace: 'lens-system-cluster-1',
+        namespace: 'obs-managed',
+        grafanaNamespace: 'obs-managed',
         prometheusUrl: null,
         grafanaUrl: null,
         prometheusNodePort: 30900,
@@ -1617,13 +1645,14 @@ test('planConfigFromWizardState clears mode-irrelevant monitoring fields and pla
     });
     assert.deepEqual(existingPlan.monitoring, {
         enabled: true,
-        mode: 'managed',
-        namespace: 'lens-system-cluster-1',
+        mode: 'existing',
+        namespace: 'obs-existing',
+        grafanaNamespace: 'obs-existing',
         prometheusUrl: null,
         grafanaUrl: null,
-        prometheusNodePort: 30900,
-        grafanaNodePort: 30300,
-        host: '10.0.0.5',
+        prometheusNodePort: null,
+        grafanaNodePort: null,
+        host: null,
         installAcceleratorExporters: true,
     });
 
@@ -1702,8 +1731,9 @@ test('storage/HF/handoff plan namespaces follow the unified Lens namespace and s
     assert.equal(truncated.endsWith('-'), false);
     assert.equal(storageNamespaceValid(truncated), true);
 
-    // 1. With a kubeconfigNamespace hint (Non-Admin), storage, the HF secret and
-    //    handoff all use the unified Lens namespace.
+    // 1. With a kubeconfigNamespace hint (Non-Admin), storage and the HF secret
+    //    use the unified Lens namespace, while the completion marker prefers the
+    //    kubeconfig's own readable namespace.
     const nonAdminDefault = planFromWizardState({
         ...FULL_STATE,
         secretNamespace: '',
@@ -1715,10 +1745,11 @@ test('storage/HF/handoff plan namespaces follow the unified Lens namespace and s
     assert.equal(nonAdminDefault.storage.namespaceMode, 'create');
     assert.equal(nonAdminDefault.hfTokenSecret.secretNamespace, 'lens-system-cluster-1');
     assert.equal(nonAdminDefault.hfTokenSecret.secretNamespaceMode, 'create');
-    assert.equal(nonAdminDefault.handoff.namespace, 'lens-system-cluster-1');
+    assert.equal(nonAdminDefault.handoff.namespace, 'team-edit');
 
-    // 2. Without a kubeconfigNamespace hint (Admin), the same Lens namespace is
-    //    still used for storage, the HF secret and handoff.
+    // 2. Without a kubeconfigNamespace hint (Admin), the Lens namespace is used
+    //    for storage, the HF secret and handoff; the admin script grants the
+    //    edit identity get on the marker.
     const adminDefault = planFromWizardState({
         ...FULL_STATE,
         secretNamespace: '',
@@ -1937,7 +1968,7 @@ test('full-privilege ready report skips handoff/marker verification and runtime-
     );
 });
 
-test('monitoring defaults are retained but the plan always uses the unified Lens namespace, and CreateClusterWizard has no hardcoded llm-d-monitoring', () => {
+test('monitoring and Grafana namespaces default to the Lens namespace but keep explicit choices, and CreateClusterWizard has no hardcoded llm-d-monitoring', () => {
     // 0. Constants and defaultMonitoringNamespace DNS-1123 formatting.
     assert.equal(MONITORING_NAMESPACE, 'llm-d-monitoring');
     assert.equal(MONITORING_NAMESPACE_PREFIX, 'lens-monitoring');
@@ -1953,8 +1984,8 @@ test('monitoring defaults are retained but the plan always uses the unified Lens
     assert.equal(truncated.endsWith('-'), false);
     assert.equal(monitoringValidationError({ monitoringNamespace: truncated }), '');
 
-    // 1. planConfigFromWizardState / planFromWizardState defaults monitoring.namespace to lens-monitoring-<clusterId>
-    //    regardless of kubeconfigNamespace or mode, and falls back to 'lens-monitoring' when clusterId is missing.
+    // 1. An omitted monitoring namespace defaults to the Lens namespace (then to
+    //    the bare lens prefix without a cluster id).
     assert.equal(
         planConfigFromWizardState({ ...FULL_STATE, monitoringNamespace: '' }).monitoring.namespace,
         'lens-system-cluster-1',
@@ -1986,21 +2017,25 @@ test('monitoring defaults are retained but the plan always uses the unified Lens
         'lens-system-cluster-1',
     );
 
-    // 2. Legacy 'llm-d-monitoring' and custom per-step namespaces cannot move
-    //    the monitoring stack out of the unified Lens namespace.
+    // 2. Explicit separate monitoring and Grafana namespaces are preserved.
+    const separate = planFromWizardState({
+        ...FULL_STATE,
+        monitoringNamespace: 'custom-obs',
+        grafanaNamespace: 'custom-grafana',
+    });
+    assert.equal(separate.monitoring.namespace, 'custom-obs');
+    assert.equal(separate.monitoring.grafanaNamespace, 'custom-grafana');
     assert.equal(
         planFromWizardState({
             ...FULL_STATE,
             monitoringNamespace: 'llm-d-monitoring',
         }).monitoring.namespace,
-        'lens-system-cluster-1',
+        'llm-d-monitoring',
     );
+    // Grafana defaults to the monitoring namespace when not edited.
     assert.equal(
-        planFromWizardState({
-            ...FULL_STATE,
-            monitoringNamespace: 'custom-obs',
-        }).monitoring.namespace,
-        'lens-system-cluster-1',
+        planFromWizardState({ ...FULL_STATE, monitoringNamespace: 'custom-obs' }).monitoring.grafanaNamespace,
+        'custom-obs',
     );
 
     // 3. planToWizardFields preserves resumed 'llm-d-monitoring', 'lens-monitoring-<clusterId>', and custom namespaces.
@@ -2017,6 +2052,10 @@ test('monitoring defaults are retained but the plan always uses the unified Lens
         'custom-obs',
     );
     assert.equal(planToWizardFields({ monitoring: { mode: 'managed', namespace: '   ' } }).monitoringNamespace, undefined);
+    assert.equal(
+        planToWizardFields({ monitoring: { mode: 'managed', namespace: 'mon', grafanaNamespace: 'grafana' } }).grafanaNamespace,
+        'grafana',
+    );
     assert.equal(planToWizardFields({}).monitoringNamespace, undefined);
 
     // 4. planSyncFromPermissionReport and clusterDetailSyncForReport surface monitoringNamespace.
@@ -2043,14 +2082,15 @@ test('monitoring defaults are retained but the plan always uses the unified Lens
     assert.equal(wizardSource.includes('llm-d-monitoring'), false);
     assert.match(wizardSource, /const \[monitoringNamespace, setMonitoringNamespace\] = useState\(''\);/);
     assert.equal(wizardSource.includes('monitoringNamespaceTouched'), false);
-    assert.match(
-        wizardSource,
-        /if \(fields\.monitoringNamespace !== undefined\)\s*\{\s*setMonitoringNamespace\(fields\.monitoringNamespace\);\s*\}/,
-    );
+    assert.match(wizardSource, /if \(fields\.monitoringNamespace !== undefined\)/);
+    assert.match(wizardSource, /const defaulted = !fields\.monitoringNamespace/);
+    assert.match(wizardSource, /setMonitoringNamespaceEdited\(!defaulted\)/);
     assert.match(wizardSource, /setMonitoringNamespace\(''\);/);
     assert.match(wizardSource, /id="wizard-lens-namespace"/);
     assert.match(wizardSource, /Every namespaced Lens component|The Lens namespace is fixed/);
-    assert.match(wizardSource, /const ns = mon\.namespace \|\| lensNamespace \|\| '—';/);
+    assert.match(wizardSource, /const ns = mon\.namespace \|\| effectiveMonitoringNamespace \|\| '—';/);
+    assert.match(wizardSource, /id="wizard-grafana-namespace"/);
+    assert.match(wizardSource, /const \[grafanaNamespace, setGrafanaNamespace\] = useState\(''\);/);
 });
 
 test('vllmImageValidationError gates versions step and round-trips through wizard plan helpers', () => {

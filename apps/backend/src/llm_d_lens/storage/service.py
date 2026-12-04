@@ -1183,6 +1183,7 @@ async def satellite_storage_status(
         "pvPhase": pv_phase,
         "pvcPhase": pvc_phase,
         "pvcBound": pvc_bound,
+        "pvcExists": existing_pvc is not None,
         "pvcNeedsRecreate": pvc_needs_recreate,
         "pvNeedsReset": needs_reset,
         "pvExists": existing_pv is not None,

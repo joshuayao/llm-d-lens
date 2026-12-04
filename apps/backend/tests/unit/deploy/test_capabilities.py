@@ -2050,6 +2050,590 @@ def test_resolve_satellite_storage_reports_a_released_pv_as_needing_reset() -> N
     assert "Released" in status["reason"]
 
 
+def test_bound_satellite_pvc_is_ready_despite_an_unreadable_pv() -> None:
+    import asyncio
+    import json
+
+    from llm_d_lens.deploy import capabilities as caps
+    from llm_d_lens.infrastructure.process import CommandResult
+    from llm_d_lens.storage.contracts import (
+        LocalDiskSpec,
+        StorageVolume,
+        StorageVolumeKind,
+        StorageVolumeStatus,
+    )
+    from llm_d_lens.storage.service import _satellite_pv_manifest, _satellite_pvc_manifest
+    from llm_d_lens.storage.store import default_store
+
+    namespace = "lens-deploy-01"
+    volume = StorageVolume(
+        id="storage-bound1",
+        clusterId="cluster-a",
+        name="cache",
+        kind=StorageVolumeKind.LOCAL_DISK,
+        status=StorageVolumeStatus.READY,
+        capacity="50Gi",
+        readOnly=False,
+        localDisk=LocalDiskSpec(hostPath="/data/models", namespace="lens-system-a"),
+        pvcName="prism-storage-storage-bound1",
+    )
+    default_store().create(volume)
+    bound_pvc = {
+        **_satellite_pvc_manifest(volume, namespace=namespace),
+        "status": {"phase": "Bound"},
+    }
+
+    class Runner:
+        async def run(self, argv, **_kwargs):
+            if argv[:2] == ["kubectl", "get"] and argv[2] == "pv":
+                return CommandResult(
+                    tuple(argv), 1, "", "Error from server (Forbidden): persistentvolumes is forbidden"
+                )
+            if argv[:2] == ["kubectl", "get"] and argv[2] == "pvc":
+                return CommandResult(tuple(argv), 0, json.dumps(bound_pvc), "")
+            raise AssertionError(" ".join(str(arg) for arg in argv))
+
+    status = asyncio.run(caps._resolve_satellite_storage("cluster-a", volume.id, namespace, runner=Runner()))
+
+    assert status is not None
+    assert status["pvcBound"] is True
+    assert status["pvExists"] is False
+    assert status["reason"] is None
+
+    verified, verification_status, _marker, warnings = caps._evaluate_bootstrap_target_verification(
+        {
+            "namespace": namespace,
+            "sufficient": True,
+            "marker": {"present": True, "status": "completed", "verified": True},
+            "satelliteStorage": status,
+        },
+        expected_digest=None,
+    )
+    assert verified is True
+    assert verification_status == "verified"
+    assert warnings == []
+    assert (
+        status["pvManifest"]["metadata"]["name"]
+        == _satellite_pv_manifest(volume, namespace=namespace)["metadata"]["name"]
+    )
+
+
+def test_verify_waits_for_a_just_created_satellite_pvc_to_bind(monkeypatch) -> None:
+    import asyncio
+    import json
+
+    from llm_d_lens.deploy import capabilities as caps
+    from llm_d_lens.infrastructure.process import CommandResult
+    from llm_d_lens.storage.contracts import (
+        LocalDiskSpec,
+        StorageVolume,
+        StorageVolumeKind,
+        StorageVolumeStatus,
+    )
+    from llm_d_lens.storage.service import _satellite_pvc_manifest
+    from llm_d_lens.storage.store import default_store
+
+    namespace = "lens-deploy-01"
+    volume = StorageVolume(
+        id="storage-binding1",
+        clusterId="cluster-a",
+        name="cache",
+        kind=StorageVolumeKind.LOCAL_DISK,
+        status=StorageVolumeStatus.READY,
+        capacity="50Gi",
+        readOnly=False,
+        localDisk=LocalDiskSpec(hostPath="/data/models", namespace="lens-system-a"),
+        pvcName="prism-storage-storage-binding1",
+    )
+    default_store().create(volume)
+    pending_pvc = {
+        **_satellite_pvc_manifest(volume, namespace=namespace),
+        "status": {"phase": "Pending"},
+    }
+    bound_pvc = {
+        **_satellite_pvc_manifest(volume, namespace=namespace),
+        "status": {"phase": "Bound"},
+    }
+
+    class Runner:
+        def __init__(self) -> None:
+            self.pvc_reads = 0
+
+        async def run(self, argv, **_kwargs):
+            if argv[:2] == ["kubectl", "get"] and argv[2] == "pv":
+                return CommandResult(
+                    tuple(argv), 1, "", "Error from server (Forbidden): persistentvolumes is forbidden"
+                )
+            if argv[:2] == ["kubectl", "get"] and argv[2] == "pvc":
+                self.pvc_reads += 1
+                payload = bound_pvc if self.pvc_reads > 1 else pending_pvc
+                return CommandResult(tuple(argv), 0, json.dumps(payload), "")
+            raise AssertionError(" ".join(str(arg) for arg in argv))
+
+    runner = Runner()
+    monkeypatch.setattr(caps, "SATELLITE_BIND_POLL_SECONDS", 0)
+    status = asyncio.run(
+        caps._resolve_satellite_storage(
+            "cluster-a",
+            volume.id,
+            namespace,
+            runner=runner,
+            wait_for_bind_seconds=1,
+        )
+    )
+
+    assert runner.pvc_reads == 2
+    assert status is not None
+    assert status["pvcBound"] is True
+    assert status["reason"] is None
+
+
+def test_pending_satellite_pvc_reports_a_precise_binding_message() -> None:
+    import asyncio
+    import json
+
+    from llm_d_lens.deploy import capabilities as caps
+    from llm_d_lens.infrastructure.process import CommandResult
+    from llm_d_lens.storage.contracts import (
+        LocalDiskSpec,
+        StorageVolume,
+        StorageVolumeKind,
+        StorageVolumeStatus,
+    )
+    from llm_d_lens.storage.service import _satellite_pvc_manifest
+    from llm_d_lens.storage.store import default_store
+
+    namespace = "lens-deploy-01"
+    volume = StorageVolume(
+        id="storage-binding-pending",
+        clusterId="cluster-a",
+        name="cache",
+        kind=StorageVolumeKind.LOCAL_DISK,
+        status=StorageVolumeStatus.READY,
+        capacity="50Gi",
+        readOnly=False,
+        localDisk=LocalDiskSpec(hostPath="/data/models", namespace="lens-system-a"),
+        pvcName="prism-storage-storage-binding-pending",
+    )
+    default_store().create(volume)
+    pending_pvc = {
+        **_satellite_pvc_manifest(volume, namespace=namespace),
+        "status": {"phase": "Pending"},
+    }
+
+    class Runner:
+        async def run(self, argv, **_kwargs):
+            if argv[:2] == ["kubectl", "get"] and argv[2] == "pv":
+                return CommandResult(
+                    tuple(argv), 1, "", "Error from server (Forbidden): persistentvolumes is forbidden"
+                )
+            if argv[:2] == ["kubectl", "get"] and argv[2] == "pvc":
+                return CommandResult(tuple(argv), 0, json.dumps(pending_pvc), "")
+            raise AssertionError(" ".join(str(arg) for arg in argv))
+
+    status = asyncio.run(caps._resolve_satellite_storage("cluster-a", volume.id, namespace, runner=Runner()))
+    assert status is not None
+    assert status["pvcBound"] is False
+    assert "still binding" in status["reason"]
+
+    verified, verification_status, _marker, warnings = caps._evaluate_bootstrap_target_verification(
+        {
+            "namespace": namespace,
+            "sufficient": True,
+            "marker": {"present": True, "status": "completed", "verified": True},
+            "satelliteStorage": status,
+        },
+        expected_digest=None,
+    )
+    assert verified is False
+    assert verification_status == "pending"
+    assert any("still binding" in warning and "Re-check in a few seconds" in warning for warning in warnings)
+    assert not any("cannot read PersistentVolume" in warning for warning in warnings)
+
+
+def test_unreadable_satellite_pvc_does_not_poll_or_claim_binding(monkeypatch) -> None:
+    import asyncio
+    import json
+
+    from llm_d_lens.deploy import capabilities as caps
+    from llm_d_lens.infrastructure.process import CommandResult
+    from llm_d_lens.storage.contracts import (
+        LocalDiskSpec,
+        StorageVolume,
+        StorageVolumeKind,
+        StorageVolumeStatus,
+    )
+    from llm_d_lens.storage.service import _satellite_pv_manifest
+    from llm_d_lens.storage.store import default_store
+
+    namespace = "lens-deploy-01"
+    volume = StorageVolume(
+        id="storage-pvc-forbidden",
+        clusterId="cluster-a",
+        name="cache",
+        kind=StorageVolumeKind.LOCAL_DISK,
+        status=StorageVolumeStatus.READY,
+        capacity="50Gi",
+        readOnly=False,
+        localDisk=LocalDiskSpec(hostPath="/data/models", namespace="lens-system-a"),
+        pvcName="prism-storage-storage-pvc-forbidden",
+    )
+    default_store().create(volume)
+    bound_pv = {
+        **_satellite_pv_manifest(volume, namespace=namespace),
+        "status": {"phase": "Bound"},
+    }
+
+    class Runner:
+        async def run(self, argv, **_kwargs):
+            if argv[:2] == ["kubectl", "get"] and argv[2] == "pv":
+                return CommandResult(tuple(argv), 0, json.dumps(bound_pv), "")
+            if argv[:2] == ["kubectl", "get"] and argv[2] == "pvc":
+                return CommandResult(
+                    tuple(argv), 1, "", "Error from server (Forbidden): persistentvolumeclaims is forbidden"
+                )
+            raise AssertionError(" ".join(str(arg) for arg in argv))
+
+    sleeps: list[float] = []
+
+    async def fake_sleep(seconds):
+        sleeps.append(seconds)
+
+    monkeypatch.setattr(caps.asyncio, "sleep", fake_sleep)
+    status = asyncio.run(
+        caps._resolve_satellite_storage(
+            "cluster-a",
+            volume.id,
+            namespace,
+            runner=Runner(),
+            wait_for_bind_seconds=5,
+        )
+    )
+
+    assert sleeps == []
+    assert status is not None
+    assert status["pvcExists"] is False
+    assert "cannot read PersistentVolumeClaim" in status["reason"]
+
+    _verified, _status, _marker, warnings = caps._evaluate_bootstrap_target_verification(
+        {
+            "namespace": namespace,
+            "sufficient": True,
+            "marker": {"present": True, "status": "completed", "verified": True},
+            "satelliteStorage": status,
+        },
+        expected_digest=None,
+    )
+    assert any("cannot read PersistentVolumeClaim" in warning for warning in warnings)
+    assert any("Re-run" in warning for warning in warnings)
+    assert not any("still binding" in warning or "Re-check in a few seconds" in warning for warning in warnings)
+
+
+def test_stale_satellite_pv_does_not_poll_or_claim_binding(monkeypatch) -> None:
+    import asyncio
+    import json
+
+    from llm_d_lens.deploy import capabilities as caps
+    from llm_d_lens.infrastructure.process import CommandResult
+    from llm_d_lens.storage.contracts import (
+        LocalDiskSpec,
+        StorageVolume,
+        StorageVolumeKind,
+        StorageVolumeStatus,
+    )
+    from llm_d_lens.storage.service import _satellite_pv_manifest, _satellite_pvc_manifest
+    from llm_d_lens.storage.store import default_store
+
+    namespace = "lens-deploy-01"
+    volume = StorageVolume(
+        id="storage-stale-pv",
+        clusterId="cluster-a",
+        name="cache",
+        kind=StorageVolumeKind.LOCAL_DISK,
+        status=StorageVolumeStatus.READY,
+        capacity="50Gi",
+        readOnly=False,
+        localDisk=LocalDiskSpec(hostPath="/data/models", namespace="lens-system-a"),
+        pvcName="prism-storage-storage-stale-pv",
+    )
+    default_store().create(volume)
+    desired_pv = _satellite_pv_manifest(volume, namespace=namespace)
+    desired_pvc = _satellite_pvc_manifest(volume, namespace=namespace)
+    released_pv = {
+        **desired_pv,
+        "spec": {
+            **desired_pv["spec"],
+            "claimRef": {"namespace": namespace, "name": desired_pvc["metadata"]["name"], "uid": "old-uid"},
+        },
+        "status": {"phase": "Released"},
+    }
+    pending_pvc = {
+        **desired_pvc,
+        "metadata": {**desired_pvc["metadata"], "uid": "new-uid"},
+        "status": {"phase": "Pending"},
+    }
+
+    class Runner:
+        async def run(self, argv, **_kwargs):
+            if argv[:2] == ["kubectl", "get"] and argv[2] == "pv":
+                return CommandResult(tuple(argv), 0, json.dumps(released_pv), "")
+            if argv[:2] == ["kubectl", "get"] and argv[2] == "pvc":
+                return CommandResult(tuple(argv), 0, json.dumps(pending_pvc), "")
+            raise AssertionError(" ".join(str(arg) for arg in argv))
+
+    sleeps: list[float] = []
+
+    async def fake_sleep(seconds):
+        sleeps.append(seconds)
+
+    monkeypatch.setattr(caps.asyncio, "sleep", fake_sleep)
+    status = asyncio.run(
+        caps._resolve_satellite_storage(
+            "cluster-a",
+            volume.id,
+            namespace,
+            runner=Runner(),
+            wait_for_bind_seconds=5,
+        )
+    )
+
+    assert sleeps == []
+    assert status is not None
+    assert status["pvcExists"] is True
+    assert status["pvNeedsReset"] is True
+    assert "Released" in status["reason"]
+
+    _verified, _status, _marker, warnings = caps._evaluate_bootstrap_target_verification(
+        {
+            "namespace": namespace,
+            "sufficient": True,
+            "marker": {"present": True, "status": "completed", "verified": True},
+            "satelliteStorage": status,
+        },
+        expected_digest=None,
+    )
+    assert any("Released" in warning and "Re-run" in warning for warning in warnings)
+    assert not any("still binding" in warning for warning in warnings)
+
+
+def test_absent_satellite_pvc_does_not_poll_or_claim_binding(monkeypatch) -> None:
+    import asyncio
+
+    from llm_d_lens.deploy import capabilities as caps
+    from llm_d_lens.infrastructure.process import CommandResult
+    from llm_d_lens.storage.contracts import (
+        LocalDiskSpec,
+        StorageVolume,
+        StorageVolumeKind,
+        StorageVolumeStatus,
+    )
+    from llm_d_lens.storage.store import default_store
+
+    volume = StorageVolume(
+        id="storage-pvc-absent",
+        clusterId="cluster-a",
+        name="cache",
+        kind=StorageVolumeKind.LOCAL_DISK,
+        status=StorageVolumeStatus.READY,
+        capacity="50Gi",
+        readOnly=False,
+        localDisk=LocalDiskSpec(hostPath="/data/models", namespace="lens-system-a"),
+        pvcName="prism-storage-storage-pvc-absent",
+    )
+    default_store().create(volume)
+
+    class Runner:
+        async def run(self, argv, **_kwargs):
+            if argv[:2] == ["kubectl", "get"] and argv[2] in {"pv", "pvc"}:
+                return CommandResult(tuple(argv), 0, "", "")
+            raise AssertionError(" ".join(str(arg) for arg in argv))
+
+    sleeps: list[float] = []
+
+    async def fake_sleep(seconds):
+        sleeps.append(seconds)
+
+    monkeypatch.setattr(caps.asyncio, "sleep", fake_sleep)
+    status = asyncio.run(
+        caps._resolve_satellite_storage(
+            "cluster-a",
+            volume.id,
+            "lens-deploy-01",
+            runner=Runner(),
+            wait_for_bind_seconds=5,
+        )
+    )
+
+    assert sleeps == []
+    assert status is not None
+    assert status["pvcExists"] is False
+    assert status["reason"] is None
+
+    _verified, _status, _marker, warnings = caps._evaluate_bootstrap_target_verification(
+        {
+            "namespace": "lens-deploy-01",
+            "sufficient": True,
+            "marker": {"present": True, "status": "completed", "verified": True},
+            "satelliteStorage": status,
+        },
+        expected_digest=None,
+    )
+    assert any("not Bound" in warning and "Re-run" in warning for warning in warnings)
+    assert not any("still binding" in warning for warning in warnings)
+
+
+def test_multi_target_verification_shares_one_satellite_bind_deadline(monkeypatch) -> None:
+    import asyncio
+    from types import SimpleNamespace
+
+    from llm_d_lens.deploy import capabilities as caps
+
+    request = caps.DeploymentPermissionCheckRequest(
+        cluster_id="cluster-a",
+        targets=[
+            caps.DeploymentPermissionTarget(
+                key="a",
+                namespace="lens-deploy-01",
+                provider_ref="optimized-baseline",
+                storage_volume_id="vol-a",
+                uses_router=False,
+            ),
+            caps.DeploymentPermissionTarget(
+                key="b",
+                namespace="lens-deploy-02",
+                provider_ref="optimized-baseline",
+                storage_volume_id="vol-b",
+                uses_router=False,
+            ),
+        ],
+    )
+
+    monkeypatch.setattr(
+        caps,
+        "_resolve_multi_target_entries",
+        lambda _cluster_id, targets: [(target.key, target, target.namespace) for target in targets],
+    )
+    monkeypatch.setattr(caps, "validate_namespace_labels", lambda _labels: {})
+    monkeypatch.setattr(
+        caps,
+        "_parse_manifest_hints",
+        lambda _manifest: {"uses_storage": True, "uses_lws": False, "uses_router": False},
+    )
+    monkeypatch.setattr(caps, "_resolve_epp_service_accounts", lambda *_a, **_kw: ())
+
+    async def fake_identity(*_a, **_kw):
+        return {"overrideRequired": False}
+
+    async def fake_namespace_exists(*_a, **_kw):
+        return True
+
+    async def fake_marker(*_a, **_kw):
+        return {"namespace": "x", "present": False, "status": "missing", "verified": False}
+
+    async def fake_ssar(*_a, **_kw):
+        return {}
+
+    async def fake_resolve(
+        _cluster_id, _volume_id, _namespace, *, runner, wait_for_bind_seconds=0.0, bind_deadline=None
+    ):
+        deadlines.append(bind_deadline)
+
+    deadlines: list[float | None] = []
+    monkeypatch.setattr(caps, "detect_kubeconfig_identity", fake_identity)
+    monkeypatch.setattr(caps, "_namespace_exists", fake_namespace_exists)
+    monkeypatch.setattr(caps, "read_bootstrap_marker", fake_marker)
+    monkeypatch.setattr(caps, "_run_ssar_checks", fake_ssar)
+    monkeypatch.setattr(caps, "_resolve_satellite_storage", fake_resolve)
+    monkeypatch.setattr(caps, "scoped_runner", lambda _cluster_id: SimpleNamespace())
+
+    asyncio.run(caps.check_deployment_permissions(request, runner=SimpleNamespace(), wait_for_satellite_bind=True))
+
+    assert len(deadlines) == 2
+    assert deadlines[0] is not None
+    assert deadlines[0] == deadlines[1]
+
+
+def test_pending_foreign_satellite_pvc_reports_the_rejection_reason(monkeypatch) -> None:
+    import asyncio
+    import json
+
+    from llm_d_lens.deploy import capabilities as caps
+    from llm_d_lens.infrastructure.process import CommandResult
+    from llm_d_lens.storage.contracts import (
+        LocalDiskSpec,
+        StorageVolume,
+        StorageVolumeKind,
+        StorageVolumeStatus,
+    )
+    from llm_d_lens.storage.service import _satellite_pvc_manifest
+    from llm_d_lens.storage.store import default_store
+
+    namespace = "lens-deploy-01"
+    volume = StorageVolume(
+        id="storage-foreign-pvc",
+        clusterId="cluster-a",
+        name="cache",
+        kind=StorageVolumeKind.LOCAL_DISK,
+        status=StorageVolumeStatus.READY,
+        capacity="50Gi",
+        readOnly=False,
+        localDisk=LocalDiskSpec(hostPath="/data/models", namespace="lens-system-a"),
+        pvcName="prism-storage-storage-foreign-pvc",
+    )
+    default_store().create(volume)
+    foreign_pvc = {
+        **_satellite_pvc_manifest(volume, namespace=namespace),
+        "metadata": {
+            **_satellite_pvc_manifest(volume, namespace=namespace)["metadata"],
+            "labels": {"app": "someone-else"},
+        },
+        "status": {"phase": "Pending"},
+    }
+
+    class Runner:
+        async def run(self, argv, **_kwargs):
+            if argv[:2] == ["kubectl", "get"] and argv[2] == "pv":
+                return CommandResult(tuple(argv), 0, "", "")
+            if argv[:2] == ["kubectl", "get"] and argv[2] == "pvc":
+                return CommandResult(tuple(argv), 0, json.dumps(foreign_pvc), "")
+            raise AssertionError(" ".join(str(arg) for arg in argv))
+
+    sleeps: list[float] = []
+
+    async def fake_sleep(seconds):
+        sleeps.append(seconds)
+
+    monkeypatch.setattr(caps.asyncio, "sleep", fake_sleep)
+    status = asyncio.run(
+        caps._resolve_satellite_storage(
+            "cluster-a",
+            volume.id,
+            namespace,
+            runner=Runner(),
+            wait_for_bind_seconds=5,
+        )
+    )
+
+    assert sleeps == []
+    assert status is not None
+    assert status["pvcExists"] is True
+    assert status["foreign"] is True
+    assert status["pvcForbidden"] is False
+    assert "not labelled" in status["reason"]
+
+    _verified, _status, _marker, warnings = caps._evaluate_bootstrap_target_verification(
+        {
+            "namespace": namespace,
+            "sufficient": True,
+            "marker": {"present": True, "status": "completed", "verified": True},
+            "satelliteStorage": status,
+        },
+        expected_digest=None,
+    )
+    assert any("not labelled" in warning and "Re-run" in warning for warning in warnings)
+    assert not any("still binding" in warning or "Re-check in a few seconds" in warning for warning in warnings)
+
+
 def test_bound_satellite_pvc_needs_no_admin_storage_operation_on_redeploy() -> None:
     from llm_d_lens.deploy import capabilities as caps
 

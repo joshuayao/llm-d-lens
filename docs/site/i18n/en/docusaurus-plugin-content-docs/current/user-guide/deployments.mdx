@@ -263,7 +263,9 @@ converted into model grants.
 2. In **Delete deployment**, review **Execution ID**, **Cluster**, and **Namespace**.
 3. Confirm the deletion. Lens removes only this deployment's resources, keeps the
    pool namespace, its RBAC, and its marker, and immediately releases the
-   namespace claim so it can be reused.
+   namespace claim so it can be reused. For a pool namespace this happens even
+   when the request asks to keep the namespace; that flag only affects non-pool
+   namespaces.
 4. In **Type `<phrase>` to confirm**, enter the exact confirmation phrase shown in the dialog.
 5. Click **Delete deployment**.
 6. If you do not want to continue, click **Cancel**.
@@ -727,7 +729,7 @@ check:
   script (with zero plaintext secrets).
   1. Download or copy the bootstrap script and have an orchestration administrator run it. The script authorizes the namespace with a namespace-scoped `Role` and `RoleBinding` for the detected kubeconfig identity (or an explicit subject override if auto-detection is unavailable), the per-namespace EPP `system:auth-delegator` `ClusterRoleBinding`, an optional static `PersistentVolume` and bound `PersistentVolumeClaim` when storage is configured, and a non-secret `lens-deployment-bootstrap` marker `ConfigMap`. RoleBindings are created only when absent, so a hand-made binding with extra subjects is never overwritten.
   2. Click **Re-check & Deploy** to verify the bootstrap marker and permissions.
-  3. Once verified, Lens deploys the workloads into the claimed namespace, copies `HF_TOKEN` from the cluster's lens-namespace Secret if configured, and enables namespace-scoped `ServiceMonitor`/`PodMonitor` resources.
+  3. Once verified, Lens deploys the workloads into the claimed namespace, copies `HF_TOKEN` from the cluster's lens-namespace Secret if configured, and enables namespace-scoped `ServiceMonitor`/`PodMonitor` resources. When a storage volume is mounted, Re-check waits briefly for a just-created satellite PVC to bind; once it is Bound, an unreadable cluster-scoped PV no longer produces a readiness warning for that volume.
 
 When no pool namespace is available, Lens must expand the pool. If your
 kubeconfig can create namespaces, Lens adds the next ten; otherwise the page

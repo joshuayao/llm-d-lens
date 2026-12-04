@@ -216,7 +216,7 @@ import TabItem from '@theme/TabItem';
 
 ### 获取网关连接信息
 
-返回客户端用于配置其 OpenAI 客户端的 Gateway 连接信息。每个集群都运行自己的 Gateway，因此响应会为调用方可访问的每个集群分别列出一条连接；当设置了 `LENS_MODEL_GATEWAY_PUBLIC_URL` 时，它会作为单一覆盖值应用到每个集群。
+返回客户端用于配置其 OpenAI 客户端的 Gateway 连接信息。每个集群都运行自己的 Gateway，因此响应会为调用方可访问的每个集群分别列出一条连接；当设置了 `LENS_MODEL_GATEWAY_PUBLIC_URL` 时，它会作为单一覆盖值应用到每个集群。管理员脚本会发现数据面 Service（包括位于 Envoy 控制器命名空间的 Service）、其 `http` NodePort 和节点地址；当 `externalTrafficPolicy=Local` 时，会选择托管就绪 Envoy endpoint 的节点。Lens 会持久化发现的 `gatewayPort` 和派生的公网 URL，但不会覆盖用户配置的 `gatewayPublicUrl`。只有已知服务端点实际通过 HTTP 探测时 `ready` 才为 true：仅有 Gateway 状态地址不会被探测，Kubernetes API server 主机也会被过滤，绝不会作为 Gateway 上报。
 
 <Tabs>
   <TabItem value="rest-api" label="REST API">
@@ -1575,8 +1575,12 @@ HTTP 处理函数保存配置并等待受影响集群的调谐提交。`status: 
 
 已有的零权重 InferencePool 没有 Gateway 父状态时报告
 `healthJson.components.inferencePool: "standby"`，不会仅因此将健康提供方判为异常或
-触发 Gateway/IPP 修复。资源缺失、显式池拒绝、EPP 或模型服务器端点故障仍判为异常；
-正权重池仍要求 Gateway 接受。
+触发 Gateway/IPP 修复。InferencePool 就绪状态按每个 `status.parents` 条目评估：
+一个父条目为 `Accepted=False` 或 `ResolvedRefs=False` 时，即使另一个父条目接受也会降级。
+正权重池完全没有父状态时（Envoy Gateway 已知问题 envoyproxy/gateway#9536），只有
+独立信号证明路径可用时才视为就绪：服务探测就绪，或 Envoy AI Gateway 下 HTTPRoute
+与模型服务器均就绪，且 EPP 和服务未失败。资源缺失、显式池拒绝、EPP 或模型服务器
+端点故障仍判为异常；存在父状态时正权重池仍要求 Gateway 接受。
 
 <Tabs>
   <TabItem value="rest-api" label="REST API">

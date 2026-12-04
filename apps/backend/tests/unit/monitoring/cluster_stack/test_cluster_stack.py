@@ -535,6 +535,7 @@ def test_render_monitoring_stack_script_validation_and_contract():
     assert "set -euo pipefail" in script
     assert "umask 077" in script
     assert "trap 'rm -rf -- \"$TMP_DIR\"' EXIT" in script
+    assert "--labels lens.llm-d.ai/managed-by=lens,lens.llm-d.ai/release-owner=lens" in script
     assert "~/.cache/lens/llm-d" not in script
     assert "jq" not in script
     assert "python" not in script
@@ -1233,7 +1234,7 @@ async def test_cluster_stack_service_non_admin_links_preflight_script_and_rechec
 
     script_resp = await stack_service.get_admin_script(cluster_id="abcd1234")
     _assert_bash_syntax(script_resp.script)
-    assert script_resp.namespace == "my-lens"
+    assert script_resp.namespace == "obs-mon"
     assert script_resp.marker_namespace == "team-a"
     assert script_resp.marker_name == "lens-monitoring-handoff-abcd1234"
 
@@ -1268,7 +1269,7 @@ async def test_cluster_stack_service_non_admin_links_preflight_script_and_rechec
 
     marker = await read_and_persist_monitoring_marker("abcd1234", runner=MarkerRunner())
     assert marker is not None and marker["persisted"] is True
-    assert persisted_calls == [("abcd1234", "my-lens", 31900, 31300, "10.20.30.40")]
+    assert persisted_calls == [("abcd1234", "obs-mon", 31900, 31300, "10.20.30.40")]
 
     # Equal NodePorts are rejected cleanly
     persisted_calls.clear()
@@ -1291,7 +1292,7 @@ async def test_cluster_stack_service_non_admin_links_preflight_script_and_rechec
 
     marker_eq = await read_and_persist_monitoring_marker("abcd1234", runner=EqualPortRunner())
     assert marker_eq is not None
-    assert persisted_calls == [("abcd1234", "my-lens", None, None, "10.20.30.40")]
+    assert persisted_calls == [("abcd1234", "obs-mon", None, None, "10.20.30.40")]
 
     # 4. recheck_cluster_stack invalidates caches, reads marker, returns ClusterStackRecheckResponse
     async def fake_read_marker(_cid):
@@ -3416,3 +3417,152 @@ async def test_cluster_stack_install_blocks_with_422_on_zero_schedulable_nodes(m
         )
     assert exc_reinstall.value.status_code == 422
     assert exc_reinstall.value.code == "NO_SCHEDULABLE_NODES"
+
+
+def test_render_grafana_script_reuses_existing_or_installs_standalone():
+    from llm_d_lens.monitoring.cluster_stack import service as stack_service
+
+    script = stack_service.render_grafana_script(namespace="grafana", monitoring_namespace="monitoring")
+    assert "GRAFANA_NS=grafana" in script
+    assert "MONITORING_NS=monitoring" in script
+    assert "--labels lens.llm-d.ai/managed-by=lens,lens.llm-d.ai/release-owner=lens" in script
+    assert "grep -Fim1 grafana" in script
+    assert "http://${PROM_SVC}.${MONITORING_NS}.svc.cluster.local:${PROM_PORT}" in script
+    assert "grafana_dashboard" in script
+    # The pinned kube-prometheus-stack source is reused; no extra Helm repo.
+    assert "kube-prometheus-stack" in script
+    assert "prometheus-community.github.io" in script
+    assert "grafana.github.io" not in script
+    assert "prometheus:\n  enabled: false" in script
+    assert "operated-prometheus=true" in script
+    assert 'name=="web"' in script
+
+
+def test_monitoring_stack_values_can_disable_grafana_for_a_separate_grafana():
+    from llm_d_lens.monitoring.cluster_stack import service as stack_service
+
+    script = stack_service.render_monitoring_stack_script(namespace="monitoring", grafana_enabled=False)
+    assert "enabled: false" in script
+
+
+@pytest.mark.asyncio
+async def test_cluster_dashboards_follow_a_reused_grafana_sidecar(monkeypatch, tmp_path):
+    from llm_d_lens.monitoring.cluster_stack import service as stack_service
+
+    dashboard = tmp_path / "gpu.json"
+    dashboard.write_text('{"title": "GPU"}', encoding="utf-8")
+
+    async def fake_dashboards_dir(_cluster_id=None):
+        return tmp_path
+
+    monkeypatch.setattr(stack_service, "dashboards_dir", fake_dashboards_dir)
+    stored = {
+        "authoritative": {
+            "monitoring.grafana": {
+                "state": "skipped-existing",
+                "namespace": "platform-grafana",
+                "metadata": {
+                    "dashboardLabel": "release",
+                    "dashboardLabelValue": "monitoring",
+                    "dashboardNamespace": "platform-grafana",
+                    "dashboardFolder": "Platform",
+                    "dashboardFolderAnnotation": "grafana_folder",
+                },
+            }
+        }
+    }
+    monkeypatch.setattr(
+        "llm_d_lens.db.dao.cluster.ClusterDao.get_component_detections",
+        lambda _self, _cid: stored,
+    )
+    manifests, placement = await stack_service.cluster_dashboard_manifests(
+        "cluster-1", monitoring_namespace="monitoring"
+    )
+    assert placement.sidecar is True
+    names = {item["metadata"]["name"] for item in manifests}
+    assert "llm-d-overview" in names and "gpu" in names
+    for item in manifests:
+        assert item["metadata"]["namespace"] == "platform-grafana"
+        assert item["metadata"]["labels"]["release"] == "monitoring"
+        assert item["metadata"]["labels"]["llm-d-prism.io/cluster-id"] == "cluster-1"
+        assert item["metadata"]["annotations"]["grafana_folder"] == "Platform"
+
+    stored["authoritative"]["monitoring.grafana"]["metadata"] = {}
+    manifests, placement = await stack_service.cluster_dashboard_manifests(
+        "cluster-1", monitoring_namespace="monitoring"
+    )
+    assert manifests == []
+    assert placement.sidecar is False
+
+
+@pytest.mark.asyncio
+async def test_reconcile_uses_grafana_own_state_when_prometheus_is_reused(monkeypatch):
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    from llm_d_lens.cluster import registry as cluster_registry
+    from llm_d_lens.cluster.plan import normalize_plan
+    from llm_d_lens.monitoring.cluster_stack import service as stack_service
+
+    plan = normalize_plan(
+        {
+            "lensNamespace": "lens-x",
+            "gateway": {"provider": "istio", "name": "gw"},
+            "storage": {"kind": "none"},
+            "hfTokenSecret": {"tokenSource": "create-secret"},
+            "monitoring": {"namespace": "monitoring", "grafanaNamespace": "grafana"},
+        },
+        cluster_id="c1",
+    )
+
+    class Runner:
+        async def run(self, argv, *, timeout=15, **_kwargs):
+            argv = list(argv)
+            if argv[:3] == ["kubectl", "get", "services"]:
+                namespace = argv[argv.index("-n") + 1]
+                name = "prometheus" if namespace == "monitoring" else "grafana"
+                return _result(
+                    argv,
+                    json.dumps(
+                        {
+                            "items": [
+                                {
+                                    "metadata": {"name": name, "labels": {"app.kubernetes.io/name": name}},
+                                    "spec": {"clusterIP": "10.0.0.10", "ports": [{"name": "web", "port": 9090}]},
+                                }
+                            ]
+                        }
+                    ),
+                )
+            if argv[:3] == ["kubectl", "get", "nodes"]:
+                return _result(argv, json.dumps({"items": []}))
+            return _result(argv, "{}")
+
+    monkeypatch.setattr(cluster_registry, "get_cluster", lambda _cid: SimpleNamespace(id="c1"))
+    monkeypatch.setattr(
+        stack_service,
+        "_load_cluster_plan_preserving_monitoring",
+        lambda _cluster: (plan, "hash"),
+    )
+    monkeypatch.setattr(
+        stack_service,
+        "_monitoring_component_is_reused",
+        lambda _cid, key="monitoring": key == "monitoring",
+    )
+    ensure_rbac = AsyncMock()
+    monkeypatch.setattr(stack_service, "_ensure_metrics_reader_rbac", ensure_rbac)
+    ensure_nodeport = AsyncMock(return_value=31300)
+    monkeypatch.setattr(stack_service, "_ensure_service_nodeport", ensure_nodeport)
+    persisted: list[dict] = []
+    monkeypatch.setattr(
+        cluster_registry,
+        "update_cluster_monitoring",
+        lambda _cid, payload, invalidate_execution=False: persisted.append(payload),
+    )
+
+    await stack_service._reconcile_managed_post_install("c1", "monitoring", Runner())
+
+    ensure_rbac.assert_not_awaited()
+    assert ensure_nodeport.await_count == 1
+    assert ensure_nodeport.await_args.args[2]["metadata"]["name"] == "grafana"
+    assert ensure_nodeport.await_args.args[1] == "grafana"

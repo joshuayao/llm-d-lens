@@ -1051,7 +1051,7 @@ async def test_resolve_prometheus_endpoint_stale_url_nodeport_refresh_and_port_f
     assert updated_calls[0][0] == "c-stale-np"
     assert updated_calls[0][1]["prometheusUrl"] == "http://10.20.30.50:31090"
     assert updated_calls[0][1]["prometheusNodePort"] == 31090
-    assert updated_calls[0][1]["namespace"] == "lens-system-c-stale-np"
+    assert updated_calls[0][1]["namespace"] == "custom-mon"
     assert updated_calls[0][1]["mode"] == "managed"
     assert updated_calls[0][1]["grafanaUrl"] == "http://10.20.30.40:30300"
     assert updated_calls[0][2] is False
@@ -1091,7 +1091,7 @@ async def test_resolve_prometheus_endpoint_stale_url_nodeport_refresh_and_port_f
     assert len(updated_calls) == 1
     assert updated_calls[0][1]["prometheusUrl"] is None
     assert updated_calls[0][1]["prometheusNodePort"] is None
-    assert updated_calls[0][1]["namespace"] == "lens-system-c-clusterip"
+    assert updated_calls[0][1]["namespace"] == "custom-mon"
     assert updated_calls[0][1]["mode"] == "managed"
     assert updated_calls[0][1]["grafanaUrl"] == "http://10.20.30.40:30300"
     assert updated_calls[0][2] is False
@@ -1576,3 +1576,120 @@ async def test_central_stack_ready_non_admin_retry_fallback_and_admin_isolation(
     assert await deploy_svc._central_stack_ready("c-admin", access_mode="admin") is True
     assert admin_resolve_calls == [False]
     admin_list.assert_awaited_once_with("pods", namespace="lens-monitoring", cluster_id="c-admin")
+
+
+def test_deployment_monitors_copy_the_reused_prometheus_selector_labels():
+    from llm_d_lens.monitoring.deployment import service as deployment_service
+
+    monitor = deployment_service._epp_service_monitor(
+        "team-ns",
+        {"name": "epp", "labels": {"app.kubernetes.io/name": "epp"}},
+        extra_labels={"release": "monitoring"},
+    )
+    assert monitor["metadata"]["labels"]["release"] == "monitoring"
+    pod_monitor = deployment_service._modelserver_pod_monitor("team-ns", extra_labels={"release": "monitoring"})
+    assert pod_monitor["metadata"]["labels"]["release"] == "monitoring"
+
+
+def test_prometheus_and_grafana_services_are_discovered_by_labels_and_named_port():
+    from llm_d_lens.monitoring.service_links import (
+        find_grafana_service,
+        find_prometheus_service,
+        service_port,
+    )
+
+    prom = {
+        "metadata": {
+            "name": "platform-query",
+            "labels": {"operated-prometheus": "true"},
+        },
+        "spec": {"ports": [{"name": "web", "port": 9090}]},
+    }
+    other = {"metadata": {"name": "unrelated", "labels": {}}, "spec": {"ports": [{"port": 80}]}}
+    assert find_prometheus_service([other, prom]) is prom
+    assert service_port(prom, 9090) == 9090
+
+    grafana = {
+        "metadata": {"name": "platform-grafana", "labels": {"app.kubernetes.io/name": "grafana"}},
+        "spec": {"ports": [{"name": "http", "port": 3000}]},
+    }
+    assert find_grafana_service([other, grafana]) is grafana
+    assert service_port(grafana, 3000) == 3000
+
+
+def test_grafana_dashboard_placement_reuses_sidecar_namespace_label_and_folder(monkeypatch):
+    from llm_d_lens.monitoring import service_links
+
+    stored = {
+        "authoritative": {
+            "monitoring.grafana": {
+                "state": "skipped-existing",
+                "namespace": "platform-grafana",
+                "metadata": {
+                    "dashboardLabel": "release",
+                    "dashboardLabelValue": "monitoring",
+                    "dashboardNamespace": "platform-grafana",
+                    "dashboardFolder": "Platform",
+                    "dashboardFolderAnnotation": "grafana_folder",
+                },
+            }
+        }
+    }
+    monkeypatch.setattr(
+        "llm_d_lens.db.dao.cluster.ClusterDao.get_component_detections",
+        lambda _self, _cid: stored,
+    )
+    placement = service_links.grafana_dashboard_placement("cluster-1", default_namespace="monitoring")
+    assert placement.sidecar is True
+    assert placement.namespace == "platform-grafana"
+    assert placement.label == "release"
+    assert placement.label_value == "monitoring"
+    assert placement.folder == "Platform"
+    assert placement.folder_annotation == "grafana_folder"
+    assert placement.owned_labels("cluster-1")["llm-d-prism.io/cluster-id"] == "cluster-1"
+
+    # A reused Grafana without sidecar metadata is not modified; callers warn.
+    stored["authoritative"]["monitoring.grafana"]["metadata"] = {}
+    placement = service_links.grafana_dashboard_placement("cluster-1", default_namespace="monitoring")
+    assert placement.sidecar is False
+    assert "sidecar" in (placement.reason or "")
+
+
+def test_find_prometheus_service_prefers_query_service_over_headless():
+    from llm_d_lens.monitoring.service_links import find_prometheus_service
+
+    headless = {
+        "metadata": {"name": "prometheus-operated", "labels": {"operated-prometheus": "true"}},
+        "spec": {"clusterIP": "None", "ports": [{"name": "web", "port": 9090}]},
+    }
+    query = {
+        "metadata": {"name": "prometheus", "labels": {"operated-prometheus": "true"}},
+        "spec": {"clusterIP": "10.0.0.10", "ports": [{"name": "web", "port": 9090}]},
+    }
+    assert find_prometheus_service([headless, query]) is query
+    assert find_prometheus_service([headless]) is None
+
+
+def test_grafana_dashboard_placement_keeps_prefixed_label_key(monkeypatch):
+    from llm_d_lens.monitoring import service_links
+
+    stored = {
+        "authoritative": {
+            "monitoring.grafana": {
+                "state": "skipped-existing",
+                "namespace": "grafana",
+                "metadata": {
+                    "dashboardLabel": "ops.example.com/grafana-dashboard",
+                    "dashboardLabelValue": "1",
+                    "dashboardNamespace": "grafana",
+                },
+            }
+        }
+    }
+    monkeypatch.setattr(
+        "llm_d_lens.db.dao.cluster.ClusterDao.get_component_detections",
+        lambda _self, _cid: stored,
+    )
+    placement = service_links.grafana_dashboard_placement("cluster-1", default_namespace="monitoring")
+    assert placement.label == "ops.example.com/grafana-dashboard"
+    assert placement.sidecar is True

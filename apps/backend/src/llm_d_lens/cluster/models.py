@@ -7,6 +7,13 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, SecretStr
 
+#: Labels Helm stores on the release Secret for every release Lens installs.
+#: Cleanup only uninstalls releases carrying this ownership label unless the
+#: persisted component state already proves Lens installed them for this cluster.
+LENS_HELM_OWNERSHIP_LABEL = "lens.llm-d.ai/managed-by"
+LENS_HELM_RELEASE_LABELS = f"{LENS_HELM_OWNERSHIP_LABEL}=lens,lens.llm-d.ai/release-owner=lens"
+LENS_HELM_RELEASE_SELECTOR = f"{LENS_HELM_OWNERSHIP_LABEL}=lens"
+
 
 class StrictModel(BaseModel):
     model_config = ConfigDict(extra="forbid", populate_by_name=True)
@@ -232,6 +239,8 @@ class ClusterDeletionOperation(StrictModel):
     name: str
     namespace: str | None = None
     required: bool = True
+    selector: str | None = None
+    lens_owned: bool = Field(default=False, alias="lensOwned")
 
 
 class ClusterDeletionNotDeleted(StrictModel):
@@ -323,6 +332,7 @@ class ClusterSettingsUpdateRequest(StrictModel):
     draft: bool | None = None
     monitoring_mode: Literal["managed", "existing"] | None = Field(default=None, alias="monitoringMode")
     monitoring_namespace: str | None = Field(default=None, alias="monitoringNamespace")
+    grafana_namespace: str | None = Field(default=None, alias="grafanaNamespace")
     prometheus_url: str | None = Field(default=None, alias="prometheusUrl")
     grafana_url: str | None = Field(default=None, alias="grafanaUrl")
     prometheus_node_port: int | None = Field(default=None, alias="prometheusNodePort")

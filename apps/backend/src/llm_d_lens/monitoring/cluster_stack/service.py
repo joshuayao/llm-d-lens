@@ -21,6 +21,7 @@ import yaml
 from pydantic import ValidationError
 from sqlalchemy.exc import SQLAlchemyError
 
+from llm_d_lens.cluster.models import LENS_HELM_RELEASE_LABELS
 from llm_d_lens.infrastructure.kubernetes import (
     BASELINE_CONTROL_PLANE_TOLERATIONS,
     DAEMONSET_NOSCHEDULE_TOLERATIONS,
@@ -55,6 +56,12 @@ from llm_d_lens.monitoring.service_links import (
     resolve_direct_monitoring_links,
     resolve_monitoring_marker_namespace,
     sync_cluster_monitoring_namespace,
+)
+from llm_d_lens.monitoring.service_links import (
+    find_grafana_service as _find_grafana_service,
+)
+from llm_d_lens.monitoring.service_links import (
+    find_prometheus_service as _find_prometheus_service,
 )
 from llm_d_lens.monitoring.service_links import (
     find_service as _find_service,
@@ -231,6 +238,28 @@ def _attach_monitoring_settings(
 DEFAULT_MONITORING_NAMESPACE = "llm-d-monitoring"
 
 
+def _monitoring_component_is_reused(cluster_id: str | None, key: str = "monitoring") -> bool:
+    """Whether detection recorded ``key`` (Prometheus or Grafana) as pre-existing."""
+    if not cluster_id:
+        return False
+    try:
+        from llm_d_lens.cluster.component_detection import (  # noqa: PLC0415
+            COMPONENT_STATE_SKIPPED,
+            authoritative_locations,
+        )
+        from llm_d_lens.db.dao.cluster import ClusterDao  # noqa: PLC0415
+
+        stored = ClusterDao().get_component_detections(cluster_id)
+        entry = authoritative_locations(stored).get(key) or {}
+        return str(entry.get("state") or "") == COMPONENT_STATE_SKIPPED
+    except Exception:  # noqa: BLE001 - no ownership evidence means Lens may own the stack
+        return False
+
+
+def _monitoring_stack_is_reused(cluster_id: str | None) -> bool:
+    return _monitoring_component_is_reused(cluster_id, "monitoring")
+
+
 def _resolve_monitoring_namespace(
     namespace: str | None,
     cluster_id: str | None = None,
@@ -321,6 +350,14 @@ def _validate_node_port_safe(value: Any) -> int | None:
     if isinstance(value, str) and value.strip().isdigit():
         parsed = int(value.strip())
         return parsed if _NODE_PORT_MIN <= parsed <= _NODE_PORT_MAX else None
+    return None
+
+
+def _existing_node_port(service: Mapping[str, Any], expected_port: int) -> int | None:
+    for port in (service.get("spec") or {}).get("ports") or []:
+        if int(port.get("port", 0) or 0) == expected_port:
+            node_port = port.get("nodePort")
+            return int(node_port) if node_port else None
     return None
 
 
@@ -588,8 +625,14 @@ async def _reconcile_managed_post_install(
             except (ClusterOverviewError, AttributeError, RuntimeError, OSError, SQLAlchemyError, ValueError):
                 plan = None
 
+    if plan is not None and resolved_ns != plan.monitoring.namespace:
+        # A manual install/recheck into another namespace must not silently move
+        # the cluster's monitoring stack; the plan namespace is authoritative.
+        return None
     raw_mode = plan.monitoring.mode if plan is not None else (settings or {}).get("monitoring_mode")
     monitoring_mode = "existing" if raw_mode == "existing" else "managed"
+    prometheus_reused = _monitoring_component_is_reused(cluster_id, "monitoring")
+    grafana_reused = _monitoring_component_is_reused(cluster_id, "monitoring.grafana")
     if monitoring_mode == "existing":
         sync_cluster_monitoring_namespace(cluster_id, resolved_ns)
         return None
@@ -607,7 +650,8 @@ async def _reconcile_managed_post_install(
     if configured_prom_np is not None and configured_graf_np == configured_prom_np:
         configured_graf_np = None
 
-    await _ensure_metrics_reader_rbac(active_runner, resolved_ns)
+    if not prometheus_reused:
+        await _ensure_metrics_reader_rbac(active_runner, resolved_ns)
 
     services_inspected = False
     final_prom_np = configured_prom_np
@@ -627,22 +671,55 @@ async def _reconcile_managed_post_install(
             items = svc_payload.get("items") or []
             if isinstance(items, list):
                 services_inspected = True
-                prom_svc = _find_service(items, lambda name: name.endswith("-prometheus"))
-                graf_svc = _find_service(items, lambda name: name.endswith("-grafana"))
-                final_prom_np = (
-                    await _ensure_service_nodeport(
-                        active_runner, resolved_ns, prom_svc, _PROMETHEUS_PORT, configured_prom_np
+                prom_svc = _find_prometheus_service(items)
+                if prometheus_reused:
+                    # Never mutate a foreign stack's Services; only expose an
+                    # already-existing NodePort to the link builder.
+                    final_prom_np = (
+                        _existing_node_port(prom_svc, _PROMETHEUS_PORT) if prom_svc is not None else None
+                    ) or configured_prom_np
+                else:
+                    final_prom_np = (
+                        await _ensure_service_nodeport(
+                            active_runner, resolved_ns, prom_svc, _PROMETHEUS_PORT, configured_prom_np
+                        )
+                        if prom_svc is not None
+                        else None
                     )
-                    if prom_svc is not None
-                    else None
+                grafana_ns = (
+                    plan.monitoring.grafana_namespace
+                    if plan is not None and plan.monitoring.grafana_namespace
+                    else resolved_ns
                 )
-                final_graf_np = (
-                    await _ensure_service_nodeport(
-                        active_runner, resolved_ns, graf_svc, _GRAFANA_PORT, configured_graf_np
+                graf_svc = None
+                if grafana_ns == resolved_ns:
+                    graf_svc = _find_grafana_service(items)
+                else:
+                    try:
+                        graf_res = await active_runner.run(
+                            ["kubectl", "get", "services", "-n", grafana_ns, "-o", "json"], timeout=15
+                        )
+                    except (FileNotFoundError, TimeoutError, OSError):
+                        graf_res = None
+                    if graf_res is not None and getattr(graf_res, "returncode", 1) == 0:
+                        try:
+                            graf_payload = json.loads(getattr(graf_res, "stdout", "") or "{}")
+                        except (ValueError, TypeError):
+                            graf_payload = None
+                        if isinstance(graf_payload, Mapping):
+                            graf_svc = _find_grafana_service(list(graf_payload.get("items") or []))
+                if grafana_reused:
+                    final_graf_np = (
+                        _existing_node_port(graf_svc, _GRAFANA_PORT) if graf_svc is not None else None
+                    ) or configured_graf_np
+                else:
+                    final_graf_np = (
+                        await _ensure_service_nodeport(
+                            active_runner, grafana_ns, graf_svc, _GRAFANA_PORT, configured_graf_np
+                        )
+                        if graf_svc is not None
+                        else None
                     )
-                    if graf_svc is not None
-                    else None
-                )
                 if final_prom_np is not None and final_graf_np == final_prom_np:
                     final_graf_np = None
 
@@ -1268,20 +1345,119 @@ def _metrics_reader_rbac_yaml(monitoring_namespace: str) -> str:
     return yaml.safe_dump_all(manifests, sort_keys=False).rstrip()
 
 
-def _overview_dashboard_manifest(namespace: str) -> dict[str, Any]:
+def _overview_dashboard_manifest(
+    namespace: str,
+    *,
+    placement: Any | None = None,
+    cluster_id: str | None = None,
+) -> dict[str, Any]:
+    if placement is not None:
+        labels = {
+            str(placement.label): str(placement.label_value),
+            **placement.owned_labels(cluster_id),
+        }
+        namespace = placement.namespace or namespace
+        annotations: dict[str, str] = {}
+        if placement.folder and placement.folder_annotation:
+            annotations[str(placement.folder_annotation)] = str(placement.folder)
+    else:
+        labels = {
+            "grafana_dashboard": "1",
+            "app.kubernetes.io/managed-by": "llm-d-prism",
+        }
+        annotations = {}
+    metadata: dict[str, Any] = {"name": "llm-d-overview", "namespace": namespace, "labels": labels}
+    if annotations:
+        metadata["annotations"] = annotations
     return {
         "apiVersion": "v1",
         "kind": "ConfigMap",
-        "metadata": {
-            "name": "llm-d-overview",
-            "namespace": namespace,
-            "labels": {
-                "grafana_dashboard": "1",
-                "app.kubernetes.io/managed-by": "llm-d-prism",
-            },
-        },
+        "metadata": metadata,
         "data": {"llm-d-overview.json": json.dumps(LLM_D_OVERVIEW_DASHBOARD)},
     }
+
+
+async def cluster_dashboard_manifests(
+    cluster_id: str | None,
+    *,
+    monitoring_namespace: str,
+    grafana_namespace: str | None = None,
+    lens_namespace: str | None = None,
+) -> tuple[list[dict[str, Any]], Any]:
+    """Dashboard ConfigMaps Lens adds to the cluster's (possibly reused) Grafana."""
+    from llm_d_lens.monitoring.service_links import grafana_dashboard_placement  # noqa: PLC0415
+
+    placement = grafana_dashboard_placement(
+        cluster_id,
+        default_namespace=grafana_namespace or monitoring_namespace,
+        lens_namespace=lens_namespace,
+    )
+    if not placement.sidecar:
+        return [], placement
+    manifests: list[dict[str, Any]] = [
+        _overview_dashboard_manifest(monitoring_namespace, placement=placement, cluster_id=cluster_id)
+    ]
+    path = await dashboards_dir(cluster_id)
+    if path is not None and path.is_dir():
+        for entry in sorted(path.glob("*.json")):
+            if entry.stem == "llm-d-overview":
+                continue
+            try:
+                content = entry.read_text(encoding="utf-8")
+            except OSError:
+                continue
+            annotations: dict[str, str] = {}
+            if placement.folder and placement.folder_annotation:
+                annotations[str(placement.folder_annotation)] = str(placement.folder)
+            metadata: dict[str, Any] = {
+                "name": entry.stem,
+                "namespace": placement.namespace,
+                "labels": {
+                    str(placement.label): str(placement.label_value),
+                    **placement.owned_labels(cluster_id),
+                },
+            }
+            if annotations:
+                metadata["annotations"] = annotations
+            manifests.append(
+                {
+                    "apiVersion": "v1",
+                    "kind": "ConfigMap",
+                    "metadata": metadata,
+                    "data": {"dashboard.json": content},
+                }
+            )
+    return manifests, placement
+
+
+async def apply_cluster_dashboards(
+    cluster_id: str | None,
+    *,
+    monitoring_namespace: str,
+    grafana_namespace: str | None = None,
+    lens_namespace: str | None,
+    runner: Any,
+) -> Any:
+    """Apply Lens dashboard ConfigMaps where the discovered Grafana sidecar reads them."""
+    manifests, placement = await cluster_dashboard_manifests(
+        cluster_id,
+        monitoring_namespace=monitoring_namespace,
+        grafana_namespace=grafana_namespace,
+        lens_namespace=lens_namespace,
+    )
+    if not manifests:
+        logger.warning(
+            "Skipping Lens dashboards for cluster %s: %s",
+            cluster_id,
+            placement.reason or "the Grafana dashboard sidecar is not discoverable",
+        )
+        return placement
+    document = yaml.safe_dump_all(manifests, sort_keys=False)
+    result = await runner.run(["kubectl", "apply", "-f", "-"], input=document, timeout=60)
+    if getattr(result, "returncode", 1) != 0:
+        detail = (getattr(result, "stderr", "") or getattr(result, "stdout", "") or "").strip()
+        raise RuntimeError(detail or "Could not apply Lens Grafana dashboards")
+    return placement
 
 
 def _render_nodeport_patch_block(svc_var: str, service_port: int, target_node_port: int | None) -> list[str]:
@@ -1335,6 +1511,7 @@ def _build_stack_values_dict(
     individual: bool = False,
     enable_tls: bool = False,
     extra_tolerations: Sequence[Mapping[str, Any]] | None = None,
+    grafana_enabled: bool = True,
 ) -> dict[str, Any]:
     pod_tolerations = merge_tolerations(
         BASELINE_CONTROL_PLANE_TOLERATIONS,
@@ -1435,7 +1612,7 @@ def _build_stack_values_dict(
             "nodeExporter": {"enabled": "__NE_ENABLED__"},
             "kubeStateMetrics": {"enabled": "__KSM_ENABLED__"},
             "prometheus": {"prometheusSpec": prom_spec},
-            "grafana": grafana_cfg,
+            "grafana": {**grafana_cfg, "enabled": grafana_enabled},
             "kube-state-metrics": ksm_subchart,
             "alertmanager": {
                 "enabled": True,
@@ -1519,6 +1696,116 @@ def _render_tls_bootstrap_block(rel_name: str, ns_hash: str | None) -> list[str]
     ]
 
 
+GRAFANA_RELEASE = "lens-grafana"
+
+
+def render_grafana_script(
+    *,
+    namespace: str,
+    monitoring_namespace: str,
+    release: str = GRAFANA_RELEASE,
+    dashboard_label: str = "grafana_dashboard",
+    dashboard_label_value: str = "1",
+    dashboard_search_namespace: str = "ALL",
+) -> str:
+    """Render a script installing Grafana from the pinned kube-prometheus-stack chart.
+
+    Only Grafana is enabled (Prometheus, Alertmanager, the operator and the
+    exporters are disabled), so the existing chart source/version and offline
+    mirrors keep working. The Prometheus datasource URL is discovered from the
+    reused stack's Service by prometheus-operator labels at runtime.
+    """
+    grafana_ns = validate_namespace(namespace)
+    mon_ns = validate_namespace(monitoring_namespace)
+    rel_name = validate_namespace(release)
+    label = dashboard_label or "grafana_dashboard"
+    return (
+        "\n".join(
+            [
+                "#!/usr/bin/env bash",
+                "set -euo pipefail",
+                "umask 077",
+                f"GRAFANA_NS={shlex.quote(grafana_ns)}",
+                f"MONITORING_NS={shlex.quote(mon_ns)}",
+                f"RELEASE={shlex.quote(rel_name)}",
+                f"CHART_REPO={shlex.quote(KUBE_PROMETHEUS_STACK_REPO)}",
+                f"CHART_NAME={shlex.quote(KUBE_PROMETHEUS_STACK_CHART)}",
+                f"CHART_VERSION={shlex.quote(KUBE_PROMETHEUS_STACK_VERSION)}",
+                'if kubectl get deployment -n "$GRAFANA_NS" '
+                "-o jsonpath='{range .items[*]}{.metadata.name}{\"\\n\"}{end}' 2>/dev/null "
+                "| grep -Fim1 grafana >/dev/null; then",
+                '  echo "An existing Grafana deployment in $GRAFANA_NS is reused; nothing to install."',
+                "  exit 0",
+                "fi",
+                'PROM_SVC=""',
+                "for selector in operated-prometheus=true app.kubernetes.io/name=prometheus; do",
+                '  PROM_SVC="$(kubectl get services -n "$MONITORING_NS" -l "$selector" '
+                "-o jsonpath='{range .items[*]}{.metadata.name}{\"\\n\"}{end}' 2>/dev/null "
+                '| head -n 1 || true)"',
+                '  [[ -n "$PROM_SVC" ]] && break',
+                "done",
+                'if [[ -z "$PROM_SVC" ]]; then',
+                '  PROM_SVC="$(kubectl get services -n "$MONITORING_NS" '
+                "-o jsonpath='{range .items[*]}{.metadata.name}{\"\\n\"}{end}' 2>/dev/null "
+                '| grep -Fim1 prometheus || true)"',
+                "fi",
+                'if [[ -z "$PROM_SVC" ]]; then',
+                '  echo "No Prometheus Service found in $MONITORING_NS; cannot wire Grafana." >&2',
+                "  exit 1",
+                "fi",
+                'PROM_PORT="$(kubectl get service "$PROM_SVC" -n "$MONITORING_NS" '
+                '-o jsonpath=\'{.spec.ports[?(@.name=="web")].port}\' 2>/dev/null || true)"',
+                'if [[ -z "$PROM_PORT" ]]; then',
+                '  PROM_PORT="$(kubectl get service "$PROM_SVC" -n "$MONITORING_NS" '
+                '-o jsonpath=\'{.spec.ports[?(@.name=="http-web")].port}\' 2>/dev/null || true)"',
+                "fi",
+                'PROM_PORT="${PROM_PORT:-9090}"',
+                'VALUES_FILE="$(mktemp)"',
+                "trap 'rm -f \"$VALUES_FILE\"' EXIT",
+                'cat > "$VALUES_FILE" <<EOF',
+                "grafana:",
+                "  enabled: true",
+                "  datasources:",
+                "    datasources.yaml:",
+                "      apiVersion: 1",
+                "      datasources:",
+                "        - name: Prometheus",
+                "          type: prometheus",
+                "          access: proxy",
+                "          url: http://${PROM_SVC}.${MONITORING_NS}.svc.cluster.local:${PROM_PORT}",
+                "          isDefault: true",
+                "  sidecar:",
+                "    dashboards:",
+                "      enabled: true",
+                f"      label: {label}",
+                f'      labelValue: "{dashboard_label_value}"',
+                f"      searchNamespace: {dashboard_search_namespace}",
+                "prometheus:",
+                "  enabled: false",
+                "alertmanager:",
+                "  enabled: false",
+                "prometheusOperator:",
+                "  enabled: false",
+                "  createCustomResource: false",
+                "nodeExporter:",
+                "  enabled: false",
+                "kubeStateMetrics:",
+                "  enabled: false",
+                "kube-state-metrics:",
+                "  enabled: false",
+                "prometheus-node-exporter:",
+                "  enabled: false",
+                "EOF",
+                'helm upgrade --install "$RELEASE" "$CHART_NAME" '
+                '--repo "$CHART_REPO" --version "$CHART_VERSION" '
+                f"--labels {LENS_HELM_RELEASE_LABELS} "
+                '--namespace "$GRAFANA_NS" --create-namespace -f "$VALUES_FILE"',
+            ]
+        )
+        + "\n"
+    )
+
+
 def render_monitoring_stack_script(
     *,
     namespace: str = "llm-d-monitoring",
@@ -1529,6 +1816,7 @@ def render_monitoring_stack_script(
     individual: bool = False,
     enable_tls: bool = False,
     extra_tolerations: Sequence[Mapping[str, Any]] | None = None,
+    grafana_enabled: bool = True,
 ) -> str:
     """Render a self-contained bash script to install/reconcile kube-prometheus-stack."""
     mon_ns = validate_namespace(namespace)
@@ -1550,6 +1838,7 @@ def render_monitoring_stack_script(
             individual=individual,
             enable_tls=enable_tls,
             extra_tolerations=extra_tolerations,
+            grafana_enabled=grafana_enabled,
         ),
         sort_keys=False,
     ).rstrip()
@@ -1562,6 +1851,7 @@ def render_monitoring_stack_script(
                 individual=individual,
                 enable_tls=enable_tls,
                 extra_tolerations=extra_tolerations,
+                grafana_enabled=grafana_enabled,
             ),
             sort_keys=False,
         ).rstrip()
@@ -1813,6 +2103,7 @@ def render_monitoring_stack_script(
         'helm upgrade --install "$RELEASE" "$CHART_NAME" \\',
         '  --repo "$CHART_REPO" \\',
         '  --version "$CHART_VERSION" \\',
+        f"  --labels {LENS_HELM_RELEASE_LABELS} \\",
         '  --namespace "$MONITORING_NS" \\',
         "  --create-namespace \\",
         "  --cleanup-on-fail \\",
@@ -1930,19 +2221,26 @@ def render_accelerator_exporter_script(
     monitoring_namespace: str | None = DEFAULT_MONITORING_NAMESPACE,
     monitoring_release: str = KUBE_PROMETHEUS_STACK_RELEASE,
     existing_monitoring: bool = False,
+    cluster_id: str | None = None,
 ) -> str:
     """Render a self-contained exporter install script via the accelerator registry."""
     from llm_d_lens.monitoring.accelerator.registry import get_registered_provider
+    from llm_d_lens.monitoring.service_links import grafana_dashboard_placement, prometheus_monitor_labels
 
     provider = get_registered_provider(provider_id)
     if provider is None:
         raise ValueError(f"Unsupported accelerator provider: {provider_id!r}")
+    mon_ns = monitoring_namespace or DEFAULT_MONITORING_NAMESPACE
+    placement = grafana_dashboard_placement(cluster_id, default_namespace=mon_ns)
     return provider.render_install_script(
         namespace=namespace,
         access_mode=access_mode,
-        monitoring_namespace=monitoring_namespace or DEFAULT_MONITORING_NAMESPACE,
+        monitoring_namespace=mon_ns,
         monitoring_release=monitoring_release,
         existing_monitoring=existing_monitoring,
+        dashboard_placement=placement,
+        monitoring_labels=prometheus_monitor_labels(cluster_id),
+        cluster_id=cluster_id,
     )
 
 

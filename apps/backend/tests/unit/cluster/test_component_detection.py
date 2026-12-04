@@ -78,7 +78,9 @@ def test_component_specs_use_the_lens_namespace_and_catalog_versions():
     assert specs["gateway:istio"].controller_name == "istio.io/gateway-controller"
     assert specs["lws"].required_version == "v1.0.0"
     assert specs["ipp"].required_version == "0.3.0"
-    assert specs["monitoring"].always_install is True
+    assert specs["monitoring"].managed_namespace is True
+    assert specs["monitoring"].namespace == "lens-system-abc12345"
+    assert specs["monitoring.grafana"].namespace == "lens-system-abc12345"
 
 
 @pytest.mark.asyncio
@@ -1644,3 +1646,690 @@ def test_controller_namespace_survives_authoritative_storage_and_merge():
     marker = detection.marker_component_data({"gateway:envoy-ai-gateway": result})
     parsed = detection.read_marker_components(marker)
     assert parsed["gateway:envoy-ai-gateway"]["controllerNamespace"] == "envoy-gateway-system"
+
+
+def _prometheus(namespace, name="prometheus", *, labels=None, available=1, replicas=1):
+    return {
+        "metadata": {"name": name, "namespace": namespace},
+        "spec": {
+            "replicas": replicas,
+            "serviceMonitorSelector": {"matchLabels": labels or {}},
+            "podMonitorSelector": {"matchLabels": labels or {}},
+        },
+        "status": {"availableReplicas": available},
+    }
+
+
+def _service(name, namespace):
+    return {"metadata": {"name": name, "namespace": namespace}}
+
+
+def _endpoints(name, namespace):
+    return {"metadata": {"name": name, "namespace": namespace}, "subsets": [{"addresses": [{"ip": "10.0.0.1"}]}]}
+
+
+@pytest.mark.asyncio
+async def test_monitoring_component_targets_the_independent_monitoring_namespace():
+    plan = _plan(
+        monitoring={"enabled": True, "namespace": "monitoring", "grafanaNamespace": "grafana"},
+    )
+    specs = {spec.key: spec for spec in detection.component_specs(plan)}
+    assert specs["monitoring"].namespace == "monitoring"
+    assert specs["monitoring.grafana"].namespace == "grafana"
+
+
+@pytest.mark.asyncio
+async def test_reused_monitoring_stack_records_selector_labels_and_is_skipped():
+    runner = FakeRunner(
+        {
+            "prometheuses": {"items": [_prometheus("monitoring", labels={"release": "monitoring"})]},
+            "services": {"items": [_service("monitoring-kube-prometheus-prometheus", "monitoring")]},
+            "endpoints": {"items": [_endpoints("monitoring-kube-prometheus-prometheus", "monitoring")]},
+        }
+    )
+    plan = _plan(monitoring={"enabled": True, "namespace": "monitoring"})
+    result = (await detection.detect_components(runner, plan))["monitoring"]
+    assert result.state == detection.COMPONENT_STATE_SKIPPED
+    assert result.metadata["monitorLabels"] == {"release": "monitoring"}
+    assert result.action() == "skip"
+
+
+@pytest.mark.asyncio
+async def test_absent_monitoring_in_a_protected_namespace_is_a_blocking_error():
+    runner = FakeRunner({"prometheuses": {"items": []}, "daemonsets": {"items": []}})
+    plan = _plan(monitoring={"enabled": True, "namespace": "kube-system"})
+    result = (await detection.detect_components(runner, plan))["monitoring"]
+    assert result.state == detection.COMPONENT_STATE_UNHEALTHY
+    assert result.is_error
+    assert "protected" in (result.detail or "")
+
+
+@pytest.mark.asyncio
+async def test_reused_grafana_records_sidecar_dashboard_settings():
+    runner = FakeRunner(
+        {
+            "deployments": {
+                "items": [
+                    {
+                        **_deploy("grafana", "grafana"),
+                        "spec": {
+                            "replicas": 1,
+                            "template": {
+                                "spec": {
+                                    "containers": [
+                                        {
+                                            "name": "grafana",
+                                            "env": [
+                                                {"name": "LABEL", "value": "grafana_dashboard"},
+                                                {"name": "LABEL_VALUE", "value": "1"},
+                                                {"name": "NAMESPACE", "value": "ALL"},
+                                            ],
+                                        }
+                                    ]
+                                }
+                            },
+                        },
+                    }
+                ]
+            },
+            "services": {"items": [_service("grafana", "grafana")]},
+            "endpoints": {"items": [_endpoints("grafana", "grafana")]},
+        }
+    )
+    plan = _plan(monitoring={"enabled": True, "namespace": "monitoring", "grafanaNamespace": "grafana"})
+    result = (await detection.detect_components(runner, plan))["monitoring.grafana"]
+    assert result.state == detection.COMPONENT_STATE_SKIPPED
+    assert result.metadata["dashboardLabel"] == "grafana_dashboard"
+    assert result.metadata["dashboardNamespace"] == "ALL"
+    marker = detection.marker_component_data({"monitoring.grafana": result})
+    parsed = detection.read_marker_components(marker)
+    assert parsed["monitoring.grafana"]["metadata"]["dashboardLabel"] == "grafana_dashboard"
+    assert parsed["monitoring.grafana"]["metadata"]["dashboardNamespace"] == "ALL"
+
+
+def test_admin_detection_discovers_grafana_sidecar_and_prometheus_selectors():
+    plan = _plan(
+        monitoring={"enabled": True, "namespace": "monitoring", "grafanaNamespace": "grafana"},
+    )
+    lines = "\n".join(detection.render_admin_detection_lines(detection.component_specs(plan)))
+    # Grafana sidecar metadata from env/args and Prometheus selector labels.
+    assert "FOLDER_ANNOTATION" in lines
+    assert "dashboardLabel" in lines
+    assert "serviceMonitorSelector.matchLabels" in lines
+    assert "LENS_DETECT_META" in lines
+
+
+def test_grafana_dashboard_metadata_ignores_datasource_sidecar():
+    deployment = {
+        "spec": {
+            "template": {
+                "spec": {
+                    "containers": [
+                        {
+                            "name": "grafana-sc-datasources",
+                            "env": [
+                                {"name": "LABEL", "value": "grafana_datasource"},
+                                {"name": "FOLDER", "value": "Datasources"},
+                            ],
+                        },
+                        {
+                            "name": "grafana-sc-dashboard",
+                            "env": [
+                                {"name": "LABEL", "value": "release"},
+                                {"name": "LABEL_VALUE", "value": "monitoring"},
+                                {"name": "NAMESPACE", "value": "ALL"},
+                                {"name": "FOLDER", "value": "Platform"},
+                                {"name": "FOLDER_ANNOTATION", "value": "grafana_folder"},
+                            ],
+                        },
+                    ]
+                }
+            }
+        }
+    }
+    metadata = detection._grafana_dashboard_metadata(deployment)
+    assert metadata["dashboardLabel"] == "release"
+    assert metadata["dashboardLabelValue"] == "monitoring"
+    assert metadata["dashboardNamespace"] == "ALL"
+    assert metadata["dashboardFolder"] == "Platform"
+    assert metadata["dashboardFolderAnnotation"] == "grafana_folder"
+
+
+def test_admin_bash_grafana_detection_selects_dashboard_sidecar(tmp_path):
+    import subprocess
+
+    plan = _plan(
+        monitoring={"enabled": True, "namespace": "monitoring", "grafanaNamespace": "grafana"},
+    )
+    specs = [spec for spec in detection.component_specs(plan) if spec.key == "monitoring.grafana"]
+    script_lines = [
+        "#!/usr/bin/env bash",
+        "set -euo pipefail",
+        *detection.render_admin_detection_lines(specs),
+        "LENS_DETECT_STATE=''",
+        "LENS_DETECT_META=''",
+        "lens_detect_monitoring_grafana",
+        'printf "STATE=%s\\nMETA=%s\\n" "$LENS_DETECT_STATE" "$LENS_DETECT_META"',
+    ]
+    script = tmp_path / "detect.sh"
+    script.write_text("\n".join(script_lines), encoding="utf-8")
+    script.chmod(0o755)
+
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    kubectl = bindir / "kubectl"
+    kubectl.write_text(
+        """#!/usr/bin/env bash
+set -e
+args="$*"
+if [[ "$1" == "get" && "$2" == "deployments" ]]; then printf 'grafana\\n'; exit 0; fi
+if [[ "$1" == "get" && "$2" == "deployment" ]]; then
+  if [[ "$args" == *"status.readyReplicas"* ]]; then echo 1; exit 0; fi
+  if [[ "$args" == *"spec.replicas"* ]]; then echo 1; exit 0; fi
+  if [[ "$args" == *"containers[*]}"* ]]; then printf 'grafana-sc-datasources\\ngrafana-sc-dashboard\\n'; exit 0; fi
+  if [[ "$args" == *"datasource"* ]]; then
+    if [[ "$args" == *"env[*]}{.name}={.value}"* ]]; then
+      printf 'LABEL=grafana_datasource\\nFOLDER=Datasources\\n'
+    else
+      printf 'LABEL\\nFOLDER\\n'
+    fi
+    exit 0
+  fi
+  if [[ "$args" == *"dashboard"* ]]; then
+    if [[ "$args" == *"env[*]}{.name}={.value}"* ]]; then
+      printf 'LABEL=release\\nLABEL_VALUE=monitoring\\nNAMESPACE=ALL\\nFOLDER=Platform\\nFOLDER_ANNOTATION=grafana_folder\\n'
+    else
+      printf 'LABEL\\nLABEL_VALUE\\nNAMESPACE\\nFOLDER\\nFOLDER_ANNOTATION\\n'
+    fi
+    exit 0
+  fi
+  exit 0
+fi
+exit 0
+""",
+        encoding="utf-8",
+    )
+    kubectl.chmod(0o755)
+    env = {**os.environ, "PATH": f"{bindir}:{os.environ['PATH']}"}
+    result = subprocess.run(["bash", str(script)], env=env, capture_output=True, text=True, timeout=15)
+    assert result.returncode == 0, result.stderr
+    assert "STATE=skipped-existing" in result.stdout
+    assert "dashboardLabel=release" in result.stdout
+    assert "dashboardLabelValue=monitoring" in result.stdout
+    assert "dashboardNamespace=ALL" in result.stdout
+    assert "dashboardFolder=Platform" in result.stdout
+    assert "dashboardFolderAnnotation=grafana_folder" in result.stdout
+    assert "grafana_datasource" not in result.stdout
+
+
+def test_lens_component_installed_updates_cached_component_state(tmp_path):
+    import subprocess
+
+    lines = [
+        "#!/usr/bin/env bash",
+        "set -euo pipefail",
+        *detection.render_admin_detection_lines(()),
+        "LENS_COMPONENT_MONITORING='installed'",
+        'lens_component_installed monitoring.grafana "" "lens-custom"',
+        'printf "STATE=%s\\n" "${LENS_COMPONENT_MONITORING_GRAFANA:-missing}"',
+    ]
+    script = tmp_path / "installed.sh"
+    script.write_text("\n".join(lines), encoding="utf-8")
+    script.chmod(0o755)
+    result = subprocess.run(["bash", str(script)], capture_output=True, text=True, timeout=15)
+    assert result.returncode == 0, result.stderr
+    assert "STATE=installed" in result.stdout
+
+
+def test_generated_grafana_jsonpath_is_valid_kubectl_syntax(tmp_path):
+    import json
+    import shutil
+    import subprocess
+
+    kubectl = shutil.which("kubectl")
+    if kubectl is None:
+        pytest.skip("kubectl is not available")
+    plan = _plan(monitoring={"enabled": True, "namespace": "monitoring", "grafanaNamespace": "grafana"})
+    specs = [spec for spec in detection.component_specs(plan) if spec.key == "monitoring.grafana"]
+    lines = detection.render_admin_detection_lines(specs)
+    expression = None
+    for line in lines:
+        if "].env[*]}{.name}={.value}" in line and "jsonpath=" in line:
+            raw = line.split('jsonpath="', 1)[1].rsplit('" 2>/dev/null', 1)[0]
+            expression = raw.replace('\\"', '"').replace("$chosen", "grafana-sc-dashboard")
+            break
+    assert expression is not None
+    fixture = {
+        "apiVersion": "apps/v1",
+        "kind": "Deployment",
+        "metadata": {"name": "grafana", "namespace": "grafana"},
+        "spec": {
+            "selector": {"matchLabels": {"app": "grafana"}},
+            "template": {
+                "metadata": {"labels": {"app": "grafana"}},
+                "spec": {
+                    "containers": [
+                        {
+                            "name": "grafana-sc-datasources",
+                            "image": "sidecar:1",
+                            "env": [{"name": "LABEL", "value": "grafana_datasource"}],
+                        },
+                        {
+                            "name": "grafana-sc-dashboard",
+                            "image": "sidecar:1",
+                            "env": [
+                                {"name": "LABEL", "value": "release"},
+                                {"name": "LABEL_VALUE", "value": "monitoring"},
+                            ],
+                            "args": ["--folder=Platform"],
+                        },
+                    ]
+                },
+            },
+        },
+    }
+    fixture_path = tmp_path / "deployment.json"
+    fixture_path.write_text(json.dumps(fixture), encoding="utf-8")
+    result = subprocess.run(
+        [kubectl, "create", "-f", str(fixture_path), "--dry-run=client", "-o", f"jsonpath={expression}"],
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
+    assert result.returncode == 0, result.stderr
+    assert "LABEL=release" in result.stdout
+    assert "LABEL_VALUE=monitoring" in result.stdout
+    assert "grafana_datasource" not in result.stdout
+
+
+def test_admin_bash_prometheus_detects_name_only_query_service(tmp_path):
+    import subprocess
+
+    plan = _plan(monitoring={"enabled": True, "namespace": "monitoring"})
+    specs = [spec for spec in detection.component_specs(plan) if spec.key == "monitoring"]
+    script_lines = [
+        "#!/usr/bin/env bash",
+        "set -euo pipefail",
+        *detection.render_admin_detection_lines(specs),
+        "LENS_DETECT_STATE=''",
+        "lens_detect_monitoring",
+        'printf "STATE=%s\\nDETAIL=%s\\n" "$LENS_DETECT_STATE" "$LENS_DETECT_DETAIL"',
+    ]
+    script = tmp_path / "detect.sh"
+    script.write_text("\n".join(script_lines), encoding="utf-8")
+    script.chmod(0o755)
+
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    kubectl = bindir / "kubectl"
+    kubectl.write_text(
+        """#!/usr/bin/env bash
+set -e
+args="$*"
+if [[ "$1" == "get" && "$2" == "prometheus" ]]; then
+  if [[ "$args" == *"availableReplicas"* ]]; then echo 1; exit 0; fi
+  if [[ "$args" == *"spec.replicas"* ]]; then echo 1; exit 0; fi
+  echo prometheus; exit 0
+fi
+if [[ "$1" == "get" && "$2" == "services" ]]; then
+  if [[ "$args" == *"-l operated-prometheus=true"* ]]; then exit 0; fi
+  if [[ "$args" == *"-l app.kubernetes.io/name=prometheus"* ]]; then exit 0; fi
+  if [[ "$args" == *"clusterIP"* ]]; then printf '10.0.0.10|kube-prometheus-stack-prometheus\\n'; exit 0; fi
+  exit 0
+fi
+if [[ "$1" == "get" && "$2" == "endpoints" ]]; then echo 10.0.0.10; exit 0; fi
+if [[ "$1" == "get" && "$2" == "-n" ]]; then exit 0; fi
+if [[ "$1" == "get" ]]; then exit 0; fi
+exit 0
+""",
+        encoding="utf-8",
+    )
+    kubectl.chmod(0o755)
+    env = {**os.environ, "PATH": f"{bindir}:{os.environ['PATH']}"}
+    result = subprocess.run(["bash", str(script)], env=env, capture_output=True, text=True, timeout=15)
+    assert result.returncode == 0, result.stderr
+    assert "STATE=skipped-existing" in result.stdout
+
+
+class _NamespaceOnlyRunner(FakeRunner):
+    """A cluster where only namespace-scoped reads are allowed."""
+
+    _CLUSTER_SCOPED = {"customresourcedefinitions", "gatewayclasses", "nodes", "resourceslices"}
+
+    async def run(self, argv, *, timeout=30, input=None):  # noqa: A002
+        argv = list(argv)
+        resource = argv[2] if len(argv) > 2 else ""
+        if "--all-namespaces" in argv or resource in self._CLUSTER_SCOPED:
+            self.calls.append(argv)
+            return CommandResult(tuple(argv), 1, "", "Error from server (Forbidden): forbidden")
+        return await super().run(argv, timeout=timeout, input=input)
+
+
+@pytest.mark.asyncio
+async def test_lens_namespace_components_use_namespace_scoped_reads():
+    namespace = "lens-system-abc12345"
+    runner = _NamespaceOnlyRunner(
+        {
+            "deployments": {
+                "items": [
+                    _deploy("lens-ipp", namespace, version="0.3.0"),
+                    _deploy("grafana", namespace),
+                ]
+            },
+            "prometheuses": {
+                "items": [
+                    {
+                        "metadata": {"name": "llmd-prometheus", "namespace": namespace},
+                        "spec": {"replicas": 1, "serviceMonitorSelector": {"matchLabels": {"release": "llmd"}}},
+                        "status": {"availableReplicas": 1},
+                    }
+                ]
+            },
+            "services": {
+                "items": [
+                    {
+                        "metadata": {"name": "llmd-kube-prometheus-prometheus", "namespace": namespace},
+                        "spec": {"clusterIP": "10.0.0.10"},
+                    },
+                    {
+                        "metadata": {"name": "grafana", "namespace": namespace},
+                        "spec": {"clusterIP": "10.0.0.11"},
+                    },
+                ]
+            },
+            "endpoints": {
+                "items": [
+                    {
+                        "metadata": {"name": "llmd-kube-prometheus-prometheus", "namespace": namespace},
+                        "subsets": [{"addresses": [{"ip": "10.0.0.10"}]}],
+                    },
+                    {
+                        "metadata": {"name": "grafana", "namespace": namespace},
+                        "subsets": [{"addresses": [{"ip": "10.0.0.11"}]}],
+                    },
+                ]
+            },
+            "statefulsets": {"items": []},
+            "pods": {"items": []},
+        }
+    )
+
+    results = await detection.detect_components(runner, _plan())
+
+    assert results["ipp"].state == detection.COMPONENT_STATE_SKIPPED
+    assert results["monitoring"].state == detection.COMPONENT_STATE_SKIPPED
+    assert results["monitoring.grafana"].state == detection.COMPONENT_STATE_SKIPPED
+    # Genuinely cluster-wide components stay undetermined, with the new detail.
+    for key in ("lws", "gateway.crds", "gateway:istio"):
+        assert results[key].state == detection.COMPONENT_STATE_UNKNOWN
+        assert results[key].detail == detection.CLUSTER_WIDE_UNKNOWN_DETAIL
+    assert tuple(call for call in runner.calls if call[:3] == ["kubectl", "get", "deployments"] and namespace in call)
+    assert not any(
+        call[:3] == ["kubectl", "get", "prometheuses"] and "--all-namespaces" in call for call in runner.calls
+    )
+    assert any(call[:3] == ["kubectl", "get", "prometheuses"] and "--namespace" in call for call in runner.calls)
+
+
+def test_lens_namespace_read_resources_are_derived_and_exclude_secrets():
+    resources = detection.lens_namespace_read_resources(_plan(), "lens-system-abc12345")
+
+    assert ("apps", "deployments") in resources
+    assert ("apps", "statefulsets") in resources
+    assert ("apps", "daemonsets") in resources
+    assert ("", "services") in resources
+    assert ("", "endpoints") in resources
+    assert ("", "pods") in resources
+    assert ("monitoring.coreos.com", "prometheuses") in resources
+    assert ("monitoring.coreos.com", "servicemonitors") in resources
+    assert ("gateway.networking.k8s.io", "gateways") in resources
+    assert ("gateway.networking.k8s.io", "httproutes") in resources
+    assert not any(resource == "secrets" for _group, resource in resources)
+
+
+def test_lens_namespace_reads_add_monitoring_only_when_stack_is_there():
+    outside = _plan(monitoring={"enabled": True, "mode": "existing", "namespace": "platform-mon"})
+    resources = detection.lens_namespace_read_resources(outside, "lens-system-abc12345")
+
+    assert ("apps", "deployments") in resources
+    assert ("monitoring.coreos.com", "prometheuses") not in resources
+    assert ("monitoring.coreos.com", "servicemonitors") not in resources
+
+
+class _ReusedNamespaceRunner(FakeRunner):
+    """A reused lens namespace readable only namespace-scoped."""
+
+    def __init__(self, namespace: str, gateway_name: str):
+        super().__init__()
+        self.namespace = namespace
+        self.gateway_name = gateway_name
+
+    async def run(self, argv, *, timeout=30, input=None):  # noqa: A002
+        argv = list(argv)
+        self.calls.append(argv)
+        resource = argv[2] if len(argv) > 2 else ""
+        namespaced = "--namespace" in argv or "-n" in argv
+        if resource in {"customresourcedefinitions", "gatewayclasses", "nodes", "resourceslices"} or not namespaced:
+            return CommandResult(tuple(argv), 1, "", "Error from server (Forbidden): forbidden")
+        if resource == "gateways":
+            return CommandResult(
+                tuple(argv),
+                0,
+                json.dumps(
+                    {
+                        "items": [
+                            {
+                                "metadata": {"name": self.gateway_name, "namespace": self.namespace},
+                                "spec": {"gatewayClassName": "istio"},
+                                "status": {
+                                    "conditions": [
+                                        {"type": "Accepted", "status": "True"},
+                                        {"type": "Programmed", "status": "True"},
+                                    ]
+                                },
+                            }
+                        ]
+                    }
+                ),
+                "",
+            )
+        if resource == "serviceaccount":
+            return CommandResult(tuple(argv), 0, "serviceaccount/default", "")
+        if resource == "daemonsets":
+            return CommandResult(
+                tuple(argv),
+                0,
+                json.dumps(
+                    {
+                        "items": [
+                            {
+                                "metadata": {"name": "lens-node-sysctl", "namespace": self.namespace},
+                                "spec": {"template": {"spec": {"containers": []}}},
+                                "status": {"numberReady": 1, "desiredNumberScheduled": 1},
+                            }
+                        ]
+                    }
+                ),
+                "",
+            )
+        if resource in {"pods", "services"}:
+            return CommandResult(tuple(argv), 0, json.dumps({"items": []}), "")
+        return await super().run(argv, timeout=timeout, input=input)
+
+
+@pytest.mark.asyncio
+async def test_reused_namespace_gateway_and_inotify_are_skipped_for_non_admin():
+    import importlib
+
+    from llm_d_lens.cluster.operations import build_operations
+
+    cluster_router = importlib.import_module("llm_d_lens.cluster.router")
+
+    plan = _plan(accelerators=[{"vendor": "intel", "mode": "dra"}])
+    namespace = plan.lens_namespace
+    gateway_name = plan.gateway.name
+    runner = _ReusedNamespaceRunner(namespace, gateway_name)
+
+    results = await detection.detect_components(runner, plan)
+
+    assert results[f"namespace:{namespace}"].state == detection.COMPONENT_STATE_SKIPPED
+    assert results["inotify"].state == detection.COMPONENT_STATE_SKIPPED
+    assert results["gateway.manifests"].state == detection.COMPONENT_STATE_SKIPPED
+    assert results["gateway:istio"].state == detection.COMPONENT_STATE_SKIPPED
+    for key in ("gateway.crds", "accelerator:intel:dra", "lws.crds", "lws"):
+        assert results[key].state == detection.COMPONENT_STATE_UNKNOWN
+
+    states = {key: result.to_dict() for key, result in results.items()}
+    states["ipp"] = {"state": detection.COMPONENT_STATE_SKIPPED}
+    states["monitoring"] = {"state": detection.COMPONENT_STATE_SKIPPED}
+    states["monitoring.grafana"] = {"state": detection.COMPONENT_STATE_SKIPPED}
+    operations = build_operations(plan, cluster_id="abc12345")
+    filtered = cluster_router._filter_skipped_component_operations(operations, states)
+    remaining_ids = {operation.id for operation in filtered}
+
+    assert "gateway.namespace" not in remaining_ids
+    assert "gateway.manifests" not in remaining_ids
+    assert "gateway.provider.0" not in remaining_ids
+    assert "inotify.daemonset" not in remaining_ids
+    assert "lws.namespace" not in remaining_ids
+    assert {"gateway.crds", "accelerator.nfd", "lws.crds", "lws.controller"} <= remaining_ids
+    for operation in filtered:
+        if operation.id in {"gateway.crds", "accelerator.nfd", "lws.crds", "lws.controller"}:
+            assert operation.title.startswith("Check ")
+            assert "install only if missing" in operation.title
+
+
+@pytest.mark.asyncio
+async def test_empty_namespaced_list_does_not_prove_namespace_exists():
+    import importlib
+
+    from llm_d_lens.cluster.operations import build_operations
+
+    cluster_router = importlib.import_module("llm_d_lens.cluster.router")
+
+    class _Runner:
+        async def run(self, argv, *, timeout=30, input=None):  # noqa: A002
+            argv = list(argv)
+            resource = argv[2] if len(argv) > 2 else ""
+            if resource == "namespace":
+                return CommandResult(tuple(argv), 1, "", "Error from server (Forbidden): forbidden")
+            if resource == "serviceaccount":
+                return CommandResult(
+                    tuple(argv),
+                    1,
+                    "",
+                    'Error from server (NotFound): namespaces "gone-lens" not found',
+                )
+            return CommandResult(tuple(argv), 0, json.dumps({"items": []}), "")
+
+    spec = detection.DetectionSpec(
+        key="namespace:gone-lens",
+        title="Namespace gone-lens",
+        namespace="gone-lens",
+        kind="namespace",
+        managed_namespace=True,
+    )
+    result = await detection.detect_component(detection._Inventory(runner=_Runner()), spec)
+
+    assert result.state in {detection.COMPONENT_STATE_ABSENT, detection.COMPONENT_STATE_UNKNOWN}
+    assert result.state != detection.COMPONENT_STATE_SKIPPED
+
+    plan = _plan(lensNamespace="gone-lens")
+    operations = build_operations(plan, cluster_id="abc12345")
+    filtered = cluster_router._filter_skipped_component_operations(
+        operations,
+        {"namespace:gone-lens": result.to_dict()},
+    )
+    assert "gateway.namespace" in {operation.id for operation in filtered}
+
+
+def _gateway_object(*, gateway_class: str = "istio", accepted: bool = True, programmed: bool = True):
+    conditions = []
+    if accepted:
+        conditions.append({"type": "Accepted", "status": "True"})
+    if programmed:
+        conditions.append({"type": "Programmed", "status": "True"})
+    return {
+        "metadata": {"name": "lens-gateway", "namespace": "lens-system-abc12345"},
+        "spec": {"gatewayClassName": gateway_class},
+        "status": {"conditions": conditions},
+    }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("gateway_class", "accepted", "programmed", "expected"),
+    [
+        ("istio", True, True, detection.COMPONENT_STATE_SKIPPED),
+        ("istio", True, False, detection.COMPONENT_STATE_ABSENT),
+        ("istio", False, True, detection.COMPONENT_STATE_ABSENT),
+        ("other", True, True, detection.COMPONENT_STATE_ABSENT),
+    ],
+)
+async def test_gateway_detection_requires_expected_class_accepted_and_programmed(
+    gateway_class, accepted, programmed, expected
+):
+    class _Runner:
+        async def run(self, argv, *, timeout=30, input=None):  # noqa: A002
+            return CommandResult(
+                tuple(argv),
+                0,
+                json.dumps(
+                    {"items": [_gateway_object(gateway_class=gateway_class, accepted=accepted, programmed=programmed)]}
+                ),
+                "",
+            )
+
+    spec = detection.DetectionSpec(
+        key="gateway.manifests",
+        title="Shared inference Gateway",
+        namespace="lens-system-abc12345",
+        kind="gateway",
+        object_name="lens-gateway",
+        preferred_name="istio",
+        managed_namespace=True,
+    )
+    result = await detection.detect_component(detection._Inventory(runner=_Runner()), spec)
+
+    assert result.state == expected
+
+
+@pytest.mark.asyncio
+async def test_gatewayclass_fallback_requires_accepted_and_programmed_gateway():
+    class _Runner:
+        def __init__(self, gateway):
+            self.gateway = gateway
+
+        async def run(self, argv, *, timeout=30, input=None):  # noqa: A002
+            argv = list(argv)
+            resource = argv[2] if len(argv) > 2 else ""
+            if resource == "gatewayclasses":
+                return CommandResult(tuple(argv), 1, "", "Error from server (Forbidden): forbidden")
+            if resource == "gateways":
+                return CommandResult(tuple(argv), 0, json.dumps({"items": [self.gateway]}), "")
+            return CommandResult(tuple(argv), 0, json.dumps({"items": []}), "")
+
+    spec = detection.DetectionSpec(
+        key="gateway:istio",
+        title="Istio",
+        namespace="lens-system-abc12345",
+        kind="gatewayclass",
+        controller_name="istio.io/gateway-controller",
+        preferred_name="istio",
+        object_name="lens-gateway",
+    )
+    healthy = await detection.detect_component(detection._Inventory(runner=_Runner(_gateway_object())), spec)
+    unhealthy = await detection.detect_component(
+        detection._Inventory(runner=_Runner(_gateway_object(gateway_class="other"))),
+        spec,
+    )
+
+    assert healthy.state == detection.COMPONENT_STATE_SKIPPED
+    assert unhealthy.state == detection.COMPONENT_STATE_UNKNOWN
+
+
+def test_admin_detection_gateway_checks_class_and_conditions():
+    script = "\n".join(detection.render_admin_detection_lines(detection.component_specs(_plan())))
+
+    assert "spec.gatewayClassName" in script
+    assert 'conditions[?(@.type=="Accepted")].status' in script
+    assert 'conditions[?(@.type=="Programmed")].status' in script

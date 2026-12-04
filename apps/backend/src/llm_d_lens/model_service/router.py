@@ -76,7 +76,6 @@ from llm_d_lens.model_service.gateway_ops import (
     GatewayOpsService,
     GatewayUnauthenticatedError,
     GatewayValidationError,
-    gateway_base_url,
     local_public_ip,
 )
 from llm_d_lens.model_service.service import (
@@ -345,35 +344,45 @@ async def model_service_connection(request: Request) -> dict:
         or (request.url.hostname or "")
     )
     status = await _gateway_ops.status()
-    clusters: list[dict] = []
-    for cluster in status.clusters:
-        if allowed is not None and cluster.cluster_id not in allowed:
-            continue
-        base_url = gateway_base_url(cluster, public_host, global_url)
+    visible_clusters = [cluster for cluster in status.clusters if allowed is None or cluster.cluster_id in allowed]
+
+    async def connection_for(cluster) -> dict:
+        base_url, reachable = await _gateway_ops.reachable_gateway_base_url(
+            cluster,
+            public_host=public_host,
+            global_url=global_url or None,
+        )
+        try:
+            base_host = extract_url_host(base_url) if base_url else None
+        except ValueError:
+            base_host = None
         try:
             public_host_label = extract_url_host(cluster.gateway_public_url)
         except ValueError:
             public_host_label = None
         address = (
-            public_host_label
+            base_host
+            or public_host_label
             or cluster.gateway_address
             or (cluster.gateway_node_address if cluster.gateway_port else None)
         )
-        clusters.append(
-            {
-                "clusterId": cluster.cluster_id,
-                "clusterName": cluster.cluster_name,
-                "provider": cluster.gateway_provider,
-                "gatewayName": cluster.gateway_name,
-                "address": address,
-                "publicUrl": cluster.gateway_public_url,
-                "port": cluster.gateway_port,
-                "baseUrl": base_url,
-                "ready": bool(cluster.gateway_ready),
-                "reconcileStatus": cluster.reconcile_status,
-                "accessMode": cluster.access_mode,
-            }
-        )
+        return {
+            "clusterId": cluster.cluster_id,
+            "clusterName": cluster.cluster_name,
+            "provider": cluster.gateway_provider,
+            "gatewayName": cluster.gateway_name,
+            "address": address,
+            "publicUrl": cluster.gateway_public_url,
+            "port": cluster.gateway_port,
+            "baseUrl": base_url,
+            "ready": bool(cluster.gateway_ready) and reachable,
+            "reconcileStatus": cluster.reconcile_status,
+            "accessMode": cluster.access_mode,
+        }
+
+    # Probe clusters concurrently so /connection latency is the slowest single
+    # cluster (bounded per cluster), not the sum across every cluster.
+    clusters = list(await asyncio.gather(*(connection_for(cluster) for cluster in visible_clusters)))
     return {"baseUrl": global_url, "clusters": clusters}
 
 

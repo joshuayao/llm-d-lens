@@ -1549,6 +1549,98 @@ def _raise_lens_error(operation_id: str, error: Exception, *, fallback_message: 
     ) from error
 
 
+def _persist_gateway_endpoint(cluster_id: str, port: int, node_address: str | None) -> str | None:
+    """Store a gateway NodePort and derive its public URL without overwriting user config.
+
+    A URL Lens derived earlier is replaceable when the node address moves; a
+    user-configured URL is never overwritten. Mirrors the marker persistence
+    semantics so the reuse path and the completion path agree.
+    """
+    from llm_d_lens.cluster import registry  # noqa: PLC0415
+
+    cluster = registry.get_cluster(cluster_id)
+    if cluster is None:
+        return None
+    from llm_d_lens.db.dao.cluster import ClusterDao  # noqa: PLC0415
+
+    try:
+        stored = ClusterDao().get_component_detections(cluster_id) or {}
+    except Exception:  # noqa: BLE001 - marker/derived URL tracking is best effort
+        stored = {}
+    if not isinstance(stored, Mapping):
+        stored = {}
+    updates: dict[str, Any] = {}
+    if cluster.gateway_port != port:
+        updates["gateway_port"] = port
+    derived_public_url: str | None = None
+    if isinstance(node_address, str) and node_address.strip():
+        public_url = registry.format_host_port_url(node_address.strip(), port)
+        existing_public_url = cluster.gateway_public_url
+        marker_derived_url = str(stored.get("gatewayPublicUrlDerived") or "")
+        replace_public_url = not existing_public_url or bool(
+            marker_derived_url and existing_public_url == marker_derived_url
+        )
+        if existing_public_url and public_url and not replace_public_url:
+            try:
+                existing_host = registry.extract_url_host(existing_public_url)
+                api_host = registry.kubeconfig_server_host(registry.read_kubeconfig(cluster_id))
+            except Exception:  # noqa: BLE001 - host comparison is best effort
+                existing_host = api_host = None
+            replace_public_url = bool(existing_host and api_host and existing_host == api_host)
+        if public_url and replace_public_url:
+            updates["gateway_public_url"] = public_url
+            derived_public_url = public_url
+    if updates:
+        try:
+            registry.update_cluster(cluster_id, **updates)
+        except Exception:  # noqa: BLE001 - endpoint persistence must not fail completion
+            logger.debug("Could not persist gateway endpoint for %s", cluster_id, exc_info=True)
+    if isinstance(node_address, str) and node_address.strip():
+        recorded: dict[str, Any] = {"gatewayNodeAddress": node_address.strip()}
+        if derived_public_url:
+            recorded["gatewayPublicUrlDerived"] = derived_public_url
+        try:
+            ClusterDao().mutate_component_detections(
+                cluster_id,
+                lambda current: {**current, **recorded},
+            )
+        except Exception:  # noqa: BLE001 - endpoint tracking must not fail completion
+            logger.debug("Could not record gateway node address for %s", cluster_id, exc_info=True)
+    return derived_public_url
+
+
+async def persist_marker_gateway_port(cluster_id: str, plan: Any, plan_hash: str | None) -> int | None:
+    """Persist the gateway NodePort an administrator script recorded in its marker.
+
+    The Envoy data-plane Service can live in the controller namespace a non-admin
+    identity cannot read, so the script discovers it and records ``gatewayPort``.
+    Completion reads that marker and stores the value on the cluster record.
+    """
+    if not plan_hash:
+        return None
+    from llm_d_lens.cluster import evaluator  # noqa: PLC0415
+    from llm_d_lens.infrastructure.kubernetes import scoped_runner  # noqa: PLC0415
+
+    handoff_namespace = getattr(getattr(plan, "handoff", None), "namespace", None)
+    if not handoff_namespace:
+        return None
+    marker = await evaluator._read_marker(  # noqa: SLF001 - same package's marker reader
+        runner=scoped_runner(cluster_id),
+        cluster_id=cluster_id,
+        handoff_namespace=handoff_namespace,
+        plan_hash=plan_hash,
+        kubeconfig_path=None,
+    )
+    if str(marker.get("status") or "") not in {"complete", "partial"}:
+        return None
+    port = marker.get("gatewayPort")
+    if isinstance(port, bool) or not isinstance(port, int) or not (30000 <= port <= 32767):
+        return None
+    node_address = marker.get("gatewayNodeAddress")
+    _persist_gateway_endpoint(cluster_id, port, node_address if isinstance(node_address, str) else None)
+    return port
+
+
 def _service_node_port(service: dict[str, Any], preferred_port: int) -> int | None:
     ports = (service.get("spec") or {}).get("ports")
     if not isinstance(ports, list):
@@ -1571,16 +1663,16 @@ def _extract_monitoring_service_ports(payload: Any) -> tuple[int | None, int | N
     items = payload.get("items") if isinstance(payload, dict) else None
     if not isinstance(items, list):
         return None, None
-    prom_port: int | None = None
-    graf_port: int | None = None
-    for svc in items:
-        if not isinstance(svc, dict):
-            continue
-        name = str((svc.get("metadata") or {}).get("name") or "")
-        if prom_port is None and name.endswith("-prometheus"):
-            prom_port = _service_node_port(svc, 9090)
-        elif graf_port is None and name.endswith("-grafana"):
-            graf_port = _service_node_port(svc, 80)
+    from llm_d_lens.monitoring.service_links import (  # noqa: PLC0415
+        find_grafana_service,
+        find_prometheus_service,
+    )
+
+    services = [svc for svc in items if isinstance(svc, dict)]
+    prom_svc = find_prometheus_service(services)
+    graf_svc = find_grafana_service(services)
+    prom_port = _service_node_port(prom_svc, 9090) if prom_svc is not None else None
+    graf_port = _service_node_port(graf_svc, 80) if graf_svc is not None else None
     if prom_port is not None and graf_port == prom_port:
         graf_port = None
     return prom_port, graf_port
@@ -1627,7 +1719,50 @@ async def execute_lens_operation(
 
         cluster = get_cluster(cluster_id)
         port = plan.gateway.port or (getattr(cluster, "gateway_port", None) if cluster else None)
+        if not port:
+            # The data-plane Service may live in the provider's controller
+            # namespace; the model-service helper is controller-namespace-aware
+            # and falls back to the EnvoyProxy-pinned NodePort.
+            try:
+                discovered = await GatewayOpsService()._gateway_node_port(  # noqa: SLF001 - internal helper
+                    cluster_id,
+                    plan.gateway.namespace,
+                    plan.gateway.name,
+                    plan.gateway.provider,
+                )
+            except Exception:  # noqa: BLE001 - discovery is best effort
+                discovered = None
+            if discovered is not None:
+                try:
+                    port = int(discovered)
+                    from llm_d_lens.cluster import registry  # noqa: PLC0415
+
+                    registry.update_cluster(cluster_id, gateway_port=port)
+                    cluster = registry.get_cluster(cluster_id)
+                except Exception:  # noqa: BLE001 - exposure can still proceed with the local value
+                    logger.debug("Could not persist discovered gateway port for %s", cluster_id, exc_info=True)
         if port:
+            cluster = get_cluster(cluster_id)
+            if (
+                cluster is not None
+                and not cluster.gateway_public_url
+                and not getattr(plan.gateway, "public_url", None)
+                and plan.gateway.namespace
+                and plan.gateway.name
+            ):
+                # The administrator marker may not carry a node address when the
+                # Gateway was reused, so derive the public URL from live discovery.
+                try:
+                    node_address = await GatewayOpsService()._preferred_node_address(  # noqa: SLF001 - internal helper
+                        cluster_id,
+                        plan.gateway.namespace,
+                        plan.gateway.name,
+                        plan.gateway.provider,
+                    )
+                except Exception:  # noqa: BLE001 - URL derivation is best effort
+                    node_address = None
+                if node_address:
+                    _persist_gateway_endpoint(cluster_id, int(port), node_address)
             try:
                 await GatewayOpsService().ensure_cluster_exposure(
                     cluster_id,
@@ -1640,7 +1775,7 @@ async def execute_lens_operation(
                 _raise_lens_error(
                     operation.id,
                     error,
-                    fallback_message=f"gateway exposure failed for cluster {cluster_id}",
+                    fallback_message=str(error) or f"gateway exposure failed for cluster {cluster_id}",
                 )
     elif action == "model-cache-jobs":
         from llm_d_lens.cluster.plan import plan_hash16  # noqa: PLC0415
@@ -1726,7 +1861,7 @@ async def execute_lens_operation(
         from llm_d_lens.monitoring.prometheus import check_prometheus_health  # noqa: PLC0415
 
         settings = registry.get_cluster_monitoring_settings(cluster_id)
-        if plan.monitoring.mode == "managed" and not (settings or {}).get("prometheus_url"):
+        if plan.monitoring.enabled and not (settings or {}).get("prometheus_url"):
             monitoring_ns = plan.monitoring.namespace
             prom_port: int | None = None
             graf_port: int | None = None
@@ -1744,6 +1879,26 @@ async def execute_lens_operation(
                 except json.JSONDecodeError:
                     svc_payload = {}
                 prom_port, graf_port = _extract_monitoring_service_ports(svc_payload)
+
+            grafana_ns = plan.monitoring.grafana_namespace or monitoring_ns
+            if grafana_ns != monitoring_ns:
+                from llm_d_lens.monitoring.service_links import find_grafana_service  # noqa: PLC0415
+
+                try:
+                    graf_result = await active_runner.run(
+                        ["kubectl", "get", "services", "-n", grafana_ns, "-o", "json"], timeout=15
+                    )
+                except (FileNotFoundError, TimeoutError, OSError):
+                    graf_result = None
+                if isinstance(graf_result, CommandResult) and graf_result.returncode == 0:
+                    try:
+                        graf_payload = json.loads(graf_result.stdout or "{}")
+                    except json.JSONDecodeError:
+                        graf_payload = {}
+                    graf_svc = find_grafana_service(
+                        list((graf_payload.get("items") if isinstance(graf_payload, Mapping) else None) or [])
+                    )
+                    graf_port = _service_node_port(graf_svc, 80) if graf_svc is not None else None
 
             # Reading nodes is best effort: with the script-granted namespaced
             # Role the edit identity may not have cluster-scoped node access.
@@ -1805,6 +1960,19 @@ async def execute_lens_operation(
                 code="monitoring_unhealthy",
                 operation_id=operation.id,
             )
+    elif action == "monitoring-dashboards":
+        from llm_d_lens.monitoring.cluster_stack.service import apply_cluster_dashboards  # noqa: PLC0415
+
+        try:
+            await apply_cluster_dashboards(
+                cluster_id,
+                monitoring_namespace=plan.monitoring.namespace,
+                grafana_namespace=plan.monitoring.grafana_namespace,
+                lens_namespace=plan.lens_namespace,
+                runner=active_runner,
+            )
+        except Exception as error:  # noqa: BLE001 - dashboard provisioning is non-blocking
+            logger.warning("Lens Grafana dashboard provisioning failed for %s: %s", cluster_id, error)
     elif action == "deployment-pool":
         from llm_d_lens.deploy import namespace_pool  # noqa: PLC0415
 

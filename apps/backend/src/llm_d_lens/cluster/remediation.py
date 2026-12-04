@@ -44,6 +44,7 @@ from llm_d_lens.model_service.gateway_providers import (
 )
 from llm_d_lens.versions import gateway_provider_version
 
+from .models import LENS_HELM_RELEASE_SELECTOR
 from .operations import ChartCRDSource, NfdCoexistence, Operation, OperationApply, OperationWait
 from .plan import ProvisioningPlan, plan_hash, plan_hash16
 
@@ -58,6 +59,8 @@ __all__ = [
     "cleanup_cluster_label_value",
     "cleanup_digest",
     "cleanup_marker_name",
+    "cleanup_marker_reader_role_name",
+    "marker_reader_role_name",
     "render_admin_cleanup_script",
     "render_admin_operations_script",
     "resolve_chart_crds",
@@ -95,6 +98,7 @@ _CLEANUP_KIND_SPECS: dict[str, tuple[str, str | None]] = {
     "secret": ("secret", None),
     "secret-if-unowned": ("secret", None),
     "configmap": ("configmap", None),
+    "configmap-selector": ("__configmap_selector__", None),
     "service": ("service", None),
     "endpoints": ("endpoints", None),
     "daemonset.apps": ("daemonset.apps", None),
@@ -673,6 +677,129 @@ def gateway_nodeport_fallback_spec(
     return resource_doc, patch_dict
 
 
+def _render_gateway_port_marker_lines(
+    provider: str,
+    name: str,
+    namespace: str,
+    pinned_node_port: int | None,
+) -> list[str]:
+    """Record the real data-plane NodePort (and a node address) in the marker.
+
+    The Envoy data-plane Service can live in the controller namespace, which a
+    non-admin edit identity cannot read, so the administrator script discovers it
+    cluster-wide by label and writes the port into the completion marker. When
+    the Service is unreadable the EnvoyProxy-pinned NodePort Lens applied is the
+    fallback.
+    """
+    safe_name = _validate_resource_name(name, "gateway name")
+    safe_namespace = _validate_namespace(namespace, "gateway namespace")
+    if provider == "envoy-ai-gateway":
+        selector = (
+            f"gateway.envoyproxy.io/owning-gateway-name={safe_name},"
+            f"gateway.envoyproxy.io/owning-gateway-namespace={safe_namespace}"
+        )
+        namespace_flag = "-A"
+    else:
+        selector = f"gateway.networking.k8s.io/gateway-name={safe_name}"
+        namespace_flag = f"--namespace {_quote(safe_namespace, 'gateway namespace')}"
+    q_selector = _quote(_validate_selector(selector, "gateway service selector"), "gateway service selector")
+    svc_pair_jsonpath = _quote(
+        '{.items[0].metadata.namespace}{"/"}{.items[0].metadata.name}',
+        "gateway service jsonpath",
+    )
+    node_port_jsonpath = _quote(
+        '{range .spec.ports[*]}{.port}:{.nodePort}{"\\n"}{end}',
+        "gateway service port jsonpath",
+    )
+    node_jsonpath = _quote(
+        '{range .items[*]}{.metadata.name}{"|"}'
+        '{.status.conditions[?(@.type=="Ready")].status}{"|"}'
+        '{.status.addresses[?(@.type=="InternalIP")].address}{"|"}'
+        '{.status.addresses[?(@.type=="ExternalIP")].address}{"|"}'
+        '{.spec.unschedulable}{"\\n"}{end}',
+        "node jsonpath",
+    )
+    endpoint_nodes_jsonpath = _quote(
+        '{range .subsets[*].addresses[*]}{.nodeName}{"\\n"}{end}',
+        "endpoint node jsonpath",
+    )
+    worker_selector = _quote("!node-role.kubernetes.io/control-plane", "worker node selector")
+    ready_node_jsonpath = _quote(
+        '{range .items[*]}{.status.addresses[?(@.type=="InternalIP")].address}{"\\n"}{end}',
+        "node jsonpath",
+    )
+    lines = [
+        'GATEWAY_PORT=""',
+        'GATEWAY_NODE_ADDRESS=""',
+        'gw_svc_ns=""',
+        'gw_svc_name=""',
+        'gw_endpoint_nodes=""',
+        'gw_worker_int=""',
+        (
+            f'gw_svc_pair="$(kubectl get svc {namespace_flag} -l {q_selector} '
+            f'-o jsonpath={svc_pair_jsonpath} 2>/dev/null || true)"'
+        ),
+        'if [[ -n "$gw_svc_pair" ]]; then',
+        '  gw_svc_ns="${gw_svc_pair%%/*}"',
+        '  gw_svc_name="${gw_svc_pair#*/}"',
+        "fi",
+        'if [[ -n "$gw_svc_name" ]]; then',
+        (
+            '  gw_marker_node_port="$(kubectl get svc "$gw_svc_name" -n "$gw_svc_ns" '
+            f"-o jsonpath={node_port_jsonpath} 2>/dev/null "
+            '| awk -F: \'$1=="80" && $2 ~ /^[0-9]+$/ {print $2; exit}\' || true)"'
+        ),
+        '  if [[ -n "$gw_marker_node_port" ]]; then GATEWAY_PORT="$gw_marker_node_port"; fi',
+        '  gw_etp="$(kubectl get svc "$gw_svc_name" -n "$gw_svc_ns" '
+        "-o jsonpath='{.spec.externalTrafficPolicy}' 2>/dev/null || true)\"",
+        '  if [[ "$gw_etp" == "Local" ]]; then',
+        '    gw_endpoint_nodes="$(kubectl get endpoints "$gw_svc_name" -n "$gw_svc_ns" '
+        f'-o jsonpath={endpoint_nodes_jsonpath} 2>/dev/null || true)"',
+        "  fi",
+        "fi",
+    ]
+    if pinned_node_port is not None:
+        valid_pinned = _valid_node_port(pinned_node_port)
+        if valid_pinned is not None:
+            lines.append(f'if [[ -z "$GATEWAY_PORT" ]]; then GATEWAY_PORT={valid_pinned}; fi')
+    lines.extend(
+        [
+            'if [[ -n "$gw_endpoint_nodes" ]]; then',
+            "  while IFS='|' read -r n_name n_ready n_int n_ext n_unsched; do",
+            '    n_int="${n_int%% *}"',
+            '    n_ext="${n_ext%% *}"',
+            '    [[ "$n_ready" == "True" ]] || continue',
+            '    if [[ "$n_unsched" == "true" || "$n_unsched" == "True" ]]; then continue; fi',
+            '    if grep -qxF -- "$n_name" <<< "$gw_endpoint_nodes"; then',
+            '      GATEWAY_NODE_ADDRESS="${n_int:-$n_ext}"',
+            "      break",
+            "    fi",
+            f"  done < <(kubectl get nodes -o jsonpath={node_jsonpath} 2>/dev/null || true)",
+            "fi",
+            'if [[ -z "$GATEWAY_NODE_ADDRESS" ]]; then',
+            "  while IFS='|' read -r n_name n_ready n_int n_ext n_unsched; do",
+            '    n_int="${n_int%% *}"',
+            '    n_ext="${n_ext%% *}"',
+            '    [[ "$n_ready" == "True" ]] || continue',
+            '    if [[ "$n_unsched" == "true" || "$n_unsched" == "True" ]]; then continue; fi',
+            '    if [[ -z "$gw_worker_int" ]]; then gw_worker_int="${n_int:-$n_ext}"; fi',
+            f"  done < <(kubectl get nodes -l {worker_selector} -o jsonpath={node_jsonpath} 2>/dev/null || true)",
+            "fi",
+            'if [[ -z "$GATEWAY_NODE_ADDRESS" && -n "$gw_worker_int" ]]; then',
+            '  GATEWAY_NODE_ADDRESS="$gw_worker_int"',
+            "fi",
+            'if [[ -z "$GATEWAY_NODE_ADDRESS" ]]; then',
+            (
+                f'  gw_marker_node_address="$(kubectl get nodes -o jsonpath={ready_node_jsonpath} '
+                "2>/dev/null | awk 'NF {print; exit}' || true)\""
+            ),
+            '  if [[ -n "$gw_marker_node_address" ]]; then GATEWAY_NODE_ADDRESS="$gw_marker_node_address"; fi',
+            "fi",
+        ]
+    )
+    return lines
+
+
 def _render_gateway_programmed_wait(wait: OperationWait, operation: Operation) -> list[str]:
     """Wait for Gateway.Programmed, retrying NodePort-capable providers on missing LoadBalancer."""
     base = _render_wait(wait)
@@ -680,20 +807,21 @@ def _render_gateway_programmed_wait(wait: OperationWait, operation: Operation) -
     if provider not in _NODEPORT_CAPABLE_PROVIDERS:
         return base
     explicit_service_type, node_port = gateway_manifest_service_config(operation.apply.manifests, provider)
-    if explicit_service_type and explicit_service_type.lower() in {"nodeport", "clusterip"}:
-        return base
     target = _validate_target(wait.target, "wait target")
     kind, name = _target_parts(target, "wait target")
     if kind != "gateway":
         return base
     _validate_resource_name(name, "gateway name")
     namespace = _validate_namespace(wait.namespace or "", "namespace")
+    marker_lines = _render_gateway_port_marker_lines(provider, name, namespace, node_port)
+    if explicit_service_type and explicit_service_type.lower() in {"nodeport", "clusterip"}:
+        return [*base, *marker_lines]
     timeout_seconds = int(wait.timeout_seconds)
     if timeout_seconds <= 0:
         raise AdminScriptValidationError("wait timeout must be positive")
     svc_query = gateway_backing_service_query(provider, name, namespace)
     if svc_query is None:
-        return base
+        return [*base, *marker_lines]
     svc_namespace, svc_selector = svc_query
     _validate_namespace(svc_namespace, "gateway service namespace")
     _validate_selector(svc_selector, "gateway service selector")
@@ -767,6 +895,7 @@ def _render_gateway_programmed_wait(wait: OperationWait, operation: Operation) -
         f'  die "Timed out waiting for {target} to be Programmed '
         '(reason: ${gw_reason:-unknown}${gw_message:+: $gw_message})"',
         "fi",
+        *marker_lines,
     ]
 
 
@@ -1387,6 +1516,8 @@ def _marker_lines(marker_namespace: str, marker_name: str, plan_hash16_value: st
         'MONITORING_PROMETHEUS_NODE_PORT=""',
         'MONITORING_GRAFANA_NODE_PORT=""',
         'MONITORING_HOST=""',
+        'GATEWAY_PORT=""',
+        'GATEWAY_NODE_ADDRESS=""',
         "MARKER_WRITTEN=0",
         "MARKER_WRITING=0",
         "",
@@ -1458,12 +1589,18 @@ def _marker_lines(marker_namespace: str, marker_name: str, plan_hash16_value: st
         '  if [[ -n "$MONITORING_HOST" ]]; then',
         '    printf \'  monitoringHost: "%s"\\n\' "$MONITORING_HOST" >> "$TMP_DIR/marker.yaml"',
         "  fi",
+        '  if [[ -n "$GATEWAY_PORT" ]]; then',
+        '    printf \'  gatewayPort: "%s"\\n\' "$GATEWAY_PORT" >> "$TMP_DIR/marker.yaml"',
+        "  fi",
+        '  if [[ -n "$GATEWAY_NODE_ADDRESS" ]]; then',
+        '    printf \'  gatewayNodeAddress: "%s"\\n\' "$GATEWAY_NODE_ADDRESS" >> "$TMP_DIR/marker.yaml"',
+        "  fi",
         # Per-component detection results (skipped-existing/installed, namespace,
         # version) so Lens can cache where existing components live.
         "  if [[ ${#MARKER_COMPONENT_LINES[@]} -gt 0 ]]; then",
-        "    local entry ckey cstate cns cversion crequired cdetail ccontroller safe",
+        "    local entry ckey cstate cns cversion crequired cdetail ccontroller clabels cmeta meta_pair meta_key safe",
         '    for entry in "${MARKER_COMPONENT_LINES[@]}"; do',
-        '      IFS="|" read -r ckey cstate cns cversion crequired cdetail ccontroller <<< "$entry"',
+        '      IFS="|" read -r ckey cstate cns cversion crequired cdetail ccontroller clabels cmeta <<< "$entry"',
         "      safe=\"$(printf '%s' \"$ckey\" | sed -E 's/[^A-Za-z0-9_.-]+/-/g')\"",
         '      lens_marker_line "component.$safe.key" "$ckey"',
         '      lens_marker_line "component.$safe.state" "$cstate"',
@@ -1472,6 +1609,19 @@ def _marker_lines(marker_namespace: str, marker_name: str, plan_hash16_value: st
         '      [[ -n "$crequired" ]] && lens_marker_line "component.$safe.requiredVersion" "$crequired"',
         '      [[ -n "$cdetail" ]] && lens_marker_line "component.$safe.detail" "$cdetail"',
         '      [[ -n "$ccontroller" ]] && lens_marker_line "component.$safe.controllerNamespace" "$ccontroller"',
+        '      [[ -n "$clabels" ]] && lens_marker_line "component.$safe.monitorLabels" "$clabels"',
+        '      if [[ -n "$cmeta" ]]; then',
+        "        declare -A seen_meta=()",
+        '        IFS=";" read -ra meta_pairs <<< "$cmeta"',
+        '        for meta_pair in "${meta_pairs[@]}"; do',
+        '          [[ -n "$meta_pair" ]] || continue',
+        '          meta_key="${meta_pair%%=*}"',
+        '          [[ -n "${seen_meta[$meta_key]:-}" ]] && continue',
+        "          seen_meta[$meta_key]=1",
+        '          lens_marker_line "component.$safe.$meta_key" "${meta_pair#*=}"',
+        "        done",
+        "        unset seen_meta",
+        "      fi",
         "    done",
         "  fi",
         '  if [[ -s "$CRD_CREATED_FILE" ]]; then',
@@ -1581,24 +1731,39 @@ def _prepare_lens_operator_rbac_block(
     checks: Sequence[Any],
     *,
     warning_list: list[str],
+    marker_name: str | None = None,
+    role_name: str = "lens-namespace-operator",
 ) -> list[str]:
     from .evaluator import (  # noqa: PLC0415
-        LENS_NAMESPACE_OPERATOR_ROLE_NAME,
         namespace_operator_role_binding_manifest,
         namespace_operator_role_manifest,
     )
 
     rbac_ns = _validate_namespace(namespace, "lens RBAC namespace")
+    rbac_role = _validate_resource_name(role_name, "lens RBAC role name")
     try:
-        role_manifest = namespace_operator_role_manifest(rbac_ns, checks)
-        binding_manifest = namespace_operator_role_binding_manifest(rbac_ns, subject)
+        role_manifest = namespace_operator_role_manifest(rbac_ns, checks, role_name=rbac_role)
+        binding_manifest = namespace_operator_role_binding_manifest(rbac_ns, subject, role_name=rbac_role)
     except ValueError as error:
         raise AdminScriptValidationError(str(error)) from error
+    if marker_name:
+        # Always keep a name-scoped ConfigMap get on the marker even when an
+        # unnamed check for the same verb already forces a broader rule. The
+        # verify identity only ever needs this one object.
+        quoted_marker = _validate_resource_name(marker_name, "marker name")
+        marker_rule = {
+            "apiGroups": [""],
+            "resources": ["configmaps"],
+            "verbs": ["get"],
+            "resourceNames": [quoted_marker],
+        }
+        if marker_rule not in role_manifest["rules"]:
+            role_manifest["rules"].append(marker_rule)
     manifests: list[Mapping[str, Any]] = [role_manifest]
     if binding_manifest is not None:
         manifests.append(binding_manifest)
     rbac_lines: list[str] = [
-        f"# lens namespace RBAC: {LENS_NAMESPACE_OPERATOR_ROLE_NAME} in {rbac_ns}",
+        f"# lens namespace RBAC: {rbac_role} in {rbac_ns}",
         f"kubectl get namespace -- {_quote(rbac_ns, 'lens RBAC namespace')} >/dev/null 2>&1 "
         f"|| kubectl create namespace -- {_quote(rbac_ns, 'lens RBAC namespace')}",
     ]
@@ -1610,7 +1775,7 @@ def _prepare_lens_operator_rbac_block(
     )
     if binding_manifest is None:
         q_ns = _quote(rbac_ns, "lens RBAC namespace")
-        q_role = _quote(LENS_NAMESPACE_OPERATOR_ROLE_NAME, "lens operator role")
+        q_role = _quote(rbac_role, "lens operator role")
         rbac_lines.extend(
             [
                 "# Subject could not be auto-detected from the kubeconfig; bind the Role manually:",
@@ -1621,7 +1786,7 @@ def _prepare_lens_operator_rbac_block(
         )
         warning_list.append(
             f"Could not auto-detect the Kubernetes subject for namespace '{rbac_ns}'. "
-            f"The script creates Role '{LENS_NAMESPACE_OPERATOR_ROLE_NAME}' without a RoleBinding; "
+            f"The script creates Role '{rbac_role}' without a RoleBinding; "
             "ask the Orchestration administrator to bind it to your kubeconfig's ServiceAccount or User "
             "before clicking Re-check."
         )
@@ -1668,13 +1833,21 @@ def render_admin_operations_script(
     lens_rbac_namespace: str | None = None,
     lens_rbac_subject: Mapping[str, Any] | None = None,
     lens_rbac_checks: Sequence[Any] = (),
+    lens_rbac_marker_name: str | None = None,
+    marker_rbac_namespace: str | None = None,
+    marker_rbac_subject: Mapping[str, Any] | None = None,
+    marker_rbac_checks: Sequence[Any] = (),
+    marker_rbac_marker_name: str | None = None,
+    marker_rbac_role_name: str | None = None,
+    synthetic_done_operation_ids: Iterable[str] = (),
     pool_script: str | None = None,
 ) -> AdminOperationScript:
     """Render the idempotent Orchestration administrator script from the plan's admin operations."""
 
     cluster = _validate_cluster_id(cluster_id)
     admin_ids = tuple(dict.fromkeys(_validate_operation_id(value) for value in admin_operation_ids))
-    if not admin_ids and not pool_script:
+    synthetic_done_ids = tuple(dict.fromkeys(_validate_operation_id(value) for value in synthetic_done_operation_ids))
+    if not admin_ids and not pool_script and not synthetic_done_ids:
         raise AdminScriptValidationError("at least one admin operation is required")
     marker_namespace = _validate_namespace(plan.handoff.namespace, "handoff namespace")
     digest = plan_hash(plan)
@@ -1718,6 +1891,18 @@ def render_admin_operations_script(
             lens_rbac_subject,
             lens_rbac_checks,
             warning_list=warning_list,
+            marker_name=lens_rbac_marker_name,
+        )
+
+    marker_rbac_lines: list[str] = []
+    if marker_rbac_namespace is not None and marker_rbac_checks:
+        marker_rbac_lines = _prepare_lens_operator_rbac_block(
+            marker_rbac_namespace,
+            marker_rbac_subject,
+            marker_rbac_checks,
+            warning_list=warning_list,
+            marker_name=marker_rbac_marker_name,
+            role_name=marker_rbac_role_name or marker_reader_role_name(cluster),
         )
 
     lines: list[str] = [
@@ -1725,7 +1910,7 @@ def render_admin_operations_script(
         "# Lens Orchestration administrator operation script.",
         f"# cluster: {cluster}",
         f"# planHash: {digest}",
-        f"# operations: {','.join(admin_ids)}",
+        f"# operations: {','.join((*admin_ids, *synthetic_done_ids))}",
         "#",
         "# Run this with an Orchestration administrator kubeconfig. The script contains no",
         "# Lens identity, kubeconfig, user secret, or Lens-local operation.",
@@ -1980,6 +2165,19 @@ def render_admin_operations_script(
             if is_last:
                 body_lines.append(f'lens_component_installed {quoted_key} {quoted_required} "{ns_expr}"')
             body_lines.append("fi")
+            if (
+                is_last
+                and detection_key == "monitoring.grafana"
+                and plan.monitoring.grafana_namespace in {None, "", plan.monitoring.namespace}
+            ):
+                # The managed stack provides this Grafana; even when detection saw
+                # it as skipped-existing after monitoring.stack ran, record it as
+                # Lens-installed so deletion owns it. Only do this when the stack
+                # itself was installed (not a reused Prometheus).
+                monitoring_state = "${" + _bash_component_var("monitoring") + ":-}"
+                body_lines.append(f'if [[ "{monitoring_state}" == "installed" ]]; then')
+                body_lines.append(f'  lens_component_installed {quoted_key} {quoted_required} "{ns_expr}"')
+                body_lines.append("fi")
         body_lines.append(f"append_done {_quote(operation.id, 'operation id')}")
         if operation.id == "monitoring.stack":
             from llm_d_lens.monitoring.cluster_stack.service import (  # noqa: PLC0415
@@ -1996,10 +2194,36 @@ def render_admin_operations_script(
         if rbac_placement == "after_storage_namespace" and operation.id == "storage.namespace":
             body_lines.extend(rbac_lines)
 
+    # When the Gateway already exists, the Gateway install operation is filtered
+    # out of the script, but the marker still needs the live NodePort and node
+    # address so completion can derive the public URL. Discover them read-only.
+    if (
+        "gateway.manifests" not in admin_ids
+        and plan.gateway.provider in _NODEPORT_CAPABLE_PROVIDERS
+        and plan.gateway.name
+        and plan.gateway.namespace
+    ):
+        body_lines.append("# Gateway already exists; record its NodePort for the completion marker.")
+        body_lines.extend(
+            _render_gateway_port_marker_lines(
+                plan.gateway.provider,
+                plan.gateway.name,
+                plan.gateway.namespace,
+                plan.gateway.port,
+            )
+        )
+        body_lines.append("")
+
     if rbac_placement == "before_marker":
         body_lines.extend(rbac_lines)
     if lens_rbac_lines:
         body_lines.extend(lens_rbac_lines)
+    if marker_rbac_lines:
+        body_lines.extend(marker_rbac_lines)
+    for synthetic_id in synthetic_done_ids:
+        body_lines.append(f"append_done {_quote(synthetic_id, 'operation id')}")
+    if synthetic_done_ids:
+        body_lines.append("")
 
     needs_schedulability_gate = (
         uses_helm
@@ -2063,7 +2287,7 @@ def render_admin_operations_script(
         script="\n".join(lines),
         instructions=instructions,
         plan_hash=digest,
-        admin_operations=admin_ids,
+        admin_operations=(*admin_ids, *synthetic_done_ids),
         marker={"namespace": marker_namespace, "name": marker_name},
         warnings=tuple(warning_list),
         source_digests=source_digests,
@@ -2232,9 +2456,14 @@ class CleanupOperation:
     name: str
     namespace: str | None = None
     required: bool = True
+    selector: str | None = None
+    #: Deployment state proves this cluster's Lens installation owns the Helm
+    #: release; otherwise cleanup only uninstalls releases carrying the Lens
+    #: ownership labels.
+    lens_owned: bool = False
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        payload = {
             "id": self.id,
             "title": self.title,
             "kind": self.kind,
@@ -2242,6 +2471,11 @@ class CleanupOperation:
             "namespace": self.namespace,
             "required": self.required,
         }
+        if self.selector:
+            payload["selector"] = self.selector
+        if self.lens_owned:
+            payload["lensOwned"] = True
+        return payload
 
 
 @dataclass(frozen=True)
@@ -2277,6 +2511,26 @@ def cleanup_marker_name(cluster_id: str) -> str:
         return candidate
     digest = hashlib.sha256(cluster.encode("utf-8")).hexdigest()[:16]
     return f"lens-admin-cleanup-{digest}"
+
+
+def _cluster_role_suffix(cluster_id: str) -> str:
+    """A short DNS-1123 suffix that keeps marker-reader Roles per cluster."""
+    cluster = _validate_cluster_id(cluster_id).lower()
+    cleaned = re.sub(r"[^a-z0-9-]+", "-", cluster).strip("-")
+    suffix = cleaned[:8].strip("-")
+    if suffix:
+        return suffix
+    return hashlib.sha256(cluster.encode("utf-8")).hexdigest()[:8]
+
+
+def marker_reader_role_name(cluster_id: str) -> str:
+    """Per-cluster Role that grants the edit identity get on one marker."""
+    return f"lens-marker-reader-{_cluster_role_suffix(cluster_id)}"
+
+
+def cleanup_marker_reader_role_name(cluster_id: str) -> str:
+    """Per-cluster Role that grants the edit identity get on the cleanup marker."""
+    return f"lens-cleanup-marker-reader-{_cluster_role_suffix(cluster_id)}"
 
 
 def _validate_cleanup_operation(
@@ -2322,6 +2576,9 @@ def _validate_cleanup_operation(
         if not operation.namespace:
             raise AdminScriptValidationError(f"cleanup operation {op_id!r} requires a namespace")
         namespace = _validate_namespace(operation.namespace, f"operation {op_id!r} namespace")
+    selector = None
+    if operation.kind == "configmap-selector":
+        selector = _validate_selector(operation.selector or "", f"operation {op_id!r} label selector")
     return CleanupOperation(
         id=op_id,
         title=title,
@@ -2329,6 +2586,8 @@ def _validate_cleanup_operation(
         name=name,
         namespace=namespace,
         required=bool(operation.required),
+        selector=selector,
+        lens_owned=bool(operation.lens_owned),
     )
 
 
@@ -2418,6 +2677,9 @@ def render_admin_cleanup_script(
     protected_namespaces: Iterable[str] = (),
     warnings: Iterable[str] = (),
     cleanup_digest_override: str | None = None,
+    grant_marker_read: bool = False,
+    marker_rbac_subject: Mapping[str, Any] | None = None,
+    marker_rbac_role_name: str | None = None,
 ) -> AdminCleanupScript:
     """Render an idempotent Orchestration administrator cleanup script and ConfigMap marker handoff."""
     cluster = _validate_cluster_id(cluster_id)
@@ -2485,6 +2747,30 @@ def render_admin_cleanup_script(
         lines.append(f"CLUSTER_ID={_quote(cluster, 'cluster id')}")
         lines.append(f"CLEANUP_DIGEST={_quote(digest, 'cleanup digest')}")
         lines.append("")
+
+    if marker_ns is not None and grant_marker_read:
+        # Deletion verification reads the same marker with the edit identity.
+        # Grant exactly that ConfigMap, never a broader ConfigMap read.
+        from llm_d_lens.cluster.capabilities import CheckRule  # noqa: PLC0415
+
+        marker_check = CheckRule(
+            verb="get",
+            api_group="",
+            resource="configmaps",
+            scope="namespace",
+            namespace=marker_ns,
+            name=marker_name,
+        )
+        lines.extend(
+            _prepare_lens_operator_rbac_block(
+                marker_ns,
+                marker_rbac_subject,
+                (marker_check,),
+                warning_list=warning_list,
+                marker_name=marker_name,
+                role_name=marker_rbac_role_name or cleanup_marker_reader_role_name(cluster),
+            )
+        )
 
     if any(op.kind == "helm_release" for op in ordered_ops):
         lines.extend(
@@ -2580,13 +2866,33 @@ def render_admin_cleanup_script(
                     "fi",
                 ]
             )
+        elif op.kind == "configmap-selector":
+            q_selector = _quote(op.selector or "", "label selector")
+            q_ns = _quote(op.namespace or "", "namespace")
+            lines.append(f"kubectl delete configmaps --namespace {q_ns} -l {q_selector} --ignore-not-found=true")
         elif op.kind == "helm_release":
             q_name = _quote(op.name, "helm release")
             q_ns = _quote(op.namespace or "", "helm namespace")
+            q_selector = _quote(
+                f"owner=helm,name={op.name},{LENS_HELM_RELEASE_SELECTOR}",
+                "helm release selector",
+            )
             lines.append(
                 f"if command -v helm >/dev/null 2>&1 && helm status {q_name} --namespace {q_ns} >/dev/null 2>&1; then"
             )
-            lines.append(f"  helm uninstall {q_name} --namespace {q_ns}")
+            if op.lens_owned:
+                lines.append(f"  helm uninstall {q_name} --namespace {q_ns}")
+            else:
+                lines.append(
+                    f'  if [[ -n "$(kubectl get secret --namespace {q_ns} '
+                    f'-l {q_selector} -o name 2>/dev/null)" ]]; then'
+                )
+                lines.append(f"    helm uninstall {q_name} --namespace {q_ns}")
+                lines.append("  else")
+                lines.append(
+                    f"    printf 'Skipping Helm release %s/%s: not labelled as Lens-managed.\\n' {q_ns} {q_name} >&2"
+                )
+                lines.append("  fi")
             lines.append("fi")
         else:
             kubectl_resource, crd_name = _CLEANUP_KIND_SPECS[op.kind]

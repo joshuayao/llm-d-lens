@@ -1015,10 +1015,44 @@ it after that point. `GET /clusters/{id}` exposes
 `lensNamespaceImmutable` so clients can disable the control before submitting.
 
 In the wizard, the Step 1 field is disabled with an explanation once the server
-reports the namespace immutable. Every later step shows the Lens namespace
-read-only (the monitoring, storage, and image pre-pull fields cannot diverge from
-it); the HF token step shows the Secret's explicit namespace instead when it
-references an existing external Secret.
+reports the namespace immutable. The monitoring and Grafana namespaces are
+independent, editable fields (see below); storage and image pre-pull cannot
+diverge from the Lens namespace. The HF token step shows the Secret's explicit
+namespace instead when it references an existing external Secret.
+
+A Lens namespace is also unique among live registrations for one Kubernetes API
+server. `POST /clusters`, `PATCH /clusters/{id}`, and `PUT /plan` return
+`409 lens_namespace_in_use`, naming the other cluster, when another draft or
+active cluster whose kubeconfig points at the same server endpoint already owns
+the namespace. Deleting the other cluster releases the namespace for reuse.
+Different API servers may use the same Lens namespace.
+
+### Permission handoff artifacts for the Lens namespace
+
+When a user-owned Secret in the Lens namespace is reclassified as awaiting the
+administrator and there are no other administrator operations (for example a new
+`hf-token-<cluster>` Secret on a re-registered cluster that reuses an existing
+Lens namespace and whose components are all skipped-existing), the permission
+report adds the synthetic administrator operation `lens-namespace.rbac`. The
+rendered script then contains the `lens-namespace-operator` Role/RoleBinding,
+the completion marker write, and `append_done lens-namespace.rbac`; it may
+contain no other admin operation. Verifying the marker records
+`lens-namespace.rbac` as `admin_done`, after which the Secret operation becomes a
+normal runnable user operation. While the grant is still missing the Secret is
+reported as an `awaitingAdmin` user operation (status `admin_required`), not a
+blocker. If the marker verifies but SSAR still denies the grant, the operation
+becomes blocked (`admin_grant_missing`) and execution is rejected with
+`409 operation_blocked` until the latest script is re-run.
+
+The completion marker ConfigMap is read with the edit identity. When it lives in
+the Lens namespace, `lens-namespace-operator` includes a name-scoped
+`configmaps get` rule for exactly `lens-admin-handoff-<plan hash16>`; a plan
+change therefore regenerates the Role for the new marker name. When the marker
+lives in a different namespace, Lens creates a per-cluster
+`lens-marker-reader-<cluster8>` Role/RoleBinding there instead, so two clusters
+sharing a kubeconfig namespace do not overwrite each other. Cluster-deletion
+verification uses the same guarantee through
+`lens-cleanup-marker-reader-<cluster8>`.
 
 Lens installs all of the following into that namespace:
 
@@ -1027,15 +1061,71 @@ Lens installs all of the following into that namespace:
 - the Inference Payload Processor (IPP);
 - LeaderWorkerSet (LWS);
 - Node Feature Discovery, DRA drivers, device plugins, and hardware exporters;
-- the managed monitoring stack and accelerator exporters;
+- the accelerator exporters;
 - Storage PVCs and model-cache Jobs, the HF token Secret, and the image pre-pull
   DaemonSet.
 
+### Monitoring and Grafana namespaces (reuse or install)
+
+Prometheus and Grafana are not tied to the Lens namespace. A cluster commonly
+has a platform-managed monitoring stack in a separate namespace such as
+`monitoring`, so the plan has two independent fields:
+
+- `monitoring.namespace` — the Prometheus stack; defaults to the Lens namespace;
+- `monitoring.grafanaNamespace` — Grafana; defaults to the Prometheus namespace.
+
+The wizard exposes both as editable fields that follow the Lens/monitoring
+namespace until the user edits them, with a separate validation helper:
+DNS-1123 label, not `lens-deploy-*`, and protected cluster namespaces are
+accepted only for reuse (installing a new stack there is refused). Both are
+immutable once the cluster is finalized or its execution has started, like the
+Lens namespace (`409 monitoring_namespace_immutable` / `409 grafana_namespace_immutable`).
+
+Detection decides reuse versus install in the chosen namespace:
+
+- a healthy Prometheus CR (`monitoring.coreos.com`) or ready StatefulSet/
+  Deployment plus a reachable query Service → reuse, record `skipped-existing`;
+- an existing but unhealthy stack → blocking error;
+- absent → install the managed kube-prometheus-stack; the namespace is created
+  when absent and Lens records `createdByLens`;
+- a healthy Grafana Deployment plus Service (and its *dashboard* sidecar
+  `LABEL`/`LABEL_VALUE`/`NAMESPACE`/`FOLDER`/`FOLDER_ANNOTATION` settings; a
+  datasource sidecar is ignored and an ambiguous multi-sidecar setup falls back
+  only when exactly one candidate is labelled) → reuse; absent → Lens installs
+  Grafana (`monitoring.grafana`) wired to the Prometheus datasource.
+
+When a stack is reused, Lens labels its own ServiceMonitors/PodMonitors with the
+existing Prometheus's `serviceMonitorSelector`/`podMonitorSelector` match labels
+(for example `release=monitoring`). Dashboard ConfigMaps (the cluster overview,
+upstream llm-d dashboards, and accelerator dashboards) are written where and how
+the discovered Grafana dashboard sidecar expects them: the sidecar `NAMESPACE`
+(`ALL` means the monitoring/Grafana namespace is acceptable), `LABEL`/
+`LABEL_VALUE`, and `FOLDER` with its `FOLDER_ANNOTATION`. They carry
+`llm-d-prism.io/cluster-id` and `llm-d-prism.io/component=dashboards`, so cluster
+deletion removes exactly Lens' dashboards, even when both Prometheus and Grafana
+are reused (the selector is cluster-scoped and runs before namespace deletion).
+When a reused Grafana has no discoverable sidecar, Lens does not modify it:
+detection/Review report that dashboards cannot be auto-provisioned
+(non-blocking) and links keep working. Reused Grafana datasources are left
+untouched: Lens relies on the existing default Prometheus datasource
+(dashboards use the datasource template variable where one is declared) instead
+of rewriting them. Prometheus/Grafana Services for datasource and link discovery
+are found by prometheus-operator labels
+(`operated-prometheus=true`, `app.kubernetes.io/name=prometheus|grafana`) and
+named ports (`web`/`http-web`, `http`) rather than assumed names; headless
+`prometheus-operated` is never chosen for NodePort exposure.
+
+A Lens-installed standalone Grafana uses the same pinned
+`kube-prometheus-stack` chart with only its Grafana subchart enabled
+(Prometheus, Alertmanager, operator and exporters disabled), so the pinned chart
+and offline mirrors keep working; its datasource points at the discovered
+Prometheus Service. Reused stacks are never deleted: cluster deletion only
+uninstalls and removes Lens-created resources. A Lens-created separate namespace
+is deleted only under the namespace-deletion option and only when
+`createdByLens` is recorded.
+
 Cluster-scoped resources (CRDs, PVs, ClusterRoles, ClusterRoleBindings) are
-unaffected by the namespace choice. The IPP and the monitoring stack are
-Lens-owned: Lens always installs and reconciles them in the lens namespace and
-does not reuse a foreign Prometheus, although the Prometheus Operator CRDs may
-be reused.
+unaffected by the namespace choice. The IPP is Lens-owned in the Lens namespace.
 
 ### Component detection before install
 
@@ -1079,6 +1169,32 @@ Additional rules:
   handoff marker.
 - When a reused GatewayClass already exists, Lens does not install a second
   provider copy; it records the namespace/controller location and reuses it.
+
+An edit identity is expected to read its own lens namespace, not the whole
+cluster. Detection reads Deployments, StatefulSets, DaemonSets, Services,
+Endpoints, Pods, ServiceAccounts, Gateways, and HTTPRoutes namespace-scoped
+(plus Prometheus/ServiceMonitor CRs when the monitoring stack lives there); it
+never reads Secrets. Namespace, IPP, Prometheus/Grafana, shared Gateway, and
+inotify DaemonSet are therefore detected and reused without an administrator.
+Cluster-wide components the edit identity cannot list are reported as unknown:
+the administrator script checks them first and installs only when missing, so an
+existing installation is reused rather than duplicated. A shared Gateway is
+reused only when it has the expected GatewayClass and is both `Accepted` and
+`Programmed`; a wrong class or unready Gateway is reapplied, and the same
+expected-class plus conditions rule applies to reusing a provider from an
+existing GatewayClass.
+
+### Operation satisfaction
+
+Permission check, the administrator script, marker verification, execution
+gates, and completion share one satisfaction model. Each plan operation is one
+of: satisfied by the execution ledger (`user_done`, `admin_done`, `lens_done`,
+or `satisfied_detection`); satisfied by a verified administrator marker;
+satisfied by live component detection; a Lens-local operation; pending for the
+user; pending for an administrator; or blocked. A user-owned Secret operation is
+never satisfied by the administrator marker: only the ledger can prove the user
+wrote it, so the marker can at most move it to `awaitingAdmin` until the grant
+exists and the user operation completes.
 
 ### Deployment namespace pool
 
@@ -1168,9 +1284,13 @@ per-cluster namespace prefix and `LLM_D_BENCH_NAMESPACE_PREFIX` is removed.
 ### Deployment and cluster deletion
 
 Deleting a deployment cleans only its own resources, keeps the namespace and its
-RBAC, deletes the claim Lease immediately, and re-checks emptiness. A namespace
-still holding foreign resources or a model-service reference becomes
-`unavailable` and is not allocated.
+RBAC, deletes the claim Lease immediately, and re-checks emptiness. For a pool
+namespace this cleanup and Lease release happen unconditionally, whichever value
+the deletion request's `delete_namespace` flag carries; that flag only controls a
+non-pool namespace. A namespace still holding foreign resources or a model-service
+reference becomes `unavailable` and is not allocated. A non-admin orphan scan does
+not need a cluster-wide namespace list: it checks the known pool names
+(`lens-deploy-NN` plus the database cache) namespace-scoped.
 
 Cluster deletion offers three independent options, all unchecked by default:
 
@@ -1191,6 +1311,27 @@ when it is unowned. Cleanup that the stored kubeconfig cannot perform produces o
 idempotent administrator script whose marker is verified before the record is
 removed.
 
+Every Helm release Lens installs carries
+`lens.llm-d.ai/managed-by=lens` (and `lens.llm-d.ai/release-owner=lens`).
+Deleting the lens namespace first uninstalls releases in that namespace, before
+the namespace deletion would erase their release Secrets: a release that Lens
+installed is uninstalled directly, and a release the cluster only reused is
+uninstalled only when its Helm release Secret still carries the Lens ownership
+label (proven installed). CRD-only charts (for example `aieg-crd` and
+`agentgateway-crds`) are never uninstalled here; CRD removal remains gated by
+`deleteCrds` and the persisted creation proof. The same pass removes Lens's
+cluster-scoped residue such as the per-namespace metrics-reader ClusterRoleBinding.
+Handoff and cleanup marker ConfigMaps are deleted best-effort on every deletion
+path; when the identity cannot delete one, the preview/list reports it as left
+behind for an administrator.
+
+A never-started draft is deleted as record-only: the preview says nothing was
+created on the cluster and the deletion path removes only the record, even when
+the stored plan would otherwise schedule cleanup. A draft that has started (an
+execution ledger/token, recorded installs, an issued administrator script, or a
+recorded Storage volume) follows normal cluster cleanup, including the `409`
+administrator cleanup script when required.
+
 ### Storage
 
 A standalone Storage volume with no explicit namespace defaults to the cluster's
@@ -1199,6 +1340,9 @@ lens namespace, not a per-cluster `lens-storage-*` namespace and not the legacy
 labelled with its `prism.ai/storage-volume-id` across pool namespaces; the
 deployment-reuse path keeps a Bound satellite PVC so a redeploy needs no
 administrator intervention and resets a Released satellite PV before rebinding.
+Deployment permission verification waits briefly for a just-created satellite PVC
+to bind; once the PVC is Bound, an unreadable cluster-scoped PV no longer produces
+a readiness warning for that volume.
 
 ### Environment variables
 

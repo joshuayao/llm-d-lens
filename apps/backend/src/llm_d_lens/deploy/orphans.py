@@ -153,6 +153,71 @@ async def _foreign_or_empty(cluster_id: str, names: set[str], runner: Any) -> se
     return skip
 
 
+async def _scan_pool_namespaces_without_cluster_list(
+    cluster_id: str,
+    known: set[str],
+    runner: Any,
+) -> list[OrphanNamespace]:
+    """Find orphan pool namespaces using only namespace-scoped reads.
+
+    A non-admin kubeconfig cannot list namespaces cluster-wide, but the pool
+    names are known (``lens-deploy-NN`` plus the database cache), so reading
+    each namespace's Lease and inventory is enough to detect leftovers.
+    """
+    from llm_d_lens.deploy import namespace_pool
+
+    types, discovery_error = await namespace_pool.discover_namespaced_types(runner)
+    if not types:
+        if discovery_error and "forbidden" in discovery_error.lower():
+            raise OrphanScanPermissionDeniedError(
+                "Namespace-scoped resource discovery is forbidden; orphan namespace scanning requires "
+                "permission to list resources inside the deployment pool namespaces."
+            )
+        raise OrphanCleanupError(
+            f"could not discover namespaced resources: {_redact_error(discovery_error or 'no listable types')}"
+        )
+    orphans: list[OrphanNamespace] = []
+    forbidden: list[str] = []
+    errors: list[str] = []
+    readable = 0
+    for name in namespace_pool.known_pool_namespaces(cluster_id):
+        if name in known or not is_deletable_deployment_namespace(name, cluster_id=cluster_id):
+            continue
+        try:
+            lease = await namespace_pool.read_lease(runner, name)
+        except namespace_pool._ForbiddenError:
+            forbidden.append(name)
+            continue
+        except namespace_pool.NamespacePoolError as error:
+            errors.append(f"{name}: {_redact_error(str(error))}")
+            continue
+        if lease is not None and not lease.holder.startswith(namespace_pool._holder_prefix(cluster_id)):
+            continue
+        try:
+            blockers = await namespace_pool._checked_blockers(runner, name, types=types)
+        except namespace_pool._InventoryError as error:
+            text = str(error).lower()
+            if error.state == namespace_pool.PoolNamespaceState.PENDING_AUTHORIZATION:
+                forbidden.append(name)
+            elif "not found" in text or "notfound" in text:
+                # The pool namespace does not exist in this cluster.
+                pass
+            else:
+                errors.append(f"{name}: {_redact_error(str(error))}")
+            continue
+        readable += 1
+        if blockers:
+            orphans.append(OrphanNamespace(name=name))
+    if errors:
+        raise OrphanCleanupError(f"could not scan deployment pool namespaces: {errors[0]}")
+    if forbidden and readable == 0:
+        raise OrphanScanPermissionDeniedError(
+            "Reading deployment pool namespaces is forbidden (403); orphan namespace scanning requires "
+            "namespace-scoped access to the pool namespaces."
+        )
+    return orphans
+
+
 async def scan_orphan_namespaces(
     cluster_id: str, *, store: JsonDeploymentRunStore | None = None
 ) -> list[OrphanNamespace]:
@@ -168,28 +233,29 @@ async def scan_orphan_namespaces(
 
         _raise_if_unauthorized(result)
         if _is_forbidden_output(result):
-            raise OrphanScanPermissionDeniedError(
-                "Cluster-wide namespace listing is forbidden (403); orphan namespace scanning requires "
-                "cluster-scoped list namespaces permission."
+            # Pool namespaces are known by name; do not require cluster-wide
+            # namespace listing for a non-admin kubeconfig.
+            orphans = await _scan_pool_namespaces_without_cluster_list(cluster_id, known, runner)
+        else:
+            raise OrphanCleanupError(_redact_error((result.stderr or result.stdout or "kubectl failed").strip()))
+    else:
+        try:
+            items = json.loads(result.stdout or "{}").get("items", [])
+        except json.JSONDecodeError as error:
+            raise OrphanCleanupError("invalid namespaces JSON") from error
+        orphans = []
+        for item in items:
+            metadata = item.get("metadata") or {}
+            name = metadata.get("name")
+            if not name or name in known or not is_deletable_deployment_namespace(name, cluster_id=cluster_id):
+                continue
+            orphans.append(
+                OrphanNamespace(
+                    name=name,
+                    created_at=metadata.get("creationTimestamp"),
+                    phase=(item.get("status") or {}).get("phase"),
+                )
             )
-        raise OrphanCleanupError(_redact_error((result.stderr or result.stdout or "kubectl failed").strip()))
-    try:
-        items = json.loads(result.stdout or "{}").get("items", [])
-    except json.JSONDecodeError as error:
-        raise OrphanCleanupError("invalid namespaces JSON") from error
-    orphans: list[OrphanNamespace] = []
-    for item in items:
-        metadata = item.get("metadata") or {}
-        name = metadata.get("name")
-        if not name or name in known or not is_deletable_deployment_namespace(name, cluster_id=cluster_id):
-            continue
-        orphans.append(
-            OrphanNamespace(
-                name=name,
-                created_at=metadata.get("creationTimestamp"),
-                phase=(item.get("status") or {}).get("phase"),
-            )
-        )
     protected, failed = await _engine_instance_namespaces(
         cluster_id, {orphan.name for orphan in orphans}, stop_on_failure=True
     )

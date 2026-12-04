@@ -44,6 +44,14 @@ The same transport failures stop the non-admin publication and verification path
 5. Replace `lens-mk-...` in the example with one of your own keys before sending the request.
 6. Run the request in a terminal and confirm the model returns a reply.
 
+The **Gateway connections** entry is marked ready only after a known serving
+endpoint answers an HTTP probe. Lens persists the NodePort and a derived public
+URL discovered by the administrator script (including a reused Gateway) and
+never overwrites a URL you configured. A bare Gateway address is not treated as
+usable, and the Kubernetes API-server host is never used as the Gateway. With
+Envoy AI Gateway, requests must carry the `X-Gateway-Base-Model-Name` header for
+the base model; the generated cURL examples include it.
+
 For streaming usage statistics, keep `"stream_options": {"include_usage": true}`
 in the request. The generated chat example includes it.
 
@@ -290,8 +298,13 @@ percentages show the saved, configured request shares, not observed traffic.
 Zero-weight and disabled providers have dotted connections and 0% shares.
 An existing zero-weight InferencePool with no Gateway parent status shows a
 neutral **standby (0 weight; not routed)** indicator rather than degraded.
-EPP and model-server failures remain visible; standby alone does not trigger
-Gateway or IPP auto-healing.
+Pool readiness is read per Gateway parent: a parent that rejects the pool
+(`Accepted=False` or `ResolvedRefs=False`) makes it degraded even if another
+parent accepts it. A positive-weight pool with no parent status (a known Envoy
+Gateway behavior) is treated as ready only when the serving probe proves the path,
+or for Envoy AI Gateway when the HTTPRoute and model server are ready; EPP and
+serving must not be failing. Missing resources and EPP/model-server failures
+remain visible; standby alone does not trigger Gateway or IPP auto-healing.
 
 1. Open **Model services → Service flow** and hover an unhealthy status dot to read the problem.
 2. Open that component's menu and use the action below.

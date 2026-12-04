@@ -118,6 +118,19 @@ export function lensNamespaceValid(namespace, options = {}) {
     return Boolean(text(namespace)) && !lensNamespaceValidationError(namespace, options);
 }
 
+/** Field-level validation for the independent monitoring namespace. */
+export function monitoringNamespaceValidationError(namespace) {
+    const value = text(namespace);
+    if (!value) return '';
+    if (value.length > 63 || !DNS1123_LABEL_PATTERN.test(value)) {
+        return 'Monitoring namespace must be a valid DNS-1123 label (lowercase letters, numbers, and hyphens, max 63 characters).';
+    }
+    if (value.startsWith(LENS_NAMESPACE_POOL_PREFIX)) {
+        return `${LENS_NAMESPACE_POOL_PREFIX}* namespaces are reserved for Lens deployments. Choose another monitoring namespace.`;
+    }
+    return '';
+}
+
 /**
  * The effective Lens namespace on resume: the namespace recorded on the draft
  * cluster is authoritative because the plan may not exist yet or may predate
@@ -207,7 +220,7 @@ export function canExecuteOperationRun({
 }
 
 export function operationDone(ledger, operationId) {
-    return ['user_done', 'admin_done', 'lens_done'].includes(ledger?.[operationId]);
+    return ['user_done', 'admin_done', 'lens_done', 'satisfied_detection'].includes(ledger?.[operationId]);
 }
 
 /** Progress rows for the admin and user operations, using an explicitly supplied ledger. */
@@ -223,7 +236,7 @@ export function operationProgressForLedger(report, ledger = {}) {
     return combined.map((operation) => ({
         key: operation.id,
         label: operation.title || operation.id,
-        state: ['user_done', 'admin_done', 'lens_done'].includes(ledger?.[operation.id]) ? 'done' : 'pending',
+        state: ['user_done', 'admin_done', 'lens_done', 'satisfied_detection'].includes(ledger?.[operation.id]) ? 'done' : 'pending',
         detail: ledger?.[operation.id] === 'failed'
             ? 'The last attempt failed. Retry this operation.'
             : undefined,
@@ -673,6 +686,7 @@ export function planToWizardFields(plan = {}) {
         vllmImage: (stack.vllmImage ?? stack.vllm_image) ?? undefined,
         monitoringMode: monitoring.mode || undefined,
         monitoringNamespace: text(monitoring.namespace) || undefined,
+        grafanaNamespace: text(monitoring.grafanaNamespace ?? monitoring.grafana_namespace) || undefined,
         prometheusUrl: autoDiscovered.has('prometheusUrl') || autoDiscovered.has('prometheus_url')
             ? undefined
             : (rawPromUrl ?? undefined),
@@ -834,9 +848,19 @@ function validateMonitoringUrl(raw, label, { required = false } = {}) {
 
 /** Return an actionable error message for the wizard's monitoring section, or empty string when valid. */
 export function monitoringValidationError(state = {}) {
-    const namespace = text(state.lensNamespace) || text(state.monitoringNamespace);
+    const namespace = text(state.monitoringNamespace) || text(state.lensNamespace);
     if (namespace && (namespace.length > 63 || !DNS1123_LABEL_PATTERN.test(namespace))) {
         return 'Monitoring namespace must be a valid DNS-1123 label (lowercase letters, numbers, and hyphens, max 63 characters).';
+    }
+    if (namespace.startsWith(LENS_NAMESPACE_POOL_PREFIX)) {
+        return `${LENS_NAMESPACE_POOL_PREFIX}* namespaces are reserved for Lens deployments. Choose another monitoring namespace.`;
+    }
+    const grafanaNamespace = text(state.grafanaNamespace) || namespace;
+    if (grafanaNamespace && (grafanaNamespace.length > 63 || !DNS1123_LABEL_PATTERN.test(grafanaNamespace))) {
+        return 'Grafana namespace must be a valid DNS-1123 label (lowercase letters, numbers, and hyphens, max 63 characters).';
+    }
+    if (grafanaNamespace.startsWith(LENS_NAMESPACE_POOL_PREFIX)) {
+        return `${LENS_NAMESPACE_POOL_PREFIX}* namespaces are reserved for Lens deployments. Choose another Grafana namespace.`;
     }
     const mode = text(state.monitoringMode) || 'managed';
     if (mode !== 'managed' && mode !== 'existing') {
@@ -960,12 +984,20 @@ export function planConfigFromWizardState(state = {}) {
     const secretNamespaceMode = hfTokenExternal ? 'existing' : 'create';
     const storageNamespace = lensNamespace;
     const storageNamespaceMode = 'create';
+    // The completion marker must be readable by the edit identity. Prefer the
+    // kubeconfig's own namespace; the backend falls back to the lens namespace
+    // and the admin script grants a name-scoped ConfigMap get when it cannot be
+    // read there.
     const explicitHandoffNs = text(state.handoffNamespace);
     const handoffNamespace = (explicitHandoffNs && explicitHandoffNs !== 'default')
         ? explicitHandoffNs
-        : lensNamespace;
-    const monitoringMode = 'managed';
-    const monitoringNamespace = lensNamespace;
+        : (text(state.kubeconfigNamespace) || lensNamespace);
+    const monitoringMode = text(state.monitoringMode) || 'managed';
+    // The monitoring namespace defaults to the Lens namespace but follows the
+    // user's own choice (a cluster commonly has a separate monitoring stack).
+    const monitoringNamespace = text(state.monitoringNamespace) || lensNamespace;
+    // Grafana defaults to the monitoring namespace and follows it until edited.
+    const grafanaNamespace = text(state.grafanaNamespace) || monitoringNamespace;
     const installAcceleratorExporters = state.installAcceleratorExporters === undefined
         ? true
         : Boolean(state.installAcceleratorExporters);
@@ -1036,6 +1068,7 @@ export function planConfigFromWizardState(state = {}) {
             enabled: true,
             mode: monitoringMode,
             namespace: monitoringNamespace,
+            grafanaNamespace,
             prometheusUrl: null,
             grafanaUrl: null,
             prometheusNodePort: monitoringMode === 'managed' ? (text(state.prometheusNodePort) || null) : null,
@@ -1068,6 +1101,7 @@ export function planSyncFromPermissionReport(report, { currentPlanHash } = {}) {
         storageNamespace: fields.storageNamespace || null,
         storageNamespaceMode: fields.storageNamespaceMode || null,
         monitoringNamespace: fields.monitoringNamespace || null,
+        grafanaNamespace: fields.grafanaNamespace || null,
         handoffNamespace: fields.handoffNamespace || null,
         planChanged: Boolean(planHash && planInvalidatesRun(currentPlanHash, planHash)),
     };
@@ -1093,6 +1127,7 @@ export function clusterDetailSyncForReport(detail, { reportPlanHash = null, curr
             storageNamespace: null,
             storageNamespaceMode: null,
             monitoringNamespace: null,
+            grafanaNamespace: null,
             handoffNamespace: null,
         };
     }
@@ -1124,6 +1159,7 @@ export function clusterDetailSyncForReport(detail, { reportPlanHash = null, curr
         storageNamespace: fields.storageNamespace || null,
         storageNamespaceMode: fields.storageNamespaceMode || null,
         monitoringNamespace: fields.monitoringNamespace || null,
+        grafanaNamespace: fields.grafanaNamespace || null,
         handoffNamespace: fields.handoffNamespace || null,
     };
 }

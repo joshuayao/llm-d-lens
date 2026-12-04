@@ -1339,6 +1339,8 @@ async def test_marker_defensively_parses_monitoring_endpoints():
             "prometheusNodePort": "30090",
             "grafanaNodePort": "30300",
             "monitoringHost": "10.0.0.15",
+            "gatewayPort": "31080",
+            "gatewayNodeAddress": "10.0.0.20",
         },
         deny=lambda _spec: True,
     )
@@ -1355,6 +1357,8 @@ async def test_marker_defensively_parses_monitoring_endpoints():
         "grafanaNodePort": 30300,
         "monitoringHost": "10.0.0.15",
     }
+    assert valid_report.marker["gatewayPort"] == 31080
+    assert valid_report.marker["gatewayNodeAddress"] == "10.0.0.20"
 
     # Invalid ports, equal ports, and SSRF/malformed hosts are discarded defensively.
     bad_runner = MarkerRunner(
@@ -2450,6 +2454,102 @@ def test_namespace_operator_role_manifest_scopes_named_checks():
         "lens-system-a",
         [check("get", "hf-token-1234"), check("get")],
     )
-    mixed_rules = {rule["verbs"][0]: rule for rule in mixed["rules"]}
-    # An unnamed check for the same verb forces the broader (unscoped) grant.
-    assert "resourceNames" not in mixed_rules["get"]
+    mixed_gets = [rule for rule in mixed["rules"] if rule["verbs"] == ["get"]]
+    # An unnamed check for the same verb keeps the broader (unscoped) grant,
+    # while the named check still emits the exact object it needs.
+    assert any("resourceNames" not in rule for rule in mixed_gets)
+    assert any(rule.get("resourceNames") == ["hf-token-1234"] for rule in mixed_gets)
+
+
+@pytest.mark.asyncio
+async def test_non_admin_rbac_flow_missing_then_granted_lens_namespace():
+    from llm_d_lens.cluster import execution
+    from llm_d_lens.cluster.evaluator import evaluate_operations
+    from llm_d_lens.cluster.operations import build_operations
+
+    flow_cluster_id = "rbacflow1"
+    plan = normalize_plan(
+        {
+            "lensNamespace": "lens-custom",
+            "gateway": {
+                "provider": "istio",
+                "namespace": "lens-custom",
+                "namespaceMode": "create",
+                "name": "lens-gateway",
+            },
+            "accelerators": [],
+            "storage": {"kind": "none"},
+            "hfTokenSecret": {"tokenSource": "create-secret", "secretName": "hf-token"},
+            "monitoring": {"namespace": "monitoring", "grafanaNamespace": "grafana"},
+            "stack": {"lwsEnabled": False, "crdsEnabled": False, "imagePrepullEnabled": False},
+            "runtime": {"inotifyEnabled": False},
+        },
+        cluster_id=flow_cluster_id,
+    )
+    operations = build_operations(plan, cluster_id=flow_cluster_id)
+    by_id = {operation.id: operation for operation in operations}
+    allowed_namespaces = {"team-edit"}
+
+    def deny(spec):
+        attrs = spec.get("resourceAttributes") or {}
+        verb = str(attrs.get("verb") or "")
+        resource = str(attrs.get("resource") or "")
+        namespace = str(attrs.get("namespace") or "")
+        if resource == "namespaces" and verb in {"create", "patch", "update"}:
+            return True
+        if attrs.get("group") in {"apiextensions.k8s.io", "rbac.authorization.k8s.io"}:
+            return True
+        return bool(namespace and namespace not in allowed_namespaces)
+
+    runner = FakeRunner(deny=deny)
+    before = await evaluate_operations(CLUSTER_ID, operations, plan_hash="plan-hash", runner=runner, use_cache=False)
+    assert before.status in {"admin_required", "blocked"}
+    assert before.sufficient is False
+    missing_ids = {item["operationId"] for item in before.missing}
+    assert "cache.hf-secret" in missing_ids or "cache.hf-secret" in {item["id"] for item in before.admin_operations}
+    assert any("lens-custom" in str(item.get("message") or "") for item in before.missing) or before.admin_operations
+
+    # The administrator applied the generated Role/RoleBinding: the namespace is
+    # now readable/writable by the edit identity, while cluster-scoped resources
+    # remain administrator-only.
+    allowed_namespaces.add("lens-custom")
+    allowed_namespaces.add("monitoring")
+    allowed_namespaces.add("grafana")
+    after = await evaluate_operations(
+        flow_cluster_id, operations, plan_hash="plan-hash", runner=FakeRunner(deny=deny), use_cache=False
+    )
+    assert after.sufficient is False  # CRDs/RBAC still need the administrator
+    user_ids = {item["id"] for item in after.user_operations}
+    admin_ids = {item["id"] for item in after.admin_operations}
+    assert "cache.hf-secret" in user_ids
+    assert any(operation_id.startswith("gateway.crds") for operation_id in admin_ids)
+    # Namespace creation itself remains an administrator action; after the
+    # administrator completes it the namespace-scoped installs become user ops.
+    assert "gateway.namespace" in admin_ids
+
+    # Execute the user-owned HF Secret operation and complete the run.
+    from llm_d_lens.cluster import registry
+
+    created = registry.create_cluster("rbac-flow", "", "kubeconfig: {}", draft=True)
+    run_cluster_id = created.id
+    token = execution.acquire(run_cluster_id)
+
+    class ApplyRunner:
+        def __init__(self):
+            self.commands: list[list[str]] = []
+
+        async def run(self, argv, *, input=None, timeout=None, **_kwargs):  # noqa: A002
+            self.commands.append(list(argv))
+            return CommandResult(tuple(argv), 0, "applied", "")
+
+    apply_runner = ApplyRunner()
+    await execution.execute_user_operation(
+        run_cluster_id,
+        by_id["cache.hf-secret"],
+        runner=apply_runner,
+    )
+    assert any(command[:2] == ["kubectl", "apply"] for command in apply_runner.commands)
+    assert execution.mark_operation(run_cluster_id, token, "cache.hf-secret", "user_done") is True
+    assert execution.operations(run_cluster_id)["cache.hf-secret"] == "user_done"
+    assert execution.complete(run_cluster_id, token, plan_hash="plan-hash") is True
+    assert execution.is_completed(run_cluster_id, "plan-hash") is True

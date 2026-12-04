@@ -173,11 +173,17 @@ export async function updateDeploymentRuntimeConfig(executionId, { workloads, dr
     });
 }
 
-export async function deleteDeploymentExecution(executionId, { deleteNamespace, runId, clusterId } = {}) {
+export async function deleteDeploymentExecution(
+    executionId,
+    { deleteNamespace, runId, clusterId, namespace } = {},
+) {
     // Deleting can clean up cluster resources (see delete_namespace), which needs
-    // a live cluster session. Rebind proactively, matching stop/restart/clean below,
-    // instead of failing on a stale session bound at deployment-create time.
-    if (runId && deleteNamespace !== false) {
+    // a live cluster session. A pool namespace is always cleaned even when the
+    // caller keeps it, so rebind for it too. Rebind proactively, matching
+    // stop/restart/clean below, instead of failing on a stale session bound at
+    // deployment-create time.
+    const poolNamespace = /^lens-deploy-\d+$/.test(String(namespace || ''));
+    if (runId && (deleteNamespace !== false || poolNamespace)) {
         await rebindLocalDeploymentRun(runId, { clusterId });
     }
     const params = new URLSearchParams();

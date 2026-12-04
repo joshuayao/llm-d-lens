@@ -9,7 +9,7 @@ import logging
 import re
 import time
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Literal
 from urllib.parse import urlsplit
 
@@ -58,6 +58,12 @@ _FORBIDDEN_ERROR_MARKERS = (
 )
 
 _DNS1123_LABEL_RE = re.compile(r"^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?\Z")
+#: Kubernetes label key: optional DNS subdomain prefix + name (underscores allowed in the name).
+_K8S_QUALIFIED_NAME_RE = re.compile(
+    r"^(?:[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?(?:\.[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?)*/)?"
+    r"[A-Za-z0-9]([-A-Za-z0-9_.]{0,61}[A-Za-z0-9])?\Z"
+)
+_K8S_LABEL_VALUE_RE = re.compile(r"^[A-Za-z0-9]([-A-Za-z0-9_.]{0,61}[A-Za-z0-9])?\Z")
 _PROM_IDENT_RE = re.compile(r"^[a-zA-Z_:][a-zA-Z0-9_:]*\Z")
 _PROM_TOKEN_RE = re.compile(r"[a-zA-Z_:][a-zA-Z0-9_:]*")
 _PROMQL_KEYWORDS = frozenset(
@@ -120,6 +126,10 @@ def service_port(item: dict, default: int) -> int:
     ports = (item.get("spec") or {}).get("ports") or []
     if not ports:
         return default
+    # Prefer the operator's named query port when a reused stack exposes it.
+    for port in ports:
+        if str(port.get("name") or "").lower() in {"web", "http-web", "http"}:
+            return int(port.get("port", default) or default)
     for port in ports:
         if int(port.get("port", 0) or 0) == default:
             return default
@@ -131,6 +141,162 @@ def find_service(items: list[dict], predicate) -> dict | None:
         if predicate(service_name(item)):
             return item
     return None
+
+
+def _service_labels(item: dict) -> dict[str, str]:
+    return {str(key): str(value) for key, value in ((item.get("metadata") or {}).get("labels") or {}).items()}
+
+
+def _is_headless_service(item: dict) -> bool:
+    return str((item.get("spec") or {}).get("clusterIP") or "").lower() == "none"
+
+
+def find_prometheus_service(items: list[dict]) -> dict | None:
+    """Find a Prometheus *query* Service in a reused stack.
+
+    prometheus-operator services carry ``operated-prometheus=true``; some
+    platform installs retain only ``app.kubernetes.io/name=prometheus``. The
+    headless ``prometheus-operated`` service only supports StatefulSet DNS and
+    cannot be exposed as a NodePort, so a non-headless match always wins.
+    """
+    candidates: list[tuple[int, dict]] = []
+    for item in items:
+        if _is_headless_service(item):
+            continue
+        labels = _service_labels(item)
+        if labels.get("operated-prometheus", "").lower() == "true":
+            candidates.append((0, item))
+        elif labels.get("app.kubernetes.io/name", "").lower() == "prometheus":
+            candidates.append((1, item))
+        elif labels.get("app", "").lower() == "prometheus":
+            candidates.append((2, item))
+    if candidates:
+        return sorted(candidates, key=lambda item: item[0])[0][1]
+    return find_service(
+        [item for item in items if not _is_headless_service(item)],
+        lambda name: name.endswith("-prometheus") or "prometheus" in name,
+    )
+
+
+def find_grafana_service(items: list[dict]) -> dict | None:
+    """Find a Grafana Service in a reused stack by labels or the conventional name."""
+    for item in items:
+        labels = _service_labels(item)
+        if labels.get("app.kubernetes.io/name", "").lower() == "grafana":
+            return item
+        if labels.get("app", "").lower() == "grafana":
+            return item
+    return find_service(items, lambda name: "grafana" in name)
+
+
+def prometheus_monitor_labels(cluster_id: str | None) -> dict[str, str]:
+    """Selector labels a reused Prometheus requires on Lens ServiceMonitors."""
+    if not cluster_id:
+        return {}
+    try:
+        from llm_d_lens.cluster.component_detection import authoritative_locations  # noqa: PLC0415
+        from llm_d_lens.db.dao.cluster import ClusterDao  # noqa: PLC0415
+
+        stored = ClusterDao().get_component_detections(cluster_id)
+        entry = authoritative_locations(stored).get("monitoring") or {}
+        metadata = entry.get("metadata") if isinstance(entry.get("metadata"), Mapping) else {}
+        labels = metadata.get("monitorLabels") if isinstance(metadata, Mapping) else None
+        return {str(key): str(value) for key, value in (labels.items() if isinstance(labels, Mapping) else ()) if key}
+    except Exception:  # noqa: BLE001 - no reuse metadata means Lens' own stack selects all monitors
+        return {}
+
+
+@dataclass(frozen=True)
+class GrafanaDashboardPlacement:
+    """Where and how Lens dashboard ConfigMaps must be written for Grafana."""
+
+    namespace: str
+    label: str
+    label_value: str
+    folder: str | None = None
+    folder_annotation: str | None = None
+    sidecar: bool = True
+    reason: str | None = None
+    labels: Mapping[str, str] = field(default_factory=dict)
+
+    def owned_labels(self, cluster_id: str | None) -> dict[str, str]:
+        labels = {
+            "app.kubernetes.io/managed-by": "llm-d-prism",
+            "llm-d-prism.io/monitoring": "cluster",
+            "llm-d-prism.io/component": "dashboards",
+        }
+        if cluster_id and _DNS1123_LABEL_RE.fullmatch(cluster_id):
+            labels["llm-d-prism.io/cluster-id"] = cluster_id
+        labels.update(dict(self.labels or {}))
+        return labels
+
+
+def grafana_dashboard_placement(
+    cluster_id: str | None,
+    *,
+    default_namespace: str,
+    lens_namespace: str | None = None,
+) -> GrafanaDashboardPlacement:
+    """Resolve dashboards for a reused or Lens-installed Grafana.
+
+    Reads the persisted ``monitoring.grafana`` detection metadata. A reused
+    Grafana without a discoverable dashboard sidecar yields ``sidecar=False`` so
+    callers can warn and skip writing ConfigMaps instead of modifying it.
+    """
+    namespace = default_namespace
+    label = "grafana_dashboard"
+    label_value = "1"
+    folder: str | None = None
+    folder_annotation: str | None = None
+    sidecar = True
+    reason: str | None = None
+    reused = False
+
+    if cluster_id:
+        try:
+            from llm_d_lens.cluster.component_detection import (  # noqa: PLC0415
+                COMPONENT_STATE_SKIPPED,
+                authoritative_locations,
+            )
+            from llm_d_lens.db.dao.cluster import ClusterDao  # noqa: PLC0415
+
+            stored = ClusterDao().get_component_detections(cluster_id)
+            entry = authoritative_locations(stored).get("monitoring.grafana") or {}
+            reused = str(entry.get("state") or "") == COMPONENT_STATE_SKIPPED
+            metadata = entry.get("metadata") if isinstance(entry.get("metadata"), Mapping) else {}
+            discovered_ns = str(metadata.get("dashboardNamespace") or "").strip()
+            if discovered_ns and discovered_ns.upper() != "ALL":
+                if _DNS1123_LABEL_RE.fullmatch(discovered_ns):
+                    namespace = discovered_ns
+            elif reused:
+                namespace = lens_namespace or default_namespace
+            label = str(metadata.get("dashboardLabel") or label)
+            label_value = str(metadata.get("dashboardLabelValue") or label_value)
+            folder = str(metadata.get("dashboardFolder") or "").strip() or None
+            folder_annotation = str(metadata.get("dashboardFolderAnnotation") or "").strip() or None
+            if reused and not metadata.get("dashboardLabel"):
+                sidecar = False
+                reason = (
+                    f"The existing Grafana in {entry.get('namespace') or namespace} has no discoverable "
+                    "dashboard sidecar, so Lens dashboards cannot be auto-provisioned there."
+                )
+        except Exception:  # noqa: BLE001 - fall back to Lens-managed defaults
+            sidecar = True
+
+    if len(label or "") > 253 or not _K8S_QUALIFIED_NAME_RE.fullmatch(label or ""):
+        label = "grafana_dashboard"
+    if label_value and len(label_value) > 63 or (label_value and not _K8S_LABEL_VALUE_RE.fullmatch(label_value)):
+        label_value = "1"
+    return GrafanaDashboardPlacement(
+        namespace=namespace,
+        label=label,
+        label_value=label_value,
+        folder=folder,
+        folder_annotation=folder_annotation,
+        sidecar=sidecar,
+        reason=reason,
+        labels={},
+    )
 
 
 def is_auth_error(text: str) -> bool:
@@ -434,10 +600,14 @@ def sync_cluster_monitoring_namespace(cluster_id: str | None, namespace: str) ->
         return False
 
     plan, _plan_hash = _load_cluster_plan_preserving_monitoring(cluster)
-    cluster_lens_namespace = str(getattr(cluster, "lens_namespace", "") or "").strip()
-    target_namespace = cluster_lens_namespace or cleaned
+    target_namespace = cleaned
     current_ns = str(getattr(plan.monitoring, "namespace", "") or "").strip()
     if current_ns == target_namespace:
+        return False
+    if current_ns:
+        # The plan namespace is authoritative once set. Only an explicit plan
+        # change (PUT/PATCH) moves the monitoring stack; a manual install
+        # recheck must not silently rewrite it.
         return False
 
     payload = plan.monitoring.model_dump(mode="json", by_alias=True)
@@ -446,7 +616,7 @@ def sync_cluster_monitoring_namespace(cluster_id: str | None, namespace: str) ->
         normalized = normalize_monitoring_plan(
             payload,
             cluster_id=cluster_id,
-            lens_namespace=cluster_lens_namespace or None,
+            lens_namespace=str(getattr(cluster, "lens_namespace", "") or "").strip() or None,
         )
         registry.update_cluster_monitoring(
             cluster_id,

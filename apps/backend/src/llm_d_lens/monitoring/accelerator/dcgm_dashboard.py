@@ -73,15 +73,43 @@ DASHBOARD = {
 }
 
 
-def dashboard_manifest(monitoring_namespace: str) -> dict:
-    """The ConfigMap that the Grafana dashboard sidecar provisions."""
+def dashboard_manifest(
+    monitoring_namespace: str,
+    *,
+    placement: object | None = None,
+    cluster_id: str | None = None,
+) -> dict | None:
+    """The ConfigMap that the Grafana dashboard sidecar provisions.
+
+    ``placement`` is a :class:`GrafanaDashboardPlacement`. When the reused
+    Grafana has no discoverable sidecar, returns ``None`` so the caller can warn
+    instead of writing an unreachable ConfigMap.
+    """
+    if placement is not None:
+        if not getattr(placement, "sidecar", True):
+            return None
+        namespace = str(getattr(placement, "namespace", "") or monitoring_namespace)
+        owned_labels = placement.owned_labels(cluster_id) if hasattr(placement, "owned_labels") else {}
+        labels = {
+            str(getattr(placement, "label", "grafana_dashboard")): str(getattr(placement, "label_value", "1")),
+            **dict(getattr(placement, "labels", {}) or {}),
+            **dict(owned_labels),
+        }
+        annotations: dict[str, str] = {}
+        folder = getattr(placement, "folder", None)
+        folder_annotation = getattr(placement, "folder_annotation", None)
+        if folder and folder_annotation:
+            annotations[str(folder_annotation)] = str(folder)
+    else:
+        namespace = monitoring_namespace
+        labels = {"grafana_dashboard": "1"}
+        annotations = {}
+    metadata: dict = {"name": DASHBOARD_NAME, "namespace": namespace, "labels": labels}
+    if annotations:
+        metadata["annotations"] = annotations
     return {
         "apiVersion": "v1",
         "kind": "ConfigMap",
-        "metadata": {
-            "name": DASHBOARD_NAME,
-            "namespace": monitoring_namespace,
-            "labels": {"grafana_dashboard": "1"},
-        },
+        "metadata": metadata,
         "data": {"dashboard.json": json.dumps(DASHBOARD)},
     }

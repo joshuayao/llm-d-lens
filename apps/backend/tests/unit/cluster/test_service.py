@@ -1919,6 +1919,13 @@ async def test_delete_cluster_step_a_cleans_secret_and_handoff_marker_then_retur
         "hf-secret.secret",
         "hf-secret.rotated",
         "handoff.marker",
+        "handoff.model_service",
+        "monitoring.dashboards",
+        "monitoring.release.llmd",
+        "monitoring.grafana.release",
+        "ipp.release.lens-ipp",
+        "gateway.release.istiod",
+        "monitoring.rbac.binding.48cfd29d",
     }
     assert [op["id"] for op in extra["operations"]] == ["gateway.namespace"]
     expected_ops = [
@@ -1929,6 +1936,7 @@ async def test_delete_cluster_step_a_cleans_secret_and_handoff_marker_then_retur
             name=op["name"],
             namespace=op.get("namespace"),
             required=op.get("required", True),
+            selector=op.get("selector"),
         )
         for op in [*extra["completedOperations"], *extra["operations"]]
     ]
@@ -2011,6 +2019,8 @@ async def test_delete_cluster_protects_existing_secret_shared_gateway_rotated_se
     deleted_kinds_and_names = {(cmd[2], cmd[3]) for cmd in kubectl_deletes}
     assert deleted_kinds_and_names == {
         ("configmap", "lens-admin-handoff-aaaaaaaaaaaaaaaa"),
+        ("configmaps", "--namespace"),
+        ("clusterrolebinding", "llm-d-prism-metrics-reader-48cfd29d"),
     }
 
     # 2. handoff.namespace colliding with create-mode gateway_namespace does not block gw deletion
@@ -2138,6 +2148,66 @@ async def test_delete_cluster_step_c_verification_states(
             assert excinfo.value.extra["canVerifyMarker"] is False
             assert excinfo.value.extra["confirmRequired"] is True
         delete_record.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_delete_cluster_unreadable_still_present_marker_still_grants_reader_role(monkeypatch):
+    from llm_d_lens.cluster.plan import plan_hash
+
+    cluster = registry.Cluster(id="1234abcd", name="c", description="", created_at="")
+    plan = _make_plan(
+        cluster_id=cluster.id,
+        hf_source="existing-secret:org-hf-token",
+        hf_ns="org-secrets",
+        hf_ns_mode="existing",
+        hf_name="org-hf-token",
+        handoff_ns="lens-edit",
+    )
+    p_hash = plan_hash(plan)
+    monkeypatch.setattr(registry, "require_cluster", lambda _: cluster)
+    monkeypatch.setattr(registry, "cluster_kubeconfig_namespace", lambda _: "lens-edit")
+    monkeypatch.setattr(service, "_safe_load_plan", lambda _: (plan, p_hash))
+    monkeypatch.setattr(service, "_has_available_deployments", lambda _: False)
+    monkeypatch.setattr(service, "_has_storage_volumes", lambda _: False)
+    monkeypatch.setattr(service.sessions, "close_session_for_server", Mock())
+    monkeypatch.setattr(registry, "delete_cluster", Mock())
+
+    async def fake_delete_namespace(namespace, *, cluster_id=None, timeout=None):
+        return CommandResult((), 1, "", "Forbidden")
+
+    async def fake_run(argv, *, input=None, timeout=None):  # noqa: A002
+        cmd = [str(x) for x in argv]
+        if cmd[:3] == ["kubectl", "get", "namespace"]:
+            # A forbidden target is still present, so the marker payload becomes
+            # still_present; the marker itself stays unreadable (403).
+            return CommandResult(tuple(cmd), 0, "namespace/lens-system-1234abcd", "")
+        if cmd[:3] == ["kubectl", "get", "configmap"]:
+            return CommandResult(tuple(cmd), 1, "", "Forbidden")
+        return CommandResult(tuple(cmd), 0, "", "")
+
+    async def subject(_cluster_id):
+        return {
+            "kind": "ServiceAccount",
+            "name": "lens-edit",
+            "namespace": "lens-edit",
+            "subject": "system:serviceaccount:lens-edit:lens-edit",
+            "source": "self_subject_review",
+            "overrideRequired": False,
+        }
+
+    monkeypatch.setattr("llm_d_lens.cluster.evaluator.detect_kubeconfig_subject", subject)
+    monkeypatch.setattr("llm_d_lens.infrastructure.kubernetes.delete_namespace", fake_delete_namespace)
+    monkeypatch.setattr(service, "scoped_runner", lambda _cid: SimpleNamespace(run=fake_run))
+
+    with pytest.raises(ClusterOverviewError) as excinfo:
+        await service.delete_cluster(cluster.id, delete_lens_namespace=True)
+    assert excinfo.value.status_code == 409
+    assert excinfo.value.code == "cluster_admin_cleanup_required"
+    extra = excinfo.value.extra
+    assert extra["marker"]["status"] == "still_present"
+    assert extra["canVerifyMarker"] is False
+    assert extra["confirmRequired"] is True
+    assert "lens-cleanup-marker-reader-1234abcd" in extra["script"]
 
 
 @pytest.mark.asyncio
@@ -2309,7 +2379,11 @@ async def test_cleanup_cluster_post_partial_hf_failure_writes_partial_marker(mon
     assert len(created) == 1
     manifest = json.loads(created[0])
     assert manifest["data"]["status"] == "partial"
-    assert manifest["data"]["operations"] == "gateway.namespace"
+    assert manifest["data"]["operations"] == (
+        "monitoring.release.llmd,monitoring.grafana.release,ipp.release.lens-ipp,"
+        "gateway.release.istiod,monitoring.rbac.binding.48cfd29d,gateway.namespace,"
+        "monitoring.dashboards"
+    )
 
 
 @pytest.mark.asyncio
@@ -3095,6 +3169,8 @@ async def test_deletion_preview_lists_kept_deployments_and_risk_warnings(monkeyp
         "deployments_kept_lens_namespace",
         "deployments_kept_crds",
         "lens_namespace_preexisting",
+        "monitoring_namespace_kept",
+        "grafana_namespace_kept",
     }
 
 
@@ -3311,8 +3387,8 @@ def test_update_cluster_settings_merges_validates_persists_and_invalidates_cache
     )
     assert len(update_calls) == 1
     call = update_calls[0]
-    assert call["monitoring_plan"]["mode"] == "managed"
-    assert call["monitoring_plan"]["namespace"] == "lens-system"
+    assert call["monitoring_plan"]["mode"] == "existing"
+    assert call["monitoring_plan"]["namespace"] == "custom-mon"
     assert call["monitoring_plan"]["prometheusUrl"] is None
     assert call["monitoring_plan"]["prometheusNodePort"] == 30900
     assert call["invalidate_execution"] is True
@@ -3856,7 +3932,7 @@ def test_merge_and_validate_monitoring_updates_auto_discovered_handling(monkeypa
         {"mode": "existing", "prometheus_url": "http://prom.internal:9090"},
     )
     assert switched_changed is True
-    assert switched["mode"] == "managed"
+    assert switched["mode"] == "existing"
     assert switched["prometheusUrl"] == "http://prom.internal:9090"
     assert switched["grafanaUrl"] is None
     assert switched["prometheusNodePort"] is None
@@ -3888,14 +3964,20 @@ async def test_managed_vs_existing_monitoring_cleanup_inventory_and_helm_probe(m
         lambda _cid: {"monitoring": {"state": "installed", "namespace": cluster.lens_namespace}},
     )
     managed_inv = service._build_cleanup_inventory(cluster)
-    assert [op.id for op in managed_inv.monitoring_ops] == [
+    monitoring_ids = [
+        op.id for op in [*managed_inv.gateway_ops, *managed_inv.monitoring_ops] if op.id.startswith("monitoring.")
+    ]
+    assert monitoring_ids == [
         "monitoring.release.llmd",
         f"monitoring.rbac.binding.{obs_managed_hash}",
+        "monitoring.dashboards",
     ]
+    gateway_ids = [op.id for op in managed_inv.gateway_ops]
+    assert gateway_ids.index("monitoring.release.llmd") < gateway_ids.index("gateway.namespace")
     assert cluster.lens_namespace in service._cleanup_target_namespaces(cluster)
 
     # 3. _probe_operation_exists and _run_delete_operation for helm_release
-    op_release = managed_inv.monitoring_ops[0]
+    op_release = next(op for op in managed_inv.gateway_ops if op.id == "monitoring.release.llmd")
 
     class _AbsentRunner:
         def __init__(self):
@@ -5504,15 +5586,38 @@ async def test_deletion_preview_route_accepts_the_real_service_payload(monkeypat
     from llm_d_lens.api.main import app
 
     cluster = registry.create_cluster("preview-real-service", "", "apiVersion: v1\nclusters: []\n", draft=True)
-    plan = _make_plan(cluster_id=cluster.id)
+    plan = _make_plan(
+        cluster_id=cluster.id,
+        gateway_provider="envoy-ai-gateway",
+        monitoring={"mode": "managed"},
+    )
+    lens_namespace = plan.lens_namespace
+    monitoring_namespace = plan.monitoring.namespace
+    grafana_namespace = plan.monitoring.grafana_namespace or monitoring_namespace
     monkeypatch.setattr(service, "_safe_load_plan", lambda _cid: (plan, "a" * 64))
     monkeypatch.setattr(service, "_safe_load_raw_plan", lambda _cid: None)
-    monkeypatch.setattr(service, "_safe_kubeconfig_namespace", lambda _cid: None)
+    monkeypatch.setattr(service, "_safe_kubeconfig_namespace", lambda _cid: "lens-edit")
     monkeypatch.setattr(service, "_has_available_deployments", lambda _cid: False)
+    monkeypatch.setattr(service, "_draft_has_started", lambda _cid: True)
     monkeypatch.setattr(service, "_cluster_deployment_entries", lambda _cid: [])
     monkeypatch.setattr(service, "_model_service_deletion_preview", lambda _cid: [])
     monkeypatch.setattr(service, "_lens_installed_crds", lambda _cluster: [])
     monkeypatch.setattr(service, "_namespace_created_by_lens", lambda _cid, _ns: True)
+    monkeypatch.setattr(
+        service,
+        "_cleanup_component_locations",
+        lambda _cid: {
+            "monitoring": {"state": "installed", "namespace": monitoring_namespace},
+            "monitoring.grafana": {"state": "skipped-existing", "namespace": grafana_namespace},
+            "gateway:envoy-ai-gateway": {
+                "state": "installed",
+                "namespace": lens_namespace,
+                "controllerNamespace": "envoy-gateway-system",
+            },
+            "ipp": {"state": "installed", "namespace": lens_namespace},
+            "lws": {"state": "skipped-existing", "namespace": lens_namespace},
+        },
+    )
 
     with TestClient(app) as client:
         response = client.get(f"/api/cluster/clusters/{cluster.id}/deletion-preview?deleteLensNamespace=true")
@@ -5521,7 +5626,43 @@ async def test_deletion_preview_route_accepts_the_real_service_payload(monkeypat
     body = response.json()
     assert body["clusterId"] == cluster.id
     assert any(op["kind"] == "namespace" for op in body["operations"])
+    assert any(op.get("lensOwned") is True for op in body["operations"])
+    assert any(entry["component"] == "handoff marker" for entry in body["notDeleted"])
     assert isinstance(body["notDeleted"], list)
+
+
+@pytest.mark.asyncio
+async def test_deletion_preview_never_started_draft_reports_record_only():
+    cluster = registry.create_cluster(
+        "preview-never-started",
+        "",
+        "apiVersion: v1\nclusters: []\n",
+        draft=True,
+    )
+
+    preview = await service.deletion_preview(
+        cluster,
+        clean_deployments=True,
+        delete_lens_namespace=True,
+        delete_crds=True,
+    )
+
+    assert preview["operations"] == []
+    assert preview["deployments"] == []
+    assert preview["deploymentNamespaces"] == []
+    assert preview["crds"] == []
+    assert preview["modelServices"] == []
+    assert preview["warnings"] == [
+        {
+            "code": "draft_not_started",
+            "message": "Nothing was created on the cluster; only the draft record is removed.",
+        }
+    ]
+    assert preview["options"] == {
+        "cleanDeployments": True,
+        "deleteLensNamespace": True,
+        "deleteCrds": True,
+    }
 
 
 def test_envoy_ai_gateway_filter_secret_cleanup_op(monkeypatch):
@@ -5608,6 +5749,7 @@ def test_non_deletable_namespaces_protects_bare_lens_monitoring_and_lens_storage
     assert "lens-monitoring-c1" not in protected
 
     bare_ops = service._build_monitoring_cleanup_ops(
+        cluster_id="c1",
         monitoring_mode="managed",
         monitoring_namespace="lens-monitoring",
         exporter_specs=(),
@@ -5622,6 +5764,7 @@ def test_non_deletable_namespaces_protects_bare_lens_monitoring_and_lens_storage
     assert not any(op.kind == "namespace" and op.name == "lens-monitoring" for op in bare_ops)
 
     scoped_ops = service._build_monitoring_cleanup_ops(
+        cluster_id="c1",
         monitoring_mode="managed",
         monitoring_namespace="lens-monitoring-c1",
         exporter_specs=(),
@@ -5633,13 +5776,16 @@ def test_non_deletable_namespaces_protects_bare_lens_monitoring_and_lens_storage
         shared_providers=set(),
         shared_exporter_namespaces=set(),
     )
-    assert any(op.kind == "namespace" and op.name == "lens-monitoring-c1" for op in scoped_ops)
+    # The unified Lens namespace is deleted by the gateway cleanup operation,
+    # so monitoring cleanup does not add a duplicate namespace operation.
+    assert not any(op.kind == "namespace" and op.name == "lens-monitoring-c1" for op in scoped_ops)
 
 
 def test_monitoring_cleanup_never_deletes_the_gateway_namespace_implicitly():
     from types import SimpleNamespace
 
     ops = service._build_monitoring_cleanup_ops(
+        cluster_id="c1",
         monitoring_mode="managed",
         monitoring_namespace="shared-gw",
         exporter_specs=(
@@ -6389,7 +6535,7 @@ async def test_skipped_existing_exporter_and_shared_metrics_role_are_never_clean
     )
 
     inventory = service._build_cleanup_inventory(cluster)
-    op_ids = [op.id for op in inventory.monitoring_ops]
+    op_ids = [op.id for op in [*inventory.gateway_ops, *inventory.monitoring_ops]]
     hashed = monitoring_namespace_hash(cluster.lens_namespace)
     assert hashed is not None
     assert "monitoring.release.llmd" in op_ids
@@ -6419,7 +6565,15 @@ async def test_skipped_existing_exporter_and_shared_metrics_role_are_never_clean
         delete_crds=False,
     )
     preview_ids = {op["id"] for op in preview["operations"]}
-    inventory_ids = {op.id for op in [*inventory.gateway_ops, *inventory.hf_ops, *inventory.monitoring_ops]}
+    inventory_ids = {
+        op.id
+        for op in [
+            *inventory.gateway_ops,
+            *inventory.hf_ops,
+            *inventory.monitoring_ops,
+            *inventory.handoff_ops,
+        ]
+    }
     assert preview_ids == inventory_ids
     reasons = {entry["name"]: entry["reason"] for entry in preview["notDeleted"]}
     assert "exporter:intel_gpu" in reasons
@@ -6457,3 +6611,478 @@ async def test_secret_if_unowned_cleanup_checks_owner_references(monkeypatch):
     monkeypatch.setattr(service, "_cleanup_runner", lambda *_a, **_k: unowned)
     await service._run_delete_operation(operation, cluster_id="c1", runner=unowned, kubeconfig_path=None)
     assert deleted
+
+
+def test_reused_monitoring_stack_is_never_deleted_and_separate_grafana_is_owned():
+    from llm_d_lens.cluster.plan import plan_hash
+
+    cluster = registry.Cluster(id="reuse-mon", name="reuse", description="", created_at="", lens_namespace="lens-x")
+    plan = _make_plan(
+        cluster_id=cluster.id,
+        monitoring={"mode": "managed", "namespace": "monitoring", "grafanaNamespace": "grafana"},
+    )
+    monkeypatch = pytest.MonkeyPatch()
+    monkeypatch.setattr(service, "_safe_load_plan", lambda _cid: (plan, plan_hash(plan)))
+    monkeypatch.setattr(registry, "list_clusters", lambda **_kw: [])
+    monkeypatch.setattr(
+        service,
+        "_cleanup_component_locations",
+        lambda _cid: {
+            "monitoring": {"state": "skipped-existing", "namespace": "monitoring"},
+            "monitoring.grafana": {"state": "skipped-existing", "namespace": "grafana"},
+        },
+    )
+    try:
+        inventory = service._build_cleanup_inventory(cluster)
+        dashboard_ops = [op for op in inventory.monitoring_ops if op.id == "monitoring.dashboards"]
+        assert len(dashboard_ops) == 1
+        assert not any(op.id == "monitoring.release.llmd" for op in inventory.monitoring_ops)
+    finally:
+        monkeypatch.undo()
+
+    # A Lens-installed separate Grafana release and namespace are cleaned up,
+    # but only when Lens created the namespace.
+    monkeypatch = pytest.MonkeyPatch()
+    monkeypatch.setattr(service, "_namespace_created_by_lens", lambda _cid, _ns: True)
+    try:
+        ops = service._build_monitoring_cleanup_ops(
+            cluster_id=cluster.id,
+            monitoring_namespace="monitoring",
+            grafana_namespace="grafana",
+            grafana_installed=True,
+            exporter_specs=(),
+            non_deletable_namespaces=frozenset(),
+            gateway_namespace="lens-x",
+            lens_namespace="lens-x",
+            shared_namespaces=set(),
+            other_managed=False,
+            shared_providers=set(),
+            shared_exporter_namespaces=set(),
+        )
+        assert any(op.kind == "helm_release" and op.name == "lens-grafana" for op in ops)
+        assert any(op.kind == "namespace" and op.name == "grafana" for op in ops)
+        dashboard_op = next(op for op in ops if op.id == "monitoring.dashboards")
+        assert dashboard_op.kind == "configmap-selector"
+        assert dashboard_op.selector and "llm-d-prism.io/component=dashboards" in dashboard_op.selector
+    finally:
+        monkeypatch.undo()
+
+    monkeypatch = pytest.MonkeyPatch()
+    monkeypatch.setattr(service, "_namespace_created_by_lens", lambda _cid, _ns: False)
+    try:
+        ops = service._build_monitoring_cleanup_ops(
+            cluster_id=cluster.id,
+            monitoring_namespace="monitoring",
+            grafana_namespace="grafana",
+            grafana_installed=True,
+            exporter_specs=(),
+            non_deletable_namespaces=frozenset(),
+            gateway_namespace="lens-x",
+            lens_namespace="lens-x",
+            shared_namespaces=set(),
+            other_managed=False,
+            shared_providers=set(),
+            shared_exporter_namespaces=set(),
+        )
+        assert any(op.kind == "helm_release" and op.name == "lens-grafana" for op in ops)
+        assert not any(op.kind == "namespace" and op.name == "grafana" for op in ops)
+        # A reused Prometheus stack is never uninstalled even when Lens owns Grafana.
+        reused_prom = service._build_monitoring_cleanup_ops(
+            cluster_id=cluster.id,
+            monitoring_namespace="monitoring",
+            monitoring_installed=False,
+            grafana_namespace="grafana",
+            grafana_installed=True,
+            exporter_specs=(),
+            non_deletable_namespaces=frozenset(),
+            gateway_namespace="lens-x",
+            lens_namespace="lens-x",
+            shared_namespaces=set(),
+            other_managed=False,
+            shared_providers=set(),
+            shared_exporter_namespaces=set(),
+        )
+        assert not any(op.id == "monitoring.release.llmd" for op in reused_prom)
+        assert any(op.id == "monitoring.grafana.release" for op in reused_prom)
+    finally:
+        monkeypatch.undo()
+
+
+def test_reused_stack_without_exporters_still_plans_dashboard_cleanup():
+    from llm_d_lens.cluster.plan import plan_hash
+
+    cluster = registry.Cluster(
+        id="reuse-dash",
+        name="reuse",
+        description="",
+        created_at="",
+        lens_namespace="lens-x",
+    )
+    plan = _make_plan(
+        cluster_id=cluster.id,
+        monitoring={"enabled": True, "namespace": "monitoring", "grafanaNamespace": "grafana"},
+    )
+    monkeypatch = pytest.MonkeyPatch()
+    monkeypatch.setattr(service, "_safe_load_plan", lambda _cid: (plan, plan_hash(plan)))
+    monkeypatch.setattr(registry, "list_clusters", lambda **_kw: [])
+    monkeypatch.setattr(
+        service,
+        "_cleanup_component_locations",
+        lambda _cid: {
+            "monitoring": {"state": "skipped-existing", "namespace": "monitoring"},
+            "monitoring.grafana": {"state": "skipped-existing", "namespace": "grafana"},
+        },
+    )
+    monkeypatch.setattr(service, "_namespace_created_by_lens", lambda _cid, _ns: False)
+    try:
+        inventory = service._build_cleanup_inventory(cluster)
+        dashboard_ops = [op for op in inventory.monitoring_ops if op.id == "monitoring.dashboards"]
+        assert len(dashboard_ops) == 1
+        assert dashboard_ops[0].namespace == "grafana"
+        assert dashboard_ops[0].selector and "llm-d-prism.io/cluster-id=reuse-dash" in dashboard_ops[0].selector
+        assert not any(op.id == "monitoring.release.llmd" for op in inventory.monitoring_ops)
+    finally:
+        monkeypatch.undo()
+
+
+def test_reused_monitoring_warning_explains_namespace_deletion(monkeypatch):
+    monkeypatch.setattr(service, "_namespace_created_by_lens", lambda _cid, _ns: None)
+
+    deleted = service._monitoring_namespace_warnings(
+        "c1",
+        monitoring_namespace="lens-e2e-a",
+        lens_namespace="lens-e2e-a",
+        monitoring_installed=False,
+        delete_lens_namespace=True,
+        monitoring_reused=True,
+        grafana_namespace="lens-e2e-a",
+        grafana_reused=True,
+    )
+    by_code = {warning["code"]: warning["message"] for warning in deleted}
+    assert "also deletes this monitoring stack" in by_code["monitoring_reused"]
+    assert "also deletes this Grafana" in by_code["grafana_reused"]
+
+    kept = service._monitoring_namespace_warnings(
+        "c1",
+        monitoring_namespace="platform-monitoring",
+        lens_namespace="lens-e2e-a",
+        monitoring_installed=False,
+        delete_lens_namespace=True,
+        monitoring_reused=True,
+        grafana_namespace="platform-monitoring",
+        grafana_reused=True,
+    )
+    kept_by_code = {warning["code"]: warning["message"] for warning in kept}
+    assert "never deletes it or the namespace" in kept_by_code["monitoring_reused"]
+    assert "never deletes it or the namespace" in kept_by_code["grafana_reused"]
+
+
+@pytest.mark.asyncio
+async def test_lens_namespace_deletion_uninstalls_reused_releases_and_hashed_rbac(monkeypatch):
+    from llm_d_lens.cluster.plan import normalize_plan, plan_hash
+
+    cluster = registry.Cluster(
+        id="1234abcd",
+        name="c",
+        description="",
+        created_at="",
+        lens_namespace="lens-e2e-a",
+    )
+    plan = normalize_plan(
+        {
+            "lensNamespace": "lens-e2e-a",
+            "gateway": {
+                "provider": "envoy-ai-gateway",
+                "namespace": "lens-e2e-a",
+                "namespaceMode": "existing",
+                "name": "lens-inference-gateway",
+            },
+            "accelerators": [],
+            "storage": {"kind": "none"},
+            "hfTokenSecret": {
+                "tokenSource": "existing-secret:hf-token",
+                "secretNamespace": "lens-edit",
+                "secretNamespaceMode": "existing",
+                "secretName": "hf-token",
+            },
+            "modelCache": {"enabled": False},
+            "stack": {"lwsEnabled": False, "crdsEnabled": False, "imagePrepullEnabled": False},
+            "runtime": {"inotifyEnabled": False},
+            "handoff": {"namespace": "lens-edit"},
+            "monitoring": {
+                "enabled": True,
+                "mode": "managed",
+                "namespace": "lens-e2e-a",
+                "grafanaNamespace": "lens-e2e-a",
+            },
+        },
+        cluster_id=cluster.id,
+    )
+    monkeypatch.setattr(service, "_safe_load_plan", lambda _cid: (plan, plan_hash(plan)))
+    monkeypatch.setattr(service, "_safe_load_raw_plan", lambda _cid: None)
+    monkeypatch.setattr(service, "_safe_kubeconfig_namespace", lambda _cid: "lens-edit")
+    monkeypatch.setattr(service, "_kubeconfig_api_server", lambda _cid: None)
+    monkeypatch.setattr(service, "_namespace_created_by_lens", lambda _cid, _ns: None)
+    monkeypatch.setattr(
+        service,
+        "_cleanup_component_locations",
+        lambda _cid: {
+            "monitoring": {"state": "skipped-existing", "namespace": "lens-e2e-a"},
+            "monitoring.grafana": {"state": "skipped-existing", "namespace": "lens-e2e-a"},
+        },
+    )
+
+    inventory = service._build_cleanup_inventory(cluster)
+    operation_ids = [op.id for op in inventory.gateway_ops]
+
+    assert "monitoring.release.llmd" in operation_ids
+    assert "monitoring.grafana.release" in operation_ids
+    assert "ipp.release.lens-ipp" in operation_ids
+    assert {"gateway.release.aieg", "gateway.release.eg"} <= set(operation_ids)
+    assert "gateway.release.aieg-crd" not in operation_ids
+    assert any(op_id.startswith("monitoring.rbac.binding.") for op_id in operation_ids)
+    assert operation_ids.index("monitoring.release.llmd") < operation_ids.index("gateway.namespace")
+    assert operation_ids.index("gateway.release.aieg") < operation_ids.index("gateway.namespace")
+
+    handoff = {op.id: op for op in inventory.handoff_ops}
+    assert "handoff.marker" in handoff
+    model_service = handoff["handoff.model_service"]
+    assert model_service.kind == "configmap-selector"
+    assert "lens.llm-d.ai/cluster=1234abcd" in model_service.selector
+
+    monkeypatch.setattr(service, "_has_available_deployments", lambda _cid: False)
+    monkeypatch.setattr(service, "_cluster_deployment_entries", lambda _cid: [])
+    monkeypatch.setattr(service, "_model_service_deletion_preview", lambda _cid: [])
+    monkeypatch.setattr(service, "_lens_installed_crds", lambda _cluster: [])
+    preview = await service.deletion_preview(cluster, delete_lens_namespace=True)
+    preview_ids = {op["id"] for op in preview["operations"]}
+
+    assert {
+        "monitoring.release.llmd",
+        "monitoring.grafana.release",
+        "ipp.release.lens-ipp",
+        "gateway.release.aieg",
+        "gateway.namespace",
+        "handoff.marker",
+        "handoff.model_service",
+    } <= preview_ids
+
+
+@pytest.mark.asyncio
+async def test_helm_release_cleanup_honors_lens_ownership_label():
+    from dataclasses import replace as dataclass_replace
+
+    from llm_d_lens.cluster.remediation import CleanupOperation
+
+    class _Runner:
+        def __init__(self, *, labelled: bool = False, release_exists: bool = True):
+            self.labelled = labelled
+            self.release_exists = release_exists
+            self.cmds: list[list[str]] = []
+
+        async def run(self, argv, **_kwargs):
+            cmd = [str(x) for x in argv]
+            self.cmds.append(cmd)
+            if cmd[:3] == ["kubectl", "get", "secret"]:
+                selector = cmd[cmd.index("-l") + 1]
+                wants_label = "lens.llm-d.ai/managed-by=lens" in selector
+                found = self.release_exists and (self.labelled if wants_label else True)
+                return CommandResult(tuple(cmd), 0, "secret/sh.helm.release.v1.x.v1" if found else "", "")
+            return CommandResult(tuple(cmd), 0, "", "")
+
+    operation = CleanupOperation(
+        id="monitoring.release.llmd",
+        title="Uninstall llmd",
+        kind="helm_release",
+        name="llmd",
+        namespace="lens-system-1234abcd",
+    )
+
+    unlabelled = _Runner(labelled=False)
+    result = await service._run_delete_operation(
+        operation, cluster_id="1234abcd", runner=unlabelled, kubeconfig_path=None
+    )
+    assert result.returncode == 0
+    assert not any(cmd[0] == "helm" for cmd in unlabelled.cmds)
+
+    labelled = _Runner(labelled=True)
+    result = await service._run_delete_operation(
+        operation, cluster_id="1234abcd", runner=labelled, kubeconfig_path=None
+    )
+    assert result.returncode == 0
+    assert any(cmd[:2] == ["helm", "uninstall"] for cmd in labelled.cmds)
+
+    owned = _Runner(labelled=False)
+    result = await service._run_delete_operation(
+        dataclass_replace(operation, lens_owned=True),
+        cluster_id="1234abcd",
+        runner=owned,
+        kubeconfig_path=None,
+    )
+    assert result.returncode == 0
+    assert any(cmd[:2] == ["helm", "uninstall"] for cmd in owned.cmds)
+
+
+@pytest.mark.asyncio
+async def test_handoff_marker_permission_denial_does_not_block_cleanup(monkeypatch):
+    from llm_d_lens.cluster.plan import plan_hash
+    from llm_d_lens.infrastructure import kubernetes
+
+    cluster = registry.Cluster(id="1234abcd", name="handoff", description="", created_at="")
+    plan = _make_plan(cluster_id=cluster.id, monitoring={"mode": "existing", "namespace": "platform-mon"})
+    monkeypatch.setattr(service, "_safe_load_plan", lambda _cid: (plan, plan_hash(plan)))
+    monkeypatch.setattr(service, "_safe_kubeconfig_namespace", lambda _cid: "lens-edit")
+    monkeypatch.setattr(service, "_has_storage_volumes", lambda _cid: False)
+    monkeypatch.setattr(service, "_namespace_created_by_lens", lambda _cid, _ns: False)
+    monkeypatch.setattr(
+        service,
+        "_cleanup_component_locations",
+        lambda _cid: {"monitoring": {"state": "skipped-existing", "namespace": "platform-mon"}},
+    )
+
+    class _Runner:
+        async def run(self, argv, **_kwargs):
+            cmd = [str(x) for x in argv]
+            if cmd[:3] == ["kubectl", "delete", "configmap"]:
+                return CommandResult(tuple(cmd), 1, "", "Forbidden")
+            if cmd[:3] == ["kubectl", "delete", "configmaps"] and any(
+                "model-service-handoff" in token for token in cmd
+            ):
+                return CommandResult(tuple(cmd), 1, "", "Forbidden")
+            return CommandResult(tuple(cmd), 0, "", "")
+
+    async def _ok_namespace(*_args, **_kwargs):
+        return CommandResult((), 0, "", "")
+
+    async def _ok_secret(*_args, **_kwargs):
+        return CommandResult((), 0, "", "")
+
+    monkeypatch.setattr(kubernetes, "delete_namespace", _ok_namespace)
+    monkeypatch.setattr(kubernetes, "delete_secret", _ok_secret)
+
+    completed = await service._cleanup_cluster_resources(
+        cluster,
+        runner=_Runner(),
+        delete_lens_namespace=True,
+    )
+
+    assert "gateway.namespace" in completed
+
+
+@pytest.mark.asyncio
+async def test_deletion_preview_lists_handoff_markers_as_best_effort(monkeypatch):
+    from llm_d_lens.cluster.plan import plan_hash
+
+    cluster = registry.Cluster(id="1234abcd", name="handoff-preview", description="", created_at="")
+    plan = _make_plan(cluster_id=cluster.id, monitoring={"mode": "existing", "namespace": "platform-mon"})
+    monkeypatch.setattr(service, "_safe_load_plan", lambda _cid: (plan, plan_hash(plan)))
+    monkeypatch.setattr(service, "_safe_kubeconfig_namespace", lambda _cid: "lens-edit")
+    monkeypatch.setattr(service, "_has_available_deployments", lambda _cid: False)
+    monkeypatch.setattr(service, "_cluster_deployment_entries", lambda _cid: [])
+    monkeypatch.setattr(service, "_model_service_deletion_preview", lambda _cid: [])
+    monkeypatch.setattr(service, "_lens_installed_crds", lambda _cluster: [])
+    monkeypatch.setattr(service, "_namespace_created_by_lens", lambda _cid, _ns: False)
+
+    preview = await service.deletion_preview(cluster, delete_lens_namespace=True)
+
+    handoff_reasons = [entry["reason"] for entry in preview["notDeleted"] if entry["component"] == "handoff marker"]
+    assert handoff_reasons
+    assert all("left behind and requires an administrator" in reason for reason in handoff_reasons)
+
+
+@pytest.mark.asyncio
+async def test_record_only_delete_still_removes_handoff_markers(monkeypatch):
+    from llm_d_lens.infrastructure import kubernetes
+
+    cluster = registry.Cluster(id="1234abcd", name="record-only", description="", created_at="")
+    monkeypatch.setattr(service, "_safe_load_plan", lambda _cid: (None, None))
+    monkeypatch.setattr(service, "_safe_load_raw_plan", lambda _cid: None)
+    monkeypatch.setattr(service, "_safe_kubeconfig_namespace", lambda _cid: "lens-edit")
+    monkeypatch.setattr(service, "_has_storage_volumes", lambda _cid: False)
+    monkeypatch.setattr(service, "_namespace_created_by_lens", lambda _cid, _ns: False)
+    monkeypatch.setattr(service, "_cleanup_component_locations", lambda _cid: {})
+
+    deleted: list[list[str]] = []
+
+    class _Runner:
+        async def run(self, argv, **_kwargs):
+            cmd = [str(x) for x in argv]
+            if cmd[:2] == ["kubectl", "delete"] and cmd[2] in {"configmap", "configmaps"}:
+                deleted.append(cmd)
+            return CommandResult(tuple(cmd), 0, "", "")
+
+    async def _ok_secret(*_args, **_kwargs):
+        return CommandResult((), 0, "", "")
+
+    monkeypatch.setattr(kubernetes, "delete_secret", _ok_secret)
+
+    completed = await service._cleanup_cluster_resources(cluster, runner=_Runner())
+
+    assert completed == []
+    assert any(cmd[2] == "configmaps" and any("model-service-handoff" in token for token in cmd) for cmd in deleted)
+
+
+def test_draft_has_started_recognizes_an_issued_admin_script(monkeypatch):
+    from llm_d_lens.cluster import execution
+    from llm_d_lens.db.dao.cluster import ClusterDao
+
+    cluster = registry.create_cluster("started-by-script", "", "kubeconfig: {}", draft=True)
+    monkeypatch.setattr(execution, "operations", lambda _cid: None)
+    monkeypatch.setattr(execution, "state", lambda _cid: {})
+    monkeypatch.setattr(service, "_has_storage_volumes", lambda _cid: False)
+    ClusterDao().mutate_component_detections(
+        cluster.id,
+        lambda current: {**current, "adminScriptIssuedAt": "2026-01-01T00:00:00Z"},
+    )
+
+    assert service._draft_has_started(cluster.id) is True
+
+
+@pytest.mark.asyncio
+async def test_plan_component_states_force_bypasses_fresh_detection_cache(monkeypatch):
+    import importlib
+    from datetime import UTC, datetime
+
+    from llm_d_lens.cluster import component_detection
+    from llm_d_lens.db.dao.cluster import ClusterDao
+
+    cluster_router = importlib.import_module("llm_d_lens.cluster.router")
+    cluster = registry.Cluster(id="fresh-cache", name="fresh", description="", created_at="")
+    plan = _make_plan(cluster_id=cluster.id)
+    state = SimpleNamespace(plan=plan, plan_hash="h" * 64, plan_version=1)
+    stored = {
+        "cache": {
+            "planHash": state.plan_hash,
+            "computedAt": datetime.now(UTC).isoformat(),
+            "components": {"ipp": {"state": "absent"}},
+        }
+    }
+    monkeypatch.setattr(ClusterDao, "get_component_detections", lambda _self, _cid: stored)
+    monkeypatch.setattr(
+        ClusterDao,
+        "mutate_component_detections",
+        lambda _self, _cid, _mutator: stored,
+    )
+    monkeypatch.setattr("llm_d_lens.infrastructure.kubernetes.scoped_runner", lambda _cid: object())
+    calls: list[int] = []
+
+    async def fake_detect(_runner, _plan):
+        calls.append(1)
+        return {
+            "ipp": component_detection.ComponentDetection(
+                key="ipp",
+                title="Inference Payload Processor",
+                state=component_detection.COMPONENT_STATE_SKIPPED,
+            )
+        }
+
+    monkeypatch.setattr(component_detection, "detect_components", fake_detect)
+
+    forced = await cluster_router._plan_component_states(cluster, state, force=True)
+    assert calls == [1]
+    assert forced["ipp"]["state"] == component_detection.COMPONENT_STATE_SKIPPED
+
+    calls.clear()
+    cached = await cluster_router._plan_component_states(cluster, state)
+    assert calls == []
+    assert cached["ipp"]["state"] == "absent"
