@@ -289,7 +289,9 @@ class Cluster:
     description: str
     created_at: str
     proxy: ProxyConfig | None = None  # new; see below
-    lens_namespace: str | None = None  # unified namespace for every namespaced Lens component
+    lens_namespace: str | None = (
+        None  # unified namespace for every namespaced Lens component
+    )
     llm_d_ref: str | None = None  # new: llm-d version or commit SHA
     llm_d_lensmark_ref: str | None = None  # new: llm-d-benchmark version or commit SHA
     data_plane: DataPlaneVersions | None = (
