@@ -1949,6 +1949,7 @@ def test_generated_grafana_jsonpath_is_valid_kubectl_syntax(tmp_path):
     assert result.returncode == 0, result.stderr
     assert "LABEL=release" in result.stdout
     assert "LABEL_VALUE=monitoring" in result.stdout
+    assert "--folder=Platform" in result.stdout
     assert "grafana_datasource" not in result.stdout
     # Guard against a command that accepts the flag but never parses the
     # expression: an unclosed action must be rejected locally.
@@ -1961,6 +1962,90 @@ def test_generated_grafana_jsonpath_is_valid_kubectl_syntax(tmp_path):
     )
     assert invalid.returncode != 0
     assert "jsonpath" in invalid.stderr.lower()
+
+
+def test_generated_grafana_args_jsonpath_extracts_sidecar_flags(tmp_path):
+    import json
+    import shutil
+    import subprocess
+
+    kubectl = shutil.which("kubectl")
+    if kubectl is None:
+        pytest.skip("kubectl is not available")
+    plan = _plan(monitoring={"enabled": True, "namespace": "monitoring", "grafanaNamespace": "grafana"})
+    specs = [spec for spec in detection.component_specs(plan) if spec.key == "monitoring.grafana"]
+    expression = None
+    for line in detection.render_admin_detection_lines(specs):
+        if "].env[*]}{.name}={.value}" in line and "jsonpath=" in line:
+            raw = line.split('jsonpath="', 1)[1].rsplit('" 2>/dev/null', 1)[0]
+            expression = raw.replace('\\"', '"').replace("$chosen", "grafana-sc-dashboard")
+            break
+    assert expression is not None
+    fixture = {
+        "apiVersion": "apps/v1",
+        "kind": "Deployment",
+        "metadata": {"name": "grafana", "namespace": "monitoring"},
+        "spec": {
+            "selector": {"matchLabels": {"app.kubernetes.io/name": "grafana"}},
+            "template": {
+                "metadata": {"labels": {"app.kubernetes.io/name": "grafana"}},
+                "spec": {
+                    "containers": [
+                        {
+                            "name": "grafana-sc-datasources",
+                            "image": "sidecar:1",
+                            "args": ["--label=grafana_datasource", "--label-value=1"],
+                        },
+                        {
+                            "name": "grafana-sc-dashboard",
+                            "image": "sidecar:1",
+                            "args": [
+                                "--label=grafana_dashboard",
+                                "--label-value=1",
+                                "--folder=Platform",
+                                "--folder-annotation=grafana_folder",
+                            ],
+                        },
+                    ]
+                },
+            },
+        },
+    }
+    # CLI-configured sidecars carry these values in args, not env; the
+    # expression must emit them for the shell parser that follows.
+    assert detection._grafana_dashboard_metadata(fixture) == {
+        "dashboardLabel": "grafana_dashboard",
+        "dashboardLabelValue": "1",
+        "dashboardFolder": "Platform",
+        "dashboardFolderAnnotation": "grafana_folder",
+    }
+    fixture_path = tmp_path / "deployment.json"
+    fixture_path.write_text(json.dumps(fixture), encoding="utf-8")
+    kubeconfig = tmp_path / "kubeconfig"
+    kubeconfig.write_text("", encoding="utf-8")
+    result = subprocess.run(
+        [
+            kubectl,
+            "label",
+            "--local",
+            "--dry-run=client",
+            "-f",
+            str(fixture_path),
+            "lens-check=true",
+            "-o",
+            f"jsonpath={expression}",
+        ],
+        capture_output=True,
+        text=True,
+        timeout=15,
+        env={**os.environ, "KUBECONFIG": str(kubeconfig)},
+    )
+    assert result.returncode == 0, result.stderr
+    assert "--label=grafana_dashboard" in result.stdout
+    assert "--label-value=1" in result.stdout
+    assert "--folder=Platform" in result.stdout
+    assert "--folder-annotation=grafana_folder" in result.stdout
+    assert "grafana_datasource" not in result.stdout
 
 
 def test_admin_bash_prometheus_detects_name_only_query_service(tmp_path):

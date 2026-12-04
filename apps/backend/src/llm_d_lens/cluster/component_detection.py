@@ -2921,7 +2921,7 @@ def _render_detection_function(spec: DetectionSpec) -> list[str]:
                 "      esac",
                 '    done < <(kubectl get deployment "$name" -n "$ns" -o '
                 'jsonpath="{range .spec.template.spec.containers[?(@.name==\\"$chosen\\")].env[*]}{.name}={.value}{\\"\\n\\"}{end}'
-                '{range .spec.template.spec.containers[?(@.name==\\"$chosen\\")].args[*]}{.}{\\"\\n\\"}{end}" '
+                '{range .spec.template.spec.containers[?(@.name==\\"$chosen\\")].args[*]}{@}{\\"\\n\\"}{end}" '
                 "2>/dev/null || true)",
                 "  fi",
             ]
