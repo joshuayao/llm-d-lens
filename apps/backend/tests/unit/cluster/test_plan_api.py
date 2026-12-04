@@ -443,7 +443,7 @@ def test_permission_remediation_returns_the_admin_operation_script(monkeypatch):
     assert body["planHash"] == stored["planHash"]
     assert body["adminOperations"] == ["gateway.namespace", "gateway.manifests"]
     assert body["marker"] == {
-        "namespace": "default",
+        "namespace": stored["plan"]["lensNamespace"],
         "name": f"lens-admin-handoff-{stored['planHash'][:16]}",
     }
     assert body["warnings"] == []
@@ -1648,30 +1648,30 @@ def test_unconfirmed_marker_messages_guide_namespace_remediation_by_marker_names
             _operation_report(stored, blocked_ids=("cache.hf-secret",), marker=default_marker),
         )
 
+        marker_name = default_marker["name"]
         status_resp = client.get(f"/api/cluster/clusters/{cluster.id}/admin-handoff/status")
         assert status_resp.status_code == 200, status_resp.text
         status_warnings = status_resp.json()["warnings"]
         assert len(status_warnings) == 1
         assert "'default'" in status_warnings[0]
-        assert "Re-save the provisioning plan to switch the handoff namespace to 'lens-edit'" in status_warnings[0]
+        assert f"ConfigMaps/{marker_name}" in status_warnings[0]
+        assert "lens-marker-reader-" in status_warnings[0]
+        assert "Run the latest script" in status_warnings[0]
+        assert "readable namespace" not in status_warnings[0]
 
         verify_default = client.post(f"/api/cluster/clusters/{cluster.id}/admin-handoff/verify")
         assert verify_default.status_code == 409, verify_default.text
         assert verify_default.json()["code"] == "admin_handoff_unconfirmed"
         assert "'default'" in verify_default.json()["detail"]
-        assert (
-            "Re-save the provisioning plan to switch the handoff namespace to 'lens-edit'"
-            in verify_default.json()["detail"]
-        )
+        assert f"ConfigMaps/{marker_name}" in verify_default.json()["detail"]
+        assert "readable namespace" not in verify_default.json()["detail"]
 
         remediation = client.post(f"/api/cluster/clusters/{cluster.id}/permission-remediation")
         assert remediation.status_code == 200, remediation.text
         remediation_warnings = remediation.json()["warnings"]
         assert any("blocked" in warning for warning in remediation_warnings)
         assert any(
-            "'default'" in warning
-            and "Re-save the provisioning plan to switch the handoff namespace to 'lens-edit'" in warning
-            for warning in remediation_warnings
+            "'default'" in warning and f"ConfigMaps/{marker_name}" in warning for warning in remediation_warnings
         )
 
         other_marker = {
@@ -1688,7 +1688,7 @@ def test_unconfirmed_marker_messages_guide_namespace_remediation_by_marker_names
         assert verify_other.json()["code"] == "admin_handoff_unconfirmed"
         other_detail = verify_other.json()["detail"]
         assert "'other-ns'" in other_detail
-        assert "Update the handoff namespace to 'lens-edit' and re-save the plan" in other_detail
+        assert f"ConfigMaps/{marker_name}" in other_detail
         assert "switch the handoff namespace" not in other_detail
 
 
@@ -2082,8 +2082,8 @@ def test_put_plan_preserves_existing_monitoring_when_omitted_and_invalidates_cac
         saved = client.put(f"/api/cluster/clusters/{cluster.id}/plan", json=_plan_data())
         assert saved.status_code == 200, saved.text
         mon = saved.json()["plan"]["monitoring"]
-        assert mon["mode"] == "managed"
-        assert mon["namespace"] == registry.get_cluster(cluster.id).lens_namespace
+        assert mon["mode"] == "existing"
+        assert mon["namespace"] == "custom-obs"
         assert mon["prometheusUrl"] == "http://10.0.0.12:9090"
         assert mon["installAcceleratorExporters"] is False
 
@@ -2094,7 +2094,7 @@ def test_put_plan_preserves_existing_monitoring_when_omitted_and_invalidates_cac
         )
         assert replaced.status_code == 200, replaced.text
         assert replaced.json()["plan"]["monitoring"]["mode"] == "managed"
-        assert replaced.json()["plan"]["monitoring"]["namespace"] == registry.get_cluster(cluster.id).lens_namespace
+        assert replaced.json()["plan"]["monitoring"]["namespace"] == "llm-d-monitoring"
         assert replaced.json()["plan"]["monitoring"]["prometheusUrl"] is None
 
     assert invalidated_monitoring == [cluster.id, cluster.id]
@@ -2892,7 +2892,7 @@ def test_post_and_put_plan_keep_the_user_chosen_lens_namespace(monkeypatch):
         assert plan["gateway"]["namespace"] == "my-lens"
         assert plan["storage"]["namespace"] == "my-lens"
         assert plan["hfTokenSecret"]["secretNamespace"] == "my-lens"
-        assert plan["monitoring"]["namespace"] == "my-lens"
+        assert plan["monitoring"]["namespace"] == "old-monitoring"
         assert plan["stack"]["imagesNamespace"] == "my-lens"
         assert registry.require_cluster(cluster_id).lens_namespace == "my-lens"
 
@@ -2916,7 +2916,7 @@ def test_post_and_put_plan_keep_the_user_chosen_lens_namespace(monkeypatch):
         assert omitted_plan["gateway"]["namespace"] == "my-lens"
         assert omitted_plan["storage"]["namespace"] == "my-lens"
         assert omitted_plan["hfTokenSecret"]["secretNamespace"] == "my-lens"
-        assert omitted_plan["monitoring"]["namespace"] == "my-lens"
+        assert omitted_plan["monitoring"]["namespace"] == "old-monitoring"
         assert registry.require_cluster(cluster_id).lens_namespace == "my-lens"
 
 
@@ -3043,6 +3043,12 @@ def test_non_admin_storage_rbac_remediation_verify_handoff_and_cluster_admin_zer
     )
     storage_ns = f"lens-system-{cluster.id}"
 
+    async def lens_rbac(_cluster_id, namespace, _checks, **_kwargs):
+        # The edit identity can read its own namespace but not the lens one.
+        return namespace == "team-inference"
+
+    monkeypatch.setattr(cluster_router, "check_namespace_operator_permissions", lens_rbac)
+
     class _DynamicRbacRunner:
         def __init__(self) -> None:
             self.rbac_granted = False
@@ -3138,19 +3144,16 @@ def test_non_admin_storage_rbac_remediation_verify_handoff_and_cluster_admin_zer
         assert stored["plan"]["storage"]["namespace"] == storage_ns
 
         # 1. Pre-handoff permission-check: the user secret in the inaccessible lens
-        # namespace is blocked until the administrator grants access.
+        # namespace waits for the administrator grant instead of blocking. The
+        # generated script creates the namespace and the lens-namespace-operator
+        # Role, and can bind it because the kubeconfig subject is detectable.
         pre_check = client.post(f"/api/cluster/clusters/{cluster.id}/permission-check")
         assert pre_check.status_code == 200, pre_check.text
         pre_body = pre_check.json()
-        assert pre_body["status"] == "blocked"
-        # The least-privilege storage Role no longer reads arbitrary Secrets,
-        # so the HF source Secret read remains blocked until the separate
-        # lens-namespace-operator Role is applied by the same script.
-        assert [entry["id"] for entry in pre_body["blockedOperations"]] == [
-            "cache.hf-secret",
-            "model-cache.token-secret",
-            "model-cache.job",
-        ]
+        assert pre_body["status"] == "admin_required"
+        assert pre_body["blockedOperations"] == []
+        awaiting_ids = [entry["id"] for entry in pre_body["userOperations"] if entry.get("awaitingAdmin")]
+        assert set(awaiting_ids) == {"cache.hf-secret", "model-cache.token-secret", "model-cache.job"}
         pre_admin_ids = [e["id"] for e in pre_body["adminOperations"]]
         assert {"storage.namespace", "storage.pv", "storage.pvc"} <= set(pre_admin_ids)
 
@@ -3158,7 +3161,7 @@ def test_non_admin_storage_rbac_remediation_verify_handoff_and_cluster_admin_zer
         rem = client.post(f"/api/cluster/clusters/{cluster.id}/permission-remediation")
         assert rem.status_code == 200, rem.text
         rem_body = rem.json()
-        assert rem_body["warnings"] == ["3 user-owned operation(s) are blocked and are not in this script"]
+        assert rem_body["warnings"] == []
         assert f"# storage RBAC: lens-storage-operator in {storage_ns}" in rem_body["script"]
         b64_blocks = re.findall(
             r"base64 -d >\"[^\"]+\" <<'LENS_BASE64_[0-9A-F]+'\n(.*?)\nLENS_BASE64_[0-9A-F]+",
@@ -3171,6 +3174,19 @@ def test_non_admin_storage_rbac_remediation_verify_handoff_and_cluster_admin_zer
         rbac_kinds = [(d["kind"], d["metadata"]["name"], d["metadata"].get("namespace")) for d in decoded_docs]
         assert ("Role", "lens-storage-operator", storage_ns) in rbac_kinds
         assert ("RoleBinding", "lens-storage-operator", storage_ns) in rbac_kinds
+        lens_namespace = stored["plan"]["lensNamespace"]
+        lens_role = next(
+            doc
+            for doc in decoded_docs
+            if doc.get("kind") == "Role"
+            and doc["metadata"]["name"] == "lens-namespace-operator"
+            and doc["metadata"]["namespace"] == lens_namespace
+        )
+        hf_secret_name = f"hf-token-{cluster.id[:8]}"
+        assert any(
+            "secrets" in rule["resources"] and hf_secret_name in (rule.get("resourceNames") or [])
+            for rule in lens_role["rules"]
+        )
 
         # 3. Simulate Orchestration administrator running the script (RBAC granted + marker written)
         dyn_runner.rbac_granted = True
@@ -3867,6 +3883,509 @@ def test_permission_check_classifies_cache_hf_secret_as_user_when_lens_role_allo
     blocked_ids = [entry["id"] for entry in body["blockedOperations"]]
     assert "cache.hf-secret" in user_ids
     assert "cache.hf-secret" not in blocked_ids
+
+
+def _decoded_script_documents(script: str) -> list[dict]:
+    import base64
+    import re
+
+    import yaml
+
+    documents = []
+    for block in re.findall(r"LENS_BASE64_[A-Z0-9]+'\n(.+?)\nLENS_BASE64_", script, re.S):
+        documents.extend(doc for doc in yaml.safe_load_all(base64.b64decode(block).decode()) if doc)
+    return documents
+
+
+def test_permission_remediation_grants_read_on_the_handoff_marker_in_the_lens_namespace(monkeypatch):
+    cluster = _cluster("marker-read-grant")
+    with TestClient(app) as client:
+        stored = _store_plan(client, cluster)
+        lens_namespace = stored["plan"]["lensNamespace"]
+        marker_name = f"lens-admin-handoff-{stored['planHash'][:16]}"
+        _mock_operation_report(monkeypatch, _operation_report(stored))
+
+        async def denied(*_args, **_kwargs):
+            return False
+
+        async def subject(_cluster_id):
+            return {
+                "kind": "ServiceAccount",
+                "name": "lens-edit",
+                "namespace": "lens-edit",
+                "subject": "system:serviceaccount:lens-edit:lens-edit",
+                "source": "self_subject_review",
+                "overrideRequired": False,
+            }
+
+        monkeypatch.setattr(cluster_router, "check_namespace_operator_permissions", denied)
+        monkeypatch.setattr(cluster_router, "detect_kubeconfig_subject", subject)
+
+        response = client.post(f"/api/cluster/clusters/{cluster.id}/permission-remediation")
+        assert response.status_code == 200, response.text
+        body = response.json()
+        assert body["marker"]["namespace"] == lens_namespace
+        documents = _decoded_script_documents(body["script"])
+        role = next(
+            doc
+            for doc in documents
+            if doc.get("kind") == "Role"
+            and doc["metadata"]["name"] == "lens-namespace-operator"
+            and doc["metadata"]["namespace"] == lens_namespace
+        )
+        marker_rule = next(
+            rule for rule in role["rules"] if rule["resources"] == ["configmaps"] and rule.get("resourceNames")
+        )
+        assert marker_rule["verbs"] == ["get"]
+        assert marker_rule["resourceNames"] == [marker_name]
+        binding = next(
+            doc
+            for doc in documents
+            if doc.get("kind") == "RoleBinding"
+            and doc["metadata"]["name"] == "lens-namespace-operator"
+            and doc["metadata"]["namespace"] == lens_namespace
+        )
+        assert binding["subjects"] == [{"kind": "ServiceAccount", "name": "lens-edit", "namespace": "lens-edit"}]
+
+        # A plan change regenerates the marker name and its name-scoped grant.
+        updated = client.put(
+            f"/api/cluster/clusters/{cluster.id}/plan",
+            json=_plan_data(spec={"replicas": 2}),
+            headers={"If-Match": stored["planHash"]},
+        )
+        assert updated.status_code == 200, updated.text
+        updated_body = updated.json()
+        new_marker = f"lens-admin-handoff-{updated_body['planHash'][:16]}"
+        assert new_marker != marker_name
+        _mock_operation_report(monkeypatch, _operation_report(updated_body))
+        new_response = client.post(f"/api/cluster/clusters/{cluster.id}/permission-remediation")
+        assert new_response.status_code == 200, new_response.text
+        new_documents = _decoded_script_documents(new_response.json()["script"])
+        new_role = next(
+            doc
+            for doc in new_documents
+            if doc.get("kind") == "Role" and doc["metadata"]["name"] == "lens-namespace-operator"
+        )
+        new_marker_rule = next(
+            rule for rule in new_role["rules"] if rule["resources"] == ["configmaps"] and rule.get("resourceNames")
+        )
+        assert new_marker_rule["resourceNames"] == [new_marker]
+
+
+@pytest.mark.asyncio
+async def test_handoff_marker_read_denied_until_the_granted_role_is_applied():
+    from llm_d_lens.cluster import evaluator
+
+    class _MarkerReadRunner:
+        def __init__(self) -> None:
+            self.granted = False
+            self.marker = {
+                "planHash": "plan-hash",
+                "status": "complete",
+                "operations": "gateway.namespace,gateway.manifests",
+            }
+
+        async def run(self, argv, *, input=None, **_kwargs):  # noqa: A002
+            if tuple(argv[:3]) == ("kubectl", "get", "configmap"):
+                if not self.granted:
+                    return CommandResult(tuple(argv), 1, "", "Error from server (Forbidden): configmaps is forbidden")
+                return CommandResult(tuple(argv), 0, json.dumps({"data": self.marker}), "")
+            raise AssertionError(f"unexpected command: {argv}")
+
+    runner = _MarkerReadRunner()
+    denied = await evaluator._read_marker(
+        runner=runner,
+        cluster_id=CLUSTER_ID,
+        handoff_namespace="lens-system-marker",
+        plan_hash="plan-hash",
+        kubeconfig_path=None,
+        required_operation_ids=("gateway.namespace", "gateway.manifests"),
+    )
+    assert denied["status"] == "unconfirmed"
+    assert denied["verified"] is False
+
+    runner.granted = True
+    allowed = await evaluator._read_marker(
+        runner=runner,
+        cluster_id=CLUSTER_ID,
+        handoff_namespace="lens-system-marker",
+        plan_hash="plan-hash",
+        kubeconfig_path=None,
+        required_operation_ids=("gateway.namespace", "gateway.manifests"),
+    )
+    assert allowed["status"] == "complete"
+    assert allowed["verified"] is True
+
+
+def test_marker_reader_roles_are_per_cluster_and_only_in_the_marker_namespace(monkeypatch):
+    async def denied(*_args, **_kwargs):
+        return False
+
+    async def subject(_cluster_id):
+        return {
+            "kind": "ServiceAccount",
+            "name": "lens-edit",
+            "namespace": "lens-edit",
+            "subject": "system:serviceaccount:lens-edit:lens-edit",
+            "source": "self_subject_review",
+            "overrideRequired": False,
+        }
+
+    monkeypatch.setattr(cluster_router, "check_namespace_operator_permissions", denied)
+    monkeypatch.setattr(cluster_router, "detect_kubeconfig_subject", subject)
+
+    clusters = [
+        registry.create_cluster(
+            name,
+            "",
+            _kubeconfig_with_namespace("lens-edit"),
+            draft=True,
+        )
+        for name in ("marker-shared-a", "marker-shared-b")
+    ]
+    with TestClient(app) as client:
+        roles: list[tuple[str, str, list[str]]] = []
+        for cluster in clusters:
+            stored = _store_plan(client, cluster, handoff={"namespace": "lens-edit"})
+            marker = f"lens-admin-handoff-{stored['planHash'][:16]}"
+            _mock_operation_report(monkeypatch, _operation_report(stored))
+            response = client.post(f"/api/cluster/clusters/{cluster.id}/permission-remediation")
+            assert response.status_code == 200, response.text
+            documents = _decoded_script_documents(response.json()["script"])
+            marker_role = next(
+                doc
+                for doc in documents
+                if doc.get("kind") == "Role" and doc["metadata"]["name"].startswith("lens-marker-reader-")
+            )
+            assert marker_role["metadata"]["namespace"] == "lens-edit"
+            marker_rule = next(
+                rule
+                for rule in marker_role["rules"]
+                if rule["resources"] == ["configmaps"] and rule.get("resourceNames")
+            )
+            assert marker_rule["resourceNames"] == [marker]
+            lens_role = next(
+                doc
+                for doc in documents
+                if doc.get("kind") == "Role"
+                and doc["metadata"]["name"] == "lens-namespace-operator"
+                and doc["metadata"]["namespace"] == stored["plan"]["lensNamespace"]
+            )
+            assert not any(
+                rule["resources"] == ["configmaps"] and rule.get("resourceNames") for rule in lens_role["rules"]
+            )
+            roles.append((marker_role["metadata"]["name"], marker, marker_rule["resourceNames"]))
+        assert roles[0][0] != roles[1][0]
+        assert roles[0][0].endswith(clusters[0].id[:8].lower())
+        assert roles[1][0].endswith(clusters[1].id[:8].lower())
+
+
+def test_marker_in_the_lens_namespace_uses_the_lens_operator_role(monkeypatch):
+    async def denied(*_args, **_kwargs):
+        return False
+
+    async def subject(_cluster_id):
+        return {
+            "kind": "ServiceAccount",
+            "name": "lens-edit",
+            "namespace": "lens-edit",
+            "subject": "system:serviceaccount:lens-edit:lens-edit",
+            "source": "self_subject_review",
+            "overrideRequired": False,
+        }
+
+    monkeypatch.setattr(cluster_router, "check_namespace_operator_permissions", denied)
+    monkeypatch.setattr(cluster_router, "detect_kubeconfig_subject", subject)
+    cluster = registry.create_cluster(
+        "marker-same-ns",
+        "",
+        _kubeconfig_with_namespace("lens-same"),
+        draft=True,
+        lens_namespace="lens-same",
+    )
+    with TestClient(app) as client:
+        stored = _store_plan(client, cluster)
+        marker = f"lens-admin-handoff-{stored['planHash'][:16]}"
+        _mock_operation_report(monkeypatch, _operation_report(stored))
+        response = client.post(f"/api/cluster/clusters/{cluster.id}/permission-remediation")
+    assert response.status_code == 200, response.text
+    documents = _decoded_script_documents(response.json()["script"])
+    assert not any(
+        doc.get("kind") == "Role" and doc["metadata"]["name"].startswith("lens-marker-reader-") for doc in documents
+    )
+    lens_role = next(
+        doc
+        for doc in documents
+        if doc.get("kind") == "Role"
+        and doc["metadata"]["name"] == "lens-namespace-operator"
+        and doc["metadata"]["namespace"] == "lens-same"
+    )
+    marker_rule = next(
+        rule for rule in lens_role["rules"] if rule["resources"] == ["configmaps"] and rule.get("resourceNames")
+    )
+    assert marker_rule["resourceNames"] == [marker]
+
+
+@pytest.mark.asyncio
+@pytest.mark.asyncio
+async def test_no_real_admin_operation_adds_the_rbac_only_admin_step(monkeypatch):
+    from types import SimpleNamespace
+
+    cluster = _cluster("no-admin-grant")
+    state = SimpleNamespace(plan=SimpleNamespace(lens_namespace="lens-no-admin"))
+    report = OperationReport(
+        plan_hash="plan-hash",
+        plan_version=1,
+        status="blocked",
+        sufficient=False,
+        checked_at=datetime(2026, 1, 1, tzinfo=UTC),
+        user_operations=[],
+        admin_operations=[],
+        lens_operations=[],
+        blocked_operations=[
+            {
+                "id": "cache.hf-secret",
+                "executor": "user",
+                "userOwnedSecrets": ["hf-token-1"],
+                "missing": [
+                    {
+                        "verb": "create",
+                        "apiGroup": "",
+                        "resource": "secrets",
+                        "scope": "namespace",
+                        "namespace": "lens-no-admin",
+                    }
+                ],
+            }
+        ],
+        missing=[],
+        marker={},
+    )
+
+    async def subject(_cluster_id):
+        return {
+            "kind": "ServiceAccount",
+            "name": "lens-edit",
+            "namespace": "lens-edit",
+            "subject": "system:serviceaccount:lens-edit:lens-edit",
+            "source": "self_subject_review",
+            "overrideRequired": False,
+        }
+
+    monkeypatch.setattr(cluster_router, "detect_kubeconfig_subject", subject)
+    updated = await cluster_router._reclassify_admin_granted_secret_operations(cluster, state, report)
+    assert updated.status == "admin_required"
+    assert updated.blocked_operations == []
+    assert updated.user_operations[0]["id"] == "cache.hf-secret"
+    assert updated.user_operations[0]["awaitingAdmin"] is True
+    assert [entry["id"] for entry in updated.admin_operations] == [cluster_router.LENS_NAMESPACE_RBAC_OPERATION_ID]
+
+
+def test_verified_marker_without_the_grant_blocks_an_awaiting_admin_operation():
+    report = OperationReport(
+        plan_hash="plan-hash",
+        plan_version=1,
+        status="ready",
+        sufficient=True,
+        checked_at=datetime(2026, 1, 1, tzinfo=UTC),
+        user_operations=[
+            {
+                "id": "cache.hf-secret",
+                "executor": "user",
+                "awaitingAdmin": True,
+                "userOwnedSecrets": ["hf-token-1"],
+                "missing": [{"verb": "create", "resource": "secrets", "scope": "namespace", "namespace": "lens-x"}],
+            }
+        ],
+        admin_operations=[],
+        lens_operations=[],
+        blocked_operations=[],
+        missing=[],
+        marker={"verified": True, "status": "complete", "operations": []},
+    )
+    updated = cluster_router._block_awaiting_admin_after_verified_marker(report)
+    assert updated.status == "blocked"
+    assert updated.sufficient is False
+    assert updated.user_operations == []
+    assert updated.blocked_operations[0]["id"] == "cache.hf-secret"
+    assert updated.blocked_operations[0]["blockedReason"] == "admin_grant_missing"
+    with pytest.raises(guard.GuardError) as excinfo:
+        guard.require_operation(report, "cache.hf-secret")
+    assert excinfo.value.code == "operation_blocked"
+    assert "administrator grant" in excinfo.value.message
+
+
+def test_reuse_existing_lens_namespace_rbac_only_handoff_makes_hf_secret_runnable(monkeypatch):
+    lens_namespace = "lens-reuse"
+    cluster = registry.create_cluster(
+        "reuse-rbac-only",
+        "",
+        _kubeconfig_with_namespace(lens_namespace),
+        draft=True,
+        lens_namespace=lens_namespace,
+    )
+    hf_name = f"hf-token-{cluster.id[:8]}"
+
+    class _Runner:
+        def __init__(self) -> None:
+            self.rbac = False
+            self.marker: dict = {}
+
+        async def run(self, argv, *, input=None, **_kwargs):  # noqa: A002
+            cmd = tuple(argv)
+            if cmd[:3] == ("kubectl", "get", "configmap"):
+                if not self.rbac:
+                    return CommandResult(cmd, 1, "", "Error from server (Forbidden): configmaps is forbidden")
+                return CommandResult(cmd, 0, json.dumps({"data": self.marker}), "")
+            username = "system:serviceaccount:lens-edit:lens-edit"
+            if cmd[:3] == ("kubectl", "auth", "whoami"):
+                return CommandResult(cmd, 0, json.dumps({"status": {"userInfo": {"username": username}}}), "")
+            body = json.loads(input or "{}")
+            if body.get("kind") == "SelfSubjectReview":
+                return CommandResult(cmd, 0, json.dumps({"status": {"userInfo": {"username": username}}}), "")
+            answered = []
+            for item in body.get("items", []):
+                attrs = item.get("spec", {}).get("resourceAttributes") or {}
+                allowed = not (
+                    not self.rbac
+                    and attrs.get("namespace") == lens_namespace
+                    and attrs.get("resource") == "secrets"
+                    and attrs.get("name") == hf_name
+                )
+                answered.append(
+                    {
+                        "apiVersion": "authorization.k8s.io/v1",
+                        "kind": "SelfSubjectAccessReview",
+                        "spec": item["spec"],
+                        "status": {"allowed": allowed},
+                    }
+                )
+            return CommandResult(cmd, 0, json.dumps({"apiVersion": "v1", "kind": "List", "items": answered}), "")
+
+    runner = _Runner()
+    monkeypatch.setattr("llm_d_lens.cluster.evaluator._default_runner", lambda _cid: runner)
+    monkeypatch.setattr("llm_d_lens.cluster.evaluator.validate_stored_cluster_egress", lambda _cid: None)
+
+    async def lens_allowed(*_args, **_kwargs):
+        return runner.rbac
+
+    monkeypatch.setattr(cluster_router, "check_namespace_operator_permissions", lens_allowed)
+
+    with TestClient(app) as client:
+        stored = _store_plan(client, cluster)
+        marker_name = f"lens-admin-handoff-{stored['planHash'][:16]}"
+        runner.marker = {
+            "planHash": stored["planHash"],
+            "status": "complete",
+            "operations": "lens-namespace.rbac",
+        }
+
+        pre = client.post(f"/api/cluster/clusters/{cluster.id}/permission-check")
+        assert pre.status_code == 200, pre.text
+        pre_body = pre.json()
+        assert pre_body["status"] == "admin_required"
+        assert pre_body["blockedOperations"] == []
+        awaiting = [entry for entry in pre_body["userOperations"] if entry.get("awaitingAdmin")]
+        assert [entry["id"] for entry in awaiting] == ["cache.hf-secret"]
+        assert [entry["id"] for entry in pre_body["adminOperations"]] == [
+            cluster_router.LENS_NAMESPACE_RBAC_OPERATION_ID
+        ]
+
+        remediation = client.post(f"/api/cluster/clusters/{cluster.id}/permission-remediation")
+        assert remediation.status_code == 200, remediation.text
+        script = remediation.json()["script"]
+        assert "append_done lens-namespace.rbac" in script
+        documents = _decoded_script_documents(script)
+        lens_role = next(
+            doc
+            for doc in documents
+            if doc.get("kind") == "Role"
+            and doc["metadata"]["name"] == "lens-namespace-operator"
+            and doc["metadata"]["namespace"] == lens_namespace
+        )
+        secret_rule = next(
+            rule for rule in lens_role["rules"] if rule["resources"] == ["secrets"] and rule.get("resourceNames")
+        )
+        assert hf_name in secret_rule["resourceNames"]
+        marker_rule = next(
+            rule for rule in lens_role["rules"] if rule["resources"] == ["configmaps"] and rule.get("resourceNames")
+        )
+        assert marker_rule["resourceNames"] == [marker_name]
+
+        runner.rbac = True
+        verified = client.post(f"/api/cluster/clusters/{cluster.id}/admin-handoff/verify")
+        assert verified.status_code == 200, verified.text
+        assert cluster_router.LENS_NAMESPACE_RBAC_OPERATION_ID in verified.json()["adminOperations"]
+        assert execution.operations(cluster.id)[cluster_router.LENS_NAMESPACE_RBAC_OPERATION_ID] == "admin_done"
+
+        post = client.post(f"/api/cluster/clusters/{cluster.id}/permission-check")
+        assert post.status_code == 200, post.text
+        post_body = post.json()
+        assert post_body["status"] == "ready"
+        assert post_body["blockedOperations"] == []
+        assert post_body["adminOperations"] == []
+        assert "cache.hf-secret" in {entry["id"] for entry in post_body["userOperations"]}
+        assert all(not entry.get("awaitingAdmin") for entry in post_body["userOperations"])
+
+
+def test_lens_namespace_is_unique_per_live_cluster_on_the_same_api_server():
+    kubeconfig = _kubeconfig_with_namespace("lens-edit")
+    other_server = kubeconfig.replace("https://10.0.0.9:6443", "https://10.0.0.10:6443")
+
+    with TestClient(app) as client:
+        owner = client.post(
+            "/api/cluster/clusters",
+            data={"name": "namespace-owner", "lensNamespace": "lens-shared"},
+            files={"file": ("kubeconfig.yaml", kubeconfig, "application/yaml")},
+        )
+        assert owner.status_code == 201, owner.text
+
+        conflict = client.post(
+            "/api/cluster/clusters",
+            data={"name": "namespace-claim", "lensNamespace": "lens-shared"},
+            files={"file": ("kubeconfig.yaml", kubeconfig, "application/yaml")},
+        )
+        assert conflict.status_code == 409, conflict.text
+        assert conflict.json()["code"] == "lens_namespace_in_use"
+        assert "namespace-owner" in conflict.json()["detail"]
+
+        different_server = client.post(
+            "/api/cluster/clusters",
+            data={"name": "namespace-other-server", "lensNamespace": "lens-shared"},
+            files={"file": ("kubeconfig.yaml", other_server, "application/yaml")},
+        )
+        assert different_server.status_code == 201, different_server.text
+
+        patched = client.post(
+            "/api/cluster/clusters",
+            data={"name": "namespace-patch", "lensNamespace": "lens-other"},
+            files={"file": ("kubeconfig.yaml", kubeconfig, "application/yaml")},
+        )
+        assert patched.status_code == 201, patched.text
+        cluster_id = patched.json()["cluster"]["id"]
+
+        patch_conflict = client.patch(
+            f"/api/cluster/clusters/{cluster_id}",
+            json={"lensNamespace": "lens-shared"},
+        )
+        assert patch_conflict.status_code == 409, patch_conflict.text
+        assert patch_conflict.json()["code"] == "lens_namespace_in_use"
+
+        plan_conflict = client.put(
+            f"/api/cluster/clusters/{cluster_id}/plan",
+            json=_plan_data(lensNamespace="lens-shared"),
+        )
+        assert plan_conflict.status_code == 409, plan_conflict.text
+        assert plan_conflict.json()["code"] == "lens_namespace_in_use"
+
+        deleted = client.delete(f"/api/cluster/clusters/{owner.json()['cluster']['id']}")
+        assert deleted.status_code == 204, deleted.text
+        reused = client.post(
+            "/api/cluster/clusters",
+            data={"name": "namespace-reused", "lensNamespace": "lens-shared"},
+            files={"file": ("kubeconfig.yaml", kubeconfig, "application/yaml")},
+        )
+        assert reused.status_code == 201, reused.text
 
 
 def test_component_detection_uses_authoritative_marker_results_for_unknown_live_detection(monkeypatch):

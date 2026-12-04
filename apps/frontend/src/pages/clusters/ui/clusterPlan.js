@@ -296,6 +296,18 @@ export function monitoringPlan(config = {}) {
         namespace: firstDefined(
             optionalString(monitoring.namespace),
             optionalString(source.monitoringNamespace),
+            optionalString(source.lensNamespace),
+            optionalString(source.lens_namespace),
+            defaultMonitoringNamespace(source.clusterId),
+        ),
+        grafanaNamespace: firstDefined(
+            optionalString(monitoring.grafanaNamespace),
+            optionalString(monitoring.grafana_namespace),
+            optionalString(source.grafanaNamespace),
+            optionalString(monitoring.namespace),
+            optionalString(source.monitoringNamespace),
+            optionalString(source.lensNamespace),
+            optionalString(source.lens_namespace),
             defaultMonitoringNamespace(source.clusterId),
         ),
         prometheusUrl: optionalString(
@@ -382,7 +394,14 @@ export function buildPlan(config = {}) {
                 secretNamespaceMode: 'create',
             };
         }
-        plan.monitoring = { ...plan.monitoring, namespace: lensNamespace };
+        // The monitoring namespace is independent of the Lens namespace. Only
+        // default it to the Lens namespace when the caller did not choose one.
+        plan.monitoring = {
+            ...plan.monitoring,
+            namespace: optionalString(config.monitoringNamespace)
+                || optionalString(plan.monitoring.namespace)
+                || lensNamespace,
+        };
         if (plan.stack.imagePrepullEnabled || plan.stack.images.length || plan.stack.imagesNamespace) {
             plan.stack = { ...plan.stack, imagesNamespace: lensNamespace };
         }

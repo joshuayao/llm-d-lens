@@ -76,6 +76,7 @@ __all__ = [
     "plan_hash16",
     "plan_hashes",
     "validate_lens_namespace",
+    "validate_monitoring_namespace",
 ]
 
 PLAN_VERSION = 6
@@ -279,6 +280,9 @@ class MonitoringPlan(StrictModel):
     enabled: bool = True
     mode: Literal["managed", "existing"] = "managed"
     namespace: str = MONITORING_NAMESPACE
+    #: Grafana may live in its own namespace (or reuse the platform's Grafana).
+    #: Empty means the monitoring namespace, which is also the field default.
+    grafana_namespace: str | None = Field(default=None, alias="grafanaNamespace")
     prometheus_url: str | None = Field(default=None, alias="prometheusUrl")
     grafana_url: str | None = Field(default=None, alias="grafanaUrl")
     prometheus_node_port: int | None = Field(default=None, alias="prometheusNodePort")
@@ -388,6 +392,26 @@ def validate_lens_namespace(
     allowed = (kubeconfig_namespace or "").strip()
     if namespace in PROTECTED_LENS_NAMESPACES and namespace != allowed:
         raise PlanValidationError(f"{field} must not use a protected cluster namespace")
+    if namespace.startswith(LENS_NAMESPACE_POOL_PREFIX):
+        raise PlanValidationError(f"{field} must not use the reserved {LENS_NAMESPACE_POOL_PREFIX}* pool")
+    return namespace
+
+
+def validate_monitoring_namespace(
+    value: str | None,
+    *,
+    field: str = "monitoringNamespace",
+) -> str:
+    """Validate the monitoring stack namespace.
+
+    A cluster's monitoring namespace is commonly a separate, shared namespace
+    managed by the platform team (for example ``monitoring``). It must be a
+    DNS-1123 label and must not use the reserved ``lens-deploy-*`` pool. Unlike
+    the Lens namespace, protected cluster namespaces are allowed here because
+    Lens may reuse an already-working Prometheus stack discovered there;
+    installation into a protected namespace is refused later by detection.
+    """
+    namespace = _required_name(value, field)
     if namespace.startswith(LENS_NAMESPACE_POOL_PREFIX):
         raise PlanValidationError(f"{field} must not use the reserved {LENS_NAMESPACE_POOL_PREFIX}* pool")
     return namespace
@@ -747,19 +771,28 @@ def normalize_monitoring_plan(
     *,
     cluster_id: str = "",
     lens_namespace: str | None = None,
+    kubeconfig_namespace: str | None = None,
 ) -> MonitoringPlan:
     """Validate and normalize monitoring configuration against URL/NodePort/host rules.
 
-    When ``lens_namespace`` is supplied the monitoring stack is always installed
-    there as a Lens-managed stack; an existing Prometheus is never reused.
+    The monitoring namespace is independent of the Lens namespace. An explicit
+    ``monitoring.namespace`` is preserved (a cluster commonly has a separate,
+    already-running monitoring stack); when omitted it defaults to the Lens
+    namespace. Whether the namespace's existing stack is reused or a Lens-managed
+    stack is installed is decided by component detection at execution time, not
+    by this normalization.
     """
     if monitoring is None:
         namespace = (
-            _required_name(lens_namespace, "monitoring.namespace")
+            validate_lens_namespace(
+                lens_namespace,
+                field="monitoring.namespace",
+                kubeconfig_namespace=kubeconfig_namespace,
+            )
             if lens_namespace is not None
             else default_lens_namespace(cluster_id)
         )
-        return MonitoringPlan(namespace=namespace)
+        return MonitoringPlan(namespace=namespace, grafana_namespace=namespace)
     try:
         parsed = monitoring if isinstance(monitoring, MonitoringPlan) else MonitoringPlan.model_validate(monitoring)
     except ValidationError as exc:
@@ -768,13 +801,30 @@ def normalize_monitoring_plan(
     if parsed.enabled is False:
         raise PlanValidationError("monitoring.enabled must be true")
 
-    if lens_namespace is not None:
-        namespace = _required_name(lens_namespace, "monitoring.namespace")
+    explicit_namespace = (
+        _exact_optional(parsed.namespace, "monitoring.namespace") if "namespace" in parsed.model_fields_set else None
+    )
+    if explicit_namespace is not None:
+        namespace = validate_monitoring_namespace(explicit_namespace, field="monitoring.namespace")
+    elif lens_namespace is not None:
+        namespace = validate_lens_namespace(
+            lens_namespace,
+            field="monitoring.namespace",
+            kubeconfig_namespace=kubeconfig_namespace,
+        )
     else:
         namespace = default_lens_namespace(cluster_id)
-    # The monitoring stack always installs into the lens namespace as a
-    # Lens-managed stack; an existing Prometheus is never reused.
-    mode = "managed"
+    mode = "existing" if parsed.mode == "existing" else "managed"
+    explicit_grafana_namespace = (
+        _exact_optional(parsed.grafana_namespace, "monitoring.grafanaNamespace")
+        if "grafana_namespace" in parsed.model_fields_set
+        else None
+    )
+    grafana_namespace = (
+        validate_monitoring_namespace(explicit_grafana_namespace, field="monitoring.grafanaNamespace")
+        if explicit_grafana_namespace is not None
+        else namespace
+    )
 
     try:
         prometheus_url = validate_monitoring_http_url(parsed.prometheus_url, field="monitoring.prometheusUrl")
@@ -826,6 +876,7 @@ def normalize_monitoring_plan(
     return parsed.model_copy(
         update={
             "namespace": namespace,
+            "grafana_namespace": grafana_namespace,
             "mode": mode,
             "prometheus_url": prometheus_url,
             "grafana_url": grafana_url,
@@ -866,8 +917,13 @@ def normalize_plan(
     )
     storage = _normalize_storage(parsed.storage, cluster_id=cluster_id, lens_namespace=lens_namespace)
     gateway = _normalize_gateway(parsed.gateway, lens_namespace=lens_namespace)
-    monitoring = normalize_monitoring_plan(parsed.monitoring, cluster_id=cluster_id, lens_namespace=lens_namespace)
-    if monitoring.mode == "managed" and gateway.port is not None:
+    monitoring = normalize_monitoring_plan(
+        parsed.monitoring,
+        cluster_id=cluster_id,
+        lens_namespace=lens_namespace,
+        kubeconfig_namespace=kubeconfig_namespace,
+    )
+    if monitoring.enabled and gateway.port is not None:
         if monitoring.prometheus_node_port == gateway.port:
             raise PlanValidationError("monitoring.prometheusNodePort must not collide with gateway.port")
         if monitoring.grafana_node_port == gateway.port:
@@ -942,6 +998,10 @@ def effective_namespaces(plan: ProvisioningPlan) -> dict[str, str]:
         entries["hf_secret"] = plan.hf_token_secret.secret_namespace
     if plan.stack.images_namespace:
         entries["images"] = plan.stack.images_namespace
+    if plan.monitoring.enabled and plan.monitoring.namespace:
+        entries["monitoring"] = plan.monitoring.namespace
+    if plan.monitoring.enabled and plan.monitoring.grafana_namespace:
+        entries["grafana"] = plan.monitoring.grafana_namespace
     if plan.model_cache.enabled:
         # Model-cache Jobs run in the storage volume's namespace
         # (``model_cache/jobs.py::_pvc_namespace``).

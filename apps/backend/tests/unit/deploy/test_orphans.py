@@ -75,6 +75,82 @@ async def test_scan_excludes_engine_namespaces(monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_scan_without_cluster_wide_namespace_list_uses_known_pool_names(monkeypatch):
+    cluster = _cluster()
+    cluster.list_namespaces = False
+    monkeypatch.setattr(orphans, "scoped_runner", lambda _cid: cluster)
+
+    result = await orphans.scan_orphan_namespaces(CLUSTER, store=_Store(["lens-deploy-01"]))
+
+    assert [orphan.name for orphan in result] == ["lens-deploy-02", "lens-deploy-05"]
+
+
+@pytest.mark.asyncio
+async def test_scan_skips_cached_pending_and_missing_pool_namespaces(monkeypatch):
+    from llm_d_lens.deploy.contracts import DeploymentPoolNamespace, PoolNamespaceState
+
+    cluster = _cluster()
+    cluster.list_namespaces = False
+    cluster.add("lens-deploy-19", _object("Deployment", "pending-authorization"))
+    cluster.add("lens-deploy-25", _object("Deployment", "cached-missing"))
+    pool._dao().save(
+        DeploymentPoolNamespace(
+            cluster_id=CLUSTER,
+            namespace="lens-deploy-19",
+            number=19,
+            state=PoolNamespaceState.PENDING_AUTHORIZATION,
+            exists=True,
+        )
+    )
+    pool._dao().save(
+        DeploymentPoolNamespace(
+            cluster_id=CLUSTER,
+            namespace="lens-deploy-25",
+            number=25,
+            state=PoolNamespaceState.AVAILABLE,
+            exists=False,
+        )
+    )
+    monkeypatch.setattr(orphans, "scoped_runner", lambda _cid: cluster)
+
+    result = await orphans.scan_orphan_namespaces(CLUSTER, store=_Store(["lens-deploy-01"]))
+
+    assert [orphan.name for orphan in result] == ["lens-deploy-02", "lens-deploy-05"]
+
+
+@pytest.mark.asyncio
+async def test_scan_skips_one_unauthorized_pool_namespace_when_others_are_readable(monkeypatch):
+    cluster = FakeCluster(admin=False, accessible={"lens-deploy-02"}, list_namespaces=False)
+    cluster.add("lens-deploy-02", _object("Deployment", "orphan"))
+    cluster.add("lens-deploy-05", _object("Deployment", "unreadable"))
+    monkeypatch.setattr(orphans, "scoped_runner", lambda _cid: cluster)
+
+    result = await orphans.scan_orphan_namespaces(CLUSTER, store=_Store([]))
+
+    assert [orphan.name for orphan in result] == ["lens-deploy-02"]
+
+
+@pytest.mark.asyncio
+async def test_scan_reports_generic_namespace_errors_not_permission_denied(monkeypatch):
+    cluster = _cluster()
+    cluster.list_namespaces = False
+    monkeypatch.setattr(orphans, "scoped_runner", lambda _cid: cluster)
+    real_read_lease = pool.read_lease
+
+    async def flaky_read_lease(runner, namespace):
+        if namespace == "lens-deploy-05":
+            raise pool.NamespacePoolError("lease read timed out")
+        return await real_read_lease(runner, namespace)
+
+    monkeypatch.setattr(pool, "read_lease", flaky_read_lease)
+
+    with pytest.raises(orphans.OrphanCleanupError) as exc:
+        await orphans.scan_orphan_namespaces(CLUSTER, store=_Store([]))
+    assert not isinstance(exc.value, orphans.OrphanScanPermissionDeniedError)
+    assert "timed out" in str(exc.value)
+
+
+@pytest.mark.asyncio
 async def test_scan_surfaces_403_and_401(monkeypatch):
     from llm_d_lens.deploy.capabilities import DeploymentClusterAuthError
 

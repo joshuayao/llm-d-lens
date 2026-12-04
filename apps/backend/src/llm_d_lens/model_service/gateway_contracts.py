@@ -167,7 +167,9 @@ class GatewayStatusCluster(StrictModel):
     gateway_ready: bool | None = Field(default=None, alias="gatewayReady")
     #: Whether the Gateway's data-plane Deployment has a ready replica. ``False``
     #: while it is installed but scaled to zero (the "Stop" action), which the
-    #: Gateway resource's ``Programmed`` condition does not report.
+    #: Gateway resource's ``Programmed`` condition does not report. Non-Admin
+    #: identities that cannot read the controller namespace see the Gateway's
+    #: ``Programmed``/``Accepted`` readiness instead.
     gateway_running: bool | None = Field(default=None, alias="gatewayRunning")
     #: The Gateway's published address (node IP / LoadBalancer hostname), when assigned.
     gateway_address: str | None = Field(default=None, alias="gatewayAddress")

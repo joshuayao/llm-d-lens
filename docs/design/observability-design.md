@@ -42,11 +42,21 @@ The MVP does not include:
 The design follows the current behavior of the script on the llm-d `main` branch:
 
 - The standalone monitor service's default namespace is `llm-d-monitoring`.
-  For a cluster registered through the Lens create-cluster wizard, the managed
-  monitoring stack is installed in that cluster's unified lens namespace
-  (`lens_namespace`, default `lens-system-<short id>`), together with the
-  accelerator exporters; it is Lens-owned and does not reuse a foreign
-  Prometheus.
+  A cluster registered through the Lens create-cluster wizard chooses a
+  monitoring namespace (`monitoring.namespace`, defaulting to the unified Lens
+  namespace) and a Grafana namespace (`monitoring.grafanaNamespace`, defaulting
+  to the monitoring namespace). Detection reuses a healthy existing
+  Prometheus/Grafana there (`skipped-existing`) and labels Lens monitors and
+  dashboard ConfigMaps for the existing selectors/sidecar; otherwise Lens
+  installs the managed stack and records namespace ownership. Lens dashboard
+  ConfigMaps are placed in the dashboard sidecar's `NAMESPACE` with its
+  `LABEL`/`LABEL_VALUE` and `FOLDER_ANNOTATION` (the datasource sidecar is
+  ignored), and carry per-cluster ownership labels for deletion, so they are
+  removed even when both Prometheus and Grafana are reused; a reused Grafana
+  without a sidecar is left untouched and reported as non-blocking. Reused
+  stacks are never deleted. Accelerator exporters install in the Lens namespace.
+  Grafana links and datasources use Services discovered by operator labels and
+  named ports, never the headless operator Service.
 - The Helm release is fixed as `llmd`.
 - The installed chart is `prometheus-community/kube-prometheus-stack`.
 - Central mode is used by default, and Prometheus discovers ServiceMonitor, PodMonitor, and PrometheusRule across namespaces.

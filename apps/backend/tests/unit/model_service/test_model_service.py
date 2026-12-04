@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import random
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
 from fastapi.testclient import TestClient
@@ -1467,6 +1468,11 @@ def test_model_service_connection_uses_discovered_node_address_and_port(monkeypa
         )
 
     monkeypatch.setattr(router_module._gateway_ops, "status", fake_status)
+    monkeypatch.setattr(
+        router_module._gateway_ops,
+        "_probe_gateway_http",
+        AsyncMock(return_value=(True, 200)),
+    )
     monkeypatch.delenv("LENS_MODEL_GATEWAY_PUBLIC_URL", raising=False)
     monkeypatch.delenv("LENS_PUBLIC_HOST", raising=False)
 
@@ -1545,6 +1551,11 @@ def test_model_service_connection_uses_public_url_with_discovered_port(monkeypat
         )
 
     monkeypatch.setattr(router_module._gateway_ops, "status", fake_status)
+    monkeypatch.setattr(
+        router_module._gateway_ops,
+        "_probe_gateway_http",
+        AsyncMock(return_value=(True, 200)),
+    )
     monkeypatch.delenv("LENS_MODEL_GATEWAY_PUBLIC_URL", raising=False)
     monkeypatch.delenv("LENS_PUBLIC_HOST", raising=False)
 
@@ -1586,6 +1597,11 @@ def test_model_service_connection_handles_malformed_ipv6_public_url_without_500(
         )
 
     monkeypatch.setattr(router_module._gateway_ops, "status", fake_status)
+    monkeypatch.setattr(
+        router_module._gateway_ops,
+        "_probe_gateway_http",
+        AsyncMock(return_value=(True, 200)),
+    )
     monkeypatch.delenv("LENS_MODEL_GATEWAY_PUBLIC_URL", raising=False)
     monkeypatch.delenv("LENS_PUBLIC_HOST", raising=False)
 
@@ -3050,3 +3066,213 @@ def test_ext_authz_delegated_token_expires_during_single_flight(monkeypatch):
     monkeypatch.setattr(service.groups, "load_authz_snapshot", expiring_load)
     with pytest.raises(ModelServiceUnauthorizedError):
         service.authorize_request(AuthorizeRequest(token=delegated, model="sf-model"), cluster_id=cluster)
+
+
+def test_model_service_connection_ready_requires_a_reachable_gateway(monkeypatch):
+    import asyncio
+
+    from llm_d_lens.model_service import router as router_module
+    from llm_d_lens.model_service.gateway_contracts import GatewayStatus, GatewayStatusCluster
+
+    async def fake_status():
+        return GatewayStatus(
+            clusters=[
+                GatewayStatusCluster(
+                    cluster_id="sprocean-min",
+                    cluster_name="sprocean-min",
+                    gateway_provider="envoy-ai-gateway",
+                    gateway_name="lens-inference-gateway",
+                    gateway_address=None,
+                    gateway_node_address="10.239.11.206",
+                    gateway_port=31871,
+                    gateway_ready=True,
+                    reconcile_status="synced",
+                    access_mode="non_admin",
+                )
+            ]
+        )
+
+    monkeypatch.setattr(router_module._gateway_ops, "status", fake_status)
+    monkeypatch.setattr(
+        router_module._gateway_ops,
+        "_probe_gateway_http",
+        AsyncMock(return_value=(False, None)),
+    )
+    monkeypatch.delenv("LENS_MODEL_GATEWAY_PUBLIC_URL", raising=False)
+    monkeypatch.delenv("LENS_PUBLIC_HOST", raising=False)
+
+    conn = asyncio.run(router_module.model_service_connection(_fake_request(_cluster_principal("sprocean-min"))))
+    entry = conn["clusters"][0]
+    assert entry["baseUrl"] == "http://10.239.11.206:31871/v1"
+    assert entry["ready"] is False
+
+
+def test_model_service_connection_skips_probe_when_gateway_not_ready(monkeypatch):
+    import asyncio
+
+    from llm_d_lens.model_service import router as router_module
+    from llm_d_lens.model_service.gateway_contracts import GatewayStatus, GatewayStatusCluster
+
+    async def fake_status():
+        return GatewayStatus(
+            clusters=[
+                GatewayStatusCluster(
+                    cluster_id="stopped",
+                    cluster_name="Stopped",
+                    gateway_provider="envoy-ai-gateway",
+                    gateway_name="lens-inference-gateway",
+                    gateway_address=None,
+                    gateway_node_address="10.239.11.206",
+                    gateway_port=31871,
+                    gateway_ready=False,
+                    reconcile_status="synced",
+                    access_mode="non_admin",
+                )
+            ]
+        )
+
+    probe = AsyncMock(side_effect=AssertionError("unready cluster must not be probed"))
+    monkeypatch.setattr(router_module._gateway_ops, "status", fake_status)
+    monkeypatch.setattr(router_module._gateway_ops, "_probe_gateway_http", probe)
+    monkeypatch.delenv("LENS_MODEL_GATEWAY_PUBLIC_URL", raising=False)
+    monkeypatch.delenv("LENS_PUBLIC_HOST", raising=False)
+
+    conn = asyncio.run(router_module.model_service_connection(_fake_request(_cluster_principal("stopped"))))
+    entry = conn["clusters"][0]
+    assert entry["baseUrl"] == "http://10.239.11.206:31871/v1"
+    assert entry["ready"] is False
+    probe.assert_not_awaited()
+
+
+def test_model_service_connection_probes_clusters_concurrently(monkeypatch):
+    import asyncio
+
+    from llm_d_lens.model_service import router as router_module
+    from llm_d_lens.model_service.gateway_contracts import GatewayStatus, GatewayStatusCluster
+
+    async def fake_status():
+        return GatewayStatus(
+            clusters=[
+                GatewayStatusCluster(
+                    cluster_id=cluster_id,
+                    cluster_name=cluster_id,
+                    gateway_provider="envoy-ai-gateway",
+                    gateway_name="lens-inference-gateway",
+                    gateway_address=None,
+                    gateway_node_address=f"10.239.11.{index}",
+                    gateway_port=31871,
+                    gateway_ready=True,
+                    reconcile_status="synced",
+                    access_mode="non_admin",
+                )
+                for index, cluster_id in enumerate(("cluster-a", "cluster-b"), start=1)
+            ]
+        )
+
+    started = 0
+    both_started = asyncio.Event()
+
+    async def probe(_url, **_kwargs):
+        nonlocal started
+        started += 1
+        if started == 2:
+            both_started.set()
+        await asyncio.wait_for(both_started.wait(), timeout=1)
+        return (True, 200)
+
+    monkeypatch.setattr(router_module._gateway_ops, "status", fake_status)
+    monkeypatch.setattr(router_module._gateway_ops, "_probe_gateway_http", probe)
+    monkeypatch.delenv("LENS_MODEL_GATEWAY_PUBLIC_URL", raising=False)
+    monkeypatch.delenv("LENS_PUBLIC_HOST", raising=False)
+
+    principal = _cluster_principal("cluster-a")
+    monkeypatch.setattr(router_module, "visible_cluster_ids", lambda _principal: None)
+    conn = asyncio.run(router_module.model_service_connection(_fake_request(principal)))
+    assert [entry["clusterId"] for entry in conn["clusters"]] == ["cluster-a", "cluster-b"]
+    assert all(entry["ready"] is True for entry in conn["clusters"])
+
+
+def test_model_service_connection_not_ready_without_a_known_serving_port(monkeypatch):
+    import asyncio
+
+    from llm_d_lens.model_service import router as router_module
+    from llm_d_lens.model_service.gateway_contracts import GatewayStatus, GatewayStatusCluster
+
+    async def fake_status():
+        return GatewayStatus(
+            clusters=[
+                GatewayStatusCluster(
+                    cluster_id="pre-handoff",
+                    cluster_name="Pre-handoff",
+                    gateway_provider="envoy-ai-gateway",
+                    gateway_name="lens-inference-gateway",
+                    gateway_address="10.112.228.229",
+                    gateway_node_address=None,
+                    gateway_port=None,
+                    gateway_public_url=None,
+                    gateway_ready=True,
+                    reconcile_status="synced",
+                    access_mode="non_admin",
+                )
+            ]
+        )
+
+    kubeconfig = "apiVersion: v1\nkind: Config\nclusters: [{name: c, cluster: {server: https://10.112.228.229:6443}}]\n"
+    from llm_d_lens.model_service import gateway_ops as gateway_ops_module
+
+    monkeypatch.setattr(gateway_ops_module, "read_kubeconfig", lambda _cid: kubeconfig)
+    probe = AsyncMock(side_effect=AssertionError("portless address must not be probed as ready"))
+    monkeypatch.setattr(router_module._gateway_ops, "status", fake_status)
+    monkeypatch.setattr(router_module._gateway_ops, "_probe_gateway_http", probe)
+    monkeypatch.delenv("LENS_MODEL_GATEWAY_PUBLIC_URL", raising=False)
+    monkeypatch.delenv("LENS_PUBLIC_HOST", raising=False)
+
+    conn = asyncio.run(router_module.model_service_connection(_fake_request(_cluster_principal("pre-handoff"))))
+    entry = conn["clusters"][0]
+    assert entry["baseUrl"] == ""
+    assert entry["ready"] is False
+    assert entry["port"] is None
+    probe.assert_not_awaited()
+
+
+def test_model_service_connection_drops_the_api_server_host_candidate(monkeypatch):
+    import asyncio
+
+    from llm_d_lens.model_service import gateway_ops as gateway_ops_module
+    from llm_d_lens.model_service import router as router_module
+    from llm_d_lens.model_service.gateway_contracts import GatewayStatus, GatewayStatusCluster
+
+    async def fake_status():
+        return GatewayStatus(
+            clusters=[
+                GatewayStatusCluster(
+                    cluster_id="api-host",
+                    cluster_name="API host",
+                    gateway_provider="envoy-ai-gateway",
+                    gateway_name="lens-inference-gateway",
+                    gateway_address="10.112.228.229",
+                    gateway_node_address=None,
+                    gateway_port=32317,
+                    gateway_public_url=None,
+                    gateway_ready=True,
+                    reconcile_status="synced",
+                    access_mode="non_admin",
+                )
+            ]
+        )
+
+    kubeconfig = "apiVersion: v1\nkind: Config\nclusters: [{name: c, cluster: {server: https://10.112.228.229:6443}}]\n"
+    monkeypatch.setattr(gateway_ops_module, "read_kubeconfig", lambda _cid: kubeconfig)
+    monkeypatch.setattr(router_module._gateway_ops, "status", fake_status)
+    monkeypatch.setattr(
+        router_module._gateway_ops,
+        "_probe_gateway_http",
+        AsyncMock(return_value=(True, 200)),
+    )
+    monkeypatch.delenv("LENS_MODEL_GATEWAY_PUBLIC_URL", raising=False)
+    monkeypatch.delenv("LENS_PUBLIC_HOST", raising=False)
+
+    conn = asyncio.run(router_module.model_service_connection(_fake_request(_cluster_principal("api-host"))))
+    entry = conn["clusters"][0]
+    assert entry["baseUrl"] == ""
+    assert entry["ready"] is False

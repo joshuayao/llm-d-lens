@@ -56,6 +56,9 @@ kubeconfig 自身命名空间；也不能使用保留的 `lens-deploy-` 池前�
 会返回 `409 lens_namespace_immutable`，API 会报告 `lensNamespaceImmutable`。在向导
 中，不可变后步骤 1 字段会被禁用并显示说明；后续步骤以只读方式展示命名空间，但 HF
 token 步骤在引用已有外部 Secret 时会显示该 Secret 的显式命名空间。
+同一 Kubernetes API 服务器上的两个存活集群不能共享 Lens 命名空间：Lens 返回
+`409 lens_namespace_in_use` 并指出另一个集群。删除该集群后命名空间可重新使用；不同
+API 服务器可以使用相同名称。
 
 部署不会自行创建命名空间。配置部署时，Lens 会从集群的部署命名空间池
 （`lens-deploy-01` … `lens-deploy-NN`）中锁定一个命名空间；参见
@@ -68,18 +71,30 @@ token 步骤在引用已有外部 Secret 时会显示该 Secret 的显式命名�
 
 在 **llm-d stack** 步骤中，你可以按需使用自定义 OCI 容器镜像引用（需包含 `:tag` 或 `@sha256:` 摘要）覆盖 **vLLM image**（`vllmImage`）。留空时，默认镜像来自所选硬件配置文件（`runtime_image`）。镜像预拉取（包括直接管理员执行与编排平台管理员脚本）以及模型部署都会使用该集群镜像，其中单次部署的显式覆盖优先级最高，其次是集群 `vllmImage`，最后是硬件配置文件默认值。
 
-同样在 **llm-d stack** 步骤中，**Monitoring（监控）** 为必填配置，且由 Lens 托管：
+同样在 **llm-d stack** 步骤中，**Monitoring（监控）** 为必填配置：
 
-- Lens 在集群的 Lens 命名空间中安装 `kube-prometheus-stack`（Prometheus、Grafana、
-  `kube-state-metrics`、`node-exporter`、Alertmanager 和 Monitoring CRDs）、
-  `llm-d` Grafana 仪表盘、集群级 `llm-d-prism-metrics-reader` RBAC，并协同安装
-  所选加速器 exporter（由硬件 profile 驱动，例如 NVIDIA DCGM Exporter 或 Intel XPU
-  Manager）。
+- **监控命名空间**（`monitoring.namespace`）用于 Prometheus，默认等于 Lens 命名空间；
+  **Grafana 命名空间**（`monitoring.grafanaNamespace`）默认等于监控命名空间。两者均可编辑，
+  因为集群通常已有平台团队维护的 `monitoring` 栈或独立命名空间中的 Grafana。在用户编辑前
+  它们跟随父命名空间变化；计划开始执行后变为只读，此时修改会返回
+  `409 monitoring_namespace_immutable` 或 `409 grafana_namespace_immutable`。
+- Lens 会在所选命名空间中检测健康的既有 Prometheus（Prometheus CR，或就绪的
+  StatefulSet/Deployment 且查询 Service 可达）与 Grafana（就绪的 Deployment 与 Service，
+  包括其 dashboard sidecar 的标签/命名空间），并直接复用，不安装也不删除。Lens 会按既有
+  Prometheus 的 selector 标签（例如 `release=monitoring`）标注自己的 ServiceMonitor/PodMonitor，
+  dashboard ConfigMap 会按 sidecar 的命名空间、标签（`LABEL`/`LABEL_VALUE`）和 folder 注解投递。
+  若复用的 Grafana 没有可发现的 dashboard sidecar，Lens 不修改它；Review 会以非阻塞方式提示
+  dashboard 无法自动注入，链接仍可用。只使用 dashboard sidecar（忽略 datasource sidecar）。
+  即使 Prometheus 与 Grafana 都被复用，带 Lens 标签的 dashboard 也会随删除集群移除。
+- 若不存在，Lens 会安装托管的 `kube-prometheus-stack`（Prometheus；当二者共用命名空间时
+  也包含 Grafana；`kube-state-metrics`、`node-exporter`、Alertmanager 和 Monitoring CRDs），
+  按需创建命名空间并记录创建来源。若复用 Prometheus 但 Grafana 缺失，Lens 会使用同一固定 chart
+  仅启用 Grafana 子 chart 安装 `monitoring.grafana`，并连接发现的 Prometheus Service。
+  复用的栈永远不会被删除；Lens 创建的资源与命名空间会在删除集群时按选项清理。
+- 加速器 exporter（由硬件 profile 驱动，例如 NVIDIA DCGM Exporter 或 Intel XPU Manager）
+  安装在 Lens 命名空间，并按所选 Prometheus 标注。
 - 可配置可选的 Prometheus 与 Grafana NodePort（`30000`–`32767`）以及可选的
-  Monitoring 主机/IP。管理员设置完成后 Lens 会自动发现并持久化端点，因此创建向导
-  不再提供外部 Prometheus 模式。
-- Lens 命名空间中已存在且健康的监控栈会被复用；其他命名空间中的外部 Prometheus
-  不会被复用。已存在的 Prometheus Operator CRD 可以复用。
+  Monitoring 主机/IP。管理员设置完成后 Lens 会自动发现并持久化端点。
 - 安装前会执行**组件检测**：版本符合要求且健康的组件会跳过并记录其命名空间与版本；
   版本不一致或组件不健康会阻止注册并显示可操作的错误；Lens 无法检查的组件会交给
   管理员脚本重新检测。
@@ -94,6 +109,12 @@ edit kubeconfig 并拆分为：
 - **Blocked operations**：缺少所需 kubeconfig 权限的用户自有 secret 操作或
   Lens operation。请授予所需访问权限或调整计划后重新检查；这些操作绝不交给
   编排平台管理员。
+
+权限检查、管理员脚本、marker 验证、执行门控和完成阶段共用同一套 satisfaction
+模型。operation 由执行 ledger、已验证的管理员 marker 或实时组件检测证明完成；
+否则它是 Lens 本地、等待用户、等待管理员或阻塞状态。用户自有 Secret 操作（例如
+HF token）永远不能由管理员 marker 满足：只有 ledger 能证明你写入了它，marker 最多
+让它在授权存在且你执行该操作前保持等待管理员状态。
 
 在 **Model Cache** 步骤中保存新的 Hugging Face token 时，Lens 会将其加密并
 临时存储在 draft 中，绝不会写入 provisioning plan 或编排平台管理员移交脚本，也不会以
@@ -134,6 +155,19 @@ orchestration administrator operation 及其 readiness 检查通过后，脚本�
 健康状态（无需手动输入端口），并在完成后获取 execution token。在此之前
 user operations 保持禁用。如果 marker 缺失、部分、过期或不可读，Lens 会说明剩余
 orchestration administrator operations，不会启动 user run。
+
+当 Lens 命名空间中的用户自有 Secret 被重新分类为等待管理员，且没有其他管理员
+operation 时（例如重新注册并复用已有命名空间，但新集群的 `hf-token-<cluster>` Secret
+需要授权），Lens 会加入管理员步骤 **Grant Lens namespace permissions**
+（`lens-namespace.rbac`）。其脚本可能只包含 `lens-namespace-operator` Role/RoleBinding 和
+完成 marker。脚本运行前，该 Secret 会在你的 operations 中显示为等待管理员
+（`awaitingAdmin`），而不是阻塞项。若 marker 已验证但授权仍缺失，Lens 会阻塞该 operation
+并要求重新生成并运行最新脚本。
+
+marker 由编辑身份读取。当 marker 位于 Lens 命名空间时，`lens-namespace-operator` 包含仅针对
+当前 `lens-admin-handoff-<plan hash>` ConfigMap 的 `get` 名称限定规则；否则 Lens 会在 marker
+命名空间创建按集群命名的 `lens-marker-reader-<cluster>` Role。集群删除使用
+`lens-cleanup-marker-reader-<cluster>` 获得同样保证。
 
 对于部分权限 kubeconfig，当任何 operation 缺少权限（或需要集群级通配符检查）时，Lens 会自动将其未完成的上游依赖（不包括用户自有 secret 和 Lens 侧验证步骤）提升到编排平台管理员脚本中，确保前置条件按顺序清晰执行。
 
@@ -286,8 +320,14 @@ Lens RBAC/标记/Lease，以及就绪存储卷的 Bound satellite PVC）不计�
 
 创建集群前，Lens 会按组件特征跨命名空间查找。版本符合要求且健康的组件会跳过，
 并记录其命名空间与版本。版本不一致或组件不健康会阻止注册，并在消息中列出现有版本
-与要求版本；Lens 永远不会升级已有组件。Lens 无法检查的组件会交给管理员脚本，
-由脚本先检测、仅在组件缺失时安装，并在完成标记中记录每个结果。
+与要求版本；Lens 永远不会升级已有组件。
+
+`edit` kubeconfig 只需要在自身 Lens 命名空间中的命名空间级读取权限，不需要集群级
+list，也不读取 Secret。因此命名空间、IPP、Prometheus/Grafana、共享 Gateway 和
+inotify DaemonSet 可以在没有管理员的情况下检测并复用。身份无法列出的集群级组件会
+报告为 unknown；管理员脚本先检测，仅在缺失时安装，从而复用已有安装而不是重复安装。
+复用的 Gateway 必须具有期望的 GatewayClass 且同时为 `Accepted` 和 `Programmed`；
+类别错误或未就绪的 Gateway 会重新应用，而不是直接采用。
 
 ## 删除集群注册
 
@@ -297,6 +337,7 @@ Lens RBAC/标记/Lease，以及就绪存储卷的 Bound satellite PVC）不计�
    同时删除 Lens 命名空间或 CRD 时会收到警告，因为这些部署会停止工作。
 3. 查看预览：选项 1 会清理的部署与命名空间、选项 2 会删除的 Lens 命名空间、
    Lens 会删除与保留的 CRD（附原因），以及会失去该集群 provider 的模型服务。
+   从未启动过的 draft 只会提示删除记录；已启动的 draft 走正常清理流程。
 4. 点击 **Delete（删除）**。
    - 如果当前 kubeconfig 有权限删除所有选中资源，Lens 会直接清理这些资源并移除注册记录。
    - 如果命名空间级的 `edit` kubeconfig 无法删除集群级或跨命名空间资源（或集群不可达），弹窗会切换为 **Orchestration administrator cleanup required（需要编排平台管理员清理）**（离线时显示 **Cluster unreachable（集群不可达）**）。
@@ -313,6 +354,13 @@ filter-config Secret 仅在无归属时删除。对于仍在注册过程中的�
 存储卷会连同其 PVC 和 PV 一起删除，而 NFS 或 hostPath 上的模型文件会保留。已完成
 注册且仍存在存储卷的集群必须先删除这些卷才能删除（`409 cluster_has_storage_volumes`）。
 部署不会阻止删除：勾选**清理部署资源**时 Lens 会清理它们，否则保留运行并给出警告。
+
+选项 2 删除 Lens 命名空间时，Lens 会先卸载自己安装在该命名空间中的 Helm release
+（它们带有 `lens.llm-d.ai/managed-by=lens`），并且只卸载能证明由 Lens 安装的
+release；没有该标签的复用 release 会保留。仅 CRD 的 chart 不会在此步骤卸载——CRD
+只由选项 3 删除。Lens 还会删除自己的集群级残留，例如按命名空间的 metrics-reader
+ClusterRoleBinding。移交与清理 marker ConfigMap 会在每条删除路径上尽力删除；如果
+kubeconfig 无法删除，预览会将其列为需管理员处理的遗留项。
 
 ## 看不到集群
 

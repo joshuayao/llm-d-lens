@@ -423,7 +423,14 @@ class ClusterDao(BaseDao):
     def mark_execution_operation(self, cluster_id: str, token: str, operation_id: str, status: str) -> bool:
         """Record ``status`` for one operation of the run owned by ``token``."""
 
-        if not token or status not in {"user_done", "admin_done", "lens_done", "failed_permission", "failed"}:
+        if not token or status not in {
+            "user_done",
+            "admin_done",
+            "lens_done",
+            "satisfied_detection",
+            "failed_permission",
+            "failed",
+        }:
             return False
         with self._transaction() as session:
             row = session.get(ClusterRow, cluster_id)
@@ -444,7 +451,7 @@ class ClusterDao(BaseDao):
         if not token or not statuses:
             return False
         if any(
-            status not in {"user_done", "admin_done", "lens_done", "failed_permission", "failed"}
+            status not in {"user_done", "admin_done", "lens_done", "satisfied_detection", "failed_permission", "failed"}
             for status in statuses.values()
         ):
             return False

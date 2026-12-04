@@ -445,6 +445,8 @@ def test_install_argv_wires_prometheus_exporter():
     )
 
     assert "config.service.pipelines.metrics.exporters={intel_xpu_info,prometheus}" in argv
+    assert "--labels" in argv
+    assert "lens.llm-d.ai/managed-by=lens,lens.llm-d.ai/release-owner=lens" in argv
 
 
 def test_observability_link_service_discovery():
@@ -889,6 +891,7 @@ def test_nvidia_render_install_script_managed_vs_existing(tmp_path: Path):
         assert "set -euo pipefail" in script
         assert "umask 077" in script
         assert "trap 'rm -rf -- \"$TMP_DIR\"' EXIT" in script
+        assert "--labels lens.llm-d.ai/managed-by=lens,lens.llm-d.ai/release-owner=lens" in script
         assert "~/.cache/lens/llm-d" not in script
         assert "jq" not in script
         assert "python" not in script
@@ -2240,6 +2243,7 @@ def test_intel_gpu_tolerations_and_schedulability_fail_fast(tmp_path: Path):
     script = provider.render_install_script(namespace="intel-xpumd", access_mode="dra")
     _assert_bash_syntax(script)
     assert "check_cluster_schedulability" in script
+    assert "--labels lens.llm-d.ai/managed-by=lens,lens.llm-d.ai/release-owner=lens" in script
 
     values_block = script.split("LENS_XPUMD_VALUES")[1]
     parsed_vals = yaml.safe_load(values_block.split("\n", 1)[1])
@@ -2395,3 +2399,38 @@ def test_intel_exporter_script_scrapes_from_the_lens_namespace_and_preserves_nod
     assert "kubectl label --overwrite node" not in script
     assert 'current_label="$(kubectl get node' in script
     assert 'if [[ -z "$current_label" ]]' in script
+
+
+def test_dcgm_dashboard_manifest_follows_reused_grafana_placement():
+    from llm_d_lens.monitoring.accelerator.dcgm_dashboard import dashboard_manifest
+    from llm_d_lens.monitoring.service_links import GrafanaDashboardPlacement
+
+    placement = GrafanaDashboardPlacement(
+        namespace="platform-grafana",
+        label="release",
+        label_value="monitoring",
+        folder="Platform",
+        folder_annotation="grafana_folder",
+        labels=placement_labels(),
+    )
+    manifest = dashboard_manifest("monitoring", placement=placement)
+    assert manifest is not None
+    assert manifest["metadata"]["namespace"] == "platform-grafana"
+    assert manifest["metadata"]["labels"]["release"] == "monitoring"
+    assert manifest["metadata"]["annotations"]["grafana_folder"] == "Platform"
+    assert manifest["metadata"]["labels"]["llm-d-prism.io/cluster-id"] == "cluster-1"
+
+    no_sidecar = GrafanaDashboardPlacement(
+        namespace="monitoring", label="release", label_value="monitoring", sidecar=False
+    )
+    assert dashboard_manifest("monitoring", placement=no_sidecar) is None
+
+
+def placement_labels():
+    from llm_d_lens.monitoring.service_links import GrafanaDashboardPlacement
+
+    return GrafanaDashboardPlacement(
+        namespace="platform-grafana",
+        label="release",
+        label_value="monitoring",
+    ).owned_labels("cluster-1")

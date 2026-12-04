@@ -217,7 +217,7 @@ also applies to `/v1/models` and Gateway authorization. Entries include
 
 ### Get gateway connection info
 
-Return the Gateway connection info a client copies into its OpenAI client. Each cluster runs its own Gateway, so the response lists one connection per cluster the caller can access; `LENS_MODEL_GATEWAY_PUBLIC_URL`, when set, is a single override applied to every cluster.
+Return the Gateway connection info a client copies into its OpenAI client. Each cluster runs its own Gateway, so the response lists one connection per cluster the caller can access; `LENS_MODEL_GATEWAY_PUBLIC_URL`, when set, is a single override applied to every cluster. The administrator script discovers the data-plane Service (including one in the Envoy controller namespace), its `http` NodePort, and a node address; with `externalTrafficPolicy=Local` it chooses a node hosting a ready Envoy endpoint. Lens persists the discovered `gatewayPort` and a derived public URL without overwriting a user-configured `gatewayPublicUrl`. `ready` is true only when a known serving endpoint actually answers an HTTP probe: a bare Gateway status address is not probed, and the Kubernetes API-server host is filtered out and never reported as the Gateway.
 
 <Tabs>
   <TabItem value="rest-api" label="REST API">
@@ -1609,9 +1609,15 @@ Gateway serving checks are skipped, and the model does not trigger auto-healing.
 An existing zero-weight InferencePool without Gateway parent status reports
 `healthJson.components.inferencePool: "standby"`. This expected absence of routing
 does not make an otherwise healthy provider unhealthy or trigger Gateway/IPP
-auto-healing. Missing resources, explicit pool rejection, and EPP/model-server
+auto-healing. InferencePool readiness is evaluated per `status.parents` entry:
+one parent with `Accepted=False` or `ResolvedRefs=False` degrades the pool even
+when another parent accepts it. A positive-weight pool with no parent status at
+all (an Envoy Gateway issue, envoyproxy/gateway#9536) is treated as ready only
+when independent signals prove the path — the serving probe is ready, or for
+Envoy AI Gateway the HTTPRoute and model server are ready — with EPP and serving
+not failed. Missing resources, explicit pool rejection, and EPP/model-server
 endpoint failures still report unhealthy; positive-weight pools still require
-Gateway acceptance.
+Gateway acceptance when parent status is present.
 
 <Tabs>
   <TabItem value="rest-api" label="REST API">

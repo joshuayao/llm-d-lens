@@ -422,6 +422,34 @@ test('deleteDeploymentExecution with deleteNamespace=false skips cluster session
     assert.deepEqual(calls, [['/api/v1/deployments/executions/exec-1?delete_namespace=false', 'DELETE']]);
 });
 
+test('deleteDeploymentExecution with deleteNamespace=false still rebinds for a pool namespace', async (t) => {
+    mockSessionStorage(t, {
+        prism_cluster_session_id: 'session-b',
+        prism_cluster_server_id: 'cluster-b',
+    });
+    const calls = [];
+    t.mock.method(globalThis, 'fetch', async (url, options = {}) => {
+        calls.push([url, options.method || 'GET']);
+        if (url === '/api/cluster/session?clusterId=cluster-a') {
+            return Response.json({ sessionId: 'session-a' });
+        }
+        return new Response(null, { status: 204 });
+    });
+
+    await deleteDeploymentExecution('exec-1', {
+        deleteNamespace: false,
+        runId: 'run-1',
+        clusterId: 'cluster-a',
+        namespace: 'lens-deploy-01',
+    });
+
+    assert.deepEqual(calls, [
+        ['/api/cluster/session?clusterId=cluster-a', 'GET'],
+        ['/api/v1/deployments/runs/run-1/cluster-session', 'POST'],
+        ['/api/v1/deployments/executions/exec-1?delete_namespace=false', 'DELETE'],
+    ]);
+});
+
 test('delete with empty sessionStorage acquires session proactively, skips rebind on empty payload, and skips duplicate retry', async (t) => {
     const { store } = mockSessionStorage(t, {});
     const proactiveCalls = [];

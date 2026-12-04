@@ -561,6 +561,14 @@ Select cluster + deployment (already supplies InferencePool + EPP)
   server
 - **Dimension:** Correct model; **Evidence:** Served-name/adapter probe
 
+InferencePool readiness is evaluated per parent: `Accepted`/`ResolvedRefs` are
+read from each `status.parents` entry, and one rejecting parent degrades the pool
+even when another parent accepts it. A routed pool whose controller published no
+parent status (an Envoy Gateway issue, envoyproxy/gateway#9536) is reported as
+unreported and treated ready only when independent signals prove the path — the
+serving probe is ready, or for Envoy AI Gateway the HTTPRoute is ready and the
+model server is ready — provided EPP and serving are not failed.
+
 Disable/delete/update handle desired/observed revisions and draining. Deleting
 one model does not uninstall shared Gateway/IPP.
 
@@ -1151,6 +1159,19 @@ New cluster fields (migration `c1f7a2b9d4e6`):
   registration for retry. Deletion, reconciliation and auto-healing share an
   in-process cluster lock; this is not cross-process database isolation. Legacy
   unsuffixed namespaces and shared controllers are not removed by this cleanup.
+
+Gateway endpoint discovery runs in the administrator script even when the
+Gateway is reused. It finds the data-plane Service through the provider's
+owning-gateway labels (including a Service in the Envoy controller namespace),
+reads the `http` NodePort, and chooses a node address; with
+`externalTrafficPolicy=Local` it only uses a node hosting a ready Envoy endpoint
+(before falling back to a healthy worker and then a ready node). Lens persists
+the discovered `gatewayPort` and a derived public URL, but never overwrites a
+user-configured `gatewayPublicUrl`. The Model services connection indicator is
+ready only when a known serving endpoint actually answers an HTTP probe; a bare
+Gateway status address without a discovered port is not probed, and the
+Kubernetes API-server host is filtered out so it is never reported as the
+Gateway.
 
 #### 4.2 Publish model services and members
 

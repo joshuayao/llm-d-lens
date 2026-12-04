@@ -202,7 +202,7 @@ Lens 为模型服务器 Pod 设置 **120 秒**终止宽限期和 **5 秒** preSt
 
 1. 在部署行中，打开操作菜单并选择**删除部署**。
 2. 在**删除部署**中，查看**执行 ID**、**集群**和**命名空间**。
-3. 确认删除。Lens 只移除该部署的资源，保留池命名空间、其 RBAC 和标记，并立即释放命名空间声明以便复用。
+3. 确认删除。Lens 只移除该部署的资源，保留池命名空间、其 RBAC 和标记，并立即释放命名空间声明以便复用。对于池命名空间，即使请求要求保留命名空间也会执行此清理；该标志只影响非池命名空间。
 4. 在**输入 `<短语>` 以确认**中，输入对话框中显示的确切确认短语。
 5. 点击**删除部署**。
 6. 如果你不想继续，点击**取消**。
@@ -517,7 +517,7 @@ Overview 和 3D 分别展示每个角色的传输及本地 CPU 缓存。Agentic 
 - **非管理员（`edit`）kubeconfig**：如果已声明的命名空间或其命名空间级 RBAC 缺失，Lens 会暂停在**编排平台管理员命名空间初始化**阶段，并生成一份自包含、幂等的 bash 初始化脚本（不包含任何明文密钥）。
   1. 下载或复制该初始化脚本并交由编排平台管理员运行。脚本为命名空间授权：面向检测到的 kubeconfig 身份（或在无法自动检测时使用显式主体覆盖）创建命名空间级 `Role` 与 `RoleBinding`、按命名空间的 EPP `system:auth-delegator` `ClusterRoleBinding`、在配置存储时创建可选的静态 `PersistentVolume` 与绑定的 `PersistentVolumeClaim`，以及非密钥的 `lens-deployment-bootstrap` 标记 `ConfigMap`。RoleBinding 仅在不存在时创建，绝不会覆盖手工添加了额外主体的绑定。
   2. 点击 **Re-check & Deploy** 验证初始化标记与权限。
-  3. 验证通过后，Lens 会将工作负载部署到已声明的命名空间，在配置了 HF token 时从集群 Lens 命名空间复制 `HF_TOKEN`，并启用命名空间级 `ServiceMonitor`/`PodMonitor` 资源。
+  3. 验证通过后，Lens 会将工作负载部署到已声明的命名空间，在配置了 HF token 时从集群 Lens 命名空间复制 `HF_TOKEN`，并启用命名空间级 `ServiceMonitor`/`PodMonitor` 资源。挂载存储卷时，Re-check 会短暂等待刚创建的 satellite PVC 绑定；一旦 PVC 为 Bound，即使无法读取集群级 PV，也不会再为该存储卷产生就绪警告。
 
 没有可用池命名空间时，Lens 必须扩容。如果 kubeconfig 有权创建命名空间，Lens 会新增
 十个；否则页面会显示同样的编排平台管理员交接界面，由脚本处理 `lens-deploy-NN`

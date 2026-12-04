@@ -493,6 +493,13 @@ def test_delete_api_two_phase_admin_handoff_and_marker_verification(monkeypatch)
         assert {op["id"] for op in body["completedOperations"]} == {
             "hf-secret.secret",
             "handoff.marker",
+            "handoff.model_service",
+            "monitoring.dashboards",
+            "monitoring.release.llmd",
+            "monitoring.grafana.release",
+            "ipp.release.lens-ipp",
+            "gateway.release.istiod",
+            f"monitoring.rbac.binding.{monitoring_namespace_hash(cluster.lens_namespace)}",
         }
         assert body["marker"]["status"] == "missing"
         assert body["canVerifyMarker"] is True
@@ -777,11 +784,12 @@ def test_delete_api_managed_monitoring_two_phase_cleanup_and_existing_isolation(
         body = first.json()
         assert body["code"] == "cluster_admin_cleanup_required"
         op_ids = [op["id"] for op in body["operations"]]
-        assert op_ids == [
-            "monitoring.release.llmd",
-            f"monitoring.rbac.binding.{obs_managed_hash}",
-            "gateway.namespace",
-        ]
+        assert "ipp.release.lens-ipp" in op_ids
+        assert "gateway.release.istiod" in op_ids
+        assert "monitoring.release.llmd" in op_ids
+        assert any(op_id.startswith("monitoring.rbac.binding.") for op_id in op_ids)
+        assert op_ids[-1] == "gateway.namespace"
+        assert op_ids.index("monitoring.release.llmd") < op_ids.index("gateway.namespace")
         assert f"kubectl delete clusterrolebinding llm-d-prism-metrics-reader-{obs_managed_hash}" in body["script"]
         assert f"helm uninstall llmd --namespace {managed_cluster.lens_namespace}" in body["script"]
         assert body["script"].index(f"helm uninstall llmd --namespace {managed_cluster.lens_namespace}") < body[
@@ -798,3 +806,140 @@ def test_delete_api_managed_monitoring_two_phase_cleanup_and_existing_isolation(
         second = client.delete(f"/api/cluster/clusters/{managed_cluster.id}?deleteLensNamespace=true")
         assert second.status_code == 204, second.text
         assert registry.get_cluster(managed_cluster.id) is None
+
+
+def test_delete_started_draft_requires_admin_cleanup_not_silent_204(monkeypatch):
+    from llm_d_lens.cluster.plan import normalize_plan
+    from llm_d_lens.db.dao.cluster import ClusterDao
+
+    cluster = _cluster(draft=True)
+    plan = normalize_plan(
+        {
+            "gateway": {
+                "provider": "istio",
+                "namespace": f"lens-gateway-{cluster.id}",
+                "namespaceMode": "create",
+                "name": "lens-inference-gateway",
+            },
+            "accelerators": [],
+            "storage": {"kind": "none"},
+            "hfTokenSecret": {
+                "tokenSource": "create-secret",
+                "secretNamespace": "lens-edit",
+                "secretNamespaceMode": "existing",
+                "secretName": f"hf-token-{cluster.id}",
+            },
+            "modelCache": {"enabled": False},
+            "stack": {"lwsEnabled": False, "crdsEnabled": False, "imagePrepullEnabled": False},
+            "runtime": {"inotifyEnabled": False},
+            "handoff": {"namespace": "lens-edit"},
+            "monitoring": {"mode": "existing", "prometheusUrl": "http://10.0.0.5:9090"},
+        },
+        cluster_id=cluster.id,
+    )
+    ClusterDao().set_provisioning_plan(cluster.id, plan.model_dump(mode="json", by_alias=True))
+    ClusterDao().set_execution_operations(cluster.id, {"gateway.namespace": "admin_done"})
+    monkeypatch.setattr(service, "_has_available_deployments", lambda _cid: False)
+    monkeypatch.setattr(service, "_has_storage_volumes", lambda _cid: False)
+    monkeypatch.setattr(registry, "cluster_kubeconfig_namespace", lambda _cid: "lens-edit")
+
+    async def fake_delete_namespace(namespace, *, cluster_id=None, timeout=None):
+        return CommandResult((), 1, "", "Error from server (Forbidden): namespaces is forbidden")
+
+    async def fake_delete_secret(name, *, namespace, cluster_id=None, timeout=None):
+        return CommandResult((), 0, "", "")
+
+    class _Runner:
+        async def run(self, argv, *, input=None, timeout=None):  # noqa: A002
+            cmd = [str(x) for x in argv]
+            if cmd[:3] == ["kubectl", "get", "namespace"]:
+                return CommandResult(tuple(cmd), 1, "", "Forbidden")
+            if cmd[:3] == ["kubectl", "get", "configmap"]:
+                return CommandResult(tuple(cmd), 1, "", "NotFound")
+            return CommandResult(tuple(cmd), 0, "", "")
+
+    monkeypatch.setattr(kubernetes, "delete_namespace", fake_delete_namespace)
+    monkeypatch.setattr(kubernetes, "delete_secret", fake_delete_secret)
+    _install_stored_runner(monkeypatch, _Runner())
+
+    with TestClient(app) as client:
+        response = client.delete(f"/api/cluster/clusters/{cluster.id}?deleteLensNamespace=true")
+
+    assert response.status_code == 409, response.text
+    body = response.json()
+    assert body["code"] == "cluster_admin_cleanup_required"
+    assert body["script"]
+    assert registry.get_cluster(cluster.id) is not None
+
+
+def test_delete_unexecuted_draft_removes_the_record_directly(monkeypatch):
+    cluster = _cluster(draft=True)
+
+    with TestClient(app) as client:
+        response = client.delete(f"/api/cluster/clusters/{cluster.id}")
+
+    assert response.status_code == 204, response.text
+    assert registry.get_cluster(cluster.id) is None
+
+
+def _never_started_draft_with_monitoring():
+    from llm_d_lens.cluster.plan import normalize_plan
+    from llm_d_lens.db.dao.cluster import ClusterDao
+
+    cluster = _cluster(draft=True)
+    plan = normalize_plan(
+        {
+            "gateway": {
+                "provider": "istio",
+                "namespace": f"lens-gateway-{cluster.id}",
+                "namespaceMode": "create",
+                "name": "lens-inference-gateway",
+            },
+            "accelerators": [],
+            "storage": {"kind": "none"},
+            "hfTokenSecret": {
+                "tokenSource": "create-secret",
+                "secretNamespace": "lens-edit",
+                "secretNamespaceMode": "existing",
+                "secretName": f"hf-token-{cluster.id}",
+            },
+            "modelCache": {"enabled": False},
+            "stack": {"lwsEnabled": False, "crdsEnabled": False, "imagePrepullEnabled": False},
+            "runtime": {"inotifyEnabled": False},
+            "handoff": {"namespace": "lens-edit"},
+            "monitoring": {"mode": "managed", "namespace": cluster.lens_namespace},
+        },
+        cluster_id=cluster.id,
+    )
+    ClusterDao().set_provisioning_plan(cluster.id, plan.model_dump(mode="json", by_alias=True))
+    return cluster
+
+
+def test_never_started_draft_with_monitoring_is_deleted_without_kube_cleanup(monkeypatch):
+    cluster = _never_started_draft_with_monitoring()
+    runner = _CleanupRunner()
+    _install_stored_runner(monkeypatch, runner)
+    monkeypatch.setattr(service, "_has_storage_volumes", lambda _cid: False)
+
+    with TestClient(app) as client:
+        response = client.delete(f"/api/cluster/clusters/{cluster.id}?cleanDeployments=true&deleteLensNamespace=true")
+
+    assert response.status_code == 204, response.text
+    assert registry.get_cluster(cluster.id) is None
+    assert runner.commands == []
+
+
+def test_never_started_draft_unreachable_kubeconfig_is_deleted_without_egress(monkeypatch):
+    cluster = _never_started_draft_with_monitoring()
+
+    def must_not_validate(*_args, **_kwargs):
+        raise AssertionError("never-started draft deletion must not validate egress")
+
+    monkeypatch.setattr(service, "_validate_cleanup_egress", must_not_validate)
+    monkeypatch.setattr(service, "_has_storage_volumes", lambda _cid: False)
+
+    with TestClient(app) as client:
+        response = client.delete(f"/api/cluster/clusters/{cluster.id}?cleanDeployments=true&deleteLensNamespace=true")
+
+    assert response.status_code == 204, response.text
+    assert registry.get_cluster(cluster.id) is None

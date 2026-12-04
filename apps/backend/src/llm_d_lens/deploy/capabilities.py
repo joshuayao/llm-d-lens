@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import hashlib
 import json
@@ -23,6 +24,11 @@ from llm_d_lens.infrastructure.kubernetes import scoped_runner
 from llm_d_lens.infrastructure.process import CommandResult
 
 logger = logging.getLogger(__name__)
+
+#: Verification waits this long for a just-created satellite PVC to bind.
+SATELLITE_BIND_WAIT_SECONDS = 20.0
+#: Delay between satellite PVC binding checks while verifying a bootstrap.
+SATELLITE_BIND_POLL_SECONDS = 1.0
 
 
 def shared_prefix_routing_workload(*, full: bool = False) -> dict:
@@ -1550,12 +1556,29 @@ async def _namespace_exists(cluster_id: str, namespace: str, *, runner: Any) -> 
     return False
 
 
+def _satellite_pvc_binding_pending(status: Mapping[str, Any]) -> bool:
+    """Whether a readable, ordinary PVC is still binding (so waiting can help)."""
+    if not status.get("pvcExists") or status.get("pvcBound"):
+        return False
+    if status.get("pvcPhase") not in (None, "Pending"):
+        return False
+    return not (
+        status.get("pvcForbidden")
+        or status.get("foreign")
+        or status.get("pvNeedsReset")
+        or status.get("pvNeedsClaimClear")
+        or status.get("pvcNeedsRecreate")
+    )
+
+
 async def _resolve_satellite_storage(
     cluster_id: str,
     storage_volume_id: str | None,
     namespace: str,
     *,
     runner: Any,
+    wait_for_bind_seconds: float = 0.0,
+    bind_deadline: float | None = None,
 ) -> dict[str, Any] | None:
     if not storage_volume_id or not storage_volume_id.strip():
         return None
@@ -1582,6 +1605,18 @@ async def _resolve_satellite_storage(
             cluster_id=cluster_id,
             runner=runner,
         )
+        if wait_for_bind_seconds > 0 or bind_deadline is not None:
+            deadline = bind_deadline if bind_deadline is not None else time.monotonic() + wait_for_bind_seconds
+            while _satellite_pvc_binding_pending(status):
+                if time.monotonic() >= deadline:
+                    break
+                await asyncio.sleep(SATELLITE_BIND_POLL_SECONDS)
+                status = await satellite_storage_status(
+                    volume,
+                    namespace=namespace,
+                    cluster_id=cluster_id,
+                    runner=runner,
+                )
     except StorageUnauthorizedError as error:
         raise DeploymentClusterAuthError(
             "Kubernetes cluster rejected kubeconfig credentials (401 Unauthorized)."
@@ -1593,6 +1628,7 @@ async def _resolve_satellite_storage(
             "pvPhase": None,
             "pvcPhase": None,
             "pvcBound": False,
+            "pvcExists": False,
             "pvcNeedsRecreate": False,
             "pvNeedsReset": False,
             "pvExists": False,
@@ -1601,11 +1637,20 @@ async def _resolve_satellite_storage(
             "foreign": False,
             "reason": "Could not inspect the satellite PersistentVolume/PersistentVolumeClaim.",
         }
+    reason = status["reason"]
+    if status.get("pvcBound"):
+        # The PVC already points at the expected satellite volume, so any
+        # cluster-scoped PV read failure (common for an edit identity) says
+        # nothing about deployment readiness.
+        reason = None
+    elif _satellite_pvc_binding_pending(status):
+        reason = f"Satellite PVC {status['pvcName']} in {namespace} is still binding."
     return {
         "volumeId": volume.id,
         "pvcName": status["pvcName"],
         "pvName": status["pvName"],
         "pvcBound": status["pvcBound"],
+        "pvcExists": bool(status.get("pvcExists")),
         "pvPhase": status["pvPhase"],
         "pvcPhase": status["pvcPhase"],
         "pvNeedsReset": status["pvNeedsReset"],
@@ -1613,7 +1658,9 @@ async def _resolve_satellite_storage(
         "pvNeedsClaimClear": status.get("pvNeedsClaimClear", False),
         "pvcNeedsRecreate": status.get("pvcNeedsRecreate", False),
         "pvSpecMatches": status["pvSpecMatches"],
-        "reason": status["reason"],
+        "foreign": bool(status.get("foreign")),
+        "pvcForbidden": bool(status.get("pvcForbidden")),
+        "reason": reason,
         "pvManifest": _satellite_pv_manifest(volume, namespace=namespace),
         "pvcManifest": _satellite_pvc_manifest(volume, namespace=namespace),
     }
@@ -1912,6 +1959,7 @@ async def _check_multi_target_deployment_permissions(
     request: DeploymentPermissionCheckRequest,
     *,
     runner: Any = None,
+    wait_for_satellite_bind: bool = False,
 ) -> dict[str, Any]:
     """Evaluate batched per-namespace SSAR permissions across multiple targets."""
     from llm_d_lens.cluster import registry as cluster_registry
@@ -1957,6 +2005,7 @@ async def _check_multi_target_deployment_permissions(
     )
 
     all_keys: list[tuple[str, ...]] = []
+    bind_deadline = time.monotonic() + SATELLITE_BIND_WAIT_SECONDS if wait_for_satellite_bind else None
     for entry in prepared_specs:
         namespace = entry["namespace"]
         target = entry["target"]
@@ -1973,7 +2022,11 @@ async def _check_multi_target_deployment_permissions(
             }
         )
         satellite_storage = await _resolve_satellite_storage(
-            cluster_id, target.storage_volume_id, namespace, runner=active_runner
+            cluster_id,
+            target.storage_volume_id,
+            namespace,
+            runner=active_runner,
+            bind_deadline=bind_deadline,
         )
         op_specs = _ssar_operation_specs(
             namespace=namespace,
@@ -2109,10 +2162,13 @@ async def check_deployment_permissions(
     request: DeploymentPermissionCheckRequest,
     *,
     runner: Any = None,
+    wait_for_satellite_bind: bool = False,
 ) -> dict[str, Any]:
     """Evaluate per-namespace SSAR permissions for one or more deployment targets."""
     if request.targets:
-        return await _check_multi_target_deployment_permissions(request, runner=runner)
+        return await _check_multi_target_deployment_permissions(
+            request, runner=runner, wait_for_satellite_bind=wait_for_satellite_bind
+        )
 
     from llm_d_lens.cluster import registry as cluster_registry
     from llm_d_lens.cluster.egress import EgressBlockedError, validate_stored_cluster_egress
@@ -2152,7 +2208,11 @@ async def check_deployment_permissions(
         }
     )
     satellite_storage = await _resolve_satellite_storage(
-        cluster_id, request.storage_volume_id, namespace, runner=active_runner
+        cluster_id,
+        request.storage_volume_id,
+        namespace,
+        runner=active_runner,
+        wait_for_bind_seconds=SATELLITE_BIND_WAIT_SECONDS if wait_for_satellite_bind else 0.0,
     )
     op_specs = _ssar_operation_specs(
         namespace=namespace,
@@ -3228,9 +3288,15 @@ def _evaluate_bootstrap_target_verification(
     satellite_ready = not satellite.get("volumeId") or bool(satellite.get("pvcBound"))
     if satellite.get("volumeId") and not satellite_ready:
         reason = str(satellite.get("reason") or "").strip()
-        if not reason:
-            reason = f"Satellite PVC {satellite.get('pvcName')} in {namespace} is not Bound."
-        extra_warnings.append(f"{reason} Re-run the Orchestration administrator bootstrap script to reset and bind it.")
+        if _satellite_pvc_binding_pending(satellite):
+            detail = reason or f"Satellite PVC {satellite.get('pvcName')} in {namespace} is still binding."
+            extra_warnings.append(f"{detail} Re-check in a few seconds.")
+        else:
+            if not reason:
+                reason = f"Satellite PVC {satellite.get('pvcName')} in {namespace} is not Bound."
+            extra_warnings.append(
+                f"{reason} Re-run the Orchestration administrator bootstrap script to reset and bind it."
+            )
     verified = bool(t_report["sufficient"]) and marker_ok and not stale_marker and satellite_ready
     if verified:
         status = "verified"
@@ -3258,7 +3324,7 @@ async def _verify_multi_target_deployment_bootstrap(
             t_expected = top_expected
         expected_by_idx.append(t_expected)
 
-    report = await check_deployment_permissions(request, runner=runner)
+    report = await check_deployment_permissions(request, runner=runner, wait_for_satellite_bind=True)
     target_reports = list(report.get("targets") or ())
     targets_by_key = {t.key.strip(): t for t in targets}
     dep_name_counts = Counter(
@@ -3391,7 +3457,7 @@ async def verify_deployment_bootstrap(
     _single_line_text(request.cluster_id, "cluster_id")
     cleaned_expected = _validate_expected_digest(request.expected_digest)
 
-    report = await check_deployment_permissions(request, runner=runner)
+    report = await check_deployment_permissions(request, runner=runner, wait_for_satellite_bind=True)
     remaining = list(report["adminOperations"])
     verified, status, marker, extra_warnings = _evaluate_bootstrap_target_verification(
         report,

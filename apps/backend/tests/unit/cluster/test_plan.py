@@ -249,7 +249,8 @@ def test_storage_and_hf_always_use_the_lens_namespace():
     assert custom.gateway.namespace == "my-lens"
     assert custom.storage.namespace == "my-lens"
     assert custom.hf_token_secret.secret_namespace == "my-lens"  # noqa: S105 - namespace value, not a credential
-    assert custom.monitoring.namespace == "my-lens"
+    assert custom.monitoring.namespace == "old-monitoring"
+    assert custom.monitoring.grafana_namespace == "old-monitoring"
     assert custom.stack.images_namespace == "my-lens"
 
     for invalid_lens in ("Lens-Edit", "   ", "team-inference\n", "-bad", "a" * 64):
@@ -950,22 +951,26 @@ def test_default_monitoring_namespace_formatting_sanitization_and_bounds():
     assert long_ns == "lens-monitoring-" + ("a" * 46)
 
 
-def test_monitoring_plan_defaults_to_the_lens_namespace_and_managed_mode():
+def test_monitoring_namespace_defaults_to_the_lens_namespace_but_is_independent():
     assert PLAN_VERSION == 6
     assert MONITORING_NAMESPACE == "llm-d-monitoring"
 
-    # Direct model construction keeps its own default, but normalization always
-    # points the managed stack at the lens namespace.
+    # Direct model construction keeps its own default; normalization defaults
+    # the monitoring and Grafana namespaces to the lens namespace when omitted.
     assert MonitoringPlan().namespace == MONITORING_NAMESPACE
     assert normalize_monitoring_plan(None).namespace == "lens-system"
     assert normalize_monitoring_plan(None, cluster_id=CLUSTER_ID).namespace == LENS_NAMESPACE
     assert normalize_monitoring_plan(None, cluster_id=CLUSTER_ID, lens_namespace="my-lens").namespace == "my-lens"
+    assert (
+        normalize_monitoring_plan(None, cluster_id=CLUSTER_ID, lens_namespace="my-lens").grafana_namespace == "my-lens"
+    )
 
     default_plan = _normalized()
-    assert default_plan.monitoring == MonitoringPlan(namespace=LENS_NAMESPACE)
+    assert default_plan.monitoring == MonitoringPlan(namespace=LENS_NAMESPACE, grafana_namespace=LENS_NAMESPACE)
     assert default_plan.monitoring.enabled is True
     assert default_plan.monitoring.mode == "managed"
     assert default_plan.monitoring.namespace == LENS_NAMESPACE
+    assert default_plan.monitoring.grafana_namespace == LENS_NAMESPACE
     assert default_plan.monitoring.install_accelerator_exporters is True
 
     coerced = _normalized(monitoring=None)
@@ -975,13 +980,37 @@ def test_monitoring_plan_defaults_to_the_lens_namespace_and_managed_mode():
     for monitoring in (
         {"mode": "managed"},
         {"mode": "managed", "namespace": "   "},
-        {"mode": "existing", "namespace": "llm-d-monitoring"},
-        {"mode": "existing", "namespace": "custom-obs"},
     ):
         plan = _normalized(monitoring=monitoring)
         assert plan.monitoring.namespace == LENS_NAMESPACE
-        assert plan.monitoring.mode == "managed"
         assert plan_hash(plan) == plan_hash(default_plan)
+
+    # An explicit separate monitoring namespace is preserved independently of
+    # the lens namespace, and Grafana defaults to it.
+    separate = _normalized(monitoring={"namespace": "monitoring", "mode": "managed"})
+    assert separate.lens_namespace == LENS_NAMESPACE
+    assert separate.monitoring.namespace == "monitoring"
+    assert separate.monitoring.grafana_namespace == "monitoring"
+    assert plan_hash(separate) != plan_hash(default_plan)
+
+    separate_grafana = _normalized(
+        monitoring={"namespace": "monitoring", "grafanaNamespace": "grafana", "mode": "managed"}
+    )
+    assert separate_grafana.monitoring.namespace == "monitoring"
+    assert separate_grafana.monitoring.grafana_namespace == "grafana"
+
+    # Legacy mode input is retained verbatim; detection decides reuse at runtime.
+    assert _normalized(monitoring={"mode": "existing", "namespace": "custom-obs"}).monitoring.mode == "existing"
+
+
+def test_validate_monitoring_namespace_rejects_pool_and_invalid_labels():
+    from llm_d_lens.cluster.plan import validate_monitoring_namespace
+
+    assert validate_monitoring_namespace("monitoring") == "monitoring"
+    assert validate_monitoring_namespace("kube-system") == "kube-system"
+    for value in ("lens-deploy-01", "Bad_NS", "a" * 64, ""):
+        with pytest.raises(PlanValidationError):
+            validate_monitoring_namespace(value)
 
 
 def test_normalize_monitoring_plan_accepts_valid_inputs_and_hashes_stably():
@@ -999,8 +1028,9 @@ def test_normalize_monitoring_plan_accepts_valid_inputs_and_hashes_stably():
         }
     )
 
-    assert custom.monitoring.mode == "managed"
+    assert custom.monitoring.mode == "existing"
     assert custom.monitoring.namespace == LENS_NAMESPACE
+    assert custom.monitoring.grafana_namespace == LENS_NAMESPACE
     assert custom.monitoring.prometheus_url == "https://[fd00::1]:9090/prom"
     assert custom.monitoring.grafana_url == "http://10.0.0.15:30300"
     assert custom.monitoring.prometheus_node_port == 30090
@@ -1062,7 +1092,7 @@ def test_monitoring_auto_discovered_canonical_json_preserves_plan_hash():
     discovered = _normalized(
         monitoring={
             "mode": "managed",
-            "namespace": default_monitoring_namespace(CLUSTER_ID),
+            "namespace": LENS_NAMESPACE,
             "prometheusUrl": "http://10.0.0.15:30090",
             "grafanaUrl": "http://10.0.0.15:30300",
             "prometheusNodePort": 30090,

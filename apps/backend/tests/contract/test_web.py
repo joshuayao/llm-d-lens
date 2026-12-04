@@ -115,3 +115,13 @@ async def test_monitoring_rate_limit_preserves_threshold_and_client_isolation(tm
         assert len(calls) == 1000
         assert (await other_client.get(path)).status_code == 200
         assert len(calls) == 1001
+
+
+def test_missing_frontend_build_returns_404_not_500(tmp_path):
+    app = FastAPI()
+    app.add_middleware(WebEntryMiddleware, frontend_dist=tmp_path)
+    # No index.html is written: the worktree has no built frontend.
+    with TestClient(app) as client:
+        response = client.get("/openapi.json")
+        assert response.status_code == 404
+        assert response.text == "Not Found"

@@ -67,6 +67,7 @@ import {
     loadExecutionToken,
     loadResumeDraftId,
     loadResumeStep,
+    monitoringNamespaceValidationError,
     monitoringValidationError,
     operationDone,
     operationLedgerForRun,
@@ -360,6 +361,9 @@ export function CreateClusterWizard({ onClose, onCreated }) {
     // Step 5 (index 4, llm-d stack): mandatory cluster monitoring configuration.
     const [monitoringMode, setMonitoringMode] = useState('managed');
     const [monitoringNamespace, setMonitoringNamespace] = useState('');
+    const [monitoringNamespaceEdited, setMonitoringNamespaceEdited] = useState(false);
+    const [grafanaNamespace, setGrafanaNamespace] = useState('');
+    const [grafanaNamespaceEdited, setGrafanaNamespaceEdited] = useState(false);
     const [prometheusUrl, setPrometheusUrl] = useState('');
     const [grafanaUrl, setGrafanaUrl] = useState('');
     const [prometheusNodePort, setPrometheusNodePort] = useState('');
@@ -619,6 +623,12 @@ export function CreateClusterWizard({ onClose, onCreated }) {
         ),
     );
     const lensNamespaceError = lensNamespaceValidationError(lensNamespace, { kubeconfigNamespace });
+    // Keep following the parent namespace until the user edits the field, so a
+    // cleared input stays empty instead of snapping back to the default.
+    const effectiveMonitoringNamespace = monitoringNamespaceEdited ? monitoringNamespace : lensNamespace;
+    const effectiveGrafanaNamespace = grafanaNamespaceEdited
+        ? grafanaNamespace
+        : effectiveMonitoringNamespace;
     const wizardState = {
         clusterId: cluster?.id,
         kubeconfigNamespace,
@@ -645,7 +655,8 @@ export function CreateClusterWizard({ onClose, onCreated }) {
         lwsVersion,
         vllmImage,
         monitoringMode,
-        monitoringNamespace,
+        monitoringNamespace: effectiveMonitoringNamespace,
+        grafanaNamespace: effectiveGrafanaNamespace,
         prometheusUrl,
         grafanaUrl,
         prometheusNodePort,
@@ -736,7 +747,17 @@ export function CreateClusterWizard({ onClose, onCreated }) {
         if (fields.vllmImage !== undefined) setVllmImage(fields.vllmImage || '');
         if (fields.monitoringMode !== undefined) setMonitoringMode(fields.monitoringMode);
         if (fields.monitoringNamespace !== undefined) {
-            setMonitoringNamespace(fields.monitoringNamespace);
+            const lensNs = fields.lensNamespace || '';
+            const defaulted = !fields.monitoringNamespace || (Boolean(lensNs) && fields.monitoringNamespace === lensNs);
+            setMonitoringNamespace(defaulted ? '' : fields.monitoringNamespace);
+            setMonitoringNamespaceEdited(!defaulted);
+        }
+        if (fields.grafanaNamespace !== undefined) {
+            const monitoringNs = fields.monitoringNamespace || fields.lensNamespace || '';
+            const defaulted =
+                !fields.grafanaNamespace || (Boolean(monitoringNs) && fields.grafanaNamespace === monitoringNs);
+            setGrafanaNamespace(defaulted ? '' : fields.grafanaNamespace);
+            setGrafanaNamespaceEdited(!defaulted);
         }
         if (fields.prometheusUrl !== undefined) setPrometheusUrl(fields.prometheusUrl || '');
         if (fields.grafanaUrl !== undefined) setGrafanaUrl(fields.grafanaUrl || '');
@@ -790,7 +811,16 @@ export function CreateClusterWizard({ onClose, onCreated }) {
             }
             if (sync.storageNamespaceMode) setStorageNamespaceMode(sync.storageNamespaceMode);
             if (sync.monitoringNamespace) {
-                setMonitoringNamespace(sync.monitoringNamespace);
+                const defaulted =
+                    Boolean(sync.lensNamespace) && sync.monitoringNamespace === sync.lensNamespace;
+                setMonitoringNamespace(defaulted ? '' : sync.monitoringNamespace);
+                setMonitoringNamespaceEdited(!defaulted);
+            }
+            if (sync.grafanaNamespace) {
+                const parent = sync.monitoringNamespace || sync.lensNamespace || '';
+                const defaulted = Boolean(parent) && sync.grafanaNamespace === parent;
+                setGrafanaNamespace(defaulted ? '' : sync.grafanaNamespace);
+                setGrafanaNamespaceEdited(!defaulted);
             }
             if (sync.handoffNamespace) setHandoffNamespace(sync.handoffNamespace);
         }
@@ -1058,7 +1088,16 @@ export function CreateClusterWizard({ onClose, onCreated }) {
                 }
                 if (sync.storageNamespaceMode) setStorageNamespaceMode(sync.storageNamespaceMode);
                 if (sync.monitoringNamespace) {
-                    setMonitoringNamespace(sync.monitoringNamespace);
+                    const defaulted =
+                        Boolean(sync.lensNamespace) && sync.monitoringNamespace === sync.lensNamespace;
+                    setMonitoringNamespace(defaulted ? '' : sync.monitoringNamespace);
+                    setMonitoringNamespaceEdited(!defaulted);
+                }
+                if (sync.grafanaNamespace) {
+                    const parent = sync.monitoringNamespace || sync.lensNamespace || '';
+                    const defaulted = Boolean(parent) && sync.grafanaNamespace === parent;
+                    setGrafanaNamespace(defaulted ? '' : sync.grafanaNamespace);
+                    setGrafanaNamespaceEdited(!defaulted);
                 }
                 if (sync.handoffNamespace) setHandoffNamespace(sync.handoffNamespace);
             }
@@ -1349,7 +1388,16 @@ export function CreateClusterWizard({ onClose, onCreated }) {
         if (savedPlan.stack?.gieVersion) setGieVersion(savedPlan.stack.gieVersion);
         if (savedPlan.stack?.ippVersion) setIppVersion(savedPlan.stack.ippVersion);
         if (savedPlan.monitoring?.namespace) {
-            setMonitoringNamespace(savedPlan.monitoring.namespace);
+            const lensNs = savedPlan.lensNamespace || savedPlan.lens_namespace || '';
+            const defaulted = Boolean(lensNs) && savedPlan.monitoring.namespace === lensNs;
+            setMonitoringNamespace(defaulted ? '' : savedPlan.monitoring.namespace);
+            setMonitoringNamespaceEdited(!defaulted);
+        }
+        if (savedPlan.monitoring?.grafanaNamespace) {
+            const parent = savedPlan.monitoring.namespace || savedPlan.lensNamespace || '';
+            const defaulted = Boolean(parent) && savedPlan.monitoring.grafanaNamespace === parent;
+            setGrafanaNamespace(defaulted ? '' : savedPlan.monitoring.grafanaNamespace);
+            setGrafanaNamespaceEdited(!defaulted);
         }
         const nextPlanHash = response.planHash || null;
         const planChanged = planInvalidatesRun(planHash, nextPlanHash);
@@ -1419,6 +1467,9 @@ export function CreateClusterWizard({ onClose, onCreated }) {
         setStorageNamespace('');
         setStorageNamespaceMode('');
         setMonitoringNamespace('');
+        setMonitoringNamespaceEdited(false);
+        setGrafanaNamespace('');
+        setGrafanaNamespaceEdited(false);
         setVllmImage('');
         setHandoffNamespace('');
         setHfToken('');
@@ -2454,9 +2505,9 @@ export function CreateClusterWizard({ onClose, onCreated }) {
                     <Panel padding="sm" tone="soft" className="shadow-none" title="Monitoring & Observability">
                         <div className="space-y-4">
                             <p className="text-xs text-theme-muted">
-                                Lens always installs a managed Prometheus/Grafana stack into the cluster's Lens
-                                namespace. An existing Prometheus is never reused; only the Prometheus Operator CRDs
-                                may already be present.
+                                Lens reuses a healthy Prometheus/Grafana stack in the chosen namespaces; when none is
+                                present it installs Lens-managed monitoring there. Reused stacks are never deleted by
+                                Lens.
                             </p>
                             <div className="space-y-3">
                                 <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
@@ -2464,11 +2515,39 @@ export function CreateClusterWizard({ onClose, onCreated }) {
                                         <Label htmlFor="wizard-monitoring-namespace">Monitoring namespace</Label>
                                         <Input
                                             id="wizard-monitoring-namespace"
-                                            value={lensNamespace}
-                                            disabled
-                                            readOnly
-                                            placeholder={cluster?.id ? defaultLensNamespace(cluster.id) : 'lens-system-<cluster id>'}
+                                            value={effectiveMonitoringNamespace}
+                                            disabled={lensNamespaceImmutable}
+                                            onChange={(event) => {
+                                                setMonitoringNamespaceEdited(true);
+                                                setMonitoringNamespace(event.target.value);
+                                            }}
+                                            placeholder={lensNamespace || 'Monitoring namespace'}
+                                            error={Boolean(monitoringNamespaceValidationError(effectiveMonitoringNamespace))}
                                         />
+                                        <FormError message={monitoringNamespaceValidationError(effectiveMonitoringNamespace)} />
+                                        <p className="mt-1 text-xs text-theme-muted">
+                                            Namespace of the Prometheus stack. Defaults to the Lens namespace; enter an
+                                            existing platform monitoring namespace to reuse its healthy stack.
+                                        </p>
+                                    </div>
+                                    <div>
+                                        <Label htmlFor="wizard-grafana-namespace">Grafana namespace</Label>
+                                        <Input
+                                            id="wizard-grafana-namespace"
+                                            value={effectiveGrafanaNamespace}
+                                            disabled={lensNamespaceImmutable}
+                                            onChange={(event) => {
+                                                setGrafanaNamespaceEdited(true);
+                                                setGrafanaNamespace(event.target.value);
+                                            }}
+                                            placeholder={effectiveMonitoringNamespace || 'Grafana namespace'}
+                                            error={Boolean(monitoringNamespaceValidationError(effectiveGrafanaNamespace))}
+                                        />
+                                        <FormError message={monitoringNamespaceValidationError(effectiveGrafanaNamespace)} />
+                                        <p className="mt-1 text-xs text-theme-muted">
+                                            Namespace of Grafana. Defaults to the monitoring namespace; point it at an
+                                            existing Grafana to reuse it. Lens dashboards use its sidecar label.
+                                        </p>
                                     </div>
                                     <div>
                                         <Label htmlFor="wizard-monitoring-host">Monitoring host / IP (optional)</Label>
@@ -2899,7 +2978,11 @@ export function CreateClusterWizard({ onClose, onCreated }) {
                                 {(() => {
                                     const mon = plan?.monitoring || {};
                                     const mode = mon.mode || monitoringMode || 'managed';
-                                    const ns = mon.namespace || lensNamespace || '—';
+                                    const ns = mon.namespace || effectiveMonitoringNamespace || '—';
+                                    const grafanaNs = mon.grafanaNamespace || effectiveGrafanaNamespace || ns;
+                                    const detectionFor = (key) => (componentReport?.components || []).find((item) => item.key === key);
+                                    const monitoringDecision = detectionFor('monitoring')?.action;
+                                    const grafanaDecision = detectionFor('monitoring.grafana')?.action;
                                     const exporters = mon.installAcceleratorExporters ?? installAcceleratorExporters;
                                     const promUrl = mon.prometheusUrl || (mode === 'existing' ? prometheusUrl.trim() : '');
                                     const grafUrl = mon.grafanaUrl || (mode === 'existing' ? grafanaUrl.trim() : '');
@@ -2921,9 +3004,15 @@ export function CreateClusterWizard({ onClose, onCreated }) {
                                     return (
                                         <>
                                             <span className="block">
-                                                {mode === 'existing' ? 'Existing monitoring' : 'Managed monitoring stack'}
+                                                {mode === 'existing' ? 'Existing monitoring' : 'Monitoring'}
                                                 {' · '}
                                                 <span className="font-mono text-[11px]">{ns}</span>
+                                                {monitoringDecision
+                                                    ? ` (${monitoringDecision === 'skip' ? 'reuse existing' : monitoringDecision === 'install' ? 'install' : monitoringDecision})`
+                                                    : ''}
+                                            </span>
+                                            <span className="mt-0.5 block text-[11px] text-theme-muted">
+                                                {`Grafana ${grafanaNs}${grafanaDecision ? ` (${grafanaDecision === 'skip' ? 'reuse existing' : grafanaDecision === 'install' ? 'install' : grafanaDecision})` : ''}`}
                                             </span>
                                             <span className="mt-0.5 block text-[11px] text-theme-muted">
                                                 {details.filter(Boolean).join(' · ')}

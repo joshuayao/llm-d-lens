@@ -39,6 +39,12 @@ Envoy AI Gateway/GKE 使用 TLS。发布时会同步修复旧版 Envoy sidecar �
 5. 将 `lens-mk-...` 替换为你自己的 API 密钥。
 6. 在终端运行请求，确认模型返回回复。
 
+**Gateway connections** 条目只有在已知服务端点实际通过 HTTP 探测后才标记为就绪。
+Lens 会持久化管理员脚本（包括复用 Gateway 时）发现的 NodePort 和派生公网 URL，
+绝不会覆盖你配置的 URL。仅有 Gateway 地址不会被视为可用，Kubernetes API server
+主机也绝不会被当作 Gateway。使用 Envoy AI Gateway 时，请求必须携带基础模型的
+`X-Gateway-Base-Model-Name` 请求头；生成的 cURL 示例已包含它。
+
 需要记录流式请求用量时，保留 `"stream_options": {"include_usage": true}`。
 生成的聊天示例已包含此设置。
 
@@ -226,6 +232,10 @@ IPP model-map ConfigMap 也位于其中。部署提供方资源（InferencePool�
 多个提供方从同一个 HTTPRoute 分支，百分比表示保存的配置比例而非实测流量。
 权重为 0 和离线提供方显示虚线与 0%。已有的零权重 InferencePool 没有 Gateway
 父状态时显示中性的 **standby (0 weight; not routed)**，而不是故障。
+InferencePool 就绪状态按每个 Gateway 父条目读取：某个父条目拒绝池
+（`Accepted=False` 或 `ResolvedRefs=False`）时，即使另一个父条目接受也会降级。
+正权重池完全没有父状态时（Envoy Gateway 已知行为），只有服务探测证明路径可用，
+或 Envoy AI Gateway 下 HTTPRoute 与模型服务器均就绪且 EPP/服务未失败时，才视为就绪。
 EPP 和模型服务器故障仍可见，单纯 standby 不会触发 Gateway/IPP 自动修复。
 
 1. 打开 **Model services → Service flow**，将鼠标悬停在异常状态点上查看原因。

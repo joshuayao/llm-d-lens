@@ -2759,7 +2759,8 @@ print(removed["success"], removed["namespace"])
 引用且不包含 Lens 引擎实例，并且其声明 Lease 缺失或由当前 Lens 安装与集群持有的
 命名空间。这些是因记录被删除而未清理，或因数据库重建而遗留下来的。空命名空间、
 被其他持有者声明的命名空间以及无法检查的命名空间不会被列出；如果无法检查某个候选
-命名空间是否包含引擎实例，扫描将失败。
+命名空间是否包含引擎实例，扫描将失败。非管理员 kubeconfig 无法集群级列出命名空间时，
+扫描使用已知池名称（`lens-deploy-NN` 加数据库缓存）进行命名空间级读取。
 
 <Tabs>
   <TabItem value="rest-api" label="REST API">
@@ -3303,7 +3304,7 @@ AIC 结果解析会在序列化前规范化缺失的可选数据值，并拒绝�
 | `POST /api/v1/deployments/namespace-claims` | 请求体：`cluster_id`。为部署草稿锁定第一个空闲池命名空间，返回 `claimId`、`namespace`、`state`、`leaseDurationSeconds`、`expiresAt`、`warnings` 和 `available`。池耗尽错误会携带 `adminScript`。 |
 | `POST /api/v1/deployments/namespace-claims/{claim_id}/renew` | 声明心跳。延长 Lease；过期时重新锁定；或改分配另一个命名空间，并返回 `reallocated: true`、`previousNamespace` 和 `message`。 |
 | `POST /api/v1/deployments/namespace-claims/{claim_id}/release` | 立即释放配置声明，并返回命名空间是否回到池中。已占用的声明必须通过删除其部署来释放。 |
-| `POST /api/v1/deployments/permission-check` | 接收 `cluster_id`（`clusterId`）、`namespace`、可选 `namespace_claim_id`（`namespaceClaimId`）、`deployment_name`、`provider_ref`、`storage_volume_id`、`uses_storage`，以及可选的 `manifest`、`namespace_labels`（`namespaceLabels`）、`agentic_deployment_run_id`（`agenticDeploymentRunId`）、`prepared_plan_id`（`preparedPlanId`）、`uses_lws`、`uses_router`、`epp_service_accounts` 和 `subject_override`（`subjectOverride`）。执行按命名空间的 SSAR 检查（包括 Lease 动词和池空盘检查），返回 `sufficient`、`status`（`sufficient` 或 `admin_required`）、`identity`（`overrideRequired`）、`missing`、`adminOperations`、`userOperations` 和 `warnings`。真实的 `401` kubeconfig 失败会返回 `401 kubeconfig_unauthorized`。 |
+| `POST /api/v1/deployments/permission-check` | 接收 `cluster_id`（`clusterId`）、`namespace`、可选 `namespace_claim_id`（`namespaceClaimId`）、`deployment_name`、`provider_ref`、`storage_volume_id`、`uses_storage`，以及可选的 `manifest`、`namespace_labels`（`namespaceLabels`）、`agentic_deployment_run_id`（`agenticDeploymentRunId`）、`prepared_plan_id`（`preparedPlanId`）、`uses_lws`、`uses_router`、`epp_service_accounts` 和 `subject_override`（`subjectOverride`）。执行按命名空间的 SSAR 检查（包括 Lease 动词和池空盘检查），返回 `sufficient`、`status`（`sufficient` 或 `admin_required`）、`identity`（`overrideRequired`）、`missing`、`adminOperations`、`userOperations` 和 `warnings`。挂载存储卷时，检查会短暂等待刚创建的 satellite PVC 绑定；一旦为 Bound，即使无法读取集群级 PV，也不会再产生就绪警告。真实的 `401` kubeconfig 失败会返回 `401 kubeconfig_unauthorized`。 |
 | `POST /api/v1/deployments/permission-remediation` | 接收相同的目标字段，以及在 `identity.overrideRequired` 为 `true` 时可选的 `subject_override`（`subjectOverride`，包含 `kind`、`name`、`namespace`）。返回自包含、幂等的 bash 脚本（`set -euo pipefail`、`umask 077`、无明文密钥），用于为已声明的池命名空间授权：命名空间级 `Role`/`RoleBinding`、EPP `system:auth-delegator` `ClusterRoleBinding`、可选静态 `PersistentVolume` 与绑定的 `PersistentVolumeClaim`，以及 `lens-deployment-bootstrap` 标记 `ConfigMap`。它不会创建池命名空间本身。 |
 | `POST /api/v1/deployments/admin-handoff/verify` | 接收目标字段以及可选的 `expected_digest`（`expectedDigest`）。验证已声明命名空间中的 `lens-deployment-bootstrap` 标记 `ConfigMap` 及所需的命名空间级 SSAR 权限，返回 `verified`、`sufficient`、`status`（`verified`、`pending` 或 `stale`）、`remainingOperations`、`missing`、`marker`、`warnings` 和 `message`。 |
 | `POST /api/v1/deployments/executions/{execution_id}/cleanup-verify` | 接收 `cleanupDigest`（`cleanup_digest`）、`deleteRecordOnVerify`（`delete_record_on_verify`）和 `forceDeleteRecord`（`force_delete_record`）。在运行清理脚本后验证该部署的资源已移除（或在 `canVerifyMarker` 为 `false` 且 `forceDeleteRecord` 为 `true` 时删除记录），返回 `verified`、`deleted`、`status`（`deleted`、`verified` 或 `pending_admin_cleanup`）、`remainingOperations`、`marker`、`canVerifyMarker`、`warnings` 和 `message`。池命名空间、其 RBAC 和标记保留。 |
@@ -3335,4 +3336,4 @@ AIC 结果解析会在序列化前规范化缺失的可选数据值，并拒绝�
 ### 交接错误响应（`409 Conflict`）
 
 - **`409 cleanup_marker_verification_required`**：当 `canVerifyMarker` 为 `true` 且标记验证尚未通过时，若 `POST /api/v1/deployments/executions/{execution_id}/cleanup-verify` 收到 `forceDeleteRecord=true`，则返回此错误。
-- **`409 deployment_cleanup_permission_denied`**：当 `DELETE /api/v1/deployments/executions/{execution_id}` 或 `DELETE /api/v1/deployments/runs/{run_id}` 无法删除某个必需的清理资源（`403 Forbidden`）时返回。RFC-7807 `extra` 载荷包含顶层字段 `executionId`、`clusterId`、`namespace`、`phase1Completed`、`deletedInNamespace` 和 `adminCleanup`（包含 `clusterId`、`namespace`、`cleanupDigest`、`operations`、`completedOperations`、`script`、`scriptFilename`、`filename`、`instructions`、`marker`、`canVerifyMarker`、`confirmRequired`、`warnings`、`detail`），用于第二阶段清理交接。池命名空间始终保留；即使清理失败，Lens 也会在清理后立即释放其声明。
+- **`409 deployment_cleanup_permission_denied`**：当 `DELETE /api/v1/deployments/executions/{execution_id}` 或 `DELETE /api/v1/deployments/runs/{run_id}` 无法删除某个必需的清理资源（`403 Forbidden`）时返回。RFC-7807 `extra` 载荷包含顶层字段 `executionId`、`clusterId`、`namespace`、`phase1Completed`、`deletedInNamespace` 和 `adminCleanup`（包含 `clusterId`、`namespace`、`cleanupDigest`、`operations`、`completedOperations`、`script`、`scriptFilename`、`filename`、`instructions`、`marker`、`canVerifyMarker`、`confirmRequired`、`warnings`、`detail`），用于第二阶段清理交接。池命名空间始终保留；无论请求的 `delete_namespace` 值为何，Lens 都会清理其资源并立即释放声明，即使清理失败。

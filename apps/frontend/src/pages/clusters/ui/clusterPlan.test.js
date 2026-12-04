@@ -160,7 +160,8 @@ test('buildPlan emits the unified lens namespace for every namespaced component'
     assert.equal(plan.hfTokenSecret.secretNamespace, 'my-lens');
     assert.equal(plan.hfTokenSecret.secretNamespaceMode, 'create');
     assert.equal(plan.stack.imagesNamespace, 'my-lens');
-    assert.equal(plan.monitoring.namespace, 'my-lens');
+    assert.equal(plan.monitoring.namespace, 'old-monitoring');
+    assert.equal(plan.monitoring.grafanaNamespace, 'old-monitoring');
 });
 
 test('buildPlan accepts grouped and flat handoff namespace fields', () => {
@@ -254,6 +255,7 @@ test('monitoringPlan applies defaults when config is empty or cluster-scoped', (
         enabled: true,
         mode: 'managed',
         namespace: 'lens-monitoring',
+        grafanaNamespace: 'lens-monitoring',
         prometheusUrl: null,
         grafanaUrl: null,
         prometheusNodePort: null,
@@ -287,6 +289,7 @@ test('monitoringPlan normalizes nested config, flat keys, and numeric ports', ()
             enabled: true,
             mode: 'existing',
             namespace: 'custom-obs',
+            grafanaNamespace: 'custom-obs',
             prometheusUrl: 'https://prom.example.com',
             grafanaUrl: null,
             prometheusNodePort: 30900,
@@ -311,6 +314,7 @@ test('monitoringPlan normalizes nested config, flat keys, and numeric ports', ()
             enabled: true,
             mode: 'existing',
             namespace: 'team-monitoring',
+            grafanaNamespace: 'team-monitoring',
             prometheusUrl: 'http://10.1.2.3:9090',
             grafanaUrl: 'http://10.1.2.3:3000',
             prometheusNodePort: 30901,
@@ -343,6 +347,7 @@ test('buildPlan and planSummary include normalized monitoring configuration', ()
         enabled: true,
         mode: 'existing',
         namespace: 'obs',
+        grafanaNamespace: 'obs',
         prometheusUrl: null,
         grafanaUrl: 'https://grafana.example.com',
         prometheusNodePort: 30900,

@@ -182,6 +182,14 @@ def require_operation(report: OperationReport, operation_id: str) -> dict[str, A
 
     for entry in report.user_operations:
         if entry.get("id") == operation_id:
+            if entry.get("awaitingAdmin"):
+                raise GuardError(
+                    409,
+                    "operation_blocked",
+                    f"Operation {operation_id!r} is waiting for the Orchestration administrator grant; "
+                    "run the latest administrator script for this plan, then Re-check",
+                    extra={"operation_id": operation_id, "missing": entry.get("missing", [])},
+                )
             return entry
     for entry in report.blocked_operations:
         if entry.get("id") == operation_id:

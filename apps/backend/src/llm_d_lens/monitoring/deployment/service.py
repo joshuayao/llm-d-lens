@@ -388,14 +388,40 @@ def _match_labels(service: dict) -> dict:
     return labels
 
 
-def _epp_service_monitor(namespace: str, epp_service: dict) -> dict:
+def _monitoring_monitor_labels(cluster_id: str | None) -> dict[str, str]:
+    """Monitor-selector labels of the cluster's (possibly reused) Prometheus.
+
+    A platform-managed kube-prometheus-stack often selects only monitors labelled
+    ``release=<name>``. Lens copies those labels so its monitors are scraped
+    without touching the external Prometheus configuration.
+    """
+    if not cluster_id:
+        return {}
+    try:
+        from llm_d_lens.cluster.component_detection import authoritative_locations  # noqa: PLC0415
+        from llm_d_lens.db.dao.cluster import ClusterDao  # noqa: PLC0415
+
+        stored = ClusterDao().get_component_detections(cluster_id)
+        entry = authoritative_locations(stored).get("monitoring") or {}
+        metadata = entry.get("metadata") if isinstance(entry.get("metadata"), Mapping) else {}
+        labels = metadata.get("monitorLabels") if isinstance(metadata, Mapping) else None
+        return {str(key): str(value) for key, value in (labels.items() if isinstance(labels, Mapping) else ()) if key}
+    except Exception:  # noqa: BLE001 - labeling is best effort; Lens' own stack selects all monitors
+        return {}
+
+
+def _with_monitor_labels(extra_labels: Mapping[str, str] | None) -> dict[str, str]:
+    return {**MANAGED_LABELS, **{str(k): str(v) for k, v in (extra_labels or {}).items()}}
+
+
+def _epp_service_monitor(namespace: str, epp_service: dict, *, extra_labels: Mapping[str, str] | None = None) -> dict:
     return {
         "apiVersion": "monitoring.coreos.com/v1",
         "kind": "ServiceMonitor",
         "metadata": {
             "name": EPP_MONITOR_NAME,
             "namespace": namespace,
-            "labels": dict(MANAGED_LABELS),
+            "labels": _with_monitor_labels(extra_labels),
         },
         "spec": {
             "endpoints": [
@@ -413,14 +439,14 @@ def _epp_service_monitor(namespace: str, epp_service: dict) -> dict:
     }
 
 
-def _modelserver_pod_monitor(namespace: str) -> dict:
+def _modelserver_pod_monitor(namespace: str, *, extra_labels: Mapping[str, str] | None = None) -> dict:
     return {
         "apiVersion": "monitoring.coreos.com/v1",
         "kind": "PodMonitor",
         "metadata": {
             "name": MODELSERVER_MONITOR_NAME,
             "namespace": namespace,
-            "labels": dict(MANAGED_LABELS),
+            "labels": _with_monitor_labels(extra_labels),
         },
         "spec": {
             "selector": {
@@ -665,6 +691,7 @@ def render_deployment_monitoring_admin_script(
     epp_service: dict | None = None,
     monitoring_namespace: str = CENTRAL_NAMESPACE,
     prometheus_service_account: str = DEFAULT_PROMETHEUS_SERVICE_ACCOUNT,
+    monitor_labels: Mapping[str, str] | None = None,
 ) -> str:
     """Render an idempotent Orchestration administrator bash script for deployment monitoring."""
     if action not in {"install", "enable", "disable", "uninstall"}:
@@ -689,7 +716,10 @@ def render_deployment_monitoring_admin_script(
             sort_keys=False,
         ).rstrip()
         modelserver_and_marker_yaml = yaml.safe_dump_all(
-            [_modelserver_pod_monitor(target_ns), _marker_configmap(target_ns, "enabled")],
+            [
+                _modelserver_pod_monitor(target_ns, extra_labels=monitor_labels),
+                _marker_configmap(target_ns, "enabled"),
+            ],
             sort_keys=False,
         ).rstrip()
 
@@ -718,7 +748,9 @@ def render_deployment_monitoring_admin_script(
                 "name": epp_name,
                 "labels": _sanitize_k8s_labels(epp_service.get("labels")),
             }
-            sm_yaml = yaml.safe_dump(_epp_service_monitor(target_ns, safe_epp), sort_keys=False).rstrip()
+            sm_yaml = yaml.safe_dump(
+                _epp_service_monitor(target_ns, safe_epp, extra_labels=monitor_labels), sort_keys=False
+            ).rstrip()
             lines.extend(
                 [
                     "",
@@ -789,7 +821,7 @@ def render_deployment_monitoring_admin_script(
                     "metadata": {
                         "name": EPP_MONITOR_NAME,
                         "namespace": target_ns,
-                        "labels": dict(MANAGED_LABELS),
+                        "labels": _with_monitor_labels(monitor_labels),
                     },
                     "spec": {
                         "endpoints": [
@@ -929,6 +961,7 @@ def _admin_handoff_error(
         namespace=namespace,
         epp_service=epp_service,
         monitoring_namespace=_monitoring_namespace_for_cluster(cluster_id),
+        monitor_labels=_monitoring_monitor_labels(cluster_id),
     )
     return DeploymentMonitoringError(
         "admin_handoff_required",
@@ -1188,10 +1221,11 @@ async def _apply_manifests(
             has_epp_monitor=bool(epp_service),
         )
 
+    monitor_labels = _monitoring_monitor_labels(cluster_id)
     namespace_manifests = []
     if epp_service:
-        namespace_manifests.append(_epp_service_monitor(namespace, epp_service))
-    namespace_manifests.append(_modelserver_pod_monitor(namespace))
+        namespace_manifests.append(_epp_service_monitor(namespace, epp_service, extra_labels=monitor_labels))
+    namespace_manifests.append(_modelserver_pod_monitor(namespace, extra_labels=monitor_labels))
     ns_document = yaml.safe_dump_all(namespace_manifests, sort_keys=False)
 
     ns_result = await _runner(cluster_id).run(

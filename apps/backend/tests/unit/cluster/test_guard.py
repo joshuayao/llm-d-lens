@@ -224,6 +224,26 @@ def test_require_operation_only_accepts_user_operations():
     assert missing.value.code == "operation_not_found"
 
 
+def test_require_operation_rejects_an_awaiting_admin_user_operation():
+    report = _operation_report().model_copy(
+        update={
+            "user_operations": [
+                {
+                    "id": "cache.hf-secret",
+                    "executor": "user",
+                    "awaitingAdmin": True,
+                    "missing": [{"verb": "create", "resource": "secrets"}],
+                }
+            ]
+        }
+    )
+    with pytest.raises(guard.GuardError) as excinfo:
+        guard.require_operation(report, "cache.hf-secret")
+    assert excinfo.value.status_code == 409
+    assert excinfo.value.code == "operation_blocked"
+    assert "administrator grant" in excinfo.value.message
+
+
 def test_begin_user_operation_acquires_then_refreshes_and_records_ledger():
     cluster = _cluster()
     state = _store_plan(cluster.id)
@@ -292,4 +312,6 @@ def test_load_plan_uses_the_draft_lens_namespace_for_a_legacy_plan():
     assert state.plan.lens_namespace == "my-lens"
     assert state.plan.gateway.namespace == "my-lens"
     assert state.plan.hf_token_secret.secret_namespace == "my-lens"  # noqa: S105 - namespace value
-    assert state.plan.monitoring.namespace == "my-lens"
+    # A legacy plan stored an explicit (old default) monitoring namespace, which
+    # is now independent of the Lens namespace.
+    assert state.plan.monitoring.namespace == f"lens-system-{CLUSTER_ID}"

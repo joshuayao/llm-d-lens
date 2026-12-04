@@ -2859,6 +2859,20 @@ def _lens_namespace_plan_update(
     raw = ClusterDao().get_provisioning_plan(cluster.id)
     if not isinstance(raw, Mapping) or _is_monitoring_only_plan(raw):
         return None
+    old_lens_namespace = cluster.lens_namespace or ""
+    monitoring_raw = raw.get("monitoring") if isinstance(raw.get("monitoring"), Mapping) else None
+    if monitoring_raw is not None:
+        monitoring_ns = str(monitoring_raw.get("namespace") or "").strip()
+        if monitoring_ns and monitoring_ns == old_lens_namespace:
+            # The user never changed the defaulted monitoring namespace, so it
+            # follows the Lens namespace they are changing now.
+            monitoring_raw = {**monitoring_raw, "namespace": lens_namespace}
+            grafana_ns = str(
+                monitoring_raw.get("grafanaNamespace") or monitoring_raw.get("grafana_namespace") or ""
+            ).strip()
+            if grafana_ns and grafana_ns in {monitoring_ns, old_lens_namespace}:
+                monitoring_raw = {**monitoring_raw, "grafanaNamespace": lens_namespace}
+            raw = {**raw, "monitoring": monitoring_raw}
     try:
         return cluster_plan.normalize_plan(
             {**raw, "lensNamespace": lens_namespace},
@@ -2908,12 +2922,12 @@ class _CleanupInventory:
     isolated_gateway_ns: bool
     gateway_ops: tuple[Any, ...]
     hf_ops: tuple[Any, ...]
-    handoff_marker_op: Any | None
     plan_secret_in_isolated_gateway: tuple[str, str] | None
     plan_secret_in_deleted_ns: tuple[str, str] | None
     all_required_ops: tuple[Any, ...]
     expected_digest: str
     monitoring_ops: tuple[Any, ...] = ()
+    handoff_ops: tuple[Any, ...] = ()
 
 
 def _shared_gateway_cleanup_ops(
@@ -3206,7 +3220,7 @@ def _shared_monitoring_state(cluster_id: str) -> tuple[set[str], bool, set[str],
 
 def _build_monitoring_cleanup_ops(
     *,
-    monitoring_mode: str,
+    cluster_id: str,
     monitoring_namespace: str,
     exporter_specs: Sequence[Any],
     non_deletable_namespaces: frozenset[str],
@@ -3216,10 +3230,17 @@ def _build_monitoring_cleanup_ops(
     other_managed: bool,
     shared_providers: set[str],
     shared_exporter_namespaces: set[str],
+    grafana_namespace: str = "",
+    grafana_installed: bool = False,
+    monitoring_installed: bool = True,
+    monitoring_mode: str | None = None,  # retained for callers from the mode-based cleanup
 ) -> list[Any]:
-    """Build ordered managed monitoring cleanup operations (helm_release -> RBAC -> namespace)."""
-    if monitoring_mode != "managed":
-        return []
+    """Build cleanup operations for a Lens-installed monitoring stack.
+
+    A reused external stack never appears here: the caller only builds these
+    operations when detection recorded the stack as Lens-installed. A separate
+    monitoring namespace is deleted only when Lens created it.
+    """
     from llm_d_lens.cluster.remediation import CleanupOperation  # noqa: PLC0415
     from llm_d_lens.monitoring.cluster_stack.service import (  # noqa: PLC0415
         DEFAULT_MONITORING_NAMESPACE,
@@ -3229,9 +3250,17 @@ def _build_monitoring_cleanup_ops(
 
     helm_ops: list[CleanupOperation] = []
     rbac_ops: list[CleanupOperation] = []
+    dashboard_ops: list[CleanupOperation] = []
     ns_ops: list[CleanupOperation] = []
 
-    if monitoring_namespace not in shared_namespaces:
+    monitoring_namespace_lens_created = (
+        monitoring_namespace != lens_namespace
+        and monitoring_namespace != gateway_namespace
+        and monitoring_namespace not in shared_namespaces
+        and monitoring_namespace not in non_deletable_namespaces
+        and _namespace_created_by_lens(cluster_id, monitoring_namespace) is True
+    )
+    if (monitoring_installed or monitoring_namespace_lens_created) and monitoring_namespace not in shared_namespaces:
         helm_ops.append(
             CleanupOperation(
                 id="monitoring.release.llmd",
@@ -3240,6 +3269,7 @@ def _build_monitoring_cleanup_ops(
                 name="llmd",
                 namespace=monitoring_namespace,
                 required=True,
+                lens_owned=monitoring_installed,
             )
         )
 
@@ -3254,6 +3284,7 @@ def _build_monitoring_cleanup_ops(
                 name=spec.release_name,
                 namespace=spec.namespace,
                 required=True,
+                lens_owned=True,
             )
         )
         if spec.namespace not in non_deletable_namespaces and spec.namespace not in {
@@ -3272,7 +3303,11 @@ def _build_monitoring_cleanup_ops(
                 )
             )
 
-    if monitoring_namespace != DEFAULT_MONITORING_NAMESPACE and monitoring_namespace not in shared_namespaces:
+    if (
+        (monitoring_installed or monitoring_namespace_lens_created)
+        and monitoring_namespace != DEFAULT_MONITORING_NAMESPACE
+        and monitoring_namespace not in shared_namespaces
+    ):
         try:
             ns_hash = monitoring_namespace_hash(monitoring_namespace)
         except ValueError:
@@ -3294,20 +3329,15 @@ def _build_monitoring_cleanup_ops(
     # cluster-scoped objects that other Lens installs may reference. They are
     # intentionally never deleted here; only this cluster's hashed per-namespace
     # binding above is owned by this monitoring install.
-    # A namespace is deleted only when the user explicitly deletes the lens
-    # namespace (owned by the gateway operation) or Lens has proof it created
-    # the namespace. A custom monitoring namespace can pre-exist, so component
-    # cleanup only uninstalls the release/RBAC there and keeps the namespace.
-    if (
-        monitoring_namespace == lens_namespace
-        and monitoring_namespace != gateway_namespace
-        and monitoring_namespace not in shared_namespaces
-        and monitoring_namespace not in non_deletable_namespaces
-    ):
+    # The lens namespace itself is removed by the gateway cleanup operation.
+    # A separate monitoring namespace is removed only when Lens created it; a
+    # platform-provided namespace is kept even though its Lens-installed stack
+    # is uninstalled.
+    if monitoring_namespace_lens_created:
         ns_ops.append(
             CleanupOperation(
                 id="monitoring.namespace",
-                title=f"Delete monitoring namespace {monitoring_namespace}",
+                title=f"Delete Lens-created monitoring namespace {monitoring_namespace}",
                 kind="namespace",
                 name=monitoring_namespace,
                 namespace=None,
@@ -3315,7 +3345,85 @@ def _build_monitoring_cleanup_ops(
             )
         )
 
-    return [*helm_ops, *rbac_ops, *ns_ops]
+    from llm_d_lens.monitoring.service_links import grafana_dashboard_placement  # noqa: PLC0415
+
+    dashboard_placement = grafana_dashboard_placement(
+        cluster_id,
+        default_namespace=grafana_namespace or monitoring_namespace,
+        lens_namespace=lens_namespace,
+    )
+    dashboard_namespace = dashboard_placement.namespace
+    if dashboard_namespace:
+        # The selector is scoped to this cluster's label, so shared namespaces
+        # are safe: only Lens-created dashboards are removed.
+        selector = ",".join(
+            f"{key}={value}" for key, value in sorted(dashboard_placement.owned_labels(cluster_id).items())
+        )
+        dashboard_ops.append(
+            CleanupOperation(
+                id="monitoring.dashboards",
+                title=f"Delete Lens Grafana dashboards in {dashboard_namespace} (labelled)",
+                kind="configmap-selector",
+                name="lens-dashboards",
+                namespace=dashboard_namespace,
+                selector=selector,
+                required=True,
+            )
+        )
+
+    grafana_namespace_lens_created = (
+        bool(grafana_namespace)
+        and grafana_namespace != lens_namespace
+        and grafana_namespace != gateway_namespace
+        and grafana_namespace not in non_deletable_namespaces
+        and _namespace_created_by_lens(cluster_id, grafana_namespace) is True
+    )
+    if (
+        (grafana_installed or grafana_namespace_lens_created)
+        and grafana_namespace
+        and grafana_namespace != monitoring_namespace
+        and grafana_namespace not in shared_namespaces
+    ):
+        helm_ops.append(
+            CleanupOperation(
+                id="monitoring.grafana.release",
+                title=f"Uninstall Lens Grafana Helm release lens-grafana in {grafana_namespace}",
+                kind="helm_release",
+                name="lens-grafana",
+                namespace=grafana_namespace,
+                required=True,
+                lens_owned=grafana_installed,
+            )
+        )
+        if grafana_namespace_lens_created:
+            ns_ops.append(
+                CleanupOperation(
+                    id="monitoring.grafana.namespace",
+                    title=f"Delete Lens-created Grafana namespace {grafana_namespace}",
+                    kind="namespace",
+                    name=grafana_namespace,
+                    namespace=None,
+                    required=True,
+                )
+            )
+
+    return [*helm_ops, *rbac_ops, *dashboard_ops, *ns_ops]
+
+
+def _selected_monitoring_ops(inventory: _CleanupInventory, *, delete_lens_namespace: bool) -> tuple[Any, ...]:
+    """Lens-owned monitoring objects removed regardless of stack reuse.
+
+    Dashboards and accelerator exporters are Lens-created even when the stack
+    itself is reused. Stack release/RBAC/namespace operations only run when the
+    user selects the Lens namespace deletion option.
+    """
+    if delete_lens_namespace:
+        return tuple(inventory.monitoring_ops)
+    return tuple(
+        op
+        for op in inventory.monitoring_ops
+        if op.id == "monitoring.dashboards" or op.id.startswith("monitoring.accelerator.")
+    )
 
 
 _ROUTER_RBAC_NAME_RE = re.compile(r"^([a-z0-9]([-a-z0-9]*[a-z0-9])?)-router-auth-([a-f0-9]{12})$")
@@ -3714,6 +3822,30 @@ async def deletion_preview(
     CRDs; an unreadable cluster degrades to the persisted proof and an explicit
     "not deleted" reason instead of failing the dialog.
     """
+    if cluster.draft and not _draft_has_started(cluster.id):
+        # A never-started draft is discarded record-only; preview only the record removal.
+        return {
+            "clusterId": cluster.id,
+            "deployments": [],
+            "deploymentNamespaces": [],
+            "lensNamespace": _deletion_lens_namespace(cluster),
+            "crds": [],
+            "crdsNotDeleted": [],
+            "operations": [],
+            "notDeleted": [],
+            "modelServices": [],
+            "warnings": [
+                {
+                    "code": "draft_not_started",
+                    "message": "Nothing was created on the cluster; only the draft record is removed.",
+                }
+            ],
+            "options": {
+                "cleanDeployments": bool(clean_deployments),
+                "deleteLensNamespace": bool(delete_lens_namespace),
+                "deleteCrds": bool(delete_crds),
+            },
+        }
     deployments = _cluster_deployment_entries(cluster.id)
     model_services = _model_service_deletion_preview(cluster.id)
     crds = set(_lens_installed_crds(cluster)) if delete_crds else set()
@@ -3732,7 +3864,9 @@ async def deletion_preview(
         for name in sorted(crds)
     ]
     operations = [
-        *((*inventory.gateway_ops, *inventory.hf_ops, *inventory.monitoring_ops) if delete_lens_namespace else ()),
+        *((*inventory.gateway_ops, *inventory.hf_ops) if delete_lens_namespace else ()),
+        *_selected_monitoring_ops(inventory, delete_lens_namespace=delete_lens_namespace),
+        *inventory.handoff_ops,
         *deployment_ops,
         *crd_ops,
     ]
@@ -3748,16 +3882,23 @@ async def deletion_preview(
 
         specs = component_specs(inventory.plan) if inventory.plan is not None else ()
         locations = _cleanup_component_locations(cluster.id)
+        deleted_namespaces = {op.name for op in operations if op.kind == "namespace"}
         for spec in specs:
             key = spec.key
             if not (
-                key == "monitoring"
+                key in {"monitoring", "monitoring.grafana"}
                 or key.startswith(("exporter:", "gateway:", "accelerator:"))
                 or key in {"ipp", "lws"}
             ):
                 continue
             state = str((locations.get(key) or {}).get("state") or "")
             if state == COMPONENT_STATE_INSTALLED:
+                continue
+            entry = locations.get(key) or {}
+            component_namespace = str(entry.get("namespace") or spec.namespace or "")
+            if component_namespace and component_namespace in deleted_namespaces:
+                # The namespace cleanup removes this reused component even when
+                # the current cluster did not install it; the warnings say so.
                 continue
             title = spec.title
             reason = (
@@ -3768,6 +3909,17 @@ async def deletion_preview(
             not_deleted.append({"name": key, "component": title, "reason": reason})
     except Exception:  # noqa: BLE001 - preview must never fail on optional detection metadata
         logger.debug("Could not build the skipped-component preview for %s", cluster.id, exc_info=True)
+    for handoff_op in inventory.handoff_ops:
+        not_deleted.append(
+            {
+                "name": handoff_op.id,
+                "component": "handoff marker",
+                "reason": (
+                    "Removed best-effort during cluster deletion; if your kubeconfig cannot delete it, it is "
+                    "left behind and requires an administrator."
+                ),
+            }
+        )
     not_deleted.append(
         {
             "name": "llm-d-prism-metrics-reader",
@@ -3790,6 +3942,36 @@ async def deletion_preview(
         ownership_warning = _namespace_ownership_warning(cluster, inventory)
         if ownership_warning is not None:
             warnings.append(ownership_warning)
+    monitoring_mode_for_preview, monitoring_ns_for_preview, _, _ = _monitoring_plan_summary(
+        inventory.plan, inventory.raw_plan
+    )
+    locations_for_preview = _cleanup_component_locations(cluster.id)
+    monitoring_state_for_preview = _cleanup_component_state(locations_for_preview, "monitoring")
+    monitoring_installed_for_preview = monitoring_state_for_preview == "installed"
+    grafana_state_for_preview = _cleanup_component_state(locations_for_preview, "monitoring.grafana")
+    grafana_ns_for_preview = monitoring_ns_for_preview
+    if inventory.plan is not None:
+        grafana_ns_for_preview = inventory.plan.monitoring.grafana_namespace or grafana_ns_for_preview
+    elif isinstance(inventory.raw_plan, Mapping):
+        mon_raw = inventory.raw_plan.get("monitoring")
+        if isinstance(mon_raw, Mapping):
+            grafana_ns_for_preview = (
+                _safe_dns1123_label(mon_raw.get("grafanaNamespace") or mon_raw.get("grafana_namespace"))
+                or grafana_ns_for_preview
+            )
+    warnings.extend(
+        _monitoring_namespace_warnings(
+            cluster.id,
+            monitoring_namespace=monitoring_ns_for_preview,
+            lens_namespace=_deletion_lens_namespace(cluster) or "",
+            monitoring_installed=monitoring_installed_for_preview,
+            delete_lens_namespace=delete_lens_namespace,
+            monitoring_reused=monitoring_state_for_preview == "skipped-existing",
+            grafana_namespace=grafana_ns_for_preview,
+            grafana_installed=grafana_state_for_preview == "installed",
+            grafana_reused=grafana_state_for_preview == "skipped-existing",
+        )
+    )
     return {
         "clusterId": cluster.id,
         "deployments": [
@@ -3868,6 +4050,296 @@ def _namespace_ownership_warning(cluster: registry.Cluster, inventory: _CleanupI
     return None
 
 
+def _namespace_kept_or_deleted_warnings(
+    cluster_id: str,
+    *,
+    namespace: str | None,
+    lens_namespace: str,
+    installed: bool,
+    reused: bool,
+    delete_lens_namespace: bool,
+    label: str,
+    reused_code: str,
+    deleted_code: str,
+    kept_code: str,
+) -> list[dict[str, str]]:
+    if not namespace:
+        return []
+    namespace_deleted = delete_lens_namespace and (
+        namespace == lens_namespace or _namespace_created_by_lens(cluster_id, namespace) is True
+    )
+    if reused and not installed:
+        if namespace_deleted:
+            return [
+                {
+                    "code": reused_code,
+                    "message": (
+                        f"The existing {label} in {namespace} is reused, but namespace {namespace} will be "
+                        "deleted because deleteLensNamespace was selected; deleting the namespace also deletes "
+                        f"this {label}."
+                    ),
+                }
+            ]
+        return [
+            {
+                "code": reused_code,
+                "message": (f"The existing {label} in {namespace} is reused; Lens never deletes it or the namespace."),
+            }
+        ]
+    if not delete_lens_namespace or namespace == lens_namespace:
+        return []
+    if _namespace_created_by_lens(cluster_id, namespace) is True:
+        return [
+            {
+                "code": deleted_code,
+                "message": (
+                    f"The {label} namespace {namespace} was created by Lens and will be deleted together with "
+                    "its Prometheus/Grafana resources."
+                ),
+            }
+        ]
+    return [
+        {
+            "code": kept_code,
+            "message": (
+                f"The {label} namespace {namespace} was not created by Lens; the Lens-installed resources are "
+                "removed there but the namespace is kept."
+            ),
+        }
+    ]
+
+
+def _monitoring_namespace_warnings(
+    cluster_id: str,
+    *,
+    monitoring_namespace: str,
+    lens_namespace: str,
+    monitoring_installed: bool,
+    delete_lens_namespace: bool,
+    monitoring_reused: bool = False,
+    grafana_namespace: str | None = None,
+    grafana_installed: bool = False,
+    grafana_reused: bool = False,
+) -> list[dict[str, str]]:
+    """Explain what happens to separate monitoring/Grafana namespaces during deletion."""
+    warnings = _namespace_kept_or_deleted_warnings(
+        cluster_id,
+        namespace=monitoring_namespace,
+        lens_namespace=lens_namespace,
+        installed=monitoring_installed,
+        reused=monitoring_reused,
+        delete_lens_namespace=delete_lens_namespace,
+        label="monitoring stack",
+        reused_code="monitoring_reused",
+        deleted_code="monitoring_namespace_deleted",
+        kept_code="monitoring_namespace_kept",
+    )
+    if grafana_namespace:
+        grafana_warnings = _namespace_kept_or_deleted_warnings(
+            cluster_id,
+            namespace=grafana_namespace,
+            lens_namespace=lens_namespace,
+            installed=grafana_installed,
+            reused=grafana_reused,
+            delete_lens_namespace=delete_lens_namespace,
+            label="Grafana",
+            reused_code="grafana_reused",
+            deleted_code="grafana_namespace_deleted",
+            kept_code="grafana_namespace_kept",
+        )
+        warnings.extend(grafana_warnings)
+    return warnings
+
+
+#: Known Lens-managed Helm release names per gateway provider. CRD-only charts
+#: (``aieg-crd``, ``agentgateway-crds``) are deliberately absent: uninstalling
+#: them would delete cluster-wide CRDs and every CR even when ``deleteCrds`` is
+#: off. CRD deletion stays gated by the explicit ``deleteCrds`` option and the
+#: created-CRD proof.
+_GATEWAY_PROVIDER_RELEASE_NAMES: dict[str, tuple[str, ...]] = {
+    "istio": ("istiod",),
+    "envoy-ai-gateway": ("aieg", "eg"),
+    "agentgateway": ("agentgateway",),
+}
+
+#: Model-service handoff ConfigMaps are labelled with this cluster identifier.
+_MODEL_SERVICE_HANDOFF_LABEL = "lens.llm-d.ai/model-service-handoff"
+_MODEL_SERVICE_CLUSTER_LABEL = "lens.llm-d.ai/cluster"
+
+
+def _sanitize_cluster_label_value(cluster_id: str) -> str:
+    """Kubernetes-valid label value used by the model-service handoff markers."""
+    value = re.sub(r"[^A-Za-z0-9_.-]", "-", str(cluster_id)).strip("-._")[:63].strip("-._")
+    return value or "cluster"
+
+
+def _dedupe_cleanup_ops(operations: Sequence[Any]) -> list[Any]:
+    """Drop repeated cleanup operations, keeping the first occurrence by id."""
+    seen: set[str] = set()
+    result: list[Any] = []
+    for operation in operations:
+        op_id = str(getattr(operation, "id", ""))
+        if op_id and op_id in seen:
+            continue
+        if op_id:
+            seen.add(op_id)
+        result.append(operation)
+    return result
+
+
+def _lens_namespace_release_cleanup_ops(
+    *,
+    namespace: str,
+    provider: str,
+    monitoring_namespace: str,
+    monitoring_installed: bool,
+    grafana_namespace: str,
+    grafana_installed: bool,
+    ipp_installed: bool,
+    gateway_installed: bool,
+    exporter_specs: Sequence[Any],
+) -> list[Any]:
+    """Helm releases and per-namespace RBAC owned by Lens inside a deleted namespace.
+
+    Added regardless of whether the current cluster installed or reused the
+    component: deleting the namespace would remove the namespaced objects but
+    leave Helm's cluster-scoped resources (and Lens' hashed metrics-reader
+    binding) orphaned, so Lens uninstalls first.
+    """
+    from llm_d_lens.cluster.remediation import CleanupOperation  # noqa: PLC0415
+    from llm_d_lens.monitoring.cluster_stack.service import (  # noqa: PLC0415
+        DEFAULT_MONITORING_NAMESPACE,
+        GRAFANA_RELEASE,
+        KUBE_PROMETHEUS_STACK_RELEASE,
+        metrics_reader_binding_name,
+        monitoring_namespace_hash,
+    )
+
+    operations: list[Any] = []
+    seen: set[str] = set()
+
+    def add(op_id: str, release: str, title: str, *, lens_owned: bool = False) -> None:
+        if not release or op_id in seen:
+            return
+        seen.add(op_id)
+        operations.append(
+            CleanupOperation(
+                id=op_id,
+                title=title,
+                kind="helm_release",
+                name=release,
+                namespace=namespace,
+                required=True,
+                lens_owned=lens_owned,
+            )
+        )
+
+    # These run before the namespace operation even when the current cluster
+    # "reused" the component: deleting the namespace first would remove the
+    # Helm release secret and skip the uninstall of its cluster-scoped objects.
+    if monitoring_namespace == namespace:
+        add(
+            "monitoring.release.llmd",
+            KUBE_PROMETHEUS_STACK_RELEASE,
+            f"Uninstall monitoring Helm release {KUBE_PROMETHEUS_STACK_RELEASE} in {namespace}",
+            lens_owned=monitoring_installed,
+        )
+    if grafana_namespace == namespace:
+        add(
+            "monitoring.grafana.release",
+            GRAFANA_RELEASE,
+            f"Uninstall Lens Grafana Helm release {GRAFANA_RELEASE} in {namespace}",
+            lens_owned=grafana_installed,
+        )
+    if provider and provider != "gke":
+        add(
+            "ipp.release.lens-ipp",
+            "lens-ipp",
+            f"Uninstall Inference Payload Processor Helm release lens-ipp in {namespace}",
+            lens_owned=ipp_installed,
+        )
+        for release in _GATEWAY_PROVIDER_RELEASE_NAMES.get(provider, ()):
+            add(
+                f"gateway.release.{release}",
+                release,
+                f"Uninstall gateway provider Helm release {release} in {namespace}",
+                lens_owned=gateway_installed,
+            )
+    for spec in exporter_specs:
+        if spec.namespace != namespace:
+            continue
+        add(
+            f"monitoring.accelerator.{spec.provider_id}.release",
+            spec.release_name,
+            f"Uninstall {spec.display_name} exporter Helm release {spec.release_name} in {namespace}",
+            lens_owned=True,
+        )
+
+    if monitoring_namespace == namespace and namespace != DEFAULT_MONITORING_NAMESPACE:
+        try:
+            ns_hash = monitoring_namespace_hash(namespace)
+        except ValueError:
+            ns_hash = None
+        if ns_hash is not None:
+            binding = metrics_reader_binding_name(namespace)
+            operations.append(
+                CleanupOperation(
+                    id=f"monitoring.rbac.binding.{ns_hash}",
+                    title=f"Delete ClusterRoleBinding {binding}",
+                    kind="clusterrolebinding",
+                    name=binding,
+                    namespace=None,
+                    required=True,
+                )
+            )
+    return operations
+
+
+def _handoff_cleanup_ops(
+    *,
+    cluster_id: str,
+    marker_namespace: str | None,
+    kubeconfig_namespace: str | None,
+    plan: Any | None,
+    plan_hash_val: str | None,
+) -> list[Any]:
+    """Lens-owned handoff/cleanup markers removed when the cluster record is deleted."""
+    from llm_d_lens.cluster.remediation import CleanupOperation  # noqa: PLC0415
+
+    operations: list[Any] = []
+    if marker_namespace and plan is not None and plan_hash_val:
+        operations.append(
+            CleanupOperation(
+                id="handoff.marker",
+                title=(
+                    f"Delete provisioning handoff marker {marker_namespace}/lens-admin-handoff-{plan_hash_val[:16]}"
+                ),
+                kind="configmap",
+                name=f"lens-admin-handoff-{plan_hash_val[:16]}",
+                namespace=marker_namespace,
+                required=False,
+            )
+        )
+    model_service_namespace = kubeconfig_namespace or marker_namespace
+    if model_service_namespace:
+        label = _sanitize_cluster_label_value(cluster_id)
+        operations.append(
+            CleanupOperation(
+                id="handoff.model_service",
+                title=(
+                    f"Delete model-service handoff markers for this cluster in {model_service_namespace} "
+                    f"(label {_MODEL_SERVICE_CLUSTER_LABEL}={label})"
+                ),
+                kind="configmap-selector",
+                name="lens-ms-handoff",
+                namespace=model_service_namespace,
+                selector=f"{_MODEL_SERVICE_HANDOFF_LABEL}=true,{_MODEL_SERVICE_CLUSTER_LABEL}={label}",
+                required=False,
+            )
+        )
+    return _dedupe_cleanup_ops(operations)
+
+
 def _build_cleanup_inventory(cluster: registry.Cluster) -> _CleanupInventory:
     from llm_d_lens.cluster.remediation import CleanupOperation, cleanup_digest  # noqa: PLC0415
     from llm_d_lens.model_service.gateway_ops import DEFAULT_GATEWAY_NAME  # noqa: PLC0415
@@ -3936,8 +4408,13 @@ def _build_cleanup_inventory(cluster: registry.Cluster) -> _CleanupInventory:
     monitoring_entry_ns = str((locations.get("monitoring") or {}).get("namespace") or "").strip()
     if monitoring_installed and monitoring_entry_ns:
         monitoring_namespace = monitoring_entry_ns
+    grafana_installed = _cleanup_component_state(locations, "monitoring.grafana") == COMPONENT_STATE_INSTALLED
+    grafana_namespace = (plan.monitoring.grafana_namespace if plan is not None else None) or monitoring_namespace
+    grafana_entry_ns = str((locations.get("monitoring.grafana") or {}).get("namespace") or "").strip()
+    if grafana_installed and grafana_entry_ns:
+        grafana_namespace = grafana_entry_ns
     exporter_specs: list[Any] = []
-    if monitoring_mode == "managed" and install_exporters and plan_accelerators:
+    if install_exporters and plan_accelerators:
         for spec in _accelerator_cleanup_specs(plan_accelerators):
             key = f"exporter:{spec.provider_id}"
             if _cleanup_component_state(locations, key) != COMPONENT_STATE_INSTALLED:
@@ -3961,6 +4438,8 @@ def _build_cleanup_inventory(cluster: registry.Cluster) -> _CleanupInventory:
         create_target_namespaces.add(plan_ns)
     if monitoring_mode == "managed":
         create_target_namespaces.add(monitoring_namespace)
+        if grafana_installed:
+            create_target_namespaces.add(grafana_namespace)
         for spec in exporter_specs:
             if spec.namespace not in _PROTECTED_NAMESPACES:
                 create_target_namespaces.add(spec.namespace)
@@ -3994,11 +4473,25 @@ def _build_cleanup_inventory(cluster: registry.Cluster) -> _CleanupInventory:
     gateway_installed = (
         _cleanup_component_state(locations, f"gateway:{provider}") == COMPONENT_STATE_INSTALLED if provider else False
     )
+    ipp_installed = _cleanup_component_state(locations, "ipp") == COMPONENT_STATE_INSTALLED
     if gateway_is_lens_namespace:
         # The explicit deleteLensNamespace option owns the lens namespace. It
         # may have pre-existed (namespaceMode=existing), so the preview warns
         # about that; component cleanup below never deletes it anonymously.
+        # Uninstall Lens-managed Helm releases first (even reused ones) so the
+        # chart's cluster-scoped RBAC is removed instead of orphaned.
         gateway_ops = [
+            *_lens_namespace_release_cleanup_ops(
+                namespace=gateway_namespace,
+                provider=provider,
+                monitoring_namespace=monitoring_namespace,
+                monitoring_installed=monitoring_installed,
+                grafana_namespace=grafana_namespace,
+                grafana_installed=grafana_installed,
+                ipp_installed=ipp_installed,
+                gateway_installed=gateway_installed,
+                exporter_specs=exporter_specs,
+            ),
             CleanupOperation(
                 id="gateway.namespace",
                 title=f"Delete Gateway namespace {gateway_namespace}",
@@ -4006,7 +4499,7 @@ def _build_cleanup_inventory(cluster: registry.Cluster) -> _CleanupInventory:
                 name=gateway_namespace,
                 namespace=None,
                 required=True,
-            )
+            ),
         ]
     elif gateway_installed:
         gateway_ops = _shared_gateway_cleanup_ops(
@@ -4130,24 +4623,24 @@ def _build_cleanup_inventory(cluster: registry.Cluster) -> _CleanupInventory:
                 )
             )
 
-    handoff_marker_op: CleanupOperation | None = None
-    if plan is not None and plan_hash_val and raw_handoff_ns:
-        handoff_marker_op = CleanupOperation(
-            id="handoff.marker",
-            title=f"Delete provisioning handoff marker {raw_handoff_ns}/lens-admin-handoff-{plan_hash_val[:16]}",
-            kind="configmap",
-            name=f"lens-admin-handoff-{plan_hash_val[:16]}",
-            namespace=raw_handoff_ns,
-            required=False,
+    handoff_ops = tuple(
+        _handoff_cleanup_ops(
+            cluster_id=cluster.id,
+            marker_namespace=marker_namespace,
+            kubeconfig_namespace=kubeconfig_ns,
+            plan=plan,
+            plan_hash_val=plan_hash_val,
         )
+    )
 
-    if monitoring_mode == "managed" and monitoring_installed:
+    if monitoring_installed or grafana_installed or exporter_specs or (plan is not None and plan.monitoring.enabled):
         shared_namespaces, other_managed, shared_providers, shared_exporter_namespaces = _shared_monitoring_state(
             cluster.id
         )
         monitoring_ops = _build_monitoring_cleanup_ops(
-            monitoring_mode=monitoring_mode,
+            cluster_id=cluster.id,
             monitoring_namespace=monitoring_namespace,
+            monitoring_installed=monitoring_installed,
             exporter_specs=exporter_specs,
             non_deletable_namespaces=non_deletable_namespaces,
             gateway_namespace=gateway_namespace,
@@ -4156,9 +4649,16 @@ def _build_cleanup_inventory(cluster: registry.Cluster) -> _CleanupInventory:
             other_managed=other_managed,
             shared_providers=shared_providers,
             shared_exporter_namespaces=shared_exporter_namespaces,
+            grafana_namespace=grafana_namespace,
+            grafana_installed=grafana_installed,
         )
     else:
         monitoring_ops = []
+
+    # A lens-namespace deletion already planned these releases/RBAC above;
+    # never list or run them twice.
+    gateway_op_ids = {op.id for op in gateway_ops}
+    monitoring_ops = [op for op in monitoring_ops if op.id not in gateway_op_ids]
 
     all_required_ops = tuple(op for op in [*gateway_ops, *hf_ops, *monitoring_ops] if op.required)
     expected_digest = cleanup_digest(cluster.id, all_required_ops)
@@ -4173,12 +4673,12 @@ def _build_cleanup_inventory(cluster: registry.Cluster) -> _CleanupInventory:
         isolated_gateway_ns=isolated_gateway_ns,
         gateway_ops=tuple(gateway_ops),
         hf_ops=tuple(hf_ops),
-        handoff_marker_op=handoff_marker_op,
         plan_secret_in_isolated_gateway=plan_secret_in_isolated_gateway,
         plan_secret_in_deleted_ns=plan_secret_in_deleted_ns,
         all_required_ops=all_required_ops,
         expected_digest=expected_digest,
         monitoring_ops=tuple(monitoring_ops),
+        handoff_ops=handoff_ops,
     )
 
 
@@ -4222,6 +4722,21 @@ async def _run_delete_operation(
         return await delete_secret(op.name, namespace=op.namespace, cluster_id=cluster_id, **runner_kwargs)
     if op.kind == "secret":
         return await delete_secret(op.name, namespace=op.namespace, cluster_id=cluster_id, **runner_kwargs)
+    if op.kind == "configmap-selector":
+        active = _cleanup_runner(cluster_id, runner=runner, kubeconfig_path=kubeconfig_path)
+        return await active.run(
+            [
+                "kubectl",
+                "delete",
+                "configmaps",
+                "--namespace",
+                op.namespace or "",
+                "-l",
+                op.selector or op.name,
+                "--ignore-not-found=true",
+            ],
+            timeout=60,
+        )
     if op.kind == "namespace-contents":
         from llm_d_lens.deploy.namespace_pool import (  # noqa: PLC0415
             NamespacePoolError,
@@ -4278,9 +4793,14 @@ async def _run_delete_operation(
             )
         return CommandResult(argv, 1, "", str(released.get("error") or "Forbidden: could not release the claim Lease"))
     if op.kind == "helm_release":
+        from llm_d_lens.cluster.models import LENS_HELM_RELEASE_SELECTOR  # noqa: PLC0415
+
         active = _cleanup_runner(cluster_id, runner=runner, kubeconfig_path=kubeconfig_path)
+        selector = f"owner=helm,name={op.name}"
+        if not getattr(op, "lens_owned", False):
+            selector = f"{selector},{LENS_HELM_RELEASE_SELECTOR}"
         probe = await active.run(
-            ["kubectl", "get", "secret", "-n", op.namespace, "-l", f"owner=helm,name={op.name}", "-o", "name"],
+            ["kubectl", "get", "secret", "-n", op.namespace, "-l", selector, "-o", "name"],
             timeout=15,
         )
         if _is_not_found_output(probe) or (probe.returncode == 0 and not (probe.stdout or "").strip()):
@@ -4318,8 +4838,27 @@ async def _probe_operation_exists(
         # absence cannot be probed as a single object; the administrator script's
         # completion marker is the verification.
         return "forbidden"
-    if op.kind == "helm_release":
-        argv = ["kubectl", "get", "secret", "-n", op.namespace, "-l", f"owner=helm,name={op.name}", "-o", "name"]
+    if op.kind == "configmap-selector":
+        # A selector delete has no single object to get; list the matching set so
+        # an empty set counts as already cleaned up.
+        argv = [
+            "kubectl",
+            "get",
+            "configmaps",
+            "--namespace",
+            op.namespace or "",
+            "-l",
+            op.selector or op.name,
+            "-o",
+            "name",
+        ]
+    elif op.kind == "helm_release":
+        from llm_d_lens.cluster.models import LENS_HELM_RELEASE_SELECTOR  # noqa: PLC0415
+
+        selector = f"owner=helm,name={op.name}"
+        if not getattr(op, "lens_owned", False):
+            selector = f"{selector},{LENS_HELM_RELEASE_SELECTOR}"
+        argv = ["kubectl", "get", "secret", "-n", op.namespace, "-l", selector, "-o", "name"]
     else:
         kubectl_resource, _ = _CLEANUP_KIND_SPECS[op.kind]
         argv = ["kubectl", "get", kubectl_resource, op.name]
@@ -4574,6 +5113,54 @@ def _raise_gateway_cleanup_failed(
     raise error
 
 
+def _draft_has_started(cluster_id: str) -> bool:
+    """Whether a draft may already have created Kubernetes resources.
+
+    Never-started drafts are discarded directly even when their plan would
+    schedule cleanup: the stored plan alone is not evidence that the plan ran.
+    Real evidence is an execution ledger/token, recorded installs or admin
+    marker state, a recorded Storage volume, or an issued administrator script.
+    """
+    from llm_d_lens.cluster import execution  # noqa: PLC0415 - avoids an import cycle
+
+    try:
+        if execution.operations(cluster_id):
+            return True
+    except Exception:  # noqa: BLE001 - an unreadable ledger is not proof of execution
+        logger.debug("Could not read the execution ledger for %s", cluster_id, exc_info=True)
+    try:
+        state = execution.state(cluster_id) or {}
+        if any(state.get(key) for key in ("token", "started_at", "heartbeat_at")):
+            return True
+    except Exception:  # noqa: BLE001 - an unreadable lock is not proof of execution
+        logger.debug("Could not read the execution state for %s", cluster_id, exc_info=True)
+    try:
+        if _has_storage_volumes(cluster_id):
+            return True
+    except Exception:  # noqa: BLE001 - Storage lookups must not block draft deletion
+        logger.debug("Could not read Storage volumes for %s", cluster_id, exc_info=True)
+    try:
+        from llm_d_lens.db.dao.cluster import ClusterDao  # noqa: PLC0415
+
+        stored = ClusterDao().get_component_detections(cluster_id) or {}
+    except Exception:  # noqa: BLE001 - missing detection state is not proof of execution
+        stored = {}
+    if not isinstance(stored, Mapping):
+        return False
+    if stored.get("adminScriptIssuedAt"):
+        return True
+    if stored.get("namespaces") or stored.get("crdsCreated"):
+        return True
+    authoritative = stored.get("authoritative")
+    if isinstance(authoritative, Mapping):
+        for entry in authoritative.values():
+            if not isinstance(entry, Mapping):
+                continue
+            if str(entry.get("state") or "") == "installed" or str(entry.get("source") or "") == "admin":
+                return True
+    return False
+
+
 async def _cleanup_cluster_resources(
     cluster: registry.Cluster,
     *,
@@ -4603,9 +5190,15 @@ async def _cleanup_cluster_resources(
             status_code=409,
             code="cluster_has_storage_volumes",
         )
+    if cluster.draft and allow_admin_handoff and not _draft_has_started(cluster_id):
+        # The stored plan alone is not evidence that anything ran; a draft with
+        # no execution evidence must be discarded without Kubernetes cleanup or
+        # egress checks, even if its plan would schedule component ops.
+        return []
     from llm_d_lens.cluster.remediation import (  # noqa: PLC0415
         CleanupOperation,
         cleanup_digest,
+        cleanup_marker_reader_role_name,
         render_admin_cleanup_script,
     )
     from llm_d_lens.infrastructure.kubernetes import delete_secret  # noqa: PLC0415
@@ -4636,6 +5229,34 @@ async def _cleanup_cluster_resources(
         ownership_warning = _namespace_ownership_warning(cluster, base_inventory)
         if ownership_warning is not None:
             warnings.append(ownership_warning)
+    _, monitoring_ns_for_delete, _, _ = _monitoring_plan_summary(base_inventory.plan, base_inventory.raw_plan)
+    locations_for_delete = _cleanup_component_locations(cluster_id)
+    monitoring_state_for_delete = _cleanup_component_state(locations_for_delete, "monitoring")
+    monitoring_installed_for_delete = monitoring_state_for_delete == "installed"
+    grafana_state_for_delete = _cleanup_component_state(locations_for_delete, "monitoring.grafana")
+    grafana_ns_for_delete = monitoring_ns_for_delete
+    if base_inventory.plan is not None:
+        grafana_ns_for_delete = base_inventory.plan.monitoring.grafana_namespace or grafana_ns_for_delete
+    elif isinstance(base_inventory.raw_plan, Mapping):
+        mon_raw = base_inventory.raw_plan.get("monitoring")
+        if isinstance(mon_raw, Mapping):
+            grafana_ns_for_delete = (
+                _safe_dns1123_label(mon_raw.get("grafanaNamespace") or mon_raw.get("grafana_namespace"))
+                or grafana_ns_for_delete
+            )
+    warnings.extend(
+        _monitoring_namespace_warnings(
+            cluster_id,
+            monitoring_namespace=monitoring_ns_for_delete,
+            lens_namespace=_deletion_lens_namespace(cluster) or "",
+            monitoring_installed=monitoring_installed_for_delete,
+            delete_lens_namespace=delete_lens_namespace,
+            monitoring_reused=monitoring_state_for_delete == "skipped-existing",
+            grafana_namespace=grafana_ns_for_delete,
+            grafana_installed=grafana_state_for_delete == "installed",
+            grafana_reused=grafana_state_for_delete == "skipped-existing",
+        )
+    )
     from llm_d_lens.deploy.namespace_pool import is_pool_namespace  # noqa: PLC0415
 
     def _deletable(op: Any) -> bool:
@@ -4644,11 +5265,13 @@ async def _cleanup_cluster_resources(
 
     gateway_ops = tuple(op for op in base_inventory.gateway_ops if _deletable(op)) if delete_lens_namespace else ()
     hf_ops = tuple(op for op in base_inventory.hf_ops if _deletable(op)) if delete_lens_namespace else ()
-    monitoring_ops = (
-        tuple(op for op in base_inventory.monitoring_ops if _deletable(op)) if delete_lens_namespace else ()
+    monitoring_ops = tuple(
+        op
+        for op in _selected_monitoring_ops(base_inventory, delete_lens_namespace=delete_lens_namespace)
+        if _deletable(op)
     )
     lens_ops = [*gateway_ops, *hf_ops, *monitoring_ops]
-    all_ops = [*lens_ops, *deployment_ops, *crd_ops]
+    all_ops = [*lens_ops, *deployment_ops, *crd_ops, *base_inventory.handoff_ops]
     all_required_ops = tuple(op for op in all_ops if op.required)
     expected_digest = (
         base_inventory.expected_digest
@@ -4669,10 +5292,24 @@ async def _cleanup_cluster_resources(
         # Nothing to clean: remove only the Lens record, never touch Kubernetes.
         return []
 
+    if not all_required_ops and cluster.draft:
+        # A draft that never started has no required Kubernetes resources; it can
+        # be discarded directly even if its stored kubeconfig is unreachable.
+        return []
+
     if runner is None:
         try:
             _validate_cleanup_egress(cluster_id, kubeconfig_path=kubeconfig_path)
         except EgressBlockedError as error:
+            if not all_required_ops and not cluster.draft:
+                # Record-only deletion: handoff markers are best-effort and must
+                # not block removing the cluster record when the API is unreachable.
+                logger.debug(
+                    "Cluster %s unreachable during record-only deletion; leaving handoff markers: %s",
+                    cluster_id,
+                    error.reason,
+                )
+                return []
             if confirm_admin_cleanup:
                 _audit_confirm_admin_cleanup(
                     cluster_id=cluster_id,
@@ -4683,13 +5320,6 @@ async def _cleanup_cluster_resources(
                     actor_username=actor_username,
                 )
                 return [item.id for item in inventory.all_required_ops]
-            if cluster.draft and allow_admin_handoff:
-                logger.warning(
-                    "Draft cluster %s kubeconfig blocked by egress policy (%s); deleting draft record",
-                    cluster_id,
-                    error.reason,
-                )
-                return []
             if allow_admin_handoff and error.reason in {"dns_failed", "unreachable"}:
                 _raise_gateway_cleanup_failed(
                     cluster_id=cluster_id,
@@ -4738,11 +5368,6 @@ async def _cleanup_cluster_resources(
                     actor_username=actor_username,
                 )
                 return [item.id for item in completed_ops if item.required]
-            if cluster.draft and allow_admin_handoff:
-                logger.warning(
-                    "Draft cluster %s cleanup unreachable on %s; deleting draft best-effort", cluster_id, op.id
-                )
-                return [item.id for item in completed_ops if item.required]
             _raise_gateway_cleanup_failed(
                 cluster_id=cluster_id,
                 message=f"Could not clean up {op.title}; cluster record retained. Retry deletion.",
@@ -4767,9 +5392,6 @@ async def _cleanup_cluster_resources(
                     actor_username=actor_username,
                 )
                 return [item.id for item in completed_ops if item.required]
-            if cluster.draft and allow_admin_handoff:
-                logger.warning("Draft cluster %s cleanup failed on %s; deleting draft best-effort", cluster_id, op.id)
-                return [item.id for item in completed_ops if item.required]
             _raise_gateway_cleanup_failed(
                 cluster_id=cluster_id,
                 message=f"Could not clean up {op.title}; cluster record retained. Retry deletion.",
@@ -4778,6 +5400,38 @@ async def _cleanup_cluster_resources(
                 completed_ops=completed_ops,
                 warnings=[item["message"] for item in warnings],
             )
+
+    # Lens-owned handoff/cleanup markers live in the kubeconfig or marker
+    # namespace, not in the deleted component namespaces. Best-effort on every
+    # deletion path: a permission denial must not block record-only deletion.
+    for op in inventory.handoff_ops:
+        try:
+            handoff_res = await _run_delete_operation(
+                op,
+                cluster_id=cluster_id,
+                runner=runner,
+                kubeconfig_path=kubeconfig_path,
+            )
+        except (FileNotFoundError, TimeoutError, OSError) as error:
+            logger.debug("Best-effort handoff marker cleanup skipped for %s: %s", cluster_id, error)
+            best_effort_forbidden_ops.append(op)
+            continue
+        except Exception as error:  # noqa: BLE001 - handoff marker cleanup never crashes deletion
+            logger.debug("Best-effort handoff marker delete failed for %s: %s", cluster_id, error)
+            best_effort_forbidden_ops.append(op)
+            continue
+        if handoff_res.returncode == 0 or _is_not_found_output(handoff_res):
+            completed_ops.append(op)
+        elif _is_forbidden_output(handoff_res):
+            best_effort_forbidden_ops.append(op)
+        else:
+            logger.debug(
+                "Handoff marker cleanup failed for %s (%s): %s",
+                cluster_id,
+                op.id,
+                handoff_res.stderr,
+            )
+            best_effort_forbidden_ops.append(op)
 
     # Step A (1): Gateway cleanup (preserves fast-fail on unreachable/non-403).
     for op in inventory.gateway_ops:
@@ -4801,13 +5455,6 @@ async def _cleanup_cluster_resources(
                     reason="cluster_unreachable",
                     actor_user_id=actor_user_id,
                     actor_username=actor_username,
-                )
-                return [op.id for op in completed_ops if op.required]
-            if cluster.draft and allow_admin_handoff:
-                logger.warning(
-                    "Draft cluster %s Gateway cleanup unreachable; deleting draft best-effort: %s",
-                    cluster_id,
-                    error,
                 )
                 return [op.id for op in completed_ops if op.required]
             logger.warning("Gateway namespace cleanup failed for cluster %s: %s", cluster_id, error)
@@ -4849,13 +5496,6 @@ async def _cleanup_cluster_resources(
                     reason="cleanup_command_failed",
                     actor_user_id=actor_user_id,
                     actor_username=actor_username,
-                )
-                return [op.id for op in completed_ops if op.required]
-            if cluster.draft and allow_admin_handoff:
-                logger.warning(
-                    "Draft cluster %s Gateway cleanup failed; deleting draft best-effort: %s",
-                    cluster_id,
-                    result.stderr,
                 )
                 return [op.id for op in completed_ops if op.required]
             logger.warning("Gateway namespace cleanup failed for cluster %s: %s", cluster_id, result.stderr)
@@ -4976,13 +5616,6 @@ async def _cleanup_cluster_resources(
                         actor_username=actor_username,
                     )
                     return [item.id for item in completed_ops if item.required]
-                if cluster.draft and allow_admin_handoff:
-                    logger.warning(
-                        "Draft cluster %s cleanup unreachable on %s; deleting draft best-effort",
-                        cluster_id,
-                        op.id,
-                    )
-                    return [item.id for item in completed_ops if item.required]
                 if not allow_admin_handoff:
                     continue
                 _raise_gateway_cleanup_failed(
@@ -5031,13 +5664,6 @@ async def _cleanup_cluster_resources(
                         actor_username=actor_username,
                     )
                     return [item.id for item in completed_ops if item.required]
-                if cluster.draft and allow_admin_handoff:
-                    logger.warning(
-                        "Draft cluster %s cleanup failed on %s; deleting draft best-effort",
-                        cluster_id,
-                        op.id,
-                    )
-                    return [item.id for item in completed_ops if item.required]
                 if allow_admin_handoff:
                     _raise_gateway_cleanup_failed(
                         cluster_id=cluster_id,
@@ -5047,31 +5673,7 @@ async def _cleanup_cluster_resources(
                         completed_ops=completed_ops,
                     )
 
-        # Best-effort cleanup of the provisioning admin handoff marker ConfigMap.
-        if inventory.handoff_marker_op is not None:
-            try:
-                marker_res = await _run_delete_operation(
-                    inventory.handoff_marker_op,
-                    cluster_id=cluster_id,
-                    runner=runner,
-                    kubeconfig_path=kubeconfig_path,
-                )
-                if marker_res.returncode == 0 or _is_not_found_output(marker_res):
-                    completed_ops.append(inventory.handoff_marker_op)
-                elif _is_forbidden_output(marker_res):
-                    best_effort_forbidden_ops.append(inventory.handoff_marker_op)
-            except Exception as error:  # noqa: BLE001 - handoff marker cleanup never blocks deletion
-                logger.debug("Best-effort handoff marker delete failed for %s: %s", cluster_id, error)
-
     if not forbidden_ops:
-        return [op.id for op in completed_ops if op.required]
-
-    if cluster.draft and allow_admin_handoff:
-        logger.warning(
-            "Draft cluster %s cleanup hit permission denial (%s); deleting draft record best-effort",
-            cluster_id,
-            ", ".join(op.id for op in forbidden_ops),
-        )
         return [op.id for op in completed_ops if op.required]
 
     if confirm_admin_cleanup:
@@ -5132,15 +5734,25 @@ async def _cleanup_cluster_resources(
     # Step B: Render admin cleanup script and return 409 cluster_admin_cleanup_required.
     script_ops = [*still_present_ops, *invisible_ops, *best_effort_forbidden_ops]
     extra_warnings: list[str] = []
+    marker_unconfirmed = marker_info["status"] == "unconfirmed"
     marker_payload = {**marker_info, "status": "still_present", "verified": False} if still_present_ops else marker_info
-    can_verify_marker = bool(inventory.marker_namespace) and marker_payload["status"] != "unconfirmed"
+    can_verify_marker = bool(inventory.marker_namespace) and not marker_unconfirmed
     confirm_required = not can_verify_marker
-    if inventory.marker_namespace and marker_payload["status"] == "unconfirmed":
+    if inventory.marker_namespace and marker_unconfirmed:
         extra_warnings.append(
             "The stored kubeconfig could not read the cleanup marker ConfigMap; "
             "after running the script, use Confirm & Delete Record."
         )
 
+    marker_rbac_subject: Mapping[str, Any] | None = None
+    grant_marker_read = bool(inventory.marker_namespace) and marker_unconfirmed
+    if grant_marker_read:
+        from llm_d_lens.cluster.evaluator import detect_kubeconfig_subject  # noqa: PLC0415
+
+        try:
+            marker_rbac_subject = await detect_kubeconfig_subject(cluster_id)
+        except Exception:  # noqa: BLE001 - keep the Role and warn about a manual binding
+            marker_rbac_subject = None
     rendered = render_admin_cleanup_script(
         cluster_id=cluster_id,
         operations=script_ops,
@@ -5148,6 +5760,9 @@ async def _cleanup_cluster_resources(
         protected_namespaces=inventory.non_deletable_namespaces,
         warnings=[*extra_warnings, *(item["message"] for item in warnings)],
         cleanup_digest_override=inventory.expected_digest,
+        grant_marker_read=grant_marker_read,
+        marker_rbac_subject=marker_rbac_subject,
+        marker_rbac_role_name=cleanup_marker_reader_role_name(cluster_id),
     )
     raise ClusterOverviewError(
         "Orchestration administrator cleanup is required before this cluster record can be deleted.",

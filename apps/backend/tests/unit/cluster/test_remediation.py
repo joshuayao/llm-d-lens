@@ -28,6 +28,7 @@ from llm_d_lens.cluster.remediation import (
     cleanup_cluster_label_value,
     cleanup_digest,
     cleanup_marker_name,
+    cleanup_marker_reader_role_name,
     render_admin_cleanup_script,
     render_admin_operations_script,
     resolve_chart_crds,
@@ -1277,7 +1278,7 @@ def test_monitoring_stack_appends_nodeport_discovery_and_populates_marker(monkey
         admin_operation_ids=["monitoring.stack"],
     )
 
-    assert seen_calls == [{"monitoring_namespace": LENS_NAMESPACE, "emit_marker_vars": True}]
+    assert seen_calls == [{"monitoring_namespace": "obs-mon", "emit_marker_vars": True}]
     assert generated.script.rindex("write_marker complete") > generated.script.rindex(
         'MONITORING_PROMETHEUS_NODE_PORT="30900"'
     )
@@ -1323,6 +1324,7 @@ def test_render_admin_cleanup_script_orders_helm_rbac_and_namespace_and_validate
             name="llmd",
             namespace="llm-d-monitoring",
             required=True,
+            lens_owned=True,
         ),
     ]
     rendered = render_admin_cleanup_script(
@@ -1848,7 +1850,9 @@ def test_gateway_ipp_renders_and_executes_in_admin_remediation_script(
     cmds = cmd_log.read_text()
     assert (
         f"helm upgrade --install lens-ipp {inference_payload_processor_chart()} "
-        f"--namespace {LENS_NAMESPACE} --version {inference_payload_processor_version()} "
+        f"--namespace {LENS_NAMESPACE} "
+        "--labels lens.llm-d.ai/managed-by=lens,lens.llm-d.ai/release-owner=lens "
+        f"--version {inference_payload_processor_version()} "
         "--values "
     ) in cmds
     assert f"kubectl patch deploy lens-ipp -n {LENS_NAMESPACE} --type=strategic -p " in cmds
@@ -2095,6 +2099,27 @@ def _render_gateway_manifests_only(plan):
     )
 
 
+def test_render_admin_script_discovers_gateway_endpoint_when_gateway_is_reused():
+    plan = _plan(gateway={"provider": "envoy-ai-gateway", "namespace": "lens-gateway", "name": "lens-gateway"})
+
+    generated = _render(plan, ["gateway.namespace"])
+
+    script = generated.script
+    assert "Gateway already exists; record its NodePort for the completion marker." in script
+    assert "gateway.envoyproxy.io/owning-gateway-name=lens-gateway" in script
+    assert "printf '  gatewayPort: \"%s\"\\n'" in script
+    assert 'GATEWAY_NODE_ADDRESS=""' in script
+    assert script.rindex("GATEWAY_NODE_ADDRESS") < script.rindex("write_marker complete")
+
+
+def test_render_admin_script_omits_gateway_discovery_for_non_nodeport_provider():
+    plan = _plan(gateway={"provider": "gke", "namespace": "lens-gateway", "name": "lens-gateway"})
+
+    generated = _render(plan, ["gateway.namespace"])
+
+    assert "Gateway already exists; record its NodePort for the completion marker." not in generated.script
+
+
 def test_gateway_programmed_wait_supports_all_providers_and_respects_service_type(tmp_path, monkeypatch):
     monkeypatch.delenv("LENS_GATEWAY_SERVICE_TYPE", raising=False)
 
@@ -2106,6 +2131,13 @@ def test_gateway_programmed_wait_supports_all_providers_and_respects_service_typ
     assert "name: lens-gateway-proxy" in envoy_default.script
     assert '"group":"gateway.envoyproxy.io","kind":"EnvoyProxy","name":"lens-gateway-proxy"' in envoy_default.script
     assert "gateway.envoyproxy.io/owning-gateway-name=lens-gateway" in envoy_default.script
+    assert (
+        "gateway.envoyproxy.io/owning-gateway-name=lens-gateway,"
+        "gateway.envoyproxy.io/owning-gateway-namespace=lens-system-0123456789abcdef"
+    ) in envoy_default.script
+    assert "kubectl get svc -A -l" in envoy_default.script
+    assert "printf '  gatewayPort: \"%s\"\\n'" in envoy_default.script
+    assert 'GATEWAY_NODE_ADDRESS=""' in envoy_default.script
     assert "--namespace lens-system-0123456789abcdef" in envoy_default.script
 
     envoy_lb = _render_gateway_manifests_only(
@@ -2420,8 +2452,20 @@ def test_gateway_wait_bash_pending_loadbalancer_service_fallback(tmp_path, provi
     assert (state / "patched").exists()
     calls = [json.loads(line) for line in (state / "calls.jsonl").read_text().splitlines()]
     svc_gets = [c for c in calls if c[:2] == ["get", "svc"]]
-    assert len(svc_gets) == 4  # 2 checks x (type + ingress)
+    assert len(svc_gets) == 5  # 2 checks x (type + ingress) + the marker port discovery
     assert expected_svc_ns in svc_gets[0]
+    if provider == "envoy-ai-gateway":
+        discovery = [call for call in svc_gets if "-A" in call]
+        assert len(discovery) == 1
+        joined = " ".join(discovery[0])
+        assert "gateway.envoyproxy.io/owning-gateway-name=lens-gateway" in joined
+        assert "gateway.envoyproxy.io/owning-gateway-namespace=lens-system-0123456789abcdef" in joined
+    else:
+        assert not any("-A" in call for call in svc_gets)
+        assert any(
+            "--namespace" in call and "gateway.networking.k8s.io/gateway-name=lens-gateway" in " ".join(call)
+            for call in svc_gets
+        )
     fallback_doc = yaml.safe_load((state / "apply_1.yaml").read_text())
     assert fallback_doc["kind"] == expected_kind
     assert 'status: "complete"' in marker.read_text()
@@ -3940,6 +3984,52 @@ def test_admin_script_grants_the_lens_namespace_operator_role():
     assert syntax.returncode == 0, syntax.stderr
 
 
+def test_cleanup_script_grants_read_on_the_cleanup_marker_when_needed():
+    import base64
+    import re
+
+    import yaml
+
+    operation = CleanupOperation(
+        id="gateway.resource",
+        title="Delete shared Gateway",
+        kind="gateway.gateway.networking.k8s.io",
+        name="lens-inference-gateway",
+        namespace="shared-gw",
+        required=True,
+    )
+    rendered = render_admin_cleanup_script(
+        cluster_id="1234abcd",
+        operations=(operation,),
+        marker_namespace=LENS_NAMESPACE,
+        grant_marker_read=True,
+        marker_rbac_subject={"kind": "ServiceAccount", "name": "lens-edit", "namespace": "lens-edit"},
+    )
+    documents = []
+    for block in re.findall(r"LENS_BASE64_[A-Z0-9]+'\n(.+?)\nLENS_BASE64_", rendered.script, re.S):
+        documents.extend(doc for doc in yaml.safe_load_all(base64.b64decode(block).decode()) if doc)
+    role = next(
+        doc
+        for doc in documents
+        if doc.get("kind") == "Role"
+        and doc["metadata"]["name"] == cleanup_marker_reader_role_name("1234abcd")
+        and doc["metadata"]["namespace"] == LENS_NAMESPACE
+    )
+    marker_rule = next(
+        rule for rule in role["rules"] if rule["resources"] == ["configmaps"] and rule.get("resourceNames")
+    )
+    assert marker_rule["verbs"] == ["get"]
+    assert marker_rule["resourceNames"] == [cleanup_marker_name("1234abcd")]
+    binding = next(
+        doc
+        for doc in documents
+        if doc.get("kind") == "RoleBinding" and doc["metadata"]["name"] == cleanup_marker_reader_role_name("1234abcd")
+    )
+    assert binding["subjects"] == [{"kind": "ServiceAccount", "name": "lens-edit", "namespace": "lens-edit"}]
+    syntax = subprocess.run(["bash", "-n"], input=rendered.script, text=True, capture_output=True, check=False)
+    assert syntax.returncode == 0, syntax.stderr
+
+
 def test_gateway_manifests_dies_when_gatewayclass_read_fails_for_another_reason(tmp_path):
     generated = _render_gateway_manifests_only(
         _plan(gateway={"provider": "envoy-ai-gateway", "namespace": "lens-gateway", "name": "lens-gateway"})
@@ -3953,3 +4043,67 @@ def test_gateway_manifests_dies_when_gatewayclass_read_fails_for_another_reason(
     assert res.returncode != 0
     assert "Could not read GatewayClass" in res.stderr
     assert not list(state.glob("apply_*.yaml"))
+
+
+def test_cleanup_script_only_uninstalls_label_owned_releases_by_default():
+    operation = CleanupOperation(
+        id="monitoring.release.llmd",
+        title="Uninstall llmd",
+        kind="helm_release",
+        name="llmd",
+        namespace="llm-d-monitoring",
+    )
+    rendered = render_admin_cleanup_script(
+        cluster_id="1234abcd",
+        operations=[operation],
+        marker_namespace="lens-edit",
+    )
+    script = rendered.script
+
+    assert "helm status llmd --namespace llm-d-monitoring" in script
+    assert (
+        "kubectl get secret --namespace llm-d-monitoring -l owner=helm,name=llmd,lens.llm-d.ai/managed-by=lens -o name"
+    ) in script
+    assert "Skipping Helm release %s/%s: not labelled as Lens-managed.\\n" in script
+    assert "helm uninstall llmd --namespace llm-d-monitoring" in script
+
+
+def test_cleanup_script_uninstalls_install_proven_release_without_label_check():
+    operation = CleanupOperation(
+        id="monitoring.release.llmd",
+        title="Uninstall llmd",
+        kind="helm_release",
+        name="llmd",
+        namespace="llm-d-monitoring",
+        lens_owned=True,
+    )
+    rendered = render_admin_cleanup_script(
+        cluster_id="1234abcd",
+        operations=[operation],
+        marker_namespace="lens-edit",
+    )
+
+    assert "helm uninstall llmd --namespace llm-d-monitoring" in rendered.script
+    assert "not labelled as Lens-managed" not in rendered.script
+
+
+def test_gateway_marker_prefers_endpoint_node_for_local_traffic_policy(tmp_path):
+    generated = _render_gateway_manifests_only(
+        _plan(gateway={"provider": "envoy-ai-gateway", "namespace": "lens-gateway", "name": "lens-gateway"})
+    )
+    script = generated.script
+
+    assert (
+        'gw_etp="$(kubectl get svc "$gw_svc_name" -n "$gw_svc_ns" -o jsonpath=\'{.spec.externalTrafficPolicy}\''
+        in script
+    )
+    assert 'if [[ "$gw_etp" == "Local" ]]; then' in script
+    assert 'kubectl get endpoints "$gw_svc_name" -n "$gw_svc_ns"' in script
+    assert 'grep -qxF -- "$n_name" <<< "$gw_endpoint_nodes"' in script
+    assert "node-role.kubernetes.io/control-plane" in script
+    assert '"$n_unsched" == "true"' in script
+    assert 'GATEWAY_NODE_ADDRESS="${n_int:-$n_ext}"' in script
+    script_file = tmp_path / "marker-node.sh"
+    script_file.write_text(script)
+    syntax = subprocess.run(["bash", "-n", str(script_file)], capture_output=True, text=True, check=False)
+    assert syntax.returncode == 0, syntax.stderr

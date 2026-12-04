@@ -117,9 +117,7 @@ class WebEntryMiddleware:
             send = with_headers
         if not api and request.method in {"GET", "HEAD"}:
             index = self.frontend_dist / "index.html"
-            response = (
-                FileResponse(index) if index.is_file() else PlainTextResponse("Internal Server Error", status_code=500)
-            )
+            response = FileResponse(index) if index.is_file() else PlainTextResponse("Not Found", status_code=404)
             await response(scope, receive, send)
             return
         content_type = request.headers.get("content-type", "").split(";", 1)[0]

@@ -8,6 +8,7 @@ copying routes.
 from __future__ import annotations
 
 import importlib
+from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Protocol
 
@@ -71,6 +72,10 @@ class AcceleratorProvider(Protocol):
         *,
         monitoring_namespace: str,
         monitoring_release: str,
+        dashboard_namespace: str | None = None,
+        dashboard_label: str | None = None,
+        dashboard_label_value: str | None = None,
+        monitoring_labels: Mapping[str, str] | None = None,
     ) -> list[str]: ...
 
     def render_install_script(
@@ -81,6 +86,9 @@ class AcceleratorProvider(Protocol):
         monitoring_namespace: str | None = "llm-d-monitoring",
         monitoring_release: str = "llmd",
         existing_monitoring: bool = False,
+        dashboard_placement: object | None = None,
+        monitoring_labels: Mapping[str, str] | None = None,
+        cluster_id: str | None = None,
     ) -> str: ...
 
     def cleanup_spec(self, *, namespace: str | None = None) -> AcceleratorCleanupSpec: ...

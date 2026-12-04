@@ -262,6 +262,8 @@ def test_gke_does_not_apply_the_pinned_gateway_crds():
         "gateway.ipp",
         "gateway.exposure",
         "monitoring.stack",
+        "monitoring.grafana",
+        "monitoring.dashboards",
         "monitoring.verify",
     }
 
@@ -274,6 +276,8 @@ def test_gateway_crds_is_omitted_without_a_configured_provider():
 
     assert [operation.id for operation in build_operations(plan)] == [
         "monitoring.stack",
+        "monitoring.grafana",
+        "monitoring.dashboards",
         "monitoring.verify",
     ]
 
@@ -548,6 +552,8 @@ def test_all_operations_are_returned_in_dependency_order():
         "images.namespace",
         "images.prepull",
         "monitoring.stack",
+        "monitoring.grafana",
+        "monitoring.dashboards",
         "monitoring.verify",
     ]
 
@@ -601,6 +607,8 @@ def test_operations_are_returned_in_dependency_order():
         "gateway.ipp",
         "gateway.exposure",
         "monitoring.stack",
+        "monitoring.grafana",
+        "monitoring.dashboards",
         "monitoring.verify",
     ]
 
@@ -1071,6 +1079,8 @@ def test_nvidia_plugin_uses_helm_values_and_a_daemonset_rollout():
     operation = _by_id(build_operations(plan, cluster_id=CLUSTER_ID))["accelerator.nvidia.plugin.0"]
 
     assert operation.apply.kind == "helm"
+    assert "--labels" in operation.apply.argv
+    assert "lens.llm-d.ai/managed-by=lens,lens.llm-d.ai/release-owner=lens" in operation.apply.argv
     assert "--values" in operation.apply.argv
     assert operation.apply.argv[-1] == "-"
     assert "--set" not in operation.apply.argv
@@ -1120,6 +1130,8 @@ def test_nvidia_dra_uses_helm_values_and_the_dra_daemonset_rollout():
 
     assert operation.apply.kind == "helm"
     assert "--values" in operation.apply.argv
+    assert "--labels" in operation.apply.argv
+    assert "lens.llm-d.ai/managed-by=lens,lens.llm-d.ai/release-owner=lens" in operation.apply.argv
     assert "--set" not in operation.apply.argv
     assert operation.apply.argv[3:5] == ("nvidia-dra-driver-gpu", "nvidia-dra-driver-gpu")
     assert yaml.safe_load(operation.apply.stdin) == {
@@ -1267,6 +1279,8 @@ def test_intel_dra_installs_nfd_and_waits_for_its_daemonset():
         "--namespace",
         LENS_NAMESPACE,
         "--create-namespace",
+        "--labels",
+        "lens.llm-d.ai/managed-by=lens,lens.llm-d.ai/release-owner=lens",
         "--version",
         "0.11.0",
         "--values",
@@ -1349,6 +1363,8 @@ def test_envoy_provider_operations_use_values_stdin_without_set():
     first = operations["gateway.provider.0"]
     assert first.apply.kind == "helm"
     assert "--values" in first.apply.argv
+    assert "--labels" in first.apply.argv
+    assert "lens.llm-d.ai/managed-by=lens,lens.llm-d.ai/release-owner=lens" in first.apply.argv
     assert "--set" not in first.apply.argv
     assert "config:" in first.apply.stdin
     assert first.apply.wait[0].kind == "helm"
@@ -1801,6 +1817,8 @@ def test_lws_version_controls_the_chart_source_and_controller():
 
     assert operations["lws.crds"].apply.manifests_source.version == "v9.9.9"
     assert "v9.9.9" in operations["lws.controller"].apply.argv
+    assert "--labels" in operations["lws.controller"].apply.argv
+    assert "lens.llm-d.ai/managed-by=lens,lens.llm-d.ai/release-owner=lens" in operations["lws.controller"].apply.argv
 
 
 def test_gateway_manifests_use_the_plan_service_type_and_env_wins(monkeypatch):
@@ -2366,12 +2384,14 @@ def test_monitoring_operations_managed_mode_stack_exporters_and_verify():
     assert verify.requirement.checks == ()
     assert verify.depends_on == (
         "monitoring.stack",
+        "monitoring.grafana",
+        "monitoring.dashboards",
         "monitoring.accelerator.intel_gpu",
         "monitoring.accelerator.nvidia_gpu",
     )
 
 
-def test_monitoring_is_always_managed_and_exporters_toggle():
+def test_monitoring_reuses_the_configured_namespace_and_exporters_toggle():
     with_exporters = _plan(
         accelerators=[{"vendor": "nvidia", "mode": "plugin"}],
         monitoring={
@@ -2387,13 +2407,16 @@ def test_monitoring_is_always_managed_and_exporters_toggle():
 
     assert "monitoring.rbac" not in by_id_with
     stack = by_id_with["monitoring.stack"]
-    assert stack.namespace == LENS_NAMESPACE
-    assert stack.apply.namespace == LENS_NAMESPACE
+    assert stack.namespace == "obs-ns"
+    assert stack.apply.namespace == "obs-ns"
+    assert by_id_with["monitoring.grafana"].namespace == "obs-ns"
     nvidia_exp = by_id_with["monitoring.accelerator.nvidia_gpu"]
     assert nvidia_exp.namespace == LENS_NAMESPACE
     assert nvidia_exp.depends_on == ("monitoring.stack",)
     assert by_id_with["monitoring.verify"].depends_on == (
         "monitoring.stack",
+        "monitoring.grafana",
+        "monitoring.dashboards",
         "monitoring.accelerator.nvidia_gpu",
     )
 
@@ -2410,7 +2433,11 @@ def test_monitoring_is_always_managed_and_exporters_toggle():
     assert "monitoring.stack" in by_id_without
     assert "monitoring.rbac" not in by_id_without
     assert "monitoring.accelerator.nvidia_gpu" not in by_id_without
-    assert by_id_without["monitoring.verify"].depends_on == ("monitoring.stack",)
+    assert by_id_without["monitoring.verify"].depends_on == (
+        "monitoring.stack",
+        "monitoring.grafana",
+        "monitoring.dashboards",
+    )
 
 
 def test_monitoring_stack_script_ignores_auto_discovered_nodeports():
@@ -2509,7 +2536,9 @@ def test_gateway_ipp_operation_provider_matrix_and_ssar_checks(monkeypatch, prov
     assert "--create-namespace" not in script
     assert (
         f"helm upgrade --install lens-ipp {inference_payload_processor_chart()} "
-        f"--namespace {LENS_NAMESPACE} --version {inference_payload_processor_version()} "
+        f"--namespace {LENS_NAMESPACE} "
+        "--labels lens.llm-d.ai/managed-by=lens,lens.llm-d.ai/release-owner=lens "
+        f"--version {inference_payload_processor_version()} "
         '--values "$TMP_DIR/ipp-values.yaml"'
     ) in script
     assert f"kubectl patch deploy lens-ipp -n {LENS_NAMESPACE} --type=strategic -p" in script
@@ -2762,3 +2791,53 @@ def test_lens_operator_checks_only_cover_non_admin_operations_from_the_catalog()
     secret_rules = [rule for rule in role["rules"] if "secrets" in rule["resources"]]
     assert {"create", "get", "patch"} <= {verb for rule in secret_rules for verb in rule["verbs"]}
     assert all("resourceNames" not in rule for rule in secret_rules if rule["verbs"] == ["create"])
+
+
+def test_lens_operator_role_adds_namespace_scoped_detection_reads():
+    import importlib
+
+    from llm_d_lens.cluster.evaluator import namespace_operator_role_manifest
+
+    cluster_router = importlib.import_module("llm_d_lens.cluster.router")
+    plan = _plan()
+    checks = cluster_router._lens_namespace_operator_checks([], LENS_NAMESPACE, (), plan=plan)
+    role = namespace_operator_role_manifest(LENS_NAMESPACE, checks)
+    rules = {
+        (rule["apiGroups"][0], resource, verb)
+        for rule in role["rules"]
+        for resource in rule["resources"]
+        for verb in rule["verbs"]
+    }
+
+    for resource in (
+        "deployments",
+        "statefulsets",
+        "daemonsets",
+        "services",
+        "endpoints",
+        "pods",
+        "prometheuses",
+        "servicemonitors",
+        "gateways",
+        "httproutes",
+    ):
+        group = ""
+        if resource in {"deployments", "statefulsets", "daemonsets"}:
+            group = "apps"
+        elif resource in {"prometheuses", "servicemonitors"}:
+            group = "monitoring.coreos.com"
+        elif resource in {"gateways", "httproutes"}:
+            group = "gateway.networking.k8s.io"
+        assert (group, resource, "get") in rules
+        assert (group, resource, "list") in rules
+    assert not any(resource == "secrets" and verb == "list" for _group, resource, verb in rules)
+
+
+def test_gateway_crds_title_explains_it_is_independent_of_stack_crds():
+    operations = _by_id(build_operations(_plan(), cluster_id=CLUSTER_ID))
+    title = operations["gateway.crds"].title
+
+    assert "Gateway API CRDs" in title
+    assert "shared Gateway" in title
+    assert "install only if missing" in title
+    assert "stack CRDs" in title

@@ -63,9 +63,11 @@ __all__ = [
     "evaluate_operations",
     "probe_live_monitoring_satisfaction",
     "promote_admin_dependencies",
+    "reclassify_admin_granted_user_secrets",
     "storage_operator_check_rules",
     "storage_operator_role_binding_manifest",
     "storage_operator_role_manifest",
+    "user_secret_awaiting_admin",
     "validate_operation_split",
 ]
 
@@ -1047,6 +1049,8 @@ _NAME_SCOPED_VERBS = frozenset({"get", "update", "patch", "delete"})
 def namespace_operator_role_manifest(
     namespace: str,
     checks: Sequence[CheckRule],
+    *,
+    role_name: str = LENS_NAMESPACE_OPERATOR_ROLE_NAME,
 ) -> dict[str, Any]:
     """Build a namespaced Role covering exactly the supplied plan checks.
 
@@ -1056,6 +1060,7 @@ def namespace_operator_role_manifest(
     never grants broader access than the plan checks require.
     """
     validated_ns = _require_dns1123_label(namespace, "namespace")
+    validated_role = _require_dns1123_label(role_name, "role name")
     named: dict[tuple[str, str, str], set[str]] = {}
     unscoped: set[tuple[str, str, str]] = set()
     for check in checks:
@@ -1077,14 +1082,21 @@ def namespace_operator_role_manifest(
             "resources": [resource],
             "verbs": [verb],
         }
-        if key not in unscoped and verb in _NAME_SCOPED_VERBS and named[key]:
-            rule["resourceNames"] = sorted(named[key])
-        rules.append(rule)
+        if verb in _NAME_SCOPED_VERBS and named.get(key):
+            # Keep the name-scoped grant even when an unnamed check for the
+            # same verb also forces the broader rule: the verify identity and
+            # user-owned Secret writes only need these exact objects.
+            named_rule = {**rule, "resourceNames": sorted(named[key])}
+            if key in unscoped:
+                rules.append(rule)
+            rules.append(named_rule)
+        else:
+            rules.append(rule)
     return {
         "apiVersion": "rbac.authorization.k8s.io/v1",
         "kind": "Role",
         "metadata": {
-            "name": LENS_NAMESPACE_OPERATOR_ROLE_NAME,
+            "name": validated_role,
             "namespace": validated_ns,
             "labels": {"app.kubernetes.io/managed-by": "lens"},
         },
@@ -1189,6 +1201,74 @@ def _operation_entry(operation: Any, executor: str, missing: list[dict[str, Any]
     if missing:
         entry["missing"] = missing
     return entry
+
+
+def user_secret_awaiting_admin(
+    entry: Mapping[str, Any],
+    *,
+    lens_namespace: str | None,
+) -> bool:
+    """Whether a blocked user-owned Secret is covered by the lens RBAC grant.
+
+    The Orchestration administrator script creates ``lens-namespace-operator``
+    in the lens namespace and grants every namespaced check of the plan's
+    non-admin operations there. A blocked user-owned Secret whose missing rules
+    all target that namespace therefore becomes runnable after the script and a
+    plan change regenerates the Role. Anything outside the namespace (an
+    existing Secret in an external namespace, a cluster-scoped wildcard review)
+    cannot be granted by that Role and stays blocked.
+    """
+
+    if not lens_namespace or not entry.get("userOwnedSecrets"):
+        return False
+    missing = entry.get("missing") or ()
+    if not missing:
+        return False
+    return all(
+        rule.get("scope") == "namespace" and str(rule.get("namespace") or "") == lens_namespace for rule in missing
+    )
+
+
+def reclassify_admin_granted_user_secrets(
+    report: OperationReport,
+    *,
+    lens_namespace: str | None,
+    subject_detected: bool,
+) -> OperationReport:
+    """Move admin-grantable user-owned Secret operations out of ``blocked``.
+
+    When the kubeconfig subject is detectable, the generated admin script can
+    bind ``lens-namespace-operator`` to it, so the operation is reported as a
+    user operation that waits for the administrator step instead of a blocker.
+    """
+
+    if not lens_namespace or not subject_detected:
+        return report
+    moved = [
+        entry for entry in report.blocked_operations if user_secret_awaiting_admin(entry, lens_namespace=lens_namespace)
+    ]
+    if not moved:
+        return report
+    moved_ids = {str(entry.get("id") or "") for entry in moved}
+    blocked_operations = [entry for entry in report.blocked_operations if str(entry.get("id") or "") not in moved_ids]
+    user_operations = [
+        *report.user_operations,
+        *({**entry, "executor": "user", "awaitingAdmin": True} for entry in moved),
+    ]
+    if blocked_operations:
+        status: Literal["ready", "admin_required", "blocked"] = "blocked"
+    elif report.admin_operations or moved:
+        status = "admin_required"
+    else:
+        status = "ready"
+    return report.model_copy(
+        update={
+            "status": status,
+            "sufficient": not report.admin_operations and not blocked_operations and not moved,
+            "user_operations": user_operations,
+            "blocked_operations": blocked_operations,
+        }
+    )
 
 
 def _operation_check_keys(operation: Any) -> tuple[list[tuple[str, ...]], list[Any]]:
@@ -1301,6 +1381,8 @@ async def _read_marker(
         monitoring_marker["grafanaNodePort"] = graf_port
     if mon_host is not None:
         monitoring_marker["monitoringHost"] = mon_host
+    gateway_port = _parse_marker_node_port(data.get("gatewayPort"))
+    gateway_node_address = _parse_marker_host(data.get("gatewayNodeAddress"))
     marker: dict[str, Any] = {
         "namespace": handoff_namespace,
         "name": name,
@@ -1310,6 +1392,10 @@ async def _read_marker(
     }
     if monitoring_marker:
         marker["monitoring"] = monitoring_marker
+    if gateway_port is not None:
+        marker["gatewayPort"] = gateway_port
+    if gateway_node_address is not None:
+        marker["gatewayNodeAddress"] = gateway_node_address
     from .component_detection import (  # noqa: PLC0415
         merge_created_crds,
         merge_namespace_ownership,
@@ -1349,6 +1435,7 @@ async def _read_marker(
                         "version": entry.get("version"),
                         "requiredVersion": entry.get("requiredVersion"),
                         "controllerNamespace": entry.get("controllerNamespace") or previous.get("controllerNamespace"),
+                        "metadata": entry.get("metadata") or previous.get("metadata"),
                         "state": state,
                         "source": "admin",
                         "updatedAt": datetime.now(UTC).isoformat(),

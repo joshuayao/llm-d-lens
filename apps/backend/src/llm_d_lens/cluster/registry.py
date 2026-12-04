@@ -933,6 +933,47 @@ def kubeconfig_server_host(kubeconfig_text: str | None) -> str | None:
     return extract_url_host(server) if isinstance(server, str) else None
 
 
+def kubeconfig_server_identity(kubeconfig_text: str | None) -> str | None:
+    """Canonical API-server identity (scheme://host:port) from a kubeconfig.
+
+    Two cluster records whose kubeconfigs point at the same server endpoint are
+    treated as the same Kubernetes API server for Lens-namespace ownership.
+    """
+    payload = _parse_kubeconfig_mapping(kubeconfig_text)
+    if payload is None:
+        return None
+    active_context, invalid_context = _active_kubeconfig_context(payload)
+    if invalid_context:
+        return None
+    raw_clusters = payload.get("clusters")
+    if not isinstance(raw_clusters, list):
+        return None
+    valid_clusters = [
+        item for item in raw_clusters if isinstance(item, Mapping) and isinstance(item.get("cluster"), Mapping)
+    ]
+    cluster_name = active_context.get("cluster") if active_context is not None else None
+    if isinstance(cluster_name, str) and cluster_name:
+        matched_cluster = next((item["cluster"] for item in valid_clusters if item.get("name") == cluster_name), None)
+    elif len(valid_clusters) == 1:
+        matched_cluster = valid_clusters[0]["cluster"]
+    else:
+        matched_cluster = None
+    if matched_cluster is None:
+        return None
+    server = matched_cluster.get("server")
+    if not isinstance(server, str):
+        return None
+    parsed = urlsplit(server.strip())
+    if not parsed.scheme or not parsed.hostname:
+        return None
+    scheme = parsed.scheme.lower()
+    default_port = 443 if scheme == "https" else 80 if scheme == "http" else None
+    port = parsed.port or default_port
+    if port is None:
+        return f"{scheme}://{parsed.hostname.lower()}"
+    return f"{scheme}://{parsed.hostname.lower()}:{port}"
+
+
 def _monitoring_node_port(value: Any) -> int | None:
     if isinstance(value, bool):
         return None
