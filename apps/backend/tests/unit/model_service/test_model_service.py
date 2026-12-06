@@ -3235,35 +3235,37 @@ def test_model_service_connection_not_ready_without_a_known_serving_port(monkeyp
     probe.assert_not_awaited()
 
 
-def test_model_service_connection_drops_the_api_server_host_candidate(monkeypatch):
+def test_model_service_connection_keeps_the_api_server_host_nodeport_candidate(monkeypatch):
     import asyncio
 
     from llm_d_lens.model_service import gateway_ops as gateway_ops_module
     from llm_d_lens.model_service import router as router_module
     from llm_d_lens.model_service.gateway_contracts import GatewayStatus, GatewayStatusCluster
 
-    async def fake_status():
-        return GatewayStatus(
-            clusters=[
-                GatewayStatusCluster(
-                    cluster_id="api-host",
-                    cluster_name="API host",
-                    gateway_provider="envoy-ai-gateway",
-                    gateway_name="lens-inference-gateway",
-                    gateway_address="10.112.228.229",
-                    gateway_node_address=None,
-                    gateway_port=32317,
-                    gateway_public_url=None,
-                    gateway_ready=True,
-                    reconcile_status="synced",
-                    access_mode="non_admin",
-                )
-            ]
-        )
+    def status(port):
+        async def fake_status():
+            return GatewayStatus(
+                clusters=[
+                    GatewayStatusCluster(
+                        cluster_id="api-host",
+                        cluster_name="API host",
+                        gateway_provider="envoy-ai-gateway",
+                        gateway_name="lens-inference-gateway",
+                        gateway_address="10.112.228.229",
+                        gateway_node_address=None,
+                        gateway_port=port,
+                        gateway_public_url=None,
+                        gateway_ready=True,
+                        reconcile_status="synced",
+                        access_mode="non_admin",
+                    )
+                ]
+            )
+
+        return fake_status
 
     kubeconfig = "apiVersion: v1\nkind: Config\nclusters: [{name: c, cluster: {server: https://10.112.228.229:6443}}]\n"
     monkeypatch.setattr(gateway_ops_module, "read_kubeconfig", lambda _cid: kubeconfig)
-    monkeypatch.setattr(router_module._gateway_ops, "status", fake_status)
     monkeypatch.setattr(
         router_module._gateway_ops,
         "_probe_gateway_http",
@@ -3272,6 +3274,16 @@ def test_model_service_connection_drops_the_api_server_host_candidate(monkeypatc
     monkeypatch.delenv("LENS_MODEL_GATEWAY_PUBLIC_URL", raising=False)
     monkeypatch.delenv("LENS_PUBLIC_HOST", raising=False)
 
+    # A discovered NodePort with an explicit port is retained even when its node
+    # is the API-server host.
+    monkeypatch.setattr(router_module._gateway_ops, "status", status(32317))
+    conn = asyncio.run(router_module.model_service_connection(_fake_request(_cluster_principal("api-host"))))
+    entry = conn["clusters"][0]
+    assert entry["baseUrl"] == "http://10.112.228.229:32317/v1"
+    assert entry["ready"] is True
+
+    # Without a port, the bare unconfigured API-host address is still dropped.
+    monkeypatch.setattr(router_module._gateway_ops, "status", status(None))
     conn = asyncio.run(router_module.model_service_connection(_fake_request(_cluster_principal("api-host"))))
     entry = conn["clusters"][0]
     assert entry["baseUrl"] == ""

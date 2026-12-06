@@ -757,13 +757,17 @@ def gateway_base_url_candidates(
     global_url: str | None,
     *,
     node_address: str | None = None,
+    api_host: str | None = None,
 ) -> list[str]:
     """All externally reachable base URLs for a Gateway, in preference order.
 
     ``gateway_public_url`` stays first when it is a hostname (an operator/global
     endpoint), but an IP-literal public URL can be a stale auto-recorded node
     address; the selected data-plane node is still tried so a caller can verify
-    actual reachability instead of trusting the first candidate.
+    actual reachability instead of trusting the first candidate. When a port is
+    known, the kubeconfig API-server host is appended as a last-resort candidate:
+    on clusters where only the API host's firewall opens the NodePort it is the
+    only reachable address.
     """
     candidates: list[str] = []
 
@@ -797,6 +801,9 @@ def gateway_base_url_candidates(
         and not _is_container_network(public_host)
     ):
         formatted = format_host_port_url(public_host, port)
+        add(f"{formatted}/v1" if formatted else None)
+    if port and api_host and not _is_container_network(api_host):
+        formatted = format_host_port_url(api_host.strip(), port)
         add(f"{formatted}/v1" if formatted else None)
     address = getattr(cluster, "gateway_address", None)
     if address:
@@ -832,6 +839,28 @@ def _kubectl_object(stdout: str) -> dict | None:
         items = payload.get("items") or []
         return items[0] if items else None
     return payload if isinstance(payload, dict) else None
+
+
+def _first_list_item(result: Any) -> Mapping[str, Any] | None:
+    """The first object of a ``kubectl get -o json`` list, or ``None``.
+
+    Label queries must not use ``jsonpath={.items[0]...}``: kubectl exits 1 with
+    an index-out-of-bounds error when the selector matches nothing, which looks
+    like a command failure and prevents callers from trying the next lookup.
+    """
+    if result is None or getattr(result, "returncode", 1) != 0:
+        return None
+    raw = getattr(result, "stdout", "") or ""
+    if not raw.strip():
+        return None
+    try:
+        payload = json.loads(raw)
+    except (json.JSONDecodeError, TypeError):
+        return None
+    items = payload.get("items") if isinstance(payload, Mapping) else None
+    if isinstance(items, list) and items and isinstance(items[0], Mapping):
+        return items[0]
+    return None
 
 
 def _stale_discovery_failure(result) -> bool:
@@ -1919,10 +1948,18 @@ class GatewayOpsService:
         )
 
     async def _gateway_node_port(
-        self, cluster_id: str, namespace: str, name: str, provider: str, *, timeout: float = 20
+        self,
+        cluster_id: str,
+        namespace: str,
+        name: str,
+        provider: str,
+        *,
+        timeout: float = 20,
+        target: tuple[str, str] | None = None,
     ) -> int | None:
         """The NodePort the data-plane Service exposes for its http (port 80) listener."""
-        target = await self._gateway_service(cluster_id, namespace, name, provider, timeout=timeout)
+        if target is None:
+            target = await self._gateway_service(cluster_id, namespace, name, provider, timeout=timeout)
         if target is not None:
             service_namespace, service_name = target
             try:
@@ -1934,20 +1971,70 @@ class GatewayOpsService:
             if result is not None and result.returncode == 0:
                 try:
                     spec = json.loads(result.stdout).get("spec") or {}
-                    ports = (spec.get("ports") or []) if spec.get("type") in (None, "NodePort") else []
+                    ports = spec.get("ports") or []
                 except (ValueError, TypeError):
                     ports = []
-                for port in ports:
+                for port in ports if isinstance(ports, list) else []:
+                    if not isinstance(port, Mapping):
+                        continue
                     if port.get("port") == 80 or port.get("name") == "http":
                         node_port = port.get("nodePort")
-                        if node_port:
-                            return int(node_port)
+                        if isinstance(node_port, int) and not isinstance(node_port, bool):
+                            # A Service that drifted to LoadBalancer keeps an
+                            # assigned nodePort; the data plane is still reachable
+                            # through it, and it may be the only working path when
+                            # the load-balancer address is not routable.
+                            return _valid_gateway_port(node_port)
         if provider == "envoy-ai-gateway":
             # The data-plane Service can live in the controller's namespace,
             # which a non-admin identity cannot read even when the Gateway is in
             # the Lens namespace. The EnvoyProxy Lens applied pins the NodePort,
             # so read the requested value back from it instead.
             return await self._envoy_proxy_node_port(cluster_id, namespace, name, timeout=timeout)
+        return None
+
+    async def _wait_gateway_node_port(
+        self,
+        cluster_id: str,
+        namespace: str,
+        name: str,
+        provider: str,
+        *,
+        attempts: int = 8,
+        interval: float = 3.0,
+        timeout: float = 20,
+    ) -> int | None:
+        """Read the data-plane NodePort, bounded-waiting for the async Service.
+
+        Envoy Gateway creates the per-Gateway data-plane Service after the
+        Gateway is accepted. Completion or a reconcile can run before that
+        Service is listable; polling a few times avoids persisting an empty
+        gateway endpoint that leaves ``/connection`` unready.
+        """
+        for attempt in range(max(attempts, 1)):
+            try:
+                target = await self._gateway_service(cluster_id, namespace, name, provider, timeout=timeout)
+            except GatewayUnauthenticatedError:
+                raise
+            except Exception:  # noqa: BLE001 - discovery is best effort
+                target = None
+            try:
+                port = await self._gateway_node_port(
+                    cluster_id, namespace, name, provider, timeout=timeout, target=target
+                )
+            except GatewayUnauthenticatedError:
+                raise
+            except Exception:  # noqa: BLE001 - discovery is best effort
+                port = None
+            valid = _valid_gateway_port(port) if port is not None else None
+            if valid is not None:
+                return valid
+            if target is not None:
+                # The Service is readable but has no NodePort yet; polling does
+                # not help and only slows status/install.
+                return None
+            if attempt + 1 < attempts:
+                await asyncio.sleep(interval)
         return None
 
     async def _envoy_proxy_node_port(
@@ -2025,62 +2112,51 @@ class GatewayOpsService:
             try:
                 result = await self._kubectl(
                     cluster_id,
-                    [
-                        "get",
-                        "svc",
-                        "-n",
-                        namespace,
-                        "-l",
-                        f"{owning},{owning_ns}",
-                        "-o",
-                        "jsonpath={.items[0].metadata.name}",
-                    ],
+                    ["get", "svc", "-n", namespace, "-l", f"{owning},{owning_ns}", "-o", "json"],
                     timeout=timeout,
                 )
-                if result.returncode == 0 and not (result.stdout or "").strip():
+                if raise_auth_errors:
+                    _raise_if_auth_error(result)
+                item = _first_list_item(result)
+                if item is None:
                     result = await self._kubectl(
                         cluster_id,
-                        ["get", "svc", "-n", namespace, "-l", owning, "-o", "jsonpath={.items[0].metadata.name}"],
+                        ["get", "svc", "-n", namespace, "-l", owning, "-o", "json"],
                         timeout=timeout,
                     )
-                if result.returncode == 0 and not (result.stdout or "").strip():
+                    if raise_auth_errors:
+                        _raise_if_auth_error(result)
+                    item = _first_list_item(result)
+                if item is None:
                     # Envoy Gateway may create the data-plane Service in its own
                     # controller namespace rather than the Gateway namespace. The
                     # owning-namespace label still identifies it, so resolve it
                     # cluster-wide when the caller is allowed to list Services.
                     all_namespaces = await self._kubectl(
                         cluster_id,
-                        [
-                            "get",
-                            "svc",
-                            "-A",
-                            "-l",
-                            f"{owning},{owning_ns}",
-                            "-o",
-                            'jsonpath={.items[0].metadata.namespace}{"/"}{.items[0].metadata.name}',
-                        ],
+                        ["get", "svc", "-A", "-l", f"{owning},{owning_ns}", "-o", "json"],
                         timeout=timeout,
                     )
                     if all_namespaces.returncode == 0:
-                        result = all_namespaces
+                        item = _first_list_item(all_namespaces)
                     else:
                         # A namespace-scoped identity may read its Gateway
                         # namespace but not list Services cluster-wide. Treat that
                         # fallback as best-effort and let Service discovery try
                         # the Gateway status/namespace lookups instead; a 401 is
-                        # still surfaced.
-                        _raise_if_auth_error(all_namespaces, allow_forbidden=True)
+                        # still surfaced for callers that request it.
+                        if raise_auth_errors:
+                            _raise_if_auth_error(all_namespaces, allow_forbidden=True)
+                    result = all_namespaces
             except (FileNotFoundError, TimeoutError, OSError):
                 return None
-            if raise_auth_errors:
-                _raise_if_auth_error(result)
-            raw = (result.stdout or "").strip() if result.returncode == 0 else ""
-            if not raw:
+            if item is None:
                 return None
-            if "/" in raw:
-                service_namespace, _, service_name = raw.partition("/")
-                return (service_namespace, service_name) if service_namespace and service_name else None
-            return (namespace, raw)
+            service_namespace = str((item.get("metadata") or {}).get("namespace") or namespace)
+            service_name = str((item.get("metadata") or {}).get("name") or "")
+            if not service_name:
+                return None
+            return (service_namespace, service_name)
         return None
 
     async def _discover_gateway_service(
@@ -2124,7 +2200,7 @@ class GatewayOpsService:
                     "-l",
                     f"gateway.networking.k8s.io/gateway-name={name}",
                     "-o",
-                    "jsonpath={.items[0].metadata.name}",
+                    "json",
                 ],
                 timeout=timeout,
             )
@@ -2132,13 +2208,12 @@ class GatewayOpsService:
             return None
         if raise_auth_errors:
             _raise_if_auth_error(result)
-        raw = (result.stdout or "").strip() if result.returncode == 0 else ""
-        if not raw:
+        item = _first_list_item(result)
+        if item is None:
             return None
-        if "/" in raw:
-            service_namespace, _, service = raw.partition("/")
-            return (service_namespace, service) if service_namespace and service else None
-        return (namespace, raw)
+        service = str((item.get("metadata") or {}).get("name") or "")
+        service_namespace = str((item.get("metadata") or {}).get("namespace") or namespace)
+        return (service_namespace, service) if service else None
 
     async def _actual_gateway_provider(self, cluster_id: str, namespace: str, name: str) -> str | None:
         """Map the installed Gateway's class to a Lens provider key."""
@@ -2324,49 +2399,33 @@ class GatewayOpsService:
             try:
                 result = await self._kubectl(
                     cluster_id,
-                    [
-                        "get",
-                        "deploy",
-                        "-n",
-                        namespace,
-                        "-l",
-                        f"{owning},{owning_ns}",
-                        "-o",
-                        "jsonpath={.items[0].metadata.name}",
-                    ],
+                    ["get", "deploy", "-n", namespace, "-l", f"{owning},{owning_ns}", "-o", "json"],
                     timeout=20,
                 )
-                if result.returncode == 0 and not (result.stdout or "").strip():
+                item = _first_list_item(result)
+                if item is None:
                     result = await self._kubectl(
                         cluster_id,
-                        ["get", "deploy", "-n", namespace, "-l", owning, "-o", "jsonpath={.items[0].metadata.name}"],
+                        ["get", "deploy", "-n", namespace, "-l", owning, "-o", "json"],
                         timeout=20,
                     )
-                if result.returncode == 0 and not (result.stdout or "").strip():
+                    item = _first_list_item(result)
+                if item is None:
                     # Envoy Gateway owns the Deployment; it may live in the
                     # controller namespace instead of the Gateway namespace.
                     result = await self._kubectl(
                         cluster_id,
-                        [
-                            "get",
-                            "deploy",
-                            "-A",
-                            "-l",
-                            f"{owning},{owning_ns}",
-                            "-o",
-                            'jsonpath={.items[0].metadata.namespace}{"/"}{.items[0].metadata.name}',
-                        ],
+                        ["get", "deploy", "-A", "-l", f"{owning},{owning_ns}", "-o", "json"],
                         timeout=20,
                     )
+                    item = _first_list_item(result)
             except (FileNotFoundError, TimeoutError, OSError):
                 return None
-            raw = (result.stdout or "").strip() if result.returncode == 0 else ""
-            if not raw:
+            if item is None:
                 return None
-            if "/" in raw:
-                deployment_namespace, _, deploy = raw.partition("/")
-                return (deployment_namespace, deploy) if deployment_namespace and deploy else None
-            return (namespace, raw)
+            deployment_namespace = str((item.get("metadata") or {}).get("namespace") or namespace)
+            deploy = str((item.get("metadata") or {}).get("name") or "")
+            return (deployment_namespace, deploy) if deploy else None
         return None
 
     def _finish_non_admin_auth_error(self, operation: GatewayOperation, auth_error: str) -> GatewayOperation:
@@ -2829,13 +2888,20 @@ class GatewayOpsService:
         # A NodePort data-plane Service with no pinned port gets a random one from
         # the provider; read it back and persist it, so the Gateway stays
         # reachable at a known external port (the wizard's "30080" is only a
-        # placeholder) and later reconciles keep the same port.
-        node_port = None
-        if service_type == "NodePort":
-            node_port = await self._gateway_node_port(cluster_id, namespace, name, provider)
-            if node_port is not None and not service_port:
-                with suppress(Exception):
-                    update_cluster(cluster.id, gateway_port=node_port)
+        # placeholder) and later reconciles keep the same port. The Service is
+        # created asynchronously and its type can drift from what was requested,
+        # so wait a bounded time and read the live port back regardless of the
+        # stored service type. A missing Service at install time must not leave
+        # the cluster without a connection URL.
+        node_port = await self._wait_gateway_node_port(
+            cluster_id,
+            namespace,
+            name,
+            provider,
+        )
+        if node_port is not None and not service_port:
+            with suppress(Exception):
+                update_cluster(cluster.id, gateway_port=node_port)
         detail: dict[str, Any] = {
             "provider": provider,
             "namespace": namespace,
@@ -7669,7 +7735,7 @@ class GatewayOpsService:
         )
 
         async def _run() -> _PrometheusGatewayProbeResult:
-            endpoint = await resolve_prometheus_endpoint(cluster_id, allow_port_forward=False)
+            endpoint = await resolve_prometheus_endpoint(cluster_id, allow_port_forward=True)
             if endpoint is None:
                 return _PrometheusGatewayProbeResult()
             async with create_prometheus_client(endpoint, timeout=2.5) as client:
@@ -8430,14 +8496,14 @@ class GatewayOpsService:
                                 update_cluster(target_cluster_id, gateway_provider=actual)
                 if effective_port is None and state == "installed":
                     try:
-                        effective_port = _valid_gateway_port(
-                            await self._gateway_node_port(
-                                target_cluster_id,
-                                namespace,
-                                name,
-                                provider or DEFAULT_PROVIDER,
-                                timeout=6,
-                            )
+                        effective_port = await self._wait_gateway_node_port(
+                            target_cluster_id,
+                            namespace,
+                            name,
+                            provider or DEFAULT_PROVIDER,
+                            attempts=2,
+                            interval=1.0,
+                            timeout=6,
                         )
                     except GatewayUnauthenticatedError:
                         raise
@@ -8654,47 +8720,47 @@ class GatewayOpsService:
         a stale auto-recorded node address (``externalTrafficPolicy=Local`` with
         no Envoy endpoint on that node) looks configured but is unusable.
         """
+        port = _valid_gateway_port(getattr(cluster, "gateway_port", None))
+        public_raw = (getattr(cluster, "gateway_public_url", None) or "").strip()
+        cluster_id = getattr(cluster, "cluster_id", None)
+        api_host = kubeconfig_server_host(read_kubeconfig(cluster_id)) if cluster_id else None
         candidates = gateway_base_url_candidates(
             cluster,
             public_host,
             global_url,
             node_address=node_address,
+            api_host=api_host if port else None,
         )
         if not candidates:
             return "", False
-        port = _valid_gateway_port(getattr(cluster, "gateway_port", None))
-        public_raw = (getattr(cluster, "gateway_public_url", None) or "").strip()
         # Drop only an *unconfigured, portless* candidate that points at the
         # kubeconfig API-server host. On single-node clusters (kind/k3s/minikube/
         # single kubeadm) the node IP IS the API-server host, so a discovered
         # NodePort on that host must stay; explicitly configured public/global
         # URLs must stay even without an explicit port.
-        cluster_id = getattr(cluster, "cluster_id", None)
-        if cluster_id:
-            api_host = kubeconfig_server_host(read_kubeconfig(cluster_id))
-            if api_host:
-                api_hostname = api_host.rstrip(".").lower()
-                configured_urls: set[str] = set()
-                if (global_url or "").strip():
-                    normalized_global = _normalize_gateway_url(global_url)
-                    if normalized_global:
-                        configured_urls.add(normalized_global)
-                if public_raw:
-                    normalized_public = _normalize_gateway_url(public_raw, default_port=port)
-                    if normalized_public:
-                        configured_urls.add(normalized_public)
+        if cluster_id and api_host:
+            api_hostname = api_host.rstrip(".").lower()
+            configured_urls: set[str] = set()
+            if (global_url or "").strip():
+                normalized_global = _normalize_gateway_url(global_url)
+                if normalized_global:
+                    configured_urls.add(normalized_global)
+            if public_raw:
+                normalized_public = _normalize_gateway_url(public_raw, default_port=port)
+                if normalized_public:
+                    configured_urls.add(normalized_public)
 
-                def is_portless_api_host_candidate(url: str) -> bool:
-                    parsed = urlsplit(url)
-                    return (
-                        (parsed.hostname or "").rstrip(".").lower() == api_hostname
-                        and parsed.port is None
-                        and url not in configured_urls
-                    )
+            def is_portless_api_host_candidate(url: str) -> bool:
+                parsed = urlsplit(url)
+                return (
+                    (parsed.hostname or "").rstrip(".").lower() == api_hostname
+                    and parsed.port is None
+                    and url not in configured_urls
+                )
 
-                candidates = [url for url in candidates if not is_portless_api_host_candidate(url)]
-                if not candidates:
-                    return "", False
+            candidates = [url for url in candidates if not is_portless_api_host_candidate(url)]
+            if not candidates:
+                return "", False
         # A bare Gateway status address with no discovered port/public URL is
         # not a usable NodePort connection. Probing it would hit an unrelated
         # service on the implicit HTTP port (for example another service on the

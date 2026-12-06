@@ -364,12 +364,13 @@ async def preflight_storage_volume_create(
                     "overrideRequired": True,
                 }
             if not isinstance(subject, dict) or subject.get("kind") == "unknown":
-                from llm_d_lens.cluster.evaluator import STORAGE_OPERATOR_ROLE_NAME  # noqa: PLC0415
+                from llm_d_lens.cluster.evaluator import storage_operator_role_name  # noqa: PLC0415
 
                 target_ns = pvc_namespace(volume)
+                role_name = storage_operator_role_name(volume.cluster_id)
                 warnings.append(
                     f"Could not auto-detect the Kubernetes subject for namespace '{target_ns}'. "
-                    f"The script creates Role '{STORAGE_OPERATOR_ROLE_NAME}' without a RoleBinding; "
+                    f"The script creates Role '{role_name}' without a RoleBinding; "
                     "ask the Orchestration administrator to bind it to your kubeconfig's ServiceAccount or User "
                     "before clicking Re-check."
                 )

@@ -2176,6 +2176,42 @@ async def test_lens_namespace_components_use_namespace_scoped_reads():
     assert any(call[:3] == ["kubectl", "get", "prometheuses"] and "--namespace" in call for call in runner.calls)
 
 
+def test_unknown_detail_explains_what_lens_could_not_verify():
+    namespace_spec = detection.DetectionSpec(
+        key="namespace:lens-e2e-q",
+        title="Namespace lens-e2e-q",
+        namespace="lens-e2e-q",
+        kind="namespace",
+        managed_namespace=True,
+    )
+    assert detection._unknown_detail(namespace_spec, "the namespace") == (
+        "Lens can't verify namespace lens-e2e-q with your kubeconfig; "
+        "the administrator script creates it only if it is missing."
+    )
+
+    daemonset_spec = detection.DetectionSpec(
+        key="inotify",
+        title="Node inotify limit DaemonSet",
+        namespace="lens-e2e-q",
+        kind="daemonset",
+        managed_namespace=True,
+    )
+    assert detection._unknown_detail(daemonset_spec, "DaemonSets") == (
+        "Lens can't verify DaemonSets in namespace lens-e2e-q with your kubeconfig; "
+        "the administrator script installs this component only if it is missing; "
+        "existing installations are reused."
+    )
+
+    cluster_wide_spec = detection.DetectionSpec(
+        key="lws",
+        title="LeaderWorkerSet",
+        namespace="lens-e2e-q",
+        kind="deployment",
+    )
+    assert detection._unknown_detail(cluster_wide_spec, "Deployments") == detection.CLUSTER_WIDE_UNKNOWN_DETAIL
+    assert "can't see cluster-wide components" not in detection.CLUSTER_WIDE_UNKNOWN_DETAIL
+
+
 def test_lens_namespace_read_resources_are_derived_and_exclude_secrets():
     resources = detection.lens_namespace_read_resources(_plan(), "lens-system-abc12345")
 
@@ -2346,6 +2382,83 @@ async def test_empty_namespaced_list_does_not_prove_namespace_exists():
         {"namespace:gone-lens": result.to_dict()},
     )
     assert "gateway.namespace" in {operation.id for operation in filtered}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "not_found_message",
+    [
+        'Error from server (NotFound): namespaces "lens-sdk" not found',
+        "Kubernetes get failed (NotFound, HTTP 404)",
+    ],
+)
+async def test_namespace_exists_recognizes_cli_and_sdk_not_found(not_found_message):
+    class _Runner:
+        def __init__(self):
+            self.calls = 0
+
+        async def run(self, argv, *, timeout=30, input=None):  # noqa: A002
+            self.calls += 1
+            return CommandResult(tuple(argv), 1, "", not_found_message)
+
+    runner = _Runner()
+    assert await detection._Inventory(runner=runner).namespace_exists("lens-sdk") is False
+    assert runner.calls == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "service_account_not_found",
+    [
+        'Error from server (NotFound): serviceaccounts "default" not found',
+        "Kubernetes get failed (NotFound, HTTP 404)",
+    ],
+)
+async def test_missing_default_serviceaccount_does_not_prove_namespace_absence(service_account_not_found):
+    class _Runner:
+        async def run(self, argv, *, timeout=30, input=None):  # noqa: A002
+            argv = list(argv)
+            if argv[2] == "namespace":
+                return CommandResult(tuple(argv), 1, "", "Error from server (Forbidden): forbidden")
+            return CommandResult(tuple(argv), 1, "", service_account_not_found)
+
+    assert await detection._Inventory(runner=_Runner()).namespace_exists("lens-existing") is None
+
+
+@pytest.mark.asyncio
+async def test_missing_namespace_with_sdk_not_found_is_absent_so_lens_creates_it():
+    class _Runner:
+        async def run(self, argv, *, timeout=30, input=None):  # noqa: A002
+            argv = list(argv)
+            if argv[2] in {"namespace", "serviceaccount"}:
+                return CommandResult(tuple(argv), 1, "", "Kubernetes get failed (NotFound, HTTP 404)")
+            return CommandResult(tuple(argv), 0, json.dumps({"items": []}), "")
+
+    spec = detection.DetectionSpec(
+        key="namespace:lens-sdk",
+        title="Namespace lens-sdk",
+        namespace="lens-sdk",
+        kind="namespace",
+        managed_namespace=True,
+    )
+    result = await detection.detect_component(detection._Inventory(runner=_Runner()), spec)
+
+    assert result.state == detection.COMPONENT_STATE_ABSENT
+    plan = _plan(lensNamespace="lens-sdk")
+    import importlib
+
+    from llm_d_lens.cluster.operations import build_operations
+
+    cluster_router = importlib.import_module("llm_d_lens.cluster.router")
+    operations = build_operations(plan, cluster_id="abc12345")
+    filtered = {
+        operation.id
+        for operation in cluster_router._filter_skipped_component_operations(
+            operations,
+            {"namespace:lens-sdk": result.to_dict()},
+        )
+    }
+    assert "gateway.namespace" in filtered
 
 
 def _gateway_object(*, gateway_class: str = "istio", accepted: bool = True, programmed: bool = True):

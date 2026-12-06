@@ -265,7 +265,10 @@ converted into model grants.
    pool namespace, its RBAC, and its marker, and immediately releases the
    namespace claim so it can be reused. For a pool namespace this happens even
    when the request asks to keep the namespace; that flag only affects non-pool
-   namespaces.
+   namespaces. Cluster-scoped RBAC created for the deployment is removed only
+   when Lens can prove ownership (captured Router manifest, matching Helm release
+   namespace/name, or Lens labels) and every binding subject is a ServiceAccount
+   in that deployment namespace; shared or multi-namespace bindings are kept.
 4. In **Type `<phrase>` to confirm**, enter the exact confirmation phrase shown in the dialog.
 5. Click **Delete deployment**.
 6. If you do not want to continue, click **Cancel**.
@@ -706,7 +709,7 @@ The Overview and 3D tabs show each role’s transport and local CPU cache separa
 
 ## Non-Admin (`edit`) cluster deployment planning
 
-When a cluster uses a namespace-scoped Non-Admin (`edit`) kubeconfig, cluster-wide Kubernetes inventory reads (`kubectl get nodes`, `kubectl get pods --all-namespaces`) may return `403 Forbidden`. During deployment planning, slice placement, and target checks, Lens automatically falls back to Prometheus-synthesized node and allocatable accelerator inventory so hardware-profile-driven GPU/XPU scheduling and capacity checks continue without `403` failures. Real `401 Unauthorized` kubeconfig errors are never masked and are surfaced immediately so you can refresh or replace the cluster credentials.
+When a cluster uses a namespace-scoped Non-Admin (`edit`) kubeconfig, cluster-wide Kubernetes inventory reads (`kubectl get nodes`, `kubectl get pods --all-namespaces`) may return `403 Forbidden`. During deployment planning, slice placement, and target checks, Lens automatically falls back to Prometheus-synthesized node and allocatable accelerator inventory so hardware-profile-driven GPU/XPU scheduling and capacity checks continue without `403` failures. This requires a reachable Prometheus with kube-state-metrics node/pod metrics, node-exporter node metrics, and the accelerator exporter/profile metrics that report device requests; otherwise the inventory remains unavailable rather than inventing capacity. Synthesized inventory may omit node taints and custom labels, which is reported as an unmodeled limitation. Real `401 Unauthorized` kubeconfig errors are never masked and are surfaced immediately so you can refresh or replace the cluster credentials.
 
 ## Namespace claim and Orchestration Administrator setup
 

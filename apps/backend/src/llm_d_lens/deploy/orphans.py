@@ -21,6 +21,8 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
+import yaml
+
 from llm_d_lens.infrastructure.kubernetes import scoped_runner
 from llm_d_lens.infrastructure.process import CommandResult
 
@@ -479,11 +481,229 @@ async def delete_satellite_pv(
     return {"deleted": False, "pvName": pv_name, "reason": "delete_failed", "error": detail}
 
 
+def _cluster_rbac_owned_by_deployment(
+    item: Mapping[str, Any],
+    namespace: str,
+    helm_releases: set[str],
+) -> bool:
+    """Whether a cluster-scoped RBAC object carries this deployment's ownership marks."""
+    metadata = item.get("metadata") or {}
+    annotations = metadata.get("annotations") or {}
+    labels = metadata.get("labels") or {}
+    if not isinstance(annotations, Mapping) or not isinstance(labels, Mapping):
+        return False
+    helm_owned = (
+        annotations.get("meta.helm.sh/release-namespace") == namespace
+        and bool(helm_releases)
+        and annotations.get("meta.helm.sh/release-name") in helm_releases
+    )
+    lens_owned = (
+        labels.get("app.kubernetes.io/managed-by") == "llm-d-prism"
+        and labels.get("llm-d-prism.io/namespace") == namespace
+    )
+    return bool(helm_owned or lens_owned)
+
+
+def _all_binding_subjects_in_namespace(item: Mapping[str, Any], namespace: str) -> bool:
+    """True only when every binding subject is a ServiceAccount in ``namespace``.
+
+    A binding that also grants a role to another namespace, a Group or a User is
+    never treated as this deployment's object.
+    """
+    subjects = item.get("subjects")
+    return (
+        isinstance(subjects, list)
+        and bool(subjects)
+        and all(
+            isinstance(subject, Mapping)
+            and subject.get("kind") == "ServiceAccount"
+            and subject.get("namespace") == namespace
+            for subject in subjects
+        )
+    )
+
+
+async def cleanup_namespace_cluster_rbac(
+    runner: Any,
+    namespace: str,
+    *,
+    manifest: str | None = None,
+    helm_releases: Sequence[str] = (),
+) -> dict[str, Any]:
+    """Delete cluster-scoped RBAC provably owned by a deployment namespace.
+
+    Ownership is limited to objects named in the deployment's captured Router
+    manifest, Helm objects whose release namespace/name match this deployment,
+    or Lens objects labelled for this namespace. A ClusterRoleBinding is only
+    deleted when *every* subject is a ServiceAccount in the namespace; shared,
+    admin-created and multi-namespace bindings are left alone. ClusterRoles are
+    deleted only when owned by the same rules and no remaining binding uses them.
+    """
+    target_ns = namespace if isinstance(namespace, str) else ""
+    if not target_ns or not _DNS1123_LABEL_RE.fullmatch(target_ns):
+        raise OrphanCleanupError(f"refusing to clean cluster RBAC for invalid namespace {namespace!r}")
+    release_names = {str(name) for name in helm_releases if str(name).strip()}
+    manifest_resources = cluster_scoped_rbac_from_manifest(manifest, target_ns)
+    manifest_bindings = {
+        resource["name"] for resource in manifest_resources if resource["kind"] == "clusterrolebinding"
+    }
+    manifest_roles = {resource["name"] for resource in manifest_resources if resource["kind"] == "clusterrole"}
+    deleted: list[dict[str, str]] = []
+    errors: list[str] = []
+
+    try:
+        listed = await runner.run(["kubectl", "get", "clusterrolebindings", "-o", "json"], timeout=30)
+    except (FileNotFoundError, TimeoutError, OSError) as error:
+        return {"deleted": [], "reason": f"unreachable: {error}"}
+    if listed.returncode != 0:
+        from llm_d_lens.cluster.service import _is_forbidden_output
+
+        if _is_forbidden_output(listed):
+            return {"deleted": [], "permission_denied": True}
+        return {"deleted": [], "reason": "clusterrolebindings_unreadable"}
+
+    try:
+        items = json.loads(listed.stdout or "{}").get("items") or []
+    except (ValueError, AttributeError):
+        return {"deleted": [], "reason": "invalid_clusterrolebinding_list"}
+    if not isinstance(items, list):
+        return {"deleted": [], "reason": "invalid_clusterrolebinding_list"}
+
+    from llm_d_lens.deploy.namespace_pool import is_pool_namespace
+
+    keep_pool_authz = is_pool_namespace(target_ns)
+    pool_authz_binding = f"llm-d-prism-epp-auth-delegator-{target_ns}"
+    binding_items = [item for item in items if isinstance(item, Mapping)]
+    listed_bindings = {str((item.get("metadata") or {}).get("name") or ""): item for item in binding_items}
+    bindings_to_delete: dict[str, Mapping[str, Any]] = {}
+    for name, item in listed_bindings.items():
+        if not _K8S_NAME_RE.fullmatch(name):
+            continue
+        if keep_pool_authz and name == pool_authz_binding:
+            # A pool namespace keeps its EPP auth-delegator binding for reuse.
+            continue
+        owned = name in manifest_bindings or _cluster_rbac_owned_by_deployment(item, target_ns, release_names)
+        if owned and _all_binding_subjects_in_namespace(item, target_ns):
+            bindings_to_delete[name] = item
+    # A manifest name that is already absent is a safe idempotent no-op; a live
+    # object with the same name that failed the ownership rules is left alone.
+    for name in manifest_bindings - set(listed_bindings):
+        if _K8S_NAME_RE.fullmatch(name):
+            bindings_to_delete[name] = {}
+
+    for name in sorted(bindings_to_delete):
+        try:
+            result = await runner.run(
+                ["kubectl", "delete", "clusterrolebinding", name, "--ignore-not-found=true"],
+                timeout=30,
+            )
+        except (FileNotFoundError, TimeoutError, OSError) as error:
+            errors.append(f"clusterrolebinding/{name}: {error}")
+            continue
+        if result.returncode == 0:
+            deleted.append({"kind": "clusterrolebinding", "name": name})
+        else:
+            from llm_d_lens.cluster.service import _is_forbidden_output, _is_unauthorized_output
+
+            if _is_forbidden_output(result) or _is_unauthorized_output(result):
+                return {
+                    "deleted": deleted,
+                    "permission_denied": True,
+                    "error": (result.stderr or result.stdout or "").strip(),
+                }
+            errors.append(f"clusterrolebinding/{name}: {(result.stderr or result.stdout or '').strip()}")
+
+    remaining_bindings = [item for name, item in listed_bindings.items() if name not in bindings_to_delete]
+    referenced_roles = {
+        str((item.get("roleRef") or {}).get("name") or "")
+        for item in remaining_bindings
+        if (item.get("roleRef") or {}).get("kind") == "ClusterRole"
+    }
+    owned_roles = set(manifest_roles)
+    try:
+        roles_result = await runner.run(["kubectl", "get", "clusterroles", "-o", "json"], timeout=30)
+    except (FileNotFoundError, TimeoutError, OSError):
+        roles_result = None
+    if roles_result is not None and roles_result.returncode == 0:
+        try:
+            role_items = json.loads(roles_result.stdout or "{}").get("items") or []
+        except (ValueError, AttributeError):
+            role_items = []
+        for item in role_items if isinstance(role_items, list) else []:
+            if not isinstance(item, Mapping):
+                continue
+            name = str((item.get("metadata") or {}).get("name") or "")
+            if _K8S_NAME_RE.fullmatch(name) and _cluster_rbac_owned_by_deployment(item, target_ns, release_names):
+                owned_roles.add(name)
+    for name in sorted(owned_roles):
+        if name.startswith("system:") or not _K8S_NAME_RE.fullmatch(name) or name in referenced_roles:
+            continue
+        try:
+            result = await runner.run(
+                ["kubectl", "delete", "clusterrole", name, "--ignore-not-found=true"],
+                timeout=30,
+            )
+        except (FileNotFoundError, TimeoutError, OSError) as error:
+            errors.append(f"clusterrole/{name}: {error}")
+            continue
+        if result.returncode == 0:
+            deleted.append({"kind": "clusterrole", "name": name})
+        else:
+            from llm_d_lens.cluster.service import _is_forbidden_output, _is_unauthorized_output
+
+            if _is_forbidden_output(result) or _is_unauthorized_output(result):
+                return {
+                    "deleted": deleted,
+                    "permission_denied": True,
+                    "error": (result.stderr or result.stdout or "").strip(),
+                }
+            errors.append(f"clusterrole/{name}: {(result.stderr or result.stdout or '').strip()}")
+
+    return {"deleted": deleted, "errors": errors}
+
+
+def cluster_scoped_rbac_from_manifest(manifest: str | None, namespace: str) -> list[dict[str, str]]:
+    """ClusterRole/ClusterRoleBinding resources the deployment's Router manifest created.
+
+    Used to build the administrator cleanup script when the edit identity cannot
+    list cluster-scoped resources. A binding is returned only when every subject
+    is a ServiceAccount in the deployment namespace, and its name is tied to the
+    namespace; a role is returned only when its name is tied to the namespace.
+    """
+    if not isinstance(manifest, str) or not manifest.strip():
+        return []
+    try:
+        documents = list(yaml.safe_load_all(manifest))
+    except yaml.YAMLError:
+        return []
+    tied_name = re.compile(rf"(?:^|[-.]){re.escape(namespace)}(?:[-.]|$)")
+    resources: list[dict[str, str]] = []
+    seen: set[tuple[str, str]] = set()
+    for document in documents:
+        if not isinstance(document, Mapping):
+            continue
+        kind = str(document.get("kind") or "")
+        if kind not in {"ClusterRole", "ClusterRoleBinding"}:
+            continue
+        metadata = document.get("metadata") or {}
+        name = str(metadata.get("name") or "")
+        if not _K8S_NAME_RE.fullmatch(name) or not tied_name.search(name):
+            continue
+        if kind == "ClusterRoleBinding" and not _all_binding_subjects_in_namespace(document, namespace):
+            continue
+        key = (kind.lower(), name)
+        if key not in seen:
+            seen.add(key)
+            resources.append({"kind": kind.lower(), "name": name})
+    return resources
+
+
 async def detect_cluster_cleanup_targets(
     cluster_id: str,
     namespace: str,
     *,
     router_rbac: Sequence[Mapping[str, Any]] = (),
+    router_manifest: str | None = None,
     storage_volume_id: str | None = None,
     runner: Any = None,
 ) -> list[dict[str, Any]]:
@@ -526,6 +746,17 @@ async def detect_cluster_cleanup_targets(
                 raw_kind,
                 raw_name,
             )
+
+    # Helm Router charts also create cluster-scoped EPP RBAC named after the
+    # release and deployment namespace. It is not part of the source-composition
+    # routerRbac contract, so use the manifest captured at install time.
+    for entry in cluster_scoped_rbac_from_manifest(router_manifest, target_ns):
+        add_op(
+            f"cleanup.router_{entry['kind']}_{entry['name']}",
+            f"Delete {entry['kind']} {entry['name']}",
+            entry["kind"],
+            entry["name"],
+        )
 
     if storage_volume_id:
         try:
@@ -753,12 +984,25 @@ def render_deployment_cleanup_script(
 
             lines.extend(bash_namespace_cleanup_lines(op["name"]))
         else:
-            lines.append(
-                " ".join(
-                    shlex.quote(part)
-                    for part in ("kubectl", "delete", op["kind"], op["name"], "--ignore-not-found=true")
-                )
+            delete_command = " ".join(
+                shlex.quote(part) for part in ("kubectl", "delete", op["kind"], op["name"], "--ignore-not-found=true")
             )
+            if op["kind"] == "clusterrole":
+                # A role is only removed once no remaining binding references it.
+                # If bindings cannot be listed, leave the role in place.
+                role_query = shlex.quote('{range .items[*]}{.roleRef.name}{"\\n"}{end}')
+                lines.extend(
+                    [
+                        "if kubectl get clusterrolebindings >/dev/null 2>&1; then",
+                        f"  if ! kubectl get clusterrolebindings -o {role_query} 2>/dev/null "
+                        f"| grep -qxF {shlex.quote(op['name'])}; then",
+                        f"    {delete_command}",
+                        "  fi",
+                        "fi",
+                    ]
+                )
+            else:
+                lines.append(delete_command)
         lines.append("")
 
     if can_verify and marker_namespace is not None:
@@ -839,6 +1083,7 @@ async def prepare_deployment_cleanup_handoff(
     cluster_id: str,
     namespace: str,
     router_rbac: Sequence[Mapping[str, Any]] = (),
+    router_manifest: str | None = None,
     storage_volume_id: str | None = None,
     runner: Any = None,
 ) -> dict[str, Any]:
@@ -859,6 +1104,7 @@ async def prepare_deployment_cleanup_handoff(
         cluster_id,
         namespace,
         router_rbac=router_rbac,
+        router_manifest=router_manifest,
         storage_volume_id=storage_volume_id,
         runner=active_runner,
     )

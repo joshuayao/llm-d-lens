@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import json
 import re
-from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
 
 from kubernetes.utils.quantity import parse_quantity
@@ -52,22 +51,18 @@ def redact_kubectl_error(text: str | None) -> str:
     return _KUBECONFIG_PATH_RE.sub("[KUBECONFIG_PATH]", redacted)
 
 
-def _result_namespace(stdout: str | None, stderr: str | None) -> SimpleNamespace:
-    return SimpleNamespace(stdout=stdout or "", stderr=stderr or "")
-
-
 def is_unauthorized_output(stdout: str | None, stderr: str | None) -> bool:
     """True when command output indicates Kubernetes 401 authentication failure."""
-    from llm_d_lens.cluster.service import _is_unauthorized_output
+    from llm_d_lens.infrastructure.kubernetes import command_output_is_unauthorized  # noqa: PLC0415
 
-    return _is_unauthorized_output(_result_namespace(stdout, stderr))
+    return command_output_is_unauthorized(f"{stderr or ''}\n{stdout or ''}")
 
 
 def is_forbidden_output(stdout: str | None, stderr: str | None) -> bool:
     """True when command output indicates Kubernetes 403 RBAC denial."""
-    from llm_d_lens.cluster.service import _is_forbidden_output
+    from llm_d_lens.infrastructure.kubernetes import command_output_is_forbidden  # noqa: PLC0415
 
-    return _is_forbidden_output(_result_namespace(stdout, stderr))
+    return command_output_is_forbidden(f"{stderr or ''}\n{stdout or ''}")
 
 
 def is_unauthorized_result(result: Any) -> bool:

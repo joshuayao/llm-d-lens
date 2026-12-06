@@ -45,8 +45,8 @@ operation 可能需要编排平台管理员；Lens 会把它们作为单独的�
 IPP、LWS、加速器驱动与 exporter、监控栈、HF token Secret、存储 PVC 与模型缓存
 Job，以及镜像预拉取 DaemonSet。未显式指定命名空间的新存储卷也默认使用该命名空间。
 对于非管理员用户，编排平台管理员引导脚本会创建命名空间级 `Role` 和
-`RoleBinding`（存储使用 `lens-storage-operator`，并包含 `lens-namespace-operator`
-权限），使 kubeconfig 无需手动配置 RBAC。
+`RoleBinding`（存储使用 `lens-storage-operator-<cluster8>`，并包含
+`lens-namespace-operator-<cluster8>` 权限），使 kubeconfig 无需手动配置 RBAC。
 
 Lens 命名空间必须是长度不超过 63 的 DNS-1123 标签。它不能是受保护的集群命名空间
 （`default`、`kube-system`、`kube-public`、`kube-node-lease`、`istio-system`、
@@ -98,6 +98,22 @@ API 服务器可以使用相同名称。
 - 安装前会执行**组件检测**：版本符合要求且健康的组件会跳过并记录其命名空间与版本；
   版本不一致或组件不健康会阻止注册并显示可操作的错误；Lens 无法检查的组件会交给
   管理员脚本重新检测。
+- 如果 kubeconfig 无法操作复用的监控栈，Preflight 会增加 **Grant monitoring
+  permissions**（`monitoring.rbac`）步骤。其按集群命名的
+  `lens-monitoring-operator-<cluster8>` Role 只授予 `pods` get/list、
+  `pods/portforward` create 和 `services` get/list，不授予 ConfigMap 或 Secret。
+  ClusterIP Prometheus 通过 Lens 管理的 port-forward 访问检测到的 Service，不改动
+  Service 本身。Service 选择优先使用已记录引用，并排除 Alertmanager、operator、
+  node-exporter、kube-state-metrics、pushgateway、blackbox 和 thanos sidecar；headless
+  Service 仅用于 port-forward。
+- Lens 通过可达性探测选择并持久化监控 NodePort 主机：你显式配置的主机优先，否则
+  已验证可达的主机优先于 Gateway 主机。Dashboard 默认写入 Lens 命名空间，除非
+  Grafana sidecar 能证明只监听其他命名空间；此时 Lens 只写入自己命名的 dashboard
+  ConfigMap。对于加速器指标，Lens 确保复用的 Prometheus 抓取 Lens 拥有的
+  `lens-<provider>-exporter-monitor-<cluster8>` ServiceMonitor，并带有 Prometheus
+  选择器标签和 profile 的节点 relabeling。要让 Lens 直接检测复用的 Prometheus，
+  身份需要在其命名空间中具有 `monitoring.coreos.com` `prometheuses` get/list；
+  Kubernetes 内置 `edit` 不包含该权限。
 
 点击 **Preflight** 会打开 **Execute** 步骤并在那里先运行权限检查，评估
 edit kubeconfig 并拆分为：
@@ -159,12 +175,12 @@ orchestration administrator operations，不会启动 user run。
 当 Lens 命名空间中的用户自有 Secret 被重新分类为等待管理员，且没有其他管理员
 operation 时（例如重新注册并复用已有命名空间，但新集群的 `hf-token-<cluster>` Secret
 需要授权），Lens 会加入管理员步骤 **Grant Lens namespace permissions**
-（`lens-namespace.rbac`）。其脚本可能只包含 `lens-namespace-operator` Role/RoleBinding 和
+（`lens-namespace.rbac`）。其脚本可能只包含 `lens-namespace-operator-<cluster8>` Role/RoleBinding 和
 完成 marker。脚本运行前，该 Secret 会在你的 operations 中显示为等待管理员
 （`awaitingAdmin`），而不是阻塞项。若 marker 已验证但授权仍缺失，Lens 会阻塞该 operation
 并要求重新生成并运行最新脚本。
 
-marker 由编辑身份读取。当 marker 位于 Lens 命名空间时，`lens-namespace-operator` 包含仅针对
+marker 由编辑身份读取。当 marker 位于 Lens 命名空间时，`lens-namespace-operator-<cluster8>` 包含仅针对
 当前 `lens-admin-handoff-<plan hash>` ConfigMap 的 `get` 名称限定规则；否则 Lens 会在 marker
 命名空间创建按集群命名的 `lens-marker-reader-<cluster>` Role。集群删除使用
 `lens-cleanup-marker-reader-<cluster>` 获得同样保证。
@@ -186,9 +202,10 @@ execution token 由 handoff verification 或第一个 user operation 创建；�
 operation 复用该 token。计划变更会使旧 run 过期，并要求重新检查拆分。
 
 **403** 表示 Kubernetes 在预检后拒绝了 operation。Lens 会刷新拆分，把该
-operation 加入编排平台管理员移交，同时保留已完成的 user operations。**401** 表示
-kubeconfig 无效或过期。**504** 表示 operation 已应用但未就绪，应在集群资源
-稳定后重试。其他错误会指出失败的 operation，并保留已完成工作。
+operation 加入编排平台管理员移交，同时保留已完成的 user operations。**409** 且
+错误码为 `operation_dependency_missing` 表示前置 operation 尚未满足，消息会列出
+缺少的依赖。**401** 表示 kubeconfig 无效或过期。**504** 表示 operation 已应用但
+未就绪，应在集群资源稳定后重试。其他错误会指出失败的 operation，并保留已完成工作。
 
 ### Complete
 
@@ -358,9 +375,14 @@ filter-config Secret 仅在无归属时删除。对于仍在注册过程中的�
 选项 2 删除 Lens 命名空间时，Lens 会先卸载自己安装在该命名空间中的 Helm release
 （它们带有 `lens.llm-d.ai/managed-by=lens`），并且只卸载能证明由 Lens 安装的
 release；没有该标签的复用 release 会保留。仅 CRD 的 chart 不会在此步骤卸载——CRD
-只由选项 3 删除。Lens 还会删除自己的集群级残留，例如按命名空间的 metrics-reader
-ClusterRoleBinding。移交与清理 marker ConfigMap 会在每条删除路径上尽力删除；如果
-kubeconfig 无法删除，预览会将其列为需管理员处理的遗留项。
+只由选项 3 删除。Lens 还会删除自己的按集群 RBAC 与集群级残留：
+`lens-namespace-operator-<cluster8>`、`lens-monitoring-operator-<cluster8>`、
+`lens-storage-operator-<cluster8>`、`lens-marker-reader-<cluster8>`、
+`lens-cleanup-marker-reader-<cluster8>`、`llm-d-prism-metrics-reader-<cluster8>`
+（共享 ClusterRole 保留）以及 `lens-<provider>-exporter-monitor-<cluster8>`。
+RBAC 在其授权的资源之后最后删除。仅删除记录的路径会尽力执行该清理并列出遗留项。
+移交与清理 marker ConfigMap 会在每条删除路径上尽力删除；如果 kubeconfig 无法删除，
+预览会将其列为需管理员处理的遗留项。
 
 ## 看不到集群
 

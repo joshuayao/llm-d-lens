@@ -1319,8 +1319,11 @@ async def test_preflight_create_no_auto_align_and_rbac_bootstrap_modes(service, 
         "PersistentVolume",
         "PersistentVolumeClaim",
     ]
+    from llm_d_lens.cluster.evaluator import storage_operator_role_name
+
+    cluster_role = storage_operator_role_name("cluster-1")
     assert any("lens-storage-operator" in w and "lens-storage-283db094" in w for w in unknown_resp["warnings"])
-    assert "create rolebinding lens-storage-operator" in unknown_resp["script"]
+    assert f"create rolebinding {cluster_role}" in unknown_resp["script"]
 
     # 4. Explicit namespace where user has BOTH PVC and Job/Pod permissions -> PV-only script (no RBAC, no subject lookup)
     monkeypatch.setattr(storage_router, "detect_kubeconfig_subject", fake_detect_subject)
@@ -1527,8 +1530,11 @@ async def test_preflight_delete_pv_only_vs_managed_namespace_cleanup_and_scan_40
     assert sole_resp["namespace"] == "lens-storage-283db094"
     assert any(r["resource"] == "namespaces" for r in sole_resp["missingPermissions"])
     assert "PV-only cleanup" not in sole_resp["script"]
+    from llm_d_lens.cluster.evaluator import storage_operator_role_name
+
+    sole_role = storage_operator_role_name(sole_managed.cluster_id)
     assert 'kubectl delete namespace --ignore-not-found=true -- "$NAMESPACE"' in sole_resp["script"]
-    assert "delete rolebinding --ignore-not-found=true -- lens-storage-operator" in sole_resp["script"]
+    assert f"delete rolebinding --ignore-not-found=true -- {sole_role}" in sole_resp["script"]
 
     # Adding a sibling volume in lens-storage-283db094 -> namespaces NOT missing -> pv_only=True
     sibling_managed = _volume(

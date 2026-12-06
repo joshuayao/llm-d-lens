@@ -48,7 +48,9 @@ The **Gateway connections** entry is marked ready only after a known serving
 endpoint answers an HTTP probe. Lens persists the NodePort and a derived public
 URL discovered by the administrator script (including a reused Gateway) and
 never overwrites a URL you configured. A bare Gateway address is not treated as
-usable, and the Kubernetes API-server host is never used as the Gateway. With
+usable, but the kubeconfig API-server host with a known NodePort is a valid
+candidate (single-node clusters use that host as the node); an unconfigured
+portless API-server candidate is ignored. With
 Envoy AI Gateway, requests must carry the `X-Gateway-Base-Model-Name` header for
 the base model; the generated cURL examples include it.
 

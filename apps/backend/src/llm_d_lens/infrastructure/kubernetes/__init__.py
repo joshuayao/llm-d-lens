@@ -23,6 +23,111 @@ router = APIRouter(prefix="/api/cluster", tags=["cluster"])
 logger = logging.getLogger(__name__)
 
 
+_MISSING_RESOURCE_TYPE_TOKENS = (
+    "doesn't have a resource type",
+    "no matches for kind",
+    "could not find the requested resource",
+    "the server could not find the requested resource",
+)
+_FORBIDDEN_OUTPUT_TOKENS = (
+    "forbidden",
+    "is forbidden",
+    "http 403",
+    "cannot create resource",
+    "cannot get resource",
+    "cannot list resource",
+    "cannot patch resource",
+    "cannot update resource",
+    "cannot delete resource",
+)
+_UNAUTHORIZED_OUTPUT_TOKENS = (
+    "unauthorized",
+    "must be logged in",
+    "http 401",
+    "invalid bearer token",
+    "token has expired",
+    "x509: certificate has expired",
+    "provide credentials",
+    "system:anonymous",
+)
+
+
+def command_output_is_object_not_found(text: str | None) -> bool:
+    """Whether output describes a Kubernetes API object NotFound response.
+
+    Covers the CLI form (``Error from server (NotFound): ...``) and the
+    in-process SDK adapter form (``Kubernetes get failed (NotFound, HTTP 404)``).
+    Deliberately rejects generic local errors such as ``executable file not
+    found``, ``context "x" not found`` or a missing kubeconfig file.
+    """
+    lowered = str(text or "").lower()
+    if "notfound" in lowered or "http 404" in lowered:
+        return True
+    return "from server" in lowered and "not found" in lowered
+
+
+def command_result_is_object_not_found(result: CommandResult) -> bool:
+    return getattr(result, "returncode", 1) != 0 and command_output_is_object_not_found(
+        f"{getattr(result, 'stderr', '')}\n{getattr(result, 'stdout', '')}"
+    )
+
+
+def command_output_is_missing_resource_type(text: str | None) -> bool:
+    """Whether output says the requested API resource type is not installed."""
+    lowered = str(text or "").lower()
+    return any(token in lowered for token in _MISSING_RESOURCE_TYPE_TOKENS)
+
+
+def command_result_is_missing_resource_type(result: CommandResult) -> bool:
+    return getattr(result, "returncode", 1) != 0 and command_output_is_missing_resource_type(
+        f"{getattr(result, 'stderr', '')}\n{getattr(result, 'stdout', '')}"
+    )
+
+
+def command_output_is_not_found(text: str | None, *, include_missing_resource_type: bool = False) -> bool:
+    """Whether output is an object NotFound, optionally including a missing CRD kind."""
+    if command_output_is_object_not_found(text):
+        return True
+    return include_missing_resource_type and command_output_is_missing_resource_type(text)
+
+
+def command_result_is_not_found(result: CommandResult, *, include_missing_resource_type: bool = False) -> bool:
+    if getattr(result, "returncode", 1) == 0:
+        return False
+    return command_output_is_not_found(
+        f"{getattr(result, 'stderr', '')}\n{getattr(result, 'stdout', '')}",
+        include_missing_resource_type=include_missing_resource_type,
+    )
+
+
+def command_output_mentions_namespace_not_found(text: str | None) -> bool:
+    """Whether an object NotFound explicitly names a Namespace object."""
+    lowered = str(text or "").lower()
+    return "namespace" in lowered and command_output_is_object_not_found(lowered)
+
+
+def command_output_is_forbidden(text: str | None) -> bool:
+    lowered = str(text or "").lower()
+    return any(token in lowered for token in _FORBIDDEN_OUTPUT_TOKENS)
+
+
+def command_result_is_forbidden(result: CommandResult) -> bool:
+    return getattr(result, "returncode", 1) != 0 and command_output_is_forbidden(
+        f"{getattr(result, 'stderr', '')}\n{getattr(result, 'stdout', '')}"
+    )
+
+
+def command_output_is_unauthorized(text: str | None) -> bool:
+    lowered = str(text or "").lower()
+    return any(token in lowered for token in _UNAUTHORIZED_OUTPUT_TOKENS)
+
+
+def command_result_is_unauthorized(result: CommandResult) -> bool:
+    return getattr(result, "returncode", 1) != 0 and command_output_is_unauthorized(
+        f"{getattr(result, 'stderr', '')}\n{getattr(result, 'stdout', '')}"
+    )
+
+
 _NAMESPACE = re.compile(r"^[a-z0-9](?:[-a-z0-9]*[a-z0-9])?$")
 
 
@@ -2070,6 +2175,14 @@ async def stop_port_forward_for(
     forward = _port_forwards.get((namespace, service, remote_port, address, cluster_id))
     if forward is not None:
         await _stop_port_forward(forward)
+
+
+async def stop_port_forwards_for_cluster(cluster_id: str | None) -> None:
+    """Stop every cached tunnel owned by a cluster (used when its record is removed)."""
+    if cluster_id is None:
+        return
+    forwards = [forward for forward in _port_forwards.values() if forward.cluster_id == cluster_id]
+    await asyncio.gather(*(_stop_port_forward(forward) for forward in forwards), return_exceptions=True)
 
 
 @router.delete("/sessions/{session_id}/port-forwards", status_code=204)

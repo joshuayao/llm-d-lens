@@ -1,6 +1,7 @@
 """Tests for cluster hardware capacity accounting."""
 
 import asyncio
+import hashlib
 import json
 import os
 import stat
@@ -174,6 +175,49 @@ async def test_delete_cluster_succeeds_when_no_storage_volumes(monkeypatch):
     await service.delete_cluster("cluster-1", delete_lens_namespace=True)
     assert deleted == ["cluster-1"]
     assert deleted_namespaces == [cluster.gateway_namespace]
+
+
+@pytest.mark.asyncio
+async def test_delete_cluster_stops_its_port_forwards_and_evicts_caches(monkeypatch):
+    from llm_d_lens.monitoring import prometheus as prom_client
+    from llm_d_lens.monitoring import service_links
+
+    cluster = registry.Cluster(id="cluster-pf", name="c-pf", description="", created_at="2026-01-01T00:00:00Z")
+    monkeypatch.setattr(registry, "require_cluster", lambda cluster_id: cluster)
+    monkeypatch.setattr(registry, "delete_cluster", lambda cluster_id: True)
+    monkeypatch.setattr(service.sessions, "close_session_for_server", lambda cluster_id: None)
+    monkeypatch.setattr(service, "_cleanup_cluster_resources", AsyncMock(return_value=[]))
+    stopped: list[str] = []
+
+    async def fake_stop(cluster_id):
+        stopped.append(cluster_id)
+
+    monkeypatch.setattr(service, "stop_port_forwards_for_cluster", fake_stop)
+
+    # Seed every per-cluster cache the deletion must evict.
+    service._PORT_CACHE[cluster.id] = (18001, 0.0)
+    service._MONITORING_CACHE[cluster.id] = ({"status": "ready"}, 0.0)
+    service._RESTRICTED_CLUSTER_CACHE[cluster.id] = (("https", "api"), ("ns",), 0.0)
+    prom_client._ENDPOINT_CACHE[(cluster.id, True)] = (None, 0.0)
+    prom_client._MONITORING_HOST_CACHE[cluster.id] = (0.0, "fingerprint")
+    service_links._ACCESS_CACHE[(cluster.id, "cluster_stack", "monitoring", "ctx")] = (object(), 0.0)
+    try:
+        await service.delete_cluster(cluster.id)
+        assert stopped == [cluster.id]
+        assert cluster.id not in service._PORT_CACHE
+        assert cluster.id not in service._MONITORING_CACHE
+        assert cluster.id not in service._RESTRICTED_CLUSTER_CACHE
+        assert not any(key[0] == cluster.id for key in prom_client._ENDPOINT_CACHE)
+        assert cluster.id not in prom_client._MONITORING_HOST_CACHE
+        assert not any(key[0] == cluster.id for key in service_links._ACCESS_CACHE)
+    finally:
+        for cache in (service._PORT_CACHE, service._MONITORING_CACHE, service._RESTRICTED_CLUSTER_CACHE):
+            cache.pop(cluster.id, None)
+        prom_client._MONITORING_HOST_CACHE.pop(cluster.id, None)
+        for key in [key for key in prom_client._ENDPOINT_CACHE if key[0] == cluster.id]:
+            prom_client._ENDPOINT_CACHE.pop(key, None)
+        for key in [key for key in service_links._ACCESS_CACHE if key[0] == cluster.id]:
+            service_links._ACCESS_CACHE.pop(key, None)
 
 
 @pytest.mark.asyncio
@@ -1805,6 +1849,7 @@ def _make_plan(
     inotify_enabled: bool = True,
     monitoring: dict | None = None,
     stack: dict | None = None,
+    accelerators: list | None = None,
 ):
     from llm_d_lens.cluster.plan import normalize_plan
 
@@ -1817,7 +1862,7 @@ def _make_plan(
                 "name": gateway_name,
                 "authzHost": authz_host,
             },
-            "accelerators": [],
+            "accelerators": list(accelerators or []),
             "storage": {"kind": "none"},
             "hfTokenSecret": {
                 "tokenSource": hf_source,
@@ -1925,7 +1970,11 @@ async def test_delete_cluster_step_a_cleans_secret_and_handoff_marker_then_retur
         "monitoring.grafana.release",
         "ipp.release.lens-ipp",
         "gateway.release.istiod",
-        "monitoring.rbac.binding.48cfd29d",
+        "lens-namespace.rbac.binding",
+        "lens-namespace.rbac.role",
+        "marker.reader.binding",
+        "marker.reader.role",
+        "monitoring.metrics_reader.binding",
     }
     assert [op["id"] for op in extra["operations"]] == ["gateway.namespace"]
     expected_ops = [
@@ -2020,7 +2069,11 @@ async def test_delete_cluster_protects_existing_secret_shared_gateway_rotated_se
     assert deleted_kinds_and_names == {
         ("configmap", "lens-admin-handoff-aaaaaaaaaaaaaaaa"),
         ("configmaps", "--namespace"),
-        ("clusterrolebinding", "llm-d-prism-metrics-reader-48cfd29d"),
+        ("clusterrolebinding", "llm-d-prism-metrics-reader-1234abcd"),
+        ("role", "lens-marker-reader-1234abcd"),
+        ("role", "lens-namespace-operator-1234abcd"),
+        ("rolebinding", "lens-marker-reader-1234abcd"),
+        ("rolebinding", "lens-namespace-operator-1234abcd"),
     }
 
     # 2. handoff.namespace colliding with create-mode gateway_namespace does not block gw deletion
@@ -2121,7 +2174,14 @@ async def test_delete_cluster_step_c_verification_states(
             data = {
                 "clusterId": cluster.id,
                 "cleanupDigest": "0" * 64 if marker_data == "STALE" else inv.expected_digest,
-                "operations": "" if marker_data == "PARTIAL" else "gateway.namespace",
+                "operations": (
+                    ""
+                    if marker_data == "PARTIAL"
+                    else (
+                        "gateway.namespace,lens-namespace.rbac.role,lens-namespace.rbac.binding,"
+                        "marker.reader.role,marker.reader.binding"
+                    )
+                ),
                 "status": "completed",
                 "completedAt": "2026-11-23T00:00:00Z",
             }
@@ -2381,8 +2441,7 @@ async def test_cleanup_cluster_post_partial_hf_failure_writes_partial_marker(mon
     assert manifest["data"]["status"] == "partial"
     assert manifest["data"]["operations"] == (
         "monitoring.release.llmd,monitoring.grafana.release,ipp.release.lens-ipp,"
-        "gateway.release.istiod,monitoring.rbac.binding.48cfd29d,gateway.namespace,"
-        "monitoring.dashboards"
+        "gateway.release.istiod,gateway.namespace,monitoring.dashboards"
     )
 
 
@@ -3516,6 +3575,95 @@ def test_synthesize_nodes_from_prometheus_nvidia_dcgm_1pct_and_ksm_resources():
     assert inv.core_targets_up == {"prometheus": True, "kubeStateMetrics": True, "nodeExporter": True}
 
 
+def test_synthesize_nodes_maps_real_xpumd_samples_to_four_workers():
+    """Captured from the sprocean cluster.
+
+    Four xpumd pods (one per worker: smc-18/19/20/22) expose eight B60 GPUs
+    each. The exporter series carry no node label; the Lens ServiceMonitor adds
+    the pod-node relabeling, so the synthesis must see ``node`` and attribute
+    eight devices per worker. Without the relabel the same series yield zero.
+    """
+    from llm_d_lens.deploy.slice_capacity import synthetic_inventory_from_prometheus
+
+    workers = [
+        ("smc-18", "xpumd-zx5bn", "10.233.77.169:8080", "10.239.11.206"),
+        ("smc-19", "xpumd-v6xrg", "10.233.68.250:8080", "10.239.11.208"),
+        ("smc-20", "xpumd-qzqt8", "10.233.115.5:8080", "10.239.11.215"),
+        ("smc-22", "xpumd-dfgpr", "10.233.107.8:8080", "10.239.11.222"),
+    ]
+    buses = ("2b", "2f", "3c", "40", "ac", "b0", "c0", "d0")
+
+    def samples(*, with_node: bool) -> list[dict]:
+        result = []
+        for node, pod, instance, _host in workers:
+            for bus in buses:
+                metric = {
+                    "namespace": "intel-xpumd",
+                    "pod": pod,
+                    "instance": instance,
+                    "job": "xpumd",
+                    "service": "xpumd",
+                    "pci_bdf": f"0000:{bus}:00.0",
+                    "hw_id": f"868011e2-0000-0000-{bus}00-000000000000",
+                    "hw_model": "Intel(R) Arc(TM) Pro B60 Graphics",
+                    "hw_name": "gpu-1",
+                }
+                if with_node:
+                    metric["node"] = node
+                result.append({"metric": metric, "value": [1, "1"]})
+        return result
+
+    def synthesize(gpu_samples: list[dict]):
+        return service.synthesize_nodes_from_prometheus(
+            kube_node_info=[
+                {"metric": {"node": node, "internal_ip": host}, "value": [1, "1"]}
+                for node, _pod, _instance, host in workers
+            ],
+            kube_node_ready=[
+                {"metric": {"node": node, "condition": "Ready", "status": "true"}, "value": [1, "1"]}
+                for node, _pod, _instance, _host in workers
+            ],
+            kube_node_capacity=[
+                sample
+                for node, _pod, _instance, _host in workers
+                for sample in (
+                    {"metric": {"node": node, "resource": "cpu"}, "value": [1, "32"]},
+                    {"metric": {"node": node, "resource": "memory"}, "value": [1, str(128 * 1024**3)]},
+                )
+            ],
+            device_samples_by_profile={"intel-xpu": {"device_info": gpu_samples}},
+        )
+
+    without_node = synthesize(samples(with_node=False))
+    assert sum(node["gpuCount"] for node in without_node.nodes) == 0
+
+    inv = synthesize(samples(with_node=True))
+    assert {node["name"] for node in inv.nodes} == {worker[0] for worker in workers}
+    for node in inv.nodes:
+        assert node["gpuCount"] == 8
+        assert node["gpuByProfile"] == {"intel-xpu": 8}
+        assert node["gpuModelsByProfile"]["intel-xpu"] == ["Intel(R) Arc(TM) Pro B60 Graphics"]
+
+    synth_nodes, _ = synthetic_inventory_from_prometheus(inv)
+    assert len(synth_nodes) == 4
+    for node in synth_nodes:
+        labels = node["metadata"]["labels"]
+        assert labels["intel.feature.node.kubernetes.io/gpu"] == "true"
+        assert node["status"]["allocatable"]["gpu.intel.com/i915"] == "8"
+
+    # Guide planning consumes the same synthetic nodes when DRA device classes
+    # are forbidden; the capacity must reach ``allocatable.accelerators``.
+    from llm_d_lens.deploy.guide_sources import cluster_profile
+
+    profile = cluster_profile(
+        {"serverVersion": {"gitVersion": "v1.35.7"}},
+        {"items": synth_nodes},
+        device_classes_verified=False,
+        runtime_classes_verified=False,
+    )
+    assert profile["allocatable"]["accelerators"] == {"gpu.intel.com/i915": 32.0}
+
+
 def test_synthesize_nodes_from_prometheus_intel_2tile_xpum_and_dra_fallback():
     inv = service.synthesize_nodes_from_prometheus(
         kube_node_info=[
@@ -3967,11 +4115,19 @@ async def test_managed_vs_existing_monitoring_cleanup_inventory_and_helm_probe(m
     monitoring_ids = [
         op.id for op in [*managed_inv.gateway_ops, *managed_inv.monitoring_ops] if op.id.startswith("monitoring.")
     ]
+    operator_ns_hash = hashlib.sha256(b"obs-managed").hexdigest()[:8]
     assert monitoring_ids == [
         "monitoring.release.llmd",
-        f"monitoring.rbac.binding.{obs_managed_hash}",
+        f"monitoring.rbac.role.{operator_ns_hash}",
+        f"monitoring.rbac.rolebinding.{operator_ns_hash}",
         "monitoring.dashboards",
     ]
+    from llm_d_lens.monitoring.cluster_stack.service import metrics_reader_binding_name
+
+    identity_ids = {op.id: op for op in managed_inv.identity_ops}
+    metrics_binding = identity_ids["monitoring.metrics_reader.binding"]
+    assert metrics_binding.required is False
+    assert metrics_binding.name == metrics_reader_binding_name(cluster.lens_namespace, cluster_id=cluster.id)
     gateway_ids = [op.id for op in managed_inv.gateway_ops]
     assert gateway_ids.index("monitoring.release.llmd") < gateway_ids.index("gateway.namespace")
     assert cluster.lens_namespace in service._cleanup_target_namespaces(cluster)
@@ -4014,6 +4170,92 @@ async def test_managed_vs_existing_monitoring_cleanup_inventory_and_helm_probe(m
     assert helm_res.returncode == 1
     assert service._is_forbidden_output(helm_res) is True
     assert missing_helm_runner.cmds[-1] == ["helm", "uninstall", "llmd", "--namespace", "lens-system-1234abcd"]
+
+
+def test_reused_monitoring_cleanup_removes_only_lens_operator_rbac_and_dashboards(monkeypatch):
+    from llm_d_lens.cluster.plan import plan_hash
+    from llm_d_lens.cluster.remediation import monitoring_operator_role_name
+
+    cluster = registry.Cluster(id="1234abcd", name="mon-reuse", description="", created_at="")
+    plan = _make_plan(
+        cluster_id=cluster.id,
+        monitoring={"mode": "managed", "namespace": "monitoring", "grafanaNamespace": "monitoring"},
+    )
+    monkeypatch.setattr(service, "_safe_load_plan", lambda _cid: (plan, plan_hash(plan)))
+    monkeypatch.setattr(registry, "list_clusters", lambda **_kw: (_ for _ in ()).throw(RuntimeError("no db")))
+    # No Lens install recorded: the platform stack in `monitoring` is reused.
+    monkeypatch.setattr(service, "_cleanup_component_locations", lambda _cid: {})
+
+    inventory = service._build_cleanup_inventory(cluster)
+    # The reused stack itself is never listed for cleanup.
+    monitoring_ids = [op.id for op in inventory.monitoring_ops]
+    assert "monitoring.release.llmd" not in monitoring_ids
+    assert "monitoring.grafana.release" not in monitoring_ids
+    assert "monitoring.namespace" not in monitoring_ids
+    assert not any(op_id.startswith("monitoring.rbac.binding.") for op_id in monitoring_ids)
+    role_ops = [
+        op
+        for op in inventory.monitoring_ops
+        if op.id.startswith("monitoring.rbac.role") and op.namespace == "monitoring"
+    ]
+    assert {op.kind for op in role_ops} == {"role", "rolebinding"}
+    assert {op.name for op in role_ops} == {monitoring_operator_role_name(cluster.id)}
+
+
+def test_reused_monitoring_cleanup_removes_lens_accelerator_service_monitors(monkeypatch):
+    from llm_d_lens.cluster.plan import plan_hash
+
+    cluster = registry.Cluster(id="reuse-sm", name="reuse-sm", description="", created_at="", lens_namespace="lens-sm")
+    plan = _make_plan(
+        cluster_id=cluster.id,
+        accelerators=[{"vendor": "intel", "mode": "plugin"}],
+        monitoring={"mode": "managed", "namespace": "monitoring", "grafanaNamespace": "monitoring"},
+    )
+    monkeypatch.setattr(service, "_safe_load_plan", lambda _cid: (plan, plan_hash(plan)))
+    monkeypatch.setattr(registry, "list_clusters", lambda **_kw: [])
+    monkeypatch.setattr(service, "_cleanup_component_locations", lambda _cid: {})
+
+    inventory = service._build_cleanup_inventory(cluster)
+    monitors = [op for op in inventory.monitoring_ops if op.kind == "servicemonitor.monitoring.coreos.com"]
+
+    assert {op.name for op in monitors} == {"lens-intel-gpu-exporter-monitor-reuse-sm"}
+    assert {op.namespace for op in monitors} == {"lens-sm", "monitoring"}
+    assert not any(op.id == "monitoring.release.llmd" for op in inventory.monitoring_ops)
+
+
+def test_metrics_reader_binding_is_per_cluster_and_shared_clusterrole_is_kept():
+    from llm_d_lens.cluster.remediation import render_admin_cleanup_script
+    from llm_d_lens.monitoring.cluster_stack.service import metrics_reader_binding_name
+    from llm_d_lens.monitoring.deployment.service import _cluster_metrics_reader_manifests
+
+    first = metrics_reader_binding_name("monitoring", cluster_id="aaaaaaaa")
+    second = metrics_reader_binding_name("monitoring", cluster_id="bbbbbbbb")
+    assert first == "llm-d-prism-metrics-reader-aaaaaaaa"
+    assert second == "llm-d-prism-metrics-reader-bbbbbbbb"
+    assert first != second
+
+    manifests = _cluster_metrics_reader_manifests(
+        "monitoring-kube-prometheus-prometheus",
+        monitoring_namespace="monitoring",
+        cluster_id="aaaaaaaa",
+    )
+    binding = next(doc for doc in manifests if doc["kind"] == "ClusterRoleBinding")
+    assert binding["metadata"]["name"] == first
+    assert binding["metadata"]["labels"]["lens.llm-d.ai/cluster"] == "aaaaaaaa"
+    role = next(doc for doc in manifests if doc["kind"] == "ClusterRole")
+    assert role["metadata"]["name"] == "llm-d-prism-metrics-reader"
+
+    ops = service._metrics_reader_cleanup_ops(cluster_id="aaaaaaaa", monitoring_namespace="monitoring")
+    assert [op.id for op in ops] == ["monitoring.metrics_reader.binding"]
+    assert ops[0].required is False
+    assert ops[0].name == first
+    rendered = render_admin_cleanup_script(
+        cluster_id="aaaaaaaa",
+        operations=ops,
+        marker_namespace=None,
+    )
+    assert f"kubectl delete clusterrolebinding {first} --ignore-not-found=true" in rendered.script
+    assert "kubectl delete clusterrole llm-d-prism-metrics-reader" not in rendered.script
 
 
 def test_patch_monitoring_and_gateway_port_rejects_managed_collision(monkeypatch):
@@ -6539,14 +6781,17 @@ async def test_skipped_existing_exporter_and_shared_metrics_role_are_never_clean
     hashed = monitoring_namespace_hash(cluster.lens_namespace)
     assert hashed is not None
     assert "monitoring.release.llmd" in op_ids
-    assert f"monitoring.rbac.binding.{hashed}" in op_ids
-    assert not any("accelerator.intel_gpu" in op_id for op_id in op_ids)
+    assert not any("accelerator.intel_gpu" in op_id and ".monitor" not in op_id for op_id in op_ids)
     assert "monitoring.rbac.role" not in op_ids
-    assert "monitoring.rbac.binding" not in op_ids
+    identity_ops = {op.id: op for op in inventory.identity_ops}
+    assert "monitoring.metrics_reader.binding" in identity_ops
+    metrics_binding = identity_ops["monitoring.metrics_reader.binding"]
+    assert metrics_binding.required is False
+    assert metrics_binding.name.startswith("llm-d-prism-metrics-reader-")
 
     rendered = render_admin_cleanup_script(
         cluster_id=cluster.id,
-        operations=inventory.all_required_ops,
+        operations=[*inventory.all_required_ops, *inventory.identity_ops],
         marker_namespace="lens-edit",
         cleanup_digest_override=inventory.expected_digest,
     )
@@ -6556,7 +6801,7 @@ async def test_skipped_existing_exporter_and_shared_metrics_role_are_never_clean
     assert "kubectl delete clusterrolebinding llm-d-prism-metrics-reader --ignore-not-found=true" not in rendered.script
     assert f"helm uninstall llmd --namespace {cluster.lens_namespace}" in rendered.script
     assert f"kubectl delete namespace {cluster.lens_namespace}" in rendered.script
-    assert f"kubectl delete clusterrolebinding llm-d-prism-metrics-reader-{hashed}" in rendered.script
+    assert f"kubectl delete clusterrolebinding {metrics_binding.name}" in rendered.script
 
     preview = await service.deletion_preview(
         cluster,
@@ -6577,6 +6822,7 @@ async def test_skipped_existing_exporter_and_shared_metrics_role_are_never_clean
     assert preview_ids == inventory_ids
     reasons = {entry["name"]: entry["reason"] for entry in preview["notDeleted"]}
     assert "exporter:intel_gpu" in reasons
+    assert "monitoring.metrics_reader.binding" in reasons
     assert "llm-d-prism-metrics-reader" in reasons
 
 
@@ -6738,7 +6984,9 @@ def test_reused_stack_without_exporters_still_plans_dashboard_cleanup():
         inventory = service._build_cleanup_inventory(cluster)
         dashboard_ops = [op for op in inventory.monitoring_ops if op.id == "monitoring.dashboards"]
         assert len(dashboard_ops) == 1
-        assert dashboard_ops[0].namespace == "grafana"
+        # Detection recorded the Grafana namespace but no sidecar scope proves it
+        # excludes the Lens namespace, so dashboards default to the Lens namespace.
+        assert dashboard_ops[0].namespace == "lens-x"
         assert dashboard_ops[0].selector and "llm-d-prism.io/cluster-id=reuse-dash" in dashboard_ops[0].selector
         assert not any(op.id == "monitoring.release.llmd" for op in inventory.monitoring_ops)
     finally:
@@ -6840,7 +7088,7 @@ async def test_lens_namespace_deletion_uninstalls_reused_releases_and_hashed_rba
     assert "ipp.release.lens-ipp" in operation_ids
     assert {"gateway.release.aieg", "gateway.release.eg"} <= set(operation_ids)
     assert "gateway.release.aieg-crd" not in operation_ids
-    assert any(op_id.startswith("monitoring.rbac.binding.") for op_id in operation_ids)
+    assert "monitoring.metrics_reader.binding" in {op.id for op in inventory.identity_ops}
     assert operation_ids.index("monitoring.release.llmd") < operation_ids.index("gateway.namespace")
     assert operation_ids.index("gateway.release.aieg") < operation_ids.index("gateway.namespace")
 
@@ -7020,6 +7268,49 @@ async def test_record_only_delete_still_removes_handoff_markers(monkeypatch):
 
     assert completed == []
     assert any(cmd[2] == "configmaps" and any("model-service-handoff" in token for token in cmd) for cmd in deleted)
+
+
+@pytest.mark.asyncio
+async def test_identity_rbac_cleanup_denial_is_a_leftover_not_a_failure():
+    from llm_d_lens.cluster.remediation import CleanupOperation
+
+    ops = [
+        CleanupOperation(
+            id="lens-namespace.rbac.role",
+            title="Delete role",
+            kind="role",
+            name="lens-namespace-operator-1234abcd",
+            namespace="lens-system-1234abcd",
+            required=False,
+        ),
+        CleanupOperation(
+            id="lens-namespace.rbac.binding",
+            title="Delete binding",
+            kind="rolebinding",
+            name="lens-namespace-operator-1234abcd",
+            namespace="lens-system-1234abcd",
+            required=False,
+        ),
+    ]
+
+    class _Runner:
+        async def run(self, argv, **_kwargs):
+            cmd = [str(x) for x in argv]
+            return CommandResult(tuple(cmd), 1, "", "Error from server (Forbidden): forbidden")
+
+    completed: list = []
+    leftovers: list = []
+    await service._cleanup_identity_ops(
+        ops,
+        cluster_id="1234abcd",
+        runner=_Runner(),
+        kubeconfig_path=None,
+        completed_ops=completed,
+        leftovers=leftovers,
+    )
+
+    assert completed == []
+    assert [op.id for op in leftovers] == ["lens-namespace.rbac.role", "lens-namespace.rbac.binding"]
 
 
 def test_draft_has_started_recognizes_an_issued_admin_script(monkeypatch):

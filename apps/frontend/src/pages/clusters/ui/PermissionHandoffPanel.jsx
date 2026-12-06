@@ -216,7 +216,7 @@ export function PermissionHandoffPanel({
     const blockedHfInLensNamespace = Boolean(planLensNamespace) && blockedHfNamespace === planLensNamespace;
     const markerRole = marker.readerRole
         || report?.marker?.readerRole
-        || (planLensNamespace && marker.namespace === planLensNamespace ? 'lens-namespace-operator' : 'the marker-reader Role');
+        || (planLensNamespace && marker.namespace === planLensNamespace ? 'lens-namespace-operator-<cluster8>' : 'the marker-reader Role');
     const nonHfBlockedCount = blockedOperations.filter((entry) => operationId(entry) !== 'cache.hf-secret').length;
     const hasBlockedLens = blockedOperations.some((entry) => entry?.executor === 'lens');
     const noOperations = !showAdmin && userOperations.length === 0 && blockedOperations.length === 0;
@@ -240,6 +240,15 @@ export function PermissionHandoffPanel({
     const monitoringPrometheusNodePort = monitoring?.prometheusNodePort ?? monitoring?.prometheus_node_port ?? null;
     const monitoringGrafanaNodePort = monitoring?.grafanaNodePort ?? monitoring?.grafana_node_port ?? null;
     const monitoringHost = monitoring?.host ?? monitoring?.monitoringHost ?? null;
+    const monitoringPrometheusService = monitoring?.prometheusService ?? monitoring?.prometheus_service ?? null;
+    const monitoringGrafanaService = monitoring?.grafanaService ?? monitoring?.grafana_service ?? null;
+    const serviceReferenceLabel = (service) => {
+        if (!service || typeof service !== 'object' || !service.namespace || !service.service) return null;
+        const port = service.port ? `:${service.port}` : '';
+        return `Service ${service.namespace}/${service.service}${port} (port-forward)`;
+    };
+    const monitoringPrometheusServiceLabel = serviceReferenceLabel(monitoringPrometheusService);
+    const monitoringGrafanaServiceLabel = serviceReferenceLabel(monitoringGrafanaService);
     const showMonitoringEndpoints = Boolean(
         monitoring
         && (
@@ -247,6 +256,8 @@ export function PermissionHandoffPanel({
             || monitoringGrafanaUrl
             || monitoringPrometheusNodePort
             || monitoringGrafanaNodePort
+            || monitoringPrometheusServiceLabel
+            || monitoringGrafanaServiceLabel
             || monitoringHost
             || monitoring.checked
             || typeof monitoring.healthy === 'boolean'
@@ -349,14 +360,14 @@ export function PermissionHandoffPanel({
                                 <>
                                     {' '}The administrator script that already ran did not grant this access. Regenerate and re-run
                                     the latest Orchestration administrator script for this plan (it grants the
-                                    <span className="font-mono"> lens-namespace-operator</span> Role), then click
+                                    <span className="font-mono"> lens-namespace-operator-&lt;cluster8&gt;</span> Role), then click
                                     <span className="font-semibold"> Re-check</span>.
                                 </>
                             ) : blockedHfInLensNamespace ? (
                                 <>
                                     {' '}This is the plan&apos;s Lens namespace, which the Orchestration administrator script creates.
                                     Lens could not auto-detect your Kubernetes user or ServiceAccount, so the script creates the
-                                    <span className="font-mono"> lens-namespace-operator</span> Role but cannot bind it to your identity.
+                                    <span className="font-mono"> lens-namespace-operator-&lt;cluster8&gt;</span> Role but cannot bind it to your identity.
                                     Ask an Orchestration administrator to bind that Role to your ServiceAccount, then click
                                     <span className="font-semibold"> Re-check</span>.
                                 </>
@@ -387,7 +398,7 @@ export function PermissionHandoffPanel({
                             <span className="font-semibold">cache.hf-secret:</span> Lens writes this Secret with your edit identity
                             after the Orchestration administrator script grants <span className="font-mono">secrets</span> access in
                             <span className="font-mono"> {awaitingHfNamespace}</span> (the script creates the namespace and the
-                            <span className="font-mono"> lens-namespace-operator</span> Role). The Secret value itself is never included
+                            <span className="font-mono"> lens-namespace-operator-&lt;cluster8&gt;</span> Role). The Secret value itself is never included
                             in the script. Run the administrator script, then click <span className="font-semibold">Re-check</span>.
                         </p>
                     </div>
@@ -524,12 +535,16 @@ export function PermissionHandoffPanel({
                             <dt className="text-theme-muted">Prometheus</dt>
                             <dd className="break-all font-mono text-theme-text">
                                 {monitoringPrometheusUrl
-                                    || (monitoringPrometheusNodePort ? `NodePort ${monitoringPrometheusNodePort}` : 'Not reported')}
+                                    || (monitoringPrometheusNodePort
+                                        ? `NodePort ${monitoringPrometheusNodePort}`
+                                        : monitoringPrometheusServiceLabel || 'Not reported')}
                             </dd>
                             <dt className="text-theme-muted">Grafana</dt>
                             <dd className="break-all font-mono text-theme-text">
                                 {monitoringGrafanaUrl
-                                    || (monitoringGrafanaNodePort ? `NodePort ${monitoringGrafanaNodePort}` : 'Not reported')}
+                                    || (monitoringGrafanaNodePort
+                                        ? `NodePort ${monitoringGrafanaNodePort}`
+                                        : monitoringGrafanaServiceLabel || 'Not reported')}
                             </dd>
                             {monitoringHost && (
                                 <>

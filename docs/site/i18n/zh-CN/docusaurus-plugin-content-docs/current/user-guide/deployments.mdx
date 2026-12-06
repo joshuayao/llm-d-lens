@@ -202,7 +202,7 @@ Lens 为模型服务器 Pod 设置 **120 秒**终止宽限期和 **5 秒** preSt
 
 1. 在部署行中，打开操作菜单并选择**删除部署**。
 2. 在**删除部署**中，查看**执行 ID**、**集群**和**命名空间**。
-3. 确认删除。Lens 只移除该部署的资源，保留池命名空间、其 RBAC 和标记，并立即释放命名空间声明以便复用。对于池命名空间，即使请求要求保留命名空间也会执行此清理；该标志只影响非池命名空间。
+3. 确认删除。Lens 只移除该部署的资源，保留池命名空间、其 RBAC 和标记，并立即释放命名空间声明以便复用。对于池命名空间，即使请求要求保留命名空间也会执行此清理；该标志只影响非池命名空间。为部署创建的集群级 RBAC 只有在 Lens 能证明归属（捕获的 Router manifest、匹配的 Helm release 命名空间/名称或 Lens 标签）且所有绑定主体都是该部署命名空间中的 ServiceAccount 时才会删除；共享或跨命名空间绑定会保留。
 4. 在**输入 `<短语>` 以确认**中，输入对话框中显示的确切确认短语。
 5. 点击**删除部署**。
 6. 如果你不想继续，点击**取消**。
@@ -502,7 +502,7 @@ Overview 和 3D 分别展示每个角色的传输及本地 CPU 缓存。Agentic 
 
 ## 非管理员（`edit`）集群部署规划
 
-当集群使用命名空间级非管理员（`edit`）kubeconfig 时，集群范围的 Kubernetes 资源读取（`kubectl get nodes`、`kubectl get pods --all-namespaces`）可能返回 `403 Forbidden`。在部署规划、切片放置和目标检查期间，Lens 会自动回退到基于 Prometheus 合成的节点与可分配加速器库存，从而在不出现 `403` 失败的情况下继续执行硬件配置驱动的 GPU/XPU 调度与容量检查。真实的 `401 Unauthorized` kubeconfig 错误不会被掩盖，会立即向上暴露，以便刷新或更换集群凭据。
+当集群使用命名空间级非管理员（`edit`）kubeconfig 时，集群范围的 Kubernetes 资源读取（`kubectl get nodes`、`kubectl get pods --all-namespaces`）可能返回 `403 Forbidden`。在部署规划、切片放置和目标检查期间，Lens 会自动回退到基于 Prometheus 合成的节点与可分配加速器库存，从而在不出现 `403` 失败的情况下继续执行硬件配置驱动的 GPU/XPU 调度与容量检查。这要求 Prometheus 可达，并具有 kube-state-metrics 节点/Pod 指标、node-exporter 节点指标以及报告设备请求的加速器 exporter/profile 指标；否则库存保持不可用，而不是虚构容量。合成库存可能缺少节点污点和自定义标签，会作为未建模限制上报。真实的 `401 Unauthorized` kubeconfig 错误不会被掩盖，会立即向上暴露，以便刷新或更换集群凭据。
 
 ## 命名空间声明与编排平台管理员初始化
 

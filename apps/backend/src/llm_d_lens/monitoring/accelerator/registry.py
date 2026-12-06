@@ -7,10 +7,12 @@ copying routes.
 
 from __future__ import annotations
 
+import hashlib
 import importlib
+import re
 from collections.abc import Mapping
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Protocol
+from typing import TYPE_CHECKING, Any, Protocol
 
 from llm_d_lens.monitoring.cluster_stack.models import ClusterStackStatusResponse
 
@@ -36,6 +38,33 @@ class AcceleratorCleanupSpec:
     display_name: str
     release_name: str
     namespace: str
+    monitor_name: str | None = None
+
+
+@dataclass(frozen=True)
+class AcceleratorMonitorSpec:
+    """Profile/provider-driven scrape configuration for an accelerator exporter."""
+
+    provider_id: str
+    monitor_name: str
+    service_name_pattern: str
+    metrics_port_names: tuple[str, ...] = ()
+    metrics_port_numbers: tuple[int, ...] = ()
+    #: Prometheus ``relabelings`` copied onto the monitor endpoint. Exporters that
+    #: expose the node only through Kubernetes discovery metadata (Intel xpumd)
+    #: need these so the synthesized node inventory can attribute devices.
+    endpoint_relabelings: tuple[Mapping[str, Any], ...] = ()
+
+
+def accelerator_monitor_name(provider_id: str, cluster_id: str | None) -> str:
+    """A deterministic per-cluster ServiceMonitor name shared by namespaces."""
+    provider_slug = re.sub(r"[^a-z0-9-]+", "-", provider_id.lower()).strip("-") or "accelerator"
+    raw = str(cluster_id or "").lower()
+    cleaned = re.sub(r"[^a-z0-9-]+", "-", raw).strip("-")
+    suffix = cleaned[:8].strip("-")
+    if not suffix:
+        suffix = hashlib.sha256(raw.encode("utf-8")).hexdigest()[:8]
+    return f"lens-{provider_slug}-exporter-monitor-{suffix}"
 
 
 class AcceleratorProvider(Protocol):
@@ -92,6 +121,8 @@ class AcceleratorProvider(Protocol):
     ) -> str: ...
 
     def cleanup_spec(self, *, namespace: str | None = None) -> AcceleratorCleanupSpec: ...
+
+    def monitor_spec(self, cluster_id: str | None = None) -> AcceleratorMonitorSpec: ...
 
 
 _ACCELERATOR_REGISTRY: dict[str, AcceleratorProvider] = {}

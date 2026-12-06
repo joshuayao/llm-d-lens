@@ -227,6 +227,529 @@ async def test_resolve_prometheus_endpoint_403_and_port_forward_fallback(monkeyp
 
 
 @pytest.mark.asyncio
+async def test_resolve_prometheus_endpoint_uses_stored_service_ref_when_service_list_is_forbidden(monkeypatch):
+    monkeypatch.setattr(
+        cluster_registry,
+        "get_cluster_monitoring_settings",
+        lambda _cid: {"monitoring_namespace": "monitoring"},
+        raising=False,
+    )
+    monkeypatch.setattr(
+        "llm_d_lens.db.dao.cluster.ClusterDao.get_component_detections",
+        lambda _self, _cid: {
+            "monitoringServiceRefs": {
+                "prometheus": {
+                    "namespace": "monitoring",
+                    "service": "monitoring-kube-prometheus-prometheus",
+                    "port": 9090,
+                }
+            }
+        },
+    )
+    forbidden_kubectl = AsyncMock(return_value=SimpleNamespace(returncode=1, stdout="Forbidden (403)"))
+    forward_mock = AsyncMock(return_value=SimpleNamespace(local_port=19091))
+    monkeypatch.setattr(prometheus, "ensure_port_forward", forward_mock)
+
+    endpoint = await resolve_prometheus_endpoint("c-stored-ref", kubectl_fn=forbidden_kubectl)
+
+    assert endpoint == PrometheusEndpoint(
+        base_url="http://127.0.0.1:19091",
+        source="port_forward",
+        namespace="monitoring",
+        local_port=19091,
+    )
+    forward_mock.assert_awaited_once_with(
+        "monitoring",
+        "monitoring-kube-prometheus-prometheus",
+        9090,
+        cluster_id="c-stored-ref",
+    )
+
+
+@pytest.mark.asyncio
+async def test_reconcile_monitoring_nodeport_host_fast_path_skips_kubectl(monkeypatch):
+    from types import SimpleNamespace
+
+    from llm_d_lens.monitoring import service_links
+
+    settings = {
+        "monitoring_namespace": "monitoring",
+        "monitoring_host": "10.0.0.5",
+        "grafana_node_port": 30300,
+        "prometheus_node_port": None,
+    }
+    plan = SimpleNamespace(monitoring=SimpleNamespace(host=None, auto_discovered=["host"]))
+    monkeypatch.setattr(prometheus, "_read_cluster_monitoring_settings", lambda _cid: settings)
+    calls: list[str] = []
+
+    async def runner(*_args, **_kwargs):
+        calls.append("runner")
+        raise AssertionError("a reachable recorded host must not run kubectl")
+
+    async def reachable(url, **_kwargs):
+        calls.append(url)
+        return True
+
+    monkeypatch.setattr(service_links, "check_http_endpoint_reachable", reachable)
+    reconciled = await prometheus.reconcile_monitoring_nodeport_host("c-fast-path", plan, runner=runner)
+
+    assert reconciled == settings
+    assert calls == ["http://10.0.0.5:30300"]
+
+
+@pytest.mark.asyncio
+async def test_reconcile_monitoring_nodeport_host_ttl_caches_unreachable_and_is_invalidated(monkeypatch):
+    from types import SimpleNamespace
+
+    from llm_d_lens.monitoring import service_links
+
+    settings = {
+        "monitoring_namespace": "monitoring",
+        "monitoring_host": "10.0.0.5",
+        "grafana_node_port": 30300,
+        "prometheus_node_port": None,
+    }
+    plan = SimpleNamespace(monitoring=SimpleNamespace(host=None, auto_discovered=["host"]))
+    monkeypatch.setattr(prometheus, "_read_cluster_monitoring_settings", lambda _cid: settings)
+    runner_calls: list[str] = []
+    probes: list[str] = []
+
+    async def runner(argv, **_kwargs):
+        runner_calls.append(" ".join(argv))
+        return SimpleNamespace(returncode=1, stdout="")
+
+    monkeypatch.setattr(cluster_registry, "read_kubeconfig", lambda _cid: (_ for _ in ()).throw(RuntimeError("no")))
+    monkeypatch.setattr(
+        service_links,
+        "check_http_endpoint_reachable",
+        lambda url, **_kwargs: probes.append(url) or False,
+    )
+
+    await prometheus.reconcile_monitoring_nodeport_host("c-ttl", plan, runner=runner)
+    first_probes = len(probes)
+    first_runner = len(runner_calls)
+
+    # Within the TTL, neither the probe nor kubectl discovery repeats.
+    await prometheus.reconcile_monitoring_nodeport_host("c-ttl", plan, runner=runner)
+    assert len(probes) == first_probes
+    assert len(runner_calls) == first_runner
+
+    prometheus.invalidate_prometheus_endpoint_cache("c-ttl")
+    await prometheus.reconcile_monitoring_nodeport_host("c-ttl", plan, runner=runner)
+    assert len(probes) > first_probes
+    assert len(runner_calls) > first_runner
+
+    # A settings change also misses the cache even without explicit invalidation.
+    settings["monitoring_host"] = "10.0.0.6"
+    before = len(probes)
+    await prometheus.reconcile_monitoring_nodeport_host("c-ttl", plan, runner=runner)
+    assert len(probes) > before
+    assert probes[-1] == "http://10.0.0.6:30300"
+
+
+@pytest.mark.asyncio
+async def test_reconcile_monitoring_nodeport_host_prefers_a_reachable_api_host(monkeypatch):
+    from types import SimpleNamespace
+
+    from llm_d_lens.monitoring import service_links
+
+    settings = {
+        "monitoring_namespace": "monitoring",
+        "monitoring_host": "10.239.11.222",
+        "grafana_node_port": 30300,
+        "prometheus_node_port": None,
+        "grafana_url": "http://10.239.11.222:30300",
+        "prometheus_url": None,
+    }
+    plan = SimpleNamespace(monitoring=SimpleNamespace(host=None, auto_discovered=["host"]))
+    persisted: dict = {}
+
+    monkeypatch.setattr(prometheus, "_read_cluster_monitoring_settings", lambda _cid: settings)
+    monkeypatch.setattr(cluster_registry, "get_cluster", lambda _cid: SimpleNamespace(id=_cid))
+    monkeypatch.setattr(cluster_registry, "read_kubeconfig", lambda _cid: "kubeconfig")
+    monkeypatch.setattr(cluster_registry, "kubeconfig_server_host", lambda _text: "10.112.228.229")
+    monkeypatch.setattr(
+        cluster_registry,
+        "persist_discovered_monitoring_endpoints",
+        lambda cluster, plan_arg, **kwargs: persisted.update(kwargs),
+    )
+    monkeypatch.setattr(cluster_registry, "get_cluster_monitoring_settings", lambda _cid: settings)
+
+    nodes = {
+        "items": [
+            {
+                "metadata": {"name": "worker-1", "labels": {}},
+                "spec": {},
+                "status": {
+                    "addresses": [{"type": "InternalIP", "address": "10.239.11.222"}],
+                    "conditions": [{"type": "Ready", "status": "True"}],
+                },
+            }
+        ]
+    }
+    services = {
+        "items": [
+            {
+                "metadata": {"name": "monitoring-grafana", "labels": {"app.kubernetes.io/name": "grafana"}},
+                "spec": {"clusterIP": "10.233.42.185", "type": "NodePort", "ports": [{"port": 80, "nodePort": 30300}]},
+            }
+        ]
+    }
+
+    async def runner(argv, **_kwargs):
+        if argv[:2] == ["get", "nodes"]:
+            return SimpleNamespace(returncode=0, stdout=json.dumps(nodes))
+        if argv[:2] == ["get", "services"]:
+            return SimpleNamespace(returncode=0, stdout=json.dumps(services))
+        return SimpleNamespace(returncode=1, stdout="")
+
+    async def reachable(url, **_kwargs):
+        return "10.112.228.229:30300" in url
+
+    monkeypatch.setattr(service_links, "check_http_endpoint_reachable", reachable)
+    reconciled = await prometheus.reconcile_monitoring_nodeport_host("c-nodeport-host", plan, runner=runner)
+
+    assert persisted["host"] == "10.112.228.229"
+    assert persisted["host_is_verified"] is True
+    assert persisted["grafana_node_port"] == 30300
+    assert reconciled == settings
+
+
+@pytest.mark.asyncio
+async def test_reconcile_monitoring_nodeport_host_uses_local_policy_endpoint_nodes(monkeypatch):
+    from types import SimpleNamespace
+
+    from llm_d_lens.monitoring import service_links
+
+    settings = {
+        "monitoring_namespace": "monitoring",
+        "monitoring_host": None,
+        "grafana_node_port": 30300,
+        "prometheus_node_port": None,
+    }
+    plan = SimpleNamespace(monitoring=SimpleNamespace(host=None, auto_discovered=["host"]))
+    persisted: dict = {}
+    monkeypatch.setattr(prometheus, "_read_cluster_monitoring_settings", lambda _cid: settings)
+    monkeypatch.setattr(cluster_registry, "get_cluster", lambda _cid: SimpleNamespace(id=_cid))
+    monkeypatch.setattr(cluster_registry, "read_kubeconfig", lambda _cid: "kubeconfig")
+    monkeypatch.setattr(cluster_registry, "kubeconfig_server_host", lambda _text: "10.0.0.9")
+    monkeypatch.setattr(
+        cluster_registry,
+        "persist_discovered_monitoring_endpoints",
+        lambda cluster, plan_arg, **kwargs: persisted.update(kwargs),
+    )
+    monkeypatch.setattr(cluster_registry, "get_cluster_monitoring_settings", lambda _cid: settings)
+
+    nodes = {
+        "items": [
+            {
+                "metadata": {"name": "worker-1", "labels": {}},
+                "spec": {},
+                "status": {
+                    "addresses": [{"type": "InternalIP", "address": "10.0.0.1"}],
+                    "conditions": [{"type": "Ready", "status": "True"}],
+                },
+            },
+            {
+                "metadata": {"name": "control-1", "labels": {"node-role.kubernetes.io/control-plane": ""}},
+                "spec": {},
+                "status": {
+                    "addresses": [{"type": "InternalIP", "address": "10.0.0.2"}],
+                    "conditions": [{"type": "Ready", "status": "True"}],
+                },
+            },
+        ]
+    }
+    services = {
+        "items": [
+            {
+                "metadata": {"name": "monitoring-grafana", "labels": {"app.kubernetes.io/name": "grafana"}},
+                "spec": {
+                    "clusterIP": "10.233.42.185",
+                    "type": "NodePort",
+                    "externalTrafficPolicy": "Local",
+                    "ports": [{"port": 80, "nodePort": 30300}],
+                },
+            }
+        ]
+    }
+    endpoints = {
+        "subsets": [
+            {
+                "addresses": [{"nodeName": "control-1"}],
+                "ports": [{"port": 3000}],
+            }
+        ]
+    }
+
+    async def runner(argv, **_kwargs):
+        if argv[:2] == ["get", "nodes"]:
+            return SimpleNamespace(returncode=0, stdout=json.dumps(nodes))
+        if argv[:2] == ["get", "services"]:
+            return SimpleNamespace(returncode=0, stdout=json.dumps(services))
+        if argv[:2] == ["get", "endpoints"]:
+            return SimpleNamespace(returncode=0, stdout=json.dumps(endpoints))
+        return SimpleNamespace(returncode=1, stdout="")
+
+    async def reachable(url, **_kwargs):
+        return "10.0.0.2:30300" in url
+
+    monkeypatch.setattr(service_links, "check_http_endpoint_reachable", reachable)
+    await prometheus.reconcile_monitoring_nodeport_host("c-local-policy", plan, runner=runner)
+
+    assert persisted["host"] == "10.0.0.2"
+
+
+@pytest.mark.asyncio
+async def test_reconcile_monitoring_nodeport_host_keeps_an_explicit_host(monkeypatch):
+    from types import SimpleNamespace
+
+    settings = {
+        "monitoring_namespace": "monitoring",
+        "monitoring_host": "user.example.test",
+        "grafana_node_port": 30300,
+        "prometheus_node_port": None,
+    }
+    plan = SimpleNamespace(monitoring=SimpleNamespace(host="user.example.test", auto_discovered=[]))
+    monkeypatch.setattr(prometheus, "_read_cluster_monitoring_settings", lambda _cid: settings)
+    called = False
+
+    async def runner(*_args, **_kwargs):
+        nonlocal called
+        called = True
+        raise AssertionError("explicit host must not trigger probing")
+
+    reconciled = await prometheus.reconcile_monitoring_nodeport_host("c-explicit-host", plan, runner=runner)
+
+    assert reconciled == settings
+    assert called is False
+
+
+@pytest.mark.asyncio
+async def test_grafana_reachability_rejects_proxy_403_and_407(monkeypatch):
+    import httpx
+
+    from llm_d_lens.monitoring.service_links import check_http_endpoint_reachable
+
+    def make_client(_url, *, timeout=3.0):
+        del timeout
+        return httpx.AsyncClient(
+            transport=httpx.MockTransport(lambda _request: httpx.Response(403)),
+            trust_env=False,
+            timeout=1.0,
+        )
+
+    monkeypatch.setattr(prometheus, "create_prometheus_client", make_client)
+    assert await check_http_endpoint_reachable("http://10.0.0.5:30300") is False
+
+    def make_407(_url, *, timeout=3.0):
+        del timeout
+        return httpx.AsyncClient(
+            transport=httpx.MockTransport(lambda _request: httpx.Response(407)),
+            trust_env=False,
+            timeout=1.0,
+        )
+
+    monkeypatch.setattr(prometheus, "create_prometheus_client", make_407)
+    assert await check_http_endpoint_reachable("http://10.0.0.6:30300") is False
+
+
+def test_prometheus_monitor_matching_python_matches_bash_rules():
+    from llm_d_lens.monitoring.service_links import prometheus_monitor_matches
+
+    exporter_selector = {"app.kubernetes.io/name": "xpumd"}
+    reused_labels = {"release": "monitoring"}
+
+    old_admin_monitor = {
+        "metadata": {"name": "old-xpumd", "labels": {"release": "llmd"}},
+        "spec": {
+            "namespaceSelector": {"any": True},
+            "selector": {"matchLabels": {"app.kubernetes.io/name": "xpumd"}},
+        },
+    }
+    matching = {
+        "metadata": {"name": "existing-xpumd", "labels": {"release": "monitoring"}},
+        "spec": {
+            "namespaceSelector": {"any": True},
+            "selector": {"matchLabels": {"app.kubernetes.io/name": "xpumd"}},
+        },
+    }
+    wrong_selector = {
+        "metadata": {"name": "other", "labels": {"release": "monitoring"}},
+        "spec": {
+            "namespaceSelector": {"any": True},
+            "selector": {"matchLabels": {"app.kubernetes.io/name": "other"}},
+        },
+    }
+
+    def matches(monitor):
+        return prometheus_monitor_matches(
+            monitor,
+            service_selector=exporter_selector,
+            monitoring_labels=reused_labels,
+            target_namespace="lens-x",
+            monitor_namespace="lens-x",
+        )
+
+    assert matches(old_admin_monitor) is False
+    assert matches(matching) is True
+    assert matches(wrong_selector) is False
+
+    # Lens's own target monitor is not a foreign match (the reconciler applies
+    # its monitor again to repair an older one missing relabelings).
+    assert (
+        prometheus_monitor_matches(
+            matching,
+            service_selector=exporter_selector,
+            monitoring_labels=reused_labels,
+            target_namespace="lens-x",
+            monitor_namespace="lens-x",
+            own_monitor_name="existing-xpumd",
+        )
+        is False
+    )
+    assert (
+        prometheus_monitor_matches(
+            matching,
+            service_selector=exporter_selector,
+            monitoring_labels=reused_labels,
+            target_namespace="lens-x",
+            monitor_namespace="lens-x",
+            own_monitor_name="lens-intel-gpu-exporter-monitor-cluster",
+        )
+        is True
+    )
+
+    expression_monitor = {
+        "metadata": {"name": "expr-xpumd", "labels": {"release": "monitoring"}},
+        "spec": {
+            "namespaceSelector": {"any": True},
+            "selector": {
+                "matchLabels": {"app.kubernetes.io/name": "xpumd"},
+                "matchExpressions": [
+                    {"key": "accelerator", "operator": "In", "values": ["intel"]},
+                ],
+            },
+        },
+    }
+    labels = {"app.kubernetes.io/name": "xpumd", "accelerator": "intel"}
+
+    def matches_with_labels(monitor, service_labels):
+        return prometheus_monitor_matches(
+            monitor,
+            service_selector=exporter_selector,
+            monitoring_labels=reused_labels,
+            target_namespace="lens-x",
+            monitor_namespace="lens-x",
+            service_labels=service_labels,
+        )
+
+    assert matches_with_labels(expression_monitor, labels) is True
+    assert matches_with_labels(expression_monitor, {"app.kubernetes.io/name": "xpumd"}) is False
+    assert (
+        matches_with_labels(
+            {
+                **expression_monitor,
+                "spec": {
+                    **expression_monitor["spec"],
+                    "selector": {
+                        **expression_monitor["spec"]["selector"],
+                        "matchExpressions": [
+                            {"key": "accelerator", "operator": "NotIn", "values": ["intel"]},
+                        ],
+                    },
+                },
+            },
+            labels,
+        )
+        is False
+    )
+    assert (
+        matches_with_labels(
+            {
+                **expression_monitor,
+                "spec": {
+                    **expression_monitor["spec"],
+                    "selector": {
+                        **expression_monitor["spec"]["selector"],
+                        "matchExpressions": [
+                            {"key": "accelerator", "operator": "Exists", "values": []},
+                            {"key": "missing", "operator": "DoesNotExist", "values": []},
+                        ],
+                    },
+                },
+            },
+            labels,
+        )
+        is True
+    )
+
+
+def test_persist_monitoring_service_references_invalidates_endpoint_cache(monkeypatch):
+    calls: list[str] = []
+    monkeypatch.setattr(prometheus, "invalidate_prometheus_endpoint_cache", lambda cluster_id: calls.append(cluster_id))
+    monkeypatch.setattr(
+        "llm_d_lens.db.dao.cluster.ClusterDao.mutate_component_detections",
+        lambda _self, _cid, mutate: mutate({}),
+    )
+
+    cluster_registry.persist_monitoring_service_references(
+        "c-ref-change",
+        prometheus={
+            "namespace": "monitoring",
+            "service": "monitoring-kube-prometheus-prometheus",
+            "port": 9090,
+        },
+    )
+
+    assert calls == ["c-ref-change"]
+
+
+@pytest.mark.asyncio
+async def test_resolve_prometheus_endpoint_prefers_stored_service_ref_over_name_matching(monkeypatch):
+    monkeypatch.setattr(
+        cluster_registry,
+        "get_cluster_monitoring_settings",
+        lambda _cid: {"monitoring_namespace": "monitoring"},
+        raising=False,
+    )
+    monkeypatch.setattr(
+        "llm_d_lens.db.dao.cluster.ClusterDao.get_component_detections",
+        lambda _self, _cid: {
+            "monitoringServiceRefs": {
+                "prometheus": {
+                    "namespace": "monitoring",
+                    "service": "monitoring-kube-prometheus-prometheus",
+                    "port": 9090,
+                }
+            }
+        },
+    )
+    alertmanager = SPROCEAN_MONITORING_SERVICES[2]
+    prometheus_service = SPROCEAN_MONITORING_SERVICES[4]
+    kubectl = AsyncMock(
+        return_value=SimpleNamespace(
+            returncode=0,
+            stdout=json.dumps({"items": [alertmanager, prometheus_service]}),
+        )
+    )
+    # Simulate the old name-matching bug returning alertmanager.
+    monkeypatch.setattr(prometheus, "find_prometheus_service", lambda _items: alertmanager)
+    forward_mock = AsyncMock(return_value=SimpleNamespace(local_port=19092))
+    monkeypatch.setattr(prometheus, "ensure_port_forward", forward_mock)
+
+    endpoint = await resolve_prometheus_endpoint("c-ref-precedence", kubectl_fn=kubectl)
+
+    assert endpoint is not None and endpoint.local_port == 19092
+    forward_mock.assert_awaited_once_with(
+        "monitoring",
+        "monitoring-kube-prometheus-prometheus",
+        9090,
+        cluster_id="c-ref-precedence",
+    )
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     "blocked_url",
     [
@@ -759,6 +1282,22 @@ async def test_deployment_monitoring_non_admin_status_and_403_admin_handoff(monk
         == 0
     )
     assert "state: disabled" in disable_script
+    assert "delete clusterrolebinding llm-d-prism-metrics-reader" not in disable_script
+
+    # A non-default monitoring namespace uses the cluster-owned hashed binding,
+    # never a second unhashed one. Deployment disable/uninstall never remove it.
+    from llm_d_lens.monitoring.cluster_stack.service import metrics_reader_binding_name
+
+    custom_script = deploy_svc.render_deployment_monitoring_admin_script(
+        "enable", namespace="ns-deploy", monitoring_namespace="monitoring"
+    )
+    assert metrics_reader_binding_name("monitoring") in custom_script
+    manifests = deploy_svc._cluster_metrics_reader_manifests("prom", monitoring_namespace="monitoring")
+    binding = next(doc for doc in manifests if doc["kind"] == "ClusterRoleBinding")
+    assert binding["metadata"]["name"] == metrics_reader_binding_name("monitoring")
+    assert binding["metadata"]["name"] != deploy_svc.METRICS_READER_BINDING
+    uninstall_script = deploy_svc.render_deployment_monitoring_admin_script("uninstall", namespace="ns-deploy")
+    assert "delete clusterrolebinding llm-d-prism-metrics-reader" not in uninstall_script
 
     # Router returns 403 with admin_script in detail AND enforces cluster/permission scope unconditionally
     allowed_principal = Principal(
@@ -918,11 +1457,15 @@ async def test_deployment_and_service_links_honor_custom_cluster_monitoring_name
     assert ("pods", "llm-d-monitoring-123454") in queried_resources
     assert ("prometheuses", "llm-d-monitoring-123454") in queried_resources
 
+    from llm_d_lens.monitoring.cluster_stack.service import metrics_reader_binding_name
+
+    expected_metrics_reader_binding = metrics_reader_binding_name("llm-d-monitoring-123454", cluster_id="2790b2ae")
+    assert expected_metrics_reader_binding != deploy_svc.METRICS_READER_BINDING
     crbs = [
         d
         for d in applied_docs
         if d.get("kind") == "ClusterRoleBinding"
-        and d.get("metadata", {}).get("name") == deploy_svc.METRICS_READER_BINDING
+        and d.get("metadata", {}).get("name") == expected_metrics_reader_binding
     ]
     assert len(crbs) == 1
     assert crbs[0]["subjects"] == [
@@ -1655,6 +2198,150 @@ def test_grafana_dashboard_placement_reuses_sidecar_namespace_label_and_folder(m
     assert "sidecar" in (placement.reason or "")
 
 
+SPROCEAN_MONITORING_SERVICES = [
+    {
+        "metadata": {
+            "name": "alertmanager-operated",
+            "labels": {"app.kubernetes.io/managed-by": "prometheus-operator", "operated-alertmanager": "true"},
+        },
+        "spec": {
+            "clusterIP": "None",
+            "selector": {"app.kubernetes.io/name": "alertmanager"},
+            "ports": [{"name": "http-web", "port": 9093}],
+        },
+    },
+    {
+        "metadata": {
+            "name": "monitoring-grafana",
+            "labels": {"app.kubernetes.io/name": "grafana"},
+        },
+        "spec": {
+            "type": "NodePort",
+            "clusterIP": "10.233.42.185",
+            "selector": {"app.kubernetes.io/instance": "monitoring", "app.kubernetes.io/name": "grafana"},
+            "ports": [{"name": "http-web", "nodePort": 30300, "port": 80}],
+        },
+    },
+    {
+        "metadata": {
+            "name": "monitoring-kube-prometheus-alertmanager",
+            "labels": {"app": "kube-prometheus-stack-alertmanager", "self-monitor": "true"},
+        },
+        "spec": {
+            "clusterIP": "10.233.22.230",
+            "selector": {
+                "alertmanager": "monitoring-kube-prometheus-alertmanager",
+                "app.kubernetes.io/name": "alertmanager",
+            },
+            "ports": [{"name": "http-web", "port": 9093}, {"name": "reloader-web", "port": 8080}],
+        },
+    },
+    {
+        "metadata": {
+            "name": "monitoring-kube-prometheus-operator",
+            "labels": {
+                "app": "kube-prometheus-stack-operator",
+                "app.kubernetes.io/name": "kube-prometheus-stack-prometheus-operator",
+            },
+        },
+        "spec": {
+            "clusterIP": "10.233.10.53",
+            "selector": {"app": "kube-prometheus-stack-operator", "release": "monitoring"},
+            "ports": [{"name": "https", "port": 443}],
+        },
+    },
+    {
+        "metadata": {
+            "name": "monitoring-kube-prometheus-prometheus",
+            "labels": {"app": "kube-prometheus-stack-prometheus", "self-monitor": "true"},
+        },
+        "spec": {
+            "clusterIP": "10.233.63.80",
+            "selector": {
+                "app.kubernetes.io/name": "prometheus",
+                "operator.prometheus.io/name": "monitoring-kube-prometheus-prometheus",
+            },
+            "ports": [{"name": "http-web", "port": 9090}, {"name": "reloader-web", "port": 8080}],
+        },
+    },
+    {
+        "metadata": {
+            "name": "monitoring-kube-state-metrics",
+            "labels": {"app.kubernetes.io/name": "kube-state-metrics"},
+        },
+        "spec": {
+            "clusterIP": "10.233.47.84",
+            "selector": {"app.kubernetes.io/name": "kube-state-metrics"},
+            "ports": [{"name": "http", "port": 8080}],
+        },
+    },
+    {
+        "metadata": {
+            "name": "monitoring-prometheus-node-exporter",
+            "labels": {"app.kubernetes.io/name": "prometheus-node-exporter"},
+        },
+        "spec": {
+            "clusterIP": "10.233.53.242",
+            "selector": {"app.kubernetes.io/name": "prometheus-node-exporter"},
+            "ports": [{"name": "http-metrics", "port": 9100}],
+        },
+    },
+    {
+        "metadata": {
+            "name": "prometheus-operated",
+            "labels": {"app.kubernetes.io/managed-by": "prometheus-operator", "operated-prometheus": "true"},
+        },
+        "spec": {
+            "clusterIP": "None",
+            "selector": {"app.kubernetes.io/name": "prometheus"},
+            "ports": [{"name": "http-web", "port": 9090}],
+        },
+    },
+]
+
+
+def test_find_prometheus_service_sprocean_fixture_prefers_the_query_service():
+    from llm_d_lens.monitoring.service_links import find_grafana_service, find_prometheus_service, service_port
+
+    prometheus = find_prometheus_service(SPROCEAN_MONITORING_SERVICES)
+    assert prometheus is not None
+    assert prometheus["metadata"]["name"] == "monitoring-kube-prometheus-prometheus"
+    assert service_port(prometheus, 9090) == 9090
+
+    grafana = find_grafana_service(SPROCEAN_MONITORING_SERVICES)
+    assert grafana is not None
+    assert grafana["metadata"]["name"] == "monitoring-grafana"
+    assert service_port(grafana, 80) == 80
+
+
+def test_find_prometheus_service_falls_back_to_headless_prometheus_operated():
+    from llm_d_lens.monitoring.service_links import find_prometheus_service
+
+    items = [
+        {
+            "metadata": {
+                "name": "alertmanager-operated",
+                "labels": {"operated-alertmanager": "true"},
+            },
+            "spec": {"clusterIP": "None", "ports": [{"name": "http-web", "port": 9093}]},
+        },
+        {
+            "metadata": {
+                "name": "prometheus-operated",
+                "labels": {"operated-prometheus": "true"},
+            },
+            "spec": {
+                "clusterIP": "None",
+                "selector": {"app.kubernetes.io/name": "prometheus"},
+                "ports": [{"name": "http-web", "port": 9090}],
+            },
+        },
+    ]
+    prometheus = find_prometheus_service(items)
+    assert prometheus is not None
+    assert prometheus["metadata"]["name"] == "prometheus-operated"
+
+
 def test_find_prometheus_service_prefers_query_service_over_headless():
     from llm_d_lens.monitoring.service_links import find_prometheus_service
 
@@ -1667,7 +2354,52 @@ def test_find_prometheus_service_prefers_query_service_over_headless():
         "spec": {"clusterIP": "10.0.0.10", "ports": [{"name": "web", "port": 9090}]},
     }
     assert find_prometheus_service([headless, query]) is query
-    assert find_prometheus_service([headless]) is None
+    # Operator-only installs expose only the headless service; it is usable
+    # through kubectl port-forward even though it can never be a NodePort/URL.
+    assert find_prometheus_service([headless]) is headless
+
+
+def test_grafana_dashboard_placement_defaults_to_lens_until_sidecar_scope_proves_exclusion(monkeypatch):
+    from llm_d_lens.monitoring import service_links
+
+    stored = {"authoritative": {}}
+    monkeypatch.setattr(
+        "llm_d_lens.db.dao.cluster.ClusterDao.get_component_detections",
+        lambda _self, _cid: stored,
+    )
+
+    # Before detection is known, dashboards stay in the Lens namespace.
+    placement = service_links.grafana_dashboard_placement(
+        "cluster-1", default_namespace="monitoring", lens_namespace="lens-system-1234"
+    )
+    assert placement.namespace == "lens-system-1234"
+
+    # ALL namespaces includes the Lens namespace.
+    stored["authoritative"] = {
+        "monitoring.grafana": {
+            "state": "skipped-existing",
+            "namespace": "monitoring",
+            "metadata": {"dashboardLabel": "grafana_dashboard", "dashboardNamespace": "ALL"},
+        }
+    }
+    placement = service_links.grafana_dashboard_placement(
+        "cluster-1", default_namespace="monitoring", lens_namespace="lens-system-1234"
+    )
+    assert placement.namespace == "lens-system-1234"
+
+    # A specific list that includes the Lens namespace keeps dashboards there.
+    stored["authoritative"]["monitoring.grafana"]["metadata"]["dashboardNamespace"] = "monitoring,lens-system-1234"
+    placement = service_links.grafana_dashboard_placement(
+        "cluster-1", default_namespace="monitoring", lens_namespace="lens-system-1234"
+    )
+    assert placement.namespace == "lens-system-1234"
+
+    # Only a detected specific scope excluding the Lens namespace moves them.
+    stored["authoritative"]["monitoring.grafana"]["metadata"]["dashboardNamespace"] = "monitoring"
+    placement = service_links.grafana_dashboard_placement(
+        "cluster-1", default_namespace="monitoring", lens_namespace="lens-system-1234"
+    )
+    assert placement.namespace == "monitoring"
 
 
 def test_grafana_dashboard_placement_keeps_prefixed_label_key(monkeypatch):

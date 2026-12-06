@@ -1034,8 +1034,9 @@ administrator and there are no other administrator operations (for example a new
 `hf-token-<cluster>` Secret on a re-registered cluster that reuses an existing
 Lens namespace and whose components are all skipped-existing), the permission
 report adds the synthetic administrator operation `lens-namespace.rbac`. The
-rendered script then contains the `lens-namespace-operator` Role/RoleBinding,
-the completion marker write, and `append_done lens-namespace.rbac`; it may
+rendered script then contains the `lens-namespace-operator-<cluster8>`
+Role/RoleBinding, the completion marker write, and
+`append_done lens-namespace.rbac`; it may
 contain no other admin operation. Verifying the marker records
 `lens-namespace.rbac` as `admin_done`, after which the Secret operation becomes a
 normal runnable user operation. While the grant is still missing the Secret is
@@ -1045,7 +1046,7 @@ becomes blocked (`admin_grant_missing`) and execution is rejected with
 `409 operation_blocked` until the latest script is re-run.
 
 The completion marker ConfigMap is read with the edit identity. When it lives in
-the Lens namespace, `lens-namespace-operator` includes a name-scoped
+the Lens namespace, `lens-namespace-operator-<cluster8>` includes a name-scoped
 `configmaps get` rule for exactly `lens-admin-handoff-<plan hash16>`; a plan
 change therefore regenerates the Role for the new marker name. When the marker
 lives in a different namespace, Lens creates a per-cluster
@@ -1053,6 +1054,26 @@ lives in a different namespace, Lens creates a per-cluster
 sharing a kubeconfig namespace do not overwrite each other. Cluster-deletion
 verification uses the same guarantee through
 `lens-cleanup-marker-reader-<cluster8>`.
+
+All RBAC Lens creates for the edit identity is per cluster, so deleting one
+cluster cannot revoke another cluster that reuses the same namespace:
+
+- `lens-namespace-operator-<cluster8>` in the Lens namespace (namespaced plan
+  checks and the marker read);
+- `lens-monitoring-operator-<cluster8>` in a reused monitoring/Grafana namespace
+  (`pods` get/list and `pods/portforward` create, plus `services` get/list; no
+  ConfigMaps or Secrets);
+- `lens-storage-operator-<cluster8>` in the storage/model-cache namespace;
+- per-cluster `lens-marker-reader-<cluster8>` and
+  `lens-cleanup-marker-reader-<cluster8>` where the markers live;
+- per-cluster `llm-d-prism-metrics-reader-<cluster8>` ClusterRoleBinding (the
+  shared `llm-d-prism-metrics-reader` ClusterRole is never deleted);
+- `lens-<provider>-exporter-monitor-<cluster8>` ServiceMonitor for accelerator
+  scraping.
+
+Cluster deletion removes these objects last, after the resources they authorize,
+and the metrics-reader binding is best-effort. Record-only deletion also removes
+what it can best-effort and lists any leftovers in the preview/result.
 
 Lens installs all of the following into that namespace:
 
@@ -1124,6 +1145,34 @@ uninstalls and removes Lens-created resources. A Lens-created separate namespace
 is deleted only under the namespace-deletion option and only when
 `createdByLens` is recorded.
 
+#### Reusing a monitoring stack
+
+When Prometheus/Grafana live in a reused namespace, the permission check lists
+the synthetic `monitoring.rbac` administrator operation if the edit identity
+lacks the namespaced monitoring rights. Its script creates
+`lens-monitoring-operator-<cluster8>` in each reused namespace with only `pods`
+get/list, `pods/portforward` create, and `services` get/list — no ConfigMaps or
+Secrets.
+
+A ClusterIP Prometheus is queried through a Lens-managed port-forward to the
+Service recorded in detection metadata; the administrator never has to change
+the Service. Service selection prefers the stored reference, excludes
+Alertmanager, the operator, node-exporter, kube-state-metrics, pushgateway,
+blackbox, and thanos sidecars, and falls back to a headless Service only for
+port-forward. A NodePort monitoring host is chosen by probing reachability: an
+explicit user-configured host wins, otherwise a verified reachable host beats the
+Gateway host. Dashboards go to the Lens namespace by default; only when the
+Grafana sidecar provably watches a specific namespace list that excludes the Lens
+namespace are they placed elsewhere, with a `resourceNames`-scoped grant for the
+deterministic dashboard ConfigMap names. For accelerator metrics, Lens ensures
+the reused Prometheus scrapes a Lens-owned
+`lens-<provider>-exporter-monitor-<cluster8>` ServiceMonitor carrying the
+Prometheus selector labels and the provider profile's node relabeling.
+
+To let Lens detect a reused Prometheus directly, the edit identity needs
+`monitoring.coreos.com` `prometheuses` get/list in that namespace; the built-in
+Kubernetes `edit` role does not include it.
+
 Cluster-scoped resources (CRDs, PVs, ClusterRoles, ClusterRoleBindings) are
 unaffected by the namespace choice. The IPP is Lens-owned in the Lens namespace.
 
@@ -1184,6 +1233,18 @@ reused only when it has the expected GatewayClass and is both `Accepted` and
 expected-class plus conditions rule applies to reusing a provider from an
 existing GatewayClass.
 
+#### Edit identities without cluster-wide read
+
+When `kubectl get nodes` or `kubectl get pods --all-namespaces` returns `403`,
+deployment planning and placement (including evaluation and agentic entry
+points) synthesize node and allocatable-accelerator inventory from Prometheus.
+This requires a reachable Prometheus with kube-state-metrics node/pod metrics,
+node-exporter node metrics, and the accelerator exporter/profile metrics used for
+device queries. A real `401` is never masked; if Prometheus is unavailable the
+inventory stays unavailable rather than fabricating capacity. Synthesized
+inventory may omit node taints and custom labels, which is reported as an
+unmodeled limitation.
+
 ### Operation satisfaction
 
 Permission check, the administrator script, marker verification, execution
@@ -1194,7 +1255,9 @@ satisfied by live component detection; a Lens-local operation; pending for the
 user; pending for an administrator; or blocked. A user-owned Secret operation is
 never satisfied by the administrator marker: only the ledger can prove the user
 wrote it, so the marker can at most move it to `awaitingAdmin` until the grant
-exists and the user operation completes.
+exists and the user operation completes. Executing an operation while prerequisite
+operations are still unsatisfied returns `409 operation_dependency_missing` and
+names the missing prerequisites instead of applying the operation.
 
 ### Deployment namespace pool
 
@@ -1290,7 +1353,12 @@ the deletion request's `delete_namespace` flag carries; that flag only controls 
 non-pool namespace. A namespace still holding foreign resources or a model-service
 reference becomes `unavailable` and is not allocated. A non-admin orphan scan does
 not need a cluster-wide namespace list: it checks the known pool names
-(`lens-deploy-NN` plus the database cache) namespace-scoped.
+(`lens-deploy-NN` plus the database cache) namespace-scoped. Deleting a
+deployment also removes its cluster-scoped RBAC only when Lens can prove
+ownership from the captured Router manifest, a matching Helm release
+namespace/name, or Lens labels, and only when every ClusterRoleBinding subject is
+a ServiceAccount in that deployment namespace; shared or multi-namespace bindings
+are left alone, and a pool namespace keeps its EPP auth-delegator binding.
 
 Cluster deletion offers three independent options, all unchecked by default:
 

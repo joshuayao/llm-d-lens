@@ -400,6 +400,50 @@ async def test_occupy_and_release_after_cleanup_only_touch_this_lens_lease():
 
 
 @pytest.mark.asyncio
+async def test_release_after_cleanup_removes_this_namespaces_cluster_rbac():
+    class _ClusterRbacRunner(FakeCluster):
+        def __init__(self):
+            super().__init__(admin=True, crbs=[])
+            self.clusterroles: list[dict] = []
+            self.cluster_deleted: list[tuple[str, str]] = []
+
+        async def run(self, argv, *, input=None, timeout=10, cwd=None, env=None):  # noqa: A002
+            argv = list(argv)
+            if argv[1:3] == ["get", "clusterrolebindings"]:
+                return _result(argv, stdout=json.dumps({"items": self.crbs}))
+            if argv[1:3] == ["get", "clusterroles"]:
+                return _result(argv, stdout=json.dumps({"items": self.clusterroles}))
+            if argv[1:3] == ["delete", "clusterrolebinding"]:
+                self.cluster_deleted.append(("clusterrolebinding", argv[3]))
+                return _result(argv)
+            if argv[1:3] == ["delete", "clusterrole"]:
+                self.cluster_deleted.append(("clusterrole", argv[3]))
+                return _result(argv)
+            return await super().run(argv, input=input, timeout=timeout, cwd=cwd, env=env)
+
+    cluster = _ClusterRbacRunner()
+    await pool.ensure_pool(CLUSTER, runner=cluster)
+    claim = await pool.claim(CLUSTER, owner_user_id=None, runner=cluster)
+    namespace = claim["namespace"]
+    role_name = "lens-pool-rbac"
+    labels = {"app.kubernetes.io/managed-by": "llm-d-prism", "llm-d-prism.io/namespace": namespace}
+    cluster.crbs = [
+        {
+            "metadata": {"name": role_name, "labels": labels},
+            "roleRef": {"kind": "ClusterRole", "name": role_name},
+            "subjects": [{"kind": "ServiceAccount", "name": "optimized-baseline-epp", "namespace": namespace}],
+        }
+    ]
+    cluster.clusterroles = [{"metadata": {"name": role_name, "labels": labels}}]
+
+    warning = await pool.release_after_cleanup(CLUSTER, namespace, cleaned_up=True, runner=cluster)
+
+    assert warning is None
+    assert ("clusterrolebinding", role_name) in cluster.cluster_deleted
+    assert ("clusterrole", role_name) in cluster.cluster_deleted
+
+
+@pytest.mark.asyncio
 async def test_occupy_raises_when_another_holder_took_the_lock():
     cluster = FakeCluster(admin=True)
     await pool.ensure_pool(CLUSTER, runner=cluster)

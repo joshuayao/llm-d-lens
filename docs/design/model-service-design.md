@@ -1169,9 +1169,11 @@ reads the `http` NodePort, and chooses a node address; with
 the discovered `gatewayPort` and a derived public URL, but never overwrites a
 user-configured `gatewayPublicUrl`. The Model services connection indicator is
 ready only when a known serving endpoint actually answers an HTTP probe; a bare
-Gateway status address without a discovered port is not probed, and the
-Kubernetes API-server host is filtered out so it is never reported as the
-Gateway.
+Gateway status address without a discovered port is not probed. An unconfigured
+portless candidate that points at the kubeconfig API-server host is dropped, but
+the API-server host with a known NodePort is a valid candidate (on single-node
+clusters the node IP is the API-server host). Explicitly configured public URLs
+always stay.
 
 #### 4.2 Publish model services and members
 

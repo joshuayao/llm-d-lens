@@ -60,7 +60,9 @@ __all__ = [
     "cleanup_digest",
     "cleanup_marker_name",
     "cleanup_marker_reader_role_name",
+    "lens_namespace_operator_role_name",
     "marker_reader_role_name",
+    "monitoring_operator_role_name",
     "render_admin_cleanup_script",
     "render_admin_operations_script",
     "resolve_chart_crds",
@@ -100,6 +102,7 @@ _CLEANUP_KIND_SPECS: dict[str, tuple[str, str | None]] = {
     "configmap": ("configmap", None),
     "configmap-selector": ("__configmap_selector__", None),
     "service": ("service", None),
+    "servicemonitor.monitoring.coreos.com": ("servicemonitor.monitoring.coreos.com", None),
     "endpoints": ("endpoints", None),
     "daemonset.apps": ("daemonset.apps", None),
     "gateway.gateway.networking.k8s.io": (
@@ -1516,6 +1519,12 @@ def _marker_lines(marker_namespace: str, marker_name: str, plan_hash16_value: st
         'MONITORING_PROMETHEUS_NODE_PORT=""',
         'MONITORING_GRAFANA_NODE_PORT=""',
         'MONITORING_HOST=""',
+        'MONITORING_PROMETHEUS_SERVICE=""',
+        'MONITORING_PROMETHEUS_SERVICE_NAMESPACE=""',
+        'MONITORING_PROMETHEUS_SERVICE_PORT=""',
+        'MONITORING_GRAFANA_SERVICE=""',
+        'MONITORING_GRAFANA_SERVICE_NAMESPACE=""',
+        'MONITORING_GRAFANA_SERVICE_PORT=""',
         'GATEWAY_PORT=""',
         'GATEWAY_NODE_ADDRESS=""',
         "MARKER_WRITTEN=0",
@@ -1588,6 +1597,25 @@ def _marker_lines(marker_namespace: str, marker_name: str, plan_hash16_value: st
         "  fi",
         '  if [[ -n "$MONITORING_HOST" ]]; then',
         '    printf \'  monitoringHost: "%s"\\n\' "$MONITORING_HOST" >> "$TMP_DIR/marker.yaml"',
+        "  fi",
+        '  if [[ -n "$MONITORING_PROMETHEUS_SERVICE" ]]; then',
+        ('    printf \'  prometheusService: "%s"\\n\' "$MONITORING_PROMETHEUS_SERVICE" >> "$TMP_DIR/marker.yaml"'),
+        (
+            "    printf '  prometheusServiceNamespace: \"%s\"\\n' "
+            '"$MONITORING_PROMETHEUS_SERVICE_NAMESPACE" >> "$TMP_DIR/marker.yaml"'
+        ),
+        (
+            "    printf '  prometheusServicePort: \"%s\"\\n' "
+            '"$MONITORING_PROMETHEUS_SERVICE_PORT" >> "$TMP_DIR/marker.yaml"'
+        ),
+        "  fi",
+        '  if [[ -n "$MONITORING_GRAFANA_SERVICE" ]]; then',
+        ('    printf \'  grafanaService: "%s"\\n\' "$MONITORING_GRAFANA_SERVICE" >> "$TMP_DIR/marker.yaml"'),
+        (
+            "    printf '  grafanaServiceNamespace: \"%s\"\\n' "
+            '"$MONITORING_GRAFANA_SERVICE_NAMESPACE" >> "$TMP_DIR/marker.yaml"'
+        ),
+        ('    printf \'  grafanaServicePort: "%s"\\n\' "$MONITORING_GRAFANA_SERVICE_PORT" >> "$TMP_DIR/marker.yaml"'),
         "  fi",
         '  if [[ -n "$GATEWAY_PORT" ]]; then',
         '    printf \'  gatewayPort: "%s"\\n\' "$GATEWAY_PORT" >> "$TMP_DIR/marker.yaml"',
@@ -1667,6 +1695,7 @@ def _prepare_storage_rbac_block(
     *,
     ensure_namespace: bool,
     warning_list: list[str],
+    role_name: str | None = None,
 ) -> list[str]:
     from .evaluator import (  # noqa: PLC0415
         STORAGE_OPERATOR_ROLE_NAME,
@@ -1675,17 +1704,18 @@ def _prepare_storage_rbac_block(
     )
 
     rbac_ns = _validate_namespace(storage_rbac_namespace, "storage RBAC namespace")
+    role_name = role_name or STORAGE_OPERATOR_ROLE_NAME
     try:
-        role_manifest = storage_operator_role_manifest(rbac_ns)
-        binding_manifest = storage_operator_role_binding_manifest(rbac_ns, storage_rbac_subject)
+        role_manifest = storage_operator_role_manifest(rbac_ns, name=role_name)
+        binding_manifest = storage_operator_role_binding_manifest(rbac_ns, storage_rbac_subject, name=role_name)
     except ValueError as error:
         raise AdminScriptValidationError(str(error)) from error
 
     role_manifests: list[Mapping[str, Any]] = [role_manifest]
-    q_role = _quote(STORAGE_OPERATOR_ROLE_NAME, "storage operator role")
+    q_role = _quote(role_name, "storage operator role")
 
     rbac_lines: list[str] = [
-        f"# storage RBAC: {STORAGE_OPERATOR_ROLE_NAME} in {rbac_ns}",
+        f"# storage RBAC: {role_name} in {rbac_ns}",
     ]
     q_ns = _quote(rbac_ns, "storage RBAC namespace")
     if ensure_namespace:
@@ -1717,7 +1747,7 @@ def _prepare_storage_rbac_block(
         )
         warning_list.append(
             f"Could not auto-detect the Kubernetes subject for namespace '{rbac_ns}'. "
-            f"The script creates Role '{STORAGE_OPERATOR_ROLE_NAME}' without a RoleBinding; "
+            f"The script creates Role '{role_name}' without a RoleBinding; "
             "ask the Orchestration administrator to bind it to your kubeconfig's ServiceAccount or User "
             "before clicking Re-check."
         )
@@ -1733,6 +1763,7 @@ def _prepare_lens_operator_rbac_block(
     warning_list: list[str],
     marker_name: str | None = None,
     role_name: str = "lens-namespace-operator",
+    ensure_namespace: bool = True,
 ) -> list[str]:
     from .evaluator import (  # noqa: PLC0415
         namespace_operator_role_binding_manifest,
@@ -1762,11 +1793,14 @@ def _prepare_lens_operator_rbac_block(
     manifests: list[Mapping[str, Any]] = [role_manifest]
     if binding_manifest is not None:
         manifests.append(binding_manifest)
-    rbac_lines: list[str] = [
-        f"# lens namespace RBAC: {rbac_role} in {rbac_ns}",
-        f"kubectl get namespace -- {_quote(rbac_ns, 'lens RBAC namespace')} >/dev/null 2>&1 "
-        f"|| kubectl create namespace -- {_quote(rbac_ns, 'lens RBAC namespace')}",
-    ]
+    rbac_lines: list[str] = [f"# lens namespace RBAC: {rbac_role} in {rbac_ns}"]
+    if ensure_namespace:
+        # A reused monitoring namespace is owned by the platform: never create
+        # (or accidentally replace) it from the Lens grant block.
+        rbac_lines.append(
+            f"kubectl get namespace -- {_quote(rbac_ns, 'lens RBAC namespace')} >/dev/null 2>&1 "
+            f"|| kubectl create namespace -- {_quote(rbac_ns, 'lens RBAC namespace')}"
+        )
     _render_yaml_apply(
         rbac_lines,
         operation_id="lens.rbac",
@@ -1834,6 +1868,8 @@ def render_admin_operations_script(
     lens_rbac_subject: Mapping[str, Any] | None = None,
     lens_rbac_checks: Sequence[Any] = (),
     lens_rbac_marker_name: str | None = None,
+    lens_rbac_role_name: str | None = None,
+    monitoring_rbac_grants: Sequence[Mapping[str, Any]] = (),
     marker_rbac_namespace: str | None = None,
     marker_rbac_subject: Mapping[str, Any] | None = None,
     marker_rbac_checks: Sequence[Any] = (),
@@ -1877,11 +1913,14 @@ def render_admin_operations_script(
         else:
             rbac_placement = "before_marker"
             ensure_ns = True
+        from .evaluator import storage_operator_role_name  # noqa: PLC0415
+
         rbac_lines = _prepare_storage_rbac_block(
             rbac_ns,
             storage_rbac_subject,
             ensure_namespace=ensure_ns,
             warning_list=warning_list,
+            role_name=storage_operator_role_name(cluster),
         )
 
     lens_rbac_lines: list[str] = []
@@ -1892,6 +1931,24 @@ def render_admin_operations_script(
             lens_rbac_checks,
             warning_list=warning_list,
             marker_name=lens_rbac_marker_name,
+            role_name=lens_rbac_role_name or lens_namespace_operator_role_name(cluster),
+        )
+
+    monitoring_rbac_lines: list[str] = []
+    for grant in monitoring_rbac_grants:
+        grant_namespace = str(grant.get("namespace") or "")
+        grant_checks = tuple(grant.get("checks") or ())
+        if not grant_namespace or not grant_checks:
+            continue
+        monitoring_rbac_lines.extend(
+            _prepare_lens_operator_rbac_block(
+                grant_namespace,
+                grant.get("subject"),
+                grant_checks,
+                warning_list=warning_list,
+                role_name=str(grant.get("role_name") or monitoring_operator_role_name(cluster)),
+                ensure_namespace=False,
+            )
         )
 
     marker_rbac_lines: list[str] = []
@@ -2218,6 +2275,8 @@ def render_admin_operations_script(
         body_lines.extend(rbac_lines)
     if lens_rbac_lines:
         body_lines.extend(lens_rbac_lines)
+    if monitoring_rbac_lines:
+        body_lines.extend(monitoring_rbac_lines)
     if marker_rbac_lines:
         body_lines.extend(marker_rbac_lines)
     for synthetic_id in synthetic_done_ids:
@@ -2533,6 +2592,16 @@ def cleanup_marker_reader_role_name(cluster_id: str) -> str:
     return f"lens-cleanup-marker-reader-{_cluster_role_suffix(cluster_id)}"
 
 
+def monitoring_operator_role_name(cluster_id: str) -> str:
+    """Per-cluster Role that lets the edit identity read a reused monitoring stack."""
+    return f"lens-monitoring-operator-{_cluster_role_suffix(cluster_id)}"
+
+
+def lens_namespace_operator_role_name(cluster_id: str) -> str:
+    """Per-cluster Role for the Lens namespace's namespaced operations and marker."""
+    return f"lens-namespace-operator-{_cluster_role_suffix(cluster_id)}"
+
+
 def _validate_cleanup_operation(
     operation: CleanupOperation,
     *,
@@ -2699,12 +2768,19 @@ def render_admin_cleanup_script(
         raise AdminScriptValidationError("at least one cleanup operation is required")
 
     helm_ops = [op for op in deduped.values() if op.kind == "helm_release"]
-    resource_ops = [op for op in deduped.values() if op.kind not in {"helm_release", "namespace", "secret-if-unowned"}]
+    # Per-cluster Roles/RoleBindings grant the identity the permissions used by
+    # all other cleanup operations, so they are removed last.
+    trailing_rbac_ops = [op for op in deduped.values() if op.kind in {"role", "rolebinding"}]
+    resource_ops = [
+        op
+        for op in deduped.values()
+        if op.kind not in {"helm_release", "namespace", "secret-if-unowned", "role", "rolebinding"}
+    ]
     namespace_ops = [op for op in deduped.values() if op.kind == "namespace"]
     # Controller-generated per-Gateway Secrets are recreated while the Gateway
     # exists, so delete them after the namespace/Gateway cleanup.
     trailing_secret_ops = [op for op in deduped.values() if op.kind == "secret-if-unowned"]
-    ordered_ops = (*helm_ops, *resource_ops, *namespace_ops, *trailing_secret_ops)
+    ordered_ops = (*helm_ops, *resource_ops, *namespace_ops, *trailing_rbac_ops, *trailing_secret_ops)
 
     if cleanup_digest_override is not None:
         digest = _validate_operation_id(cleanup_digest_override)

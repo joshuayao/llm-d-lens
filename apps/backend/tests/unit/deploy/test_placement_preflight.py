@@ -88,6 +88,26 @@ def test_fragmented_domain_and_one_domain_are_rejected():
         assert placement_preflight([document()], nodes, [])["status"] == "fail"
 
 
+def test_node_label_mismatch_and_missing_prometheus_accelerator_metrics_are_reported():
+    limited = document(1)
+    for role in limited["spec"]["roles"]:
+        role["spec"]["leaderWorkerTemplate"]["workerTemplate"]["spec"]["nodeSelector"] = {
+            "intel.feature.node.kubernetes.io/gpu": "true"
+        }
+    report = placement_preflight(
+        [limited],
+        [node("smc-18", "a", 6)],
+        [],
+        inventory_source="prometheus",
+    )
+
+    assert report["status"] == "fail"
+    message = report["errors"][0]["message"]
+    assert "smc-18: missing label intel.feature.node.kubernetes.io/gpu=true" in message
+    assert "No accelerator metrics were found in Prometheus" in message
+    assert "ensure the accelerator exporter is scraped" in message
+
+
 def test_incomplete_inventory_and_search_timeout_are_unknown():
     assert placement_preflight([document()], [], [], complete=False)["status"] == "unknown"
     report = placement_preflight([document()], [node("a", "a", 6), node("b", "b", 6)], [], search_limit=0)

@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import json
+import os
+import subprocess
 from pathlib import Path
+from unittest.mock import AsyncMock
 
 import pytest
 from fastapi.testclient import TestClient
@@ -450,6 +453,47 @@ async def test_cluster_links_open_tunnels(monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_cluster_links_non_admin_reports_prometheus_port_forward(monkeypatch):
+    from llm_d_lens.monitoring import prometheus as prom_mod
+    from llm_d_lens.monitoring.cluster_stack import service as cluster_service
+    from llm_d_lens.monitoring.service_links import MonitoringAccessResult
+
+    monkeypatch.setattr(
+        cluster_service,
+        "resolve_direct_monitoring_links",
+        lambda *_args, **_kwargs: (None, None),
+    )
+    monkeypatch.setattr(
+        cluster_service,
+        "probe_monitoring_access",
+        AsyncMock(
+            return_value=MonitoringAccessResult(
+                reachable=True,
+                access_mode="non_admin",
+                can_manage=False,
+            )
+        ),
+    )
+
+    async def fake_resolve(*_args, **_kwargs):
+        return prom_mod.PrometheusEndpoint(
+            base_url="http://127.0.0.1:18081",
+            source="port_forward",
+            namespace="monitoring",
+            local_port=18081,
+        )
+
+    monkeypatch.setattr(prom_mod, "resolve_prometheus_endpoint", fake_resolve)
+
+    response = await cluster_service.get_links("monitoring", cluster_id="c-edit")
+    links = {link.kind: link for link in response.links}
+
+    assert links["prometheus"].available is True
+    assert links["prometheus"].local_port == 18081
+    assert links["prometheus"].namespace == "monitoring"
+
+
+@pytest.mark.asyncio
 async def test_cluster_links_reports_unavailable_when_services_missing(monkeypatch):
     from llm_d_lens.monitoring.cluster_stack import service as cluster_service
     from llm_d_lens.monitoring.cluster_stack.service import get_links
@@ -477,8 +521,6 @@ def _assert_bash_syntax(script: str) -> None:
 def _setup_stub_bin(
     tmp_path: Path, *, kubectl_body: str, helm_body: str = "#!/usr/bin/env bash\nexit 0\n"
 ) -> tuple[Path, dict[str, str]]:
-    import os
-
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir(parents=True, exist_ok=True)
     for name, body in (("kubectl", kubectl_body), ("helm", helm_body)):
@@ -750,11 +792,16 @@ def test_render_nodeport_discovery_snippet_ipv4_and_ipv6(tmp_path: Path):
     kubectl_script = """#!/usr/bin/env bash
 set -euo pipefail
 if [[ "$1" == "get" && "$2" == "svc" && "$3" == "-n" ]]; then
-  printf 'llmd-kube-prometheus-stack-prometheus\\nllmd-grafana\\n'
+  if [[ "$*" == *"operated-prometheus"* ]]; then
+    printf '%s\\n' 'llmd-kube-prometheus-alertmanager|10.0.0.2|||kube-prometheus-stack-alertmanager|alertmanager||http-web:9093 '
+    printf '%s\\n' 'llmd-kube-prometheus-stack-prometheus|10.0.0.1|||kube-prometheus-stack-prometheus|prometheus||http-web:9090 '
+  else
+    printf '%s\\n' 'llmd-grafana|grafana|10.0.0.3'
+  fi
 elif [[ "$1" == "get" && "$2" == "svc" && "$3" == *prometheus* ]]; then
-  printf '31900'
+  if [[ "$*" == *"nodePort"* ]]; then printf '31900'; else printf '9090'; fi
 elif [[ "$1" == "get" && "$2" == "svc" && "$3" == *grafana* ]]; then
-  printf '31300'
+  if [[ "$*" == *"nodePort"* ]]; then printf '31300'; else printf '80'; fi
 elif [[ "$1" == "get" && "$2" == "nodes" ]]; then
   if [[ "$*" == *"InternalIP"* ]]; then
     printf '%s' "${NODE_INTERNAL_IP:-}"
@@ -779,6 +826,301 @@ fi
     assert proc_v6.returncode == 0, proc_v6.stderr
     assert "Prometheus URL: http://[fd00::10]:31900" in proc_v6.stdout
     assert "Grafana URL: http://[fd00::10]:31300" in proc_v6.stdout
+
+
+def test_nodeport_discovery_snippet_picks_sprocean_prometheus_not_alertmanager(tmp_path: Path):
+    from llm_d_lens.monitoring.cluster_stack.service import render_nodeport_discovery_snippet
+
+    snippet = render_nodeport_discovery_snippet(monitoring_namespace="monitoring", emit_marker_vars=True)
+    wrapped = "\n".join(
+        [
+            "#!/usr/bin/env bash",
+            "set -euo pipefail",
+            *snippet,
+            'printf "VARS=%s|%s|%s|%s|%s|%s\\n" '
+            '"$MONITORING_PROMETHEUS_SERVICE" "$MONITORING_PROMETHEUS_SERVICE_PORT" '
+            '"$MONITORING_PROMETHEUS_SERVICE_NAMESPACE" "$MONITORING_GRAFANA_SERVICE" '
+            '"$MONITORING_GRAFANA_SERVICE_PORT" "$MONITORING_GRAFANA_SERVICE_NAMESPACE"',
+        ]
+    )
+    _assert_bash_syntax(wrapped)
+
+    kubectl_script = """#!/usr/bin/env bash
+set -euo pipefail
+if [[ "$1" == "get" && "$2" == "svc" && "$3" == "-n" ]]; then
+  if [[ "$*" == *"operated-prometheus"* ]]; then
+    printf '%s\\n' 'alertmanager-operated|None|true|||prometheus||http-web:9093 '
+    printf '%s\\n' 'monitoring-kube-prometheus-alertmanager|10.233.22.230|||kube-prometheus-stack-alertmanager|alertmanager||http-web:9093 reloader-web:8080 '
+    printf '%s\\n' 'monitoring-kube-prometheus-operator|10.233.10.53||kube-prometheus-stack-prometheus-operator|||https:443 '
+    printf '%s\\n' 'monitoring-kube-prometheus-prometheus|10.233.63.80|||kube-prometheus-stack-prometheus|prometheus|monitoring-kube-prometheus-prometheus|http-web:9090 reloader-web:8080 '
+    printf '%s\\n' 'monitoring-prometheus-node-exporter|10.233.53.242||prometheus-node-exporter|prometheus-node-exporter||http-metrics:9100 '
+    printf '%s\\n' 'prometheus-operated|None|true|||prometheus||http-web:9090 '
+  else
+    printf '%s\\n' 'monitoring-grafana|grafana|10.233.42.185'
+  fi
+elif [[ "$1" == "get" && "$2" == "svc" ]]; then
+  if [[ "$*" == *"nodePort"* ]]; then
+    :
+  elif [[ "$*" == *"port==9090"* ]]; then
+    printf '9090'
+  elif [[ "$*" == *"port==80"* ]]; then
+    printf '80'
+  elif [[ "$3" == *grafana* ]]; then
+    printf '80'
+  else
+    printf '9090'
+  fi
+elif [[ "$1" == "get" && "$2" == "nodes" ]]; then
+  printf '10.0.0.5'
+fi
+"""
+    _, env = _setup_stub_bin(tmp_path, kubectl_body=kubectl_script)
+    proc = subprocess.run(["bash", "-s"], input=wrapped, text=True, env=env, capture_output=True, check=False)
+    assert proc.returncode == 0, proc.stderr
+    assert "VARS=monitoring-kube-prometheus-prometheus|9090|monitoring|monitoring-grafana|80|monitoring" in proc.stdout
+    assert "monitoring-kube-prometheus-alertmanager" not in proc.stdout
+    assert "Prometheus ClusterIP Service: monitoring/monitoring-kube-prometheus-prometheus:9090" in proc.stdout
+    assert "Grafana ClusterIP Service: monitoring/monitoring-grafana:80" in proc.stdout
+
+
+def test_nodeport_discovery_snippet_falls_back_to_headless_prometheus_operated(tmp_path: Path):
+    from llm_d_lens.monitoring.cluster_stack.service import render_nodeport_discovery_snippet
+
+    snippet = render_nodeport_discovery_snippet(monitoring_namespace="monitoring", emit_marker_vars=True)
+    wrapped = "\n".join(
+        [
+            "#!/usr/bin/env bash",
+            "set -euo pipefail",
+            *snippet,
+            'printf "VARS=%s|%s\\n" "$MONITORING_PROMETHEUS_SERVICE" "$MONITORING_PROMETHEUS_SERVICE_PORT"',
+        ]
+    )
+    kubectl_script = """#!/usr/bin/env bash
+set -euo pipefail
+if [[ "$1" == "get" && "$2" == "svc" && "$3" == "-n" ]]; then
+  if [[ "$*" == *"operated-prometheus"* ]]; then
+    printf '%s\\n' 'alertmanager-operated|None|true|||alertmanager||http-web:9093 '
+    printf '%s\\n' 'prometheus-operated|None|true|||prometheus||http-web:9090 '
+  else
+    printf '%s\\n' 'monitoring-grafana|grafana|10.233.42.185'
+  fi
+elif [[ "$1" == "get" && "$2" == "svc" ]]; then
+  if [[ "$*" == *"nodePort"* ]]; then
+    :
+  elif [[ "$*" == *"port==9090"* ]]; then
+    printf '9090'
+  elif [[ "$*" == *"port==80"* ]]; then
+    printf '80'
+  else
+    printf '9090'
+  fi
+elif [[ "$1" == "get" && "$2" == "nodes" ]]; then
+  printf '10.0.0.5'
+fi
+"""
+    _, env = _setup_stub_bin(tmp_path, kubectl_body=kubectl_script)
+    proc = subprocess.run(["bash", "-s"], input=wrapped, text=True, env=env, capture_output=True, check=False)
+    assert proc.returncode == 0, proc.stderr
+    assert "VARS=prometheus-operated|9090" in proc.stdout
+    assert "alertmanager-operated" not in proc.stdout
+    assert "Prometheus ClusterIP Service: monitoring/prometheus-operated:9090" in proc.stdout
+
+
+def test_accelerator_monitor_reconcile_creates_lens_monitor_for_reused_selector(tmp_path: Path):
+    from llm_d_lens.monitoring.cluster_stack.service import render_accelerator_monitor_reconcile_script
+
+    script = render_accelerator_monitor_reconcile_script(
+        provider_id="intel_gpu",
+        monitor_name="lens-intel-gpu-exporter-monitor-cluster",
+        service_name_pattern="xpumd|intel-xpumanager",
+        exporter_namespace="lens-x",
+        monitoring_namespace="monitoring",
+        monitor_namespace="lens-x",
+        monitoring_labels={"release": "monitoring"},
+        metrics_port_names=("metrics",),
+        metrics_port_numbers=(8080, 29999),
+        cluster_id="cluster-a",
+    )
+    _assert_bash_syntax(script)
+    custom = tmp_path / "kubectl"
+    custom.write_text(
+        """#!/usr/bin/env bash
+set -euo pipefail
+if [[ "$1" == "get" && "$2" == "crd" ]]; then exit 0; fi
+if [[ "$1" == "get" && "$2" == "svc" && "$3" == "-n" ]]; then printf 'xpumd\\n'; exit 0; fi
+if [[ "$1" == "get" && "$2" == "svc" && "$3" == "xpumd" ]]; then
+  if [[ "$*" == *"spec.ports"* ]]; then
+    printf 'metrics\\t8080\\n'
+  elif [[ "$*" == *'range $k,$v := .metadata.labels'* ]]; then
+    printf 'app.kubernetes.io/name=xpumd,accelerator=intel,'
+  else
+    printf 'xpumd\\t\\t\\n'
+  fi
+  exit 0
+fi
+if [[ "$1" == "get" && "$2" == "servicemonitor" ]]; then
+  if [[ "${4:-}" == "lens-x" ]]; then printf '%s\\n' "${EXISTING_SM_LINE:-}"; fi
+  exit 0
+fi
+if [[ "$1" == "get" && "$2" == "podmonitor" ]]; then exit 0; fi
+if [[ "$1" == "apply" ]]; then cat > "${SM_CAPTURE:-/dev/null}"; exit 0; fi
+exit 0
+""",
+        encoding="utf-8",
+    )
+    custom.chmod(0o755)
+    env = dict(os.environ)
+    env["PATH"] = f"{tmp_path}:{env.get('PATH', '')}"
+    env["SM_CAPTURE"] = str(tmp_path / "applied.yaml")
+    env["EXISTING_SM_LINE"] = "lens-x|old-xpumd|true||app.kubernetes.io/name=xpumd,||release=llmd,"
+
+    mismatch = subprocess.run(["bash", "-s"], input=script, text=True, env=env, capture_output=True, check=False)
+    assert mismatch.returncode == 0, mismatch.stderr
+    applied = (tmp_path / "applied.yaml").read_text(encoding="utf-8")
+    assert 'name: "lens-intel-gpu-exporter-monitor-cluster"' in applied
+    assert 'namespace: "lens-x"' in applied
+    assert '"release": "monitoring"' in applied
+    assert '"llm-d-prism.io/cluster-id": "cluster-a"' in applied
+    assert "matchNames:" in applied and '- "lens-x"' in applied
+
+    (tmp_path / "applied.yaml").unlink()
+    env["EXISTING_SM_LINE"] = "lens-x|existing-xpumd|true||app.kubernetes.io/name=xpumd,||release=monitoring,"
+    matching = subprocess.run(["bash", "-s"], input=script, text=True, env=env, capture_output=True, check=False)
+    assert matching.returncode == 0, matching.stderr
+    assert "Existing foreign monitor existing-xpumd" in matching.stdout
+    assert not (tmp_path / "applied.yaml").exists()
+
+    env["EXISTING_SM_LINE"] = (
+        "lens-x|expr-xpumd|true||app.kubernetes.io/name=xpumd,|accelerator=In:intel+;|release=monitoring,"
+    )
+    expression_match = subprocess.run(
+        ["bash", "-s"], input=script, text=True, env=env, capture_output=True, check=False
+    )
+    assert expression_match.returncode == 0, expression_match.stderr
+    assert "Existing foreign monitor expr-xpumd" in expression_match.stdout
+    assert not (tmp_path / "applied.yaml").exists()
+
+    env["EXISTING_SM_LINE"] = (
+        "lens-x|wrong-expr|true||app.kubernetes.io/name=xpumd,|accelerator=NotIn:intel+;|release=monitoring,"
+    )
+    expression_mismatch = subprocess.run(
+        ["bash", "-s"], input=script, text=True, env=env, capture_output=True, check=False
+    )
+    assert expression_mismatch.returncode == 0, expression_mismatch.stderr
+    assert (tmp_path / "applied.yaml").exists()
+
+    # Lens's own existing monitor is not a "foreign match": apply it again so an
+    # older Lens-owned ServiceMonitor without the pod-node relabeling converges.
+    (tmp_path / "applied.yaml").unlink()
+    env["EXISTING_SM_LINE"] = (
+        "lens-x|lens-intel-gpu-exporter-monitor-cluster|true||app.kubernetes.io/name=xpumd,||release=monitoring,"
+    )
+    own_match = subprocess.run(["bash", "-s"], input=script, text=True, env=env, capture_output=True, check=False)
+    assert own_match.returncode == 0, own_match.stderr
+    assert "applying Lens monitor" in own_match.stdout
+    assert "Existing foreign monitor" not in own_match.stdout
+    assert (tmp_path / "applied.yaml").exists()
+
+
+def test_accelerator_monitor_reconcile_discovers_real_reused_prometheus_and_exporter(tmp_path: Path):
+    """Captured from the sprocean cluster.
+
+    Prometheus ``monitoring-kube-prometheus-prometheus`` selects
+    ``release=monitoring``; the only exporter Service is ``intel-xpumd/xpumd``
+    (port ``http``/8080); its existing ServiceMonitor is labelled
+    ``release=llmd`` and is therefore not selected. The plan could not read any
+    of this when the administrator script was rendered, so the rendered script
+    must discover it at run time and still create a monitor Prometheus selects.
+    """
+    from llm_d_lens.monitoring.cluster_stack.service import render_accelerator_monitor_reconcile_script
+
+    script = render_accelerator_monitor_reconcile_script(
+        provider_id="intel_gpu",
+        monitor_name="lens-intel-gpu-exporter-monitor-a94698ea",
+        service_name_pattern="xpumd|intel-xpumanager",
+        exporter_namespace="lens-e2e-q",
+        monitoring_namespace="monitoring",
+        monitor_namespace="lens-e2e-q",
+        monitoring_labels={},
+        metrics_port_names=("metrics",),
+        metrics_port_numbers=(8080, 29999),
+        endpoint_relabelings=(
+            {
+                "action": "replace",
+                "sourceLabels": ["__meta_kubernetes_pod_node_name"],
+                "targetLabel": "node",
+            },
+            {
+                "action": "replace",
+                "sourceLabels": ["__meta_kubernetes_pod_name"],
+                "targetLabel": "pod",
+                # A literal "$1" must survive the unquoted heredoc.
+                "replacement": "$1",
+            },
+        ),
+        cluster_id="a94698ea",
+    )
+    _assert_bash_syntax(script)
+    custom = tmp_path / "kubectl"
+    custom.write_text(
+        """#!/usr/bin/env bash
+set -euo pipefail
+if [[ "$1" == "get" && "$2" == "crd" ]]; then exit 0; fi
+if [[ "$1" == "get" && "$2" == "prometheus" ]]; then
+  if [[ "$*" == *serviceMonitorSelector.matchLabels* ]] && [[ "$*" != *NamespaceSelector* ]]; then
+    printf 'release=monitoring;'; exit 0
+  fi
+  exit 0
+fi
+if [[ "$1" == "get" && "$2" == "svc" && "$3" == "--all-namespaces" ]]; then
+  printf 'intel-xpumd|xpumd\\n'; exit 0
+fi
+if [[ "$1" == "get" && "$2" == "svc" && "$3" == "-n" ]]; then
+  if [[ "$4" == "intel-xpumd" ]]; then printf 'xpumd\\n'; fi
+  exit 0
+fi
+if [[ "$1" == "get" && "$2" == "svc" && "$3" == "xpumd" ]]; then
+  if [[ "$*" == *"spec.ports"* ]]; then
+    printf 'http\\t8080\\n'
+  elif [[ "$*" == *'range $k,$v := .metadata.labels'* ]]; then
+    printf 'app.kubernetes.io/instance=xpumd,app.kubernetes.io/managed-by=Helm,app.kubernetes.io/name=xpumd,'
+  else
+    printf 'xpumd\\t\\t\\n'
+  fi
+  exit 0
+fi
+if [[ "$1" == "get" && "$2" == "servicemonitor" && "$4" == "intel-xpumd" ]]; then
+  printf '%s\\n' 'intel-xpumd|xpumd|||app.kubernetes.io/instance=xpumd,app.kubernetes.io/name=xpumd,||app.kubernetes.io/managed-by=Helm,release=llmd,'
+  exit 0
+fi
+if [[ "$1" == "get" && ( "$2" == "servicemonitor" || "$2" == "podmonitor" ) ]]; then exit 0; fi
+if [[ "$1" == "apply" ]]; then cat > "${SM_CAPTURE:-/dev/null}"; exit 0; fi
+exit 0
+""",
+        encoding="utf-8",
+    )
+    custom.chmod(0o755)
+    env = dict(os.environ)
+    env["PATH"] = f"{tmp_path}:{env.get('PATH', '')}"
+    env["SM_CAPTURE"] = str(tmp_path / "applied.yaml")
+    result = subprocess.run(["bash", "-s"], input=script, text=True, env=env, capture_output=True, check=False)
+    assert result.returncode == 0, result.stderr
+    applied = (tmp_path / "applied.yaml").read_text(encoding="utf-8")
+    assert '"release": "monitoring"' in applied
+    assert '"app.kubernetes.io/name": "xpumd"' in applied
+    assert '- "intel-xpumd"' in applied
+    assert 'port: "http"' in applied
+    assert 'namespace: "lens-e2e-q"' in applied
+    # xpumd series carry no node label; copy the exporter's own relabeling so
+    # Prometheus synthesizes GPU capacity onto the four worker nodes.
+    assert "relabelings:" in applied
+    assert "targetLabel: node" in applied
+    assert "__meta_kubernetes_pod_node_name" in applied
+    import yaml
+
+    applied_doc = yaml.safe_load(applied)
+    relabelings = applied_doc["spec"]["endpoints"][0]["relabelings"]
+    assert relabelings[1]["replacement"] == "$1"
 
 
 def test_render_accelerator_and_bundle_scripts():
@@ -810,6 +1152,9 @@ def test_render_accelerator_and_bundle_scripts():
     assert managed_bundle.count("LENS_DCGM_VALUES") == 2  # deduplicated per provider_id (start + end heredoc)
     assert "dcgm-exporter-dashboard" in managed_bundle
     assert "xpumd" in managed_bundle
+    # The managed-mode fallback ServiceMonitor must also copy the xpumd
+    # pod-node relabeling, or Prometheus cannot attribute GPUs to nodes.
+    assert "targetLabel: node" in managed_bundle
     assert "LENS_FALLBACK_SM" in managed_bundle
 
     existing_bundle = render_monitoring_bundle_script(
@@ -1080,7 +1425,7 @@ async def test_discover_cluster_stack_non_admin_and_existing_grafana_optional(mo
     from llm_d_lens.monitoring.prometheus import PrometheusEndpoint
 
     async def fake_resolve(_cid, *, allow_port_forward=True, use_cache=True):
-        assert allow_port_forward is False
+        assert allow_port_forward is True
         assert use_cache is False
         return PrometheusEndpoint(
             base_url="http://10.0.0.10:30900", source="explicit_url", namespace="llm-d-monitoring"
@@ -2065,7 +2410,7 @@ async def test_online_install_reinstall_preserves_nodeports_applies_rbac_and_upd
     assert reconcile_runner.services_state["llmd-grafana"]["spec"]["ports"][0]["nodePort"] == 30300
 
     # metrics-reader RBAC applied for custom-obs-ns with discovered Prometheus SA & per-namespace binding
-    expected_binding = stack_service.metrics_reader_binding_name("custom-obs-ns")
+    expected_binding = stack_service.metrics_reader_binding_name("custom-obs-ns", cluster_id="c-reinstall")
     assert expected_binding != METRICS_READER_BINDING
     roles = [d for d in reconcile_runner.applied_manifests if d.get("kind") == "ClusterRole"]
     bindings = [d for d in reconcile_runner.applied_manifests if d.get("kind") == "ClusterRoleBinding"]
@@ -3498,7 +3843,6 @@ async def test_cluster_dashboards_follow_a_reused_grafana_sidecar(monkeypatch, t
 @pytest.mark.asyncio
 async def test_reconcile_uses_grafana_own_state_when_prometheus_is_reused(monkeypatch):
     from types import SimpleNamespace
-    from unittest.mock import AsyncMock
 
     from llm_d_lens.cluster import registry as cluster_registry
     from llm_d_lens.cluster.plan import normalize_plan

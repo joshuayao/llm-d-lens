@@ -3,7 +3,7 @@ import test from 'node:test';
 import React from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { RetrievalEvidenceSources } from '../ui/AgenticDeploymentWorkspace.jsx';
-import { aicCandidates, candidateAnalysis, generatorLabel, historicalBenchmarkLabel, historicalEvidenceSummary, planningEvidenceLabel, publicRagMatchSummary, relaxedAicCandidates, retrievalBranchSummaries } from './agenticPresentation.js';
+import { aicCandidates, candidateAnalysis, deploymentPreflightHeading, generatorLabel, historicalBenchmarkLabel, historicalEvidenceSummary, planningEvidenceLabel, publicRagMatchSummary, relaxedAicCandidates, retrievalBranchSummaries } from './agenticPresentation.js';
 
 test('retrieval summaries distinguish public observations from internal experiments', () => {
     const summaries = retrievalBranchSummaries({ planning_evidence: [
@@ -272,4 +272,13 @@ test('candidate analysis displays a fixed-topology AIC estimate when search retu
     assert.match(analysis.ranking, /fixed-topology estimate informs the SLO assessment/);
     assert.match(candidateAnalysis({ ...candidate, performance_estimate: null }, 0, [], [], null).performance,
         /No exact AIC topology prediction is available/);
+});
+
+test('deployment preflight heading distinguishes acknowledged constraints from a pending deployment', () => {
+    assert.equal(deploymentPreflightHeading('unknown', false), 'Deployment not started: scheduling constraints need review');
+    assert.equal(
+        deploymentPreflightHeading('unknown', true),
+        'Deployment preflight: not fully verified (unverifiable constraints acknowledged)',
+    );
+    assert.equal(deploymentPreflightHeading('pass', true), 'Deployment preflight: pass');
 });

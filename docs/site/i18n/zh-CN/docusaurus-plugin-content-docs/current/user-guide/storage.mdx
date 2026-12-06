@@ -25,7 +25,7 @@ PersistentVolumeClaim 所需的**编排平台管理员**权限，Lens 会提供
 已拥有 PVC 和 Job 权限时，该脚本为仅 PV（PV-only）模式，仅创建集群级 PersistentVolume；
 点击 **Re-check（重新检查）** 后，Lens 会在该命名空间中创建 PVC、验证绑定，并自动扫描已有模型。
 否则（包括默认的集群 Lens 命名空间），完整配置脚本还会为非管理员用户
-自动创建该命名空间的 `Role` 和 `RoleBinding`（`lens-storage-operator`），使您的 kubeconfig
+自动创建该命名空间的 `Role` 和 `RoleBinding`（`lens-storage-operator-<cluster8>`），使您的 kubeconfig
 能够在其中管理 PVC 和模型缓存 Job。请让您的**编排平台管理员**在集群上运行完整配置脚本，
 然后点击 **Re-check（重新检查）** 以验证存储卷已就绪并将其注册到 Lens 中。
 
@@ -98,6 +98,6 @@ PersistentVolumeClaim 所需的**编排平台管理员**权限，Lens 会提供
 自己被绑定的集群上的存储卷，而管理员可以管理所有集群上的存储卷。
 
 在仅提供命名空间作用域 kubeconfig 的集群上，扫描存储卷中的已有模型需要该卷 PVC 命名空间内的
-`batch/jobs` 和 `core/pods` 权限；当**编排平台管理员**配置脚本引导创建了 `lens-storage-operator`
+`batch/jobs` 和 `core/pods` 权限；当**编排平台管理员**配置脚本引导创建了 `lens-storage-operator-<cluster8>`
 （或您使用了 kubeconfig 已具备 PVC 和 Job 权限的已有命名空间）后，自动和手动模型扫描即可运行，无需**编排平台管理员**再次介入。
 若缺少这些权限，自动模型扫描将被跳过，手动发起的模型扫描请求会返回 `403 Forbidden`。

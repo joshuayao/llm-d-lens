@@ -1339,6 +1339,9 @@ async def test_marker_defensively_parses_monitoring_endpoints():
             "prometheusNodePort": "30090",
             "grafanaNodePort": "30300",
             "monitoringHost": "10.0.0.15",
+            "prometheusService": "monitoring-kube-prometheus-prometheus",
+            "prometheusServiceNamespace": "monitoring",
+            "prometheusServicePort": "9090",
             "gatewayPort": "31080",
             "gatewayNodeAddress": "10.0.0.20",
         },
@@ -1356,6 +1359,11 @@ async def test_marker_defensively_parses_monitoring_endpoints():
         "prometheusNodePort": 30090,
         "grafanaNodePort": 30300,
         "monitoringHost": "10.0.0.15",
+        "prometheusService": {
+            "namespace": "monitoring",
+            "service": "monitoring-kube-prometheus-prometheus",
+            "port": 9090,
+        },
     }
     assert valid_report.marker["gatewayPort"] == 31080
     assert valid_report.marker["gatewayNodeAddress"] == "10.0.0.20"

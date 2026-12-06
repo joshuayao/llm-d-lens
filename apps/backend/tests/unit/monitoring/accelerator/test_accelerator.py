@@ -740,6 +740,9 @@ def test_registry_profile_mapping_and_cleanup_specs():
         namespace="dcgm-exporter",
     )
     assert nv.cleanup_spec(namespace="custom-dcgm").namespace == "custom-dcgm"
+    assert nv.monitor_spec("cluster-1234").service_name_pattern == "dcgm-exporter"
+    assert nv.monitor_spec("cluster-1234").monitor_name == "lens-nvidia-gpu-exporter-monitor-cluster"
+    assert nv.monitor_spec("cluster-1234").metrics_port_numbers == (9400,)
 
     assert intel.cleanup_spec() == AcceleratorCleanupSpec(
         provider_id="intel_gpu",
@@ -748,11 +751,46 @@ def test_registry_profile_mapping_and_cleanup_specs():
         namespace="intel-xpumd",
     )
     assert intel.cleanup_spec(namespace="custom-xpumd").namespace == "custom-xpumd"
+    assert intel.monitor_spec("cluster-1234").service_name_pattern == "xpumd|intel-xpumanager"
+    assert intel.monitor_spec("cluster-1234").monitor_name == "lens-intel-gpu-exporter-monitor-cluster"
+    assert intel.monitor_spec("cluster-1234").metrics_port_numbers == (8080, 29999)
+    # xpumd has no node/hostname label; copy the exporter's own pod-node relabeling.
+    assert intel.monitor_spec("cluster-1234").endpoint_relabelings == (
+        {
+            "action": "replace",
+            "sourceLabels": ["__meta_kubernetes_pod_node_name"],
+            "targetLabel": "node",
+        },
+    )
+    assert nv.monitor_spec("cluster-1234").endpoint_relabelings == ()
 
     with pytest.raises(ValueError):
         nv.cleanup_spec(namespace="Bad_NS")
     with pytest.raises(ValueError):
         intel.cleanup_spec(namespace="Bad_NS")
+
+
+def test_intel_endpoint_relabeling_target_label_comes_from_profile(monkeypatch):
+    from types import SimpleNamespace
+
+    from llm_d_lens.hardware import registry as hardware_registry
+    from llm_d_lens.monitoring.accelerator.intel_gpu import IntelGpuProvider
+
+    profile = SimpleNamespace(telemetry=SimpleNamespace(label_schema={"node": "k8s_node_name"}))
+    monkeypatch.setattr(hardware_registry, "get_profile", lambda _profile_id: profile)
+    relabeling = IntelGpuProvider().monitor_spec("cluster-1234").endpoint_relabelings[0]
+    assert relabeling["targetLabel"] == "k8s_node_name"
+
+    monkeypatch.setattr(
+        hardware_registry,
+        "get_profile",
+        lambda _profile_id: (_ for _ in ()).throw(RuntimeError("no profile")),
+    )
+    assert IntelGpuProvider().monitor_spec("cluster-1234").endpoint_relabelings[0]["targetLabel"] == "node"
+
+    invalid = SimpleNamespace(telemetry=SimpleNamespace(label_schema={"node": "not a label"}))
+    monkeypatch.setattr(hardware_registry, "get_profile", lambda _profile_id: invalid)
+    assert IntelGpuProvider().monitor_spec("cluster-1234").endpoint_relabelings[0]["targetLabel"] == "node"
 
 
 def _setup_accelerator_script_env(
@@ -1183,7 +1221,19 @@ def test_intel_render_install_script_managed_vs_existing_and_modes(tmp_path: Pat
         assert sm_doc["metadata"]["labels"] == {"app.kubernetes.io/managed-by": "lens", "release": "llmd"}
         assert sm_doc["spec"]["namespaceSelector"] == {"matchNames": [exp_ns]}
         assert sm_doc["spec"]["selector"]["matchLabels"] == exp_sel
-        assert sm_doc["spec"]["endpoints"] == [{"port": exp_port, "path": "/metrics"}]
+        assert sm_doc["spec"]["endpoints"] == [
+            {
+                "port": exp_port,
+                "path": "/metrics",
+                "relabelings": [
+                    {
+                        "action": "replace",
+                        "sourceLabels": ["__meta_kubernetes_pod_node_name"],
+                        "targetLabel": "node",
+                    }
+                ],
+            }
+        ]
 
 
 @pytest.mark.parametrize("access_mode", [None, "dra", "plugin"])
@@ -1453,9 +1503,16 @@ def test_accelerator_install_script_fallback_sm_guards_and_idempotency(
     assert sm_file.exists()
     import yaml
 
-    assert yaml.safe_load(sm_file.read_text(encoding="utf-8"))["spec"]["endpoints"] == [
-        {"port": "http-metrics", "path": "/metrics"}
-    ]
+    expected_endpoints = [{"port": "http-metrics", "path": "/metrics"}]
+    if provider_cls is IntelGpuProvider:
+        expected_endpoints[0]["relabelings"] = [
+            {
+                "action": "replace",
+                "sourceLabels": ["__meta_kubernetes_pod_node_name"],
+                "targetLabel": "node",
+            }
+        ]
+    assert yaml.safe_load(sm_file.read_text(encoding="utf-8"))["spec"]["endpoints"] == expected_endpoints
 
     # 4. Missing CRD -> skips fallback SM cleanly
     sm_file.unlink(missing_ok=True)
@@ -1571,7 +1628,7 @@ async def test_get_status_non_admin_probes_prometheus_without_k8s_or_port_forwar
 
     # 1. No Prometheus configured -> absent, can_manage=False, access_modes populated
     async def no_prom(cluster_id, *, allow_port_forward=True, use_cache=True):
-        assert allow_port_forward is False
+        assert allow_port_forward is True
         assert use_cache is False
         return
 
@@ -1587,7 +1644,7 @@ async def test_get_status_non_admin_probes_prometheus_without_k8s_or_port_forwar
     endpoint = PrometheusEndpoint(base_url="http://10.0.0.5:30090", source="explicit_url")
 
     async def has_prom(cluster_id, *, allow_port_forward=True, use_cache=True):
-        assert allow_port_forward is False
+        assert allow_port_forward is True
         return endpoint
 
     def make_client(_ep, *, timeout=5.0):

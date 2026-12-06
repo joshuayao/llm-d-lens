@@ -499,7 +499,11 @@ def test_delete_api_two_phase_admin_handoff_and_marker_verification(monkeypatch)
             "monitoring.grafana.release",
             "ipp.release.lens-ipp",
             "gateway.release.istiod",
-            f"monitoring.rbac.binding.{monitoring_namespace_hash(cluster.lens_namespace)}",
+            "lens-namespace.rbac.binding",
+            "lens-namespace.rbac.role",
+            "marker.reader.binding",
+            "marker.reader.role",
+            "monitoring.metrics_reader.binding",
         }
         assert body["marker"]["status"] == "missing"
         assert body["canVerifyMarker"] is True
@@ -787,10 +791,15 @@ def test_delete_api_managed_monitoring_two_phase_cleanup_and_existing_isolation(
         assert "ipp.release.lens-ipp" in op_ids
         assert "gateway.release.istiod" in op_ids
         assert "monitoring.release.llmd" in op_ids
-        assert any(op_id.startswith("monitoring.rbac.binding.") for op_id in op_ids)
         assert op_ids[-1] == "gateway.namespace"
         assert op_ids.index("monitoring.release.llmd") < op_ids.index("gateway.namespace")
-        assert f"kubectl delete clusterrolebinding llm-d-prism-metrics-reader-{obs_managed_hash}" in body["script"]
+        from llm_d_lens.monitoring.cluster_stack.service import metrics_reader_binding_name
+
+        leftover_binding = metrics_reader_binding_name(
+            managed_cluster.lens_namespace,
+            cluster_id=managed_cluster.id,
+        )
+        assert f"kubectl delete clusterrolebinding {leftover_binding} --ignore-not-found=true" in body["script"]
         assert f"helm uninstall llmd --namespace {managed_cluster.lens_namespace}" in body["script"]
         assert body["script"].index(f"helm uninstall llmd --namespace {managed_cluster.lens_namespace}") < body[
             "script"

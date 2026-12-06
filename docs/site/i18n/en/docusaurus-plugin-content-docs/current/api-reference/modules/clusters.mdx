@@ -599,8 +599,10 @@ Endpoints, Pods, ServiceAccounts, Gateways, HTTPRoutes, and monitoring CRs when
 present; never Secrets), so Lens-owned components are detected and reused without
 an administrator. Cluster-wide components it cannot list are reported as
 `unknown` and deferred to the administrator script, which installs only when they
-are missing. A shared Gateway is reused only with the expected GatewayClass and
-`Accepted` + `Programmed` conditions.
+are missing. Detecting a reused Prometheus directly requires
+`monitoring.coreos.com` `prometheuses` get/list in its namespace; the built-in
+Kubernetes `edit` role does not include it. A shared Gateway is reused only with
+the expected GatewayClass and `Accepted` + `Programmed` conditions.
 
 <Tabs>
   <TabItem value="rest-api" label="REST API">
@@ -655,7 +657,16 @@ are missing. A shared Gateway is reused only with the expected GatewayClass and
     a version mismatch or unhealthy component becomes blocked, and an
     undeterminable component becomes an administrator operation that detects
     first. A pending deployment namespace pool adds the synthetic
-    `namespace-pool.admin` administrator operation. When a user-owned Secret in
+    `namespace-pool.admin` administrator operation. Denied Lens monitoring
+    operations in a reused monitoring/Grafana namespace add the synthetic
+    `monitoring.rbac` operation, whose per-cluster
+    `lens-monitoring-operator-<cluster8>` Role grants only `pods` get/list,
+    `pods/portforward` create, and `services` get/list (no ConfigMaps or
+    Secrets). All edit-identity RBAC is per cluster
+    (`lens-namespace-operator-<cluster8>`, `lens-storage-operator-<cluster8>`,
+    `lens-marker-reader-<cluster8>`, `lens-cleanup-marker-reader-<cluster8>`,
+    `llm-d-prism-metrics-reader-<cluster8>` binding, and
+    `lens-<provider>-exporter-monitor-<cluster8>`). When a user-owned Secret in
     the Lens namespace is reclassified as awaiting the administrator and there
     are no other administrator operations, Lens adds the synthetic
     `lens-namespace.rbac` administrator operation; the affected Secret then
@@ -709,7 +720,7 @@ are missing. A shared Gateway is reused only with the expected GatewayClass and
     `{filename, script, instructions, planHash, adminOperations, marker, warnings}`.
     The script may contain only RBAC and the completion marker when
     `adminOperations` is the synthetic `lens-namespace.rbac`; it uses
-    `lens-namespace-operator` when the marker is in the Lens namespace and a
+    `lens-namespace-operator-<cluster8>` when the marker is in the Lens namespace and a
     per-cluster `lens-marker-reader-<cluster8>` Role otherwise. Returns
     `409 admin_operations_not_required` for a ready plan and
     `503 admin_script_source_unavailable` when a pinned chart source cannot be
@@ -731,7 +742,7 @@ are missing. A shared Gateway is reused only with the expected GatewayClass and
     **`GET /api/cluster/clusters/{cluster_id}/admin-handoff/status`**
 
     `marker.readerRole` names the Role that should let the edit identity read the
-    marker (`lens-namespace-operator` when it lives in the Lens namespace,
+    marker (`lens-namespace-operator-<cluster8>` when it lives in the Lens namespace,
     otherwise `lens-marker-reader-<cluster8>`).
 
     Read-only. Returns `{planHash, status, adminOperations, remainingOperations,
@@ -824,7 +835,8 @@ are missing. A shared Gateway is reused only with the expected GatewayClass and
     (`503 admin_script_source_unavailable` when chart CRD resolution or
     validation fails). A 403 re-splits the operation into the orchestration
     administrator handoff with upstream dependency closure (preserving
-    already-completed `user_done` prerequisites); 401/504/502 indicate
+    already-completed `user_done` prerequisites); `409 operation_dependency_missing`
+    names prerequisite operations that are still unsatisfied; 401/504/502 indicate
     credential, readiness or operation failures.
   </TabItem>
   <TabItem value="python-api" label="Python API">
@@ -1180,7 +1192,7 @@ Deletion uses a two-phase cleanup flow so namespace-scoped `edit` kubeconfigs do
 
 A non-draft cluster that still has Storage volumes is always rejected with `409 cluster_has_storage_volumes`, even when `confirmAdminCleanup=true`. Deployments do not block deletion; `cleanDeployments` removes their resources and otherwise they are kept with a warning. A never-started draft is deleted as record-only, even when its stored plan would schedule cleanup; a started draft follows normal cleanup.
 
-Deleting the lens namespace first uninstalls the Helm releases Lens installed there. Releases carry `lens.llm-d.ai/managed-by=lens`; a release Lens reused is uninstalled only when its Helm release Secret carries that ownership label (proven installed). CRD-only charts are never uninstalled by this step — CRDs are gated by `deleteCrds` and the persisted creation proof. Lens also removes cluster-scoped residue such as the per-namespace metrics-reader ClusterRoleBinding. Handoff and cleanup marker ConfigMaps are removed best-effort on every deletion path; the preview reports any that may be left behind.
+Deleting the lens namespace first uninstalls the Helm releases Lens installed there. Releases carry `lens.llm-d.ai/managed-by=lens`; a release Lens reused is uninstalled only when its Helm release Secret carries that ownership label (proven installed). CRD-only charts are never uninstalled by this step — CRDs are gated by `deleteCrds` and the persisted creation proof. Lens also removes its per-cluster RBAC and cluster-scoped residue (`lens-namespace-operator-<cluster8>`, `lens-monitoring-operator-<cluster8>`, `lens-storage-operator-<cluster8>`, `lens-marker-reader-<cluster8>`, `lens-cleanup-marker-reader-<cluster8>`, `llm-d-prism-metrics-reader-<cluster8>` binding — the shared ClusterRole is kept — and `lens-<provider>-exporter-monitor-<cluster8>`), with RBAC removed last. Record-only deletion performs this best-effort and lists leftovers. Handoff and cleanup marker ConfigMaps are removed best-effort on every deletion path; the preview reports any that may be left behind.
 
 For clusters where a temporary orchestration administrator kubeconfig can be supplied directly, `POST /api/cluster/clusters/{cluster_id}/cleanup` remains available as an alternative.
 

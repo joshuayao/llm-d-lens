@@ -1235,6 +1235,19 @@ clusters:
     assert res_gw["prometheusUrl"] == "http://gateway.example.test:30090"
     assert "host" in res_gw["autoDiscovered"]
 
+    # 2b. A probe-verified NodePort host wins over the gateway host: the gateway
+    # and monitoring NodePorts can be reachable on different nodes.
+    res_verified = registry.persist_discovered_monitoring_endpoints(
+        _cluster("https://gateway.example.test:30443"),
+        plan_gw,
+        prometheus_node_port=30090,
+        host="10.0.0.99",
+        host_is_verified=True,
+    )
+    assert res_verified["host"] == "10.0.0.99"
+    assert res_verified["prometheusUrl"] == "http://10.0.0.99:30090"
+    assert "host" in res_verified["autoDiscovered"]
+
     # 3. Validated marker/kubectl node IP wins over kubeconfig server host.
     plan_no_gw = _normalized(
         gateway={

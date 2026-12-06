@@ -1,6 +1,14 @@
 from llm_d_lens.deploy.slice_capacity import slice_capacity
 
 
+def test_output_classifiers_accept_plain_stdout_stderr_namespaces():
+    from llm_d_lens.deploy import slice_capacity as slice_capacity_module
+
+    assert slice_capacity_module.is_forbidden_output("", "Kubernetes get failed (Forbidden, HTTP 403)")
+    assert slice_capacity_module.is_unauthorized_output("Kubernetes get failed (Unauthorized, HTTP 401)", "")
+    assert not slice_capacity_module.is_forbidden_output("", "executable file not found")
+
+
 def node(name, domain, devices):
     return {
         "metadata": {"name": name, "labels": {"example.com/fabric": domain}},

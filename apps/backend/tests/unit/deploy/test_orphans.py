@@ -463,3 +463,209 @@ async def test_delete_satellite_pv_deletes_lens_owned_pv_and_tolerates_forbidden
     result = await orphans.delete_satellite_pv(CLUSTER, "lens-deploy-01", volume.id, runner=denied)
     assert result["deleted"] is False
     assert result["reason"] == "permission_denied"
+
+
+def test_cluster_scoped_rbac_from_manifest_keeps_only_namespace_owned_objects():
+    manifest = """
+kind: ClusterRole
+metadata: {name: optimized-baseline-lens-deploy-01-epp}
+---
+kind: ClusterRoleBinding
+metadata: {name: optimized-baseline-lens-deploy-01-epp}
+subjects: [{kind: ServiceAccount, name: optimized-baseline-epp, namespace: lens-deploy-01}]
+---
+kind: ClusterRole
+metadata: {name: shared-metrics-reader}
+---
+kind: ClusterRoleBinding
+metadata: {name: shared-metrics-reader}
+subjects: [{kind: ServiceAccount, name: prometheus, namespace: monitoring}]
+"""
+    resources = orphans.cluster_scoped_rbac_from_manifest(manifest, "lens-deploy-01")
+    assert resources == [
+        {"kind": "clusterrole", "name": "optimized-baseline-lens-deploy-01-epp"},
+        {"kind": "clusterrolebinding", "name": "optimized-baseline-lens-deploy-01-epp"},
+    ]
+
+
+@pytest.mark.asyncio
+async def test_cleanup_namespace_cluster_rbac_removes_router_rbac_not_shared_bindings():
+    from llm_d_lens.infrastructure.process import CommandResult
+
+    chart_role = "optimized-baseline-lens-deploy-01-epp"
+    crbs = [
+        {
+            "metadata": {"name": chart_role},
+            "roleRef": {"kind": "ClusterRole", "name": chart_role},
+            "subjects": [{"kind": "ServiceAccount", "name": "optimized-baseline-epp", "namespace": "lens-deploy-01"}],
+        },
+        {
+            "metadata": {"name": "llm-d-prism-metrics-reader"},
+            "roleRef": {"kind": "ClusterRole", "name": "llm-d-prism-metrics-reader"},
+            "subjects": [{"kind": "ServiceAccount", "name": "prometheus", "namespace": "monitoring"}],
+        },
+        {
+            "metadata": {"name": "another-deploy-lens-deploy-02-epp"},
+            "roleRef": {"kind": "ClusterRole", "name": "another-deploy-lens-deploy-02-epp"},
+            "subjects": [{"kind": "ServiceAccount", "name": "epp", "namespace": "lens-deploy-02"}],
+        },
+        {
+            # Admin-created binding that merely names a ServiceAccount in the
+            # released namespace: it carries none of this deployment's marks.
+            "metadata": {"name": "admin-created-lens-deploy-01"},
+            "roleRef": {"kind": "ClusterRole", "name": "admin"},
+            "subjects": [{"kind": "ServiceAccount", "name": "admin-sa", "namespace": "lens-deploy-01"}],
+        },
+        {
+            # A multi-namespace binding is never this deployment's object.
+            "metadata": {"name": "multi-namespace-lens-deploy-01"},
+            "roleRef": {"kind": "ClusterRole", "name": "view"},
+            "subjects": [
+                {"kind": "ServiceAccount", "name": "epp", "namespace": "lens-deploy-01"},
+                {"kind": "ServiceAccount", "name": "epp", "namespace": "other-ns"},
+            ],
+        },
+    ]
+
+    class Runner:
+        def __init__(self) -> None:
+            self.deleted: list[tuple[str, str]] = []
+
+        async def run(self, argv, **_kwargs):
+            argv = [str(arg) for arg in argv]
+            if argv[1:3] == ["get", "clusterrolebindings"]:
+                return CommandResult(tuple(argv), 0, json.dumps({"items": crbs}), "")
+            if argv[1:3] == ["get", "clusterroles"]:
+                return CommandResult(tuple(argv), 0, json.dumps({"items": []}), "")
+            if argv[1:3] == ["delete", "clusterrolebinding"]:
+                self.deleted.append(("clusterrolebinding", argv[3]))
+                return CommandResult(tuple(argv), 0, "", "")
+            if argv[1:3] == ["delete", "clusterrole"]:
+                self.deleted.append(("clusterrole", argv[3]))
+                return CommandResult(tuple(argv), 0, "", "")
+            raise AssertionError(argv)
+
+    runner = Runner()
+    manifest = f"""
+kind: ClusterRole
+metadata: {{name: {chart_role}}}
+---
+kind: ClusterRoleBinding
+metadata: {{name: {chart_role}}}
+subjects: [{{kind: ServiceAccount, name: optimized-baseline-epp, namespace: lens-deploy-01}}]
+"""
+    result = await orphans.cleanup_namespace_cluster_rbac(runner, "lens-deploy-01", manifest=manifest)
+
+    assert ("clusterrolebinding", chart_role) in runner.deleted
+    assert ("clusterrole", chart_role) in runner.deleted
+    assert ("clusterrolebinding", "llm-d-prism-metrics-reader") not in runner.deleted
+    assert ("clusterrolebinding", "another-deploy-lens-deploy-02-epp") not in runner.deleted
+    assert ("clusterrolebinding", "admin-created-lens-deploy-01") not in runner.deleted
+    assert ("clusterrolebinding", "multi-namespace-lens-deploy-01") not in runner.deleted
+    assert result["deleted"]
+
+
+@pytest.mark.asyncio
+async def test_cleanup_namespace_cluster_rbac_deletes_only_matching_helm_release():
+    from llm_d_lens.infrastructure.process import CommandResult
+
+    namespace = "lens-deploy-01"
+    crbs = [
+        {
+            "metadata": {
+                "name": "router-epp",
+                "annotations": {
+                    "meta.helm.sh/release-name": "optimized-baseline",
+                    "meta.helm.sh/release-namespace": namespace,
+                },
+                "labels": {"app.kubernetes.io/managed-by": "Helm"},
+            },
+            "roleRef": {"kind": "ClusterRole", "name": "router-epp"},
+            "subjects": [{"kind": "ServiceAccount", "name": "optimized-baseline-epp", "namespace": namespace}],
+        },
+        {
+            "metadata": {
+                "name": "other-release",
+                "annotations": {
+                    "meta.helm.sh/release-name": "another-release",
+                    "meta.helm.sh/release-namespace": namespace,
+                },
+                "labels": {"app.kubernetes.io/managed-by": "Helm"},
+            },
+            "roleRef": {"kind": "ClusterRole", "name": "other-release"},
+            "subjects": [{"kind": "ServiceAccount", "name": "other-epp", "namespace": namespace}],
+        },
+    ]
+
+    class Runner:
+        def __init__(self) -> None:
+            self.deleted: list[tuple[str, str]] = []
+
+        async def run(self, argv, **_kwargs):
+            argv = [str(arg) for arg in argv]
+            if argv[1:3] == ["get", "clusterrolebindings"]:
+                return CommandResult(tuple(argv), 0, json.dumps({"items": crbs}), "")
+            if argv[1:3] == ["get", "clusterroles"]:
+                return CommandResult(tuple(argv), 0, json.dumps({"items": []}), "")
+            if argv[1:3] in (["delete", "clusterrolebinding"], ["delete", "clusterrole"]):
+                self.deleted.append((argv[2], argv[3]))
+                return CommandResult(tuple(argv), 0, "", "")
+            raise AssertionError(argv)
+
+    runner = Runner()
+    await orphans.cleanup_namespace_cluster_rbac(runner, namespace, helm_releases=["optimized-baseline"])
+    assert ("clusterrolebinding", "router-epp") in runner.deleted
+    assert ("clusterrolebinding", "other-release") not in runner.deleted
+
+
+@pytest.mark.asyncio
+async def test_cleanup_namespace_cluster_rbac_reports_permission_denied_without_deleting():
+    from llm_d_lens.infrastructure.process import CommandResult
+
+    class Runner:
+        async def run(self, argv, **_kwargs):
+            return CommandResult(tuple(argv), 1, "", "Error from server (Forbidden): clusterrolebindings is forbidden")
+
+    result = await orphans.cleanup_namespace_cluster_rbac(Runner(), "lens-deploy-01")
+    assert result["permission_denied"] is True
+    assert result["deleted"] == []
+
+
+@pytest.mark.asyncio
+async def test_detect_cluster_cleanup_targets_includes_helm_router_rbac_from_manifest():
+    manifest = """
+kind: ClusterRole
+metadata: {name: optimized-baseline-lens-deploy-07-epp}
+---
+kind: ClusterRoleBinding
+metadata: {name: optimized-baseline-lens-deploy-07-epp}
+subjects: [{kind: ServiceAccount, name: optimized-baseline-epp, namespace: lens-deploy-07}]
+"""
+    targets = await orphans.detect_cluster_cleanup_targets(
+        CLUSTER, "lens-deploy-07", router_manifest=manifest, runner=FakeCluster(admin=True)
+    )
+    kinds = {(target["kind"], target["name"]) for target in targets}
+    assert ("clusterrole", "optimized-baseline-lens-deploy-07-epp") in kinds
+    assert ("clusterrolebinding", "optimized-baseline-lens-deploy-07-epp") in kinds
+
+
+def test_cleanup_script_guards_clusterrole_against_referencing_bindings():
+    import subprocess
+
+    payload = orphans.render_deployment_cleanup_script(
+        execution_id="exec-1",
+        cluster_id=CLUSTER,
+        namespace="lens-deploy-07",
+        operations=[
+            {
+                "id": "cleanup.router_clusterrole_optimized-baseline-lens-deploy-07-epp",
+                "title": "Delete ClusterRole optimized-baseline-lens-deploy-07-epp",
+                "kind": "clusterrole",
+                "name": "optimized-baseline-lens-deploy-07-epp",
+            }
+        ],
+        marker_namespace="lens-edit",
+    )
+    assert "grep -qxF" in payload["script"]
+    assert "if kubectl get clusterrolebindings" in payload["script"]
+    subprocess.run(["bash", "-n"], input=payload["script"], text=True, check=True)

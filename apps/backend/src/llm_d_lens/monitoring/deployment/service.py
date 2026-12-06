@@ -338,6 +338,35 @@ def _metrics_reader_manifests(
     ]
 
 
+def _cluster_metrics_reader_manifests(
+    prometheus_service_account: str,
+    *,
+    monitoring_namespace: str = CENTRAL_NAMESPACE,
+    cluster_id: str | None = None,
+) -> list[dict]:
+    """The per-cluster ``/metrics`` RBAC using the cluster-setup binding name.
+
+    Deployment monitoring must reuse the binding the cluster observability
+    setup owns (``llm-d-prism-metrics-reader-<cluster8>``), not create a second
+    shared binding. One Lens cluster deleting the binding must not revoke
+    another cluster's scrape permission.
+    """
+    manifests = _metrics_reader_manifests(prometheus_service_account, monitoring_namespace=monitoring_namespace)
+    from llm_d_lens.monitoring.cluster_stack.service import metrics_reader_binding_name  # noqa: PLC0415
+
+    binding_name = metrics_reader_binding_name(monitoring_namespace, cluster_id=cluster_id)
+    for document in manifests:
+        if document.get("kind") == "ClusterRoleBinding":
+            metadata = {**document.get("metadata", {}), "name": binding_name}
+            if cluster_id:
+                metadata["labels"] = {
+                    **dict(metadata.get("labels") or {}),
+                    "lens.llm-d.ai/cluster": cluster_id,
+                }
+            document["metadata"] = metadata
+    return manifests
+
+
 def _epp_auth_delegator_binding_name(namespace: str) -> str:
     return f"llm-d-prism-epp-auth-delegator-{namespace}"
 
@@ -692,6 +721,7 @@ def render_deployment_monitoring_admin_script(
     monitoring_namespace: str = CENTRAL_NAMESPACE,
     prometheus_service_account: str = DEFAULT_PROMETHEUS_SERVICE_ACCOUNT,
     monitor_labels: Mapping[str, str] | None = None,
+    cluster_id: str | None = None,
 ) -> str:
     """Render an idempotent Orchestration administrator bash script for deployment monitoring."""
     if action not in {"install", "enable", "disable", "uninstall"}:
@@ -712,7 +742,11 @@ def render_deployment_monitoring_admin_script(
 
     if action in {"install", "enable"}:
         metrics_reader_yaml = yaml.safe_dump_all(
-            _metrics_reader_manifests("__PROMETHEUS_SA__", monitoring_namespace=mon_ns),
+            _cluster_metrics_reader_manifests(
+                "__PROMETHEUS_SA__",
+                monitoring_namespace=mon_ns,
+                cluster_id=cluster_id,
+            ),
             sort_keys=False,
         ).rstrip()
         modelserver_and_marker_yaml = yaml.safe_dump_all(
@@ -962,6 +996,7 @@ def _admin_handoff_error(
         epp_service=epp_service,
         monitoring_namespace=_monitoring_namespace_for_cluster(cluster_id),
         monitor_labels=_monitoring_monitor_labels(cluster_id),
+        cluster_id=cluster_id,
     )
     return DeploymentMonitoringError(
         "admin_handoff_required",
@@ -1082,7 +1117,7 @@ async def _prometheus_scraping_namespace(
     namespace: str,
     epp_service: dict | None,
 ) -> bool:
-    endpoint = await resolve_prometheus_endpoint(cluster_id, allow_port_forward=False)
+    endpoint = await resolve_prometheus_endpoint(cluster_id, allow_port_forward=True)
     if endpoint is None:
         return False
     try:
@@ -1256,9 +1291,10 @@ async def _apply_manifests(
         cluster_manifests.append(_epp_auth_delegator_binding(namespace, epp_service["service_account"]))
         mon_ns = _monitoring_namespace_for_cluster(cluster_id)
         cluster_manifests.extend(
-            _metrics_reader_manifests(
+            _cluster_metrics_reader_manifests(
                 await _discover_prometheus_service_account(cluster_id, monitoring_namespace=mon_ns),
                 monitoring_namespace=mon_ns,
+                cluster_id=cluster_id,
             )
         )
 

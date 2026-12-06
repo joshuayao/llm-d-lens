@@ -2215,6 +2215,25 @@ async def release_after_cleanup(
             except Exception as error:  # noqa: BLE001 - re-check below reports the blockers
                 logger.warning("Could not clean deployment leftovers in %s: %s", namespace, error)
                 cleanup_error = str(error)
+        if cleaned_up:
+            # Deleting namespace contents and releasing the Lease does not remove
+            # cluster-scoped Router/EPP RBAC. Delete only bindings whose subjects
+            # live in this namespace; the pool's EPP auth-delegator is kept for
+            # reuse. An edit identity cannot delete cluster-scoped objects; that
+            # is expected and the administrator bootstrap path owns it, so it
+            # must not block returning the namespace to the pool.
+            try:
+                from llm_d_lens.deploy.orphans import cleanup_namespace_cluster_rbac  # noqa: PLC0415
+
+                cluster_rbac = await cleanup_namespace_cluster_rbac(active, namespace)
+                if cluster_rbac.get("errors"):
+                    logger.warning(
+                        "Could not clean cluster-scoped RBAC for %s: %s",
+                        namespace,
+                        "; ".join(cluster_rbac.get("errors") or ()),
+                    )
+            except Exception as error:  # noqa: BLE001 - the re-check below reports blockers
+                logger.warning("Could not clean cluster-scoped RBAC for %s: %s", namespace, error)
         failure_state = PoolNamespaceState.UNAVAILABLE
         inventory_error = None
         try:

@@ -102,6 +102,7 @@ from llm_d_lens.cluster.plan import (
 from llm_d_lens.cluster.remediation import (
     AdminScriptSourceUnavailableError,
     AdminScriptValidationError,
+    lens_namespace_operator_role_name,
     marker_reader_role_name,
     render_admin_operations_script,
 )
@@ -111,6 +112,7 @@ from llm_d_lens.deploy.namespace_pool import POOL_ADMIN_OPERATION_ID
 if TYPE_CHECKING:
     from llm_d_lens.cluster import guard
 from llm_d_lens.cluster.sdk_discovery import router as planning_discovery_router
+from llm_d_lens.infrastructure.kubernetes import command_output_is_unauthorized
 from llm_d_lens.infrastructure.network.hostinfo import local_host_addresses
 from llm_d_lens.infrastructure.process import ScopedCommandRunner
 from llm_d_lens.versions import stack as stack_profile
@@ -126,6 +128,15 @@ logger = logging.getLogger(__name__)
 #: reports it, remediation renders a script, verify marks it admin_done, and the
 #: execution ledger records it.
 LENS_NAMESPACE_RBAC_OPERATION_ID = "lens-namespace.rbac"
+#: Synthetic admin operation granting the edit identity the namespaced checks
+#: Lens needs in a reused monitoring (or Grafana) namespace. The monitoring stack
+#: itself is never modified: only the per-cluster operator Role is created.
+MONITORING_RBAC_OPERATION_ID = "monitoring.rbac"
+_SYNTHETIC_RBAC_OPERATION_IDS = frozenset({LENS_NAMESPACE_RBAC_OPERATION_ID, MONITORING_RBAC_OPERATION_ID})
+_SYNTHETIC_RBAC_TITLES = {
+    LENS_NAMESPACE_RBAC_OPERATION_ID: "Grant Lens namespace permissions",
+    MONITORING_RBAC_OPERATION_ID: "Grant Lens access to the reused monitoring namespace",
+}
 
 
 @router.get(
@@ -738,17 +749,6 @@ def _lens_namespace_operator_checks(
             namespace = str(getattr(check, "namespace", "") or operation_namespace)
             if getattr(check, "scope", None) == "namespace" and namespace == lens_namespace:
                 checks.add(check)
-        if operation_id == "monitoring.verify":
-            for verb in ("get", "list"):
-                checks.add(
-                    CheckRule(
-                        verb=verb,
-                        api_group="",
-                        resource="services",
-                        scope="namespace",
-                        namespace=lens_namespace,
-                    )
-                )
     if marker_name:
         checks.add(
             CheckRule(
@@ -772,6 +772,180 @@ def _lens_namespace_operator_checks(
             ),
         )
     )
+
+
+def _monitoring_operator_checks(
+    operations: Sequence[Any],
+    lens_namespace: str,
+    admin_ids: Sequence[str],
+) -> dict[str, tuple[Any, ...]]:
+    """Namespaced checks Lens needs in reused monitoring/Grafana namespaces.
+
+    Only Lens-executed ``monitoring.*`` operations contribute. The returned
+    checks are the exact SSAR requirements of those operations, grouped by the
+    namespace they target, so the administrator script can grant one narrow Role
+    per reused namespace.
+    """
+    admin_set = set(admin_ids)
+    by_namespace: dict[str, set[Any]] = {}
+    for operation in operations:
+        operation_id = str(getattr(operation, "id", "") or "")
+        if operation_id in admin_set or bool(getattr(operation, "admin_only", False)):
+            continue
+        if not operation_id.startswith("monitoring."):
+            continue
+        is_lens = (
+            getattr(operation, "executor", None) == "lens"
+            or getattr(getattr(operation, "apply", None), "kind", None) == "lens"
+        )
+        if not is_lens:
+            continue
+        operation_namespace = str(getattr(operation, "namespace", "") or "")
+        requirement = getattr(operation, "requirement", None)
+        for check in getattr(requirement, "checks", ()) or ():
+            namespace = str(getattr(check, "namespace", "") or operation_namespace)
+            if getattr(check, "scope", None) != "namespace" or not namespace or namespace == lens_namespace:
+                continue
+            by_namespace.setdefault(namespace, set()).add(check)
+    return {namespace: tuple(sorted(checks, key=_check_sort_tuple)) for namespace, checks in by_namespace.items()}
+
+
+def _check_sort_tuple(check: Any) -> tuple[str, str, str, str, str]:
+    return (
+        str(getattr(check, "api_group", "") or ""),
+        str(getattr(check, "resource", "") or ""),
+        str(getattr(check, "subresource", "") or ""),
+        str(getattr(check, "verb", "") or ""),
+        str(getattr(check, "name", "") or ""),
+    )
+
+
+def _monitoring_rbac_grantable_namespaces(cluster_id: str, plan: Any) -> set[str]:
+    """Namespaces the administrator script can grant a namespaced Lens Role in."""
+    from llm_d_lens.monitoring.service_links import grafana_dashboard_placement  # noqa: PLC0415
+
+    lens_namespace = str(getattr(plan, "lens_namespace", "") or "")
+    monitoring = getattr(plan, "monitoring", None)
+    monitoring_namespace = str(getattr(monitoring, "namespace", "") or "") or lens_namespace
+    grafana_namespace = str(getattr(monitoring, "grafana_namespace", "") or "") or monitoring_namespace
+    placement = grafana_dashboard_placement(
+        cluster_id,
+        default_namespace=grafana_namespace,
+        lens_namespace=lens_namespace,
+    )
+    return {
+        namespace
+        for namespace in (lens_namespace, monitoring_namespace, grafana_namespace, placement.namespace)
+        if namespace
+    }
+
+
+def _reclassify_monitoring_rbac_operations(
+    report: OperationReport,
+    *,
+    cluster_id: str,
+    plan: Any,
+) -> OperationReport:
+    """Report denied Lens monitoring operations as waiting for the RBAC script.
+
+    A Lens-executed operation whose missing rules are all namespace-scoped and
+    covered by the generated per-namespace Role is grantable by the administrator
+    (``lens-namespace.rbac`` or ``monitoring.rbac``). Moving it out of
+    ``blocked`` makes permission-check actionable instead of claiming readiness
+    and then failing with a runtime 403.
+    """
+    grantable = _monitoring_rbac_grantable_namespaces(cluster_id, plan)
+    lens_namespace = str(getattr(plan, "lens_namespace", "") or "")
+    moved: list[dict[str, Any]] = []
+    synthetic: set[str] = set()
+    for entry in report.blocked_operations:
+        operation_id = str(entry.get("id") or "")
+        if not operation_id.startswith("monitoring.") or entry.get("executor") != "lens":
+            continue
+        missing = entry.get("missing") or []
+        if not isinstance(missing, Sequence) or not missing:
+            continue
+        namespaces: set[str] = set()
+        grantable_entry = True
+        for rule in missing:
+            if not isinstance(rule, Mapping) or rule.get("scope") != "namespace":
+                grantable_entry = False
+                break
+            namespace = str(rule.get("namespace") or "")
+            if not namespace or namespace not in grantable:
+                grantable_entry = False
+                break
+            namespaces.add(namespace)
+        if not grantable_entry:
+            continue
+        moved.append(entry)
+        if any(namespace != lens_namespace for namespace in namespaces):
+            synthetic.add(MONITORING_RBAC_OPERATION_ID)
+        if lens_namespace in namespaces:
+            synthetic.add(LENS_NAMESPACE_RBAC_OPERATION_ID)
+    if not moved:
+        return report
+    moved_ids = {str(entry.get("id") or "") for entry in moved}
+    blocked = [entry for entry in report.blocked_operations if str(entry.get("id") or "") not in moved_ids]
+    report = report.model_copy(
+        update={
+            "blocked_operations": blocked,
+            "lens_operations": [*report.lens_operations, *moved],
+            "status": "admin_required" if not blocked else "blocked",
+            "sufficient": False,
+        }
+    )
+    return _with_rbac_admin_required(report, sorted(synthetic))
+
+
+async def _reclassify_lens_namespace_rbac(
+    report: OperationReport,
+    *,
+    cluster: registry.Cluster,
+    state: Any,
+    operations: Sequence[Any],
+) -> OperationReport:
+    """Add ``lens-namespace.rbac`` when the per-cluster Lens Role is missing.
+
+    Permission-check, remediation, verify and execution all consume this report,
+    so a stale Role left by another cluster (different hf-token/marker
+    resourceNames) is surfaced as the same RBAC-only administrator operation.
+    """
+    lens_namespace = state.plan.lens_namespace
+    if not lens_namespace:
+        return report
+    if not report.admin_operations and not report.blocked_operations:
+        # Nothing else needs an administrator; missing detection-only reads do
+        # not by themselves make this an administrator operation.
+        return report
+    marker_name = f"lens-admin-handoff-{plan_hash16(state.plan)}"
+    marker_in_lens_namespace = state.plan.handoff.namespace == lens_namespace
+    admin_ids = [
+        str(entry.get("id") or "")
+        for entry in report.admin_operations
+        if str(entry.get("id") or "") not in _SYNTHETIC_RBAC_OPERATION_IDS
+    ]
+    checks = _lens_namespace_operator_checks(
+        operations,
+        lens_namespace,
+        admin_ids,
+        marker_name=marker_name if marker_in_lens_namespace else None,
+        plan=state.plan,
+    )
+    if not checks:
+        return report
+    try:
+        allowed = await check_namespace_operator_permissions(
+            cluster.id,
+            lens_namespace,
+            checks,
+            timeout_seconds=10.0,
+        )
+    except Exception:  # noqa: BLE001 - an unreadable SSAR must keep the admin step
+        allowed = False
+    if allowed:
+        return report
+    return _with_rbac_admin_required(report, (LENS_NAMESPACE_RBAC_OPERATION_ID,))
 
 
 def _component_group_last_operation_id(operations: Sequence[Any], component_key: str) -> str | None:
@@ -1282,6 +1456,13 @@ async def _evaluate_plan_operations(
         )
         report = _apply_component_states(plan_operations, report, component_states)
         report = await _reclassify_admin_granted_secret_operations(cluster, state, report)
+        report = _reclassify_monitoring_rbac_operations(report, cluster_id=cluster.id, plan=state.plan)
+        report = await _reclassify_lens_namespace_rbac(
+            report,
+            cluster=cluster,
+            state=state,
+            operations=plan_operations,
+        )
     except EgressBlockedError as error:
         raise _egress_blocked(error) from None
     except CapabilityCheckUnavailable as error:
@@ -1315,6 +1496,10 @@ async def _plan_evaluation(
     force: bool,
 ) -> tuple[list[Any], list[Any], OperationReport, dict[str, dict[str, Any]]]:
     """All plan operations, the detection-filtered operations, report and states."""
+    # Detection runs before the catalog so operations that depend on persisted
+    # detection metadata (monitoring dashboard placement) declare checks in the
+    # namespace they actually write to.
+    states = await _plan_component_states(cluster, state, force=force)
     try:
         operations = build_operations(
             state.plan,
@@ -1335,7 +1520,6 @@ async def _plan_evaluation(
             code="operation_invalid",
             title="Operation catalog is invalid",
         ) from error
-    states = await _plan_component_states(cluster, state, force=force)
     filtered, report = await _evaluate_plan_operations(
         cluster,
         state,
@@ -1609,7 +1793,7 @@ def _remaining_admin_operations(marker: dict[str, Any], admin_ids: list[str]) ->
 def _marker_read_role_name(cluster_id: str, plan: Any) -> str:
     """The Role that grants the edit identity read on this plan's marker."""
     if plan.handoff.namespace == plan.lens_namespace:
-        return LENS_NAMESPACE_OPERATOR_ROLE_NAME
+        return lens_namespace_operator_role_name(cluster_id)
     return marker_reader_role_name(cluster_id)
 
 
@@ -1633,6 +1817,35 @@ def _unconfirmed_marker_message(
         "The completion marker could not be read with the edit kubeconfig. Run the latest Orchestration administrator "
         "script for this plan, then click Re-check."
     )
+
+
+async def _resolve_marker_prometheus_endpoint(
+    cluster: registry.Cluster,
+    plan: ProvisioningPlan,
+    settings: Mapping[str, Any],
+    marker_monitoring: Mapping[str, Any],
+) -> Any | None:
+    """Resolve a marker-reported ClusterIP Prometheus through the existing port-forward path."""
+    from llm_d_lens.monitoring.prometheus import resolve_prometheus_endpoint  # noqa: PLC0415
+
+    service_ref = marker_monitoring.get("prometheusService")
+    namespace = ""
+    if isinstance(service_ref, Mapping):
+        namespace = str(service_ref.get("namespace") or "")
+    namespace = namespace or str(settings.get("monitoring_namespace") or plan.monitoring.namespace or "")
+    if not namespace:
+        return None
+    try:
+        return await resolve_prometheus_endpoint(
+            cluster.id,
+            namespace=namespace,
+            allow_port_forward=True,
+            use_cache=False,
+            skip_direct_url=True,
+        )
+    except Exception:  # noqa: BLE001 - verify reports an actionable warning instead of failing
+        logger.debug("Could not resolve the marker Prometheus endpoint for %s", cluster.id, exc_info=True)
+        return None
 
 
 def _admin_handoff_warnings(
@@ -1858,32 +2071,42 @@ def _with_pool_admin_required(report: OperationReport, pool_pending: bool) -> Op
     )
 
 
-def _with_lens_rbac_admin_required(report: OperationReport) -> OperationReport:
-    """Add the synthetic RBAC-only admin step when nothing else carries it."""
-    if any(entry.get("id") == LENS_NAMESPACE_RBAC_OPERATION_ID for entry in report.admin_operations):
+def _with_rbac_admin_required(
+    report: OperationReport,
+    operation_ids: Iterable[str],
+) -> OperationReport:
+    """Add the missing synthetic RBAC-only admin steps."""
+    existing = {str(entry.get("id") or "") for entry in report.admin_operations}
+    additions = [
+        {
+            "id": operation_id,
+            "executor": "admin",
+            "title": _SYNTHETIC_RBAC_TITLES.get(operation_id, "Grant Lens namespace permissions"),
+            "missing": [],
+        }
+        for operation_id in operation_ids
+        if operation_id not in existing
+    ]
+    if not additions:
         return report
     return report.model_copy(
         update={
-            "admin_operations": [
-                *report.admin_operations,
-                {
-                    "id": LENS_NAMESPACE_RBAC_OPERATION_ID,
-                    "executor": "admin",
-                    "title": "Grant Lens namespace permissions",
-                    "missing": [],
-                },
-            ],
-            "status": "admin_required",
+            "admin_operations": [*report.admin_operations, *additions],
+            "status": "admin_required" if report.status != "blocked" else "blocked",
             "sufficient": False,
         }
     )
 
 
-def _split_lens_rbac_admin(admin_ids: Sequence[str]) -> tuple[list[str], bool]:
-    """Separate the synthetic RBAC-only admin operation from real ones."""
-    return [operation_id for operation_id in admin_ids if operation_id != LENS_NAMESPACE_RBAC_OPERATION_ID], (
-        LENS_NAMESPACE_RBAC_OPERATION_ID in admin_ids
-    )
+def _with_lens_rbac_admin_required(report: OperationReport) -> OperationReport:
+    """Add the synthetic Lens-namespace RBAC-only admin step when nothing else carries it."""
+    return _with_rbac_admin_required(report, (LENS_NAMESPACE_RBAC_OPERATION_ID,))
+
+
+def _split_synthetic_rbac_admin(admin_ids: Sequence[str]) -> tuple[list[str], set[str]]:
+    """Separate synthetic RBAC-only admin operations from real ones."""
+    synthetic = {operation_id for operation_id in admin_ids if operation_id in _SYNTHETIC_RBAC_OPERATION_IDS}
+    return [operation_id for operation_id in admin_ids if operation_id not in _SYNTHETIC_RBAC_OPERATION_IDS], synthetic
 
 
 def _preview_handoff_monitoring(
@@ -2031,12 +2254,21 @@ async def verify_admin_handoff(cluster_id: str, request: Request) -> AdminHandof
     ) = await _admin_handoff_state(cluster, state)
     marker_role = _marker_read_role_name(cluster.id, state.plan)
     real_admin_ids, pool_admin = _split_pool_admin(admin_ids)
+    real_admin_ids, synthetic_admin_ids = _split_synthetic_rbac_admin(real_admin_ids)
     marker_operations = set(marker.get("operations") or [])
-    marker_rbac_admin = LENS_NAMESPACE_RBAC_OPERATION_ID in marker_operations and bool(marker.get("verified"))
+    marker_synthetic_ids = (
+        sorted(
+            operation_id
+            for operation_id in set(synthetic_admin_ids) | _SYNTHETIC_RBAC_OPERATION_IDS
+            if operation_id in marker_operations
+        )
+        if marker.get("verified")
+        else []
+    )
     if (
         not real_admin_ids
         and not pool_admin
-        and not marker_rbac_admin
+        and not marker_synthetic_ids
         and not (marker.get("verified") and marker_operations)
     ):
         raise ClusterOverviewError(
@@ -2070,7 +2302,7 @@ async def verify_admin_handoff(cluster_id: str, request: Request) -> AdminHandof
         dict.fromkeys(
             [
                 *real_admin_ids,
-                *([LENS_NAMESPACE_RBAC_OPERATION_ID] if marker_rbac_admin else []),
+                *marker_synthetic_ids,
                 *(op.id for op in operations if op.id in marker_operations and _is_promotable_to_admin(op)),
             ]
         )
@@ -2160,8 +2392,22 @@ async def verify_admin_handoff(cluster_id: str, request: Request) -> AdminHandof
             grafana_node_port=(marker_mon or {}).get("grafanaNodePort"),
             host=(marker_mon or {}).get("monitoringHost"),
         )
-        settings = registry.get_cluster_monitoring_settings(cluster.id) or {}
+        from llm_d_lens.monitoring.prometheus import reconcile_monitoring_nodeport_host  # noqa: PLC0415
+
+        settings = (
+            await reconcile_monitoring_nodeport_host(cluster.id, state.plan)
+            or registry.get_cluster_monitoring_settings(cluster.id)
+            or {}
+        )
         prom_url = settings.get("prometheus_url")
+        prometheus_service = (marker_mon or {}).get("prometheusService")
+        grafana_service = (marker_mon or {}).get("grafanaService")
+        if prometheus_service or grafana_service:
+            registry.persist_monitoring_service_references(
+                cluster.id,
+                prometheus=prometheus_service,
+                grafana=grafana_service,
+            )
         if prom_url:
             from llm_d_lens.monitoring.prometheus import check_prometheus_health  # noqa: PLC0415
 
@@ -2172,6 +2418,8 @@ async def verify_admin_handoff(cluster_id: str, request: Request) -> AdminHandof
                 "prometheusNodePort": settings.get("prometheus_node_port"),
                 "grafanaNodePort": settings.get("grafana_node_port"),
                 "host": settings.get("monitoring_host"),
+                **({"prometheusService": prometheus_service} if prometheus_service else {}),
+                **({"grafanaService": grafana_service} if grafana_service else {}),
                 "checked": True,
                 "healthy": healthy,
             }
@@ -2180,20 +2428,57 @@ async def verify_admin_handoff(cluster_id: str, request: Request) -> AdminHandof
                     f"Prometheus at {prom_url} is not reachable yet; "
                     "verify NodePort/firewall connectivity and click Re-check before Complete."
                 )
-        elif "monitoring.stack" in admin_ids:
-            warnings.append(
-                "No Prometheus NodePort was reported in the completion marker; "
-                "verify Prometheus exposure or configure monitoring endpoints."
+        else:
+            endpoint = await _resolve_marker_prometheus_endpoint(
+                cluster,
+                state.plan,
+                settings,
+                marker_mon or {},
             )
-            monitoring_payload = {
-                "prometheusUrl": None,
-                "grafanaUrl": settings.get("grafana_url"),
-                "prometheusNodePort": settings.get("prometheus_node_port"),
-                "grafanaNodePort": settings.get("grafana_node_port"),
-                "host": settings.get("monitoring_host"),
-                "checked": False,
-                "healthy": False,
-            }
+            if endpoint is not None:
+                from llm_d_lens.monitoring.prometheus import check_prometheus_health  # noqa: PLC0415
+
+                healthy = await check_prometheus_health(endpoint, timeout=3.0)
+                monitoring_payload = {
+                    "prometheusUrl": None if endpoint.source == "port_forward" else endpoint.base_url,
+                    "grafanaUrl": settings.get("grafana_url"),
+                    "prometheusNodePort": settings.get("prometheus_node_port"),
+                    "grafanaNodePort": settings.get("grafana_node_port"),
+                    "host": settings.get("monitoring_host"),
+                    **({"prometheusService": prometheus_service} if prometheus_service else {}),
+                    **({"grafanaService": grafana_service} if grafana_service else {}),
+                    "prometheusSource": endpoint.source,
+                    "checked": True,
+                    "healthy": healthy,
+                }
+                if not healthy:
+                    target = (
+                        f"ClusterIP Service {prometheus_service.get('namespace')}/{prometheus_service.get('service')}"
+                        if isinstance(prometheus_service, Mapping)
+                        else "the discovered Prometheus Service"
+                    )
+                    warnings.append(
+                        f"Prometheus {target} is not reachable through Lens yet; "
+                        "verify Pod access and click Re-check before Complete."
+                    )
+            elif "monitoring.stack" in admin_ids:
+                monitoring_payload = {
+                    "prometheusUrl": None,
+                    "grafanaUrl": settings.get("grafana_url"),
+                    "prometheusNodePort": settings.get("prometheus_node_port"),
+                    "grafanaNodePort": settings.get("grafana_node_port"),
+                    "host": settings.get("monitoring_host"),
+                    **({"prometheusService": prometheus_service} if prometheus_service else {}),
+                    **({"grafanaService": grafana_service} if grafana_service else {}),
+                    "checked": False,
+                    "healthy": False,
+                }
+                namespace = str(state.plan.monitoring.namespace or "")
+                warnings.append(
+                    "No usable Prometheus endpoint was reported in the completion marker. "
+                    f"Lens could not discover a Prometheus Service in '{namespace}' and no NodePort "
+                    "was reported; grant Lens access to that namespace or configure monitoring endpoints."
+                )
 
     pool_verified: bool | None = None
     try:
@@ -2409,7 +2694,7 @@ async def generate_cluster_permission_remediation(
         or statuses.get(operation_id) not in _SATISFIED_OPERATION_STATUSES
     ]
     admin_ids, _pool_admin = _split_pool_admin(effective_admin_ids)
-    admin_ids, lens_rbac_admin = _split_lens_rbac_admin(admin_ids)
+    admin_ids, synthetic_rbac_ids = _split_synthetic_rbac_admin(admin_ids)
     params = inspect.signature(render_admin_operations_script).parameters
     accepts_var_kw = any(param.kind == inspect.Parameter.VAR_KEYWORD for param in params.values())
     pool_script: str | None = None
@@ -2424,14 +2709,6 @@ async def generate_cluster_permission_remediation(
             pool_script = (pool_status.get("adminScript") or {}).get("script")
         except Exception as error:  # noqa: BLE001 - pool state must not block the rest of the script
             logger.warning("Could not render the deployment pool script for %s: %s", cluster.id, error)
-    if not admin_ids and not pool_script and not lens_rbac_admin:
-        raise ClusterOverviewError(
-            "This plan has no Orchestration administrator operations",
-            status_code=409,
-            code="admin_operations_not_required",
-            title="No Orchestration administrator operations are required",
-            extra={"status": report.status},
-        )
     warnings = []
     if report.blocked_operations:
         warnings.append(
@@ -2454,8 +2731,6 @@ async def generate_cluster_permission_remediation(
     }
     if pool_script:
         remediation_kwargs["pool_script"] = pool_script
-    if lens_rbac_admin and ("synthetic_done_operation_ids" in params or accepts_var_kw):
-        remediation_kwargs["synthetic_done_operation_ids"] = (LENS_NAMESPACE_RBAC_OPERATION_ID,)
     if completed_ids and ("completed_operation_ids" in params or accepts_var_kw):
         remediation_kwargs["completed_operation_ids"] = completed_ids
     if state.plan.storage.kind != "none":
@@ -2498,7 +2773,9 @@ async def generate_cluster_permission_remediation(
         marker_name=marker_name if marker_in_lens_namespace else None,
         plan=state.plan,
     )
-    if lens_operator_checks and ("lens_rbac_namespace" in params or accepts_var_kw):
+    grant_work_required = bool(admin_ids or synthetic_rbac_ids or report.blocked_operations)
+    lens_rbac_required = LENS_NAMESPACE_RBAC_OPERATION_ID in synthetic_rbac_ids
+    if lens_operator_checks and lens_rbac_required and ("lens_rbac_namespace" in params or accepts_var_kw):
         try:
             lens_allowed = await check_namespace_operator_permissions(
                 cluster.id,
@@ -2509,6 +2786,10 @@ async def generate_cluster_permission_remediation(
         except Exception:  # noqa: BLE001 - an unreadable SSAR must not omit needed grants
             lens_allowed = False
         if not lens_allowed:
+            # Re-render even when permission-check did not list this synthetic
+            # op: an existing lens-namespace-operator may come from another
+            # cluster and carry that cluster's hf-token-<id>/marker resourceNames.
+            synthetic_rbac_ids.add(LENS_NAMESPACE_RBAC_OPERATION_ID)
             try:
                 lens_subject = await detect_kubeconfig_subject(cluster.id)
             except Exception:  # noqa: BLE001 - keep the Role, warn about binding
@@ -2525,8 +2806,60 @@ async def generate_cluster_permission_remediation(
                 remediation_kwargs["lens_rbac_subject"] = lens_subject
             if "lens_rbac_checks" in params or accepts_var_kw:
                 remediation_kwargs["lens_rbac_checks"] = lens_operator_checks
+            if "lens_rbac_role_name" in params or accepts_var_kw:
+                remediation_kwargs["lens_rbac_role_name"] = lens_namespace_operator_role_name(cluster.id)
             if marker_in_lens_namespace and ("lens_rbac_marker_name" in params or accepts_var_kw):
                 remediation_kwargs["lens_rbac_marker_name"] = marker_name
+    monitoring_operator_checks = _monitoring_operator_checks(operations, lens_namespace, admin_ids)
+    if monitoring_operator_checks and grant_work_required and ("monitoring_rbac_grants" in params or accepts_var_kw):
+        from llm_d_lens.cluster.remediation import monitoring_operator_role_name  # noqa: PLC0415
+
+        monitoring_grants: list[dict[str, Any]] = []
+        for rbac_namespace, rbac_checks in sorted(monitoring_operator_checks.items()):
+            try:
+                allowed = await check_namespace_operator_permissions(
+                    cluster.id,
+                    rbac_namespace,
+                    rbac_checks,
+                    timeout_seconds=10.0,
+                )
+            except Exception:  # noqa: BLE001 - an unreadable SSAR must not omit needed grants
+                allowed = False
+            if allowed:
+                continue
+            monitoring_grants.append(
+                {
+                    "namespace": rbac_namespace,
+                    "checks": rbac_checks,
+                    "role_name": monitoring_operator_role_name(cluster.id),
+                }
+            )
+        if monitoring_grants:
+            synthetic_rbac_ids.add(MONITORING_RBAC_OPERATION_ID)
+            try:
+                monitoring_subject = await detect_kubeconfig_subject(cluster.id)
+            except Exception:  # noqa: BLE001 - keep the Role, warn about binding
+                monitoring_subject = {
+                    "kind": "unknown",
+                    "name": None,
+                    "namespace": None,
+                    "subject": None,
+                    "source": "none",
+                    "overrideRequired": True,
+                }
+            for grant in monitoring_grants:
+                grant["subject"] = monitoring_subject
+            remediation_kwargs["monitoring_rbac_grants"] = monitoring_grants
+    if synthetic_rbac_ids and ("synthetic_done_operation_ids" in params or accepts_var_kw):
+        remediation_kwargs["synthetic_done_operation_ids"] = tuple(sorted(synthetic_rbac_ids))
+    if not admin_ids and not pool_script and not synthetic_rbac_ids:
+        raise ClusterOverviewError(
+            "This plan has no Orchestration administrator operations",
+            status_code=409,
+            code="admin_operations_not_required",
+            title="No Orchestration administrator operations are required",
+            extra={"status": report.status},
+        )
     if marker_namespace and not marker_in_lens_namespace:
         # The marker may live in a namespace the edit identity cannot read (for
         # example a kubeconfig namespace managed by another team). The script
@@ -2744,8 +3077,8 @@ def _ca_fingerprint(cluster: dict[str, Any], *, base_dir: Path | None = None) ->
 async def _probe_candidate_target(runner: Any) -> tuple[str | None, bool]:
     version = await runner.run(["kubectl", "version", "-o", "json"], timeout=15)
     if version.returncode != 0:
-        message = (version.stderr or version.stdout or "").lower()
-        code = "kubeconfig_unauthorized" if "unauthorized" in message else "kubeconfig_unreachable"
+        message = version.stderr or version.stdout or ""
+        code = "kubeconfig_unauthorized" if command_output_is_unauthorized(message) else "kubeconfig_unreachable"
         raise ClusterOverviewError(
             "Unable to reach the Kubernetes API with this kubeconfig",
             status_code=401 if code == "kubeconfig_unauthorized" else 502,
@@ -3509,6 +3842,12 @@ async def complete_cluster_execution(
         await execution.persist_marker_gateway_port(cluster.id, state.plan, state.plan_hash)
     except Exception as error:  # noqa: BLE001 - marker persistence must not fail completion
         logger.warning("Gateway port persistence before completion failed for %s: %s", cluster.id, error)
+    try:
+        from llm_d_lens.monitoring.prometheus import reconcile_monitoring_nodeport_host  # noqa: PLC0415
+
+        await reconcile_monitoring_nodeport_host(cluster.id, state.plan)
+    except Exception as error:  # noqa: BLE001 - URL reconciliation must not fail completion
+        logger.warning("Monitoring NodePort host reconciliation failed before completion for %s: %s", cluster.id, error)
     for operation in operations:
         if operation.executor != "lens" or recorded.get(operation.id) == "lens_done":
             continue
@@ -3559,6 +3898,29 @@ async def complete_cluster_execution(
                     "The execution token is missing, expired or no longer owns the run",
                 )
             )
+    try:
+        from llm_d_lens.monitoring.prometheus import (
+            invalidate_prometheus_endpoint_cache,  # noqa: PLC0415
+            reconcile_monitoring_nodeport_host,  # noqa: PLC0415
+        )
+
+        # Executing ``monitoring.verify`` persists the discovered endpoint host
+        # (often the first node IP). Reconcile once more after the run, now
+        # that the NodePorts are persisted, so the cluster record keeps a host
+        # that actually answers instead of an unreachable first node. Reload
+        # the plan: the request-start copy still carries the pre-execution
+        # monitoring host/autoDiscovered fields.
+        invalidate_prometheus_endpoint_cache(cluster.id)
+        post_plan = state.plan
+        try:
+            post_state = _guard().load_plan(cluster.id)
+        except Exception:  # noqa: BLE001 - fall back to the request-start plan
+            post_state = None
+        if post_state is not None and getattr(post_state, "plan", None) is not None:
+            post_plan = post_state.plan
+        await reconcile_monitoring_nodeport_host(cluster.id, post_plan)
+    except Exception as error:  # noqa: BLE001 - URL reconciliation must not fail completion
+        logger.warning("Monitoring NodePort host reconciliation after execution failed for %s: %s", cluster.id, error)
     if not execution.finalize(cluster.id, execution_token, plan_hash=state.plan_hash):
         raise _guard_problem(
             guard_module.GuardError(

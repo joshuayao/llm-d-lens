@@ -966,7 +966,7 @@ test('PermissionHandoffPanel renders monitoring endpoints badge, URLs, and hando
                     healthy: false,
                 },
                 warnings: [
-                    'No Prometheus NodePort was reported in the completion marker; verify Prometheus exposure or configure monitoring endpoints.',
+                    "No usable Prometheus endpoint was reported in the completion marker. Lens could not discover a Prometheus Service in 'monitoring' and no NodePort was reported; grant Lens access to that namespace or configure monitoring endpoints.",
                 ],
             }}
             hasToken
@@ -976,7 +976,33 @@ test('PermissionHandoffPanel renders monitoring endpoints badge, URLs, and hando
     assert.match(uncheckedUnhealthyHtml, /Monitoring endpoints/);
     assert.match(uncheckedUnhealthyHtml, />Unreachable</);
     assert.match(uncheckedUnhealthyHtml, /Not reported/);
-    assert.match(uncheckedUnhealthyHtml, /No Prometheus NodePort was reported/);
+    assert.match(uncheckedUnhealthyHtml, /No usable Prometheus endpoint was reported/);
+
+    const clusterIpHtml = renderToStaticMarkup(
+        <PermissionHandoffPanel
+            report={REPORT}
+            handoff={{
+                status: 'complete',
+                adminOperations: ['gateway.namespace', 'gateway.manifests'],
+                remainingOperations: [],
+                marker: { ...REPORT.marker, status: 'complete', verified: true },
+                monitoring: {
+                    prometheusService: {
+                        namespace: 'monitoring',
+                        service: 'monitoring-kube-prometheus-prometheus',
+                        port: 9090,
+                    },
+                    grafanaUrl: 'http://10.0.0.5:30300',
+                    checked: true,
+                    healthy: true,
+                },
+                warnings: [],
+            }}
+            hasToken
+            onRecheck={() => {}}
+        />,
+    );
+    assert.match(clusterIpHtml, /Service monitoring\/monitoring-kube-prometheus-prometheus:9090 \(port-forward\)/);
 
     for (const nonCompleteStatus of ['missing', 'partial']) {
         const suppressedWarningsHtml = renderToStaticMarkup(

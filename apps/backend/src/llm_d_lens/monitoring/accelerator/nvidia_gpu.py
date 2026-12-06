@@ -38,7 +38,12 @@ from .models import (
     GpuAccess,
     PreflightCheck,
 )
-from .registry import AcceleratorCleanupSpec, register
+from .registry import (
+    AcceleratorCleanupSpec,
+    AcceleratorMonitorSpec,
+    accelerator_monitor_name,
+    register,
+)
 
 _CHART_REPO = "https://nvidia.github.io/dcgm-exporter/helm-charts"
 _CHART_NAME = "dcgm-exporter"
@@ -496,7 +501,20 @@ class NvidiaGpuProvider:
 
         from .dcgm_dashboard import dashboard_manifest
 
-        placement = grafana_dashboard_placement(cluster_id, default_namespace=monitoring_namespace)
+        lens_namespace: str | None = None
+        if cluster_id:
+            try:
+                from llm_d_lens.cluster.registry import get_cluster  # noqa: PLC0415
+
+                cluster = get_cluster(cluster_id)
+                lens_namespace = getattr(cluster, "lens_namespace", None) if cluster is not None else None
+            except Exception:  # noqa: BLE001 - detection/dashboard placement must not fail the install
+                lens_namespace = None
+        placement = grafana_dashboard_placement(
+            cluster_id,
+            default_namespace=monitoring_namespace,
+            lens_namespace=lens_namespace,
+        )
         manifest = dashboard_manifest(monitoring_namespace, placement=placement, cluster_id=cluster_id)
         if manifest is None:
             return
@@ -560,6 +578,15 @@ class NvidiaGpuProvider:
             display_name="NVIDIA GPU",
             release_name=_RELEASE_NAME,
             namespace=k8s.validate_namespace(namespace or _DEFAULT_NAMESPACE),
+        )
+
+    def monitor_spec(self, cluster_id: str | None = None) -> AcceleratorMonitorSpec:
+        return AcceleratorMonitorSpec(
+            provider_id="nvidia_gpu",
+            monitor_name=accelerator_monitor_name("nvidia_gpu", cluster_id),
+            service_name_pattern="dcgm-exporter",
+            metrics_port_names=("metrics",),
+            metrics_port_numbers=(9400,),
         )
 
     @staticmethod

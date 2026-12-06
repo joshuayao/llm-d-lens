@@ -6,6 +6,7 @@ import base64
 import importlib
 import json
 from datetime import UTC, datetime
+from unittest.mock import AsyncMock
 
 import pytest
 from fastapi.testclient import TestClient
@@ -268,6 +269,20 @@ def test_complete_requires_every_non_lens_operation_and_finalizes_atomically(mon
         return True
 
     monkeypatch.setattr("llm_d_lens.monitoring.prometheus.check_prometheus_health", _healthy)
+    events: list[str] = []
+
+    original_execute_lens = execution.execute_lens_operation
+
+    async def _lens(*args, **kwargs):
+        events.append("lens")
+        return await original_execute_lens(*args, **kwargs)
+
+    async def _reconcile(*_args, **_kwargs):
+        events.append("reconcile")
+        return
+
+    monkeypatch.setattr(execution, "execute_lens_operation", _lens)
+    monkeypatch.setattr("llm_d_lens.monitoring.prometheus.reconcile_monitoring_nodeport_host", _reconcile)
     cluster = _cluster("complete-cluster")
     with TestClient(app) as client:
         stored = _store_plan(
@@ -327,6 +342,11 @@ def test_complete_requires_every_non_lens_operation_and_finalizes_atomically(mon
     assert execution.state(cluster.id)["token"] is None
     assert execution.is_completed(cluster.id, stored["planHash"]) is True
     assert registry.get_cluster(cluster.id).draft is False
+    # Reconcile runs before the lens operations and once more after they
+    # persist the discovered NodePort host, so the record keeps a reachable
+    # host instead of the first (possibly unreachable) node IP.
+    assert events.count("reconcile") >= 2
+    assert events[-1] == "reconcile"
     recorded = execution.operations(cluster.id)
     assert all(recorded[operation.id] == "user_done" for operation in non_lens)
     assert all(recorded[operation.id] == "lens_done" for operation in lens)
@@ -2508,6 +2528,89 @@ def test_execute_lens_monitoring_verify_discovers_nodeports_and_checks_health(mo
     assert settings["prometheus_url"] == "http://10.0.0.22:30901"
     assert settings["grafana_url"] == "http://10.0.0.22:30301"
     # plan_hash remains invariant across runtime endpoint discovery.
+    assert _stored_state(cluster.id).plan_hash == original_hash
+
+
+def test_execute_lens_monitoring_verify_resolves_clusterip_prometheus_via_port_forward(monkeypatch):
+    import asyncio
+
+    from llm_d_lens.monitoring import prometheus as prom_mod
+
+    monkeypatch.setattr(execution, "execute_lens_operation", _ORIGINAL_EXECUTE_LENS_OPERATION)
+
+    cluster = registry.create_cluster(
+        "mon-verify-clusterip",
+        "",
+        "apiVersion: v1\nkind: Config\nclusters:\n- name: c\n  cluster:\n    server: https://10.0.0.98:6443\n",
+        draft=True,
+    )
+    state = _store_plan_state(
+        cluster,
+        monitoring={"mode": "managed", "namespace": "monitoring"},
+    )
+    verify_op = _custom_operation("monitoring.verify", apply=OperationApply(kind="lens", namespace="monitoring"))
+    verify_op = verify_op.__class__(**{**verify_op.__dict__, "executor": "lens", "lens_action": "monitoring-verify"})
+
+    class _ClusterIPRunner:
+        async def run(self, argv, *, input=None, timeout=None, **_kwargs):  # noqa: A002
+            cmd = [str(x) for x in argv]
+            if cmd[:3] == ["kubectl", "get", "svc"]:
+                return CommandResult(
+                    tuple(cmd),
+                    0,
+                    json.dumps(
+                        {
+                            "items": [
+                                {
+                                    "metadata": {"name": "monitoring-kube-prometheus-prometheus"},
+                                    "spec": {
+                                        "clusterIP": "10.96.0.20",
+                                        "ports": [{"name": "web", "port": 9090}],
+                                    },
+                                }
+                            ]
+                        }
+                    ),
+                    "",
+                )
+            if cmd[:3] == ["kubectl", "get", "nodes"]:
+                return CommandResult(tuple(cmd), 0, json.dumps({"items": []}), "")
+            return CommandResult(tuple(cmd), 1, "", "unexpected")
+
+    resolve_calls: list[dict] = []
+    health_targets: list[object] = []
+
+    async def fake_resolve(_cluster_id, **kwargs):
+        resolve_calls.append(kwargs)
+        return prom_mod.PrometheusEndpoint(
+            base_url="http://127.0.0.1:49123",
+            source="port_forward",
+            namespace="monitoring",
+            local_port=49123,
+        )
+
+    async def healthy(target, **_kwargs):
+        health_targets.append(target)
+        return True
+
+    monkeypatch.setattr(prom_mod, "resolve_prometheus_endpoint", fake_resolve)
+    monkeypatch.setattr(prom_mod, "check_prometheus_health", healthy)
+
+    original_hash = state.plan_hash
+    asyncio.run(execution.execute_lens_operation(cluster.id, state.plan, verify_op, runner=_ClusterIPRunner()))
+
+    assert len(resolve_calls) == 1
+    resolve_call = resolve_calls[0]
+    assert resolve_call["namespace"] == "monitoring"
+    assert resolve_call["allow_port_forward"] is True
+    assert resolve_call["use_cache"] is False
+    assert resolve_call["skip_direct_url"] is True
+    assert callable(resolve_call["kubectl_fn"])
+    assert isinstance(health_targets[0], prom_mod.PrometheusEndpoint)
+    assert health_targets[0].local_port == 49123
+    # A loopback port-forward URL must never be persisted as the Prometheus endpoint.
+    settings = registry.get_cluster_monitoring_settings(cluster.id)
+    assert not (settings or {}).get("prometheus_url")
     assert _stored_state(cluster.id).plan_hash == original_hash
 
 
@@ -5236,6 +5339,56 @@ async def test_gateway_exposure_discovers_and_persists_node_port(monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_gateway_exposure_waits_for_async_service_and_persists_derived_url(monkeypatch):
+    from types import SimpleNamespace
+
+    cluster = _cluster(name="gateway-exposure-async")
+    registry.update_cluster(cluster.id, gateway_port=None, gateway_public_url=None)
+    attempts = 0
+    exposures: list[tuple] = []
+    monkeypatch.setattr(execution, "GATEWAY_SERVICE_DISCOVERY_INTERVAL_SECONDS", 0)
+
+    class FakeGatewayOpsService:
+        async def _gateway_node_port(self, cluster_id, namespace, name, provider):
+            nonlocal attempts
+            attempts += 1
+            # Envoy Gateway creates the data-plane Service asynchronously.
+            return None if attempts < 3 else 30303
+
+        async def _preferred_node_address(self, cluster_id, namespace, name, provider):
+            return "10.112.228.229"
+
+        async def ensure_cluster_exposure(self, cluster_id, provider, namespace, name, port):
+            exposures.append((cluster_id, provider, namespace, name, port))
+
+    monkeypatch.setattr(
+        "llm_d_lens.model_service.gateway_ops.GatewayOpsService",
+        FakeGatewayOpsService,
+    )
+    plan = SimpleNamespace(
+        gateway=SimpleNamespace(
+            port=None,
+            provider="envoy-ai-gateway",
+            namespace="lens-system-test",
+            name="lens-inference-gateway",
+        )
+    )
+    operation = SimpleNamespace(
+        id="gateway.exposure",
+        lens_action="gateway-exposure",
+        apply=SimpleNamespace(wait=()),
+    )
+
+    await _ORIGINAL_EXECUTE_LENS_OPERATION(cluster.id, plan, operation)
+
+    stored = registry.get_cluster(cluster.id)
+    assert attempts == 3
+    assert stored.gateway_port == 30303
+    assert stored.gateway_public_url == "http://10.112.228.229:30303"
+    assert exposures == [(cluster.id, "envoy-ai-gateway", "lens-system-test", "lens-inference-gateway", 30303)]
+
+
+@pytest.mark.asyncio
 async def test_gateway_exposure_succeeds_with_marker_port_when_service_unreadable(monkeypatch):
     from types import SimpleNamespace
 
@@ -6017,3 +6170,71 @@ def test_permission_check_requires_the_ledger_while_verification_trusts_the_mark
     assert permission_statuses == {"gateway.namespace": "pending-admin", "gateway.manifests": "pending-admin"}
     # Verification and completion treat the marker itself as proof.
     assert verify_statuses == {"gateway.namespace": "done-marker", "gateway.manifests": "done-marker"}
+
+
+def test_missing_operation_dependencies_require_ledger_or_detection(monkeypatch):
+    from types import SimpleNamespace
+
+    operation = SimpleNamespace(id="cache.hf-secret", depends_on=("hf-secret.namespace",))
+    dependency = SimpleNamespace(id="hf-secret.namespace", component_key="namespace:lens-system-test")
+    monkeypatch.setattr(guard, "load_plan", lambda _cid: SimpleNamespace(plan=object()))
+    monkeypatch.setattr(
+        "llm_d_lens.cluster.operations.build_operations",
+        lambda *_args, **_kwargs: [dependency],
+    )
+
+    ledger: dict[str, str] = {}
+    detections: dict[str, dict] = {}
+    monkeypatch.setattr(ClusterDao, "get_execution_operations", lambda _self, _cid: ledger)
+    monkeypatch.setattr(ClusterDao, "get_component_detections", lambda _self, _cid: detections)
+
+    assert execution._missing_operation_dependencies("cluster-a", operation) == ["hf-secret.namespace"]
+
+    detections["namespace:lens-system-test"] = {"state": "skipped-existing"}
+    assert execution._missing_operation_dependencies("cluster-a", operation) == []
+
+    detections.clear()
+    ledger["hf-secret.namespace"] = "user_done"
+    assert execution._missing_operation_dependencies("cluster-a", operation) == []
+
+
+@pytest.mark.asyncio
+async def test_execute_user_operation_rejects_unmet_dependencies_with_409(monkeypatch):
+    from types import SimpleNamespace
+
+    operation = SimpleNamespace(
+        id="cache.hf-secret",
+        depends_on=("hf-secret.namespace",),
+        component_key=None,
+        apply=SimpleNamespace(
+            kind="manifests",
+            manifests=(),
+            wait=(),
+            skip_if_driver_ready=None,
+            nfd_coexistence=None,
+        ),
+    )
+    monkeypatch.setattr(
+        execution,
+        "_execute_operation_apply",
+        AsyncMock(
+            side_effect=execution.OperationExecutionError(
+                "operation 'cache.hf-secret' failed",
+                status_code=502,
+                code="operation_failed",
+                operation_id="cache.hf-secret",
+            )
+        ),
+    )
+    monkeypatch.setattr(
+        execution,
+        "_missing_operation_dependencies",
+        lambda _cid, _op: ["hf-secret.namespace"],
+    )
+
+    with pytest.raises(execution.OperationExecutionError) as error:
+        await execution.execute_user_operation("cluster-a", operation, runner=SimpleNamespace())
+
+    assert error.value.status_code == 409
+    assert error.value.code == "operation_dependency_missing"
+    assert "hf-secret.namespace" in error.value.message

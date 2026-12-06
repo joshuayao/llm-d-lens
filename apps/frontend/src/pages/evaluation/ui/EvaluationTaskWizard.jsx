@@ -320,8 +320,12 @@ export function DeploymentPlanReview({
         if (plan) checksRef.current?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
     }, [plan]);
     if (!plan) return null;
+    const preflightUnknown = plan.preflight.status === 'unknown';
+    const preflightLabel = preflightUnknown
+        ? (plan.preflight.modeledConstraints === 'pass' ? 'Pass · unverified constraints' : 'Not fully verified')
+        : plan.preflight.status;
     return <section ref={checksRef} aria-label="Deployment checks" className="space-y-4 border-y border-theme-border py-4 text-theme-text">
-            <div className="flex flex-wrap items-center gap-2"><h2 className="text-sm font-semibold">Deployment checks</h2><Badge tone={plan.preflight.status === 'fail' ? 'danger' : plan.preflight.status === 'pass' ? 'success' : 'warning'}>{plan.preflight.status}</Badge></div>
+            <div className="flex flex-wrap items-center gap-2"><h2 className="text-sm font-semibold">Deployment checks</h2><Badge tone={plan.preflight.status === 'fail' ? 'danger' : plan.preflight.status === 'pass' ? 'success' : 'warning'}>{preflightLabel}</Badge></div>
             {plan.preflight.errors?.map((item, index) => <p key={index} className="text-sm">{item.code}: {item.message || item.field}</p>)}
             {plan.preflight.unmodeled?.map(item => <p key={item} className="text-xs text-theme-muted">{item}</p>)}
             {(plan.preflight.slicePreview || []).map(preview => <SliceDeploymentPreview key={`${preview.caseIndex}-${preview.workload}`} preview={preview} preflight={plan.preflight} />)}

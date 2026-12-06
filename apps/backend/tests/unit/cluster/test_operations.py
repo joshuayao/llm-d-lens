@@ -2367,8 +2367,18 @@ def test_monitoring_operations_managed_mode_stack_exporters_and_verify():
     assert "monitoring.accelerator.nvidia_gpu" in by_id
     assert [op.id for op in operations if op.id.startswith("monitoring.accelerator.")] == [
         "monitoring.accelerator.intel_gpu",
+        "monitoring.accelerator.intel_gpu.monitor",
         "monitoring.accelerator.nvidia_gpu",
+        "monitoring.accelerator.nvidia_gpu.monitor",
     ]
+    nvidia_monitor = by_id["monitoring.accelerator.nvidia_gpu.monitor"]
+    assert nvidia_monitor.namespace == LENS_NAMESPACE
+    assert nvidia_monitor.depends_on == ("monitoring.accelerator.nvidia_gpu",)
+    monitor_checks = {
+        (c.verb, c.api_group, c.resource, c.scope, c.namespace) for c in nvidia_monitor.requirement.checks
+    }
+    assert ("create", "monitoring.coreos.com", "servicemonitors", "namespace", LENS_NAMESPACE) in monitor_checks
+    assert ("patch", "monitoring.coreos.com", "servicemonitors", "namespace", LENS_NAMESPACE) in monitor_checks
     nvidia_checks = {(c.verb, c.api_group, c.resource, c.scope, c.namespace) for c in nvidia_exp.requirement.checks}
     assert ("patch", "", "nodes", "cluster", None) in nvidia_checks
     assert ("get", "apps", "daemonsets", "cluster", None) in nvidia_checks
@@ -2376,19 +2386,71 @@ def test_monitoring_operations_managed_mode_stack_exporters_and_verify():
     assert ("create", "", "configmaps", "namespace", LENS_NAMESPACE) in nvidia_checks
     assert ("create", "monitoring.coreos.com", "servicemonitors", "namespace", nvidia_exp.namespace) in nvidia_checks
 
+    dashboards = by_id["monitoring.dashboards"]
+    dashboard_checks = {
+        (c.verb, c.api_group, c.resource, c.scope, c.namespace, c.name) for c in dashboards.requirement.checks
+    }
+    assert dashboards.namespace == LENS_NAMESPACE
+    assert ("create", "", "configmaps", "namespace", LENS_NAMESPACE, None) in dashboard_checks
+    assert ("patch", "", "configmaps", "namespace", LENS_NAMESPACE, "llm-d-overview") in dashboard_checks
+    assert ("delete", "", "configmaps", "namespace", LENS_NAMESPACE, "llm-d-overview") in dashboard_checks
+
     verify = by_id["monitoring.verify"]
     assert verify.step == "monitoring"
     assert verify.executor == "lens"
     assert verify.lens_action == "monitoring-verify"
     assert verify.apply == OperationApply(kind="lens", namespace=LENS_NAMESPACE)
-    assert verify.requirement.checks == ()
+    verify_checks = {
+        (c.verb, c.api_group, c.resource, c.subresource, c.scope, c.namespace) for c in verify.requirement.checks
+    }
+    assert ("get", "", "services", None, "namespace", LENS_NAMESPACE) in verify_checks
+    assert ("list", "", "pods", None, "namespace", LENS_NAMESPACE) in verify_checks
+    assert ("create", "", "pods", "portforward", "namespace", LENS_NAMESPACE) in verify_checks
     assert verify.depends_on == (
         "monitoring.stack",
         "monitoring.grafana",
         "monitoring.dashboards",
         "monitoring.accelerator.intel_gpu",
+        "monitoring.accelerator.intel_gpu.monitor",
         "monitoring.accelerator.nvidia_gpu",
+        "monitoring.accelerator.nvidia_gpu.monitor",
     )
+
+
+def test_monitoring_monitor_uses_detected_exporter_namespace(monkeypatch):
+    from llm_d_lens.db.dao.cluster import ClusterDao
+
+    plan = _plan(
+        accelerators=[{"vendor": "intel", "mode": "dra"}],
+        monitoring={"mode": "existing", "namespace": "monitoring", "installAcceleratorExporters": True},
+    )
+    monkeypatch.setattr(
+        ClusterDao,
+        "get_component_detections",
+        lambda _self, _cid: {
+            "authoritative": {
+                "exporter:intel_gpu": {"state": "skipped-existing", "namespace": "intel-xpumd"},
+                "monitoring": {
+                    "state": "skipped-existing",
+                    "namespace": "monitoring",
+                    "metadata": {"serviceMonitorLabels": {"release": "monitoring"}},
+                },
+            }
+        },
+    )
+
+    operations = build_operations(plan, cluster_id="abc12345")
+    by_id = _by_id(operations)
+    exporter = by_id["monitoring.accelerator.intel_gpu"]
+    monitor = by_id["monitoring.accelerator.intel_gpu.monitor"]
+
+    assert exporter.namespace == "intel-xpumd"
+    assert monitor.namespace == LENS_NAMESPACE
+    script = monitor.apply.stdin or ""
+    assert "TARGET_NS=intel-xpumd" in script
+    assert '"${TARGET_NS}"' in script
+    assert "REQUIRED_LABELS=release=monitoring" in script
+    assert "SERVICE_PATTERN='xpumd|intel-xpumanager'" in script
 
 
 def test_monitoring_reuses_the_configured_namespace_and_exporters_toggle():
@@ -2413,11 +2475,13 @@ def test_monitoring_reuses_the_configured_namespace_and_exporters_toggle():
     nvidia_exp = by_id_with["monitoring.accelerator.nvidia_gpu"]
     assert nvidia_exp.namespace == LENS_NAMESPACE
     assert nvidia_exp.depends_on == ("monitoring.stack",)
+    assert by_id_with["monitoring.accelerator.nvidia_gpu.monitor"].namespace == LENS_NAMESPACE
     assert by_id_with["monitoring.verify"].depends_on == (
         "monitoring.stack",
         "monitoring.grafana",
         "monitoring.dashboards",
         "monitoring.accelerator.nvidia_gpu",
+        "monitoring.accelerator.nvidia_gpu.monitor",
     )
 
     without_exporters = _plan(
@@ -2438,6 +2502,69 @@ def test_monitoring_reuses_the_configured_namespace_and_exporters_toggle():
         "monitoring.grafana",
         "monitoring.dashboards",
     )
+
+
+@pytest.mark.parametrize(
+    ("dashboard_namespace", "expected_namespace"),
+    [
+        (None, LENS_NAMESPACE),
+        ("ALL", LENS_NAMESPACE),
+        ("monitoring", "monitoring"),
+    ],
+)
+def test_grafana_sidecar_scope_controls_dashboard_namespace_and_checks(
+    monkeypatch,
+    dashboard_namespace,
+    expected_namespace,
+):
+    stored: dict = {"authoritative": {}}
+    if dashboard_namespace is not None:
+        stored["authoritative"]["monitoring.grafana"] = {
+            "state": "skipped-existing",
+            "namespace": "monitoring",
+            "metadata": {
+                "dashboardLabel": "grafana_dashboard",
+                "dashboardLabelValue": "1",
+                "dashboardNamespace": dashboard_namespace,
+            },
+        }
+    monkeypatch.setattr(
+        "llm_d_lens.db.dao.cluster.ClusterDao.get_component_detections",
+        lambda _self, _cid: stored,
+    )
+    plan = _plan(monitoring={"mode": "existing", "namespace": "monitoring"})
+    dashboards = _by_id(build_operations(plan, cluster_id=CLUSTER_ID))["monitoring.dashboards"]
+    assert dashboards.namespace == expected_namespace
+    checks = {(check.verb, check.namespace, check.name) for check in dashboards.requirement.checks}
+    assert ("create", expected_namespace, None) in checks
+    assert ("patch", expected_namespace, "llm-d-overview") in checks
+    if expected_namespace != "monitoring":
+        assert not any(namespace == "monitoring" for _verb, namespace, _name in checks)
+
+
+def test_monitoring_dashboard_checks_scope_named_configmaps_in_a_reused_namespace(monkeypatch):
+    from llm_d_lens.monitoring.service_links import GrafanaDashboardPlacement
+
+    plan = _plan(monitoring={"mode": "existing", "namespace": "monitoring"})
+    monkeypatch.setattr(
+        "llm_d_lens.monitoring.service_links.grafana_dashboard_placement",
+        lambda *_args, **_kwargs: GrafanaDashboardPlacement(
+            namespace="monitoring",
+            label="grafana_dashboard",
+            label_value="1",
+        ),
+    )
+    dashboards = _by_id(build_operations(plan, cluster_id=CLUSTER_ID))["monitoring.dashboards"]
+    checks = {
+        (check.verb, check.api_group, check.resource, check.scope, check.namespace, check.name)
+        for check in dashboards.requirement.checks
+    }
+    assert dashboards.namespace == "monitoring"
+    assert ("create", "", "configmaps", "namespace", "monitoring", None) in checks
+    assert ("get", "", "configmaps", "namespace", "monitoring", "llm-d-overview") in checks
+    assert ("patch", "", "configmaps", "namespace", "monitoring", "llm-d-overview") in checks
+    assert ("delete", "", "configmaps", "namespace", "monitoring", "llm-d-overview") in checks
+    assert not any(name is None and verb in {"get", "patch", "delete"} for verb, _g, _r, _s, _n, name in checks)
 
 
 def test_monitoring_stack_script_ignores_auto_discovered_nodeports():

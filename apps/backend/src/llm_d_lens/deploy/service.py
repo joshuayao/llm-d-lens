@@ -1091,6 +1091,28 @@ class GuideAdapterDeploymentService:
                     "namespace_kept": True,
                     "namespace_pool_released": True,
                 }
+        router_manifest = provider_execution.get("router_rendered_manifest")
+        router_release = provider_execution.get("router_release_name")
+        helm_releases = [router_release] if isinstance(router_release, str) and router_release else []
+        if cleanup.get("cleaned_up", False) and cluster_id and execution.namespace:
+            # Deleting the deployment namespace does not delete the cluster-scoped
+            # Router EPP RBAC. Remove only objects this deployment provably owns.
+            from llm_d_lens.deploy.orphans import cleanup_namespace_cluster_rbac  # noqa: PLC0415
+            from llm_d_lens.infrastructure.kubernetes import scoped_runner  # noqa: PLC0415
+
+            try:
+                cleanup = {
+                    **cleanup,
+                    "cluster_rbac": await cleanup_namespace_cluster_rbac(
+                        scoped_runner(cluster_id),
+                        execution.namespace,
+                        manifest=router_manifest if isinstance(router_manifest, str) else None,
+                        helm_releases=helm_releases,
+                    ),
+                }
+            except Exception as error:  # noqa: BLE001 - cluster RBAC cleanup must not block record deletion
+                logger.debug("Could not clean deployment cluster RBAC for %s", execution.execution_id, exc_info=True)
+                cleanup = {**cleanup, "cluster_rbac": {"deleted": [], "reason": str(error)}}
         if not cleanup.get("cleaned_up", False):
             from llm_d_lens.cluster.service import _is_forbidden_output, _is_unauthorized_output
             from llm_d_lens.deploy.capabilities import DeploymentClusterAuthError, redact_kubectl_error
@@ -1170,6 +1192,7 @@ class GuideAdapterDeploymentService:
                     cluster_id=cluster_id,
                     namespace=execution.namespace,
                     router_rbac=router_rbac,
+                    router_manifest=router_manifest if isinstance(router_manifest, str) else None,
                     storage_volume_id=storage_volume_id,
                 )
                 phase1_completed = handoff.get("phase1Completed") is True

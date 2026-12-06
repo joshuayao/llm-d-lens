@@ -30,6 +30,10 @@ from typing import TYPE_CHECKING, Any, Literal
 import yaml
 from pydantic import BaseModel, ConfigDict, Field
 
+from llm_d_lens.infrastructure.kubernetes import (
+    command_output_is_forbidden,
+    command_output_is_unauthorized,
+)
 from llm_d_lens.infrastructure.process import CommandResult
 
 from .capabilities import (
@@ -67,6 +71,7 @@ __all__ = [
     "storage_operator_check_rules",
     "storage_operator_role_binding_manifest",
     "storage_operator_role_manifest",
+    "storage_operator_role_name",
     "user_secret_awaiting_admin",
     "validate_operation_split",
 ]
@@ -609,6 +614,27 @@ class _StorageOperatorGrant:
 
 
 STORAGE_OPERATOR_ROLE_NAME = "lens-storage-operator"
+_STORAGE_ROLE_SUFFIX_RE = re.compile(r"[^a-z0-9-]+")
+
+
+def storage_operator_role_name(cluster_id: str | None) -> str:
+    """Per-cluster Role/RoleBinding name for storage and model-cache permissions.
+
+    A shared namespace may host volumes from several Lens clusters; a shared
+    ``lens-storage-operator`` Role made one cluster's volume deletion revoke
+    another cluster's permissions. The suffix keeps each cluster's Role (and
+    therefore its cleanup) independent.
+    """
+    raw = str(cluster_id or "").strip().lower()
+    if not raw:
+        return STORAGE_OPERATOR_ROLE_NAME
+    cleaned = _STORAGE_ROLE_SUFFIX_RE.sub("-", raw).strip("-")
+    suffix = cleaned[:8].strip("-")
+    if not suffix:
+        suffix = hashlib.sha256(raw.encode("utf-8")).hexdigest()[:8]
+    return f"{STORAGE_OPERATOR_ROLE_NAME}-{suffix}"
+
+
 #: The fixed Secret model-cache Jobs materialize in their own namespace. Keep
 #: this in sync with ``cluster/capabilities.py::MODEL_CACHE_TOKEN_SECRET``.
 _STORAGE_TOKEN_SECRET = "llm-d-hf-token"  # noqa: S105 - Kubernetes Secret name, not a credential
@@ -959,14 +985,15 @@ async def detect_kubeconfig_subject(
     return _unknown_kubeconfig_subject()
 
 
-def storage_operator_role_manifest(namespace: str) -> dict[str, Any]:
+def storage_operator_role_manifest(namespace: str, *, name: str | None = None) -> dict[str, Any]:
     """Build the per-namespace ``Role/lens-storage-operator`` manifest."""
     validated_ns = _require_dns1123_label(namespace, "namespace")
+    role_name = name or STORAGE_OPERATOR_ROLE_NAME
     return {
         "apiVersion": "rbac.authorization.k8s.io/v1",
         "kind": "Role",
         "metadata": {
-            "name": STORAGE_OPERATOR_ROLE_NAME,
+            "name": role_name,
             "namespace": validated_ns,
             "labels": {"app.kubernetes.io/managed-by": "lens"},
         },
@@ -1032,9 +1059,15 @@ def _role_binding_manifest(
 def storage_operator_role_binding_manifest(
     namespace: str,
     identity: Mapping[str, Any] | None,
+    *,
+    name: str | None = None,
 ) -> dict[str, Any] | None:
     """Build the per-namespace ``RoleBinding/lens-storage-operator`` manifest, or ``None`` if unknown."""
-    return _role_binding_manifest(namespace, identity, role_name=STORAGE_OPERATOR_ROLE_NAME)
+    return _role_binding_manifest(
+        namespace,
+        identity,
+        role_name=name or STORAGE_OPERATOR_ROLE_NAME,
+    )
 
 
 LENS_NAMESPACE_OPERATOR_ROLE_NAME = "lens-namespace-operator"
@@ -1305,6 +1338,31 @@ def _parse_marker_node_port(raw: Any) -> int | None:
     return port if _MARKER_NODE_PORT_MIN <= port <= _MARKER_NODE_PORT_MAX else None
 
 
+_MARKER_DNS1123_LABEL_RE = re.compile(r"^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?\Z")
+_MARKER_SERVICE_PORT_RE = re.compile(r"^\d{1,5}\Z")
+
+
+def _parse_marker_service_ref(data: Mapping[str, Any], kind: str) -> dict[str, Any] | None:
+    """Parse ``<kind>Service`` / ``Namespace`` / ``Port`` marker keys into a Service reference."""
+    if kind not in {"prometheus", "grafana"}:
+        return None
+    service = str(data.get(f"{kind}Service") or "").strip()
+    namespace = str(data.get(f"{kind}ServiceNamespace") or "").strip()
+    raw_port = str(data.get(f"{kind}ServicePort") or "").strip()
+    if not service or not namespace:
+        return None
+    if not all(_MARKER_DNS1123_LABEL_RE.fullmatch(part) for part in service.split(".")):
+        return None
+    if not _MARKER_DNS1123_LABEL_RE.fullmatch(namespace):
+        return None
+    port: int | None = None
+    if raw_port and _MARKER_SERVICE_PORT_RE.fullmatch(raw_port):
+        parsed = int(raw_port)
+        if 1 <= parsed <= 65535:
+            port = parsed
+    return {"namespace": namespace, "service": service, "port": port}
+
+
 def _parse_marker_host(raw: Any) -> str | None:
     if not isinstance(raw, str) or not raw.strip():
         return None
@@ -1342,8 +1400,12 @@ async def _read_marker(
     if not isinstance(result, CommandResult):
         return {"namespace": handoff_namespace, "name": name, "status": "unknown", "verified": False}
     if result.returncode != 0:
-        message = f"{result.stderr or ''} {result.stdout or ''}".lower()
-        status = "unconfirmed" if ("forbidden" in message or "unauthorized" in message) else "missing"
+        message = f"{result.stderr or ''} {result.stdout or ''}"
+        status = (
+            "unconfirmed"
+            if command_output_is_forbidden(message) or command_output_is_unauthorized(message)
+            else "missing"
+        )
         return {"namespace": handoff_namespace, "name": name, "status": status, "verified": False}
     try:
         payload = json.loads(result.stdout or "{}")
@@ -1381,6 +1443,10 @@ async def _read_marker(
         monitoring_marker["grafanaNodePort"] = graf_port
     if mon_host is not None:
         monitoring_marker["monitoringHost"] = mon_host
+    for kind in ("prometheus", "grafana"):
+        service_ref = _parse_marker_service_ref(data, kind)
+        if service_ref is not None:
+            monitoring_marker[f"{kind}Service"] = service_ref
     gateway_port = _parse_marker_node_port(data.get("gatewayPort"))
     gateway_node_address = _parse_marker_host(data.get("gatewayNodeAddress"))
     marker: dict[str, Any] = {

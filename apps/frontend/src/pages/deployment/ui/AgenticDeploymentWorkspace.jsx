@@ -8,7 +8,7 @@ import { Toast } from '../../../shared/ui/Toast';
 import { useNotice } from '../../../shared/lib/useNotice';
 import { requestJson } from '../../../shared/api/httpClient';
 import { usePolling } from '../../../shared/lib/usePolling';
-import { historicalBenchmarkLabel, publicRagMatchSummary, retrievalBranchSummaries } from '../lib/agenticPresentation';
+import { deploymentPreflightHeading, historicalBenchmarkLabel, publicRagMatchSummary, retrievalBranchSummaries } from '../lib/agenticPresentation';
 import { useAuth } from '../../auth';
 import { getLocalDeploymentRun } from '../../optimization';
 import { DeploymentPodsLogsModal } from './DeploymentManagement/DeploymentPodsLogsModal';
@@ -974,9 +974,10 @@ export function DeploymentWorkflow({ draft, mode = 'agentic', embedded = false, 
     const sourceReview = Boolean(plan?.source_bundle && plan.source_draft);
     const frozenPlan = approval?.prepared;
     const preflightStatus = frozenPlan?.preflight?.status;
+    const preflightHeading = deploymentPreflightHeading(preflightStatus, Boolean(run?.deployment_run_id));
     const summary = run && <>
         {frozenPlan && <section className="space-y-2 text-sm">
-            <strong>{preflightStatus === 'unknown' ? 'Deployment not started: scheduling constraints need review' : `Deployment preflight: ${preflightStatus}`}</strong>
+            <strong>{preflightHeading}</strong>
             {preflightStatus === 'unknown' && <ul className="list-disc pl-5">{frozenPlan.preflight.unmodeled?.map(reason => <li key={reason}>{reason}</li>)}</ul>}
             <code className="block break-all">{frozenPlan.digest}</code>
             <details><summary>Frozen resources and placement checks</summary><pre className="max-h-80 overflow-auto">{JSON.stringify({ cases: frozenPlan.cases, preflight: frozenPlan.preflight }, null, 2)}</pre></details>

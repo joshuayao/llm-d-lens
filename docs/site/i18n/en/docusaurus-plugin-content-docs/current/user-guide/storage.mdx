@@ -29,7 +29,7 @@ PVC and Job permissions, the script is PV-only and creates only the cluster-scop
 PersistentVolume; clicking **Re-check** then creates the PVC in that namespace,
 verifies binding, and automatically scans existing models. Otherwise (including
 the default cluster Lens namespace), the full setup script also bootstraps a
-per-namespace `Role` and `RoleBinding` (`lens-storage-operator`) for Non-Admin
+per-namespace `Role` and `RoleBinding` (`lens-storage-operator-<cluster8>`) for Non-Admin
 users so your kubeconfig can manage PVCs and model-cache Jobs there. Ask your
 **Orchestration administrator** to run the full setup script on the cluster, then
 click **Re-check** to verify the volume is ready and register it in Lens.
@@ -106,7 +106,7 @@ Storage actions are cluster-scoped like the rest of Lens: maintainers can manage
 On clusters with a namespace-scoped kubeconfig, scanning a volume for existing
 models requires `batch/jobs` and `core/pods` permissions in the volume's PVC
 namespace; once the **Orchestration administrator** setup script bootstraps
-`lens-storage-operator` (or when using an existing namespace where your kubeconfig
+`lens-storage-operator-<cluster8>` (or when using an existing namespace where your kubeconfig
 already has PVC and Job permissions), automatic and manual model scans run without
 further **Orchestration administrator** intervention. If those permissions are
 missing, automatic model scans are skipped and manual model-scan requests return

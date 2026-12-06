@@ -171,3 +171,10 @@ export function candidateAnalysis(candidate, index, aicConfigs, relaxedConfigs, 
             : `Rank ${index + 1}. This guide has no comparable AIC prediction, so it is ordered by operator preference, guide suitability, and GPU cost.`;
     return { performance, resources, ranking };
 }
+
+export function deploymentPreflightHeading(status, submitted) {
+    if (status !== 'unknown') return `Deployment preflight: ${status}`;
+    return submitted
+        ? 'Deployment preflight: not fully verified (unverifiable constraints acknowledged)'
+        : 'Deployment not started: scheduling constraints need review';
+}

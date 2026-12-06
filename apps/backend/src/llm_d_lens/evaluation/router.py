@@ -2580,7 +2580,7 @@ async def _prepare_benchmark_monitoring(run: dict) -> None:
                     if not is_k8s_perm_error:
                         raise
                     cluster_id = _resolve_run_cluster_id(run, execution_id)
-                    prom_endpoint = await resolve_prometheus_endpoint(cluster_id, allow_port_forward=False)
+                    prom_endpoint = await resolve_prometheus_endpoint(cluster_id, allow_port_forward=True)
                     if prom_endpoint is None:
                         raise
                     skipped_k8s_error = mon_err
@@ -4528,7 +4528,7 @@ async def _kubernetes_resource_snapshot(
 
     need_prom_fallback = resolved_cluster_id and (nodes is None or not snapshots or (namespace and pods is None))
     if need_prom_fallback:
-        prom_endpoint = await resolve_prometheus_endpoint(resolved_cluster_id, allow_port_forward=False)
+        prom_endpoint = await resolve_prometheus_endpoint(resolved_cluster_id, allow_port_forward=True)
         if prom_endpoint is not None:
             registered_profiles = list(all_profiles())
             try:
@@ -5274,7 +5274,7 @@ async def _discover_storage_class_via_prometheus(
 ) -> str | None:
     if not cluster_id:
         return None
-    endpoint = await resolve_prometheus_endpoint(cluster_id, allow_port_forward=False)
+    endpoint = await resolve_prometheus_endpoint(cluster_id, allow_port_forward=True)
     if endpoint is None:
         return None
     try:
@@ -6640,7 +6640,7 @@ async def _resolve_standup_accelerator_model(
                     if (pod.get("spec") or {}).get("nodeName")
                 }
             try:
-                endpoint = await resolve_prometheus_endpoint(cluster_id, allow_port_forward=False)
+                endpoint = await resolve_prometheus_endpoint(cluster_id, allow_port_forward=True)
                 if endpoint is not None:
                     async with create_prometheus_client(endpoint, timeout=5.0) as client:
                         rows = await query_vector(client, expr)

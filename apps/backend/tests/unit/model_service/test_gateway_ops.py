@@ -243,6 +243,27 @@ async def test_install_inference_gateway_applies_shared_gateway(monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_install_inference_gateway_persists_node_port_regardless_of_service_type(monkeypatch):
+    calls: list = []
+    service = _service(calls=calls)
+    cluster = SimpleNamespace(id="cluster-a", gateway_port=None)
+    monkeypatch.setattr(gateway_ops_module, "get_cluster", lambda _cid: cluster)
+    monkeypatch.setattr(service, "_existing_gateway_service_type", AsyncMock(return_value=None))
+    monkeypatch.setattr(service, "_gateway_node_port", AsyncMock(return_value=32408))
+    persisted: list[dict] = []
+    monkeypatch.setattr(
+        gateway_ops_module, "update_cluster", lambda cid, **updates: persisted.append({"id": cid, **updates})
+    )
+
+    operation = await service.install_inference_gateway("cluster-a", "istio", install_prerequisites=False)
+
+    assert operation.status == "succeeded"
+    assert operation.detail_json["serviceType"] is None
+    assert operation.detail_json["nodePort"] == 32408
+    assert persisted == [{"id": "cluster-a", "gateway_port": 32408}]
+
+
+@pytest.mark.asyncio
 async def test_uninstall_only_removes_this_registration_gateway_resources(monkeypatch):
     calls: list = []
     monkeypatch.setattr(
@@ -7135,16 +7156,24 @@ async def test_admin_gateway_service_and_nodeport_follow_controller_namespace():
     class _ControllerNamespaceRunner(_FakeRunner):
         async def run(self, argv, *, cwd=None, env=None, input=None, timeout=10):  # noqa: A002
             self.calls.append((argv, input))
+            service_object = {
+                "metadata": {
+                    "namespace": "envoy-gateway-system",
+                    "name": "envoy-lens-e2e-a-lens-inference-gateway-8f5731e3",
+                },
+                "spec": {
+                    "type": "NodePort",
+                    "ports": [{"name": "http-80", "port": 80, "targetPort": 10080, "nodePort": 32408}],
+                },
+            }
             if list(argv[:3]) == ["kubectl", "get", "svc"]:
                 if "-A" in argv:
-                    return _Result(stdout="envoy-gateway-system/envoy-lens-e2e-a-lens-inference-gateway-8f5731e3")
+                    return _Result(stdout=json.dumps({"items": [service_object]}))
                 if "-l" in argv:
-                    return _Result(stdout="")
+                    return _Result(stdout=json.dumps({"items": []}))
                 service = argv[3] if len(argv) > 3 else ""
                 if service == "envoy-lens-e2e-a-lens-inference-gateway-8f5731e3":
-                    return _Result(
-                        stdout=json.dumps({"spec": {"type": "NodePort", "ports": [{"port": 80, "nodePort": 32408}]}})
-                    )
+                    return _Result(stdout=json.dumps(service_object))
             return await super().run(argv, cwd=cwd, env=env, input=input, timeout=timeout)
 
     service = _service(calls=calls, runner_cls=_ControllerNamespaceRunner)
@@ -7153,6 +7182,59 @@ async def test_admin_gateway_service_and_nodeport_follow_controller_namespace():
     assert (
         await service._gateway_node_port("cluster-a", "lens-e2e-a", "lens-inference-gateway", "envoy-ai-gateway")
         == 32408
+    )
+
+
+@pytest.mark.asyncio
+async def test_gateway_service_falls_back_to_controller_namespace_after_empty_list():
+    """Real kubectl can exit 1 for empty jsonpath lists; discovery must still try -A."""
+    calls: list = []
+    service_object = {
+        "metadata": {
+            "namespace": "envoy-gateway-system",
+            "name": "envoy-lens-e2e-q-lens-inference-gateway-582798d7",
+        },
+        "spec": {
+            "type": "NodePort",
+            "ports": [{"name": "http-80", "port": 80, "targetPort": 10080, "nodePort": 32250}],
+        },
+    }
+
+    class _EmptyNamespaceListRunner(_FakeRunner):
+        async def run(self, argv, *, cwd=None, env=None, input=None, timeout=10):  # noqa: A002
+            self.calls.append((argv, input))
+            if list(argv[:3]) == ["kubectl", "get", "svc"]:
+                if "-A" in argv:
+                    return _Result(stdout=json.dumps({"items": [service_object]}))
+                if "-l" in argv:
+                    # Reproduces the observed CLI result for an empty
+                    # jsonpath [0] template: rc=1, no stdout.
+                    return _Result(
+                        returncode=1,
+                        stderr=(
+                            'error: error executing jsonpath "{.items[0].metadata.name}": '
+                            "array index out of bounds: index 0, length 0"
+                        ),
+                    )
+                service = argv[3] if len(argv) > 3 else ""
+                if service == "envoy-lens-e2e-q-lens-inference-gateway-582798d7":
+                    return _Result(stdout=json.dumps(service_object))
+            return await super().run(argv, cwd=cwd, env=env, input=input, timeout=timeout)
+
+    service = _service(calls=calls, runner_cls=_EmptyNamespaceListRunner)
+    target = await service._gateway_service("cluster-a", "lens-e2e-q", "lens-inference-gateway", "envoy-ai-gateway")
+    assert target == (
+        "envoy-gateway-system",
+        "envoy-lens-e2e-q-lens-inference-gateway-582798d7",
+    )
+    assert (
+        await service._gateway_node_port("cluster-a", "lens-e2e-q", "lens-inference-gateway", "envoy-ai-gateway")
+        == 32250
+    )
+    assert not any(
+        any("jsonpath={.items[0]" in str(arg) for arg in argv)
+        for argv, _ in calls
+        if list(argv[:3]) == ["kubectl", "get", "svc"]
     )
 
 
@@ -7536,6 +7618,70 @@ async def test_preferred_node_address_uses_local_data_plane_endpoint_node(monkey
         await service._preferred_node_address("cluster-a", "lens-e2e-e", "lens-inference-gateway", "envoy-ai-gateway")
         == "10.239.11.222"
     )
+
+
+@pytest.mark.asyncio
+async def test_gateway_node_port_reads_assigned_port_when_service_type_drifted():
+    """A LoadBalancer data-plane Service can keep a working NodePort after type drift."""
+    calls: list = []
+
+    class _DriftedServiceRunner(_FakeRunner):
+        async def run(self, argv, *, cwd=None, env=None, input=None, timeout=10):  # noqa: A002
+            self.calls.append((argv, input))
+            service_object = {
+                "metadata": {
+                    "namespace": "envoy-gateway-system",
+                    "name": "envoy-lens-e2e-a-lens-inference-gateway-8f5731e3",
+                },
+                "spec": {
+                    "type": "LoadBalancer",
+                    "ports": [{"name": "http-80", "port": 80, "targetPort": 10080, "nodePort": 30303}],
+                },
+            }
+            if list(argv[:3]) == ["kubectl", "get", "svc"]:
+                if "-A" in argv:
+                    return _Result(stdout=json.dumps({"items": [service_object]}))
+                if "-l" in argv:
+                    return _Result(stdout=json.dumps({"items": []}))
+                service = argv[3] if len(argv) > 3 else ""
+                if service == "envoy-lens-e2e-a-lens-inference-gateway-8f5731e3":
+                    return _Result(stdout=json.dumps(service_object))
+            return await super().run(argv, cwd=cwd, env=env, input=input, timeout=timeout)
+
+    service = _service(calls=calls, runner_cls=_DriftedServiceRunner)
+    assert (
+        await service._gateway_node_port("cluster-a", "lens-e2e-a", "lens-inference-gateway", "envoy-ai-gateway")
+        == 30303
+    )
+
+
+@pytest.mark.asyncio
+async def test_reachable_gateway_base_url_probes_the_api_host_nodeport(monkeypatch):
+    service = GatewayOpsService()
+    cluster = SimpleNamespace(
+        cluster_id="cluster-api-host",
+        gateway_public_url=None,
+        gateway_port=32408,
+        gateway_node_address="10.239.11.206",
+        gateway_address=None,
+        access_mode="admin",
+        gateway_ready=True,
+    )
+    monkeypatch.setattr(
+        gateway_ops_module,
+        "read_kubeconfig",
+        lambda _cid: (
+            "apiVersion: v1\nkind: Config\nclusters: [{name: c, cluster: {server: https://10.112.228.229:6443}}]\n"
+        ),
+    )
+
+    async def probe(url, **_kwargs):
+        return (True, 200) if "10.112.228.229:32408" in url else (False, None)
+
+    monkeypatch.setattr(service, "_probe_gateway_http", probe)
+    url, reachable = await service.reachable_gateway_base_url(cluster, public_host="", global_url=None)
+    assert reachable is True
+    assert url == "http://10.112.228.229:32408/v1"
 
 
 @pytest.mark.asyncio

@@ -156,7 +156,17 @@ async def _prometheus_endpoint(cluster_id: str | None, *, namespace: str | None 
     """Resolve a direct Prometheus endpoint first, falling back to port-forward."""
     explicit_ns = validate_namespace(namespace) if (namespace is not None and namespace.strip()) else None
     if explicit_ns is not None:
-        endpoint = await resolve_prometheus_endpoint(cluster_id, namespace=explicit_ns, allow_port_forward=False)
+        try:
+            endpoint = await resolve_prometheus_endpoint(cluster_id, namespace=explicit_ns, allow_port_forward=True)
+        except Exception as exc:
+            if _is_k8s_or_tunnel_restricted(exc):
+                logger.debug(
+                    "Prometheus endpoint restricted for cluster %s: %s",
+                    cluster_id,
+                    redact_monitoring_error(str(exc)),
+                )
+                return None
+            raise
         if endpoint is not None:
             return endpoint
         try:
@@ -172,7 +182,17 @@ async def _prometheus_endpoint(cluster_id: str | None, *, namespace: str | None 
             raise
         resolved_ns = explicit_ns
     else:
-        endpoint = await resolve_prometheus_endpoint(cluster_id, allow_port_forward=False)
+        try:
+            endpoint = await resolve_prometheus_endpoint(cluster_id, allow_port_forward=True)
+        except Exception as exc:
+            if _is_k8s_or_tunnel_restricted(exc):
+                logger.debug(
+                    "Prometheus endpoint restricted for cluster %s: %s",
+                    cluster_id,
+                    redact_monitoring_error(str(exc)),
+                )
+                return None
+            raise
         if endpoint is not None:
             return endpoint
         try:

@@ -37,6 +37,11 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
+from llm_d_lens.infrastructure.kubernetes import (
+    command_output_mentions_namespace_not_found,
+    command_result_is_not_found,
+    command_result_is_object_not_found,
+)
 from llm_d_lens.infrastructure.process import CommandResult
 
 logger = logging.getLogger(__name__)
@@ -117,8 +122,8 @@ _CRD_VERSION_ANNOTATIONS = (
 #: edit kubeconfig does not have. The administrator script checks first, so an
 #: already-installed component is reused instead of installed twice.
 CLUSTER_WIDE_UNKNOWN_DETAIL = (
-    "Your kubeconfig can't see cluster-wide components. The administrator script checks this "
-    "component and installs it only if it is missing; existing installations are reused."
+    "Lens can't verify cluster-wide components with your kubeconfig; the administrator script installs "
+    "this component only if it is missing; existing installations are reused."
 )
 
 #: Baseline reads the edit identity needs in the lens namespace. Monitoring
@@ -270,10 +275,15 @@ def _unknown_detail(spec: DetectionSpec, resource_label: str) -> str:
     """
     if not spec.managed_namespace:
         return CLUSTER_WIDE_UNKNOWN_DETAIL
+    if spec.kind == "namespace":
+        return (
+            f"Lens can't verify namespace {spec.namespace} with your kubeconfig; "
+            "the administrator script creates it only if it is missing."
+        )
     where = f" in namespace {spec.namespace}" if spec.namespace else ""
     return (
-        f"Your kubeconfig can't read {resource_label}{where}. The administrator script checks this "
-        "component and installs it only if it is missing; existing installations are reused."
+        f"Lens can't verify {resource_label}{where} with your kubeconfig; the administrator script installs "
+        "this component only if it is missing; existing installations are reused."
     )
 
 
@@ -553,8 +563,7 @@ class _Inventory:
             self.unreadable.add(name)
             return None
         if result.returncode != 0:
-            message = f"{result.stderr or ''} {result.stdout or ''}".lower()
-            if "notfound" in message or "not found" in message or "doesn't have a resource type" in message:
+            if command_result_is_not_found(result, include_missing_resource_type=True):
                 return []
             self.unreadable.add(name)
             return None
@@ -731,13 +740,16 @@ class _Inventory:
                 continue
             if not isinstance(command, CommandResult):
                 continue
-            message = f"{command.stderr or ''} {command.stdout or ''}".lower()
             if command.returncode == 0 and (command.stdout or "").strip():
                 result = True
                 break
-            if command.returncode != 0 and "namespaces" in message and "not found" in message:
-                result = False
-                break
+            if command_result_is_object_not_found(command):
+                message = f"{command.stderr or ''} {command.stdout or ''}"
+                # A missing default ServiceAccount does not prove the namespace
+                # itself is absent; only a Namespace NotFound is conclusive.
+                if argv[2] == "namespace" or command_output_mentions_namespace_not_found(message):
+                    result = False
+                    break
         self._namespace_exists[namespace] = result
         return result
 

@@ -1938,14 +1938,16 @@ def test_render_create_and_cleanup_scripts_pv_only_and_full_modes():
         "PersistentVolume",
         "PersistentVolumeClaim",
     ]
+    from llm_d_lens.cluster.evaluator import storage_operator_role_name
+
+    managed_role = storage_operator_role_name(managed_vol.cluster_id)
+    assert managed_role != "lens-storage-operator"
     assert parsed_sa["items"][0]["metadata"] == {
-        "name": "lens-storage-operator",
+        "name": managed_role,
         "namespace": "lens-storage-283db094",
         "labels": {"app.kubernetes.io/managed-by": "lens"},
     }
-    assert (
-        'if kubectl get rolebinding lens-storage-operator --namespace "$NAMESPACE" >/dev/null 2>&1; then' in sa_script
-    )
+    assert f'if kubectl get rolebinding {managed_role} --namespace "$NAMESPACE" >/dev/null 2>&1; then' in sa_script
     binding_body = sa_script.split("<<'LENS_STORAGE_RBAC_EOF'\n", 1)[1].split("\nLENS_STORAGE_RBAC_EOF", 1)[0]
     parsed_binding = json.loads(binding_body)
     assert [item["kind"] for item in parsed_binding["items"]] == ["RoleBinding"]
@@ -1982,10 +1984,7 @@ def test_render_create_and_cleanup_scripts_pv_only_and_full_modes():
         "PersistentVolume",
         "PersistentVolumeClaim",
     ]
-    assert (
-        '# kubectl -n "$NAMESPACE" create rolebinding lens-storage-operator --role=lens-storage-operator'
-        in unknown_script
-    )
+    assert f'# kubectl -n "$NAMESPACE" create rolebinding {managed_role} --role={managed_role}' in unknown_script
 
     pv_only_cleanup = storage_service.render_storage_cleanup_script(managed_vol, keep_model_files=False, pv_only=True)
     assert "kubectl delete pv --wait=false" in pv_only_cleanup
@@ -1999,8 +1998,8 @@ def test_render_create_and_cleanup_scripts_pv_only_and_full_modes():
     assert '-l "prism.ai/storage-volume-id=$VOLUME_ID"' in managed_cleanup
     assert 'kubectl delete pv --ignore-not-found=true -l "prism.ai/storage-volume-id=$VOLUME_ID"' in managed_cleanup
     assert 'if [ -z "$(kubectl -n "$NAMESPACE" get pvc -o name 2>/dev/null || true)" ]; then' in managed_cleanup
-    assert "delete rolebinding --ignore-not-found=true -- lens-storage-operator" in managed_cleanup
-    assert "delete role --ignore-not-found=true -- lens-storage-operator" in managed_cleanup
+    assert f"delete rolebinding --ignore-not-found=true -- {managed_role}" in managed_cleanup
+    assert f"delete role --ignore-not-found=true -- {managed_role}" in managed_cleanup
     assert 'kubectl delete namespace --ignore-not-found=true -- "$NAMESPACE"' in managed_cleanup
     assert managed_cleanup.index('kubectl delete pv --ignore-not-found=true -- "$PV_NAME"') < managed_cleanup.index(
         'kubectl delete namespace --ignore-not-found=true -- "$NAMESPACE"'
@@ -2016,7 +2015,90 @@ def test_render_create_and_cleanup_scripts_pv_only_and_full_modes():
         )
         p_cleanup = storage_service.render_storage_cleanup_script(p_vol, keep_model_files=True, pv_only=False)
         assert "delete namespace" not in p_cleanup
-        assert "delete rolebinding" not in p_cleanup
+        # Lens-owned per-cluster RBAC is still removed even though the
+        # user/platform namespace itself is kept.
+        assert "delete rolebinding" in p_cleanup
+        assert "delete role " in p_cleanup
+
+
+def test_storage_cleanup_removes_per_cluster_role_in_kept_namespace(monkeypatch):
+    from llm_d_lens.cluster.evaluator import storage_operator_role_name
+
+    volume = _local_disk_volume(
+        id="storage-keep1",
+        clusterId="cluster-1",
+        localDisk=LocalDiskSpec(hostPath="/data/models", namespace="lens-e2e-q"),
+    )
+    role = storage_operator_role_name(volume.cluster_id)
+    assert role == "lens-storage-operator-cluster"
+
+    class _Store:
+        def __init__(self, volumes):
+            self._volumes = volumes
+
+        def list(self):
+            return list(self._volumes)
+
+    monkeypatch.setattr(storage_service, "default_store", lambda: _Store([volume]))
+    script = storage_service.render_storage_cleanup_script(volume, keep_model_files=True)
+    assert "delete namespace" not in script
+    assert f"delete rolebinding --ignore-not-found=true -- {role}" in script
+    assert f"delete role --ignore-not-found=true -- {role}" in script
+    # The legacy un-suffixed Role is not provably owned, so it is never deleted.
+    assert "delete role --ignore-not-found=true -- lens-storage-operator\n" not in script
+    assert "delete rolebinding --ignore-not-found=true -- lens-storage-operator\n" not in script
+
+    sibling = _local_disk_volume(
+        id="storage-keep2",
+        clusterId="cluster-1",
+        localDisk=LocalDiskSpec(hostPath="/data/models", namespace="lens-e2e-q"),
+    )
+    monkeypatch.setattr(storage_service, "default_store", lambda: _Store([volume, sibling]))
+    sibling_script = storage_service.render_storage_cleanup_script(volume, keep_model_files=True)
+    assert role not in sibling_script
+    assert "lens-storage-operator" not in sibling_script
+
+
+@pytest.mark.asyncio
+async def test_delete_volume_objects_removes_per_cluster_role_in_kept_namespace(tmp_path):
+    from llm_d_lens.cluster.evaluator import storage_operator_role_name
+
+    volume = _local_disk_volume(
+        id="storage-del1",
+        clusterId="cluster-1",
+        localDisk=LocalDiskSpec(hostPath="/data/models", namespace="lens-e2e-q"),
+        pvcName="prism-storage-storage-del1",
+        pvName="prism-storage-storage-del1",
+    )
+    role = storage_operator_role_name(volume.cluster_id)
+
+    class _Runner:
+        def __init__(self):
+            self.calls: list[list[str]] = []
+
+        async def run(self, argv, **_kwargs):
+            cmd = [str(x) for x in argv]
+            self.calls.append(cmd)
+            return FakeResult(0)
+
+    runner = _Runner()
+    await storage_service.delete_volume_objects(
+        volume,
+        cluster_id=volume.cluster_id,
+        runner=runner,
+        store=StorageVolumeStore(tmp_path),
+    )
+
+    role_deletes = [cmd for cmd in runner.calls if cmd[:3] == ["kubectl", "delete", "role"] and role in cmd]
+    assert role_deletes, runner.calls
+    # The legacy un-suffixed Role is not provably owned, so it is never deleted.
+    assert not any(
+        cmd[:3] in (["kubectl", "delete", "role"], ["kubectl", "delete", "rolebinding"])
+        and cmd[3] == "lens-storage-operator"
+        for cmd in runner.calls
+    )
+    # The namespace is kept because it is not a Lens-created storage namespace.
+    assert not any(cmd[:3] == ["kubectl", "delete", "namespace"] for cmd in runner.calls)
 
 
 @pytest.mark.asyncio

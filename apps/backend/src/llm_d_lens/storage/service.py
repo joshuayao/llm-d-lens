@@ -1400,6 +1400,35 @@ async def delete_volume_objects(
             if _is_forbidden_error_text(detail):
                 raise StoragePermissionError(_redact_storage_error(detail))
     ns = _pvc_namespace(volume)
+    if not _has_sibling_volumes_in_namespace(volume, store=store):
+        from llm_d_lens.cluster.evaluator import storage_operator_role_name  # noqa: PLC0415
+
+        # Only the per-cluster Role Lens created is removed. The legacy
+        # un-suffixed Role cannot be attributed to this Lens instance, so it is
+        # left alone even when this is the last volume.
+        role_name = storage_operator_role_name(volume.cluster_id)
+        for resource in ("rolebinding", "role"):
+            try:
+                await runner.run(
+                    [
+                        "kubectl",
+                        "delete",
+                        resource,
+                        role_name,
+                        "--namespace",
+                        ns,
+                        "--ignore-not-found=true",
+                    ],
+                    timeout=15,
+                )
+            except Exception:  # noqa: BLE001 - owned RBAC cleanup must not block the volume delete
+                logger.debug(
+                    "event=storage_operator_rbac_delete_skipped volume_id=%s namespace=%s role=%s",
+                    volume.id,
+                    ns,
+                    role_name,
+                    exc_info=True,
+                )
     if is_deletable_storage_namespace(ns) and not _has_sibling_volumes_in_namespace(volume, store=store):
         try:
             remaining_pvcs = await runner.run(
@@ -2386,16 +2415,16 @@ def render_storage_create_script(
     unknown_subject_comment_lines: list[str] = []
     if subject is not None:
         from llm_d_lens.cluster.evaluator import (  # noqa: PLC0415
-            STORAGE_OPERATOR_ROLE_NAME,
             storage_operator_role_binding_manifest,
             storage_operator_role_manifest,
+            storage_operator_role_name,
         )
 
-        role_manifest = storage_operator_role_manifest(ns)
-        role_name = STORAGE_OPERATOR_ROLE_NAME
+        role_name = storage_operator_role_name(volume.cluster_id)
+        role_manifest = storage_operator_role_manifest(ns, name=role_name)
         q_role = shlex.quote(role_name)
         try:
-            binding_manifest = storage_operator_role_binding_manifest(ns, subject)
+            binding_manifest = storage_operator_role_binding_manifest(ns, subject, name=role_name)
         except ValueError:
             binding_manifest = None
         if binding_manifest is None:
@@ -2624,15 +2653,24 @@ def render_storage_cleanup_script(
                 'kubectl delete pv --ignore-not-found=true -- "$PV_NAME"',
             ]
         )
-    if not pv_only and is_deletable_storage_namespace(ns):
-        from llm_d_lens.cluster.evaluator import STORAGE_OPERATOR_ROLE_NAME  # noqa: PLC0415
+    if not pv_only:
+        from llm_d_lens.cluster.evaluator import storage_operator_role_name  # noqa: PLC0415
 
-        q_role = shlex.quote(STORAGE_OPERATOR_ROLE_NAME)
+        # The per-cluster Role is shared by every volume this cluster owns in
+        # the namespace; only the last one removes it. The legacy un-suffixed
+        # Role is not provably owned by this Lens instance, so it is left alone.
+        if not _has_sibling_volumes_in_namespace(volume):
+            q_role = shlex.quote(storage_operator_role_name(volume.cluster_id))
+            lines.extend(
+                [
+                    f'kubectl -n "$NAMESPACE" delete rolebinding --ignore-not-found=true -- {q_role} || true',
+                    f'kubectl -n "$NAMESPACE" delete role --ignore-not-found=true -- {q_role} || true',
+                ]
+            )
+    if not pv_only and is_deletable_storage_namespace(ns):
         lines.extend(
             [
                 'if [ -z "$(kubectl -n "$NAMESPACE" get pvc -o name 2>/dev/null || true)" ]; then',
-                f'  kubectl -n "$NAMESPACE" delete rolebinding --ignore-not-found=true -- {q_role} || true',
-                f'  kubectl -n "$NAMESPACE" delete role --ignore-not-found=true -- {q_role} || true',
                 '  kubectl delete namespace --ignore-not-found=true -- "$NAMESPACE"',
                 "fi",
             ]

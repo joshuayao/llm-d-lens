@@ -69,15 +69,46 @@ class PrometheusEndpoint:
 
 
 _ENDPOINT_CACHE: dict[tuple[str | None, bool], tuple[PrometheusEndpoint | None, float]] = {}
+_MONITORING_HOST_CACHE: dict[str, tuple[float, str]] = {}
+_MONITORING_HOST_CACHE_TTL_SECONDS = 60.0
 
 
 def invalidate_prometheus_endpoint_cache(cluster_id: str | None = None) -> None:
-    """Invalidate cached Prometheus endpoints for one cluster or all clusters."""
+    """Invalidate cached Prometheus endpoints and monitoring host probes."""
     if cluster_id is None:
         _ENDPOINT_CACHE.clear()
+        _MONITORING_HOST_CACHE.clear()
         return
     for key in [k for k in _ENDPOINT_CACHE if k[0] == cluster_id]:
         _ENDPOINT_CACHE.pop(key, None)
+    _MONITORING_HOST_CACHE.pop(cluster_id, None)
+
+
+def _monitoring_host_fingerprint(settings: Mapping[str, Any]) -> str:
+    return "|".join(
+        str(settings.get(key) or "")
+        for key in (
+            "monitoring_namespace",
+            "monitoring_host",
+            "prometheus_node_port",
+            "grafana_node_port",
+        )
+    )
+
+
+def _monitoring_host_cache_hit(cluster_id: str, fingerprint: str, now: float) -> bool:
+    entry = _MONITORING_HOST_CACHE.get(cluster_id)
+    if entry is None:
+        return False
+    expires_at, cached_fingerprint = entry
+    if expires_at <= now or cached_fingerprint != fingerprint:
+        _MONITORING_HOST_CACHE.pop(cluster_id, None)
+        return False
+    return True
+
+
+def _monitoring_host_cache_put(cluster_id: str, fingerprint: str, now: float) -> None:
+    _MONITORING_HOST_CACHE[cluster_id] = (now + _MONITORING_HOST_CACHE_TTL_SECONDS, fingerprint)
 
 
 def _strip_zone_and_brackets(host: str) -> str:
@@ -553,6 +584,275 @@ async def _resolve_discovered_nodeport(
     return None
 
 
+def _monitoring_node_addresses(payload: Any) -> tuple[list[str], list[str], dict[str, str]]:
+    """Return ``(worker_hosts, all_hosts, host_by_node_name)`` from a node list."""
+    from llm_d_lens.cluster import registry  # noqa: PLC0415
+
+    items = payload.get("items") if isinstance(payload, Mapping) else None
+    if not isinstance(items, list):
+        return [], [], {}
+    workers: list[str] = []
+    all_hosts: list[str] = []
+    by_name: dict[str, str] = {}
+    for node in items:
+        if not isinstance(node, Mapping):
+            continue
+        metadata = node.get("metadata") if isinstance(node.get("metadata"), Mapping) else {}
+        name = str(metadata.get("name") or "")
+        labels = metadata.get("labels") if isinstance(metadata.get("labels"), Mapping) else {}
+        addresses = (node.get("status") or {}).get("addresses")
+        host: str | None = None
+        if isinstance(addresses, list):
+            for address in addresses:
+                if not isinstance(address, Mapping):
+                    continue
+                raw = str(address.get("address") or "").strip()
+                if address.get("type") not in {"InternalIP", "ExternalIP"} or not raw:
+                    continue
+                candidate = _validate_bare_nodeport_host(raw, registry.extract_url_host)
+                if candidate:
+                    host = candidate
+                    break
+        if host is None:
+            continue
+        if name:
+            by_name[name] = host
+        if host not in all_hosts:
+            all_hosts.append(host)
+        control_plane = any(
+            key in labels for key in ("node-role.kubernetes.io/control-plane", "node-role.kubernetes.io/master")
+        )
+        ready = any(
+            condition.get("type") == "Ready" and condition.get("status") == "True"
+            for condition in ((node.get("status") or {}).get("conditions") or [])
+            if isinstance(condition, Mapping)
+        )
+        if (
+            not control_plane
+            and ready
+            and (node.get("spec") or {}).get("unschedulable") is not True
+            and host not in workers
+        ):
+            workers.append(host)
+    return workers, all_hosts, by_name
+
+
+async def reconcile_monitoring_nodeport_host(
+    cluster_id: str | None,
+    plan: Any,
+    *,
+    runner: Callable[..., Awaitable[Any]] | None = None,
+    timeout: float = 4.0,
+) -> Mapping[str, Any] | None:
+    """Pick and persist a reachable NodePort host for auto-discovered monitoring URLs.
+
+    NodePorts listen on every node unless ``externalTrafficPolicy=Local``, but a
+    previous auto-discovered host may be a node that cannot serve the Service.
+    Candidate hosts are the recorded host, endpoint nodes for Local Services,
+    schedulable workers, the kubeconfig API host, then every Ready node. The
+    first host where every configured NodePort answers wins; an explicit user
+    host is never overwritten.
+    """
+    settings = _read_cluster_monitoring_settings(cluster_id)
+    if not cluster_id or not settings:
+        return settings
+    monitoring = getattr(plan, "monitoring", None)
+    if monitoring is None:
+        return settings
+    auto = set(getattr(monitoring, "auto_discovered", ()) or ())
+    if getattr(monitoring, "host", None) and "host" not in auto:
+        return settings
+    prom_np = settings.get("prometheus_node_port")
+    graf_np = settings.get("grafana_node_port")
+    if not isinstance(prom_np, int) and not isinstance(graf_np, int):
+        return settings
+
+    from llm_d_lens.cluster import registry  # noqa: PLC0415
+    from llm_d_lens.monitoring.service_links import (  # noqa: PLC0415
+        check_http_endpoint_reachable,
+        find_grafana_service,
+        find_prometheus_service,
+    )
+
+    async def _run(argv: list[str], **kwargs: Any) -> Any:
+        if callable(runner):
+            return await runner(argv, **kwargs)
+        if runner is not None:
+            return await runner.run(argv, timeout=kwargs.get("timeout", 10))
+        return await run_kubectl(argv, cluster_id=kwargs.get("cluster_id"), timeout=kwargs.get("timeout", 10))
+
+    async def probe(host: str) -> bool:
+        checks: list[Awaitable[Any]] = []
+        if isinstance(graf_np, int):
+            url = registry.format_host_port_url(host, graf_np)
+            if url:
+                checks.append(check_http_endpoint_reachable(url, timeout=3.0))
+        if isinstance(prom_np, int):
+            url = registry.format_host_port_url(host, prom_np)
+            if url:
+                checks.append(_probe_direct_url(url, timeout=2.0))
+        if not checks:
+            return False
+        try:
+            results = await asyncio.gather(*checks, return_exceptions=True)
+        except Exception:  # noqa: BLE001 - a probe failure is just "unreachable"
+            return False
+        return all(result is True for result in results)
+
+    fingerprint = _monitoring_host_fingerprint(settings)
+    now = time.monotonic()
+    if _monitoring_host_cache_hit(cluster_id, fingerprint, now):
+        return settings
+
+    # Fast path: the recorded host is normally still correct. Probe only that
+    # host first and skip all Kubernetes discovery when it answers.
+    recorded_host = _validate_bare_nodeport_host(
+        str(settings.get("monitoring_host") or ""),
+        registry.extract_url_host,
+    )
+    if recorded_host:
+        try:
+            recorded_ok = await asyncio.wait_for(probe(recorded_host), timeout=timeout)
+        except TimeoutError:
+            recorded_ok = False
+        if recorded_ok:
+            _monitoring_host_cache_put(cluster_id, fingerprint, now)
+            return settings
+
+    hosts: list[str] = []
+
+    def add_host(raw: Any) -> None:
+        host = _validate_bare_nodeport_host(str(raw or ""), registry.extract_url_host)
+        if host and host not in hosts:
+            hosts.append(host)
+
+    nodes_payload: Any = None
+    try:
+        nodes_result = await _run(["get", "nodes", "-o", "json"], cluster_id=cluster_id, timeout=10)
+        if getattr(nodes_result, "returncode", 1) == 0:
+            nodes_payload = json.loads(getattr(nodes_result, "stdout", "") or "")
+    except Exception:  # noqa: BLE001 - candidate discovery is best-effort
+        nodes_payload = None
+    workers, all_nodes, host_by_node = _monitoring_node_addresses(nodes_payload)
+
+    namespace = str(settings.get("monitoring_namespace") or DEFAULT_MONITORING_NAMESPACE)
+    try:
+        services_result = await _run(
+            ["get", "services", "-n", namespace, "-o", "json"],
+            cluster_id=cluster_id,
+            timeout=10,
+        )
+    except Exception:  # noqa: BLE001 - candidate discovery is best-effort
+        services_result = None
+    services: list[dict[str, Any]] = []
+    if services_result is not None and getattr(services_result, "returncode", 1) == 0:
+        try:
+            payload = json.loads(getattr(services_result, "stdout", "") or "")
+        except (ValueError, TypeError):
+            payload = None
+        items = payload.get("items") if isinstance(payload, Mapping) else None
+        services = [item for item in (items or []) if isinstance(item, Mapping)]
+    for service, node_port in (
+        (find_prometheus_service(services), prom_np),
+        (find_grafana_service(services), graf_np),
+    ):
+        if service is None or not isinstance(node_port, int):
+            continue
+        if str((service.get("spec") or {}).get("externalTrafficPolicy") or "") != "Local":
+            continue
+        service_name = str((service.get("metadata") or {}).get("name") or "")
+        try:
+            endpoints_result = await _run(
+                ["get", "endpoints", service_name, "-n", namespace, "-o", "json"],
+                cluster_id=cluster_id,
+                timeout=10,
+            )
+        except Exception:  # noqa: BLE001 - candidate discovery is best-effort
+            endpoints_result = None
+        if endpoints_result is None or getattr(endpoints_result, "returncode", 1) != 0:
+            continue
+        try:
+            endpoints_payload = json.loads(getattr(endpoints_result, "stdout", "") or "")
+        except (ValueError, TypeError):
+            continue
+        for subset in (endpoints_payload.get("subsets") or []) if isinstance(endpoints_payload, Mapping) else []:
+            for address in (subset.get("addresses") or []) if isinstance(subset, Mapping) else []:
+                if isinstance(address, Mapping):
+                    add_host(host_by_node.get(str(address.get("nodeName") or "")))
+
+    for host in workers:
+        add_host(host)
+    try:
+        add_host(registry.kubeconfig_server_host(registry.read_kubeconfig(cluster_id)))
+    except Exception:  # noqa: BLE001 - kubeconfig host is an optional candidate
+        logger.debug("Could not read the kubeconfig API host for %s", cluster_id, exc_info=True)
+    for host in all_nodes:
+        add_host(host)
+    candidates = hosts[:8]
+    if not candidates:
+        _monitoring_host_cache_put(cluster_id, fingerprint, now)
+        return settings
+    try:
+        answers = await asyncio.wait_for(
+            asyncio.gather(*(probe(host) for host in candidates), return_exceptions=True),
+            timeout=timeout,
+        )
+    except TimeoutError:
+        _monitoring_host_cache_put(cluster_id, fingerprint, now)
+        return settings
+    chosen = next((host for host, ok in zip(candidates, answers, strict=False) if ok is True), None)
+    if chosen is None:
+        # Remember an all-unreachable result briefly too, so a dead NodePort
+        # does not trigger kubectl and probes on every status poll.
+        _monitoring_host_cache_put(cluster_id, fingerprint, now)
+        return settings
+    cluster = registry.get_cluster(cluster_id)
+    if cluster is not None:
+        try:
+            registry.persist_discovered_monitoring_endpoints(
+                cluster,
+                plan,
+                prometheus_node_port=prom_np if isinstance(prom_np, int) else None,
+                grafana_node_port=graf_np if isinstance(graf_np, int) else None,
+                host=chosen,
+                host_is_verified=True,
+            )
+            updated = registry.get_cluster_monitoring_settings(cluster_id) or settings
+            _monitoring_host_cache_put(cluster_id, _monitoring_host_fingerprint(updated), now)
+            return updated
+        except Exception:  # noqa: BLE001 - status/verify must still use the in-memory settings
+            logger.debug("Could not persist the reachable monitoring host for %s", cluster_id, exc_info=True)
+    _monitoring_host_cache_put(cluster_id, fingerprint, now)
+    return settings
+
+
+def _stored_prometheus_service_ref(cluster_id: str | None) -> dict[str, Any] | None:
+    """Return the persisted ClusterIP Prometheus Service reference for ``cluster_id``."""
+    if not cluster_id:
+        return None
+    try:
+        from llm_d_lens.db.dao.cluster import ClusterDao  # noqa: PLC0415
+
+        stored = ClusterDao().get_component_detections(cluster_id)
+    except Exception:  # noqa: BLE001 - persistence is an optimisation, never a hard requirement
+        return None
+    if not isinstance(stored, Mapping):
+        return None
+    refs = stored.get("monitoringServiceRefs")
+    if not isinstance(refs, Mapping):
+        return None
+    raw = refs.get("prometheus")
+    if not isinstance(raw, Mapping):
+        return None
+    namespace = str(raw.get("namespace") or "").strip()
+    service = str(raw.get("service") or "").strip()
+    if not _is_valid_dns1123_label(namespace) or not _is_valid_dns1123_subdomain(service):
+        return None
+    raw_port = raw.get("port")
+    port = raw_port if isinstance(raw_port, int) and not isinstance(raw_port, bool) and 1 <= raw_port <= 65535 else None
+    return {"namespace": namespace, "service": service, "port": port}
+
+
 async def resolve_prometheus_endpoint(
     cluster_id: str | None,
     *,
@@ -620,6 +920,11 @@ async def resolve_prometheus_endpoint(
         return None
 
     runner = kubectl_fn or run_kubectl
+    service_ref = _stored_prometheus_service_ref(cluster_id)
+    if service_ref is not None and explicit_ns is not None and service_ref["namespace"] != resolved_ns:
+        # An explicit namespace wins over a stale reference for another namespace.
+        service_ref = None
+    result: Any | None = None
     try:
         result = await runner(
             ["get", "services", "-n", resolved_ns, "-o", "json"],
@@ -628,70 +933,98 @@ async def resolve_prometheus_endpoint(
         )
     except (FileNotFoundError, TimeoutError, OSError):
         logger.debug("kubectl service discovery failed for cluster %s", cluster_id, exc_info=True)
+        result = None
+
+    prom: dict[str, Any] | None = None
+    ref_service: dict[str, Any] | None = None
+    if result is not None and getattr(result, "returncode", 1) == 0:
+        try:
+            payload = json.loads(getattr(result, "stdout", "") or "")
+        except (ValueError, TypeError):
+            payload = None
+        items = payload.get("items") or [] if isinstance(payload, Mapping) else []
+        services = [item for item in items if isinstance(item, Mapping)]
+        if service_ref is not None:
+            # The administrator handoff recorded the exact query Service. Use it
+            # when it still exists instead of name/label matching (which can
+            # select an alertmanager Service containing "prometheus").
+            ref_service = next(
+                (
+                    item
+                    for item in services
+                    if str((item.get("metadata") or {}).get("name") or "") == service_ref["service"]
+                ),
+                None,
+            )
+        prom = ref_service or find_prometheus_service(services)
+
+    if prom is None and service_ref is None:
         if can_cache:
             _cache_set(cache_key, None, now)
         return None
 
-    if getattr(result, "returncode", 1) != 0:
-        if can_cache:
-            _cache_set(cache_key, None, now)
-        return None
-
-    try:
-        payload = json.loads(getattr(result, "stdout", "") or "")
-    except (ValueError, TypeError):
-        if can_cache:
-            _cache_set(cache_key, None, now)
-        return None
-
-    items = payload.get("items") or [] if isinstance(payload, Mapping) else []
-    prom = find_prometheus_service(list(items))
+    service_has_no_nodeport = False
     if prom is None:
-        if can_cache:
-            _cache_set(cache_key, None, now)
-        return None
+        # The edit identity may not be able to list Services in a reused
+        # monitoring namespace. Use the Service reference recorded by the
+        # administrator handoff and open the tunnel directly.
+        forward_namespace = str(service_ref["namespace"])
+        forward_service = str(service_ref["service"])
+        forward_port = int(service_ref.get("port") or _DEFAULT_PROMETHEUS_PORT)
+    else:
+        service_name = str((prom.get("metadata") or {}).get("name") or "")
+        if not _is_valid_dns1123_subdomain(service_name):
+            logger.warning("Rejected invalid Prometheus service name %r for cluster %s", service_name, cluster_id)
+            if can_cache:
+                _cache_set(cache_key, None, now)
+            return None
 
-    service_name = str((prom.get("metadata") or {}).get("name") or "")
-    if not _is_valid_dns1123_subdomain(service_name):
-        logger.warning("Rejected invalid Prometheus service name %r for cluster %s", service_name, cluster_id)
-        if can_cache:
-            _cache_set(cache_key, None, now)
-        return None
-
-    discovered_nodeport = await _resolve_discovered_nodeport(
-        cluster_id,
-        prom,
-        runner,
-        settings,
-        failed_direct_url=failed_direct_url,
-    )
-    if discovered_nodeport is not None:
-        node_url, node_host, node_port = discovered_nodeport
-        _update_cluster_monitoring_metadata(
+        discovered_nodeport = await _resolve_discovered_nodeport(
             cluster_id,
+            prom,
+            runner,
             settings,
-            prometheus_url=node_url,
-            prometheus_node_port=node_port,
-            host=node_host,
+            failed_direct_url=failed_direct_url,
         )
-        endpoint = PrometheusEndpoint(base_url=node_url, source="node_port", namespace=resolved_ns)
-        if can_cache:
-            _cache_set(cache_key, endpoint, now)
-        return endpoint
+        if discovered_nodeport is not None:
+            node_url, node_host, node_port = discovered_nodeport
+            _update_cluster_monitoring_metadata(
+                cluster_id,
+                settings,
+                prometheus_url=node_url,
+                prometheus_node_port=node_port,
+                host=node_host,
+            )
+            endpoint = PrometheusEndpoint(base_url=node_url, source="node_port", namespace=resolved_ns)
+            if can_cache:
+                _cache_set(cache_key, endpoint, now)
+            return endpoint
 
-    service_has_no_nodeport = _extract_service_node_port(prom, _DEFAULT_PROMETHEUS_PORT) is None
-    if failed_direct_url is not None and service_has_no_nodeport:
-        _update_cluster_monitoring_metadata(
-            cluster_id,
-            settings,
-            prometheus_url=None,
-            prometheus_node_port=None,
-            clear_stale=True,
-        )
+        service_has_no_nodeport = _extract_service_node_port(prom, _DEFAULT_PROMETHEUS_PORT) is None
+        if failed_direct_url is not None and service_has_no_nodeport:
+            _update_cluster_monitoring_metadata(
+                cluster_id,
+                settings,
+                prometheus_url=None,
+                prometheus_node_port=None,
+                clear_stale=True,
+            )
 
-    port = service_port(prom, _DEFAULT_PROMETHEUS_PORT)
+        forward_namespace = resolved_ns
+        forward_service = service_name
+        ref_port: int | None = None
+        if service_ref and service_ref.get("service") == service_name:
+            live_ports = {
+                int(port.get("port", 0) or 0)
+                for port in ((prom.get("spec") or {}).get("ports") or [])
+                if isinstance(port, Mapping)
+            }
+            if service_ref.get("port") in live_ports:
+                ref_port = int(service_ref["port"])
+        forward_port = int(ref_port or service_port(prom, _DEFAULT_PROMETHEUS_PORT))
+
     try:
-        forward = await ensure_port_forward(resolved_ns, service_name, port, cluster_id=cluster_id)
+        forward = await ensure_port_forward(forward_namespace, forward_service, forward_port, cluster_id=cluster_id)
     except PortForwardError as exc:
         logger.warning(
             "Unable to open Prometheus port-forward for cluster %s: %s",
@@ -719,7 +1052,7 @@ async def resolve_prometheus_endpoint(
     endpoint = PrometheusEndpoint(
         base_url=f"http://127.0.0.1:{forward.local_port}",
         source="port_forward",
-        namespace=resolved_ns,
+        namespace=forward_namespace,
         local_port=forward.local_port,
     )
     if can_cache:

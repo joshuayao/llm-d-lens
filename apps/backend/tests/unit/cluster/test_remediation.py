@@ -1560,14 +1560,19 @@ def test_render_admin_cleanup_script_allows_cluster_storage_namespace_and_role_k
     idx_rb = script.index("kubectl delete rolebinding lens-storage-operator --namespace lens-storage-283db094")
     idx_role = script.index("kubectl delete role lens-storage-operator --namespace lens-storage-283db094")
     idx_ns = script.index("kubectl delete namespace lens-storage-283db094 --ignore-not-found=true")
-    assert idx_rb < idx_ns
-    assert idx_role < idx_ns
+    # Identity RBAC is removed last so it cannot revoke permissions needed by
+    # earlier deletes.
+    assert idx_rb > idx_ns
+    assert idx_role > idx_ns
 
 
 def test_render_admin_operations_script_emits_storage_rbac_for_sa_user_group_and_unknown(tmp_path):
     import yaml
 
+    from llm_d_lens.cluster.evaluator import storage_operator_role_name
     from llm_d_lens.cluster.operations import build_operations
+
+    storage_role = storage_operator_role_name(CLUSTER_ID)
 
     plan = _plan(
         storage={
@@ -1594,12 +1599,12 @@ def test_render_admin_operations_script_emits_storage_rbac_for_sa_user_group_and
     assert sa_rendered.warnings == ()
     assert sa_rendered.admin_operations == ("storage.namespace", "storage.pv", "storage.pvc")
     ns_done_idx = sa_rendered.script.index("append_done storage.namespace")
-    rbac_idx = sa_rendered.script.index(f"# storage RBAC: lens-storage-operator in {storage_ns}")
+    rbac_idx = sa_rendered.script.index(f"# storage RBAC: {storage_role} in {storage_ns}")
     pvc_idx = sa_rendered.script.index("# operation: storage.pvc")
     assert ns_done_idx < rbac_idx < pvc_idx
     assert "ClusterRole" not in sa_rendered.script
     assert (
-        f"if ! kubectl get rolebinding lens-storage-operator --namespace {storage_ns} >/dev/null 2>&1; then"
+        f"if ! kubectl get rolebinding {storage_role} --namespace {storage_ns} >/dev/null 2>&1; then"
         in sa_rendered.script
     )
 
@@ -1640,8 +1645,8 @@ def test_render_admin_operations_script_emits_storage_rbac_for_sa_user_group_and
     for yaml_file in sorted(applied_dir.glob("manifests-*.yaml")):
         docs.extend(doc for doc in yaml.safe_load_all(yaml_file.read_text()) if doc)
     kinds = [(doc["kind"], doc["metadata"]["name"], doc["metadata"].get("namespace")) for doc in docs]
-    assert ("Role", "lens-storage-operator", storage_ns) in kinds
-    assert ("RoleBinding", "lens-storage-operator", storage_ns) in kinds
+    assert ("Role", storage_role, storage_ns) in kinds
+    assert ("RoleBinding", storage_role, storage_ns) in kinds
     rb_doc = next(doc for doc in docs if doc["kind"] == "RoleBinding")
     assert rb_doc["subjects"] == [{"kind": "ServiceAccount", "name": "runner-sa", "namespace": "team-inference"}]
 
@@ -1673,7 +1678,7 @@ def test_render_admin_operations_script_emits_storage_rbac_for_sa_user_group_and
             "kubectl get namespace -- team-storage >/dev/null 2>&1 || kubectl create namespace -- team-storage"
             in ug_rendered.script
         )
-        assert ug_rendered.script.index("# storage RBAC: lens-storage-operator in team-storage") < (
+        assert ug_rendered.script.index(f"# storage RBAC: {storage_role} in team-storage") < (
             ug_rendered.script.index("# operation: storage.pvc")
         )
 
@@ -1686,10 +1691,9 @@ def test_render_admin_operations_script_emits_storage_rbac_for_sa_user_group_and
         storage_rbac_namespace=storage_ns,
         storage_rbac_subject={"kind": "unknown", "overrideRequired": True},
     )
-    assert any("lens-storage-operator" in w and "without a RoleBinding" in w for w in unknown_rendered.warnings)
+    assert any(storage_role in w and "without a RoleBinding" in w for w in unknown_rendered.warnings)
     assert (
-        f"# kubectl -n {storage_ns} create rolebinding lens-storage-operator --role=lens-storage-operator"
-        in unknown_rendered.script
+        f"# kubectl -n {storage_ns} create rolebinding {storage_role} --role={storage_role}" in unknown_rendered.script
     )
 
     # 4. Invalid namespace or subject fails closed with AdminScriptValidationError
@@ -3928,6 +3932,65 @@ def test_gateway_manifests_reuses_an_existing_matching_gatewayclass():
     assert syntax.returncode == 0, syntax.stderr
 
 
+def test_admin_cleanup_script_deletes_identity_rbac_after_resources_and_namespaces():
+    generated = render_admin_cleanup_script(
+        cluster_id=CLUSTER_ID,
+        operations=[
+            CleanupOperation(
+                id="lens-namespace.rbac.role",
+                title="Delete Lens namespace operator Role",
+                kind="role",
+                name="lens-namespace-operator-01234567",
+                namespace=LENS_NAMESPACE,
+                required=False,
+            ),
+            CleanupOperation(
+                id="lens-namespace.rbac.binding",
+                title="Delete Lens namespace operator RoleBinding",
+                kind="rolebinding",
+                name="lens-namespace-operator-01234567",
+                namespace=LENS_NAMESPACE,
+                required=False,
+            ),
+            CleanupOperation(
+                id="hf-secret.secret",
+                title="Delete HF token Secret",
+                kind="secret",
+                name="hf-token",
+                namespace=LENS_NAMESPACE,
+                required=False,
+            ),
+            CleanupOperation(
+                id="handoff.marker",
+                title="Delete handoff marker",
+                kind="configmap",
+                name="lens-admin-handoff-01234567",
+                namespace=LENS_NAMESPACE,
+                required=False,
+            ),
+            CleanupOperation(
+                id="gateway.namespace",
+                title="Delete Gateway namespace",
+                kind="namespace",
+                name=LENS_NAMESPACE,
+                namespace=None,
+                required=False,
+            ),
+        ],
+    )
+
+    script = generated.script
+    assert script.index("kubectl delete role lens-namespace-operator-01234567") > script.index(
+        "kubectl delete secret hf-token"
+    )
+    assert script.index("kubectl delete role lens-namespace-operator-01234567") > script.index(
+        "kubectl delete configmap lens-admin-handoff-01234567"
+    )
+    assert script.index("kubectl delete role lens-namespace-operator-01234567") > script.index(
+        "kubectl delete namespace lens-system-0123456789abcdef"
+    )
+
+
 def test_admin_script_grants_the_lens_namespace_operator_role():
     from llm_d_lens.cluster.capabilities import CheckRule
 
@@ -3970,12 +4033,14 @@ def test_admin_script_grants_the_lens_namespace_operator_role():
     for block in re.findall(r"LENS_BASE64_[A-Z0-9]+'\n(.+?)\nLENS_BASE64_", generated.script, re.S):
         documents.extend(doc for doc in yaml.safe_load_all(base64.b64decode(block).decode()) if doc)
     role = next(
-        doc for doc in documents if doc.get("kind") == "Role" and doc["metadata"]["name"] == "lens-namespace-operator"
+        doc
+        for doc in documents
+        if doc.get("kind") == "Role" and doc["metadata"]["name"].startswith("lens-namespace-operator")
     )
     binding = next(
         doc
         for doc in documents
-        if doc.get("kind") == "RoleBinding" and doc["metadata"]["name"] == "lens-namespace-operator"
+        if doc.get("kind") == "RoleBinding" and doc["metadata"]["name"].startswith("lens-namespace-operator")
     )
     assert role["metadata"]["namespace"] == plan.lens_namespace
     assert any("pods/portforward" in rule["resources"] for rule in role["rules"])

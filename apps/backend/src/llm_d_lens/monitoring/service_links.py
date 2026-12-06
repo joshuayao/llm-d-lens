@@ -126,13 +126,14 @@ def service_port(item: dict, default: int) -> int:
     ports = (item.get("spec") or {}).get("ports") or []
     if not ports:
         return default
-    # Prefer the operator's named query port when a reused stack exposes it.
-    for port in ports:
-        if str(port.get("name") or "").lower() in {"web", "http-web", "http"}:
-            return int(port.get("port", default) or default)
+    # Prefer the expected numeric query port (Prometheus 9090, Grafana 80/3000),
+    # then the operator's named query port.
     for port in ports:
         if int(port.get("port", 0) or 0) == default:
             return default
+    for port in ports:
+        if str(port.get("name") or "").lower() in {"web", "http-web", "http"}:
+            return int(port.get("port", default) or default)
     return int(ports[0].get("port", default) or default)
 
 
@@ -151,31 +152,86 @@ def _is_headless_service(item: dict) -> bool:
     return str((item.get("spec") or {}).get("clusterIP") or "").lower() == "none"
 
 
-def find_prometheus_service(items: list[dict]) -> dict | None:
-    """Find a Prometheus *query* Service in a reused stack.
+_NON_PROMETHEUS_SERVICE_NAME_PARTS = (
+    "alertmanager",
+    "operator",
+    "node-exporter",
+    "kube-state-metrics",
+    "pushgateway",
+    "blackbox",
+    "thanos",
+)
 
-    prometheus-operator services carry ``operated-prometheus=true``; some
-    platform installs retain only ``app.kubernetes.io/name=prometheus``. The
-    headless ``prometheus-operated`` service only supports StatefulSet DNS and
-    cannot be exposed as a NodePort, so a non-headless match always wins.
-    """
-    candidates: list[tuple[int, dict]] = []
-    for item in items:
-        if _is_headless_service(item):
+
+def _service_selector(item: dict) -> dict[str, str]:
+    return {str(key): str(value) for key, value in ((item.get("spec") or {}).get("selector") or {}).items()}
+
+
+def _has_prometheus_query_port(item: dict) -> bool:
+    ports = (item.get("spec") or {}).get("ports") or []
+    for port in ports:
+        try:
+            if int(port.get("port", 0) or 0) == 9090:
+                return True
+        except (TypeError, ValueError):
             continue
-        labels = _service_labels(item)
-        if labels.get("operated-prometheus", "").lower() == "true":
-            candidates.append((0, item))
-        elif labels.get("app.kubernetes.io/name", "").lower() == "prometheus":
-            candidates.append((1, item))
-        elif labels.get("app", "").lower() == "prometheus":
-            candidates.append((2, item))
-    if candidates:
-        return sorted(candidates, key=lambda item: item[0])[0][1]
-    return find_service(
-        [item for item in items if not _is_headless_service(item)],
-        lambda name: name.endswith("-prometheus") or "prometheus" in name,
-    )
+    return False
+
+
+def _prometheus_service_score(item: dict) -> int | None:
+    name = service_name(item)
+    labels = _service_labels(item)
+    selector = _service_selector(item)
+    if selector.get("app.kubernetes.io/name", "").lower() == "prometheus":
+        return 0
+    if selector.get("operator.prometheus.io/name"):
+        return 0
+    if labels.get("operated-prometheus", "").lower() == "true":
+        return 0
+    if labels.get("app.kubernetes.io/name", "").lower() == "prometheus":
+        return 1
+    if "prometheus" in labels.get("app", "").lower():
+        return 1
+    if _has_prometheus_query_port(item):
+        return 1
+    if name.endswith("-prometheus") or name == "prometheus":
+        return 2
+    if "prometheus" in name:
+        return 3
+    return None
+
+
+def find_prometheus_service(items: list[dict]) -> dict | None:
+    """Find the Prometheus *query* Service in a reused stack.
+
+    Prefer Services that select Prometheus pods (or carry the operator's
+    ``operated-prometheus`` label / a 9090 query port) and never mistake
+    alertmanager, the operator, node-exporter, kube-state-metrics, pushgateway,
+    blackbox or thanos sidecars for it. The headless ``prometheus-operated``
+    Service only supports StatefulSet DNS; it is skipped when a non-headless
+    match exists but remains the final fallback because it can be used through
+    ``kubectl port-forward service/<name>`` (never as a NodePort or URL).
+    """
+    non_headless = [item for item in items if not _is_headless_service(item)]
+    headless = [item for item in items if _is_headless_service(item)]
+    regular = [
+        item
+        for item in non_headless
+        if not any(part in service_name(item) for part in _NON_PROMETHEUS_SERVICE_NAME_PARTS)
+    ]
+    regular_headless = [
+        item for item in headless if not any(part in service_name(item) for part in _NON_PROMETHEUS_SERVICE_NAME_PARTS)
+    ]
+    for pool in (regular, non_headless, regular_headless):
+        scored: list[tuple[int, int, str, dict]] = []
+        for item in pool:
+            score = _prometheus_service_score(item)
+            if score is None:
+                continue
+            scored.append((score, 0 if _has_prometheus_query_port(item) else 1, service_name(item), item))
+        if scored:
+            return sorted(scored, key=lambda entry: entry[:3])[0][3]
+    return None
 
 
 def find_grafana_service(items: list[dict]) -> dict | None:
@@ -189,7 +245,7 @@ def find_grafana_service(items: list[dict]) -> dict | None:
     return find_service(items, lambda name: "grafana" in name)
 
 
-def prometheus_monitor_labels(cluster_id: str | None) -> dict[str, str]:
+def prometheus_monitor_labels(cluster_id: str | None, *, kind: str = "serviceMonitor") -> dict[str, str]:
     """Selector labels a reused Prometheus requires on Lens ServiceMonitors."""
     if not cluster_id:
         return {}
@@ -200,10 +256,104 @@ def prometheus_monitor_labels(cluster_id: str | None) -> dict[str, str]:
         stored = ClusterDao().get_component_detections(cluster_id)
         entry = authoritative_locations(stored).get("monitoring") or {}
         metadata = entry.get("metadata") if isinstance(entry.get("metadata"), Mapping) else {}
-        labels = metadata.get("monitorLabels") if isinstance(metadata, Mapping) else None
+        labels = None
+        if isinstance(metadata, Mapping):
+            labels = metadata.get(f"{kind}Labels") or metadata.get("monitorLabels")
         return {str(key): str(value) for key, value in (labels.items() if isinstance(labels, Mapping) else ()) if key}
     except Exception:  # noqa: BLE001 - no reuse metadata means Lens' own stack selects all monitors
         return {}
+
+
+def _label_expression_matches(expression: Mapping[str, Any], labels: Mapping[str, Any]) -> bool:
+    key = str(expression.get("key") or "")
+    operator = str(expression.get("operator") or "")
+    values = [str(value) for value in (expression.get("values") or [])]
+    present = key in labels
+    value = str(labels.get(key))
+    if operator == "In":
+        return present and value in values
+    if operator == "NotIn":
+        return not present or value not in values
+    if operator == "Exists":
+        return present
+    if operator == "DoesNotExist":
+        return not present
+    return False
+
+
+def prometheus_monitor_matches(
+    monitor: Mapping[str, Any],
+    *,
+    service_selector: Mapping[str, str],
+    monitoring_labels: Mapping[str, str],
+    target_namespace: str,
+    monitor_namespace: str,
+    service_labels: Mapping[str, str] | None = None,
+    own_monitor_name: str | None = None,
+) -> bool:
+    """Python parity for the bash accelerator monitor-matching rules.
+
+    ``own_monitor_name`` excludes Lens's own target monitor: the reconciler
+    treats only *foreign* matches as a reason to skip applying its monitor, so
+    an older Lens-owned ServiceMonitor is refreshed.
+    """
+    spec = monitor.get("spec") if isinstance(monitor.get("spec"), Mapping) else {}
+    selector = spec.get("selector") if isinstance(spec, Mapping) else {}
+    match_labels = selector.get("matchLabels") if isinstance(selector, Mapping) else {}
+    expressions = selector.get("matchExpressions") if isinstance(selector, Mapping) else ()
+    metadata = monitor.get("metadata") if isinstance(monitor.get("metadata"), Mapping) else {}
+    labels = metadata.get("labels") if isinstance(metadata, Mapping) else {}
+    if own_monitor_name and str(metadata.get("name") or "") == own_monitor_name:
+        return False
+    if not all(
+        isinstance(match_labels, Mapping) and match_labels.get(key) == value for key, value in service_selector.items()
+    ):
+        return False
+    if not all(
+        isinstance(expression, Mapping) and _label_expression_matches(expression, service_labels or service_selector)
+        for expression in expressions or ()
+    ):
+        return False
+    if not all(isinstance(labels, Mapping) and labels.get(key) == value for key, value in monitoring_labels.items()):
+        return False
+    namespace_selector = spec.get("namespaceSelector") if isinstance(spec, Mapping) else {}
+    if not isinstance(namespace_selector, Mapping) or not namespace_selector:
+        return monitor_namespace == target_namespace
+    if namespace_selector.get("any") is True:
+        return True
+    names = namespace_selector.get("matchNames")
+    return isinstance(names, list) and target_namespace in {str(name) for name in names}
+
+
+def prometheus_monitor_namespace_admits(
+    cluster_id: str | None,
+    namespace: str,
+    *,
+    kind: str = "serviceMonitor",
+) -> bool:
+    """Whether the reused Prometheus scans ServiceMonitors/PodMonitors in ``namespace``."""
+    if not namespace:
+        return False
+    if not cluster_id:
+        return True
+    try:
+        from llm_d_lens.cluster.component_detection import authoritative_locations  # noqa: PLC0415
+        from llm_d_lens.db.dao.cluster import ClusterDao  # noqa: PLC0415
+
+        stored = ClusterDao().get_component_detections(cluster_id)
+        entry = authoritative_locations(stored).get("monitoring") or {}
+        metadata = entry.get("metadata") if isinstance(entry.get("metadata"), Mapping) else {}
+        selector = metadata.get(f"{kind}NamespaceSelector") if isinstance(metadata, Mapping) else None
+        if not isinstance(selector, Mapping) or not selector:
+            return True
+        if selector.get("any") is True:
+            return True
+        match_names = selector.get("matchNames")
+        if isinstance(match_names, list):
+            return namespace in {str(name) for name in match_names}
+        return False
+    except Exception:  # noqa: BLE001 - unknown selector falls back to the Lens namespace
+        return True
 
 
 @dataclass(frozen=True)
@@ -231,6 +381,19 @@ class GrafanaDashboardPlacement:
         return labels
 
 
+def _dashboard_scope_names(raw: Any) -> tuple[str, ...]:
+    """The specific namespaces a Grafana dashboard sidecar watches, if known."""
+    text = str(raw or "").strip()
+    if not text or text.upper() == "ALL":
+        return ()
+    names: list[str] = []
+    for part in text.split(","):
+        candidate = part.strip()
+        if candidate and _DNS1123_LABEL_RE.fullmatch(candidate) and candidate not in names:
+            names.append(candidate)
+    return tuple(names)
+
+
 def grafana_dashboard_placement(
     cluster_id: str | None,
     *,
@@ -239,11 +402,16 @@ def grafana_dashboard_placement(
 ) -> GrafanaDashboardPlacement:
     """Resolve dashboards for a reused or Lens-installed Grafana.
 
-    Reads the persisted ``monitoring.grafana`` detection metadata. A reused
-    Grafana without a discoverable dashboard sidecar yields ``sidecar=False`` so
-    callers can warn and skip writing ConfigMaps instead of modifying it.
+    Reads the persisted ``monitoring.grafana`` detection metadata. Dashboards
+    default to the Lens namespace whenever one is configured: before detection
+    proves otherwise, the sidecar may watch ``ALL`` namespaces, and writing to a
+    platform-owned namespace would both widen the edit identity's RBAC and flip
+    after the administrator run. Only a detected specific namespace list that
+    excludes the Lens namespace moves placement there. A reused Grafana without
+    a discoverable dashboard sidecar yields ``sidecar=False`` so callers can warn
+    and skip writing ConfigMaps instead of modifying it.
     """
-    namespace = default_namespace
+    namespace = lens_namespace or default_namespace
     label = "grafana_dashboard"
     label_value = "1"
     folder: str | None = None
@@ -264,12 +432,17 @@ def grafana_dashboard_placement(
             entry = authoritative_locations(stored).get("monitoring.grafana") or {}
             reused = str(entry.get("state") or "") == COMPONENT_STATE_SKIPPED
             metadata = entry.get("metadata") if isinstance(entry.get("metadata"), Mapping) else {}
-            discovered_ns = str(metadata.get("dashboardNamespace") or "").strip()
-            if discovered_ns and discovered_ns.upper() != "ALL":
-                if _DNS1123_LABEL_RE.fullmatch(discovered_ns):
-                    namespace = discovered_ns
-            elif reused:
-                namespace = lens_namespace or default_namespace
+            scopes = _dashboard_scope_names(metadata.get("dashboardNamespace"))
+            if scopes and lens_namespace in scopes:
+                namespace = lens_namespace
+            elif scopes:
+                # The sidecar watches a specific list. Prefer the Grafana
+                # namespace when it is in that list; otherwise use the first
+                # configured namespace (there is no Lens namespace to fall back
+                # to that the sidecar would read).
+                namespace = default_namespace if default_namespace in scopes else scopes[0]
+            elif lens_namespace:
+                namespace = lens_namespace
             label = str(metadata.get("dashboardLabel") or label)
             label_value = str(metadata.get("dashboardLabelValue") or label_value)
             folder = str(metadata.get("dashboardFolder") or "").strip() or None

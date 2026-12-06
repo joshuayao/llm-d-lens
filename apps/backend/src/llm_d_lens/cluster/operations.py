@@ -2429,6 +2429,91 @@ def _cluster_checks(
     )
 
 
+def _monitoring_verify_checks(
+    plan: ProvisioningPlan,
+    *,
+    monitoring_namespace: str,
+    grafana_namespace: str,
+) -> tuple[CheckRule, ...]:
+    """Checks ``monitoring.verify`` needs to resolve the Prometheus endpoint.
+
+    An explicit ``prometheusUrl`` is health-checked directly, so Lens touches no
+    namespace objects. Otherwise verify reads Services and opens a port-forward
+    to a ClusterIP Prometheus, which needs Service discovery plus pod
+    port-forward access in the monitoring namespace. A separate Grafana
+    namespace is read only to discover its Service.
+    """
+    monitoring = plan.monitoring
+    if monitoring.prometheus_url:
+        return ()
+    checks: list[CheckRule] = [
+        *_ns_checks(("services", "pods"), api_group="", verbs=("get", "list"), namespace=monitoring_namespace),
+        CheckRule(
+            verb="create",
+            api_group="",
+            resource="pods",
+            subresource="portforward",
+            scope="namespace",
+            namespace=monitoring_namespace,
+        ),
+    ]
+    if grafana_namespace != monitoring_namespace:
+        checks.extend(_ns_checks(("services",), api_group="", verbs=("get", "list"), namespace=grafana_namespace))
+    return tuple(checks)
+
+
+def _monitoring_dashboard_checks(
+    *,
+    cluster_id: str | None,
+    namespace: str,
+    sidecar: bool,
+) -> tuple[CheckRule, ...]:
+    """Checks Lens needs to write its dashboard ConfigMaps into ``namespace``.
+
+    ``create`` cannot be restricted by ``resourceNames`` in RBAC. Read, patch
+    and delete are scoped to the deterministic dashboard ConfigMap names so the
+    edit identity cannot modify unrelated ConfigMaps in a shared namespace.
+    """
+    if not sidecar:
+        return ()
+    from llm_d_lens.monitoring.cluster_stack.service import dashboard_configmap_names  # noqa: PLC0415
+
+    checks: list[CheckRule] = [
+        CheckRule(verb="create", api_group="", resource="configmaps", scope="namespace", namespace=namespace)
+    ]
+    for name in dashboard_configmap_names(cluster_id):
+        for verb in ("get", "patch", "delete"):
+            checks.append(
+                CheckRule(
+                    verb=verb,
+                    api_group="",
+                    resource="configmaps",
+                    scope="namespace",
+                    namespace=namespace,
+                    name=name,
+                )
+            )
+    return tuple(checks)
+
+
+def _detected_exporter_namespace(cluster_id: str | None, provider_id: str, fallback: str) -> str:
+    """Where detection recorded an existing accelerator exporter, else the Lens namespace."""
+    if not cluster_id:
+        return fallback
+    try:
+        from llm_d_lens.cluster.component_detection import authoritative_locations  # noqa: PLC0415
+        from llm_d_lens.db.dao.cluster import ClusterDao  # noqa: PLC0415
+
+        locations = authoritative_locations(ClusterDao().get_component_detections(cluster_id))
+        entry = locations.get(f"exporter:{provider_id}") or {}
+        namespace = str(entry.get("namespace") or "").strip()
+        if namespace and namespace == namespace.lower() and len(namespace) <= 63:
+            return namespace
+    except Exception:  # noqa: BLE001, S110 - detection metadata is optional
+        pass
+    return fallback
+
+
 def _monitoring_operations(plan: ProvisioningPlan, *, cluster_id: str | None = None) -> list[Operation]:
     from llm_d_lens.monitoring.accelerator.registry import (  # noqa: PLC0415
         get_registered_provider,
@@ -2438,6 +2523,7 @@ def _monitoring_operations(plan: ProvisioningPlan, *, cluster_id: str | None = N
         GRAFANA_RELEASE,
         KUBE_PROMETHEUS_STACK_RELEASE,
         render_accelerator_exporter_script,
+        render_accelerator_monitor_reconcile_script,
         render_grafana_script,
         render_monitoring_stack_script,
     )
@@ -2446,7 +2532,11 @@ def _monitoring_operations(plan: ProvisioningPlan, *, cluster_id: str | None = N
     monitoring_ns = monitoring.namespace or MONITORING_NAMESPACE
     grafana_ns = monitoring.grafana_namespace or monitoring_ns
     grafana_enabled_in_stack = grafana_ns == monitoring_ns
-    from llm_d_lens.monitoring.service_links import grafana_dashboard_placement  # noqa: PLC0415
+    from llm_d_lens.monitoring.service_links import (  # noqa: PLC0415
+        grafana_dashboard_placement,
+        prometheus_monitor_labels,
+        prometheus_monitor_namespace_admits,
+    )
 
     dashboard_placement = grafana_dashboard_placement(
         cluster_id,
@@ -2573,9 +2663,15 @@ def _monitoring_operations(plan: ProvisioningPlan, *, cluster_id: str | None = N
                 step="monitoring",
                 title="Provision Lens Grafana dashboards",
                 scope="cluster",
-                namespace=grafana_ns,
-                apply=OperationApply(kind="lens", namespace=grafana_ns),
-                requirement=OperationRequirement(checks=()),
+                namespace=dashboard_placement.namespace,
+                apply=OperationApply(kind="lens", namespace=dashboard_placement.namespace),
+                requirement=OperationRequirement(
+                    checks=_monitoring_dashboard_checks(
+                        cluster_id=cluster_id,
+                        namespace=dashboard_placement.namespace,
+                        sidecar=dashboard_placement.sidecar,
+                    )
+                ),
                 depends_on=("monitoring.grafana",),
                 executor="lens",
                 lens_action="monitoring-dashboards",
@@ -2603,7 +2699,11 @@ def _monitoring_operations(plan: ProvisioningPlan, *, cluster_id: str | None = N
             if mode is None and selected_modes:
                 mode = sorted(selected_modes)[0]
 
-            exporter_namespace = plan.lens_namespace
+            exporter_namespace = _detected_exporter_namespace(
+                cluster_id,
+                provider_id,
+                plan.lens_namespace,
+            )
             exporter_checks = _combine_checks(
                 _cluster_checks(("namespaces",), api_group="", verbs=("get", "create", "patch")),
                 _cluster_checks(("daemonsets",), api_group="apps", verbs=("get", "list")),
@@ -2649,6 +2749,7 @@ def _monitoring_operations(plan: ProvisioningPlan, *, cluster_id: str | None = N
                             namespace=exporter_namespace,
                             access_mode=mode,
                             monitoring_namespace=monitoring_ns,
+                            lens_namespace=plan.lens_namespace,
                             cluster_id=cluster_id,
                         ),
                         namespace=exporter_namespace,
@@ -2663,6 +2764,65 @@ def _monitoring_operations(plan: ProvisioningPlan, *, cluster_id: str | None = N
                     component_key=f"exporter:{provider_id}",
                 )
             )
+            monitor_spec = provider.monitor_spec(cluster_id)
+            monitor_labels = prometheus_monitor_labels(cluster_id, kind="serviceMonitor")
+            monitor_namespace = (
+                plan.lens_namespace
+                if prometheus_monitor_namespace_admits(cluster_id, plan.lens_namespace, kind="serviceMonitor")
+                else monitoring_ns
+            )
+            monitor_checks = _combine_checks(
+                _cluster_checks(("customresourcedefinitions",), api_group="apiextensions.k8s.io", verbs=("get",)),
+                _ns_checks(
+                    ("services",),
+                    api_group="",
+                    verbs=("get", "list"),
+                    namespace=exporter_namespace,
+                ),
+                _ns_checks(
+                    ("servicemonitors", "podmonitors"),
+                    api_group="monitoring.coreos.com",
+                    verbs=("get", "list", "create", "update", "patch", "delete"),
+                    namespace=monitor_namespace,
+                ),
+            )
+            operations.append(
+                Operation(
+                    id=f"monitoring.accelerator.{provider_id}.monitor",
+                    step="monitoring",
+                    title=(
+                        f"Ensure {cap.display_name} metrics are scraped by the reused Prometheus "
+                        f"({monitor_spec.monitor_name})"
+                    ),
+                    scope="cluster",
+                    namespace=monitor_namespace,
+                    apply=OperationApply(
+                        kind="command",
+                        argv=("bash", "-s"),
+                        stdin=render_accelerator_monitor_reconcile_script(
+                            provider_id=provider_id,
+                            monitor_name=monitor_spec.monitor_name,
+                            service_name_pattern=monitor_spec.service_name_pattern,
+                            exporter_namespace=exporter_namespace,
+                            monitoring_namespace=monitoring_ns,
+                            monitor_namespace=monitor_namespace,
+                            monitoring_labels=monitor_labels,
+                            metrics_port_names=monitor_spec.metrics_port_names,
+                            metrics_port_numbers=monitor_spec.metrics_port_numbers,
+                            endpoint_relabelings=monitor_spec.endpoint_relabelings,
+                            cluster_id=cluster_id,
+                        ),
+                        namespace=monitor_namespace,
+                        apply_options=ApplyOptions(timeout_seconds=120),
+                    ),
+                    requirement=OperationRequirement(checks=monitor_checks),
+                    # The exporter install may be skipped-existing, but scrape
+                    # configuration still has to be reconciled afterwards.
+                    depends_on=(f"monitoring.accelerator.{provider_id}",),
+                    executor="auto",
+                    admin_only=False,
+                )
+            )
 
     verify_depends_on = tuple(operation.id for operation in operations)
     operations.append(
@@ -2673,7 +2833,13 @@ def _monitoring_operations(plan: ProvisioningPlan, *, cluster_id: str | None = N
             scope="cluster",
             namespace=monitoring_ns,
             apply=OperationApply(kind="lens", namespace=monitoring_ns),
-            requirement=OperationRequirement(checks=()),
+            requirement=OperationRequirement(
+                checks=_monitoring_verify_checks(
+                    plan,
+                    monitoring_namespace=monitoring_ns,
+                    grafana_namespace=grafana_ns,
+                )
+            ),
             depends_on=verify_depends_on,
             executor="lens",
             lens_action="monitoring-verify",

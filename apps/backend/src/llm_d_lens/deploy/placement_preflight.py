@@ -79,8 +79,11 @@ def _untolerated_blocking_taints(pod: dict, node: dict) -> list[dict[str, str]]:
 
 def _node_blocker_details(pod: dict, nodes: list[dict]) -> list[str]:
     details: list[str] = []
+    node_selector = pod.get("nodeSelector") or {}
     for index, node in enumerate(nodes):
-        name = str((node.get("metadata") or {}).get("name") or f"node-{index}")
+        metadata = node.get("metadata") or {}
+        name = str(metadata.get("name") or f"node-{index}")
+        labels = metadata.get("labels") or {}
         conds = extract_node_conditions(node)
         reasons: list[str] = []
         if not conds["ready"]:
@@ -90,6 +93,12 @@ def _node_blocker_details(pod: dict, nodes: list[dict]) -> list[str]:
         for field_name, cond_label in _PRESSURE_LABELS:
             if conds[field_name]:
                 reasons.append(f"{cond_label}=True")
+        for key, value in node_selector.items():
+            actual = labels.get(key)
+            if actual is None:
+                reasons.append(f"missing label {key}={value}")
+            elif str(actual) != str(value):
+                reasons.append(f"label {key}={value} mismatch (node has {key}={actual})")
         for taint in _untolerated_blocking_taints(pod, node):
             reasons.append(f"untolerated taint {taint['key']}:{taint['effect']}")
         if reasons:
@@ -238,6 +247,18 @@ def placement_preflight(
                 if blocker_details
                 else "No eligible node can fit this Pod's requests."
             )
+            selector_keys = set((pod.get("nodeSelector") or {}).keys())
+            if (
+                inventory_source == "prometheus"
+                and selector_keys
+                and not any(
+                    selector_keys & set(((node.get("metadata") or {}).get("labels") or {}).keys()) for node in nodes
+                )
+            ):
+                message += (
+                    " No accelerator metrics were found in Prometheus for this cluster's nodes; "
+                    "ensure the accelerator exporter is scraped by the reused Prometheus."
+                )
             errors.append(
                 {
                     "code": "NO_NODE_FITS_POD",

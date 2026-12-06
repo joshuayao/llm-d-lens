@@ -547,10 +547,28 @@ class OptimizedBaselineGuideAdapter(GuideAdapter):
         namespace = str(execution["namespace"])
         if self._policy.retain_namespace_on_failure and not force:
             return {"cleaned_up": False, "retained": True, "output": "", "error": None}
+        release = str(execution.get("router_release_name") or self._policy.router_release_name or "")
+        helm_error: str | None = None
+        if release:
+            # Uninstall the Router release before deleting the namespace. Helm
+            # owns cluster-scoped Router RBAC (e.g. <release>-<namespace>-epp);
+            # deleting only the namespace leaves those objects behind.
+            try:
+                helm_status, helm_stdout, helm_stderr = await self._command_runner(
+                    ["helm", "uninstall", release, "--namespace", namespace]
+                )
+            except (FileNotFoundError, OSError, TimeoutError) as error:
+                helm_error = f"Router Helm release cleanup failed: {error}"
+            else:
+                if helm_status != 0:
+                    helm_detail = (helm_stderr or helm_stdout or "").strip()
+                    if "not found" not in helm_detail.lower():
+                        helm_error = helm_detail or "Router Helm release cleanup failed"
         status, stdout, stderr = await self._command_runner(
             ["kubectl", "delete", "namespace", namespace, "--ignore-not-found=true"]
         )
-        return {"cleaned_up": status == 0, "output": stdout, "error": stderr or None}
+        error = helm_error or stderr or None
+        return {"cleaned_up": status == 0 and helm_error is None, "output": stdout, "error": error}
 
     def remove_rendered_overlay(self, artifact: GuideDeploymentArtifact) -> bool:
         """Remove a deployment-owned overlay without touching the upstream Guide."""

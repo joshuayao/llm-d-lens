@@ -41,8 +41,8 @@ Envoy AI Gateway/GKE 使用 TLS。发布时会同步修复旧版 Envoy sidecar �
 
 **Gateway connections** 条目只有在已知服务端点实际通过 HTTP 探测后才标记为就绪。
 Lens 会持久化管理员脚本（包括复用 Gateway 时）发现的 NodePort 和派生公网 URL，
-绝不会覆盖你配置的 URL。仅有 Gateway 地址不会被视为可用，Kubernetes API server
-主机也绝不会被当作 Gateway。使用 Envoy AI Gateway 时，请求必须携带基础模型的
+绝不会覆盖你配置的 URL。仅有 Gateway 地址不会被视为可用，但带已知 NodePort 的 kubeconfig API server
+主机是有效候选（单节点集群的节点 IP 就是该主机）；未配置且不带端口的 API server 候选会被忽略。使用 Envoy AI Gateway 时，请求必须携带基础模型的
 `X-Gateway-Base-Model-Name` 请求头；生成的 cURL 示例已包含它。
 
 需要记录流式请求用量时，保留 `"stream_options": {"include_usage": true}`。

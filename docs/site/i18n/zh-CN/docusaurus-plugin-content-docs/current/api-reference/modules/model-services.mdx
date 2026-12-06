@@ -216,7 +216,7 @@ import TabItem from '@theme/TabItem';
 
 ### 获取网关连接信息
 
-返回客户端用于配置其 OpenAI 客户端的 Gateway 连接信息。每个集群都运行自己的 Gateway，因此响应会为调用方可访问的每个集群分别列出一条连接；当设置了 `LENS_MODEL_GATEWAY_PUBLIC_URL` 时，它会作为单一覆盖值应用到每个集群。管理员脚本会发现数据面 Service（包括位于 Envoy 控制器命名空间的 Service）、其 `http` NodePort 和节点地址；当 `externalTrafficPolicy=Local` 时，会选择托管就绪 Envoy endpoint 的节点。Lens 会持久化发现的 `gatewayPort` 和派生的公网 URL，但不会覆盖用户配置的 `gatewayPublicUrl`。只有已知服务端点实际通过 HTTP 探测时 `ready` 才为 true：仅有 Gateway 状态地址不会被探测，Kubernetes API server 主机也会被过滤，绝不会作为 Gateway 上报。
+返回客户端用于配置其 OpenAI 客户端的 Gateway 连接信息。每个集群都运行自己的 Gateway，因此响应会为调用方可访问的每个集群分别列出一条连接；当设置了 `LENS_MODEL_GATEWAY_PUBLIC_URL` 时，它会作为单一覆盖值应用到每个集群。管理员脚本会发现数据面 Service（包括位于 Envoy 控制器命名空间的 Service）、其 `http` NodePort 和节点地址；当 `externalTrafficPolicy=Local` 时，会选择托管就绪 Envoy endpoint 的节点。Lens 会持久化发现的 `gatewayPort` 和派生的公网 URL，但不会覆盖用户配置的 `gatewayPublicUrl`。只有已知服务端点实际通过 HTTP 探测时 `ready` 才为 true：仅有 Gateway 状态地址不会被探测。未配置且不带端口的 kubeconfig API server 主机候选会被丢弃，但带已知 NodePort 的 API server 主机是有效候选（单节点集群的节点 IP 就是该主机）；显式配置的公网 URL 始终保留。
 
 <Tabs>
   <TabItem value="rest-api" label="REST API">

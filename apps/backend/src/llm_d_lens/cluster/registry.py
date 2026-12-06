@@ -1103,13 +1103,17 @@ def persist_discovered_monitoring_endpoints(
     prometheus_node_port: int | None = None,
     grafana_node_port: int | None = None,
     host: str | None = None,
+    host_is_verified: bool = False,
 ) -> dict[str, Any]:
     """Merge runtime-discovered monitoring endpoints into ``provisioning_plan['monitoring']``.
 
     Explicit user-configured values are never overwritten, ``plan_hash`` stays
     invariant via ``autoDiscovered``, persistence uses
     ``ClusterDao().update_monitoring_plan(..., invalidate_execution=False)``,
-    and monitoring/Prometheus caches are invalidated.
+    and monitoring/Prometheus caches are invalidated. ``host_is_verified`` is
+    set by the NodePort reachability reconciler, whose host was actually probed:
+    it must win over a gateway public host that may not serve the monitoring
+    NodePort (the gateway and monitoring can be reachable on different nodes).
     """
     from llm_d_lens.cluster.plan import _MONITORING_AUTO_DISCOVERED_FIELDS, normalize_monitoring_plan  # noqa: PLC0415
 
@@ -1170,7 +1174,10 @@ def persist_discovered_monitoring_endpoints(
         resolved_host: str | None = explicit_host
         auto_discovered.discard("host")
     else:
-        resolved_host = gateway_host or discovered_host or prior_auto_host or kubeconfig_host
+        if host_is_verified:
+            resolved_host = discovered_host or gateway_host or prior_auto_host or kubeconfig_host
+        else:
+            resolved_host = gateway_host or discovered_host or prior_auto_host or kubeconfig_host
         if resolved_host is not None:
             auto_discovered.add("host")
 
@@ -1234,6 +1241,55 @@ def persist_discovered_monitoring_endpoints(
         invalidate_prom(cluster.id)
 
     return monitoring_payload
+
+
+def persist_monitoring_service_references(
+    cluster_id: str,
+    *,
+    prometheus: Mapping[str, Any] | None = None,
+    grafana: Mapping[str, Any] | None = None,
+) -> None:
+    """Record the discovered Prometheus/Grafana Service coordinates for a ClusterIP stack.
+
+    Only the Service reference (namespace, name, port) is stored, never the
+    short-lived ``127.0.0.1`` port-forward URL. Later monitoring calls resolve
+    the Service from the monitoring namespace and open their own tunnel.
+    """
+    normalized: dict[str, dict[str, Any]] = {}
+    for kind, raw in (("prometheus", prometheus), ("grafana", grafana)):
+        if not isinstance(raw, Mapping):
+            continue
+        namespace = str(raw.get("namespace") or "").strip()
+        service = str(raw.get("service") or "").strip()
+        port = raw.get("port")
+        if not namespace or not service:
+            continue
+        if isinstance(port, bool) or not isinstance(port, int) or not (1 <= port <= 65535):
+            port = None
+        normalized[kind] = {"namespace": namespace, "service": service, "port": port}
+    if not normalized:
+        return
+    from llm_d_lens.db.dao.cluster import ClusterDao  # noqa: PLC0415
+
+    def _merge(current: dict[str, Any]) -> dict[str, Any]:
+        stored = current.get("monitoringServiceRefs")
+        merged = dict(stored) if isinstance(stored, Mapping) else {}
+        for kind, entry in normalized.items():
+            merged[kind] = {**dict(merged.get(kind) or {}), **entry}
+        return {**current, "monitoringServiceRefs": merged}
+
+    try:
+        ClusterDao().mutate_component_detections(cluster_id, _merge)
+    except Exception:  # noqa: BLE001 - service references are diagnostic, not control flow
+        logger.debug("Could not persist monitoring service references for %s", cluster_id, exc_info=True)
+        return
+    # A changed reference invalidates any endpoint cached from the previous
+    # (possibly wrong) selection.
+    from llm_d_lens.monitoring import prometheus as prom_mod  # noqa: PLC0415
+
+    invalidate = getattr(prom_mod, "invalidate_prometheus_endpoint_cache", None)
+    if callable(invalidate):
+        invalidate(cluster_id)
 
 
 def get_cluster_monitoring_settings(cluster_id: str) -> dict[str, Any] | None:

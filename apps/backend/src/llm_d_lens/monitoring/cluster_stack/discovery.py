@@ -950,5 +950,8 @@ async def discover_cluster_stack_non_admin(
         active_operation_id=active_operation_id,
         access_mode="non_admin",
         can_manage=False,
-        allow_port_forward=False,
+        # A reused stack is frequently ClusterIP-only. The edit identity is
+        # granted pods/portforward in the monitoring namespace by the admin
+        # script, so use the same tunneled resolver instead of reporting absent.
+        allow_port_forward=True,
     )

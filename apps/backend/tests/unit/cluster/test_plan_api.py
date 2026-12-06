@@ -3162,7 +3162,10 @@ def test_non_admin_storage_rbac_remediation_verify_handoff_and_cluster_admin_zer
         assert rem.status_code == 200, rem.text
         rem_body = rem.json()
         assert rem_body["warnings"] == []
-        assert f"# storage RBAC: lens-storage-operator in {storage_ns}" in rem_body["script"]
+        from llm_d_lens.cluster.evaluator import storage_operator_role_name
+
+        storage_role = storage_operator_role_name(cluster.id)
+        assert f"# storage RBAC: {storage_role} in {storage_ns}" in rem_body["script"]
         b64_blocks = re.findall(
             r"base64 -d >\"[^\"]+\" <<'LENS_BASE64_[0-9A-F]+'\n(.*?)\nLENS_BASE64_[0-9A-F]+",
             rem_body["script"],
@@ -3172,14 +3175,14 @@ def test_non_admin_storage_rbac_remediation_verify_handoff_and_cluster_admin_zer
             doc for block in b64_blocks for doc in yaml.safe_load_all(base64.b64decode(block).decode("utf-8")) if doc
         ]
         rbac_kinds = [(d["kind"], d["metadata"]["name"], d["metadata"].get("namespace")) for d in decoded_docs]
-        assert ("Role", "lens-storage-operator", storage_ns) in rbac_kinds
-        assert ("RoleBinding", "lens-storage-operator", storage_ns) in rbac_kinds
+        assert ("Role", storage_role, storage_ns) in rbac_kinds
+        assert ("RoleBinding", storage_role, storage_ns) in rbac_kinds
         lens_namespace = stored["plan"]["lensNamespace"]
         lens_role = next(
             doc
             for doc in decoded_docs
             if doc.get("kind") == "Role"
-            and doc["metadata"]["name"] == "lens-namespace-operator"
+            and doc["metadata"]["name"].startswith("lens-namespace-operator")
             and doc["metadata"]["namespace"] == lens_namespace
         )
         hf_secret_name = f"hf-token-{cluster.id[:8]}"
@@ -3849,6 +3852,112 @@ def test_permission_remediation_omits_lens_operator_rbac_when_already_allowed(mo
         assert "lens-namespace-operator" in denied_response.json()["script"]
 
 
+def test_monitoring_rbac_reclassifies_denied_lens_ops_and_renders_namespaced_roles(monkeypatch):
+    from llm_d_lens.cluster.remediation import monitoring_operator_role_name
+
+    cluster = _cluster("monitoring-rbac-reclass")
+    with TestClient(app) as client:
+        stored = _store_plan(
+            client,
+            cluster,
+            monitoring={
+                "mode": "managed",
+                "namespace": "monitoring",
+                "grafanaNamespace": "grafana-obs",
+            },
+        )
+        lens_namespace = stored["plan"]["lensNamespace"]
+        monitoring_missing = [
+            {
+                "verb": "get",
+                "apiGroup": "",
+                "resource": "services",
+                "scope": "namespace",
+                "namespace": "monitoring",
+                "operationId": "monitoring.verify",
+            },
+            {
+                "verb": "create",
+                "apiGroup": "",
+                "resource": "pods",
+                "subresource": "portforward",
+                "scope": "namespace",
+                "namespace": "monitoring",
+                "operationId": "monitoring.verify",
+            },
+            {
+                "verb": "create",
+                "apiGroup": "",
+                "resource": "configmaps",
+                "scope": "namespace",
+                "namespace": lens_namespace,
+                "operationId": "monitoring.dashboards",
+            },
+        ]
+        _mock_operation_report(
+            monkeypatch,
+            OperationReport(
+                plan_hash=stored["planHash"],
+                plan_version=stored["planVersion"],
+                status="blocked",
+                sufficient=False,
+                checked_at=datetime(2026, 1, 1, tzinfo=UTC),
+                user_operations=[],
+                admin_operations=[],
+                lens_operations=[],
+                blocked_operations=[
+                    {
+                        "id": "monitoring.verify",
+                        "executor": "lens",
+                        "missing": monitoring_missing[:2],
+                    },
+                    {
+                        "id": "monitoring.dashboards",
+                        "executor": "lens",
+                        "missing": monitoring_missing[2:],
+                    },
+                ],
+                missing=monitoring_missing,
+                marker={"namespace": "default", "name": "marker", "status": "missing", "verified": False},
+            ),
+        )
+
+        checked = client.post(f"/api/cluster/clusters/{cluster.id}/permission-check")
+        assert checked.status_code == 200, checked.text
+        body = checked.json()
+        assert body["status"] == "admin_required"
+        assert body["blockedOperations"] == []
+        admin_ids = {entry["id"] for entry in body["adminOperations"]}
+        assert {"monitoring.rbac", "lens-namespace.rbac"} <= admin_ids
+        lens_ids = {entry["id"] for entry in body["lensOperations"]}
+        assert {"monitoring.verify", "monitoring.dashboards"} <= lens_ids
+
+        async def denied(*_args, **_kwargs):
+            return False
+
+        async def subject(_cluster_id):
+            return {
+                "kind": "ServiceAccount",
+                "name": "lens-edit",
+                "namespace": "lens-edit",
+                "subject": "system:serviceaccount:lens-edit:lens-edit",
+                "source": "self_subject_review",
+                "overrideRequired": False,
+            }
+
+        monkeypatch.setattr(cluster_router, "check_namespace_operator_permissions", denied)
+        monkeypatch.setattr(cluster_router, "detect_kubeconfig_subject", subject)
+        remediation = client.post(f"/api/cluster/clusters/{cluster.id}/permission-remediation")
+        assert remediation.status_code == 200, remediation.text
+        script = remediation.json()["script"]
+        role_name = monitoring_operator_role_name(cluster.id)
+        assert "lens-monitoring-operator" in script
+        assert f"lens namespace RBAC: {role_name} in monitoring" in script
+        assert f"lens namespace RBAC: {role_name} in grafana-obs" in script
+        assert "append_done monitoring.rbac" in script
+        assert "append_done lens-namespace.rbac" in script
+
+
 def test_permission_check_classifies_cache_hf_secret_as_user_when_lens_role_allows(monkeypatch):
     class _AllowedRunner:
         async def run(self, argv, *, input=None, timeout=None, env=None, **_kwargs):  # noqa: A002
@@ -3930,19 +4039,21 @@ def test_permission_remediation_grants_read_on_the_handoff_marker_in_the_lens_na
             doc
             for doc in documents
             if doc.get("kind") == "Role"
-            and doc["metadata"]["name"] == "lens-namespace-operator"
+            and doc["metadata"]["name"].startswith("lens-namespace-operator")
             and doc["metadata"]["namespace"] == lens_namespace
         )
         marker_rule = next(
-            rule for rule in role["rules"] if rule["resources"] == ["configmaps"] and rule.get("resourceNames")
+            rule
+            for rule in role["rules"]
+            if rule["resources"] == ["configmaps"] and marker_name in (rule.get("resourceNames") or [])
         )
         assert marker_rule["verbs"] == ["get"]
-        assert marker_rule["resourceNames"] == [marker_name]
+        assert marker_name in marker_rule["resourceNames"]
         binding = next(
             doc
             for doc in documents
             if doc.get("kind") == "RoleBinding"
-            and doc["metadata"]["name"] == "lens-namespace-operator"
+            and doc["metadata"]["name"].startswith("lens-namespace-operator")
             and doc["metadata"]["namespace"] == lens_namespace
         )
         assert binding["subjects"] == [{"kind": "ServiceAccount", "name": "lens-edit", "namespace": "lens-edit"}]
@@ -3964,12 +4075,14 @@ def test_permission_remediation_grants_read_on_the_handoff_marker_in_the_lens_na
         new_role = next(
             doc
             for doc in new_documents
-            if doc.get("kind") == "Role" and doc["metadata"]["name"] == "lens-namespace-operator"
+            if doc.get("kind") == "Role" and doc["metadata"]["name"].startswith("lens-namespace-operator")
         )
         new_marker_rule = next(
-            rule for rule in new_role["rules"] if rule["resources"] == ["configmaps"] and rule.get("resourceNames")
+            rule
+            for rule in new_role["rules"]
+            if rule["resources"] == ["configmaps"] and new_marker in (rule.get("resourceNames") or [])
         )
-        assert new_marker_rule["resourceNames"] == [new_marker]
+        assert new_marker in new_marker_rule["resourceNames"]
 
 
 @pytest.mark.asyncio
@@ -4063,17 +4176,15 @@ def test_marker_reader_roles_are_per_cluster_and_only_in_the_marker_namespace(mo
                 for rule in marker_role["rules"]
                 if rule["resources"] == ["configmaps"] and rule.get("resourceNames")
             )
-            assert marker_rule["resourceNames"] == [marker]
+            assert marker in marker_rule["resourceNames"]
             lens_role = next(
                 doc
                 for doc in documents
                 if doc.get("kind") == "Role"
-                and doc["metadata"]["name"] == "lens-namespace-operator"
+                and doc["metadata"]["name"].startswith("lens-namespace-operator")
                 and doc["metadata"]["namespace"] == stored["plan"]["lensNamespace"]
             )
-            assert not any(
-                rule["resources"] == ["configmaps"] and rule.get("resourceNames") for rule in lens_role["rules"]
-            )
+            assert not any(marker in (rule.get("resourceNames") or []) for rule in lens_role["rules"])
             roles.append((marker_role["metadata"]["name"], marker, marker_rule["resourceNames"]))
         assert roles[0][0] != roles[1][0]
         assert roles[0][0].endswith(clusters[0].id[:8].lower())
@@ -4117,13 +4228,15 @@ def test_marker_in_the_lens_namespace_uses_the_lens_operator_role(monkeypatch):
         doc
         for doc in documents
         if doc.get("kind") == "Role"
-        and doc["metadata"]["name"] == "lens-namespace-operator"
+        and doc["metadata"]["name"].startswith("lens-namespace-operator")
         and doc["metadata"]["namespace"] == "lens-same"
     )
     marker_rule = next(
-        rule for rule in lens_role["rules"] if rule["resources"] == ["configmaps"] and rule.get("resourceNames")
+        rule
+        for rule in lens_role["rules"]
+        if rule["resources"] == ["configmaps"] and marker in (rule.get("resourceNames") or [])
     )
-    assert marker_rule["resourceNames"] == [marker]
+    assert marker in marker_rule["resourceNames"]
 
 
 @pytest.mark.asyncio
@@ -4300,7 +4413,7 @@ def test_reuse_existing_lens_namespace_rbac_only_handoff_makes_hf_secret_runnabl
             doc
             for doc in documents
             if doc.get("kind") == "Role"
-            and doc["metadata"]["name"] == "lens-namespace-operator"
+            and doc["metadata"]["name"].startswith("lens-namespace-operator")
             and doc["metadata"]["namespace"] == lens_namespace
         )
         secret_rule = next(
@@ -4308,9 +4421,11 @@ def test_reuse_existing_lens_namespace_rbac_only_handoff_makes_hf_secret_runnabl
         )
         assert hf_name in secret_rule["resourceNames"]
         marker_rule = next(
-            rule for rule in lens_role["rules"] if rule["resources"] == ["configmaps"] and rule.get("resourceNames")
+            rule
+            for rule in lens_role["rules"]
+            if rule["resources"] == ["configmaps"] and marker_name in (rule.get("resourceNames") or [])
         )
-        assert marker_rule["resourceNames"] == [marker_name]
+        assert marker_name in marker_rule["resourceNames"]
 
         runner.rbac = True
         verified = client.post(f"/api/cluster/clusters/{cluster.id}/admin-handoff/verify")

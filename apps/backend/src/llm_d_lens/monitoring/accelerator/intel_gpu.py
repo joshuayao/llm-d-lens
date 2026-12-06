@@ -52,7 +52,12 @@ from .models import (
     GpuAccess,
     PreflightCheck,
 )
-from .registry import AcceleratorCleanupSpec, register
+from .registry import (
+    AcceleratorCleanupSpec,
+    AcceleratorMonitorSpec,
+    accelerator_monitor_name,
+    register,
+)
 
 _CHART_REPO = "oci://ghcr.io/intel/xpumanager/charts/xpumd"
 _CHART_VERSION = "2.1.0"
@@ -91,6 +96,35 @@ def _profile_tuple(field: str, fallback: tuple[str, ...]) -> tuple[str, ...]:
     except Exception:  # pragma: no cover - discovery failure must not break preflight
         value = None
     return tuple(value) if value else fallback
+
+
+def _node_label_key() -> str:
+    """The Prometheus label the intel_xpu profile uses for the node name."""
+    try:
+        from llm_d_lens.hardware.registry import get_profile
+
+        telemetry = get_profile("intel-xpu").telemetry
+        label = (telemetry.label_schema or {}).get("node") if telemetry is not None else None
+    except Exception:  # pragma: no cover - discovery failure must not break scraping
+        label = None
+    key = str(label).strip() if label else ""
+    return key if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", key) else "node"
+
+
+def _endpoint_relabelings() -> tuple[Mapping[str, Any], ...]:
+    """Copy the exporter's pod-node relabeling onto Lens's ServiceMonitor.
+
+    The xpumd metrics have no node label; the node name must come from the
+    scrape target Pod. The target label is profile-driven so the synthesis
+    label schema and the relabeling can never drift apart.
+    """
+    return (
+        {
+            "action": "replace",
+            "sourceLabels": ["__meta_kubernetes_pod_node_name"],
+            "targetLabel": _node_label_key(),
+        },
+    )
 
 
 def _device_classes() -> tuple[str, ...]:
@@ -525,7 +559,20 @@ class IntelGpuProvider:
         """Make xpumd's Grafana GPU overview report compute-engine utilization."""
         from llm_d_lens.monitoring.service_links import grafana_dashboard_placement  # noqa: PLC0415
 
-        placement = grafana_dashboard_placement(cluster_id, default_namespace=monitoring_namespace)
+        lens_namespace: str | None = None
+        if cluster_id:
+            try:
+                from llm_d_lens.cluster.registry import get_cluster  # noqa: PLC0415
+
+                cluster = get_cluster(cluster_id)
+                lens_namespace = getattr(cluster, "lens_namespace", None) if cluster is not None else None
+            except Exception:  # noqa: BLE001 - detection/dashboard placement must not fail the install
+                lens_namespace = None
+        placement = grafana_dashboard_placement(
+            cluster_id,
+            default_namespace=monitoring_namespace,
+            lens_namespace=lens_namespace,
+        )
         if not placement.sidecar:
             return
         dashboard_namespace = placement.namespace or monitoring_namespace
@@ -817,6 +864,16 @@ class IntelGpuProvider:
             namespace=validate_namespace(namespace or _DEFAULT_NAMESPACE),
         )
 
+    def monitor_spec(self, cluster_id: str | None = None) -> AcceleratorMonitorSpec:
+        return AcceleratorMonitorSpec(
+            provider_id="intel_gpu",
+            monitor_name=accelerator_monitor_name("intel_gpu", cluster_id),
+            service_name_pattern="xpumd|intel-xpumanager",
+            metrics_port_names=("metrics",),
+            metrics_port_numbers=(8080, 29999),
+            endpoint_relabelings=_endpoint_relabelings(),
+        )
+
     @staticmethod
     def _fallback_servicemonitor_lines(mon_rel: str) -> list[str]:
         """Render managed-mode fallback ServiceMonitor reconciliation when exporter DS install is skipped."""
@@ -944,6 +1001,11 @@ class IntelGpuProvider:
             "  endpoints:",
             '    - port: "${METRICS_PORT_NAME}"',
             "      path: /metrics",
+            "      relabelings:",
+            "        - action: replace",
+            "          sourceLabels:",
+            "            - __meta_kubernetes_pod_node_name",
+            f"          targetLabel: {_node_label_key()}",
             "LENS_FALLBACK_SM",
             "          fi",
             "        fi",

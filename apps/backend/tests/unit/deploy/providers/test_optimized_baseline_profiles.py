@@ -865,3 +865,48 @@ async def test_optimized_baseline_and_prepared_router_wire_post_renderer_when_no
     assert commands[0][-2:] == ["--post-renderer", "strip-metrics-auth-rbac"]
     assert seen_plugins_dirs == [seen_plugins_dirs[0]] and seen_plugins_dirs[0] is not None
     assert deployment_bundle.active_helm_post_renderer_plugins_dir() is None
+
+
+@pytest.mark.asyncio
+async def test_cleanup_uninstalls_router_release_before_deleting_namespace(tmp_path):
+    commands: list[list[str]] = []
+
+    async def runner(command):
+        commands.append(list(command))
+        return 0, "", ""
+
+    adapter, _overlay = _adapter(tmp_path)
+    adapter._command_runner = runner
+
+    result = await adapter.cleanup(
+        {"namespace": "test-lens-deploy", "router_release_name": "optimized-baseline"},
+        None,
+        force=True,
+    )
+
+    assert result["cleaned_up"] is True
+    assert commands[0] == ["helm", "uninstall", "optimized-baseline", "--namespace", "test-lens-deploy"]
+    assert commands[1][:3] == ["kubectl", "delete", "namespace"]
+
+
+@pytest.mark.asyncio
+async def test_cleanup_tolerates_missing_router_release(tmp_path):
+    commands: list[list[str]] = []
+
+    async def runner(command):
+        commands.append(list(command))
+        if command[:2] == ["helm", "uninstall"]:
+            return 1, "", "Error: uninstall: Release not loaded: optimized-baseline: release: not found"
+        return 0, "", ""
+
+    adapter, _overlay = _adapter(tmp_path)
+    adapter._command_runner = runner
+
+    result = await adapter.cleanup(
+        {"namespace": "test-lens-deploy", "router_release_name": "optimized-baseline"},
+        None,
+        force=True,
+    )
+
+    assert result["cleaned_up"] is True
+    assert len(commands) == 2
