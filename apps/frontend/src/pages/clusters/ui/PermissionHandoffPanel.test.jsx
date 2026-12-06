@@ -1302,3 +1302,29 @@ test('OptimizationClusterOverview wires ModulePage loading, silent polling, and 
     assert.ok(deleteModalUse > modulePageClose);
     assert.ok(maintenanceModalUse > modulePageClose);
 });
+
+test('a failed administrator step is reported per operation', () => {
+    const html = renderToStaticMarkup(
+        <PermissionHandoffPanel
+            report={{ ...REPORT, status: 'admin_required' }}
+            handoff={{
+                status: 'failed',
+                adminOperations: ['gateway.namespace', 'gateway.manifests'],
+                remainingOperations: ['gateway.manifests'],
+                marker: {
+                    ...REPORT.marker,
+                    status: 'failed',
+                    operations: ['gateway.namespace'],
+                    operationStates: {
+                        'gateway.namespace': { state: 'done' },
+                        'gateway.manifests': { state: 'failed', detail: 'command failed: kubectl apply' },
+                    },
+                },
+            }}
+            onRecheck={() => {}}
+        />,
+    );
+    assert.match(html, /The Orchestration administrator script stopped before completing/);
+    assert.match(html, /aria-label="Failed"/);
+    assert.match(html, /command failed: kubectl apply/);
+});

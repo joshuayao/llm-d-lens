@@ -42,9 +42,8 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 from uuid import uuid4
 
-import yaml
-
 from llm_d_lens.deploy.contracts import DeploymentPoolNamespace, PoolNamespaceState
+from llm_d_lens.infrastructure import yaml_dumps
 from llm_d_lens.infrastructure.process import CommandResult
 
 logger = logging.getLogger(__name__)
@@ -1144,7 +1143,7 @@ async def _create_pool_namespace(
         raise NamespacePoolError(f"Could not create namespace {namespace}: {_redact(result)}")
     epp_applied = delegated is not None and namespace in delegated
     if not epp_applied and caps.get("createClusterRoleBindings"):
-        crb = yaml.safe_dump(_epp_auth_delegator_crb_manifest(namespace, ()), sort_keys=False)
+        crb = yaml_dumps(_epp_auth_delegator_crb_manifest(namespace, ()), sort_keys=False)
         applied = await _run(runner, ["kubectl", "apply", "-f", "-"], stdin=crb)
         epp_applied = applied.returncode == 0
     marker = json.dumps(

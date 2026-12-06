@@ -21,6 +21,7 @@ from llm_d_lens.deploy.contracts import (
 from llm_d_lens.deploy.run_store import JsonDeploymentRunStore
 from llm_d_lens.deploy.service import DeploymentCreationCancelled, DeploymentService
 from llm_d_lens.deploy.usage import require_unused
+from llm_d_lens.infrastructure import yaml_dumps_all
 
 logger = logging.getLogger(__name__)
 
@@ -273,7 +274,6 @@ class DeploymentRunWorker:
         started_at: str,
         monitoring,
     ) -> dict[str, object]:
-        import yaml
 
         from llm_d_lens.cluster.service import _is_forbidden_output, _is_unauthorized_output
         from llm_d_lens.deploy.capabilities import (
@@ -322,7 +322,7 @@ class DeploymentRunWorker:
                         manifests.append(monitoring._epp_service_monitor(namespace, epp_service))
                     manifests.append(monitoring._modelserver_pod_monitor(namespace))
                     manifests.append(monitoring._marker_configmap(namespace, "enabled"))
-                    document = yaml.safe_dump_all(manifests, sort_keys=False)
+                    document = yaml_dumps_all(manifests, sort_keys=False)
                     apply_res = await runner.run(
                         ["kubectl", "apply", "--namespace", namespace, "-f", "-"],
                         input=document,

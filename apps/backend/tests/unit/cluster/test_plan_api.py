@@ -179,7 +179,7 @@ def test_put_plan_round_trips_and_rejects_a_stale_if_match():
         first = _store_plan(client, cluster)
         assert first["plan"]["gateway"]["provider"] == "gke"
         assert first["plan"]["planVersion"] == 6
-        assert first["plan"]["hfTokenSecret"]["secretName"] == f"hf-token-{cluster.id[:8]}"
+        assert first["plan"]["hfTokenSecret"]["secretName"] == "lens-hf-token"
         assert first["planHash"]
 
         reloaded = client.get(f"/api/cluster/clusters/{cluster.id}/plan")
@@ -250,7 +250,7 @@ def test_put_plan_mirrors_legacy_columns():
     assert reloaded.gie_version == "v2.0.0"
     assert reloaded.ipp_version == "v3.0.0"
     assert reloaded.hf_token_secret_namespace == registry.get_cluster(cluster.id).lens_namespace  # noqa: S105
-    assert reloaded.hf_token_secret_name == f"hf-token-{cluster.id[:8]}"
+    assert reloaded.hf_token_secret_name == "lens-hf-token"  # noqa: S105 - a Kubernetes Secret name
 
 
 def test_put_plan_stores_the_effective_gateway_namespace(monkeypatch):
@@ -2872,7 +2872,7 @@ def test_post_and_put_plan_keep_the_user_chosen_lens_namespace(monkeypatch):
                 },
                 hfTokenSecret={
                     "tokenSource": "create-secret",
-                    "secretName": "hf-token",
+                    "secretName": "lens-hf-token",
                     "secretNamespace": "old-secret",
                     "secretNamespaceMode": "existing",
                 },
@@ -2949,6 +2949,37 @@ def test_create_and_put_plan_reject_protected_or_pool_lens_namespaces(monkeypatc
         )
         assert plan_rejected.status_code == 400, plan_rejected.text
         assert plan_rejected.json()["code"] == "plan_invalid"
+
+
+def test_put_plan_rejects_a_custom_create_secret_name_but_keeps_an_existing_secret_name(monkeypatch):
+    monkeypatch.setattr(service, "validate_kubeconfig_egress", lambda *_a, **_kw: None)
+    cluster = registry.create_cluster("hf-name-plan", "", "kubeconfig: {}", draft=True)
+
+    with TestClient(app) as client:
+        rejected = client.put(
+            f"/api/cluster/clusters/{cluster.id}/plan",
+            json=_plan_data(hfTokenSecret={"tokenSource": "create-secret", "secretName": "hf-token-custom"}),
+        )
+        assert rejected.status_code == 422, rejected.text
+        body = rejected.json()
+        assert body["code"] == "invalid_hf_secret_name"
+        assert "lens-hf-token" in body["detail"]
+
+        # The fixed name is accepted and stored as-is.
+        fixed = client.put(
+            f"/api/cluster/clusters/{cluster.id}/plan",
+            json=_plan_data(hfTokenSecret={"tokenSource": "create-secret", "secretName": "lens-hf-token"}),
+        )
+        assert fixed.status_code == 200, fixed.text
+        assert fixed.json()["plan"]["hfTokenSecret"]["secretName"] == "lens-hf-token"
+
+        # An externally managed Secret keeps the user-chosen name.
+        existing = client.put(
+            f"/api/cluster/clusters/{cluster.id}/plan",
+            json=_plan_data(hfTokenSecret={"tokenSource": "existing-secret:my-token", "secretName": "my-token"}),
+        )
+        assert existing.status_code == 200, existing.text
+        assert existing.json()["plan"]["hfTokenSecret"]["secretName"] == "my-token"
 
 
 def test_patch_lens_namespace_only_on_pristine_draft_and_syncs_the_stored_plan(monkeypatch):
@@ -3185,7 +3216,7 @@ def test_non_admin_storage_rbac_remediation_verify_handoff_and_cluster_admin_zer
             and doc["metadata"]["name"].startswith("lens-namespace-operator")
             and doc["metadata"]["namespace"] == lens_namespace
         )
-        hf_secret_name = f"hf-token-{cluster.id[:8]}"
+        hf_secret_name = "lens-hf-token"  # noqa: S105 - a Kubernetes Secret name
         assert any(
             "secrets" in rule["resources"] and hf_secret_name in (rule.get("resourceNames") or [])
             for rule in lens_role["rules"]
@@ -3950,7 +3981,7 @@ def test_monitoring_rbac_reclassifies_denied_lens_ops_and_renders_namespaced_rol
         remediation = client.post(f"/api/cluster/clusters/{cluster.id}/permission-remediation")
         assert remediation.status_code == 200, remediation.text
         script = remediation.json()["script"]
-        role_name = monitoring_operator_role_name(cluster.id)
+        role_name = monitoring_operator_role_name(cluster.id, lens_namespace=lens_namespace)
         assert "lens-monitoring-operator" in script
         assert f"lens namespace RBAC: {role_name} in monitoring" in script
         assert f"lens namespace RBAC: {role_name} in grafana-obs" in script
@@ -4045,10 +4076,10 @@ def test_permission_remediation_grants_read_on_the_handoff_marker_in_the_lens_na
         marker_rule = next(
             rule
             for rule in role["rules"]
-            if rule["resources"] == ["configmaps"] and marker_name in (rule.get("resourceNames") or [])
+            if rule["resources"] == ["configmaps"] and "lens-admin-verification" in (rule.get("resourceNames") or [])
         )
         assert marker_rule["verbs"] == ["get"]
-        assert marker_name in marker_rule["resourceNames"]
+        assert "lens-admin-verification" in marker_rule["resourceNames"]
         binding = next(
             doc
             for doc in documents
@@ -4077,12 +4108,14 @@ def test_permission_remediation_grants_read_on_the_handoff_marker_in_the_lens_na
             for doc in new_documents
             if doc.get("kind") == "Role" and doc["metadata"]["name"].startswith("lens-namespace-operator")
         )
+        # The namespace Role grants the stable verification record, not the
+        # per-plan marker, so a plan change does not require a new Role.
         new_marker_rule = next(
             rule
             for rule in new_role["rules"]
-            if rule["resources"] == ["configmaps"] and new_marker in (rule.get("resourceNames") or [])
+            if rule["resources"] == ["configmaps"] and "lens-admin-verification" in (rule.get("resourceNames") or [])
         )
-        assert new_marker in new_marker_rule["resourceNames"]
+        assert "lens-admin-verification" in new_marker_rule["resourceNames"]
 
 
 @pytest.mark.asyncio
@@ -4191,7 +4224,7 @@ def test_marker_reader_roles_are_per_cluster_and_only_in_the_marker_namespace(mo
         assert roles[1][0].endswith(clusters[1].id[:8].lower())
 
 
-def test_marker_in_the_lens_namespace_uses_the_lens_operator_role(monkeypatch):
+def test_marker_in_the_lens_namespace_uses_a_marker_reader_role(monkeypatch):
     async def denied(*_args, **_kwargs):
         return False
 
@@ -4221,9 +4254,19 @@ def test_marker_in_the_lens_namespace_uses_the_lens_operator_role(monkeypatch):
         response = client.post(f"/api/cluster/clusters/{cluster.id}/permission-remediation")
     assert response.status_code == 200, response.text
     documents = _decoded_script_documents(response.json()["script"])
-    assert not any(
-        doc.get("kind") == "Role" and doc["metadata"]["name"].startswith("lens-marker-reader-") for doc in documents
+    marker_reader = next(
+        doc
+        for doc in documents
+        if doc.get("kind") == "Role"
+        and doc["metadata"]["name"].startswith("lens-marker-reader-")
+        and doc["metadata"]["namespace"] == "lens-same"
     )
+    marker_rule = next(
+        rule
+        for rule in marker_reader["rules"]
+        if rule["resources"] == ["configmaps"] and marker in (rule.get("resourceNames") or [])
+    )
+    assert marker in marker_rule["resourceNames"]
     lens_role = next(
         doc
         for doc in documents
@@ -4231,17 +4274,16 @@ def test_marker_in_the_lens_namespace_uses_the_lens_operator_role(monkeypatch):
         and doc["metadata"]["name"].startswith("lens-namespace-operator")
         and doc["metadata"]["namespace"] == "lens-same"
     )
-    marker_rule = next(
-        rule
+    assert not any(marker in (rule.get("resourceNames") or []) for rule in lens_role["rules"])
+    assert any(
+        rule["resources"] == ["configmaps"] and "lens-admin-verification" in (rule.get("resourceNames") or [])
         for rule in lens_role["rules"]
-        if rule["resources"] == ["configmaps"] and marker in (rule.get("resourceNames") or [])
     )
-    assert marker in marker_rule["resourceNames"]
 
 
 @pytest.mark.asyncio
 @pytest.mark.asyncio
-async def test_no_real_admin_operation_adds_the_rbac_only_admin_step(monkeypatch):
+async def test_awaiting_admin_secret_does_not_add_the_rbac_step_without_an_ssar_failure(monkeypatch):
     from types import SimpleNamespace
 
     cluster = _cluster("no-admin-grant")
@@ -4291,7 +4333,7 @@ async def test_no_real_admin_operation_adds_the_rbac_only_admin_step(monkeypatch
     assert updated.blocked_operations == []
     assert updated.user_operations[0]["id"] == "cache.hf-secret"
     assert updated.user_operations[0]["awaitingAdmin"] is True
-    assert [entry["id"] for entry in updated.admin_operations] == [cluster_router.LENS_NAMESPACE_RBAC_OPERATION_ID]
+    assert updated.admin_operations == []
 
 
 def test_verified_marker_without_the_grant_blocks_an_awaiting_admin_operation():
@@ -4337,7 +4379,7 @@ def test_reuse_existing_lens_namespace_rbac_only_handoff_makes_hf_secret_runnabl
         draft=True,
         lens_namespace=lens_namespace,
     )
-    hf_name = f"hf-token-{cluster.id[:8]}"
+    hf_name = "lens-hf-token"
 
     class _Runner:
         def __init__(self) -> None:
@@ -4386,7 +4428,6 @@ def test_reuse_existing_lens_namespace_rbac_only_handoff_makes_hf_secret_runnabl
 
     with TestClient(app) as client:
         stored = _store_plan(client, cluster)
-        marker_name = f"lens-admin-handoff-{stored['planHash'][:16]}"
         runner.marker = {
             "planHash": stored["planHash"],
             "status": "complete",
@@ -4423,9 +4464,9 @@ def test_reuse_existing_lens_namespace_rbac_only_handoff_makes_hf_secret_runnabl
         marker_rule = next(
             rule
             for rule in lens_role["rules"]
-            if rule["resources"] == ["configmaps"] and marker_name in (rule.get("resourceNames") or [])
+            if rule["resources"] == ["configmaps"] and "lens-admin-verification" in (rule.get("resourceNames") or [])
         )
-        assert marker_name in marker_rule["resourceNames"]
+        assert "lens-admin-verification" in marker_rule["resourceNames"]
 
         runner.rbac = True
         verified = client.post(f"/api/cluster/clusters/{cluster.id}/admin-handoff/verify")
@@ -4526,7 +4567,7 @@ def test_component_detection_uses_authoritative_marker_results_for_unknown_live_
             },
         )
 
-        async def unknown(_runner, plan):
+        async def unknown(_runner, plan, **_kwargs):
             return {
                 spec.key: component_detection.ComponentDetection(
                     key=spec.key,

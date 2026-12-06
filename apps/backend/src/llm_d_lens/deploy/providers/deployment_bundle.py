@@ -24,6 +24,7 @@ from typing import Any
 import yaml
 
 from llm_d_lens.configuration.router_compatibility import compatible_router_values
+from llm_d_lens.infrastructure import yaml_dumps, yaml_dumps_all
 from llm_d_lens.infrastructure.process import CommandResult, shell, spawn
 from llm_d_lens.infrastructure.storage.paths import prism_temp_root
 
@@ -216,7 +217,7 @@ def filter_helm_manifest_yaml(manifest_yaml: str, namespace: str) -> str:
     except yaml.YAMLError as error:
         raise ValueError(f"Non-admin Helm post-renderer received invalid YAML: {error}") from error
     kept, _ = strip_validated_metrics_auth_rbac(documents, namespace)
-    return yaml.safe_dump_all(kept, sort_keys=False)
+    return yaml_dumps_all(kept, sort_keys=False)
 
 
 def helm_post_renderer_root() -> Path:
@@ -233,6 +234,8 @@ def _build_post_renderer_filter_script(namespace: str, last_error_path: Path | N
 import os
 import sys
 import yaml
+
+from llm_d_lens.infrastructure import yaml_dumps_all
 
 TARGET_NAMESPACE = {namespace_json}
 LAST_ERROR_PATH = {last_error_literal}
@@ -362,7 +365,7 @@ def filter_manifest(raw_yaml):
         kept.append(document)
     if not kept:
         raise ValueError("Non-admin Helm post-renderer rejected manifest with no remaining resources")
-    return yaml.safe_dump_all(kept, sort_keys=False)
+    return yaml_dumps_all(kept, sort_keys=False)
 
 
 def _fail(message):
@@ -557,7 +560,7 @@ def helm_metrics_auth_post_renderer(namespace: str, *, helm_bin: str | Path = "h
                 "runtime": "subprocess",
                 "runtimeConfig": {"platformCommand": [{"command": str(wrapper)}]},
             }
-            plugin_yaml.write_text(yaml.safe_dump(plugin_manifest, sort_keys=False), encoding="utf-8")
+            plugin_yaml.write_text(yaml_dumps(plugin_manifest, sort_keys=False), encoding="utf-8")
             os.chmod(plugin_yaml, 0o600)
             argument = "strip-metrics-auth-rbac"
 
@@ -996,7 +999,7 @@ async def install_deployment_bundle(
     original_values = _yaml_mapping(original_content, "Derived Router values")
     compatible_values = compatible_router_values(original_values, materialized.version)
     if compatible_values != original_values:
-        effective_values_content = yaml.safe_dump(compatible_values, sort_keys=False)
+        effective_values_content = yaml_dumps(compatible_values, sort_keys=False)
     if effective_values_content is not None:
         if bundle.get("frozen") and original_values != _yaml_mapping(
             materialized.effective_values.read_text(), "Frozen Router values"

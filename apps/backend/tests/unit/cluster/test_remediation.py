@@ -105,7 +105,7 @@ def test_manifests_render_with_wait_and_completion_marker():
     assert "--timeout=300s" in generated.script
     assert "AddressNotAssigned" not in generated.script
     assert "append_done gateway.manifests" in generated.script
-    assert "trap 'write_marker partial || true' ERR" in generated.script
+    assert "trap on_exit EXIT" in generated.script
     assert generated.script.rindex("write_marker complete") > generated.script.rindex("append_done gateway.manifests")
     assert generated.marker == {
         "namespace": "default",
@@ -556,6 +556,9 @@ case "$1" in
       cat > "${MARKER_STDIN:-/dev/null}"
       exit 0
     fi
+    # The admin script also writes the stable lens-namespace verification
+    # record; tests assert the last *operation* manifest, not that copy.
+    [[ "$(basename "$file")" == "record.yaml" ]] && exit 0
     [[ -f "$file" ]] && printf 'yes' >"$RECORD_DIR/exists"
     stat -c '%a' "$file" >"$RECORD_DIR/mode"
     cp "$file" "$RECORD_DIR/content"
@@ -799,7 +802,7 @@ def test_node_label_timeout_writes_partial_marker(tmp_path):
 
     assert result.returncode != 0
     assert "Timed out waiting for the node label" in result.stderr
-    assert 'status: "partial"' in marker.read_text()
+    assert 'status: "failed"' in marker.read_text()
     assert 'status: "complete"' not in marker.read_text()
 
 
@@ -903,7 +906,7 @@ def test_istio_gateway_wait_is_300s_and_falls_back_to_nodeport(tmp_path):
     assert "type: NodePort" in script
     assert "kubectl patch gateway/lens-gateway" in script
     # A failed fallback still leaves partial state for a safe rerun.
-    assert "trap 'write_marker partial || true' ERR" in script
+    assert "trap on_exit EXIT" in script
     script_path = tmp_path / "istio-admin.sh"
     script_path.write_text(script)
     syntax = subprocess.run(["bash", "-n", str(script_path)], capture_output=True, text=True, check=False)
@@ -994,6 +997,7 @@ def test_render_admin_cleanup_script_orders_namespaced_before_namespace_and_writ
 
     script = rendered.script
     assert rendered.filename == "lens-admin-cleanup-1234abcd.sh"
+    assert "write_marker in-progress || true" in script
     assert rendered.can_verify_marker is True
     assert "set -euo pipefail" in script
     assert "umask 077" in script
@@ -1041,6 +1045,7 @@ def test_render_admin_cleanup_script_orders_namespaced_before_namespace_and_writ
     assert f'cleanupDigest: "{rendered.cleanup_digest}"' in marker_text
     assert 'status: "completed"' in marker_text
     assert "gateway.namespace" in marker_text
+    assert 'op.gateway.namespace.state: "done"' in marker_text
 
 
 @pytest.mark.parametrize(
@@ -1401,8 +1406,10 @@ def test_render_admin_cleanup_script_orders_helm_rbac_and_namespace_and_validate
     )
     assert proc.returncode == 0, proc.stderr
     cmds = log.read_text().splitlines()
-    assert cmds[0] == "helm status llmd --namespace llm-d-monitoring"
-    assert cmds[1] == "helm uninstall llmd --namespace llm-d-monitoring"
+    assert cmds[0] == "kubectl get namespace lens-edit"
+    assert cmds[1] == "kubectl apply -f -"
+    assert cmds[2] == "helm status llmd --namespace llm-d-monitoring"
+    assert cmds[3] == "helm uninstall llmd --namespace llm-d-monitoring"
     assert "kubectl delete clusterrolebinding llm-d-prism-metrics-reader --ignore-not-found=true" in cmds
     assert "kubectl delete clusterrole llm-d-prism-metrics-reader --ignore-not-found=true" in cmds
     assert "kubectl delete namespace llm-d-monitoring --ignore-not-found=true" in cmds
@@ -1675,7 +1682,7 @@ def test_render_admin_operations_script_emits_storage_rbac_for_sa_user_group_and
             storage_rbac_subject=subj,
         )
         assert (
-            "kubectl get namespace -- team-storage >/dev/null 2>&1 || kubectl create namespace -- team-storage"
+            'kubectl get "namespace/team-storage" >/dev/null 2>&1 || kubectl create namespace team-storage'
             in ug_rendered.script
         )
         assert ug_rendered.script.index(f"# storage RBAC: {storage_role} in team-storage") < (
@@ -1928,6 +1935,7 @@ def _run_nvidia_nfd_remediation_scenario(
         '    prev="$arg"\n'
         "  done\n"
         '  if [[ "$file" == "-" ]]; then cat >> "$MARKER_OUT"; echo >> "$MARKER_OUT"; exit 0; fi\n'
+        '  [[ "$(basename "$file")" == "record.yaml" ]] && exit 0\n'
         '  stat -c "%a" "$file" > "$RECORD_DIR/rule_mode"\n'
         '  cp "$file" "$RECORD_DIR/rule.yaml"\n'
         "  exit 0\n"
@@ -2082,13 +2090,13 @@ def test_nvidia_admin_script_nfd_coexistence_no_crd_dual_bundled_and_fail_closed
     err_dir.mkdir()
     res, _, marker, _, _ = _run_nvidia_nfd_remediation_scenario(err_dir, scan_exit=1)
     assert res.returncode != 0
-    assert 'status: "partial"' in marker.read_text()
+    assert 'status: "failed"' in marker.read_text()
 
     crd_err_dir = tmp_path / "crd-err"
     crd_err_dir.mkdir()
     res, _, marker, _, _ = _run_nvidia_nfd_remediation_scenario(crd_err_dir, deployments_tsv=standalone_row, crd_exit=1)
     assert res.returncode != 0
-    assert 'status: "partial"' in marker.read_text()
+    assert 'status: "failed"' in marker.read_text()
 
 
 def _render_gateway_manifests_only(plan):
@@ -2111,7 +2119,7 @@ def test_render_admin_script_discovers_gateway_endpoint_when_gateway_is_reused()
     script = generated.script
     assert "Gateway already exists; record its NodePort for the completion marker." in script
     assert "gateway.envoyproxy.io/owning-gateway-name=lens-gateway" in script
-    assert "printf '  gatewayPort: \"%s\"\\n'" in script
+    assert 'lens_marker_line "gatewayPort" "$GATEWAY_PORT"' in script
     assert 'GATEWAY_NODE_ADDRESS=""' in script
     assert script.rindex("GATEWAY_NODE_ADDRESS") < script.rindex("write_marker complete")
 
@@ -2140,7 +2148,7 @@ def test_gateway_programmed_wait_supports_all_providers_and_respects_service_typ
         "gateway.envoyproxy.io/owning-gateway-namespace=lens-system-0123456789abcdef"
     ) in envoy_default.script
     assert "kubectl get svc -A -l" in envoy_default.script
-    assert "printf '  gatewayPort: \"%s\"\\n'" in envoy_default.script
+    assert 'lens_marker_line "gatewayPort" "$GATEWAY_PORT"' in envoy_default.script
     assert 'GATEWAY_NODE_ADDRESS=""' in envoy_default.script
     assert "--namespace lens-system-0123456789abcdef" in envoy_default.script
 
@@ -2314,12 +2322,14 @@ if cmd == "apply":
     content = sys.stdin.read() if file_arg == "-" else Path(file_arg).read_text()
     if "lens-admin-handoff-" in content:
         Path(os.environ["MARKER_FILE"]).write_text(content)
-    else:
+    elif "lens-admin-verification" not in content:
         idx = len(list(state.glob("apply_*.yaml")))
         (state / f"apply_{{idx}}.yaml").write_text(content)
     sys.exit(0)
 
 if cmd == "patch":
+    if "configmap" in args:
+        sys.exit(0)
     (state / "patched").write_text("1")
     with (state / "patches.jsonl").open("a") as p:
         p.write(json.dumps(args) + "\\n")
@@ -2520,7 +2530,7 @@ def test_gateway_wait_bash_non_address_failure_writes_partial_marker(tmp_path):
     assert (
         "Timed out waiting for gateway/lens-gateway to be Programmed (reason: Invalid: invalid listener)" in res.stderr
     )
-    assert 'status: "partial"' in marker.read_text()
+    assert 'status: "failed"' in marker.read_text()
 
 
 def _istioctl_operation(
@@ -2636,8 +2646,12 @@ def _install_fake_kubectl(bindir: Path) -> None:
         "#!/usr/bin/env bash\n"
         "set -e\n"
         'if [[ "$1" == "apply" ]]; then\n'
-        '  cat > "${MARKER_CAPTURE}"\n'
-        '  printf "marker\\n" >> "${MARKER_COUNT_FILE}"\n'
+        '  file=""; prev=""\n'
+        '  for arg in "$@"; do if [[ "$prev" == "-f" ]]; then file="$arg"; fi; prev="$arg"; done\n'
+        '  if [[ -z "$file" || "$file" == "-" ]]; then\n'
+        '    cat > "${MARKER_CAPTURE}"\n'
+        '    printf "marker\\n" >> "${MARKER_COUNT_FILE}"\n'
+        "  fi\n"
         "fi\n"
         "exit 0\n"
     )
@@ -2834,7 +2848,7 @@ def test_istioctl_downloads_persists_to_cache_and_second_run_hits_cache(tmp_path
     )
     assert stdin_log.read_text() == "kind: IstioOperator\n"
     assert 'status: "complete"' in marker.read_text()
-    assert marker_count.read_text().splitlines() == ["marker"]
+    assert marker_count.read_text().splitlines() == ["marker", "marker"]
     assert list(tmp_work.iterdir()) == []
 
     # Second run: curl configured to fail, must hit persistent cache without invoking curl.
@@ -3139,9 +3153,9 @@ def test_istioctl_download_failure_without_path_istioctl_writes_partial_marker_o
         "istioctl 1.29.10 is not installed and could not be downloaded from https://github.com/istio/istio/releases/download/1.29.10/"
         in res.stderr
     )
-    assert 'status: "partial"' in marker.read_text()
+    assert 'status: "failed"' in marker.read_text()
     assert 'status: "complete"' not in marker.read_text()
-    assert marker_count.read_text().splitlines() == ["marker"]
+    assert marker_count.read_text().splitlines() == ["marker", "marker"]
 
 
 def test_istioctl_rejects_unsafe_archives_and_requires_upfront_kubectl_and_helm(tmp_path):
@@ -3187,7 +3201,7 @@ def test_istioctl_rejects_unsafe_archives_and_requires_upfront_kubectl_and_helm(
             timeout=15,
         )
         assert res.returncode != 0
-        assert 'status: "partial"' in marker.read_text()
+        assert 'status: "failed"' in marker.read_text()
 
     # 2. Missing kubectl fails upfront
     no_kubectl_bin = _setup_isolated_bin(tmp_path / "no-kubectl-bin", exclude={"kubectl", "helm", "istioctl"})
@@ -3236,7 +3250,7 @@ def test_istioctl_rejects_unsafe_archives_and_requires_upfront_kubectl_and_helm(
     )
     assert no_helm_res.returncode != 0
     assert "helm is required on PATH to run this script." in no_helm_res.stderr
-    assert 'status: "partial"' in helm_marker.read_text()
+    assert 'status: "failed"' in helm_marker.read_text()
 
 
 def test_istioctl_uses_wget_fallback_and_home_cache_when_curl_missing(tmp_path):
@@ -3454,7 +3468,7 @@ def test_istioctl_cache_path_hardening_and_backslash_archive_and_wget_https_only
         timeout=15,
     )
     assert res_bs.returncode != 0
-    assert 'status: "partial"' in marker_bs.read_text()
+    assert 'status: "failed"' in marker_bs.read_text()
 
     # 6. GNU wget supporting --https-only receives --https-only
     wget_bin = _setup_isolated_bin(tmp_path / "wget-bin", exclude={"istioctl", "curl", "wget", "helm"})
@@ -4172,3 +4186,140 @@ def test_gateway_marker_prefers_endpoint_node_for_local_traffic_policy(tmp_path)
     script_file.write_text(script)
     syntax = subprocess.run(["bash", "-n", str(script_file)], capture_output=True, text=True, check=False)
     assert syntax.returncode == 0, syntax.stderr
+
+
+def test_monitoring_operator_role_name_hashes_the_full_lens_namespace():
+    import hashlib
+
+    from llm_d_lens.cluster.remediation import monitoring_operator_role_name_for_lens_namespace
+
+    first = monitoring_operator_role_name_for_lens_namespace("lens-system-aaaa")
+    second = monitoring_operator_role_name_for_lens_namespace("lens-system-bbbb")
+    assert first != second
+    assert first == "lens-monitoring-operator-" + hashlib.sha256(b"lens-system-aaaa").hexdigest()[:8]
+    assert second == "lens-monitoring-operator-" + hashlib.sha256(b"lens-system-bbbb").hexdigest()[:8]
+
+
+def _progress_operation(operation_id: str, text: str) -> Operation:
+    return _custom_operation(
+        operation_id,
+        apply=OperationApply(
+            kind="manifests",
+            manifests=(
+                {
+                    "apiVersion": "v1",
+                    "kind": "ConfigMap",
+                    "metadata": {"name": text, "namespace": "default"},
+                },
+            ),
+        ),
+    )
+
+
+def test_admin_script_records_per_operation_progress_and_recovers_on_rerun(tmp_path):
+    operations = [
+        _progress_operation("op.one", "one"),
+        _progress_operation("op.two", "two"),
+        _progress_operation("op.three", "fail-here"),
+    ]
+    generated = render_admin_operations_script(
+        cluster_id=CLUSTER_ID,
+        plan=_plan(),
+        operations=operations,
+        admin_operation_ids=[op.id for op in operations],
+    )
+    assert "write_marker in-progress || true" in generated.script
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    marker = tmp_path / "marker.yaml"
+    kubectl = bindir / "kubectl"
+    kubectl.write_text(
+        """#!/usr/bin/env bash
+set -e
+if [[ "$1" == "apply" ]]; then
+  file=""
+  prev=""
+  for arg in "$@"; do
+    if [[ "$prev" == "-f" ]]; then file="$arg"; fi
+    prev="$arg"
+  done
+  if [[ -n "$file" && "$file" != "-" && -f "$file" ]]; then input="$(cat "$file")"; else input="$(cat)"; fi
+  if [[ -n "${FAIL_ON:-}" && "$input" == *"$FAIL_ON"* ]]; then exit 1; fi
+  if [[ -n "$file" && "$file" != "-" ]]; then exit 0; fi
+  if [[ "$input" == *"lens-admin-handoff"* ]]; then printf '%s' "$input" > "$MARKER_CAPTURE"; fi
+  exit 0
+fi
+exit 0
+""",
+        encoding="utf-8",
+    )
+    kubectl.chmod(0o755)
+    script = tmp_path / "admin.sh"
+    script.write_text(generated.script)
+    env = {
+        **os.environ,
+        "PATH": f"{bindir}:{os.environ['PATH']}",
+        "MARKER_CAPTURE": str(marker),
+        "FAIL_ON": "fail-here",
+    }
+
+    first = subprocess.run(["bash", str(script)], env=env, capture_output=True, text=True, timeout=30)
+    assert first.returncode != 0
+    failed_marker = marker.read_text()
+    assert 'status: "failed"' in failed_marker
+    assert 'op.op.one.state: "done"' in failed_marker
+    assert 'op.op.two.state: "done"' in failed_marker
+    assert 'op.op.three.state: "failed"' in failed_marker
+    assert "op.op.four.state" not in failed_marker
+
+    env["FAIL_ON"] = ""
+    second = subprocess.run(["bash", str(script)], env=env, capture_output=True, text=True, timeout=30)
+    assert second.returncode == 0, second.stderr
+    completed_marker = marker.read_text()
+    assert 'status: "complete"' in completed_marker
+    assert 'op.op.one.state: "done"' in completed_marker
+    assert 'op.op.two.state: "done"' in completed_marker
+    assert 'op.op.three.state: "done"' in completed_marker
+
+
+def test_admin_script_merges_the_shared_verification_record(tmp_path):
+    operations = [_progress_operation("op.one", "one")]
+    generated = render_admin_operations_script(
+        cluster_id=CLUSTER_ID,
+        plan=_plan(),
+        operations=operations,
+        admin_operation_ids=["op.one"],
+    )
+    assert 'kubectl patch configmap "$LENS_RECORD_NAME"' in generated.script
+    assert 'RECORD_DATA_FILE="$TMP_DIR/record-data"' in generated.script
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    kubectl = bindir / "kubectl"
+    kubectl.write_text(
+        """#!/usr/bin/env bash
+set -e
+if [[ "$1" == "get" && "$2" == "configmap" && "$3" == "lens-admin-verification" ]]; then exit 0; fi
+if [[ "$1" == "patch" && "$2" == "configmap" && "$3" == "lens-admin-verification" ]]; then
+  while [[ $# -gt 0 ]]; do
+    if [[ "$1" == "-p" ]]; then printf '%s' "$2" >> "$PATCH_CAPTURE"; break; fi
+    shift
+  done
+  exit 0
+fi
+if [[ "$1" == "apply" ]]; then cat >/dev/null || true; exit 0; fi
+exit 0
+""",
+        encoding="utf-8",
+    )
+    kubectl.chmod(0o755)
+    script = tmp_path / "admin.sh"
+    script.write_text(generated.script)
+    capture = tmp_path / "patch.yaml"
+    env = {**os.environ, "PATH": f"{bindir}:{os.environ['PATH']}", "PATCH_CAPTURE": str(capture)}
+    completed = subprocess.run(["bash", str(script)], env=env, capture_output=True, text=True, timeout=30)
+    assert completed.returncode == 0, completed.stderr
+    payload = capture.read_text()
+    assert "data:" in payload
+    assert "op.op.one.state" in payload
+    assert "planHash" in payload
+    assert "component." not in payload

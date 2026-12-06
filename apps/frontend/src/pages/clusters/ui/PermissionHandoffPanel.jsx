@@ -191,6 +191,11 @@ export function PermissionHandoffPanel({
     const markerUnconfirmed = !adminReady && (marker.status === 'unconfirmed' || status === 'unconfirmed');
     const markerStale = !adminReady && (marker.status === 'stale' || status === 'stale');
     const markerPartial = hasHandoff && !adminReady && !markerUnconfirmed && !markerStale && (status === 'partial' || marker.status === 'partial');
+    const markerFailed = hasHandoff && !adminReady && !markerUnconfirmed && !markerStale && !markerPartial && (status === 'failed' || marker.status === 'failed');
+    const markerRunning = hasHandoff && !adminReady && !markerUnconfirmed && !markerStale && !markerPartial && !markerFailed && (status === 'in-progress' || marker.status === 'in-progress');
+    const operationStates = !markerUnconfirmed && !markerStale && marker.operationStates && typeof marker.operationStates === 'object'
+        ? marker.operationStates
+        : {};
     const missing = Array.isArray(report?.missing) ? report.missing : [];
     const userGateOpen = adminReady && hasToken;
     const executeAllowed = canExecute === undefined ? (userGateOpen && !blocked) : Boolean(canExecute);
@@ -301,12 +306,16 @@ export function PermissionHandoffPanel({
                 ? 'Unconfirmed'
                 : markerStale
                     ? 'Stale'
-                    : 'Awaiting Orchestration administrator';
+                    : markerFailed
+                        ? 'Failed'
+                        : markerRunning
+                            ? 'Running'
+                            : 'Awaiting Orchestration administrator';
     const badgeTone = blocked
         ? 'danger'
         : adminReady
             ? 'success'
-            : markerStale
+            : markerStale || markerFailed
                 ? 'danger'
                 : 'warning';
 
@@ -465,6 +474,24 @@ export function PermissionHandoffPanel({
                         <AlertTriangle size={13} className="mt-0.5 shrink-0" aria-hidden="true" />
                         <span className="min-w-0 flex-1">
                             Orchestration administrator handoff is partial ({adminDoneCount}/{adminOperations.length} done). Re-run the Orchestration administrator script for the remaining operation(s), then click <span className="font-semibold">Re-check</span>.
+                        </span>
+                    </p>
+                )}
+
+                {showAdmin && !userGateOpen && markerFailed && (
+                    <p className="flex items-start gap-2 border-l-2 border-rose-500 bg-rose-500/10 px-3 py-2 text-xs leading-relaxed text-rose-800 dark:text-rose-200">
+                        <AlertTriangle size={13} className="mt-0.5 shrink-0" aria-hidden="true" />
+                        <span className="min-w-0 flex-1">
+                            The Orchestration administrator script stopped before completing. Review the failed operation below, rerun the script, then click <span className="font-semibold">Re-check</span>.
+                        </span>
+                    </p>
+                )}
+
+                {showAdmin && !userGateOpen && markerRunning && (
+                    <p className="flex items-start gap-2 border-l-2 border-sky-500 bg-sky-500/10 px-3 py-2 text-xs leading-relaxed text-sky-800 dark:text-sky-200">
+                        <Spinner size="xs" className="mt-0.5 shrink-0" />
+                        <span className="min-w-0 flex-1">
+                            The Orchestration administrator script is still running ({adminDoneCount}/{adminOperations.length} done). Click <span className="font-semibold">Re-check</span> when it finishes.
                         </span>
                     </p>
                 )}
@@ -628,29 +655,35 @@ export function PermissionHandoffPanel({
                                             const id = operationId(entry);
                                             const waiting = !hasHandoff || remaining.has(id);
                                             const rowUnconfirmed = !adminReady && markerUnconfirmed;
+                                            const stepState = operationStates[id];
+                                            const stepFailed = !rowUnconfirmed && stepState?.state === 'failed';
                                             return (
                                                 <OperationRow
                                                     key={`${id || index}-admin`}
                                                     entry={entry}
-                                                    done={!rowUnconfirmed && !waiting}
-                                                    tone={rowUnconfirmed ? 'warning' : (!waiting ? 'success' : 'danger')}
+                                                    done={!rowUnconfirmed && !waiting && !stepFailed}
+                                                    tone={rowUnconfirmed ? 'warning' : (stepFailed ? 'danger' : (!waiting ? 'success' : 'danger'))}
                                                     statusLabel={
                                                         rowUnconfirmed
                                                             ? 'Unconfirmed'
-                                                            : !hasHandoff
-                                                                ? 'Not verified'
-                                                                : waiting
-                                                                    ? 'Remaining'
-                                                                    : 'Done'
+                                                            : stepFailed
+                                                                ? 'Failed'
+                                                                : !hasHandoff
+                                                                    ? 'Not verified'
+                                                                    : waiting
+                                                                        ? 'Remaining'
+                                                                        : 'Done'
                                                     }
                                                     ariaLabel={
                                                         rowUnconfirmed
                                                             ? 'Unconfirmed'
-                                                            : !hasHandoff
-                                                                ? 'Needs attention'
-                                                                : waiting
-                                                                    ? 'Remaining'
-                                                                    : 'Done'
+                                                            : stepFailed
+                                                                ? 'Failed'
+                                                                : !hasHandoff
+                                                                    ? 'Needs attention'
+                                                                    : waiting
+                                                                        ? 'Remaining'
+                                                                        : 'Done'
                                                     }
                                                     rules={[
                                                         ...(Array.isArray(entry?.missing) ? entry.missing : []),
@@ -660,9 +693,11 @@ export function PermissionHandoffPanel({
                                                     <p className="text-[11px] leading-relaxed text-theme-muted">
                                                         {rowUnconfirmed
                                                             ? `Completion cannot be confirmed yet because your edit identity cannot read the marker ConfigMap in ${marker.namespace || 'default'}. Run the latest administrator script (it grants that exact ConfigMap), then Re-check.`
-                                                            : waiting
-                                                                ? 'Run the Orchestration administrator script, then click Re-check to verify completion.'
-                                                                : 'Completed by the Orchestration administrator.'}
+                                                            : stepFailed
+                                                                ? (stepState?.detail || 'The administrator script reported this step failed. Rerun the script to retry it.')
+                                                                : waiting
+                                                                    ? 'Run the Orchestration administrator script, then click Re-check to verify completion.'
+                                                                    : 'Completed by the Orchestration administrator.'}
                                                     </p>
                                                 </OperationRow>
                                             );

@@ -11,6 +11,7 @@ import yaml
 
 from llm_d_lens.core.hashing import stable_hash
 from llm_d_lens.deploy.providers.guide_adapter import GuideDeploymentArtifact
+from llm_d_lens.infrastructure import yaml_dumps_all
 from llm_d_lens.infrastructure.artifacts.manifests import text_checksum
 from llm_d_lens.infrastructure.artifacts.store import register_artifacts
 
@@ -141,7 +142,7 @@ def prepare_shared_memory_manifest(manifest: str) -> tuple[str, dict[str, Any]]:
     for document in documents:
         visit(document)
     report = {"defaultSizeLimit": DEFAULT_SHM_SIZE, "addedMounts": added, "mounts": mounts, "warnings": warnings}
-    return (yaml.safe_dump_all(documents, sort_keys=False) if added else manifest), report
+    return (yaml_dumps_all(documents, sort_keys=False) if added else manifest), report
 
 
 def prepare_shared_memory(artifact: GuideDeploymentArtifact, output_root: Path) -> GuideDeploymentArtifact:

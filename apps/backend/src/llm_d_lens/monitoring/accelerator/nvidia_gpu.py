@@ -15,11 +15,10 @@ from collections.abc import Mapping
 from datetime import UTC, datetime
 from typing import Any
 
-import yaml
-
 from llm_d_lens.cluster.models import LENS_HELM_RELEASE_LABELS
 from llm_d_lens.hardware.providers.nvidia import hardware_present
 from llm_d_lens.infrastructure import kubernetes as k8s
+from llm_d_lens.infrastructure import yaml_dumps
 from llm_d_lens.infrastructure.process import CommandNotFoundError, which
 from llm_d_lens.monitoring.cluster_stack.models import (
     ClusterStackStatusResponse,
@@ -580,10 +579,21 @@ class NvidiaGpuProvider:
             namespace=k8s.validate_namespace(namespace or _DEFAULT_NAMESPACE),
         )
 
-    def monitor_spec(self, cluster_id: str | None = None) -> AcceleratorMonitorSpec:
+    def monitor_spec(
+        self,
+        cluster_id: str | None = None,
+        *,
+        lens_namespace: str | None = None,
+        shared_namespace: bool = False,
+    ) -> AcceleratorMonitorSpec:
         return AcceleratorMonitorSpec(
             provider_id="nvidia_gpu",
-            monitor_name=accelerator_monitor_name("nvidia_gpu", cluster_id),
+            monitor_name=accelerator_monitor_name(
+                "nvidia_gpu",
+                cluster_id,
+                lens_namespace=lens_namespace,
+                shared_namespace=shared_namespace,
+            ),
             service_name_pattern="dcgm-exporter",
             metrics_port_names=("metrics",),
             metrics_port_numbers=(9400,),
@@ -762,7 +772,7 @@ class NvidiaGpuProvider:
             "runtimeClassName": _runtime_class_name(),
             "tolerations": [dict(t) for t in k8s.DAEMONSET_NOSCHEDULE_TOLERATIONS],
         }
-        values_yaml = yaml.safe_dump(values_dict, sort_keys=False).rstrip()
+        values_yaml = yaml_dumps(values_dict, sort_keys=False).rstrip()
         manifest = dashboard_manifest(mon_ns, placement=dashboard_placement, cluster_id=cluster_id)
         dashboard_json = json.dumps(manifest) if manifest is not None else ""
 

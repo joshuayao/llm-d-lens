@@ -283,7 +283,7 @@ def test_gateway_crds_is_omitted_without_a_configured_provider():
 
 
 def test_hf_secret_create_mode_adds_namespace_and_secret():
-    secret_name = "hf-token-9f3c2a7d"  # noqa: S105 - Kubernetes Secret name, not a credential
+    secret_name = "lens-hf-token"  # noqa: S105 - Kubernetes Secret name, not a credential
     plan = _plan(
         hfTokenSecret={
             "tokenSource": "create-secret",
@@ -345,7 +345,7 @@ def test_cache_hf_secret_is_never_administrator_script_material():
     plan = _plan(
         hfTokenSecret={
             "tokenSource": "create-secret",
-            "secretName": "hf-token-9f3c2a7d",
+            "secretName": "lens-hf-token",
             "secretNamespace": "lens-hf",
         }
     )
@@ -353,7 +353,7 @@ def test_cache_hf_secret_is_never_administrator_script_material():
 
     # M3's Orchestration administrator-script renderer must exclude any operation with
     # user_owned_secrets; no script exists in M1 yet.
-    assert secret.user_owned_secrets == ("hf-token-9f3c2a7d",)  # noqa: S105 - Secret name
+    assert secret.user_owned_secrets == ("lens-hf-token",)  # noqa: S105 - Secret name
     assert secret.user_secret_fields == ("HF_TOKEN",)
 
 
@@ -2017,7 +2017,7 @@ def test_model_cache_token_secret_copies_the_plan_secret_into_the_job_namespace(
     plan = _cache_plan(
         hfTokenSecret={
             "tokenSource": "create-secret",
-            "secretName": "hf-token-cache",
+            "secretName": "lens-hf-token",
             "secretNamespace": "lens-hf",
             "secretNamespaceMode": "create",
         }
@@ -2032,17 +2032,17 @@ def test_model_cache_token_secret_copies_the_plan_secret_into_the_job_namespace(
     assert manifest["stringData"] == {"HF_TOKEN": "__LENS_SECRET_HF_TOKEN__"}
     assert operation.apply.secret_copy == SecretCopy(
         source_namespace=LENS_NAMESPACE,
-        source_name="hf-token-cache",
+        source_name="lens-hf-token",
         target_namespace=expected_ns,
         target_name="llm-d-hf-token",
         key="HF_TOKEN",
     )
-    assert operation.apply.secret_refs == ("hf-token-cache", "llm-d-hf-token")
+    assert operation.apply.secret_refs == ("lens-hf-token", "llm-d-hf-token")
     assert operation.depends_on == ("cache.hf-secret", "storage.namespace")
     assert operation.user_owned_secrets == ("llm-d-hf-token",)
     assert operation.user_secret_fields == ("HF_TOKEN",)
     checks = operation.requirement.checks
-    source = next(check for check in checks if check.name == "hf-token-cache")
+    source = next(check for check in checks if check.name == "lens-hf-token")
     target = [check for check in checks if check.name == "llm-d-hf-token"]
     assert source.namespace == LENS_NAMESPACE
     assert {(check.verb, check.namespace) for check in target} == {
@@ -2233,7 +2233,7 @@ def test_token_copy_is_skipped_when_the_source_is_already_the_job_secret():
     assert any(check.name == "llm-d-hf-token" and check.verb == "get" for check in checks)
 
 
-def test_create_secret_already_at_the_job_secret_still_depends_on_cache_secret():
+def test_stable_create_secret_is_copied_to_the_model_cache_secret():
     expected_ns = LENS_NAMESPACE
     plan = _cache_plan(
         storage={
@@ -2246,15 +2246,15 @@ def test_create_secret_already_at_the_job_secret_still_depends_on_cache_secret()
         },
         hfTokenSecret={
             "tokenSource": "create-secret",
-            "secretName": "llm-d-hf-token",
+            "secretName": "lens-hf-token",
             "secretNamespace": expected_ns,
         },
     )
     operations = _by_id(build_operations(plan, cluster_id=CLUSTER_ID))
 
-    assert "model-cache.token-secret" not in operations
+    assert "model-cache.token-secret" in operations
     assert "cache.hf-secret" in operations
-    assert operations["model-cache.job"].depends_on == ("storage.pvc", "cache.hf-secret")
+    assert operations["model-cache.job"].depends_on == ("storage.pvc", "model-cache.token-secret")
 
 
 def test_local_disk_wait_target_selects_current_run_download_jobs_by_labels():

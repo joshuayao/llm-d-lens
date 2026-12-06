@@ -14,6 +14,7 @@ from llm_d_lens.configuration.router_compatibility import (
     compose_prefix_routing,
     configure_slice_routing,
 )
+from llm_d_lens.infrastructure import yaml_dumps
 from llm_d_lens.versions import router_chart, router_chart_version
 
 from .guide_planning import profile_for_key
@@ -113,7 +114,7 @@ async def build_guide_deployment_bundle(
             raise ValueError("Precise routing requires an explicit or inherited model-server block size.")
         token.setdefault("parameters", {})["modelName"] = model
         index.setdefault("parameters", {}).setdefault("tokenProcessorConfig", {})["blockSizeTokens"] = block_size
-        epp["pluginsCustomConfig"][key] = yaml.safe_dump(plugins, sort_keys=False)
+        epp["pluginsCustomConfig"][key] = yaml_dumps(plugins, sort_keys=False)
         if epp.get("replicas", 1) != 1:
             raise ValueError("Precise token-load routing currently requires one EPP replica.")
     routing_assets = []
@@ -152,7 +153,7 @@ async def build_guide_deployment_bundle(
                 asset("router-base.yaml", base_text),
                 asset("router-guide.yaml", guide_text),
                 *routing_assets,
-                asset("router-effective.yaml", yaml.safe_dump(values, sort_keys=False)),
+                asset("router-effective.yaml", yaml_dumps(values, sort_keys=False)),
             ],
         },
         "resources": [],
@@ -193,7 +194,7 @@ async def build_guide_deployment_bundle(
         baseline["metadata"]["name"] = overlay.get("namePrefix", "") + baseline["metadata"]["name"]
         for labels in overlay.get("labels", []):
             baseline["metadata"].setdefault("labels", {}).update(labels.get("pairs", {}))
-        resources = [asset("baseline.yaml", yaml.safe_dump(baseline, sort_keys=False))]
+        resources = [asset("baseline.yaml", yaml_dumps(baseline, sort_keys=False))]
         if rendered.strip():
             resources.insert(0, asset("render.yaml", rendered))
         bundle["resources"] = resources

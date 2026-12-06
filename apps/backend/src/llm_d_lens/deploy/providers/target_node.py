@@ -10,6 +10,7 @@ from typing import Any
 
 import yaml
 
+from llm_d_lens.infrastructure import yaml_dumps_all
 from llm_d_lens.infrastructure.artifacts.manifests import text_checksum
 
 TARGET_NODE_ENV_VAR = "PRISM_K8S_TARGET_NODE"
@@ -162,7 +163,7 @@ def apply_placement(manifest: str, placement: dict[str, Any]) -> tuple[str, int]
         if replicas in {"none", "prefer-same-node"}:
             return manifest, 0
         raise ValueError("deployment manifest contains no supported modelserver Pod templates")
-    return yaml.safe_dump_all(documents, sort_keys=False), changed
+    return yaml_dumps_all(documents, sort_keys=False), changed
 
 
 def pin_manifest_to_node(manifest: str, target_node: str) -> tuple[str, int]:
@@ -222,7 +223,7 @@ def pin_manifest_to_node(manifest: str, target_node: str) -> tuple[str, int]:
         pin_resource(document)
     if not pinned:
         raise ValueError("deployment manifest contains no pinnable Kubernetes workloads")
-    return yaml.safe_dump_all(documents, sort_keys=False), pinned
+    return yaml_dumps_all(documents, sort_keys=False), pinned
 
 
 def write_pinned_manifest(manifest_ref: str, output_root: Path, target_node: str) -> tuple[str, str, int]:

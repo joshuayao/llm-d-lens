@@ -220,6 +220,12 @@ class StoragePlan(StrictModel):
     nfs_path: str | None = Field(default=None, alias="nfsPath")
 
 
+#: The fixed Secret name Lens uses when it creates the HF_TOKEN Secret itself.
+#: Keeping it stable per Lens namespace means a reused namespace keeps the same
+#: namespace-level Role ``resourceNames`` grant, so no administrator is needed.
+LENS_HF_SECRET_NAME = "lens-hf-token"  # noqa: S105 - Kubernetes Secret name, not a credential
+
+
 class HfTokenSecretPlan(StrictModel):
     token_source: str = Field(default="create-secret", alias="tokenSource")
     secret_name: str | None = Field(default=None, alias="secretName")
@@ -643,10 +649,13 @@ def _normalize_hf_token_secret(secret: HfTokenSecretPlan, *, cluster_id: str, le
     secret_name = _exact_optional(secret.secret_name, "hfTokenSecret.secretName")
 
     if token_source == "create-secret":  # noqa: S105 - token source value, not a credential
+        # An omitted name gets the fixed namespace-stable name. An explicit name
+        # is preserved here so reading a legacy stored plan keeps working; the
+        # save API rejects a different explicit name with a 422.
         if secret_name is None:
-            if not cluster_id:
-                raise PlanValidationError("cluster id is required to default the HF Secret name")
-            secret_name = f"hf-token-{cluster_id[:8]}"
+            secret_name = LENS_HF_SECRET_NAME
+        else:
+            _required_subdomain(secret_name, "hfTokenSecret.secretName")
     elif token_source.startswith("existing-secret:"):
         referenced_name = _required_exact(
             token_source.split(":", 1)[1],

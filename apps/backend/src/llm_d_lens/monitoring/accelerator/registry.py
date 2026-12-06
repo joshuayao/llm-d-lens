@@ -56,9 +56,26 @@ class AcceleratorMonitorSpec:
     endpoint_relabelings: tuple[Mapping[str, Any], ...] = ()
 
 
-def accelerator_monitor_name(provider_id: str, cluster_id: str | None) -> str:
-    """A deterministic per-cluster ServiceMonitor name shared by namespaces."""
+def accelerator_monitor_name(
+    provider_id: str,
+    cluster_id: str | None = None,
+    *,
+    lens_namespace: str | None = None,
+    shared_namespace: bool = False,
+) -> str:
+    """A namespace-stable ServiceMonitor name shared by clusters reusing a Lens namespace.
+
+    When the monitor lives in the lens namespace the name is fixed; when it
+    lives in a shared monitoring namespace the lens namespace hash keeps it
+    stable across Lens clusters while avoiding collisions.
+    """
     provider_slug = re.sub(r"[^a-z0-9-]+", "-", provider_id.lower()).strip("-") or "accelerator"
+    lens_ns = str(lens_namespace or "").strip()
+    if lens_ns:
+        if shared_namespace:
+            suffix = hashlib.sha256(lens_ns.encode("utf-8")).hexdigest()[:8]
+            return f"lens-{provider_slug}-exporter-monitor-{suffix}"
+        return f"lens-{provider_slug}-exporter-monitor"
     raw = str(cluster_id or "").lower()
     cleaned = re.sub(r"[^a-z0-9-]+", "-", raw).strip("-")
     suffix = cleaned[:8].strip("-")
@@ -122,7 +139,13 @@ class AcceleratorProvider(Protocol):
 
     def cleanup_spec(self, *, namespace: str | None = None) -> AcceleratorCleanupSpec: ...
 
-    def monitor_spec(self, cluster_id: str | None = None) -> AcceleratorMonitorSpec: ...
+    def monitor_spec(
+        self,
+        cluster_id: str | None = None,
+        *,
+        lens_namespace: str | None = None,
+        shared_namespace: bool = False,
+    ) -> AcceleratorMonitorSpec: ...
 
 
 _ACCELERATOR_REGISTRY: dict[str, AcceleratorProvider] = {}

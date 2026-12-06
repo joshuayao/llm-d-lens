@@ -541,6 +541,7 @@ class _Inventory:
     nodes: list[Mapping[str, Any]] | None = None
     crds: list[Mapping[str, Any]] | None = None
     prometheuses: list[Mapping[str, Any]] | None = None
+    servicemonitors: list[Mapping[str, Any]] | None = None
     releases: list[Mapping[str, Any]] | None = None
     api_groups: set[str] | None = None
     unreadable: set[str] = field(default_factory=set)
@@ -716,6 +717,17 @@ class _Inventory:
 
     async def load_prometheuses_in(self, namespace: str):
         return await self._load_namespaced("prometheuses", "prometheuses", namespace)
+
+    async def load_servicemonitors(self):
+        if self.servicemonitors is None:
+            self.servicemonitors = await self._load(
+                "servicemonitors",
+                ["kubectl", "get", "servicemonitors.monitoring.coreos.com", "--all-namespaces", "-o", "json"],
+            )
+        return self.servicemonitors
+
+    async def load_servicemonitors_in(self, namespace: str):
+        return await self._load_namespaced("servicemonitors", "servicemonitors.monitoring.coreos.com", namespace)
 
     async def load_gateways_in(self, namespace: str):
         return await self._load_namespaced("gateways", "gateways", namespace)
@@ -924,7 +936,7 @@ def _nfd_rules_spec(plan: Any) -> DetectionSpec | None:
     )
 
 
-def _monitoring_specs(plan: Any) -> list[DetectionSpec]:
+def _monitoring_specs(plan: Any, *, cluster_id: str | None = None) -> list[DetectionSpec]:
     monitoring = getattr(plan, "monitoring", None)
     if monitoring is None:
         return []
@@ -994,6 +1006,35 @@ def _monitoring_specs(plan: Any) -> list[DetectionSpec]:
                     release_names=(capability.release_name,),
                     name_contains=(capability.release_name,),
                     selector=(("app.kubernetes.io/name", capability.release_name),),
+                )
+            )
+            from llm_d_lens.monitoring.service_links import (  # noqa: PLC0415
+                prometheus_monitor_namespace_admits,
+            )
+
+            monitor_namespace = (
+                str(getattr(plan, "lens_namespace", "") or "")
+                if prometheus_monitor_namespace_admits(
+                    cluster_id,
+                    str(getattr(plan, "lens_namespace", "") or ""),
+                    kind="serviceMonitor",
+                )
+                else namespace
+            )
+            monitor_spec = provider.monitor_spec(
+                cluster_id,
+                lens_namespace=str(getattr(plan, "lens_namespace", "") or ""),
+                shared_namespace=monitor_namespace != str(getattr(plan, "lens_namespace", "") or ""),
+            )
+            specs.append(
+                DetectionSpec(
+                    key=f"monitor:{provider_id}",
+                    title=f"{capability.display_name} scrape ServiceMonitor",
+                    namespace=monitor_namespace,
+                    kind="servicemonitor",
+                    names=(monitor_spec.monitor_name,),
+                    api_group="monitoring.coreos.com",
+                    managed_namespace=True,
                 )
             )
     return specs
@@ -1152,7 +1193,7 @@ def _gateway_instance_spec(plan: Any) -> DetectionSpec | None:
     )
 
 
-def component_specs(plan: Any) -> tuple[DetectionSpec, ...]:
+def component_specs(plan: Any, *, cluster_id: str | None = None) -> tuple[DetectionSpec, ...]:
     """Every component this plan may install, in install order."""
     specs: list[DetectionSpec] = list(_gateway_specs(plan))
     inotify = _inotify_spec(plan)
@@ -1210,7 +1251,7 @@ def component_specs(plan: Any) -> tuple[DetectionSpec, ...]:
     nfd_rules = _nfd_rules_spec(plan)
     if nfd_rules is not None:
         specs.append(nfd_rules)
-    specs.extend(_monitoring_specs(plan))
+    specs.extend(_monitoring_specs(plan, cluster_id=cluster_id))
     return tuple(specs)
 
 
@@ -1230,6 +1271,8 @@ def lens_namespace_read_resources(plan: Any, namespace: str) -> tuple[tuple[str,
     resources: set[tuple[str, str]] = set(_LENS_NAMESPACE_READ_RESOURCES)
     if any(spec.kind == "monitoring" and spec.namespace == namespace for spec in specs):
         resources.update(_MONITORING_LENS_NAMESPACE_READ_RESOURCES)
+    if any(spec.kind == "servicemonitor" and spec.namespace == namespace for spec in specs):
+        resources.add(("monitoring.coreos.com", "servicemonitors"))
     return tuple(sorted(resources))
 
 
@@ -1250,6 +1293,9 @@ def operation_component_key(operation: Any) -> str | None:
         return "monitoring"
     if operation_id == "monitoring.grafana":
         return "monitoring.grafana"
+    if operation_id.startswith("monitoring.accelerator.") and operation_id.endswith(".monitor"):
+        provider_id = operation_id[len("monitoring.accelerator.") : -len(".monitor")]
+        return f"monitor:{provider_id}"
     if operation_id.startswith("monitoring.accelerator."):
         return f"exporter:{operation_id[len('monitoring.accelerator.') :]}"
     if operation_id.startswith("accelerator.nvidia.") or operation_id.startswith("accelerator.intel."):
@@ -1430,6 +1476,43 @@ async def _detect_workload(inventory: _Inventory, spec: DetectionSpec, *, daemon
         if restart:
             ready, reason = False, restart
     return _version_or_error(spec, namespace, version, healthy=ready, reason=reason)
+
+
+async def _detect_servicemonitor(inventory: _Inventory, spec: DetectionSpec) -> ComponentDetection:
+    items = (
+        await inventory.load_servicemonitors_in(spec.namespace)
+        if spec.managed_namespace
+        else await inventory.load_servicemonitors()
+    )
+    if items is None:
+        return ComponentDetection(
+            key=spec.key,
+            title=spec.title,
+            state=COMPONENT_STATE_UNKNOWN,
+            namespace=spec.namespace,
+            detail=_unknown_detail(spec, "ServiceMonitors"),
+        )
+    wanted = set(spec.names)
+    for item in items:
+        metadata = item.get("metadata") or {}
+        if metadata.get("namespace") not in (None, "", spec.namespace):
+            continue
+        if wanted and str(metadata.get("name") or "") not in wanted:
+            continue
+        return ComponentDetection(
+            key=spec.key,
+            title=spec.title,
+            state=COMPONENT_STATE_SKIPPED,
+            namespace=spec.namespace,
+            detail=f"Existing ServiceMonitor {spec.namespace}/{metadata.get('name')} reuses the scrape config.",
+        )
+    return ComponentDetection(
+        key=spec.key,
+        title=spec.title,
+        state=COMPONENT_STATE_ABSENT,
+        namespace=spec.namespace,
+        detail=f"ServiceMonitor {spec.namespace}/{', '.join(sorted(wanted))} is missing; Lens recreates it.",
+    )
 
 
 async def _detect_gatewayclass(inventory: _Inventory, spec: DetectionSpec) -> ComponentDetection:
@@ -2280,6 +2363,8 @@ async def detect_component(inventory: _Inventory, spec: DetectionSpec) -> Compon
         return await _detect_node_labels(inventory, spec)
     if spec.kind == "crds":
         return await _detect_crds(inventory, spec)
+    if spec.kind == "servicemonitor":
+        return await _detect_servicemonitor(inventory, spec)
     if spec.kind == "monitoring":
         return await _detect_monitoring(inventory, spec)
     if spec.kind == "grafana":
@@ -2297,13 +2382,262 @@ async def detect_component(inventory: _Inventory, spec: DetectionSpec) -> Compon
     return await _detect_workload(inventory, spec, daemonset=False)
 
 
-async def detect_components(runner: Any, plan: Any) -> dict[str, ComponentDetection]:
+async def detect_components(runner: Any, plan: Any, *, cluster_id: str | None = None) -> dict[str, ComponentDetection]:
     """Detect every component the plan may install."""
     inventory = _Inventory(runner=runner)
     results: dict[str, ComponentDetection] = {}
-    for spec in component_specs(plan):
+    for spec in component_specs(plan, cluster_id=cluster_id):
         results[spec.key] = await detect_component(inventory, spec)
     return results
+
+
+#: Stable ConfigMap in the lens namespace recording the last administrator
+#: verification of cluster-wide components. The namespace-level Role grants
+#: only ``get`` on this exact object.
+ADMIN_VERIFICATION_CONFIGMAP = "lens-admin-verification"
+ADMIN_VERIFICATION_SOURCE = "admin-record"
+
+
+_RECORD_OPERATION_STATES = frozenset({"done", "skipped-existing", "running", "installed"})
+
+
+def read_record_operation_states(data: Mapping[str, Any] | None) -> dict[str, str]:
+    """Per-operation states written into the shared administrator record."""
+    if not isinstance(data, Mapping):
+        return {}
+    states: dict[str, str] = {}
+    for key, value in data.items():
+        if not isinstance(key, str) or not key.startswith("op.") or not key.endswith(".state"):
+            continue
+        operation_id = key[len("op.") : -len(".state")]
+        state = str(value or "").strip()
+        if operation_id and state in _RECORD_OPERATION_STATES:
+            states[operation_id] = state
+    return states
+
+
+async def read_admin_verification_record(runner: Any, plan: Any) -> Mapping[str, Any] | None:
+    """Read the lens-namespace administrator verification record, when present."""
+    namespace = str(getattr(plan, "lens_namespace", "") or "").strip()
+    if not namespace or not callable(getattr(runner, "run", None)):
+        return None
+    try:
+        result = await runner.run(
+            ["kubectl", "get", "configmap", ADMIN_VERIFICATION_CONFIGMAP, "-n", namespace, "-o", "json"],
+            timeout=_KUBECTL_TIMEOUT,
+        )
+    except (FileNotFoundError, TimeoutError, OSError):
+        return None
+    if not isinstance(result, CommandResult) or result.returncode != 0:
+        return None
+    try:
+        payload = json.loads(result.stdout or "{}")
+    except (TypeError, ValueError):
+        return None
+    data = payload.get("data") if isinstance(payload, Mapping) else None
+    return data if isinstance(data, Mapping) else None
+
+
+def merge_admin_record_results(
+    results: Mapping[str, ComponentDetection],
+    data: Mapping[str, Any] | None,
+    specs: Sequence[DetectionSpec],
+) -> dict[str, ComponentDetection]:
+    """Reuse admin-verified component states for components live detection could not read.
+
+    An entry is used only when it matches the current plan's requirements
+    (component key, required/detected version). Namespace equality is enforced
+    only for components Lens owns in its plan/lens namespace
+    (``managed_namespace``); for cluster-wide or externally installed
+    components the record's actual namespace is authoritative. Versions use the
+    same normalized comparison as live detection. A CRD/NodeFeatureRule record
+    without a version is accepted on state alone (the spec proves presence by
+    its pinned CRD/version markers); other components without a version require
+    the record's own ``requiredVersion`` to match the plan.
+    """
+    merged = dict(results)
+    if not isinstance(data, Mapping):
+        return merged
+    components = read_marker_components(data)
+    if not components:
+        return merged
+    by_key = {spec.key: spec for spec in specs}
+    verified_at = str(data.get("completedAt") or data.get("verifiedAt") or "").strip()
+    when = f" on {verified_at}" if verified_at else ""
+    healthy = {COMPONENT_STATE_RUNNING, COMPONENT_STATE_SKIPPED, COMPONENT_STATE_INSTALLED}
+    for key, entry in components.items():
+        spec = by_key.get(key)
+        if spec is None:
+            continue
+        current = merged.get(key)
+        if current is not None and current.state != COMPONENT_STATE_UNKNOWN:
+            continue
+        if str(entry.get("state") or "") not in healthy:
+            continue
+        entry_required = str(entry.get("requiredVersion") or "").strip()
+        if spec.required_version and entry_required and not _versions_match(entry_required, spec.required_version):
+            continue
+        raw_version = str(entry.get("version") or "").strip() or None
+        if spec.required_version:
+            if raw_version:
+                if not _versions_match(raw_version, spec.required_version):
+                    continue
+            elif entry_required:
+                if not _versions_match(entry_required, spec.required_version):
+                    continue
+            elif spec.kind not in {"crds", "nfd-rules"}:
+                # Presence-only specs can prove a versioned CRD/rule set is at
+                # the planned version; other components need a readable version
+                # or a matching record requiredVersion.
+                continue
+        entry_namespace = str(entry.get("namespace") or "").strip()
+        if spec.managed_namespace and spec.namespace and entry_namespace and entry_namespace != spec.namespace:
+            continue
+        metadata = dict(entry.get("metadata") or {}) if isinstance(entry.get("metadata"), Mapping) else {}
+        metadata["source"] = ADMIN_VERIFICATION_SOURCE
+        if verified_at:
+            metadata["verifiedAt"] = verified_at
+        merged[key] = ComponentDetection(
+            key=key,
+            title=spec.title,
+            state=COMPONENT_STATE_SKIPPED,
+            namespace=entry_namespace or spec.namespace,
+            version=raw_version,
+            required_version=spec.required_version,
+            detail=(
+                f"Verified by the administrator{when}; your kubeconfig can't re-check it, Lens reuses that result."
+            ),
+            controller_namespace=str(entry.get("controllerNamespace") or "").strip() or None,
+            metadata=metadata,
+        )
+    return merged
+
+
+def admin_verification_data(
+    results: Mapping[str, ComponentDetection],
+    *,
+    plan_hash: str,
+    cluster_id: str | None,
+) -> dict[str, str]:
+    """Serialize live component results in the marker ConfigMap data format."""
+    data: dict[str, str] = {
+        "planHash": str(plan_hash or ""),
+        "clusterId": str(cluster_id or ""),
+        "completedAt": datetime.now(UTC).isoformat(),
+        "status": "complete",
+    }
+    healthy = {COMPONENT_STATE_RUNNING, COMPONENT_STATE_SKIPPED, COMPONENT_STATE_INSTALLED}
+    for key, result in results.items():
+        if str(result.state) not in healthy:
+            continue
+        safe = _marker_key(key)
+        data[f"component.{safe}.key"] = key
+        data[f"component.{safe}.state"] = str(result.state)
+        if result.namespace:
+            data[f"component.{safe}.namespace"] = str(result.namespace)
+        if result.version:
+            data[f"component.{safe}.version"] = str(result.version)
+        if result.required_version:
+            data[f"component.{safe}.requiredVersion"] = str(result.required_version)
+        if result.detail:
+            data[f"component.{safe}.detail"] = str(result.detail)
+        if result.controller_namespace:
+            data[f"component.{safe}.controllerNamespace"] = str(result.controller_namespace)
+        for meta_key, meta_value in (result.metadata or {}).items():
+            if isinstance(meta_value, Mapping):
+                rendered = ",".join(f"{k}={v}" for k, v in sorted(meta_value.items()))
+            elif isinstance(meta_value, (list, tuple)):
+                rendered = ",".join(str(item) for item in meta_value)
+            else:
+                rendered = str(meta_value)
+            data[f"component.{safe}.{meta_key}"] = rendered
+    return data
+
+
+async def persist_admin_verification_record(
+    runner: Any,
+    plan: Any,
+    *,
+    plan_hash: str,
+    cluster_id: str | None,
+    results: Mapping[str, ComponentDetection],
+) -> bool:
+    """Best-effort write of the lens-namespace verification record.
+
+    Only successful live verifications are recorded. A restricted identity
+    whose namespace Role grants only ``get`` fails this write; that is expected
+    and never blocks detection. Returns whether the ConfigMap was written.
+    """
+    namespace = str(getattr(plan, "lens_namespace", "") or "").strip()
+    if not namespace or not callable(getattr(runner, "run", None)):
+        return False
+    manifest = {
+        "apiVersion": "v1",
+        "kind": "ConfigMap",
+        "metadata": {
+            "name": ADMIN_VERIFICATION_CONFIGMAP,
+            "namespace": namespace,
+            "labels": {"app.kubernetes.io/managed-by": "lens"},
+        },
+        "data": admin_verification_data(results, plan_hash=plan_hash, cluster_id=cluster_id),
+    }
+    try:
+        result = await runner.run(
+            ["kubectl", "apply", "-f", "-"],
+            input=json.dumps(manifest),
+            timeout=_KUBECTL_TIMEOUT,
+        )
+    except (FileNotFoundError, TimeoutError, OSError):
+        return False
+    if not isinstance(result, CommandResult) or result.returncode != 0:
+        logger.debug(
+            "Could not write the administrator verification record for cluster %s: %s",
+            cluster_id,
+            getattr(result, "stderr", "") or getattr(result, "stdout", ""),
+        )
+        return False
+    return True
+
+
+async def detect_components_with_admin_record_and_record(
+    runner: Any,
+    plan: Any,
+    *,
+    plan_hash: str = "",
+    cluster_id: str | None = None,
+    persist_record: bool = False,
+) -> tuple[dict[str, ComponentDetection], Mapping[str, Any] | None]:
+    """Live detection, merged admin record, and the raw record used."""
+    results = await detect_components(runner, plan, cluster_id=cluster_id)
+    if persist_record and all(result.state != COMPONENT_STATE_UNKNOWN for result in results.values()):
+        await persist_admin_verification_record(
+            runner,
+            plan,
+            plan_hash=plan_hash,
+            cluster_id=cluster_id,
+            results=results,
+        )
+    record = await read_admin_verification_record(runner, plan)
+    return merge_admin_record_results(results, record, component_specs(plan)), record
+
+
+async def detect_components_with_admin_record(
+    runner: Any,
+    plan: Any,
+    *,
+    plan_hash: str = "",
+    cluster_id: str | None = None,
+    persist_record: bool = False,
+) -> dict[str, ComponentDetection]:
+    """Live detection, then the lens-namespace admin record, then unknown."""
+    merged, _record = await detect_components_with_admin_record_and_record(
+        runner,
+        plan,
+        plan_hash=plan_hash,
+        cluster_id=cluster_id,
+        persist_record=persist_record,
+    )
+    return merged
 
 
 def detection_summary(results: Mapping[str, ComponentDetection]) -> dict[str, Any]:
@@ -2670,6 +3004,19 @@ def namespace_ownership(stored: Mapping[str, Any] | None, namespace: str) -> dic
         return None
     entry = namespaces.get(namespace)
     return dict(entry) if isinstance(entry, Mapping) else None
+
+
+def merge_handoff_plan_hash(stored: Mapping[str, Any] | None, plan_hash_value: str | None) -> dict[str, Any]:
+    """Remember every plan hash whose handoff marker this cluster has read."""
+    updated = dict(stored) if isinstance(stored, Mapping) else {}
+    value = str(plan_hash_value or "").strip()
+    if not re.fullmatch(r"[0-9a-f]{64}", value):
+        return updated
+    existing = updated.get("handoffPlanHashes")
+    values = {str(item) for item in existing} if isinstance(existing, (list, tuple, set)) else set()
+    values.add(value)
+    updated["handoffPlanHashes"] = sorted(values)
+    return updated
 
 
 def merge_created_crds(stored: Mapping[str, Any] | None, created: Mapping[str, Sequence[str]]) -> dict[str, Any]:
@@ -3051,6 +3398,21 @@ def _render_detection_function(spec: DetectionSpec) -> list[str]:
                 '    LENS_DETECT_STATE="absent"',
                 '    LENS_DETECT_DETAIL="Gateway $ns/$gateway_name is not Accepted/Programmed '
                 'for the expected class; Lens reapplies it"',
+                "  fi",
+                '  lens_detect_record "$key" "$LENS_DETECT_STATE" "$ns" "" "$required"; return 0',
+            ]
+        )
+    elif spec.kind == "servicemonitor":
+        monitor_name = _bash_quote(spec.names[0] if spec.names else "")
+        lines.extend(
+            [
+                f"  local monitor_name={monitor_name}",
+                '  if [[ -n "$(kubectl get servicemonitors.monitoring.coreos.com "$monitor_name" '
+                '-n "$ns" -o name 2>/dev/null)" ]]; then',
+                '    LENS_DETECT_STATE="skipped-existing"',
+                '    LENS_DETECT_DETAIL="Existing ServiceMonitor $ns/$monitor_name reuses the scrape config"',
+                "  else",
+                '    LENS_DETECT_STATE="absent"',
                 "  fi",
                 '  lens_detect_record "$key" "$LENS_DETECT_STATE" "$ns" "" "$required"; return 0',
             ]

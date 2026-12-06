@@ -29,7 +29,7 @@ PVC and Job permissions, the script is PV-only and creates only the cluster-scop
 PersistentVolume; clicking **Re-check** then creates the PVC in that namespace,
 verifies binding, and automatically scans existing models. Otherwise (including
 the default cluster Lens namespace), the full setup script also bootstraps a
-per-namespace `Role` and `RoleBinding` (`lens-storage-operator-<cluster8>`) for Non-Admin
+per-namespace `Role` and `RoleBinding` (`lens-storage-operator`) for Non-Admin
 users so your kubeconfig can manage PVCs and model-cache Jobs there. Ask your
 **Orchestration administrator** to run the full setup script on the cluster, then
 click **Re-check** to verify the volume is ready and register it in Lens.
@@ -79,7 +79,7 @@ A volume referenced by one or more deployments shows an **In use** badge and its
 1. In the volume list, click the delete control titled **Delete storage volume**.
 2. In **Delete storage volume**, review the warning about the Kubernetes PVC and PV objects.
 3. If the volume has model-cache entries, click **Continue**.
-4. On the follow-up **Delete storage volume** step, choose **Keep model files** if you want to keep files on NFS or hostPath, or choose **Delete model files** if you want Lens to remove those files first.
+4. On the follow-up **Delete storage volume** step, choose **Keep model files** if you want to keep files on NFS or hostPath, or choose **Delete model files** if you want Lens to remove those files first. Choose **Keep PV and PVC** to retain the Kubernetes objects for a later re-registration; keeping them also keeps the model files.
 5. If the volume has no model-cache entries, click **Delete storage volume** directly.
 
 If your cluster kubeconfig lacks cluster-wide **Orchestration administrator**
@@ -95,6 +95,12 @@ namespaces; pool namespaces themselves are never deleted. If Prometheus is
 unavailable to confirm deletion automatically, you can use the manual
 confirmation fallback after running the script.
 
+A volume deleted with **Keep PV and PVC** leaves Lens-labelled Kubernetes objects
+that a later registration can adopt: Lens matches the source path/server,
+capacity, access mode, and namespace, re-labels the retained pair with the new
+volume id, and then scans it for models. If more than one retained pair matches,
+registration stops rather than choosing one.
+
 ## Model cache
 
 Use [Model cache](/user-guide/model-cache) when you need to manage downloaded model weights themselves. That page covers cache entries and download logs, while **Storage** manages the underlying reusable volumes.
@@ -106,7 +112,7 @@ Storage actions are cluster-scoped like the rest of Lens: maintainers can manage
 On clusters with a namespace-scoped kubeconfig, scanning a volume for existing
 models requires `batch/jobs` and `core/pods` permissions in the volume's PVC
 namespace; once the **Orchestration administrator** setup script bootstraps
-`lens-storage-operator-<cluster8>` (or when using an existing namespace where your kubeconfig
+`lens-storage-operator` (or when using an existing namespace where your kubeconfig
 already has PVC and Job permissions), automatic and manual model scans run without
 further **Orchestration administrator** intervention. If those permissions are
 missing, automatic model scans are skipped and manual model-scan requests return

@@ -23,6 +23,8 @@ from typing import Any, Literal
 
 import yaml
 
+from llm_d_lens.infrastructure import yaml_dumps
+
 #: The concrete data plane assigned to a deployment.
 DataPlane = Literal["shared_gateway", "standalone_router", "direct", "external"]
 #: The static data plane a guide declares.
@@ -183,7 +185,7 @@ def router_data_plane_effective_values(content: str, execution_context: Mapping[
     settings = router_transport_settings(execution_context)
     merged["router"]["epp"]["flags"]["secure-serving"] = settings["router.epp.flags.secure-serving"]
     merged["router"].setdefault("proxy", {})["enabled"] = settings["router.proxy.enabled"]
-    return yaml.safe_dump(merged, sort_keys=False)
+    return yaml_dumps(merged, sort_keys=False)
 
 
 def _deep_merge(base: dict[str, Any], override: Mapping[str, Any]) -> dict[str, Any]:

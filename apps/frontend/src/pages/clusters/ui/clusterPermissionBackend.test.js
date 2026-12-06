@@ -6,6 +6,7 @@ import {
     completeExecution,
     deleteCluster,
     executeOperation,
+    executionCompletionProgress,
     getCluster,
     getPlan,
     parseDeleteCleanupHandoff,
@@ -356,4 +357,28 @@ test('parseDeleteCleanupHandoff returns null for non-handoff delete errors', () 
     });
     assert.equal(scriptOnly502?.confirmRequired, true);
     assert.equal(scriptOnly502?.unreachable, true);
+});
+
+test('completeExecution can start background completion and poll its progress', async (t) => {
+    const calls = [];
+    t.mock.method(globalThis, 'fetch', async (url, options) => {
+        calls.push({ url, options });
+        if (options?.method === 'POST') {
+            return new Response(JSON.stringify({ status: 'running', phase: 'preparing' }), {
+                status: 202,
+                headers: { 'Content-Type': 'application/json' },
+            });
+        }
+        return new Response(JSON.stringify({ status: 'succeeded', phase: 'done' }), {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' },
+        });
+    });
+    assert.deepEqual(
+        await completeExecution('c1', { planHash: 'plan-hash', token: 'run-token', background: true }),
+        { status: 'running', phase: 'preparing' },
+    );
+    assert.equal(calls[0].options.headers.get('X-Lens-Async-Completion'), '1');
+    assert.deepEqual(await executionCompletionProgress('c1'), { status: 'succeeded', phase: 'done' });
+    assert.equal(calls[1].url, '/api/cluster/clusters/c1/execution/complete/progress');
 });

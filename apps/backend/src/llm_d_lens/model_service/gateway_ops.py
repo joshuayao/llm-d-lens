@@ -47,6 +47,7 @@ from llm_d_lens.cluster.registry import (
 from llm_d_lens.db.dao.model_service_gateway_operation import GatewayOperationDao
 from llm_d_lens.db.dao.model_service_group import ModelServiceGroupDao
 from llm_d_lens.db.dao.model_service_member import ModelServiceMemberDao
+from llm_d_lens.infrastructure import yaml_dumps, yaml_dumps_all
 from llm_d_lens.infrastructure.kubernetes import (
     BASELINE_CONTROL_PLANE_TOLERATIONS,
     ClusterUnschedulableError,
@@ -1289,7 +1290,7 @@ class GatewayOpsService:
         )
         values_path = handle.name
         try:
-            yaml.safe_dump(values_doc, handle, sort_keys=False)
+            yaml_dumps(values_doc, handle, sort_keys=False)
         finally:
             handle.close()
         rewritten.extend(["-f", values_path])
@@ -3162,7 +3163,7 @@ class GatewayOpsService:
         )
         values_path = values.name
         try:
-            yaml.safe_dump(values_dict, values, sort_keys=False)
+            yaml_dumps(values_dict, values, sort_keys=False)
         finally:
             values.close()
         argv = [
@@ -3618,7 +3619,7 @@ class GatewayOpsService:
                         else:
                             check.pop("tls_options", None)
                 if config != original:
-                    data[key] = yaml.safe_dump(config, sort_keys=False)
+                    data[key] = yaml_dumps(config, sort_keys=False)
                     changed = True
             if not changed:
                 continue
@@ -3641,7 +3642,7 @@ class GatewayOpsService:
                     }
                 ]
             prepared = {"apiVersion": "v1", "kind": "ConfigMap", "metadata": metadata, "data": data}
-            applied = await self._apply_documents(cluster_id, [yaml.safe_dump(prepared, sort_keys=False)])
+            applied = await self._apply_documents(cluster_id, [yaml_dumps(prepared, sort_keys=False)])
             if applied.returncode:
                 raise GatewayOpsError(applied.stderr or "Cannot prepare standalone proxy transport")
             patch.append(
@@ -4067,7 +4068,7 @@ class GatewayOpsService:
                     )
                     for doc in yaml.safe_load_all(route_yaml):
                         if isinstance(doc, dict) and doc.get("kind") == "ReferenceGrant":
-                            permitted_docs.append(yaml.safe_dump(doc, sort_keys=False))
+                            permitted_docs.append(yaml_dumps(doc, sort_keys=False))
                     rw_yaml = render_model_rewrites(
                         namespace=namespace,
                         model_service_id=group.id,
@@ -4652,7 +4653,7 @@ class GatewayOpsService:
         # 2. Apply Gateway / Route / ConfigMap / ReferenceGrant / InferenceModelRewrite manifests
         if apply_docs:
             rendered_yaml = _validate_multiline_yaml(
-                yaml.safe_dump_all(apply_docs, sort_keys=False, default_flow_style=False),
+                yaml_dumps_all(apply_docs, sort_keys=False, default_flow_style=False),
                 "manifestYaml",
             )
             delim = _heredoc_delimiter(rendered_yaml, "LENS_MS_YAML")
@@ -5162,7 +5163,7 @@ class GatewayOpsService:
             }
             if body is not None:
                 values_dict["payloadProcessor"]["customConfig"] = body
-            values_yaml = yaml.safe_dump(values_dict, sort_keys=False)
+            values_yaml = yaml_dumps(values_dict, sort_keys=False)
             ipp_release = {
                 "name": DEFAULT_IPP_NAME,
                 "chart": chart,

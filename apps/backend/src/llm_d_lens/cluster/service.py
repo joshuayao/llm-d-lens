@@ -3163,7 +3163,19 @@ def _accelerator_cleanup_specs(accelerators: Sequence[Any]) -> list[Any]:
     return [specs_by_provider[pid] for pid in sorted(specs_by_provider)]
 
 
-def _accelerator_monitor_specs(accelerators: Sequence[Any], cluster_id: str | None = None) -> list[Any]:
+def _prometheus_monitor_namespace_admits(cluster_id: str, lens_namespace: str) -> bool:
+    from llm_d_lens.monitoring.service_links import prometheus_monitor_namespace_admits  # noqa: PLC0415
+
+    return prometheus_monitor_namespace_admits(cluster_id, lens_namespace, kind="serviceMonitor")
+
+
+def _accelerator_monitor_specs(
+    accelerators: Sequence[Any],
+    cluster_id: str | None = None,
+    *,
+    lens_namespace: str | None = None,
+    shared_namespace: bool = False,
+) -> list[Any]:
     """Resolve deduplicated scrape-monitor specs for the plan's accelerator providers."""
     if not accelerators:
         return []
@@ -3195,7 +3207,11 @@ def _accelerator_monitor_specs(accelerators: Sequence[Any], cluster_id: str | No
         provider = get_registered_provider(provider_id)
         if provider is None:
             continue
-        specs[provider_id] = provider.monitor_spec(cluster_id)
+        specs[provider_id] = provider.monitor_spec(
+            cluster_id,
+            lens_namespace=lens_namespace,
+            shared_namespace=shared_namespace,
+        )
     return [specs[provider_id] for provider_id in sorted(specs)]
 
 
@@ -3356,7 +3372,7 @@ def _build_monitoring_cleanup_ops(
     # platform stack itself is never touched.
     from llm_d_lens.cluster.remediation import monitoring_operator_role_name  # noqa: PLC0415
 
-    operator_role = monitoring_operator_role_name(cluster_id)
+    operator_role = monitoring_operator_role_name(cluster_id, lens_namespace=lens_namespace)
     operator_namespaces = {
         namespace
         for namespace in (
@@ -3367,11 +3383,18 @@ def _build_monitoring_cleanup_ops(
         )
         if namespace and namespace != lens_namespace
     }
-    for namespace in sorted(operator_namespaces):
+    operator_namespaces = sorted(operator_namespaces)
+    operator_suffix = operator_role.removeprefix("lens-monitoring-operator-")
+    for namespace in operator_namespaces:
         ns_hash = hashlib.sha256(namespace.encode("utf-8")).hexdigest()[:8]
+        # The Role name is tied to the lens namespace (the creation function);
+        # use that suffix in the preview/script id too. Add the target
+        # namespace when several namespaces share the same Lens grant so the
+        # ops stay unique.
+        op_suffix = operator_suffix if len(operator_namespaces) == 1 else f"{operator_suffix}.{ns_hash}"
         rbac_ops.append(
             CleanupOperation(
-                id=f"monitoring.rbac.role.{ns_hash}",
+                id=f"monitoring.rbac.role.{op_suffix}",
                 title=f"Delete Lens monitoring operator Role {operator_role} in {namespace}",
                 kind="role",
                 name=operator_role,
@@ -3381,7 +3404,7 @@ def _build_monitoring_cleanup_ops(
         )
         rbac_ops.append(
             CleanupOperation(
-                id=f"monitoring.rbac.rolebinding.{ns_hash}",
+                id=f"monitoring.rbac.rolebinding.{op_suffix}",
                 title=f"Delete Lens monitoring operator RoleBinding {operator_role} in {namespace}",
                 kind="rolebinding",
                 name=operator_role,
@@ -3443,24 +3466,29 @@ def _build_monitoring_cleanup_ops(
                 )
             )
 
-    monitor_namespaces = {namespace for namespace in (lens_namespace, monitoring_namespace) if namespace}
+    from llm_d_lens.monitoring.service_links import prometheus_monitor_namespace_admits  # noqa: PLC0415
+
+    monitor_namespace = (
+        lens_namespace
+        if prometheus_monitor_namespace_admits(cluster_id, lens_namespace, kind="serviceMonitor")
+        else monitoring_namespace
+    )
     for spec in monitor_specs:
         monitor_name = str(getattr(spec, "monitor_name", "") or "")
         if not monitor_name:
             continue
         provider_id = str(getattr(spec, "provider_id", "") or "accelerator")
-        for namespace in sorted(monitor_namespaces):
-            ns_hash = hashlib.sha256(namespace.encode("utf-8")).hexdigest()[:8]
-            monitor_ops.append(
-                CleanupOperation(
-                    id=f"monitoring.accelerator.{provider_id}.monitor.{ns_hash}",
-                    title=f"Delete Lens accelerator ServiceMonitor {monitor_name} in {namespace}",
-                    kind="servicemonitor.monitoring.coreos.com",
-                    name=monitor_name,
-                    namespace=namespace,
-                    required=True,
-                )
+        ns_hash = hashlib.sha256(monitor_namespace.encode("utf-8")).hexdigest()[:8]
+        monitor_ops.append(
+            CleanupOperation(
+                id=f"monitoring.accelerator.{provider_id}.monitor.{ns_hash}",
+                title=f"Delete Lens accelerator ServiceMonitor {monitor_name} in {monitor_namespace}",
+                kind="servicemonitor.monitoring.coreos.com",
+                name=monitor_name,
+                namespace=monitor_namespace,
+                required=True,
             )
+        )
 
     return [*helm_ops, *rbac_ops, *dashboard_ops, *monitor_ops, *ns_ops]
 
@@ -3474,13 +3502,10 @@ def _selected_monitoring_ops(inventory: _CleanupInventory, *, delete_lens_namesp
     """
     if delete_lens_namespace:
         return tuple(inventory.monitoring_ops)
-    return tuple(
-        op
-        for op in inventory.monitoring_ops
-        if op.id == "monitoring.dashboards"
-        or op.id.startswith("monitoring.accelerator.")
-        or op.id.startswith("monitoring.rbac.role")
-    )
+    # The monitoring operator Role and accelerator ServiceMonitors are
+    # namespace-level and tied to the lens namespace; they are kept with a kept
+    # lens namespace so a later cluster reusing it finds the same objects.
+    return tuple(op for op in inventory.monitoring_ops if op.id == "monitoring.dashboards")
 
 
 _ROUTER_RBAC_NAME_RE = re.compile(r"^([a-z0-9]([-a-z0-9]*[a-z0-9])?)-router-auth-([a-f0-9]{12})$")
@@ -3866,6 +3891,199 @@ def _deletion_lens_namespace(cluster: registry.Cluster) -> str | None:
     return None
 
 
+async def _existing_monitoring_rbac_ids(cluster_id: str, operations: Sequence[Any]) -> set[str]:
+    """Ids of monitoring RBAC ops whose Role/RoleBinding actually exists (best effort)."""
+    rbac_ops = [op for op in operations if op.id.startswith("monitoring.rbac.")]
+    if not rbac_ops:
+        return set()
+    from llm_d_lens.infrastructure.kubernetes import scoped_runner  # noqa: PLC0415
+
+    try:
+        runner = scoped_runner(cluster_id)
+    except Exception:  # noqa: BLE001 - no kubeconfig: keep the conservative preview
+        return {op.id for op in rbac_ops}
+    existing: set[str] = set()
+    for op in rbac_ops:
+        resource = "role" if op.kind == "role" else "rolebinding"
+        try:
+            result = await runner.run(
+                [
+                    "kubectl",
+                    "get",
+                    resource,
+                    op.name,
+                    "-n",
+                    op.namespace or "",
+                    "--ignore-not-found=true",
+                    "-o",
+                    "name",
+                ],
+                timeout=10,
+            )
+        except Exception:  # noqa: BLE001 - an unreadable cluster keeps the conservative preview
+            existing.add(op.id)
+            continue
+        if getattr(result, "returncode", 1) != 0 or (getattr(result, "stdout", "") or "").strip():
+            existing.add(op.id)
+    return existing
+
+
+#: Cleanup operation kinds that can be probed with a namespaced ``kubectl get``.
+_PROBEABLE_CLEANUP_KINDS = {
+    "role": "role",
+    "rolebinding": "rolebinding",
+    "servicemonitor.monitoring.coreos.com": "servicemonitor",
+}
+
+
+def _is_monitoring_cleanup_target(operation: Any) -> bool:
+    return operation.id.startswith(("monitoring.rbac.", "monitoring.accelerator."))
+
+
+#: Detection-store key holding the admin-record evidence used for cleanup.
+#: The lens namespace (and its ``lens-admin-verification`` ConfigMap) is deleted
+#: by the first cleanup script, so later stages must reuse the first read or a
+#: re-derived cleanup set changes the digest and forces a second 409.
+_CLEANUP_RECORD_EVIDENCE_KEY = "cleanupRecordEvidence"
+
+
+def _stored_cleanup_record_evidence(cluster_id: str) -> tuple[dict[str, str], bool]:
+    """The record evidence captured by an earlier preview/cleanup stage, if any."""
+    from llm_d_lens.db.dao.cluster import ClusterDao  # noqa: PLC0415
+
+    try:
+        stored = ClusterDao().get_component_detections(cluster_id) or {}
+    except Exception:  # noqa: BLE001 - no DB evidence: fall back to a live read
+        return {}, False
+    evidence = stored.get(_CLEANUP_RECORD_EVIDENCE_KEY) if isinstance(stored, Mapping) else None
+    if not isinstance(evidence, Mapping) or not evidence.get("recordRead"):
+        return {}, False
+    states = evidence.get("recordOperationStates")
+    if not isinstance(states, Mapping):
+        states = {}
+    return {str(key): str(value) for key, value in states.items()}, True
+
+
+def _persist_cleanup_record_evidence(cluster_id: str, states: Mapping[str, str]) -> None:
+    """Persist the admin-record evidence on the Lens cluster detection record.
+
+    Detection payloads already preserve unknown store keys, so re-detection and
+    finalization do not drop this snapshot.
+    """
+    from llm_d_lens.db.dao.cluster import ClusterDao  # noqa: PLC0415
+
+    def _mutate(current: dict[str, Any]) -> dict[str, Any]:
+        return {
+            **current,
+            _CLEANUP_RECORD_EVIDENCE_KEY: {
+                "recordRead": True,
+                "recordOperationStates": dict(states),
+            },
+        }
+
+    try:
+        ClusterDao().mutate_component_detections(cluster_id, _mutate)
+    except Exception:  # noqa: BLE001 - evidence is an optimisation; never fail cleanup
+        logger.debug("Could not persist cleanup record evidence for %s", cluster_id, exc_info=True)
+
+
+async def _recorded_cleanup_operation_states(cluster_id: str, plan: Any | None) -> tuple[dict[str, str], bool]:
+    """Per-operation creation states from the Lens namespace admin record.
+
+    The live record wins whenever it is readable, and its snapshot is refreshed
+    so a later remediation (for example a Role created after a cancelled
+    preview) is not leaked. The persisted snapshot is only a fallback for later
+    cleanup stages, where the first admin script has already deleted the lens
+    namespace and its record ConfigMap: re-reading then would make the cleanup
+    set depend on whether the record still exists.
+    """
+    if plan is not None:
+        from llm_d_lens.cluster import component_detection  # noqa: PLC0415
+        from llm_d_lens.infrastructure.kubernetes import scoped_runner  # noqa: PLC0415
+
+        record = None
+        try:
+            runner = scoped_runner(cluster_id)
+            record = await component_detection.read_admin_verification_record(runner, plan)
+        except Exception:  # noqa: BLE001 - an unreadable record falls back to the snapshot
+            record = None
+        if record is not None:
+            states = component_detection.read_record_operation_states(record)
+            _persist_cleanup_record_evidence(cluster_id, states)
+            return states, True
+    stored_states, stored_read = _stored_cleanup_record_evidence(cluster_id)
+    if stored_read:
+        return stored_states, True
+    return {}, False
+
+
+async def _probe_cleanup_objects(cluster_id: str, operations: Sequence[Any]) -> dict[str, str]:
+    """Classify probeable cleanup targets as ``present``, ``absent`` or ``unreadable``."""
+    targets = [op for op in operations if op.kind in _PROBEABLE_CLEANUP_KINDS]
+    if not targets:
+        return {}
+    from llm_d_lens.infrastructure.kubernetes import scoped_runner  # noqa: PLC0415
+
+    try:
+        runner = scoped_runner(cluster_id)
+    except Exception:  # noqa: BLE001 - no kubeconfig: cannot verify any target
+        return {op.id: "unreadable" for op in targets}
+    status: dict[str, str] = {}
+    for op in targets:
+        resource = _PROBEABLE_CLEANUP_KINDS[op.kind]
+        argv = ["kubectl", "get", resource, op.name, "--ignore-not-found=true", "-o", "name"]
+        if op.namespace:
+            argv += ["-n", op.namespace]
+        try:
+            result = await runner.run(argv, timeout=10)
+        except Exception:  # noqa: BLE001 - unreadable is safer than claiming absence
+            status[op.id] = "unreadable"
+            continue
+        if getattr(result, "returncode", 1) != 0:
+            status[op.id] = "unreadable"
+        elif (getattr(result, "stdout", "") or "").strip():
+            status[op.id] = "present"
+        else:
+            status[op.id] = "absent"
+    return status
+
+
+async def _filter_uncreated_monitoring_ops(
+    cluster_id: str, plan: Any | None, operations: Sequence[Any]
+) -> tuple[list[Any], set[str]]:
+    """Drop monitoring objects the record proves Lens never created.
+
+    Returns the kept operations and the ids whose state could not be verified
+    (the caller presents those as "may exist" instead of a definite delete).
+    The admin record is authoritative when readable: a monitoring Role or
+    accelerator monitor whose execution operation has no recorded state was
+    never created for this namespace, so listing it would be misleading. The
+    first readable record is persisted on the cluster's detection record and
+    reused by later cleanup stages, so deleting the namespace (and with it the
+    record ConfigMap) cannot change the cleanup set or its digest. An unreadable
+    record falls back to live probing, and an unreadable/forbidden probe keeps
+    the object conservatively.
+    """
+    targets = [op for op in operations if _is_monitoring_cleanup_target(op)]
+    if not targets:
+        return list(operations), set()
+    record_states, record_found = await _recorded_cleanup_operation_states(cluster_id, plan)
+    # The admin record is authoritative for the namespace-level monitoring Role:
+    # when its execution operation never recorded a state, Lens never created
+    # the Role (the edit identity already had the rights), so listing it would
+    # be misleading. Accelerator monitors stay probe-based because they can be
+    # created by user operations the script record does not track.
+    never_created: set[str] = set()
+    if record_found and "monitoring.rbac" not in record_states:
+        never_created = {op.id for op in targets if op.id.startswith("monitoring.rbac.")}
+    probe_targets = [op for op in targets if op.id not in never_created]
+    probe = await _probe_cleanup_objects(cluster_id, probe_targets)
+    absent = {op_id for op_id, state in probe.items() if state == "absent"}
+    unreadable = {op_id for op_id, state in probe.items() if state == "unreadable"}
+    dropped = never_created | absent
+    return [op for op in operations if op.id not in dropped], unreadable
+
+
 async def deletion_preview(
     cluster: registry.Cluster,
     *,
@@ -3920,12 +4138,36 @@ async def deletion_preview(
         )
         for name in sorted(crds)
     ]
+    monitoring_ops, monitoring_unreadable = await _filter_uncreated_monitoring_ops(
+        cluster.id, inventory.plan, inventory.monitoring_ops
+    )
+    selected_monitoring = _selected_monitoring_ops(inventory, delete_lens_namespace=delete_lens_namespace)
+    selected_ids = {op.id for op in selected_monitoring}
+    selected_monitoring = [op for op in monitoring_ops if op.id in selected_ids]
     operations = [
         *((*inventory.gateway_ops, *inventory.hf_ops) if delete_lens_namespace else ()),
-        *_selected_monitoring_ops(inventory, delete_lens_namespace=delete_lens_namespace),
+        *selected_monitoring,
         *inventory.handoff_ops,
         *deployment_ops,
         *crd_ops,
+    ]
+    # An unreadable target may exist; never present it as a definite delete.
+    from dataclasses import replace as _replace  # noqa: PLC0415 - presentation copy only
+
+    operations = [
+        _replace(op, title=f"{op.title} (may exist; can't verify with your kubeconfig)")
+        if op.id in monitoring_unreadable
+        else op
+        for op in operations
+    ]
+    preview_lens_namespace = _deletion_lens_namespace(cluster) or ""
+    preview_lens_namespace_deleted = bool(preview_lens_namespace) and any(
+        op.kind == "namespace" and op.name == preview_lens_namespace for op in operations
+    )
+    preview_identity_ops = [
+        op
+        for op in inventory.identity_ops
+        if preview_lens_namespace_deleted or not op.id.startswith(("lens-namespace.rbac.", "lens-storage.rbac."))
     ]
     # CRD keep reasons stay in ``crdsNotDeleted``; the preview renders that
     # section separately from the general kept-component list.
@@ -3978,6 +4220,21 @@ async def deletion_preview(
             }
         )
     for identity_op in inventory.identity_ops:
+        if identity_op.id.startswith(("lens-namespace.rbac.", "lens-storage.rbac.")):
+            kept = not preview_lens_namespace_deleted
+            not_deleted.append(
+                {
+                    "name": identity_op.id,
+                    "component": "Lens namespace RBAC",
+                    "reason": (
+                        "Kept with the Lens namespace for reuse by a later Lens cluster using the same "
+                        "kubeconfig identity; deleteLensNamespace removes it."
+                        if kept
+                        else "Removed with the Lens namespace; kept only if your kubeconfig cannot delete it."
+                    ),
+                }
+            )
+            continue
         if identity_op.kind == "clusterrolebinding":
             not_deleted.append(
                 {
@@ -4001,6 +4258,24 @@ async def deletion_preview(
                 ),
             }
         )
+    if not preview_lens_namespace_deleted:
+        selected_ids = {op.id for op in operations}
+        for monitoring_op in monitoring_ops:
+            if monitoring_op.id.startswith("monitoring.rbac.role") and monitoring_op.id not in selected_ids:
+                uncertain = monitoring_op.id in monitoring_unreadable
+                not_deleted.append(
+                    {
+                        "name": monitoring_op.id,
+                        "component": "Lens namespace RBAC",
+                        "reason": (
+                            "May exist (can't verify with your kubeconfig); it is kept with the Lens "
+                            "namespace for reuse by a later Lens cluster and deleteLensNamespace removes it."
+                            if uncertain
+                            else "Kept with the Lens namespace for reuse by a later Lens cluster using the "
+                            "same kubeconfig identity; deleteLensNamespace removes it."
+                        ),
+                    }
+                )
     not_deleted.append(
         {
             "name": "llm-d-prism-metrics-reader",
@@ -4063,6 +4338,8 @@ async def deletion_preview(
         "crds": sorted(crds),
         "crdsNotDeleted": crds_not_deleted,
         "operations": [op.to_dict() for op in operations],
+        "directOperations": [op.id for op in operations],
+        "bestEffortOperations": [op.id for op in preview_identity_ops],
         "notDeleted": not_deleted,
         "modelServices": model_services,
         "warnings": warnings,
@@ -4431,6 +4708,7 @@ def _identity_cleanup_ops(
     namespace removal also drops the Lens Role; marker-reader Roles live in the
     marker namespace and are removed after the marker ConfigMap.
     """
+    from llm_d_lens.cluster.evaluator import storage_operator_role_name  # noqa: PLC0415
     from llm_d_lens.cluster.remediation import (  # noqa: PLC0415
         CleanupOperation,
         lens_namespace_operator_role_name,
@@ -4441,6 +4719,7 @@ def _identity_cleanup_ops(
     lens_namespace = str(getattr(plan, "lens_namespace", "") or "") if plan is not None else ""
     if lens_namespace:
         operator_role = lens_namespace_operator_role_name(cluster_id)
+        storage_role = storage_operator_role_name(cluster_id)
         operations.extend(
             [
                 CleanupOperation(
@@ -4459,9 +4738,25 @@ def _identity_cleanup_ops(
                     namespace=lens_namespace,
                     required=False,
                 ),
+                CleanupOperation(
+                    id="lens-storage.rbac.role",
+                    title=f"Delete Lens storage operator Role {storage_role} in {lens_namespace}",
+                    kind="role",
+                    name=storage_role,
+                    namespace=lens_namespace,
+                    required=False,
+                ),
+                CleanupOperation(
+                    id="lens-storage.rbac.binding",
+                    title=f"Delete Lens storage operator RoleBinding {storage_role} in {lens_namespace}",
+                    kind="rolebinding",
+                    name=storage_role,
+                    namespace=lens_namespace,
+                    required=False,
+                ),
             ]
         )
-    if marker_namespace and marker_namespace != lens_namespace:
+    if marker_namespace:
         marker_role = marker_reader_role_name(cluster_id)
         operations.extend(
             [
@@ -4498,19 +4793,35 @@ def _handoff_cleanup_ops(
     from llm_d_lens.cluster.remediation import CleanupOperation  # noqa: PLC0415
 
     operations: list[Any] = []
-    if marker_namespace and plan is not None and plan_hash_val:
-        operations.append(
-            CleanupOperation(
-                id="handoff.marker",
-                title=(
-                    f"Delete provisioning handoff marker {marker_namespace}/lens-admin-handoff-{plan_hash_val[:16]}"
-                ),
-                kind="configmap",
-                name=f"lens-admin-handoff-{plan_hash_val[:16]}",
-                namespace=marker_namespace,
-                required=False,
+    recorded_hashes: list[str] = []
+    try:
+        from llm_d_lens.db.dao.cluster import ClusterDao  # noqa: PLC0415
+
+        stored = ClusterDao().get_component_detections(cluster_id) or {}
+        raw_hashes = stored.get("handoffPlanHashes")
+        if isinstance(raw_hashes, (list, tuple, set)):
+            recorded_hashes = [str(item) for item in raw_hashes if re.fullmatch(r"[0-9a-f]{64}", str(item or ""))]
+    except Exception:  # noqa: BLE001 - marker cleanup is best-effort
+        recorded_hashes = []
+    planned_hashes = []
+    if plan_hash_val:
+        planned_hashes.append(str(plan_hash_val))
+    for value in sorted(set(recorded_hashes)):
+        if value not in planned_hashes:
+            planned_hashes.append(value)
+    if marker_namespace:
+        for index, value in enumerate(planned_hashes):
+            marker_name = f"lens-admin-handoff-{value[:16]}"
+            operations.append(
+                CleanupOperation(
+                    id="handoff.marker" if index == 0 else f"handoff.marker.{value[:8]}",
+                    title=f"Delete provisioning handoff marker {marker_namespace}/{marker_name}",
+                    kind="configmap",
+                    name=marker_name,
+                    namespace=marker_namespace,
+                    required=False,
+                )
             )
-        )
     model_service_namespace = kubeconfig_namespace or marker_namespace
     if model_service_namespace:
         label = _sanitize_cluster_label_value(cluster_id)
@@ -4857,7 +5168,15 @@ def _build_cleanup_inventory(cluster: registry.Cluster) -> _CleanupInventory:
             shared_exporter_namespaces=shared_exporter_namespaces,
             grafana_namespace=grafana_namespace,
             grafana_installed=grafana_installed,
-            monitor_specs=_accelerator_monitor_specs(plan_accelerators, cluster.id),
+            monitor_specs=_accelerator_monitor_specs(
+                plan_accelerators,
+                cluster.id,
+                lens_namespace=lens_namespace,
+                shared_namespace=(
+                    monitoring_namespace != lens_namespace
+                    and not _prometheus_monitor_namespace_admits(cluster.id, lens_namespace)
+                ),
+            ),
         )
     else:
         monitoring_ops = []
@@ -5473,13 +5792,34 @@ async def _cleanup_cluster_resources(
 
     gateway_ops = tuple(op for op in base_inventory.gateway_ops if _deletable(op)) if delete_lens_namespace else ()
     hf_ops = tuple(op for op in base_inventory.hf_ops if _deletable(op)) if delete_lens_namespace else ()
-    monitoring_ops = tuple(
+    selected_monitoring = [
         op
         for op in _selected_monitoring_ops(base_inventory, delete_lens_namespace=delete_lens_namespace)
         if _deletable(op)
+    ]
+    # Match the deletion preview: drop objects the admin record proves Lens
+    # never created (for example a monitoring Role the edit identity never needed).
+    selected_monitoring, monitoring_unreadable = await _filter_uncreated_monitoring_ops(
+        cluster_id, base_inventory.plan, selected_monitoring
     )
+    selected_monitoring = [
+        replace(op, title=f"{op.title} (may exist; can't verify with your kubeconfig)")
+        if op.id in monitoring_unreadable
+        else op
+        for op in selected_monitoring
+    ]
+    monitoring_ops = tuple(selected_monitoring)
     lens_ops = [*gateway_ops, *hf_ops, *monitoring_ops]
-    identity_ops = tuple(op for op in base_inventory.identity_ops if _deletable(op))
+    lens_namespace = _deletion_lens_namespace(cluster) or ""
+    lens_namespace_deleted = bool(lens_namespace) and any(
+        op.kind == "namespace" and op.name == lens_namespace for op in gateway_ops
+    )
+    lens_namespace_rbac_prefixes = ("lens-namespace.rbac.", "lens-storage.rbac.")
+    identity_ops = tuple(
+        op
+        for op in base_inventory.identity_ops
+        if _deletable(op) and (lens_namespace_deleted or not op.id.startswith(lens_namespace_rbac_prefixes))
+    )
     all_ops = [*lens_ops, *deployment_ops, *crd_ops, *base_inventory.handoff_ops, *identity_ops]
     all_required_ops = tuple(op for op in all_ops if op.required)
     expected_digest = (
@@ -5492,6 +5832,7 @@ async def _cleanup_cluster_resources(
         gateway_ops=gateway_ops,
         hf_ops=hf_ops,
         monitoring_ops=monitoring_ops,
+        identity_ops=identity_ops,
         all_required_ops=all_required_ops,
         expected_digest=expected_digest,
     )

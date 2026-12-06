@@ -22,8 +22,7 @@ from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from typing import Any, Literal
 
-import yaml
-
+from llm_d_lens.infrastructure import yaml_dumps, yaml_dumps_all
 from llm_d_lens.infrastructure.hostos import current_host
 from llm_d_lens.infrastructure.kubernetes import DAEMONSET_NOSCHEDULE_TOLERATIONS, merge_tolerations
 from llm_d_lens.infrastructure.network import hostinfo
@@ -416,7 +415,7 @@ def render_inference_gateway(
             cm_data["service"] = "\n".join(service_spec) + "\n"
         if safe_tolerations:
             deployment_doc = {"spec": {"template": {"spec": {"tolerations": safe_tolerations}}}}
-            cm_data["deployment"] = yaml.safe_dump(deployment_doc, sort_keys=False)
+            cm_data["deployment"] = yaml_dumps(deployment_doc, sort_keys=False)
         documents.append(
             {
                 "apiVersion": "v1",
@@ -484,7 +483,7 @@ def render_inference_gateway(
                 authz_tls_insecure=authz_tls_insecure,
             )
         )
-    return yaml.safe_dump_all(documents, sort_keys=False)
+    return yaml_dumps_all(documents, sort_keys=False)
 
 
 def render_gateway_ext_auth(
@@ -718,7 +717,7 @@ def istio_authz_overlay(namespace: str, authz_port: int = AUTHZ_SERVICE_PORT, cl
             },
         },
     }
-    return yaml.safe_dump(spec, sort_keys=False)
+    return yaml_dumps(spec, sort_keys=False)
 
 
 def render_model_route(
@@ -806,7 +805,7 @@ def render_model_route(
             "adapters": "".join(f"- {adapter}\n" for adapter in adapters),
         },
     }
-    return yaml.safe_dump_all([http_route, *grants, model_map], sort_keys=False)
+    return yaml_dumps_all([http_route, *grants, model_map], sort_keys=False)
 
 
 def model_rewrite_name(model_name: str, pool_name: str) -> str:
@@ -863,7 +862,7 @@ def render_model_rewrites(
                 },
             }
         )
-    return yaml.safe_dump_all(documents, sort_keys=False) if documents else ""
+    return yaml_dumps_all(documents, sort_keys=False) if documents else ""
 
 
 #: DaemonSet that raises the per-uid inotify instance limit on every node.
@@ -909,7 +908,7 @@ def render_node_inotify_daemonset(limit: int, namespace: str, image: str | None 
             },
         },
     }
-    return yaml.safe_dump(manifest, sort_keys=False)
+    return yaml_dumps(manifest, sort_keys=False)
 
 
 _ISTIO_VERSION_RE = re.compile(r"\A[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z]+(?:\.[0-9A-Za-z]+)*)?\Z")

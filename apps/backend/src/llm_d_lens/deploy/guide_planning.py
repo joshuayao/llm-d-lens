@@ -35,6 +35,7 @@ from llm_d_lens.hardware.resolver import (
     resolve_by_device_class,
     resolve_by_resource,
 )
+from llm_d_lens.infrastructure import yaml_dumps_all
 from llm_d_lens.infrastructure.kubernetes import (
     CONTROL_PLANE_TAINT_KEYS,
     common_cluster_static_tolerations,
@@ -1830,7 +1831,7 @@ async def plan_resources(request: Request, body: dict):
             try:
                 validate_configuration_extensions(
                     {"officialGuide": {"source": {"guide": guide}}, "guideComposition": composition},
-                    yaml.safe_dump_all(planned["documents"]),
+                    yaml_dumps_all(planned["documents"]),
                 )
             except (ValueError, TypeError) as error:
                 planned["validation"]["errors"].append(str(error))
@@ -1908,7 +1909,7 @@ async def plan_resources(request: Request, body: dict):
             "appliedCustomPatches": applied,
             "plannedDeployment": {
                 "format": "yaml",
-                "content": yaml.safe_dump_all(planned["documents"], sort_keys=False),
+                "content": yaml_dumps_all(planned["documents"], sort_keys=False),
             }
             if not validation["errors"]
             else None,

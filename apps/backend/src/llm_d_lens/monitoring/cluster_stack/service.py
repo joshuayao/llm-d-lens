@@ -17,11 +17,11 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
-import yaml
 from pydantic import ValidationError
 from sqlalchemy.exc import SQLAlchemyError
 
 from llm_d_lens.cluster.models import LENS_HELM_RELEASE_LABELS
+from llm_d_lens.infrastructure import yaml_dumps, yaml_dumps_all
 from llm_d_lens.infrastructure.kubernetes import (
     BASELINE_CONTROL_PLANE_TOLERATIONS,
     DAEMONSET_NOSCHEDULE_TOLERATIONS,
@@ -560,7 +560,7 @@ async def _ensure_metrics_reader_rbac(
         monitoring_namespace=monitoring_namespace,
         cluster_id=cluster_id,
     )
-    document = yaml.safe_dump_all(manifests, sort_keys=False)
+    document = yaml_dumps_all(manifests, sort_keys=False)
     try:
         res = await active_runner.run(["kubectl", "apply", "-f", "-"], input=document, timeout=30)
     except (FileNotFoundError, TimeoutError, OSError):
@@ -1429,7 +1429,7 @@ def _metrics_reader_rbac_yaml(monitoring_namespace: str, *, cluster_id: str | No
         monitoring_namespace=monitoring_namespace,
         cluster_id=cluster_id,
     )
-    return yaml.safe_dump_all(manifests, sort_keys=False).rstrip()
+    return yaml_dumps_all(manifests, sort_keys=False).rstrip()
 
 
 def _overview_dashboard_manifest(
@@ -1539,7 +1539,7 @@ async def apply_cluster_dashboards(
             placement.reason or "the Grafana dashboard sidecar is not discoverable",
         )
         return placement
-    document = yaml.safe_dump_all(manifests, sort_keys=False)
+    document = yaml_dumps_all(manifests, sort_keys=False)
     result = await runner.run(["kubectl", "apply", "-f", "-"], input=document, timeout=60)
     if getattr(result, "returncode", 1) != 0:
         detail = (getattr(result, "stderr", "") or getattr(result, "stdout", "") or "").strip()
@@ -1917,7 +1917,7 @@ def render_monitoring_stack_script(
     )
     suffixed_fallback_sa = f"{rel_name}-{ns_hash}-prometheus" if ns_hash is not None else legacy_fallback_sa
 
-    legacy_values_yaml = yaml.safe_dump(
+    legacy_values_yaml = yaml_dumps(
         _build_stack_values_dict(
             rel_name=rel_name,
             mon_ns=mon_ns,
@@ -1930,7 +1930,7 @@ def render_monitoring_stack_script(
         sort_keys=False,
     ).rstrip()
     suffixed_values_yaml = (
-        yaml.safe_dump(
+        yaml_dumps(
             _build_stack_values_dict(
                 rel_name=rel_name,
                 mon_ns=mon_ns,
@@ -1967,7 +1967,7 @@ def render_monitoring_stack_script(
                 },
                 "data": {"dashboard.json": dash_content},
             }
-            encoded = base64.b64encode(yaml.safe_dump(manifest, sort_keys=False).encode("utf-8")).decode("ascii")
+            encoded = base64.b64encode(yaml_dumps(manifest, sort_keys=False).encode("utf-8")).decode("ascii")
             extra_dashboard_lines.append(f"printf '%s\\n' {shlex.quote(encoded)} | base64 -d | kubectl apply -f -")
 
     sed_expr = (
@@ -2385,7 +2385,7 @@ def render_accelerator_monitor_reconcile_script(
     port_numbers = " ".join(str(number) for number in metrics_port_numbers if isinstance(number, int))
     relabeling_lines: list[str] = []
     if endpoint_relabelings:
-        dumped_relabelings = yaml.safe_dump(list(endpoint_relabelings), sort_keys=False).rstrip()
+        dumped_relabelings = yaml_dumps(list(endpoint_relabelings), sort_keys=False).rstrip()
         # The manifest uses an unquoted heredoc so runtime values expand. Escape
         # heredoc metacharacters in the statically rendered relabelings so a
         # literal replacement such as "$1" survives unchanged.

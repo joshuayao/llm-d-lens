@@ -371,6 +371,10 @@ test('planFromWizardState emits a valid plan with gateway defaults and the cache
     assert.equal(plan.modelCache.enabled, true);
     assert.equal(plan.modelCache.storageVolumeRef, 'team-models');
     assert.equal(plan.hfTokenSecret.secretNamespace, 'lens-system-cluster-1');
+    // Lens creates the Secret under its fixed namespace-stable name; a stale
+    // typed name must never reach the API for a create-secret plan.
+    assert.equal(plan.hfTokenSecret.tokenSource, 'create-secret');
+    assert.equal(plan.hfTokenSecret.secretName, 'lens-hf-token');
     assert.equal(plan.runtime.inotifyLimit, 4096);
     assert.equal(plan.stack.imagePrepullEnabled, true);
     assert.equal(plan.stack.routerVersion, 'router-v1');
@@ -563,7 +567,53 @@ test('hfTokenSecretValid accepts typed, draft-saved, or external secrets', () =>
     assert.equal(hfTokenSecretValid({ ...base, hfTokenSaved: true }), true);
     assert.equal(hfTokenSecretValid({ ...base, hfTokenExternal: true }), true);
     assert.equal(hfTokenSecretValid({ secretNamespace: '', secretName: 'hf-token-1', hfTokenSaved: true }), false);
-    assert.equal(hfTokenSecretValid({ secretNamespace: 'ns', secretName: '', hfTokenSaved: true }), false);
+    // A create-secret plan uses the fixed name, so an empty typed name is fine;
+    // an external Secret still needs one.
+    assert.equal(hfTokenSecretValid({ secretNamespace: 'ns', secretName: '', hfTokenSaved: true }), true);
+    assert.equal(
+        hfTokenSecretValid({ secretNamespace: 'ns', secretName: '', hfTokenExternal: true, hfToken: 'hf_abc' }),
+        false,
+    );
+});
+
+test('a create-secret plan always uses the fixed namespace-stable HF Secret name', () => {
+    const plan = planConfigFromWizardState({
+        ...FULL_STATE,
+        hfTokenExternal: false,
+        secretName: 'my-own-token',
+    });
+    assert.equal(plan.hfTokenSecret.tokenSource, 'create-secret');
+    assert.equal(plan.hfTokenSecret.secretName, 'lens-hf-token');
+});
+
+test('an existing-secret plan keeps the user-chosen HF Secret name', () => {
+    const plan = planConfigFromWizardState({
+        ...FULL_STATE,
+        hfTokenExternal: true,
+        secretNamespace: 'team-secrets',
+        secretName: 'shared-hf-token',
+    });
+    assert.equal(plan.hfTokenSecret.tokenSource, 'existing-secret:shared-hf-token');
+    assert.equal(plan.hfTokenSecret.secretName, 'shared-hf-token');
+});
+
+test('the wizard and edit modal show the create-secret name read-only with the reuse hint', () => {
+    const wizardSource = readFileSync(new URL('./CreateClusterWizard.jsx', import.meta.url), 'utf8');
+    assert.match(wizardSource, /value=\{hfTokenExternal \? secretName : LENS_HF_SECRET_NAME\}/);
+    assert.match(wizardSource, /disabled=\{!hfTokenExternal\}/);
+    assert.match(
+        wizardSource,
+        /Fixed per Lens namespace so a reused namespace needs no administrator\./,
+    );
+
+    const modalSource = readFileSync(new URL('./EditClusterModal.jsx', import.meta.url), 'utf8');
+    assert.match(modalSource, /value=\{effectiveHfTokenName\}/);
+    assert.match(modalSource, /disabled=\{busy \|\| !hfTokenExternal\}/);
+    assert.match(modalSource, /name: effectiveHfTokenName/);
+    assert.match(
+        modalSource,
+        /Fixed per Lens namespace so a reused namespace needs no administrator\./,
+    );
 });
 
 test('hfTokenSatisfiedForRun honors typed, saved, external, completed, and active-run ledger state', () => {
@@ -2298,6 +2348,55 @@ test('resolveStackRowStatus covers CRD, LWS, download, and plain rows cleanly', 
             spinning: false,
             errorMessage: 'network timeout',
             tooltip: 'network timeout',
+        },
+    );
+});
+
+test('lens warnings are visible and count as completed progress', () => {
+    assert.equal(operationDone({ 'monitoring.dashboards': 'lens_warning' }, 'monitoring.dashboards'), true);
+    const progress = operationProgressForLedger(
+        { adminOperations: [{ id: 'monitoring.dashboards', title: 'Provision dashboards' }], userOperations: [] },
+        { 'monitoring.dashboards': 'lens_warning' },
+    );
+    assert.equal(progress[0].state, 'warning');
+    assert.match(progress[0].detail, /warning/i);
+});
+
+test('operationProgressForLedger surfaces administrator script per-step states', () => {
+    const report = {
+        adminOperations: [{ id: 'monitoring.stack', title: 'Install monitoring' }, { id: 'gateway.manifests', title: 'Apply Gateway' }],
+        userOperations: [],
+    };
+    const marker = {
+        status: 'failed',
+        operationStates: {
+            'monitoring.stack': { state: 'done' },
+            'gateway.manifests': { state: 'failed', detail: 'command failed: kubectl apply' },
+        },
+    };
+    const progress = operationProgressForLedger(report, {}, marker);
+    assert.deepEqual(progress.map((row) => [row.key, row.state]), [
+        ['monitoring.stack', 'done'],
+        ['gateway.manifests', 'failed'],
+    ]);
+    assert.equal(progress[1].detail, 'command failed: kubectl apply');
+
+    const stale = operationProgressForLedger(report, {}, { ...marker, status: 'stale' });
+    assert.deepEqual(stale.map((row) => row.state), ['pending', 'pending']);
+});
+
+test('execution failure action refreshes a disappeared optional operation', async () => {
+    const { executionFailureAction } = await import('./clusterWizardState.js');
+    assert.deepEqual(
+        executionFailureAction({ code: 'operation_not_required', status: 409 }),
+        {
+            blocked: false,
+            markFailed: false,
+            clearRun: false,
+            reclass: false,
+            refreshSplit: false,
+            reloadLedger: false,
+            reason: 'not_required',
         },
     );
 });

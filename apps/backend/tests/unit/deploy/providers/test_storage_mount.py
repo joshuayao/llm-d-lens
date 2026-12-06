@@ -536,3 +536,43 @@ async def test_is_pvc_bound_uses_only_namespace_scoped_pvc_and_skips_satellite_p
     )
     assert deployed["namespace"] == "llmd-bootstrapped-1"
     assert len(observed_kubectl_cmds) == 2
+
+
+@pytest.mark.asyncio
+async def test_resolve_mount_adopted_volume_uses_the_recorded_pvc_name(monkeypatch):
+    """An adopted volume's satellite PVC uses the retained name, so the
+    edit identity's bound check finds it instead of re-applying a cluster-scoped
+    PV it cannot touch."""
+    from llm_d_lens.deploy.providers import storage_mount
+
+    volume = StorageVolume(
+        id="storage-562d1887",
+        clusterId="cluster-1",
+        name="adopted",
+        kind=StorageVolumeKind.LOCAL_DISK,
+        status=StorageVolumeStatus.READY,
+        capacity="100Gi",
+        readOnly=False,
+        localDisk=LocalDiskSpec(hostPath="/data/models"),
+        pvcName="prism-storage-storage-955fe625",
+        pvName="prism-storage-storage-955fe625",
+    )
+
+    async def fake_get_ready_volume(_volume_id, *, cluster_id=None):
+        return volume
+
+    async def already_bound(pvc_name, *, namespace, cluster_id):
+        assert pvc_name == "prism-storage-storage-955fe625"
+        assert namespace == "lens-deploy-01"
+        return True
+
+    async def fail_ensure(*_args, **_kwargs):
+        raise AssertionError("the satellite already exists; ensure_mount_in_namespace must not run")
+
+    monkeypatch.setattr(storage_service, "get_ready_volume", fake_get_ready_volume)
+    monkeypatch.setattr(storage_mount, "is_pvc_bound_in_namespace", already_bound)
+    monkeypatch.setattr(storage_service, "ensure_mount_in_namespace", fail_ensure)
+
+    result = await resolve_mount({"storageVolumeId": volume.id}, cluster_id="cluster-1", namespace="lens-deploy-01")
+
+    assert result["volume_source"] == {"persistentVolumeClaim": {"claimName": "prism-storage-storage-955fe625"}}

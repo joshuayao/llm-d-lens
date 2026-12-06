@@ -234,11 +234,19 @@ async def _list_cluster_resources_strict(
 
 
 def _pv_name(volume: StorageVolume) -> str:
-    return f"prism-storage-{volume.id}"
+    """The volume's PersistentVolume name.
+
+    A recorded name wins: adoption reuses retained PV/PVC objects whose names
+    need not match ``prism-storage-<volume id>``. Deriving a fresh name here
+    would make satellites and the deploy mount disagree with the recorded
+    objects (and re-apply a cluster-scoped PV the edit identity cannot touch).
+    """
+    return str(volume.pv_name or f"prism-storage-{volume.id}")
 
 
 def _pvc_name(volume: StorageVolume) -> str:
-    return f"prism-storage-{volume.id}"
+    """The volume's PersistentVolumeClaim name; a recorded (adopted) name wins."""
+    return str(volume.pvc_name or f"prism-storage-{volume.id}")
 
 
 def _validated_dns1123_namespace(value: Any) -> str | None:
@@ -510,7 +518,268 @@ async def _wait_for_pvc_bound(pvc_name: str, namespace: str, *, cluster_id: str,
     )
 
 
-async def create_volume_objects(volume: StorageVolume, *, cluster_id: str) -> StorageVolume:
+def _storage_items(result: Any) -> list[dict[str, Any]]:
+    if not getattr(result, "ok", False):
+        return []
+    try:
+        payload = json.loads(getattr(result, "stdout", "") or "{}")
+    except (TypeError, ValueError):
+        return []
+    items = payload.get("items") if isinstance(payload, Mapping) else None
+    return [item for item in (items or []) if isinstance(item, dict)]
+
+
+def _pvc_spec_matches(existing: Mapping[str, Any], desired: Mapping[str, Any]) -> bool:
+    existing_spec = existing.get("spec") or {}
+    desired_spec = desired.get("spec") or {}
+    return bool(
+        (existing_spec.get("storageClassName") or "") == (desired_spec.get("storageClassName") or "")
+        and sorted(existing_spec.get("accessModes") or []) == sorted(desired_spec.get("accessModes") or [])
+        and _quantities_equal(
+            ((existing_spec.get("resources") or {}).get("requests") or {}).get("storage"),
+            ((desired_spec.get("resources") or {}).get("requests") or {}).get("storage"),
+        )
+    )
+
+
+def _storage_owner_aliases(cluster_id: str, volume_id: str) -> list[str]:
+    """Original PV owner ids recorded when this volume adopted a retained pair."""
+    from llm_d_lens.db.dao.cluster import ClusterDao  # noqa: PLC0415
+
+    try:
+        stored = ClusterDao().get_component_detections(cluster_id) or {}
+    except Exception:  # noqa: BLE001 - alias reuse is an optimisation
+        return []
+    mapping = stored.get("storageOwnerAliases")
+    if not isinstance(mapping, Mapping):
+        return []
+    raw = mapping.get(volume_id)
+    if not isinstance(raw, (list, tuple, set)):
+        return []
+    return sorted({str(item) for item in raw if item and str(item) != volume_id})
+
+
+def _record_storage_owner_aliases(cluster_id: str, volume_id: str, aliases: Iterable[str]) -> None:
+    from llm_d_lens.db.dao.cluster import ClusterDao  # noqa: PLC0415
+
+    values = sorted({str(item) for item in aliases if item and str(item) != volume_id})
+    if not values:
+        return
+
+    def _merge(stored: dict | None) -> dict:
+        updated = dict(stored) if isinstance(stored, Mapping) else {}
+        mapping = updated.get("storageOwnerAliases")
+        mapping = dict(mapping) if isinstance(mapping, Mapping) else {}
+        current = mapping.get(volume_id)
+        current_values = {str(item) for item in current} if isinstance(current, (list, tuple, set)) else set()
+        mapping[volume_id] = sorted(current_values | set(values))
+        updated["storageOwnerAliases"] = mapping
+        return updated
+
+    try:
+        ClusterDao().mutate_component_detections(cluster_id, _merge)
+    except Exception:  # noqa: BLE001 - deletion ownership is still guarded by live records
+        logger.warning("Could not record storage owner aliases for %s", volume_id, exc_info=True)
+
+
+def _live_volume_exclusions(
+    volume: StorageVolume,
+    store: StorageVolumeStore | None = None,
+) -> tuple[set[str], set[str], set[tuple[str, str]]]:
+    """Ids, PV names and (namespace, PVC name) keys still owned by other live volumes."""
+    live_volumes = [item for item in (store or default_store()).list() if item.id != volume.id]
+    live_ids = {item.id for item in live_volumes}
+    live_pv_names = {name for item in live_volumes for name in (item.pv_name, _pv_name(item)) if name}
+    live_pvc_keys = {(pvc_namespace(item), item.pvc_name or _pvc_name(item)) for item in live_volumes}
+    return live_ids, live_pv_names, live_pvc_keys
+
+
+async def _adopt_retained_storage_objects(
+    volume: StorageVolume,
+    *,
+    cluster_id: str,
+    runner: Any = None,
+    store: StorageVolumeStore | None = None,
+) -> tuple[str, str] | None:
+    """Adopt an existing Lens-labelled PV/PVC pair when its spec still matches.
+
+    A volume record can be deleted with ``keepKubernetesObjects`` while the
+    retaining PV/PVC stay in Kubernetes. A later registration creates a new
+    volume id, so adoption must not look up the old deterministic names: it
+    scans Lens-labelled objects, matches the same source path/server, capacity,
+    access mode and namespace, verifies the pair references each other, and
+    re-labels the pair for the new record.
+
+    Objects still named by another live Storage volume are never adopted. The
+    PVC list is scoped to the target namespace so namespace-scoped identities
+    work; when the cluster-scoped PV list is forbidden, a Bound Lens-labelled
+    PVC is adopted from its ``volumeName`` without verifying the PV object.
+    """
+    desired_pv = _pv_manifest(volume)
+    if desired_pv is None:
+        return None
+    desired_pvc = _pvc_manifest(volume)
+    namespace = pvc_namespace(volume)
+    active = runner or scoped_runner(cluster_id)
+    live_ids, live_pv_names, live_pvc_keys = _live_volume_exclusions(volume, store)
+
+    def _owned_elsewhere(
+        labels: Mapping[str, Any],
+        *,
+        pv_name: str | None = None,
+        pvc_name: str | None = None,
+    ) -> bool:
+        label_id = str(labels.get("prism.ai/storage-volume-id") or "")
+        if label_id and label_id in live_ids:
+            return True
+        if pv_name and pv_name in live_pv_names:
+            return True
+        return bool(pvc_name and (namespace, pvc_name) in live_pvc_keys)
+
+    pv_objects: list[dict[str, Any]] = []
+    pv_unverifiable = False
+    try:
+        pv_result = await active.run(
+            ["kubectl", "get", "pv", "-l", "prism.ai/storage-volume-id", "-o", "json"],
+            timeout=20,
+        )
+    except (StoragePermissionError, StorageUnauthorizedError, FileNotFoundError, TimeoutError):
+        pv_result = None
+    if pv_result is not None and getattr(pv_result, "ok", False):
+        pv_objects = _storage_items(pv_result)
+    else:
+        detail = (getattr(pv_result, "stderr", "") or getattr(pv_result, "stdout", "") or "").strip()
+        if _is_unauthorized_error_text(detail) or _is_forbidden_error_text(detail):
+            pv_unverifiable = True
+        else:
+            return None
+
+    try:
+        pvc_result = await active.run(
+            ["kubectl", "get", "pvc", "-n", namespace, "-l", "prism.ai/storage-volume-id", "-o", "json"],
+            timeout=20,
+        )
+    except (StoragePermissionError, StorageUnauthorizedError, FileNotFoundError, TimeoutError):
+        return None
+    if not getattr(pvc_result, "ok", False):
+        return None
+
+    pvcs = _storage_items(pvc_result)
+    matches: dict[tuple[str, str], tuple[dict[str, Any] | None, dict[str, Any]]] = {}
+    for pv in pv_objects:
+        pv_meta = pv.get("metadata") or {}
+        pv_labels = pv_meta.get("labels") or {}
+        if "prism.ai/storage-volume-id" not in pv_labels or pv_labels.get("prism.ai/storage-mount-namespace"):
+            continue
+        if not _satellite_spec_matches(pv, desired_pv):
+            continue
+        pv_name = str(pv_meta.get("name") or "")
+        if _owned_elsewhere(pv_labels, pv_name=pv_name):
+            continue
+        claim_ref = (pv.get("spec") or {}).get("claimRef") or {}
+        for pvc in pvcs:
+            pvc_meta = pvc.get("metadata") or {}
+            pvc_labels = pvc_meta.get("labels") or {}
+            if pvc_meta.get("namespace") != namespace:
+                continue
+            if "prism.ai/storage-volume-id" not in pvc_labels or pvc_labels.get("prism.ai/storage-mount-namespace"):
+                continue
+            pvc_name = str(pvc_meta.get("name") or "")
+            if pvc.get("spec", {}).get("volumeName") != pv_name:
+                continue
+            if claim_ref.get("name") not in (None, "", pvc_name):
+                continue
+            if claim_ref.get("namespace") not in (None, "", namespace):
+                continue
+            if not _pvc_spec_matches(pvc, desired_pvc):
+                continue
+            if _owned_elsewhere(pvc_labels, pv_name=pv_name, pvc_name=pvc_name):
+                continue
+            matches[(pvc_name, pv_name)] = (pv, pvc)
+
+    if pv_unverifiable:
+        for pvc in pvcs:
+            pvc_meta = pvc.get("metadata") or {}
+            pvc_labels = pvc_meta.get("labels") or {}
+            if pvc_meta.get("namespace") != namespace:
+                continue
+            if "prism.ai/storage-volume-id" not in pvc_labels or pvc_labels.get("prism.ai/storage-mount-namespace"):
+                continue
+            pvc_name = str(pvc_meta.get("name") or "")
+            pv_name = str((pvc.get("spec") or {}).get("volumeName") or "")
+            if not pv_name or str((pvc.get("status") or {}).get("phase") or "") != "Bound":
+                continue
+            if not _pvc_spec_matches(pvc, desired_pvc):
+                continue
+            if _owned_elsewhere(pvc_labels, pv_name=pv_name, pvc_name=pvc_name):
+                continue
+            matches[(pvc_name, pv_name)] = (None, pvc)
+
+    if not matches:
+        return None
+    if len(matches) > 1:
+        raise StorageVolumeProvisionError(
+            "Multiple Lens-labelled PersistentVolume/PersistentVolumeClaim pairs match this storage spec; "
+            "delete the extras before registering it again."
+        )
+    (pvc_name, pv_name), (pv_object, pvc_object) = next(iter(matches.items()))
+    patches: list[tuple[str, dict[str, Any]]] = []
+    if pv_object is not None:
+        patches.append(("pv", pv_object))
+    patches.append(("pvc", pvc_object))
+    for kind, k8s_object in patches:
+        argv = ["kubectl", "patch", kind]
+        argv.extend([pv_name] if kind == "pv" else [pvc_name, "--namespace", namespace])
+        argv.extend(
+            [
+                "--type",
+                "merge",
+                "-p",
+                json.dumps(_adoption_label_patch(k8s_object, volume.id)),
+            ]
+        )
+        result = await active.run(argv, timeout=20)
+        if not result.ok:
+            detail = _redact_storage_error((result.stderr or result.stdout or "kubectl patch failed").strip())
+            raise StorageVolumeProvisionError(
+                f"Could not adopt the retained {kind.upper()} {pvc_name if kind == 'pvc' else pv_name} "
+                f"for volume {volume.id}; another registration may have adopted it: {detail}"
+            )
+    aliases: set[str] = set()
+    for adopted_object in (pv_object, pvc_object):
+        if not isinstance(adopted_object, Mapping):
+            continue
+        labels = (adopted_object.get("metadata") or {}).get("labels") or {}
+        label_id = str(labels.get("prism.ai/storage-volume-id") or "").strip()
+        if label_id:
+            aliases.add(label_id)
+    _record_storage_owner_aliases(volume.cluster_id, volume.id, aliases)
+    logger.info(
+        "event=storage_volume_adopted volume_id=%s pv=%s pvc=%s/%s pv_verified=%s",
+        volume.id,
+        pv_name,
+        namespace,
+        pvc_name,
+        pv_object is not None,
+    )
+    return pvc_name, pv_name
+
+
+def _adoption_label_patch(k8s_object: Mapping[str, Any], volume_id: str) -> dict[str, Any]:
+    metadata = k8s_object.get("metadata") or {}
+    patch: dict[str, Any] = {"metadata": {"labels": {"prism.ai/storage-volume-id": volume_id}}}
+    resource_version = metadata.get("resourceVersion")
+    if resource_version:
+        patch["metadata"]["resourceVersion"] = resource_version
+    return patch
+
+
+async def create_volume_objects(
+    volume: StorageVolume,
+    *,
+    cluster_id: str,
+    store: StorageVolumeStore | None = None,
+) -> StorageVolume:
     """Create the Kubernetes objects backing a volume and return it updated in-place.
 
     On success ``status`` becomes ``ready`` with ``pvc_name``/``pv_name`` filled
@@ -520,16 +789,20 @@ async def create_volume_objects(volume: StorageVolume, *, cluster_id: str) -> St
     """
     try:
         await _ensure_namespace(_pvc_namespace(volume), cluster_id=cluster_id)
-        pv_manifest = _pv_manifest(volume)
-        manifests = ([pv_manifest] if pv_manifest else []) + [_pvc_manifest(volume)]
-        await _kubectl_apply_list(manifests, cluster_id=cluster_id)
+        adopted = await _adopt_retained_storage_objects(volume, cluster_id=cluster_id, store=store)
+        if adopted is not None:
+            volume.pvc_name, volume.pv_name = adopted
+        else:
+            pv_manifest = _pv_manifest(volume)
+            manifests = ([pv_manifest] if pv_manifest else []) + [_pvc_manifest(volume)]
+            await _kubectl_apply_list(manifests, cluster_id=cluster_id)
+            volume.pvc_name = _pvc_name(volume)
+            volume.pv_name = _pv_name(volume) if pv_manifest else None
     except (StorageVolumeProvisionError, FileNotFoundError, TimeoutError) as error:
         volume.status = StorageVolumeStatus.FAILED
         volume.failure_detail = _redact_storage_error(str(error))
         return volume
     volume.status = StorageVolumeStatus.READY
-    volume.pvc_name = _pvc_name(volume)
-    volume.pv_name = _pv_name(volume) if pv_manifest else None
     volume.failure_detail = None
     if volume.kind == StorageVolumeKind.LOCAL_DISK:
         try:
@@ -928,8 +1201,10 @@ async def storage_resource_statuses(volumes: list[StorageVolume]) -> dict[str, d
 def _satellite_pv_name(volume: StorageVolume, *, namespace: str) -> str:
     # PVs are cluster-scoped, so the target namespace must be baked into the
     # name to avoid colliding with satellites created for other namespaces
-    # (or with the volume's own PV, see ``_pv_name``).
-    return f"prism-storage-{volume.id}-mnt-{namespace}"[:253].rstrip("-")
+    # (or with the volume's own PV, see ``_pv_name``). Derive from the volume's
+    # recorded PVC name so an adopted volume's satellite PV, satellite PVC and
+    # rendered claimName all agree.
+    return f"{_pvc_name(volume)}-mnt-{namespace}"[:253].rstrip("-")
 
 
 def _satellite_pv_manifest(volume: StorageVolume, *, namespace: str) -> dict:
@@ -1303,14 +1578,55 @@ async def ensure_mount_in_namespace(volume: StorageVolume, *, namespace: str, cl
     return volume.pvc_name
 
 
+def _pv_may_be_deleted_by_name(
+    pv: Mapping[str, Any],
+    volume: StorageVolume,
+    *,
+    store: StorageVolumeStore | None = None,
+) -> bool:
+    """Whether a named PV is still this volume's to delete.
+
+    A PVC-first adoption records ``volumeName`` without ever reading the PV.
+    Deleting that name unconditionally could remove another live volume's PV
+    or a PV rebound to a different claim, so require the Lens label and a
+    claimRef that is absent or points at this volume's home PVC.
+    """
+    labels = (pv.get("metadata") or {}).get("labels") or {}
+    label_id = str(labels.get("prism.ai/storage-volume-id") or "")
+    if not label_id:
+        return False
+    accepted_ids = {volume.id, *_storage_owner_aliases(volume.cluster_id, volume.id)}
+    if label_id not in accepted_ids:
+        return False
+    live_ids, live_pv_names, _live_pvc_keys = _live_volume_exclusions(volume, store)
+    if label_id in live_ids:
+        return False
+    pv_name = str((pv.get("metadata") or {}).get("name") or "")
+    if pv_name in live_pv_names:
+        return False
+    claim_ref = (pv.get("spec") or {}).get("claimRef")
+    if claim_ref:
+        expected_namespace = pvc_namespace(volume)
+        expected_name = volume.pvc_name or _pvc_name(volume)
+        if claim_ref.get("namespace") not in (None, "", expected_namespace):
+            return False
+        if claim_ref.get("name") not in (None, "", expected_name):
+            return False
+    return True
+
+
 async def delete_volume_objects(
     volume: StorageVolume,
     *,
     cluster_id: str,
     runner: CommandRunner | None = None,
     store: StorageVolumeStore | None = None,
+    keep_kubernetes_objects: bool = False,
 ) -> None:
     """Delete the Kubernetes objects backing a volume (idempotent, best-effort).
+
+    ``keep_kubernetes_objects`` leaves the PV/PVC (and their data) in place so
+    the same Lens-labelled objects can be adopted by a later registration.
 
     ``reclaimPolicy`` is ``Retain`` (see ``_pv_manifest``) so the underlying
     data is never deleted by this call, only the PVC/PV Kubernetes objects.
@@ -1323,6 +1639,8 @@ async def delete_volume_objects(
     simply be forgotten so its Storage record doesn't become permanently
     undeletable.
     """
+    if keep_kubernetes_objects:
+        return
     if runner is None:
         try:
             runner = scoped_runner(cluster_id)
@@ -1399,36 +1717,27 @@ async def delete_volume_objects(
                 raise StorageUnauthorizedError(_redact_storage_error(detail))
             if _is_forbidden_error_text(detail):
                 raise StoragePermissionError(_redact_storage_error(detail))
+        # Also delete the recorded PV name, but only after proving ownership:
+        # PVC-first adoption may have recorded a PV this identity never read.
+        named_pv = await _get_cluster_object(
+            runner,
+            ["kubectl", "get", "pv", volume.pv_name, "--ignore-not-found=true", "-o", "json"],
+        )
+        if named_pv is not None and _pv_may_be_deleted_by_name(named_pv, volume, store=store):
+            named_pv_result = await runner.run(
+                ["kubectl", "delete", "pv", "--ignore-not-found=true", "--", volume.pv_name],
+                timeout=30,
+            )
+            if not named_pv_result.ok:
+                detail = (named_pv_result.stderr or named_pv_result.stdout or "").strip()
+                if _is_unauthorized_error_text(detail):
+                    raise StorageUnauthorizedError(_redact_storage_error(detail))
+                if _is_forbidden_error_text(detail):
+                    raise StoragePermissionError(_redact_storage_error(detail))
     ns = _pvc_namespace(volume)
-    if not _has_sibling_volumes_in_namespace(volume, store=store):
-        from llm_d_lens.cluster.evaluator import storage_operator_role_name  # noqa: PLC0415
-
-        # Only the per-cluster Role Lens created is removed. The legacy
-        # un-suffixed Role cannot be attributed to this Lens instance, so it is
-        # left alone even when this is the last volume.
-        role_name = storage_operator_role_name(volume.cluster_id)
-        for resource in ("rolebinding", "role"):
-            try:
-                await runner.run(
-                    [
-                        "kubectl",
-                        "delete",
-                        resource,
-                        role_name,
-                        "--namespace",
-                        ns,
-                        "--ignore-not-found=true",
-                    ],
-                    timeout=15,
-                )
-            except Exception:  # noqa: BLE001 - owned RBAC cleanup must not block the volume delete
-                logger.debug(
-                    "event=storage_operator_rbac_delete_skipped volume_id=%s namespace=%s role=%s",
-                    volume.id,
-                    ns,
-                    role_name,
-                    exc_info=True,
-                )
+    # The storage operator Role is namespace-level (lens-storage-operator); it
+    # is kept with the namespace so a later Lens cluster reusing it does not
+    # need a new administrator grant. Deleting the namespace removes it.
     if is_deletable_storage_namespace(ns) and not _has_sibling_volumes_in_namespace(volume, store=store):
         try:
             remaining_pvcs = await runner.run(
@@ -1824,7 +2133,7 @@ class StorageVolumeService:
         volume = self._store.get(volume_id)
         if volume is None:
             return
-        volume = await create_volume_objects(volume, cluster_id=volume.cluster_id)
+        volume = await create_volume_objects(volume, cluster_id=volume.cluster_id, store=self._store)
         self._store.save(volume)
 
     async def delete(self, volume_id: str) -> StorageVolume:
@@ -1847,7 +2156,13 @@ class StorageVolumeService:
         self._store.save(volume)
         return volume
 
-    async def finish_delete(self, volume_id: str, *, keep_model_files: bool) -> None:
+    async def finish_delete(
+        self,
+        volume_id: str,
+        *,
+        keep_model_files: bool,
+        keep_kubernetes_objects: bool = False,
+    ) -> None:
         """Cascade-delete a volume's Model Cache entries, then the volume itself.
 
         Called as a background task by ``storage.router`` right after
@@ -1859,10 +2174,21 @@ class StorageVolumeService:
         try:
             await delete_model_cache_entries_for_volume(volume_id, keep_model_files=keep_model_files)
             del_params = inspect.signature(delete_volume_objects).parameters
-            del_kwargs: dict[str, Any] = {"cluster_id": volume.cluster_id}
+            del_kwargs: dict[str, Any] = {
+                "cluster_id": volume.cluster_id,
+                "keep_kubernetes_objects": keep_kubernetes_objects,
+            }
             if "store" in del_params or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in del_params.values()):
                 del_kwargs["store"] = self._store
             await delete_volume_objects(volume, **del_kwargs)
+        except (StoragePermissionError, StorageUnauthorizedError) as error:
+            # The edit identity cannot inspect/delete a cluster-scoped object.
+            # Keep the record usable so the UI can run the administrator
+            # cleanup handoff instead of leaving a permanently failed volume.
+            volume.status = StorageVolumeStatus.READY
+            volume.failure_detail = _redact_storage_error(f"Kubernetes cleanup requires an administrator: {error}")
+            self._store.save(volume)
+            raise
         except Exception as error:
             volume.status = StorageVolumeStatus.FAILED
             volume.failure_detail = _redact_storage_error(str(error))
@@ -2303,12 +2629,18 @@ async def check_delete_volume_permissions(
     volume: StorageVolume,
     *,
     keep_model_files: bool,
+    keep_kubernetes_objects: bool = False,
     store: StorageVolumeStore | None = None,
 ) -> tuple[bool, list[StoragePermissionRule], list[str]]:
     """Run batched SSAR to verify whether the kubeconfig can delete ``volume``'s K8s objects."""
     from llm_d_lens.cluster import evaluator
     from llm_d_lens.cluster.capabilities import CheckRule
 
+    if keep_kubernetes_objects:
+        # Keeping the PV/PVC means only the Lens record (and optionally the
+        # model-cache records) is removed: no Kubernetes delete permission is
+        # needed.
+        return True, [], []
     if volume.pvc_name is None and volume.pv_name is None:
         return True, [], []
 
@@ -2330,6 +2662,7 @@ async def check_delete_volume_permissions(
     if volume.pv_name:
         rules.extend(
             [
+                CheckRule(verb="get", api_group="", resource="persistentvolumes", scope="cluster"),
                 CheckRule(verb="delete", api_group="", resource="persistentvolumes", scope="cluster"),
                 CheckRule(verb="list", api_group="", resource="persistentvolumes", scope="cluster"),
             ]
@@ -2400,7 +2733,7 @@ def render_storage_create_script(
             pv_list_json,
             "EOF",
             "",
-            'kubectl get pv -- "$PV_NAME" >/dev/null 2>&1',
+            'kubectl get "pv/$PV_NAME" >/dev/null 2>&1',
             (
                 'echo "PersistentVolume $PV_NAME created for $NAMESPACE/$PVC_NAME. '
                 'Click Re-check in Lens to create and bind the PVC."'
@@ -2455,7 +2788,7 @@ def render_storage_create_script(
         f"NAMESPACE={shlex.quote(ns)}",
         f"PVC_NAME={shlex.quote(pvc_name)}",
         "",
-        'kubectl get namespace -- "$NAMESPACE" >/dev/null 2>&1 || kubectl create namespace -- "$NAMESPACE"',
+        'kubectl get "namespace/$NAMESPACE" >/dev/null 2>&1 || kubectl create namespace "$NAMESPACE"',
         "kubectl apply -f - <<'LENS_STORAGE_EOF'",
         manifest_json,
         "LENS_STORAGE_EOF",
@@ -2511,17 +2844,62 @@ def _safe_relative_cache_path(raw: str) -> str | None:
     return cleaned
 
 
+def _bash_guarded_pv_delete(*, wait: bool = False) -> list[str]:
+    """Bash lines that delete ``$PV_NAME`` only when it is still this volume's PV."""
+    delete = 'kubectl delete "pv/$PV_NAME"'
+    if wait:
+        delete += " --wait=false"
+    delete += " --ignore-not-found=true"
+    return [
+        'PV_INFO=""',
+        'if ! PV_INFO="$(kubectl get "pv/$PV_NAME" '
+        "-o jsonpath='{.metadata.labels.prism\\.ai/storage-volume-id}"
+        '{"|"}{.spec.claimRef.namespace}{"|"}{.spec.claimRef.name}\' 2>/dev/null)"; then',
+        '  PV_INFO="||"',
+        "fi",
+        'IFS="|" read -r PV_LABEL PV_CLAIM_NS PV_CLAIM_NAME <<< "$PV_INFO"',
+        "PV_OWNED=false",
+        "PV_OTHER=false",
+        'if [ -n "$PV_LABEL" ]; then',
+        '  for accepted in $ACCEPTED_PV_OWNER_IDS; do if [ "$PV_LABEL" = "$accepted" ]; then PV_OWNED=true; fi; done',
+        '  for other in $OTHER_VOLUME_IDS; do if [ "$PV_LABEL" = "$other" ]; then PV_OTHER=true; fi; done',
+        '  if [ "$PV_OWNED" = true ] && [ "$PV_OTHER" = false ]; then',
+        '    if [ -z "$PV_CLAIM_NS$PV_CLAIM_NAME" ] '
+        '|| { [ "$PV_CLAIM_NS" = "$NAMESPACE" ] && [ "$PV_CLAIM_NAME" = "$PVC_NAME" ]; }; then',
+        f"      {delete}",
+        "    else",
+        '      echo "Keeping PersistentVolume $PV_NAME: it is bound to another claim." >&2',
+        "    fi",
+        "  fi",
+        "fi",
+    ]
+
+
 def render_storage_cleanup_script(
     volume: StorageVolume,
     *,
     keep_model_files: bool,
+    keep_kubernetes_objects: bool = False,
     pv_only: bool = False,
     extra_tolerations: Sequence[Mapping[str, Any]] | None = None,
+    live_volume_ids: Iterable[str] | None = None,
 ) -> str:
     """Render an idempotent Orchestration administrator cleanup script for one storage volume."""
+    if keep_kubernetes_objects:
+        return (
+            "#!/usr/bin/env bash\n"
+            f"# No Kubernetes cleanup is needed for storage volume {volume.id}: keepKubernetesObjects is set.\n"
+            'echo "Keeping the PersistentVolume/PersistentVolumeClaim for this storage volume."\n'
+        )
     ns = pvc_namespace(volume)
     pvc_name = volume.pvc_name or _pvc_name(volume)
     pv_name = volume.pv_name or (_pv_name(volume) if volume.kind != StorageVolumeKind.DYNAMIC_PVC else "")
+    if live_volume_ids is None:
+        live_volume_ids = [item.id for item in default_store().list() if item.id != volume.id]
+    other_volume_ids = sorted({str(item) for item in live_volume_ids if item and str(item) != volume.id})
+    accepted_owner_ids = sorted(
+        ({volume.id, *_storage_owner_aliases(volume.cluster_id, volume.id)}) - set(other_volume_ids)
+    )
     safe_id = _sanitize_bash_comment(volume.id)
     safe_name = _sanitize_bash_comment(volume.name)
     safe_kind = _sanitize_bash_comment(volume.kind.value)
@@ -2553,6 +2931,8 @@ def render_storage_cleanup_script(
             f"NAMESPACE={shlex.quote(ns)}",
             f"PVC_NAME={shlex.quote(pvc_name)}",
             f"PV_NAME={shlex.quote(pv_name)}",
+            f"OTHER_VOLUME_IDS={shlex.quote(' '.join(other_volume_ids))}",
+            f"ACCEPTED_PV_OWNER_IDS={shlex.quote(' '.join(accepted_owner_ids))}",
             "",
         ]
     )
@@ -2567,7 +2947,7 @@ def render_storage_cleanup_script(
                     "kubectl delete pv --wait=false --ignore-not-found=true "
                     '-l "prism.ai/storage-volume-id=$VOLUME_ID" || true'
                 ),
-                'kubectl delete pv --wait=false --ignore-not-found=true -- "$PV_NAME"',
+                *_bash_guarded_pv_delete(wait=True),
                 (
                     'echo "PersistentVolume deletion requested for storage volume $VOLUME_ID. '
                     'Click Re-check & Delete in Lens."'
@@ -2624,14 +3004,14 @@ def render_storage_cleanup_script(
             lines.extend(
                 [
                     f"CLEANUP_JOB_NAME={shlex.quote(cleanup_job_name)}",
-                    'if kubectl -n "$NAMESPACE" get pvc -- "$PVC_NAME" >/dev/null 2>&1; then',
-                    '  kubectl -n "$NAMESPACE" delete job --ignore-not-found=true -- "$CLEANUP_JOB_NAME"',
+                    'if kubectl -n "$NAMESPACE" get "pvc/$PVC_NAME" >/dev/null 2>&1; then',
+                    '  kubectl -n "$NAMESPACE" delete "job/$CLEANUP_JOB_NAME" --ignore-not-found=true',
                     "  kubectl apply -f - <<'EOF'",
                     json.dumps(cleanup_job, indent=2),
                     "EOF",
                     '  kubectl -n "$NAMESPACE" wait --for=condition=complete --timeout=120s'
                     ' -- "job/$CLEANUP_JOB_NAME" || true',
-                    '  kubectl -n "$NAMESPACE" delete job --ignore-not-found=true -- "$CLEANUP_JOB_NAME"',
+                    '  kubectl -n "$NAMESPACE" delete "job/$CLEANUP_JOB_NAME" --ignore-not-found=true',
                     "fi",
                     "",
                 ]
@@ -2645,33 +3025,21 @@ def render_storage_cleanup_script(
         ]
     )
     if volume.pvc_name:
-        lines.append('kubectl -n "$NAMESPACE" delete pvc --ignore-not-found=true -- "$PVC_NAME"')
+        lines.append('kubectl -n "$NAMESPACE" delete "pvc/$PVC_NAME" --ignore-not-found=true')
     if pv_name:
         lines.extend(
             [
                 'kubectl delete pv --ignore-not-found=true -l "prism.ai/storage-volume-id=$VOLUME_ID" || true',
-                'kubectl delete pv --ignore-not-found=true -- "$PV_NAME"',
+                *_bash_guarded_pv_delete(wait=False),
             ]
         )
-    if not pv_only:
-        from llm_d_lens.cluster.evaluator import storage_operator_role_name  # noqa: PLC0415
-
-        # The per-cluster Role is shared by every volume this cluster owns in
-        # the namespace; only the last one removes it. The legacy un-suffixed
-        # Role is not provably owned by this Lens instance, so it is left alone.
-        if not _has_sibling_volumes_in_namespace(volume):
-            q_role = shlex.quote(storage_operator_role_name(volume.cluster_id))
-            lines.extend(
-                [
-                    f'kubectl -n "$NAMESPACE" delete rolebinding --ignore-not-found=true -- {q_role} || true',
-                    f'kubectl -n "$NAMESPACE" delete role --ignore-not-found=true -- {q_role} || true',
-                ]
-            )
+    # The namespace-level storage operator Role is kept with the namespace for
+    # reuse; deleting the namespace removes it.
     if not pv_only and is_deletable_storage_namespace(ns):
         lines.extend(
             [
                 'if [ -z "$(kubectl -n "$NAMESPACE" get pvc -o name 2>/dev/null || true)" ]; then',
-                '  kubectl delete namespace --ignore-not-found=true -- "$NAMESPACE"',
+                '  kubectl delete "namespace/$NAMESPACE" --ignore-not-found=true',
                 "fi",
             ]
         )
@@ -3160,6 +3528,13 @@ async def verify_delete_volume(
         return await _finalize_verified_delete(
             "kubernetes",
             f"Deleted storage volume '{volume.name}' (no Kubernetes PVC or PV objects were registered).",
+        )
+
+    if request.keeps_kubernetes_objects:
+        return await _finalize_verified_delete(
+            "kubernetes",
+            f"Deleted the Lens storage record for '{volume.name}'; its PersistentVolume and "
+            "PersistentVolumeClaim were kept in Kubernetes.",
         )
 
     try:

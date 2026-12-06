@@ -1,7 +1,6 @@
 """Tests for cluster hardware capacity accounting."""
 
 import asyncio
-import hashlib
 import json
 import os
 import stat
@@ -1959,6 +1958,7 @@ async def test_delete_cluster_step_a_cleans_secret_and_handoff_marker_then_retur
     extra = excinfo.value.extra
     assert "Ask an Orchestration administrator" in extra["instructions"]
     assert "# Lens Orchestration administrator cluster cleanup script." in extra["script"]
+    # The plan keeps its explicitly supplied create-secret name.
     assert deleted_secrets == [("lens-system-1234abcd", "hf-token-1234"), ("lens-edit", "hf-token-1234")]
     assert {op["id"] for op in extra["completedOperations"]} == {
         "hf-secret.secret",
@@ -1972,6 +1972,8 @@ async def test_delete_cluster_step_a_cleans_secret_and_handoff_marker_then_retur
         "gateway.release.istiod",
         "lens-namespace.rbac.binding",
         "lens-namespace.rbac.role",
+        "lens-storage.rbac.binding",
+        "lens-storage.rbac.role",
         "marker.reader.binding",
         "marker.reader.role",
         "monitoring.metrics_reader.binding",
@@ -2071,9 +2073,11 @@ async def test_delete_cluster_protects_existing_secret_shared_gateway_rotated_se
         ("configmaps", "--namespace"),
         ("clusterrolebinding", "llm-d-prism-metrics-reader-1234abcd"),
         ("role", "lens-marker-reader-1234abcd"),
-        ("role", "lens-namespace-operator-1234abcd"),
+        ("role", "lens-namespace-operator"),
+        ("role", "lens-storage-operator"),
         ("rolebinding", "lens-marker-reader-1234abcd"),
-        ("rolebinding", "lens-namespace-operator-1234abcd"),
+        ("rolebinding", "lens-namespace-operator"),
+        ("rolebinding", "lens-storage-operator"),
     }
 
     # 2. handoff.namespace colliding with create-mode gateway_namespace does not block gw deletion
@@ -4115,11 +4119,15 @@ async def test_managed_vs_existing_monitoring_cleanup_inventory_and_helm_probe(m
     monitoring_ids = [
         op.id for op in [*managed_inv.gateway_ops, *managed_inv.monitoring_ops] if op.id.startswith("monitoring.")
     ]
-    operator_ns_hash = hashlib.sha256(b"obs-managed").hexdigest()[:8]
+    from llm_d_lens.cluster.remediation import monitoring_operator_role_name
+
+    operator_suffix = monitoring_operator_role_name(
+        cluster.id, lens_namespace=managed_plan.lens_namespace
+    ).removeprefix("lens-monitoring-operator-")
     assert monitoring_ids == [
         "monitoring.release.llmd",
-        f"monitoring.rbac.role.{operator_ns_hash}",
-        f"monitoring.rbac.rolebinding.{operator_ns_hash}",
+        f"monitoring.rbac.role.{operator_suffix}",
+        f"monitoring.rbac.rolebinding.{operator_suffix}",
         "monitoring.dashboards",
     ]
     from llm_d_lens.monitoring.cluster_stack.service import metrics_reader_binding_name
@@ -4199,7 +4207,9 @@ def test_reused_monitoring_cleanup_removes_only_lens_operator_rbac_and_dashboard
         if op.id.startswith("monitoring.rbac.role") and op.namespace == "monitoring"
     ]
     assert {op.kind for op in role_ops} == {"role", "rolebinding"}
-    assert {op.name for op in role_ops} == {monitoring_operator_role_name(cluster.id)}
+    assert {op.name for op in role_ops} == {
+        monitoring_operator_role_name(cluster.id, lens_namespace=plan.lens_namespace)
+    }
 
 
 def test_reused_monitoring_cleanup_removes_lens_accelerator_service_monitors(monkeypatch):
@@ -4218,9 +4228,25 @@ def test_reused_monitoring_cleanup_removes_lens_accelerator_service_monitors(mon
     inventory = service._build_cleanup_inventory(cluster)
     monitors = [op for op in inventory.monitoring_ops if op.kind == "servicemonitor.monitoring.coreos.com"]
 
-    assert {op.name for op in monitors} == {"lens-intel-gpu-exporter-monitor-reuse-sm"}
-    assert {op.namespace for op in monitors} == {"lens-sm", "monitoring"}
+    assert {op.name for op in monitors} == {"lens-intel-gpu-exporter-monitor"}
+    assert {op.namespace for op in monitors} == {"lens-sm"}
     assert not any(op.id == "monitoring.release.llmd" for op in inventory.monitoring_ops)
+
+    # The accelerator ServiceMonitor is namespace-level and stays with a kept
+    # lens namespace; it is removed together with the namespace-tied Role when
+    # the namespace is deleted.
+    kept = service._selected_monitoring_ops(inventory, delete_lens_namespace=False)
+    assert {op.id for op in kept} == {"monitoring.dashboards"}
+    import hashlib
+
+    ns_hash = hashlib.sha256(b"lens-sm").hexdigest()[:8]
+    deleted = service._selected_monitoring_ops(inventory, delete_lens_namespace=True)
+    assert {op.id for op in deleted} == {
+        f"monitoring.rbac.role.{ns_hash}",
+        f"monitoring.rbac.rolebinding.{ns_hash}",
+        "monitoring.dashboards",
+        f"monitoring.accelerator.intel_gpu.monitor.{ns_hash}",
+    }
 
 
 def test_metrics_reader_binding_is_per_cluster_and_shared_clusterrole_is_kept():
@@ -7279,7 +7305,7 @@ async def test_identity_rbac_cleanup_denial_is_a_leftover_not_a_failure():
             id="lens-namespace.rbac.role",
             title="Delete role",
             kind="role",
-            name="lens-namespace-operator-1234abcd",
+            name="lens-namespace-operator",
             namespace="lens-system-1234abcd",
             required=False,
         ),
@@ -7287,7 +7313,7 @@ async def test_identity_rbac_cleanup_denial_is_a_leftover_not_a_failure():
             id="lens-namespace.rbac.binding",
             title="Delete binding",
             kind="rolebinding",
-            name="lens-namespace-operator-1234abcd",
+            name="lens-namespace-operator",
             namespace="lens-system-1234abcd",
             required=False,
         ),
@@ -7357,7 +7383,7 @@ async def test_plan_component_states_force_bypasses_fresh_detection_cache(monkey
     monkeypatch.setattr("llm_d_lens.infrastructure.kubernetes.scoped_runner", lambda _cid: object())
     calls: list[int] = []
 
-    async def fake_detect(_runner, _plan):
+    async def fake_detect(_runner, _plan, **_kwargs):
         calls.append(1)
         return {
             "ipp": component_detection.ComponentDetection(
@@ -7377,3 +7403,625 @@ async def test_plan_component_states_force_bypasses_fresh_detection_cache(monkey
     cached = await cluster_router._plan_component_states(cluster, state)
     assert calls == []
     assert cached["ipp"]["state"] == "absent"
+
+
+def test_handoff_cleanup_ops_include_every_recorded_plan_hash(monkeypatch):
+    from llm_d_lens.cluster import service
+    from llm_d_lens.db.dao.cluster import ClusterDao
+
+    first = "a" * 64
+    second = "b" * 64
+    monkeypatch.setattr(
+        ClusterDao,
+        "get_component_detections",
+        lambda self, _cluster_id: {"handoffPlanHashes": [first, second]},
+    )
+    ops = service._handoff_cleanup_ops(
+        cluster_id="1234abcd",
+        marker_namespace="lens-edit",
+        kubeconfig_namespace=None,
+        plan=None,
+        plan_hash_val=first,
+    )
+    names = {op.name for op in ops if op.id.startswith("handoff.marker")}
+    assert names == {
+        f"lens-admin-handoff-{first[:16]}",
+        f"lens-admin-handoff-{second[:16]}",
+    }
+
+
+@pytest.mark.asyncio
+async def test_cleanup_script_keeps_lens_namespace_rbac_when_the_namespace_is_kept(monkeypatch):
+    from llm_d_lens.cluster.plan import plan_hash
+    from llm_d_lens.infrastructure.process import CommandResult
+
+    cluster = registry.Cluster(
+        id="1234abcd",
+        name="c",
+        description="",
+        created_at="",
+        lens_namespace="lens-system-1234abcd",
+    )
+    plan = _make_plan(
+        cluster_id=cluster.id,
+        monitoring={"mode": "managed", "namespace": "lens-system-1234abcd"},
+    )
+    p_hash = plan_hash(plan)
+    monkeypatch.setattr(service, "_safe_load_plan", lambda _cid: (plan, p_hash))
+    monkeypatch.setattr(service, "_has_storage_volumes", lambda _cid: False)
+    monkeypatch.setattr(service, "_validate_cleanup_egress", lambda *_a, **_k: None)
+    monkeypatch.setattr(
+        service,
+        "_cleanup_component_locations",
+        lambda _cid: {"monitoring": {"state": "installed", "namespace": cluster.lens_namespace}},
+    )
+
+    async def fake_run_op(op, **_kwargs):
+        if op.id == "monitoring.dashboards":
+            return CommandResult((), 1, "", "Error from server (Forbidden): configmaps is forbidden")
+        return CommandResult((), 0, "", "")
+
+    async def fake_run(argv, **_kwargs):
+        cmd = [str(x) for x in argv]
+        if cmd[:3] == ["kubectl", "get", "configmaps"]:
+            return CommandResult(tuple(cmd), 0, "configmap/llm-d-overview", "")
+        if cmd[:3] == ["kubectl", "get", "configmap"]:
+            return CommandResult(tuple(cmd), 1, "", "NotFound")
+        return CommandResult(tuple(cmd), 0, "", "")
+
+    monkeypatch.setattr(service, "_run_delete_operation", fake_run_op)
+    monkeypatch.setattr(service, "scoped_runner", lambda _cid: SimpleNamespace(run=fake_run))
+
+    with pytest.raises(ClusterOverviewError) as excinfo:
+        await service._cleanup_cluster_resources(cluster, delete_lens_namespace=False)
+
+    assert excinfo.value.code == "cluster_admin_cleanup_required"
+    script = excinfo.value.extra["script"]
+    assert "monitoring.dashboards" in script
+    assert "lens-namespace-operator" not in script
+    assert "lens-storage-operator" not in script
+    assert "lens-monitoring-operator-" not in script
+    assert not {
+        op["id"]
+        for op in excinfo.value.extra["operations"]
+        if op["id"].startswith(("lens-namespace.rbac.", "monitoring.rbac.role"))
+    }
+
+
+def test_record_satisfied_operations_are_removed_and_dependencies_rewritten(monkeypatch):
+    import importlib
+    from dataclasses import dataclass
+
+    cluster_router = importlib.import_module("llm_d_lens.cluster.router")
+    monkeypatch.setattr(
+        cluster_router,
+        "_record_may_satisfy",
+        lambda operation: operation.id == "monitoring.accelerator.intel_gpu.monitor",
+    )
+
+    @dataclass
+    class _Operation:
+        id: str
+        depends_on: tuple = ()
+
+    monitor = _Operation(id="monitoring.accelerator.intel_gpu.monitor")
+    verify = _Operation(
+        id="monitoring.verify",
+        depends_on=("monitoring.accelerator.intel_gpu.monitor", "monitoring.dashboards"),
+    )
+    gateway = _Operation(id="gateway.manifests", depends_on=())
+    filtered = cluster_router._filter_record_satisfied_operations(
+        [monitor, verify, gateway],
+        {"monitoring.accelerator.intel_gpu.monitor": "done", "gateway.manifests": "done"},
+        {},
+    )
+    assert [operation.id for operation in filtered] == ["monitoring.verify", "gateway.manifests"]
+    assert filtered[0].depends_on == ("monitoring.dashboards",)
+
+
+@pytest.mark.asyncio
+async def test_monitoring_rbac_preview_probes_role_existence(monkeypatch):
+    from llm_d_lens.cluster.remediation import CleanupOperation
+    from llm_d_lens.infrastructure.process import CommandResult
+
+    role = CleanupOperation(
+        id="monitoring.rbac.role.2803e881",
+        title="role",
+        kind="role",
+        name="lens-monitoring-operator-2803e881",
+        namespace="monitoring",
+        required=False,
+    )
+    binding = CleanupOperation(
+        id="monitoring.rbac.rolebinding.2803e881",
+        title="binding",
+        kind="rolebinding",
+        name="lens-monitoring-operator-2803e881",
+        namespace="monitoring",
+        required=False,
+    )
+
+    class _Runner:
+        def __init__(self, *, present: set[str], forbidden: set[str]):
+            self.present = present
+            self.forbidden = forbidden
+
+        async def run(self, argv, **_kwargs):
+            resource = argv[2]
+            if resource in self.forbidden:
+                return CommandResult((), 1, "", "Forbidden")
+            if resource in self.present:
+                return CommandResult((), 0, f"{resource}/{argv[3]}", "")
+            return CommandResult((), 0, "", "")
+
+    monkeypatch.setattr(
+        "llm_d_lens.infrastructure.kubernetes.scoped_runner",
+        lambda _cid: _Runner(present={"role"}, forbidden=set()),
+    )
+    assert await service._existing_monitoring_rbac_ids("1234abcd", [role, binding]) == {role.id}
+
+    monkeypatch.setattr(
+        "llm_d_lens.infrastructure.kubernetes.scoped_runner",
+        lambda _cid: _Runner(present=set(), forbidden={"role", "rolebinding"}),
+    )
+    assert await service._existing_monitoring_rbac_ids("1234abcd", [role, binding]) == {role.id, binding.id}
+
+
+@pytest.mark.asyncio
+async def test_deletion_preview_classification_matches_the_admin_script_sets(monkeypatch):
+    from llm_d_lens.cluster.plan import plan_hash
+    from llm_d_lens.cluster.remediation import CleanupOperation
+    from llm_d_lens.infrastructure.process import CommandResult
+
+    cluster = registry.Cluster(
+        id="class-preview",
+        name="class-preview",
+        description="",
+        created_at="",
+        lens_namespace="lens-e2e-x",
+    )
+    plan = _make_plan(
+        cluster_id=cluster.id,
+        gateway_ns="lens-e2e-x",
+        handoff_ns="lens-edit",
+        monitoring={"mode": "managed", "namespace": "lens-e2e-x"},
+    )
+    dashboard = CleanupOperation(
+        id="monitoring.dashboards",
+        title="dashboards",
+        kind="configmap-selector",
+        name="lens-dashboards",
+        namespace="lens-e2e-x",
+        selector="app.kubernetes.io/managed-by=lens",
+        required=True,
+    )
+    marker = CleanupOperation(
+        id="handoff.marker",
+        title="marker",
+        kind="configmap",
+        name="lens-admin-handoff-class",
+        namespace="lens-edit",
+        required=False,
+    )
+    marker_reader = CleanupOperation(
+        id="marker.reader.role",
+        title="marker reader",
+        kind="role",
+        name="lens-marker-reader-class",
+        namespace="lens-edit",
+        required=False,
+    )
+    metrics_reader = CleanupOperation(
+        id="monitoring.metrics_reader.binding",
+        title="metrics reader",
+        kind="clusterrolebinding",
+        name="llm-d-prism-metrics-reader-class",
+        required=False,
+    )
+    inventory = service._CleanupInventory(
+        plan=plan,
+        raw_plan=None,
+        plan_hash_val=plan_hash(plan),
+        kubeconfig_ns="lens-edit",
+        marker_namespace="lens-edit",
+        non_deletable_namespaces=frozenset(),
+        gateway_namespace="lens-e2e-x",
+        isolated_gateway_ns=False,
+        gateway_ops=(),
+        hf_ops=(),
+        plan_secret_in_isolated_gateway=None,
+        plan_secret_in_deleted_ns=None,
+        all_required_ops=(dashboard,),
+        expected_digest="a" * 64,
+        monitoring_ops=(dashboard,),
+        handoff_ops=(marker,),
+        identity_ops=(marker_reader, metrics_reader),
+    )
+    monkeypatch.setattr(service, "_build_cleanup_inventory", lambda _cluster: inventory)
+    monkeypatch.setattr(service, "_safe_load_plan", lambda _cid: (plan, plan_hash(plan)))
+    monkeypatch.setattr(service, "_has_storage_volumes", lambda _cid: False)
+    monkeypatch.setattr(service, "_validate_cleanup_egress", lambda *_a, **_k: None)
+    monkeypatch.setattr(service, "_cluster_deployment_entries", lambda _cid: [])
+    monkeypatch.setattr(service, "_model_service_deletion_preview", lambda _cid: [])
+    monkeypatch.setattr(service, "_lens_installed_crds", lambda _cluster: set())
+    monkeypatch.setattr(service, "_cleanup_component_locations", lambda _cid: {})
+
+    async def fake_run(argv, **_kwargs):
+        cmd = [str(x) for x in argv]
+        if cmd[:3] == ["kubectl", "get", "configmaps"]:
+            return CommandResult(tuple(cmd), 0, "configmap/lens-dashboards", "")
+        if cmd[:3] == ["kubectl", "get", "configmap"]:
+            return CommandResult(tuple(cmd), 1, "", "NotFound")
+        return CommandResult(tuple(cmd), 0, "", "")
+
+    async def fake_run_op(op, **_kwargs):
+        if op.id in {"marker.reader.role", "monitoring.metrics_reader.binding"}:
+            return CommandResult((), 1, "", "Forbidden")
+        if op.id == "monitoring.dashboards":
+            return CommandResult((), 1, "", "Forbidden")
+        return CommandResult((), 0, "", "")
+
+    monkeypatch.setattr(service, "scoped_runner", lambda _cid: SimpleNamespace(run=fake_run))
+    monkeypatch.setattr(service, "_run_delete_operation", fake_run_op)
+
+    preview = await service.deletion_preview(cluster, delete_lens_namespace=False)
+    with pytest.raises(ClusterOverviewError) as excinfo:
+        await service._cleanup_cluster_resources(cluster, delete_lens_namespace=False)
+    extra = excinfo.value.extra
+
+    execution_ops = [*extra["operations"], *extra["completedOperations"]]
+    preview_ids = set(preview["directOperations"]) | set(preview["bestEffortOperations"])
+    execution_ids = {op["id"] for op in execution_ops}
+    assert preview_ids == execution_ids
+    # The preview keeps the same split the script uses: direct Lens deletes and
+    # the best-effort identity leftovers are distinct sets.
+    identity_ids = {op.id for op in inventory.identity_ops}
+    assert set(preview["bestEffortOperations"]) == {op["id"] for op in execution_ops if op["id"] in identity_ids}
+    assert set(preview["directOperations"]) == {op["id"] for op in execution_ops if op["id"] not in identity_ids}
+
+
+@pytest.mark.asyncio
+async def test_filter_uncreated_monitoring_ops_uses_the_record_and_live_probe(monkeypatch):
+    from llm_d_lens.cluster.remediation import CleanupOperation
+
+    role = CleanupOperation(
+        id="monitoring.rbac.role.46736d83",
+        title="role",
+        kind="role",
+        name="lens-monitoring-operator-46736d83",
+        namespace="monitoring",
+        required=True,
+    )
+    binding = CleanupOperation(
+        id="monitoring.rbac.rolebinding.46736d83",
+        title="binding",
+        kind="rolebinding",
+        name="lens-monitoring-operator-46736d83",
+        namespace="monitoring",
+        required=True,
+    )
+    monitor = CleanupOperation(
+        id="monitoring.accelerator.intel_gpu.monitor.46736d83",
+        title="monitor",
+        kind="servicemonitor.monitoring.coreos.com",
+        name="lens-intel-gpu-exporter-monitor",
+        namespace="lens-e2e-z",
+        required=True,
+    )
+    plan = SimpleNamespace(lens_namespace="lens-e2e-z")
+
+    async def record_with_monitor(_cluster_id, _plan):
+        return {"op.monitoring.accelerator.intel_gpu.monitor.state": "done"}, True
+
+    async def probe(_cluster_id, operations):
+        return {op.id: ("present" if op.id == monitor.id else "unreadable") for op in operations}
+
+    monkeypatch.setattr(service, "_recorded_cleanup_operation_states", record_with_monitor)
+    monkeypatch.setattr(service, "_probe_cleanup_objects", probe)
+
+    kept, unreadable = await service._filter_uncreated_monitoring_ops("1234abcd", plan, [role, binding, monitor])
+    # The record has no ``monitoring.rbac`` state, so the Role was never
+    # created; the monitor's recorded state keeps it.
+    assert [op.id for op in kept] == [monitor.id]
+    assert unreadable == set()
+
+    async def probe_unreadable(_cluster_id, operations):
+        return {op.id: "unreadable" for op in operations}
+
+    monkeypatch.setattr(service, "_probe_cleanup_objects", probe_unreadable)
+    kept, unreadable = await service._filter_uncreated_monitoring_ops("1234abcd", plan, [role, binding, monitor])
+    assert [op.id for op in kept] == [monitor.id]
+    assert unreadable == {monitor.id}
+
+    async def no_record(_cluster_id, _plan):
+        return {}, False
+
+    async def probe_absent(_cluster_id, operations):
+        return {op.id: "absent" for op in operations}
+
+    monkeypatch.setattr(service, "_recorded_cleanup_operation_states", no_record)
+    monkeypatch.setattr(service, "_probe_cleanup_objects", probe_absent)
+    kept, unreadable = await service._filter_uncreated_monitoring_ops("1234abcd", plan, [role, binding, monitor])
+    assert kept == []
+    assert unreadable == set()
+
+
+@pytest.mark.asyncio
+async def test_deletion_preview_labels_unreadable_monitoring_objects_as_may_exist(monkeypatch):
+    from llm_d_lens.cluster.plan import plan_hash
+    from llm_d_lens.cluster.remediation import CleanupOperation
+
+    cluster = registry.Cluster(
+        id="monitor-preview",
+        name="monitor-preview",
+        description="",
+        created_at="",
+        lens_namespace="lens-e2e-z",
+    )
+    plan = _make_plan(
+        cluster_id=cluster.id,
+        gateway_ns="lens-e2e-z",
+        handoff_ns="lens-edit",
+        monitoring={"mode": "managed", "namespace": "lens-e2e-z"},
+    )
+    dashboard = CleanupOperation(
+        id="monitoring.dashboards",
+        title="dashboards",
+        kind="configmap-selector",
+        name="lens-dashboards",
+        namespace="lens-e2e-z",
+        selector="app.kubernetes.io/managed-by=lens",
+        required=True,
+    )
+    monitor = CleanupOperation(
+        id="monitoring.accelerator.intel_gpu.monitor.46736d83",
+        title="exporter monitor",
+        kind="servicemonitor.monitoring.coreos.com",
+        name="lens-intel-gpu-exporter-monitor",
+        namespace="lens-e2e-z",
+        required=True,
+    )
+    role = CleanupOperation(
+        id="monitoring.rbac.role.46736d83",
+        title="monitoring role",
+        kind="role",
+        name="lens-monitoring-operator-46736d83",
+        namespace="monitoring",
+        required=True,
+    )
+    inventory = service._CleanupInventory(
+        plan=plan,
+        raw_plan=None,
+        plan_hash_val=plan_hash(plan),
+        kubeconfig_ns="lens-edit",
+        marker_namespace="lens-edit",
+        non_deletable_namespaces=frozenset(),
+        gateway_namespace="lens-e2e-z",
+        isolated_gateway_ns=False,
+        gateway_ops=(),
+        hf_ops=(),
+        plan_secret_in_isolated_gateway=None,
+        plan_secret_in_deleted_ns=None,
+        all_required_ops=(dashboard, monitor),
+        expected_digest="a" * 64,
+        monitoring_ops=(dashboard, role, monitor),
+        handoff_ops=(),
+        identity_ops=(),
+    )
+    monkeypatch.setattr(service, "_build_cleanup_inventory", lambda _cluster: inventory)
+    monkeypatch.setattr(service, "_safe_load_plan", lambda _cid: (plan, plan_hash(plan)))
+    monkeypatch.setattr(service, "_has_storage_volumes", lambda _cid: False)
+    monkeypatch.setattr(service, "_cluster_deployment_entries", lambda _cid: [])
+    monkeypatch.setattr(service, "_model_service_deletion_preview", lambda _cid: [])
+    monkeypatch.setattr(service, "_lens_installed_crds", lambda _cluster: set())
+    monkeypatch.setattr(service, "_cleanup_component_locations", lambda _cid: {})
+
+    async def filtered(_cluster_id, _plan, operations):
+        # The record proved the Role was never created; the monitor was returned
+        # but could not be read by the edit identity.
+        kept = [op for op in operations if op.id != role.id]
+        return kept, {monitor.id}
+
+    monkeypatch.setattr(service, "_filter_uncreated_monitoring_ops", filtered)
+
+    preview = await service.deletion_preview(cluster, delete_lens_namespace=True)
+    by_id = {op["id"]: op for op in preview["operations"]}
+
+    assert role.id not in by_id
+    assert monitor.id in by_id
+    assert "may exist; can't verify with your kubeconfig" in by_id[monitor.id]["title"]
+
+
+@pytest.mark.asyncio
+async def test_cleanup_record_evidence_is_captured_and_reused_after_the_record_is_gone(monkeypatch):
+    from llm_d_lens.cluster import component_detection
+    from llm_d_lens.db.dao.cluster import ClusterDao
+
+    store: dict = {}
+    monkeypatch.setattr(ClusterDao, "get_component_detections", lambda self, _cid: dict(store))
+
+    def _mutate(self, _cid, mutator):
+        updated = mutator(dict(store))
+        if updated is not None:
+            store.clear()
+            store.update(updated)
+        return dict(store)
+
+    monkeypatch.setattr(ClusterDao, "mutate_component_detections", _mutate)
+
+    live = {"record": {"op.monitoring.accelerator.intel_gpu.monitor.state": "done"}}
+
+    async def _read(_runner, _plan):
+        return live["record"]
+
+    monkeypatch.setattr(component_detection, "read_admin_verification_record", _read)
+    monkeypatch.setattr("llm_d_lens.infrastructure.kubernetes.scoped_runner", lambda _cid: SimpleNamespace())
+
+    plan = SimpleNamespace(lens_namespace="lens-e2e-z")
+    states, read = await service._recorded_cleanup_operation_states("1234abcd", plan)
+    assert read is True
+    assert states == {"monitoring.accelerator.intel_gpu.monitor": "done"}
+    evidence = store[service._CLEANUP_RECORD_EVIDENCE_KEY]
+    assert evidence["recordRead"] is True
+
+    # The first cleanup script deleted the lens namespace and its record.
+    live["record"] = None
+    states_again, read_again = await service._recorded_cleanup_operation_states("1234abcd", plan)
+    assert read_again is True
+    assert states_again == states
+
+
+@pytest.mark.asyncio
+async def test_second_cleanup_after_the_script_reuses_record_evidence_for_a_stable_digest(monkeypatch):
+    from llm_d_lens.cluster import component_detection
+    from llm_d_lens.cluster.plan import plan_hash
+    from llm_d_lens.db.dao.cluster import ClusterDao
+    from llm_d_lens.infrastructure.process import CommandResult
+
+    cluster = registry.Cluster(
+        id="1234abcd",
+        name="second-cleanup",
+        description="",
+        created_at="",
+        lens_namespace="lens-e2e-q2",
+    )
+    plan = _make_plan(
+        cluster_id=cluster.id,
+        gateway_ns="lens-e2e-q2",
+        handoff_ns="lens-edit",
+        accelerators=[{"vendor": "intel", "mode": "plugin"}],
+        monitoring={"mode": "existing", "namespace": "monitoring", "prometheusUrl": "http://10.0.0.5:9090"},
+    )
+    p_hash = plan_hash(plan)
+    monkeypatch.setattr(service, "_safe_load_plan", lambda _cid: (plan, p_hash))
+    monkeypatch.setattr(service, "_has_storage_volumes", lambda _cid: False)
+    monkeypatch.setattr(service, "_validate_cleanup_egress", lambda *_a, **_k: None)
+    monkeypatch.setattr(service, "_namespace_created_by_lens", lambda _cid, _ns: False)
+    monkeypatch.setattr(
+        service,
+        "_cleanup_component_locations",
+        lambda _cid: {"monitoring": {"state": "installed", "namespace": "lens-e2e-q2"}},
+    )
+    monkeypatch.setattr(registry, "list_clusters", lambda **_kw: [])
+
+    store: dict = {}
+    monkeypatch.setattr(ClusterDao, "get_component_detections", lambda self, _cid: dict(store))
+
+    def _mutate(self, _cid, mutator):
+        updated = mutator(dict(store))
+        if updated is not None:
+            store.clear()
+            store.update(updated)
+        return dict(store)
+
+    monkeypatch.setattr(ClusterDao, "mutate_component_detections", _mutate)
+
+    live = {"record": {"op.monitoring.accelerator.intel_gpu.monitor.state": "done"}}
+
+    async def _read(_runner, _plan):
+        return live["record"]
+
+    monkeypatch.setattr(component_detection, "read_admin_verification_record", _read)
+    monkeypatch.setattr("llm_d_lens.infrastructure.kubernetes.scoped_runner", lambda _cid: SimpleNamespace())
+    monkeypatch.setattr(service, "scoped_runner", lambda _cid: SimpleNamespace())
+
+    async def forbidden(op, **_kwargs):
+        return CommandResult((), 1, "", "Error from server (Forbidden): forbidden")
+
+    async def invisible(_op, *, active):
+        return "forbidden"
+
+    monkeypatch.setattr(service, "_run_delete_operation", forbidden)
+    monkeypatch.setattr(service, "_probe_operation_exists", invisible)
+
+    digests: list[str] = []
+
+    async def marker(*, active, cluster_id, marker_namespace, expected_digest, invisible_ops):
+        digests.append(expected_digest)
+        verified = len(digests) > 1 and expected_digest == digests[0]
+        return {
+            "namespace": marker_namespace,
+            "name": "lens-admin-cleanup-1234abcd",
+            "status": "completed",
+            "verified": verified,
+            "operations": [op.id for op in invisible_ops],
+            "cleanupDigest": expected_digest if verified else None,
+            "completedAt": None,
+        }
+
+    async def noop_marker(**_kwargs):
+        return None
+
+    monkeypatch.setattr(service, "_read_cleanup_marker", marker)
+    monkeypatch.setattr(service, "_delete_cleanup_marker_best_effort", noop_marker)
+
+    with pytest.raises(ClusterOverviewError) as first:
+        await service._cleanup_cluster_resources(cluster, delete_lens_namespace=True)
+
+    assert first.value.code == "cluster_admin_cleanup_required"
+    first_digest = first.value.extra["cleanupDigest"]
+    first_operations = {op["id"] for op in first.value.extra["operations"]}
+    assert not any(op_id.startswith("monitoring.rbac.") for op_id in first_operations)
+
+    # Stage 1's script deleted the lens namespace and the record ConfigMap.
+    live["record"] = None
+    completed = await service._cleanup_cluster_resources(cluster, delete_lens_namespace=True)
+
+    # The reused evidence keeps the digest and set stable, so the marker from
+    # stage 1 verifies and no second admin script is required (no exception).
+    assert isinstance(completed, list)
+    assert digests[-1] == first_digest
+
+
+@pytest.mark.asyncio
+async def test_live_cleanup_record_supersedes_an_older_snapshot_and_absent_falls_back(monkeypatch):
+    from llm_d_lens.cluster import component_detection
+    from llm_d_lens.db.dao.cluster import ClusterDao
+
+    store = {
+        service._CLEANUP_RECORD_EVIDENCE_KEY: {
+            "recordRead": True,
+            "recordOperationStates": {"monitoring.accelerator.intel_gpu.monitor": "done"},
+        }
+    }
+    monkeypatch.setattr(ClusterDao, "get_component_detections", lambda self, _cid: dict(store))
+
+    def _mutate(self, _cid, mutator):
+        updated = mutator(dict(store))
+        if updated is not None:
+            store.clear()
+            store.update(updated)
+        return dict(store)
+
+    monkeypatch.setattr(ClusterDao, "mutate_component_detections", _mutate)
+
+    live = {
+        "record": {
+            "op.monitoring.rbac.state": "done",
+            "op.monitoring.accelerator.intel_gpu.monitor.state": "done",
+        }
+    }
+
+    async def _read(_runner, _plan):
+        return live["record"]
+
+    monkeypatch.setattr(component_detection, "read_admin_verification_record", _read)
+    monkeypatch.setattr("llm_d_lens.infrastructure.kubernetes.scoped_runner", lambda _cid: SimpleNamespace())
+
+    plan = SimpleNamespace(lens_namespace="lens-e2e-z")
+    states, read = await service._recorded_cleanup_operation_states("1234abcd", plan)
+    assert read is True
+    assert states == {
+        "monitoring.rbac": "done",
+        "monitoring.accelerator.intel_gpu.monitor": "done",
+    }
+    # A newer live record (a later remediation created the Role) replaces the
+    # older "never created" snapshot instead of being ignored.
+    assert store[service._CLEANUP_RECORD_EVIDENCE_KEY]["recordOperationStates"]["monitoring.rbac"] == "done"
+
+    # Once stage 1 deletes the namespace/record, the refreshed snapshot is the
+    # fallback so the cleanup set and digest stay stable.
+    live["record"] = None
+    fallback, fallback_read = await service._recorded_cleanup_operation_states("1234abcd", plan)
+    assert fallback_read is True
+    assert fallback == states

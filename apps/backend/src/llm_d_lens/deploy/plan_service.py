@@ -19,6 +19,7 @@ from llm_d_lens.deploy.contracts import (
     DeploymentRunStatus,
 )
 from llm_d_lens.deploy.run_store import JsonDeploymentRunStore
+from llm_d_lens.infrastructure import yaml_dumps_all
 from llm_d_lens.infrastructure.artifacts.manifests import (
     configuration_checksum,
     text_checksum,
@@ -115,7 +116,7 @@ class DeploymentPlanService:
                     container["env"] = [
                         entry for entry in container.get("env", []) if entry["name"] not in binding.environment
                     ] + [{"name": name, "value": value} for name, value in binding.environment.items()]
-            bound_manifest = yaml.safe_dump_all(documents, sort_keys=False)
+            bound_manifest = yaml_dumps_all(documents, sort_keys=False)
             content["officialGuide"] = {
                 **content["officialGuide"],
                 "renderedManifest": bound_manifest,

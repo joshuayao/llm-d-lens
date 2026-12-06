@@ -159,6 +159,11 @@ ROUTE_PERMISSIONS: tuple[RoutePermission, ...] = (
     ),
     RoutePermission("POST", "/api/cluster/clusters/{cluster_id}/execution/cancel", "cluster:cluster:update"),
     RoutePermission("POST", "/api/cluster/clusters/{cluster_id}/execution/complete", "cluster:cluster:update"),
+    RoutePermission(
+        "GET",
+        "/api/cluster/clusters/{cluster_id}/execution/complete/progress",
+        "cluster:cluster:read",
+    ),
     RoutePermission("POST", "/api/cluster/clusters/{cluster_id}/cleanup", "cluster:cluster:delete"),
     RoutePermission("GET", "/api/cluster/clusters/{cluster_id}/deletion-preview", "cluster:cluster:delete"),
     RoutePermission("DELETE", "/api/cluster/clusters/{cluster_id}", "cluster:cluster:delete"),

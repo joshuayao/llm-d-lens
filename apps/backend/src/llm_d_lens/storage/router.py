@@ -625,7 +625,10 @@ async def preflight_storage_volume_delete(
     model_cache_count = len(list_model_cache_refs(volume.id))
     try:
         del_perm_params = inspect.signature(check_delete_volume_permissions).parameters
-        del_perm_kwargs: dict[str, object] = {"keep_model_files": payload.keep_model_files}
+        del_perm_kwargs: dict[str, object] = {
+            "keep_model_files": payload.keep_model_files,
+            "keep_kubernetes_objects": payload.keeps_kubernetes_objects,
+        }
         if "store" in del_perm_params or any(
             param.kind == inspect.Parameter.VAR_KEYWORD for param in del_perm_params.values()
         ):
@@ -644,10 +647,11 @@ async def preflight_storage_volume_delete(
     pv_only = bool(volume.pv_name) and can_manage_namespaced_cleanup
     if allowed:
         script = None
-    elif "pv_only" in inspect.signature(render_storage_cleanup_script).parameters:
+    elif "keep_kubernetes_objects" in inspect.signature(render_storage_cleanup_script).parameters:
         script = render_storage_cleanup_script(
             volume,
             keep_model_files=payload.keep_model_files,
+            keep_kubernetes_objects=payload.keeps_kubernetes_objects,
             pv_only=pv_only,
         )
     else:
@@ -674,6 +678,7 @@ async def preflight_storage_volume_delete(
         pv_name=volume.pv_name,
         namespace=pvc_namespace(volume),
         keep_model_files=payload.keep_model_files,
+        keep_kubernetes_objects=payload.keeps_kubernetes_objects,
         model_cache_count=model_cache_count,
         missing_permissions=missing_permissions,
         script=script,
@@ -710,6 +715,16 @@ async def verify_storage_volume_delete(
     return result.model_dump(mode="json", by_alias=True) if hasattr(result, "model_dump") else result
 
 
+_DELETE_QUERY_PARAMS = frozenset(
+    {
+        "keep_model_files",
+        "keep_kubernetes_objects",
+        "keepKubernetesObjects",
+        "keepPvAndPvc",
+    }
+)
+
+
 @router.delete(
     "/volumes/{volume_id}",
     status_code=202,
@@ -718,29 +733,102 @@ async def verify_storage_volume_delete(
         "Delete a Lens storage volume registration and, where relevant, its Kubernetes resources. Any Model Cache "
         "entries on the volume are deleted too -- pass keep_model_files=true to remove only their records and leave "
         "the model files on the underlying NFS/hostPath storage untouched, or omit it (false) to actually delete "
-        "those files first. Use this only when the volume is no longer needed."
+        "those files first. Pass keep_kubernetes_objects=true to keep the PersistentVolume and "
+        "PersistentVolumeClaim for later adoption and remove only the Lens record. Use this only when the volume is "
+        "no longer needed."
     ),
     operation_id="delete_storage_volume",
 )
-async def delete_volume(volume_id: str, request: Request = None, keep_model_files: bool = False) -> dict:
+async def delete_volume(
+    volume_id: str,
+    request: Request = None,
+    keep_model_files: bool = False,
+    keep_kubernetes_objects: bool = False,
+    keep_kubernetes_objects_camel: bool | None = Query(default=None, alias="keepKubernetesObjects"),
+    keep_pv_and_pvc: bool | None = Query(default=None, alias="keepPvAndPvc"),
+) -> dict:
     current = _service.get(volume_id)
     if current is None:
         raise HTTPException(status_code=404, detail=f"storage volume not found: {volume_id}")
     _require_storage_cluster_access(current_principal(request), current.cluster_id, "storage:volume:delete")
+    query_params = getattr(request, "query_params", None)
+    if query_params is not None:
+        unknown = sorted(set(query_params.keys()) - _DELETE_QUERY_PARAMS)
+        if unknown:
+            raise HTTPException(
+                status_code=422,
+                detail=f"Unknown query parameter(s): {', '.join(unknown)}",
+            )
+    keep_kubernetes_objects = (
+        keep_kubernetes_objects or keep_kubernetes_objects_camel is True or keep_pv_and_pvc is True
+    )
+    # Keeping the PV/PVC means the data files must stay too; a records-only
+    # delete never deletes files through a retained claim.
+    keep_model_files = keep_model_files or keep_kubernetes_objects
+    if current.pv_name and not keep_kubernetes_objects:
+        # DELETE must not mark the record FAILED just because the edit identity
+        # cannot inspect/delete the PV: return the same administrator cleanup
+        # handoff as the preflight route instead.
+        preflight = await preflight_storage_volume_delete(
+            volume_id,
+            StorageVolumeDeletePreflightRequest(
+                keepModelFiles=keep_model_files,
+                keepKubernetesObjects=keep_kubernetes_objects,
+            ),
+            request,
+        )
+        if not isinstance(preflight, dict):
+            return preflight
+        if not preflight.get("allowed"):
+            return problem(
+                409,
+                "Administrator cleanup required",
+                "Kubernetes storage cleanup needs an administrator before the Lens record can be removed.",
+                "storage_cleanup_required",
+                extra={
+                    "volumeId": volume_id,
+                    "preflight": preflight,
+                    "missingPermissions": preflight.get("missingPermissions") or [],
+                    "warnings": preflight.get("warnings") or [],
+                    "script": preflight.get("script"),
+                    "scriptFilename": preflight.get("scriptFilename"),
+                    "instructions": preflight.get("instructions"),
+                },
+            )
     try:
         volume = await _service.delete(volume_id)
     except StorageVolumeStoreError as error:
         raise HTTPException(status_code=404, detail=str(error)) from error
     except StorageVolumeInUseError as error:
         return _in_use_problem(error.execution_ids)
-    logger.info("event=storage_volume_delete_requested volume_id=%s keep_model_files=%s", volume_id, keep_model_files)
-    asyncio.create_task(_finish_delete(volume_id, keep_model_files=keep_model_files))
+    logger.info(
+        "event=storage_volume_delete_requested volume_id=%s keep_model_files=%s keep_kubernetes_objects=%s",
+        volume_id,
+        keep_model_files,
+        keep_kubernetes_objects,
+    )
+    asyncio.create_task(
+        _finish_delete(
+            volume_id,
+            keep_model_files=keep_model_files,
+            keep_kubernetes_objects=keep_kubernetes_objects,
+        )
+    )
     return _payload(volume)
 
 
-async def _finish_delete(volume_id: str, *, keep_model_files: bool) -> None:
+async def _finish_delete(
+    volume_id: str,
+    *,
+    keep_model_files: bool,
+    keep_kubernetes_objects: bool = False,
+) -> None:
     try:
-        await _service.finish_delete(volume_id, keep_model_files=keep_model_files)
+        await _service.finish_delete(
+            volume_id,
+            keep_model_files=keep_model_files,
+            keep_kubernetes_objects=keep_kubernetes_objects,
+        )
         logger.info("event=storage_volume_deleted volume_id=%s", volume_id)
     except Exception:
         logger.exception("event=storage_volume_delete_failed volume_id=%s", volume_id)

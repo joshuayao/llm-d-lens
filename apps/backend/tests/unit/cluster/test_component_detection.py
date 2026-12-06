@@ -2552,3 +2552,213 @@ def test_admin_detection_gateway_checks_class_and_conditions():
     assert "spec.gatewayClassName" in script
     assert 'conditions[?(@.type=="Accepted")].status' in script
     assert 'conditions[?(@.type=="Programmed")].status' in script
+
+
+def test_merge_handoff_plan_hash_records_unique_valid_hashes():
+    from llm_d_lens.cluster.component_detection import merge_handoff_plan_hash
+
+    first = "a" * 64
+    second = "b" * 64
+    stored = merge_handoff_plan_hash({}, first)
+    stored = merge_handoff_plan_hash(stored, second)
+    stored = merge_handoff_plan_hash(stored, first)
+    assert stored["handoffPlanHashes"] == [first, second]
+    assert merge_handoff_plan_hash(stored, "not-a-hash")["handoffPlanHashes"] == [first, second]
+
+
+def _record_data_from_components(components):
+    data = {}
+    for key, entry in components.items():
+        safe = detection._marker_key(key)
+        data[f"component.{safe}.key"] = key
+        data[f"component.{safe}.state"] = entry["state"]
+        for field in ("namespace", "version", "requiredVersion", "controllerNamespace"):
+            value = entry.get(field)
+            if value:
+                data[f"component.{safe}.{field}"] = value
+    return data
+
+
+def test_merge_admin_record_uses_real_e2e14_components():
+    components = {
+        "lws": {
+            "key": "lws",
+            "namespace": "lws-system",
+            "requiredVersion": "1.0.0",
+            "state": "skipped-existing",
+            "version": "v1.0.0",
+        },
+        "lws.crds": {
+            "key": "lws.crds",
+            "namespace": "lens-e2e-w",
+            "requiredVersion": "v1.0.0",
+            "state": "skipped-existing",
+        },
+        "accelerator:intel:dra": {
+            "key": "accelerator:intel:dra",
+            "namespace": "intel-gpu-resource-driver-canary",
+            "requiredVersion": "0.11.0",
+            "state": "skipped-existing",
+            "version": "v0.11.0",
+        },
+        "nfd": {
+            "key": "nfd",
+            "namespace": "node-feature-discovery",
+            "state": "skipped-existing",
+        },
+        "exporter:intel_gpu": {
+            "key": "exporter:intel_gpu",
+            "namespace": "intel-xpumd",
+            "state": "skipped-existing",
+            "version": "v2.1.0",
+        },
+        "monitoring": {
+            "key": "monitoring",
+            "namespace": "monitoring",
+            "state": "skipped-existing",
+            "version": "v1.0.0",
+        },
+        "gateway.manifests": {
+            "key": "gateway.manifests",
+            "namespace": "lens-e2e-w",
+            "state": "installed",
+        },
+    }
+    specs = [
+        detection.DetectionSpec("lws", "LeaderWorkerSet", "lens-e2e-w", "deployment", required_version="v1.0.0"),
+        detection.DetectionSpec("lws.crds", "LeaderWorkerSet CRDs", "lens-e2e-w", "crds", required_version="v1.0.0"),
+        detection.DetectionSpec(
+            "accelerator:intel:dra", "intel dra driver", "lens-e2e-w", "daemonset", required_version="0.11.0"
+        ),
+        detection.DetectionSpec("nfd", "Node Feature Discovery", "lens-e2e-w", "nfd"),
+        detection.DetectionSpec("exporter:intel_gpu", "Intel GPU metrics exporter", "lens-e2e-w", "daemonset"),
+        detection.DetectionSpec(
+            "monitoring", "Cluster monitoring stack", "monitoring", "monitoring", managed_namespace=True
+        ),
+        detection.DetectionSpec(
+            "gateway.manifests",
+            "Shared inference Gateway",
+            "lens-e2e-w",
+            "gateway",
+            managed_namespace=True,
+        ),
+    ]
+    unknown = {
+        spec.key: detection.ComponentDetection(
+            key=spec.key,
+            title=spec.title,
+            state=detection.COMPONENT_STATE_UNKNOWN,
+            namespace=spec.namespace,
+            required_version=spec.required_version,
+        )
+        for spec in specs
+    }
+    merged = detection.merge_admin_record_results(
+        unknown,
+        _record_data_from_components(components),
+        specs,
+    )
+    for key in ("lws", "lws.crds", "accelerator:intel:dra", "nfd", "exporter:intel_gpu", "monitoring"):
+        assert merged[key].state == detection.COMPONENT_STATE_SKIPPED
+    assert merged["lws"].namespace == "lws-system"
+    assert merged["accelerator:intel:dra"].namespace == "intel-gpu-resource-driver-canary"
+    assert merged["nfd"].namespace == "node-feature-discovery"
+    assert merged["exporter:intel_gpu"].namespace == "intel-xpumd"
+    assert merged["lws"].version == "v1.0.0"
+    assert merged["lws.crds"].version is None
+    # A managed (lens-namespace-scoped) component still requires its planned namespace.
+    stray = dict(_record_data_from_components(components))
+    stray["component.gateway.manifests.namespace"] = "other-namespace"
+    merged_stray = detection.merge_admin_record_results(unknown, stray, specs)
+    assert merged_stray["gateway.manifests"].state == detection.COMPONENT_STATE_UNKNOWN
+
+
+def test_read_record_operation_states_parses_script_entries():
+    data = {
+        "op.monitoring.accelerator.intel_gpu.monitor.state": "done",
+        "op.monitoring.accelerator.intel_gpu.monitor.at": "2026-12-06T05:46:05Z",
+        "op.accelerator.nfd.state": "skipped-existing",
+        "op.bad.state": "bogus",
+    }
+    assert detection.read_record_operation_states(data) == {
+        "monitoring.accelerator.intel_gpu.monitor": "done",
+        "accelerator.nfd": "skipped-existing",
+    }
+
+
+def test_accelerator_monitor_spec_is_namespace_stable_and_operation_mapped():
+    plan = _plan(accelerators=[{"vendor": "intel", "mode": "dra"}])
+    specs = {spec.key: spec for spec in detection.component_specs(plan, cluster_id="abc12345")}
+    monitor = specs["monitor:intel_gpu"]
+    assert monitor.kind == "servicemonitor"
+    assert monitor.namespace == "lens-system-abc12345"
+    assert monitor.names == ("lens-intel-gpu-exporter-monitor",)
+    operation = SimpleNamespace(id="monitoring.accelerator.intel_gpu.monitor")
+    assert detection.operation_component_key(operation) == "monitor:intel_gpu"
+
+
+@pytest.mark.asyncio
+async def test_accelerator_monitor_is_detected_when_readable():
+    plan = _plan(accelerators=[{"vendor": "intel", "mode": "dra"}])
+    present = FakeRunner(
+        {
+            "servicemonitors.monitoring.coreos.com": {
+                "items": [
+                    {
+                        "metadata": {
+                            "name": "lens-intel-gpu-exporter-monitor",
+                            "namespace": "lens-system-abc12345",
+                        }
+                    }
+                ]
+            }
+        }
+    )
+    results = await detection.detect_components(present, plan, cluster_id="abc12345")
+    assert results["monitor:intel_gpu"].state == detection.COMPONENT_STATE_SKIPPED
+
+    absent = FakeRunner({"servicemonitors.monitoring.coreos.com": {"items": []}})
+    results = await detection.detect_components(absent, plan, cluster_id="abc12345")
+    assert results["monitor:intel_gpu"].state == detection.COMPONENT_STATE_ABSENT
+
+
+@pytest.mark.asyncio
+async def test_persist_admin_record_writes_when_detection_is_fully_visible(monkeypatch):
+    plan = _plan()
+
+    async def fake_detect(_runner, _plan, *, cluster_id=None):
+        return {
+            "gateway.crds": detection.ComponentDetection(
+                key="gateway.crds", title="Pinned Gateway API CRDs", state=detection.COMPONENT_STATE_SKIPPED
+            )
+        }
+
+    monkeypatch.setattr(detection, "detect_components", fake_detect)
+    runner = FakeRunner()
+
+    await detection.detect_components_with_admin_record_and_record(
+        runner, plan, plan_hash="h" * 64, cluster_id="abc12345", persist_record=True
+    )
+
+    assert any(call[:2] == ["kubectl", "apply"] for call in runner.calls)
+
+
+@pytest.mark.asyncio
+async def test_persist_admin_record_skips_an_unknown_detection(monkeypatch):
+    plan = _plan()
+
+    async def fake_detect(_runner, _plan, *, cluster_id=None):
+        return {
+            "gateway.crds": detection.ComponentDetection(
+                key="gateway.crds", title="Pinned Gateway API CRDs", state=detection.COMPONENT_STATE_UNKNOWN
+            )
+        }
+
+    monkeypatch.setattr(detection, "detect_components", fake_detect)
+    runner = FakeRunner()
+
+    await detection.detect_components_with_admin_record_and_record(
+        runner, plan, plan_hash="h" * 64, cluster_id="abc12345", persist_record=True
+    )
+
+    assert not any(call[:2] == ["kubectl", "apply"] for call in runner.calls)

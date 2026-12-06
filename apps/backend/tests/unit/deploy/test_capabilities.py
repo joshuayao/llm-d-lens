@@ -2728,3 +2728,39 @@ def test_satellite_storage_ssar_requests_the_right_pv_verbs() -> None:
     # The bootstrap still applies the existing matching PV manifest, so patch
     # permission is required even without a claimRef reset.
     assert matching_keys == [caps._ssar_key("patch", "", "persistentvolumes", name=base["pvName"])]
+
+
+def test_satellite_storage_bash_uses_adopted_volume_names() -> None:
+    from llm_d_lens.deploy import capabilities as caps
+    from llm_d_lens.storage.contracts import (
+        LocalDiskSpec,
+        StorageVolume,
+        StorageVolumeKind,
+        StorageVolumeStatus,
+    )
+    from llm_d_lens.storage.service import _satellite_pv_manifest, _satellite_pvc_manifest
+
+    namespace = "lens-deploy-01"
+    volume = StorageVolume(
+        id="storage-562d1887",
+        clusterId="cluster-a",
+        name="adopted",
+        kind=StorageVolumeKind.LOCAL_DISK,
+        status=StorageVolumeStatus.READY,
+        capacity="50Gi",
+        readOnly=False,
+        localDisk=LocalDiskSpec(hostPath="/data/models", namespace="lens-system-a"),
+        pvcName="prism-storage-storage-955fe625",
+        pvName="prism-storage-storage-955fe625",
+    )
+    lines = caps._satellite_storage_bash(
+        {
+            "volumeId": volume.id,
+            "pvManifest": _satellite_pv_manifest(volume, namespace=namespace),
+            "pvcManifest": _satellite_pvc_manifest(volume, namespace=namespace),
+        }
+    )
+    script = "\n".join(lines)
+
+    assert "PV_NAME=prism-storage-storage-955fe625-mnt-lens-deploy-01" in script
+    assert "PVC_NAME=prism-storage-storage-955fe625" in script

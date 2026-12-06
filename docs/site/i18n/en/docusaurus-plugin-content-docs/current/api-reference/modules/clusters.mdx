@@ -397,7 +397,7 @@ immediately. This is also the behavior of
 
 Replace the Hugging Face token stored in the cluster's `HF_TOKEN` Secret, from the Edit cluster drawer. Unlike creation this applies the Secret, so an existing one is overwritten rather than rejected. `namespace` and `name` default to the coordinates already recorded on the cluster (`hfTokenSecret`), so rotating a token needs only the token; supplying different coordinates repoints the cluster at that Secret and creates it when absent.
 
-Rotation rewrites only this cluster-level Secret. The namespace-local `llm-d-hf-token` copies that Deployments and Model Cache downloads derive at run time are re-derived on the next deployment or download, so workloads that are already running keep the previous token until they are recreated.
+Rotation rewrites only this Secret. With `create-secret`, the name is fixed to `lens-hf-token` in the Lens namespace; the wizard and Edit cluster show it read-only, and the plan API rejects any other name with `422 invalid_hf_secret_name`. An `existing-secret:*` source keeps the user's name. A reused Lens namespace therefore keeps the same namespace-level Role resource name and Secret. The namespace-local `llm-d-hf-token` copies that Deployments and Model Cache downloads derive at run time are re-derived on the next deployment or download, so workloads that are already running keep the previous token until they are recreated.
 
 <Tabs>
   <TabItem value="rest-api" label="REST API">
@@ -604,6 +604,29 @@ are missing. Detecting a reused Prometheus directly requires
 Kubernetes `edit` role does not include it. A shared Gateway is reused only with
 the expected GatewayClass and `Accepted` + `Programmed` conditions.
 
+Detection order is live state, then the `lens-admin-verification` ConfigMap in
+the Lens namespace, then `unknown`. An admin record entry is used only when its
+component key and versions match the current plan with the same version
+normalization as live detection; namespace equality is enforced only for
+components Lens owns in its plan/Lens namespace, while the record's actual
+namespace is authoritative for cluster-wide or externally installed components.
+A versionless CRD/NodeFeatureRule record is accepted on state alone; other
+versionless components need the record's `requiredVersion` to match. Components
+shown from it carry `metadata.source: "admin-record"` and the UI labels them
+**Reused admin verification**. Lens writes the record when a fully visible
+identity verifies every component, and the administrator script merges its
+results into the existing record rather than replacing it.
+
+The record can satisfy only namespace-stable or cluster-wide operations
+(namespace/CRD/LWS/controller/monitoring-stack/provider/accelerator installs). It
+never satisfies per-cluster or per-plan operations (Gateway manifests/authz/
+exposure, storage PV/PVC, Secrets, Jobs, image prepull, the pool, monitoring
+verification/dashboards). A `satisfied-record` operation counts as done across
+permission check, script generation, verify, execution, and completion.
+Classification is permission-driven: sufficient rights produce zero admin
+operations, and re-registering the same identity into a kept namespace with
+matching components needs no administrator.
+
 <Tabs>
   <TabItem value="rest-api" label="REST API">
     **`GET /api/cluster/clusters/{cluster_id}/component-detection`**
@@ -659,19 +682,19 @@ the expected GatewayClass and `Accepted` + `Programmed` conditions.
     first. A pending deployment namespace pool adds the synthetic
     `namespace-pool.admin` administrator operation. Denied Lens monitoring
     operations in a reused monitoring/Grafana namespace add the synthetic
-    `monitoring.rbac` operation, whose per-cluster
-    `lens-monitoring-operator-<cluster8>` Role grants only `pods` get/list,
-    `pods/portforward` create, and `services` get/list (no ConfigMaps or
-    Secrets). All edit-identity RBAC is per cluster
-    (`lens-namespace-operator-<cluster8>`, `lens-storage-operator-<cluster8>`,
+    `monitoring.rbac` operation, whose
+    `lens-monitoring-operator-<sha256(lens namespace)[:8]>` Role grants only `pods`
+    get/list, `pods/portforward` create, and `services` get/list (no ConfigMaps or
+    Secrets). Namespace-level grants are `lens-namespace-operator` and
+    `lens-storage-operator`; per-cluster names are
     `lens-marker-reader-<cluster8>`, `lens-cleanup-marker-reader-<cluster8>`,
     `llm-d-prism-metrics-reader-<cluster8>` binding, and
-    `lens-<provider>-exporter-monitor-<cluster8>`). When a user-owned Secret in
-    the Lens namespace is reclassified as awaiting the administrator and there
-    are no other administrator operations, Lens adds the synthetic
-    `lens-namespace.rbac` administrator operation; the affected Secret then
-    appears in `userOperations` with `awaitingAdmin: true` instead of
-    `blockedOperations`.
+    `lens-<provider>-exporter-monitor` (`-<sha8>` in a shared monitoring
+    namespace). When the namespace-operator checks fail in SSAR, Lens adds the
+    synthetic `lens-namespace.rbac` administrator operation; an administrator
+    record never satisfies that synthetic operation. The affected user-owned
+    Secret then appears in `userOperations` with `awaitingAdmin: true` instead
+    of `blockedOperations`.
     Once a marker verifies but the grant still fails, the operation moves to
     `blockedOperations` with `blockedReason: "admin_grant_missing"`. The report
     uses the shared satisfaction model: an operation is satisfied by the
@@ -720,7 +743,7 @@ the expected GatewayClass and `Accepted` + `Programmed` conditions.
     `{filename, script, instructions, planHash, adminOperations, marker, warnings}`.
     The script may contain only RBAC and the completion marker when
     `adminOperations` is the synthetic `lens-namespace.rbac`; it uses
-    `lens-namespace-operator-<cluster8>` when the marker is in the Lens namespace and a
+    `lens-namespace-operator` when the marker is in the Lens namespace and a
     per-cluster `lens-marker-reader-<cluster8>` Role otherwise. Returns
     `409 admin_operations_not_required` for a ready plan and
     `503 admin_script_source_unavailable` when a pinned chart source cannot be
@@ -742,11 +765,14 @@ the expected GatewayClass and `Accepted` + `Programmed` conditions.
     **`GET /api/cluster/clusters/{cluster_id}/admin-handoff/status`**
 
     `marker.readerRole` names the Role that should let the edit identity read the
-    marker (`lens-namespace-operator-<cluster8>` when it lives in the Lens namespace,
+    marker (`lens-namespace-operator` when it lives in the Lens namespace,
     otherwise `lens-marker-reader-<cluster8>`).
 
     Read-only. Returns `{planHash, status, adminOperations, remainingOperations,
     marker, warnings, monitoring}` and writes no ledger or audit entry.
+    `marker.operationStates` reports the administrator script's per-step
+    progress (`op.<id>.state`/`.at`/`.detail`, with `in-progress`, `complete`, or
+    `failed` overall), so Re-check can show which step is running or failed.
     `monitoring` (when present) includes `prometheusUrl`, `grafanaUrl`,
     `prometheusNodePort`, `grafanaNodePort`, `host`, `checked`, and `healthy`.
   </TabItem>
@@ -836,8 +862,10 @@ the expected GatewayClass and `Accepted` + `Programmed` conditions.
     validation fails). A 403 re-splits the operation into the orchestration
     administrator handoff with upstream dependency closure (preserving
     already-completed `user_done` prerequisites); `409 operation_dependency_missing`
-    names prerequisite operations that are still unsatisfied; 401/504/502 indicate
-    credential, readiness or operation failures.
+    names prerequisite operations that are still unsatisfied; `409
+    operation_not_required` means detection or the administrator record already
+    made the operation unnecessary, so the client refreshes its operation list.
+    401/504/502 indicate credential, readiness or operation failures.
   </TabItem>
   <TabItem value="python-api" label="Python API">
     ```python
@@ -875,7 +903,18 @@ the expected GatewayClass and `Accepted` + `Programmed` conditions.
     token. Returns `204`. Monitoring verification failures return `400` or
     `502` with `monitoring_*` error codes (`monitoring_prometheus_url_missing`,
     `monitoring_discovery_failed`, `monitoring_unhealthy`) while preserving the
-    execution token for retry.
+    execution token for retry. Send `X-Lens-Async-Completion: 1` to start in the
+    background: the request returns `202` with an initial progress record and the
+    wizard polls `GET /execution/complete/progress` for each Lens step's state
+    and detail. A dashboard apply failure is recorded as `lens_warning` and does
+    not fail completion.
+
+    **`GET /api/cluster/clusters/{cluster_id}/execution/complete/progress`**
+
+    Returns `{status, phase, detail, operations, startedAt, updatedAt, error}`.
+    `status` is `running`, `succeeded`, `failed`, `idle`, or reports success
+    after a restart from a finalized cluster; each operation row carries its own
+    state and detail.
 
     **`POST /api/cluster/clusters/{cluster_id}/execution/cancel`**
 
@@ -1149,6 +1188,8 @@ Options default to `false`, matching the unchecked confirmation checkboxes.
         {"name": "gateways.gateway.networking.k8s.io", "component": "gateway.crds", "reason": "Gateway API already existed when the cluster was registered; its CRDs are not deleted"}
       ],
       "operations": [],
+      "directOperations": ["gateway.manifests"],
+      "bestEffortOperations": ["lens-namespace.rbac.role"],
       "notDeleted": [
         {"name": "gateway:istio", "component": "Istio", "reason": "Istio already existed when the cluster was registered; it is not deleted"}
       ],
@@ -1160,10 +1201,13 @@ Options default to `false`, matching the unchecked confirmation checkboxes.
     }
     ```
 
-    `notDeleted` lists components Lens keeps, `crdsNotDeleted` lists known CRD
-    candidates it will not delete with the reason, and `warnings` covers risky
-    combinations including `lens_namespace_preexisting` and
-    `lens_namespace_protected`. Deployment pool namespaces are never deleted.
+    `directOperations` lists operations Lens can attempt directly;
+    `bestEffortOperations` lists identity grants removed best-effort; operations
+    not direct require the administrator script. `notDeleted` lists components
+    Lens keeps, `crdsNotDeleted` lists known CRD candidates it will not delete
+    with the reason, and `warnings` covers risky combinations including
+    `lens_namespace_preexisting` and `lens_namespace_protected`. Deployment pool
+    namespaces are never deleted.
   </TabItem>
   <TabItem value="python-api" label="Python API">
     ```python
@@ -1192,7 +1236,7 @@ Deletion uses a two-phase cleanup flow so namespace-scoped `edit` kubeconfigs do
 
 A non-draft cluster that still has Storage volumes is always rejected with `409 cluster_has_storage_volumes`, even when `confirmAdminCleanup=true`. Deployments do not block deletion; `cleanDeployments` removes their resources and otherwise they are kept with a warning. A never-started draft is deleted as record-only, even when its stored plan would schedule cleanup; a started draft follows normal cleanup.
 
-Deleting the lens namespace first uninstalls the Helm releases Lens installed there. Releases carry `lens.llm-d.ai/managed-by=lens`; a release Lens reused is uninstalled only when its Helm release Secret carries that ownership label (proven installed). CRD-only charts are never uninstalled by this step — CRDs are gated by `deleteCrds` and the persisted creation proof. Lens also removes its per-cluster RBAC and cluster-scoped residue (`lens-namespace-operator-<cluster8>`, `lens-monitoring-operator-<cluster8>`, `lens-storage-operator-<cluster8>`, `lens-marker-reader-<cluster8>`, `lens-cleanup-marker-reader-<cluster8>`, `llm-d-prism-metrics-reader-<cluster8>` binding — the shared ClusterRole is kept — and `lens-<provider>-exporter-monitor-<cluster8>`), with RBAC removed last. Record-only deletion performs this best-effort and lists leftovers. Handoff and cleanup marker ConfigMaps are removed best-effort on every deletion path; the preview reports any that may be left behind.
+Deleting the lens namespace first uninstalls the Helm releases Lens installed there. Releases carry `lens.llm-d.ai/managed-by=lens`; a release Lens reused is uninstalled only when its Helm release Secret carries that ownership label (proven installed). CRD-only charts are never uninstalled by this step — CRDs are gated by `deleteCrds` and the persisted creation proof. The namespace-level `lens-namespace-operator` and `lens-storage-operator` stay with the Lens namespace and are removed with it. Lens also removes its per-cluster RBAC and cluster-scoped residue (`lens-monitoring-operator-<sha256(lens namespace)[:8]>`, `lens-marker-reader-<cluster8>`, `lens-cleanup-marker-reader-<cluster8>`, `llm-d-prism-metrics-reader-<cluster8>` binding — the shared ClusterRole is kept — and `lens-<provider>-exporter-monitor`/`-<sha8>`), with RBAC removed last. Record-only deletion performs this best-effort and lists leftovers. Handoff and cleanup marker ConfigMaps are removed best-effort on every deletion path; the preview reports any that may be left behind.
 
 For clusters where a temporary orchestration administrator kubeconfig can be supplied directly, `POST /api/cluster/clusters/{cluster_id}/cleanup` remains available as an alternative.
 

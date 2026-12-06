@@ -42,6 +42,7 @@ from llm_d_lens.deploy.providers.hardware_profile import (
 )
 from llm_d_lens.deploy.providers.model_cache_environment import model_cache_environment
 from llm_d_lens.deploy.providers.storage_mount import resolve_mount
+from llm_d_lens.infrastructure import yaml_dumps, yaml_dumps_all
 from llm_d_lens.infrastructure.storage.paths import prism_temp_root
 from llm_d_lens.versions import router_chart_version
 
@@ -243,7 +244,7 @@ class PdDisaggregationAdapter:
                 )
             apply_runtime_class(workload["pod"], accelerator=self._accelerator)
         manifest = directory / "manifest.yaml"
-        manifest.write_text(yaml.safe_dump_all(documents, sort_keys=False), encoding="utf-8")
+        manifest.write_text(yaml_dumps_all(documents, sort_keys=False), encoding="utf-8")
         return GuideDeploymentArtifact(
             guide_id=self._definition.guide_id,
             artifact_hash=digest,
@@ -304,7 +305,7 @@ class PdDisaggregationAdapter:
             compatible = compatible_router_values(values, router_chart_version())
             if compatible != values:
                 pd_values = Path(artifact.manifest_ref).parent / "router-compatible-pd.yaml"
-                pd_values.write_text(yaml.safe_dump(compatible, sort_keys=False), encoding="utf-8")
+                pd_values.write_text(yaml_dumps(compatible, sort_keys=False), encoding="utf-8")
             helm_command = [
                 str(self._helm_path),
                 "upgrade",

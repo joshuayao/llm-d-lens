@@ -16,6 +16,11 @@ import {
 
 export { MONITORING_NAMESPACE_PREFIX, defaultMonitoringNamespace, validateContainerImageRef };
 
+// The fixed HF_TOKEN Secret name Lens uses when it creates the Secret itself.
+// Keeping it stable per Lens namespace means a reused namespace keeps the same
+// namespace-level Role grant, so no administrator is needed.
+export const LENS_HF_SECRET_NAME = 'lens-hf-token';
+
 // Order of the wizard steps. `review` previews the saved plan and `execute`
 // runs the permission preflight check and guarded plan steps; everything
 // before them only writes Lens state.
@@ -220,11 +225,15 @@ export function canExecuteOperationRun({
 }
 
 export function operationDone(ledger, operationId) {
-    return ['user_done', 'admin_done', 'lens_done', 'satisfied_detection'].includes(ledger?.[operationId]);
+    return ['user_done', 'admin_done', 'lens_done', 'lens_warning', 'satisfied_detection'].includes(ledger?.[operationId]);
 }
 
 /** Progress rows for the admin and user operations, using an explicitly supplied ledger. */
-export function operationProgressForLedger(report, ledger = {}) {
+export function operationProgressForLedger(report, ledger = {}, marker = null) {
+    const markerStates = marker && marker.status !== 'stale' && marker.status !== 'unconfirmed'
+        && marker.operationStates && typeof marker.operationStates === 'object'
+        ? marker.operationStates
+        : {};
     const seen = new Set();
     const combined = [];
     for (const entry of [...(report?.adminOperations || []), ...(report?.userOperations || [])]) {
@@ -233,14 +242,34 @@ export function operationProgressForLedger(report, ledger = {}) {
         seen.add(operation.id);
         combined.push(operation);
     }
-    return combined.map((operation) => ({
-        key: operation.id,
-        label: operation.title || operation.id,
-        state: ['user_done', 'admin_done', 'lens_done', 'satisfied_detection'].includes(ledger?.[operation.id]) ? 'done' : 'pending',
-        detail: ledger?.[operation.id] === 'failed'
-            ? 'The last attempt failed. Retry this operation.'
-            : undefined,
-    }));
+    return combined.map((operation) => {
+        const status = ledger?.[operation.id];
+        const step = markerStates[operation.id];
+        const stepDone = step?.state === 'done' || step?.state === 'skipped-existing';
+        const stepFailed = step?.state === 'failed';
+        return {
+            key: operation.id,
+            label: operation.title || operation.id,
+            state: status === 'lens_warning'
+                ? 'warning'
+                : ['user_done', 'admin_done', 'lens_done', 'satisfied_detection'].includes(status)
+                    ? 'done'
+                    : stepFailed
+                        ? 'failed'
+                        : stepDone
+                            ? 'done'
+                            : 'pending',
+            detail: status === 'failed'
+                ? 'The last attempt failed. Retry this operation.'
+                : status === 'lens_warning'
+                    ? 'Lens completed this step with a warning; see the operation log.'
+                    : stepFailed
+                        ? (step?.detail || 'The administrator script reported this step failed.')
+                        : stepDone
+                            ? 'Reported complete by the administrator script.'
+                            : undefined,
+        };
+    });
 }
 
 /** Only an unfinished Execute step auto-runs the permission check on resume; Review and config steps do not. */
@@ -388,6 +417,9 @@ export function executionFailureAction(error) {
     }
     if (error?.code === 'user_secret_required') {
         return { blocked: false, markFailed: true, clearRun: false, reclass: false, refreshSplit: false, reloadLedger: false, reason: 'secret_required' };
+    }
+    if (error?.code === 'operation_not_required') {
+        return { blocked: false, markFailed: false, clearRun: false, reclass: false, refreshSplit: false, reloadLedger: false, reason: 'not_required' };
     }
     if (error?.status === 401) {
         return { blocked: false, markFailed: true, clearRun: true, reclass: false, refreshSplit: false, reloadLedger: false, reason: 'unauthorized' };
@@ -759,9 +791,10 @@ export function hfTokenSecretValid(state = {}) {
     const namespace = state.hfTokenExternal
         ? text(state.secretNamespace)
         : (text(state.lensNamespace) || text(state.secretNamespace));
+    const name = state.hfTokenExternal ? text(state.secretName) : LENS_HF_SECRET_NAME;
     return Boolean(
         namespace
-        && text(state.secretName)
+        && name
         && (text(state.hfToken) || state.hfTokenSaved || state.hfTokenExternal),
     );
 }
@@ -979,7 +1012,9 @@ export function planConfigFromWizardState(state = {}) {
     // An external pre-existing HF Secret is the exception: it is not installed
     // by Lens and keeps its explicit namespace/name.
     const hfTokenExternal = Boolean(state.hfTokenExternal);
-    const secretName = text(state.secretName);
+    // Lens always creates its own Secret under the fixed namespace-stable name;
+    // only an externally managed Secret keeps the user-chosen name.
+    const secretName = hfTokenExternal ? text(state.secretName) : LENS_HF_SECRET_NAME;
     const secretNamespace = hfTokenExternal ? (text(state.secretNamespace) || lensNamespace) : lensNamespace;
     const secretNamespaceMode = hfTokenExternal ? 'existing' : 'create';
     const storageNamespace = lensNamespace;
@@ -1255,7 +1290,7 @@ export function shouldShowSetupProgress({
     if (finishing || finished || Boolean(executionFailedKey)) return true;
     const activeLedger = operationLedgerForRun(operationLedger, { hasToken: Boolean(hasExecutionToken) });
     return Object.values(activeLedger).some(
-        (state) => state === 'user_done' || state === 'lens_done' || state === 'failed',
+        (state) => state === 'user_done' || state === 'lens_done' || state === 'lens_warning' || state === 'failed',
     );
 }
 

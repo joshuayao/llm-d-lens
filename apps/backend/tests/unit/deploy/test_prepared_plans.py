@@ -971,6 +971,48 @@ async def test_prepared_plan_storage_resources_empty_when_namespace_matches_alig
 
 
 @pytest.mark.asyncio
+async def test_prepared_plan_storage_resources_use_adopted_volume_names(monkeypatch):
+    """The bootstrap/prepared storage must use the adopted volume's recorded
+    names, matching what the Deploy mount resolver looks up."""
+    from unittest.mock import AsyncMock
+
+    from llm_d_lens.deploy import prepared_plans
+    from llm_d_lens.storage import service as storage_service
+    from llm_d_lens.storage.contracts import LocalDiskSpec, StorageVolume, StorageVolumeKind, StorageVolumeStatus
+
+    volume = StorageVolume(
+        id="storage-562d1887",
+        clusterId="cluster-1",
+        name="adopted-cache",
+        kind=StorageVolumeKind.LOCAL_DISK,
+        status=StorageVolumeStatus.READY,
+        capacity="100Gi",
+        readOnly=False,
+        localDisk=LocalDiskSpec(hostPath="/data/models", namespace="lens-edit"),
+        pvcName="prism-storage-storage-955fe625",
+        pvName="prism-storage-storage-955fe625",
+    )
+    monkeypatch.setattr(storage_service, "get_ready_volume", AsyncMock(return_value=volume))
+
+    documents = await prepared_plans.storage_resources(
+        {
+            "namespace": "lens-deploy-01",
+            "runtime": {"storageVolumeId": volume.id},
+            "provenance": {"cluster_server_id": "cluster-1"},
+        }
+    )
+
+    pv, pvc = documents
+    assert pvc["metadata"]["name"] == "prism-storage-storage-955fe625"
+    assert pv["metadata"]["name"] == "prism-storage-storage-955fe625-mnt-lens-deploy-01"
+    assert pv["spec"]["claimRef"] == {
+        "namespace": "lens-deploy-01",
+        "name": "prism-storage-storage-955fe625",
+    }
+    assert pvc["spec"]["volumeName"] == pv["metadata"]["name"]
+
+
+@pytest.mark.asyncio
 async def test_prepare_honors_verified_and_bootstrapped_target_namespace_and_rejects_conflicts(monkeypatch, tmp_path):
     from types import SimpleNamespace
     from unittest.mock import AsyncMock, Mock

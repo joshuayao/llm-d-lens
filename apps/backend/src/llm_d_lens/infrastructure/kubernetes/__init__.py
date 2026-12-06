@@ -1690,7 +1690,7 @@ def render_helm_pending_recovery_function() -> list[str]:
             '        if [[ -n "$hook_job" && ${#hook_job} -le 253 '
             '&& "$hook_job" =~ ^[a-z0-9]([-a-z0-9.]*[a-z0-9])?$ ]]; then'
         ),
-        '          kubectl delete job --namespace "$ns" --ignore-not-found -- "$hook_job" || true',
+        '          kubectl delete "job/$hook_job" --namespace "$ns" --ignore-not-found || true',
         "        fi",
         f"      done < <(printf '%s\\n' \"$hook_jobs_raw\" | awk -F'\\t' -v rel=\"$release\" '{jobs_awk}' || true)",
         "    fi",

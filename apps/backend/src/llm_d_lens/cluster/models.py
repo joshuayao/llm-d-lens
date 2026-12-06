@@ -261,6 +261,8 @@ class ClusterDeletionPreviewResponse(StrictModel):
     crds: list[str] = Field(default_factory=list)
     crds_not_deleted: list[ClusterDeletionCrdNotDeleted] = Field(default_factory=list, alias="crdsNotDeleted")
     operations: list[ClusterDeletionOperation] = Field(default_factory=list)
+    direct_operations: list[str] = Field(default_factory=list, alias="directOperations")
+    best_effort_operations: list[str] = Field(default_factory=list, alias="bestEffortOperations")
     not_deleted: list[ClusterDeletionNotDeleted] = Field(default_factory=list, alias="notDeleted")
     model_services: list[ClusterDeletionModelService] = Field(default_factory=list, alias="modelServices")
     warnings: list[ClusterDeletionWarning] = Field(default_factory=list)

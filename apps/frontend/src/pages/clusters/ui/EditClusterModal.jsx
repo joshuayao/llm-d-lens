@@ -13,6 +13,7 @@ import { Badge, Button, Input, Label, Modal, Textarea } from '../../../shared/ui
 import { useHardwareProfiles } from '../../../shared/lib/useHardwareProfiles';
 import { getHardwareProfiles } from './ClusterMonitoringStack/hardwareProfilesBackend';
 import { validateContainerImageRef } from './clusterPlan';
+import { LENS_HF_SECRET_NAME } from './clusterWizardState';
 
 function request(path, options = {}) {
     return requestJson(path, { headers: { 'Content-Type': 'application/json' }, ...options });
@@ -92,6 +93,9 @@ export function EditClusterModal({ cluster, onClose, onSaved }) {
     // the cluster, so an empty field means "leave the existing secret alone".
     const [hfTokenNamespace, setHfTokenNamespace] = useState('');
     const [hfTokenName, setHfTokenName] = useState('');
+    // Whether the cluster's plan points at an externally managed Secret. Lens
+    // fixes the name only when it creates the Secret itself.
+    const [hfTokenExternal, setHfTokenExternal] = useState(false);
     const [hfToken, setHfToken] = useState('');
     const [hfTokenSaved, setHfTokenSaved] = useState(false);
     const [portError, setPortError] = useState('');
@@ -125,9 +129,27 @@ export function EditClusterModal({ cluster, onClose, onSaved }) {
         // the wizard's step-5 defaults so a cluster created before this field
         // existed (or one whose secret was never created) can get one here.
         setHfTokenNamespace(cluster.hfTokenSecret?.namespace || `llm-d-bench-storage-${cluster.id}`);
-        setHfTokenName(cluster.hfTokenSecret?.name || `hf-token-${crypto.randomUUID().slice(0, 8)}`);
+        setHfTokenName(cluster.hfTokenSecret?.name || LENS_HF_SECRET_NAME);
+        setHfTokenExternal(false);
         setHfToken('');
         setHfTokenSaved(false);
+    }, [cluster]);
+
+    useEffect(() => {
+        if (!cluster) return undefined;
+        let alive = true;
+        // The Secret name is fixed only when Lens creates the Secret. Read the
+        // stored plan to tell that apart from an externally managed Secret.
+        request(`/api/cluster/clusters/${encodeURIComponent(cluster.id)}/plan`)
+            .then((payload) => {
+                if (!alive) return;
+                const source = payload?.plan?.hfTokenSecret?.tokenSource;
+                setHfTokenExternal(typeof source === 'string' && source.startsWith('existing-secret:'));
+            })
+            .catch(() => {
+                if (alive) setHfTokenExternal(false);
+            });
+        return () => { alive = false; };
     }, [cluster]);
 
     useEffect(() => {
@@ -158,8 +180,10 @@ export function EditClusterModal({ cluster, onClose, onSaved }) {
     const proxyValid = proxyMode === 'auto' || Boolean(httpProxy.trim() || httpsProxy.trim() || noProxy.trim());
     const nameValid = Boolean(trimmedName);
     // An empty token means "keep the current secret"; once one is typed the
-    // target coordinates have to be complete.
-    const hfTokenValid = !hfToken.trim() || Boolean(hfTokenNamespace.trim() && hfTokenName.trim());
+    // target coordinates have to be complete. A Lens-created Secret keeps the
+    // fixed namespace-stable name.
+    const effectiveHfTokenName = hfTokenExternal ? hfTokenName.trim() : LENS_HF_SECRET_NAME;
+    const hfTokenValid = !hfToken.trim() || Boolean(hfTokenNamespace.trim() && effectiveHfTokenName);
     const prometheusUrlError = monitoringMode === 'existing'
         ? validateMonitoringUrl(prometheusUrl, 'Prometheus URL', { required: true })
         : '';
@@ -245,7 +269,7 @@ export function EditClusterModal({ cluster, onClose, onSaved }) {
                     method: 'PUT',
                     body: JSON.stringify({
                         namespace: hfTokenNamespace.trim(),
-                        name: hfTokenName.trim(),
+                        name: effectiveHfTokenName,
                         token: hfToken.trim(),
                     }),
                 });
@@ -402,7 +426,19 @@ export function EditClusterModal({ cluster, onClose, onSaved }) {
                         </div>
                         <div className="space-y-1.5">
                             <Label htmlFor="edit-hf-secret-name">Secret name</Label>
-                            <Input id="edit-hf-secret-name" value={hfTokenName} onChange={(event) => setHfTokenName(event.target.value)} placeholder="hf-token-xxxxxxxx" disabled={busy} />
+                            <Input
+                                id="edit-hf-secret-name"
+                                value={effectiveHfTokenName}
+                                onChange={(event) => setHfTokenName(event.target.value)}
+                                placeholder="hf-token-xxxxxxxx"
+                                disabled={busy || !hfTokenExternal}
+                                readOnly={!hfTokenExternal}
+                            />
+                            {!hfTokenExternal && (
+                                <p className="text-xs text-slate-500">
+                                    Fixed per Lens namespace so a reused namespace needs no administrator.
+                                </p>
+                            )}
                         </div>
                         <div className="space-y-1.5 sm:col-span-2">
                             <Label htmlFor="edit-hf-token">New token</Label>
@@ -410,7 +446,7 @@ export function EditClusterModal({ cluster, onClose, onSaved }) {
                         </div>
                     </div>
                     {!hfTokenValid && <p role="alert" className="text-xs text-rose-300">A namespace and secret name are required to save a new token.</p>}
-                    {hfTokenSaved && <p className="text-xs text-emerald-300">Token updated in {hfTokenNamespace}/{hfTokenName}</p>}
+                    {hfTokenSaved && <p className="text-xs text-emerald-300">Token updated in {hfTokenNamespace}/{effectiveHfTokenName}</p>}
                     {!cluster.hfTokenSecret && !hfTokenSaved && <p className="text-xs text-amber-300">This cluster has no HF_TOKEN secret yet. Enter a token to create one.</p>}
                 </div>
                 <div className="space-y-2">

@@ -262,6 +262,7 @@ def prepare_runtime_class_manifest(
 
     from llm_d_lens.deploy.providers.shared_memory import _model_container, _pod_specs
     from llm_d_lens.deploy.providers.target_node import configured_target_node
+    from llm_d_lens.infrastructure import yaml_dumps_all  # noqa: PLC0415
 
     validate_runtime_class_policy(policy)
     classes = capabilities.get("items", [])
@@ -355,7 +356,7 @@ def prepare_runtime_class_manifest(
 
     for document in documents:
         visit(document)
-    return (yaml.safe_dump_all(documents, sort_keys=False) if changed else manifest), report
+    return (yaml_dumps_all(documents, sort_keys=False) if changed else manifest), report
 
 
 def apply_runtime_class(

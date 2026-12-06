@@ -126,13 +126,13 @@ test('cache deletion retries failures and only closes after confirmed deletion',
     }
 });
 
-test('storage with cache records requires the file choice before deleting', async () => {
+test('storage volume deletion uses the checkbox choices in one step', async () => {
     for (const count of [0, 2]) {
         const calls = [];
-        const view = capture(DeleteStorageVolumeModal, { volume: { id: 'volume', kind: 'nfs', modelCacheCount: count }, onDelete: keep => calls.push(keep) });
-        assert.equal(view.props.confirmLabel, count ? 'Continue' : 'Delete storage volume');
+        const view = capture(DeleteStorageVolumeModal, { volume: { id: 'volume', kind: 'nfs', modelCacheCount: count }, onDelete: options => calls.push(options) });
+        assert.equal(view.props.confirmLabel, 'Delete volume');
         await view.props.onSubmit({ preventDefault() {} });
-        assert.deepEqual(calls, count ? [] : [false]);
+        assert.deepEqual(calls, [{ keepModelFiles: true, keepKubernetesObjects: false }]);
     }
 });
 
@@ -146,4 +146,24 @@ test('deployment deletion retains main cluster-name display with raw-ID fallback
         assert.equal((html.match(/Execution ID/g) || []).length, 1);
         assert.doesNotMatch(html, /<form/);
     }
+});
+
+test('storage volume delete keeps the confirm step short', () => {
+    const view = capture(DeleteStorageVolumeModal, {
+        volume: {
+            id: 'volume',
+            name: 'cache',
+            kind: 'nfs',
+            nfs: { server: 'nfs.example.com', path: '/export/cache' },
+            modelCacheCount: 2,
+        },
+        onDelete: () => {},
+    });
+    const html = renderToStaticMarkup(<div>{view.props.children}</div>);
+    assert.match(html, /Removes this volume from Lens\. 2 model cache record\(s\) will be removed\./);
+    assert.match(html, /Keep model files/);
+    assert.match(html, /Keep PV and PVC/);
+    assert.match(html, /Re-register later without an administrator\. Model files are kept\./);
+    assert.match(html, /nfs\.example\.com:\/export\/cache/);
+    assert.doesNotMatch(html, /Before|After delete|Namespace|Type/);
 });

@@ -614,25 +614,17 @@ class _StorageOperatorGrant:
 
 
 STORAGE_OPERATOR_ROLE_NAME = "lens-storage-operator"
-_STORAGE_ROLE_SUFFIX_RE = re.compile(r"[^a-z0-9-]+")
 
 
 def storage_operator_role_name(cluster_id: str | None) -> str:
-    """Per-cluster Role/RoleBinding name for storage and model-cache permissions.
+    """Namespace-level Role/RoleBinding name for storage and model-cache permissions.
 
-    A shared namespace may host volumes from several Lens clusters; a shared
-    ``lens-storage-operator`` Role made one cluster's volume deletion revoke
-    another cluster's permissions. The suffix keeps each cluster's Role (and
-    therefore its cleanup) independent.
+    A lens namespace (or a kept storage namespace) is reused by later Lens
+    clusters; the grant follows the namespace rather than the cluster so the
+    same identity keeps working without a new administrator grant.
     """
-    raw = str(cluster_id or "").strip().lower()
-    if not raw:
-        return STORAGE_OPERATOR_ROLE_NAME
-    cleaned = _STORAGE_ROLE_SUFFIX_RE.sub("-", raw).strip("-")
-    suffix = cleaned[:8].strip("-")
-    if not suffix:
-        suffix = hashlib.sha256(raw.encode("utf-8")).hexdigest()[:8]
-    return f"{STORAGE_OPERATOR_ROLE_NAME}-{suffix}"
+    del cluster_id
+    return STORAGE_OPERATOR_ROLE_NAME
 
 
 #: The fixed Secret model-cache Jobs materialize in their own namespace. Keep
@@ -1147,7 +1139,7 @@ def namespace_operator_role_binding_manifest(
     return _role_binding_manifest(namespace, identity, role_name=role_name)
 
 
-async def check_namespace_operator_permissions(
+async def namespace_operator_missing_permissions(
     cluster_id: str,
     namespace: str,
     checks: Sequence[CheckRule],
@@ -1155,14 +1147,14 @@ async def check_namespace_operator_permissions(
     kubeconfig_path: str | None = None,
     runner: Any | None = None,
     timeout_seconds: float = 10.0,
-) -> bool:
-    """Return ``True`` iff every supplied namespaced check passes in ``namespace``."""
+) -> list[dict[str, Any]]:
+    """Return the namespaced checks the edit identity does not pass in ``namespace``."""
     _validate_egress(cluster_id, kubeconfig_path=kubeconfig_path, runner=runner)
     if not _is_valid_dns1123_label(namespace):
-        return False
+        return [{"reason": "invalid namespace"}]
     keys = [_resource_key(rule, namespace) for rule in checks if rule.scope == "namespace"]
     if not keys:
-        return True
+        return []
     try:
         active_runner = runner if runner is not None else _default_runner(cluster_id)
         answers = await _run_checks(
@@ -1175,7 +1167,27 @@ async def check_namespace_operator_permissions(
         raise
     except Exception as exc:
         raise CapabilityCheckUnavailable(f"Namespace operator permission check failed: {exc}") from exc
-    return all(answers.get(key) is True for key in keys)
+    return [_missing_rule(key) for key in keys if answers.get(key) is not True]
+
+
+async def check_namespace_operator_permissions(
+    cluster_id: str,
+    namespace: str,
+    checks: Sequence[CheckRule],
+    *,
+    kubeconfig_path: str | None = None,
+    runner: Any | None = None,
+    timeout_seconds: float = 10.0,
+) -> bool:
+    """Return ``True`` iff every supplied namespaced check passes in ``namespace``."""
+    return not await namespace_operator_missing_permissions(
+        cluster_id,
+        namespace,
+        checks,
+        kubeconfig_path=kubeconfig_path,
+        runner=runner,
+        timeout_seconds=timeout_seconds,
+    )
 
 
 class OperationReport(BaseModel):
@@ -1375,6 +1387,32 @@ def _parse_marker_host(raw: Any) -> str | None:
     return extract_url_host(raw)
 
 
+_MARKER_OPERATION_STATES = frozenset({"done", "skipped-existing", "failed"})
+
+
+def _marker_operation_states(data: Mapping[str, Any]) -> dict[str, dict[str, str]]:
+    """Per-operation progress written by the administrator script (``op.<id>.state``)."""
+
+    states: dict[str, dict[str, str]] = {}
+    prefix = "op."
+    for key, value in data.items():
+        if not isinstance(key, str) or not key.startswith(prefix) or not key.endswith(".state"):
+            continue
+        operation_id = key[len(prefix) : -len(".state")]
+        state = str(value or "").strip()
+        if not operation_id or state not in _MARKER_OPERATION_STATES:
+            continue
+        entry: dict[str, str] = {"state": state}
+        at = str(data.get(f"{prefix}{operation_id}.at") or "").strip()
+        detail = str(data.get(f"{prefix}{operation_id}.detail") or "").strip()
+        if at:
+            entry["at"] = at
+        if detail:
+            entry["detail"] = detail
+        states[operation_id] = entry
+    return states
+
+
 async def _read_marker(
     *,
     runner: Any,
@@ -1417,6 +1455,7 @@ async def _read_marker(
     marker_plan_hash = str(data.get("planHash") or "")
     marker_status = str(data.get("status") or "")
     operations = [item for item in str(data.get("operations") or "").split(",") if item]
+    operation_states = _marker_operation_states(data)
     complete_operations = all(operation_id in operations for operation_id in required_operation_ids)
     plan_hash_matches = bool(plan_hash) and marker_plan_hash == plan_hash
     verified = plan_hash_matches and marker_status == "complete" and complete_operations
@@ -1426,7 +1465,7 @@ async def _read_marker(
         # A marker that omits a current admin operation is not complete for
         # this plan, even though the ConfigMap says so.
         status = "partial"
-    elif marker_status in {"complete", "partial"}:
+    elif marker_status in {"complete", "partial", "failed", "in-progress"}:
         status = marker_status
     else:
         status = "missing"
@@ -1456,6 +1495,8 @@ async def _read_marker(
         "verified": verified,
         "operations": operations,
     }
+    if operation_states:
+        marker["operationStates"] = operation_states
     if monitoring_marker:
         marker["monitoring"] = monitoring_marker
     if gateway_port is not None:
@@ -1464,11 +1505,31 @@ async def _read_marker(
         marker["gatewayNodeAddress"] = gateway_node_address
     from .component_detection import (  # noqa: PLC0415
         merge_created_crds,
+        merge_handoff_plan_hash,
         merge_namespace_ownership,
         read_marker_components,
         read_marker_created_crds,
         read_marker_namespaces,
     )
+
+    if marker_plan_hash:
+        # Remember every plan hash whose marker this cluster read, so cluster
+        # deletion can remove markers left by older plans too. A stale marker
+        # still belongs to this cluster and is safe to clean up.
+        try:
+            from llm_d_lens.db.dao.cluster import ClusterDao  # noqa: PLC0415
+
+            dao = ClusterDao()
+            stored_hashes = dao.get_component_detections(cluster_id) or {}
+            known = stored_hashes.get("handoffPlanHashes")
+            known_values = {str(item) for item in known} if isinstance(known, (list, tuple, set)) else set()
+            if marker_plan_hash not in known_values:
+                dao.mutate_component_detections(
+                    cluster_id,
+                    lambda stored: merge_handoff_plan_hash(stored, marker_plan_hash),
+                )
+        except Exception:  # noqa: BLE001 - recording a cleanup hint must not fail the status read
+            logger.warning("Could not record handoff plan hash %s for %s", marker_plan_hash, cluster_id, exc_info=True)
 
     components = read_marker_components(data)
     created_crds = read_marker_created_crds(data)

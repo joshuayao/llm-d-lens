@@ -146,9 +146,9 @@ def render_image_puller_daemonset(images: list[str], *, namespace: str, name: st
             },
         },
     }
-    import yaml
+    from llm_d_lens.infrastructure import yaml_dumps  # noqa: PLC0415
 
-    return yaml.safe_dump(manifest, sort_keys=False)
+    return yaml_dumps(manifest, sort_keys=False)
 
 
 def _images_from_stored_plan(cluster_id: str) -> list[str]:

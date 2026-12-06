@@ -34,6 +34,7 @@ from llm_d_lens.deploy.contracts import (
 )
 from llm_d_lens.deploy.data_plane import deployment_uses_shared_gateway
 from llm_d_lens.deploy.usage import DeploymentInUseError, active_usage_reason
+from llm_d_lens.infrastructure import yaml_dumps_all
 from llm_d_lens.infrastructure.kubernetes import run_kubectl
 
 _store: Any = None
@@ -798,7 +799,7 @@ def _redact_manifest_secrets(manifest: str) -> str | None:
         redacted = _redact_secret_values(document) or redacted
     if not redacted:
         return manifest
-    return yaml.safe_dump_all([document for document in documents if document is not None], sort_keys=False)
+    return yaml_dumps_all([document for document in documents if document is not None], sort_keys=False)
 
 
 def _redact_secret_values(document: Any) -> bool:

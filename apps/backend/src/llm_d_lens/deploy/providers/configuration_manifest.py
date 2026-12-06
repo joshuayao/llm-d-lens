@@ -46,6 +46,7 @@ from llm_d_lens.deploy.providers.shared_memory import (
     prepare_shared_memory,
 )
 from llm_d_lens.deploy.providers.target_node import apply_placement, configured_target_node, write_pinned_manifest
+from llm_d_lens.infrastructure import yaml_dumps, yaml_dumps_all
 from llm_d_lens.infrastructure.artifacts.manifests import (
     DEPLOYMENT_MANIFEST_DIR,
     text_checksum,
@@ -335,7 +336,7 @@ def prepare_graceful_shutdown_manifest(manifest: str) -> tuple[str, dict[str, An
     }
     if not entries:
         return manifest, report
-    return yaml.safe_dump_all(documents, sort_keys=False), report
+    return yaml_dumps_all(documents, sort_keys=False), report
 
 
 def prepare_single_slice_disaggregated_set_manifest(manifest: str) -> tuple[str, dict[str, Any]]:
@@ -773,7 +774,7 @@ class ConfigurationManifestAdapter:
                 )
                 changed = True
             if changed:
-                rendered = yaml.safe_dump_all(documents, sort_keys=False)
+                rendered = yaml_dumps_all(documents, sort_keys=False)
                 checksum = text_checksum(rendered)
                 if reference.is_dir():
                     path.write_text(rendered)
@@ -990,7 +991,7 @@ class ConfigurationManifestAdapter:
             )
 
             namespace_path = Path(artifact.manifest_ref).parent / "namespace.yaml"
-            namespace_path.write_text(yaml.safe_dump(prepared_namespace, sort_keys=False), encoding="utf-8")
+            namespace_path.write_text(yaml_dumps(prepared_namespace, sort_keys=False), encoding="utf-8")
             status, stdout, stderr = await self._runner(["kubectl", "create", "--filename", str(namespace_path)])
             if status != 0:
                 if is_unauthorized_output(stdout, stderr):
@@ -1661,7 +1662,7 @@ class SourceCompositionAdapter(ConfigurationManifestAdapter):
                     doc["roleRef"]["name"] = roles[doc["roleRef"]["name"]]
                     doc["subjects"][0]["namespace"] = namespace
             self.router_rbac(documents, namespace)
-            content = yaml.safe_dump_all(documents, sort_keys=False)
+            content = yaml_dumps_all(documents, sort_keys=False)
             checksum = text_checksum(content)
             directory = self._output_root / checksum.removeprefix("sha256:")
             directory.mkdir(parents=True, exist_ok=True)
@@ -1811,7 +1812,7 @@ class SourceCompositionAdapter(ConfigurationManifestAdapter):
                     doc["metadata"]["ownerReferences"] = [owner]
                     rbac_name = f"{doc['kind'].lower()}-{doc['metadata']['name']}.yaml"
                     path = Path(artifact.manifest_ref).with_name(rbac_name)
-                    path.write_text(yaml.safe_dump(doc), encoding="utf-8")
+                    path.write_text(yaml_dumps(doc), encoding="utf-8")
                     register_artifacts(
                         path.parent,
                         owner_type="deployment-manifest",
@@ -1833,7 +1834,7 @@ class SourceCompositionAdapter(ConfigurationManifestAdapter):
                             bootstrapped_via_admin = True
                             break
                         raise RuntimeError(redact_kubectl_error(stderr or stdout or f"Could not create {resource}"))
-            content = yaml.safe_dump_all([doc for doc in documents if doc not in rbac], sort_keys=False)
+            content = yaml_dumps_all([doc for doc in documents if doc not in rbac], sort_keys=False)
             checksum = text_checksum(content)
             directory = self._output_root / checksum.removeprefix("sha256:")
             directory.mkdir(parents=True, exist_ok=True)
@@ -1854,7 +1855,7 @@ class SourceCompositionAdapter(ConfigurationManifestAdapter):
             namespace = self._namespace(execution_context)
             path = Path(artifact.manifest_ref).with_name(f"{namespace}-namespace.yaml")
             path.write_text(
-                yaml.safe_dump(
+                yaml_dumps(
                     {
                         "apiVersion": "v1",
                         "kind": "Namespace",

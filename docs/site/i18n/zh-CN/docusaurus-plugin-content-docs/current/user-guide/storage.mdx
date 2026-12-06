@@ -25,7 +25,7 @@ PersistentVolumeClaim 所需的**编排平台管理员**权限，Lens 会提供
 已拥有 PVC 和 Job 权限时，该脚本为仅 PV（PV-only）模式，仅创建集群级 PersistentVolume；
 点击 **Re-check（重新检查）** 后，Lens 会在该命名空间中创建 PVC、验证绑定，并自动扫描已有模型。
 否则（包括默认的集群 Lens 命名空间），完整配置脚本还会为非管理员用户
-自动创建该命名空间的 `Role` 和 `RoleBinding`（`lens-storage-operator-<cluster8>`），使您的 kubeconfig
+自动创建该命名空间的 `Role` 和 `RoleBinding`（`lens-storage-operator`），使您的 kubeconfig
 能够在其中管理 PVC 和模型缓存 Job。请让您的**编排平台管理员**在集群上运行完整配置脚本，
 然后点击 **Re-check（重新检查）** 以验证存储卷已就绪并将其注册到 Lens 中。
 
@@ -75,7 +75,8 @@ PersistentVolumeClaim 所需的**编排平台管理员**权限，Lens 会提供
 3. 如果该存储卷包含模型缓存条目，点击**继续**。
 4. 在后续的**删除存储卷**步骤中，如果想保留 NFS 或 hostPath 上的
    文件，选择**保留模型文件**；如果想让 Lens 先删除这些文件，
-   选择**删除模型文件**。
+   选择**删除模型文件**。选择**保留 PV 和 PVC** 可保留 Kubernetes 对象以便之后重新注册；
+   保留对象也会保留模型文件。
 5. 如果该存储卷没有模型缓存条目，直接点击**删除存储卷**。
 
 如果您的集群 kubeconfig 缺少删除 PersistentVolume 或 PersistentVolumeClaim
@@ -85,6 +86,10 @@ PersistentVolumeClaim 所需的**编排平台管理员**权限，Lens 会提供
 然后点击 **Re-check & Delete（重新检查并删除）**，由 Lens 在该命名空间中清理模型文件（如已请求）和 PVC 并移除记录。
 删除存储卷会移除所有部署池命名空间中带有该卷 ID 标签的 satellite PVC 和 PV；池命名空间本身永远不会被删除。
 如果 Prometheus 不可用导致无法自动确认删除，您可以在运行脚本后使用手动确认回退选项。
+
+使用**保留 PV 和 PVC**删除的卷会留下带 Lens 标签的 Kubernetes 对象，之后注册时可被采用：
+Lens 匹配源路径/服务器、容量、访问模式和命名空间，把保留的 PV/PVC 重新标记为新卷 ID，
+然后扫描模型。若匹配多个保留对象对，注册会停止而不是任选一个。
 
 ## 模型缓存
 
@@ -98,6 +103,6 @@ PersistentVolumeClaim 所需的**编排平台管理员**权限，Lens 会提供
 自己被绑定的集群上的存储卷，而管理员可以管理所有集群上的存储卷。
 
 在仅提供命名空间作用域 kubeconfig 的集群上，扫描存储卷中的已有模型需要该卷 PVC 命名空间内的
-`batch/jobs` 和 `core/pods` 权限；当**编排平台管理员**配置脚本引导创建了 `lens-storage-operator-<cluster8>`
+`batch/jobs` 和 `core/pods` 权限；当**编排平台管理员**配置脚本引导创建了 `lens-storage-operator`
 （或您使用了 kubeconfig 已具备 PVC 和 Job 权限的已有命名空间）后，自动和手动模型扫描即可运行，无需**编排平台管理员**再次介入。
 若缺少这些权限，自动模型扫描将被跳过，手动发起的模型扫描请求会返回 `403 Forbidden`。

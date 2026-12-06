@@ -824,8 +824,8 @@ exit 0
     proc_hook = subprocess.run(["bash", "-s"], input=hook_script, text=True, env=env_hooks, capture_output=True)
     assert proc_hook.returncode == 0, proc_hook.stderr
     logged = calls_log.read_text(encoding="utf-8")
-    assert "kubectl delete job --namespace obs-mon --ignore-not-found -- llmd-admission-create" in logged
-    assert "kubectl delete job --namespace obs-mon --ignore-not-found -- llmd-unlabeled-hook" in logged
+    assert "kubectl delete job/llmd-admission-create --namespace obs-mon --ignore-not-found" in logged
+    assert "kubectl delete job/llmd-unlabeled-hook --namespace obs-mon --ignore-not-found" in logged
     assert "llmd-adapter-hook" not in logged
     assert "llmd-done" not in logged
     assert "llmd-no-hook" not in logged

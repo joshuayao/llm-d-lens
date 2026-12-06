@@ -6,6 +6,7 @@ from pathlib import Path
 import yaml
 
 from llm_d_lens.core.hashing import stable_hash
+from llm_d_lens.infrastructure import yaml_dumps_all
 from llm_d_lens.infrastructure.artifacts.manifests import text_checksum
 
 MOUNT = "/opt/prism-kv-trace"
@@ -96,7 +97,7 @@ def instrument_manifest(artifact, output_root: Path):
                 "data": data,
             },
         )
-    content = yaml.safe_dump_all(documents, sort_keys=False)
+    content = yaml_dumps_all(documents, sort_keys=False)
     checksum = text_checksum(content)
     path = output_root / checksum.removeprefix("sha256:") / "manifest.yaml"
     path.parent.mkdir(parents=True, exist_ok=True)

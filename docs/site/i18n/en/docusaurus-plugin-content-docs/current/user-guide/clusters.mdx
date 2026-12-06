@@ -52,8 +52,8 @@ exporters, the monitoring stack, the HF token Secret, storage PVCs and
 model-cache Jobs, and the image pre-pull DaemonSet. New storage volumes without
 an explicit namespace default to this namespace. For Non-Admin users, the
 Orchestration administrator bootstrap script creates per-cluster
-`Role` and `RoleBinding` objects (`lens-storage-operator-<cluster8>` for storage,
-plus the `lens-namespace-operator-<cluster8>` permissions) so the kubeconfig can
+`Role` and `RoleBinding` objects (`lens-storage-operator` for storage,
+plus the `lens-namespace-operator` permissions) so the kubeconfig can
 manage them without manual RBAC setup.
 
 The Lens namespace must be a DNS-1123 label of at most 63 characters. It cannot
@@ -108,7 +108,7 @@ Also inside the **llm-d stack** step, **Monitoring** is mandatory:
   cluster deletion even when both Prometheus and Grafana are reused.
 - If your kubeconfig cannot operate the reused monitoring stack, Preflight adds
   the **Grant monitoring permissions** step (`monitoring.rbac`). Its per-cluster
-  `lens-monitoring-operator-<cluster8>` Role grants only `pods` get/list,
+  `lens-monitoring-operator-<sha256(lens namespace)[:8]>` Role grants only `pods` get/list,
   `pods/portforward` create, and `services` get/list; it does not grant
   ConfigMaps or Secrets. A ClusterIP Prometheus is queried through a Lens-managed
   port-forward to the detected Service, so the Service itself is not changed.
@@ -120,9 +120,9 @@ Also inside the **llm-d stack** step, **Monitoring** is mandatory:
   Dashboards go to the Lens namespace unless the Grafana sidecar provably watches
   only other namespaces, in which case Lens writes only its own named dashboard
   ConfigMaps there. For accelerator metrics, Lens ensures the reused Prometheus
-  scrapes a Lens-owned `lens-<provider>-exporter-monitor-<cluster8>`
-  ServiceMonitor with the Prometheus selector labels and the profile's node
-  relabeling. To let Lens detect a reused Prometheus directly, your identity
+  scrapes a Lens-owned `lens-<provider>-exporter-monitor` ServiceMonitor
+  (`-<sha8>` when it lives in a shared monitoring namespace) with the Prometheus
+  selector labels and the profile's node relabeling. To let Lens detect a reused Prometheus directly, your identity
   needs `monitoring.coreos.com` `prometheuses` get/list in its namespace; the
   built-in Kubernetes `edit` role does not include that.
 - When a stack is absent, Lens installs the managed `kube-prometheus-stack`
@@ -220,20 +220,24 @@ health without manual port entry, and acquires the execution token once
 complete. The user operations stay disabled until that verification succeeds.
 If the marker is missing, partial, stale, or unreadable, Lens explains which
 orchestration administrator operations remain and does not start the user run.
+The administrator script records each step's state, time, and detail
+(`op.<id>.state`/`.at`/`.detail`) plus an overall `in-progress`, `complete`, or
+`failed` state. **Re-check** shows that per-step progress, so you can see which
+step is running or failed; re-running the idempotent script is safe.
 
 When a user-owned Secret in the Lens namespace is reclassified as awaiting the
 administrator and there are no other administrator operations (for example a
 re-registered cluster reusing an existing namespace where the new
 `hf-token-<cluster>` Secret needs access), Lens adds the administrator step
 **Grant Lens namespace permissions** (`lens-namespace.rbac`). Its script can
-contain only the `lens-namespace-operator-<cluster8>` Role/RoleBinding and the
+contain only the `lens-namespace-operator` Role/RoleBinding and the
 completion marker. Until that script runs, the Secret appears under your operations as
 waiting for the administrator (`awaitingAdmin`), not as a blocker. If a marker verifies but the
 grant is still missing, Lens blocks the operation and asks you to regenerate and
 re-run the latest script.
 
 The marker is read with your edit identity. A name-scoped
-`lens-namespace-operator-<cluster8>` rule grants `get` on exactly the current
+`lens-namespace-operator` rule grants `get` on exactly the current
 `lens-admin-handoff-<plan hash>` ConfigMap when the marker lives in the Lens
 namespace. Otherwise Lens creates a per-cluster `lens-marker-reader-<cluster>`
 Role in the marker namespace; cluster deletion uses
@@ -267,8 +271,10 @@ A **403** means Kubernetes rejected the operation despite the preflight. Lens
 refreshes the split and moves that operation into the orchestration administrator handoff while
 keeping completed user operations. A **409** with code
 `operation_dependency_missing` means an earlier prerequisite operation is not
-satisfied yet; the message names the missing dependencies. A **401** means the
-kubeconfig is invalid or expired. A **504** means the operation applied but did
+satisfied yet; the message names the missing dependencies. `operation_not_required`
+means detection or the administrator record already made this operation
+unnecessary; the wizard refreshes the operation list instead of retrying. A
+**401** means the kubeconfig is invalid or expired. A **504** means the operation applied but did
 not become ready; retry after the cluster resources settle. Other errors identify
 the operation that failed and keep completed work.
 
@@ -279,7 +285,9 @@ operation is user-done, administrator-done, or Lens-done, and finalizes the
 cluster in one step. The cluster then leaves draft state. If a Lens operation
 fails—including a **403** permission denial, which also refreshes the
 permission check—the execution token is kept so you can fix access and retry
-Complete.
+Complete. Completion can run in the background while the wizard shows each Lens
+step's progress; a dashboard apply failure is shown as a warning and does not
+fail the whole completion.
 
 ### Upgrade from the pre-M5 step flow
 
@@ -318,7 +326,10 @@ Component versions are supplied by the Lens release and are not editable here.
 
 **HF_TOKEN secret** holds the Hugging Face token this cluster uses to pull gated
 models. Lens stores only the Secret's namespace and name; the token value lives
-on the cluster and is never shown again.
+on the cluster and is never shown again. When Lens creates the Secret its name is
+fixed to `lens-hf-token` in the Lens namespace, so the wizard and **Edit cluster**
+show the name read-only; the plan API rejects another name with
+`422 invalid_hf_secret_name`. An existing-secret source keeps your Secret name.
 
 1. Leave **New token** empty to keep the current token. Type a token only when
    you want to replace it.
@@ -447,6 +458,24 @@ instead of duplicated. A reused Gateway must have the expected GatewayClass and
 be both `Accepted` and `Programmed`; a wrong class or an unready Gateway is
 reapplied rather than adopted.
 
+A previous administrator verification can be reused. Lens reads the
+`lens-admin-verification` record in the Lens namespace when live detection cannot
+see a component, and accepts an entry only when its component, namespace, and
+required/detected version still match the current plan. The Review marks it
+**Reused admin verification**. Lens writes that record itself when a fully
+privileged identity verifies every component, and the administrator script merges
+its results into the same record rather than replacing it. The record can stand
+in only for namespace-stable or cluster-wide installs; per-cluster operations
+such as Gateway manifests/authz/exposure, storage PV/PVC, Secrets, Jobs, image
+prepull, the pool, and monitoring verification/dashboards still need their own
+handling.
+
+Classification follows your actual permissions: sufficient rights produce zero
+administrator operations, and re-registering with the same identity into a kept
+namespace needs no administrator when the detected components match. Missing
+grants produce only the narrow synthetic operations (`lens-namespace.rbac`,
+`monitoring.rbac`, and so on).
+
 ## Delete a cluster registration
 
 1. Open the cluster's **Actions → Delete cluster**.
@@ -486,12 +515,13 @@ When option 2 deletes the Lens namespace, Lens first uninstalls the Helm release
 it installed there (they carry `lens.llm-d.ai/managed-by=lens`) and only
 releases it can prove Lens installed; a reused release without that label is
 left alone. CRD-only charts are never uninstalled by this step — CRDs are removed
-only by option 3. Lens also removes its per-cluster RBAC and cluster-scoped
-residue: `lens-namespace-operator-<cluster8>`,
-`lens-monitoring-operator-<cluster8>`, `lens-storage-operator-<cluster8>`,
+only by option 3. The namespace-level `lens-namespace-operator` and
+`lens-storage-operator` stay with the Lens namespace and disappear with it. Lens
+also removes its per-cluster RBAC and cluster-scoped residue:
+`lens-monitoring-operator-<sha256(lens namespace)[:8]>`,
 `lens-marker-reader-<cluster8>`, `lens-cleanup-marker-reader-<cluster8>`,
 `llm-d-prism-metrics-reader-<cluster8>` (the shared ClusterRole is kept), and
-`lens-<provider>-exporter-monitor-<cluster8>`. RBAC is removed last, after the
+`lens-<provider>-exporter-monitor`/`-<sha8>`. RBAC is removed last, after the
 resources it authorized. Record-only deletion performs this cleanup best-effort
 and lists any leftovers. Handoff and cleanup marker ConfigMaps are removed
 best-effort on every deletion path; if your kubeconfig cannot delete one, the

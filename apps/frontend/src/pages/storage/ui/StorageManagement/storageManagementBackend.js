@@ -53,8 +53,11 @@ export async function createStorageVolume(payload, execution) {
     return { body, token: executionToken(response) };
 }
 
-export async function deleteStorageVolume(volumeId, { keepModelFiles = false } = {}) {
-    const params = new URLSearchParams({ keep_model_files: String(!!keepModelFiles) });
+export async function deleteStorageVolume(volumeId, { keepModelFiles = false, keepKubernetesObjects = false } = {}) {
+    const params = new URLSearchParams({
+        keep_model_files: String(!!keepModelFiles),
+        keep_kubernetes_objects: String(!!keepKubernetesObjects),
+    });
     const payload = await requestJson(`/api/v1/storage/volumes/${encodeURIComponent(volumeId)}?${params.toString()}`, {
         method: 'DELETE',
     });
@@ -97,15 +100,23 @@ export function verifyStorageVolumeCreate(payload) {
     return postJson('/api/v1/storage/volumes/verify-create', payload);
 }
 
-export function preflightStorageVolumeDelete(volumeId, { keepModelFiles = false } = {}) {
+export function preflightStorageVolumeDelete(
+    volumeId,
+    { keepModelFiles = false, keepKubernetesObjects = false } = {},
+) {
     return postJson(`/api/v1/storage/volumes/${encodeURIComponent(volumeId)}/delete-preflight`, {
         keepModelFiles: Boolean(keepModelFiles),
+        keepKubernetesObjects: Boolean(keepKubernetesObjects),
     });
 }
 
-export function verifyStorageVolumeDelete(volumeId, { keepModelFiles = true, confirmCleanup = false } = {}) {
+export function verifyStorageVolumeDelete(
+    volumeId,
+    { keepModelFiles = true, keepKubernetesObjects = false, confirmCleanup = false } = {},
+) {
     return postJson(`/api/v1/storage/volumes/${encodeURIComponent(volumeId)}/verify-delete`, {
         keepModelFiles: Boolean(keepModelFiles),
+        keepKubernetesObjects: Boolean(keepKubernetesObjects),
         confirmCleanup: Boolean(confirmCleanup),
     });
 }

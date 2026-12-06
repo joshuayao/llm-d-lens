@@ -427,6 +427,7 @@ class ClusterDao(BaseDao):
             "user_done",
             "admin_done",
             "lens_done",
+            "lens_warning",
             "satisfied_detection",
             "failed_permission",
             "failed",
@@ -451,7 +452,16 @@ class ClusterDao(BaseDao):
         if not token or not statuses:
             return False
         if any(
-            status not in {"user_done", "admin_done", "lens_done", "satisfied_detection", "failed_permission", "failed"}
+            status
+            not in {
+                "user_done",
+                "admin_done",
+                "lens_done",
+                "lens_warning",
+                "satisfied_detection",
+                "failed_permission",
+                "failed",
+            }
             for status in statuses.values()
         ):
             return False

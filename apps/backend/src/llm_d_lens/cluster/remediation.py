@@ -28,6 +28,7 @@ from typing import Any
 import yaml
 
 from llm_d_lens.hardware.service import NFD_FEATURE_RULES_CRD
+from llm_d_lens.infrastructure import yaml_dumps, yaml_dumps_all
 from llm_d_lens.infrastructure.kubernetes import (
     extract_helm_upgrade_target,
     render_helm_pending_recovery_function,
@@ -63,6 +64,7 @@ __all__ = [
     "lens_namespace_operator_role_name",
     "marker_reader_role_name",
     "monitoring_operator_role_name",
+    "monitoring_operator_role_name_for_lens_namespace",
     "render_admin_cleanup_script",
     "render_admin_operations_script",
     "resolve_chart_crds",
@@ -294,7 +296,7 @@ def _yaml_documents(manifests: Iterable[Mapping[str, Any]], operation_id: str) -
         if not isinstance(document, Mapping):
             raise AdminScriptValidationError(f"admin operation {operation_id!r} has a non-object manifest")
         _validate_manifest(document, operation_id)
-    rendered = yaml.safe_dump_all(documents, sort_keys=False, default_flow_style=False)
+    rendered = yaml_dumps_all(documents, sort_keys=False, default_flow_style=False)
     if not rendered.strip():
         raise AdminScriptValidationError(f"admin operation {operation_id!r} rendered empty YAML")
     return rendered
@@ -830,7 +832,7 @@ def _render_gateway_programmed_wait(wait: OperationWait, operation: Operation) -
     _validate_selector(svc_selector, "gateway service selector")
     resource_doc, patch_dict = gateway_nodeport_fallback_spec(provider, name, namespace, node_port)
     _validate_resource_name(str(resource_doc["metadata"]["name"]), "gateway fallback resource name")
-    resource_yaml = yaml.safe_dump(resource_doc, sort_keys=False, default_flow_style=False, width=4096)
+    resource_yaml = yaml_dumps(resource_doc, sort_keys=False, default_flow_style=False, width=4096)
     resource_yaml_lines = resource_yaml.rstrip("\n").splitlines()
     patch_json = json.dumps(patch_dict, separators=(",", ":"))
     q_target = _quote(target, "wait target")
@@ -1053,7 +1055,7 @@ _NFD_DETECT_AWK = (
 def _validate_helm_values_mapping(values: Mapping[str, Any], operation_id: str) -> str:
     if not isinstance(values, Mapping) or not values:
         raise AdminScriptValidationError(f"admin operation {operation_id!r} has empty Helm values override")
-    rendered = yaml.safe_dump(dict(values), sort_keys=False, default_flow_style=False)
+    rendered = yaml_dumps(dict(values), sort_keys=False, default_flow_style=False)
     _text_stripped(rendered, f"{operation_id} Helm values override")
     parsed = yaml.safe_load(rendered)
     if not isinstance(parsed, Mapping):
@@ -1506,12 +1508,31 @@ def _bash_component_var(key: str) -> str:
     return "LENS_COMPONENT_" + re.sub(r"[^A-Za-z0-9]+", "_", key).upper()
 
 
-def _marker_lines(marker_namespace: str, marker_name: str, plan_hash16_value: str) -> list[str]:
+def _marker_lines(
+    marker_namespace: str,
+    marker_name: str,
+    plan_hash16_value: str,
+    *,
+    lens_namespace: str,
+    cluster_id: str,
+) -> list[str]:
+    from .component_detection import ADMIN_VERIFICATION_CONFIGMAP  # noqa: PLC0415
+
     return [
         f"MARKER_NAMESPACE={_quote(marker_namespace, 'marker namespace')}",
         f"MARKER_NAME={_quote(marker_name, 'marker name')}",
+        f"LENS_RECORD_NAMESPACE={_quote(lens_namespace, 'lens record namespace')}",
+        f"LENS_RECORD_NAME={_quote(ADMIN_VERIFICATION_CONFIGMAP, 'lens record name')}",
+        f"CLUSTER_ID={_quote(cluster_id, 'cluster id')}",
         f"PLAN_HASH16={_quote(plan_hash16_value, 'plan hash16')}",
         'DONE_OPS=""',
+        'STARTED_AT="$(date -u +%Y-%m-%dT%H:%M:%SZ)"',
+        'OP_STATE_FILE="$TMP_DIR/op-states"',
+        ': > "$OP_STATE_FILE"',
+        'RECORD_DATA_FILE="$TMP_DIR/record-data"',
+        ': > "$RECORD_DATA_FILE"',
+        'CURRENT_OP=""',
+        "MARKER_COMPONENT_LINES=()",
         'CRD_CREATED_FILE="$TMP_DIR/crds-created"',
         ': > "$CRD_CREATED_FILE"',
         'NAMESPACE_CREATED_FILE="$TMP_DIR/namespaces-created"',
@@ -1530,8 +1551,33 @@ def _marker_lines(marker_namespace: str, marker_name: str, plan_hash16_value: st
         "MARKER_WRITTEN=0",
         "MARKER_WRITING=0",
         "",
+        """lens_json_escape() {
+  local s="$1"
+  s="${s//\\\\/\\\\\\\\}"
+  s="${s//\\"/\\\\\\"}"
+  printf '%s' "$s"
+}""",
+        "",
+        "record_op_state() {",
+        '  local op_id="$1" state="$2" detail="${3:-}" at',
+        '  [[ -n "$op_id" ]] || return 0',
+        '  at="$(date -u +%Y-%m-%dT%H:%M:%SZ)"',
+        "  detail=\"${detail//$'\\r'/ }\"",
+        "  detail=\"${detail//$'\\n'/ }\"",
+        '  printf \'%s|%s|%s|%s\\n\' "$op_id" "$state" "$at" "$detail" >> "$OP_STATE_FILE"',
+        '  kubectl patch configmap "$MARKER_NAME" -n "$MARKER_NAMESPACE" --type merge '
+        '-p "{\\"data\\":{\\"op.$op_id.state\\":\\"$state\\",\\"op.$op_id.at\\":\\"$at\\",'
+        '\\"op.$op_id.detail\\":\\"$(lens_json_escape "$detail")\\"}}" >/dev/null 2>&1 || true',
+        "}",
+        "",
         "append_done() {",
-        '  if [[ -n "$DONE_OPS" ]]; then DONE_OPS="$DONE_OPS,$1"; else DONE_OPS="$1"; fi',
+        '  local op_id="$1" component_var="${2:-}" state="done"',
+        '  if [[ -n "$component_var" ]]; then',
+        '    case "${!component_var:-}" in running|skipped-existing) state="skipped-existing" ;; esac',
+        "  fi",
+        '  record_op_state "$op_id" "$state" ""',
+        '  CURRENT_OP=""',
+        '  if [[ -n "$DONE_OPS" ]]; then DONE_OPS="$DONE_OPS,$op_id"; else DONE_OPS="$op_id"; fi',
         "}",
         "",
         "# Escape one YAML double-quoted scalar: drop newlines and escape slashes/quotes.",
@@ -1540,6 +1586,7 @@ def _marker_lines(marker_namespace: str, marker_name: str, plan_hash16_value: st
         "}",
         "lens_marker_line() {",
         '  printf \'  %s: "%s"\\n\' "$1" "$(lens_marker_escape "$2")" >> "$TMP_DIR/marker.yaml"',
+        '  printf \'  %s: "%s"\\n\' "$1" "$(lens_marker_escape "$2")" >> "${RECORD_DATA_FILE:-/dev/null}"',
         "}",
         "",
         "# One createdByLens row per namespace, with 'created' winning over 'existing'.",
@@ -1567,10 +1614,12 @@ def _marker_lines(marker_namespace: str, marker_name: str, plan_hash16_value: st
         "",
         "write_marker() {",
         '  local status="$1"',
-        "  local completed_at",
+        "  local completed_at op_id op_state op_at op_detail",
         "  local crd_name crd_component safe_crd",
         "  local ns_name ns_state safe_ns ns_created",
+        '  : > "$RECORD_DATA_FILE"',
         '  completed_at="$(date -u +%Y-%m-%dT%H:%M:%SZ)"',
+        '  if [[ "$status" == "in-progress" ]]; then completed_at=""; fi',
         "  (( MARKER_WRITTEN || MARKER_WRITING )) && return 0",
         "  command -v kubectl >/dev/null 2>&1 || return 1",
         "  MARKER_WRITING=1",
@@ -1585,43 +1634,36 @@ def _marker_lines(marker_namespace: str, marker_name: str, plan_hash16_value: st
         '    lens.llm-d.ai/plan-hash: "$PLAN_HASH16"',
         "data:",
         '  planHash: "$PLAN_HASH"',
+        '  clusterId: "$CLUSTER_ID"',
+        '  startedAt: "$STARTED_AT"',
         '  operations: "$DONE_OPS"',
         '  status: "$status"',
         '  completedAt: "$completed_at"',
         "MARKER_YAML",
         '  if [[ -n "$MONITORING_PROMETHEUS_NODE_PORT" ]]; then',
-        '    printf \'  prometheusNodePort: "%s"\\n\' "$MONITORING_PROMETHEUS_NODE_PORT" >> "$TMP_DIR/marker.yaml"',
+        '    lens_marker_line "prometheusNodePort" "$MONITORING_PROMETHEUS_NODE_PORT"',
         "  fi",
         '  if [[ -n "$MONITORING_GRAFANA_NODE_PORT" ]]; then',
-        '    printf \'  grafanaNodePort: "%s"\\n\' "$MONITORING_GRAFANA_NODE_PORT" >> "$TMP_DIR/marker.yaml"',
+        '    lens_marker_line "grafanaNodePort" "$MONITORING_GRAFANA_NODE_PORT"',
         "  fi",
         '  if [[ -n "$MONITORING_HOST" ]]; then',
-        '    printf \'  monitoringHost: "%s"\\n\' "$MONITORING_HOST" >> "$TMP_DIR/marker.yaml"',
+        '    lens_marker_line "monitoringHost" "$MONITORING_HOST"',
         "  fi",
         '  if [[ -n "$MONITORING_PROMETHEUS_SERVICE" ]]; then',
-        ('    printf \'  prometheusService: "%s"\\n\' "$MONITORING_PROMETHEUS_SERVICE" >> "$TMP_DIR/marker.yaml"'),
-        (
-            "    printf '  prometheusServiceNamespace: \"%s\"\\n' "
-            '"$MONITORING_PROMETHEUS_SERVICE_NAMESPACE" >> "$TMP_DIR/marker.yaml"'
-        ),
-        (
-            "    printf '  prometheusServicePort: \"%s\"\\n' "
-            '"$MONITORING_PROMETHEUS_SERVICE_PORT" >> "$TMP_DIR/marker.yaml"'
-        ),
+        '    lens_marker_line "prometheusService" "$MONITORING_PROMETHEUS_SERVICE"',
+        '    lens_marker_line "prometheusServiceNamespace" "$MONITORING_PROMETHEUS_SERVICE_NAMESPACE"',
+        '    lens_marker_line "prometheusServicePort" "$MONITORING_PROMETHEUS_SERVICE_PORT"',
         "  fi",
         '  if [[ -n "$MONITORING_GRAFANA_SERVICE" ]]; then',
-        ('    printf \'  grafanaService: "%s"\\n\' "$MONITORING_GRAFANA_SERVICE" >> "$TMP_DIR/marker.yaml"'),
-        (
-            "    printf '  grafanaServiceNamespace: \"%s\"\\n' "
-            '"$MONITORING_GRAFANA_SERVICE_NAMESPACE" >> "$TMP_DIR/marker.yaml"'
-        ),
-        ('    printf \'  grafanaServicePort: "%s"\\n\' "$MONITORING_GRAFANA_SERVICE_PORT" >> "$TMP_DIR/marker.yaml"'),
+        '    lens_marker_line "grafanaService" "$MONITORING_GRAFANA_SERVICE"',
+        '    lens_marker_line "grafanaServiceNamespace" "$MONITORING_GRAFANA_SERVICE_NAMESPACE"',
+        '    lens_marker_line "grafanaServicePort" "$MONITORING_GRAFANA_SERVICE_PORT"',
         "  fi",
         '  if [[ -n "$GATEWAY_PORT" ]]; then',
-        '    printf \'  gatewayPort: "%s"\\n\' "$GATEWAY_PORT" >> "$TMP_DIR/marker.yaml"',
+        '    lens_marker_line "gatewayPort" "$GATEWAY_PORT"',
         "  fi",
         '  if [[ -n "$GATEWAY_NODE_ADDRESS" ]]; then',
-        '    printf \'  gatewayNodeAddress: "%s"\\n\' "$GATEWAY_NODE_ADDRESS" >> "$TMP_DIR/marker.yaml"',
+        '    lens_marker_line "gatewayNodeAddress" "$GATEWAY_NODE_ADDRESS"',
         "  fi",
         # Per-component detection results (skipped-existing/installed, namespace,
         # version) so Lens can cache where existing components live.
@@ -1669,22 +1711,71 @@ def _marker_lines(marker_namespace: str, marker_name: str, plan_hash16_value: st
         '      lens_marker_line "namespace.$safe_ns.createdByLens" "$ns_created"',
         "    done < <(lens_namespace_created_lines)",
         "  fi",
+        '  if [[ -s "$OP_STATE_FILE" ]]; then',
+        '    while IFS="|" read -r op_id op_state op_at op_detail; do',
+        '      [[ -n "$op_id" ]] || continue',
+        '      lens_marker_line "op.$op_id.state" "$op_state"',
+        '      lens_marker_line "op.$op_id.at" "$op_at"',
+        '      [[ -n "$op_detail" ]] && lens_marker_line "op.$op_id.detail" "$op_detail"',
+        '    done < "$OP_STATE_FILE"',
+        "  fi",
         '  if kubectl apply -f - >/dev/null < "$TMP_DIR/marker.yaml"; then',
         "    MARKER_WRITTEN=1",
         "    MARKER_WRITING=0",
+        '    if [[ "$status" == "complete" && -n "$LENS_RECORD_NAMESPACE" ]]; then',
+        """      {
+        printf 'metadata:\\n'
+        printf '  labels:\\n'
+        printf '    app.kubernetes.io/managed-by: lens\\n'
+        printf '    lens.llm-d.ai/plan-hash: "%s"\\n' "$PLAN_HASH16"
+        printf 'data:\\n'
+        printf '  planHash: "%s"\\n' "$PLAN_HASH"
+        printf '  clusterId: "%s"\\n' "$CLUSTER_ID"
+        printf '  startedAt: "%s"\\n' "$STARTED_AT"
+        printf '  operations: "%s"\\n' "$DONE_OPS"
+        printf '  status: "%s"\\n' "$status"
+        printf '  completedAt: "%s"\\n' "$completed_at"
+        cat "$RECORD_DATA_FILE"
+      } > "$TMP_DIR/record-patch.yaml"
+      if kubectl get configmap "$LENS_RECORD_NAME" -n "$LENS_RECORD_NAMESPACE" >/dev/null 2>&1; then
+        kubectl patch configmap "$LENS_RECORD_NAME" -n "$LENS_RECORD_NAMESPACE" --type merge \
+          -p "$(cat "$TMP_DIR/record-patch.yaml")" >/dev/null 2>&1 || true
+      else
+        while IFS= read -r line; do
+          case "$line" in
+            '  name: '*) printf '  name: "%s"\\n' "$LENS_RECORD_NAME" ;;
+            '  namespace: '*) printf '  namespace: "%s"\\n' "$LENS_RECORD_NAMESPACE" ;;
+            *) printf '%s\\n' "$line" ;;
+          esac
+        done < "$TMP_DIR/marker.yaml" > "$TMP_DIR/record.yaml"
+        kubectl apply -f "$TMP_DIR/record.yaml" >/dev/null 2>&1 || true
+      fi""",
+        "    fi",
         "    return 0",
         "  fi",
         "  MARKER_WRITING=0",
         "  return 1",
         "}",
         "",
-        "die() { printf 'error: %s\\n' \"$*\" >&2; write_marker partial || true; exit 1; }",
+        "die() { printf 'error: %s\\n' \"$*\" >&2; "
+        'record_op_state "${CURRENT_OP:-}" failed "$*"; '
+        "write_marker failed || true; exit 1; }",
         "on_exit() {",
         "  local status=$?",
-        "  if (( status != 0 )); then write_marker partial || true; fi",
+        "  if (( status != 0 )); then write_marker failed || true; fi",
         "  cleanup",
         "}",
-        "trap 'write_marker partial || true' ERR",
+        "create_marker() {",
+        '  kubectl get namespace "$MARKER_NAMESPACE" >/dev/null 2>&1 '
+        '|| kubectl create namespace "$MARKER_NAMESPACE" >/dev/null 2>&1 || true',
+        "  write_marker in-progress || true",
+        "  MARKER_WRITTEN=0",
+        "}",
+        """trap 'if [[ -n "${CURRENT_OP:-}" ]]; then
+  record_op_state "$CURRENT_OP" failed "command failed: $BASH_COMMAND"
+  CURRENT_OP=""
+fi
+write_marker failed || true' ERR""",
         "trap on_exit EXIT",
     ]
 
@@ -1719,7 +1810,7 @@ def _prepare_storage_rbac_block(
     ]
     q_ns = _quote(rbac_ns, "storage RBAC namespace")
     if ensure_namespace:
-        rbac_lines.append(f"kubectl get namespace -- {q_ns} >/dev/null 2>&1 || kubectl create namespace -- {q_ns}")
+        rbac_lines.append(f'kubectl get "namespace/{q_ns}" >/dev/null 2>&1 || kubectl create namespace {q_ns}')
     _render_yaml_apply(
         rbac_lines,
         operation_id="storage.rbac",
@@ -1798,8 +1889,8 @@ def _prepare_lens_operator_rbac_block(
         # A reused monitoring namespace is owned by the platform: never create
         # (or accidentally replace) it from the Lens grant block.
         rbac_lines.append(
-            f"kubectl get namespace -- {_quote(rbac_ns, 'lens RBAC namespace')} >/dev/null 2>&1 "
-            f"|| kubectl create namespace -- {_quote(rbac_ns, 'lens RBAC namespace')}"
+            f'kubectl get "namespace/{_quote(rbac_ns, "lens RBAC namespace")}" >/dev/null 2>&1 '
+            f"|| kubectl create namespace {_quote(rbac_ns, 'lens RBAC namespace')}"
         )
     _render_yaml_apply(
         rbac_lines,
@@ -1946,7 +2037,9 @@ def render_admin_operations_script(
                 grant.get("subject"),
                 grant_checks,
                 warning_list=warning_list,
-                role_name=str(grant.get("role_name") or monitoring_operator_role_name(cluster)),
+                role_name=str(
+                    grant.get("role_name") or monitoring_operator_role_name(cluster, lens_namespace=plan.lens_namespace)
+                ),
                 ensure_namespace=False,
             )
         )
@@ -1978,7 +2071,13 @@ def render_admin_operations_script(
         'chmod 700 "$TMP_DIR"',
         "",
         f"PLAN_HASH={_quote(digest, 'plan hash')}",
-        *_marker_lines(marker_namespace, marker_name, plan_hash16(plan)),
+        *_marker_lines(
+            marker_namespace,
+            marker_name,
+            plan_hash16(plan),
+            lens_namespace=plan.lens_namespace,
+            cluster_id=cluster,
+        ),
         "",
     ]
     from .component_detection import (  # noqa: PLC0415
@@ -2002,6 +2101,7 @@ def render_admin_operations_script(
         if key and key in detection_keys:
             component_operation_ids.setdefault(key, []).append(operation.id)
     component_decided: set[str] = set()
+    body_lines.append("create_marker")
     for operation in ordered:
         apply = operation.apply
         if operation.executor == "lens" or apply.kind == "lens":
@@ -2031,6 +2131,7 @@ def render_admin_operations_script(
         if rbac_placement == "before_storage_pvc" and operation.id == "storage.pvc":
             body_lines.extend(rbac_lines)
         body_lines.append(f"# operation: {operation.id} - {operation.title}")
+        body_lines.append(f"CURRENT_OP={_quote(operation.id, 'operation id')}")
         if operation.depends_on:
             body_lines.append(f"# depends on: {','.join(operation.depends_on)}")
         op_lines: list[str] = []
@@ -2235,7 +2336,9 @@ def render_admin_operations_script(
                 body_lines.append(f'if [[ "{monitoring_state}" == "installed" ]]; then')
                 body_lines.append(f'  lens_component_installed {quoted_key} {quoted_required} "{ns_expr}"')
                 body_lines.append("fi")
-        body_lines.append(f"append_done {_quote(operation.id, 'operation id')}")
+        append_component_var = _bash_component_var(detection_key) if detection_key else ""
+        quoted_component_var = _quote(append_component_var, "component variable") if append_component_var else "''"
+        body_lines.append(f"append_done {_quote(operation.id, 'operation id')} {quoted_component_var}")
         if operation.id == "monitoring.stack":
             from llm_d_lens.monitoring.cluster_stack.service import (  # noqa: PLC0415
                 render_nodeport_discovery_snippet,
@@ -2280,7 +2383,8 @@ def render_admin_operations_script(
     if marker_rbac_lines:
         body_lines.extend(marker_rbac_lines)
     for synthetic_id in synthetic_done_ids:
-        body_lines.append(f"append_done {_quote(synthetic_id, 'operation id')}")
+        body_lines.append(f"CURRENT_OP={_quote(synthetic_id, 'operation id')}")
+        body_lines.append(f"append_done {_quote(synthetic_id, 'operation id')} ''")
     if synthetic_done_ids:
         body_lines.append("")
 
@@ -2592,14 +2696,33 @@ def cleanup_marker_reader_role_name(cluster_id: str) -> str:
     return f"lens-cleanup-marker-reader-{_cluster_role_suffix(cluster_id)}"
 
 
-def monitoring_operator_role_name(cluster_id: str) -> str:
-    """Per-cluster Role that lets the edit identity read a reused monitoring stack."""
+def monitoring_operator_role_name_for_lens_namespace(lens_namespace: str) -> str:
+    """Role that lets the Lens identity read a reused monitoring stack.
+
+    Tied to the lens namespace, not the cluster: a namespace reuses the same
+    monitoring read grant for every Lens cluster that points at it. Always
+    hash the full namespace; default ``lens-system-*`` namespaces share the
+    same first eight characters and would otherwise collide.
+    """
+    digest = hashlib.sha256(str(lens_namespace or "").encode("utf-8")).hexdigest()[:8]
+    return f"lens-monitoring-operator-{digest}"
+
+
+def monitoring_operator_role_name(cluster_id: str, *, lens_namespace: str | None = None) -> str:
+    """Role that lets the edit identity read a reused monitoring stack.
+
+    ``lens_namespace`` is authoritative when supplied; the cluster suffix is
+    kept only for legacy callers that do not have the namespace at hand.
+    """
+    if lens_namespace:
+        return monitoring_operator_role_name_for_lens_namespace(lens_namespace)
     return f"lens-monitoring-operator-{_cluster_role_suffix(cluster_id)}"
 
 
 def lens_namespace_operator_role_name(cluster_id: str) -> str:
-    """Per-cluster Role for the Lens namespace's namespaced operations and marker."""
-    return f"lens-namespace-operator-{_cluster_role_suffix(cluster_id)}"
+    """Namespace-level Role for the Lens namespace's namespaced operations."""
+    del cluster_id
+    return "lens-namespace-operator"
 
 
 def _validate_cleanup_operation(
@@ -2701,10 +2824,61 @@ def _cleanup_marker_lines(
         f"MARKER_NAME={_quote(marker_name, 'marker name')}",
         f"CLEANUP_DIGEST={_quote(digest, 'cleanup digest')}",
         'DONE_OPS=""',
+        'TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/lens-cleanup.XXXXXX")"',
+        'chmod 700 "$TMP_DIR"',
+        'STARTED_AT="$(date -u +%Y-%m-%dT%H:%M:%SZ)"',
+        'OP_STATE_FILE="$TMP_DIR/op-states"',
+        ': > "$OP_STATE_FILE"',
+        'CURRENT_OP=""',
+        "",
+        """lens_json_escape() {
+  local s="$1"
+  s="${s//\\\\/\\\\\\\\}"
+  s="${s//\\"/\\\\\\"}"
+  printf '%s' "$s"
+}""",
+        "",
+        "record_op_state() {",
+        '  local op_id="$1" state="$2" detail="${3:-}" at',
+        '  [[ -n "$op_id" ]] || return 0',
+        '  at="$(date -u +%Y-%m-%dT%H:%M:%SZ)"',
+        "  detail=\"${detail//$'\\r'/ }\"",
+        "  detail=\"${detail//$'\\n'/ }\"",
+        '  printf \'%s|%s|%s|%s\\n\' "$op_id" "$state" "$at" "$detail" >> "$OP_STATE_FILE"',
+        '  kubectl patch configmap "$MARKER_NAME" -n "$MARKER_NAMESPACE" --type merge '
+        '-p "{\\"data\\":{\\"op.$op_id.state\\":\\"$state\\",\\"op.$op_id.at\\":\\"$at\\",'
+        '\\"op.$op_id.detail\\":\\"$(lens_json_escape "$detail")\\"}}" >/dev/null 2>&1 || true',
+        "}",
         "",
         "append_done() {",
-        '  if [[ -n "$DONE_OPS" ]]; then DONE_OPS="$DONE_OPS,$1"; else DONE_OPS="$1"; fi',
+        '  local op_id="$1" component_var="${2:-}" state="done"',
+        '  if [[ -n "$component_var" ]]; then',
+        '    case "${!component_var:-}" in running|skipped-existing) state="skipped-existing" ;; esac',
+        "  fi",
+        '  record_op_state "$op_id" "$state" ""',
+        '  CURRENT_OP=""',
+        '  if [[ -n "$DONE_OPS" ]]; then DONE_OPS="$DONE_OPS,$op_id"; else DONE_OPS="$op_id"; fi',
         "}",
+        "",
+        "create_marker() {",
+        '  kubectl get namespace "$MARKER_NAMESPACE" >/dev/null 2>&1 '
+        '|| kubectl create namespace "$MARKER_NAMESPACE" >/dev/null 2>&1 || true',
+        "  write_marker in-progress || true",
+        "}",
+        "",
+        'cleanup() { rm -rf -- "$TMP_DIR"; }',
+        "",
+        "on_exit() {",
+        "  local status=$?",
+        "  if (( status != 0 )); then write_marker failed || true; fi",
+        "  cleanup",
+        "}",
+        """trap 'if [[ -n "${CURRENT_OP:-}" ]]; then
+  record_op_state "$CURRENT_OP" failed "command failed: $BASH_COMMAND"
+  CURRENT_OP=""
+fi
+write_marker failed || true' ERR""",
+        "trap on_exit EXIT",
         "",
         "# Escape one YAML double-quoted scalar: drop newlines and escape slashes/quotes.",
         "lens_marker_escape() {",
@@ -2716,9 +2890,10 @@ def _cleanup_marker_lines(
         "",
         "write_marker() {",
         '  local status="$1"',
-        "  local completed_at",
+        "  local completed_at op_id op_state op_at op_detail",
         '  completed_at="$(date -u +%Y-%m-%dT%H:%M:%SZ)"',
-        "  kubectl apply -f - >/dev/null <<MARKER_YAML",
+        '  if [[ "$status" == "in-progress" ]]; then completed_at=""; fi',
+        '  cat > "$TMP_DIR/marker.yaml" <<MARKER_YAML',
         "apiVersion: v1",
         "kind: ConfigMap",
         "metadata:",
@@ -2730,10 +2905,20 @@ def _cleanup_marker_lines(
         "data:",
         '  clusterId: "$CLUSTER_ID"',
         '  cleanupDigest: "$CLEANUP_DIGEST"',
+        '  startedAt: "$STARTED_AT"',
         '  operations: "$DONE_OPS"',
         '  status: "$status"',
         '  completedAt: "$completed_at"',
         "MARKER_YAML",
+        '  if [[ -s "$OP_STATE_FILE" ]]; then',
+        '    while IFS="|" read -r op_id op_state op_at op_detail; do',
+        '      [[ -n "$op_id" ]] || continue',
+        '      lens_marker_line "op.$op_id.state" "$op_state"',
+        '      lens_marker_line "op.$op_id.at" "$op_at"',
+        '      [[ -n "$op_detail" ]] && lens_marker_line "op.$op_id.detail" "$op_detail"',
+        '    done < "$OP_STATE_FILE"',
+        "  fi",
+        '  kubectl apply -f - >/dev/null < "$TMP_DIR/marker.yaml"',
         "}",
     ]
 
@@ -2859,8 +3044,11 @@ def render_admin_cleanup_script(
             ]
         )
 
+    if marker_ns is not None:
+        lines.append("create_marker")
     for op in ordered_ops:
         lines.append(f"# operation: {op.id} - {op.title}")
+        lines.append(f"CURRENT_OP={_quote(op.id, 'operation id')}")
         if op.kind == "namespace-contents":
             from llm_d_lens.deploy.namespace_pool import (  # noqa: PLC0415
                 LEASE_NAME,

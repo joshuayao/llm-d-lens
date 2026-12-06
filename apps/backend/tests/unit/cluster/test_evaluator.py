@@ -791,6 +791,43 @@ async def test_evaluate_operations_reads_and_verifies_the_marker():
 
 
 @pytest.mark.asyncio
+async def test_marker_operation_states_are_exposed_for_partial_runs():
+    from llm_d_lens.cluster.capabilities import CheckRule
+    from llm_d_lens.cluster.evaluator import evaluate_operations
+
+    operation = _op(
+        "admin.op",
+        namespace=None,
+        checks=(CheckRule(verb="create", api_group="", resource="namespaces", scope="cluster"),),
+    )
+    runner = MarkerRunner(
+        {
+            "planHash": "plan-hash",
+            "status": "failed",
+            "operations": "admin.op",
+            "op.admin.op.state": "done",
+            "op.admin.op.at": "2026-01-01T00:00:00Z",
+            "op.admin.later.state": "failed",
+            "op.admin.later.detail": "command failed: kubectl apply",
+            "op.admin.invalid.state": "bogus",
+        },
+        deny=lambda _spec: True,
+    )
+    report = await evaluate_operations(
+        CLUSTER_ID,
+        [operation],
+        plan_hash="plan-hash",
+        handoff_namespace="lens-edit",
+        runner=runner,
+    )
+    assert report.marker["status"] == "failed"
+    assert report.marker["operationStates"] == {
+        "admin.op": {"state": "done", "at": "2026-01-01T00:00:00Z"},
+        "admin.later": {"state": "failed", "detail": "command failed: kubectl apply"},
+    }
+
+
+@pytest.mark.asyncio
 async def test_intel_dra_namespace_checks_are_bound_to_its_namespace():
     from llm_d_lens.cluster.evaluator import evaluate_operations
     from llm_d_lens.cluster.operations import build_operations
@@ -2561,3 +2598,35 @@ async def test_non_admin_rbac_flow_missing_then_granted_lens_namespace():
     assert execution.operations(run_cluster_id)["cache.hf-secret"] == "user_done"
     assert execution.complete(run_cluster_id, token, plan_hash="plan-hash") is True
     assert execution.is_completed(run_cluster_id, "plan-hash") is True
+
+
+@pytest.mark.asyncio
+async def test_read_marker_records_the_handoff_plan_hash(monkeypatch):
+    from llm_d_lens.cluster import evaluator as evaluator_module
+
+    plan_hash_value = "a" * 64
+
+    class _Dao:
+        def __init__(self):
+            self.stored: dict = {}
+
+        def get_component_detections(self, _cluster_id):
+            return self.stored
+
+        def mutate_component_detections(self, _cluster_id, mutate):
+            self.stored = mutate(self.stored)
+
+    dao = _Dao()
+    monkeypatch.setattr("llm_d_lens.db.dao.cluster.ClusterDao", lambda: dao)
+    runner = MarkerRunner(
+        {"planHash": plan_hash_value, "status": "complete", "operations": "admin.op"},
+        deny=lambda _spec: True,
+    )
+    await evaluator_module._read_marker(
+        runner=runner,
+        cluster_id=CLUSTER_ID,
+        handoff_namespace="lens-edit",
+        plan_hash=plan_hash_value,
+        kubeconfig_path=None,
+    )
+    assert dao.stored["handoffPlanHashes"] == [plan_hash_value]

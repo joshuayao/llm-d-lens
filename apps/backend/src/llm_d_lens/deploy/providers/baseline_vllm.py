@@ -31,6 +31,7 @@ from llm_d_lens.deploy.providers.hardware_profile import (
 from llm_d_lens.deploy.providers.model_cache_environment import model_cache_environment
 from llm_d_lens.deploy.providers.shared_memory import DEFAULT_SHM_SIZE
 from llm_d_lens.deploy.providers.storage_mount import resolve_mount
+from llm_d_lens.infrastructure import yaml_dumps_all
 from llm_d_lens.infrastructure.storage.paths import prism_temp_root
 
 
@@ -94,7 +95,7 @@ class BaselineVllmAdapter:
             shutil.rmtree(directory)
         directory.mkdir(parents=True)
         manifest = directory / "manifest.yaml"
-        manifest.write_text(yaml.safe_dump_all(self._resources(parameters), sort_keys=False), encoding="utf-8")
+        manifest.write_text(yaml_dumps_all(self._resources(parameters), sort_keys=False), encoding="utf-8")
         return GuideDeploymentArtifact(
             guide_id=self._definition.guide_id,
             artifact_hash=digest,

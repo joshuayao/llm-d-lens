@@ -38,6 +38,7 @@ from llm_d_lens.hardware.providers.nvidia import (
 )
 from llm_d_lens.hardware.registry import get_profile
 from llm_d_lens.hardware.resolver import resolve_by_accelerator_key
+from llm_d_lens.infrastructure import yaml_dumps
 from llm_d_lens.infrastructure.kubernetes import (
     BASELINE_CONTROL_PLANE_TOLERATIONS,
     DAEMONSET_NOSCHEDULE_TOLERATIONS,
@@ -536,7 +537,7 @@ def _rewrite_provider_command(
             and index + 1 < len(argv)
             and argv[index + 1] == "inferenceExtension.enabled=true"
         ):
-            stdin = yaml.safe_dump(
+            stdin = yaml_dumps(
                 {
                     "inferenceExtension": {"enabled": True},
                     "controller": {"tolerations": [dict(t) for t in BASELINE_CONTROL_PLANE_TOLERATIONS]},
@@ -554,7 +555,7 @@ def _rewrite_provider_command(
         and rewritten.index("--install") + 1 < len(rewritten)
         and rewritten[rewritten.index("--install") + 1] == "aieg"
     ):
-        stdin = yaml.safe_dump(
+        stdin = yaml_dumps(
             {"controller": {"tolerations": [dict(t) for t in BASELINE_CONTROL_PLANE_TOLERATIONS]}},
             sort_keys=False,
         )
@@ -935,7 +936,7 @@ def _render_ipp_install_script(
     if chart_provider not in ("istio", "gke", "none"):
         raise ValueError(f"unsupported IPP chart provider {chart_provider!r}")
 
-    values_yaml = yaml.safe_dump(
+    values_yaml = yaml_dumps(
         {
             "payloadProcessor": {"name": _IPP_RELEASE_NAME},
             "provider": {"name": chart_provider},
@@ -1262,7 +1263,7 @@ def _lws_operations(plan: ProvisioningPlan) -> list[Operation]:
                 "--values",
                 "-",
             ),
-            stdin=yaml.safe_dump(
+            stdin=yaml_dumps(
                 {
                     "enableDisaggregatedSet": True,
                     "tolerations": [dict(t) for t in BASELINE_CONTROL_PLANE_TOLERATIONS],
@@ -1566,7 +1567,7 @@ def _intel_node_label_selector(accelerators: list[AcceleratorPlan]) -> tuple[str
 
 def _kustomize_namespace_script(ref: str, namespace: str) -> str:
     """Apply a remote kustomize ref with a generated namespace override."""
-    kustomization = yaml.safe_dump(
+    kustomization = yaml_dumps(
         {
             "namespace": namespace,
             "resources": [ref],
@@ -1722,7 +1723,7 @@ def _nvidia_values(mode: object, access_mode: str) -> str:
     runtime_class = options.get("runtime_class_name")
     if runtime_class:
         values["runtimeClassName"] = str(runtime_class)
-    return yaml.safe_dump(values, sort_keys=False)
+    return yaml_dumps(values, sort_keys=False)
 
 
 def _intel_dra_values(mode: object) -> str:
@@ -1738,7 +1739,7 @@ def _intel_dra_values(mode: object) -> str:
     if isinstance(node_selector, dict) and node_selector:
         kubelet_plugin["nodeSelector"] = {str(k): str(v) for k, v in node_selector.items()}
     values: dict[str, Any] = {"kubeletPlugin": kubelet_plugin}
-    return yaml.safe_dump(values, sort_keys=False)
+    return yaml_dumps(values, sort_keys=False)
 
 
 def _nvidia_driver_operation(
@@ -2764,12 +2765,16 @@ def _monitoring_operations(plan: ProvisioningPlan, *, cluster_id: str | None = N
                     component_key=f"exporter:{provider_id}",
                 )
             )
-            monitor_spec = provider.monitor_spec(cluster_id)
             monitor_labels = prometheus_monitor_labels(cluster_id, kind="serviceMonitor")
             monitor_namespace = (
                 plan.lens_namespace
                 if prometheus_monitor_namespace_admits(cluster_id, plan.lens_namespace, kind="serviceMonitor")
                 else monitoring_ns
+            )
+            monitor_spec = provider.monitor_spec(
+                cluster_id,
+                lens_namespace=plan.lens_namespace,
+                shared_namespace=monitor_namespace != plan.lens_namespace,
             )
             monitor_checks = _combine_checks(
                 _cluster_checks(("customresourcedefinitions",), api_group="apiextensions.k8s.io", verbs=("get",)),

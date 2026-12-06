@@ -501,6 +501,8 @@ def test_delete_api_two_phase_admin_handoff_and_marker_verification(monkeypatch)
             "gateway.release.istiod",
             "lens-namespace.rbac.binding",
             "lens-namespace.rbac.role",
+            "lens-storage.rbac.binding",
+            "lens-storage.rbac.role",
             "marker.reader.binding",
             "marker.reader.role",
             "monitoring.metrics_reader.binding",

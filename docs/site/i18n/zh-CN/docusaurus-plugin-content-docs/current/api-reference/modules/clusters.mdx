@@ -389,7 +389,7 @@ Gateway 位于集群的统一 Lens 命名空间。注册 ID 为 `1234abcd` 时�
 
 在编辑集群面板中替换集群 `HF_TOKEN` Secret 中保存的 Hugging Face 令牌。与创建接口不同，这里使用 apply，因此已存在的 Secret 会被覆盖而不是报错。`namespace` 和 `name` 默认使用集群上已记录的坐标（`hfTokenSecret`），所以轮换令牌只需提供令牌；提供不同坐标会把集群指向该 Secret，并在其不存在时创建它。
 
-轮换只重写这个集群级 Secret。部署和模型缓存下载在运行时派生的命名空间内 `llm-d-hf-token` 副本会在下一次部署或下载时重新派生，因此已在运行的工作负载在重建之前仍使用旧令牌。
+轮换只重写这个 Secret。使用 `create-secret` 时名称固定为 Lens 命名空间中的 `lens-hf-token`；向导和 Edit cluster 以只读方式显示该名称，plan API 对其他名称返回 `422 invalid_hf_secret_name`。`existing-secret:*` 来源保留用户名称。复用的 Lens 命名空间因此会保持同一个命名空间级 Role 资源名和 Secret。部署和模型缓存下载在运行时派生的命名空间内 `llm-d-hf-token` 副本会在下一次部署或下载时重新派生，因此已在运行的工作负载在重建之前仍使用旧令牌。
 
 <Tabs>
   <TabItem value="rest-api" label="REST API">
@@ -579,6 +579,20 @@ plan 是 Lens 状态；保存它不会变更目标集群。
 
 按组件特征跨命名空间查找计划将安装的所有组件。不会安装任何内容，响应还包含当前部署命名空间池状态。`edit` 身份只需要在 Lens 命名空间中进行命名空间级读取（Deployments、StatefulSets、DaemonSets、Services、Endpoints、Pods、ServiceAccounts、Gateways、HTTPRoutes，以及存在时的监控 CR；绝不读取 Secret），因此 Lens 自有组件无需管理员即可检测复用。身份无法列出的集群级组件报告为 `unknown` 并交给管理员脚本，脚本仅在缺失时安装。直接检测复用的 Prometheus 需要在其命名空间中具有 `monitoring.coreos.com` `prometheuses` get/list；Kubernetes 内置 `edit` 不包含该权限。共享 Gateway 仅在具有期望 GatewayClass 且同时为 `Accepted` 和 `Programmed` 时复用。
 
+检测顺序为实时状态 → Lens 命名空间中的 `lens-admin-verification` ConfigMap → `unknown`。
+管理员记录条目只有在组件 key 和版本与当前计划匹配时才会使用，版本比较与实时检测相同；
+命名空间相等性只对 Lens 在计划/Lens 命名空间中拥有的组件强制，集群级或外部安装组件以记录中
+实际命名空间为准。无版本的 CRD/NodeFeatureRule 记录仅凭状态即可接受；其他无版本组件要求
+记录的 `requiredVersion` 匹配。来自该记录的组件带有 `metadata.source: "admin-record"`，
+UI 标记为 **Reused admin verification**。拥有完整可见权限的身份验证所有组件后，Lens 会写入
+该记录，管理员脚本会把结果合并进现有记录而不是替换它。
+
+记录只能满足命名空间稳定或集群级 operation（命名空间/CRD/LWS/controller/监控栈/provider/
+加速器安装），永远不能满足按集群或按计划的 operation（Gateway manifest/鉴权/暴露、存储
+PV/PVC、Secret、Job、镜像预拉取、池、监控验证/dashboard）。`satisfied-record` operation
+在权限检查、脚本生成、verify、执行和完成阶段都视为已完成。分类由权限决定：权限充足时产生
+0 个管理员 operation；同一身份重新注册到保留命名空间且组件匹配时无需管理员。
+
 <Tabs>
   <TabItem value="rest-api" label="REST API">
     **`GET /api/cluster/clusters/{cluster_id}/component-detection`**
@@ -631,14 +645,16 @@ plan 是 Lens 状态；保存它不会变更目标集群。
     operation。部署命名空间池待处理时会追加合成的 `namespace-pool.admin` 管理员
     operation。复用的监控/Grafana 命名空间中被拒绝的 Lens 监控 operation 会追加
     合成的 `monitoring.rbac` operation，其按集群命名的
-    `lens-monitoring-operator-<cluster8>` Role 只授予 `pods` get/list、
+    `lens-monitoring-operator-<sha256(lens namespace)[:8]>` Role 只授予 `pods` get/list、
     `pods/portforward` create 和 `services` get/list（不授予 ConfigMap 或 Secret）。
-    所有编辑身份 RBAC 都按集群命名（`lens-namespace-operator-<cluster8>`、
-    `lens-storage-operator-<cluster8>`、`lens-marker-reader-<cluster8>`、
+    命名空间级授权包括 `lens-namespace-operator`、`lens-storage-operator` 和
+    `lens-monitoring-operator-<sha256(lens namespace)[:8]>`；按集群命名的包括
+    `lens-marker-reader-<cluster8>`、
     `lens-cleanup-marker-reader-<cluster8>`、`llm-d-prism-metrics-reader-<cluster8>` 绑定，
-    以及 `lens-<provider>-exporter-monitor-<cluster8>`）。当 Lens 命名空间中的用户自有 Secret 被重新分类为等待管理员，且没有
-    其他管理员 operation 时，才追加合成的 `lens-namespace.rbac` 管理员 operation；
-    受影响的 Secret 会以 `awaitingAdmin: true` 出现在 `userOperations` 中，
+    以及 `lens-<provider>-exporter-monitor`（共享监控命名空间中带 `-<sha8>`）。
+    当命名空间 operator 检查在 SSAR 中失败时，才追加合成的 `lens-namespace.rbac`
+    管理员 operation；管理员记录永远不会满足该合成 operation。受影响的用户自有
+    Secret 会以 `awaitingAdmin: true` 出现在 `userOperations` 中，
     而不是 `blockedOperations`。若 marker 已验证但授权仍失败，该 operation 会移入
     `blockedOperations` 并带 `blockedReason: "admin_grant_missing"`。报告使用共享
     satisfaction 模型：operation 由执行 ledger、已验证管理员 marker 或实时组件检测
@@ -681,7 +697,7 @@ plan 是 Lens 状态；保存它不会变更目标集群。
     需要 `cluster:cluster:update`。返回
     `{filename, script, instructions, planHash, adminOperations, marker, warnings}`。
     当 `adminOperations` 仅为合成的 `lens-namespace.rbac` 时，脚本可能只包含 RBAC
-    与完成 marker；marker 位于 Lens 命名空间时使用 `lens-namespace-operator-<cluster8>`，
+    与完成 marker；marker 位于 Lens 命名空间时使用 `lens-namespace-operator`，
     否则使用按集群命名的 `lens-marker-reader-<cluster8>` Role。ready 计划返回
     `409 admin_operations_not_required`；pinned chart 来源无法解析时返回
     `503 admin_script_source_unavailable`。
@@ -700,9 +716,11 @@ plan 是 Lens 状态；保存它不会变更目标集群。
     **`GET /api/cluster/clusters/{cluster_id}/admin-handoff/status`**
 
     `marker.readerRole` 指出应让编辑身份读取 marker 的 Role（marker 位于 Lens
-    命名空间时为 `lens-namespace-operator-<cluster8>`，否则为 `lens-marker-reader-<cluster8>`）。
+    命名空间时为 `lens-namespace-operator`，否则为 `lens-marker-reader-<cluster8>`）。
     只读。返回 `{planHash, status, adminOperations, remainingOperations, marker,
-    warnings, monitoring}`，不写 ledger 或审计。`monitoring`（存在时）包含
+    warnings, monitoring}`，不写 ledger 或审计。`marker.operationStates` 报告管理员
+    脚本的逐步骤进度（`op.<id>.state`/`.at`/`.detail`，整体为 `in-progress`、
+    `complete` 或 `failed`），因此 Re-check 可显示正在运行或失败的步骤。`monitoring`（存在时）包含
     `prometheusUrl`、`grafanaUrl`、`prometheusNodePort`、`grafanaNodePort`、
     `host`、`checked` 和 `healthy`。
   </TabItem>
@@ -782,7 +800,8 @@ plan 是 Lens 状态；保存它不会变更目标集群。
     CRD 解析或校验失败时返回 `503 admin_script_source_unavailable`）。403 会按
     上游依赖闭包重新拆分并进入编排平台管理员 handoff（保留已完成的 `user_done`
     前置条件）；`409 operation_dependency_missing` 会列出仍未满足的前置 operation；
-    401/504/502 分别表示凭据、就绪或 operation 失败。
+    `409 operation_not_required` 表示检测或管理员记录已使该 operation 不再需要，客户端
+    应刷新 operation 列表；401/504/502 分别表示凭据、就绪或 operation 失败。
   </TabItem>
   <TabItem value="python-api" label="Python API">
     ```python
@@ -818,7 +837,15 @@ plan 是 Lens 状态；保存它不会变更目标集群。
     `draft=false`、完成时间和 plan hash，并释放 token。返回 `204`。监控验证失败时
     返回 `400` 或 `502` 及 `monitoring_*` 错误码（`monitoring_prometheus_url_missing`、
     `monitoring_discovery_failed`、`monitoring_unhealthy`），同时保留 execution token
-    以便重试。
+    以便重试。发送 `X-Lens-Async-Completion: 1` 可在后台启动：请求返回 `202` 和初始
+    进度记录，向导轮询 `GET /execution/complete/progress` 获取每个 Lens 步骤的状态与
+    详情。dashboard 应用失败记录为 `lens_warning`，不会使 completion 失败。
+
+    **`GET /api/cluster/clusters/{cluster_id}/execution/complete/progress`**
+
+    返回 `{status, phase, detail, operations, startedAt, updatedAt, error}`。
+    `status` 为 `running`、`succeeded`、`failed`、`idle`，或重启后从已 finalize 集群
+    报告成功；每个 operation 行带有自己的状态与详情。
 
     **`POST /api/cluster/clusters/{cluster_id}/execution/cancel`**
 
@@ -1058,6 +1085,8 @@ plan 是 Lens 状态；保存它不会变更目标集群。
         {"name": "gateways.gateway.networking.k8s.io", "component": "gateway.crds", "reason": "Gateway API already existed when the cluster was registered; its CRDs are not deleted"}
       ],
       "operations": [],
+      "directOperations": ["gateway.manifests"],
+      "bestEffortOperations": ["lens-namespace.rbac.role"],
       "notDeleted": [
         {"name": "gateway:istio", "component": "Istio", "reason": "Istio already existed when the cluster was registered; it is not deleted"}
       ],
@@ -1069,6 +1098,8 @@ plan 是 Lens 状态；保存它不会变更目标集群。
     }
     ```
 
+    `directOperations` 列出 Lens 可直接尝试的 operation；`bestEffortOperations`
+    列出尽力删除的身份授权；不在 direct 列表中的 operation 需要管理员脚本。
     `notDeleted` 列出 Lens 会保留的组件，`crdsNotDeleted` 列出 Lens 不会删除的已知
     CRD 候选及原因，`warnings` 覆盖风险组合，包括 `lens_namespace_preexisting` 和
     `lens_namespace_protected`。部署池命名空间永远不会被删除。
@@ -1100,7 +1131,7 @@ plan 是 Lens 状态；保存它不会变更目标集群。
 
 非草稿集群如果仍有存储卷，即使传入 `confirmAdminCleanup=true` 也始终会返回 `409 cluster_has_storage_volumes`。部署不会阻止删除；`cleanDeployments` 会清理其资源，否则保留运行并给出警告。从未启动过的 draft 仅删除记录，即使其存储计划会安排清理；已启动的 draft 走正常清理流程。
 
-删除 Lens 命名空间时，Lens 会先卸载自己安装在该命名空间中的 Helm release。release 带有 `lens.llm-d.ai/managed-by=lens`；复用的 release 只有在 Helm release Secret 仍带该归属标签（能证明由 Lens 安装）时才会卸载。仅 CRD 的 chart 不会在此步骤卸载——CRD 由 `deleteCrds` 和持久化创建证明控制。Lens 还会删除按集群 RBAC 与集群级残留（`lens-namespace-operator-<cluster8>`、`lens-monitoring-operator-<cluster8>`、`lens-storage-operator-<cluster8>`、`lens-marker-reader-<cluster8>`、`lens-cleanup-marker-reader-<cluster8>`、`llm-d-prism-metrics-reader-<cluster8>` 绑定——共享 ClusterRole 保留——以及 `lens-<provider>-exporter-monitor-<cluster8>`），RBAC 最后删除。仅删除记录的路径会尽力执行并列出遗留项。移交与清理 marker ConfigMap 会在每条删除路径上尽力删除；预览会报告可能遗留的项。
+删除 Lens 命名空间时，Lens 会先卸载自己安装在该命名空间中的 Helm release。release 带有 `lens.llm-d.ai/managed-by=lens`；复用的 release 只有在 Helm release Secret 仍带该归属标签（能证明由 Lens 安装）时才会卸载。仅 CRD 的 chart 不会在此步骤卸载——CRD 由 `deleteCrds` 和持久化创建证明控制。命名空间级 `lens-namespace-operator` 与 `lens-storage-operator` 随 Lens 命名空间删除。Lens 还会删除按集群 RBAC 与集群级残留（`lens-monitoring-operator-<sha256(lens namespace)[:8]>`、`lens-marker-reader-<cluster8>`、`lens-cleanup-marker-reader-<cluster8>`、`llm-d-prism-metrics-reader-<cluster8>` 绑定——共享 ClusterRole 保留——以及 `lens-<provider>-exporter-monitor`/`-<sha8>`），RBAC 最后删除。仅删除记录的路径会尽力执行并列出遗留项。移交与清理 marker ConfigMap 会在每条删除路径上尽力删除；预览会报告可能遗留的项。
 
 如果可以直接提供临时编排平台管理员 kubeconfig，仍可使用 `POST /api/cluster/clusters/{cluster_id}/cleanup` 作为替代方案。
 

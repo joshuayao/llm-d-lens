@@ -32,6 +32,7 @@ from llm_d_lens.hardware.service import (
     detect_nfd_state,
     merge_helm_values,
 )
+from llm_d_lens.infrastructure import yaml_dumps, yaml_dumps_all
 from llm_d_lens.infrastructure.kubernetes import (
     ClusterUnschedulableError,
     command_output_is_forbidden,
@@ -779,7 +780,6 @@ async def _maybe_fallback_gateway_to_nodeport(
             return False
     if time.monotonic() >= deadline:
         return False
-    import yaml  # noqa: PLC0415
 
     try:
         resource_doc, patch_dict = _remediation.gateway_nodeport_fallback_spec(
@@ -794,7 +794,7 @@ async def _maybe_fallback_gateway_to_nodeport(
         runner,
         ["kubectl", "apply", "--namespace", gateway_namespace, "-f", "-"],
         operation_id=operation.id,
-        input=yaml.safe_dump(resource_doc, sort_keys=False),
+        input=yaml_dumps(resource_doc, sort_keys=False),
         timeout=60,
     )
     patch_payload = json.dumps(patch_dict, separators=(",", ":"))
@@ -1038,7 +1038,6 @@ async def _ensure_gatewayclass_ownership(
     A different controller on the same name is a blocking conflict: Lens must
     never modify an administrator-owned GatewayClass.
     """
-    import yaml  # noqa: PLC0415
 
     metadata = document.get("metadata") or {}
     name = str(metadata.get("name") or "")
@@ -1086,7 +1085,7 @@ async def _ensure_gatewayclass_ownership(
         runner,
         ["kubectl", "apply", "-f", "-"],
         operation_id=operation_id,
-        input=yaml.safe_dump(document, sort_keys=False),
+        input=yaml_dumps(document, sort_keys=False),
         timeout=60,
     )
 
@@ -1100,8 +1099,6 @@ async def _execute_operation_apply(
     nfd_state: NfdState | None = None,
 ) -> None:
     import copy  # noqa: PLC0415
-
-    import yaml  # noqa: PLC0415
 
     apply = operation.apply
     if apply.kind == "command":
@@ -1290,7 +1287,7 @@ async def _execute_operation_apply(
         copy_data=copy_data,
         copy_key=copy_key,
     )
-    yaml_text = yaml.safe_dump_all(documents, sort_keys=False)
+    yaml_text = yaml_dumps_all(documents, sort_keys=False)
     check_namespace = apply.namespace
     if apply.create_if_absent:
         if not check_namespace:
@@ -1438,7 +1435,7 @@ def _record_created_crds(cluster_id: str, operation: Any, created: set[str]) -> 
 
 
 _DONE_OPERATION_LEDGER_STATUSES = frozenset(
-    {"user_done", "admin_done", "lens_done", "succeeded", "satisfied_detection"}
+    {"user_done", "admin_done", "lens_done", "lens_warning", "succeeded", "satisfied_detection"}
 )
 _DONE_COMPONENT_STATES = frozenset({"skipped-existing", "running", "installed"})
 
@@ -1832,8 +1829,13 @@ async def execute_lens_operation(
     operation: Any,
     *,
     runner: Any | None = None,
-) -> None:
-    """Run one Lens-local operation and its readiness waits."""
+) -> str | None:
+    """Run one Lens-local operation and its readiness waits.
+
+    Returns a short warning when a non-blocking Lens step (currently reused
+    Grafana dashboard apply) failed; the completion records ``lens_warning``
+    instead of silently reporting success.
+    """
     active_runner = runner or _operation_runner(cluster_id)
     action = operation.lens_action
     if action == "gateway-exposure":
@@ -2156,6 +2158,7 @@ async def execute_lens_operation(
                     fallback_message=f"Lens Grafana dashboard provisioning failed for {cluster_id}: {message}",
                 )
             logger.warning("Lens Grafana dashboard provisioning failed for %s: %s", cluster_id, error)
+            return f"Grafana dashboards were not applied: {message}"
     elif action == "deployment-pool":
         from llm_d_lens.deploy import namespace_pool  # noqa: PLC0415
 
@@ -2169,7 +2172,7 @@ async def execute_lens_operation(
             )
         except Exception as error:  # noqa: BLE001 - pool init is best effort; lazy allocation remains
             logger.warning("Deployment namespace pool initialization for %s failed: %s", cluster_id, error)
-            return
+            return None
         if status.get("adminRequired") and status.get("adminScript"):
             # The dedicated pool administrator script stays available from the
             # pool status; creation does not fail because an administrator still
@@ -2184,3 +2187,4 @@ async def execute_lens_operation(
         )
     for wait in operation.apply.wait:
         await _wait_for_operation(active_runner, operation, wait)
+    return None

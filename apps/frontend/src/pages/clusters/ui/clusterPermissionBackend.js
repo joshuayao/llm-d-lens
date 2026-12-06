@@ -147,12 +147,23 @@ export function executeOperation(clusterId, operationId, { planHash, token, secr
     );
 }
 
-/** POST /api/cluster/clusters/{id}/execution/complete — lens operations + finalize. */
-export function completeExecution(clusterId, { planHash, token } = {}) {
+/** POST /api/cluster/clusters/{id}/execution/complete — lens operations + finalize.
+ *
+ * With ``background`` the backend returns a 202 progress record immediately and
+ * the wizard polls :func:`executionCompletionProgress`.
+ */
+export function completeExecution(clusterId, { planHash, token, background = false } = {}) {
+    const headers = executionHeaders({ planHash, token });
+    if (background) headers.set('X-Lens-Async-Completion', '1');
     return requestJson(clusterUrl(clusterId, '/execution/complete'), {
         method: 'POST',
-        headers: executionHeaders({ planHash, token }),
+        headers,
     });
+}
+
+/** GET /api/cluster/clusters/{id}/execution/complete/progress — polled completion record. */
+export function executionCompletionProgress(clusterId) {
+    return requestJson(clusterUrl(clusterId, '/execution/complete/progress'));
 }
 
 /**

@@ -12,6 +12,7 @@ from typing import Any
 import yaml
 
 from llm_d_lens.core.hashing import stable_hash
+from llm_d_lens.infrastructure import yaml_dumps, yaml_dumps_all
 from llm_d_lens.infrastructure.process import CommandResult, CommandTimeoutError
 
 from .models import HardwareCapabilitiesResponse
@@ -208,7 +209,7 @@ async def apply_nfd_feature_rules(
             NFD_FEATURE_RULES_CRD,
         )
         return False
-    yaml_text = yaml.safe_dump_all(list(feature_rules), sort_keys=False, default_flow_style=False)
+    yaml_text = yaml_dumps_all(list(feature_rules), sort_keys=False, default_flow_style=False)
     await _run_checked(
         runner,
         ["kubectl", "apply", "-f", "-"],
@@ -237,7 +238,7 @@ def merge_helm_values(base_yaml: str | None, overrides: Mapping[str, Any]) -> st
     if not isinstance(parsed, Mapping):
         raise ValueError("Helm base values must decode to a YAML mapping")
     merged = _deep_merge(dict(parsed), overrides)
-    return yaml.safe_dump(merged, sort_keys=False)
+    return yaml_dumps(merged, sort_keys=False)
 
 
 def capabilities() -> HardwareCapabilitiesResponse:

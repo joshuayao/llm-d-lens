@@ -15,9 +15,8 @@ from collections.abc import Mapping
 from datetime import UTC, datetime
 from typing import Any
 
-import yaml
-
 from llm_d_lens.cluster.models import LENS_HELM_RELEASE_LABELS
+from llm_d_lens.infrastructure import yaml_dumps
 from llm_d_lens.infrastructure.kubernetes import (
     DAEMONSET_NOSCHEDULE_TOLERATIONS,
     cluster_info,
@@ -864,10 +863,21 @@ class IntelGpuProvider:
             namespace=validate_namespace(namespace or _DEFAULT_NAMESPACE),
         )
 
-    def monitor_spec(self, cluster_id: str | None = None) -> AcceleratorMonitorSpec:
+    def monitor_spec(
+        self,
+        cluster_id: str | None = None,
+        *,
+        lens_namespace: str | None = None,
+        shared_namespace: bool = False,
+    ) -> AcceleratorMonitorSpec:
         return AcceleratorMonitorSpec(
             provider_id="intel_gpu",
-            monitor_name=accelerator_monitor_name("intel_gpu", cluster_id),
+            monitor_name=accelerator_monitor_name(
+                "intel_gpu",
+                cluster_id,
+                lens_namespace=lens_namespace,
+                shared_namespace=shared_namespace,
+            ),
             service_name_pattern="xpumd|intel-xpumanager",
             metrics_port_names=("metrics",),
             metrics_port_numbers=(8080, 29999),
@@ -1039,7 +1049,7 @@ class IntelGpuProvider:
             placement.owned_labels(cluster_id) if placement is not None else {"app.kubernetes.io/managed-by": "lens"}
         )
         owned_lines = [f'    {key}: "{value}"' for key, value in dict(owned).items()]
-        dash_values_yaml = yaml.safe_dump(
+        dash_values_yaml = yaml_dumps(
             {
                 "prometheus": {"monitor": False},
                 "grafana": {"dashboards": True, "namespace": dash_ns},
@@ -1210,7 +1220,7 @@ class IntelGpuProvider:
                 }
             },
         }
-        values_yaml = yaml.safe_dump(values_dict, sort_keys=False).rstrip()
+        values_yaml = yaml_dumps(values_dict, sort_keys=False).rstrip()
 
         if existing_monitoring:
             detect_block = [

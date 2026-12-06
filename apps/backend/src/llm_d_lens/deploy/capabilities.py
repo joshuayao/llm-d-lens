@@ -20,6 +20,7 @@ from typing import Any
 import yaml
 from pydantic import AliasChoices, BaseModel, ConfigDict, Field
 
+from llm_d_lens.infrastructure import yaml_dumps, yaml_dumps_all
 from llm_d_lens.infrastructure.kubernetes import scoped_runner
 from llm_d_lens.infrastructure.process import CommandResult
 
@@ -2511,8 +2512,8 @@ def _build_target_bootstrap_spec(
             },
         },
     }
-    ns_yaml = yaml.safe_dump(ns_manifest, sort_keys=False)
-    rbac_yaml = yaml.safe_dump_all(
+    ns_yaml = yaml_dumps(ns_manifest, sort_keys=False)
+    rbac_yaml = yaml_dumps_all(
         [
             _deployment_role_manifest(validated_ns),
             _deployment_role_binding_manifest(validated_ns, validated_identity),
@@ -2520,12 +2521,12 @@ def _build_target_bootstrap_spec(
         sort_keys=False,
     )
     epp_yaml = (
-        yaml.safe_dump(_epp_auth_delegator_crb_manifest(validated_ns, validated_sas), sort_keys=False)
+        yaml_dumps(_epp_auth_delegator_crb_manifest(validated_ns, validated_sas), sort_keys=False)
         if uses_router and grant_epp
         else None
     )
     storage_yaml = (
-        yaml.safe_dump_all([satellite_storage["pvManifest"], satellite_storage["pvcManifest"]], sort_keys=False)
+        yaml_dumps_all([satellite_storage["pvManifest"], satellite_storage["pvcManifest"]], sort_keys=False)
         if satellite_storage is not None
         else None
     )

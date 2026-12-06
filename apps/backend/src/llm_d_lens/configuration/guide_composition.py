@@ -9,6 +9,7 @@ import yaml
 from kubernetes.utils.quantity import parse_quantity
 
 from llm_d_lens.deploy.providers.guide_adapter import set_vllm_argument
+from llm_d_lens.infrastructure import yaml_dumps, yaml_dumps_all
 
 from .manifest_facts import _invocation_tokens, _option, workload_roles
 
@@ -503,7 +504,7 @@ def compose_precise_routing(
                 changed = True
                 updated_configs += 1
             if changed:
-                doc["data"][key] = yaml.safe_dump_all(configs, sort_keys=False, width=100000)
+                doc["data"][key] = yaml_dumps_all(configs, sort_keys=False, width=100000)
                 updated_cm_names.add(doc["metadata"]["name"])
     if not updated_configs:
         raise ValueError("Precise routing composition requires a mounted EndpointPickerConfig.")
@@ -795,7 +796,7 @@ def compose_precise_router_values(
         data_layer["sources"] = sources_list
         picker["dataLayer"] = data_layer
     epp["pluginsConfigFile"] = config_key
-    custom_configs[config_key] = yaml.safe_dump(picker, sort_keys=False)
+    custom_configs[config_key] = yaml_dumps(picker, sort_keys=False)
     epp["replicas"] = 1
     return merged
 
@@ -842,4 +843,4 @@ def reconcile_precise_routing(documents: list[dict], model: str) -> None:
                         token_cfg["blockSizeTokens"] = block_size
                         changed = True
             if changed:
-                doc["data"][key] = yaml.safe_dump_all(configs, sort_keys=False, width=100000)
+                doc["data"][key] = yaml_dumps_all(configs, sort_keys=False, width=100000)

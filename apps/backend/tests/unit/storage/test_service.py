@@ -666,8 +666,11 @@ async def test_create_volume_objects_marks_ready_on_success(monkeypatch):
     assert result.status == StorageVolumeStatus.READY
     assert result.pvc_name == f"prism-storage-{volume.id}"
     assert result.pv_name == f"prism-storage-{volume.id}"
-    assert len(runner.calls) == 1
-    assert runner.calls[0][:2] == ["kubectl", "apply"]
+    assert [call[:2] for call in runner.calls] == [
+        ["kubectl", "get"],
+        ["kubectl", "get"],
+        ["kubectl", "apply"],
+    ]
 
 
 @pytest.mark.asyncio
@@ -897,7 +900,7 @@ async def test_service_finish_delete_removes_volume_and_cascades_model_cache(mon
     async def fake_delete_entries_for_volume(volume_id, *, keep_model_files):
         cascade_calls.append((volume_id, keep_model_files))
 
-    async def _no_op_delete(volume, *, cluster_id):
+    async def _no_op_delete(volume, *, cluster_id, keep_kubernetes_objects=False):
         return None
 
     monkeypatch.setattr(storage_service, "delete_model_cache_entries_for_volume", fake_delete_entries_for_volume)
@@ -1519,7 +1522,7 @@ async def test_security_injection_promql_and_redaction_guards(monkeypatch):
         if line.startswith("# Volume name:"):
             assert "vol id" in line
     assert "\necho pwned" not in create_script
-    assert 'kubectl create namespace -- "$NAMESPACE"' in create_script
+    assert 'kubectl create namespace "$NAMESPACE"' in create_script
 
     # _safe_relative_cache_path rejects backslash, shell metacharacters, leading '-'
     for bad_path in (
@@ -1567,8 +1570,8 @@ async def test_security_injection_promql_and_redaction_guards(monkeypatch):
     assert '"sh"' not in cleanup_script
     assert '"/mnt/models/hub/models--org--safe"' in cleanup_script
     assert "bad;echo" not in cleanup_script
-    assert 'kubectl -n "$NAMESPACE" delete pvc --ignore-not-found=true -- "$PVC_NAME"' in cleanup_script
-    assert 'kubectl delete pv --ignore-not-found=true -- "$PV_NAME"' in cleanup_script
+    assert 'kubectl -n "$NAMESPACE" delete "pvc/$PVC_NAME" --ignore-not-found=true' in cleanup_script
+    assert 'kubectl delete "pv/$PV_NAME" --ignore-not-found=true' in cleanup_script
 
     # 3. PromQL string escaping & empty pvc_re guard
     escaped = storage_service._prom_regex_for_names(['foo"bar\nbaz\t1'])
@@ -1941,7 +1944,7 @@ def test_render_create_and_cleanup_scripts_pv_only_and_full_modes():
     from llm_d_lens.cluster.evaluator import storage_operator_role_name
 
     managed_role = storage_operator_role_name(managed_vol.cluster_id)
-    assert managed_role != "lens-storage-operator"
+    assert managed_role == "lens-storage-operator"
     assert parsed_sa["items"][0]["metadata"] == {
         "name": managed_role,
         "namespace": "lens-storage-283db094",
@@ -1998,11 +2001,13 @@ def test_render_create_and_cleanup_scripts_pv_only_and_full_modes():
     assert '-l "prism.ai/storage-volume-id=$VOLUME_ID"' in managed_cleanup
     assert 'kubectl delete pv --ignore-not-found=true -l "prism.ai/storage-volume-id=$VOLUME_ID"' in managed_cleanup
     assert 'if [ -z "$(kubectl -n "$NAMESPACE" get pvc -o name 2>/dev/null || true)" ]; then' in managed_cleanup
-    assert f"delete rolebinding --ignore-not-found=true -- {managed_role}" in managed_cleanup
-    assert f"delete role --ignore-not-found=true -- {managed_role}" in managed_cleanup
-    assert 'kubectl delete namespace --ignore-not-found=true -- "$NAMESPACE"' in managed_cleanup
-    assert managed_cleanup.index('kubectl delete pv --ignore-not-found=true -- "$PV_NAME"') < managed_cleanup.index(
-        'kubectl delete namespace --ignore-not-found=true -- "$NAMESPACE"'
+    # The namespace-level storage Role is kept with the namespace; the
+    # namespace deletion removes it.
+    assert "delete rolebinding" not in managed_cleanup
+    assert "delete role " not in managed_cleanup
+    assert 'kubectl delete "namespace/$NAMESPACE" --ignore-not-found=true' in managed_cleanup
+    assert managed_cleanup.index('kubectl delete "pv/$PV_NAME" --ignore-not-found=true') < managed_cleanup.index(
+        'kubectl delete "namespace/$NAMESPACE" --ignore-not-found=true'
     )
 
     # Custom/legacy/bare namespaces are NEVER deleted by render_storage_cleanup_script
@@ -2015,13 +2020,12 @@ def test_render_create_and_cleanup_scripts_pv_only_and_full_modes():
         )
         p_cleanup = storage_service.render_storage_cleanup_script(p_vol, keep_model_files=True, pv_only=False)
         assert "delete namespace" not in p_cleanup
-        # Lens-owned per-cluster RBAC is still removed even though the
-        # user/platform namespace itself is kept.
-        assert "delete rolebinding" in p_cleanup
-        assert "delete role " in p_cleanup
+        # The namespace-level storage Role is kept with the namespace.
+        assert "delete rolebinding" not in p_cleanup
+        assert "delete role " not in p_cleanup
 
 
-def test_storage_cleanup_removes_per_cluster_role_in_kept_namespace(monkeypatch):
+def test_storage_cleanup_keeps_namespace_role_in_kept_namespace(monkeypatch):
     from llm_d_lens.cluster.evaluator import storage_operator_role_name
 
     volume = _local_disk_volume(
@@ -2030,7 +2034,7 @@ def test_storage_cleanup_removes_per_cluster_role_in_kept_namespace(monkeypatch)
         localDisk=LocalDiskSpec(hostPath="/data/models", namespace="lens-e2e-q"),
     )
     role = storage_operator_role_name(volume.cluster_id)
-    assert role == "lens-storage-operator-cluster"
+    assert role == "lens-storage-operator"
 
     class _Store:
         def __init__(self, volumes):
@@ -2042,11 +2046,9 @@ def test_storage_cleanup_removes_per_cluster_role_in_kept_namespace(monkeypatch)
     monkeypatch.setattr(storage_service, "default_store", lambda: _Store([volume]))
     script = storage_service.render_storage_cleanup_script(volume, keep_model_files=True)
     assert "delete namespace" not in script
-    assert f"delete rolebinding --ignore-not-found=true -- {role}" in script
-    assert f"delete role --ignore-not-found=true -- {role}" in script
-    # The legacy un-suffixed Role is not provably owned, so it is never deleted.
-    assert "delete role --ignore-not-found=true -- lens-storage-operator\n" not in script
-    assert "delete rolebinding --ignore-not-found=true -- lens-storage-operator\n" not in script
+    # The namespace-level Role is kept for a later cluster reusing the namespace.
+    assert "delete rolebinding" not in script
+    assert "delete role " not in script
 
     sibling = _local_disk_volume(
         id="storage-keep2",
@@ -2055,14 +2057,12 @@ def test_storage_cleanup_removes_per_cluster_role_in_kept_namespace(monkeypatch)
     )
     monkeypatch.setattr(storage_service, "default_store", lambda: _Store([volume, sibling]))
     sibling_script = storage_service.render_storage_cleanup_script(volume, keep_model_files=True)
-    assert role not in sibling_script
-    assert "lens-storage-operator" not in sibling_script
+    assert "delete rolebinding" not in sibling_script
+    assert "delete role " not in sibling_script
 
 
 @pytest.mark.asyncio
-async def test_delete_volume_objects_removes_per_cluster_role_in_kept_namespace(tmp_path):
-    from llm_d_lens.cluster.evaluator import storage_operator_role_name
-
+async def test_delete_volume_objects_keeps_namespace_role_in_kept_namespace(tmp_path):
     volume = _local_disk_volume(
         id="storage-del1",
         clusterId="cluster-1",
@@ -2070,7 +2070,6 @@ async def test_delete_volume_objects_removes_per_cluster_role_in_kept_namespace(
         pvcName="prism-storage-storage-del1",
         pvName="prism-storage-storage-del1",
     )
-    role = storage_operator_role_name(volume.cluster_id)
 
     class _Runner:
         def __init__(self):
@@ -2089,13 +2088,9 @@ async def test_delete_volume_objects_removes_per_cluster_role_in_kept_namespace(
         store=StorageVolumeStore(tmp_path),
     )
 
-    role_deletes = [cmd for cmd in runner.calls if cmd[:3] == ["kubectl", "delete", "role"] and role in cmd]
-    assert role_deletes, runner.calls
-    # The legacy un-suffixed Role is not provably owned, so it is never deleted.
+    # The namespace-level Role is kept with the namespace for reuse.
     assert not any(
-        cmd[:3] in (["kubectl", "delete", "role"], ["kubectl", "delete", "rolebinding"])
-        and cmd[3] == "lens-storage-operator"
-        for cmd in runner.calls
+        cmd[:3] in (["kubectl", "delete", "role"], ["kubectl", "delete", "rolebinding"]) for cmd in runner.calls
     )
     # The namespace is kept because it is not a Lens-created storage namespace.
     assert not any(cmd[:3] == ["kubectl", "delete", "namespace"] for cmd in runner.calls)
@@ -2654,7 +2649,12 @@ async def test_sole_vs_sibling_volume_namespace_cleanup_permissions_and_delete(m
         store=store,
     )
     assert allowed_sole is False
-    assert [r.resource for r in missing_sole] == ["persistentvolumes", "persistentvolumes", "namespaces"]
+    assert [r.resource for r in missing_sole] == [
+        "persistentvolumes",
+        "persistentvolumes",
+        "persistentvolumes",
+        "namespaces",
+    ]
 
     # 2. Adding a sibling volume on the SAME cluster + namespace suppresses namespace delete check
     v2 = store.create(
@@ -2676,7 +2676,7 @@ async def test_sole_vs_sibling_volume_namespace_cleanup_permissions_and_delete(m
         store=store,
     )
     assert allowed_sib is False
-    assert [r.resource for r in missing_sib] == ["persistentvolumes", "persistentvolumes"]
+    assert [r.resource for r in missing_sib] == ["persistentvolumes", "persistentvolumes", "persistentvolumes"]
 
     # 3. Admin delete_volume_objects: with sibling present, does NOT delete namespace
     calls: list[list[str]] = []
@@ -2942,3 +2942,602 @@ async def test_delete_preflight_checks_cluster_wide_pvc_for_satellites(monkeypat
         rule["resource"] == "persistentvolumeclaims" and rule["scope"] == "cluster"
         for rule in [item.model_dump(by_alias=True) for item in missing]
     )
+
+
+@pytest.mark.asyncio
+async def test_delete_volume_objects_can_keep_kubernetes_objects(monkeypatch):
+    runner = FakeRunner(ok=True)
+    monkeypatch.setattr(storage_service, "scoped_runner", lambda cluster_id: runner)
+    volume = _local_disk_volume(
+        status=StorageVolumeStatus.READY,
+        pvcName="prism-storage-abc",
+        pvName="prism-storage-abc",
+    )
+    await delete_volume_objects(volume, cluster_id="cluster-1", keep_kubernetes_objects=True)
+    assert runner.calls == []
+
+
+@pytest.mark.asyncio
+async def test_delete_preflight_keep_kubernetes_objects_needs_no_cluster_delete_permission(monkeypatch):
+    volume = _local_disk_volume(
+        status=StorageVolumeStatus.READY,
+        pvcName="prism-storage-abc",
+        pvName="prism-storage-abc",
+    )
+
+    async def _unexpected(*_args, **_kwargs):
+        raise AssertionError("SSAR must not run when Kubernetes objects are kept")
+
+    monkeypatch.setattr(storage_service, "_submit_storage_ssar", _unexpected)
+    allowed, missing, warnings = await storage_service.check_delete_volume_permissions(
+        "cluster-1",
+        volume,
+        keep_model_files=True,
+        keep_kubernetes_objects=True,
+    )
+    assert allowed is True
+    assert missing == []
+    assert warnings == []
+
+
+@pytest.mark.asyncio
+async def test_verify_delete_volume_keeping_kubernetes_objects_removes_only_the_record(monkeypatch, tmp_path):
+    from llm_d_lens.storage.contracts import StorageVolumeDeleteVerifyRequest
+
+    store = StorageVolumeStore(tmp_path)
+    service = StorageVolumeService(store)
+    vol = _local_disk_volume(
+        id="storage-keep-objects",
+        status=StorageVolumeStatus.READY,
+        pvcName="prism-storage-storage-keep-objects",
+        pvName="prism-storage-storage-keep-objects",
+    )
+    store.create(vol)
+    monkeypatch.setattr(storage_service, "list_execution_refs", lambda _vid: [])
+    monkeypatch.setattr(storage_service, "list_model_cache_refs", lambda _vid: [])
+
+    async def _unexpected_probe(*_args, **_kwargs):
+        raise AssertionError("Kubernetes storage must not be probed when objects are kept")
+
+    monkeypatch.setattr(storage_service, "_probe_k8s_pvc_and_pv", _unexpected_probe)
+
+    result = await storage_service.verify_delete_volume(
+        vol.id,
+        StorageVolumeDeleteVerifyRequest(keepKubernetesObjects=True),
+        service=service,
+    )
+    assert result.verified is True
+    assert result.deleted is True
+    assert store.get(vol.id) is None
+    assert "kept" in result.message.lower()
+
+
+@pytest.mark.asyncio
+async def test_create_volume_objects_adopts_a_kept_lens_pv_pvc_pair_with_a_new_volume_id(tmp_path, monkeypatch):
+    import json
+
+    store = StorageVolumeStore(tmp_path)
+    old_volume = _local_disk_volume(id="storage-old")
+    volume = _local_disk_volume(id="storage-new")
+    pv = _pv_manifest(old_volume)
+    pvc = _pvc_manifest(old_volume)
+    pv["metadata"]["labels"] = {"prism.ai/storage-volume-id": "storage-old"}
+    pvc["metadata"]["labels"] = {"prism.ai/storage-volume-id": "storage-old"}
+    calls: list[list[str]] = []
+
+    class _Runner:
+        async def run(self, argv, **_kwargs):
+            calls.append(list(argv))
+            if argv[:2] == ["kubectl", "get"] and argv[2] == "pv":
+                return FakeResult(0, stdout=json.dumps({"items": [pv]}))
+            if argv[:2] == ["kubectl", "get"] and argv[2] == "pvc":
+                return FakeResult(0, stdout=json.dumps({"items": [pvc]}))
+            return FakeResult(0)
+
+    monkeypatch.setattr(storage_service, "scoped_runner", lambda _cid: _Runner())
+    detections: dict = {}
+
+    def _get_detections(_self, _cluster_id):
+        return detections
+
+    def _mutate_detections(_self, _cluster_id, mutate):
+        detections.update(mutate(detections))
+        return detections
+
+    monkeypatch.setattr("llm_d_lens.db.dao.cluster.ClusterDao.get_component_detections", _get_detections)
+    monkeypatch.setattr("llm_d_lens.db.dao.cluster.ClusterDao.mutate_component_detections", _mutate_detections)
+
+    async def _no_op_namespace(namespace, *, cluster_id):
+        return None
+
+    monkeypatch.setattr(storage_service, "_ensure_namespace", _no_op_namespace)
+    result = await create_volume_objects(volume, cluster_id="cluster-1", store=store)
+    assert result.status == StorageVolumeStatus.READY
+    assert result.pv_name == pv["metadata"]["name"]
+    assert result.pvc_name == pvc["metadata"]["name"]
+    assert not any(call[:2] == ["kubectl", "apply"] for call in calls)
+    patches = [call for call in calls if call[:2] == ["kubectl", "patch"]]
+    assert len(patches) == 2
+    assert all(volume.id in " ".join(call) for call in patches)
+    assert storage_service._storage_owner_aliases(volume.cluster_id, volume.id) == ["storage-old"]
+    script = storage_service.render_storage_cleanup_script(volume, keep_model_files=True)
+    assert "storage-old" in script
+    assert "ACCEPTED_PV_OWNER_IDS=" in script
+
+
+@pytest.mark.asyncio
+async def test_create_volume_objects_does_not_adopt_a_kept_pv_with_a_different_spec(tmp_path, monkeypatch):
+    import json
+
+    store = StorageVolumeStore(tmp_path)
+    old_volume = _local_disk_volume(id="storage-old")
+    volume = _local_disk_volume(id="storage-new")
+    pv = _pv_manifest(old_volume)
+    pvc = _pvc_manifest(old_volume)
+    pv["metadata"]["labels"] = {"prism.ai/storage-volume-id": "storage-old"}
+    pvc["metadata"]["labels"] = {"prism.ai/storage-volume-id": "storage-old"}
+    pv["spec"]["capacity"]["storage"] = "1Gi"
+
+    class _Runner:
+        async def run(self, argv, **_kwargs):
+            if argv[:2] == ["kubectl", "get"] and argv[2] == "pv":
+                return FakeResult(0, stdout=json.dumps({"items": [pv]}))
+            if argv[:2] == ["kubectl", "get"] and argv[2] == "pvc":
+                return FakeResult(0, stdout=json.dumps({"items": [pvc]}))
+            return FakeResult(0)
+
+    monkeypatch.setattr(storage_service, "scoped_runner", lambda _cid: _Runner())
+
+    async def _no_op_namespace(namespace, *, cluster_id):
+        return None
+
+    monkeypatch.setattr(storage_service, "_ensure_namespace", _no_op_namespace)
+    result = await create_volume_objects(volume, cluster_id="cluster-1", store=store)
+    assert result.status == StorageVolumeStatus.READY
+    assert result.pv_name == f"prism-storage-{volume.id}"
+    assert result.pvc_name == f"prism-storage-{volume.id}"
+
+
+@pytest.mark.asyncio
+async def test_create_volume_objects_does_not_adopt_a_pair_owned_by_a_live_volume(tmp_path, monkeypatch):
+    import json
+
+    store = StorageVolumeStore(tmp_path)
+    live = _local_disk_volume(
+        id="storage-live",
+        pvcName="prism-storage-storage-live",
+        pvName="prism-storage-storage-live",
+    )
+    store.create(live)
+    volume = _local_disk_volume(id="storage-new")
+    pv = _pv_manifest(live)
+    pvc = _pvc_manifest(live)
+    calls: list[list[str]] = []
+
+    class _Runner:
+        async def run(self, argv, **_kwargs):
+            calls.append(list(argv))
+            if argv[:2] == ["kubectl", "get"] and argv[2] == "pv":
+                return FakeResult(0, stdout=json.dumps({"items": [pv]}))
+            if argv[:2] == ["kubectl", "get"] and argv[2] == "pvc":
+                return FakeResult(0, stdout=json.dumps({"items": [pvc]}))
+            return FakeResult(0)
+
+    monkeypatch.setattr(storage_service, "scoped_runner", lambda _cid: _Runner())
+
+    async def _no_op_namespace(namespace, *, cluster_id):
+        return None
+
+    monkeypatch.setattr(storage_service, "_ensure_namespace", _no_op_namespace)
+    result = await create_volume_objects(volume, cluster_id="cluster-1", store=store)
+    assert result.status == StorageVolumeStatus.READY
+    assert result.pv_name == f"prism-storage-{volume.id}"
+    assert result.pvc_name == f"prism-storage-{volume.id}"
+    assert any(call[:2] == ["kubectl", "apply"] for call in calls)
+    assert not any(call[:2] == ["kubectl", "patch"] for call in calls)
+
+
+@pytest.mark.asyncio
+async def test_create_volume_objects_adopts_with_a_namespace_scoped_identity(tmp_path, monkeypatch):
+    import json
+
+    store = StorageVolumeStore(tmp_path)
+    old_volume = _local_disk_volume(id="storage-old")
+    volume = _local_disk_volume(id="storage-new")
+    pvc = _pvc_manifest(old_volume)
+    pvc["metadata"]["labels"] = {"prism.ai/storage-volume-id": "storage-old"}
+    pvc["status"] = {"phase": "Bound"}
+    calls: list[list[str]] = []
+
+    class _Runner:
+        async def run(self, argv, **_kwargs):
+            calls.append(list(argv))
+            if argv[:2] == ["kubectl", "get"] and argv[2] == "pv":
+                return FakeResult(1, stderr="persistentvolumes is forbidden: User cannot list resource")
+            if argv[:2] == ["kubectl", "get"] and argv[2] == "pvc":
+                return FakeResult(0, stdout=json.dumps({"items": [pvc]}))
+            return FakeResult(0)
+
+    monkeypatch.setattr(storage_service, "scoped_runner", lambda _cid: _Runner())
+
+    async def _no_op_namespace(namespace, *, cluster_id):
+        return None
+
+    monkeypatch.setattr(storage_service, "_ensure_namespace", _no_op_namespace)
+    result = await create_volume_objects(volume, cluster_id="cluster-1", store=store)
+    assert result.status == StorageVolumeStatus.READY
+    assert result.pv_name == pvc["spec"]["volumeName"]
+    assert result.pvc_name == pvc["metadata"]["name"]
+    assert not any("--all-namespaces" in call for call in calls)
+    patches = [call for call in calls if call[:2] == ["kubectl", "patch"]]
+    assert len(patches) == 1
+    assert patches[0][2] == "pvc"
+    assert "-n" in patches[0] or "--namespace" in patches[0]
+
+
+@pytest.mark.asyncio
+async def test_concurrent_adoptions_cannot_both_claim_the_same_pair(tmp_path, monkeypatch):
+    import asyncio
+    import json
+
+    store = StorageVolumeStore(tmp_path)
+    old_volume = _local_disk_volume(id="storage-old")
+    pv = _pv_manifest(old_volume)
+    pvc = _pvc_manifest(old_volume)
+    pv["metadata"]["labels"] = {"prism.ai/storage-volume-id": "storage-old"}
+    pvc["metadata"]["labels"] = {"prism.ai/storage-volume-id": "storage-old"}
+    pv["metadata"]["resourceVersion"] = "1"
+    pvc["metadata"]["resourceVersion"] = "1"
+    pv_barrier = asyncio.Barrier(2)
+    pvc_barrier = asyncio.Barrier(2)
+    resource_versions: dict[tuple[str, str], str] = {}
+
+    class _Runner:
+        async def run(self, argv, **_kwargs):
+            if argv[:2] == ["kubectl", "get"] and argv[2] == "pv":
+                await pv_barrier.wait()
+                return FakeResult(0, stdout=json.dumps({"items": [pv]}))
+            if argv[:2] == ["kubectl", "get"] and argv[2] == "pvc":
+                await pvc_barrier.wait()
+                return FakeResult(0, stdout=json.dumps({"items": [pvc]}))
+            if argv[:2] == ["kubectl", "patch"]:
+                payload = json.loads(argv[argv.index("-p") + 1])
+                metadata = payload.get("metadata") or {}
+                key = (argv[2], argv[3])
+                await asyncio.sleep(0)
+                current = resource_versions.setdefault(key, "1")
+                if metadata.get("resourceVersion") != current:
+                    return FakeResult(1, stderr="the object has been modified; please apply your changes")
+                resource_versions[key] = "2"
+                return FakeResult(0)
+            return FakeResult(0)
+
+    monkeypatch.setattr(storage_service, "scoped_runner", lambda _cid: _Runner())
+
+    async def _no_op_namespace(namespace, *, cluster_id):
+        return None
+
+    monkeypatch.setattr(storage_service, "_ensure_namespace", _no_op_namespace)
+    first = _local_disk_volume(
+        id="storage-new-a", **{"localDisk": LocalDiskSpec(hostPath="/data/models", namespace="llm-d-bench-storage")}
+    )
+    second = _local_disk_volume(id="storage-new-b")
+    results = await asyncio.gather(
+        create_volume_objects(first, cluster_id="cluster-1", store=store),
+        create_volume_objects(second, cluster_id="cluster-1", store=store),
+    )
+    statuses = sorted(result.status.value for result in results)
+    assert statuses == ["failed", "ready"]
+    failed = next(result for result in results if result.status == StorageVolumeStatus.FAILED)
+    assert "adopt" in (failed.failure_detail or "").lower()
+
+
+def _named_pv(volume, *, label_id=None, claim_namespace=None, claim_name=None):
+    pv = _pv_manifest(volume)
+    if label_id is None:
+        label_id = volume.id
+    pv["metadata"]["labels"] = {**({"prism.ai/storage-volume-id": label_id} if label_id else {})}
+    if claim_namespace is not None or claim_name is not None:
+        pv["spec"]["claimRef"] = {
+            "namespace": (
+                claim_namespace if claim_namespace is not None else _pvc_manifest(volume)["metadata"]["namespace"]
+            ),
+            "name": claim_name
+            if claim_name is not None
+            else (volume.pvc_name or _pvc_manifest(volume)["metadata"]["name"]),
+        }
+    return pv
+
+
+async def _noop_delete_jobs(*_args, **_kwargs):
+    return None
+
+
+def _named_pv_runner(pv):
+    class _Runner:
+        def __init__(self):
+            self.calls: list[list[str]] = []
+
+        async def run(self, argv, **_kwargs):
+            self.calls.append(list(argv))
+            if argv[:3] == ["kubectl", "get", "pv"]:
+                return FakeResult(0, stdout=json.dumps(pv))
+            return FakeResult(0)
+
+    return _Runner()
+
+
+@pytest.mark.asyncio
+async def test_delete_volume_objects_deletes_a_named_pv_it_owns(monkeypatch):
+    from llm_d_lens.model_cache import jobs as mc_jobs
+
+    volume = _local_disk_volume(
+        id="storage-del-owned",
+        status=StorageVolumeStatus.READY,
+        pvcName="prism-storage-storage-del-owned",
+        pvName="prism-storage-storage-del-owned",
+    )
+    runner = _named_pv_runner(_named_pv(volume))
+    monkeypatch.setattr(mc_jobs, "delete_jobs_for_volume", _noop_delete_jobs)
+    await delete_volume_objects(volume, cluster_id="cluster-1", runner=runner)
+    assert [call for call in runner.calls if call[:3] == ["kubectl", "delete", "pv"] and call[-1] == volume.pv_name]
+
+
+@pytest.mark.asyncio
+async def test_delete_volume_objects_keeps_foreign_or_rebound_named_pvs(monkeypatch):
+    from llm_d_lens.model_cache import jobs as mc_jobs
+
+    monkeypatch.setattr(mc_jobs, "delete_jobs_for_volume", _noop_delete_jobs)
+    cases = [
+        _named_pv(_local_disk_volume(id="storage-del-a"), label_id=None),
+        _named_pv(_local_disk_volume(id="storage-del-b"), claim_namespace="other-ns", claim_name="other-claim"),
+    ]
+    for pv in cases:
+        volume = _local_disk_volume(
+            id="storage-del-foreign",
+            status=StorageVolumeStatus.READY,
+            pvcName="prism-storage-storage-del-foreign",
+            pvName="prism-storage-storage-del-foreign",
+        )
+        runner = _named_pv_runner(pv)
+        await delete_volume_objects(volume, cluster_id="cluster-1", runner=runner)
+        assert not [
+            call for call in runner.calls if call[:3] == ["kubectl", "delete", "pv"] and call[-1] == volume.pv_name
+        ]
+
+
+@pytest.mark.asyncio
+async def test_delete_volume_objects_keeps_a_named_pv_owned_by_another_live_volume(tmp_path, monkeypatch):
+    from llm_d_lens.model_cache import jobs as mc_jobs
+
+    store = StorageVolumeStore(tmp_path)
+    live = _local_disk_volume(
+        id="storage-live",
+        pvcName="prism-storage-storage-live",
+        pvName="prism-storage-storage-live",
+    )
+    store.create(live)
+    volume = _local_disk_volume(
+        id="storage-del-new",
+        status=StorageVolumeStatus.READY,
+        pvcName="prism-storage-storage-del-new",
+        pvName="prism-storage-storage-del-new",
+    )
+    runner = _named_pv_runner(_named_pv(live))
+    monkeypatch.setattr(mc_jobs, "delete_jobs_for_volume", _noop_delete_jobs)
+    await delete_volume_objects(volume, cluster_id="cluster-1", runner=runner, store=store)
+    assert not [call for call in runner.calls if call[:3] == ["kubectl", "delete", "pv"] and call[-1] == volume.pv_name]
+
+
+@pytest.mark.asyncio
+async def test_delete_volume_objects_routes_an_unreadable_named_pv_to_the_admin_script(monkeypatch):
+    from llm_d_lens.model_cache import jobs as mc_jobs
+
+    class _Runner:
+        async def run(self, argv, **_kwargs):
+            if argv[:3] == ["kubectl", "get", "pv"]:
+                return FakeResult(1, stderr="persistentvolumes is forbidden: User cannot get resource")
+            return FakeResult(0)
+
+    volume = _local_disk_volume(
+        id="storage-del-unreadable",
+        status=StorageVolumeStatus.READY,
+        pvcName="prism-storage-storage-del-unreadable",
+        pvName="prism-storage-storage-del-unreadable",
+    )
+    monkeypatch.setattr(mc_jobs, "delete_jobs_for_volume", _noop_delete_jobs)
+    with pytest.raises(storage_service.StoragePermissionError):
+        await delete_volume_objects(volume, cluster_id="cluster-1", runner=_Runner())
+    script = storage_service.render_storage_cleanup_script(
+        volume,
+        keep_model_files=True,
+        live_volume_ids=["storage-live"],
+    )
+    assert "PV_OWNED=false" in script
+    assert "for other in $OTHER_VOLUME_IDS" in script
+    assert 'kubectl delete "pv/$PV_NAME" --ignore-not-found=true' in script
+    assert "OTHER_VOLUME_IDS=storage-live" in script
+
+
+def test_storage_cleanup_script_guards_the_named_pv_delete_in_pv_only_and_full_modes():
+    volume = _local_disk_volume(
+        id="storage-script-del",
+        status=StorageVolumeStatus.READY,
+        pvcName="prism-storage-storage-script-del",
+        pvName="prism-storage-storage-script-del",
+    )
+    for pv_only in (True, False):
+        script = storage_service.render_storage_cleanup_script(
+            volume,
+            keep_model_files=True,
+            pv_only=pv_only,
+            live_volume_ids=["storage-live"],
+        )
+        assert "PV_OWNED=false" in script
+        assert "for other in $OTHER_VOLUME_IDS" in script
+        assert "it is bound to another claim" in script
+        assert "OTHER_VOLUME_IDS=storage-live" in script
+        assert 'kubectl delete "pv/$PV_NAME" --ignore-not-found=true' in script or (
+            'kubectl delete "pv/$PV_NAME" --wait=false --ignore-not-found=true' in script
+        )
+
+
+@pytest.mark.asyncio
+async def test_finish_delete_permission_failure_restores_a_ready_record(tmp_path, monkeypatch):
+    store = StorageVolumeStore(tmp_path)
+    service = StorageVolumeService(store)
+    volume = _local_disk_volume(
+        id="storage-del-permission",
+        status=StorageVolumeStatus.DELETING,
+        pvcName="prism-storage-storage-del-permission",
+        pvName="prism-storage-storage-del-permission",
+    )
+    store.create(volume)
+
+    async def _noop_cache(_volume_id, *, keep_model_files):
+        return None
+
+    async def _forbidden(*_args, **_kwargs):
+        raise storage_service.StoragePermissionError("persistentvolumes is forbidden")
+
+    monkeypatch.setattr(storage_service, "delete_model_cache_entries_for_volume", _noop_cache)
+    monkeypatch.setattr(storage_service, "delete_volume_objects", _forbidden)
+    with pytest.raises(storage_service.StoragePermissionError):
+        await service.finish_delete(volume.id, keep_model_files=True)
+    kept = store.get(volume.id)
+    assert kept is not None
+    assert kept.status == StorageVolumeStatus.READY
+    assert "administrator" in (kept.failure_detail or "").lower()
+
+
+def test_rendered_pv_guard_uses_kubectl_35_compatible_syntax(tmp_path):
+    import os
+    import re
+    import shutil
+    import subprocess
+
+    kubectl = shutil.which("kubectl")
+    if kubectl is None:
+        pytest.skip("kubectl is not installed")
+    volume = _local_disk_volume(
+        id="storage-kubectl-syntax",
+        status=StorageVolumeStatus.READY,
+        pvcName="prism-storage-storage-kubectl-syntax",
+        pvName="prism-storage-storage-kubectl-syntax",
+    )
+    script = storage_service.render_storage_cleanup_script(volume, keep_model_files=True)
+    guard = next(line.strip() for line in script.splitlines() if line.strip().startswith("if ! PV_INFO="))
+    match = re.search(r"\$\((kubectl get .*?) 2>/dev/null\)", guard)
+    assert match is not None, guard
+    command = match.group(1)
+    empty_kubeconfig = tmp_path / "empty-kubeconfig"
+    empty_kubeconfig.write_text("")
+    completed = subprocess.run(
+        ["bash", "-c", f'PV_NAME="test-pv"; {command}'],
+        env={**os.environ, "KUBECONFIG": str(empty_kubeconfig)},
+        capture_output=True,
+        text=True,
+        timeout=20,
+        check=False,
+    )
+    output = f"{completed.stdout}\n{completed.stderr}".lower()
+    assert completed.returncode != 0
+    assert "no need to specify a resource type" not in output
+    assert any(
+        token in output
+        for token in ("connection refused", "unable to connect", "couldn't get current server", "no such host")
+    )
+
+
+def test_named_pv_delete_requires_an_accepted_owner_and_no_live_conflict(monkeypatch):
+    volume = _local_disk_volume(
+        id="storage-guard-new",
+        status=StorageVolumeStatus.READY,
+        pvcName="prism-storage-storage-guard-new",
+        pvName="prism-storage-storage-guard-new",
+    )
+    pv = _pv_manifest(volume)
+    pv["metadata"]["labels"] = {"prism.ai/storage-volume-id": "storage-other"}
+    pv["spec"]["claimRef"] = {
+        "namespace": "llm-d-bench-storage",
+        "name": "prism-storage-storage-guard-new",
+    }
+
+    monkeypatch.setattr(storage_service, "_storage_owner_aliases", lambda *_args: [])
+    assert storage_service._pv_may_be_deleted_by_name(pv, volume) is False
+
+    monkeypatch.setattr(storage_service, "_storage_owner_aliases", lambda *_args: ["storage-other"])
+    assert storage_service._pv_may_be_deleted_by_name(pv, volume) is True
+
+
+def test_cleanup_script_drops_live_aliases_and_requires_no_live_conflict(monkeypatch):
+    volume = _local_disk_volume(
+        id="storage-script-alias",
+        status=StorageVolumeStatus.READY,
+        pvcName="prism-storage-storage-script-alias",
+        pvName="prism-storage-storage-script-alias",
+    )
+    monkeypatch.setattr(
+        storage_service,
+        "_storage_owner_aliases",
+        lambda *_args: ["storage-script-alias", "storage-live"],
+    )
+    script = storage_service.render_storage_cleanup_script(
+        volume,
+        keep_model_files=True,
+        live_volume_ids=["storage-live"],
+    )
+    assert "ACCEPTED_PV_OWNER_IDS=storage-script-alias" in script
+    assert "storage-live" in script  # only as OTHER_VOLUME_IDS, not accepted
+    assert "ACCEPTED_PV_OWNER_IDS='storage-script-alias storage-live'" not in script
+    assert '[ "$PV_OWNED" = true ] && [ "$PV_OTHER" = false ]' in script
+
+
+def test_adopted_volume_satellite_names_follow_the_recorded_pvc():
+    # Adoption reuses retained objects whose names need not be prism-storage-<id>.
+    volume = _nfs_volume(
+        id="storage-562d1887",
+        pvcName="prism-storage-storage-955fe625",
+        pvName="prism-storage-storage-955fe625",
+    )
+    namespace = "lens-deploy-01"
+    pv = storage_service._satellite_pv_manifest(volume, namespace=namespace)
+    pvc = storage_service._satellite_pvc_manifest(volume, namespace=namespace)
+
+    assert pvc["metadata"]["name"] == "prism-storage-storage-955fe625"
+    assert pv["metadata"]["name"] == "prism-storage-storage-955fe625-mnt-lens-deploy-01"
+    assert pv["spec"]["claimRef"] == {"namespace": namespace, "name": "prism-storage-storage-955fe625"}
+    assert pvc["spec"]["volumeName"] == pv["metadata"]["name"]
+    assert storage_service._pvc_name(volume) == "prism-storage-storage-955fe625"
+    assert storage_service._pv_name(volume) == "prism-storage-storage-955fe625"
+
+
+@pytest.mark.asyncio
+async def test_ensure_mount_in_namespace_uses_adopted_names_for_the_satellite(monkeypatch):
+    runner = FakeRunner(ok=True)
+    monkeypatch.setattr(storage_service, "scoped_runner", lambda cluster_id: runner)
+
+    async def _no_op_namespace(namespace, *, cluster_id):
+        return None
+
+    monkeypatch.setattr(storage_service, "_ensure_namespace", _no_op_namespace)
+    applied: list[list[dict]] = []
+
+    async def _capture(manifests, *, cluster_id):
+        applied.append(manifests)
+
+    monkeypatch.setattr(storage_service, "_kubectl_apply_list", _capture)
+    volume = _nfs_volume(
+        id="storage-562d1887",
+        pvcName="prism-storage-storage-955fe625",
+        pvName="prism-storage-storage-955fe625",
+    )
+
+    result = await storage_service.ensure_mount_in_namespace(volume, namespace="lens-deploy-01", cluster_id="cluster-1")
+
+    assert result == "prism-storage-storage-955fe625"
+    assert len(applied) == 1
+    pv, pvc = applied[0]
+    assert pvc["metadata"]["name"] == "prism-storage-storage-955fe625"
+    assert pv["metadata"]["name"] == "prism-storage-storage-955fe625-mnt-lens-deploy-01"
+    assert pv["spec"]["claimRef"]["name"] == "prism-storage-storage-955fe625"

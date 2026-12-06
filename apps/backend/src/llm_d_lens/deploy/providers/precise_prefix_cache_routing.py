@@ -58,6 +58,7 @@ from llm_d_lens.deploy.providers.hardware_profile import (
 )
 from llm_d_lens.deploy.providers.model_cache_environment import model_cache_environment
 from llm_d_lens.deploy.providers.storage_mount import resolve_mount
+from llm_d_lens.infrastructure import yaml_dumps, yaml_dumps_all
 from llm_d_lens.versions import router_chart_version
 
 # Upstream sample calibration is used only during the short bootstrap interval
@@ -234,7 +235,7 @@ class PrecisePrefixCacheRoutingAdapter:
         documents = await self._kustomize_build(self._modelserver_source)
         self._patch_modelserver(documents, parameters)
         manifest = directory / "manifest.yaml"
-        manifest.write_text(yaml.safe_dump_all(documents, sort_keys=False), encoding="utf-8")
+        manifest.write_text(yaml_dumps_all(documents, sort_keys=False), encoding="utf-8")
 
         if parameters["router_values_override"]:
             (directory / "router-values-override.yaml").write_text(
@@ -787,8 +788,8 @@ class PrecisePrefixCacheRoutingAdapter:
                 item for item in plugins_config["plugins"] if item["type"] == "prefix-cache-affinity-filter"
             )
             affinity_filter["parameters"]["peakPrefillThroughput"] = peak_prefill_throughput
-        base["router"]["epp"]["pluginsCustomConfig"][plugins_file] = yaml.safe_dump(plugins_config, sort_keys=False)
-        return yaml.safe_dump(base, sort_keys=False)
+        base["router"]["epp"]["pluginsCustomConfig"][plugins_file] = yaml_dumps(plugins_config, sort_keys=False)
+        return yaml_dumps(base, sort_keys=False)
 
     @staticmethod
     def _extract_calibration_chunk_size(manifest_text: str) -> int:

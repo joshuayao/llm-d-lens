@@ -42,6 +42,7 @@ import {
     completeExecution,
     componentDetection,
     executeOperation,
+    executionCompletionProgress,
     getCluster,
     permissionCheck,
     permissionDetails,
@@ -52,6 +53,7 @@ import {
 } from './clusterPermissionBackend';
 import {
     CAPACITY_PATTERN,
+    LENS_HF_SECRET_NAME,
     REPO_ID_PATTERN,
     WIZARD_STEP_IDS,
     canExecuteOperationRun,
@@ -109,6 +111,36 @@ import {
 import { PermissionHandoffPanel } from './PermissionHandoffPanel';
 
 const KUBECONFIG_GUIDE_URL = 'https://llm-d-incubation.github.io/llm-d-lens/user-guide/clusters#kubeconfig-permissions';
+
+const COMPLETION_POLL_MS = 1000;
+
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+function completionProgressError(problem) {
+    const error = new Error(problem?.detail || problem?.error || 'Could not complete cluster setup');
+    if (problem && typeof problem === 'object') Object.assign(error, problem);
+    return error;
+}
+
+function completionProgressRows(progress) {
+    return (progress?.operations || []).map((item) => ({
+        key: item.id,
+        label: item.title || item.id,
+        state: item.state === 'done' || item.state === 'warning' || item.state === 'failed'
+            ? item.state
+            : item.state === 'running'
+                ? 'running'
+                : 'pending',
+        detail: item.detail || undefined,
+    }));
+}
+
+function mergeProgressRows(current, rows) {
+    if (!rows.length) return current;
+    const merged = new Map(current.map((row) => [row.key, row]));
+    for (const row of rows) merged.set(row.key, { ...(merged.get(row.key) || {}), ...row });
+    return [...merged.values()];
+}
 
 const STEPS = [
     { id: 'basics', label: 'Basic Info', icon: Server },
@@ -462,7 +494,7 @@ export function CreateClusterWizard({ onClose, onCreated }) {
     const [secretNamespaceMode, setSecretNamespaceMode] = useState('');
     const [handoffNamespace, setHandoffNamespace] = useState('');
     // Suffix the Secret name so two clusters sharing an API server never collide.
-    const [secretName, setSecretName] = useState(() => `hf-token-${crypto.randomUUID().slice(0, 8)}`);
+    const [secretName, setSecretName] = useState(() => 'lens-hf-token');
     const [hfToken, setHfToken] = useState('');
     const [hfTokenSaved, setHfTokenSaved] = useState(false);
     const [inlineToken, setInlineToken] = useState('');
@@ -935,6 +967,7 @@ export function CreateClusterWizard({ onClose, onCreated }) {
                                     status = await adminHandoffStatus(resumedCluster.id);
                                     if (!isCurrent()) return;
                                     setHandoffInfo(status || null);
+                                    setFinishStatus(operationProgressForLedger(report, effectiveLedger, status?.marker));
                                 } catch (statusError) {
                                     if (!isCurrent()) return;
                                     setHandoffError(errorMessage(statusError, 'Could not load the Orchestration administrator handoff'));
@@ -968,7 +1001,7 @@ export function CreateClusterWizard({ onClose, onCreated }) {
                                         });
                                         if (!isCurrent()) return;
                                         setExecutionToken(verified.token || null);
-                                        setFinishStatus(operationProgressForLedger(report, freshLedger));
+                                        setFinishStatus(operationProgressForLedger(report, freshLedger, verified.body?.marker));
                                     } catch (verifyError) {
                                         if (!isCurrent()) return;
                                         const action = verificationFailureAction(verifyError);
@@ -1128,6 +1161,7 @@ export function CreateClusterWizard({ onClose, onCreated }) {
             try {
                 status = await adminHandoffStatus(clusterId);
                 setHandoffInfo(status || null);
+                if (report) setFinishStatus(operationProgressForLedger(report, ledger ?? operationLedger, status?.marker));
             } catch (statusError) {
                 setHandoffInfo(null);
                 setHandoffError(errorMessage(statusError, 'Could not load the Orchestration administrator handoff'));
@@ -1178,7 +1212,7 @@ export function CreateClusterWizard({ onClose, onCreated }) {
                         ? await refreshOperationLedger(clusterId, { reportPlanHash: report?.planHash || null })
                         : currentLedger;
                     setExecutionToken(verified.token || null);
-                    if (report) setFinishStatus(operationProgressForLedger(report, freshLedger));
+                    if (report) setFinishStatus(operationProgressForLedger(report, freshLedger, verifiedBody?.marker));
                 } catch (verifyError) {
                     const action = verificationFailureAction(verifyError);
                     if (action.blocked) {
@@ -1206,7 +1240,7 @@ export function CreateClusterWizard({ onClose, onCreated }) {
                 }
             } else if (!hasHfTokenForRun || Boolean(report?.planHash && report.planHash !== planHash)) {
                 const freshLedger = await refreshOperationLedger(clusterId, { reportPlanHash: report?.planHash || null });
-                if (report) setFinishStatus(operationProgressForLedger(report, freshLedger));
+                if (report) setFinishStatus(operationProgressForLedger(report, freshLedger, status?.marker));
             }
         } finally {
             setHandoffBusy(false);
@@ -1743,6 +1777,12 @@ export function CreateClusterWizard({ onClose, onCreated }) {
                         setError('Another execution run is active for this cluster. Wait for it to finish or cancel it.');
                         return;
                     }
+                    if (action.reason === 'not_required') {
+                        setNotice(errorMessage(stepError, 'That operation is no longer needed; refreshing the operation list.'));
+                        setExecutionFailedKey(null);
+                        await runPermissionCheck({ ledgerOverride: ledger, tokenOverride: token });
+                        continue;
+                    }
                     if (action.markFailed) {
                         ledger = { ...ledger, [operation.id]: 'failed' };
                         setOperationLedger(ledger);
@@ -1795,7 +1835,16 @@ export function CreateClusterWizard({ onClose, onCreated }) {
                 setFinishStatus(statuses);
             }
 
-            await completeExecution(cluster.id, { planHash, token });
+            let completion = await completeExecution(cluster.id, { planHash, token, background: true });
+            setFinishStatus((current) => mergeProgressRows(current, completionProgressRows(completion)));
+            while (completion?.status === 'running') {
+                await sleep(COMPLETION_POLL_MS);
+                completion = await executionCompletionProgress(cluster.id);
+                setFinishStatus((current) => mergeProgressRows(current, completionProgressRows(completion)));
+            }
+            if (completion?.status === 'failed') {
+                throw completionProgressError(completion.error);
+            }
             setExecutionToken(null);
             clearExecutionToken(cluster.id);
             const detail = await getCluster(cluster.id);
@@ -1832,7 +1881,7 @@ export function CreateClusterWizard({ onClose, onCreated }) {
             } else if (action.reason === 'unauthorized') {
                 setError('The kubeconfig credentials are invalid or expired. Update the cluster credential and run the check again.');
             } else if (action.reason === 'incomplete') {
-                setError('The backend has not recorded every operation. Retry the incomplete operations, then complete again.');
+                setError(errorMessage(nextError, 'The backend has not recorded every operation. Retry the incomplete operations, then complete again.'));
             } else if (action.reason === 'lens_failed') {
                 setError('A Lens operation did not finish. The execution token is still valid; retry Complete.');
             } else if (action.reason === 'monitoring_failed') {
@@ -2704,7 +2753,18 @@ export function CreateClusterWizard({ onClose, onCreated }) {
                                 </div>
                                 <div>
                                     <Label htmlFor="wizard-secret-name">Secret name</Label>
-                                    <Input id="wizard-secret-name" value={secretName} onChange={(event) => setSecretName(event.target.value)} />
+                                    <Input
+                                        id="wizard-secret-name"
+                                        value={hfTokenExternal ? secretName : LENS_HF_SECRET_NAME}
+                                        onChange={(event) => setSecretName(event.target.value)}
+                                        disabled={!hfTokenExternal}
+                                        readOnly={!hfTokenExternal}
+                                    />
+                                    {!hfTokenExternal && (
+                                        <p className="mt-1 text-[11px] text-theme-muted">
+                                            Fixed per Lens namespace so a reused namespace needs no administrator.
+                                        </p>
+                                    )}
                                 </div>
                             </div>
                             <div>
@@ -3096,7 +3156,9 @@ export function CreateClusterWizard({ onClose, onCreated }) {
                                             : component.action === 'install'
                                                 ? 'Will install'
                                                 : component.action === 'skip'
-                                                    ? 'Skip (existing)'
+                                                    ? component.metadata?.source === 'admin-record'
+                                                        ? 'Reused admin verification'
+                                                        : 'Skip (existing)'
                                                     : 'Needs admin';
                                         return (
                                             <li key={component.key} className="flex flex-wrap items-start justify-between gap-2 py-2 first:pt-0 last:pb-0">
@@ -3297,6 +3359,7 @@ export function CreateClusterWizard({ onClose, onCreated }) {
                                                     {item.state === 'running' && <Spinner size="xs" className="text-sky-600 dark:text-sky-400" />}
                                                     {item.state === 'done' && <Check size={14} className="text-emerald-600 dark:text-emerald-400" aria-hidden="true" />}
                                                     {item.state === 'failed' && <span className="text-rose-600 dark:text-rose-400" aria-hidden="true">&#10007;</span>}
+                                                    {item.state === 'warning' && <AlertTriangle size={14} className="text-amber-600 dark:text-amber-400" aria-hidden="true" />}
                                                     {item.state === 'pending' && <span className="h-2 w-2 rounded-full bg-slate-600" aria-hidden="true" />}
                                                 </span>
                                                 <div className="min-w-0 flex-1">
@@ -3304,7 +3367,7 @@ export function CreateClusterWizard({ onClose, onCreated }) {
                                                         {item.label}
                                                     </p>
                                                     {item.detail && (
-                                                        <p className="mt-0.5 break-words text-[11px] text-rose-600 dark:text-rose-300">{item.detail}</p>
+                                                        <p className={cn('mt-0.5 break-words text-[11px]', item.state === 'warning' ? 'text-amber-700 dark:text-amber-300' : 'text-rose-600 dark:text-rose-300')}>{item.detail}</p>
                                                     )}
                                                 </div>
                                             </li>

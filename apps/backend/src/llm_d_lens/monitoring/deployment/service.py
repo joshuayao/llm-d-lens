@@ -30,13 +30,13 @@ from collections.abc import Mapping
 from typing import Any, Literal
 
 import httpx
-import yaml
 
 from llm_d_lens.deploy.executions import (
     DeploymentExecutionNotFoundError,
     get_execution_context,
     list_execution_contexts,
 )
+from llm_d_lens.infrastructure import yaml_dumps, yaml_dumps_all
 from llm_d_lens.infrastructure.kubernetes import (
     list_resources,
     scoped_runner,
@@ -741,7 +741,7 @@ def render_deployment_monitoring_admin_script(
     ]
 
     if action in {"install", "enable"}:
-        metrics_reader_yaml = yaml.safe_dump_all(
+        metrics_reader_yaml = yaml_dumps_all(
             _cluster_metrics_reader_manifests(
                 "__PROMETHEUS_SA__",
                 monitoring_namespace=mon_ns,
@@ -749,7 +749,7 @@ def render_deployment_monitoring_admin_script(
             ),
             sort_keys=False,
         ).rstrip()
-        modelserver_and_marker_yaml = yaml.safe_dump_all(
+        modelserver_and_marker_yaml = yaml_dumps_all(
             [
                 _modelserver_pod_monitor(target_ns, extra_labels=monitor_labels),
                 _marker_configmap(target_ns, "enabled"),
@@ -782,7 +782,7 @@ def render_deployment_monitoring_admin_script(
                 "name": epp_name,
                 "labels": _sanitize_k8s_labels(epp_service.get("labels")),
             }
-            sm_yaml = yaml.safe_dump(
+            sm_yaml = yaml_dumps(
                 _epp_service_monitor(target_ns, safe_epp, extra_labels=monitor_labels), sort_keys=False
             ).rstrip()
             lines.extend(
@@ -796,7 +796,7 @@ def render_deployment_monitoring_admin_script(
             raw_epp_sa = epp_service.get("service_account")
             if raw_epp_sa:
                 epp_sa = _validate_k8s_name(str(raw_epp_sa), "epp_service.service_account")
-                binding_yaml = yaml.safe_dump(
+                binding_yaml = yaml_dumps(
                     _epp_auth_delegator_binding(target_ns, epp_sa),
                     sort_keys=False,
                 ).rstrip()
@@ -811,7 +811,7 @@ def render_deployment_monitoring_admin_script(
             else:
                 match_labels = _match_labels(safe_epp)
                 selector_arg = ",".join(f"{k}={v}" for k, v in match_labels.items())
-                binding_template_yaml = yaml.safe_dump(
+                binding_template_yaml = yaml_dumps(
                     _epp_auth_delegator_binding(target_ns, "__EPP_SA__"),
                     sort_keys=False,
                 ).rstrip()
@@ -848,7 +848,7 @@ def render_deployment_monitoring_admin_script(
                     ]
                 )
         else:
-            sm_template_yaml = yaml.safe_dump(
+            sm_template_yaml = yaml_dumps(
                 {
                     "apiVersion": "monitoring.coreos.com/v1",
                     "kind": "ServiceMonitor",
@@ -873,7 +873,7 @@ def render_deployment_monitoring_admin_script(
                 },
                 sort_keys=False,
             ).rstrip()
-            binding_template_yaml = yaml.safe_dump(
+            binding_template_yaml = yaml_dumps(
                 _epp_auth_delegator_binding(target_ns, "__EPP_SA__"),
                 sort_keys=False,
             ).rstrip()
@@ -963,7 +963,7 @@ def render_deployment_monitoring_admin_script(
             ]
         )
         if action == "disable":
-            disabled_marker_yaml = yaml.safe_dump(
+            disabled_marker_yaml = yaml_dumps(
                 _marker_configmap(target_ns, "disabled"),
                 sort_keys=False,
             ).rstrip()
@@ -1261,7 +1261,7 @@ async def _apply_manifests(
     if epp_service:
         namespace_manifests.append(_epp_service_monitor(namespace, epp_service, extra_labels=monitor_labels))
     namespace_manifests.append(_modelserver_pod_monitor(namespace, extra_labels=monitor_labels))
-    ns_document = yaml.safe_dump_all(namespace_manifests, sort_keys=False)
+    ns_document = yaml_dumps_all(namespace_manifests, sort_keys=False)
 
     ns_result = await _runner(cluster_id).run(
         ["kubectl", "apply", "-n", namespace, "-f", "-"],
@@ -1299,7 +1299,7 @@ async def _apply_manifests(
         )
 
     if cluster_manifests:
-        cluster_document = yaml.safe_dump_all(cluster_manifests, sort_keys=False)
+        cluster_document = yaml_dumps_all(cluster_manifests, sort_keys=False)
         cluster_result = await _runner(cluster_id).run(
             ["kubectl", "apply", "-f", "-"],
             input=cluster_document,
@@ -1426,7 +1426,7 @@ async def _apply_marker(
     action: Literal["install", "enable", "disable", "uninstall"] = "disable",
     execution_id: str | None = None,
 ):
-    document = yaml.safe_dump(_marker_configmap(namespace, state), sort_keys=False)
+    document = yaml_dumps(_marker_configmap(namespace, state), sort_keys=False)
     result = await _runner(cluster_id).run(
         ["kubectl", "apply", "-n", namespace, "-f", "-"],
         input=document,

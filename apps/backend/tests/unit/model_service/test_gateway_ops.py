@@ -1696,8 +1696,9 @@ async def test_reconcile_maps_public_model_name_to_served_model_name(monkeypatch
     assert "value: qwen3-0.6b" in manifest
     assert "modelRewrite: Qwen/Qwen3-0.6B" in manifest
     assert "name: qwen-pool" in manifest
-    assert "lens.llm-d.ai/cluster-id: cluster-a" in manifest
-    assert "lens.llm-d.ai/rewrite-managed: 'true'" in manifest
+    labels = yaml.safe_load(manifest)["metadata"]["labels"]
+    assert labels["lens.llm-d.ai/cluster-id"] == "cluster-a"
+    assert labels["lens.llm-d.ai/rewrite-managed"] == "true"
 
 
 def _seed_epp_member(

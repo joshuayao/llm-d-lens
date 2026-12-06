@@ -102,7 +102,7 @@ def test_normalize_fills_defaults_and_is_stable():
     plan = _normalized()
 
     assert plan.plan_version == PLAN_VERSION
-    assert plan.hf_token_secret.secret_name == "hf-token-01234567"  # noqa: S105 - a Kubernetes Secret name
+    assert plan.hf_token_secret.secret_name == "lens-hf-token"  # noqa: S105 - a Kubernetes Secret name  # noqa: S105 - a Kubernetes Secret name
     assert plan.storage.namespace == LENS_NAMESPACE
 
     again = normalize_plan(plan, cluster_id=CLUSTER_ID)
@@ -130,10 +130,10 @@ def test_spec_change_only_changes_plan_hash():
     assert plan_hash(changed) != plan_hash(plan)
 
 
-def test_hf_secret_name_defaults_from_cluster_id_not_plan_hash():
+def test_hf_secret_name_defaults_namespace_stable():
     plan = _normalized()
 
-    assert plan.hf_token_secret.secret_name == f"hf-token-{CLUSTER_ID[:8]}"
+    assert plan.hf_token_secret.secret_name == "lens-hf-token"  # noqa: S105 - a Kubernetes Secret name
     # Re-saving the same plan must not produce a different default name.
     assert normalize_plan(plan, cluster_id=CLUSTER_ID).hf_token_secret.secret_name == plan.hf_token_secret.secret_name
 
@@ -679,7 +679,7 @@ def test_secret_and_gateway_names_allow_dns1123_subdomains():
             "secretNamespace": "lens-gateway",
         }
     )
-    assert long_plan.hf_token_secret.secret_name == long_name
+    assert long_plan.hf_token_secret.secret_name == long_name  # noqa: S105 - a Kubernetes Secret name
 
 
 @pytest.mark.parametrize(
@@ -1573,3 +1573,16 @@ def test_is_monitoring_only_plan_is_fail_closed_for_resource_owning_stack_keys()
         is_monitoring_only_plan({"gateway": {"provider": "istio"}, "stack": {"vllmImage": "vllm/vllm-openai:v0.8.5"}})
         is False
     )
+
+
+def test_create_secret_preserves_an_explicit_name_instead_of_silently_overriding_it():
+    # Reading a legacy stored plan must keep its recorded name; the save API,
+    # not normalization, rejects a different explicit name for new plans.
+    plan = _normalized(
+        hfTokenSecret={
+            "tokenSource": "create-secret",
+            "secretName": "hf-token-ad70b03d",
+            "secretNamespace": "lens-e2e-x",
+        }
+    )
+    assert plan.hf_token_secret.secret_name == "hf-token-ad70b03d"  # noqa: S105 - Kubernetes Secret name

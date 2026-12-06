@@ -219,11 +219,11 @@ export function StorageManagementPage({ initialClusterId = '', initialVolumeId =
         closeDialog();
     };
 
-    const handleDelete = async (keepModelFiles) => {
+    const handleDelete = async (options) => {
         const volumeId = selected.id;
         setMutatingId(volumeId);
         try {
-            const updated = await deleteStorageVolume(volumeId, { keepModelFiles });
+            const updated = await deleteStorageVolume(volumeId, options);
             if (updated?.id) {
                 setItems((current) => current.map((item) => (item.id === updated.id ? updated : item)));
             } else {

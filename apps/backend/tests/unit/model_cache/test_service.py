@@ -483,6 +483,7 @@ async def test_delete_entries_for_volume_deletes_files_and_waits_for_completion(
 @pytest.mark.asyncio
 async def test_import_existing_models_creates_ready_entries_for_discovered_repos(monkeypatch, service):
     volume = _volume(kind=StorageVolumeKind.NFS, localDisk=None)
+    monkeypatch.setattr(service_module, "_volume_and_cluster_are_live", lambda _volume: True)
 
     async def fake_scan(volume, *, cluster_id):
         return {"org/model-a": ["*"], "org/model-b": ["*"]}
@@ -503,6 +504,7 @@ async def test_import_existing_models_reports_partial_local_disk_coverage(monkey
     those nodes as ``ready`` so the existing node-drift/"Sync new nodes" flow
     detects the other cluster nodes are still missing it."""
     volume = _volume()  # local-disk, per _volume()'s defaults
+    monkeypatch.setattr(service_module, "_volume_and_cluster_are_live", lambda _volume: True)
 
     async def fake_scan(volume, *, cluster_id):
         return {"org/model": ["node-a"]}
@@ -520,6 +522,7 @@ async def test_import_existing_models_reports_partial_local_disk_coverage(monkey
 @pytest.mark.asyncio
 async def test_import_existing_models_skips_already_tracked_repos(monkeypatch, service):
     volume = _volume(kind=StorageVolumeKind.NFS, localDisk=None)
+    monkeypatch.setattr(service_module, "_volume_and_cluster_are_live", lambda _volume: True)
     from llm_d_lens.model_cache.contracts import ModelCacheEntry
 
     existing = ModelCacheEntry(
@@ -1686,3 +1689,20 @@ async def test_wait_until_removed_exits_immediately_when_entry_leaves_deleting(m
     await service._wait_until_removed(entry.id)
     assert sleep_calls == []
     assert service._store.get(entry.id).status == ModelCacheEntryStatus.FAILED
+
+
+@pytest.mark.asyncio
+async def test_import_existing_models_ignores_a_deleted_volume_or_cluster(monkeypatch, service):
+    volume = _volume(kind=StorageVolumeKind.NFS, localDisk=None)
+    monkeypatch.setattr(service_module, "_volume_and_cluster_are_live", lambda _volume: False)
+    scan_calls = []
+
+    async def fake_scan(volume, *, cluster_id):
+        scan_calls.append(volume.id)
+        return {"org/model": ["*"]}
+
+    monkeypatch.setattr(jobs_module, "scan_existing_models", fake_scan)
+    created = await service.import_existing_models(volume)
+    assert created == []
+    assert scan_calls == []
+    assert service._store.list_for_volume(volume.id) == []

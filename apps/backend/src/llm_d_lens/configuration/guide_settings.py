@@ -9,6 +9,8 @@ from typing import Any
 
 import yaml
 
+from llm_d_lens.infrastructure import yaml_dumps
+
 from .manifest_facts import _invocation_tokens, _option
 from .router_compatibility import compatible_router_values, compose_prefix_routing, configure_slice_routing
 
@@ -131,7 +133,7 @@ def validate_guide_settings(content: dict[str, Any], manifest: str, guide: str) 
             )
             token.setdefault("parameters", {})["modelName"] = content["model"]["name"]
             index.setdefault("parameters", {}).setdefault("tokenProcessorConfig", {})["blockSizeTokens"] = size
-            epp["pluginsCustomConfig"][key] = yaml.safe_dump(plugins)
+            epp["pluginsCustomConfig"][key] = yaml_dumps(plugins)
             if epp.get("replicas", 1) != 1:
                 raise ValueError("Precise token-load routing requires one EPP replica")
         except (KeyError, StopIteration, TypeError) as error:

@@ -27,6 +27,7 @@ from llm_d_lens.deploy.data_plane import PLAINTEXT_EPP_VALUES_PATH
 from llm_d_lens.deploy.providers.hardware_profile import resolve_cluster_vllm_image
 from llm_d_lens.hardware.registry import all_profiles
 from llm_d_lens.hardware.resolver import resolve_by_device_class, resolve_by_resource
+from llm_d_lens.infrastructure import yaml_dumps, yaml_dumps_all
 from llm_d_lens.infrastructure.kubernetes import (
     CONTROL_PLANE_TAINT_KEYS,
     common_cluster_static_tolerations,
@@ -69,7 +70,7 @@ CLUSTER_KINDS = {
 
 
 def dump(parsed: list[dict]) -> str:
-    return yaml.safe_dump_all(parsed, sort_keys=False, width=100000)
+    return yaml_dumps_all(parsed, sort_keys=False, width=100000)
 
 
 def text_input(value, limit=5_000_000) -> str:
@@ -376,7 +377,7 @@ def _reconcile_envoy_ext_proc_transport(parsed: list[dict]) -> None:
                         hc.pop("tls_options", None)
                         modified = True
         if modified:
-            data["envoy.yaml"] = yaml.safe_dump(envoy_cfg, sort_keys=False)
+            data["envoy.yaml"] = yaml_dumps(envoy_cfg, sort_keys=False)
 
 
 async def render_unit(root: Path, catalog: dict, selection: dict) -> dict:
@@ -407,7 +408,7 @@ async def render_unit(root: Path, catalog: dict, selection: dict) -> dict:
                 wrapper = directory / "component"
                 wrapper.mkdir()
                 (wrapper / "kustomization.yaml").write_text(
-                    yaml.safe_dump(
+                    yaml_dumps(
                         {
                             "apiVersion": "kustomize.config.k8s.io/v1beta1",
                             "kind": "Kustomization",

@@ -6052,6 +6052,7 @@ def test_plan_operation_gates_share_the_satisfaction_pending_set(monkeypatch):
             "operations": ["gateway.manifests"],
         }
         states = {"monitoring": {"state": "skipped-existing"}}
+        record_states = {"gateway.namespace": "done", "gateway.manifests": "done"}
 
         # The permission and execute gates do not trust a marker the run has not recorded.
         statuses = cluster_router._operation_satisfaction(
@@ -6061,6 +6062,7 @@ def test_plan_operation_gates_share_the_satisfaction_pending_set(monkeypatch):
             marker=marker,
             report=report,
             trust_marker=False,
+            record_states=record_states,
         )
         pending_admin = {operation_id for operation_id, status in statuses.items() if status == "pending-admin"}
         pending_user = {operation_id for operation_id, status in statuses.items() if status == "pending-user"}
@@ -6080,7 +6082,9 @@ def test_plan_operation_gates_share_the_satisfaction_pending_set(monkeypatch):
         assert statuses["inotify.daemonset"] == "done-ledger"
         assert statuses["monitoring.stack"] == "satisfied-detection"
         assert statuses["gateway.exposure"] == "lens"
-        assert statuses["gateway.namespace"] == "pending-admin"
+        assert statuses["gateway.namespace"] == "satisfied-record"
+        # Per-cluster/plan-identity ops (the Gateway manifests) stay admin even
+        # when an old record says they ran.
         assert statuses["gateway.manifests"] == "pending-admin"
 
         # Permission-check exposes exactly the pending set after pruning.
@@ -6095,6 +6099,11 @@ def test_plan_operation_gates_share_the_satisfaction_pending_set(monkeypatch):
             cluster.id,
             operations,
             current_admin_ids=sorted(pending_admin),
+            satisfied_ids=(
+                operation_id
+                for operation_id, status in statuses.items()
+                if status in cluster_router._DONE_OPERATION_STATUSES
+            ),
         )
         assert set(effective_admin) == pending_admin
 
@@ -6114,6 +6123,7 @@ def test_plan_operation_gates_share_the_satisfaction_pending_set(monkeypatch):
             marker=marker,
             report=report,
             trust_marker=True,
+            record_states=record_states,
         )
         verify_pending_admin = {
             operation_id for operation_id, status in verify_statuses.items() if status == "pending-admin"
@@ -6238,3 +6248,371 @@ async def test_execute_user_operation_rejects_unmet_dependencies_with_409(monkey
     assert error.value.status_code == 409
     assert error.value.code == "operation_dependency_missing"
     assert "hf-secret.namespace" in error.value.message
+
+
+@pytest.mark.asyncio
+async def test_monitoring_dashboards_apply_failure_returns_visible_warning(monkeypatch):
+    from types import SimpleNamespace
+
+    from llm_d_lens.cluster import execution
+    from llm_d_lens.monitoring.cluster_stack import service as stack_service
+
+    async def fail_apply(*_args, **_kwargs):
+        raise RuntimeError(
+            "unable to decode STDIN: json: cannot unmarshal number into Go struct field "
+            "ObjectMeta.metadata.labels of type string"
+        )
+
+    monkeypatch.setattr(stack_service, "apply_cluster_dashboards", fail_apply)
+    monkeypatch.setattr(execution, "execute_lens_operation", _ORIGINAL_EXECUTE_LENS_OPERATION)
+    operation = SimpleNamespace(
+        id="monitoring.dashboards",
+        lens_action="monitoring-dashboards",
+        apply=SimpleNamespace(wait=()),
+    )
+    plan = SimpleNamespace(
+        monitoring=SimpleNamespace(namespace="monitoring", grafana_namespace="monitoring"),
+        lens_namespace="lens-x",
+    )
+
+    warning = await execution.execute_lens_operation(
+        "c-dashboard-warning",
+        plan,
+        operation,
+        runner=SimpleNamespace(),
+    )
+
+    assert warning is not None
+    assert "Grafana dashboards were not applied" in warning
+    assert "cannot unmarshal number" in warning
+
+
+def test_async_complete_returns_a_progress_record_and_finalizes(monkeypatch):
+    async def _lens(*_args, **_kwargs):
+        return None
+
+    monkeypatch.setattr(execution, "execute_lens_operation", _lens)
+    cluster = _cluster("async-complete-cluster")
+    with TestClient(app) as client:
+        stored = _store_plan(
+            client,
+            cluster,
+            monitoring={"mode": "existing", "prometheusUrl": "http://10.0.0.5:9090"},
+        )
+        state = _stored_state(cluster.id)
+        operations = cluster_router.build_operations(
+            state.plan,
+            cluster_id=cluster.id,
+            storage_volume=cluster_router._plan_storage_volume(state.plan, cluster.id),
+        )
+        token = execution.acquire(cluster.id)
+        for operation in operations:
+            if operation.executor != "lens":
+                assert execution.mark_operation(cluster.id, token, operation.id, "user_done") is True
+        started = client.post(
+            f"/api/cluster/clusters/{cluster.id}/execution/complete",
+            headers={**_headers(stored["planHash"], token), "X-Lens-Async-Completion": "1"},
+        )
+        progress = client.get(
+            f"/api/cluster/clusters/{cluster.id}/execution/complete/progress",
+            headers=_headers(stored["planHash"], token),
+        )
+
+    assert started.status_code == 202, started.text
+    assert started.json()["status"] == "running"
+    assert progress.status_code == 200, progress.text
+    body = progress.json()
+    assert body["status"] == "succeeded"
+    assert body["phase"] == "done"
+    assert all(item["state"] == "done" for item in body["operations"])
+    assert registry.get_cluster(cluster.id).draft is False
+    assert execution.is_completed(cluster.id, stored["planHash"]) is True
+
+
+def test_async_complete_progress_records_a_lens_failure(monkeypatch):
+    async def _lens(*_args, **_kwargs):
+        raise execution.OperationExecutionError(
+            "lens operation failed",
+            status_code=504,
+            code="lens_operation_failed",
+        )
+
+    monkeypatch.setattr(execution, "execute_lens_operation", _lens)
+    cluster = _cluster("async-complete-failure-cluster")
+    with TestClient(app) as client:
+        stored = _store_plan(
+            client,
+            cluster,
+            monitoring={"mode": "existing", "prometheusUrl": "http://10.0.0.5:9090"},
+        )
+        state = _stored_state(cluster.id)
+        operations = cluster_router.build_operations(
+            state.plan,
+            cluster_id=cluster.id,
+            storage_volume=cluster_router._plan_storage_volume(state.plan, cluster.id),
+        )
+        token = execution.acquire(cluster.id)
+        for operation in operations:
+            if operation.executor != "lens":
+                assert execution.mark_operation(cluster.id, token, operation.id, "user_done") is True
+        started = client.post(
+            f"/api/cluster/clusters/{cluster.id}/execution/complete",
+            headers={**_headers(stored["planHash"], token), "X-Lens-Async-Completion": "1"},
+        )
+        progress = client.get(
+            f"/api/cluster/clusters/{cluster.id}/execution/complete/progress",
+            headers=_headers(stored["planHash"], token),
+        )
+
+    assert started.status_code == 202, started.text
+    body = progress.json()
+    assert body["status"] == "failed"
+    assert body["error"]["code"] == "lens_operation_failed"
+    assert body["error"]["status"] == 504
+    assert execution.state(cluster.id)["token"] == token
+    assert registry.get_cluster(cluster.id).draft is True
+
+
+def test_async_complete_with_pending_user_operations_reports_the_user_phase(monkeypatch):
+    cluster = _cluster("async-incomplete-phase-cluster")
+    with TestClient(app) as client:
+        stored = _store_plan(
+            client,
+            cluster,
+            monitoring={"mode": "existing", "prometheusUrl": "http://10.0.0.5:9090"},
+        )
+        state = _stored_state(cluster.id)
+        operations = cluster_router.build_operations(
+            state.plan,
+            cluster_id=cluster.id,
+            storage_volume=cluster_router._plan_storage_volume(state.plan, cluster.id),
+        )
+        token = execution.acquire(cluster.id)
+        first_pending = next(operation.id for operation in operations if operation.executor != "lens")
+        started = client.post(
+            f"/api/cluster/clusters/{cluster.id}/execution/complete",
+            headers={**_headers(stored["planHash"], token), "X-Lens-Async-Completion": "1"},
+        )
+        progress = client.get(
+            f"/api/cluster/clusters/{cluster.id}/execution/complete/progress",
+            headers=_headers(stored["planHash"], token),
+        )
+
+    assert started.status_code == 202, started.text
+    body = progress.json()
+    assert body["status"] == "failed"
+    assert body["phase"] == "user-operations"
+    assert first_pending in body["detail"]
+    assert "Run the remaining user operations first" in body["error"]["detail"]
+    assert first_pending in body["error"]["missing_operations"]
+
+
+def test_record_satisfied_monitor_operation_clears_permission_check_and_completes(monkeypatch):
+    from llm_d_lens.cluster import component_detection
+
+    cluster = _cluster("record-satisfied-complete")
+    monitor_id = "monitoring.accelerator.intel_gpu.monitor"
+
+    async def fake_detections(_cluster, state, **_kwargs):
+        return {
+            spec.key: {"state": component_detection.COMPONENT_STATE_SKIPPED, "namespace": spec.namespace}
+            for spec in component_detection.component_specs(state.plan)
+        }
+
+    async def fake_lens(*_args, **_kwargs):
+        return None
+
+    monkeypatch.setattr(cluster_router, "_fresh_component_detections", fake_detections)
+    monkeypatch.setattr(execution, "execute_lens_operation", fake_lens)
+
+    with TestClient(app) as client:
+        stored = _store_plan(
+            client,
+            cluster,
+            accelerators=[{"vendor": "intel", "mode": "dra"}],
+            monitoring={"mode": "managed", "namespace": LENS_NAMESPACE},
+        )
+        state = _stored_state(cluster.id)
+        operations = cluster_router.build_operations(
+            state.plan,
+            cluster_id=cluster.id,
+            storage_volume=cluster_router._plan_storage_volume(state.plan, cluster.id),
+        )
+        assert monitor_id in {operation.id for operation in operations}
+        ClusterDao().mutate_component_detections(
+            cluster.id,
+            lambda current: {**current, "recordOperationStates": {monitor_id: "done"}},
+        )
+
+        async def fake_evaluate(_cluster_id, evaluated, **_kwargs):
+            return _operation_report(
+                state,
+                status="ready",
+                user_ids=tuple(operation.id for operation in evaluated if operation.executor != "lens"),
+                lens_ids=tuple(operation.id for operation in evaluated if operation.executor == "lens"),
+            )
+
+        monkeypatch.setattr(cluster_router, "evaluate_operations", fake_evaluate)
+
+        permission = client.post(
+            f"/api/cluster/clusters/{cluster.id}/permission-check",
+        )
+        assert permission.status_code == 200, permission.text
+        assert permission.json()["adminOperations"] == []
+
+        token = execution.acquire(cluster.id)
+        for operation in operations:
+            if operation.executor != "lens" and operation.id != monitor_id:
+                assert execution.mark_operation(cluster.id, token, operation.id, "user_done") is True
+        completed = client.post(
+            f"/api/cluster/clusters/{cluster.id}/execution/complete",
+            headers=_headers(stored["planHash"], token),
+        )
+
+    assert completed.status_code == 204, completed.text
+    assert execution.operations(cluster.id)[monitor_id] == "satisfied_detection"
+
+
+def test_execute_optional_operation_that_disappeared_returns_not_required(monkeypatch):
+    cluster = _cluster("execute-not-required")
+    with TestClient(app) as client:
+        stored = _store_plan(client, cluster)
+        monkeypatch.setattr(cluster_router, "build_operations", lambda *_args, **_kwargs: [])
+        response = client.post(
+            f"/api/cluster/clusters/{cluster.id}/operations/hf-secret.namespace/execute",
+            headers=_headers(stored["planHash"]),
+        )
+    assert response.status_code == 409, response.text
+    body = response.json()
+    assert body["code"] == "operation_not_required"
+    assert body["operationId"] == "hf-secret.namespace"
+    assert "No longer needed" in body["detail"]
+
+
+def test_execute_namespace_operation_satisfied_by_detection_returns_not_required(monkeypatch):
+    cluster = _cluster("execute-detected-not-required")
+
+    async def _same_marker(_cluster, _plan, marker, _ids):
+        return marker
+
+    monkeypatch.setattr(cluster_router, "_reconcile_marker_live_prometheus", _same_marker)
+
+    with TestClient(app) as client:
+        stored = _store_plan(client, cluster)
+        state = _stored_state(cluster.id)
+        operations = cluster_router.build_operations(
+            state.plan,
+            cluster_id=cluster.id,
+            storage_volume=cluster_router._plan_storage_volume(state.plan, cluster.id),
+        )
+        report = _operation_report(state)
+
+        async def fake_eval(_cluster, _state, **_kwargs):
+            # The namespace exists, so the evaluator drops the satisfied op from
+            # the report; the catalog still builds it.
+            return (
+                list(operations),
+                list(operations),
+                report,
+                {"namespace:lens-system-test": {"state": "skipped-existing"}},
+            )
+
+        monkeypatch.setattr(cluster_router, "_plan_evaluation", fake_eval)
+        response = client.post(
+            f"/api/cluster/clusters/{cluster.id}/operations/hf-secret.namespace/execute",
+            headers=_headers(stored["planHash"]),
+        )
+
+    assert response.status_code == 409, response.text
+    body = response.json()
+    assert body["code"] == "operation_not_required"
+    assert body["operationId"] == "hf-secret.namespace"
+    assert "No longer needed" in body["detail"]
+
+
+def test_record_does_not_satisfy_an_accelerator_monitor_that_live_detection_found_absent(monkeypatch):
+    cluster = _cluster("record-monitor-absent")
+    with TestClient(app) as client:
+        _store_plan(
+            client,
+            cluster,
+            accelerators=[{"vendor": "intel", "mode": "dra"}],
+            monitoring={"mode": "managed", "namespace": LENS_NAMESPACE},
+        )
+        state = _stored_state(cluster.id)
+        operations = cluster_router.build_operations(
+            state.plan,
+            cluster_id=cluster.id,
+            storage_volume=cluster_router._plan_storage_volume(state.plan, cluster.id),
+        )
+        monitor = next(
+            operation for operation in operations if operation.id == "monitoring.accelerator.intel_gpu.monitor"
+        )
+        report = _operation_report(state, status="admin_required", admin_ids=(monitor.id,))
+        statuses = cluster_router._operation_satisfaction(
+            [monitor],
+            states={"monitor:intel_gpu": {"state": "absent"}},
+            ledger={},
+            marker={},
+            report=report,
+            record_states={monitor.id: "done"},
+        )
+    assert statuses[monitor.id] == "pending-admin"
+
+
+def test_complete_refreshes_detection_to_record_the_verification(monkeypatch):
+    """Completion must run a full-visibility detection after the Lens
+    operations so the admin verification record is persisted then, not only on
+    a later component-detection refresh."""
+
+    async def _healthy(*_args, **_kwargs):
+        return True
+
+    monkeypatch.setattr("llm_d_lens.monitoring.prometheus.check_prometheus_health", _healthy)
+    events: list[str] = []
+    original_execute_lens = execution.execute_lens_operation
+
+    async def _lens(*args, **kwargs):
+        events.append("lens")
+        return await original_execute_lens(*args, **kwargs)
+
+    async def _reconcile(*_args, **_kwargs):
+        return None
+
+    async def detection(_cluster, state, **kwargs):
+        events.append("detect-force" if kwargs.get("force") else "detect-cached")
+        from llm_d_lens.cluster import component_detection
+
+        return {spec.key: {"state": "absent"} for spec in component_detection.component_specs(state.plan)}
+
+    monkeypatch.setattr(execution, "execute_lens_operation", _lens)
+    monkeypatch.setattr("llm_d_lens.monitoring.prometheus.reconcile_monitoring_nodeport_host", _reconcile)
+    monkeypatch.setattr(cluster_router, "_fresh_component_detections", detection)
+
+    cluster = _cluster("complete-record-detection")
+    with TestClient(app) as client:
+        stored = _store_plan(
+            client,
+            cluster,
+            monitoring={"mode": "existing", "prometheusUrl": "http://10.0.0.5:9090"},
+        )
+        state = _stored_state(cluster.id)
+        operations = cluster_router.build_operations(
+            state.plan,
+            cluster_id=cluster.id,
+            storage_volume=cluster_router._plan_storage_volume(state.plan, cluster.id),
+        )
+        token = execution.acquire(cluster.id)
+        for operation in operations:
+            if operation.executor != "lens":
+                assert execution.mark_operation(cluster.id, token, operation.id, "user_done") is True
+        response = client.post(
+            f"/api/cluster/clusters/{cluster.id}/execution/complete",
+            headers=_headers(stored["planHash"], token),
+        )
+
+    assert response.status_code == 204, response.text
+    assert "lens" in events
+    last_detection = max(index for index, event in enumerate(events) if event.startswith("detect"))
+    assert last_detection > events.index("lens")
+    assert events[last_detection] == "detect-force"

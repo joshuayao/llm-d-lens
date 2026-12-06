@@ -3910,3 +3910,77 @@ async def test_reconcile_uses_grafana_own_state_when_prometheus_is_reused(monkey
     assert ensure_nodeport.await_count == 1
     assert ensure_nodeport.await_args.args[2]["metadata"]["name"] == "grafana"
     assert ensure_nodeport.await_args.args[1] == "grafana"
+
+
+@pytest.mark.parametrize("cluster_id", ["07754e68", "12345678", "1e100000", "0x1f", "true"])
+def test_id_like_cluster_labels_stay_strings_in_dashboard_yaml(cluster_id):
+    from llm_d_lens.infrastructure import yaml_dumps_all
+    from llm_d_lens.monitoring.cluster_stack.service import _overview_dashboard_manifest
+    from llm_d_lens.monitoring.service_links import GrafanaDashboardPlacement
+
+    placement = GrafanaDashboardPlacement(namespace="lens-x", label="grafana_dashboard", label_value="1")
+    manifest = _overview_dashboard_manifest("monitoring", placement=placement, cluster_id=cluster_id)
+    rendered = yaml_dumps_all([manifest], sort_keys=False)
+    import yaml
+
+    parsed = list(yaml.safe_load_all(rendered))[0]
+    assert parsed["metadata"]["labels"]["llm-d-prism.io/cluster-id"] == cluster_id
+    # Kubernetes resolves an unquoted ``07754e68``/``1e100000`` as a number.
+    assert f'llm-d-prism.io/cluster-id: "{cluster_id}"' in rendered
+
+
+def test_yaml_dumps_quotes_sexagesimal_strings():
+    import yaml
+
+    from llm_d_lens.infrastructure import yaml_dumps
+
+    for value in ("1:20", "12:34:56", "1:20:30.5"):
+        rendered = yaml_dumps({"value": value}, sort_keys=False)
+        assert f'value: "{value}"' in rendered
+        assert yaml.safe_load(rendered)["value"] == value
+
+
+def test_metrics_reader_binding_cluster_label_is_quoted():
+    from llm_d_lens.infrastructure import yaml_dumps_all
+    from llm_d_lens.monitoring.cluster_stack.service import _cluster_stack_metrics_reader_manifests
+
+    manifests = _cluster_stack_metrics_reader_manifests(
+        "monitoring-kube-prometheus-prometheus",
+        monitoring_namespace="monitoring",
+        cluster_id="07754e68",
+    )
+    rendered = yaml_dumps_all(manifests, sort_keys=False)
+    assert 'lens.llm-d.ai/cluster: "07754e68"' in rendered
+
+
+@pytest.mark.asyncio
+async def test_dashboard_apply_quotes_id_like_cluster_label(monkeypatch):
+    from types import SimpleNamespace
+
+    from llm_d_lens.monitoring.cluster_stack import service as stack_service
+    from llm_d_lens.monitoring.cluster_stack.service import _overview_dashboard_manifest
+    from llm_d_lens.monitoring.service_links import GrafanaDashboardPlacement
+
+    placement = GrafanaDashboardPlacement(namespace="lens-x", label="grafana_dashboard", label_value="1")
+
+    async def fake_manifests(*_args, **_kwargs):
+        return (
+            [_overview_dashboard_manifest("monitoring", placement=placement, cluster_id="07754e68")],
+            placement,
+        )
+
+    monkeypatch.setattr(stack_service, "cluster_dashboard_manifests", fake_manifests)
+    captured: dict[str, str] = {}
+
+    class _Runner:
+        async def run(self, argv, *, input=None, timeout=None):  # noqa: A002
+            captured["input"] = input or ""
+            return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    await stack_service.apply_cluster_dashboards(
+        "07754e68",
+        monitoring_namespace="monitoring",
+        lens_namespace="lens-x",
+        runner=_Runner(),
+    )
+    assert 'llm-d-prism.io/cluster-id: "07754e68"' in captured["input"]

@@ -24,7 +24,7 @@ from llm_d_lens.model_cache.contracts import (
 )
 from llm_d_lens.model_cache.jobs import ModelCacheJobError
 from llm_d_lens.model_cache.store import ModelCacheStore, ModelCacheStoreError, default_store
-from llm_d_lens.storage.contracts import StorageVolume, StorageVolumeKind, StorageVolumePurpose
+from llm_d_lens.storage.contracts import StorageVolume, StorageVolumeKind, StorageVolumePurpose, StorageVolumeStatus
 from llm_d_lens.storage.service import get_ready_volume
 
 # Bounds on how long a Storage volume delete cascade waits for each Model
@@ -197,6 +197,18 @@ def get_or_none_volume(volume_id: str) -> StorageVolume | None:
     from llm_d_lens.storage.service import default_service
 
     return default_service().get(volume_id)
+
+
+def _volume_and_cluster_are_live(volume: StorageVolume) -> bool:
+    """A background scan must not resurrect entries for a deleted volume/cluster."""
+    from llm_d_lens.cluster.registry import get_cluster
+
+    current = get_or_none_volume(volume.id)
+    if current is None or current.cluster_id != volume.cluster_id:
+        return False
+    if current.status == StorageVolumeStatus.DELETING:
+        return False
+    return get_cluster(volume.cluster_id) is not None
 
 
 def _require_model_cache_purpose(volume) -> None:
@@ -576,9 +588,15 @@ class ModelCacheService:
         revision cannot be recovered from the directory layout alone, so
         imported entries default to ``revision="main"``.
         """
+        if not _volume_and_cluster_are_live(volume):
+            return []
         found = await jobs.scan_existing_models(volume, cluster_id=volume.cluster_id)
+        if not _volume_and_cluster_are_live(volume):
+            return []
         created: list[ModelCacheEntry] = []
         for repo_id, nodes_with_it in found.items():
+            if not _volume_and_cluster_are_live(volume):
+                break
             source = ModelSource(kind=ModelSourceKind.HUGGINGFACE, huggingface=HuggingFaceSource(repoId=repo_id))
             source_display = source.display_name()
             if self._store.find_by_volume_and_source(volume.id, source_display) is not None:

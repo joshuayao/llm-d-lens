@@ -26,10 +26,9 @@ import time
 from pathlib import Path
 from typing import Any
 
-import yaml
-
 from llm_d_lens.hardware.version import access_mode_version_message, server_kubernetes_version
 from llm_d_lens.infrastructure import kubernetes as k8s
+from llm_d_lens.infrastructure import yaml_dumps
 from llm_d_lens.infrastructure.kubernetes import cluster_info, list_resources, run_kubectl
 from llm_d_lens.infrastructure.process import CommandTimeoutError
 
@@ -80,7 +79,7 @@ async def _apply_kustomize_in_lens_namespace(ref: str, namespace: str, *, cluste
     """Apply a remote kustomize ref with a generated ``namespace:`` overlay."""
     with tempfile.TemporaryDirectory(prefix="lens-kustomize-") as directory:
         Path(directory, "kustomization.yaml").write_text(
-            yaml.safe_dump(
+            yaml_dumps(
                 {
                     "namespace": namespace,
                     "resources": [ref],
@@ -261,7 +260,7 @@ def intel_dra_values(mode: object | None) -> str:
     if isinstance(node_selector, dict) and node_selector:
         kubelet_plugin["nodeSelector"] = {str(k): str(v) for k, v in node_selector.items()}
     values: dict[str, Any] = {"kubeletPlugin": kubelet_plugin}
-    return yaml.safe_dump(values, sort_keys=False)
+    return yaml_dumps(values, sort_keys=False)
 
 
 def _install_commands(access_mode: GpuAccessMode) -> list[list[str]]:

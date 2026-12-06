@@ -7,6 +7,8 @@ from copy import deepcopy
 
 import yaml
 
+from llm_d_lens.infrastructure import yaml_dumps
+
 
 def compose_prefix_routing(values: dict, donor: dict | None, enabled: bool) -> dict:
     """Compose source-established affinity plugins without replacing P/D profiles."""
@@ -72,7 +74,7 @@ def compose_prefix_routing(values: dict, donor: dict | None, enabled: bool) -> d
             profile["plugins"] = [p for p in profile.get("plugins", []) if p.get("pluginRef") not in removed]
             if not profile["plugins"]:
                 raise ValueError("Disabling prefix routing would leave an empty scheduling profile.")
-    epp["pluginsCustomConfig"][key] = yaml.safe_dump(config, sort_keys=False)
+    epp["pluginsCustomConfig"][key] = yaml_dumps(config, sort_keys=False)
     return result
 
 
@@ -122,7 +124,7 @@ def configure_slice_routing(values: dict, mode: str, chart_version: str) -> dict
         raise ValueError("Conflicting Slice affinity plugin reference")
     if not matching:
         profile_plugins.append(reference)
-    custom[key] = yaml.safe_dump(document, sort_keys=False)
+    custom[key] = yaml_dumps(document, sort_keys=False)
     epp.setdefault("flags", {})["allow-experimental-plugins"] = True
     return result
 
@@ -167,5 +169,5 @@ def compatible_router_values(values: dict, chart_version: str) -> dict:
     if changed:
         # Router 0.11's profile handler also implements the former header hook.
         document["plugins"] = [p for p in plugins if p.get("type") != "disagg-headers-handler"]
-        custom[key] = yaml.safe_dump(document, sort_keys=False)
+        custom[key] = yaml_dumps(document, sort_keys=False)
     return result
