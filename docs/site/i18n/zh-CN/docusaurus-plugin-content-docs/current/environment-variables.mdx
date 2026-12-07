@@ -64,7 +64,7 @@ description: 用于配置 Lens 后端、数据库、模型服务网关、智能�
 | 变量 | 说明 | 默认值 |
 | --- | --- | --- |
 | `LENS_DATA_DIR` | Lens 持久化应用数据的根目录（凭据、评估产物，以及位于 `<LENS_DATA_DIR>/llmd` 下的 `llmd` 本地状态）。 | `$XDG_DATA_HOME/lens`（Linux 上为 `~/.local/share/lens`；Windows 上为 `%LOCALAPPDATA%\lens\data`） |
-| `LENS_CACHE_DIR` | Lens 缓存根目录，包括 `llm-d` 检出目录（`$LENS_CACHE_DIR/llm-d`）和 `llmd` 克隆仓库缓存（`$LENS_CACHE_DIR/repos`）。 | `$XDG_CACHE_HOME/lens`（Linux 上为 `~/.cache/lens`；Windows 上为 `%LOCALAPPDATA%\lens\cache`） |
+| `LENS_CACHE_DIR` | Lens 缓存根目录，包括 `llm-d` 检出目录（`$LENS_CACHE_DIR/llm-d`）、`llmd` 克隆仓库缓存（`$LENS_CACHE_DIR/repos`）以及隔离的 kubectl discovery 缓存（`$LENS_CACHE_DIR/kube-cache/<hash>`）。 | `$XDG_CACHE_HOME/lens`（Linux 上为 `~/.cache/lens`；Windows 上为 `%LOCALAPPDATA%\lens\cache`） |
 | `MODEL_CACHE_DIR` | 按集群缓存已下载模型权重的位置。 | `~/.llm-d-bench/model-cache`（遗留导入回退路径） |
 | `STORAGE_VOLUME_DIR` | 受管存储卷的根目录。 | `~/.cache/llm-d-bench/storage`（遗留导入回退路径） |
 | `AI_PROVIDER_DIR` | 外部服务提供方配置的持久化位置。 | `~/.cache/llm-d-bench/ai-providers`（遗留导入回退路径） |

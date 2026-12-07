@@ -1303,6 +1303,60 @@ inventory stays unavailable rather than fabricating capacity. Synthesized
 inventory may omit node taints and custom labels, which is reported as an
 unmodeled limitation.
 
+### Reusing a kept Lens namespace
+
+`POST /clusters/{cluster_id}/inspect-lens-namespace` is read-only and
+plan-agnostic. Given `lensNamespace` it returns `exists`, `gateway`,
+`accelerators`, `monitoring`, `hfSecret`, `storage`/`storageCandidates`,
+`components`, `suggestions`, `evidenceSource`, `verifiedAt`, and `warnings`.
+Suggestions cover the Gateway, accelerators, monitoring/Grafana, an existing HF
+Secret (name and namespace only, never values), storage `adoptExisting`, and the
+authz/pre-pull tri-state (`true`/`false` proven, `null` unverifiable so the
+wizard keeps its choice). Each component carries a state and a `source` of
+`live`, `admin-record`, `legacy-marker`, or `unknown`.
+
+Evidence precedence is live detection, then `lens-admin-verification`, then the
+newest completed legacy `lens-admin-handoff-*` marker for the namespace. The
+legacy marker is a read-only fallback: it is never written back into the
+verification record and can never prove `createdByLens` because the edit identity
+can write it. Only `lens-admin-verification` may persist namespace-creation
+proof. A record or marker may prove only `record_component_allowed` keys
+(cluster-wide/namespace-stable installs plus `exporter:*`); per-cluster monitors,
+Gateway manifests/authz, IPP, storage, Secrets, cache Jobs and similar stay out.
+
+The wizard runs inspection after Basic Info. Later reused steps become compact
+**Reused from <namespace>** cards with a **Change** action; Stack rows read
+**Reused (verified by administrator on …)** or **Reused (earlier admin handoff
+on …)**. An adopted-storage card asks for hostPath/NFS only when the retained
+PV's source is unreadable, and records whether the operator supplied it.
+
+`storage.adoptExisting` reuses a named PVC/PV by reference: Lens writes no PV or
+PVC, treats the source as optional/user-supplied, keeps satellite handling for
+cross-namespace mounts, and fails with a clear administrator-path error when a
+required source is unknown. The accelerator monitor reconcile also removes
+legacy Lens-labelled per-cluster ServiceMonitors for the same provider.
+
+### Tokenless completion and draft discard
+
+A fully reusable plan can call `execution/complete` without a token. Lens runs
+fresh detection, reads the handoff marker and administrator record, applies the
+same satisfaction model, and self-acquires the single-run lock only when every
+non-Lens operation is already satisfied by `done-marker`,
+`satisfied-detection`, or `satisfied-record`; a recorded `user_done`/`admin_done`
+without a token is still rejected. A synchronous caller that loses the lock gets
+`409 execution_in_progress`; only an async caller attaches to the running
+progress record.
+
+Wizard discard uses `DELETE /clusters/{id}?discard=true` (drafts only). It always
+removes the record, keeps the Lens namespace/components, frees the namespace
+claim, and returns `leftovers` plus an administrator cleanup script for anything
+the identity could not remove. A `409 lens_namespace_in_use` response identifies
+the conflicting cluster and, for a draft, includes its `createdAt` and
+`action: "discard-draft"` so the wizard can offer **Discard that draft**.
+`standard-vllm-runs` accepts `namespace_claim_id`. The kubectl discovery cache
+lives under the configured `LENS_CACHE_DIR` root, so it is isolated per
+kubeconfig and follows the operator's cache setting.
+
 ### Operation satisfaction
 
 Permission check, the administrator script, marker verification, execution

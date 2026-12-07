@@ -64,7 +64,7 @@ The `ext_authz` host is configured per cluster via `gatewayAuthzHost` (create/ed
 | Variable | Description | Default |
 | --- | --- | --- |
 | `LENS_DATA_DIR` | Root directory for Lens persistent application data (credentials, evaluations, and `llmd` local state under `<LENS_DATA_DIR>/llmd`). | `$XDG_DATA_HOME/lens` (`~/.local/share/lens` on Linux; `%LOCALAPPDATA%\lens\data` on Windows) |
-| `LENS_CACHE_DIR` | Root directory for Lens caches, including `llm-d` checkouts (`$LENS_CACHE_DIR/llm-d`) and `llmd` cloned repositories (`$LENS_CACHE_DIR/repos`). | `$XDG_CACHE_HOME/lens` (`~/.cache/lens` on Linux; `%LOCALAPPDATA%\lens\cache` on Windows) |
+| `LENS_CACHE_DIR` | Root directory for Lens caches, including `llm-d` checkouts (`$LENS_CACHE_DIR/llm-d`), `llmd` cloned repositories (`$LENS_CACHE_DIR/repos`), and isolated kubectl discovery caches (`$LENS_CACHE_DIR/kube-cache/<hash>`). | `$XDG_CACHE_HOME/lens` (`~/.cache/lens` on Linux; `%LOCALAPPDATA%\lens\cache` on Windows) |
 | `MODEL_CACHE_DIR` | Where downloaded model weights are cached per cluster. | `~/.llm-d-bench/model-cache` (legacy import fallback) |
 | `STORAGE_VOLUME_DIR` | Root for managed storage volumes. | `~/.cache/llm-d-bench/storage` (legacy import fallback) |
 | `AI_PROVIDER_DIR` | Where external-provider configuration is persisted. | `~/.cache/llm-d-bench/ai-providers` (legacy import fallback) |

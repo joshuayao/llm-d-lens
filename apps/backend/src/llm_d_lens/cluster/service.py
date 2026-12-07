@@ -2552,9 +2552,10 @@ async def delete_cluster(
     clean_deployments: bool = False,
     delete_lens_namespace: bool = False,
     delete_crds: bool = False,
+    discard: bool = False,
     actor_user_id: str | None = None,
     actor_username: str = "",
-) -> None:
+) -> dict[str, Any] | None:
     """Delete a cluster record and perform only the chosen Kubernetes cleanup.
 
     Every cleanup option defaults to false; callers must opt in explicitly.
@@ -2565,9 +2566,14 @@ async def delete_cluster(
     ConfigMap (Step C) before emitting ``409 cluster_admin_cleanup_required``
     with one idempotent script (Step B). Deployment pool namespaces are never
     deleted. The Storage volume guard always applies.
+
+    ``discard`` is the wizard's draft-cancel path: it performs the direct
+    per-cluster cleanup, then removes the record even when the remaining
+    per-cluster objects need an administrator, returning them as
+    ``leftovers`` instead of blocking.
     """
     async with registry.gateway_lock(cluster_id):
-        await _delete_cluster_locked(
+        return await _delete_cluster_locked(
             cluster_id,
             runner=runner,
             kubeconfig_path=kubeconfig_path,
@@ -2575,6 +2581,7 @@ async def delete_cluster(
             clean_deployments=clean_deployments,
             delete_lens_namespace=delete_lens_namespace,
             delete_crds=delete_crds,
+            discard=discard,
             actor_user_id=actor_user_id,
             actor_username=actor_username,
         )
@@ -2633,9 +2640,10 @@ async def _delete_cluster_locked(
     clean_deployments: bool = False,
     delete_lens_namespace: bool = False,
     delete_crds: bool = False,
+    discard: bool = False,
     actor_user_id: str | None = None,
     actor_username: str = "",
-) -> None:
+) -> dict[str, Any] | None:
     """
     Draft clusters (still being assembled by the creation wizard, not yet
     finalized) skip the "still has deployments/Storage volumes" guards
@@ -2643,20 +2651,59 @@ async def _delete_cluster_locked(
     wizard is cancelled mid-way we still want a best-effort cleanup of
     whatever partial Storage/model-cache state it created, rather than
     surfacing a 409 the user has no UI to resolve.
+
+    With ``discard`` the direct cleanup runs, but an administrator-only
+    remainder is returned as leftovers and the record is always removed so the
+    draft stops holding its Lens namespace.
     """
     cluster = registry.require_cluster(cluster_id)
-    await _cleanup_cluster_resources(
-        cluster,
-        runner=runner,
-        kubeconfig_path=kubeconfig_path,
-        confirm_admin_cleanup=confirm_admin_cleanup,
-        allow_admin_handoff=True,
-        clean_deployments=clean_deployments,
-        delete_lens_namespace=delete_lens_namespace,
-        delete_crds=delete_crds,
-        actor_user_id=actor_user_id,
-        actor_username=actor_username,
-    )
+    if discard and not cluster.draft:
+        raise ClusterOverviewError(
+            "Only a draft cluster can be discarded; use the normal delete flow for an active cluster.",
+            status_code=409,
+            code="cluster_not_draft",
+            title="Cluster is not a draft",
+        )
+    leftovers: list[dict[str, Any]] = []
+    leftover_message: str | None = None
+    leftover_warnings: list[str] = []
+    leftover_script: str | None = None
+    leftover_script_filename: str | None = None
+    leftover_instructions: str | None = None
+    try:
+        await _cleanup_cluster_resources(
+            cluster,
+            runner=runner,
+            kubeconfig_path=kubeconfig_path,
+            confirm_admin_cleanup=confirm_admin_cleanup,
+            allow_admin_handoff=True,
+            clean_deployments=clean_deployments,
+            delete_lens_namespace=delete_lens_namespace,
+            delete_crds=delete_crds,
+            actor_user_id=actor_user_id,
+            actor_username=actor_username,
+        )
+    except ClusterOverviewError as error:
+        if not discard:
+            raise
+        # Discard is best-effort: everything the identity could delete has
+        # already been attempted; keep the record removal unblocked and report
+        # the administrator-only remainder instead.
+        leftovers = [item for item in error.extra.get("operations") or () if isinstance(item, Mapping)]
+        leftover_message = error.message
+        leftover_warnings = [str(item) for item in error.extra.get("warnings") or ()]
+        # Cluster-scoped leftovers (for example a metrics-reader
+        # ClusterRoleBinding containing the cluster id) are not taken over by a
+        # later cluster, so keep the administrator script that removes them.
+        leftover_script = str(error.extra.get("script") or "") or None
+        leftover_script_filename = str(error.extra.get("scriptFilename") or "") or None
+        leftover_instructions = str(error.extra.get("instructions") or "") or None
+        logger.info(
+            "event=cluster_discarded_with_leftovers cluster_id=%s code=%s leftovers=%s",
+            cluster_id,
+            error.code,
+            len(leftovers),
+        )
     sessions.close_session_for_server(cluster_id)
     registry.delete_cluster(cluster_id)
     # The record is gone: stop every backend-owned tunnel for it and evict all
@@ -2671,6 +2718,19 @@ async def _delete_cluster_locked(
     from llm_d_lens.monitoring.service_links import invalidate_monitoring_access_cache  # noqa: PLC0415
 
     invalidate_monitoring_access_cache(cluster_id)
+    if discard:
+        return {
+            "discarded": True,
+            "clusterId": cluster_id,
+            "lensNamespace": cluster.lens_namespace,
+            "leftovers": leftovers,
+            "warnings": leftover_warnings,
+            "message": leftover_message,
+            "script": leftover_script,
+            "scriptFilename": leftover_script_filename,
+            "instructions": leftover_instructions,
+        }
+    return None
 
 
 def _is_forbidden_output(result: CommandResult) -> bool:

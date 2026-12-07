@@ -205,6 +205,21 @@ class AcceleratorPlan(StrictModel):
         return normalized
 
 
+class AdoptExistingStoragePlan(StrictModel):
+    """An existing Lens-created PVC/PV the new cluster reuses without writing."""
+
+    pvc_name: str = Field(default="", alias="pvcName")
+    pv_name: str | None = Field(default=None, alias="pvName")
+    capacity: str | None = None
+    access_mode: str | None = Field(default=None, alias="accessMode")
+    #: The retained object's ``prism.ai/storage-volume-id`` label value, kept as
+    #: this volume's owner alias so cleanup still recognises the PV/PVC.
+    owner_id: str | None = Field(default=None, alias="ownerId")
+    #: True when the hostPath/NFS source was entered by the operator because the
+    #: retained PV could not be read (not verified by Lens).
+    source_supplied: bool = Field(default=False, alias="sourceSupplied")
+
+
 class StoragePlan(StrictModel):
     kind: Literal["local-disk", "nfs", "dynamic-pvc", "none"] = "none"
     volume_id: str | None = Field(default=None, alias="volumeId")
@@ -218,6 +233,8 @@ class StoragePlan(StrictModel):
     host_path: str | None = Field(default=None, alias="hostPath")
     nfs_server: str | None = Field(default=None, alias="nfsServer")
     nfs_path: str | None = Field(default=None, alias="nfsPath")
+    #: Reuse an existing retained Lens PVC/PV; Lens emits no storage writes.
+    adopt_existing: AdoptExistingStoragePlan | None = Field(default=None, alias="adoptExisting")
 
 
 #: The fixed Secret name Lens uses when it creates the HF_TOKEN Secret itself.
@@ -585,6 +602,67 @@ def _normalize_storage(storage: StoragePlan, *, cluster_id: str, lens_namespace:
             raise PlanValidationError(f"unknown storage purpose {purpose!r}")
     if "model-cache" in purposes and storage.read_only:
         raise PlanValidationError("a model-cache storage volume must be writable (readOnly: false)")
+
+    adopt = storage.adopt_existing
+    if adopt is not None:
+        # Reusing a retained Lens PVC/PV: the source (hostPath/nfs) may be
+        # unreadable to an edit identity, so only validate it when present.
+        pvc_name = _required_subdomain(adopt.pvc_name, "storage.adoptExisting.pvcName")
+        pv_name = _exact_optional(adopt.pv_name, "storage.adoptExisting.pvName")
+        if pv_name is not None:
+            pv_name = _required_subdomain(pv_name, "storage.adoptExisting.pvName")
+        capacity = _validate_capacity(adopt.capacity or storage.capacity or "100Gi")
+        access_mode = adopt.access_mode or storage.access_mode or "ReadWriteMany"
+        if access_mode not in ACCESS_MODES:
+            raise PlanValidationError(f"storage.accessMode must be one of {', '.join(ACCESS_MODES)}")
+        host_path = _exact_optional(storage.host_path, "storage.hostPath")
+        nfs_server = _exact_optional(storage.nfs_server, "storage.nfsServer")
+        nfs_path = _exact_optional(storage.nfs_path, "storage.nfsPath")
+        if storage.kind == "local-disk":
+            if nfs_server or nfs_path:
+                raise PlanValidationError("local-disk storage does not accept nfsServer or nfsPath")
+            if host_path:
+                try:
+                    LocalDiskSpec(hostPath=host_path, namespace=lens_namespace)
+                except ValidationError as exc:
+                    raise PlanValidationError(str(exc)) from exc
+        elif storage.kind == "nfs":
+            if host_path:
+                raise PlanValidationError("nfs storage does not accept hostPath")
+            if nfs_server or nfs_path:
+                try:
+                    NfsSpec(
+                        server=_required_exact(nfs_server, "storage.nfsServer"),
+                        path=_required_exact(nfs_path, "storage.nfsPath"),
+                        namespace=lens_namespace,
+                    )
+                except ValidationError as exc:
+                    raise PlanValidationError(str(exc)) from exc
+        elif storage.kind != "dynamic-pvc":
+            raise PlanValidationError("storage.adoptExisting requires a storage kind")
+        return storage.model_copy(
+            update={
+                "volume_id": volume_id,
+                "namespace": lens_namespace,
+                "namespace_mode": "existing",
+                "capacity": capacity,
+                "storage_class": _optional(storage.storage_class),
+                "access_mode": access_mode,
+                "read_only": storage.read_only,
+                "purposes": purposes,
+                "host_path": host_path,
+                "nfs_server": nfs_server,
+                "nfs_path": nfs_path,
+                "adopt_existing": adopt.model_copy(
+                    update={
+                        "pvc_name": pvc_name,
+                        "pv_name": pv_name,
+                        "capacity": capacity,
+                        "access_mode": access_mode,
+                    }
+                ),
+            }
+        )
 
     namespace_mode = storage.namespace_mode
     if storage.kind == "dynamic-pvc":

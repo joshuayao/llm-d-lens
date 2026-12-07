@@ -1598,6 +1598,133 @@ def test_namespace_ownership_merge_keeps_created_true_sticky():
     )
 
 
+def test_image_prepull_has_detection_specs_and_operation_keys():
+    from llm_d_lens.cluster.operations import build_operations
+
+    plan = _plan(
+        stack={
+            "lwsEnabled": True,
+            "lwsVersion": "v1.0.0",
+            "ippVersion": "0.3.0",
+            "imagePrepullEnabled": True,
+        }
+    )
+    specs = {spec.key: spec for spec in detection.component_specs(plan)}
+    assert specs["images.prepull"].namespace == "lens-system-abc12345"
+    assert "namespace:lens-system-abc12345" in specs
+
+    operations = {operation.id: operation for operation in build_operations(plan)}
+    assert detection.operation_component_key(operations["images.prepull"]) == "images.prepull"
+    assert detection.operation_component_key(operations["images.namespace"]) == "namespace:lens-system-abc12345"
+
+    disabled = _plan()
+    assert "images.prepull" not in {spec.key for spec in detection.component_specs(disabled)}
+
+
+def test_reuse_plan_without_authz_or_prepull_builds_no_extra_operations():
+    from llm_d_lens.cluster.operations import build_operations
+
+    plan = _plan(
+        gateway={"provider": "istio", "name": "lens-inference-gateway", "namespaceMode": "existing"},
+        stack={
+            "lwsEnabled": True,
+            "lwsVersion": "v1.0.0",
+            "ippVersion": "0.3.0",
+            "imagePrepullEnabled": False,
+        },
+    )
+    ids = {operation.id for operation in build_operations(plan)}
+
+    assert not {"gateway.authz", "images.namespace", "images.prepull"} & ids
+
+
+def test_persist_admin_namespace_ownership_records_and_keeps_creation_proof(monkeypatch):
+    stored: dict = {}
+
+    class FakeDao:
+        def mutate_component_detections(self, cluster_id, mutate):
+            nonlocal stored
+            assert cluster_id == "abc12345"
+            stored = mutate(stored)
+
+    monkeypatch.setattr("llm_d_lens.db.dao.cluster.ClusterDao", lambda: FakeDao())
+
+    detection.persist_admin_namespace_ownership(
+        "abc12345",
+        {
+            "namespace.lens_system_a.name": "lens-system-a",
+            "namespace.lens_system_a.createdByLens": "true",
+        },
+    )
+    assert detection.namespace_ownership(stored, "lens-system-a")["createdByLens"] is True
+
+    # Reusing the namespace writes "existing" (false); creation proof is sticky.
+    detection.persist_admin_namespace_ownership(
+        "abc12345",
+        {
+            "namespace.lens_system_a.name": "lens-system-a",
+            "namespace.lens_system_a.createdByLens": "false",
+        },
+    )
+    assert detection.namespace_ownership(stored, "lens-system-a")["createdByLens"] is True
+
+
+@pytest.mark.asyncio
+async def test_legacy_marker_never_persists_namespace_creation_proof(monkeypatch):
+    stored: dict = {}
+
+    class FakeDao:
+        def mutate_component_detections(self, cluster_id, mutate):
+            nonlocal stored
+            stored = mutate(stored)
+
+    monkeypatch.setattr("llm_d_lens.db.dao.cluster.ClusterDao", lambda: FakeDao())
+
+    async def fake_detect(_runner, _plan, **_kwargs):
+        return {}
+
+    async def fake_evidence(_runner, _plan, **_kwargs):
+        return (
+            {"namespace.legacy-ns.name": "legacy-ns", "namespace.legacy-ns.createdByLens": "true"},
+            detection.LEGACY_MARKER_SOURCE,
+        )
+
+    monkeypatch.setattr(detection, "detect_components", fake_detect)
+    monkeypatch.setattr(detection, "read_admin_evidence", fake_evidence)
+
+    await detection.detect_components_with_admin_record_and_record(None, _plan(), cluster_id="abc12345")
+
+    assert detection.namespace_ownership(stored, "legacy-ns") is None
+
+
+@pytest.mark.asyncio
+async def test_admin_record_persists_namespace_creation_proof(monkeypatch):
+    stored: dict = {}
+
+    class FakeDao:
+        def mutate_component_detections(self, cluster_id, mutate):
+            nonlocal stored
+            stored = mutate(stored)
+
+    monkeypatch.setattr("llm_d_lens.db.dao.cluster.ClusterDao", lambda: FakeDao())
+
+    async def fake_detect(_runner, _plan, **_kwargs):
+        return {}
+
+    async def fake_evidence(_runner, _plan, **_kwargs):
+        return (
+            {"namespace.record-ns.name": "record-ns", "namespace.record-ns.createdByLens": "true"},
+            detection.ADMIN_VERIFICATION_SOURCE,
+        )
+
+    monkeypatch.setattr(detection, "detect_components", fake_detect)
+    monkeypatch.setattr(detection, "read_admin_evidence", fake_evidence)
+
+    await detection.detect_components_with_admin_record_and_record(None, _plan(), cluster_id="abc12345")
+
+    assert detection.namespace_ownership(stored, "record-ns")["createdByLens"] is True
+
+
 def test_controller_namespace_survives_authoritative_storage_and_merge():
     result = detection.ComponentDetection(
         key="gateway:envoy-ai-gateway",
@@ -2658,12 +2785,14 @@ def test_merge_admin_record_uses_real_e2e14_components():
         _record_data_from_components(components),
         specs,
     )
-    for key in ("lws", "lws.crds", "accelerator:intel:dra", "nfd", "exporter:intel_gpu", "monitoring"):
+    for key in ("lws", "lws.crds", "accelerator:intel:dra", "exporter:intel_gpu", "nfd", "monitoring"):
         assert merged[key].state == detection.COMPONENT_STATE_SKIPPED
+    # The shared Gateway manifests stay per-cluster; live detection proves them.
+    assert merged["gateway.manifests"].state == detection.COMPONENT_STATE_UNKNOWN
     assert merged["lws"].namespace == "lws-system"
     assert merged["accelerator:intel:dra"].namespace == "intel-gpu-resource-driver-canary"
-    assert merged["nfd"].namespace == "node-feature-discovery"
     assert merged["exporter:intel_gpu"].namespace == "intel-xpumd"
+    assert merged["nfd"].namespace == "node-feature-discovery"
     assert merged["lws"].version == "v1.0.0"
     assert merged["lws.crds"].version is None
     # A managed (lens-namespace-scoped) component still requires its planned namespace.
@@ -2762,3 +2891,138 @@ async def test_persist_admin_record_skips_an_unknown_detection(monkeypatch):
     )
 
     assert not any(call[:2] == ["kubectl", "apply"] for call in runner.calls)
+
+
+def test_gateway_authz_spec_is_detected_live_for_a_configured_authz():
+    plan = _plan(
+        gateway={
+            "provider": "istio",
+            "name": "lens-inference-gateway",
+            "authzHost": "10.0.0.9",
+        }
+    )
+    specs = {spec.key: spec for spec in detection.component_specs(plan)}
+
+    authz = specs["gateway.authz"]
+    assert authz.kind == "authz"
+    assert authz.namespace == plan.lens_namespace
+    assert authz.api_group == "networking.istio.io"
+    assert authz.preferred_name == "lens-inference-gateway-authz"
+    assert authz.service_name_contains == ("lens-authz",)
+
+
+@pytest.mark.asyncio
+async def test_authz_detection_reuses_a_ready_service_when_the_policy_is_forbidden():
+    namespace = "lens-system-abc12345"
+    plan = _plan(
+        gateway={
+            "provider": "istio",
+            "name": "lens-inference-gateway",
+            "authzHost": "10.0.0.9",
+        }
+    )
+    spec = next(item for item in detection.component_specs(plan) if item.key == "gateway.authz")
+    runner = FakeRunner(
+        {
+            "services": {
+                "items": [
+                    {"metadata": {"name": "lens-authz", "namespace": namespace}},
+                ]
+            },
+            "endpoints": {
+                "items": [
+                    {
+                        "metadata": {"name": "lens-authz", "namespace": namespace},
+                        "subsets": [{"addresses": [{"ip": "10.0.0.9"}], "ports": [{"port": 8081}]}],
+                    }
+                ]
+            },
+        },
+        forbidden={"envoyfilters.networking.istio.io"},
+    )
+
+    result = await detection.detect_component(detection._Inventory(runner), spec)
+
+    assert result.state == detection.COMPONENT_STATE_SKIPPED
+    assert result.metadata == {}
+    assert "not readable" in (result.detail or "")
+
+
+@pytest.mark.asyncio
+async def test_legacy_marker_matching_ignores_other_namespaces_and_picks_newest():
+    lens_namespace = "lens-system-josh-1"
+
+    def _marker(name, completed_at, namespace):
+        return {
+            "metadata": {"name": name},
+            "data": {
+                "status": "complete",
+                "completedAt": completed_at,
+                f"namespace.{namespace.replace('-', '_')}.name": namespace,
+                "component.gateway.crds.key": "gateway.crds",
+                "component.gateway.crds.namespace": namespace,
+                "component.gateway.crds.state": "skipped-existing",
+            },
+        }
+
+    runner = FakeRunner(
+        {
+            "configmaps": {
+                "items": [
+                    _marker("lens-admin-handoff-older", "2026-01-01T00:00:00Z", "lens-other"),
+                    _marker("lens-admin-handoff-newer", "2026-02-01T00:00:00Z", lens_namespace),
+                ]
+            }
+        }
+    )
+
+    marker = await detection.read_legacy_handoff_marker(
+        runner,
+        lens_namespace=lens_namespace,
+        namespaces=["lens-edit"],
+    )
+
+    assert marker is not None
+    assert marker["completedAt"] == "2026-02-01T00:00:00Z"
+
+    mismatched = await detection.read_legacy_handoff_marker(
+        runner,
+        lens_namespace="lens-system-absent",
+        namespaces=["lens-edit"],
+    )
+    assert mismatched is None
+
+
+def test_legacy_marker_source_metadata_and_allowlist():
+    specs = [
+        detection.DetectionSpec("gateway.crds", "Gateway CRDs", "lens-ns", "crds"),
+        detection.DetectionSpec("gateway.manifests", "Gateway", "lens-ns", "gateway", managed_namespace=True),
+    ]
+    unknown = {
+        spec.key: detection.ComponentDetection(key=spec.key, title=spec.title, state=detection.COMPONENT_STATE_UNKNOWN)
+        for spec in specs
+    }
+    data = {
+        "status": "complete",
+        "completedAt": "2026-02-01T00:00:00Z",
+        "component.gateway.crds.key": "gateway.crds",
+        "component.gateway.crds.state": "skipped-existing",
+        "component.gateway.crds.namespace": "lens-ns",
+        "component.gateway.manifests.key": "gateway.manifests",
+        "component.gateway.manifests.state": "skipped-existing",
+        "component.gateway.manifests.namespace": "lens-ns",
+    }
+
+    merged = detection.merge_admin_record_results(unknown, data, specs, source=detection.LEGACY_MARKER_SOURCE)
+
+    assert merged["gateway.crds"].state == detection.COMPONENT_STATE_SKIPPED
+    assert merged["gateway.crds"].metadata["source"] == detection.LEGACY_MARKER_SOURCE
+    assert "earlier admin handoff" in (merged["gateway.crds"].detail or "")
+    # Per-cluster Gateway manifests are excluded from record/marker proof.
+    assert merged["gateway.manifests"].state == detection.COMPONENT_STATE_UNKNOWN
+
+
+def test_record_provable_components_allow_the_exporter_but_not_its_monitor():
+    assert detection.record_component_allowed("exporter:intel_gpu")
+    assert not detection.record_component_allowed("monitor:intel_gpu")
+    assert not detection.record_component_allowed("gateway.authz")

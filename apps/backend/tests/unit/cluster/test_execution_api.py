@@ -5905,11 +5905,13 @@ def test_reused_namespace_detection_satisfied_operations_complete(monkeypatch):
             cluster_id=cluster.id,
             storage_volume=cluster_router._plan_storage_volume(state.plan, cluster.id),
         )
+        # The image pre-pull namespace/DaemonSet now have detection specs, so a
+        # reused namespace that already has them is detection-satisfied rather
+        # than cluster-wide admin work.
         cluster_wide_admin = [
             operation
             for operation in operations
-            if operation.executor != "lens"
-            and operation.id in {"images.namespace", "images.prepull", "gateway.manifests", "gateway.ipp"}
+            if operation.executor != "lens" and operation.id in {"gateway.manifests", "gateway.ipp"}
         ]
         admin_ids = {operation.id for operation in cluster_wide_admin}
         _detection_aware_report(
@@ -6373,6 +6375,81 @@ def test_async_complete_progress_records_a_lens_failure(monkeypatch):
     assert registry.get_cluster(cluster.id).draft is True
 
 
+def test_self_acquired_async_complete_releases_the_lock_on_failure(monkeypatch):
+    async def fake_lens(*_args, **_kwargs):
+        raise execution.OperationExecutionError(
+            "lens operation failed",
+            status_code=504,
+            code="lens_operation_failed",
+        )
+
+    async def fake_marker(*_args, **_kwargs):
+        return {"verified": False, "status": "missing", "operations": []}
+
+    async def fake_record(*_args, **_kwargs):
+        return {}
+
+    async def fake_fresh(*_args, **_kwargs):
+        return {}
+
+    async def fake_persist(*_args, **_kwargs):
+        return None
+
+    async def fake_reconcile(*_args, **_kwargs):
+        return None
+
+    cluster = _cluster("async-self-release")
+    with TestClient(app) as client:
+        stored = _store_plan(
+            client,
+            cluster,
+            gateway={
+                "provider": "istio",
+                "namespace": LENS_NAMESPACE,
+                "namespaceMode": "existing",
+                "name": "lens-gateway",
+            },
+            hfTokenSecret={
+                "tokenSource": "existing-secret:hf-tok",
+                "secretName": "hf-tok",
+                "secretNamespace": LENS_NAMESPACE,
+                "secretNamespaceMode": "existing",
+            },
+            stack={"lwsEnabled": False, "crdsEnabled": True, "imagePrepullEnabled": False},
+            monitoring={"mode": "existing", "prometheusUrl": "http://10.0.0.5:9090"},
+        )
+        state = _stored_state(cluster.id)
+        report = _operation_report(state, status="ready", user_ids=(), admin_ids=())
+
+        async def fake_evaluate(*_args, **_kwargs):
+            return [], report
+
+        monkeypatch.setattr(cluster_router, "_evaluate_plan_operations", fake_evaluate)
+        monkeypatch.setattr(cluster_router, "_plan_component_states", _skip_every_component)
+        monkeypatch.setattr(cluster_router, "_read_handoff_marker", fake_marker)
+        monkeypatch.setattr(cluster_router, "_load_admin_record_operation_states", fake_record)
+        monkeypatch.setattr(cluster_router, "_fresh_component_detections", fake_fresh)
+        monkeypatch.setattr(execution, "execute_lens_operation", fake_lens)
+        monkeypatch.setattr(execution, "persist_marker_gateway_port", fake_persist)
+        monkeypatch.setattr("llm_d_lens.monitoring.prometheus.reconcile_monitoring_nodeport_host", fake_reconcile)
+
+        started = client.post(
+            f"/api/cluster/clusters/{cluster.id}/execution/complete",
+            headers={**_headers(stored["planHash"]), "X-Lens-Async-Completion": "1"},
+        )
+        progress = client.get(
+            f"/api/cluster/clusters/{cluster.id}/execution/complete/progress",
+            headers=_headers(stored["planHash"]),
+        )
+
+    assert started.status_code == 202, started.text
+    assert progress.json()["status"] == "failed"
+    # The client never received the self-acquired token, so a failed run must
+    # release it instead of blocking a retry for the stale-timeout window.
+    assert not execution.state(cluster.id).get("token")
+    assert registry.get_cluster(cluster.id).draft is True
+
+
 def test_async_complete_with_pending_user_operations_reports_the_user_phase(monkeypatch):
     cluster = _cluster("async-incomplete-phase-cluster")
     with TestClient(app) as client:
@@ -6616,3 +6693,264 @@ def test_complete_refreshes_detection_to_record_the_verification(monkeypatch):
     last_detection = max(index for index, event in enumerate(events) if event.startswith("detect"))
     assert last_detection > events.index("lens")
     assert events[last_detection] == "detect-force"
+
+
+async def _skip_every_component(_cluster, state, **_kwargs):
+    from llm_d_lens.cluster import component_detection
+
+    return {
+        spec.key: {"state": component_detection.COMPONENT_STATE_SKIPPED}
+        for spec in component_detection.component_specs(state.plan)
+    }
+
+
+def test_complete_acquires_its_own_token_when_the_plan_has_no_pending_operations(monkeypatch):
+    """A fully reusable plan has no admin/user operation that could issue a
+    token, so completion must take the run lock itself and finalize the draft."""
+
+    async def fake_evaluate(*_args, **_kwargs):
+        return [], report
+
+    async def fake_marker(*_args, **_kwargs):
+        return {"verified": False, "status": "missing", "operations": []}
+
+    async def fake_lens(*_args, **_kwargs):
+        return None
+
+    async def fake_record(*_args, **_kwargs):
+        return {}
+
+    async def fake_fresh(*_args, **_kwargs):
+        return {}
+
+    async def fake_persist(*_args, **_kwargs):
+        return None
+
+    async def fake_reconcile(*_args, **_kwargs):
+        return None
+
+    cluster = _cluster("complete-self-acquire")
+    with TestClient(app) as client:
+        stored = _store_plan(
+            client,
+            cluster,
+            gateway={
+                "provider": "istio",
+                "namespace": LENS_NAMESPACE,
+                "namespaceMode": "existing",
+                "name": "lens-gateway",
+            },
+            hfTokenSecret={
+                "tokenSource": "existing-secret:hf-tok",
+                "secretName": "hf-tok",
+                "secretNamespace": LENS_NAMESPACE,
+                "secretNamespaceMode": "existing",
+            },
+            stack={"lwsEnabled": False, "crdsEnabled": True, "imagePrepullEnabled": False},
+            monitoring={"mode": "existing", "prometheusUrl": "http://10.0.0.5:9090"},
+        )
+        state = _stored_state(cluster.id)
+        report = _operation_report(state, status="ready", user_ids=(), admin_ids=())
+        monkeypatch.setattr(cluster_router, "_evaluate_plan_operations", fake_evaluate)
+        monkeypatch.setattr(cluster_router, "_plan_component_states", _skip_every_component)
+        monkeypatch.setattr(cluster_router, "_read_handoff_marker", fake_marker)
+        monkeypatch.setattr(cluster_router, "_load_admin_record_operation_states", fake_record)
+        monkeypatch.setattr(cluster_router, "_fresh_component_detections", fake_fresh)
+        monkeypatch.setattr(execution, "execute_lens_operation", fake_lens)
+        monkeypatch.setattr(execution, "persist_marker_gateway_port", fake_persist)
+        monkeypatch.setattr("llm_d_lens.monitoring.prometheus.reconcile_monitoring_nodeport_host", fake_reconcile)
+
+        response = client.post(
+            f"/api/cluster/clusters/{cluster.id}/execution/complete",
+            headers=_headers(stored["planHash"]),
+        )
+
+    assert response.status_code == 204, response.text
+    assert execution.completed_plan_hash(cluster.id) == stored["planHash"]
+    assert registry.get_cluster(cluster.id).draft is False
+
+
+def test_complete_without_a_token_allows_a_prior_satisfied_detection_ledger(monkeypatch):
+    """A prior partial completion records detection-satisfied ops without
+    running them; a retry must not be mistaken for a token-run bypass."""
+
+    async def fake_lens(*_args, **_kwargs):
+        return None
+
+    async def fake_fresh(*_args, **_kwargs):
+        return {}
+
+    async def fake_persist(*_args, **_kwargs):
+        return None
+
+    async def fake_reconcile(*_args, **_kwargs):
+        return None
+
+    cluster = _cluster("complete-partial-retry")
+    with TestClient(app) as client:
+        stored = _zero_op_stored(client, cluster)
+        _patch_zero_op_gate(monkeypatch)
+        token = execution.acquire(cluster.id)
+        assert (
+            execution.mark_operation(
+                cluster.id,
+                token,
+                "gateway.manifests",
+                cluster_router.SATISFIED_DETECTION_STATUS,
+            )
+            is True
+        )
+        execution.release(cluster.id, token)
+
+        monkeypatch.setattr(execution, "execute_lens_operation", fake_lens)
+        monkeypatch.setattr(execution, "persist_marker_gateway_port", fake_persist)
+        monkeypatch.setattr("llm_d_lens.monitoring.prometheus.reconcile_monitoring_nodeport_host", fake_reconcile)
+        monkeypatch.setattr(cluster_router, "_fresh_component_detections", fake_fresh)
+
+        response = client.post(
+            f"/api/cluster/clusters/{cluster.id}/execution/complete",
+            headers=_headers(stored["planHash"]),
+        )
+
+    assert response.status_code == 204, response.text
+    assert registry.get_cluster(cluster.id).draft is False
+
+
+def test_complete_without_a_token_rejects_a_live_concurrent_run(monkeypatch):
+    cluster = _cluster("complete-live-lock")
+    with TestClient(app) as client:
+        stored = _zero_op_stored(client, cluster)
+        _patch_zero_op_gate(monkeypatch)
+        live_token = execution.acquire(cluster.id)
+        try:
+            response = client.post(
+                f"/api/cluster/clusters/{cluster.id}/execution/complete",
+                headers=_headers(stored["planHash"]),
+            )
+        finally:
+            execution.release(cluster.id, live_token)
+
+    assert response.status_code == 409, response.text
+    assert response.json()["code"] == "execution_in_progress"
+
+
+def _zero_op_stored(client, cluster):
+    return _store_plan(
+        client,
+        cluster,
+        gateway={
+            "provider": "istio",
+            "namespace": LENS_NAMESPACE,
+            "namespaceMode": "existing",
+            "name": "lens-gateway",
+        },
+        hfTokenSecret={
+            "tokenSource": "existing-secret:hf-tok",
+            "secretName": "hf-tok",
+            "secretNamespace": LENS_NAMESPACE,
+            "secretNamespaceMode": "existing",
+        },
+        stack={"lwsEnabled": False, "crdsEnabled": True, "imagePrepullEnabled": False},
+        monitoring={"mode": "existing", "prometheusUrl": "http://10.0.0.5:9090"},
+    )
+
+
+async def _no_marker(*_args, **_kwargs):
+    return {"verified": False, "status": "missing", "operations": []}
+
+
+async def _no_record(*_args, **_kwargs):
+    return {}
+
+
+def _patch_zero_op_gate(monkeypatch):
+    monkeypatch.setattr(cluster_router, "_plan_component_states", _skip_every_component)
+    monkeypatch.setattr(cluster_router, "_read_handoff_marker", _no_marker)
+    monkeypatch.setattr(cluster_router, "_load_admin_record_operation_states", _no_record)
+
+
+def test_complete_without_a_token_attaches_to_a_running_async_completion(monkeypatch):
+    cluster = _cluster("complete-attach")
+    with TestClient(app) as client:
+        stored = _zero_op_stored(client, cluster)
+        _patch_zero_op_gate(monkeypatch)
+        monkeypatch.setattr(
+            cluster_router,
+            "_completion_progress_snapshot",
+            lambda _cluster_id: {"status": "running", "phase": "operations"},
+        )
+        live_token = execution.acquire(cluster.id)
+        try:
+            response = client.post(
+                f"/api/cluster/clusters/{cluster.id}/execution/complete",
+                headers={**_headers(stored["planHash"]), "X-Lens-Async-Completion": "1"},
+            )
+        finally:
+            execution.release(cluster.id, live_token)
+
+    assert response.status_code == 202, response.text
+    assert response.json()["phase"] == "operations"
+
+
+def test_complete_without_a_token_sync_caller_is_rejected_when_a_run_is_live(monkeypatch):
+    cluster = _cluster("complete-sync-live")
+    with TestClient(app) as client:
+        stored = _zero_op_stored(client, cluster)
+        _patch_zero_op_gate(monkeypatch)
+        monkeypatch.setattr(
+            cluster_router,
+            "_completion_progress_snapshot",
+            lambda _cluster_id: {"status": "running", "phase": "operations"},
+        )
+        live_token = execution.acquire(cluster.id)
+        try:
+            response = client.post(
+                f"/api/cluster/clusters/{cluster.id}/execution/complete",
+                headers=_headers(stored["planHash"]),
+            )
+        finally:
+            execution.release(cluster.id, live_token)
+
+    assert response.status_code == 409, response.text
+    assert response.json()["code"] == "execution_in_progress"
+
+
+def test_complete_without_a_token_does_not_bypass_a_ledger_only_user_operation(monkeypatch):
+    """A user operation already recorded in the ledger means a token was
+    issued; an expired/lost token must not be bypassed by calling complete."""
+
+    cluster = _cluster("complete-ledger-only")
+    with TestClient(app) as client:
+        stored = _store_plan(
+            client,
+            cluster,
+            gateway={
+                "provider": "istio",
+                "namespace": LENS_NAMESPACE,
+                "namespaceMode": "existing",
+                "name": "lens-gateway",
+            },
+            hfTokenSecret={"tokenSource": "create-secret", "secretNamespace": LENS_NAMESPACE},
+            stack={"lwsEnabled": False, "crdsEnabled": True, "imagePrepullEnabled": False},
+            monitoring={"mode": "existing", "prometheusUrl": "http://10.0.0.5:9090"},
+        )
+        state = _stored_state(cluster.id)
+        operations = cluster_router.build_operations(
+            state.plan,
+            cluster_id=cluster.id,
+            storage_volume=cluster_router._plan_storage_volume(state.plan, cluster.id),
+        )
+        user_operation = next(operation for operation in operations if operation.id == "cache.hf-secret")
+        token = execution.acquire(cluster.id)
+        assert execution.mark_operation(cluster.id, token, user_operation.id, "user_done") is True
+        execution.release(cluster.id, token)
+
+        _patch_zero_op_gate(monkeypatch)
+        response = client.post(
+            f"/api/cluster/clusters/{cluster.id}/execution/complete",
+            headers=_headers(stored["planHash"]),
+        )
+
+    assert response.status_code == 409, response.text
+    assert response.json()["code"] == "execution_token_invalid"
+    assert registry.get_cluster(cluster.id).draft is True

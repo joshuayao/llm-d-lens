@@ -863,6 +863,7 @@ def _gateway_authz_operation(
         ),
         requirement=OperationRequirement(checks=_gateway_authz_checks(plan)),
         depends_on=tuple(dependencies),
+        component_key="gateway.authz",
     )
 
 
@@ -1408,6 +1409,9 @@ def _images_namespace_operation(plan: ProvisioningPlan) -> Operation:
                 resources=("namespaces",),
             )
         ),
+        # The namespace may already exist (reuse); live namespace detection
+        # skips this operation instead of asking for admin permission.
+        component_key=f"namespace:{namespace}",
         # Namespace creation is synchronous; there is nothing to wait for.
     )
 
@@ -1452,6 +1456,7 @@ def _images_prepull_operation(plan: ProvisioningPlan, *, namespace_planned: bool
                 _read_checks(resources=("daemonsets",), scope="namespace"),
             )
         ),
+        component_key="images.prepull",
         depends_on=("images.namespace",) if namespace_planned else (),
     )
 
@@ -1512,6 +1517,10 @@ def _storage_identity(
         derived = f"prism-storage-{storage_volume.id}"
         pv_name = None if storage_volume.kind == StorageVolumeKind.DYNAMIC_PVC else storage_volume.pv_name or derived
         return storage_volume.id, storage_volume.pvc_name or derived, pv_name
+    adopt = getattr(plan.storage, "adopt_existing", None)
+    if adopt is not None:
+        pv_name = None if plan.storage.kind == "dynamic-pvc" else adopt.pv_name
+        return plan.storage.volume_id, adopt.pvc_name, pv_name
     volume_id = plan.storage.volume_id
     if not volume_id:
         # An old plan may predate the stable identity; callers must not derive
@@ -1985,6 +1994,7 @@ def _storage_volume_from_plan(plan: ProvisioningPlan, *, volume_id: str, cluster
     """A non-persisted DTO so storage manifests come from the same renderers."""
 
     storage = plan.storage
+    adopt = storage.adopt_existing
     values: dict[str, Any] = {
         "id": volume_id,
         "cluster_id": cluster_id or "",
@@ -1993,13 +2003,22 @@ def _storage_volume_from_plan(plan: ProvisioningPlan, *, volume_id: str, cluster
         "capacity": storage.capacity or "",
         "read_only": storage.read_only,
         "purposes": storage.purposes,
+        "pvc_name": adopt.pvc_name if adopt is not None else f"prism-storage-{volume_id}",
+        "pv_name": (
+            None
+            if storage.kind == "dynamic-pvc"
+            else (adopt.pv_name if adopt is not None else f"prism-storage-{volume_id}")
+        ),
     }
-    if storage.kind == "local-disk":
-        values["local_disk"] = LocalDiskSpec(hostPath=storage.host_path or "", namespace=storage.namespace)
-    elif storage.kind == "nfs":
+    if storage.kind == "local-disk" and storage.host_path:
+        # An adopted volume's PV may be unreadable to the edit identity; the
+        # source is then unknown and a cross-namespace satellite must fail with
+        # a clear admin-path error instead of inventing a hostPath.
+        values["local_disk"] = LocalDiskSpec(hostPath=storage.host_path, namespace=storage.namespace)
+    elif storage.kind == "nfs" and storage.nfs_server and storage.nfs_path:
         values["nfs"] = NfsSpec(
-            server=storage.nfs_server or "",
-            path=storage.nfs_path or "",
+            server=storage.nfs_server,
+            path=storage.nfs_path,
             namespace=storage.namespace,
         )
     elif storage.kind == "dynamic-pvc":
@@ -2018,6 +2037,10 @@ def _storage_operations(
     storage_volume: StorageVolume | None,
 ) -> list[Operation]:
     if plan.storage.kind == "none":
+        return []
+    if plan.storage.adopt_existing is not None:
+        # The retained PVC/PV already exist; Lens only reads the claim. The
+        # model-cache operations carry that read check instead of storage writes.
         return []
     from llm_d_lens.storage.service import pv_manifest, pvc_manifest, pvc_namespace  # noqa: PLC0415
 
@@ -2050,6 +2073,7 @@ def _storage_operations(
                     )
                 ),
                 # Namespace creation is synchronous; there is nothing to wait for.
+                component_key=f"namespace:{namespace}",
             )
         )
 
@@ -2273,12 +2297,27 @@ def _model_cache_job_operation(
     current_plan_hash16 = plan_hash16(plan)
     job_name = model_cache_job_name(entry, node="*", action="download")
     token_secret_needed = _model_cache_token_copy_needed(plan, namespace)
-    dependencies = ["storage.pvc"]
+    adopted_storage = getattr(plan.storage, "adopt_existing", None) is not None
+    dependencies = [] if adopted_storage else ["storage.pvc"]
     if token_secret_needed:
         dependencies.append("model-cache.token-secret")
     elif _needs_hf_secret_write(plan):
         dependencies.append("cache.hf-secret")
     checks = _combine_checks(
+        # Adoption emits no storage operations; still prove the named retained
+        # claim is readable before mounting it.
+        (
+            CheckRule(
+                verb="get",
+                api_group="",
+                resource="persistentvolumeclaims",
+                scope="namespace",
+                name=pvc_name,
+                namespace=namespace,
+            ),
+        )
+        if adopted_storage
+        else (),
         # Mirrors model_cache/jobs.py::_apply_job (delete/get/apply),
         # delete_jobs_for_volume (list/delete), poll_progress/_await_scan_job
         # (list) and tail_logs (get Pod logs). No watch/update is used.

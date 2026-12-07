@@ -2287,7 +2287,7 @@ async def test_verify_delete_volume_hybrid_cleanup_and_hang_guard(monkeypatch, t
     monkeypatch.setattr(
         storage_service,
         "_probe_prometheus_storage_statuses",
-        lambda *_a, **_kw: _async_val((True, True, {}, {vol.pv_name})),
+        lambda *_a, **_kw: _async_val((True, True, {}, {vol.pv_name}, True)),
     )
 
     pending_del = await storage_service.verify_delete_volume(
@@ -2324,7 +2324,7 @@ async def test_verify_delete_volume_hybrid_cleanup_and_hang_guard(monkeypatch, t
     monkeypatch.setattr(
         storage_service,
         "_probe_prometheus_storage_statuses",
-        lambda *_a, **_kw: _async_val((True, True, {}, set())),
+        lambda *_a, **_kw: _async_val((True, True, {}, set(), True)),
     )
 
     verified_del = await storage_service.verify_delete_volume(
@@ -3541,3 +3541,267 @@ async def test_ensure_mount_in_namespace_uses_adopted_names_for_the_satellite(mo
     assert pvc["metadata"]["name"] == "prism-storage-storage-955fe625"
     assert pv["metadata"]["name"] == "prism-storage-storage-955fe625-mnt-lens-deploy-01"
     assert pv["spec"]["claimRef"]["name"] == "prism-storage-storage-955fe625"
+
+
+@pytest.mark.asyncio
+async def test_sync_planned_storage_registers_an_adopted_volume_without_writes(monkeypatch, tmp_path):
+    from llm_d_lens.cluster import registry
+    from llm_d_lens.cluster.plan import normalize_plan
+    from llm_d_lens.storage.store import StorageVolumeStore
+
+    cluster = registry.create_cluster("adopt-sync-1", "", "kubeconfig: {}", draft=True)
+    cluster_id = cluster.id
+    store = StorageVolumeStore(tmp_path)
+    plan = normalize_plan(
+        {
+            "lensNamespace": f"lens-system-{cluster_id}",
+            "gateway": {"provider": "istio", "name": "lens-gateway"},
+            "accelerators": [],
+            "storage": {
+                "kind": "local-disk",
+                "namespaceMode": "existing",
+                "capacity": "50Gi",
+                "accessMode": "ReadWriteMany",
+                "purposes": ["model-cache"],
+                "adoptExisting": {
+                    "pvcName": "prism-storage-storage-07754e68",
+                    "pvName": "prism-storage-storage-07754e68",
+                    "ownerId": "storage-07754e68",
+                    "capacity": "50Gi",
+                    "accessMode": "ReadWriteMany",
+                },
+            },
+            "hfTokenSecret": {"tokenSource": "existing-secret:shared-hf-token", "secretNamespace": "lens-edit"},
+            "modelCache": {
+                "enabled": True,
+                "entryId": "mc-adopt-1",
+                "repoId": "org/model",
+                "revision": "main",
+                "storageVolumeRef": "lens-models",
+            },
+            "stack": {"lwsEnabled": False, "crdsEnabled": False, "imagePrepullEnabled": False},
+            "runtime": {"inotifyEnabled": False},
+            "monitoring": {"mode": "existing", "prometheusUrl": "http://10.0.0.5:9090"},
+        },
+        cluster_id=cluster_id,
+    )
+
+    synced = await storage_service.sync_planned_storage_for_cluster(cluster_id, plan, store=store)
+
+    assert synced is not None
+    assert synced.pvc_name == "prism-storage-storage-07754e68"
+    assert synced.pv_name == "prism-storage-storage-07754e68"
+    assert synced.local_disk is None
+    assert synced.capacity == "50Gi"
+    assert storage_service._storage_owner_aliases(cluster_id, synced.id) == ["storage-07754e68"]
+
+
+@pytest.mark.asyncio
+async def test_cross_namespace_mount_of_an_unreadable_adopted_volume_asks_an_administrator(monkeypatch):
+    volume = _local_disk_volume(
+        id="storage-adopt-unknown",
+        pvcName="prism-storage-storage-07754e68",
+        pvName="prism-storage-storage-07754e68",
+        localDisk=None,
+        status=StorageVolumeStatus.READY,
+    )
+    runner = _SatelliteRunner(pvc=None)
+
+    async def _no_op_namespace(namespace, *, cluster_id):
+        return None
+
+    monkeypatch.setattr(storage_service, "_ensure_namespace", _no_op_namespace)
+    monkeypatch.setattr(storage_service, "scoped_runner", lambda _cid: runner)
+
+    with pytest.raises(storage_service.StorageVolumeProvisionError, match="source.*unknown"):
+        await storage_service.ensure_mount_in_namespace(volume, namespace="lens-deploy-01", cluster_id="cluster-1")
+
+
+def _adopted_unknown_source_volume(**overrides) -> StorageVolume:
+    defaults = {
+        "id": "storage-adopt-unknown",
+        "pvcName": "prism-storage-storage-07754e68",
+        "pvName": "prism-storage-storage-07754e68",
+        "localDisk": None,
+        "status": StorageVolumeStatus.READY,
+    }
+    defaults.update(overrides)
+    return _local_disk_volume(**defaults)
+
+
+class _SatelliteRunner:
+    def __init__(self, *, pvc: dict | None) -> None:
+        self.pvc = pvc
+        self.calls: list[list[str]] = []
+
+    async def run(self, argv, **kwargs):
+        cmd = [str(item) for item in argv]
+        self.calls.append(cmd)
+        if cmd[:3] == ["kubectl", "get", "pvc"]:
+            if self.pvc is None:
+                return FakeResult(0, stdout="")
+            return FakeResult(0, stdout=json.dumps(self.pvc))
+        if cmd[:3] == ["kubectl", "get", "pv"]:
+            return FakeResult(1, stderr="Forbidden")
+        return FakeResult(0, stdout="")
+
+    @property
+    def applied(self) -> bool:
+        return any(cmd[:2] == ["kubectl", "apply"] for cmd in self.calls)
+
+
+def _bound_satellite(volume: StorageVolume) -> dict:
+    return {
+        "metadata": {
+            "name": volume.pvc_name,
+            "namespace": "lens-deploy-01",
+            "labels": {"prism.ai/storage-volume-id": volume.id},
+        },
+        "spec": {"volumeName": "prism-storage-storage-07754e68-mnt-lens-deploy-01"},
+        "status": {"phase": "Bound"},
+    }
+
+
+@pytest.mark.asyncio
+async def test_satellite_status_accepts_a_bound_satellite_for_an_unknown_source():
+    volume = _adopted_unknown_source_volume()
+    runner = _SatelliteRunner(pvc=_bound_satellite(volume))
+
+    status = await storage_service.satellite_storage_status(
+        volume, namespace="lens-deploy-01", cluster_id="cluster-1", runner=runner
+    )
+
+    assert status["pvcBound"] is True
+    assert status["pvcForbidden"] is False
+    assert status["reason"] is None
+    assert status["sourceUnknown"] is True
+
+
+@pytest.mark.asyncio
+async def test_satellite_status_reports_unknown_source_without_raising():
+    volume = _adopted_unknown_source_volume()
+    runner = _SatelliteRunner(pvc=None)
+
+    status = await storage_service.satellite_storage_status(
+        volume, namespace="lens-deploy-01", cluster_id="cluster-1", runner=runner
+    )
+
+    assert status["pvcBound"] is False
+    assert status["sourceUnknown"] is True
+    assert "source" in (status["reason"] or "")
+    assert "unknown" in (status["reason"] or "")
+
+
+@pytest.mark.asyncio
+async def test_ensure_mount_accepts_a_bound_satellite_without_the_pv_source(monkeypatch):
+    volume = _adopted_unknown_source_volume()
+    runner = _SatelliteRunner(pvc=_bound_satellite(volume))
+
+    async def _no_op_namespace(namespace, *, cluster_id):
+        return None
+
+    monkeypatch.setattr(storage_service, "_ensure_namespace", _no_op_namespace)
+    monkeypatch.setattr(storage_service, "scoped_runner", lambda _cid: runner)
+
+    result = await storage_service.ensure_mount_in_namespace(volume, namespace="lens-deploy-01", cluster_id="cluster-1")
+
+    assert result == "prism-storage-storage-07754e68"
+    assert runner.applied is False
+
+
+@pytest.mark.asyncio
+async def test_ensure_mount_reports_a_clear_error_when_the_source_is_unknown(monkeypatch):
+    volume = _adopted_unknown_source_volume()
+    runner = _SatelliteRunner(pvc=None)
+
+    async def _no_op_namespace(namespace, *, cluster_id):
+        return None
+
+    monkeypatch.setattr(storage_service, "_ensure_namespace", _no_op_namespace)
+    monkeypatch.setattr(storage_service, "scoped_runner", lambda _cid: runner)
+
+    with pytest.raises(storage_service.StorageVolumeProvisionError, match="source.*unknown"):
+        await storage_service.ensure_mount_in_namespace(volume, namespace="lens-deploy-01", cluster_id="cluster-1")
+    assert runner.applied is False
+
+
+def test_user_supplied_source_flows_into_the_satellite_manifest():
+    volume = _adopted_unknown_source_volume(
+        localDisk=LocalDiskSpec(hostPath="/mnt/data/huggingface-cache"),
+    )
+
+    manifest = storage_service._satellite_pv_manifest(volume, namespace="lens-deploy-01")
+
+    assert manifest["spec"]["hostPath"] == {
+        "path": "/mnt/data/huggingface-cache",
+        "type": "DirectoryOrCreate",
+    }
+    assert manifest["metadata"]["name"] == "prism-storage-storage-07754e68-mnt-lens-deploy-01"
+
+
+@pytest.mark.asyncio
+async def test_resolve_satellite_storage_accepts_a_bound_satellite_and_skips_manifests(monkeypatch):
+    from llm_d_lens.deploy import capabilities as caps
+
+    volume = _adopted_unknown_source_volume()
+    runner = _SatelliteRunner(pvc=_bound_satellite(volume))
+
+    async def _get_ready(_volume_id, *, cluster_id=None):
+        return volume
+
+    monkeypatch.setattr(storage_service, "get_ready_volume", _get_ready)
+
+    status = await caps._resolve_satellite_storage("cluster-1", volume.id, "lens-deploy-01", runner=runner)
+
+    assert status is not None
+    assert status["pvcBound"] is True
+    assert status["sourceUnknown"] is True
+    assert status["pvManifest"] is None
+    assert status["pvcManifest"] is None
+    assert status["reason"] is None
+
+
+@pytest.mark.asyncio
+async def test_resolve_satellite_storage_reports_an_unknown_source_without_manifests(monkeypatch):
+    from llm_d_lens.deploy import capabilities as caps
+
+    volume = _adopted_unknown_source_volume()
+    runner = _SatelliteRunner(pvc=None)
+
+    async def _get_ready(_volume_id, *, cluster_id=None):
+        return volume
+
+    monkeypatch.setattr(storage_service, "get_ready_volume", _get_ready)
+
+    status = await caps._resolve_satellite_storage("cluster-1", volume.id, "lens-deploy-01", runner=runner)
+
+    assert status is not None
+    assert status["pvcBound"] is False
+    assert status["sourceUnknown"] is True
+    assert status["pvManifest"] is None
+    assert status["pvcManifest"] is None
+    assert "unknown" in (status["reason"] or "")
+
+
+@pytest.mark.asyncio
+async def test_storage_objects_removed_requires_the_pv_metric_before_accepting_an_unreadable_pv(monkeypatch):
+    volume = _local_disk_volume(pvName="prism-storage-abc", pvcName="prism-storage-abc")
+
+    async def pvc_gone_pv_forbidden(_cluster_id, _volume):
+        return None, False, None, True
+
+    monkeypatch.setattr(storage_service, "_probe_k8s_pvc_and_pv", pvc_gone_pv_forbidden)
+
+    async def no_pv_metric(*_args, **_kwargs):
+        return True, True, {}, set(), False
+
+    monkeypatch.setattr(storage_service, "_probe_prometheus_storage_statuses", no_pv_metric)
+
+    assert await storage_service.storage_objects_removed(volume) is False
+
+    async def pv_metric_served(*_args, **_kwargs):
+        return True, True, {}, set(), True
+
+    monkeypatch.setattr(storage_service, "_probe_prometheus_storage_statuses", pv_metric_served)
+
+    assert await storage_service.storage_objects_removed(volume) is True

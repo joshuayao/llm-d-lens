@@ -1633,6 +1633,7 @@ The generated run defaults to preferring replicas on one node without making it 
     - `deployment_name` (`string`, required)
     - `description` (`string`, optional)
     - `cluster_session_id` (`string`, required)
+    - `namespace_claim_id` (`string`, optional; alias `namespaceClaimId`): the claim that locks this deployment's pool namespace. Omit it only for a backend-allocated namespace.
     - `replicas` (`integer`, required)
     - `tensor_parallel_size` (`integer`, required)
     - `placement_replicas` (`"prefer-same-node" | "same-node" | "balanced" | "spread"`, default `"prefer-same-node"`)

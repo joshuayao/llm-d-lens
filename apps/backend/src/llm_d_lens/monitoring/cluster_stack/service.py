@@ -2340,6 +2340,43 @@ def render_accelerator_exporter_script(
     )
 
 
+def legacy_accelerator_monitor_names(
+    monitors: Sequence[Mapping[str, Any]],
+    *,
+    provider_id: str,
+    monitor_name: str,
+    namespace: str,
+) -> list[str]:
+    """Legacy Lens-owned per-cluster monitors replaced by the stable monitor.
+
+    A monitor qualifies only when its name carries the provider prefix and it has
+    every Lens ownership label. Non-Lens monitors and the stable monitor itself
+    are never selected.
+    """
+    from llm_d_lens.monitoring.accelerator.registry import accelerator_monitor_prefix  # noqa: PLC0415
+
+    prefix = accelerator_monitor_prefix(provider_id)
+    names: list[str] = []
+    for item in monitors:
+        metadata = item.get("metadata") if isinstance(item, Mapping) else None
+        if not isinstance(metadata, Mapping):
+            continue
+        item_namespace = str(metadata.get("namespace") or "").strip()
+        if item_namespace and item_namespace != namespace:
+            continue
+        name = str(metadata.get("name") or "").strip()
+        if not name or name == monitor_name or not name.startswith(prefix):
+            continue
+        labels = metadata.get("labels") if isinstance(metadata.get("labels"), Mapping) else {}
+        if (
+            labels.get("app.kubernetes.io/managed-by") == "lens"
+            and labels.get("llm-d-prism.io/component") == "accelerator-monitor"
+            and labels.get("llm-d-prism.io/provider") == provider_id
+        ):
+            names.append(name)
+    return sorted(names)
+
+
 def render_accelerator_monitor_reconcile_script(
     *,
     provider_id: str,
@@ -2369,6 +2406,9 @@ def render_accelerator_monitor_reconcile_script(
         raise ValueError(f"invalid accelerator monitor name: {monitor_name!r}")
     if not service_name_pattern.strip():
         raise ValueError("accelerator monitor requires a service name pattern")
+    from llm_d_lens.monitoring.accelerator.registry import accelerator_monitor_prefix  # noqa: PLC0415
+
+    legacy_prefix = accelerator_monitor_prefix(provider_id)
 
     owned_labels = {
         "app.kubernetes.io/managed-by": "lens",
@@ -2423,6 +2463,8 @@ def render_accelerator_monitor_reconcile_script(
             f"MONITORING_NS={shlex.quote(mon_ns)}",
             f"MONITOR_NS={shlex.quote(placement_ns)}",
             f"MONITOR_NAME={shlex.quote(monitor_name)}",
+            f"PROVIDER_ID={shlex.quote(provider_id)}",
+            f"LEGACY_PREFIX={shlex.quote(legacy_prefix)}",
             f"SERVICE_PATTERN={shlex.quote(service_name_pattern)}",
             f"PORT_NAMES={shlex.quote(port_names_pattern)}",
             f"PORT_NUMBERS={shlex.quote(port_numbers)}",
@@ -2593,6 +2635,21 @@ def render_accelerator_monitor_reconcile_script(
             "      path: /metrics",
             *relabeling_lines,
             "LENS_ACCEL_MONITOR",
+            "",
+            "# Replace older Lens-owned per-cluster monitors for this provider in the",
+            "# same namespace; the namespace-stable monitor above keeps the scrape.",
+            "# Monitors without every Lens ownership label are never touched.",
+            'for _legacy in $(kubectl get servicemonitors.monitoring.coreos.com -n "$MONITOR_NS" '
+            "-o jsonpath='{range .items[*]}{.metadata.name}{\"\\n\"}{end}' 2>/dev/null "
+            '| grep -F "$LEGACY_PREFIX" || true); do',
+            '  [[ -n "$_legacy" && "$_legacy" != "$MONITOR_NAME" ]] || continue',
+            '  _owner="$(kubectl get servicemonitor "$_legacy" -n "$MONITOR_NS" '
+            '-o go-template=\'{{index .metadata.labels "app.kubernetes.io/managed-by"}}|'
+            '{{index .metadata.labels "llm-d-prism.io/component"}}|'
+            '{{index .metadata.labels "llm-d-prism.io/provider"}}\' 2>/dev/null || true)"',
+            '  [[ "$_owner" == "lens|accelerator-monitor|$PROVIDER_ID" ]] || continue',
+            '  kubectl delete servicemonitor "$_legacy" -n "$MONITOR_NS" --ignore-not-found=true',
+            "done",
             "",
         ]
     )

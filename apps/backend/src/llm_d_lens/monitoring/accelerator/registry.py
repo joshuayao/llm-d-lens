@@ -56,6 +56,12 @@ class AcceleratorMonitorSpec:
     endpoint_relabelings: tuple[Mapping[str, Any], ...] = ()
 
 
+def accelerator_monitor_prefix(provider_id: str) -> str:
+    """The name prefix shared by the stable and legacy per-cluster monitors."""
+    provider_slug = re.sub(r"[^a-z0-9-]+", "-", provider_id.lower()).strip("-") or "accelerator"
+    return f"lens-{provider_slug}-exporter-monitor-"
+
+
 def accelerator_monitor_name(
     provider_id: str,
     cluster_id: str | None = None,
@@ -69,19 +75,19 @@ def accelerator_monitor_name(
     lives in a shared monitoring namespace the lens namespace hash keeps it
     stable across Lens clusters while avoiding collisions.
     """
-    provider_slug = re.sub(r"[^a-z0-9-]+", "-", provider_id.lower()).strip("-") or "accelerator"
+    prefix = accelerator_monitor_prefix(provider_id)
     lens_ns = str(lens_namespace or "").strip()
     if lens_ns:
         if shared_namespace:
             suffix = hashlib.sha256(lens_ns.encode("utf-8")).hexdigest()[:8]
-            return f"lens-{provider_slug}-exporter-monitor-{suffix}"
-        return f"lens-{provider_slug}-exporter-monitor"
+            return f"{prefix}{suffix}"
+        return prefix[:-1]
     raw = str(cluster_id or "").lower()
     cleaned = re.sub(r"[^a-z0-9-]+", "-", raw).strip("-")
     suffix = cleaned[:8].strip("-")
     if not suffix:
         suffix = hashlib.sha256(raw.encode("utf-8")).hexdigest()[:8]
-    return f"lens-{provider_slug}-exporter-monitor-{suffix}"
+    return f"{prefix}{suffix}"
 
 
 class AcceleratorProvider(Protocol):

@@ -666,6 +666,7 @@ async def create_standard_kubernetes_service_run(
                     "deployment_source": {"kind": "standard-kubernetes-service"},
                     **({"cluster_server_id": session.server_id} if session else {}),
                     "cluster_session_id": request.cluster_session_id,
+                    **({"namespace_claim_id": request.namespace_claim_id} if request.namespace_claim_id else {}),
                     "deployment_name": request.deployment_name,
                     "description": request.description.strip(),
                     "model_market": {

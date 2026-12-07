@@ -216,6 +216,7 @@ function storagePlan(config) {
         hostPath: optionalString(firstDefined(storage.hostPath, config.hostPath)),
         nfsServer: optionalString(firstDefined(storage.nfsServer, config.nfsServer)),
         nfsPath: optionalString(firstDefined(storage.nfsPath, config.nfsPath)),
+        adoptExisting: firstDefined(storage.adoptExisting, config.storageAdoptExisting) || null,
     };
 }
 
@@ -383,7 +384,13 @@ export function buildPlan(config = {}) {
         plan.lensNamespace = lensNamespace;
         plan.gateway = { ...plan.gateway, namespace: lensNamespace, namespaceMode: 'create' };
         if (plan.storage.kind && plan.storage.kind !== 'none') {
-            plan.storage = { ...plan.storage, namespace: lensNamespace, namespaceMode: 'create' };
+            // An adopted PVC/PV already exists; keep its existing namespace and
+            // the recorded claim instead of forcing a create.
+            plan.storage = {
+                ...plan.storage,
+                namespace: lensNamespace,
+                namespaceMode: plan.storage.adoptExisting?.pvcName ? 'existing' : 'create',
+            };
         }
         // An externally managed Secret keeps its explicit coordinates; a Secret
         // Lens creates belongs to the unified Lens namespace.

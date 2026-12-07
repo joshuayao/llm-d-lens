@@ -3984,3 +3984,143 @@ async def test_dashboard_apply_quotes_id_like_cluster_label(monkeypatch):
         runner=_Runner(),
     )
     assert 'llm-d-prism.io/cluster-id: "07754e68"' in captured["input"]
+
+
+def test_legacy_accelerator_monitor_names_selects_only_lens_owned_siblings():
+    from llm_d_lens.monitoring.cluster_stack.service import legacy_accelerator_monitor_names
+
+    lens_labels = {
+        "app.kubernetes.io/managed-by": "lens",
+        "llm-d-prism.io/component": "accelerator-monitor",
+        "llm-d-prism.io/provider": "intel_gpu",
+    }
+    monitors = [
+        {
+            "metadata": {
+                "name": "lens-intel-gpu-exporter-monitor-07754e68",
+                "namespace": "lens-system-josh-1",
+                "labels": lens_labels,
+            }
+        },
+        {
+            "metadata": {
+                "name": "lens-intel-gpu-exporter-monitor-foreign",
+                "namespace": "lens-system-josh-1",
+                "labels": {**lens_labels, "app.kubernetes.io/managed-by": "vendor"},
+            }
+        },
+        {
+            "metadata": {
+                "name": "lens-intel-gpu-exporter-monitor",
+                "namespace": "lens-system-josh-1",
+                "labels": lens_labels,
+            }
+        },
+        {
+            "metadata": {
+                "name": "lens-intel-gpu-exporter-monitor-other-ns",
+                "namespace": "monitoring",
+                "labels": lens_labels,
+            }
+        },
+    ]
+
+    names = legacy_accelerator_monitor_names(
+        monitors,
+        provider_id="intel_gpu",
+        monitor_name="lens-intel-gpu-exporter-monitor",
+        namespace="lens-system-josh-1",
+    )
+
+    assert names == ["lens-intel-gpu-exporter-monitor-07754e68"]
+
+
+def test_accelerator_monitor_reconcile_deletes_only_legacy_lens_monitors(tmp_path: Path):
+    from llm_d_lens.monitoring.cluster_stack.service import render_accelerator_monitor_reconcile_script
+
+    monitor_name = "lens-intel-gpu-exporter-monitor"
+    script = render_accelerator_monitor_reconcile_script(
+        provider_id="intel_gpu",
+        monitor_name=monitor_name,
+        service_name_pattern="xpumd",
+        exporter_namespace="lens-x",
+        monitoring_namespace="monitoring",
+        monitor_namespace="lens-x",
+        monitoring_labels={"release": "monitoring"},
+        metrics_port_names=("metrics",),
+        metrics_port_numbers=(8080,),
+    )
+    _assert_bash_syntax(script)
+    legacy = "lens-intel-gpu-exporter-monitor-07754e68"
+    foreign = "lens-intel-gpu-exporter-monitor-foreign"
+    custom = tmp_path / "kubectl"
+    custom.write_text(
+        f"""#!/usr/bin/env bash
+set -euo pipefail
+if [[ "$1" == "get" && "$2" == "crd" ]]; then exit 0; fi
+if [[ "$1" == "get" && "$2" == "svc" && "$3" == "-n" ]]; then printf 'xpumd\\n'; exit 0; fi
+if [[ "$1" == "get" && "$2" == "svc" && "$3" == "xpumd" ]]; then
+  if [[ "$*" == *"spec.ports"* ]]; then printf 'metrics\\t8080\\n';
+  elif [[ "$*" == *'range $k,$v := .metadata.labels'* ]]; then printf 'app.kubernetes.io/name=xpumd,';
+  else printf 'xpumd\\t\\t\\n'; fi
+  exit 0
+fi
+if [[ "$1" == "get" && "$2" == "servicemonitors.monitoring.coreos.com" ]]; then
+  printf '{legacy}\\n{foreign}\\n{monitor_name}\\n'
+  exit 0
+fi
+if [[ "$1" == "get" && "$2" == "servicemonitor" ]]; then
+  if [[ "$*" == *"llm-d-prism.io/component"* ]]; then
+    case "${{3:-}}" in
+      {legacy}) printf 'lens|accelerator-monitor|intel_gpu' ;;
+      {foreign}) printf 'vendor|accelerator-monitor|intel_gpu' ;;
+      *) printf '' ;;
+    esac
+    exit 0
+  fi
+  exit 0
+fi
+if [[ "$1" == "get" && "$2" == "podmonitor" ]]; then exit 0; fi
+if [[ "$1" == "apply" ]]; then cat > "${{APPLIED_CAPTURE:-/dev/null}}"; exit 0; fi
+if [[ "$1" == "delete" && "$2" == "servicemonitor" ]]; then
+  printf '%s|%s\\n' "${{3:-}}" "${{5:-}}" >> "${{DELETED_CAPTURE:-/dev/null}}"
+  exit 0
+fi
+exit 0
+""",
+        encoding="utf-8",
+    )
+    custom.chmod(0o755)
+    env = dict(os.environ)
+    env["PATH"] = f"{tmp_path}:{env.get('PATH', '')}"
+
+    # The rule is namespace-relative: the same script must clean the lens
+    # namespace and the shared monitoring namespace variant.
+    for placement in ("lens-x", "monitoring"):
+        script = render_accelerator_monitor_reconcile_script(
+            provider_id="intel_gpu",
+            monitor_name=monitor_name,
+            service_name_pattern="xpumd",
+            exporter_namespace="lens-x",
+            monitoring_namespace="monitoring",
+            monitor_namespace=placement,
+            monitoring_labels={"release": "monitoring"},
+            metrics_port_names=("metrics",),
+            metrics_port_numbers=(8080,),
+        )
+        _assert_bash_syntax(script)
+        applied_path = tmp_path / f"applied-{placement}.yaml"
+        deleted_path = tmp_path / f"deleted-{placement}.txt"
+        for path in (applied_path, deleted_path):
+            path.unlink(missing_ok=True)
+        env["APPLIED_CAPTURE"] = str(applied_path)
+        env["DELETED_CAPTURE"] = str(deleted_path)
+
+        result = subprocess.run(["bash", "-s"], input=script, text=True, env=env, capture_output=True, check=False)
+
+        assert result.returncode == 0, result.stderr
+        applied = applied_path.read_text(encoding="utf-8")
+        assert f'name: "{monitor_name}"' in applied
+        assert f'namespace: "{placement}"' in applied
+        deleted = deleted_path.read_text(encoding="utf-8").splitlines()
+        assert deleted == [f"{legacy}|{placement}"]

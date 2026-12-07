@@ -11,6 +11,12 @@ once the cluster is finalized. Lens also reconciles finalized clusters that have
 a planned storage volume when you open **Storage**, without resurrecting any
 volume you explicitly deleted.
 
+A cluster plan can adopt a retained PVC/PV by reference (`adoptExisting`) instead
+of creating storage. Lens writes no PV or PVC in that mode, treats the source as
+optional/user-supplied, keeps satellite handling for cross-namespace mounts, and
+stops with a clear administrator-path error when a required source cannot be
+determined.
+
 ## Create a storage volume
 
 1. Open **Storage** and click **New storage volume** beside **Storage volumes**.

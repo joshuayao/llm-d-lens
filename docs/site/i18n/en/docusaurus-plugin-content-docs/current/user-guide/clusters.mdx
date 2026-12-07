@@ -69,8 +69,10 @@ explanation once immutable; later steps show the namespace read-only, except the
 HF token step, which shows an existing external Secret's explicit namespace.
 Two live clusters registered against the same Kubernetes API server cannot share
 a Lens namespace: Lens returns `409 lens_namespace_in_use` and names the other
-cluster. Deleting that cluster releases the namespace for reuse; different API
-servers may use the same namespace name.
+cluster, its `createdAt`, and, for an unfinished draft,
+`action: "discard-draft"`; the wizard offers **Discard that draft**. Deleting
+that cluster releases the namespace for reuse; different API servers may use the
+same namespace name.
 
 Deployments do not create their own namespaces. Lens locks one namespace from
 the cluster's deployment namespace pool (`lens-deploy-01` … `lens-deploy-NN`)
@@ -81,6 +83,18 @@ while you configure the deployment; see [Deployment namespaces](#deployment-name
 The 9-step Create Cluster wizard saves a provisioning plan without installing
 anything on the target cluster. **Review** shows the saved plan preview
 (including the Monitoring summary) and does not run a permission check.
+
+After **Basic Info**, Lens inspects the chosen Lens namespace before asking for
+the rest of the plan. Reusable settings are prefilled only when proven: Gateway,
+accelerators, monitoring/Grafana, an existing HF Secret (name and namespace
+only, never the value), retained storage, and the authz/pre-pull choices. Each
+component reports whether it came from live detection, an administrator
+verification, an earlier admin handoff, or is unknown. Later reused steps appear
+as compact **Reused from** `<namespace>` cards with **Change**, and Stack rows read
+**Reused (verified by administrator on …)** or **Reused (earlier admin handoff
+on …)**. A retained storage volume is offered as an adopted volume; Lens asks for
+hostPath/NFS only when the retained PersistentVolume's source cannot be read, and
+records whether you supplied it.
 
 Inside the **llm-d stack** step, you can optionally override the **vLLM image** (`vllmImage`) with a custom OCI container image reference (requiring a `:tag` or `@sha256:` digest). When left empty, the default comes from the selected hardware profile (`runtime_image`). Image pre-pull (both direct admin execution and Orchestration administrator scripts) and model deployments use this cluster image, with per-deployment explicit overrides taking highest precedence, followed by the cluster `vllmImage`, and then the hardware profile default.
 
@@ -122,7 +136,8 @@ Also inside the **llm-d stack** step, **Monitoring** is mandatory:
   ConfigMaps there. For accelerator metrics, Lens ensures the reused Prometheus
   scrapes a Lens-owned `lens-<provider>-exporter-monitor` ServiceMonitor
   (`-<sha8>` when it lives in a shared monitoring namespace) with the Prometheus
-  selector labels and the profile's node relabeling. To let Lens detect a reused Prometheus directly, your identity
+  selector labels and the profile's node relabeling. It also removes legacy
+  Lens-labelled per-cluster monitors for the same provider. To let Lens detect a reused Prometheus directly, your identity
   needs `monitoring.coreos.com` `prometheuses` get/list in its namespace; the
   built-in Kubernetes `edit` role does not include that.
 - When a stack is absent, Lens installs the managed `kube-prometheus-stack`
@@ -287,7 +302,10 @@ fails—including a **403** permission denial, which also refreshes the
 permission check—the execution token is kept so you can fix access and retry
 Complete. Completion can run in the background while the wizard shows each Lens
 step's progress; a dashboard apply failure is shown as a warning and does not
-fail the whole completion.
+fail the whole completion. A fully reusable plan (every non-Lens operation
+already satisfied by detection, the administrator record, or the marker) can
+complete without a prior execution token; Lens verifies it with fresh detection
+and takes the run lock itself.
 
 ### Upgrade from the pre-M5 step flow
 
@@ -475,6 +493,14 @@ administrator operations, and re-registering with the same identity into a kept
 namespace needs no administrator when the detected components match. Missing
 grants produce only the narrow synthetic operations (`lens-namespace.rbac`,
 `monitoring.rbac`, and so on).
+
+## Discard a draft
+
+The wizard can discard an unfinished draft without deleting the reused Lens
+namespace or its components. Lens removes the draft record, keeps the namespace
+and its objects, frees the namespace claim, and returns any leftovers with an
+administrator cleanup script. Only drafts can be discarded; an active cluster
+uses the normal delete flow.
 
 ## Delete a cluster registration
 

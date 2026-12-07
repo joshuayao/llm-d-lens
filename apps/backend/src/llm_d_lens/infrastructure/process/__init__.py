@@ -28,6 +28,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from llm_d_lens.infrastructure.hostos import current_host
+from llm_d_lens.infrastructure.storage.paths import storage_path
 
 
 def kubectl_cache_dir(kubeconfig: str | None) -> Path:
@@ -35,11 +36,12 @@ def kubectl_cache_dir(kubeconfig: str | None) -> Path:
 
     Shared with :func:`_with_kubectl_cache_dir` so callers that need to
     invalidate the cache (e.g. right after installing new CRDs) compute the
-    exact same path.
+    exact same path. The cache lives under the configured ``LENS_CACHE_DIR``
+    root, not a hardcoded home directory.
     """
     resolved = kubeconfig or str(current_host().default_kubeconfig())
     digest = hashlib.sha256(str(resolved).encode()).hexdigest()[:16]
-    return Path.home() / ".llm-d-lens" / "kube-cache" / digest
+    return storage_path("cache", "kube-cache", digest)
 
 
 def invalidate_kubectl_discovery_cache(kubeconfig: str | None) -> None:
@@ -79,9 +81,9 @@ def _with_kubectl_cache_dir(argv: Sequence[str], env: Mapping[str, str] | None) 
     (NotFound): the server could not find the requested resource`` failures
     that have nothing to do with that cluster's actual health. Keying the
     cache directory off the effective ``KUBECONFIG`` instead (and keeping it
-    under ``~/.llm-d-lens`` rather than ``~/.kube``, per this app's rule that
-    all of its unstructured data lives there) isolates caches per cluster
-    while still caching normally across repeated calls to the same one.
+    under the configured ``LENS_CACHE_DIR`` root rather than ``~/.kube``, per
+    this app's storage layout) isolates caches per cluster while still
+    caching normally across repeated calls to the same one.
     """
     if not argv or Path(str(argv[0])).name != "kubectl":
         return list(argv)

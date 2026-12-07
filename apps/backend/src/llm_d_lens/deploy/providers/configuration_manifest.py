@@ -1076,12 +1076,20 @@ class ConfigurationManifestAdapter:
             # referencing a PVC that doesn't exist in its own namespace.
             volume = await get_ready_volume(storage_volume_id, cluster_id=cluster_id or None)
             if "preparedStorage" in artifact.deployment_contract:
-                from llm_d_lens.storage.service import _satellite_pv_manifest, _satellite_pvc_manifest
+                from llm_d_lens.storage.service import (
+                    _satellite_pv_manifest,
+                    _satellite_pvc_manifest,
+                    volume_source_unknown,
+                )
 
-                current = [
-                    _satellite_pv_manifest(volume, namespace=namespace),
-                    _satellite_pvc_manifest(volume, namespace=namespace),
-                ]
+                current = (
+                    []
+                    if volume_source_unknown(volume)
+                    else [
+                        _satellite_pv_manifest(volume, namespace=namespace),
+                        _satellite_pvc_manifest(volume, namespace=namespace),
+                    ]
+                )
                 if current != artifact.deployment_contract["preparedStorage"]:
                     raise ValueError("Storage resources changed after plan review")
             from llm_d_lens.deploy.providers.storage_mount import is_pvc_bound_in_namespace

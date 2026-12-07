@@ -1588,9 +1588,11 @@ async def _resolve_satellite_storage(
         StorageUnauthorizedError,
         _pvc_name,
         _satellite_pv_manifest,
+        _satellite_pv_name,
         _satellite_pvc_manifest,
         get_ready_volume,
         satellite_storage_status,
+        volume_source_unknown,
     )
 
     try:
@@ -1624,7 +1626,7 @@ async def _resolve_satellite_storage(
         ) from error
     except (FileNotFoundError, TimeoutError, OSError):
         status = {
-            "pvName": _satellite_pv_manifest(volume, namespace=namespace)["metadata"]["name"],
+            "pvName": _satellite_pv_name(volume, namespace=namespace),
             "pvcName": _pvc_name(volume),
             "pvPhase": None,
             "pvcPhase": None,
@@ -1646,6 +1648,7 @@ async def _resolve_satellite_storage(
         reason = None
     elif _satellite_pvc_binding_pending(status):
         reason = f"Satellite PVC {status['pvcName']} in {namespace} is still binding."
+    source_unknown = bool(status.get("sourceUnknown")) or volume_source_unknown(volume)
     return {
         "volumeId": volume.id,
         "pvcName": status["pvcName"],
@@ -1661,9 +1664,12 @@ async def _resolve_satellite_storage(
         "pvSpecMatches": status["pvSpecMatches"],
         "foreign": bool(status.get("foreign")),
         "pvcForbidden": bool(status.get("pvcForbidden")),
+        "sourceUnknown": source_unknown,
         "reason": reason,
-        "pvManifest": _satellite_pv_manifest(volume, namespace=namespace),
-        "pvcManifest": _satellite_pvc_manifest(volume, namespace=namespace),
+        # No satellite can be rendered without a source; the Storage step asks
+        # the user for it before a deployment proceeds.
+        "pvManifest": None if source_unknown else _satellite_pv_manifest(volume, namespace=namespace),
+        "pvcManifest": None if source_unknown else _satellite_pvc_manifest(volume, namespace=namespace),
     }
 
 
@@ -1818,6 +1824,11 @@ def _ssar_operation_specs(
             }
         )
     if satellite_storage is not None:
+        if satellite_storage.get("sourceUnknown") and not satellite_storage.get("pvcBound"):
+            # No admin script can render a satellite PV without a source; the
+            # deployment preflight surfaces the reason and the Storage step
+            # asks the owner to supply it.
+            return operations
         pv_name = str(satellite_storage.get("pvName") or "") or None
         satellite_keys: list[tuple[str, ...]] = []
         if not satellite_storage.get("pvcBound"):
@@ -2528,6 +2539,8 @@ def _build_target_bootstrap_spec(
     storage_yaml = (
         yaml_dumps_all([satellite_storage["pvManifest"], satellite_storage["pvcManifest"]], sort_keys=False)
         if satellite_storage is not None
+        and satellite_storage.get("pvManifest")
+        and satellite_storage.get("pvcManifest")
         else None
     )
     return {

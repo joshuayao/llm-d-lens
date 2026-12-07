@@ -117,14 +117,17 @@ class StorageVolumeRow(Base, DeclarativeDtoMixin):
     def to_dto(self) -> StorageVolume:
         values: dict[str, object] = {path: getattr(self, col) for col, path in self.column_map.items()}
         values["id"] = self.id
+        # An adopted volume whose PV is unreadable has no source spec; keep the
+        # kind but omit the localDisk/nfs payload so mounting fails with a clear
+        # admin-path error instead of inventing a source.
         values["local_disk"] = (
             {"host_path": self.local_disk_host_path, "namespace": self.dynamic_pvc_namespace}
-            if self.kind == "local-disk"
+            if self.kind == "local-disk" and self.local_disk_host_path
             else None
         )
         values["nfs"] = (
             {"server": self.nfs_server, "path": self.nfs_path, "namespace": self.dynamic_pvc_namespace}
-            if self.kind == "nfs"
+            if self.kind == "nfs" and self.nfs_server and self.nfs_path
             else None
         )
         values["dynamic_pvc"] = (

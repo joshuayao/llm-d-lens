@@ -1586,3 +1586,51 @@ def test_create_secret_preserves_an_explicit_name_instead_of_silently_overriding
         }
     )
     assert plan.hf_token_secret.secret_name == "hf-token-ad70b03d"  # noqa: S105 - Kubernetes Secret name
+
+
+def test_adopted_storage_keeps_recorded_names_and_allows_an_unreadable_source():
+    plan = _normalized(
+        storage={
+            "kind": "local-disk",
+            "namespaceMode": "create",
+            "capacity": "50Gi",
+            "accessMode": "ReadWriteMany",
+            "purposes": ["model-cache"],
+            "adoptExisting": {
+                "pvcName": "prism-storage-storage-07754e68",
+                "pvName": "prism-storage-storage-07754e68",
+                "ownerId": "storage-07754e68",
+                "capacity": "50Gi",
+                "accessMode": "ReadWriteMany",
+            },
+        }
+    )
+
+    assert plan.storage.kind == "local-disk"
+    # An edit identity cannot read the retained PV, so the source stays unknown.
+    assert plan.storage.host_path is None
+    assert plan.storage.namespace_mode == "existing"
+    assert plan.storage.namespace == plan.lens_namespace
+    assert plan.storage.capacity == "50Gi"
+    assert plan.storage.adopt_existing is not None
+    assert plan.storage.adopt_existing.pvc_name == "prism-storage-storage-07754e68"
+    assert plan.storage.adopt_existing.pv_name == "prism-storage-storage-07754e68"
+    assert plan.storage.adopt_existing.owner_id == "storage-07754e68"
+
+
+def test_adopted_storage_populates_the_source_when_the_pv_is_readable():
+    plan = _normalized(
+        storage={
+            "kind": "local-disk",
+            "namespaceMode": "existing",
+            "hostPath": "/mnt/data/huggingface-cache",
+            "capacity": "50Gi",
+            "purposes": ["model-cache"],
+            "adoptExisting": {
+                "pvcName": "prism-storage-storage-07754e68",
+                "pvName": "prism-storage-storage-07754e68",
+            },
+        }
+    )
+    assert plan.storage.host_path == "/mnt/data/huggingface-cache"
+    assert plan.storage.adopt_existing.capacity == "50Gi"

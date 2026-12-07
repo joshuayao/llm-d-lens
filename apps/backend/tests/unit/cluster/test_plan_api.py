@@ -4590,3 +4590,515 @@ def test_component_detection_uses_authoritative_marker_results_for_unknown_live_
     assert lws["state"] == component_detection.COMPONENT_STATE_SKIPPED
     assert lws["namespace"] == "lws-system"
     assert lws["version"] == "v1.0.0"
+
+
+def test_inspect_lens_namespace_suggests_reuse_defaults(monkeypatch):
+    from llm_d_lens.cluster import component_detection
+    from llm_d_lens.infrastructure.process import CommandResult
+
+    namespace = "lens-system-josh-1"
+    cluster = _cluster("inspect-reuse")
+    marker_data = {
+        "status": "complete",
+        "completedAt": "2026-02-01T00:00:00Z",
+        f"namespace.{namespace.replace('-', '_')}.name": namespace,
+        "component.gateway.crds.key": "gateway.crds",
+        "component.gateway.crds.namespace": namespace,
+        "component.gateway.crds.state": "skipped-existing",
+        "component.accelerator-intel-dra.key": "accelerator:intel:dra",
+        "component.accelerator-intel-dra.namespace": "intel-gpu-resource-driver-canary",
+        "component.accelerator-intel-dra.state": "skipped-existing",
+        "component.monitoring.key": "monitoring",
+        "component.monitoring.namespace": "monitoring",
+        "component.monitoring.state": "skipped-existing",
+        "component.monitoring.grafana.key": "monitoring.grafana",
+        "component.monitoring.grafana.namespace": "monitoring",
+        "component.monitoring.grafana.state": "skipped-existing",
+        "component.lws.key": "lws",
+        "component.lws.namespace": "lws-system",
+        "component.lws.state": "skipped-existing",
+        "component.lws.crds.key": "lws.crds",
+        "component.lws.crds.namespace": namespace,
+        "component.lws.crds.state": "skipped-existing",
+    }
+
+    class Runner:
+        async def run(self, argv, *, input=None, timeout=None, **_kwargs):  # noqa: A002
+            argv = [str(item) for item in argv]
+            if argv[:2] == ["kubectl", "get"]:
+                resource = argv[2]
+                if resource == "namespace":
+                    return CommandResult(tuple(argv), 0, json.dumps({"metadata": {"name": namespace}}), "")
+                if resource.startswith("gateways.gateway.networking.k8s.io"):
+                    return CommandResult(
+                        tuple(argv),
+                        0,
+                        json.dumps(
+                            {
+                                "items": [
+                                    {
+                                        "metadata": {"name": "lens-inference-gateway", "namespace": namespace},
+                                        "spec": {"gatewayClassName": "istio"},
+                                        "status": {"conditions": [{"type": "Programmed", "status": "True"}]},
+                                    }
+                                ]
+                            }
+                        ),
+                        "",
+                    )
+                if resource == "gatewayclass":
+                    return CommandResult(
+                        tuple(argv), 0, json.dumps({"spec": {"controllerName": "istio.io/gateway-controller"}}), ""
+                    )
+                if resource == "persistentvolumeclaims":
+                    return CommandResult(
+                        tuple(argv),
+                        0,
+                        json.dumps(
+                            {
+                                "items": [
+                                    {
+                                        "metadata": {
+                                            "name": "prism-storage-storage-07754e68",
+                                            "labels": {"prism.ai/storage-volume-id": "storage-07754e68"},
+                                        },
+                                        "spec": {
+                                            "volumeName": "prism-storage-storage-07754e68",
+                                            "accessModes": ["ReadWriteMany"],
+                                            "resources": {"requests": {"storage": "50Gi"}},
+                                        },
+                                        "status": {"capacity": {"storage": "50Gi"}},
+                                    }
+                                ]
+                            }
+                        ),
+                        "",
+                    )
+                if resource == "pv":
+                    return CommandResult(tuple(argv), 1, "", "Forbidden")
+                if resource == "secrets":
+                    return CommandResult(tuple(argv), 1, "", "Forbidden")
+                if resource == "secret":
+                    name = argv[3] if len(argv) > 3 else ""
+                    if name == "hf-token-2651f5a3":
+                        return CommandResult(tuple(argv), 0, json.dumps({"data": {"HF_TOKEN": "aGVsbG8="}}), "")
+                    return CommandResult(tuple(argv), 1, "", "NotFound")
+                if resource == "configmaps":
+                    return CommandResult(
+                        tuple(argv),
+                        0,
+                        json.dumps(
+                            {
+                                "items": [
+                                    {
+                                        "metadata": {"name": "lens-admin-handoff-5b45111ca5dc6e9b"},
+                                        "data": marker_data,
+                                    }
+                                ]
+                            }
+                        ),
+                        "",
+                    )
+                if resource == "configmap":
+                    return CommandResult(tuple(argv), 1, "", "NotFound")
+            if argv[:2] == ["kubectl", "create"]:
+                return CommandResult(
+                    tuple(argv),
+                    0,
+                    json.dumps(
+                        {
+                            "status": {
+                                "resourceRules": [
+                                    {
+                                        "verbs": ["get", "patch"],
+                                        "resources": ["secrets"],
+                                        "apiGroups": [""],
+                                        "resourceNames": ["hf-token-2651f5a3"],
+                                    }
+                                ]
+                            }
+                        }
+                    ),
+                    "",
+                )
+            return CommandResult(tuple(argv), 1, "", "NotFound")
+
+    runner = Runner()
+    monkeypatch.setattr("llm_d_lens.infrastructure.kubernetes.scoped_runner", lambda _cid: runner)
+
+    async def fake_detect(_runner, _plan, **_kwargs):
+        return (
+            {
+                "gateway.crds": component_detection.ComponentDetection(
+                    key="gateway.crds",
+                    title="Pinned Gateway API CRDs",
+                    state=component_detection.COMPONENT_STATE_SKIPPED,
+                    namespace=namespace,
+                    metadata={"source": "legacy-marker", "verifiedAt": "2026-02-01T00:00:00Z"},
+                )
+            },
+            marker_data,
+        )
+
+    monkeypatch.setattr(component_detection, "detect_components_with_admin_record_and_record", fake_detect)
+
+    with TestClient(app) as client:
+        response = client.post(
+            f"/api/cluster/clusters/{cluster.id}/inspect-lens-namespace",
+            json={"lensNamespace": namespace},
+        )
+
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["exists"] is True
+    assert body["evidenceSource"] == "legacy-marker"
+    assert body["verifiedAt"] == "2026-02-01T00:00:00Z"
+    assert body["suggestions"]["gateway"]["provider"] == "istio"
+    assert body["suggestions"]["gateway"]["name"] == "lens-inference-gateway"
+    assert body["suggestions"]["storage"]["adoptExisting"]["pvcName"] == "prism-storage-storage-07754e68"
+    assert body["suggestions"]["hfTokenSecret"]["tokenSource"] == "existing-secret:hf-token-2651f5a3"
+    assert body["suggestions"]["accelerators"] == [{"vendor": "intel", "mode": "dra"}]
+    # Exporter management stays enabled so the accelerator inventory keeps
+    # its Prometheus-derived metrics.
+    assert body["suggestions"]["installAcceleratorExporters"] is True
+    # The namespace has neither ext_authz nor the image puller, so the reuse
+    # plan must not reintroduce those administrator-only installs.
+    assert body["suggestions"]["gateway"]["authzPresent"] is False
+    assert "authzHost" not in body["suggestions"]["gateway"]
+    assert body["suggestions"]["imagePrepullEnabled"] is False
+    assert body["components"][0]["source"] == "legacy-marker"
+
+
+def test_inspect_detects_authz_and_image_prepull_presence(monkeypatch):
+    import importlib
+
+    from llm_d_lens.cluster import component_detection
+    from llm_d_lens.infrastructure.process import CommandResult
+
+    cluster_router = importlib.import_module("llm_d_lens.cluster.router")
+    namespace = "lens-system-present"
+    cluster = _cluster("inspect-present")
+    monkeypatch.setattr(cluster_router, "local_host_addresses", lambda: ["10.0.0.5"])
+
+    class Runner:
+        async def run(self, argv, *, input=None, timeout=None, **_kwargs):  # noqa: A002
+            argv = [str(item) for item in argv]
+            if argv[:3] == ["kubectl", "get", "service"] and argv[3] == "lens-authz":
+                return CommandResult(tuple(argv), 0, json.dumps({"metadata": {"name": "lens-authz"}}), "")
+            if argv[:3] == ["kubectl", "get", "daemonset"] and argv[3] == "lens-image-puller":
+                return CommandResult(tuple(argv), 0, json.dumps({"metadata": {"name": "lens-image-puller"}}), "")
+            if argv[:3] == ["kubectl", "get", "namespace"]:
+                return CommandResult(tuple(argv), 0, json.dumps({"metadata": {"name": namespace}}), "")
+            return CommandResult(tuple(argv), 1, "", "NotFound")
+
+    async def fake_detect(_runner, _plan, **_kwargs):
+        return ({}, None)
+
+    monkeypatch.setattr("llm_d_lens.infrastructure.kubernetes.scoped_runner", lambda _cid: Runner())
+    monkeypatch.setattr(component_detection, "detect_components_with_admin_record_and_record", fake_detect)
+
+    with TestClient(app) as client:
+        response = client.post(
+            f"/api/cluster/clusters/{cluster.id}/inspect-lens-namespace",
+            json={"lensNamespace": namespace},
+        )
+
+    assert response.status_code == 200, response.text
+    suggestions = response.json()["suggestions"]
+    assert suggestions["gateway"]["authzPresent"] is True
+    assert suggestions["gateway"]["authzHost"] == "10.0.0.5"
+    assert suggestions["imagePrepullEnabled"] is True
+
+
+def _unverifiable_presence_runner(namespace):
+    from llm_d_lens.infrastructure.process import CommandResult
+
+    class Runner:
+        async def run(self, argv, *, input=None, timeout=None, **_kwargs):  # noqa: A002
+            argv = [str(item) for item in argv]
+            if argv[:3] == ["kubectl", "get", "serviceaccount"]:
+                return CommandResult(tuple(argv), 0, json.dumps({"metadata": {"name": "default"}}), "")
+            # The edit identity cannot read the namespace or the objects under
+            # test; this is neither evidence of presence nor of absence.
+            return CommandResult(tuple(argv), 1, "", "Forbidden")
+
+    return Runner()
+
+
+def test_inspect_marks_unreadable_authz_and_prepull_as_unverifiable(monkeypatch):
+    import importlib
+
+    from llm_d_lens.cluster import component_detection
+
+    cluster_router = importlib.import_module("llm_d_lens.cluster.router")
+    namespace = "lens-system-unreadable"
+    cluster = _cluster("inspect-unreadable")
+    monkeypatch.setattr(cluster_router, "local_host_addresses", lambda: ["10.0.0.5"])
+
+    async def fake_detect(_runner, _plan, **_kwargs):
+        return ({}, None)
+
+    monkeypatch.setattr(
+        "llm_d_lens.infrastructure.kubernetes.scoped_runner",
+        lambda _cid: _unverifiable_presence_runner(namespace),
+    )
+    monkeypatch.setattr(component_detection, "detect_components_with_admin_record_and_record", fake_detect)
+
+    with TestClient(app) as client:
+        response = client.post(
+            f"/api/cluster/clusters/{cluster.id}/inspect-lens-namespace",
+            json={"lensNamespace": namespace},
+        )
+
+    assert response.status_code == 200, response.text
+    body = response.json()
+    suggestions = body["suggestions"]
+    assert suggestions["gateway"]["authzPresent"] is None
+    assert "authzHost" not in suggestions["gateway"]
+    assert suggestions["imagePrepullEnabled"] is None
+    assert any("cannot verify" in warning for warning in body["warnings"])
+
+
+def test_inspect_falls_back_to_the_admin_record_when_live_reads_are_forbidden(monkeypatch):
+    import importlib
+
+    from llm_d_lens.cluster import component_detection
+    from llm_d_lens.infrastructure.process import CommandResult
+
+    cluster_router = importlib.import_module("llm_d_lens.cluster.router")
+    namespace = "lens-system-record-fallback"
+    cluster = _cluster("inspect-record-fallback")
+    monkeypatch.setattr(cluster_router, "local_host_addresses", lambda: ["10.0.0.5"])
+    record = {
+        "status": "complete",
+        "component.gateway.authz.key": "gateway.authz",
+        "component.gateway.authz.state": "skipped-existing",
+        "component.images.prepull.key": "images.prepull",
+        "component.images.prepull.state": "skipped-existing",
+        f"namespace.{namespace}.name": namespace,
+        f"namespace.{namespace}.createdByLens": "true",
+    }
+
+    class Runner:
+        async def run(self, argv, *, input=None, timeout=None, **_kwargs):  # noqa: A002
+            argv = [str(item) for item in argv]
+            if argv[:3] == ["kubectl", "get", "serviceaccount"]:
+                return CommandResult(tuple(argv), 0, json.dumps({"metadata": {"name": "default"}}), "")
+            if argv[:4] == ["kubectl", "get", "configmap", "lens-admin-verification"]:
+                return CommandResult(tuple(argv), 0, json.dumps({"data": record}), "")
+            return CommandResult(tuple(argv), 1, "", "Forbidden")
+
+    async def fake_detect(_runner, _plan, **_kwargs):
+        return ({}, record)
+
+    monkeypatch.setattr("llm_d_lens.infrastructure.kubernetes.scoped_runner", lambda _cid: Runner())
+    monkeypatch.setattr(component_detection, "detect_components_with_admin_record_and_record", fake_detect)
+
+    with TestClient(app) as client:
+        response = client.post(
+            f"/api/cluster/clusters/{cluster.id}/inspect-lens-namespace",
+            json={"lensNamespace": namespace},
+        )
+
+    assert response.status_code == 200, response.text
+    suggestions = response.json()["suggestions"]
+    assert suggestions["gateway"]["authzPresent"] is True
+    assert suggestions["imagePrepullEnabled"] is True
+
+
+def test_reused_complete_namespace_plan_needs_no_admin_operations(monkeypatch):
+    """The target scenario: completed legacy namespace, adopted volume, readable
+    HF secret, healthy Gateway/authz and a matching legacy marker -> 0 admin."""
+    import importlib
+    from datetime import UTC, datetime
+
+    from llm_d_lens.cluster import component_detection
+    from llm_d_lens.cluster.evaluator import OperationReport
+
+    cluster_router = importlib.import_module("llm_d_lens.cluster.router")
+    monkeypatch.setattr("llm_d_lens.infrastructure.network.hostinfo.current_serving_port", lambda: 3003)
+    cluster = _cluster("reuse-zero-admin")
+
+    async def _all_reused(_cluster, state, **_kwargs):
+        return {
+            spec.key: {"state": component_detection.COMPONENT_STATE_SKIPPED}
+            for spec in component_detection.component_specs(state.plan)
+        }
+
+    monkeypatch.setattr(cluster_router, "_fresh_component_detections", _all_reused)
+
+    async def _ready_eval(_cluster_id, operations, *, plan_hash, plan_version, **_kwargs):
+        lens_ids = tuple(operation.id for operation in operations if operation.executor == "lens")
+        return OperationReport(
+            plan_hash=plan_hash,
+            plan_version=plan_version,
+            status="ready",
+            sufficient=True,
+            checked_at=datetime.now(UTC),
+            user_operations=[],
+            admin_operations=[],
+            lens_operations=[{"id": operation_id, "executor": "lens"} for operation_id in lens_ids],
+            blocked_operations=[],
+            missing=[],
+            marker={"namespace": "lens-edit", "name": "marker", "status": "missing", "verified": False},
+        )
+
+    monkeypatch.setattr(cluster_router, "evaluate_operations", _ready_eval)
+
+    lens_namespace = f"lens-system-{cluster.id}"
+    with TestClient(app) as client:
+        _store_plan(
+            client,
+            cluster,
+            gateway={
+                "provider": "istio",
+                "namespace": lens_namespace,
+                "namespaceMode": "existing",
+                "name": "lens-inference-gateway",
+                "authzHost": "10.112.228.229:3003",
+            },
+            accelerators=[{"vendor": "intel", "mode": "dra"}],
+            storage={
+                "kind": "local-disk",
+                "namespaceMode": "existing",
+                "capacity": "50Gi",
+                "accessMode": "ReadWriteMany",
+                "purposes": ["model-cache"],
+                "adoptExisting": {
+                    "pvcName": "prism-storage-storage-07754e68",
+                    "pvName": "prism-storage-storage-07754e68",
+                    "ownerId": "storage-07754e68",
+                    "capacity": "50Gi",
+                    "accessMode": "ReadWriteMany",
+                },
+            },
+            hfTokenSecret={
+                "tokenSource": "existing-secret:hf-token-926f1a64",
+                "secretName": "hf-token-926f1a64",
+                "secretNamespace": lens_namespace,
+                "secretNamespaceMode": "existing",
+            },
+            modelCache={
+                "enabled": True,
+                "repoId": "org/model",
+                "revision": "main",
+                "storageVolumeRef": "lens-models",
+            },
+            stack={"lwsEnabled": True, "crdsEnabled": True, "imagePrepullEnabled": False},
+            monitoring={"mode": "existing", "namespace": "monitoring", "grafanaNamespace": "monitoring"},
+        )
+        response = client.post(f"/api/cluster/clusters/{cluster.id}/permission-check")
+
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["status"] == "ready"
+    assert body["sufficient"] is True
+    assert body["adminOperations"] == []
+    assert body["blockedOperations"] == []
+    user_ids = {entry["id"] for entry in body["userOperations"]}
+    assert "cache.hf-secret" not in user_ids
+    assert not {operation_id for operation_id in user_ids if operation_id.startswith("storage.")}
+    assert "gateway.authz" not in user_ids
+    lens_ids = {entry["id"] for entry in body["lensOperations"]}
+    assert {"cluster.pool", "gateway.exposure", "monitoring.dashboards", "monitoring.verify"} <= lens_ids
+
+
+def test_record_satisfaction_allows_exporter_install_but_not_the_monitor():
+    import importlib
+
+    from llm_d_lens.cluster.operations import Operation, OperationApply, OperationRequirement
+
+    cluster_router = importlib.import_module("llm_d_lens.cluster.router")
+
+    def _op(operation_id, component_key):
+        return Operation(
+            id=operation_id,
+            step="monitoring",
+            title=operation_id,
+            scope="cluster",
+            namespace=None,
+            apply=OperationApply(kind="command", argv=("bash", "-s")),
+            requirement=OperationRequirement(checks=()),
+            component_key=component_key,
+        )
+
+    assert cluster_router._record_may_satisfy(_op("monitoring.accelerator.intel_gpu", "exporter:intel_gpu"))
+    assert not cluster_router._record_may_satisfy(_op("monitoring.accelerator.intel_gpu.monitor", "monitor:intel_gpu"))
+
+
+def test_reused_namespace_monitor_is_the_only_admin_operation_when_unverifiable(monkeypatch):
+    """The exporter install is record-provable; the Lens-owned ServiceMonitor
+    stays live-detected, so an unreadable/absent monitor is genuine admin work."""
+    import importlib
+    from datetime import UTC, datetime
+
+    from llm_d_lens.cluster import component_detection
+    from llm_d_lens.cluster.evaluator import OperationReport
+
+    cluster_router = importlib.import_module("llm_d_lens.cluster.router")
+    cluster = _cluster("reuse-monitor-admin")
+    lens_namespace = f"lens-system-{cluster.id}"
+
+    async def _states(_cluster, state, **_kwargs):
+        return {
+            spec.key: {
+                "state": (
+                    component_detection.COMPONENT_STATE_UNKNOWN
+                    if spec.key == "monitor:intel_gpu"
+                    else component_detection.COMPONENT_STATE_SKIPPED
+                )
+            }
+            for spec in component_detection.component_specs(state.plan)
+        }
+
+    monkeypatch.setattr(cluster_router, "_fresh_component_detections", _states)
+
+    async def _eval(_cluster_id, operations, *, plan_hash, plan_version, **_kwargs):
+        lens_ids = tuple(operation.id for operation in operations if operation.executor == "lens")
+        return OperationReport(
+            plan_hash=plan_hash,
+            plan_version=plan_version,
+            status="ready",
+            sufficient=True,
+            checked_at=datetime.now(UTC),
+            user_operations=[],
+            admin_operations=[],
+            lens_operations=[{"id": operation_id, "executor": "lens"} for operation_id in lens_ids],
+            blocked_operations=[],
+            missing=[],
+            marker={"namespace": "lens-edit", "name": "marker", "status": "missing", "verified": False},
+        )
+
+    monkeypatch.setattr(cluster_router, "evaluate_operations", _eval)
+
+    with TestClient(app) as client:
+        _store_plan(
+            client,
+            cluster,
+            gateway={
+                "provider": "istio",
+                "namespace": lens_namespace,
+                "namespaceMode": "existing",
+                "name": "lens-inference-gateway",
+            },
+            accelerators=[{"vendor": "intel", "mode": "dra"}],
+            storage={"kind": "none"},
+            hfTokenSecret={
+                "tokenSource": "existing-secret:hf-token-926f1a64",
+                "secretName": "hf-token-926f1a64",
+                "secretNamespace": lens_namespace,
+                "secretNamespaceMode": "existing",
+            },
+            modelCache={"enabled": False},
+            stack={"lwsEnabled": True, "crdsEnabled": True, "imagePrepullEnabled": False},
+            monitoring={"mode": "existing", "namespace": "monitoring", "grafanaNamespace": "monitoring"},
+        )
+        response = client.post(f"/api/cluster/clusters/{cluster.id}/permission-check")
+
+    assert response.status_code == 200, response.text
+    body = response.json()
+    admin_ids = [entry["id"] for entry in body["adminOperations"]]
+    assert admin_ids == ["monitoring.accelerator.intel_gpu.monitor"]
+    user_ids = {entry["id"] for entry in body["userOperations"]}
+    assert "monitoring.accelerator.intel_gpu" not in user_ids
+    assert "monitoring.accelerator.intel_gpu" not in admin_ids

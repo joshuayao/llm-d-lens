@@ -77,6 +77,7 @@ __all__ = [
     "read_marker_namespaces",
     "merge_namespace_ownership",
     "namespace_ownership",
+    "persist_admin_namespace_ownership",
     "render_admin_detection_lines",
     "lens_namespace_read_resources",
 ]
@@ -729,6 +730,11 @@ class _Inventory:
     async def load_servicemonitors_in(self, namespace: str):
         return await self._load_namespaced("servicemonitors", "servicemonitors.monitoring.coreos.com", namespace)
 
+    async def load_resources_in(self, namespace: str, resource: str, *, api_group: str | None = None):
+        """List a (possibly CRD) resource in one namespace, e.g. Istio EnvoyFilters."""
+        target = f"{resource}.{api_group}" if api_group else resource
+        return await self._load_namespaced(f"resource:{target}", target, namespace)
+
     async def load_gateways_in(self, namespace: str):
         return await self._load_namespaced("gateways", "gateways", namespace)
 
@@ -1137,6 +1143,13 @@ def _namespace_specs(plan: Any) -> list[DetectionSpec]:
     stack = getattr(plan, "stack", None)
     if getattr(stack, "lws_enabled", False):
         namespaces.append(_plan_namespace(plan))
+    if getattr(stack, "image_prepull_enabled", False) and getattr(stack, "images_namespace_mode", "") == "create":
+        # ``images.namespace`` only runs in create mode; the DaemonSet installs
+        # in the plan's lens namespace, so this usually dedupes to
+        # ``namespace:<lens namespace>``.
+        images_namespace = str(getattr(stack, "images_namespace", "") or "").strip()
+        if images_namespace:
+            namespaces.append(images_namespace)
     specs: list[DetectionSpec] = []
     seen: set[str] = set()
     for namespace in namespaces:
@@ -1153,6 +1166,24 @@ def _namespace_specs(plan: Any) -> list[DetectionSpec]:
             )
         )
     return specs
+
+
+def _images_prepull_spec(plan: Any) -> DetectionSpec | None:
+    """The image pre-pull DaemonSet Lens installs for the selected accelerators."""
+    stack = getattr(plan, "stack", None)
+    if not getattr(stack, "image_prepull_enabled", False):
+        return None
+    from .images import IMAGES_NAME  # noqa: PLC0415
+
+    namespace = str(getattr(stack, "images_namespace", "") or "").strip() or _plan_namespace(plan)
+    return DetectionSpec(
+        key="images.prepull",
+        title="Image pre-pull DaemonSet",
+        namespace=namespace,
+        kind="daemonset",
+        names=(IMAGES_NAME,),
+        managed_namespace=True,
+    )
 
 
 def _inotify_spec(plan: Any) -> DetectionSpec | None:
@@ -1193,6 +1224,41 @@ def _gateway_instance_spec(plan: Any) -> DetectionSpec | None:
     )
 
 
+def _gateway_authz_spec(plan: Any) -> DetectionSpec | None:
+    """Existing Gateway ext_authz resources, detected read-only.
+
+    An authz installed by earlier Lens code is reused when its Service and
+    provider policy already exist, so the edit identity needs no write RBAC.
+    """
+    gateway = getattr(plan, "gateway", None)
+    provider = getattr(gateway, "provider", "") or ""
+    if not getattr(gateway, "authz_host", None) or provider == "gke":
+        return None
+    name = str(getattr(gateway, "name", "") or "").strip()
+    if not name:
+        return None
+    if provider == "istio":
+        api_group, resources = "networking.istio.io", ("envoyfilters", "destinationrules")
+    elif provider == "envoy-ai-gateway":
+        api_group, resources = "gateway.envoyproxy.io", ("securitypolicies",)
+    elif provider == "agentgateway":
+        api_group, resources = "agentgateway.dev", ("agentgatewaypolicies",)
+    else:
+        return None
+    return DetectionSpec(
+        key="gateway.authz",
+        title="Gateway ext_authz",
+        namespace=_plan_namespace(plan),
+        kind="authz",
+        api_group=api_group,
+        names=resources,
+        preferred_name=f"{name}-authz",
+        object_name=name,
+        service_name_contains=("lens-authz",),
+        managed_namespace=True,
+    )
+
+
 def component_specs(plan: Any, *, cluster_id: str | None = None) -> tuple[DetectionSpec, ...]:
     """Every component this plan may install, in install order."""
     specs: list[DetectionSpec] = list(_gateway_specs(plan))
@@ -1202,7 +1268,13 @@ def component_specs(plan: Any, *, cluster_id: str | None = None) -> tuple[Detect
     gateway_instance = _gateway_instance_spec(plan)
     if gateway_instance is not None:
         specs.append(gateway_instance)
+    gateway_authz = _gateway_authz_spec(plan)
+    if gateway_authz is not None:
+        specs.append(gateway_authz)
     specs.extend(_namespace_specs(plan))
+    images_prepull = _images_prepull_spec(plan)
+    if images_prepull is not None:
+        specs.append(images_prepull)
     specs.extend(_gateway_crd_specs(plan))
     specs.extend(_stack_crd_specs(plan))
     lws_crds = _lws_crd_spec(plan)
@@ -2350,9 +2422,105 @@ async def _detect_gateway(inventory: _Inventory, spec: DetectionSpec) -> Compone
     )
 
 
+async def _authz_service_ready(inventory: _Inventory, spec: DetectionSpec) -> bool | None:
+    """Whether the namespace-local ``lens-authz`` Service has ready endpoints."""
+    services = await inventory.load_services_in(spec.namespace)
+    endpoints = await inventory.load_endpoints_in(spec.namespace)
+    if services is None or endpoints is None:
+        return None
+    matched = {
+        str((item.get("metadata") or {}).get("name") or "")
+        for item in services
+        if str((item.get("metadata") or {}).get("namespace") or spec.namespace) == spec.namespace
+        and any(token in str((item.get("metadata") or {}).get("name") or "") for token in spec.service_name_contains)
+    }
+    if not matched:
+        return False
+    ready = {
+        str((item.get("metadata") or {}).get("name") or "")
+        for item in endpoints
+        if str((item.get("metadata") or {}).get("namespace") or spec.namespace) == spec.namespace
+        and any((subset or {}).get("addresses") for subset in (item.get("subsets") or ()))
+    }
+    return any(name in ready for name in matched)
+
+
+async def _detect_authz(inventory: _Inventory, spec: DetectionSpec) -> ComponentDetection:
+    """An existing ext_authz Service plus provider policy makes re-applying unnecessary.
+
+    Older Lens namespace Roles grant ``services``/``endpoints`` reads but not the
+    provider policy CRDs (for example Istio EnvoyFilters). When the policy read is
+    forbidden, the ready ``lens-authz`` Service/Endpoints are still readable proof
+    that the ext_authz hook was installed, so reuse it instead of asking for a
+    write the edit identity does not need.
+    """
+    policy_names: set[str] | None = set()
+    for resource in spec.names:
+        items = await inventory.load_resources_in(spec.namespace, resource, api_group=spec.api_group)
+        if items is None:
+            policy_names = None
+            break
+        policy_names.update(
+            str((item.get("metadata") or {}).get("name") or "")
+            for item in items
+            if str((item.get("metadata") or {}).get("namespace") or spec.namespace) == spec.namespace
+        )
+    service_ready = await _authz_service_ready(inventory, spec)
+    if policy_names is not None:
+        if spec.preferred_name not in policy_names:
+            return ComponentDetection(
+                key=spec.key,
+                title=spec.title,
+                state=COMPONENT_STATE_ABSENT,
+                namespace=spec.namespace,
+            )
+        if service_ready is False:
+            return ComponentDetection(
+                key=spec.key,
+                title=spec.title,
+                state=COMPONENT_STATE_ABSENT,
+                namespace=spec.namespace,
+                detail=f"Existing authz policy {spec.preferred_name} has no ready Service.",
+            )
+        return ComponentDetection(
+            key=spec.key,
+            title=spec.title,
+            state=COMPONENT_STATE_SKIPPED,
+            namespace=spec.namespace,
+            detail=f"Existing Gateway ext_authz {spec.namespace}/{spec.preferred_name} is reused.",
+        )
+    if service_ready:
+        return ComponentDetection(
+            key=spec.key,
+            title=spec.title,
+            state=COMPONENT_STATE_SKIPPED,
+            namespace=spec.namespace,
+            detail=(
+                f"Existing authz Service in {spec.namespace} has ready endpoints; the provider policy "
+                "is not readable with this kubeconfig, so Lens reuses it without writing."
+            ),
+        )
+    if service_ready is None:
+        return ComponentDetection(
+            key=spec.key,
+            title=spec.title,
+            state=COMPONENT_STATE_UNKNOWN,
+            namespace=spec.namespace,
+            detail=_unknown_detail(spec, "the Gateway ext_authz resources"),
+        )
+    return ComponentDetection(
+        key=spec.key,
+        title=spec.title,
+        state=COMPONENT_STATE_ABSENT,
+        namespace=spec.namespace,
+    )
+
+
 async def detect_component(inventory: _Inventory, spec: DetectionSpec) -> ComponentDetection:
     if spec.kind == "namespace":
         return await _detect_namespace(inventory, spec)
+    if spec.kind == "authz":
+        return await _detect_authz(inventory, spec)
     if spec.kind == "gateway":
         return await _detect_gateway(inventory, spec)
     if spec.kind == "gatewayclass":
@@ -2396,6 +2564,9 @@ async def detect_components(runner: Any, plan: Any, *, cluster_id: str | None = 
 #: only ``get`` on this exact object.
 ADMIN_VERIFICATION_CONFIGMAP = "lens-admin-verification"
 ADMIN_VERIFICATION_SOURCE = "admin-record"
+LEGACY_MARKER_SOURCE = "legacy-marker"
+LIVE_SOURCE = "live"
+LEGACY_HANDOFF_PREFIX = "lens-admin-handoff-"
 
 
 _RECORD_OPERATION_STATES = frozenset({"done", "skipped-existing", "running", "installed"})
@@ -2438,10 +2609,168 @@ async def read_admin_verification_record(runner: Any, plan: Any) -> Mapping[str,
     return data if isinstance(data, Mapping) else None
 
 
+#: Component keys an administrator record or legacy handoff marker may prove.
+#: Aligned with ``router._RECORD_SATISFIABLE_OPERATION_IDS``: cluster-wide and
+#: namespace-stable installs qualify; per-cluster/plan-identity objects
+#: (gateway.manifests/authz, ipp, inotify, exporters, monitors, storage, HF
+#: secret, model cache) never do.
+RECORD_PROVABLE_COMPONENT_KEYS = frozenset(
+    {
+        "gateway.crds",
+        "stack.crds",
+        "lws.crds",
+        "lws",
+        "nfd",
+        "nfd-rules",
+        "monitoring",
+        "monitoring.grafana",
+    }
+)
+RECORD_PROVABLE_COMPONENT_PREFIXES = ("gateway:", "accelerator:", "exporter:", "namespace:")
+
+
+def record_component_allowed(key: str) -> bool:
+    return key in RECORD_PROVABLE_COMPONENT_KEYS or key.startswith(RECORD_PROVABLE_COMPONENT_PREFIXES)
+
+
+def _marker_completed_at(data: Mapping[str, Any]) -> datetime | None:
+    raw = str(data.get("completedAt") or data.get("verifiedAt") or "").strip()
+    if not raw:
+        return None
+    try:
+        moment = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+    except (TypeError, ValueError):
+        return None
+    return moment if moment.tzinfo is not None else moment.replace(tzinfo=UTC)
+
+
+def marker_references_namespace(data: Mapping[str, Any], lens_namespace: str) -> bool:
+    """Whether a handoff marker describes ``lens_namespace``.
+
+    Older Lens markers carry the reused namespace in ``namespace.*`` entries or
+    in a component's ``namespace`` field; a marker for a different namespace is
+    never reused.
+    """
+    if not lens_namespace:
+        return False
+    if lens_namespace in read_marker_namespaces(data):
+        return True
+    for entry in read_marker_components(data).values():
+        if str(entry.get("namespace") or "").strip() == lens_namespace:
+            return True
+    return False
+
+
+async def read_legacy_handoff_marker(
+    runner: Any,
+    *,
+    lens_namespace: str,
+    namespaces: Sequence[str],
+) -> Mapping[str, Any] | None:
+    """The newest completed legacy ``lens-admin-handoff-*`` marker for this namespace.
+
+    Legacy markers predate ``lens-admin-verification``. They are only a fallback
+    evidence source and are never written back into the verification record.
+    """
+    if not lens_namespace or not callable(getattr(runner, "run", None)):
+        return None
+    candidates: list[tuple[datetime, Mapping[str, Any]]] = []
+    seen: set[str] = set()
+    for namespace in namespaces:
+        namespace = str(namespace or "").strip()
+        if not namespace or namespace in seen:
+            continue
+        seen.add(namespace)
+        try:
+            result = await runner.run(
+                ["kubectl", "get", "configmaps", "-n", namespace, "-o", "json"],
+                timeout=_KUBECTL_TIMEOUT,
+            )
+        except (FileNotFoundError, TimeoutError, OSError):
+            continue
+        if not isinstance(result, CommandResult) or result.returncode != 0:
+            continue
+        try:
+            payload = json.loads(result.stdout or "{}")
+        except (TypeError, ValueError):
+            continue
+        items = payload.get("items") if isinstance(payload, Mapping) else None
+        if not isinstance(items, list):
+            continue
+        for item in items:
+            if not isinstance(item, Mapping):
+                continue
+            name = str((item.get("metadata") or {}).get("name") or "")
+            if not name.startswith(LEGACY_HANDOFF_PREFIX):
+                continue
+            data = item.get("data")
+            if not isinstance(data, Mapping):
+                continue
+            if str(data.get("status") or "").strip().lower() != "complete":
+                continue
+            if not marker_references_namespace(data, lens_namespace):
+                continue
+            completed_at = _marker_completed_at(data)
+            if completed_at is None:
+                continue
+            candidates.append((completed_at, data))
+    if not candidates:
+        return None
+    candidates.sort(key=lambda entry: entry[0], reverse=True)
+    return candidates[0][1]
+
+
+async def read_admin_evidence(
+    runner: Any,
+    plan: Any,
+    *,
+    handoff_namespaces: Sequence[str] = (),
+) -> tuple[Mapping[str, Any] | None, str]:
+    """The strongest administrator evidence: live record, then legacy marker."""
+    record = await read_admin_verification_record(runner, plan)
+    if record is not None:
+        return record, ADMIN_VERIFICATION_SOURCE
+    lens_namespace = str(getattr(plan, "lens_namespace", "") or "").strip()
+    legacy = await read_legacy_handoff_marker(
+        runner,
+        lens_namespace=lens_namespace,
+        namespaces=handoff_namespaces,
+    )
+    if legacy is not None:
+        return legacy, LEGACY_MARKER_SOURCE
+    return None, LIVE_SOURCE
+
+
+def persist_admin_namespace_ownership(cluster_id: str | None, data: Mapping[str, Any] | None) -> None:
+    """Record ``namespace.<name>.createdByLens`` evidence from administrator data.
+
+    The administrator script writes it into ``lens-admin-verification`` and the
+    legacy handoff marker; a reused namespace keeps the proof recorded when Lens
+    first created it. It is stored only in this cluster's component detections
+    (never written back into the record), and creation proof is sticky.
+    """
+    if not cluster_id or not isinstance(data, Mapping):
+        return
+    namespaces = read_marker_namespaces(data)
+    if not namespaces:
+        return
+    try:
+        from llm_d_lens.db.dao.cluster import ClusterDao  # noqa: PLC0415
+
+        ClusterDao().mutate_component_detections(
+            cluster_id,
+            lambda stored: merge_namespace_ownership(stored, namespaces),
+        )
+    except Exception:  # noqa: BLE001 - ownership caching must not fail detection
+        logger.warning("Could not record namespace ownership for %s", cluster_id, exc_info=True)
+
+
 def merge_admin_record_results(
     results: Mapping[str, ComponentDetection],
     data: Mapping[str, Any] | None,
     specs: Sequence[DetectionSpec],
+    *,
+    source: str = ADMIN_VERIFICATION_SOURCE,
 ) -> dict[str, ComponentDetection]:
     """Reuse admin-verified component states for components live detection could not read.
 
@@ -2467,7 +2796,7 @@ def merge_admin_record_results(
     healthy = {COMPONENT_STATE_RUNNING, COMPONENT_STATE_SKIPPED, COMPONENT_STATE_INSTALLED}
     for key, entry in components.items():
         spec = by_key.get(key)
-        if spec is None:
+        if spec is None or not record_component_allowed(key):
             continue
         current = merged.get(key)
         if current is not None and current.state != COMPONENT_STATE_UNKNOWN:
@@ -2494,7 +2823,7 @@ def merge_admin_record_results(
         if spec.managed_namespace and spec.namespace and entry_namespace and entry_namespace != spec.namespace:
             continue
         metadata = dict(entry.get("metadata") or {}) if isinstance(entry.get("metadata"), Mapping) else {}
-        metadata["source"] = ADMIN_VERIFICATION_SOURCE
+        metadata["source"] = source
         if verified_at:
             metadata["verifiedAt"] = verified_at
         merged[key] = ComponentDetection(
@@ -2505,7 +2834,8 @@ def merge_admin_record_results(
             version=raw_version,
             required_version=spec.required_version,
             detail=(
-                f"Verified by the administrator{when}; your kubeconfig can't re-check it, Lens reuses that result."
+                f"Reused from the {'earlier admin handoff' if source == LEGACY_MARKER_SOURCE else 'administrator verification'}"
+                f"{when}; your kubeconfig can't re-check it."
             ),
             controller_namespace=str(entry.get("controllerNamespace") or "").strip() or None,
             metadata=metadata,
@@ -2606,8 +2936,13 @@ async def detect_components_with_admin_record_and_record(
     plan_hash: str = "",
     cluster_id: str | None = None,
     persist_record: bool = False,
+    handoff_namespaces: Sequence[str] = (),
 ) -> tuple[dict[str, ComponentDetection], Mapping[str, Any] | None]:
-    """Live detection, merged admin record, and the raw record used."""
+    """Live detection, merged administrator evidence, and the evidence used.
+
+    Precedence is live detection, then ``lens-admin-verification``, then the
+    newest matching completed legacy handoff marker.
+    """
     results = await detect_components(runner, plan, cluster_id=cluster_id)
     if persist_record and all(result.state != COMPONENT_STATE_UNKNOWN for result in results.values()):
         await persist_admin_verification_record(
@@ -2617,8 +2952,14 @@ async def detect_components_with_admin_record_and_record(
             cluster_id=cluster_id,
             results=results,
         )
-    record = await read_admin_verification_record(runner, plan)
-    return merge_admin_record_results(results, record, component_specs(plan)), record
+    evidence, source = await read_admin_evidence(runner, plan, handoff_namespaces=handoff_namespaces)
+    # Only the administrator verification record (or Lens's own DB) may prove
+    # namespace creation. A legacy handoff marker is writable by the edit
+    # identity, so it must never claim createdByLens.
+    if source == ADMIN_VERIFICATION_SOURCE:
+        persist_admin_namespace_ownership(cluster_id, evidence)
+    merged = merge_admin_record_results(results, evidence, component_specs(plan), source=source)
+    return merged, evidence
 
 
 async def detect_components_with_admin_record(
@@ -2628,14 +2969,16 @@ async def detect_components_with_admin_record(
     plan_hash: str = "",
     cluster_id: str | None = None,
     persist_record: bool = False,
+    handoff_namespaces: Sequence[str] = (),
 ) -> dict[str, ComponentDetection]:
-    """Live detection, then the lens-namespace admin record, then unknown."""
+    """Live detection, then administrator evidence, then unknown."""
     merged, _record = await detect_components_with_admin_record_and_record(
         runner,
         plan,
         plan_hash=plan_hash,
         cluster_id=cluster_id,
         persist_record=persist_record,
+        handoff_namespaces=handoff_namespaces,
     )
     return merged
 
@@ -3411,6 +3754,28 @@ def _render_detection_function(spec: DetectionSpec) -> list[str]:
                 '-n "$ns" -o name 2>/dev/null)" ]]; then',
                 '    LENS_DETECT_STATE="skipped-existing"',
                 '    LENS_DETECT_DETAIL="Existing ServiceMonitor $ns/$monitor_name reuses the scrape config"',
+                "  else",
+                '    LENS_DETECT_STATE="absent"',
+                "  fi",
+                '  lens_detect_record "$key" "$LENS_DETECT_STATE" "$ns" "" "$required"; return 0',
+            ]
+        )
+    elif spec.kind == "authz":
+        policy = _bash_quote(spec.preferred_name or "")
+        first_resource = spec.names[0] if spec.names else ""
+        target = _bash_quote(
+            f"{first_resource}.{spec.api_group}" if spec.api_group and first_resource else first_resource
+        )
+        lines.extend(
+            [
+                f"  local policy={policy} target={target}",
+                '  found="$(kubectl get "$target" -n "$ns" -o jsonpath=\'{range .items[*]}{.metadata.name}{"\\n"}{end}\' '
+                '2>/dev/null | grep -Fx "$policy" || true)"',
+                '  service="$(kubectl get services -n "$ns" -o jsonpath=\'{range .items[*]}{.metadata.name}{"\\n"}{end}\' '
+                '2>/dev/null | grep -Fim1 lens-authz || true)"',
+                '  if [[ -n "$found" && -n "$service" ]]; then',
+                '    LENS_DETECT_STATE="skipped-existing"',
+                '    LENS_DETECT_DETAIL="Existing Gateway ext_authz $ns/$policy is reused"',
                 "  else",
                 '    LENS_DETECT_STATE="absent"',
                 "  fi",

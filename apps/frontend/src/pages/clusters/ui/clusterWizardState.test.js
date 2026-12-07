@@ -61,6 +61,8 @@ import {
     shouldShowSetupProgress,
     storageNamespaceValid,
     storageStepValid,
+    applyReuseDefaults,
+    reuseComponentLabel,
     validateContainerImageRef,
     verificationBlocksRun,
     verificationFailureAction,
@@ -112,6 +114,7 @@ const STORED_PLAN = {
         hostPath: '/data/models',
         nfsServer: null,
         nfsPath: null,
+        adoptExisting: { pvcName: 'prism-storage-storage-07754e68', pvName: 'prism-storage-storage-07754e68' },
     },
     modelCache: {
         enabled: true,
@@ -157,6 +160,10 @@ test('planToWizardFields maps every stored plan section back to wizard state', (
     assert.equal(fields.ippVersion, 'ipp-v1');
     assert.equal(fields.lwsVersion, 'lws-v1');
     assert.equal(fields.storageKind, 'local-disk');
+    assert.deepEqual(fields.storageAdoptExisting, {
+        pvcName: 'prism-storage-storage-07754e68',
+        pvName: 'prism-storage-storage-07754e68',
+    });
     assert.equal(fields.storageVolumeId, 'storage-abc12345');
     assert.equal(fields.storageCapacity, '100Gi');
     // Custom storageVolumeRef is restored into the editable storageName.
@@ -2399,4 +2406,237 @@ test('execution failure action refreshes a disappeared optional operation', asyn
             reason: 'not_required',
         },
     );
+});
+
+const REUSE_INSPECTION = {
+    exists: true,
+    lensNamespace: 'lens-system-josh-1',
+    evidenceSource: 'legacy-marker',
+    verifiedAt: '2026-02-01T00:00:00Z',
+    gateway: { provider: 'istio', name: 'lens-inference-gateway', namespace: 'lens-system-josh-1' },
+    storage: {
+        pvcName: 'prism-storage-storage-07754e68',
+        pvName: 'prism-storage-storage-07754e68',
+        ownerId: 'storage-07754e68',
+        capacity: '50Gi',
+        accessMode: 'ReadWriteMany',
+        kind: 'local-disk',
+        hostPath: null,
+    },
+    hfSecret: { name: 'hf-token-926f1a64', namespace: 'lens-system-josh-1' },
+    components: [
+        { key: 'gateway.crds', state: 'skipped-existing', source: 'legacy-marker', verifiedAt: '2026-02-01T00:00:00Z' },
+        { key: 'gateway:istio', state: 'skipped-existing', source: 'admin-record', verifiedAt: '2026-02-02T00:00:00Z' },
+    ],
+    suggestions: {
+        gateway: { provider: 'istio', name: 'lens-inference-gateway', namespace: 'lens-system-josh-1' },
+        accelerators: [{ vendor: 'intel', mode: 'dra' }],
+        monitoring: { mode: 'existing', namespace: 'monitoring', grafanaNamespace: 'monitoring' },
+        hfTokenSecret: {
+            tokenSource: 'existing-secret:hf-token-926f1a64',
+            secretName: 'hf-token-926f1a64',
+            secretNamespace: 'lens-system-josh-1',
+            secretNamespaceMode: 'existing',
+        },
+        storage: {
+            adoptExisting: {
+                pvcName: 'prism-storage-storage-07754e68',
+                pvName: 'prism-storage-storage-07754e68',
+                ownerId: 'storage-07754e68',
+                capacity: '50Gi',
+                accessMode: 'ReadWriteMany',
+            },
+        },
+        installAcceleratorExporters: true,
+    },
+};
+
+test('applyReuseDefaults maps inspection evidence to wizard fields', () => {
+    const fields = applyReuseDefaults({ lensNamespace: 'lens-system-josh-1' }, REUSE_INSPECTION);
+
+    assert.equal(fields.lensNamespaceReused, true);
+    assert.equal(fields.gatewayProvider, 'istio');
+    assert.equal(fields.gatewayName, 'lens-inference-gateway');
+    assert.deepEqual(fields.selectedAccelerators, { intel: ['dra'] });
+    assert.equal(fields.monitoringMode, 'existing');
+    assert.equal(fields.monitoringNamespace, 'monitoring');
+    assert.equal(fields.grafanaNamespace, '');
+    // The exporter stays enabled: the accelerator inventory needs its metrics.
+    assert.equal(fields.installAcceleratorExporters, undefined);
+    assert.equal(fields.hfTokenExternal, true);
+    assert.equal(fields.secretName, 'hf-token-926f1a64');
+    assert.equal(fields.storageAdoptExisting.pvcName, 'prism-storage-storage-07754e68');
+    assert.equal(fields.storageKind, 'local-disk');
+    assert.equal(fields.storageCapacity, '50Gi');
+    assert.equal(fields.storageNamespaceMode, 'existing');
+});
+
+test('a fully reusable ready plan enables Execute and has no operation rows', () => {
+    assert.equal(canExecuteOperationRun({ reportStatus: 'ready', adminVerified: false, hasToken: false }), true);
+    const report = {
+        status: 'ready',
+        adminOperations: [],
+        userOperations: [],
+        lensOperations: [{ id: 'gateway.exposure' }],
+        blockedOperations: [],
+    };
+    assert.deepEqual(operationProgressForLedger(report, {}, null), []);
+});
+
+test('applyReuseDefaults mirrors an absent authz and image pre-pull', () => {
+    const inspection = {
+        ...REUSE_INSPECTION,
+        suggestions: {
+            ...REUSE_INSPECTION.suggestions,
+            gateway: { ...REUSE_INSPECTION.suggestions.gateway, authzPresent: false },
+            imagePrepullEnabled: false,
+        },
+    };
+
+    const fields = applyReuseDefaults({ lensNamespace: 'lens-system-josh-1' }, inspection);
+
+    assert.equal(fields.gatewayAuthzHost, '');
+    assert.equal(fields.imagePrepullEnabled, false);
+});
+
+test('applyReuseDefaults leaves the current choice when authz/pre-pull are unverifiable', () => {
+    const inspection = {
+        ...REUSE_INSPECTION,
+        suggestions: {
+            ...REUSE_INSPECTION.suggestions,
+            gateway: { ...REUSE_INSPECTION.suggestions.gateway, authzPresent: null },
+            imagePrepullEnabled: null,
+        },
+    };
+
+    const fields = applyReuseDefaults({ lensNamespace: 'lens-system-josh-1' }, inspection);
+
+    assert.equal('gatewayAuthzHost' in fields, false);
+    assert.equal('imagePrepullEnabled' in fields, false);
+});
+
+test('applyReuseDefaults keeps the authz host and pre-pull when they exist', () => {
+    const inspection = {
+        ...REUSE_INSPECTION,
+        suggestions: {
+            ...REUSE_INSPECTION.suggestions,
+            gateway: { ...REUSE_INSPECTION.suggestions.gateway, authzPresent: true, authzHost: '10.0.0.5' },
+            imagePrepullEnabled: true,
+        },
+    };
+
+    const fields = applyReuseDefaults({ lensNamespace: 'lens-system-josh-1' }, inspection);
+
+    assert.equal(fields.gatewayAuthzHost, '10.0.0.5');
+    assert.equal(fields.imagePrepullEnabled, true);
+});
+
+test('planConfigFromWizardState honors the reused image pre-pull decision', () => {
+    assert.equal(planConfigFromWizardState({ ...FULL_STATE, imagePrepullEnabled: false }).stack.imagePrepullEnabled, false);
+    assert.equal(planConfigFromWizardState({ ...FULL_STATE, imagePrepullEnabled: true }).stack.imagePrepullEnabled, true);
+    // Unset keeps the accelerator-derived default for new clusters.
+    assert.equal(planConfigFromWizardState({ ...FULL_STATE }).stack.imagePrepullEnabled, true);
+});
+
+test('applyReuseDefaults does nothing for a namespace that does not exist', () => {
+    assert.deepEqual(applyReuseDefaults({}, { exists: false }), {});
+});
+
+test('storageStepValid accepts an adopted volume whose source is unreadable', () => {
+    const adopted = { pvcName: 'prism-storage-storage-07754e68' };
+    assert.equal(
+        storageStepValid({
+            lensNamespace: 'lens-system-josh-1',
+            storageAdoptExisting: adopted,
+            storageCapacity: '50Gi',
+        }),
+        true,
+    );
+    assert.equal(
+        storageStepValid({
+            lensNamespace: 'lens-system-josh-1',
+            storageAdoptExisting: adopted,
+            storageCapacity: '',
+        }),
+        false,
+    );
+});
+
+test('planConfigFromWizardState preserves adopted names and the existing secret', () => {
+    const plan = planConfigFromWizardState({
+        ...FULL_STATE,
+        lensNamespace: 'lens-system-josh-1',
+        storageAdoptExisting: REUSE_INSPECTION.suggestions.storage.adoptExisting,
+        storageKind: 'local-disk',
+        storageCapacity: '50Gi',
+        hfTokenExternal: true,
+        secretName: 'hf-token-926f1a64',
+        secretNamespace: 'lens-system-josh-1',
+    });
+
+    assert.equal(plan.storage.namespaceMode, 'existing');
+    assert.deepEqual(plan.storage.adoptExisting, {
+        ...REUSE_INSPECTION.suggestions.storage.adoptExisting,
+        sourceSupplied: false,
+    });
+    assert.equal(plan.storage.accessMode, 'ReadWriteMany');
+    assert.equal(plan.hfTokenSecret.tokenSource, 'existing-secret:hf-token-926f1a64');
+    assert.equal(plan.hfTokenSecret.secretNamespace, 'lens-system-josh-1');
+});
+
+test('reuseComponentLabel distinguishes administrator and legacy evidence', () => {
+    assert.equal(reuseComponentLabel(REUSE_INSPECTION, 'gateway.crds'), 'Reused (earlier admin handoff on 2026-02-01)');
+    assert.equal(reuseComponentLabel(REUSE_INSPECTION, 'gateway:istio'), 'Reused (verified by administrator on 2026-02-02)');
+    assert.equal(reuseComponentLabel(REUSE_INSPECTION, 'ipp'), null);
+});
+
+test('applyReuseDefaults never disables the accelerator exporter', () => {
+    const fields = applyReuseDefaults(
+        { lensNamespace: 'lens-system-josh-1' },
+        {
+            ...REUSE_INSPECTION,
+            suggestions: { ...REUSE_INSPECTION.suggestions, installAcceleratorExporters: false },
+        },
+    );
+    assert.equal(fields.installAcceleratorExporters, undefined);
+});
+
+test('an adopted volume with an unreadable PV requires the operator to supply its source', () => {
+    const inspection = {
+        ...REUSE_INSPECTION,
+        storage: { ...REUSE_INSPECTION.storage, kind: null, hostPath: null },
+    };
+    const fields = applyReuseDefaults({ lensNamespace: 'lens-system-josh-1' }, inspection);
+    assert.equal(fields.storageAdoptSourceUnknown, true);
+    assert.equal(fields.storageKind, 'local-disk');
+
+    const base = {
+        ...FULL_STATE,
+        lensNamespace: 'lens-system-josh-1',
+        storageKind: 'local-disk',
+        storageCapacity: '50Gi',
+        storageAdoptExisting: fields.storageAdoptExisting,
+        storageAdoptSourceUnknown: true,
+    };
+    assert.equal(storageStepValid({ ...base, hostPath: '' }), false);
+    assert.equal(storageStepValid({ ...base, hostPath: '/mnt/data/huggingface-cache' }), true);
+});
+
+test('a user-supplied adopted source is marked on the plan', () => {
+    const plan = planConfigFromWizardState({
+        ...FULL_STATE,
+        lensNamespace: 'lens-system-josh-1',
+        storageKind: 'local-disk',
+        storageCapacity: '50Gi',
+        hostPath: '/mnt/data/huggingface-cache',
+        storageAdoptExisting: {
+            pvcName: 'prism-storage-storage-07754e68',
+            pvName: 'prism-storage-storage-07754e68',
+            ownerId: 'storage-07754e68',
+        },
+        storageAdoptSourceUnknown: true,
+    });
+
+    assert.equal(plan.storage.hostPath, '/mnt/data/huggingface-cache');
+    assert.equal(plan.storage.adoptExisting.sourceSupplied, true);
 });

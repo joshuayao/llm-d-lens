@@ -66,6 +66,19 @@ export function componentDetection(clusterId, { signal } = {}) {
     return requestJson(clusterUrl(clusterId, '/component-detection'), { signal });
 }
 
+/**
+ * POST /api/cluster/clusters/{id}/inspect-lens-namespace — read-only discovery
+ * of an existing Lens namespace the wizard wants to reuse.
+ */
+export function inspectLensNamespace(clusterId, lensNamespace, { signal } = {}) {
+    return requestJson(clusterUrl(clusterId, '/inspect-lens-namespace'), {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ lensNamespace }),
+        signal,
+    });
+}
+
 /** PUT /api/cluster/clusters/{id}/plan — validate, normalize and store a plan. */
 export function putPlan(clusterId, plan, { ifMatch } = {}) {
     const headers = new Headers({ 'Content-Type': 'application/json' });
@@ -206,6 +219,7 @@ export function deleteCluster(
         cleanDeployments = false,
         deleteLensNamespace = false,
         deleteCrds = false,
+        discard = false,
     } = {},
 ) {
     const query = new URLSearchParams();
@@ -213,6 +227,7 @@ export function deleteCluster(
     if (cleanDeployments) query.set('cleanDeployments', 'true');
     if (deleteLensNamespace) query.set('deleteLensNamespace', 'true');
     if (deleteCrds) query.set('deleteCrds', 'true');
+    if (discard) query.set('discard', 'true');
     const params = query.toString();
     const suffix = params ? `?${params}` : '';
     return requestJson(clusterUrl(clusterId, suffix), { method: 'DELETE' });

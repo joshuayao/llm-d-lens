@@ -149,6 +149,11 @@ ROUTE_PERMISSIONS: tuple[RoutePermission, ...] = (
     RoutePermission("PUT", "/api/cluster/clusters/{cluster_id}/kubeconfig", "cluster:cluster:update"),
     RoutePermission("POST", "/api/cluster/clusters/{cluster_id}/permission-check", "cluster:cluster:read"),
     RoutePermission("GET", "/api/cluster/clusters/{cluster_id}/component-detection", "cluster:cluster:read"),
+    RoutePermission(
+        "POST",
+        "/api/cluster/clusters/{cluster_id}/inspect-lens-namespace",
+        "cluster:cluster:read",
+    ),
     RoutePermission("POST", "/api/cluster/clusters/{cluster_id}/permission-remediation", "cluster:cluster:update"),
     RoutePermission("GET", "/api/cluster/clusters/{cluster_id}/admin-handoff/status", "cluster:cluster:read"),
     RoutePermission("POST", "/api/cluster/clusters/{cluster_id}/admin-handoff/verify", "cluster:cluster:update"),

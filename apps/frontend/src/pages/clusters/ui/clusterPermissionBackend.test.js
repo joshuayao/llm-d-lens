@@ -137,6 +137,23 @@ test('completeExecution posts the plan hash and run token', async (t) => {
     assert.equal(captured.options.headers.get('X-Lens-Execution-Token'), 'run-token');
 });
 
+test('completeExecution supports a fully reusable plan with no token', async (t) => {
+    let captured;
+    t.mock.method(globalThis, 'fetch', async (url, options) => {
+        captured = { url, options };
+        return Response.json({ status: 'running', phase: 'operations' });
+    });
+
+    assert.deepEqual(
+        await completeExecution('c1', { planHash: 'plan-hash', token: null, background: true }),
+        { status: 'running', phase: 'operations' },
+    );
+    assert.equal(captured.url, '/api/cluster/clusters/c1/execution/complete');
+    assert.equal(captured.options.headers.get('X-Lens-Plan-Hash'), 'plan-hash');
+    assert.equal(captured.options.headers.get('X-Lens-Execution-Token'), null);
+    assert.equal(captured.options.headers.get('X-Lens-Async-Completion'), '1');
+});
+
 test('cancelExecution forwards the token and force flag', async (t) => {
     let captured;
     t.mock.method(globalThis, 'fetch', async (url, options) => {
@@ -223,6 +240,25 @@ test('deleteCluster sends DELETE and only the selected cleanup options', async (
         calls[2].url,
         '/api/cluster/clusters/c2?confirmAdminCleanup=true&cleanDeployments=true&deleteLensNamespace=true&deleteCrds=true',
     );
+});
+
+test('deleteCluster supports the draft discard path and returns the leftover script', async (t) => {
+    let captured;
+    const body = {
+        discarded: true,
+        leftovers: [{ id: 'crd.metrics-reader', title: 'Delete ClusterRoleBinding metrics-reader' }],
+        script: '#!/usr/bin/env bash\nkubectl delete clusterrolebinding metrics-reader\n',
+        scriptFilename: 'lens-cluster-leftovers.sh',
+        instructions: 'Run the script to remove the cluster-scoped leftovers.',
+    };
+    t.mock.method(globalThis, 'fetch', async (url, options) => {
+        captured = { url, options };
+        return Response.json(body);
+    });
+
+    assert.deepEqual(await deleteCluster('a/b', { discard: true }), body);
+    assert.equal(captured.url, '/api/cluster/clusters/a%2Fb?discard=true');
+    assert.equal(captured.options.method, 'DELETE');
 });
 
 test('previewClusterDeletion sends only the selected options', async (t) => {

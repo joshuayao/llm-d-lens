@@ -600,6 +600,103 @@ async def test_delete_draft_cluster_still_removes_record_when_cluster_is_unreach
     assert removed_records == ["storage-abc"]
 
 
+@pytest.mark.asyncio
+async def test_discard_started_draft_removes_record_and_reports_admin_leftovers(monkeypatch):
+    cluster = registry.Cluster(
+        id="cluster-discard",
+        name="discard-me",
+        description="",
+        created_at="2026-01-01T00:00:00Z",
+        lens_namespace="lens-shared",
+        draft=True,
+    )
+    monkeypatch.setattr(registry, "require_cluster", lambda cluster_id: cluster)
+    monkeypatch.setattr(service.sessions, "close_session_for_server", lambda cluster_id: None)
+    removed: list[str] = []
+    monkeypatch.setattr(registry, "delete_cluster", lambda cluster_id: removed.append(cluster_id))
+
+    async def forbidden_cleanup(*_args, **_kwargs):
+        raise ClusterOverviewError(
+            "Orchestration administrator cleanup is required before this cluster record can be deleted.",
+            status_code=409,
+            code="cluster_admin_cleanup_required",
+            extra={
+                "operations": [
+                    {"id": "lens-namespace.rbac", "title": "Delete lens-namespace Role"},
+                    {"id": "monitoring.rbac.intel", "title": "Delete monitoring Role"},
+                ],
+                "warnings": ["Some Lens Roles could not be deleted"],
+                "script": "#!/usr/bin/env bash\nkubectl delete clusterrolebinding leftovers\n",
+                "scriptFilename": "lens-cluster-leftovers.sh",
+                "instructions": "Run the script to remove the cluster-scoped leftovers.",
+            },
+        )
+
+    monkeypatch.setattr(service, "_cleanup_cluster_resources", forbidden_cleanup)
+
+    result = await service.delete_cluster(cluster.id, discard=True)
+
+    assert result is not None
+    assert result["discarded"] is True
+    assert result["lensNamespace"] == "lens-shared"
+    assert [item["id"] for item in result["leftovers"]] == [
+        "lens-namespace.rbac",
+        "monitoring.rbac.intel",
+    ]
+    assert result["warnings"] == ["Some Lens Roles could not be deleted"]
+    assert result["scriptFilename"] == "lens-cluster-leftovers.sh"
+    assert "kubectl delete clusterrolebinding" in result["script"]
+    assert result["instructions"] == "Run the script to remove the cluster-scoped leftovers."
+    assert removed == [cluster.id]
+
+
+@pytest.mark.asyncio
+async def test_discard_rejects_an_active_cluster(monkeypatch):
+    cluster = registry.Cluster(
+        id="cluster-active",
+        name="active",
+        description="",
+        created_at="2026-01-01T00:00:00Z",
+        lens_namespace="lens-shared",
+        draft=False,
+    )
+    monkeypatch.setattr(registry, "require_cluster", lambda cluster_id: cluster)
+
+    with pytest.raises(ClusterOverviewError) as exc_info:
+        await service.delete_cluster(cluster.id, discard=True)
+
+    assert exc_info.value.status_code == 409
+    assert exc_info.value.code == "cluster_not_draft"
+
+
+def test_discarded_draft_no_longer_holds_its_lens_namespace(monkeypatch):
+    import importlib
+
+    cluster_router = importlib.import_module("llm_d_lens.cluster.router")
+    kubeconfig = "apiVersion: v1\nclusters:\n- cluster:\n    server: https://api.example.test\n  name: c\n"
+    cluster = registry.create_cluster(
+        "discard-holder",
+        "",
+        kubeconfig,
+        lens_namespace="lens-shared-freed",
+        draft=True,
+    )
+
+    # While the draft exists the namespace conflicts.
+    with pytest.raises(ClusterOverviewError) as exc_info:
+        cluster_router._reject_shared_lens_namespace(None, "lens-shared-freed", kubeconfig)
+    assert exc_info.value.code == "lens_namespace_in_use"
+    assert exc_info.value.extra["draft"] is True
+    assert exc_info.value.extra["createdAt"]
+    assert exc_info.value.extra["action"] == "discard-draft"
+    assert "unfinished draft" in exc_info.value.message
+
+    registry.delete_cluster(cluster.id)
+
+    # After the discard the namespace is free; the same check no longer raises.
+    cluster_router._reject_shared_lens_namespace(None, "lens-shared-freed", kubeconfig)
+
+
 def test_node_summary_reports_scheduling_disabled_from_spec_unschedulable():
     cordoned = {
         "metadata": {"name": "worker-1", "labels": {}},
@@ -5965,6 +6062,22 @@ def test_namespace_creation_proof_round_trips_to_the_deletion_preview():
 
     assert service._namespace_created_by_lens(cluster.id, "lens-system-proof") is True
     assert service._namespace_created_by_lens(cluster.id, "not-recorded") is None
+
+
+def test_admin_record_namespace_creation_proof_feeds_the_deletion_preview():
+    from llm_d_lens.cluster import component_detection
+
+    cluster = registry.create_cluster("namespace-record-cluster", "", "apiVersion: v1\nclusters: []\n")
+
+    component_detection.persist_admin_namespace_ownership(
+        cluster.id,
+        {
+            "namespace.lens-system-record.name": "lens-system-record",
+            "namespace.lens-system-record.createdByLens": "true",
+        },
+    )
+
+    assert service._namespace_created_by_lens(cluster.id, "lens-system-record") is True
 
 
 def test_protected_lens_namespace_never_gets_a_namespace_delete_op(monkeypatch):

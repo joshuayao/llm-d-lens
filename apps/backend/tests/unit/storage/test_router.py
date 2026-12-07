@@ -344,6 +344,62 @@ async def test_delete_volume_returns_202_and_marks_deleting_on_success(service, 
 
 
 @pytest.mark.asyncio
+async def test_delete_removes_the_record_when_admin_cleanup_already_removed_the_objects(service, monkeypatch):
+    volume = _volume(pvName="prism-storage-abc")
+    service._store.create(volume)
+
+    async def denied_preflight(volume_id, body=None, request=None):
+        return {
+            "allowed": False,
+            "missingPermissions": [{"verb": "delete", "resource": "persistentvolumes"}],
+            "warnings": [],
+            "script": "#!/bin/bash",
+        }
+
+    async def objects_gone(_volume):
+        return True
+
+    async def verified_delete(volume_id, request, *, service):
+        return StorageDeleteVerifyResponse(
+            verified=True,
+            deleted=True,
+            status="deleted",
+            verificationSource="prometheus",
+            canConfirmManually=False,
+            message="Verified via Prometheus metrics that PVC/PV resources are gone.",
+        )
+
+    monkeypatch.setattr(storage_router, "preflight_storage_volume_delete", denied_preflight)
+    monkeypatch.setattr(storage_router, "storage_objects_removed", objects_gone)
+    monkeypatch.setattr(storage_router, "verify_delete_volume", verified_delete)
+
+    payload = await storage_router.delete_volume(volume.id)
+
+    assert payload["deleted"] is True
+    assert payload["status"] == "deleted"
+
+
+@pytest.mark.asyncio
+async def test_delete_still_requires_admin_when_pvc_or_pv_remain(service, monkeypatch):
+    volume = _volume(pvName="prism-storage-abc")
+    service._store.create(volume)
+
+    async def denied_preflight(volume_id, body=None, request=None):
+        return {"allowed": False, "missingPermissions": [], "warnings": [], "script": "#!/bin/bash"}
+
+    async def objects_remain(_volume):
+        return False
+
+    monkeypatch.setattr(storage_router, "preflight_storage_volume_delete", denied_preflight)
+    monkeypatch.setattr(storage_router, "storage_objects_removed", objects_remain)
+
+    response = await storage_router.delete_volume(volume.id)
+
+    assert response.status_code == 409
+    assert service._store.get(volume.id) is not None
+
+
+@pytest.mark.asyncio
 async def test_list_storage_classes_and_nodes_delegate(monkeypatch):
     async def fake_classes(cluster_id):
         assert cluster_id == "cluster-1"
@@ -1694,7 +1750,11 @@ async def test_delete_volume_returns_the_cleanup_handoff_when_the_pv_is_unreadab
     async def fake_preflight(*_args, **_kwargs):
         return preflight
 
+    async def objects_not_proven_gone(_volume):
+        return False
+
     monkeypatch.setattr(storage_router, "preflight_storage_volume_delete", fake_preflight)
+    monkeypatch.setattr(storage_router, "storage_objects_removed", objects_not_proven_gone)
     response = await storage_router.delete_volume(volume.id)
     assert response.status_code == 409
     body = json.loads(response.body)

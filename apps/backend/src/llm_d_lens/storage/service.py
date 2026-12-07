@@ -874,6 +874,18 @@ def _format_k8s_storage_bytes(raw: Any) -> str | None:
     return str(value)
 
 
+def _vector_count_positive(rows: Iterable[Mapping[str, Any]] | None) -> bool:
+    """Whether a Prometheus ``count(...)`` result has a positive sample."""
+    for row in rows or ():
+        value = (row.get("value") or [None, None])[1]
+        try:
+            if float(value) > 0:
+                return True
+        except (TypeError, ValueError):
+            continue
+    return False
+
+
 def _prom_regex_for_names(names: Iterable[str]) -> str:
     escaped: list[str] = []
     for name in sorted(set(names)):
@@ -904,10 +916,16 @@ async def _probe_prometheus_storage_statuses(
     volumes: list[StorageVolume],
     *,
     check_ksm_presence: bool = False,
-) -> tuple[bool, bool, dict[str, dict], set[str]]:
-    """Query KSM PVC/PV metrics via Prometheus when K8s reads are forbidden."""
+) -> tuple[bool, bool, dict[str, dict], set[str], bool]:
+    """Query KSM PVC/PV metrics via Prometheus when K8s reads are forbidden.
+
+    Returns ``(prom_reachable, ksm_present, statuses, found_pvs,
+    pv_metric_present)``. ``pv_metric_present`` is positive proof that KSM
+    serves ``kube_persistentvolume_info`` at all, so an empty ``found_pvs`` is
+    only evidence a specific PV is gone when this is true.
+    """
     if not volumes:
-        return False, False, {}, set()
+        return False, False, {}, set(), False
 
     from llm_d_lens.monitoring.prometheus import (
         check_prometheus_health,
@@ -918,11 +936,11 @@ async def _probe_prometheus_storage_statuses(
 
     endpoint = await resolve_prometheus_endpoint(cluster_id, allow_port_forward=True)
     if endpoint is None:
-        return False, False, {}, set()
+        return False, False, {}, set(), False
 
     async with create_prometheus_client(endpoint, timeout=5.0) as client:
         if not await check_prometheus_health(endpoint, client=client, timeout=3.0):
-            return False, False, {}, set()
+            return False, False, {}, set(), False
 
         pvc_names = [(volume.pvc_name or _pvc_name(volume)) for volume in volumes]
         static_pv_names = [
@@ -930,7 +948,7 @@ async def _probe_prometheus_storage_statuses(
         ]
         pvc_re = _prom_regex_for_names(pvc_names)
         if not pvc_re:
-            return True, False, {}, set()
+            return True, False, {}, set(), False
 
         stage1_queries = [
             f'kube_persistentvolumeclaim_status_phase{{persistentvolumeclaim=~"{pvc_re}"}} == 1',
@@ -939,11 +957,17 @@ async def _probe_prometheus_storage_statuses(
         ]
         if check_ksm_presence:
             stage1_queries.append("count(kube_persistentvolumeclaim_info) or count(kube_persistentvolume_info)")
+            # Separate probe: KSM can serve PVC metrics while the PV collector
+            # is disabled, which must not be read as "every PV is gone".
+            stage1_queries.append("count(kube_persistentvolume_info)")
 
         stage1_results = await asyncio.gather(*(query_vector(client, expr) for expr in stage1_queries))
         pvc_phase_rows, pvc_info_rows, pvc_bytes_rows = stage1_results[:3]
         ksm_present = bool(
             (check_ksm_presence and stage1_results[3]) or pvc_phase_rows or pvc_info_rows or pvc_bytes_rows
+        )
+        pv_metric_present = bool(
+            check_ksm_presence and len(stage1_results) > 4 and _vector_count_positive(stage1_results[4])
         )
 
         pv_name_candidates: set[str] = {name for name in static_pv_names if name}
@@ -1054,11 +1078,11 @@ async def _probe_prometheus_storage_statuses(
         }
         statuses[volume.id] = {"persistentVolumeClaims": [pvc_dict], "statusSource": "prometheus"}
 
-    return True, ksm_present, statuses, found_pvs
+    return True, ksm_present, statuses, found_pvs, pv_metric_present
 
 
 async def _prometheus_storage_resource_statuses(cluster_id: str, volumes: list[StorageVolume]) -> dict[str, dict]:
-    _, _, statuses, _ = await _probe_prometheus_storage_statuses(cluster_id, volumes)
+    _, _, statuses, _, _ = await _probe_prometheus_storage_statuses(cluster_id, volumes)
     return statuses
 
 
@@ -1207,6 +1231,22 @@ def _satellite_pv_name(volume: StorageVolume, *, namespace: str) -> str:
     return f"{_pvc_name(volume)}-mnt-{namespace}"[:253].rstrip("-")
 
 
+def volume_source_unknown(volume: StorageVolume) -> bool:
+    """Whether an adopted volume has no readable hostPath/NFS source spec."""
+    return (volume.kind == StorageVolumeKind.LOCAL_DISK and volume.local_disk is None) or (
+        volume.kind == StorageVolumeKind.NFS and volume.nfs is None
+    )
+
+
+def _unknown_volume_source_error(volume: StorageVolume) -> StorageVolumeProvisionError:
+    return StorageVolumeProvisionError(
+        f"storage volume {volume.id} reuses the retained claim {volume.pvc_name!r}, but its "
+        "PersistentVolume source (hostPath or NFS server/path) is unknown with this kubeconfig. "
+        "Provide the source on the adopted volume, or ask an Orchestration administrator to create "
+        "the namespace-local satellite."
+    )
+
+
 def _satellite_pv_manifest(volume: StorageVolume, *, namespace: str) -> dict:
     """A second static PV pointing at the exact same hostPath/nfs location as
     the volume's own PV, bound (via ``claimRef``) to a same-named PVC created
@@ -1214,10 +1254,12 @@ def _satellite_pv_manifest(volume: StorageVolume, *, namespace: str) -> dict:
     needed and why it's only safe for ``local-disk``/``nfs`` volumes.
     """
     if volume.kind == StorageVolumeKind.LOCAL_DISK:
-        assert volume.local_disk is not None
+        if volume.local_disk is None:
+            raise _unknown_volume_source_error(volume)
         spec: dict = {"hostPath": {"path": volume.local_disk.host_path, "type": "DirectoryOrCreate"}}
     else:
-        assert volume.kind == StorageVolumeKind.NFS and volume.nfs is not None
+        if volume.kind != StorageVolumeKind.NFS or volume.nfs is None:
+            raise _unknown_volume_source_error(volume)
         spec = {"nfs": {"server": volume.nfs.server, "path": volume.nfs.path}}
     spec.update(
         {
@@ -1359,20 +1401,19 @@ async def satellite_storage_status(
     ``prism.ai/storage-volume-id`` label. A Released PV (or one whose claimRef
     UID no longer matches the live PVC) is the pool-reuse failure mode: the
     claimRef must be cleared before Kubernetes can bind the new PVC.
+
+    An already-Bound satellite PVC is accepted without reading the PV or its
+    source: a reused namespace may keep its satellite while the adopted PV's
+    source stays unreadable to the edit identity. An unbound satellite for an
+    adopted volume whose source is unknown is reported (``sourceUnknown``) with
+    a clear reason instead of raising.
     """
     active = runner or scoped_runner(cluster_id)
-    desired_pv = _satellite_pv_manifest(volume, namespace=namespace)
-    pv_name = desired_pv["metadata"]["name"]
+    pv_name = _satellite_pv_name(volume, namespace=namespace)
     pvc_name = _pvc_name(volume)
+    source_unknown = volume_source_unknown(volume)
     pv_forbidden = False
     pvc_forbidden = False
-    try:
-        existing_pv = await _get_cluster_object(
-            active, ["kubectl", "get", "pv", pv_name, "--ignore-not-found=true", "-o", "json"]
-        )
-    except StoragePermissionError:
-        existing_pv = None
-        pv_forbidden = True
     try:
         existing_pvc = await _get_cluster_object(
             active,
@@ -1381,8 +1422,57 @@ async def satellite_storage_status(
     except StoragePermissionError:
         existing_pvc = None
         pvc_forbidden = True
-    pv_phase = str((existing_pv or {}).get("status", {}).get("phase") or "") or None
     pvc_phase = str((existing_pvc or {}).get("status", {}).get("phase") or "") or None
+    pvc_volume_name = str(((existing_pvc or {}).get("spec") or {}).get("volumeName") or "") or None
+    if pvc_phase == "Bound":
+        # The satellite exists and is usable; the (possibly unreadable) PV source
+        # is irrelevant for mounting it.
+        return {
+            "pvName": pv_name,
+            "pvcName": pvc_name,
+            "pvPhase": None,
+            "pvcPhase": pvc_phase,
+            "pvcBound": True,
+            "pvcExists": True,
+            "pvcNeedsRecreate": False,
+            "pvNeedsReset": False,
+            "pvExists": True,
+            "pvNeedsClaimClear": False,
+            "pvSpecMatches": True,
+            "foreign": False,
+            "pvForbidden": False,
+            "pvcForbidden": pvc_forbidden,
+            "sourceUnknown": source_unknown,
+            "reason": None,
+        }
+    if source_unknown:
+        return {
+            "pvName": pv_name,
+            "pvcName": pvc_name,
+            "pvPhase": None,
+            "pvcPhase": pvc_phase,
+            "pvcBound": False,
+            "pvcExists": existing_pvc is not None,
+            "pvcNeedsRecreate": False,
+            "pvNeedsReset": False,
+            "pvExists": False,
+            "pvNeedsClaimClear": False,
+            "pvSpecMatches": True,
+            "foreign": False,
+            "pvForbidden": False,
+            "pvcForbidden": pvc_forbidden,
+            "sourceUnknown": True,
+            "reason": str(_unknown_volume_source_error(volume)),
+        }
+    desired_pv = _satellite_pv_manifest(volume, namespace=namespace)
+    try:
+        existing_pv = await _get_cluster_object(
+            active, ["kubectl", "get", "pv", pv_name, "--ignore-not-found=true", "-o", "json"]
+        )
+    except StoragePermissionError:
+        existing_pv = None
+        pv_forbidden = True
+    pv_phase = str((existing_pv or {}).get("status", {}).get("phase") or "") or None
     pvc_uid = str(((existing_pvc or {}).get("metadata") or {}).get("uid") or "") or None
     claim_ref = ((existing_pv or {}).get("spec") or {}).get("claimRef") or {}
     claim_uid = str(claim_ref.get("uid") or "") or None
@@ -1427,7 +1517,6 @@ async def satellite_storage_status(
                     f"UID {claim_uid or '<none>'} does not match the live PVC UID {pvc_uid or '<missing>'}; "
                     "it must be reset before the PVC can bind."
                 )
-    pvc_volume_name = str(((existing_pvc or {}).get("spec") or {}).get("volumeName") or "") or None
     pvc_bound = pvc_phase == "Bound" and pvc_volume_name == pv_name
     pvc_needs_recreate = False
     if existing_pvc is not None and not foreign:
@@ -1467,6 +1556,7 @@ async def satellite_storage_status(
         "foreign": foreign,
         "pvForbidden": pv_forbidden,
         "pvcForbidden": pvc_forbidden,
+        "sourceUnknown": False,
         "reason": reason,
     }
 
@@ -1489,6 +1579,8 @@ async def reconcile_satellite_volume(
     status = await satellite_storage_status(volume, namespace=namespace, cluster_id=cluster_id, runner=runner)
     if status["foreign"]:
         raise StorageVolumeProvisionError(str(status["reason"]))
+    if status.get("sourceUnknown") and not status.get("pvcBound"):
+        raise _unknown_volume_source_error(volume)
     active = runner or scoped_runner(cluster_id)
     pv_name = str(status["pvName"])
     pvc_name = str(status["pvcName"])
@@ -1568,7 +1660,12 @@ async def ensure_mount_in_namespace(volume: StorageVolume, *, namespace: str, cl
             "to its own distinct underlying volume, so a second PVC would be empty."
         )
     await _ensure_namespace(namespace, cluster_id=cluster_id)
-    await reconcile_satellite_volume(volume, namespace=namespace, cluster_id=cluster_id)
+    # An already-Bound satellite is usable even when the adopted PV source is
+    # unreadable; reconcile raises the clear source-unknown error only when a
+    # new satellite would have to be created.
+    status = await reconcile_satellite_volume(volume, namespace=namespace, cluster_id=cluster_id)
+    if status.get("pvcBound"):
+        return volume.pvc_name
     manifests = [
         _satellite_pv_manifest(volume, namespace=namespace),
         _satellite_pvc_manifest(volume, namespace=namespace),
@@ -2253,8 +2350,9 @@ def build_storage_volume_from_plan(
     name = f"{raw_name[:54]}-{volume_id[-8:]}"[:63] if raw_name.lower() in taken else raw_name
 
     kind = StorageVolumeKind(plan.storage.kind)
-    pvc_name = f"prism-storage-{volume_id}"
-    pv_name = None if kind == StorageVolumeKind.DYNAMIC_PVC else pvc_name
+    adopt = plan.storage.adopt_existing
+    pvc_name = adopt.pvc_name if adopt is not None else f"prism-storage-{volume_id}"
+    pv_name = None if kind == StorageVolumeKind.DYNAMIC_PVC else (adopt.pv_name if adopt is not None else pvc_name)
 
     target_namespace = plan.storage.namespace or plan.lens_namespace or storage_namespace_for_cluster(cluster_id)
     local_disk = (
@@ -2478,6 +2576,11 @@ async def sync_planned_storage_for_cluster(
     owner_user_id = cluster.owner_user_id if cluster is not None else None
     volume_id = (plan.storage.volume_id or f"storage-{cluster_id}").strip()
 
+    adopt = plan.storage.adopt_existing
+    if adopt is not None and adopt.owner_id:
+        # Keep recognising the retained PV/PVC label as this volume's owner.
+        _record_storage_owner_aliases(cluster_id, volume_id, [adopt.owner_id])
+
     existing = active_store.get(volume_id)
     if existing is not None:
         if existing.cluster_id != cluster_id:
@@ -2488,7 +2591,10 @@ async def sync_planned_storage_for_cluster(
     raw_name = ((plan.model_cache.storage_volume_ref or "").strip() or volume_id)[:63]
     cluster_volumes = [item for item in active_store.list() if item.cluster_id == cluster_id]
     candidate_probe = build_storage_volume_from_plan(plan, cluster_id=cluster_id)
-    if candidate_probe is not None:
+    # An adopted PV may be unreadable (no source spec), so there is no full
+    # create request to compare against other records; the adopted names are
+    # authoritative.
+    if candidate_probe is not None and adopt is None:
         probe_request = StorageVolumeCreateRequest(
             clusterId=cluster_id,
             name=raw_name,
@@ -3349,7 +3455,7 @@ async def verify_create_volume(
         )
 
     assert pvc_forbidden
-    prom_reachable, _, prom_statuses, _ = await _probe_prometheus_storage_statuses(request.cluster_id, [candidate])
+    prom_reachable, _, prom_statuses, _, _ = await _probe_prometheus_storage_statuses(request.cluster_id, [candidate])
     prom_entry = prom_statuses.get(candidate.id)
     prom_claims = (prom_entry or {}).get("persistentVolumeClaims") or []
     if prom_claims:
@@ -3452,6 +3558,60 @@ async def _can_run_user_scoped_delete(
     except Exception:
         return False
     return bool(answers) and all(answers.values())
+
+
+async def storage_objects_removed(volume: StorageVolume) -> bool:
+    """Read-only check that the volume's PVC/PV are verifiably gone.
+
+    Uses the same two sources as :func:`verify_delete_volume`: direct
+    Kubernetes reads where the kubeconfig permits them, and Prometheus
+    storage metrics for objects it cannot read. Returns ``False`` whenever
+    absence cannot be proven, so a caller never deletes the record on a guess.
+    """
+    if volume.pvc_name is None and volume.pv_name is None:
+        return True
+    try:
+        pvc_obj, pvc_forbidden, pv_obj, pv_forbidden = await _probe_k8s_pvc_and_pv(volume.cluster_id, volume)
+    except StorageUnauthorizedError:
+        raise
+    except FileNotFoundError:
+        return True
+    pv_name = volume.pv_name or (_pv_name(volume) if volume.kind != StorageVolumeKind.DYNAMIC_PVC else "")
+    if not pvc_forbidden and pvc_obj is not None:
+        return False
+    if not pv_forbidden and pv_obj is not None:
+        return False
+    if not pvc_forbidden and not pv_forbidden:
+        return True
+    try:
+        (
+            prom_reachable,
+            ksm_present,
+            prom_statuses,
+            found_pvs,
+            pv_metric_present,
+        ) = await _probe_prometheus_storage_statuses(
+            volume.cluster_id,
+            [volume],
+            check_ksm_presence=True,
+        )
+    except StorageUnauthorizedError:
+        raise
+    except Exception:  # noqa: BLE001 - unverifiable means "not proven gone"
+        return False
+    if not (prom_reachable and ksm_present):
+        return False
+    if pv_forbidden and not pv_metric_present:
+        # KSM can serve PVC metrics while its PV collector is disabled; an
+        # empty found_pvs is then not evidence the PV is gone.
+        return False
+    pvc_present = (
+        False
+        if (not pvc_forbidden and pvc_obj is None)
+        else bool((prom_statuses.get(volume.id) or {}).get("persistentVolumeClaims"))
+    )
+    pv_present = bool(pv_name and pv_name in found_pvs)
+    return not pvc_present and not pv_present
 
 
 async def _delete_namespaced_volume_objects(
@@ -3622,7 +3782,7 @@ async def verify_delete_volume(
             ),
         )
 
-    prom_reachable, ksm_present, prom_statuses, found_pvs = await _probe_prometheus_storage_statuses(
+    prom_reachable, ksm_present, prom_statuses, found_pvs, pv_metric_present = await _probe_prometheus_storage_statuses(
         volume.cluster_id,
         [volume],
         check_ksm_presence=True,
@@ -3633,8 +3793,10 @@ async def verify_delete_volume(
         else bool((prom_statuses.get(volume.id) or {}).get("persistentVolumeClaims"))
     )
     pv_present = bool(pv_name and pv_name in found_pvs)
+    # An unreadable PV is only "gone" when KSM actually serves PV metrics.
+    pv_absence_proven = not pv_forbidden or pv_metric_present
 
-    if prom_reachable and ksm_present and not pvc_present and not pv_present:
+    if prom_reachable and ksm_present and pv_absence_proven and not pvc_present and not pv_present:
         return await _finalize_verified_delete(
             "prometheus",
             f"Verified via Prometheus metrics that PVC/PV resources are gone and deleted '{volume.name}'.",

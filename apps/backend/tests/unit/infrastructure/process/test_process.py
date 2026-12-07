@@ -21,6 +21,16 @@ def test_kubectl_cache_dir_is_keyed_by_kubeconfig(tmp_path):
     assert dir_a == kubectl_cache_dir(str(tmp_path / "cluster-a.kubeconfig"))
 
 
+def test_kubectl_cache_dir_uses_the_configured_cache_root(tmp_path, monkeypatch):
+    configured = tmp_path / "configured-cache"
+    monkeypatch.setenv("LENS_CACHE_DIR", str(configured))
+
+    cache_dir = kubectl_cache_dir(str(tmp_path / "cluster-a.kubeconfig"))
+
+    assert cache_dir.is_relative_to(configured.resolve())
+    assert cache_dir.parent.name == "kube-cache"
+
+
 def test_with_kubectl_cache_dir_matches_kubectl_cache_dir_helper(tmp_path):
     kubeconfig = str(tmp_path / "cluster-a.kubeconfig")
     argv = _with_kubectl_cache_dir(["kubectl", "get", "pods"], {"KUBECONFIG": kubeconfig})

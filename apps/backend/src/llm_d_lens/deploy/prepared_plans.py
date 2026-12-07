@@ -309,6 +309,7 @@ async def storage_resources(context: dict) -> list[dict]:
         _satellite_pv_manifest,
         _satellite_pvc_manifest,
         get_ready_volume,
+        volume_source_unknown,
     )
 
     volume_id = (context.get("runtime") or {}).get("storageVolumeId")
@@ -320,6 +321,12 @@ async def storage_resources(context: dict) -> list[dict]:
         return []
     if volume.kind == StorageVolumeKind.DYNAMIC_PVC:
         raise ValueError("A dynamic PVC cannot be mirrored into the prepared deployment namespace")
+    if volume_source_unknown(volume):
+        raise ValueError(
+            f"storage volume {volume.id} reuses the retained claim {volume.pvc_name!r}, but its "
+            "PersistentVolume source (hostPath or NFS server/path) is unknown. Provide the source "
+            "on the adopted volume before preparing the deployment."
+        )
     return [_satellite_pv_manifest(volume, namespace=namespace), _satellite_pvc_manifest(volume, namespace=namespace)]
 
 

@@ -14,6 +14,7 @@ from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from types import SimpleNamespace
 from typing import TYPE_CHECKING, Annotated, Any
 
 import yaml
@@ -72,6 +73,8 @@ from llm_d_lens.cluster.models import (
     ExecutionCancelRequest,
     HfTokenSecretRef,
     HfTokenSecretUpdateRequest,
+    InspectLensNamespaceRequest,
+    InspectLensNamespaceResponse,
     KubeconfigReplaceResponse,
     KubernetesSummary,
     NodeMaintenanceRequest,
@@ -117,7 +120,7 @@ if TYPE_CHECKING:
 from llm_d_lens.cluster.sdk_discovery import router as planning_discovery_router
 from llm_d_lens.infrastructure.kubernetes import command_output_is_unauthorized
 from llm_d_lens.infrastructure.network.hostinfo import local_host_addresses
-from llm_d_lens.infrastructure.process import ScopedCommandRunner
+from llm_d_lens.infrastructure.process import CommandResult, ScopedCommandRunner
 from llm_d_lens.versions import stack as stack_profile
 
 router = APIRouter(prefix="/api/cluster", tags=["cluster"])
@@ -382,6 +385,15 @@ def _matching_storage_volume(plan: ProvisioningPlan, cluster_id: str):
 
     if plan.storage.kind == "none":
         return None
+    if plan.storage.adopt_existing is not None:
+        # An adopted PV may be unreadable, so there is no full spec to compare;
+        # only an existing record with the same id is reused.
+        if not plan.storage.volume_id:
+            return None
+        from llm_d_lens.storage.service import default_store  # noqa: PLC0415
+
+        existing = default_store().get(plan.storage.volume_id)
+        return existing if existing is not None and existing.cluster_id == cluster_id else None
     request = _storage_request_from_plan(plan, cluster_id)
     if request is None:
         return None
@@ -717,9 +729,22 @@ def _reject_shared_lens_namespace(
         other_identity = registry.kubeconfig_server_identity(registry.read_kubeconfig(other.id))
         if other_identity != identity:
             continue
-        raise ClusterOverviewError(
+        other_draft = bool(getattr(other, "draft", False))
+        other_created = str(getattr(other, "created_at", "") or "")
+        message = (
             f"Lens namespace '{lens_namespace}' is already used by cluster '{other.name}' ({other.id}) "
-            "on this Kubernetes API server",
+            "on this Kubernetes API server."
+        )
+        if other_draft:
+            created = other_created[:10] or "an unknown date"
+            message += (
+                f" It is an unfinished draft created on {created}; discard that draft or continue it "
+                "before reusing the namespace."
+            )
+        else:
+            message += " Delete that cluster before reusing its namespace."
+        raise ClusterOverviewError(
+            message,
             status_code=409,
             code="lens_namespace_in_use",
             title="Lens namespace already in use",
@@ -727,6 +752,9 @@ def _reject_shared_lens_namespace(
                 "lensNamespace": lens_namespace,
                 "clusterId": other.id,
                 "clusterName": other.name,
+                "draft": other_draft,
+                "createdAt": other_created or None,
+                "action": "discard-draft" if other_draft else None,
             },
         )
 
@@ -792,12 +820,17 @@ async def _fresh_component_detections(
         if fresh is not None:
             return fresh
     active = runner or scoped_runner(cluster.id)
+    try:
+        kubeconfig_namespace = registry.cluster_kubeconfig_namespace(cluster.id)
+    except Exception:  # noqa: BLE001 - the handoff namespace alone is enough evidence
+        kubeconfig_namespace = None
     results, record = await component_detection.detect_components_with_admin_record_and_record(
         active,
         state.plan,
         plan_hash=state.plan_hash,
         cluster_id=cluster.id,
         persist_record=True,
+        handoff_namespaces=(state.plan.handoff.namespace, kubeconfig_namespace),
     )
 
     def _persist(current: dict) -> dict:
@@ -1608,8 +1641,16 @@ async def _load_admin_record_operation_states(cluster: registry.Cluster, state: 
         from llm_d_lens.cluster import component_detection  # noqa: PLC0415
         from llm_d_lens.infrastructure.kubernetes import scoped_runner  # noqa: PLC0415
 
-        record = await component_detection.read_admin_verification_record(scoped_runner(cluster.id), state.plan)
-        return component_detection.read_record_operation_states(record)
+        try:
+            kubeconfig_namespace = registry.cluster_kubeconfig_namespace(cluster.id)
+        except Exception:  # noqa: BLE001 - optional fallback location
+            kubeconfig_namespace = None
+        evidence, _source = await component_detection.read_admin_evidence(
+            scoped_runner(cluster.id),
+            state.plan,
+            handoff_namespaces=(state.plan.handoff.namespace, kubeconfig_namespace),
+        )
+        return component_detection.read_record_operation_states(evidence)
     except Exception:  # noqa: BLE001 - record reuse is an optimisation
         return {}
 
@@ -1735,6 +1776,10 @@ _SATISFIED_OPERATION_STATUSES = frozenset(
     {"done-ledger", "done-marker", "satisfied-detection", "satisfied-record", "lens"}
 )
 _DONE_OPERATION_STATUSES = frozenset({"done-ledger", "done-marker", "satisfied-detection", "satisfied-record"})
+#: Non-lens operations a token-less completion may treat as already satisfied.
+#: ``done-ledger`` is deliberately absent: it means a user/admin ran the
+#: operation under an execution token, whose expiry must not be bypassed.
+_TOKENLESS_COMPLETABLE_STATUSES = frozenset({"done-marker", "satisfied-detection", "satisfied-record"})
 
 #: Operations whose effect is the same for every Lens cluster that reuses a
 #: namespace and therefore remains valid when an administrator record proves it.
@@ -1750,14 +1795,15 @@ _RECORD_SATISFIABLE_OPERATION_IDS = frozenset(
         "lws.namespace",
         "lws.crds",
         "lws.controller",
-        "hf-secret.namespace",
-        "storage.namespace",
         "images.namespace",
         "monitoring.stack",
         "monitoring.grafana",
     }
 )
-_RECORD_SATISFIABLE_PREFIXES = ("gateway.provider.", "accelerator.", "monitoring.accelerator.")
+# Aligned with component_detection.RECORD_PROVABLE_COMPONENT_*: cluster-wide and
+# namespace-stable installs qualify. Per-cluster objects (gateway manifests/authz,
+# exporter/monitor, storage, HF secret, model cache) stay live-detection only.
+_RECORD_SATISFIABLE_PREFIXES = ("gateway.provider.", "accelerator.")
 _RECORD_BLOCKED_BY_DETECTION_STATES = frozenset({"absent", "version-mismatch", "version-unknown", "unhealthy"})
 
 
@@ -1772,7 +1818,14 @@ def _record_may_satisfy(operation: Any) -> bool:
     operation_id = str(getattr(operation, "id", "") or "")
     if operation_id in _RECORD_SATISFIABLE_OPERATION_IDS:
         return True
-    return operation_id.startswith(_RECORD_SATISFIABLE_PREFIXES)
+    if operation_id.startswith(_RECORD_SATISFIABLE_PREFIXES):
+        return True
+    # The accelerator exporter install is a cluster-wide admin component, like
+    # an accelerator driver. Its monitor (``monitoring.accelerator.<p>.monitor``)
+    # is a Lens-owned ServiceMonitor and stays live-detected only.
+    if operation_id.startswith("monitoring.accelerator.") and not operation_id.endswith(".monitor"):
+        return True
+    return str(getattr(operation, "component_key", "") or "").startswith("exporter:")
 
 
 def _operation_satisfaction(
@@ -2848,6 +2901,562 @@ async def check_cluster_permissions(cluster_id: str, request: Request) -> Operat
                 "path": f"/api/cluster/clusters/{cluster.id}/permission-remediation",
             },
         }
+    )
+
+
+async def _inspect_kubectl_json(runner: Any, argv: Sequence[str], *, input_text: str | None = None) -> Any:
+    """Best-effort ``kubectl ... -o json``; ``None`` when unreadable."""
+    try:
+        result = await runner.run(list(argv), input=input_text, timeout=30)
+    except Exception:  # noqa: BLE001 - inspection degrades to "unknown"
+        return None
+    if not isinstance(result, CommandResult) or result.returncode != 0:
+        return None
+    try:
+        return json.loads(result.stdout or "{}")
+    except (TypeError, ValueError):
+        return None
+
+
+def _inspect_provider_for_class(class_name: str | None, controller_name: str | None) -> str | None:
+    from llm_d_lens.model_service.gateway_providers import PROVIDER_SPECS  # noqa: PLC0415
+
+    if controller_name:
+        for provider, spec in PROVIDER_SPECS.items():
+            if spec.controller_name == controller_name:
+                return provider
+    if class_name:
+        for provider, spec in PROVIDER_SPECS.items():
+            if spec.gateway_class == class_name or provider == class_name:
+                return provider
+    return None
+
+
+def _inspect_condition_healthy(item: Mapping[str, Any]) -> bool:
+    conditions = ((item.get("status") or {}).get("conditions") or []) if isinstance(item, Mapping) else []
+    seen = {
+        str((condition or {}).get("type") or ""): str((condition or {}).get("status") or "")
+        for condition in conditions
+        if isinstance(condition, Mapping)
+    }
+    if "Programmed" in seen:
+        return seen.get("Programmed") == "True"
+    return bool(((item.get("status") or {}).get("addresses")) or seen.get("Accepted") == "True")
+
+
+async def _inspect_gateway(runner: Any, namespace: str) -> dict[str, Any] | None:
+    payload = await _inspect_kubectl_json(
+        runner, ["kubectl", "get", "gateways.gateway.networking.k8s.io", "-n", namespace, "-o", "json"]
+    )
+    items = payload.get("items") if isinstance(payload, Mapping) else None
+    if not isinstance(items, list) or not items:
+        return None
+    chosen = next(
+        (
+            item
+            for item in items
+            if isinstance(item, Mapping)
+            and any(
+                token in str((item.get("metadata") or {}).get("name") or "") for token in ("lens", "inference-gateway")
+            )
+        ),
+        items[0],
+    )
+    if not isinstance(chosen, Mapping):
+        return None
+    metadata = chosen.get("metadata") or {}
+    spec = chosen.get("spec") or {}
+    class_name = str(spec.get("gatewayClassName") or "") or None
+    controller_name = None
+    if class_name:
+        gateway_class = await _inspect_kubectl_json(
+            runner, ["kubectl", "get", "gatewayclass", class_name, "-o", "json"]
+        )
+        if isinstance(gateway_class, Mapping):
+            controller_name = str((gateway_class.get("spec") or {}).get("controllerName") or "") or None
+    provider = _inspect_provider_for_class(class_name, controller_name)
+    return {
+        "name": str(metadata.get("name") or ""),
+        "namespace": str(metadata.get("namespace") or namespace),
+        "gatewayClassName": class_name,
+        "provider": provider,
+        "healthy": _inspect_condition_healthy(chosen),
+        "hostname": str((spec.get("addresses") or [{}])[0].get("value") or "") if spec.get("addresses") else None,
+    }
+
+
+async def _inspect_object_presence(runner: Any, argv: Sequence[str]) -> bool | None:
+    """Tri-state existence of one namespaced object.
+
+    ``True`` when the object is readable, ``False`` only when the API server
+    confirms NotFound, and ``None`` when the kubeconfig cannot read it (403 or
+    another error). Folding 403 into "absent" would silently disable a
+    component that may be installed.
+    """
+    from llm_d_lens.infrastructure.kubernetes import command_result_is_object_not_found  # noqa: PLC0415
+
+    try:
+        result = await runner.run(list(argv), timeout=30)
+    except Exception:  # noqa: BLE001 - inspection degrades to "unverifiable"
+        return None
+    if not isinstance(result, CommandResult):
+        return None
+    if result.returncode == 0:
+        try:
+            payload = json.loads(result.stdout or "{}")
+        except (TypeError, ValueError):
+            return None
+        return isinstance(payload, Mapping)
+    if command_result_is_object_not_found(result):
+        return False
+    return None
+
+
+async def _inspect_authz_present(runner: Any, namespace: str) -> bool | None:
+    """Whether the namespace already carries Lens's Gateway ext_authz Service.
+
+    A reused namespace whose Gateway was configured with ``lens-authz`` must
+    keep the same authz setting; one without it must not silently inherit the
+    cluster default and add administrator work. Unreadable is tri-state.
+    """
+    from llm_d_lens.model_service.gateway_providers import AUTHZ_SERVICE_NAME  # noqa: PLC0415
+
+    return await _inspect_object_presence(
+        runner,
+        ["kubectl", "get", "service", AUTHZ_SERVICE_NAME, "-n", namespace, "-o", "json"],
+    )
+
+
+async def _inspect_image_prepull(runner: Any, namespace: str) -> bool | None:
+    """Whether the namespace already runs Lens's image pre-pull DaemonSet."""
+    from llm_d_lens.cluster.images import IMAGES_NAME  # noqa: PLC0415
+
+    return await _inspect_object_presence(
+        runner,
+        ["kubectl", "get", "daemonset", IMAGES_NAME, "-n", namespace, "-o", "json"],
+    )
+
+
+def _inspect_presence_from_record(
+    components: Mapping[str, Mapping[str, Any]],
+    key: str,
+    *,
+    admin_record: bool,
+) -> bool | None:
+    """Fallback presence from the administrator verification record only.
+
+    A legacy handoff marker is writable by the edit identity, so it is never
+    allowed to claim a component exists. The record's ``absent`` state is
+    positive evidence the component is not installed.
+    """
+    if not admin_record:
+        return None
+    entry = components.get(key)
+    if not isinstance(entry, Mapping):
+        return None
+    state = str(entry.get("state") or "")
+    if state in {"running", "skipped-existing", "installed"}:
+        return True
+    if state == "absent":
+        return False
+    return None
+
+
+async def _inspect_storage(runner: Any, namespace: str) -> list[dict[str, Any]]:
+    payload = await _inspect_kubectl_json(
+        runner,
+        ["kubectl", "get", "persistentvolumeclaims", "-n", namespace, "-l", "prism.ai/storage-volume-id", "-o", "json"],
+    )
+    items = payload.get("items") if isinstance(payload, Mapping) else None
+    if not isinstance(items, list):
+        return []
+    candidates: list[dict[str, Any]] = []
+    for item in items:
+        if not isinstance(item, Mapping):
+            continue
+        metadata = item.get("metadata") or {}
+        spec = item.get("spec") or {}
+        pvc_name = str(metadata.get("name") or "")
+        if not pvc_name:
+            continue
+        pv_name = str(spec.get("volumeName") or "") or None
+        capacity = ((item.get("status") or {}).get("capacity") or {}).get("storage") or (
+            (spec.get("resources") or {}).get("requests") or {}
+        ).get("storage")
+        access_modes = spec.get("accessModes") or []
+        kind = None
+        host_path = None
+        nfs_server = None
+        nfs_path = None
+        pv_info = (
+            await _inspect_kubectl_json(runner, ["kubectl", "get", "pv", pv_name, "-o", "json"]) if pv_name else None
+        )
+        if isinstance(pv_info, Mapping):
+            pv_spec = pv_info.get("spec") or {}
+            if "hostPath" in pv_spec:
+                kind = "local-disk"
+                host_path = str((pv_spec.get("hostPath") or {}).get("path") or "") or None
+            elif "nfs" in pv_spec:
+                kind = "nfs"
+                nfs_server = str((pv_spec.get("nfs") or {}).get("server") or "") or None
+                nfs_path = str((pv_spec.get("nfs") or {}).get("path") or "") or None
+            capacity = capacity or ((pv_spec.get("capacity") or {}).get("storage"))
+            access_modes = pv_spec.get("accessModes") or access_modes
+        source = "live"
+        if not kind:
+            # The PV is cluster-scoped and often unreadable to an edit identity.
+            # A retained Lens storage record may still hold the source.
+            from llm_d_lens.storage.service import default_store  # noqa: PLC0415
+
+            try:
+                for stored in default_store().list():
+                    if stored.pv_name != pv_name and stored.pvc_name != pvc_name:
+                        continue
+                    if stored.local_disk is not None and stored.local_disk.host_path:
+                        kind, host_path = "local-disk", stored.local_disk.host_path
+                    elif stored.nfs is not None:
+                        kind, nfs_server, nfs_path = "nfs", stored.nfs.server, stored.nfs.path
+                    if kind:
+                        source = "storage-record"
+                        break
+            except Exception:  # noqa: BLE001 - the record store is optional evidence
+                source = "unknown"
+        candidates.append(
+            {
+                "pvcName": pvc_name,
+                "pvName": pv_name,
+                "ownerId": str((metadata.get("labels") or {}).get("prism.ai/storage-volume-id") or "") or None,
+                "capacity": capacity,
+                "accessMode": (access_modes or [None])[0],
+                "kind": kind,
+                "hostPath": host_path,
+                "nfsServer": nfs_server,
+                "nfsPath": nfs_path,
+                "createdAt": metadata.get("creationTimestamp"),
+                "source": source if kind else "unknown",
+            }
+        )
+    candidates.sort(key=lambda entry: str(entry.get("createdAt") or ""), reverse=True)
+    return candidates
+
+
+async def _inspect_secret_names_from_rules(runner: Any, namespace: str) -> list[str]:
+    """Resource names granted on ``secrets`` by the namespace SelfSubjectRulesReview."""
+    review = {
+        "apiVersion": "authorization.k8s.io/v1",
+        "kind": "SelfSubjectRulesReview",
+        "spec": {"namespace": namespace},
+    }
+    # Client-side validation lists cluster CRDs, which an edit identity usually
+    # cannot read; the review object itself is still created and returned.
+    payload = await _inspect_kubectl_json(
+        runner,
+        ["kubectl", "create", "--validate=false", "-f", "-", "-o", "json"],
+        input_text=json.dumps(review),
+    )
+    rules = ((payload or {}).get("status") or {}).get("resourceRules") if isinstance(payload, Mapping) else None
+    names: list[str] = []
+    for rule in rules or []:
+        if not isinstance(rule, Mapping):
+            continue
+        resources = rule.get("resources") or []
+        verbs = rule.get("verbs") or []
+        if "secrets" in resources and "get" in verbs:
+            names.extend(str(name) for name in (rule.get("resourceNames") or []) if name)
+    return sorted(set(names))
+
+
+async def _inspect_hf_secret(runner: Any, namespace: str, cluster_id: str) -> dict[str, Any] | None:
+    """A readable namespace Secret containing ``HF_TOKEN`` (names only, never values)."""
+    candidates: list[str] = ["lens-hf-token"]
+    listing = await _inspect_kubectl_json(runner, ["kubectl", "get", "secrets", "-n", namespace, "-o", "json"])
+    items = listing.get("items") if isinstance(listing, Mapping) else None
+    for item in items or []:
+        name = str(((item or {}).get("metadata") or {}).get("name") or "") if isinstance(item, Mapping) else ""
+        if name:
+            candidates.append(name)
+    candidates.extend(await _inspect_secret_names_from_rules(runner, namespace))
+    candidates.append(f"hf-token-{cluster_id}")
+    seen: set[str] = set()
+    readable: list[str] = []
+    for name in candidates:
+        if not name or name in seen:
+            continue
+        seen.add(name)
+        secret = await _inspect_kubectl_json(runner, ["kubectl", "get", "secret", name, "-n", namespace, "-o", "json"])
+        if not isinstance(secret, Mapping):
+            continue
+        data = secret.get("data") or {}
+        if isinstance(data, Mapping) and "HF_TOKEN" in data:
+            readable.append(name)
+    if not readable:
+        return None
+    preferred = "lens-hf-token" if "lens-hf-token" in readable else readable[0]
+    return {"name": preferred, "namespace": namespace, "candidates": readable}
+
+
+def _inspect_synthetic_plan(
+    *,
+    cluster_id: str,
+    namespace: str,
+    gateway: dict[str, Any] | None,
+    components: Mapping[str, Mapping[str, Any]],
+    storage: dict[str, Any] | None,
+    hf_secret: dict[str, Any] | None,
+    handoff_namespace: str | None,
+    authz_present: bool | None,
+    authz_host: str | None,
+    image_prepull: bool | None,
+) -> tuple[ProvisioningPlan, dict[str, Any]]:
+    from llm_d_lens.cluster.plan import normalize_plan  # noqa: PLC0415
+
+    provider = str((gateway or {}).get("provider") or "istio")
+    gateway_name = str((gateway or {}).get("name") or "lens-inference-gateway")
+    accelerators: list[dict[str, Any]] = []
+    seen: set[tuple[str, str]] = set()
+    for key in components:
+        if not key.startswith("accelerator:"):
+            continue
+        parts = key.split(":")
+        if len(parts) != 3:
+            continue
+        _, vendor, mode = parts
+        if not vendor or not mode or (vendor, mode) in seen:
+            continue
+        seen.add((vendor, mode))
+        accelerators.append({"vendor": vendor, "mode": mode})
+    monitoring_ns = str((components.get("monitoring") or {}).get("namespace") or "monitoring")
+    grafana_ns = str((components.get("monitoring.grafana") or {}).get("namespace") or monitoring_ns)
+    lws_enabled = "lws" in components or "lws.crds" in components
+    storage_raw: dict[str, Any]
+    if storage is not None:
+        storage_raw = {
+            "kind": storage.get("kind") or "local-disk",
+            "namespaceMode": "existing",
+            "capacity": storage.get("capacity") or "100Gi",
+            "accessMode": storage.get("accessMode") or "ReadWriteMany",
+            "readOnly": False,
+            "purposes": ["model-cache"],
+            "hostPath": storage.get("hostPath"),
+            "nfsServer": storage.get("nfsServer"),
+            "nfsPath": storage.get("nfsPath"),
+            "adoptExisting": {
+                "pvcName": storage.get("pvcName"),
+                "pvName": storage.get("pvName"),
+                "ownerId": storage.get("ownerId"),
+                "capacity": storage.get("capacity") or "100Gi",
+                "accessMode": storage.get("accessMode") or "ReadWriteMany",
+            },
+        }
+    else:
+        storage_raw = {"kind": "none"}
+    hf_raw = (
+        {
+            "tokenSource": f"existing-secret:{hf_secret['name']}",
+            "secretName": hf_secret["name"],
+            "secretNamespace": namespace,
+            "secretNamespaceMode": "existing",
+        }
+        if hf_secret
+        else {"tokenSource": "create-secret", "secretNamespace": namespace}
+    )
+    plan = normalize_plan(
+        {
+            "lensNamespace": namespace,
+            "gateway": {
+                "provider": provider,
+                "namespace": namespace,
+                "namespaceMode": "existing",
+                "name": gateway_name,
+                # Only a namespace that already has the ext_authz Service keeps
+                # an authz host; otherwise the reuse plan must not reintroduce
+                # the administrator-only ext_authz install.
+                **({"authzHost": authz_host} if authz_present is True and authz_host else {}),
+            },
+            "accelerators": accelerators,
+            "storage": storage_raw,
+            "hfTokenSecret": hf_raw,
+            "modelCache": {"enabled": False},
+            "stack": {
+                "lwsEnabled": lws_enabled,
+                "crdsEnabled": True,
+                # Unverifiable (None) is not evidence of absence; the probe
+                # plan only enables detection when presence is proven.
+                "imagePrepullEnabled": image_prepull is True,
+            },
+            "runtime": {"inotifyEnabled": True},
+            "handoff": {"namespace": handoff_namespace or namespace},
+            "monitoring": {
+                "enabled": True,
+                "mode": "existing",
+                "namespace": monitoring_ns,
+                "grafanaNamespace": grafana_ns,
+                # Keep exporter management enabled: the Prometheus-derived
+                # accelerator inventory depends on the exporter metrics being
+                # scraped, and a complete namespace's exporter is record-provable.
+                "installAcceleratorExporters": True,
+            },
+        },
+        cluster_id=cluster_id,
+    )
+    suggestions = {
+        "gateway": {
+            "provider": provider,
+            "name": gateway_name,
+            "namespace": namespace,
+            # Explicit for the wizard: absent authz means the reuse plan must
+            # clear any cluster-default authz host; present authz keeps one so
+            # live detection can skip the already-installed resources.
+            # ``None`` means unverifiable; the wizard keeps the user's/default
+            # choice instead of silently disabling (or enabling) the authz.
+            "authzPresent": authz_present,
+            **({"authzHost": authz_host} if authz_present is True and authz_host else {}),
+        },
+        "accelerators": accelerators,
+        "monitoring": {
+            "mode": "existing",
+            "namespace": monitoring_ns,
+            "grafanaNamespace": grafana_ns,
+        },
+        "installAcceleratorExporters": True,
+        # Mirror the namespace: true/false are proven, ``None`` is unverifiable
+        # and leaves the wizard's current pre-pull choice alone.
+        "imagePrepullEnabled": image_prepull,
+        "lwsEnabled": lws_enabled,
+        "crdsEnabled": True,
+    }
+    if hf_secret:
+        suggestions["hfTokenSecret"] = hf_raw
+    if storage is not None:
+        suggestions["storage"] = {"adoptExisting": storage_raw["adoptExisting"]}
+    return plan, suggestions
+
+
+@router.post(
+    "/clusters/{cluster_id}/inspect-lens-namespace",
+    response_model=InspectLensNamespaceResponse,
+    summary="Inspect a Lens namespace before reusing it.",
+    description=(
+        "Discover what an existing Lens namespace already contains (shared Gateway, retained storage, "
+        "HF token Secret, monitoring, accelerators and administrator evidence) so the wizard can reuse "
+        "it without reinstalling or changing administrator-owned objects. Read-only and plan-agnostic."
+    ),
+    operation_id="inspect_lens_namespace",
+)
+async def inspect_lens_namespace(
+    cluster_id: str,
+    payload: InspectLensNamespaceRequest,
+    request: Request,
+) -> InspectLensNamespaceResponse:
+    """Read-only discovery for a namespace the operator wants to reuse."""
+    cluster = registry.require_cluster(cluster_id)
+    require_cluster_or_owner_access(current_principal(request), cluster.id, cluster.owner_user_id)
+    namespace = _validated_dns1123_namespace(payload.lens_namespace)
+    if not namespace:
+        raise ClusterOverviewError(
+            "lensNamespace must be a valid DNS-1123 label",
+            status_code=422,
+            code="invalid_lens_namespace",
+            title="Invalid Lens namespace",
+        )
+    from llm_d_lens.cluster import component_detection  # noqa: PLC0415
+    from llm_d_lens.infrastructure.kubernetes import scoped_runner  # noqa: PLC0415
+
+    runner = scoped_runner(cluster.id)
+    try:
+        kubeconfig_namespace = registry.cluster_kubeconfig_namespace(cluster.id)
+    except Exception:  # noqa: BLE001 - optional marker location
+        kubeconfig_namespace = None
+    warnings: list[str] = []
+    namespace_payload = await _inspect_kubectl_json(runner, ["kubectl", "get", "namespace", namespace, "-o", "json"])
+    exists = isinstance(namespace_payload, Mapping)
+    if not exists:
+        listing = await _inspect_kubectl_json(
+            runner, ["kubectl", "get", "serviceaccount", "default", "-n", namespace, "-o", "json"]
+        )
+        exists = isinstance(listing, Mapping)
+    gateway = await _inspect_gateway(runner, namespace) if exists else None
+    if gateway is not None and not gateway.get("provider"):
+        warnings.append("The shared Gateway provider could not be determined; pick it manually.")
+    authz_live = await _inspect_authz_present(runner, namespace) if exists else False
+    image_prepull_live = await _inspect_image_prepull(runner, namespace) if exists else False
+    authz_host = _default_lens_host()
+    storage_candidates = await _inspect_storage(runner, namespace) if exists else []
+    storage = storage_candidates[0] if storage_candidates else None
+    if storage is not None and not storage.get("kind"):
+        warnings.append("The retained PersistentVolume is not readable; its source kind stays unknown.")
+    hf_secret = await _inspect_hf_secret(runner, namespace, cluster.id) if exists else None
+    evidence, evidence_source = await component_detection.read_admin_evidence(
+        runner,
+        SimpleNamespace(lens_namespace=namespace),
+        handoff_namespaces=(kubeconfig_namespace, namespace),
+    )
+    verified_at = str((evidence or {}).get("completedAt") or (evidence or {}).get("verifiedAt") or "") or None
+    # Build the probe plan from the evidence-derived accelerators/monitoring so
+    # live detection covers the components a legacy namespace may contain.
+    evidence_components = component_detection.read_marker_components(evidence or {}) if evidence else {}
+    admin_record = evidence_source == component_detection.ADMIN_VERIFICATION_SOURCE
+    # Live reads are authoritative. Only the administrator verification record
+    # (never the edit-writable legacy marker) may fill an unreadable answer.
+    authz_present = authz_live
+    if exists and authz_present is None:
+        authz_present = _inspect_presence_from_record(evidence_components, "gateway.authz", admin_record=admin_record)
+    image_prepull = image_prepull_live
+    if exists and image_prepull is None:
+        image_prepull = _inspect_presence_from_record(evidence_components, "images.prepull", admin_record=admin_record)
+    if exists and authz_present is None:
+        warnings.append(
+            "The kubeconfig cannot verify whether Gateway ext_authz is installed; "
+            "the current Lens address choice is kept."
+        )
+    if exists and image_prepull is None:
+        warnings.append(
+            "The kubeconfig cannot verify whether the image pre-pull DaemonSet exists; "
+            "the current pre-pull choice is kept."
+        )
+    plan, suggestions = _inspect_synthetic_plan(
+        cluster_id=cluster.id,
+        namespace=namespace,
+        gateway=gateway,
+        components=evidence_components,
+        storage=storage,
+        hf_secret=hf_secret,
+        handoff_namespace=kubeconfig_namespace,
+        authz_present=authz_present,
+        authz_host=authz_host,
+        image_prepull=image_prepull,
+    )
+    results, _used = await component_detection.detect_components_with_admin_record_and_record(
+        runner,
+        plan,
+        cluster_id=cluster.id,
+        persist_record=False,
+        handoff_namespaces=(kubeconfig_namespace, namespace),
+    )
+    components: list[dict[str, Any]] = []
+    for _key, result in results.items():
+        entry = result.to_dict()
+        metadata = result.metadata or {}
+        if result.state == component_detection.COMPONENT_STATE_UNKNOWN:
+            entry["source"] = "unknown"
+        else:
+            entry["source"] = str(metadata.get("source") or component_detection.LIVE_SOURCE)
+        entry["verifiedAt"] = metadata.get("verifiedAt")
+        components.append(entry)
+    return InspectLensNamespaceResponse(
+        lensNamespace=namespace,
+        exists=exists,
+        gateway=gateway,
+        accelerators=suggestions.get("accelerators", []),
+        monitoring=suggestions.get("monitoring"),
+        hfSecret=hf_secret,
+        storage=storage,
+        storageCandidates=storage_candidates,
+        components=components,
+        suggestions=suggestions,
+        evidenceSource=evidence_source,
+        verifiedAt=verified_at,
+        warnings=warnings,
     )
 
 
@@ -4028,7 +4637,8 @@ async def complete_cluster_execution(
         )
     try:
         state = guard_module.require_plan(cluster.id, plan_hash)
-        guard_module.require_execution_token(cluster.id, execution_token)
+        if execution_token:
+            guard_module.require_execution_token(cluster.id, execution_token)
     except guard_module.GuardError as error:
         raise _guard_problem(error) from error
 
@@ -4053,9 +4663,93 @@ async def complete_cluster_execution(
             title="Operation catalog is invalid",
         ) from error
 
-    if request.headers.get(_ASYNC_COMPLETION_HEADER) == "1":
-        return _start_async_completion(background_tasks, cluster, state, operations, execution_token)
-    return await _complete_execution_run(cluster, state, operations, execution_token)
+    self_acquired_token: str | None = None
+    if not execution_token:
+        # A fully reusable plan has no admin/user operation that could have
+        # issued a token. Prove that with fresh detection plus the same
+        # satisfaction function completion uses (ledger, marker, admin record);
+        # only genuinely reusable plans may take the single-run lock itself.
+        try:
+            component_states = await _plan_component_states(cluster, state, force=True)
+        except Exception as error:  # noqa: BLE001 - unknown detection cannot prove reuse
+            logger.warning("Component detection before token-less completion failed for %s: %s", cluster.id, error)
+            component_states = {}
+        marker = await _read_handoff_marker(cluster, state)
+        recorded = _execution().operations(cluster.id) or {}
+        # A prior completion writes ``satisfied_detection`` for ops it proved
+        # without running them; exclude that from the ledger so this check
+        # re-derives the evidence instead of treating it as a token run.
+        gate_ledger = {
+            operation_id: state for operation_id, state in recorded.items() if state != SATISFIED_DETECTION_STATUS
+        }
+        statuses = _operation_satisfaction(
+            operations,
+            states=component_states,
+            ledger=gate_ledger,
+            marker=marker,
+            report=None,
+            trust_marker=True,
+            record_states=await _load_admin_record_operation_states(cluster, state),
+        )
+        for operation in operations:
+            if operation.executor == "lens":
+                continue
+            # ``user_done``/``admin_done`` is a run under an execution token;
+            # an expired or lost token must not bypass the lock by calling
+            # completion without it. Other ops must be proven reusable by fresh
+            # detection, the marker or the administrator record.
+            if recorded.get(operation.id) in {"user_done", "admin_done"}:
+                raise _guard_problem(
+                    guard_module.GuardError(
+                        409,
+                        "execution_token_invalid",
+                        "The execution token is missing, expired or no longer owns the run",
+                    )
+                )
+            if statuses.get(operation.id) not in _TOKENLESS_COMPLETABLE_STATUSES:
+                raise _guard_problem(
+                    guard_module.GuardError(
+                        409,
+                        "execution_token_invalid",
+                        "The execution token is missing, expired or no longer owns the run",
+                    )
+                )
+        execution_module = _execution()
+        try:
+            execution_token = execution_module.acquire(cluster.id)
+            self_acquired_token = execution_token
+        except execution_module.ExecutionInProgress as error:
+            # Only an async caller attaches to the running progress record; a
+            # synchronous caller is rejected.
+            if request.headers.get(_ASYNC_COMPLETION_HEADER) == "1":
+                existing = _completion_progress_snapshot(cluster.id)
+                if existing is not None and existing.get("status") == "running":
+                    return JSONResponse(status_code=202, content=existing)
+            raise ClusterOverviewError(
+                str(error),
+                status_code=409,
+                code="execution_in_progress",
+                title="Execution in progress",
+            ) from error
+
+    try:
+        if request.headers.get(_ASYNC_COMPLETION_HEADER) == "1":
+            return _start_async_completion(
+                background_tasks,
+                cluster,
+                state,
+                operations,
+                execution_token,
+                replace_stale=bool(self_acquired_token),
+                release_on_failure=bool(self_acquired_token),
+            )
+        return await _complete_execution_run(cluster, state, operations, execution_token)
+    except Exception:
+        # A self-acquired synchronous run that fails before finalizing must not
+        # leave the draft locked for the stale-timeout window.
+        if self_acquired_token:
+            _execution().release(cluster.id, self_acquired_token)
+        raise
 
 
 def _start_async_completion(
@@ -4064,11 +4758,21 @@ def _start_async_completion(
     state: Any,
     operations: Sequence[Any],
     execution_token: str | None,
+    *,
+    replace_stale: bool = False,
+    release_on_failure: bool = False,
 ) -> JSONResponse:
-    """Start completion in the background and return the initial progress record."""
+    """Start completion in the background and return the initial progress record.
+
+    ``replace_stale`` is set when this request just acquired the run lock
+    itself, so a leftover "running" progress record belongs to a stale run and
+    must not be attached to. ``release_on_failure`` releases that self-acquired
+    lock when the background run fails, because the client never received its
+    token and must be able to retry immediately.
+    """
 
     existing = _completion_progress_snapshot(cluster.id)
-    if existing is not None and existing.get("status") == "running":
+    if not replace_stale and existing is not None and existing.get("status") == "running":
         return JSONResponse(status_code=202, content=existing)
     _ensure_cluster_idle(cluster.id)
     _busy_clusters.add(cluster.id)
@@ -4089,7 +4793,14 @@ def _start_async_completion(
         operations=initial_operations,
         error=None,
     )
-    background_tasks.add_task(_run_background_completion, cluster, state, operations, execution_token)
+    background_tasks.add_task(
+        _run_background_completion,
+        cluster,
+        state,
+        operations,
+        execution_token,
+        release_on_failure,
+    )
     return JSONResponse(status_code=202, content=record)
 
 
@@ -4098,15 +4809,19 @@ async def _run_background_completion(
     state: Any,
     operations: Sequence[Any],
     execution_token: str | None,
+    release_on_failure: bool = False,
 ) -> None:
     """Run async completion and publish its terminal state to the progress record."""
 
+    failed = False
     try:
         async with _execution_heartbeat(cluster.id, execution_token):
             await _complete_execution_run(cluster, state, operations, execution_token, progress=True)
     except ClusterOverviewError as error:
+        failed = True
         _completion_progress_update(cluster.id, status="failed", error=error.problem())
     except Exception as error:  # noqa: BLE001 - the polled record must carry every failure
+        failed = True
         from llm_d_lens.cluster import guard as guard_module  # noqa: PLC0415
 
         if isinstance(error, guard_module.GuardError):
@@ -4128,6 +4843,8 @@ async def _run_background_completion(
             error=None,
         )
     finally:
+        if failed and release_on_failure and execution_token:
+            _execution().release(cluster.id, execution_token)
         _busy_clusters.discard(cluster.id)
 
 
@@ -5142,23 +5859,37 @@ async def delete_cluster(
             ),
         ),
     ] = False,
+    discard: Annotated[
+        bool,
+        Query(
+            alias="discard",
+            description=(
+                "Draft-cancel path: run the direct per-cluster cleanup, then always remove the draft record. "
+                "Administrator-only leftovers are returned instead of blocking with 409 so the draft stops "
+                "holding its Lens namespace."
+            ),
+        ),
+    ] = False,
 ) -> Response:
     cluster = registry.require_cluster(cluster_id)
     principal = current_principal(request)
     _require_cluster_delete_access(principal, cluster)
     try:
-        await service.delete_cluster(
+        result = await service.delete_cluster(
             cluster_id,
             confirm_admin_cleanup=confirm_admin_cleanup,
             clean_deployments=clean_deployments,
             delete_lens_namespace=delete_lens_namespace,
             delete_crds=delete_crds,
+            discard=discard,
             actor_user_id=principal.user_id if principal is not None and principal.user_id != "system" else None,
             actor_username=principal.username if principal is not None else "",
         )
     except ClusterOverviewError:
         raise
     _invalidate_cluster_monitoring_caches(cluster_id)
+    if discard and isinstance(result, Mapping):
+        return JSONResponse(status_code=200, content=result)
     return Response(status_code=204)
 
 

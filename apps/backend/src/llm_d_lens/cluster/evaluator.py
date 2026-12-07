@@ -1506,7 +1506,6 @@ async def _read_marker(
     from .component_detection import (  # noqa: PLC0415
         merge_created_crds,
         merge_handoff_plan_hash,
-        merge_namespace_ownership,
         read_marker_components,
         read_marker_created_crds,
         read_marker_namespaces,
@@ -1570,8 +1569,10 @@ async def _read_marker(
                     authoritative[key] = merged
                 updated = dict(stored)
                 updated["authoritative"] = authoritative
-                updated = merge_created_crds(updated, created_crds)
-                return merge_namespace_ownership(updated, namespaces)
+                # Namespace creation proof is never persisted from a legacy
+                # marker: the edit identity can write it. Only the
+                # lens-admin-verification record may prove createdByLens.
+                return merge_created_crds(updated, created_crds)
 
             dao.mutate_component_detections(cluster_id, _persist)
         except Exception:  # noqa: BLE001 - caching marker results must not fail the status read

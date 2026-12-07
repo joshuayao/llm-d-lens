@@ -223,6 +223,33 @@ def test_standard_kubernetes_service_run_keeps_the_requested_name_in_run_provena
     assert captured["request"].runtime_binding.placement == {"replicas": "balanced"}
 
 
+def test_standard_run_carries_the_namespace_claim_id_for_pool_ownership(monkeypatch, standard_cluster_hardware):
+    captured = {}
+
+    async def start_run(request, **_kwargs):
+        captured["request"] = request
+        return request
+
+    monkeypatch.setattr(router.deployment_run_manager, "start_run", start_run)
+    request = StandardKubernetesServiceRequest(
+        model="Qwen/Qwen3-0.6B",
+        deployment_name="qwen3-standard",
+        cluster_session_id="a" * 36,
+        namespace_claim_id="claim-123",
+        replicas=1,
+        tensor_parallel_size=1,
+        storage_volume_id="storage-model-cache",
+    )
+
+    asyncio.run(router.create_standard_kubernetes_service_run(request))
+
+    assert captured["request"].provenance["namespace_claim_id"] == "claim-123"
+
+    request.namespace_claim_id = None
+    asyncio.run(router.create_standard_kubernetes_service_run(request))
+    assert "namespace_claim_id" not in captured["request"].provenance
+
+
 def test_standard_run_uses_ready_cache_revision(monkeypatch, standard_cluster_hardware):
     from llm_d_lens.model_cache import service as model_cache_service
     from llm_d_lens.storage import service as storage_service

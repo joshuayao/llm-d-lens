@@ -57,8 +57,9 @@ kubeconfig 自身命名空间；也不能使用保留的 `lens-deploy-` 池前�
 中，不可变后步骤 1 字段会被禁用并显示说明；后续步骤以只读方式展示命名空间，但 HF
 token 步骤在引用已有外部 Secret 时会显示该 Secret 的显式命名空间。
 同一 Kubernetes API 服务器上的两个存活集群不能共享 Lens 命名空间：Lens 返回
-`409 lens_namespace_in_use` 并指出另一个集群。删除该集群后命名空间可重新使用；不同
-API 服务器可以使用相同名称。
+`409 lens_namespace_in_use` 并指出另一个集群、其 `createdAt`，若对方是未完成 draft
+还包含 `action: "discard-draft"`；向导会提供 **Discard that draft**。删除该集群后
+命名空间可重新使用；不同 API 服务器可以使用相同名称。
 
 部署不会自行创建命名空间。配置部署时，Lens 会从集群的部署命名空间池
 （`lens-deploy-01` … `lens-deploy-NN`）中锁定一个命名空间；参见
@@ -68,6 +69,14 @@ API 服务器可以使用相同名称。
 
 9 步创建集群向导只保存 provisioning plan，不会在目标集群安装任何内容。
 **Review** 是纯净的计划预览（包含监控配置摘要），不包含权限检查。
+
+在 **Basic Info** 之后，Lens 会先检查所选 Lens 命名空间，再询问计划的其余部分。只有
+已证明的值才会预填：Gateway、加速器、监控/Grafana、已有 HF Secret（仅名称和命名空间，
+绝不含值）、保留存储以及 authz/预拉取选择。每个组件会说明来自实时检测、管理员验证、
+较早的管理员交接，还是未知。后续复用的步骤显示为紧凑的 **Reused from** `<namespace>`
+卡片并提供 **Change**，Stack 行显示 **Reused (verified by administrator on …)** 或
+**Reused (earlier admin handoff on …)**。保留的存储卷会作为 adopted volume 提供；只有
+保留 PV 的源无法读取时 Lens 才询问 hostPath/NFS，并记录是否由你提供。
 
 在 **llm-d stack** 步骤中，你可以按需使用自定义 OCI 容器镜像引用（需包含 `:tag` 或 `@sha256:` 摘要）覆盖 **vLLM image**（`vllmImage`）。留空时，默认镜像来自所选硬件配置文件（`runtime_image`）。镜像预拉取（包括直接管理员执行与编排平台管理员脚本）以及模型部署都会使用该集群镜像，其中单次部署的显式覆盖优先级最高，其次是集群 `vllmImage`，最后是硬件配置文件默认值。
 
@@ -111,7 +120,8 @@ API 服务器可以使用相同名称。
   Grafana sidecar 能证明只监听其他命名空间；此时 Lens 只写入自己命名的 dashboard
   ConfigMap。对于加速器指标，Lens 确保复用的 Prometheus 抓取 Lens 拥有的
   `lens-<provider>-exporter-monitor` ServiceMonitor（共享监控命名空间中带 `-<sha8>`），并带有 Prometheus
-  选择器标签和 profile 的节点 relabeling。要让 Lens 直接检测复用的 Prometheus，
+  选择器标签和 profile 的节点 relabeling。它还会移除同 provider 的旧 Lens 标签按集群
+  monitor。要让 Lens 直接检测复用的 Prometheus，
   身份需要在其命名空间中具有 `monitoring.coreos.com` `prometheuses` get/list；
   Kubernetes 内置 `edit` 不包含该权限。
 
@@ -217,7 +227,9 @@ user-done、administrator-done 或 Lens-done，并在一步中 finalize 集群�
 离开 draft 状态。如果 Lens operation 失败——包括 **403** 权限拒绝（同时会刷新
 权限检查）——execution token 会保留，便于你修复权限并重试 Complete。Completion
 可以在后台运行，向导会显示每个 Lens 步骤的进度；dashboard 应用失败会作为警告显示，
-不会使整个 completion 失败。
+不会使整个 completion 失败。完全可复用的计划（每个非 Lens operation 已由检测、管理员
+记录或 marker 满足）可以在没有 execution token 时完成；Lens 会用实时检测验证并自行获取
+运行锁。
 
 ### 从 M5 之前的 step 流程升级
 
@@ -364,6 +376,12 @@ Secret、Job、镜像预拉取、池和监控验证/dashboard 等按集群 opera
 分类由实际权限决定：权限充足时产生 0 个管理员 operation；使用同一身份重新注册到保留的
 命名空间且检测组件匹配时也无需管理员。缺少授权时只生成必要的合成 operation
 （`lens-namespace.rbac`、`monitoring.rbac` 等）。
+
+## 丢弃 draft
+
+向导可以丢弃未完成的 draft，而不删除复用的 Lens 命名空间或其组件。Lens 会移除 draft
+记录、保留命名空间及其中对象、释放命名空间声明，并返回遗留项和管理员清理脚本。只有
+draft 可以丢弃；活动集群使用正常删除流程。
 
 ## 删除集群注册
 

@@ -2097,7 +2097,9 @@ def test_bound_satellite_pvc_is_ready_despite_an_unreadable_pv() -> None:
 
     assert status is not None
     assert status["pvcBound"] is True
-    assert status["pvExists"] is False
+    # A Bound PVC implies its PV exists; the edit identity need not read the
+    # cluster-scoped PV for readiness.
+    assert status["pvExists"] is True
     assert status["reason"] is None
 
     verified, verification_status, _marker, warnings = caps._evaluate_bootstrap_target_verification(

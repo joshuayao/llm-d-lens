@@ -715,6 +715,7 @@ export function planToWizardFields(plan = {}) {
         gieVersion: stack.gieVersion ?? undefined,
         ippVersion: stack.ippVersion ?? undefined,
         lwsVersion: stack.lwsVersion ?? undefined,
+        imagePrepullEnabled: stack.imagePrepullEnabled ?? stack.image_prepull_enabled,
         vllmImage: (stack.vllmImage ?? stack.vllm_image) ?? undefined,
         monitoringMode: monitoring.mode || undefined,
         monitoringNamespace: text(monitoring.namespace) || undefined,
@@ -748,6 +749,8 @@ export function planToWizardFields(plan = {}) {
         hostPath: storage.hostPath ?? undefined,
         nfsServer: storage.nfsServer ?? undefined,
         nfsPath: storage.nfsPath ?? undefined,
+        storageAdoptExisting: storage.adoptExisting ?? undefined,
+        storageAdoptSourceUnknown: storage.adoptExisting?.sourceSupplied === true ? true : undefined,
         secretNamespace: secret.secretNamespace || undefined,
         secretNamespaceMode: secret.secretNamespaceMode || undefined,
         secretName: secret.secretName || undefined,
@@ -780,11 +783,105 @@ export function resumeStepForPlan(plan, { hasCluster = false, finished = false, 
 export function storageSpecValid(state = {}) {
     const namespace = text(state.lensNamespace) || text(state.storageNamespace);
     if (!storageNamespaceValid(namespace)) return false;
+    // A retained Lens PVC/PV already has its source; an unreadable PV leaves the
+    // source unknown, so the operator must supply the hostPath/NFS coordinates
+    // before a deployment can create a namespace-local satellite.
+    if (text(state.storageAdoptExisting?.pvcName)) {
+        if (!state.storageAdoptSourceUnknown) return true;
+        if (state.storageKind === 'local-disk') return text(state.hostPath).startsWith('/');
+        if (state.storageKind === 'nfs') {
+            return Boolean(text(state.nfsServer) && text(state.nfsPath).startsWith('/'));
+        }
+        return false;
+    }
     if (state.storageKind === 'local-disk') return text(state.hostPath).startsWith('/');
     if (state.storageKind === 'nfs') {
         return Boolean(text(state.nfsServer) && text(state.nfsPath).startsWith('/'));
     }
     return false;
+}
+
+const REUSED_COMPONENT_STATES = new Set(['skipped-existing', 'running', 'installed']);
+
+/** A short Stack-step label for a component the inspection proved already exists. */
+export function reuseComponentLabel(inspection, componentKey) {
+    const component = (inspection?.components || []).find((entry) => entry?.key === componentKey);
+    if (!component || !REUSED_COMPONENT_STATES.has(component.state)) return null;
+    const verified = text(component.verifiedAt).slice(0, 10);
+    if (component.source === 'legacy-marker') {
+        return verified ? `Reused (earlier admin handoff on ${verified})` : 'Reused (earlier admin handoff)';
+    }
+    if (component.source === 'admin-record') {
+        return verified ? `Reused (verified by administrator on ${verified})` : 'Reused (verified by administrator)';
+    }
+    return 'Reused';
+}
+
+/**
+ * Map an inspection response to wizard fields. Only proven values are applied;
+ * the user can still change any of them afterwards.
+ */
+export function applyReuseDefaults(state = {}, inspection = {}) {
+    if (!inspection || inspection.exists !== true) return {};
+    const suggestions = inspection.suggestions || {};
+    const gateway = suggestions.gateway || {};
+    const monitoring = suggestions.monitoring || {};
+    const hf = suggestions.hfTokenSecret || {};
+    const storageAdopt = suggestions.storage?.adoptExisting || null;
+    const selected = {};
+    for (const accelerator of suggestions.accelerators || []) {
+        if (!accelerator?.vendor || !accelerator?.mode) continue;
+        (selected[accelerator.vendor] ||= []).push(accelerator.mode);
+    }
+    const lensNamespace = text(state.lensNamespace);
+    const fields = { lensNamespaceReused: true };
+    if (gateway.provider) fields.gatewayProvider = gateway.provider;
+    if (gateway.name) fields.gatewayName = gateway.name;
+    // Mirror the namespace's Gateway: keep an authz host only when the
+    // ext_authz Service already exists; otherwise clear the cluster default so
+    // the reuse plan does not re-request the administrator-only install.
+    // ``null`` means the inspection could not verify the object (for example a
+    // 403). Only a proven true/false may change the current choice, so an
+    // unreadable namespace never silently disables a component.
+    if (gateway.authzPresent === true) {
+        if (text(gateway.authzHost)) fields.gatewayAuthzHost = gateway.authzHost;
+    } else if (gateway.authzPresent === false) {
+        fields.gatewayAuthzHost = '';
+    }
+    if (suggestions.imagePrepullEnabled === true || suggestions.imagePrepullEnabled === false) {
+        fields.imagePrepullEnabled = suggestions.imagePrepullEnabled;
+    }
+    if (monitoring.mode) fields.monitoringMode = monitoring.mode;
+    if (monitoring.namespace) {
+        fields.monitoringNamespace = monitoring.namespace === lensNamespace ? '' : monitoring.namespace;
+    }
+    if (monitoring.grafanaNamespace) {
+        const parent = monitoring.namespace || lensNamespace;
+        fields.grafanaNamespace = monitoring.grafanaNamespace === parent ? '' : monitoring.grafanaNamespace;
+    }
+    if (Object.keys(selected).length) fields.selectedAccelerators = selected;
+    const tokenSource = text(hf.tokenSource);
+    if (tokenSource.startsWith('existing-secret:')) {
+        fields.hfTokenExternal = true;
+        fields.secretName = hf.secretName || tokenSource.slice('existing-secret:'.length);
+        fields.secretNamespace = hf.secretNamespace || lensNamespace;
+        fields.secretNamespaceMode = 'existing';
+    }
+    if (storageAdopt && text(storageAdopt.pvcName)) {
+        const source = inspection.storage || {};
+        fields.storageAdoptExisting = storageAdopt;
+        // The PV source is unreadable when the inspection could not determine
+        // the kind/hostPath; the Storage step then asks the operator for it.
+        fields.storageAdoptSourceUnknown = !source.kind;
+        fields.storageKind = source.kind || 'local-disk';
+        fields.storageNamespace = lensNamespace;
+        fields.storageNamespaceMode = 'existing';
+        fields.storageCapacity = storageAdopt.capacity || state.storageCapacity;
+        if (source.hostPath) fields.hostPath = source.hostPath;
+        if (source.nfsServer) fields.nfsServer = source.nfsServer;
+        if (source.nfsPath) fields.nfsPath = source.nfsPath;
+    }
+    return fields;
 }
 
 export function hfTokenSecretValid(state = {}) {
@@ -1036,6 +1133,17 @@ export function planConfigFromWizardState(state = {}) {
     const installAcceleratorExporters = state.installAcceleratorExporters === undefined
         ? true
         : Boolean(state.installAcceleratorExporters);
+    const adoptSourceProvided = state.storageKind === 'local-disk'
+        ? text(state.hostPath).startsWith('/')
+        : Boolean(text(state.nfsServer) && text(state.nfsPath).startsWith('/'));
+    const adoptExisting = text(state.storageAdoptExisting?.pvcName)
+        ? {
+            ...state.storageAdoptExisting,
+            // Record that an unreadable PV's source coordinates came from the
+            // operator rather than from Lens reading the retained PV.
+            sourceSupplied: Boolean(state.storageAdoptSourceUnknown && adoptSourceProvided),
+        }
+        : null;
 
     return {
         lensNamespace,
@@ -1057,13 +1165,15 @@ export function planConfigFromWizardState(state = {}) {
                 kind: state.storageKind,
                 volumeId: state.storageVolumeId || undefined,
                 namespace: storageNamespace,
-                namespaceMode: storageNamespaceMode,
+                namespaceMode: adoptExisting ? 'existing' : storageNamespaceMode,
                 capacity: state.storageCapacity,
+                accessMode: adoptExisting?.accessMode || undefined,
                 readOnly: false,
                 purposes: ['model-cache'],
-                hostPath: state.storageKind === 'local-disk' ? state.hostPath : null,
-                nfsServer: state.storageKind === 'nfs' ? state.nfsServer : null,
-                nfsPath: state.storageKind === 'nfs' ? state.nfsPath : null,
+                hostPath: state.storageKind === 'local-disk' ? (state.hostPath || null) : null,
+                nfsServer: state.storageKind === 'nfs' ? (state.nfsServer || null) : null,
+                nfsPath: state.storageKind === 'nfs' ? (state.nfsPath || null) : null,
+                adoptExisting: adoptExisting || null,
             }
             : { kind: 'none' },
         hfTokenSecret: {
@@ -1089,7 +1199,11 @@ export function planConfigFromWizardState(state = {}) {
             lwsVersion: state.lwsVersion || null,
             lwsEnabled: true,
             crdsEnabled: true,
-            imagePrepullEnabled: accelerators.length > 0,
+            // A reused namespace supplies the detected value; otherwise new
+            // clusters pre-pull exactly when they install an accelerator.
+            imagePrepullEnabled: state.imagePrepullEnabled === undefined
+                ? accelerators.length > 0
+                : Boolean(state.imagePrepullEnabled),
             vllmImage: text(state.vllmImage) || null,
         },
         runtime: {

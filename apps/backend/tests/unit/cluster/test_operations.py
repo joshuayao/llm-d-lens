@@ -2968,3 +2968,39 @@ def test_gateway_crds_title_explains_it_is_independent_of_stack_crds():
     assert "shared Gateway" in title
     assert "install only if missing" in title
     assert "stack CRDs" in title
+
+
+def test_adopted_storage_emits_no_storage_writes_and_checks_the_named_pvc():
+    plan = _cache_plan(
+        storage={
+            "kind": "local-disk",
+            "namespaceMode": "create",
+            "capacity": "50Gi",
+            "accessMode": "ReadWriteMany",
+            "purposes": ["model-cache"],
+            "adoptExisting": {
+                "pvcName": "prism-storage-storage-07754e68",
+                "pvName": "prism-storage-storage-07754e68",
+                "ownerId": "storage-07754e68",
+                "capacity": "50Gi",
+                "accessMode": "ReadWriteMany",
+            },
+        },
+        hfTokenSecret={
+            "tokenSource": "existing-secret:shared-hf-token",
+            "secretNamespace": LENS_NAMESPACE,
+            "secretNamespaceMode": "existing",
+        },
+    )
+    operations = _by_id(build_operations(plan, cluster_id=CLUSTER_ID))
+
+    assert not any(operation_id.startswith("storage.") for operation_id in operations)
+    job = operations["model-cache.job"]
+    assert "storage.pvc" not in job.depends_on
+    assert any(
+        check.verb == "get"
+        and check.resource == "persistentvolumeclaims"
+        and check.name == "prism-storage-storage-07754e68"
+        for check in job.requirement.checks
+    )
+    assert job.apply.namespace == LENS_NAMESPACE

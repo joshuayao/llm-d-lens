@@ -52,6 +52,7 @@ from llm_d_lens.storage.service import (
     render_storage_create_script,
     resolve_create_request_namespace,
     reusable_volume,
+    storage_objects_removed,
     storage_resource_statuses,
     verify_create_volume,
     verify_delete_volume,
@@ -780,6 +781,26 @@ async def delete_volume(
         if not isinstance(preflight, dict):
             return preflight
         if not preflight.get("allowed"):
+            # An administrator cleanup script may already have removed the
+            # PVC/PV. Re-check with the same sources verify-delete uses before
+            # keeping the record behind a 409; when the objects are gone only
+            # the Lens record remains, so remove it.
+            try:
+                removed = await storage_objects_removed(current)
+                if removed:
+                    verified = await verify_delete_volume(
+                        volume_id,
+                        StorageVolumeDeleteVerifyRequest(
+                            keepModelFiles=True,
+                            keepKubernetesObjects=keep_kubernetes_objects,
+                        ),
+                        service=_service,
+                    )
+                    if verified.deleted:
+                        logger.info("event=storage_volume_deleted_after_admin_cleanup volume_id=%s", volume_id)
+                        return verified.model_dump(mode="json", by_alias=True)
+            except StorageUnauthorizedError as error:
+                return _kubeconfig_unauthorized_problem(error)
             return problem(
                 409,
                 "Administrator cleanup required",

@@ -198,7 +198,7 @@ llm-d component versions are fixed by the Lens stack profile (see [Get supported
     - `name` (`string`, form): cluster display name.
     - `description` (`string`, form, optional): free-form description.
     - `file` (`file`, form): UTF-8 kubeconfig upload.
-    - `lensNamespace` (`string`, form, optional): the unified namespace that holds every namespaced Lens component for this cluster (DNS-1123 label, at most 63 characters). It must not be a protected cluster namespace (unless it is the kubeconfig's own namespace) or use the reserved `lens-deploy-` pool prefix; invalid values return `422 invalid_lens_namespace`. If another live cluster on the same Kubernetes API server already uses it, the request returns `409 lens_namespace_in_use` naming that cluster. When omitted the plan defaults to `lens-system-<short cluster id>`.
+    - `lensNamespace` (`string`, form, optional): the unified namespace that holds every namespaced Lens component for this cluster (DNS-1123 label, at most 63 characters). It must not be a protected cluster namespace (unless it is the kubeconfig's own namespace) or use the reserved `lens-deploy-` pool prefix; invalid values return `422 invalid_lens_namespace`. If another live cluster on the same Kubernetes API server already uses it, the request returns `409 lens_namespace_in_use` naming that cluster and its `createdAt`; an unfinished draft adds `action: "discard-draft"`. When omitted the plan defaults to `lens-system-<short cluster id>`.
     - `proxy` (`string`, form, optional): JSON string matching `ProxyConfigDTO`.
     - `llmDRef` (`string`, form, optional): ignored — the `llm-d` version comes from the stack profile.
     - `llmDBenchmarkRef` (`string`, form, optional): ignored — the `llm-d-benchmark` version comes from the stack profile.
@@ -308,7 +308,7 @@ immediately. This is also the behavior of
     - `proxy` (`ProxyConfigDTO`, optional)
     - `llmDRef` (`string`, optional)
     - `llmDBenchmarkRef` (`string`, optional)
-    - `lensNamespace` (`string`, optional): unified namespace for every namespaced Lens component (DNS-1123 label, at most 63 characters). It must not be a protected cluster namespace (unless it is the kubeconfig's own namespace) or use the reserved `lens-deploy-` pool prefix, and it is immutable once the cluster is finalized, its execution has started, or its ledger is non-empty (`409 lens_namespace_immutable`). If another live cluster on the same Kubernetes API server already uses it, the request returns `409 lens_namespace_in_use` naming that cluster. Invalid values return `422 invalid_lens_namespace`.
+    - `lensNamespace` (`string`, optional): unified namespace for every namespaced Lens component (DNS-1123 label, at most 63 characters). It must not be a protected cluster namespace (unless it is the kubeconfig's own namespace) or use the reserved `lens-deploy-` pool prefix, and it is immutable once the cluster is finalized, its execution has started, or its ledger is non-empty (`409 lens_namespace_immutable`). If another live cluster on the same Kubernetes API server already uses it, the request returns `409 lens_namespace_in_use` naming that cluster and its `createdAt`; an unfinished draft adds `action: "discard-draft"`. Invalid values return `422 invalid_lens_namespace`.
     - `gatewayProvider` (`string`, optional): may be assigned once when the cluster has no provider yet; after that it is immutable and a different value returns `422 gateway_provider_immutable`.
     - `gatewayNamespace` (`string`, optional): normalized to the unified lens namespace, at most 63 characters.
     - `gatewayPort` (`integer`, optional)
@@ -567,8 +567,9 @@ The plan is Lens state. Saving it never mutates the target cluster.
     Changing it after execution has started or the operation ledger is non-empty
     returns `409 lens_namespace_immutable`. If another live cluster on the same
     Kubernetes API server already owns the namespace, the request returns
-    `409 lens_namespace_in_use` naming that cluster; deleting the other cluster
-    releases it for reuse.
+    `409 lens_namespace_in_use` naming that cluster and its `createdAt`; for an
+    unfinished draft it also returns `action: "discard-draft"`. Deleting the other
+    cluster releases it for reuse.
     `plan.stack.vllmImage` (optional OCI container image reference requiring `:tag` or `@sha256:` digest) is preserved if omitted from `stack`, or cleared to `null` (the selected hardware profile's `runtime_image` default) when explicitly set to `null` or `""`. `plan.monitoring.autoDiscovered`
     tracks runtime-discovered endpoint fields (`prometheusUrl`, `grafanaUrl`,
     `prometheusNodePort`, `grafanaNodePort`, `host`) without changing `planHash`.
@@ -586,6 +587,56 @@ The plan is Lens state. Saving it never mutates the target cluster.
     profiles and namespace rules, stores it with optimistic concurrency, and
     mirrors derived columns on the cluster record. Call the endpoint instead of
     writing a plan directly.
+  </TabItem>
+</Tabs>
+
+### Inspect a Lens namespace for reuse
+
+Read-only, plan-agnostic discovery of what an existing Lens namespace already
+contains so the wizard can prefill reuse defaults. Secret values are never
+returned, only names and namespaces.
+
+<Tabs>
+  <TabItem value="rest-api" label="REST API">
+    **`POST /api/cluster/clusters/{cluster_id}/inspect-lens-namespace`**
+
+    Request body: `{"lensNamespace": "lens-system-1234abcd"}`.
+
+    Response (`InspectLensNamespaceResponse`):
+    `{lensNamespace, exists, gateway, accelerators, monitoring, hfSecret, storage,
+    storageCandidates, components, suggestions, evidenceSource, verifiedAt, warnings}`.
+
+    ```json
+    {
+      "lensNamespace": "lens-system-1234abcd",
+      "exists": true,
+      "gateway": {"provider": "istio", "name": "lens-inference-gateway", "namespace": "lens-system-1234abcd"},
+      "accelerators": [{"vendor": "nvidia", "mode": "device-plugin"}],
+      "monitoring": {"mode": "existing", "namespace": "monitoring", "grafanaNamespace": "monitoring"},
+      "hfSecret": {"name": "lens-hf-token", "namespace": "lens-system-1234abcd"},
+      "storage": null,
+      "storageCandidates": [],
+      "components": [
+        {"key": "gateway:istio", "state": "skipped-existing", "source": "admin-record", "verifiedAt": "2026-12-06T10:00:00Z"}
+      ],
+      "suggestions": {"gateway": {"provider": "istio", "authzPresent": true}, "imagePrepullEnabled": null},
+      "evidenceSource": "admin-record",
+      "verifiedAt": "2026-12-06T10:00:00Z",
+      "warnings": []
+    }
+    ```
+
+    `source` is `live`, `admin-record`, `legacy-marker`, or `unknown`.
+    Suggestions include the Gateway, accelerators, monitoring/Grafana, an existing
+    HF Secret, storage `adoptExisting`, and the authz/pre-pull tri-state (`true` /
+    `false` proven, `null` unverifiable so the client keeps its choice). Evidence
+    precedence is live detection, then `lens-admin-verification`, then the newest
+    completed legacy handoff marker; a legacy marker is a read-only fallback and
+    never proves namespace creation.
+  </TabItem>
+  <TabItem value="python-api" label="Python API">
+    The route composes `component_detection.detect_components_with_admin_record_and_record`
+    with the namespace probes; it is REST-oriented and writes nothing.
   </TabItem>
 </Tabs>
 
@@ -896,11 +947,15 @@ matching components needs no administrator.
   <TabItem value="rest-api" label="REST API">
     **`POST /api/cluster/clusters/{cluster_id}/execution/complete`**
 
-    Requires the live token. Executes Lens-local operations (including
-    monitoring endpoint discovery and Prometheus readiness verification),
-    verifies every operation is user-done, admin-done or Lens-done, sets
-    `draft=false` with the completion timestamp/plan hash, and releases the
-    token. Returns `204`. Monitoring verification failures return `400` or
+    Normally requires the live token. For a fully reusable plan (every non-Lens
+    operation already satisfied by detection, the administrator record, or the
+    marker) Lens runs fresh detection, verifies it with the same satisfaction
+    model, and self-acquires the run lock without a token; a recorded
+    `user_done`/`admin_done` without a token is still rejected. Executes
+    Lens-local operations (including monitoring endpoint discovery and Prometheus
+    readiness verification), verifies every operation is user-done, admin-done or
+    Lens-done, sets `draft=false` with the completion timestamp/plan hash, and
+    releases the token. Returns `204`. Monitoring verification failures return `400` or
     `502` with `monitoring_*` error codes (`monitoring_prometheus_url_missing`,
     `monitoring_discovery_failed`, `monitoring_unhealthy`) while preserving the
     execution token for retry. Send `X-Lens-Async-Completion: 1` to start in the
@@ -1247,12 +1302,15 @@ For clusters where a temporary orchestration administrator kubeconfig can be sup
     Request: no request body.
 
     - `cluster_id` (`string`, path): target cluster id.
+    - `discard` (`boolean`, query, default `false`): discard a draft without deleting the reused Lens namespace or its components. Only drafts are accepted; Lens always removes the record, keeps the namespace and its objects, frees the namespace claim, and returns `leftovers` plus an administrator cleanup script for anything it could not remove.
     - `cleanDeployments` (`boolean`, query, default `false`): clean deployment resources in pool namespaces; namespaces, RBAC, and markers are kept.
     - `deleteLensNamespace` (`boolean`, query, default `false`): delete the lens namespace and every component inside it.
     - `deleteCrds` (`boolean`, query, default `false`): delete only cluster-scoped CRDs Lens can prove it installed.
     - `confirmAdminCleanup` (`boolean`, query, default `false`): when `true`, confirms that an orchestration administrator has already run the cleanup script when marker verification is unavailable (`canVerifyMarker: false`) or the cluster is unreachable (`502`).
 
-    Response: `204 No Content`. This endpoint does not return a JSON body.
+    Response: normally `204 No Content`. With `discard=true` it returns `200` and a
+    JSON body with `{discarded, leftovers, adminCleanup}` (the last is present only
+    when administrator cleanup remains).
 
     Failure:
     - `409 cluster_has_storage_volumes` if a finalized cluster still has Storage volumes. Deployments are cleaned by `cleanDeployments` or kept with a warning.

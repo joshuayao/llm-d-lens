@@ -1333,6 +1333,7 @@ asyncio.run(main())
     - `deployment_name`（`string`，必需）
     - `description`（`string`，可选）
     - `cluster_session_id`（`string`，必需）
+    - `namespace_claim_id`（`string`，可选；别名 `namespaceClaimId`）：锁定该部署池命名空间的 claim。仅在由后端分配命名空间时省略。
     - `replicas`（`integer`，必需）
     - `tensor_parallel_size`（`integer`，必需）
     - `storage_type`（`"local-cache" | "pvc" | "model-cache"`，默认 `"local-cache"`）

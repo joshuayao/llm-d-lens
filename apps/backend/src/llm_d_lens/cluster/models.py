@@ -182,6 +182,30 @@ class ComponentDetectionResponse(StrictModel):
     pool: dict[str, Any] | None = None
 
 
+class InspectLensNamespaceRequest(StrictModel):
+    """Plan-agnostic inspection of a Lens namespace the operator wants to reuse."""
+
+    lens_namespace: str = Field(alias="lensNamespace")
+
+
+class InspectLensNamespaceResponse(StrictModel):
+    """Discovery results the wizard can turn into reuse defaults."""
+
+    lens_namespace: str = Field(alias="lensNamespace")
+    exists: bool = False
+    gateway: dict[str, Any] | None = None
+    accelerators: list[dict[str, Any]] = Field(default_factory=list)
+    monitoring: dict[str, Any] | None = None
+    hf_secret: dict[str, Any] | None = Field(default=None, alias="hfSecret")
+    storage: dict[str, Any] | None = None
+    storage_candidates: list[dict[str, Any]] = Field(default_factory=list, alias="storageCandidates")
+    components: list[dict[str, Any]] = Field(default_factory=list)
+    suggestions: dict[str, Any] = Field(default_factory=dict)
+    evidence_source: str = Field(default="unknown", alias="evidenceSource")
+    verified_at: str | None = Field(default=None, alias="verifiedAt")
+    warnings: list[str] = Field(default_factory=list)
+
+
 class ClusterDeletionDeployment(StrictModel):
     """One deployment whose pool-namespace resources option 1 would clean."""
 
