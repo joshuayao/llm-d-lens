@@ -80,7 +80,13 @@ async def _occupy_pool_namespace(
         policy = (request.deployment_policy.value or {}).get("namespace_policy") or {}
         if prepared or (isinstance(policy, dict) and policy.get("exact")):
             raise
-    entry = await acquire(cluster_id, draft_id=request.request_id, occupied=True)
+    owner_user_id = (request.provenance or {}).get("_owner_user_id")
+    entry = await acquire(
+        cluster_id,
+        draft_id=request.request_id,
+        owner_user_id=str(owner_user_id) if owner_user_id else None,
+        occupied=True,
+    )
     logger.warning("Deployment namespace %s was lost before creation; reallocated %s", namespace, entry.namespace)
     return entry.namespace
 
@@ -852,6 +858,15 @@ class GuideAdapterDeploymentService:
                         },
                     ),
                 )
+            if execution.status == DeploymentStatus.FAILED and occupied:
+                # Readiness failed after resources existed: cleanup already ran above, so the
+                # namespace claim must not stay occupied and non-expiring.
+                warning = await _release_pool_namespace(execution, cleaned_up=bool((cleanup or {}).get("cleaned_up")))
+                if warning:
+                    execution.diagnostics.value["cleanup"] = {
+                        **(cleanup or {}),
+                        "namespace_pool_warning": warning,
+                    }
             execution = self._store(execution)
             self._provider_executions[execution.execution_id] = (adapter, provider_artifact, provider_execution)
             return execution
@@ -889,11 +904,14 @@ class GuideAdapterDeploymentService:
                     ),
                 )
             )
+            if occupied:
+                # The execution failed before (or while) creating resources. Release the
+                # namespace once cleanup has run so a failed deployment never keeps an
+                # occupied, non-expiring Lease; when cleanup was incomplete the namespace
+                # is marked unavailable instead of reusable. Cancellation also releases.
+                await _release_pool_namespace(failed, cleaned_up=bool(cleanup and cleanup.get("cleaned_up")))
             if isinstance(error, asyncio.CancelledError):
                 raise DeploymentCreationCancelled(failed) from error
-            if occupied and provider_execution is None:
-                # Nothing was created through the adapter: do not leave an occupied, non-expiring Lease.
-                await _release_pool_namespace(failed, cleaned_up=False)
             return failed
         finally:
             _creating_executions.pop(execution_id, None)

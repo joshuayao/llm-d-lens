@@ -3,7 +3,12 @@ from types import SimpleNamespace
 import pytest
 
 from llm_d_lens.db.dao.deployment_plan import DeploymentPlanDao
-from llm_d_lens.deploy.contracts import DeployableConfiguration, DeploymentPreparedPlan, DeploymentRun
+from llm_d_lens.deploy.contracts import (
+    DeployableConfiguration,
+    DeploymentPreparedPlan,
+    DeploymentRun,
+    DeploymentRunCreateRequest,
+)
 
 
 @pytest.mark.asyncio
@@ -1828,3 +1833,485 @@ async def test_prepared_plan_and_placement_preflight_accept_runtime_class_on_403
     report_unrestricted_missing = await prepared_plans.preflight(plan)
     assert report_unrestricted_missing["status"] == "fail"
     assert any(err["code"] == "RUNTIMECLASS_UNAVAILABLE" for err in report_unrestricted_missing["errors"])
+
+
+@pytest.mark.asyncio
+async def test_evaluation_prepares_one_plan_per_deployment_group_and_reuses_it(monkeypatch):
+    import importlib
+
+    from llm_d_lens.db.dao import deployment_plan as plan_dao_module
+    from llm_d_lens.deploy import prepared_plans
+
+    module = importlib.import_module("llm_d_lens.evaluation.router")
+    workflow = {
+        "kind": "workflow",
+        "id": "00000000-0000-4000-8000-000000000401",
+        "cluster_id": "cluster-1",
+        "cluster_session_id": "session-1",
+        "owner_user_id": "alice",
+        "acknowledge_unknown": True,
+        "cases": [
+            {"id": "guide-s1", "kind": "guide", "status": "queued", "deployment_group_id": "setup-1:guide"},
+            {"id": "guide-s2", "kind": "guide", "status": "queued", "deployment_group_id": "setup-1:guide"},
+            {
+                "id": "baseline-s1",
+                "kind": "baseline",
+                "status": "queued",
+                "deployment_group_id": "setup-1:baseline:direct-vllm",
+            },
+        ],
+    }
+    configuration = DeployableConfiguration(
+        type="pd",
+        format="manifest",
+        provider_ref="pd-disaggregation",
+        checksum="x",
+        content={"comparisonBudget": {"resource": "example.com/device", "quantity": 4}},
+    )
+    monkeypatch.setattr(module, "_case_configuration", lambda *_: configuration)
+    monkeypatch.setattr(module, "_runtime_binding", lambda _wf: None)
+    calls = []
+    plans: dict[str, SimpleNamespace] = {}
+
+    async def fake_prepare(_manager, request, *, owner_user_id=None):
+        calls.append(request.provenance["evaluation_case_id"])
+        number = len(calls)
+        plan = SimpleNamespace(
+            id=f"plan-{number}",
+            digest=f"digest-{number}",
+            cluster_id="cluster-1",
+            owner_user_id="alice",
+            run_id=None,
+            payload={
+                "requestIdentity": prepared_plans.request_identity(request),
+                "artifacts": [],
+                "run": {"cases": [{"create_request": {"provenance": dict(request.provenance)}}]},
+            },
+            preflight={},
+        )
+        plans[plan.id] = plan
+        return plan
+
+    monkeypatch.setattr(prepared_plans, "prepare", fake_prepare)
+    monkeypatch.setattr(prepared_plans, "public_plan", lambda plan: {"id": plan.id, "digest": plan.digest})
+
+    class _Dao:
+        def get(self, plan_id):
+            return plans.get(plan_id)
+
+    monkeypatch.setattr(plan_dao_module, "DeploymentPlanDao", _Dao)
+
+    await module._prepare_evaluation_plans(workflow)
+
+    # Two deployment groups, two plans: both scenarios in a group share one reviewed plan.
+    assert calls == ["guide-s1", "baseline-s1"]
+    assert workflow["cases"][0]["prepared_plan_id"] == workflow["cases"][1]["prepared_plan_id"] == "plan-1"
+    assert workflow["cases"][2]["prepared_plan_id"] == "plan-2"
+    assert workflow["status"] == "awaiting_review"
+    assert [item["id"] for item in workflow["prepared_plans"]] == ["plan-1", "plan-2"]
+
+    await module._prepare_evaluation_plans(workflow)
+
+    # Preparation is idempotent: an unconsumed plan for the group is reused, not prepared again.
+    assert calls == ["guide-s1", "baseline-s1"]
+
+
+@pytest.mark.asyncio
+async def test_evaluation_replaces_stale_group_plan_and_releases_replaced_claim(monkeypatch):
+    import importlib
+
+    from llm_d_lens.db.dao import deployment_plan as plan_dao_module
+    from llm_d_lens.deploy import prepared_plans
+
+    module = importlib.import_module("llm_d_lens.evaluation.router")
+    workflow = {
+        "kind": "workflow",
+        "id": "00000000-0000-4000-8000-000000000402",
+        "cluster_id": "cluster-1",
+        "owner_user_id": "alice",
+        "cases": [
+            {
+                "id": "guide-s1",
+                "kind": "guide",
+                "status": "queued",
+                "deployment_group_id": "setup-1:guide",
+                "prepared_plan_id": "plan-other-cluster",
+                "prepared_plan_digest": "old",
+            },
+        ],
+    }
+    configuration = DeployableConfiguration(
+        type="pd",
+        format="manifest",
+        provider_ref="pd-disaggregation",
+        checksum="x",
+        content={"disaggregatedSet": {"slices": 2}},
+    )
+    monkeypatch.setattr(module, "_case_configuration", lambda *_: configuration)
+    monkeypatch.setattr(
+        module,
+        "_evaluation_deployment_request",
+        lambda _wf, case: SimpleNamespace(request_id=f"req-{case['id']}", provenance={}),
+    )
+    old_plan = SimpleNamespace(
+        id="plan-other-cluster",
+        digest="old",
+        cluster_id="another-cluster",
+        owner_user_id="alice",
+        run_id=None,
+        payload={"artifacts": [], "run": {"cases": []}},
+        preflight={},
+    )
+
+    class _Dao:
+        def get(self, plan_id):
+            return old_plan if plan_id == old_plan.id else None
+
+    monkeypatch.setattr(plan_dao_module, "DeploymentPlanDao", _Dao)
+    released = []
+
+    async def fake_release(plan):
+        released.append(plan.id)
+
+    monkeypatch.setattr(module, "_release_prepared_plan_claim", fake_release)
+
+    async def fake_prepare(_manager, _request, *, owner_user_id=None):
+        return SimpleNamespace(
+            id="plan-new",
+            digest="new",
+            cluster_id="cluster-1",
+            owner_user_id="alice",
+            run_id=None,
+            payload={"artifacts": [], "run": {"cases": []}},
+            preflight={},
+        )
+
+    monkeypatch.setattr(prepared_plans, "prepare", fake_prepare)
+    monkeypatch.setattr(prepared_plans, "public_plan", lambda plan: {"id": plan.id, "digest": plan.digest})
+
+    await module._prepare_evaluation_plans(workflow)
+
+    assert released == ["plan-other-cluster"]
+    assert workflow["cases"][0]["prepared_plan_id"] == "plan-new"
+
+
+@pytest.mark.asyncio
+async def test_evaluation_prepare_failure_releases_plans_created_before_the_failure(monkeypatch):
+    import importlib
+
+    from llm_d_lens.db.dao import deployment_plan as plan_dao_module
+    from llm_d_lens.deploy import prepared_plans
+
+    module = importlib.import_module("llm_d_lens.evaluation.router")
+    workflow = {
+        "kind": "workflow",
+        "id": "00000000-0000-4000-8000-000000000403",
+        "cluster_id": "cluster-1",
+        "cluster_session_id": "session-1",
+        "owner_user_id": "alice",
+        "cases": [
+            {"id": "guide-s1", "kind": "guide", "status": "queued", "deployment_group_id": "group-1"},
+            {"id": "guide-s2", "kind": "guide", "status": "queued", "deployment_group_id": "group-2"},
+        ],
+    }
+    configuration = DeployableConfiguration(
+        type="pd",
+        format="manifest",
+        provider_ref="pd-disaggregation",
+        checksum="x",
+        content={"disaggregatedSet": {"slices": 2}},
+    )
+    monkeypatch.setattr(module, "_case_configuration", lambda *_: configuration)
+    monkeypatch.setattr(module, "_runtime_binding", lambda _wf: None)
+
+    class _Dao:
+        def get(self, _plan_id):
+            return None
+
+    monkeypatch.setattr(plan_dao_module, "DeploymentPlanDao", _Dao)
+    calls = []
+
+    async def fake_prepare(_manager, request, *, owner_user_id=None):
+        calls.append(request.provenance["evaluation_case_id"])
+        if len(calls) == 2:
+            raise RuntimeError("render failed")
+        return SimpleNamespace(
+            id="plan-created",
+            digest="digest-created",
+            cluster_id="cluster-1",
+            owner_user_id="alice",
+            run_id=None,
+            payload={"artifacts": [], "run": {"cases": []}},
+            preflight={},
+        )
+
+    monkeypatch.setattr(prepared_plans, "prepare", fake_prepare)
+    monkeypatch.setattr(prepared_plans, "public_plan", lambda plan: {"id": plan.id, "digest": plan.digest})
+    released = []
+
+    async def fake_release(plan):
+        released.append(plan.id)
+
+    monkeypatch.setattr(module, "_release_prepared_plan_claim", fake_release)
+
+    with pytest.raises(RuntimeError, match="render failed"):
+        await module._prepare_evaluation_plans(workflow)
+
+    # The first group's plan was created and reviewed; the later failure abandons it and releases its claim.
+    assert released == ["plan-created"]
+
+
+@pytest.mark.asyncio
+async def test_prepare_releases_an_acquired_claim_when_artifact_preparation_fails(monkeypatch):
+    from llm_d_lens.deploy import namespace_pool, prepared_plans
+    from llm_d_lens.infrastructure.artifacts.manifests import configuration_checksum
+
+    content = {"model": {"name": "demo"}}
+    configuration = DeployableConfiguration(
+        type="baseline",
+        format="helm",
+        provider_ref="optimized-baseline",
+        checksum=configuration_checksum(content),
+        content=content,
+        provenance={"cluster_ref": {"id": "cluster-1"}},
+    )
+    request = DeploymentRunCreateRequest(
+        configurations=[configuration],
+        provenance={"cluster_session_id": "session-1", "cluster_server_id": "cluster-1"},
+    )
+    from llm_d_lens.deploy import application as deploy_application
+
+    monkeypatch.setattr(
+        prepared_plans,
+        "require_active_session",
+        lambda _sid: SimpleNamespace(id="session-1", server_id="cluster-1"),
+    )
+    monkeypatch.setattr(deploy_application, "cluster_deployment_source", lambda *_: {})
+
+    class _RunCase:
+        create_request = SimpleNamespace(
+            request_id="acquired-draft",
+            provenance={},
+            deployment_policy=SimpleNamespace(value={}),
+        )
+        source_configuration_ordinal = 0
+
+    run = SimpleNamespace(cases=[_RunCase()], provenance={}, model_dump=lambda mode="json": {})
+
+    class _PlanService:
+        def __init__(self, _store):
+            pass
+
+        def build_run(self, _request):
+            return run
+
+    class _Worker:
+        async def prepare_case(self, _case):
+            raise RuntimeError("render failed")
+
+    class _Manager:
+        store = SimpleNamespace()
+
+        def _worker(self, _run):
+            return _Worker()
+
+    monkeypatch.setattr(prepared_plans, "DeploymentPlanService", _PlanService)
+    released = []
+
+    async def fake_release(cluster_id, draft_id, *, owner_user_id=None):
+        released.append((cluster_id, draft_id, owner_user_id))
+
+    monkeypatch.setattr(namespace_pool, "release_claim", fake_release)
+
+    with pytest.raises(RuntimeError, match="render failed"):
+        await prepared_plans.prepare(_Manager(), request, owner_user_id="alice")
+
+    assert released == [("cluster-1", "acquired-draft", "alice")]
+
+
+@pytest.mark.asyncio
+async def test_evaluation_replaces_a_reusable_matching_plan_whose_claim_was_lost(monkeypatch):
+    import importlib
+
+    from llm_d_lens.db.dao import deployment_plan as plan_dao_module
+    from llm_d_lens.deploy import namespace_pool, prepared_plans
+
+    module = importlib.import_module("llm_d_lens.evaluation.router")
+    workflow = {
+        "kind": "workflow",
+        "id": "00000000-0000-4000-8000-000000000404",
+        "cluster_id": "cluster-1",
+        "cluster_session_id": "session-1",
+        "owner_user_id": "alice",
+        "runtime": {},
+        "cases": [
+            {
+                "id": "guide-1",
+                "kind": "guide",
+                "status": "queued",
+                "deployment_group_id": "setup-1:guide",
+                "prepared_plan_id": "plan-old",
+                "prepared_plan_digest": "old",
+            }
+        ],
+    }
+    configuration = DeployableConfiguration(
+        type="pd",
+        format="manifest",
+        provider_ref="pd-disaggregation",
+        checksum="x",
+        content={"disaggregatedSet": {"slices": 2}},
+    )
+    monkeypatch.setattr(module, "_case_configuration", lambda *_: configuration)
+    monkeypatch.setattr(module, "_runtime_binding", lambda _wf: None)
+    identity_request = module._evaluation_deployment_request(
+        workflow, {**workflow["cases"][0], "prepared_plan_id": None}
+    )
+    old_plan = SimpleNamespace(
+        id="plan-old",
+        digest="old",
+        cluster_id="cluster-1",
+        owner_user_id="alice",
+        run_id=None,
+        payload={
+            "requestIdentity": prepared_plans.request_identity(identity_request),
+            "artifacts": [{"context": {"namespace": "lens-deploy-75"}}],
+            "run": {
+                "cases": [
+                    {
+                        "create_request": {
+                            "request_id": "claim-old",
+                            "provenance": dict(identity_request.provenance),
+                        }
+                    }
+                ]
+            },
+        },
+        preflight={},
+    )
+
+    class _Dao:
+        def get(self, plan_id):
+            return old_plan if plan_id == old_plan.id else None
+
+    monkeypatch.setattr(plan_dao_module, "DeploymentPlanDao", _Dao)
+    monkeypatch.setattr(
+        namespace_pool,
+        "validate_claim",
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(namespace_pool.NamespaceClaimLostError("claim is gone")),
+    )
+    released = []
+
+    async def fake_release(plan):
+        released.append(plan.id)
+
+    monkeypatch.setattr(module, "_release_prepared_plan_claim", fake_release)
+
+    async def fake_prepare(_manager, _request, *, owner_user_id=None):
+        return SimpleNamespace(
+            id="plan-new",
+            digest="new",
+            cluster_id="cluster-1",
+            owner_user_id="alice",
+            run_id=None,
+            payload={"artifacts": [], "run": {"cases": []}},
+            preflight={},
+        )
+
+    monkeypatch.setattr(prepared_plans, "prepare", fake_prepare)
+    monkeypatch.setattr(prepared_plans, "public_plan", lambda plan: {"id": plan.id, "digest": plan.digest})
+
+    await module._prepare_evaluation_plans(workflow)
+
+    assert released == ["plan-old"]
+    assert workflow["cases"][0]["prepared_plan_id"] == "plan-new"
+
+
+def test_deployment_run_request_ignores_client_supplied_owner_provenance():
+    content = {"model": {"name": "demo"}}
+    configuration = DeployableConfiguration(
+        type="baseline",
+        format="helm",
+        provider_ref="optimized-baseline",
+        checksum="x",
+        content=content,
+    )
+    request = DeploymentRunCreateRequest(
+        configurations=[configuration],
+        provenance={"_owner_user_id": "mallory"},
+    )
+
+    assert "_owner_user_id" not in request.provenance
+
+
+@pytest.mark.asyncio
+async def test_prepare_does_not_store_a_client_supplied_owner_without_a_server_owner(monkeypatch):
+    from types import SimpleNamespace
+
+    from llm_d_lens.deploy import application as deploy_application
+    from llm_d_lens.deploy import namespace_pool, prepared_plans
+    from llm_d_lens.infrastructure.artifacts.manifests import configuration_checksum
+
+    content = {"model": {"name": "demo"}}
+    configuration = DeployableConfiguration(
+        type="baseline",
+        format="helm",
+        provider_ref="optimized-baseline",
+        checksum=configuration_checksum(content),
+        content=content,
+        provenance={"cluster_ref": {"id": "cluster-1"}, "_owner_user_id": "mallory"},
+    )
+    request = DeploymentRunCreateRequest(
+        configurations=[configuration],
+        provenance={"cluster_session_id": "session-1", "cluster_server_id": "cluster-1"},
+    )
+    monkeypatch.setattr(
+        prepared_plans,
+        "require_active_session",
+        lambda _sid: SimpleNamespace(id="session-1", server_id="cluster-1"),
+    )
+    monkeypatch.setattr(deploy_application, "cluster_deployment_source", lambda *_: {})
+
+    seen_case_provenance = []
+
+    class _RunCase:
+        create_request = SimpleNamespace(
+            request_id="acquired-draft",
+            provenance={"_owner_user_id": "mallory"},
+            deployment_policy=SimpleNamespace(value={}),
+        )
+        source_configuration_ordinal = 0
+
+    run = SimpleNamespace(cases=[_RunCase()], provenance={"_owner_user_id": "mallory"})
+
+    class _PlanService:
+        def __init__(self, _store):
+            pass
+
+        def build_run(self, bound):
+            assert "_owner_user_id" not in bound.provenance
+            assert "_owner_user_id" not in bound.configurations[0].provenance
+            return run
+
+    class _Worker:
+        async def prepare_case(self, case):
+            seen_case_provenance.append(dict(case.create_request.provenance))
+            raise RuntimeError("render failed")
+
+    class _Manager:
+        store = SimpleNamespace()
+
+        def _worker(self, _run):
+            return _Worker()
+
+    monkeypatch.setattr(prepared_plans, "DeploymentPlanService", _PlanService)
+
+    async def fake_release(*_args, **_kwargs):
+        return None
+
+    monkeypatch.setattr(namespace_pool, "release_claim", fake_release)
+
+    with pytest.raises(RuntimeError, match="render failed"):
+        await prepared_plans.prepare(_Manager(), request, owner_user_id=None)
+
+    assert seen_case_provenance == [{}]

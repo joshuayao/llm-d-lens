@@ -111,6 +111,8 @@ class EvaluationCaseResponse(EvaluationResponse):
     cleanup_error: str | None = None
     cleanup_status: str | None = None
     cleanup_handoff: dict[str, Any] | None = None
+    pool_exhausted: dict[str, Any] | None = None
+    admin_handoff: dict[str, Any] | None = None
 
 
 class EvaluationWorkflowResponse(EvaluationResponse):
@@ -128,6 +130,8 @@ class EvaluationWorkflowResponse(EvaluationResponse):
     evaluation_run_id: str | None = None
     cases: list[EvaluationCaseResponse] | None = None
     pending_admin_cleanups: list[dict[str, Any]] | None = None
+    pool_exhausted: dict[str, Any] | None = None
+    admin_handoff: dict[str, Any] | None = None
     report: dict[str, Any] | None = None
     ai_diagnoses: dict[str, Any] | None = None
     error: str | None = None

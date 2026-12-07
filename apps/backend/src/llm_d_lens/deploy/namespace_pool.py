@@ -1476,7 +1476,6 @@ async def render_pool_admin_script(
             "instructions": "Specify the Kubernetes subject Lens uses before generating the administrator script.",
         }
     validated = _validate_bootstrap_identity(identity)
-    delegated = await epp_delegated_namespaces(runner)
     access = await _namespace_access(runner, [entry.namespace for entry in entries if entry.exists])
     lines = [
         "#!/usr/bin/env bash",
@@ -1484,11 +1483,14 @@ async def render_pool_admin_script(
         f"# cluster: {cluster_id}",
         "#",
         "# Creates each listed namespace when absent and grants the Lens identity deployment access.",
-        "# Existing non-empty namespaces are skipped. Idempotent and secret-free.",
+        "# Existing non-empty namespaces are skipped. Every target is attempted; failures are reported",
+        "# together and the script exits non-zero at the end. Idempotent and secret-free.",
         "",
-        "set -euo pipefail",
+        "set -uo pipefail",
         "set -f",
         "umask 077",
+        "",
+        "FAILED_TARGETS=()",
         "",
         f"CLUSTER_ID={shlex.quote(cluster_id)}",
         f"CLUSTER_LABEL={shlex.quote(_sanitize_cluster_label(cluster_id))}",
@@ -1529,31 +1531,28 @@ async def render_pool_admin_script(
         )
         digests[entry.namespace] = spec["bootstrapDigest"]
         mode = "grant only" if entry.exists else "create if absent + grant"
-        epp_needed = (
-            entry.namespace not in delegated
-            if delegated is not None
-            else not entry.exists or not await _marker_grants_epp(runner, entry.namespace, cluster_id)
-        )
-        lines.extend(
-            [
-                f"# {entry.namespace} ({mode})",
-                f"TARGET_NAMESPACE={shlex.quote(entry.namespace)}",
-                f"BOOTSTRAP_DIGEST={shlex.quote(spec['bootstrapDigest'])}",
-                f"BOOTSTRAP_DIGEST16={shlex.quote(spec['bootstrapDigest'][:16])}",
-                'if lens_namespace_exists "$TARGET_NAMESPACE" && lens_namespace_in_use "$TARGET_NAMESPACE"; then',
-                "printf 'Skipping %s: namespace exists and is not empty\\n' \"$TARGET_NAMESPACE\"",
-                "else",
-                'if ! lens_namespace_exists "$TARGET_NAMESPACE"; then',
-            ]
-        )
+        target_lines = [
+            f"# {entry.namespace} ({mode})",
+            f"TARGET_NAMESPACE={shlex.quote(entry.namespace)}",
+            f"BOOTSTRAP_DIGEST={shlex.quote(spec['bootstrapDigest'])}",
+            f"BOOTSTRAP_DIGEST16={shlex.quote(spec['bootstrapDigest'][:16])}",
+            'if lens_namespace_exists "$TARGET_NAMESPACE" && lens_namespace_in_use "$TARGET_NAMESPACE"; then',
+            "printf 'Skipping %s: namespace exists and is not empty\\n' \"$TARGET_NAMESPACE\"",
+            "exit 0",
+            "else",
+            'if ! lens_namespace_exists "$TARGET_NAMESPACE"; then',
+        ]
         ns_delim = _unique_heredoc_delimiter("LENS_NS_EOF", spec["nsYaml"])
-        lines.extend([f"kubectl apply -f - <<'{ns_delim}'", spec["nsYaml"].rstrip("\n"), ns_delim, "fi"])
+        target_lines.extend([f"kubectl apply -f - <<'{ns_delim}'", spec["nsYaml"].rstrip("\n"), ns_delim, "fi"])
         if not access.get(entry.namespace) or (entry.detail or "").startswith("Namespace inventory failed:"):
             rbac_delim = _unique_heredoc_delimiter("LENS_RBAC_EOF", spec["rbacYaml"])
-            lines.extend([f"kubectl apply -f - <<'{rbac_delim}'", spec["rbacYaml"].rstrip("\n"), rbac_delim])
-        if epp_needed and spec["eppYaml"]:
+            target_lines.extend([f"kubectl apply -f - <<'{rbac_delim}'", spec["rbacYaml"].rstrip("\n"), rbac_delim])
+        # Always re-apply the namespace Group EPP binding: the marker below records
+        # eppAuthDelegator=applied, so it must be true for every script run even when
+        # a previous bootstrap already granted it.
+        if spec["eppYaml"]:
             epp_delim = _unique_heredoc_delimiter("LENS_EPP_EOF", spec["eppYaml"])
-            lines.extend([f"kubectl apply -f - <<'{epp_delim}'", spec["eppYaml"].rstrip("\n"), epp_delim])
+            target_lines.extend([f"kubectl apply -f - <<'{epp_delim}'", spec["eppYaml"].rstrip("\n"), epp_delim])
         for volume, accepted_owner_ids, manifests in entry_satellites:
             pv_manifest = next((item for item in manifests if item.get("kind") == "PersistentVolume"), None)
             pvc_manifest = next((item for item in manifests if item.get("kind") == "PersistentVolumeClaim"), None)
@@ -1574,7 +1573,7 @@ async def render_pool_admin_script(
                 indent=2,
             )
             satellite_delim = _unique_heredoc_delimiter("LENS_POOL_SATELLITES_EOF", satellite_json)
-            lines.extend(
+            target_lines.extend(
                 [
                     f"# Pre-create the Model Cache satellite PV/PVC for {volume.id} in {entry.namespace}",
                     'if kubectl get namespace "$TARGET_NAMESPACE" >/dev/null 2>&1; then',
@@ -1591,7 +1590,7 @@ async def render_pool_admin_script(
                     "fi",
                 ]
             )
-        lines.extend(
+        target_lines.extend(
             [
                 'kubectl create configmap "$MARKER_NAME" \\',
                 '  --namespace "$TARGET_NAMESPACE" \\',
@@ -1615,11 +1614,35 @@ async def render_pool_admin_script(
                 '  "lens.llm-d.ai/bootstrap-digest=$BOOTSTRAP_DIGEST16" \\',
                 "  --overwrite -o yaml | \\",
                 'kubectl apply --namespace "$TARGET_NAMESPACE" -f - >/dev/null',
-                "printf 'Lens deployment pool namespace %s is ready\\n' \"$TARGET_NAMESPACE\"",
                 "fi",
                 "",
             ]
         )
+        lines.extend(
+            [
+                "(",
+                "set -e",
+                *target_lines,
+                ")",
+                "if [ $? -ne 0 ]; then",
+                f'  printf "Lens deployment pool namespace %s failed\\n" {shlex.quote(entry.namespace)} >&2',
+                f"  FAILED_TARGETS+=({shlex.quote(entry.namespace)})",
+                "else",
+                f'  printf "Lens deployment pool namespace %s processed\\n" {shlex.quote(entry.namespace)}',
+                "fi",
+                "",
+            ]
+        )
+    lines.extend(
+        [
+            'if [ "${#FAILED_TARGETS[@]}" -ne 0 ]; then',
+            '  printf "Lens deployment pool bootstrap failed for: %s\\n" "${FAILED_TARGETS[*]}" >&2',
+            "  exit 1",
+            "fi",
+            f"printf 'Lens deployment pool bootstrap completed for {len(entries)} namespace(s)\\n'",
+            "",
+        ]
+    )
     script = "\n".join(lines)
     _assert_no_secret_leak(script)
     digest = hashlib.sha256(json.dumps(digests, sort_keys=True).encode("utf-8")).hexdigest()
@@ -2110,7 +2133,9 @@ async def renew(cluster_id: str, draft_id: str, *, owner_user_id: str | None, ru
 
 
 def _require_owner(entry: DeploymentPoolNamespace, owner_user_id: str | None) -> None:
-    if entry.owner_user_id != owner_user_id:
+    # Legacy/backend-managed entries may have no recorded owner; the claim id is then the
+    # ownership proof (matching validate_claim). An owned entry still requires the same user.
+    if entry.owner_user_id is not None and entry.owner_user_id != owner_user_id:
         raise NamespaceClaimNotFoundError("The namespace claim was not found; it may have been released.")
 
 
@@ -2294,6 +2319,7 @@ async def allocate_for_request(request: Any) -> str:
 
     provenance = request.provenance if isinstance(getattr(request, "provenance", None), Mapping) else {}
     cluster_id = str(provenance.get("cluster_server_id") or "").strip()
+    owner_user_id = provenance.get("_owner_user_id")
     policy = (request.deployment_policy.value or {}).get("namespace_policy") or {}
     exact = policy.get("exact") if isinstance(policy, Mapping) else None
     if exact is not None:
@@ -2302,7 +2328,11 @@ async def allocate_for_request(request: Any) -> str:
         return validate_deployment_namespace(exact, cluster_id=cluster_id or None)
     if not pool_managed(cluster_id):
         raise NamespacePoolError("A deployment namespace can only be allocated for a registered cluster")
-    entry = await acquire(cluster_id, draft_id=request.request_id)
+    entry = await acquire(
+        cluster_id,
+        draft_id=request.request_id,
+        owner_user_id=str(owner_user_id) if owner_user_id else None,
+    )
     return entry.namespace
 
 

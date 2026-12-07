@@ -3089,3 +3089,98 @@ def test_satellite_storage_bash_actually_resets_a_released_pv_and_refuses_foreig
     assert foreign.returncode != 0
     assert "Refusing to modify PersistentVolume" in foreign.stderr
     assert not patch_log.exists()
+
+
+def test_multi_target_bootstrap_collects_failures_and_continues(monkeypatch, tmp_path):
+    import os
+    import subprocess
+
+    import llm_d_lens.deploy.capabilities as caps
+
+    monkeypatch.setenv("LENS_DATA_DIR", str(tmp_path))
+    identity = {
+        "kind": "User",
+        "name": "dev",
+        "subject": "User:dev",
+        "source": "test",
+        "overrideRequired": False,
+    }
+    report = {
+        "clusterId": "cluster-a",
+        "identity": identity,
+        "namespace": "lens-deploy-01",
+        "namespaces": ["lens-deploy-01", "lens-deploy-02"],
+        "adminOperations": [],
+        "warnings": [],
+        "eppServiceAccounts": [],
+        "targets": [
+            {
+                "key": "first",
+                "namespace": "lens-deploy-01",
+                "sufficient": False,
+                "usesRouter": True,
+                "usesLws": False,
+                "usesStorage": False,
+                "eppServiceAccounts": [],
+                "namespaceLabels": {},
+                "marker": {"present": False, "status": "missing"},
+            },
+            {
+                "key": "second",
+                "namespace": "lens-deploy-02",
+                "sufficient": False,
+                "usesRouter": True,
+                "usesLws": False,
+                "usesStorage": False,
+                "eppServiceAccounts": [],
+                "namespaceLabels": {},
+                "marker": {"present": False, "status": "missing"},
+            },
+        ],
+    }
+    request = caps.DeploymentPermissionCheckRequest(
+        cluster_id="cluster-a",
+        targets=[
+            caps.DeploymentPermissionTarget(key="first", namespace="lens-deploy-01", uses_router=True),
+            caps.DeploymentPermissionTarget(key="second", namespace="lens-deploy-02", uses_router=True),
+        ],
+    )
+    rendered = caps._render_multi_target_bootstrap_script(request, report)
+    script = rendered["script"]
+
+    assert script.startswith("#!/usr/bin/env bash\n")
+    assert "FAILED_TARGETS=()" in script
+    assert "FAILED_TARGETS+=(" in script
+    assert "exit 1" in script
+    syntax = subprocess.run(["bash", "-n"], input=script, text=True, capture_output=True, check=False)
+    assert syntax.returncode == 0, syntax.stderr
+
+    log = tmp_path / "kubectl.log"
+    fake_kubectl = tmp_path / "kubectl"
+    fake_kubectl.write_text(
+        "#!/usr/bin/env bash\n"
+        "set -u\n"
+        'printf "%s\\n" "$*" >> "$FAKE_KUBECTL_LOG"\n'
+        'case " $* " in\n'
+        '  *" lens-deploy-02 "*) exit 1;;\n'
+        "esac\n"
+        'if [ "$1" = "create" ] && [ "$2" = "configmap" ]; then\n'
+        '  printf "apiVersion: v1\\nkind: ConfigMap\\nmetadata:\\n  name: lens-deployment-bootstrap\\n"\n'
+        "  exit 0\n"
+        "fi\n"
+        "cat >/dev/null 2>&1 || true\n"
+        "exit 0\n"
+    )
+    fake_kubectl.chmod(0o755)
+    env = {
+        **os.environ,
+        "PATH": f"{tmp_path}:{os.environ['PATH']}",
+        "FAKE_KUBECTL_LOG": str(log),
+    }
+    result = subprocess.run(["bash", "-c", script], env=env, text=True, capture_output=True, check=False)
+
+    assert result.returncode != 0
+    assert "lens-deploy-02" in result.stderr
+    calls = log.read_text()
+    assert "lens-deploy-01" in calls
+    assert "lens-deploy-02" in calls

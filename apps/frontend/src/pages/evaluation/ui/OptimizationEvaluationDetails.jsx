@@ -830,7 +830,7 @@ export default function OptimizationEvaluationDetails({ onNavigate }) {
             await loadDetails();
         } catch (nextError) {
             if (action === 'restart' && isNamespacePoolExhaustedError(nextError)) {
-                setPoolHandoff({ ...namespacePoolHandoff(nextError), retry: 'restart' });
+                setPoolHandoff({ ...namespacePoolHandoff(nextError), retry: 'retry' });
                 return;
             }
             if (action === 'restart' && isDeploymentAdminSetupError(nextError)) {
@@ -846,6 +846,24 @@ export default function OptimizationEvaluationDetails({ onNavigate }) {
         }
     };
     const handoffNamespaceBadge = formatHandoffNamespace(adminHandoff);
+    const workflowPoolExhausted = details?.workflow?.pool_exhausted
+        || (details?.cases || []).find((item) => item?.case?.pool_exhausted)?.case?.pool_exhausted;
+    const openWorkflowPoolHandoff = () => setPoolHandoff({
+        ...namespacePoolHandoff(workflowPoolExhausted),
+        clusterId: details?.workflow?.cluster_id || '',
+        retry: 'retry',
+    });
+    const workflowAdminHandoff = details?.workflow?.admin_handoff
+        || (details?.cases || []).find((item) => item?.case?.admin_handoff)?.case?.admin_handoff;
+    const openWorkflowAdminHandoff = () => openDetailsAdminSetupFromError(
+        {
+            status: 403,
+            code: 'deployment_admin_setup_required',
+            body: workflowAdminHandoff,
+            message: workflowAdminHandoff?.detail || '',
+        },
+        { mode: 'evaluation-retry', handoffVersion: ++handoffVersionRef.current },
+    );
     return <section className="evaluation-details-page mx-auto flex w-full min-w-0 max-w-[1560px] flex-col gap-4 px-4 py-6 text-theme-text sm:px-6 lg:px-12 lg:py-10">
         <PageHeading title={details?.workflow.name || details?.workflow.id || evaluationId || "Benchmark details"} subtitle="Benchmark" />
         <DeploymentPlanReview
@@ -870,13 +888,45 @@ export default function OptimizationEvaluationDetails({ onNavigate }) {
                 handoff={poolHandoff}
                 onHandoffChange={setPoolHandoff}
                 busy={reviewBusy}
-                actionLabel={poolHandoff.retry === 'confirm' ? 'Verify pool & start evaluation' : 'Verify pool'}
+                actionLabel={
+                    poolHandoff.retry === 'confirm'
+                        ? 'Verify pool & start evaluation'
+                        : poolHandoff.retry === 'retry'
+                            ? 'Verify pool & retry evaluation'
+                            : 'Verify pool'
+                }
                 onDismiss={() => setPoolHandoff(null)}
                 onVerified={async () => {
                     const retry = poolHandoff.retry;
                     setPoolHandoff(null);
-                    if (retry === 'confirm' && preparedReview?.workflow) await confirmReview();
-                    else await loadDetails();
+                    if (retry === 'confirm' && preparedReview?.workflow) {
+                        await confirmReview();
+                    } else if (retry === 'retry') {
+                        try {
+                            const workflow = await retryEvaluationWorkflow(evaluationId);
+                            if (!mountedRef.current) return;
+                            if (workflow?.status === 'awaiting_review') {
+                                setAcknowledgeUnknown(false);
+                                setReviewError('');
+                                setPreparedReview(evaluationPlanReview(workflow));
+                            }
+                            await loadDetails();
+                        } catch (failure) {
+                            if (!mountedRef.current) return;
+                            if (isNamespacePoolExhaustedError(failure)) {
+                                setPoolHandoff({ ...namespacePoolHandoff(failure), retry: 'retry' });
+                            } else if (isDeploymentAdminSetupError(failure)) {
+                                await openDetailsAdminSetupFromError(failure, {
+                                    mode: 'evaluation-retry',
+                                    handoffVersion: ++handoffVersionRef.current,
+                                });
+                            } else {
+                                setError(failure.message);
+                            }
+                        }
+                    } else {
+                        await loadDetails();
+                    }
                 }}
             />
         )}
@@ -948,6 +998,22 @@ export default function OptimizationEvaluationDetails({ onNavigate }) {
 
             {details.workflow.cancellation_error && <div role="alert" className="border border-amber-500/30 p-3 text-sm text-amber-200">{details.workflow.cancellation_error}</div>}
             {details.workflow.error && <div role="alert" className="border border-red-500/30 bg-red-500/10 p-3 text-sm text-red-200">{details.workflow.error}</div>}
+            {workflowPoolExhausted && <div role="alert" className="flex items-start gap-3 border border-amber-500/30 bg-amber-500/10 p-3 text-sm text-amber-100">
+                <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
+                <div className="min-w-0 flex-1">
+                    <p className="font-semibold">Deployment namespace pool needs expansion</p>
+                    <p className="mt-1 break-words text-xs leading-6">{workflowPoolExhausted.detail || 'An Orchestration administrator must run the pool expansion script before this evaluation can continue.'}</p>
+                    <Button variant="secondary" size="sm" className="mt-3" onClick={openWorkflowPoolHandoff}>Review pool expansion script</Button>
+                </div>
+            </div>}
+            {workflowAdminHandoff && <div role="alert" className="flex items-start gap-3 border border-amber-500/30 bg-amber-500/10 p-3 text-sm text-amber-100">
+                <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
+                <div className="min-w-0 flex-1">
+                    <p className="font-semibold">Deployment namespace setup needs an administrator</p>
+                    <p className="mt-1 break-words text-xs leading-6">{workflowAdminHandoff.detail || 'An Orchestration administrator must bootstrap the deployment namespace before this evaluation can continue.'}</p>
+                    <Button variant="secondary" size="sm" className="mt-3" onClick={openWorkflowAdminHandoff}>Review administrator handoff</Button>
+                </div>
+            </div>}
             {activeSection === "logs" && <div className="space-y-3">
             {(standalone ? [details.workflow] : (details.cases || []).map(entry => entry.evaluation).filter(Boolean)).map(run => <section key={run.id} aria-label="Benchmark pod diagnostics">
                 {!error && !details.workflow.error && (run.error || run.harness_warning) && <div role="alert" className="border border-red-500/30 bg-red-500/10 p-3 text-sm text-red-200">{run.error || run.harness_warning}</div>}

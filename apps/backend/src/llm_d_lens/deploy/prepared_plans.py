@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+from collections.abc import Mapping
 from copy import deepcopy
 from dataclasses import asdict
 from datetime import datetime
@@ -55,6 +56,7 @@ def request_identity(request) -> str:
     value = request.model_dump(mode="json", exclude={"prepared_plan_id", "expected_plan_digest", "acknowledge_unknown"})
     value["provenance"].pop("cluster_session_id", None)
     value["provenance"].pop("target_namespace", None)
+    value["provenance"].pop("_owner_user_id", None)
     if value.get("runtime_binding"):
         value["runtime_binding"].pop("cluster_session_id", None)
     return configuration_checksum(value)
@@ -359,15 +361,24 @@ async def prepare(manager, request, *, owner_user_id: str | None = None) -> Depl
         raise ValueError("Prepared plan requires the selected cluster and its active session")
     identity = request_identity(request)
     bound = request.model_copy(deep=True)
+    bound.provenance.pop("_owner_user_id", None)
     bound.provenance["deployment_source"] = cluster_deployment_source(
         session, bound.provenance.get("deployment_source")
     )
     for configuration in bound.configurations:
+        configuration.provenance.pop("_owner_user_id", None)
         if configuration.checksum != configuration_checksum(configuration.content):
             raise ValueError("Configuration checksum does not match content")
         if (configuration.provenance.get("cluster_ref") or {}).get("id") != session.server_id:
             raise ValueError("Configuration must be regenerated for the selected cluster")
     run = DeploymentPlanService(manager.store).build_run(bound)
+    run.provenance.pop("_owner_user_id", None)
+    for run_case in run.cases:
+        run_case.create_request.provenance.pop("_owner_user_id", None)
+    if owner_user_id:
+        run.provenance["_owner_user_id"] = owner_user_id
+        for run_case in run.cases:
+            run_case.create_request.provenance["_owner_user_id"] = owner_user_id
     if len(run.cases) == 1:
         from llm_d_lens.deploy import capabilities
         from llm_d_lens.deploy.application import (
@@ -403,42 +414,69 @@ async def prepare(manager, request, *, owner_user_id: str | None = None) -> Depl
             ensure_namespace_not_used_by_active_execution(manager.store, verified_ns)
         bind_single_case_target_namespace(run, case, verified_ns)
     worker = manager._worker(run)
-    artifacts = []
+    acquired_drafts: list[str] = []
     for case in run.cases:
-        artifact, context = await worker.prepare_case(case)
-        manifest = Path(artifact.manifest_ref).read_text(encoding="utf-8")
-        comparison = bound.configurations[case.source_configuration_ordinal].content.get("comparisonBudget")
-        if comparison:
-            actual = workload_summary(list(yaml.safe_load_all(manifest)))
-            if actual["unmodeled"] or actual["resourceRequests"].get(comparison["resource"]) != comparison["quantity"]:
-                raise ValueError("Rendered baseline accelerator requests do not match the source DS comparison budget")
-            context["comparison_budget"] = comparison
-        validate_review_resources(
-            [item for item in yaml.safe_load_all(manifest) if item is not None], context["namespace"]
+        case_provenance = case.create_request.provenance or {}
+        policy = (case.create_request.deployment_policy.value or {}).get("namespace_policy") or {}
+        exact_namespace = policy.get("exact") if isinstance(policy, Mapping) else None
+        if not case_provenance.get("target_namespace") and not exact_namespace:
+            acquired_drafts.append(str(case_provenance.get("namespace_claim_id") or case.create_request.request_id))
+    try:
+        artifacts = []
+        for case in run.cases:
+            artifact, context = await worker.prepare_case(case)
+            manifest = Path(artifact.manifest_ref).read_text(encoding="utf-8")
+            comparison = bound.configurations[case.source_configuration_ordinal].content.get("comparisonBudget")
+            if comparison:
+                actual = workload_summary(list(yaml.safe_load_all(manifest)))
+                if (
+                    actual["unmodeled"]
+                    or actual["resourceRequests"].get(comparison["resource"]) != comparison["quantity"]
+                ):
+                    raise ValueError(
+                        "Rendered baseline accelerator requests do not match the source DS comparison budget"
+                    )
+                context["comparison_budget"] = comparison
+            validate_review_resources(
+                [item for item in yaml.safe_load_all(manifest) if item is not None], context["namespace"]
+            )
+            frozen = asdict(artifact)
+            frozen["deployment_contract"]["preparedStorage"] = await storage_resources(context)
+            frozen["manifest_ref"] = None
+            frozen["manifest_checksum"] = text_checksum(manifest)
+            artifacts.append({"artifact": frozen, "manifest": manifest, "context": context})
+        raw_target_ns = request.provenance.get("target_namespace")
+        requested_target_ns = (
+            raw_target_ns.strip() if isinstance(raw_target_ns, str) and raw_target_ns.strip() else None
         )
-        frozen = asdict(artifact)
-        frozen["deployment_contract"]["preparedStorage"] = await storage_resources(context)
-        frozen["manifest_ref"] = None
-        frozen["manifest_checksum"] = text_checksum(manifest)
-        artifacts.append({"artifact": frozen, "manifest": manifest, "context": context})
-    raw_target_ns = request.provenance.get("target_namespace")
-    requested_target_ns = raw_target_ns.strip() if isinstance(raw_target_ns, str) and raw_target_ns.strip() else None
-    payload = {
-        "schemaVersion": "deployment-plan.v1",
-        "requestIdentity": identity,
-        "requestedTargetNamespace": requested_target_ns,
-        "run": run.model_dump(mode="json"),
-        "artifacts": artifacts,
-    }
-    plan = DeploymentPreparedPlan(
-        cluster_id=session.server_id,
-        owner_user_id=owner_user_id,
-        digest=configuration_checksum(payload),
-        payload=payload,
-        preflight={},
-    )
-    plan.preflight = await preflight(plan)
-    return DeploymentPlanDao().create(plan)
+        payload = {
+            "schemaVersion": "deployment-plan.v1",
+            "requestIdentity": identity,
+            "requestedTargetNamespace": requested_target_ns,
+            "run": run.model_dump(mode="json"),
+            "artifacts": artifacts,
+        }
+        plan = DeploymentPreparedPlan(
+            cluster_id=session.server_id,
+            owner_user_id=owner_user_id,
+            digest=configuration_checksum(payload),
+            payload=payload,
+            preflight={},
+        )
+        plan.preflight = await preflight(plan)
+        return DeploymentPlanDao().create(plan)
+    except BaseException:
+        # A plan that fails before creation must not leave the pool namespace it acquired locked.
+        from llm_d_lens.deploy import namespace_pool
+
+        for draft in acquired_drafts:
+            try:
+                await namespace_pool.release_claim(session.server_id, draft, owner_user_id=owner_user_id)
+            except namespace_pool.NamespacePoolError:
+                pass
+            except Exception:  # noqa: BLE001 - preserve the original preparation error
+                logger.warning("Could not release failed prepared-plan claim %s", draft, exc_info=True)
+        raise
 
 
 def public_plan(plan: DeploymentPreparedPlan) -> dict:
@@ -586,6 +624,13 @@ async def consume(manager, request, *, owner_user_id: str | None = None):
     if report["status"] == "fail" or report["status"] == "unknown" and not request.acknowledge_unknown:
         raise ValueError("Deployment preflight failed or its unknown constraints have not been acknowledged")
     run = DeploymentRun.model_validate(plan.payload["run"])
+    run.provenance.pop("_owner_user_id", None)
+    for run_case in run.cases:
+        run_case.create_request.provenance.pop("_owner_user_id", None)
+    if owner_user_id:
+        run.provenance["_owner_user_id"] = owner_user_id
+        for run_case in run.cases:
+            run_case.create_request.provenance["_owner_user_id"] = owner_user_id
     is_single_case = len(run.cases) == 1 and len(artifacts) == 1
     case_ns: str | None = None
     consumed_ns: str | None = None

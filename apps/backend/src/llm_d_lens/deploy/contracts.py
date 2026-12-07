@@ -12,7 +12,7 @@ from enum import StrEnum
 from typing import Any, Literal
 from uuid import uuid4
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 
 def utcnow() -> datetime:
@@ -210,6 +210,13 @@ class DeploymentRunCreateRequest(BaseModel):
     acknowledge_unknown: bool = Field(
         default=False, description="Explicitly acknowledge listed unmodeled scheduling risks."
     )
+
+    @field_validator("provenance", mode="after")
+    @classmethod
+    def _strip_server_owned_provenance(cls, value: dict[str, Any]) -> dict[str, Any]:
+        # Only the backend may record the pool claim owner; ignore any client-supplied value.
+        value.pop("_owner_user_id", None)
+        return value
 
     @model_validator(mode="after")
     def _require_configurations_or_prepared_plan(self) -> DeploymentRunCreateRequest:

@@ -2358,6 +2358,39 @@ def _ready_deployment_case(workflow_id: str, evaluation_case: dict):
     return None, None
 
 
+async def _delete_previous_evaluation_deployment(workflow: dict, case: dict, run_id: str) -> None:
+    """Clean a failed/cancelled deployment before retry prepares its replacement."""
+    if not _deployment_owned(workflow, case):
+        return
+    previous_run = _store.get_run(run_id)
+    if previous_run is None:
+        return
+    run_provenance = getattr(previous_run, "provenance", None) or {}
+    run_evaluation_id = run_provenance.get("evaluation_id")
+    if run_evaluation_id and run_evaluation_id != workflow.get("id"):
+        return
+    for sibling in workflow.get("cases", []):
+        if sibling is case or sibling.get("deployment_run_id") != run_id:
+            continue
+        if sibling.get("status") == "succeeded" or sibling.get("preserve_deployment"):
+            return
+        if sibling.get("status") not in _TERMINAL_EVALUATE_STATUSES:
+            return
+    try:
+        worker = deployment_run_manager.worker_for_run(run_id)
+        if previous_run.status.value in {"queued", "running", "cancelling"}:
+            await worker.cancel_evaluation_deployment(run_id)
+        else:
+            await worker.delete_run(run_id)
+    except DeploymentCleanupPermissionDenied as cleanup_handoff_error:
+        _record_case_cleanup_handoff(workflow, case, cleanup_handoff_error)
+    except Exception as cleanup_error:
+        raise HTTPException(
+            status_code=409,
+            detail=f"Previous deployment {run_id} could not be cleaned before retry: {cleanup_error}",
+        ) from cleanup_error
+
+
 def _restore_deployment_links(workflow: dict) -> bool:
     """Reconnect Guide deployments that were started outside the workflow task."""
     changed = False
@@ -3009,10 +3042,17 @@ def _validate_requested_target_namespaces(
             )
         validated_ns = capabilities.validate_deployment_namespace(raw_ns, cluster_id=cluster_id)
         if cluster_id and frozen_by_key.get(key) != validated_ns:
-            # Only a pool namespace this Lens holds a claim on can be pinned; otherwise the pool allocates one.
-            from llm_d_lens.deploy.namespace_pool import validate_claim
+            # Only a pool namespace this Lens holds a claim on can be pinned. A verified but
+            # unclaimed namespace (for example the one an administrator just bootstrapped) is
+            # treated as a preference and the pool allocates/checks its own namespace instead.
+            from llm_d_lens.deploy.namespace_pool import NamespacePoolError, validate_claim
 
-            validate_claim(cluster_id, validated_ns, owner_user_id=owner_user_id, claim_id=(claim_ids or {}).get(key))
+            try:
+                validate_claim(
+                    cluster_id, validated_ns, owner_user_id=owner_user_id, claim_id=(claim_ids or {}).get(key)
+                )
+            except NamespacePoolError:
+                continue
         if validated_ns in seen_namespaces:
             raise DeploymentCapabilityValidationError(
                 f"duplicate target namespace {validated_ns!r} across deployment groups",
@@ -3160,7 +3200,15 @@ def _deployment_group_permission_targets(
         runtime = content.get("runtime") if isinstance(content.get("runtime"), Mapping) else {}
         manifest = official_guide.get("renderedManifest") or None
         storage_volume_id = runtime.get("storageVolumeId")
-        namespace = requested.get(target_key) or case.get("target_namespace")
+        explicit_namespace = requested.get(target_key) or requested.get(group_id)
+        namespace = explicit_namespace or case.get("target_namespace")
+        if (
+            namespace
+            and not explicit_namespace
+            and not _pool_claim_held(workflow, str(namespace), case.get("namespace_claim_id"))
+        ):
+            # A previous attempt's namespace is reusable only while this workflow still holds its claim.
+            namespace = None
         namespace_labels = runtime.get("namespaceLabels")
         targets.append(
             capabilities.DeploymentPermissionTarget(
@@ -3228,22 +3276,50 @@ async def _preflight_evaluation_permissions(
         include_prepared_plans=include_prepared_plans,
         only_pending=only_pending,
     )
-    # Cases without a namespace get one from the deployment namespace pool when they deploy; every
-    # available pool namespace already passed the deployment access check, so only capacity is checked.
+    # Only the simultaneous requirement is checked up front. One probe namespace is kept for the
+    # next group to deploy; every later group acquires and permission-checks its own namespace at
+    # deploy time so sequential evaluations do not hold a Lease per group.
     from llm_d_lens.deploy.namespace_pool import ensure_capacity
 
     unbound = [target for target in targets if not (target.namespace and target.namespace.strip())]
+    reserved: list[tuple[str, str]] = []
+    kept: tuple[str, str] | None = None
     if unbound:
-        # The workflow awaits each deployment, benchmark and cleanup before starting the next group.
-        await ensure_capacity(cluster_id, 1)
-    targets = [target for target in targets if target.namespace and target.namespace.strip()]
-    if not targets:
+        required = _simultaneous_namespace_requirement(workflow, unbound)
+        await ensure_capacity(cluster_id, required)
+        reserved = await _acquire_probe_namespaces(workflow, required, cluster_id=str(cluster_id))
+        kept = reserved[0]
+        _assign_group_namespace(workflow, str(unbound[0].key), kept[0], kept[1])
+        unbound[0].namespace = kept[0]
+    probe_targets = unbound[1:]
+    probe_ids = {id(target) for target in probe_targets}
+    bound_targets = [target for target in targets if id(target) not in probe_ids]
+    if not bound_targets and not probe_targets:
         return {}
-    report = await capabilities.check_deployment_permissions(
-        capabilities.DeploymentPermissionCheckRequest(cluster_id=cluster_id, targets=targets)
-    )
-    if not report.get("sufficient") or _has_stale_bootstrap_marker(report):
-        raise DeploymentAdminSetupRequiredError(report)
+    try:
+        reports: list[dict[str, Any]] = []
+        if bound_targets:
+            reports.append(
+                await capabilities.check_deployment_permissions(
+                    capabilities.DeploymentPermissionCheckRequest(cluster_id=cluster_id, targets=bound_targets)
+                )
+            )
+        for index, target in enumerate(probe_targets):
+            probe_namespace = reserved[index % len(reserved)][0]
+            probe = target.model_copy(update={"namespace": probe_namespace})
+            reports.append(
+                await capabilities.check_deployment_permissions(
+                    capabilities.DeploymentPermissionCheckRequest(cluster_id=cluster_id, targets=[probe])
+                )
+            )
+        report = _merge_permission_reports(reports)
+        if not report.get("sufficient") or _has_stale_bootstrap_marker(report):
+            raise DeploymentAdminSetupRequiredError(report)
+    except BaseException:
+        await _release_reserved_namespaces(str(cluster_id), reserved)
+        raise
+    # Reservations beyond the first group are only probes; later groups re-acquire at deploy time.
+    await _release_reserved_namespaces(str(cluster_id), [item for item in reserved if item != kept])
 
     resolved_by_key = {
         item["key"]: item["namespace"]
@@ -3399,33 +3475,423 @@ def _evaluation_deployment_request(workflow: dict, case: dict) -> DeploymentRunC
     )
 
 
+def _evaluation_group_id(case: Mapping[str, Any]) -> str:
+    return str(case.get("deployment_group_id") or case["id"])
+
+
+def _case_needs_prepared_plan(case: Mapping[str, Any]) -> bool:
+    return not (
+        case.get("baseline_type") == "kubernetes-service"
+        or case.get("status") == "succeeded"
+        or (case.get("status") == "benchmarking" and case.get("execution_id"))
+    )
+
+
+def _evaluation_prepared_plan_claim(plan: Any) -> tuple[str, str] | None:
+    """Return the pool namespace and Lease draft id a single-case prepared plan locked."""
+    payload = getattr(plan, "payload", None) or {}
+    artifacts = payload.get("artifacts") or []
+    run_cases = (payload.get("run") or {}).get("cases") or []
+    if len(artifacts) != 1 or len(run_cases) != 1:
+        return None
+    namespace = (artifacts[0].get("context") or {}).get("namespace")
+    create_request = run_cases[0].get("create_request") or {}
+    provenance = create_request.get("provenance") or {}
+    draft = provenance.get("namespace_claim_id") or create_request.get("request_id")
+    if not isinstance(namespace, str) or not namespace.strip():
+        return None
+    if not isinstance(draft, str) or not draft.strip():
+        return None
+    return namespace.strip(), draft.strip()
+
+
+def _evaluation_plan_deployment_request(workflow: dict, case: dict, plan: Any) -> DeploymentRunCreateRequest:
+    """Rebuild the exact reviewed create request so any sibling may consume a group plan once.
+
+    Prepared-plan consumption compares the request identity, which includes the case's
+    configuration provenance. Siblings in one deployment group have different case ids,
+    so the plan is consumed with the request of the case it was prepared from.
+    """
+    plan_cases = (plan.payload.get("run") or {}).get("cases") or []
+    plan_provenance = ((plan_cases[0] or {}).get("create_request") or {}).get("provenance") or {} if plan_cases else {}
+    representative_id = plan_provenance.get("evaluation_case_id")
+    representative = next(
+        (item for item in workflow.get("cases", []) if item.get("id") == representative_id),
+        case,
+    )
+    request = _evaluation_deployment_request(workflow, representative)
+    if plan_provenance.get("namespace_claim_id") and not request.provenance.get("namespace_claim_id"):
+        request.provenance["namespace_claim_id"] = plan_provenance["namespace_claim_id"]
+    return request.model_copy(
+        update={
+            "prepared_plan_id": plan.id,
+            "expected_plan_digest": case.get("prepared_plan_digest") or plan.digest,
+            "acknowledge_unknown": bool(workflow.get("acknowledge_unknown")),
+        }
+    )
+
+
+async def _release_prepared_plan_claim(plan: Any) -> None:
+    """Release an unconsumed prepared plan's locked pool namespace."""
+    from llm_d_lens.deploy import namespace_pool
+
+    claim = _evaluation_prepared_plan_claim(plan)
+    if claim is None or not namespace_pool.is_pool_namespace(claim[0]):
+        return
+    namespace, draft = claim
+    try:
+        await namespace_pool.release_after_cleanup(str(plan.cluster_id), namespace, cleaned_up=True, draft_id=draft)
+    except Exception:  # noqa: BLE001 - stale-plan cleanup must not block the request
+        logger.warning("Could not release prepared Evaluation plan namespace %s", namespace, exc_info=True)
+
+
+async def _release_unconsumed_evaluation_claims(workflow: dict, cases: list[dict] | None = None) -> None:
+    """Return pool namespaces still owned by the selected queued/prepared Evaluation cases."""
+    from llm_d_lens.db.dao.deployment_plan import DeploymentPlanDao
+    from llm_d_lens.deploy import namespace_pool
+
+    cluster_id = workflow.get("cluster_id")
+    if not cluster_id:
+        return
+    selected = list(cases) if cases is not None else list(workflow.get("cases", []))
+    selected_ids = {id(case) for case in selected}
+    seen: set[tuple[str, str]] = set()
+
+    def _still_used_by_other_case(*, claim_id: Any = None, plan_id: Any = None) -> bool:
+        for other in workflow.get("cases", []):
+            if id(other) in selected_ids or other.get("status") in _TERMINAL_EVALUATE_STATUSES:
+                continue
+            if claim_id is not None and other.get("namespace_claim_id") == claim_id:
+                return True
+            if plan_id is not None and other.get("prepared_plan_id") == plan_id:
+                return True
+        return False
+
+    async def _release(namespace: Any, draft: Any) -> None:
+        if not isinstance(namespace, str) or not namespace.strip():
+            return
+        if not namespace_pool.is_pool_namespace(namespace) or not isinstance(draft, str) or not draft.strip():
+            return
+        if _still_used_by_other_case(claim_id=draft):
+            return
+        key = (namespace, draft)
+        if key in seen:
+            return
+        seen.add(key)
+        try:
+            await namespace_pool.release_after_cleanup(str(cluster_id), namespace, cleaned_up=True, draft_id=draft)
+        except Exception:  # noqa: BLE001 - cancellation/delete must still complete
+            logger.warning("Could not release Evaluation namespace %s", namespace, exc_info=True)
+
+    plan_ids = {case.get("prepared_plan_id") for case in selected if case.get("prepared_plan_id")}
+    if cases is None:
+        plan_ids.update(item.get("id") for item in workflow.get("prepared_plans") or [] if item.get("id"))
+    dao = DeploymentPlanDao()
+    for plan_id in plan_ids:
+        if _still_used_by_other_case(plan_id=plan_id):
+            continue
+        plan = dao.get(plan_id)
+        if plan is None or getattr(plan, "run_id", None) is not None:
+            continue
+        claim = _evaluation_prepared_plan_claim(plan)
+        if claim is not None:
+            await _release(*claim)
+    for case in selected:
+        if case.get("deployment_run_id") or case.get("prepared_plan_id"):
+            continue
+        await _release(case.get("target_namespace"), case.get("namespace_claim_id"))
+
+
+async def _renew_prepared_plan_claim(workflow: dict, plan: Any) -> None:
+    """Extend (or recover) a prepared plan's namespace claim before its long wait ends."""
+    from llm_d_lens.deploy import namespace_pool
+
+    claim = _evaluation_prepared_plan_claim(plan)
+    cluster_id = workflow.get("cluster_id")
+    if claim is None or not cluster_id or not namespace_pool.is_pool_namespace(claim[0]):
+        return
+    namespace, draft = claim
+    result = await namespace_pool.renew(str(cluster_id), draft, owner_user_id=workflow.get("owner_user_id"))
+    if result.get("reallocated"):
+        raise namespace_pool.NamespacePoolError(
+            f"The prepared deployment namespace {namespace} was lost; prepare and review the deployment again."
+        )
+
+
+async def _ensure_case_namespace_claim(workflow: dict, case: dict, *, cluster_id: str) -> None:
+    """Renew the next group's held claim, or acquire one when the group deploys."""
+    from llm_d_lens.deploy import namespace_pool
+
+    namespace = case.get("target_namespace")
+    claim = case.get("namespace_claim_id")
+    if (
+        isinstance(namespace, str)
+        and namespace.strip()
+        and isinstance(claim, str)
+        and claim.strip()
+        and namespace_pool.is_pool_namespace(namespace)
+    ):
+        try:
+            result = await namespace_pool.renew(str(cluster_id), claim, owner_user_id=workflow.get("owner_user_id"))
+        except namespace_pool.NamespacePoolError:
+            logger.warning("Evaluation namespace claim %s is no longer held; acquiring another", namespace)
+            case.pop("target_namespace", None)
+            case.pop("namespace_claim_id", None)
+        except Exception:  # noqa: BLE001 - a transient read failure must not discard a live claim
+            logger.warning("Could not renew Evaluation namespace claim %s; using the cached claim", namespace)
+            return
+        else:
+            if result.get("reallocated"):
+                case["target_namespace"] = result.get("namespace")
+                workflow.setdefault("namespace_claim_ids", {})[_evaluation_group_id(case)] = claim
+            return
+    entry = await namespace_pool.acquire(str(cluster_id), owner_user_id=workflow.get("owner_user_id"))
+    draft = str(entry.holder_draft_id or "")
+    case["target_namespace"] = entry.namespace
+    case["namespace_claim_id"] = draft
+    workflow.setdefault("namespace_claim_ids", {})[_evaluation_group_id(case)] = draft
+
+
+async def _check_evaluation_case_permission(
+    workflow: dict,
+    case: dict,
+    *,
+    cluster_id: str,
+    namespace: str,
+    binding_id: str | None = None,
+) -> None:
+    """Run the shared deployment permission check for the namespace a group is about to use."""
+    targets = _deployment_group_permission_targets(
+        {**workflow, "cases": [case]},
+        requested_namespaces={_evaluation_group_id(case): namespace},
+        include_prepared_plans=bool(case.get("prepared_plan_id")),
+    )
+    report = await capabilities.check_deployment_permissions(
+        capabilities.DeploymentPermissionCheckRequest(cluster_id=cluster_id, targets=targets)
+    )
+    if not report.get("sufficient") or _has_stale_bootstrap_marker(report):
+        raise DeploymentAdminSetupRequiredError(report)
+    if binding_id:
+        capabilities.record_verified_namespace(
+            cluster_id,
+            namespace,
+            owner_user_id=workflow.get("owner_user_id"),
+            agentic_deployment_run_id=binding_id,
+        )
+
+
+def _simultaneous_namespace_requirement(workflow: dict, unbound_targets: list[Any]) -> int:
+    """Namespaces the workflow can need at the same time, accounting for preserved deployments."""
+    groups = [str(target.key) for target in unbound_targets]
+    if not groups:
+        return 0
+    preserved = {
+        group
+        for group in groups
+        if any(
+            _evaluation_group_id(case) == group and case.get("preserve_deployment")
+            for case in workflow.get("cases", [])
+        )
+    }
+    if len(preserved) == len(groups):
+        return len(groups)
+    return len(preserved) + 1
+
+
+def _assign_group_namespace(workflow: dict, group_id: str, namespace: str, draft: str) -> None:
+    workflow.setdefault("namespace_claim_ids", {})[group_id] = draft
+    for case in workflow.get("cases", []):
+        if case.get("prepared_plan_id") or _evaluation_group_id(case) != group_id:
+            continue
+        case["target_namespace"] = namespace
+        case["namespace_claim_id"] = draft
+
+
+async def _acquire_probe_namespaces(workflow: dict, count: int, *, cluster_id: str) -> list[tuple[str, str]]:
+    """Lock only the simultaneous namespaces needed to validate preflight before queueing."""
+    from llm_d_lens.deploy import namespace_pool
+
+    acquired: list[tuple[str, str]] = []
+    try:
+        for _ in range(count):
+            entry = await namespace_pool.acquire(str(cluster_id), owner_user_id=workflow.get("owner_user_id"))
+            acquired.append((entry.namespace, str(entry.holder_draft_id or "")))
+    except BaseException:
+        await _release_reserved_namespaces(cluster_id, acquired)
+        raise
+    return acquired
+
+
+async def _release_reserved_namespaces(cluster_id: str, reserved: list[tuple[str, str]]) -> None:
+    from llm_d_lens.deploy import namespace_pool
+
+    for namespace, draft in reserved:
+        try:
+            await namespace_pool.release_after_cleanup(str(cluster_id), namespace, cleaned_up=True, draft_id=draft)
+        except Exception:  # noqa: BLE001 - preflight rollback must not mask the real error
+            logger.warning("Could not release preflight namespace %s", namespace, exc_info=True)
+
+
+def _dedupe_report_items(items: list[Any]) -> list[Any]:
+    seen: set[str] = set()
+    unique: list[Any] = []
+    for item in items:
+        key = json.dumps(item, sort_keys=True, default=str) if not isinstance(item, str) else item
+        if key in seen:
+            continue
+        seen.add(key)
+        unique.append(item)
+    return unique
+
+
+def _merge_permission_reports(reports: list[dict[str, Any]]) -> dict[str, Any]:
+    """Combine per-namespace probes into one 403 handoff payload."""
+    if len(reports) == 1:
+        return reports[0]
+    targets = [item for report in reports for item in (report.get("targets") or ()) if isinstance(item, Mapping)]
+    sufficient = all(bool(report.get("sufficient")) for report in reports)
+    warnings = _dedupe_report_items(
+        [warning for report in reports for warning in (report.get("warnings") or ()) if isinstance(warning, str)]
+    )
+    first = reports[0] if reports else {}
+    return {
+        "status": "sufficient" if sufficient else "admin_required",
+        "sufficient": sufficient,
+        "canCreateNamespaces": any(bool(report.get("canCreateNamespaces")) for report in reports),
+        "clusterId": first.get("clusterId"),
+        "namespace": (targets[0].get("namespace") if targets else first.get("namespace")),
+        "namespaces": list(dict.fromkeys(str(item["namespace"]) for item in targets if item.get("namespace"))),
+        "identity": first.get("identity"),
+        "adminOperations": _dedupe_report_items(
+            [item for report in reports for item in (report.get("adminOperations") or ())]
+        ),
+        "userOperations": _dedupe_report_items(
+            [item for report in reports for item in (report.get("userOperations") or ())]
+        ),
+        "missing": _dedupe_report_items([item for report in reports for item in (report.get("missing") or ())]),
+        "warnings": warnings,
+        "targets": targets,
+    }
+
+
+def _prepared_plan_reusable(workflow: dict, case: dict, plan: Any) -> bool:
+    """Reuse only a plan whose reviewed request still matches and whose pool claim is still held."""
+    from llm_d_lens.deploy import namespace_pool
+    from llm_d_lens.deploy.prepared_plans import request_identity
+
+    if getattr(plan, "run_id", None) is not None:
+        return False
+    payload = getattr(plan, "payload", None) or {}
+    if not payload.get("requestIdentity"):
+        return False
+    plan_cases = (payload.get("run") or {}).get("cases") or []
+    plan_provenance = (plan_cases[0].get("create_request") or {}).get("provenance") or {} if plan_cases else {}
+    plan_case_id = plan_provenance.get("evaluation_case_id")
+    representative = next((item for item in workflow.get("cases", []) if item.get("id") == plan_case_id), case)
+    probe = dict(representative)
+    probe["prepared_plan_id"] = None
+    request = _evaluation_deployment_request(workflow, probe)
+    if plan_provenance.get("namespace_claim_id") and not request.provenance.get("namespace_claim_id"):
+        request.provenance["namespace_claim_id"] = plan_provenance["namespace_claim_id"]
+    try:
+        identity = request_identity(request)
+    except Exception:  # noqa: BLE001 - an unreproducible request must be prepared again
+        return False
+    if identity != payload.get("requestIdentity"):
+        return False
+    claim = _evaluation_prepared_plan_claim(plan)
+    if claim is not None:
+        try:
+            namespace_pool.validate_claim(
+                str(plan.cluster_id),
+                claim[0],
+                owner_user_id=workflow.get("owner_user_id"),
+                claim_id=claim[1],
+            )
+        except namespace_pool.NamespacePoolError:
+            return False
+    return True
+
+
 async def _prepare_evaluation_plans(workflow: dict) -> None:
+    """Prepare one immutable plan per deployment group and reuse it across its scenarios."""
+    from llm_d_lens.db.dao.deployment_plan import DeploymentPlanDao
     from llm_d_lens.deploy.prepared_plans import prepare, public_plan, requires_prepared_plan
 
-    reviewed = []
+    groups: dict[str, list[dict]] = {}
     for case in workflow["cases"]:
-        if (
-            case.get("baseline_type") == "kubernetes-service"
-            or case.get("status") == "succeeded"
-            or case.get("status") == "benchmarking"
-            and case.get("execution_id")
-        ):
+        if not _case_needs_prepared_plan(case):
             continue
-        configuration = _case_configuration(workflow, case)
-        if not requires_prepared_plan([configuration]):
-            continue
-        case["deployment_configuration"] = configuration.model_dump(mode="json")
-        plan = await prepare(
-            deployment_run_manager,
-            _evaluation_deployment_request(workflow, case),
-            owner_user_id=workflow.get("owner_user_id"),
-        )
-        case.update(prepared_plan_id=plan.id, prepared_plan_digest=plan.digest)
-        reviewed.append({"case_id": case["id"], **public_plan(plan)})
-    if reviewed:
-        workflow.update(status="awaiting_review", prepared_plans=reviewed, acknowledge_unknown=False)
-    else:
-        workflow.pop("prepared_plans", None)
+        groups.setdefault(_evaluation_group_id(case), []).append(case)
+
+    dao = DeploymentPlanDao()
+    reviewed: list[dict] = []
+    reviewed_ids: set[str] = set()
+    created_plans: list[Any] = []
+    try:
+        for group_id, cases in groups.items():
+            configuration = _case_configuration(workflow, cases[0])
+            group_plan_ids = {
+                case.get("prepared_plan_id")
+                for case in workflow["cases"]
+                if _evaluation_group_id(case) == group_id and case.get("prepared_plan_id")
+            }
+            if not requires_prepared_plan([configuration]):
+                for case in cases:
+                    case.pop("prepared_plan_id", None)
+                    case.pop("prepared_plan_digest", None)
+                for plan_id in group_plan_ids:
+                    stale = dao.get(plan_id)
+                    if stale is not None and getattr(stale, "run_id", None) is None:
+                        await _release_prepared_plan_claim(stale)
+                continue
+            for case in cases:
+                case["deployment_configuration"] = configuration.model_dump(mode="json")
+            plan = None
+            for case in cases:
+                plan_id = case.get("prepared_plan_id")
+                if not plan_id:
+                    continue
+                candidate = dao.get(plan_id)
+                if (
+                    candidate is not None
+                    and getattr(candidate, "cluster_id", None) == workflow.get("cluster_id")
+                    and getattr(candidate, "owner_user_id", None) == workflow.get("owner_user_id")
+                    and _prepared_plan_reusable(workflow, case, candidate)
+                ):
+                    plan = candidate
+                    break
+            if plan is None:
+                # Release replaced plans first so their namespaces can satisfy this prepare.
+                for plan_id in group_plan_ids:
+                    stale = dao.get(plan_id)
+                    if stale is not None and getattr(stale, "run_id", None) is None:
+                        await _release_prepared_plan_claim(stale)
+                plan = await prepare(
+                    deployment_run_manager,
+                    _evaluation_deployment_request(workflow, cases[0]),
+                    owner_user_id=workflow.get("owner_user_id"),
+                )
+                created_plans.append(plan)
+            else:
+                for plan_id in group_plan_ids - {plan.id}:
+                    stale = dao.get(plan_id)
+                    if stale is not None and getattr(stale, "run_id", None) is None:
+                        await _release_prepared_plan_claim(stale)
+            for case in cases:
+                case.update(prepared_plan_id=plan.id, prepared_plan_digest=plan.digest)
+            if plan.id not in reviewed_ids:
+                reviewed_ids.add(plan.id)
+                reviewed.append({"case_id": cases[0]["id"], **public_plan(plan)})
+        if reviewed:
+            workflow.update(status="awaiting_review", prepared_plans=reviewed, acknowledge_unknown=False)
+        else:
+            workflow.pop("prepared_plans", None)
+    except BaseException:
+        # Plans created before a later group failed are abandoned; release every claim they hold.
+        for plan in created_plans:
+            await _release_prepared_plan_claim(plan)
+        raise
 
 
 @owned_execution("workflow")
@@ -3440,9 +3906,13 @@ async def _execute_evaluation(workflow_id: str) -> None:
     _active_workflows[workflow_id] = workflow
     workflow["status"] = "running"
     workflow.pop("failed_stage", None)
+    workflow.pop("pool_exhausted", None)
+    workflow.pop("admin_handoff", None)
     for item in workflow["cases"]:
         if item["status"] != "succeeded":
             item.pop("failed_stage", None)
+            item.pop("pool_exhausted", None)
+            item.pop("admin_handoff", None)
     workflow["started_at"] = workflow.get("started_at") or _now()
     _save(workflow)
     try:
@@ -3504,41 +3974,48 @@ async def _execute_evaluation(workflow_id: str) -> None:
             _save(workflow)
             try:
                 if ready_case is None:
-                    deploy_req = _evaluation_deployment_request(workflow, case)
-                    target_ns = case.get("target_namespace")
-                    if (
-                        isinstance(target_ns, str)
-                        and target_ns.strip()
-                        and not case.get("prepared_plan_id")
-                        and _pool_claim_held(workflow, target_ns.strip(), case.get("namespace_claim_id"))
-                    ):
-                        target_ns = target_ns.strip()
-                        binding_id = f"eval:{workflow['id']}:{case['id']}"
-                        deploy_req.provenance["agentic_deployment_run_id"] = binding_id
-                        deploy_req.provenance["target_namespace"] = target_ns
-                        cluster_id = workflow.get("cluster_id")
-                        if cluster_id and cluster_registry.get_cluster(cluster_id) is not None:
-                            marker_ok = await capabilities.is_bootstrap_marker_present(cluster_id, target_ns)
-                            if not marker_ok:
-                                live_targets = _deployment_group_permission_targets(
-                                    {**workflow, "cases": [case]},
-                                    requested_namespaces={case.get("deployment_group_id") or case["id"]: target_ns},
-                                    include_prepared_plans=False,
-                                )
-                                live_report = await capabilities.check_deployment_permissions(
-                                    capabilities.DeploymentPermissionCheckRequest(
-                                        cluster_id=cluster_id,
-                                        targets=live_targets,
-                                    )
-                                )
-                                if not live_report.get("sufficient") or _has_stale_bootstrap_marker(live_report):
-                                    raise DeploymentAdminSetupRequiredError(live_report)
-                            capabilities.record_verified_namespace(
-                                cluster_id,
-                                target_ns,
-                                owner_user_id=workflow.get("owner_user_id"),
-                                agentic_deployment_run_id=binding_id,
-                            )
+                    cluster_id = workflow.get("cluster_id")
+                    cluster_ready = bool(cluster_id and cluster_registry.get_cluster(cluster_id) is not None)
+                    binding_id: str | None = None
+                    target_ns: str | None = None
+                    if case.get("prepared_plan_id"):
+                        from llm_d_lens.db.dao.deployment_plan import DeploymentPlanDao
+
+                        prepared_plan = DeploymentPlanDao().get(case["prepared_plan_id"])
+                        if prepared_plan is not None and getattr(prepared_plan, "run_id", None) is None:
+                            # Confirm can precede a long queue; extend the frozen plan's claim and
+                            # consume it with the exact request it was prepared from.
+                            await _renew_prepared_plan_claim(workflow, prepared_plan)
+                            deploy_req = _evaluation_plan_deployment_request(workflow, case, prepared_plan)
+                            claim = _evaluation_prepared_plan_claim(prepared_plan)
+                            target_ns = claim[0] if claim is not None else case.get("target_namespace")
+                        else:
+                            deploy_req = _evaluation_deployment_request(workflow, case)
+                            target_ns = case.get("target_namespace")
+                    else:
+                        if cluster_ready:
+                            # Sequential groups normally hold no Lease between deployments.
+                            await _ensure_case_namespace_claim(workflow, case, cluster_id=str(cluster_id))
+                        deploy_req = _evaluation_deployment_request(workflow, case)
+                        target_ns = case.get("target_namespace")
+                        if (
+                            isinstance(target_ns, str)
+                            and target_ns.strip()
+                            and cluster_ready
+                            and _pool_claim_held(workflow, target_ns.strip(), case.get("namespace_claim_id"))
+                        ):
+                            target_ns = target_ns.strip()
+                            binding_id = f"eval:{workflow['id']}:{case['id']}"
+                            deploy_req.provenance["agentic_deployment_run_id"] = binding_id
+                            deploy_req.provenance["target_namespace"] = target_ns
+                    if isinstance(target_ns, str) and target_ns.strip() and cluster_ready:
+                        await _check_evaluation_case_permission(
+                            workflow,
+                            case,
+                            cluster_id=str(cluster_id),
+                            namespace=target_ns.strip(),
+                            binding_id=binding_id,
+                        )
                     deployment = await deployment_run_manager.start_run(
                         deploy_req,
                         owner_user_id=workflow.get("owner_user_id"),
@@ -3591,14 +4068,20 @@ async def _execute_evaluation(workflow_id: str) -> None:
                     and not (benchmark_succeeded and has_same_pod_baseline)
                     and not (benchmark_succeeded and _has_pending_suite_scenario(workflow, case))
                     and deployment is not None
-                    and ready_case is not None
                 ):
                     try:
-                        with _deployment_cleanup_guard(ready_case.execution_id):
-                            await deployment_run_manager.worker_for_run(deployment.id).delete_case_execution(
-                                deployment.id,
-                                ready_case.id,
-                                remove_records_on_phase1_handoff=True,
+                        if ready_case is not None:
+                            with _deployment_cleanup_guard(ready_case.execution_id):
+                                await deployment_run_manager.worker_for_run(deployment.id).delete_case_execution(
+                                    deployment.id,
+                                    ready_case.id,
+                                    remove_records_on_phase1_handoff=True,
+                                )
+                        else:
+                            # The deployment failed before a ready case existed. Clean the failed
+                            # run now so its namespace claim and any partial resources are released.
+                            await deployment_run_manager.worker_for_run(deployment.id).cancel_evaluation_deployment(
+                                deployment.id
                             )
                     except DeploymentCleanupPermissionDenied as cleanup_handoff_error:
                         _record_case_cleanup_handoff(workflow, case, cleanup_handoff_error)
@@ -3620,11 +4103,41 @@ async def _execute_evaluation(workflow_id: str) -> None:
                 active_case_id=None,
                 finished_at=_now(),
             )
+        await _release_unconsumed_evaluation_claims(workflow)
         raise
+    except DeploymentAdminSetupRequiredError as error:
+        active = next((case for case in workflow["cases"] if case["id"] == workflow.get("active_case_id")), None)
+        handoff = {"code": error.code, **error.to_response_payload()}
+        if active and active["status"] not in {"failed", "cancelled"}:
+            active.update(
+                failed_stage=active["status"],
+                status="failed",
+                error=str(error),
+                admin_handoff=handoff,
+                finished_at=_now(),
+            )
+        workflow.update(
+            status="failed",
+            failed_stage=(active.get("failed_stage") if active else None),
+            error=str(error),
+            admin_handoff=handoff,
+            active_case_id=None,
+            finished_at=_now(),
+        )
+        await _release_unconsumed_evaluation_claims(workflow)
     except Exception as error:
+        from llm_d_lens.deploy.namespace_pool import NamespacePoolExhaustedError
+
         active = next((case for case in workflow["cases"] if case["id"] == workflow.get("active_case_id")), None)
         if active and active["status"] not in {"failed", "cancelled"}:
             active.update(failed_stage=active["status"], status="failed", error=str(error), finished_at=_now())
+        if isinstance(error, NamespacePoolExhaustedError):
+            # Keep the administrator expansion payload instead of only str(error) so the
+            # details page can open the existing NamespacePoolHandoff.
+            pool_exhausted = {"code": error.code, **dict(error.payload)}
+            if active is not None:
+                active["pool_exhausted"] = pool_exhausted
+            workflow["pool_exhausted"] = pool_exhausted
         workflow.update(
             status="failed",
             failed_stage=(active.get("failed_stage") or ("benchmarking" if active.get("evaluation_run_id") else None))
@@ -3634,6 +4147,7 @@ async def _execute_evaluation(workflow_id: str) -> None:
             active_case_id=None,
             finished_at=_now(),
         )
+        await _release_unconsumed_evaluation_claims(workflow)
     finally:
         _save(workflow)
         _workflow_tasks.pop(workflow_id, None)
@@ -8941,6 +9455,12 @@ async def confirm_evaluation_plans(workflow_id: str, request: EvaluationPlanConf
             raise HTTPException(status_code=409, detail="Preflight failed or unknown constraints were not acknowledged")
     try:
         workflow["namespace_claim_ids"] = {**(workflow.get("namespace_claim_ids") or {}), **request.namespace_claim_ids}
+        # Confirmation can happen long after preparation; extend every still-unconsumed plan
+        # claim before the workflow waits for execution.
+        for plan_id in {item["id"] for item in workflow.get("prepared_plans", [])}:
+            plan = DeploymentPlanDao().get(plan_id)
+            if plan is not None and getattr(plan, "run_id", None) is None:
+                await _renew_prepared_plan_claim(workflow, plan)
         await _preflight_evaluation_permissions(
             workflow,
             cluster_id=workflow.get("cluster_id"),
@@ -9036,10 +9556,34 @@ async def retry_workflow_run(
         raise
     for case in workflow["cases"]:
         case.pop("cancel_requested", None)
+        case.pop("pool_exhausted", None)
+        case.pop("admin_handoff", None)
+    workflow.pop("pool_exhausted", None)
+    workflow.pop("admin_handoff", None)
+    # Validate every retried configuration before deleting any previous deployment.
+    for case in workflow["cases"]:
+        if case["status"] == "succeeded" or (
+            case.get("kind") == "baseline" and case.get("baseline_type") == "kubernetes-service"
+        ):
+            continue
+        if not case.get("deployment_run_id"):
+            continue
+        try:
+            _case_configuration(workflow, case)
+        except ValueError as error:
+            raise HTTPException(
+                status_code=409,
+                detail=(
+                    f"Case {case['id']} cannot be retried: {error}. "
+                    "Publish the intended configuration again and create a new evaluation; "
+                    "the historical run has not been changed."
+                ),
+            ) from error
     # A failed same-pod baseline can only resume without rerunning its candidate when that
     # candidate's execution was explicitly preserved and is still Ready. Otherwise reset both
     # cases so retry recreates the pods, reruns the routed candidate, then performs the genuine
     # Kubernetes Service round-robin comparison on that new identical execution.
+    cleaned_previous_deployments: set[str] = set()
     for baseline in (
         item
         for item in workflow["cases"]
@@ -9053,6 +9597,10 @@ async def retry_workflow_run(
         if guide and (
             execution is None or execution.status != DeploymentStatus.READY or _has_phase1_cleanup(execution)
         ):
+            previous_run_id = guide.get("deployment_run_id")
+            if previous_run_id and previous_run_id not in cleaned_previous_deployments:
+                cleaned_previous_deployments.add(previous_run_id)
+                await _delete_previous_evaluation_deployment(workflow, guide, previous_run_id)
             _clear_owned_case_namespace(workflow, guide, requested_namespaces)
             guide.update(
                 status="queued",
@@ -9091,6 +9639,10 @@ async def retry_workflow_run(
                 execution_id=ready_case.execution_id,
             )
         else:
+            previous_run_id = case.get("deployment_run_id")
+            if previous_run_id and previous_run_id not in cleaned_previous_deployments:
+                cleaned_previous_deployments.add(previous_run_id)
+                await _delete_previous_evaluation_deployment(workflow, case, previous_run_id)
             try:
                 _case_configuration(workflow, case)
             except ValueError as error:
@@ -9269,6 +9821,8 @@ async def _cancel_evaluation(workflow: dict, case_id: str | None = None) -> dict
                 _save(run)
             if case.get("status") not in _TERMINAL_EVALUATE_STATUSES:
                 case.update(status="cancelling" if errors else "cancelled", finished_at=None if errors else _now())
+        # Prepared plans and queued cases own pool Leases that no deployment consumed.
+        await _release_unconsumed_evaluation_claims(workflow, targets)
         if errors:
             workflow["cancellation_error"] = "; ".join(errors)
             _save(workflow)
@@ -9390,6 +9944,7 @@ async def delete_workflow_run(workflow_id: str, request: Request = None) -> None
     )
     for evaluation_id in evaluation_ids:
         _delete_benchmark_history(evaluation_id)
+    await _release_unconsumed_evaluation_claims(workflow)
     _delete("workflow", workflow_id)
     return None
 

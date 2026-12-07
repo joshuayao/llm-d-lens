@@ -1727,12 +1727,23 @@ async def test_failed_and_killed_deployments_clean_in_namespace_on_403_and_pass_
                 return SimpleNamespace(accepted=False, reasons=["CrashLoopBackOff"])
             if self.mode == "create_exception":
                 raise RuntimeError("boom during readiness")
+            if self.mode == "cancel":
+                import asyncio
+
+                raise asyncio.CancelledError()
             return SimpleNamespace(accepted=True, reasons=[])
 
         async def cleanup(self, _exec, _artifact, *, force=False):
             return {"cleaned_up": False, "error": 'namespaces "lens-deploy-67" is forbidden'}
 
     archive = service_mod.ExecutionLogArchive(tmp_path / "logs")
+    released_claims: list[bool] = []
+
+    async def fake_release_pool_namespace(_execution, *, cleaned_up):
+        released_claims.append(cleaned_up)
+        return
+
+    monkeypatch.setattr(service_mod, "_release_pool_namespace", fake_release_pool_namespace)
 
     # 1. Prepared plan passes cluster_id to validate_prepared_router, and readiness failure runs Phase-1 cleanup
     adapter_fail = _FakeAdapter(mode="readiness_fail")
@@ -1802,6 +1813,25 @@ async def test_failed_and_killed_deployments_clean_in_namespace_on_403_and_pass_
         ("cluster-42", "lens-deploy-62"),
         ("cluster-42", "lens-deploy-63"),
     ]
+
+    # 4. Cancellation during readiness still releases the pool claim before propagating.
+    adapter_cancel = _FakeAdapter(mode="cancel")
+    catalog_cancel = GuideCatalog([])
+    monkeypatch.setattr(catalog_cancel, "get_adapter", lambda _ref: adapter_cancel)
+    svc_cancel = service_mod.GuideAdapterDeploymentService(
+        catalog_cancel, lambda _req: "lens-deploy-68", log_archive=archive
+    )
+    req_cancel = DeploymentCreateRequest(
+        configuration_artifacts=[json_artifact],
+        deployment_policy=VersionedPayload(schema_version="v1", value={"deployment_name": "qwen-4"}),
+        provenance={"cluster_server_id": "cluster-42"},
+    )
+    with pytest.raises(service_mod.DeploymentCreationCancelled):
+        await svc_cancel.create(req_cancel)
+
+    # A failed/killed/cancelled deployment releases its pool claim even when provider resources
+    # already existed; cleanup did not confirm full removal, so the namespace is not reusable.
+    assert released_claims == [False, False, False, False]
 
 
 @pytest.mark.asyncio

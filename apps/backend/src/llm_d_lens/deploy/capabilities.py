@@ -3164,6 +3164,7 @@ def _render_multi_target_bootstrap_script(
             f"({ns_list}), then re-check in Lens."
         )
 
+    multi_target = rendered_count > 1
     lines: list[str] = [
         "#!/usr/bin/env bash",
         "# Lens Orchestration administrator deployment namespace bootstrap script.",
@@ -3171,25 +3172,64 @@ def _render_multi_target_bootstrap_script(
         ns_header,
         f"# bootstrapDigest: {combined_digest}",
         "#",
-        "# Run once with an Orchestration administrator kubeconfig. Idempotent and secret-free.",
+        (
+            "# Run once with an Orchestration administrator kubeconfig. Every target is attempted; failures"
+            if multi_target
+            else "# Run once with an Orchestration administrator kubeconfig."
+        ),
+        (
+            "# are reported together and the script exits non-zero at the end. Idempotent and secret-free."
+            if multi_target
+            else "# Idempotent and secret-free."
+        ),
         "",
-        "set -euo pipefail",
+        "set -uo pipefail" if multi_target else "set -euo pipefail",
         "set -f",
         "umask 077",
         "",
-        f"CLUSTER_ID={shlex.quote(clean_cluster_id)}",
-        f"CLUSTER_LABEL={shlex.quote(_sanitize_cluster_label(clean_cluster_id))}",
-        f"MARKER_NAME={shlex.quote(BOOTSTRAP_MARKER_NAME)}",
-        f"SUBJECT_KIND={shlex.quote(validated_identity['kind'])}",
-        f"SUBJECT_NAME={shlex.quote(validated_identity['subject'])}",
     ]
+    if multi_target:
+        lines.extend(["FAILED_TARGETS=()", ""])
+    lines.extend(
+        [
+            f"CLUSTER_ID={shlex.quote(clean_cluster_id)}",
+            f"CLUSTER_LABEL={shlex.quote(_sanitize_cluster_label(clean_cluster_id))}",
+            f"MARKER_NAME={shlex.quote(BOOTSTRAP_MARKER_NAME)}",
+            f"SUBJECT_KIND={shlex.quote(validated_identity['kind'])}",
+            f"SUBJECT_NAME={shlex.quote(validated_identity['subject'])}",
+        ]
+    )
     if rendered_count == 1:
         _append_target_bootstrap_commands(lines, rendered_specs[0])
-    else:
+    elif multi_target:
         lines.append("")
         for idx, spec in enumerate(rendered_specs, start=1):
-            lines.append(f"# === Target {idx}/{rendered_count}: {spec['namespace']} ===")
-            _append_target_bootstrap_commands(lines, spec, delim_suffix=f"_{idx}")
+            target_lines: list[str] = []
+            _append_target_bootstrap_commands(target_lines, spec, delim_suffix=f"_{idx}")
+            lines.extend(
+                [
+                    f"# === Target {idx}/{rendered_count}: {spec['namespace']} ===",
+                    "(",
+                    "set -e",
+                    *target_lines,
+                    ")",
+                    "if [ $? -ne 0 ]; then",
+                    f'  printf "Bootstrap failed for target %s\\n" {shlex.quote(spec["namespace"])} >&2',
+                    f"  FAILED_TARGETS+=({shlex.quote(spec['namespace'])})",
+                    "fi",
+                    "",
+                ]
+            )
+        lines.extend(
+            [
+                'if [ "${#FAILED_TARGETS[@]}" -ne 0 ]; then',
+                '  printf "Lens deployment bootstrap failed for: %s\\n" "${FAILED_TARGETS[*]}" >&2',
+                "  exit 1",
+                "fi",
+                f"printf 'Lens deployment namespace bootstrap completed for {rendered_count} namespaces\\n'",
+                "",
+            ]
+        )
 
     script = "\n".join(lines)
     _assert_no_secret_leak(script)

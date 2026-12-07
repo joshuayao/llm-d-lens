@@ -425,8 +425,19 @@ class DeploymentRunManager:
         # A connected cluster is the authority for the llm-d checkout used by
         # every deployment path. Do not clone a second copy from an artifact's
         # guide_source or reconstruct a cache path.
+        request.provenance.pop("_owner_user_id", None)
+        for configuration in request.configurations:
+            configuration.provenance.pop("_owner_user_id", None)
         request.provenance["deployment_source"] = cluster_deployment_source(session, deployment_source)
         run = DeploymentPlanService(self.store).build_run(request)
+        run.provenance.pop("_owner_user_id", None)
+        for run_case in run.cases:
+            run_case.create_request.provenance.pop("_owner_user_id", None)
+        if owner_user_id:
+            # Internal: lets the namespace factory record the backend caller as claim owner.
+            run.provenance["_owner_user_id"] = owner_user_id
+            for run_case in run.cases:
+                run_case.create_request.provenance["_owner_user_id"] = owner_user_id
         async with self.verified_namespace_binding(run, request, session.server_id, owner_user_id):
             await ensure_pool_capacity(session.server_id, run)
             with self._create_run_lock:

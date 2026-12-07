@@ -229,11 +229,14 @@ class FakeCluster:
 
 @pytest.fixture(autouse=True)
 def _instance(monkeypatch):
+    from llm_d_lens.auth.records import UserRecord
     from llm_d_lens.db.dao.cluster import ClusterDao
+    from llm_d_lens.db.dao.user import UserDao
 
     dao = ClusterDao()
     monkeypatch.setattr(dao, "_new_cluster_id", lambda _: CLUSTER)
     dao.create(CLUSTER, "", "")
+    UserDao().create(UserRecord(id="alice", username="alice"))
     monkeypatch.setenv(pool.INSTANCE_ID_ENV, INSTANCE)
     monkeypatch.setattr(pool, "pool_managed", lambda cluster_id: bool(cluster_id))
     pool._cluster_locks.clear()
@@ -309,6 +312,8 @@ async def test_non_admin_pool_scripts_only_missing_access_and_recognizes_hand_ma
     assert operations["lens-deploy-03"] == "create_and_grant"
     assert "# lens-deploy-01 (grant only)" in script["script"]
     assert "kind: RoleBinding" in script["script"]
+    # The completion marker claims the EPP binding is applied, so every pool run re-applies it.
+    assert "llm-d-prism-epp-auth-delegator-lens-deploy-01" in script["script"]
     assert "HF_TOKEN" not in script["script"]
     assert not any(argv[1] == "create" and "Namespace" in str(argv) for argv in cluster.calls)
     syntax = subprocess.run(["bash", "-n"], input=script["script"], text=True, capture_output=True, check=False)
@@ -710,11 +715,15 @@ async def test_allocate_for_request_keeps_a_claimed_namespace_and_locks_one_othe
     assert await pool.allocate_for_request(exact) == "lens-deploy-09"
 
     automatic = SimpleNamespace(
-        request_id="req-2", provenance={"cluster_server_id": CLUSTER}, deployment_policy=SimpleNamespace(value={})
+        request_id="req-2",
+        provenance={"cluster_server_id": CLUSTER, "_owner_user_id": "alice"},
+        deployment_policy=SimpleNamespace(value={}),
     )
     namespace = await pool.allocate_for_request(automatic)
     assert namespace == "lens-deploy-01"
     assert cluster.lease(namespace)["spec"]["holderIdentity"].endswith("/req-2")
+    entry = pool._dao().get(CLUSTER, namespace)
+    assert entry is not None and entry.owner_user_id == "alice"
 
 
 @pytest.mark.asyncio
@@ -875,10 +884,6 @@ def test_pool_role_reads_every_namespaced_type_for_the_emptiness_inventory():
 
 @pytest.mark.asyncio
 async def test_validate_claim_binds_to_claim_id_and_checks_a_recorded_owner():
-    from llm_d_lens.auth.records import UserRecord
-    from llm_d_lens.db.dao.user import UserDao
-
-    UserDao().create(UserRecord(id="alice", username="alice"))
     cluster = FakeCluster(admin=True)
     await pool.ensure_pool(CLUSTER, runner=cluster)
     claim = await pool.claim(CLUSTER, owner_user_id="alice", runner=cluster)
@@ -1703,3 +1708,195 @@ async def test_release_claim_losing_the_guard_create_race_does_not_clean_or_touc
     entry = pool._dao().get(CLUSTER, namespace)
     assert entry.state.value == "locked"
     assert entry.holder_draft_id == claim["claimId"]
+
+
+@pytest.mark.asyncio
+async def test_pool_admin_script_reports_failures_and_continues_with_remaining_namespaces(monkeypatch, tmp_path):
+    from llm_d_lens.deploy.contracts import DeploymentPoolNamespace, PoolNamespaceState
+
+    monkeypatch.setenv("LENS_DATA_DIR", str(tmp_path))
+    cluster = FakeCluster(admin=False, accessible=set(), crbs=None)
+    entries = [
+        DeploymentPoolNamespace(
+            cluster_id=CLUSTER,
+            namespace="lens-deploy-01",
+            number=1,
+            state=PoolNamespaceState.PENDING_AUTHORIZATION,
+            exists=False,
+        ),
+        DeploymentPoolNamespace(
+            cluster_id=CLUSTER,
+            namespace="lens-deploy-02",
+            number=2,
+            state=PoolNamespaceState.PENDING_AUTHORIZATION,
+            exists=False,
+        ),
+    ]
+    rendered = await pool.render_pool_admin_script(CLUSTER, entries, runner=cluster)
+    script = rendered["script"]
+    assert "FAILED_TARGETS=()" in script
+    assert "FAILED_TARGETS+=(lens-deploy-02)" in script or "FAILED_TARGETS+=(" in script
+    assert "exit 1" in script
+
+    log = tmp_path / "kubectl.log"
+    fake_kubectl = tmp_path / "kubectl"
+    fake_kubectl.write_text(
+        "#!/usr/bin/env bash\n"
+        "set -u\n"
+        'printf "%s\\n" "$*" >> "$FAKE_KUBECTL_LOG"\n'
+        'case " $* " in\n'
+        '  *" lens-deploy-02 "*) exit 1;;\n'
+        "esac\n"
+        'if [ "$1" = "get" ] && [ "$2" = "namespace" ]; then exit 0; fi\n'
+        'if [ "$1" = "create" ] && [ "$2" = "configmap" ]; then\n'
+        '  printf "apiVersion: v1\\nkind: ConfigMap\\nmetadata:\\n  name: lens-deployment-bootstrap\\n"\n'
+        "  exit 0\n"
+        "fi\n"
+        "cat >/dev/null 2>&1 || true\n"
+        "exit 0\n"
+    )
+    fake_kubectl.chmod(0o755)
+    env = {
+        **os.environ,
+        "PATH": f"{tmp_path}:{os.environ['PATH']}",
+        "FAKE_KUBECTL_LOG": str(log),
+    }
+    result = subprocess.run(["bash", "-c", script], env=env, text=True, capture_output=True, check=False)
+
+    assert result.returncode != 0
+    assert "lens-deploy-02" in result.stderr
+    calls = log.read_text()
+    assert "lens-deploy-01" in calls
+    assert "lens-deploy-02" in calls
+
+
+@pytest.mark.asyncio
+async def test_owned_pool_claim_renew_and_release_require_the_owner(monkeypatch):
+    cluster = FakeCluster(admin=True)
+    monkeypatch.setattr(pool, "_runner_for", lambda _cid, runner=None: cluster)
+
+    entry = await pool.acquire(CLUSTER, draft_id="draft-owned", owner_user_id="alice", runner=cluster)
+    assert entry.owner_user_id == "alice"
+
+    renewed = await pool.renew(CLUSTER, "draft-owned", owner_user_id="alice", runner=cluster)
+    assert renewed["reallocated"] is False
+    with pytest.raises(pool.NamespaceClaimNotFoundError):
+        await pool.renew(CLUSTER, "draft-owned", owner_user_id="bob", runner=cluster)
+    with pytest.raises(pool.NamespaceClaimNotFoundError):
+        await pool.release_claim(CLUSTER, "draft-owned", owner_user_id="bob", runner=cluster)
+
+    released = await pool.release_claim(CLUSTER, "draft-owned", owner_user_id="alice", runner=cluster)
+    assert released["released"] is True
+    assert _states()[entry.namespace] == "available"
+
+
+@pytest.mark.asyncio
+async def test_ownerless_legacy_claim_can_be_renewed_and_released(monkeypatch):
+    from llm_d_lens.deploy.contracts import DeploymentPoolNamespace, PoolNamespaceState
+
+    cluster = FakeCluster(admin=True)
+    monkeypatch.setattr(pool, "_runner_for", lambda _cid, runner=None: cluster)
+    namespace = "lens-deploy-05"
+    pool._dao().save(
+        DeploymentPoolNamespace(
+            cluster_id=CLUSTER,
+            namespace=namespace,
+            number=5,
+            state=PoolNamespaceState.LOCKED,
+            holder_draft_id="legacy-draft",
+            owner_user_id=None,
+        )
+    )
+    cluster.put_lease(namespace, pool.holder_identity(CLUSTER, "legacy-draft"), state="locked")
+
+    renewed = await pool.renew(CLUSTER, "legacy-draft", owner_user_id="alice", runner=cluster)
+    assert renewed["reallocated"] is False
+    released = await pool.release_claim(CLUSTER, "legacy-draft", owner_user_id="alice", runner=cluster)
+    assert released["released"] is True
+
+
+@pytest.mark.asyncio
+async def test_prepare_rollback_releases_an_owned_claim_through_the_real_pool(monkeypatch):
+    from types import SimpleNamespace
+
+    from llm_d_lens.deploy import application as deploy_application
+    from llm_d_lens.deploy import prepared_plans
+    from llm_d_lens.deploy.contracts import (
+        DeployableConfiguration,
+        DeploymentPoolNamespace,
+        DeploymentRunCreateRequest,
+        PoolNamespaceState,
+    )
+    from llm_d_lens.infrastructure.artifacts.manifests import configuration_checksum
+
+    cluster = FakeCluster(admin=True)
+    monkeypatch.setattr(pool, "_runner_for", lambda _cid, runner=None: cluster)
+    namespace, draft = "lens-deploy-01", "acquired-draft"
+    pool._dao().save(
+        DeploymentPoolNamespace(
+            cluster_id=CLUSTER,
+            namespace=namespace,
+            number=1,
+            state=PoolNamespaceState.LOCKED,
+            holder_draft_id=draft,
+            owner_user_id="alice",
+        )
+    )
+    cluster.put_lease(namespace, pool.holder_identity(CLUSTER, draft), state="locked")
+
+    content = {"model": {"name": "demo"}}
+    configuration = DeployableConfiguration(
+        type="baseline",
+        format="helm",
+        provider_ref="optimized-baseline",
+        checksum=configuration_checksum(content),
+        content=content,
+        provenance={"cluster_ref": {"id": CLUSTER}},
+    )
+    request = DeploymentRunCreateRequest(
+        configurations=[configuration],
+        provenance={"cluster_session_id": "session-1", "cluster_server_id": CLUSTER},
+    )
+    monkeypatch.setattr(
+        prepared_plans,
+        "require_active_session",
+        lambda _sid: SimpleNamespace(id="session-1", server_id=CLUSTER),
+    )
+    monkeypatch.setattr(deploy_application, "cluster_deployment_source", lambda *_: {})
+
+    class _RunCase:
+        create_request = SimpleNamespace(
+            request_id=draft,
+            provenance={"_owner_user_id": "alice"},
+            deployment_policy=SimpleNamespace(value={}),
+        )
+        source_configuration_ordinal = 0
+
+    run = SimpleNamespace(cases=[_RunCase()], provenance={"_owner_user_id": "alice"})
+
+    class _PlanService:
+        def __init__(self, _store):
+            pass
+
+        def build_run(self, _request):
+            return run
+
+    class _Worker:
+        async def prepare_case(self, _case):
+            raise RuntimeError("render failed")
+
+    class _Manager:
+        store = SimpleNamespace()
+
+        def _worker(self, _run):
+            return _Worker()
+
+    monkeypatch.setattr(prepared_plans, "DeploymentPlanService", _PlanService)
+
+    with pytest.raises(RuntimeError, match="render failed"):
+        await prepared_plans.prepare(_Manager(), request, owner_user_id="alice")
+
+    entry = pool._dao().get(CLUSTER, namespace)
+    assert entry is not None and entry.state == PoolNamespaceState.AVAILABLE
+    assert entry.holder_draft_id is None
+    assert await pool.read_lease(cluster, namespace) is None
