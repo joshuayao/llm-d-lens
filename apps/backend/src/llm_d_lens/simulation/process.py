@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import os
+import re
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -29,6 +31,186 @@ class CommandResult:
     stdout_path: Path
     stderr_path: Path
     timed_out: bool = False
+
+
+#: Lines matching these are generic transport noise for an in-pod run, not
+#: backend output ("command terminated with exit code 1" from ``kubectl``).
+_KUBECTL_EXIT_LINE_RE = re.compile(r"^command terminated with exit code \d+$", re.IGNORECASE)
+_TOOL_ERROR_LINE_RE = re.compile(r"\b(?:ERROR|CRITICAL|FATAL)\b")
+_CONSOLE_LOG_PREFIX_RE = re.compile(r"^\d{2}:\d{2}:\d{2}(?:\.\d+)?\s+")
+_FILE_LOG_PREFIX_RE = re.compile(r"^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}(?:\.\d+)? - [^-]+ - ")
+_LOG_LEVEL_PREFIX_RE = re.compile(
+    r"^(?:ERROR|WARNING|NOTICE|INFO|CRITICAL|FATAL)(?:\s+-\s+|\s+)",
+    re.IGNORECASE,
+)
+_SOURCE_SUFFIX_RE = re.compile(r"\s+\([A-Za-z0-9_./-]+\.py:\d+\)\s*$")
+_MAX_FAILURE_DETAIL_CHARS = 600
+#: Bound failure-time artifact scans so a huge per-request file cannot stall
+#: the error path (or keep a finished pod alive while it is read).
+_MAX_FAILURE_SCAN_LINES = 20_000
+_MAX_FAILURE_SCAN_BYTES = 4 * 1024 * 1024
+#: Per-request artifacts written by the tools whose failures this module can
+#: describe directly. The first file present wins.
+_PER_REQUEST_ARTIFACTS = ("profile_export.jsonl", "requests.jsonl")
+
+
+def _read_tail_lines(path: Path, *, max_lines: int = 200, max_bytes: int = 64 * 1024) -> list[str]:
+    """Return the last ``max_lines`` lines of ``path`` without reading the whole file."""
+    try:
+        with path.open("rb") as handle:
+            handle.seek(0, os.SEEK_END)
+            size = handle.tell()
+            handle.seek(max(0, size - max_bytes))
+            data = handle.read()
+    except OSError:
+        return []
+    return data.decode("utf-8", errors="replace").splitlines()[-max_lines:]
+
+
+def _clean_tool_log_line(line: str) -> str:
+    cleaned = _FILE_LOG_PREFIX_RE.sub("", _CONSOLE_LOG_PREFIX_RE.sub("", line.strip()))
+    cleaned = _LOG_LEVEL_PREFIX_RE.sub("", cleaned)
+    cleaned = _SOURCE_SUFFIX_RE.sub("", cleaned)
+    return cleaned.strip()
+
+
+def _last_tool_error_line(artifact_dir: Path, stdout_path: Path) -> str | None:
+    """Return the final tool-level ERROR line from stdout or the tool's own log."""
+    for path in (stdout_path, artifact_dir / "logs" / "aiperf.log", artifact_dir / "aiperf.log"):
+        if not path.is_file():
+            continue
+        for line in reversed(_read_tail_lines(path)):
+            if _TOOL_ERROR_LINE_RE.search(line):
+                cleaned = _clean_tool_log_line(line)
+                if cleaned:
+                    return cleaned
+    return None
+
+
+def _format_request_error(record: Mapping) -> str | None:
+    """Format one per-request error record (HTTP status/title/detail) concisely."""
+    error = record.get("error")
+    code: object = None
+    title: object = None
+    detail: object = None
+    message: object = None
+    if isinstance(error, Mapping):
+        code = error.get("code", error.get("status_code", error.get("status")))
+        title = error.get("type")
+        message = error.get("message", error.get("detail"))
+    elif isinstance(error, str):
+        message = error
+    if isinstance(message, str):
+        try:
+            parsed = json.loads(message)
+        except ValueError:
+            parsed = None
+        if isinstance(parsed, Mapping):
+            code = parsed.get("status", code) or code
+            title = parsed.get("title") or parsed.get("type") or title
+            detail = parsed.get("detail") or parsed.get("message") or detail
+        elif message.strip():
+            detail = message
+    if detail is None:
+        detail = record.get("error_message") or record.get("message") or record.get("response_body")
+    prefix = ""
+    if code is not None:
+        prefix = f"HTTP {code}"
+    if title:
+        prefix = f"{prefix} {title}".strip()
+    if detail:
+        formatted = f"{prefix} — {detail}" if prefix else str(detail)
+    elif prefix:
+        formatted = prefix
+    elif record.get("timeout"):
+        formatted = "request timed out"
+    else:
+        return None
+    return " ".join(str(formatted).split())
+
+
+def _first_request_error(artifact_dir: Path) -> tuple[str | None, int, int, bool]:
+    """Return ``(first error summary, total, failed, truncated)`` from per-request artifacts."""
+    for name in _PER_REQUEST_ARTIFACTS:
+        path = artifact_dir / name
+        if not path.is_file():
+            continue
+        total = errors = scanned_bytes = 0
+        first: str | None = None
+        truncated = False
+        try:
+            with path.open("rb") as handle:
+                for raw_line in handle:
+                    scanned_bytes += len(raw_line)
+                    if total >= _MAX_FAILURE_SCAN_LINES or scanned_bytes > _MAX_FAILURE_SCAN_BYTES:
+                        truncated = True
+                        break
+                    stripped = raw_line.decode("utf-8", errors="replace").strip()
+                    if not stripped:
+                        continue
+                    try:
+                        record = json.loads(stripped)
+                    except ValueError:
+                        continue
+                    if not isinstance(record, dict):
+                        continue
+                    total += 1
+                    if not record.get("error") and not record.get("timeout"):
+                        continue
+                    errors += 1
+                    if first is None:
+                        first = _format_request_error(record)
+        except OSError:
+            return None, 0, 0, False
+        if total:
+            return first, total, errors, truncated
+    return None, 0, 0, False
+
+
+def _redact_and_truncate(text: str, *, keep_tail: bool = False) -> str:
+    """Redact the full text before bounding it, so truncation cannot split a secret."""
+    redacted = redact_secret_text(text, max_len=0) or ""
+    if keep_tail:
+        return redacted[-_MAX_FAILURE_DETAIL_CHARS:]
+    return redacted[:_MAX_FAILURE_DETAIL_CHARS]
+
+
+def failure_detail(
+    artifact_dir: Path,
+    *,
+    stderr_path: Path,
+    ignore_markers: Sequence[str] = (),
+) -> str:
+    """Describe a failed backend command from the most useful artifact source.
+
+    Per-request results win because they explain *why* every request failed;
+    otherwise the tool's final ``ERROR`` line is used, and only then the raw
+    stderr tail. Internal readiness markers and ``kubectl``'s generic exit
+    line are never surfaced. Redaction happens before truncation.
+    """
+    request_error, total, errors, truncated = _first_request_error(artifact_dir)
+    if request_error:
+        if total and not truncated and errors >= total:
+            summary = f"All {total} requests failed: {request_error}"
+        elif errors:
+            summary = f"{errors} request(s) failed; first error: {request_error}"
+        else:
+            summary = f"Request error: {request_error}"
+        return _redact_and_truncate(summary)
+    tool_error = _last_tool_error_line(artifact_dir, artifact_dir / "stdout.log")
+    if tool_error:
+        return _redact_and_truncate(tool_error)
+    lines = []
+    for line in _read_tail_lines(stderr_path, max_lines=200, max_bytes=8192):
+        stripped = line.strip()
+        if not stripped:
+            continue
+        if any(marker and marker in line for marker in ignore_markers):
+            continue
+        if _KUBECTL_EXIT_LINE_RE.match(stripped):
+            continue
+        lines.append(stripped)
+    return _redact_and_truncate("\n".join(lines), keep_tail=True)
 
 
 @dataclass
@@ -160,9 +342,15 @@ async def execute_command(
             return_code = exit_task.result()
             await asyncio.gather(stdout_task, stderr_task)
             if return_code != 0:
-                raw_tail = stderr_path.read_text(encoding="utf-8", errors="replace")[-2000:]
-                tail = redact_secret_text(raw_tail, max_len=2000) or ""
-                raise SimulationExecutionError(f"Simulation exited with code {return_code}: {tail}")
+                detail = (
+                    redact_secret_text(
+                        await asyncio.to_thread(failure_detail, artifact_dir, stderr_path=stderr_path),
+                        max_len=_MAX_FAILURE_DETAIL_CHARS,
+                    )
+                    or ""
+                )
+                message = f"Simulation exited with code {return_code}"
+                raise SimulationExecutionError(f"{message}: {detail}" if detail else message)
             return CommandResult(
                 return_code=return_code,
                 started_at=started_at,

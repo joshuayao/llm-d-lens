@@ -36,7 +36,7 @@ from llm_d_lens.infrastructure.storage.paths import storage_path
 
 from .errors import SimulationCancelledError, SimulationConfigurationError, SimulationExecutionError
 from .models import SimulationTask
-from .process import CommandResult, RunContext, _copy_stream, terminate_process, utc_now
+from .process import CommandResult, RunContext, _copy_stream, failure_detail, terminate_process, utc_now
 from .progress import report_request_progress
 from .telemetry_live import redact_secret_text
 from .traces import BaseTrace
@@ -447,6 +447,10 @@ async def execute_command_in_pod(
 
     context.log(f"Launching in-cluster simulation pod in namespace {namespace}")
     pod = await _create_pod(namespace, cluster_id, image, timeout_seconds, extra_env=None)
+    # A failed command collects artifacts once (after stopping the periodic
+    # sync) to build its error message; the outer ``finally`` must not copy
+    # again and race that collection.
+    final_collection_done = False
     try:
         await _wait_pod_running(pod, context)
         context.log(f"In-cluster simulation pod {pod.ref} is running; staging task data")
@@ -601,9 +605,35 @@ async def execute_command_in_pod(
                 return_code = exit_task.result()
                 await asyncio.gather(stdout_task, stderr_task)
                 if return_code != 0:
-                    raw_tail = stderr_path.read_text(encoding="utf-8", errors="replace")[-2000:]
-                    tail = redact_secret_text(raw_tail, max_len=2000) or ""
-                    raise SimulationExecutionError(f"Simulation exited with code {return_code}: {tail}")
+                    # Per-request artifacts (e.g. aiperf's profile_export.jsonl)
+                    # only live inside the pod until a final copy-back. Stop the
+                    # periodic sync first so that copy cannot race it, then copy
+                    # exactly once; the outer ``finally`` skips its own copy.
+                    if sync_task is not None:
+                        sync_task.cancel()
+                        await asyncio.gather(sync_task, return_exceptions=True)
+                        sync_task = None
+                    final_collection_done = True
+                    try:
+                        collected = await _copy_out_of_pod(pod, artifact_dir, artifact_dir, context)
+                        context.artifacts_incomplete = context.artifacts_incomplete or not collected
+                    except Exception as error:  # noqa: BLE001 - error reporting must still run
+                        context.artifacts_incomplete = True
+                        context.log(f"Warning: final simulation artifact collection failed: {error}")
+                    detail = (
+                        redact_secret_text(
+                            await asyncio.to_thread(
+                                failure_detail,
+                                artifact_dir,
+                                stderr_path=stderr_path,
+                                ignore_markers=(_TOOL_READY_SENTINEL,),
+                            ),
+                            max_len=600,
+                        )
+                        or ""
+                    )
+                    message = f"Simulation exited with code {return_code}"
+                    raise SimulationExecutionError(f"{message}: {detail}" if detail else message)
                 return CommandResult(
                     return_code=return_code,
                     started_at=started_at,
@@ -634,8 +664,9 @@ async def execute_command_in_pod(
                 context.process = None
     finally:
         try:
-            collected = await _copy_out_of_pod(pod, artifact_dir, artifact_dir, context)
-            context.artifacts_incomplete = context.artifacts_incomplete or not collected
+            if not final_collection_done:
+                collected = await _copy_out_of_pod(pod, artifact_dir, artifact_dir, context)
+                context.artifacts_incomplete = context.artifacts_incomplete or not collected
         except Exception as error:
             context.artifacts_incomplete = True
             context.log(f"Warning: final simulation artifact collection failed: {error}")

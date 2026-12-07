@@ -74,6 +74,13 @@ _SAFE_ACCOUNTING_KEYS = frozenset(
     }
 )
 _PROM_TOTAL_TIMEOUT_SECONDS = 30.0
+#: One deployment-monitor scrape interval (monitoring/deployment/service.py
+#: SCRAPE_INTERVAL). A window shorter than this can contain no sample at all.
+_TELEMETRY_MIN_WINDOW_SECONDS = 5.0
+#: Extra room past the phase end for runs whose requests all failed early: the
+#: last request completion then says nothing about when the phase actually
+#: ended, and the first serving scrape may land after it.
+_TELEMETRY_WINDOW_GRACE_SECONDS = 10.0
 REPORT_SCHEMA_VERSION = 15
 CLIENT_SERIES_SCHEMA_VERSION = REPORT_SCHEMA_VERSION
 FORENSICS_SCHEMA_VERSION = 19
@@ -4906,6 +4913,42 @@ def build_grafana_links(
     return links
 
 
+def _task_phase_end_epoch(task: SimulationTask) -> float | None:
+    """Return the task's process-completion wall clock, if recorded."""
+    raw_ts = getattr(task, "completed_at", None)
+    if not raw_ts:
+        return None
+    try:
+        parsed = datetime.fromisoformat(str(raw_ts).replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=UTC)
+    return parsed.timestamp()
+
+
+def _resolve_window_end(
+    start_epoch: float,
+    request_end_epoch: float,
+    *,
+    has_successful_requests: bool,
+    phase_end_epoch: float | None,
+) -> float:
+    """Choose the telemetry window end without paying for post-run teardown.
+
+    For a run with successful traffic the last request completion bounds the
+    measured period; ``task.completed_at`` also includes result parsing and
+    artifact copy-back, so using it there would pad the window with idle
+    samples. Only an all-failed run (no successful traffic) falls back to the
+    phase end plus a scrape grace, because its last error may precede the
+    profiling phase's real end by a long time.
+    """
+    if has_successful_requests:
+        return max(start_epoch + 1.0, request_end_epoch, start_epoch + _TELEMETRY_MIN_WINDOW_SECONDS)
+    phase_end = max(request_end_epoch, phase_end_epoch or request_end_epoch)
+    return max(start_epoch + 1.0, phase_end + _TELEMETRY_WINDOW_GRACE_SECONDS)
+
+
 def _resolve_wall_clock(
     task: SimulationTask,
     records: list[ArtifactRecord],
@@ -4913,18 +4956,49 @@ def _resolve_wall_clock(
     time_origin: float,
     duration_seconds: float,
 ) -> tuple[float | None, float | None, str]:
+    """Resolve the benchmark's wall-clock window for Prometheus queries."""
+    phase_end = _task_phase_end_epoch(task)
+    has_successful_requests = any(record.successful for record in records)
     if time_origin > 1_000_000_000:
-        end_candidates = [r.completed for r in records if r.completed is not None and r.completed > 1_000_000_000]
-        end_epoch = max(end_candidates) if end_candidates else time_origin + duration_seconds
-        return time_origin, max(time_origin + 1.0, end_epoch), "basetime"
+        request_end = max(
+            (
+                record.completed
+                for record in records
+                if record.completed is not None and record.completed > 1_000_000_000
+            ),
+            default=time_origin + duration_seconds,
+        )
+        return (
+            time_origin,
+            _resolve_window_end(
+                time_origin,
+                request_end,
+                has_successful_requests=has_successful_requests,
+                phase_end_epoch=phase_end,
+            ),
+            "basetime",
+        )
     arrived_epochs = [r.arrived for r in records if r.arrived is not None and r.arrived > 1_000_000_000]
     if arrived_epochs:
         start_e = min(arrived_epochs)
-        end_e = max(
-            [r.completed for r in records if r.completed is not None and r.completed > 1_000_000_000]
-            or [start_e + duration_seconds]
+        request_end = max(
+            (
+                record.completed
+                for record in records
+                if record.completed is not None and record.completed > 1_000_000_000
+            ),
+            default=start_e + duration_seconds,
         )
-        return start_e, max(start_e + 1.0, end_e), "basetime"
+        return (
+            start_e,
+            _resolve_window_end(
+                start_e,
+                request_end,
+                has_successful_requests=has_successful_requests,
+                phase_end_epoch=phase_end,
+            ),
+            "basetime",
+        )
 
     for raw_ts in (task.execution_started_at, task.started_at):
         if raw_ts:
@@ -4933,7 +5007,16 @@ def _resolve_wall_clock(
                 if parsed.tzinfo is None:
                     parsed = parsed.replace(tzinfo=UTC)
                 start_e = parsed.timestamp()
-                return start_e, start_e + max(1.0, duration_seconds), "estimated"
+                return (
+                    start_e,
+                    _resolve_window_end(
+                        start_e,
+                        start_e + max(1.0, duration_seconds),
+                        has_successful_requests=has_successful_requests,
+                        phase_end_epoch=phase_end,
+                    ),
+                    "estimated",
+                )
             except ValueError:
                 continue
     return None, None, "unaligned"

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import copy
 import json
 from contextlib import asynccontextmanager
@@ -11,12 +12,14 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
+import httpx
 import pytest
 
 from llm_d_lens.hardware.registry import get_profile
 from llm_d_lens.hardware.telemetry import DEVICE_RESULT_KEYS
 from llm_d_lens.monitoring.profiling import service as profiling_service
 from llm_d_lens.monitoring.prometheus import PrometheusEndpoint
+from llm_d_lens.simulation import service as simulation_service
 from llm_d_lens.simulation import telemetry_post
 from llm_d_lens.simulation.backends.analytics import latency_heatmap
 from llm_d_lens.simulation.forensics import (
@@ -15067,3 +15070,235 @@ def test_sanitize_remerges_stored_misaligned_series_only_when_per_target_views_e
     assert fixed["summary"]["host_cpu_usage_percent"]["mean"] == 5.0
     # Idempotent once aligned.
     assert telemetry_post.sanitize_server_telemetry(fixed)["series"] == fixed["series"]
+
+
+def test_resolve_wall_clock_extends_to_phase_end_plus_scrape_grace() -> None:
+    origin = 1_767_225_600.0  # 2026-01-01T00:00:00Z
+    task = _make_task("c10c0001", duration_seconds=40)
+    task.completed_at = "2026-01-01T00:01:00Z"
+    records = [
+        ArtifactRecord(
+            request_id="failed-1",
+            arrived=origin,
+            completed=origin + 10.0,
+            successful=False,
+            status_code=404,
+            error="HTTP 404",
+        )
+    ]
+
+    start, end, alignment = telemetry_post._resolve_wall_clock(
+        task,
+        records,
+        time_origin=origin,
+        duration_seconds=40.0,
+    )
+
+    assert alignment == "basetime"
+    assert start == origin
+    # The failed request ended at :10, but the phase ended at :60. Keep the
+    # window open through the phase end plus one scrape-interval grace.
+    assert end == pytest.approx(origin + 60.0 + telemetry_post._TELEMETRY_WINDOW_GRACE_SECONDS)
+
+
+def test_resolve_wall_clock_adds_scrape_grace_without_phase_end() -> None:
+    origin = 1_767_225_600.0
+    task = _make_task("c10c0002", duration_seconds=40)
+    records = [
+        ArtifactRecord(
+            request_id="failed-1",
+            arrived=origin,
+            completed=origin + 10.0,
+            successful=False,
+            status_code=404,
+            error="HTTP 404",
+        )
+    ]
+
+    _start, end, _alignment = telemetry_post._resolve_wall_clock(
+        task,
+        records,
+        time_origin=origin,
+        duration_seconds=40.0,
+    )
+
+    assert end == pytest.approx(origin + 10.0 + telemetry_post._TELEMETRY_WINDOW_GRACE_SECONDS)
+
+
+def test_resolve_wall_clock_keeps_successful_run_window_tight() -> None:
+    origin = 1_767_225_600.0
+    task = _make_task("c10c0008", duration_seconds=40)
+    # Simulate teardown/parse/copy-back finishing ten minutes after traffic.
+    task.completed_at = "2026-01-01T00:10:00Z"
+    records = [
+        ArtifactRecord(
+            request_id="ok-1",
+            arrived=origin,
+            completed=origin + 10.0,
+            successful=True,
+            status_code=200,
+        )
+    ]
+
+    _start, end, _alignment = telemetry_post._resolve_wall_clock(
+        task,
+        records,
+        time_origin=origin,
+        duration_seconds=40.0,
+    )
+
+    assert end == pytest.approx(origin + 10.0)
+
+
+def test_resolve_wall_clock_extends_short_successful_run_to_one_scrape_interval() -> None:
+    origin = 1_767_225_600.0
+    task = _make_task("c10c0009", duration_seconds=40)
+    records = [
+        ArtifactRecord(
+            request_id="ok-1",
+            arrived=origin,
+            completed=origin + 1.0,
+            successful=True,
+            status_code=200,
+        )
+    ]
+
+    _start, end, _alignment = telemetry_post._resolve_wall_clock(
+        task,
+        records,
+        time_origin=origin,
+        duration_seconds=40.0,
+    )
+
+    assert end == pytest.approx(origin + telemetry_post._TELEMETRY_MIN_WINDOW_SECONDS)
+
+
+@pytest.mark.asyncio
+async def test_query_serving_scrape_state_requires_healthy_and_measured_pod() -> None:
+    queries: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        query = request.url.params.get("query", "")
+        queries.append(query)
+        if query.startswith("up{"):
+            result = [{"metric": {"pod": "vllm-0"}, "value": [1, "1"]}]
+        else:
+            result = [{"metric": {"pod": "vllm-0"}, "value": [1, "2"]}]
+        return httpx.Response(200, json={"status": "success", "data": {"result": result}})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler), base_url="http://prom:9090") as client:
+        ready, metadata = await simulation_service._query_serving_scrape_state(client, "ns-1")
+
+    assert ready is True
+    assert metadata["serving_pods"] == ["vllm-0"]
+    assert metadata["healthy_targets"] == 1
+    assert metadata["measured_targets"] == 1
+    assert any("sglang:num_running_reqs" in query for query in queries)
+
+
+@pytest.mark.asyncio
+async def test_scrape_readiness_gate_polls_until_ready(monkeypatch: pytest.MonkeyPatch) -> None:
+    task = _make_task("c10c0003", endpoint_mode="deployment", endpoint_namespace="ns-1", endpoint_cluster_id="c-1")
+    calls: list[str] = []
+    logs: list[str] = []
+    client_creations: list[int] = []
+
+    async def fake_endpoint(_cluster_id):
+        return PrometheusEndpoint(base_url="http://prom:9090", source="test")
+
+    def fake_client(*_args, **_kwargs):
+        client_creations.append(1)
+        return httpx.AsyncClient(transport=httpx.MockTransport(lambda _request: httpx.Response(200)))
+
+    async def fake_state(_client, namespace):
+        calls.append(namespace)
+        return (
+            len(calls) > 1,
+            {"namespace": namespace, "healthy_targets": 1, "measured_targets": 1, "serving_pods": ["vllm-0"]},
+        )
+
+    monkeypatch.setattr(simulation_service, "_prometheus_endpoint", fake_endpoint)
+    monkeypatch.setattr(simulation_service, "create_prometheus_client", fake_client)
+    monkeypatch.setattr(simulation_service, "_query_serving_scrape_state", fake_state)
+    monkeypatch.setattr(simulation_service, "_SCRAPE_READY_POLL_SECONDS", 0.0)
+
+    metadata = await simulation_service._wait_for_serving_metrics_readiness(task, logs.append, timeout_seconds=5.0)
+
+    assert metadata is not None and metadata["serving_pods"] == ["vllm-0"]
+    assert calls == ["ns-1", "ns-1"]
+    assert client_creations == [1]  # one client reused across polls
+    assert any("starting benchmark" in line for line in logs)
+
+
+@pytest.mark.asyncio
+async def test_scrape_readiness_gate_times_out_with_warning(monkeypatch: pytest.MonkeyPatch) -> None:
+    task = _make_task("c10c0004", endpoint_mode="deployment", endpoint_namespace="ns-1", endpoint_cluster_id="c-1")
+    logs: list[str] = []
+
+    async def fake_endpoint(_cluster_id):
+        return PrometheusEndpoint(base_url="http://prom:9090", source="test")
+
+    async def fake_state(_client, namespace):
+        return False, {"namespace": namespace, "healthy_targets": 0, "measured_targets": 0, "serving_pods": []}
+
+    monkeypatch.setattr(simulation_service, "_prometheus_endpoint", fake_endpoint)
+    monkeypatch.setattr(
+        simulation_service,
+        "create_prometheus_client",
+        lambda *_args, **_kwargs: httpx.AsyncClient(
+            transport=httpx.MockTransport(lambda _request: httpx.Response(200))
+        ),
+    )
+    monkeypatch.setattr(simulation_service, "_query_serving_scrape_state", fake_state)
+
+    metadata = await simulation_service._wait_for_serving_metrics_readiness(task, logs.append, timeout_seconds=0.0)
+
+    assert metadata is not None
+    assert any("Prometheus has not scraped the model server yet" in line for line in logs)
+
+
+@pytest.mark.asyncio
+async def test_scrape_readiness_gate_skips_when_prometheus_unavailable(monkeypatch: pytest.MonkeyPatch) -> None:
+    task = _make_task("c10c0005", endpoint_mode="deployment", endpoint_namespace="ns-1", endpoint_cluster_id="c-1")
+    logs: list[str] = []
+
+    async def fake_endpoint(_cluster_id):
+        return None
+
+    async def fail_state(*_args, **_kwargs):
+        raise AssertionError("scrape state must not be queried when Prometheus is unavailable")
+
+    monkeypatch.setattr(simulation_service, "_prometheus_endpoint", fake_endpoint)
+    monkeypatch.setattr(simulation_service, "_query_serving_scrape_state", fail_state)
+
+    assert await simulation_service._wait_for_serving_metrics_readiness(task, logs.append) is None
+    assert any("skipping serving-metrics scrape readiness check" in line for line in logs)
+
+
+@pytest.mark.asyncio
+async def test_scrape_readiness_gate_skips_non_deployment_tasks(monkeypatch: pytest.MonkeyPatch) -> None:
+    task = _make_task("c10c0006", endpoint_mode="external", endpoint_namespace="ns-1", endpoint_cluster_id="c-1")
+
+    async def fail_endpoint(_cluster_id):
+        raise AssertionError("Prometheus must not be resolved for non-deployment tasks")
+
+    monkeypatch.setattr(simulation_service, "_prometheus_endpoint", fail_endpoint)
+
+    assert await simulation_service._wait_for_serving_metrics_readiness(task, lambda _line: None) is None
+
+
+@pytest.mark.asyncio
+async def test_scrape_readiness_gate_raises_when_cancelled(monkeypatch: pytest.MonkeyPatch) -> None:
+    task = _make_task("c10c0007", endpoint_mode="deployment", endpoint_namespace="ns-1", endpoint_cluster_id="c-1")
+    cancel_event = asyncio.Event()
+    cancel_event.set()
+
+    async def fail_endpoint(_cluster_id):
+        raise AssertionError("Prometheus must not be resolved once cancellation was requested")
+
+    monkeypatch.setattr(simulation_service, "_prometheus_endpoint", fail_endpoint)
+
+    with pytest.raises(simulation_service.SimulationCancelledError):
+        await simulation_service._wait_for_serving_metrics_readiness(
+            task, lambda _line: None, timeout_seconds=5.0, cancel_event=cancel_event
+        )

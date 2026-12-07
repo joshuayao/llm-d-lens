@@ -574,6 +574,10 @@ async def test_lifecycle_persists_snapshot_before_traffic_and_verifies_before_in
             raise service.SimulationError("Failed after measurement")
         return result
 
+    async def skip_scrape_readiness(*_args, **_kwargs):
+        return None
+
+    monkeypatch.setattr(service, "_wait_for_serving_metrics_readiness", skip_scrape_readiness)
     monkeypatch.setattr(evidence, "capture_simulation_context", capture)
     monkeypatch.setattr(evidence, "verify_simulation_context", verify)
     monkeypatch.setattr(evidence, "ingest_simulation_task", ingest_after_verification)
@@ -609,6 +613,50 @@ async def test_lifecycle_persists_snapshot_before_traffic_and_verifies_before_in
         assert record is not None
         assert record.outcome == ("succeeded" if terminal_status == "completed" else "failed")
         assert saved.benchmark_evidence["ingestion"]["status"] == "stored"
+    service.reset_service_state()
+
+
+@pytest.mark.asyncio
+async def test_gate_cancellation_stops_before_traffic(task, monkeypatch, tmp_path):
+    monkeypatch.setenv("LENS_DATA_DIR", str(tmp_path))
+    service.reset_service_state()
+    task.status = "queued"
+    task.result = None
+
+    async def cancel_gate(_task, _log, **_kwargs):
+        raise service.SimulationCancelledError("Simulation was cancelled")
+
+    async def fail_run(*_args, **_kwargs):
+        raise AssertionError("backend traffic must not start after gate cancellation")
+
+    monkeypatch.setattr(service, "_wait_for_serving_metrics_readiness", cancel_gate)
+    monkeypatch.setattr(
+        service,
+        "_resolve_task_endpoint_url",
+        AsyncMock(
+            return_value=service.ResolvedTaskEndpoint(
+                url=task.endpoint_url,
+                cluster_id=task.endpoint_cluster_id,
+                namespace=task.endpoint_namespace,
+            )
+        ),
+    )
+    monkeypatch.setattr(evidence, "capture_simulation_context", AsyncMock())
+    monkeypatch.setattr(evidence, "verify_simulation_context", AsyncMock())
+    monkeypatch.setattr(
+        service,
+        "get_backend",
+        lambda _: SimpleNamespace(
+            descriptor=lambda: SimpleNamespace(version="0.12.0"),
+            run=fail_run,
+        ),
+    )
+
+    await service._run_task(task)
+
+    saved = SimulationTaskDao().get(task.id)
+    assert saved.status == "cancelled"
+    assert saved.completed_at
     service.reset_service_state()
 
 

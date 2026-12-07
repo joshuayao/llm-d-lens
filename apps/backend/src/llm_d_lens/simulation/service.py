@@ -13,7 +13,7 @@ import re
 import shutil
 import threading
 import uuid
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -30,6 +30,8 @@ from llm_d_lens.db.dao.simulation_task import SimulationTaskDao
 from llm_d_lens.infrastructure.artifacts.store import artifact_uri, register_artifacts
 from llm_d_lens.infrastructure.hostos import current_host
 from llm_d_lens.infrastructure.storage.paths import storage_path
+from llm_d_lens.monitoring.profiling.service import _prometheus_endpoint, _safe_promql_namespace
+from llm_d_lens.monitoring.prometheus import create_prometheus_client, query_vector
 
 from .backends import (
     completion_timeline_from_artifacts,
@@ -50,6 +52,7 @@ from .errors import (
     SimulationResultParseError,
 )
 from .forensics import analyze_forensics
+from .incluster import resolve_incluster_target
 from .models import (
     SimulationAIAnalysisRequest,
     SimulationAIAnalysisResponse,
@@ -459,6 +462,163 @@ def _positive_environment(name: str, default: int) -> int:
     except ValueError:
         return default
     return value if value > 0 else default
+
+
+_SCRAPE_READY_TIMEOUT_ENV = "SIMULATION_SCRAPE_READY_TIMEOUT_SECONDS"
+_DEFAULT_SCRAPE_READY_TIMEOUT_SECONDS = 90
+_SCRAPE_READY_POLL_SECONDS = 2.5
+#: Running-request gauges for the model-server runtimes this stack deploys.
+#: There is no engine-metric registry; keep the list explicit and small.
+_SERVING_ENGINE_RUNNING_METRICS = ("vllm:num_requests_running", "sglang:num_running_reqs")
+
+
+def _prom_scalar(entry: Mapping[str, Any]) -> float | None:
+    value = entry.get("value")
+    if not isinstance(value, (list, tuple)) or len(value) < 2:
+        return None
+    try:
+        parsed = float(value[1])
+    except (TypeError, ValueError):
+        return None
+    return parsed if math.isfinite(parsed) else None
+
+
+def _metric_pod(entry: Mapping[str, Any]) -> str | None:
+    metric = entry.get("metric")
+    if not isinstance(metric, Mapping):
+        return None
+    pod = str(metric.get("pod") or "").strip()
+    return pod or None
+
+
+async def _query_serving_scrape_state(client: Any, namespace: str) -> tuple[bool, dict[str, Any]]:
+    """Check whether Prometheus has scraped the namespace's model servers yet.
+
+    ``up`` confirms a target is reachable, while ``count_over_time`` on a
+    running-requests gauge confirms at least two samples so rate queries used
+    by the collector can span scrapes. A pod must satisfy both when pod labels
+    are present. vLLM and SGLang are the model-server runtimes whose metrics
+    this deployment stack emits.
+    """
+    safe_ns = _safe_promql_namespace(namespace)
+    sample_matcher = f'{{namespace="{safe_ns}"}}'
+    sample_query = " or ".join(
+        f"count_over_time({metric}{sample_matcher}[30s])" for metric in _SERVING_ENGINE_RUNNING_METRICS
+    )
+    up_rows, sample_rows = await asyncio.gather(
+        query_vector(client, f"up{sample_matcher}"),
+        query_vector(client, sample_query),
+    )
+    healthy = [entry for entry in up_rows or () if isinstance(entry, Mapping) and _prom_scalar(entry) == 1.0]
+    measured = [
+        entry for entry in sample_rows or () if isinstance(entry, Mapping) and (_prom_scalar(entry) or 0.0) >= 2.0
+    ]
+    healthy_pods = {pod for entry in healthy if (pod := _metric_pod(entry))}
+    measured_pods = {pod for entry in measured if (pod := _metric_pod(entry))}
+    matched_pods = healthy_pods & measured_pods
+    # Some deployments omit a pod label on one side; fall back to the
+    # namespace-level signal rather than waiting forever.
+    ready = bool(matched_pods) if healthy_pods and measured_pods else bool(healthy) and bool(measured)
+    serving_pods = sorted(matched_pods)
+    return ready, {
+        "namespace": namespace,
+        "healthy_targets": len(healthy),
+        "measured_targets": len(measured),
+        "serving_pods": serving_pods,
+    }
+
+
+async def _wait_for_serving_metrics_readiness(
+    task: SimulationTask,
+    log: Callable[[str], None],
+    *,
+    timeout_seconds: float | None = None,
+    cancel_event: asyncio.Event | None = None,
+) -> dict[str, Any] | None:
+    """Wait (bounded) for Prometheus to scrape the deployment's model servers.
+
+    Applies only to in-cluster deployment benchmarks whose Lens-owned
+    Prometheus telemetry is enabled. A timeout is not fatal: the benchmark
+    still runs, with a clear warning that serving metrics may be missing.
+    """
+    target = resolve_incluster_target(task)
+    if target is None:
+        return None
+    options = task.simulation.backend_options
+    if not options.get("collect_server_telemetry", True):
+        return None
+    if cancel_event is not None and cancel_event.is_set():
+        raise SimulationCancelledError("Simulation was cancelled")
+    namespace, cluster_id = target
+    if timeout_seconds is None:
+        timeout_seconds = float(_positive_environment(_SCRAPE_READY_TIMEOUT_ENV, _DEFAULT_SCRAPE_READY_TIMEOUT_SECONDS))
+    timeout_seconds = max(0.0, timeout_seconds)
+    try:
+        endpoint = await _prometheus_endpoint(cluster_id)
+    except Exception as error:  # noqa: BLE001 - readiness probing must not fail the run
+        log(
+            "Warning: could not resolve Prometheus for serving-metrics readiness: "
+            f"{redact_secret_text(str(error), max_len=200)}"
+        )
+        return None
+    if endpoint is None:
+        log("Prometheus is not configured or reachable; skipping serving-metrics scrape readiness check")
+        return None
+    try:
+        client_context = create_prometheus_client(endpoint, timeout=5.0)
+    except Exception as error:  # noqa: BLE001 - readiness probing must not fail the run
+        log(
+            "Warning: could not create Prometheus client for serving-metrics readiness: "
+            f"{redact_secret_text(str(error), max_len=200)}"
+        )
+        return None
+    loop = asyncio.get_running_loop()
+    started = loop.time()
+    next_progress = 10.0
+    log(f"Waiting up to {timeout_seconds:.0f}s for Prometheus to scrape model serving targets in namespace {namespace}")
+    async with client_context as client:
+        while True:
+            if cancel_event is not None and cancel_event.is_set():
+                raise SimulationCancelledError("Simulation was cancelled")
+            try:
+                ready, metadata = await _query_serving_scrape_state(client, namespace)
+            except Exception as error:  # noqa: BLE001 - readiness probing must not fail the run
+                log(
+                    "Warning: serving-metrics scrape readiness check failed: "
+                    f"{redact_secret_text(str(error), max_len=200)}; continuing"
+                )
+                return None
+            elapsed = loop.time() - started
+            if ready:
+                pods = ", ".join(metadata.get("serving_pods") or []) or "none labeled"
+                log(
+                    f"Prometheus is scraping model serving targets in namespace {namespace} "
+                    f"(after {elapsed:.0f}s; healthy={metadata.get('healthy_targets', 0)}, "
+                    f"measured={metadata.get('measured_targets', 0)}; serving pods: {pods}); starting benchmark"
+                )
+                return metadata
+            if elapsed >= timeout_seconds:
+                log(
+                    "Warning: Prometheus has not scraped the model server yet; serving metrics may be missing "
+                    f"(healthy={metadata.get('healthy_targets', 0)}, measured={metadata.get('measured_targets', 0)} "
+                    f"in namespace {namespace})"
+                )
+                return metadata
+            if elapsed >= next_progress:
+                log(
+                    f"Waiting for Prometheus to scrape model serving targets in namespace {namespace} "
+                    f"({elapsed:.0f}s elapsed)"
+                )
+                next_progress += 10.0
+            pause = min(_SCRAPE_READY_POLL_SECONDS, max(0.0, timeout_seconds - elapsed))
+            if cancel_event is None:
+                await asyncio.sleep(pause)
+                continue
+            try:
+                await asyncio.wait_for(cancel_event.wait(), timeout=pause)
+            except TimeoutError:
+                continue
+            raise SimulationCancelledError("Simulation was cancelled")
 
 
 def task_root() -> Path:
@@ -4000,6 +4160,11 @@ async def _run_task(task: SimulationTask) -> None:
                 task.model_access_token_id,
                 ttl_seconds=ttl_seconds,
             )
+        # Deployment monitoring (PodMonitor/ServiceMonitor) is installed by the
+        # deploy worker when the deployment becomes READY; Prometheus can take
+        # a while to load and scrape those targets. Wait for the first serving
+        # samples before starting traffic so the telemetry window is not empty.
+        await _wait_for_serving_metrics_readiness(task, log, cancel_event=context.cancel_event)
         task.result = await backend.run(task, context)
         terminal_status = "completed"
         task.progress_percent = 98

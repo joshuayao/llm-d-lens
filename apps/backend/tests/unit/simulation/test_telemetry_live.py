@@ -718,7 +718,8 @@ async def test_incluster_wraps_stdin_omits_pod_env_and_redacts_stderr(tmp_path: 
     monkeypatch.setattr(incluster, "_wait_pod_running", AsyncMock())
     monkeypatch.setattr(incluster, "_pod_mkdirs", AsyncMock())
     monkeypatch.setattr(incluster, "_copy_into_pod", AsyncMock())
-    monkeypatch.setattr(incluster, "_copy_out_of_pod", AsyncMock(return_value=True))
+    copy_out = AsyncMock(return_value=True)
+    monkeypatch.setattr(incluster, "_copy_out_of_pod", copy_out)
     monkeypatch.setattr(incluster, "_delete_pod", AsyncMock())
     monkeypatch.setattr(incluster, "kubeconfig_environment", lambda _cid: {"KUBECONFIG": "/tmp/kc"})
     monkeypatch.setattr(incluster, "spawn", fake_spawn)
@@ -783,6 +784,126 @@ async def test_incluster_wraps_stdin_omits_pod_env_and_redacts_stderr(tmp_path: 
         )
     assert delegated not in str(proc_exc.value)
     assert "[REDACTED]" in str(proc_exc.value)
+
+    # A failed in-pod run surfaces the per-request failure reason (collected
+    # from the pod's artifacts) rather than the readiness sentinel/kubectl noise.
+    detail_dir = tmp_path / "artifacts-detail"
+    detail_dir.mkdir()
+    (detail_dir / "profile_export.jsonl").write_text(
+        "\n".join(json.dumps(_per_request_404_record()) for _ in range(2)) + "\n",
+        encoding="utf-8",
+    )
+
+    async def fake_sentinel_spawn(argv, **kwargs):
+        return _FakeProcess(f"{incluster._TOOL_READY_SENTINEL}\ncommand terminated with exit code 1\n".encode())
+
+    monkeypatch.setattr(incluster, "spawn", fake_sentinel_spawn)
+    copy_out.reset_mock()
+    with pytest.raises(SimulationExecutionError) as detail_exc:
+        await incluster.execute_command_in_pod(
+            namespace="ns",
+            cluster_id="cluster-1",
+            task_dir=tmp_path,
+            executable="aiperf",
+            args=[],
+            artifact_dir=detail_dir,
+            timeout_seconds=30,
+            context=ctx,
+        )
+    detail_text = str(detail_exc.value)
+    assert "All 2 requests failed: HTTP 404 Model not found — no model service for 'Qwen/Qwen3-0.6B'" in detail_text
+    assert incluster._TOOL_READY_SENTINEL not in detail_text
+    assert "command terminated" not in detail_text
+    # The failure path copies once; the outer finally must not copy again.
+    assert copy_out.await_count == 1
+
+
+def _per_request_404_record() -> dict:
+    return {
+        "metadata": {"benchmark_phase": "profiling"},
+        "metrics": {},
+        "error": {
+            "code": 404,
+            "type": "Not Found",
+            "message": json.dumps(
+                {
+                    "type": "about:blank",
+                    "status": 404,
+                    "title": "Model not found",
+                    "detail": "no model service for 'Qwen/Qwen3-0.6B'",
+                    "code": "model_not_found",
+                }
+            ),
+        },
+    }
+
+
+def test_failure_detail_prefers_per_request_error_and_strips_sentinel(tmp_path: Path):
+    from llm_d_lens.simulation.process import failure_detail
+
+    artifact_dir = tmp_path / "artifacts"
+    artifact_dir.mkdir()
+    stderr_path = artifact_dir / "stderr.log"
+    stderr_path.write_text(
+        f"{incluster._TOOL_READY_SENTINEL}\ncommand terminated with exit code 1\n",
+        encoding="utf-8",
+    )
+    (artifact_dir / "stdout.log").write_text(
+        "14:24:34.558 ERROR    All 174 inference request(s) failed; no successful responses were collected. "
+        "(system_controller.py:2739)\n",
+        encoding="utf-8",
+    )
+    (artifact_dir / "profile_export.jsonl").write_text(
+        "\n".join(json.dumps(_per_request_404_record()) for _ in range(174)) + "\n",
+        encoding="utf-8",
+    )
+
+    detail = failure_detail(
+        artifact_dir,
+        stderr_path=stderr_path,
+        ignore_markers=(incluster._TOOL_READY_SENTINEL,),
+    )
+
+    assert detail == "All 174 requests failed: HTTP 404 Model not found — no model service for 'Qwen/Qwen3-0.6B'"
+    assert incluster._TOOL_READY_SENTINEL not in detail
+    assert "command terminated" not in detail
+
+
+def test_failure_detail_redacts_before_truncating_the_stderr_tail(tmp_path: Path):
+    from llm_d_lens.simulation.process import failure_detail
+
+    delegated = "lens-mk-sel.eyJ2IjoxLCJ0aWQiOiJtYXQtMSJ9.secretSig123"
+    artifact_dir = tmp_path / "artifacts"
+    artifact_dir.mkdir()
+    stderr_path = artifact_dir / "stderr.log"
+    # The secret sits across the truncation boundary; a truncate-then-redact
+    # path would keep an unrecognizable token suffix.
+    stderr_path.write_text("A" * 590 + delegated + "B" * 100, encoding="utf-8")
+
+    detail = failure_detail(artifact_dir, stderr_path=stderr_path)
+
+    assert delegated not in detail
+    assert "secretSig123" not in detail
+    assert "[REDACTED]" in detail
+
+
+def test_failure_detail_falls_back_to_final_tool_error_without_per_request_artifacts(tmp_path: Path):
+    from llm_d_lens.simulation.process import failure_detail
+
+    artifact_dir = tmp_path / "artifacts"
+    artifact_dir.mkdir()
+    stderr_path = artifact_dir / "stderr.log"
+    stderr_path.write_text(f"{incluster._TOOL_READY_SENTINEL}\n", encoding="utf-8")
+    (artifact_dir / "stdout.log").write_text(
+        "14:24:34.558 ERROR    All 174 inference request(s) failed; no successful responses were collected. "
+        "(system_controller.py:2739)\n",
+        encoding="utf-8",
+    )
+
+    detail = failure_detail(artifact_dir, stderr_path=stderr_path, ignore_markers=(incluster._TOOL_READY_SENTINEL,))
+
+    assert detail.startswith("All 174 inference request(s) failed")
+    assert incluster._TOOL_READY_SENTINEL not in detail
 
 
 def _forbid_k8s_calls(monkeypatch: pytest.MonkeyPatch) -> None:

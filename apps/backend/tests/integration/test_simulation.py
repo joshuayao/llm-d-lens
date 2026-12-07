@@ -32,6 +32,7 @@ from llm_d_lens.simulation.endpoints import models_url
 from llm_d_lens.simulation.errors import (
     SimulationCancelledError,
     SimulationConfigurationError,
+    SimulationExecutionError,
 )
 from llm_d_lens.simulation.incluster import resolve_incluster_target
 from llm_d_lens.simulation.models import (
@@ -1005,6 +1006,32 @@ async def test_aiperf_command_passes_api_key_and_redacts_it_in_logs(simulation_r
     logged = _command_for_log("aiperf", args)
     assert "lens-mk-super-secret" not in logged
     assert "<redacted>" in logged
+
+
+@pytest.mark.asyncio
+async def test_aiperf_disables_own_server_metrics_for_in_cluster_lens_telemetry(simulation_root):
+    trace = simulation_root / "datasets" / "mooncake_trace.jsonl"
+    trace.write_text(
+        json.dumps({"timestamp": 0, "input_length": 2, "output_length": 3, "hash_ids": []}) + "\n",
+        encoding="utf-8",
+    )
+    task = task_record(simulation_root, "1234abcd")
+    update_trace(task, path=trace.name)
+    task.endpoint_mode = "deployment"
+    task.endpoint_namespace = "ns-1"
+
+    args = (await AIPerfBackend().command(task)).args
+    assert "--no-server-metrics" in args
+
+    # In-cluster discovery is broken regardless of whether Lens collects its
+    # own telemetry, so the flag stays on.
+    update_simulation(task, backend_options={"collect_server_telemetry": False})
+    args = (await AIPerfBackend().command(task)).args
+    assert "--no-server-metrics" in args
+
+    task.endpoint_mode = "external"
+    args = (await AIPerfBackend().command(task)).args
+    assert "--no-server-metrics" not in args
 
 
 @pytest.mark.asyncio
@@ -2468,6 +2495,136 @@ async def test_tolerated_host_timeout_marks_artifacts_incomplete(simulation_root
     )
     assert result.timed_out
     assert context.artifacts_incomplete
+
+
+@pytest.mark.asyncio
+async def test_nonzero_exit_with_only_the_ready_sentinel_surfaces_the_request_error(simulation_root, monkeypatch):
+    from llm_d_lens.simulation import incluster
+
+    artifacts = simulation_root / "sentinel-failure"
+    artifacts.mkdir()
+    (artifacts / "profile_export.jsonl").write_text(
+        json.dumps({"request_id": "failed-1", "error": {"code": 404, "message": "model not found"}}) + "\n",
+        encoding="utf-8",
+    )
+    pod = incluster._PodHandle("test-pod", "default", None)
+    monkeypatch.setattr(incluster, "_create_pod", AsyncMock(return_value=pod))
+    monkeypatch.setattr(incluster, "_wait_pod_running", AsyncMock())
+    monkeypatch.setattr(incluster, "_pod_mkdirs", AsyncMock())
+    monkeypatch.setattr(incluster, "_copy_into_pod", AsyncMock())
+    monkeypatch.setattr(incluster, "_copy_out_of_pod", AsyncMock())
+    monkeypatch.setattr(incluster, "_delete_pod", AsyncMock())
+
+    script = "import sys; print('__llm_d_lens_tool_ready__', file=sys.stderr, flush=True); sys.exit(1)"
+
+    async def fake_spawn(_argv, **kwargs):
+        return await asyncio.create_subprocess_exec(
+            sys.executable,
+            "-c",
+            script,
+            stdin=kwargs.get("stdin"),
+            stdout=kwargs.get("stdout"),
+            stderr=kwargs.get("stderr"),
+        )
+
+    monkeypatch.setattr(incluster, "spawn", fake_spawn)
+    context = RunContext(asyncio.Event(), lambda _message: None, lambda *_args: None)
+
+    with pytest.raises(SimulationExecutionError) as excinfo:
+        await incluster.execute_command_in_pod(
+            namespace="default",
+            cluster_id=None,
+            task_dir=simulation_root,
+            executable="aiperf",
+            args=[],
+            artifact_dir=artifacts,
+            timeout_seconds=30,
+            context=context,
+        )
+
+    message = str(excinfo.value)
+    assert "HTTP 404" in message
+    assert "model not found" in message
+    assert "__llm_d_lens_tool_ready__" not in message
+
+
+def test_a_late_first_scrape_does_not_truncate_the_telemetry_window(simulation_root):
+    from llm_d_lens.simulation import telemetry_post
+
+    origin = 1_767_225_600.0  # 2026-01-01T00:00:00Z
+    task = task_record(simulation_root, "c10c0001")
+    task.completed_at = "2026-01-01T00:01:00Z"
+    records = [
+        ArtifactRecord(
+            request_id="failed-1",
+            arrived=origin,
+            completed=origin + 10.0,
+            successful=False,
+            status_code=404,
+            error="HTTP 404",
+        )
+    ]
+
+    start, end, alignment = telemetry_post._resolve_wall_clock(
+        task,
+        records,
+        time_origin=origin,
+        duration_seconds=40.0,
+    )
+
+    assert alignment == "basetime"
+    assert start == origin
+    # The only request failed early; keep the window open through the profiling
+    # phase end plus one scrape interval so a late first scrape still lands.
+    assert end == pytest.approx(origin + 60.0 + telemetry_post._TELEMETRY_WINDOW_GRACE_SECONDS)
+
+
+@pytest.mark.asyncio
+async def test_scrape_gate_waits_for_the_first_scrape_then_warns_on_timeout(simulation_root, monkeypatch):
+    from llm_d_lens.monitoring.prometheus import PrometheusEndpoint
+
+    task = task_record(simulation_root, "c10c0002").model_copy(
+        update={
+            "endpoint_mode": "deployment",
+            "endpoint_namespace": "ns-1",
+            "endpoint_cluster_id": "cluster-1",
+        }
+    )
+    polls: list[str] = []
+    logs: list[str] = []
+
+    async def fake_endpoint(_cluster_id):
+        return PrometheusEndpoint(base_url="http://prom:9090", source="test")
+
+    async def ready_after_one(_client, namespace):
+        polls.append(namespace)
+        return (
+            len(polls) > 1,
+            {"namespace": namespace, "healthy_targets": 1, "measured_targets": 1, "serving_pods": ["vllm-0"]},
+        )
+
+    monkeypatch.setattr(simulation_service, "_prometheus_endpoint", fake_endpoint)
+    monkeypatch.setattr(simulation_service, "_query_serving_scrape_state", ready_after_one)
+    monkeypatch.setattr(simulation_service, "_SCRAPE_READY_POLL_SECONDS", 0.0)
+
+    metadata = await simulation_service._wait_for_serving_metrics_readiness(task, logs.append, timeout_seconds=5.0)
+
+    assert metadata is not None and metadata["serving_pods"] == ["vllm-0"]
+    assert polls == ["ns-1", "ns-1"]
+    assert any("starting benchmark" in line for line in logs)
+
+    timeout_logs: list[str] = []
+
+    async def never_ready(_client, namespace):
+        return False, {"namespace": namespace, "healthy_targets": 0, "measured_targets": 0, "serving_pods": []}
+
+    monkeypatch.setattr(simulation_service, "_query_serving_scrape_state", never_ready)
+    metadata = await simulation_service._wait_for_serving_metrics_readiness(
+        task, timeout_logs.append, timeout_seconds=0.0
+    )
+
+    assert metadata is not None
+    assert any("has not scraped the model server yet" in line for line in timeout_logs)
 
 
 @pytest.mark.asyncio

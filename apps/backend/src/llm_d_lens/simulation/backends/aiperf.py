@@ -611,6 +611,13 @@ class AIPerfBackend(CommandBackend):
                 "1.0",
             ]
         )
+        if task.endpoint_mode == "deployment":
+            # AIPerf runs in-cluster here and its Kubernetes endpoint discovery
+            # talks to the API server with a CA it does not trust (0.14.0 has
+            # no discovery-only switch). Lens ignores AIPerf's server-metrics
+            # export, so disable that collection for every in-cluster run to
+            # avoid the failed discovery call even when Lens telemetry is off.
+            args.append("--no-server-metrics")
         if self._supports_inferencex_agentx_mvp(runtime_trace, trace, options):
             args.extend(["--scenario", self.INFERENCEX_AGENTX_MVP_SCENARIO])
             if (
