@@ -1505,6 +1505,7 @@ async def read_bootstrap_marker(
         "present": present,
         "status": "completed" if present else (marker_status or "missing"),
         "verified": present,
+        "clusterId": marker_cluster if isinstance(marker_cluster, str) else None,
         "bootstrapDigest": bootstrap_digest,
         "eppAuthDelegator": epp_auth_delegator,
         "managedNamespaceLabels": data.get("managedNamespaceLabels") or "{}",
@@ -1730,6 +1731,90 @@ def epp_bound_in_namespace(
     return "*" in granted or bool(service_accounts) and set(service_accounts) <= granted
 
 
+def _marker_epp_service_accounts(marker: Mapping[str, Any]) -> list[str]:
+    raw = marker.get("eppServiceAccounts")
+    if isinstance(raw, str):
+        return [item.strip() for item in raw.split(",") if item.strip()]
+    if isinstance(raw, (list, tuple, set)):
+        return [str(item).strip() for item in raw if str(item).strip()]
+    return []
+
+
+def bootstrap_marker_authorizes(
+    marker: Mapping[str, Any] | None,
+    *,
+    namespace: str,
+    cluster_id: str | None = None,
+    subject: str | None = None,
+    epp_service_accounts: Sequence[str] = (),
+    epp_coverage: Mapping[str, set[str]] | None = None,
+    require_epp: bool = False,
+) -> bool:
+    """Whether a bootstrap completion marker authorizes this target.
+
+    This is the single marker-validity rule shared by the permission preflight,
+    the deployment pool availability check and the deploy-time 403 fallback.
+    Pool namespaces are cluster-global, so the local Lens registration id is not
+    part of their identity; a marker written for the same physical cluster by an
+    older registration stays valid. Other namespaces still reject a foreign
+    ``clusterId``.
+
+    EPP coverage is decided from live ClusterRoleBindings when ``epp_coverage``
+    is available; a readable binding that lacks the namespace Group means the
+    permission preflight asks for the administrator grant. When coverage is
+    unreadable (an edit identity normally cannot list them), the marker is the
+    only evidence: it may prove coverage either with an explicit
+    ``eppServiceAccounts`` list or with the namespace-wide
+    ``namespace_serviceaccounts`` scope. Monitoring now always keeps the
+    namespace Group in that binding, so the scope claim stays true.
+    """
+    if not isinstance(marker, Mapping):
+        return False
+    status = marker.get("status")
+    if isinstance(status, str) and status:
+        if status != "completed":
+            return False
+    elif marker.get("present") is not True:
+        return False
+    marker_namespace = marker.get("namespace")
+    if marker_namespace not in (None, "") and str(marker_namespace) != namespace:
+        return False
+    clean_cluster = (cluster_id or "").strip()
+    marker_cluster = marker.get("clusterId")
+    if (
+        clean_cluster
+        and isinstance(marker_cluster, str)
+        and marker_cluster.strip()
+        and marker_cluster.strip() != clean_cluster
+    ):
+        from llm_d_lens.deploy.namespace_pool import is_pool_namespace
+
+        if not is_pool_namespace(namespace):
+            return False
+    expected_subject = (subject or "").strip()
+    if expected_subject:
+        marker_subject = marker.get("subjectName")
+        if isinstance(marker_subject, str) and marker_subject.strip():
+            actual = marker_subject.strip()
+            if actual != expected_subject and actual != expected_subject.rsplit(":", 1)[-1]:
+                return False
+    requested = [str(item).strip() for item in epp_service_accounts if str(item).strip()]
+    if not requested and not require_epp:
+        return True
+    if epp_coverage is not None:
+        if requested:
+            return epp_bound_in_namespace(epp_coverage, namespace, requested)
+        granted = epp_coverage.get(namespace, set()) | epp_coverage.get("", set())
+        return "*" in granted or bool(granted)
+    if marker.get("eppAuthDelegator") != "applied":
+        return False
+    if not requested:
+        return True
+    if marker.get("eppSubjectScope") == "namespace_serviceaccounts":
+        return True
+    return set(requested).issubset(set(_marker_epp_service_accounts(marker)))
+
+
 async def _epp_coverage_once(cache: list[Any], runner: Any) -> dict[str, set[str]] | None:
     if not cache:
         cache.append(await epp_auth_delegator_coverage(runner))
@@ -1747,6 +1832,8 @@ def _ssar_operation_specs(
     epp_service_accounts: Sequence[str],
     satellite_storage: Mapping[str, Any] | None,
     epp_bound: bool = False,
+    epp_coverage: Mapping[str, set[str]] | None = None,
+    subject: str | None = None,
     namespace_labels: Mapping[str, str] | None = None,
 ) -> list[dict[str, Any]]:
     ns_verbs = ("get", "list", "create", "update", "patch", "delete")
@@ -1802,12 +1889,18 @@ def _ssar_operation_specs(
         },
     ]
     if uses_router:
-        marker_epp_applied = bool(marker.get("present")) and marker.get("eppAuthDelegator") == "applied"
-        marker_sas = set(marker.get("eppServiceAccounts") or ())
-        marker_ns_wide = marker.get("eppSubjectScope") == "namespace_serviceaccounts"
-        all_epp_covered = epp_bound or (
-            marker_epp_applied and (marker_ns_wide or not marker_sas or set(epp_service_accounts).issubset(marker_sas))
-        )
+        if epp_coverage is not None:
+            # Live ClusterRoleBindings are authoritative; a marker can lag behind
+            # a binding that deployment monitoring narrowed in place.
+            all_epp_covered = epp_bound_in_namespace(epp_coverage, namespace, epp_service_accounts)
+        else:
+            all_epp_covered = epp_bound or bootstrap_marker_authorizes(
+                marker,
+                namespace=namespace,
+                subject=subject,
+                epp_service_accounts=epp_service_accounts,
+                require_epp=True,
+            )
         operations.append(
             {
                 "id": "deploy.epp_auth_delegator",
@@ -2049,6 +2142,7 @@ async def _check_multi_target_deployment_permissions(
             runner=active_runner,
             bind_deadline=bind_deadline,
         )
+        epp_coverage = await _epp_coverage_once(epp_coverage_cache, active_runner) if entry["uses_router"] else None
         op_specs = _ssar_operation_specs(
             namespace=namespace,
             namespace_labels=entry["labels"],
@@ -2059,12 +2153,8 @@ async def _check_multi_target_deployment_permissions(
             marker=marker,
             epp_service_accounts=entry["epp_service_accounts"],
             satellite_storage=satellite_storage,
-            epp_bound=entry["uses_router"]
-            and epp_bound_in_namespace(
-                await _epp_coverage_once(epp_coverage_cache, active_runner),
-                namespace,
-                entry["epp_service_accounts"],
-            ),
+            epp_coverage=epp_coverage,
+            subject=identity.get("subject"),
         )
         entry["ns_exists"] = ns_exists
         entry["marker"] = marker
@@ -2235,6 +2325,7 @@ async def check_deployment_permissions(
         runner=active_runner,
         wait_for_bind_seconds=SATELLITE_BIND_WAIT_SECONDS if wait_for_satellite_bind else 0.0,
     )
+    epp_coverage = await epp_auth_delegator_coverage(active_runner) if uses_router else None
     op_specs = _ssar_operation_specs(
         namespace=namespace,
         namespace_labels=labels,
@@ -2245,8 +2336,8 @@ async def check_deployment_permissions(
         marker=marker,
         epp_service_accounts=epp_service_accounts,
         satellite_storage=satellite_storage,
-        epp_bound=uses_router
-        and epp_bound_in_namespace(await epp_auth_delegator_coverage(active_runner), namespace, epp_service_accounts),
+        epp_coverage=epp_coverage,
+        subject=identity.get("subject"),
     )
 
     cluster = cluster_registry.get_cluster(request.cluster_id)

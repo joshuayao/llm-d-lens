@@ -4073,6 +4073,11 @@ async def test_precreate_satellites_applies_every_pool_namespace(monkeypatch):
         assert cluster_id == "cluster-1"
         applied_manifests.extend(manifests)
 
+    async def _not_bound(_volume, *, namespace, cluster_id, runner=None):
+        return False
+
+    monkeypatch.setattr(storage_service, "_satellite_pvc_bound_to_expected_pv", _not_bound)
+
     async def _already_bound(_volume, *, namespace, cluster_id):
         return None
 
@@ -4085,6 +4090,72 @@ async def test_precreate_satellites_applies_every_pool_namespace(monkeypatch):
     names = {manifest["metadata"]["name"] for manifest in applied_manifests}
     assert "prism-storage-storage-sat2-mnt-lens-deploy-01" in names
     assert "prism-storage-storage-sat2-mnt-lens-deploy-02" in names
+
+
+@pytest.mark.asyncio
+async def test_precreate_satellites_skips_an_already_bound_namespace(monkeypatch):
+    volume = _local_disk_volume(
+        id="storage-sat-bound",
+        pvcName="prism-storage-storage-sat-bound",
+        purposes=[StorageVolumePurpose.MODEL_CACHE],
+    )
+    monkeypatch.setattr(
+        storage_service,
+        "pool_namespaces_for_cluster",
+        lambda _cluster_id: ["lens-deploy-01", "lens-deploy-02"],
+    )
+    reconciled: list[str] = []
+    applied: list[str] = []
+
+    async def fake_bound(_volume, *, namespace, cluster_id, runner=None):
+        return namespace == "lens-deploy-01"
+
+    async def fake_reconcile(_volume, *, namespace, cluster_id):
+        reconciled.append(namespace)
+
+    async def fake_apply(_manifests, *, cluster_id):
+        applied.append(cluster_id)
+
+    monkeypatch.setattr(storage_service, "_satellite_pvc_bound_to_expected_pv", fake_bound)
+    monkeypatch.setattr(storage_service, "reconcile_satellite_volume", fake_reconcile)
+    monkeypatch.setattr(storage_service, "_kubectl_apply_list", fake_apply)
+
+    result = await storage_service.precreate_satellites(volume, cluster_id="cluster-1")
+
+    assert result == ["lens-deploy-02"]
+    assert reconciled == ["lens-deploy-02"]
+    assert applied == ["cluster-1"]
+
+
+@pytest.mark.asyncio
+async def test_precreate_satellites_summarizes_forbidden_cluster_pv_reads(monkeypatch, caplog):
+    volume = _local_disk_volume(
+        id="storage-sat-forbidden",
+        pvcName="prism-storage-storage-sat-forbidden",
+        purposes=[StorageVolumePurpose.MODEL_CACHE],
+    )
+    monkeypatch.setattr(
+        storage_service,
+        "pool_namespaces_for_cluster",
+        lambda _cluster_id: ["lens-deploy-01", "lens-deploy-02"],
+    )
+
+    async def fake_bound(_volume, *, namespace, cluster_id, runner=None):
+        return False
+
+    async def forbidden(_volume, *, namespace, cluster_id):
+        raise storage_service.StoragePermissionError("persistentvolumes is forbidden")
+
+    monkeypatch.setattr(storage_service, "_satellite_pvc_bound_to_expected_pv", fake_bound)
+    monkeypatch.setattr(storage_service, "reconcile_satellite_volume", forbidden)
+
+    with caplog.at_level("WARNING"):
+        applied = await storage_service.precreate_satellites(volume, cluster_id="cluster-1")
+
+    assert applied == []
+    assert caplog.text.count("Skipped satellite pre-creation") == 1
+    assert "Could not pre-create satellites in lens-deploy-01" not in caplog.text
+    assert "Could not pre-create satellites in lens-deploy-02" not in caplog.text
 
 
 @pytest.mark.asyncio
@@ -4104,6 +4175,10 @@ async def test_precreate_satellites_recovers_a_released_pv_before_apply(monkeypa
     async def fake_apply(manifests, *, cluster_id):
         calls.append(("apply", cluster_id))
 
+    async def _not_bound(_volume, *, namespace, cluster_id, runner=None):
+        return False
+
+    monkeypatch.setattr(storage_service, "_satellite_pvc_bound_to_expected_pv", _not_bound)
     monkeypatch.setattr(storage_service, "reconcile_satellite_volume", fake_reconcile)
     monkeypatch.setattr(storage_service, "_kubectl_apply_list", fake_apply)
     monkeypatch.setattr(

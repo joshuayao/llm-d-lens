@@ -169,6 +169,10 @@ class _FakeBootstrapRunner:
             if self.sa_accessible:
                 return CommandResult(argv=tuple(argv), returncode=0, stdout="serviceaccount/default\n", stderr="")
             return CommandResult(argv=tuple(argv), returncode=1, stdout="", stderr="serviceaccounts is forbidden")
+        if argv[:3] == ["kubectl", "get", "clusterrolebindings"]:
+            # The edit identity cannot list cluster-scoped RBAC; the completion
+            # marker is the fallback evidence.
+            return CommandResult(argv=tuple(argv), returncode=1, stdout="", stderr="forbidden")
         if argv[:4] == ["kubectl", "get", "configmap", "lens-deployment-bootstrap"]:
             if self.marker_doc is None:
                 return CommandResult(argv=tuple(argv), returncode=0, stdout="", stderr="")
@@ -687,7 +691,9 @@ def test_source_composition_deploy_handles_already_exists_plus_403_with_bootstra
             adapter3.deploy(artifact, {"namespace": "lens-deploy-47", "provenance": {"cluster_server_id": "c1"}})
         )
 
-    # Case 4: marker with mismatched clusterId or namespace is rejected
+    # Case 4: a pool namespace is shared by every registration of the same
+    # physical cluster, so a marker written by an older registration keeps
+    # authorizing the 403 fallback.
     async def runner_mismatched_cluster_marker(cmd):
         if cmd[:3] == ["kubectl", "create", "namespace"]:
             return 1, "", 'Error from server (AlreadyExists): namespaces "lens-deploy-47" already exists'
@@ -710,15 +716,17 @@ def test_source_composition_deploy_handles_already_exists_plus_403_with_bootstra
                 ),
                 "",
             )
+        if cmd[:2] == ["kubectl", "apply"]:
+            return 0, "applied", ""
         return 1, "", "unexpected"
 
     adapter4 = cm_module.SourceCompositionAdapter(
         runner_mismatched_cluster_marker, "lens-deploy-", 30, output_root=tmp_path / "out4"
     )
-    with pytest.raises(RuntimeError, match="Orchestration administrator"):
-        asyncio.run(
-            adapter4.deploy(artifact, {"namespace": "lens-deploy-47", "provenance": {"cluster_server_id": "c1"}})
-        )
+    res4 = asyncio.run(
+        adapter4.deploy(artifact, {"namespace": "lens-deploy-47", "provenance": {"cluster_server_id": "c1"}})
+    )
+    assert res4["namespace"] == "lens-deploy-47"
 
     async def runner_mismatched_ns_marker(cmd):
         if cmd[:3] == ["kubectl", "create", "namespace"]:
@@ -1405,6 +1413,10 @@ def test_multi_target_bootstrap_script_and_verification_lifecycle(monkeypatch) -
                 if ns in self.existing_ns:
                     return CommandResult(tuple(argv), 0, json.dumps({"metadata": {"name": ns}}), "")
                 return CommandResult(tuple(argv), 0, "", "")
+            if argv[:3] == ["kubectl", "get", "clusterrolebindings"]:
+                # The edit identity cannot list cluster-scoped RBAC; markers are
+                # the fallback evidence for EPP coverage.
+                return CommandResult(tuple(argv), 1, "", "forbidden")
             if argv[:4] == ["kubectl", "get", "configmap", caps.BOOTSTRAP_MARKER_NAME]:
                 ns = argv[5]
                 doc = self.markers.get(ns)
@@ -1772,7 +1784,9 @@ def test_epp_auth_delegator_namespace_group_bootstrap_digest_compat_and_hints(mo
     assert mismatch["present"] is False
     assert mismatch["status"] == "stale"
 
-    # 6. _ssar_operation_specs: namespace_serviceaccounts covers arbitrary truncated SA; legacy marker checks SA list
+    # 6. _ssar_operation_specs: with no readable ClusterRoleBindings the marker's
+    #    namespace_serviceaccounts scope proves EPP coverage even when the
+    #    deployment's own SA is not listed (edit identities cannot read CRBs).
     ns_wide_ops = caps._ssar_operation_specs(
         namespace="lens-deploy-36",
         uses_storage=False,
@@ -1825,6 +1839,92 @@ def test_epp_auth_delegator_namespace_group_bootstrap_digest_compat_and_hints(mo
         satellite_storage=None,
     )
     assert next(op for op in legacy_mismatch_ops if op["id"] == "deploy.epp_auth_delegator")["required"] is True
+
+
+def test_stale_pool_marker_with_matching_subject_and_covering_binding_is_valid() -> None:
+    from llm_d_lens.deploy import capabilities as caps
+    from llm_d_lens.deploy.providers.configuration_manifest import ConfigurationManifestAdapter
+
+    marker = {
+        "present": True,
+        "status": "completed",
+        "clusterId": "older-registration",
+        "namespace": "lens-deploy-01",
+        "eppAuthDelegator": "applied",
+        "eppSubjectScope": "namespace_serviceaccounts",
+        "eppServiceAccounts": ["optimized-baseline-epp"],
+        "subjectKind": "ServiceAccount",
+        "subjectName": "system:serviceaccount:lens-edit:lens-edit",
+    }
+    subject = "system:serviceaccount:lens-edit:lens-edit"
+    coverage = {"lens-deploy-01": {"optimized-baseline-epp"}}
+
+    specs = caps._ssar_operation_specs(
+        namespace="lens-deploy-01",
+        uses_storage=False,
+        uses_router=True,
+        uses_lws=False,
+        namespace_exists=True,
+        marker=marker,
+        epp_service_accounts=["optimized-baseline-epp"],
+        satellite_storage=None,
+        epp_coverage=coverage,
+        subject=subject,
+    )
+    assert next(op for op in specs if op["id"] == "deploy.epp_auth_delegator")["required"] is False
+
+    # The same rule authorizes the deploy-time 403 fallback for a pool namespace.
+    assert (
+        ConfigurationManifestAdapter._marker_matches_target(
+            marker, namespace="lens-deploy-01", cluster_id="current-registration"
+        )
+        is True
+    )
+    # A non-pool namespace still rejects a foreign cluster id.
+    assert (
+        ConfigurationManifestAdapter._marker_matches_target(
+            {**marker, "namespace": "lens-deploy-team"},
+            namespace="lens-deploy-team",
+            cluster_id="current-registration",
+        )
+        is False
+    )
+    # A marker written for another identity does not authorize this one.
+    assert (
+        caps.bootstrap_marker_authorizes(
+            marker,
+            namespace="lens-deploy-01",
+            cluster_id="current-registration",
+            subject="system:serviceaccount:lens-edit:other",
+        )
+        is False
+    )
+
+
+def test_live_narrowed_epp_coverage_requires_admin_op() -> None:
+    """Readable CRBs override an over-claimed namespace_serviceaccounts marker."""
+    from llm_d_lens.deploy import capabilities as caps
+
+    specs = caps._ssar_operation_specs(
+        namespace="lens-deploy-01",
+        uses_storage=False,
+        uses_router=True,
+        uses_lws=False,
+        namespace_exists=True,
+        marker={
+            "present": True,
+            "status": "completed",
+            "clusterId": "older-registration",
+            "namespace": "lens-deploy-01",
+            "eppAuthDelegator": "applied",
+            "eppSubjectScope": "namespace_serviceaccounts",
+            "eppServiceAccounts": ["other-epp"],
+        },
+        epp_service_accounts=["optimized-baseline-epp"],
+        satellite_storage=None,
+        epp_coverage={"lens-deploy-01": {"other-epp"}},
+    )
+    assert next(op for op in specs if op["id"] == "deploy.epp_auth_delegator")["required"] is True
 
 
 def test_reconcile_pool_labels_applies_removes_stale_and_honors_permissions(monkeypatch) -> None:

@@ -10,6 +10,7 @@ import re
 import shlex
 import shutil
 import tempfile
+from collections.abc import Mapping, Sequence
 from dataclasses import replace
 from pathlib import Path, PurePosixPath
 from typing import Any
@@ -1315,19 +1316,26 @@ class ConfigurationManifestAdapter:
         return data if isinstance(data, dict) else {}
 
     @staticmethod
-    def _marker_matches_target(marker: dict[str, Any] | None, *, namespace: str, cluster_id: str | None = None) -> bool:
-        if marker is None or marker.get("status") != "completed":
-            return False
-        marker_ns = marker.get("namespace")
-        if marker_ns is not None and (
-            not isinstance(marker_ns, str) or (bool(marker_ns.strip()) and marker_ns.strip() != namespace)
-        ):
-            return False
-        clean_cluster = (cluster_id or "").strip()
-        marker_cluster = marker.get("clusterId")
-        return marker_cluster is None or (
-            isinstance(marker_cluster, str)
-            and (not marker_cluster.strip() or not clean_cluster or marker_cluster.strip() == clean_cluster)
+    def _marker_matches_target(
+        marker: dict[str, Any] | None,
+        *,
+        namespace: str,
+        cluster_id: str | None = None,
+        subject: str | None = None,
+        epp_service_accounts: Sequence[str] = (),
+        epp_coverage: Mapping[str, set[str]] | None = None,
+        require_epp: bool = False,
+    ) -> bool:
+        from llm_d_lens.deploy.capabilities import bootstrap_marker_authorizes
+
+        return bootstrap_marker_authorizes(
+            marker,
+            namespace=namespace,
+            cluster_id=cluster_id,
+            subject=subject,
+            epp_service_accounts=epp_service_accounts,
+            epp_coverage=epp_coverage,
+            require_epp=require_epp,
         )
 
     @staticmethod
@@ -1733,9 +1741,8 @@ class SourceCompositionAdapter(ConfigurationManifestAdapter):
 
         async def _confirm_epp_bootstrap() -> bool:
             marker = await self._read_bootstrap_marker_via_runner(namespace)
-            return (
-                self._marker_matches_target(marker, namespace=namespace, cluster_id=exec_cluster_id)
-                and marker.get("eppAuthDelegator") == "applied"
+            return self._marker_matches_target(
+                marker, namespace=namespace, cluster_id=exec_cluster_id, require_epp=True
             )
 
         if rbac:

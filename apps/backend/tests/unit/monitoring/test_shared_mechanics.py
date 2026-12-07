@@ -1358,6 +1358,33 @@ async def test_deployment_monitoring_non_admin_status_and_403_admin_handoff(monk
     assert unauth_err.value.code == "cluster_unauthorized"
 
 
+def test_epp_auth_delegator_binding_keeps_the_namespace_group_subject():
+    """Enabling monitoring must not narrow a bootstrapped namespace-wide binding."""
+    from llm_d_lens.monitoring.deployment import service as deploy_svc
+
+    binding = deploy_svc._epp_auth_delegator_binding("lens-deploy-01", "optimized-baseline-epp")
+
+    assert binding["subjects"] == [
+        {
+            "kind": "ServiceAccount",
+            "name": "optimized-baseline-epp",
+            "namespace": "lens-deploy-01",
+        },
+        {
+            "kind": "Group",
+            "apiGroup": "rbac.authorization.k8s.io",
+            "name": "system:serviceaccounts:lens-deploy-01",
+        },
+    ]
+
+    script = deploy_svc.render_deployment_monitoring_admin_script(
+        "enable",
+        namespace="lens-deploy-01",
+        epp_service={"name": "epp", "labels": {}, "service_account": "optimized-baseline-epp"},
+    )
+    assert "system:serviceaccounts:lens-deploy-01" in script
+
+
 @pytest.mark.asyncio
 async def test_deployment_and_service_links_honor_custom_cluster_monitoring_namespace(monkeypatch):
     import yaml

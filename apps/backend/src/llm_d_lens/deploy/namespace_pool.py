@@ -1019,7 +1019,7 @@ async def _observe(
                 cluster_id, namespace, runner, types=types, discovery_error=discovery_error, old=old
             )
             if entry.state == PoolNamespaceState.AVAILABLE and (
-                (delegated is None and not await _marker_grants_epp(runner, namespace))
+                (delegated is None and not await _marker_grants_epp(runner, namespace, cluster_id))
                 or (delegated is not None and namespace not in delegated and not caps["createClusterRoleBindings"])
             ):
                 entry = _entry(
@@ -1037,11 +1037,14 @@ async def _observe(
     return dict(await asyncio.gather(*(bounded(namespace) for namespace in namespaces)))
 
 
-async def _marker_grants_epp(runner: Any, namespace: str) -> bool:
-    from llm_d_lens.deploy.capabilities import read_bootstrap_marker
+async def _marker_grants_epp(runner: Any, namespace: str, cluster_id: str) -> bool:
+    from llm_d_lens.deploy.capabilities import bootstrap_marker_authorizes, read_bootstrap_marker
 
-    marker = await read_bootstrap_marker("", namespace, runner=runner)
-    return bool(marker.get("present")) and marker.get("eppAuthDelegator") == "applied"
+    marker = await read_bootstrap_marker(cluster_id, namespace, runner=runner)
+    # Availability only knows that some EPP identity was granted, not which
+    # ServiceAccount a later deployment will use; the permission preflight
+    # checks the deployment's own accounts against live bindings.
+    return bootstrap_marker_authorizes(marker, namespace=namespace, cluster_id=cluster_id, require_epp=True)
 
 
 async def _observe_accessible(
@@ -1529,7 +1532,7 @@ async def render_pool_admin_script(
         epp_needed = (
             entry.namespace not in delegated
             if delegated is not None
-            else not entry.exists or not await _marker_grants_epp(runner, entry.namespace)
+            else not entry.exists or not await _marker_grants_epp(runner, entry.namespace, cluster_id)
         )
         lines.extend(
             [

@@ -377,6 +377,13 @@ def _epp_auth_delegator_binding(namespace: str, service_account: str) -> dict:
     Without it the EPP's metrics filter cannot verify any presented token and
     fails closed, so the scrape never succeeds regardless of Prometheus's own
     permissions.
+
+    The same binding name is used by the deployment/pool bootstrap, which grants
+    the whole namespace. ``kubectl apply`` replaces ``subjects``, so monitoring
+    must keep the namespace Group subject too: otherwise enabling monitoring
+    narrows a bootstrapped binding to one ServiceAccount and an edit identity
+    (which cannot list ClusterRoleBindings) has no way to notice. The Group also
+    keeps the binding correct when the EPP ServiceAccount changes.
     """
     return {
         "apiVersion": "rbac.authorization.k8s.io/v1",
@@ -395,7 +402,12 @@ def _epp_auth_delegator_binding(namespace: str, service_account: str) -> dict:
                 "kind": "ServiceAccount",
                 "name": service_account,
                 "namespace": namespace,
-            }
+            },
+            {
+                "kind": "Group",
+                "apiGroup": "rbac.authorization.k8s.io",
+                "name": f"system:serviceaccounts:{namespace}",
+            },
         ],
     }
 

@@ -1699,6 +1699,45 @@ def model_cache_volumes_for_cluster(cluster_id: str) -> list[StorageVolume]:
     ]
 
 
+async def _satellite_pvc_bound_to_expected_pv(
+    volume: StorageVolume,
+    *,
+    namespace: str,
+    cluster_id: str,
+    runner: Any = None,
+) -> bool:
+    """Whether ``namespace`` already has the satellite PVC Bound to its expected PV.
+
+    An edit identity may not read the cluster-scoped PersistentVolume, so this
+    check only reads the namespaced claim. A claim that is Bound to a different
+    PV is not skipped: ``reconcile_satellite_volume`` must repair or reject it.
+    """
+    active = runner or scoped_runner(cluster_id)
+    expected_pv = _satellite_pv_name(volume, namespace=namespace)
+    try:
+        existing = await _get_cluster_object(
+            active,
+            [
+                "kubectl",
+                "get",
+                "pvc",
+                _pvc_name(volume),
+                "--namespace",
+                namespace,
+                "--ignore-not-found=true",
+                "-o",
+                "json",
+            ],
+        )
+    except (StoragePermissionError, StorageUnauthorizedError, StorageVolumeProvisionError):
+        return False
+    if not existing:
+        return False
+    phase = str((existing.get("status") or {}).get("phase") or "")
+    bound_pv = str((existing.get("spec") or {}).get("volumeName") or "")
+    return phase == "Bound" and bound_pv == expected_pv
+
+
 async def precreate_satellites(
     volume: StorageVolume,
     *,
@@ -1728,11 +1767,16 @@ async def precreate_satellites(
         for namespace in (namespaces if namespaces is not None else pool_namespaces_for_cluster(cluster_id))
     ]
     applied: list[str] = []
+    forbidden: list[str] = []
     for target in targets:
         if not target:
             continue
         manifests = satellite_manifests_for_namespaces(volume, [target], cluster_id=cluster_id)
         if not manifests:
+            continue
+        if await _satellite_pvc_bound_to_expected_pv(volume, namespace=target, cluster_id=cluster_id):
+            # Already provisioned: applying again is unnecessary and an edit
+            # identity cannot read the cluster-scoped PV that reconcile needs.
             continue
         try:
             # Recover a Released satellite PV / stale claimRef / mismatched
@@ -1743,9 +1787,22 @@ async def precreate_satellites(
                 cluster_id=cluster_id,
             )
             await _kubectl_apply_list(manifests, cluster_id=cluster_id)
+        except StorageUnauthorizedError as error:
+            if not best_effort:
+                raise
+            logger.warning(
+                "Could not pre-create satellites in %s for storage volume %s: %s",
+                target,
+                volume.id,
+                error,
+            )
+            continue
+        except StoragePermissionError:
+            if not best_effort:
+                raise
+            forbidden.append(target)
+            continue
         except (
-            StoragePermissionError,
-            StorageUnauthorizedError,
             StorageVolumeProvisionError,
             FileNotFoundError,
             TimeoutError,
@@ -1763,6 +1820,14 @@ async def precreate_satellites(
             )
             continue
         applied.append(target)
+    if forbidden:
+        logger.warning(
+            "Skipped satellite pre-creation in %d namespace(s) for storage volume %s: this kubeconfig "
+            "cannot read the cluster-scoped PersistentVolumes (Forbidden); the deployment bootstrap "
+            "applies the satellites when needed.",
+            len(forbidden),
+            volume.id,
+        )
     invalidate_satellite_readiness_cache(cluster_id)
     return applied
 
