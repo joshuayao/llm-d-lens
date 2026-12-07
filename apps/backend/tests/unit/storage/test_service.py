@@ -12,6 +12,7 @@ from llm_d_lens.storage.contracts import (
     NfsSpec,
     StorageVolume,
     StorageVolumeKind,
+    StorageVolumePurpose,
     StorageVolumeStatus,
 )
 from llm_d_lens.storage.service import (
@@ -707,6 +708,17 @@ async def test_delete_volume_objects_deletes_pvc_and_pv(monkeypatch):
     assert any(call[:3] == ["kubectl", "delete", "job"] for call in runner.calls)
     assert any(call[:3] == ["kubectl", "delete", "pvc"] for call in runner.calls)
     assert any(call[:3] == ["kubectl", "delete", "pv"] for call in runner.calls)
+    # Satellites are removed by the volume-id selector in every namespace.
+    assert any(
+        call[:3] == ["kubectl", "delete", "pvc"]
+        and "--all-namespaces" in call
+        and f"prism.ai/storage-volume-id={volume.id}" in call
+        for call in runner.calls
+    )
+    assert any(
+        call[:3] == ["kubectl", "delete", "pv"] and f"prism.ai/storage-volume-id={volume.id}" in call
+        for call in runner.calls
+    )
 
 
 @pytest.mark.asyncio
@@ -1998,8 +2010,8 @@ def test_render_create_and_cleanup_scripts_pv_only_and_full_modes():
     # Full cleanup on lens-storage-283db094 conditionally removes RBAC + empty namespace
     managed_cleanup = storage_service.render_storage_cleanup_script(managed_vol, keep_model_files=True, pv_only=False)
     assert "kubectl delete pvc --all-namespaces --ignore-not-found=true" in managed_cleanup
-    assert '-l "prism.ai/storage-volume-id=$VOLUME_ID"' in managed_cleanup
-    assert 'kubectl delete pv --ignore-not-found=true -l "prism.ai/storage-volume-id=$VOLUME_ID"' in managed_cleanup
+    assert '-l "$OWNER_SELECTOR"' in managed_cleanup
+    assert 'kubectl delete pv --ignore-not-found=true -l "$OWNER_SELECTOR"' in managed_cleanup
     assert 'if [ -z "$(kubectl -n "$NAMESPACE" get pvc -o name 2>/dev/null || true)" ]; then' in managed_cleanup
     # The namespace-level storage Role is kept with the namespace; the
     # namespace deletion removes it.
@@ -3805,3 +3817,223 @@ async def test_storage_objects_removed_requires_the_pv_metric_before_accepting_a
     monkeypatch.setattr(storage_service, "_probe_prometheus_storage_statuses", pv_metric_served)
 
     assert await storage_service.storage_objects_removed(volume) is True
+
+
+@pytest.mark.asyncio
+async def test_satellite_readiness_caches_falls_back_and_accepts_owner_aliases(monkeypatch):
+    volume = _local_disk_volume(
+        id="storage-ready1",
+        pvcName="prism-storage-storage-ready1",
+        purposes=[StorageVolumePurpose.MODEL_CACHE],
+    )
+    monkeypatch.setattr(
+        storage_service,
+        "pool_namespaces_for_cluster",
+        lambda _cluster_id: ["lens-deploy-01", "lens-deploy-02"],
+    )
+    monkeypatch.setattr(
+        storage_service,
+        "_storage_owner_aliases",
+        lambda _cluster_id, _volume_id: ["storage-prior"],
+    )
+    calls: list[tuple[str | None, bool]] = []
+
+    async def fake_list(resource, *, cluster_id, namespace=None, selector=None, all_namespaces=False):
+        calls.append((namespace, all_namespaces))
+        if all_namespaces:
+            raise storage_service.StoragePermissionError("forbidden")
+        return [
+            {
+                "metadata": {
+                    "name": "prism-storage-storage-ready1",
+                    "namespace": namespace,
+                    "labels": {"prism.ai/storage-volume-id": "storage-prior"},
+                },
+                "status": {"phase": "Bound"},
+            }
+        ]
+
+    monkeypatch.setattr(storage_service, "_list_cluster_resources_strict", fake_list)
+    storage_service.invalidate_satellite_readiness_cache()
+
+    first = await storage_service.satellite_readiness([volume])
+
+    assert first[volume.id] == {"ready": 2, "total": 2}
+    assert (None, True) in calls  # cluster-wide attempt, then the per-namespace fallback
+    assert ("lens-deploy-01", False) in calls
+
+    before = len(calls)
+    cached = await storage_service.satellite_readiness([volume])
+    assert cached == first
+    assert len(calls) == before  # short-TTL cache
+
+    storage_service.invalidate_satellite_readiness_cache(volume.cluster_id)
+    refreshed = await storage_service.satellite_readiness([volume])
+    assert refreshed == first
+    assert len(calls) > before
+
+
+def test_satellite_owner_aliases_never_accept_another_live_volume_id(tmp_path, monkeypatch):
+    store = StorageVolumeStore(tmp_path)
+    volume = _local_disk_volume(
+        id="storage-current",
+        name="current-cache",
+        pvcName="prism-storage-storage-current",
+        purposes=[StorageVolumePurpose.MODEL_CACHE],
+    )
+    other = _local_disk_volume(
+        id="storage-other",
+        name="other-cache",
+        pvcName="prism-storage-storage-other",
+        purposes=[StorageVolumePurpose.MODEL_CACHE],
+    )
+    store.create(volume)
+    store.create(other)
+    monkeypatch.setattr(
+        storage_service,
+        "_storage_owner_aliases",
+        lambda _cluster_id, _volume_id: ["storage-other", "storage-prior"],
+    )
+
+    accepted = storage_service._accepted_satellite_owner_ids(volume, store)
+
+    assert accepted == {"storage-current", "storage-prior"}
+    assert "storage-other" not in storage_service._accepted_owner_selector(volume, store)
+
+
+def test_storage_create_script_precreates_satellites_in_pool_namespaces(monkeypatch):
+    volume = _local_disk_volume(
+        id="storage-sat1",
+        pvcName="prism-storage-storage-sat1",
+        capacity="50Gi",
+        purposes=[StorageVolumePurpose.MODEL_CACHE],
+    )
+    monkeypatch.setattr(
+        "llm_d_lens.deploy.namespace_pool.standard_pool_namespaces",
+        lambda _cluster_id: ["lens-deploy-01", "lens-deploy-02"],
+    )
+
+    script = storage_service.render_storage_create_script(volume)
+
+    assert "LENS_STORAGE_SATELLITES_" in script
+    assert "prism-storage-storage-sat1-mnt-lens-deploy-01" in script
+    assert "prism-storage-storage-sat1-mnt-lens-deploy-02" in script
+    assert '"namespace": "lens-deploy-01"' in script
+    assert '"namespace": "lens-deploy-02"' in script
+    # A Released satellite PV is reset before the apply, reusing the deploy
+    # bootstrap recovery and never touching a non-Lens PV.
+    assert 'kubectl patch pv "$PV_NAME" --type=merge -p \'{"spec":{"claimRef":null}}\'' in script
+    assert "ACCEPTED_STORAGE_VOLUME_IDS=" in script
+    assert 'TARGET_NAMESPACE="$SATELLITE_NS"' in script
+
+
+def test_satellite_manifests_skip_an_unknown_source():
+    volume = _local_disk_volume(
+        id="storage-adopt-sat",
+        pvcName="prism-storage-storage-adopt-sat",
+        localDisk=None,
+        purposes=[StorageVolumePurpose.MODEL_CACHE],
+    )
+
+    assert storage_service.satellite_manifests_for_namespaces(volume, ["lens-deploy-01"]) == []
+
+
+@pytest.mark.asyncio
+async def test_precreate_satellites_skips_an_unknown_source_with_a_warning(monkeypatch, caplog):
+    volume = _local_disk_volume(
+        id="storage-adopt-sat2",
+        pvcName="prism-storage-storage-adopt-sat2",
+        localDisk=None,
+        purposes=[StorageVolumePurpose.MODEL_CACHE],
+    )
+
+    async def boom(*_args, **_kwargs):
+        raise AssertionError("must not apply satellites without a source")
+
+    monkeypatch.setattr(storage_service, "_kubectl_apply_list", boom)
+
+    with caplog.at_level("WARNING"):
+        applied = await storage_service.precreate_satellites(volume, cluster_id="cluster-1")
+
+    assert applied == []
+    assert "source is unknown" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_precreate_satellites_applies_every_pool_namespace(monkeypatch):
+    volume = _local_disk_volume(
+        id="storage-sat2",
+        pvcName="prism-storage-storage-sat2",
+        capacity="50Gi",
+        purposes=[StorageVolumePurpose.MODEL_CACHE],
+    )
+    monkeypatch.setattr(
+        storage_service,
+        "pool_namespaces_for_cluster",
+        lambda _cluster_id: ["lens-deploy-01", "lens-deploy-02"],
+    )
+    applied_manifests: list[dict] = []
+
+    async def fake_apply(manifests, *, cluster_id):
+        assert cluster_id == "cluster-1"
+        applied_manifests.extend(manifests)
+
+    async def _already_bound(_volume, *, namespace, cluster_id):
+        return None
+
+    monkeypatch.setattr(storage_service, "reconcile_satellite_volume", _already_bound)
+    monkeypatch.setattr(storage_service, "_kubectl_apply_list", fake_apply)
+
+    applied = await storage_service.precreate_satellites(volume, cluster_id="cluster-1")
+
+    assert applied == ["lens-deploy-01", "lens-deploy-02"]
+    names = {manifest["metadata"]["name"] for manifest in applied_manifests}
+    assert "prism-storage-storage-sat2-mnt-lens-deploy-01" in names
+    assert "prism-storage-storage-sat2-mnt-lens-deploy-02" in names
+
+
+@pytest.mark.asyncio
+async def test_precreate_satellites_recovers_a_released_pv_before_apply(monkeypatch):
+    """Lens reuses the deploy bootstrap reset so a Released satellite PV can bind."""
+    volume = _local_disk_volume(
+        id="storage-sat-reset",
+        pvcName="prism-storage-storage-sat-reset",
+        purposes=[StorageVolumePurpose.MODEL_CACHE],
+    )
+    calls: list[tuple[str, str]] = []
+
+    async def fake_reconcile(_volume, *, namespace, cluster_id):
+        assert cluster_id == "cluster-1"
+        calls.append(("reconcile", namespace))
+
+    async def fake_apply(manifests, *, cluster_id):
+        calls.append(("apply", cluster_id))
+
+    monkeypatch.setattr(storage_service, "reconcile_satellite_volume", fake_reconcile)
+    monkeypatch.setattr(storage_service, "_kubectl_apply_list", fake_apply)
+    monkeypatch.setattr(
+        storage_service,
+        "satellite_manifests_for_namespaces",
+        lambda _volume, _namespaces, cluster_id=None: [{"kind": "PersistentVolume", "metadata": {"name": "pv"}}],
+    )
+
+    applied = await storage_service.precreate_satellites(volume, cluster_id="cluster-1", namespaces=["lens-deploy-01"])
+
+    assert applied == ["lens-deploy-01"]
+    assert calls == [("reconcile", "lens-deploy-01"), ("apply", "cluster-1")]
+
+
+def test_storage_cleanup_script_deletes_satellites_by_ownership():
+    volume = _local_disk_volume(
+        id="storage-clean-sat",
+        pvcName="prism-storage-storage-clean-sat",
+        capacity="50Gi",
+        purposes=[StorageVolumePurpose.MODEL_CACHE],
+    )
+
+    script = storage_service.render_storage_cleanup_script(volume, keep_model_files=True)
+
+    assert "kubectl delete pvc --all-namespaces" in script
+    assert 'kubectl delete pv --ignore-not-found=true -l "$OWNER_SELECTOR"' in script
+    assert 'OWNER_SELECTOR="prism.ai/storage-volume-id in (' in script
+    assert "ACCEPTED_OWNER_IDS=" in script

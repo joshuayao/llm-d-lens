@@ -2752,6 +2752,46 @@ def test_complete_execution_registers_planned_storage_and_model_cache(monkeypatc
     assert _resource_key(CheckRule(verb="get", api_group="", resource="pods", scope="namespace"), "ns")[0] == "resource"
 
 
+def test_incomplete_complete_does_not_register_planned_storage(monkeypatch):
+    """A 409 complete must not create the storage record (or pre-create satellites)."""
+    from llm_d_lens.storage.store import default_store as default_storage_store
+
+    monkeypatch.setattr(
+        "llm_d_lens.cluster.evaluator._run_checks",
+        lambda keys, **_kwargs: _async_return(dict.fromkeys(keys, False)),
+    )
+    cluster = _cluster("incomplete-storage-cluster")
+
+    with TestClient(app) as client:
+        stored = _store_plan(
+            client,
+            cluster,
+            storage={
+                "kind": "nfs",
+                "capacity": "50Gi",
+                "readOnly": False,
+                "purposes": ["model-cache"],
+                "nfsServer": "10.0.0.50",
+                "nfsPath": "/exports/models",
+            },
+            hfTokenSecret={
+                "tokenSource": "existing-secret:hf-tok",
+                "secretName": "hf-tok",
+                "secretNamespace": LENS_NAMESPACE,
+            },
+        )
+        token = execution.acquire(cluster.id)
+        incomplete = client.post(
+            f"/api/cluster/clusters/{cluster.id}/execution/complete",
+            headers=_headers(stored["planHash"], token),
+        )
+
+    assert incomplete.status_code == 409, incomplete.text
+    assert incomplete.json()["code"] == "execution_incomplete"
+    assert incomplete.json()["missing_operations"]
+    assert not [volume for volume in default_storage_store().list() if volume.cluster_id == cluster.id]
+
+
 def test_execute_lens_model_cache_jobs_passes_plan_hash_and_saves_updated_entry(monkeypatch):
     import asyncio
 
@@ -6954,3 +6994,185 @@ def test_complete_without_a_token_does_not_bypass_a_ledger_only_user_operation(m
     assert response.status_code == 409, response.text
     assert response.json()["code"] == "execution_token_invalid"
     assert registry.get_cluster(cluster.id).draft is True
+
+
+def _adopted_model_cache_stored(client, cluster):
+    return _store_plan(
+        client,
+        cluster,
+        gateway={
+            "provider": "istio",
+            "namespace": LENS_NAMESPACE,
+            "namespaceMode": "existing",
+            "name": "lens-gateway",
+        },
+        hfTokenSecret={
+            "tokenSource": "existing-secret:hf-tok",
+            "secretName": "hf-tok",
+            "secretNamespace": LENS_NAMESPACE,
+            "secretNamespaceMode": "existing",
+        },
+        storage={
+            "kind": "local-disk",
+            "namespaceMode": "existing",
+            "capacity": "50Gi",
+            "accessMode": "ReadWriteMany",
+            "purposes": ["model-cache"],
+            "readOnly": False,
+            "hostPath": "/data/models",
+            "adoptExisting": {
+                "pvcName": "prism-storage-storage-old",
+                "pvName": "prism-storage-storage-old",
+                "ownerId": "storage-old",
+                "capacity": "50Gi",
+                "accessMode": "ReadWriteMany",
+            },
+        },
+        stack={"lwsEnabled": False, "crdsEnabled": False, "imagePrepullEnabled": False},
+        monitoring={"mode": "existing", "prometheusUrl": "http://10.0.0.5:9090"},
+    )
+
+
+def _satellite_plan_states(*, satellite_skipped: bool):
+    async def states(_cluster, state, **_kwargs):
+        from llm_d_lens.cluster import component_detection
+
+        return {
+            spec.key: {
+                "state": (
+                    component_detection.COMPONENT_STATE_SKIPPED
+                    if satellite_skipped or not spec.key.startswith("storage-satellites:")
+                    else component_detection.COMPONENT_STATE_ABSENT
+                )
+            }
+            for spec in component_detection.component_specs(state.plan, cluster_id=_cluster.id)
+        }
+
+    return states
+
+
+def _patch_completion_mocks(monkeypatch, executed: list[str]):
+    async def fake_lens(_cluster_id, _plan, operation):
+        executed.append(operation.id)
+        return
+
+    async def fake_marker(*_args, **_kwargs):
+        return {"verified": False, "status": "missing", "operations": []}
+
+    async def fake_record(*_args, **_kwargs):
+        return {}
+
+    async def fake_fresh(*_args, **_kwargs):
+        return {}
+
+    async def fake_persist(*_args, **_kwargs):
+        return None
+
+    async def fake_reconcile(*_args, **_kwargs):
+        return None
+
+    monkeypatch.setattr(execution, "execute_lens_operation", fake_lens)
+    monkeypatch.setattr(cluster_router, "_read_handoff_marker", fake_marker)
+    monkeypatch.setattr(cluster_router, "_load_admin_record_operation_states", fake_record)
+    monkeypatch.setattr(cluster_router, "_fresh_component_detections", fake_fresh)
+    monkeypatch.setattr(execution, "persist_marker_gateway_port", fake_persist)
+    monkeypatch.setattr("llm_d_lens.monitoring.prometheus.reconcile_monitoring_nodeport_host", fake_reconcile)
+
+
+def _mock_fallback_report(monkeypatch, state, satellite_id: str, *, permitted: bool):
+    entry = {"id": satellite_id, "executor": "lens" if permitted else "admin"}
+    report = OperationReport(
+        plan_hash=state.plan_hash,
+        plan_version=state.plan_version,
+        status="ready" if permitted else "admin_required",
+        sufficient=permitted,
+        checked_at=datetime(2026, 1, 1, tzinfo=UTC),
+        user_operations=[],
+        admin_operations=[] if permitted else [entry],
+        lens_operations=[entry] if permitted else [],
+        blocked_operations=[],
+        missing=[],
+        marker={"namespace": "lens-edit", "name": "marker", "status": "missing", "verified": False},
+    )
+
+    async def fake(*_args, **_kwargs):
+        return report
+
+    monkeypatch.setattr(cluster_router, "evaluate_operations", fake)
+
+
+def test_tokenless_complete_runs_a_permitted_satellite_operation_as_lens(monkeypatch):
+    cluster = _cluster("fallback-permitted")
+    executed: list[str] = []
+    with TestClient(app) as client:
+        stored = _adopted_model_cache_stored(client, cluster)
+        state = _stored_state(cluster.id)
+        satellite_id = next(
+            operation.id
+            for operation in cluster_router.build_operations(state.plan, cluster_id=cluster.id)
+            if operation.id == "storage.satellites"
+        )
+        _patch_completion_mocks(monkeypatch, executed)
+        monkeypatch.setattr(cluster_router, "_plan_component_states", _satellite_plan_states(satellite_skipped=False))
+        _mock_fallback_report(monkeypatch, state, satellite_id, permitted=True)
+
+        response = client.post(
+            f"/api/cluster/clusters/{cluster.id}/execution/complete",
+            headers=_headers(stored["planHash"]),
+        )
+
+    assert response.status_code == 204, response.text
+    assert "storage.satellites" in executed
+
+
+def test_complete_reports_an_unsatisfied_denied_satellite_as_incomplete(monkeypatch):
+    cluster = _cluster("fallback-denied")
+    executed: list[str] = []
+    with TestClient(app) as client:
+        stored = _adopted_model_cache_stored(client, cluster)
+        state = _stored_state(cluster.id)
+        satellite_id = next(
+            operation.id
+            for operation in cluster_router.build_operations(state.plan, cluster_id=cluster.id)
+            if operation.id == "storage.satellites"
+        )
+        _patch_completion_mocks(monkeypatch, executed)
+        monkeypatch.setattr(cluster_router, "_plan_component_states", _satellite_plan_states(satellite_skipped=False))
+        _mock_fallback_report(monkeypatch, state, satellite_id, permitted=False)
+        token = execution.acquire(cluster.id)
+        try:
+            response = client.post(
+                f"/api/cluster/clusters/{cluster.id}/execution/complete",
+                headers=_headers(stored["planHash"], token),
+            )
+        finally:
+            execution.release(cluster.id, token)
+
+    assert response.status_code == 409, response.text
+    assert response.json()["code"] == "execution_incomplete"
+    assert "storage.satellites" in response.json()["missing_operations"]
+    assert "storage.satellites" not in executed
+
+
+def test_complete_accepts_a_denied_satellite_detected_bound(monkeypatch):
+    cluster = _cluster("fallback-detected")
+    executed: list[str] = []
+    with TestClient(app) as client:
+        stored = _adopted_model_cache_stored(client, cluster)
+        state = _stored_state(cluster.id)
+        satellite_id = next(
+            operation.id
+            for operation in cluster_router.build_operations(state.plan, cluster_id=cluster.id)
+            if operation.id == "storage.satellites"
+        )
+        _patch_completion_mocks(monkeypatch, executed)
+        monkeypatch.setattr(cluster_router, "_plan_component_states", _satellite_plan_states(satellite_skipped=True))
+        _mock_fallback_report(monkeypatch, state, satellite_id, permitted=False)
+
+        response = client.post(
+            f"/api/cluster/clusters/{cluster.id}/execution/complete",
+            headers=_headers(stored["planHash"]),
+        )
+
+    assert response.status_code == 204, response.text
+    assert "storage.satellites" not in executed

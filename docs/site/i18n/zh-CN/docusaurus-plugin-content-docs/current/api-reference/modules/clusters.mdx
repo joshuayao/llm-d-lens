@@ -617,7 +617,10 @@ UI 标记为 **Reused admin verification**。拥有完整可见权限的身份�
 加速器安装），永远不能满足按集群或按计划的 operation（Gateway manifest/鉴权/暴露、存储
 PV/PVC、Secret、Job、镜像预拉取、池、监控验证/dashboard）。`satisfied-record` operation
 在权限检查、脚本生成、verify、执行和完成阶段都视为已完成。分类由权限决定：权限充足时产生
-0 个管理员 operation；同一身份重新注册到保留命名空间且组件匹配时无需管理员。
+0 个管理员 operation；同一身份重新注册到保留命名空间且组件匹配时无需管理员。planned/
+adopted 的 model-cache `local-disk`/`nfs` 卷会加入 `storage.satellites` operation，它是
+`lens_fallback`：所有必需检查通过且 evaluator 解析为 `lens` 时由 Lens 执行，否则提升到
+管理员脚本。该脚本中内嵌 pool 块先于 satellite 块运行。
 
 <Tabs>
   <TabItem value="rest-api" label="REST API">

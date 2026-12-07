@@ -78,6 +78,16 @@ Prometheus)** instead of failing.
 2. Read the warning in **Status**.
 3. Click **Acknowledge** to clear the warning after you have verified the node change.
 
+## Satellite readiness
+
+For model-cache `hostPath` and NFS volumes, the volume row shows **Ready in X/Y
+pool namespaces**. Lens pre-creates the per-namespace satellite PV/PVCs for the
+standard `lens-deploy-NN` pool, so a deployment that mounts the volume needs no
+administrator for storage binding. The count is cached briefly and falls back to
+per-namespace checks for restricted kubeconfigs. A satellite belongs to the pool
+baseline: deployment cleanup and pool self-heal never delete it; deleting the
+storage volume is the only path that removes it.
+
 ## Delete a storage volume
 
 A volume referenced by one or more deployments shows an **In use** badge and its delete control is disabled; release it from those deployments first.
@@ -97,8 +107,10 @@ is PV-only and deletes only the cluster-scoped PersistentVolume(s); ask your
 **Re-check & Delete** so Lens cleans up model files (if requested) and the PVC
 in that namespace and removes the record. Deleting a volume removes every
 satellite PVC and PV labelled with its volume id across deployment pool
-namespaces; pool namespaces themselves are never deleted. If Prometheus is
-unavailable to confirm deletion automatically, you can use the manual
+namespaces; pool namespaces themselves are never deleted. Immediately after the
+administrator cleanup script, deletion may still return `409` until the next
+Prometheus scrape (about 30–60 seconds) proves the PVC/PV are gone. If Prometheus
+is unavailable to confirm deletion automatically, you can use the manual
 confirmation fallback after running the script.
 
 A volume deleted with **Keep PV and PVC** leaves Lens-labelled Kubernetes objects

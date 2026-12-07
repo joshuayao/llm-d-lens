@@ -1934,6 +1934,7 @@ async def evaluate_operations(
 
     for operation in ordered_operations:
         requires_wildcard = bool(getattr(operation, "requires_cluster_wildcard", False))
+        lens_fallback = bool(getattr(operation, "lens_fallback", False))
         is_lens = operation.executor == "lens" or operation.apply.kind == "lens"
         wildcard_bypass = (
             requires_wildcard
@@ -1965,6 +1966,10 @@ async def evaluate_operations(
                 denied_rules.append(unbound_rule)
         unbound_denied_by_id[operation.id] = unbound_rules
         denied_rules_by_id[operation.id] = denied_rules
+        if lens_fallback and not denied_rules:
+            # A permitted operation is executed by Lens during completion;
+            # otherwise the normal path below promotes it to admin work.
+            is_lens = True
         if is_lens:
             if denied_rules:
                 blocked_ids.add(operation.id)

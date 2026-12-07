@@ -542,6 +542,7 @@ def _op(
     apply_kind: str = "manifests",
     admin_only: bool = False,
     requires_cluster_wildcard: bool = False,
+    lens_fallback: bool = False,
     secret_copy: Any = None,
     apply_options: Any = None,
 ):
@@ -569,7 +570,42 @@ def _op(
         executor=executor,
         admin_only=admin_only,
         requires_cluster_wildcard=requires_cluster_wildcard,
+        lens_fallback=lens_fallback,
     )
+
+
+@pytest.mark.asyncio
+async def test_lens_fallback_operation_is_lens_when_permitted_and_admin_when_denied():
+    from llm_d_lens.cluster.capabilities import CheckRule
+    from llm_d_lens.cluster.evaluator import evaluate_operations
+
+    operation = _op(
+        "storage.satellites",
+        checks=(CheckRule(verb="create", api_group="", resource="persistentvolumes", scope="cluster"),),
+        namespace=None,
+        apply_kind="command",
+        lens_fallback=True,
+    )
+
+    permitted = await evaluate_operations(
+        CLUSTER_ID,
+        [operation],
+        plan_hash="lens-fallback-permitted",
+        runner=FakeRunner(),
+        use_cache=False,
+    )
+    assert [entry["id"] for entry in permitted.lens_operations] == ["storage.satellites"]
+    assert permitted.admin_operations == []
+
+    denied = await evaluate_operations(
+        CLUSTER_ID,
+        [operation],
+        plan_hash="lens-fallback-denied",
+        runner=FakeRunner(deny=lambda spec: spec["resourceAttributes"]["resource"] == "persistentvolumes"),
+        use_cache=False,
+    )
+    assert [entry["id"] for entry in denied.admin_operations] == ["storage.satellites"]
+    assert denied.lens_operations == []
 
 
 @pytest.mark.asyncio

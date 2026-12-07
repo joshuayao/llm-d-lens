@@ -197,6 +197,12 @@ class DetectionSpec:
     crd_served_versions: tuple[tuple[str, str], ...] = ()
     #: Exact object name for a ``gateway`` component (the shared Gateway).
     object_name: str | None = None
+    #: Satellite-storage detection: the expected satellite PVC name, the volume
+    #: id plus recorded adoption aliases accepted as its owner label, and every
+    #: pool namespace the plan will have.
+    storage_pvc_name: str | None = None
+    storage_owner_ids: tuple[str, ...] = ()
+    storage_pool_namespaces: tuple[str, ...] = ()
 
 
 @dataclass
@@ -730,6 +736,9 @@ class _Inventory:
     async def load_servicemonitors_in(self, namespace: str):
         return await self._load_namespaced("servicemonitors", "servicemonitors.monitoring.coreos.com", namespace)
 
+    async def load_persistentvolumeclaims_in(self, namespace: str):
+        return await self._load_namespaced("persistentvolumeclaims", "persistentvolumeclaims", namespace)
+
     async def load_resources_in(self, namespace: str, resource: str, *, api_group: str | None = None):
         """List a (possibly CRD) resource in one namespace, e.g. Istio EnvoyFilters."""
         target = f"{resource}.{api_group}" if api_group else resource
@@ -848,6 +857,55 @@ def _gateway_specs(plan: Any) -> list[DetectionSpec]:
             object_name=str(getattr(getattr(plan, "gateway", None), "name", "") or "") or None,
         )
     ]
+
+
+def _storage_satellites_spec(plan: Any, *, cluster_id: str | None) -> DetectionSpec | None:
+    """Live-only detection of the planned Model Cache satellite PV/PVCs.
+
+    Per-cluster/volume state, so it is never record-satisfiable. The expected
+    owner label accepts the volume id and every recorded adoption alias, so a
+    reused namespace whose satellites still carry the prior cluster's id is
+    recognized as satisfied.
+    """
+    storage = getattr(plan, "storage", None)
+    if storage is None or storage.kind not in {"local-disk", "nfs"}:
+        return None
+    if "model-cache" not in (getattr(storage, "purposes", None) or ()):
+        return None
+    if storage.kind == "local-disk" and not getattr(storage, "host_path", None):
+        return None
+    if storage.kind == "nfs" and not (getattr(storage, "nfs_server", None) and getattr(storage, "nfs_path", None)):
+        return None
+    adopt = getattr(storage, "adopt_existing", None)
+    volume_id = (
+        getattr(storage, "volume_id", None)
+        or (getattr(adopt, "owner_id", None) if adopt is not None else None)
+        or (f"storage-{cluster_id}" if cluster_id else None)
+    )
+    if not volume_id:
+        return None
+    pvc_name = (str(getattr(adopt, "pvc_name", "") or "") if adopt is not None else "") or f"prism-storage-{volume_id}"
+    owners = {str(volume_id)}
+    if adopt is not None and getattr(adopt, "owner_id", None):
+        owners.add(str(adopt.owner_id))
+    if cluster_id:
+        try:
+            from llm_d_lens.storage.service import _storage_owner_aliases  # noqa: PLC0415
+
+            owners.update(_storage_owner_aliases(cluster_id, str(volume_id)))
+        except Exception as error:  # noqa: BLE001 - aliases are an optimisation
+            logger.debug("Could not read storage owner aliases for %s: %s", volume_id, error)
+    from llm_d_lens.deploy.namespace_pool import standard_pool_namespaces  # noqa: PLC0415
+
+    return DetectionSpec(
+        key=f"storage-satellites:{volume_id}",
+        title="Model Cache storage satellites",
+        namespace=str(getattr(storage, "namespace", "") or getattr(plan, "lens_namespace", "") or ""),
+        kind="satellite-storage",
+        storage_pvc_name=pvc_name,
+        storage_owner_ids=tuple(sorted(owners)),
+        storage_pool_namespaces=tuple(standard_pool_namespaces(cluster_id)),
+    )
 
 
 def _accelerator_specs(plan: Any) -> list[DetectionSpec]:
@@ -1316,6 +1374,9 @@ def component_specs(plan: Any, *, cluster_id: str | None = None) -> tuple[Detect
                 service_name_contains=("webhook",),
             )
         )
+    storage_satellites = _storage_satellites_spec(plan, cluster_id=cluster_id)
+    if storage_satellites is not None:
+        specs.append(storage_satellites)
     specs.extend(_accelerator_specs(plan))
     nfd = _nfd_spec(plan)
     if nfd is not None:
@@ -2516,11 +2577,72 @@ async def _detect_authz(inventory: _Inventory, spec: DetectionSpec) -> Component
     )
 
 
+async def _detect_satellite_storage(inventory: _Inventory, spec: DetectionSpec) -> ComponentDetection:
+    """Every pool namespace must hold a Bound satellite PVC owned by this volume."""
+    owners = set(spec.storage_owner_ids)
+    pvc_name = spec.storage_pvc_name or ""
+    namespaces = list(spec.storage_pool_namespaces)
+    if not owners or not pvc_name or not namespaces:
+        return ComponentDetection(
+            key=spec.key,
+            title=spec.title,
+            state=COMPONENT_STATE_UNKNOWN,
+            namespace=spec.namespace,
+            detail="The Model Cache satellite target could not be determined.",
+        )
+    missing: list[str] = []
+    unreadable = False
+    for namespace in namespaces:
+        items = await inventory.load_persistentvolumeclaims_in(namespace)
+        if items is None:
+            unreadable = True
+            continue
+        found = False
+        for item in items:
+            metadata = item.get("metadata") or {}
+            if str(metadata.get("name") or "") != pvc_name:
+                continue
+            owner = str((metadata.get("labels") or {}).get("prism.ai/storage-volume-id") or "")
+            if owner in owners and str((item.get("status") or {}).get("phase") or "") == "Bound":
+                found = True
+                break
+        if not found:
+            missing.append(namespace)
+    if missing:
+        return ComponentDetection(
+            key=spec.key,
+            title=spec.title,
+            state=COMPONENT_STATE_ABSENT,
+            namespace=spec.namespace,
+            detail=(
+                f"Model Cache satellites are missing or unbound in {len(missing)} of "
+                f"{len(namespaces)} deployment pool namespaces."
+            ),
+        )
+    if unreadable:
+        return ComponentDetection(
+            key=spec.key,
+            title=spec.title,
+            state=COMPONENT_STATE_UNKNOWN,
+            namespace=spec.namespace,
+            detail="Some deployment pool namespaces could not be inspected for Model Cache satellites.",
+        )
+    return ComponentDetection(
+        key=spec.key,
+        title=spec.title,
+        state=COMPONENT_STATE_SKIPPED,
+        namespace=spec.namespace,
+        detail=f"Model Cache satellites are Bound in all {len(namespaces)} deployment pool namespaces.",
+    )
+
+
 async def detect_component(inventory: _Inventory, spec: DetectionSpec) -> ComponentDetection:
     if spec.kind == "namespace":
         return await _detect_namespace(inventory, spec)
     if spec.kind == "authz":
         return await _detect_authz(inventory, spec)
+    if spec.kind == "satellite-storage":
+        return await _detect_satellite_storage(inventory, spec)
     if spec.kind == "gateway":
         return await _detect_gateway(inventory, spec)
     if spec.kind == "gatewayclass":
@@ -3508,6 +3630,35 @@ def _render_detection_function(spec: DetectionSpec) -> list[str]:
                     '  [[ -n "$controller_found" ]] && LENS_DETECT_CONTROLLER_NS="${controller_found%%/*}"',
                 ]
             )
+    elif spec.kind == "satellite-storage":
+        pvc = _bash_quote(spec.storage_pvc_name or "")
+        owners = " ".join(_bash_quote(item) for item in spec.storage_owner_ids)
+        nss = " ".join(_bash_quote(item) for item in spec.storage_pool_namespaces)
+        lines.extend(
+            [
+                f"  local pvc={pvc} owner='' phase='' ns='' missing=0 ok=0",
+                "  local owners=( " + owners + " )",
+                "  for ns in " + nss + "; do",
+                '    if ! kubectl get namespace "$ns" >/dev/null 2>&1; then missing=1; continue; fi',
+                '    IFS=\'|\' read -r owner phase <<< "$(kubectl get pvc "$pvc" -n "$ns" '
+                "-o jsonpath='{.metadata.labels.prism\\.ai/storage-volume-id}{\"|\"}{.status.phase}' "
+                '2>/dev/null || true)"',
+                '    ok=0; for accepted in "${owners[@]}"; do [[ "$owner" == "$accepted" ]] && ok=1; done',
+                '    if [[ "$ok" != 1 || "$phase" != "Bound" ]]; then missing=1; fi',
+                "  done",
+                f"  ns={namespace}",
+                '  if [[ "$missing" == 1 ]]; then',
+                '    LENS_DETECT_STATE="absent"',
+                (
+                    '    LENS_DETECT_DETAIL="Model Cache satellites are missing or unbound in one or more '
+                    'deployment pool namespaces"'
+                ),
+                "  else",
+                '    LENS_DETECT_STATE="skipped-existing"',
+                "  fi",
+                '  lens_detect_record "$key" "$LENS_DETECT_STATE" "$ns" "" "$required"; return 0',
+            ]
+        )
     elif spec.kind == "monitoring":
         from .plan import PROTECTED_LENS_NAMESPACES  # noqa: PLC0415 - avoids an import cycle
 

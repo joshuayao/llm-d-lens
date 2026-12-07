@@ -316,6 +316,49 @@ async def test_non_admin_pool_scripts_only_missing_access_and_recognizes_hand_ma
 
 
 @pytest.mark.asyncio
+async def test_pool_admin_script_precreates_satellites_for_existing_volumes(monkeypatch):
+    from llm_d_lens.storage.contracts import (
+        LocalDiskSpec,
+        StorageVolume,
+        StorageVolumeKind,
+        StorageVolumePurpose,
+        StorageVolumeStatus,
+    )
+
+    volume = StorageVolume(
+        id="storage-sat",
+        clusterId=CLUSTER,
+        name="cache",
+        kind=StorageVolumeKind.LOCAL_DISK,
+        status=StorageVolumeStatus.READY,
+        capacity="50Gi",
+        readOnly=False,
+        localDisk=LocalDiskSpec(hostPath="/data/models", namespace="lens-system-a"),
+        pvcName="prism-storage-storage-sat",
+        purposes=[StorageVolumePurpose.MODEL_CACHE],
+    )
+    monkeypatch.setattr(
+        "llm_d_lens.storage.service.model_cache_volumes_for_cluster",
+        lambda _cluster_id: [volume],
+    )
+    cluster = FakeCluster(admin=False, accessible=set(), crbs=[])
+    cluster.add("lens-deploy-01")
+
+    status = await pool.ensure_pool(CLUSTER, runner=cluster)
+
+    script = status["adminScript"]["script"]
+    assert "LENS_POOL_SATELLITES_EOF" in script
+    assert "prism-storage-storage-sat-mnt-lens-deploy-01" in script
+    assert '"namespace": "lens-deploy-01"' in script
+    # A Released satellite PV is reset like the deploy bootstrap / storage.satellites.
+    assert 'kubectl patch pv "$PV_NAME" --type=merge -p \'{"spec":{"claimRef":null}}\'' in script
+    assert "ACCEPTED_STORAGE_VOLUME_IDS=" in script
+    assert script.index("kubectl patch pv") < script.index("kubectl apply -f - <<'LENS_POOL_SATELLITES")
+    syntax = subprocess.run(["bash", "-n"], input=script, text=True, capture_output=True, check=False)
+    assert syntax.returncode == 0, syntax.stderr
+
+
+@pytest.mark.asyncio
 async def test_acquire_follows_the_lease_protocol_in_number_order():
     cluster = FakeCluster(admin=True)
     await pool.ensure_pool(CLUSTER, runner=cluster)
@@ -344,6 +387,99 @@ async def test_acquire_releases_and_skips_a_namespace_that_is_not_empty():
     assert claimed.namespace == "lens-deploy-02"
     assert cluster.lease("lens-deploy-01") is None
     assert _states()["lens-deploy-01"] == "unavailable"
+
+
+@pytest.mark.asyncio
+async def test_pool_refresh_never_deletes_an_unregistered_satellite_pvc():
+    cluster = FakeCluster(admin=True)
+    await pool.ensure_pool(CLUSTER, runner=cluster)
+    satellite = _object(
+        "PersistentVolumeClaim",
+        "prism-storage-storage-unregistered",
+        namespace="lens-deploy-02",
+        labels={
+            "prism.ai/storage-volume-id": "storage-unregistered",
+            "prism.ai/storage-mount-namespace": "lens-deploy-02",
+        },
+    )
+    satellite["status"] = {"phase": "Pending"}
+    cluster.add("lens-deploy-02", satellite)
+    entry = next(item for item in pool._dao().list(CLUSTER) if item.namespace == "lens-deploy-02")
+    pool._dao().save(entry.model_copy(update={"state": pool.PoolNamespaceState.UNAVAILABLE, "exists": True}))
+
+    await pool.refresh_pool(CLUSTER, runner=cluster)
+
+    remaining = [
+        item
+        for item in cluster.namespaces["lens-deploy-02"]
+        if item["metadata"]["name"] == "prism-storage-storage-unregistered"
+    ]
+    assert remaining
+    assert _states()["lens-deploy-02"] == pool.PoolNamespaceState.AVAILABLE.value
+    assert not any(call[:3] == ["kubectl", "delete", "persistentvolumeclaim"] for call in cluster.calls)
+
+
+def test_pending_satellite_is_baseline_and_never_a_self_heal_leftover():
+    satellite = _object(
+        "PersistentVolumeClaim",
+        "prism-storage-storage-unregistered",
+        namespace="lens-deploy-02",
+        labels={
+            "prism.ai/storage-volume-id": "storage-unregistered",
+            "prism.ai/storage-mount-namespace": "lens-deploy-02",
+        },
+    )
+    satellite["status"] = {"phase": "Pending"}
+
+    assert pool.is_baseline_object(satellite) is True
+    assert pool._is_lens_storage_leftover(satellite) is False
+
+    # A non-satellite Lens-labelled object stays a self-heal candidate.
+    orphan = _object(
+        "PersistentVolumeClaim",
+        "lens-orphan",
+        namespace="lens-deploy-02",
+        labels={"prism.ai/storage-volume-id": "storage-orphan"},
+    )
+    assert pool.is_baseline_object(orphan) is False
+    assert pool._is_lens_storage_leftover(orphan) is True
+
+
+@pytest.mark.asyncio
+async def test_pool_self_heal_deletes_other_leftovers_but_keeps_an_unregistered_satellite():
+    cluster = FakeCluster(admin=True)
+    await pool.ensure_pool(CLUSTER, runner=cluster)
+    namespace = "lens-deploy-02"
+    satellite = _object(
+        "PersistentVolumeClaim",
+        "prism-storage-storage-unregistered",
+        namespace=namespace,
+        labels={
+            "prism.ai/storage-volume-id": "storage-unregistered",
+            "prism.ai/storage-mount-namespace": namespace,
+        },
+    )
+    satellite["status"] = {"phase": "Pending"}
+    orphan = _object(
+        "PersistentVolumeClaim",
+        "lens-orphan",
+        namespace=namespace,
+        labels={"prism.ai/storage-volume-id": "storage-orphan"},
+    )
+    cluster.add(namespace, satellite)
+    cluster.add(namespace, orphan)
+    entry = next(item for item in pool._dao().list(CLUSTER) if item.namespace == namespace)
+    pool._dao().save(entry.model_copy(update={"state": pool.PoolNamespaceState.UNAVAILABLE, "exists": True}))
+
+    await pool.refresh_pool(CLUSTER, runner=cluster)
+
+    names = {item["metadata"]["name"] for item in cluster.namespaces[namespace]}
+    assert "prism-storage-storage-unregistered" in names
+    assert "lens-orphan" not in names
+    assert not any(
+        call[:3] == ["kubectl", "delete", "persistentvolumeclaim/prism-storage-storage-unregistered"]
+        for call in cluster.calls
+    )
 
 
 @pytest.mark.asyncio
@@ -1222,6 +1358,9 @@ def test_generated_bash_regex_executes_and_keeps_baseline_and_satellite_objects(
         f"configmap/evil $(touch {marker})",
         "deployment.apps/model",
         "service/model",
+        # A satellite whose storage volume is not registered yet (for example a
+        # fresh admin pre-creation) is still baseline storage.
+        "persistentvolumeclaim/prism-storage-unregistered",
     ]
     fake_kubectl = tmp_path / "kubectl"
     fake_kubectl.write_text(
@@ -1231,7 +1370,12 @@ def test_generated_bash_regex_executes_and_keeps_baseline_and_satellite_objects(
         "  api-resources)\n"
         "    printf '%s\\n' configmaps deployments.apps leases.coordination.k8s.io "
         "persistentvolumeclaims secrets serviceaccounts services;;\n"
-        "  get) printf '%s\\n' \"$FAKE_OBJECTS\";;\n"
+        "  get)\n"
+        '    if [ "$2" = persistentvolumeclaim ]; then\n'
+        "      printf '%s\\n' 'lens-deploy-03|prism-storage-unregistered';\n"
+        "    else\n"
+        "      printf '%s\\n' \"$FAKE_OBJECTS\";\n"
+        "    fi;;\n"
         '  delete) printf \'%s\\n\' "$2" >> "$FAKE_DELETE_LOG";;\n'
         "  *) exit 0;;\n"
         "esac\n"
@@ -1253,6 +1397,9 @@ def test_generated_bash_regex_executes_and_keeps_baseline_and_satellite_objects(
     assert grep_result.returncode == 0, grep_result.stderr
     survivors = set(grep_result.stdout.splitlines())
     assert {"deployment.apps/model", "service/model"} <= survivors
+    # The name regex alone does not know unregistered satellites; only the
+    # label-based helper used by real self-heal/cleanup does.
+    assert "persistentvolumeclaim/prism-storage-unregistered" in survivors
     for baseline in (
         "serviceaccount/default",
         "configmap/kube-root-ca.crt",
@@ -1274,6 +1421,9 @@ def test_generated_bash_regex_executes_and_keeps_baseline_and_satellite_objects(
     assert "service/model" in deleted
     for baseline in objects[:11]:
         assert baseline not in deleted, baseline
+    # A satellite kept in the cluster by the label selector is never deleted,
+    # whether or not its storage-volume record exists yet.
+    assert "persistentvolumeclaim/prism-storage-unregistered" not in deleted
     assert not marker.exists()
 
 

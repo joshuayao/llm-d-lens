@@ -1725,6 +1725,72 @@ async def test_admin_record_persists_namespace_creation_proof(monkeypatch):
     assert detection.namespace_ownership(stored, "record-ns")["createdByLens"] is True
 
 
+@pytest.mark.asyncio
+async def test_satellite_storage_detection_accepts_recorded_adoption_aliases():
+    spec = detection.DetectionSpec(
+        key="storage-satellites:storage-new",
+        title="Model Cache storage satellites",
+        namespace="lens-system-a",
+        kind="satellite-storage",
+        storage_pvc_name="prism-storage-storage-old",
+        storage_owner_ids=("storage-new", "storage-old"),
+        storage_pool_namespaces=("lens-deploy-01", "lens-deploy-02"),
+    )
+
+    class Runner:
+        def __init__(self, owner: str, *, phase: str = "Bound") -> None:
+            self.owner = owner
+            self.phase = phase
+
+        async def run(self, argv, **_kwargs):
+            namespace = argv[argv.index("--namespace") + 1]
+            item = {
+                "metadata": {
+                    "name": "prism-storage-storage-old",
+                    "namespace": namespace,
+                    "labels": {"prism.ai/storage-volume-id": self.owner},
+                },
+                "status": {"phase": self.phase},
+            }
+            return CommandResult(tuple(argv), 0, json.dumps({"items": [item]}), "")
+
+    reused = await detection.detect_component(
+        detection._Inventory(runner=Runner("storage-old")),
+        spec,
+    )
+    assert reused.state == detection.COMPONENT_STATE_SKIPPED
+
+    unrelated = await detection.detect_component(
+        detection._Inventory(runner=Runner("storage-other")),
+        spec,
+    )
+    assert unrelated.state == detection.COMPONENT_STATE_ABSENT
+
+    # A Pending satellite (for example after a Released PV) is not satisfied.
+    pending = await detection.detect_component(
+        detection._Inventory(runner=Runner("storage-old", phase="Pending")),
+        spec,
+    )
+    assert pending.state == detection.COMPONENT_STATE_ABSENT
+
+
+def test_satellite_storage_detection_script_requires_bound_phase():
+    spec = detection.DetectionSpec(
+        key="storage-satellites:storage-new",
+        title="Model Cache storage satellites",
+        namespace="lens-system-a",
+        kind="satellite-storage",
+        storage_pvc_name="prism-storage-storage-old",
+        storage_owner_ids=("storage-new", "storage-old"),
+        storage_pool_namespaces=("lens-deploy-01",),
+    )
+
+    script = "\n".join(detection._render_detection_function(spec))
+
+    assert '"$phase" != "Bound"' in script
+    assert "storage-satellites:storage-new" in script
+
+
 def test_controller_namespace_survives_authoritative_storage_and_merge():
     result = detection.ComponentDetection(
         key="gateway:envoy-ai-gateway",

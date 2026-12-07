@@ -69,6 +69,14 @@ PersistentVolumeClaim 所需的**编排平台管理员**权限，Lens 会提供
 2. 阅读**状态**中的警告信息。
 3. 在确认节点变更无误后，点击**确认**来清除该警告。
 
+## Satellite 就绪状态
+
+对于 model-cache `hostPath` 和 NFS 卷，卷行会显示 **Ready in X/Y pool namespaces**。
+Lens 为标准 `lens-deploy-NN` 池预创建各命名空间的 satellite PV/PVC，因此挂载该卷的
+部署无需管理员即可完成存储绑定。计数会短暂缓存，受限 kubeconfig 会回退到逐命名空间
+检查。satellite 属于池基线：部署清理和池自愈永远不会删除它；删除存储卷是唯一移除
+路径。
+
 ## 删除一个存储卷
 
 被一个或多个部署引用的存储卷会显示**使用中**徽标，并且其删除
@@ -89,7 +97,9 @@ PersistentVolumeClaim 所需的**编排平台管理员**权限，Lens 会提供
 仅删除集群级 PersistentVolume；请让您的**编排平台管理员**在集群上运行该脚本，
 然后点击 **Re-check & Delete（重新检查并删除）**，由 Lens 在该命名空间中清理模型文件（如已请求）和 PVC 并移除记录。
 删除存储卷会移除所有部署池命名空间中带有该卷 ID 标签的 satellite PVC 和 PV；池命名空间本身永远不会被删除。
-如果 Prometheus 不可用导致无法自动确认删除，您可以在运行脚本后使用手动确认回退选项。
+管理员清理脚本刚运行后，删除可能仍返回 `409`，直到下一次 Prometheus 抓取（约 30–60 秒）
+证明 PVC/PV 已消失。如果 Prometheus 不可用导致无法自动确认删除，您可以在运行脚本后使用
+手动确认回退选项。
 
 使用**保留 PV 和 PVC**删除的卷会留下带 Lens 标签的 Kubernetes 对象，之后注册时可被采用：
 Lens 匹配源路径/服务器、容量、访问模式和命名空间，把保留的 PV/PVC 重新标记为新卷 ID，

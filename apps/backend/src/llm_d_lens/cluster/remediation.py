@@ -2087,7 +2087,7 @@ def render_admin_operations_script(
         render_admin_detection_lines,
     )
 
-    detection_specs = component_specs(plan)
+    detection_specs = component_specs(plan, cluster_id=cluster_id)
     detection_keys = {spec.key for spec in detection_specs}
     detection_required = {spec.key: spec.required_version or "" for spec in detection_specs}
     lines.extend(render_admin_detection_lines(detection_specs))
@@ -2102,6 +2102,21 @@ def render_admin_operations_script(
             component_operation_ids.setdefault(key, []).append(operation.id)
     component_decided: set[str] = set()
     body_lines.append("create_marker")
+    pool_block: list[str] = []
+    if pool_script:
+        # Pool namespaces must exist before the storage-satellite operation
+        # applies claims into them, so the embedded pool script runs first.
+        pool_delimiter = f"LENS_POOL_SCRIPT_{hashlib.sha256(pool_script.encode()).hexdigest()[:12].upper()}"
+        pool_block = [
+            "# --- deployment namespace pool initialization ---",
+            f"cat > \"$TMP_DIR/lens-pool.sh\" <<'{pool_delimiter}'",
+            pool_script.rstrip("\n"),
+            pool_delimiter,
+            'chmod 700 "$TMP_DIR/lens-pool.sh"',
+            'bash "$TMP_DIR/lens-pool.sh"',
+            "",
+        ]
+        body_lines.extend(pool_block)
     for operation in ordered:
         apply = operation.apply
         if operation.executor == "lens" or apply.kind == "lens":
@@ -2415,22 +2430,6 @@ def render_admin_operations_script(
         lines.append("check_cluster_schedulability")
         lines.append("")
     lines.extend(body_lines)
-
-    if pool_script:
-        # One administrator script: the Phase 1 pool create/grant block runs as a
-        # nested script so its variables and marker cannot collide with this one.
-        pool_delimiter = f"LENS_POOL_SCRIPT_{hashlib.sha256(pool_script.encode()).hexdigest()[:12].upper()}"
-        lines.extend(
-            [
-                "# --- deployment namespace pool initialization ---",
-                f"cat > \"$TMP_DIR/lens-pool.sh\" <<'{pool_delimiter}'",
-                pool_script.rstrip("\n"),
-                pool_delimiter,
-                'chmod 700 "$TMP_DIR/lens-pool.sh"',
-                'bash "$TMP_DIR/lens-pool.sh"',
-                "",
-            ]
-        )
 
     lines.extend(
         [

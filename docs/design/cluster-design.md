@@ -1541,7 +1541,37 @@ guessing. The delete route accepts `keep_model_files`,
 other query parameter returns `422`. When the identity cannot verify or delete
 the PV, DELETE returns `409 storage_cleanup_required` with the administrator
 preflight/script instead of marking the record failed; the record is never left
-in `failed` by this path.
+in `failed` by this path. After the administrator cleanup script runs, DELETE may
+still return `409` briefly until the next Prometheus metrics scrape (~30–60 s)
+proves the PV/PVC are gone.
+
+The plan adds a `storage.satellites` operation for a planned or adopted
+model-cache `local-disk`/`nfs` volume. It applies the satellite PV/PVC manifests
+for every standard `lens-deploy-NN` pool name, so it is valid before the pool has
+been initialized. The operation is `lens_fallback`: Lens runs it when every
+required check is permitted and the evaluator resolves it to `lens`; otherwise it
+is promoted to the administrator script. Resolution is per evaluation and fails
+closed (blocked/unresolved stays admin). In the administrator script the embedded
+pool block runs before the satellite block, creating the namespaces first. Live
+detection requires a Bound satellite PVC owned by the volume (or a recorded
+adoption alias) in *every* pool namespace; an unreadable namespace keeps the
+component unknown rather than satisfied. Pool expansion creates satellites for
+existing volumes, and the storage create script/Lens direct path pre-create them
+as well.
+
+Satellites are pool baseline: pool refresh and self-heal never delete them.
+Storage-volume deletion is the only path that removes them, using a selector that
+accepts the volume id plus recorded owner aliases and excludes ids still owned by
+another live volume. A Released satellite PV with a stale claimRef is recovered
+by the shared recovery block in admin scripts, Lens direct execution, and the
+deploy bootstrap; non-Lens PV/PVC objects are refused rather than modified.
+
+The Storage list reports `satelliteReadiness` as **Ready in X/Y pool namespaces**,
+cached briefly and falling back to bounded per-namespace reads for restricted
+identities. With satellites pre-created, a deployment mounting model-cache storage
+needs no administrator for binding. The planned storage volume is registered (and
+satellites pre-created) only after completion's missing-operation and token checks
+pass, so a `409` leaves no storage record behind.
 
 ### Environment variables
 

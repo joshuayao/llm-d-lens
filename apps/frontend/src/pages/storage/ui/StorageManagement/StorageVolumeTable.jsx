@@ -172,6 +172,11 @@ export function StorageVolumeTable({ items, resourceStatuses = {}, mutatingId, c
                                             </span>
                                         </div>
                                         <PurposeBadges item={item} purposes={item.purposes} inline />
+                                        {item.satelliteReadiness && (
+                                            <div className="mt-0.5 text-[10px] text-slate-500">
+                                                Ready in {item.satelliteReadiness.ready}/{item.satelliteReadiness.total} pool namespaces
+                                            </div>
+                                        )}
                                         {item.status === 'failed' && item.failureDetail && (
                                             <div className="mt-0.5 line-clamp-2 text-[11px] text-rose-300" title={item.failureDetail}>
                                                 {item.failureDetail}
@@ -210,6 +215,11 @@ export function StorageVolumeTable({ items, resourceStatuses = {}, mutatingId, c
                                     </div>
                                     <div className="mt-0.5 text-[11px] text-slate-500">{kindLabel(item.kind)}</div>
                                     <PurposeBadges item={item} purposes={item.purposes} />
+                                    {item.satelliteReadiness && (
+                                        <div className="mt-0.5 text-[10px] text-slate-500">
+                                            Ready in {item.satelliteReadiness.ready}/{item.satelliteReadiness.total} pool namespaces
+                                        </div>
+                                    )}
                                 </div>
                             </div>
                             <dl className="mt-3 grid grid-cols-2 gap-2 text-[11px]">

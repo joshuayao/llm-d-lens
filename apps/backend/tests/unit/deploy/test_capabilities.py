@@ -1938,11 +1938,16 @@ def test_deployment_bootstrap_script_resets_a_released_satellite_pv() -> None:
     assert (
         'OWNER="$(kubectl get pv "$PV_NAME" -o jsonpath=\'{.metadata.labels.prism\\.ai/storage-volume-id}\')"' in script
     )
-    assert 'if [ "$OWNER" != "$STORAGE_VOLUME_ID" ]; then' in script
+    assert "ACCEPTED_STORAGE_VOLUME_IDS=" in script
+    assert (
+        'for accepted in $ACCEPTED_STORAGE_VOLUME_IDS; do [ "$OWNER" = "$accepted" ] && OWNER_ACCEPTED=true; done'
+        in script
+    )
+    assert 'if [ "$OWNER_ACCEPTED" != true ]; then' in script
     assert 'CLAIM_UID="$(kubectl get pv "$PV_NAME" -o jsonpath=\'{.spec.claimRef.uid}\')"' in script
     assert 'kubectl patch pv "$PV_NAME" --type=merge -p \'{"spec":{"claimRef":null}}\'' in script
     assert 'PVC_OWNER="$(kubectl get pvc "$PVC_NAME" --namespace "$TARGET_NAMESPACE"' in script
-    assert 'if [ "$PVC_OWNER" != "$STORAGE_VOLUME_ID" ]; then' in script
+    assert 'if [ "$PVC_ACCEPTED" != true ]; then' in script
     assert "Refusing to delete PersistentVolumeClaim $PVC_NAME" in script
     assert script.index("kubectl patch pv") < script.index("kubectl apply -f - <<'LENS_STORAGE")
     syntax = subprocess.run(["bash", "-n"], input=script, text=True, capture_output=True, check=False)
@@ -2048,6 +2053,8 @@ def test_resolve_satellite_storage_reports_a_released_pv_as_needing_reset() -> N
     assert status["pvPhase"] == "Released"
     assert status["pvNeedsReset"] is True
     assert "Released" in status["reason"]
+    # The deploy bootstrap recovery accepts the current id and adopted aliases.
+    assert volume.id in status["acceptedOwnerIds"]
 
 
 def test_bound_satellite_pvc_is_ready_despite_an_unreadable_pv() -> None:
@@ -2101,6 +2108,23 @@ def test_bound_satellite_pvc_is_ready_despite_an_unreadable_pv() -> None:
     # cluster-scoped PV for readiness.
     assert status["pvExists"] is True
     assert status["reason"] is None
+
+    # A pre-created Bound satellite therefore generates no administrator
+    # storage operation: the pool namespace Role only needs PVC get.
+    specs = caps._ssar_operation_specs(
+        namespace=namespace,
+        uses_storage=True,
+        uses_router=False,
+        uses_lws=False,
+        namespace_exists=True,
+        marker={"present": True, "status": "complete", "verified": True},
+        epp_service_accounts=(),
+        satellite_storage=status,
+        epp_bound=True,
+    )
+    satellite_spec = next(spec for spec in specs if spec["id"] == "deploy.satellite_storage")
+    assert satellite_spec["required"] is False
+    assert satellite_spec["keys"] == []
 
     verified, verification_status, _marker, warnings = caps._evaluate_bootstrap_target_verification(
         {
@@ -2758,6 +2782,7 @@ def test_satellite_storage_bash_uses_adopted_volume_names() -> None:
     lines = caps._satellite_storage_bash(
         {
             "volumeId": volume.id,
+            "acceptedOwnerIds": ["storage-562d1887", "storage-prior"],
             "pvManifest": _satellite_pv_manifest(volume, namespace=namespace),
             "pvcManifest": _satellite_pvc_manifest(volume, namespace=namespace),
         }
@@ -2766,3 +2791,108 @@ def test_satellite_storage_bash_uses_adopted_volume_names() -> None:
 
     assert "PV_NAME=prism-storage-storage-955fe625-mnt-lens-deploy-01" in script
     assert "PVC_NAME=prism-storage-storage-955fe625" in script
+    # A Released satellite PV with a stale claimRef is reset in place.
+    assert 'kubectl patch pv "$PV_NAME" --type=merge -p \'{"spec":{"claimRef":null}}\'' in script
+    # The owner check accepts the current id and recorded adopted aliases.
+    assert "ACCEPTED_STORAGE_VOLUME_IDS='storage-562d1887 storage-prior'" in script
+    assert "for accepted in $ACCEPTED_STORAGE_VOLUME_IDS" in script
+
+
+def test_satellite_storage_bash_actually_resets_a_released_pv_and_refuses_foreign(tmp_path) -> None:
+    import os
+    import subprocess
+
+    from llm_d_lens.deploy import capabilities as caps
+    from llm_d_lens.storage.contracts import (
+        LocalDiskSpec,
+        StorageVolume,
+        StorageVolumeKind,
+        StorageVolumeStatus,
+    )
+    from llm_d_lens.storage.service import _satellite_pv_manifest, _satellite_pvc_manifest
+
+    namespace = "lens-deploy-01"
+    volume = StorageVolume(
+        id="storage-recover1",
+        clusterId="cluster-a",
+        name="recover",
+        kind=StorageVolumeKind.LOCAL_DISK,
+        status=StorageVolumeStatus.READY,
+        capacity="50Gi",
+        readOnly=False,
+        localDisk=LocalDiskSpec(hostPath="/data/models", namespace="lens-system-a"),
+        pvcName="prism-storage-storage-recover1",
+    )
+    lines = caps._satellite_storage_bash(
+        {
+            "volumeId": volume.id,
+            "acceptedOwnerIds": [volume.id],
+            "pvManifest": _satellite_pv_manifest(volume, namespace=namespace),
+            "pvcManifest": _satellite_pvc_manifest(volume, namespace=namespace),
+        }
+    )
+    script = "\n".join(["set -euo pipefail", f"TARGET_NAMESPACE={namespace}", *lines])
+
+    fake_kubectl = tmp_path / "kubectl"
+    fake_kubectl.write_text(
+        "#!/usr/bin/env bash\n"
+        "set -e\n"
+        'all="$*"\n'
+        'case "$1" in\n'
+        "  get)\n"
+        '    case "$2" in\n'
+        "      pvc)\n"
+        '        case "$all" in\n'
+        "          *'-o name'*) printf 'persistentvolumeclaim/%s\\n' \"$PVC_NAME\" ;;\n"
+        "          *'jsonpath={.metadata.labels.prism\\.ai/storage-volume-id}'*) printf '%s\\n' \"$PVC_OWNER\" ;;\n"
+        "          *'jsonpath={.metadata.uid}'*) printf 'new-uid\\n' ;;\n"
+        "          *'jsonpath={.spec.volumeName}'*) printf '%s\\n' \"$PV_NAME\" ;;\n"
+        "          *'jsonpath={.status.phase}'*) printf 'Pending\\n' ;;\n"
+        "          *) printf 'unexpected pvc call: %s\\n' \"$all\" >&2; exit 1 ;;\n"
+        "        esac ;;\n"
+        "      pv)\n"
+        '        case "$all" in\n'
+        "          *'-o name'*) printf 'persistentvolume/%s\\n' \"$PV_NAME\" ;;\n"
+        "          *'jsonpath={.metadata.labels.prism\\.ai/storage-volume-id}'*) printf '%s\\n' \"$PV_OWNER\" ;;\n"
+        "          *'jsonpath={.spec.capacity.storage}'*) printf '%s\\n' \"$PV_CAPACITY\" ;;\n"
+        "          *'jsonpath={.spec.accessModes[0]}'*) printf 'ReadWriteMany\\n' ;;\n"
+        "          *'jsonpath={.spec.storageClassName}'*) printf '' ;;\n"
+        "          *'jsonpath={.spec.persistentVolumeReclaimPolicy}'*) printf 'Retain\\n' ;;\n"
+        "          *'jsonpath={.spec.hostPath.path}'*) printf '%s\\n' \"$HOST_PATH\" ;;\n"
+        "          *'jsonpath={.status.phase}'*) printf 'Released\\n' ;;\n"
+        "          *'jsonpath={.spec.claimRef.uid}'*) printf 'old-uid\\n' ;;\n"
+        "          *) printf 'unexpected pv call: %s\\n' \"$all\" >&2; exit 1 ;;\n"
+        "        esac ;;\n"
+        "      *) exit 1 ;;\n"
+        "    esac ;;\n"
+        '  patch) printf \'%s\\n\' "$*" >> "$PATCH_LOG" ;;\n'
+        "  *) printf 'unexpected call: %s\\n' \"$all\" >&2; exit 1 ;;\n"
+        "esac\n"
+    )
+    fake_kubectl.chmod(0o755)
+    patch_log = tmp_path / "patches.log"
+    env = {
+        **os.environ,
+        "PATH": f"{tmp_path}:{os.environ['PATH']}",
+        "PVC_NAME": "prism-storage-storage-recover1",
+        "PVC_OWNER": volume.id,
+        "PV_NAME": "prism-storage-storage-recover1-mnt-lens-deploy-01",
+        "PV_CAPACITY": "50Gi",
+        "HOST_PATH": "/data/models",
+        "PATCH_LOG": str(patch_log),
+    }
+
+    accepted = subprocess.run(
+        ["bash", "-c", script], env={**env, "PV_OWNER": volume.id}, capture_output=True, text=True
+    )
+    assert accepted.returncode == 0, accepted.stderr
+    patched = patch_log.read_text()
+    assert '"spec":{"claimRef":null}' in patched
+
+    patch_log.unlink()
+    foreign = subprocess.run(
+        ["bash", "-c", script], env={**env, "PV_OWNER": "storage-someone-else"}, capture_output=True, text=True
+    )
+    assert foreign.returncode != 0
+    assert "Refusing to modify PersistentVolume" in foreign.stderr
+    assert not patch_log.exists()

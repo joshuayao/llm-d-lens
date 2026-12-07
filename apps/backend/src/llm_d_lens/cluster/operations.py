@@ -71,6 +71,7 @@ from llm_d_lens.storage.contracts import (
     NfsSpec,
     StorageVolume,
     StorageVolumeKind,
+    StorageVolumePurpose,
 )
 from llm_d_lens.versions import (
     LWS_CHART,
@@ -242,6 +243,10 @@ class Operation:
     requires_cluster_wildcard: bool = False
     #: Component detection key for the component this operation installs.
     component_key: str | None = None
+    #: Lens runs this operation during completion when the kubeconfig may apply
+    #: it; if any required check is denied it falls back to the Orchestration
+    #: administrator script instead (permission-driven Lens-or-admin).
+    lens_fallback: bool = False
 
 
 def _check_sort_key(check: CheckRule) -> tuple:
@@ -2030,6 +2035,123 @@ def _storage_volume_from_plan(plan: ProvisioningPlan, *, volume_id: str, cluster
     return StorageVolume(**values)
 
 
+def _storage_satellites_operation(
+    *,
+    cluster_id: str | None,
+    volume: StorageVolume,
+    volume_id: str,
+) -> Operation | None:
+    """Permission-driven satellite pre-creation for the planned model-cache volume.
+
+    The manifests target the standard ``lens-deploy-NN`` names the pool will
+    ensure (not only registry rows), so the operation is valid before the pool
+    is initialized. It runs as Lens after ``cluster.pool`` when the kubeconfig
+    may apply it, and appears in the administrator script (after the embedded
+    pool script) when a required check is denied.
+    """
+    from llm_d_lens.deploy.namespace_pool import standard_pool_namespaces  # noqa: PLC0415
+    from llm_d_lens.storage.service import (  # noqa: PLC0415
+        satellite_manifests_for_namespaces,
+        volume_source_unknown,
+    )
+
+    if StorageVolumePurpose.MODEL_CACHE not in volume.purposes:
+        return None
+    if volume.kind not in (StorageVolumeKind.LOCAL_DISK, StorageVolumeKind.NFS):
+        return None
+    if volume_source_unknown(volume):
+        return None
+    namespaces = standard_pool_namespaces(cluster_id)
+    if not namespaces:
+        return None
+    per_namespace = {
+        namespace: satellite_manifests_for_namespaces(volume, [namespace], cluster_id=cluster_id)
+        for namespace in namespaces
+    }
+    if not any(per_namespace.values()):
+        return None
+    from llm_d_lens.deploy.capabilities import _satellite_storage_bash  # noqa: PLC0415
+    from llm_d_lens.storage.service import _accepted_satellite_owner_ids  # noqa: PLC0415
+
+    digest = hashlib.sha256(f"{volume_id}:{','.join(namespaces)}".encode()).hexdigest()[:12].upper()
+    delimiter = f"LENS_SATELLITES_{digest}"
+    accepted_owner_ids = sorted(_accepted_satellite_owner_ids(volume))
+    lines = [
+        "set -euo pipefail",
+        f"printf 'Pre-creating Model Cache satellites for storage volume %s\\n' {shlex.quote(volume_id)}",
+    ]
+    for namespace in namespaces:
+        manifests = per_namespace[namespace]
+        if not manifests:
+            continue
+        pv_manifest = next((item for item in manifests if item.get("kind") == "PersistentVolume"), None)
+        pvc_manifest = next((item for item in manifests if item.get("kind") == "PersistentVolumeClaim"), None)
+        if pv_manifest is None or pvc_manifest is None:
+            continue
+        # Reuse the deploy bootstrap recovery: a Released satellite PV with a
+        # stale claimRef must be reset (or recreated) before apply, otherwise the
+        # PVC stays Pending forever. A non-Lens PV/PVC makes the block exit
+        # nonzero so the operation is reported and retried by an administrator.
+        recovery = _satellite_storage_bash(
+            {
+                "volumeId": volume.id,
+                "acceptedOwnerIds": accepted_owner_ids,
+                "pvManifest": pv_manifest,
+                "pvcManifest": pvc_manifest,
+            }
+        )
+        body = json.dumps({"apiVersion": "v1", "kind": "List", "items": manifests}, indent=2)
+        lines.extend(
+            [
+                f"NS={shlex.quote(namespace)}",
+                'if kubectl get namespace "$NS" >/dev/null 2>&1; then',
+                '  PHASE="$(kubectl get namespace "$NS" -o jsonpath=\'{.status.phase}\' 2>/dev/null || true)"',
+                '  if [ "$PHASE" != "Terminating" ]; then',
+                '    TARGET_NAMESPACE="$NS"',
+                "    (",
+                *recovery,
+                f"      kubectl apply -f - <<'{delimiter}'",
+                body,
+                delimiter,
+                "    )",
+                "  fi",
+                "fi",
+            ]
+        )
+    checks: list[CheckRule] = []
+    for namespace in namespaces:
+        for verb in ("get", "create", "patch"):
+            checks.append(
+                CheckRule(
+                    verb=verb,
+                    api_group="",
+                    resource="persistentvolumeclaims",
+                    scope="namespace",
+                    namespace=namespace,
+                )
+            )
+    for verb in ("get", "create", "patch"):
+        checks.append(CheckRule(verb=verb, api_group="", resource="persistentvolumes", scope="cluster"))
+    # The operation only needs the pool namespaces, which the administrator
+    # script creates first (embedded pool script) and Lens creates first
+    # (``cluster.pool`` is the catalog's first operation). Declaring either as a
+    # dependency would make an admin operation depend on a non-admin one, which
+    # the splitter rejects, without changing the real order.
+    return Operation(
+        id="storage.satellites",
+        step="storage",
+        title="Pre-create Model Cache satellites in deployment pool namespaces",
+        scope="cluster",
+        namespace=None,
+        apply=OperationApply(kind="command", argv=("bash", "-s"), stdin="\n".join(lines) + "\n"),
+        requirement=OperationRequirement(checks=tuple(sorted(set(checks), key=_check_sort_key))),
+        depends_on=(),
+        component_key=f"storage-satellites:{volume_id}",
+        lens_action="storage-satellites",
+        lens_fallback=True,
+    )
+
+
 def _storage_operations(
     plan: ProvisioningPlan,
     *,
@@ -2038,107 +2160,121 @@ def _storage_operations(
 ) -> list[Operation]:
     if plan.storage.kind == "none":
         return []
-    if plan.storage.adopt_existing is not None:
-        # The retained PVC/PV already exist; Lens only reads the claim. The
-        # model-cache operations carry that read check instead of storage writes.
-        return []
-    from llm_d_lens.storage.service import pv_manifest, pvc_manifest, pvc_namespace  # noqa: PLC0415
+    adopted = plan.storage.adopt_existing is not None
+    from llm_d_lens.storage.service import (  # noqa: PLC0415
+        pv_manifest,
+        pvc_manifest,
+        pvc_namespace,
+    )
 
     volume_id, pvc_name, pv_name = _storage_identity(plan, storage_volume)
     if volume_id is None or pvc_name is None:
+        if adopted:
+            # An old adopted plan with no stable identity has nothing to address.
+            return []
         raise OperationDependencyError("storage volume identity is missing for a configured storage plan")
 
     volume = storage_volume or _storage_volume_from_plan(plan, volume_id=volume_id, cluster_id=cluster_id)
+    volume = volume.model_copy(update={"pvc_name": pvc_name, "pv_name": pv_name})
     namespace = pvc_namespace(volume)
-    namespace_planned = plan.storage.namespace_mode == "create"
+    namespace_planned = plan.storage.namespace_mode == "create" and not adopted
     static = volume.kind in (StorageVolumeKind.LOCAL_DISK, StorageVolumeKind.NFS)
 
     operations: list[Operation] = []
-    if namespace_planned:
-        manifest = {"apiVersion": "v1", "kind": "Namespace", "metadata": {"name": namespace}}
-        operations.append(
-            Operation(
-                id="storage.namespace",
-                step="storage",
-                title="Create the storage namespace",
-                scope="cluster",
-                namespace=None,
-                apply=OperationApply(kind="manifests", manifests=(manifest,), create_if_absent=True),
-                requirement=OperationRequirement(
-                    checks=_checks_from_step(
-                        plan,
-                        "storage",
-                        ("core.namespaces",),
-                        resources=("namespaces",),
-                    )
-                ),
-                # Namespace creation is synchronous; there is nothing to wait for.
-                component_key=f"namespace:{namespace}",
-            )
-        )
-
-    if static:
-        pv = pv_manifest(volume, name=pv_name, pvc_name=pvc_name, namespace=namespace)
-        if pv is not None:
+    if not adopted:
+        if namespace_planned:
+            manifest = {"apiVersion": "v1", "kind": "Namespace", "metadata": {"name": namespace}}
             operations.append(
                 Operation(
-                    id="storage.pv",
+                    id="storage.namespace",
                     step="storage",
-                    title="Create the static storage PersistentVolume",
+                    title="Create the storage namespace",
                     scope="cluster",
                     namespace=None,
-                    apply=OperationApply(kind="manifests", manifests=(pv,)),
+                    apply=OperationApply(kind="manifests", manifests=(manifest,), create_if_absent=True),
                     requirement=OperationRequirement(
                         checks=_checks_from_step(
                             plan,
                             "storage",
-                            ("storage.pv",),
-                            resources=("persistentvolumes",),
-                            verbs=("get", "create", "patch"),
+                            ("core.namespaces",),
+                            resources=("namespaces",),
                         )
                     ),
-                    # A PV can be applied before its namespace exists; claimRef
-                    # does not require the namespace object.
+                    # Namespace creation is synchronous; there is nothing to wait for.
+                    component_key=f"namespace:{namespace}",
                 )
             )
 
-    pvc = pvc_manifest(volume, name=pvc_name, namespace=namespace, pv_name=pv_name)
-    pvc_dependencies: list[str] = []
-    if namespace_planned:
-        pvc_dependencies.append("storage.namespace")
-    if static:
-        pvc_dependencies.append("storage.pv")
-    operations.append(
-        Operation(
-            id="storage.pvc",
-            step="storage",
-            title="Create the storage PersistentVolumeClaim",
-            scope="namespace",
-            namespace=namespace,
-            apply=OperationApply(
-                kind="manifests",
-                manifests=(pvc,),
+        if static:
+            pv = pv_manifest(volume, name=pv_name, pvc_name=pvc_name, namespace=namespace)
+            if pv is not None:
+                operations.append(
+                    Operation(
+                        id="storage.pv",
+                        step="storage",
+                        title="Create the static storage PersistentVolume",
+                        scope="cluster",
+                        namespace=None,
+                        apply=OperationApply(kind="manifests", manifests=(pv,)),
+                        requirement=OperationRequirement(
+                            checks=_checks_from_step(
+                                plan,
+                                "storage",
+                                ("storage.pv",),
+                                resources=("persistentvolumes",),
+                                verbs=("get", "create", "patch"),
+                            )
+                        ),
+                        # A PV can be applied before its namespace exists; claimRef
+                        # does not require the namespace object.
+                    )
+                )
+
+        pvc = pvc_manifest(volume, name=pvc_name, namespace=namespace, pv_name=pv_name)
+        pvc_dependencies: list[str] = []
+        if namespace_planned:
+            pvc_dependencies.append("storage.namespace")
+        if static:
+            pvc_dependencies.append("storage.pv")
+        operations.append(
+            Operation(
+                id="storage.pvc",
+                step="storage",
+                title="Create the storage PersistentVolumeClaim",
+                scope="namespace",
                 namespace=namespace,
-                wait=(
-                    OperationWait(
-                        kind="pvc-bound",
-                        target=f"pvc/{pvc_name}",
-                        namespace=namespace,
+                apply=OperationApply(
+                    kind="manifests",
+                    manifests=(pvc,),
+                    namespace=namespace,
+                    wait=(
+                        OperationWait(
+                            kind="pvc-bound",
+                            target=f"pvc/{pvc_name}",
+                            namespace=namespace,
+                        ),
                     ),
                 ),
-            ),
-            requirement=OperationRequirement(
-                checks=_checks_from_step(
-                    plan,
-                    "storage",
-                    ("storage.pvc",),
-                    resources=("persistentvolumeclaims",),
-                    verbs=("get", "create", "patch"),
-                )
-            ),
-            depends_on=tuple(pvc_dependencies),
+                requirement=OperationRequirement(
+                    checks=_checks_from_step(
+                        plan,
+                        "storage",
+                        ("storage.pvc",),
+                        resources=("persistentvolumeclaims",),
+                        verbs=("get", "create", "patch"),
+                    )
+                ),
+                depends_on=tuple(pvc_dependencies),
+            )
         )
+
+    satellites = _storage_satellites_operation(
+        cluster_id=cluster_id,
+        volume=volume,
+        volume_id=volume_id,
     )
+    if satellites is not None:
+        operations.append(satellites)
     return operations
 
 

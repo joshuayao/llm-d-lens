@@ -1586,6 +1586,7 @@ async def _resolve_satellite_storage(
     from llm_d_lens.storage.contracts import StorageVolumeKind
     from llm_d_lens.storage.service import (
         StorageUnauthorizedError,
+        _accepted_satellite_owner_ids,
         _pvc_name,
         _satellite_pv_manifest,
         _satellite_pv_name,
@@ -1651,6 +1652,7 @@ async def _resolve_satellite_storage(
     source_unknown = bool(status.get("sourceUnknown")) or volume_source_unknown(volume)
     return {
         "volumeId": volume.id,
+        "acceptedOwnerIds": sorted(_accepted_satellite_owner_ids(volume)),
         "pvcName": status["pvcName"],
         "pvName": status["pvName"],
         "pvcBound": status["pvcBound"],
@@ -2576,6 +2578,10 @@ def _satellite_storage_bash(satellite_storage: Mapping[str, Any]) -> list[str]:
         or ((pv.get("metadata") or {}).get("labels") or {}).get("prism.ai/storage-volume-id")
         or ""
     )
+    accepted_owner_ids = sorted(
+        {str(item) for item in (satellite_storage.get("acceptedOwnerIds") or ()) if str(item).strip()}
+        | ({volume_id} if volume_id else set())
+    )
     if not pv_name or not pvc_name:
         return []
     spec = pv.get("spec") or {}
@@ -2586,11 +2592,14 @@ def _satellite_storage_bash(satellite_storage: Mapping[str, Any]) -> list[str]:
         f"PV_NAME={shlex.quote(pv_name)}",
         f"PVC_NAME={shlex.quote(pvc_name)}",
         f"STORAGE_VOLUME_ID={shlex.quote(volume_id)}",
+        f"ACCEPTED_STORAGE_VOLUME_IDS={shlex.quote(' '.join(accepted_owner_ids))}",
         'PVC_EXISTS="$(kubectl get pvc "$PVC_NAME" --namespace "$TARGET_NAMESPACE" --ignore-not-found=true -o name)"',
         'if [ -n "$PVC_EXISTS" ]; then',
         '  PVC_OWNER="$(kubectl get pvc "$PVC_NAME" --namespace "$TARGET_NAMESPACE" '
         "-o jsonpath='{.metadata.labels.prism\\.ai/storage-volume-id}')\"",
-        '  if [ "$PVC_OWNER" != "$STORAGE_VOLUME_ID" ]; then',
+        "  PVC_ACCEPTED=false",
+        '  for accepted in $ACCEPTED_STORAGE_VOLUME_IDS; do [ "$PVC_OWNER" = "$accepted" ] && PVC_ACCEPTED=true; done',
+        '  if [ "$PVC_ACCEPTED" != true ]; then',
         (
             '    echo "Refusing to delete PersistentVolumeClaim $PVC_NAME: it is not owned by Lens storage volume '
             '$STORAGE_VOLUME_ID." >&2'
@@ -2601,7 +2610,9 @@ def _satellite_storage_bash(satellite_storage: Mapping[str, Any]) -> list[str]:
         'PV_EXISTS="$(kubectl get pv "$PV_NAME" --ignore-not-found=true -o name)"',
         'if [ -n "$PV_EXISTS" ]; then',
         '  OWNER="$(kubectl get pv "$PV_NAME" -o jsonpath=\'{.metadata.labels.prism\\.ai/storage-volume-id}\')"',
-        '  if [ "$OWNER" != "$STORAGE_VOLUME_ID" ]; then',
+        "  OWNER_ACCEPTED=false",
+        '  for accepted in $ACCEPTED_STORAGE_VOLUME_IDS; do [ "$OWNER" = "$accepted" ] && OWNER_ACCEPTED=true; done',
+        '  if [ "$OWNER_ACCEPTED" != true ]; then',
         (
             '    echo "Refusing to modify PersistentVolume $PV_NAME: it is not owned by Lens storage volume '
             '$STORAGE_VOLUME_ID." >&2'

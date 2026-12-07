@@ -1828,6 +1828,37 @@ def _record_may_satisfy(operation: Any) -> bool:
     return str(getattr(operation, "component_key", "") or "").startswith("exporter:")
 
 
+async def _resolve_lens_fallback_operations(
+    cluster: Any,
+    state: Any,
+    operations: Sequence[Any],
+) -> dict[str, str]:
+    """Resolve every ``lens_fallback`` operation to ``lens`` or ``admin``.
+
+    The evaluator's SSAR result is the single source of truth. An evaluation
+    failure is treated as ``admin`` so completion never runs an unverified
+    operation as Lens; the caller then reports it as unfinished admin work
+    instead of a misleading 403/504.
+    """
+    candidates = [operation for operation in operations if bool(getattr(operation, "lens_fallback", False))]
+    if not candidates:
+        return {}
+    try:
+        report = await evaluate_operations(
+            cluster.id,
+            operations,
+            plan_hash=state.plan_hash,
+            plan_version=state.plan_version,
+            handoff_namespace=state.plan.handoff.namespace,
+            use_cache=True,
+        )
+    except Exception as error:  # noqa: BLE001 - unresolved means "not proven Lens"
+        logger.warning("Could not resolve lens-fallback operations for %s: %s", cluster.id, error)
+        return {operation.id: "admin" for operation in candidates}
+    lens_ids = {str(entry.get("id") or "") for entry in report.lens_operations}
+    return {operation.id: ("lens" if operation.id in lens_ids else "admin") for operation in candidates}
+
+
 def _operation_satisfaction(
     operations: Sequence[Any],
     *,
@@ -1837,6 +1868,7 @@ def _operation_satisfaction(
     report: OperationReport | None = None,
     trust_marker: bool = False,
     record_states: Mapping[str, str] | None = None,
+    lens_fallback_resolution: Mapping[str, str] | None = None,
 ) -> dict[str, str]:
     """The single source of truth for every plan operation's satisfaction.
 
@@ -1864,7 +1896,15 @@ def _operation_satisfaction(
     statuses: dict[str, str] = {}
     for operation in operations:
         operation_id = operation.id
-        is_lens = operation.executor == "lens" or getattr(operation.apply, "kind", None) == "lens"
+        # A lens_fallback operation is Lens only when the evaluator proved every
+        # required check; otherwise it stays an administrator operation. Without
+        # an explicit resolution (older callers) keep the historical lens default.
+        lens_fallback_is_lens = bool(getattr(operation, "lens_fallback", False)) and (
+            lens_fallback_resolution is None or lens_fallback_resolution.get(operation_id) == "lens"
+        )
+        is_lens = (
+            operation.executor == "lens" or getattr(operation.apply, "kind", None) == "lens" or lens_fallback_is_lens
+        )
         record_satisfied = (
             operation_id not in report_user
             and _record_may_satisfy(operation)
@@ -4682,6 +4722,7 @@ async def complete_cluster_execution(
         gate_ledger = {
             operation_id: state for operation_id, state in recorded.items() if state != SATISFIED_DETECTION_STATUS
         }
+        lens_fallback_resolution = await _resolve_lens_fallback_operations(cluster, state, operations)
         statuses = _operation_satisfaction(
             operations,
             states=component_states,
@@ -4690,9 +4731,17 @@ async def complete_cluster_execution(
             report=None,
             trust_marker=True,
             record_states=await _load_admin_record_operation_states(cluster, state),
+            lens_fallback_resolution=lens_fallback_resolution,
         )
         for operation in operations:
             if operation.executor == "lens":
+                continue
+            if (
+                bool(getattr(operation, "lens_fallback", False))
+                and lens_fallback_resolution.get(operation.id) == "lens"
+            ):
+                # The evaluator proved Lens may run it during completion; a
+                # permitted satellite apply needs no administrator token.
                 continue
             # ``user_done``/``admin_done`` is a run under an execution token;
             # an expired or lost token must not bypass the lock by calling
@@ -4873,6 +4922,7 @@ async def _complete_execution_run(
         logger.warning("Component detection before completion failed for %s: %s", cluster.id, error)
         component_states = {}
     marker = await _read_handoff_marker(cluster, state)
+    lens_fallback_resolution = await _resolve_lens_fallback_operations(cluster, state, operations)
     statuses = _operation_satisfaction(
         operations,
         states=component_states,
@@ -4881,6 +4931,7 @@ async def _complete_execution_run(
         report=None,
         trust_marker=True,
         record_states=await _load_admin_record_operation_states(cluster, state),
+        lens_fallback_resolution=lens_fallback_resolution,
     )
     statuses_to_record: dict[str, str] = {}
     marker_operations = (
@@ -4907,6 +4958,9 @@ async def _complete_execution_run(
         operation.id
         for operation in operations
         if operation.executor != "lens"
+        and not (
+            bool(getattr(operation, "lens_fallback", False)) and lens_fallback_resolution.get(operation.id) == "lens"
+        )
         and statuses.get(operation.id) not in {"done-ledger", "done-marker", "satisfied-detection", "satisfied-record"}
     ]
     if missing:
@@ -4928,26 +4982,13 @@ async def _complete_execution_run(
                 "The execution token is missing, expired or no longer owns the run",
             )
         )
-    pending_lens_operations = [
-        operation
-        for operation in operations
-        if operation.executor == "lens" and recorded.get(operation.id) not in _DONE_BY_LEDGER
-    ]
-    monitoring_lens_pending = any(
-        operation.lens_action in {"monitoring-verify", "monitoring-dashboards"} for operation in pending_lens_operations
-    )
-    marker_monitoring = marker.get("monitoring") if isinstance(marker.get("monitoring"), Mapping) else None
-    reconcile_monitoring = monitoring_lens_pending or bool(
-        isinstance(marker_monitoring, Mapping) and marker_monitoring.get("monitoringHost")
-    )
-    ran_monitoring_lens = False
+    # Only a complete, owned run registers the planned storage volume (and
+    # pre-creates satellites). Doing it after the missing-operation and token
+    # checks guarantees a 409 leaves no storage record; it still runs before
+    # the detection refresh and Lens operations. Pool self-heal also treats
+    # satellite PVCs as baseline independently of this record.
     pre_synced_new_volume = False
-    if any(
-        operation.executor == "lens"
-        and recorded.get(operation.id) != "lens_done"
-        and operation.lens_action == "model-cache-jobs"
-        for operation in operations
-    ):
+    if state.plan.storage.kind != "none":
         from llm_d_lens.storage.service import default_store as storage_store  # noqa: PLC0415
         from llm_d_lens.storage.service import sync_planned_storage_for_cluster  # noqa: PLC0415
 
@@ -4958,6 +4999,27 @@ async def _complete_execution_run(
         pre_synced_new_volume = (
             pre_synced is not None and pre_synced.cluster_id == cluster.id and pre_synced.id not in existing_volume_ids
         )
+    pending_lens_operations = [
+        operation
+        for operation in operations
+        if recorded.get(operation.id) not in _DONE_BY_LEDGER
+        and (
+            operation.executor == "lens"
+            or (
+                bool(getattr(operation, "lens_fallback", False))
+                and lens_fallback_resolution.get(operation.id) == "lens"
+                and statuses.get(operation.id) not in {"done-marker", "satisfied-detection", "satisfied-record"}
+            )
+        )
+    ]
+    monitoring_lens_pending = any(
+        operation.lens_action in {"monitoring-verify", "monitoring-dashboards"} for operation in pending_lens_operations
+    )
+    marker_monitoring = marker.get("monitoring") if isinstance(marker.get("monitoring"), Mapping) else None
+    reconcile_monitoring = monitoring_lens_pending or bool(
+        isinstance(marker_monitoring, Mapping) and marker_monitoring.get("monitoringHost")
+    )
+    ran_monitoring_lens = False
     report("detection", "Refreshing component detections before Lens operations")
     try:
         await _fresh_component_detections(cluster, state)

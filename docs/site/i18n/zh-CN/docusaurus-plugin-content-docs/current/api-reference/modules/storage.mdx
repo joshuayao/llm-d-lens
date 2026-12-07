@@ -26,7 +26,7 @@ import TabItem from '@theme/TabItem';
     - `purpose`（`string`，query，可选）：目前仅支持 `model-cache`。
     - `query`（`string`，query，可选）：与 `name` 匹配的大小写不敏感子串。
 
-    响应：返回一个 `items` 数组，其中的存储卷负载对象附加了 `inUseCount`、`nodesAdded` 和 `modelCacheCount` 字段。`usedBytes` 为未来使用量跟踪预留，目前始终为 `null`。
+    响应：返回一个 `items` 数组，其中的存储卷负载对象附加了 `inUseCount`、`nodesAdded`、`modelCacheCount` 字段；对于 model-cache `local-disk`/`nfs` 卷，还包含部署池命名空间的 `satelliteReadiness: {ready, total}`。`usedBytes` 为未来使用量跟踪预留，目前始终为 `null`。
 
     ```json
     {
@@ -56,7 +56,8 @@ import TabItem from '@theme/TabItem';
           "updatedAt": "2026-09-23T08:31:12Z",
           "inUseCount": 1,
           "nodesAdded": [],
-          "modelCacheCount": 2
+          "modelCacheCount": 2,
+          "satelliteReadiness": {"ready": 18, "total": 20}
         }
       ]
     }
@@ -422,7 +423,7 @@ import TabItem from '@theme/TabItem';
     - `keep_model_files`（`boolean`，query，默认 `false`）：在删除时仅移除其 Lens 记录，而在磁盘上保留模型文件。
     - `keep_kubernetes_objects`（`boolean`，query，默认 `false`；别名 `keepKubernetesObjects` 和 `keepPvAndPvc`）：保留 PersistentVolume 和 PersistentVolumeClaim，供之后注册采用。保留对象也会保留模型文件。
 
-    未知查询参数返回 `422`。当该卷被一个或多个部署执行引用时，删除操作会被直接阻止（`409` `storage_volume_in_use`）；该卷上的 Model Cache 条目不再阻止删除——它们会在后台清理过程中被级联删除（可选择保留其文件）。如果身份无法验证或删除 PV，DELETE 返回 `409 storage_cleanup_required` 并附带管理员预检和脚本；不会把卷记录留在 `failed`。以 `keep_kubernetes_objects=true` 保留的卷可被重新注册采用：Lens 扫描带 Lens 标签的 PV/PVC 对，匹配源路径/服务器、容量、访问模式和命名空间，把该对重新标记为新卷 ID，然后执行常规模型扫描。
+    未知查询参数返回 `422`。当该卷被一个或多个部署执行引用时，删除操作会被直接阻止（`409` `storage_volume_in_use`）；该卷上的 Model Cache 条目不再阻止删除——它们会在后台清理过程中被级联删除（可选择保留其文件）。如果身份无法验证或删除 PV，DELETE 返回 `409 storage_cleanup_required` 并附带管理员预检和脚本；不会把卷记录留在 `failed`。管理员脚本刚运行后，DELETE 可能仍返回 `409`，直到下一次 Prometheus 抓取（约 30–60 秒）确认 PVC/PV 已消失。以 `keep_kubernetes_objects=true` 保留的卷可被重新注册采用：Lens 扫描带 Lens 标签的 PV/PVC 对，匹配源路径/服务器、容量、访问模式和命名空间，把该对重新标记为新卷 ID，然后执行常规模型扫描。
 
     响应：进入 `deleting` 状态的卷记录。
 

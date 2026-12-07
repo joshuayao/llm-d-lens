@@ -847,6 +847,39 @@ def test_static_storage_existing_namespace_keeps_pv_dependency_only():
     assert operations["storage.pvc"].depends_on == ("storage.namespace", "storage.pv")
 
 
+def test_static_storage_precreates_satellites_in_known_pool_namespaces(monkeypatch):
+    monkeypatch.setattr(
+        "llm_d_lens.deploy.namespace_pool.standard_pool_namespaces",
+        lambda _cluster_id: ["lens-deploy-01", "lens-deploy-02"],
+    )
+    plan = _storage_kind_plan(namespaceMode="existing", purposes=["model-cache"], readOnly=False)
+    operations = _by_id(build_operations(plan, cluster_id=CLUSTER_ID))
+    volume_id = plan.storage.volume_id
+
+    satellite = operations["storage.satellites"]
+    assert satellite.component_key == f"storage-satellites:{volume_id}"
+    assert satellite.lens_fallback is True
+    assert satellite.lens_action == "storage-satellites"
+    assert satellite.depends_on == ()
+    script = satellite.apply.stdin
+    assert f"prism-storage-{volume_id}-mnt-lens-deploy-01" in script
+    assert f"prism-storage-{volume_id}-mnt-lens-deploy-02" in script
+    assert '"namespace": "lens-deploy-01"' in script
+    assert '"namespace": "lens-deploy-02"' in script
+    # Released-PV recovery is embedded, reusing the deploy bootstrap block.
+    assert 'kubectl patch pv "$PV_NAME" --type=merge -p \'{"spec":{"claimRef":null}}\'' in script
+    assert "ACCEPTED_STORAGE_VOLUME_IDS=" in script
+    syntax = subprocess.run(["bash", "-n"], input=script, text=True, capture_output=True, check=False)
+    assert syntax.returncode == 0, syntax.stderr
+
+    check_namespaces = {
+        check.namespace for check in satellite.requirement.checks if check.resource == "persistentvolumeclaims"
+    }
+    assert {"lens-deploy-01", "lens-deploy-02"} <= check_namespaces
+    # The home PV operation stays a single-PV manifest; satellites moved out.
+    assert len(operations["storage.pv"].apply.manifests) == 1
+
+
 def test_nfs_storage_uses_the_same_static_pv_and_pvc():
     plan = _storage_kind_plan(
         kind="nfs",

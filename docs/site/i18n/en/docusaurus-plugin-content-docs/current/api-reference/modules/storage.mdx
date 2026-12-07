@@ -26,7 +26,7 @@ List Lens storage volumes and optionally filter by cluster, kind, readiness, pur
     - `purpose` (`string`, query, optional): currently `model-cache`.
     - `query` (`string`, query, optional): case-insensitive substring matched against `name`.
 
-    Response: returns an `items` array of storage-volume payloads augmented with `inUseCount`, `nodesAdded`, and `modelCacheCount`. `usedBytes` is reserved for future usage tracking and is currently always `null`.
+    Response: returns an `items` array of storage-volume payloads augmented with `inUseCount`, `nodesAdded`, `modelCacheCount`, and, for model-cache `local-disk`/`nfs` volumes, `satelliteReadiness: {ready, total}` for the deployment pool namespaces. `usedBytes` is reserved for future usage tracking and is currently always `null`.
 
     ```json
     {
@@ -56,7 +56,8 @@ List Lens storage volumes and optionally filter by cluster, kind, readiness, pur
           "updatedAt": "2026-09-23T08:31:12Z",
           "inUseCount": 1,
           "nodesAdded": [],
-          "modelCacheCount": 2
+          "modelCacheCount": 2,
+          "satelliteReadiness": {"ready": 18, "total": 20}
         }
       ]
     }
@@ -422,7 +423,7 @@ Delete a Lens storage volume registration and, where relevant, its Kubernetes re
     - `keep_model_files` (`boolean`, query, default `false`): keep model files on disk while deleting only their Lens records.
     - `keep_kubernetes_objects` (`boolean`, query, default `false`; aliases `keepKubernetesObjects` and `keepPvAndPvc`): keep the PersistentVolume and PersistentVolumeClaim so a later registration can adopt them. Keeping the objects also keeps the model files.
 
-    Unknown query parameters return `422`. Deletion is blocked outright (`409` `storage_volume_in_use`) while the volume is referenced by one or more deployment executions; Model Cache entries on the volume no longer block deletion -- they are cascade-deleted (optionally keeping their files) as part of the background cleanup instead. If the identity cannot verify or delete the PV, DELETE returns `409 storage_cleanup_required` with the administrator preflight and script; it never leaves the volume record `failed`. A volume kept with `keep_kubernetes_objects=true` can be adopted by a re-registration: Lens scans Lens-labelled PV/PVC pairs, matches the source path/server, capacity, access mode, and namespace, re-labels the pair with the new volume id, and then runs the normal model scan.
+    Unknown query parameters return `422`. Deletion is blocked outright (`409` `storage_volume_in_use`) while the volume is referenced by one or more deployment executions; Model Cache entries on the volume no longer block deletion -- they are cascade-deleted (optionally keeping their files) as part of the background cleanup instead. If the identity cannot verify or delete the PV, DELETE returns `409 storage_cleanup_required` with the administrator preflight and script; it never leaves the volume record `failed`. Immediately after the administrator script, DELETE may still return `409` until the next Prometheus scrape (~30–60 s) confirms the PVC/PV are gone. A volume kept with `keep_kubernetes_objects=true` can be adopted by a re-registration: Lens scans Lens-labelled PV/PVC pairs, matches the source path/server, capacity, access mode, and namespace, re-labels the pair with the new volume id, and then runs the normal model scan.
 
     Response: the volume record as it enters `deleting` state.
 

@@ -3816,6 +3816,112 @@ def test_permission_check_reports_pool_admin_and_remediation_renders_the_pool_sc
         assert "namespace-pool.admin" not in script
 
 
+def test_permission_check_reports_storage_satellites_as_admin_before_the_pool_script(monkeypatch):
+    from llm_d_lens.cluster import component_detection
+    from llm_d_lens.deploy import namespace_pool
+
+    class _Runner:
+        async def run(self, argv, *, input=None, timeout=None, env=None, **_kwargs):  # noqa: A002
+            if tuple(argv[:3]) == ("kubectl", "get", "configmap"):
+                return CommandResult(tuple(argv), 1, "", "Error from server (NotFound): configmaps not found")
+            if tuple(argv[:3]) == ("kubectl", "get", "--raw"):
+                return CommandResult(tuple(argv), 0, json.dumps({"groups": []}), "")
+            body = json.loads(input)
+            answered = []
+            for item in body["items"]:
+                attrs = item["spec"]["resourceAttributes"]
+                # The edit identity may not create/patch/delete cluster-scoped PVs.
+                allowed = not (
+                    attrs["resource"] == "persistentvolumes" and attrs["verb"] in {"create", "patch", "delete"}
+                )
+                answered.append(
+                    {
+                        "apiVersion": "authorization.k8s.io/v1",
+                        "kind": "SelfSubjectAccessReview",
+                        "spec": item["spec"],
+                        "status": {"allowed": allowed},
+                    }
+                )
+            return CommandResult(
+                tuple(argv), 0, json.dumps({"apiVersion": "v1", "kind": "List", "items": answered}), ""
+            )
+
+    runner = _Runner()
+    monkeypatch.setattr("llm_d_lens.cluster.evaluator._default_runner", lambda _cluster_id: runner)
+    monkeypatch.setattr("llm_d_lens.cluster.evaluator.validate_stored_cluster_egress", lambda _cluster_id: None)
+
+    async def fake_states(_cluster, state, **_kwargs):
+        return {
+            spec.key: {
+                "state": (
+                    component_detection.COMPONENT_STATE_ABSENT
+                    if spec.key.startswith("storage-satellites:")
+                    else component_detection.COMPONENT_STATE_SKIPPED
+                )
+            }
+            for spec in component_detection.component_specs(state.plan, cluster_id=_cluster.id)
+        }
+
+    async def no_record(*_args, **_kwargs):
+        return {}
+
+    async def keep_marker(_cluster, _plan, marker, _ids):
+        return dict(marker)
+
+    async def pool_pending(_cluster_id):
+        return True
+
+    async def fake_refresh(_cluster_id, **_kwargs):
+        return []
+
+    async def fake_status(_cluster_id, **_kwargs):
+        return {
+            "adminRequired": True,
+            "adminScript": {"script": "#!/usr/bin/env bash\nset -euo pipefail\necho POOL_INIT\n"},
+        }
+
+    monkeypatch.setattr(cluster_router, "_plan_component_states", fake_states)
+    monkeypatch.setattr(cluster_router, "_load_admin_record_operation_states", no_record)
+    monkeypatch.setattr(cluster_router, "_reconcile_marker_live_prometheus", keep_marker)
+    monkeypatch.setattr(cluster_router, "_pool_admin_pending", pool_pending)
+    monkeypatch.setattr(namespace_pool, "refresh_pool", fake_refresh)
+    monkeypatch.setattr(namespace_pool, "pool_status", fake_status)
+
+    cluster = _cluster("storage-satellites-admin")
+    with TestClient(app) as client:
+        _store_plan(
+            client,
+            cluster,
+            gateway={"provider": "gke", "name": "lens-gateway"},
+            storage={
+                "kind": "local-disk",
+                "hostPath": "/data/models",
+                "capacity": "50Gi",
+                "namespaceMode": "existing",
+                "purposes": ["model-cache"],
+                "readOnly": False,
+            },
+            hfTokenSecret={"tokenSource": "existing-secret:shared-hf-token", "secretNamespace": "lens-gateway"},
+            stack={"lwsEnabled": False, "crdsEnabled": False, "imagePrepullEnabled": False},
+        )
+        check = client.post(f"/api/cluster/clusters/{cluster.id}/permission-check")
+        assert check.status_code == 200, check.text
+        admin_ids = [entry["id"] for entry in check.json()["adminOperations"]]
+        assert "storage.satellites" in admin_ids
+
+        remediation = client.post(f"/api/cluster/clusters/{cluster.id}/permission-remediation")
+        assert remediation.status_code == 200, remediation.text
+        script = remediation.json()["script"]
+        assert "echo POOL_INIT" in script
+        assert "Pre-creating Model Cache satellites" in script
+        # Pool namespaces must exist before the satellite claims are applied.
+        assert script.index("echo POOL_INIT") < script.index("Pre-creating Model Cache satellites")
+        import subprocess
+
+        syntax = subprocess.run(["bash", "-n"], input=script, text=True, capture_output=True, check=False)
+        assert syntax.returncode == 0, syntax.stderr
+
+
 def test_admin_handoff_verify_accepts_pool_only_administrator_work(monkeypatch):
     from llm_d_lens.deploy import namespace_pool
 

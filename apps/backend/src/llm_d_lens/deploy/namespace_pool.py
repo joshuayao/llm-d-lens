@@ -239,6 +239,20 @@ def _dao():
     return DeploymentNamespaceDao()
 
 
+def standard_pool_namespaces(cluster_id: str | None) -> list[str]:
+    """The fixed ``lens-deploy-NN`` names the pool ensures for this cluster.
+
+    Uses the initial pool size even before the registry is populated, plus any
+    higher numbers an expansion already recorded. This is the plan's stable
+    target set for storage satellites, independent of whether Lens or an
+    administrator has created the namespace yet.
+    """
+    entries = _dao().list(cluster_id) if cluster_id else []
+    highest = max((entry.number for entry in entries), default=0)
+    total = max(INITIAL_POOL_SIZE, highest)
+    return [pool_namespace_name(number) for number in range(1, total + 1)]
+
+
 # ---------------------------------------------------------------------------
 # Kubernetes command helpers
 # ---------------------------------------------------------------------------
@@ -513,6 +527,27 @@ def _helm_managed(item: Mapping[str, Any]) -> bool:
     return _labels(item).get("app.kubernetes.io/managed-by") == "Helm" or "meta.helm.sh/release-name" in annotations
 
 
+def _is_satellite_pvc(item: Mapping[str, Any]) -> bool:
+    """Whether a namespaced PVC is a Lens Model Cache satellite.
+
+    Satellites carry both the storage-volume id and the mount namespace they
+    serve. They are pool baseline owned by a storage volume whether or not its
+    record is registered yet and whether the PVC is Bound, Pending or Released —
+    only storage-volume deletion may remove them.
+    """
+    kind = str(item.get("kind") or "")
+    if kind and kind != "PersistentVolumeClaim":
+        return False
+    metadata = item.get("metadata") or {}
+    labels = metadata.get("labels") or {}
+    mount_namespace = str(labels.get("prism.ai/storage-mount-namespace") or "")
+    return (
+        bool(labels.get("prism.ai/storage-volume-id"))
+        and bool(mount_namespace)
+        and (mount_namespace == str(metadata.get("namespace") or ""))
+    )
+
+
 def _is_live_bound_satellite_pvc(item: Mapping[str, Any], volume_id: str) -> bool:
     """Whether a namespace PVC is the Bound satellite of an existing ready Lens volume.
 
@@ -566,6 +601,11 @@ def is_baseline_object(item: Mapping[str, Any], *, claimed_at: datetime | None =
     if kind == "Lease":
         return name == LEASE_NAME
     if kind == "PersistentVolumeClaim":
+        if _is_satellite_pvc(item):
+            # Satellite removal belongs only to storage-volume deletion; a
+            # Pending/Released satellite is not workload residue and must not be
+            # deleted by pool self-heal or claim refresh.
+            return True
         volume_id = str(_labels(item).get("prism.ai/storage-volume-id") or "")
         return _is_live_bound_satellite_pvc(item, volume_id) if volume_id else False
     if kind in {"Role", "RoleBinding"}:
@@ -709,7 +749,14 @@ def model_service_reference(cluster_id: str, namespace: str) -> str | None:
 
 
 def _is_lens_storage_leftover(item: Mapping[str, Any]) -> bool:
-    """True for a Lens-created satellite storage object (PVC) in a pool namespace."""
+    """True for a Lens storage object a pool self-heal may clean up.
+
+    Satellite PVCs are deliberately excluded: they are baseline storage of the
+    pool namespace and only storage-volume deletion removes them (see
+    :func:`_is_satellite_pvc`).
+    """
+    if _is_satellite_pvc(item):
+        return False
     labels = _labels(item)
     return bool(labels.get("prism.ai/storage-volume-id") or labels.get("prism.ai/storage-mount-namespace"))
 
@@ -1170,6 +1217,26 @@ async def _create_pool_namespace(
         }
     )
     await _run(runner, ["kubectl", "create", "-f", "-", "-o", "json"], stdin=marker)
+    # The pool namespace now exists; pre-create the Model Cache satellites for
+    # every ready volume so a later deployment never needs an administrator
+    # just to bind the claim here. Best-effort: the deploy bootstrap remains.
+    from llm_d_lens.storage.service import (  # noqa: PLC0415 - optional module dependency
+        invalidate_satellite_readiness_cache,
+        model_cache_volumes_for_cluster,
+        precreate_satellites,
+    )
+
+    invalidate_satellite_readiness_cache(cluster_id)
+    for volume in model_cache_volumes_for_cluster(cluster_id):
+        try:
+            await precreate_satellites(volume, cluster_id=cluster_id, namespaces=[namespace])
+        except Exception:  # noqa: BLE001 - pool creation must not fail on satellite pre-creation
+            logger.warning(
+                "Could not pre-create Model Cache satellites for volume %s in %s",
+                volume.id,
+                namespace,
+                exc_info=True,
+            )
 
 
 async def ensure_pool(
@@ -1335,22 +1402,40 @@ _BASH_TYPES = (
 )
 
 
+_BASH_SATELLITE_PVC_HELPER = (
+    "# Satellite PVCs are baseline storage of a storage volume whether or not its\n"
+    "# record is registered yet; only storage-volume deletion removes them.\n"
+    "lens_satellite_pvc_refs() {\n"
+    '  kubectl get persistentvolumeclaim --namespace "$1" \\\n'
+    "    -l 'prism.ai/storage-volume-id,prism.ai/storage-mount-namespace' \\\n"
+    '    -o jsonpath=\'{range .items[*]}{.metadata.labels.prism\\.ai/storage-mount-namespace}{"|"}'
+    '{.metadata.name}{"\\n"}{end}\' \\\n'
+    "    2>/dev/null | awk -F'|' -v ns=\"$1\" '$1 == ns { print \"persistentvolumeclaim/\" $2 }' || true\n"
+    "}"
+)
+
+
 def _bash_helpers(extra_baseline: Iterable[str] = ()) -> str:
     pattern = shlex.quote(_bash_baseline_objects_pattern(extra_baseline))
     return "\n".join(
         [
             f"BASELINE_OBJECTS_RE={pattern}",
+            _BASH_SATELLITE_PVC_HELPER,
             "lens_namespace_exists() {",
             '  kubectl get namespace "$1" >/dev/null 2>&1',
             "}",
             "",
             "# A pool namespace is in use when it holds anything beyond Kubernetes defaults and Lens authorization.",
             "lens_namespace_in_use() {",
-            "  local types objects",
+            "  local types objects satellites",
             f"  {_BASH_TYPES}",
             '  [ -n "$types" ] || return 1',
             '  objects="$(kubectl get "$types" --namespace "$1" -o name)" || exit 1',
             '  objects="$(printf \'%s\\n\' "$objects" | grep -Ev "$BASELINE_OBJECTS_RE" || true)"',
+            '  satellites="$(lens_satellite_pvc_refs "$1")"',
+            '  if [ -n "$satellites" ]; then',
+            '    objects="$(printf \'%s\\n\' "$objects" | grep -Fvx -f <(printf \'%s\\n\' "$satellites") || true)"',
+            "  fi",
             '  [ -n "$objects" ]',
             "}",
             "",
@@ -1410,8 +1495,24 @@ async def render_pool_admin_script(
         "",
         _bash_helpers(_live_satellite_pvc_refs()),
     ]
+    from llm_d_lens.deploy.capabilities import _satellite_storage_bash  # noqa: PLC0415
+    from llm_d_lens.storage.service import (  # noqa: PLC0415 - optional module dependency
+        _accepted_satellite_owner_ids,
+        model_cache_volumes_for_cluster,
+        satellite_manifests_for_namespaces,
+    )
+
+    satellite_volumes = [
+        (volume, sorted(_accepted_satellite_owner_ids(volume)))
+        for volume in model_cache_volumes_for_cluster(cluster_id)
+    ]
     digests: dict[str, str] = {}
     for entry in entries:
+        entry_satellites = [
+            (volume, accepted, manifests)
+            for volume, accepted in satellite_volumes
+            if (manifests := satellite_manifests_for_namespaces(volume, [entry.namespace], cluster_id=cluster_id))
+        ]
         spec = _build_target_bootstrap_spec(
             clean_cluster_id=cluster_id,
             validated_identity=validated,
@@ -1448,6 +1549,41 @@ async def render_pool_admin_script(
         if epp_needed and spec["eppYaml"]:
             epp_delim = _unique_heredoc_delimiter("LENS_EPP_EOF", spec["eppYaml"])
             lines.extend([f"kubectl apply -f - <<'{epp_delim}'", spec["eppYaml"].rstrip("\n"), epp_delim])
+        for volume, accepted_owner_ids, manifests in entry_satellites:
+            pv_manifest = next((item for item in manifests if item.get("kind") == "PersistentVolume"), None)
+            pvc_manifest = next((item for item in manifests if item.get("kind") == "PersistentVolumeClaim"), None)
+            if pv_manifest is None or pvc_manifest is None:
+                continue
+            recovery = _satellite_storage_bash(
+                {
+                    "volumeId": volume.id,
+                    "acceptedOwnerIds": accepted_owner_ids,
+                    "pvManifest": pv_manifest,
+                    "pvcManifest": pvc_manifest,
+                }
+            )
+            satellite_json = json.dumps(
+                {"apiVersion": "v1", "kind": "List", "items": manifests},
+                indent=2,
+            )
+            satellite_delim = _unique_heredoc_delimiter("LENS_POOL_SATELLITES_EOF", satellite_json)
+            lines.extend(
+                [
+                    f"# Pre-create the Model Cache satellite PV/PVC for {volume.id} in {entry.namespace}",
+                    'if kubectl get namespace "$TARGET_NAMESPACE" >/dev/null 2>&1; then',
+                    '  TARGET_PHASE="$(kubectl get namespace "$TARGET_NAMESPACE" '
+                    "-o jsonpath='{.status.phase}' 2>/dev/null || true)\"",
+                    '  if [ "$TARGET_PHASE" != "Terminating" ]; then',
+                    "    (",
+                    *recovery,
+                    f"      kubectl apply -f - <<'{satellite_delim}'",
+                    satellite_json.rstrip("\n"),
+                    satellite_delim,
+                    "    )",
+                    "  fi",
+                    "fi",
+                ]
+            )
         lines.extend(
             [
                 'kubectl create configmap "$MARKER_NAME" \\',
@@ -2301,12 +2437,15 @@ def bash_namespace_cleanup_lines(namespace: str) -> list[str]:
     return [
         f"POOL_NAMESPACE={shlex.quote(namespace)}",
         f"BASELINE_OBJECTS_RE={baseline_re}",
+        _BASH_SATELLITE_PVC_HELPER,
         _BASH_TYPES,
         'if [ -n "$types" ]; then',
         '  objects="$(kubectl get "$types" --namespace "$POOL_NAMESPACE" -o name)"',
+        '  satellites="$(lens_satellite_pvc_refs "$POOL_NAMESPACE")"',
         "  while IFS= read -r object; do",
         '    [ -n "$object" ] || continue',
         '    [[ "$object" =~ $BASELINE_OBJECTS_RE ]] && continue',
+        '    if [ -n "$satellites" ] && printf \'%s\\n\' "$satellites" | grep -Fxq "$object"; then continue; fi',
         '    kubectl delete "$object" --namespace "$POOL_NAMESPACE" --ignore-not-found=true',
         '  done <<< "$objects"',
         "fi",

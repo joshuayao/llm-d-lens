@@ -676,7 +676,11 @@ verification/dashboards). A `satisfied-record` operation counts as done across
 permission check, script generation, verify, execution, and completion.
 Classification is permission-driven: sufficient rights produce zero admin
 operations, and re-registering the same identity into a kept namespace with
-matching components needs no administrator.
+matching components needs no administrator. A planned/adopted model-cache
+`local-disk`/`nfs` volume adds the `storage.satellites` operation, which is
+`lens_fallback`: Lens runs it when every required check is permitted and the
+evaluator resolves it to `lens`, otherwise it is promoted to the administrator
+script. In that script the embedded pool block runs before the satellite block.
 
 <Tabs>
   <TabItem value="rest-api" label="REST API">
