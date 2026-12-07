@@ -835,13 +835,40 @@ async def _fresh_component_detections(
 
     def _persist(current: dict) -> dict:
         updated = component_detection.detection_payload(results, state.plan_hash, existing=current)
-        operation_states = component_detection.read_record_operation_states(record)
-        if operation_states:
+        operation_states = component_detection.read_record_operation_states(record, cluster_id=cluster.id)
+        if record is not None:
+            # The reader ignores op states for another cluster id; store the id
+            # the states were filtered for so the DB shortcut cannot resurrect
+            # a reused namespace's previous record.
             updated["recordOperationStates"] = operation_states
+            updated["recordClusterId"] = cluster.id
         return updated
 
     ClusterDao().mutate_component_detections(cluster.id, _persist)
     return {key: result.to_dict() for key, result in results.items()}
+
+
+def _lens_namespace_route_write_checks(plan: Any | None, lens_namespace: str) -> tuple[Any, ...]:
+    """Model-service route writes when the shared Gateway lives in the Lens namespace."""
+    if plan is None or not lens_namespace:
+        return ()
+    gateway = getattr(plan, "gateway", None)
+    if str(getattr(gateway, "namespace", "") or "") != lens_namespace:
+        return ()
+    from llm_d_lens.cluster.capabilities import CheckRule  # noqa: PLC0415
+    from llm_d_lens.model_service.gateway_ops import gateway_route_ssar_checks  # noqa: PLC0415
+
+    return tuple(
+        CheckRule(
+            verb=verb,
+            api_group=api_group,
+            resource=resource,
+            scope="namespace",
+            subresource=subresource or None,
+            namespace=lens_namespace,
+        )
+        for verb, api_group, resource, subresource, _namespace in gateway_route_ssar_checks(lens_namespace)
+    )
 
 
 def _lens_namespace_operator_checks(
@@ -881,6 +908,10 @@ def _lens_namespace_operator_checks(
                         namespace=lens_namespace,
                     )
                 )
+    # The shared Gateway's model-service routes and model maps are written by
+    # the edit identity, so the namespace Role must cover them even when the
+    # cluster plan itself has no operation for those objects.
+    checks.update(_lens_namespace_route_write_checks(plan, lens_namespace))
     for operation in operations:
         operation_id = str(getattr(operation, "id", ""))
         if operation_id in admin_set or bool(getattr(operation, "admin_only", False)):
@@ -1050,10 +1081,11 @@ async def _reclassify_lens_namespace_rbac(
     lens_namespace = state.plan.lens_namespace
     if not lens_namespace:
         return report
+    route_checks = _lens_namespace_route_write_checks(state.plan, lens_namespace)
     awaiting_admin = any(entry.get("awaitingAdmin") for entry in report.user_operations)
-    if not report.admin_operations and not report.blocked_operations and not awaiting_admin:
-        # Nothing else needs an administrator; missing detection-only reads do
-        # not by themselves make this an administrator operation.
+    if not route_checks and not report.admin_operations and not report.blocked_operations and not awaiting_admin:
+        # Nothing else needs an administrator. Detection-only reads can stay
+        # unvalidated here: they never make an operation fail at runtime.
         return report
     admin_ids = [
         str(entry.get("id") or "")
@@ -1625,6 +1657,10 @@ def _stored_admin_record_operation_states(cluster_id: str) -> dict[str, str]:
         stored = ClusterDao().get_component_detections(cluster_id) or {}
     except Exception:  # noqa: BLE001 - DB-less tests keep the fallback read
         return {}
+    if str(stored.get("recordClusterId") or "").strip() != cluster_id:
+        # States cached before the record's cluster id was stored (or from a
+        # record written for another cluster) cannot prove anything.
+        return {}
     raw = stored.get("recordOperationStates")
     if not isinstance(raw, Mapping):
         return {}
@@ -1650,7 +1686,7 @@ async def _load_admin_record_operation_states(cluster: registry.Cluster, state: 
             state.plan,
             handoff_namespaces=(state.plan.handoff.namespace, kubeconfig_namespace),
         )
-        return component_detection.read_record_operation_states(evidence)
+        return component_detection.read_record_operation_states(evidence, cluster_id=cluster.id)
     except Exception:  # noqa: BLE001 - record reuse is an optimisation
         return {}
 
@@ -1791,6 +1827,7 @@ _RECORD_SATISFIABLE_OPERATION_IDS = frozenset(
     {
         "gateway.namespace",
         "gateway.crds",
+        "gateway.authz",
         "stack.crds",
         "lws.namespace",
         "lws.crds",
@@ -1801,8 +1838,11 @@ _RECORD_SATISFIABLE_OPERATION_IDS = frozenset(
     }
 )
 # Aligned with component_detection.RECORD_PROVABLE_COMPONENT_*: cluster-wide and
-# namespace-stable installs qualify. Per-cluster objects (gateway manifests/authz,
-# exporter/monitor, storage, HF secret, model cache) stay live-detection only.
+# namespace-stable installs qualify. Per-cluster objects (gateway manifests,
+# exporter/monitor, storage, HF secret, model cache) stay live-detection only;
+# ``gateway.authz`` qualifies only after read_record_operation_states filtered
+# the op state to this cluster id and live detection did not report it absent or
+# unhealthy.
 _RECORD_SATISFIABLE_PREFIXES = ("gateway.provider.", "accelerator.")
 _RECORD_BLOCKED_BY_DETECTION_STATES = frozenset({"absent", "version-mismatch", "version-unknown", "unhealthy"})
 
@@ -5709,8 +5749,10 @@ async def read_cluster_image_prepull(cluster_id: str) -> dict:
     summary="Get Gateway API / Gateway API Inference Extension / llm-d Router CRD status.",
     description=(
         "Report whether the pinned Gateway API, Gateway API Inference Extension and llm-d Router CRDs "
-        "are present on the cluster (ready/missing per bundle). The llm-d Router bundle is ready only "
-        "when discovery also serves the inferencemodelrewrites resource."
+        "are present on the cluster (ready/missing/unknown per bundle). With an identity that cannot "
+        "read cluster-scoped CRDs, presence falls back to API discovery and is reported unknown when "
+        "discovery cannot answer. The llm-d Router bundle is ready only when discovery also serves "
+        "the inferencemodelrewrites resource."
     ),
     operation_id="get_cluster_crds",
 )

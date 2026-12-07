@@ -43,6 +43,7 @@ from llm_d_lens.infrastructure.kubernetes import (
     command_result_is_object_not_found,
 )
 from llm_d_lens.infrastructure.process import CommandResult
+from llm_d_lens.model_service.gateway_providers import authz_policy_matches_cluster
 
 logger = logging.getLogger(__name__)
 
@@ -1407,6 +1408,11 @@ def lens_namespace_read_resources(plan: Any, namespace: str) -> tuple[tuple[str,
         resources.update(_MONITORING_LENS_NAMESPACE_READ_RESOURCES)
     if any(spec.kind == "servicemonitor" and spec.namespace == namespace for spec in specs):
         resources.add(("monitoring.coreos.com", "servicemonitors"))
+    # The ext_authz policy embeds the Lens cluster id; detecting a stale policy
+    # needs a namespace-scoped read of the provider's policy resource.
+    for spec in specs:
+        if spec.kind == "authz" and spec.namespace == namespace and spec.api_group:
+            resources.update((spec.api_group, resource) for resource in spec.names)
     return tuple(sorted(resources))
 
 
@@ -2507,26 +2513,53 @@ async def _authz_service_ready(inventory: _Inventory, spec: DetectionSpec) -> bo
     return any(name in ready for name in matched)
 
 
-async def _detect_authz(inventory: _Inventory, spec: DetectionSpec) -> ComponentDetection:
-    """An existing ext_authz Service plus provider policy makes re-applying unnecessary.
+_AUTHZ_PROVIDER_BY_API_GROUP = {
+    "networking.istio.io": "istio",
+    "gateway.envoyproxy.io": "envoy-ai-gateway",
+    "agentgateway.dev": "agentgateway",
+}
 
-    Older Lens namespace Roles grant ``services``/``endpoints`` reads but not the
-    provider policy CRDs (for example Istio EnvoyFilters). When the policy read is
-    forbidden, the ready ``lens-authz`` Service/Endpoints are still readable proof
-    that the ext_authz hook was installed, so reuse it instead of asking for a
-    write the edit identity does not need.
+#: kubectl jsonpath extracting the authorize path from each provider policy.
+_AUTHZ_POLICY_BASH_JSONPATH = {
+    "networking.istio.io": (
+        '{range .spec.configPatches[*]}{.patch.value.typed_config.http_service.path_prefix}{"\\n"}{end}'
+    ),
+    "gateway.envoyproxy.io": "{.spec.extAuth.http.path}",
+    "agentgateway.dev": "{.spec.traffic.extAuth.http.path}",
+}
+
+
+async def _detect_authz(
+    inventory: _Inventory,
+    spec: DetectionSpec,
+    *,
+    cluster_id: str | None = None,
+) -> ComponentDetection:
+    """An existing ext_authz Service plus a current provider policy is reusable.
+
+    The provider policy embeds this Lens cluster record's id in its authorize
+    path. A reused Lens namespace can still hold an earlier record's policy, so
+    the policy is reusable only when it is readable and points at this cluster.
+    When the policy is unreadable, the administrator verification record may
+    prove it, but only an entry written for this same cluster id; otherwise the
+    operation is planned again (and handed to the administrator when the edit
+    identity cannot write the policy).
     """
+    provider = _AUTHZ_PROVIDER_BY_API_GROUP.get(str(spec.api_group or ""))
     policy_names: set[str] | None = set()
+    preferred_policies: list[Mapping[str, Any]] = []
     for resource in spec.names:
         items = await inventory.load_resources_in(spec.namespace, resource, api_group=spec.api_group)
         if items is None:
             policy_names = None
             break
-        policy_names.update(
-            str((item.get("metadata") or {}).get("name") or "")
-            for item in items
-            if str((item.get("metadata") or {}).get("namespace") or spec.namespace) == spec.namespace
-        )
+        for item in items:
+            if str((item.get("metadata") or {}).get("namespace") or spec.namespace) != spec.namespace:
+                continue
+            name = str((item.get("metadata") or {}).get("name") or "")
+            policy_names.add(name)
+            if name == spec.preferred_name:
+                preferred_policies.append(item)
     service_ready = await _authz_service_ready(inventory, spec)
     if policy_names is not None:
         if spec.preferred_name not in policy_names:
@@ -2544,23 +2577,31 @@ async def _detect_authz(inventory: _Inventory, spec: DetectionSpec) -> Component
                 namespace=spec.namespace,
                 detail=f"Existing authz policy {spec.preferred_name} has no ready Service.",
             )
+        if provider is not None and cluster_id:
+            if all(authz_policy_matches_cluster(policy, provider, cluster_id) for policy in preferred_policies):
+                return ComponentDetection(
+                    key=spec.key,
+                    title=spec.title,
+                    state=COMPONENT_STATE_SKIPPED,
+                    namespace=spec.namespace,
+                    detail=f"Existing Gateway ext_authz {spec.namespace}/{spec.preferred_name} is reused.",
+                )
+            return ComponentDetection(
+                key=spec.key,
+                title=spec.title,
+                state=COMPONENT_STATE_ABSENT,
+                namespace=spec.namespace,
+                detail=(
+                    f"Existing authz policy {spec.preferred_name} does not target cluster {cluster_id}; "
+                    "the administrator script re-renders it for this cluster."
+                ),
+            )
         return ComponentDetection(
             key=spec.key,
             title=spec.title,
-            state=COMPONENT_STATE_SKIPPED,
+            state=COMPONENT_STATE_UNKNOWN,
             namespace=spec.namespace,
-            detail=f"Existing Gateway ext_authz {spec.namespace}/{spec.preferred_name} is reused.",
-        )
-    if service_ready:
-        return ComponentDetection(
-            key=spec.key,
-            title=spec.title,
-            state=COMPONENT_STATE_SKIPPED,
-            namespace=spec.namespace,
-            detail=(
-                f"Existing authz Service in {spec.namespace} has ready endpoints; the provider policy "
-                "is not readable with this kubeconfig, so Lens reuses it without writing."
-            ),
+            detail=_unknown_detail(spec, "the Gateway ext_authz policy"),
         )
     if service_ready is None:
         return ComponentDetection(
@@ -2570,11 +2611,18 @@ async def _detect_authz(inventory: _Inventory, spec: DetectionSpec) -> Component
             namespace=spec.namespace,
             detail=_unknown_detail(spec, "the Gateway ext_authz resources"),
         )
+    # The policy is unreadable. A same-cluster administrator record may prove it
+    # later in merge_admin_record_results; without that, plan the install so the
+    # administrator can re-render the policy with the current cluster id.
     return ComponentDetection(
         key=spec.key,
         title=spec.title,
-        state=COMPONENT_STATE_ABSENT,
+        state=COMPONENT_STATE_UNKNOWN,
         namespace=spec.namespace,
+        detail=(
+            "The Gateway ext_authz policy is not readable with this kubeconfig and no "
+            "administrator verification for this cluster record was found."
+        ),
     )
 
 
@@ -2637,11 +2685,16 @@ async def _detect_satellite_storage(inventory: _Inventory, spec: DetectionSpec) 
     )
 
 
-async def detect_component(inventory: _Inventory, spec: DetectionSpec) -> ComponentDetection:
+async def detect_component(
+    inventory: _Inventory,
+    spec: DetectionSpec,
+    *,
+    cluster_id: str | None = None,
+) -> ComponentDetection:
     if spec.kind == "namespace":
         return await _detect_namespace(inventory, spec)
     if spec.kind == "authz":
-        return await _detect_authz(inventory, spec)
+        return await _detect_authz(inventory, spec, cluster_id=cluster_id)
     if spec.kind == "satellite-storage":
         return await _detect_satellite_storage(inventory, spec)
     if spec.kind == "gateway":
@@ -2678,7 +2731,7 @@ async def detect_components(runner: Any, plan: Any, *, cluster_id: str | None = 
     inventory = _Inventory(runner=runner)
     results: dict[str, ComponentDetection] = {}
     for spec in component_specs(plan, cluster_id=cluster_id):
-        results[spec.key] = await detect_component(inventory, spec)
+        results[spec.key] = await detect_component(inventory, spec, cluster_id=cluster_id)
     return results
 
 
@@ -2695,18 +2748,37 @@ LEGACY_HANDOFF_PREFIX = "lens-admin-handoff-"
 _RECORD_OPERATION_STATES = frozenset({"done", "skipped-existing", "running", "installed"})
 
 
-def read_record_operation_states(data: Mapping[str, Any] | None) -> dict[str, str]:
-    """Per-operation states written into the shared administrator record."""
+def read_record_operation_states(
+    data: Mapping[str, Any] | None,
+    *,
+    cluster_id: str | None = None,
+) -> dict[str, str]:
+    """Per-operation states written into the shared administrator record.
+
+    A reused lens namespace can still hold another cluster record's operation
+    states. When ``cluster_id`` is supplied, an entry is accepted only when its
+    ``op.<id>.clusterId`` matches; entries written before that field existed are
+    accepted only when the record's own top-level ``clusterId`` matches.
+    """
     if not isinstance(data, Mapping):
         return {}
+    record_cluster = str(data.get("clusterId") or "").strip()
     states: dict[str, str] = {}
     for key, value in data.items():
         if not isinstance(key, str) or not key.startswith("op.") or not key.endswith(".state"):
             continue
         operation_id = key[len("op.") : -len(".state")]
         state = str(value or "").strip()
-        if operation_id and state in _RECORD_OPERATION_STATES:
-            states[operation_id] = state
+        if not operation_id or state not in _RECORD_OPERATION_STATES:
+            continue
+        if cluster_id is not None:
+            entry_cluster = str(data.get(f"op.{operation_id}.clusterId") or "").strip()
+            if entry_cluster:
+                if entry_cluster != cluster_id:
+                    continue
+            elif record_cluster != cluster_id:
+                continue
+        states[operation_id] = state
     return states
 
 
@@ -2735,11 +2807,13 @@ async def read_admin_verification_record(runner: Any, plan: Any) -> Mapping[str,
 #: Component keys an administrator record or legacy handoff marker may prove.
 #: Aligned with ``router._RECORD_SATISFIABLE_OPERATION_IDS``: cluster-wide and
 #: namespace-stable installs qualify; per-cluster/plan-identity objects
-#: (gateway.manifests/authz, ipp, inotify, exporters, monitors, storage, HF
-#: secret, model cache) never do.
+#: (gateway.manifests, ipp, inotify, exporters, monitors, storage, HF secret,
+#: model cache) never do. ``gateway.authz`` is provable only for the cluster id
+#: recorded with that component entry (its authorize path embeds the id).
 RECORD_PROVABLE_COMPONENT_KEYS = frozenset(
     {
         "gateway.crds",
+        "gateway.authz",
         "stack.crds",
         "lws.crds",
         "lws",
@@ -2750,6 +2824,14 @@ RECORD_PROVABLE_COMPONENT_KEYS = frozenset(
     }
 )
 RECORD_PROVABLE_COMPONENT_PREFIXES = ("gateway:", "accelerator:", "exporter:", "namespace:")
+
+#: Record entries that are only valid for the cluster id they were written for.
+RECORD_CLUSTER_SCOPED_COMPONENT_KEYS = frozenset({"gateway.authz"})
+
+
+def record_component_cluster_scoped(key: str) -> bool:
+    """Whether a component entry must match the current cluster id."""
+    return key in RECORD_CLUSTER_SCOPED_COMPONENT_KEYS
 
 
 def record_component_allowed(key: str) -> bool:
@@ -2894,6 +2976,7 @@ def merge_admin_record_results(
     specs: Sequence[DetectionSpec],
     *,
     source: str = ADMIN_VERIFICATION_SOURCE,
+    cluster_id: str | None = None,
 ) -> dict[str, ComponentDetection]:
     """Reuse admin-verified component states for components live detection could not read.
 
@@ -2905,7 +2988,9 @@ def merge_admin_record_results(
     same normalized comparison as live detection. A CRD/NodeFeatureRule record
     without a version is accepted on state alone (the spec proves presence by
     its pinned CRD/version markers); other components without a version require
-    the record's own ``requiredVersion`` to match the plan.
+    the record's own ``requiredVersion`` to match the plan. Entries that embed
+    the Lens cluster id (``gateway.authz``) are accepted only for the same
+    cluster id; cluster-wide entries stay valid across cluster records.
     """
     merged = dict(results)
     if not isinstance(data, Mapping):
@@ -2921,6 +3006,10 @@ def merge_admin_record_results(
         spec = by_key.get(key)
         if spec is None or not record_component_allowed(key):
             continue
+        if record_component_cluster_scoped(key):
+            entry_cluster = str(entry.get("clusterId") or "").strip()
+            if not cluster_id or entry_cluster != cluster_id:
+                continue
         current = merged.get(key)
         if current is not None and current.state != COMPONENT_STATE_UNKNOWN:
             continue
@@ -2996,6 +3085,8 @@ def admin_verification_data(
             data[f"component.{safe}.detail"] = str(result.detail)
         if result.controller_namespace:
             data[f"component.{safe}.controllerNamespace"] = str(result.controller_namespace)
+        if record_component_cluster_scoped(key):
+            data[f"component.{safe}.clusterId"] = str(cluster_id or "")
         for meta_key, meta_value in (result.metadata or {}).items():
             if isinstance(meta_value, Mapping):
                 rendered = ",".join(f"{k}={v}" for k, v in sorted(meta_value.items()))
@@ -3081,7 +3172,13 @@ async def detect_components_with_admin_record_and_record(
     # identity, so it must never claim createdByLens.
     if source == ADMIN_VERIFICATION_SOURCE:
         persist_admin_namespace_ownership(cluster_id, evidence)
-    merged = merge_admin_record_results(results, evidence, component_specs(plan), source=source)
+    merged = merge_admin_record_results(
+        results,
+        evidence,
+        component_specs(plan),
+        source=source,
+        cluster_id=cluster_id,
+    )
     return merged, evidence
 
 
@@ -3613,7 +3710,7 @@ def _matches_any_name_line(name_line: str, candidates: Sequence[str]) -> bool:
     return any(token.lower() in lowered for token in candidates if token)
 
 
-def _render_detection_function(spec: DetectionSpec) -> list[str]:
+def _render_detection_function(spec: DetectionSpec, *, cluster_id: str | None = None) -> list[str]:
     function = _bash_function_name(spec.key)
     required = _bash_quote(spec.required_version or "")
     namespace = _bash_quote(spec.namespace)
@@ -3957,6 +4054,7 @@ def _render_detection_function(spec: DetectionSpec) -> list[str]:
         target = _bash_quote(
             f"{first_resource}.{spec.api_group}" if spec.api_group and first_resource else first_resource
         )
+        jsonpath = _AUTHZ_POLICY_BASH_JSONPATH.get(str(spec.api_group or ""))
         lines.extend(
             [
                 f"  local policy={policy} target={target}",
@@ -3964,15 +4062,50 @@ def _render_detection_function(spec: DetectionSpec) -> list[str]:
                 '2>/dev/null | grep -Fx "$policy" || true)"',
                 '  service="$(kubectl get services -n "$ns" -o jsonpath=\'{range .items[*]}{.metadata.name}{"\\n"}{end}\' '
                 '2>/dev/null | grep -Fim1 lens-authz || true)"',
-                '  if [[ -n "$found" && -n "$service" ]]; then',
-                '    LENS_DETECT_STATE="skipped-existing"',
-                '    LENS_DETECT_DETAIL="Existing Gateway ext_authz $ns/$policy is reused"',
-                "  else",
-                '    LENS_DETECT_STATE="absent"',
-                "  fi",
-                '  lens_detect_record "$key" "$LENS_DETECT_STATE" "$ns" "" "$required"; return 0',
             ]
         )
+        if cluster_id and jsonpath:
+            # Same predicate as live detection: the policy's authorize path must
+            # carry this Lens cluster record's id, not an earlier record's id.
+            lines.extend(
+                [
+                    '  local policy_paths="" current=0 path=""',
+                    '  if [[ -n "$found" && -n "$service" ]]; then',
+                    f'    policy_paths="$(kubectl get "$target" "$policy" -n "$ns" -o jsonpath=\'{jsonpath}\' '
+                    '2>/dev/null || true)"',
+                    '    policy_paths="${policy_paths//\\"/}"',
+                    '    policy_paths="${policy_paths//\\\'/}"',
+                    "  fi",
+                    '  if [[ -n "$policy_paths" ]]; then',
+                    "    current=1",
+                    "    while IFS= read -r path; do",
+                    '      [[ -z "$path" ]] && continue',
+                    '      [[ "$path" == */cluster/"$CLUSTER_ID" ]] || current=0',
+                    '    done <<< "$policy_paths"',
+                    "  fi",
+                    '  if [[ -n "$found" && -n "$service" && "$current" == 1 ]]; then',
+                    '    LENS_DETECT_STATE="skipped-existing"',
+                    '    LENS_DETECT_DETAIL="Existing Gateway ext_authz $ns/$policy is reused"',
+                    "  else",
+                    '    LENS_DETECT_STATE="absent"',
+                    '    if [[ -n "$found" && -n "$service" ]]; then',
+                    '      LENS_DETECT_DETAIL="Gateway ext_authz $ns/$policy does not target this Lens cluster record; it will be re-rendered"',
+                    "    fi",
+                    "  fi",
+                ]
+            )
+        else:
+            lines.extend(
+                [
+                    '  if [[ -n "$found" && -n "$service" ]]; then',
+                    '    LENS_DETECT_STATE="skipped-existing"',
+                    '    LENS_DETECT_DETAIL="Existing Gateway ext_authz $ns/$policy is reused"',
+                    "  else",
+                    '    LENS_DETECT_STATE="absent"',
+                    "  fi",
+                ]
+            )
+        lines.append('  lens_detect_record "$key" "$LENS_DETECT_STATE" "$ns" "" "$required"; return 0')
     else:
         kind = "daemonset" if spec.kind == "daemonset" else "deployment"
         selector = ",".join(f"{key}={value}" for key, value in spec.selector)
@@ -4134,13 +4267,18 @@ def _render_detection_function(spec: DetectionSpec) -> list[str]:
     return lines
 
 
-def render_admin_detection_lines(specs: Sequence[DetectionSpec]) -> list[str]:
+def render_admin_detection_lines(
+    specs: Sequence[DetectionSpec],
+    *,
+    cluster_id: str | None = None,
+) -> list[str]:
     """Render kubectl-only detection for the administrator script.
 
     The script records ``component.<safe-key>.*`` marker entries. A healthy
     existing component is skipped by the operation loop; a version mismatch or
     unhealthy component stops the script so an administrator can decide. The
-    Lens reads the marker back and stores the results.
+    Lens reads the marker back and stores the results. ``cluster_id`` lets
+    identity-bearing detectors apply the same predicate as live detection.
     """
     lines = [
         "# --- component detection (administrator layer) ---",
@@ -4236,7 +4374,7 @@ def render_admin_detection_lines(specs: Sequence[DetectionSpec]) -> list[str]:
         "",
     ]
     for spec in specs:
-        lines.extend(_render_detection_function(spec))
+        lines.extend(_render_detection_function(spec, cluster_id=cluster_id))
     lines.extend(
         [
             "lens_detect_component() {",

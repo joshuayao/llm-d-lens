@@ -38,6 +38,7 @@ from llm_d_lens.infrastructure.kubernetes import (
     command_result_is_forbidden,
     command_result_is_not_found,
     command_result_is_unauthorized,
+    crd_api_served,
     ensure_port_forward,
     extract_node_conditions,
     extract_node_taints,
@@ -155,6 +156,20 @@ def _component_namespace(cluster_id: str, key: str, fallback: str) -> str:
     return str(lens_namespace or fallback)
 
 
+def _recorded_component(cluster_id: str, key: str) -> dict[str, Any] | None:
+    """Long-lived healthy component evidence from the administrator record."""
+    try:
+        from llm_d_lens.cluster.component_detection import authoritative_locations  # noqa: PLC0415
+        from llm_d_lens.db.dao.cluster import ClusterDao  # noqa: PLC0415
+
+        locations = authoritative_locations(ClusterDao().get_component_detections(cluster_id))
+        entry = locations.get(key)
+        return dict(entry) if isinstance(entry, Mapping) else None
+    except Exception:  # noqa: BLE001 - status is best effort
+        logger.debug("Could not resolve the %s component evidence", key, exc_info=True)
+        return None
+
+
 async def lws_status(cluster_id: str) -> dict[str, Any]:
     """Report the pinned LeaderWorkerSet CRD and controller readiness."""
     version = lws_version()
@@ -173,16 +188,57 @@ async def lws_status(cluster_id: str) -> dict[str, Any]:
     except Exception as error:  # noqa: BLE001 - status is best effort
         return {"ready": False, "crd": "unknown", "controller": "unknown", "version": version, "message": str(error)}
     crd_ready = crd.returncode == 0
-    try:
-        controller_status = json.loads(controller.stdout) if controller.returncode == 0 else {}
-    except ValueError:
-        controller_status = {}
-    controller_ready = int((controller_status.get("status") or {}).get("availableReplicas") or 0) > 0
-    message = "" if crd_ready and controller_ready else "LeaderWorkerSet is not installed on this cluster"
+    crd_unknown = False
+    if not crd_ready and command_result_is_forbidden(crd):
+
+        async def _discovery_run(argv: list[str]) -> CommandResult:
+            command = list(argv[1:]) if argv and argv[0] == "kubectl" else list(argv)
+            return await run_kubectl(command, cluster_id=cluster_id, timeout=30)
+
+        served = await crd_api_served(_discovery_run, "disaggregatedsets.disaggregatedset.x-k8s.io")
+        if served is not None:
+            crd_ready = served
+        else:
+            crd_unknown = True
+    controller_ready = False
+    controller_unknown = False
+    if controller.returncode == 0:
+        try:
+            controller_status = json.loads(controller.stdout)
+        except ValueError:
+            controller_status = {}
+        controller_ready = int((controller_status.get("status") or {}).get("availableReplicas") or 0) > 0
+    elif command_result_is_forbidden(controller):
+        # LWS is a cluster-wide, record-provable component. A restricted
+        # kubeconfig that cannot list lws-system deployments must not turn a
+        # healthy controller into "missing".
+        if _recorded_component(cluster_id, "lws") is not None:
+            controller_ready = True
+        else:
+            controller_unknown = True
+    if crd_unknown:
+        crd_state = "unknown"
+    elif crd_ready:
+        crd_state = "ready"
+    else:
+        crd_state = "missing"
+    if controller_unknown:
+        controller_state = "unknown"
+    elif controller_ready:
+        controller_state = "ready"
+    else:
+        controller_state = "missing"
+    if crd_unknown or controller_unknown:
+        unverified = [label for label, unknown in (("CRD", crd_unknown), ("controller", controller_unknown)) if unknown]
+        message = f"LeaderWorkerSet {' and '.join(unverified)} could not be verified from your kubeconfig"
+    elif not (crd_ready and controller_ready):
+        message = "LeaderWorkerSet is not installed on this cluster"
+    else:
+        message = ""
     return {
         "ready": crd_ready and controller_ready,
-        "crd": "ready" if crd_ready else "missing",
-        "controller": "ready" if controller_ready else "missing",
+        "crd": crd_state,
+        "controller": controller_state,
         "version": version,
         "namespace": namespace,
         "message": message,
@@ -5463,6 +5519,41 @@ async def _probe_operation_exists(
     return "forbidden"
 
 
+def _marker_proves_namespace_scope(
+    marker_info: Mapping[str, Any],
+    *,
+    inventory: _CleanupInventory,
+    invisible_ops: Sequence[Any],
+) -> bool:
+    """Whether a cleanup marker's completed namespace deletion covers invisible ops.
+
+    Once the administrator script deletes a namespace, every namespace-scoped
+    object in it is gone even if the stored kubeconfig can no longer probe it.
+    """
+    if not invisible_ops:
+        return False
+    if marker_info.get("status") != "partial":
+        return False
+    if marker_info.get("cleanupDigest") != inventory.expected_digest:
+        return False
+    completed = {str(op_id) for op_id in marker_info.get("operations") or ()}
+    deleted_namespaces = {
+        str(getattr(op, "name", ""))
+        for op in inventory.all_required_ops
+        if getattr(op, "kind", "") == "namespace"
+        and str(getattr(op, "id", "")) in completed
+        and str(getattr(op, "name", "") or "").strip()
+    }
+    for op in invisible_ops:
+        if str(getattr(op, "id", "") or "") in completed:
+            continue
+        namespace = str(getattr(op, "namespace", "") or "").strip()
+        if namespace and namespace in deleted_namespaces:
+            continue
+        return False
+    return True
+
+
 async def _read_cleanup_marker(
     *,
     active: CommandRunner,
@@ -6353,6 +6444,19 @@ async def _cleanup_cluster_resources(
         expected_digest=inventory.expected_digest,
         invisible_ops=invisible_ops,
     )
+    if (
+        not still_present_ops
+        and invisible_ops
+        and not marker_info["verified"]
+        and _marker_proves_namespace_scope(
+            marker_info,
+            inventory=inventory,
+            invisible_ops=invisible_ops,
+        )
+    ):
+        # The script deleted the namespace, so every invisible namespace-scoped
+        # object in it is satisfied even if the marker predates that op id.
+        marker_info = {**marker_info, "status": "completed", "verified": True}
     if not still_present_ops and invisible_ops and marker_info["verified"]:
         await _delete_cleanup_marker_best_effort(
             cluster_id=cluster_id,

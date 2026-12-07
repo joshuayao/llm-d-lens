@@ -221,6 +221,8 @@ class PendingOperationItem(StrictModel):
     namespace: str
     name: str
     summary: str
+    #: Canonical content hash of the rendered document for live verification.
+    content_hash: str | None = Field(default=None, alias="contentHash")
 
 
 class GatewayHandoffPayload(StrictModel):

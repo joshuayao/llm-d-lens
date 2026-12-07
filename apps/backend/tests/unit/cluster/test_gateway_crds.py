@@ -115,6 +115,41 @@ async def test_router_status_is_ready_when_discovery_serves_the_rewrite_resource
 
 
 @pytest.mark.asyncio
+async def test_router_status_uses_discovery_when_the_crd_list_is_forbidden(monkeypatch):
+    class _ForbiddenList:
+        async def run(self, argv, *, timeout=None, **_kwargs):
+            if list(argv[:3]) == ["kubectl", "get", "crd"]:
+                return _Result(
+                    returncode=1,
+                    stderr="Error from server (Forbidden): customresourcedefinitions is forbidden",
+                )
+            if list(argv[:2]) == ["kubectl", "api-resources"]:
+                return _Result(
+                    stdout="\n".join(
+                        [
+                            "gateways.gateway.networking.k8s.io",
+                            "httproutes.gateway.networking.k8s.io",
+                            "inferencepools.inference.networking.k8s.io",
+                            "inferencemodelrewrites.llm-d.ai",
+                        ]
+                    )
+                )
+            if list(argv[:3]) == ["kubectl", "get", "--raw"]:
+                return _Result(stdout=json.dumps({"resources": [{"name": "inferencemodelrewrites"}]}))
+            return _Result(returncode=1)
+
+    monkeypatch.setattr(gateway_crds, "scoped_runner", lambda _cluster_id: _ForbiddenList())
+
+    status = await gateway_crds.gateway_crds_status("cluster-a")
+
+    assert status == {
+        "gateway_api": "ready",
+        "gateway_api_inference_extension": "ready",
+        "llm_d_router": "ready",
+    }
+
+
+@pytest.mark.asyncio
 async def test_router_status_treats_a_failed_discovery_query_as_missing(monkeypatch):
     _use_runner(
         monkeypatch, _Runner(raw=_Result(returncode=1, stderr="the server could not find the requested resource"))

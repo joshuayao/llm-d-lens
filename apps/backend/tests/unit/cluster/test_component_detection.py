@@ -2881,6 +2881,24 @@ def test_read_record_operation_states_parses_script_entries():
     }
 
 
+def test_read_record_operation_states_ignores_another_cluster_record():
+    data = {
+        "clusterId": "old-cluster",
+        "op.gateway.authz.state": "done",
+        "op.gateway.crds.state": "done",
+        "op.gateway.crds.clusterId": "old-cluster",
+    }
+    assert detection.read_record_operation_states(data, cluster_id="new-cluster") == {}
+
+    data["clusterId"] = "new-cluster"
+    data["op.gateway.authz.clusterId"] = "new-cluster"
+    data["op.gateway.crds.clusterId"] = "new-cluster"
+    assert detection.read_record_operation_states(data, cluster_id="new-cluster") == {
+        "gateway.authz": "done",
+        "gateway.crds": "done",
+    }
+
+
 def test_accelerator_monitor_spec_is_namespace_stable_and_operation_mapped():
     plan = _plan(accelerators=[{"vendor": "intel", "mode": "dra"}])
     specs = {spec.key: spec for spec in detection.component_specs(plan, cluster_id="abc12345")}
@@ -2975,10 +2993,13 @@ def test_gateway_authz_spec_is_detected_live_for_a_configured_authz():
     assert authz.api_group == "networking.istio.io"
     assert authz.preferred_name == "lens-inference-gateway-authz"
     assert authz.service_name_contains == ("lens-authz",)
+    reads = detection.lens_namespace_read_resources(plan, plan.lens_namespace)
+    assert ("networking.istio.io", "envoyfilters") in reads
+    assert ("networking.istio.io", "destinationrules") in reads
 
 
 @pytest.mark.asyncio
-async def test_authz_detection_reuses_a_ready_service_when_the_policy_is_forbidden():
+async def test_authz_detection_requires_record_when_the_policy_is_forbidden():
     namespace = "lens-system-abc12345"
     plan = _plan(
         gateway={
@@ -3007,11 +3028,286 @@ async def test_authz_detection_reuses_a_ready_service_when_the_policy_is_forbidd
         forbidden={"envoyfilters.networking.istio.io"},
     )
 
-    result = await detection.detect_component(detection._Inventory(runner), spec)
+    result = await detection.detect_component(detection._Inventory(runner), spec, cluster_id="abc12345")
+
+    assert result.state == detection.COMPONENT_STATE_UNKNOWN
+    assert "not readable" in (result.detail or "")
+
+
+def _authz_policy(path: str, *, name: str = "lens-inference-gateway-authz") -> dict:
+    return {
+        "apiVersion": "networking.istio.io/v1alpha3",
+        "kind": "EnvoyFilter",
+        "metadata": {"name": name, "namespace": "lens-system-abc12345"},
+        "spec": {
+            "configPatches": [
+                {
+                    "patch": {
+                        "value": {
+                            "typed_config": {
+                                "http_service": {"path_prefix": path},
+                            }
+                        }
+                    }
+                }
+            ]
+        },
+    }
+
+
+@pytest.mark.parametrize(
+    ("policy_path", "policy_exists", "expected_state", "expected_detail"),
+    [
+        (
+            "/api/v1/internal/model-gateway/authorize/cluster/old-cluster",
+            "1",
+            "absent",
+            "does not target this Lens cluster record",
+        ),
+        (
+            "/api/v1/internal/model-gateway/authorize/cluster/new-cluster",
+            "1",
+            "skipped-existing",
+            "is reused",
+        ),
+        ("", "0", "absent", ""),
+    ],
+)
+def test_admin_bash_authz_detection_matches_the_live_cluster_id(
+    tmp_path, policy_path, policy_exists, expected_state, expected_detail
+):
+    import subprocess
+
+    spec = detection.DetectionSpec(
+        key="gateway.authz",
+        title="Gateway ext_authz",
+        namespace="lens-system-new",
+        kind="authz",
+        api_group="networking.istio.io",
+        names=("envoyfilters", "destinationrules"),
+        preferred_name="lens-inference-gateway-authz",
+        service_name_contains=("lens-authz",),
+        managed_namespace=True,
+    )
+    script_lines = [
+        "#!/usr/bin/env bash",
+        "set -euo pipefail",
+        'CLUSTER_ID="new-cluster"',
+        *detection.render_admin_detection_lines([spec], cluster_id="new-cluster"),
+        "lens_detect_gateway_authz",
+        'printf "STATE=%s\\nDETAIL=%s\\n" "$LENS_DETECT_STATE" "$LENS_DETECT_DETAIL"',
+    ]
+    script = tmp_path / "detect-authz.sh"
+    script.write_text("\n".join(script_lines), encoding="utf-8")
+    script.chmod(0o755)
+
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    kubectl = bindir / "kubectl"
+    kubectl.write_text(
+        """#!/usr/bin/env bash
+set -e
+args="$*"
+if [[ "$1" == "get" && "$2" == "envoyfilters.networking.istio.io" ]]; then
+  if [[ "$args" == *"http_service.path_prefix"* ]]; then printf '%s\\n' "$POLICY_PATH"; exit 0; fi
+  if [[ "$POLICY_EXISTS" == "1" ]]; then printf 'lens-inference-gateway-authz\\n'; fi
+  exit 0
+fi
+if [[ "$1" == "get" && "$2" == "services" ]]; then printf 'lens-authz\\n'; exit 0; fi
+exit 1
+""",
+        encoding="utf-8",
+    )
+    kubectl.chmod(0o755)
+
+    result = subprocess.run(
+        ["bash", str(script)],
+        env={
+            **os.environ,
+            "PATH": f"{bindir}:{os.environ['PATH']}",
+            "POLICY_PATH": policy_path,
+            "POLICY_EXISTS": policy_exists,
+        },
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert f"STATE={expected_state}" in result.stdout
+    if expected_detail:
+        assert expected_detail in result.stdout
+    else:
+        assert "DETAIL=\n" in result.stdout
+
+
+@pytest.mark.asyncio
+async def test_authz_detection_rejects_a_policy_for_another_cluster():
+    namespace = "lens-system-abc12345"
+    plan = _plan(
+        gateway={
+            "provider": "istio",
+            "name": "lens-inference-gateway",
+            "authzHost": "10.0.0.9",
+        }
+    )
+    spec = next(item for item in detection.component_specs(plan) if item.key == "gateway.authz")
+    runner = FakeRunner(
+        {
+            "envoyfilters.networking.istio.io": {
+                "items": [
+                    _authz_policy("/api/v1/internal/model-gateway/authorize/cluster/old-cluster"),
+                ]
+            },
+            "destinationrules.networking.istio.io": {"items": []},
+            "services": {"items": [{"metadata": {"name": "lens-authz", "namespace": namespace}}]},
+            "endpoints": {
+                "items": [
+                    {
+                        "metadata": {"name": "lens-authz", "namespace": namespace},
+                        "subsets": [{"addresses": [{"ip": "10.0.0.9"}], "ports": [{"port": 8081}]}],
+                    }
+                ]
+            },
+        }
+    )
+
+    result = await detection.detect_component(detection._Inventory(runner), spec, cluster_id="abc12345")
+
+    assert result.state == detection.COMPONENT_STATE_ABSENT
+    assert "does not target cluster abc12345" in (result.detail or "")
+
+
+@pytest.mark.asyncio
+async def test_authz_detection_reuses_a_policy_for_the_current_cluster():
+    namespace = "lens-system-abc12345"
+    plan = _plan(
+        gateway={
+            "provider": "istio",
+            "name": "lens-inference-gateway",
+            "authzHost": "10.0.0.9",
+        }
+    )
+    spec = next(item for item in detection.component_specs(plan) if item.key == "gateway.authz")
+    runner = FakeRunner(
+        {
+            "envoyfilters.networking.istio.io": {
+                "items": [
+                    _authz_policy("/api/v1/internal/model-gateway/authorize/cluster/abc12345"),
+                ]
+            },
+            "destinationrules.networking.istio.io": {"items": []},
+            "services": {"items": [{"metadata": {"name": "lens-authz", "namespace": namespace}}]},
+            "endpoints": {
+                "items": [
+                    {
+                        "metadata": {"name": "lens-authz", "namespace": namespace},
+                        "subsets": [{"addresses": [{"ip": "10.0.0.9"}], "ports": [{"port": 8081}]}],
+                    }
+                ]
+            },
+        }
+    )
+
+    result = await detection.detect_component(detection._Inventory(runner), spec, cluster_id="abc12345")
 
     assert result.state == detection.COMPONENT_STATE_SKIPPED
-    assert result.metadata == {}
-    assert "not readable" in (result.detail or "")
+
+
+def test_authz_record_proof_is_scoped_to_the_cluster_that_wrote_it():
+    spec = detection.DetectionSpec(
+        key="gateway.authz",
+        title="Gateway ext_authz",
+        namespace="lens-system-abc12345",
+        kind="authz",
+        api_group="networking.istio.io",
+        names=("envoyfilters",),
+        preferred_name="lens-inference-gateway-authz",
+        managed_namespace=True,
+    )
+    unknown = {
+        "gateway.authz": detection.ComponentDetection(
+            key=spec.key, title=spec.title, state=detection.COMPONENT_STATE_UNKNOWN
+        )
+    }
+
+    def record(cluster_id: str) -> dict:
+        return {
+            "clusterId": cluster_id,
+            "completedAt": "2026-02-01T00:00:00Z",
+            "component.gateway.authz.key": "gateway.authz",
+            "component.gateway.authz.state": "skipped-existing",
+            "component.gateway.authz.namespace": "lens-system-abc12345",
+            "component.gateway.authz.clusterId": cluster_id,
+        }
+
+    same = detection.merge_admin_record_results(unknown, record("abc12345"), [spec], cluster_id="abc12345")
+    other = detection.merge_admin_record_results(unknown, record("old-cluster"), [spec], cluster_id="abc12345")
+    legacy = detection.merge_admin_record_results(
+        unknown,
+        {k: v for k, v in record("abc12345").items() if k != "component.gateway.authz.clusterId"},
+        [spec],
+        cluster_id="abc12345",
+    )
+
+    assert same["gateway.authz"].state == detection.COMPONENT_STATE_SKIPPED
+    assert other["gateway.authz"].state == detection.COMPONENT_STATE_UNKNOWN
+    # Legacy entries written before the per-component cluster id are not trusted.
+    assert legacy["gateway.authz"].state == detection.COMPONENT_STATE_UNKNOWN
+
+
+def test_admin_verification_data_records_the_authz_cluster_id():
+    result = detection.ComponentDetection(
+        key="gateway.authz",
+        title="Gateway ext_authz",
+        state=detection.COMPONENT_STATE_SKIPPED,
+        namespace="lens-system-abc12345",
+    )
+
+    data = detection.admin_verification_data(
+        {"gateway.authz": result},
+        plan_hash="hash",
+        cluster_id="abc12345",
+    )
+
+    assert data["component.gateway.authz.clusterId"] == "abc12345"
+    assert data["clusterId"] == "abc12345"
+
+
+def test_cluster_wide_components_stay_valid_across_cluster_records():
+    specs = [
+        detection.DetectionSpec("gateway.crds", "Gateway CRDs", "lens-system-abc12345", "crds"),
+        detection.DetectionSpec(
+            "gateway.authz",
+            "Gateway ext_authz",
+            "lens-system-abc12345",
+            "authz",
+            api_group="networking.istio.io",
+            names=("envoyfilters",),
+            preferred_name="lens-inference-gateway-authz",
+            managed_namespace=True,
+        ),
+    ]
+    unknown = {
+        spec.key: detection.ComponentDetection(key=spec.key, title=spec.title, state=detection.COMPONENT_STATE_UNKNOWN)
+        for spec in specs
+    }
+    data = {
+        "clusterId": "old-cluster",
+        "completedAt": "2026-02-01T00:00:00Z",
+        "component.gateway.crds.key": "gateway.crds",
+        "component.gateway.crds.state": "skipped-existing",
+        "component.gateway.crds.namespace": "lens-system-abc12345",
+        "component.gateway.authz.key": "gateway.authz",
+        "component.gateway.authz.state": "skipped-existing",
+        "component.gateway.authz.namespace": "lens-system-abc12345",
+        "component.gateway.authz.clusterId": "old-cluster",
+    }
+
+    merged = detection.merge_admin_record_results(unknown, data, specs, cluster_id="abc12345")
+
+    assert merged["gateway.crds"].state == detection.COMPONENT_STATE_SKIPPED
+    assert merged["gateway.authz"].state == detection.COMPONENT_STATE_UNKNOWN
 
 
 @pytest.mark.asyncio
@@ -3091,4 +3387,50 @@ def test_legacy_marker_source_metadata_and_allowlist():
 def test_record_provable_components_allow_the_exporter_but_not_its_monitor():
     assert detection.record_component_allowed("exporter:intel_gpu")
     assert not detection.record_component_allowed("monitor:intel_gpu")
-    assert not detection.record_component_allowed("gateway.authz")
+    assert detection.record_component_allowed("gateway.authz")
+    assert detection.record_component_cluster_scoped("gateway.authz")
+    assert not detection.record_component_cluster_scoped("gateway.crds")
+
+
+@pytest.mark.asyncio
+async def test_fresh_component_detections_records_the_filtered_cluster_id(monkeypatch):
+    import importlib
+    from types import SimpleNamespace
+
+    from llm_d_lens.cluster import registry
+    from llm_d_lens.db.dao.cluster import ClusterDao
+
+    cluster_router = importlib.import_module("llm_d_lens.cluster.router")
+    cluster = SimpleNamespace(id="cluster-current")
+    state = SimpleNamespace(
+        plan_hash="plan-hash",
+        plan=SimpleNamespace(handoff=SimpleNamespace(namespace="lens-edit")),
+    )
+    record = {
+        "clusterId": "record-other",
+        "op.gateway.crds.state": "done",
+        "op.gateway.crds.clusterId": "record-other",
+    }
+
+    async def fake_detect(*_args, **_kwargs):
+        return {}, record
+
+    monkeypatch.setattr(detection, "fresh_components", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(detection, "detect_components_with_admin_record_and_record", fake_detect)
+    monkeypatch.setattr(detection, "detection_payload", lambda *_args, **_kwargs: {})
+    monkeypatch.setattr(registry, "cluster_kubeconfig_namespace", lambda _cid: None)
+    stored: dict = {}
+
+    monkeypatch.setattr(ClusterDao, "get_component_detections", lambda self, _cid: {})
+
+    def mutate(_self, _cid, mutator):
+        updated = mutator({})
+        stored.update(updated)
+        return updated
+
+    monkeypatch.setattr(ClusterDao, "mutate_component_detections", mutate)
+
+    await cluster_router._fresh_component_detections(cluster, state, runner=object())
+
+    assert stored["recordClusterId"] == cluster.id
+    assert stored["recordOperationStates"] == {}

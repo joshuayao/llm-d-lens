@@ -81,6 +81,7 @@ from llm_d_lens.model_service.gateway_contracts import (
 from llm_d_lens.model_service.gateway_providers import (
     AUTHZ_TLS_DR_NAME,
     CLUSTER_LABEL,
+    CONTENT_HASH_ANNOTATION,
     DEFAULT_PROVIDER,
     ENVOY_AI_GATEWAY_VALUES,
     GATEWAY_API_GROUP,
@@ -91,8 +92,10 @@ from llm_d_lens.model_service.gateway_providers import (
     MODEL_SERVICE_LABEL,
     REWRITE_MANAGED_LABEL,
     PoolBinding,
+    authz_policy_matches_cluster,
     authz_tls_insecure_enabled,
     default_pool_name,
+    document_content_hash,
     ensure_istioctl,
     epp_secure_serving,
     model_rewrite_name,
@@ -193,6 +196,12 @@ _GLOBAL_CAPABILITY_EPOCH = 0
 _CLUSTER_CAPABILITY_EPOCH: dict[str, int] = {}
 _INFERENCE_MODEL_REWRITE_GROUP = INFERENCE_MODEL_REWRITE_API.partition("/")[0]
 _REFERENCE_GRANT_CRD = f"referencegrants.{GATEWAY_API_GROUP}"
+#: Provider ext_authz policy resource and API group (mirrors cluster detection).
+_AUTHZ_POLICY_RESOURCES = {
+    "istio": ("networking.istio.io", "envoyfilters"),
+    "envoy-ai-gateway": ("gateway.envoyproxy.io", "securitypolicies"),
+    "agentgateway": ("agentgateway.dev", "agentgatewaypolicies"),
+}
 
 
 def invalidate_gateway_capability_cache(cluster_id: str | None = None) -> None:
@@ -539,6 +548,31 @@ async def _cluster_gateway_lock(cluster_id: str):
 def _should_handoff_on_forbidden(cluster_id: str, caps: ClusterGatewayCapabilities) -> bool:
     """Return True when a dynamic 403 should produce a Non-Admin handoff instead of a failed op."""
     return caps.probe_conclusive or read_kubeconfig(cluster_id) is not None
+
+
+def gateway_route_ssar_checks(namespace: str) -> list[tuple[str, str, str, str, str]]:
+    """Writes the model-service data plane needs in its shared Gateway namespace.
+
+    Shared with the cluster Lens-namespace operator checks so a non-admin edit
+    identity can publish and remove model-service routes without a per-route
+    administrator handoff. ConfigMap grants stay namespace-wide: model-map
+    names derive from model-service groups that do not exist when the cluster
+    Role is rendered, and RBAC cannot select ConfigMaps by label.
+    """
+    return [
+        ("get", GATEWAY_API_GROUP, "httproutes", "", namespace),
+        ("list", GATEWAY_API_GROUP, "httproutes", "", namespace),
+        ("create", GATEWAY_API_GROUP, "httproutes", "", namespace),
+        ("update", GATEWAY_API_GROUP, "httproutes", "", namespace),
+        ("patch", GATEWAY_API_GROUP, "httproutes", "", namespace),
+        ("delete", GATEWAY_API_GROUP, "httproutes", "", namespace),
+        ("get", "", "configmaps", "", namespace),
+        ("list", "", "configmaps", "", namespace),
+        ("create", "", "configmaps", "", namespace),
+        ("update", "", "configmaps", "", namespace),
+        ("patch", "", "configmaps", "", namespace),
+        ("delete", "", "configmaps", "", namespace),
+    ]
 
 
 def _ssar_item(verb: str, group: str, resource: str, subresource: str = "", namespace: str = "") -> dict[str, Any]:
@@ -1035,17 +1069,7 @@ class GatewayOpsService:
             ("create", "", "configmaps", "", gw_ns),
             ("get", "", "pods", "log", gw_ns),
         ]
-        route_keys: list[tuple[str, str, str, str, str]] = [
-            ("get", GATEWAY_API_GROUP, "httproutes", "", gw_ns),
-            ("list", GATEWAY_API_GROUP, "httproutes", "", gw_ns),
-            ("create", GATEWAY_API_GROUP, "httproutes", "", gw_ns),
-            ("patch", GATEWAY_API_GROUP, "httproutes", "", gw_ns),
-            ("delete", GATEWAY_API_GROUP, "httproutes", "", gw_ns),
-            ("get", "", "configmaps", "", gw_ns),
-            ("create", "", "configmaps", "", gw_ns),
-            ("patch", "", "configmaps", "", gw_ns),
-            ("delete", "", "configmaps", "", gw_ns),
-        ]
+        route_keys: list[tuple[str, str, str, str, str]] = gateway_route_ssar_checks(gw_ns)
         member_keys_by_ns: dict[str, list[tuple[str, str, str, str, str]]] = {}
         for ns in target_member_namespaces:
             ns_keys: list[tuple[str, str, str, str, str]] = []
@@ -1699,18 +1723,83 @@ class GatewayOpsService:
             return None
         return candidate
 
+    async def _admin_record_proves_gateway_crds(self, cluster_id: str) -> bool:
+        """Cluster-wide administrator evidence that the Gateway CRD bundle is installed."""
+        from llm_d_lens.cluster.component_detection import ADMIN_VERIFICATION_CONFIGMAP  # noqa: PLC0415
+
+        try:
+            namespace = gateway_namespace_for(cluster_id)
+        except ValueError:
+            return False
+        try:
+            result = await self._kubectl(
+                cluster_id,
+                ["get", "configmap", ADMIN_VERIFICATION_CONFIGMAP, "-n", namespace, "-o", "json"],
+                timeout=15,
+            )
+        except (FileNotFoundError, TimeoutError, OSError):
+            return False
+        if result.returncode != 0:
+            return False
+        try:
+            payload = json.loads(result.stdout or "{}")
+        except (TypeError, ValueError):
+            return False
+        data = payload.get("data") if isinstance(payload, Mapping) else None
+        if not isinstance(data, Mapping):
+            return False
+        state = str(data.get("component.gateway.crds.state") or "").strip()
+        return state in {"running", "skipped-existing", "installed"}
+
     async def _model_rewrite_available(self, cluster_id: str) -> bool:
+        """Whether the InferenceModelRewrite CRD is served for this identity.
+
+        The edit identity usually cannot read cluster-scoped CRDs, so a denied
+        ``kubectl get crd`` must not mean "missing". API discovery is readable by
+        authenticated identities; a cluster-wide administrator-record entry is
+        the final fallback.
+        """
         try:
             result = await self._kubectl(
                 cluster_id, ["get", "crd", INFERENCE_MODEL_REWRITE_CRD, "-o", "name"], timeout=15
             )
         except (FileNotFoundError, TimeoutError, OSError):
-            return False
-        if result.returncode != 0:
+            result = None
+        if result is not None and result.returncode == 0:
+            return INFERENCE_MODEL_REWRITE_CRD in (result.stdout or "")
+        if result is not None:
             if _is_unauthenticated_error(result):
                 raise GatewayUnauthenticatedError(_sanitized_kubectl_error(result, "kubectl authentication error"))
-            return False
-        return INFERENCE_MODEL_REWRITE_CRD in (result.stdout or "")
+            if _is_missing_crd_or_kind_error(result):
+                return False
+        try:
+            discovery = await self._kubectl(
+                cluster_id,
+                ["get", "--raw", f"/apis/{INFERENCE_MODEL_REWRITE_API}"],
+                timeout=15,
+            )
+        except (FileNotFoundError, TimeoutError, OSError):
+            discovery = None
+        if discovery is not None and discovery.returncode == 0:
+            try:
+                payload = json.loads(discovery.stdout or "{}")
+            except (TypeError, ValueError):
+                payload = {}
+            resources = payload.get("resources") if isinstance(payload, Mapping) else None
+            return any(
+                isinstance(item, Mapping)
+                and item.get("name") == "inferencemodelrewrites"
+                and item.get("kind") == "InferenceModelRewrite"
+                for item in (resources or ())
+            )
+        if discovery is not None:
+            if _is_unauthenticated_error(discovery):
+                raise GatewayUnauthenticatedError(_sanitized_kubectl_error(discovery, "kubectl authentication error"))
+            if _is_missing_crd_or_kind_error(discovery):
+                # Discovery answered authoritatively: the API is not served.
+                # Never override that with a stale administrator record.
+                return False
+        return await self._admin_record_proves_gateway_crds(cluster_id)
 
     async def _managed_model_rewrites(self, cluster_id: str) -> set[tuple[str, str]]:
         """Managed rewrites owned by *this* Lens cluster only.
@@ -4266,6 +4355,7 @@ class GatewayOpsService:
         ipp_release: dict[str, Any] | None,
         gw_name: str = DEFAULT_GATEWAY_NAME,
         gw_provider: str = DEFAULT_PROVIDER,
+        rbac_lines: Sequence[str] = (),
     ) -> str:
         """Render a self-contained, idempotent pure bash+kubectl+helm Orchestration administrator script."""
         cluster_label = _sanitize_k8s_label_value(cluster_id)
@@ -4650,6 +4740,11 @@ class GatewayOpsService:
             lines.append("check_cluster_schedulability")
             lines.append("")
 
+        # Grant future model-service route writes to the edit identity before
+        # publishing the routes that need them now.
+        if rbac_lines:
+            lines.extend(rbac_lines)
+
         # 2. Apply Gateway / Route / ConfigMap / ReferenceGrant / InferenceModelRewrite manifests
         if apply_docs:
             rendered_yaml = _validate_multiline_yaml(
@@ -4738,6 +4833,80 @@ class GatewayOpsService:
         lines.append('printf "Lens model-service handoff complete (desiredHash=%s)\\n" "$DESIRED_HASH"')
         return "\n".join(lines) + "\n"
 
+    async def _model_service_route_rbac_lines(
+        self,
+        cluster_id: str,
+        namespace: str,
+        *,
+        caps: ClusterGatewayCapabilities,
+        warnings: list[str],
+    ) -> list[str]:
+        """Additive Role/RoleBinding update so the edit identity can publish routes.
+
+        Only emitted when the identity lacks route writes. ``kubectl auth
+        reconcile`` adds missing rules without dropping permissions the
+        cluster's Lens-namespace Role already carries.
+        """
+        if caps.can_reconcile_routes or not namespace:
+            return []
+        from llm_d_lens.cluster.capabilities import CheckRule  # noqa: PLC0415
+        from llm_d_lens.cluster.evaluator import (  # noqa: PLC0415
+            LENS_NAMESPACE_OPERATOR_ROLE_NAME,
+            detect_kubeconfig_subject,
+            namespace_operator_role_binding_manifest,
+            namespace_operator_role_manifest,
+        )
+
+        checks = tuple(
+            CheckRule(
+                verb=verb,
+                api_group=api_group,
+                resource=resource,
+                scope="namespace",
+                subresource=subresource or None,
+                namespace=namespace,
+            )
+            for verb, api_group, resource, subresource, _ns in gateway_route_ssar_checks(namespace)
+        )
+        role_manifest = namespace_operator_role_manifest(
+            namespace,
+            checks,
+            role_name=LENS_NAMESPACE_OPERATOR_ROLE_NAME,
+        )
+        try:
+            subject = await detect_kubeconfig_subject(cluster_id, runner=self._runner_factory(cluster_id))
+        except Exception:  # noqa: BLE001 - keep the Role; warn about the missing binding
+            subject = None
+        binding_manifest = namespace_operator_role_binding_manifest(
+            namespace,
+            subject,
+            role_name=LENS_NAMESPACE_OPERATOR_ROLE_NAME,
+        )
+        manifests: list[dict[str, Any]] = [role_manifest]
+        if binding_manifest is None:
+            warnings.append(
+                f"Could not auto-detect the Kubernetes subject for namespace '{namespace}'. "
+                f"The script adds route permissions to Role '{LENS_NAMESPACE_OPERATOR_ROLE_NAME}' "
+                "without a RoleBinding; bind it to your kubeconfig's ServiceAccount or User before "
+                "publishing routes."
+            )
+        else:
+            manifests.append(binding_manifest)
+        rendered = _validate_multiline_yaml(
+            yaml_dumps_all(manifests, sort_keys=False, default_flow_style=False),
+            "lensNamespaceRbacYaml",
+        )
+        delimiter = _heredoc_delimiter(rendered, "LENS_NS_RBAC")
+        return [
+            f"# Add model-service route permissions to {LENS_NAMESPACE_OPERATOR_ROLE_NAME} in {namespace}",
+            f"kubectl get namespace {shlex.quote(namespace)} >/dev/null 2>&1 "
+            f"|| kubectl create namespace {shlex.quote(namespace)}",
+            f"kubectl auth reconcile -f - <<'{delimiter}'",
+            *rendered.rstrip("\n").splitlines(),
+            delimiter,
+            "",
+        ]
+
     async def _build_remediation_plan(
         self,
         cluster_id: str,
@@ -4757,6 +4926,7 @@ class GatewayOpsService:
         excluding_member_ids: frozenset[str] = frozenset(),
         superset_context_out: dict[str, Any] | None = None,
         routable_group_ids_out: list[str] | None = None,
+        include_route_rbac: bool = False,
     ) -> tuple[GatewayHandoffPayload, dict[str, Any], set[str], list[dict[str, Any]]]:
         if mode not in ("routes", "gateway_repair", "ipp_config", "all"):
             raise GatewayValidationError(f"unsupported remediation mode: {mode!r}")
@@ -4839,6 +5009,7 @@ class GatewayOpsService:
                         namespace=doc_ns,
                         name=doc_name,
                         summary=f"Apply shared {doc_kind} {doc_name}" + (f" in {doc_ns}" if doc_ns else ""),
+                        content_hash=document_content_hash(doc),
                     )
                 )
 
@@ -4912,6 +5083,14 @@ class GatewayOpsService:
                             doc_name = str(meta["name"])
                             apply_docs.append(doc)
                             desired_keys.add((doc_kind.lower(), doc_ns, doc_name))
+                            # Member-scoped grants and rewrites are applied online by
+                            # the edit identity (_sync_permitted_member_namespaces), so
+                            # they are not administrator handoff work even though they
+                            # stay in the manifest set for stable hashing.
+                            if doc_kind in ("ReferenceGrant", "InferenceModelRewrite") and (
+                                doc_ns in effective_caps.permitted_member_namespaces
+                            ):
+                                continue
                             pending_ops.append(
                                 PendingOperationItem(
                                     id=f"apply-{doc_kind.lower()}-{doc_ns}-{doc_name}",
@@ -4920,6 +5099,7 @@ class GatewayOpsService:
                                     namespace=doc_ns,
                                     name=doc_name,
                                     summary=f"Apply {doc_kind} {doc_ns}/{doc_name} for {group.name}",
+                                    content_hash=document_content_hash(doc),
                                 )
                             )
                     epp_transport = "TLS" if epp_secure_serving(provider=gw_provider) else "plaintext"
@@ -5218,6 +5398,16 @@ class GatewayOpsService:
             routable_group_ids_out.extend(sorted_routable_group_ids)
 
         marker_name = f"lens-ms-handoff-{desired_hash[:16]}"
+        rbac_lines = (
+            await self._model_service_route_rbac_lines(
+                safe_cluster_id,
+                gw_ns,
+                caps=effective_caps,
+                warnings=warnings,
+            )
+            if include_route_rbac and mode in ("routes", "gateway_repair", "all")
+            else []
+        )
         script = self._build_handoff_script(
             cluster_id=safe_cluster_id,
             gw_ns=gw_ns,
@@ -5231,6 +5421,7 @@ class GatewayOpsService:
             ipp_release=ipp_release,
             gw_name=gw_name,
             gw_provider=gw_provider,
+            rbac_lines=rbac_lines,
         )
         raw_state = saved_state or {}
         verified_hash = raw_state.get("verifiedHash")
@@ -5569,6 +5760,7 @@ class GatewayOpsService:
             marker_namespace=marker_namespace or saved_state.get("markerNamespace"),
             saved_state=saved_state,
             caps=caps,
+            include_route_rbac=True,
         )
         return payload
 
@@ -5618,6 +5810,7 @@ class GatewayOpsService:
                 marker_namespace=effective_marker_ns,
                 saved_state=saved_state,
                 caps=caps,
+                include_route_rbac=True,
             )
             if self._is_non_mutating_preview(
                 mode=mode,
@@ -5893,6 +6086,14 @@ class GatewayOpsService:
                             except ValueError:
                                 pass
 
+            live_docs_ok = False
+            if caps.can_read_gateway_namespace:
+                live_docs_ok = await self._live_manifest_state_verified(
+                    cluster_id,
+                    gw_ns,
+                    payload.pending_operations,
+                )
+
             # 3. External HTTP Gateway route probe (SSRF-safe, zero port-forward)
             gateway_reachable: bool | None = None
             route_checks: list[dict[str, Any]] = []
@@ -6023,6 +6224,7 @@ class GatewayOpsService:
                 verified = (
                     marker_ok
                     or no_work_ok
+                    or (caps.can_read_gateway_namespace and not delete_items and live_docs_ok)
                     or (caps.can_read_gateway_namespace and k8s_routes_ok and bool(desired_route_names or delete_items))
                 ) and not has_blocking_http
 
@@ -6267,6 +6469,7 @@ class GatewayOpsService:
             caps=caps,
             extra_deletes=extra_deletes,
             excluding_group_ids=frozenset({group.id}),
+            include_route_rbac=True,
         )
         if payload.pending_operations:
             payload = await self._restore_synced_if_reverted(
@@ -6468,6 +6671,7 @@ class GatewayOpsService:
                 caps=caps,
                 extra_deletes=extra_deletes,
                 excluding_member_ids=frozenset({member.id}),
+                include_route_rbac=True,
             )
             if payload.pending_operations:
                 payload = await self._restore_synced_if_reverted(
@@ -6493,6 +6697,49 @@ class GatewayOpsService:
                 message=msg,
             )
             return payload
+
+    async def _gateway_authz_stale_for_cluster(
+        self,
+        cluster_id: str,
+        cluster: Any,
+        *,
+        namespace: str,
+        gateway_name: str,
+        provider: str,
+    ) -> bool:
+        """Whether a readable ext_authz policy targets a different Lens cluster.
+
+        A reused Lens namespace may still carry an earlier cluster record's
+        EnvoyFilter/SecurityPolicy. Publishing routes would make every request
+        fail with "no model service" because the authz path selects the other
+        record, so reconcile must surface gateway repair instead.
+        """
+        if provider == "gke":
+            return False
+        authz_host, _ = resolve_authz_endpoint(getattr(cluster, "gateway_authz_host", None))
+        if not authz_host:
+            return False
+        target = _AUTHZ_POLICY_RESOURCES.get(provider)
+        if target is None:
+            return False
+        group, resource = target
+        policy_name = f"{gateway_name}-authz"
+        try:
+            result = await self._kubectl(
+                cluster_id,
+                ["get", f"{resource}.{group}", policy_name, "-n", namespace, "-o", "json"],
+                timeout=20,
+            )
+        except (FileNotFoundError, TimeoutError, OSError):
+            return False
+        if getattr(result, "returncode", 1) != 0:
+            return False
+        try:
+            document = json.loads(getattr(result, "stdout", "") or "{}")
+        except (TypeError, ValueError):
+            return False
+        payload = document if isinstance(document, Mapping) else {}
+        return not authz_policy_matches_cluster(payload, provider, cluster_id)
 
     async def reconcile_cluster_gateway(
         self, cluster_id: str, *, actor: str | None = None, on_log: OnLog | None = None
@@ -6559,6 +6806,7 @@ class GatewayOpsService:
                     marker_namespace=saved_state.get("markerNamespace"),
                     saved_state=effective_saved_state,
                     caps=refreshed_caps,
+                    include_route_rbac=True,
                 )
             except GatewayValidationError as error:
                 return self._finish(operation, ok=False, message=str(error))
@@ -6583,6 +6831,22 @@ class GatewayOpsService:
                     "handoff": payload.api_payload(),
                     "desiredHash": payload.desired_hash,
                 },
+            )
+
+        authz_stale = await self._gateway_authz_stale_for_cluster(
+            cluster_id,
+            cluster,
+            namespace=namespace,
+            gateway_name=name,
+            provider=provider,
+        )
+        if authz_stale and not (caps.can_manage_gateway_infra and caps.can_reconcile_routes):
+            # Only an administrator can re-render the provider policy; never
+            # publish routes that route every request to another cluster's authz.
+            return await _handoff_locked(
+                "Orchestration administrator gateway repair required: "
+                "Gateway ext_authz targets another Lens cluster record",
+                mode="gateway_repair",
             )
 
         if caps.probe_conclusive and not caps.can_reconcile_routes:
@@ -7976,6 +8240,65 @@ class GatewayOpsService:
         )
         return res.gateway_ready, res.ipp_state, res.ipp_ready
 
+    async def _live_manifest_state_verified(
+        self,
+        cluster_id: str,
+        gateway_namespace: str,
+        pending_operations: Sequence[Any],
+    ) -> bool:
+        """Whether every pending operation matches its desired live manifest.
+
+        Only gateway-namespace applies are accepted. Each live object must carry
+        the rendered document's content-hash annotation; HTTPRoutes must also be
+        Accepted. Legacy objects without the annotation, stale hashes, any
+        member-namespace operation or any patch operation need an administrator.
+        """
+        resource_by_kind = {
+            "ConfigMap": "configmap",
+            "ReferenceGrant": "referencegrant",
+            "InferenceModelRewrite": "inferencemodelrewrite",
+        }
+        for item in pending_operations:
+            if str(getattr(item, "action", "") or "") != "apply":
+                return False
+            namespace = str(getattr(item, "namespace", "") or "") or gateway_namespace
+            if namespace != gateway_namespace:
+                return False
+            kind = str(getattr(item, "kind", "") or "")
+            name = str(getattr(item, "name", "") or "")
+            desired_hash = str(getattr(item, "content_hash", "") or "")
+            if not name or not desired_hash:
+                return False
+            resource = "httproute" if kind == "HTTPRoute" else resource_by_kind.get(kind)
+            if resource is None:
+                return False
+            try:
+                result = await self._kubectl(
+                    cluster_id,
+                    ["get", resource, name, "-n", namespace, "-o", "json"],
+                    timeout=15,
+                )
+            except (FileNotFoundError, TimeoutError, OSError):
+                return False
+            if result.returncode != 0:
+                if _is_unauthenticated_error(result):
+                    self._record_auth_error(cluster_id, result)
+                return False
+            try:
+                payload = json.loads(result.stdout or "{}")
+            except (TypeError, ValueError):
+                return False
+            if not isinstance(payload, Mapping):
+                return False
+            annotations = (payload.get("metadata") or {}).get("annotations") or {}
+            if not isinstance(annotations, Mapping):
+                return False
+            if str(annotations.get(CONTENT_HASH_ANNOTATION) or "") != desired_hash:
+                return False
+            if kind == "HTTPRoute" and await self._route_state(cluster_id, namespace, name) != "ready":
+                return False
+        return True
+
     async def _handoff_summary_for_status(
         self,
         cluster_id: str,
@@ -8079,7 +8402,7 @@ class GatewayOpsService:
                         }
                 superset_context: dict[str, Any] = {}
                 routable_group_ids: list[str] = []
-                payload, state_dict, desired_route_names, _ = await self._build_remediation_plan(
+                payload, state_dict, desired_route_names, delete_items = await self._build_remediation_plan(
                     cluster_id,
                     cluster,
                     mode=mode,
@@ -8096,6 +8419,63 @@ class GatewayOpsService:
                     superset_context_out=superset_context,
                     routable_group_ids_out=routable_group_ids,
                 )
+                other_pending_modes = [key for key in self._extract_mode_snapshots(saved_state) if key != "routes"]
+                if (
+                    payload.reconcile_status == "admin_handoff_required"
+                    and mode == "routes"
+                    and not delete_items
+                    and caps.can_read_gateway_namespace
+                    and not other_pending_modes
+                ):
+                    # Lens may have applied the routes with the edit identity
+                    # without writing an administrator handoff marker. Reflect
+                    # the live manifests rather than requiring that marker.
+                    gw_ns = gateway_namespace_for(cluster_id, getattr(cluster, "gateway_namespace", None))
+                    provider = getattr(cluster, "gateway_provider", None) or DEFAULT_PROVIDER
+                    live_manifests = await self._live_manifest_state_verified(
+                        cluster_id,
+                        gw_ns,
+                        payload.pending_operations,
+                    )
+                    if live_manifests and not await self._gateway_authz_stale_for_cluster(
+                        cluster_id,
+                        cluster,
+                        namespace=gw_ns,
+                        gateway_name=getattr(cluster, "gateway_name", None) or DEFAULT_GATEWAY_NAME,
+                        provider=provider,
+                    ):
+                        promoted = False
+                        async with _cluster_gateway_lock(cluster_id):
+                            _latest_op, latest_state = self._load_handoff_locked(cluster_id)
+                            latest_modes = [
+                                key for key in self._extract_mode_snapshots(latest_state) if key != "routes"
+                            ]
+                            if (
+                                latest_state.get("reconcileStatus") == "admin_handoff_required"
+                                and latest_state.get("desiredHash") == saved_state.get("desiredHash")
+                                and (latest_state.get("mode") or "routes") == "routes"
+                                and not latest_modes
+                            ):
+                                synced_state: dict[str, Any] = {
+                                    **latest_state,
+                                    "reconcileStatus": "synced",
+                                    "mode": "routes",
+                                    "desiredHash": payload.desired_hash,
+                                    "verifiedHash": payload.desired_hash,
+                                    "pendingMarkerNames": [],
+                                    "updatedAt": utcnow().isoformat(),
+                                }
+                                remaining = self._extract_mode_snapshots(synced_state)
+                                remaining.pop("routes", None)
+                                synced_state["modeSnapshots"] = remaining
+                                self._save_handoff_locked(
+                                    cluster_id,
+                                    synced_state,
+                                    message="live model routes verified; cluster is synced",
+                                )
+                                promoted = True
+                        if promoted:
+                            return ("synced", 0, payload.desired_hash, payload.marker_namespace, None)
                 if (
                     saved_op is not None
                     and not caps.auth_error

@@ -7,15 +7,20 @@ import yaml
 
 from llm_d_lens.model_service.gateway_providers import (
     BASE_MODEL_HEADER,
+    CONTENT_HASH_ANNOTATION,
     DEFAULT_PROVIDER,
     PROVIDER_SPECS,
     PoolBinding,
+    authz_policy_matches_cluster,
     available_providers,
     default_pool_name,
+    document_content_hash,
     provider_spec,
     render_inference_gateway,
+    render_model_rewrites,
     render_model_route,
     resource_name,
+    stamp_document_content_hash,
 )
 
 
@@ -62,6 +67,64 @@ def test_render_model_route_uses_dns_safe_names_for_model_ids():
     assert grant["metadata"]["name"] == "qwen-qwen3-0-6b-pool-grant"
     config_map = next(doc for doc in docs if doc["kind"] == "ConfigMap")
     assert config_map["metadata"]["name"] == "qwen-qwen3-0-6b-model-map"
+
+
+def test_rendered_route_documents_carry_a_stable_content_hash():
+    route_yaml = render_model_route(
+        namespace="lens-gateway",
+        model_name="qwen",
+        base_model="qwen",
+        pools=[PoolBinding("pool", 8000)],
+        gateway_name="lens-inference-gateway",
+        gateway_namespace="lens-gateway",
+    )
+    for doc in _docs(route_yaml):
+        assert doc["metadata"]["annotations"][CONTENT_HASH_ANNOTATION] == document_content_hash(doc)
+
+    rewrite_yaml = render_model_rewrites(
+        namespace="lens-gateway",
+        model_service_id="svc-1",
+        model_name="qwen",
+        public_model="public-qwen",
+        served_model="Qwen/Qwen3-0.6B",
+        pools=[PoolBinding("pool", 8000)],
+        cluster_id="cluster-a",
+    )
+    for doc in _docs(rewrite_yaml):
+        assert doc["metadata"]["annotations"][CONTENT_HASH_ANNOTATION] == document_content_hash(doc)
+
+    document = {
+        "apiVersion": "v1",
+        "kind": "ConfigMap",
+        "metadata": {"name": "x", "annotations": {"other": "kept"}},
+        "data": {"a": "b"},
+    }
+    original_hash = document_content_hash(document)
+    stamped = stamp_document_content_hash(document)
+    assert stamped["metadata"]["annotations"][CONTENT_HASH_ANNOTATION] == original_hash
+    # Re-hashing the stamped document yields the same value: the annotation is
+    # excluded from its own hash and canonical JSON is stable.
+    assert document_content_hash(stamped) == original_hash
+    assert stamped["metadata"]["annotations"]["other"] == "kept"
+
+
+def test_authz_policy_matches_cluster_requires_every_authorize_path():
+    def policy(path: str | None) -> dict:
+        http_service = {} if path is None else {"path_prefix": path}
+        return {"spec": {"configPatches": [{"patch": {"value": {"typed_config": {"http_service": http_service}}}}]}}
+
+    assert authz_policy_matches_cluster(
+        policy("/api/v1/internal/model-gateway/authorize/cluster/cluster-c"),
+        "istio",
+        "cluster-c",
+    )
+    assert not authz_policy_matches_cluster(
+        policy("/api/v1/internal/model-gateway/authorize/cluster/cluster-a"),
+        "istio",
+        "cluster-c",
+    )
+    assert not authz_policy_matches_cluster({"spec": {"configPatches": []}}, "istio", "cluster-c")
+    assert not authz_policy_matches_cluster(policy(None), "istio", "cluster-c")
 
 
 def test_render_inference_gateway_wires_envoy_proxy_for_service_type():

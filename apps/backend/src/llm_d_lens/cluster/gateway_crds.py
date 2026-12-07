@@ -17,7 +17,12 @@ import json
 import logging
 from typing import Any
 
-from llm_d_lens.infrastructure.kubernetes import kubeconfig_environment, scoped_runner
+from llm_d_lens.infrastructure.kubernetes import (
+    command_result_is_forbidden,
+    crd_api_served,
+    kubeconfig_environment,
+    scoped_runner,
+)
 from llm_d_lens.infrastructure.process import invalidate_kubectl_discovery_cache
 from llm_d_lens.versions import stack
 
@@ -190,6 +195,25 @@ async def gateway_crds_status(cluster_id: str) -> dict[str, str]:
         key: "ready" if all(any(name.endswith(crd) for name in names) for crd in required) else "missing"
         for key, required in REQUIRED_CRDS.items()
     }
+    if result.returncode != 0 and command_result_is_forbidden(result):
+        # A denied cluster-scoped CRD list must not report bundles as missing.
+        # Discovery can answer for an authenticated identity; otherwise keep
+        # "unknown" rather than claiming absence.
+        for key, required in REQUIRED_CRDS.items():
+            outcomes = [await crd_api_served(runner, crd) for crd in required]
+            if all(outcome is True for outcome in outcomes):
+                status[key] = "ready"
+            elif any(outcome is False for outcome in outcomes):
+                status[key] = "missing"
+            else:
+                status[key] = "unknown"
+        if await _router_api_served(runner):
+            status["llm_d_router"] = "ready"
+        elif status["llm_d_router"] != "unknown":
+            status["llm_d_router"] = "missing"
+        return status
+    # Object presence is not enough for the router contract: uncached discovery
+    # must also serve the InferenceModelRewrite resource.
     if status["llm_d_router"] == "ready" and not await _router_api_served(runner):
         status["llm_d_router"] = "missing"
     return status

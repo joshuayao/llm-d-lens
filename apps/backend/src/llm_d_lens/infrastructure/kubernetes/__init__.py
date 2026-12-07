@@ -117,6 +117,28 @@ def command_result_is_forbidden(result: CommandResult) -> bool:
     )
 
 
+async def crd_api_served(run: Any, crd_name: str) -> bool | None:
+    """Whether API discovery serves one CRD's resource.
+
+    ``run`` may be a ``CommandRunner``-like object or an async kubectl callable.
+    Returns ``None`` when discovery cannot answer (forbidden/unreachable) so a
+    caller can report "unknown" instead of "missing" for an unreadable
+    cluster-scoped CRD.
+    """
+    group = crd_name.partition(".")[2].strip()
+    if not group:
+        return None
+    runner = getattr(run, "run", run)
+    try:
+        result = await runner(["kubectl", "api-resources", "--api-group", group, "-o", "name"])
+    except (FileNotFoundError, TimeoutError, OSError):
+        return None
+    if getattr(result, "returncode", 1) != 0:
+        return None
+    names = str(getattr(result, "stdout", "") or "").split()
+    return crd_name in names
+
+
 def command_output_is_unauthorized(text: str | None) -> bool:
     lowered = str(text or "").lower()
     return any(token in lowered for token in _UNAUTHORIZED_OUTPUT_TOKENS)

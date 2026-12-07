@@ -2548,6 +2548,24 @@ test('a reused existing monitoring stack needs no Prometheus URL', () => {
     assert.match(monitoringValidationError({ ...state, prometheusUrl: 'ftp://prom.example.com' }), /http/);
 });
 
+test('reuse defaults with monitoring in another namespace advance every step without a Prometheus URL', () => {
+    const fields = applyReuseDefaults({ lensNamespace: 'lens-system-josh-1' }, REUSE_INSPECTION);
+    const state = {
+        ...FULL_STATE,
+        ...fields,
+        name: 'Reused cluster',
+        proxyMode: 'auto',
+        prometheusUrl: '',
+        permissionsSufficient: true,
+        permissionsFresh: true,
+    };
+
+    for (const stepId of WIZARD_STEP_IDS.filter((step) => step !== 'execute')) {
+        assert.equal(wizardStepCanAdvance(stepId, state), true, stepId);
+    }
+    assert.equal(planConfigFromWizardState(state).monitoring.prometheusUrl, null);
+});
+
 test('a fully reusable ready plan enables Execute and has no operation rows', () => {
     assert.equal(canExecuteOperationRun({ reportStatus: 'ready', adminVerified: false, hasToken: false }), true);
     const report = {

@@ -4270,6 +4270,7 @@ exit 0
     assert 'op.op.one.state: "done"' in failed_marker
     assert 'op.op.two.state: "done"' in failed_marker
     assert 'op.op.three.state: "failed"' in failed_marker
+    assert f'op.op.one.clusterId: "{CLUSTER_ID}"' in failed_marker
     assert "op.op.four.state" not in failed_marker
 
     env["FAIL_ON"] = ""
@@ -4280,6 +4281,7 @@ exit 0
     assert 'op.op.one.state: "done"' in completed_marker
     assert 'op.op.two.state: "done"' in completed_marker
     assert 'op.op.three.state: "done"' in completed_marker
+    assert f'op.op.three.clusterId: "{CLUSTER_ID}"' in completed_marker
 
 
 def test_admin_script_merges_the_shared_verification_record(tmp_path):

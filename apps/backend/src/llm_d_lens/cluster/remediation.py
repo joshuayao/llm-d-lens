@@ -1718,6 +1718,7 @@ def _marker_lines(
         "      safe=\"$(printf '%s' \"$ckey\" | sed -E 's/[^A-Za-z0-9_.-]+/-/g')\"",
         '      lens_marker_line "component.$safe.key" "$ckey"',
         '      lens_marker_line "component.$safe.state" "$cstate"',
+        '      lens_marker_line "component.$safe.clusterId" "$CLUSTER_ID"',
         '      [[ -n "$cns" ]] && lens_marker_line "component.$safe.namespace" "$cns"',
         '      [[ -n "$cversion" ]] && lens_marker_line "component.$safe.version" "$cversion"',
         '      [[ -n "$crequired" ]] && lens_marker_line "component.$safe.requiredVersion" "$crequired"',
@@ -1760,6 +1761,7 @@ def _marker_lines(
         '      [[ -n "$op_id" ]] || continue',
         '      lens_marker_line "op.$op_id.state" "$op_state"',
         '      lens_marker_line "op.$op_id.at" "$op_at"',
+        '      lens_marker_line "op.$op_id.clusterId" "$CLUSTER_ID"',
         '      [[ -n "$op_detail" ]] && lens_marker_line "op.$op_id.detail" "$op_detail"',
         '    done < "$OP_STATE_FILE"',
         "  fi",
@@ -2134,7 +2136,7 @@ def render_admin_operations_script(
     detection_specs = component_specs(plan, cluster_id=cluster_id)
     detection_keys = {spec.key for spec in detection_specs}
     detection_required = {spec.key: spec.required_version or "" for spec in detection_specs}
-    lines.extend(render_admin_detection_lines(detection_specs))
+    lines.extend(render_admin_detection_lines(detection_specs, cluster_id=cluster_id))
     uses_helm = False
     uses_istioctl = False
     body_lines: list[str] = []
@@ -2958,6 +2960,7 @@ write_marker failed || true' ERR""",
         '      [[ -n "$op_id" ]] || continue',
         '      lens_marker_line "op.$op_id.state" "$op_state"',
         '      lens_marker_line "op.$op_id.at" "$op_at"',
+        '      lens_marker_line "op.$op_id.clusterId" "$CLUSTER_ID"',
         '      [[ -n "$op_detail" ]] && lens_marker_line "op.$op_id.detail" "$op_detail"',
         '    done < "$OP_STATE_FILE"',
         "  fi",

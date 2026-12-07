@@ -6544,6 +6544,11 @@ def test_record_satisfied_monitor_operation_clears_permission_check_and_complete
     monkeypatch.setattr(cluster_router, "_fresh_component_detections", fake_detections)
     monkeypatch.setattr(execution, "execute_lens_operation", fake_lens)
 
+    async def allowed(*_args, **_kwargs):
+        return True
+
+    monkeypatch.setattr(cluster_router, "check_namespace_operator_permissions", allowed)
+
     with TestClient(app) as client:
         stored = _store_plan(
             client,
@@ -6560,7 +6565,11 @@ def test_record_satisfied_monitor_operation_clears_permission_check_and_complete
         assert monitor_id in {operation.id for operation in operations}
         ClusterDao().mutate_component_detections(
             cluster.id,
-            lambda current: {**current, "recordOperationStates": {monitor_id: "done"}},
+            lambda current: {
+                **current,
+                "recordClusterId": cluster.id,
+                "recordOperationStates": {monitor_id: "done"},
+            },
         )
 
         async def fake_evaluate(_cluster_id, evaluated, **_kwargs):

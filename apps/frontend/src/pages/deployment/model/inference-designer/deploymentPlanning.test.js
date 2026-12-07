@@ -197,6 +197,29 @@ test('a restricted overview resolves cluster profiles after the telemetry fallba
     assert.deepEqual(blueprintClusterProfiles(overview, [profile]), [profile]);
 });
 
+test('a node-restricted overview resolves an intel-xpu profile from the telemetry fallback', async () => {
+    const intelXpu = { id: 'intel-xpu', display_name: 'Intel XPU' };
+    const telemetryOff = {
+        kubernetes: {
+            hardware: { accelerators: [] }, nodes: [], restrictedResources: ['nodes'],
+            telemetrySource: 'unavailable', prometheusReachable: false,
+        },
+    };
+    const telemetryOn = {
+        kubernetes: {
+            hardware: { accelerators: [{ id: 'intel-xpu', gpuCount: 8 }] }, nodes: [],
+            restrictedResources: ['nodes'], telemetrySource: 'prometheus', prometheusReachable: true,
+        },
+    };
+    resetRestrictedClusterCache();
+    const loadOverview = async (_clusterId, options = {}) => (options.includeTelemetry ? telemetryOn : telemetryOff);
+
+    assert.deepEqual(blueprintClusterProfiles(telemetryOff, [intelXpu]), []);
+    const overview = await loadClusterOverviewWithHardware('cluster-xpu', { loadOverview });
+    assert.deepEqual(blueprintClusterProfiles(overview, [intelXpu]), [intelXpu]);
+    assert.equal(overview.kubernetes.telemetrySource, 'prometheus');
+});
+
 test('a restricted overview without monitoring explains the missing accelerator detection', () => {
     assert.match(acceleratorProfileError(restrictedOverview), /cannot list nodes and Prometheus is unreachable/);
 });

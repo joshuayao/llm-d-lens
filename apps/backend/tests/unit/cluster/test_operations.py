@@ -3014,6 +3014,12 @@ def test_lens_operator_role_adds_namespace_scoped_detection_reads():
         assert (group, resource, "get") in rules
         assert (group, resource, "list") in rules
     assert not any(resource == "secrets" and verb == "list" for _group, resource, verb in rules)
+    # The shared Gateway's model-service route/model-map writes are part of the
+    # Lens namespace Role because the edit identity publishes them.
+    for verb in ("get", "list", "create", "update", "patch", "delete"):
+        assert ("gateway.networking.k8s.io", "httproutes", verb) in rules
+    for verb in ("get", "list", "create", "update", "patch", "delete"):
+        assert ("", "configmaps", verb) in rules
 
 
 def test_gateway_crds_title_explains_it_is_independent_of_stack_crds():

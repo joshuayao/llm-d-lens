@@ -3074,9 +3074,21 @@ def test_non_admin_storage_rbac_remediation_verify_handoff_and_cluster_admin_zer
     )
     storage_ns = f"lens-system-{cluster.id}"
 
+    from llm_d_lens.deploy import namespace_pool
+
+    async def _skip_pool_refresh(*_args, **_kwargs):
+        return None
+
+    async def _empty_pool_status(*_args, **_kwargs):
+        return {}
+
+    monkeypatch.setattr(namespace_pool, "refresh_pool", _skip_pool_refresh)
+    monkeypatch.setattr(namespace_pool, "pool_status", _empty_pool_status)
+
     async def lens_rbac(_cluster_id, namespace, _checks, **_kwargs):
-        # The edit identity can read its own namespace but not the lens one.
-        return namespace == "team-inference"
+        # The edit identity can read its own namespace but not the lens one;
+        # a cluster-admin identity passes every namespace check.
+        return dyn_runner.cluster_admin or namespace == "team-inference"
 
     monkeypatch.setattr(cluster_router, "check_namespace_operator_permissions", lens_rbac)
 
@@ -3953,6 +3965,67 @@ def test_admin_handoff_verify_accepts_pool_only_administrator_work(monkeypatch):
         assert body["token"]
         assert body["adminOperations"] == ["namespace-pool.admin"]
         assert execution.operations(cluster.id) == {"namespace-pool.admin": "admin_done"}
+
+
+@pytest.mark.asyncio
+async def test_lens_namespace_rbac_skips_revalidation_for_detection_only_reads(monkeypatch):
+    from types import SimpleNamespace
+
+    plan = SimpleNamespace(
+        lens_namespace="lens-system-a",
+        gateway=SimpleNamespace(namespace="other-gateway-ns"),
+    )
+    report = OperationReport(
+        plan_hash="hash",
+        plan_version=1,
+        status="ready",
+        sufficient=True,
+        checked_at=datetime(2026, 1, 1, tzinfo=UTC),
+        user_operations=[],
+        admin_operations=[],
+        lens_operations=[],
+        blocked_operations=[],
+        missing=[],
+    )
+
+    async def unexpected(*_args, **_kwargs):
+        raise AssertionError("detection-only reads must not trigger a namespace revalidation")
+
+    monkeypatch.setattr(cluster_router, "check_namespace_operator_permissions", unexpected)
+    updated = await cluster_router._reclassify_lens_namespace_rbac(
+        report,
+        cluster=SimpleNamespace(id="cluster-a"),
+        state=SimpleNamespace(plan=plan),
+        operations=[],
+    )
+
+    assert updated is report
+
+
+def test_permission_check_revalidates_route_writes_when_reusing_a_lens_namespace(monkeypatch):
+    cluster = _cluster("lens-rbac-reuse-routes")
+    with TestClient(app) as client:
+        stored = _store_plan(client, cluster)
+        _mock_operation_report(monkeypatch, _operation_report(stored, status="ready", admin_ids=()))
+
+        async def allow_except_route_writes(_cluster_id, _namespace, checks, **_kwargs):
+            return not any(
+                check.resource == "httproutes" and check.verb in {"create", "update", "patch", "delete"}
+                for check in checks
+            )
+
+        async def missing(**_kwargs):
+            return [{"reason": "route writes denied"}]
+
+        monkeypatch.setattr(cluster_router, "check_namespace_operator_permissions", allow_except_route_writes)
+        monkeypatch.setattr(cluster_router, "namespace_operator_missing_permissions", missing)
+
+        response = client.post(f"/api/cluster/clusters/{cluster.id}/permission-check")
+
+        assert response.status_code == 200, response.text
+        body = response.json()
+        assert body["status"] == "admin_required"
+        assert [entry["id"] for entry in body["adminOperations"]] == [cluster_router.LENS_NAMESPACE_RBAC_OPERATION_ID]
 
 
 def test_permission_remediation_omits_lens_operator_rbac_when_already_allowed(monkeypatch):

@@ -131,6 +131,167 @@ async def test_lws_status_reports_missing_crd(monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_lws_status_uses_discovery_when_the_crd_read_is_forbidden(monkeypatch):
+    commands = []
+
+    async def fake_run_kubectl(argv, **kwargs):
+        commands.append(argv)
+        if list(argv[:2]) == ["get", "crd"]:
+            return CommandResult(
+                argv=tuple(argv),
+                returncode=1,
+                stdout="",
+                stderr="Error from server (Forbidden): customresourcedefinitions is forbidden",
+            )
+        if list(argv[:2]) == ["api-resources", "--api-group"]:
+            return CommandResult(
+                argv=tuple(argv),
+                returncode=0,
+                stdout="disaggregatedsets.disaggregatedset.x-k8s.io\n",
+                stderr="",
+            )
+        return CommandResult(
+            argv=tuple(argv),
+            returncode=0,
+            stdout='{"status": {"availableReplicas": 1}}',
+            stderr="",
+        )
+
+    monkeypatch.setattr(service, "run_kubectl", fake_run_kubectl)
+    status = await service.lws_status("cluster-a")
+
+    assert status["ready"] is True
+    assert status["crd"] == "ready"
+    assert ["api-resources", "--api-group", "disaggregatedset.x-k8s.io", "-o", "name"] in commands
+
+
+@pytest.mark.asyncio
+async def test_lws_status_reports_unknown_when_crd_and_discovery_are_forbidden(monkeypatch):
+    async def fake_run_kubectl(argv, **kwargs):
+        if list(argv[:2]) == ["get", "crd"]:
+            return CommandResult(
+                argv=tuple(argv),
+                returncode=1,
+                stdout="",
+                stderr="Error from server (Forbidden): customresourcedefinitions is forbidden",
+            )
+        if list(argv[:2]) == ["api-resources", "--api-group"]:
+            return CommandResult(
+                argv=tuple(argv),
+                returncode=1,
+                stdout="",
+                stderr="Error from server (Forbidden)",
+            )
+        return CommandResult(
+            argv=tuple(argv),
+            returncode=0,
+            stdout='{"status": {"availableReplicas": 1}}',
+            stderr="",
+        )
+
+    monkeypatch.setattr(service, "run_kubectl", fake_run_kubectl)
+    status = await service.lws_status("cluster-a")
+
+    assert status["ready"] is False
+    assert status["crd"] == "unknown"
+    assert "could not be verified" in status["message"]
+
+
+@pytest.mark.asyncio
+async def test_lws_status_uses_recorded_controller_evidence_when_deployment_is_forbidden(monkeypatch):
+    from llm_d_lens.db.dao.cluster import ClusterDao
+
+    monkeypatch.setattr(
+        ClusterDao,
+        "get_component_detections",
+        lambda self, _cid: {"authoritative": {"lws": {"state": "skipped-existing", "namespace": "lws-system"}}},
+    )
+
+    async def fake_run_kubectl(argv, **kwargs):
+        if list(argv[:2]) == ["get", "crd"]:
+            return CommandResult(argv=tuple(argv), returncode=0, stdout="ok", stderr="")
+        if list(argv[:2]) == ["get", "deployment"]:
+            return CommandResult(
+                argv=tuple(argv),
+                returncode=1,
+                stdout="",
+                stderr="Error from server (Forbidden): deployments is forbidden",
+            )
+        return CommandResult(argv=tuple(argv), returncode=1, stdout="", stderr="unexpected")
+
+    monkeypatch.setattr(service, "run_kubectl", fake_run_kubectl)
+    status = await service.lws_status("cluster-a")
+
+    assert status["ready"] is True
+    assert status["crd"] == "ready"
+    assert status["controller"] == "ready"
+    assert status["message"] == ""
+
+
+@pytest.mark.asyncio
+async def test_lws_status_reports_unknown_controller_when_nothing_proves_it(monkeypatch):
+    from llm_d_lens.db.dao.cluster import ClusterDao
+
+    monkeypatch.setattr(ClusterDao, "get_component_detections", lambda self, _cid: {})
+
+    async def fake_run_kubectl(argv, **kwargs):
+        if list(argv[:2]) == ["get", "crd"]:
+            return CommandResult(argv=tuple(argv), returncode=0, stdout="ok", stderr="")
+        if list(argv[:2]) == ["get", "deployment"]:
+            return CommandResult(
+                argv=tuple(argv),
+                returncode=1,
+                stdout="",
+                stderr="Error from server (Forbidden): deployments is forbidden",
+            )
+        return CommandResult(argv=tuple(argv), returncode=1, stdout="", stderr="unexpected")
+
+    monkeypatch.setattr(service, "run_kubectl", fake_run_kubectl)
+    status = await service.lws_status("cluster-a")
+
+    assert status["ready"] is False
+    assert status["controller"] == "unknown"
+    assert "controller could not be verified" in status["message"]
+
+
+def test_cleanup_marker_namespace_deletion_covers_invisible_namespace_ops():
+    namespace_op = SimpleNamespace(id="gateway.namespace", kind="namespace", name="lens-e2e-r1")
+    dashboard_op = SimpleNamespace(
+        id="monitoring.dashboards",
+        kind="configmap-selector",
+        namespace="lens-e2e-r1",
+    )
+    other_namespace_op = SimpleNamespace(id="monitoring.rbac", kind="role", namespace="other")
+    inventory = SimpleNamespace(all_required_ops=(namespace_op,), expected_digest="digest")
+    marker = {
+        "status": "partial",
+        "cleanupDigest": "digest",
+        "operations": ["gateway.namespace"],
+    }
+
+    assert service._marker_proves_namespace_scope(marker, inventory=inventory, invisible_ops=[dashboard_op])
+    assert not service._marker_proves_namespace_scope(marker, inventory=inventory, invisible_ops=[other_namespace_op])
+    assert not service._marker_proves_namespace_scope(
+        {**marker, "cleanupDigest": "other"}, inventory=inventory, invisible_ops=[dashboard_op]
+    )
+    # An explicitly completed visible operation is accepted even outside the
+    # deleted namespace.
+    assert service._marker_proves_namespace_scope(
+        {**marker, "operations": [*marker["operations"], dashboard_op.id]},
+        inventory=inventory,
+        invisible_ops=[dashboard_op],
+    )
+    # An empty namespace name in the marker never covers anything.
+    empty_name_op = SimpleNamespace(id="gateway.namespace", kind="namespace", name="")
+    empty_ns_invisible = SimpleNamespace(id="monitoring.dashboards", kind="configmap-selector", namespace="")
+    assert not service._marker_proves_namespace_scope(
+        marker,
+        inventory=SimpleNamespace(all_required_ops=(empty_name_op,), expected_digest="digest"),
+        invisible_ops=[empty_ns_invisible],
+    )
+
+
+@pytest.mark.asyncio
 async def test_delete_cluster_rejects_when_storage_volumes_registered(monkeypatch):
     """A cluster must not be deletable while it still has Storage volumes
     registered against it -- reproduced live: deleting a cluster first, then
