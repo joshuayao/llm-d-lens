@@ -290,7 +290,25 @@ async def test_delete_entry_404_when_missing(service):
 
 @pytest.mark.asyncio
 async def test_delete_entry_schedules_background_deletion(service, monkeypatch):
-    entry = _entry(status=ModelCacheEntryStatus.READY)
+    from llm_d_lens.model_cache import service as service_module
+    from llm_d_lens.model_cache.contracts import ModelCacheOrigin
+    from llm_d_lens.storage.contracts import NfsSpec, StorageVolume, StorageVolumeKind
+
+    volume = StorageVolume(
+        clusterId="cluster-1",
+        name="cache",
+        kind=StorageVolumeKind.NFS,
+        capacity="100Gi",
+        readOnly=False,
+        nfs=NfsSpec(server="nfs.example", path="/exports/models"),
+    )
+    monkeypatch.setattr(service_module, "get_or_none_volume", lambda _volume_id: volume)
+    entry = _entry(
+        status=ModelCacheEntryStatus.READY,
+        nodeProgress=[NodeDownloadStatus(node="*", status="ready")],
+        origin=ModelCacheOrigin.DOWNLOADED,
+        storageVolumeId=volume.id,
+    )
     service._store.create(entry)
 
     deleted = asyncio.Event()

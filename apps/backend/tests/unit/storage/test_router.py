@@ -329,7 +329,11 @@ async def test_delete_volume_returns_202_and_marks_deleting_on_success(service, 
     volume = _volume()
     service._store.create(volume)
     monkeypatch.setattr(storage_service, "list_execution_refs", lambda volume_id: [])
-    monkeypatch.setattr(storage_router, "list_model_cache_refs", lambda volume_id: [])
+    monkeypatch.setattr(
+        storage_router,
+        "model_cache_cleanup_preview",
+        lambda _vid: {"entryCount": 0, "ownedPaths": []},
+    )
     finished = asyncio.Event()
 
     async def fake_finish_delete(volume_id, *, keep_model_files, keep_kubernetes_objects=False):
@@ -910,7 +914,11 @@ async def test_preflight_and_verify_delete_handoff_routes(service, monkeypatch):
     service._store.create(volume)
 
     monkeypatch.setattr(storage_router, "list_execution_refs", lambda _vid: [])
-    monkeypatch.setattr(storage_router, "list_model_cache_refs", lambda _vid: ["mc-1"])
+    monkeypatch.setattr(
+        storage_router,
+        "model_cache_cleanup_preview",
+        lambda _vid: {"entryCount": 1, "ownedPaths": ["hub/models--org--owned"]},
+    )
 
     async def deny_delete(cluster_id, vol, *, keep_model_files, keep_kubernetes_objects=False):
         assert keep_model_files is False
@@ -933,6 +941,7 @@ async def test_preflight_and_verify_delete_handoff_routes(service, monkeypatch):
     )
     assert preflight["allowed"] is False
     assert preflight["modelCacheCount"] == 1
+    assert preflight["modelCacheOwnedPaths"] == ["hub/models--org--owned"]
     assert preflight["scriptFilename"] == "lens-storage-cleanup-storage-del1.sh"
     assert "Orchestration administrator" in preflight["instructions"]
 
@@ -1523,7 +1532,11 @@ async def test_preflight_delete_pv_only_vs_managed_namespace_cleanup_and_scan_40
     )
     service._store.create(volume)
     monkeypatch.setattr(storage_router, "list_execution_refs", lambda _vid: [])
-    monkeypatch.setattr(storage_router, "list_model_cache_refs", lambda _vid: ["mc-1"])
+    monkeypatch.setattr(
+        storage_router,
+        "model_cache_cleanup_preview",
+        lambda _vid: {"entryCount": 1, "ownedPaths": []},
+    )
     monkeypatch.setattr(storage_service, "list_model_cache_refs", lambda _vid: ["mc-1"])
 
     async def pv_only_delete_perms(_cid, _vol, *, keep_model_files, keep_kubernetes_objects=False):
@@ -1658,7 +1671,11 @@ async def test_preflight_delete_keeping_objects_needs_no_script(service, monkeyp
     volume = _volume()
     service._store.create(volume)
     monkeypatch.setattr(storage_router, "list_execution_refs", lambda volume_id: [])
-    monkeypatch.setattr(storage_router, "list_model_cache_refs", lambda volume_id: [])
+    monkeypatch.setattr(
+        storage_router,
+        "model_cache_cleanup_preview",
+        lambda _vid: {"entryCount": 0, "ownedPaths": []},
+    )
     captured: dict = {}
 
     async def fake_check(cluster_id, vol, *, keep_model_files, keep_kubernetes_objects=False, store=None):

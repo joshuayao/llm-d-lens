@@ -8,6 +8,8 @@ flow and the Storage-module delete guard this module exposes
 from __future__ import annotations
 
 import asyncio
+import os
+from typing import Any
 
 from llm_d_lens.model_cache import jobs
 from llm_d_lens.model_cache.contracts import (
@@ -15,6 +17,7 @@ from llm_d_lens.model_cache.contracts import (
     ModelCacheCreateRequest,
     ModelCacheEntry,
     ModelCacheEntryStatus,
+    ModelCacheOrigin,
     ModelSource,
     ModelSourceKind,
     NodeDownloadStatus,
@@ -155,6 +158,9 @@ async def _refresh(entry: ModelCacheEntry, *, store: ModelCacheStore) -> ModelCa
     expected_db_statuses = {before.status, poll_status}
     action = "delete" if poll_status == ModelCacheEntryStatus.DELETING else "download"
     if poll_status == ModelCacheEntryStatus.DELETING:
+        if not _files_owned(entry, volume, entries_for_volume=store.list_for_volume):
+            store.delete(entry.id)
+            return None
         try:
             entry = await jobs.ensure_delete_started(entry, volume=volume)
         except ModelCacheJobError as error:
@@ -197,6 +203,129 @@ def get_or_none_volume(volume_id: str) -> StorageVolume | None:
     from llm_d_lens.storage.service import default_service
 
     return default_service().get(volume_id)
+
+
+_DELETABLE_NODE_STATUSES = frozenset({"ready", "downloading"})
+
+
+def _physical_cluster_identity(cluster_id: str | None, cache: dict[str, str | None] | None = None) -> str | None:
+    """API-server identity shared by cluster records; ``None`` when it cannot be proven."""
+    if not cluster_id:
+        return None
+    if cache is not None and cluster_id in cache:
+        return cache[cluster_id]
+    identity: str | None = None
+    try:
+        from llm_d_lens.cluster import registry
+
+        cluster = registry.get_cluster(cluster_id)
+        if cluster is not None:
+            identity = registry.kubeconfig_server_identity(registry.read_kubeconfig(cluster_id))
+    except Exception:  # noqa: BLE001 - unknown identity must block shared-source deletion
+        identity = None
+    if cache is not None:
+        cache[cluster_id] = identity
+    return identity
+
+
+def _volume_source_identity(
+    volume: StorageVolume | None,
+    *,
+    cluster_identities: dict[str, str | None] | None = None,
+) -> tuple[str, ...] | None:
+    """Stable identity of the physical directory a volume exposes."""
+    if volume is None:
+        return None
+    if volume.kind == StorageVolumeKind.LOCAL_DISK and volume.local_disk is not None:
+        return (
+            "local-disk",
+            _physical_cluster_identity(volume.cluster_id, cluster_identities),
+            os.path.normpath(volume.local_disk.host_path),
+        )
+    if volume.kind == StorageVolumeKind.NFS and volume.nfs is not None:
+        return (
+            "nfs",
+            volume.nfs.server.strip().lower(),
+            os.path.normpath(volume.nfs.path),
+        )
+    if volume.kind == StorageVolumeKind.DYNAMIC_PVC:
+        # Dedicated claim: no other volume can expose the same directory.
+        return ("dynamic-pvc", volume.id)
+    return None
+
+
+def _same_physical_source(left: tuple[str, ...] | None, right: tuple[str, ...] | None) -> bool:
+    """Whether two source identities denote the same directory.
+
+    Local-disk identity is shared whenever the normalized hostPath matches and
+    either physical cluster identity is unknown; only two known, different
+    clusters are treated as different physical directories.
+    """
+    if left is None or right is None or left[0] != right[0]:
+        return False
+    if left[0] == "local-disk":
+        if left[2] != right[2]:
+            return False
+        return not (left[1] is not None and right[1] is not None and left[1] != right[1])
+    if left[0] == "nfs":
+        return left[1] == right[1] and left[2] == right[2]
+    if left[0] == "dynamic-pvc":
+        return left[1] == right[1]
+    return False
+
+
+def _present_cache_nodes(entry: ModelCacheEntry) -> list[str]:
+    """Nodes where Lens has evidence this entry's directory exists."""
+    return sorted(
+        {
+            progress.node
+            for progress in entry.node_progress
+            if progress.node != "*" and progress.status in _DELETABLE_NODE_STATUSES
+        }
+    )
+
+
+def _cleanup_scope(
+    volume: StorageVolume,
+    *,
+    entries_for_volume,
+) -> tuple[tuple[str, ...] | None, tuple[tuple[tuple[str, ...], list[ModelCacheEntry]], ...]]:
+    """Resolve the source volumes and per-cluster identities once per cleanup decision."""
+    from llm_d_lens.storage.store import default_store as default_storage_store
+
+    cluster_identities: dict[str, str | None] = {}
+    target_identity = _volume_source_identity(volume, cluster_identities=cluster_identities)
+    if target_identity is None:
+        return None, ()
+    matches: list[tuple[tuple[str, ...], list[ModelCacheEntry]]] = []
+    for other in default_storage_store().list():
+        if other.id == volume.id or other.status == StorageVolumeStatus.DELETING:
+            continue
+        other_identity = _volume_source_identity(other, cluster_identities=cluster_identities)
+        if _same_physical_source(target_identity, other_identity):
+            assert other_identity is not None
+            matches.append((other_identity, entries_for_volume(other.id)))
+    return target_identity, tuple(matches)
+
+
+def _files_owned(
+    entry: ModelCacheEntry,
+    volume: StorageVolume | None,
+    *,
+    entries_for_volume,
+    scope: tuple[tuple[str, ...] | None, tuple[tuple[tuple[str, ...], list[ModelCacheEntry]], ...]] | None = None,
+) -> bool:
+    """Only Lens-downloaded files on an unshared source are safe to delete."""
+    if entry.origin != ModelCacheOrigin.DOWNLOADED or volume is None:
+        return False
+    target_identity, other_sources = (
+        scope if scope is not None else _cleanup_scope(volume, entries_for_volume=entries_for_volume)
+    )
+    if target_identity is None:
+        return False
+    if any(other_entry.cache_path == entry.cache_path for _, entries in other_sources for other_entry in entries):
+        return False
+    return not (volume.kind == StorageVolumeKind.LOCAL_DISK and not _present_cache_nodes(entry))
 
 
 def _volume_and_cluster_are_live(volume: StorageVolume) -> bool:
@@ -278,6 +407,7 @@ class ModelCacheService:
             source=request.source,
             tokenSource=token_source,
             cachePath=cache_path,
+            origin=ModelCacheOrigin.DOWNLOADED,
         )
         return self._store.create(entry)
 
@@ -366,12 +496,17 @@ class ModelCacheService:
         ever_ready = entry.status == ModelCacheEntryStatus.READY or any(
             progress.status == "ready" for progress in entry.node_progress
         )
-        if keep_files or not ever_ready:
-            # Applies even if a previous request already flipped this entry to
-            # ``deleting`` (e.g. before this self-heal existed, or a prior
-            # attempt got stuck the same way) -- there's still nothing ``ready``
-            # recorded, so it's still safe to remove immediately.
-            volume = get_or_none_volume(entry.storage_volume_id)
+        volume = get_or_none_volume(entry.storage_volume_id)
+        delete_files = (
+            not keep_files
+            and ever_ready
+            and volume is not None
+            and _files_owned(entry, volume, entries_for_volume=self.list_entries_for_volume)
+        )
+        if not delete_files:
+            # Imported/legacy/shared-source entries and entries with no proven
+            # per-node copy are released from the registry only -- never deleted
+            # from the shared underlying storage.
             if volume is not None:
                 await jobs.delete_jobs_for_entry(entry, volume=volume)
             self._store.delete(entry.id)
@@ -389,6 +524,11 @@ class ModelCacheService:
         volume = get_or_none_volume(entry.storage_volume_id)
         if volume is None:
             # Storage volume is already gone; nothing left to clean up on disk.
+            self._store.delete(entry.id)
+            return
+        if not _files_owned(entry, volume, entries_for_volume=self.list_entries_for_volume):
+            # Ownership/sharing changed since request_delete (or this is a legacy
+            # row): keep the files and drop only the registry record.
             self._store.delete(entry.id)
             return
         try:
@@ -528,6 +668,27 @@ class ModelCacheService:
         """Used by ``storage.service.delete`` to reject deleting a volume still in use."""
         return self._store.list_for_volume(storage_volume_id)
 
+    def file_cleanup_targets(self, volume: StorageVolume) -> dict[str, list[str]]:
+        """Owned model paths to delete, grouped by node (``*`` for shared NFS)."""
+        scope = _cleanup_scope(volume, entries_for_volume=self.list_entries_for_volume)
+        targets: dict[str, set[str]] = {}
+        for entry in self.list_entries_for_volume(volume.id):
+            if not _files_owned(entry, volume, entries_for_volume=self.list_entries_for_volume, scope=scope):
+                continue
+            nodes = _present_cache_nodes(entry) if volume.kind == StorageVolumeKind.LOCAL_DISK else ["*"]
+            for node in nodes:
+                targets.setdefault(node, set()).add(entry.cache_path)
+        return {node: sorted(paths) for node, paths in sorted(targets.items())}
+
+    def cleanup_preview(self, storage_volume_id: str) -> dict[str, Any]:
+        """API-facing summary: every entry, but only owned paths are deletable."""
+        volume = get_or_none_volume(storage_volume_id)
+        entries = self.list_entries_for_volume(storage_volume_id)
+        owned_paths = sorted(
+            {path for paths in self.file_cleanup_targets(volume).values() for path in paths} if volume else []
+        )
+        return {"entryCount": len(entries), "ownedPaths": owned_paths}
+
     async def _wait_until_removed(self, entry_id: str) -> None:
         """Best-effort wait for a ``deleting`` entry's cleanup Job to finish removing it.
 
@@ -613,6 +774,7 @@ class ModelCacheService:
                 cachePath=hf_cache_path(repo_id),
                 status=ModelCacheEntryStatus.READY,
                 nodeProgress=node_progress,
+                origin=ModelCacheOrigin.IMPORTED,
             )
             created.append(self._store.create(entry))
         return created
@@ -646,6 +808,16 @@ def list_entries_for_volume(storage_volume_id: str) -> list[ModelCacheEntry]:
 async def delete_entries_for_volume(storage_volume_id: str, *, keep_files: bool) -> None:
     """Module-level convenience wrapper used by ``storage.service.finish_delete``."""
     await default_service().delete_entries_for_volume(storage_volume_id, keep_files=keep_files)
+
+
+def cleanup_preview(storage_volume_id: str) -> dict[str, Any]:
+    """Module-level wrapper for the storage delete preview."""
+    return default_service().cleanup_preview(storage_volume_id)
+
+
+def file_cleanup_targets(volume: StorageVolume) -> dict[str, list[str]]:
+    """Module-level wrapper for the storage administrator cleanup script."""
+    return default_service().file_cleanup_targets(volume)
 
 
 async def import_existing_models(volume: StorageVolume) -> list[ModelCacheEntry]:

@@ -12,6 +12,7 @@ from llm_d_lens.model_cache.contracts import (
     ModelCacheCreateRequest,
     ModelCacheEntry,
     ModelCacheEntryStatus,
+    ModelCacheOrigin,
     ModelSource,
     ModelSourceKind,
     NodeDownloadStatus,
@@ -28,6 +29,7 @@ from llm_d_lens.model_cache.service import (
 from llm_d_lens.model_cache.store import ModelCacheStore, ModelCacheStoreError
 from llm_d_lens.storage.contracts import (
     LocalDiskSpec,
+    NfsSpec,
     StorageVolume,
     StorageVolumeKind,
     StorageVolumePurpose,
@@ -49,6 +51,17 @@ def _volume(**overrides) -> StorageVolume:
     }
     defaults.update(overrides)
     return StorageVolume(**defaults)
+
+
+def _shared_volume(**overrides) -> StorageVolume:
+    """NFS volume with a real shared source identity for ownership sharing checks."""
+    defaults = {
+        "kind": StorageVolumeKind.NFS,
+        "localDisk": None,
+        "nfs": NfsSpec(server="nfs.example", path="/exports/models"),
+    }
+    defaults.update(overrides)
+    return _volume(**defaults)
 
 
 def _request(**overrides) -> ModelCacheCreateRequest:
@@ -296,14 +309,15 @@ async def test_request_delete_then_provision_delete_removes_entry(monkeypatch, s
         source=ModelSource(kind=ModelSourceKind.HUGGINGFACE, huggingface=HuggingFaceSource(repoId="org/model")),
         cachePath="models--org--model",
         status=ModelCacheEntryStatus.READY,
-        nodeProgress=[NodeDownloadStatus(node="*", status="ready")],
+        nodeProgress=[NodeDownloadStatus(node="node-1", status="ready")],
+        origin=ModelCacheOrigin.DOWNLOADED,
     )
     service._store.create(entry)
 
     monkeypatch.setattr(service_module, "get_or_none_volume", lambda volume_id: volume)
 
     async def fake_start_delete(entry, *, volume):
-        entry.node_progress = [NodeDownloadStatus(node="*", status="downloading")]
+        entry.node_progress = [NodeDownloadStatus(node="node-1", status="downloading")]
         return entry
 
     monkeypatch.setattr(jobs_module, "start_delete", fake_start_delete)
@@ -444,7 +458,8 @@ async def test_delete_entries_for_volume_deletes_files_and_waits_for_completion(
         source=ModelSource(kind=ModelSourceKind.HUGGINGFACE, huggingface=HuggingFaceSource(repoId="org/model")),
         cachePath="models--org--model",
         status=ModelCacheEntryStatus.READY,
-        nodeProgress=[NodeDownloadStatus(node="*", status="ready")],
+        nodeProgress=[NodeDownloadStatus(node="node-1", status="ready")],
+        origin=ModelCacheOrigin.DOWNLOADED,
     )
     service._store.create(entry)
 
@@ -452,7 +467,7 @@ async def test_delete_entries_for_volume_deletes_files_and_waits_for_completion(
     monkeypatch.setattr(service_module, "_DELETE_WAIT_POLL_SECONDS", 0)
 
     async def fake_start_delete(entry, *, volume):
-        entry.node_progress = [NodeDownloadStatus(node="*", status="downloading")]
+        entry.node_progress = [NodeDownloadStatus(node="node-1", status="downloading")]
         return entry
 
     monkeypatch.setattr(jobs_module, "start_delete", fake_start_delete)
@@ -469,7 +484,7 @@ async def test_delete_entries_for_volume_deletes_files_and_waits_for_completion(
         poll_calls["count"] += 1
         # Finish the delete Job on the second poll so the wait loop actually exercises >1 iteration.
         if poll_calls["count"] >= 2:
-            entry.node_progress = [NodeDownloadStatus(node="*", status="ready")]
+            entry.node_progress = [NodeDownloadStatus(node="node-1", status="ready")]
         return entry
 
     monkeypatch.setattr(jobs_module, "poll_progress", fake_poll_progress)
@@ -599,6 +614,7 @@ async def test_get_self_heals_delete_that_never_started(monkeypatch, service):
         # Stale statuses left over from before the delete was requested --
         # the delete Job was never actually created for these nodes.
         nodeProgress=[NodeDownloadStatus(node="node-1", status="ready")],
+        origin=ModelCacheOrigin.DOWNLOADED,
     )
     service._store.create(entry)
 
@@ -634,6 +650,7 @@ async def test_get_marks_failed_when_delete_self_heal_raises(monkeypatch, servic
         cachePath="models--org--model",
         status=ModelCacheEntryStatus.DELETING,
         nodeProgress=[NodeDownloadStatus(node="node-1", status="ready")],
+        origin=ModelCacheOrigin.DOWNLOADED,
     )
     service._store.create(entry)
 
@@ -1022,6 +1039,7 @@ def _make_entry(
     repo_id: str = "org/model",
     status: ModelCacheEntryStatus = ModelCacheEntryStatus.READY,
     node_progress: list[NodeDownloadStatus] | None = None,
+    origin: ModelCacheOrigin = ModelCacheOrigin.DOWNLOADED,
 ) -> ModelCacheEntry:
     return ModelCacheEntry(
         id=entry_id,
@@ -1031,6 +1049,7 @@ def _make_entry(
         cachePath=f"hub/models--{repo_id.replace('/', '--')}",
         status=status,
         nodeProgress=node_progress or [],
+        origin=origin,
     )
 
 
@@ -1442,7 +1461,7 @@ async def test_sync_nodes_and_sync_all_nodes_handle_concurrent_deletion(monkeypa
 
 @pytest.mark.asyncio
 async def test_real_non_not_found_store_errors_are_reraised(monkeypatch, service):
-    volume = _volume()
+    volume = _shared_volume()
     monkeypatch.setattr(service_module, "get_or_none_volume", lambda _volume_id: volume)
 
     entry = _make_entry(
@@ -1491,7 +1510,7 @@ async def test_delete_entries_for_volume_planned_entry_concurrent_poll_race_e2e(
     ``model-cache-<cluster_id>`` entry while a concurrent ``list()``/``get()``
     poll observes the finished delete Job and removes the store record.
     """
-    volume = _volume(clusterId="ca37ffce")
+    volume = _shared_volume(clusterId="ca37ffce")
     planned_entry = _make_entry(
         entry_id="model-cache-ca37ffce",
         volume_id=volume.id,
@@ -1596,7 +1615,7 @@ async def test_void_save_fake_store_compatibility(monkeypatch):
 
     store = _VoidSaveStore()
     svc = ModelCacheService(store)
-    volume = _volume()
+    volume = _shared_volume()
     monkeypatch.setattr(service_module, "get_or_none_volume", lambda _volume_id: volume)
 
     # 1) provision() must not abort when store.save() returns None.
@@ -1663,7 +1682,7 @@ async def test_provision_new_nodes_none_preserves_concurrent_downloading_nodes(m
 
 @pytest.mark.asyncio
 async def test_wait_until_removed_exits_immediately_when_entry_leaves_deleting(monkeypatch, service):
-    volume = _volume()
+    volume = _shared_volume()
     entry = _make_entry(
         entry_id="model-cache-wait-failed",
         volume_id=volume.id,
@@ -1706,3 +1725,279 @@ async def test_import_existing_models_ignores_a_deleted_volume_or_cluster(monkey
     assert created == []
     assert scan_calls == []
     assert service._store.list_for_volume(volume.id) == []
+
+
+def _patch_storage_volumes(monkeypatch, *volumes):
+    from llm_d_lens.storage import store as storage_store
+
+    monkeypatch.setattr(storage_store, "default_store", lambda: SimpleNamespace(list=lambda: list(volumes)))
+
+
+def test_cleanup_preview_lists_only_lens_downloaded_paths(monkeypatch, service):
+    volume = _volume()
+    monkeypatch.setattr(service_module, "get_or_none_volume", lambda _volume_id: volume)
+    _patch_storage_volumes(monkeypatch, volume)
+    owned = _make_entry(
+        entry_id="model-cache-owned",
+        volume_id=volume.id,
+        repo_id="org/owned",
+        node_progress=[NodeDownloadStatus(node="node-1", status="ready")],
+    )
+    imported = _make_entry(
+        entry_id="model-cache-imported",
+        volume_id=volume.id,
+        repo_id="org/imported",
+        node_progress=[NodeDownloadStatus(node="node-1", status="ready")],
+        origin=ModelCacheOrigin.IMPORTED,
+    )
+    legacy = _make_entry(
+        entry_id="model-cache-legacy",
+        volume_id=volume.id,
+        repo_id="org/legacy",
+        node_progress=[NodeDownloadStatus(node="node-1", status="ready")],
+        origin=ModelCacheOrigin.UNKNOWN,
+    )
+    for entry in (owned, imported, legacy):
+        service._store.create(entry)
+
+    preview = service.cleanup_preview(volume.id)
+
+    assert preview["entryCount"] == 3
+    assert preview["ownedPaths"] == [owned.cache_path]
+    assert service.file_cleanup_targets(volume) == {"node-1": [owned.cache_path]}
+
+
+def test_shared_source_with_another_live_volume_skips_file_cleanup(monkeypatch, service):
+    target = _volume(id="vol-target")
+    other = _volume(id="vol-other")
+    monkeypatch.setattr(service_module, "get_or_none_volume", lambda _volume_id: target)
+    _patch_storage_volumes(monkeypatch, target, other)
+    target_entry = _make_entry(
+        entry_id="model-cache-target",
+        volume_id=target.id,
+        repo_id="org/shared",
+        node_progress=[NodeDownloadStatus(node="node-1", status="ready")],
+    )
+    other_entry = _make_entry(
+        entry_id="model-cache-other",
+        volume_id=other.id,
+        repo_id="org/shared",
+        node_progress=[NodeDownloadStatus(node="node-1", status="ready")],
+    )
+    service._store.create(target_entry)
+    service._store.create(other_entry)
+
+    assert service.file_cleanup_targets(target) == {}
+    assert service.cleanup_preview(target.id)["ownedPaths"] == []
+
+
+@pytest.mark.asyncio
+async def test_legacy_entry_without_origin_is_released_without_deleting_files(monkeypatch, service):
+    volume = _volume()
+    monkeypatch.setattr(service_module, "get_or_none_volume", lambda _volume_id: volume)
+    _patch_storage_volumes(monkeypatch, volume)
+    entry = _make_entry(
+        entry_id="model-cache-legacy-delete",
+        volume_id=volume.id,
+        repo_id="org/legacy-delete",
+        node_progress=[NodeDownloadStatus(node="node-1", status="ready")],
+        origin=ModelCacheOrigin.UNKNOWN,
+    )
+    service._store.create(entry)
+    deleted_jobs = []
+
+    async def record_delete_jobs(current, *, volume):
+        deleted_jobs.append(current.id)
+
+    async def fail_start_delete(*_args, **_kwargs):
+        raise AssertionError("legacy entries must never start a file-deleting Job")
+
+    monkeypatch.setattr(jobs_module, "delete_jobs_for_entry", record_delete_jobs)
+    monkeypatch.setattr(jobs_module, "start_delete", fail_start_delete)
+
+    result = await service.request_delete(entry.id, keep_files=False)
+
+    assert result is None
+    assert service._store.get(entry.id) is None
+    assert deleted_jobs == [entry.id]
+
+
+@pytest.mark.asyncio
+async def test_local_disk_delete_never_creates_an_unpinned_job(monkeypatch):
+    volume = _volume()
+    entry = _make_entry(
+        entry_id="model-cache-unpinned",
+        volume_id=volume.id,
+        repo_id="org/unpinned",
+        status=ModelCacheEntryStatus.DELETING,
+        node_progress=[],
+    )
+    applied = []
+
+    async def record_apply(*args, **kwargs):
+        applied.append((args, kwargs))
+
+    monkeypatch.setattr(jobs_module, "_apply_job", record_apply)
+
+    result = await jobs_module.start_delete(entry, volume=volume)
+
+    assert result is entry
+    assert applied == []
+
+
+def test_local_disk_shared_source_uses_physical_cluster_identity(monkeypatch, service):
+    from llm_d_lens.cluster import registry
+
+    monkeypatch.setattr(registry, "get_cluster", lambda cluster_id: SimpleNamespace(id=cluster_id))
+    monkeypatch.setattr(registry, "read_kubeconfig", lambda cluster_id: cluster_id)
+    monkeypatch.setattr(
+        registry,
+        "kubeconfig_server_identity",
+        lambda text: "https://api.example:6443" if text in {"cluster-a", "cluster-a-alias"} else text,
+    )
+    target = _volume(id="vol-a", clusterId="cluster-a")
+    other = _volume(id="vol-b", clusterId="cluster-a-alias")
+    monkeypatch.setattr(service_module, "get_or_none_volume", lambda _volume_id: target)
+    _patch_storage_volumes(monkeypatch, target, other)
+    for entry_id, volume in (("model-cache-pa", target), ("model-cache-pb", other)):
+        service._store.create(
+            _make_entry(
+                entry_id=entry_id,
+                volume_id=volume.id,
+                repo_id="org/shared",
+                node_progress=[NodeDownloadStatus(node="node-1", status="ready")],
+            )
+        )
+
+    assert service.file_cleanup_targets(target) == {}
+
+
+def test_nfs_shared_source_ignores_cluster_id_and_normalizes_paths(monkeypatch, service):
+    target = _shared_volume(id="vol-nfs-a", clusterId="cluster-a")
+    other = _shared_volume(
+        id="vol-nfs-b",
+        clusterId="cluster-b",
+        nfs=NfsSpec(server="NFS.Example", path="/exports/./models"),
+    )
+    monkeypatch.setattr(service_module, "get_or_none_volume", lambda _volume_id: target)
+    _patch_storage_volumes(monkeypatch, target, other)
+    for entry_id, volume in (("model-cache-na", target), ("model-cache-nb", other)):
+        service._store.create(
+            _make_entry(
+                entry_id=entry_id,
+                volume_id=volume.id,
+                repo_id="org/shared-nfs",
+                status=ModelCacheEntryStatus.READY,
+            )
+        )
+
+    assert service.file_cleanup_targets(target) == {}
+
+
+def test_dynamic_pvc_downloaded_entry_remains_deletable(monkeypatch, service):
+    from llm_d_lens.storage.contracts import DynamicPvcSpec
+
+    volume = _volume(
+        id="vol-dynamic",
+        kind=StorageVolumeKind.DYNAMIC_PVC,
+        localDisk=None,
+        dynamicPvc=DynamicPvcSpec(storageClass="fast", namespace="lens"),
+    )
+    monkeypatch.setattr(service_module, "get_or_none_volume", lambda _volume_id: volume)
+    _patch_storage_volumes(monkeypatch, volume)
+    entry = _make_entry(
+        entry_id="model-cache-dynamic",
+        volume_id=volume.id,
+        repo_id="org/dynamic",
+        status=ModelCacheEntryStatus.READY,
+    )
+    service._store.create(entry)
+
+    assert service.file_cleanup_targets(volume) == {"*": [entry.cache_path]}
+
+    imported = _make_entry(
+        entry_id="model-cache-dynamic-imported",
+        volume_id=volume.id,
+        repo_id="org/dynamic-imported",
+        status=ModelCacheEntryStatus.READY,
+        origin=ModelCacheOrigin.IMPORTED,
+    )
+    service._store.create(imported)
+    assert service.file_cleanup_targets(volume) == {"*": [entry.cache_path]}
+
+
+def test_local_disk_unknown_physical_identity_blocks_source_sharing_deletion(monkeypatch, service):
+    target = _volume(id="vol-unknown-a", clusterId="cluster-a")
+    other = _volume(id="vol-unknown-b", clusterId="cluster-b")
+    monkeypatch.setattr(service_module, "get_or_none_volume", lambda _volume_id: target)
+    _patch_storage_volumes(monkeypatch, target, other)
+    monkeypatch.setattr(service_module, "_physical_cluster_identity", lambda *_a, **_k: None)
+    for entry_id, volume in (("model-cache-ua", target), ("model-cache-ub", other)):
+        service._store.create(
+            _make_entry(
+                entry_id=entry_id,
+                volume_id=volume.id,
+                repo_id="org/shared-unknown",
+                node_progress=[NodeDownloadStatus(node="node-1", status="ready")],
+            )
+        )
+
+    assert service.file_cleanup_targets(target) == {}
+
+
+def test_local_disk_known_different_clusters_do_not_share_a_host_path(monkeypatch, service):
+    from llm_d_lens.cluster import registry
+
+    monkeypatch.setattr(registry, "get_cluster", lambda cluster_id: SimpleNamespace(id=cluster_id))
+    monkeypatch.setattr(registry, "read_kubeconfig", lambda cluster_id: cluster_id)
+    monkeypatch.setattr(registry, "kubeconfig_server_identity", lambda text: f"https://{text}.example:6443")
+    target = _volume(id="vol-diff-a", clusterId="cluster-a")
+    other = _volume(id="vol-diff-b", clusterId="cluster-b")
+    monkeypatch.setattr(service_module, "get_or_none_volume", lambda _volume_id: target)
+    _patch_storage_volumes(monkeypatch, target, other)
+    for entry_id, volume in (("model-cache-da", target), ("model-cache-db", other)):
+        service._store.create(
+            _make_entry(
+                entry_id=entry_id,
+                volume_id=volume.id,
+                repo_id="org/different",
+                node_progress=[NodeDownloadStatus(node="node-1", status="ready")],
+            )
+        )
+
+    assert service.file_cleanup_targets(target) == {"node-1": ["hub/models--org--different"]}
+
+
+def test_cleanup_scope_resolves_each_cluster_identity_once(monkeypatch, service):
+    from llm_d_lens.cluster import registry
+
+    monkeypatch.setattr(registry, "get_cluster", lambda cluster_id: SimpleNamespace(id=cluster_id))
+    monkeypatch.setattr(registry, "read_kubeconfig", lambda cluster_id: cluster_id)
+    identity_calls = []
+
+    def count_identity(text):
+        identity_calls.append(text)
+        return f"https://{text}.example:6443"
+
+    monkeypatch.setattr(registry, "kubeconfig_server_identity", count_identity)
+    target = _volume(id="vol-memo-a", clusterId="cluster-a")
+    other_one = _volume(id="vol-memo-b", clusterId="cluster-a")
+    other_two = _volume(id="vol-memo-c", clusterId="cluster-a")
+    _patch_storage_volumes(monkeypatch, target, other_one, other_two)
+    for entry_id, volume in (
+        ("model-cache-ma", target),
+        ("model-cache-mb", other_one),
+        ("model-cache-mc", other_two),
+    ):
+        service._store.create(
+            _make_entry(
+                entry_id=entry_id,
+                volume_id=volume.id,
+                repo_id="org/memo",
+                node_progress=[NodeDownloadStatus(node="node-1", status="ready")],
+            )
+        )
+
+    service.file_cleanup_targets(target)
+
+    assert identity_calls == ["cluster-a"]

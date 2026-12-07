@@ -603,8 +603,23 @@ async def start_download_for_new_nodes(entry: ModelCacheEntry, *, volume: Storag
 async def start_delete(
     entry: ModelCacheEntry, *, volume: StorageVolume, nodes: list[str] | None = None
 ) -> ModelCacheEntry:
-    """Create the delete Job(s) for an entry, mirroring ``start_download``'s topology."""
-    explicit = nodes or [progress.node for progress in entry.node_progress] or None
+    """Create delete Job(s) for an entry, never an unpinned Job on local-disk volumes."""
+    if volume.kind == StorageVolumeKind.LOCAL_DISK:
+        explicit = (
+            [node for node in nodes if node != _ALL_NODES_KEY]
+            if nodes is not None
+            else [
+                progress.node
+                for progress in entry.node_progress
+                if progress.node != _ALL_NODES_KEY and progress.status in {"ready", "downloading"}
+            ]
+        )
+        if not explicit:
+            # No node is known to hold this copy; deleting an arbitrary node's
+            # hostPath would be unprovable and unsafe.
+            return entry
+    else:
+        explicit = nodes or [_ALL_NODES_KEY]
     target, tolerations_by_node = await _target_nodes_and_tolerations(entry, volume, explicit_nodes=explicit)
     return await launch_cache_jobs(
         entry,

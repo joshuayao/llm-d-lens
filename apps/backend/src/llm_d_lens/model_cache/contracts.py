@@ -102,6 +102,14 @@ class ModelCacheEntryStatus(StrEnum):
     DELETING = "deleting"
 
 
+class ModelCacheOrigin(StrEnum):
+    """Who put the model files on the volume -- only ``downloaded`` is deletable."""
+
+    DOWNLOADED = "downloaded"
+    IMPORTED = "imported"
+    UNKNOWN = "unknown"
+
+
 def hf_cache_path(repo_id: str) -> str:
     """Derive the standard HuggingFace cache subdirectory name for a repo id.
 
@@ -172,6 +180,7 @@ class ModelCacheEntry(StrictModel):
     source: ModelSource
     token_source: TokenSource = Field(default_factory=TokenSource, alias="tokenSource")
     status: ModelCacheEntryStatus = ModelCacheEntryStatus.PENDING
+    origin: ModelCacheOrigin = Field(default=ModelCacheOrigin.UNKNOWN)
     cache_path: str = Field(alias="cachePath")
     size_bytes: int | None = Field(default=None, alias="sizeBytes")
     node_progress: list[NodeDownloadStatus] = Field(default_factory=list, alias="nodeProgress")

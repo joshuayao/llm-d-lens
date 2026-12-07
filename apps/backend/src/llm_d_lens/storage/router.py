@@ -46,7 +46,7 @@ from llm_d_lens.storage.service import (
     discover_storage_classes,
     import_existing_models_for_volume,
     list_execution_refs,
-    list_model_cache_refs,
+    model_cache_cleanup_preview,
     pvc_namespace,
     render_storage_cleanup_script,
     render_storage_create_script,
@@ -123,7 +123,9 @@ def _payload(volume: StorageVolume, *, nodes_added: list[str] | None = None) -> 
     # unified lens namespace.
     payload["namespace"] = pvc_namespace(volume)
     payload["nodesAdded"] = nodes_added or []
-    payload["modelCacheCount"] = len(list_model_cache_refs(volume.id))
+    preview = model_cache_cleanup_preview(volume.id)
+    payload["modelCacheCount"] = preview["entryCount"]
+    payload["modelCacheOwnedPaths"] = preview["ownedPaths"]
     return payload
 
 
@@ -633,7 +635,8 @@ async def preflight_storage_volume_delete(
     if refs:
         return _in_use_problem(refs)
     payload = body or StorageVolumeDeletePreflightRequest()
-    model_cache_count = len(list_model_cache_refs(volume.id))
+    preview = model_cache_cleanup_preview(volume.id)
+    model_cache_count = preview["entryCount"]
     try:
         del_perm_params = inspect.signature(check_delete_volume_permissions).parameters
         del_perm_kwargs: dict[str, object] = {
@@ -691,6 +694,7 @@ async def preflight_storage_volume_delete(
         keep_model_files=payload.keep_model_files,
         keep_kubernetes_objects=payload.keeps_kubernetes_objects,
         model_cache_count=model_cache_count,
+        model_cache_owned_paths=preview["ownedPaths"],
         missing_permissions=missing_permissions,
         script=script,
         script_filename=script_filename,

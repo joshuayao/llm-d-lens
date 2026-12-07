@@ -338,6 +338,7 @@ class StorageDeletePreflightResponse(StrictModel):
     namespace: str
     keep_model_files: bool = Field(alias="keepModelFiles")
     model_cache_count: int = Field(alias="modelCacheCount")
+    model_cache_owned_paths: list[str] = Field(default_factory=list, alias="modelCacheOwnedPaths")
     keep_kubernetes_objects: bool = Field(default=False, alias="keepKubernetesObjects")
     missing_permissions: list[StoragePermissionRule] = Field(default_factory=list, alias="missingPermissions")
     script: str | None = None

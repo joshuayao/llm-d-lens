@@ -2818,6 +2818,13 @@ def list_model_cache_refs(volume_id: str) -> list[str]:
     return [entry.id for entry in list_entries_for_volume(volume_id)]
 
 
+def model_cache_cleanup_preview(volume_id: str) -> dict[str, Any]:
+    """Entry count plus the owned model directories a volume delete would remove."""
+    from llm_d_lens.model_cache.service import cleanup_preview
+
+    return cleanup_preview(volume_id)
+
+
 async def delete_model_cache_entries_for_volume(volume_id: str, *, keep_model_files: bool) -> None:
     """Cascade-delete every Model Cache entry referencing a volume being deleted.
 
@@ -3261,6 +3268,7 @@ def _ensure_planned_model_cache_entry(
         HuggingFaceSource,
         ModelCacheEntry,
         ModelCacheEntryStatus,
+        ModelCacheOrigin,
         ModelSource,
         ModelSourceKind,
         NodeDownloadStatus,
@@ -3298,6 +3306,7 @@ def _ensure_planned_model_cache_entry(
         if volume.kind == StorageVolumeKind.LOCAL_DISK
         else []
     )
+    adopted_storage = getattr(getattr(plan, "storage", None), "adopt_existing", None) is not None
     entry = ModelCacheEntry(
         id=entry_id,
         clusterId=cluster_id,
@@ -3307,6 +3316,7 @@ def _ensure_planned_model_cache_entry(
         cachePath=hf_cache_path(repo_id),
         status=ModelCacheEntryStatus.READY,
         nodeProgress=node_progress,
+        origin=ModelCacheOrigin.IMPORTED if adopted_storage else ModelCacheOrigin.DOWNLOADED,
     )
     try:
         created = mc_store.create(entry)
@@ -3928,17 +3938,37 @@ def render_storage_cleanup_script(
 
     if not keep_model_files:
         from llm_d_lens.model_cache.jobs import _downloader_image
-        from llm_d_lens.model_cache.service import list_entries_for_volume
+        from llm_d_lens.model_cache.service import file_cleanup_targets
 
-        entries = list_entries_for_volume(volume.id)
-        safe_paths = [path for entry in entries if (path := _safe_relative_cache_path(entry.cache_path)) is not None]
-        if safe_paths and volume.pvc_name:
-            cleanup_job_name = f"lens-storage-cleanup-{volume.id}"[:63].rstrip("-")
-            cleanup_tolerations = merge_tolerations(
-                BASELINE_CONTROL_PLANE_TOLERATIONS,
-                extra_tolerations or (),
-                strip_kubelet_conditions=True,
-            )
+        # Only Lens-downloaded directories on an unshared source are listed; the
+        # targets are grouped by node so local-disk deletes are never unpinned.
+        targets = file_cleanup_targets(volume)
+        cleanup_tolerations = merge_tolerations(
+            BASELINE_CONTROL_PLANE_TOLERATIONS,
+            extra_tolerations or (),
+            strip_kubelet_conditions=True,
+        )
+        for node, cache_paths in targets.items():
+            safe_paths = [path for cache_path in cache_paths if (path := _safe_relative_cache_path(cache_path))]
+            if not safe_paths:
+                continue
+            suffix = "" if node == "*" else f"-{node.replace('.', '-').lower()[:20]}"
+            cleanup_job_name = f"lens-storage-cleanup-{volume.id}{suffix}"[:63].rstrip("-")
+            pod_spec: dict[str, Any] = {
+                "restartPolicy": "Never",
+                "tolerations": cleanup_tolerations,
+                "containers": [
+                    {
+                        "name": "cleanup",
+                        "image": _downloader_image(),
+                        "command": ["rm", "-rf", "--", *[f"/mnt/models/{path}" for path in safe_paths]],
+                        "volumeMounts": [{"name": "model-cache", "mountPath": "/mnt/models"}],
+                    }
+                ],
+                "volumes": [{"name": "model-cache", "persistentVolumeClaim": {"claimName": pvc_name}}],
+            }
+            if node != "*":
+                pod_spec["nodeSelector"] = {"kubernetes.io/hostname": node}
             cleanup_job = {
                 "apiVersion": "batch/v1",
                 "kind": "Job",
@@ -3955,19 +3985,7 @@ def render_storage_cleanup_script(
                     "ttlSecondsAfterFinished": 600,
                     "template": {
                         "metadata": {"labels": {"prism.ai/storage-volume-id": volume.id}},
-                        "spec": {
-                            "restartPolicy": "Never",
-                            "tolerations": cleanup_tolerations,
-                            "containers": [
-                                {
-                                    "name": "cleanup",
-                                    "image": _downloader_image(),
-                                    "command": ["rm", "-rf", "--", *[f"/mnt/models/{path}" for path in safe_paths]],
-                                    "volumeMounts": [{"name": "model-cache", "mountPath": "/mnt/models"}],
-                                }
-                            ],
-                            "volumes": [{"name": "model-cache", "persistentVolumeClaim": {"claimName": pvc_name}}],
-                        },
+                        "spec": pod_spec,
                     },
                 },
             }

@@ -1359,8 +1359,10 @@ async def test_handoff_preflight_scripts_and_verify_create_delete(monkeypatch, t
         HuggingFaceSource,
         ModelCacheEntry,
         ModelCacheEntryStatus,
+        ModelCacheOrigin,
         ModelSource,
         ModelSourceKind,
+        NodeDownloadStatus,
     )
     from llm_d_lens.model_cache.store import default_store as default_mc_store
     from llm_d_lens.monitoring import prometheus as prom_mod
@@ -1385,6 +1387,8 @@ async def test_handoff_preflight_scripts_and_verify_create_delete(monkeypatch, t
             source=ModelSource(kind=ModelSourceKind.HUGGINGFACE, huggingface=HuggingFaceSource(repoId="org/model")),
             cachePath="hub/models--org--model",
             status=ModelCacheEntryStatus.READY,
+            origin=ModelCacheOrigin.DOWNLOADED,
+            nodeProgress=[NodeDownloadStatus(node="node-1", status="ready")],
         )
     )
     bad_entry = default_mc_store().create(
@@ -1400,6 +1404,7 @@ async def test_handoff_preflight_scripts_and_verify_create_delete(monkeypatch, t
     assert "Orchestration administrator cleanup script" in cleanup_script
     assert "Administrator cleanup script" not in cleanup_script
     assert "/mnt/models/hub/models--org--model" in cleanup_script
+    assert '"kubernetes.io/hostname": "node-1"' in cleanup_script
     assert "../escape" not in cleanup_script
     assert cleanup_script.index("lens-storage-cleanup-") < cleanup_script.index("kubectl delete pvc")
     default_mc_store().delete(bad_entry.id)
@@ -1560,6 +1565,7 @@ async def test_security_injection_promql_and_redaction_guards(monkeypatch):
         HuggingFaceSource,
         ModelCacheEntry,
         ModelCacheEntryStatus,
+        ModelCacheOrigin,
         ModelSource,
         ModelSourceKind,
     )
@@ -1572,6 +1578,7 @@ async def test_security_injection_promql_and_redaction_guards(monkeypatch):
             source=ModelSource(kind=ModelSourceKind.HUGGINGFACE, huggingface=HuggingFaceSource(repoId="org/safe")),
             cachePath="hub/models--org--safe",
             status=ModelCacheEntryStatus.READY,
+            origin=ModelCacheOrigin.DOWNLOADED,
         )
     )
     bad_entry = default_mc_store().create(
@@ -2943,7 +2950,6 @@ async def test_discover_nodes_prometheus_fallback_computes_pressure_cordoned_and
 
 def test_render_storage_cleanup_script_includes_baseline_and_extra_tolerations_without_conditions(monkeypatch):
     import json as json_module
-    from types import SimpleNamespace
 
     vol = _nfs_volume(
         id="storage-cleanup-tols",
@@ -2952,8 +2958,8 @@ def test_render_storage_cleanup_script_includes_baseline_and_extra_tolerations_w
         pvName="prism-storage-storage-cleanup-tols",
     )
     monkeypatch.setattr(
-        "llm_d_lens.model_cache.service.list_entries_for_volume",
-        lambda _vid: [SimpleNamespace(cache_path="hub/models--org--demo")],
+        "llm_d_lens.model_cache.service.file_cleanup_targets",
+        lambda _volume: {"*": ["hub/models--org--demo"]},
     )
     script = storage_service.render_storage_cleanup_script(
         vol,
@@ -4207,3 +4213,123 @@ def test_storage_cleanup_script_deletes_satellites_by_ownership():
     assert 'kubectl delete pv --ignore-not-found=true -l "$OWNER_SELECTOR"' in script
     assert 'OWNER_SELECTOR="prism.ai/storage-volume-id in (' in script
     assert "ACCEPTED_OWNER_IDS=" in script
+
+
+def test_storage_cleanup_script_lists_only_owned_model_paths_per_node(monkeypatch):
+    from types import SimpleNamespace
+
+    from llm_d_lens.model_cache.contracts import (
+        HuggingFaceSource,
+        ModelCacheEntry,
+        ModelCacheEntryStatus,
+        ModelCacheOrigin,
+        ModelSource,
+        ModelSourceKind,
+        NodeDownloadStatus,
+    )
+    from llm_d_lens.model_cache.store import default_store as default_mc_store
+    from llm_d_lens.storage import store as storage_store
+
+    monkeypatch.setattr(storage_store, "default_store", lambda: SimpleNamespace(list=lambda: []))
+    volume = _local_disk_volume(id="storage-owned-script")
+    entries = [
+        ("org/owned", "hub/models--org--owned", ModelCacheOrigin.DOWNLOADED, "node-1"),
+        ("org/imported", "hub/models--org--imported", ModelCacheOrigin.IMPORTED, "node-1"),
+        ("org/legacy", "hub/models--org--legacy", ModelCacheOrigin.UNKNOWN, "node-1"),
+    ]
+    created = []
+    for repo_id, cache_path, origin, node in entries:
+        created.append(
+            default_mc_store().create(
+                ModelCacheEntry(
+                    clusterId="cluster-1",
+                    storageVolumeId=volume.id,
+                    source=ModelSource(
+                        kind=ModelSourceKind.HUGGINGFACE,
+                        huggingface=HuggingFaceSource(repoId=repo_id),
+                    ),
+                    cachePath=cache_path,
+                    status=ModelCacheEntryStatus.READY,
+                    origin=origin,
+                    nodeProgress=[NodeDownloadStatus(node=node, status="ready")],
+                )
+            )
+        )
+
+    from llm_d_lens.model_cache.service import file_cleanup_targets
+
+    assert file_cleanup_targets(volume) == {"node-1": ["hub/models--org--owned"]}
+    script = storage_service.render_storage_cleanup_script(volume, keep_model_files=False)
+
+    assert "/mnt/models/hub/models--org--owned" in script
+    assert "/mnt/models/hub/models--org--imported" not in script
+    assert "/mnt/models/hub/models--org--legacy" not in script
+    assert '"kubernetes.io/hostname": "node-1"' in script
+    for entry in created:
+        default_mc_store().delete(entry.id)
+
+
+def test_storage_cleanup_script_skips_a_path_shared_with_another_live_volume(monkeypatch):
+    from llm_d_lens.model_cache.contracts import (
+        HuggingFaceSource,
+        ModelCacheEntry,
+        ModelCacheEntryStatus,
+        ModelCacheOrigin,
+        ModelSource,
+        ModelSourceKind,
+        NodeDownloadStatus,
+    )
+    from llm_d_lens.model_cache.store import default_store as default_mc_store
+    from llm_d_lens.storage.store import default_store as default_storage_store
+
+    target = _local_disk_volume(id="storage-shared-target")
+    other = _local_disk_volume(id="storage-shared-other")
+    default_storage_store().create(other)
+    shared_path = "hub/models--org--shared"
+    for volume in (target, other):
+        default_mc_store().create(
+            ModelCacheEntry(
+                clusterId="cluster-1",
+                storageVolumeId=volume.id,
+                source=ModelSource(
+                    kind=ModelSourceKind.HUGGINGFACE,
+                    huggingface=HuggingFaceSource(repoId="org/shared"),
+                ),
+                cachePath=shared_path,
+                status=ModelCacheEntryStatus.READY,
+                origin=ModelCacheOrigin.DOWNLOADED,
+                nodeProgress=[NodeDownloadStatus(node="node-1", status="ready")],
+            )
+        )
+
+    script = storage_service.render_storage_cleanup_script(target, keep_model_files=False)
+
+    assert f"/mnt/models/{shared_path}" not in script
+    assert "lens-storage-cleanup-" not in script
+    default_storage_store().delete(other.id)
+
+
+def test_planned_model_cache_entry_for_adopted_storage_is_imported():
+    from types import SimpleNamespace
+
+    from llm_d_lens.model_cache.contracts import ModelCacheOrigin
+    from llm_d_lens.model_cache.store import default_store as default_mc_store
+
+    volume = _local_disk_volume(id="storage-adopted-plan", knownNodes=["node-1"])
+    plan = SimpleNamespace(
+        model_cache=SimpleNamespace(
+            enabled=True,
+            repo_id="org/adopted",
+            entry_id="model-cache-adopted-plan",
+            revision="main",
+        ),
+        storage=SimpleNamespace(adopt_existing=SimpleNamespace(pvc_name="retained-pvc")),
+        hf_token_secret=SimpleNamespace(secret_name="", secret_namespace="", token_source=None),
+    )
+
+    storage_service._ensure_planned_model_cache_entry(plan, cluster_id="cluster-1", volume=volume)
+
+    entry = default_mc_store().get("model-cache-adopted-plan")
+    assert entry is not None
+    assert entry.origin == ModelCacheOrigin.IMPORTED
+    default_mc_store().delete(entry.id)

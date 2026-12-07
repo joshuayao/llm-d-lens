@@ -27,7 +27,13 @@ from sqlalchemy import BigInteger, ForeignKey, Index, String, Text, func
 from sqlalchemy.orm import Mapped, mapped_column
 
 from llm_d_lens.db.base import Base, DeclarativeDtoMixin, JSONVariant, UTCDateTime
-from llm_d_lens.model_cache.contracts import ModelCacheEntry, ModelSource, NodeDownloadStatus, TokenSource
+from llm_d_lens.model_cache.contracts import (
+    ModelCacheEntry,
+    ModelCacheOrigin,
+    ModelSource,
+    NodeDownloadStatus,
+    TokenSource,
+)
 
 
 class ModelCacheEntryRow(Base, DeclarativeDtoMixin):
@@ -66,7 +72,7 @@ class ModelCacheEntryRow(Base, DeclarativeDtoMixin):
     status: Mapped[str] = mapped_column(String(16), nullable=False, default="pending", index=True)
     cache_path: Mapped[str] = mapped_column(Text, nullable=False)
     size_bytes: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
-    node_progress: Mapped[list[dict[str, Any]]] = mapped_column(JSONVariant, nullable=False, default=list)
+    node_progress: Mapped[Any] = mapped_column(JSONVariant, nullable=False, default=list)
     failure_detail: Mapped[str | None] = mapped_column(Text, nullable=True)
     created_at: Mapped[datetime] = mapped_column(UTCDateTime(), nullable=False, server_default=func.now())
     updated_at: Mapped[datetime] = mapped_column(
@@ -83,7 +89,7 @@ class ModelCacheEntryRow(Base, DeclarativeDtoMixin):
         values["id"] = dto.id
         values.update(_source_columns(dto.source))
         values.update(_token_source_columns(dto.token_source))
-        values["node_progress"] = _node_progress_to_json(dto.node_progress)
+        values["node_progress"] = _cache_detail_to_json(dto.node_progress, dto.origin)
         values.update(extra_columns)
         return cls(**values)
 
@@ -94,7 +100,7 @@ class ModelCacheEntryRow(Base, DeclarativeDtoMixin):
             setattr(self, col, value)
         for col, value in _token_source_columns(dto.token_source).items():
             setattr(self, col, value)
-        self.node_progress = _node_progress_to_json(dto.node_progress)
+        self.node_progress = _cache_detail_to_json(dto.node_progress, dto.origin)
         for col, value in extra_columns.items():
             setattr(self, col, value)
 
@@ -107,7 +113,9 @@ class ModelCacheEntryRow(Base, DeclarativeDtoMixin):
             "namespace": self.token_source_namespace,
             "name": self.token_source_name,
         }
-        values["node_progress"] = self.node_progress
+        nodes, origin = _cache_detail_from_json(self.node_progress)
+        values["node_progress"] = nodes
+        values["origin"] = origin
         return ModelCacheEntry.model_validate(values)
 
 
@@ -152,5 +160,22 @@ def _token_source_columns(token_source: TokenSource) -> dict[str, object]:
     }
 
 
-def _node_progress_to_json(node_progress: list[NodeDownloadStatus]) -> list[dict[str, Any]]:
-    return [status.model_dump(mode="json") for status in node_progress]
+def _cache_detail_to_json(node_progress: list[NodeDownloadStatus], origin: ModelCacheOrigin) -> dict[str, Any]:
+    """Store origin alongside node detail in the existing JSON snapshot column.
+
+    The column predates ``origin``; keeping compatibility by accepting a legacy
+    bare list is why this is an envelope rather than a schema migration.
+    """
+    return {
+        "origin": origin.value,
+        "nodes": [status.model_dump(mode="json") for status in node_progress],
+    }
+
+
+def _cache_detail_from_json(raw: Any) -> tuple[list[dict[str, Any]], str]:
+    if isinstance(raw, dict) and "nodes" in raw:
+        nodes = raw.get("nodes") or []
+        origin = str(raw.get("origin") or ModelCacheOrigin.UNKNOWN.value)
+        return list(nodes) if isinstance(nodes, list) else [], origin
+    # Legacy rows stored the bare node_progress list and have no ownership proof.
+    return (list(raw) if isinstance(raw, list) else []), ModelCacheOrigin.UNKNOWN.value

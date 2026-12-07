@@ -68,3 +68,38 @@ def test_delete_removes_record(tmp_path):
     store.create(entry)
     store.delete(entry.id)
     assert store.get(entry.id) is None
+
+
+def test_origin_round_trips_through_the_existing_json_detail_column(tmp_path):
+    from llm_d_lens.model_cache.contracts import ModelCacheOrigin, NodeDownloadStatus
+
+    store = ModelCacheStore(tmp_path)
+    entry = _entry(
+        origin=ModelCacheOrigin.DOWNLOADED,
+        nodeProgress=[NodeDownloadStatus(node="node-1", status="ready")],
+    )
+    store.create(entry)
+
+    loaded = store.get(entry.id)
+    assert loaded is not None
+    assert loaded.origin == ModelCacheOrigin.DOWNLOADED
+    assert loaded.node_progress[0].node == "node-1"
+
+
+def test_legacy_node_progress_list_decodes_as_unknown_origin(tmp_path):
+    from llm_d_lens.db.dao.model_cache_entry import ModelCacheEntryDao
+    from llm_d_lens.db.models.model_cache_entry import ModelCacheEntryRow
+    from llm_d_lens.model_cache.contracts import ModelCacheOrigin
+
+    store = ModelCacheStore(tmp_path)
+    entry = _entry()
+    store.create(entry)
+    dao = ModelCacheEntryDao()
+    with dao._transaction() as session:
+        row = session.get(ModelCacheEntryRow, entry.id)
+        row.node_progress = [{"node": "node-1", "status": "ready"}]
+
+    loaded = store.get(entry.id)
+    assert loaded is not None
+    assert loaded.origin == ModelCacheOrigin.UNKNOWN
+    assert loaded.node_progress[0].node == "node-1"

@@ -28,6 +28,9 @@ export function DeleteStorageVolumeModal({ volume, onCancel, onDelete, onDeleted
 
     const modelCacheCount = volume?.modelCacheCount || 0;
     const hasModelCaches = modelCacheCount > 0;
+    const ownedModelPaths = volume?.modelCacheOwnedPaths || [];
+    const ownedPreview = ownedModelPaths.slice(0, 3).join(', ');
+    const ownedExtra = Math.max(0, ownedModelPaths.length - 3);
 
     // Reset whenever a different volume is targeted (the modal can be reused).
     if (volume?.id !== lastVolumeIdRef.current) {
@@ -223,7 +226,16 @@ export function DeleteStorageVolumeModal({ volume, onCancel, onDelete, onDeleted
                         onChange={(event) => setSelectedKeepModelFiles(event.target.checked)}
                         disabled={deleting || keepsKubernetes}
                     />
-                    <span className="text-xs font-medium text-theme-text">Keep model files</span>
+                    <span className="min-w-0">
+                        <span className="block text-xs font-medium text-theme-text">Keep model files</span>
+                        <span className="mt-0.5 block break-words text-[11px] text-theme-muted">
+                            {keepsModelFiles
+                                ? 'Imported or pre-existing models are also kept.'
+                                : ownedModelPaths.length
+                                    ? `Will delete ${ownedModelPaths.length} Lens-downloaded folder(s): ${ownedPreview}${ownedExtra ? ` (+${ownedExtra} more)` : ''}. Imported or pre-existing models are kept.`
+                                    : 'No Lens-downloaded model files will be deleted. Imported or pre-existing models are kept.'}
+                        </span>
+                    </span>
                 </label>
 
                 <label className="flex items-start gap-2.5 rounded-lg border border-theme-border bg-theme-bg/40 px-3 py-2.5">
