@@ -3361,7 +3361,9 @@ export function CreateClusterWizard({ onClose, onCreated }) {
                                     const monHost = mon.host || (mode === 'managed' ? monitoringHost.trim() : '');
                                     const details = mode === 'existing'
                                         ? [
-                                            promUrl ? `Prometheus: ${promUrl}` : 'Prometheus URL missing',
+                                            promUrl
+                                                ? `Prometheus: ${promUrl}`
+                                                : `Prometheus: existing stack in ${ns}`,
                                             grafUrl ? `Grafana: ${grafUrl}` : null,
                                             `Exporters & RBAC: ${exporters ? 'on' : 'off'}`,
                                         ]

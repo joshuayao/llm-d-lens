@@ -937,14 +937,14 @@ function parseMonitoringNodePort(raw, label) {
     return { value: port, error: '' };
 }
 
-function validateMonitoringUrl(raw, label, { required = false } = {}) {
+function validateMonitoringUrl(raw, label) {
     const str = String(raw ?? '');
     if (hasControlChar(str)) {
         return `${label} must not contain control characters.`;
     }
     const trimmed = str.trim();
     if (!trimmed) {
-        return required ? `${label} is required when using existing monitoring.` : '';
+        return '';
     }
     if (/\s/.test(trimmed) || trimmed.includes('\\')) {
         return `${label} must not contain whitespace or backslashes.`;
@@ -1025,9 +1025,12 @@ export function monitoringValidationError(state = {}) {
         }
         return '';
     }
-    const promUrlError = validateMonitoringUrl(state.prometheusUrl, 'Prometheus URL', { required: true });
+    // An existing stack inside the cluster needs no URL: the backend resolves
+    // the Prometheus ClusterIP Service and port-forwards to it. Only validate a
+    // URL the operator chose to provide.
+    const promUrlError = validateMonitoringUrl(state.prometheusUrl, 'Prometheus URL');
     if (promUrlError) return promUrlError;
-    return validateMonitoringUrl(state.grafanaUrl, 'Grafana URL', { required: false });
+    return validateMonitoringUrl(state.grafanaUrl, 'Grafana URL');
 }
 
 /** Return an actionable error message for the optional cluster vLLM image, or empty string when valid. */

@@ -623,6 +623,20 @@ test('the wizard and edit modal show the create-secret name read-only with the r
     );
 });
 
+test('the edit modal accepts a blank existing Prometheus URL', () => {
+    const modalSource = readFileSync(new URL('./EditClusterModal.jsx', import.meta.url), 'utf8');
+    // Blank is meaningful for existing mode: the backend discovers the in-cluster
+    // Prometheus Service and port-forwards to it. Only a typed URL is validated.
+    assert.match(
+        modalSource,
+        /validateMonitoringUrl\(prometheusUrl, 'Prometheus URL'\)/,
+    );
+    // A cleared URL is sent as null, not an empty string.
+    assert.match(modalSource, /monitoringPatch\.prometheusUrl = trimmedPromUrl \|\| null/);
+    assert.doesNotMatch(modalSource, /Prometheus URL is required when using existing monitoring/);
+    assert.doesNotMatch(modalSource, /id="edit-monitoring-prometheus-url"[\s\S]{0,400}\brequired\b/);
+});
+
 test('hfTokenSatisfiedForRun honors typed, saved, external, completed, and active-run ledger state', () => {
     assert.equal(hfTokenSatisfiedForRun({}), false);
     assert.equal(hfTokenSatisfiedForRun({ hfToken: '   ' }), false);
@@ -1627,7 +1641,7 @@ test('monitoringValidationError and monitoringStepValid validate namespace, Node
     assert.match(monitoringValidationError({ monitoringHost: 'http://10.0.0.5' }), /not a URL/);
     assert.match(monitoringValidationError({ monitoringHost: '10.0.0.5/path' }), /not a URL/);
 
-    assert.match(monitoringValidationError({ monitoringMode: 'existing', prometheusUrl: '' }), /required/);
+    assert.equal(monitoringValidationError({ monitoringMode: 'existing', prometheusUrl: '' }), '');
     assert.match(
         monitoringValidationError({ monitoringMode: 'existing', prometheusUrl: 'ftp://prom.example.com' }),
         /http:\/\/ or https:\/\//,
@@ -1657,7 +1671,7 @@ test('monitoringValidationError and monitoringStepValid validate namespace, Node
         true,
     );
 
-    assert.equal(wizardStepCanAdvance('versions', { monitoringMode: 'existing', prometheusUrl: '' }), false);
+    assert.equal(wizardStepCanAdvance('versions', { monitoringMode: 'existing', prometheusUrl: '' }), true);
     assert.equal(
         wizardStepCanAdvance('versions', { monitoringMode: 'existing', prometheusUrl: 'http://10.0.0.5:9090' }),
         true,
@@ -2469,6 +2483,20 @@ test('applyReuseDefaults maps inspection evidence to wizard fields', () => {
     assert.equal(fields.storageKind, 'local-disk');
     assert.equal(fields.storageCapacity, '50Gi');
     assert.equal(fields.storageNamespaceMode, 'existing');
+});
+
+test('a reused existing monitoring stack needs no Prometheus URL', () => {
+    const fields = applyReuseDefaults({ lensNamespace: 'lens-system-josh-1' }, REUSE_INSPECTION);
+    const state = { ...FULL_STATE, ...fields, prometheusUrl: '' };
+
+    // The backend resolves the in-cluster Prometheus Service itself, so the
+    // Versions step must not wait for a URL the wizard no longer collects.
+    assert.equal(monitoringValidationError(state), '');
+    assert.equal(wizardStepCanAdvance('versions', state), true);
+    assert.equal(planConfigFromWizardState(state).monitoring.prometheusUrl, null);
+
+    // A URL that is present is still validated.
+    assert.match(monitoringValidationError({ ...state, prometheusUrl: 'ftp://prom.example.com' }), /http/);
 });
 
 test('a fully reusable ready plan enables Execute and has no operation rows', () => {

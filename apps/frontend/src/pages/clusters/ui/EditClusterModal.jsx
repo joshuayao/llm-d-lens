@@ -27,14 +27,14 @@ function hasControlChar(str) {
     return false;
 }
 
-function validateMonitoringUrl(raw, label, { required = false } = {}) {
+function validateMonitoringUrl(raw, label) {
     const str = String(raw ?? '');
     if (hasControlChar(str)) {
         return `${label} must not contain control characters.`;
     }
     const trimmed = str.trim();
     if (!trimmed) {
-        return required ? `${label} is required when using existing monitoring.` : '';
+        return '';
     }
     if (/\s/.test(trimmed) || trimmed.includes('\\')) {
         return `${label} must not contain whitespace or backslashes.`;
@@ -184,11 +184,14 @@ export function EditClusterModal({ cluster, onClose, onSaved }) {
     // fixed namespace-stable name.
     const effectiveHfTokenName = hfTokenExternal ? hfTokenName.trim() : LENS_HF_SECRET_NAME;
     const hfTokenValid = !hfToken.trim() || Boolean(hfTokenNamespace.trim() && effectiveHfTokenName);
+    // A blank URL means "use the existing in-cluster Prometheus": the backend
+    // discovers its ClusterIP Service and port-forwards to it. Validate only a
+    // URL the operator actually typed.
     const prometheusUrlError = monitoringMode === 'existing'
-        ? validateMonitoringUrl(prometheusUrl, 'Prometheus URL', { required: true })
+        ? validateMonitoringUrl(prometheusUrl, 'Prometheus URL')
         : '';
     const grafanaUrlError = monitoringMode === 'existing'
-        ? validateMonitoringUrl(grafanaUrl, 'Grafana URL', { required: false })
+        ? validateMonitoringUrl(grafanaUrl, 'Grafana URL')
         : '';
     const monitoringValid = !prometheusUrlError && !grafanaUrlError;
     const vllmImageError = validateContainerImageRef(vllmImage);
@@ -226,7 +229,7 @@ export function EditClusterModal({ cluster, onClose, onSaved }) {
                 const trimmedPromUrl = prometheusUrl.trim();
                 const trimmedGrafanaUrl = grafanaUrl.trim();
                 if (monitoringModeChanged || trimmedPromUrl !== initialPrometheusUrl) {
-                    monitoringPatch.prometheusUrl = trimmedPromUrl;
+                    monitoringPatch.prometheusUrl = trimmedPromUrl || null;
                 }
                 if (monitoringModeChanged || trimmedGrafanaUrl !== initialGrafanaUrl) {
                     monitoringPatch.grafanaUrl = trimmedGrafanaUrl || null;
@@ -380,16 +383,19 @@ export function EditClusterModal({ cluster, onClose, onSaved }) {
                     ) : (
                         <div className="space-y-3 pl-6">
                             <div className="space-y-1.5">
-                                <Label htmlFor="edit-monitoring-prometheus-url">Prometheus URL</Label>
+                                <Label htmlFor="edit-monitoring-prometheus-url">Prometheus URL (optional)</Label>
                                 <Input
                                     id="edit-monitoring-prometheus-url"
                                     value={prometheusUrl}
                                     onChange={(event) => setPrometheusUrl(event.target.value)}
                                     placeholder="http://prometheus.example.com:9090"
-                                    required
                                     error={Boolean(prometheusUrlError)}
                                     disabled={busy}
                                 />
+                                <p className="text-xs text-theme-muted">
+                                    Leave blank to use the existing Prometheus Service in the monitoring namespace
+                                    through a port-forward.
+                                </p>
                                 {prometheusUrlError && (
                                     <p role="alert" className="text-xs text-rose-600 dark:text-rose-300">{prometheusUrlError}</p>
                                 )}

@@ -4841,7 +4841,14 @@ def test_inspect_lens_namespace_suggests_reuse_defaults(monkeypatch):
                     state=component_detection.COMPONENT_STATE_SKIPPED,
                     namespace=namespace,
                     metadata={"source": "legacy-marker", "verifiedAt": "2026-02-01T00:00:00Z"},
-                )
+                ),
+                "monitoring": component_detection.ComponentDetection(
+                    key="monitoring",
+                    title="Cluster monitoring stack",
+                    state=component_detection.COMPONENT_STATE_SKIPPED,
+                    namespace="monitoring",
+                    metadata={"source": "legacy-marker", "verifiedAt": "2026-02-01T00:00:00Z"},
+                ),
             },
             marker_data,
         )
@@ -4864,6 +4871,13 @@ def test_inspect_lens_namespace_suggests_reuse_defaults(monkeypatch):
     assert body["suggestions"]["storage"]["adoptExisting"]["pvcName"] == "prism-storage-storage-07754e68"
     assert body["suggestions"]["hfTokenSecret"]["tokenSource"] == "existing-secret:hf-token-2651f5a3"
     assert body["suggestions"]["accelerators"] == [{"vendor": "intel", "mode": "dra"}]
+    # Monitoring is suggested only because detection proved the stack exists.
+    assert body["suggestions"]["monitoring"] == {
+        "mode": "existing",
+        "namespace": "monitoring",
+        "grafanaNamespace": "monitoring",
+    }
+    assert body["monitoring"] == body["suggestions"]["monitoring"]
     # Exporter management stays enabled so the accelerator inventory keeps
     # its Prometheus-derived metrics.
     assert body["suggestions"]["installAcceleratorExporters"] is True
@@ -4873,6 +4887,51 @@ def test_inspect_lens_namespace_suggests_reuse_defaults(monkeypatch):
     assert "authzHost" not in body["suggestions"]["gateway"]
     assert body["suggestions"]["imagePrepullEnabled"] is False
     assert body["components"][0]["source"] == "legacy-marker"
+
+
+def test_inspect_without_monitoring_evidence_suggests_no_existing_stack(monkeypatch):
+    from llm_d_lens.cluster import component_detection
+    from llm_d_lens.infrastructure.process import CommandResult
+
+    namespace = "lens-system-no-monitoring"
+    cluster = _cluster("inspect-no-monitoring")
+
+    class Runner:
+        async def run(self, argv, *, input=None, timeout=None, **_kwargs):  # noqa: A002
+            argv = [str(item) for item in argv]
+            if argv[:3] == ["kubectl", "get", "namespace"]:
+                return CommandResult(tuple(argv), 0, json.dumps({"metadata": {"name": namespace}}), "")
+            return CommandResult(tuple(argv), 1, "", "NotFound")
+
+    async def fake_detect(_runner, plan, **_kwargs):
+        # Live detection found no stack in the candidate namespace and there is
+        # no administrator record proving one.
+        return (
+            {
+                "monitoring": component_detection.ComponentDetection(
+                    key="monitoring",
+                    title="Cluster monitoring stack",
+                    state=component_detection.COMPONENT_STATE_ABSENT,
+                    namespace=plan.monitoring.namespace,
+                )
+            },
+            None,
+        )
+
+    monkeypatch.setattr("llm_d_lens.infrastructure.kubernetes.scoped_runner", lambda _cid: Runner())
+    monkeypatch.setattr(component_detection, "detect_components_with_admin_record_and_record", fake_detect)
+
+    with TestClient(app) as client:
+        response = client.post(
+            f"/api/cluster/clusters/{cluster.id}/inspect-lens-namespace",
+            json={"lensNamespace": namespace},
+        )
+
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["exists"] is True
+    assert "monitoring" not in body["suggestions"]
+    assert body["monitoring"] is None
 
 
 def test_inspect_detects_authz_and_image_prepull_presence(monkeypatch):

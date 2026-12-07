@@ -2422,6 +2422,8 @@ def test_execute_lens_monitoring_verify_error_codes(monkeypatch):
         )
     assert exc_missing.value.status_code == 400
     assert exc_missing.value.code == "monitoring_prometheus_url_missing"
+    assert "No Prometheus Service was found in namespace" in str(exc_missing.value)
+    assert "no Prometheus URL is configured for existing monitoring mode" in str(exc_missing.value)
 
     # 2. Managed mode with no discoverable endpoints -> 502 monitoring_discovery_failed
     c_managed = _cluster("mon-verify-managed-empty")

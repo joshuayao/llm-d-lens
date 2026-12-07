@@ -3353,11 +3353,6 @@ def _inspect_synthetic_plan(
             **({"authzHost": authz_host} if authz_present is True and authz_host else {}),
         },
         "accelerators": accelerators,
-        "monitoring": {
-            "mode": "existing",
-            "namespace": monitoring_ns,
-            "grafanaNamespace": grafana_ns,
-        },
         "installAcceleratorExporters": True,
         # Mirror the namespace: true/false are proven, ``None`` is unverifiable
         # and leaves the wizard's current pre-pull choice alone.
@@ -3473,6 +3468,17 @@ async def inspect_lens_namespace(
         persist_record=False,
         handoff_namespaces=(kubeconfig_namespace, namespace),
     )
+    # Only suggest reusing an existing monitoring stack when live detection or
+    # administrator evidence proved one. Without that proof the wizard keeps its
+    # normal managed-stack default instead of pointing at an unverified
+    # namespace that may not contain a Prometheus at all.
+    monitoring_result = results.get("monitoring")
+    if monitoring_result is not None and monitoring_result.is_skipped:
+        suggestions["monitoring"] = {
+            "mode": "existing",
+            "namespace": plan.monitoring.namespace,
+            "grafanaNamespace": plan.monitoring.grafana_namespace,
+        }
     components: list[dict[str, Any]] = []
     for _key, result in results.items():
         entry = result.to_dict()

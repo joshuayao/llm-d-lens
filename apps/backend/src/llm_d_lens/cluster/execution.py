@@ -2100,7 +2100,8 @@ async def execute_lens_operation(
                 prometheus_url = prometheus_endpoint.base_url
             elif plan.monitoring.mode == "existing":
                 raise OperationExecutionError(
-                    "Prometheus URL is required for existing monitoring mode",
+                    f"No Prometheus Service was found in namespace {plan.monitoring.namespace}, "
+                    "and no Prometheus URL is configured for existing monitoring mode",
                     status_code=400,
                     code="monitoring_prometheus_url_missing",
                     operation_id=operation.id,
