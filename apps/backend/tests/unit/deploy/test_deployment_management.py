@@ -363,6 +363,19 @@ async def test_list_returns_all_deployments_with_metadata_fields(deployment_stor
         assert item["description"] == ""
         assert item["run_id"] == "run-1"
         assert item["case_id"]
+        assert item["namespace_pool"] is False
+
+
+@pytest.mark.asyncio
+async def test_list_marks_pool_namespaces_explicitly(deployment_store):
+    execution = deployment_store.get_execution("execution-ready")
+    deployment_store.save_execution(execution.model_copy(update={"namespace": "lens-deploy-03"}))
+
+    response = await router.list_executions()
+
+    by_id = {item["execution_id"]: item for item in response["items"]}
+    assert by_id["execution-ready"]["namespace_pool"] is True
+    assert by_id["execution-cleaned"]["namespace_pool"] is False
 
 
 @pytest.mark.asyncio

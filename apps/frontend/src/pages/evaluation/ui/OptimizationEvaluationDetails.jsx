@@ -341,6 +341,14 @@ function resolveGuideType(details) {
     return resolveExplorerGuide(details);
 }
 
+// eslint-disable-next-line react-refresh/only-export-components
+export function deploymentDeleteConfirmation(item) {
+    const namespace = item?.namespace || "";
+    return Boolean(item?.namespace_pool) && namespace
+        ? `Delete deployment ${item.id}? Namespace ${namespace} returns to the deployment pool.`
+        : `Delete deployment ${item.id} and its Kubernetes namespace? This cannot be undone.`;
+}
+
 export default function OptimizationEvaluationDetails({ onNavigate }) {
     const params = new URLSearchParams(window.location.search);
     const evaluationId = params.get("evaluationId") || "";
@@ -788,7 +796,7 @@ export default function OptimizationEvaluationDetails({ onNavigate }) {
             return;
         }
         if (!item.deploymentRunId || !item.deploymentOwned) return;
-        if (action === "delete" && !await confirmDelete(`Delete deployment ${item.id} and its Kubernetes namespace? This cannot be undone.`)) return;
+        if (action === "delete" && !await confirmDelete(deploymentDeleteConfirmation(item))) return;
         const key = `${item.deploymentRunId}:${item.id}`;
         setCaseActions((current) => ({ ...current, [key]: action }));
         setCaseActionErrors((current) => ({ ...current, [key]: "" }));

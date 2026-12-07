@@ -148,6 +148,16 @@ test('deployment deletion retains main cluster-name display with raw-ID fallback
     }
 });
 
+test('pool deployment deletion hides the namespace option and names the pool return', () => {
+    const view = capture(DeleteDeploymentModal, {
+        deployment: { execution_id: 'run-1', namespace: 'lens-deploy-07', namespace_pool: true },
+    });
+    const html = renderToStaticMarkup(view.props.children);
+    assert.doesNotMatch(html, /Also delete the Kubernetes namespace/);
+    assert.match(html, /lens-deploy-07/);
+    assert.match(html, /returns to the deployment pool\./);
+});
+
 test('storage volume delete keeps the confirm step short', () => {
     const view = capture(DeleteStorageVolumeModal, {
         volume: {

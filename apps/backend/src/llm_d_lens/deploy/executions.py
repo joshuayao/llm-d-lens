@@ -167,6 +167,8 @@ class DeploymentExecutionContext:
 
     def api_payload(self) -> dict[str, Any]:
         """Project the execution for HTTP clients without leaking run/case ids."""
+        from llm_d_lens.deploy.namespace_pool import is_pool_namespace  # noqa: PLC0415
+
         created_at = self.created_at
         return {
             "execution_id": self.execution_id,
@@ -174,6 +176,9 @@ class DeploymentExecutionContext:
             "cluster_id": self.cluster_id,
             "cluster_session_id": self.cluster_session_id,
             "namespace": self.namespace,
+            # Pool namespaces are reused, never deleted; clients hide the
+            # "delete namespace" choice for them.
+            "namespace_pool": is_pool_namespace(self.namespace),
             "name": self.name,
             "display_name": self.display_name,
             "description": self.description,

@@ -17,6 +17,7 @@ import {
     isDeletionInProgressStatus,
 } from './deploymentPresentation';
 
+// eslint-disable-next-line react-refresh/only-export-components
 export async function executeDeploymentDeleteAction({
     onDelete,
     deleteNamespace,
@@ -78,6 +79,7 @@ export function DeleteDeploymentModal({
 
     const phrase = deleteConfirmationPhrase(deployment);
     const inProgress = isDeletionInProgressStatus(deployment);
+    const poolNamespace = Boolean(deployment.namespace_pool);
     const confirmed = confirmation.trim() === phrase;
 
     const submit = async (event) => {
@@ -90,7 +92,7 @@ export function DeleteDeploymentModal({
         try {
             const outcome = await executeDeploymentDeleteAction({
                 onDelete,
-                deleteNamespace,
+                deleteNamespace: poolNamespace ? false : deleteNamespace,
                 onCleanupHandoff: (handoff) => {
                     if (!mountedRef.current) return;
                     setError('');
@@ -232,20 +234,27 @@ export function DeleteDeploymentModal({
                 </p>
             )}
 
-            <div className="rounded-lg border border-slate-700/70 bg-slate-800/40 px-3 py-2.5">
-                <Checkbox
-                    id="delete-namespace"
-                    checked={deleteNamespace}
-                    onChange={(event) => setDeleteNamespace(event.target.checked)}
-                    disabled={deleting}
-                    label="Also delete the Kubernetes namespace"
-                />
-                <p className="mt-1.5 pl-6 text-[11px] leading-relaxed text-slate-400">
-                    When checked, Lens also deletes namespace{' '}
-                    <span className="font-mono text-slate-300">{deployment.namespace || '—'}</span> and all
-                    resources in it. Leave unchecked to remove only this record and keep the namespace intact.
+            {poolNamespace ? (
+                <p className="rounded-lg border border-slate-700/70 bg-slate-800/40 px-3 py-2.5 text-[11px] leading-relaxed text-slate-400">
+                    Namespace <span className="font-mono text-slate-300">{deployment.namespace || '—'}</span>{' '}
+                    returns to the deployment pool.
                 </p>
-            </div>
+            ) : (
+                <div className="rounded-lg border border-slate-700/70 bg-slate-800/40 px-3 py-2.5">
+                    <Checkbox
+                        id="delete-namespace"
+                        checked={deleteNamespace}
+                        onChange={(event) => setDeleteNamespace(event.target.checked)}
+                        disabled={deleting}
+                        label="Also delete the Kubernetes namespace"
+                    />
+                    <p className="mt-1.5 pl-6 text-[11px] leading-relaxed text-slate-400">
+                        When checked, Lens also deletes namespace{' '}
+                        <span className="font-mono text-slate-300">{deployment.namespace || '—'}</span> and all
+                        resources in it. Leave unchecked to remove only this record and keep the namespace intact.
+                    </p>
+                </div>
+            )}
 
             <div>
                 <Label htmlFor="delete-confirmation">

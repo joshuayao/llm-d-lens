@@ -1990,6 +1990,7 @@ immediate re-check instead of waiting for that cycle.
           "cluster_id": "cluster-1",
           "cluster_session_id": "session-1",
           "namespace": "namespace",
+          "namespace_pool": false,
           "name": "qwen",
           "display_name": "",
           "description": "",
@@ -2021,6 +2022,8 @@ immediate re-check instead of waiting for that cycle.
       ]
     }
     ```
+
+    `namespace_pool` is `true` for a deployment in a reusable pool namespace (`lens-deploy-NN`); those namespaces are never deleted.
   </TabItem>
   <TabItem value="python-api" label="Python API">
 
@@ -2055,6 +2058,7 @@ Get one deployment execution by execution id.
       "cluster_id": "cluster-1",
       "cluster_session_id": "session-1",
       "namespace": "namespace",
+      "namespace_pool": false,
       "name": "qwen",
       "display_name": "",
       "description": "",

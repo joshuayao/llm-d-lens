@@ -1170,6 +1170,7 @@ async def test_list_ready_executions_is_side_effect_free_and_filtered(monkeypatc
         "cluster_id": "cluster-1",
         "cluster_session_id": "session-1",
         "namespace": "namespace",
+        "namespace_pool": False,
         "name": "qwen",
         "display_name": "",
         "description": "",

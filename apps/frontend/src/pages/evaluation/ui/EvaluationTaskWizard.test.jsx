@@ -8,7 +8,7 @@ import { EVALUATION_TRANSFER_KEYS } from '../model/transfer.js';
 import EvaluationDashboard from './EvaluationDashboard.jsx';
 import EvaluationConfigurationEditor from './EvaluationConfigurationEditor.jsx';
 import EvaluationTaskWizard, { DeploymentPlanReview } from './EvaluationTaskWizard.jsx';
-import OptimizationEvaluationDetails from './OptimizationEvaluationDetails.jsx';
+import OptimizationEvaluationDetails, { deploymentDeleteConfirmation } from './OptimizationEvaluationDetails.jsx';
 
 function renderWizard(t, intent, can = () => true) {
     const originalStorage = Object.getOwnPropertyDescriptor(globalThis, 'sessionStorage');
@@ -1196,6 +1196,21 @@ test('OptimizationEvaluationDetails handles resumed awaiting_review confirm hand
             assert.equal(retryAttempts, 2);
             assert.deepEqual(retryBodies[1], { target_namespaces: { 'setup-1:guide': 'llmd-det-1-2' } });
         },
+    );
+});
+
+test('deployment delete confirmation names the pool namespace return', () => {
+    assert.equal(
+        deploymentDeleteConfirmation({ id: 'dep-case-1', namespace: 'lens-deploy-07', namespace_pool: true }),
+        'Delete deployment dep-case-1? Namespace lens-deploy-07 returns to the deployment pool.',
+    );
+    assert.equal(
+        deploymentDeleteConfirmation({ id: 'dep-case-2', namespace: 'lens-deploy-08' }),
+        'Delete deployment dep-case-2 and its Kubernetes namespace? This cannot be undone.',
+    );
+    assert.equal(
+        deploymentDeleteConfirmation({ id: 'dep-case-3', namespace: 'llmd-qwen-custom', namespace_pool: false }),
+        'Delete deployment dep-case-3 and its Kubernetes namespace? This cannot be undone.',
     );
 });
 

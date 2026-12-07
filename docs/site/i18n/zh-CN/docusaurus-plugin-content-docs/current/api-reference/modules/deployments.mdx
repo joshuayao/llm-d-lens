@@ -1683,6 +1683,7 @@ deployment_run_manager.rebind_cluster_session(
           "cluster_id": "cluster-1",
           "cluster_session_id": "session-1",
           "namespace": "namespace",
+          "namespace_pool": false,
           "name": "qwen",
           "display_name": "",
           "description": "",
@@ -1714,6 +1715,8 @@ deployment_run_manager.rebind_cluster_session(
       ]
     }
     ```
+
+    `namespace_pool` 为 `true` 表示该部署位于可复用的池命名空间（`lens-deploy-NN`）；这些命名空间永远不会被删除。
   </TabItem>
   <TabItem value="python-api" label="Python API">
 
@@ -1748,6 +1751,7 @@ for context in contexts:
       "cluster_id": "cluster-1",
       "cluster_session_id": "session-1",
       "namespace": "namespace",
+      "namespace_pool": false,
       "name": "qwen",
       "display_name": "",
       "description": "",
