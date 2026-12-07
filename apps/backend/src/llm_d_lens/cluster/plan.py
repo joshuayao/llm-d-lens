@@ -218,6 +218,13 @@ class AdoptExistingStoragePlan(StrictModel):
     #: True when the hostPath/NFS source was entered by the operator because the
     #: retained PV could not be read (not verified by Lens).
     source_supplied: bool = Field(default=False, alias="sourceSupplied")
+    #: Where Lens got the prefill (``live``, ``admin-record``, ``storage-record``,
+    #: ``pvc-annotation`` or ``unknown``). A PVC annotation is editor-writable and
+    #: therefore only a prefill; admin scripts verify it against the real PV.
+    source_origin: str | None = Field(default=None, alias="sourceOrigin")
+    #: True only when the source came from a readable PV, administrator record or
+    #: the Lens storage record (never from a PVC annotation).
+    source_verified: bool = Field(default=False, alias="sourceVerified")
 
 
 class StoragePlan(StrictModel):

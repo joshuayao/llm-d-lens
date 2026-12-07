@@ -2071,7 +2071,11 @@ def _storage_satellites_operation(
     if not any(per_namespace.values()):
         return None
     from llm_d_lens.deploy.capabilities import _satellite_storage_bash  # noqa: PLC0415
-    from llm_d_lens.storage.service import _accepted_satellite_owner_ids  # noqa: PLC0415
+    from llm_d_lens.storage.service import (  # noqa: PLC0415
+        _accepted_satellite_owner_ids,
+        _pvc_name,
+        pvc_namespace,
+    )
 
     digest = hashlib.sha256(f"{volume_id}:{','.join(namespaces)}".encode()).hexdigest()[:12].upper()
     delimiter = f"LENS_SATELLITES_{digest}"
@@ -2098,6 +2102,8 @@ def _storage_satellites_operation(
                 "acceptedOwnerIds": accepted_owner_ids,
                 "pvManifest": pv_manifest,
                 "pvcManifest": pvc_manifest,
+                "homePvcName": volume.pvc_name or _pvc_name(volume),
+                "homePvcNamespace": pvc_namespace(volume),
             }
         )
         body = json.dumps({"apiVersion": "v1", "kind": "List", "items": manifests}, indent=2)
@@ -2120,7 +2126,7 @@ def _storage_satellites_operation(
         )
     checks: list[CheckRule] = []
     for namespace in namespaces:
-        for verb in ("get", "create", "patch"):
+        for verb in ("get", "create", "patch", "delete"):
             checks.append(
                 CheckRule(
                     verb=verb,
@@ -2130,8 +2136,22 @@ def _storage_satellites_operation(
                     namespace=namespace,
                 )
             )
-    for verb in ("get", "create", "patch"):
-        checks.append(CheckRule(verb=verb, api_group="", resource="persistentvolumes", scope="cluster"))
+    # The embedded PV recovery deletes a mismatched Lens-owned satellite, so
+    # the cluster-scoped delete is a real requirement, not an optimisation.
+    satellite_reason = (
+        "Creates cluster-scoped PersistentVolumes; needs an administrator unless your identity "
+        "can manage PersistentVolumes."
+    )
+    for verb in ("get", "create", "patch", "delete"):
+        checks.append(
+            CheckRule(
+                verb=verb,
+                api_group="",
+                resource="persistentvolumes",
+                scope="cluster",
+                reason=satellite_reason,
+            )
+        )
     # The operation only needs the pool namespaces, which the administrator
     # script creates first (embedded pool script) and Lens creates first
     # (``cluster.pool`` is the catalog's first operation). Declaring either as a

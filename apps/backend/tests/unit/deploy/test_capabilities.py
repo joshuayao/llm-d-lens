@@ -2715,7 +2715,10 @@ def test_satellite_storage_ssar_requests_the_right_pv_verbs() -> None:
         satellite_storage={**base, "pvExists": False, "pvNeedsReset": True},
     )
     absent_keys = next(spec for spec in absent if spec["id"] == "deploy.satellite_storage")["keys"]
-    assert absent_keys == [caps._ssar_key("create", "", "persistentvolumes")]
+    assert absent_keys == [
+        caps._ssar_key("delete", "", "persistentvolumeclaims", "lens-deploy-01", name=base["pvcName"]),
+        caps._ssar_key("create", "", "persistentvolumes"),
+    ]
 
     mismatched = caps._ssar_operation_specs(
         **common,
@@ -2723,6 +2726,7 @@ def test_satellite_storage_ssar_requests_the_right_pv_verbs() -> None:
     )
     mismatch_keys = next(spec for spec in mismatched if spec["id"] == "deploy.satellite_storage")["keys"]
     assert mismatch_keys == [
+        caps._ssar_key("delete", "", "persistentvolumeclaims", "lens-deploy-01", name=base["pvcName"]),
         caps._ssar_key("delete", "", "persistentvolumes", name=base["pvName"]),
         caps._ssar_key("create", "", "persistentvolumes"),
     ]
@@ -2738,7 +2742,10 @@ def test_satellite_storage_ssar_requests_the_right_pv_verbs() -> None:
         },
     )
     stale_keys = next(spec for spec in stale if spec["id"] == "deploy.satellite_storage")["keys"]
-    assert stale_keys == [caps._ssar_key("patch", "", "persistentvolumes", name=base["pvName"])]
+    assert stale_keys == [
+        caps._ssar_key("delete", "", "persistentvolumeclaims", "lens-deploy-01", name=base["pvcName"]),
+        caps._ssar_key("patch", "", "persistentvolumes", name=base["pvName"]),
+    ]
 
     matching_unbound = caps._ssar_operation_specs(
         **common,
@@ -2753,7 +2760,10 @@ def test_satellite_storage_ssar_requests_the_right_pv_verbs() -> None:
     matching_keys = next(spec for spec in matching_unbound if spec["id"] == "deploy.satellite_storage")["keys"]
     # The bootstrap still applies the existing matching PV manifest, so patch
     # permission is required even without a claimRef reset.
-    assert matching_keys == [caps._ssar_key("patch", "", "persistentvolumes", name=base["pvName"])]
+    assert matching_keys == [
+        caps._ssar_key("delete", "", "persistentvolumeclaims", "lens-deploy-01", name=base["pvcName"]),
+        caps._ssar_key("patch", "", "persistentvolumes", name=base["pvName"]),
+    ]
 
 
 def test_satellite_storage_bash_uses_adopted_volume_names() -> None:
@@ -2796,6 +2806,89 @@ def test_satellite_storage_bash_uses_adopted_volume_names() -> None:
     # The owner check accepts the current id and recorded adopted aliases.
     assert "ACCEPTED_STORAGE_VOLUME_IDS='storage-562d1887 storage-prior'" in script
     assert "for accepted in $ACCEPTED_STORAGE_VOLUME_IDS" in script
+
+
+def test_satellite_storage_bash_aborts_before_any_write_when_the_home_pv_source_mismatches(tmp_path) -> None:
+    import os
+    import subprocess
+
+    from llm_d_lens.deploy import capabilities as caps
+    from llm_d_lens.storage.contracts import (
+        LocalDiskSpec,
+        StorageVolume,
+        StorageVolumeKind,
+        StorageVolumeStatus,
+    )
+    from llm_d_lens.storage.service import _satellite_pv_manifest, _satellite_pvc_manifest
+
+    namespace = "lens-deploy-01"
+    home_namespace = "lens-system-a"
+    volume = StorageVolume(
+        id="storage-spoof",
+        clusterId="cluster-a",
+        name="spoof",
+        kind=StorageVolumeKind.LOCAL_DISK,
+        status=StorageVolumeStatus.READY,
+        capacity="50Gi",
+        readOnly=False,
+        localDisk=LocalDiskSpec(hostPath="/data/models", namespace=home_namespace),
+        pvcName="prism-storage-storage-spoof",
+    )
+    lines = caps._satellite_storage_bash(
+        {
+            "volumeId": volume.id,
+            "acceptedOwnerIds": [volume.id],
+            "pvManifest": _satellite_pv_manifest(volume, namespace=namespace),
+            "pvcManifest": _satellite_pvc_manifest(volume, namespace=namespace),
+            "homePvcName": volume.pvc_name,
+            "homePvcNamespace": home_namespace,
+        }
+    )
+    script = "\n".join(["set -euo pipefail", f"TARGET_NAMESPACE={namespace}", *lines])
+
+    fake_kubectl = tmp_path / "kubectl"
+    fake_kubectl.write_text(
+        "#!/usr/bin/env bash\n"
+        "set -e\n"
+        'all="$*"\n'
+        'case "$1" in\n'
+        "  get)\n"
+        '    case "$2" in\n'
+        "      pvc)\n"
+        '        case "$all" in\n'
+        "          *'jsonpath={.spec.volumeName}'*) printf '%s\\n' \"$HOME_PV\" ;;\n"
+        "          *) exit 0 ;;\n"
+        "        esac ;;\n"
+        "      pv)\n"
+        '        case "$all" in\n'
+        "          *'-o name'*) printf 'persistentvolume/%s\\n' \"$HOME_PV\" ;;\n"
+        "          *'jsonpath={.spec.hostPath.path}'*) printf '%s\\n' \"$LIVE_HOST_PATH\" ;;\n"
+        "          *'jsonpath={.spec.nfs.server}'*) printf '' ;;\n"
+        "          *'jsonpath={.spec.nfs.path}'*) printf '' ;;\n"
+        "          *) exit 0 ;;\n"
+        "        esac ;;\n"
+        "      *) exit 0 ;;\n"
+        "    esac ;;\n"
+        "  annotate|apply|delete|patch)\n"
+        '    printf \'%s\\n\' "$*" >> "$MUTATION_LOG" ;;\n'
+        "  *) exit 0 ;;\n"
+        "esac\n"
+    )
+    fake_kubectl.chmod(0o755)
+    mutation_log = tmp_path / "mutations.log"
+    env = {
+        **os.environ,
+        "PATH": f"{tmp_path}:{os.environ['PATH']}",
+        "HOME_PV": "prism-storage-storage-spoof",
+        "LIVE_HOST_PATH": "/spoofed",
+        "MUTATION_LOG": str(mutation_log),
+    }
+
+    result = subprocess.run(["bash", "-c", script], env=env, capture_output=True, text=True)
+
+    assert result.returncode != 0
+    assert "does not match the plan source" in result.stderr
+    assert not mutation_log.exists()
 
 
 def test_satellite_storage_bash_actually_resets_a_released_pv_and_refuses_foreign(tmp_path) -> None:

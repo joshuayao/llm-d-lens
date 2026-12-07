@@ -828,6 +828,10 @@ def test_static_storage_creates_namespace_pv_and_pvc():
         "name": f"prism-storage-{volume_id}",
         "namespace": expected_ns,
         "labels": {"prism.ai/storage-volume-id": volume_id},
+        "annotations": {
+            "prism.ai/storage-source-kind": "local-disk",
+            "prism.ai/storage-source-host-path": "/data/models",
+        },
     }
     assert pvc_manifest["spec"]["volumeName"] == f"prism-storage-{volume_id}"
     assert _check_tuples(pvc) == {
@@ -876,6 +880,25 @@ def test_static_storage_precreates_satellites_in_known_pool_namespaces(monkeypat
         check.namespace for check in satellite.requirement.checks if check.resource == "persistentvolumeclaims"
     }
     assert {"lens-deploy-01", "lens-deploy-02"} <= check_namespaces
+    assert any(
+        check.verb == "delete" and check.resource == "persistentvolumeclaims" and check.namespace == "lens-deploy-01"
+        for check in satellite.requirement.checks
+    )
+    assert any(
+        check.verb == "delete" and check.resource == "persistentvolumes" and check.scope == "cluster"
+        for check in satellite.requirement.checks
+    )
+    assert any(
+        "Creates cluster-scoped PersistentVolumes" in check.reason
+        for check in satellite.requirement.checks
+        if check.resource == "persistentvolumes"
+    )
+    # The home PVC is annotated with the PV-verified source so a later reuse
+    # inspect does not need to read the cluster-scoped PV. The script compares
+    # the live PV against the plan source before writing anything.
+    assert '"$LENS_LIVE_HOST_PATH" != /data/models' in script
+    assert 'LENS_LIVE_HOST_PATH"' in script
+    assert "prism.ai/storage-source-host-path=$LENS_LIVE_HOST_PATH" in script
     # The home PV operation stays a single-PV manifest; satellites moved out.
     assert len(operations["storage.pv"].apply.manifests) == 1
 

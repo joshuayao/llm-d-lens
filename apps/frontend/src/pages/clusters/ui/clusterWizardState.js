@@ -751,6 +751,8 @@ export function planToWizardFields(plan = {}) {
         nfsPath: storage.nfsPath ?? undefined,
         storageAdoptExisting: storage.adoptExisting ?? undefined,
         storageAdoptSourceUnknown: storage.adoptExisting?.sourceSupplied === true ? true : undefined,
+        storageAdoptSourceOrigin: storage.adoptExisting?.sourceOrigin ?? undefined,
+        storageAdoptSourceVerified: storage.adoptExisting?.sourceVerified ?? undefined,
         secretNamespace: secret.secretNamespace || undefined,
         secretNamespaceMode: secret.secretNamespaceMode || undefined,
         secretName: secret.secretName || undefined,
@@ -873,6 +875,8 @@ export function applyReuseDefaults(state = {}, inspection = {}) {
         // The PV source is unreadable when the inspection could not determine
         // the kind/hostPath; the Storage step then asks the operator for it.
         fields.storageAdoptSourceUnknown = !source.kind;
+        fields.storageAdoptSourceOrigin = source.source || 'unknown';
+        fields.storageAdoptSourceVerified = source.sourceVerified === true;
         fields.storageKind = source.kind || 'local-disk';
         fields.storageNamespace = lensNamespace;
         fields.storageNamespaceMode = 'existing';
@@ -1145,6 +1149,8 @@ export function planConfigFromWizardState(state = {}) {
             // Record that an unreadable PV's source coordinates came from the
             // operator rather than from Lens reading the retained PV.
             sourceSupplied: Boolean(state.storageAdoptSourceUnknown && adoptSourceProvided),
+            ...(text(state.storageAdoptSourceOrigin) ? { sourceOrigin: text(state.storageAdoptSourceOrigin) } : {}),
+            sourceVerified: Boolean(state.storageAdoptSourceVerified),
         }
         : null;
 

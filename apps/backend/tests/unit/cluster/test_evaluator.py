@@ -581,7 +581,15 @@ async def test_lens_fallback_operation_is_lens_when_permitted_and_admin_when_den
 
     operation = _op(
         "storage.satellites",
-        checks=(CheckRule(verb="create", api_group="", resource="persistentvolumes", scope="cluster"),),
+        checks=(
+            CheckRule(
+                verb="create",
+                api_group="",
+                resource="persistentvolumes",
+                scope="cluster",
+                reason="Needs an administrator to create PersistentVolumes.",
+            ),
+        ),
         namespace=None,
         apply_kind="command",
         lens_fallback=True,
@@ -606,6 +614,7 @@ async def test_lens_fallback_operation_is_lens_when_permitted_and_admin_when_den
     )
     assert [entry["id"] for entry in denied.admin_operations] == ["storage.satellites"]
     assert denied.lens_operations == []
+    assert denied.missing[0]["reason"] == "Needs an administrator to create PersistentVolumes."
 
 
 @pytest.mark.asyncio

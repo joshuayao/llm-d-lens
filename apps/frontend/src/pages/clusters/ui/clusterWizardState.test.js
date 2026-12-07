@@ -2436,6 +2436,8 @@ const REUSE_INSPECTION = {
         accessMode: 'ReadWriteMany',
         kind: 'local-disk',
         hostPath: null,
+        source: 'admin-record',
+        sourceVerified: true,
     },
     hfSecret: { name: 'hf-token-926f1a64', namespace: 'lens-system-josh-1' },
     components: [
@@ -2480,9 +2482,56 @@ test('applyReuseDefaults maps inspection evidence to wizard fields', () => {
     assert.equal(fields.hfTokenExternal, true);
     assert.equal(fields.secretName, 'hf-token-926f1a64');
     assert.equal(fields.storageAdoptExisting.pvcName, 'prism-storage-storage-07754e68');
+    assert.equal(fields.storageAdoptSourceOrigin, 'admin-record');
+    assert.equal(fields.storageAdoptSourceVerified, true);
     assert.equal(fields.storageKind, 'local-disk');
     assert.equal(fields.storageCapacity, '50Gi');
     assert.equal(fields.storageNamespaceMode, 'existing');
+});
+
+test('a reused known storage source does not ask for hostPath again', () => {
+    const inspection = {
+        ...REUSE_INSPECTION,
+        storage: {
+            ...REUSE_INSPECTION.storage,
+            kind: 'local-disk',
+            hostPath: '/mnt/data/huggingface-cache',
+            source: 'pvc-annotation',
+            sourceVerified: false,
+        },
+    };
+    const fields = applyReuseDefaults({ lensNamespace: 'lens-system-josh-1' }, inspection);
+
+    assert.equal(fields.storageAdoptSourceUnknown, false);
+    assert.equal(fields.storageAdoptSourceOrigin, 'pvc-annotation');
+    assert.equal(fields.storageAdoptSourceVerified, false);
+    assert.equal(fields.hostPath, '/mnt/data/huggingface-cache');
+
+    const state = { ...FULL_STATE, ...fields, storageCapacity: '50Gi' };
+    assert.equal(storageStepValid(state), true);
+    assert.equal(wizardStepCanAdvance('storage', state), true);
+});
+
+test('a reused existing HF secret satisfies the review step without a token', () => {
+    const fields = applyReuseDefaults({ lensNamespace: 'lens-system-josh-1' }, REUSE_INSPECTION);
+    const state = {
+        ...FULL_STATE,
+        ...fields,
+        hfToken: '',
+        hfTokenSaved: false,
+        storageCapacity: '50Gi',
+        permissionsSufficient: true,
+        permissionsFresh: true,
+    };
+
+    assert.equal(fields.hfTokenExternal, true);
+    assert.equal(state.secretName, 'hf-token-926f1a64');
+    assert.equal(hfTokenSatisfiedForRun(state), true);
+    assert.equal(wizardStepCanAdvance('review', state), true);
+    assert.equal(
+        planConfigFromWizardState(state).hfTokenSecret.tokenSource,
+        'existing-secret:hf-token-926f1a64',
+    );
 });
 
 test('a reused existing monitoring stack needs no Prometheus URL', () => {
@@ -2606,6 +2655,7 @@ test('planConfigFromWizardState preserves adopted names and the existing secret'
     assert.deepEqual(plan.storage.adoptExisting, {
         ...REUSE_INSPECTION.suggestions.storage.adoptExisting,
         sourceSupplied: false,
+        sourceVerified: false,
     });
     assert.equal(plan.storage.accessMode, 'ReadWriteMany');
     assert.equal(plan.hfTokenSecret.tokenSource, 'existing-secret:hf-token-926f1a64');

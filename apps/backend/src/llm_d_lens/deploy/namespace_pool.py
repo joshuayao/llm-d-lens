@@ -1498,7 +1498,9 @@ async def render_pool_admin_script(
     from llm_d_lens.deploy.capabilities import _satellite_storage_bash  # noqa: PLC0415
     from llm_d_lens.storage.service import (  # noqa: PLC0415 - optional module dependency
         _accepted_satellite_owner_ids,
+        _pvc_name,
         model_cache_volumes_for_cluster,
+        pvc_namespace,
         satellite_manifests_for_namespaces,
     )
 
@@ -1560,6 +1562,8 @@ async def render_pool_admin_script(
                     "acceptedOwnerIds": accepted_owner_ids,
                     "pvManifest": pv_manifest,
                     "pvcManifest": pvc_manifest,
+                    "homePvcName": volume.pvc_name or _pvc_name(volume),
+                    "homePvcNamespace": pvc_namespace(volume),
                 }
             )
             satellite_json = json.dumps(

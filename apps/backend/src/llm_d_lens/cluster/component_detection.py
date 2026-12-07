@@ -75,6 +75,7 @@ __all__ = [
     "read_marker_components",
     "read_marker_created_crds",
     "read_marker_namespaces",
+    "read_storage_sources",
     "merge_namespace_ownership",
     "namespace_ownership",
     "persist_admin_namespace_ownership",
@@ -3438,6 +3439,45 @@ def read_marker_namespaces(data: Mapping[str, Any]) -> dict[str, dict[str, Any]]
             "source": "admin",
         }
     return entries
+
+
+def read_storage_sources(data: Mapping[str, Any]) -> dict[str, dict[str, Any]]:
+    """Parse per-PVC storage sources out of an admin verification record.
+
+    The administrator script records ``storage.<safe>.pvcName`` and
+    ``storage.<safe>.sourceKind`` (+ ``hostPath`` or ``nfsServer``/``nfsPath``)
+    after reading each Lens-labelled home PVC's PersistentVolume.
+    """
+    raw: dict[str, dict[str, str]] = {}
+    for raw_key, raw_value in (data or {}).items():
+        key = str(raw_key)
+        if not key.startswith("storage."):
+            continue
+        safe, _, field_name = key[len("storage.") :].rpartition(".")
+        if not safe or not field_name:
+            continue
+        raw.setdefault(safe, {})[field_name] = str(raw_value)
+    sources: dict[str, dict[str, Any]] = {}
+    for entry in raw.values():
+        pvc_name = str(entry.get("pvcName") or "").strip()
+        kind = str(entry.get("sourceKind") or "").strip()
+        if not pvc_name or kind not in {"local-disk", "nfs"}:
+            continue
+        source: dict[str, Any] = {"kind": kind}
+        if kind == "local-disk":
+            host_path = str(entry.get("hostPath") or "").strip()
+            if not host_path:
+                continue
+            source["hostPath"] = host_path
+        else:
+            server = str(entry.get("nfsServer") or "").strip()
+            path = str(entry.get("nfsPath") or "").strip()
+            if not server or not path:
+                continue
+            source["nfsServer"] = server
+            source["nfsPath"] = path
+        sources[pvc_name] = source
+    return sources
 
 
 def merge_namespace_ownership(

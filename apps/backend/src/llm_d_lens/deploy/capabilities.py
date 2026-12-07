@@ -1592,6 +1592,7 @@ async def _resolve_satellite_storage(
         _satellite_pv_name,
         _satellite_pvc_manifest,
         get_ready_volume,
+        pvc_namespace,
         satellite_storage_status,
         volume_source_unknown,
     )
@@ -1653,6 +1654,8 @@ async def _resolve_satellite_storage(
     return {
         "volumeId": volume.id,
         "acceptedOwnerIds": sorted(_accepted_satellite_owner_ids(volume)),
+        "homePvcName": _pvc_name(volume),
+        "homePvcNamespace": pvc_namespace(volume),
         "pvcName": status["pvcName"],
         "pvName": status["pvName"],
         "pvcBound": status["pvcBound"],
@@ -1832,8 +1835,12 @@ def _ssar_operation_specs(
             # asks the owner to supply it.
             return operations
         pv_name = str(satellite_storage.get("pvName") or "") or None
+        pvc_name = str(satellite_storage.get("pvcName") or "") or None
         satellite_keys: list[tuple[str, ...]] = []
         if not satellite_storage.get("pvcBound"):
+            # The recovery block may delete a claim whose volumeName no longer
+            # matches the satellite PV or whose phase is Lost.
+            satellite_keys.append(_ssar_key("delete", "", "persistentvolumeclaims", namespace, name=pvc_name))
             pv_exists = bool(satellite_storage.get("pvExists", True))
             spec_matches = bool(satellite_storage.get("pvSpecMatches", True))
             if not pv_exists:
@@ -2585,10 +2592,30 @@ def _satellite_storage_bash(satellite_storage: Mapping[str, Any]) -> list[str]:
     if not pv_name or not pvc_name:
         return []
     spec = pv.get("spec") or {}
-    from llm_d_lens.storage.service import _canonical_quantity  # noqa: PLC0415
+    from llm_d_lens.storage.service import _canonical_quantity, storage_source_guard_bash  # noqa: PLC0415
 
     capacity = _canonical_quantity(str((spec.get("capacity") or {}).get("storage") or ""))
+    if "nfs" in spec:
+        expected_source = {
+            "prism.ai/storage-source-kind": "nfs",
+            "prism.ai/storage-source-nfs-server": str((spec.get("nfs") or {}).get("server") or ""),
+            "prism.ai/storage-source-nfs-path": str((spec.get("nfs") or {}).get("path") or ""),
+        }
+    else:
+        expected_source = {
+            "prism.ai/storage-source-kind": "local-disk",
+            "prism.ai/storage-source-host-path": str((spec.get("hostPath") or {}).get("path") or ""),
+        }
+    home_pvc_name = str(satellite_storage.get("homePvcName") or pvc_name)
+    home_pvc_namespace = str(satellite_storage.get("homePvcNamespace") or "")
+    guard = storage_source_guard_bash(
+        expected_source,
+        home_pvc_name=home_pvc_name,
+        home_pvc_namespace=home_pvc_namespace,
+        annotate=True,
+    )
     lines = [
+        *guard,
         f"PV_NAME={shlex.quote(pv_name)}",
         f"PVC_NAME={shlex.quote(pvc_name)}",
         f"STORAGE_VOLUME_ID={shlex.quote(volume_id)}",

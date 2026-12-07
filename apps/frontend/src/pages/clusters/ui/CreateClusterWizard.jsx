@@ -531,6 +531,8 @@ export function CreateClusterWizard({ onClose, onCreated }) {
     const [nfsPath, setNfsPath] = useState('');
     const [storageAdoptExisting, setStorageAdoptExisting] = useState(null);
     const [storageAdoptSourceUnknown, setStorageAdoptSourceUnknown] = useState(false);
+    const [storageAdoptSourceOrigin, setStorageAdoptSourceOrigin] = useState('');
+    const [storageAdoptSourceVerified, setStorageAdoptSourceVerified] = useState(false);
     const [storageNodes, setStorageNodes] = useState([]);
     // Namespace-reuse inspection (plan-agnostic discovery after Basic Info).
     const [reuseInspection, setReuseInspection] = useState(null);
@@ -736,6 +738,8 @@ export function CreateClusterWizard({ onClose, onCreated }) {
         secretName,
         storageAdoptExisting,
         storageAdoptSourceUnknown,
+        storageAdoptSourceOrigin,
+        storageAdoptSourceVerified,
         handoffNamespace,
         hfToken,
         hfTokenSaved,
@@ -851,6 +855,12 @@ export function CreateClusterWizard({ onClose, onCreated }) {
         if (fields.storageAdoptExisting !== undefined) setStorageAdoptExisting(fields.storageAdoptExisting || null);
         if (fields.storageAdoptSourceUnknown !== undefined) {
             setStorageAdoptSourceUnknown(Boolean(fields.storageAdoptSourceUnknown));
+        }
+        if (fields.storageAdoptSourceOrigin !== undefined) {
+            setStorageAdoptSourceOrigin(fields.storageAdoptSourceOrigin || '');
+        }
+        if (fields.storageAdoptSourceVerified !== undefined) {
+            setStorageAdoptSourceVerified(Boolean(fields.storageAdoptSourceVerified));
         }
         if (fields.lensNamespaceReused !== undefined) setLensNamespaceReused(Boolean(fields.lensNamespaceReused));
         if (fields.hfTokenExternal !== undefined) setHfTokenExternalReuse(Boolean(fields.hfTokenExternal));
@@ -3142,7 +3152,9 @@ export function CreateClusterWizard({ onClose, onCreated }) {
                                             : nfsServer.trim() && nfsPath.trim())
                                             ? 'Source supplied: Lens will use these coordinates for namespace-local mounts.'
                                             : 'Its PersistentVolume source is unreadable with your kubeconfig. Enter the existing hostPath (or NFS server/path) so deployments in other namespaces can mount it.')
-                                        : 'The retained PersistentVolume source is verified; Lens only reads this claim.'}
+                                        : storageAdoptSourceVerified
+                                            ? 'The retained PersistentVolume source is verified; Lens only reads this claim.'
+                                            : 'Source prefilled from an editable PVC annotation. The administrator script verifies it against the PersistentVolume and stops without changes on mismatch.'}
                                 </p>
                             </div>
                         )}

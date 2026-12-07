@@ -53,6 +53,10 @@ class FakeRunner:
         return FakeResult(0 if self.ok else 1, stderr="" if self.ok else "boom")
 
 
+async def _home_source_matches(*_args, **_kwargs) -> bool:
+    return True
+
+
 def _local_disk_volume(**overrides) -> StorageVolume:
     defaults = {
         "clusterId": "cluster-1",
@@ -147,6 +151,7 @@ async def test_ensure_mount_in_namespace_creates_satellite_pv_and_pvc_for_nfs(mo
     """
     runner = FakeRunner(ok=True)
     monkeypatch.setattr(storage_service, "scoped_runner", lambda cluster_id: runner)
+    monkeypatch.setattr(storage_service, "_home_pv_source_matches", _home_source_matches)
 
     async def _no_op_namespace(namespace, *, cluster_id):
         return None
@@ -220,6 +225,7 @@ async def test_ensure_mount_in_namespace_resets_a_released_satellite_pv(monkeypa
 
     runner = ReleasedRunner()
     monkeypatch.setattr(storage_service, "scoped_runner", lambda cluster_id: runner)
+    monkeypatch.setattr(storage_service, "_home_pv_source_matches", _home_source_matches)
 
     async def _no_op_namespace(namespace, *, cluster_id):
         return None
@@ -264,6 +270,7 @@ async def test_ensure_mount_in_namespace_recreates_a_spec_mismatched_satellite_p
 
     runner = MismatchRunner()
     monkeypatch.setattr(storage_service, "scoped_runner", lambda cluster_id: runner)
+    monkeypatch.setattr(storage_service, "_home_pv_source_matches", _home_source_matches)
 
     async def _no_op_namespace(namespace, *, cluster_id):
         return None
@@ -316,6 +323,7 @@ async def test_reconcile_satellite_volume_does_not_patch_a_missing_pv(monkeypatc
     monkeypatch.setattr(storage_service, "satellite_storage_status", _status)
     runner = FakeRunner(ok=True)
     monkeypatch.setattr(storage_service, "scoped_runner", lambda _cid: runner)
+    monkeypatch.setattr(storage_service, "_home_pv_source_matches", _home_source_matches)
 
     result = await storage_service.reconcile_satellite_volume(
         volume, namespace="lens-deploy-01", cluster_id="cluster-1"
@@ -1809,6 +1817,52 @@ async def test_check_create_volume_permissions_targets_the_cluster_lens_namespac
 
 
 @pytest.mark.asyncio
+async def test_check_create_volume_permissions_keeps_satellite_rules_separate_from_the_home_pvc_gate(monkeypatch):
+    from llm_d_lens.cluster import evaluator
+    from llm_d_lens.deploy import namespace_pool
+
+    monkeypatch.setattr(namespace_pool, "standard_pool_namespaces", lambda _cid: ["lens-deploy-01"])
+    monkeypatch.setattr(
+        storage_service,
+        "satellite_manifests_for_namespaces",
+        lambda *_args, **_kwargs: [{"kind": "PersistentVolume"}],
+    )
+    monkeypatch.setattr(storage_service, "namespace_exists", lambda *_a, **_kw: _async_val(False))
+    monkeypatch.setattr(storage_service, "_namespace_has_service_account", lambda *_a, **_kw: _async_val(True))
+    captured: list[object] = []
+
+    async def ssar(_cid, rules):
+        captured.extend(rules)
+        return {
+            evaluator._resource_key(rule, rule.namespace if rule.scope == "namespace" else None): not (
+                rule.resource == "persistentvolumeclaims"
+                and rule.scope == "namespace"
+                and rule.namespace == "lens-deploy-01"
+                and rule.verb == "delete"
+            )
+            for rule in rules
+        }
+
+    monkeypatch.setattr(storage_service, "_submit_storage_ssar", ssar)
+    volume = _local_disk_volume(
+        localDisk=LocalDiskSpec(hostPath="/data/models"),
+        purposes=[StorageVolumePurpose.MODEL_CACHE],
+    )
+
+    allowed, missing, _warnings = await storage_service.check_create_volume_permissions("cluster-1", volume)
+
+    assert allowed is False
+    assert any(
+        rule.resource == "persistentvolumeclaims" and rule.scope == "namespace" and rule.namespace == "lens-deploy-01"
+        for rule in captured
+    )
+    assert any(rule.resource == "persistentvolumeclaims" and rule.namespace == "lens-deploy-01" for rule in missing)
+    # The denied satellite rule must not flip pvc_allowed and re-request
+    # namespace-create permission for an existing kubeconfig namespace.
+    assert not any(rule.resource == "namespaces" for rule in missing)
+
+
+@pytest.mark.asyncio
 async def test_model_cache_scan_ssar_succeeds_with_the_storage_operator_role(monkeypatch):
     from llm_d_lens.cluster import evaluator
     from llm_d_lens.cluster.evaluator import storage_operator_role_manifest
@@ -2958,15 +3012,54 @@ async def test_delete_preflight_checks_cluster_wide_pvc_for_satellites(monkeypat
 
 @pytest.mark.asyncio
 async def test_delete_volume_objects_can_keep_kubernetes_objects(monkeypatch):
-    runner = FakeRunner(ok=True)
-    monkeypatch.setattr(storage_service, "scoped_runner", lambda cluster_id: runner)
     volume = _local_disk_volume(
         status=StorageVolumeStatus.READY,
         pvcName="prism-storage-abc",
         pvName="prism-storage-abc",
     )
+
+    class KeepRunner:
+        def __init__(self):
+            self.calls: list[list[str]] = []
+
+        async def run(self, argv, **_kwargs):
+            self.calls.append(list(argv))
+            if argv[:2] == ["kubectl", "get"] and argv[2] == "pvc":
+                return FakeResult(
+                    0,
+                    stdout=json.dumps(
+                        {
+                            "metadata": {
+                                "name": "prism-storage-abc",
+                                "labels": {"prism.ai/storage-volume-id": volume.id},
+                            },
+                            "spec": {"volumeName": "prism-storage-abc"},
+                        }
+                    ),
+                )
+            if argv[:2] == ["kubectl", "get"] and argv[2] == "pv":
+                return FakeResult(
+                    0,
+                    stdout=json.dumps(
+                        {
+                            "metadata": {"name": "prism-storage-abc"},
+                            "spec": {"hostPath": {"path": "/data/models"}},
+                        }
+                    ),
+                )
+            return FakeResult(0)
+
+    runner = KeepRunner()
+    monkeypatch.setattr(storage_service, "scoped_runner", lambda cluster_id: runner)
     await delete_volume_objects(volume, cluster_id="cluster-1", keep_kubernetes_objects=True)
-    assert runner.calls == []
+    # The retained PVC keeps its source annotations even though the record is
+    # about to be deleted; no Kubernetes object is deleted.
+    annotate_calls = [call for call in runner.calls if call[:3] == ["kubectl", "annotate", "pvc"]]
+    assert annotate_calls
+    assert "prism.ai/storage-source-kind=local-disk" in annotate_calls[0]
+    assert "prism.ai/storage-source-host-path=/data/models" in annotate_calls[0]
+    assert not any(call[:3] == ["kubectl", "delete", "pvc"] for call in runner.calls)
+    assert not any(call[:3] == ["kubectl", "delete", "pv"] for call in runner.calls)
 
 
 @pytest.mark.asyncio
@@ -3007,6 +3100,7 @@ async def test_verify_delete_volume_keeping_kubernetes_objects_removes_only_the_
     store.create(vol)
     monkeypatch.setattr(storage_service, "list_execution_refs", lambda _vid: [])
     monkeypatch.setattr(storage_service, "list_model_cache_refs", lambda _vid: [])
+    monkeypatch.setattr(storage_service, "scoped_runner", lambda _cid: FakeRunner(ok=True))
 
     async def _unexpected_probe(*_args, **_kwargs):
         raise AssertionError("Kubernetes storage must not be probed when objects are kept")
@@ -3209,7 +3303,7 @@ async def test_concurrent_adoptions_cannot_both_claim_the_same_pair(tmp_path, mo
             if argv[:2] == ["kubectl", "get"] and argv[2] == "pv":
                 await pv_barrier.wait()
                 return FakeResult(0, stdout=json.dumps({"items": [pv]}))
-            if argv[:2] == ["kubectl", "get"] and argv[2] == "pvc":
+            if argv[:2] == ["kubectl", "get"] and argv[2] == "pvc" and "-l" in argv:
                 await pvc_barrier.wait()
                 return FakeResult(0, stdout=json.dumps({"items": [pvc]}))
             if argv[:2] == ["kubectl", "patch"]:
@@ -3528,6 +3622,7 @@ def test_adopted_volume_satellite_names_follow_the_recorded_pvc():
 async def test_ensure_mount_in_namespace_uses_adopted_names_for_the_satellite(monkeypatch):
     runner = FakeRunner(ok=True)
     monkeypatch.setattr(storage_service, "scoped_runner", lambda cluster_id: runner)
+    monkeypatch.setattr(storage_service, "_home_pv_source_matches", _home_source_matches)
 
     async def _no_op_namespace(namespace, *, cluster_id):
         return None

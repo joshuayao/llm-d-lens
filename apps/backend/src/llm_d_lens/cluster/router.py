@@ -3102,7 +3102,12 @@ def _inspect_presence_from_record(
     return None
 
 
-async def _inspect_storage(runner: Any, namespace: str) -> list[dict[str, Any]]:
+async def _inspect_storage(
+    runner: Any,
+    namespace: str,
+    *,
+    admin_sources: Mapping[str, Mapping[str, Any]] | None = None,
+) -> list[dict[str, Any]]:
     payload = await _inspect_kubectl_json(
         runner,
         ["kubectl", "get", "persistentvolumeclaims", "-n", namespace, "-l", "prism.ai/storage-volume-id", "-o", "json"],
@@ -3143,8 +3148,16 @@ async def _inspect_storage(runner: Any, namespace: str) -> list[dict[str, Any]]:
             capacity = capacity or ((pv_spec.get("capacity") or {}).get("storage"))
             access_modes = pv_spec.get("accessModes") or access_modes
         source = "live"
+        if not kind and admin_sources:
+            recorded = admin_sources.get(pvc_name)
+            if isinstance(recorded, Mapping):
+                kind = str(recorded.get("kind") or "") or None
+                host_path = str(recorded.get("hostPath") or "") or None
+                nfs_server = str(recorded.get("nfsServer") or "") or None
+                nfs_path = str(recorded.get("nfsPath") or "") or None
+                if kind:
+                    source = "admin-record"
         if not kind:
-            # The PV is cluster-scoped and often unreadable to an edit identity.
             # A retained Lens storage record may still hold the source.
             from llm_d_lens.storage.service import default_store  # noqa: PLC0415
 
@@ -3161,6 +3174,17 @@ async def _inspect_storage(runner: Any, namespace: str) -> list[dict[str, Any]]:
                         break
             except Exception:  # noqa: BLE001 - the record store is optional evidence
                 source = "unknown"
+        if not kind:
+            # The PV is cluster-scoped and often unreadable to an edit identity.
+            # A PVC annotation is edit-writable, so it is the last resort and
+            # only prefills the wizard; every write path verifies it against
+            # the real home PV before modifying anything.
+            from llm_d_lens.storage.service import storage_source_from_annotations  # noqa: PLC0415
+
+            annotated = storage_source_from_annotations(metadata.get("annotations"))
+            if annotated is not None:
+                kind, host_path, nfs_server, nfs_path = annotated
+                source = "pvc-annotation"
         candidates.append(
             {
                 "pvcName": pvc_name,
@@ -3174,6 +3198,7 @@ async def _inspect_storage(runner: Any, namespace: str) -> list[dict[str, Any]]:
                 "nfsPath": nfs_path,
                 "createdAt": metadata.get("creationTimestamp"),
                 "source": source if kind else "unknown",
+                "sourceVerified": bool(kind and source != "pvc-annotation"),
             }
         )
     candidates.sort(key=lambda entry: str(entry.get("createdAt") or ""), reverse=True)
@@ -3206,9 +3231,13 @@ async def _inspect_secret_names_from_rules(runner: Any, namespace: str) -> list[
     return sorted(set(names))
 
 
-async def _inspect_hf_secret(runner: Any, namespace: str, cluster_id: str) -> dict[str, Any] | None:
+async def _inspect_hf_secret(
+    runner: Any, namespace: str, cluster_id: str, *, recorded_name: str | None = None
+) -> dict[str, Any] | None:
     """A readable namespace Secret containing ``HF_TOKEN`` (names only, never values)."""
     candidates: list[str] = ["lens-hf-token"]
+    if recorded_name:
+        candidates.append(str(recorded_name))
     listing = await _inspect_kubectl_json(runner, ["kubectl", "get", "secrets", "-n", namespace, "-o", "json"])
     items = listing.get("items") if isinstance(listing, Mapping) else None
     for item in items or []:
@@ -3286,6 +3315,8 @@ def _inspect_synthetic_plan(
                 "ownerId": storage.get("ownerId"),
                 "capacity": storage.get("capacity") or "100Gi",
                 "accessMode": storage.get("accessMode") or "ReadWriteMany",
+                "sourceOrigin": storage.get("source"),
+                "sourceVerified": bool(storage.get("sourceVerified")),
             },
         }
     else:
@@ -3416,21 +3447,33 @@ async def inspect_lens_namespace(
     authz_live = await _inspect_authz_present(runner, namespace) if exists else False
     image_prepull_live = await _inspect_image_prepull(runner, namespace) if exists else False
     authz_host = _default_lens_host()
-    storage_candidates = await _inspect_storage(runner, namespace) if exists else []
-    storage = storage_candidates[0] if storage_candidates else None
-    if storage is not None and not storage.get("kind"):
-        warnings.append("The retained PersistentVolume is not readable; its source kind stays unknown.")
-    hf_secret = await _inspect_hf_secret(runner, namespace, cluster.id) if exists else None
     evidence, evidence_source = await component_detection.read_admin_evidence(
         runner,
         SimpleNamespace(lens_namespace=namespace),
         handoff_namespaces=(kubeconfig_namespace, namespace),
     )
+    admin_record = evidence_source == component_detection.ADMIN_VERIFICATION_SOURCE
+    admin_storage_sources = (
+        component_detection.read_storage_sources(evidence or {}) if admin_record and evidence else None
+    )
+    storage_candidates = (
+        await _inspect_storage(runner, namespace, admin_sources=admin_storage_sources) if exists else []
+    )
+    storage = storage_candidates[0] if storage_candidates else None
+    if storage is not None and not storage.get("kind"):
+        warnings.append(
+            "The retained PersistentVolume source is not readable and no PVC annotation or administrator "
+            "record supplies it; its source kind stays unknown."
+        )
+    hf_secret = (
+        await _inspect_hf_secret(runner, namespace, cluster.id, recorded_name=cluster.hf_token_secret_name)
+        if exists
+        else None
+    )
     verified_at = str((evidence or {}).get("completedAt") or (evidence or {}).get("verifiedAt") or "") or None
     # Build the probe plan from the evidence-derived accelerators/monitoring so
     # live detection covers the components a legacy namespace may contain.
     evidence_components = component_detection.read_marker_components(evidence or {}) if evidence else {}
-    admin_record = evidence_source == component_detection.ADMIN_VERIFICATION_SOURCE
     # Live reads are authoritative. Only the administrator verification record
     # (never the edit-writable legacy marker) may fill an unreadable answer.
     authz_present = authz_live

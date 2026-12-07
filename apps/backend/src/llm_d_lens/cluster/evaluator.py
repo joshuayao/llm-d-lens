@@ -237,10 +237,11 @@ def _allowed_from_review(item: Mapping[str, Any]) -> bool:
     return allowed
 
 
-def _missing_rule(key: tuple[str, ...]) -> dict[str, Any]:
+def _missing_rule(key: tuple[str, ...], *, reason: str = "") -> dict[str, Any]:
+    rule: dict[str, Any]
     if key[0] == _RESOURCE:
         _, verb, api_group, resource, subresource, namespace, name = key
-        rule: dict[str, Any] = {
+        rule = {
             "verb": verb,
             "apiGroup": api_group,
             "resource": resource,
@@ -252,9 +253,12 @@ def _missing_rule(key: tuple[str, ...]) -> dict[str, Any]:
             rule["namespace"] = namespace
         if name:
             rule["name"] = name
-        return rule
-    _, verb, path = key
-    return {"verb": verb, "path": path}
+    else:
+        _, verb, path = key
+        rule = {"verb": verb, "path": path}
+    if reason:
+        rule["reason"] = reason
+    return rule
 
 
 def _parse_review_documents(stdout: str) -> list[dict[str, Any]]:
@@ -1331,6 +1335,23 @@ def _operation_check_keys(operation: Any) -> tuple[list[tuple[str, ...]], list[A
     return keys, unbound
 
 
+def _operation_check_reasons(operation: Any) -> dict[tuple[str, ...], str]:
+    """Missing-rule explanations declared on an operation's checks, keyed like the SSAR keys."""
+    reasons: dict[tuple[str, ...], str] = {}
+    for check in operation.requirement.checks:
+        reason = str(getattr(check, "reason", "") or "").strip()
+        if not reason:
+            continue
+        if check.scope == "namespace":
+            namespace = check.namespace or operation.namespace
+            if not namespace:
+                continue
+            reasons[_resource_key(check, namespace)] = reason
+        else:
+            reasons[_resource_key(check, None)] = reason
+    return reasons
+
+
 _MARKER_NODE_PORT_MIN = 30000
 _MARKER_NODE_PORT_MAX = 32767
 _MARKER_DIGITS_RE = re.compile(r"^\d+\Z")
@@ -1945,7 +1966,8 @@ async def evaluate_operations(
         )
         denied_keys = [key for key in operation_keys[operation.id] if answers.get(key) is not True]
         denied_keys_by_id[operation.id] = denied_keys
-        denied_rules = [_missing_rule(key) for key in denied_keys]
+        check_reasons = _operation_check_reasons(operation)
+        denied_rules = [_missing_rule(key, reason=check_reasons.get(key, "")) for key in denied_keys]
         wildcard_denied = requires_wildcard and not cluster_wildcard_allowed
         wildcard_denied_by_id[operation.id] = wildcard_denied
         if wildcard_denied:

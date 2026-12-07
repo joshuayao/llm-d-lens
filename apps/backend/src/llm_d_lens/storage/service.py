@@ -441,6 +441,309 @@ def pv_manifest(
 #: Backward-compatible alias for callers that imported the old private name.
 _pv_manifest = pv_manifest
 
+#: PVC annotations recording the static source. They let a later reuse inspect
+#: recover hostPath/NFS coordinates even when the edit identity cannot read the
+#: cluster-scoped PersistentVolume and the Lens storage record is gone.
+STORAGE_SOURCE_KIND_ANNOTATION = "prism.ai/storage-source-kind"
+STORAGE_SOURCE_HOST_PATH_ANNOTATION = "prism.ai/storage-source-host-path"
+STORAGE_SOURCE_NFS_SERVER_ANNOTATION = "prism.ai/storage-source-nfs-server"
+STORAGE_SOURCE_NFS_PATH_ANNOTATION = "prism.ai/storage-source-nfs-path"
+
+
+def storage_source_annotations(volume: StorageVolume) -> dict[str, str]:
+    """The source annotations for a static local-disk/nfs volume."""
+    if volume.kind == StorageVolumeKind.LOCAL_DISK:
+        host_path = str(volume.local_disk.host_path or "") if volume.local_disk is not None else ""
+        if host_path:
+            return {
+                STORAGE_SOURCE_KIND_ANNOTATION: "local-disk",
+                STORAGE_SOURCE_HOST_PATH_ANNOTATION: host_path,
+            }
+        return {}
+    if volume.kind == StorageVolumeKind.NFS and volume.nfs is not None:
+        server = str(volume.nfs.server or "")
+        path = str(volume.nfs.path or "")
+        if server and path:
+            return {
+                STORAGE_SOURCE_KIND_ANNOTATION: "nfs",
+                STORAGE_SOURCE_NFS_SERVER_ANNOTATION: server,
+                STORAGE_SOURCE_NFS_PATH_ANNOTATION: path,
+            }
+    return {}
+
+
+def storage_source_annotations_from_pv_spec(spec: Mapping[str, Any] | None) -> dict[str, str]:
+    """The verified source annotations read from a live PersistentVolume spec."""
+    if not isinstance(spec, Mapping):
+        return {}
+    if "hostPath" in spec:
+        host_path = str((spec.get("hostPath") or {}).get("path") or "")
+        if host_path:
+            return {
+                STORAGE_SOURCE_KIND_ANNOTATION: "local-disk",
+                STORAGE_SOURCE_HOST_PATH_ANNOTATION: host_path,
+            }
+        return {}
+    if "nfs" in spec:
+        nfs = spec.get("nfs") or {}
+        server = str(nfs.get("server") or "")
+        path = str(nfs.get("path") or "")
+        if server and path:
+            return {
+                STORAGE_SOURCE_KIND_ANNOTATION: "nfs",
+                STORAGE_SOURCE_NFS_SERVER_ANNOTATION: server,
+                STORAGE_SOURCE_NFS_PATH_ANNOTATION: path,
+            }
+    return {}
+
+
+def storage_source_from_annotations(
+    annotations: Mapping[str, Any] | None,
+) -> tuple[str, str | None, str | None, str | None] | None:
+    """Read ``(kind, hostPath, nfsServer, nfsPath)`` from source annotations."""
+    if not isinstance(annotations, Mapping):
+        return None
+    kind = str(annotations.get(STORAGE_SOURCE_KIND_ANNOTATION) or "").strip()
+    if kind == "local-disk":
+        host_path = str(annotations.get(STORAGE_SOURCE_HOST_PATH_ANNOTATION) or "").strip()
+        return ("local-disk", host_path or None, None, None) if host_path else None
+    if kind == "nfs":
+        server = str(annotations.get(STORAGE_SOURCE_NFS_SERVER_ANNOTATION) or "").strip()
+        path = str(annotations.get(STORAGE_SOURCE_NFS_PATH_ANNOTATION) or "").strip()
+        return ("nfs", None, server or None, path or None) if server and path else None
+    return None
+
+
+def storage_source_guard_bash(
+    expected: Mapping[str, Any] | None,
+    *,
+    home_pvc_name: str,
+    home_pvc_namespace: str,
+    annotate: bool = True,
+) -> list[str]:
+    """Bash guard that verifies a home PVC/PV source before any satellite write.
+
+    ``expected`` uses the source-annotation keys. When the home PVC exists,
+    the block reads its real PersistentVolume and exits non-zero before any
+    modification if the PV is unreadable or its hostPath/NFS coordinates differ
+    from the plan. Annotations are only written from the verified PV values.
+    """
+    if not isinstance(expected, Mapping) or not home_pvc_name or not home_pvc_namespace:
+        return []
+    kind = str(expected.get(STORAGE_SOURCE_KIND_ANNOTATION) or "")
+    host_path = _sanitize_bash_comment(expected.get(STORAGE_SOURCE_HOST_PATH_ANNOTATION))
+    nfs_server = _sanitize_bash_comment(expected.get(STORAGE_SOURCE_NFS_SERVER_ANNOTATION))
+    nfs_path = _sanitize_bash_comment(expected.get(STORAGE_SOURCE_NFS_PATH_ANNOTATION))
+    if kind == "local-disk" and not host_path:
+        return []
+    if kind == "nfs" and not (nfs_server and nfs_path):
+        return []
+    if kind not in {"local-disk", "nfs"}:
+        return []
+
+    q_name = shlex.quote(home_pvc_name)
+    q_namespace = shlex.quote(home_pvc_namespace)
+    q_kind = shlex.quote(kind)
+    q_host = shlex.quote(host_path)
+    q_server = shlex.quote(nfs_server)
+    q_path = shlex.quote(nfs_path)
+    lines = [
+        f"LENS_HOME_PVC_NAME={q_name}",
+        f"LENS_HOME_PVC_NAMESPACE={q_namespace}",
+        ('if kubectl get pvc "$LENS_HOME_PVC_NAME" --namespace "$LENS_HOME_PVC_NAMESPACE" >/dev/null 2>&1; then'),
+        (
+            '  LENS_HOME_PV_NAME="$(kubectl get pvc "$LENS_HOME_PVC_NAME" --namespace '
+            '"$LENS_HOME_PVC_NAMESPACE" -o jsonpath=\'{.spec.volumeName}\' 2>/dev/null || true)"'
+        ),
+        '  if [ -z "$LENS_HOME_PV_NAME" ]; then',
+        (
+            '    echo "Refusing to modify satellite storage: cannot determine the PersistentVolume '
+            'for $LENS_HOME_PVC_NAMESPACE/$LENS_HOME_PVC_NAME." >&2'
+        ),
+        "    exit 1",
+        "  fi",
+        ('  if ! LENS_HOME_PV_PROBE="$(kubectl get pv "$LENS_HOME_PV_NAME" -o name 2>&1)"; then'),
+        (
+            '    echo "Refusing to modify satellite storage: cannot read home PersistentVolume '
+            '$LENS_HOME_PV_NAME to verify its source: $LENS_HOME_PV_PROBE" >&2'
+        ),
+        "    exit 1",
+        "  fi",
+        (
+            '  LENS_LIVE_HOST_PATH="$(kubectl get pv "$LENS_HOME_PV_NAME" '
+            "-o jsonpath='{.spec.hostPath.path}' 2>/dev/null || true)\""
+        ),
+        (
+            '  LENS_LIVE_NFS_SERVER="$(kubectl get pv "$LENS_HOME_PV_NAME" '
+            "-o jsonpath='{.spec.nfs.server}' 2>/dev/null || true)\""
+        ),
+        (
+            '  LENS_LIVE_NFS_PATH="$(kubectl get pv "$LENS_HOME_PV_NAME" '
+            "-o jsonpath='{.spec.nfs.path}' 2>/dev/null || true)\""
+        ),
+        '  LENS_LIVE_KIND=""',
+        '  if [ -n "$LENS_LIVE_HOST_PATH" ]; then',
+        '    LENS_LIVE_KIND="local-disk"',
+        '  elif [ -n "$LENS_LIVE_NFS_SERVER" ] && [ -n "$LENS_LIVE_NFS_PATH" ]; then',
+        '    LENS_LIVE_KIND="nfs"',
+        "  fi",
+        '  if [ -z "$LENS_LIVE_KIND" ]; then',
+        (
+            '    echo "Refusing to modify satellite storage: cannot determine the source of home '
+            'PersistentVolume $LENS_HOME_PV_NAME." >&2'
+        ),
+        "    exit 1",
+        "  fi",
+        '  if [ "$LENS_LIVE_KIND" != ' + q_kind + " ]; then",
+        (
+            '    echo "Refusing to modify satellite storage: home PersistentVolume source kind '
+            "$LENS_LIVE_KIND does not match the plan (" + kind + ')." >&2'
+        ),
+        "    exit 1",
+        "  fi",
+        '  if [ "$LENS_LIVE_KIND" = "local-disk" ]; then',
+        '    if [ "$LENS_LIVE_HOST_PATH" != ' + q_host + " ]; then",
+        (
+            '      echo "Refusing to modify satellite storage: home PersistentVolume hostPath '
+            '$LENS_LIVE_HOST_PATH does not match the plan source." >&2'
+        ),
+        "      exit 1",
+        "    fi",
+        "  else",
+        '    if [ "$LENS_LIVE_NFS_SERVER" != ' + q_server + ' ] || [ "$LENS_LIVE_NFS_PATH" != ' + q_path + " ]; then",
+        (
+            '      echo "Refusing to modify satellite storage: home PersistentVolume NFS '
+            'server/path does not match the plan source." >&2'
+        ),
+        "      exit 1",
+        "    fi",
+        "  fi",
+    ]
+    if annotate:
+        lines.extend(
+            [
+                '  if [ "$LENS_LIVE_KIND" = "local-disk" ]; then',
+                (
+                    '    kubectl annotate pvc "$LENS_HOME_PVC_NAME" --namespace "$LENS_HOME_PVC_NAMESPACE" '
+                    '--overwrite "prism.ai/storage-source-kind=local-disk" '
+                    '"prism.ai/storage-source-host-path=$LENS_LIVE_HOST_PATH" >/dev/null 2>&1 || true'
+                ),
+                "  else",
+                (
+                    '    kubectl annotate pvc "$LENS_HOME_PVC_NAME" --namespace "$LENS_HOME_PVC_NAMESPACE" '
+                    '--overwrite "prism.ai/storage-source-kind=nfs" '
+                    '"prism.ai/storage-source-nfs-server=$LENS_LIVE_NFS_SERVER" '
+                    '"prism.ai/storage-source-nfs-path=$LENS_LIVE_NFS_PATH" >/dev/null 2>&1 || true'
+                ),
+                "  fi",
+            ]
+        )
+    lines.append("fi")
+    return lines
+
+
+def storage_source_annotate_bash(volume: StorageVolume) -> list[str]:
+    """Verify the retained home PV and annotate the PVC from its live source."""
+    return storage_source_guard_bash(
+        storage_source_annotations(volume),
+        home_pvc_name=volume.pvc_name or _pvc_name(volume),
+        home_pvc_namespace=pvc_namespace(volume),
+        annotate=True,
+    )
+
+
+async def annotate_retained_pvc_source(
+    volume: StorageVolume,
+    *,
+    runner: CommandRunner | None = None,
+    cluster_id: str | None = None,
+    namespace: str | None = None,
+    pvc_name: str | None = None,
+) -> bool:
+    """Best-effort source annotation for an existing Lens-owned PVC.
+
+    The live PersistentVolume is authoritative: the PVC is annotated only when
+    the PV is readable and its source matches the volume record. A mismatch or
+    unreadable PV leaves the existing annotations untouched.
+    """
+    annotations = storage_source_annotations(volume)
+    if not annotations:
+        return False
+    active = runner
+    if active is None:
+        try:
+            active = scoped_runner(cluster_id or volume.cluster_id)
+        except FileNotFoundError:
+            return False
+    target_namespace = namespace or pvc_namespace(volume)
+    target_pvc = pvc_name or volume.pvc_name or _pvc_name(volume)
+    try:
+        pvc_result = await active.run(
+            ["kubectl", "get", "pvc", target_pvc, "--namespace", target_namespace, "-o", "json"],
+            timeout=15,
+        )
+    except (FileNotFoundError, TimeoutError, OSError):
+        return False
+    if not getattr(pvc_result, "ok", False):
+        return False
+    try:
+        pvc_payload = json.loads(pvc_result.stdout or "{}")
+    except (TypeError, ValueError):
+        return False
+    if not isinstance(pvc_payload, Mapping):
+        return False
+    pvc_metadata = pvc_payload.get("metadata") or {}
+    labels = pvc_metadata.get("labels") or {}
+    if not str(labels.get("prism.ai/storage-volume-id") or "").strip():
+        return False
+    home_pv_name = str((pvc_payload.get("spec") or {}).get("volumeName") or "").strip()
+    if not home_pv_name:
+        return False
+    try:
+        pv_result = await active.run(
+            ["kubectl", "get", "pv", home_pv_name, "-o", "json"],
+            timeout=15,
+        )
+    except (FileNotFoundError, TimeoutError, OSError):
+        return False
+    if not getattr(pv_result, "ok", False):
+        return False
+    try:
+        pv_payload = json.loads(pv_result.stdout or "{}")
+    except (TypeError, ValueError):
+        return False
+    live_annotations = storage_source_annotations_from_pv_spec((pv_payload or {}).get("spec"))
+    if not live_annotations:
+        return False
+    if live_annotations != annotations:
+        logger.warning(
+            "Not annotating storage source on PVC %s/%s: the live PersistentVolume source does not match "
+            "the recorded storage volume",
+            target_namespace,
+            target_pvc,
+        )
+        return False
+    try:
+        result = await active.run(
+            [
+                "kubectl",
+                "annotate",
+                "pvc",
+                target_pvc,
+                "--namespace",
+                target_namespace,
+                "--overwrite",
+                *[f"{key}={value}" for key, value in sorted(live_annotations.items())],
+            ],
+            timeout=20,
+        )
+    except (FileNotFoundError, TimeoutError, OSError):
+        return False
+    if not getattr(result, "ok", False):
+        logger.debug("Could not annotate storage source on PVC %s/%s", target_namespace, target_pvc)
+        return False
+    return True
+
 
 def pvc_manifest(
     volume: StorageVolume,
@@ -462,14 +765,18 @@ def pvc_manifest(
     else:
         spec["storageClassName"] = ""
         spec["volumeName"] = pv_name or _pv_name(volume)
+    metadata: dict[str, Any] = {
+        "name": claim_name,
+        "namespace": namespace,
+        "labels": {"prism.ai/storage-volume-id": volume.id},
+    }
+    annotations = storage_source_annotations(volume)
+    if annotations:
+        metadata["annotations"] = annotations
     return {
         "apiVersion": "v1",
         "kind": "PersistentVolumeClaim",
-        "metadata": {
-            "name": claim_name,
-            "namespace": namespace,
-            "labels": {"prism.ai/storage-volume-id": volume.id},
-        },
+        "metadata": metadata,
         "spec": spec,
     }
 
@@ -759,6 +1066,9 @@ async def _adopt_retained_storage_objects(
                 f"Could not adopt the retained {kind.upper()} {pvc_name if kind == 'pvc' else pv_name} "
                 f"for volume {volume.id}; another registration may have adopted it: {detail}"
             )
+    # Record the readable source on the retained claim itself so a later reuse
+    # inspect does not depend on the (possibly later deleted) storage record.
+    await annotate_retained_pvc_source(volume, runner=active, namespace=namespace, pvc_name=pvc_name)
     aliases: set[str] = set()
     for adopted_object in (pv_object, pvc_object):
         if not isinstance(adopted_object, Mapping):
@@ -1309,14 +1619,18 @@ def _satellite_pvc_manifest(volume: StorageVolume, *, namespace: str, cluster_id
     labels = {"prism.ai/storage-volume-id": volume.id, "prism.ai/storage-mount-namespace": namespace}
     if cluster_id:
         labels["lens.llm-d.ai/cluster"] = str(cluster_id)
+    metadata: dict[str, Any] = {
+        "name": _pvc_name(volume),
+        "namespace": namespace,
+        "labels": labels,
+    }
+    annotations = storage_source_annotations(volume)
+    if annotations:
+        metadata["annotations"] = annotations
     return {
         "apiVersion": "v1",
         "kind": "PersistentVolumeClaim",
-        "metadata": {
-            "name": _pvc_name(volume),
-            "namespace": namespace,
-            "labels": labels,
-        },
+        "metadata": metadata,
         "spec": {
             "accessModes": ["ReadWriteMany"],
             "resources": {"requests": {"storage": volume.capacity}},
@@ -1669,6 +1983,64 @@ def _satellite_spec_matches(existing: Mapping[str, Any], desired: Mapping[str, A
     return False
 
 
+def _pv_source_matches_volume(volume: StorageVolume, spec: Mapping[str, Any] | None) -> bool:
+    """Whether a live PV spec still points at the volume's recorded source."""
+    if not isinstance(spec, Mapping):
+        return False
+    if volume.kind == StorageVolumeKind.LOCAL_DISK:
+        if volume.local_disk is None:
+            return False
+        return str((spec.get("hostPath") or {}).get("path") or "") == str(volume.local_disk.host_path)
+    if volume.kind == StorageVolumeKind.NFS:
+        if volume.nfs is None:
+            return False
+        nfs = spec.get("nfs") or {}
+        return str(nfs.get("server") or "") == str(volume.nfs.server) and str(nfs.get("path") or "") == str(
+            volume.nfs.path
+        )
+    return False
+
+
+async def _home_pv_source_matches(volume: StorageVolume, *, runner: Any) -> bool:
+    """Read the home PVC's PV and confirm it points at the recorded source.
+
+    Lens never creates or resets a satellite from a source it cannot verify
+    against the real home PersistentVolume (for example an annotation written
+    by an edit identity).
+    """
+    if volume.kind not in (StorageVolumeKind.LOCAL_DISK, StorageVolumeKind.NFS):
+        return False
+    pvc_name = volume.pvc_name or _pvc_name(volume)
+    namespace = pvc_namespace(volume)
+    try:
+        pvc_result = await runner.run(
+            ["kubectl", "get", "pvc", pvc_name, "--namespace", namespace, "-o", "json"],
+            timeout=15,
+        )
+    except (FileNotFoundError, TimeoutError, OSError):
+        return False
+    if not getattr(pvc_result, "ok", False):
+        return False
+    try:
+        pvc_payload = json.loads(pvc_result.stdout or "{}")
+    except (TypeError, ValueError):
+        return False
+    pv_name = str(((pvc_payload or {}).get("spec") or {}).get("volumeName") or "").strip()
+    if not pv_name:
+        return False
+    try:
+        pv_result = await runner.run(["kubectl", "get", "pv", pv_name, "-o", "json"], timeout=15)
+    except (FileNotFoundError, TimeoutError, OSError):
+        return False
+    if not getattr(pv_result, "ok", False):
+        return False
+    try:
+        pv_payload = json.loads(pv_result.stdout or "{}")
+    except (TypeError, ValueError):
+        return False
+    return _pv_source_matches_volume(volume, (pv_payload or {}).get("spec"))
+
+
 async def _get_cluster_object(runner: Any, argv: Sequence[str]) -> dict[str, Any] | None:
     result = await runner.run(list(argv), timeout=15)
     if not result.ok:
@@ -1885,6 +2257,11 @@ async def reconcile_satellite_volume(
     if status.get("sourceUnknown") and not status.get("pvcBound"):
         raise _unknown_volume_source_error(volume)
     active = runner or scoped_runner(cluster_id)
+    if not status.get("pvcBound") and not await _home_pv_source_matches(volume, runner=active):
+        raise StorageVolumeProvisionError(
+            f"Refusing to create or reset satellite storage for volume {volume.id}: its home "
+            "PersistentVolume is unreadable or does not point at the recorded hostPath/NFS source."
+        )
     pv_name = str(status["pvName"])
     pvc_name = str(status["pvcName"])
     pv_exists = bool(status.get("pvExists", True))
@@ -2041,6 +2418,14 @@ async def delete_volume_objects(
     """
     invalidate_satellite_readiness_cache(cluster_id)
     if keep_kubernetes_objects:
+        # The record is about to be removed, but the retained PVC keeps its
+        # source annotations so a later reuse inspect can recover hostPath/NFS
+        # coordinates without reading the cluster-scoped PV.
+        try:
+            keep_runner = runner or scoped_runner(cluster_id)
+        except FileNotFoundError:
+            return
+        await annotate_retained_pvc_source(volume, runner=keep_runner)
         return
     if runner is None:
         try:
@@ -2993,6 +3378,7 @@ async def check_create_volume_permissions(
     if volume.kind not in (StorageVolumeKind.LOCAL_DISK, StorageVolumeKind.NFS):
         storage_rules = [rule for rule in storage_rules if rule.resource == "persistentvolumeclaims"]
     pvc_rules = [rule for rule in storage_rules if rule.resource == "persistentvolumeclaims"]
+    satellite_pvc_rules: list[CheckRule] = []
     pv_rules = (
         [
             CheckRule(verb="get", api_group="", resource="persistentvolumes", scope="cluster"),
@@ -3002,6 +3388,32 @@ async def check_create_volume_permissions(
         if volume.kind in (StorageVolumeKind.LOCAL_DISK, StorageVolumeKind.NFS)
         else []
     )
+    satellite_namespaces: list[str] = []
+    if (
+        volume.kind in (StorageVolumeKind.LOCAL_DISK, StorageVolumeKind.NFS)
+        and StorageVolumePurpose.MODEL_CACHE in volume.purposes
+        and not volume_source_unknown(volume)
+    ):
+        # The setup script embeds the satellite recovery block for every pool
+        # namespace, and that block may delete a stale Lens-owned PVC/PV.
+        from llm_d_lens.deploy.namespace_pool import standard_pool_namespaces  # noqa: PLC0415
+
+        satellite_namespaces = [
+            namespace
+            for namespace in standard_pool_namespaces(cluster_id)
+            if satellite_manifests_for_namespaces(volume, [namespace], cluster_id=cluster_id)
+        ]
+        for namespace in satellite_namespaces:
+            satellite_pvc_rules.append(
+                CheckRule(
+                    verb="delete",
+                    api_group="",
+                    resource="persistentvolumeclaims",
+                    scope="namespace",
+                    namespace=namespace,
+                )
+            )
+        pv_rules.append(CheckRule(verb="delete", api_group="", resource="persistentvolumes", scope="cluster"))
     try:
         ns_exists = await namespace_exists(ns, cluster_id=cluster_id)
     except FileNotFoundError:
@@ -3009,7 +3421,12 @@ async def check_create_volume_permissions(
     except Exception:
         ns_exists = False
     ns_rule = CheckRule(verb="create", api_group="", resource="namespaces", scope="cluster") if not ns_exists else None
-    all_rules = [*storage_rules, *pv_rules, *([ns_rule] if ns_rule is not None else [])]
+    all_rules = [
+        *storage_rules,
+        *satellite_pvc_rules,
+        *pv_rules,
+        *([ns_rule] if ns_rule is not None else []),
+    ]
 
     try:
         answers = await _submit_storage_ssar(cluster_id, all_rules)
@@ -3037,7 +3454,7 @@ async def check_create_volume_permissions(
             ns_exists = True
 
     missing: list[StoragePermissionRule] = []
-    for rule in [*storage_rules, *pv_rules]:
+    for rule in [*storage_rules, *satellite_pvc_rules, *pv_rules]:
         if not _allowed(rule):
             missing.append(_rule_to_permission_rule(rule))
     if not ns_exists and ns_rule is not None and not _allowed(ns_rule):
@@ -3177,6 +3594,8 @@ def render_storage_create_script(
                     "acceptedOwnerIds": accepted_owner_ids,
                     "pvManifest": satellite_pv,
                     "pvcManifest": satellite_pvc,
+                    "homePvcName": pvc_name,
+                    "homePvcNamespace": ns,
                 }
             )
             body = json.dumps({"apiVersion": "v1", "kind": "List", "items": manifests}, indent=2)
@@ -3215,6 +3634,7 @@ def render_storage_create_script(
             "kubectl apply -f - <<'EOF'",
             pv_list_json,
             "EOF",
+            *storage_source_annotate_bash(volume),
             *satellite_lines,
             "",
             'kubectl get "pv/$PV_NAME" >/dev/null 2>&1',
@@ -3276,6 +3696,7 @@ def render_storage_create_script(
         "kubectl apply -f - <<'LENS_STORAGE_EOF'",
         manifest_json,
         "LENS_STORAGE_EOF",
+        *storage_source_annotate_bash(volume),
         *satellite_lines,
     ]
     if binding_manifest is not None:
@@ -4068,6 +4489,12 @@ async def verify_delete_volume(
         )
 
     if request.keeps_kubernetes_objects:
+        try:
+            keep_runner = scoped_runner(volume.cluster_id)
+        except FileNotFoundError:
+            keep_runner = None
+        if keep_runner is not None:
+            await annotate_retained_pvc_source(volume, runner=keep_runner)
         return await _finalize_verified_delete(
             "kubernetes",
             f"Deleted the Lens storage record for '{volume.name}'; its PersistentVolume and "
