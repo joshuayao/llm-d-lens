@@ -24,7 +24,7 @@ import { PageHeading } from "../../../shared/ui/PageHeader";
 import { StorageVolumeSelect } from "../../../shared/ui/StorageVolumeSelect";
 import { listStorageVolumes } from "../../storage";
 import { listModelCacheEntries } from "../../model-cache";
-import { loadCluster, loadClusterOverview, loadClusters, selectCluster } from "../../optimization";
+import { loadCluster, loadClusterOverviewWithHardware, loadClusters, selectCluster } from "../../optimization";
 import { deleteConfigurationArtifact, loadConfigurationArtifacts, loadConfigurationCapabilities, saveConfiguration } from "../../optimization";
 import { startLocalDeployment, prepareLocalDeployment, executePreparedDeployment, deploymentRequiresReview } from "../../optimization";
 import { DeploymentPermissionHandoff, NamespacePoolHandoff } from "../../deployment/ui/DeploymentPlanReview";
@@ -491,7 +491,7 @@ export default function EvaluationTaskWizard({ onNavigate }) {
         if (!quiet) setClusterHardwareLoading(true);
         let hardware = null;
         let failure;
-        await hardwareRequest.run((signal) => loadClusterOverview(selectedClusterId, { signal }), {
+        await hardwareRequest.run((signal) => loadClusterOverviewWithHardware(selectedClusterId, { signal }), {
             onSuccess: (overview) => {
                 hardware = overview?.kubernetes?.hardware ? { ...overview.kubernetes.hardware, nodeSummaries: overview.kubernetes.nodes || [] } : null;
                 setClusterHardware(hardware);

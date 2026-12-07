@@ -48,7 +48,7 @@ import { PLANNING_STEPS, planningTimeline, rememberPlanningDurations } from '../
 import { useHardwareProfiles } from '../../../shared/lib/useHardwareProfiles';
 import { getHardwareProfiles } from '../../clusters';
 import EstimateTools, { editorEstimateContext } from '../../optimization/ui/EstimateTools';
-import { loadClusterOverview } from '../../optimization/ui/OptimizationWorkspace/clusterBackend';
+import { loadClusterOverviewWithHardware } from '../../optimization/ui/OptimizationWorkspace/clusterBackend';
 
 const InferenceDesigner = lazy(() => import('./inference-designer/InferenceDesigner').then(module => ({ default: module.InferenceDesigner })));
 
@@ -82,7 +82,7 @@ export function ManualPlanEstimates({ run, clusterId, disabled = false }) {
         if (!clusterId) return undefined;
         const controller = new AbortController();
         setHardware(null); setHardwareError('');
-        loadClusterOverview(clusterId, { signal: controller.signal }).then(overview => {
+        loadClusterOverviewWithHardware(clusterId, { signal: controller.signal }).then(overview => {
             if (!controller.signal.aborted) setHardware(overview?.kubernetes?.hardware
                 ? { ...overview.kubernetes.hardware, nodeSummaries: overview.kubernetes.nodes || [] } : null);
         }).catch(failure => { if (!controller.signal.aborted) setHardwareError(failure.message); });
@@ -568,7 +568,7 @@ export function DeploymentWorkflow({ draft, mode = 'agentic', embedded = false, 
                     setEvents(current => { const next = [...current, { phase: 'resources', status: 'complete', message: 'Configuration checked. Ready for review.', at: Date.now() }]; rememberPlanningDurations(next); return next; });
                 } catch (failure) {
                     if (failure.profiles && mounted.current) setSourceProfiles(failure.profiles);
-                    if (mounted.current && version === requestVersion.current) setError(`The recommendation is preserved, but source resource checks failed: ${failure.message}. Resolve the source requirements and retry; deployment remains blocked.`);
+                    if (mounted.current && version === requestVersion.current) setError(`The recommendation is preserved, but source resource checks failed: ${String(failure.message || '').replace(/\.$/, '')}. Resolve the source requirements and retry; deployment remains blocked.`);
                 }
             }
             return true;
@@ -605,7 +605,7 @@ export function DeploymentWorkflow({ draft, mode = 'agentic', embedded = false, 
                     accept(checkedRun);
                     return checkedRun;
                 } catch (failure) {
-                    if (mounted.current && version === requestVersion.current) setError(`The change is saved, but resource checks failed: ${failure.message}. Deployment is blocked until checks pass.`);
+                    if (mounted.current && version === requestVersion.current) setError(`The change is saved, but resource checks failed: ${String(failure.message || '').replace(/\.$/, '')}. Deployment is blocked until checks pass.`);
                 }
             }
             return value;

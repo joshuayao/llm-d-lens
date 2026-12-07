@@ -34,6 +34,38 @@ export function loadClusterOverview(clusterId, { signal, includeTelemetry = fals
     return clusterRequest(`/api/cluster/overview?${query.toString()}`, { signal });
 }
 
+// A restricted kubeconfig cannot list cluster-wide nodes, so the fast overview
+// skips telemetry and reports no hardware. Remember which clusters are known to
+// be restricted so later calls ask for telemetry directly: the fast request
+// would evict the backend's restricted-cluster cache and repeat its kubectl
+// probes before the telemetry request. Responses update the memo, so a cluster
+// whose kubeconfig gains node access self-heals back to the fast path.
+const restrictedNodeClusters = new Map();
+
+/** Clear the restricted-cluster memo between tests. */
+export function resetRestrictedClusterCache() {
+    restrictedNodeClusters.clear();
+}
+
+function rememberNodeAccess(clusterId, overview) {
+    if ((overview?.kubernetes?.restrictedResources || []).includes('nodes')) restrictedNodeClusters.set(clusterId, true);
+    else restrictedNodeClusters.delete(clusterId);
+    return restrictedNodeClusters.has(clusterId);
+}
+
+export async function loadClusterOverviewWithHardware(clusterId, { signal, overview, loadOverview = loadClusterOverview } = {}) {
+    if (!overview && restrictedNodeClusters.has(clusterId)) {
+        const telemetry = await loadOverview(clusterId, { signal, includeTelemetry: true });
+        rememberNodeAccess(clusterId, telemetry);
+        return telemetry;
+    }
+    const primary = overview ?? await loadOverview(clusterId, { signal });
+    if (!rememberNodeAccess(clusterId, primary)) return primary;
+    const telemetry = await loadOverview(clusterId, { signal, includeTelemetry: true });
+    rememberNodeAccess(clusterId, telemetry);
+    return telemetry;
+}
+
 export function loadModelSecrets(clusterId) {
     const query = new URLSearchParams({ clusterId });
     return clusterRequest(`/api/cluster/model-secrets?${query.toString()}`);
