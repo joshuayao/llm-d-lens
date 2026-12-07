@@ -90,6 +90,8 @@ a fresh form and requires a new preflight; reinstall consent is not retained.
 5. If **Install**, **Enable**, **Disable**, or **Uninstall** returns an RBAC `403` error (for example, creating `epp-auth-delegator` `ClusterRoleBinding`, `ServiceMonitor`, or `PodMonitor`), the **Orchestration administrator install / repair script** modal dialog opens with **Copy**, **Download `.sh`**, auto-expanded operation details, **Re-check**, and **Close** so you can hand off the script to an orchestration administrator and click **Re-check** after it is applied.
 6. Wait for the **Monitoring** status to update before opening a dashboard.
 
+Re-check uses the same bootstrap-marker rule as deployment: a completed marker in a pool namespace remains valid across Lens registrations, and EPP coverage prefers live ClusterRoleBindings before the marker's account list or namespace-wide scope. ServiceMonitor and PodMonitor selector labels come from the administrator record, then live detection. When a reused external Prometheus's labels are unknown, the deployment observability row shows a warning that scraping its monitors is not confirmed; Lens still applies the monitors, but they may not be scraped until the labels are known.
+
 ## Open deployment dashboards
 
 1. In the **Deployments** tab, open the **Monitoring** menu for a deployment whose monitoring is enabled.

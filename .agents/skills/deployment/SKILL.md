@@ -50,6 +50,62 @@ exceptions retain CLI; keep their required tools installed. Do not substitute
 server-side apply for client-side apply without addressing field ownership and
 compatibility. The Backend skill owns the complete current boundary.
 
+## Non-admin identities and Lens namespace reuse
+
+Every cluster registration, permission check, deploy, model-service and
+benchmark flow must work with both a cluster-admin kubeconfig and a
+namespace-scoped (Kubernetes `edit`) identity. See
+[cluster design](../../../docs/design/cluster-design.md#unified-lens-namespace-and-deployment-namespace-pool).
+
+- Resolve what the identity may do from SelfSubjectAccessReview in
+  `apps/backend/src/llm_d_lens/cluster/evaluator.py` and
+  `apps/backend/src/llm_d_lens/deploy/capabilities.py`, per evaluation and fail
+  closed. If the identity has the rights, Lens performs the operation. Anything
+  denied goes into one idempotent administrator script rendered by
+  `apps/backend/src/llm_d_lens/cluster/remediation.py`, with per-step progress
+  markers. Never tell the user to hand-run `kubectl`.
+- Keep one satisfaction model. Permission check, administrator script, verify,
+  completion and runtime (deploy/attach/benchmark) use the same predicates and
+  evidence: `_operation_satisfaction` in
+  `apps/backend/src/llm_d_lens/cluster/router.py` and the evidence reader in
+  `apps/backend/src/llm_d_lens/cluster/component_detection.py`. A passing
+  preflight must never be followed by a raw `403` at runtime. Add any new
+  runtime write (for example model-service HTTPRoute/ConfigMap writes in the
+  shared Gateway namespace, defaulting to the Lens namespace) both to the RBAC
+  the plan grants (`lens-namespace-operator`, the pool bootstrap Role in
+  `apps/backend/src/llm_d_lens/deploy/namespace_pool.py`, route rules in
+  `apps/backend/src/llm_d_lens/model_service/gateway_ops.py`) and to the
+  preflight checks.
+- Evidence precedence is live > administrator verification record > legacy
+  marker > unknown. Distinguish physical-cluster facts (CRDs, LWS, DRA, NFD)
+  that are valid across Lens cluster records from per-cluster-record facts
+  (authz path with cluster id, per-cluster RBAC names, operation states), which
+  must be scoped to the current cluster id. Merge records; never replace them,
+  and never trust stale per-record state. See
+  [reusing a kept Lens namespace](../../../docs/design/cluster-design.md#reusing-a-kept-lens-namespace).
+- Never modify or delete administrator-owned objects. Delete only objects Lens
+  can prove it owns through labels or recorded owner aliases. Pool namespaces
+  are never deleted; satellite storage is pool baseline removed only with its
+  volume. See
+  [deployment and cluster deletion](../../../docs/design/cluster-design.md#deployment-and-cluster-deletion)
+  and [storage](../../../docs/design/cluster-design.md#storage).
+- Reusing a kept Lens namespace means mirroring what exists and skipping
+  installs, not re-prompting for information Lens can know: storage source from
+  the PV, administrator record or Lens record (PVC annotations are edit-writable,
+  so prefill only and have administrator scripts verify the live PV before
+  writing), an existing HF Secret, and monitoring in another namespace without a
+  URL. Validate reused objects that embed identity (cluster id, subject) instead
+  of trusting that they exist. The read-only discovery endpoint is
+  `inspect-lens-namespace` in `apps/backend/src/llm_d_lens/cluster/router.py`.
+- Read-only endpoints (inspect, permission-check, pool observe) must not write
+  cluster objects.
+- Test with an edit identity and a Lens namespace reused across several cluster
+  records created by older code. Exercise the real user path through the
+  UI-equivalent API sequence (create or reuse cluster → deploy → attach to
+  gateway → inference through the gateway → benchmark with Prometheus telemetry →
+  delete), not only direct endpoints. Unit tests must not codify
+  "exists ⇒ reusable".
+
 ## Local development
 
 The normal user entry is `./lens-local.sh restart` from `hack/`, equivalent to

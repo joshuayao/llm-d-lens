@@ -538,7 +538,9 @@ asyncio.run(main())
     - `backend_options`（`object`，可选）：支持 `random_seed`（`>= 0` 的整数，默认 `666`，通过 `--random-seed` 传递给 AIPerf）、`concurrency`（正整数 `>= 1`，当 `fixed_schedule: false` 且未指定时默认为 `1`，在所有 AIPerf 轨迹格式中均通过 `--concurrency` 传递）、`trajectory_start_min_ratio` 和 `trajectory_start_max_ratio`（`[0.0, 1.0]` 范围内的可选浮点数，需满足 `min <= max`，仅对兼容 `inferencex-agentx-mvp` 的负载生效，未设置或清空时会被省略），以及可选的 `warmup_seconds >= 0`、`e2e_slo >= 0` 与布尔值 `collect_server_telemetry`。
     - `grace_period_seconds`（`number`，可选，默认 `30.0`，范围 `0.0`–`3600.0` 秒）— 发送窗口 `duration_seconds` 结束后，等待在途请求完成排空的宽限期。
 
-    AIPerf 始终传递 `--use-server-token-count`、`--slice-duration 1.0` 和 `--streaming`。在兼容 `inferencex-agentx-mvp` 的负载（兼容的 Weka subagent 公开数据集以及 Concurrency Slots 模式下的 `mooncake_trace`）上，还会传递 `--scenario inferencex-agentx-mvp`，并在 `duration_seconds < 900` 或使用本地 `mooncake_trace` 时附加 `--unsafe-override`。
+    AIPerf 始终传递 `--use-server-token-count`、`--slice-duration 1.0` 和 `--streaming`。在兼容 `inferencex-agentx-mvp` 的负载（兼容的 Weka subagent 公开数据集以及 Concurrency Slots 模式下的 `mooncake_trace`）上，还会传递 `--scenario inferencex-agentx-mvp`，并在 `duration_seconds < 900` 或使用本地 `mooncake_trace` 时附加 `--unsafe-override`。对于 `endpoint_mode: deployment`，还会传递 `--no-server-metrics`，因为其集群内 Kubernetes 发现无法信任 API server CA，且 Lens 忽略该导出。
+
+    在发送流量前，启用 server telemetry 的集群内部署运行最多等待 `SIMULATION_SCRAPE_READY_TIMEOUT_SECONDS`（默认 90 秒），直到 Prometheus 已抓取每个服务 Pod：`up == 1`，并且 `vllm:num_requests_running` 或 `sglang:num_running_reqs` 在 30 秒内至少有两个样本。超时会记录警告并继续；等待可取消。命令失败时，错误信息报告首个逐请求错误（HTTP 状态/标题/详情）或工具最后一条 `ERROR`，而不是原始 Pod 尾部日志。测试后遥测窗口在最后一个成功请求完成处结束（最少 5 秒）；全部失败的运行会延伸到阶段结束后 10 秒。
 
     ```json
     {

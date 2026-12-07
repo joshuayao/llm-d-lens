@@ -263,7 +263,7 @@ converted into model grants.
 2. In **Delete deployment**, review **Execution ID**, **Cluster**, and **Namespace**.
 3. Confirm the deletion. Lens removes only this deployment's resources, keeps the
    pool namespace, its RBAC, and its marker, and immediately releases the
-   namespace claim so it can be reused. For a pool namespace this happens even
+   namespace claim so the namespace returns to the pool. For a pool namespace this happens even
    when the request asks to keep the namespace; that flag only affects non-pool
    namespaces. Cluster-scoped RBAC created for the deployment is removed only
    when Lens can prove ownership (captured Router manifest, matching Helm release
@@ -719,7 +719,8 @@ the review. The page renews the claim every five minutes while it is open,
 regardless of user activity, and releases it when you leave or cancel. If the
 claim is lost (for example the page was closed for more than 30 minutes), Lens
 allocates another namespace and asks you to review the plan again before
-deploying.
+deploying. Each claim records its creating user; a legacy backend-managed claim
+without an owner is validated by its claim id.
 
 Before deploying, Lens runs a per-namespace SubjectAccessReview (SSAR) preflight
 check:
@@ -734,10 +735,20 @@ check:
   2. Click **Re-check & Deploy** to verify the bootstrap marker and permissions.
   3. Once verified, Lens deploys the workloads into the claimed namespace, copies `HF_TOKEN` from the cluster's lens-namespace Secret if configured, and enables namespace-scoped `ServiceMonitor`/`PodMonitor` resources. When a storage volume is mounted, Re-check waits briefly for a just-created satellite PVC to bind; once it is Bound, an unreadable cluster-scoped PV no longer produces a readiness warning for that volume.
 
+The same bootstrap marker is trusted by the permission preflight, pool
+availability, and deploy-time fallback. Inside a pool namespace it stays valid
+across Lens registrations of the same physical cluster; a non-pool namespace
+still rejects another cluster id. EPP coverage prefers live ClusterRoleBindings;
+when they are unreadable, an explicit account list or the namespace-wide
+`namespace_serviceaccounts` scope proves it. Enabling deployment monitoring
+keeps that namespace Group subject instead of narrowing the binding.
+
 When no pool namespace is available, Lens must expand the pool. If your
 kubeconfig can create namespaces, Lens adds the next ten; otherwise the page
 shows the same kind of administrator handoff for the `lens-deploy-NN` pool
-script. Verify the pool after the script runs.
+script. The script attempts every target, re-applies the namespace EPP binding,
+reports all failing namespaces, and exits non-zero. Verify the pool after the
+script runs.
 
 ## Deployment deletion on Non-Admin clusters
 

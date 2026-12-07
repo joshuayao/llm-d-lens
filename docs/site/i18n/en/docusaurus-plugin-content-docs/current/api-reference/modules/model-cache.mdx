@@ -39,7 +39,7 @@ List Model Cache entries, optionally filtered by cluster or storage volume. Use 
 
     Request: no request body. Optional query params: `cluster_id` (`str`) and `storage_volume_id` (`str`).
 
-    Response: returns an `items` array of Model Cache entries, with each item including the router-computed `pendingSyncNodes` field.
+    Response: returns an `items` array of Model Cache entries, with each item including the router-computed `pendingSyncNodes` field and an `origin` of `downloaded`, `imported`, or `unknown`. Only `downloaded` entries are file-deletable.
 
     ```json
     {
@@ -61,6 +61,7 @@ List Model Cache entries, optionally filtered by cluster or storage volume. Use 
             "name": null
           },
           "status": "ready",
+          "origin": "downloaded",
           "cachePath": "hub/models--Qwen--Qwen2.5-7B-Instruct",
           "sizeBytes": 15123042304,
           "nodeProgress": [
@@ -132,6 +133,7 @@ Get one Model Cache entry by id, including source, token mode, node progress, an
         "name": "hf-token"
       },
       "status": "downloading",
+      "origin": "downloaded",
       "cachePath": "hub/models--Qwen--Qwen2.5-7B-Instruct",
       "sizeBytes": null,
       "nodeProgress": [
@@ -448,6 +450,7 @@ Trigger node sync for one specific Model Cache entry. Use this when a single cac
         "name": null
       },
       "status": "downloading",
+      "origin": "downloaded",
       "cachePath": "hub/models--Qwen--Qwen2.5-7B-Instruct",
       "sizeBytes": 15123042304,
       "nodeProgress": [
@@ -491,7 +494,7 @@ Trigger node sync for one specific Model Cache entry. Use this when a single cac
 
 ### Delete a Model Cache entry
 
-Delete a Model Cache entry and, when required, schedule cleanup of its downloaded files. Set `keep_files=true` to remove the record only.
+Delete a Model Cache entry and, when required, schedule cleanup of its downloaded files. Set `keep_files=true` to remove the record only. Only entries with `origin: "downloaded"` are file-deletable; imported, adopted, legacy, or unknown-origin entries are removed from the registry and their files stay. Lens also refuses file deletion when another live volume exposes the same physical source (same physical cluster and normalized hostPath, or same NFS server/path; unknown cluster identity counts as shared) or still has an entry with the same cache path. Local-disk cleanup Jobs are pinned to the hostname of each node with evidence of the copy; NFS uses one unpinned Job.
 
 <Tabs>
   <TabItem value="rest-api" label="REST API">

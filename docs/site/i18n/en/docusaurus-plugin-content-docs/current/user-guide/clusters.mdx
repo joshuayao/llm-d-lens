@@ -96,6 +96,27 @@ on …)**. A retained storage volume is offered as an adopted volume; Lens asks 
 hostPath/NFS only when the retained PersistentVolume's source cannot be read, and
 records whether you supplied it.
 
+Lens resolves a retained storage source from a readable PersistentVolume, then
+the same cluster's administrator record, then a retained Lens storage record, and
+finally the PVC annotation. The annotation only prefills the wizard and is marked
+unverified; every write re-checks the live home PV and refuses a mismatch. A
+recorded HF Secret name is reused even when listing Secrets is denied. Gateway
+ext_authz is per Lens cluster record: a readable provider policy is reused only
+when its authorize path targets this cluster; an unreadable policy needs a
+same-cluster administrator verification or is planned again. The administrator
+script's detector applies the same rule, so it re-renders a policy that still
+targets another cluster. When the shared Gateway is in the Lens namespace, the
+`lens-namespace-operator` Role also grants HTTPRoute and ConfigMap writes;
+reusing a namespace without them adds the `lens-namespace.rbac` administrator
+step.
+
+When your identity cannot list cluster-scoped CRDs, Lens falls back to API
+discovery: a served resource is ready, a definitive not-served answer is missing,
+and anything else is unknown. The llm-d router also needs discovery to serve
+`InferenceModelRewrite`; model-service rewrite availability uses discovery first,
+then the administrator record. A denied LeaderWorkerSet controller read uses a
+healthy administrator record and otherwise reports unknown, never missing.
+
 Inside the **llm-d stack** step, you can optionally override the **vLLM image** (`vllmImage`) with a custom OCI container image reference (requiring a `:tag` or `@sha256:` digest). When left empty, the default comes from the selected hardware profile (`runtime_image`). Image pre-pull (both direct admin execution and Orchestration administrator scripts) and model deployments use this cluster image, with per-deployment explicit overrides taking highest precedence, followed by the cluster `vllmImage`, and then the hardware profile default.
 
 Also inside the **llm-d stack** step, **Monitoring** is mandatory:
@@ -250,6 +271,12 @@ completion marker. Until that script runs, the Secret appears under your operati
 waiting for the administrator (`awaitingAdmin`), not as a blocker. If a marker verifies but the
 grant is still missing, Lens blocks the operation and asks you to regenerate and
 re-run the latest script.
+
+The same step also covers model-service HTTPRoute and ConfigMap writes when the
+shared Gateway lives in the Lens namespace. The model-service handoff script
+extends the Role additively with `kubectl auth reconcile`, so it never drops an
+existing grant; member-namespace `ReferenceGrant` and `InferenceModelRewrite`
+objects that Lens applies online are not listed as pending administrator work.
 
 The marker is read with your edit identity. A name-scoped
 `lens-namespace-operator` rule grants `get` on exactly the current
@@ -484,9 +511,11 @@ required/detected version still match the current plan. The Review marks it
 privileged identity verifies every component, and the administrator script merges
 its results into the same record rather than replacing it. The record can stand
 in only for namespace-stable or cluster-wide installs; per-cluster operations
-such as Gateway manifests/authz/exposure, storage PV/PVC, Secrets, Jobs, image
-prepull, the pool, and monitoring verification/dashboards still need their own
-handling.
+such as Gateway manifests/exposure, storage PV/PVC, Secrets, Jobs, image prepull,
+the pool, and monitoring verification/dashboards still need their own handling.
+`gateway.authz` is accepted only from an entry recorded for the same cluster id,
+because its authorize path embeds that id; cluster-wide entries remain valid
+across cluster records.
 
 Classification follows your actual permissions: sufficient rights produce zero
 administrator operations, and re-registering with the same identity into a kept
@@ -522,6 +551,7 @@ uses the normal delete flow.
    - Copy or download the idempotent cleanup script and send it to an orchestration administrator to run.
    - Once the orchestration administrator runs the script, click **Re-check & Delete** (or **Retry & Delete** when unreachable) to verify the completion marker and remove the registration.
    - If the completion marker cannot be verified automatically (`unconfirmed`) or the cluster is unreachable, check the explicit confirmation box and click **Confirm & Delete Record** to remove the registration from Lens.
+   - A `partial` marker still proves namespace-scoped cleanup when it records that the namespace itself was deleted: every namespace-scoped object in that namespace is treated as removed even if your kubeconfig can no longer probe it.
 
 A `lens_namespace_preexisting` warning means Lens cannot prove it created the
 lens namespace, so selecting option 2 deletes it anyway; a

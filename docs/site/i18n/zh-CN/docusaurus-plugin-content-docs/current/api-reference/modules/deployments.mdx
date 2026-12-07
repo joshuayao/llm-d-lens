@@ -3478,6 +3478,12 @@ AIC 结果解析会在序列化前规范化缺失的可选数据值，并拒绝�
 | `POST /api/v1/deployments/admin-handoff/verify` | 接收目标字段以及可选的 `expected_digest`（`expectedDigest`）。验证已声明命名空间中的 `lens-deployment-bootstrap` 标记 `ConfigMap` 及所需的命名空间级 SSAR 权限，返回 `verified`、`sufficient`、`status`（`verified`、`pending` 或 `stale`）、`remainingOperations`、`missing`、`marker`、`warnings` 和 `message`。 |
 | `POST /api/v1/deployments/executions/{execution_id}/cleanup-verify` | 接收 `cleanupDigest`（`cleanup_digest`）、`deleteRecordOnVerify`（`delete_record_on_verify`）和 `forceDeleteRecord`（`force_delete_record`）。在运行清理脚本后验证该部署的资源已移除（或在 `canVerifyMarker` 为 `false` 且 `forceDeleteRecord` 为 `true` 时删除记录），返回 `verified`、`deleted`、`status`（`deleted`、`verified` 或 `pending_admin_cleanup`）、`remainingOperations`、`marker`、`canVerifyMarker`、`warnings` 和 `message`。池命名空间、其 RBAC 和标记保留。 |
 
+初始化标记的有效性由权限检查、池可用性和部署时回退共享同一规则。池命名空间是集群全局的，
+因此同一物理集群的其他 Lens 注册写入的标记仍然有效；非池命名空间会拒绝不同的 `clusterId`。
+EPP 覆盖优先使用实时 ClusterRoleBinding；无法读取时，标记中的账户列表或命名空间级
+`namespace_serviceaccounts` 范围可证明覆盖。池管理员脚本始终重新应用命名空间 Group EPP
+绑定、尝试每个目标并报告所有失败命名空间。
+
 ### 部署命名空间池与声明
 
 集群池是一组固定、集群全局的名称 `lens-deploy-01` … `lens-deploy-NN`

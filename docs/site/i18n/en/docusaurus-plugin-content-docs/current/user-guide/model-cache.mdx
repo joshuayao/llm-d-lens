@@ -84,6 +84,8 @@ before retrying.
 3. Click **Delete cached model** to start the removal. The dialog stays open and shows **Deleting** while the files are being removed.
 4. Once deletion is confirmed, the list and status counts refresh and the dialog closes. If deletion or its status check fails, the dialog displays the error so you can retry.
 
+Only files Lens downloaded are removed. Entries imported from an existing volume, adopted legacy entries, and entries whose origin is unknown are removed from the list but their files stay. The same applies when another live volume exposes the same physical directory: Lens refuses to delete files that may be shared. Local-disk cleanup runs only on the nodes that hold a copy; unknown copies are left alone.
+
 ## Related page
 
 If you do not see a usable cache volume, register one on [Storage](/user-guide/storage) first.

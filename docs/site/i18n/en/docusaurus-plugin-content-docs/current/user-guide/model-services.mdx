@@ -358,6 +358,8 @@ When a Non-Admin cluster cannot apply Kubernetes changes directly, Lens saves th
 2. **Delivering the script**: Open the handoff drawer or panel to **Download `.sh`**, **Copy** the script, or **View operation details** (including pending operations and desired-state hash).
 3. **Verifying completion**: After an orchestration administrator runs the script, click **Re-check** (or call the verification endpoint). Lens checks the non-secret completion marker `ConfigMap` in the cluster's writable namespace together with a live Gateway HTTP route check to confirm the route is active.
 
+Lens also reports **Synced** without a marker when it can read every pending Gateway-namespace route/model object and each carries the rendered `lens.llm-d.ai/content-hash`. Objects created before this annotation (the first upgrade of an existing published group) cannot prove that, so one route handoff may be requested after the upgrade.
+
 ## Permissions
 
 If an action is missing, ask an administrator to check your model-service

@@ -1046,6 +1046,17 @@ blocker. If the marker verifies but SSAR still denies the grant, the operation
 becomes blocked (`admin_grant_missing`) and execution is rejected with
 `409 operation_blocked` until the latest script is re-run.
 
+When the shared Gateway lives in the Lens namespace, the same Role must also
+grant the edit identity `httproutes` and `configmaps` get/list/create/update/
+patch/delete there: the identity publishes model-service routes and model maps
+itself. Reusing a kept namespace revalidates these route writes and surfaces the
+same `lens-namespace.rbac` administrator step when they are missing. The
+model-service administrator handoff reconciles the Role additively with `kubectl
+auth reconcile`, so an existing grant is extended rather than replaced. A
+member-namespace `ReferenceGrant` or `InferenceModelRewrite` that Lens applies
+online to a permitted member namespace remains in the manifest hash but is not
+reported as a pending administrator operation.
+
 The completion marker ConfigMap is read with the edit identity. When it lives in
 the Lens namespace, `lens-namespace-operator` includes a name-scoped
 `configmaps get` rule for exactly `lens-admin-handoff-<plan hash16>`; a plan
@@ -1103,7 +1114,11 @@ every component with full cluster visibility; a restricted identity whose Role
 only has `get` cannot write it. The administrator script merges its results into
 the existing record (it never replaces entries written by a live verification).
 The UI marks components taken from the record as **Reused admin
-verification**.
+verification**. Entries that embed a Lens cluster id (`gateway.authz`) carry
+their `clusterId` and are reused only for the same cluster record; operation
+states cached on the cluster row store the record's cluster id and are ignored
+unless it matches, so a cached state from another record cannot resurrect.
+Cluster-wide component entries remain valid across cluster records.
 
 Classification is permission-driven: an identity with sufficient rights gets
 zero administrator operations. Reusing a kept namespace with the same identity
@@ -1289,7 +1304,28 @@ existing installation is reused rather than duplicated. A shared Gateway is
 reused only when it has the expected GatewayClass and is both `Accepted` and
 `Programmed`; a wrong class or unready Gateway is reapplied, and the same
 expected-class plus conditions rule applies to reusing a provider from an
-existing GatewayClass.
+existing GatewayClass. Gateway ext_authz is per Lens cluster record. A readable
+provider policy (Istio `EnvoyFilter`, Envoy AI Gateway `SecurityPolicy`,
+Agentgateway policy) is reused only when every authorize path targets the current
+cluster id; a stale or foreign policy is planned again and, when the edit
+identity cannot write it, handed to the administrator as `gateway_repair`. When
+the policy is unreadable, only an administrator verification entry written for
+the same cluster id may satisfy it; otherwise the component stays unknown and is
+planned. `gateway.authz` is record-provable only through that cluster-specific
+entry. The administrator script's bash detector applies the same rule: it reads
+the provider policy's authorize path (Istio `EnvoyFilter`, Envoy AI Gateway
+`SecurityPolicy`, Agentgateway policy) and records a foreign or missing cluster
+id as absent, so the script re-renders the policy for this cluster instead of
+skipping it.
+
+When a restricted identity cannot list cluster-scoped CRDs, CRD presence falls
+back to API discovery (`kubectl api-resources`): every required resource served
+is `ready`, any definitive not-served answer is `missing`, and an unanswered
+discovery is `unknown`. The llm-d router additionally requires uncached discovery
+to serve `InferenceModelRewrite`. Model-service rewrite availability uses the
+same discovery check and then the administrator record. A denied LeaderWorkerSet
+controller read uses a healthy `lws` administrator-record entry; without one it
+reports `unknown`, never `missing`.
 
 #### Edit identities without cluster-wide read
 
@@ -1333,8 +1369,17 @@ PV's source is unreadable, and records whether the operator supplied it.
 `storage.adoptExisting` reuses a named PVC/PV by reference: Lens writes no PV or
 PVC, treats the source as optional/user-supplied, keeps satellite handling for
 cross-namespace mounts, and fails with a clear administrator-path error when a
-required source is unknown. The accelerator monitor reconcile also removes
-legacy Lens-labelled per-cluster ServiceMonitors for the same provider.
+required source is unknown. Storage source discovery uses readable PV first, then
+the same-cluster administrator record, then a retained Lens storage record, and
+finally the home PVC's source annotation. The annotation is written only from a
+verified PV and is marked unverified when it merely prefills the wizard; every
+write path re-reads the live home PV and refuses a mismatch or unreadable PV
+before creating or resetting a satellite. Deleting a volume with **Keep PV and
+PVC** rewrites the annotation from the live PV before removing the record, so a
+later reuse does not need the cluster-scoped PV. A recorded HF Secret name is
+reused even when listing Secrets is denied. The accelerator monitor reconcile
+also removes legacy Lens-labelled per-cluster ServiceMonitors for the same
+provider.
 
 ### Tokenless completion and draft discard
 
@@ -1409,6 +1454,9 @@ The source of truth for allocation is a `coordination.k8s.io/v1` Lease named
   the user to review the plan again. A deployment record can only release its own
   Lease, never another holder's.
 
+Pool claims record the backend user as owner. A legacy or backend-managed entry
+without an owner uses its claim id as the ownership proof.
+
 The Lens instance id comes from `LENS_INSTANCE_ID`; when unset Lens generates one
 and persists it under its data directory so occupied Leases remain releasable
 after a restart.
@@ -1455,9 +1503,32 @@ subjects is never clobbered. The pool is initialised by the admin script togethe
 with the cluster setup; a non-admin registration reports
 `namespace-pool.admin` until the pool has at least one available namespace.
 
+One marker-validity predicate is shared by the permission preflight, pool
+availability, and deploy-time fallback. Pool namespaces are cluster-global, so a
+marker written for the same physical cluster by an older Lens registration stays
+valid; non-pool namespaces still reject a foreign `clusterId`. EPP coverage uses
+live ClusterRoleBindings when readable; otherwise the marker's explicit account
+list or its `namespace_serviceaccounts` scope proves the namespace-wide grant.
+Deployment monitoring keeps the namespace Group subject when it applies its own
+EPP auth-delegator binding, so enabling monitoring cannot narrow a previously
+bootstrapped binding. The pool administrator script always re-applies the
+namespace Group EPP binding and attempts every target even after one fails,
+reporting all failing namespaces and exiting non-zero.
+
 The pool is used by every deployment entry point: the UI, evaluation
 "deploy then test", agentic, MCP/assistant tools, and model services. There is no
 per-cluster namespace prefix and `LLM_D_BENCH_NAMESPACE_PREFIX` is removed.
+Evaluation prepares one immutable prepared plan per deployment group and reuses
+it for that group's scenarios. Preflight reserves only the simultaneous
+requirement (preserved groups plus one probe, or all groups when every group is
+preserved); each group acquires and
+permission-checks its namespace at deploy time and releases it on
+failure/cancel/delete, while a plan renews its claim through confirmation and
+queueing. A pool exhaustion or administrator requirement is attached to the
+workflow/case as structured `pool_exhausted` or `admin_handoff` for the UI
+handoff and retry. Retry never deletes a deployment it does not own, a preserved
+deployment, or one shared with a successful sibling, and it validates every
+retried configuration before deleting a previous deployment.
 
 ### Deployment and cluster deletion
 
@@ -1495,7 +1566,10 @@ are never deleted by any option. Model-service membership rows for this cluster
 are removed, and the Envoy AI Gateway per-Gateway filter Secret is deleted only
 when it is unowned. Cleanup that the stored kubeconfig cannot perform produces one
 idempotent administrator script whose marker is verified before the record is
-removed.
+removed. A `partial` cleanup marker covers invisible namespace-scoped operations
+when its digest matches and its completed operations include deleting their
+namespace: every namespace-scoped object in a deleted namespace is treated as
+removed even if the kubeconfig can no longer probe it.
 
 Every Helm release Lens installs carries
 `lens.llm-d.ai/managed-by=lens` (and `lens.llm-d.ai/release-owner=lens`).
@@ -1572,6 +1646,17 @@ identities. With satellites pre-created, a deployment mounting model-cache stora
 needs no administrator for binding. The planned storage volume is registered (and
 satellites pre-created) only after completion's missing-operation and token checks
 pass, so a `409` leaves no storage record behind.
+
+Model Cache entries carry an `origin` of `downloaded`, `imported`, or `unknown`.
+Only `downloaded` entries are file-deletable; imported, adopted, and legacy rows
+are removed from the registry only. A physical source is shared when another
+live volume exposes the same normalized hostPath on the same physical cluster
+(an unknown cluster identity counts as shared) or the same NFS server/path. File
+deletion is refused when any other volume still has an entry with the same cache
+path. Local-disk cleanup Jobs are pinned to the hostname of each node with
+evidence of the copy; NFS uses one unpinned Job. The storage payload exposes
+`modelCacheOwnedPaths`, and the delete dialog lists those folders or states that
+no Lens-downloaded files will be deleted.
 
 ### Environment variables
 

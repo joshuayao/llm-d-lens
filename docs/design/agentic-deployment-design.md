@@ -21,6 +21,16 @@ inventory, atomically creates the Run with plan consumption, and execution mater
 the stored inputs instead of rendering a new candidate. Helm hooks and automatic CRD
 installation are disabled for this path. Cleanup requires the prepared namespace marker.
 
+Evaluation groups its cases by `deployment_group_id`, prepares one plan per
+group, and consumes that plan for every scenario in the group. Preflight reserves
+only the simultaneous namespace requirement; each group acquires and
+permission-checks its namespace at deploy time, and claims are renewed and
+released on failure, cancellation, and deletion. Pool exhaustion and
+administrator handoff are persisted on the workflow as structured
+`pool_exhausted` / `admin_handoff` for the UI handoff and retry. Retry preserves
+non-owned, preserved, and shared deployments and validates every retried
+configuration before deleting a previous deployment.
+
 `configuration.disaggregated_set` preserves legal Slice counts and interprets role
 replicas per Slice. Demand expands leader/worker groups using Kubernetes resource
 requests, native init-sidecar peaks and overhead, not TP. `placement_preflight` models

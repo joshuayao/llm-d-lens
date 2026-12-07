@@ -1295,6 +1295,17 @@ Deployments as well as their cluster resources, including on cancellation.
 Evaluation reports and captured evidence remain available. Borrowed deployments
 are not deleted; failed cleanup retains deployment records for retry.
 
+Evaluation prepares one immutable plan per deployment group and reuses it for
+that group's scenarios. Preflight reserves only the simultaneous namespace
+requirement (preserved groups plus one probe); each group acquires and
+permission-checks its namespace at deploy time. Claims are renewed through
+confirmation and queueing and released on failure, cancellation, and deletion.
+When the pool is exhausted or a namespace needs an administrator, the workflow
+and active case carry structured `pool_exhausted` or `admin_handoff` payloads;
+the UI opens the matching handoff and can retry after verification. Retry
+validates every retried configuration before deleting a previous deployment and
+never deletes a non-owned, preserved, or sibling-shared deployment.
+
 <Tabs>
   <TabItem value="rest-api" label="REST API">
     **`GET /api/v1/evaluate/workflow-runs/{workflow_id}`**

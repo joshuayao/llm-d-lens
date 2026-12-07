@@ -286,6 +286,10 @@ Lens 通过 SubjectAccessReview（SSAR）权限检查（`canManageGatewayInfra`�
 2. **交付脚本**：打开交接抽屉或面板，点击 **Download `.sh`**（下载 `.sh`）、**Copy**（复制）脚本，或 **View operation details**（查看操作详情，包括待执行操作和期望状态哈希）。
 3. **验证完成**：编排平台管理员运行脚本后，点击 **Re-check**（重新检查，或调用验证接口）。Lens 会检查集群可写命名空间中的非涉密完成标记 `ConfigMap`，并结合实时 Gateway HTTP 路由检查确认路由已生效。
 
+当 Lens 能读取每个待处理的 Gateway 命名空间 route/model 对象且它们都带匹配的
+`lens.llm-d.ai/content-hash` 时，即使没有 marker 也会报告 **Synced**。升级前创建的对象
+没有该注解（已发布组的首次升级），因此升级后可能要求执行一次 route 交接。
+
 ## 权限
 
 如果缺少操作按钮，请管理员检查你的模型服务权限和集群访问范围。不要使用他人的 API 密钥。

@@ -1247,6 +1247,21 @@ await GatewayOpsService().reconcile_cluster("cluster-a")
 - **ConfigMap:** `<slug>-model-map` in Gateway namespace, label
   `inference.llm-d.ai/ipp-managed=true`, containing `data.baseModel` and
   `adapters`.
+- **Non-admin handoff RBAC:** when the shared Gateway namespace is the Lens
+  namespace, the administrator script additively reconciles
+  `lens-namespace-operator` with HTTPRoute and ConfigMap writes. Member-namespace
+  `ReferenceGrant`/`InferenceModelRewrite` objects applied online stay in the
+  manifest hash but are not pending operations. A readable ext_authz policy that
+  targets another cluster returns `gateway_repair` instead of publishing routes.
+  The administrator script's bash detector applies the same authorize-path rule
+  and re-renders a stale policy.
+- **Live route verification:** rendered route/model documents carry a
+  `lens.llm-d.ai/content-hash` annotation, and pending operations expose the same
+  `contentHash`. Gateway status reports `synced` only when every pending
+  gateway-namespace document is live with the matching hash and every HTTPRoute
+  is ready. Objects created before this annotation (the first upgrade of an
+  existing published group) do not prove sync, so an edit identity may need one
+  route handoff to reconcile them.
 
 `llm_d_lens/api/main.py` reconciles all clusters with non-disabled members every
 `LENS_MODEL_RECONCILE_INTERVAL_SECONDS`. Apply is idempotent and safe to repeat.

@@ -96,6 +96,7 @@ A volume referenced by one or more deployments shows an **In use** badge and its
 2. In **Delete storage volume**, review the warning about the Kubernetes PVC and PV objects.
 3. If the volume has model-cache entries, click **Continue**.
 4. On the follow-up **Delete storage volume** step, choose **Keep model files** if you want to keep files on NFS or hostPath, or choose **Delete model files** if you want Lens to remove those files first. Choose **Keep PV and PVC** to retain the Kubernetes objects for a later re-registration; keeping them also keeps the model files.
+   - With **Delete model files**, the dialog lists the Lens-downloaded folders it will remove, or says that no Lens-downloaded files will be deleted. Imported or pre-existing models are always kept; files are also kept when another volume may share the same physical directory.
 5. If the volume has no model-cache entries, click **Delete storage volume** directly.
 
 If your cluster kubeconfig lacks cluster-wide **Orchestration administrator**
@@ -117,7 +118,11 @@ A volume deleted with **Keep PV and PVC** leaves Lens-labelled Kubernetes object
 that a later registration can adopt: Lens matches the source path/server,
 capacity, access mode, and namespace, re-labels the retained pair with the new
 volume id, and then scans it for models. If more than one retained pair matches,
-registration stops rather than choosing one.
+registration stops rather than choosing one. Before removing the record, Lens
+writes the source from the live PV into the PVC annotation, so a later reuse can
+recover hostPath/NFS even without the cluster-scoped PV; an annotation-only
+prefill is marked unverified and the real home PV is still checked before any
+write.
 
 ## Model cache
 

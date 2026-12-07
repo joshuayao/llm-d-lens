@@ -27,7 +27,7 @@ Hugging Face 环境变量（`HF_*`、`HUGGING*`、`TRANSFORMERS_*`）由管理�
 
     请求：无请求体。可选查询参数：`cluster_id`（`str`）和 `storage_volume_id`（`str`）。
 
-    响应：返回模型缓存条目的 `items` 数组，每个条目都包含由路由计算得出的 `pendingSyncNodes` 字段。
+    响应：返回模型缓存条目的 `items` 数组，每个条目都包含由路由计算得出的 `pendingSyncNodes` 字段以及 `origin`（`downloaded`、`imported` 或 `unknown`）。只有 `downloaded` 条目可以删除文件。
 
     ```json
     {
@@ -49,6 +49,7 @@ Hugging Face 环境变量（`HF_*`、`HUGGING*`、`TRANSFORMERS_*`）由管理�
             "name": null
           },
           "status": "ready",
+          "origin": "downloaded",
           "cachePath": "hub/models--Qwen--Qwen2.5-7B-Instruct",
           "sizeBytes": 15123042304,
           "nodeProgress": [
@@ -479,7 +480,7 @@ Hugging Face 环境变量（`HF_*`、`HUGGING*`、`TRANSFORMERS_*`）由管理�
 
 ### 删除模型缓存条目
 
-删除一个模型缓存条目，并在需要时安排清理其已下载的文件。设置 `keep_files=true` 可以只删除记录本身。
+删除一个模型缓存条目，并在需要时安排清理其已下载的文件。设置 `keep_files=true` 可以只删除记录本身。只有 `origin: "downloaded"` 的条目可以删除文件；imported、adopted、legacy 或来源未知的条目只移除注册记录，文件保留。若另一个 live 卷暴露同一物理源（同一物理集群且规范化 hostPath 相同，或 NFS server/path 相同；集群身份未知视为共享），或仍有相同 cache path 的条目，Lens 也会拒绝删除文件。local-disk 清理 Job 按具有副本证据的节点 hostname 固定；NFS 使用一个不固定节点的 Job。
 
 <Tabs>
   <TabItem value="rest-api" label="REST API">

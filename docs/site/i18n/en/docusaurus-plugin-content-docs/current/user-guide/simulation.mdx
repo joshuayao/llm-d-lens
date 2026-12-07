@@ -56,6 +56,13 @@ When a task is `queued`, `running`, or `cancelling`, the detail page displays th
 3. **Logs & Configuration**:
    - Streams `AIPerf` stdout/stderr with ANSI stripping, keyword search, and error-only filtering alongside the run configuration.
 
+For an in-cluster deployment benchmark with server telemetry enabled, Lens waits up to 90 seconds
+(`SIMULATION_SCRAPE_READY_TIMEOUT_SECONDS`) for Prometheus to scrape each serving
+Pod (`up` plus two samples of the vLLM/SGLang running-request gauge) before
+sending traffic. A timeout warns and continues, and the wait is cancellable.
+When the benchmark fails, the reported error names the first request error (HTTP
+status/title/detail) or the tool's last `ERROR` line instead of a raw pod tail.
+
 ## Read the result
 
 Once a task reaches a terminal state (`completed`, `failed`, or `cancelled`), Lens opens the persistent **9-Tab Post-Run Workspace**. The Task Details header metadata strip displays **Hardware** alongside **Model**, **Backend**, **Dataset**, and **Pacing** (showing the detected accelerator model/profile, or `External / Not reported` for external endpoints without hardware telemetry):

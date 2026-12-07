@@ -1133,6 +1133,17 @@ HTTP 处理函数会安排调谐，直接 Python 调用只持久化记录。
 }
 ```
 
+当共享 Gateway 位于 Lens 命名空间时，交接脚本会增量 reconcile `lens-namespace-operator`
+Role，使编辑身份可以写入 HTTPRoute 和 ConfigMap。由 Lens 在线应用到已允许命名空间的
+`ReferenceGrant` 和 `InferenceModelRewrite` 仍参与 manifest 哈希，但不会出现在
+`pendingOperations` 中。若可读 ext_authz 策略的 authorize 路径指向另一个 Lens 集群，
+则返回 `gateway_repair`，而不会发布会导致 “no model service” 的路由。
+
+渲染的 route/model 文档携带 `lens.llm-d.ai/content-hash` 注解，pending operation 以
+`contentHash` 暴露相同值。只有每个待处理 gateway 命名空间 apply 的 live 对象都带匹配哈希且
+每个 HTTPRoute 就绪时，Gateway 状态才报告 `synced`。升级前创建的对象（已发布组的首次升级）
+没有该注解，无法证明同步，因此编辑身份可能需要一次 route 交接来校正。
+
 ### 获取 Gateway 修复交接信息
 
 获取 Non-Admin 集群当前的编排平台管理员交接脚本和待执行操作。

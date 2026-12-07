@@ -39,6 +39,17 @@ The implementation follows these rules:
    `SIMULATION_TASK_ROOT`; queued tasks resume after service restart.
 5. **Safe trace access.** Local trace paths must resolve inside
    `TRACE_REPLAY_DATA_DIR`.
+6. **Unattended reliability.** An in-cluster deployment benchmark with server
+   telemetry enabled waits up to
+   `SIMULATION_SCRAPE_READY_TIMEOUT_SECONDS` (default 90 s) for Prometheus to
+   scrape each serving pod (`up` plus two samples of
+   `vllm:num_requests_running` or `sglang:num_running_reqs` in 30 s) before
+   sending traffic; a timeout warns and continues, and the wait is cancellable.
+   A failed command reports the most useful evidence: per-request artifacts
+   (`profile_export.jsonl`, `requests.jsonl`) first, then the last tool `ERROR`
+   line, then the stderr tail, with secrets redacted before truncation. The
+   post-run telemetry window ends at the last successful request completion
+   (minimum 5 s); an all-failed run extends 10 s past the phase end.
 
 ### 2. Component model
 
@@ -1552,6 +1563,7 @@ Generated artifacts are stored under `DATA/artifacts/simulations/<task_id>/artif
   - Always passes `--use-server-token-count`, `--slice-duration 1.0`, and `--streaming` (and requires `stream: true`).
   - Conditionally passes `--scenario inferencex-agentx-mvp` on compatible workloads (the 14 `semianalysis_cc_traces_weka_*` subagent datasets and `mooncake_trace` in Concurrency Slots mode), plus `--unsafe-override` when `duration_seconds < 900` or when using local `mooncake_trace`.
   - Optionally passes `--trajectory-start-min-ratio` and `--trajectory-start-max-ratio` (`[0.0, 1.0]`, `min <= max`) when set in `backend_options` for `inferencex-agentx-mvp`-compatible workloads, omitting unset/cleared keys so AIPerf uses its scenario defaults (`0.0` / `1.0`) while preserving `0.0`.
+  - In-cluster deployment runs pass `--no-server-metrics`: AIPerf's Kubernetes endpoint discovery cannot trust the API server CA, and Lens ignores its server-metrics export.
 - **Artifacts & Parsing**:
   - `rglob()` artifact discovery excludes `checkpoints/` (preferring direct root files, then shallowest non-`checkpoints` matches) and registers `profile_export_aiperf_timeslices.json` / `profile_export_aiperf_timeslices.csv`.
   - Warmup filtering checks `phase_kind` (`"warmup"`) alongside `benchmark_phase`.

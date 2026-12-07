@@ -3791,6 +3791,15 @@ Non-Admin (`edit`) cluster kubeconfigs use per-namespace SSAR preflight, idempot
 | `POST /api/v1/deployments/admin-handoff/verify` | Accepts the target fields plus optional `expected_digest` (`expectedDigest`). Verifies the `lens-deployment-bootstrap` marker `ConfigMap` and required namespace-scoped SSAR permissions in the claimed namespace, returning `verified`, `sufficient`, `status` (`verified`, `pending`, or `stale`), `remainingOperations`, `missing`, `marker`, `warnings`, and `message`. |
 | `POST /api/v1/deployments/executions/{execution_id}/cleanup-verify` | Accepts `cleanupDigest` (`cleanup_digest`), `deleteRecordOnVerify` (`delete_record_on_verify`), and `forceDeleteRecord` (`force_delete_record`). Verifies that the deployment's resources were removed after running the cleanup script (or deletes the record when `forceDeleteRecord` is `true` and `canVerifyMarker` is `false`), returning `verified`, `deleted`, `status` (`deleted`, `verified`, or `pending_admin_cleanup`), `remainingOperations`, `marker`, `canVerifyMarker`, `warnings`, and `message`. The pool namespace, its RBAC, and its marker are kept. |
 
+Bootstrap marker validity is one rule shared by the permission check, pool
+availability, and deploy-time fallback. Pool namespaces are cluster-global, so a
+marker written for the same physical cluster by another Lens registration stays
+valid; non-pool namespaces reject a different `clusterId`. EPP coverage prefers
+live ClusterRoleBindings; when they are unreadable, a marker account list or the
+namespace-wide `namespace_serviceaccounts` scope proves it. The pool
+administrator script always re-applies the namespace Group EPP binding, attempts
+every target, and reports all failing namespaces.
+
 ### Deployment namespace pool and claims
 
 The cluster's pool is a set of fixed, cluster-global names `lens-deploy-01` …

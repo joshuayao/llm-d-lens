@@ -53,6 +53,12 @@ AIPerf 运行始终启用 `--use-server-token-count`、`--slice-duration 1.0` �
 3. **Logs & Configuration（日志与配置）**：
    - 实时流式展示剥离 ANSI 颜色码后的 `AIPerf` stdout/stderr 日志（支持关键词搜索与仅看错误）及运行配置摘要。
 
+对于启用 server telemetry 的集群内部署压测，Lens 在发送流量前最多等待 90 秒
+（`SIMULATION_SCRAPE_READY_TIMEOUT_SECONDS`），直到 Prometheus 已抓取每个服务 Pod
+（`up` 加上 vLLM/SGLang running-request 指标在 30 秒内至少两个样本）。超时会警告并继续，
+等待可取消。压测失败时，错误信息会显示首个请求错误（HTTP 状态/标题/详情）或工具最后一条
+`ERROR`，而不是原始 Pod 尾部日志。
+
 ## 查看结果
 
 任务进入终态（`completed`、`failed` 或 `cancelled`）后，Lens 会打开持久化的 **9-Tab 测试后工作台**。任务详情页顶部元数据栏会在 **Model**、**Backend**、**Dataset** 和 **Pacing** 旁展示 **Hardware**（显示检测到的加速器型号/配置 Profile；对于无硬件遥测的外部端点，显示 `External / Not reported`）：

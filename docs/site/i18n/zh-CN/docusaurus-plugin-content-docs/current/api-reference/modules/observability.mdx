@@ -408,7 +408,7 @@ import TabItem from '@theme/TabItem';
 
     请求：无请求体。必需查询参数：`cluster_id`（`str`）。
 
-    响应：返回集群级别的部署监控状态，每个执行命名空间对应一个条目。
+    响应：返回集群级别的部署监控状态，每个执行命名空间对应一个条目。每个条目包含 `warnings`；复用的外部 Prometheus 的 monitor selector 标签未知时，会警告其 ServiceMonitor/PodMonitor 抓取尚未确认。标签按类型先读管理员记录，再读实时检测；部署 worker 使用相同标签。初始化 marker 使用共享部署规则校验，因此池命名空间中已完成的 marker 跨 Lens 注册仍然有效。
 
     ```json
     {
@@ -435,6 +435,7 @@ import TabItem from '@theme/TabItem';
           "servicemonitors": ["llm-d-prism-epp-monitor"],
           "podmonitors": ["llm-d-prism-modelserver-monitor"],
           "message": "monitoring enabled",
+          "warnings": [],
           "access_mode": "admin",
           "can_manage": true,
           "rbac_restricted": false
@@ -490,6 +491,7 @@ import TabItem from '@theme/TabItem';
       "servicemonitors": ["llm-d-prism-epp-monitor"],
       "podmonitors": ["llm-d-prism-modelserver-monitor"],
       "message": "monitoring enabled",
+      "warnings": [],
       "access_mode": "admin",
       "can_manage": true,
       "rbac_restricted": false

@@ -38,7 +38,7 @@ file location alone does not require reading every section or linked document.
 | --- | --- |
 | React behavior, shared UI, charts | [UI](.agents/skills/ui/SKILL.md) |
 | API, persistence, backend tasks, Kubernetes transport | [Backend](.agents/skills/backend/SKILL.md) |
-| Startup, containers, CI, cluster lifecycle | [Deployment](.agents/skills/deployment/SKILL.md) |
+| Startup, containers, CI, cluster lifecycle (including non-admin identities and Lens namespace reuse) | [Deployment](.agents/skills/deployment/SKILL.md) |
 | Schemas, DAOs, migrations | [Database](.agents/skills/database/SKILL.md) |
 | Login, permissions, ownership, sessions, authenticated routes | [Auth](.agents/skills/auth/SKILL.md) |
 | Explicit comprehensive review | [Repo review](.agents/skills/repo-review/SKILL.md) |
