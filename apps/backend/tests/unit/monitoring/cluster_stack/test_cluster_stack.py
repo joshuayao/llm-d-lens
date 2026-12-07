@@ -185,6 +185,57 @@ async def test_discovery_reports_ready_with_external_operator():
     assert components["monitoring_crds"].ready == 3
 
 
+class _CrdForbiddenRunner(FakeRunner):
+    """CRD objects are unreadable; discovery may or may not answer."""
+
+    def __init__(self, *, discovery: str | None, **kwargs) -> None:
+        super().__init__(**kwargs)
+        self.discovery = discovery
+
+    async def run(self, argv: list[str], timeout: float = 10) -> CommandResult:
+        command = " ".join(argv)
+        if command.startswith("kubectl get crd"):
+            return _result(
+                argv,
+                stderr="Error from server (Forbidden): customresourcedefinitions is forbidden",
+                returncode=1,
+            )
+        if command.startswith("kubectl api-resources"):
+            if self.discovery is None:
+                return _result(argv, stderr="Error from server (Forbidden)", returncode=1)
+            return _result(argv, self.discovery)
+        return await super().run(argv, timeout=timeout)
+
+
+@pytest.mark.asyncio
+async def test_monitoring_crds_use_discovery_when_the_crd_read_is_forbidden():
+    runner = _CrdForbiddenRunner(
+        installed=True,
+        discovery="\n".join(
+            [
+                "servicemonitors.monitoring.coreos.com",
+                "podmonitors.monitoring.coreos.com",
+                "prometheusrules.monitoring.coreos.com",
+            ]
+        ),
+    )
+
+    status = await discover_cluster_stack("llm-d-monitoring", runner)
+
+    components = {component.name: component for component in status.components}
+    assert components["monitoring_crds"].status == "ready"
+    assert components["monitoring_crds"].ready == 3
+
+
+@pytest.mark.asyncio
+async def test_monitoring_crds_report_unknown_when_discovery_is_forbidden():
+    status = await discover_cluster_stack("llm-d-monitoring", _CrdForbiddenRunner(installed=True, discovery=None))
+
+    components = {component.name: component for component in status.components}
+    assert components["monitoring_crds"].status == "unknown"
+    assert components["monitoring_crds"].ready == 0
+
+
 @pytest.mark.asyncio
 async def test_discovery_reports_degraded_when_one_of_eight_components_is_not_ready():
     # Regression test: the aggregate status computation used to only look at

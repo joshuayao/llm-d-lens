@@ -237,6 +237,8 @@ def test_enable_ready_monitoring_falls_back_to_namespace_scoped_monitors_on_403_
                 applied.append((argv, input))
                 return CommandResult(tuple(argv), 0, "configured", "")
 
+        from llm_d_lens.monitoring import service_links
+
         monkeypatch.setattr(monitoring, "enable", fail_enable)
         monkeypatch.setattr(
             monitoring,
@@ -244,6 +246,14 @@ def test_enable_ready_monitoring_falls_back_to_namespace_scoped_monitors_on_403_
             lambda _ns, _cid: asyncio.sleep(
                 0, result={"name": "svc-epp", "labels": {"app.kubernetes.io/name": "svc-epp"}}
             ),
+        )
+        monkeypatch.setattr(
+            service_links,
+            "prometheus_monitor_labels",
+            lambda _cid, *, kind: {
+                "serviceMonitor": {"release": "sm-monitoring"},
+                "podMonitor": {"release": "pm-monitoring"},
+            }[kind],
         )
         monkeypatch.setattr(
             caps, "is_bootstrap_marker_present", lambda _cid, _ns, runner=None: asyncio.sleep(0, result=True)
@@ -260,6 +270,8 @@ def test_enable_ready_monitoring_falls_back_to_namespace_scoped_monitors_on_403_
         assert "ServiceMonitor" in applied[0][1]
         assert "PodMonitor" in applied[0][1]
         assert "ClusterRole" not in applied[0][1]
+        assert "release: sm-monitoring" in applied[0][1]
+        assert "release: pm-monitoring" in applied[0][1]
 
         # 401 never falls back
         exec_401 = _execution("exec-401", DeploymentStatus.READY, "llmd-mon-401")

@@ -529,6 +529,21 @@ export function DeploymentObservabilityPanel({
                                                             document.body
                                                         )}
                                                     </div>
+                                                {Array.isArray(mon.warnings) && mon.warnings.length > 0 && (
+                                                    <div role="status" className="mt-1.5 max-w-56 space-y-1">
+                                                        {mon.warnings.map((warning, index) => (
+                                                            <Badge
+                                                                key={`${deployment.execution_id}-warning-${index}`}
+                                                                tone="warning"
+                                                                size="xxs"
+                                                                className="flex w-full items-start whitespace-normal text-left font-normal normal-case leading-snug tracking-normal"
+                                                            >
+                                                                <AlertTriangle size={11} className="mt-0.5 shrink-0" aria-hidden="true" />
+                                                                <span>{warning}</span>
+                                                            </Badge>
+                                                        ))}
+                                                    </div>
+                                                )}
                                             </td>
                                         </tr>
                                     );

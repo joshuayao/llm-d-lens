@@ -52,6 +52,7 @@ from llm_d_lens.monitoring.service_links import (
     AccessMode,
     is_forbidden_error,
     probe_monitoring_access,
+    prometheus_monitor_labels,
     redact_monitoring_error,
 )
 
@@ -429,28 +430,6 @@ def _match_labels(service: dict) -> dict:
     return labels
 
 
-def _monitoring_monitor_labels(cluster_id: str | None) -> dict[str, str]:
-    """Monitor-selector labels of the cluster's (possibly reused) Prometheus.
-
-    A platform-managed kube-prometheus-stack often selects only monitors labelled
-    ``release=<name>``. Lens copies those labels so its monitors are scraped
-    without touching the external Prometheus configuration.
-    """
-    if not cluster_id:
-        return {}
-    try:
-        from llm_d_lens.cluster.component_detection import authoritative_locations  # noqa: PLC0415
-        from llm_d_lens.db.dao.cluster import ClusterDao  # noqa: PLC0415
-
-        stored = ClusterDao().get_component_detections(cluster_id)
-        entry = authoritative_locations(stored).get("monitoring") or {}
-        metadata = entry.get("metadata") if isinstance(entry.get("metadata"), Mapping) else {}
-        labels = metadata.get("monitorLabels") if isinstance(metadata, Mapping) else None
-        return {str(key): str(value) for key, value in (labels.items() if isinstance(labels, Mapping) else ()) if key}
-    except Exception:  # noqa: BLE001 - labeling is best effort; Lens' own stack selects all monitors
-        return {}
-
-
 def _with_monitor_labels(extra_labels: Mapping[str, str] | None) -> dict[str, str]:
     return {**MANAGED_LABELS, **{str(k): str(v) for k, v in (extra_labels or {}).items()}}
 
@@ -591,6 +570,7 @@ async def _namespace_status(
             "servicemonitors": [],
             "podmonitors": [],
             "message": "cluster is not reachable",
+            "warnings": [],
         }
 
     if stack_ready is None:
@@ -617,6 +597,19 @@ async def _namespace_status(
     else:
         message = "monitoring not installed"
 
+    warnings: list[str] = []
+    if status == "enabled" and _monitoring_mode_for_cluster(cluster_id) == "existing":
+        missing = [
+            label
+            for kind, label in (("serviceMonitor", "ServiceMonitor"), ("podMonitor", "PodMonitor"))
+            if not prometheus_monitor_labels(cluster_id, kind=kind)
+        ]
+        if missing:
+            warnings.append(
+                "Prometheus is a reused external stack whose monitor selector labels are unknown; "
+                f"scraping {', '.join(missing)} is not confirmed."
+            )
+
     return {
         "execution_id": execution_id,
         "namespace": namespace,
@@ -631,6 +624,7 @@ async def _namespace_status(
         "servicemonitors": sm_names,
         "podmonitors": pm_names,
         "message": message,
+        "warnings": warnings,
     }
 
 
@@ -672,9 +666,9 @@ async def get_cluster_status(cluster_id):
     }
 
 
-def _monitoring_namespace_for_cluster(cluster_id: str | None) -> str:
+def _cluster_monitoring_settings(cluster_id: str | None) -> Mapping[str, Any]:
     if not cluster_id:
-        return CENTRAL_NAMESPACE
+        return {}
     try:
         getter = get_cluster_monitoring_settings
         if getter is None:
@@ -684,7 +678,15 @@ def _monitoring_namespace_for_cluster(cluster_id: str | None) -> str:
         settings = getter(cluster_id) if callable(getter) else None
     except Exception:
         settings = None
-    configured = str((settings or {}).get("monitoring_namespace") or "").strip()
+    return settings if isinstance(settings, Mapping) else {}
+
+
+def _monitoring_mode_for_cluster(cluster_id: str | None) -> str:
+    return str(_cluster_monitoring_settings(cluster_id).get("monitoring_mode") or "managed")
+
+
+def _monitoring_namespace_for_cluster(cluster_id: str | None) -> str:
+    configured = str(_cluster_monitoring_settings(cluster_id).get("monitoring_namespace") or "").strip()
     if configured:
         try:
             return validate_namespace(configured)
@@ -733,6 +735,7 @@ def render_deployment_monitoring_admin_script(
     monitoring_namespace: str = CENTRAL_NAMESPACE,
     prometheus_service_account: str = DEFAULT_PROMETHEUS_SERVICE_ACCOUNT,
     monitor_labels: Mapping[str, str] | None = None,
+    pod_monitor_labels: Mapping[str, str] | None = None,
     cluster_id: str | None = None,
 ) -> str:
     """Render an idempotent Orchestration administrator bash script for deployment monitoring."""
@@ -763,7 +766,10 @@ def render_deployment_monitoring_admin_script(
         ).rstrip()
         modelserver_and_marker_yaml = yaml_dumps_all(
             [
-                _modelserver_pod_monitor(target_ns, extra_labels=monitor_labels),
+                _modelserver_pod_monitor(
+                    target_ns,
+                    extra_labels=pod_monitor_labels if pod_monitor_labels is not None else monitor_labels,
+                ),
                 _marker_configmap(target_ns, "enabled"),
             ],
             sort_keys=False,
@@ -1007,7 +1013,8 @@ def _admin_handoff_error(
         namespace=namespace,
         epp_service=epp_service,
         monitoring_namespace=_monitoring_namespace_for_cluster(cluster_id),
-        monitor_labels=_monitoring_monitor_labels(cluster_id),
+        monitor_labels=prometheus_monitor_labels(cluster_id, kind="serviceMonitor"),
+        pod_monitor_labels=prometheus_monitor_labels(cluster_id, kind="podMonitor"),
         cluster_id=cluster_id,
     )
     return DeploymentMonitoringError(
@@ -1034,36 +1041,17 @@ def _admin_handoff_error(
     )
 
 
-def _bootstrap_marker_valid(
-    payload: Mapping[str, Any] | None,
-    *,
-    cluster_id: str | None,
-    namespace: str,
-    require_epp_delegator: bool = False,
-) -> bool:
+def _bootstrap_marker_data(payload: Mapping[str, Any] | None) -> Mapping[str, Any] | None:
+    """Return the marker ConfigMap's ``data`` when the envelope is Lens's marker."""
     if not isinstance(payload, Mapping):
-        return False
+        return None
     metadata = payload.get("metadata")
     if isinstance(metadata, Mapping):
         name = str(metadata.get("name") or "")
         if name and name != BOOTSTRAP_MARKER_NAME:
-            return False
+            return None
     data = payload.get("data")
-    if not isinstance(data, Mapping):
-        return False
-    if data.get("status") != "completed":
-        return False
-    marker_cluster = data.get("clusterId")
-    if marker_cluster is not None and (
-        not isinstance(marker_cluster, str) or (bool(marker_cluster) and marker_cluster != cluster_id)
-    ):
-        return False
-    marker_namespace = data.get("namespace")
-    if marker_namespace is not None and (
-        not isinstance(marker_namespace, str) or (bool(marker_namespace) and marker_namespace != namespace)
-    ):
-        return False
-    return not (require_epp_delegator and data.get("eppAuthDelegator") != "applied")
+    return data if isinstance(data, Mapping) else None
 
 
 async def _has_completed_bootstrap_marker(
@@ -1071,9 +1059,51 @@ async def _has_completed_bootstrap_marker(
     namespace: str,
     *,
     require_epp_delegator: bool = False,
+    epp_service_accounts: tuple[str, ...] = (),
 ) -> bool:
+    """Return whether the namespace's bootstrap marker authorizes this target.
+
+    The marker rule itself is the shared ``deploy.capabilities`` rule (pool
+    namespaces accept an older registration's marker; an explicit EPP coverage
+    list must include the deployment's EPP ServiceAccount). Only the ConfigMap
+    envelope is handled here.
+    """
+    from llm_d_lens.deploy.capabilities import (  # noqa: PLC0415
+        bootstrap_marker_authorizes,
+        detect_kubeconfig_identity,
+        epp_auth_delegator_coverage,
+    )
+
+    active_runner = _runner(cluster_id)
+    subject: str | None = None
+    coverage: Mapping[str, set[str]] | None = None
+    if require_epp_delegator:
+        try:
+            identity = await detect_kubeconfig_identity(cluster_id, runner=active_runner)
+            subject = str(identity.get("subject") or "").strip() or None
+        except Exception:  # noqa: BLE001 - identity detection is best-effort
+            subject = None
+        try:
+            coverage = await epp_auth_delegator_coverage(active_runner)
+        except Exception:  # noqa: BLE001 - unreadable coverage falls back to the marker claim
+            coverage = None
+
+    def _authorizes(payload: Mapping[str, Any] | None) -> bool:
+        data = _bootstrap_marker_data(payload)
+        if data is None:
+            return False
+        return bootstrap_marker_authorizes(
+            {**data, "present": True},
+            namespace=namespace,
+            cluster_id=cluster_id,
+            subject=subject,
+            epp_service_accounts=epp_service_accounts,
+            epp_coverage=coverage,
+            require_epp=require_epp_delegator,
+        )
+
     try:
-        result = await _runner(cluster_id).run(
+        result = await active_runner.run(
             [
                 "kubectl",
                 "get",
@@ -1097,12 +1127,7 @@ async def _has_completed_bootstrap_marker(
                 parsed = json.loads(text)
             except ValueError:
                 parsed = None
-            if _bootstrap_marker_valid(
-                parsed,
-                cluster_id=cluster_id,
-                namespace=namespace,
-                require_epp_delegator=require_epp_delegator,
-            ):
+            if _authorizes(parsed):
                 return True
 
     try:
@@ -1113,12 +1138,7 @@ async def _has_completed_bootstrap_marker(
         if (
             isinstance(cm, Mapping)
             and str((cm.get("metadata") or {}).get("name") or "") == BOOTSTRAP_MARKER_NAME
-            and _bootstrap_marker_valid(
-                cm,
-                cluster_id=cluster_id,
-                namespace=namespace,
-                require_epp_delegator=require_epp_delegator,
-            )
+            and _authorizes(cm)
         ):
             return True
     return False
@@ -1268,11 +1288,12 @@ async def _apply_manifests(
             has_epp_monitor=bool(epp_service),
         )
 
-    monitor_labels = _monitoring_monitor_labels(cluster_id)
+    service_monitor_labels = prometheus_monitor_labels(cluster_id, kind="serviceMonitor")
+    pod_monitor_labels = prometheus_monitor_labels(cluster_id, kind="podMonitor")
     namespace_manifests = []
     if epp_service:
-        namespace_manifests.append(_epp_service_monitor(namespace, epp_service, extra_labels=monitor_labels))
-    namespace_manifests.append(_modelserver_pod_monitor(namespace, extra_labels=monitor_labels))
+        namespace_manifests.append(_epp_service_monitor(namespace, epp_service, extra_labels=service_monitor_labels))
+    namespace_manifests.append(_modelserver_pod_monitor(namespace, extra_labels=pod_monitor_labels))
     ns_document = yaml_dumps_all(namespace_manifests, sort_keys=False)
 
     ns_result = await _runner(cluster_id).run(
@@ -1327,6 +1348,11 @@ async def _apply_manifests(
                         cluster_id,
                         namespace,
                         require_epp_delegator=True,
+                        epp_service_accounts=(
+                            (str(epp_service.get("service_account")),)
+                            if epp_service and epp_service.get("service_account")
+                            else ()
+                        ),
                     )
                     or await _prometheus_scraping_namespace(cluster_id, namespace, epp_service)
                 )

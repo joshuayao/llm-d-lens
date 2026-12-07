@@ -9,6 +9,7 @@ from datetime import UTC, datetime
 from typing import Any, Literal
 
 from llm_d_lens.hardware import registry as hardware_registry
+from llm_d_lens.infrastructure.kubernetes import command_result_is_forbidden, crd_api_served
 from llm_d_lens.infrastructure.process import CommandNotFoundError, CommandResult, CommandRunner
 from llm_d_lens.monitoring.command_output import parse_command_json
 from llm_d_lens.monitoring.prometheus import (
@@ -530,9 +531,21 @@ async def discover_cluster_stack(
         "prometheusrules.monitoring.coreos.com",
     )
     crd_ready = 0
+    crd_unknown = False
     for crd_name in crd_names:
         result = await runner.run(["kubectl", "get", "crd", crd_name, "-o", "name"])
-        crd_ready += int(result.returncode == 0)
+        if result.returncode == 0:
+            crd_ready += 1
+            continue
+        if command_result_is_forbidden(result):
+            served = await crd_api_served(runner, crd_name)
+            if served is True:
+                crd_ready += 1
+            elif served is None:
+                crd_unknown = True
+    crd_status: Literal["ready", "missing", "unknown"] = (
+        "ready" if crd_ready == len(crd_names) else "unknown" if crd_unknown else "missing"
+    )
 
     prometheus = _component(
         "prometheus",
@@ -550,7 +563,7 @@ async def discover_cluster_stack(
     dashboard_component = _dashboard_component(dashboards, expected_dashboards)
     crds = ClusterStackComponent(
         name="monitoring_crds",
-        status="ready" if crd_ready == len(crd_names) else "missing",
+        status=crd_status,
         kind="crd",
         ready=crd_ready,
         desired=len(crd_names),

@@ -245,8 +245,24 @@ def find_grafana_service(items: list[dict]) -> dict | None:
     return find_service(items, lambda name: "grafana" in name)
 
 
+def _monitor_labels_from_entry(entry: Any, *, kind: str) -> dict[str, str]:
+    """Extract per-kind or common ``monitorLabels`` from one component detection entry."""
+    metadata = entry.get("metadata") if isinstance(entry, Mapping) else None
+    labels = None
+    if isinstance(metadata, Mapping):
+        labels = metadata.get(f"{kind}Labels") or metadata.get("monitorLabels")
+    return {str(key): str(value) for key, value in (labels.items() if isinstance(labels, Mapping) else ()) if key}
+
+
 def prometheus_monitor_labels(cluster_id: str | None, *, kind: str = "serviceMonitor") -> dict[str, str]:
-    """Selector labels a reused Prometheus requires on Lens ServiceMonitors."""
+    """Selector labels a reused Prometheus requires on Lens ServiceMonitors/PodMonitors.
+
+    The monitoring stack is a physical-cluster fact: read the administrator
+    record first, then the live detection cache. A stale ``recordClusterId`` is
+    deliberately ignored here — the labels only describe how the reused
+    Prometheus selects monitors, independent of which Lens record first observed
+    it.
+    """
     if not cluster_id:
         return {}
     try:
@@ -254,12 +270,20 @@ def prometheus_monitor_labels(cluster_id: str | None, *, kind: str = "serviceMon
         from llm_d_lens.db.dao.cluster import ClusterDao  # noqa: PLC0415
 
         stored = ClusterDao().get_component_detections(cluster_id)
-        entry = authoritative_locations(stored).get("monitoring") or {}
-        metadata = entry.get("metadata") if isinstance(entry.get("metadata"), Mapping) else {}
-        labels = None
-        if isinstance(metadata, Mapping):
-            labels = metadata.get(f"{kind}Labels") or metadata.get("monitorLabels")
-        return {str(key): str(value) for key, value in (labels.items() if isinstance(labels, Mapping) else ()) if key}
+        labels = _monitor_labels_from_entry(authoritative_locations(stored).get("monitoring") or {}, kind=kind)
+        if labels:
+            return labels
+        if isinstance(stored, Mapping):
+            cache = stored.get("cache")
+            components = cache.get("components") if isinstance(cache, Mapping) else None
+            if isinstance(components, Mapping):
+                labels = _monitor_labels_from_entry(components.get("monitoring") or {}, kind=kind)
+                if labels:
+                    return labels
+            labels = _monitor_labels_from_entry(stored.get("monitoring") or {}, kind=kind)
+            if labels:
+                return labels
+        return {}
     except Exception:  # noqa: BLE001 - no reuse metadata means Lens' own stack selects all monitors
         return {}
 

@@ -2161,6 +2161,211 @@ def test_deployment_monitors_copy_the_reused_prometheus_selector_labels():
     assert pod_monitor["metadata"]["labels"]["release"] == "monitoring"
 
 
+@pytest.mark.asyncio
+async def test_has_completed_bootstrap_marker_uses_shared_rule_and_epp_coverage(monkeypatch):
+    from llm_d_lens.deploy import capabilities as deploy_caps
+    from llm_d_lens.monitoring.deployment import service as deploy_svc
+
+    payload = {
+        "metadata": {"name": deploy_svc.BOOTSTRAP_MARKER_NAME},
+        "data": {
+            "status": "completed",
+            "clusterId": "d7a483b4",
+            "namespace": "lens-deploy-02",
+            "eppAuthDelegator": "applied",
+            "eppSubjectScope": "namespace_serviceaccounts",
+            "subjectName": "system:serviceaccount:lens-edit:lens-edit",
+        },
+    }
+
+    class MarkerRunner:
+        def __init__(self, marker: dict) -> None:
+            self.marker = marker
+
+        async def run(self, _argv, *, input=None, timeout=15):  # noqa: A002 - runner interface
+            del input, timeout
+            return SimpleNamespace(returncode=0, stdout=json.dumps(self.marker), stderr="")
+
+    monkeypatch.setattr(
+        deploy_caps,
+        "detect_kubeconfig_identity",
+        AsyncMock(return_value={"subject": "system:serviceaccount:lens-edit:lens-edit"}),
+    )
+    monkeypatch.setattr(deploy_caps, "epp_auth_delegator_coverage", AsyncMock(return_value=None))
+    monkeypatch.setattr(deploy_svc, "_runner", lambda _cluster_id: MarkerRunner(payload))
+
+    assert await deploy_svc._has_completed_bootstrap_marker(
+        "3708d537",
+        "lens-deploy-02",
+        require_epp_delegator=True,
+        epp_service_accounts=("optimized-baseline-epp",),
+    )
+
+    non_pool = json.loads(json.dumps(payload))
+    non_pool["data"]["namespace"] = "team-ns"
+    monkeypatch.setattr(deploy_svc, "_runner", lambda _cluster_id: MarkerRunner(non_pool))
+    assert not await deploy_svc._has_completed_bootstrap_marker(
+        "3708d537",
+        "team-ns",
+        require_epp_delegator=True,
+        epp_service_accounts=("optimized-baseline-epp",),
+    )
+
+    explicit_epp = json.loads(json.dumps(payload))
+    explicit_epp["data"]["eppSubjectScope"] = "explicit"
+    explicit_epp["data"]["eppServiceAccounts"] = "gaie-inference-scheduling-epp"
+    monkeypatch.setattr(deploy_svc, "_runner", lambda _cluster_id: MarkerRunner(explicit_epp))
+    assert not await deploy_svc._has_completed_bootstrap_marker(
+        "3708d537",
+        "lens-deploy-02",
+        require_epp_delegator=True,
+        epp_service_accounts=("optimized-baseline-epp",),
+    )
+
+
+def test_prometheus_monitor_labels_prefers_admin_record_then_live_cache(monkeypatch):
+    from llm_d_lens.db.dao.cluster import ClusterDao
+    from llm_d_lens.monitoring.service_links import prometheus_monitor_labels
+
+    stored = {
+        "recordClusterId": "other-record",
+        "authoritative": {
+            "monitoring": {
+                "state": "skipped-existing",
+                "metadata": {
+                    "serviceMonitorLabels": {"release": "sm-monitoring"},
+                    "podMonitorLabels": {"release": "pm-monitoring"},
+                },
+            }
+        },
+    }
+    monkeypatch.setattr(ClusterDao, "get_component_detections", lambda self, _cluster_id: stored)
+    assert prometheus_monitor_labels("3708d537", kind="serviceMonitor") == {"release": "sm-monitoring"}
+    assert prometheus_monitor_labels("3708d537", kind="podMonitor") == {"release": "pm-monitoring"}
+
+    stored = {"cache": {"components": {"monitoring": {"metadata": {"monitorLabels": {"release": "monitoring"}}}}}}
+    assert prometheus_monitor_labels("3708d537", kind="serviceMonitor") == {"release": "monitoring"}
+    assert prometheus_monitor_labels("3708d537", kind="podMonitor") == {"release": "monitoring"}
+
+    stored = {"monitoring": {"metadata": {"monitorLabels": {"release": "monitoring"}}}}
+    assert prometheus_monitor_labels("3708d537", kind="podMonitor") == {"release": "monitoring"}
+
+
+@pytest.mark.asyncio
+async def test_namespace_status_warns_when_reused_stack_labels_are_unknown(monkeypatch):
+    from llm_d_lens.monitoring.deployment import service as deploy_svc
+
+    monkeypatch.setattr(
+        deploy_svc,
+        "_managed_monitors",
+        AsyncMock(return_value=(["llm-d-prism-epp-monitor"], ["llm-d-prism-modelserver-monitor"], False)),
+    )
+    monkeypatch.setattr(deploy_svc, "_marker_state", AsyncMock(return_value="enabled"))
+    monkeypatch.setattr(deploy_svc, "_discover_epp_service", AsyncMock(return_value=None))
+    monkeypatch.setattr(deploy_svc, "_monitoring_mode_for_cluster", lambda _cluster_id: "existing")
+    monkeypatch.setattr(deploy_svc, "prometheus_monitor_labels", lambda _cluster_id, *, kind: {})
+
+    status = await deploy_svc._namespace_status(
+        "3708d537",
+        "lens-deploy-02",
+        reachable=True,
+        access_mode="non_admin",
+        can_manage=False,
+        stack_ready=True,
+    )
+
+    assert status["status"] == "enabled"
+    assert status["warnings"]
+    assert "reused external stack" in status["warnings"][0]
+    assert "ServiceMonitor" in status["warnings"][0]
+    assert "PodMonitor" in status["warnings"][0]
+
+
+@pytest.mark.asyncio
+async def test_apply_manifests_keeps_monitors_when_pool_marker_authorizes(monkeypatch):
+    """An edit identity's namespace monitors survive the cluster-scoped RBAC 403."""
+    from llm_d_lens.deploy import capabilities as deploy_caps
+    from llm_d_lens.monitoring.deployment import service as deploy_svc
+
+    marker = {
+        "metadata": {"name": deploy_svc.BOOTSTRAP_MARKER_NAME},
+        "data": {
+            "status": "completed",
+            "clusterId": "d7a483b4",
+            "namespace": "lens-deploy-02",
+            "eppAuthDelegator": "applied",
+            "eppSubjectScope": "namespace_serviceaccounts",
+            "subjectName": "system:serviceaccount:lens-edit:lens-edit",
+        },
+    }
+
+    class FakeRunner:
+        def __init__(self) -> None:
+            self.applies: list[str] = []
+            self.deletes: list[list[str]] = []
+
+        async def run(self, argv, *, input=None, timeout=30):  # noqa: A002 - runner interface
+            del timeout
+            if argv[:2] == ["kubectl", "apply"]:
+                if "-n" in argv:
+                    self.applies.append(input or "")
+                    return SimpleNamespace(returncode=0, stdout="created", stderr="")
+                return SimpleNamespace(
+                    returncode=1,
+                    stdout="",
+                    stderr=(
+                        "Error from server (Forbidden): clusterrolebindings.rbac.authorization.k8s.io is forbidden"
+                    ),
+                )
+            if argv[:2] == ["kubectl", "get"]:
+                return SimpleNamespace(returncode=0, stdout=json.dumps(marker), stderr="")
+            if argv[:2] == ["kubectl", "delete"]:
+                self.deletes.append(list(argv))
+                return SimpleNamespace(returncode=0, stdout="", stderr="")
+            return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    runner = FakeRunner()
+    monkeypatch.setattr(deploy_svc, "_runner", lambda _cluster_id: runner)
+    monkeypatch.setattr(deploy_svc, "_preexisting_monitor_targets", AsyncMock(return_value=(set(), False)))
+    monkeypatch.setattr(
+        deploy_svc,
+        "prometheus_monitor_labels",
+        lambda _cluster_id, *, kind: {
+            "serviceMonitor": {"release": "sm-monitoring"},
+            "podMonitor": {"release": "pm-monitoring"},
+        }[kind],
+    )
+    monkeypatch.setattr(
+        deploy_svc,
+        "_discover_prometheus_service_account",
+        AsyncMock(return_value="monitoring-kube-prometheus-prometheus"),
+    )
+    monkeypatch.setattr(
+        deploy_caps,
+        "detect_kubeconfig_identity",
+        AsyncMock(return_value={"subject": "system:serviceaccount:lens-edit:lens-edit"}),
+    )
+    monkeypatch.setattr(deploy_caps, "epp_auth_delegator_coverage", AsyncMock(return_value=None))
+
+    await deploy_svc._apply_manifests(
+        "3708d537",
+        "lens-deploy-02",
+        {
+            "name": "optimized-baseline-epp",
+            "labels": {"app.kubernetes.io/name": "optimized-baseline-epp"},
+            "service_account": "optimized-baseline-epp",
+        },
+        action="enable",
+        execution_id="exec-1",
+        for_benchmark=False,
+    )
+
+    assert not runner.deletes
+    assert runner.applies
+    assert "release: sm-monitoring" in runner.applies[0]
+    assert "release: pm-monitoring" in runner.applies[0]
+
+
 def test_prometheus_and_grafana_services_are_discovered_by_labels_and_named_port():
     from llm_d_lens.monitoring.service_links import (
         find_grafana_service,

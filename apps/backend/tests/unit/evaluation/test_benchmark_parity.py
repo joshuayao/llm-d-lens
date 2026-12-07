@@ -475,6 +475,8 @@ async def test_deployment_monitoring_splits_namespace_monitors_and_cluster_rbac(
                             "namespace": "ns-split",
                             "status": "completed",
                             "eppAuthDelegator": "applied",
+                            "eppSubjectScope": "namespace_serviceaccounts",
+                            "eppServiceAccounts": "vllm-epp-sa",
                         },
                     }
                 )
@@ -526,6 +528,12 @@ async def test_deployment_monitoring_splits_namespace_monitors_and_cluster_rbac(
                 )
             if argv[:3] == ["kubectl", "get", "configmap"]:
                 return SimpleNamespace(returncode=0, stdout="", stderr="")
+            if argv[:3] == ["kubectl", "get", "clusterrolebindings"]:
+                return SimpleNamespace(
+                    returncode=1,
+                    stdout="",
+                    stderr="Error from server (Forbidden): clusterrolebindings.rbac.authorization.k8s.io is forbidden",
+                )
             if argv[:2] == ["kubectl", "get"] and any(
                 arg.startswith(("servicemonitor/", "podmonitor/")) for arg in argv
             ):
