@@ -2729,6 +2729,58 @@ async def test_model_service_task_repairs_gateway_by_public_name(monkeypatch, si
     assert calls == ["cluster-1"]
 
 
+@pytest.mark.asyncio
+async def test_model_service_task_blocks_traffic_when_gateway_authz_requires_repair(monkeypatch, simulation_root):
+    """A succeeded handoff operation must not start traffic; authz repair blocks first."""
+    import types
+
+    group = types.SimpleNamespace(id="msg-1", cluster_id="cluster-1", name="qwen3")
+
+    class _Groups:
+        def get(self, _group_id):
+            return group
+
+        def list(self):
+            return [group]
+
+    monkeypatch.setattr(
+        "llm_d_lens.model_service.service.default_service",
+        lambda: types.SimpleNamespace(groups=_Groups()),
+    )
+
+    class _GatewayOps:
+        async def reconcile_cluster_gateway(self, cluster_id):
+            return types.SimpleNamespace(
+                status="succeeded",
+                message="Orchestration administrator gateway repair required",
+                detail_json={
+                    "handoffRequired": True,
+                    "mode": "gateway_repair",
+                    "authzState": "unknown",
+                },
+            )
+
+        def handoff_from_operation(self, _operation):
+            return {
+                "mode": "gateway_repair",
+                "filename": "lens-model-service-cluster-1-gateway_repair.sh",
+                "instructions": "Run as an administrator.",
+            }
+
+    monkeypatch.setattr("llm_d_lens.model_service.gateway_ops.GatewayOpsService", _GatewayOps)
+    task = task_record(simulation_root, "aaaaaaaa", "queued").model_copy(
+        update={
+            "endpoint_mode": "deployment",
+            "endpoint_cluster_id": "cluster-1",
+            "model_name": "qwen3",
+            "model_service_group_id": "msg-1",
+        }
+    )
+
+    with pytest.raises(SimulationConfigurationError, match="gateway_repair.sh"):
+        await simulation_service._ensure_model_service_gateway(task)
+
+
 def test_model_service_group_id_requires_an_api_key():
     with pytest.raises(ValidationError, match="api_key"):
         SimulationTaskCreateRequest(

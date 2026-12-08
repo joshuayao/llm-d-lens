@@ -3185,3 +3185,61 @@ test('t182: AlertTooltip portal popover supports hover, focus, click pin, Escape
         globalThis.window = prevWin;
     }
 });
+
+test('SimulationDashboard blocks a stale gateway authorization and links to the administrator handoff', async (t) => {
+    await withSimulationDom(
+        t,
+        async (url) => {
+            if (url === '/api/v1/model-service/tokens') {
+                return Response.json({ items: [{ id: 'tok-1', name: 'Primary', status: 'active', tokenHint: 'a1b2' }] });
+            }
+            if (url === '/api/v1/model-service/models') {
+                return Response.json({
+                    items: [{ id: 'svc-gw', name: 'qwen-svc', baseModel: 'Qwen/Qwen3-8B', clusterId: 'c-gw', clusterName: 'prod' }],
+                });
+            }
+            if (url === '/api/v1/model-service/connection') {
+                return Response.json({
+                    clusters: [{ clusterId: 'c-gw', clusterName: 'prod', authzState: 'stale', gatewayRepairRequired: false }],
+                });
+            }
+            if (url === '/api/v1/simulation/backends') {
+                return Response.json({ backends: [{ name: 'aiperf', display_name: 'AIPerf', available: true, scenarios: [{ name: 'chat', label: 'Chat' }] }] });
+            }
+            if (url === '/api/v1/simulation/scenarios') {
+                return Response.json({ scenarios: [{ value: 'chat', label: 'Chat' }] });
+            }
+            if (url === '/api/v1/simulation/trace-datasets') {
+                return Response.json({ datasets: [] });
+            }
+            if (url.startsWith('/api/v1/simulation/tasks?')) {
+                return Response.json({
+                    tasks: [],
+                    total: 0,
+                    counts: { queued: 0, running: 0, completed: 0, failed: 0, cancelled: 0 },
+                    facets: { backends: [], models: [], datasets: [], trace_formats: [], endpoints: [] },
+                });
+            }
+            return Response.json({ items: [] });
+        },
+        async ({ root, doc, flush }) => {
+            const renderWith = async (can) => {
+                await act(async () => {
+                    root.render(
+                        <AuthContext.Provider value={{ principal: { userId: 'u-1' }, can }}>
+                            <SimulationDashboard initialAction="new" />
+                        </AuthContext.Provider>,
+                    );
+                });
+                await flush();
+                await flush();
+            };
+            await renderWith(() => false);
+            assert.match(doc.body.textContent, /Gateway authorization needs an administrator repair\./);
+            // The warning is shown to everyone; the handoff action needs a gateway permission.
+            assert.doesNotMatch(doc.body.textContent, /Open administrator handoff/);
+            await renderWith((permission) => permission === 'model-service:gateway:reconcile');
+            assert.match(doc.body.textContent, /Open administrator handoff/);
+        },
+    );
+});

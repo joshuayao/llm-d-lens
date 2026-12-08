@@ -394,3 +394,110 @@ async def test_historical_trace_replayer_row_and_random_seed_persistence(simulat
 
     await delete_task(hist_task.id)
     assert await load_task(hist_task.id) is None
+
+
+@pytest.mark.asyncio
+async def test_failed_run_attaches_partial_report_artifacts(simulation_root, monkeypatch):
+    from llm_d_lens.simulation import service as simulation_service
+
+    task = task_record(simulation_root, "1234abcf")
+    task.status = "failed"
+    task.result = None
+    task.error_message = "Simulation exited with code 1"
+    backend_dir = Path(task.task_dir) / "artifacts" / "aiperf"
+    backend_dir.mkdir(parents=True)
+    (backend_dir / "stdout.log").write_text("partial output", encoding="utf-8")
+    (backend_dir / "stderr.log").write_text("partial error", encoding="utf-8")
+    report_dir = Path(task.task_dir) / "artifacts" / "report"
+
+    class FakeBackend:
+        def artifact_records(self, _task, *, tolerate_incomplete=False):
+            del tolerate_incomplete
+            return []
+
+        def arrival_schedule_seconds(self, _task):
+            return []
+
+        def artifact_time_origin(self, _records):
+            return 0.0
+
+    async def fake_collect(*_args, **_kwargs):
+        return {
+            "client_series": {},
+            "server_telemetry": {"status": "unavailable", "available": False},
+            "sessions_summary": {"available": False},
+            "grafana_links": [],
+            "clock": {},
+        }
+
+    def fake_build(*_args, **_kwargs):
+        written = {}
+        for kind, filename in (
+            ("run_manifest", "run-manifest.yaml"),
+            ("client_series", "client-series.json"),
+            ("forensics", "forensics.json"),
+        ):
+            path = report_dir / filename
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text("{}", encoding="utf-8")
+            written[kind] = path
+        return written
+
+    monkeypatch.setattr(simulation_service, "get_backend", lambda _name: FakeBackend())
+    monkeypatch.setattr(simulation_service, "collect_post_run_telemetry", fake_collect)
+    monkeypatch.setattr(simulation_service, "analyze_forensics", lambda *_args, **_kwargs: {})
+    monkeypatch.setattr(simulation_service, "build_report_artifacts", fake_build)
+
+    await simulation_service._finalize_post_run_reporting(task, partial=True)
+
+    assert task.status == "failed"
+    assert task.result is not None
+    kinds = {artifact.kind for artifact in task.result.artifacts}
+    assert {"stdout", "stderr", "run_manifest", "client_series", "forensics"} <= kinds
+
+
+@pytest.mark.asyncio
+async def test_get_task_failed_minimal_result_skips_timeline_backfills(simulation_root, monkeypatch):
+    from llm_d_lens.db.dao.simulation_task import SimulationTaskDao
+    from llm_d_lens.simulation import service as simulation_service
+
+    task = task_record(simulation_root, "1234abd1")
+    task.status = "failed"
+    task.backend_version = "0.14.0"
+    task.result = SimulationResult.model_validate(
+        {
+            "run_id": task.id,
+            "backend": "aiperf",
+            "backend_version": "0.14.0",
+            "summary": {},
+            "artifacts": [],
+            "per_request": [],
+            "backend_metrics": {},
+            "warnings": [],
+        }
+    )
+    SimulationTaskDao().save(task)
+    reset_service_state()
+
+    async def fail_save(*_args, **_kwargs):
+        raise AssertionError("get_task must not save a failed task's minimal result")
+
+    def fail_backfill(*_args, **_kwargs):
+        raise AssertionError("timeline backfills must not run for failed runs")
+
+    for name in (
+        "completion_timeline_from_artifacts",
+        "latency_timelines_from_artifacts",
+        "rate_timelines_from_artifacts",
+        "goodput_timeline_from_artifacts",
+        "status_code_breakdown_from_artifacts",
+    ):
+        monkeypatch.setattr(simulation_service, name, fail_backfill)
+    monkeypatch.setattr(simulation_service, "save_task", fail_save)
+
+    loaded = await simulation_service.get_task(task.id)
+
+    assert loaded is not None
+    assert loaded.status == "failed"
+    assert loaded.result is not None
+    assert loaded.result.summary == {}

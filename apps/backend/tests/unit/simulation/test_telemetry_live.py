@@ -187,7 +187,68 @@ def test_stdout_transport_and_stream_error_ingestion(tmp_path: Path):
 
 
 def test_backend_live_tail_relative_path_contract():
-    assert AIPerfBackend.live_tail_relative_path is None
+    assert AIPerfBackend.live_tail_relative_path == "profile_export.jsonl"
+
+
+def test_aiperf_live_tail_parses_profile_export_success_and_error_records(tmp_path: Path):
+    profile_path = tmp_path / "profile_export.jsonl"
+    collector = LiveTelemetryCollector(
+        _make_task("ab12cd34"),
+        requests_path=profile_path,
+        stdout_path=tmp_path / "stdout.log",
+    )
+    origin_ns = 1_795_597_273_000_000_000
+    records = [
+        {
+            "metadata": {
+                "request_id": "ai-ok",
+                "benchmark_phase": "profiling",
+                "request_start_ns": origin_ns,
+                "request_end_ns": origin_ns + 1_000_000_000,
+            },
+            "metrics": {
+                "input_sequence_length": {"value": 256},
+                "output_sequence_length": {"value": 32},
+                "time_to_first_token": {"value": 120.0},
+                "inter_token_latency": {"value": 20.0},
+                "request_latency": {"value": 1000.0},
+            },
+        },
+        {
+            "metadata": {
+                "request_id": "ai-bad",
+                "benchmark_phase": "profiling",
+                "request_start_ns": origin_ns + 2_000_000_000,
+                "request_end_ns": origin_ns + 2_100_000_000,
+            },
+            "metrics": {},
+            "error": {
+                "code": 404,
+                "type": "Not Found",
+                "message": json.dumps(
+                    {
+                        "status": 404,
+                        "title": "Model not found",
+                        "detail": "no model service for 'Qwen/Qwen3-0.6B'",
+                    }
+                ),
+            },
+        },
+    ]
+    profile_path.write_text("\n".join(json.dumps(record) for record in records) + "\n", encoding="utf-8")
+
+    collector._poll_client_files()
+    snapshot = collector.snapshot()
+
+    assert snapshot["telemetry_status"]["client_telemetry_source"] == "client"
+    assert snapshot["progress"]["completed"] == 2
+    assert snapshot["progress"]["successful"] == 1
+    assert snapshot["progress"]["failed"] == 1
+    issues = collector.get_live_issues(status_code="404")
+    assert issues.total == 1
+    assert issues.items[0].status_code == 404
+    assert "no model service for" in (issues.items[0].error or "")
+    assert "Qwen/Qwen3-0.6B" in (issues.items[0].error or "")
 
 
 @pytest.mark.asyncio

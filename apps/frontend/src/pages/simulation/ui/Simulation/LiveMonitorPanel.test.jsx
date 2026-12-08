@@ -408,6 +408,38 @@ test('LiveMonitorPanel renders all phases, fidelity badges, health ticker alerts
     assert.match(fallbackHtml, /Accelerator Util &amp; Power/);
 });
 
+test('LiveMonitorPanel flags an unavailable live client stream when progress continues', () => {
+    const unavailableHtml = renderToStaticMarkup(
+        <LiveMonitorPanel
+            task={makeTask()}
+            liveTelemetry={makeLiveTelemetry({
+                telemetry_status: {
+                    prometheus_available: false,
+                    accelerator_available: false,
+                    client_telemetry_source: 'none',
+                },
+                progress: { percent: 42, dispatched: 120, completed: 100, failed: 0, in_flight: 20 },
+            })}
+        />,
+    );
+    assert.match(unavailableHtml, /Live client stream unavailable/);
+
+    const clientHtml = renderToStaticMarkup(
+        <LiveMonitorPanel
+            task={makeTask()}
+            liveTelemetry={makeLiveTelemetry({
+                telemetry_status: {
+                    prometheus_available: true,
+                    accelerator_available: true,
+                    client_telemetry_source: 'client',
+                },
+            })}
+        />,
+    );
+    assert.doesNotMatch(clientHtml, /Live client stream unavailable/);
+});
+
+
 test('LiveMonitorPanel degrades gracefully when Prometheus is unavailable', () => {
     const html = renderToStaticMarkup(
         <LiveMonitorPanel

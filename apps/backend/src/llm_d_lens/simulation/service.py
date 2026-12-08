@@ -62,6 +62,7 @@ from .models import (
     SimulationPrompt,
     SimulationResponseCodeIssuePage,
     SimulationResponseCodeIssueSlice,
+    SimulationResult,
     SimulationScenario,
     SimulationTask,
     SimulationTaskCreateRequest,
@@ -846,6 +847,10 @@ async def get_task(task_id: str) -> SimulationTask | None:
         return await asyncio.to_thread(_enrich_task_hardware, response)
     summary = task.result.summary if task.result is not None else None
     backend_registered = get_registered_backend_or_none(task.simulation.backend) is not None
+    # Only completed runs get timeline backfills. Failed/cancelled runs now
+    # carry a minimal result (so their report artifacts are visible), but their
+    # empty summary must not trigger per-request parsing and a save on every GET.
+    can_backfill = task.status == "completed" and backend_registered and isinstance(summary, dict)
     timeline = summary.get("completion_timeline") if isinstance(summary, dict) else None
     needs_timeline = not isinstance(timeline, list) or (
         bool(timeline)
@@ -855,25 +860,21 @@ async def get_task(task_id: str) -> SimulationTask | None:
             or "failed_requests" not in timeline[0]
         )
     )
-    if backend_registered and isinstance(summary, dict) and needs_timeline:
+    if can_backfill and needs_timeline:
         try:
             summary["completion_timeline"] = await asyncio.to_thread(completion_timeline_from_artifacts, task)
             await save_task(task)
         except (SimulationResultParseError, SimulationConfigurationError):
             logger.warning("Unable to derive completion timeline for task %s", task_id, exc_info=True)
-    if (
-        backend_registered
-        and isinstance(summary, dict)
-        and (
-            "latency_timeline" not in summary
-            or "ttft_timeline" not in summary
-            or "tpot_timeline" not in summary
-            or "ttft_heatmap" not in summary
-            or "tpot_heatmap" not in summary
-            or not isinstance(summary.get("tpot_heatmap"), dict)
-            or summary["tpot_heatmap"].get("sequence_length") != "output"
-            or summary["tpot_heatmap"].get("sequence_length_source") != "requested"
-        )
+    if can_backfill and (
+        "latency_timeline" not in summary
+        or "ttft_timeline" not in summary
+        or "tpot_timeline" not in summary
+        or "ttft_heatmap" not in summary
+        or "tpot_heatmap" not in summary
+        or not isinstance(summary.get("tpot_heatmap"), dict)
+        or summary["tpot_heatmap"].get("sequence_length") != "output"
+        or summary["tpot_heatmap"].get("sequence_length_source") != "requested"
     ):
         try:
             summary.update(await asyncio.to_thread(latency_timelines_from_artifacts, task))
@@ -890,7 +891,7 @@ async def get_task(task_id: str) -> SimulationTask | None:
         if isinstance(summary, dict)
         else False
     )
-    if backend_registered and isinstance(summary, dict) and needs_rate_timelines:
+    if can_backfill and needs_rate_timelines:
         try:
             throughput_timeline, error_timeline = await asyncio.to_thread(rate_timelines_from_artifacts, task)
             summary["throughput_timeline"] = throughput_timeline
@@ -898,13 +899,13 @@ async def get_task(task_id: str) -> SimulationTask | None:
             await save_task(task)
         except (SimulationResultParseError, SimulationConfigurationError):
             logger.warning("Unable to derive throughput and error timelines for task %s", task_id, exc_info=True)
-    if backend_registered and isinstance(summary, dict) and "goodput_timeline" not in summary:
+    if can_backfill and "goodput_timeline" not in summary:
         try:
             summary["goodput_timeline"] = await asyncio.to_thread(goodput_timeline_from_artifacts, task)
             await save_task(task)
         except (SimulationResultParseError, SimulationConfigurationError):
             logger.warning("Unable to derive goodput timeline for task %s", task_id, exc_info=True)
-    if backend_registered and isinstance(summary, dict) and "status_code_breakdown" not in summary:
+    if can_backfill and "status_code_breakdown" not in summary:
         try:
             summary["status_code_breakdown"] = await asyncio.to_thread(status_code_breakdown_from_artifacts, task)
             await save_task(task)
@@ -4012,9 +4013,39 @@ async def _ensure_model_service_gateway(task: SimulationTask) -> None:
         )
     if group is None:
         return
-    operation = await GatewayOpsService().reconcile_cluster_gateway(group.cluster_id)
-    if operation.status != "succeeded":
-        raise SimulationConfigurationError(f"Model Service Gateway is not ready: {operation.message}")
+    service = GatewayOpsService()
+    operation = await service.reconcile_cluster_gateway(group.cluster_id)
+    detail = getattr(operation, "detail_json", None) or {}
+    handoff = service.handoff_from_operation(operation) if hasattr(service, "handoff_from_operation") else None
+    blocked = (
+        operation.status != "succeeded"
+        or bool(detail.get("handoffRequired"))
+        or detail.get("mode") == "gateway_repair"
+        or detail.get("authzState") in ("stale", "unknown")
+        or handoff is not None
+    )
+    if blocked:
+        if handoff is None:
+            blocker = await service.traffic_blocker(group.cluster_id)
+            if blocker is not None:
+                handoff = blocker.get("handoff")
+        if isinstance(handoff, Mapping):
+            filename = str(handoff.get("filename") or "")
+            instructions = str(handoff.get("instructions") or "")
+            mode = str(handoff.get("mode") or detail.get("mode") or "gateway_repair")
+        else:
+            filename = str(getattr(handoff, "filename", "") or "")
+            instructions = str(getattr(handoff, "instructions", "") or "")
+            mode = str(getattr(handoff, "mode", "") or detail.get("mode") or "gateway_repair")
+        repair = f" Run the administrator {mode} script {filename} and re-check." if filename else ""
+        if instructions:
+            repair = f"{repair} {instructions}".strip()
+        reason = str(detail.get("authzState") or "")
+        if reason in ("stale", "unknown"):
+            prefix = f"Gateway ext_authz is {reason}."
+        else:
+            prefix = "Model Service Gateway needs administrator repair."
+        raise SimulationConfigurationError(f"{prefix}{repair} {operation.message}".strip())
 
 
 async def _finalize_post_run_reporting(task: SimulationTask, *, partial: bool) -> None:
@@ -4057,26 +4088,47 @@ async def _finalize_post_run_reporting(task: SimulationTask, *, partial: bool) -
             clock=telemetry.get("clock"),
             records=records,
         )
-        if task.result is not None:
+        media_map = {
+            "forensics": "application/json",
+            "client_series": "application/json",
+            "server_telemetry": "application/json",
+            "sessions_summary": "application/json",
+            "summary_csv": "text/csv",
+            "run_manifest": "application/yaml",
+            "report_html": "text/html; charset=utf-8",
+        }
+        report_artifacts = [
+            SimulationArtifact(
+                kind=kind,
+                path=str(path),
+                media_type=media_map.get(kind, "application/octet-stream"),
+            )
+            for kind, path in written.items()
+        ]
+        if task.result is None:
+            # Failed/cancelled runs still produce the partial report on disk.
+            # Expose it through a minimal result so the UI's artifact list and
+            # report tabs work without pretending the run completed.
+            log_artifacts = [
+                SimulationArtifact(kind=kind, path=str(path), media_type="text/plain")
+                for name, kind in (("stdout.log", "stdout"), ("stderr.log", "stderr"))
+                if (path := backend_dir / name).is_file()
+            ]
+            task.result = SimulationResult(
+                run_id=task.id,
+                backend=task.simulation.backend,
+                backend_version=task.backend_version,
+                summary={},
+                artifacts=[*log_artifacts, *report_artifacts],
+                per_request=[],
+                backend_metrics={},
+                warnings=[],
+            )
+        else:
             existing_kinds = {item.kind for item in task.result.artifacts}
-            media_map = {
-                "forensics": "application/json",
-                "client_series": "application/json",
-                "server_telemetry": "application/json",
-                "sessions_summary": "application/json",
-                "summary_csv": "text/csv",
-                "run_manifest": "application/yaml",
-                "report_html": "text/html; charset=utf-8",
-            }
-            for kind, path in written.items():
-                if kind not in existing_kinds:
-                    task.result.artifacts.append(
-                        SimulationArtifact(
-                            kind=kind,
-                            path=str(path),
-                            media_type=media_map.get(kind, "application/octet-stream"),
-                        )
-                    )
+            for item in report_artifacts:
+                if item.kind not in existing_kinds:
+                    task.result.artifacts.append(item)
     except Exception:
         logger.warning("Post-run telemetry/report generation failed for task %s", task.id, exc_info=True)
 
@@ -4185,6 +4237,11 @@ async def _run_task(task: SimulationTask) -> None:
         task.artifacts_incomplete = context.artifacts_incomplete
         # Drain progress saves while still running so ingestion cannot replace the snapshot during verification.
         await _await_saves(task.id)
+        # Set the terminal status before generating reports: run-manifest.yaml
+        # records task.status, so leaving it "running" here produced a manifest
+        # that contradicted the task's final failed/cancelled state. No save
+        # happens during finalization, so this cannot ingest a partial snapshot.
+        task.status = terminal_status
         if terminal_status == "completed":
             task.progress_percent = 98
             task.progress_message = "Collecting telemetry and building report"
@@ -4194,7 +4251,6 @@ async def _run_task(task: SimulationTask) -> None:
                 task,
                 partial=(terminal_status != "completed" or task.artifacts_incomplete),
             )
-        task.status = terminal_status
         if terminal_status == "completed":
             task.progress_percent = 100
             task.progress_message = "Simulation completed"

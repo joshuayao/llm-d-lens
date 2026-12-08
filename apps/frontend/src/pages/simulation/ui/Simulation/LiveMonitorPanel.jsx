@@ -1744,6 +1744,8 @@ export function LiveMonitorPanel({
     const inFlight = progressInfo.in_flight ?? (
         dispatched !== null && completed !== null ? Math.max(0, dispatched - completed - Number(failed || 0)) : null
     );
+    const liveClientStreamUnavailable = clientTelemetrySource === 'none'
+        && (Number(completed || 0) > 0 || (taskStatus === 'running' && Number(percent || 0) > 0));
 
     const acceleratorLabel = kpis.accelerator_label || telemetryStatus.accelerator_label || 'Accelerator';
     const backendOptions = task?.simulation?.backend_options || task?.backend_options || {};
@@ -1979,6 +1981,16 @@ export function LiveMonitorPanel({
                             </span>
                         </div>
                     </Panel>
+
+                    {liveClientStreamUnavailable && (
+                        <div
+                            role="status"
+                            className="flex flex-wrap items-center gap-2 rounded-xl border border-amber-500/40 bg-amber-500/10 px-4 py-2.5 text-xs text-amber-800 dark:text-amber-200"
+                        >
+                            <AlertTriangle className="h-4 w-4 shrink-0" aria-hidden="true" />
+                            <Badge tone="warning" size="xs">Live client stream unavailable</Badge>
+                        </div>
+                    )}
 
                     {sortedAlerts.length > 0 ? (
                         <div className="space-y-2" role="region" aria-label="Live health alerts">

@@ -84,7 +84,16 @@ import {
 import { MultiSelectDropdown } from '../../../shared/ui';
 import { cn } from '../../../shared/lib/cn';
 import { usePolling } from '../../../shared/lib/usePolling';
-import { listModelNames, listModelTokens } from '../../model-service';
+import {
+    getGatewayRemediation,
+    getModelServiceConnection,
+    listModelNames,
+    listModelTokens,
+    performHandoffRecheck,
+    performHandoffScriptRefresh,
+} from '../../model-service';
+import { buildHandoffModalState, gatewayAuthzBlock } from '../../model-service/model/modelService';
+import { ModelServiceHandoffPanel } from '../../model-service/ui/ModelService/ModelServiceAdminPage';
 import { useAuth } from '../../auth';
 import SimulationIcon from './SimulationIcon';
 import { MAX_COMPARE_RUNS, RunCompareDrawer } from './Simulation/RunCompareDrawer';
@@ -1062,6 +1071,9 @@ export default function SimulationDashboard({ onNavigate, onToggleMobileNav, emb
     const [modelServices, setModelServices] = useState([]);
     const [modelServicesLoading, setModelServicesLoading] = useState(false);
     const [modelServicesError, setModelServicesError] = useState('');
+    const [gatewayConnection, setGatewayConnection] = useState({ clusters: [] });
+    const [gatewayHandoff, setGatewayHandoff] = useState(null);
+    const [gatewayHandoffLoading, setGatewayHandoffLoading] = useState(false);
     const [modelTokens, setModelTokens] = useState([]);
     const [modelTokensLoading, setModelTokensLoading] = useState(!isAuthDisabled && canManageModelTokens);
     const [modelTokensError, setModelTokensError] = useState('');
@@ -1452,8 +1464,18 @@ export default function SimulationDashboard({ onNavigate, onToggleMobileNav, emb
         setModelServicesLoading(true);
         setModelServicesError('');
         try {
-            const items = await listModelNames();
+            const [modelsResult, connectionResult] = await Promise.allSettled([
+                listModelNames(),
+                getModelServiceConnection(),
+            ]);
+            if (modelsResult.status !== 'fulfilled') throw modelsResult.reason;
+            const items = modelsResult.value;
             setModelServices(items);
+            setGatewayConnection(
+                connectionResult.status === 'fulfilled' && Array.isArray(connectionResult.value?.clusters)
+                    ? connectionResult.value
+                    : { clusters: [] },
+            );
             resetModelDiscovery();
             if (!items.length) {
                 setForm((current) => ({ ...current, endpointModelServiceId: '', endpointUrl: '', modelName: '' }));
@@ -1463,9 +1485,19 @@ export default function SimulationDashboard({ onNavigate, onToggleMobileNav, emb
             selectModelService(items[0].id, items);
         } catch (error) {
             setModelServices([]);
+            setGatewayConnection({ clusters: [] });
             setModelServicesError(`Unable to load model services: ${error.message}`);
         } finally {
             setModelServicesLoading(false);
+        }
+    };
+
+    const refreshGatewayConnection = async () => {
+        try {
+            const connection = await getModelServiceConnection();
+            setGatewayConnection(Array.isArray(connection?.clusters) ? connection : { clusters: [] });
+        } catch {
+            // Keep the last known gateway state; the Start guard is best-effort.
         }
     };
 
@@ -1618,6 +1650,14 @@ export default function SimulationDashboard({ onNavigate, onToggleMobileNav, emb
         () => modelServices.find((item) => item.id === form.endpointModelServiceId),
         [modelServices, form.endpointModelServiceId]
     );
+    const gatewayAuthz = useMemo(
+        () => gatewayAuthzBlock(
+            gatewayConnection,
+            form.endpointMode === 'deployment' ? selectedModelService?.clusterId : null,
+        ),
+        [gatewayConnection, form.endpointMode, selectedModelService],
+    );
+    const gatewayAuthzBlocked = gatewayAuthz.blocked;
     const incompatibleDeploymentGuideError = (
         form.endpointMode === 'deployment'
         && selectedModelService?.guide
@@ -2105,7 +2145,7 @@ export default function SimulationDashboard({ onNavigate, onToggleMobileNav, emb
     };
 
     const startTask = async () => {
-        if (!validate()) return;
+        if (gatewayAuthzBlocked || !validate()) return;
         setSubmitting(true);
         setActionError('');
         const backendOptions = {};
@@ -2178,6 +2218,37 @@ export default function SimulationDashboard({ onNavigate, onToggleMobileNav, emb
             setSubmitting(false);
         }
     };
+
+    const openGatewayHandoff = async () => {
+        const clusterId = selectedModelService?.clusterId;
+        if (!clusterId) return;
+        setGatewayHandoffLoading(true);
+        setActionError('');
+        try {
+            const handoff = await getGatewayRemediation(clusterId, { mode: 'gateway_repair' });
+            setGatewayHandoff(buildHandoffModalState(handoff, {
+                clusterId,
+                clusters: gatewayConnection.clusters || [],
+            }));
+        } catch (error) {
+            setActionError(`Unable to open gateway administrator handoff: ${error.message}`);
+        } finally {
+            setGatewayHandoffLoading(false);
+        }
+    };
+
+    const recheckGatewayHandoff = () => performHandoffRecheck({
+        handoffModal: gatewayHandoff,
+        setHandoffModal: setGatewayHandoff,
+        setStatus: setGatewayConnection,
+        load: refreshGatewayConnection,
+    });
+
+    const refreshGatewayHandoffScript = () => performHandoffScriptRefresh({
+        handoffModal: gatewayHandoff,
+        setHandoffModal: setGatewayHandoff,
+        setStatus: setGatewayConnection,
+    });
 
     const stopTask = async (item) => {
         const id = item?.id || item?.task_id;
@@ -2793,6 +2864,41 @@ export default function SimulationDashboard({ onNavigate, onToggleMobileNav, emb
                     </Modal>
 
                     <Modal
+                        isOpen={Boolean(gatewayHandoff)}
+                        onClose={() => {
+                            if (!gatewayHandoff?.busy && !gatewayHandoff?.refreshing) setGatewayHandoff(null);
+                        }}
+                        title="Orchestration administrator gateway handoff"
+                        subtitle={gatewayHandoff?.clusterName || ''}
+                        size="lg"
+                        closeOnBackdrop={!gatewayHandoff?.busy && !gatewayHandoff?.refreshing}
+                        closeOnEscape={!gatewayHandoff?.busy && !gatewayHandoff?.refreshing}
+                        footer={(
+                            <Button
+                                variant="outline"
+                                size="sm"
+                                disabled={Boolean(gatewayHandoff?.busy || gatewayHandoff?.refreshing)}
+                                onClick={() => setGatewayHandoff(null)}
+                            >
+                                Close
+                            </Button>
+                        )}
+                    >
+                        {gatewayHandoff?.handoff && (
+                            <ModelServiceHandoffPanel
+                                handoff={gatewayHandoff.handoff}
+                                verifyResult={gatewayHandoff.verifyResult}
+                                clusterName={gatewayHandoff.clusterName}
+                                onRecheck={recheckGatewayHandoff}
+                                onRefreshScript={refreshGatewayHandoffScript}
+                                busy={Boolean(gatewayHandoff.busy)}
+                                refreshing={Boolean(gatewayHandoff.refreshing)}
+                                error={gatewayHandoff.error}
+                            />
+                        )}
+                    </Modal>
+
+                    <Modal
                         isOpen={isNewTaskOpen}
                         onClose={submitting ? undefined : () => setIsNewTaskOpen(false)}
                         title="New Simulation Task"
@@ -2821,7 +2927,12 @@ export default function SimulationDashboard({ onNavigate, onToggleMobileNav, emb
                                         Next <ArrowRight className="h-3.5 w-3.5" />
                                     </Button>
                                 ) : (
-                                    <Button variant="sky" onClick={startTask} isLoading={submitting} disabled={!endpointReady}>
+                                    <Button
+                                        variant="sky"
+                                        onClick={startTask}
+                                        isLoading={submitting}
+                                        disabled={!endpointReady || gatewayAuthzBlocked}
+                                    >
                                         <Play className="h-3.5 w-3.5" /> Create Task
                                     </Button>
                                 )}
@@ -2842,6 +2953,22 @@ export default function SimulationDashboard({ onNavigate, onToggleMobileNav, emb
                         {actionError && (
                             <div role="alert" className="flex items-start gap-2 rounded-lg border border-rose-500/30 bg-rose-500/10 p-3 text-xs text-rose-200">
                                 <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" /> {actionError}
+                            </div>
+                        )}
+                        {gatewayAuthzBlocked && (
+                            <div role="status" className="flex flex-wrap items-center gap-2 rounded-lg border border-amber-500/30 bg-amber-500/10 p-3 text-xs text-amber-200">
+                                <AlertTriangle className="h-4 w-4 shrink-0" aria-hidden="true" />
+                                <span className="min-w-0 flex-1">Gateway authorization needs an administrator repair.</span>
+                                {(auth.can('model-service:gateway:manage') || auth.can('model-service:gateway:reconcile')) && (
+                                    <Button
+                                        variant="outline"
+                                        size="xs"
+                                        onClick={openGatewayHandoff}
+                                        isLoading={gatewayHandoffLoading}
+                                    >
+                                        Open administrator handoff
+                                    </Button>
+                                )}
                             </div>
                         )}
                         {wizardStep === 3 && <section aria-labelledby="basic-information-heading">

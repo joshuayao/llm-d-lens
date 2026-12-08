@@ -162,6 +162,10 @@ class AIPerfBackend(CommandBackend):
     # pre-installed; ``pip install`` only kicks in as a fallback if that
     # image is overridden to a bare Python one.
     pip_installable_in_pod = "aiperf"
+    #: AIPerf writes one JSON record per completed request here (rather than
+    #: the retired trace-replayer's ``requests.jsonl``); the live collector
+    #: understands its ``metadata``/``metrics``/``error`` shape.
+    live_tail_relative_path = "profile_export.jsonl"
     _install_lock = asyncio.Lock()
     trace_formats: ClassVar[list[str]] = [
         "mooncake_trace",
