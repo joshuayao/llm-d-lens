@@ -361,14 +361,14 @@ def test_ext_authz_accepts_forwarded_methods_and_models_path():
 
     # Envoy forwards the client method to ext_authz; GET must not be a 405.
     listed = client.get(
-        "/api/v1/internal/model-gateway/authorize/v1/models",
+        "/api/v1/internal/model-gateway/authorize/cluster/cluster-a/v1/models",
         headers={"Authorization": f"Bearer {raw}"},
     )
     assert listed.status_code == 200
     assert listed.headers.get("x-lens-user-id")
 
     denied = client.get(
-        "/api/v1/internal/model-gateway/authorize/v1/models",
+        "/api/v1/internal/model-gateway/authorize/cluster/cluster-a/v1/models",
         headers={"Authorization": "Bearer lens-mk-bogus"},
     )
     assert denied.status_code == 401
@@ -1636,7 +1636,7 @@ def test_ext_authz_empty_body_fast_path_and_json_body_precedence(monkeypatch):
     empty_scope = {
         "type": "http",
         "method": "POST",
-        "path": "/api/v1/internal/model-gateway/authorize",
+        "path": "/api/v1/internal/model-gateway/authorize/cluster/cluster-a",
         "headers": [
             (b"content-length", b"0"),
             (b"authorization", f"Bearer {header_tok}".encode()),
@@ -1653,7 +1653,7 @@ def test_ext_authz_empty_body_fast_path_and_json_body_precedence(monkeypatch):
     # 2. JSON body takes precedence over Authorization / x-lens-model headers; empty/non-JSON falls back.
     client = TestClient(app)
     precedence = client.post(
-        "/api/v1/internal/model-gateway/authorize",
+        "/api/v1/internal/model-gateway/authorize/cluster/cluster-a",
         json={"token": body_tok, "model": "fast-model"},
         headers={"authorization": f"Bearer {header_tok}", "x-lens-model": "wrong-model"},
     )
@@ -1661,7 +1661,7 @@ def test_ext_authz_empty_body_fast_path_and_json_body_precedence(monkeypatch):
     assert precedence.headers["x-lens-token"] != ""
 
     fallback = client.post(
-        "/api/v1/internal/model-gateway/authorize",
+        "/api/v1/internal/model-gateway/authorize/cluster/cluster-a",
         content=b"not-json",
         headers={"authorization": f"Bearer {header_tok}", "x-lens-model": "fast-model"},
     )
@@ -1786,7 +1786,7 @@ def test_ext_authz_does_not_block_event_loop(monkeypatch):
 
             (auth_resp, auth_done), (health_resp, health_done) = await asyncio.gather(
                 timed_get(
-                    "/api/v1/internal/model-gateway/authorize",
+                    "/api/v1/internal/model-gateway/authorize/cluster/cluster-a",
                     headers={"authorization": "Bearer lens-mk-test", "x-lens-model": "m1", "content-length": "0"},
                 ),
                 timed_get("/api/health"),
@@ -1871,6 +1871,81 @@ def test_ext_authz_immediate_revocation_across_token_user_group_member_and_grant
     stored.status = "disabled"
     auth.user_dao.save(stored)
     assert call_authz(raw2).status_code == 401
+
+
+def test_ext_authz_validates_the_model_token_before_the_gateway_identity(monkeypatch):
+    from llm_d_lens.model_service import router as router_module
+
+    service = _service()
+    monkeypatch.setattr(router_module, "_service", service)
+    client = TestClient(app)
+
+    path = "/api/v1/internal/model-gateway/authorize/gateway/does-not-exist/v1/chat/completions"
+    missing = client.post(path, headers={"x-lens-model": "m", "content-length": "0"})
+    assert missing.status_code == 401
+
+    user = _create_user("token-before-gateway")
+    _, raw = service.tokens.create(user.id)
+    unknown = client.post(
+        path,
+        headers={"authorization": f"Bearer {raw}", "x-lens-model": "m", "content-length": "0"},
+    )
+    assert unknown.status_code == 404
+    assert unknown.headers.get("x-lens-error") == "unknown gateway"
+
+
+def test_ext_authz_gateway_uid_path_resolves_one_cluster_and_rejects_unknown_or_ambiguous(monkeypatch):
+    from llm_d_lens.auth.service import default_service
+    from llm_d_lens.cluster import registry
+    from llm_d_lens.db.dao.cluster import ClusterDao
+    from llm_d_lens.model_service import router as router_module
+
+    auth = default_service()
+    auth.ensure_builtin_roles()
+    cluster = ClusterDao().create("gateway-uid-cluster", "", "apiVersion: v1\nkind: Config").id
+    _patch_target(monkeypatch, execution_id="exec-uid", cluster_id=cluster)
+    service = ModelService(auth_service=auth)
+    monkeypatch.setattr(router_module, "_service", service)
+    consumer = _create_user("gateway-uid-consumer")
+    end_user_role = auth.require_role("end-user")
+    auth.add_user_binding(consumer.id, end_user_role.id, scope_type="cluster", scope_cluster_id=cluster)
+    group = service.create_group(GroupCreateRequest(name="uid-model", clusterId=cluster), created_by=None)
+    service.create_member(MemberCreateRequest(group_id=group.id, execution_id="exec-uid"), published_by=None)
+    service.grant_access(
+        group.id,
+        ModelGrantRequest(subjectType="user", subjectId=consumer.id),
+        principal=Principal(
+            user_id=consumer.id,
+            username=consumer.username,
+            bindings=(RoleBinding(role="admin", scope_type=ScopeType.GLOBAL),),
+        ),
+    )
+    _, raw = service.tokens.create(consumer.id)
+    registry.record_gateway_uid(cluster, "gw-uid-1")
+    registry.invalidate_gateway_uid_index()
+
+    client = TestClient(app)
+
+    def call(path: str):
+        return client.post(
+            f"{path}/v1/chat/completions",
+            headers={"authorization": f"Bearer {raw}", "x-lens-model": "uid-model", "content-length": "0"},
+        )
+
+    assert call("/api/v1/internal/model-gateway/authorize/gateway/gw-uid-1").status_code == 200
+    unknown = call("/api/v1/internal/model-gateway/authorize/gateway/not-known")
+    assert unknown.status_code == 404
+    assert unknown.headers.get("x-lens-error") == "unknown gateway"
+    # Legacy cluster paths keep working.
+    assert call(f"/api/v1/internal/model-gateway/authorize/cluster/{cluster}").status_code == 200
+
+    other = ClusterDao().create("gateway-uid-other", "", "apiVersion: v1\nkind: Config").id
+    ClusterDao().mutate_component_detections(other, lambda current: {**current, "gatewayUid": "gw-uid-1"})
+    registry.invalidate_gateway_uid_index()
+
+    ambiguous = call("/api/v1/internal/model-gateway/authorize/gateway/gw-uid-1")
+    assert ambiguous.status_code == 404
+    assert ambiguous.headers.get("x-lens-error") == "unknown gateway"
 
 
 def test_read_only_scope_and_batched_member_queries_for_model_listing_and_analytics(monkeypatch):
@@ -2596,7 +2671,7 @@ def test_ext_authz_json_smuggling_oversized_bodies_and_client_disconnect(monkeyp
         {
             "type": "http",
             "method": "POST",
-            "path": "/api/v1/internal/model-gateway/authorize",
+            "path": "/api/v1/internal/model-gateway/authorize/cluster/cluster-a",
             "headers": [(b"content-length", str(router_module.MAX_EXT_AUTHZ_BODY_BYTES + 1).encode())],
             "client": ("127.0.0.1", 1234),
         }
@@ -2614,7 +2689,7 @@ def test_ext_authz_json_smuggling_oversized_bodies_and_client_disconnect(monkeyp
         {
             "type": "http",
             "method": "POST",
-            "path": "/api/v1/internal/model-gateway/authorize",
+            "path": "/api/v1/internal/model-gateway/authorize/cluster/cluster-a",
             "headers": [(b"transfer-encoding", b"chunked")],
             "client": ("127.0.0.1", 1234),
         }
@@ -2627,7 +2702,7 @@ def test_ext_authz_json_smuggling_oversized_bodies_and_client_disconnect(monkeyp
         {
             "type": "http",
             "method": "POST",
-            "path": "/api/v1/internal/model-gateway/authorize",
+            "path": "/api/v1/internal/model-gateway/authorize/cluster/cluster-a",
             "headers": [(b"content-length", b"not-an-int")],
             "client": ("127.0.0.1", 1234),
         }
@@ -2644,7 +2719,7 @@ def test_ext_authz_json_smuggling_oversized_bodies_and_client_disconnect(monkeyp
         {
             "type": "http",
             "method": "POST",
-            "path": "/api/v1/internal/model-gateway/authorize",
+            "path": "/api/v1/internal/model-gateway/authorize/cluster/cluster-a",
             "headers": [(b"transfer-encoding", b"chunked")],
             "client": ("127.0.0.1", 1234),
         }

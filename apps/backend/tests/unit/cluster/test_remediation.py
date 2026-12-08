@@ -58,7 +58,7 @@ def _operations(plan):
     return build_operations(plan, cluster_id=CLUSTER_ID)
 
 
-def _render(plan, operation_ids, *, resolver=None):
+def _render(plan, operation_ids, *, resolver=None, completed_operation_ids=()):
     operations = _operations(plan)
     ids = list(operation_ids)
     if "gateway.manifests" in ids and "gateway.namespace" not in ids:
@@ -68,6 +68,7 @@ def _render(plan, operation_ids, *, resolver=None):
         plan=plan,
         operations=operations,
         admin_operation_ids=ids,
+        completed_operation_ids=completed_operation_ids,
         resolver=resolver,
     )
 
@@ -1174,21 +1175,29 @@ def test_render_admin_script_includes_gateway_authz_without_requiring_gateway_ma
     generated = _render(
         plan,
         ["gateway.namespace", "gateway.crds", "gateway.provider.0", "gateway.authz"],
+        completed_operation_ids=("gateway.manifests",),
     )
 
     assert "gateway.authz" in generated.admin_operations
     assert "append_done gateway.authz" in generated.script
     assert "Apply the Gateway ext_authz resources" in generated.script
+    assert 'GATEWAY_UID="$(kubectl get gateway' in generated.script
+    assert 'sed "s/__LENS_GATEWAY_UID__/$GATEWAY_UID/g"' in generated.script
     delimiter = _heredoc_name("LENS_BASE64", "gateway.authz")
     match = re.search(rf"<<'{delimiter}'\n([A-Za-z0-9+/=\n]+)\n{delimiter}", generated.script)
     assert match is not None
     decoded = base64.b64decode(match.group(1)).decode("utf-8")
     assert "kind: EnvoyFilter" in decoded
+    assert "__LENS_GATEWAY_UID__" in decoded
     assert "kind: DestinationRule" in decoded
     assert "idleTimeout: 90s" in decoded
     assert "insecureSkipVerify" not in decoded
     assert "kind: Service" in decoded
     assert "kind: Endpoints" in decoded
+    # The record patch must carry the same UID the policy was rendered with.
+    assert 'LENS_DETECT_META="gatewayUid=$GATEWAY_UID;"' in generated.script
+    assert "op.gateway.authz.gatewayUid" in generated.script
+    subprocess.run(["bash", "-n", "-"], input=generated.script, text=True, check=True)
 
 
 def test_render_admin_cleanup_script_guards_istio_destinationrule_with_crd_check():

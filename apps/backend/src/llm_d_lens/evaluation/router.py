@@ -6935,7 +6935,24 @@ async def _resolve_benchmark_endpoint(
         # data plane the underlying deployment happened to resolve at deploy
         # time. Design Configuration runs (no model_service_group_id) fall back
         # to the deployment's recorded data plane.
-        gateway_endpoint = await _cluster_gateway_endpoint((execution.provenance or {}).get("cluster_server_id"))
+        cluster_id = (execution.provenance or {}).get("cluster_server_id")
+        if cluster_id:
+            from llm_d_lens.model_service.gateway_ops import GatewayOpsService  # noqa: PLC0415
+
+            blocker = await GatewayOpsService().traffic_blocker(cluster_id)
+            if blocker is not None and blocker.get("code") == "authz_repair_required":
+                handoff = blocker.get("handoff")
+                if isinstance(handoff, Mapping):
+                    filename = str(handoff.get("filename") or "")
+                    instructions = str(handoff.get("instructions") or "")
+                else:
+                    filename = str(getattr(handoff, "filename", "") or "")
+                    instructions = str(getattr(handoff, "instructions", "") or "")
+                detail = f"{blocker.get('reason')} Run {filename}.".strip()
+                if instructions:
+                    detail = f"{detail} {instructions}".strip()
+                raise ValueError(detail)
+        gateway_endpoint = await _cluster_gateway_endpoint(cluster_id)
         if gateway_endpoint:
             return gateway_endpoint
         return endpoint_url

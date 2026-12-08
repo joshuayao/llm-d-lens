@@ -1259,6 +1259,57 @@ async def _execute_operation_apply(
             documents = [document for document in documents if document.get("kind") != "GatewayClass"]
         if not documents:
             return
+    gateway_uid_substitution: str | None = None
+    if operation.id == "gateway.authz" and any("__LENS_GATEWAY_UID__" in str(document) for document in documents):
+        from llm_d_lens.cluster import registry  # noqa: PLC0415
+
+        policy_kinds = {"EnvoyFilter", "SecurityPolicy", "AgentgatewayPolicy"}
+        gateway_name = ""
+        for document in documents:
+            if document.get("kind") not in policy_kinds:
+                continue
+            policy_name = str((document.get("metadata") or {}).get("name") or "")
+            if policy_name.endswith("-authz"):
+                gateway_name = policy_name[: -len("-authz")]
+                break
+        namespace = apply.namespace or operation.namespace
+        if not gateway_name or not namespace:
+            raise OperationExecutionError(
+                "gateway.authz cannot resolve its shared Gateway name/namespace",
+                status_code=409,
+                code="operation_invalid",
+                operation_id=operation.id,
+            )
+        try:
+            uid_result = await runner.run(
+                [
+                    "kubectl",
+                    "get",
+                    "gateway",
+                    gateway_name,
+                    "-n",
+                    namespace,
+                    "-o",
+                    "jsonpath={.metadata.uid}",
+                ],
+                timeout=30,
+            )
+        except (FileNotFoundError, TimeoutError, OSError) as error:
+            raise OperationExecutionError(
+                f"gateway.authz could not read the shared Gateway UID: {error}",
+                status_code=409,
+                code="operation_invalid",
+                operation_id=operation.id,
+            ) from error
+        gateway_uid_substitution = (getattr(uid_result, "stdout", "") or "").strip()
+        if getattr(uid_result, "returncode", 1) != 0 or not gateway_uid_substitution:
+            raise OperationExecutionError(
+                "gateway.authz requires the shared Gateway to exist and expose its UID",
+                status_code=409,
+                code="operation_invalid",
+                operation_id=operation.id,
+            )
+        registry.record_gateway_uid(cluster_id, gateway_uid_substitution)
     if apply.inject_proxy_env:
         _inject_proxy_env(documents, cluster_id)
     copy_data = None
@@ -1288,6 +1339,8 @@ async def _execute_operation_apply(
         copy_key=copy_key,
     )
     yaml_text = yaml_dumps_all(documents, sort_keys=False)
+    if gateway_uid_substitution:
+        yaml_text = yaml_text.replace("__LENS_GATEWAY_UID__", gateway_uid_substitution)
     check_namespace = apply.namespace
     if apply.create_if_absent:
         if not check_namespace:

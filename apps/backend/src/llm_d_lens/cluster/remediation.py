@@ -409,6 +409,32 @@ def _render_yaml_apply(
     lines.append(f'{apply_flags} -f "${{{variable}}}"')
 
 
+def _render_uid_yaml_apply(
+    lines: list[str],
+    *,
+    operation_id: str,
+    yaml_text: str,
+    apply: OperationApply,
+    field_manager: str | None = None,
+) -> None:
+    """Apply YAML after substituting ``__LENS_GATEWAY_UID__`` at runtime."""
+    if apply.apply_options is not None and apply.apply_options.delete_before_apply:
+        raise AdminScriptValidationError(
+            f"admin operation {operation_id!r} uses delete_before_apply; admin scripts never delete existing objects"
+        )
+    safe_id = hashlib.sha256(operation_id.encode("utf-8")).hexdigest()[:12]
+    variable = f"LENS_YAML_{safe_id.upper()}"
+    _base64_file(
+        lines,
+        variable=variable,
+        filename=f"manifests-{safe_id}.yaml",
+        content=yaml_text,
+        operation_id=operation_id,
+    )
+    apply_flags = _apply_flags(apply, field_manager=field_manager, namespace=apply.namespace)
+    lines.append(f'sed "s/__LENS_GATEWAY_UID__/$GATEWAY_UID/g" "${{{variable}}}" | {apply_flags} -f -')
+
+
 def _target_parts(target: str, field: str) -> tuple[str, str]:
     text = _validate_target(target, field)
     kind, name = text.split("/", 1)
@@ -1781,6 +1807,7 @@ def _marker_lines(
         printf '  operations: "%s"\\n' "$DONE_OPS"
         printf '  status: "%s"\\n' "$status"
         printf '  completedAt: "%s"\\n' "$completed_at"
+        if [[ -n "${GATEWAY_UID:-}" ]]; then printf '  op.gateway.authz.gatewayUid: "%s"\\n' "$GATEWAY_UID"; fi
         cat "$RECORD_DATA_FILE"
       } > "$TMP_DIR/record-patch.yaml"
       if kubectl get configmap "$LENS_RECORD_NAME" -n "$LENS_RECORD_NAMESPACE" >/dev/null 2>&1; then
@@ -2268,12 +2295,45 @@ def render_admin_operations_script(
                 )
                 manifests = []
             if manifests:
-                _render_yaml_apply(
-                    op_lines,
-                    operation_id=operation.id,
-                    yaml_text=_yaml_documents(manifests, operation.id),
-                    apply=apply,
-                )
+                yaml_text = _yaml_documents(manifests, operation.id)
+                if operation.id == "gateway.authz" and "__LENS_GATEWAY_UID__" in yaml_text:
+                    gateway_name = next(
+                        (
+                            str((document.get("metadata") or {}).get("name") or "")[: -len("-authz")]
+                            for document in manifests
+                            if document.get("kind") in {"EnvoyFilter", "SecurityPolicy", "AgentgatewayPolicy"}
+                            and str((document.get("metadata") or {}).get("name") or "").endswith("-authz")
+                        ),
+                        "",
+                    )
+                    authz_namespace = apply.namespace or operation.namespace
+                    if not gateway_name or not authz_namespace:
+                        raise AdminScriptValidationError(
+                            f"admin operation {operation.id!r} cannot resolve its shared Gateway"
+                        )
+                    op_lines.extend(
+                        [
+                            f'GATEWAY_UID="$(kubectl get gateway {_quote(gateway_name, "gateway name")} '
+                            f"-n {_quote(authz_namespace, 'gateway namespace')} "
+                            "-o jsonpath='{.metadata.uid}' 2>/dev/null || true)\"",
+                            'if [[ -z "$GATEWAY_UID" ]]; then',
+                            '  die "shared Gateway has no UID; run gateway repair first"',
+                            "fi",
+                        ]
+                    )
+                    _render_uid_yaml_apply(
+                        op_lines,
+                        operation_id=operation.id,
+                        yaml_text=yaml_text,
+                        apply=apply,
+                    )
+                else:
+                    _render_yaml_apply(
+                        op_lines,
+                        operation_id=operation.id,
+                        yaml_text=yaml_text,
+                        apply=apply,
+                    )
         elif apply.kind == "manifests_from_chart":
             source = apply.manifests_source
             if source is None:

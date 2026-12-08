@@ -39,7 +39,7 @@ from llm_d_lens.auth.access import (
 )
 from llm_d_lens.auth.contracts import Principal, ResourceRef
 from llm_d_lens.auth.policy import authorize
-from llm_d_lens.cluster.registry import extract_url_host, gateway_lock
+from llm_d_lens.cluster.registry import cluster_ids_for_gateway_uid, extract_url_host, gateway_lock
 from llm_d_lens.core.exceptions import ForbiddenError
 from llm_d_lens.db.dao.base import read_only_scope
 from llm_d_lens.deploy.usage import register_usage_probe
@@ -375,9 +375,17 @@ async def model_service_connection(request: Request) -> dict:
             "publicUrl": cluster.gateway_public_url,
             "port": cluster.gateway_port,
             "baseUrl": base_url,
-            "ready": bool(cluster.gateway_ready) and reachable,
+            "ready": (
+                bool(cluster.gateway_ready)
+                and reachable
+                and not cluster.gateway_repair_required
+                and (cluster.authz_state in (None, "matches"))
+            ),
             "reconcileStatus": cluster.reconcile_status,
             "accessMode": cluster.access_mode,
+            "authzState": cluster.authz_state,
+            "gatewayRepairRequired": cluster.gateway_repair_required,
+            "canReadAuthzPolicy": cluster.can_read_authz_policy,
         }
 
     # Probe clusters concurrently so /connection latency is the slowest single
@@ -1644,11 +1652,10 @@ async def _authorize(request: Request, rest: str | None) -> Response:
                 headers={"x-lens-error": "invalid token"},
             )
         model = gateway_model or lens_model
-    target = (rest or "").strip("/")
-    # The Gateway's ext_authz path carries its cluster id (".../authorize/cluster/<id>/...").
-    cluster_match = re.search(r"(?:^|/)cluster/([A-Za-z0-9_-]+)", target)
-    cluster_id = cluster_match.group(1) if cluster_match else None
+    target = (rest if rest is not None else request.url.path or "").strip("/")
     client_ip = (request.client.host.strip() or None) if request.client and request.client.host else None
+    # The model token is validated before the Gateway identity so a missing or
+    # invalid token always gets 401, never a gateway-existence 404.
     if target.endswith("v1/models"):
         record = await asyncio.to_thread(_service.tokens.validate, token, ip=client_ip)
         if record is None:
@@ -1670,6 +1677,50 @@ async def _authorize(request: Request, rest: str | None) -> Response:
             "missing token or model",
             "token_invalid",
             headers={"x-lens-error": "missing token or model"},
+        )
+    # UID-keyed ext_authz path (".../authorize/gateway/<uid>/...") is the
+    # primary identity. Legacy paths carry the Lens cluster id.
+    gateway_match = re.search(r"(?:^|/)gateway/([A-Za-z0-9-]+)", target)
+    cluster_match = re.search(r"(?:^|/)cluster/([A-Za-z0-9_-]+)", target)
+    cluster_id: str | None = None
+    if gateway_match:
+        cluster_ids = cluster_ids_for_gateway_uid(gateway_match.group(1))
+        if len(cluster_ids) != 1:
+            # Validate the token before revealing gateway existence, so an
+            # invalid token is always 401 and only a valid one sees 404.
+            if await asyncio.to_thread(_service.tokens.validate, token, ip=client_ip) is None:
+                return problem(
+                    401,
+                    "Invalid token",
+                    "token is missing, expired or revoked",
+                    "token_invalid",
+                    headers={"x-lens-error": "invalid token"},
+                )
+            return problem(
+                404,
+                "Gateway not found",
+                "the Gateway UID is unknown or registered to more than one cluster",
+                "gateway_unknown",
+                headers={"x-lens-error": "unknown gateway"},
+            )
+        cluster_id = cluster_ids[0]
+    elif cluster_match:
+        cluster_id = cluster_match.group(1)
+    else:
+        if await asyncio.to_thread(_service.tokens.validate, token, ip=client_ip) is None:
+            return problem(
+                401,
+                "Invalid token",
+                "token is missing, expired or revoked",
+                "token_invalid",
+                headers={"x-lens-error": "invalid token"},
+            )
+        return problem(
+            404,
+            "Gateway not found",
+            "the request does not identify a registered Gateway",
+            "gateway_unknown",
+            headers={"x-lens-error": "unknown gateway"},
         )
     use_fast_path = isinstance(_service, ModelService) and "authorize_request" not in _service.__dict__
     pending_touch = None

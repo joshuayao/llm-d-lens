@@ -11,6 +11,9 @@ from llm_d_lens.model_service.gateway_providers import (
     DEFAULT_PROVIDER,
     PROVIDER_SPECS,
     PoolBinding,
+    authz_gateway_path,
+    authz_path_cluster_id,
+    authz_path_gateway_uid,
     authz_policy_matches_cluster,
     available_providers,
     default_pool_name,
@@ -125,6 +128,22 @@ def test_authz_policy_matches_cluster_requires_every_authorize_path():
     )
     assert not authz_policy_matches_cluster({"spec": {"configPatches": []}}, "istio", "cluster-c")
     assert not authz_policy_matches_cluster(policy(None), "istio", "cluster-c")
+
+    assert authz_gateway_path("gw-uid") == "/api/v1/internal/model-gateway/authorize/gateway/gw-uid"
+    assert authz_path_gateway_uid(authz_gateway_path("gw-uid")) == "gw-uid"
+    assert authz_path_cluster_id(authz_gateway_path("gw-uid")) is None
+    assert authz_policy_matches_cluster(
+        policy(authz_gateway_path("gw-uid")),
+        "istio",
+        "new-cluster",
+        "gw-uid",
+    )
+    assert not authz_policy_matches_cluster(
+        policy(authz_gateway_path("old-uid")),
+        "istio",
+        "new-cluster",
+        "gw-uid",
+    )
 
 
 def test_render_inference_gateway_wires_envoy_proxy_for_service_type():
@@ -524,6 +543,18 @@ def test_ext_auth_path_carries_cluster_id():
     )
     policy = next(doc for doc in docs if doc["kind"] == "SecurityPolicy")
     assert policy["spec"]["extAuth"]["http"]["path"].endswith("/cluster/cluster-a")
+
+    uid_docs = render_gateway_ext_auth(
+        provider="envoy-ai-gateway",
+        namespace="lens-gateway",
+        gateway_name="gw",
+        authz_host="10.0.0.9",
+        authz_port=8084,
+        authz_gateway_uid="gw-uid-1",
+    )
+    uid_policy = next(doc for doc in uid_docs if doc["kind"] == "SecurityPolicy")
+    assert uid_policy["spec"]["extAuth"]["http"]["path"].endswith("/gateway/gw-uid-1")
+    assert uid_policy["metadata"]["annotations"]["lens.llm-d.ai/authz"] == "true"
 
 
 def test_istio_auth_is_scoped_to_each_gateway_namespace():

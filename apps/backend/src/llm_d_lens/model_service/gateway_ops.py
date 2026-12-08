@@ -24,7 +24,7 @@ from contextlib import asynccontextmanager, suppress
 from contextvars import ContextVar
 from copy import deepcopy
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Literal
 from urllib.parse import urlsplit
 
 import httpx
@@ -38,9 +38,11 @@ from llm_d_lens.cluster.registry import (
     format_host_port_url,
     gateway_lock,
     gateway_namespace_for,
+    gateway_uid_for_cluster,
     get_cluster,
     kubeconfig_server_host,
     read_kubeconfig,
+    record_gateway_uid,
     update_cluster,
     validate_monitoring_http_url,
 )
@@ -79,6 +81,7 @@ from llm_d_lens.model_service.gateway_contracts import (
     PendingOperationItem,
 )
 from llm_d_lens.model_service.gateway_providers import (
+    AUTHZ_DOC_ANNOTATION,
     AUTHZ_TLS_DR_NAME,
     CLUSTER_LABEL,
     CONTENT_HASH_ANNOTATION,
@@ -100,6 +103,7 @@ from llm_d_lens.model_service.gateway_providers import (
     epp_secure_serving,
     model_rewrite_name,
     provider_spec,
+    render_gateway_ext_auth,
     render_inference_gateway,
     render_model_rewrites,
     render_model_route,
@@ -506,6 +510,7 @@ class ClusterGatewayCapabilities:
     can_reconcile_routes: bool = True
     access_mode: GatewayAccessMode = "admin"
     can_read_gateway_namespace: bool = True
+    can_read_authz_policy: bool = True
     can_port_forward_gateway: bool = True
     permitted_member_namespaces: frozenset[str] = frozenset()
     auth_error: str | None = None
@@ -1003,11 +1008,13 @@ class GatewayOpsService:
         refresh: bool = False,
     ) -> ClusterGatewayCapabilities:
         """Probe K8s RBAC permissions for ``cluster_id`` via batched SSAR."""
+        cluster = get_cluster(cluster_id)
         if namespace is not None:
             gw_ns = gateway_namespace_for(cluster_id, namespace)
         else:
-            cluster = get_cluster(cluster_id)
             gw_ns = gateway_namespace_for(cluster_id, getattr(cluster, "gateway_namespace", None) if cluster else None)
+        provider = getattr(cluster, "gateway_provider", None) if cluster else None
+        authz_target = _AUTHZ_POLICY_RESOURCES.get(provider or DEFAULT_PROVIDER)
         if member_namespaces is not None:
             target_member_namespaces = sorted({ns for ns in member_namespaces if ns})
         else:
@@ -1070,6 +1077,10 @@ class GatewayOpsService:
             ("get", "", "pods", "log", gw_ns),
         ]
         route_keys: list[tuple[str, str, str, str, str]] = gateway_route_ssar_checks(gw_ns)
+        authz_keys: list[tuple[str, str, str, str, str]] = []
+        if authz_target is not None:
+            authz_group, authz_resource = authz_target
+            authz_keys.append(("get", authz_group, authz_resource, "", gw_ns))
         member_keys_by_ns: dict[str, list[tuple[str, str, str, str, str]]] = {}
         for ns in target_member_namespaces:
             ns_keys: list[tuple[str, str, str, str, str]] = []
@@ -1096,7 +1107,7 @@ class GatewayOpsService:
         pf_gw_key = ("create", "", "pods", "portforward", gw_ns)
         all_checks: list[tuple[str, str, str, str, str]] = []
         seen_checks: set[tuple[str, str, str, str, str]] = set()
-        for key in [*infra_keys, *config_keys, *route_keys, read_gw_key, pf_gw_key]:
+        for key in [*infra_keys, *config_keys, *route_keys, *authz_keys, read_gw_key, pf_gw_key]:
             if key not in seen_checks:
                 seen_checks.add(key)
                 all_checks.append(key)
@@ -1108,6 +1119,7 @@ class GatewayOpsService:
                 can_reconcile_routes=False,
                 access_mode="non_admin",
                 can_read_gateway_namespace=False,
+                can_read_authz_policy=False,
                 can_port_forward_gateway=False,
                 permitted_member_namespaces=frozenset(),
                 auth_error=auth_error,
@@ -1181,6 +1193,7 @@ class GatewayOpsService:
         can_config = all(answers.get(key, False) for key in config_keys)
         can_routes = all(answers.get(key, False) for key in route_keys)
         can_read_gw = answers.get(read_gw_key, False)
+        can_read_authz = all(answers.get(key, False) for key in authz_keys) if authz_keys else True
         can_pf_gw = answers.get(pf_gw_key, False)
         permitted_ns = frozenset(
             ns for ns in target_member_namespaces if all(answers.get(key, False) for key in member_keys_by_ns[ns])
@@ -1192,6 +1205,7 @@ class GatewayOpsService:
             can_reconcile_routes=can_routes,
             access_mode=access_mode,
             can_read_gateway_namespace=can_read_gw,
+            can_read_authz_policy=can_read_authz,
             can_port_forward_gateway=can_pf_gw,
             permitted_member_namespaces=permitted_ns,
             auth_error=None,
@@ -1486,6 +1500,72 @@ class GatewayOpsService:
             await (self._sleep or asyncio.sleep)(self._gateway_poll_interval)
             elapsed += self._gateway_poll_interval
 
+    async def _live_gateway_uid(self, cluster_id: str, namespace: str, name: str) -> str | None:
+        """Read and persist the live shared-Gateway UID for this cluster record."""
+        try:
+            result = await self._kubectl(
+                cluster_id,
+                ["get", "gateway", name, "-n", namespace, "-o", "jsonpath={.metadata.uid}"],
+                timeout=20,
+            )
+        except (FileNotFoundError, TimeoutError, OSError):
+            return None
+        if result.returncode != 0:
+            if _is_unauthenticated_error(result):
+                raise GatewayUnauthenticatedError(_sanitized_kubectl_error(result, "kubectl authentication error"))
+            return None
+        uid = (result.stdout or "").strip()
+        if not re.fullmatch(r"[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}", uid):
+            return None
+        record_gateway_uid(cluster_id, uid)
+        return uid
+
+    async def _live_gateway_record(
+        self, cluster_id: str, namespace: str, name: str
+    ) -> tuple[bool, str | None, bool | None]:
+        """Read the Gateway once: ``(exists, uid, lens_managed)``.
+
+        An unreadable get is reported as ``(True, None, None)`` so callers fail
+        closed instead of applying a manifest over a Gateway they cannot inspect.
+        """
+        try:
+            result = await self._kubectl(
+                cluster_id,
+                [
+                    "get",
+                    "gateway",
+                    name,
+                    "-n",
+                    namespace,
+                    "--ignore-not-found=true",
+                    "-o",
+                    "json",
+                ],
+                timeout=20,
+            )
+        except (FileNotFoundError, TimeoutError, OSError):
+            return True, None, None
+        if result.returncode != 0:
+            if _is_unauthenticated_error(result):
+                raise GatewayUnauthenticatedError(_sanitized_kubectl_error(result, "kubectl authentication error"))
+            return True, None, None
+        if not (result.stdout or "").strip():
+            return False, None, None
+        try:
+            payload = json.loads(result.stdout or "{}")
+        except (TypeError, ValueError):
+            return True, None, None
+        metadata = payload.get("metadata") if isinstance(payload, dict) else None
+        if not isinstance(metadata, dict):
+            return True, None, None
+        uid = str(metadata.get("uid") or "").strip() or None
+        if uid and re.fullmatch(r"[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}", uid):
+            record_gateway_uid(cluster_id, uid)
+        else:
+            uid = None
+        managed = (metadata.get("labels") or {}).get(MANAGED_LABEL) == MANAGED_VALUE
+        return True, uid, managed
+
     async def _gateway_state(
         self,
         cluster_id: str,
@@ -1723,14 +1803,14 @@ class GatewayOpsService:
             return None
         return candidate
 
-    async def _admin_record_proves_gateway_crds(self, cluster_id: str) -> bool:
-        """Cluster-wide administrator evidence that the Gateway CRD bundle is installed."""
+    async def _read_admin_record_data(self, cluster_id: str) -> Mapping[str, Any] | None:
+        """The shared administrator verification record's data, when readable."""
         from llm_d_lens.cluster.component_detection import ADMIN_VERIFICATION_CONFIGMAP  # noqa: PLC0415
 
         try:
             namespace = gateway_namespace_for(cluster_id)
         except ValueError:
-            return False
+            return None
         try:
             result = await self._kubectl(
                 cluster_id,
@@ -1738,15 +1818,56 @@ class GatewayOpsService:
                 timeout=15,
             )
         except (FileNotFoundError, TimeoutError, OSError):
-            return False
+            return None
         if result.returncode != 0:
-            return False
+            return None
         try:
             payload = json.loads(result.stdout or "{}")
         except (TypeError, ValueError):
-            return False
+            return None
         data = payload.get("data") if isinstance(payload, Mapping) else None
-        if not isinstance(data, Mapping):
+        return data if isinstance(data, Mapping) else None
+
+    def _record_proves_gateway_authz(
+        self,
+        data: Mapping[str, Any],
+        cluster_id: str,
+        gateway_uid: str | None = None,
+    ) -> bool:
+        """Whether this cluster's administrator record verified the authz policy."""
+        from llm_d_lens.cluster.component_detection import (  # noqa: PLC0415
+            read_marker_components,
+            read_record_operation_states,
+        )
+
+        entry = read_marker_components(data).get("gateway.authz")
+        if isinstance(entry, Mapping):
+            state = str(entry.get("state") or "").strip()
+            entry_cluster = str(entry.get("clusterId") or "").strip()
+            entry_gateway = str(entry.get("gatewayUid") or "").strip()
+            same_gateway = bool(gateway_uid and entry_gateway and entry_gateway == gateway_uid)
+            if (entry_cluster == cluster_id or same_gateway) and state in {
+                "running",
+                "skipped-existing",
+                "installed",
+            }:
+                return True
+        operation_states = read_record_operation_states(
+            data,
+            cluster_id=cluster_id,
+            gateway_uid=gateway_uid,
+        )
+        return operation_states.get("gateway.authz") in {
+            "done",
+            "skipped-existing",
+            "running",
+            "installed",
+        }
+
+    async def _admin_record_proves_gateway_crds(self, cluster_id: str) -> bool:
+        """Cluster-wide administrator evidence that the Gateway CRD bundle is installed."""
+        data = await self._read_admin_record_data(cluster_id)
+        if data is None:
             return False
         state = str(data.get("component.gateway.crds.state") or "").strip()
         return state in {"running", "skipped-existing", "installed"}
@@ -2913,19 +3034,43 @@ class GatewayOpsService:
                 service_type=st,
                 service_port=service_port,
                 tolerations=cluster_static_tolerations or None,
-                authz_host=authz_host,
-                authz_port=authz_port,
-                authz_cluster_id=cluster_id,
+                authz_host=None,
+                authz_port=None,
+                authz_cluster_id=None,
                 authz_tls_insecure=authz_tls_insecure,
             )
             return await self._kubectl(cluster_id, ["apply", "-f", "-"], input=manifest, timeout=120)
 
         await self._log(on_log, f"Applying shared Gateway ({provider}) in {namespace}...")
-        try:
-            applied = await apply_gateway(service_type)
-        except (FileNotFoundError, TimeoutError, OSError) as error:
-            return self._finish(operation, ok=False, message=f"kubectl unavailable: {error}")
-        if applied.returncode != 0:
+        gateway_exists, existing_gateway_uid, gateway_managed = await self._live_gateway_record(
+            cluster_id, namespace, name
+        )
+        if gateway_exists and gateway_managed is None and _should_handoff_on_forbidden(cluster_id, caps):
+            # The Gateway may exist but its ownership is unreadable. Never apply
+            # over it; hand the repair to an administrator instead.
+            self._invalidate_capability_cache(cluster_id)
+            return await self._finish_remediation_handoff(
+                operation,
+                cluster_id,
+                mode="gateway_repair",
+                message="Orchestration administrator gateway repair required",
+                provider=provider,
+                actor=actor,
+            )
+        foreign_gateway = gateway_exists and gateway_managed is not True
+        applied = None
+        if not foreign_gateway:
+            try:
+                applied = await apply_gateway(service_type)
+            except (FileNotFoundError, TimeoutError, OSError) as error:
+                return self._finish(operation, ok=False, message=f"kubectl unavailable: {error}")
+        else:
+            await self._log(
+                on_log,
+                f"Shared Gateway {namespace}/{name} is not proven Lens-owned; leaving it untouched and "
+                "applying only Lens-owned resources.",
+            )
+        if applied is not None and applied.returncode != 0:
             if _should_handoff_on_forbidden(cluster_id, caps) and _is_forbidden_error(applied):
                 self._invalidate_capability_cache(cluster_id)
                 return await self._finish_remediation_handoff(
@@ -2937,6 +3082,44 @@ class GatewayOpsService:
                     actor=actor,
                 )
             return self._finish(operation, ok=False, message=(applied.stderr or "apply failed").strip())
+        if authz_host and provider != "gke":
+            gateway_uid = existing_gateway_uid or await self._live_gateway_uid(cluster_id, namespace, name)
+            if not gateway_uid:
+                return self._finish(
+                    operation,
+                    ok=False,
+                    message=f"shared Gateway {namespace}/{name} has no readable UID; retry once it exists",
+                )
+            authz_documents = render_gateway_ext_auth(
+                provider=provider,
+                namespace=namespace,
+                gateway_name=name,
+                authz_host=authz_host,
+                authz_port=authz_port,
+                authz_gateway_uid=gateway_uid,
+                authz_tls_insecure=authz_tls_insecure,
+            )
+            authz_yaml = yaml_dumps_all(authz_documents, sort_keys=False)
+            try:
+                authz_applied = await self._kubectl(cluster_id, ["apply", "-f", "-"], input=authz_yaml, timeout=120)
+            except (FileNotFoundError, TimeoutError, OSError) as error:
+                return self._finish(operation, ok=False, message=f"kubectl unavailable: {error}")
+            if authz_applied.returncode != 0:
+                if _should_handoff_on_forbidden(cluster_id, caps) and _is_forbidden_error(authz_applied):
+                    self._invalidate_capability_cache(cluster_id)
+                    return await self._finish_remediation_handoff(
+                        operation,
+                        cluster_id,
+                        mode="gateway_repair",
+                        message="Orchestration administrator gateway repair required",
+                        provider=provider,
+                        actor=actor,
+                    )
+                return self._finish(
+                    operation,
+                    ok=False,
+                    message=(authz_applied.stderr or "ext_authz apply failed").strip(),
+                )
         if provider == "istio" and not authz_host:
             # Do not leave a stale DestinationRule behind when ext_authz is disabled.
             with suppress(Exception):
@@ -2947,7 +3130,8 @@ class GatewayOpsService:
                 )
         programmed = await self._wait_gateway_programmed(cluster_id, namespace, name, on_log=on_log)
         if (
-            not programmed
+            not foreign_gateway
+            and not programmed
             and service_type is None
             and await self._gateway_address_unassigned(cluster_id, namespace, name)
         ):
@@ -4360,6 +4544,12 @@ class GatewayOpsService:
         """Render a self-contained, idempotent pure bash+kubectl+helm Orchestration administrator script."""
         cluster_label = _sanitize_k8s_label_value(cluster_id)
         desired_hash16 = desired_hash[:16]
+        authz_docs = [
+            dict(doc)
+            for doc in apply_docs
+            if str(((doc.get("metadata") or {}).get("annotations") or {}).get(AUTHZ_DOC_ANNOTATION) or "") == "true"
+        ]
+        manifest_docs = [doc for doc in apply_docs if doc not in authz_docs]
         lines: list[str] = [
             "#!/usr/bin/env bash",
             "set -euo pipefail",
@@ -4746,9 +4936,9 @@ class GatewayOpsService:
             lines.extend(rbac_lines)
 
         # 2. Apply Gateway / Route / ConfigMap / ReferenceGrant / InferenceModelRewrite manifests
-        if apply_docs:
+        if manifest_docs:
             rendered_yaml = _validate_multiline_yaml(
-                yaml_dumps_all(apply_docs, sort_keys=False, default_flow_style=False),
+                yaml_dumps_all(manifest_docs, sort_keys=False, default_flow_style=False),
                 "manifestYaml",
             )
             delim = _heredoc_delimiter(rendered_yaml, "LENS_MS_YAML")
@@ -4757,6 +4947,28 @@ class GatewayOpsService:
             lines.append(delim)
             lines.append("append_done 'apply-manifests'")
             lines.append("")
+
+        if authz_docs:
+            authz_yaml = _validate_multiline_yaml(
+                yaml_dumps_all(authz_docs, sort_keys=False, default_flow_style=False),
+                "authzManifestYaml",
+            )
+            delim = _heredoc_delimiter(authz_yaml, "LENS_MS_AUTHZ")
+            lines.extend(
+                [
+                    'GATEWAY_UID="$(kubectl get gateway "$GATEWAY_NAME" -n "$GATEWAY_NAMESPACE" '
+                    "-o jsonpath='{.metadata.uid}' 2>/dev/null || true)\"",
+                    'if [[ -z "$GATEWAY_UID" ]]; then',
+                    '  echo "error: shared Gateway $GATEWAY_NAMESPACE/$GATEWAY_NAME has no UID" >&2',
+                    "  exit 1",
+                    "fi",
+                    f"sed \"s/__LENS_GATEWAY_UID__/$GATEWAY_UID/g\" <<'{delim}' | kubectl apply -f -",
+                    *authz_yaml.rstrip("\n").splitlines(),
+                    delim,
+                    "append_done 'apply-authz'",
+                    "",
+                ]
+            )
 
         # 3. IPP install / config update (zero --set flags)
         if ipp_release is not None:
@@ -4827,6 +5039,50 @@ class GatewayOpsService:
             lines.append("append_done 'install-ipp'")
             lines.append("")
 
+        if authz_docs:
+            from llm_d_lens.cluster.component_detection import ADMIN_VERIFICATION_CONFIGMAP  # noqa: PLC0415
+
+            record_name = shlex.quote(ADMIN_VERIFICATION_CONFIGMAP)
+            record_patch = json.dumps(
+                {
+                    "data": {
+                        "clusterId": cluster_id,
+                        "status": "complete",
+                        "component.gateway.authz.key": "gateway.authz",
+                        "component.gateway.authz.state": "installed",
+                        "component.gateway.authz.clusterId": cluster_id,
+                        "component.gateway.authz.gatewayUid": "__LENS_GATEWAY_UID__",
+                        "component.gateway.authz.namespace": gw_ns,
+                        "op.gateway.authz.state": "done",
+                        "op.gateway.authz.clusterId": cluster_id,
+                        "op.gateway.authz.gatewayUid": "__LENS_GATEWAY_UID__",
+                    }
+                },
+                separators=(",", ":"),
+            )
+            lines.extend(
+                [
+                    f"LENS_RECORD_PATCH={shlex.quote(record_patch)}",
+                    'LENS_RECORD_PATCH="${LENS_RECORD_PATCH//__LENS_GATEWAY_UID__/$GATEWAY_UID}"',
+                    f'if kubectl get configmap {record_name} -n "$GATEWAY_NAMESPACE" >/dev/null 2>&1; then',
+                    f'  kubectl patch configmap {record_name} -n "$GATEWAY_NAMESPACE" '
+                    '--type merge -p "$LENS_RECORD_PATCH" >/dev/null',
+                    "else",
+                    f'  kubectl create configmap {record_name} -n "$GATEWAY_NAMESPACE" \\',
+                    '    --from-literal=clusterId="$CLUSTER_ID" \\',
+                    "    --from-literal=status=complete \\",
+                    "    --from-literal=component.gateway.authz.key=gateway.authz \\",
+                    "    --from-literal=component.gateway.authz.state=installed \\",
+                    '    --from-literal=component.gateway.authz.clusterId="$CLUSTER_ID" \\',
+                    '    --from-literal=component.gateway.authz.gatewayUid="$GATEWAY_UID" \\',
+                    '    --from-literal=component.gateway.authz.namespace="$GATEWAY_NAMESPACE" \\',
+                    "    --from-literal=op.gateway.authz.state=done \\",
+                    '    --from-literal=op.gateway.authz.clusterId="$CLUSTER_ID" \\',
+                    '    --from-literal=op.gateway.authz.gatewayUid="$GATEWAY_UID" >/dev/null',
+                    "fi",
+                    "",
+                ]
+            )
         lines.append("discover_gateway_endpoint || true")
         lines.append("write_marker complete")
         lines.append("prune_old_markers || true")
@@ -4840,14 +5096,14 @@ class GatewayOpsService:
         *,
         caps: ClusterGatewayCapabilities,
         warnings: list[str],
+        provider: str = DEFAULT_PROVIDER,
     ) -> list[str]:
-        """Additive Role/RoleBinding update so the edit identity can publish routes.
+        """Additive Role/RoleBinding update for route writes and authz policy reads.
 
-        Only emitted when the identity lacks route writes. ``kubectl auth
-        reconcile`` adds missing rules without dropping permissions the
-        cluster's Lens-namespace Role already carries.
+        ``kubectl auth reconcile`` adds missing rules without dropping permissions
+        the cluster's Lens-namespace Role already carries.
         """
-        if caps.can_reconcile_routes or not namespace:
+        if (caps.can_reconcile_routes and caps.can_read_authz_policy) or not namespace:
             return []
         from llm_d_lens.cluster.capabilities import CheckRule  # noqa: PLC0415
         from llm_d_lens.cluster.evaluator import (  # noqa: PLC0415
@@ -4857,17 +5113,32 @@ class GatewayOpsService:
             namespace_operator_role_manifest,
         )
 
-        checks = tuple(
-            CheckRule(
-                verb=verb,
-                api_group=api_group,
-                resource=resource,
-                scope="namespace",
-                subresource=subresource or None,
-                namespace=namespace,
+        checks: list[CheckRule] = []
+        if not caps.can_reconcile_routes:
+            checks.extend(
+                CheckRule(
+                    verb=verb,
+                    api_group=api_group,
+                    resource=resource,
+                    scope="namespace",
+                    subresource=subresource or None,
+                    namespace=namespace,
+                )
+                for verb, api_group, resource, subresource, _ns in gateway_route_ssar_checks(namespace)
             )
-            for verb, api_group, resource, subresource, _ns in gateway_route_ssar_checks(namespace)
-        )
+        authz_target = _AUTHZ_POLICY_RESOURCES.get(provider)
+        if authz_target is not None and not caps.can_read_authz_policy:
+            authz_group, authz_resource = authz_target
+            checks.extend(
+                CheckRule(
+                    verb=verb,
+                    api_group=authz_group,
+                    resource=authz_resource,
+                    scope="namespace",
+                    namespace=namespace,
+                )
+                for verb in ("get", "list")
+            )
         role_manifest = namespace_operator_role_manifest(
             namespace,
             checks,
@@ -4979,18 +5250,43 @@ class GatewayOpsService:
             if service_type is None and service_port:
                 service_type = "NodePort"
             resolved_service_type = service_type
-            gw_yaml = render_inference_gateway(
-                namespace=gw_ns,
-                gateway_name=gw_name,
-                provider=gw_provider,
-                service_type=service_type,
-                service_port=int(service_port) if service_port is not None else None,
-                tolerations=BASELINE_CONTROL_PLANE_TOLERATIONS if service_type else None,
-                authz_host=authz_host,
-                authz_port=authz_port,
-                authz_cluster_id=safe_cluster_id,
-                authz_tls_insecure=authz_tls_insecure_enabled(),
-            )
+            live_gateway_uid = await self._live_gateway_uid(safe_cluster_id, gw_ns, gw_name)
+            if live_gateway_uid:
+                # A Gateway already exists (Lens- or administrator-owned). Never
+                # reapply the Namespace/GatewayClass/Gateway over it; repair only
+                # the authz resources that target it.
+                warnings.append(
+                    f"Shared Gateway {gw_ns}/{gw_name} already exists; the repair script leaves it untouched "
+                    "and only applies ext_authz resources."
+                )
+                gw_yaml = yaml_dumps_all(
+                    render_gateway_ext_auth(
+                        provider=gw_provider,
+                        namespace=gw_ns,
+                        gateway_name=gw_name,
+                        authz_host=authz_host,
+                        authz_port=authz_port,
+                        authz_gateway_uid="__LENS_GATEWAY_UID__",
+                        authz_tls_insecure=authz_tls_insecure_enabled(),
+                    )
+                    if authz_host and authz_port is not None
+                    else [],
+                    sort_keys=False,
+                )
+            else:
+                gw_yaml = render_inference_gateway(
+                    namespace=gw_ns,
+                    gateway_name=gw_name,
+                    provider=gw_provider,
+                    service_type=service_type,
+                    service_port=int(service_port) if service_port is not None else None,
+                    tolerations=BASELINE_CONTROL_PLANE_TOLERATIONS if service_type else None,
+                    authz_host=authz_host,
+                    authz_port=authz_port,
+                    authz_cluster_id=safe_cluster_id,
+                    authz_gateway_uid="__LENS_GATEWAY_UID__" if authz_host else None,
+                    authz_tls_insecure=authz_tls_insecure_enabled(),
+                )
             for doc in yaml.safe_load_all(gw_yaml):
                 if not isinstance(doc, dict):
                     continue
@@ -5404,6 +5700,7 @@ class GatewayOpsService:
                 gw_ns,
                 caps=effective_caps,
                 warnings=warnings,
+                provider=gw_provider,
             )
             if include_route_rbac and mode in ("routes", "gateway_repair", "all")
             else []
@@ -5891,6 +6188,16 @@ class GatewayOpsService:
                 active_mode_raw if active_mode_raw in ("routes", "gateway_repair", "ipp_config", "all") else "routes"
             )
             effective_mode: GatewayRemediationMode = mode if mode is not None else active_mode
+            authz_state: Literal["matches", "stale", "unknown"] = "matches"
+            if effective_mode in ("routes", "gateway_repair", "all"):
+                authz_state = await self._gateway_authz_state_for_cluster(
+                    cluster_id,
+                    cluster,
+                    namespace=gateway_namespace_for(cluster_id, getattr(cluster, "gateway_namespace", None)),
+                    gateway_name=getattr(cluster, "gateway_name", None) or DEFAULT_GATEWAY_NAME,
+                    provider=getattr(cluster, "gateway_provider", None) or DEFAULT_PROVIDER,
+                    caps=caps,
+                )
             if (
                 effective_mode in ("routes", "gateway_repair", "all")
                 and caps.probe_conclusive
@@ -6228,6 +6535,9 @@ class GatewayOpsService:
                     or (caps.can_read_gateway_namespace and k8s_routes_ok and bool(desired_route_names or delete_items))
                 ) and not has_blocking_http
 
+            authz_blocked = effective_mode in ("routes", "gateway_repair", "all") and authz_state != "matches"
+            if authz_blocked:
+                verified = False
             reconcile_status: GatewayReconcileStatus = "synced" if verified else "admin_handoff_required"
             if verified:
                 remaining_snapshots = self._extract_mode_snapshots(state_dict)
@@ -6363,7 +6673,12 @@ class GatewayOpsService:
                 else:
                     msg = "Gateway handoff verified and synced."
             else:
-                if has_blocking_http:
+                if authz_blocked:
+                    msg = (
+                        f"Gateway ext_authz is {authz_state}; run the Orchestration administrator "
+                        "gateway repair script and re-check."
+                    )
+                elif has_blocking_http:
                     msg = "Gateway route probe reported pending (404) routes."
                 elif marker_status in ("missing", "partial", "stale", "forbidden"):
                     msg = (
@@ -6698,7 +7013,7 @@ class GatewayOpsService:
             )
             return payload
 
-    async def _gateway_authz_stale_for_cluster(
+    async def _gateway_authz_state_for_cluster(
         self,
         cluster_id: str,
         cluster: Any,
@@ -6706,40 +7021,58 @@ class GatewayOpsService:
         namespace: str,
         gateway_name: str,
         provider: str,
-    ) -> bool:
-        """Whether a readable ext_authz policy targets a different Lens cluster.
+        caps: ClusterGatewayCapabilities | None = None,
+    ) -> Literal["matches", "stale", "unknown"]:
+        """Whether the ext_authz policy targets this cluster, is stale, or is unknown.
 
         A reused Lens namespace may still carry an earlier cluster record's
-        EnvoyFilter/SecurityPolicy. Publishing routes would make every request
-        fail with "no model service" because the authz path selects the other
-        record, so reconcile must surface gateway repair instead.
+        EnvoyFilter/SecurityPolicy. Unreadable policies are allowed only when this
+        cluster's administrator record proves the authz policy was verified.
         """
         if provider == "gke":
-            return False
+            return "matches"
         authz_host, _ = resolve_authz_endpoint(getattr(cluster, "gateway_authz_host", None))
         if not authz_host:
-            return False
+            return "matches"
         target = _AUTHZ_POLICY_RESOURCES.get(provider)
         if target is None:
-            return False
-        group, resource = target
-        policy_name = f"{gateway_name}-authz"
-        try:
-            result = await self._kubectl(
-                cluster_id,
-                ["get", f"{resource}.{group}", policy_name, "-n", namespace, "-o", "json"],
-                timeout=20,
-            )
-        except (FileNotFoundError, TimeoutError, OSError):
-            return False
-        if getattr(result, "returncode", 1) != 0:
-            return False
-        try:
-            document = json.loads(getattr(result, "stdout", "") or "{}")
-        except (TypeError, ValueError):
-            return False
-        payload = document if isinstance(document, Mapping) else {}
-        return not authz_policy_matches_cluster(payload, provider, cluster_id)
+            return "matches"
+        gateway_uid = await self._live_gateway_uid(cluster_id, namespace, gateway_name)
+        if gateway_uid is None:
+            gateway_uid = gateway_uid_for_cluster(cluster_id)
+        if caps is not None and not caps.can_read_authz_policy:
+            state: Literal["matches", "stale", "unknown"] = "unknown"
+        else:
+            group, resource = target
+            policy_name = f"{gateway_name}-authz"
+            try:
+                result = await self._kubectl(
+                    cluster_id,
+                    ["get", f"{resource}.{group}", policy_name, "-n", namespace, "-o", "json"],
+                    timeout=20,
+                )
+            except (FileNotFoundError, TimeoutError, OSError):
+                result = None
+            if result is None:
+                state = "unknown"
+            elif result.returncode == 0:
+                try:
+                    document = json.loads(getattr(result, "stdout", "") or "{}")
+                except (TypeError, ValueError):
+                    return "unknown"
+                payload = document if isinstance(document, Mapping) else {}
+                return (
+                    "matches" if authz_policy_matches_cluster(payload, provider, cluster_id, gateway_uid) else "stale"
+                )
+            elif _is_missing_crd_or_kind_error(result):
+                return "stale"
+            else:
+                state = "unknown"
+        if state == "unknown":
+            record = await self._read_admin_record_data(cluster_id)
+            if record is not None and self._record_proves_gateway_authz(record, cluster_id, gateway_uid):
+                return "matches"
+        return state
 
     async def reconcile_cluster_gateway(
         self, cluster_id: str, *, actor: str | None = None, on_log: OnLog | None = None
@@ -6776,6 +7109,7 @@ class GatewayOpsService:
             )
 
         synced_member_ns: set[str] = set()
+        authz_state: Literal["matches", "stale", "unknown"] = "matches"
 
         async def _handoff_locked(reason_message: str, *, mode: GatewayRemediationMode = "routes") -> GatewayOperation:
             _, saved_state = self._load_handoff_locked(cluster_id)
@@ -6830,22 +7164,27 @@ class GatewayOpsService:
                     "accessMode": refreshed_caps.access_mode,
                     "handoff": payload.api_payload(),
                     "desiredHash": payload.desired_hash,
+                    "handoffRequired": True,
+                    "mode": mode,
+                    "authzState": authz_state,
                 },
             )
 
-        authz_stale = await self._gateway_authz_stale_for_cluster(
+        authz_state = await self._gateway_authz_state_for_cluster(
             cluster_id,
             cluster,
             namespace=namespace,
             gateway_name=name,
             provider=provider,
+            caps=caps,
         )
-        if authz_stale and not (caps.can_manage_gateway_infra and caps.can_reconcile_routes):
+        if authz_state in ("stale", "unknown") and not (caps.can_manage_gateway_infra and caps.can_reconcile_routes):
             # Only an administrator can re-render the provider policy; never
-            # publish routes that route every request to another cluster's authz.
+            # publish routes that route every request to a missing/another
+            # cluster record's authz.
             return await _handoff_locked(
                 "Orchestration administrator gateway repair required: "
-                "Gateway ext_authz targets another Lens cluster record",
+                "Gateway ext_authz does not match this Lens cluster record",
                 mode="gateway_repair",
             )
 
@@ -6882,11 +7221,16 @@ class GatewayOpsService:
                 on_log=on_log,
             )
             if self.handoff_from_operation(install) is not None:
+                install_handoff = self.handoff_from_operation(install) or {}
+                install_detail = dict(install.detail_json or {})
+                install_detail.setdefault("handoffRequired", True)
+                install_detail.setdefault("mode", install_handoff.get("mode") or "gateway_repair")
+                install_detail.setdefault("authzState", authz_state)
                 return self._finish(
                     operation,
                     ok=True,
                     message=install.message,
-                    detail=dict(install.detail_json or {}),
+                    detail=install_detail,
                 )
             if install.status != "succeeded":
                 if _should_handoff_on_forbidden(cluster_id, caps) and _is_forbidden_message(install.message):
@@ -7071,6 +7415,20 @@ class GatewayOpsService:
                     f"and {len(documents)} other model route(s) were reconciled"
                 ),
             )
+        authz_state = await self._gateway_authz_state_for_cluster(
+            cluster_id,
+            cluster,
+            namespace=namespace,
+            gateway_name=name,
+            provider=provider,
+            caps=caps,
+        )
+        if authz_state in ("stale", "unknown"):
+            return await _handoff_locked(
+                "Orchestration administrator gateway repair required: "
+                "Gateway ext_authz does not match this Lens cluster record",
+                mode="gateway_repair",
+            )
         _, existing_handoff = self._load_handoff_locked(cluster_id)
         if existing_handoff.get("reconcileStatus") == "admin_handoff_required":
             self._save_handoff_locked(
@@ -7092,6 +7450,9 @@ class GatewayOpsService:
                 "namespace": namespace,
                 "routes": len(documents),
                 "removed": len(stale),
+                "handoffRequired": False,
+                "mode": "routes",
+                "authzState": authz_state,
             },
         )
 
@@ -8305,6 +8666,7 @@ class GatewayOpsService:
         cluster: Any,
         *,
         caps: ClusterGatewayCapabilities,
+        authz_state: Literal["matches", "stale", "unknown"] | None = None,
     ) -> tuple[GatewayReconcileStatus, int, str | None, str | None, GatewayRemediationMode | None]:
         saved_op = self.operations.latest_for_kind("route-handoff", cluster_id=cluster_id)
         saved_state = dict(saved_op.detail_json or {}) if saved_op else {}
@@ -8437,13 +8799,17 @@ class GatewayOpsService:
                         gw_ns,
                         payload.pending_operations,
                     )
-                    if live_manifests and not await self._gateway_authz_stale_for_cluster(
-                        cluster_id,
-                        cluster,
-                        namespace=gw_ns,
-                        gateway_name=getattr(cluster, "gateway_name", None) or DEFAULT_GATEWAY_NAME,
-                        provider=provider,
-                    ):
+                    resolved_authz_state = authz_state
+                    if resolved_authz_state is None:
+                        resolved_authz_state = await self._gateway_authz_state_for_cluster(
+                            cluster_id,
+                            cluster,
+                            namespace=gw_ns,
+                            gateway_name=getattr(cluster, "gateway_name", None) or DEFAULT_GATEWAY_NAME,
+                            provider=provider,
+                            caps=caps,
+                        )
+                    if live_manifests and resolved_authz_state == "matches":
                         promoted = False
                         async with _cluster_gateway_lock(cluster_id):
                             _latest_op, latest_state = self._load_handoff_locked(cluster_id)
@@ -8746,13 +9112,33 @@ class GatewayOpsService:
             name = (getattr(cluster, "gateway_name", None) if cluster else None) or DEFAULT_GATEWAY_NAME
             provider = getattr(cluster, "gateway_provider", None) if cluster else None
             caps = await self.probe_capabilities(target_cluster_id, namespace=namespace)
+            authz_state: Literal["matches", "stale", "unknown"] = "unknown"
+            if not caps.auth_error:
+                authz_state = await self._gateway_authz_state_for_cluster(
+                    target_cluster_id,
+                    cluster,
+                    namespace=namespace,
+                    gateway_name=name,
+                    provider=provider or DEFAULT_PROVIDER,
+                    caps=caps,
+                )
             (
                 reconcile_status,
                 pending_count,
                 desired_hash,
                 handoff_ns,
                 handoff_mode,
-            ) = await self._handoff_summary_for_status(target_cluster_id, cluster, caps=caps)
+            ) = await self._handoff_summary_for_status(
+                target_cluster_id,
+                cluster,
+                caps=caps,
+                authz_state=authz_state,
+            )
+            gateway_repair_required = not caps.auth_error and authz_state in ("stale", "unknown")
+            if gateway_repair_required:
+                reconcile_status = "admin_handoff_required"
+                if handoff_mode not in ("gateway_repair", "all"):
+                    handoff_mode = "gateway_repair"
             last = self.operations.latest_for_kind("reconcile-gateway", cluster_id=target_cluster_id)
             if (
                 caps.access_mode == "non_admin"
@@ -8787,8 +9173,11 @@ class GatewayOpsService:
                         can_manage_gateway_infra=False,
                         can_manage_gateway_config=False,
                         can_reconcile_routes=False,
+                        can_read_authz_policy=caps.can_read_authz_policy,
                         access_mode="non_admin",
                         auth_error=caps.auth_error,
+                        authz_state=authz_state,
+                        gateway_repair_required=gateway_repair_required,
                         reconcile_status=reconcile_status,
                         handoff_mode=handoff_mode,
                         pending_operations_count=pending_count,
@@ -8847,8 +9236,11 @@ class GatewayOpsService:
                             can_manage_gateway_infra=False,
                             can_manage_gateway_config=False,
                             can_reconcile_routes=False,
+                            can_read_authz_policy=caps.can_read_authz_policy,
                             access_mode="non_admin",
                             auth_error=str(error),
+                            authz_state=authz_state,
+                            gateway_repair_required=gateway_repair_required,
                             reconcile_status=reconcile_status,
                             handoff_mode=handoff_mode,
                             pending_operations_count=pending_count,
@@ -9075,8 +9467,11 @@ class GatewayOpsService:
                     can_manage_gateway_infra=caps.can_manage_gateway_infra,
                     can_manage_gateway_config=caps.can_manage_gateway_config,
                     can_reconcile_routes=caps.can_reconcile_routes,
+                    can_read_authz_policy=caps.can_read_authz_policy,
                     access_mode=caps.access_mode,
                     auth_error=None,
+                    authz_state=authz_state,
+                    gateway_repair_required=gateway_repair_required,
                     reconcile_status=reconcile_status,
                     handoff_mode=handoff_mode,
                     pending_operations_count=pending_count,
@@ -9189,6 +9584,44 @@ class GatewayOpsService:
                 return url, True
         return candidates[0], False
 
+    async def traffic_blocker(self, cluster_id: str) -> dict[str, Any] | None:
+        """Why gateway traffic must not start, plus the administrator repair handoff.
+
+        Returns ``None`` only when the Gateway routes are ready and the ext_authz
+        policy is proven current for this cluster.
+        """
+        status = await self.status(cluster_id=cluster_id)
+        for cluster in status.clusters:
+            if cluster.cluster_id != cluster_id:
+                continue
+            if cluster.auth_error:
+                return {
+                    "code": "gateway_auth_error",
+                    "reason": f"Gateway authentication failed: {cluster.auth_error}",
+                    "handoff": None,
+                }
+            if cluster.gateway_repair_required or cluster.authz_state in ("stale", "unknown"):
+                try:
+                    handoff = await self.get_remediation(cluster_id, mode="gateway_repair")
+                except Exception:  # noqa: BLE001 - the blocker still carries the reason
+                    handoff = None
+                return {
+                    "code": "authz_repair_required",
+                    "reason": (
+                        "Gateway ext_authz does not match this Lens cluster record; "
+                        "run the administrator gateway repair script."
+                    ),
+                    "handoff": handoff,
+                }
+            if not cluster.gateway_ready:
+                return {"code": "gateway_not_ready", "reason": "Gateway is not ready for traffic", "handoff": None}
+            return None
+        return {
+            "code": "gateway_status_unavailable",
+            "reason": "Gateway status is unavailable for this cluster",
+            "handoff": None,
+        }
+
     async def cluster_gateway_base_url(self, cluster_id: str | None) -> str | None:
         """One cluster's shared-Gateway base URL (``.../v1``), or ``None``.
 
@@ -9210,7 +9643,11 @@ class GatewayOpsService:
         for cluster in status.clusters:
             if cluster.cluster_id != cluster_id:
                 continue
-            if not cluster.gateway_ready:
+            if (
+                not cluster.gateway_ready
+                or getattr(cluster, "gateway_repair_required", False)
+                or getattr(cluster, "authz_state", None) in ("stale", "unknown")
+            ):
                 return None
             url = gateway_base_url(cluster, local_public_ip(), global_url) or None
             if url:

@@ -55,6 +55,8 @@ INFERENCE_MODEL_REWRITE_API = "llm-d.ai/v1alpha2"
 #: resource belongs to, so the chosen implementation is visible on the cluster.
 GATEWAY_PROVIDER_LABEL = "lens.ai/gateway-provider"
 IPP_MANAGED_LABEL = "inference.llm-d.ai/ipp-managed"
+#: Marks the provider ext_authz policy/Service documents in a handoff manifest set.
+AUTHZ_DOC_ANNOTATION = "lens.llm-d.ai/authz"
 #: Content hash of a rendered route/model document. Lens writes it so live
 #: verification can prove the object matches the current desired manifest.
 CONTENT_HASH_ANNOTATION = "lens.llm-d.ai/content-hash"
@@ -120,23 +122,42 @@ def authz_tls_insecure_enabled() -> bool:
 
 
 def authz_path(cluster_id: str | None) -> str:
-    """Authz path carrying the Gateway's cluster id.
-
-    The same public model name can be served from several clusters, so Lens must
-    resolve the model within the cluster the request arrived at; the ext_authz
-    path is the one hook every provider forwards intact.
-    """
+    """Legacy authz path carrying the Lens cluster record id."""
     return f"{AUTHZ_PATH}/cluster/{cluster_id}" if cluster_id else AUTHZ_PATH
 
 
-def authz_path_cluster_id(path: str | None) -> str | None:
-    """Cluster id embedded in one ext_authz authorize path, if any."""
+def authz_gateway_path(gateway_uid: str | None) -> str:
+    """Authz path carrying the live Gateway object UID."""
+    return f"{AUTHZ_PATH}/gateway/{gateway_uid}" if gateway_uid else AUTHZ_PATH
+
+
+def _clean_authz_path(path: str | None) -> str | None:
     if not isinstance(path, str):
         return None
     cleaned = path.strip()
     # Agentgateway ``path`` is a CEL expression; Lens pins it as a string literal.
     if len(cleaned) >= 2 and cleaned[0] == cleaned[-1] and cleaned[0] in {'"', "'"}:
         cleaned = cleaned[1:-1]
+    return cleaned
+
+
+def authz_path_gateway_uid(path: str | None) -> str | None:
+    """Live Gateway UID embedded in one ext_authz authorize path, if any."""
+    cleaned = _clean_authz_path(path)
+    if cleaned is None:
+        return None
+    prefix = f"{AUTHZ_PATH}/gateway/"
+    if not cleaned.startswith(prefix):
+        return None
+    identifier = cleaned[len(prefix) :].strip("/")
+    return identifier.split("/", 1)[0] or None
+
+
+def authz_path_cluster_id(path: str | None) -> str | None:
+    """Cluster id embedded in one legacy ext_authz authorize path, if any."""
+    cleaned = _clean_authz_path(path)
+    if cleaned is None:
+        return None
     prefix = f"{AUTHZ_PATH}/cluster/"
     if not cleaned.startswith(prefix):
         return None
@@ -144,10 +165,23 @@ def authz_path_cluster_id(path: str | None) -> str | None:
     return identifier.split("/", 1)[0] or None
 
 
-def authz_policy_matches_cluster(policy: Mapping[str, Any], provider: str, cluster_id: str) -> bool:
-    """Whether every readable authorize path targets ``cluster_id``."""
+def authz_policy_matches_cluster(
+    policy: Mapping[str, Any],
+    provider: str,
+    cluster_id: str,
+    gateway_uid: str | None = None,
+) -> bool:
+    """Whether every readable authorize path targets this cluster or live Gateway."""
     paths = authz_policy_paths(provider, policy)
-    return bool(paths) and all(authz_path_cluster_id(path) == cluster_id for path in paths)
+    if not paths:
+        return False
+    for path in paths:
+        if gateway_uid and authz_path_gateway_uid(path) == gateway_uid:
+            continue
+        if authz_path_cluster_id(path) == cluster_id:
+            continue
+        return False
+    return True
 
 
 def authz_policy_paths(provider: str, document: Mapping[str, Any]) -> tuple[str, ...]:
@@ -430,6 +464,7 @@ def render_inference_gateway(
     authz_host: str | None = None,
     authz_port: int | None = None,
     authz_cluster_id: str | None = None,
+    authz_gateway_uid: str | None = None,
     authz_tls_insecure: bool = False,
 ) -> str:
     """Render the cluster-level shared Gateway (GatewayClass + Gateway).
@@ -565,6 +600,7 @@ def render_inference_gateway(
                 authz_host=authz_host,
                 authz_port=authz_port,
                 authz_cluster_id=authz_cluster_id,
+                authz_gateway_uid=authz_gateway_uid,
                 authz_tls_insecure=authz_tls_insecure,
             )
         )
@@ -579,6 +615,7 @@ def render_gateway_ext_auth(
     authz_host: str,
     authz_port: int,
     authz_cluster_id: str | None = None,
+    authz_gateway_uid: str | None = None,
     authz_tls_insecure: bool = False,
 ) -> list[dict]:
     """Render ext_authz resources that inject Lens' identity headers upstream.
@@ -599,7 +636,7 @@ def render_gateway_ext_auth(
         return []
     labels = {MANAGED_LABEL: MANAGED_VALUE, GATEWAY_PROVIDER_LABEL: provider}
     target = [{"group": GATEWAY_API_GROUP, "kind": "Gateway", "name": gateway_name}]
-    authz_route = authz_path(authz_cluster_id)
+    authz_route = authz_gateway_path(authz_gateway_uid) if authz_gateway_uid else authz_path(authz_cluster_id)
     documents: list[dict] = [
         {
             "apiVersion": "v1",
@@ -760,6 +797,10 @@ def render_gateway_ext_auth(
                 },
             }
         )
+    for document in documents:
+        metadata = document.setdefault("metadata", {})
+        annotations = metadata.setdefault("annotations", {})
+        annotations[AUTHZ_DOC_ANNOTATION] = "true"
     return documents
 
 

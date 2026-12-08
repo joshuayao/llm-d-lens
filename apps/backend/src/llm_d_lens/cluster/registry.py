@@ -50,6 +50,7 @@ if TYPE_CHECKING:
     from llm_d_lens.db.dao.cluster import ClusterDao
 
 _GATEWAY_LOCKS: dict[str, asyncio.Lock] = {}
+_GATEWAY_UID_INDEX: dict[str, set[str]] | None = None
 logger = logging.getLogger(__name__)
 
 _DRAFT_HF_TOKEN_DIRNAME = "draft_hf_tokens"  # noqa: S105 - directory name, not a secret
@@ -608,6 +609,93 @@ def get_cluster(cluster_id: str) -> Cluster | None:
     return _dao().get(cluster_id)
 
 
+def invalidate_gateway_uid_index() -> None:
+    """Drop the in-memory live-Gateway UID index; it rebuilds on next use."""
+    global _GATEWAY_UID_INDEX
+    _GATEWAY_UID_INDEX = None
+
+
+def _gateway_uid_index() -> dict[str, set[str]]:
+    global _GATEWAY_UID_INDEX
+    if _GATEWAY_UID_INDEX is None:
+        index: dict[str, set[str]] = {}
+        # Only finalized records own a live Gateway. A wizard draft is
+        # disposable; indexing it would let an abandoned draft block a real
+        # record or make /authorize resolve to two records.
+        for cluster in _dao().list(include_drafts=False):
+            data = _dao().get_component_detections(cluster.id) or {}
+            uid = str(data.get("gatewayUid") or "").strip()
+            if uid:
+                index.setdefault(uid, set()).add(cluster.id)
+        _GATEWAY_UID_INDEX = index
+    return _GATEWAY_UID_INDEX
+
+
+def gateway_uid_for_cluster(cluster_id: str) -> str | None:
+    """The live shared-Gateway UID last read for ``cluster_id``."""
+    data = _dao().get_component_detections(cluster_id) or {}
+    uid = str(data.get("gatewayUid") or "").strip()
+    if uid:
+        cluster = _dao().get(cluster_id)
+        if cluster is not None and not cluster.draft:
+            _gateway_uid_index().setdefault(uid, set()).add(cluster_id)
+    return uid or None
+
+
+def cluster_ids_for_gateway_uid(gateway_uid: str) -> tuple[str, ...]:
+    """Cluster records that recorded ``gateway_uid`` (empty when unknown)."""
+    uid = str(gateway_uid or "").strip()
+    if not uid:
+        return ()
+    return tuple(sorted(_gateway_uid_index().get(uid, set())))
+
+
+def record_gateway_uid(cluster_id: str, gateway_uid: str | None) -> None:
+    """Persist and index the live shared-Gateway UID for one cluster record.
+
+    A Gateway UID is 1:1 with a live cluster record. Registering the same UID
+    for another record is rejected, mirroring the shared Lens namespace guard.
+    """
+    uid = str(gateway_uid or "").strip()
+    if not uid:
+        return
+    cluster = _dao().get(cluster_id)
+    is_draft = bool(getattr(cluster, "draft", False))
+    index = _gateway_uid_index()
+    if is_draft:
+        # Persist on the draft so finalizing can index it, but never let a
+        # scratch wizard own the live Gateway or block a finalized record.
+        current = _dao().get_component_detections(cluster_id) or {}
+        previous = str(current.get("gatewayUid") or "").strip()
+        if previous != uid:
+            _dao().mutate_component_detections(
+                cluster_id,
+                lambda stored: {**stored, "gatewayUid": uid},
+            )
+        index.get(previous, set()).discard(cluster_id)
+        index.get(uid, set()).discard(cluster_id)
+        return
+    owners = index.get(uid, set()) - {cluster_id}
+    if owners:
+        other = sorted(owners)[0]
+        raise ClusterOverviewError(
+            f"Gateway UID '{uid}' is already registered to cluster '{other}'.",
+            status_code=409,
+            code="gateway_uid_already_owned",
+            title="Gateway already registered",
+        )
+    current = _dao().get_component_detections(cluster_id) or {}
+    previous = str(current.get("gatewayUid") or "").strip()
+    if previous != uid:
+        _dao().mutate_component_detections(
+            cluster_id,
+            lambda stored: {**stored, "gatewayUid": uid},
+        )
+        if previous:
+            index.get(previous, set()).discard(cluster_id)
+    index.setdefault(uid, set()).add(cluster_id)
+
+
 def require_cluster(cluster_id: str) -> Cluster:
     cluster = get_cluster(cluster_id)
     if cluster is None:
@@ -751,6 +839,7 @@ def update_cluster(
         raise ClusterOverviewError("Unknown cluster", status_code=404, code="cluster_not_found")
     if updates.get("draft") is False:
         delete_draft_hf_token(cluster_id)
+    invalidate_gateway_uid_index()
     return updated
 
 
@@ -1508,4 +1597,5 @@ def delete_cluster(cluster_id: str) -> bool:
     removed = bool(_dao().delete_with_model_service_state(cluster_id)["cluster"])
     (_kubeconfig_cache_directory() / f"{cluster_id}.kubeconfig").unlink(missing_ok=True)
     delete_draft_hf_token(cluster_id)
+    invalidate_gateway_uid_index()
     return removed
