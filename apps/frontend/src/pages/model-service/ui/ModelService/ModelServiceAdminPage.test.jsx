@@ -18,12 +18,33 @@ import {
     TrafficDistributionForm,
 } from './ModelServiceAdminPage.jsx';
 import { AuthContext } from '../../../auth/AuthContext.js';
-import { availableModelProviders, buildHandoffModalState, buildModelCurlSamples, connectionAddressLabel, connectionEndpointUrl, effectiveTrafficShare, filterServiceFlow, gatewayAddressLabel, memberIsRoutable, parseTrafficWeight, posixSingleQuote, routedTrafficTotal, sanitizeHttpUrl, trafficDistributionError, trafficShare, trafficTotal } from '../../model/modelService.js';
+import { availableModelProviders, buildHandoffModalState, buildModelCurlSamples, connectionAddressLabel, connectionEndpointUrl, effectiveTrafficShare, filterServiceFlow, gatewayAddressLabel, gatewayAuthzBlock, memberIsRoutable, parseTrafficWeight, posixSingleQuote, routedTrafficTotal, sanitizeHttpUrl, trafficDistributionError, trafficShare, trafficTotal } from '../../model/modelService.js';
 import { clusterCapabilities, clusterDot, ComponentLogAction, DataPlaneTopology, gatewayDetail, ippDetailText, ippDot, ManageDeploymentAction, PublicationToggleAction, ProvidersToggleAction, TopologyMenuItems, Flow as FlowConnector } from './DataPlaneTopology.jsx';
 import { ClusterConnectionCard } from './ModelServicePage.jsx';
 import { ComponentLogViewer } from './GatewayOperationLogDrawer.jsx';
 import { addModel, applyMutationHandoffResult, clusterHandoffMode, componentHandoffAction, deleteGroup, deleteMember, fetchClusterHandoff, generateGatewayRemediation, getGatewayRemediation, getModelAccess, grantModelAccess, performClusterBannerRecheck, performHandoffRecheck, performHandoffScriptRefresh, revokeModelAccess, setGroupStatus, setProvidersStatus, verifyGatewayRemediation } from './modelServiceBackend.js';
 import { DeploymentManagementPage } from '../../../deployment/ui/DeploymentManagement/DeploymentManagementPage.jsx';
+
+test('gatewayAuthzBlock blocks stale/unknown authz and gateway repair, but not matches or a missing cluster', () => {
+    const connection = {
+        clusters: [
+            { clusterId: 'c-match', authzState: 'matches', gatewayRepairRequired: false },
+            { clusterId: 'c-stale', authzState: 'stale', gatewayRepairRequired: false },
+            { clusterId: 'c-unknown', authzState: 'unknown', gatewayRepairRequired: false },
+            { clusterId: 'c-repair', authzState: 'matches', gatewayRepairRequired: true },
+        ],
+    };
+    assert.deepEqual(gatewayAuthzBlock(connection, 'c-match'), {
+        blocked: false,
+        authzState: 'matches',
+        gatewayRepairRequired: false,
+    });
+    assert.equal(gatewayAuthzBlock(connection, 'c-stale').blocked, true);
+    assert.equal(gatewayAuthzBlock(connection, 'c-unknown').blocked, true);
+    assert.equal(gatewayAuthzBlock(connection, 'c-repair').blocked, true);
+    assert.equal(gatewayAuthzBlock(connection, 'c-missing').blocked, false);
+    assert.equal(gatewayAuthzBlock(connection, null).blocked, false);
+});
 
 describe("Add model", () => {
     const deployment = { executionId: 'exec-a', name: 'deployment-a', model: 'Qwen/Qwen3-8B', endpointKind: 'llm-d-epp' };
@@ -1318,6 +1339,8 @@ describe("Non-Admin K8s capability & handoff UX", () => {
             canManageGatewayConfig: false,
             canReconcileRoutes: false,
             reconcileStatus: 'admin_handoff_required',
+            authzState: 'stale',
+            gatewayRepairRequired: true,
             gatewayState: 'unknown',
             ippState: 'unknown',
         };
@@ -1347,6 +1370,8 @@ describe("Non-Admin K8s capability & handoff UX", () => {
             }),
         ));
         assert.match(html, />Non-Admin</);
+        assert.match(html, />Authz stale</);
+        assert.match(html, />Gateway repair</);
         assert.match(html, />Orchestration administrator sync required</);
         assert.match(html, /title="Gateway: status restricted \(non-admin\) \(unknown\)"/);
         assert.match(html, /title="IPP: status restricted \(non-admin\) \(unknown\)"/);
@@ -2735,6 +2760,11 @@ describe("Non-Admin K8s capability & handoff UX", () => {
         }));
         assert.match(unreadyHtml, />Not ready</);
         assert.match(unreadyHtml, /Gateway not ready/);
+
+        const authzHtml = renderToStaticMarkup(createElement(ClusterConnectionCard, {
+            cluster: { clusterId: 'c3', clusterName: 'Authz', provider: 'istio', ready: false, authzState: 'stale' },
+        }));
+        assert.match(authzHtml, />Authz stale</);
     });
 
     test('gateway/connection helpers handle IPv6, schemeless host:port, trailing slashes, and reject unsafe URLs', () => {

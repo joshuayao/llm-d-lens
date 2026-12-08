@@ -1,5 +1,6 @@
 import { useSubmission } from '../../../../shared/lib/useSubmission';
 import { useClipboard } from '../../../../shared/lib/useClipboard';
+import { PASTE_SAFE_SCRIPT_HINT, wrapScriptForClipboard } from '../../../../shared/lib/clipboard';
 import { downloadBlob } from '../../../../shared/lib/download';
 import { useEffect, useRef, useState } from 'react';
 import { Check, ChevronRight, ClipboardCopy, Download, RefreshCw } from 'lucide-react';
@@ -88,7 +89,7 @@ export function DeleteStorageVolumeModal({ volume, onCancel, onDelete, onDeleted
 
     const handleCopyScript = async () => {
         if (!preflight?.script) return;
-        const ok = await copy(preflight.script);
+        const ok = await copy(wrapScriptForClipboard(preflight.script));
         if (!ok) {
             setError('Could not copy the cleanup script. Download it instead.');
         }
@@ -170,6 +171,7 @@ export function DeleteStorageVolumeModal({ volume, onCancel, onDelete, onDeleted
                                 <Download size={13} aria-hidden="true" /> Download
                             </Button>
                         </div>
+                        <p className="text-[11px] text-theme-muted">{PASTE_SAFE_SCRIPT_HINT}</p>
                         <details className="group border-t border-theme-border pt-2">
                             <summary className="flex cursor-pointer list-none items-center gap-1.5 text-xs font-medium text-theme-muted hover:text-theme-text [&::-webkit-details-marker]:hidden">
                                 <ChevronRight size={13} className="shrink-0 transition-transform group-open:rotate-90" aria-hidden="true" />

@@ -32,7 +32,7 @@ import { Badge, Button, Checkbox, Input, Label, Modal, Panel, SectionLabel, Sele
 import { HelpTooltip } from '../../../shared/ui/FormControls';
 import { FormError } from '../../../shared/ui/FormError';
 import { cn } from '../../../shared/lib/cn';
-import { copyText } from '../../../shared/lib/clipboard';
+import { PASTE_SAFE_SCRIPT_HINT, copyText, wrapScriptForClipboard } from '../../../shared/lib/clipboard';
 import { downloadBlob } from '../../../shared/lib/download';
 import { listStorageNodes } from '../../storage';
 import { errorMessage } from '../../storage';
@@ -57,6 +57,7 @@ import {
 } from './clusterPermissionBackend';
 import {
     CAPACITY_PATTERN,
+    GATEWAY_DEFAULTS,
     LENS_HF_SECRET_NAME,
     REPO_ID_PATTERN,
     WIZARD_STEP_IDS,
@@ -82,6 +83,9 @@ import {
     planFromWizardState,
     planSyncFromPermissionReport,
     reuseComponentLabel,
+    reuseResetFields,
+    reuseSummaries,
+    shouldResetReuseForInspection,
     planToWizardFields,
     plannedStorageVolumeName,
     nextExecutionCompleted,
@@ -199,6 +203,16 @@ function PanelHeading({ icon, children }) {
             <span className="text-sky-600 dark:text-sky-400">{icon}</span>
             {children}
         </span>
+    );
+}
+
+/** Compact read-only notice shown in place of inputs the inspection proved reusable. */
+function ReuseSummary({ children }) {
+    return (
+        <div className="flex flex-wrap items-center gap-2 rounded-lg border border-emerald-500/30 bg-emerald-500/10 px-3 py-2 text-xs text-emerald-700 dark:text-emerald-200">
+            <Badge tone="success" size="xs">Reused</Badge>
+            <span className="min-w-0 flex-1 break-words">{children}</span>
+        </div>
     );
 }
 
@@ -377,6 +391,10 @@ export function CreateClusterWizard({ onClose, onCreated }) {
     const [componentReportBusy, setComponentReportBusy] = useState(false);
     const [componentReportError, setComponentReportError] = useState('');
     const [gatewayName, setGatewayName] = useState('');
+    const [gatewayClassName, setGatewayClassName] = useState('');
+    // "create" for a new Lens namespace; "existing" when the inspected
+    // namespace predates Lens, so the plan never applies a Namespace object.
+    const [gatewayNamespaceMode, setGatewayNamespaceMode] = useState('create');
     const [gatewayServiceType, setGatewayServiceType] = useState('');
     const [gatewayPort, setGatewayPort] = useState('');
     // Optional externally reachable Gateway host/IP (or full URL); empty lets
@@ -536,8 +554,13 @@ export function CreateClusterWizard({ onClose, onCreated }) {
     const [storageNodes, setStorageNodes] = useState([]);
     // Namespace-reuse inspection (plan-agnostic discovery after Basic Info).
     const [reuseInspection, setReuseInspection] = useState(null);
-    const [lensNamespaceReused, setLensNamespaceReused] = useState(false);
     const [hfTokenExternalReuse, setHfTokenExternalReuse] = useState(false);
+    // Proven reusable items; each non-null entry replaces its inputs with a
+    // compact read-only summary.
+    const reuse = useMemo(() => reuseSummaries(reuseInspection), [reuseInspection]);
+    // Backend inspection notes about the Gateway (unknown controller, several
+    // candidates, unreadable list). Shown only when the inputs are visible.
+    const gatewayWarnings = (reuseInspection?.warnings || []).filter((warning) => /gateway/i.test(warning));
 
     // Step 9: execution progress
     const [finishing, setFinishing] = useState(false);
@@ -638,9 +661,7 @@ export function CreateClusterWizard({ onClose, onCreated }) {
     const permissionBlocked = permissionReport?.status === 'blocked';
     const adminRequired = permissionReport?.status === 'admin_required';
     const adminVerified = adminVerificationReady(handoffInfo);
-    const hfTokenExternal = Boolean(
-        hfTokenExternalReuse || plan?.hfTokenSecret?.tokenSource?.startsWith('existing-secret:'),
-    );
+    const hfTokenExternal = Boolean(hfTokenExternalReuse);
     const hasHfTokenForRun = hfTokenSatisfiedForRun({
         hfToken,
         hfTokenSaved,
@@ -664,7 +685,7 @@ export function CreateClusterWizard({ onClose, onCreated }) {
                     ? 'secret already created'
                     : 'token required';
     const hfSecretNamespace = hfTokenExternal
-        ? (plan?.hfTokenSecret?.secretNamespace || secretNamespace || lensNamespace)
+        ? (secretNamespace || lensNamespace)
         : lensNamespace;
     // The namespace is fixed once the cluster is finalized or its plan started
     // executing; only a pristine draft may still change it.
@@ -697,8 +718,11 @@ export function CreateClusterWizard({ onClose, onCreated }) {
         gatewayProvider,
         gatewayServiceType,
         gatewayNamespace,
+        gatewayNamespaceMode,
+        gatewayReused: Boolean(reuse.gateway || reuse.authz),
         lensNamespace,
         gatewayName,
+        gatewayClassName,
         gatewayPort,
         gatewayPublicUrl,
         gatewayAuthzHost,
@@ -796,6 +820,10 @@ export function CreateClusterWizard({ onClose, onCreated }) {
             setLensNamespaceTouched(true);
         }
         if (fields.gatewayName !== undefined) setGatewayName(fields.gatewayName);
+        if (fields.gatewayClassName !== undefined) setGatewayClassName(fields.gatewayClassName || '');
+        if (fields.gatewayNamespaceMode !== undefined) {
+            setGatewayNamespaceMode(fields.gatewayNamespaceMode === 'existing' ? 'existing' : 'create');
+        }
         if (fields.gatewayPort !== undefined) setGatewayPort(fields.gatewayPort);
         if (fields.gatewayPublicUrl !== undefined) setGatewayPublicUrl(fields.gatewayPublicUrl || '');
         if (fields.gatewayAuthzHost !== undefined) setGatewayAuthzHost(fields.gatewayAuthzHost || '');
@@ -862,9 +890,17 @@ export function CreateClusterWizard({ onClose, onCreated }) {
         if (fields.storageAdoptSourceVerified !== undefined) {
             setStorageAdoptSourceVerified(Boolean(fields.storageAdoptSourceVerified));
         }
-        if (fields.lensNamespaceReused !== undefined) setLensNamespaceReused(Boolean(fields.lensNamespaceReused));
         if (fields.hfTokenExternal !== undefined) setHfTokenExternalReuse(Boolean(fields.hfTokenExternal));
     }, []);
+
+    // Discard reuse-derived fields. Reuse evidence is scoped to one namespace;
+    // after a namespace change (or an explicit opt-out) the wizard must not
+    // carry it into the next plan.
+    const resetReuseState = useCallback(() => {
+        applyWizardFields(reuseResetFields({ lensHosts }));
+        setImagePrepullEnabled(undefined);
+        setReuseInspection(null);
+    }, [applyWizardFields, lensHosts]);
 
     // Discover what a Lens namespace already contains and apply reuse defaults.
     // Only proven values are set; a "Change" action clears them again.
@@ -872,21 +908,20 @@ export function CreateClusterWizard({ onClose, onCreated }) {
         async (clusterId, namespace) => {
             const target = String(namespace || '').trim();
             if (!clusterId || !target) {
-                setReuseInspection(null);
-                setLensNamespaceReused(false);
-                setHfTokenExternalReuse(false);
-                setStorageAdoptExisting(null);
+                if (shouldResetReuseForInspection(reuseInspection, null)) resetReuseState();
+                else setReuseInspection(null);
                 return null;
             }
             try {
                 const inspection = await inspectLensNamespace(clusterId, target);
-                setReuseInspection(inspection);
                 if (inspection?.exists) {
+                    setReuseInspection(inspection);
                     applyWizardFields(applyReuseDefaults({ lensNamespace: target }, inspection));
+                } else if (shouldResetReuseForInspection(reuseInspection, inspection)) {
+                    resetReuseState();
                 } else {
-                    setLensNamespaceReused(false);
-                    setHfTokenExternalReuse(false);
-                    setStorageAdoptExisting(null);
+                    // A namespace that never proved reuse must keep the operator's inputs.
+                    setReuseInspection(inspection);
                 }
                 return inspection;
             } catch {
@@ -894,21 +929,79 @@ export function CreateClusterWizard({ onClose, onCreated }) {
                 return null;
             }
         },
-        [applyWizardFields],
+        [applyWizardFields, resetReuseState, reuseInspection],
     );
 
+    // The banner's "Change" opt-out keeps the existing-namespace fact: the
+    // namespace still predates Lens even when its reuse defaults are cleared.
     const clearReuseDefaults = useCallback(() => {
-        setReuseInspection(null);
-        setLensNamespaceReused(false);
-        setHfTokenExternalReuse(false);
-        setStorageAdoptExisting(null);
-        setStorageAdoptSourceUnknown(false);
-        setStorageKind('local-disk');
-        // Restore the normal defaults: pre-pull follows accelerator selection
-        // and the Gateway authz host returns to the auto-filled Lens address.
-        setImagePrepullEnabled(undefined);
-        setGatewayAuthzHost(lensHosts[0] || '');
-    }, [lensHosts]);
+        const keepExistingNamespace = reuseInspection?.exists === true;
+        resetReuseState();
+        if (keepExistingNamespace) setGatewayNamespaceMode('existing');
+    }, [reuseInspection, resetReuseState]);
+
+    // Explicit adoption of an unlabelled existing PVC. Lens-owned volumes are
+    // applied automatically by applyReuseDefaults; these need the operator's
+    // choice. An empty value means "create a new volume".
+    const chooseStorageCandidate = (pvcName) => {
+        const candidate = reuse.storageCandidates.find((entry) => entry.pvcName === pvcName);
+        if (!candidate) {
+            setStorageAdoptExisting(null);
+            setStorageAdoptSourceUnknown(false);
+            setStorageAdoptSourceOrigin('');
+            setStorageAdoptSourceVerified(false);
+            setStorageKind('local-disk');
+            setStorageCapacity('');
+            setStorageName('');
+            setHostPath('');
+            setNfsServer('');
+            setNfsPath('');
+            return;
+        }
+        applyWizardFields({
+            storageAdoptExisting: {
+                pvcName: candidate.pvcName,
+                pvName: candidate.pvName,
+                ownerId: candidate.ownerId,
+                storageName: candidate.storageName,
+                capacity: candidate.capacity,
+                accessMode: candidate.accessMode,
+            },
+            storageAdoptSourceUnknown: !candidate.kind,
+            storageAdoptSourceOrigin: candidate.source,
+            storageAdoptSourceVerified: candidate.sourceVerified,
+            storageKind: candidate.kind || 'local-disk',
+            storageNamespace: lensNamespace,
+            storageNamespaceMode: 'existing',
+            storageCapacity: candidate.capacity,
+            storageName: candidate.storageName,
+            hostPath: candidate.hostPath,
+            nfsServer: candidate.nfsServer,
+            nfsPath: candidate.nfsPath,
+        });
+    };
+    const selectedStorageCandidate = reuse.storageCandidates.find(
+        (candidate) => candidate.pvcName === storageAdoptExisting?.pvcName,
+    ) || null;
+    const storageReuseSummary = reuse.storage || (selectedStorageCandidate
+        ? {
+            pvcName: selectedStorageCandidate.pvcName,
+            kind: selectedStorageCandidate.kind,
+            capacity: selectedStorageCandidate.capacity,
+            namespace: lensNamespace,
+            storageName: selectedStorageCandidate.storageName,
+            sourceVerified: selectedStorageCandidate.sourceVerified,
+            sourceOrigin: selectedStorageCandidate.source,
+        }
+        : null);
+    // Hide the fields only when the plan can carry the adopted volume as-is;
+    // an unknown capacity falls back to the editable form.
+    const storageSummaryVisible = Boolean(storageReuseSummary)
+        && CAPACITY_PATTERN.test(String(storageReuseSummary.capacity || '').trim());
+    // One auto-adopted candidate needs no picker; an unsuitable-only candidate
+    // stays selectable, just never preselected.
+    const storagePickerVisible = reuse.storageCandidates.length > 1
+        || (reuse.storageCandidates.length === 1 && !storageAdoptExisting);
 
     // Adopt an updated plan/hash returned by POST /permission-check (e.g.
     // auto-aligned HF secret/handoff namespaces) and clear stale run state.
@@ -1610,11 +1703,12 @@ export function CreateClusterWizard({ onClose, onCreated }) {
             if (cluster) {
                 const nextLensNamespace = lensNamespace.trim();
                 const currentLensNamespace = (cluster.lensNamespace || '').trim();
-                if (nextLensNamespace && nextLensNamespace !== currentLensNamespace) {
-                    if (lensNamespaceImmutable) {
-                        setError('The Lens namespace is fixed once the cluster is finalized or its plan starts executing.');
-                        return;
-                    }
+                const namespaceChanged = nextLensNamespace !== currentLensNamespace;
+                if (namespaceChanged && lensNamespaceImmutable) {
+                    setError('The Lens namespace is fixed once the cluster is finalized or its plan starts executing.');
+                    return;
+                }
+                if (namespaceChanged && nextLensNamespace) {
                     setBusy(true);
                     try {
                         const patched = await request(`/api/cluster/clusters/${encodeURIComponent(cluster.id)}`, {
@@ -1659,6 +1753,8 @@ export function CreateClusterWizard({ onClose, onCreated }) {
                         setBusy(false);
                     }
                 }
+                // Reuse evidence belongs to the namespace it was read from.
+                if (namespaceChanged) resetReuseState();
                 await runReuseInspection(cluster.id, lensNamespace.trim());
                 setStepIndex(1);
                 saveResumeStep(WIZARD_STEP_IDS[1]);
@@ -2369,7 +2465,7 @@ export function CreateClusterWizard({ onClose, onCreated }) {
                                     <Button
                                         variant="outline"
                                         size="sm"
-                                        onClick={() => { copyText(discardResult.script).catch(() => {}); }}
+                                        onClick={() => { copyText(wrapScriptForClipboard(discardResult.script)).catch(() => {}); }}
                                     >
                                         Copy script
                                     </Button>
@@ -2384,6 +2480,7 @@ export function CreateClusterWizard({ onClose, onCreated }) {
                                         Download script
                                     </Button>
                                 </div>
+                                <p className="text-[10px] text-theme-muted">{PASTE_SAFE_SCRIPT_HINT}</p>
                                 <pre className="max-h-40 overflow-auto rounded bg-slate-950/60 p-2 text-[10px] text-slate-200">
                                     {discardResult.script}
                                 </pre>
@@ -2565,70 +2662,135 @@ export function CreateClusterWizard({ onClose, onCreated }) {
                         <Waypoints className="h-5 w-5 text-[var(--brand-accent)] dark:text-sky-400" /> Model gateway
                     </h2>
                     <div className="space-y-4">
-                        <div>
-                            <Label htmlFor="wizard-gateway-provider">Provider</Label>
-                            <Select id="wizard-gateway-provider" value={gatewayProvider} disabled={lensNamespaceReused}
-                                onChange={(event) => setGatewayProvider(event.target.value)}>
-                                <option value="istio">Istio</option>
-                                <option value="envoy-ai-gateway" disabled>Envoy AI Gateway (not supported yet)</option>
-                                <option value="agentgateway" disabled>agentgateway (not supported yet)</option>
-                                <option value="gke" disabled>GKE Gateway (not supported yet)</option>
-                            </Select>
-                            <p className="mt-1 text-[11px] text-theme-muted">
-                                {lensNamespaceReused
-                                    ? 'Reused from the existing Lens namespace. Change the Lens namespace to pick another provider.'
-                                    : 'Installed once for the whole cluster during Execute, after the permission check. Deployments keep their own InferencePool + EPP (no per-deployment gateway); each model service publishes an HTTPRoute/IPP against this shared Gateway.'}
-                            </p>
-                        </div>
-                        <div>
-                            <Label htmlFor="wizard-gateway-port">Gateway exposed port (NodePort, optional)</Label>
-                            <Input id="wizard-gateway-port" type="number" min="30000" max="32767" value={gatewayPort}
-                                onChange={(event) => setGatewayPort(event.target.value)} placeholder="Optional, e.g. 30080" />
-                            <p className="mt-1 text-[11px] text-theme-muted">
-                                NodePort the shared Gateway is exposed on. Leave empty and the cluster assigns a
-                                random one — the actual port is shown in the Gateway status. Clients reach it at
-                                http://&lt;node-ip&gt;:&lt;port&gt;/v1; bind your domain to that IP:PORT outside Lens.
-                            </p>
-                        </div>
-                        <div>
-                            <Label htmlFor="wizard-gateway-public-url">Gateway host/IP (optional)</Label>
-                            <Input id="wizard-gateway-public-url" value={gatewayPublicUrl}
-                                onChange={(event) => setGatewayPublicUrl(event.target.value)}
-                                placeholder="e.g. 10.112.229.74" />
-                            <p className="mt-1 text-[11px] text-theme-muted">
-                                Externally reachable host/IP clients call to reach the Gateway (Lens combines it with the
-                                exposed port). Leave empty and Lens derives one from the exposed port and the cluster node.
-                            </p>
-                        </div>
-                        <div>
-                            <Label htmlFor="wizard-gateway-authz-host">Lens address</Label>
-                            <Input id="wizard-gateway-authz-host" list="wizard-lens-hosts" value={gatewayAuthzHost}
-                                onChange={(event) => setGatewayAuthzHost(event.target.value)}
-                                placeholder="Pick one or type a host/IP" disabled={gatewayProvider === 'gke'} />
-                            <datalist id="wizard-lens-hosts">
-                                {lensHosts.map((host) => <option key={host} value={host} />)}
-                            </datalist>
-                            <p className="mt-1 text-[11px] text-theme-muted">
-                                {gatewayProvider === 'gke'
-                                    ? 'GKE Gateway has no Lens address hook, so callers are not checked.'
-                                    : lensNamespaceReused
-                                        ? (reuseInspection?.suggestions?.gateway?.authzPresent === true
-                                            ? 'This namespace already enforces ext_authz through its lens-authz Service; the address is kept so Lens can skip the install.'
-                                            : reuseInspection?.suggestions?.gateway?.authzPresent === false
-                                                ? 'This namespace has no Gateway ext_authz. Leave empty to mirror it; entering an address opts in to the administrator-only ext_authz install.'
-                                                : 'The kubeconfig cannot verify whether this namespace has Gateway ext_authz; the current address is kept.')
-                                        : 'The host or IP this cluster uses to reach Lens (Lens adds its own port). Auto-filled; leave empty and Lens fills it in.'}
-                            </p>
-                        </div>
-                        <div>
-                            <Label htmlFor="wizard-inotify-limit">Node inotify limit (fs.inotify.max_user_instances)</Label>
-                            <Input id="wizard-inotify-limit" type="number" min="1" value={inotifyMaxUserInstances}
-                                onChange={(event) => setInotifyMaxUserInstances(event.target.value)} placeholder="8192" />
-                            <p className="mt-1 text-[11px] text-theme-muted">
-                                Applied to every node so a busy node does not exhaust inotify (kind defaults to 128,
-                                which causes "too many open files"). 8192 is recommended.
-                            </p>
-                        </div>
+                        {reuse.gateway ? (
+                            <ReuseSummary>
+                                {`${GATEWAY_PROVIDER_LABEL[reuse.gateway.provider] || reuse.gateway.provider} gateway`
+                                    + `${reuse.gateway.name ? ` ${reuse.gateway.name}` : ''} in ${reuse.gateway.namespace}`}
+                            </ReuseSummary>
+                        ) : (
+                            <>
+                                {gatewayWarnings.length > 0 && (
+                                    <div role="status" className="space-y-1 rounded-lg border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-xs text-amber-700 dark:text-amber-200">
+                                        {gatewayWarnings.map((warning) => (
+                                            <p key={warning} className="flex items-start gap-2">
+                                                <AlertTriangle size={13} className="mt-0.5 shrink-0" aria-hidden="true" />
+                                                <span className="min-w-0 flex-1">{warning}</span>
+                                            </p>
+                                        ))}
+                                    </div>
+                                )}
+                                {reuse.gatewayCandidates.length > 1 && (
+                                    <div>
+                                        <Label htmlFor="wizard-gateway-candidate">Existing Gateway</Label>
+                                        <Select
+                                            id="wizard-gateway-candidate"
+                                            value={gatewayName}
+                                            onChange={(event) => {
+                                                const candidate = reuse.gatewayCandidates.find((entry) => entry.name === event.target.value);
+                                                if (!candidate) return;
+                                                setGatewayName(candidate.name);
+                                                setGatewayClassName(candidate.gatewayClassName);
+                                                if (candidate.provider) setGatewayProvider(candidate.provider);
+                                            }}
+                                        >
+                                            {reuse.gatewayCandidates.map((candidate) => (
+                                                <option key={`${candidate.namespace}/${candidate.name}`} value={candidate.name}>
+                                                    {`${candidate.name} · ${candidate.provider || 'unknown provider'}${candidate.gatewayClassName ? ` · ${candidate.gatewayClassName}` : ''}${candidate.healthy ? '' : ' · unhealthy'}`}
+                                                </option>
+                                            ))}
+                                        </Select>
+                                    </div>
+                                )}
+                                <div>
+                                    <Label htmlFor="wizard-gateway-provider">Provider</Label>
+                                    <Select id="wizard-gateway-provider" value={gatewayProvider}
+                                        onChange={(event) => setGatewayProvider(event.target.value)}>
+                                        <option value="istio">Istio</option>
+                                        <option value="envoy-ai-gateway" disabled>Envoy AI Gateway (not supported yet)</option>
+                                        <option value="agentgateway" disabled>agentgateway (not supported yet)</option>
+                                        <option value="gke" disabled>GKE Gateway (not supported yet)</option>
+                                    </Select>
+                                    <p className="mt-1 text-[11px] text-theme-muted">
+                                        Installed once for the whole cluster during Execute, after the permission check. Deployments keep their own InferencePool + EPP (no per-deployment gateway); each model service publishes an HTTPRoute/IPP against this shared Gateway.
+                                    </p>
+                                </div>
+                                {reuse.gatewayCandidates.length <= 1 && (
+                                    <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
+                                        <div>
+                                            <Label htmlFor="wizard-gateway-name">Gateway name</Label>
+                                            <Input id="wizard-gateway-name" value={gatewayName}
+                                                onChange={(event) => setGatewayName(event.target.value)}
+                                                placeholder={GATEWAY_DEFAULTS.name} />
+                                        </div>
+                                        <div>
+                                            <Label htmlFor="wizard-gateway-class">GatewayClass</Label>
+                                            <Input id="wizard-gateway-class" value={gatewayClassName}
+                                                onChange={(event) => setGatewayClassName(event.target.value)}
+                                                placeholder="Optional, e.g. istio" />
+                                        </div>
+                                    </div>
+                                )}
+                                <div>
+                                    <Label htmlFor="wizard-gateway-port">Gateway exposed port (NodePort, optional)</Label>
+                                    <Input id="wizard-gateway-port" type="number" min="30000" max="32767" value={gatewayPort}
+                                        onChange={(event) => setGatewayPort(event.target.value)} placeholder="Optional, e.g. 30080" />
+                                    <p className="mt-1 text-[11px] text-theme-muted">
+                                        NodePort the shared Gateway is exposed on. Leave empty and the cluster assigns a
+                                        random one — the actual port is shown in the Gateway status. Clients reach it at
+                                        http://&lt;node-ip&gt;:&lt;port&gt;/v1; bind your domain to that IP:PORT outside Lens.
+                                    </p>
+                                </div>
+                                <div>
+                                    <Label htmlFor="wizard-gateway-public-url">Gateway host/IP (optional)</Label>
+                                    <Input id="wizard-gateway-public-url" value={gatewayPublicUrl}
+                                        onChange={(event) => setGatewayPublicUrl(event.target.value)}
+                                        placeholder="e.g. 10.112.229.74" />
+                                    <p className="mt-1 text-[11px] text-theme-muted">
+                                        Externally reachable host/IP clients call to reach the Gateway (Lens combines it with the
+                                        exposed port). Leave empty and Lens derives one from the exposed port and the cluster node.
+                                    </p>
+                                </div>
+                            </>
+                        )}
+                        {reuse.authz ? (
+                            <ReuseSummary>
+                                {`Gateway ext_authz${reuse.authz.host ? ` at ${reuse.authz.host}` : ''} in ${reuse.authz.namespace}`}
+                            </ReuseSummary>
+                        ) : (
+                            <div>
+                                <Label htmlFor="wizard-gateway-authz-host">Lens address</Label>
+                                <Input id="wizard-gateway-authz-host" list="wizard-lens-hosts" value={gatewayAuthzHost}
+                                    onChange={(event) => setGatewayAuthzHost(event.target.value)}
+                                    placeholder="Pick one or type a host/IP" disabled={gatewayProvider === 'gke'} />
+                                <datalist id="wizard-lens-hosts">
+                                    {lensHosts.map((host) => <option key={host} value={host} />)}
+                                </datalist>
+                                <p className="mt-1 text-[11px] text-theme-muted">
+                                    {gatewayProvider === 'gke'
+                                        ? 'GKE Gateway has no Lens address hook, so callers are not checked.'
+                                        : reuseInspection?.exists
+                                            ? (reuseInspection?.suggestions?.gateway?.authzPresent === true
+                                                ? 'This namespace already enforces ext_authz through its lens-authz Service; the address is kept so Lens can skip the install.'
+                                                : reuseInspection?.suggestions?.gateway?.authzPresent === false
+                                                    ? 'This namespace has no Gateway ext_authz. Leave empty to mirror it; entering an address opts in to the administrator-only ext_authz install.'
+                                                    : 'The kubeconfig cannot verify whether this namespace has Gateway ext_authz; the current address is kept.')
+                                            : 'The host or IP this cluster uses to reach Lens (Lens adds its own port). Auto-filled; leave empty and Lens fills it in.'}
+                                </p>
+                            </div>
+                        )}
+                        {reuse.inotify ? (
+                            <ReuseSummary>{`Node inotify limit in ${reuse.inotify.namespace}`}</ReuseSummary>
+                        ) : (
+                            <div>
+                                <Label htmlFor="wizard-inotify-limit">Node inotify limit (fs.inotify.max_user_instances)</Label>
+                                <Input id="wizard-inotify-limit" type="number" min="1" value={inotifyMaxUserInstances}
+                                    onChange={(event) => setInotifyMaxUserInstances(event.target.value)} placeholder="8192" />
+                                <p className="mt-1 text-[11px] text-theme-muted">
+                                    Applied to every node so a busy node does not exhaust inotify (kind defaults to 128,
+                                    which causes "too many open files"). 8192 is recommended.
+                                </p>
+                            </div>
+                        )}
                     </div>
                 </section>
             )}
@@ -2864,89 +3026,107 @@ export function CreateClusterWizard({ onClose, onCreated }) {
                                 present it installs Lens-managed monitoring there. Reused stacks are never deleted by
                                 Lens.
                             </p>
-                            <div className="space-y-3">
-                                <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
-                                    <div>
-                                        <Label htmlFor="wizard-monitoring-namespace">Monitoring namespace</Label>
-                                        <Input
-                                            id="wizard-monitoring-namespace"
-                                            value={effectiveMonitoringNamespace}
-                                            disabled={lensNamespaceImmutable}
-                                            onChange={(event) => {
-                                                setMonitoringNamespaceEdited(true);
-                                                setMonitoringNamespace(event.target.value);
-                                            }}
-                                            placeholder={lensNamespace || 'Monitoring namespace'}
-                                            error={Boolean(monitoringNamespaceValidationError(effectiveMonitoringNamespace))}
-                                        />
-                                        <FormError message={monitoringNamespaceValidationError(effectiveMonitoringNamespace)} />
-                                        <p className="mt-1 text-xs text-theme-muted">
-                                            Namespace of the Prometheus stack. Defaults to the Lens namespace; enter an
-                                            existing platform monitoring namespace to reuse its healthy stack.
-                                        </p>
+                            {reuse.monitoring ? (
+                                <ReuseSummary>
+                                    {reuse.monitoring.grafanaReused
+                                        ? `Prometheus in ${reuse.monitoring.namespace}; Grafana in ${reuse.monitoring.grafanaNamespace}. Existing stacks are never deleted.`
+                                        : `Prometheus in ${reuse.monitoring.namespace} is reused; Lens installs Grafana in ${reuse.monitoring.grafanaNamespace}.`}
+                                </ReuseSummary>
+                            ) : (
+                                <div className="space-y-3">
+                                    <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
+                                        <div>
+                                            <Label htmlFor="wizard-monitoring-namespace">Monitoring namespace</Label>
+                                            <Input
+                                                id="wizard-monitoring-namespace"
+                                                value={effectiveMonitoringNamespace}
+                                                disabled={lensNamespaceImmutable}
+                                                list={reuse.monitoringCandidates.length > 0 ? 'wizard-monitoring-namespaces' : undefined}
+                                                onChange={(event) => {
+                                                    setMonitoringNamespaceEdited(true);
+                                                    setMonitoringNamespace(event.target.value);
+                                                }}
+                                                placeholder={lensNamespace || 'Monitoring namespace'}
+                                                error={Boolean(monitoringNamespaceValidationError(effectiveMonitoringNamespace))}
+                                            />
+                                            {reuse.monitoringCandidates.length > 0 && (
+                                                <datalist id="wizard-monitoring-namespaces">
+                                                    {reuse.monitoringCandidates.map((candidate) => (
+                                                        <option key={candidate.namespace} value={candidate.namespace}>
+                                                            {candidate.name || candidate.namespace}
+                                                        </option>
+                                                    ))}
+                                                </datalist>
+                                            )}
+                                            <FormError message={monitoringNamespaceValidationError(effectiveMonitoringNamespace)} />
+                                            <p className="mt-1 text-xs text-theme-muted">
+                                                Namespace of the Prometheus stack. Defaults to the Lens namespace; enter an
+                                                existing platform monitoring namespace to reuse its healthy stack.
+                                            </p>
+                                        </div>
+                                        <div>
+                                            <Label htmlFor="wizard-grafana-namespace">Grafana namespace</Label>
+                                            <Input
+                                                id="wizard-grafana-namespace"
+                                                value={effectiveGrafanaNamespace}
+                                                disabled={lensNamespaceImmutable}
+                                                onChange={(event) => {
+                                                    setGrafanaNamespaceEdited(true);
+                                                    setGrafanaNamespace(event.target.value);
+                                                }}
+                                                placeholder={effectiveMonitoringNamespace || 'Grafana namespace'}
+                                                error={Boolean(monitoringNamespaceValidationError(effectiveGrafanaNamespace))}
+                                            />
+                                            <FormError message={monitoringNamespaceValidationError(effectiveGrafanaNamespace)} />
+                                            <p className="mt-1 text-xs text-theme-muted">
+                                                Namespace of Grafana. Defaults to the monitoring namespace; point it at an
+                                                existing Grafana to reuse it. Lens dashboards use its sidecar label.
+                                            </p>
+                                        </div>
+                                        <div>
+                                            <Label htmlFor="wizard-monitoring-host">Monitoring host / IP (optional)</Label>
+                                            <Input
+                                                id="wizard-monitoring-host"
+                                                value={monitoringHost}
+                                                onChange={(event) => setMonitoringHost(event.target.value)}
+                                                placeholder="Optional, e.g. 10.112.229.74"
+                                            />
+                                        </div>
                                     </div>
-                                    <div>
-                                        <Label htmlFor="wizard-grafana-namespace">Grafana namespace</Label>
-                                        <Input
-                                            id="wizard-grafana-namespace"
-                                            value={effectiveGrafanaNamespace}
-                                            disabled={lensNamespaceImmutable}
-                                            onChange={(event) => {
-                                                setGrafanaNamespaceEdited(true);
-                                                setGrafanaNamespace(event.target.value);
-                                            }}
-                                            placeholder={effectiveMonitoringNamespace || 'Grafana namespace'}
-                                            error={Boolean(monitoringNamespaceValidationError(effectiveGrafanaNamespace))}
-                                        />
-                                        <FormError message={monitoringNamespaceValidationError(effectiveGrafanaNamespace)} />
-                                        <p className="mt-1 text-xs text-theme-muted">
-                                            Namespace of Grafana. Defaults to the monitoring namespace; point it at an
-                                            existing Grafana to reuse it. Lens dashboards use its sidecar label.
-                                        </p>
+                                    <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
+                                        <div>
+                                            <Label htmlFor="wizard-prometheus-node-port">Prometheus NodePort (optional)</Label>
+                                            <Input
+                                                id="wizard-prometheus-node-port"
+                                                type="number"
+                                                min="30000"
+                                                max="32767"
+                                                value={prometheusNodePort}
+                                                onChange={(event) => setPrometheusNodePort(event.target.value)}
+                                                placeholder="Optional, 30000–32767"
+                                            />
+                                        </div>
+                                        <div>
+                                            <Label htmlFor="wizard-grafana-node-port">Grafana NodePort (optional)</Label>
+                                            <Input
+                                                id="wizard-grafana-node-port"
+                                                type="number"
+                                                min="30000"
+                                                max="32767"
+                                                value={grafanaNodePort}
+                                                onChange={(event) => setGrafanaNodePort(event.target.value)}
+                                                placeholder="Optional, 30000–32767"
+                                            />
+                                        </div>
                                     </div>
-                                    <div>
-                                        <Label htmlFor="wizard-monitoring-host">Monitoring host / IP (optional)</Label>
-                                        <Input
-                                            id="wizard-monitoring-host"
-                                            value={monitoringHost}
-                                            onChange={(event) => setMonitoringHost(event.target.value)}
-                                            placeholder="Optional, e.g. 10.112.229.74"
-                                        />
-                                    </div>
+                                    <Checkbox
+                                        id="wizard-install-accelerator-exporters"
+                                        checked={installAcceleratorExporters}
+                                        onChange={(event) => setInstallAcceleratorExporters(event.target.checked)}
+                                        label="Co-install accelerator exporters for selected GPUs"
+                                    />
                                 </div>
-                                <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
-                                    <div>
-                                        <Label htmlFor="wizard-prometheus-node-port">Prometheus NodePort (optional)</Label>
-                                        <Input
-                                            id="wizard-prometheus-node-port"
-                                            type="number"
-                                            min="30000"
-                                            max="32767"
-                                            value={prometheusNodePort}
-                                            onChange={(event) => setPrometheusNodePort(event.target.value)}
-                                            placeholder="Optional, 30000–32767"
-                                        />
-                                    </div>
-                                    <div>
-                                        <Label htmlFor="wizard-grafana-node-port">Grafana NodePort (optional)</Label>
-                                        <Input
-                                            id="wizard-grafana-node-port"
-                                            type="number"
-                                            min="30000"
-                                            max="32767"
-                                            value={grafanaNodePort}
-                                            onChange={(event) => setGrafanaNodePort(event.target.value)}
-                                            placeholder="Optional, 30000–32767"
-                                        />
-                                    </div>
-                                </div>
-                                <Checkbox
-                                    id="wizard-install-accelerator-exporters"
-                                    checked={installAcceleratorExporters}
-                                    onChange={(event) => setInstallAcceleratorExporters(event.target.checked)}
-                                    label="Co-install accelerator exporters for selected GPUs"
-                                />
-                            </div>
+                            )}
 
                             <FormError message={monitoringValidationError(wizardState)} />
                         </div>
@@ -2967,63 +3147,76 @@ export function CreateClusterWizard({ onClose, onCreated }) {
                         <Cpu className="h-5 w-5 text-[var(--brand-accent)] dark:text-sky-400" /> Accelerator
                     </h2>
                 <div className="space-y-4">
-                    <p className="text-xs text-theme-muted">
-                        Select every accelerator this cluster hosts (a heterogeneous cluster selects several). Candidates
-                        are the accelerators Lens supports through a device plugin/driver. Selection only writes the
-                        provisioning plan; Lens installs the selected drivers and device plugins during Execute.
-                    </p>
-                    <div className="space-y-3">
-                        {acceleratorVendors.map((vendor) => {
-                            const selectedModes = selectedAccelerators[vendor.id] || [];
-                            const included = selectedModes.length > 0;
-                            const modes = accessModesForVendor(acceleratorVendors, vendor.id);
-                            return (
-                                <div key={vendor.id} className="rounded-lg border border-slate-700/70 bg-slate-800/40 px-4 py-3">
-                                    <label className="flex items-center gap-2 text-sm font-medium">
-                                        <input
-                                            type="checkbox"
-                                            disabled={vendor.disabled}
-                                            checked={included}
-                                            onChange={(event) => setSelectedAccelerators((current) => {
-                                                const next = { ...current };
-                                                if (event.target.checked) next[vendor.id] = modes.length ? [modes[0]] : [];
-                                                else delete next[vendor.id];
-                                                return next;
-                                            })}
-                                        />
-                                        {vendor.label}
-                                        {vendor.disabled && (
-                                            <span className="rounded bg-slate-800 px-1.5 py-0.5 text-[9px] font-medium uppercase tracking-wide text-slate-500">
-                                                Coming soon
-                                            </span>
-                                        )}
-                                    </label>
-                                    {included && (
-                                        <div className="mt-2 flex flex-wrap gap-x-4 gap-y-1.5 pl-6">
-                                            {modes.map((mode) => (
-                                                <label key={mode} className="flex items-center gap-1.5 text-xs">
-                                                    <input
-                                                        type="checkbox"
-                                                        checked={selectedModes.includes(mode)}
-                                                        onChange={(event) => setSelectedAccelerators((current) => {
-                                                            const currentModes = current[vendor.id] || [];
-                                                            const nextModes = event.target.checked
-                                                                ? [...currentModes, mode]
-                                                                : currentModes.filter((item) => item !== mode);
-                                                            const next = { ...current, [vendor.id]: nextModes };
-                                                            if (!nextModes.length) delete next[vendor.id];
-                                                            return next;
-                                                        })}
-                                                    />
-                                                    {ACCESS_MODE_LABEL[mode]}
-                                                </label>
-                                            ))}
+                    {reuse.accelerators ? (
+                        <ReuseSummary>
+                            {`${reuse.accelerators.items
+                                .map((entry) => {
+                                    const vendor = acceleratorVendors.find((item) => item.id === entry.vendor);
+                                    return `${vendor?.label || entry.vendor} (${ACCESS_MODE_SHORT[entry.mode] || entry.mode})`;
+                                })
+                                .join(', ')} in ${reuse.accelerators.namespace}`}
+                        </ReuseSummary>
+                    ) : (
+                        <>
+                            <p className="text-xs text-theme-muted">
+                                Select every accelerator this cluster hosts (a heterogeneous cluster selects several). Candidates
+                                are the accelerators Lens supports through a device plugin/driver. Selection only writes the
+                                provisioning plan; Lens installs the selected drivers and device plugins during Execute.
+                            </p>
+                            <div className="space-y-3">
+                                {acceleratorVendors.map((vendor) => {
+                                    const selectedModes = selectedAccelerators[vendor.id] || [];
+                                    const included = selectedModes.length > 0;
+                                    const modes = accessModesForVendor(acceleratorVendors, vendor.id);
+                                    return (
+                                        <div key={vendor.id} className="rounded-lg border border-slate-700/70 bg-slate-800/40 px-4 py-3">
+                                            <label className="flex items-center gap-2 text-sm font-medium">
+                                                <input
+                                                    type="checkbox"
+                                                    disabled={vendor.disabled}
+                                                    checked={included}
+                                                    onChange={(event) => setSelectedAccelerators((current) => {
+                                                        const next = { ...current };
+                                                        if (event.target.checked) next[vendor.id] = modes.length ? [modes[0]] : [];
+                                                        else delete next[vendor.id];
+                                                        return next;
+                                                    })}
+                                                />
+                                                {vendor.label}
+                                                {vendor.disabled && (
+                                                    <span className="rounded bg-slate-800 px-1.5 py-0.5 text-[9px] font-medium uppercase tracking-wide text-slate-500">
+                                                        Coming soon
+                                                    </span>
+                                                )}
+                                            </label>
+                                            {included && (
+                                                <div className="mt-2 flex flex-wrap gap-x-4 gap-y-1.5 pl-6">
+                                                    {modes.map((mode) => (
+                                                        <label key={mode} className="flex items-center gap-1.5 text-xs">
+                                                            <input
+                                                                type="checkbox"
+                                                                checked={selectedModes.includes(mode)}
+                                                                onChange={(event) => setSelectedAccelerators((current) => {
+                                                                    const currentModes = current[vendor.id] || [];
+                                                                    const nextModes = event.target.checked
+                                                                        ? [...currentModes, mode]
+                                                                        : currentModes.filter((item) => item !== mode);
+                                                                    const next = { ...current, [vendor.id]: nextModes };
+                                                                    if (!nextModes.length) delete next[vendor.id];
+                                                                    return next;
+                                                                })}
+                                                            />
+                                                            {ACCESS_MODE_LABEL[mode]}
+                                                        </label>
+                                                    ))}
+                                                </div>
+                                            )}
                                         </div>
-                                    )}
-                                </div>
-                            );
-                        })}
-                    </div>
+                                    );
+                                })}
+                            </div>
+                        </>
+                    )}
                 </div>
                 </section>
             )}
@@ -3036,69 +3229,76 @@ export function CreateClusterWizard({ onClose, onCreated }) {
                     </h2>
                 <div className="space-y-4">
                     <p className="text-xs text-theme-muted">
-                        The HF_TOKEN Secret is required for every cluster. Lens creates it during Execute, and
-                        Deploy/Evaluate reuse it so gated models can be pulled without asking for a token again.
+                        {reuse.hfSecret
+                            ? 'This namespace already supplies an HF_TOKEN Secret; Lens reuses it so gated models can be pulled without asking for a token again.'
+                            : 'The HF_TOKEN Secret is required for every cluster. Lens creates it during Execute, and Deploy/Evaluate reuse it so gated models can be pulled without asking for a token again.'}
                     </p>
-                    <div className="rounded-lg border border-slate-700/70 bg-slate-800/40 px-4 py-4">
-                        <div className="space-y-4">
-                            <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
-                                <div>
-                                    <Label htmlFor="wizard-secret-namespace">HF_TOKEN secret namespace</Label>
-                                    <Input
-                                        id="wizard-secret-namespace"
-                                        value={hfSecretNamespace}
-                                        disabled
-                                        readOnly
-                                        placeholder={cluster?.id ? defaultLensNamespace(cluster.id) : 'lens-system-<cluster id>'}
-                                    />
-                                    {hfTokenExternal && (
-                                        <p className="mt-1 text-[11px] text-theme-muted">
-                                            An existing external Secret keeps its explicit namespace; Lens does not create it.
-                                        </p>
-                                    )}
+                    {reuse.hfSecret ? (
+                        <ReuseSummary>
+                            {`Existing HF token secret ${reuse.hfSecret.namespace}/${reuse.hfSecret.name}`}
+                        </ReuseSummary>
+                    ) : (
+                        <div className="rounded-lg border border-slate-700/70 bg-slate-800/40 px-4 py-4">
+                            <div className="space-y-4">
+                                <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
+                                    <div>
+                                        <Label htmlFor="wizard-secret-namespace">HF_TOKEN secret namespace</Label>
+                                        <Input
+                                            id="wizard-secret-namespace"
+                                            value={hfSecretNamespace}
+                                            disabled
+                                            readOnly
+                                            placeholder={cluster?.id ? defaultLensNamespace(cluster.id) : 'lens-system-<cluster id>'}
+                                        />
+                                        {hfTokenExternal && (
+                                            <p className="mt-1 text-[11px] text-theme-muted">
+                                                An existing external Secret keeps its explicit namespace; Lens does not create it.
+                                            </p>
+                                        )}
+                                    </div>
+                                    <div>
+                                        <Label htmlFor="wizard-secret-name">Secret name</Label>
+                                        <Input
+                                            id="wizard-secret-name"
+                                            value={hfTokenExternal ? secretName : LENS_HF_SECRET_NAME}
+                                            onChange={(event) => setSecretName(event.target.value)}
+                                            disabled={!hfTokenExternal}
+                                            readOnly={!hfTokenExternal}
+                                        />
+                                        {!hfTokenExternal && (
+                                            <p className="mt-1 text-[11px] text-theme-muted">
+                                                Fixed per Lens namespace so a reused namespace needs no administrator.
+                                            </p>
+                                        )}
+                                    </div>
                                 </div>
                                 <div>
-                                    <Label htmlFor="wizard-secret-name">Secret name</Label>
+                                    <div className="mb-1.5 flex items-center gap-2">
+                                        <Label htmlFor="wizard-hf-token" className="mb-0">HuggingFace token</Label>
+                                        {hfTokenSaved && (
+                                            <Badge tone="success" size="xs">Saved for this draft</Badge>
+                                        )}
+                                    </div>
                                     <Input
-                                        id="wizard-secret-name"
-                                        value={hfTokenExternal ? secretName : LENS_HF_SECRET_NAME}
-                                        onChange={(event) => setSecretName(event.target.value)}
-                                        disabled={!hfTokenExternal}
-                                        readOnly={!hfTokenExternal}
+                                        id="wizard-hf-token"
+                                        type="password"
+                                        autoComplete="new-password"
+                                        value={hfToken}
+                                        onChange={(event) => setHfToken(event.target.value)}
+                                        placeholder={
+                                            hfTokenSaved
+                                                ? 'Leave empty to keep the saved token, or enter a new one to replace'
+                                                : 'hf_...'
+                                        }
                                     />
-                                    {!hfTokenExternal && (
-                                        <p className="mt-1 text-[11px] text-theme-muted">
-                                            Fixed per Lens namespace so a reused namespace needs no administrator.
-                                        </p>
-                                    )}
+                                    <p className="mt-1 text-[11px] text-theme-muted">
+                                        Stored encrypted for this draft until Execute creates the Kubernetes Secret,
+                                        deleted when finalized or discarded, and never stored in the plan.
+                                    </p>
                                 </div>
-                            </div>
-                            <div>
-                                <div className="mb-1.5 flex items-center gap-2">
-                                    <Label htmlFor="wizard-hf-token" className="mb-0">HuggingFace token</Label>
-                                    {hfTokenSaved && (
-                                        <Badge tone="success" size="xs">Saved for this draft</Badge>
-                                    )}
-                                </div>
-                                <Input
-                                    id="wizard-hf-token"
-                                    type="password"
-                                    autoComplete="new-password"
-                                    value={hfToken}
-                                    onChange={(event) => setHfToken(event.target.value)}
-                                    placeholder={
-                                        hfTokenSaved
-                                            ? 'Leave empty to keep the saved token, or enter a new one to replace'
-                                            : 'hf_...'
-                                    }
-                                />
-                                <p className="mt-1 text-[11px] text-theme-muted">
-                                    Stored encrypted for this draft until Execute creates the Kubernetes Secret,
-                                    deleted when finalized or discarded, and never stored in the plan.
-                                </p>
                             </div>
                         </div>
-                    </div>
+                    )}
 
                     <div className="space-y-3 rounded-lg border border-slate-700/70 bg-slate-800/40 px-4 py-4">
                         <div>
@@ -3137,86 +3337,160 @@ export function CreateClusterWizard({ onClose, onCreated }) {
                         <HardDrive className="h-5 w-5 text-[var(--brand-accent)] dark:text-sky-400" /> Storage
                     </h2>
                     <div className="space-y-4">
-                        <p className="text-xs text-theme-muted">
-                            A storage volume is created for every cluster during Execute, using the same fields as
-                            the Storage page's manual "New storage volume" form. Nothing is created now; fill in the
-                            values below.
-                        </p>
-                        {storageAdoptExisting && (
-                            <div className="rounded-lg border border-emerald-500/30 bg-emerald-500/10 px-4 py-3 text-xs text-emerald-700 dark:text-emerald-200">
-                                <p className="font-medium">Reusing {storageAdoptExisting.pvcName}</p>
-                                <p className="mt-0.5">
-                                    {storageAdoptSourceUnknown
-                                        ? ((storageKind === 'local-disk'
-                                            ? hostPath.trim()
-                                            : nfsServer.trim() && nfsPath.trim())
-                                            ? 'Source supplied: Lens will use these coordinates for namespace-local mounts.'
-                                            : 'Its PersistentVolume source is unreadable with your kubeconfig. Enter the existing hostPath (or NFS server/path) so deployments in other namespaces can mount it.')
-                                        : storageAdoptSourceVerified
-                                            ? 'The retained PersistentVolume source is verified; Lens only reads this claim.'
-                                            : 'Source prefilled from an editable PVC annotation. The administrator script verifies it against the PersistentVolume and stops without changes on mismatch.'}
+                        {!reuse.storage && storagePickerVisible && (
+                            <div>
+                                <Label htmlFor="wizard-storage-adopt">Existing storage volume</Label>
+                                <Select
+                                    id="wizard-storage-adopt"
+                                    value={selectedStorageCandidate?.pvcName || ''}
+                                    onChange={(event) => chooseStorageCandidate(event.target.value)}
+                                >
+                                    <option value="">Create a new volume</option>
+                                    {reuse.storageCandidates.map((candidate) => (
+                                        <option key={candidate.pvcName} value={candidate.pvcName}>
+                                            {`Adopt ${candidate.storageName} · ${candidate.kind
+                                                ? (STORAGE_KIND_LABEL[candidate.kind] || candidate.kind)
+                                                : 'source unknown'} · ${candidate.capacity || 'size unknown'}${candidate.modelCacheSuitable ? '' : ' · unsuitable'}`}
+                                        </option>
+                                    ))}
+                                </Select>
+                                <p className="mt-1 text-[11px] text-theme-muted">
+                                    Existing volumes are reused by default. Choose another volume or create a new one.
                                 </p>
                             </div>
                         )}
-                        <div className="space-y-4 rounded-lg border border-slate-700/70 bg-slate-800/40 px-4 py-4">
-                            <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
-                                <div>
-                                    <Label htmlFor="wizard-storage-kind">Type</Label>
-                                    <Select id="wizard-storage-kind" value={storageKind} onChange={(event) => setStorageKind(event.target.value)}>
-                                        <option value="local-disk">hostPath</option>
-                                        <option value="nfs">NFS</option>
-                                    </Select>
-                                </div>
-                                <div>
-                                    <Label htmlFor="wizard-storage-capacity">Capacity</Label>
-                                    <Input id="wizard-storage-capacity" value={storageCapacity} onChange={(event) => setStorageCapacity(event.target.value.trim())} placeholder="100Gi" error={Boolean(storageCapacity) && !CAPACITY_PATTERN.test(storageCapacity.trim())} />
-                                </div>
-                            </div>
-                            <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
-                                <div>
-                                    <Label htmlFor="wizard-storage-name">Name (optional)</Label>
-                                    <Input id="wizard-storage-name" value={storageName} onChange={(event) => setStorageName(event.target.value)} placeholder="model-cache" />
-                                </div>
-                                <div>
-                                    <Label htmlFor="wizard-storage-namespace">PVC namespace</Label>
-                                    <Input
-                                        id="wizard-storage-namespace"
-                                        value={lensNamespace}
-                                        disabled
-                                        readOnly
-                                        placeholder={cluster?.id ? defaultLensNamespace(cluster.id) : 'lens-system-<cluster id>'}
-                                    />
-                                    <p className="mt-1 text-[11px] text-theme-muted">
-                                        Namespace where the PVC and Model Cache Jobs run (the Lens namespace).
+                        {storageSummaryVisible ? (
+                            <>
+                                <ReuseSummary>
+                                    {`${storageReuseSummary.kind
+                                        ? `${STORAGE_KIND_LABEL[storageReuseSummary.kind] || storageReuseSummary.kind} `
+                                        : ''}volume ${storageReuseSummary.storageName || storageReuseSummary.pvcName} (${storageReuseSummary.capacity}) in ${storageReuseSummary.namespace}`}
+                                </ReuseSummary>
+                                {storageAdoptSourceUnknown ? (
+                                    <div className="space-y-4 rounded-lg border border-slate-700/70 bg-slate-800/40 px-4 py-4">
+                                        <p className="text-xs text-theme-muted">
+                                            Its PersistentVolume source is unreadable with your kubeconfig. Enter the existing hostPath (or NFS server/path) so deployments in other namespaces can mount it.
+                                        </p>
+                                        <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
+                                            <div>
+                                                <Label htmlFor="wizard-storage-kind">Type</Label>
+                                                <Select id="wizard-storage-kind" value={storageKind} onChange={(event) => setStorageKind(event.target.value)}>
+                                                    <option value="local-disk">hostPath</option>
+                                                    <option value="nfs">NFS</option>
+                                                </Select>
+                                            </div>
+                                        </div>
+                                        {storageKind === 'local-disk' && (
+                                            <div>
+                                                <Label htmlFor="wizard-host-path">Host path</Label>
+                                                <Input id="wizard-host-path" value={hostPath} onChange={(event) => setHostPath(event.target.value.trim())} placeholder="/data/model-cache" />
+                                            </div>
+                                        )}
+                                        {storageKind === 'nfs' && (
+                                            <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
+                                                <div>
+                                                    <Label htmlFor="wizard-nfs-server">Server</Label>
+                                                    <Input id="wizard-nfs-server" value={nfsServer} onChange={(event) => setNfsServer(event.target.value.trim())} placeholder="nfs.example.com" />
+                                                </div>
+                                                <div>
+                                                    <Label htmlFor="wizard-nfs-path">Export path</Label>
+                                                    <Input id="wizard-nfs-path" value={nfsPath} onChange={(event) => setNfsPath(event.target.value.trim())} placeholder="/export/models" />
+                                                </div>
+                                            </div>
+                                        )}
+                                    </div>
+                                ) : (
+                                    <p className="text-xs text-theme-muted">
+                                        {storageReuseSummary.sourceVerified
+                                            ? 'The retained PersistentVolume source is verified; Lens only reads this claim.'
+                                            : 'Source prefilled from an editable PVC annotation. The administrator script verifies it against the PersistentVolume and stops without changes on mismatch.'}
                                     </p>
-                                </div>
-                            </div>
-                            {storageKind === 'local-disk' && (
-                                <div>
-                                    <Label htmlFor="wizard-host-path">Host path</Label>
-                                    <Input id="wizard-host-path" value={hostPath} onChange={(event) => setHostPath(event.target.value.trim())} placeholder="/data/model-cache" />
-                                    {storageNodes.length > 0 && (
-                                        <div className="mt-1.5 flex flex-wrap gap-1.5">
-                                            {storageNodes.map((node) => (
-                                                <span key={node.name} className="rounded-full border border-slate-700 px-2 py-0.5 text-[11px] text-slate-300">{node.name}</span>
-                                            ))}
+                                )}
+                            </>
+                        ) : (
+                            <>
+                                <p className="text-xs text-theme-muted">
+                                    A storage volume is created for every cluster during Execute, using the same fields as
+                                    the Storage page's manual "New storage volume" form. Nothing is created now; fill in the
+                                    values below.
+                                </p>
+                                {storageAdoptExisting && (
+                                    <div className="rounded-lg border border-emerald-500/30 bg-emerald-500/10 px-4 py-3 text-xs text-emerald-700 dark:text-emerald-200">
+                                        <p className="font-medium">Reusing {storageAdoptExisting.pvcName}</p>
+                                        <p className="mt-0.5">
+                                            {storageAdoptSourceUnknown
+                                                ? ((storageKind === 'local-disk'
+                                                    ? hostPath.trim()
+                                                    : nfsServer.trim() && nfsPath.trim())
+                                                    ? 'Source supplied: Lens will use these coordinates for namespace-local mounts.'
+                                                    : 'Its PersistentVolume source is unreadable with your kubeconfig. Enter the existing hostPath (or NFS server/path) so deployments in other namespaces can mount it.')
+                                                : storageAdoptSourceVerified
+                                                    ? 'The retained PersistentVolume source is verified; Lens only reads this claim.'
+                                                    : 'Source prefilled from an editable PVC annotation. The administrator script verifies it against the PersistentVolume and stops without changes on mismatch.'}
+                                        </p>
+                                    </div>
+                                )}
+                                <div className="space-y-4 rounded-lg border border-slate-700/70 bg-slate-800/40 px-4 py-4">
+                                    <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
+                                        <div>
+                                            <Label htmlFor="wizard-storage-kind">Type</Label>
+                                            <Select id="wizard-storage-kind" value={storageKind} onChange={(event) => setStorageKind(event.target.value)}>
+                                                <option value="local-disk">hostPath</option>
+                                                <option value="nfs">NFS</option>
+                                            </Select>
+                                        </div>
+                                        <div>
+                                            <Label htmlFor="wizard-storage-capacity">Capacity</Label>
+                                            <Input id="wizard-storage-capacity" value={storageCapacity} onChange={(event) => setStorageCapacity(event.target.value.trim())} placeholder="100Gi" error={Boolean(storageCapacity) && !CAPACITY_PATTERN.test(storageCapacity.trim())} />
+                                        </div>
+                                    </div>
+                                    <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
+                                        <div>
+                                            <Label htmlFor="wizard-storage-name">Name (optional)</Label>
+                                            <Input id="wizard-storage-name" value={storageName} onChange={(event) => setStorageName(event.target.value)} placeholder="model-cache" />
+                                        </div>
+                                        <div>
+                                            <Label htmlFor="wizard-storage-namespace">PVC namespace</Label>
+                                            <Input
+                                                id="wizard-storage-namespace"
+                                                value={lensNamespace}
+                                                disabled
+                                                readOnly
+                                                placeholder={cluster?.id ? defaultLensNamespace(cluster.id) : 'lens-system-<cluster id>'}
+                                            />
+                                            <p className="mt-1 text-[11px] text-theme-muted">
+                                                Namespace where the PVC and Model Cache Jobs run (the Lens namespace).
+                                            </p>
+                                        </div>
+                                    </div>
+                                    {storageKind === 'local-disk' && (
+                                        <div>
+                                            <Label htmlFor="wizard-host-path">Host path</Label>
+                                            <Input id="wizard-host-path" value={hostPath} onChange={(event) => setHostPath(event.target.value.trim())} placeholder="/data/model-cache" />
+                                            {storageNodes.length > 0 && (
+                                                <div className="mt-1.5 flex flex-wrap gap-1.5">
+                                                    {storageNodes.map((node) => (
+                                                        <span key={node.name} className="rounded-full border border-slate-700 px-2 py-0.5 text-[11px] text-slate-300">{node.name}</span>
+                                                    ))}
+                                                </div>
+                                            )}
+                                        </div>
+                                    )}
+                                    {storageKind === 'nfs' && (
+                                        <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
+                                            <div>
+                                                <Label htmlFor="wizard-nfs-server">Server</Label>
+                                                <Input id="wizard-nfs-server" value={nfsServer} onChange={(event) => setNfsServer(event.target.value.trim())} placeholder="nfs.example.com" />
+                                            </div>
+                                            <div>
+                                                <Label htmlFor="wizard-nfs-path">Export path</Label>
+                                                <Input id="wizard-nfs-path" value={nfsPath} onChange={(event) => setNfsPath(event.target.value.trim())} placeholder="/export/models" />
+                                            </div>
                                         </div>
                                     )}
                                 </div>
-                            )}
-                            {storageKind === 'nfs' && (
-                                <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
-                                    <div>
-                                        <Label htmlFor="wizard-nfs-server">Server</Label>
-                                        <Input id="wizard-nfs-server" value={nfsServer} onChange={(event) => setNfsServer(event.target.value.trim())} placeholder="nfs.example.com" />
-                                    </div>
-                                    <div>
-                                        <Label htmlFor="wizard-nfs-path">Export path</Label>
-                                        <Input id="wizard-nfs-path" value={nfsPath} onChange={(event) => setNfsPath(event.target.value.trim())} placeholder="/export/models" />
-                                    </div>
-                                </div>
-                            )}
-                        </div>
+                            </>
+                        )}
                     </div>
                 </section>
             )}

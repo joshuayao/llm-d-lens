@@ -142,6 +142,7 @@ export function ComponentLogAction({ component, cluster, onClick }) {
 
 // Capability flags default to Admin when absent so callers and fixtures that do
 // not provide capability metadata retain full Admin controls.
+// eslint-disable-next-line react-refresh/only-export-components
 export function clusterCapabilities(cluster = {}) {
     const canManageInfra = cluster?.canManageGatewayInfra !== false;
     const canManageConfig = cluster?.canManageGatewayConfig !== false;
@@ -155,6 +156,7 @@ export function clusterCapabilities(cluster = {}) {
 // `Programmed` condition behind `gatewayReady` can stay true. `gatewayRunning`
 // reports the Deployment's ready replicas, which is what separates a stopped
 // Gateway (grey) from a running one (green) or a broken one (amber).
+// eslint-disable-next-line react-refresh/only-export-components
 export function clusterDot(cluster) {
     if (cluster.authError) return 'unhealthy';
     if (cluster.gatewayState === 'unknown') return 'unknown';
@@ -163,6 +165,7 @@ export function clusterDot(cluster) {
     return cluster.gatewayReady ? 'active' : 'degraded';
 }
 
+// eslint-disable-next-line react-refresh/only-export-components
 export function gatewayDetail(cluster) {
     if (cluster.authError) return 'authentication failed';
     if (cluster.gatewayState === 'unknown') {
@@ -184,6 +187,7 @@ export function gatewayDetail(cluster) {
 // scales it to zero replicas) leaves it `installed`. Pair it with `ippReady`
 // the same way the Gateway box pairs `gatewayState` with `gatewayReady`, so a
 // stopped processor is not reported as running.
+// eslint-disable-next-line react-refresh/only-export-components
 export function ippDot(cluster) {
     if (cluster.authError) return 'unhealthy';
     if (cluster.ippState === 'unknown') return 'unknown';
@@ -191,6 +195,7 @@ export function ippDot(cluster) {
     return cluster.ippReady ? 'active' : 'stopped';
 }
 
+// eslint-disable-next-line react-refresh/only-export-components
 export function ippDetailText(cluster) {
     if (cluster.authError) return 'authentication failed';
     if (cluster.ippState === 'unknown') {
@@ -470,6 +475,16 @@ export function DataPlaneTopology({
                                         {cluster.clusterName || cluster.clusterId}
                                     </span>
                                     {caps.isNonAdmin && <Badge tone="warning" size="xs">Non-Admin</Badge>}
+                                    {cluster.authzState && cluster.authzState !== 'matches' && (
+                                        <Badge tone="warning" size="xs" title={`Gateway authorization policy: ${cluster.authzState}`}>
+                                            Authz {cluster.authzState}
+                                        </Badge>
+                                    )}
+                                    {cluster.gatewayRepairRequired && (
+                                        <Badge tone="danger" size="xs" title="Gateway configuration needs an administrator repair">
+                                            Gateway repair
+                                        </Badge>
+                                    )}
                                     {cluster.authError && (
                                         <Badge tone="danger" size="xs" title={cluster.authError}>Auth error</Badge>
                                     )}

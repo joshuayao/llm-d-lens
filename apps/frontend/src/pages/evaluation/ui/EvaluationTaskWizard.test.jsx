@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { readFileSync } from 'node:fs';
 import { act, createElement } from 'react';
 import { createRoot } from 'react-dom/client';
 import { renderToStaticMarkup } from 'react-dom/server';
@@ -1411,4 +1412,12 @@ test('EvaluationDashboard opens shared Modal handoff for workflow retry (403) an
             assert.equal(deleteAttempts, 2);
         },
     );
+});
+
+test('Gateway handoff action is permission-gated and its open failure stays in the modal', () => {
+    const source = readFileSync(new URL('./EvaluationDashboard.jsx', import.meta.url), 'utf8');
+
+    assert.match(source, /can\('model-service:gateway:manage'\) \|\| can\('model-service:gateway:reconcile'\)/);
+    assert.match(source, /setGatewayHandoff\(\{\s*\n\s*handoff: null/);
+    assert.match(source, /!gatewayHandoff\?\.handoff && gatewayHandoff\?\.error/);
 });

@@ -87,6 +87,18 @@ export function normalizeHandoffMode(mode) {
     return HANDOFF_MODES.has(mode) ? mode : 'routes';
 }
 
+export function gatewayAuthzBlock(connection, clusterId) {
+    const clusters = Array.isArray(connection?.clusters) ? connection.clusters : [];
+    const cluster = clusterId ? clusters.find((item) => item.clusterId === clusterId) : null;
+    const authzState = cluster?.authzState || null;
+    const gatewayRepairRequired = cluster?.gatewayRepairRequired === true;
+    return {
+        blocked: gatewayRepairRequired || (authzState !== null && authzState !== 'matches'),
+        authzState,
+        gatewayRepairRequired,
+    };
+}
+
 export function buildHandoffModalState(handoff, { clusterId = '', clusters = [], verifyResult = null, error = '' } = {}) {
     if (!handoff) return null;
     const resolvedId = handoff.clusterId || clusterId;

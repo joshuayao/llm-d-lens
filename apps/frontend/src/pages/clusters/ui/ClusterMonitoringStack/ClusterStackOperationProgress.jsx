@@ -21,7 +21,7 @@ import {
 } from 'lucide-react';
 import { Badge, Button, Panel, Spinner, StatusChip } from '../../../../shared/ui';
 import { FormError } from '../../../../shared/ui/FormError';
-import { copyText } from '../../../../shared/lib/clipboard';
+import { PASTE_SAFE_SCRIPT_HINT, copyText, wrapScriptForClipboard } from '../../../../shared/lib/clipboard';
 import { downloadBlob } from '../../../../shared/lib/download';
 
 function duration(startedAt, finishedAt, now) {
@@ -186,7 +186,7 @@ export function MonitoringAdminScriptPanel({
         if (!hasScript) return;
         setLocalError('');
         try {
-            await copyText(script);
+            await copyText(wrapScriptForClipboard(script));
             setCopied(true);
             if (copyTimerRef.current) window.clearTimeout(copyTimerRef.current);
             copyTimerRef.current = window.setTimeout(() => setCopied(false), 1500);
@@ -261,6 +261,7 @@ export function MonitoringAdminScriptPanel({
                         </Button>
                     )}
                 </div>
+                {hasScript && <p className="text-[11px] text-theme-muted">{PASTE_SAFE_SCRIPT_HINT}</p>}
             </div>
 
             {noticeMessage && (

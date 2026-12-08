@@ -33,6 +33,9 @@ export function ClusterConnectionCard({ cluster, copiedValue = '', onCopy }) {
                 {cluster.reconcileStatus === 'admin_handoff_required' && (
                     <Badge tone="warning" size="xs">Route sync pending</Badge>
                 )}
+                {cluster.authzState && cluster.authzState !== 'matches' && (
+                    <Badge tone="warning" size="xs">Authz {cluster.authzState}</Badge>
+                )}
                 <Badge tone="info" size="xs">{cluster.provider || 'gateway'}</Badge>
             </div>
             <div className="flex min-w-0 items-center gap-2 rounded-lg border border-theme-border bg-theme-bg p-2.5">

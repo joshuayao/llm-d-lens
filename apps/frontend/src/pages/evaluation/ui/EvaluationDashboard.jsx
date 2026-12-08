@@ -47,7 +47,9 @@ import { CartesianGrid, Line, LineChart, ResponsiveContainer, Tooltip, XAxis, YA
 import { deleteConfigurationArtifact, loadConfigurationArtifacts, renderConfiguration, saveConfiguration } from "../../optimization";
 import { loadGuideCatalog, planGuideDeployment } from "../../optimization";
 import { listDeploymentExecutions } from "../../optimization";
-import { listModelNames } from "../../model-service";
+import { getGatewayRemediation, getModelServiceConnection, listModelNames, performHandoffRecheck, performHandoffScriptRefresh } from "../../model-service";
+import { buildHandoffModalState, gatewayAuthzBlock } from "../../model-service/model/modelService";
+import { ModelServiceHandoffPanel } from "../../model-service/ui/ModelService/ModelServiceAdminPage";
 import { MultiSelectDropdown } from "../../../shared/ui/MultiSelectDropdown";
 import { Modal } from "../../../shared/ui/Modal";
 import { ModuleHeader } from "../../../shared/ui/ModuleHeader";
@@ -306,6 +308,9 @@ export default function EvaluationDashboard({ onNavigate }) {
     const [includeRawVllm, setIncludeRawVllm] = useState(false);
     const [targetId, setTargetId] = useState("");
     const [modelServices, setModelServices] = useState([]);
+    const [gatewayConnection, setGatewayConnection] = useState({ clusters: [] });
+    const [gatewayHandoff, setGatewayHandoff] = useState(null);
+    const [gatewayHandoffLoading, setGatewayHandoffLoading] = useState(false);
     const [apiToken, setApiToken] = useState("");
     const apiTokenValid = /^lens-mk-\S+$/.test(apiToken.trim());
     const [configurationTab, setConfigurationTab] = useState("select");
@@ -352,6 +357,18 @@ export default function EvaluationDashboard({ onNavigate }) {
         };
     }, []);
     const selectedArtifactObjects = artifacts.filter((artifact) => selectedArtifacts.includes(artifact.artifact_id));
+    const selectedEvaluationModelService = useMemo(
+        () => modelServices.find((item) => item.id === targetId),
+        [modelServices, targetId],
+    );
+    const gatewayAuthz = useMemo(
+        () => gatewayAuthzBlock(
+            gatewayConnection,
+            mode === "existing" ? selectedEvaluationModelService?.clusterId : null,
+        ),
+        [gatewayConnection, mode, selectedEvaluationModelService],
+    );
+    const gatewayAuthzBlocked = gatewayAuthz.blocked;
     const selectedClusterSessions = [...new Set(selectedArtifactObjects.map((artifact) => artifact.deployable_configuration?.provenance?.cluster_ref?.session_id).filter(Boolean))];
     const selectedClusterNames = [...new Set(selectedArtifactObjects.map((artifact) => artifactDetails(artifact).cluster).filter(Boolean))];
     const selectedGuides = [...new Set(selectedArtifactObjects.map((artifact) => artifact.deployable_configuration?.provider_ref).filter(Boolean))];
@@ -391,6 +408,12 @@ export default function EvaluationDashboard({ onNavigate }) {
             setModelServices(items);
             setTargetId(current => items.some(item => item.id === current) ? current : items[0]?.id || "");
         }).catch(nextError => { if (active) setError(nextError.message); });
+        getModelServiceConnection().then(connection => {
+            if (!active) return;
+            setGatewayConnection(Array.isArray(connection?.clusters) ? connection : { clusters: [] });
+        }).catch(() => {
+            if (active) setGatewayConnection({ clusters: [] });
+        });
         return () => { active = false; };
     }, [isNewTaskOpen]);
 
@@ -760,7 +783,60 @@ export default function EvaluationDashboard({ onNavigate }) {
         return savedArtifacts;
     };
 
+    const refreshGatewayConnection = async () => {
+        try {
+            const connection = await getModelServiceConnection();
+            setGatewayConnection(Array.isArray(connection?.clusters) ? connection : { clusters: [] });
+        } catch {
+            // Keep the last known gateway state; the Launch guard is best-effort.
+        }
+    };
+
+    const openGatewayHandoff = async () => {
+        const clusterId = selectedEvaluationModelService?.clusterId;
+        if (!clusterId) return;
+        setGatewayHandoffLoading(true);
+        setError("");
+        try {
+            const handoff = await getGatewayRemediation(clusterId, { mode: "gateway_repair" });
+            setGatewayHandoff(buildHandoffModalState(handoff, {
+                clusterId,
+                clusters: gatewayConnection.clusters || [],
+            }));
+        } catch (nextError) {
+            // Open the modal with the failure so the operator sees it in place
+            // instead of only in the page-level error banner.
+            setGatewayHandoff({
+                handoff: null,
+                clusterName: selectedEvaluationModelService?.clusterName || clusterId,
+                verifyResult: null,
+                busy: false,
+                refreshing: false,
+                error: `Unable to open gateway administrator handoff: ${nextError.message}`,
+            });
+        } finally {
+            setGatewayHandoffLoading(false);
+        }
+    };
+
+    const recheckGatewayHandoff = () => performHandoffRecheck({
+        handoffModal: gatewayHandoff,
+        setHandoffModal: setGatewayHandoff,
+        setStatus: setGatewayConnection,
+        load: refreshGatewayConnection,
+    });
+
+    const refreshGatewayHandoffScript = () => performHandoffScriptRefresh({
+        handoffModal: gatewayHandoff,
+        setHandoffModal: setGatewayHandoff,
+        setStatus: setGatewayConnection,
+    });
+
     const createTask = async () => {
+        if (gatewayAuthzBlocked) {
+            setError("Gateway authorization needs an administrator repair.");
+            return;
+        }
         if (mode === "existing" && !apiTokenValid) {
             setError("Model access token must start with lens-mk-.");
             return;
@@ -1516,6 +1592,17 @@ export default function EvaluationDashboard({ onNavigate }) {
 
             <Modal isOpen={isNewTaskOpen} onClose={() => setIsNewTaskOpen(false)} size="xl" className="!max-w-4xl !border-cyan-500/20 !bg-[#070b13] shadow-[0_24px_80px_rgba(2,6,23,.72)]" title={<div><p className="text-[8px] font-bold uppercase tracking-[0.22em] text-cyan-400">Evaluation workflow</p><h2 className="mt-0.5 text-lg font-bold text-slate-100">Create a new task</h2></div>} subtitle="Choose a target, configure traffic, then launch a reproducible benchmark.">
                 <div ref={wizardTopRef} className="relative mx-auto min-w-0 max-w-4xl scroll-mt-4 space-y-4 overflow-x-hidden"><div className="pointer-events-none absolute -right-20 -top-20 h-52 w-52 rounded-full bg-cyan-500/[0.05] blur-3xl" />
+                    {gatewayAuthzBlocked && (
+                        <div role="status" className="relative flex flex-wrap items-center gap-2 rounded-lg border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-xs text-amber-200">
+                            <AlertTriangle className="h-4 w-4 shrink-0" aria-hidden="true" />
+                            <span className="min-w-0 flex-1">Gateway authorization needs an administrator repair.</span>
+                            {(can('model-service:gateway:manage') || can('model-service:gateway:reconcile')) && (
+                                <Button variant="outline" size="xs" onClick={openGatewayHandoff} isLoading={gatewayHandoffLoading}>
+                                    Open administrator handoff
+                                </Button>
+                            )}
+                        </div>
+                    )}
                     <ol className="relative grid grid-cols-2 gap-2" aria-label="Task creation progress">{["Configuration", "Benchmark & comparison"].map((label, index) => <li key={label} className="min-w-0"><button type="button" disabled={index > wizardStep} onClick={() => goToWizardStep(index)} className="w-full text-left disabled:cursor-not-allowed"><div className={`h-1.5 rounded-full transition-colors ${index <= wizardStep ? "bg-gradient-to-r from-cyan-400 to-blue-500 shadow-[0_0_12px_rgba(34,211,238,.3)]" : "bg-slate-800"}`} /><div className={`mt-2 text-[9px] font-bold uppercase tracking-wider ${index === wizardStep ? "text-cyan-300" : index < wizardStep ? "text-slate-400 hover:text-cyan-200" : "text-slate-600"}`}>{index + 1}. {label}</div></button></li>)}</ol>
                     {wizardStep === 0 && <>
                     <section className="relative rounded-xl border border-slate-800/80 bg-[#0a0f1b]/80 p-3"><div className="mb-3 flex items-center gap-2.5"><span className="flex h-6 w-6 items-center justify-center rounded-md border border-cyan-500/25 bg-cyan-500/10 text-[9px] font-black text-cyan-300">01</span><div><h3 className="text-xs font-bold text-slate-100">Choose evaluation target</h3><p className="text-[9px] text-slate-500">Deploy configurations for comparison or benchmark a live endpoint.</p></div></div><div className="grid gap-2 md:grid-cols-2">
@@ -1610,7 +1697,7 @@ export default function EvaluationDashboard({ onNavigate }) {
                         {mode === "deploy" && <label className={`mt-3 flex cursor-pointer items-start gap-3 rounded-xl border p-3 ${preserveDeployment ? "border-cyan-400/40 bg-cyan-400/[0.07]" : "border-slate-800 bg-slate-950/40"}`}><input type="checkbox" checked={preserveDeployment} onChange={(event) => setPreserveDeployment(event.target.checked)} className="mt-0.5 accent-cyan-400" /><span><span className="block text-xs font-semibold text-slate-200">Keep deployment namespace after evaluation</span><span className="mt-1 block text-[10px] leading-4 text-slate-500">Preserve the generated namespace and ready endpoint for Monitoring. Cleanup must be performed manually later.</span></span></label>}
                     </section>}
 
-                    <div ref={wizardNextRef} className="sticky -bottom-4 z-20 flex flex-wrap items-center justify-between gap-3 rounded-lg border border-slate-700/70 bg-[#090e18]/95 p-2.5 shadow-[0_-10px_30px_rgba(2,6,23,.6)] backdrop-blur-xl"><div className="flex items-center gap-2"><span className={`h-2 w-2 rounded-full ${mode === "deploy" ? selectedArtifacts.length && selectedClusterSessions.length === 1 ? "bg-emerald-400 shadow-[0_0_8px_#34d399]" : "bg-amber-400" : targetId && apiTokenValid ? "bg-emerald-400 shadow-[0_0_8px_#34d399]" : "bg-amber-400"}`} /><p className="text-[10px] text-slate-400">{mode === "deploy" ? `${selectedArtifacts.length} configuration${selectedArtifacts.length === 1 ? "" : "s"} selected` : targetId ? (apiTokenValid ? "Endpoint ready" : "Enter a model access token") : "Select a model service"}</p></div><div className="flex gap-2"><button onClick={() => setIsNewTaskOpen(false)} className="h-8 rounded-md border border-slate-700 px-3 text-[10px] text-slate-300 hover:bg-slate-800">Cancel</button>{wizardStep === 1 && <button onClick={() => goToWizardStep(0)} className="inline-flex h-8 items-center gap-1 rounded-md border border-slate-700 px-3 text-[10px] text-slate-300 hover:bg-slate-800"><ChevronLeft className="h-3.5 w-3.5" />Back</button>}{wizardStep === 0 ? <button disabled={mode === "deploy" ? !selectedArtifacts.length || selectedClusterSessions.length !== 1 : !targetId || !apiTokenValid} onClick={() => goToWizardStep(1)} className="inline-flex h-8 items-center gap-1.5 rounded-md bg-sky-500 px-4 text-[10px] font-bold text-white hover:bg-sky-400 disabled:cursor-not-allowed disabled:opacity-40">Next<ChevronRight className="h-3.5 w-3.5" /></button> : <button disabled={busy} onClick={createTask} className="inline-flex h-8 items-center gap-1.5 rounded-md bg-sky-500 px-4 text-[10px] font-bold text-white shadow-[0_6px_18px_rgba(14,165,233,.2)] hover:bg-sky-400 disabled:cursor-not-allowed disabled:opacity-40">{busy ? <RefreshCw className="h-3.5 w-3.5 animate-spin" /> : <Play className="h-3.5 w-3.5" />}Launch evaluation</button>}</div></div>
+                    <div ref={wizardNextRef} className="sticky -bottom-4 z-20 flex flex-wrap items-center justify-between gap-3 rounded-lg border border-slate-700/70 bg-[#090e18]/95 p-2.5 shadow-[0_-10px_30px_rgba(2,6,23,.6)] backdrop-blur-xl"><div className="flex items-center gap-2"><span className={`h-2 w-2 rounded-full ${mode === "deploy" ? selectedArtifacts.length && selectedClusterSessions.length === 1 ? "bg-emerald-400 shadow-[0_0_8px_#34d399]" : "bg-amber-400" : targetId && apiTokenValid ? "bg-emerald-400 shadow-[0_0_8px_#34d399]" : "bg-amber-400"}`} /><p className="text-[10px] text-slate-400">{mode === "deploy" ? `${selectedArtifacts.length} configuration${selectedArtifacts.length === 1 ? "" : "s"} selected` : targetId ? (apiTokenValid ? "Endpoint ready" : "Enter a model access token") : "Select a model service"}</p></div><div className="flex gap-2"><button onClick={() => setIsNewTaskOpen(false)} className="h-8 rounded-md border border-slate-700 px-3 text-[10px] text-slate-300 hover:bg-slate-800">Cancel</button>{wizardStep === 1 && <button onClick={() => goToWizardStep(0)} className="inline-flex h-8 items-center gap-1 rounded-md border border-slate-700 px-3 text-[10px] text-slate-300 hover:bg-slate-800"><ChevronLeft className="h-3.5 w-3.5" />Back</button>}{wizardStep === 0 ? <button disabled={mode === "deploy" ? !selectedArtifacts.length || selectedClusterSessions.length !== 1 : !targetId || !apiTokenValid} onClick={() => goToWizardStep(1)} className="inline-flex h-8 items-center gap-1.5 rounded-md bg-sky-500 px-4 text-[10px] font-bold text-white hover:bg-sky-400 disabled:cursor-not-allowed disabled:opacity-40">Next<ChevronRight className="h-3.5 w-3.5" /></button> : <button disabled={busy || gatewayAuthzBlocked} onClick={createTask} className="inline-flex h-8 items-center gap-1.5 rounded-md bg-sky-500 px-4 text-[10px] font-bold text-white shadow-[0_6px_18px_rgba(14,165,233,.2)] hover:bg-sky-400 disabled:cursor-not-allowed disabled:opacity-40">{busy ? <RefreshCw className="h-3.5 w-3.5 animate-spin" /> : <Play className="h-3.5 w-3.5" />}Launch evaluation</button>}</div></div>
                 </div>
             </Modal>
 
@@ -1663,6 +1750,45 @@ export default function EvaluationDashboard({ onNavigate }) {
                         onConfirmChange={(checked) => setHandoffModal(prev => (prev && prev.kind === "cleanup" ? { ...prev, confirmed: checked } : prev))}
                         onConfirmDelete={() => verifyDashboardCleanupAndDelete({ forceDeleteRecord: true })}
                     />
+                )}
+            </Modal>
+
+            <Modal
+                isOpen={Boolean(gatewayHandoff)}
+                onClose={() => {
+                    if (!gatewayHandoff?.busy && !gatewayHandoff?.refreshing) setGatewayHandoff(null);
+                }}
+                title="Orchestration administrator gateway handoff"
+                subtitle={gatewayHandoff?.clusterName || ""}
+                size="lg"
+                closeOnBackdrop={!gatewayHandoff?.busy && !gatewayHandoff?.refreshing}
+                closeOnEscape={!gatewayHandoff?.busy && !gatewayHandoff?.refreshing}
+                footer={(
+                    <Button
+                        variant="secondary"
+                        disabled={Boolean(gatewayHandoff?.busy || gatewayHandoff?.refreshing)}
+                        onClick={() => setGatewayHandoff(null)}
+                    >
+                        Close
+                    </Button>
+                )}
+            >
+                {gatewayHandoff?.handoff && (
+                    <ModelServiceHandoffPanel
+                        handoff={gatewayHandoff.handoff}
+                        verifyResult={gatewayHandoff.verifyResult}
+                        clusterName={gatewayHandoff.clusterName}
+                        onRecheck={recheckGatewayHandoff}
+                        onRefreshScript={refreshGatewayHandoffScript}
+                        busy={Boolean(gatewayHandoff.busy)}
+                        refreshing={Boolean(gatewayHandoff.refreshing)}
+                        error={gatewayHandoff.error}
+                    />
+                )}
+                {!gatewayHandoff?.handoff && gatewayHandoff?.error && (
+                    <p role="alert" className="rounded-lg border border-rose-500/40 bg-rose-500/10 px-4 py-3 text-xs text-rose-300">
+                        {gatewayHandoff.error}
+                    </p>
                 )}
             </Modal>
         </ModulePage>

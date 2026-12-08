@@ -24,6 +24,7 @@ import {
     createResumeGate,
     defaultMonitoringNamespace,
     defaultStorageNamespace,
+    deletionKeepsLensNamespace,
     executeDisabledReason,
     executionCompletedForPlan,
     executionFailureAction,
@@ -47,6 +48,7 @@ import {
     planSyncFromPermissionReport,
     planToWizardFields,
     plannedStorageVolumeName,
+    preferredStorageCandidate,
     proxyFieldsFromCluster,
     resolveLensNamespace,
     resolveStackRowStatus,
@@ -62,7 +64,11 @@ import {
     storageNamespaceValid,
     storageStepValid,
     applyReuseDefaults,
+    componentReused,
     reuseComponentLabel,
+    reuseResetFields,
+    reuseSummaries,
+    shouldResetReuseForInspection,
     validateContainerImageRef,
     verificationBlocksRun,
     verificationFailureAction,
@@ -2735,4 +2741,557 @@ test('a user-supplied adopted source is marked on the plan', () => {
 
     assert.equal(plan.storage.hostPath, '/mnt/data/huggingface-cache');
     assert.equal(plan.storage.adoptExisting.sourceSupplied, true);
+});
+
+const REUSABLE_INSPECTION = {
+    ...REUSE_INSPECTION,
+    gateway: {
+        name: 'lens-inference-gateway',
+        namespace: 'lens-system-josh-1',
+        provider: 'istio',
+        healthy: true,
+    },
+    hfSecret: { name: 'hf-token-926f1a64', namespace: 'lens-system-josh-1' },
+    storage: {
+        ...REUSE_INSPECTION.storage,
+        kind: 'local-disk',
+        hostPath: '/mnt/data/huggingface-cache',
+        source: 'admin-record',
+        sourceVerified: true,
+    },
+    components: [
+        ...REUSE_INSPECTION.components,
+        { key: 'gateway.authz', state: 'skipped-existing' },
+        { key: 'inotify', state: 'running' },
+        { key: 'accelerator:intel:dra', state: 'installed' },
+        { key: 'monitoring', state: 'skipped-existing' },
+        { key: 'monitoring.grafana', state: 'skipped-existing' },
+    ],
+};
+
+test('reuse summaries expose only items the inspection proved reusable', () => {
+    const reuse = reuseSummaries(REUSABLE_INSPECTION);
+
+    assert.equal(componentReused(REUSABLE_INSPECTION, 'gateway.crds'), true);
+    assert.deepEqual(reuse.gateway, {
+        provider: 'istio',
+        name: 'lens-inference-gateway',
+        namespace: 'lens-system-josh-1',
+    });
+    assert.deepEqual(reuse.authz, { namespace: 'lens-system-josh-1', host: '' });
+    assert.deepEqual(reuse.inotify, { namespace: 'lens-system-josh-1' });
+    assert.deepEqual(reuse.accelerators, {
+        namespace: 'lens-system-josh-1',
+        items: [{ vendor: 'intel', mode: 'dra' }],
+    });
+    assert.deepEqual(reuse.monitoring, {
+        namespace: 'monitoring',
+        grafanaNamespace: 'monitoring',
+        grafanaReused: true,
+    });
+    assert.deepEqual(reuse.hfSecret, { name: 'hf-token-926f1a64', namespace: 'lens-system-josh-1' });
+    assert.equal(reuse.storage.pvcName, 'prism-storage-storage-07754e68');
+    assert.equal(reuse.storage.kind, 'local-disk');
+    assert.equal(reuse.storage.capacity, '50Gi');
+    assert.equal(reuse.storage.sourceVerified, true);
+});
+
+test('reuse summaries keep inputs when evidence is missing, unhealthy or unknown', () => {
+    const inspection = {
+        ...REUSABLE_INSPECTION,
+        gateway: null,
+        hfSecret: null,
+        storage: { ...REUSABLE_INSPECTION.storage, kind: null },
+        components: [
+            { key: 'gateway.authz', state: 'unhealthy' },
+            { key: 'inotify', state: 'unknown' },
+            { key: 'accelerator:intel:dra', state: 'version-mismatch' },
+            { key: 'monitoring', state: 'error' },
+        ],
+        suggestions: {
+            ...REUSABLE_INSPECTION.suggestions,
+            hfTokenSecret: undefined,
+        },
+    };
+
+    const reuse = reuseSummaries(inspection);
+
+    assert.equal(reuse.gateway, null);
+    assert.equal(reuse.authz, null);
+    assert.equal(reuse.inotify, null);
+    assert.equal(reuse.accelerators, null);
+    assert.equal(reuse.monitoring, null);
+    assert.equal(reuse.hfSecret, null);
+    // The retained volume's source is unknown, so the operator still supplies it.
+    assert.equal(reuse.storage, null);
+    assert.deepEqual(reuseSummaries({ exists: false }), {
+        gateway: null,
+        gatewayCandidates: [],
+        gatewayProviderKnown: false,
+        authz: null,
+        inotify: null,
+        accelerators: null,
+        monitoring: null,
+        monitoringCandidates: [],
+        hfSecret: null,
+        storage: null,
+        storageCandidates: [],
+    });
+});
+
+test('reused items keep their plan values and do not block the gateway step', () => {
+    const fields = applyReuseDefaults({ lensNamespace: 'lens-system-josh-1' }, REUSABLE_INSPECTION);
+    const state = {
+        ...FULL_STATE,
+        ...fields,
+        // The inspection proves ext_authz exists, but a previous default could
+        // still be empty; the reused Gateway itself must never block Next.
+        gatewayAuthzHost: '',
+        gatewayReused: Boolean(reuseSummaries(REUSABLE_INSPECTION).gateway),
+        monitoringNamespace: 'monitoring',
+        grafanaNamespace: 'monitoring',
+        storageCapacity: '50Gi',
+    };
+
+    assert.equal(wizardStepCanAdvance('gateway', state), true);
+    assert.equal(wizardStepCanAdvance('versions', state), true);
+    assert.equal(wizardStepCanAdvance('storage', state), true);
+
+    const plan = planConfigFromWizardState(state);
+    assert.equal(plan.gateway.provider, 'istio');
+    assert.equal(plan.gateway.name, 'lens-inference-gateway');
+    assert.deepEqual(plan.accelerators.map((entry) => [entry.vendor, entry.mode]), [['intel', 'dra']]);
+    assert.equal(plan.monitoring.mode, 'existing');
+    assert.equal(plan.monitoring.namespace, 'monitoring');
+    assert.equal(plan.hfTokenSecret.tokenSource, 'existing-secret:hf-token-926f1a64');
+    assert.equal(plan.storage.adoptExisting.pvcName, 'prism-storage-storage-07754e68');
+    assert.equal(plan.storage.kind, 'local-disk');
+});
+
+test('changing the Lens namespace resets every reuse-derived field', () => {
+    const reused = {
+        ...FULL_STATE,
+        ...applyReuseDefaults({ lensNamespace: 'lens-system-josh-1' }, REUSABLE_INSPECTION),
+        monitoringNamespace: 'monitoring',
+        grafanaNamespace: 'monitoring',
+        storageCapacity: '50Gi',
+    };
+    const reset = reuseResetFields({ lensHosts: ['lens.example.com'] });
+
+    assert.deepEqual(reset.selectedAccelerators, {});
+    assert.equal(reset.monitoringMode, 'managed');
+    assert.equal(reset.monitoringNamespace, '');
+    assert.equal(reset.secretName, 'lens-hf-token');
+    assert.equal(reset.secretNamespace, '');
+    assert.equal(reset.storageAdoptExisting, null);
+    assert.equal(reset.storageAdoptSourceUnknown, false);
+    assert.equal(reset.storageCapacity, '');
+    assert.equal(reset.hostPath, '');
+    assert.equal(reset.gatewayAuthzHost, 'lens.example.com');
+
+    const state = { ...reused, ...reset, hfToken: '', hfTokenSaved: false };
+    const plan = planConfigFromWizardState(state);
+    assert.deepEqual(plan.accelerators, []);
+    assert.equal(plan.monitoring.mode, 'managed');
+    assert.equal(plan.monitoring.namespace, state.lensNamespace);
+    assert.equal(plan.hfTokenSecret.tokenSource, 'create-secret');
+    // Nothing is configured for the new namespace until Storage is filled in.
+    assert.equal(plan.storage.kind, 'none');
+    assert.equal(plan.stack.imagePrepullEnabled, false);
+});
+
+test('the wizard renders reuse summaries in place of inputs and resets them on a namespace change', () => {
+    const source = readFileSync(new URL('./CreateClusterWizard.jsx', import.meta.url), 'utf8');
+
+    assert.match(source, /const reuse = useMemo\(\(\) => reuseSummaries\(reuseInspection\), \[reuseInspection\]\)/);
+    assert.match(source, /function ReuseSummary/);
+    for (const item of ['gateway', 'authz', 'inotify', 'accelerators', 'monitoring', 'hfSecret']) {
+        assert.match(source, new RegExp(`reuse\\.${item} \\?`), item);
+    }
+    assert.match(source, /storageSummaryVisible \?/);
+    assert.match(source, /storagePickerVisible/);
+    assert.match(source, /reuse\.monitoringCandidates\.length > 0/);
+    assert.match(source, /if \(namespaceChanged\) resetReuseState\(\);/);
+    assert.match(source, /const keepExistingNamespace = reuseInspection\?\.exists === true;/);
+});
+
+test('a fresh inspection without reuse evidence keeps operator inputs', () => {
+    // Back -> Next on a namespace that never proved reuse must not wipe the
+    // fields the operator just filled in.
+    assert.equal(shouldResetReuseForInspection(null, { exists: false }), false);
+    assert.equal(shouldResetReuseForInspection({ exists: false }, { exists: false }), false);
+    // Losing earlier reuse evidence does invalidate the reused values.
+    assert.equal(shouldResetReuseForInspection({ exists: true }, { exists: false }), true);
+    assert.equal(shouldResetReuseForInspection({ exists: true }, null), true);
+    // A reusable namespace keeps its values and is re-applied, not reset.
+    assert.equal(shouldResetReuseForInspection(null, { exists: true }), false);
+    assert.equal(shouldResetReuseForInspection({ exists: true }, { exists: true }), false);
+
+    const source = readFileSync(new URL('./CreateClusterWizard.jsx', import.meta.url), 'utf8');
+    assert.match(
+        source,
+        /else if \(shouldResetReuseForInspection\(reuseInspection, inspection\)\) \{[\s\S]*resetReuseState\(\);/,
+    );
+});
+
+test('an existing HF secret is restored from the plan into wizard state, not read back from the plan', () => {
+    const fields = planToWizardFields({
+        ...STORED_PLAN,
+        hfTokenSecret: {
+            tokenSource: 'existing-secret:hf-token-926f1a64',
+            secretName: 'hf-token-926f1a64',
+            secretNamespace: 'lens-system-josh-1',
+            secretNamespaceMode: 'existing',
+        },
+    });
+    assert.equal(fields.hfTokenExternal, true);
+    assert.equal(planToWizardFields(STORED_PLAN).hfTokenExternal, false);
+
+    const source = readFileSync(new URL('./CreateClusterWizard.jsx', import.meta.url), 'utf8');
+    assert.equal(source.includes('plan?.hfTokenSecret?.tokenSource'), false);
+    assert.match(source, /const hfTokenExternal = Boolean\(hfTokenExternalReuse\);/);
+    assert.match(source, /const hfSecretNamespace = hfTokenExternal\s*\n\s*\? \(secretNamespace \|\| lensNamespace\)/);
+});
+
+test('applyReuseDefaults falls back to the inspection storage capacity', () => {
+    const inspection = {
+        ...REUSE_INSPECTION,
+        storage: {
+            ...REUSE_INSPECTION.storage,
+            kind: 'local-disk',
+            capacity: '75Gi',
+        },
+        suggestions: {
+            ...REUSE_INSPECTION.suggestions,
+            storage: {
+                adoptExisting: {
+                    pvcName: 'prism-storage-storage-07754e68',
+                    pvName: 'prism-storage-storage-07754e68',
+                    ownerId: 'storage-07754e68',
+                },
+            },
+        },
+    };
+
+    const fields = applyReuseDefaults({ lensNamespace: 'lens-system-josh-1', storageCapacity: '10Gi' }, inspection);
+    assert.equal(fields.storageCapacity, '75Gi');
+});
+
+test('a reused authz also satisfies the gateway step and the plan carries it', () => {
+    const source = readFileSync(new URL('./CreateClusterWizard.jsx', import.meta.url), 'utf8');
+    assert.match(source, /gatewayReused: Boolean\(reuse\.gateway \|\| reuse\.authz\)/);
+
+    const state = {
+        ...FULL_STATE,
+        gatewayProvider: 'istio',
+        gatewayAuthzHost: '',
+        gatewayReused: true,
+    };
+    assert.equal(wizardStepCanAdvance('gateway', state), true);
+    assert.equal(planConfigFromWizardState(state).gateway.authzHost, '');
+});
+
+test('applyReuseDefaults carries the existing namespace, gateway class and storage name into the plan', () => {
+    const inspection = {
+        ...REUSABLE_INSPECTION,
+        suggestions: {
+            ...REUSABLE_INSPECTION.suggestions,
+            gateway: {
+                ...REUSABLE_INSPECTION.suggestions.gateway,
+                providerKnown: true,
+                gatewayClassName: 'istio-admin',
+            },
+            storage: {
+                adoptExisting: {
+                    pvcName: 'prism-storage-storage-07754e68',
+                    pvName: 'prism-storage-storage-07754e68',
+                    ownerId: 'storage-07754e68',
+                    storageName: 'team-cache',
+                    capacity: '50Gi',
+                    accessMode: 'ReadWriteMany',
+                },
+            },
+        },
+    };
+    const fields = applyReuseDefaults({ lensNamespace: 'lens-system-josh-1' }, inspection);
+    assert.equal(fields.gatewayNamespaceMode, 'existing');
+    assert.equal(fields.gatewayClassName, 'istio-admin');
+    assert.equal(fields.storageName, 'team-cache');
+
+    const plan = planConfigFromWizardState({ ...FULL_STATE, ...fields, storageCapacity: '50Gi' });
+    assert.equal(plan.gateway.namespaceMode, 'existing');
+    assert.equal(plan.gateway.gatewayClassName, 'istio-admin');
+    assert.equal(plan.storage.adoptExisting.storageName, 'team-cache');
+    assert.equal(plan.modelCache.storageVolumeRef, 'team-cache');
+
+    const restored = planToWizardFields(plan);
+    assert.equal(restored.gatewayNamespaceMode, 'existing');
+    assert.equal(restored.gatewayClassName, 'istio-admin');
+});
+
+test('gateway reuse waits for a single candidate with a known provider', () => {
+    const candidates = [
+        { name: 'gw-a', gatewayClassName: 'istio', provider: 'istio', healthy: true, namespace: 'lens-system-josh-1' },
+        { name: 'gw-b', gatewayClassName: 'istio', provider: 'istio', healthy: true, namespace: 'lens-system-josh-1' },
+    ];
+    const multiple = reuseSummaries({ ...REUSABLE_INSPECTION, gatewayCandidates: candidates });
+    assert.equal(multiple.gateway, null);
+    assert.equal(multiple.gatewayCandidates.length, 2);
+
+    // The picker preselects the first healthy candidate with a known provider.
+    const preselected = applyReuseDefaults({ lensNamespace: 'lens-system-josh-1' }, {
+        ...REUSABLE_INSPECTION,
+        gatewayCandidates: [
+            { name: 'gw-unhealthy', provider: 'istio', healthy: false, namespace: 'lens-system-josh-1' },
+            { name: 'gw-unknown', provider: '', healthy: true, namespace: 'lens-system-josh-1' },
+            { name: 'gw-known', gatewayClassName: 'istio', provider: 'istio', healthy: true, namespace: 'lens-system-josh-1' },
+        ],
+    });
+    assert.equal(preselected.gatewayName, 'gw-known');
+    assert.equal(preselected.gatewayProvider, 'istio');
+
+    const unknownProvider = reuseSummaries({
+        ...REUSABLE_INSPECTION,
+        suggestions: {
+            ...REUSABLE_INSPECTION.suggestions,
+            gateway: { ...REUSABLE_INSPECTION.suggestions.gateway, providerKnown: false },
+        },
+    });
+    assert.equal(unknownProvider.gateway, null);
+    assert.equal(unknownProvider.gatewayProviderKnown, false);
+
+    const single = reuseSummaries({
+        ...REUSABLE_INSPECTION,
+        gatewayCandidates: [{
+            name: 'lens-gw',
+            gatewayClassName: 'istio-class',
+            provider: 'istio',
+            healthy: true,
+            namespace: 'lens-system-josh-1',
+        }],
+    });
+    assert.equal(single.gateway.gatewayClassName, 'istio-class');
+
+    const source = readFileSync(new URL('./CreateClusterWizard.jsx', import.meta.url), 'utf8');
+    assert.match(source, /wizard-gateway-candidate/);
+    assert.match(source, /wizard-gateway-name/);
+    assert.match(source, /wizard-gateway-class/);
+
+    // Manual picks in an existing namespace can mirror an absent ext_authz.
+    assert.equal(wizardStepCanAdvance('gateway', {
+        gatewayProvider: 'istio',
+        gatewayAuthzHost: '',
+        gatewayNamespaceMode: 'existing',
+    }), true);
+    assert.equal(wizardStepCanAdvance('gateway', {
+        gatewayProvider: 'istio',
+        gatewayAuthzHost: '',
+        gatewayNamespaceMode: 'create',
+    }), false);
+});
+
+test('unlabelled adoptable storage is adopted by default', () => {
+    const inspection = {
+        ...REUSABLE_INSPECTION,
+        storage: null,
+        suggestions: { ...REUSABLE_INSPECTION.suggestions, storage: undefined },
+        storageCandidates: [{
+            pvcName: 'data-pvc',
+            pvName: 'data-pv',
+            storageName: 'shared-cache',
+            lensOwned: false,
+            adoptable: true,
+            kind: 'nfs',
+            capacity: '200Gi',
+            accessMode: 'ReadWriteMany',
+            nfsServer: 'nfs.example.com',
+            nfsPath: '/models',
+            source: 'live',
+            sourceVerified: true,
+        }],
+    };
+    const fields = applyReuseDefaults({ lensNamespace: 'lens-system-josh-1' }, inspection);
+    assert.equal(fields.storageAdoptExisting.pvcName, 'data-pvc');
+    assert.equal(fields.storageAdoptSourceUnknown, false);
+    assert.equal(fields.storageKind, 'nfs');
+    assert.equal(fields.storageName, 'shared-cache');
+
+    const plan = planConfigFromWizardState({ ...FULL_STATE, ...fields, storageCapacity: '200Gi' });
+    assert.equal(plan.storage.adoptExisting.pvcName, 'data-pvc');
+    assert.equal(plan.storage.adoptExisting.storageName, 'shared-cache');
+    assert.equal(plan.modelCache.storageVolumeRef, 'shared-cache');
+
+    const source = readFileSync(new URL('./CreateClusterWizard.jsx', import.meta.url), 'utf8');
+    assert.match(source, /storageSummaryVisible \?/);
+});
+
+test('several storage candidates prefer ReadWriteMany before capacity', () => {
+    const inspection = {
+        ...REUSABLE_INSPECTION,
+        storage: null,
+        suggestions: { ...REUSABLE_INSPECTION.suggestions, storage: undefined },
+        storageCandidates: [
+            {
+                pvcName: 'small-rwx-pvc', storageName: 'small', adoptable: true, kind: 'local-disk',
+                capacity: '50Gi', accessMode: 'ReadWriteMany', hostPath: '/small',
+                modelCacheSuitable: true, bound: true,
+            },
+            {
+                pvcName: 'large-rwo-pvc', storageName: 'large', adoptable: true, kind: 'nfs',
+                capacity: '500Gi', accessMode: 'ReadWriteOnce', nfsServer: 'nfs', nfsPath: '/large',
+                modelCacheSuitable: true, bound: true,
+            },
+        ],
+    };
+    const reuse = reuseSummaries(inspection);
+    assert.equal(reuse.storageCandidates[0].pvcName, 'small-rwx-pvc');
+
+    const fields = applyReuseDefaults({ lensNamespace: 'lens-system-josh-1' }, inspection);
+    assert.equal(fields.storageAdoptExisting.pvcName, 'small-rwx-pvc');
+    assert.equal(fields.storageCapacity, '50Gi');
+
+    const source = readFileSync(new URL('./CreateClusterWizard.jsx', import.meta.url), 'utf8');
+    assert.match(source, /wizard-storage-adopt/);
+    assert.match(source, /storagePickerVisible/);
+    assert.match(source, /Create a new volume/);
+});
+
+test('unsuitable or unbound PVCs are listed but never preselected', () => {
+    const inspection = {
+        ...REUSABLE_INSPECTION,
+        storage: null,
+        suggestions: { ...REUSABLE_INSPECTION.suggestions, storage: undefined },
+        storageCandidates: [
+            {
+                pvcName: 'pending-pvc', storageName: 'pending', kind: 'nfs', capacity: '500Gi',
+                accessMode: 'ReadWriteMany', nfsServer: 'nfs', nfsPath: '/pending',
+                modelCacheSuitable: false, bound: false,
+            },
+            {
+                pvcName: 'bound-pvc', storageName: 'bound', kind: 'nfs', capacity: '100Gi',
+                accessMode: 'ReadWriteMany', nfsServer: 'nfs', nfsPath: '/bound',
+                modelCacheSuitable: true, bound: true,
+            },
+        ],
+    };
+    const reuse = reuseSummaries(inspection);
+    assert.equal(reuse.storageCandidates.length, 2);
+    assert.equal(reuse.storageCandidates[0].pvcName, 'pending-pvc');
+
+    const fields = applyReuseDefaults({ lensNamespace: 'lens-system-josh-1' }, inspection);
+    assert.equal(fields.storageAdoptExisting.pvcName, 'bound-pvc');
+
+    const onlyUnsuitable = {
+        ...inspection,
+        storageCandidates: [inspection.storageCandidates[0]],
+    };
+    assert.equal(preferredStorageCandidate(onlyUnsuitable), null);
+    assert.equal(applyReuseDefaults({ lensNamespace: 'lens-system-josh-1' }, onlyUnsuitable).storageAdoptExisting, undefined);
+});
+
+test('the backend storage suggestion wins over a larger candidate', () => {
+    const inspection = {
+        ...REUSE_INSPECTION,
+        storage: { ...REUSE_INSPECTION.storage, kind: 'nfs', nfsServer: 'nfs', nfsPath: '/suggested' },
+        storageCandidates: [{
+            pvcName: 'larger-pvc', storageName: 'larger', adoptable: true, kind: 'nfs',
+            capacity: '900Gi', accessMode: 'ReadWriteMany', nfsServer: 'nfs', nfsPath: '/larger',
+            modelCacheSuitable: true, bound: true,
+        }],
+        suggestions: {
+            ...REUSE_INSPECTION.suggestions,
+            storage: {
+                adoptExisting: {
+                    pvcName: 'suggested-pvc',
+                    storageName: 'suggested',
+                    capacity: '10Gi',
+                    accessMode: 'ReadWriteOnce',
+                },
+            },
+        },
+    };
+
+    const fields = applyReuseDefaults({ lensNamespace: 'lens-system-josh-1' }, inspection);
+    assert.equal(fields.storageAdoptExisting.pvcName, 'suggested-pvc');
+    assert.equal(fields.storageCapacity, '10Gi');
+});
+
+test('a PVC whose PV source is unreadable still defaults to adoption', () => {
+    const inspection = {
+        ...REUSABLE_INSPECTION,
+        storage: null,
+        suggestions: { ...REUSABLE_INSPECTION.suggestions, storage: undefined },
+        storageCandidates: [{
+            pvcName: 'unknown-pvc',
+            lensOwned: false,
+            adoptable: false,
+            kind: null,
+            capacity: '10Gi',
+            source: 'unknown',
+        }],
+    };
+    const fields = applyReuseDefaults({ lensNamespace: 'lens-system-josh-1' }, inspection);
+    assert.equal(fields.storageAdoptExisting.pvcName, 'unknown-pvc');
+    assert.equal(fields.storageAdoptSourceUnknown, true);
+    assert.equal(fields.storageKind, 'local-disk');
+    assert.equal(fields.storageCapacity, '10Gi');
+
+    const state = { ...FULL_STATE, ...fields, lensNamespace: 'lens-system-josh-1', hostPath: '' };
+    assert.equal(storageStepValid({ ...state, hostPath: '/mnt/cache' }), true);
+
+    const source = readFileSync(new URL('./CreateClusterWizard.jsx', import.meta.url), 'utf8');
+    assert.match(source, /Its PersistentVolume source is unreadable with your kubeconfig/);
+});
+
+test('a Lens-owned storage suggestion wins over unlabelled candidates', () => {
+    const inspection = {
+        ...REUSE_INSPECTION,
+        storageCandidates: [{
+            pvcName: 'data-pvc', storageName: 'data', adoptable: true, kind: 'local-disk',
+            capacity: '200Gi', accessMode: 'ReadWriteMany', hostPath: '/data',
+        }],
+    };
+    const fields = applyReuseDefaults({ lensNamespace: 'lens-system-josh-1' }, inspection);
+    assert.equal(fields.storageAdoptExisting.pvcName, REUSE_INSPECTION.suggestions.storage.adoptExisting.pvcName);
+});
+
+test('monitoring candidates outside the default namespace are offered', () => {
+    const reuse = reuseSummaries({
+        ...REUSABLE_INSPECTION,
+        monitoringCandidates: [
+            { namespace: 'monitoring', name: 'main', source: 'prometheus-crd' },
+            { namespace: 'platform-observability', name: 'prom', source: 'prometheus-crd' },
+        ],
+    });
+
+    assert.deepEqual(reuse.monitoringCandidates.map((candidate) => candidate.namespace), ['platform-observability']);
+
+    const fallback = applyReuseDefaults({ lensNamespace: 'lens-system-josh-1' }, {
+        ...REUSABLE_INSPECTION,
+        suggestions: { ...REUSABLE_INSPECTION.suggestions, monitoring: undefined },
+        monitoringCandidates: [{ namespace: 'platform-observability', name: 'prom', source: 'prometheus-crd' }],
+    });
+    assert.equal(fallback.monitoringMode, 'existing');
+    assert.equal(fallback.monitoringNamespace, 'platform-observability');
+
+    const defaultOnly = applyReuseDefaults({ lensNamespace: 'lens-system-josh-1' }, {
+        ...REUSABLE_INSPECTION,
+        suggestions: { ...REUSABLE_INSPECTION.suggestions, monitoring: undefined },
+        monitoringCandidates: [{ namespace: 'monitoring', name: 'main', source: 'prometheus-crd' }],
+    });
+    assert.equal(defaultOnly.monitoringMode, undefined);
+});
+
+test('deletionKeepsLensNamespace detects the preexisting-namespace warning', () => {
+    assert.equal(deletionKeepsLensNamespace({
+        warnings: [{ code: 'lens_namespace_preexisting', message: 'kept' }],
+    }), true);
+    assert.equal(deletionKeepsLensNamespace({
+        warnings: [{ code: 'lens_namespace_protected', message: 'protected' }],
+    }), false);
+    assert.equal(deletionKeepsLensNamespace(null), false);
+
+    const source = readFileSync(new URL('./OptimizationClusterOverview.jsx', import.meta.url), 'utf8');
+    assert.match(source, /deletionKeepsLensNamespace\(deletePreview\)/);
+    assert.match(source, /was not created by Lens, so it will be kept/);
 });

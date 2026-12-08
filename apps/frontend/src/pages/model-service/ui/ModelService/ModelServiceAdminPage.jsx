@@ -6,6 +6,7 @@ import { useResourceList } from '../../../../shared/lib/useResourceList';
 import { useNotice } from '../../../../shared/lib/useNotice';
 import { useSubmission } from '../../../../shared/lib/useSubmission';
 import { useClipboard } from '../../../../shared/lib/useClipboard';
+import { PASTE_SAFE_SCRIPT_HINT, wrapScriptForClipboard } from '../../../../shared/lib/clipboard';
 import { downloadBlob } from '../../../../shared/lib/download';
 import { cn } from '../../../../shared/lib/cn';
 import { errorMessage } from '../../../../shared/lib/errorMessage';
@@ -1406,11 +1407,12 @@ export function ModelServiceHandoffPanel({
     const copyScript = async () => {
         setLocalError('');
         try {
+            const pasteSafe = wrapScriptForClipboard(script);
             if (onCopyScript) {
-                await onCopyScript(script);
+                await onCopyScript(pasteSafe);
                 return;
             }
-            const copied = await clipboard.copy(script);
+            const copied = await clipboard.copy(pasteSafe);
             if (!copied) setLocalError('Could not copy the script. Download it instead.');
         } catch {
             setLocalError('Could not copy the script. Download it instead.');
@@ -1546,6 +1548,7 @@ export function ModelServiceHandoffPanel({
                                 {clipboard.copied ? 'Copied' : 'Copy'}
                             </Button>
                         </div>
+                        <p className="text-[11px] text-theme-muted">{PASTE_SAFE_SCRIPT_HINT}</p>
                     </div>
                 )}
 

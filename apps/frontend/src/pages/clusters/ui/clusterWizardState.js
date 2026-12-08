@@ -534,7 +534,10 @@ export function defaultStorageVolumeName(kind) {
 
 /** The actual volume name a plan-owned storage volume will be created with. */
 export function plannedStorageVolumeName(state = {}) {
-    return text(state.storageName) || text(state.storageVolumeRef) || defaultStorageVolumeName(state.storageKind);
+    return text(state.storageName)
+        || text(state.storageVolumeRef)
+        || text(state.storageAdoptExisting?.storageName)
+        || defaultStorageVolumeName(state.storageKind);
 }
 
 function defaultResumeStorage() {
@@ -703,7 +706,9 @@ export function planToWizardFields(plan = {}) {
         gatewayProvider: gateway.provider || undefined,
         gatewayServiceType: gateway.serviceType ?? undefined,
         gatewayNamespace: gateway.namespace || undefined,
+        gatewayNamespaceMode: gateway.namespaceMode ?? undefined,
         gatewayName: gateway.name || undefined,
+        gatewayClassName: gateway.gatewayClassName ?? undefined,
         gatewayPort: gateway.port === null || gateway.port === undefined ? undefined : String(gateway.port),
         gatewayPublicUrl: gateway.publicUrl ?? undefined,
         gatewayAuthzHost: gateway.authzHost ?? undefined,
@@ -756,6 +761,9 @@ export function planToWizardFields(plan = {}) {
         secretNamespace: secret.secretNamespace || undefined,
         secretNamespaceMode: secret.secretNamespaceMode || undefined,
         secretName: secret.secretName || undefined,
+        hfTokenExternal: text(secret.tokenSource).startsWith('existing-secret:')
+            ? true
+            : (text(secret.tokenSource) ? false : undefined),
         handoffNamespace: handoff.namespace || undefined,
         prewarmEnabled: cache.enabled === true,
         modelCacheEntryId: cache.entryId ?? undefined,
@@ -803,7 +811,118 @@ export function storageSpecValid(state = {}) {
     return false;
 }
 
-const REUSED_COMPONENT_STATES = new Set(['skipped-existing', 'running', 'installed']);
+/** Component states that prove an existing component can be reused as-is. */
+export const REUSED_COMPONENT_STATES = new Set(['skipped-existing', 'running', 'installed']);
+
+/** True when the inspection proves the named component already exists and can be reused. */
+export function componentReused(inspection, componentKey) {
+    const component = (inspection?.components || []).find((entry) => entry?.key === componentKey);
+    return Boolean(component && REUSED_COMPONENT_STATES.has(component.state));
+}
+
+/** Normalized Gateway candidates from an inspection (live list, chosen item, or legacy single Gateway). */
+export function gatewayCandidatesFromInspection(inspection = {}) {
+    const namespace = text(inspection.lensNamespace);
+    const source = Array.isArray(inspection.gatewayCandidates) && inspection.gatewayCandidates.length
+        ? inspection.gatewayCandidates
+        : (Array.isArray(inspection.gateway?.candidates)
+            ? inspection.gateway.candidates
+            : (inspection.gateway ? [inspection.gateway] : []));
+    return source
+        .map((candidate) => ({
+            name: text(candidate?.name),
+            gatewayClassName: text(candidate?.gatewayClassName),
+            provider: text(candidate?.provider),
+            namespace: text(candidate?.namespace) || namespace,
+            healthy: candidate?.healthy !== false,
+        }))
+        .filter((candidate) => candidate.name);
+}
+
+/** First healthy candidate whose controller maps to a known provider; never empty when candidates exist. */
+export function preferredGatewayCandidate(candidates = []) {
+    return candidates.find((candidate) => candidate.healthy && candidate.provider)
+        || candidates.find((candidate) => candidate.provider)
+        || candidates[0]
+        || null;
+}
+
+const CAPACITY_UNIT_POWER = { K: 1, M: 2, G: 3, T: 4, P: 5, E: 6 };
+
+/** Rough capacity rank matching the backend's candidate ordering (50Gi -> bytes). */
+function capacityOrder(capacity) {
+    const match = /^([0-9]+(?:\.[0-9]+)?)([KMGTPE])(i)?$/.exec(text(capacity));
+    if (!match) return 0;
+    const power = CAPACITY_UNIT_POWER[match[2]];
+    const base = match[3] ? 1024 : 1000;
+    return Math.trunc(Number(match[1]) * (base ** power));
+}
+
+/**
+ * Unlabelled PVCs shown in the Storage picker. Unsuitable or unbound volumes
+ * stay selectable but are never preselected.
+ */
+export function adoptableStorageCandidates(inspection = {}) {
+    return (inspection.storageCandidates || [])
+        .filter((candidate) => text(candidate?.pvcName) && !text(candidate?.ownerId))
+        .map((candidate) => ({
+            pvcName: text(candidate.pvcName),
+            pvName: text(candidate.pvName),
+            ownerId: text(candidate.ownerId),
+            storageName: text(candidate.storageName) || text(candidate.pvcName),
+            kind: text(candidate.kind),
+            capacity: text(candidate.capacity),
+            accessMode: text(candidate.accessMode),
+            hostPath: text(candidate.hostPath),
+            nfsServer: text(candidate.nfsServer),
+            nfsPath: text(candidate.nfsPath),
+            source: text(candidate.source) || 'unknown',
+            sourceVerified: candidate.sourceVerified === true,
+            sourceUnknown: !text(candidate.kind),
+            readWriteMany: text(candidate.accessMode) === 'ReadWriteMany',
+            modelCacheSuitable: candidate.modelCacheSuitable !== false,
+            bound: candidate.bound !== false,
+            createdAt: text(candidate.createdAt),
+        }))
+        // Backend order: ReadWriteMany first, then largest capacity.
+        .sort((left, right) => Number(right.readWriteMany) - Number(left.readWriteMany)
+            || capacityOrder(right.capacity) - capacityOrder(left.capacity)
+            || String(left.createdAt).localeCompare(String(right.createdAt)));
+}
+
+/** The candidate the Storage step adopts unless the operator creates a new volume. */
+export function preferredStorageCandidate(inspection = {}) {
+    const candidates = adoptableStorageCandidates(inspection);
+    // The backend already picked the best candidate (Lens-owned first, then the
+    // best administrator-provided model-cache volume); it is the single source
+    // of truth when present.
+    const suggestion = inspection.suggestions?.storage?.adoptExisting;
+    if (text(suggestion?.pvcName)) {
+        const matching = candidates.find((candidate) => candidate.pvcName === suggestion.pvcName);
+        if (matching) return matching;
+        const source = inspection.storage || {};
+        return {
+            pvcName: text(suggestion.pvcName),
+            pvName: text(suggestion.pvName),
+            ownerId: text(suggestion.ownerId),
+            storageName: text(suggestion.storageName) || text(suggestion.pvcName),
+            kind: text(source.kind),
+            capacity: text(suggestion.capacity) || text(source.capacity),
+            accessMode: text(suggestion.accessMode) || text(source.accessMode),
+            hostPath: text(source.hostPath),
+            nfsServer: text(source.nfsServer),
+            nfsPath: text(source.nfsPath),
+            source: text(source.source) || 'unknown',
+            sourceVerified: source.sourceVerified === true,
+            sourceUnknown: !text(source.kind),
+            readWriteMany: text(suggestion.accessMode) === 'ReadWriteMany',
+            modelCacheSuitable: true,
+            bound: true,
+            createdAt: text(suggestion.createdAt),
+        };
+    }
+    return candidates.find((candidate) => candidate.modelCacheSuitable && candidate.bound) || null;
+}
 
 /** A short Stack-step label for a component the inspection proved already exists. */
 export function reuseComponentLabel(inspection, componentKey) {
@@ -829,16 +948,27 @@ export function applyReuseDefaults(state = {}, inspection = {}) {
     const gateway = suggestions.gateway || {};
     const monitoring = suggestions.monitoring || {};
     const hf = suggestions.hfTokenSecret || {};
-    const storageAdopt = suggestions.storage?.adoptExisting || null;
     const selected = {};
     for (const accelerator of suggestions.accelerators || []) {
         if (!accelerator?.vendor || !accelerator?.mode) continue;
         (selected[accelerator.vendor] ||= []).push(accelerator.mode);
     }
     const lensNamespace = text(state.lensNamespace);
-    const fields = { lensNamespaceReused: true };
-    if (gateway.provider) fields.gatewayProvider = gateway.provider;
-    if (gateway.name) fields.gatewayName = gateway.name;
+    // The inspected namespace existed before Lens; the plan must never create
+    // or overwrite it.
+    const fields = { lensNamespaceReused: true, gatewayNamespaceMode: 'existing' };
+    // Several Gateways: preselect the first healthy one whose controller maps
+    // to a known provider, so the operator never starts from an empty picker.
+    const gatewayCandidates = gatewayCandidatesFromInspection(inspection);
+    const preferredGateway = gatewayCandidates.length > 1
+        ? preferredGatewayCandidate(gatewayCandidates)
+        : null;
+    const gatewayProvider = preferredGateway?.provider || gateway.provider;
+    const gatewayName = preferredGateway?.name || gateway.name;
+    const gatewayClassName = preferredGateway?.gatewayClassName || gateway.gatewayClassName;
+    if (gatewayProvider) fields.gatewayProvider = gatewayProvider;
+    if (gatewayName) fields.gatewayName = gatewayName;
+    if (gatewayClassName) fields.gatewayClassName = gatewayClassName;
     // Mirror the namespace's Gateway: keep an authz host only when the
     // ext_authz Service already exists; otherwise clear the cluster default so
     // the reuse plan does not re-request the administrator-only install.
@@ -861,6 +991,24 @@ export function applyReuseDefaults(state = {}, inspection = {}) {
         const parent = monitoring.namespace || lensNamespace;
         fields.grafanaNamespace = monitoring.grafanaNamespace === parent ? '' : monitoring.grafanaNamespace;
     }
+    // No stack in the literal "monitoring" namespace but a readable Prometheus
+    // exists elsewhere: preselect that existing stack instead of installing a
+    // new managed one. The operator can still change the namespace or opt out.
+    if (!monitoring.mode) {
+        const rawCandidates = (inspection.monitoringCandidates || [])
+            .map((candidate) => ({
+                namespace: text(candidate?.namespace),
+                name: text(candidate?.name),
+                source: text(candidate?.source),
+            }))
+            .filter((candidate) => candidate.namespace);
+        const defaultMonitoringPresent = rawCandidates.some((candidate) => candidate.namespace === 'monitoring');
+        const elsewhere = rawCandidates.find((candidate) => candidate.namespace !== 'monitoring');
+        if (!defaultMonitoringPresent && elsewhere) {
+            fields.monitoringMode = 'existing';
+            fields.monitoringNamespace = elsewhere.namespace === lensNamespace ? '' : elsewhere.namespace;
+        }
+    }
     if (Object.keys(selected).length) fields.selectedAccelerators = selected;
     const tokenSource = text(hf.tokenSource);
     if (tokenSource.startsWith('existing-secret:')) {
@@ -869,23 +1017,218 @@ export function applyReuseDefaults(state = {}, inspection = {}) {
         fields.secretNamespace = hf.secretNamespace || lensNamespace;
         fields.secretNamespaceMode = 'existing';
     }
-    if (storageAdopt && text(storageAdopt.pvcName)) {
-        const source = inspection.storage || {};
-        fields.storageAdoptExisting = storageAdopt;
+    // The backend suggestion is the single source of truth; otherwise adopt the
+    // best suitable unlabelled PVC. An unreadable PV source still defaults to
+    // adoption, with the hostPath/NFS prompt left visible.
+    const storageCandidate = preferredStorageCandidate(inspection);
+    if (storageCandidate) {
+        fields.storageAdoptExisting = {
+            pvcName: storageCandidate.pvcName,
+            ...(storageCandidate.pvName ? { pvName: storageCandidate.pvName } : {}),
+            ...(storageCandidate.ownerId ? { ownerId: storageCandidate.ownerId } : {}),
+            ...(storageCandidate.storageName ? { storageName: storageCandidate.storageName } : {}),
+            ...(storageCandidate.capacity ? { capacity: storageCandidate.capacity } : {}),
+            ...(storageCandidate.accessMode ? { accessMode: storageCandidate.accessMode } : {}),
+        };
+        const sourceUnknown = !text(storageCandidate.kind);
         // The PV source is unreadable when the inspection could not determine
         // the kind/hostPath; the Storage step then asks the operator for it.
-        fields.storageAdoptSourceUnknown = !source.kind;
-        fields.storageAdoptSourceOrigin = source.source || 'unknown';
-        fields.storageAdoptSourceVerified = source.sourceVerified === true;
-        fields.storageKind = source.kind || 'local-disk';
+        fields.storageAdoptSourceUnknown = sourceUnknown;
+        fields.storageAdoptSourceOrigin = text(storageCandidate.source) || 'unknown';
+        fields.storageAdoptSourceVerified = storageCandidate.sourceVerified === true;
+        fields.storageKind = text(storageCandidate.kind) || 'local-disk';
         fields.storageNamespace = lensNamespace;
         fields.storageNamespaceMode = 'existing';
-        fields.storageCapacity = storageAdopt.capacity || state.storageCapacity;
-        if (source.hostPath) fields.hostPath = source.hostPath;
-        if (source.nfsServer) fields.nfsServer = source.nfsServer;
-        if (source.nfsPath) fields.nfsPath = source.nfsPath;
+        fields.storageCapacity = text(storageCandidate.capacity) || state.storageCapacity;
+        if (text(storageCandidate.storageName)) fields.storageName = text(storageCandidate.storageName);
+        if (storageCandidate.hostPath) fields.hostPath = storageCandidate.hostPath;
+        if (storageCandidate.nfsServer) fields.nfsServer = storageCandidate.nfsServer;
+        if (storageCandidate.nfsPath) fields.nfsPath = storageCandidate.nfsPath;
     }
     return fields;
+}
+
+/**
+ * Whether a fresh inspection should discard previously applied reuse fields.
+ * A namespace that never proved reuse must not wipe inputs the operator filled
+ * in; only losing earlier reuse evidence invalidates them.
+ */
+export function shouldResetReuseForInspection(previousInspection, inspection) {
+    return inspection?.exists !== true && previousInspection?.exists === true;
+}
+
+/** True when the deletion preview warns that Lens did not create the Lens namespace. */
+export function deletionKeepsLensNamespace(preview) {
+    return (preview?.warnings || []).some(
+        (warning) => warning?.code === 'lens_namespace_preexisting',
+    );
+}
+
+/**
+ * What a namespace inspection proves the wizard can reuse, and therefore show
+ * as a compact read-only summary instead of its inputs. An item is null when it
+ * is not proven reusable (missing, unhealthy, or unverifiable) and the wizard
+ * must keep asking for it.
+ */
+export function reuseSummaries(inspection = {}) {
+    const empty = {
+        gateway: null,
+        gatewayCandidates: [],
+        gatewayProviderKnown: false,
+        authz: null,
+        inotify: null,
+        accelerators: null,
+        monitoring: null,
+        monitoringCandidates: [],
+        hfSecret: null,
+        storage: null,
+        storageCandidates: [],
+    };
+    if (!inspection || inspection.exists !== true) return empty;
+    const suggestions = inspection.suggestions || {};
+    const namespace = text(inspection.lensNamespace);
+    const gatewaySuggestion = suggestions.gateway || {};
+
+    const candidateList = gatewayCandidatesFromInspection(inspection);
+    const gatewayProviderKnown = gatewaySuggestion.providerKnown !== false
+        && Boolean(text(gatewaySuggestion.provider));
+    const reusableCandidate = gatewayProviderKnown && candidateList.length === 1 ? candidateList[0] : null;
+    const suggestedProvider = text(gatewaySuggestion.provider);
+    const gatewayClassName = reusableCandidate?.gatewayClassName || text(gatewaySuggestion.gatewayClassName);
+    // A single healthy Gateway with a known provider is reused as-is; several
+    // candidates or an unknown controller keep the picker/manual inputs.
+    const gateway = reusableCandidate && componentReused(inspection, `gateway:${suggestedProvider}`)
+        ? {
+            provider: suggestedProvider,
+            name: reusableCandidate.name || text(gatewaySuggestion.name),
+            namespace: reusableCandidate.namespace,
+            ...(gatewayClassName ? { gatewayClassName } : {}),
+        }
+        : null;
+
+    const authz = componentReused(inspection, 'gateway.authz')
+        ? { namespace, host: text(gatewaySuggestion.authzHost) }
+        : null;
+
+    const inotify = componentReused(inspection, 'inotify') ? { namespace } : null;
+
+    const acceleratorItems = (suggestions.accelerators || [])
+        .filter((entry) => text(entry?.vendor) && text(entry?.mode))
+        .map((entry) => ({ vendor: entry.vendor, mode: entry.mode }));
+    const accelerators = acceleratorItems.length > 0 && acceleratorItems.every(
+        (entry) => componentReused(inspection, `accelerator:${entry.vendor}:${entry.mode}`),
+    )
+        ? { namespace, items: acceleratorItems }
+        : null;
+
+    const monitoringSuggestion = suggestions.monitoring || {};
+    const monitoring = monitoringSuggestion.mode === 'existing' && componentReused(inspection, 'monitoring')
+        ? {
+            namespace: text(monitoringSuggestion.namespace) || namespace,
+            grafanaNamespace: text(monitoringSuggestion.grafanaNamespace)
+                || text(monitoringSuggestion.namespace)
+                || namespace,
+            grafanaReused: componentReused(inspection, 'monitoring.grafana'),
+        }
+        : null;
+    // The default "monitoring" namespace needs no suggestion; offer the others.
+    const monitoringCandidates = (inspection.monitoringCandidates || [])
+        .map((candidate) => ({
+            namespace: text(candidate?.namespace),
+            name: text(candidate?.name),
+            source: text(candidate?.source),
+        }))
+        .filter((candidate) => candidate.namespace && candidate.namespace !== 'monitoring');
+
+    const hfTokenSuggestion = suggestions.hfTokenSecret || {};
+    const hfTokenSource = text(hfTokenSuggestion.tokenSource);
+    const hfName = text(hfTokenSuggestion.secretName)
+        || hfTokenSource.slice('existing-secret:'.length)
+        || text(inspection.hfSecret?.name);
+    const hfSecret = hfTokenSource.startsWith('existing-secret:') && hfName
+        ? {
+            name: hfName,
+            namespace: text(inspection.hfSecret?.namespace)
+                || text(hfTokenSuggestion.secretNamespace)
+                || namespace,
+        }
+        : null;
+
+    const adopt = suggestions.storage?.adoptExisting || null;
+    const storageSource = inspection.storage || {};
+    const storageCapacity = text(adopt?.capacity) || text(storageSource.capacity);
+    // Only a readable source and a valid capacity can be carried by the plan
+    // without asking the operator again; an unknown source keeps its inputs.
+    const storage = text(adopt?.pvcName) && text(storageSource.kind) && CAPACITY_PATTERN.test(storageCapacity)
+        ? {
+            pvcName: adopt.pvcName,
+            kind: storageSource.kind,
+            capacity: storageCapacity,
+            namespace,
+            storageName: text(adopt.storageName),
+            sourceVerified: storageSource.sourceVerified === true,
+            sourceOrigin: text(storageSource.source),
+        }
+        : null;
+    // Unlabelled PVCs are adopted by default; an unreadable PV source still
+    // defaults to adoption and keeps the hostPath/NFS prompt.
+    const storageCandidates = adoptableStorageCandidates(inspection);
+
+    return {
+        gateway,
+        gatewayCandidates: candidateList,
+        gatewayProviderKnown,
+        authz,
+        inotify,
+        accelerators,
+        monitoring,
+        monitoringCandidates,
+        hfSecret,
+        storage,
+        storageCandidates,
+    };
+}
+
+/**
+ * Wizard fields to restore when the Lens namespace changes. Reuse evidence is
+ * scoped to the namespace it came from; carrying those values into another
+ * namespace would plan objects that do not exist there.
+ */
+export function reuseResetFields({ lensHosts = [] } = {}) {
+    return {
+        hfTokenExternal: false,
+        gatewayProvider: 'istio',
+        gatewayName: '',
+        gatewayClassName: '',
+        gatewayNamespaceMode: 'create',
+        gatewayAuthzHost: lensHosts[0] || '',
+        selectedAccelerators: {},
+        monitoringMode: 'managed',
+        monitoringNamespace: '',
+        grafanaNamespace: '',
+        prometheusUrl: '',
+        grafanaUrl: '',
+        prometheusNodePort: '',
+        grafanaNodePort: '',
+        monitoringHost: '',
+        installAcceleratorExporters: true,
+        secretName: LENS_HF_SECRET_NAME,
+        secretNamespace: '',
+        secretNamespaceMode: '',
+        storageAdoptExisting: null,
+        storageAdoptSourceUnknown: false,
+        storageAdoptSourceOrigin: '',
+        storageAdoptSourceVerified: false,
+        storageKind: 'local-disk',
+        storageVolumeId: '',
+        storageNamespace: '',
+        storageNamespaceMode: '',
+        storageCapacity: '',
+        storageName: '',
+        hostPath: '',
+        nfsServer: '',
+        nfsPath: '',
+    };
 }
 
 export function hfTokenSecretValid(state = {}) {
@@ -1065,7 +1408,13 @@ export function wizardStepCanAdvance(stepId, state = {}) {
             return state.proxyMode === 'auto'
                 || Boolean(text(state.httpProxy) || text(state.httpsProxy) || text(state.noProxy));
         case 'gateway':
-            return state.gatewayProvider === 'gke' || Boolean(text(state.gatewayAuthzHost));
+            // A reused shared Gateway needs no operator choice even when its
+            // ext_authz state is proven absent (Lens then mirrors it). An
+            // existing namespace mirrors an absent ext_authz by choice.
+            return state.gatewayReused === true
+                || state.gatewayNamespaceMode === 'existing'
+                || state.gatewayProvider === 'gke'
+                || Boolean(text(state.gatewayAuthzHost));
         case 'accelerator':
             return true;
         case 'versions':
@@ -1161,8 +1510,11 @@ export function planConfigFromWizardState(state = {}) {
             // Every namespaced Lens component, including the shared Gateway,
             // installs in the cluster's one lens namespace.
             namespace: lensNamespace,
-            namespaceMode: 'create',
+            // An inspected namespace exists already; never apply a Namespace
+            // object over it.
+            namespaceMode: state.gatewayNamespaceMode || 'create',
             name: state.gatewayName || GATEWAY_DEFAULTS.name,
+            gatewayClassName: text(state.gatewayClassName) || undefined,
             publicUrl: state.gatewayPublicUrl,
             port: state.gatewayPort,
             authzHost: state.gatewayAuthzHost,

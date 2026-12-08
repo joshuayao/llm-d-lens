@@ -16,7 +16,7 @@ import {
 import { Badge, Button, Checkbox, Input, Label, Modal, Panel, Select, Spinner } from '../../../shared/ui';
 import { FormError } from '../../../shared/ui/FormError';
 import { cn } from '../../../shared/lib/cn';
-import { copyText } from '../../../shared/lib/clipboard';
+import { PASTE_SAFE_SCRIPT_HINT, copyText, wrapScriptForClipboard } from '../../../shared/lib/clipboard';
 import { downloadBlob } from '../../../shared/lib/download';
 import { deploymentPlan, candidatePlan, overviewPlan, optimizationPlan, OPTIMIZATION_STATES } from '../model/deploymentPlan';
 import {
@@ -548,8 +548,9 @@ export function DeploymentPermissionHandoff({
     const handleCopy = async () => {
         setLocalError('');
         try {
-            if (onCopyScript) await onCopyScript(resolvedScript);
-            else await copyText(resolvedScript);
+            const pasteSafe = wrapScriptForClipboard(resolvedScript);
+            if (onCopyScript) await onCopyScript(pasteSafe);
+            else await copyText(pasteSafe);
             setCopied(true);
             if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
             copyTimerRef.current = setTimeout(() => setCopied(false), 1500);
@@ -752,6 +753,7 @@ export function DeploymentPermissionHandoff({
                                 </Button>
                             )}
                         </div>
+                        {resolvedScript && <p className="text-[11px] text-theme-muted">{PASTE_SAFE_SCRIPT_HINT}</p>}
                     </div>
                 )}
 

@@ -13,6 +13,7 @@ import { CreateClusterWizard } from './CreateClusterWizard';
 import { EditClusterModal } from './EditClusterModal';
 import { deleteCluster, parseDeleteCleanupHandoff, previewClusterDeletion } from './clusterPermissionBackend';
 import { clusterOverviewRequestKey, isClusterStatusLoading } from './clusterPlan';
+import { deletionKeepsLensNamespace } from './clusterWizardState';
 import { CleanupHandoffPanel } from './PermissionHandoffPanel';
 import { storePendingModelMarketCluster } from '../../model-market';
 import { PermissionGate, useAuth } from '../../auth';
@@ -1552,9 +1553,18 @@ export default function OptimizationClusterOverview({ onNavigate, onToggleMobile
                                 <span className="min-w-0">
                                     <span className="block text-sm font-medium text-theme-text">Delete the Lens namespace</span>
                                     <span className="mt-0.5 block text-xs text-theme-muted">
-                                        Deletes every Lens component in{' '}
-                                        <span className="font-mono text-theme-text">{deletePreview?.lensNamespace || 'the lens namespace'}</span>.
-                                        Pre-existing components in other namespaces are untouched.
+                                        {deleteOptions.deleteLensNamespace && deletionKeepsLensNamespace(deletePreview) ? (
+                                            <>
+                                                <span className="font-mono text-theme-text">{deletePreview?.lensNamespace || 'The lens namespace'}</span>
+                                                {' '}was not created by Lens, so it will be kept. Lens-owned resources inside it are removed.
+                                            </>
+                                        ) : (
+                                            <>
+                                                Deletes every Lens component in{' '}
+                                                <span className="font-mono text-theme-text">{deletePreview?.lensNamespace || 'the lens namespace'}</span>.
+                                                Pre-existing components in other namespaces are untouched.
+                                            </>
+                                        )}
                                     </span>
                                 </span>
                             </label>

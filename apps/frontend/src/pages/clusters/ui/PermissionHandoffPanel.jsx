@@ -18,7 +18,7 @@ import {
 import { Badge, Button, Checkbox, Panel, Spinner } from '../../../shared/ui';
 import { FormError } from '../../../shared/ui/FormError';
 import { cn } from '../../../shared/lib/cn';
-import { copyText } from '../../../shared/lib/clipboard';
+import { PASTE_SAFE_SCRIPT_HINT, copyText, wrapScriptForClipboard } from '../../../shared/lib/clipboard';
 import { downloadBlob } from '../../../shared/lib/download';
 
 function ruleLabel(rule = {}) {
@@ -136,8 +136,9 @@ function useScriptActions({ script, filename, defaultFilename, onDownloadScript,
     const copyScript = async () => {
         setLocalError('');
         try {
-            if (onCopyScript) await onCopyScript(script);
-            else await copyText(script);
+            const pasteSafe = wrapScriptForClipboard(script);
+            if (onCopyScript) await onCopyScript(pasteSafe);
+            else await copyText(pasteSafe);
             setCopied(true);
             setTimeout(() => setCopied(false), 1500);
         } catch {
@@ -521,6 +522,7 @@ export function PermissionHandoffPanel({
                                 </Button>
                             )}
                         </div>
+                        {script && <p className="text-[11px] text-theme-muted">{PASTE_SAFE_SCRIPT_HINT}</p>}
                     </div>
                 )}
 
@@ -967,6 +969,7 @@ export function CleanupHandoffPanel({
                                 {copied ? 'Copied' : 'Copy'}
                             </Button>
                         </div>
+                        <p className="text-[11px] text-theme-muted">{PASTE_SAFE_SCRIPT_HINT}</p>
                     </div>
                 )}
 

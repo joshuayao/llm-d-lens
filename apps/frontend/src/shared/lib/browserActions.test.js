@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { copyText } from './clipboard.js';
+import { spawnSync } from 'node:child_process';
+import { copyText, wrapScriptForClipboard } from './clipboard.js';
 import { downloadBlob } from './download.js';
 
 function globals(t, values) {
@@ -49,4 +50,38 @@ test('download delays URL revocation until browser can consume it and removes an
     assert.deepEqual(revoked, []);
     t.mock.timers.tick(1000);
     assert.deepEqual(revoked, ['blob:test']);
+});
+
+test('wrapScriptForClipboard runs the script in a child bash and normalizes CRLF', () => {
+    const wrapped = wrapScriptForClipboard('#!/bin/bash\r\nset -euo pipefail\r\nexit 3\r\n');
+
+    assert.match(wrapped, /^bash <<'LENS_ADMIN_SCRIPT_[a-z0-9]+'\n/);
+    assert.ok(wrapped.includes('#!/bin/bash\nset -euo pipefail\nexit 3\n'));
+    assert.equal(wrapped.includes('\r'), false);
+    const delimiter = /^bash <<'([^']+)'/.exec(wrapped)[1];
+    assert.equal(wrapped.split('\n').filter((line) => line === delimiter).length, 1);
+    assert.ok(wrapped.endsWith(`${delimiter}\n`));
+});
+
+test('wrapScriptForClipboard never reuses a delimiter that appears in the script', () => {
+    // random() => 0 makes the first candidate LENS_ADMIN_SCRIPT_0; the script
+    // already contains that line, so the wrapper must fall back.
+    const script = 'echo before\nLENS_ADMIN_SCRIPT_0\necho after';
+    const wrapped = wrapScriptForClipboard(script, { random: () => 0 });
+    const delimiter = /^bash <<'([^']+)'/.exec(wrapped)[1];
+
+    assert.equal(delimiter, 'LENS_ADMIN_SCRIPT_0_2');
+    assert.notEqual(delimiter, 'LENS_ADMIN_SCRIPT_0');
+    assert.ok(script.split('\n').includes('LENS_ADMIN_SCRIPT_0'));
+});
+
+test('a wrapped script exits inside the child bash and leaves the parent alive', () => {
+    const wrapped = wrapScriptForClipboard('set -e\nfalse\nexit 1');
+    const result = spawnSync('bash', ['-c', `${wrapped}\nprintf 'alive\\n'`], { encoding: 'utf8' });
+    assert.equal(result.status, 0);
+    assert.equal(result.stdout, 'alive\n');
+
+    // Control: unwrapped, the same script exits the invoking shell first.
+    const control = spawnSync('bash', ['-c', "set -e\nfalse\nexit 1\nprintf 'alive\\n'"], { encoding: 'utf8' });
+    assert.equal(control.stdout, '');
 });

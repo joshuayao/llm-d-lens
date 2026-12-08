@@ -177,7 +177,7 @@ function normalizeRbac(value) {
 
 function gatewayPlan(config) {
     const gateway = config.gateway || {};
-    return {
+    const plan = {
         provider: firstDefined(gateway.provider, config.gatewayProvider, ''),
         namespace: firstDefined(gateway.namespace, config.gatewayNamespace, ''),
         namespaceMode: firstDefined(gateway.namespaceMode, config.gatewayNamespaceMode, 'existing'),
@@ -187,6 +187,9 @@ function gatewayPlan(config) {
         authzHost: optionalString(firstDefined(gateway.authzHost, config.gatewayAuthzHost)),
         serviceType: optionalString(firstDefined(gateway.serviceType, config.gatewayServiceType)),
     };
+    const gatewayClassName = optionalString(firstDefined(gateway.gatewayClassName, config.gatewayClassName));
+    if (gatewayClassName) plan.gatewayClassName = gatewayClassName;
+    return plan;
 }
 
 function acceleratorPlans(config) {
@@ -382,7 +385,18 @@ export function buildPlan(config = {}) {
     const lensNamespace = optionalString(firstDefined(config.lensNamespace, config.lens_namespace));
     if (lensNamespace) {
         plan.lensNamespace = lensNamespace;
-        plan.gateway = { ...plan.gateway, namespace: lensNamespace, namespaceMode: 'create' };
+        // An inspected namespace predates Lens; preserve that so the backend
+        // never applies a Namespace object over an administrator-owned one.
+        const requestedGatewayNamespaceMode = firstDefined(
+            config.gateway?.namespaceMode,
+            config.gatewayNamespaceMode,
+            'create',
+        );
+        plan.gateway = {
+            ...plan.gateway,
+            namespace: lensNamespace,
+            namespaceMode: requestedGatewayNamespaceMode === 'existing' ? 'existing' : 'create',
+        };
         if (plan.storage.kind && plan.storage.kind !== 'none') {
             // An adopted PVC/PV already exists; keep its existing namespace and
             // the recorded claim instead of forcing a create.
