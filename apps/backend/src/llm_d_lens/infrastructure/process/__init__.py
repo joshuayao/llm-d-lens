@@ -19,16 +19,22 @@ Typical usage::
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import hashlib
+import logging
 import os
 import shutil
 import subprocess
+import time
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
+from threading import Event, Thread
 
 from llm_d_lens.infrastructure.hostos import current_host
 from llm_d_lens.infrastructure.storage.paths import storage_path
+
+logger = logging.getLogger(__name__)
 
 
 def kubectl_cache_dir(kubeconfig: str | None) -> Path:
@@ -114,6 +120,21 @@ class CommandNotFoundError(FileNotFoundError):
 
 class CommandTimeoutError(TimeoutError):
     """Raised when a command exceeds its configured timeout."""
+
+
+class CommandCancelledError(RuntimeError):
+    """Raised when the caller cancels a running command."""
+
+
+def _terminate_process_group(process: subprocess.Popen | asyncio.subprocess.Process) -> None:
+    """Kill the command's whole process group (git leaves helper children)."""
+    try:
+        current_host().signal_group(process.pid, force=True)
+        return
+    except Exception:  # noqa: BLE001 - fall back to the direct child
+        logger.debug("Could not signal the command process group", exc_info=True)
+    with contextlib.suppress(Exception):
+        process.kill()
 
 
 def which(executable: str) -> str | None:
@@ -221,6 +242,10 @@ class ShellClient:
         timeout: float | None = None,
     ) -> CommandResult:
         """Run a command to completion, capturing decoded stdout/stderr (async)."""
+        try:
+            session_kwargs = current_host().group_spawn_kwargs()
+        except Exception:  # noqa: BLE001 - non-POSIX host: no group isolation
+            session_kwargs = {}
         process = await self.spawn(
             argv,
             cwd=cwd,
@@ -228,14 +253,20 @@ class ShellClient:
             stdin=asyncio.subprocess.PIPE if input is not None else asyncio.subprocess.DEVNULL,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
+            start_new_session=bool(session_kwargs.get("start_new_session", False)),
         )
         data = input.encode() if isinstance(input, str) else input
         try:
             stdout, stderr = await asyncio.wait_for(process.communicate(data), timeout)
         except TimeoutError as error:
-            process.kill()
+            _terminate_process_group(process)
             await process.communicate()
             raise CommandTimeoutError(f"Command timed out after {timeout}s: {_display(argv)}") from error
+        except asyncio.CancelledError:
+            _terminate_process_group(process)
+            with contextlib.suppress(Exception):
+                await process.communicate()
+            raise
         return CommandResult(
             argv=tuple(str(argument) for argument in argv),
             returncode=process.returncode or 0,
@@ -251,31 +282,87 @@ class ShellClient:
         env: Mapping[str, str] | None = None,
         input: str | bytes | None = None,  # noqa: A002 - subprocess-compatible public keyword
         timeout: float | None = None,
+        cancel_event: Event | None = None,
     ) -> CommandResult:
-        """Run a command to completion, capturing decoded stdout/stderr (sync)."""
+        """Run a command to completion, capturing decoded stdout/stderr (sync).
+
+        The command runs in its own session so a timeout/cancel can kill the
+        whole process group (git helpers such as ``git-remote-https`` and
+        ``index-pack`` must not outlive the parent).
+        """
         argv = _with_kubectl_cache_dir(argv, env)
         data = input.encode() if isinstance(input, str) else input
         arguments = [str(argument) for argument in argv]
         try:
-            completed = subprocess.run(
+            session_kwargs = current_host().group_spawn_kwargs()
+        except Exception:  # noqa: BLE001 - non-POSIX host: no group isolation
+            session_kwargs = {}
+        try:
+            process = subprocess.Popen(
                 arguments,
                 cwd=cwd,
                 env=env,
-                input=data,
                 stdin=subprocess.DEVNULL if input is None else subprocess.PIPE,
-                capture_output=True,
-                timeout=timeout,
-                check=False,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=False,
+                **session_kwargs,
             )
         except FileNotFoundError as error:
             raise CommandNotFoundError(str(error)) from error
-        except subprocess.TimeoutExpired as error:
-            raise CommandTimeoutError(f"Command timed out after {timeout}s: {_display(argv)}") from error
+        try:
+            if cancel_event is None:
+                # One communicate() call writes the whole input and closes
+                # stdin; splitting it across polling calls can strand a large
+                # input when the child reads it late.
+                try:
+                    stdout, stderr = process.communicate(data, timeout=timeout)
+                except subprocess.TimeoutExpired:
+                    _terminate_process_group(process)
+                    with contextlib.suppress(subprocess.TimeoutExpired):
+                        process.communicate(timeout=5)
+                    raise CommandTimeoutError(f"Command timed out after {timeout}s: {_display(argv)}") from None
+            else:
+                # communicate() (with its input writing) runs in a helper
+                # thread; the main thread can then honour cancellation while
+                # the child is still consuming a large stdin.
+                outcome: dict[str, object] = {}
+
+                def _communicate() -> None:
+                    try:
+                        outcome["pair"] = process.communicate(data)
+                    except BaseException as error:  # noqa: BLE001 - re-raised below
+                        outcome["error"] = error
+
+                worker = Thread(target=_communicate, daemon=True)
+                worker.start()
+                deadline = None if timeout is None else time.monotonic() + timeout
+                while worker.is_alive():
+                    worker.join(0.2)
+                    if not worker.is_alive():
+                        break
+                    if cancel_event.is_set():
+                        _terminate_process_group(process)
+                        worker.join(5)
+                        raise CommandCancelledError(f"Command cancelled: {_display(argv)}") from None
+                    if deadline is not None and time.monotonic() >= deadline:
+                        _terminate_process_group(process)
+                        worker.join(5)
+                        raise CommandTimeoutError(f"Command timed out after {timeout}s: {_display(argv)}") from None
+                error = outcome.get("error")
+                if error is not None:
+                    raise error if isinstance(error, BaseException) else RuntimeError(str(error))
+                stdout, stderr = outcome.get("pair", (b"", b""))  # type: ignore[misc]
+        finally:
+            if process.poll() is None:
+                _terminate_process_group(process)
+                with contextlib.suppress(subprocess.TimeoutExpired):
+                    process.communicate(timeout=5)
         return CommandResult(
             argv=tuple(str(argument) for argument in argv),
-            returncode=completed.returncode or 0,
-            stdout=completed.stdout.decode(errors="replace"),
-            stderr=completed.stderr.decode(errors="replace"),
+            returncode=process.returncode or 0,
+            stdout=(stdout or b"").decode(errors="replace"),
+            stderr=(stderr or b"").decode(errors="replace"),
         )
 
     async def run_script(
@@ -406,9 +493,10 @@ def run_sync(
     env: Mapping[str, str] | None = None,
     input: str | bytes | None = None,  # noqa: A002 - subprocess-compatible public keyword
     timeout: float | None = None,
+    cancel_event: Event | None = None,
 ) -> CommandResult:
     """Sync capture via the shared :data:`shell` client."""
-    return shell.run_sync(argv, cwd=cwd, env=env, input=input, timeout=timeout)
+    return shell.run_sync(argv, cwd=cwd, env=env, input=input, timeout=timeout, cancel_event=cancel_event)
 
 
 async def run_script(

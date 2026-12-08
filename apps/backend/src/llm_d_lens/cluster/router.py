@@ -5871,9 +5871,15 @@ def _download_status_response(cluster_id: str) -> SoftwareDownloadStatusResponse
     llm_d = repo_downloads.get_status(cluster_id, "llm-d")
     llm_d_lensmark = repo_downloads.get_status(cluster_id, "llm-d-benchmark")
     return SoftwareDownloadStatusResponse(
-        llmD=RepoDownloadStatus(ref=llm_d.ref, state=llm_d.state, path=llm_d.path, error=llm_d.error),
+        llmD=RepoDownloadStatus(
+            ref=llm_d.ref, state=llm_d.state, path=llm_d.path, error=llm_d.error, message=llm_d.message
+        ),
         llmDBenchmark=RepoDownloadStatus(
-            ref=llm_d_lensmark.ref, state=llm_d_lensmark.state, path=llm_d_lensmark.path, error=llm_d_lensmark.error
+            ref=llm_d_lensmark.ref,
+            state=llm_d_lensmark.state,
+            path=llm_d_lensmark.path,
+            error=llm_d_lensmark.error,
+            message=llm_d_lensmark.message,
         ),
     )
 
@@ -5885,10 +5891,15 @@ async def _download_and_record(cluster_id: str, repo: repo_downloads.RepoName, r
         # Failure is already captured in repo_downloads' in-memory status
         # (polled via GET below); nothing further to persist on the cluster.
         return
-    if repo == "llm-d":
-        service.record_repo_download(cluster_id, llm_d_ref=ref, llm_d_repo_path=str(path))
-    else:
-        service.record_repo_download(cluster_id, llm_d_lensmark_ref=ref, llm_d_lensmark_repo_path=str(path))
+    try:
+        if repo == "llm-d":
+            service.record_repo_download(cluster_id, llm_d_ref=ref, llm_d_repo_path=str(path))
+        else:
+            service.record_repo_download(cluster_id, llm_d_lensmark_ref=ref, llm_d_lensmark_repo_path=str(path))
+    except ClusterOverviewError:
+        # The cluster was deleted/discarded while the download ran; the
+        # checkout is cached but there is no record left to update.
+        pass
 
 
 @router.post(
@@ -5912,8 +5923,12 @@ async def create_software_downloads(
     # The downloaded revisions always follow the Lens stack profile; the request
     # body is ignored so a caller cannot pin another revision.
     current = stack_profile()
-    asyncio.create_task(_download_and_record(cluster_id, "llm-d", current.llm_d))
-    asyncio.create_task(_download_and_record(cluster_id, "llm-d-benchmark", current.llm_d_lensmark))
+    repo_downloads.track_download_task(
+        cluster_id, asyncio.create_task(_download_and_record(cluster_id, "llm-d", current.llm_d))
+    )
+    repo_downloads.track_download_task(
+        cluster_id, asyncio.create_task(_download_and_record(cluster_id, "llm-d-benchmark", current.llm_d_lensmark))
+    )
     return _download_status_response(cluster_id)
 
 

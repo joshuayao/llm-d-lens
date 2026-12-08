@@ -3,8 +3,12 @@
 from __future__ import annotations
 
 import asyncio
+import time
 from pathlib import Path
 
+import pytest
+
+from llm_d_lens.infrastructure import process as process_module
 from llm_d_lens.infrastructure.process import (
     ShellClient,
     _with_kubectl_cache_dir,
@@ -80,3 +84,70 @@ def test_invalidate_kubectl_discovery_cache_is_a_noop_when_nothing_cached(tmp_pa
     monkeypatch.setattr(Path, "home", lambda: tmp_path)
     # Should not raise even though the cache dir was never created.
     invalidate_kubectl_discovery_cache(str(tmp_path / "never-used.kubeconfig"))
+
+
+def test_run_sync_writes_large_input_after_a_slow_child_read(monkeypatch):
+    payload = "x" * 200_000
+
+    result = process_module.run_sync(
+        ["bash", "-c", "sleep 0.5; cat | wc -c"],
+        input=payload,
+        timeout=10,
+    )
+
+    assert result.returncode == 0
+    assert result.stdout.strip() == str(len(payload))
+
+
+def test_run_sync_and_run_work_when_group_isolation_is_unsupported(monkeypatch):
+    class _Host:
+        def group_spawn_kwargs(self):
+            raise NotImplementedError("no process groups")
+
+    monkeypatch.setattr(process_module, "current_host", lambda: _Host())
+
+    sync = process_module.run_sync(["bash", "-c", "printf ok"])
+    async_result = asyncio.run(process_module.shell.run(["bash", "-c", "printf ok"]))
+
+    assert sync.stdout == "ok"
+    assert async_result.stdout == "ok"
+
+
+def test_async_run_cancellation_kills_the_process_group(monkeypatch):
+    terminated: list[int] = []
+    real_terminate = process_module._terminate_process_group
+
+    def _record(process):
+        terminated.append(process.pid)
+        real_terminate(process)
+
+    monkeypatch.setattr(process_module, "_terminate_process_group", _record)
+
+    async def _run() -> None:
+        task = asyncio.create_task(process_module.shell.run(["bash", "-c", "sleep 30"], timeout=60))
+        await asyncio.sleep(0.3)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    asyncio.run(_run())
+
+    assert terminated
+
+
+def test_run_sync_timeout_kills_the_whole_process_group(monkeypatch):
+    terminated: list[int] = []
+    real_terminate = process_module._terminate_process_group
+
+    def _record(process):
+        terminated.append(process.pid)
+        real_terminate(process)
+
+    monkeypatch.setattr(process_module, "_terminate_process_group", _record)
+    started = time.monotonic()
+
+    with pytest.raises(process_module.CommandTimeoutError):
+        process_module.run_sync(["bash", "-c", "sleep 5"], timeout=0.3)
+
+    assert time.monotonic() - started < 3
+    assert terminated

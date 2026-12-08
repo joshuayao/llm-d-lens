@@ -397,6 +397,7 @@ class RepoDownloadStatus(StrictModel):
     state: Literal["idle", "downloading", "ready", "failed"] = "idle"
     path: str | None = None
     error: str | None = None
+    message: str | None = None
 
 
 class SoftwareDownloadStatusResponse(StrictModel):

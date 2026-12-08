@@ -2681,6 +2681,11 @@ async def delete_cluster(
     per-cluster objects need an administrator, returning them as
     ``leftovers`` instead of blocking.
     """
+    from llm_d_lens.cluster import repo_downloads  # noqa: PLC0415 - avoid an import cycle
+
+    # A deleted/discarded draft must not keep the shared repository lock while
+    # its stalled fetch runs to the 300s timeout.
+    repo_downloads.cancel_downloads(cluster_id)
     async with registry.gateway_lock(cluster_id):
         return await _delete_cluster_locked(
             cluster_id,
