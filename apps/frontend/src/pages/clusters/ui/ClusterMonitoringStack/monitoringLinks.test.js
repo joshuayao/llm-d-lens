@@ -276,6 +276,27 @@ test('summarizeMonitoringComponents excludes optional-absent components across C
     assert.deepEqual(emptySummary, { ready: 0, desired: 0, counted: [], affected: [] });
 });
 
+test('summarizeMonitoringComponents keeps unknown HTTP-only rows out of ready/desired', () => {
+    const components = [
+        { name: 'prometheus', status: 'ready' },
+        { name: 'grafana', status: 'ready' },
+        { name: 'kube_state_metrics', status: 'ready' },
+        { name: 'node_exporter', status: 'ready' },
+        { name: 'prometheus_operator', status: 'unknown' },
+        { name: 'llm_d_dashboards', status: 'unknown' },
+    ];
+    const summary = summarizeMonitoringComponents(components);
+    assert.equal(summary.ready, 4);
+    assert.equal(summary.desired, 4);
+    assert.deepEqual(summary.counted.map((component) => component.name), [
+        'prometheus',
+        'grafana',
+        'kube_state_metrics',
+        'node_exporter',
+    ]);
+    assert.equal(summary.affected.length, 0);
+});
+
 test('monitoringMetricStatus maps all statuses and distinguishes Not configured vs Not installed', () => {
     assert.deepEqual(monitoringMetricStatus({ status: 'ready' }), { status: 'ready', label: 'Ready' });
     assert.deepEqual(monitoringMetricStatus({ status: 'external' }), { status: 'external', label: 'External' });

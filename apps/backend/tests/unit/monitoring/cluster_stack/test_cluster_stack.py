@@ -64,7 +64,16 @@ class FakeRunner:
                 ),
             )
         if command.startswith("helm list"):
-            return _result(argv, json.dumps([{"chart": "kube-prometheus-stack-72.0.0"}]))
+            return _result(
+                argv,
+                json.dumps(
+                    [{"name": "llmd", "chart": "kube-prometheus-stack-72.0.0", "status": "deployed"}]
+                    if self.installed
+                    else []
+                ),
+            )
+        if "pods,deployments,statefulsets,daemonsets,services" in command and "-n" in command and "-l" not in command:
+            return _result(argv, json.dumps({"items": []}))
         if "app.kubernetes.io/instance=llmd" in command:
             items = []
             if self.installed:
@@ -97,6 +106,10 @@ class FakeRunner:
         if "app.kubernetes.io/name=prometheus-operator" in command:
             items = [self._deployment("shared-prometheus-operator")] if self.installed and self.use_labels else []
             return _result(argv, json.dumps({"items": items}))
+        if "app.kubernetes.io/component=prometheus-operator" in command:
+            return _result(argv, json.dumps({"items": []}))
+        if "app.kubernetes.io/name=prometheus-node-exporter" in command:
+            return _result(argv, json.dumps({"items": []}))
         if "app.kubernetes.io/name=kube-state-metrics" in command:
             items = (
                 [self._deployment("shared-kube-state-metrics")]
@@ -185,6 +198,127 @@ async def test_discovery_reports_ready_with_external_operator():
     assert components["monitoring_crds"].ready == 3
 
 
+class _ReusedKubePrometheusRunner(FakeRunner):
+    """A reused kube-prometheus-stack release in the configured namespace."""
+
+    def __init__(
+        self,
+        *,
+        include_prometheus: bool = True,
+        include_adapter: bool = False,
+        release_status: str = "deployed",
+    ) -> None:
+        super().__init__(installed=True)
+        self.dashboard_names = [f"llm-d-dashboard-{index}" for index in range(12)]
+        self.include_prometheus = include_prometheus
+        self.include_adapter = include_adapter
+        self.release_status = release_status
+
+    async def run(self, argv: list[str], timeout: float = 10) -> CommandResult:
+        del timeout
+        command = " ".join(argv)
+        if command.startswith("helm status"):
+            return _result(argv, stderr="Error: release: not found", returncode=1)
+        if command.startswith("helm list"):
+            return _result(
+                argv,
+                json.dumps(
+                    [
+                        {
+                            "name": "monitoring",
+                            "chart": "kube-prometheus-stack-88.5.4",
+                            "status": self.release_status,
+                            "revision": 1,
+                        }
+                    ]
+                ),
+            )
+        if command == "kubectl get pods,deployments,statefulsets,daemonsets,services -n monitoring -o json":
+            items = []
+            if self.include_prometheus:
+                items.extend(
+                    [
+                        self._statefulset("prometheus-monitoring-kube-prometheus-prometheus", "prometheus"),
+                        self._statefulset("alertmanager-monitoring-kube-prometheus-alertmanager", "alertmanager"),
+                    ]
+                )
+            items.extend(
+                [
+                    {
+                        "kind": "Deployment",
+                        "metadata": {
+                            "name": "monitoring-kube-prometheus-operator",
+                            "labels": {
+                                "app.kubernetes.io/name": "kube-prometheus-stack-prometheus-operator",
+                                "app.kubernetes.io/component": "prometheus-operator",
+                            },
+                        },
+                        "spec": {"replicas": 1},
+                        "status": {"replicas": 1, "readyReplicas": 1},
+                    },
+                    {
+                        "kind": "Deployment",
+                        "metadata": {
+                            "name": "monitoring-grafana",
+                            "labels": {"app.kubernetes.io/name": "grafana"},
+                        },
+                        "spec": {"replicas": 1},
+                        "status": {"replicas": 1, "readyReplicas": 1},
+                    },
+                    {
+                        "kind": "Deployment",
+                        "metadata": {
+                            "name": "monitoring-kube-state-metrics",
+                            "labels": {"app.kubernetes.io/name": "kube-state-metrics"},
+                        },
+                        "spec": {"replicas": 1},
+                        "status": {"replicas": 1, "readyReplicas": 1},
+                    },
+                    {
+                        "kind": "DaemonSet",
+                        "metadata": {
+                            "name": "monitoring-prometheus-node-exporter",
+                            "labels": {"app.kubernetes.io/name": "prometheus-node-exporter"},
+                        },
+                        "status": {"numberReady": 1, "desiredNumberScheduled": 1},
+                    },
+                ]
+            )
+            if self.include_adapter:
+                items.append(
+                    {
+                        "kind": "Deployment",
+                        "metadata": {
+                            "name": "monitoring-prometheus-adapter",
+                            "labels": {"app.kubernetes.io/name": "prometheus-adapter"},
+                        },
+                        "spec": {"replicas": 1},
+                        "status": {"replicas": 1, "readyReplicas": 1},
+                    }
+                )
+            return _result(argv, json.dumps({"items": items}))
+        if command.startswith("kubectl get pods,statefulsets") and "app.kubernetes.io/name in" in command:
+            items = (
+                [
+                    self._statefulset("prometheus-monitoring-kube-prometheus-prometheus", "prometheus"),
+                    self._statefulset("alertmanager-monitoring-kube-prometheus-alertmanager", "alertmanager"),
+                ]
+                if self.include_prometheus
+                else []
+            )
+            return _result(argv, json.dumps({"items": items}))
+        if command.startswith("kubectl get configmaps -n lens-system-josh-1"):
+            return _result(
+                argv,
+                json.dumps(
+                    {"items": [{"kind": "ConfigMap", "metadata": {"name": name}} for name in self.dashboard_names]}
+                ),
+            )
+        if command.startswith("kubectl get configmaps -n monitoring"):
+            return _result(argv, json.dumps({"items": []}))
+        return await super().run(argv, timeout=10)
+
+
 class _CrdForbiddenRunner(FakeRunner):
     """CRD objects are unreadable; discovery may or may not answer."""
 
@@ -234,6 +368,78 @@ async def test_monitoring_crds_report_unknown_when_discovery_is_forbidden():
     components = {component.name: component for component in status.components}
     assert components["monitoring_crds"].status == "unknown"
     assert components["monitoring_crds"].ready == 0
+
+
+@pytest.mark.asyncio
+async def test_discovery_ready_for_reused_kube_prometheus_stack_and_lens_dashboards():
+    runner = _ReusedKubePrometheusRunner()
+    expected = runner.dashboard_names
+
+    status = await discover_cluster_stack(
+        "monitoring",
+        runner,
+        expected_dashboards=expected,
+        reused=True,
+        cluster_id="ddccd6bf",
+        dashboard_namespace="lens-system-josh-1",
+        grafana_namespace="monitoring",
+    )
+
+    assert status.status == "ready"
+    assert status.release.name == "monitoring"
+    assert status.release.chart == "kube-prometheus-stack-88.5.4"
+    components = {component.name: component for component in status.components}
+    for name in (
+        "prometheus",
+        "grafana",
+        "prometheus_operator",
+        "alertmanager",
+        "kube_state_metrics",
+        "node_exporter",
+    ):
+        assert components[name].status == "ready", name
+    assert components["llm_d_dashboards"].status == "ready"
+    assert components["llm_d_dashboards"].ready == 12
+    assert components["llm_d_dashboards"].desired == 12
+
+
+@pytest.mark.asyncio
+async def test_discovery_prometheus_missing_when_only_adapter_and_node_exporter_exist():
+    runner = _ReusedKubePrometheusRunner(include_prometheus=False, include_adapter=True)
+
+    status = await discover_cluster_stack(
+        "monitoring",
+        runner,
+        expected_dashboards=runner.dashboard_names,
+        reused=True,
+        cluster_id="ddccd6bf",
+        dashboard_namespace="lens-system-josh-1",
+        grafana_namespace="monitoring",
+    )
+
+    components = {component.name: component for component in status.components}
+    assert components["prometheus"].status == "missing"
+    assert components["alertmanager"].status == "missing"
+    assert components["grafana"].status == "ready"
+    assert status.status == "degraded"
+
+
+@pytest.mark.asyncio
+async def test_discovery_reused_failed_release_keeps_stack_degraded():
+    runner = _ReusedKubePrometheusRunner(release_status="failed")
+
+    status = await discover_cluster_stack(
+        "monitoring",
+        runner,
+        expected_dashboards=runner.dashboard_names,
+        reused=True,
+        cluster_id="ddccd6bf",
+        dashboard_namespace="lens-system-josh-1",
+        grafana_namespace="monitoring",
+    )
+
+    assert status.release.status == "failed"
+    assert status.status == "degraded"
 
 
 @pytest.mark.asyncio
@@ -299,6 +505,65 @@ async def test_discovery_reports_expected_dashboard_counts():
     assert missing_components["llm_d_dashboards"].ready == 0
     assert missing_components["llm_d_dashboards"].desired == 2
     assert missing_status.status == "degraded"
+
+
+@pytest.mark.asyncio
+async def test_get_status_passes_reused_detection_for_managed_mode(monkeypatch):
+    from types import SimpleNamespace
+
+    from llm_d_lens.monitoring.cluster_stack import service as stack_service
+    from llm_d_lens.monitoring.service_links import MonitoringAccessResult
+
+    runner = _ReusedKubePrometheusRunner()
+    monkeypatch.setattr(
+        stack_service,
+        "_safe_monitoring_settings",
+        lambda _cluster_id: {"monitoring_mode": "managed", "monitoring_namespace": "monitoring"},
+    )
+    monkeypatch.setattr(stack_service, "_monitoring_stack_is_reused", lambda _cluster_id: True)
+    monkeypatch.setattr(stack_service, "_lens_namespace", lambda _cluster_id: "lens-system-josh-1")
+    monkeypatch.setattr(
+        stack_service,
+        "_monitoring_component_namespace",
+        lambda _cluster_id, _key: "monitoring",
+    )
+    monkeypatch.setattr(stack_service, "_runner", lambda _cluster_id: runner)
+    monkeypatch.setattr(
+        stack_service,
+        "probe_monitoring_access",
+        AsyncMock(
+            return_value=MonitoringAccessResult(
+                reachable=True,
+                access_mode="admin",
+                can_manage=True,
+                context="kind-test",
+            )
+        ),
+    )
+    monkeypatch.setattr(
+        stack_service,
+        "expected_dashboard_names",
+        AsyncMock(return_value=runner.dashboard_names),
+    )
+    monkeypatch.setattr(stack_service, "operations", SimpleNamespace(active_id=lambda *_args: None))
+    monkeypatch.setattr("llm_d_lens.cluster.guard.load_plan", lambda _cluster_id: None)
+
+    status = await stack_service.get_status(namespace="monitoring", cluster_id="ddccd6bf")
+
+    assert status.status == "ready"
+    assert status.monitoring_mode == "managed"
+    assert status.release.name == "monitoring"
+    assert status.release.chart == "kube-prometheus-stack-88.5.4"
+
+
+def test_parse_release_revision_is_defensive():
+    from llm_d_lens.monitoring.cluster_stack.discovery import _parse_release_revision
+
+    assert _parse_release_revision("3") == 3
+    assert _parse_release_revision(4) == 4
+    assert _parse_release_revision(0) is None
+    assert _parse_release_revision("not-a-revision") is None
+    assert _parse_release_revision(None) is None
 
 
 def test_install_request_forbids_unknown_fields_and_validates_namespace():
@@ -1522,6 +1787,8 @@ async def test_discover_cluster_stack_non_admin_and_existing_grafana_optional(mo
     assert comps["grafana"].diagnostics[0].severity == "info"
     assert comps["kube_state_metrics"].status == "ready"
     assert comps["node_exporter"].ready == 2
+    assert comps["prometheus_operator"].status == "unknown"
+    assert comps["llm_d_dashboards"].status == "unknown"
 
     # In managed mode with grafana_url unset, stack is degraded
     managed_status = await stack_discovery.discover_cluster_stack_non_admin(

@@ -200,7 +200,12 @@ export function isOptionalAbsentComponent(component) {
 
 export function summarizeMonitoringComponents(components) {
     const list = Array.isArray(components) ? components : [];
-    const counted = list.filter((component) => !isOptionalAbsentComponent(component));
+    // Unknown statuses (e.g. the HTTP-only existing-mode path cannot read
+    // operator/dashboards) stay visible as rows but must not inflate the
+    // ready/desired denominator.
+    const counted = list.filter(
+        (component) => component?.status !== 'unknown' && !isOptionalAbsentComponent(component),
+    );
     const ready = counted.filter((component) => ['ready', 'external'].includes(component?.status)).length;
     const desired = counted.length;
     const affected = counted.filter((component) => AFFECTED_COMPONENT_STATUSES.has(component?.status));

@@ -48,6 +48,7 @@ from llm_d_lens.monitoring.deployment.service import (
 from llm_d_lens.monitoring.prometheus import invalidate_prometheus_endpoint_cache
 from llm_d_lens.monitoring.service_links import (
     _load_cluster_plan_preserving_monitoring,
+    grafana_dashboard_placement,
     invalidate_monitoring_access_cache,
     monitoring_marker_name,
     probe_monitoring_access,
@@ -277,6 +278,53 @@ def _monitoring_stack_is_reused(cluster_id: str | None) -> bool:
     return _monitoring_component_is_reused(cluster_id, "monitoring")
 
 
+def _lens_namespace(cluster_id: str | None) -> str | None:
+    if not cluster_id:
+        return None
+    try:
+        from llm_d_lens.cluster import registry  # noqa: PLC0415
+
+        cluster = registry.get_cluster(cluster_id)
+        namespace = str(getattr(cluster, "lens_namespace", "") or "").strip()
+        return namespace or None
+    except Exception:  # noqa: BLE001 - dashboards fall back to the configured namespace
+        return None
+
+
+def _monitoring_component_namespace(cluster_id: str | None, key: str) -> str | None:
+    if not cluster_id:
+        return None
+    try:
+        from llm_d_lens.cluster.component_detection import authoritative_locations  # noqa: PLC0415
+        from llm_d_lens.db.dao.cluster import ClusterDao  # noqa: PLC0415
+
+        entry = authoritative_locations(ClusterDao().get_component_detections(cluster_id)).get(key) or {}
+        namespace = str(entry.get("namespace") or "").strip()
+        return namespace or None
+    except Exception:  # noqa: BLE001 - discovery falls back to the configured namespace
+        return None
+
+
+def _monitoring_discovery_inputs(
+    cluster_id: str | None,
+    namespace: str,
+    settings: Mapping[str, Any] | None,
+) -> dict[str, Any]:
+    placement = grafana_dashboard_placement(
+        cluster_id,
+        default_namespace=namespace,
+        lens_namespace=_lens_namespace(cluster_id),
+    )
+    return {
+        "reused": (settings or {}).get("monitoring_mode") == "existing" or _monitoring_stack_is_reused(cluster_id),
+        "cluster_id": cluster_id,
+        "dashboard_namespace": placement.namespace,
+        "dashboard_label": placement.label,
+        "dashboard_label_value": placement.label_value,
+        "grafana_namespace": _monitoring_component_namespace(cluster_id, "monitoring.grafana"),
+    }
+
+
 def _resolve_monitoring_namespace(
     namespace: str | None,
     cluster_id: str | None = None,
@@ -353,7 +401,10 @@ async def get_status(namespace: str | None = None, *, cluster_id: str | None = N
             )
 
     snapshot = await discover_cluster_stack(
-        namespace, _runner(cluster_id), expected_dashboards=await expected_dashboard_names(cluster_id)
+        namespace,
+        _runner(cluster_id),
+        expected_dashboards=await expected_dashboard_names(cluster_id),
+        **_monitoring_discovery_inputs(cluster_id, namespace, settings),
     )
     snapshot.access_mode = "admin"
     snapshot.can_manage = True
@@ -902,6 +953,11 @@ async def verify_status(namespace: str | None = None, *, cluster_id: str | None 
         resolved_ns,
         active_runner,
         expected_dashboards=await expected_dashboard_names(cluster_id),
+        **_monitoring_discovery_inputs(
+            cluster_id,
+            resolved_ns,
+            _safe_monitoring_settings(cluster_id),
+        ),
     )
     if snapshot.status == "ready":
         if callable(getattr(active_runner, "run", None)):
