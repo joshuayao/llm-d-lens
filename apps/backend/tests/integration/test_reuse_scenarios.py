@@ -12,6 +12,7 @@ from __future__ import annotations
 import asyncio
 import importlib
 import json
+import re
 import uuid
 from datetime import UTC, datetime
 from pathlib import Path
@@ -19,6 +20,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
+import yaml
 from fastapi.testclient import TestClient
 
 from llm_d_lens.api.main import app
@@ -36,6 +38,7 @@ from llm_d_lens.deploy import namespace_pool
 from llm_d_lens.deploy.providers.configuration_manifest import ConfigurationManifestAdapter
 from llm_d_lens.infrastructure.network import hostinfo
 from llm_d_lens.infrastructure.process import CommandResult
+from llm_d_lens.model_service import gateway_ops as gateway_ops_module
 from llm_d_lens.model_service.contracts import ModelServiceGroup, ModelServiceMember
 from llm_d_lens.model_service.gateway_ops import ClusterGatewayCapabilities, GatewayOpsService
 
@@ -875,6 +878,168 @@ async def test_draft_reusing_a_uid_keyed_authz_policy_needs_no_admin_op(monkeypa
 
 
 @pytest.mark.asyncio
+async def test_scoped_identity_rewrite_gc_does_not_handoff_after_routes_apply(monkeypatch):
+    _seed_model_service(CLUSTER_C)
+    cluster = SimpleNamespace(
+        id=CLUSTER_C,
+        gateway_provider="istio",
+        gateway_namespace=LENS_NAMESPACE,
+        gateway_name="lens-inference-gateway",
+        gateway_port=None,
+        gateway_authz_host=None,
+        gateway_public_url=None,
+        hf_token_secret_namespace="lens-edit",  # noqa: S106 - namespace fixture
+    )
+    monkeypatch.setattr(gateway_ops_module, "get_cluster", lambda _cid: cluster)
+    service = GatewayOpsService()
+    caps = ClusterGatewayCapabilities(
+        can_manage_gateway_infra=False,
+        can_manage_gateway_config=True,
+        can_reconcile_routes=True,
+        can_read_gateway_namespace=True,
+        can_read_authz_policy=True,
+        access_mode="non_admin",
+        permitted_member_namespaces=frozenset({"lens-deploy-01"}),
+        probe_conclusive=True,
+    )
+    monkeypatch.setattr(service, "probe_capabilities", AsyncMock(return_value=caps))
+    monkeypatch.setattr(service, "_model_rewrite_available", AsyncMock(return_value=True))
+    monkeypatch.setattr(service, "_heal_member_epps", AsyncMock(return_value={}))
+    monkeypatch.setattr(service, "_managed_route_names", AsyncMock(return_value=set()))
+    monkeypatch.setattr(service, "_gateway_authz_state_for_cluster", AsyncMock(return_value="matches"))
+    monkeypatch.setattr(service, "_kubectl", AsyncMock(return_value=CommandResult((), 0, "", "")))
+
+    async def apply_documents(_cluster_id, _documents):
+        return CommandResult((), 0, "applied", "")
+
+    monkeypatch.setattr(service, "_apply_documents", apply_documents)
+
+    async def rewrite_list(_cluster_id, argv, **_kwargs):
+        argv = [str(item) for item in argv]
+        if "-A" in argv:
+            return CommandResult((), 1, "", "Error from server (Forbidden): forbidden")
+        if "-n" in argv:
+            return CommandResult(
+                (),
+                0,
+                json.dumps(
+                    {
+                        "items": [
+                            {
+                                "metadata": {
+                                    "name": "stale-rewrite",
+                                    "namespace": "lens-deploy-01",
+                                    "labels": {
+                                        "lens.llm-d.ai/rewrite-managed": "true",
+                                        "llm-d.ai/cluster": CLUSTER_C,
+                                    },
+                                }
+                            }
+                        ]
+                    }
+                ),
+                "",
+            )
+        return CommandResult((), 0, "{}", "")
+
+    service._kubectl = rewrite_list
+
+    operation = await service.reconcile_cluster_gateway(CLUSTER_C, actor=None)
+
+    assert operation.status == "succeeded"
+    assert service.handoff_from_operation(operation) is None
+
+
+@pytest.mark.asyncio
+async def test_scoped_edit_identity_publishes_and_reconciles_without_cluster_scope_permissions(monkeypatch):
+    """A deployment published with Lens RBAC converges using only namespace-scoped reads.
+
+    The seeded group+member is the persisted outcome of the deploy and publish
+    steps: the deployment exists in ``lens-deploy-01`` and the model is
+    published. Reconcile must not require a cluster-scoped read, and a refused
+    cluster-wide rewrite list must not become an administrator handoff.
+    """
+    _seed_model_service(CLUSTER_C)
+    cluster = SimpleNamespace(
+        id=CLUSTER_C,
+        gateway_provider="istio",
+        gateway_namespace=LENS_NAMESPACE,
+        gateway_name="lens-inference-gateway",
+        gateway_port=None,
+        gateway_authz_host=None,
+        gateway_public_url=None,
+        hf_token_secret_namespace="lens-edit",  # noqa: S106 - namespace fixture
+    )
+    monkeypatch.setattr(gateway_ops_module, "get_cluster", lambda _cid: cluster)
+    service = GatewayOpsService()
+    caps = ClusterGatewayCapabilities(
+        can_manage_gateway_infra=False,
+        can_manage_gateway_config=True,
+        can_reconcile_routes=True,
+        can_read_gateway_namespace=True,
+        can_read_authz_policy=True,
+        access_mode="non_admin",
+        permitted_member_namespaces=frozenset({"lens-deploy-01"}),
+        probe_conclusive=True,
+    )
+    monkeypatch.setattr(service, "probe_capabilities", AsyncMock(return_value=caps))
+    monkeypatch.setattr(service, "_model_rewrite_available", AsyncMock(return_value=True))
+    monkeypatch.setattr(service, "_heal_member_epps", AsyncMock(return_value={}))
+    monkeypatch.setattr(service, "_managed_route_names", AsyncMock(return_value=set()))
+    monkeypatch.setattr(service, "_gateway_authz_state_for_cluster", AsyncMock(return_value="matches"))
+    cluster_scoped_attempts: list[list[str]] = []
+
+    async def kubectl(_cluster_id, argv, **_kwargs):
+        argv = [str(item) for item in argv]
+        namespaced = "-n" in argv or "--namespace" in argv
+        if "-A" in argv or "--all-namespaces" in argv:
+            cluster_scoped_attempts.append(argv)
+            return CommandResult((), 1, "", "Error from server (Forbidden): forbidden")
+        if not namespaced:
+            cluster_scoped_attempts.append(argv)
+            return CommandResult((), 1, "", "Error from server (Forbidden): forbidden")
+        if argv[:2] == ["get", "inferencemodelrewrite"]:
+            return CommandResult(
+                (),
+                0,
+                json.dumps(
+                    {
+                        "items": [
+                            {
+                                "metadata": {
+                                    "name": "stale-rewrite",
+                                    "namespace": "lens-deploy-01",
+                                    "labels": {
+                                        "lens.llm-d.ai/rewrite-managed": "true",
+                                        "llm-d.ai/cluster": CLUSTER_C,
+                                    },
+                                }
+                            }
+                        ]
+                    }
+                ),
+                "",
+            )
+        return CommandResult((), 0, "", "")
+
+    service._kubectl = kubectl
+
+    async def apply_documents(_cluster_id, _documents):
+        return CommandResult((), 0, "applied", "")
+
+    monkeypatch.setattr(service, "_apply_documents", apply_documents)
+
+    operation = await service.reconcile_cluster_gateway(CLUSTER_C, actor=None)
+
+    assert operation.status == "succeeded"
+    assert service.handoff_from_operation(operation) is None
+    # The only cluster-wide try was the optional rewrite fast path, and it was
+    # refused; the namespace fallback carried the reconcile.
+    assert cluster_scoped_attempts
+    assert all("-A" in call or "--all-namespaces" in call for call in cluster_scoped_attempts)
+
+
+@pytest.mark.asyncio
 async def test_reused_namespace_with_legacy_authz_policy_needs_no_admin_op(monkeypatch):
     monkeypatch.setattr(hostinfo, "current_serving_port", lambda: 8084)
     namespace = LENS_NAMESPACE
@@ -1552,3 +1717,1077 @@ class TestAdminPreparedPlainLlmDNamespace:
         assert "Gateway" not in kinds
         assert "GatewayClass" not in kinds
         assert "Namespace" not in kinds
+
+
+# ---------------------------------------------------------------------------
+# Strict namespace-scoped identity fake
+# ---------------------------------------------------------------------------
+
+_KIND_RESOURCES = {
+    "AuthorizationPolicy": "authorizationpolicies",
+    "ClusterRole": "clusterroles",
+    "ClusterRoleBinding": "clusterrolebindings",
+    "ConfigMap": "configmaps",
+    "CustomResourceDefinition": "customresourcedefinitions",
+    "Deployment": "deployments",
+    "DestinationRule": "destinationrules",
+    "DeviceClass": "deviceclasses",
+    "EnvoyFilter": "envoyfilters",
+    "Gateway": "gateways",
+    "GatewayClass": "gatewayclasses",
+    "HTTPRoute": "httproutes",
+    "InferenceModelRewrite": "inferencemodelrewrites",
+    "InferencePool": "inferencepools",
+    "Job": "jobs",
+    "Lease": "leases",
+    "Namespace": "namespaces",
+    "PersistentVolume": "persistentvolumes",
+    "PersistentVolumeClaim": "persistentvolumeclaims",
+    "Pod": "pods",
+    "Prometheus": "prometheuses",
+    "ReferenceGrant": "referencegrants",
+    "ResourceSlice": "resourceslices",
+    "Secret": "secrets",
+    "SelfSubjectAccessReview": "selfsubjectaccessreviews",
+    "StatefulSet": "statefulsets",
+    "DaemonSet": "daemonsets",
+    "Service": "services",
+    "ServiceAccount": "serviceaccounts",
+    "StorageClass": "storageclasses",
+}
+
+_RESOURCE_ALIASES = {
+    "cm": "configmaps",
+    "configmap": "configmaps",
+    "crd": "customresourcedefinitions",
+    "crds": "customresourcedefinitions",
+    "deploy": "deployments",
+    "deployment": "deployments",
+    "customresourcedefinition": "customresourcedefinitions",
+    "ep": "endpoints",
+    "gateway": "gateways",
+    "gatewayclass": "gatewayclasses",
+    "httproute": "httproutes",
+    "inferencemodelrewrite": "inferencemodelrewrites",
+    "inferencepool": "inferencepools",
+    "namespace": "namespaces",
+    "node": "nodes",
+    "persistentvolume": "persistentvolumes",
+    "pod": "pods",
+    "po": "pods",
+    "pv": "persistentvolumes",
+    "pvc": "persistentvolumeclaims",
+    "referencegrant": "referencegrants",
+    "resource": "resources",
+    "resourceslice": "resourceslices",
+    "sa": "serviceaccounts",
+    "secret": "secrets",
+    "service": "services",
+    "serviceaccount": "serviceaccounts",
+    "storageclass": "storageclasses",
+    "svc": "services",
+    "validatingwebhookconfiguration": "validatingwebhookconfigurations",
+    "mutatingwebhookconfiguration": "mutatingwebhookconfigurations",
+}
+
+_CLUSTER_SCOPED_RESOURCES = frozenset(
+    {
+        "apiservices",
+        "clusterrolebindings",
+        "clusterroles",
+        "csidrivers",
+        "csinodes",
+        "customresourcedefinitions",
+        "deviceclasses",
+        "gatewayclasses",
+        "ingressclasses",
+        "mutatingwebhookconfigurations",
+        "namespaces",
+        "nodes",
+        "persistentvolumes",
+        "priorityclasses",
+        "resourceslices",
+        "runtimeclasses",
+        "storageclasses",
+        "validatingwebhookconfigurations",
+        "volumeattachments",
+    }
+)
+
+_DISCOVERY_KINDS = {
+    "gatewayclasses": "GatewayClass",
+    "gateways": "Gateway",
+    "httproutes": "HTTPRoute",
+    "referencegrants": "ReferenceGrant",
+    "inferencepools": "InferencePool",
+    "inferencemodelrewrites": "InferenceModelRewrite",
+    "prometheuses": "Prometheus",
+    "servicemonitors": "ServiceMonitor",
+}
+
+_DISCOVERY_RESOURCES = {
+    "gateway.networking.k8s.io/v1": ["gatewayclasses", "gateways", "httproutes", "referencegrants"],
+    "gateway.networking.k8s.io/v1beta1": ["referencegrants"],
+    "inference.networking.k8s.io/v1": ["inferencepools"],
+    "llm-d.ai/v1alpha2": ["inferencemodelrewrites"],
+    "monitoring.coreos.com/v1": ["prometheuses", "servicemonitors"],
+}
+
+_VALUE_FLAGS = frozenset(
+    {
+        "-c",
+        "--cascade",
+        "--container",
+        "--context",
+        "--current-replicas",
+        "--field-manager",
+        "--field-selector",
+        "--filename",
+        "--for",
+        "--grace-period",
+        "--kubeconfig",
+        "--label-columns",
+        "--namespace",
+        "--output",
+        "--patch",
+        "--patch-file",
+        "--raw",
+        "--replicas",
+        "--resource-version",
+        "--selector",
+        "--since",
+        "--sort-by",
+        "--tail",
+        "--template",
+        "--timeout",
+        "--type",
+        "-f",
+        "-l",
+        "-n",
+        "-o",
+    }
+)
+
+
+def _canonical_resource(name: str) -> str:
+    base = str(name).split(".")[0].lower()
+    if base in _RESOURCE_ALIASES:
+        return _RESOURCE_ALIASES[base]
+    if base.endswith("s"):
+        return base
+    return f"{base}s"
+
+
+def _resource_for_kind(kind: str) -> str:
+    return _KIND_RESOURCES.get(str(kind), _canonical_resource(kind))
+
+
+def _parse_kubectl_args(argv: list[str]) -> tuple[list[str], dict[str, list]]:
+    positionals: list[str] = []
+    flags: dict[str, list] = {}
+    index = 0
+    while index < len(argv):
+        argument = argv[index]
+        if argument.startswith("-") and argument != "-":
+            if "=" in argument:
+                key, value = argument.split("=", 1)
+                flags.setdefault(key, []).append(value)
+            elif argument in _VALUE_FLAGS and index + 1 < len(argv):
+                flags.setdefault(argument, []).append(argv[index + 1])
+                index += 1
+            else:
+                flags.setdefault(argument, []).append(True)
+        else:
+            positionals.append(argument)
+        index += 1
+    return positionals, flags
+
+
+def _flag(flags: dict[str, list], *names: str):
+    for name in names:
+        values = flags.get(name)
+        if values:
+            return values[-1]
+    return None
+
+
+def _jsonpath_value(document, expression: str):
+    expression = str(expression or "").strip().strip("'").strip('"')
+    if expression.startswith("jsonpath="):
+        expression = expression[len("jsonpath=") :]
+    expression = arrow = expression.strip()
+    if arrow.startswith("{") and arrow.endswith("}"):
+        arrow = arrow[1:-1]
+    documents = (
+        document.get("items") if isinstance(document, dict) and isinstance(document.get("items"), list) else None
+    )
+    items = documents if documents is not None else [document]
+    if ".metadata.uid" in arrow:
+        return next(
+            (
+                str(item["metadata"]["uid"])
+                for item in items
+                if isinstance(item, dict) and item.get("metadata", {}).get("uid")
+            ),
+            "",
+        )
+    if ".metadata.name" in arrow:
+        names = [
+            str(item["metadata"]["name"])
+            for item in items
+            if isinstance(item, dict) and item.get("metadata", {}).get("name")
+        ]
+        return "\n".join(names)
+    if ".status.phase" in arrow:
+        return next(
+            (
+                str(item["status"]["phase"])
+                for item in items
+                if isinstance(item, dict) and item.get("status", {}).get("phase")
+            ),
+            "",
+        )
+    for condition in ("Programmed", "Established", "Ready"):
+        if condition in arrow and ".status.conditions" in arrow:
+            for item in items:
+                for entry in (item.get("status", {}) or {}).get("conditions", []) or []:
+                    if entry.get("type") == condition:
+                        return str(entry.get("status") or "")
+            return ""
+    if ".served" in arrow:
+        match = re.search(r'@\.name=="([^"]+)"', arrow)
+        wanted = match.group(1) if match else ""
+        for item in items:
+            for version in (item.get("spec", {}) or {}).get("versions", []) or []:
+                if not wanted or version.get("name") == wanted:
+                    return str(version.get("served", "")).lower()
+        return ""
+    if ".data." in arrow:
+        key_match = re.search(r"\.data\.([A-Za-z0-9_.-]+)", arrow)
+        if key_match:
+            for item in items:
+                data = (item.get("data") if isinstance(item, dict) else None) or {}
+                if key_match.group(1) in data:
+                    return str(data[key_match.group(1)])
+        return ""
+    return ""
+
+
+class _StrictScopedKubectl:
+    """A fake Kubernetes API for a namespace-scoped identity.
+
+    Namespaced reads/writes in the allowed namespaces succeed and keep state.
+    ``-A`` and cluster-scoped resource access return a realistic 403. Any
+    command that is not recognised raises, so a new cluster-scoped call cannot
+    be silently covered by a generic success response.
+    """
+
+    def __init__(self, *, allowed_namespaces=()) -> None:
+        self.allowed_namespaces = set(allowed_namespaces)
+        self.objects: dict[tuple[str, str, str], dict] = {}
+        self.calls: list[list[str]] = []
+        self.forbidden: list[dict] = []
+        self.unknown: list[list[str]] = []
+        self.denied_ssars: list[dict] = []
+        self.helm_releases: dict[str, dict] = {}
+
+    # -- state -------------------------------------------------------------
+    def seed(self, manifest: dict) -> None:
+        kind = str(manifest.get("kind") or "")
+        metadata = manifest.get("metadata") or {}
+        name = str(metadata.get("name") or "")
+        namespace = str(metadata.get("namespace") or "")
+        self.objects[(_resource_for_kind(kind), namespace, name)] = manifest
+
+    def seed_many(self, manifests) -> None:
+        for manifest in manifests:
+            if isinstance(manifest, dict):
+                self.seed(manifest)
+
+    def get_object(self, resource: str, namespace: str, name: str) -> dict | None:
+        return self.objects.get((_canonical_resource(resource), namespace, name))
+
+    def objects_of(self, resource: str, namespace: str | None = None) -> list[dict]:
+        resource = _canonical_resource(resource)
+        return [
+            item
+            for (kind, ns, _name), item in self.objects.items()
+            if kind == resource and (namespace is None or ns == namespace)
+        ]
+
+    def present_namespaces(self) -> set[str]:
+        return {namespace for (_resource, namespace, _name) in self.objects if namespace}
+
+    # -- helpers -----------------------------------------------------------
+    def _record_calls(self, argv: list[str]) -> None:
+        self.calls.append(argv)
+
+    def _forbid(self, argv: list[str], reason: str) -> CommandResult:
+        self.forbidden.append({"argv": list(argv), "reason": reason})
+        return CommandResult(tuple(argv), 1, "", f"Error from server (Forbidden): {reason}")
+
+    def _not_found(self, argv: list[str], name: str) -> CommandResult:
+        return CommandResult(tuple(argv), 1, "", f"Error from server (NotFound): {name} not found")
+
+    def _ok(self, argv: list[str], stdout: str = "ok") -> CommandResult:
+        return CommandResult(tuple(argv), 0, stdout, "")
+
+    def _namespace(self, flags: dict[str, list]) -> str | None:
+        return _flag(flags, "-n", "--namespace")
+
+    def _is_all_namespaces(self, flags: dict[str, list]) -> bool:
+        return bool(flags.get("-A") or flags.get("--all-namespaces"))
+
+    def _selector(self, flags: dict[str, list]) -> str | None:
+        return _flag(flags, "-l", "--selector")
+
+    def _render(self, argv, resource: str, items: list[dict], flags: dict[str, list], *, name: str | None):
+        output = str(_flag(flags, "-o", "--output") or "")
+        if not output:
+            return self._ok(argv, "\n".join(item.get("metadata", {}).get("name", "") for item in items))
+        if output.startswith("jsonpath="):
+            document = items[0] if len(items) == 1 else {"items": items}
+            return self._ok(argv, _jsonpath_value(document, output))
+        if output in {"name", "=name"}:
+            return self._ok(argv, "\n".join(f"{resource}/{item.get('metadata', {}).get('name', '')}" for item in items))
+        if output in {"yaml", "=yaml"}:
+            if name is not None:
+                return self._ok(argv, yaml.safe_dump(items[0], sort_keys=False) if items else "")
+            return self._ok(argv, yaml.safe_dump({"items": items}, sort_keys=False))
+        if output in {"json", "=json"}:
+            if name is not None:
+                return self._ok(argv, json.dumps(items[0])) if items else self._ok(argv, "")
+            return self._ok(argv, json.dumps({"apiVersion": "v1", "kind": "List", "items": items}))
+        return self._ok(argv, "")
+
+    def _matches_selector(self, item: dict, selector: str | None) -> bool:
+        if not selector:
+            return True
+        labels = (item.get("metadata") or {}).get("labels") or {}
+        for clause in str(selector).split(","):
+            clause = clause.strip()
+            if not clause:
+                continue
+            if "!=" in clause:
+                key, value = clause.split("!=", 1)
+                if str(labels.get(key, "")) == value:
+                    return False
+            elif "=" in clause:
+                key, value = clause.split("=", 1)
+                if str(labels.get(key, "")) != value:
+                    return False
+            elif clause.startswith("!"):
+                if clause[1:] in labels:
+                    return False
+            elif clause not in labels:
+                return False
+        return True
+
+    # -- SSAR --------------------------------------------------------------
+    def _ssar_allowed(self, attributes: dict) -> bool:
+        resource = _canonical_resource(attributes.get("resource") or "")
+        namespace = str(attributes.get("namespace") or "")
+        if resource in _CLUSTER_SCOPED_RESOURCES:
+            return False
+        if not namespace:
+            # Cluster-scoped resource or non-resource URL; a namespace-scoped
+            # Role cannot grant either cluster-scoped resources or arbitrary
+            # non-resource paths.
+            return False
+        return namespace in self.allowed_namespaces
+
+    def _ssar_documents(self, payload) -> dict | None:
+        documents = []
+        if isinstance(payload, dict) and payload.get("kind") == "List":
+            documents = list(payload.get("items") or [])
+        elif isinstance(payload, list):
+            documents = payload
+        elif isinstance(payload, dict):
+            documents = [payload]
+        reviews = [doc for doc in documents if isinstance(doc, dict) and doc.get("kind") == "SelfSubjectAccessReview"]
+        if not reviews:
+            return None
+        answers = []
+        for review in reviews:
+            attributes = ((review.get("spec") or {}).get("resourceAttributes")) or {}
+            allowed = self._ssar_allowed(attributes)
+            if not allowed:
+                self.denied_ssars.append(attributes)
+            answers.append(
+                {
+                    "apiVersion": "authorization.k8s.io/v1",
+                    "kind": "SelfSubjectAccessReview",
+                    "metadata": review.get("metadata") or {},
+                    "spec": review.get("spec") or {},
+                    "status": {"allowed": allowed},
+                }
+            )
+        return {"apiVersion": "v1", "kind": "List", "items": answers}
+
+    # -- command handling --------------------------------------------------
+    async def run(self, argv, *, input=None, timeout=None, env=None, cwd=None, **_kwargs):  # noqa: A002
+        argv = [str(item) for item in argv]
+        self._record_calls(argv)
+        if not argv:
+            self.unknown.append(argv)
+            raise AssertionError("empty command")
+        if argv[0] == "kubectl":
+            return self._kubectl(argv, input)
+        if argv[0] == "helm":
+            return self._helm(argv, input)
+        self.unknown.append(argv)
+        raise AssertionError(f"strict scoped fake does not recognise command: {argv!r}")
+
+    def _helm(self, argv: list[str], input) -> CommandResult:  # noqa: A002
+        if len(argv) < 2:
+            self.unknown.append(argv)
+            raise AssertionError(f"strict scoped fake does not recognise command: {argv!r}")
+        command = argv[1]
+        _, flags = _parse_kubectl_args(argv[1:])
+        namespace = self._namespace(flags)
+        if namespace is not None and namespace not in self.allowed_namespaces:
+            return self._forbid(argv, f"namespace {namespace!r} is outside the identity's namespace set")
+        cluster_commands = {"list", "status", "history", "get", "upgrade", "install", "uninstall"}
+        if command in cluster_commands and namespace is None and "default" not in self.allowed_namespaces:
+            return self._forbid(argv, "helm defaults to namespace 'default', which is outside the identity's set")
+        if command == "list":
+            if "-A" in argv or "--all-namespaces" in argv:
+                return self._forbid(argv, "helm list across all namespaces requires cluster-scoped access")
+            return self._ok(argv, json.dumps(list(self.helm_releases.values())))
+        if command in {"status", "history", "get"}:
+            return self._ok(argv, "{}")
+        if command in {"upgrade", "install", "uninstall", "repo", "pull", "show", "version", "template", "lint"}:
+            return self._ok(argv, "ok")
+        self.unknown.append(argv)
+        raise AssertionError(f"strict scoped fake does not recognise helm command: {argv!r}")
+
+    def _kubectl(self, argv: list[str], input) -> CommandResult:  # noqa: A002
+        positionals, flags = _parse_kubectl_args(argv[1:])
+        if not positionals:
+            self.unknown.append(argv)
+            raise AssertionError(f"strict scoped fake does not recognise command: {argv!r}")
+        verb = positionals[0]
+        if verb == "get":
+            return self._get(argv, positionals, flags)
+        if verb in {"apply", "create"}:
+            return self._apply_or_create(argv, verb, positionals, flags, input)
+        if verb == "delete":
+            return self._delete(argv, positionals, flags, input)
+        if verb in {"patch", "label", "annotate", "scale", "set"}:
+            return self._mutate(argv, verb, positionals, flags)
+        if verb in {"rollout", "wait", "logs", "exec", "port-forward", "attach", "cp"}:
+            return self._scoped_operation(argv, verb, positionals, flags)
+        if verb == "api-resources":
+            return self._ok(
+                argv,
+                "\n".join(
+                    [
+                        "pods",
+                        "deployments.apps",
+                        "services",
+                        "configmaps",
+                        "secrets",
+                        "persistentvolumeclaims",
+                        "httproutes.gateway.networking.k8s.io",
+                        "inferencepools.inference.networking.x-k8s.io",
+                        "inferencemodelrewrites.llm-d.ai",
+                        "jobs.batch",
+                        "leases.coordination.k8s.io",
+                        "envoyfilters.networking.istio.io",
+                        "authorizationpolicies.security.istio.io",
+                    ]
+                ),
+            )
+        if verb in {"version", "cluster-info", "config", "explain", "completion", "convert", "options"}:
+            return self._ok(argv, "{}")
+        if verb == "auth":
+            return self._auth(argv, positionals, flags)
+        self.unknown.append(argv)
+        raise AssertionError(f"strict scoped fake does not recognise command: {argv!r}")
+
+    def _get(self, argv, positionals, flags):
+        raw_path = _flag(flags, "--raw")
+        if raw_path is not None:
+            return self._raw(argv, str(raw_path))
+        if self._is_all_namespaces(flags):
+            return self._forbid(argv, "resource list across all namespaces (-A)")
+        if len(positionals) < 2:
+            self.unknown.append(argv)
+            raise AssertionError(f"strict scoped fake does not recognise command: {argv!r}")
+        resource = _canonical_resource(positionals[1])
+        if resource in _CLUSTER_SCOPED_RESOURCES:
+            return self._forbid(argv, f"resource {resource!r} is cluster-scoped")
+        namespace = self._namespace(flags) or "default"
+        if namespace not in self.allowed_namespaces:
+            return self._forbid(argv, f"namespace {namespace!r} is outside the identity's namespace set")
+        name = positionals[2] if len(positionals) > 2 else None
+        selector = self._selector(flags)
+        candidates = self.objects_of(resource, namespace)
+        if name is not None:
+            items = [item for item in candidates if item.get("metadata", {}).get("name") == name]
+        else:
+            items = [item for item in candidates if self._matches_selector(item, selector)]
+        if name is not None and not items and not flags.get("--ignore-not-found"):
+            return self._not_found(argv, f"{resource}/{name}")
+        return self._render(argv, resource, items, flags, name=name)
+
+    def _raw(self, argv, path: str):
+        if path in {"/api", "/apis", "/version"}:
+            return self._ok(argv, json.dumps({"groups": []}))
+        if not (path.startswith("/api/") or path.startswith("/apis/")):
+            return self._forbid(argv, "raw Kubernetes API read")
+        parts = path.strip("/").split("/")
+        if parts[0] == "api":
+            group, version, rest = "", parts[1], parts[2:]
+            key = f"v1/{version}"
+        else:
+            if len(parts) <= 2:
+                # Discovery of the API groups under /apis.
+                return self._ok(argv, json.dumps({"groups": []}))
+            group = parts[1]
+            key = f"{group}/{parts[2]}"
+            rest = parts[3:]
+        if not rest:
+            resources = _DISCOVERY_RESOURCES.get(key, [])
+            return self._ok(
+                argv,
+                json.dumps(
+                    {
+                        "resources": [
+                            {"name": name, "kind": _DISCOVERY_KINDS.get(name, name.title())} for name in resources
+                        ]
+                    }
+                ),
+            )
+        if rest[:1] == ["namespaces"]:
+            if len(rest) < 3:
+                return self._forbid(argv, "namespace resource reads are cluster-scoped")
+            if rest[1] not in self.allowed_namespaces:
+                return self._forbid(argv, f"namespace {rest[1]!r} is outside the identity's namespace set")
+            return self._ok(argv, json.dumps({"items": []}))
+        return self._forbid(argv, "cluster-scoped raw resource read")
+
+    def _apply_or_create(self, argv, verb, positionals, flags, input):  # noqa: A002
+        filename = _flag(flags, "-f", "--filename")
+        if filename is None:
+            # create <resource> <name>
+            if len(positionals) >= 3:
+                resource = _canonical_resource(positionals[1])
+                if resource in _CLUSTER_SCOPED_RESOURCES:
+                    return self._forbid(argv, f"resource {resource!r} is cluster-scoped")
+                namespace = self._namespace(flags) or "default"
+                if namespace not in self.allowed_namespaces:
+                    return self._forbid(argv, f"namespace {namespace!r} is outside the identity's namespace set")
+                return self._ok(argv, "created")
+            self.unknown.append(argv)
+            raise AssertionError(f"strict scoped fake does not recognise command: {argv!r}")
+        payload = None
+        if filename == "-":
+            try:
+                payload = json.loads(input or "{}")
+            except (TypeError, ValueError):
+                try:
+                    payload = list(yaml.safe_load_all(input or ""))
+                except yaml.YAMLError:
+                    payload = []
+        else:
+            self.unknown.append(argv)
+            raise AssertionError(f"strict scoped fake does not read files: {argv!r}")
+        if isinstance(payload, list) and len(payload) == 1:
+            payload = payload[0]
+        ssar = self._ssar_documents(payload)
+        if ssar is not None:
+            return self._ok(argv, json.dumps(ssar))
+        rules_payload = payload[0] if isinstance(payload, list) and len(payload) == 1 else payload
+        if isinstance(rules_payload, dict) and rules_payload.get("kind") == "SelfSubjectRulesReview":
+            namespace = str((rules_payload.get("spec") or {}).get("namespace") or "")
+            if namespace and namespace not in self.allowed_namespaces:
+                return self._forbid(argv, f"namespace {namespace!r} is outside the identity's namespace set")
+            return self._ok(
+                argv,
+                json.dumps(
+                    {
+                        "apiVersion": "authorization.k8s.io/v1",
+                        "kind": "SelfSubjectRulesReview",
+                        "spec": rules_payload.get("spec") or {},
+                        "status": {"resourceRules": []},
+                    }
+                ),
+            )
+        documents = payload if isinstance(payload, list) else [payload]
+        created = []
+        for document in documents:
+            if not isinstance(document, dict):
+                continue
+            kind = str(document.get("kind") or "")
+            metadata = document.get("metadata") or {}
+            namespace = str(metadata.get("namespace") or self._namespace(flags) or "default")
+            resource = _resource_for_kind(kind)
+            if resource in _CLUSTER_SCOPED_RESOURCES or not namespace:
+                return self._forbid(argv, f"write of cluster-scoped {kind or 'resource'} is forbidden")
+            if namespace not in self.allowed_namespaces:
+                return self._forbid(argv, f"namespace {namespace!r} is outside the identity's namespace set")
+            self.objects[(resource, namespace, str(metadata.get("name") or ""))] = document
+            created.append(f"{kind}/{metadata.get('name')}")
+        return self._ok(argv, "\n".join(f"{item} created" for item in created) or "created")
+
+    def _delete(self, argv, positionals, flags, input):  # noqa: A002
+        if self._is_all_namespaces(flags):
+            return self._forbid(argv, "delete across all namespaces (-A)")
+        filename = _flag(flags, "-f", "--filename")
+        if filename == "-":
+            try:
+                documents = list(yaml.safe_load_all(input or ""))
+            except yaml.YAMLError as error:
+                self.unknown.append(argv)
+                raise AssertionError(f"strict scoped fake cannot parse delete input: {error}") from error
+            for document in documents:
+                if not isinstance(document, dict):
+                    continue
+                metadata = document.get("metadata") or {}
+                resource = _resource_for_kind(str(document.get("kind") or ""))
+                if resource in _CLUSTER_SCOPED_RESOURCES:
+                    return self._forbid(argv, f"resource {resource!r} is cluster-scoped")
+                namespace = str(metadata.get("namespace") or self._namespace(flags) or "default")
+                if namespace not in self.allowed_namespaces:
+                    return self._forbid(argv, f"namespace {namespace!r} is outside the identity's namespace set")
+                self.objects.pop((resource, namespace, str(metadata.get("name") or "")), None)
+            return self._ok(argv, "deleted")
+        if len(positionals) < 2:
+            self.unknown.append(argv)
+            raise AssertionError(f"strict scoped fake does not recognise command: {argv!r}")
+        resource = _canonical_resource(positionals[1])
+        if resource in _CLUSTER_SCOPED_RESOURCES:
+            return self._forbid(argv, f"resource {resource!r} is cluster-scoped")
+        namespace = self._namespace(flags) or "default"
+        if namespace not in self.allowed_namespaces:
+            return self._forbid(argv, f"namespace {namespace!r} is outside the identity's namespace set")
+        names = set(positionals[2:])
+        selector = self._selector(flags)
+        for key, item in list(self.objects.items()):
+            kind, ns, name = key
+            if kind != resource or ns != namespace:
+                continue
+            if (names and name in names) or (selector and self._matches_selector(item, selector)):
+                self.objects.pop(key, None)
+        return self._ok(argv, "deleted")
+
+    def _mutate(self, argv, verb, positionals, flags):
+        if len(positionals) < 2:
+            self.unknown.append(argv)
+            raise AssertionError(f"strict scoped fake does not recognise command: {argv!r}")
+        resource = _canonical_resource(positionals[1])
+        if resource in _CLUSTER_SCOPED_RESOURCES:
+            return self._forbid(argv, f"resource {resource!r} is cluster-scoped")
+        namespace = self._namespace(flags) or "default"
+        if namespace not in self.allowed_namespaces:
+            return self._forbid(argv, f"namespace {namespace!r} is outside the identity's namespace set")
+        name = positionals[2] if len(positionals) > 2 else None
+        item = self.get_object(resource, namespace, name or "")
+        if item is None:
+            if flags.get("--ignore-not-found"):
+                return self._ok(argv, "")
+            return self._not_found(argv, f"{resource}/{name}")
+        return self._ok(argv, json.dumps(item))
+
+    def _scoped_operation(self, argv, verb, positionals, flags):
+        resource = _canonical_resource(positionals[1]) if len(positionals) > 1 else ""
+        if resource in _CLUSTER_SCOPED_RESOURCES:
+            return self._forbid(argv, f"resource {resource!r} is cluster-scoped")
+        namespace = self._namespace(flags) or "default"
+        if namespace not in self.allowed_namespaces:
+            return self._forbid(argv, f"namespace {namespace!r} is outside the identity's namespace set")
+        return self._ok(argv, "")
+
+    def _auth(self, argv, positionals, flags):
+        if len(positionals) < 4 or positionals[1] != "can-i":
+            self.unknown.append(argv)
+            raise AssertionError(f"strict scoped fake does not recognise command: {argv!r}")
+        resource = _canonical_resource(positionals[3])
+        namespace = self._namespace(flags)
+        allowed = resource not in _CLUSTER_SCOPED_RESOURCES and namespace in self.allowed_namespaces
+        return self._ok(argv, "yes" if allowed else "no")
+
+
+# ---------------------------------------------------------------------------
+# (strict) full scoped-identity lifecycle
+# ---------------------------------------------------------------------------
+
+STRICT_LENS_NAMESPACE = "lens-kept"
+STRICT_POOL_NAMESPACE = "lens-deploy-01"
+STRICT_MONITORING_NAMESPACE = "monitoring"
+STRICT_KUBECONFIG_NAMESPACE = "lens-edit"
+
+
+def _strict_runner() -> _StrictScopedKubectl:
+    return _StrictScopedKubectl(
+        allowed_namespaces={
+            STRICT_LENS_NAMESPACE,
+            STRICT_POOL_NAMESPACE,
+            STRICT_MONITORING_NAMESPACE,
+            STRICT_KUBECONFIG_NAMESPACE,
+        }
+    )
+
+
+def _strict_plan_payload() -> dict:
+    return _plan_payload(
+        lensNamespace=STRICT_LENS_NAMESPACE,
+        gateway={
+            "provider": "istio",
+            "namespace": STRICT_LENS_NAMESPACE,
+            "namespaceMode": "existing",
+            "name": "lens-inference-gateway",
+            "authzHost": "10.0.0.9",
+        },
+        accelerators=[],
+        storage={"kind": "none"},
+        hfTokenSecret={
+            "tokenSource": "existing-secret:hf-token-kept",
+            "secretName": "hf-token-kept",
+            "secretNamespace": STRICT_LENS_NAMESPACE,
+            "secretNamespaceMode": "existing",
+        },
+        monitoring={"enabled": True, "mode": "existing", "namespace": STRICT_MONITORING_NAMESPACE},
+        stack={"lwsEnabled": False, "crdsEnabled": False, "imagePrepullEnabled": False},
+    )
+
+
+def _seed_strict_live_objects(runner: _StrictScopedKubectl, gateway_uid: str, legacy_cluster_id: str) -> None:
+    runner.seed(
+        {
+            "apiVersion": "v1",
+            "kind": "ServiceAccount",
+            "metadata": {"name": "default", "namespace": STRICT_LENS_NAMESPACE},
+        }
+    )
+    runner.seed(
+        {
+            "apiVersion": "v1",
+            "kind": "Secret",
+            "metadata": {"name": "hf-token-kept", "namespace": STRICT_LENS_NAMESPACE},
+            "data": {"HF_TOKEN": "aGVsbG8="},
+        }
+    )
+    runner.seed(
+        {
+            "apiVersion": "v1",
+            "kind": "Service",
+            "metadata": {"name": "lens-authz", "namespace": STRICT_LENS_NAMESPACE},
+        }
+    )
+    runner.seed(
+        {
+            "apiVersion": "v1",
+            "kind": "Endpoints",
+            "metadata": {"name": "lens-authz", "namespace": STRICT_LENS_NAMESPACE},
+            "subsets": [{"addresses": [{"ip": "10.0.0.9"}], "ports": [{"port": 8084}]}],
+        }
+    )
+    runner.seed(
+        {
+            "apiVersion": "gateway.networking.k8s.io/v1",
+            "kind": "Gateway",
+            "metadata": {
+                "name": "lens-inference-gateway",
+                "namespace": STRICT_LENS_NAMESPACE,
+                "uid": gateway_uid,
+            },
+            "spec": {"gatewayClassName": "istio"},
+            "status": {"conditions": [{"type": "Programmed", "status": "True"}]},
+        }
+    )
+    runner.seed(
+        {
+            "apiVersion": "networking.istio.io/v1",
+            "kind": "EnvoyFilter",
+            "metadata": {"name": "lens-inference-gateway-authz", "namespace": STRICT_LENS_NAMESPACE},
+            "spec": {
+                "workloadSelector": {"labels": {"gateway.networking.k8s.io/gateway-name": "lens-inference-gateway"}},
+                "configPatches": [
+                    {
+                        "patch": {
+                            "value": {
+                                "typed_config": {
+                                    "http_service": {
+                                        "path_prefix": (
+                                            f"/api/v1/internal/model-gateway/authorize/cluster/{legacy_cluster_id}"
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                ],
+            },
+        }
+    )
+    runner.seed(
+        {
+            "apiVersion": "monitoring.coreos.com/v1",
+            "kind": "Prometheus",
+            "metadata": {"name": "prometheus", "namespace": STRICT_MONITORING_NAMESPACE},
+            "spec": {"replicas": 1},
+            "status": {"availableReplicas": 1},
+        }
+    )
+    runner.seed(
+        {
+            "apiVersion": "v1",
+            "kind": "Service",
+            "metadata": {"name": "prometheus-operated", "namespace": STRICT_MONITORING_NAMESPACE},
+        }
+    )
+    runner.seed(
+        {
+            "apiVersion": "v1",
+            "kind": "Endpoints",
+            "metadata": {"name": "prometheus-operated", "namespace": STRICT_MONITORING_NAMESPACE},
+            "subsets": [{"addresses": [{"ip": "10.0.0.20"}], "ports": [{"port": 9090}]}],
+        }
+    )
+    runner.seed(
+        {
+            "apiVersion": "apps/v1",
+            "kind": "Deployment",
+            "metadata": {"name": "grafana", "namespace": STRICT_MONITORING_NAMESPACE},
+            "spec": {"replicas": 1},
+            "status": {"readyReplicas": 1},
+        }
+    )
+    runner.seed(
+        {
+            "apiVersion": "v1",
+            "kind": "Service",
+            "metadata": {"name": "grafana", "namespace": STRICT_MONITORING_NAMESPACE},
+        }
+    )
+    runner.seed(
+        {
+            "apiVersion": "v1",
+            "kind": "Endpoints",
+            "metadata": {"name": "grafana", "namespace": STRICT_MONITORING_NAMESPACE},
+            "subsets": [{"addresses": [{"ip": "10.0.0.21"}], "ports": [{"port": 3000}]}],
+        }
+    )
+    runner.seed(
+        {
+            "apiVersion": "inference.networking.x-k8s.io/v1alpha2",
+            "kind": "InferencePool",
+            "metadata": {"name": "public-pool", "namespace": STRICT_POOL_NAMESPACE},
+        }
+    )
+    runner.seed(
+        {
+            "apiVersion": "apps/v1",
+            "kind": "Deployment",
+            "metadata": {"name": "public-epp", "namespace": STRICT_POOL_NAMESPACE},
+            "spec": {"template": {"spec": {"containers": [{"name": "epp", "args": ["--pool-name", "public"]}]}}},
+        }
+    )
+
+
+def _assert_only_known_cluster_scope_fallbacks(forbidden: list[dict]) -> None:
+    """Every refused read is an optional fast path with a namespace-scoped fallback."""
+
+    def known(argv: list[str]) -> bool:
+        words = " ".join(argv)
+        if argv[:3] == ["kubectl", "get", "namespace"]:
+            # Inspecting a namespace object falls back to a ServiceAccount GET.
+            return True
+        if argv[:2] == ["kubectl", "get"] and "gatewayclass" in argv[2]:
+            # GatewayClass provider detection falls back to the recorded plan.
+            return True
+        if argv[:2] == ["kubectl", "get"] and "nodes" in argv[2]:
+            # Static toleration discovery is best-effort.
+            return True
+        if argv[:2] == ["kubectl", "get"] and ("customresourcedefinitions" in argv[2] or argv[2] == "crd"):
+            # CRD detection falls back to API discovery plus the admin record.
+            return True
+        if argv[:2] == ["kubectl", "get"] and argv[2].startswith("prometheuses"):
+            return "--all-namespaces" in argv or "-A" in argv  # monitoring discovery fallback
+        if argv[:2] == ["kubectl", "get"] and "statefulsets,deployments" in argv[2]:
+            return "--all-namespaces" in argv or "-A" in argv  # monitoring discovery fallback
+        if argv[:2] == ["kubectl", "get"] and argv[2] == "configmap" and "lens-admin-handoff-" in words:
+            # Legacy handoff marker probe; the admin verification ConfigMap is
+            # still read in the handoff namespaces.
+            return True
+        if argv[:2] == ["kubectl", "get"] and argv[2] == "inferencemodelrewrite":
+            # Optional cluster-wide rewrite fast path; per-namespace reads follow.
+            return "-A" in argv or "--all-namespaces" in argv
+        return False
+
+    unexpected = [entry["argv"] for entry in forbidden if not known(entry["argv"])]
+    assert unexpected == [], f"unexpected cluster-scoped command: {unexpected}"
+
+
+@pytest.mark.asyncio
+async def test_scoped_identity_full_lifecycle_never_needs_cluster_scope(monkeypatch):
+    from llm_d_lens.db.dao.model_service_group import ModelServiceGroupDao
+    from llm_d_lens.db.dao.model_service_member import ModelServiceMemberDao
+
+    monkeypatch.setattr(hostinfo, "current_serving_port", lambda: 3003)
+    runner = _strict_runner()
+    old = registry.create_cluster("strict-scoped-old", "", "kubeconfig: {}", draft=False)
+    old_id = old.id
+    registry.delete_cluster(old_id)
+    registry.invalidate_legacy_authz_index()
+
+    cluster = registry.create_cluster(
+        "strict-scoped",
+        "",
+        "apiVersion: v1\nkind: Config\nclusters: [{name: c, cluster: {server: https://10.0.0.80:6443}}]\n",
+        draft=True,
+        lens_namespace=STRICT_LENS_NAMESPACE,
+        gateway_provider="istio",
+        gateway_namespace=STRICT_LENS_NAMESPACE,
+        gateway_name="lens-inference-gateway",
+        gateway_authz_host="10.0.0.9",
+    )
+    plan = normalize_plan(_strict_plan_payload(), cluster_id=cluster.id)
+    _seed_strict_live_objects(runner, "strict-gateway-uid", old_id)
+    specs = component_detection.component_specs(plan, cluster_id=cluster.id)
+    components = {
+        spec.key: _entry(
+            spec.key,
+            "skipped-existing",
+            namespace=spec.namespace,
+            version=spec.required_version,
+            required_version=spec.required_version,
+        )
+        for spec in specs
+    }
+    components["gateway.authz"] = {
+        **_entry("gateway.authz", "skipped-existing", namespace=STRICT_LENS_NAMESPACE),
+        "clusterId": cluster.id,
+    }
+    runner.seed(
+        {
+            "apiVersion": "v1",
+            "kind": "ConfigMap",
+            "metadata": {
+                "name": component_detection.ADMIN_VERIFICATION_CONFIGMAP,
+                "namespace": STRICT_LENS_NAMESPACE,
+            },
+            "data": _record_data(cluster.id, components),
+        }
+    )
+    monkeypatch.setattr(
+        "llm_d_lens.infrastructure.kubernetes.scoped_runner",
+        lambda _cid: runner,
+    )
+
+    # 1. Inspect the reused Lens namespace through the strict identity.
+    with TestClient(app) as client:
+        response = client.post(
+            f"/api/cluster/clusters/{cluster.id}/inspect-lens-namespace",
+            json={"lensNamespace": STRICT_LENS_NAMESPACE},
+        )
+    assert response.status_code == 200, response.text
+    inspected = response.json()
+    assert all(component.get("action") != "admin" for component in inspected["components"])
+    assert "handoff" not in inspected and "adminRequired" not in inspected
+
+    # The legacy authz policy is recognised, not turned into administrator work.
+    detections = await component_detection.detect_components(runner, plan, cluster_id=cluster.id)
+    assert registry.legacy_authz_cluster_ids(cluster.id) == (old_id,)
+    assert detections["gateway.authz"].is_skipped
+
+    # 2. Permission check: every install operation is already satisfied.
+    registry.update_cluster(cluster.id, draft=False)
+    state = SimpleNamespace(plan=plan, plan_hash="h" * 64, plan_version=plan.plan_version)
+    _operations, report = await cluster_router._evaluate_plan_operations(cluster, state, use_cache=False)
+    assert report.admin_operations == []
+    assert report.status == "ready"
+
+    # 3. Publish the model service and reconcile the Gateway.
+    group = ModelServiceGroupDao().create(
+        ModelServiceGroup(
+            name="public-model",
+            model_ref="org/model",
+            base_model="public-model",
+            served_name="org/model",
+            cluster_id=cluster.id,
+        )
+    )
+    from llm_d_lens.deploy.contracts import (
+        ConfigurationArtifact,
+        DeploymentArtifact,
+        DeploymentEndpoint,
+        DeploymentExecution,
+        DeploymentStatus,
+        VersionedPayload,
+    )
+    from llm_d_lens.deploy.executions import _get_store
+
+    execution = _get_store().save_execution(
+        DeploymentExecution(
+            execution_id="strict-exec",
+            request_id="strict-request",
+            status=DeploymentStatus.READY,
+            artifact=DeploymentArtifact(
+                artifact_hash="strict-hash",
+                configuration_artifact_ids=["strict-artifact"],
+                manifest_ref="vllm/manifest.yaml",
+                rendered_payload=VersionedPayload(schema_version="v1"),
+            ),
+            endpoint=DeploymentEndpoint(url="http://public-epp.lens-deploy-01.svc:8000"),
+            namespace=STRICT_POOL_NAMESPACE,
+            configuration_artifacts=[
+                ConfigurationArtifact(
+                    schema_version="v1",
+                    kind="helm-values",
+                    provider_ref="strict",
+                    checksum="strict-checksum",
+                    content="{}",
+                )
+            ],
+            provenance={"cluster_server_id": cluster.id},
+        )
+    )
+    member = ModelServiceMemberDao().create(
+        ModelServiceMember(
+            group_id=group.id,
+            execution_id=execution.execution_id,
+            cluster_id=cluster.id,
+            target_namespace=STRICT_POOL_NAMESPACE,
+            target_service="public-epp",
+            target_port=8000,
+            pool_name=f"{STRICT_POOL_NAMESPACE}/public-pool",
+            epp_ref="public-epp",
+            endpoint_kind="llm-d-epp",
+        )
+    )
+    service = GatewayOpsService(runner_factory=lambda _cid: runner)
+    operation = await service.reconcile_cluster_gateway(cluster.id, actor=None)
+    assert operation.status == "succeeded", operation.message
+    assert service.handoff_from_operation(operation) is None
+    assert "administrator" not in (operation.message or "").lower()
+
+    # 4. Simulation and evaluation traffic preflight see a ready Gateway.
+    assert await service.traffic_blocker(cluster.id) is None
+
+    # 5. Remove the member, then the deployment and the model: routes and
+    # rewrites are cleaned up without needing cluster-scoped reads.
+    ModelServiceMemberDao().delete(member.id)
+    await service.remove_model_route(group)
+    _get_store().delete_execution(execution.execution_id)
+    assert runner.get_object("httproutes", STRICT_LENS_NAMESPACE, f"public-model-{group.id}") is None
+    assert runner.objects_of("inferencemodelrewrites", STRICT_POOL_NAMESPACE) == []
+
+    # 6. Delete the cluster but keep the reused namespace.
+    deleted = await cluster_router.service.delete_cluster(
+        cluster.id,
+        runner=runner,
+        clean_deployments=False,
+        delete_lens_namespace=False,
+        delete_crds=False,
+    )
+    assert deleted is None or deleted.get("discarded") is not True
+    assert runner.get_object("gateways", STRICT_LENS_NAMESPACE, "lens-inference-gateway") is not None
+
+    # Nothing that would need cluster-scoped access ran without a fallback, and
+    # every forbidden call in the log was a deliberate optional probe. No
+    # cluster-scoped write was attempted at all.
+    assert runner.unknown == []
+    _assert_only_known_cluster_scope_fallbacks(runner.forbidden)

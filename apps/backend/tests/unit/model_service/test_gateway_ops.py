@@ -1751,7 +1751,350 @@ async def test_managed_rewrites_are_scoped_to_this_lens_cluster():
 
     service._kubectl = kubectl
 
-    assert await service._managed_model_rewrites("cluster-a") == {("ns-own", "new-own")}
+    owned, warnings = await service._managed_model_rewrites("cluster-a", namespaces=("ns-own", "ns-other"))
+    assert owned == {("ns-own", "new-own")}
+    assert warnings == []
+
+
+@pytest.mark.asyncio
+async def test_managed_rewrites_fall_back_to_namespaces_when_cluster_wide_list_is_forbidden():
+    service = GatewayOpsService(operations=GatewayOperationDao())
+    calls: list[list[str]] = []
+
+    async def kubectl(_cluster_id, argv, **_kwargs):
+        calls.append(list(argv))
+        if "-A" in argv:
+            return _Result(returncode=1, stderr="Error from server (Forbidden): forbidden")
+        namespace = argv[argv.index("-n") + 1]
+        return _Result(
+            stdout=json.dumps(
+                {
+                    "items": [
+                        {
+                            "metadata": {
+                                "name": f"rw-{namespace}",
+                                "namespace": namespace,
+                                "labels": {REWRITE_MANAGED_LABEL: "true", CLUSTER_LABEL: "cluster-a"},
+                            }
+                        }
+                    ]
+                }
+            )
+        )
+
+    service._kubectl = kubectl
+
+    owned, warnings = await service._managed_model_rewrites(
+        "cluster-a", namespaces=("lens-deploy-01", "lens-deploy-02")
+    )
+
+    assert owned == {("lens-deploy-01", "rw-lens-deploy-01"), ("lens-deploy-02", "rw-lens-deploy-02")}
+    # A clean scoped pass is not a warning even though ``-A`` is forbidden.
+    assert warnings == []
+    assert all("-A" in call for call in calls if "inferencemodelrewrite" in call and "-n" not in call)
+
+
+@pytest.mark.asyncio
+async def test_managed_rewrites_warn_when_a_namespace_list_is_forbidden():
+    service = GatewayOpsService(operations=GatewayOperationDao())
+
+    async def kubectl(_cluster_id, argv, **_kwargs):
+        if "-A" in argv:
+            return _Result(returncode=1, stderr="Forbidden")
+        namespace = argv[argv.index("-n") + 1]
+        if namespace == "locked":
+            return _Result(returncode=1, stderr="Error from server (Forbidden): forbidden")
+        return _Result(
+            stdout=json.dumps(
+                {
+                    "items": [
+                        {
+                            "metadata": {
+                                "name": "rw",
+                                "namespace": namespace,
+                                "labels": {REWRITE_MANAGED_LABEL: "true", CLUSTER_LABEL: "cluster-a"},
+                            }
+                        }
+                    ]
+                }
+            )
+        )
+
+    service._kubectl = kubectl
+
+    owned, warnings = await service._managed_model_rewrites("cluster-a", namespaces=("ok", "locked"))
+
+    assert owned == {("ok", "rw")}
+    assert any("'locked'" in warning and "Forbidden" in warning for warning in warnings)
+    assert any("cluster-wide" in warning for warning in warnings)
+
+
+@pytest.mark.asyncio
+async def test_managed_rewrites_report_the_cluster_wide_403_when_no_namespace_is_known():
+    service = GatewayOpsService(operations=GatewayOperationDao())
+
+    async def kubectl(_cluster_id, argv, **_kwargs):
+        assert "-A" in argv
+        return _Result(returncode=1, stderr="Error from server (Forbidden): forbidden")
+
+    service._kubectl = kubectl
+
+    owned, warnings = await service._managed_model_rewrites("cluster-a", namespaces=())
+
+    assert owned == set()
+    assert warnings and "cluster-wide" in warnings[0] and "Forbidden" in warnings[0]
+
+
+def test_rewrite_namespaces_includes_pool_member_and_hint_namespaces(monkeypatch):
+    from llm_d_lens.db.dao.model_service_member import ModelServiceMemberDao
+    from llm_d_lens.model_service.contracts import ModelServiceMember
+
+    group = ModelServiceGroupDao().create(
+        ModelServiceGroup(name="public", model_ref="provider", cluster_id="cluster-a")
+    )
+    member = ModelServiceMemberDao().create(
+        ModelServiceMember(
+            group_id=group.id,
+            execution_id="exec-a",
+            cluster_id="cluster-a",
+            target_namespace="target-a",
+            target_service="svc",
+            target_port=8000,
+            pool_name="lens-deploy-01/pool-a",
+            epp_ref="epp",
+            endpoint_kind="llm-d-epp",
+        )
+    )
+    monkeypatch.setattr(gateway_ops_module, "_known_pool_namespaces", lambda _cid: {"lens-deploy-09"})
+    monkeypatch.setattr(gateway_ops_module, "_recorded_execution_namespaces", lambda _cid: set())
+    caps = gateway_ops_module.ClusterGatewayCapabilities(
+        can_reconcile_routes=True,
+        permitted_member_namespaces=frozenset({"lens-deploy-07"}),
+    )
+
+    service = GatewayOpsService(operations=GatewayOperationDao())
+    namespaces = service._rewrite_namespaces(
+        "cluster-a",
+        "lens-gateway",
+        caps=caps,
+        group_id=member.group_id,
+        extra_namespaces=("lens-deploy-03",),
+    )
+
+    assert namespaces == [
+        "lens-deploy-01",
+        "lens-deploy-03",
+        "lens-deploy-07",
+        "lens-deploy-09",
+        "lens-gateway",
+        "target-a",
+    ]
+
+
+def test_rewrite_namespaces_does_not_filter_by_an_empty_group(monkeypatch):
+    from llm_d_lens.db.dao.model_service_member import ModelServiceMemberDao
+    from llm_d_lens.model_service.contracts import ModelServiceMember
+
+    group = ModelServiceGroupDao().create(
+        ModelServiceGroup(name="other-public", model_ref="provider", cluster_id="cluster-a")
+    )
+    ModelServiceMemberDao().create(
+        ModelServiceMember(
+            group_id=group.id,
+            execution_id="exec-other",
+            cluster_id="cluster-a",
+            target_namespace="target-other",
+            target_service="svc",
+            target_port=8000,
+            pool_name="lens-deploy-02/pool-other",
+            epp_ref="epp",
+            endpoint_kind="llm-d-epp",
+        )
+    )
+    monkeypatch.setattr(gateway_ops_module, "_known_pool_namespaces", lambda _cid: set())
+    monkeypatch.setattr(gateway_ops_module, "_recorded_execution_namespaces", lambda _cid: set())
+
+    service = GatewayOpsService(operations=GatewayOperationDao())
+    namespaces = service._rewrite_namespaces(
+        "cluster-a",
+        "lens-gateway",
+        group_id="group-already-emptied",
+    )
+
+    assert "lens-deploy-02" in namespaces
+    assert "target-other" in namespaces
+
+
+@pytest.mark.asyncio
+async def test_delete_model_rewrites_for_group_warns_instead_of_raising(monkeypatch):
+    service = GatewayOpsService(operations=GatewayOperationDao())
+    monkeypatch.setattr(service, "_model_rewrite_available", AsyncMock(return_value=True))
+    monkeypatch.setattr(service, "_rewrite_namespaces", lambda *_a, **_k: ["lens-deploy-01"])
+    monkeypatch.setattr(
+        service,
+        "_list_model_rewrites",
+        AsyncMock(return_value=([{"metadata": {"name": "rw", "namespace": "lens-deploy-01"}}], [])),
+    )
+
+    async def kubectl(_cluster_id, argv, **_kwargs):
+        return _Result(returncode=1, stderr="Error from server (Forbidden): forbidden")
+
+    service._kubectl = kubectl
+
+    warnings = await service._delete_model_rewrites_for_group("cluster-a", "group-1")
+
+    assert warnings and "Forbidden" in warnings[0]
+
+
+@pytest.mark.asyncio
+async def test_remove_model_route_gc_finds_rewrites_in_a_known_pool_namespace(monkeypatch):
+    group = ModelServiceGroupDao().create(
+        ModelServiceGroup(name="public", model_ref="provider", cluster_id="cluster-a")
+    )
+    monkeypatch.setattr(
+        gateway_ops_module,
+        "get_cluster",
+        lambda _cid: SimpleNamespace(gateway_namespace="lens-gateway"),
+    )
+    monkeypatch.setattr(gateway_ops_module, "_known_pool_namespaces", lambda _cid: {"lens-deploy-01"})
+    monkeypatch.setattr(gateway_ops_module, "_recorded_execution_namespaces", lambda _cid: set())
+    service = GatewayOpsService(operations=GatewayOperationDao())
+    caps = gateway_ops_module.ClusterGatewayCapabilities(
+        can_reconcile_routes=True,
+        permitted_member_namespaces=frozenset({"lens-deploy-01"}),
+        probe_conclusive=True,
+    )
+    monkeypatch.setattr(service, "probe_capabilities", AsyncMock(return_value=caps))
+    monkeypatch.setattr(service, "_model_rewrite_available", AsyncMock(return_value=True))
+    deleted: list[tuple[str, str]] = []
+
+    async def kubectl(_cluster_id, argv, **_kwargs):
+        argv = [str(item) for item in argv]
+        if argv[:2] == ["get", "inferencemodelrewrite"]:
+            if "-A" in argv:
+                return _Result(returncode=1, stderr="Error from server (Forbidden): forbidden")
+            namespace = argv[argv.index("-n") + 1]
+            if namespace != "lens-deploy-01":
+                return _Result(stdout='{"items": []}')
+            return _Result(
+                stdout=json.dumps(
+                    {
+                        "items": [
+                            {
+                                "metadata": {
+                                    "name": "stale-rewrite",
+                                    "namespace": "lens-deploy-01",
+                                    "labels": {MODEL_SERVICE_LABEL: group.id},
+                                }
+                            }
+                        ]
+                    }
+                )
+            )
+        if argv[:2] == ["delete", "inferencemodelrewrite"]:
+            deleted.append((argv[argv.index("-n") + 1], argv[2]))
+            return _Result()
+        return _Result(stdout="")
+
+    service._kubectl = kubectl
+
+    await service.remove_model_route(group)
+
+    assert deleted == [("lens-deploy-01", "stale-rewrite")]
+
+
+@pytest.mark.asyncio
+async def test_reconcile_after_the_last_member_is_deleted_gcs_the_pool_namespace(monkeypatch):
+    _seed_gateway_group_with_member("cluster-a", "lens-deploy-01")
+    ModelServiceMemberDao().delete(ModelServiceMemberDao().list_by_cluster("cluster-a")[0].id)
+    cluster = SimpleNamespace(
+        id="cluster-a",
+        gateway_provider="istio",
+        gateway_namespace="lens-gateway",
+        gateway_name="lens-inference-gateway",
+        gateway_port=None,
+        gateway_authz_host=None,
+        gateway_public_url=None,
+        hf_token_secret_namespace="lens-edit",  # noqa: S106 - namespace fixture
+    )
+    monkeypatch.setattr(gateway_ops_module, "get_cluster", lambda _cid: cluster)
+    monkeypatch.setattr(gateway_ops_module, "_known_pool_namespaces", lambda _cid: {"lens-deploy-01"})
+    monkeypatch.setattr(gateway_ops_module, "_recorded_execution_namespaces", lambda _cid: set())
+    service = GatewayOpsService(operations=GatewayOperationDao())
+    caps = gateway_ops_module.ClusterGatewayCapabilities(
+        can_manage_gateway_infra=False,
+        can_manage_gateway_config=True,
+        can_reconcile_routes=True,
+        can_read_gateway_namespace=True,
+        can_read_authz_policy=True,
+        access_mode="non_admin",
+        permitted_member_namespaces=frozenset({"lens-deploy-01"}),
+        probe_conclusive=True,
+    )
+    monkeypatch.setattr(service, "probe_capabilities", AsyncMock(return_value=caps))
+    monkeypatch.setattr(service, "_model_rewrite_available", AsyncMock(return_value=True))
+    monkeypatch.setattr(service, "_heal_member_epps", AsyncMock(return_value={}))
+    monkeypatch.setattr(service, "_managed_route_names", AsyncMock(return_value=set()))
+    monkeypatch.setattr(service, "_gateway_authz_state_for_cluster", AsyncMock(return_value="matches"))
+    deleted: list[tuple[str, str]] = []
+
+    async def kubectl(_cluster_id, argv, **_kwargs):
+        argv = [str(item) for item in argv]
+        if argv[:2] == ["get", "inferencemodelrewrite"]:
+            if "-A" in argv:
+                return _Result(returncode=1, stderr="Error from server (Forbidden): forbidden")
+            namespace = argv[argv.index("-n") + 1]
+            if namespace != "lens-deploy-01":
+                return _Result(stdout='{"items": []}')
+            return _Result(
+                stdout=json.dumps(
+                    {
+                        "items": [
+                            {
+                                "metadata": {
+                                    "name": "orphan-rewrite",
+                                    "namespace": "lens-deploy-01",
+                                    "labels": {REWRITE_MANAGED_LABEL: "true", CLUSTER_LABEL: "cluster-a"},
+                                }
+                            }
+                        ]
+                    }
+                )
+            )
+        if argv[:2] == ["delete", "inferencemodelrewrite"]:
+            deleted.append((argv[argv.index("-n") + 1], argv[2]))
+            return _Result()
+        return _Result(stdout="")
+
+    service._kubectl = kubectl
+
+    async def apply_documents(_cluster_id, _documents):
+        return _Result(stdout="applied")
+
+    monkeypatch.setattr(service, "_apply_documents", apply_documents)
+
+    operation = await service.reconcile_cluster_gateway("cluster-a", actor=None)
+
+    assert operation.status == "succeeded"
+    assert service.handoff_from_operation(operation) is None
+    assert deleted == [("lens-deploy-01", "orphan-rewrite")]
+
+
+def _seed_gateway_group_with_member(cluster_id: str, namespace: str) -> None:
+    group = ModelServiceGroupDao().create(ModelServiceGroup(name="public", model_ref="provider", cluster_id=cluster_id))
+    ModelServiceMemberDao().create(
+        ModelServiceMember(
+            group_id=group.id,
+            execution_id="exec-a",
+            cluster_id=cluster_id,
+            target_namespace=namespace,
+            target_service="svc",
+            target_port=8000,
+            pool_name=f"{namespace}/pool",
+            epp_ref="epp",
+            endpoint_kind="llm-d-epp",
+        )
+    )
 
 
 def test_automatic_gateway_operations_do_not_write_audit_events():

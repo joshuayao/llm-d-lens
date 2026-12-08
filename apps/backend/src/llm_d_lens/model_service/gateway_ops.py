@@ -919,6 +919,46 @@ def _is_missing_crd_or_kind_error(result: Any) -> bool:
     return "doesn't have a resource type" in lowered or "the server could not find the requested resource" in lowered
 
 
+def _is_missing_namespace_error(result: Any) -> bool:
+    """True when a namespaced read failed because the namespace does not exist."""
+    if getattr(result, "returncode", 0) == 0:
+        return False
+    lowered = _result_text(result).lower()
+    return "namespace" in lowered and ("not found" in lowered or "notfound" in lowered)
+
+
+def _known_pool_namespaces(cluster_id: str) -> set[str]:
+    """The deployment pool names Lens knows for a cluster."""
+    try:
+        from llm_d_lens.deploy.namespace_pool import known_pool_namespaces  # noqa: PLC0415
+
+        return set(known_pool_namespaces(cluster_id))
+    except Exception:  # noqa: BLE001 - best-effort namespace discovery
+        logger.debug("could not read known deployment pool namespaces", exc_info=True)
+        return set()
+
+
+def _recorded_execution_namespaces(cluster_id: str) -> set[str]:
+    """Namespaces of this cluster's recorded deployments (non-terminal executions)."""
+    namespaces: set[str] = set()
+    try:
+        from llm_d_lens.deploy.contracts import DeploymentStatus  # noqa: PLC0415
+        from llm_d_lens.deploy.executions import _get_store  # noqa: PLC0415
+
+        terminal = {DeploymentStatus.CLEANED, DeploymentStatus.CLEANED_UP}
+        for execution in _get_store().list_executions():
+            if not execution.namespace or execution.status in terminal:
+                continue
+            provenance = getattr(execution, "provenance", None) or {}
+            owner_cluster = str(provenance.get("cluster_server_id") or provenance.get("cluster_id") or "")
+            if owner_cluster and owner_cluster != cluster_id:
+                continue
+            namespaces.add(str(execution.namespace))
+    except Exception:  # noqa: BLE001 - best-effort namespace discovery
+        logger.debug("could not read recorded execution namespaces", exc_info=True)
+    return namespaces
+
+
 class GatewayOpsService:
     def __init__(
         self,
@@ -1924,7 +1964,148 @@ class GatewayOpsService:
                 return False
         return await self._admin_record_proves_gateway_crds(cluster_id)
 
-    async def _managed_model_rewrites(self, cluster_id: str) -> set[tuple[str, str]]:
+    def _rewrite_namespaces(
+        self,
+        cluster_id: str,
+        gateway_namespace: str,
+        *,
+        caps: ClusterGatewayCapabilities | None = None,
+        group_id: str | None = None,
+        extra_namespaces: Sequence[str] = (),
+    ) -> list[str]:
+        """Namespaces that can hold this cluster's model rewrites (deduplicated).
+
+        A scoped identity cannot list rewrites cluster-wide, and member records
+        are deleted before the final group cleanup. Include every namespace
+        Lens knows can hold a rewrite: the Gateway namespace, caller hints,
+        live member pool/target namespaces, the deployment pool names and the
+        namespaces of recorded executions.
+        """
+        namespaces: set[str] = {gateway_namespace} if gateway_namespace else set()
+        extra = {str(namespace) for namespace in extra_namespaces if namespace}
+        namespaces.update(extra)
+        try:
+            members = self.members.list_by_cluster(cluster_id)
+        except Exception:  # noqa: BLE001 - member state is best-effort here
+            members = []
+        group_members = [
+            member for member in members if group_id is None or getattr(member, "group_id", None) == group_id
+        ]
+        if group_id is not None and not group_members:
+            # ``remove_model_route`` runs after the group already has zero
+            # members; fall back to every member namespace instead of none.
+            group_members = list(members)
+        member_namespaces: set[str] = set()
+        for member in group_members:
+            pool_namespace = split_pool_name(getattr(member, "pool_name", None))[0]
+            for namespace in (pool_namespace, getattr(member, "target_namespace", None)):
+                if namespace:
+                    member_namespaces.add(str(namespace))
+        namespaces.update(member_namespaces)
+        pool_namespaces = _known_pool_namespaces(cluster_id)
+        recorded = _recorded_execution_namespaces(cluster_id)
+        namespaces.update(pool_namespaces)
+        namespaces.update(recorded)
+        if caps is not None:
+            namespaces.update(caps.permitted_member_namespaces)
+            if caps.probe_conclusive and not caps.can_manage_gateway_infra:
+                # A namespace-scoped identity cannot read arbitrary pool
+                # namespaces. Probe only namespaces where it holds route
+                # permissions plus the ones Lens recorded for this cluster's
+                # own deployments; probing the rest just produces 403 noise.
+                scoped = (
+                    set(caps.permitted_member_namespaces)
+                    | member_namespaces
+                    | recorded
+                    | extra
+                    | ({gateway_namespace} if gateway_namespace else set())
+                )
+                namespaces &= scoped
+        return sorted(namespaces)
+
+    async def _list_model_rewrites(
+        self,
+        cluster_id: str,
+        *,
+        selector: str,
+        namespaces: Sequence[str],
+    ) -> tuple[list[Mapping[str, Any]], list[str]]:
+        """List rewrites cluster-wide if allowed, else per allowed namespace.
+
+        Returns the readable items plus a warning for every read that was not
+        permitted. A ``403`` here is post-apply cleanup and must never turn a
+        successful route apply into an administrator handoff. A cluster-wide
+        ``403`` is only reported when a scoped read also fails (or there is no
+        scoped namespace to try); a clean scoped pass is not a warning.
+        """
+        warnings: list[str] = []
+        cluster_wide_forbidden = ""
+        try:
+            result = await self._kubectl(
+                cluster_id,
+                ["get", "inferencemodelrewrite", "-A", "-l", selector, "-o", "json"],
+                timeout=30,
+            )
+        except (FileNotFoundError, TimeoutError, OSError) as error:
+            warnings.append(f"Could not list InferenceModelRewrite cluster-wide: {error}")
+            result = None
+        if result is not None:
+            if result.returncode == 0:
+                try:
+                    payload = json.loads(result.stdout or "{}")
+                except json.JSONDecodeError:
+                    return [], []
+                return [item for item in payload.get("items") or [] if isinstance(item, Mapping)], []
+            if _is_unauthenticated_error(result):
+                raise GatewayUnauthenticatedError(_sanitized_kubectl_error(result, "kubectl authentication error"))
+            detail = (result.stderr or result.stdout or "forbidden").strip()
+            if _is_forbidden_error(result):
+                cluster_wide_forbidden = detail
+            else:
+                warnings.append(f"Could not list InferenceModelRewrite cluster-wide: {detail}")
+        items: list[Mapping[str, Any]] = []
+        scope_failed = False
+        for namespace in namespaces:
+            try:
+                result = await self._kubectl(
+                    cluster_id,
+                    ["get", "inferencemodelrewrite", "-n", namespace, "-l", selector, "-o", "json"],
+                    timeout=30,
+                )
+            except (FileNotFoundError, TimeoutError, OSError) as error:
+                scope_failed = True
+                warnings.append(f"Could not list InferenceModelRewrite in namespace '{namespace}': {error}")
+                continue
+            if result.returncode != 0:
+                if _is_unauthenticated_error(result):
+                    raise GatewayUnauthenticatedError(_sanitized_kubectl_error(result, "kubectl authentication error"))
+                if _is_missing_namespace_error(result):
+                    # A known pool namespace that does not exist yet is not a
+                    # cleanup failure.
+                    continue
+                scope_failed = True
+                detail = (result.stderr or result.stdout or "forbidden").strip()
+                warnings.append(f"Could not list InferenceModelRewrite in namespace '{namespace}': {detail}")
+                continue
+            try:
+                payload = json.loads(result.stdout or "{}")
+            except json.JSONDecodeError:
+                continue
+            items.extend(item for item in payload.get("items") or [] if isinstance(item, Mapping))
+        if cluster_wide_forbidden and (scope_failed or not namespaces):
+            warnings.insert(
+                0,
+                "Could not list InferenceModelRewrite cluster-wide "
+                f"({cluster_wide_forbidden}); checked namespaces: {', '.join(namespaces) or '<none>'}",
+            )
+        return items, warnings
+
+    async def _managed_model_rewrites(
+        self,
+        cluster_id: str,
+        *,
+        namespaces: Sequence[str],
+    ) -> tuple[set[tuple[str, str]], list[str]]:
         """Managed rewrites owned by *this* Lens cluster only.
 
         Rewrites use a dedicated label instead of the shared Gateway label. Older
@@ -1932,65 +2113,44 @@ class GatewayOpsService:
         delete) rewrites written by this version. The cluster label keeps cleanup
         scoped even between current instances sharing one Kubernetes cluster.
         """
-        try:
-            result = await self._kubectl(
-                cluster_id,
-                [
-                    "get",
-                    "inferencemodelrewrite",
-                    "-A",
-                    "-l",
-                    f"{REWRITE_MANAGED_LABEL}=true",
-                    "-o",
-                    "json",
-                ],
-                timeout=30,
-            )
-        except (FileNotFoundError, TimeoutError, OSError) as error:
-            raise GatewayOpsError("could not list managed model rewrites") from error
-        if result.returncode != 0:
-            raise GatewayOpsError((result.stderr or "could not list managed model rewrites").strip())
-        try:
-            payload = json.loads(result.stdout or "{}")
-        except json.JSONDecodeError:
-            return set()
+        items, warnings = await self._list_model_rewrites(
+            cluster_id,
+            selector=f"{REWRITE_MANAGED_LABEL}=true",
+            namespaces=namespaces,
+        )
         owned: set[tuple[str, str]] = set()
-        for item in payload.get("items") or []:
+        for item in items:
             metadata = item.get("metadata") or {}
             name = metadata.get("name")
             labels = metadata.get("labels") or {}
             if name and labels.get(CLUSTER_LABEL) == cluster_id:
                 owned.add((metadata.get("namespace", ""), name))
-        return owned
+        return owned, warnings
 
-    async def _delete_model_rewrites_for_group(self, cluster_id: str, group_id: str) -> None:
+    async def _delete_model_rewrites_for_group(
+        self,
+        cluster_id: str,
+        group_id: str,
+        *,
+        namespace: str | None = None,
+        caps: ClusterGatewayCapabilities | None = None,
+    ) -> list[str]:
+        """Best-effort rewrite cleanup for a removed model; never blocks removal."""
         if not await self._model_rewrite_available(cluster_id):
-            return
-        try:
-            result = await self._kubectl(
-                cluster_id,
-                [
-                    "get",
-                    "inferencemodelrewrite",
-                    "-A",
-                    "-l",
-                    f"{MODEL_SERVICE_LABEL}={group_id}",
-                    "-o",
-                    "json",
-                ],
-                timeout=30,
-            )
-        except (FileNotFoundError, TimeoutError, OSError) as error:
-            raise GatewayOpsError("could not list model rewrites for removal") from error
-        if result.returncode != 0:
-            if _is_unauthenticated_error(result):
-                raise GatewayUnauthenticatedError(_sanitized_kubectl_error(result, "kubectl authentication error"))
-            raise GatewayOpsError((result.stderr or "could not list model rewrites for removal").strip())
-        try:
-            payload = json.loads(result.stdout or "{}")
-        except json.JSONDecodeError:
-            return
-        for item in payload.get("items") or []:
+            return []
+        namespaces = self._rewrite_namespaces(
+            cluster_id,
+            gateway_namespace_for(cluster_id),
+            caps=caps,
+            group_id=group_id,
+            extra_namespaces=(namespace,) if namespace else (),
+        )
+        items, warnings = await self._list_model_rewrites(
+            cluster_id,
+            selector=f"{MODEL_SERVICE_LABEL}={group_id}",
+            namespaces=namespaces,
+        )
+        for item in items:
             metadata = item.get("metadata") or {}
             name = metadata.get("name")
             rewrite_namespace = metadata.get("namespace")
@@ -2010,10 +2170,15 @@ class GatewayOpsService:
                 ],
                 timeout=70,
             )
-            if deleted.returncode != 0:
-                if _is_unauthenticated_error(deleted):
-                    raise GatewayUnauthenticatedError(_sanitized_kubectl_error(deleted, "kubectl authentication error"))
-                raise GatewayOpsError(deleted.stderr or f"cannot remove model rewrite {name}")
+            if deleted.returncode == 0:
+                continue
+            if _is_unauthenticated_error(deleted):
+                raise GatewayUnauthenticatedError(_sanitized_kubectl_error(deleted, "kubectl authentication error"))
+            warnings.append(
+                f"Could not remove InferenceModelRewrite {rewrite_namespace}/{name}: "
+                f"{(deleted.stderr or deleted.stdout or 'forbidden').strip()}"
+            )
+        return warnings
 
     async def _router_workload(
         self, cluster_id: str, namespace: str, name: str
@@ -6374,7 +6539,10 @@ class GatewayOpsService:
                             if not rewrite_avail:
                                 continue
                         if dsel:
-                            check_args = ["get", dkind, "-A", "-l", str(dsel), "-o", "json"]
+                            if dns:
+                                check_args = ["get", dkind, "-n", dns, "-l", str(dsel), "-o", "json"]
+                            else:
+                                check_args = ["get", dkind, "-A", "-l", str(dsel), "-o", "json"]
                         else:
                             check_args = ["get", dkind, dname, "-n", dns, "-o", "json", "--ignore-not-found=true"]
                         try:
@@ -7360,14 +7528,14 @@ class GatewayOpsService:
                 return self._finish(
                     operation, ok=False, message=(applied.stderr or "model rewrite apply failed").strip()
                 )
+        rewrite_warnings: list[str] = []
         if rewrite_available:
-            try:
-                stale_rewrites = await self._managed_model_rewrites(cluster_id) - applied_rewrites
-            except GatewayOpsError as error:
-                if _should_handoff_on_forbidden(cluster_id, caps) and _is_forbidden_message(str(error)):
-                    self._invalidate_capability_cache(cluster_id)
-                    return await _handoff_locked("Orchestration administrator route sync required")
-                return self._finish(operation, ok=False, message=str(error))
+            rewrite_namespaces = self._rewrite_namespaces(cluster_id, namespace, caps=caps)
+            managed_rewrites, rewrite_warnings = await self._managed_model_rewrites(
+                cluster_id,
+                namespaces=rewrite_namespaces,
+            )
+            stale_rewrites = managed_rewrites - applied_rewrites
             for rewrite_namespace, rewrite_name in sorted(stale_rewrites):
                 deleted = await self._kubectl(
                     cluster_id,
@@ -7382,11 +7550,14 @@ class GatewayOpsService:
                     timeout=60,
                 )
                 if deleted.returncode != 0:
-                    if _should_handoff_on_forbidden(cluster_id, caps) and _is_forbidden_error(deleted):
-                        self._invalidate_capability_cache(cluster_id)
-                        return await _handoff_locked("Orchestration administrator route sync required")
-                    return self._finish(
-                        operation, ok=False, message=(deleted.stderr or "stale model rewrite removal failed").strip()
+                    if _is_unauthenticated_error(deleted):
+                        raise GatewayUnauthenticatedError(
+                            _sanitized_kubectl_error(deleted, "kubectl authentication error")
+                        )
+                    rewrite_warnings.append(
+                        f"Could not remove stale InferenceModelRewrite "
+                        f"{rewrite_namespace}/{rewrite_name}: "
+                        f"{(deleted.stderr or deleted.stdout or 'forbidden').strip()}"
                     )
         # Remove routes this cluster no longer serves (member deleted/moved away).
         try:
@@ -7456,10 +7627,14 @@ class GatewayOpsService:
                 },
                 message="gateway reconciled",
             )
+        message = f"gateway reconciled ({provider}); {len(documents)} model route(s)"
+        if rewrite_warnings:
+            await self._log(on_log, "; ".join(rewrite_warnings))
+            message = f"{message}; rewrite cleanup warned: {'; '.join(rewrite_warnings)}"
         return self._finish(
             operation,
             ok=True,
-            message=f"gateway reconciled ({provider}); {len(documents)} model route(s)",
+            message=message,
             detail={
                 "provider": provider,
                 "namespace": namespace,
@@ -7468,6 +7643,7 @@ class GatewayOpsService:
                 "handoffRequired": False,
                 "mode": "routes",
                 "authzState": authz_state,
+                **({"warnings": rewrite_warnings} if rewrite_warnings else {}),
             },
         )
 
@@ -7577,18 +7753,19 @@ class GatewayOpsService:
                         raise GatewayAdminHandoffRequired(handoff)
                     return
                 raise GatewayOpsError(f"cannot confirm removal of {kind}/{name}; retry model removal")
-        try:
-            await self._delete_model_rewrites_for_group(group.cluster_id, group.id)
-        except GatewayUnauthenticatedError:
-            raise
-        except GatewayOpsError as error:
-            if _should_handoff_on_forbidden(group.cluster_id, caps) and _is_forbidden_message(str(error)):
-                self._invalidate_capability_cache(group.cluster_id)
-                handoff = await self._record_deleted_group_handoff_locked(group)
-                if handoff.reconcile_status == "admin_handoff_required":
-                    raise GatewayAdminHandoffRequired(handoff) from error
-                return
-            raise
+        cleanup_warnings = await self._delete_model_rewrites_for_group(
+            group.cluster_id,
+            group.id,
+            namespace=namespace,
+            caps=caps,
+        )
+        if cleanup_warnings:
+            logger.warning(
+                "event=model_rewrite_cleanup_warned cluster_id=%s group_id=%s %s",
+                group.cluster_id,
+                group.id,
+                "; ".join(cleanup_warnings),
+            )
 
     async def scale_component(
         self,
