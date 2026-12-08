@@ -440,6 +440,51 @@ Gateway 位于集群的统一 Lens 命名空间。注册 ID 为 `1234abcd` 时�
   </TabItem>
 </Tabs>
 
+### 列出模型相关 Secret
+
+列出包含 `HF_TOKEN` 的命名空间 Secret（不返回值），并报告是否有主机托管的 Hugging Face 凭据。集群级 Secret list 是可选的：当 `kubectl get secrets -A` 被禁止时，Lens 只扫描 Lens 命名空间、记录的 HF Secret 命名空间和 kubeconfig 自身命名空间，设置 `partial: true`，并返回 `Cluster-wide Secret listing is not permitted; only Lens namespaces were scanned.` 无法读取的命名空间会附加自己的警告。
+
+<Tabs>
+  <TabItem value="rest-api" label="REST API">
+    **`GET /api/cluster/model-secrets?clusterId=<cluster-id>`**
+
+    请求：无请求体。查询参数 `clusterId`（`string`，必填）。
+
+    响应：`hostManagedAvailable`（`boolean`）、`items`（`namespace`、`name`、`createdAt`）、`partial`（`boolean`）和 `warnings`（`string[]`）。
+
+    ```json
+    {
+      "hostManagedAvailable": false,
+      "items": [
+        {
+          "namespace": "lens-system-1234abcd",
+          "name": "lens-hf-token",
+          "createdAt": "2026-12-08T09:00:00Z"
+        }
+      ],
+      "partial": true,
+      "warnings": [
+        "Cluster-wide Secret listing is not permitted; only Lens namespaces were scanned."
+      ]
+    }
+    ```
+  </TabItem>
+  <TabItem value="python-api" label="Python API">
+    ```python
+    import asyncio
+
+    from llm_d_lens.cluster import registry, service
+
+    async def main() -> None:
+        cluster = registry.require_cluster("cluster-a")
+        items, warnings = await service.list_model_secrets(cluster)
+        print(items, warnings)
+
+    asyncio.run(main())
+    ```
+  </TabItem>
+</Tabs>
+
 ### 启动集群软件下载
 
 为集群下载由 Lens 技术栈配置文件固定的 `llm-d` 和 `llm-d-benchmark` 版本。处理函数会调度后台下载任务并立即返回当前状态快照；请求体会被忽略。

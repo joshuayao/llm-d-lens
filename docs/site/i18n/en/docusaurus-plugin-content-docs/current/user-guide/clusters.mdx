@@ -78,6 +78,136 @@ Deployments do not create their own namespaces. Lens locks one namespace from
 the cluster's deployment namespace pool (`lens-deploy-01` … `lens-deploy-NN`)
 while you configure the deployment; see [Deployment namespaces](#deployment-namespaces).
 
+### Preparing a namespace-scoped (edit) kubeconfig
+
+A namespace-scoped Kubernetes `edit` identity is enough for Lens; it does not need cluster-admin, cluster-wide list access, or a ClusterRoleBinding.
+
+| Namespace | Lens uses it for |
+| --- | --- |
+| Lens namespace (`<lens-namespace>`) | Gateway, ext_authz, IPP, image pre-pull, HF Secret, model-cache PVCs, dashboards, and the administrator verification record. |
+| Deployment pool (`lens-deploy-01` … `lens-deploy-NN`) | Deployment workloads, satellite PVCs, claim Leases, and Simulation/Evaluation pods. |
+| Reused monitoring namespace | `services`/`pods` reads and `pods/portforward` for a ClusterIP Prometheus. |
+| Your kubeconfig's `namespace:` | Administrator handoff and cleanup markers. |
+
+Provider system namespaces (`istio-system`, `envoy-gateway-system`, `envoy-ai-gateway-system`, `agentgateway-system`), `lws-system`, NFD/DRA driver namespaces, `kube-system`, and `default` are not required. Lens reads them only for detection and falls back to API discovery, the administrator verification record, or `unknown`; installing or repairing anything there is administrator-script work.
+
+Because cluster-wide Secret listing is normally forbidden for this identity, `GET /api/cluster/model-secrets` scans only the Lens namespace, the HF Secret namespace, and the kubeconfig's own namespace, and returns `partial: true` with a warning; this affects only the model-secret picker.
+
+Kubernetes `edit` does not include Gateway API, Gateway API Inference Extension, `llm-d.ai`, Istio/Envoy policies, `monitoring.coreos.com`, or RBAC. Lens therefore generates `lens-namespace-operator` in the Lens namespace, `lens-deployment-operator` in each pool namespace, and `lens-monitoring-operator-<hash>` in a reused monitoring namespace through the administrator script.
+
+**Optional read-only discovery Role.** Granting this small Role in the Lens namespace lets the wizard discover and reuse an existing Gateway, policies, and monitors. Drop rules for API groups or resources your cluster does not serve (`kubectl api-resources --api-group=<group>`); for example, `agentgateway.dev` is often absent. Add an `agentgateway.dev` `agentgatewaypolicies` rule only when that group is served.
+
+```yaml
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: lens-discovery-reader
+  namespace: <lens-namespace>
+rules:
+  - apiGroups: ["gateway.networking.k8s.io"]
+    resources: ["gateways", "httproutes", "grpcroutes", "referencegrants"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: ["inference.networking.k8s.io"]
+    resources: ["inferencepools"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: ["llm-d.ai"]
+    resources: ["inferenceobjectives", "inferencemodelrewrites"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: ["networking.istio.io"]
+    resources: ["envoyfilters", "destinationrules", "virtualservices"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: ["gateway.envoyproxy.io"]
+    resources: ["securitypolicies", "envoyextensionpolicies"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: ["monitoring.coreos.com"]
+    resources: ["servicemonitors", "podmonitors"]
+    verbs: ["get", "list", "watch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: lens-discovery-reader
+  namespace: <lens-namespace>
+subjects:
+  - kind: ServiceAccount
+    name: <sa-name>
+    namespace: <sa-namespace>
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: lens-discovery-reader
+```
+
+Without this Role the wizard says: *“No readable Gateway was found in the namespace; if one exists, the kubeconfig cannot list it. Choose the Gateway name and provider manually.”* Enter the Gateway name and provider, run the generated administrator script once (`lens-namespace.rbac`), and click **Re-check**; Lens then manages the Gateway through the granted Role.
+
+**Long-lived token.** A `kubernetes.io/service-account-token` Secret does not expire automatically; `kubectl create token <sa-name> -n <sa-namespace>` creates a short-lived token instead. If the ServiceAccount or its namespace is deleted, the token stops working and Lens reports that the kubeconfig credentials are invalid or expired.
+
+```bash
+kubectl -n <sa-namespace> create serviceaccount <sa-name>
+
+kubectl -n <sa-namespace> apply -f - <<'EOF'
+apiVersion: v1
+kind: Secret
+metadata:
+  name: <sa-name>-token
+  namespace: <sa-namespace>
+  annotations:
+    kubernetes.io/service-account.name: <sa-name>
+type: kubernetes.io/service-account-token
+EOF
+
+kubectl -n <sa-namespace> get secret <sa-name>-token \
+  -o jsonpath='{.data.token}' | base64 -d > token
+
+cat > lens-edit.kubeconfig <<'EOF'
+apiVersion: v1
+kind: Config
+clusters:
+  - name: target
+    cluster:
+      server: https://<api-server>
+      certificate-authority-data: <base64-ca>
+contexts:
+  - name: lens-edit
+    context:
+      cluster: target
+      user: lens-edit
+      namespace: <marker-namespace>
+current-context: lens-edit
+users:
+  - name: lens-edit
+    user:
+      token: <token>
+EOF
+```
+
+Grant the built-in `edit` ClusterRole only inside the listed namespaces. If your token's subject differs from the kubeconfig subject Lens detected, also bind Lens's own Roles to it. No ClusterRoleBinding is needed; new pool or Lens namespaces are authorized by the Lens administrator script.
+
+```bash
+for ns in <lens-namespace> lens-deploy-01 lens-deploy-02 <monitoring-namespace>; do
+  kubectl create rolebinding lens-edit \
+    --clusterrole=edit \
+    --serviceaccount=<sa-namespace>:<sa-name> \
+    --namespace="$ns"
+done
+
+# After Lens has created its Roles:
+kubectl create rolebinding lens-operator \
+  --role=lens-namespace-operator \
+  --serviceaccount=<sa-namespace>:<sa-name> \
+  --namespace=<lens-namespace>
+kubectl create rolebinding lens-deployment-operator \
+  --role=lens-deployment-operator \
+  --serviceaccount=<sa-namespace>:<sa-name> \
+  --namespace=lens-deploy-01
+kubectl create rolebinding lens-monitoring-operator \
+  --role=lens-monitoring-operator-<hash> \
+  --serviceaccount=<sa-namespace>:<sa-name> \
+  --namespace=<monitoring-namespace>
+```
+
+Cluster-scoped reads are optional. When denied, Lens falls back to: Prometheus-synthesized node, namespace, and accelerator inventory; API discovery or the administrator record for CRDs; a single-object read or Prometheus for PVs; “no readable DRA slices” for ResourceSlices; a controller note, administrator record, or `unknown` for GatewayClasses; the marker's EPP scope when ClusterRoleBindings are unreadable; and an empty list or manual entry for StorageClasses.
+
 ### Configure the plan
 
 The 9-step Create Cluster wizard saves a provisioning plan without installing

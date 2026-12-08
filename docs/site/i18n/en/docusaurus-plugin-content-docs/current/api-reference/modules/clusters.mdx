@@ -448,6 +448,51 @@ Rotation rewrites only this Secret. With `create-secret`, the name is fixed to `
   </TabItem>
 </Tabs>
 
+### List model-related Secrets
+
+List namespaced Secrets containing `HF_TOKEN` without returning values, and report whether host-managed Hugging Face credentials are available. Cluster-wide Secret listing is optional: when `kubectl get secrets -A` is forbidden, Lens scans only the Lens namespace, the recorded HF Secret namespace, and the kubeconfig's own namespace, sets `partial: true`, and returns `Cluster-wide Secret listing is not permitted; only Lens namespaces were scanned.` A namespace that cannot be read adds its own warning.
+
+<Tabs>
+  <TabItem value="rest-api" label="REST API">
+    **`GET /api/cluster/model-secrets?clusterId=<cluster-id>`**
+
+    Request: no request body. Query parameter `clusterId` (`string`, required).
+
+    Response: `hostManagedAvailable` (`boolean`), `items` (`namespace`, `name`, `createdAt`), `partial` (`boolean`), and `warnings` (`string[]`).
+
+    ```json
+    {
+      "hostManagedAvailable": false,
+      "items": [
+        {
+          "namespace": "lens-system-1234abcd",
+          "name": "lens-hf-token",
+          "createdAt": "2026-12-08T09:00:00Z"
+        }
+      ],
+      "partial": true,
+      "warnings": [
+        "Cluster-wide Secret listing is not permitted; only Lens namespaces were scanned."
+      ]
+    }
+    ```
+  </TabItem>
+  <TabItem value="python-api" label="Python API">
+    ```python
+    import asyncio
+
+    from llm_d_lens.cluster import registry, service
+
+    async def main() -> None:
+        cluster = registry.require_cluster("cluster-a")
+        items, warnings = await service.list_model_secrets(cluster)
+        print(items, warnings)
+
+    asyncio.run(main())
+    ```
+  </TabItem>
+</Tabs>
+
 ### Start cluster software downloads
 
 Start downloading the `llm-d` and `llm-d-benchmark` revisions pinned by the Lens stack profile for a cluster. The handler schedules background downloads and immediately returns the current status snapshot; the request body is ignored.

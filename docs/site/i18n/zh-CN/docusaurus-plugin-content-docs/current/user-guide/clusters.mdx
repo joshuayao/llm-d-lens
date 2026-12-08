@@ -65,6 +65,136 @@ token 步骤在引用已有外部 Secret 时会显示该 Secret 的显式命名�
 （`lens-deploy-01` … `lens-deploy-NN`）中锁定一个命名空间；参见
 [部署命名空间](#部署命名空间)。
 
+### 准备命名空间级（edit）kubeconfig
+
+命名空间级 Kubernetes `edit` 身份足以使用 Lens；不需要 cluster-admin、集群级 list 权限或 ClusterRoleBinding。
+
+| 命名空间 | Lens 用途 |
+| --- | --- |
+| Lens 命名空间（`<lens-namespace>`） | Gateway、ext_authz、IPP、镜像预拉取、HF Secret、模型缓存 PVC、dashboard 和管理员验证记录。 |
+| 部署池（`lens-deploy-01` … `lens-deploy-NN`） | 部署工作负载、satellite PVC、声明 Lease 以及 Simulation/Evaluation Pod。 |
+| 复用的监控命名空间 | ClusterIP Prometheus 的 `services`/`pods` 读取和 `pods/portforward`。 |
+| kubeconfig 的 `namespace:` | 管理员交接与清理 marker。 |
+
+不需要 provider 系统命名空间（`istio-system`、`envoy-gateway-system`、`envoy-ai-gateway-system`、`agentgateway-system`）、`lws-system`、NFD/DRA 驱动命名空间、`kube-system` 或 `default`。Lens 只在检测时读取它们，并回退到 API discovery、管理员验证记录或 `unknown`；在那里安装或修复属于管理员脚本工作。
+
+由于该身份通常无法执行集群级 Secret list，`GET /api/cluster/model-secrets` 只扫描 Lens 命名空间、HF Secret 命名空间和 kubeconfig 自身命名空间，并返回 `partial: true` 及警告；这只影响模型 Secret 选择器。
+
+Kubernetes `edit` 不包含 Gateway API、Gateway API Inference Extension、`llm-d.ai`、Istio/Envoy 策略、`monitoring.coreos.com` 或 RBAC。因此 Lens 通过管理员脚本生成这些命名空间 Role：Lens 命名空间中的 `lens-namespace-operator`、每个池命名空间中的 `lens-deployment-operator`，以及复用监控命名空间中的 `lens-monitoring-operator-<hash>`。
+
+**可选：只读发现 Role。** 在 Lens 命名空间中授予这个小 Role，可让向导发现并复用已有 Gateway、策略和 monitor。请删除集群未服务的 API group/资源规则（`kubectl api-resources --api-group=<group>`）；例如 `agentgateway.dev` 通常不存在。仅当该 group 被服务时，才添加 `agentgateway.dev` 的 `agentgatewaypolicies` 规则。
+
+```yaml
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: lens-discovery-reader
+  namespace: <lens-namespace>
+rules:
+  - apiGroups: ["gateway.networking.k8s.io"]
+    resources: ["gateways", "httproutes", "grpcroutes", "referencegrants"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: ["inference.networking.k8s.io"]
+    resources: ["inferencepools"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: ["llm-d.ai"]
+    resources: ["inferenceobjectives", "inferencemodelrewrites"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: ["networking.istio.io"]
+    resources: ["envoyfilters", "destinationrules", "virtualservices"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: ["gateway.envoyproxy.io"]
+    resources: ["securitypolicies", "envoyextensionpolicies"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: ["monitoring.coreos.com"]
+    resources: ["servicemonitors", "podmonitors"]
+    verbs: ["get", "list", "watch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: lens-discovery-reader
+  namespace: <lens-namespace>
+subjects:
+  - kind: ServiceAccount
+    name: <sa-name>
+    namespace: <sa-namespace>
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: lens-discovery-reader
+```
+
+没有该 Role 时向导会提示：*“No readable Gateway was found in the namespace; if one exists, the kubeconfig cannot list it. Choose the Gateway name and provider manually.”* 手动输入 Gateway 名称与 provider，运行一次生成的 `lens-namespace.rbac` 管理员脚本并点击 **Re-check**；随后 Lens 通过已授予的 Role 管理该 Gateway。
+
+**长期 token。** `kubernetes.io/service-account-token` Secret 不会自动过期；`kubectl create token <sa-name> -n <sa-namespace>` 则创建短期 token。若 ServiceAccount 或其命名空间被删除，token 会失效，Lens 会报告 kubeconfig 凭据无效或已过期。
+
+```bash
+kubectl -n <sa-namespace> create serviceaccount <sa-name>
+
+kubectl -n <sa-namespace> apply -f - <<'EOF'
+apiVersion: v1
+kind: Secret
+metadata:
+  name: <sa-name>-token
+  namespace: <sa-namespace>
+  annotations:
+    kubernetes.io/service-account.name: <sa-name>
+type: kubernetes.io/service-account-token
+EOF
+
+kubectl -n <sa-namespace> get secret <sa-name>-token \
+  -o jsonpath='{.data.token}' | base64 -d > token
+
+cat > lens-edit.kubeconfig <<'EOF'
+apiVersion: v1
+kind: Config
+clusters:
+  - name: target
+    cluster:
+      server: https://<api-server>
+      certificate-authority-data: <base64-ca>
+contexts:
+  - name: lens-edit
+    context:
+      cluster: target
+      user: lens-edit
+      namespace: <marker-namespace>
+current-context: lens-edit
+users:
+  - name: lens-edit
+    user:
+      token: <token>
+EOF
+```
+
+仅在列出的命名空间中绑定内置 `edit` ClusterRole。若 token 的 subject 与 Lens 检测到的 kubeconfig subject 不同，也把 Lens 自己的 Role 绑定给它。不需要 ClusterRoleBinding；新的池或 Lens 命名空间由 Lens 管理员脚本授权。
+
+```bash
+for ns in <lens-namespace> lens-deploy-01 lens-deploy-02 <monitoring-namespace>; do
+  kubectl create rolebinding lens-edit \
+    --clusterrole=edit \
+    --serviceaccount=<sa-namespace>:<sa-name> \
+    --namespace="$ns"
+done
+
+# Lens 创建 Role 之后：
+kubectl create rolebinding lens-operator \
+  --role=lens-namespace-operator \
+  --serviceaccount=<sa-namespace>:<sa-name> \
+  --namespace=<lens-namespace>
+kubectl create rolebinding lens-deployment-operator \
+  --role=lens-deployment-operator \
+  --serviceaccount=<sa-namespace>:<sa-name> \
+  --namespace=lens-deploy-01
+kubectl create rolebinding lens-monitoring-operator \
+  --role=lens-monitoring-operator-<hash> \
+  --serviceaccount=<sa-namespace>:<sa-name> \
+  --namespace=<monitoring-namespace>
+```
+
+集群级读取是可选的。被拒绝时 Lens 回退到：由 Prometheus 合成的节点、命名空间和加速器库存；CRD 的 API discovery 或管理员记录；PV 的单对象读取或 Prometheus；ResourceSlice 的“无可读 DRA slice”；GatewayClass 的 controller 说明、管理员记录或 `unknown`；ClusterRoleBinding 不可读时使用 marker 的 EPP 范围；以及 StorageClass 的空列表或手动输入。
+
 ### 配置计划
 
 9 步创建集群向导只保存 provisioning plan，不会在目标集群安装任何内容。

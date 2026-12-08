@@ -1339,6 +1339,11 @@ same discovery check and then the administrator record. A denied LeaderWorkerSet
 controller read uses a healthy `lws` administrator-record entry; without one it
 reports `unknown`, never `missing`.
 
+For a concrete namespace-scoped kubeconfig setup, including the optional
+read-only discovery Role, long-lived ServiceAccount token and RoleBinding loop,
+see [Preparing a namespace-scoped (edit)
+kubeconfig](../site/i18n/en/docusaurus-plugin-content-docs/current/user-guide/clusters.mdx#preparing-a-namespace-scoped-edit-kubeconfig).
+
 #### Edit identities without cluster-wide read
 
 When `kubectl get nodes` or `kubectl get pods --all-namespaces` returns `403`,
