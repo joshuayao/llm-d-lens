@@ -560,6 +560,7 @@ class _Inventory:
     _namespaced: dict[tuple[str, str], list[Mapping[str, Any]] | None] = field(default_factory=dict)
     _namespaced_releases: dict[str, list[Mapping[str, Any]]] = field(default_factory=dict)
     _namespace_exists: dict[str, bool | None] = field(default_factory=dict)
+    _api_resources: dict[str, list[Mapping[str, Any]] | None] = field(default_factory=dict)
 
     async def _load(self, name: str, argv: Sequence[str]) -> list[Mapping[str, Any]] | None:
         if name in self.unreadable:
@@ -647,6 +648,42 @@ class _Inventory:
         if self.crds is None:
             self.crds = await self._load("crds", ["kubectl", "get", "customresourcedefinitions", "-o", "json"])
         return self.crds
+
+    async def api_version_serves(self, group: str, version: str, plural: str) -> bool | None:
+        """Whether API discovery serves ``plural`` in ``group/version``.
+
+        Edit identities usually cannot list cluster-wide CRDs; discovery still
+        answers whether the API the CRD installs is served, without granting
+        read access to the CRD object itself. ``None`` means unverifiable.
+        """
+        key = f"{group}/{version}"
+        if key not in self._api_resources:
+            try:
+                result = await self.runner.run(["kubectl", "get", "--raw", f"/apis/{key}"], timeout=_KUBECTL_TIMEOUT)
+            except (FileNotFoundError, TimeoutError, OSError):
+                self._api_resources[key] = None
+                return None
+            if not isinstance(result, CommandResult) or result.returncode != 0:
+                if isinstance(result, CommandResult) and command_result_is_not_found(result):
+                    # 404: the group/version is not served at all.
+                    self._api_resources[key] = []
+                    return False
+                # Forbidden/transport: the served API cannot be verified.
+                self._api_resources[key] = None
+                return None
+            try:
+                payload = json.loads(result.stdout or "{}")
+            except (TypeError, ValueError):
+                self._api_resources[key] = None
+                return None
+            resources = payload.get("resources") if isinstance(payload, Mapping) else None
+            self._api_resources[key] = resources if isinstance(resources, list) else None
+        resources = self._api_resources[key]
+        if resources is None:
+            return None
+        return any(
+            isinstance(resource, Mapping) and str(resource.get("name") or "") == plural for resource in resources
+        )
 
     async def load_prometheuses(self):
         if self.prometheuses is None:
@@ -1271,15 +1308,19 @@ def _gateway_instance_spec(plan: Any) -> DetectionSpec | None:
 
     try:
         expected_class = provider_spec(provider).gateway_class
+        expected_controller = provider_spec(provider).controller_name
     except ValueError:
         expected_class = None
+        expected_controller = None
+    stored_class = str(getattr(gateway, "gateway_class_name", "") or "").strip() or None
     return DetectionSpec(
         key="gateway.manifests",
         title="Shared inference Gateway",
         namespace=_plan_namespace(plan),
         kind="gateway",
         object_name=name,
-        preferred_name=expected_class,
+        preferred_name=stored_class or expected_class,
+        controller_name=expected_controller,
         managed_namespace=True,
     )
 
@@ -1562,6 +1603,21 @@ async def _detect_workload(inventory: _Inventory, spec: DetectionSpec, *, daemon
         )
     kind = "DaemonSets" if daemonset else "Deployments"
     if items is None:
+        # The edit identity may be unable to list workloads cluster-wide. A
+        # served provider API group is evidence the component exists; it is
+        # never reported absent just because the workload read is forbidden.
+        groups = await inventory.load_api_groups() if spec.api_group else None
+        if spec.api_group and groups is not None and spec.api_group in groups:
+            return ComponentDetection(
+                key=spec.key,
+                title=spec.title,
+                state=COMPONENT_STATE_SKIPPED,
+                namespace=spec.namespace,
+                required_version=spec.required_version,
+                detail=(
+                    f"The {spec.api_group} API group is served; the workload itself is unreadable with this kubeconfig."
+                ),
+            )
         return ComponentDetection(
             key=spec.key,
             title=spec.title,
@@ -1806,6 +1862,19 @@ async def _detect_nfd(inventory: _Inventory, spec: DetectionSpec) -> ComponentDe
     daemonsets = await inventory.load_daemonsets()
     deployments = await inventory.load_deployments()
     if daemonsets is None and deployments is None:
+        groups = await inventory.load_api_groups() if spec.api_group else None
+        if spec.api_group and groups is not None and spec.api_group in groups:
+            return ComponentDetection(
+                key=spec.key,
+                title=spec.title,
+                state=COMPONENT_STATE_SKIPPED,
+                namespace=spec.namespace,
+                required_version=spec.required_version,
+                detail=(
+                    f"The {spec.api_group} API group is served; Node Feature Discovery workloads are "
+                    "unreadable with this kubeconfig."
+                ),
+            )
         return ComponentDetection(
             key=spec.key,
             title=spec.title,
@@ -2333,6 +2402,50 @@ async def _detect_gpu(inventory: _Inventory, spec: DetectionSpec) -> ComponentDe
 async def _detect_crds(inventory: _Inventory, spec: DetectionSpec) -> ComponentDetection:
     crds = await inventory.load_crds()
     if crds is None:
+        # The edit identity usually cannot list cluster-wide CRDs. API
+        # discovery still proves the served API exists; the bundle version
+        # marker stays unverifiable, which is reported instead of UNKNOWN.
+        checked = 0
+        for name, served_version in spec.crd_served_versions:
+            plural, _, group = name.partition(".")
+            if not plural or not group:
+                continue
+            served = await inventory.api_version_serves(group, served_version, plural)
+            if served is True:
+                checked += 1
+                continue
+            if served is False:
+                return ComponentDetection(
+                    key=spec.key,
+                    title=spec.title,
+                    state=COMPONENT_STATE_ABSENT,
+                    namespace=spec.namespace,
+                    required_version=spec.required_version,
+                    detail=(
+                        f"API discovery does not serve {group}/{served_version} ({plural}); "
+                        f"the required CRD {name} is missing."
+                    ),
+                )
+            return ComponentDetection(
+                key=spec.key,
+                title=spec.title,
+                state=COMPONENT_STATE_UNKNOWN,
+                namespace=spec.namespace,
+                required_version=spec.required_version,
+                detail=_unknown_detail(spec, "CustomResourceDefinitions"),
+            )
+        if checked:
+            return ComponentDetection(
+                key=spec.key,
+                title=spec.title,
+                state=COMPONENT_STATE_SKIPPED,
+                namespace=spec.namespace,
+                required_version=spec.required_version,
+                detail=(
+                    "API discovery proves the required CRDs are served; the pinned bundle version "
+                    "is unverifiable without reading the CRD objects."
+                ),
+            )
         return ComponentDetection(
             key=spec.key,
             title=spec.title,
@@ -2457,9 +2570,74 @@ async def _detect_gateway(inventory: _Inventory, spec: DetectionSpec) -> Compone
             namespace=spec.namespace,
         )
     item = matches[0]
-    namespace = str((item.get("metadata") or {}).get("namespace") or spec.namespace)
-    name = str((item.get("metadata") or {}).get("name") or "") or spec.title
-    if not _gateway_matches_expected(item, spec.preferred_name):
+    metadata = item.get("metadata") or {}
+    namespace = str(metadata.get("namespace") or spec.namespace)
+    name = str(metadata.get("name") or "") or spec.title
+    from llm_d_lens.model_service.gateway_providers import MANAGED_LABEL, MANAGED_VALUE  # noqa: PLC0415
+
+    lens_owned = str((metadata.get("labels") or {}).get(MANAGED_LABEL) or "") == MANAGED_VALUE
+    live_class = str((item.get("spec") or {}).get("gatewayClassName") or "") or None
+    class_matches = _gateway_matches_expected(item, spec.preferred_name)
+    controller_conflict = False
+    live_controller = ""
+    class_note = ""
+    if not class_matches and spec.controller_name:
+        # A reused namespace may carry an administrator-provided GatewayClass
+        # whose name differs from Lens's canonical class but whose controller is
+        # the same provider. Accept it instead of reapplying the Gateway.
+        gatewayclasses = await inventory.load_gatewayclasses()
+        if gatewayclasses is None:
+            class_matches = True
+            class_note = " (its GatewayClass controller could not be verified)"
+        else:
+            live_class_item = next(
+                (
+                    candidate
+                    for candidate in gatewayclasses
+                    if str((candidate.get("metadata") or {}).get("name") or "") == live_class
+                ),
+                None,
+            )
+            live_controller = (
+                str((live_class_item.get("spec") or {}).get("controllerName") or "")
+                if live_class_item is not None
+                else ""
+            )
+            controller_conflict = bool(live_controller and live_controller != spec.controller_name)
+            class_matches = bool(live_controller == spec.controller_name)
+    if not lens_owned:
+        # An administrator-owned Gateway is never rewritten. Lens only adds its
+        # own IPP, authz and route resources around it.
+        if controller_conflict:
+            return ComponentDetection(
+                key=spec.key,
+                title=spec.title,
+                state=COMPONENT_STATE_VERSION_MISMATCH,
+                namespace=namespace,
+                detail=(
+                    f"Existing Gateway {namespace}/{name} uses GatewayClass {live_class or '<unknown>'} "
+                    f"with controller {live_controller or '<unknown>'}, "
+                    f"but the plan requires {spec.controller_name}. Lens leaves it untouched; choose the "
+                    "matching provider or another Gateway name."
+                ),
+            )
+        mismatch = ""
+        if not class_matches:
+            mismatch = (
+                f" Its GatewayClass {live_class or '<unknown>'} does not use the planned controller; "
+                "choose the matching provider or another Gateway name."
+            )
+        return ComponentDetection(
+            key=spec.key,
+            title=spec.title,
+            state=COMPONENT_STATE_SKIPPED,
+            namespace=namespace,
+            detail=(
+                f"Existing Gateway {namespace}/{name} was not created by Lens; Lens leaves it untouched."
+                f"{class_note}{mismatch}"
+            ),
+        )
+    if not class_matches:
         return ComponentDetection(
             key=spec.key,
             title=spec.title,
@@ -2534,6 +2712,7 @@ async def _detect_authz(
     spec: DetectionSpec,
     *,
     cluster_id: str | None = None,
+    gateway_uid: str | None = None,
 ) -> ComponentDetection:
     """An existing ext_authz Service plus a current provider policy is reusable.
 
@@ -2578,13 +2757,16 @@ async def _detect_authz(
                 detail=f"Existing authz policy {spec.preferred_name} has no ready Service.",
             )
         if provider is not None and cluster_id:
-            if all(authz_policy_matches_cluster(policy, provider, cluster_id) for policy in preferred_policies):
+            if all(
+                authz_policy_matches_cluster(policy, provider, cluster_id, gateway_uid) for policy in preferred_policies
+            ):
                 return ComponentDetection(
                     key=spec.key,
                     title=spec.title,
                     state=COMPONENT_STATE_SKIPPED,
                     namespace=spec.namespace,
                     detail=f"Existing Gateway ext_authz {spec.namespace}/{spec.preferred_name} is reused.",
+                    metadata={"gatewayUid": gateway_uid} if gateway_uid else {},
                 )
             return ComponentDetection(
                 key=spec.key,
@@ -2592,8 +2774,8 @@ async def _detect_authz(
                 state=COMPONENT_STATE_ABSENT,
                 namespace=spec.namespace,
                 detail=(
-                    f"Existing authz policy {spec.preferred_name} does not target cluster {cluster_id}; "
-                    "the administrator script re-renders it for this cluster."
+                    f"Existing authz policy {spec.preferred_name} does not target this Lens cluster record; "
+                    "the administrator script re-renders it."
                 ),
             )
         return ComponentDetection(
@@ -2690,11 +2872,12 @@ async def detect_component(
     spec: DetectionSpec,
     *,
     cluster_id: str | None = None,
+    gateway_uid: str | None = None,
 ) -> ComponentDetection:
     if spec.kind == "namespace":
         return await _detect_namespace(inventory, spec)
     if spec.kind == "authz":
-        return await _detect_authz(inventory, spec, cluster_id=cluster_id)
+        return await _detect_authz(inventory, spec, cluster_id=cluster_id, gateway_uid=gateway_uid)
     if spec.kind == "satellite-storage":
         return await _detect_satellite_storage(inventory, spec)
     if spec.kind == "gateway":
@@ -2729,9 +2912,22 @@ async def detect_component(
 async def detect_components(runner: Any, plan: Any, *, cluster_id: str | None = None) -> dict[str, ComponentDetection]:
     """Detect every component the plan may install."""
     inventory = _Inventory(runner=runner)
+    gateway_uid = None
+    if cluster_id:
+        try:
+            from .registry import gateway_uid_for_cluster  # noqa: PLC0415
+
+            gateway_uid = gateway_uid_for_cluster(cluster_id)
+        except Exception:  # noqa: BLE001 - detection must not fail on the UID cache
+            gateway_uid = None
     results: dict[str, ComponentDetection] = {}
     for spec in component_specs(plan, cluster_id=cluster_id):
-        results[spec.key] = await detect_component(inventory, spec, cluster_id=cluster_id)
+        results[spec.key] = await detect_component(
+            inventory,
+            spec,
+            cluster_id=cluster_id,
+            gateway_uid=gateway_uid,
+        )
     return results
 
 
@@ -2752,13 +2948,15 @@ def read_record_operation_states(
     data: Mapping[str, Any] | None,
     *,
     cluster_id: str | None = None,
+    gateway_uid: str | None = None,
 ) -> dict[str, str]:
     """Per-operation states written into the shared administrator record.
 
     A reused lens namespace can still hold another cluster record's operation
     states. When ``cluster_id`` is supplied, an entry is accepted only when its
     ``op.<id>.clusterId`` matches; entries written before that field existed are
-    accepted only when the record's own top-level ``clusterId`` matches.
+    accepted only when the record's own top-level ``clusterId`` matches. An
+    ``op.<id>.gatewayUid`` matching ``gateway_uid`` is also accepted.
     """
     if not isinstance(data, Mapping):
         return {}
@@ -2773,7 +2971,11 @@ def read_record_operation_states(
             continue
         if cluster_id is not None:
             entry_cluster = str(data.get(f"op.{operation_id}.clusterId") or "").strip()
-            if entry_cluster:
+            entry_gateway = str(data.get(f"op.{operation_id}.gatewayUid") or "").strip()
+            if gateway_uid and entry_gateway:
+                if entry_gateway != gateway_uid:
+                    continue
+            elif entry_cluster:
                 if entry_cluster != cluster_id:
                     continue
             elif record_cluster != cluster_id:
@@ -2977,6 +3179,7 @@ def merge_admin_record_results(
     *,
     source: str = ADMIN_VERIFICATION_SOURCE,
     cluster_id: str | None = None,
+    gateway_uid: str | None = None,
 ) -> dict[str, ComponentDetection]:
     """Reuse admin-verified component states for components live detection could not read.
 
@@ -2990,7 +3193,8 @@ def merge_admin_record_results(
     its pinned CRD/version markers); other components without a version require
     the record's own ``requiredVersion`` to match the plan. Entries that embed
     the Lens cluster id (``gateway.authz``) are accepted only for the same
-    cluster id; cluster-wide entries stay valid across cluster records.
+    cluster id or a matching live Gateway UID; cluster-wide entries stay valid
+    across cluster records.
     """
     merged = dict(results)
     if not isinstance(data, Mapping):
@@ -3008,7 +3212,9 @@ def merge_admin_record_results(
             continue
         if record_component_cluster_scoped(key):
             entry_cluster = str(entry.get("clusterId") or "").strip()
-            if not cluster_id or entry_cluster != cluster_id:
+            entry_gateway = str(entry.get("gatewayUid") or "").strip()
+            same_gateway = bool(gateway_uid and entry_gateway and entry_gateway == gateway_uid)
+            if not same_gateway and (not cluster_id or entry_cluster != cluster_id):
                 continue
         current = merged.get(key)
         if current is not None and current.state != COMPONENT_STATE_UNKNOWN:
@@ -3172,12 +3378,21 @@ async def detect_components_with_admin_record_and_record(
     # identity, so it must never claim createdByLens.
     if source == ADMIN_VERIFICATION_SOURCE:
         persist_admin_namespace_ownership(cluster_id, evidence)
+    gateway_uid = None
+    if cluster_id:
+        try:
+            from .registry import gateway_uid_for_cluster  # noqa: PLC0415
+
+            gateway_uid = gateway_uid_for_cluster(cluster_id)
+        except Exception:  # noqa: BLE001 - record merge must not fail on the UID cache
+            gateway_uid = None
     merged = merge_admin_record_results(
         results,
         evidence,
         component_specs(plan),
         source=source,
         cluster_id=cluster_id,
+        gateway_uid=gateway_uid,
     )
     return merged, evidence
 
@@ -3954,32 +4169,75 @@ def _render_detection_function(spec: DetectionSpec, *, cluster_id: str | None = 
             ]
         )
     elif spec.kind == "crds":
-        lines.append("  local missing=0 mismatch=0 marker='' version='' crd_required=''")
+        lines.append(
+            "  local missing=0 mismatch=0 marker='' version='' crd_required='' crd_err='' crd_raw='' crd_raw_rc=0"
+        )
+        lines.append("  declare -A crd_forbidden=()")
         for name, pinned in spec.crd_versions:
             quoted_name = _bash_quote(name)
             quoted_pinned = _bash_quote(pinned or "")
             lines.append(f"  crd_required={quoted_pinned}")
-            lines.append(f"  if ! kubectl get crd {quoted_name} >/dev/null 2>&1; then missing=1; fi")
+            lines.append(f'  crd_err="$(kubectl get crd {quoted_name} -o name 2>&1 >/dev/null || true)"')
+            lines.append('  if [[ -n "$crd_err" ]]; then')
             lines.append(
-                f'  if [[ "$(kubectl get crd {quoted_name} -o jsonpath=\'{{.status.conditions[?(@.type=="Established")].status}}\' 2>/dev/null || true)" != "True" ]]; then missing=1; fi'
+                f'    if grep -qi forbidden <<<"$crd_err"; then crd_forbidden[{quoted_name}]=1; else missing=1; fi'
             )
-            lines.append("  marker=''")
+            lines.append("  fi")
+            lines.append(f'  if [[ -z "${{crd_forbidden[{quoted_name}]:-}}" ]]; then')
+            lines.append(
+                f'    if [[ "$(kubectl get crd {quoted_name} -o jsonpath=\'{{.status.conditions[?(@.type=="Established")].status}}\' 2>/dev/null || true)" != "True" ]]; then missing=1; fi'
+            )
+            lines.append("    marker=''")
             for annotation in _CRD_VERSION_ANNOTATIONS:
                 escaped = annotation.replace(".", "\\.")
                 lines.append(
-                    f'  if [[ -z "$marker" ]]; then marker="$(kubectl get crd {quoted_name} -o jsonpath=\'{{.metadata.annotations.{escaped}}}\' 2>/dev/null || true)"; fi'
+                    f'    if [[ -z "$marker" ]]; then marker="$(kubectl get crd {quoted_name} -o jsonpath=\'{{.metadata.annotations.{escaped}}}\' 2>/dev/null || true)"; fi'
                 )
             lines.append(
-                '  if [[ -z "$version" && -n "$marker" ]]; then version="$marker"; required="$crd_required"; fi'
+                '    if [[ -z "$version" && -n "$marker" ]]; then version="$marker"; required="$crd_required"; fi'
             )
             lines.append(
-                f'  if [[ -n "$marker" && -n "$crd_required" && "${{marker#[vV]}}" != "${{crd_required#[vV]}}" ]]; then mismatch=1; version="$marker"; required="$crd_required"; LENS_DETECT_DETAIL="CRD {name} declares $marker, Lens requires $crd_required"; fi'
+                f'    if [[ -n "$marker" && -n "$crd_required" && "${{marker#[vV]}}" != "${{crd_required#[vV]}}" ]]; then mismatch=1; version="$marker"; required="$crd_required"; LENS_DETECT_DETAIL="CRD {name} declares $marker, Lens requires $crd_required"; fi'
             )
+            lines.append("  else")
+            lines.append(
+                '    LENS_DETECT_DETAIL="CRD access is forbidden; API discovery proves the API is served, the pinned version is unverifiable"'
+            )
+            lines.append("  fi")
         for name, served_version in spec.crd_served_versions:
             quoted_name = _bash_quote(name)
-            lines.append(
-                f'  if [[ "$(kubectl get crd {quoted_name} -o jsonpath=\'{{.spec.versions[?(@.name=="{served_version}")].served}}\' 2>/dev/null || true)" != "true" ]]; then mismatch=1; LENS_DETECT_DETAIL="CRD {name} does not serve {served_version}, which Lens requires"; fi'
-            )
+            plural, _, group = name.partition(".")
+            if plural and group:
+                lines.append(f'  if [[ -n "${{crd_forbidden[{quoted_name}]:-}}" ]]; then')
+                lines.append("    crd_raw_rc=0")
+                lines.append(
+                    f'    crd_raw="$(kubectl get --raw "/apis/{group}/{served_version}" 2>&1)" || crd_raw_rc=$?'
+                )
+                lines.append('    if [[ "$crd_raw_rc" == "0" ]]; then')
+                lines.append(
+                    f'      if ! grep -Eq \'"name"[[:space:]]*:[[:space:]]*"{plural}"\' <<<"$crd_raw"; then missing=1; '
+                    f'LENS_DETECT_DETAIL="API discovery does not serve {group}/{served_version} ({plural})"; fi'
+                )
+                lines.append(
+                    "    elif grep -qiE 'forbidden|unauthorized|unable to connect|connection refused|timeout|no such host' <<<\"$crd_raw\"; then"
+                )
+                lines.append(
+                    f'      LENS_DETECT_DETAIL="API discovery for {group}/{served_version} is unverifiable with this kubeconfig"'
+                )
+                lines.append("    else")
+                lines.append(
+                    f'      missing=1; LENS_DETECT_DETAIL="API discovery does not serve {group}/{served_version} ({plural})"'
+                )
+                lines.append("    fi")
+                lines.append("  else")
+                lines.append(
+                    f'    if [[ "$(kubectl get crd {quoted_name} -o jsonpath=\'{{.spec.versions[?(@.name=="{served_version}")].served}}\' 2>/dev/null || true)" != "true" ]]; then mismatch=1; LENS_DETECT_DETAIL="CRD {name} does not serve {served_version}, which Lens requires"; fi'
+                )
+                lines.append("  fi")
+            else:
+                lines.append(
+                    f'  if [[ -z "${{crd_forbidden[{quoted_name}]:-}}" && "$(kubectl get crd {quoted_name} -o jsonpath=\'{{.spec.versions[?(@.name=="{served_version}")].served}}\' 2>/dev/null || true)" != "true" ]]; then mismatch=1; LENS_DETECT_DETAIL="CRD {name} does not serve {served_version}, which Lens requires"; fi'
+                )
         lines.extend(
             [
                 '  if [[ "$missing" == "1" ]]; then LENS_DETECT_STATE="absent"; lens_detect_record "$key" "$LENS_DETECT_STATE" "$ns" "$version" "$required"; return 0; fi',
@@ -4070,6 +4328,9 @@ def _render_detection_function(spec: DetectionSpec, *, cluster_id: str | None = 
             lines.extend(
                 [
                     '  local policy_paths="" current=0 path=""',
+                    f"  local gateway_name={_bash_quote(spec.object_name or '')}",
+                    '  GATEWAY_UID="$(kubectl get gateway "$gateway_name" -n "$ns" '
+                    "-o jsonpath='{.metadata.uid}' 2>/dev/null || true)\"",
                     '  if [[ -n "$found" && -n "$service" ]]; then',
                     f'    policy_paths="$(kubectl get "$target" "$policy" -n "$ns" -o jsonpath=\'{jsonpath}\' '
                     '2>/dev/null || true)"',
@@ -4080,7 +4341,9 @@ def _render_detection_function(spec: DetectionSpec, *, cluster_id: str | None = 
                     "    current=1",
                     "    while IFS= read -r path; do",
                     '      [[ -z "$path" ]] && continue',
-                    '      [[ "$path" == */cluster/"$CLUSTER_ID" ]] || current=0',
+                    '      if [[ "$path" == */cluster/"$CLUSTER_ID" ]]; then continue; fi',
+                    '      if [[ -n "$GATEWAY_UID" && "$path" == */gateway/"$GATEWAY_UID" ]]; then continue; fi',
+                    "      current=0",
                     '    done <<< "$policy_paths"',
                     "  fi",
                     '  if [[ -n "$found" && -n "$service" && "$current" == 1 ]]; then',
@@ -4105,6 +4368,7 @@ def _render_detection_function(spec: DetectionSpec, *, cluster_id: str | None = 
                     "  fi",
                 ]
             )
+        lines.append('  if [[ -n "${GATEWAY_UID:-}" ]]; then LENS_DETECT_META="gatewayUid=$GATEWAY_UID;"; fi')
         lines.append('  lens_detect_record "$key" "$LENS_DETECT_STATE" "$ns" "" "$required"; return 0')
     else:
         kind = "daemonset" if spec.kind == "daemonset" else "deployment"

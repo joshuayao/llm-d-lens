@@ -316,7 +316,7 @@ def _files_owned(
     scope: tuple[tuple[str, ...] | None, tuple[tuple[tuple[str, ...], list[ModelCacheEntry]], ...]] | None = None,
 ) -> bool:
     """Only Lens-downloaded files on an unshared source are safe to delete."""
-    if entry.origin != ModelCacheOrigin.DOWNLOADED or volume is None:
+    if entry.origin != ModelCacheOrigin.DOWNLOADED or volume is None or volume.adopted_foreign:
         return False
     target_identity, other_sources = (
         scope if scope is not None else _cleanup_scope(volume, entries_for_volume=entries_for_volume)

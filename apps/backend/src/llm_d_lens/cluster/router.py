@@ -9,6 +9,7 @@ import hmac
 import inspect
 import json
 import logging
+import re
 import tempfile
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import replace
@@ -835,7 +836,11 @@ async def _fresh_component_detections(
 
     def _persist(current: dict) -> dict:
         updated = component_detection.detection_payload(results, state.plan_hash, existing=current)
-        operation_states = component_detection.read_record_operation_states(record, cluster_id=cluster.id)
+        operation_states = component_detection.read_record_operation_states(
+            record,
+            cluster_id=cluster.id,
+            gateway_uid=_cluster_gateway_uid(cluster.id),
+        )
         if record is not None:
             # The reader ignores op states for another cluster id; store the id
             # the states were filtered for so the DB shortcut cannot resurrect
@@ -846,6 +851,13 @@ async def _fresh_component_detections(
 
     ClusterDao().mutate_component_detections(cluster.id, _persist)
     return {key: result.to_dict() for key, result in results.items()}
+
+
+def _cluster_gateway_uid(cluster_id: str) -> str | None:
+    try:
+        return registry.gateway_uid_for_cluster(cluster_id)
+    except Exception:  # noqa: BLE001 - UID reuse is an optimisation
+        return None
 
 
 def _lens_namespace_route_write_checks(plan: Any | None, lens_namespace: str) -> tuple[Any, ...]:
@@ -921,7 +933,10 @@ def _lens_namespace_operator_checks(
         for check in getattr(requirement, "checks", ()) or ():
             namespace = str(getattr(check, "namespace", "") or operation_namespace)
             if getattr(check, "scope", None) == "namespace" and namespace == lens_namespace:
-                checks.add(check)
+                # Normalize inherited namespace: CheckRule equality includes
+                # ``namespace``, so a rule with namespace=None would otherwise
+                # add the same review key twice.
+                checks.add(replace(check, namespace=namespace))
     # The verification record is an optimisation, never a required grant: an
     # identity that can read live components must not need an administrator just
     # to read it. The admin script still adds the name-scoped get to the Role so
@@ -1686,7 +1701,11 @@ async def _load_admin_record_operation_states(cluster: registry.Cluster, state: 
             state.plan,
             handoff_namespaces=(state.plan.handoff.namespace, kubeconfig_namespace),
         )
-        return component_detection.read_record_operation_states(evidence, cluster_id=cluster.id)
+        return component_detection.read_record_operation_states(
+            evidence,
+            cluster_id=cluster.id,
+            gateway_uid=_cluster_gateway_uid(cluster.id),
+        )
     except Exception:  # noqa: BLE001 - record reuse is an optimisation
         return {}
 
@@ -3031,38 +3050,39 @@ async def _inspect_gateway(runner: Any, namespace: str) -> dict[str, Any] | None
     items = payload.get("items") if isinstance(payload, Mapping) else None
     if not isinstance(items, list) or not items:
         return None
-    chosen = next(
-        (
-            item
-            for item in items
-            if isinstance(item, Mapping)
-            and any(
-                token in str((item.get("metadata") or {}).get("name") or "") for token in ("lens", "inference-gateway")
+
+    async def describe(item: Mapping[str, Any]) -> dict[str, Any]:
+        metadata = item.get("metadata") or {}
+        spec = item.get("spec") or {}
+        class_name = str(spec.get("gatewayClassName") or "") or None
+        controller_name = None
+        if class_name:
+            gateway_class = await _inspect_kubectl_json(
+                runner, ["kubectl", "get", "gatewayclass", class_name, "-o", "json"]
             )
-        ),
-        items[0],
-    )
-    if not isinstance(chosen, Mapping):
+            if isinstance(gateway_class, Mapping):
+                controller_name = str((gateway_class.get("spec") or {}).get("controllerName") or "") or None
+        return {
+            "name": str(metadata.get("name") or ""),
+            "namespace": str(metadata.get("namespace") or namespace),
+            "uid": str(metadata.get("uid") or ""),
+            "gatewayClassName": class_name,
+            "provider": _inspect_provider_for_class(class_name, controller_name),
+            "healthy": _inspect_condition_healthy(item),
+            "hostname": str((spec.get("addresses") or [{}])[0].get("value") or "") if spec.get("addresses") else None,
+        }
+
+    candidates = [await describe(item) for item in items if isinstance(item, Mapping)]
+    if not candidates:
         return None
-    metadata = chosen.get("metadata") or {}
-    spec = chosen.get("spec") or {}
-    class_name = str(spec.get("gatewayClassName") or "") or None
-    controller_name = None
-    if class_name:
-        gateway_class = await _inspect_kubectl_json(
-            runner, ["kubectl", "get", "gatewayclass", class_name, "-o", "json"]
-        )
-        if isinstance(gateway_class, Mapping):
-            controller_name = str((gateway_class.get("spec") or {}).get("controllerName") or "") or None
-    provider = _inspect_provider_for_class(class_name, controller_name)
-    return {
-        "name": str(metadata.get("name") or ""),
-        "namespace": str(metadata.get("namespace") or namespace),
-        "gatewayClassName": class_name,
-        "provider": provider,
-        "healthy": _inspect_condition_healthy(chosen),
-        "hostname": str((spec.get("addresses") or [{}])[0].get("value") or "") if spec.get("addresses") else None,
-    }
+    chosen = sorted(
+        candidates,
+        key=lambda candidate: (
+            not (candidate.get("healthy") and candidate.get("provider")),
+            not any(token in candidate["name"] for token in ("lens", "inference-gateway")),
+        ),
+    )[0]
+    return {**chosen, "candidates": candidates}
 
 
 async def _inspect_object_presence(runner: Any, argv: Sequence[str]) -> bool | None:
@@ -3142,20 +3162,42 @@ def _inspect_presence_from_record(
     return None
 
 
+def _capacity_bytes(value: Any) -> int:
+    """Rough capacity rank for candidate ordering (``50Gi`` -> bytes)."""
+    text = str(value or "").strip()
+    match = re.fullmatch(r"([0-9]+(?:\.[0-9]+)?)([KMGTPE]i?)", text)
+    if match is None:
+        return 0
+    number = float(match.group(1))
+    suffix = match.group(2)
+    power = {"K": 1, "M": 2, "G": 3, "T": 4, "P": 5, "E": 6}[suffix[0]]
+    base = 1024 if suffix.endswith("i") else 1000
+    return int(number * (base**power))
+
+
 async def _inspect_storage(
     runner: Any,
     namespace: str,
     *,
     admin_sources: Mapping[str, Mapping[str, Any]] | None = None,
+    cluster_id: str | None = None,
 ) -> list[dict[str, Any]]:
     payload = await _inspect_kubectl_json(
         runner,
-        ["kubectl", "get", "persistentvolumeclaims", "-n", namespace, "-l", "prism.ai/storage-volume-id", "-o", "json"],
+        ["kubectl", "get", "persistentvolumeclaims", "-n", namespace, "-o", "json"],
     )
     items = payload.get("items") if isinstance(payload, Mapping) else None
     if not isinstance(items, list):
         return []
     candidates: list[dict[str, Any]] = []
+    from llm_d_lens.storage.service import default_store  # noqa: PLC0415
+
+    try:
+        retained_records = [
+            record for record in default_store().list() if cluster_id is None or record.cluster_id == cluster_id
+        ]
+    except Exception:  # noqa: BLE001 - the Lens record is an optional naming source
+        retained_records = []
     for item in items:
         if not isinstance(item, Mapping):
             continue
@@ -3197,23 +3239,18 @@ async def _inspect_storage(
                 nfs_path = str(recorded.get("nfsPath") or "") or None
                 if kind:
                     source = "admin-record"
-        if not kind:
+        matched_record = next(
+            (stored for stored in retained_records if stored.pv_name == pv_name or stored.pvc_name == pvc_name),
+            None,
+        )
+        if not kind and matched_record is not None:
             # A retained Lens storage record may still hold the source.
-            from llm_d_lens.storage.service import default_store  # noqa: PLC0415
-
-            try:
-                for stored in default_store().list():
-                    if stored.pv_name != pv_name and stored.pvc_name != pvc_name:
-                        continue
-                    if stored.local_disk is not None and stored.local_disk.host_path:
-                        kind, host_path = "local-disk", stored.local_disk.host_path
-                    elif stored.nfs is not None:
-                        kind, nfs_server, nfs_path = "nfs", stored.nfs.server, stored.nfs.path
-                    if kind:
-                        source = "storage-record"
-                        break
-            except Exception:  # noqa: BLE001 - the record store is optional evidence
-                source = "unknown"
+            if matched_record.local_disk is not None and matched_record.local_disk.host_path:
+                kind, host_path = "local-disk", matched_record.local_disk.host_path
+            elif matched_record.nfs is not None:
+                kind, nfs_server, nfs_path = "nfs", matched_record.nfs.server, matched_record.nfs.path
+            if kind:
+                source = "storage-record"
         if not kind:
             # The PV is cluster-scoped and often unreadable to an edit identity.
             # A PVC annotation is edit-writable, so it is the last resort and
@@ -3225,13 +3262,32 @@ async def _inspect_storage(
             if annotated is not None:
                 kind, host_path, nfs_server, nfs_path = annotated
                 source = "pvc-annotation"
+        owner_id = str((metadata.get("labels") or {}).get("prism.ai/storage-volume-id") or "") or None
+        storage_name = (matched_record.name if matched_record is not None else None) or pvc_name
+        phase = str((item.get("status") or {}).get("phase") or "") or None
+        access_mode = (access_modes or [None])[0]
+        bound = phase == "Bound"
+        model_cache_suitable = (
+            not owner_id
+            and bound
+            and access_mode in {"ReadWriteMany", "ReadWriteOnce"}
+            and kind in {None, "local-disk", "nfs"}
+        )
         candidates.append(
             {
                 "pvcName": pvc_name,
                 "pvName": pv_name,
-                "ownerId": str((metadata.get("labels") or {}).get("prism.ai/storage-volume-id") or "") or None,
+                "ownerId": owner_id,
+                "storageName": storage_name,
+                "lensOwned": bool(owner_id),
+                # An unlabelled PVC is offered for explicit adoption; Lens never
+                # relabels or rewrites it until the operator adopts it.
+                "adoptable": not owner_id,
+                "modelCacheSuitable": model_cache_suitable,
+                "phase": phase,
+                "bound": bound,
                 "capacity": capacity,
-                "accessMode": (access_modes or [None])[0],
+                "accessMode": access_mode,
                 "kind": kind,
                 "hostPath": host_path,
                 "nfsServer": nfs_server,
@@ -3243,6 +3299,49 @@ async def _inspect_storage(
         )
     candidates.sort(key=lambda entry: str(entry.get("createdAt") or ""), reverse=True)
     return candidates
+
+
+async def _inspect_live_components(runner: Any) -> dict[str, dict[str, Any]]:
+    """Live signals for accelerators and LWS when no administrator record exists.
+
+    API groups and node allocatable resources are readable by most edit
+    identities even when the administrator record is absent, so they are
+    returned as suggestions (never as proof of a Lens install).
+    """
+    found: dict[str, dict[str, Any]] = {}
+    apis = await _inspect_kubectl_json(runner, ["kubectl", "get", "--raw", "/apis"])
+    groups = {
+        str((group or {}).get("name") or "")
+        for group in ((apis or {}).get("groups") or [])
+        if isinstance(group, Mapping)
+    }
+    if "leaderworkerset.x-k8s.io" in groups:
+        found["lws"] = {"key": "lws", "state": "skipped-existing", "source": "api-discovery"}
+    nodes_payload = await _inspect_kubectl_json(runner, ["kubectl", "get", "nodes", "-o", "json"])
+    allocatable: set[str] = set()
+    for node in ((nodes_payload or {}).get("items") or []) if isinstance(nodes_payload, Mapping) else []:
+        if not isinstance(node, Mapping):
+            continue
+        for key in (node.get("status") or {}).get("allocatable") or {}:
+            allocatable.add(str(key))
+    if allocatable:
+        from llm_d_lens.hardware.registry import all_profiles, ensure_loaded  # noqa: PLC0415
+
+        ensure_loaded()
+        for profile in all_profiles():
+            if not any(
+                key == prefix or key.startswith(f"{prefix}/")
+                for key in allocatable
+                for prefix in (profile.resource_prefixes or ())
+            ):
+                continue
+            mode = "plugin" if "plugin" in (profile.access_modes or ()) else (profile.access_modes or ("plugin",))[0]
+            found[f"accelerator:{profile.vendor}:{mode}"] = {
+                "key": f"accelerator:{profile.vendor}:{mode}",
+                "state": "skipped-existing",
+                "source": "node-allocatable",
+            }
+    return found
 
 
 async def _inspect_secret_names_from_rules(runner: Any, namespace: str) -> list[str]:
@@ -3271,11 +3370,42 @@ async def _inspect_secret_names_from_rules(runner: Any, namespace: str) -> list[
     return sorted(set(names))
 
 
+async def _inspect_monitoring_candidates(runner: Any) -> list[dict[str, Any]]:
+    """Prometheus stacks discoverable across readable namespaces."""
+    candidates: dict[str, dict[str, Any]] = {}
+    crds = await _inspect_kubectl_json(
+        runner, ["kubectl", "get", "prometheuses.monitoring.coreos.com", "--all-namespaces", "-o", "json"]
+    )
+    for item in ((crds or {}).get("items") or []) if isinstance(crds, Mapping) else []:
+        metadata = (item or {}).get("metadata") or {}
+        namespace = str(metadata.get("namespace") or "")
+        if namespace:
+            candidates[namespace] = {
+                "namespace": namespace,
+                "name": str(metadata.get("name") or ""),
+                "source": "prometheus-crd",
+            }
+    if not candidates:
+        workloads = await _inspect_kubectl_json(
+            runner, ["kubectl", "get", "statefulsets,deployments", "--all-namespaces", "-o", "json"]
+        )
+        for item in ((workloads or {}).get("items") or []) if isinstance(workloads, Mapping) else []:
+            metadata = (item or {}).get("metadata") or {}
+            namespace = str(metadata.get("namespace") or "")
+            name = str(metadata.get("name") or "")
+            if namespace and "prometheus" in name.lower():
+                candidates.setdefault(
+                    namespace,
+                    {"namespace": namespace, "name": name, "source": "prometheus-workload"},
+                )
+    return sorted(candidates.values(), key=lambda entry: entry["namespace"])
+
+
 async def _inspect_hf_secret(
     runner: Any, namespace: str, cluster_id: str, *, recorded_name: str | None = None
 ) -> dict[str, Any] | None:
     """A readable namespace Secret containing ``HF_TOKEN`` (names only, never values)."""
-    candidates: list[str] = ["lens-hf-token"]
+    candidates: list[str] = ["lens-hf-token", "hf-token", "huggingface-token"]
     if recorded_name:
         candidates.append(str(recorded_name))
     listing = await _inspect_kubectl_json(runner, ["kubectl", "get", "secrets", "-n", namespace, "-o", "json"])
@@ -3319,8 +3449,10 @@ def _inspect_synthetic_plan(
 ) -> tuple[ProvisioningPlan, dict[str, Any]]:
     from llm_d_lens.cluster.plan import normalize_plan  # noqa: PLC0415
 
-    provider = str((gateway or {}).get("provider") or "istio")
+    provider_known = str((gateway or {}).get("provider") or "") or None
+    provider = provider_known or "istio"
     gateway_name = str((gateway or {}).get("name") or "lens-inference-gateway")
+    gateway_class_name = str((gateway or {}).get("gatewayClassName") or "") or None
     accelerators: list[dict[str, Any]] = []
     seen: set[tuple[str, str]] = set()
     for key in components:
@@ -3338,27 +3470,36 @@ def _inspect_synthetic_plan(
     grafana_ns = str((components.get("monitoring.grafana") or {}).get("namespace") or monitoring_ns)
     lws_enabled = "lws" in components or "lws.crds" in components
     storage_raw: dict[str, Any]
+    storage_adopt: dict[str, Any] | None = None
     if storage is not None:
-        storage_raw = {
-            "kind": storage.get("kind") or "local-disk",
-            "namespaceMode": "existing",
+        storage_adopt = {
+            "pvcName": storage.get("pvcName"),
+            "pvName": storage.get("pvName"),
+            "ownerId": storage.get("ownerId"),
+            "storageName": storage.get("storageName"),
             "capacity": storage.get("capacity") or "100Gi",
             "accessMode": storage.get("accessMode") or "ReadWriteMany",
-            "readOnly": False,
-            "purposes": ["model-cache"],
-            "hostPath": storage.get("hostPath"),
-            "nfsServer": storage.get("nfsServer"),
-            "nfsPath": storage.get("nfsPath"),
-            "adoptExisting": {
-                "pvcName": storage.get("pvcName"),
-                "pvName": storage.get("pvName"),
-                "ownerId": storage.get("ownerId"),
+            "sourceOrigin": storage.get("source"),
+            "sourceVerified": bool(storage.get("sourceVerified")),
+        }
+        if storage.get("kind") in {"local-disk", "nfs", "dynamic-pvc"}:
+            storage_raw = {
+                "kind": storage.get("kind"),
+                "namespaceMode": "existing",
                 "capacity": storage.get("capacity") or "100Gi",
                 "accessMode": storage.get("accessMode") or "ReadWriteMany",
-                "sourceOrigin": storage.get("source"),
-                "sourceVerified": bool(storage.get("sourceVerified")),
-            },
-        }
+                "readOnly": False,
+                "purposes": ["model-cache"],
+                "hostPath": storage.get("hostPath"),
+                "nfsServer": storage.get("nfsServer"),
+                "nfsPath": storage.get("nfsPath"),
+                "adoptExisting": storage_adopt,
+            }
+        else:
+            # The administrator PVC is adoptable but its PV source is
+            # unreadable: keep the suggestion for the wizard to ask the source,
+            # and do not fabricate a provisionable storage kind.
+            storage_raw = {"kind": "none"}
     else:
         storage_raw = {"kind": "none"}
     hf_raw = (
@@ -3379,6 +3520,7 @@ def _inspect_synthetic_plan(
                 "namespace": namespace,
                 "namespaceMode": "existing",
                 "name": gateway_name,
+                **({"gatewayClassName": gateway_class_name} if gateway_class_name else {}),
                 # Only a namespace that already has the ext_authz Service keeps
                 # an authz host; otherwise the reuse plan must not reintroduce
                 # the administrator-only ext_authz install.
@@ -3412,9 +3554,11 @@ def _inspect_synthetic_plan(
     )
     suggestions = {
         "gateway": {
-            "provider": provider,
+            "provider": provider_known,
+            "providerKnown": provider_known is not None,
             "name": gateway_name,
             "namespace": namespace,
+            **({"gatewayClassName": gateway_class_name} if gateway_class_name else {}),
             # Explicit for the wizard: absent authz means the reuse plan must
             # clear any cluster-default authz host; present authz keeps one so
             # live detection can skip the already-installed resources.
@@ -3433,8 +3577,8 @@ def _inspect_synthetic_plan(
     }
     if hf_secret:
         suggestions["hfTokenSecret"] = hf_raw
-    if storage is not None:
-        suggestions["storage"] = {"adoptExisting": storage_raw["adoptExisting"]}
+    if storage_adopt is not None:
+        suggestions["storage"] = {"adoptExisting": {**storage_adopt, "kind": storage.get("kind") if storage else None}}
     return plan, suggestions
 
 
@@ -3482,8 +3626,32 @@ async def inspect_lens_namespace(
         )
         exists = isinstance(listing, Mapping)
     gateway = await _inspect_gateway(runner, namespace) if exists else None
+    if gateway is not None and gateway.get("uid"):
+        if cluster.draft:
+            # Drafts are disposable scratch state; execution records the UID
+            # once the record is real, so a cancelled wizard never blocks
+            # another record from owning the same live Gateway.
+            pass
+        else:
+            try:
+                registry.record_gateway_uid(cluster.id, str(gateway["uid"]))
+            except ClusterOverviewError as error:
+                # Inspection is read-only guidance; a UID owned by another
+                # record must not make the wizard fail.
+                warnings.append(f"The Gateway UID could not be recorded: {error.message}")
     if gateway is not None and not gateway.get("provider"):
         warnings.append("The shared Gateway provider could not be determined; pick it manually.")
+    gateway_candidates = list((gateway or {}).get("candidates") or [])
+    if len(gateway_candidates) > 1:
+        warnings.append(
+            "Multiple Gateways exist in the namespace; confirm the one the wizard will use "
+            "(the suggestion prefers a Lens/inference-gateway name)."
+        )
+    elif exists and gateway is None:
+        warnings.append(
+            "No readable Gateway was found in the namespace; if one exists, the kubeconfig cannot list it. "
+            "Choose the Gateway name and provider manually."
+        )
     authz_live = await _inspect_authz_present(runner, namespace) if exists else False
     image_prepull_live = await _inspect_image_prepull(runner, namespace) if exists else False
     authz_host = _default_lens_host()
@@ -3497,9 +3665,29 @@ async def inspect_lens_namespace(
         component_detection.read_storage_sources(evidence or {}) if admin_record and evidence else None
     )
     storage_candidates = (
-        await _inspect_storage(runner, namespace, admin_sources=admin_storage_sources) if exists else []
+        await _inspect_storage(runner, namespace, admin_sources=admin_storage_sources, cluster_id=cluster.id)
+        if exists
+        else []
     )
-    storage = storage_candidates[0] if storage_candidates else None
+    monitoring_candidates = await _inspect_monitoring_candidates(runner) if exists else []
+    owned_storage = [candidate for candidate in storage_candidates if candidate.get("ownerId")]
+    if owned_storage:
+        storage = next(
+            (candidate for candidate in owned_storage if candidate.get("kind")),
+            owned_storage[0],
+        )
+    else:
+        # With no Lens-owned volume, default to the best administrator-provided
+        # model-cache candidate: bound RWX first, then largest capacity.
+        adoptable = [candidate for candidate in storage_candidates if candidate.get("modelCacheSuitable")]
+        adoptable.sort(
+            key=lambda candidate: (
+                candidate.get("accessMode") != "ReadWriteMany",
+                -_capacity_bytes(candidate.get("capacity")),
+                str(candidate.get("createdAt") or ""),
+            )
+        )
+        storage = adoptable[0] if adoptable else None
     if storage is not None and not storage.get("kind"):
         warnings.append(
             "The retained PersistentVolume source is not readable and no PVC annotation or administrator "
@@ -3514,6 +3702,18 @@ async def inspect_lens_namespace(
     # Build the probe plan from the evidence-derived accelerators/monitoring so
     # live detection covers the components a legacy namespace may contain.
     evidence_components = component_detection.read_marker_components(evidence or {}) if evidence else {}
+    if exists:
+        live_components = await _inspect_live_components(runner)
+        # Administrator evidence wins; live signals only fill gaps.
+        evidence_components = {**live_components, **evidence_components}
+        if "monitoring" not in evidence_components and monitoring_candidates:
+            # A Prometheus in any readable namespace is a candidate; the probe
+            # below verifies its health before the wizard suggests reusing it.
+            evidence_components["monitoring"] = {
+                "key": "monitoring",
+                "state": "skipped-existing",
+                "namespace": monitoring_candidates[0]["namespace"],
+            }
     # Live reads are authoritative. Only the administrator verification record
     # (never the edit-writable legacy marker) may fill an unreadable answer.
     authz_present = authz_live
@@ -3576,8 +3776,10 @@ async def inspect_lens_namespace(
         lensNamespace=namespace,
         exists=exists,
         gateway=gateway,
+        gatewayCandidates=gateway_candidates,
         accelerators=suggestions.get("accelerators", []),
         monitoring=suggestions.get("monitoring"),
+        monitoringCandidates=monitoring_candidates,
         hfSecret=hf_secret,
         storage=storage,
         storageCandidates=storage_candidates,

@@ -125,7 +125,7 @@ def test_create_mode_adds_a_gateway_namespace_operation():
     }
 
 
-def test_the_lens_namespace_is_always_created_even_when_input_says_existing():
+def test_explicit_existing_namespace_is_not_created_by_lens():
     plan = _plan(
         gateway={
             "provider": "istio",
@@ -135,9 +135,12 @@ def test_the_lens_namespace_is_always_created_even_when_input_says_existing():
         }
     )
 
-    namespace = _by_id(build_operations(plan))["gateway.namespace"]
-    assert namespace.apply.create_if_absent is True
-    assert namespace.apply.manifests[0]["metadata"]["name"] == LENS_NAMESPACE
+    operations = _by_id(build_operations(plan))
+    assert "gateway.namespace" not in operations
+    # The default plan still creates the namespace when namespaceMode is omitted.
+    default_namespace = _by_id(build_operations(_plan()))["gateway.namespace"]
+    assert default_namespace.apply.create_if_absent is True
+    assert default_namespace.apply.manifests[0]["metadata"]["name"] == LENS_NAMESPACE
 
 
 def test_inotify_daemonset_depends_on_the_created_gateway_namespace():
@@ -174,7 +177,7 @@ def test_inotify_daemonset_checks_cover_apply_and_rollout_without_delete():
     )
 
 
-def test_inotify_daemonset_depends_on_the_lens_namespace_even_when_input_says_existing():
+def test_inotify_daemonset_does_not_depend_on_a_prepared_namespace():
     plan = _plan(
         gateway={
             "provider": "istio",
@@ -185,7 +188,7 @@ def test_inotify_daemonset_depends_on_the_lens_namespace_even_when_input_says_ex
     )
 
     inotify = _by_id(build_operations(plan))["inotify.daemonset"]
-    assert inotify.depends_on == ("gateway.namespace",)
+    assert inotify.depends_on == ()
 
 
 def test_inotify_daemonset_is_omitted_when_disabled():
@@ -1675,6 +1678,7 @@ def test_gateway_authz_is_a_manifest_operation_with_ssar_checks(monkeypatch):
             (
                 "gateway.namespace",
                 "gateway.crds",
+                "gateway.manifests",
                 "gateway.provider.0",
                 "gateway.provider.1",
                 "gateway.provider.2",
@@ -1684,13 +1688,13 @@ def test_gateway_authz_is_a_manifest_operation_with_ssar_checks(monkeypatch):
             "agentgateway",
             "agentgateway.dev",
             ("agentgatewaypolicies",),
-            ("gateway.namespace", "gateway.crds", "gateway.provider.0", "gateway.provider.1"),
+            ("gateway.namespace", "gateway.crds", "gateway.manifests", "gateway.provider.0", "gateway.provider.1"),
         ),
         (
             "istio",
             "networking.istio.io",
             ("envoyfilters", "destinationrules"),
-            ("gateway.namespace", "gateway.crds", "gateway.provider.0"),
+            ("gateway.namespace", "gateway.crds", "gateway.manifests", "gateway.provider.0"),
         ),
     ]
     for provider, extra_group, extra_resources, expected_deps in provider_expectations:
@@ -1713,7 +1717,7 @@ def test_gateway_authz_is_a_manifest_operation_with_ssar_checks(monkeypatch):
                 gateway_name="lens-gateway",
                 authz_host="lens.example.test",
                 authz_port=8084,
-                authz_cluster_id=CLUSTER_ID,
+                authz_gateway_uid="__LENS_GATEWAY_UID__",
                 authz_tls_insecure=False,
             )
         )

@@ -194,8 +194,10 @@ class InspectLensNamespaceResponse(StrictModel):
     lens_namespace: str = Field(alias="lensNamespace")
     exists: bool = False
     gateway: dict[str, Any] | None = None
+    gateway_candidates: list[dict[str, Any]] = Field(default_factory=list, alias="gatewayCandidates")
     accelerators: list[dict[str, Any]] = Field(default_factory=list)
     monitoring: dict[str, Any] | None = None
+    monitoring_candidates: list[dict[str, Any]] = Field(default_factory=list, alias="monitoringCandidates")
     hf_secret: dict[str, Any] | None = Field(default=None, alias="hfSecret")
     storage: dict[str, Any] | None = None
     storage_candidates: list[dict[str, Any]] = Field(default_factory=list, alias="storageCandidates")

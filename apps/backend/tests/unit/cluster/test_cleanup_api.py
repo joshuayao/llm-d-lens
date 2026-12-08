@@ -215,7 +215,7 @@ def test_cleanup_allows_the_owner_and_rejects_other_principals(monkeypatch):
     assert denied.status_code == 403, denied.text
 
 
-def test_delete_returns_409_and_retains_the_record_when_cleanup_cannot_list(monkeypatch):
+def test_delete_keeps_an_uninspectable_namespace_and_still_removes_the_record(monkeypatch):
     cluster = _cluster(draft=False)
     registry.update_cluster(
         cluster.id,
@@ -241,12 +241,9 @@ def test_delete_returns_409_and_retains_the_record_when_cleanup_cannot_list(monk
     with TestClient(app) as client:
         response = client.delete(f"/api/cluster/clusters/{cluster.id}?deleteLensNamespace=true")
 
-    assert response.status_code == 409, response.text
-    body = response.json()
-    assert body["code"] == "cleanup_permission_denied"
-    assert body["namespace"] == "team-tokens"
+    assert response.status_code == 204, response.text
     assert "team-tokens" not in deleted_namespaces
-    assert registry.get_cluster(cluster.id) is not None
+    assert registry.get_cluster(cluster.id) is None
 
 
 def test_cleanup_route_is_registered_for_delete_permission():

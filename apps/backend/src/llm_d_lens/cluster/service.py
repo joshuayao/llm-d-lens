@@ -4495,9 +4495,27 @@ def _namespace_created_by_lens(cluster_id: str, namespace: str) -> bool | None:
         logger.debug("Could not read namespace ownership for %s", cluster_id, exc_info=True)
         return None
     entry = namespace_ownership(stored, namespace)
-    if entry is None or not isinstance(entry.get("createdByLens"), bool):
-        return None
-    return bool(entry["createdByLens"])
+    if entry is not None and isinstance(entry.get("createdByLens"), bool):
+        return bool(entry["createdByLens"])
+    # Legacy records predate ownership recording. A plan that told Lens to
+    # create the namespace is the best available proof; an explicit
+    # ``namespaceMode: existing`` means the operator supplied it and Lens must
+    # never delete it. Without a plan, only the deterministic Lens-generated
+    # name is assumed Lens-created.
+    plan, _plan_hash = _safe_load_plan(cluster_id)
+    if plan is not None and getattr(plan, "gateway", None) is not None and plan.gateway.namespace == namespace:
+        return plan.gateway.namespace_mode != "existing"
+    raw_plan = _safe_load_raw_plan(cluster_id)
+    if isinstance(raw_plan, Mapping):
+        gateway_raw = raw_plan.get("gateway")
+        if isinstance(gateway_raw, Mapping) and str(gateway_raw.get("namespace") or "") == namespace:
+            mode = str(gateway_raw.get("namespaceMode") or gateway_raw.get("namespace_mode") or "create")
+            return mode != "existing"
+    from llm_d_lens.cluster.plan import default_lens_namespace  # noqa: PLC0415
+
+    if namespace == default_lens_namespace(cluster_id):
+        return True
+    return None
 
 
 def _namespace_ownership_warning(cluster: registry.Cluster, inventory: _CleanupInventory) -> dict[str, str] | None:
@@ -4517,8 +4535,8 @@ def _namespace_ownership_warning(cluster: registry.Cluster, inventory: _CleanupI
         return {
             "code": "lens_namespace_preexisting",
             "message": (
-                f"The Lens namespace {lens_namespace} was not proven to be created by Lens; it will be deleted "
-                "because deleteLensNamespace was selected."
+                f"The Lens namespace {lens_namespace} was not proven to be created by Lens; the Lens-owned "
+                "resources inside it are removed, but the namespace itself is kept."
             ),
         }
     return None
@@ -5093,11 +5111,10 @@ def _build_cleanup_inventory(cluster: registry.Cluster) -> _CleanupInventory:
     )
     ipp_installed = _cleanup_component_state(locations, "ipp") == COMPONENT_STATE_INSTALLED
     if gateway_is_lens_namespace:
-        # The explicit deleteLensNamespace option owns the lens namespace. It
-        # may have pre-existed (namespaceMode=existing), so the preview warns
-        # about that; component cleanup below never deletes it anonymously.
-        # Uninstall Lens-managed Helm releases first (even reused ones) so the
-        # chart's cluster-scoped RBAC is removed instead of orphaned.
+        # Only a namespace Lens provably created may be deleted. An
+        # administrator-prepared namespace reused as the Lens namespace is
+        # never removed, even when deleteLensNamespace is selected; only the
+        # Lens-owned resources inside it are cleaned up.
         gateway_ops = [
             *_lens_namespace_release_cleanup_ops(
                 namespace=gateway_namespace,
@@ -5110,15 +5127,18 @@ def _build_cleanup_inventory(cluster: registry.Cluster) -> _CleanupInventory:
                 gateway_installed=gateway_installed,
                 exporter_specs=exporter_specs,
             ),
-            CleanupOperation(
-                id="gateway.namespace",
-                title=f"Delete Gateway namespace {gateway_namespace}",
-                kind="namespace",
-                name=gateway_namespace,
-                namespace=None,
-                required=True,
-            ),
         ]
+        if _namespace_created_by_lens(cluster.id, gateway_namespace) is True:
+            gateway_ops.append(
+                CleanupOperation(
+                    id="gateway.namespace",
+                    title=f"Delete Lens-created Gateway namespace {gateway_namespace}",
+                    kind="namespace",
+                    name=gateway_namespace,
+                    namespace=None,
+                    required=True,
+                )
+            )
     elif gateway_installed:
         gateway_ops = _shared_gateway_cleanup_ops(
             gateway_namespace=gateway_namespace,
@@ -6742,7 +6762,12 @@ async def _namespace_is_lens_owned_or_unused(
     runner: CommandRunner | None = None,
     kubeconfig_path: str | Path | None = None,
 ) -> bool:
-    """Whether deleting ``namespace`` along with the cluster is safe."""
+    """Whether ``namespace`` is provably Lens-created and may be deleted.
+
+    An administrator-prepared namespace reused as the Lens/HF namespace is
+    never deleted, even when it is empty; only the Lens-created ownership label
+    (plus a matching or absent cluster id) proves it is safe to remove.
+    """
     from llm_d_lens.deploy.namespace_pool import is_pool_namespace  # noqa: PLC0415
 
     if is_pool_namespace(namespace) or namespace in _non_deletable_namespaces_for_cluster(cluster_id):
@@ -6768,21 +6793,12 @@ async def _namespace_is_lens_owned_or_unused(
             labels = (json.loads(described.stdout or "{}").get("metadata") or {}).get("labels") or {}
             if all(labels.get(key) == value for key, value in _LENS_NAMESPACE_LABELS.items()):
                 return labels.get(_CLUSTER_ID_LABEL) in (None, cluster_id)
+            return False
     except CleanupPermissionDenied:
         raise
-    except Exception:  # noqa: BLE001, S110 - fall through to the content probe
-        pass
-    try:
-        return await _namespace_is_unused(
-            namespace,
-            cluster_id=cluster_id,
-            runner=runner,
-            kubeconfig_path=kubeconfig_path,
-        )
-    except CleanupPermissionDenied:
-        raise
-    except Exception:  # noqa: BLE001 - best-effort content probe
+    except Exception:  # noqa: BLE001 - unreadable ownership is never proof
         return False
+    return False
 
 
 async def _delete_storage_volumes(
@@ -7384,7 +7400,23 @@ async def _write_hf_token_secret(
     """
     runner = scoped_runner(cluster.id)
     existing_ns = await runner.run(["kubectl", "get", "namespace", namespace, "-o", "name"], timeout=15)
-    if existing_ns.returncode != 0:
+    namespace_exists: bool | None = existing_ns.returncode == 0
+    if namespace_exists is False:
+        # The edit identity usually cannot read Namespace objects. A namespaced
+        # lookup still proves the namespace exists without cluster-wide RBAC.
+        probe = await runner.run(
+            ["kubectl", "get", "serviceaccount", "default", "-n", namespace, "-o", "name"], timeout=15
+        )
+        if probe.returncode == 0:
+            namespace_exists = True
+        elif _is_not_found_output(probe):
+            namespace_exists = False
+        else:
+            # Existence cannot be disproven: never apply a Namespace over what
+            # may be an administrator-owned one. The Secret write below fails
+            # with the API server's own error if the namespace is missing.
+            namespace_exists = None
+    if namespace_exists is False:
         # Created here, so mark it as ours: deleting the cluster may then remove
         # the namespace as well instead of leaving an empty one behind. An
         # operator-supplied namespace that already exists is left untouched --

@@ -496,6 +496,33 @@ async def test_delete_entries_for_volume_deletes_files_and_waits_for_completion(
 
 
 @pytest.mark.asyncio
+async def test_delete_entries_never_removes_files_on_an_administrator_adopted_volume(monkeypatch, service):
+    volume = _volume(adoptedForeign=True)
+    from llm_d_lens.model_cache.contracts import ModelCacheEntry
+
+    entry = ModelCacheEntry(
+        clusterId="cluster-1",
+        storageVolumeId=volume.id,
+        source=ModelSource(kind=ModelSourceKind.HUGGINGFACE, huggingface=HuggingFaceSource(repoId="org/model")),
+        cachePath="models--org--model",
+        status=ModelCacheEntryStatus.READY,
+        nodeProgress=[NodeDownloadStatus(node="node-1", status="ready")],
+        origin=ModelCacheOrigin.DOWNLOADED,
+    )
+    service._store.create(entry)
+
+    async def fail_start_delete(*_args, **_kwargs):
+        raise AssertionError("administrator-adopted storage must never start a file-deleting Job")
+
+    monkeypatch.setattr(jobs_module, "start_delete", fail_start_delete)
+
+    assert service.file_cleanup_targets(volume) == {}
+    await service.delete_entries_for_volume(volume.id, keep_files=False)
+
+    assert service._store.get(entry.id) is None
+
+
+@pytest.mark.asyncio
 async def test_import_existing_models_creates_ready_entries_for_discovered_repos(monkeypatch, service):
     volume = _volume(kind=StorageVolumeKind.NFS, localDisk=None)
     monkeypatch.setattr(service_module, "_volume_and_cluster_are_live", lambda _volume: True)

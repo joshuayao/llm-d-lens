@@ -12,7 +12,7 @@ import httpx
 import pytest
 
 from llm_d_lens.cluster import registry, service
-from llm_d_lens.cluster.errors import CleanupPermissionDenied, ClusterOverviewError
+from llm_d_lens.cluster.errors import ClusterOverviewError
 from llm_d_lens.cluster.service import _active_gpu_allocations
 from llm_d_lens.cluster.settings import ClusterSettings
 from llm_d_lens.infrastructure.process import CommandResult
@@ -96,6 +96,31 @@ def test_gateway_namespace_is_stable_unique_and_visible_on_cluster_records():
     assert len(registry.gateway_namespace_for(first.id, "x" * 63)) == 63
     with pytest.raises(ValueError, match="cluster id"):
         registry.gateway_namespace_for("")
+
+
+def test_gateway_uid_index_excludes_drafts_and_releases_on_delete():
+    from llm_d_lens.cluster.errors import ClusterOverviewError
+
+    draft = registry.create_cluster("uid-index-draft", "", "apiVersion: v1\nkind: Config", draft=True)
+    registry.record_gateway_uid(draft.id, "shared-gateway-uid")
+    registry.invalidate_gateway_uid_index()
+
+    # A scratch wizard never owns the live Gateway or blocks a real record.
+    assert registry.gateway_uid_for_cluster(draft.id) == "shared-gateway-uid"
+    assert registry.cluster_ids_for_gateway_uid("shared-gateway-uid") == ()
+
+    real = registry.create_cluster("uid-index-real", "", "apiVersion: v1\nkind: Config", draft=False)
+    registry.record_gateway_uid(real.id, "shared-gateway-uid")
+    assert registry.cluster_ids_for_gateway_uid("shared-gateway-uid") == (real.id,)
+
+    other = registry.create_cluster("uid-index-other", "", "apiVersion: v1\nkind: Config", draft=False)
+    with pytest.raises(ClusterOverviewError) as conflict:
+        registry.record_gateway_uid(other.id, "shared-gateway-uid")
+    assert conflict.value.code == "gateway_uid_already_owned"
+
+    registry.delete_cluster(real.id)
+    registry.invalidate_gateway_uid_index()
+    assert registry.cluster_ids_for_gateway_uid("shared-gateway-uid") == ()
 
 
 @pytest.mark.asyncio
@@ -492,9 +517,9 @@ def _stub_delete_cluster_dependencies(monkeypatch, cluster, deleted_namespaces, 
 
 
 @pytest.mark.asyncio
-async def test_delete_cluster_drops_a_namespace_left_holding_only_the_hf_token_secret(monkeypatch):
-    """Once the Secret is gone the namespace holds nothing but objects every
-    namespace gets for free, so keeping it serves no purpose."""
+async def test_delete_cluster_keeps_an_unlabelled_namespace_after_the_hf_token_secret(monkeypatch):
+    """An administrator-prepared namespace is never deleted, even when the
+    removed Secret was its only visible content."""
     deleted_namespaces: list[str] = []
     deleted_secrets: list[tuple[str, str]] = []
     _stub_delete_cluster_dependencies(monkeypatch, _cluster_with_external_secret(), deleted_namespaces, deleted_secrets)
@@ -503,10 +528,40 @@ async def test_delete_cluster_drops_a_namespace_left_holding_only_the_hf_token_s
     await service.delete_cluster("cluster-1", delete_lens_namespace=True)
 
     assert deleted_secrets == [("team-tokens", "hf-token-1")]
-    assert deleted_namespaces == [
-        registry.gateway_namespace_for("cluster-1"),
-        "team-tokens",
-    ]
+    assert deleted_namespaces == [registry.gateway_namespace_for("cluster-1")]
+
+
+@pytest.mark.asyncio
+async def test_write_hf_token_secret_never_applies_a_namespace_it_cannot_disprove(monkeypatch):
+    applied: list[str] = []
+
+    class _Runner:
+        async def run(self, argv, *, input=None, timeout=None):  # noqa: A002
+            cmd = [str(item) for item in argv]
+            if cmd[:3] == ["kubectl", "get", "namespace"]:
+                return CommandResult(tuple(cmd), 1, "", "Error from server (Forbidden): forbidden")
+            if cmd[:3] == ["kubectl", "get", "serviceaccount"] and cmd[3] == "default":
+                return CommandResult(tuple(cmd), 0, '{"metadata":{"name":"default"}}', "")
+            if cmd[:2] == ["kubectl", "apply"]:
+                applied.append(input or "")
+            return CommandResult(tuple(cmd), 0, "", "")
+
+    cluster = registry.Cluster(id="cluster-1", name="c1", description="", created_at="")
+    monkeypatch.setattr(service, "scoped_runner", lambda _cid: _Runner())
+    monkeypatch.setattr(registry, "update_cluster", lambda *_a, **_k: None)
+
+    await service._write_hf_token_secret(
+        cluster,
+        "admin-prepared",
+        "hf-token",
+        "secret-value",
+        verb="apply",
+        failure_code="hf_secret_failed",
+    )
+
+    assert applied
+    assert not any('"kind": "Namespace"' in payload for payload in applied)
+    assert any('"kind": "Secret"' in payload for payload in applied)
 
 
 @pytest.mark.asyncio
@@ -534,12 +589,8 @@ async def test_delete_cluster_drops_a_namespace_lens_created_for_the_secret(monk
 
 
 @pytest.mark.asyncio
-async def test_delete_cluster_fails_closed_when_namespace_contents_cannot_be_listed(monkeypatch):
-    """An uncertain answer must never authorise deleting a namespace.
-
-    The record is retained and the caller gets ``cleanup_permission_denied``,
-    so an Orchestration administrator can retry with a temporary admin kubeconfig.
-    """
+async def test_delete_cluster_keeps_an_uninspectable_namespace_without_blocking_the_record(monkeypatch):
+    """An unreadable namespace is kept with a notice; record deletion proceeds."""
     deleted_namespaces: list[str] = []
     deleted_secrets: list[tuple[str, str]] = []
     _stub_delete_cluster_dependencies(monkeypatch, _cluster_with_external_secret(), deleted_namespaces, deleted_secrets)
@@ -549,11 +600,8 @@ async def test_delete_cluster_fails_closed_when_namespace_contents_cannot_be_lis
         _namespace_inspection_runner(labels={}, items=_INJECTED_ONLY_ITEMS, api_resources_rc=1),
     )
 
-    with pytest.raises(CleanupPermissionDenied) as error:
-        await service.delete_cluster("cluster-1", delete_lens_namespace=True)
+    await service.delete_cluster("cluster-1", delete_lens_namespace=True)
 
-    assert error.value.code == "cleanup_permission_denied"
-    assert error.value.status_code == 409
     assert deleted_namespaces == [registry.gateway_namespace_for("cluster-1")]
 
 
@@ -1694,7 +1742,7 @@ async def test_monitoring_component_evaluates_expected_dashboards(monkeypatch):
         captured["cluster_id"] = cluster_id
         return ["dashboard-a", "dashboard-b"]
 
-    async def fake_discover(namespace, runner, *, expected_dashboards=None):
+    async def fake_discover(namespace, runner, *, expected_dashboards=None, **_kwargs):
         captured["namespace"] = namespace
         captured["expected_dashboards"] = expected_dashboards
         return SimpleNamespace(
@@ -2289,6 +2337,7 @@ async def test_delete_cluster_protects_existing_secret_shared_gateway_rotated_se
     monkeypatch.setattr(registry, "require_cluster", lambda _: cluster)
     monkeypatch.setattr(registry, "cluster_kubeconfig_namespace", lambda _: "lens-edit")
     monkeypatch.setattr(service, "_safe_load_plan", lambda _: (plan, "a" * 64))
+    monkeypatch.setattr(service, "_namespace_created_by_lens", lambda _cid, _ns: True)
     monkeypatch.setattr(service, "_has_available_deployments", lambda _: False)
     monkeypatch.setattr(service, "_has_storage_volumes", lambda _: False)
     monkeypatch.setattr(service.sessions, "close_session_for_server", Mock())
@@ -2634,6 +2683,7 @@ async def test_cleanup_cluster_post_omits_shared_ns_and_writes_marker_with_expli
     monkeypatch.setattr(registry, "require_cluster", lambda _: cluster)
     monkeypatch.setattr(registry, "cluster_kubeconfig_namespace", lambda _: "lens-edit")
     monkeypatch.setattr(service, "_safe_load_plan", lambda _: (plan, "d" * 64))
+    monkeypatch.setattr(service, "_namespace_created_by_lens", lambda _cid, _ns: True)
     monkeypatch.setattr(service, "_has_available_deployments", lambda _: False)
     monkeypatch.setattr(service, "_has_storage_volumes", lambda _: False)
 
@@ -2685,6 +2735,7 @@ async def test_cleanup_cluster_post_partial_hf_failure_writes_partial_marker(mon
     monkeypatch.setattr(registry, "require_cluster", lambda _: cluster)
     monkeypatch.setattr(registry, "cluster_kubeconfig_namespace", lambda _: "lens-edit")
     monkeypatch.setattr(service, "_safe_load_plan", lambda _: (plan, "e" * 64))
+    monkeypatch.setattr(service, "_namespace_created_by_lens", lambda _cid, _ns: True)
 
     recorded: list[tuple[list[str], str | None]] = []
 
@@ -2734,6 +2785,7 @@ async def test_delete_cluster_hf_mid_loop_failure_includes_remaining_ops_in_502_
     monkeypatch.setattr(registry, "require_cluster", lambda _: cluster)
     monkeypatch.setattr(registry, "cluster_kubeconfig_namespace", lambda _: "lens-edit")
     monkeypatch.setattr(service, "_safe_load_plan", lambda _: (plan, "f" * 64))
+    monkeypatch.setattr(service, "_namespace_created_by_lens", lambda _cid, _ns: True)
     monkeypatch.setattr(service, "_has_available_deployments", lambda _: False)
     monkeypatch.setattr(service, "_has_storage_volumes", lambda _: False)
 
@@ -3467,6 +3519,7 @@ async def test_deletion_preview_lists_kept_deployments_and_risk_warnings(monkeyp
     )
 
     monkeypatch.setattr(service, "_crd_not_deleted_entries", lambda *_a, **_k: [])
+    monkeypatch.setattr(service, "_namespace_created_by_lens", lambda _cid, _ns: None)
 
     preview = await service.deletion_preview(
         cluster,
@@ -7370,7 +7423,7 @@ async def test_lens_namespace_deletion_uninstalls_reused_releases_and_hashed_rba
     monkeypatch.setattr(service, "_safe_load_raw_plan", lambda _cid: None)
     monkeypatch.setattr(service, "_safe_kubeconfig_namespace", lambda _cid: "lens-edit")
     monkeypatch.setattr(service, "_kubeconfig_api_server", lambda _cid: None)
-    monkeypatch.setattr(service, "_namespace_created_by_lens", lambda _cid, _ns: None)
+    monkeypatch.setattr(service, "_namespace_created_by_lens", lambda _cid, _ns: True)
     monkeypatch.setattr(
         service,
         "_cleanup_component_locations",
@@ -7414,6 +7467,37 @@ async def test_lens_namespace_deletion_uninstalls_reused_releases_and_hashed_rba
         "handoff.marker",
         "handoff.model_service",
     } <= preview_ids
+
+
+def test_gateway_namespace_is_never_deleted_without_ownership_proof(monkeypatch):
+    from llm_d_lens.cluster.plan import plan_hash
+
+    cluster = registry.Cluster(
+        id="1234abcd",
+        name="prepared",
+        description="",
+        created_at="",
+        lens_namespace="admin-prepared",
+    )
+    plan = _make_plan(cluster_id=cluster.id, gateway_ns="admin-prepared", gateway_ns_mode="existing")
+    plan = plan.model_copy(
+        update={
+            "lens_namespace": "admin-prepared",
+            "gateway": plan.gateway.model_copy(update={"namespace": "admin-prepared"}),
+        }
+    )
+    monkeypatch.setattr(service, "_safe_load_plan", lambda _cid: (plan, plan_hash(plan)))
+    monkeypatch.setattr(service, "_safe_load_raw_plan", lambda _cid: None)
+    monkeypatch.setattr(service, "_safe_kubeconfig_namespace", lambda _cid: "lens-edit")
+    monkeypatch.setattr(service, "_cleanup_component_locations", lambda _cid: {})
+    monkeypatch.setattr(service, "_namespace_created_by_lens", lambda _cid, _ns: None)
+
+    unproven = {op.id for op in service._build_cleanup_inventory(cluster).gateway_ops}
+    assert "gateway.namespace" not in unproven
+
+    monkeypatch.setattr(service, "_namespace_created_by_lens", lambda _cid, _ns: True)
+    proven = {op.id for op in service._build_cleanup_inventory(cluster).gateway_ops}
+    assert "gateway.namespace" in proven
 
 
 @pytest.mark.asyncio
@@ -7481,7 +7565,7 @@ async def test_handoff_marker_permission_denial_does_not_block_cleanup(monkeypat
     monkeypatch.setattr(service, "_safe_load_plan", lambda _cid: (plan, plan_hash(plan)))
     monkeypatch.setattr(service, "_safe_kubeconfig_namespace", lambda _cid: "lens-edit")
     monkeypatch.setattr(service, "_has_storage_volumes", lambda _cid: False)
-    monkeypatch.setattr(service, "_namespace_created_by_lens", lambda _cid, _ns: False)
+    monkeypatch.setattr(service, "_namespace_created_by_lens", lambda _cid, _ns: True)
     monkeypatch.setattr(
         service,
         "_cleanup_component_locations",

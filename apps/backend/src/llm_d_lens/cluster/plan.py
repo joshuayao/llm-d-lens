@@ -159,8 +159,14 @@ class PlanValidationError(ValueError):
 class GatewayPlan(StrictModel):
     provider: str = ""
     namespace: str = ""
-    namespace_mode: Literal["create", "existing"] = Field(default="existing", alias="namespaceMode")
+    #: ``None`` keeps the legacy default of creating the Lens namespace; an
+    #: explicit ``existing`` (sent by the reuse wizard) must be preserved so
+    #: Lens never applies a Namespace over an administrator-owned one.
+    namespace_mode: Literal["create", "existing"] | None = Field(default=None, alias="namespaceMode")
     name: str = ""
+    #: The live GatewayClass name when an inspected Gateway uses an
+    #: administrator-provided class with the same provider controller.
+    gateway_class_name: str | None = Field(default=None, alias="gatewayClassName")
     public_url: str | None = Field(default=None, alias="publicUrl")
     port: int | None = None
     authz_host: str | None = Field(default=None, alias="authzHost")
@@ -210,6 +216,9 @@ class AdoptExistingStoragePlan(StrictModel):
 
     pvc_name: str = Field(default="", alias="pvcName")
     pv_name: str | None = Field(default=None, alias="pvName")
+    #: Preferred human name for the adopted volume; the wizard sends it so an
+    #: adopted pair is not named after the ``storage-<kind>`` placeholder.
+    storage_name: str | None = Field(default=None, alias="storageName")
     capacity: str | None = None
     access_mode: str | None = Field(default=None, alias="accessMode")
     #: The retained object's ``prism.ai/storage-volume-id`` label value, kept as
@@ -231,7 +240,7 @@ class StoragePlan(StrictModel):
     kind: Literal["local-disk", "nfs", "dynamic-pvc", "none"] = "none"
     volume_id: str | None = Field(default=None, alias="volumeId")
     namespace: str | None = None
-    namespace_mode: Literal["create", "existing"] = Field(default="existing", alias="namespaceMode")
+    namespace_mode: Literal["create", "existing"] | None = Field(default=None, alias="namespaceMode")
     capacity: str | None = None
     storage_class: str | None = Field(default=None, alias="storageClass")
     access_mode: str | None = Field(default=None, alias="accessMode")
@@ -496,8 +505,9 @@ def _normalize_gateway(gateway: GatewayPlan, *, lens_namespace: str) -> GatewayP
         update={
             "provider": provider,
             "namespace": namespace,
-            "namespace_mode": "create" if lens_namespace else gateway.namespace_mode,
+            "namespace_mode": gateway.namespace_mode or "create",
             "name": name,
+            "gateway_class_name": _optional(gateway.gateway_class_name),
             "public_url": _optional(gateway.public_url),
             "authz_host": _optional(gateway.authz_host),
             "service_type": _optional(gateway.service_type),
@@ -674,6 +684,7 @@ def _normalize_storage(storage: StoragePlan, *, cluster_id: str, lens_namespace:
     namespace_mode = storage.namespace_mode
     if storage.kind == "dynamic-pvc":
         namespace = lens_namespace
+        namespace_mode = storage.namespace_mode or "existing"
         storage_class = _required_exact(storage.storage_class, "storage.storageClass")
         if storage.host_path or storage.nfs_server or storage.nfs_path:
             raise PlanValidationError("dynamic-pvc storage does not accept hostPath, nfsServer or nfsPath")

@@ -574,6 +574,106 @@ def _inspect(monkeypatch, cluster, runner, record, namespace: str):
     return response.json()
 
 
+def test_inspect_does_not_record_a_gateway_uid_for_a_draft(monkeypatch):
+    namespace = "lens-inspect-draft"
+    cluster = _inspect_cluster("inspect-draft-gateway-uid")
+
+    class _Runner:
+        async def run(self, argv, *, input=None, timeout=None, **_kwargs):  # noqa: A002
+            argv = [str(item) for item in argv]
+            if argv[:3] == ["kubectl", "get", "namespace"]:
+                return CommandResult(tuple(argv), 0, json.dumps({"metadata": {"name": namespace}}), "")
+            if argv[:2] == ["kubectl", "get"] and argv[2] in {"gateways", "gateway"}:
+                return CommandResult(
+                    tuple(argv),
+                    0,
+                    json.dumps(
+                        {
+                            "items": [
+                                {
+                                    "metadata": {
+                                        "name": "lens-inference-gateway",
+                                        "namespace": namespace,
+                                        "uid": "gw-uid",
+                                    },
+                                    "spec": {"gatewayClassName": "istio"},
+                                    "status": {"conditions": [{"type": "Programmed", "status": "True"}]},
+                                }
+                            ]
+                        }
+                    ),
+                    "",
+                )
+            return CommandResult(tuple(argv), 1, "", "NotFound")
+
+    recorded: list[tuple[str, str]] = []
+
+    def reject(cluster_id, uid):
+        recorded.append((cluster_id, uid))
+        raise AssertionError("a draft must never record a Gateway UID")
+
+    async def fake_detect(_runner, _plan, **_kwargs):
+        return {}, {}
+
+    monkeypatch.setattr(component_detection, "detect_components_with_admin_record_and_record", fake_detect)
+    monkeypatch.setattr("llm_d_lens.infrastructure.kubernetes.scoped_runner", lambda _cid: _Runner())
+    monkeypatch.setattr(cluster_router, "local_host_addresses", lambda: [])
+    monkeypatch.setattr(registry, "record_gateway_uid", reject)
+
+    with TestClient(app) as client:
+        response = client.post(
+            f"/api/cluster/clusters/{cluster.id}/inspect-lens-namespace",
+            json={"lensNamespace": namespace},
+        )
+
+    assert response.status_code == 200, response.text
+    assert recorded == []
+
+
+def test_inspect_suggests_an_unlabelled_model_cache_pvc_by_default(monkeypatch):
+    namespace = "lens-admin-storage"
+    cluster = _inspect_cluster("inspect-unlabelled-storage")
+
+    def _pvc(name: str, access: str, capacity: str) -> dict:
+        return {
+            "metadata": {"name": name, "namespace": namespace},
+            "spec": {"volumeName": f"{name}-pv", "accessModes": [access]},
+            "status": {"phase": "Bound", "capacity": {"storage": capacity}},
+        }
+
+    class _Runner:
+        async def run(self, argv, *, input=None, timeout=None, **_kwargs):  # noqa: A002
+            argv = [str(item) for item in argv]
+            if argv[:3] == ["kubectl", "get", "namespace"]:
+                return CommandResult(tuple(argv), 0, json.dumps({"metadata": {"name": namespace}}), "")
+            if argv[:3] == ["kubectl", "get", "persistentvolumeclaims"]:
+                return CommandResult(
+                    tuple(argv),
+                    0,
+                    json.dumps(
+                        {
+                            "items": [
+                                _pvc("small-rwo", "ReadWriteOnce", "10Gi"),
+                                _pvc("big-rwx", "ReadWriteMany", "100Gi"),
+                            ]
+                        }
+                    ),
+                    "",
+                )
+            if argv[:3] == ["kubectl", "get", "pv"]:
+                return CommandResult(tuple(argv), 1, "", "Forbidden")
+            return CommandResult(tuple(argv), 1, "", "NotFound")
+
+    body = _inspect(monkeypatch, cluster, _Runner(), {}, namespace)
+
+    adopt = body["suggestions"]["storage"]["adoptExisting"]
+    assert adopt["pvcName"] == "big-rwx"
+    assert adopt["storageName"] == "big-rwx"
+    assert adopt["accessMode"] == "ReadWriteMany"
+    assert body["storage"]["pvcName"] == "big-rwx"
+    assert {candidate["pvcName"] for candidate in body["storageCandidates"]} == {"small-rwo", "big-rwx"}
+
+
 def test_storage_source_resolves_from_the_admin_record_when_the_pv_is_unreadable(monkeypatch):
     namespace = "lens-system-record-source"
     cluster = _inspect_cluster("inspect-record-source")
@@ -698,6 +798,59 @@ def test_lens_namespace_operator_role_grants_model_service_route_writes():
 
     assert {"get", "list", "create", "update", "patch", "delete"} <= granted("gateway.networking.k8s.io", "httproutes")
     assert {"get", "list", "create", "update", "patch", "delete"} <= granted("", "configmaps")
+
+
+def test_lens_namespace_operator_checks_produce_unique_review_keys(monkeypatch):
+    from llm_d_lens.cluster import evaluator
+
+    monkeypatch.setattr(hostinfo, "current_serving_port", lambda: 8084)
+    plan = _plan(CLUSTER_C)
+    operations = build_operations(plan, cluster_id=CLUSTER_C)
+    checks = cluster_router._lens_namespace_operator_checks(operations, LENS_NAMESPACE, [], plan=plan)
+
+    keys = [evaluator._resource_key(check, LENS_NAMESPACE) for check in checks if check.scope == "namespace"]
+    assert keys
+    assert len(keys) == len(set(keys))
+
+
+@pytest.mark.asyncio
+async def test_allow_all_ssar_runner_does_not_add_lens_namespace_rbac(monkeypatch):
+    from llm_d_lens.cluster import evaluator
+
+    monkeypatch.setattr(hostinfo, "current_serving_port", lambda: 8084)
+    plan = _plan(CLUSTER_C)
+    operations = build_operations(plan, cluster_id=CLUSTER_C)
+    state = SimpleNamespace(plan=plan, plan_hash="h" * 64, plan_version=plan.plan_version)
+
+    class _AllowAllRunner:
+        async def run(self, argv, *, input=None, timeout=None, env=None, **_kwargs):  # noqa: A002
+            if list(argv[:3]) == ["kubectl", "create", "-o"]:
+                body = json.loads(input)
+                answers = [
+                    {
+                        "apiVersion": "authorization.k8s.io/v1",
+                        "kind": "SelfSubjectAccessReview",
+                        "spec": item["spec"],
+                        "status": {"allowed": True},
+                    }
+                    for item in body["items"]
+                ]
+                return CommandResult(
+                    tuple(argv), 0, json.dumps({"apiVersion": "v1", "kind": "List", "items": answers}), ""
+                )
+            return CommandResult(tuple(argv), 0, "{}", "")
+
+    monkeypatch.setattr("llm_d_lens.infrastructure.kubernetes.scoped_runner", lambda _cid: _AllowAllRunner())
+    monkeypatch.setattr(evaluator, "_validate_egress", lambda *_a, **_k: None)
+
+    updated = await cluster_router._reclassify_lens_namespace_rbac(
+        _report_without_admin(),
+        cluster=SimpleNamespace(id=CLUSTER_C),
+        state=state,
+        operations=operations,
+    )
+
+    assert not any(entry["id"] == cluster_router.LENS_NAMESPACE_RBAC_OPERATION_ID for entry in updated.admin_operations)
 
 
 @pytest.mark.asyncio
@@ -876,3 +1029,241 @@ def test_pool_deployment_api_namespace_pool_and_delete_keep_the_namespace(tmp_pa
         )
     )
     assert cleanup_flags == [True]
+
+
+# ---------------------------------------------------------------------------
+# (g) an administrator prepared the namespace with plain llm-d, no Lens record
+# ---------------------------------------------------------------------------
+
+
+class TestAdminPreparedPlainLlmDNamespace:
+    """An edit identity reuses an administrator-prepared namespace.
+
+    The namespace has no Lens labels, the Gateway uses a custom GatewayClass
+    (same Istio controller), CRDs are readable only through API discovery and
+    there is no administrator verification record. Lens must still complete
+    every flow without applying, patching or deleting an administrator object.
+    """
+
+    NAMESPACE = "llm-d-admin"
+
+    @classmethod
+    def _runner(cls):
+        class _Runner:
+            def __init__(self) -> None:
+                self.calls: list[tuple[list[str], str | None]] = []
+
+            @property
+            def mutations(self) -> list[list[str]]:
+                return [
+                    cmd
+                    for cmd, _input in self.calls
+                    if cmd[:2] in (["kubectl", "apply"], ["kubectl", "patch"])
+                    or (cmd[:1] == ["kubectl"] and "delete" in cmd[:4])
+                    or (cmd[:1] == ["helm"] and {"install", "upgrade", "uninstall"} & set(cmd))
+                ]
+
+            async def run(self, argv, *, input=None, timeout=None, **_kwargs):  # noqa: A002
+                cmd = [str(item) for item in argv]
+                self.calls.append((cmd, input))
+                if cmd[:3] == ["kubectl", "get", "namespace"] and cmd[3] == cls.NAMESPACE:
+                    return CommandResult(tuple(cmd), 0, json.dumps({"metadata": {"name": cls.NAMESPACE}}), "")
+                if cmd[:3] == ["kubectl", "get", "serviceaccount"] and cmd[3] == "default":
+                    return CommandResult(tuple(cmd), 0, json.dumps({"metadata": {"name": "default"}}), "")
+                if cmd[:2] == ["kubectl", "get"] and cmd[2] in {"gateways", "gateway"}:
+                    return CommandResult(
+                        tuple(cmd),
+                        0,
+                        json.dumps(
+                            {
+                                "items": [
+                                    {
+                                        "metadata": {"name": "admin-gw", "namespace": cls.NAMESPACE},
+                                        "spec": {"gatewayClassName": "admin-istio"},
+                                        "status": {
+                                            "conditions": [
+                                                {"type": "Accepted", "status": "True"},
+                                                {"type": "Programmed", "status": "True"},
+                                            ],
+                                            "addresses": [{"value": "admin.example.test"}],
+                                        },
+                                    }
+                                ]
+                            }
+                        ),
+                        "",
+                    )
+                if cmd[:4] == ["kubectl", "get", "gatewayclass", "admin-istio"]:
+                    return CommandResult(
+                        tuple(cmd),
+                        0,
+                        json.dumps({"spec": {"controllerName": "istio.io/gateway-controller"}}),
+                        "",
+                    )
+                if cmd[:3] == ["kubectl", "get", "customresourcedefinitions"]:
+                    return CommandResult(tuple(cmd), 1, "", "Error from server (Forbidden): forbidden")
+                if len(cmd) > 3 and cmd[:3] == ["kubectl", "get", "--raw"] and str(cmd[3]).startswith("/apis/"):
+                    served = {
+                        "/apis/gateway.networking.k8s.io/v1": ["gateways", "httproutes"],
+                        "/apis/inference.networking.k8s.io/v1": ["inferencepools"],
+                        "/apis/llm-d.ai/v1alpha2": ["inferencemodelrewrites"],
+                    }.get(str(cmd[3]), [])
+                    return CommandResult(
+                        tuple(cmd),
+                        0,
+                        json.dumps({"resources": [{"name": name} for name in served]}),
+                        "",
+                    )
+                if cmd[:4] == ["kubectl", "get", "--raw", "/apis"]:
+                    return CommandResult(
+                        tuple(cmd),
+                        0,
+                        json.dumps(
+                            {
+                                "groups": [
+                                    {"name": "gateway.networking.k8s.io"},
+                                    {"name": "networking.istio.io"},
+                                ]
+                            }
+                        ),
+                        "",
+                    )
+                if cmd[:2] == ["helm", "list"]:
+                    return CommandResult(tuple(cmd), 0, "[]", "")
+                if cmd[:3] == ["kubectl", "get", "secret"] and cmd[3] == "hf-token":
+                    return CommandResult(tuple(cmd), 0, json.dumps({"data": {"HF_TOKEN": "aGVsbG8="}}), "")
+                if cmd[:3] == ["kubectl", "get", "secrets"]:
+                    return CommandResult(tuple(cmd), 1, "", "Error from server (Forbidden): forbidden")
+                if cmd[:3] == ["kubectl", "get", "configmap"]:
+                    return CommandResult(tuple(cmd), 1, "", "NotFound")
+                return CommandResult(tuple(cmd), 0, json.dumps({"items": []}), "")
+
+        return _Runner()
+
+    @classmethod
+    def _admin_plan(cls, cluster_id: str):
+        return _plan(
+            cluster_id,
+            lensNamespace=cls.NAMESPACE,
+            gateway={
+                "provider": "istio",
+                "namespace": cls.NAMESPACE,
+                "namespaceMode": "existing",
+                "name": "admin-gw",
+            },
+            hfTokenSecret={
+                "tokenSource": "existing-secret:hf-token",
+                "secretName": "hf-token",
+                "secretNamespace": cls.NAMESPACE,
+                "secretNamespaceMode": "existing",
+            },
+            monitoring={"enabled": True, "mode": "existing", "namespace": cls.NAMESPACE},
+        )
+
+    @pytest.mark.asyncio
+    async def test_detection_reuses_the_custom_class_gateway_and_discovered_crds(self):
+        runner = self._runner()
+        plan = self._admin_plan(CLUSTER_C)
+
+        results = await component_detection.detect_components(runner, plan, cluster_id=CLUSTER_C)
+
+        assert results["gateway.manifests"].is_skipped
+        assert results["gateway.crds"].is_skipped
+        assert "API discovery" in (results["gateway.crds"].detail or "")
+        assert runner.mutations == []
+
+    @pytest.mark.asyncio
+    async def test_hf_secret_is_reused_without_a_token(self):
+        runner = self._runner()
+
+        secret = await cluster_router._inspect_hf_secret(runner, self.NAMESPACE, CLUSTER_C)
+
+        assert secret is not None
+        assert secret["name"] == "hf-token"
+        assert runner.mutations == []
+
+    def test_delete_lens_namespace_keeps_the_administrator_namespace(self, monkeypatch):
+        from llm_d_lens.cluster import service as cluster_service
+
+        cluster = SimpleNamespace(
+            id=CLUSTER_C,
+            lens_namespace=self.NAMESPACE,
+            gateway_provider="istio",
+            gateway_namespace=self.NAMESPACE,
+            gateway_name="admin-gw",
+            gateway_port=None,
+            gateway_authz_host=None,
+            hf_token_secret_namespace=None,
+            hf_token_secret_name=None,
+        )
+        plan = self._admin_plan(CLUSTER_C)
+        monkeypatch.setattr(cluster_service, "_safe_load_plan", lambda _cid: (plan, "h" * 64))
+        monkeypatch.setattr(cluster_service, "_safe_load_raw_plan", lambda _cid: None)
+        monkeypatch.setattr(cluster_service, "_safe_kubeconfig_namespace", lambda _cid: "lens-edit")
+        monkeypatch.setattr(cluster_service, "_cleanup_component_locations", lambda _cid: {})
+        monkeypatch.setattr(cluster_service, "_namespace_created_by_lens", lambda _cid, _ns: None)
+
+        inventory = cluster_service._build_cleanup_inventory(cluster)
+
+        assert "gateway.namespace" not in {op.id for op in inventory.gateway_ops}
+        assert "namespace" not in {op.kind for op in inventory.gateway_ops}
+
+    def test_inspect_synthetic_plan_keeps_an_unknown_provider_unset(self):
+        plan, suggestions = cluster_router._inspect_synthetic_plan(
+            cluster_id=CLUSTER_C,
+            namespace=self.NAMESPACE,
+            gateway={"provider": None, "name": "admin-gw", "gatewayClassName": "admin-istio"},
+            components={},
+            storage=None,
+            hf_secret=None,
+            handoff_namespace="lens-edit",
+            authz_present=False,
+            authz_host=None,
+            image_prepull=False,
+        )
+
+        assert suggestions["gateway"]["provider"] is None
+        assert suggestions["gateway"]["providerKnown"] is False
+        assert suggestions["gateway"]["gatewayClassName"] == "admin-istio"
+        assert plan.gateway.gateway_class_name == "admin-istio"
+        assert plan.gateway.namespace_mode == "existing"
+
+    @pytest.mark.asyncio
+    async def test_gateway_attach_with_a_recorded_uid_never_applies_a_gateway(self, monkeypatch):
+        _seed_model_service(CLUSTER_C)
+        monkeypatch.setattr(
+            GatewayOpsService,
+            "_live_gateway_uid",
+            AsyncMock(return_value="11111111-1111-1111-1111-111111111111"),
+        )
+        cluster = SimpleNamespace(
+            id=CLUSTER_C,
+            gateway_provider="istio",
+            gateway_namespace=self.NAMESPACE,
+            gateway_name="admin-gw",
+            gateway_port=None,
+            gateway_authz_host="10.0.0.9",
+            hf_token_secret_namespace="lens-edit",  # noqa: S106 - namespace fixture
+            gateway_public_url=None,
+        )
+        caps = ClusterGatewayCapabilities(
+            can_manage_gateway_config=False,
+            can_reconcile_routes=True,
+            access_mode="non_admin",
+            can_read_gateway_namespace=False,
+            can_port_forward_gateway=False,
+            permitted_member_namespaces=frozenset({"lens-deploy-01"}),
+        )
+
+        payload, _state, _names, _deletes = await GatewayOpsService()._build_remediation_plan(
+            CLUSTER_C,
+            cluster,
+            mode="gateway_repair",
+            marker_namespace="lens-edit",
+            caps=caps,
+        )
+
+        kinds = {op.kind for op in payload.pending_operations if op.action == "apply"}
+        assert "Gateway" not in kinds
+        assert "GatewayClass" not in kinds
+        assert "Namespace" not in kinds

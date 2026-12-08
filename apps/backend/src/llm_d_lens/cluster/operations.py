@@ -708,6 +708,7 @@ def _gateway_manifests_operation(plan: ProvisioningPlan, provider_ids: tuple[str
                 namespace=plan.gateway.namespace,
                 gateway_name=plan.gateway.name,
                 provider=plan.gateway.provider,
+                gateway_class=plan.gateway.gateway_class_name,
                 service_type=service_type,
                 service_port=plan.gateway.port,
                 tolerations=BASELINE_CONTROL_PLANE_TOLERATIONS if service_type else None,
@@ -845,6 +846,7 @@ def _gateway_authz_operation(
         authz_host=host,
         authz_port=port,
         authz_cluster_id=cluster_id,
+        authz_gateway_uid="__LENS_GATEWAY_UID__",
         authz_tls_insecure=tls_insecure,
     )
     if not documents:
@@ -854,6 +856,7 @@ def _gateway_authz_operation(
         dependencies.append("gateway.namespace")
     if plan.gateway.provider != "gke":
         dependencies.append("gateway.crds")
+    dependencies.append("gateway.manifests")
     dependencies.extend(provider_ids)
     return Operation(
         id="gateway.authz",

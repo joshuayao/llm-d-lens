@@ -2654,14 +2654,19 @@ async def test_missing_namespace_with_sdk_not_found_is_absent_so_lens_creates_it
     assert "gateway.namespace" in filtered
 
 
-def _gateway_object(*, gateway_class: str = "istio", accepted: bool = True, programmed: bool = True):
+def _gateway_object(
+    *, gateway_class: str = "istio", accepted: bool = True, programmed: bool = True, owned: bool = True
+):
     conditions = []
     if accepted:
         conditions.append({"type": "Accepted", "status": "True"})
     if programmed:
         conditions.append({"type": "Programmed", "status": "True"})
+    metadata = {"name": "lens-gateway", "namespace": "lens-system-abc12345"}
+    if owned:
+        metadata["labels"] = {"app.kubernetes.io/part-of": "lens-inference-gateway"}
     return {
-        "metadata": {"name": "lens-gateway", "namespace": "lens-system-abc12345"},
+        "metadata": metadata,
         "spec": {"gatewayClassName": gateway_class},
         "status": {"conditions": conditions},
     }
@@ -2703,6 +2708,219 @@ async def test_gateway_detection_requires_expected_class_accepted_and_programmed
     result = await detection.detect_component(detection._Inventory(runner=_Runner()), spec)
 
     assert result.state == expected
+
+
+@pytest.mark.asyncio
+async def test_gateway_detection_never_rewrites_an_administrator_owned_gateway():
+    class _Runner:
+        async def run(self, argv, *, timeout=30, input=None):  # noqa: A002
+            return CommandResult(
+                tuple(argv),
+                0,
+                json.dumps(
+                    {"items": [_gateway_object(gateway_class="custom", accepted=False, programmed=False, owned=False)]}
+                ),
+                "",
+            )
+
+    spec = detection.DetectionSpec(
+        key="gateway.manifests",
+        title="Shared inference Gateway",
+        namespace="lens-system-abc12345",
+        kind="gateway",
+        object_name="lens-gateway",
+        preferred_name="istio",
+        managed_namespace=True,
+    )
+    result = await detection.detect_component(detection._Inventory(runner=_Runner()), spec)
+
+    assert result.state == detection.COMPONENT_STATE_SKIPPED
+    assert "not created by Lens" in (result.detail or "")
+
+
+@pytest.mark.asyncio
+async def test_gateway_detection_accepts_a_custom_class_with_the_same_controller():
+    class _Runner:
+        async def run(self, argv, *, timeout=30, input=None):  # noqa: A002
+            argv = list(argv)
+            if argv[:3] == ["kubectl", "get", "gatewayclasses"]:
+                return CommandResult(
+                    tuple(argv),
+                    0,
+                    json.dumps(
+                        {
+                            "items": [
+                                {
+                                    "metadata": {"name": "admin-istio"},
+                                    "spec": {"controllerName": "istio.io/gateway-controller"},
+                                }
+                            ]
+                        }
+                    ),
+                    "",
+                )
+            if argv[:2] == ["kubectl", "get"] and argv[2] in {
+                "gateways",
+                "gateway",
+                "gateways.gateway.networking.k8s.io",
+            }:
+                return CommandResult(
+                    tuple(argv),
+                    0,
+                    json.dumps({"items": [_gateway_object(gateway_class="admin-istio", owned=True)]}),
+                    "",
+                )
+            return CommandResult(tuple(argv), 0, json.dumps({"items": []}), "")
+
+    spec = detection.DetectionSpec(
+        key="gateway.manifests",
+        title="Shared inference Gateway",
+        namespace="lens-system-abc12345",
+        kind="gateway",
+        object_name="lens-gateway",
+        preferred_name="istio",
+        controller_name="istio.io/gateway-controller",
+        managed_namespace=True,
+    )
+    result = await detection.detect_component(detection._Inventory(runner=_Runner()), spec)
+
+    assert result.state == detection.COMPONENT_STATE_SKIPPED
+
+
+@pytest.mark.asyncio
+async def test_foreign_gateway_with_a_different_proven_controller_is_flagged_not_skipped():
+    class _Runner:
+        async def run(self, argv, *, timeout=30, input=None):  # noqa: A002
+            argv = list(argv)
+            if argv[:3] == ["kubectl", "get", "gatewayclasses"]:
+                return CommandResult(
+                    tuple(argv),
+                    0,
+                    json.dumps(
+                        {
+                            "items": [
+                                {
+                                    "metadata": {"name": "admin-gwclass"},
+                                    "spec": {"controllerName": "other.example/controller"},
+                                }
+                            ]
+                        }
+                    ),
+                    "",
+                )
+            if argv[:2] == ["kubectl", "get"] and argv[2] in {"gateways", "gateway"}:
+                return CommandResult(
+                    tuple(argv),
+                    0,
+                    json.dumps({"items": [_gateway_object(gateway_class="admin-gwclass", owned=False)]}),
+                    "",
+                )
+            return CommandResult(tuple(argv), 0, json.dumps({"items": []}), "")
+
+    spec = detection.DetectionSpec(
+        key="gateway.manifests",
+        title="Shared inference Gateway",
+        namespace="lens-system-abc12345",
+        kind="gateway",
+        object_name="lens-gateway",
+        preferred_name="istio",
+        controller_name="istio.io/gateway-controller",
+        managed_namespace=True,
+    )
+    result = await detection.detect_component(detection._Inventory(runner=_Runner()), spec)
+
+    assert result.state == detection.COMPONENT_STATE_VERSION_MISMATCH
+    assert "leaves it untouched" in (result.detail or "")
+
+
+@pytest.mark.asyncio
+async def test_workload_detection_uses_api_discovery_when_the_workload_list_is_forbidden():
+    class _Runner:
+        async def run(self, argv, *, timeout=30, input=None):  # noqa: A002
+            argv = list(argv)
+            if argv[:4] == ["kubectl", "get", "--raw", "/apis"]:
+                return CommandResult(
+                    tuple(argv),
+                    0,
+                    json.dumps({"groups": [{"name": "leaderworkerset.x-k8s.io"}]}),
+                    "",
+                )
+            return CommandResult(tuple(argv), 1, "", "Error from server (Forbidden): forbidden")
+
+    spec = detection.DetectionSpec(
+        key="lws",
+        title="LeaderWorkerSet",
+        namespace="lens-system-abc12345",
+        kind="deployment",
+        api_group="leaderworkerset.x-k8s.io",
+    )
+    result = await detection.detect_component(detection._Inventory(runner=_Runner()), spec)
+
+    assert result.state == detection.COMPONENT_STATE_SKIPPED
+    assert "API group is served" in (result.detail or "")
+
+
+@pytest.mark.asyncio
+async def test_crd_detection_uses_api_discovery_when_the_crd_list_is_forbidden():
+    class _Runner:
+        def __init__(self, served):
+            self.served = served
+
+        async def run(self, argv, *, timeout=30, input=None):  # noqa: A002
+            argv = list(argv)
+            if argv[:4] == ["kubectl", "get", "--raw", "/apis/gateway.networking.k8s.io/v1"]:
+                resources = [{"name": "gateways"}] if self.served else [{"name": "httproutes"}]
+                return CommandResult(tuple(argv), 0, json.dumps({"resources": resources}), "")
+            return CommandResult(tuple(argv), 1, "", "Error from server (Forbidden): forbidden")
+
+    spec = detection.DetectionSpec(
+        key="gateway.crds",
+        title="Pinned Gateway API CRDs",
+        namespace="lens-system-abc12345",
+        kind="crds",
+        crd_versions=(("gateways.gateway.networking.k8s.io", "v1.0.0"),),
+        crd_served_versions=(("gateways.gateway.networking.k8s.io", "v1"),),
+    )
+    served = await detection.detect_component(detection._Inventory(runner=_Runner(True)), spec)
+    missing = await detection.detect_component(detection._Inventory(runner=_Runner(False)), spec)
+
+    assert served.state == detection.COMPONENT_STATE_SKIPPED
+    assert "API discovery proves" in (served.detail or "")
+    assert missing.state == detection.COMPONENT_STATE_ABSENT
+
+
+@pytest.mark.asyncio
+async def test_crd_api_discovery_distinguishes_not_found_from_forbidden():
+    class _Runner:
+        def __init__(self, raw_error: str):
+            self.raw_error = raw_error
+
+        async def run(self, argv, *, timeout=30, input=None):  # noqa: A002
+            argv = list(argv)
+            if argv[:3] == ["kubectl", "get", "--raw"]:
+                return CommandResult(tuple(argv), 1, "", self.raw_error)
+            return CommandResult(tuple(argv), 1, "", "Error from server (Forbidden): forbidden")
+
+    spec = detection.DetectionSpec(
+        key="gateway.crds",
+        title="Pinned Gateway API CRDs",
+        namespace="lens-system-abc12345",
+        kind="crds",
+        crd_versions=(("gateways.gateway.networking.k8s.io", "v1.0.0"),),
+        crd_served_versions=(("gateways.gateway.networking.k8s.io", "v1"),),
+    )
+    not_found = await detection.detect_component(
+        detection._Inventory(runner=_Runner("Error from server (NotFound): not found")), spec
+    )
+    forbidden = await detection.detect_component(
+        detection._Inventory(runner=_Runner("Error from server (Forbidden): forbidden")), spec
+    )
+
+    assert not_found.state == detection.COMPONENT_STATE_ABSENT
+    assert forbidden.state == detection.COMPONENT_STATE_UNKNOWN
+    script = "\n".join(detection.render_admin_detection_lines([spec], cluster_id="abc12345"))
+    assert "crd_raw_rc" in script
+    assert "forbidden|unauthorized" in script
 
 
 @pytest.mark.asyncio
@@ -3142,6 +3360,48 @@ exit 1
 
 
 @pytest.mark.asyncio
+async def test_authz_detection_accepts_a_gateway_uid_path_for_a_new_record():
+    namespace = "lens-system-abc12345"
+    plan = _plan(
+        gateway={
+            "provider": "istio",
+            "name": "lens-inference-gateway",
+            "authzHost": "10.0.0.9",
+        }
+    )
+    spec = next(item for item in detection.component_specs(plan) if item.key == "gateway.authz")
+    runner = FakeRunner(
+        {
+            "envoyfilters.networking.istio.io": {
+                "items": [
+                    _authz_policy("/api/v1/internal/model-gateway/authorize/gateway/gw-uid-1"),
+                ]
+            },
+            "destinationrules.networking.istio.io": {"items": []},
+            "services": {"items": [{"metadata": {"name": "lens-authz", "namespace": namespace}}]},
+            "endpoints": {
+                "items": [
+                    {
+                        "metadata": {"name": "lens-authz", "namespace": namespace},
+                        "subsets": [{"addresses": [{"ip": "10.0.0.9"}], "ports": [{"port": 8081}]}],
+                    }
+                ]
+            },
+        }
+    )
+
+    result = await detection.detect_component(
+        detection._Inventory(runner),
+        spec,
+        cluster_id="new-cluster",
+        gateway_uid="gw-uid-1",
+    )
+
+    assert result.state == detection.COMPONENT_STATE_SKIPPED
+    assert result.metadata["gatewayUid"] == "gw-uid-1"
+
+
+@pytest.mark.asyncio
 async def test_authz_detection_rejects_a_policy_for_another_cluster():
     namespace = "lens-system-abc12345"
     plan = _plan(
@@ -3175,7 +3435,7 @@ async def test_authz_detection_rejects_a_policy_for_another_cluster():
     result = await detection.detect_component(detection._Inventory(runner), spec, cluster_id="abc12345")
 
     assert result.state == detection.COMPONENT_STATE_ABSENT
-    assert "does not target cluster abc12345" in (result.detail or "")
+    assert "does not target this Lens cluster record" in (result.detail or "")
 
 
 @pytest.mark.asyncio
