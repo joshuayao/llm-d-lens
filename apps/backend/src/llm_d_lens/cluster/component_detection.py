@@ -4298,7 +4298,7 @@ def _render_detection_function(spec: DetectionSpec, *, cluster_id: str | None = 
                 "  fi",
                 '  LENS_DETECT_STATE="skipped-existing"',
                 '  if ! lens_deploy_ready "$ns" "$name"; then LENS_DETECT_STATE="unhealthy"; LENS_DETECT_DETAIL="$LENS_READY_REASON"; fi',
-                "  local cname chosen='' label_hits=0 meta_key meta_value",
+                "  local cname chosen='' label_hits=0 meta_key meta_value cname_lower='' chosen_lower=''",
                 '  LENS_DETECT_META=""',
                 "  lens_detect_meta_set() {",
                 '    local mkey="$1" mvalue="$2" keep="" pair',
@@ -4313,7 +4313,8 @@ def _render_detection_function(spec: DetectionSpec, *, cluster_id: str | None = 
                 "  while IFS= read -r cname; do",
                 '    [[ -n "$cname" ]] || continue',
                 '    case "$cname" in *datasource*) continue ;; esac',
-                '    if [[ "${cname,,}" == *dashboard* ]]; then chosen="$cname"; break; fi',
+                "    cname_lower=\"$(printf '%s' \"$cname\" | tr '[:upper:]' '[:lower:]')\"",
+                '    if [[ "$cname_lower" == *dashboard* ]]; then chosen="$cname"; break; fi',
                 '    if [[ "$(kubectl get deployment "$name" -n "$ns" -o '
                 'jsonpath="{.spec.template.spec.containers[?(@.name==\\"$cname\\")].env[*].name}" '
                 '2>/dev/null || true)" == *LABEL* ]]; then',
@@ -4322,7 +4323,8 @@ def _render_detection_function(spec: DetectionSpec, *, cluster_id: str | None = 
                 "    fi",
                 '  done < <(kubectl get deployment "$name" -n "$ns" '
                 "-o jsonpath='{range .spec.template.spec.containers[*]}{.name}{\"\\n\"}{end}' 2>/dev/null || true)",
-                '  if (( label_hits > 1 )) && [[ "${chosen,,}" != *dashboard* ]]; then chosen=""; fi',
+                "  chosen_lower=\"$(printf '%s' \"$chosen\" | tr '[:upper:]' '[:lower:]')\"",
+                '  if (( label_hits > 1 )) && [[ "$chosen_lower" != *dashboard* ]]; then chosen=""; fi',
                 '  if [[ -n "$chosen" ]]; then',
                 '    while IFS="=" read -r meta_key meta_value; do',
                 '      case "$meta_key" in',
@@ -4380,18 +4382,19 @@ def _render_detection_function(spec: DetectionSpec, *, cluster_id: str | None = 
         lines.append(
             "  local missing=0 mismatch=0 marker='' version='' crd_required='' crd_err='' crd_raw='' crd_raw_rc=0"
         )
-        lines.append("  declare -A crd_forbidden=()")
+        lines.append("  local crd_forbidden='' crd_name=''")
         for name, pinned in spec.crd_versions:
             quoted_name = _bash_quote(name)
             quoted_pinned = _bash_quote(pinned or "")
+            lines.append(f"  crd_name={quoted_name}")
             lines.append(f"  crd_required={quoted_pinned}")
             lines.append(f'  crd_err="$(kubectl get crd {quoted_name} -o name 2>&1 >/dev/null || true)"')
             lines.append('  if [[ -n "$crd_err" ]]; then')
             lines.append(
-                f'    if grep -qi forbidden <<<"$crd_err"; then crd_forbidden[{quoted_name}]=1; else missing=1; fi'
+                '    if grep -qi forbidden <<<"$crd_err"; then crd_forbidden="$crd_forbidden $crd_name"; else missing=1; fi'
             )
             lines.append("  fi")
-            lines.append(f'  if [[ -z "${{crd_forbidden[{quoted_name}]:-}}" ]]; then')
+            lines.append('  if [[ " $crd_forbidden " != *" $crd_name "* ]]; then')
             lines.append(
                 f'    if [[ "$(kubectl get crd {quoted_name} -o jsonpath=\'{{.status.conditions[?(@.type=="Established")].status}}\' 2>/dev/null || true)" != "True" ]]; then missing=1; fi'
             )
@@ -4414,9 +4417,10 @@ def _render_detection_function(spec: DetectionSpec, *, cluster_id: str | None = 
             lines.append("  fi")
         for name, served_version in spec.crd_served_versions:
             quoted_name = _bash_quote(name)
+            lines.append(f"  crd_name={quoted_name}")
             plural, _, group = name.partition(".")
             if plural and group:
-                lines.append(f'  if [[ -n "${{crd_forbidden[{quoted_name}]:-}}" ]]; then')
+                lines.append('  if [[ " $crd_forbidden " == *" $crd_name "* ]]; then')
                 lines.append("    crd_raw_rc=0")
                 lines.append(
                     f'    crd_raw="$(kubectl get --raw "/apis/{group}/{served_version}" 2>&1)" || crd_raw_rc=$?'
@@ -4444,7 +4448,7 @@ def _render_detection_function(spec: DetectionSpec, *, cluster_id: str | None = 
                 lines.append("  fi")
             else:
                 lines.append(
-                    f'  if [[ -z "${{crd_forbidden[{quoted_name}]:-}}" && "$(kubectl get crd {quoted_name} -o jsonpath=\'{{.spec.versions[?(@.name=="{served_version}")].served}}\' 2>/dev/null || true)" != "true" ]]; then mismatch=1; LENS_DETECT_DETAIL="CRD {name} does not serve {served_version}, which Lens requires"; fi'
+                    f'  if [[ " $crd_forbidden " != *" $crd_name "* && "$(kubectl get crd {quoted_name} -o jsonpath=\'{{.spec.versions[?(@.name=="{served_version}")].served}}\' 2>/dev/null || true)" != "true" ]]; then mismatch=1; LENS_DETECT_DETAIL="CRD {name} does not serve {served_version}, which Lens requires"; fi'
                 )
         lines.extend(
             [
@@ -4606,7 +4610,7 @@ def _render_detection_function(spec: DetectionSpec, *, cluster_id: str | None = 
         )
         lines.append(f"  while IFS=$'\\x1f' read -r {read_variables}; do")
         lines.append('    [[ -n "$item_ns" && -n "$item_name" ]] || continue')
-        lines.append('    item_name_lower="${item_name,,}"')
+        lines.append("    item_name_lower=\"$(printf '%s' \"$item_name\" | tr '[:upper:]' '[:lower:]')\"")
         if spec.matchers:
             lines.append("    matched=0")
             for matcher in spec.matchers:

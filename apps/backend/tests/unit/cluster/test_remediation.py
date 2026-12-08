@@ -1152,6 +1152,154 @@ def test_cleanup_marker_label_value_handles_long_and_trailing_punctuation_cluste
         assert 'clusterId: "$CLUSTER_ID"' in rendered.script
 
 
+def _assert_bash32_script(name: str, script: str) -> None:
+    for forbidden in ("declare -A", "local -A", "mapfile", "readarray", ",,}", "^^}", "|&", ";;&"):
+        assert forbidden not in script, f"{name} uses Bash 4 syntax: {forbidden}"
+    plain = subprocess.run(["bash", "-n", "-"], input=script, text=True, capture_output=True)
+    assert plain.returncode == 0, f"{name}: {plain.stderr}"
+    delimiter = f"LENS_ADMIN_SCRIPT_{name}".replace("-", "_").upper()
+    assert delimiter not in script
+    wrapped = f"bash <<'{delimiter}'\n{script}{delimiter}\n"
+    heredoc = subprocess.run(["bash", "-n", "-"], input=wrapped, text=True, capture_output=True)
+    assert heredoc.returncode == 0, f"{name} wrapped: {heredoc.stderr}"
+
+
+def test_generated_admin_scripts_are_bash32_and_heredoc_safe(monkeypatch):
+    from llm_d_lens.cluster import registry
+    from llm_d_lens.infrastructure.network import hostinfo
+
+    monkeypatch.setattr(
+        registry,
+        "legacy_authz_cluster_ids",
+        lambda _cluster_id: ("deleted-legacy-1", "deleted-legacy-2"),
+    )
+    monkeypatch.setattr(hostinfo, "current_serving_port", lambda: 3003)
+    plan = _plan(
+        gateway={
+            "provider": "istio",
+            "namespace": LENS_NAMESPACE,
+            "name": "lens-gw.v1",
+            "authzHost": "10.0.0.9",
+        },
+        stack={"lwsEnabled": False, "crdsEnabled": False, "imagePrepullEnabled": False},
+    )
+    operations = _operations(plan)
+    admin_ids = [
+        operation.id
+        for operation in operations
+        if getattr(operation, "executor", "") != "lens"
+        and getattr(getattr(operation, "apply", None), "kind", None) != "lens"
+        and not getattr(operation, "user_owned_secrets", False)
+    ]
+    rendered = render_admin_operations_script(
+        cluster_id=CLUSTER_ID,
+        plan=plan,
+        operations=operations,
+        admin_operation_ids=admin_ids,
+    )
+
+    scripts = {"cluster-admin": rendered.script}
+
+    from llm_d_lens.model_service.gateway_ops import GatewayOpsService
+
+    apply_docs = [
+        {
+            "apiVersion": "gateway.networking.k8s.io/v1",
+            "kind": "HTTPRoute",
+            "metadata": {"name": "public-msg", "namespace": LENS_NAMESPACE},
+            "spec": {"rules": []},
+        },
+        {
+            "apiVersion": "v1",
+            "kind": "ConfigMap",
+            "metadata": {"name": "public-msg-model-map", "namespace": LENS_NAMESPACE},
+            "data": {"modelName": "qwen"},
+        },
+    ]
+    ipp_release = {
+        "name": "lens-ipp",
+        "chart": "oci://registry.example.com/llm-d/llm-d-inference-payload-processor",
+        "version": "0.3.0",
+        "valuesYaml": "payloadProcessor:\n  name: lens-ipp\n",
+        "restart": True,
+    }
+    for mode in ("routes", "gateway_repair", "ipp_config", "all"):
+        scripts[f"handoff-{mode}"] = GatewayOpsService._build_handoff_script(
+            cluster_id=CLUSTER_ID,
+            gw_ns=LENS_NAMESPACE,
+            mode=mode,
+            desired_hash="d" * 64,
+            marker_namespace="lens-edit",
+            marker_name="lens-ms-handoff-" + "d" * 16,
+            apply_docs=apply_docs,
+            delete_items=[],
+            epp_targets=[("lens-deploy-01", "public-epp")],
+            ipp_release=ipp_release if mode in ("gateway_repair", "ipp_config", "all") else None,
+            gw_name="lens-gw.v1",
+            gw_provider="istio",
+        )
+
+    from llm_d_lens.storage.contracts import LocalDiskSpec, StorageVolume, StorageVolumeKind
+    from llm_d_lens.storage.service import (
+        render_storage_cleanup_script,
+        render_storage_create_script,
+    )
+
+    volume = StorageVolume(
+        clusterId=CLUSTER_ID,
+        name="cache",
+        kind=StorageVolumeKind.LOCAL_DISK,
+        capacity="100Gi",
+        readOnly=True,
+        localDisk=LocalDiskSpec(hostPath="/data/models", namespace="lens-deploy-01"),
+    )
+    scripts["storage-create"] = render_storage_create_script(volume)
+    scripts["storage-cleanup"] = render_storage_cleanup_script(volume, keep_model_files=False)
+
+    from llm_d_lens.monitoring.cluster_stack.service import (
+        render_grafana_script,
+        render_metrics_reader_rbac_script,
+        render_monitoring_stack_script,
+    )
+    from llm_d_lens.monitoring.deployment.service import render_deployment_monitoring_admin_script
+
+    scripts["monitoring-stack"] = render_monitoring_stack_script(namespace="lens-monitoring")
+    scripts["monitoring-grafana"] = render_grafana_script(
+        namespace="lens-monitoring", monitoring_namespace="lens-monitoring"
+    )
+    scripts["monitoring-rbac"] = render_metrics_reader_rbac_script(monitoring_namespace="lens-monitoring")
+    scripts["deployment-monitoring"] = render_deployment_monitoring_admin_script(
+        "install", namespace="lens-deploy-01", epp_service={"name": "public-epp"}
+    )
+
+    for name, script in scripts.items():
+        _assert_bash32_script(name, script)
+
+    # Source guard for renderers whose scripts need live cluster state to render
+    # (namespace pool) or are tiny wrappers: no Bash 4-only construct may reach a
+    # generated script from any renderer module.
+    renderer_modules = [
+        "llm_d_lens.cluster.component_detection",
+        "llm_d_lens.cluster.remediation",
+        "llm_d_lens.model_service.gateway_ops",
+        "llm_d_lens.deploy.namespace_pool",
+        "llm_d_lens.deploy.capabilities",
+        "llm_d_lens.deploy.orphans",
+        "llm_d_lens.storage.service",
+        "llm_d_lens.monitoring.deployment.service",
+        "llm_d_lens.monitoring.cluster_stack.service",
+        "llm_d_lens.monitoring.accelerator.nvidia_gpu",
+        "llm_d_lens.monitoring.accelerator.intel_gpu",
+        "llm_d_lens.model_cache.jobs",
+    ]
+    import importlib
+
+    for module_name in renderer_modules:
+        source = Path(importlib.import_module(module_name).__file__).read_text()
+        for forbidden in ("declare -A", "local -A", "mapfile", "readarray", ",,}", "^^}", "|&", ";;&"):
+            assert forbidden not in source, f"{module_name} renders Bash 4 syntax: {forbidden}"
+
+
 def test_render_admin_script_includes_gateway_authz_without_requiring_gateway_manifests_as_admin(monkeypatch):
     import base64
     import re

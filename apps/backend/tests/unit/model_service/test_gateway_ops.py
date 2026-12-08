@@ -5342,6 +5342,93 @@ def test_handoff_script_mode_scoped_prune_and_gateway_discovery_syntax():
     assert 'kubectl get service "$svc_name" -n "$svc_ns"' in envoy_script
 
 
+def test_handoff_script_is_bash32_safe_in_every_mode_plain_and_heredoc_wrapped():
+    import subprocess
+
+    authz_annotation = gateway_ops_module.AUTHZ_DOC_ANNOTATION
+    apply_docs = [
+        {
+            "apiVersion": "gateway.networking.k8s.io/v1",
+            "kind": "HTTPRoute",
+            "metadata": {"name": "public-msg-1", "namespace": "lens-gateway-e66f4591"},
+            "spec": {"rules": []},
+        },
+        {
+            "apiVersion": "v1",
+            "kind": "ConfigMap",
+            "metadata": {"name": "public-msg-1-model-map", "namespace": "lens-gateway-e66f4591"},
+            "data": {"modelName": "qwen"},
+        },
+        {
+            "apiVersion": "gateway.networking.k8s.io/v1beta1",
+            "kind": "ReferenceGrant",
+            "metadata": {"name": "public-msg-1-pool-grant", "namespace": "lens-deploy-01"},
+            "spec": {"from": [], "to": []},
+        },
+        {
+            "apiVersion": "llm-d.ai/v1alpha1",
+            "kind": "InferenceModelRewrite",
+            "metadata": {"name": "public-msg-1-qwen", "namespace": "lens-deploy-01"},
+            "spec": {"pools": []},
+        },
+        {
+            "apiVersion": "security.istio.io/v1",
+            "kind": "AuthorizationPolicy",
+            "metadata": {
+                "name": "lens-inference-gateway-authz",
+                "namespace": "lens-gateway-e66f4591",
+                "annotations": {authz_annotation: "true"},
+            },
+            "spec": {"rules": []},
+        },
+    ]
+    delete_items = [
+        {
+            "kind": "inferencemodelrewrite",
+            "namespace": "lens-deploy-01",
+            "name": "",
+            "labelSelector": "llm-d.ai/model-service=old",
+        },
+        {
+            "kind": "referencegrant",
+            "namespace": "lens-deploy-01",
+            "name": "old-grant",
+        },
+    ]
+    epp_targets = [("lens-deploy-01", "public-msg-1-epp")]
+    ipp_release = {
+        "name": "lens-ipp",
+        "chart": "oci://registry.example.com/llm-d/llm-d-inference-payload-processor",
+        "version": "0.3.0",
+        "valuesYaml": "payloadProcessor:\n  name: lens-ipp\nprovider:\n  name: istio\n",
+        "restart": True,
+    }
+
+    for mode in ("routes", "gateway_repair", "ipp_config", "all"):
+        script = GatewayOpsService._build_handoff_script(
+            cluster_id="e66f4591",
+            gw_ns="lens-gateway-e66f4591",
+            mode=mode,
+            desired_hash="c" * 64,
+            marker_namespace="lens-edit",
+            marker_name="lens-ms-handoff-" + "c" * 16,
+            apply_docs=apply_docs,
+            delete_items=delete_items,
+            epp_targets=epp_targets,
+            ipp_release=ipp_release if mode in ("gateway_repair", "ipp_config", "all") else None,
+            gw_name="lens-inference-gateway.v1",
+            gw_provider="istio",
+        )
+        for forbidden in ("declare -A", "local -A", "mapfile", "readarray", ",,}", "^^}", "|&", ";;&"):
+            assert forbidden not in script, (mode, forbidden)
+        subprocess.run(["bash", "-n", "-"], input=script, text=True, check=True)
+
+        delimiter = "LENS_ADMIN_SCRIPT_handoff_wrapped"
+        assert delimiter not in script
+        wrapped = f"bash <<'{delimiter}'\n{script}{delimiter}\n"
+        subprocess.run(["bash", "-n", "-"], input=wrapped, text=True, check=True)
+
+
 @pytest.mark.asyncio
 async def test_verify_remediation_http_probe_header_and_advisory_vs_blocking(monkeypatch):
     cluster_id = "cluster-http"
