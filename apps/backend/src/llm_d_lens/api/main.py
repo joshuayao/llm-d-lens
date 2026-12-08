@@ -58,6 +58,10 @@ from llm_d_lens.infrastructure.network import hostinfo as _hostinfo
 from llm_d_lens.mcp.router import router as mcp_router
 from llm_d_lens.model_cache.router import router as model_cache_router
 from llm_d_lens.model_catalog.router import router as model_catalog_router
+from llm_d_lens.model_service.router import (
+    GatewayProbeAccessLogMiddleware,
+    install_gateway_probe_access_log_filter,
+)
 from llm_d_lens.model_service.router import admin_router as model_service_admin_router
 from llm_d_lens.model_service.router import internal_router as model_service_internal_router
 from llm_d_lens.model_service.router import public_router as model_service_public_router
@@ -102,6 +106,8 @@ class _ServingPortMiddleware:
 
 
 install_problem_handlers(app)
+install_gateway_probe_access_log_filter()
+app.add_middleware(GatewayProbeAccessLogMiddleware)
 app.add_middleware(AuthContextMiddleware)
 app.add_middleware(WebEntryMiddleware)
 app.add_middleware(GZipMiddleware, minimum_size=500)

@@ -139,6 +139,30 @@ IPP_GRPC_PORT = 9004
 #: Pod-template annotation recording the InferenceModelRewrite CRD an EPP started with.
 REWRITE_CRD_ANNOTATION = "lens.llm-d.ai/rewrite-crd"
 
+#: Header markers on Lens's own Gateway health probes. The probes deliberately
+#: call without a credential and expect a 401 from ext_authz; these markers let
+#: the access log filter drop that expected 401 and let repeated UI polls reuse
+#: one probe result. ``Authorization`` is a fixed non-credential sentinel so the
+#: marker survives older ext_authz policies that forward only ``authorization``.
+GATEWAY_PROBE_MARKER_HEADER = "x-lens-probe"
+GATEWAY_PROBE_MARKER_VALUE = "1"
+GATEWAY_PROBE_USER_AGENT = "lens-gateway-probe"
+GATEWAY_PROBE_AUTHORIZATION = "Bearer lens-gateway-probe"
+GATEWAY_PROBE_HEADERS = {
+    "User-Agent": GATEWAY_PROBE_USER_AGENT,
+    GATEWAY_PROBE_MARKER_HEADER: GATEWAY_PROBE_MARKER_VALUE,
+    "Authorization": GATEWAY_PROBE_AUTHORIZATION,
+}
+GATEWAY_PROBE_CACHE_TTL_SECONDS = 30.0
+
+
+@dataclass(frozen=True)
+class _GatewayProbeResult:
+    """One Gateway HTTP probe outcome, cached for a short UI-poll window."""
+
+    status_code: int | None
+    has_content: bool
+
 
 def resolve_authz_endpoint(value: str | None) -> tuple[str | None, int | None]:
     """Resolve a per-cluster Lens address into ``(host, destination_port)``.
@@ -987,6 +1011,36 @@ class GatewayOpsService:
         self._capability_cache: dict[
             tuple[str, str, str, tuple[str, ...], int, int], tuple[float, ClusterGatewayCapabilities]
         ] = {}
+        self._gateway_probe_cache: dict[tuple[str, str, str], tuple[float, _GatewayProbeResult | None]] = {}
+
+    def _cached_gateway_probe(
+        self, cluster_id: str, group_id: str, probe_url: str
+    ) -> tuple[_GatewayProbeResult | None, bool]:
+        key = (cluster_id, group_id, probe_url)
+        cached = self._gateway_probe_cache.get(key)
+        if cached is not None and cached[0] > time.monotonic():
+            return cached[1], True
+        return None, False
+
+    def _remember_gateway_probe(
+        self, cluster_id: str, group_id: str, probe_url: str, result: _GatewayProbeResult | None
+    ) -> None:
+        now = time.monotonic()
+        for key, (expires, _value) in list(self._gateway_probe_cache.items()):
+            if expires <= now:
+                self._gateway_probe_cache.pop(key, None)
+        self._gateway_probe_cache[(cluster_id, group_id, probe_url)] = (
+            now + GATEWAY_PROBE_CACHE_TTL_SECONDS,
+            result,
+        )
+
+    def _invalidate_gateway_probe_cache(self, cluster_id: str | None = None) -> None:
+        """Drop cached Gateway probes after a repair/reconcile or a capability change."""
+        if cluster_id is None:
+            self._gateway_probe_cache.clear()
+            return
+        for key in [item for item in self._gateway_probe_cache if item[0] == cluster_id]:
+            self._gateway_probe_cache.pop(key, None)
 
     def _record_auth_error(self, cluster_id: str, result: Any) -> None:
         self._last_auth_error[cluster_id] = _sanitized_kubectl_error(result, "kubectl authentication error")
@@ -994,6 +1048,7 @@ class GatewayOpsService:
 
     def _invalidate_capability_cache(self, cluster_id: str | None = None) -> None:
         invalidate_gateway_capability_cache(cluster_id)
+        self._invalidate_gateway_probe_cache(cluster_id)
         if cluster_id is None:
             self._capability_cache.clear()
             return
@@ -6199,6 +6254,18 @@ class GatewayOpsService:
         mode: GatewayRemediationMode = "routes",
         marker_namespace: str | None = None,
     ) -> GatewayHandoffPayload:
+        try:
+            return await self._get_remediation(cluster_id, mode=mode, marker_namespace=marker_namespace)
+        finally:
+            self._invalidate_gateway_probe_cache(cluster_id)
+
+    async def _get_remediation(
+        self,
+        cluster_id: str,
+        *,
+        mode: GatewayRemediationMode = "routes",
+        marker_namespace: str | None = None,
+    ) -> GatewayHandoffPayload:
         """Render the current Orchestration administrator remediation script without mutating DB."""
         cluster = get_cluster(cluster_id)
         if cluster is None:
@@ -6229,6 +6296,28 @@ class GatewayOpsService:
         return payload
 
     async def create_remediation(
+        self,
+        cluster_id: str,
+        *,
+        mode: GatewayRemediationMode = "routes",
+        ipp_config: str | None = None,
+        provider: str | None = None,
+        marker_namespace: str | None = None,
+        actor: str | None = None,
+    ) -> GatewayHandoffPayload:
+        try:
+            return await self._create_remediation(
+                cluster_id,
+                mode=mode,
+                ipp_config=ipp_config,
+                provider=provider,
+                marker_namespace=marker_namespace,
+                actor=actor,
+            )
+        finally:
+            self._invalidate_gateway_probe_cache(cluster_id)
+
+    async def _create_remediation(
         self,
         cluster_id: str,
         *,
@@ -6322,6 +6411,26 @@ class GatewayOpsService:
             return payload
 
     async def verify_remediation(
+        self,
+        cluster_id: str,
+        *,
+        mode: GatewayRemediationMode | None = None,
+        expected_hash: str | None = None,
+        marker_namespace: str | None = None,
+        actor: str | None = None,
+    ) -> GatewayRemediationVerifyResult:
+        try:
+            return await self._verify_remediation(
+                cluster_id,
+                mode=mode,
+                expected_hash=expected_hash,
+                marker_namespace=marker_namespace,
+                actor=actor,
+            )
+        finally:
+            self._invalidate_gateway_probe_cache(cluster_id)
+
+    async def _verify_remediation(
         self,
         cluster_id: str,
         *,
@@ -6628,7 +6737,7 @@ class GatewayOpsService:
                             try:
                                 resp = await client.post(
                                     f"{probe_url.rstrip('/')}/chat/completions",
-                                    headers={"X-Gateway-Base-Model-Name": public_model},
+                                    headers={**GATEWAY_PROBE_HEADERS, "X-Gateway-Base-Model-Name": public_model},
                                     json={
                                         "model": group.name,
                                         "messages": [{"role": "user", "content": "ping"}],
@@ -7266,8 +7375,11 @@ class GatewayOpsService:
         InferencePool. Zero-weight members remain associated but are omitted from
         backendRefs. Successful submission does not prove the traffic split.
         """
-        async with _cluster_gateway_lock(cluster_id):
-            return await self._reconcile_cluster_gateway(cluster_id, actor=actor, on_log=on_log)
+        try:
+            async with _cluster_gateway_lock(cluster_id):
+                return await self._reconcile_cluster_gateway(cluster_id, actor=actor, on_log=on_log)
+        finally:
+            self._invalidate_gateway_probe_cache(cluster_id)
 
     async def _reconcile_cluster_gateway(
         self, cluster_id: str, *, actor: str | None = None, on_log: OnLog | None = None
@@ -8287,8 +8399,9 @@ class GatewayOpsService:
                 "max_tokens": 1,
             },
         }
+        post_kwargs["headers"] = {**GATEWAY_PROBE_HEADERS}
         if header_model:
-            post_kwargs["headers"] = {"X-Gateway-Base-Model-Name": header_model}
+            post_kwargs["headers"]["X-Gateway-Base-Model-Name"] = header_model
         degraded = False
         for candidate, discovered in candidates:
             block_loopback = discovered and not has_trusted_host
@@ -9120,29 +9233,39 @@ class GatewayOpsService:
                                             if probe_block_loopback
                                             else _ssrf_gateway_request_hook
                                         )
-                                        async with httpx.AsyncClient(
-                                            timeout=3.0,
-                                            trust_env=False,
-                                            follow_redirects=False,
-                                            event_hooks={"request": [probe_hook]},
-                                        ) as client:
-                                            for group in active_groups:
+                                        for group in active_groups:
+                                            probe, cached = self._cached_gateway_probe(cluster_id, group.id, probe_url)
+                                            if not cached:
                                                 public_model = group.base_model or group.model_ref or group.name
                                                 try:
-                                                    resp = await client.post(
-                                                        f"{probe_url.rstrip('/')}/chat/completions",
-                                                        headers={"X-Gateway-Base-Model-Name": public_model},
-                                                        json={
-                                                            "model": group.name,
-                                                            "messages": [{"role": "user", "content": "ping"}],
-                                                            "max_tokens": 1,
-                                                        },
+                                                    async with httpx.AsyncClient(
+                                                        timeout=3.0,
+                                                        trust_env=False,
+                                                        follow_redirects=False,
+                                                        event_hooks={"request": [probe_hook]},
+                                                    ) as client:
+                                                        resp = await client.post(
+                                                            f"{probe_url.rstrip('/')}/chat/completions",
+                                                            headers={
+                                                                **GATEWAY_PROBE_HEADERS,
+                                                                "X-Gateway-Base-Model-Name": public_model,
+                                                            },
+                                                            json={
+                                                                "model": group.name,
+                                                                "messages": [{"role": "user", "content": "ping"}],
+                                                                "max_tokens": 1,
+                                                            },
+                                                        )
+                                                    probe = _GatewayProbeResult(
+                                                        resp.status_code, bool(resp.content.strip())
                                                     )
-                                                    if resp.status_code == 404:
-                                                        has_blocking_http = True
-                                                        break
                                                 except Exception as err:  # noqa: BLE001 - network errors are advisory
                                                     logger.debug("advisory status route probe skipped: %s", err)
+                                                    probe = None
+                                                self._remember_gateway_probe(cluster_id, group.id, probe_url, probe)
+                                            if probe is not None and probe.status_code == 404:
+                                                has_blocking_http = True
+                                                break
                             if not has_blocking_http:
                                 if caps.permitted_member_namespaces and desired_route_names:
                                     await self._sync_permitted_member_namespaces(

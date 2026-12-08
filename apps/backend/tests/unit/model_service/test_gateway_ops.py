@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import uuid
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
@@ -5891,6 +5892,9 @@ async def test_verify_remediation_http_probe_header_and_advisory_vs_blocking(mon
     assert res_503.route_checks[0]["status"] == "loading"
     assert res_503.route_checks[0]["advisory"] is True
     assert captured_headers[-1]["X-Gateway-Base-Model-Name"] == "qwen3"
+    assert captured_headers[-1]["x-lens-probe"] == "1"
+    assert captured_headers[-1]["User-Agent"] == "lens-gateway-probe"
+    assert captured_headers[-1]["Authorization"] == "Bearer lens-gateway-probe"
 
     # 1b. empty 503 is the ext_authz failure, not a loading backend
     probe_mode[0] = "authz-503"
@@ -5932,6 +5936,11 @@ async def test_verify_remediation_http_probe_header_and_advisory_vs_blocking(mon
     probe_mode[0] = 503
     st = await ops.status()
     assert st.clusters[0].reconcile_status == "synced"
+    # A second status poll within the cache window does not probe again.
+    probes_before = len(captured_headers)
+    st_cached = await ops.status()
+    assert st_cached.clusters[0].reconcile_status == "synced"
+    assert len(captured_headers) == probes_before
 
 
 @pytest.mark.asyncio
@@ -6442,6 +6451,8 @@ async def test_gateway_serving_state_sends_base_model_header_for_ready_and_pendi
     group_plain = SimpleNamespace(name="qwen3", model_ref="Qwen/Qwen3-8B", base_model=None)
     assert await service._gateway_serving_state(member, group_plain) == "ready"
     assert captured_headers[-1]["X-Gateway-Base-Model-Name"] == "qwen3"
+    assert captured_headers[-1]["x-lens-probe"] == "1"
+    assert captured_headers[-1]["User-Agent"] == "lens-gateway-probe"
 
     # 2. 404 still maps to pending even when header is sent
     assert await service._gateway_serving_state(member, group_plain) == "pending"
@@ -6451,6 +6462,175 @@ async def test_gateway_serving_state_sends_base_model_header_for_ready_and_pendi
     group_aliased = SimpleNamespace(name="svc-alias", model_ref="Qwen/Qwen3-8B", base_model="qwen3")
     assert await service._gateway_serving_state(member, group_aliased) == "ready"
     assert captured_headers[-1]["X-Gateway-Base-Model-Name"] == "qwen3"
+
+
+def test_gateway_probe_access_log_filter_skips_probe_401_but_keeps_real_401():
+    from llm_d_lens.model_service import router as model_service_router
+
+    access_filter = model_service_router.GatewayProbeAccessLogFilter()
+    probe_path = "/api/v1/internal/model-gateway/authorize/v1/chat/completions"
+
+    def record(path: str, status: int) -> logging.LogRecord:
+        return logging.LogRecord(
+            "uvicorn.access",
+            logging.INFO,
+            "",
+            0,
+            '%s - "%s %s HTTP/%s" %d',
+            ("127.0.0.1", "POST", path, "1.1", status),
+            None,
+        )
+
+    model_service_router.reset_gateway_probe_request()
+    # A real client's 401 is still logged.
+    assert access_filter.filter(record(probe_path, 401)) is True
+
+    model_service_router.mark_gateway_probe_request({"x-lens-probe": "1"})
+    assert access_filter.filter(record(probe_path, 401)) is False
+    # Any non-401 probe response is still logged.
+    assert access_filter.filter(record(probe_path, 200)) is True
+
+    # A non-probe request after a probe in the same context is logged again.
+    model_service_router.mark_gateway_probe_request({})
+    assert access_filter.filter(record(probe_path, 401)) is True
+
+    model_service_router.reset_gateway_probe_request()
+    # Older policies forward only ``authorization``; the sentinel still marks it.
+    model_service_router.mark_gateway_probe_request({"authorization": "Bearer lens-gateway-probe"})
+    assert access_filter.filter(record(probe_path, 401)) is False
+
+    # A probe marker plus a real credential is a real client 401 and stays logged.
+    model_service_router.mark_gateway_probe_request({"x-lens-probe": "1", "authorization": "Bearer lens-mk-real-token"})
+    assert access_filter.filter(record(probe_path, 401)) is True
+    # 401s outside the authorize path are never suppressed.
+    model_service_router.mark_gateway_probe_request({"x-lens-probe": "1"})
+    assert access_filter.filter(record("/api/v1/other", 401)) is True
+    model_service_router.reset_gateway_probe_request()
+    assert access_filter.filter(record(probe_path, 401)) is True
+
+
+@pytest.mark.asyncio
+async def test_probe_log_middleware_passthrough_resets_a_prior_probe_marker():
+    from llm_d_lens.model_service import router as model_service_router
+
+    seen: list[str] = []
+
+    async def app(scope, receive, send):
+        seen.append(scope["path"])
+
+    async def receive():
+        return {"type": "http.request", "body": b"", "more_body": False}
+
+    async def send(_message):
+        return None
+
+    middleware = model_service_router.GatewayProbeAccessLogMiddleware(app)
+    model_service_router.mark_gateway_probe_request({"x-lens-probe": "1"})
+
+    await middleware({"type": "http", "path": "/api/health", "headers": []}, receive, send)
+
+    assert seen == ["/api/health"]
+    # The earlier probe marker must not suppress a later authorize 401.
+    access_filter = model_service_router.GatewayProbeAccessLogFilter()
+    record = logging.LogRecord(
+        "uvicorn.access",
+        logging.INFO,
+        "",
+        0,
+        '%s - "%s %s HTTP/%s" %d',
+        (
+            "127.0.0.1",
+            "POST",
+            "/api/v1/internal/model-gateway/authorize/v1/chat/completions",
+            "1.1",
+            401,
+        ),
+        None,
+    )
+    assert access_filter.filter(record) is True
+
+
+@pytest.mark.asyncio
+async def test_authorize_short_circuits_the_probe_sentinel_before_token_lookup(monkeypatch):
+    from starlette.requests import Request
+
+    from llm_d_lens.model_service import router as model_service_router
+
+    async def receive():
+        return {"type": "http.request", "body": b"", "more_body": False}
+
+    request = Request(
+        {
+            "type": "http",
+            "method": "POST",
+            "path": "/api/v1/internal/model-gateway/authorize/v1/chat/completions",
+            "headers": [
+                (b"authorization", b"Bearer lens-gateway-probe"),
+                (b"content-length", b"0"),
+                (b"x-gateway-base-model-name", b"qwen3"),
+            ],
+            "query_string": b"",
+            "client": ("127.0.0.1", 12345),
+            "server": ("testserver", 80),
+            "scheme": "http",
+            "root_path": "",
+            "http_version": "1.1",
+        },
+        receive,
+    )
+    validate = Mock(side_effect=AssertionError("probe sentinel must not reach the token store"))
+    monkeypatch.setattr(model_service_router._service.tokens, "validate", validate)
+
+    response = await model_service_router._authorize(request, None)
+
+    assert response.status_code == 401
+    assert response.headers["x-lens-error"] == "invalid token"
+    validate.assert_not_called()
+    model_service_router.reset_gateway_probe_request()
+
+
+def test_gateway_probe_cache_is_keyed_by_url_and_evicted_with_capabilities():
+    service = GatewayOpsService()
+    result = gateway_ops_module._GatewayProbeResult(401, False)
+    service._remember_gateway_probe("cluster-a", "group-a", "http://gateway-a/v1", result)
+
+    cached, hit = service._cached_gateway_probe("cluster-a", "group-a", "http://gateway-a/v1")
+    assert hit is True
+    assert cached is not None and cached.status_code == 401
+    # A different Gateway URL is a different result.
+    assert service._cached_gateway_probe("cluster-a", "group-a", "http://gateway-b/v1")[1] is False
+
+    service._invalidate_capability_cache("cluster-a")
+    assert service._cached_gateway_probe("cluster-a", "group-a", "http://gateway-a/v1")[1] is False
+
+
+@pytest.mark.asyncio
+async def test_reconcile_repair_and_verify_clear_the_gateway_probe_cache(monkeypatch):
+    service = GatewayOpsService()
+    result = gateway_ops_module._GatewayProbeResult(401, False)
+
+    async def noop(*_args, **_kwargs):
+        return None
+
+    monkeypatch.setattr(service, "_reconcile_cluster_gateway", noop)
+    service._remember_gateway_probe("cluster-a", "group-a", "http://gateway/v1", result)
+    await service.reconcile_cluster_gateway("cluster-a")
+    assert service._cached_gateway_probe("cluster-a", "group-a", "http://gateway/v1")[1] is False
+
+    monkeypatch.setattr(service, "_get_remediation", noop)
+    service._remember_gateway_probe("cluster-a", "group-a", "http://gateway/v1", result)
+    await service.get_remediation("cluster-a")
+    assert service._cached_gateway_probe("cluster-a", "group-a", "http://gateway/v1")[1] is False
+
+    monkeypatch.setattr(service, "_create_remediation", noop)
+    service._remember_gateway_probe("cluster-a", "group-a", "http://gateway/v1", result)
+    await service.create_remediation("cluster-a")
+    assert service._cached_gateway_probe("cluster-a", "group-a", "http://gateway/v1")[1] is False
+
+    monkeypatch.setattr(service, "_verify_remediation", noop)
+    service._remember_gateway_probe("cluster-a", "group-a", "http://gateway/v1", result)
+    await service.verify_remediation("cluster-a")
+    assert service._cached_gateway_probe("cluster-a", "group-a", "http://gateway/v1")[1] is False
 
 
 @pytest.mark.asyncio

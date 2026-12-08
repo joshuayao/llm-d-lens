@@ -775,6 +775,7 @@ def render_gateway_ext_auth(
                                                 for header in (
                                                     "authorization",
                                                     "x-lens-model",
+                                                    "x-lens-probe",
                                                     BASE_MODEL_HEADER.lower(),
                                                 )
                                             ]
@@ -863,6 +864,7 @@ def istio_authz_overlay(namespace: str, authz_port: int = AUTHZ_SERVICE_PORT, cl
                             "includeRequestHeadersInCheck": [
                                 "authorization",
                                 "x-lens-model",
+                                "x-lens-probe",
                                 "x-gateway-base-model-name",
                             ],
                             "headersToUpstreamOnAllow": list(AUTHZ_HEADERS),

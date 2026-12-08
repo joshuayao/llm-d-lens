@@ -18,6 +18,7 @@ import logging
 import os
 import re
 from contextlib import suppress
+from contextvars import ContextVar
 from datetime import datetime, timedelta
 from typing import Annotated, Any
 
@@ -1505,6 +1506,106 @@ async def internal_authorize_rest(request: Request, rest: str) -> Response:
 
 MAX_EXT_AUTHZ_BODY_BYTES = 50 * 1024 * 1024
 
+#: Set while Lens's own Gateway health probe is being authorized. The probe
+#: expects a 401 from ext_authz, so that one access-log line is suppressed while
+#: a real client 401 stays visible. Task-local: uvicorn emits the access record
+#: in the same request task that runs the handler.
+_GATEWAY_PROBE_ACCESS_LOG: ContextVar[bool] = ContextVar("lens_gateway_probe_access_log", default=False)
+_GATEWAY_PROBE_HEADER = "x-lens-probe"
+_GATEWAY_PROBE_USER_AGENT = "lens-gateway-probe"
+_GATEWAY_PROBE_TOKEN = "lens-gateway-probe"  # noqa: S105 - fixed non-credential probe marker
+_GATEWAY_PROBE_AUTHORIZATION = f"Bearer {_GATEWAY_PROBE_TOKEN}"
+_AUTHORIZE_PATH_FRAGMENT = "/api/v1/internal/model-gateway/authorize"
+
+
+def _header(headers: Any, name: str) -> str:
+    return str(headers.get(name) or "")
+
+
+def is_gateway_probe_headers(headers: Any) -> bool:
+    """Whether request headers carry Lens's own Gateway-probe marker."""
+
+    return (
+        _header(headers, _GATEWAY_PROBE_HEADER).strip() == "1"
+        or _GATEWAY_PROBE_USER_AGENT in _header(headers, "user-agent")
+        # Older ext_authz policies forward ``authorization`` but not newer
+        # custom headers. The sentinel is never a real token and grants nothing.
+        or _header(headers, "authorization").strip() == _GATEWAY_PROBE_AUTHORIZATION
+    )
+
+
+def mark_gateway_probe_request(headers: Any) -> None:
+    """Set the access-log suppression flag for this request.
+
+    A probe marker alone is not enough: a request that also carries a real
+    credential must stay visible, because its 401 is a real client failure.
+    """
+    authorization = _header(headers, "authorization").strip()
+    has_real_credential = bool(authorization) and authorization != _GATEWAY_PROBE_AUTHORIZATION
+    _GATEWAY_PROBE_ACCESS_LOG.set(is_gateway_probe_headers(headers) and not has_real_credential)
+
+
+def reset_gateway_probe_request() -> None:
+    _GATEWAY_PROBE_ACCESS_LOG.set(False)
+
+
+class GatewayProbeAccessLogFilter(logging.Filter):
+    """Drop the expected 401 that Lens's own Gateway probe receives from ext_authz."""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        if record.name != "uvicorn.access" or not _GATEWAY_PROBE_ACCESS_LOG.get():
+            return True
+        args = record.args
+        if not isinstance(args, tuple) or len(args) < 5:
+            return True
+        try:
+            status = int(args[4])
+        except (TypeError, ValueError):
+            return True
+        path = str(args[2])
+        return not (status == 401 and _AUTHORIZE_PATH_FRAGMENT in path)
+
+
+def install_gateway_probe_access_log_filter() -> None:
+    """Install the probe 401 filter once on uvicorn's access logger."""
+    access_logger = logging.getLogger("uvicorn.access")
+    if not any(isinstance(item, GatewayProbeAccessLogFilter) for item in access_logger.filters):
+        access_logger.addFilter(GatewayProbeAccessLogFilter())
+
+
+class GatewayProbeAccessLogMiddleware:
+    """Scope the probe marker to one request, including its access-log emission.
+
+    Uvicorn emits the access record while the app sends ``http.response.start``,
+    which happens inside ``self.app(...)``. Marking before and resetting in
+    ``finally`` therefore covers the emission and never leaks into the next
+    request handled in the same context.
+    """
+
+    def __init__(self, app: Any) -> None:
+        self.app = app
+
+    async def __call__(self, scope: Any, receive: Any, send: Any) -> None:
+        if scope.get("type") != "http":
+            await self.app(scope, receive, send)
+            return
+        if _AUTHORIZE_PATH_FRAGMENT not in str(scope.get("path") or ""):
+            # No access-log decision is possible for this path; make sure a
+            # probe marker from an earlier request in the same context cannot
+            # leak into it.
+            reset_gateway_probe_request()
+            await self.app(scope, receive, send)
+            return
+        headers = {
+            key.decode("latin-1").lower(): value.decode("latin-1") for key, value in (scope.get("headers") or ())
+        }
+        mark_gateway_probe_request(headers)
+        try:
+            await self.app(scope, receive, send)
+        finally:
+            reset_gateway_probe_request()
+
+
 _MODEL_KEY_VARIANTS = tuple(
     "".join(chars) for chars in itertools.product(*(("m", "M"), ("o", "O"), ("d", "D"), ("e", "E"), ("l", "L")))
 )
@@ -1600,6 +1701,7 @@ async def _authorize(request: Request, rest: str | None) -> Response:
     upstream. ``/v1/models`` has no model and is only token-checked; Edge routes
     it to the control plane.
     """
+    mark_gateway_probe_request(request.headers)
     payload: dict[str, Any] = {}
     content_length = (request.headers.get("content-length") or "").strip()
     has_transfer_encoding = bool(request.headers.get("transfer-encoding"))
@@ -1659,6 +1761,16 @@ async def _authorize(request: Request, rest: str | None) -> Response:
         model = gateway_model or lens_model
     target = (rest if rest is not None else request.url.path or "").strip("/")
     client_ip = (request.client.host.strip() or None) if request.client and request.client.host else None
+    if token == _GATEWAY_PROBE_TOKEN:
+        # A fixed, non-credential sentinel used only by Lens's own probes. It can
+        # never validate, so reject it without a token-store lookup.
+        return problem(
+            401,
+            "Invalid token",
+            "token is missing, expired or revoked",
+            "token_invalid",
+            headers={"x-lens-error": "invalid token"},
+        )
     # The model token is validated before the Gateway identity so a missing or
     # invalid token always gets 401, never a gateway-existence 404.
     if target.endswith("v1/models"):
