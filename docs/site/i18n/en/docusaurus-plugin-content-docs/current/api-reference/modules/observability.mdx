@@ -200,7 +200,7 @@ Install accelerator observability components for a supported accelerator family.
 
 ### Get cluster monitoring stack status
 
-Check whether the cluster-level Prometheus/Grafana monitoring stack (kube-prometheus-stack) is installed and ready.
+Check whether the cluster-level Prometheus/Grafana monitoring stack (kube-prometheus-stack) is installed and ready. A reused stack is discovered by component type rather than only the Lens `instance=llmd` label; Prometheus/Alertmanager are recognized through their CR-managed StatefulSets/Pods, and dashboards are read from the Grafana placement namespace (falling back to the Lens namespace) using the sidecar's label. Components that cannot be determined are returned as `unknown` and are not counted as failures in the aggregate status.
 
 <Tabs>
   <TabItem value="rest-api" label="REST API">

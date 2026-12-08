@@ -78,14 +78,26 @@ token 步骤在引用已有外部 Secret 时会显示该 Secret 的显式命名�
 **Reused (earlier admin handoff on …)**。保留的存储卷会作为 adopted volume 提供；只有
 保留 PV 的源无法读取时 Lens 才询问 hostPath/NFS，并记录是否由你提供。
 
+管理员准备的普通 llm-d 命名空间默认复用，不会再次要求安装。Lens 接受 controller 匹配计划
+provider 的任意 GatewayClass，记录其 `gatewayClassName`，绝不应用或重写外部 Gateway，只在
+其周围添加 Lens IPP、authz 和 route 资源。未标记的 Bound PVC 作为默认采用的管理员存储提供，
+`namespaceMode: existing` 且保留 `storageName`。可复用步骤隐藏在紧凑摘要后；只有候选歧义或
+无法验证时才显示选择器。
+
 Lens 按以下顺序解析保留存储的源：可读 PersistentVolume、同一集群的管理员记录、保留的 Lens
 存储记录、PVC 注解。注解只用于预填向导并标记为未验证；每次写入都会重新检查实时 home PV，
-不匹配时拒绝。即使无权列出 Secret，也会复用已记录的 HF Secret 名称。Gateway ext_authz 按
-Lens 集群记录区分：只有可读 provider policy 的 authorize 路径指向当前集群时才复用；不可读
-策略需要同一集群的管理员验证，否则重新规划。管理员脚本的检测器应用同一规则，因此会重新渲染
-仍指向其他集群的策略。当共享 Gateway 位于 Lens 命名空间时，`lens-namespace-operator`
-Role 还会授予 HTTPRoute 和 ConfigMap 写权限；复用缺少这些权限的命名空间会加入
-`lens-namespace.rbac` 管理员步骤。
+不匹配时拒绝。即使无权列出 Secret，也会复用已记录的 HF Secret 名称。Gateway ext_authz 以
+live Gateway UID 为键（`/authorize/gateway/<uid>`），旧 cluster 路径仍接受。可读策略只有在
+每条 authorize 路径都匹配当前集群或 Gateway 时才复用，否则为 stale；不可读为 unknown。
+unknown 需要同一集群或同一 Gateway UID 的管理员证据，否则重新规划。gateway-repair 交接还会
+授予 policy 读取权限并记录 UID；UID 只为已 finalize 的集群持久化，draft 永不记录。
+管理员检测器在运行时应用同一规则。当共享 Gateway 位于 Lens
+命名空间时，`lens-namespace-operator` Role 还会授予 HTTPRoute 和 ConfigMap 写权限；复用缺少
+这些权限的命名空间会加入 `lens-namespace.rbac` 管理员步骤。
+
+采用的管理员 PVC/PV 对 Lens 只读：绝不重标记、注解或替换；删除卷时保留 PVC/PV 和文件，只
+移除 Lens satellite。对 Lens 未创建的命名空间选择**删除 Lens 命名空间**只会移除其中 Lens
+拥有的资源，并保留命名空间且给出 `lens_namespace_preexisting` 提示。
 
 身份无法列出集群级 CRD 时，Lens 回退到 API discovery：资源被服务为 ready，明确未服务为
 missing，其他情况为 unknown。llm-d router 还要求 discovery 服务 `InferenceModelRewrite`；
@@ -205,7 +217,7 @@ operation 时（例如重新注册并复用已有命名空间，但新集群的 
 （`lens-namespace.rbac`）。其脚本可能只包含 `lens-namespace-operator` Role/RoleBinding 和
 完成 marker。脚本运行前，该 Secret 会在你的 operations 中显示为等待管理员
 （`awaitingAdmin`），而不是阻塞项。若 marker 已验证但授权仍缺失，Lens 会阻塞该 operation
-并要求重新生成并运行最新脚本。
+并要求重新生成并运行最新脚本。命名空间检查在 SSAR 前去重，因此 cluster-admin 通配符不会产生错误的 `lens-namespace.rbac` 步骤。
 
 当共享 Gateway 位于 Lens 命名空间时，同一步骤还覆盖 model-service 的 HTTPRoute 和
 ConfigMap 写权限。model-service 交接脚本使用 `kubectl auth reconcile` 增量扩展 Role，
@@ -417,7 +429,7 @@ draft 可以丢弃；活动集群使用正常删除流程。
    - 如果当前 kubeconfig 有权限删除所有选中资源，Lens 会直接清理这些资源并移除注册记录。
    - 如果命名空间级的 `edit` kubeconfig 无法删除集群级或跨命名空间资源（或集群不可达），弹窗会切换为 **Orchestration administrator cleanup required（需要编排平台管理员清理）**（离线时显示 **Cluster unreachable（集群不可达）**）。
 5. 当出现 **Orchestration administrator cleanup required（需要编排平台管理员清理）** 或 **Cluster unreachable（集群不可达）** 时：
-   - 复制或下载幂等清理脚本，交给编排平台管理员执行。
+   - 复制或下载幂等清理脚本，交给编排平台管理员执行。**Copy（复制）**会把脚本包在 child bash here-document 中，因此 `exit`、`return` 或 `set -e` 失败不会关闭粘贴脚本的终端；下载的 `.sh` 可直接运行。
    - 编排平台管理员执行完成后，点击 **Re-check & Delete（重新检查并删除）**（集群不可达时为 **Retry & Delete（重试并删除）**）以验证完成标记并移除注册记录。
    - 如果无法自动验证完成标记（`unconfirmed`）或集群不可达，勾选显式确认框并点击 **Confirm & Delete Record（确认并删除记录）** 以从 Lens 中移除注册记录。
    - `partial` marker 记录命名空间本身已删除时，仍可证明命名空间级清理：该命名空间中的所有命名空间级对象都视为已移除，即使 kubeconfig 已无法探测。

@@ -1073,6 +1073,9 @@ HTTP 处理函数会安排调谐，直接 Python 调用只持久化记录。
           "canManageGatewayInfra": true,
           "canManageGatewayConfig": true,
           "canReconcileRoutes": true,
+          "canReadAuthzPolicy": true,
+          "authzState": "matches",
+          "gatewayRepairRequired": false,
           "accessMode": "admin",
           "authError": null,
           "reconcileStatus": "synced",
@@ -1136,13 +1139,21 @@ HTTP 处理函数会安排调谐，直接 Python 调用只持久化记录。
 当共享 Gateway 位于 Lens 命名空间时，交接脚本会增量 reconcile `lens-namespace-operator`
 Role，使编辑身份可以写入 HTTPRoute 和 ConfigMap。由 Lens 在线应用到已允许命名空间的
 `ReferenceGrant` 和 `InferenceModelRewrite` 仍参与 manifest 哈希，但不会出现在
-`pendingOperations` 中。若可读 ext_authz 策略的 authorize 路径指向另一个 Lens 集群，
-则返回 `gateway_repair`，而不会发布会导致 “no model service” 的路由。
+`pendingOperations` 中。stale 或 unknown ext_authz 策略返回 `gateway_repair`，而不会发布
+会导致 “no model service” 的路由；该交接还授予 provider policy 读取权限，使下一次状态检查
+无需管理员重跑即可证明 `matches`。
 
 渲染的 route/model 文档携带 `lens.llm-d.ai/content-hash` 注解，pending operation 以
 `contentHash` 暴露相同值。只有每个待处理 gateway 命名空间 apply 的 live 对象都带匹配哈希且
 每个 HTTPRoute 就绪时，Gateway 状态才报告 `synced`。升级前创建的对象（已发布组的首次升级）
 没有该注解，无法证明同步，因此编辑身份可能需要一次 route 交接来校正。
+
+`authzState` 为 `matches`、`stale` 或 `unknown`；`gatewayRepairRequired` 为 true 时，管理员
+重新渲染 ext_authz 策略前不得开始流量。ext_authz 路径使用 live Gateway UID
+（`/authorize/gateway/<uid>`），旧 cluster 路径仍接受；交接脚本在运行时解析 UID 并随证据
+记录。`gateway_repair` 交接授予 provider policy 读取权限。Simulation、Evaluation 和
+model-service 流量预检调用 traffic blocker，在 authz stale/unknown 时于测量流量前失败，UI
+禁用启动。请求时 UID 无法唯一确定集群则返回 `404`。
 
 ### 获取 Gateway 修复交接信息
 

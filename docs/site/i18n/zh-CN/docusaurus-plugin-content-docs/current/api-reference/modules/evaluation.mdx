@@ -776,6 +776,8 @@ if run is not None and run.get("status") in {"succeeded", "failed", "cancelled"}
 
 启动一个简单的“部署+基准测试”工作流：先创建一个经过优化的基线部署，然后对其进行基准测试。
 
+对于 Model Service 目标，开始流量前还会调用 Gateway traffic blocker；ext_authz 为 stale 或 unknown 时，运行会在流量前失败并返回 `gateway_repair` 交接。
+
 <Tabs>
   <TabItem value="rest-api" label="REST API">
     **`POST /api/v1/evaluate/workflow-runs`**

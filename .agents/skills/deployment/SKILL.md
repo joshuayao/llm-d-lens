@@ -75,28 +75,40 @@ namespace-scoped (Kubernetes `edit`) identity. See
   the plan grants (`lens-namespace-operator`, the pool bootstrap Role in
   `apps/backend/src/llm_d_lens/deploy/namespace_pool.py`, route rules in
   `apps/backend/src/llm_d_lens/model_service/gateway_ops.py`) and to the
-  preflight checks.
+  preflight checks. Ext_authz is keyed by the live Gateway UID
+  (`/authorize/gateway/<uid>`; the legacy `/cluster/<id>` path still matches).
+  A status `authzState` of `stale`/`unknown` blocks Simulation, Evaluation and
+  model-service traffic preflight; a `gateway_repair` handoff grants provider
+  policy read and records the UID with its evidence.
 - Evidence precedence is live > administrator verification record > legacy
   marker > unknown. Distinguish physical-cluster facts (CRDs, LWS, DRA, NFD)
   that are valid across Lens cluster records from per-cluster-record facts
-  (authz path with cluster id, per-cluster RBAC names, operation states), which
-  must be scoped to the current cluster id. Merge records; never replace them,
-  and never trust stale per-record state. See
+  (authz path with the live Gateway UID or legacy cluster id, per-cluster RBAC
+  names, operation states), which must be scoped to the current cluster id or
+  Gateway UID. Merge records; never replace them, and never trust stale
+  per-record state. See
   [reusing a kept Lens namespace](../../../docs/design/cluster-design.md#reusing-a-kept-lens-namespace).
 - Never modify or delete administrator-owned objects. Delete only objects Lens
-  can prove it owns through labels or recorded owner aliases. Pool namespaces
-  are never deleted; satellite storage is pool baseline removed only with its
-  volume. See
+  can prove it owns through labels or recorded owner aliases. A reused
+  administrator-prepared Gateway is never applied or rewritten; an
+  administrator-owned adopted PVC/PV is read-only and a volume delete keeps it
+  and its files while removing only Lens satellites. Pool namespaces are never
+  deleted; satellite storage is pool baseline removed only with its volume. See
   [deployment and cluster deletion](../../../docs/design/cluster-design.md#deployment-and-cluster-deletion)
   and [storage](../../../docs/design/cluster-design.md#storage).
-- Reusing a kept Lens namespace means mirroring what exists and skipping
-  installs, not re-prompting for information Lens can know: storage source from
-  the PV, administrator record or Lens record (PVC annotations are edit-writable,
-  so prefill only and have administrator scripts verify the live PV before
-  writing), an existing HF Secret, and monitoring in another namespace without a
-  URL. Validate reused objects that embed identity (cluster id, subject) instead
-  of trusting that they exist. The read-only discovery endpoint is
-  `inspect-lens-namespace` in `apps/backend/src/llm_d_lens/cluster/router.py`.
+- Reusing a kept or administrator-prepared plain llm-d namespace means mirroring
+  what exists and skipping installs, not re-prompting for information Lens can
+  know: a Gateway of any class whose controller matches the planned provider
+  (record `gatewayClassName`), CRDs through API discovery for restricted
+  identities, storage source from the PV, administrator record or Lens record
+  (PVC annotations are edit-writable, so prefill only and have administrator
+  scripts verify the live PV before writing), unlabelled bound PVCs as
+  default-adopted administrator storage, an existing HF Secret, and monitoring
+  in another namespace without a URL. Picker/input steps are for ambiguous or
+  unverifiable candidates only. Validate reused objects that embed identity
+  (cluster id, Gateway UID, subject) instead of trusting that they exist. The
+  read-only discovery endpoint is `inspect-lens-namespace` in
+  `apps/backend/src/llm_d_lens/cluster/router.py`.
 - Read-only endpoints (inspect, permission-check, pool observe) must not write
   cluster objects.
 - Test with an edit identity and a Lens namespace reused across several cluster

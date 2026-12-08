@@ -355,10 +355,12 @@ On Non-Admin clusters, Lens avoids `kubectl port-forward` into the Gateway names
 When a Non-Admin cluster cannot apply Kubernetes changes directly, Lens saves the desired state in the database and generates an idempotent `bash` + `kubectl` + `helm` handoff script for an orchestration administrator:
 
 1. **Triggering a handoff**: Publishing, updating, traffic-splitting, toggling, or deleting a Model Service, repairing the Gateway, or updating IPP configuration on a Non-Admin cluster returns an `admin_handoff_required` status instead of failing with a raw `403`.
-2. **Delivering the script**: Open the handoff drawer or panel to **Download `.sh`**, **Copy** the script, or **View operation details** (including pending operations and desired-state hash).
+2. **Delivering the script**: Open the handoff drawer or panel to **Download `.sh`**, **Copy** the script, or **View operation details** (including pending operations and desired-state hash). **Copy** wraps the script in a child bash here-document so `exit` or `set -e` failures cannot close the terminal that pasted it; the downloaded `.sh` runs directly.
 3. **Verifying completion**: After an orchestration administrator runs the script, click **Re-check** (or call the verification endpoint). Lens checks the non-secret completion marker `ConfigMap` in the cluster's writable namespace together with a live Gateway HTTP route check to confirm the route is active.
 
 Lens also reports **Synced** without a marker when it can read every pending Gateway-namespace route/model object and each carries the rendered `lens.llm-d.ai/content-hash`. Objects created before this annotation (the first upgrade of an existing published group) cannot prove that, so one route handoff may be requested after the upgrade.
+
+A **stale** or **unknown** `authzState` means the shared Gateway's ext_authz policy does not provably target this Gateway. Ext_authz paths use the live Gateway UID, and the repair handoff resolves that UID when it runs. Until a `gateway_repair` handoff (which also grants provider-policy read) is applied, Simulation, Evaluation, and Model Service launch are blocked before measured traffic and show the repair handoff instead.
 
 ## Permissions
 

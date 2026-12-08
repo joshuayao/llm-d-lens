@@ -200,7 +200,7 @@ import TabItem from '@theme/TabItem';
 
 ### 获取集群监控技术栈状态
 
-检查集群级别的 Prometheus/Grafana 监控技术栈（kube-prometheus-stack）是否已安装并就绪。
+检查集群级别的 Prometheus/Grafana 监控技术栈（kube-prometheus-stack）是否已安装并就绪。复用的栈按组件类型发现，而不只依赖 Lens 的 `instance=llmd` 标签；Prometheus/Alertmanager 通过其 CR 管理的 StatefulSet/Pod 识别，dashboard 从 Grafana sidecar 的 placement 命名空间读取（回退到 Lens 命名空间），使用 sidecar 标签。无法判断的组件返回 `unknown`，不计入聚合状态的失败。
 
 <Tabs>
   <TabItem value="rest-api" label="REST API">

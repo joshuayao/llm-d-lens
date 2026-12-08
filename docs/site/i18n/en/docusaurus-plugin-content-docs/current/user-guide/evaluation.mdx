@@ -311,6 +311,9 @@ when you need a new deployment readiness check.
 Before traffic starts, Evaluation waits for healthy Prometheus scrapes and two
 inference gauge samples for each discovered serving Pod, plus a healthy target
 for a discovered EPP service. Monitor creation alone does not establish readiness.
+For a Model Service target it also calls the Gateway traffic blocker: a stale or
+unknown ext_authz policy stops the launch with the `gateway_repair` handoff, and
+the wizard disables **Launch evaluation** until the handoff is applied.
 The `preparing-monitoring` deadline uses the resolved benchmark timeout budget;
 legacy runs without one use 600 seconds. If readiness times out, check Monitor
 selection, Prometheus reloads and targets, then retry. This also applies to

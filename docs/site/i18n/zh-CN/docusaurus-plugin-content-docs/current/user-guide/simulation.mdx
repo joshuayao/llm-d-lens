@@ -57,7 +57,10 @@ AIPerf 运行始终启用 `--use-server-token-count`、`--slice-duration 1.0` �
 （`SIMULATION_SCRAPE_READY_TIMEOUT_SECONDS`），直到 Prometheus 已抓取每个服务 Pod
 （`up` 加上 vLLM/SGLang running-request 指标在 30 秒内至少两个样本）。超时会警告并继续，
 等待可取消。压测失败时，错误信息会显示首个请求错误（HTTP 状态/标题/详情）或工具最后一条
-`ERROR`，而不是原始 Pod 尾部日志。
+`ERROR`，而不是原始 Pod 尾部日志。实时 Replay Monitor 读取 AIPerf 的
+`profile_export.jsonl`。Model Service 目标在发送流量前还会经过 Gateway traffic blocker：
+ext_authz stale 或 unknown 会停止运行并显示 `gateway_repair` 交接。失败或取消但已生成部分
+报告的任务保留其报告产物，`run-manifest.yaml` 记录最终状态。
 
 ## 查看结果
 

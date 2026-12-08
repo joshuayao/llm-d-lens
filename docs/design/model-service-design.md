@@ -1251,10 +1251,17 @@ await GatewayOpsService().reconcile_cluster("cluster-a")
   namespace, the administrator script additively reconciles
   `lens-namespace-operator` with HTTPRoute and ConfigMap writes. Member-namespace
   `ReferenceGrant`/`InferenceModelRewrite` objects applied online stay in the
-  manifest hash but are not pending operations. A readable ext_authz policy that
-  targets another cluster returns `gateway_repair` instead of publishing routes.
+  manifest hash but are not pending operations. Ext_authz is keyed by the live
+  Gateway UID (`/authorize/gateway/<uid>`); the legacy cluster path still
+  matches. Status exposes `authzState` (`matches`, `stale`, `unknown`),
+  `gatewayRepairRequired`, and `canReadAuthzPolicy`. A stale or unknown policy
+  returns `gateway_repair` instead of publishing routes; the handoff grants read
+  on the provider policy resource and records the Gateway UID with its evidence.
   The administrator script's bash detector applies the same authorize-path rule
-  and re-renders a stale policy.
+  and re-renders a stale policy. Simulation, evaluation, and model-service
+  traffic preflight call the traffic blocker and refuse to start measured
+  traffic while authz is stale or unknown; the UI shows the same guard. A
+  request-time UID that resolves to no unique cluster returns `404`.
 - **Live route verification:** rendered route/model documents carry a
   `lens.llm-d.ai/content-hash` annotation, and pending operations expose the same
   `contentHash`. Gateway status reports `synced` only when every pending

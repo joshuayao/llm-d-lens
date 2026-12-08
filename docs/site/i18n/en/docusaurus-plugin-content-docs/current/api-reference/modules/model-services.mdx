@@ -1084,6 +1084,9 @@ the stable cluster-registration short ID.
           "canManageGatewayInfra": true,
           "canManageGatewayConfig": true,
           "canReconcileRoutes": true,
+          "canReadAuthzPolicy": true,
+          "authzState": "matches",
+          "gatewayRepairRequired": false,
           "accessMode": "admin",
           "authError": null,
           "reconcileStatus": "synced",
@@ -1122,6 +1125,8 @@ the stable cluster-registration short ID.
 
 Rendered route/model documents carry a `lens.llm-d.ai/content-hash` annotation, and pending operations expose the same value as `contentHash`. Gateway status reports `synced` only when every pending gateway-namespace apply is live with the matching hash and every HTTPRoute is ready. Objects created before this annotation (the first upgrade of an existing published group) do not prove sync; an edit identity may need one route handoff to reconcile them.
 
+`authzState` is `matches`, `stale`, or `unknown`; `gatewayRepairRequired` is true when traffic must not start until an administrator re-renders the ext_authz policy. Ext_authz paths use the live Gateway UID (`/authorize/gateway/<uid>`), with the legacy cluster path still accepted; the UID is resolved by the handoff script at runtime and recorded with the evidence. A `gateway_repair` handoff grants provider-policy read. Simulation, evaluation, and model-service traffic preflight call the traffic blocker and fail before measured traffic while authz is stale or unknown, and the UI disables launch. A request-time UID that resolves to no unique cluster returns `404`.
+
 ### Non-Admin `admin_handoff_required` responses
 
 On Non-Admin clusters (`accessMode: "non_admin"` or when Kubernetes RBAC returns `403 Forbidden`), mutating endpoints—including model service create/publish, edit, traffic distribution, status toggle, delete, and IPP configuration—save the desired state in the database and return `reconcileStatus: "admin_handoff_required"` with a `handoff` object instead of failing with a raw `403`:
@@ -1146,7 +1151,7 @@ On Non-Admin clusters (`accessMode: "non_admin"` or when Kubernetes RBAC returns
 }
 ```
 
-When the shared Gateway lives in the Lens namespace, the handoff script reconciles the `lens-namespace-operator` Role additively so the edit identity may write HTTPRoutes and ConfigMaps. Member-namespace `ReferenceGrant` and `InferenceModelRewrite` objects that Lens applies online to permitted namespaces stay in the manifest hash but are not returned in `pendingOperations`. A readable ext_authz policy whose authorize path targets another Lens cluster returns `gateway_repair` instead of publishing routes that would fail with "no model service".
+When the shared Gateway lives in the Lens namespace, the handoff script reconciles the `lens-namespace-operator` Role additively so the edit identity may write HTTPRoutes and ConfigMaps. Member-namespace `ReferenceGrant` and `InferenceModelRewrite` objects that Lens applies online to permitted namespaces stay in the manifest hash but are not returned in `pendingOperations`. A stale or unknown ext_authz policy returns `gateway_repair` instead of publishing routes that would fail with "no model service". That handoff also grants read on the provider policy resource, so the next status check can prove `matches` without an administrator rerun.
 
 ### Get gateway remediation handoff
 

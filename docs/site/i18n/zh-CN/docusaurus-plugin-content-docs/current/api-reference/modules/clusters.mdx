@@ -586,10 +586,15 @@ plan 是 Lens 状态；保存它不会变更目标集群。
     请求体：`{"lensNamespace": "lens-system-1234abcd"}`。
 
     响应（`InspectLensNamespaceResponse`）：
-    `{lensNamespace, exists, gateway, accelerators, monitoring, hfSecret, storage,
-    storageCandidates, components, suggestions, evidenceSource, verifiedAt, warnings}`。
+    `{lensNamespace, exists, gateway, gatewayCandidates, accelerators, monitoring,
+    monitoringCandidates, hfSecret, storage, storageCandidates, components,
+    suggestions, evidenceSource, verifiedAt, warnings}`。
 
     组件 `source` 为 `live`、`admin-record`、`legacy-marker` 或 `unknown`。
+    `gatewayCandidates`/`monitoringCandidates` 让向导只在候选歧义时保留选择器；
+    任意 GatewayClass 只要 controller 匹配 provider 就复用并返回 `gatewayClassName`。
+    未标记的 Bound PVC 标记为 `adoptable`，作为默认采用的管理员存储提供并保留
+    `storageName`；Lens 绝不重写它。
     对于 `storage`/`storageCandidates`，`source` 为 `live`（可读 PV）、`admin-record`、
     `storage-record`、`pvc-annotation` 或 `unknown`；仅由注解预填时 `sourceVerified`
     为 false。优先级为可读 PV → 同一集群管理员记录 → 保留的 Lens 存储记录 → PVC 注解。
@@ -607,7 +612,7 @@ plan 是 Lens 状态；保存它不会变更目标集群。
 
 ### 安装前检测组件
 
-按组件特征跨命名空间查找计划将安装的所有组件。不会安装任何内容，响应还包含当前部署命名空间池状态。`edit` 身份只需要在 Lens 命名空间中进行命名空间级读取（Deployments、StatefulSets、DaemonSets、Services、Endpoints、Pods、ServiceAccounts、Gateways、HTTPRoutes，以及存在时的监控 CR；绝不读取 Secret），因此 Lens 自有组件无需管理员即可检测复用。身份无法列出的集群级组件报告为 `unknown` 并交给管理员脚本，脚本仅在缺失时安装。直接检测复用的 Prometheus 需要在其命名空间中具有 `monitoring.coreos.com` `prometheuses` get/list；Kubernetes 内置 `edit` 不包含该权限。共享 Gateway 仅在具有期望 GatewayClass 且同时为 `Accepted` 和 `Programmed` 时复用。Gateway ext_authz 按集群记录区分：只有可读 provider policy（Istio `EnvoyFilter`、Envoy AI Gateway `SecurityPolicy`、Agentgateway policy）的每条 authorize 路径都指向当前集群 ID 时才复用；陈旧策略会重新规划；编辑身份无法写入时作为 `gateway_repair` 交给管理员。不可读策略只能由同一集群的管理员验证条目满足。管理员脚本的 bash 检测器读取相同 authorize 路径，将陈旧策略记录为 absent 以便重新渲染。model-service rewrite 可用性先使用未缓存 discovery，再使用管理员记录，然后 Lens 才决定是否可以应用 rewrite。
+按组件特征跨命名空间查找计划将安装的所有组件。不会安装任何内容，响应还包含当前部署命名空间池状态。`edit` 身份只需要在 Lens 命名空间中进行命名空间级读取（Deployments、StatefulSets、DaemonSets、Services、Endpoints、Pods、ServiceAccounts、Gateways、HTTPRoutes，以及存在时的监控 CR；绝不读取 Secret），因此 Lens 自有组件无需管理员即可检测复用。身份无法列出的集群级组件报告为 `unknown` 并交给管理员脚本，脚本仅在缺失时安装。直接检测复用的 Prometheus 需要在其命名空间中具有 `monitoring.coreos.com` `prometheuses` get/list；Kubernetes 内置 `edit` 不包含该权限。共享 Gateway 仅在具有期望 GatewayClass 且同时为 `Accepted` 和 `Programmed` 时复用。Gateway ext_authz 以 live Gateway UID 为键：渲染策略使用 `/authorize/gateway/<uid>`，旧 `/cluster/<id>` 路径仍匹配。只有可读 provider policy（Istio `EnvoyFilter`、Envoy AI Gateway `SecurityPolicy`、Agentgateway policy）的每条 authorize 路径都匹配当前集群 ID 或 Gateway UID 时才复用，否则为 stale；不可读为 unknown，只能由同一集群或同一 Gateway UID 的管理员证据满足。stale/unknown 且编辑身份无法重写时作为 `gateway_repair` 交给管理员；该交接授予 policy 读取权限并记录 UID。UID 只为已 finalize 的集群持久化，draft 永不记录。管理员脚本的 bash 检测器在运行时读取相同路径。请求时无法为 Gateway UID 唯一确定集群则返回 `404`。model-service rewrite 可用性先使用未缓存 discovery，再使用管理员记录，然后 Lens 才决定是否可以应用 rewrite。
 
 检测顺序为实时状态 → Lens 命名空间中的 `lens-admin-verification` ConfigMap → `unknown`。
 管理员记录条目只有在组件 key 和版本与当前计划匹配时才会使用，版本比较与实时检测相同；
@@ -623,8 +628,9 @@ UI 标记为 **Reused admin verification**。拥有完整可见权限的身份�
 PV/PVC、Secret、Job、镜像预拉取、池、监控验证/dashboard）。`gateway.authz` 只能通过
 同一集群的条目满足，因为其 authorize 路径内嵌该 ID。`satisfied-record` operation
 在权限检查、脚本生成、verify、执行和完成阶段都视为已完成。分类由权限决定：权限充足时产生
-0 个管理员 operation；同一身份重新注册到保留命名空间且组件匹配时无需管理员。当共享
-Gateway 位于 Lens 命名空间时，operator Role 还授予 HTTPRoute 和 ConfigMap 写入；复用缺少
+0 个管理员 operation；同一身份重新注册到保留命名空间且组件匹配时无需管理员。命名空间检查
+在 SSAR 前归一化并去重，因此 cluster-admin 通配符不会产生错误的 `lens-namespace.rbac`
+operation。当共享 Gateway 位于 Lens 命名空间时，operator Role 还授予 HTTPRoute 和 ConfigMap 写入；复用缺少
 这些权限的命名空间会加入 `lens-namespace.rbac` 管理员 operation。planned/
 adopted 的 model-cache `local-disk`/`nfs` 卷会加入 `storage.satellites` operation，它是
 `lens_fallback`：所有必需检查通过且 evaluator 解析为 `lens` 时由 Lens 执行，否则提升到
@@ -1165,7 +1171,7 @@ adopted 的 model-cache `local-disk`/`nfs` 卷会加入 `storage.satellites` ope
 
 删除采用两阶段清理流程，使仅拥有命名空间级 `edit` kubeconfig 的用户在遇到需要编排平台管理员权限的集群级或跨命名空间清理时不会被阻塞：
 
-- **三个相互独立的选项（默认均为 `false`）**：`cleanDeployments` 清理池命名空间中的部署资源并保留命名空间、其 RBAC 和标记；`deleteLensNamespace` 删除 Lens 命名空间及其中所有组件；`deleteCrds` 仅删除 Lens 能够证明由自己创建的集群级 CRD。检测时已存在的 CRD 和被跳过的组件永远不会删除。任何选项都不会删除部署池命名空间（`lens-deploy-*`）。受保护命名空间（`default`、`kube-system`、`kube-public`、`kube-node-lease`、`istio-system`、`envoy-gateway-system`、`envoy-ai-gateway-system`、`agentgateway-system`）、kubeconfig/handoff 命名空间以及 `existing-secret:*` Secret 永远不会被删除。该集群的模型服务成员记录会被移除，Envoy AI Gateway 的 per-Gateway filter-config Secret 仅在无归属时删除。对于草稿集群，仍挂在其上的存储卷也会连同其 `PersistentVolumeClaim` 和 `PersistentVolume` 对象一起删除（底层 NFS 或主机路径文件因 `Retain` 回收策略而保留）。
+- **三个相互独立的选项（默认均为 `false`）**：`cleanDeployments` 清理池命名空间中的部署资源并保留命名空间、其 RBAC 和标记；`deleteLensNamespace` 删除 Lens 命名空间及其中所有组件，但若 Lens 未创建该命名空间，则只移除 Lens 拥有的资源并保留命名空间，同时给出 `lens_namespace_preexisting` 警告；`deleteCrds` 仅删除 Lens 能够证明由自己创建的集群级 CRD。检测时已存在的 CRD 和被跳过的组件永远不会删除。任何选项都不会删除部署池命名空间（`lens-deploy-*`）。受保护命名空间（`default`、`kube-system`、`kube-public`、`kube-node-lease`、`istio-system`、`envoy-gateway-system`、`envoy-ai-gateway-system`、`agentgateway-system`）、kubeconfig/handoff 命名空间以及 `existing-secret:*` Secret 永远不会被删除。该集群的模型服务成员记录会被移除，Envoy AI Gateway 的 per-Gateway filter-config Secret 仅在无归属时删除。对于草稿集群，仍挂在其上的存储卷也会连同其 `PersistentVolumeClaim` 和 `PersistentVolume` 对象一起删除（底层 NFS 或主机路径文件因 `Retain` 回收策略而保留）。
 - **阶段 B（编排平台管理员交接）**：如果任何必需的清理操作因 `403`/RBAC 权限不足而失败，Lens 会在 `marker.namespace` 中检查完成标记 `ConfigMap`（`lens-admin-cleanup-<cluster_id>`），验证其 `clusterId`、`status: "completed"`、`cleanupDigest` 及所有未验证操作。若尚未完成，Lens 返回 `409 cluster_admin_cleanup_required`（RFC-7807），并在响应中包含幂等清理脚本 `script`、`cleanupDigest`、`operations`、`completedOperations`、`marker`、`canVerifyMarker` 和 `confirmRequired`，供编排平台管理员执行脚本后重试删除。`partial` marker 在 digest 匹配且已完成 operation 包含命名空间删除时，证明命名空间级清理；该命名空间中的所有命名空间级对象都视为已移除，即使已无法探测。
 - **离线/不可达回退**：如果删除时集群不可达，Lens 返回 `502 cluster_gateway_cleanup_failed`，并在错误载荷中附带幂等 `script` 和 `cleanupDigest`。传入 `confirmAdminCleanup=true` 可确认已完成手动清理并移除 Lens 注册记录。
 

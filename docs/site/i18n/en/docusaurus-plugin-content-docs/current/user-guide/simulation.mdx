@@ -62,6 +62,11 @@ Pod (`up` plus two samples of the vLLM/SGLang running-request gauge) before
 sending traffic. A timeout warns and continues, and the wait is cancellable.
 When the benchmark fails, the reported error names the first request error (HTTP
 status/title/detail) or the tool's last `ERROR` line instead of a raw pod tail.
+The live Replay Monitor tails AIPerf's `profile_export.jsonl`. A Model Service
+target is also checked with the Gateway traffic blocker before traffic: a stale
+or unknown ext_authz policy stops the run and shows the `gateway_repair` handoff.
+Failed or cancelled runs that produced a partial report keep its report
+artifacts, and `run-manifest.yaml` records the final status.
 
 ## Read the result
 

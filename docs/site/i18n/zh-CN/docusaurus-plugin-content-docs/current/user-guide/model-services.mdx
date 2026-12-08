@@ -283,12 +283,17 @@ Lens 通过 SubjectAccessReview（SSAR）权限检查（`canManageGatewayInfra`�
 当 Non-Admin 集群无法直接应用 Kubernetes 变更时，Lens 会将期望状态保存在数据库中，并为编排平台管理员生成幂等的 `bash` + `kubectl` + `helm` 交接脚本：
 
 1. **触发交接**：在 Non-Admin 集群上发布、更新、流量分配、启停或删除模型服务、修复 Gateway 或更新 IPP 配置时，系统会返回 `admin_handoff_required` 状态，而不是直接抛出 `403` 错误。
-2. **交付脚本**：打开交接抽屉或面板，点击 **Download `.sh`**（下载 `.sh`）、**Copy**（复制）脚本，或 **View operation details**（查看操作详情，包括待执行操作和期望状态哈希）。
+2. **交付脚本**：打开交接抽屉或面板，点击 **Download `.sh`**（下载 `.sh`）、**Copy**（复制）脚本，或 **View operation details**（查看操作详情，包括待执行操作和期望状态哈希）。**Copy（复制）**会把脚本包在 child bash here-document 中，因此 `exit` 或 `set -e` 失败不会关闭粘贴脚本的终端；下载的 `.sh` 可直接运行。
 3. **验证完成**：编排平台管理员运行脚本后，点击 **Re-check**（重新检查，或调用验证接口）。Lens 会检查集群可写命名空间中的非涉密完成标记 `ConfigMap`，并结合实时 Gateway HTTP 路由检查确认路由已生效。
 
 当 Lens 能读取每个待处理的 Gateway 命名空间 route/model 对象且它们都带匹配的
 `lens.llm-d.ai/content-hash` 时，即使没有 marker 也会报告 **Synced**。升级前创建的对象
 没有该注解（已发布组的首次升级），因此升级后可能要求执行一次 route 交接。
+
+`authzState` 为 **stale** 或 **unknown** 表示共享 Gateway 的 ext_authz 策略无法证明指向
+当前 Gateway。ext_authz 路径使用 live Gateway UID，修复交接在运行时解析该 UID。在应用
+`gateway_repair` 交接（同时授予 provider policy 读取权限）前，Simulation、Evaluation 和
+Model Service 启动会在测量流量前被阻止，并显示修复交接。
 
 ## 权限
 

@@ -124,6 +124,13 @@ recover hostPath/NFS even without the cluster-scoped PV; an annotation-only
 prefill is marked unverified and the real home PV is still checked before any
 write.
 
+A volume adopted from an administrator-prepared PVC/PV is read-only to Lens. It
+is never relabelled, annotated, or replaced, and deleting it keeps the PVC, PV,
+and files regardless of the file or PV options while removing only Lens
+satellites. Status also resolves an adopted object by its recorded PVC/PV name
+when it has no Lens ownership label; a restricted namespace shows a degraded
+status for that namespace instead of blanking every volume.
+
 ## Model cache
 
 Use [Model cache](/user-guide/model-cache) when you need to manage downloaded model weights themselves. That page covers cache entries and download logs, while **Storage** manages the underlying reusable volumes.

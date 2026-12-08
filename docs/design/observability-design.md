@@ -201,6 +201,8 @@ The response contains `observed_at` and `stale`. After a frontend request fails,
 
 Deployment monitoring shares the deployment bootstrap-marker rule: a completed marker in a pool namespace remains valid across Lens registrations, and EPP coverage prefers live ClusterRoleBindings, then the marker's explicit account list or `namespace_serviceaccounts` scope. ServiceMonitor and PodMonitor selector labels are read per kind from the administrator record, then the live detection cache. When a reused external Prometheus's labels are unknown, the status item carries `warnings` and the deployment observability panel shows them; the deployment worker applies the same labels when it creates monitors.
 
+A reused kube-prometheus-stack is discovered by component type rather than only the Lens `instance=llmd` label: Prometheus and Alertmanager are recognized through their CR-managed StatefulSets/Pods, companion workloads are excluded, and Grafana dashboards are read from the sidecar's placement namespace (falling back to the Lens namespace) with the sidecar's label. Components that cannot be determined are reported as `unknown` and are not counted as failures in the aggregate stack status.
+
 ### 5. Backend API
 
 Base path: `/api/monitoring/cluster-stack`. Time is uniformly UTC ISO 8601. Unknown fields are rejected by Pydantic.

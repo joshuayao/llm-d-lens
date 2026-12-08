@@ -540,7 +540,7 @@ asyncio.run(main())
 
     AIPerf 始终传递 `--use-server-token-count`、`--slice-duration 1.0` 和 `--streaming`。在兼容 `inferencex-agentx-mvp` 的负载（兼容的 Weka subagent 公开数据集以及 Concurrency Slots 模式下的 `mooncake_trace`）上，还会传递 `--scenario inferencex-agentx-mvp`，并在 `duration_seconds < 900` 或使用本地 `mooncake_trace` 时附加 `--unsafe-override`。对于 `endpoint_mode: deployment`，还会传递 `--no-server-metrics`，因为其集群内 Kubernetes 发现无法信任 API server CA，且 Lens 忽略该导出。
 
-    在发送流量前，启用 server telemetry 的集群内部署运行最多等待 `SIMULATION_SCRAPE_READY_TIMEOUT_SECONDS`（默认 90 秒），直到 Prometheus 已抓取每个服务 Pod：`up == 1`，并且 `vllm:num_requests_running` 或 `sglang:num_running_reqs` 在 30 秒内至少有两个样本。超时会记录警告并继续；等待可取消。命令失败时，错误信息报告首个逐请求错误（HTTP 状态/标题/详情）或工具最后一条 `ERROR`，而不是原始 Pod 尾部日志。测试后遥测窗口在最后一个成功请求完成处结束（最少 5 秒）；全部失败的运行会延伸到阶段结束后 10 秒。
+    在发送流量前，启用 server telemetry 的集群内部署运行最多等待 `SIMULATION_SCRAPE_READY_TIMEOUT_SECONDS`（默认 90 秒），直到 Prometheus 已抓取每个服务 Pod：`up == 1`，并且 `vllm:num_requests_running` 或 `sglang:num_running_reqs` 在 30 秒内至少有两个样本。超时会记录警告并继续；等待可取消。命令失败时，错误信息报告首个逐请求错误（HTTP 状态/标题/详情）或工具最后一条 `ERROR`，而不是原始 Pod 尾部日志。实时 tail 为 AIPerf 的 `profile_export.jsonl`。Model Service 目标在发送流量前经过 Gateway traffic blocker；stale/unknown `authzState` 会停止运行并显示 `gateway_repair` 交接。测试后遥测窗口在最后一个成功请求完成处结束（最少 5 秒）；全部失败的运行会延伸到阶段结束后 10 秒。失败或取消但已有部分报告的运行保留报告产物，生成的 `run-manifest.yaml` 记录终态。
 
     ```json
     {

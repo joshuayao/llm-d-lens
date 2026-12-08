@@ -221,6 +221,9 @@ python -m llm_d_lens.evaluation.benchmark_evidence --run-id <evaluate-run-uuid> 
 
 任务进度自动更新。需要重新检查部署是否就绪时，点击 **Refresh deployment status and details**。
 
+对于 Model Service 目标，开始流量前还会调用 Gateway traffic blocker：ext_authz 为 stale 或
+unknown 时，启动会停止并显示 `gateway_repair` 交接，向导在交接应用前禁用 **Launch evaluation**。
+
 ## 重试、继续或停止运行
 
 | 目标 | 操作 |

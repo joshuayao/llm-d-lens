@@ -28,6 +28,13 @@ description: 安装监控、打开仪表盘并查看部署性能。
 6. 如果 `non_admin` 模式下组件缺失或降级，点击 **Install（安装）** 或 **Reinstall（重装）** 打开**编排平台管理员安装 / 修复脚本**模态对话框（页面加载时不内联渲染脚本面板，健康集群不显示 **Install**/**Reinstall** 按钮）。使用 **Copy（复制）**、**Download `.sh`（下载 `.sh`）** 以及默认展开的操作详情将脚本交接给编排平台管理员执行，执行后点击 **Re-check（重新检查）**（或点击 **Close（关闭）** 关闭弹窗）。
 7. 当这些按钮针对当前状态出现时，使用**刷新**、**重试**或**重新检查**。
 
+**Copy（复制）**会把管理员脚本包在 child bash here-document 中，因此 `exit` 或 `set -e` 失败不会关闭粘贴脚本的终端；下载的 `.sh` 可直接运行。
+
+复用的 `kube-prometheus-stack` 按组件类型发现，而不只依赖 Lens 的 `instance=llmd` 标签。
+Prometheus 与 Alertmanager 通过其 CR 管理的 StatefulSet/Pod 识别，伴随工作负载不会被误认作
+服务器；Grafana dashboard 从 sidecar 的 placement 命名空间读取（回退到 Lens 命名空间），
+使用 sidecar 标签。无法判断的组件显示为 **Unknown**，不计为失败。
+
 ## 安装集群可观测性技术栈
 
 1. 在**集群**标签中，选择目标集群。

@@ -96,19 +96,37 @@ on …)**. A retained storage volume is offered as an adopted volume; Lens asks 
 hostPath/NFS only when the retained PersistentVolume's source cannot be read, and
 records whether you supplied it.
 
+An administrator-prepared plain llm-d namespace is reused by default rather than
+re-prompted for installation. Lens accepts a Gateway of any class whose
+controller matches the planned provider, records its `gatewayClassName`, and
+never applies or rewrites a foreign Gateway; it only adds Lens IPP, authz, and
+route resources around it. Unlabelled bound PVCs are offered as default-adopted
+administrator storage with `namespaceMode: existing` and their `storageName`
+preserved. Reusable steps stay behind compact summaries; a picker appears only
+when candidates are ambiguous or unverifiable.
+
 Lens resolves a retained storage source from a readable PersistentVolume, then
 the same cluster's administrator record, then a retained Lens storage record, and
 finally the PVC annotation. The annotation only prefills the wizard and is marked
 unverified; every write re-checks the live home PV and refuses a mismatch. A
 recorded HF Secret name is reused even when listing Secrets is denied. Gateway
-ext_authz is per Lens cluster record: a readable provider policy is reused only
-when its authorize path targets this cluster; an unreadable policy needs a
-same-cluster administrator verification or is planned again. The administrator
-script's detector applies the same rule, so it re-renders a policy that still
-targets another cluster. When the shared Gateway is in the Lens namespace, the
+ext_authz is keyed by the live Gateway UID (`/authorize/gateway/<uid>`), with the
+legacy cluster path still accepted. A readable policy matches only when every
+authorize path targets this cluster or Gateway; otherwise it is stale, and an
+unreadable policy is unknown. Unknown needs same-cluster or same-Gateway-UID
+administrator evidence or is planned again. A gateway-repair handoff also grants
+policy read and records the UID; the UID is persisted only for a finalized
+cluster, and a draft never claims one. The administrator detector applies the
+same rule at runtime. When the shared Gateway is in the Lens namespace, the
 `lens-namespace-operator` Role also grants HTTPRoute and ConfigMap writes;
 reusing a namespace without them adds the `lens-namespace.rbac` administrator
 step.
+
+An adopted administrator-owned PVC/PV is read-only to Lens: it is never
+relabelled, annotated, or replaced, and deleting the volume keeps the PVC/PV and
+files while removing only Lens satellites. Choosing **Delete lens namespace** on
+a namespace Lens did not create removes Lens-owned resources inside it but keeps
+the namespace with a `lens_namespace_preexisting` notice.
 
 When your identity cannot list cluster-scoped CRDs, Lens falls back to API
 discovery: a served resource is ready, a definitive not-served answer is missing,
@@ -270,7 +288,8 @@ contain only the `lens-namespace-operator` Role/RoleBinding and the
 completion marker. Until that script runs, the Secret appears under your operations as
 waiting for the administrator (`awaitingAdmin`), not as a blocker. If a marker verifies but the
 grant is still missing, Lens blocks the operation and asks you to regenerate and
-re-run the latest script.
+re-run the latest script. Namespace checks are de-duplicated before SSAR, so a
+cluster-admin wildcard does not produce a false `lens-namespace.rbac` step.
 
 The same step also covers model-service HTTPRoute and ConfigMap writes when the
 shared Gateway lives in the Lens namespace. The model-service handoff script
@@ -548,7 +567,7 @@ uses the normal delete flow.
    - If your kubeconfig has permission to delete all selected resources, Lens removes them and deletes the registration immediately.
    - If your namespace-scoped `edit` kubeconfig cannot delete cluster-scoped or cross-namespace resources (or the cluster is unreachable), the modal switches to **Orchestration administrator cleanup required** (or **Cluster unreachable** when offline).
 5. When **Orchestration administrator cleanup required** or **Cluster unreachable** appears:
-   - Copy or download the idempotent cleanup script and send it to an orchestration administrator to run.
+   - Copy or download the idempotent cleanup script and send it to an orchestration administrator to run. **Copy** wraps the script in a child bash here-document, so `exit`, `return`, or a `set -e` failure cannot close the terminal that pasted it; the downloaded `.sh` runs directly.
    - Once the orchestration administrator runs the script, click **Re-check & Delete** (or **Retry & Delete** when unreachable) to verify the completion marker and remove the registration.
    - If the completion marker cannot be verified automatically (`unconfirmed`) or the cluster is unreachable, check the explicit confirmation box and click **Confirm & Delete Record** to remove the registration from Lens.
    - A `partial` marker still proves namespace-scoped cleanup when it records that the namespace itself was deleted: every namespace-scoped object in that namespace is treated as removed even if your kubeconfig can no longer probe it.

@@ -1055,7 +1055,9 @@ model-service administrator handoff reconciles the Role additively with `kubectl
 auth reconcile`, so an existing grant is extended rather than replaced. A
 member-namespace `ReferenceGrant` or `InferenceModelRewrite` that Lens applies
 online to a permitted member namespace remains in the manifest hash but is not
-reported as a pending administrator operation.
+reported as a pending administrator operation. Namespace checks are normalized
+and de-duplicated before SSAR, so a cluster-admin wildcard does not produce a
+false `lens-namespace.rbac` step.
 
 The completion marker ConfigMap is read with the edit identity. When it lives in
 the Lens namespace, `lens-namespace-operator` includes a name-scoped
@@ -1187,6 +1189,13 @@ Detection decides reuse versus install in the chosen namespace:
   only when exactly one candidate is labelled) → reuse; absent → Lens installs
   Grafana (`monitoring.grafana`) wired to the Prometheus datasource.
 
+Observability for a reused kube-prometheus-stack discovers components by type,
+not only the `instance=llmd` label: Prometheus and Alertmanager are found as
+their CR-managed StatefulSets/Pods, companion workloads are not mistaken for the
+server, and dashboards are read from the Grafana placement namespace (with the
+Lens namespace as fallback) using the sidecar's label. Components that cannot be
+determined are reported as `unknown` and are not counted as failures.
+
 When a stack is reused, Lens labels its own ServiceMonitors/PodMonitors with the
 existing Prometheus's `serviceMonitorSelector`/`podMonitorSelector` match labels
 (for example `release=monitoring`). Dashboard ConfigMaps (the cluster overview,
@@ -1304,19 +1313,22 @@ existing installation is reused rather than duplicated. A shared Gateway is
 reused only when it has the expected GatewayClass and is both `Accepted` and
 `Programmed`; a wrong class or unready Gateway is reapplied, and the same
 expected-class plus conditions rule applies to reusing a provider from an
-existing GatewayClass. Gateway ext_authz is per Lens cluster record. A readable
-provider policy (Istio `EnvoyFilter`, Envoy AI Gateway `SecurityPolicy`,
-Agentgateway policy) is reused only when every authorize path targets the current
-cluster id; a stale or foreign policy is planned again and, when the edit
-identity cannot write it, handed to the administrator as `gateway_repair`. When
-the policy is unreadable, only an administrator verification entry written for
-the same cluster id may satisfy it; otherwise the component stays unknown and is
-planned. `gateway.authz` is record-provable only through that cluster-specific
-entry. The administrator script's bash detector applies the same rule: it reads
-the provider policy's authorize path (Istio `EnvoyFilter`, Envoy AI Gateway
-`SecurityPolicy`, Agentgateway policy) and records a foreign or missing cluster
-id as absent, so the script re-renders the policy for this cluster instead of
-skipping it.
+existing GatewayClass. Gateway ext_authz is keyed by the live Gateway UID:
+rendered policies use `/internal/model-gateway/authorize/gateway/<uid>`, while
+the legacy `/cluster/<id>` path still matches. The UID is resolved when the
+administrator script runs and is persisted for the finalized cluster; a draft
+never records one. A readable provider policy (Istio `EnvoyFilter`, Envoy AI
+Gateway `SecurityPolicy`, Agentgateway policy) is reused only when every
+authorize path matches the current cluster id or live Gateway UID. A readable
+policy that matches neither is stale; an unreadable policy is unknown. An
+unknown policy is satisfied only by same-cluster or same-Gateway-UID
+administrator-record evidence; otherwise the component stays unknown and is
+planned. `gateway.authz` is record-provable only through that evidence. The
+administrator script's bash detector applies the same rule at runtime and
+records the UID with its evidence, so a stale policy is re-rendered instead of
+skipped. A `gateway_repair` handoff grants read on the provider policy resource
+as well as route writes. Request-time resolution that cannot identify exactly one
+cluster for a Gateway UID returns `404`.
 
 When a restricted identity cannot list cluster-scoped CRDs, CRD presence falls
 back to API discovery (`kubectl api-resources`): every required resource served
@@ -1349,7 +1361,19 @@ Suggestions cover the Gateway, accelerators, monitoring/Grafana, an existing HF
 Secret (name and namespace only, never values), storage `adoptExisting`, and the
 authz/pre-pull tri-state (`true`/`false` proven, `null` unverifiable so the
 wizard keeps its choice). Each component carries a state and a `source` of
-`live`, `admin-record`, `legacy-marker`, or `unknown`.
+`live`, `admin-record`, `legacy-marker`, or `unknown`. Inspection also returns
+`gatewayCandidates` and `monitoringCandidates`; the wizard shows a picker only
+when more than one candidate is plausible.
+
+An administrator-prepared plain llm-d namespace is reused by default, not
+re-prompted for installation. Any GatewayClass whose controller maps to the
+planned provider is accepted and its `gatewayClassName` is recorded; a foreign
+Gateway is never applied or rewritten, and Lens only adds its own IPP, authz, and
+route resources around it. Restricted identities resolve CRDs through API
+discovery. Unlabelled bound PVCs are offered as default-adopted administrator
+storage with `namespaceMode: existing` and their `storageName` preserved; the
+wizard hides reusable steps behind compact summaries and keeps a picker only
+when candidates are ambiguous or unverifiable.
 
 Evidence precedence is live detection, then `lens-admin-verification`, then the
 newest completed legacy `lens-admin-handoff-*` marker for the namespace. The
@@ -1377,9 +1401,12 @@ write path re-reads the live home PV and refuses a mismatch or unreadable PV
 before creating or resetting a satellite. Deleting a volume with **Keep PV and
 PVC** rewrites the annotation from the live PV before removing the record, so a
 later reuse does not need the cluster-scoped PV. A recorded HF Secret name is
-reused even when listing Secrets is denied. The accelerator monitor reconcile
-also removes legacy Lens-labelled per-cluster ServiceMonitors for the same
-provider.
+reused even when listing Secrets is denied. An adopted administrator-owned home
+PVC/PV is marked `adoptedForeign`: Lens never creates, relabels, annotates, or
+replaces it, and deleting the volume ignores the file/PV options, keeps the PVC,
+PV, and files, and removes only Lens satellites. The accelerator monitor
+reconcile also removes legacy Lens-labelled per-cluster ServiceMonitors for the
+same provider.
 
 ### Tokenless completion and draft discard
 
@@ -1550,7 +1577,9 @@ Cluster deletion offers three independent options, all unchecked by default:
 
 1. clean deployment resources in pool namespaces (namespaces, RBAC, and markers
    are kept);
-2. delete the lens namespace and every component inside it;
+2. delete the lens namespace and every component inside it; when Lens did not
+   create that namespace, only Lens-owned resources inside it are removed and
+   the namespace is kept with a `lens_namespace_preexisting` notice;
 3. delete cluster-scoped CRDs only when Lens can prove it created them (a CRD
    that already existed at detection time is never deleted).
 
@@ -1640,9 +1669,13 @@ another live volume. A Released satellite PV with a stale claimRef is recovered
 by the shared recovery block in admin scripts, Lens direct execution, and the
 deploy bootstrap; non-Lens PV/PVC objects are refused rather than modified.
 
-The Storage list reports `satelliteReadiness` as **Ready in X/Y pool namespaces**,
-cached briefly and falling back to bounded per-namespace reads for restricted
-identities. With satellites pre-created, a deployment mounting model-cache storage
+Storage status resolves a live PVC/PV to a volume by the volume id or an accepted
+owner alias, or by the recorded PVC/PV name when an adopted administrator object
+has no Lens label. Reads are scoped to the volume namespaces rather than an
+all-namespace list, and a forbidden namespace degrades only that namespace's
+status instead of blanking every volume. The Storage list reports
+`satelliteReadiness` as **Ready in X/Y pool namespaces**, cached briefly and
+falling back to bounded per-namespace reads for restricted identities. With satellites pre-created, a deployment mounting model-cache storage
 needs no administrator for binding. The planned storage volume is registered (and
 satellites pre-created) only after completion's missing-operation and token checks
 pass, so a `409` leaves no storage record behind.

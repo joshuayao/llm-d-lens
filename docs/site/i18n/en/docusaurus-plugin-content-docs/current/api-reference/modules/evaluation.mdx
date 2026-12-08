@@ -381,7 +381,9 @@ require serving monitoring readiness before starting traffic. Preparation uses
 the resolved `wait_timeout_seconds` budget (600 seconds for legacy records with
 no budget); this is separate from each benchmark invocation's execution limit.
 Every discovered serving Pod needs `up=1` and two inference gauge samples, and a
-discovered EPP service needs a healthy target. Setup errors or timeout fail the
+discovered EPP service needs a healthy target. A Model Service target also runs
+the Gateway traffic blocker first; stale/unknown ext_authz fails the run before
+traffic with the `gateway_repair` handoff. Setup errors or timeout fail the
 queued run before traffic. Poll run details for `phase=preparing-monitoring`,
 `heartbeat_at` and `monitoring.message`; HTTP submission still returns 202.
 
