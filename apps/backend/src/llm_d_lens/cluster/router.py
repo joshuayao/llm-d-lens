@@ -6359,9 +6359,12 @@ async def model_secrets(
     cluster_id: str = Query(..., alias="clusterId", min_length=1, max_length=128),
 ) -> dict[str, object]:
     cluster = registry.require_cluster(cluster_id)
+    items, warnings = await service.list_model_secrets(cluster)
     return {
         "hostManagedAvailable": (Path.home() / ".cache" / "huggingface" / "token").is_file(),
-        "items": await service.list_model_secrets(cluster),
+        "items": items,
+        "partial": bool(warnings),
+        "warnings": warnings,
     }
 
 

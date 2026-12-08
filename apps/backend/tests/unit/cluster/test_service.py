@@ -1449,13 +1449,93 @@ async def test_model_secret_discovery_returns_external_coordinates_without_value
         return CommandResult(("kubectl",), 0, json.dumps(payload), "")
 
     monkeypatch.setattr(service, "run_kubectl", fake_kubectl)
-    result = await service.list_model_secrets(SimpleNamespace(id="cluster"))
+    items, warnings = await service.list_model_secrets(SimpleNamespace(id="cluster"))
 
-    assert result == [
+    assert warnings == []
+    assert items == [
         {"namespace": "llm-d-bench-failed-deployment", "name": "llm-d-hf-token", "createdAt": ""},
         {"namespace": "llm-d-bench-storage-e97867eb", "name": "hf-token-544aeb47", "createdAt": "now"},
         {"namespace": "models", "name": "huggingface", "createdAt": "now"},
     ]
+
+
+@pytest.mark.asyncio
+async def test_list_model_secrets_falls_back_to_lens_namespaces_when_cluster_wide_list_is_forbidden(monkeypatch):
+    def _secret(namespace: str, name: str) -> dict:
+        return {
+            "metadata": {"namespace": namespace, "name": name, "creationTimestamp": "now"},
+            "data": {"HF_TOKEN": "value"},
+        }
+
+    namespaces = {"lens-ns": ["lens-hf"], "hf-ns": ["shared-hf"]}
+    calls: list[list[str]] = []
+
+    async def fake_kubectl(argv, **_kwargs):
+        cmd = [str(item) for item in argv]
+        calls.append(cmd)
+        if "-A" in cmd:
+            return CommandResult(tuple(cmd), 1, "", "Error from server (Forbidden): forbidden")
+        namespace = cmd[cmd.index("--namespace") + 1]
+        return CommandResult(
+            tuple(cmd), 0, json.dumps({"items": [_secret(namespace, name) for name in namespaces[namespace]]}), ""
+        )
+
+    monkeypatch.setattr(service, "run_kubectl", fake_kubectl)
+    cluster = SimpleNamespace(
+        id="cluster",
+        lens_namespace="lens-ns",
+        hf_token_secret_namespace="hf-ns",  # noqa: S106 - namespace fixture
+    )
+
+    items, warnings = await service.list_model_secrets(cluster)
+
+    assert warnings == ["Cluster-wide Secret listing is not permitted; only Lens namespaces were scanned."]
+    assert items == [
+        {"namespace": "hf-ns", "name": "shared-hf", "createdAt": "now"},
+        {"namespace": "lens-ns", "name": "lens-hf", "createdAt": "now"},
+    ]
+    assert calls[0] == ["get", "secrets", "-A", "-o", "json"]
+    listed = [call[call.index("--namespace") + 1] for call in calls[1:]]
+    assert listed == ["lens-ns", "hf-ns"]
+
+
+@pytest.mark.asyncio
+async def test_list_model_secrets_returns_a_partial_list_with_a_warning(monkeypatch):
+    async def fake_kubectl(argv, **_kwargs):
+        cmd = [str(item) for item in argv]
+        if "-A" in cmd:
+            return CommandResult(tuple(cmd), 1, "", "Error from server (Forbidden): forbidden")
+        if cmd[cmd.index("--namespace") + 1] == "readable-ns":
+            return CommandResult(
+                tuple(cmd),
+                0,
+                json.dumps(
+                    {
+                        "items": [
+                            {
+                                "metadata": {"namespace": "readable-ns", "name": "hf"},
+                                "data": {"HF_TOKEN": "value"},
+                            }
+                        ]
+                    }
+                ),
+                "",
+            )
+        return CommandResult(tuple(cmd), 1, "", "Error from server (Forbidden): forbidden")
+
+    monkeypatch.setattr(service, "run_kubectl", fake_kubectl)
+    cluster = SimpleNamespace(
+        id="cluster",
+        lens_namespace="readable-ns",
+        hf_token_secret_namespace="locked-ns",  # noqa: S106 - namespace fixture
+    )
+
+    items, warnings = await service.list_model_secrets(cluster)
+
+    assert items == [{"namespace": "readable-ns", "name": "hf", "createdAt": ""}]
+    assert warnings
+    assert any("locked-ns" in warning for warning in warnings)
+    assert any("Cluster-wide Secret listing is not permitted" in warning for warning in warnings)
 
 
 # --- Create Cluster wizard: proxy settings + HF token secret creation ---

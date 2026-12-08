@@ -310,7 +310,7 @@ async def hf_token_secret_status(cluster: registry.Cluster) -> str:
     return "present" if (result.stdout or "").strip() else "missing"
 
 
-async def list_model_secrets(cluster: registry.Cluster) -> list[dict[str, str]]:
+async def list_model_secrets(cluster: registry.Cluster) -> tuple[list[dict[str, str]], list[str]]:
     """List external Secret coordinates containing HF_TOKEN without exposing values.
 
     Deliberately does not filter namespaces by name/prefix: the Create Cluster
@@ -320,23 +320,76 @@ async def list_model_secrets(cluster: registry.Cluster) -> list[dict[str, str]]:
     namespace this cluster's kubeconfig can see is returned; ``kubectl get
     secrets -A`` already only returns what the credentials are authorized
     to list.
+
+    A namespace-scoped identity cannot list secrets cluster-wide. That ``403``
+    must not fail the wizard: fall back to the namespaces Lens uses for this
+    cluster and return whatever is readable, with a warning for the partial
+    result.
     """
+
+    def _collect(payload: Any) -> list[dict[str, str]]:
+        secrets: list[dict[str, str]] = []
+        for item in (payload or {}).get("items", []) if isinstance(payload, Mapping) else []:
+            metadata = item.get("metadata") or {}
+            namespace = str(metadata.get("namespace") or "default")
+            if "HF_TOKEN" not in (item.get("data") or {}):
+                continue
+            secrets.append(
+                {
+                    "namespace": namespace,
+                    "name": str(metadata.get("name") or ""),
+                    "createdAt": str(metadata.get("creationTimestamp") or ""),
+                }
+            )
+        return secrets
+
     result = await run_kubectl(["get", "secrets", "-A", "-o", "json"], cluster_id=cluster.id, timeout=30)
-    payload = json_output(result, "model credential discovery")
-    secrets = []
-    for item in payload.get("items", []):
-        metadata = item.get("metadata") or {}
-        namespace = str(metadata.get("namespace") or "default")
-        if "HF_TOKEN" not in (item.get("data") or {}):
-            continue
-        secrets.append(
-            {
-                "namespace": namespace,
-                "name": str(metadata.get("name") or ""),
-                "createdAt": str(metadata.get("creationTimestamp") or ""),
-            }
+    if result.returncode == 0:
+        secrets = _collect(json_output(result, "model credential discovery"))
+        return sorted(
+            (item for item in secrets if item["name"]), key=lambda item: (item["namespace"], item["name"])
+        ), []
+    if not _is_forbidden_output(result):
+        # Non-permission failures keep the previous explicit error.
+        json_output(result, "model credential discovery")
+        return [], []
+
+    warnings: list[str] = ["Cluster-wide Secret listing is not permitted; only Lens namespaces were scanned."]
+    namespaces = list(
+        dict.fromkeys(
+            namespace
+            for namespace in (
+                _deletion_lens_namespace(cluster),
+                getattr(cluster, "hf_token_secret_namespace", None),
+                _safe_kubeconfig_namespace(cluster.id),
+            )
+            if namespace
         )
-    return sorted((item for item in secrets if item["name"]), key=lambda item: (item["namespace"], item["name"]))
+    )
+    secrets: list[dict[str, str]] = []
+    for namespace in namespaces:
+        try:
+            namespaced = await run_kubectl(
+                ["get", "secrets", "--namespace", namespace, "-o", "json"],
+                cluster_id=cluster.id,
+                timeout=15,
+            )
+        except (FileNotFoundError, TimeoutError, OSError):
+            warnings.append(f"Could not list secrets in namespace '{namespace}'.")
+            continue
+        if namespaced.returncode != 0:
+            warnings.append(
+                f"Secrets in namespace '{namespace}' are not readable with this kubeconfig; the list may be incomplete."
+            )
+            continue
+        try:
+            secrets.extend(_collect(json_output(namespaced, "model credential discovery")))
+        except ClusterOverviewError:
+            warnings.append(f"Secrets in namespace '{namespace}' returned an invalid response.")
+    if not namespaces:
+        warnings.append("The kubeconfig cannot list secrets cluster-wide and no Lens namespace is known.")
+    unique = {(item["namespace"], item["name"]): item for item in secrets if item["name"]}
+    return sorted(unique.values(), key=lambda item: (item["namespace"], item["name"])), warnings
 
 
 def json_output(result: CommandResult, label: str) -> Any:
