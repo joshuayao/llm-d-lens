@@ -1,10 +1,12 @@
 """Tests for storage volume provisioning/deletion service logic."""
 
 import json
+import subprocess
 from dataclasses import dataclass
 
 import pytest
 
+from llm_d_lens.infrastructure.process import CommandResult
 from llm_d_lens.storage import service as storage_service
 from llm_d_lens.storage.contracts import (
     DynamicPvcSpec,
@@ -367,7 +369,8 @@ async def test_storage_resource_statuses_nests_bound_pv_under_pvc(monkeypatch):
     async def fake_list_resources(resource, **kwargs):
         assert kwargs["cluster_id"] == "cluster-1"
         if resource == "persistentvolumeclaims":
-            assert kwargs["all_namespaces"] is True
+            assert kwargs.get("namespace") == "llm-d-bench-storage"
+            assert kwargs.get("all_namespaces") is not True
             return [
                 {
                     "kind": "PersistentVolumeClaim",
@@ -387,7 +390,7 @@ async def test_storage_resource_statuses_nests_bound_pv_under_pvc(monkeypatch):
                     "status": {"phase": "Bound", "capacity": {"storage": "100Gi"}},
                 }
             ]
-        assert kwargs["selector"] == "prism.ai/storage-volume-id,!prism.ai/storage-mount-namespace"
+        assert "prism.ai/storage-volume-id" in str(kwargs.get("selector") or "")
         return [
             {
                 "kind": "PersistentVolume",
@@ -498,6 +501,233 @@ async def test_storage_resource_statuses_excludes_satellite_pvcs_and_pvs(monkeyp
     assert len(claims) == 1
     assert claims[0]["namespace"] == "llm-d-bench-storage"
     assert claims[0]["persistentVolume"]["name"] == "prism-storage-storage-abc"
+
+
+@pytest.mark.asyncio
+async def test_storage_resource_statuses_resolves_an_alias_labelled_adopted_pair(monkeypatch):
+    volume = _local_disk_volume(id="storage-new", pvcName="retained-pvc", pvName="retained-pv")
+    monkeypatch.setattr(
+        storage_service,
+        "_accepted_satellite_owner_ids",
+        lambda item, store=None: {item.id, "storage-old"},
+    )
+
+    async def fake_list_resources(resource, **kwargs):
+        if resource == "persistentvolumeclaims":
+            return [
+                {
+                    "kind": "PersistentVolumeClaim",
+                    "metadata": {
+                        "name": "retained-pvc",
+                        "namespace": "llm-d-bench-storage",
+                        "labels": {"prism.ai/storage-volume-id": "storage-old"},
+                    },
+                    "spec": {"volumeName": "retained-pv"},
+                    "status": {"phase": "Bound"},
+                }
+            ]
+        return [
+            {
+                "kind": "PersistentVolume",
+                "metadata": {"name": "retained-pv", "labels": {"prism.ai/storage-volume-id": "storage-old"}},
+                "spec": {"claimRef": {"namespace": "llm-d-bench-storage", "name": "retained-pvc"}},
+                "status": {"phase": "Bound"},
+            }
+        ]
+
+    monkeypatch.setattr(storage_service, "list_resources", fake_list_resources)
+
+    statuses = await storage_service.storage_resource_statuses([volume])
+
+    claims = statuses[volume.id]["persistentVolumeClaims"]
+    assert len(claims) == 1
+    assert claims[0]["name"] == "retained-pvc"
+    assert claims[0]["persistentVolume"]["name"] == "retained-pv"
+
+
+@pytest.mark.asyncio
+async def test_storage_resource_statuses_resolves_an_unlabelled_adopted_pvc_by_name(monkeypatch):
+    volume = _local_disk_volume(id="storage-new", pvcName="retained-pvc", pvName="retained-pv")
+
+    async def fake_list_resources(resource, **kwargs):
+        if resource == "persistentvolumeclaims":
+            return [
+                {
+                    "kind": "PersistentVolumeClaim",
+                    "metadata": {"name": "retained-pvc", "namespace": "llm-d-bench-storage"},
+                    "spec": {"volumeName": "retained-pv"},
+                    "status": {"phase": "Bound"},
+                }
+            ]
+        return [
+            {
+                "kind": "PersistentVolume",
+                "metadata": {"name": "retained-pv"},
+                "spec": {"claimRef": {"namespace": "llm-d-bench-storage", "name": "retained-pvc"}},
+                "status": {"phase": "Bound"},
+            }
+        ]
+
+    monkeypatch.setattr(storage_service, "list_resources", fake_list_resources)
+
+    statuses = await storage_service.storage_resource_statuses([volume])
+
+    claims = statuses[volume.id]["persistentVolumeClaims"]
+    assert len(claims) == 1
+    assert claims[0]["name"] == "retained-pvc"
+    assert claims[0]["persistentVolume"]["name"] == "retained-pv"
+
+
+@pytest.mark.asyncio
+async def test_storage_resource_statuses_does_not_attribute_another_volumes_objects(monkeypatch):
+    first = _local_disk_volume(id="storage-a", pvcName="pvc-a", pvName="pv-a")
+    second = _local_disk_volume(id="storage-b", pvcName="pvc-b", pvName="pv-b")
+
+    async def fake_list_resources(resource, **kwargs):
+        if resource == "persistentvolumeclaims":
+            return [
+                {
+                    "kind": "PersistentVolumeClaim",
+                    "metadata": {
+                        "name": "pvc-b",
+                        "namespace": "llm-d-bench-storage",
+                        "labels": {"prism.ai/storage-volume-id": "storage-b"},
+                    },
+                    "spec": {"volumeName": "pv-b"},
+                    "status": {"phase": "Bound"},
+                }
+            ]
+        return [
+            {
+                "kind": "PersistentVolume",
+                "metadata": {"name": "pv-b", "labels": {"prism.ai/storage-volume-id": "storage-b"}},
+                "spec": {"claimRef": {"namespace": "llm-d-bench-storage", "name": "pvc-b"}},
+                "status": {"phase": "Bound"},
+            }
+        ]
+
+    monkeypatch.setattr(storage_service, "list_resources", fake_list_resources)
+
+    statuses = await storage_service.storage_resource_statuses([first, second])
+
+    assert statuses[first.id]["persistentVolumeClaims"] == []
+    assert len(statuses[second.id]["persistentVolumeClaims"]) == 1
+
+
+@pytest.mark.asyncio
+async def test_storage_resource_statuses_degrades_for_a_namespace_scoped_identity(monkeypatch):
+    volume = _local_disk_volume(id="storage-new", pvcName="retained-pvc", pvName="retained-pv")
+
+    async def fake_list_resources(resource, **kwargs):
+        if resource == "persistentvolumeclaims":
+            if kwargs.get("all_namespaces"):
+                raise storage_service.StoragePermissionError("forbidden")
+            return [
+                {
+                    "kind": "PersistentVolumeClaim",
+                    "metadata": {"name": "retained-pvc", "namespace": "llm-d-bench-storage"},
+                    "spec": {"volumeName": "retained-pv"},
+                    "status": {"phase": "Bound"},
+                }
+            ]
+        raise storage_service.StoragePermissionError("forbidden")
+
+    class _Runner:
+        async def run(self, argv, *, timeout=None):
+            assert list(argv[:3]) == ["kubectl", "get", "pv"]
+            return CommandResult(
+                tuple(argv),
+                0,
+                json.dumps(
+                    {
+                        "kind": "PersistentVolume",
+                        "metadata": {"name": "retained-pv"},
+                        "spec": {"claimRef": {"namespace": "llm-d-bench-storage", "name": "retained-pvc"}},
+                        "status": {"phase": "Bound"},
+                    }
+                ),
+                "",
+            )
+
+    monkeypatch.setattr(storage_service, "list_resources", fake_list_resources)
+    monkeypatch.setattr(storage_service, "scoped_runner", lambda _cid: _Runner())
+
+    statuses = await storage_service.storage_resource_statuses([volume])
+
+    claims = statuses[volume.id]["persistentVolumeClaims"]
+    assert len(claims) == 1
+    assert claims[0]["name"] == "retained-pvc"
+    assert claims[0]["persistentVolume"]["name"] == "retained-pv"
+
+
+@pytest.mark.asyncio
+async def test_storage_resource_statuses_scopes_listing_and_gets_only_unlabelled_pvs(monkeypatch):
+    labeled = _local_disk_volume(id="storage-labeled", pvcName="pvc-labeled", pvName="pv-labeled")
+    adopted = _local_disk_volume(id="storage-adopted", pvcName="pvc-adopted", pvName="pv-adopted")
+    calls: list[tuple[str, str | None, str | None]] = []
+    gets: list[str] = []
+
+    async def fake_list_resources(resource, **kwargs):
+        calls.append((resource, kwargs.get("namespace"), kwargs.get("selector")))
+        if resource == "persistentvolumeclaims":
+            return [
+                {
+                    "kind": "PersistentVolumeClaim",
+                    "metadata": {
+                        "name": "pvc-labeled",
+                        "namespace": "llm-d-bench-storage",
+                        "labels": {"prism.ai/storage-volume-id": labeled.id},
+                    },
+                    "spec": {"volumeName": "pv-labeled"},
+                    "status": {"phase": "Bound"},
+                },
+                {
+                    "kind": "PersistentVolumeClaim",
+                    "metadata": {"name": "pvc-adopted", "namespace": "llm-d-bench-storage"},
+                    "spec": {"volumeName": "pv-adopted"},
+                    "status": {"phase": "Bound"},
+                },
+            ]
+        return [
+            {
+                "kind": "PersistentVolume",
+                "metadata": {"name": "pv-labeled", "labels": {"prism.ai/storage-volume-id": labeled.id}},
+                "spec": {"claimRef": {"namespace": "llm-d-bench-storage", "name": "pvc-labeled"}},
+                "status": {"phase": "Bound"},
+            }
+        ]
+
+    class _Runner:
+        async def run(self, argv, *, timeout=None):
+            gets.append(str(argv[3]))
+            return CommandResult(
+                tuple(argv),
+                0,
+                json.dumps(
+                    {
+                        "kind": "PersistentVolume",
+                        "metadata": {"name": "pv-adopted"},
+                        "spec": {"claimRef": {"namespace": "llm-d-bench-storage", "name": "pvc-adopted"}},
+                        "status": {"phase": "Bound"},
+                    }
+                ),
+                "",
+            )
+
+    monkeypatch.setattr(storage_service, "list_resources", fake_list_resources)
+    monkeypatch.setattr(storage_service, "scoped_runner", lambda _cid: _Runner())
+
+    statuses = await storage_service.storage_resource_statuses([labeled, adopted])
+
+    pvc_calls = [call for call in calls if call[0] == "persistentvolumeclaims"]
+    pv_calls = [call for call in calls if call[0] == "persistentvolumes"]
+    assert len(pvc_calls) == 1
+    assert pvc_calls[0][1] == "llm-d-bench-storage"
+    assert len(pv_calls) == 1
+    assert "prism.ai/storage-volume-id" in str(pv_calls[0][2])
+    assert gets == ["pv-adopted"]
+    assert statuses[labeled.id]["persistentVolumeClaims"][0]["persistentVolume"]["name"] == "pv-labeled"
+    assert statuses[adopted.id]["persistentVolumeClaims"][0]["persistentVolume"]["name"] == "pv-adopted"
 
 
 @pytest.mark.asyncio
@@ -1006,6 +1236,35 @@ async def test_build_storage_volume_from_plan_and_disambiguation():
     assert dyn_vol is not None
     assert dyn_vol.pv_name is None
     assert dyn_vol.known_nodes == []
+
+
+def test_build_storage_volume_prefers_the_previous_name_for_an_adopted_pair(monkeypatch):
+    from types import SimpleNamespace
+
+    from llm_d_lens.cluster.plan import ProvisioningPlan
+
+    previous = _nfs_volume(id="storage-old", name="team-models", pvcName="retained-pvc", pvName="retained-pv")
+    monkeypatch.setattr(storage_service, "default_store", lambda: SimpleNamespace(list=lambda: [previous]))
+    plan = ProvisioningPlan.model_validate(
+        {
+            "storage": {
+                "kind": "nfs",
+                "volumeId": "storage-new",
+                "capacity": "10Gi",
+                "purposes": ["model-cache"],
+                "nfsServer": "nfs.example.com",
+                "nfsPath": "/export/models",
+                "adoptExisting": {"pvcName": "retained-pvc", "pvName": "retained-pv"},
+            },
+            "modelCache": {"enabled": True, "storageVolumeRef": "storage-nfs"},
+        }
+    )
+
+    volume = storage_service.build_storage_volume_from_plan(plan, cluster_id="cluster-1")
+
+    assert volume is not None
+    assert volume.name == "team-models"
+    assert volume.pvc_name == "retained-pvc"
 
 
 @pytest.mark.asyncio
@@ -3416,6 +3675,77 @@ async def test_delete_volume_objects_keeps_foreign_or_rebound_named_pvs(monkeypa
         assert not [
             call for call in runner.calls if call[:3] == ["kubectl", "delete", "pv"] and call[-1] == volume.pv_name
         ]
+
+
+@pytest.mark.asyncio
+async def test_delete_volume_objects_never_deletes_an_administrator_adopted_pair(monkeypatch):
+    from llm_d_lens.model_cache import jobs as mc_jobs
+
+    volume = _local_disk_volume(
+        id="storage-admin-adopted",
+        status=StorageVolumeStatus.READY,
+        adoptedForeign=True,
+        pvcName="admin-pvc",
+        pvName="admin-pv",
+    )
+    calls: list[list[str]] = []
+
+    class _Runner:
+        async def run(self, argv, *, timeout=None):
+            calls.append([str(item) for item in argv])
+            return FakeResult(0)
+
+    monkeypatch.setattr(mc_jobs, "delete_jobs_for_volume", _noop_delete_jobs)
+
+    await delete_volume_objects(volume, cluster_id="cluster-1", runner=_Runner())
+
+    assert not [call for call in calls if call[:3] == ["kubectl", "delete", "pvc"] and "admin-pvc" in call]
+    assert not [call for call in calls if call[:3] == ["kubectl", "delete", "pv"] and "admin-pv" in call]
+    assert not [call for call in calls if call[:3] == ["kubectl", "delete", "namespace"]]
+
+
+@pytest.mark.asyncio
+async def test_create_volume_objects_does_not_write_for_a_foreign_adopted_volume(monkeypatch):
+    volume = _local_disk_volume(
+        id="storage-admin-adopted",
+        status=StorageVolumeStatus.PENDING,
+        adoptedForeign=True,
+        pvcName="admin-pvc",
+        pvName="admin-pv",
+    )
+    calls: list[list[str]] = []
+
+    class _Runner:
+        async def run(self, argv, *, timeout=None):
+            calls.append([str(item) for item in argv])
+            return FakeResult(0)
+
+    monkeypatch.setattr(storage_service, "scoped_runner", lambda _cid: _Runner())
+
+    result = await create_volume_objects(volume, cluster_id="cluster-1")
+
+    assert result.status == StorageVolumeStatus.READY
+    assert calls == []
+    assert result.pvc_name == "admin-pvc"
+    assert result.pv_name == "admin-pv"
+
+
+def test_storage_cleanup_script_keeps_administrator_adopted_objects():
+    volume = _local_disk_volume(
+        id="storage-admin-adopted",
+        status=StorageVolumeStatus.READY,
+        adoptedForeign=True,
+        pvcName="admin-pvc",
+        pvName="admin-pv",
+    )
+
+    script = storage_service.render_storage_cleanup_script(volume, keep_model_files=False)
+
+    assert "Kept the administrator-owned PVC/PV" in script
+    assert "PVC_NAME=" not in script
+    assert "PV_NAME=" not in script
+    assert "delete namespace" not in script
+    subprocess.run(["bash", "-n", "-"], input=script, text=True, check=True)
 
 
 @pytest.mark.asyncio

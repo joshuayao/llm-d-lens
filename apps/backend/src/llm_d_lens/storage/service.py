@@ -1112,6 +1112,12 @@ async def create_volume_objects(
     running this from a background task do not need a try/except.
     """
     try:
+        if volume.adopted_foreign:
+            # The administrator's PVC/PV are reused as-is: never create a
+            # Namespace, relabel, annotate or replace them.
+            volume.status = StorageVolumeStatus.READY
+            volume.failure_detail = None
+            return volume
         await _ensure_namespace(_pvc_namespace(volume), cluster_id=cluster_id)
         adopted = await _adopt_retained_storage_objects(volume, cluster_id=cluster_id, store=store)
         if adopted is not None:
@@ -1417,6 +1423,27 @@ async def _prometheus_storage_resource_statuses(cluster_id: str, volumes: list[S
     return statuses
 
 
+async def _get_cluster_resource(resource: str, name: str, *, cluster_id: str) -> dict[str, Any] | None:
+    """Best-effort single cluster-scoped object read (``kubectl get <resource> <name>``).
+
+    Used when the edit identity cannot list PersistentVolumes: a get on the
+    bound PV name is often allowed even when the cluster-wide list is forbidden.
+    """
+    try:
+        result = await scoped_runner(cluster_id).run(["kubectl", "get", resource, name, "-o", "json"], timeout=15)
+    except (StoragePermissionError, StorageUnauthorizedError, FileNotFoundError, TimeoutError, OSError):
+        return None
+    except Exception:  # noqa: BLE001 - a single read is best-effort
+        return None
+    if not getattr(result, "ok", False):
+        return None
+    try:
+        payload = json.loads(getattr(result, "stdout", "") or "{}")
+    except (TypeError, ValueError):
+        return None
+    return payload if isinstance(payload, dict) else None
+
+
 async def storage_resource_statuses(volumes: list[StorageVolume]) -> dict[str, dict]:
     """Return live PVC status (with its bound PV nested inline) per Storage volume.
 
@@ -1429,6 +1456,8 @@ async def storage_resource_statuses(volumes: list[StorageVolume]) -> dict[str, d
     they back the single PVC shown for this volume.
     """
     home_namespace_by_id = {volume.id: _pvc_namespace(volume) for volume in volumes}
+    pvc_name_by_id = {volume.id: _pvc_name(volume) for volume in volumes}
+    pv_name_by_id = {volume.id: _pv_name(volume) for volume in volumes}
     statuses = {volume.id: {"persistentVolumeClaims": []} for volume in volumes}
     by_cluster: dict[str, list[StorageVolume]] = {}
     for volume in volumes:
@@ -1436,69 +1465,79 @@ async def storage_resource_statuses(volumes: list[StorageVolume]) -> dict[str, d
 
     async def collect(cluster_id: str, cluster_volumes: list[StorageVolume]) -> None:
         volume_ids = {volume.id for volume in cluster_volumes}
-        pvc_res, pv_res = await asyncio.gather(
+        # One model resolves live objects to a volume: the volume id plus every
+        # accepted owner alias, or the recorded PVC/PV name when the retained
+        # object has no Lens label (adopted from an administrator-prepared set).
+        owner_to_volume: dict[str, str] = {}
+        for volume in cluster_volumes:
+            for owner in _accepted_satellite_owner_ids(volume):
+                owner_to_volume[owner] = volume.id
+        pv_name_to_volume = {pv_name_by_id[volume.id]: volume.id for volume in cluster_volumes}
+        pvc_name_to_volume = {
+            (home_namespace_by_id[volume.id], pvc_name_by_id[volume.id]): volume.id for volume in cluster_volumes
+        }
+
+        def resolve_volume(item: Mapping[str, Any], *, kind: str) -> str | None:
+            metadata = item.get("metadata") or {}
+            label = str((metadata.get("labels") or {}).get("prism.ai/storage-volume-id") or "")
+            if label:
+                return owner_to_volume.get(label)
+            if kind == "pv":
+                return pv_name_to_volume.get(str(metadata.get("name") or ""))
+            return pvc_name_to_volume.get((str(metadata.get("namespace") or ""), str(metadata.get("name") or "")))
+
+        distinct_namespaces = sorted({home_namespace_by_id[vid] for vid in volume_ids if home_namespace_by_id[vid]})
+        pv_task = _list_cluster_resources_strict(
+            "persistentvolumes",
+            selector="prism.ai/storage-volume-id,!prism.ai/storage-mount-namespace",
+            cluster_id=cluster_id,
+        )
+        pvc_tasks = [
             _list_cluster_resources_strict(
                 "persistentvolumeclaims",
-                all_namespaces=True,
-                selector="prism.ai/storage-volume-id",
+                namespace=ns,
                 cluster_id=cluster_id,
-            ),
-            _list_cluster_resources_strict(
-                "persistentvolumes",
-                # ``!prism.ai/storage-mount-namespace`` excludes satellites.
-                selector="prism.ai/storage-volume-id,!prism.ai/storage-mount-namespace",
-                cluster_id=cluster_id,
-            ),
-            return_exceptions=True,
-        )
-        if isinstance(pvc_res, StorageUnauthorizedError) or isinstance(pv_res, StorageUnauthorizedError):
+            )
+            for ns in distinct_namespaces
+        ]
+        pv_res, *pvc_results = await asyncio.gather(pv_task, *pvc_tasks, return_exceptions=True)
+        if isinstance(pv_res, StorageUnauthorizedError) or any(
+            isinstance(res, StorageUnauthorizedError) for res in pvc_results
+        ):
             logger.warning("event=storage_resource_statuses_unauthorized cluster_id=%s", cluster_id)
             return
 
-        pvc_forbidden_all = isinstance(pvc_res, StoragePermissionError)
         pv_forbidden = isinstance(pv_res, StoragePermissionError)
-        if isinstance(pvc_res, BaseException) and not pvc_forbidden_all:
-            return
         if isinstance(pv_res, BaseException) and not pv_forbidden:
             return
 
         pvs: list[dict[str, Any]] = pv_res if isinstance(pv_res, list) else []
-        pvcs: list[dict[str, Any]] = pvc_res if isinstance(pvc_res, list) else []
+        pvcs: list[dict[str, Any]] = []
         forbidden_namespaces: set[str] = set()
-
-        if pvc_forbidden_all or (not pvcs and volume_ids):
-            distinct_namespaces = sorted({home_namespace_by_id[vid] for vid in volume_ids})
-            ns_results = await asyncio.gather(
-                *(
-                    _list_cluster_resources_strict(
-                        "persistentvolumeclaims",
-                        namespace=ns,
-                        selector="prism.ai/storage-volume-id",
-                        cluster_id=cluster_id,
-                    )
-                    for ns in distinct_namespaces
-                ),
-                return_exceptions=True,
-            )
-            for ns, res in zip(distinct_namespaces, ns_results, strict=True):
-                if isinstance(res, StorageUnauthorizedError):
-                    logger.warning("event=storage_resource_statuses_unauthorized cluster_id=%s", cluster_id)
-                    return
-                if isinstance(res, StoragePermissionError):
-                    if pvc_forbidden_all:
-                        forbidden_namespaces.add(ns)
-                elif isinstance(res, list):
-                    pvcs.extend(res)
+        for ns, res in zip(distinct_namespaces, pvc_results, strict=True):
+            if isinstance(res, StoragePermissionError):
+                forbidden_namespaces.add(ns)
+            elif isinstance(res, list):
+                pvcs.extend(res)
+        # ``prism.ai/storage-mount-namespace`` is excluded by the PV selector;
+        # keep the client-side guard for clusters that ignore selectors.
+        pvs = [
+            item
+            for item in pvs
+            if not ((item.get("metadata") or {}).get("labels") or {}).get("prism.ai/storage-mount-namespace")
+        ]
 
         pvs_by_volume: dict[str, list[dict]] = {}
+        labeled_pv_names: set[str] = set()
         for item in pvs:
-            volume_id = str(((item.get("metadata") or {}).get("labels") or {}).get("prism.ai/storage-volume-id", ""))
-            if volume_id in volume_ids:
+            labeled_pv_names.add(str((item.get("metadata") or {}).get("name") or ""))
+            volume_id = resolve_volume(item, kind="pv")
+            if volume_id is not None and volume_id in volume_ids:
                 pvs_by_volume.setdefault(volume_id, []).append(_resource_status(item))
 
         for item in pvcs:
-            volume_id = str(((item.get("metadata") or {}).get("labels") or {}).get("prism.ai/storage-volume-id", ""))
-            if volume_id not in volume_ids:
+            volume_id = resolve_volume(item, kind="pvc")
+            if volume_id is None or volume_id not in volume_ids:
                 continue
             namespace = (item.get("metadata") or {}).get("namespace")
             if namespace != home_namespace_by_id.get(volume_id):
@@ -1510,6 +1549,23 @@ async def storage_resource_statuses(volumes: list[StorageVolume]) -> dict[str, d
             )
             pvc_status["persistentVolume"] = bound_pv
             statuses[volume_id]["persistentVolumeClaims"].append(pvc_status)
+
+        # Unlabelled adopted pairs are never in the label-selected PV list, and
+        # a namespace-scoped identity cannot list PVs at all. Fetch only the
+        # named PV (its recorded name or the claim's volumeName) in those cases.
+        for volume in cluster_volumes:
+            if volume.id in pvs_by_volume and not pv_forbidden:
+                continue
+            claims = statuses[volume.id]["persistentVolumeClaims"]
+            pv_name = str(volume.pv_name or (claims[0].get("volumeName") if claims else "") or "")
+            if not pv_name or pv_name in labeled_pv_names:
+                continue
+            pv_item = await _get_cluster_resource("pv", pv_name, cluster_id=cluster_id)
+            if pv_item is None:
+                continue
+            pvs_by_volume.setdefault(volume.id, []).append(_resource_status(pv_item))
+            if claims and claims[0].get("persistentVolume") is None:
+                claims[0]["persistentVolume"] = _resource_status(pv_item)
 
         needs_prom_fallback: list[StorageVolume] = []
         for volume in cluster_volumes:
@@ -2483,6 +2539,9 @@ async def delete_volume_objects(
     """
     invalidate_satellite_readiness_cache(cluster_id)
     if keep_kubernetes_objects:
+        if volume.adopted_foreign:
+            # The retained object is administrator-owned; never annotate it.
+            return
         # The record is about to be removed, but the retained PVC keeps its
         # source annotations so a later reuse inspect can recover hostPath/NFS
         # coordinates without reading the cluster-scoped PV.
@@ -2571,9 +2630,14 @@ async def delete_volume_objects(
                 raise StoragePermissionError(_redact_storage_error(detail))
         # Also delete the recorded PV name, but only after proving ownership:
         # PVC-first adoption may have recorded a PV this identity never read.
-        named_pv = await _get_cluster_object(
-            runner,
-            ["kubectl", "get", "pv", volume.pv_name, "--ignore-not-found=true", "-o", "json"],
+        # Administrator-provided (foreign) objects are never deleted by name.
+        named_pv = (
+            None
+            if volume.adopted_foreign
+            else await _get_cluster_object(
+                runner,
+                ["kubectl", "get", "pv", volume.pv_name, "--ignore-not-found=true", "-o", "json"],
+            )
         )
         if named_pv is not None and _pv_may_be_deleted_by_name(named_pv, volume, store=store):
             named_pv_result = await runner.run(
@@ -2590,7 +2654,11 @@ async def delete_volume_objects(
     # The storage operator Role is namespace-level (lens-storage-operator); it
     # is kept with the namespace so a later Lens cluster reusing it does not
     # need a new administrator grant. Deleting the namespace removes it.
-    if is_deletable_storage_namespace(ns) and not _has_sibling_volumes_in_namespace(volume, store=store):
+    if (
+        not volume.adopted_foreign
+        and is_deletable_storage_namespace(ns)
+        and not _has_sibling_volumes_in_namespace(volume, store=store)
+    ):
         try:
             remaining_pvcs = await runner.run(
                 ["kubectl", "get", "pvc", "-n", ns, "-o", "name"],
@@ -3097,6 +3165,32 @@ async def get_ready_volume(volume_id: str, *, cluster_id: str | None = None) -> 
     return volume
 
 
+def _previous_storage_name(cluster_id: str, adopt: Any) -> str | None:
+    """Name of the same cluster's retained Lens storage record, if one matches.
+
+    The adoption prefill may carry only the retained PVC/PV or its old owner id;
+    matching the live Lens record recovers the human name the administrator saw
+    instead of the wizard's ``storage-<kind>`` placeholder.
+    """
+    try:
+        records = default_store().list()
+    except Exception:  # noqa: BLE001 - the name is a presentation preference
+        return None
+    pvc_name = str(getattr(adopt, "pvc_name", "") or "")
+    pv_name = str(getattr(adopt, "pv_name", "") or "")
+    owner_id = str(getattr(adopt, "owner_id", "") or "")
+    for record in records:
+        if record.cluster_id != cluster_id:
+            continue
+        if owner_id and record.id == owner_id:
+            return record.name
+        if pvc_name and record.pvc_name == pvc_name:
+            return record.name
+        if pv_name and record.pv_name == pv_name:
+            return record.name
+    return None
+
+
 def build_storage_volume_from_plan(
     plan: ProvisioningPlan,
     *,
@@ -3107,13 +3201,26 @@ def build_storage_volume_from_plan(
     """Convert a finalized cluster's ``ProvisioningPlan`` into a ``StorageVolume`` DTO."""
     if plan.storage.kind == "none":
         return None
+    kind = StorageVolumeKind(plan.storage.kind)
     volume_id = (plan.storage.volume_id or f"storage-{cluster_id}").strip()
-    raw_name = ((plan.model_cache.storage_volume_ref or "").strip() or volume_id)[:63]
+    adopt = plan.storage.adopt_existing
+    raw_ref = (plan.model_cache.storage_volume_ref or "").strip()
+    auto_ref = not raw_ref or raw_ref in {f"storage-{plan.storage.kind}", volume_id}
+    if adopt is not None and auto_ref:
+        # The wizard autofills ``storage-<kind>``; for an adopted pair prefer
+        # the previous volume's name (Lens DB record matched by the retained
+        # PVC/PV or old owner id), then the retained PVC name.
+        raw_name = (
+            getattr(adopt, "storage_name", None)
+            or _previous_storage_name(cluster_id, adopt)
+            or adopt.pvc_name
+            or volume_id
+        )[:63]
+    else:
+        raw_name = (raw_ref or volume_id)[:63]
     taken = {item.strip().lower() for item in (existing_names or set()) if item}
     name = f"{raw_name[:54]}-{volume_id[-8:]}"[:63] if raw_name.lower() in taken else raw_name
 
-    kind = StorageVolumeKind(plan.storage.kind)
-    adopt = plan.storage.adopt_existing
     pvc_name = adopt.pvc_name if adopt is not None else f"prism-storage-{volume_id}"
     pv_name = None if kind == StorageVolumeKind.DYNAMIC_PVC else (adopt.pv_name if adopt is not None else pvc_name)
 
@@ -3152,6 +3259,7 @@ def build_storage_volume_from_plan(
         dynamicPvc=dynamic_pvc,
         pvcName=pvc_name,
         pvName=pv_name,
+        adoptedForeign=bool(adopt is not None and not adopt.owner_id),
         knownNodes=nodes,
     )
 
@@ -3162,7 +3270,11 @@ async def _submit_storage_ssar(cluster_id: str, rules: list[CheckRule]) -> dict[
 
     if not rules:
         return {}
-    keys = [evaluator._resource_key(rule, rule.namespace if rule.scope == "namespace" else None) for rule in rules]
+    keys = list(
+        dict.fromkeys(
+            evaluator._resource_key(rule, rule.namespace if rule.scope == "namespace" else None) for rule in rules
+        )
+    )
     runner = (
         scoped_runner(cluster_id)
         if scoped_runner is not _DEFAULT_SCOPED_RUNNER
@@ -3572,7 +3684,7 @@ async def check_delete_volume_permissions(
         )
     if not keep_model_files and list_model_cache_refs(volume.id):
         rules.extend([rule for rule in _storage_delete_rules(ns) if rule.resource in {"jobs", "pods"}])
-    if volume.pv_name:
+    if volume.pv_name and not volume.adopted_foreign:
         rules.extend(
             [
                 CheckRule(verb="get", api_group="", resource="persistentvolumes", scope="cluster"),
@@ -3580,7 +3692,11 @@ async def check_delete_volume_permissions(
                 CheckRule(verb="list", api_group="", resource="persistentvolumes", scope="cluster"),
             ]
         )
-    if is_deletable_storage_namespace(ns) and not _has_sibling_volumes_in_namespace(volume, store=store):
+    if (
+        not volume.adopted_foreign
+        and is_deletable_storage_namespace(ns)
+        and not _has_sibling_volumes_in_namespace(volume, store=store)
+    ):
         rules.append(CheckRule(verb="delete", api_group="", resource="namespaces", scope="cluster"))
     if not rules:
         return True, [], []
@@ -3871,6 +3987,29 @@ def render_storage_cleanup_script(
             "#!/usr/bin/env bash\n"
             f"# No Kubernetes cleanup is needed for storage volume {volume.id}: keepKubernetesObjects is set.\n"
             'echo "Keeping the PersistentVolume/PersistentVolumeClaim for this storage volume."\n'
+        )
+    if volume.adopted_foreign:
+        # Administrator-owned home PVC/PV are never deleted or relabelled; only
+        # the per-namespace satellites Lens created carry the Lens label.
+        foreign_ns = pvc_namespace(volume)
+        safe_id = _sanitize_bash_comment(volume.id)
+        owner_selector = f"prism.ai/storage-volume-id={volume.id}"
+        return (
+            "\n".join(
+                [
+                    "#!/usr/bin/env bash",
+                    f"# Lens cleanup for administrator-adopted storage volume {safe_id}",
+                    "# The home PVC/PV were not created by Lens and are kept, together with their files.",
+                    "set -euo pipefail",
+                    f"NAMESPACE={shlex.quote(foreign_ns)}",
+                    f"OWNER_SELECTOR={shlex.quote(owner_selector)}",
+                    'kubectl delete jobs -n "$NAMESPACE" --ignore-not-found=true -l "$OWNER_SELECTOR" || true',
+                    'kubectl delete pvc --all-namespaces --ignore-not-found=true -l "$OWNER_SELECTOR" || true',
+                    'kubectl delete pv --ignore-not-found=true -l "$OWNER_SELECTOR" || true',
+                    'echo "Kept the administrator-owned PVC/PV and their files."',
+                ]
+            )
+            + "\n"
         )
     ns = pvc_namespace(volume)
     pvc_name = volume.pvc_name or _pvc_name(volume)

@@ -635,6 +635,9 @@ async def preflight_storage_volume_delete(
     if refs:
         return _in_use_problem(refs)
     payload = body or StorageVolumeDeletePreflightRequest()
+    if volume.adopted_foreign:
+        # Administrator-owned PVC/PV and their files are always kept.
+        payload = StorageVolumeDeletePreflightRequest(keepModelFiles=True, keepKubernetesObjects=True)
     preview = model_cache_cleanup_preview(volume.id)
     model_cache_count = preview["entryCount"]
     try:
@@ -671,6 +674,14 @@ async def preflight_storage_volume_delete(
     else:
         script = render_storage_cleanup_script(volume, keep_model_files=payload.keep_model_files)
     script_filename = None if allowed else f"lens-storage-cleanup-{volume.id}.sh"
+    if volume.adopted_foreign:
+        warnings = [
+            *warnings,
+            (
+                f"Storage volume {volume.id} reuses administrator-owned "
+                f"{pvc_namespace(volume)}/{volume.pvc_name or volume.id}; Lens keeps that PVC/PV and its files."
+            ),
+        ]
     if allowed:
         instructions = None
     elif pv_only:
@@ -693,6 +704,7 @@ async def preflight_storage_volume_delete(
         namespace=pvc_namespace(volume),
         keep_model_files=payload.keep_model_files,
         keep_kubernetes_objects=payload.keeps_kubernetes_objects,
+        adopted_foreign=volume.adopted_foreign,
         model_cache_count=model_cache_count,
         model_cache_owned_paths=preview["ownedPaths"],
         missing_permissions=missing_permissions,
@@ -777,6 +789,10 @@ async def delete_volume(
     keep_kubernetes_objects = (
         keep_kubernetes_objects or keep_kubernetes_objects_camel is True or keep_pv_and_pvc is True
     )
+    if current.adopted_foreign:
+        # Never delete the administrator-owned PVC/PV or their files.
+        keep_kubernetes_objects = True
+        keep_model_files = True
     # Keeping the PV/PVC means the data files must stay too; a records-only
     # delete never deletes files through a retained claim.
     keep_model_files = keep_model_files or keep_kubernetes_objects

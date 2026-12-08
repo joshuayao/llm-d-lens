@@ -209,6 +209,10 @@ class StorageVolume(StrictModel):
     dynamic_pvc: DynamicPvcSpec | None = Field(default=None, alias="dynamicPvc")
     pvc_name: str | None = Field(default=None, alias="pvcName")
     pv_name: str | None = Field(default=None, alias="pvName")
+    #: True when the volume reuses an administrator-provided PVC/PV that Lens
+    #: did not create (no Lens ownership label). Lens never deletes or relabels
+    #: those objects or their model files; only its own satellites are removed.
+    adopted_foreign: bool = Field(default=False, alias="adoptedForeign")
     # Snapshot of ready+schedulable node names captured the moment a
     # ``local-disk`` volume last became ready (see ``discover_nodes``).
     # ``local-disk``/hostPath content is expected to be replicated
@@ -340,6 +344,9 @@ class StorageDeletePreflightResponse(StrictModel):
     model_cache_count: int = Field(alias="modelCacheCount")
     model_cache_owned_paths: list[str] = Field(default_factory=list, alias="modelCacheOwnedPaths")
     keep_kubernetes_objects: bool = Field(default=False, alias="keepKubernetesObjects")
+    #: True when the home PVC/PV are administrator-owned; Lens keeps them and
+    #: their files regardless of the requested delete options.
+    adopted_foreign: bool = Field(default=False, alias="adoptedForeign")
     missing_permissions: list[StoragePermissionRule] = Field(default_factory=list, alias="missingPermissions")
     script: str | None = None
     script_filename: str | None = Field(default=None, alias="scriptFilename")
