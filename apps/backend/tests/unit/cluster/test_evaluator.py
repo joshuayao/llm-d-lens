@@ -480,6 +480,30 @@ async def test_incomplete_or_failed_answers_are_unavailable(runner):
 
 
 @pytest.mark.asyncio
+async def test_namespace_operator_permission_check_deduplicates_inherited_namespace_checks():
+    from llm_d_lens.cluster.capabilities import CheckRule
+
+    rules = [
+        CheckRule(verb="get", api_group="", resource="configmaps", scope="namespace"),
+        CheckRule(verb="get", api_group="", resource="configmaps", scope="namespace", namespace="lens-ns"),
+        CheckRule(verb="get", api_group="", resource="configmaps", scope="namespace", namespace="other"),
+    ]
+    runner = FakeRunner()
+
+    missing = await evaluator.namespace_operator_missing_permissions(
+        CLUSTER_ID,
+        "lens-ns",
+        rules,
+        runner=runner,
+    )
+
+    assert missing == []
+    items = [item for call in runner.calls for item in call["items"]]
+    assert len(items) == 1
+    assert items[0]["spec"]["resourceAttributes"]["namespace"] == "lens-ns"
+
+
+@pytest.mark.asyncio
 async def test_requests_are_chunked_at_fifty_reviews():
     plan = _large_plan()
     runner = FakeRunner()

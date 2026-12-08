@@ -1156,7 +1156,7 @@ async def namespace_operator_missing_permissions(
     _validate_egress(cluster_id, kubeconfig_path=kubeconfig_path, runner=runner)
     if not _is_valid_dns1123_label(namespace):
         return [{"reason": "invalid namespace"}]
-    keys = [_resource_key(rule, namespace) for rule in checks if rule.scope == "namespace"]
+    keys = list(dict.fromkeys(_resource_key(rule, namespace) for rule in checks if rule.scope == "namespace"))
     if not keys:
         return []
     try:
