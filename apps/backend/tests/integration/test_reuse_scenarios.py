@@ -395,6 +395,33 @@ def _pool_marker() -> dict:
 
 
 @pytest.mark.asyncio
+async def test_pool_marker_from_an_old_identity_still_covers_epp_for_a_scoped_edit_identity():
+    marker = {**_pool_marker(), "subjectName": "system:serviceaccount:lens-edit:old-sa"}
+    current = "system:serviceaccount:lens-edit:new-sa"
+
+    specs = deploy_capabilities._ssar_operation_specs(
+        namespace=POOL_NAMESPACE,
+        uses_storage=False,
+        uses_router=True,
+        uses_lws=False,
+        namespace_exists=True,
+        marker=marker,
+        epp_service_accounts=["optimized-baseline-epp"],
+        satellite_storage=None,
+        epp_coverage=None,
+    )
+
+    assert next(op for op in specs if op["id"] == "deploy.epp_auth_delegator")["required"] is False
+    # The same marker does not prove the new identity's own operator RBAC.
+    assert not deploy_capabilities.bootstrap_marker_authorizes(
+        marker,
+        namespace=POOL_NAMESPACE,
+        cluster_id=CLUSTER_C,
+        subject=current,
+    )
+
+
+@pytest.mark.asyncio
 async def test_pool_bootstrap_marker_from_an_older_cluster_record_authorizes_deploy_under_c():
     marker = _pool_marker()
     subject = "system:serviceaccount:lens-edit:lens-edit"
@@ -417,7 +444,6 @@ async def test_pool_bootstrap_marker_from_an_older_cluster_record_authorizes_dep
         epp_service_accounts=["optimized-baseline-epp"],
         satellite_storage=None,
         epp_coverage=None,
-        subject=subject,
     )
     assert next(op for op in specs if op["id"] == "deploy.epp_auth_delegator")["required"] is False
     # The deploy-time router-RBAC 403 fallback accepts the same marker.

@@ -1856,7 +1856,6 @@ def test_stale_pool_marker_with_matching_subject_and_covering_binding_is_valid()
         "subjectKind": "ServiceAccount",
         "subjectName": "system:serviceaccount:lens-edit:lens-edit",
     }
-    subject = "system:serviceaccount:lens-edit:lens-edit"
     coverage = {"lens-deploy-01": {"optimized-baseline-epp"}}
 
     specs = caps._ssar_operation_specs(
@@ -1869,7 +1868,6 @@ def test_stale_pool_marker_with_matching_subject_and_covering_binding_is_valid()
         epp_service_accounts=["optimized-baseline-epp"],
         satellite_storage=None,
         epp_coverage=coverage,
-        subject=subject,
     )
     assert next(op for op in specs if op["id"] == "deploy.epp_auth_delegator")["required"] is False
 
@@ -1896,6 +1894,56 @@ def test_stale_pool_marker_with_matching_subject_and_covering_binding_is_valid()
             namespace="lens-deploy-01",
             cluster_id="current-registration",
             subject="system:serviceaccount:lens-edit:other",
+        )
+        is False
+    )
+
+
+def test_marker_epp_coverage_is_identity_independent_but_requester_rbac_keeps_the_subject_gate() -> None:
+    from llm_d_lens.deploy import capabilities as caps
+
+    marker = {
+        "present": True,
+        "status": "completed",
+        "clusterId": "older-registration",
+        "namespace": "lens-deploy-01",
+        "eppAuthDelegator": "applied",
+        "eppSubjectScope": "namespace_serviceaccounts",
+        "eppServiceAccounts": ["optimized-baseline-epp"],
+        "subjectKind": "ServiceAccount",
+        "subjectName": "system:serviceaccount:lens-edit:lens-edit",
+    }
+    current_subject = "system:serviceaccount:lens-edit:new-sa"
+
+    def epp_required(marker_data: dict, accounts: list[str]) -> bool:
+        specs = caps._ssar_operation_specs(
+            namespace="lens-deploy-01",
+            uses_storage=False,
+            uses_router=True,
+            uses_lws=False,
+            namespace_exists=True,
+            marker=marker_data,
+            epp_service_accounts=accounts,
+            satellite_storage=None,
+            # None mirrors a 403 on ClusterRoleBindings listing.
+            epp_coverage=None,
+        )
+        return next(op for op in specs if op["id"] == "deploy.epp_auth_delegator")["required"]
+
+    # The old identity wrote the marker; the EPP grant is still a namespace fact.
+    assert epp_required(marker, ["optimized-baseline-epp"]) is False
+    # An unlisted SA is only covered by namespace_serviceaccounts; a narrow
+    # marker must not claim it.
+    assert epp_required({**marker, "eppSubjectScope": "explicit"}, ["other-epp"]) is True
+    # No applied delegator means the EPP grant is still required.
+    assert epp_required({**marker, "eppAuthDelegator": "not_applied"}, ["optimized-baseline-epp"]) is True
+    # The requester's own RBAC proof still rejects a different subject.
+    assert (
+        caps.bootstrap_marker_authorizes(
+            marker,
+            namespace="lens-deploy-01",
+            cluster_id="current-registration",
+            subject=current_subject,
         )
         is False
     )

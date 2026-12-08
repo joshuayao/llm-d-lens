@@ -1070,19 +1070,12 @@ async def _has_completed_bootstrap_marker(
     """
     from llm_d_lens.deploy.capabilities import (  # noqa: PLC0415
         bootstrap_marker_authorizes,
-        detect_kubeconfig_identity,
         epp_auth_delegator_coverage,
     )
 
     active_runner = _runner(cluster_id)
-    subject: str | None = None
     coverage: Mapping[str, set[str]] | None = None
     if require_epp_delegator:
-        try:
-            identity = await detect_kubeconfig_identity(cluster_id, runner=active_runner)
-            subject = str(identity.get("subject") or "").strip() or None
-        except Exception:  # noqa: BLE001 - identity detection is best-effort
-            subject = None
         try:
             coverage = await epp_auth_delegator_coverage(active_runner)
         except Exception:  # noqa: BLE001 - unreadable coverage falls back to the marker claim
@@ -1096,7 +1089,6 @@ async def _has_completed_bootstrap_marker(
             {**data, "present": True},
             namespace=namespace,
             cluster_id=cluster_id,
-            subject=subject,
             epp_service_accounts=epp_service_accounts,
             epp_coverage=coverage,
             require_epp=require_epp_delegator,

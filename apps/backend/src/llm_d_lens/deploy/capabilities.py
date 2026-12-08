@@ -1792,7 +1792,10 @@ def bootstrap_marker_authorizes(
         if not is_pool_namespace(namespace):
             return False
     expected_subject = (subject or "").strip()
-    if expected_subject:
+    if expected_subject and not require_epp:
+        # The marker's subject proves the requester's own RBAC. EPP auth
+        # delegator coverage is a namespace fact and must not depend on which
+        # identity ran the administrator script.
         marker_subject = marker.get("subjectName")
         if isinstance(marker_subject, str) and marker_subject.strip():
             actual = marker_subject.strip()
@@ -1833,7 +1836,6 @@ def _ssar_operation_specs(
     satellite_storage: Mapping[str, Any] | None,
     epp_bound: bool = False,
     epp_coverage: Mapping[str, set[str]] | None = None,
-    subject: str | None = None,
     namespace_labels: Mapping[str, str] | None = None,
 ) -> list[dict[str, Any]]:
     ns_verbs = ("get", "list", "create", "update", "patch", "delete")
@@ -1897,7 +1899,6 @@ def _ssar_operation_specs(
             all_epp_covered = epp_bound or bootstrap_marker_authorizes(
                 marker,
                 namespace=namespace,
-                subject=subject,
                 epp_service_accounts=epp_service_accounts,
                 require_epp=True,
             )
@@ -2154,7 +2155,6 @@ async def _check_multi_target_deployment_permissions(
             epp_service_accounts=entry["epp_service_accounts"],
             satellite_storage=satellite_storage,
             epp_coverage=epp_coverage,
-            subject=identity.get("subject"),
         )
         entry["ns_exists"] = ns_exists
         entry["marker"] = marker
@@ -2337,7 +2337,6 @@ async def check_deployment_permissions(
         epp_service_accounts=epp_service_accounts,
         satellite_storage=satellite_storage,
         epp_coverage=epp_coverage,
-        subject=identity.get("subject"),
     )
 
     cluster = cluster_registry.get_cluster(request.cluster_id)

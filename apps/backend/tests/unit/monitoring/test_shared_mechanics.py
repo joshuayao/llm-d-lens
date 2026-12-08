@@ -2186,11 +2186,6 @@ async def test_has_completed_bootstrap_marker_uses_shared_rule_and_epp_coverage(
             del input, timeout
             return SimpleNamespace(returncode=0, stdout=json.dumps(self.marker), stderr="")
 
-    monkeypatch.setattr(
-        deploy_caps,
-        "detect_kubeconfig_identity",
-        AsyncMock(return_value={"subject": "system:serviceaccount:lens-edit:lens-edit"}),
-    )
     monkeypatch.setattr(deploy_caps, "epp_auth_delegator_coverage", AsyncMock(return_value=None))
     monkeypatch.setattr(deploy_svc, "_runner", lambda _cluster_id: MarkerRunner(payload))
 
@@ -2339,11 +2334,6 @@ async def test_apply_manifests_keeps_monitors_when_pool_marker_authorizes(monkey
         deploy_svc,
         "_discover_prometheus_service_account",
         AsyncMock(return_value="monitoring-kube-prometheus-prometheus"),
-    )
-    monkeypatch.setattr(
-        deploy_caps,
-        "detect_kubeconfig_identity",
-        AsyncMock(return_value={"subject": "system:serviceaccount:lens-edit:lens-edit"}),
     )
     monkeypatch.setattr(deploy_caps, "epp_auth_delegator_coverage", AsyncMock(return_value=None))
 
