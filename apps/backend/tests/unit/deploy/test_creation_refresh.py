@@ -68,6 +68,51 @@ async def test_refresh_during_creation_does_not_fail_missing_resources(
 
 
 @pytest.mark.asyncio
+async def test_create_copies_the_cluster_hf_secret_even_without_a_manifest_reference(
+    tmp_path, cached_model, monkeypatch
+):
+    from llm_d_lens.cluster import registry
+    from llm_d_lens.deploy.runtime import composition as composition_module
+
+    _router_crds_ready(monkeypatch)
+    cluster = registry.create_cluster("hf-deploy", "", "kubeconfig: {}")
+    registry.update_cluster(
+        cluster.id,
+        hf_token_secret_namespace="lens-keep",  # noqa: S106 -- k8s namespace, not a credential
+        hf_token_secret_name="lens-hf-token",  # noqa: S106 -- k8s Secret name, not a credential
+    )
+    ensure_secret = AsyncMock(return_value=True)
+    monkeypatch.setattr(composition_module, "ensure_cluster_hf_secret", ensure_secret)
+    catalog = GuideCatalog([EvidenceAdapter()])
+    service = GuideAdapterDeploymentService(catalog, lambda _: "ns", ExecutionLogArchive(tmp_path))
+    request = DeploymentCreateRequest(
+        provenance={"cluster_server_id": cluster.id},
+        configuration_artifacts=[
+            ConfigurationArtifact(
+                schema_version="v1",
+                kind="helm-values",
+                provider_ref="optimized-baseline",
+                media_type="application/json",
+                checksum="hash",
+                content='{"model":{"name":"org/model"},"runtime":{"storageVolumeId":"volume"}}',
+            )
+        ],
+    )
+
+    execution = await service.create(request)
+
+    assert execution.status == DeploymentStatus.READY
+    ensure_secret.assert_awaited_once()
+    args, kwargs = ensure_secret.await_args
+    assert args == ("ns", cluster.id)
+    assert kwargs["deployment_policy"]["model_secret"] == {
+        "mode": "existing-secret",
+        "sourceNamespace": "lens-keep",
+        "sourceName": "lens-hf-token",
+    }
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     "provider",
     ["baseline-vllm", "optimized-baseline", "pd-disaggregation", "precise-prefix-cache-routing", "tiered-prefix-cache"],

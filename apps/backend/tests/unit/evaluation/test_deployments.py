@@ -834,6 +834,9 @@ async def test_execute_owned_e20cf405_fallback_standup_cm_cleanup_and_gaie_prese
     monkeypatch.setattr(router, "_results_root", tmp_path / "results")
     monkeypatch.setattr(router, "_store", SimpleNamespace(get_execution=lambda _id: execution))
     monkeypatch.setattr(router, "_execution_model", lambda _exec: "Qwen/Qwen3-0.6B")
+    monkeypatch.setattr(router, "_resolve_run_cluster_id", lambda *_args, **_kwargs: "cluster-eval")
+    ensure_secret = AsyncMock(return_value=False)
+    monkeypatch.setattr("llm_d_lens.deploy.runtime.composition.ensure_cluster_hf_secret", ensure_secret)
     monkeypatch.setattr(router, "_execution_accelerator_profile", lambda _exec, _p: None)
     monkeypatch.setattr(router, "deployment_runtime_overrides", fake_overrides)
     monkeypatch.setattr(router, "_eval_k8s_json", fake_k8s_json)
@@ -875,6 +878,9 @@ async def test_execute_owned_e20cf405_fallback_standup_cm_cleanup_and_gaie_prese
 
     await router._execute_owned(run["id"])
 
+    # The harness launch ensures the optional HF Secret exists even when the
+    # copy is refused; the run still proceeds to its normal failure path.
+    ensure_secret.assert_awaited_once_with(ns, "cluster-eval")
     assert seen_session_ids == ["prov-session"]
     assert run["endpoint_used"] == f"http://optimized-baseline-epp-model-servers.{ns}.svc.cluster.local:8000"
     assert run["endpoint_fallback"]["reason"] == "envoy_ext_proc_tls_mismatch_epp_plaintext"

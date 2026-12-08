@@ -663,9 +663,21 @@ class GuideAdapterDeploymentService:
 
             namespace = await _occupy_pool_namespace(request, namespace, prepared=prepared_context is not None)
             occupied = True
+            cluster_id = request.provenance.get("cluster_server_id")
+            effective_deployment_policy = _with_default_model_secret(
+                request.deployment_policy.value, model_token, cluster_id
+            )
+            from llm_d_lens.deploy.runtime.composition import ensure_cluster_hf_secret  # noqa: PLC0415
+
+            await ensure_cluster_hf_secret(
+                namespace,
+                cluster_id,
+                deployment_policy=effective_deployment_policy,
+                model_token=model_token,
+            )
 
             overrides["_deployment_namespace"] = namespace
-            overrides["_cluster_id"] = request.provenance.get("cluster_server_id")
+            overrides["_cluster_id"] = cluster_id
             overrides["_placement"] = request.deployment_policy.value.get("placement")
             overrides["_runtime_class_policy"] = request.deployment_policy.value.get("runtime_class", {"mode": "auto"})
             await require_cached_model(
@@ -707,7 +719,6 @@ class GuideAdapterDeploymentService:
             if callable(on_initial_execution):
                 with contextlib.suppress(Exception):
                     on_initial_execution(initial_execution)
-            cluster_id = request.provenance.get("cluster_server_id")
             router_backed = data_plane in {"shared_gateway", "standalone_router"} or (
                 artifact_input.provider_ref in _ROUTER_PROVIDER_REFS
             )
@@ -778,9 +789,7 @@ class GuideAdapterDeploymentService:
                 provider_artifact,
                 {
                     "namespace": namespace,
-                    "deployment_policy": _with_default_model_secret(
-                        request.deployment_policy.value, model_token, request.provenance.get("cluster_server_id")
-                    ),
+                    "deployment_policy": effective_deployment_policy,
                     "model_token": model_token,
                     "provenance": request.provenance,
                     "runtime": overrides.get("runtime") or {},

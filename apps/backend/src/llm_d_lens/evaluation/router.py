@@ -8136,8 +8136,12 @@ async def _execute_owned(run_id: str) -> None:
         run.update(endpoint_used=endpoint_url, namespace=execution.namespace, model=model_name)
         run.update(phase="preparing-runtime", phase_started_at=_now())
         _save(run)
+        benchmark_namespace = execution.namespace or "default"
+        run_cluster_id = _resolve_run_cluster_id(run, run["deployment_execution_id"])
+        from llm_d_lens.deploy.runtime.composition import ensure_cluster_hf_secret  # noqa: PLC0415
+
+        await ensure_cluster_hf_secret(benchmark_namespace, run_cluster_id)
         if run.get("harness") == "aiperf":
-            benchmark_namespace = execution.namespace or "default"
             accelerator_profile = _execution_accelerator_profile(execution, run.get("accelerator_profile"))
             selected_hardware = resolve_by_accelerator_key(accelerator_profile) if accelerator_profile else None
             if selected_hardware:
@@ -8153,7 +8157,7 @@ async def _execute_owned(run_id: str) -> None:
                 endpoint_url=endpoint_url,
                 api_key=api_key,
                 namespace=benchmark_namespace,
-                cluster_id=_resolve_run_cluster_id(run, run["deployment_execution_id"]),
+                cluster_id=run_cluster_id,
                 environment=environment,
             )
             return
@@ -8172,7 +8176,6 @@ async def _execute_owned(run_id: str) -> None:
         except (OSError, subprocess.TimeoutExpired):
             pass  # Explicit unknown versions cover non-Git installs.
         _install_helm_proxy_wrapper(output, environment, harness_environment)
-        benchmark_namespace = execution.namespace or "default"
         accelerator_profile = _execution_accelerator_profile(execution, run.get("accelerator_profile"))
         selected_hardware = resolve_by_accelerator_key(accelerator_profile) if accelerator_profile else None
         resource_request = _execution_resource_request(execution, selected_hardware)

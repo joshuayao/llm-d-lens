@@ -264,6 +264,12 @@ async def _create_pod(
     timeout_seconds: int,
     extra_env: Mapping[str, str] | None = None,
 ) -> _PodHandle:
+    # Simulation Pods reference the optional ``llm-d-hf-token`` Secret. Deploy
+    # only copies it when the guide's manifest mentions it, so make sure it is
+    # present before the Pod starts. A missing copy is a warning, not a failure.
+    from llm_d_lens.deploy.runtime.composition import ensure_cluster_hf_secret  # noqa: PLC0415
+
+    await ensure_cluster_hf_secret(namespace, cluster_id)
     name = _pod_name(uuid.uuid4().hex[:8])
     manifest = _pod_manifest(name, namespace, image, timeout_seconds, cluster_id=cluster_id, extra_env=extra_env)
     runner = scoped_runner(cluster_id)

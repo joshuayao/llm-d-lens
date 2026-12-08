@@ -823,3 +823,314 @@ async def test_registered_guide_helm_v4_validates_plugin_and_passes_env(tmp_path
                 runner._validate_helm([*install, "--post-renderer", "strip-metrics-auth-rbac"])
         finally:
             deployment_bundle._ACTIVE_HELM_POST_RENDERER_PLUGINS_DIR.reset(token)
+
+
+@pytest.mark.asyncio
+async def test_ensure_cluster_hf_secret_copies_the_clusters_recorded_secret(monkeypatch):
+    from llm_d_lens.cluster import registry
+    from llm_d_lens.deploy.runtime import composition as composition_module
+
+    cluster = registry.create_cluster("hf-copy", "", "kubeconfig: {}")
+    registry.update_cluster(
+        cluster.id,
+        hf_token_secret_namespace="lens-keep",  # noqa: S106 -- k8s namespace, not a credential
+        hf_token_secret_name="lens-hf-token",  # noqa: S106 -- k8s Secret name, not a credential
+    )
+    calls: list[tuple[str, ...]] = []
+
+    class _Runner:
+        def __init__(self, *_args, **_kwargs) -> None:
+            pass
+
+        def register_namespace(self, namespace: str) -> None:
+            calls.append(("register", namespace))
+
+        async def copy_model_secret(self, namespace: str, source_namespace: str, source_name: str, **kwargs) -> None:
+            calls.append(("copy", namespace, source_namespace, source_name, kwargs))
+
+    monkeypatch.setattr(composition_module, "RestrictedKubectlRunner", _Runner)
+
+    assert await composition_module.ensure_cluster_hf_secret("lens-deploy-01", cluster.id) is True
+    assert calls == [
+        ("register", "lens-deploy-01"),
+        (
+            "copy",
+            "lens-deploy-01",
+            "lens-keep",
+            "lens-hf-token",
+            {"overwrite": False, "labels": {"app.kubernetes.io/managed-by": "lens"}},
+        ),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_ensure_cluster_hf_secret_skips_when_no_coordinates_or_explicit_source(monkeypatch):
+    from llm_d_lens.cluster import registry
+    from llm_d_lens.deploy.runtime import composition as composition_module
+
+    instantiated: list[object] = []
+
+    class _Runner:
+        def __init__(self, *_args, **_kwargs) -> None:
+            instantiated.append(self)
+
+    monkeypatch.setattr(composition_module, "RestrictedKubectlRunner", _Runner)
+
+    plain = registry.create_cluster("hf-none", "", "kubeconfig: {}")
+    assert await composition_module.ensure_cluster_hf_secret("lens-deploy-01", plain.id) is True
+    assert instantiated == []
+
+    with_secret = registry.create_cluster("hf-explicit", "", "kubeconfig: {}")
+    registry.update_cluster(
+        with_secret.id,
+        hf_token_secret_namespace="lens-keep",  # noqa: S106 -- k8s namespace, not a credential
+        hf_token_secret_name="lens-hf-token",  # noqa: S106 -- k8s Secret name, not a credential
+    )
+    assert (
+        await composition_module.ensure_cluster_hf_secret(
+            "lens-deploy-01",
+            with_secret.id,
+            model_token="hf_supplied",  # noqa: S106
+        )
+        is True
+    )
+    assert (
+        await composition_module.ensure_cluster_hf_secret(
+            "lens-deploy-01", with_secret.id, deployment_policy={"model_secret": {"mode": "host"}}
+        )
+        is True
+    )
+    assert (
+        await composition_module.ensure_cluster_hf_secret(
+            "lens-deploy-01",
+            with_secret.id,
+            deployment_policy={
+                "model_secret": {
+                    "mode": "existing-secret",
+                    "sourceNamespace": "other-ns",
+                    "sourceName": "other-secret",
+                }
+            },
+        )
+        is True
+    )
+    assert instantiated == []
+
+
+@pytest.mark.asyncio
+async def test_ensure_cluster_hf_secret_warns_and_continues_when_copy_is_forbidden(monkeypatch, caplog):
+    import logging
+
+    from llm_d_lens.cluster import registry
+    from llm_d_lens.deploy.runtime import composition as composition_module
+
+    cluster = registry.create_cluster("hf-denied", "", "kubeconfig: {}")
+    registry.update_cluster(
+        cluster.id,
+        hf_token_secret_namespace="lens-keep",  # noqa: S106 -- k8s namespace, not a credential
+        hf_token_secret_name="lens-hf-token",  # noqa: S106 -- k8s Secret name, not a credential
+    )
+
+    class _DeniedRunner:
+        def __init__(self, *_args, **_kwargs) -> None:
+            pass
+
+        def register_namespace(self, _namespace: str) -> None:
+            pass
+
+        async def copy_model_secret(self, *_args) -> None:
+            raise RuntimeError("Error from server (Forbidden): forbidden")
+
+    monkeypatch.setattr(composition_module, "RestrictedKubectlRunner", _DeniedRunner)
+    caplog.set_level(logging.WARNING, logger="llm_d_lens.deploy.runtime.composition")
+
+    assert await composition_module.ensure_cluster_hf_secret("lens-deploy-01", cluster.id) is False
+    assert "cluster_hf_secret_copy_failed" in caplog.text
+    assert "lens-hf-token" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_ensure_cluster_hf_secret_skips_when_target_is_the_source(monkeypatch):
+    from llm_d_lens.cluster import registry
+    from llm_d_lens.deploy.runtime import composition as composition_module
+
+    cluster = registry.create_cluster("hf-same", "", "kubeconfig: {}")
+    registry.update_cluster(
+        cluster.id,
+        hf_token_secret_namespace="lens-deploy-01",  # noqa: S106 -- k8s namespace, not a credential
+        hf_token_secret_name="llm-d-hf-token",  # noqa: S106 -- k8s Secret name, not a credential
+    )
+    instantiated: list[object] = []
+
+    class _Runner:
+        def __init__(self, *_args, **_kwargs) -> None:
+            instantiated.append(self)
+
+    monkeypatch.setattr(composition_module, "RestrictedKubectlRunner", _Runner)
+
+    assert await composition_module.ensure_cluster_hf_secret("lens-deploy-01", cluster.id) is True
+    assert instantiated == []
+
+
+@pytest.mark.asyncio
+async def test_copy_model_secret_create_only_never_overwrites_an_existing_secret(monkeypatch, tmp_path):
+    from llm_d_lens.deploy.runtime import composition as composition_module
+
+    calls: list[list[str]] = []
+
+    class _Process:
+        def __init__(self, returncode: int, stdout: bytes = b"", stderr: bytes = b"") -> None:
+            self.returncode = returncode
+            self.stdout = stdout
+            self.stderr = stderr
+            self.input = None
+
+        async def communicate(self, input=None):  # noqa: A002
+            self.input = input
+            return self.stdout, self.stderr
+
+    async def fake_spawn(argv, *, env=None, stdin=None, stdout=None, stderr=None):  # noqa: A002
+        calls.append(list(argv))
+        if argv[1] == "get" and argv[2] == "secret" and argv[3] == "llm-d-hf-token":
+            return _Process(0, b'{"data":{"HF_TOKEN":"existing"}}')
+        raise AssertionError(f"unexpected command: {argv}")
+
+    monkeypatch.setattr(composition_module, "spawn", fake_spawn)
+    runner = composition_module.RestrictedKubectlRunner(tmp_path / "kubectl", "lens-deploy-")
+
+    await runner.copy_model_secret("lens-deploy-01", "lens-keep", "lens-hf-token", overwrite=False)
+
+    assert len(calls) == 1
+    assert calls[0][1:4] == ["get", "secret", "llm-d-hf-token"]
+
+
+@pytest.mark.asyncio
+async def test_copy_model_secret_create_only_refreshes_a_lens_managed_copy(monkeypatch, tmp_path):
+    import json
+
+    from llm_d_lens.deploy.runtime import composition as composition_module
+
+    calls: list[list[str]] = []
+    applies: list[object] = []
+
+    class _Process:
+        def __init__(self, returncode: int, stdout: bytes = b"", stderr: bytes = b"") -> None:
+            self.returncode = returncode
+            self.stdout = stdout
+            self.stderr = stderr
+            self.input = None
+
+        async def communicate(self, input=None):  # noqa: A002
+            self.input = input
+            return self.stdout, self.stderr
+
+    async def fake_spawn(argv, *, env=None, stdin=None, stdout=None, stderr=None):  # noqa: A002
+        calls.append(list(argv))
+        if argv[1] == "get" and argv[2] == "secret" and argv[3] == "llm-d-hf-token":
+            return _Process(
+                0,
+                b'{"metadata":{"labels":{"app.kubernetes.io/managed-by":"lens"}},"data":{"HF_TOKEN":"b2xk"}}',
+            )
+        if argv[1] == "get" and argv[2] == "secret" and argv[3] == "lens-hf-token":
+            return _Process(0, b'{"data":{"HF_TOKEN":"c291cmNl"}}')
+        if argv[1] == "apply":
+            process = _Process(0, b"secret/llm-d-hf-token configured")
+            applies.append(process)
+            return process
+        raise AssertionError(f"unexpected command: {argv}")
+
+    monkeypatch.setattr(composition_module, "spawn", fake_spawn)
+    runner = composition_module.RestrictedKubectlRunner(tmp_path / "kubectl", "lens-deploy-")
+
+    await runner.copy_model_secret(
+        "lens-deploy-01",
+        "lens-keep",
+        "lens-hf-token",
+        overwrite=False,
+        labels={"app.kubernetes.io/managed-by": "lens"},
+    )
+
+    assert calls[-1][1] == "apply"
+    manifest = json.loads(applies[-1].input)
+    assert manifest["metadata"]["labels"] == {"app.kubernetes.io/managed-by": "lens"}
+    assert manifest["data"] == {"HF_TOKEN": "c291cmNl"}
+
+
+@pytest.mark.asyncio
+async def test_copy_model_secret_create_only_creates_a_labelled_secret_when_missing(monkeypatch, tmp_path):
+    import json
+
+    from llm_d_lens.deploy.runtime import composition as composition_module
+
+    calls: list[list[str]] = []
+    creates: list[object] = []
+
+    class _Process:
+        def __init__(self, returncode: int, stdout: bytes = b"", stderr: bytes = b"") -> None:
+            self.returncode = returncode
+            self.stdout = stdout
+            self.stderr = stderr
+            self.input = None
+
+        async def communicate(self, input=None):  # noqa: A002
+            self.input = input
+            return self.stdout, self.stderr
+
+    async def fake_spawn(argv, *, env=None, stdin=None, stdout=None, stderr=None):  # noqa: A002
+        calls.append(list(argv))
+        if argv[1] == "get" and argv[2] == "secret" and argv[3] == "llm-d-hf-token":
+            return _Process(0, b"")
+        if argv[1] == "get" and argv[2] == "secret" and argv[3] == "lens-hf-token":
+            return _Process(0, b'{"data":{"HF_TOKEN":"c291cmNl"}}')
+        if argv[1] == "create":
+            process = _Process(0, b"secret/llm-d-hf-token created")
+            creates.append(process)
+            return process
+        raise AssertionError(f"unexpected command: {argv}")
+
+    monkeypatch.setattr(composition_module, "spawn", fake_spawn)
+    runner = composition_module.RestrictedKubectlRunner(tmp_path / "kubectl", "lens-deploy-")
+
+    await runner.copy_model_secret(
+        "lens-deploy-01",
+        "lens-keep",
+        "lens-hf-token",
+        overwrite=False,
+        labels={"app.kubernetes.io/managed-by": "lens"},
+    )
+
+    assert calls[-1][1] == "create"
+    assert creates
+    manifest = json.loads(creates[-1].input)
+    assert manifest["metadata"]["name"] == "llm-d-hf-token"
+    assert manifest["metadata"]["namespace"] == "lens-deploy-01"
+    assert manifest["metadata"]["labels"] == {"app.kubernetes.io/managed-by": "lens"}
+    assert manifest["data"] == {"HF_TOKEN": "c291cmNl"}
+
+
+@pytest.mark.asyncio
+async def test_copy_model_secret_create_only_treats_already_exists_as_success(monkeypatch, tmp_path):
+    from llm_d_lens.deploy.runtime import composition as composition_module
+
+    class _Process:
+        def __init__(self, returncode: int, stdout: bytes = b"", stderr: bytes = b"") -> None:
+            self.returncode = returncode
+            self.stdout = stdout
+            self.stderr = stderr
+
+        async def communicate(self, input=None):  # noqa: A002
+            return self.stdout, self.stderr
+
+    async def fake_spawn(argv, *, env=None, stdin=None, stdout=None, stderr=None):  # noqa: A002
+        if argv[1] == "get" and argv[2] == "secret" and argv[3] == "llm-d-hf-token":
+            return _Process(0, b"")
+        if argv[1] == "get" and argv[2] == "secret" and argv[3] == "lens-hf-token":
+            return _Process(0, b'{"data":{"HF_TOKEN":"c291cmNl"}}')
+        if argv[1] == "create":
+            return _Process(1, b"", b'Error from server (AlreadyExists): secrets "llm-d-hf-token" already exists')
+        raise AssertionError(f"unexpected command: {argv}")
+
+    monkeypatch.setattr(composition_module, "spawn", fake_spawn)
+    runner = composition_module.RestrictedKubectlRunner(tmp_path / "kubectl", "lens-deploy-")
+
+    await runner.copy_model_secret("lens-deploy-01", "lens-keep", "lens-hf-token", overwrite=False)

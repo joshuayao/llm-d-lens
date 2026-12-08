@@ -12,6 +12,7 @@ import stat
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 from urllib.parse import urlparse
 
 import yaml
@@ -428,11 +429,58 @@ class RestrictedKubectlRunner:
         if apply.returncode != 0:
             raise RuntimeError("supplied Hugging Face token could not be applied as a Kubernetes Secret")
 
-    async def copy_model_secret(self, namespace: str, source_namespace: str, source_name: str) -> None:
+    async def copy_model_secret(
+        self,
+        namespace: str,
+        source_namespace: str,
+        source_name: str,
+        *,
+        overwrite: bool = True,
+        labels: Mapping[str, str] | None = None,
+    ) -> None:
         if not self.allows_namespace(namespace) or not all(
             re.fullmatch(r"[a-z0-9]([-a-z0-9.]*[a-z0-9])?", value) for value in (source_namespace, source_name)
         ):
             raise RuntimeConfigurationError("model secret source is outside the configured allowlist")
+        if not overwrite:
+            # A runtime copy must never replace a Secret the user, a provider, or
+            # an earlier run already put in this namespace.
+            existing = await spawn(
+                [
+                    str(self._kubectl_path),
+                    "get",
+                    "secret",
+                    "llm-d-hf-token",
+                    "--namespace",
+                    namespace,
+                    "--ignore-not-found=true",
+                    "--output=json",
+                ],
+                env=self._environment,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+            )
+            existing_stdout, existing_stderr = await existing.communicate()
+            if existing.returncode == 0 and (existing_stdout or b"").strip():
+                try:
+                    existing_secret = json.loads(existing_stdout)
+                except (AttributeError, json.JSONDecodeError):
+                    existing_secret = {}
+                existing_labels = ((existing_secret or {}).get("metadata") or {}).get("labels") or {}
+                if existing_labels.get("app.kubernetes.io/managed-by") != "lens":
+                    # User- or provider-owned: whatever is already there is
+                    # authoritative. Never replace it.
+                    return
+                # Lens created this copy earlier; refresh it from the source and
+                # keep the Lens-managed label.
+                overwrite = True
+                if not labels:
+                    labels = {"app.kubernetes.io/managed-by": "lens"}
+            if existing.returncode != 0:
+                self._record_evidence(
+                    ["kubectl", "get", "secret"], existing.returncode, _redact_output(existing_stderr)
+                )
+                raise RuntimeError("existing model Secret could not be inspected before copying")
         read = await spawn(
             [str(self._kubectl_path), "get", "secret", source_name, "--namespace", source_namespace, "--output=json"],
             env=self._environment,
@@ -449,17 +497,21 @@ class RestrictedKubectlRunner:
             raise RuntimeError("model Secret response is invalid") from error
         if not isinstance(token, str) or not token:
             raise RuntimeError(f"model Secret {source_namespace}/{source_name} does not contain HF_TOKEN")
+        metadata: dict[str, Any] = {"name": "llm-d-hf-token", "namespace": namespace}
+        if labels:
+            metadata["labels"] = dict(labels)
         secret = json.dumps(
             {
                 "apiVersion": "v1",
                 "kind": "Secret",
-                "metadata": {"name": "llm-d-hf-token", "namespace": namespace},
+                "metadata": metadata,
                 "type": "Opaque",
                 "data": {"HF_TOKEN": token},
             }
         ).encode()
+        verb = "create" if not overwrite else "apply"
         apply = await spawn(
-            [str(self._kubectl_path), "apply", "--namespace", namespace, "--filename=-"],
+            [str(self._kubectl_path), verb, "--namespace", namespace, "--filename=-"],
             env=self._environment,
             stdin=asyncio.subprocess.PIPE,
             stdout=asyncio.subprocess.PIPE,
@@ -467,11 +519,13 @@ class RestrictedKubectlRunner:
         )
         apply_stdout, apply_stderr = await apply.communicate(secret)
         self._record_evidence(
-            ["kubectl", "apply", "secret"],
+            ["kubectl", verb, "secret"],
             apply.returncode,
             f"{_redact_output(apply_stdout)}\n{_redact_output(apply_stderr)}",
         )
         if apply.returncode != 0:
+            if not overwrite and "alreadyexists" in f"{apply_stdout}{apply_stderr}".lower():
+                return
             raise RuntimeError("existing model Secret could not be copied to the deployment namespace")
 
     def _validate(self, command: list[str]) -> None:
@@ -707,6 +761,81 @@ class RestrictedKubectlRunner:
                 output_checksum=stable_hash({"output": output}),
             )
         )
+
+
+async def ensure_cluster_hf_secret(
+    namespace: str,
+    cluster_id: str | None,
+    *,
+    deployment_policy: Mapping[str, Any] | None = None,
+    model_token: str | None = None,
+) -> bool:
+    """Copy the cluster's recorded HF Secret into a runtime namespace.
+
+    Deploy providers create ``llm-d-hf-token`` only when their rendered manifest
+    (or contract) mentions it. Simulation and evaluation Pods reference the same
+    optional Secret, so a namespace whose guide omitted it runs without a token.
+    Copy the cluster's recorded Secret instead, idempotently and namespace-scoped,
+    before any Pod starts. Never logs the secret value; a failure is a warning so
+    the launch still proceeds.
+    """
+    if not namespace or not cluster_id or model_token:
+        return True
+    from llm_d_lens.cluster import registry  # noqa: PLC0415
+
+    cluster = registry.get_cluster(cluster_id)
+    if cluster is None:
+        return True
+    source_namespace = str(cluster.hf_token_secret_namespace or "").strip()
+    source_name = str(cluster.hf_token_secret_name or "").strip()
+    if not source_namespace or not source_name:
+        return True
+    if namespace == source_namespace and source_name == "llm-d-hf-token":
+        # The target and source are the same Secret; there is nothing to copy
+        # and an apply would rewrite the source in place.
+        return True
+    if deployment_policy is not None:
+        model_secret = (deployment_policy or {}).get("model_secret") or {}
+        mode = str(model_secret.get("mode") or "")
+        if mode == "host":
+            return True
+        if mode == "existing-secret":
+            selected = (
+                str(model_secret.get("sourceNamespace") or "").strip(),
+                str(model_secret.get("sourceName") or "").strip(),
+            )
+            if selected != (source_namespace, source_name):
+                # A caller-selected different Secret is provisioned by the
+                # provider itself; do not overwrite it with the cluster default.
+                return True
+    try:
+        from llm_d_lens.deploy.namespace_pool import POOL_PREFIX  # noqa: PLC0415
+        from llm_d_lens.infrastructure.kubernetes import kubeconfig_environment  # noqa: PLC0415
+
+        runner = RestrictedKubectlRunner(
+            Path(os.environ.get("LLM_D_BENCH_KUBECTL_PATH") or "kubectl"),
+            POOL_PREFIX,
+            kubeconfig=kubeconfig_environment(cluster_id).get("KUBECONFIG"),
+        )
+        runner.register_namespace(namespace)
+        await runner.copy_model_secret(
+            namespace,
+            source_namespace,
+            source_name,
+            overwrite=False,
+            labels={"app.kubernetes.io/managed-by": "lens"},
+        )
+        return True
+    except Exception as error:  # noqa: BLE001 - a missing copy must not block the launch
+        logger.warning(
+            "event=cluster_hf_secret_copy_failed cluster_id=%s namespace=%s source=%s/%s error=%s",
+            cluster_id,
+            namespace,
+            source_namespace,
+            source_name,
+            error,
+        )
+        return False
 
 
 class RegisteredGuideCommandRunner:
