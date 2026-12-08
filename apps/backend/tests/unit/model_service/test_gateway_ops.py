@@ -3282,6 +3282,119 @@ async def test_gateway_repair_script_grants_authz_read_and_writes_the_record(mon
 
 
 @pytest.mark.asyncio
+async def test_gateway_authz_state_matches_a_recorded_legacy_cluster_path(monkeypatch):
+    cluster_id = "cluster-legacy-authz"
+    cluster = SimpleNamespace(
+        id=cluster_id,
+        gateway_provider="istio",
+        gateway_namespace="lens-gateway",
+        gateway_name="lens-inference-gateway",
+        gateway_authz_host="10.0.0.9",
+        gateway_port=None,
+    )
+    monkeypatch.setattr(gateway_ops_module, "legacy_authz_cluster_ids", lambda _cid: ("deleted-old",))
+
+    class _Runner:
+        async def run(self, argv, *, cwd=None, env=None, input=None, timeout=10):  # noqa: A002
+            argv = [str(item) for item in argv]
+            if "jsonpath={.metadata.uid}" in " ".join(argv):
+                return _Result(stdout=str(uuid.uuid4()))
+            if argv[:3] == ["kubectl", "get", "envoyfilters.networking.istio.io"]:
+                return _Result(
+                    stdout=json.dumps(
+                        {
+                            "spec": {
+                                "configPatches": [
+                                    {
+                                        "patch": {
+                                            "value": {
+                                                "typed_config": {
+                                                    "http_service": {
+                                                        "path_prefix": "/api/v1/internal/model-gateway/authorize/cluster/deleted-old"
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                ]
+                            }
+                        }
+                    )
+                )
+            return _Result(returncode=1, stderr="NotFound")
+
+    state = await GatewayOpsService(runner_factory=lambda _cid: _Runner())._gateway_authz_state_for_cluster(
+        cluster_id,
+        cluster,
+        namespace="lens-gateway",
+        gateway_name="lens-inference-gateway",
+        provider="istio",
+    )
+
+    assert state == "matches"
+
+
+@pytest.mark.asyncio
+async def test_namespace_rbac_script_binds_the_current_identity(monkeypatch):
+    cluster_id = "cluster-rbac-identity"
+    cluster = SimpleNamespace(
+        id=cluster_id,
+        gateway_provider="istio",
+        gateway_namespace="lens-gateway",
+        gateway_name="lens-inference-gateway",
+        gateway_authz_host=None,
+        gateway_port=None,
+    )
+    monkeypatch.setattr(gateway_ops_module, "get_cluster", lambda _cid: cluster)
+    monkeypatch.setattr(gateway_ops_module, "read_kubeconfig", lambda _cid: None)
+    monkeypatch.setattr(gateway_ops_module, "cluster_kubeconfig_namespace", lambda _cid: None)
+
+    current = {"name": "old-sa"}
+
+    async def subject(_cluster_id, **_kwargs):
+        return {
+            "kind": "ServiceAccount",
+            "name": current["name"],
+            "namespace": "lens-edit",
+            "subject": f"system:serviceaccount:lens-edit:{current['name']}",
+            "source": "self_subject_review",
+            "overrideRequired": False,
+        }
+
+    monkeypatch.setattr("llm_d_lens.cluster.evaluator.detect_kubeconfig_subject", subject)
+    service = GatewayOpsService(runner_factory=lambda _cid: _FakeRunner([]))
+    monkeypatch.setattr(
+        service,
+        "probe_capabilities",
+        AsyncMock(
+            return_value=gateway_ops_module.ClusterGatewayCapabilities(
+                can_manage_gateway_infra=False,
+                can_manage_gateway_config=True,
+                can_reconcile_routes=False,
+                can_read_gateway_namespace=False,
+                can_read_authz_policy=True,
+                access_mode="non_admin",
+                permitted_member_namespaces=frozenset(),
+                probe_conclusive=True,
+            )
+        ),
+    )
+
+    first = await service.get_remediation(cluster_id, mode="gateway_repair", marker_namespace="lens-edit")
+    assert "name: 'old-sa'" in first.admin_script or "name: old-sa" in first.admin_script
+
+    current["name"] = "new-sa"
+    second = await service.get_remediation(cluster_id, mode="gateway_repair", marker_namespace="lens-edit")
+    assert "new-sa" in second.admin_script
+    assert "name: 'old-sa'" not in second.admin_script and "name: old-sa" not in second.admin_script
+    assert "kubectl auth reconcile" in second.admin_script
+
+    # `kubectl auth reconcile` reconciles the single-subject manifest, so a
+    # stale subject is removed when the current identity is applied.
+    assert second.admin_script.count("subjects:") == 1
+
+
+@pytest.mark.asyncio
 async def test_permitted_member_docs_are_not_pending_and_handoff_grants_future_routes(monkeypatch):
     import subprocess
 

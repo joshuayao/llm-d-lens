@@ -12,6 +12,7 @@ from __future__ import annotations
 import asyncio
 import importlib
 import json
+import uuid
 from datetime import UTC, datetime
 from pathlib import Path
 from types import SimpleNamespace
@@ -674,6 +675,262 @@ def test_inspect_suggests_an_unlabelled_model_cache_pvc_by_default(monkeypatch):
     assert {candidate["pvcName"] for candidate in body["storageCandidates"]} == {"small-rwo", "big-rwx"}
 
 
+def _legacy_authz_runner(namespace: str, old_id: str, *, policy_readable: bool = True):
+    class _Runner:
+        async def run(self, argv, *, input=None, timeout=None, **_kwargs):  # noqa: A002
+            argv = [str(item) for item in argv]
+            if argv[:3] == ["kubectl", "get", "--raw"]:
+                return CommandResult(tuple(argv), 0, json.dumps({"groups": []}), "")
+            if argv[:3] == ["kubectl", "get", "envoyfilters.networking.istio.io"]:
+                if not policy_readable:
+                    return CommandResult(tuple(argv), 1, "", "Error from server (Forbidden): forbidden")
+                return CommandResult(
+                    tuple(argv),
+                    0,
+                    json.dumps(
+                        {
+                            "items": [
+                                {
+                                    "metadata": {"name": "lens-inference-gateway-authz", "namespace": namespace},
+                                    "spec": {
+                                        "workloadSelector": {
+                                            "labels": {
+                                                "gateway.networking.k8s.io/gateway-name": "lens-inference-gateway"
+                                            }
+                                        },
+                                        "configPatches": [
+                                            {
+                                                "patch": {
+                                                    "value": {
+                                                        "typed_config": {
+                                                            "http_service": {
+                                                                "path_prefix": (
+                                                                    "/api/v1/internal/model-gateway/authorize/"
+                                                                    f"cluster/{old_id}"
+                                                                )
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        ],
+                                    },
+                                }
+                            ]
+                        }
+                    ),
+                    "",
+                )
+            if argv[:3] == ["kubectl", "get", "destinationrules.networking.istio.io"]:
+                return CommandResult(tuple(argv), 0, json.dumps({"items": []}), "")
+            if argv[:3] == ["kubectl", "get", "services"]:
+                return CommandResult(
+                    tuple(argv),
+                    0,
+                    json.dumps({"items": [{"metadata": {"name": "lens-authz", "namespace": namespace}}]}),
+                    "",
+                )
+            if argv[:3] == ["kubectl", "get", "endpoints"]:
+                return CommandResult(
+                    tuple(argv),
+                    0,
+                    json.dumps(
+                        {
+                            "items": [
+                                {
+                                    "metadata": {"name": "lens-authz", "namespace": namespace},
+                                    "subsets": [{"addresses": [{"ip": "10.0.0.9"}], "ports": [{"port": 8084}]}],
+                                }
+                            ]
+                        }
+                    ),
+                    "",
+                )
+            if argv[:3] == ["kubectl", "get", "gateway"]:
+                return CommandResult(tuple(argv), 0, json.dumps({"metadata": {"uid": "gateway-uid"}}), "")
+            if argv[:2] == ["helm", "list"]:
+                return CommandResult(tuple(argv), 0, "[]", "")
+            return CommandResult(tuple(argv), 0, json.dumps({"items": []}), "")
+
+    return _Runner()
+
+
+@pytest.mark.asyncio
+async def test_draft_reusing_a_uid_keyed_authz_policy_needs_no_admin_op(monkeypatch):
+    monkeypatch.setattr(hostinfo, "current_serving_port", lambda: 8084)
+    namespace = LENS_NAMESPACE
+    draft = registry.create_cluster("uid-draft", "", "kubeconfig: {}", draft=True)
+    plan = _plan(draft.id)
+    live_uid = str(uuid.uuid4())
+
+    class _Runner:
+        async def run(self, argv, *, input=None, timeout=None, **_kwargs):  # noqa: A002
+            argv = [str(item) for item in argv]
+            if argv[:3] == ["kubectl", "get", "--raw"]:
+                return CommandResult(tuple(argv), 0, json.dumps({"groups": []}), "")
+            if argv[:3] == ["kubectl", "get", "gateway"] and "jsonpath={.metadata.uid}" in argv:
+                return CommandResult(tuple(argv), 0, live_uid, "")
+            if argv[:3] == ["kubectl", "get", "envoyfilters.networking.istio.io"]:
+                return CommandResult(
+                    tuple(argv),
+                    0,
+                    json.dumps(
+                        {
+                            "items": [
+                                {
+                                    "metadata": {"name": "lens-inference-gateway-authz", "namespace": namespace},
+                                    "spec": {
+                                        "workloadSelector": {
+                                            "labels": {
+                                                "gateway.networking.k8s.io/gateway-name": "lens-inference-gateway"
+                                            }
+                                        },
+                                        "configPatches": [
+                                            {
+                                                "patch": {
+                                                    "value": {
+                                                        "typed_config": {
+                                                            "http_service": {
+                                                                "path_prefix": (
+                                                                    "/api/v1/internal/model-gateway/authorize/"
+                                                                    f"gateway/{live_uid}"
+                                                                )
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        ],
+                                    },
+                                }
+                            ]
+                        }
+                    ),
+                    "",
+                )
+            if argv[:3] == ["kubectl", "get", "destinationrules.networking.istio.io"]:
+                return CommandResult(tuple(argv), 0, json.dumps({"items": []}), "")
+            if argv[:3] == ["kubectl", "get", "services"]:
+                return CommandResult(
+                    tuple(argv),
+                    0,
+                    json.dumps({"items": [{"metadata": {"name": "lens-authz", "namespace": namespace}}]}),
+                    "",
+                )
+            if argv[:3] == ["kubectl", "get", "endpoints"]:
+                return CommandResult(
+                    tuple(argv),
+                    0,
+                    json.dumps(
+                        {
+                            "items": [
+                                {
+                                    "metadata": {"name": "lens-authz", "namespace": namespace},
+                                    "subsets": [{"addresses": [{"ip": "10.0.0.9"}], "ports": [{"port": 8084}]}],
+                                }
+                            ]
+                        }
+                    ),
+                    "",
+                )
+            if argv[:2] == ["helm", "list"]:
+                return CommandResult(tuple(argv), 0, "[]", "")
+            return CommandResult(tuple(argv), 0, json.dumps({"items": []}), "")
+
+    results = await component_detection.detect_components(_Runner(), plan, cluster_id=draft.id)
+
+    assert results["gateway.authz"].is_skipped
+    assert registry.gateway_uid_for_cluster(draft.id) is None
+
+    states = {key: {"state": result.state} for key, result in results.items()}
+    operations = build_operations(plan, cluster_id=draft.id)
+    filtered = cluster_router._filter_skipped_component_operations(operations, states)
+    assert "gateway.authz" not in {operation.id for operation in filtered}
+
+
+@pytest.mark.asyncio
+async def test_reused_namespace_with_legacy_authz_policy_needs_no_admin_op(monkeypatch):
+    monkeypatch.setattr(hostinfo, "current_serving_port", lambda: 8084)
+    namespace = LENS_NAMESPACE
+    new = registry.create_cluster("legacy-scenario", "", "kubeconfig: {}", draft=False)
+    old = registry.create_cluster("legacy-scenario-old", "", "kubeconfig: {}", draft=False)
+    old_id = old.id
+    registry.delete_cluster(old_id)
+    registry.invalidate_legacy_authz_index()
+    plan = _plan(new.id)
+
+    results = await component_detection.detect_components(
+        _legacy_authz_runner(namespace, old_id), plan, cluster_id=new.id
+    )
+
+    assert results["gateway.authz"].is_skipped
+    assert registry.legacy_authz_cluster_ids(new.id) == (old_id,)
+
+    operations = build_operations(plan, cluster_id=new.id)
+    state = SimpleNamespace(plan=plan, plan_hash="h" * 64, plan_version=plan.plan_version)
+
+    async def allowed(*_args, **_kwargs):
+        return True
+
+    monkeypatch.setattr(cluster_router, "check_namespace_operator_permissions", allowed)
+    updated = await cluster_router._reclassify_lens_namespace_rbac(
+        _report_without_admin(),
+        cluster=SimpleNamespace(id=new.id),
+        state=state,
+        operations=operations,
+    )
+
+    assert updated.admin_operations == []
+
+
+@pytest.mark.asyncio
+async def test_unreadable_legacy_authz_policy_is_proven_by_the_admin_record(monkeypatch):
+    monkeypatch.setattr(hostinfo, "current_serving_port", lambda: 8084)
+    namespace = LENS_NAMESPACE
+    new = registry.create_cluster("legacy-scenario-record", "", "kubeconfig: {}", draft=False)
+    old = registry.create_cluster("legacy-scenario-record-old", "", "kubeconfig: {}", draft=False)
+    old_id = old.id
+    registry.delete_cluster(old_id)
+    registry.invalidate_legacy_authz_index()
+    live_uid = str(uuid.uuid4())
+    registry.record_gateway_uid(new.id, live_uid)
+    record_data = {
+        "clusterId": old_id,
+        "completedAt": "2026-01-01T00:00:00Z",
+        "component.gateway.authz.key": "gateway.authz",
+        "component.gateway.authz.state": "installed",
+        "component.gateway.authz.clusterId": old_id,
+        "component.gateway.authz.gatewayUid": live_uid,
+    }
+    plan = _plan(new.id)
+
+    class _Runner(_legacy_authz_runner(namespace, old_id, policy_readable=False).__class__):
+        async def run(self, argv, *, input=None, timeout=None, **_kwargs):  # noqa: A002
+            argv = [str(item) for item in argv]
+            if argv[:3] == ["kubectl", "get", "configmap"]:
+                return CommandResult(tuple(argv), 0, json.dumps({"data": record_data}), "")
+            return await super().run(argv, input=input, timeout=timeout, **_kwargs)
+
+    results, _evidence = await component_detection.detect_components_with_admin_record_and_record(
+        _Runner(), plan, cluster_id=new.id, persist_record=False
+    )
+
+    assert results["gateway.authz"].is_skipped
+    assert registry.legacy_authz_cluster_ids(new.id) == (old_id,)
+
+
+def test_gateway_authz_operation_is_a_permission_driven_lens_fallback(monkeypatch):
+    monkeypatch.setattr(hostinfo, "current_serving_port", lambda: 8084)
+    plan = _plan(CLUSTER_C)
+    operations = {operation.id: operation for operation in build_operations(plan, cluster_id=CLUSTER_C)}
+
+    authz = operations["gateway.authz"]
+
+    assert authz.lens_fallback is True
+    rendered = "\n".join(json.dumps(document) for document in authz.apply.manifests)
+    assert "__LENS_GATEWAY_UID__" in rendered
+
+
 def test_storage_source_resolves_from_the_admin_record_when_the_pv_is_unreadable(monkeypatch):
     namespace = "lens-system-record-source"
     cluster = _inspect_cluster("inspect-record-source")
@@ -855,6 +1112,7 @@ async def test_allow_all_ssar_runner_does_not_add_lens_namespace_rbac(monkeypatc
 
 @pytest.mark.asyncio
 async def test_reused_namespace_gateway_attach_surfaces_lens_namespace_rbac_for_an_edit_identity(monkeypatch):
+    monkeypatch.setattr(hostinfo, "current_serving_port", lambda: 8084)
     plan = _plan(CLUSTER_C)
     state = SimpleNamespace(plan=plan, plan_hash="h" * 64, plan_version=plan.plan_version)
     operations = build_operations(plan, cluster_id=CLUSTER_C)
@@ -880,6 +1138,7 @@ async def test_reused_namespace_gateway_attach_surfaces_lens_namespace_rbac_for_
     )
     assert rbac["missing"] == [{"reason": "missing httproutes write"}]
     assert updated.sufficient is False
+    assert {entry["id"] for entry in updated.admin_operations} == {cluster_router.LENS_NAMESPACE_RBAC_OPERATION_ID}
 
 
 def _seed_model_service(cluster_id: str) -> None:

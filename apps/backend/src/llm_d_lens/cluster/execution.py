@@ -215,7 +215,22 @@ def finalize(cluster_id: str, token: str | None, *, plan_hash: str, now: datetim
 
     if not token:
         return False
-    return _dao().finalize_execution(cluster_id, token, now=now, plan_hash=plan_hash)
+    from llm_d_lens.cluster import registry  # noqa: PLC0415 - avoid an import cycle
+
+    # A draft may have persisted a live Gateway UID or a legacy authz alias
+    # during execution. Reject completion when another finalized record won
+    # the race, before the draft becomes resolvable and makes the index
+    # ambiguous.
+    registry._require_unclaimed_gateway_uid(cluster_id)  # noqa: SLF001 - same package invariant
+    registry._require_unclaimed_legacy_authz_ids(cluster_id)  # noqa: SLF001 - same package invariant
+    finalized = _dao().finalize_execution(cluster_id, token, now=now, plan_hash=plan_hash)
+    if finalized:
+        # The guards above built both indexes while the row was still a draft.
+        # Rebuild them so the new finalized record resolves /authorize
+        # immediately, without waiting for an unrelated registry update.
+        registry.invalidate_gateway_uid_index()
+        registry.invalidate_legacy_authz_index()
+    return finalized
 
 
 def completed_plan_hash(cluster_id: str) -> str | None:

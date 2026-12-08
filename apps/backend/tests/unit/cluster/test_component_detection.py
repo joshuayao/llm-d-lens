@@ -3086,6 +3086,154 @@ def test_merge_admin_record_uses_real_e2e14_components():
     assert merged_stray["gateway.manifests"].state == detection.COMPONENT_STATE_UNKNOWN
 
 
+def test_persist_detected_legacy_authz_ids_handles_list_and_csv(monkeypatch):
+    from llm_d_lens.cluster import registry
+
+    first = registry.create_cluster("legacy-persist-list", "", "kubeconfig: {}", draft=False)
+    second = registry.create_cluster("legacy-persist-csv", "", "kubeconfig: {}", draft=False)
+    ignored = registry.create_cluster("legacy-persist-ignored", "", "kubeconfig: {}", draft=False)
+
+    detection.persist_detected_legacy_authz_ids(
+        first.id,
+        {
+            "gateway.authz": detection.ComponentDetection(
+                key="gateway.authz",
+                title="authz",
+                state=detection.COMPONENT_STATE_SKIPPED,
+                metadata={"legacyAuthzClusterIds": ["old-a", "old-b"]},
+            )
+        },
+    )
+    detection.persist_detected_legacy_authz_ids(
+        second.id,
+        {
+            "gateway.authz": detection.ComponentDetection(
+                key="gateway.authz",
+                title="authz",
+                state=detection.COMPONENT_STATE_SKIPPED,
+                metadata={"legacyAuthzClusterIds": "old-c, old-d"},
+            )
+        },
+    )
+    detection.persist_detected_legacy_authz_ids(
+        ignored.id,
+        {
+            "gateway.manifests": detection.ComponentDetection(
+                key="gateway.manifests",
+                title="gw",
+                state=detection.COMPONENT_STATE_SKIPPED,
+                metadata={"legacyAuthzClusterIds": ["nope"]},
+            )
+        },
+    )
+
+    assert registry.legacy_authz_cluster_ids(first.id) == ("old-a", "old-b")
+    assert registry.legacy_authz_cluster_ids(second.id) == ("old-c", "old-d")
+    assert registry.legacy_authz_cluster_ids(ignored.id) == ()
+
+    def boom(*_args, **_kwargs):
+        raise RuntimeError("db unavailable")
+
+    monkeypatch.setattr(registry, "record_legacy_authz_cluster_id", boom)
+    detection.persist_detected_legacy_authz_ids(
+        first.id,
+        {
+            "gateway.authz": detection.ComponentDetection(
+                key="gateway.authz",
+                title="authz",
+                state=detection.COMPONENT_STATE_SKIPPED,
+                metadata={"legacyAuthzClusterIds": ["old-e"]},
+            )
+        },
+    )
+
+
+def test_admin_record_gateway_authz_accepts_a_deleted_legacy_cluster_id():
+    from llm_d_lens.cluster import registry
+
+    plan = _plan(gateway={"provider": "istio", "name": "lens-inference-gateway", "authzHost": "10.0.0.9"})
+    spec = next(s for s in detection.component_specs(plan) if s.key == "gateway.authz")
+    new = registry.create_cluster("record-authz-new", "", "kubeconfig: {}", draft=False)
+    old = registry.create_cluster("record-authz-old", "", "kubeconfig: {}", draft=False)
+    old_id = old.id
+    registry.delete_cluster(old_id)
+    unknown = {
+        "gateway.authz": detection.ComponentDetection(
+            key="gateway.authz",
+            title=spec.title,
+            state=detection.COMPONENT_STATE_UNKNOWN,
+            namespace=spec.namespace,
+        )
+    }
+    data = {
+        "clusterId": old_id,
+        "component.gateway.authz.key": "gateway.authz",
+        "component.gateway.authz.state": "installed",
+        "component.gateway.authz.clusterId": old_id,
+        "component.gateway.authz.gatewayUid": "uid-1",
+    }
+
+    merged = detection.merge_admin_record_results(unknown, data, [spec], cluster_id=new.id, gateway_uid="uid-1")
+
+    assert merged["gateway.authz"].state == detection.COMPONENT_STATE_SKIPPED
+    assert merged["gateway.authz"].metadata["legacyAuthzClusterIds"] == [old_id]
+
+
+def test_admin_record_gateway_authz_requires_a_matching_gateway_uid_and_a_dead_old_id():
+    from llm_d_lens.cluster import registry
+
+    plan = _plan(gateway={"provider": "istio", "name": "lens-inference-gateway", "authzHost": "10.0.0.9"})
+    spec = next(s for s in detection.component_specs(plan) if s.key == "gateway.authz")
+    new = registry.create_cluster("record-authz-new-live", "", "kubeconfig: {}", draft=False)
+    live = registry.create_cluster("record-authz-live", "", "kubeconfig: {}", draft=False)
+    unknown = {
+        "gateway.authz": detection.ComponentDetection(
+            key="gateway.authz",
+            title=spec.title,
+            state=detection.COMPONENT_STATE_UNKNOWN,
+            namespace=spec.namespace,
+        )
+    }
+    live_data = {
+        "clusterId": live.id,
+        "component.gateway.authz.key": "gateway.authz",
+        "component.gateway.authz.state": "installed",
+        "component.gateway.authz.clusterId": live.id,
+        "component.gateway.authz.gatewayUid": "uid-1",
+    }
+    no_uid_data = {
+        "clusterId": "deleted-old",
+        "component.gateway.authz.key": "gateway.authz",
+        "component.gateway.authz.state": "installed",
+        "component.gateway.authz.clusterId": "deleted-old",
+    }
+
+    merged_live = detection.merge_admin_record_results(
+        unknown, live_data, [spec], cluster_id=new.id, gateway_uid="uid-1"
+    )
+    merged_no_uid = detection.merge_admin_record_results(
+        unknown, no_uid_data, [spec], cluster_id=new.id, gateway_uid="uid-1"
+    )
+
+    assert merged_live["gateway.authz"].state == detection.COMPONENT_STATE_UNKNOWN
+    assert merged_no_uid["gateway.authz"].state == detection.COMPONENT_STATE_UNKNOWN
+
+
+def test_read_record_operation_states_uses_top_level_cluster_id_only_when_entry_has_none():
+    data = {
+        "clusterId": "old-cluster",
+        "op.gateway.authz.state": "done",
+        "op.gateway.authz.gatewayUid": "uid-1",
+    }
+    assert detection.read_record_operation_states(data, cluster_id="new-cluster", gateway_uid="uid-1") == {
+        "gateway.authz": "done"
+    }
+    assert detection.read_record_operation_states(data, cluster_id="new-cluster", gateway_uid="uid-2") == {}
+    assert detection.read_record_operation_states(data, cluster_id="old-cluster", gateway_uid=None) == {
+        "gateway.authz": "done"
+    }
+
+
 def test_read_record_operation_states_parses_script_entries():
     data = {
         "op.monitoring.accelerator.intel_gpu.monitor.state": "done",
@@ -3252,8 +3400,13 @@ async def test_authz_detection_requires_record_when_the_policy_is_forbidden():
     assert "not readable" in (result.detail or "")
 
 
-def _authz_policy(path: str, *, name: str = "lens-inference-gateway-authz") -> dict:
-    return {
+def _authz_policy(
+    path: str,
+    *,
+    name: str = "lens-inference-gateway-authz",
+    gateway_name: str | None = None,
+) -> dict:
+    policy = {
         "apiVersion": "networking.istio.io/v1alpha3",
         "kind": "EnvoyFilter",
         "metadata": {"name": name, "namespace": "lens-system-abc12345"},
@@ -3271,6 +3424,9 @@ def _authz_policy(path: str, *, name: str = "lens-inference-gateway-authz") -> d
             ]
         },
     }
+    if gateway_name:
+        policy["spec"]["workloadSelector"] = {"labels": {"gateway.networking.k8s.io/gateway-name": gateway_name}}
+    return policy
 
 
 @pytest.mark.parametrize(
@@ -3359,6 +3515,170 @@ exit 1
         assert "DETAIL=\n" in result.stdout
 
 
+def test_admin_bash_authz_detection_accepts_a_planned_legacy_alias(tmp_path):
+    spec = detection.DetectionSpec(
+        key="gateway.authz",
+        title="Gateway ext_authz",
+        namespace="lens-system-new",
+        kind="authz",
+        api_group="networking.istio.io",
+        names=("envoyfilters", "destinationrules"),
+        preferred_name="lens-inference-gateway-authz",
+        service_name_contains=("lens-authz",),
+        legacy_cluster_ids=("old-cluster", "older-cluster"),
+        managed_namespace=True,
+    )
+    script_lines = [
+        "#!/usr/bin/env bash",
+        "set -euo pipefail",
+        'CLUSTER_ID="new-cluster"',
+        *detection.render_admin_detection_lines([spec], cluster_id="new-cluster"),
+        "lens_detect_gateway_authz",
+        'printf "STATE=%s\\nDETAIL=%s\\n" "$LENS_DETECT_STATE" "$LENS_DETECT_DETAIL"',
+    ]
+    script = tmp_path / "detect-authz-alias.sh"
+    script.write_text("\n".join(script_lines), encoding="utf-8")
+    script.chmod(0o755)
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    kubectl = bindir / "kubectl"
+    kubectl.write_text(
+        """#!/usr/bin/env bash
+set -e
+args="$*"
+if [[ "$1" == "get" && "$2" == "envoyfilters.networking.istio.io" ]]; then
+  if [[ "$args" == *"http_service.path_prefix"* ]]; then
+    printf '%s\\n' "/api/v1/internal/model-gateway/authorize/cluster/older-cluster"
+    exit 0
+  fi
+  printf 'lens-inference-gateway-authz\\n'
+  exit 0
+fi
+if [[ "$1" == "get" && "$2" == "services" ]]; then printf 'lens-authz\\n'; exit 0; fi
+exit 1
+""",
+        encoding="utf-8",
+    )
+    kubectl.chmod(0o755)
+
+    result = subprocess.run(
+        ["bash", str(script)],
+        env={**os.environ, "PATH": f"{bindir}:{os.environ['PATH']}"},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert "STATE=skipped-existing" in result.stdout
+
+
+@pytest.mark.asyncio
+async def test_satellite_storage_detection_reports_missing_and_unreadable_pool_namespaces():
+    spec = detection.DetectionSpec(
+        key="storage-satellites:storage-x",
+        title="Model Cache storage satellites",
+        namespace="lens-system",
+        kind="satellite-storage",
+        storage_pvc_name="prism-storage-storage-x",
+        storage_owner_ids=("storage-x",),
+        storage_pool_namespaces=("lens-deploy-01", "lens-deploy-02"),
+    )
+
+    def _bound(namespace: str) -> dict:
+        return {
+            "items": [
+                {
+                    "metadata": {
+                        "name": "prism-storage-storage-x",
+                        "namespace": namespace,
+                        "labels": {"prism.ai/storage-volume-id": "storage-x"},
+                    },
+                    "status": {"phase": "Bound"},
+                }
+            ]
+        }
+
+    class _Runner:
+        def __init__(self, *, missing_pool: str | None = None, forbidden_pool: str | None = None):
+            self.missing_pool = missing_pool
+            self.forbidden_pool = forbidden_pool
+
+        async def run(self, argv, *, timeout=30, input=None):  # noqa: A002
+            argv = list(argv)
+            namespace = argv[argv.index("--namespace") + 1]
+            if namespace == self.forbidden_pool:
+                return CommandResult(tuple(argv), 1, "", "Error from server (Forbidden): forbidden")
+            if namespace == self.missing_pool:
+                return CommandResult(tuple(argv), 0, json.dumps({"items": []}), "")
+            return CommandResult(tuple(argv), 0, json.dumps(_bound(namespace)), "")
+
+    missing = await detection.detect_component(detection._Inventory(_Runner(missing_pool="lens-deploy-02")), spec)
+    unreadable = await detection.detect_component(detection._Inventory(_Runner(forbidden_pool="lens-deploy-02")), spec)
+
+    assert missing.state == detection.COMPONENT_STATE_ABSENT
+    assert unreadable.state == detection.COMPONENT_STATE_UNKNOWN
+
+
+def test_admin_bash_authz_detection_accepts_the_live_gateway_uid(tmp_path):
+    spec = detection.DetectionSpec(
+        key="gateway.authz",
+        title="Gateway ext_authz",
+        namespace="lens-system-new",
+        kind="authz",
+        api_group="networking.istio.io",
+        names=("envoyfilters", "destinationrules"),
+        preferred_name="lens-inference-gateway-authz",
+        object_name="lens-inference-gateway",
+        service_name_contains=("lens-authz",),
+        managed_namespace=True,
+    )
+    script_lines = [
+        "#!/usr/bin/env bash",
+        "set -euo pipefail",
+        'CLUSTER_ID="new-cluster"',
+        *detection.render_admin_detection_lines([spec], cluster_id="new-cluster"),
+        "lens_detect_gateway_authz",
+        'printf "STATE=%s\\nDETAIL=%s\\n" "$LENS_DETECT_STATE" "$LENS_DETECT_DETAIL"',
+    ]
+    script = tmp_path / "detect-authz-uid.sh"
+    script.write_text("\n".join(script_lines), encoding="utf-8")
+    script.chmod(0o755)
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    kubectl = bindir / "kubectl"
+    kubectl.write_text(
+        """#!/usr/bin/env bash
+set -e
+args="$*"
+if [[ "$1" == "get" && "$2" == "gateway" ]]; then printf 'live-uid\\n'; exit 0; fi
+if [[ "$1" == "get" && "$2" == "envoyfilters.networking.istio.io" ]]; then
+  if [[ "$args" == *"http_service.path_prefix"* ]]; then
+    printf '%s\\n' "/api/v1/internal/model-gateway/authorize/gateway/live-uid"
+    exit 0
+  fi
+  printf 'lens-inference-gateway-authz\\n'
+  exit 0
+fi
+if [[ "$1" == "get" && "$2" == "services" ]]; then printf 'lens-authz\\n'; exit 0; fi
+exit 1
+""",
+        encoding="utf-8",
+    )
+    kubectl.chmod(0o755)
+
+    result = subprocess.run(
+        ["bash", str(script)],
+        env={**os.environ, "PATH": f"{bindir}:{os.environ['PATH']}"},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert "STATE=skipped-existing" in result.stdout
+
+
 @pytest.mark.asyncio
 async def test_authz_detection_accepts_a_gateway_uid_path_for_a_new_record():
     namespace = "lens-system-abc12345"
@@ -3399,6 +3719,339 @@ async def test_authz_detection_accepts_a_gateway_uid_path_for_a_new_record():
 
     assert result.state == detection.COMPONENT_STATE_SKIPPED
     assert result.metadata["gatewayUid"] == "gw-uid-1"
+
+
+@pytest.mark.asyncio
+async def test_authz_detection_uses_the_live_gateway_uid_for_a_draft():
+    from llm_d_lens.cluster import registry
+
+    namespace = "lens-system-abc12345"
+    plan = _plan(
+        gateway={
+            "provider": "istio",
+            "name": "lens-inference-gateway",
+            "authzHost": "10.0.0.9",
+        }
+    )
+    draft = registry.create_cluster("legacy-authz-draft", "", "kubeconfig: {}", draft=True)
+    live_uid = "11111111-1111-1111-1111-111111111111"
+
+    class _Runner(FakeRunner):
+        async def run(self, argv, *, timeout=30, input=None):  # noqa: A002
+            argv = list(argv)
+            if argv[:3] == ["kubectl", "get", "gateway"] and "jsonpath={.metadata.uid}" in argv:
+                return CommandResult(tuple(argv), 0, live_uid, "")
+            return await super().run(argv, timeout=timeout, input=input)
+
+    runner = _Runner(
+        {
+            "envoyfilters.networking.istio.io": {
+                "items": [
+                    _authz_policy(
+                        f"/api/v1/internal/model-gateway/authorize/gateway/{live_uid}",
+                        gateway_name="lens-inference-gateway",
+                    )
+                ]
+            },
+            "destinationrules.networking.istio.io": {"items": []},
+            "services": {"items": [{"metadata": {"name": "lens-authz", "namespace": namespace}}]},
+            "endpoints": {
+                "items": [
+                    {
+                        "metadata": {"name": "lens-authz", "namespace": namespace},
+                        "subsets": [{"addresses": [{"ip": "10.0.0.9"}], "ports": [{"port": 8084}]}],
+                    }
+                ]
+            },
+        }
+    )
+
+    results = await detection.detect_components(runner, plan, cluster_id=draft.id)
+
+    assert results["gateway.authz"].state == detection.COMPONENT_STATE_SKIPPED
+    # A draft never persists the UID; completion records it.
+    assert registry.gateway_uid_for_cluster(draft.id) is None
+
+
+@pytest.mark.asyncio
+async def test_authz_detection_rejects_a_live_gateway_uid_owned_by_another_record():
+    from llm_d_lens.cluster import registry
+
+    namespace = "lens-system-abc12345"
+    plan = _plan(
+        gateway={
+            "provider": "istio",
+            "name": "lens-inference-gateway",
+            "authzHost": "10.0.0.9",
+        }
+    )
+    draft = registry.create_cluster("legacy-authz-draft-conflict", "", "kubeconfig: {}", draft=True)
+    owner = registry.create_cluster("legacy-authz-owner", "", "kubeconfig: {}", draft=False)
+    live_uid = "22222222-2222-2222-2222-222222222222"
+    registry.record_gateway_uid(owner.id, live_uid)
+    registry.invalidate_gateway_uid_index()
+
+    class _Runner(FakeRunner):
+        async def run(self, argv, *, timeout=30, input=None):  # noqa: A002
+            argv = list(argv)
+            if argv[:3] == ["kubectl", "get", "gateway"] and "jsonpath={.metadata.uid}" in argv:
+                return CommandResult(tuple(argv), 0, live_uid, "")
+            return await super().run(argv, timeout=timeout, input=input)
+
+    runner = _Runner(
+        {
+            "envoyfilters.networking.istio.io": {
+                "items": [
+                    _authz_policy(
+                        f"/api/v1/internal/model-gateway/authorize/gateway/{live_uid}",
+                        gateway_name="lens-inference-gateway",
+                    )
+                ]
+            },
+            "destinationrules.networking.istio.io": {"items": []},
+            "services": {"items": [{"metadata": {"name": "lens-authz", "namespace": namespace}}]},
+            "endpoints": {
+                "items": [
+                    {
+                        "metadata": {"name": "lens-authz", "namespace": namespace},
+                        "subsets": [{"addresses": [{"ip": "10.0.0.9"}], "ports": [{"port": 8084}]}],
+                    }
+                ]
+            },
+        }
+    )
+
+    results = await detection.detect_components(runner, plan, cluster_id=draft.id)
+
+    assert results["gateway.authz"].state == detection.COMPONENT_STATE_ABSENT
+
+
+@pytest.mark.asyncio
+async def test_unreadable_uid_policy_is_proven_by_the_admin_record_for_a_draft():
+    from llm_d_lens.cluster import registry
+
+    namespace = "lens-system-abc12345"
+    plan = _plan(
+        gateway={
+            "provider": "istio",
+            "name": "lens-inference-gateway",
+            "authzHost": "10.0.0.9",
+        }
+    )
+    draft = registry.create_cluster("legacy-authz-record-draft", "", "kubeconfig: {}", draft=True)
+    old = registry.create_cluster("legacy-authz-record-old", "", "kubeconfig: {}", draft=False)
+    old_id = old.id
+    registry.delete_cluster(old_id)
+    live_uid = "33333333-3333-3333-3333-333333333333"
+    record = {
+        "clusterId": old_id,
+        "completedAt": "2026-01-01T00:00:00Z",
+        "component.gateway.authz.key": "gateway.authz",
+        "component.gateway.authz.state": "installed",
+        "component.gateway.authz.clusterId": old_id,
+        "component.gateway.authz.gatewayUid": live_uid,
+    }
+
+    class _Runner:
+        async def run(self, argv, *, timeout=30, input=None):  # noqa: A002
+            argv = [str(item) for item in argv]
+            if argv[:3] == ["kubectl", "get", "gateway"] and "jsonpath={.metadata.uid}" in argv:
+                return CommandResult(tuple(argv), 0, live_uid, "")
+            if argv[:3] == ["kubectl", "get", "envoyfilters.networking.istio.io"]:
+                return CommandResult(tuple(argv), 1, "", "Error from server (Forbidden): forbidden")
+            if argv[:3] == ["kubectl", "get", "services"]:
+                return CommandResult(
+                    tuple(argv),
+                    0,
+                    json.dumps({"items": [{"metadata": {"name": "lens-authz", "namespace": namespace}}]}),
+                    "",
+                )
+            if argv[:3] == ["kubectl", "get", "endpoints"]:
+                return CommandResult(
+                    tuple(argv),
+                    0,
+                    json.dumps(
+                        {
+                            "items": [
+                                {
+                                    "metadata": {"name": "lens-authz", "namespace": namespace},
+                                    "subsets": [{"addresses": [{"ip": "10.0.0.9"}], "ports": [{"port": 8084}]}],
+                                }
+                            ]
+                        }
+                    ),
+                    "",
+                )
+            if argv[:3] == ["kubectl", "get", "configmap"]:
+                return CommandResult(tuple(argv), 0, json.dumps({"data": record}), "")
+            if argv[:3] == ["kubectl", "get", "--raw"]:
+                return CommandResult(tuple(argv), 0, json.dumps({"groups": []}), "")
+            return CommandResult(tuple(argv), 1, "", "NotFound")
+
+    results, _evidence = await detection.detect_components_with_admin_record_and_record(
+        _Runner(), plan, cluster_id=draft.id, persist_record=False
+    )
+
+    assert results["gateway.authz"].state == detection.COMPONENT_STATE_SKIPPED
+    assert old_id in (results["gateway.authz"].metadata or {}).get("legacyAuthzClusterIds", [])
+
+
+@pytest.mark.asyncio
+async def test_authz_detection_accepts_a_legacy_cluster_path_for_a_deleted_record():
+    from llm_d_lens.cluster import registry
+
+    namespace = "lens-system-abc12345"
+    plan = _plan(
+        gateway={
+            "provider": "istio",
+            "name": "lens-inference-gateway",
+            "authzHost": "10.0.0.9",
+        }
+    )
+    new = registry.create_cluster("legacy-authz-new", "", "kubeconfig: {}", draft=False)
+    old = registry.create_cluster("legacy-authz-old", "", "kubeconfig: {}", draft=False)
+    old_id = old.id
+    registry.delete_cluster(old_id)
+    registry.invalidate_legacy_authz_index()
+
+    runner = FakeRunner(
+        {
+            "envoyfilters.networking.istio.io": {
+                "items": [
+                    _authz_policy(
+                        f"/api/v1/internal/model-gateway/authorize/cluster/{old_id}",
+                        gateway_name="lens-inference-gateway",
+                    )
+                ]
+            },
+            "destinationrules.networking.istio.io": {"items": []},
+            "services": {"items": [{"metadata": {"name": "lens-authz", "namespace": namespace}}]},
+            "endpoints": {
+                "items": [
+                    {
+                        "metadata": {"name": "lens-authz", "namespace": namespace},
+                        "subsets": [{"addresses": [{"ip": "10.0.0.9"}], "ports": [{"port": 8084}]}],
+                    }
+                ]
+            },
+        }
+    )
+
+    results = await detection.detect_components(runner, plan, cluster_id=new.id)
+
+    assert results["gateway.authz"].state == detection.COMPONENT_STATE_SKIPPED
+    assert old_id in (results["gateway.authz"].metadata or {}).get("legacyAuthzClusterIds", [])
+    assert registry.legacy_authz_cluster_ids(new.id) == (old_id,)
+
+
+@pytest.mark.asyncio
+async def test_authz_detection_rejects_an_alias_owned_by_another_record():
+    from llm_d_lens.cluster import registry
+
+    namespace = "lens-system-abc12345"
+    plan = _plan(
+        gateway={
+            "provider": "istio",
+            "name": "lens-inference-gateway",
+            "authzHost": "10.0.0.9",
+        }
+    )
+    new = registry.create_cluster("legacy-authz-new-owned", "", "kubeconfig: {}", draft=False)
+    owner = registry.create_cluster("legacy-authz-alias-owner", "", "kubeconfig: {}", draft=False)
+    registry.record_legacy_authz_cluster_id(owner.id, "claimed-id")
+    registry.invalidate_legacy_authz_index()
+
+    runner = FakeRunner(
+        {
+            "envoyfilters.networking.istio.io": {
+                "items": [
+                    _authz_policy(
+                        "/api/v1/internal/model-gateway/authorize/cluster/claimed-id",
+                        gateway_name="lens-inference-gateway",
+                    )
+                ]
+            },
+            "destinationrules.networking.istio.io": {"items": []},
+            "services": {"items": [{"metadata": {"name": "lens-authz", "namespace": namespace}}]},
+            "endpoints": {
+                "items": [
+                    {
+                        "metadata": {"name": "lens-authz", "namespace": namespace},
+                        "subsets": [{"addresses": [{"ip": "10.0.0.9"}], "ports": [{"port": 8084}]}],
+                    }
+                ]
+            },
+        }
+    )
+
+    results = await detection.detect_component(
+        detection._Inventory(runner),
+        next(s for s in detection.component_specs(plan, cluster_id=new.id) if s.key == "gateway.authz"),
+        cluster_id=new.id,
+    )
+
+    assert results.state == detection.COMPONENT_STATE_ABSENT
+
+
+@pytest.mark.asyncio
+async def test_authz_detection_rejects_a_live_or_untargeted_legacy_path():
+    from llm_d_lens.cluster import registry
+
+    namespace = "lens-system-abc12345"
+    plan = _plan(
+        gateway={
+            "provider": "istio",
+            "name": "lens-inference-gateway",
+            "authzHost": "10.0.0.9",
+        }
+    )
+    new = registry.create_cluster("legacy-authz-new-live", "", "kubeconfig: {}", draft=False)
+    live = registry.create_cluster("legacy-authz-live", "", "kubeconfig: {}", draft=False)
+
+    def _runner(policy: dict) -> FakeRunner:
+        return FakeRunner(
+            {
+                "envoyfilters.networking.istio.io": {"items": [policy]},
+                "destinationrules.networking.istio.io": {"items": []},
+                "services": {"items": [{"metadata": {"name": "lens-authz", "namespace": namespace}}]},
+                "endpoints": {
+                    "items": [
+                        {
+                            "metadata": {"name": "lens-authz", "namespace": namespace},
+                            "subsets": [{"addresses": [{"ip": "10.0.0.9"}], "ports": [{"port": 8084}]}],
+                        }
+                    ]
+                },
+            }
+        )
+
+    live_result = await detection.detect_component(
+        detection._Inventory(
+            _runner(
+                _authz_policy(
+                    f"/api/v1/internal/model-gateway/authorize/cluster/{live.id}",
+                    gateway_name="lens-inference-gateway",
+                )
+            )
+        ),
+        next(s for s in detection.component_specs(plan, cluster_id=new.id) if s.key == "gateway.authz"),
+        cluster_id=new.id,
+    )
+    untargeted = await detection.detect_component(
+        detection._Inventory(
+            _runner(
+                _authz_policy(
+                    "/api/v1/internal/model-gateway/authorize/cluster/gone-id",
+                )
+            )
+        ),
+        next(s for s in detection.component_specs(plan, cluster_id=new.id) if s.key == "gateway.authz"),
+        cluster_id=new.id,
+    )
+
+    assert live_result.state == detection.COMPONENT_STATE_ABSENT
+    assert untargeted.state == detection.COMPONENT_STATE_ABSENT
+    assert registry.legacy_authz_cluster_ids(new.id) == ()
 
 
 @pytest.mark.asyncio

@@ -39,7 +39,12 @@ from llm_d_lens.auth.access import (
 )
 from llm_d_lens.auth.contracts import Principal, ResourceRef
 from llm_d_lens.auth.policy import authorize
-from llm_d_lens.cluster.registry import cluster_ids_for_gateway_uid, extract_url_host, gateway_lock
+from llm_d_lens.cluster.registry import (
+    cluster_ids_for_gateway_uid,
+    cluster_ids_for_legacy_authz_id,
+    extract_url_host,
+    gateway_lock,
+)
 from llm_d_lens.core.exceptions import ForbiddenError
 from llm_d_lens.db.dao.base import read_only_scope
 from llm_d_lens.deploy.usage import register_usage_probe
@@ -1705,7 +1710,30 @@ async def _authorize(request: Request, rest: str | None) -> Response:
             )
         cluster_id = cluster_ids[0]
     elif cluster_match:
-        cluster_id = cluster_match.group(1)
+        requested = cluster_match.group(1)
+        # A reused namespace may still carry a policy rendered for an older
+        # (now deleted) record; its legacy id resolves to the single finalized
+        # record that recorded it. An id not recorded as an alias keeps the
+        # legacy direct-resolution behavior (the authorization itself rejects
+        # an unknown target).
+        legacy_ids = cluster_ids_for_legacy_authz_id(requested)
+        if len(legacy_ids) > 1:
+            if await asyncio.to_thread(_service.tokens.validate, token, ip=client_ip) is None:
+                return problem(
+                    401,
+                    "Invalid token",
+                    "token is missing, expired or revoked",
+                    "token_invalid",
+                    headers={"x-lens-error": "invalid token"},
+                )
+            return problem(
+                404,
+                "Gateway not found",
+                "the legacy cluster id is unknown or registered to more than one cluster",
+                "gateway_unknown",
+                headers={"x-lens-error": "unknown gateway"},
+            )
+        cluster_id = legacy_ids[0] if legacy_ids else requested
     else:
         if await asyncio.to_thread(_service.tokens.validate, token, ip=client_ip) is None:
             return problem(

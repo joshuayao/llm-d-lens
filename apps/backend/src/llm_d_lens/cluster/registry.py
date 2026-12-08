@@ -51,6 +51,7 @@ if TYPE_CHECKING:
 
 _GATEWAY_LOCKS: dict[str, asyncio.Lock] = {}
 _GATEWAY_UID_INDEX: dict[str, set[str]] | None = None
+_LEGACY_AUTHZ_INDEX: dict[str, set[str]] | None = None
 logger = logging.getLogger(__name__)
 
 _DRAFT_HF_TOKEN_DIRNAME = "draft_hf_tokens"  # noqa: S105 - directory name, not a secret
@@ -696,6 +697,144 @@ def record_gateway_uid(cluster_id: str, gateway_uid: str | None) -> None:
     index.setdefault(uid, set()).add(cluster_id)
 
 
+def invalidate_legacy_authz_index() -> None:
+    """Drop the in-memory legacy-authz-id index; it rebuilds on next use."""
+    global _LEGACY_AUTHZ_INDEX
+    _LEGACY_AUTHZ_INDEX = None
+
+
+def _legacy_authz_index() -> dict[str, set[str]]:
+    global _LEGACY_AUTHZ_INDEX
+    if _LEGACY_AUTHZ_INDEX is None:
+        index: dict[str, set[str]] = {}
+        # Only finalized records resolve a legacy authorize path. Drafts may
+        # store the alias for display but never own it.
+        for cluster in _dao().list(include_drafts=False):
+            data = _dao().get_component_detections(cluster.id) or {}
+            raw = data.get("legacyAuthzClusterIds")
+            if not isinstance(raw, (list, tuple, set)):
+                continue
+            for legacy_id in raw:
+                value = str(legacy_id or "").strip()
+                if value:
+                    index.setdefault(value, set()).add(cluster.id)
+        _LEGACY_AUTHZ_INDEX = index
+    return _LEGACY_AUTHZ_INDEX
+
+
+def legacy_authz_cluster_ids(cluster_id: str) -> tuple[str, ...]:
+    """Legacy ``cluster/<id>`` authorize-path ids recorded for one cluster."""
+    data = _dao().get_component_detections(cluster_id) or {}
+    raw = data.get("legacyAuthzClusterIds")
+    if not isinstance(raw, (list, tuple, set)):
+        return ()
+    values = sorted({str(item).strip() for item in raw if str(item or "").strip()})
+    cluster = _dao().get(cluster_id)
+    if cluster is not None and not cluster.draft:
+        index = _legacy_authz_index()
+        for value in values:
+            index.setdefault(value, set()).add(cluster_id)
+    return tuple(values)
+
+
+def cluster_ids_for_legacy_authz_id(legacy_id: str) -> tuple[str, ...]:
+    """Finalized records whose recorded legacy authorize path carries ``legacy_id``."""
+    value = str(legacy_id or "").strip()
+    if not value:
+        return ()
+    return tuple(sorted(_legacy_authz_index().get(value, set())))
+
+
+def record_legacy_authz_cluster_id(cluster_id: str, legacy_id: str | None) -> None:
+    """Persist a legacy ``cluster/<old-id>`` authorize-path alias for a record.
+
+    The alias is accepted only when ``legacy_id`` is not another live cluster
+    record and no other record already owns it; ambiguity would make the
+    authorize endpoint unresolvable.
+    """
+    value = str(legacy_id or "").strip()
+    if not value or value == cluster_id:
+        return
+    if get_cluster(value) is not None:
+        raise ClusterOverviewError(
+            f"Legacy authz id '{value}' is still a live cluster record.",
+            status_code=409,
+            code="legacy_authz_id_live",
+            title="Legacy authz id is live",
+        )
+    index = _legacy_authz_index()
+    owners = index.get(value, set()) - {cluster_id}
+    if owners:
+        other = sorted(owners)[0]
+        raise ClusterOverviewError(
+            f"Legacy authz id '{value}' is already registered to cluster '{other}'.",
+            status_code=409,
+            code="legacy_authz_id_already_owned",
+            title="Legacy authz id already registered",
+        )
+    current = _dao().get_component_detections(cluster_id) or {}
+    raw = current.get("legacyAuthzClusterIds")
+    existing = {str(item) for item in raw} if isinstance(raw, (list, tuple, set)) else set()
+    if value in existing:
+        return
+    updated = sorted(existing | {value})
+    _dao().mutate_component_detections(
+        cluster_id,
+        lambda stored: {**stored, "legacyAuthzClusterIds": updated},
+    )
+    cluster = _dao().get(cluster_id)
+    if cluster is not None and not cluster.draft:
+        index.setdefault(value, set()).add(cluster_id)
+
+
+def _require_unclaimed_gateway_uid(cluster_id: str) -> None:
+    """Reject finalizing a draft whose persisted Gateway UID another record owns."""
+    data = _dao().get_component_detections(cluster_id) or {}
+    uid = str(data.get("gatewayUid") or "").strip()
+    if not uid:
+        return
+    invalidate_gateway_uid_index()
+    owners = _gateway_uid_index().get(uid, set()) - {cluster_id}
+    if owners:
+        other = sorted(owners)[0]
+        raise ClusterOverviewError(
+            f"Gateway UID '{uid}' is already registered to cluster '{other}'.",
+            status_code=409,
+            code="gateway_uid_already_owned",
+            title="Gateway already registered",
+        )
+
+
+def _require_unclaimed_legacy_authz_ids(cluster_id: str) -> None:
+    """Reject finalizing a draft whose persisted alias another finalized record owns."""
+    data = _dao().get_component_detections(cluster_id) or {}
+    raw = data.get("legacyAuthzClusterIds")
+    if not isinstance(raw, (list, tuple, set)):
+        return
+    invalidate_legacy_authz_index()
+    index = _legacy_authz_index()
+    for legacy_id in raw:
+        value = str(legacy_id or "").strip()
+        if not value:
+            continue
+        owners = index.get(value, set()) - {cluster_id}
+        if owners:
+            other = sorted(owners)[0]
+            raise ClusterOverviewError(
+                f"Legacy authz id '{value}' is already registered to cluster '{other}'.",
+                status_code=409,
+                code="legacy_authz_id_already_owned",
+                title="Legacy authz id already registered",
+            )
+        if get_cluster(value) is not None:
+            raise ClusterOverviewError(
+                f"Legacy authz id '{value}' is still a live cluster record.",
+                status_code=409,
+                code="legacy_authz_id_live",
+                title="Legacy authz id is live",
+            )
+
+
 def require_cluster(cluster_id: str) -> Cluster:
     cluster = get_cluster(cluster_id)
     if cluster is None:
@@ -800,8 +939,11 @@ def update_cluster(
     # concurrent wizards could both draft the same name; re-check here
     # when a draft finalizes (draft True -> False) so the second one to
     # finish still gets a clear conflict instead of a silent duplicate.
-    elif current.draft and updates.get("draft") is False:
-        _require_unique_name(current.name, exclude_id=cluster_id)
+    if current.draft and updates.get("draft") is False:
+        if not ("name" in updates and updates["name"] is not None):
+            _require_unique_name(current.name, exclude_id=cluster_id)
+        _require_unclaimed_legacy_authz_ids(cluster_id)
+        _require_unclaimed_gateway_uid(cluster_id)
     # A ref update without an accompanying repo-path update means the ref
     # changed independently of a completed download (e.g. the wizard's
     # Step 3 PATCH firing before the download finishes) -- the previously
@@ -840,6 +982,7 @@ def update_cluster(
     if updates.get("draft") is False:
         delete_draft_hf_token(cluster_id)
     invalidate_gateway_uid_index()
+    invalidate_legacy_authz_index()
     return updated
 
 
@@ -1598,4 +1741,5 @@ def delete_cluster(cluster_id: str) -> bool:
     (_kubeconfig_cache_directory() / f"{cluster_id}.kubeconfig").unlink(missing_ok=True)
     delete_draft_hf_token(cluster_id)
     invalidate_gateway_uid_index()
+    invalidate_legacy_authz_index()
     return removed

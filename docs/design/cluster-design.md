@@ -1330,6 +1330,21 @@ skipped. A `gateway_repair` handoff grants read on the provider policy resource
 as well as route writes. Request-time resolution that cannot identify exactly one
 cluster for a Gateway UID returns `404`.
 
+A reused namespace may still carry a policy rendered for an older record. Its
+`/cluster/<id>` path is accepted as a legacy alias only when the policy targets
+the same Gateway, that old id is no longer a live cluster record, and no other
+record already owns the alias (the alias is 1:1 with one finalized record). A
+live old id, a second owner, or a policy targeting another Gateway is stale and
+needs re-rendering. For a draft or a legacy record with no persisted UID, the
+predicate matches `/gateway/<uid>` against the UID read from the plan's live
+Gateway (namespace/name), but only when no other finalized record owns that UID;
+a real conflict is stale, never reused. Drafts never persist the UID; the
+completion path records it, after which request-time `/gateway/<uid>` resolution
+works. `gateway.authz` is a permission-driven `lens_fallback` operation: when the
+identity can write the provider policy and the `lens-authz` Service/Endpoints in
+the Lens namespace, Lens renders the UID path itself; otherwise the operation is
+promoted to an administrator task (fail closed).
+
 When a restricted identity cannot list cluster-scoped CRDs, CRD presence falls
 back to API discovery (`kubectl api-resources`): every required resource served
 is `ready`, any definitive not-served answer is `missing`, and an unanswered

@@ -98,6 +98,128 @@ def test_gateway_namespace_is_stable_unique_and_visible_on_cluster_records():
         registry.gateway_namespace_for("")
 
 
+def test_legacy_authz_alias_round_trip_conflicts_and_release():
+    from llm_d_lens.cluster.errors import ClusterOverviewError
+
+    old = registry.create_cluster("legacy-old", "", "apiVersion: v1\nkind: Config", draft=False)
+    new = registry.create_cluster("legacy-new", "", "apiVersion: v1\nkind: Config", draft=False)
+
+    with pytest.raises(ClusterOverviewError) as live:
+        registry.record_legacy_authz_cluster_id(new.id, old.id)
+    assert live.value.code == "legacy_authz_id_live"
+
+    registry.delete_cluster(old.id)
+    registry.invalidate_legacy_authz_index()
+    registry.record_legacy_authz_cluster_id(new.id, old.id)
+    registry.invalidate_legacy_authz_index()
+
+    assert registry.legacy_authz_cluster_ids(new.id) == (old.id,)
+    assert registry.cluster_ids_for_legacy_authz_id(old.id) == (new.id,)
+
+    other = registry.create_cluster("legacy-other", "", "apiVersion: v1\nkind: Config", draft=False)
+    with pytest.raises(ClusterOverviewError) as owned:
+        registry.record_legacy_authz_cluster_id(other.id, old.id)
+    assert owned.value.code == "legacy_authz_id_already_owned"
+
+    registry.delete_cluster(new.id)
+    registry.invalidate_legacy_authz_index()
+    assert registry.cluster_ids_for_legacy_authz_id(old.id) == ()
+
+
+def test_finalizing_with_a_name_and_a_colliding_alias_still_rejects_the_alias():
+    from llm_d_lens.cluster.errors import ClusterOverviewError
+
+    owner = registry.create_cluster("alias-owner-draft", "", "kubeconfig: {}", draft=True)
+    victim = registry.create_cluster("alias-victim-draft", "", "kubeconfig: {}", draft=True)
+    registry.record_legacy_authz_cluster_id(owner.id, "shared-alias")
+    registry.record_legacy_authz_cluster_id(victim.id, "shared-alias")
+    registry.update_cluster(owner.id, draft=False)
+
+    with pytest.raises(ClusterOverviewError) as conflict:
+        registry.update_cluster(victim.id, name="alias-victim-final", draft=False)
+    assert conflict.value.code == "legacy_authz_id_already_owned"
+
+
+def test_execution_finalize_refuses_a_colliding_gateway_uid_before_completing():
+    from llm_d_lens.cluster import execution
+    from llm_d_lens.cluster.errors import ClusterOverviewError
+
+    first = registry.create_cluster("exec-uid-first", "", "kubeconfig: {}", draft=True)
+    second = registry.create_cluster("exec-uid-second", "", "kubeconfig: {}", draft=True)
+    uid = "55555555-5555-5555-5555-555555555555"
+    registry.record_gateway_uid(first.id, uid)
+    registry.record_gateway_uid(second.id, uid)
+    registry.update_cluster(first.id, draft=False)
+
+    with pytest.raises(ClusterOverviewError) as conflict:
+        execution.finalize(second.id, "token", plan_hash="h" * 64)
+    assert conflict.value.code == "gateway_uid_already_owned"
+    assert registry.get_cluster(second.id) is not None
+    assert registry.get_cluster(second.id).draft is True
+
+
+def test_execution_finalize_invalidates_warm_uid_and_alias_indexes():
+    from datetime import UTC, datetime, timedelta
+
+    from llm_d_lens.cluster import execution
+    from llm_d_lens.db.dao.cluster import ClusterDao
+
+    draft = registry.create_cluster("finalize-warm-index", "", "kubeconfig: {}", draft=True)
+    uid = "66666666-6666-6666-6666-666666666666"
+    alias = "deleted-legacy-warm"
+    registry.record_gateway_uid(draft.id, uid)
+    registry.record_legacy_authz_cluster_id(draft.id, alias)
+
+    # Warm both indexes while the row is still a draft.
+    assert registry.cluster_ids_for_gateway_uid(uid) == ()
+    assert registry.cluster_ids_for_legacy_authz_id(alias) == ()
+
+    now = datetime.now(UTC)
+    assert ClusterDao().try_acquire_execution(
+        draft.id,
+        "finalize-token",
+        now=now,
+        stale_before=now - timedelta(minutes=1),
+    )
+    assert execution.finalize(draft.id, "finalize-token", plan_hash="h" * 64)
+
+    assert registry.cluster_ids_for_gateway_uid(uid) == (draft.id,)
+    assert registry.cluster_ids_for_legacy_authz_id(alias) == (draft.id,)
+
+
+def test_two_drafts_with_the_same_gateway_uid_reject_the_second_finalize():
+    from llm_d_lens.cluster.errors import ClusterOverviewError
+
+    first = registry.create_cluster("uid-finalize-first", "", "kubeconfig: {}", draft=True)
+    second = registry.create_cluster("uid-finalize-second", "", "kubeconfig: {}", draft=True)
+    uid = "44444444-4444-4444-4444-444444444444"
+    registry.record_gateway_uid(first.id, uid)
+    registry.record_gateway_uid(second.id, uid)
+
+    registry.update_cluster(first.id, draft=False)
+    assert registry.cluster_ids_for_gateway_uid(uid) == (first.id,)
+
+    with pytest.raises(ClusterOverviewError) as conflict:
+        registry.update_cluster(second.id, draft=False)
+    assert conflict.value.code == "gateway_uid_already_owned"
+    assert registry.cluster_ids_for_gateway_uid(uid) == (first.id,)
+
+
+def test_finalizing_a_draft_rejects_an_alias_owned_by_another_finalized_record():
+    from llm_d_lens.cluster.errors import ClusterOverviewError
+
+    first = registry.create_cluster("legacy-draft-first", "", "kubeconfig: {}", draft=True)
+    second = registry.create_cluster("legacy-draft-second", "", "kubeconfig: {}", draft=True)
+    registry.record_legacy_authz_cluster_id(first.id, "shared-draft-alias")
+    registry.record_legacy_authz_cluster_id(second.id, "shared-draft-alias")
+
+    registry.update_cluster(first.id, draft=False)
+
+    with pytest.raises(ClusterOverviewError) as conflict:
+        registry.update_cluster(second.id, draft=False)
+    assert conflict.value.code == "legacy_authz_id_already_owned"
+
+
 def test_gateway_uid_index_excludes_drafts_and_releases_on_delete():
     from llm_d_lens.cluster.errors import ClusterOverviewError
 

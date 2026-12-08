@@ -1894,6 +1894,62 @@ def test_ext_authz_validates_the_model_token_before_the_gateway_identity(monkeyp
     assert unknown.headers.get("x-lens-error") == "unknown gateway"
 
 
+def test_ext_authz_legacy_cluster_path_resolves_the_recorded_alias(monkeypatch):
+    from llm_d_lens.auth.service import default_service
+    from llm_d_lens.cluster import registry
+    from llm_d_lens.db.dao.cluster import ClusterDao
+    from llm_d_lens.model_service import router as router_module
+
+    auth = default_service()
+    auth.ensure_builtin_roles()
+    cluster = ClusterDao().create("legacy-authz-cluster", "", "apiVersion: v1\nkind: Config").id
+    _patch_target(monkeypatch, execution_id="exec-legacy", cluster_id=cluster)
+    service = ModelService(auth_service=auth)
+    monkeypatch.setattr(router_module, "_service", service)
+    consumer = _create_user("legacy-authz-consumer")
+    end_user_role = auth.require_role("end-user")
+    auth.add_user_binding(consumer.id, end_user_role.id, scope_type="cluster", scope_cluster_id=cluster)
+    group = service.create_group(GroupCreateRequest(name="legacy-model", clusterId=cluster), created_by=None)
+    service.create_member(MemberCreateRequest(group_id=group.id, execution_id="exec-legacy"), published_by=None)
+    service.grant_access(
+        group.id,
+        ModelGrantRequest(subjectType="user", subjectId=consumer.id),
+        principal=Principal(
+            user_id=consumer.id,
+            username=consumer.username,
+            bindings=(RoleBinding(role="admin", scope_type=ScopeType.GLOBAL),),
+        ),
+    )
+    _, raw = service.tokens.create(consumer.id)
+    registry.record_legacy_authz_cluster_id(cluster, "deleted-old-cluster")
+    registry.invalidate_legacy_authz_index()
+
+    client = TestClient(app)
+
+    def call(path: str, token: str | None = raw):
+        headers = {"x-lens-model": "legacy-model", "content-length": "0"}
+        if token:
+            headers["authorization"] = f"Bearer {token}"
+        return client.post(f"{path}/v1/chat/completions", headers=headers)
+
+    assert call("/api/v1/internal/model-gateway/authorize/cluster/deleted-old-cluster").status_code == 200
+    assert call("/api/v1/internal/model-gateway/authorize/cluster/unknown-old").status_code == 404
+    assert call("/api/v1/internal/model-gateway/authorize/cluster/deleted-old-cluster", token=None).status_code == 401
+
+    # Two records claiming one alias makes resolution ambiguous.
+    other = ClusterDao().create("legacy-authz-other", "", "apiVersion: v1\nkind: Config").id
+    ClusterDao().mutate_component_detections(
+        cluster,
+        lambda stored: {**stored, "legacyAuthzClusterIds": ["shared-old"]},
+    )
+    ClusterDao().mutate_component_detections(
+        other,
+        lambda stored: {**stored, "legacyAuthzClusterIds": ["shared-old"]},
+    )
+    registry.invalidate_legacy_authz_index()
+    assert call("/api/v1/internal/model-gateway/authorize/cluster/shared-old").status_code == 404
+
+
 def test_ext_authz_gateway_uid_path_resolves_one_cluster_and_rejects_unknown_or_ambiguous(monkeypatch):
     from llm_d_lens.auth.service import default_service
     from llm_d_lens.cluster import registry

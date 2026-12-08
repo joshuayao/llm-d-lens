@@ -19,7 +19,7 @@ import os
 import re
 import tarfile
 import tempfile
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from typing import Any, Literal
@@ -170,18 +170,50 @@ def authz_policy_matches_cluster(
     provider: str,
     cluster_id: str,
     gateway_uid: str | None = None,
+    legacy_cluster_ids: Iterable[str] = (),
 ) -> bool:
     """Whether every readable authorize path targets this cluster or live Gateway."""
     paths = authz_policy_paths(provider, policy)
     if not paths:
         return False
+    accepted_cluster_ids = {cluster_id, *[str(item) for item in legacy_cluster_ids if str(item)]}
     for path in paths:
         if gateway_uid and authz_path_gateway_uid(path) == gateway_uid:
             continue
-        if authz_path_cluster_id(path) == cluster_id:
+        if authz_path_cluster_id(path) in accepted_cluster_ids:
             continue
         return False
     return True
+
+
+def authz_policy_targets_gateway(
+    policy: Mapping[str, Any],
+    provider: str,
+    *,
+    namespace: str,
+    gateway_name: str,
+) -> bool:
+    """Whether a provider ext_authz policy is attached to the given shared Gateway."""
+    spec = policy.get("spec") if isinstance(policy.get("spec"), Mapping) else {}
+    if provider == "istio":
+        selector = spec.get("workloadSelector") if isinstance(spec.get("workloadSelector"), Mapping) else {}
+        labels = selector.get("labels") if isinstance(selector.get("labels"), Mapping) else {}
+        return labels.get("gateway.networking.k8s.io/gateway-name") == gateway_name
+    refs = spec.get("targetRefs")
+    if not isinstance(refs, list):
+        single = spec.get("targetRef")
+        refs = [single] if isinstance(single, Mapping) else []
+    for ref in refs:
+        if not isinstance(ref, Mapping):
+            continue
+        if str(ref.get("kind") or "") != "Gateway":
+            continue
+        if str(ref.get("name") or "") != gateway_name:
+            continue
+        if str(ref.get("namespace") or namespace) != namespace:
+            continue
+        return True
+    return False
 
 
 def authz_policy_paths(provider: str, document: Mapping[str, Any]) -> tuple[str, ...]:

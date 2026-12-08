@@ -279,6 +279,25 @@ def test_put_plan_stores_the_effective_gateway_namespace(monkeypatch):
     assert remediation.json()["adminOperations"] == ["gateway.namespace", "gateway.manifests"]
 
 
+def test_model_secrets_endpoint_returns_partial_and_keeps_items(monkeypatch):
+    import asyncio
+
+    cluster = registry.create_cluster("model-secrets-endpoint", "", "apiVersion: v1\nkind: Config", draft=False)
+    items = [{"namespace": "lens-ns", "name": "hf", "createdAt": ""}]
+    warnings = ["Cluster-wide Secret listing is not permitted; only Lens namespaces were scanned."]
+
+    async def fake_list(_cluster):
+        return items, warnings
+
+    monkeypatch.setattr(service, "list_model_secrets", fake_list)
+
+    result = asyncio.run(cluster_router.model_secrets(cluster_id=cluster.id))
+
+    assert result["items"] == items
+    assert result["partial"] is True
+    assert result["warnings"] == warnings
+
+
 def test_plan_routes_return_plan_missing_without_a_stored_plan():
     cluster = _cluster()
 

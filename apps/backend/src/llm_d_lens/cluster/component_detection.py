@@ -43,7 +43,12 @@ from llm_d_lens.infrastructure.kubernetes import (
     command_result_is_object_not_found,
 )
 from llm_d_lens.infrastructure.process import CommandResult
-from llm_d_lens.model_service.gateway_providers import authz_policy_matches_cluster
+from llm_d_lens.model_service.gateway_providers import (
+    authz_path_cluster_id,
+    authz_policy_matches_cluster,
+    authz_policy_paths,
+    authz_policy_targets_gateway,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -199,6 +204,9 @@ class DetectionSpec:
     crd_served_versions: tuple[tuple[str, str], ...] = ()
     #: Exact object name for a ``gateway`` component (the shared Gateway).
     object_name: str | None = None
+    #: Legacy ``cluster/<id>`` authorize-path ids a reused ext_authz policy may
+    #: still carry; accepted only when they are not live cluster records.
+    legacy_cluster_ids: tuple[str, ...] = ()
     #: Satellite-storage detection: the expected satellite PVC name, the volume
     #: id plus recorded adoption aliases accepted as its owner label, and every
     #: pool namespace the plan will have.
@@ -561,6 +569,7 @@ class _Inventory:
     _namespaced_releases: dict[str, list[Mapping[str, Any]]] = field(default_factory=dict)
     _namespace_exists: dict[str, bool | None] = field(default_factory=dict)
     _api_resources: dict[str, list[Mapping[str, Any]] | None] = field(default_factory=dict)
+    _gateway_uids: dict[tuple[str, str], str | None] = field(default_factory=dict)
 
     async def _load(self, name: str, argv: Sequence[str]) -> list[Mapping[str, Any]] | None:
         if name in self.unreadable:
@@ -628,6 +637,26 @@ class _Inventory:
         if self.pods is None:
             self.pods = await self._load("pods", ["kubectl", "get", "pods", "--all-namespaces", "-o", "json"])
         return self.pods
+
+    async def load_gateway_uid(self, namespace: str, name: str) -> str | None:
+        """UID of the live shared Gateway named by the plan (no persistence)."""
+        key = (namespace, name)
+        if key in self._gateway_uids:
+            return self._gateway_uids[key]
+        try:
+            result = await self.runner.run(
+                ["kubectl", "get", "gateway", name, "-n", namespace, "-o", "jsonpath={.metadata.uid}"],
+                timeout=_KUBECTL_TIMEOUT,
+            )
+        except (FileNotFoundError, TimeoutError, OSError):
+            self._gateway_uids[key] = None
+            return None
+        if not isinstance(result, CommandResult) or result.returncode != 0:
+            self._gateway_uids[key] = None
+            return None
+        uid = (result.stdout or "").strip()
+        self._gateway_uids[key] = uid or None
+        return self._gateway_uids[key]
 
     async def load_gatewayclasses(self):
         if self.gatewayclasses is None:
@@ -1325,7 +1354,7 @@ def _gateway_instance_spec(plan: Any) -> DetectionSpec | None:
     )
 
 
-def _gateway_authz_spec(plan: Any) -> DetectionSpec | None:
+def _gateway_authz_spec(plan: Any, *, cluster_id: str | None = None) -> DetectionSpec | None:
     """Existing Gateway ext_authz resources, detected read-only.
 
     An authz installed by earlier Lens code is reused when its Service and
@@ -1346,6 +1375,14 @@ def _gateway_authz_spec(plan: Any) -> DetectionSpec | None:
         api_group, resources = "agentgateway.dev", ("agentgatewaypolicies",)
     else:
         return None
+    legacy_ids: tuple[str, ...] = ()
+    if cluster_id:
+        try:
+            from .registry import legacy_authz_cluster_ids  # noqa: PLC0415
+
+            legacy_ids = legacy_authz_cluster_ids(cluster_id)
+        except Exception:  # noqa: BLE001 - alias reuse must not break detection
+            legacy_ids = ()
     return DetectionSpec(
         key="gateway.authz",
         title="Gateway ext_authz",
@@ -1356,6 +1393,7 @@ def _gateway_authz_spec(plan: Any) -> DetectionSpec | None:
         preferred_name=f"{name}-authz",
         object_name=name,
         service_name_contains=("lens-authz",),
+        legacy_cluster_ids=legacy_ids,
         managed_namespace=True,
     )
 
@@ -1369,7 +1407,7 @@ def component_specs(plan: Any, *, cluster_id: str | None = None) -> tuple[Detect
     gateway_instance = _gateway_instance_spec(plan)
     if gateway_instance is not None:
         specs.append(gateway_instance)
-    gateway_authz = _gateway_authz_spec(plan)
+    gateway_authz = _gateway_authz_spec(plan, cluster_id=cluster_id)
     if gateway_authz is not None:
         specs.append(gateway_authz)
     specs.extend(_namespace_specs(plan))
@@ -2707,6 +2745,90 @@ _AUTHZ_POLICY_BASH_JSONPATH = {
 }
 
 
+def _legacy_authz_alias_candidates(
+    spec: DetectionSpec,
+    provider: str,
+    policies: Sequence[Mapping[str, Any]],
+    cluster_id: str,
+) -> set[str]:
+    """Legacy ``cluster/<id>`` paths a reused ext_authz policy may keep.
+
+    The recorded aliases are trusted (validated when written). A live policy
+    path is accepted only when it targets the planned Gateway and its id no
+    longer resolves to a cluster record, so another live record's id is never
+    swallowed.
+    """
+    from .registry import cluster_ids_for_legacy_authz_id, get_cluster  # noqa: PLC0415
+
+    def _owned_elsewhere(legacy_id: str) -> bool:
+        try:
+            return bool(set(cluster_ids_for_legacy_authz_id(legacy_id)) - {cluster_id})
+        except Exception:  # noqa: BLE001 - unreadable ownership is not proof
+            return True
+
+    accepted = {
+        str(item)
+        for item in spec.legacy_cluster_ids
+        if str(item) and str(item) != cluster_id and not _owned_elsewhere(str(item))
+    }
+    for policy in policies:
+        if not authz_policy_targets_gateway(
+            policy,
+            provider,
+            namespace=spec.namespace,
+            gateway_name=str(spec.object_name or ""),
+        ):
+            continue
+        for path in authz_policy_paths(provider, policy):
+            legacy_id = authz_path_cluster_id(path)
+            if not legacy_id or legacy_id == cluster_id or legacy_id in accepted:
+                continue
+            if _owned_elsewhere(legacy_id):
+                continue
+            try:
+                if get_cluster(legacy_id) is not None:
+                    continue
+            except Exception:  # noqa: BLE001 - unreadable DB means "not accepted"
+                logger.debug("Could not check whether legacy authz id %s is live", legacy_id, exc_info=True)
+                continue
+            accepted.add(legacy_id)
+    return accepted
+
+
+def _gateway_uid_owned_elsewhere(cluster_id: str | None, gateway_uid: str | None) -> bool:
+    """Whether another finalized record already owns ``gateway_uid``."""
+    if not cluster_id or not gateway_uid:
+        return False
+    try:
+        from .registry import cluster_ids_for_gateway_uid  # noqa: PLC0415
+
+        return bool(set(cluster_ids_for_gateway_uid(gateway_uid)) - {cluster_id})
+    except Exception:  # noqa: BLE001 - unreadable ownership is not proof
+        return True
+
+
+async def _plan_live_gateway_uid(runner: Any, plan: Any, cluster_id: str | None) -> str | None:
+    """Live UID of the plan's shared Gateway, accepted only when unowned."""
+    gateway = getattr(plan, "gateway", None)
+    name = str(getattr(gateway, "name", "") or "").strip()
+    namespace = str(getattr(plan, "lens_namespace", "") or "").strip()
+    if not name or not namespace or not callable(getattr(runner, "run", None)):
+        return None
+    try:
+        result = await runner.run(
+            ["kubectl", "get", "gateway", name, "-n", namespace, "-o", "jsonpath={.metadata.uid}"],
+            timeout=_KUBECTL_TIMEOUT,
+        )
+    except (FileNotFoundError, TimeoutError, OSError):
+        return None
+    if not isinstance(result, CommandResult) or result.returncode != 0:
+        return None
+    uid = (result.stdout or "").strip()
+    if not uid or _gateway_uid_owned_elsewhere(cluster_id, uid):
+        return None
+    return uid
+
+
 async def _detect_authz(
     inventory: _Inventory,
     spec: DetectionSpec,
@@ -2725,6 +2847,23 @@ async def _detect_authz(
     identity cannot write the policy).
     """
     provider = _AUTHZ_PROVIDER_BY_API_GROUP.get(str(spec.api_group or ""))
+    if gateway_uid is None and cluster_id and spec.object_name:
+        # A draft (or legacy record) has no recorded UID yet. Use the live
+        # Gateway named by the plan so a UID-keyed policy is still reusable.
+        live_uid = await inventory.load_gateway_uid(spec.namespace, spec.object_name)
+        if live_uid and not _gateway_uid_owned_elsewhere(cluster_id, live_uid):
+            gateway_uid = live_uid
+    if _gateway_uid_owned_elsewhere(cluster_id, gateway_uid):
+        return ComponentDetection(
+            key=spec.key,
+            title=spec.title,
+            state=COMPONENT_STATE_ABSENT,
+            namespace=spec.namespace,
+            detail=(
+                "The live Gateway UID is already owned by another finalized Lens cluster record; "
+                "this authz policy cannot be reused."
+            ),
+        )
     policy_names: set[str] | None = set()
     preferred_policies: list[Mapping[str, Any]] = []
     for resource in spec.names:
@@ -2757,16 +2896,29 @@ async def _detect_authz(
                 detail=f"Existing authz policy {spec.preferred_name} has no ready Service.",
             )
         if provider is not None and cluster_id:
+            legacy_ids = _legacy_authz_alias_candidates(spec, provider, preferred_policies, cluster_id)
             if all(
-                authz_policy_matches_cluster(policy, provider, cluster_id, gateway_uid) for policy in preferred_policies
+                authz_policy_matches_cluster(
+                    policy,
+                    provider,
+                    cluster_id,
+                    gateway_uid,
+                    legacy_cluster_ids=legacy_ids,
+                )
+                for policy in preferred_policies
             ):
+                metadata: dict[str, Any] = {}
+                if gateway_uid:
+                    metadata["gatewayUid"] = gateway_uid
+                if legacy_ids:
+                    metadata["legacyAuthzClusterIds"] = sorted(legacy_ids)
                 return ComponentDetection(
                     key=spec.key,
                     title=spec.title,
                     state=COMPONENT_STATE_SKIPPED,
                     namespace=spec.namespace,
                     detail=f"Existing Gateway ext_authz {spec.namespace}/{spec.preferred_name} is reused.",
-                    metadata={"gatewayUid": gateway_uid} if gateway_uid else {},
+                    metadata=metadata,
                 )
             return ComponentDetection(
                 key=spec.key,
@@ -2928,6 +3080,7 @@ async def detect_components(runner: Any, plan: Any, *, cluster_id: str | None = 
             cluster_id=cluster_id,
             gateway_uid=gateway_uid,
         )
+    persist_detected_legacy_authz_ids(cluster_id, results)
     return results
 
 
@@ -3172,6 +3325,32 @@ def persist_admin_namespace_ownership(cluster_id: str | None, data: Mapping[str,
         logger.warning("Could not record namespace ownership for %s", cluster_id, exc_info=True)
 
 
+def persist_detected_legacy_authz_ids(
+    cluster_id: str | None,
+    results: Mapping[str, ComponentDetection],
+) -> None:
+    """Persist legacy ``cluster/<id>`` aliases discovered for ``gateway.authz``."""
+    if not cluster_id:
+        return
+    result = results.get("gateway.authz")
+    if result is None or not result.metadata:
+        return
+    raw = result.metadata.get("legacyAuthzClusterIds")
+    if isinstance(raw, str):
+        values = [item.strip() for item in raw.split(",") if item.strip()]
+    elif isinstance(raw, (list, tuple, set)):
+        values = [str(item).strip() for item in raw if str(item).strip()]
+    else:
+        return
+    from . import registry  # noqa: PLC0415
+
+    for legacy_id in values:
+        try:
+            registry.record_legacy_authz_cluster_id(cluster_id, legacy_id)
+        except Exception as error:  # noqa: BLE001 - reuse is an optimisation
+            logger.debug("Could not record legacy authz id %s for %s: %s", legacy_id, cluster_id, error)
+
+
 def merge_admin_record_results(
     results: Mapping[str, ComponentDetection],
     data: Mapping[str, Any] | None,
@@ -3210,10 +3389,19 @@ def merge_admin_record_results(
         spec = by_key.get(key)
         if spec is None or not record_component_allowed(key):
             continue
+        entry_cluster = ""
+        same_gateway = False
         if record_component_cluster_scoped(key):
             entry_cluster = str(entry.get("clusterId") or "").strip()
             entry_gateway = str(entry.get("gatewayUid") or "").strip()
             same_gateway = bool(gateway_uid and entry_gateway and entry_gateway == gateway_uid)
+            if key == "gateway.authz" and entry_cluster and entry_cluster != cluster_id:
+                # A live other record still owns this authz entry; a shared
+                # Gateway UID must not let the new record claim it.
+                from .registry import get_cluster  # noqa: PLC0415
+
+                if get_cluster(entry_cluster) is not None:
+                    continue
             if not same_gateway and (not cluster_id or entry_cluster != cluster_id):
                 continue
         current = merged.get(key)
@@ -3244,6 +3432,23 @@ def merge_admin_record_results(
         metadata["source"] = source
         if verified_at:
             metadata["verifiedAt"] = verified_at
+        if key == "gateway.authz" and same_gateway and entry_cluster and entry_cluster != cluster_id:
+            # An older record's policy may still carry the old cluster id; it
+            # targets the same live Gateway, so accept it as a legacy alias
+            # only when that id no longer resolves to a live record and no
+            # other record already owns it.
+            from .registry import cluster_ids_for_legacy_authz_id, get_cluster  # noqa: PLC0415
+
+            try:
+                still_live = get_cluster(entry_cluster) is not None
+                owned_elsewhere = bool(set(cluster_ids_for_legacy_authz_id(entry_cluster)) - {cluster_id or ""})
+            except Exception:  # noqa: BLE001 - unreadable means "not proven"
+                still_live = True
+                owned_elsewhere = True
+            if owned_elsewhere:
+                continue
+            if not still_live:
+                metadata["legacyAuthzClusterIds"] = [entry_cluster]
         merged[key] = ComponentDetection(
             key=key,
             title=spec.title,
@@ -3386,6 +3591,8 @@ async def detect_components_with_admin_record_and_record(
             gateway_uid = gateway_uid_for_cluster(cluster_id)
         except Exception:  # noqa: BLE001 - record merge must not fail on the UID cache
             gateway_uid = None
+    if gateway_uid is None:
+        gateway_uid = await _plan_live_gateway_uid(runner, plan, cluster_id)
     merged = merge_admin_record_results(
         results,
         evidence,
@@ -3394,6 +3601,7 @@ async def detect_components_with_admin_record_and_record(
         cluster_id=cluster_id,
         gateway_uid=gateway_uid,
     )
+    persist_detected_legacy_authz_ids(cluster_id, merged)
     return merged, evidence
 
 
@@ -4313,9 +4521,10 @@ def _render_detection_function(spec: DetectionSpec, *, cluster_id: str | None = 
             f"{first_resource}.{spec.api_group}" if spec.api_group and first_resource else first_resource
         )
         jsonpath = _AUTHZ_POLICY_BASH_JSONPATH.get(str(spec.api_group or ""))
+        legacy_ids = _bash_quote(" ".join(str(item) for item in spec.legacy_cluster_ids if item))
         lines.extend(
             [
-                f"  local policy={policy} target={target}",
+                f"  local policy={policy} target={target} legacy_ids={legacy_ids} legacy_id='' matched_legacy=0",
                 '  found="$(kubectl get "$target" -n "$ns" -o jsonpath=\'{range .items[*]}{.metadata.name}{"\\n"}{end}\' '
                 '2>/dev/null | grep -Fx "$policy" || true)"',
                 '  service="$(kubectl get services -n "$ns" -o jsonpath=\'{range .items[*]}{.metadata.name}{"\\n"}{end}\' '
@@ -4343,12 +4552,18 @@ def _render_detection_function(spec: DetectionSpec, *, cluster_id: str | None = 
                     '      [[ -z "$path" ]] && continue',
                     '      if [[ "$path" == */cluster/"$CLUSTER_ID" ]]; then continue; fi',
                     '      if [[ -n "$GATEWAY_UID" && "$path" == */gateway/"$GATEWAY_UID" ]]; then continue; fi',
+                    "      matched_legacy=0",
+                    "      for legacy_id in $legacy_ids; do",
+                    '        [[ -n "$legacy_id" && "$path" == */cluster/"$legacy_id" ]] && matched_legacy=1 && break',
+                    "      done",
+                    '      if [[ "$matched_legacy" == "1" ]]; then continue; fi',
                     "      current=0",
                     '    done <<< "$policy_paths"',
                     "  fi",
                     '  if [[ -n "$found" && -n "$service" && "$current" == 1 ]]; then',
                     '    LENS_DETECT_STATE="skipped-existing"',
                     '    LENS_DETECT_DETAIL="Existing Gateway ext_authz $ns/$policy is reused"',
+                    '    if [[ -n "$legacy_ids" ]]; then LENS_DETECT_META="legacyAuthzClusterIds=${legacy_ids// /,};"; fi',
                     "  else",
                     '    LENS_DETECT_STATE="absent"',
                     '    if [[ -n "$found" && -n "$service" ]]; then',

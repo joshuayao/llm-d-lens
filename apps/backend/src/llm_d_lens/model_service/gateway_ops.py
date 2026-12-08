@@ -34,6 +34,7 @@ from llm_d_lens.auth.service import default_service as default_auth_service
 from llm_d_lens.cluster.gateway_crds import apply_gateway_crds, invalidate_cluster_discovery_cache
 from llm_d_lens.cluster.models import LENS_HELM_RELEASE_LABELS
 from llm_d_lens.cluster.registry import (
+    cluster_ids_for_gateway_uid,
     cluster_kubeconfig_namespace,
     format_host_port_url,
     gateway_lock,
@@ -41,6 +42,7 @@ from llm_d_lens.cluster.registry import (
     gateway_uid_for_cluster,
     get_cluster,
     kubeconfig_server_host,
+    legacy_authz_cluster_ids,
     read_kubeconfig,
     record_gateway_uid,
     update_cluster,
@@ -7040,6 +7042,10 @@ class GatewayOpsService:
         gateway_uid = await self._live_gateway_uid(cluster_id, namespace, gateway_name)
         if gateway_uid is None:
             gateway_uid = gateway_uid_for_cluster(cluster_id)
+        if gateway_uid and set(cluster_ids_for_gateway_uid(gateway_uid)) - {cluster_id}:
+            # Another finalized record owns this live Gateway; reusing its
+            # authz policy here would be a real conflict.
+            return "stale"
         if caps is not None and not caps.can_read_authz_policy:
             state: Literal["matches", "stale", "unknown"] = "unknown"
         else:
@@ -7061,8 +7067,17 @@ class GatewayOpsService:
                 except (TypeError, ValueError):
                     return "unknown"
                 payload = document if isinstance(document, Mapping) else {}
+                legacy_ids = legacy_authz_cluster_ids(cluster_id)
                 return (
-                    "matches" if authz_policy_matches_cluster(payload, provider, cluster_id, gateway_uid) else "stale"
+                    "matches"
+                    if authz_policy_matches_cluster(
+                        payload,
+                        provider,
+                        cluster_id,
+                        gateway_uid,
+                        legacy_cluster_ids=legacy_ids,
+                    )
+                    else "stale"
                 )
             elif _is_missing_crd_or_kind_error(result):
                 return "stale"

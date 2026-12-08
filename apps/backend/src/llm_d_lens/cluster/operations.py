@@ -872,6 +872,7 @@ def _gateway_authz_operation(
         requirement=OperationRequirement(checks=_gateway_authz_checks(plan)),
         depends_on=tuple(dependencies),
         component_key="gateway.authz",
+        lens_fallback=True,
     )
 
 

@@ -15,6 +15,7 @@ from llm_d_lens.model_service.gateway_providers import (
     authz_path_cluster_id,
     authz_path_gateway_uid,
     authz_policy_matches_cluster,
+    authz_policy_targets_gateway,
     available_providers,
     default_pool_name,
     document_content_hash,
@@ -144,6 +145,33 @@ def test_authz_policy_matches_cluster_requires_every_authorize_path():
         "new-cluster",
         "gw-uid",
     )
+    # A recorded legacy cluster path is accepted on a reused namespace.
+    assert authz_policy_matches_cluster(
+        policy("/api/v1/internal/model-gateway/authorize/cluster/deleted-old"),
+        "istio",
+        "new-cluster",
+        legacy_cluster_ids=("deleted-old",),
+    )
+    assert not authz_policy_matches_cluster(
+        policy("/api/v1/internal/model-gateway/authorize/cluster/live-other"),
+        "istio",
+        "new-cluster",
+        legacy_cluster_ids=("deleted-old",),
+    )
+
+
+def test_authz_policy_targets_gateway_for_each_provider():
+    istio = {"spec": {"workloadSelector": {"labels": {"gateway.networking.k8s.io/gateway-name": "lens-gateway"}}}}
+    assert authz_policy_targets_gateway(istio, "istio", namespace="lens-ns", gateway_name="lens-gateway")
+    assert not authz_policy_targets_gateway(istio, "istio", namespace="lens-ns", gateway_name="other-gateway")
+
+    envoy = {"spec": {"targetRefs": [{"group": "gateway.networking.k8s.io", "kind": "Gateway", "name": "gw"}]}}
+    assert authz_policy_targets_gateway(envoy, "envoy-ai-gateway", namespace="lens-ns", gateway_name="gw")
+    assert not authz_policy_targets_gateway(envoy, "envoy-ai-gateway", namespace="lens-ns", gateway_name="other")
+
+    agent = {"spec": {"targetRef": {"kind": "Gateway", "name": "gw", "namespace": "lens-ns"}}}
+    assert authz_policy_targets_gateway(agent, "agentgateway", namespace="lens-ns", gateway_name="gw")
+    assert not authz_policy_targets_gateway(agent, "agentgateway", namespace="other-ns", gateway_name="gw")
 
 
 def test_render_inference_gateway_wires_envoy_proxy_for_service_type():
