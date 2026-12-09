@@ -1,5 +1,7 @@
 """Tests for Model Cache Job manifest building and orchestration."""
 
+import subprocess
+import sys
 from dataclasses import dataclass
 
 import pytest
@@ -101,9 +103,116 @@ def test_download_command_installs_cli_then_downloads_in_cache_mode():
     assert script.endswith("hf download org/model --revision main")
 
 
-def test_delete_command_removes_only_the_entry_cache_path():
+def test_delete_command_removes_only_the_entry_cache_path(monkeypatch, tmp_path):
     entry = _entry(cachePath="models--org--model")
-    assert _delete_command(entry) == ["rm", "-rf", "/model-cache/models--org--model"]
+    cmd = _delete_command(entry)
+    assert cmd[:2] == ["python3", "-c"]
+    assert cmd[3:] == ["/model-cache", "models--org--model"]
+    assert '"--"' in cmd[2]
+
+    mount = tmp_path / "mount"
+    target = mount / "models--org--model"
+    sibling = mount / "models--other--keep"
+    target.mkdir(parents=True)
+    sibling.mkdir(parents=True)
+    (target / "weights.bin").write_text("data", encoding="utf-8")
+    (sibling / "weights.bin").write_text("keep", encoding="utf-8")
+
+    monkeypatch.setattr(jobs_module, "_MOUNT_PATH", str(mount))
+    exec_cmd = [sys.executable, *_delete_command(entry)[1:]]
+    result = subprocess.run(exec_cmd, check=False, capture_output=True, text=True)
+    assert result.returncode == 0, result.stderr
+    assert not target.exists()
+    assert (sibling / "weights.bin").read_text(encoding="utf-8") == "keep"
+
+    # Re-running when already removed is idempotent.
+    again = subprocess.run(exec_cmd, check=False, capture_output=True, text=True)
+    assert again.returncode == 0, again.stderr
+
+
+@pytest.mark.parametrize(
+    "bad_path",
+    [
+        "",
+        "   ",
+        ".",
+        "..",
+        "../escape",
+        "hub/../escape",
+        "hub/./model",
+        "/etc/passwd",
+        "hub//model",
+        "hub/model/",
+        "-rf",
+        "hub/-rf",
+        "hub/model name",
+        "hub/bad;rm",
+    ],
+)
+def test_delete_command_rejects_unsafe_cache_paths(bad_path):
+    entry = _entry(cachePath=bad_path)
+    with pytest.raises(ModelCacheJobError):
+        _delete_command(entry)
+
+
+def test_delete_command_blocks_symlink_escape_and_preserves_internal_hf_symlinks(monkeypatch, tmp_path):
+    mount = tmp_path / "mount"
+    outside = tmp_path / "outside"
+    mount.mkdir()
+    outside.mkdir()
+    outside_model = outside / "models--org--victim"
+    outside_model.mkdir()
+    (outside_model / "secret.txt").write_text("do-not-delete", encoding="utf-8")
+
+    # 1) Intermediate ancestor symlink escape (/mount/hub -> /outside).
+    (mount / "hub").symlink_to(outside)
+    monkeypatch.setattr(jobs_module, "_MOUNT_PATH", str(mount))
+    ancestor_cmd = [sys.executable, *_delete_command(_entry(cachePath="hub/models--org--victim"))[1:]]
+    ancestor_res = subprocess.run(ancestor_cmd, check=False, capture_output=True, text=True)
+    assert ancestor_res.returncode != 0
+    assert "symlink" in ancestor_res.stderr.lower()
+    assert (outside_model / "secret.txt").read_text(encoding="utf-8") == "do-not-delete"
+
+    # 2) Leaf symlink escape (/mount/hub/models--org--victim -> /outside/models--org--victim).
+    (mount / "hub").unlink()
+    (mount / "hub").mkdir()
+    (mount / "hub" / "models--org--victim").symlink_to(outside_model)
+    leaf_res = subprocess.run(ancestor_cmd, check=False, capture_output=True, text=True)
+    assert leaf_res.returncode != 0
+    assert "symlink" in leaf_res.stderr.lower()
+    assert (outside_model / "secret.txt").read_text(encoding="utf-8") == "do-not-delete"
+
+    # 3) Valid directory containing internal HuggingFace snapshot symlinks is deleted safely.
+    (mount / "hub" / "models--org--victim").unlink()
+    valid = mount / "hub" / "models--org--real"
+    blobs = valid / "blobs"
+    snap = valid / "snapshots" / "main"
+    blobs.mkdir(parents=True)
+    snap.mkdir(parents=True)
+    (blobs / "sha1").write_text("weights", encoding="utf-8")
+    (snap / "config.json").symlink_to("../../blobs/sha1")
+    sibling = mount / "hub" / "models--org--other"
+    sibling.mkdir()
+    (sibling / "keep.txt").write_text("ok", encoding="utf-8")
+
+    valid_cmd = [sys.executable, *_delete_command(_entry(cachePath="hub/models--org--real"))[1:]]
+    valid_res = subprocess.run(valid_cmd, check=False, capture_output=True, text=True)
+    assert valid_res.returncode == 0, valid_res.stderr
+    assert not valid.exists()
+    assert (sibling / "keep.txt").read_text(encoding="utf-8") == "ok"
+    assert (outside_model / "secret.txt").read_text(encoding="utf-8") == "do-not-delete"
+
+    # 4) Script itself also rejects flag-like or traversal args even if called directly.
+    script = valid_cmd[2]
+    for injected in ("-rf", "../outside"):
+        inj_res = subprocess.run(
+            [sys.executable, "-c", script, str(mount), injected],
+            check=False,
+            capture_output=True,
+            text=True,
+        )
+        assert inj_res.returncode != 0
+        assert (outside_model / "secret.txt").exists()
 
 
 def test_environment_omits_hf_token_when_token_mode_is_none():

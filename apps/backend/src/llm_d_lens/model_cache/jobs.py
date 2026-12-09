@@ -16,6 +16,7 @@ import asyncio
 import json
 import logging
 import os
+import re
 import shlex
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
@@ -93,8 +94,44 @@ def _download_command(entry: ModelCacheEntry) -> list[str]:
     return ["sh", "-c", script]
 
 
+_SAFE_CACHE_PATH_RE = re.compile(r"^[A-Za-z0-9._-]+(?:/[A-Za-z0-9._-]+)*$")
+
+_DELETE_SCRIPT = """
+import pathlib
+import subprocess
+import sys
+
+mount_arg = sys.argv[1]
+rel = sys.argv[2]
+if not rel:
+    raise SystemExit("refusing to delete empty cache path")
+cur = pathlib.Path(mount_arg)
+for part in rel.split("/"):
+    if not part or part in (".", "..") or part.startswith("-"):
+        raise SystemExit(f"refusing unsafe cache path segment: {part!r}")
+    cur = cur / part
+    if cur.is_symlink():
+        raise SystemExit(f"refusing to delete through symlink: {cur}")
+mount_root = pathlib.Path(mount_arg).resolve()
+target = cur.resolve(strict=False)
+if target == mount_root or not target.is_relative_to(mount_root):
+    raise SystemExit(f"refusing to delete path outside {mount_root}: {target}")
+subprocess.run(["rm", "-rf", "--", str(cur)], check=True)
+""".strip()
+
+
+def _validate_relative_cache_path(raw: str) -> str:
+    cleaned = (raw or "").strip()
+    if not cleaned or not _SAFE_CACHE_PATH_RE.fullmatch(cleaned):
+        raise ModelCacheJobError(f"invalid model cache path: {raw!r}")
+    if any(segment in {".", ".."} or segment.startswith("-") for segment in cleaned.split("/")):
+        raise ModelCacheJobError(f"unsafe model cache path: {raw!r}")
+    return cleaned
+
+
 def _delete_command(entry: ModelCacheEntry) -> list[str]:
-    return ["rm", "-rf", f"{_MOUNT_PATH}/{entry.cache_path}"]
+    safe_path = _validate_relative_cache_path(entry.cache_path)
+    return ["python3", "-c", _DELETE_SCRIPT, _MOUNT_PATH, safe_path]
 
 
 def _proxy_environment(cluster_id: str | None = None) -> list[dict]:

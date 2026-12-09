@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import os
 from typing import Any
+from weakref import WeakKeyDictionary
 
 from llm_d_lens.model_cache import jobs
 from llm_d_lens.model_cache.contracts import (
@@ -52,6 +53,18 @@ _BUSY_STATUSES = frozenset(
         ModelCacheEntryStatus.DELETING,
     }
 )
+
+_DELETE_OWNERSHIP_LOCKS: WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Lock] = WeakKeyDictionary()
+
+
+def _delete_ownership_lock() -> asyncio.Lock:
+    """Return the in-process delete-ownership lock for the active event loop."""
+    loop = asyncio.get_running_loop()
+    lock = _DELETE_OWNERSHIP_LOCKS.get(loop)
+    if lock is None:
+        lock = asyncio.Lock()
+        _DELETE_OWNERSHIP_LOCKS[loop] = lock
+    return lock
 
 
 def _cluster_token_source(cluster_id: str) -> TokenSource:
@@ -158,9 +171,15 @@ async def _refresh(entry: ModelCacheEntry, *, store: ModelCacheStore) -> ModelCa
     expected_db_statuses = {before.status, poll_status}
     action = "delete" if poll_status == ModelCacheEntryStatus.DELETING else "download"
     if poll_status == ModelCacheEntryStatus.DELETING:
-        if not _files_owned(entry, volume, entries_for_volume=store.list_for_volume):
-            store.delete(entry.id)
-            return None
+        async with _delete_ownership_lock():
+            latest = store.get(entry.id)
+            if latest is None:
+                return None
+            if latest.status not in expected_db_statuses:
+                return latest
+            if not _files_owned(entry, volume, entries_for_volume=store.list_for_volume):
+                store.delete(entry.id)
+                return None
         try:
             entry = await jobs.ensure_delete_started(entry, volume=volume)
         except ModelCacheJobError as error:
@@ -299,12 +318,17 @@ def _cleanup_scope(
         return None, ()
     matches: list[tuple[tuple[str, ...], list[ModelCacheEntry]]] = []
     for other in default_storage_store().list():
-        if other.id == volume.id or other.status == StorageVolumeStatus.DELETING:
+        if other.id == volume.id:
             continue
         other_identity = _volume_source_identity(other, cluster_identities=cluster_identities)
         if _same_physical_source(target_identity, other_identity):
             assert other_identity is not None
-            matches.append((other_identity, entries_for_volume(other.id)))
+            surviving_entries = [
+                other_entry
+                for other_entry in entries_for_volume(other.id)
+                if other_entry.status != ModelCacheEntryStatus.DELETING
+            ]
+            matches.append((other_identity, surviving_entries))
     return target_identity, tuple(matches)
 
 
@@ -323,7 +347,11 @@ def _files_owned(
     )
     if target_identity is None:
         return False
-    if any(other_entry.cache_path == entry.cache_path for _, entries in other_sources for other_entry in entries):
+    if any(
+        other_entry.cache_path == entry.cache_path and other_entry.status != ModelCacheEntryStatus.DELETING
+        for _, entries in other_sources
+        for other_entry in entries
+    ):
         return False
     return not (volume.kind == StorageVolumeKind.LOCAL_DISK and not _present_cache_nodes(entry))
 
@@ -490,47 +518,54 @@ class ModelCacheService:
 
         Returns ``None`` when the entry was removed synchronously here.
         """
-        entry = self._store.get(entry_id)
-        if entry is None:
-            raise ModelCacheNotFoundError(f"model cache entry not found: {entry_id}")
-        ever_ready = entry.status == ModelCacheEntryStatus.READY or any(
-            progress.status == "ready" for progress in entry.node_progress
-        )
-        volume = get_or_none_volume(entry.storage_volume_id)
-        delete_files = (
-            not keep_files
-            and ever_ready
-            and volume is not None
-            and _files_owned(entry, volume, entries_for_volume=self.list_entries_for_volume)
-        )
-        if not delete_files:
-            # Imported/legacy/shared-source entries and entries with no proven
-            # per-node copy are released from the registry only -- never deleted
-            # from the shared underlying storage.
-            if volume is not None:
-                await jobs.delete_jobs_for_entry(entry, volume=volume)
-            self._store.delete(entry.id)
-            return None
-        if entry.status == ModelCacheEntryStatus.DELETING:
-            return entry
-        entry.status = ModelCacheEntryStatus.DELETING
-        entry.failure_detail = None
-        return _save_if_present(self._store, entry)
+        volume_for_job_cleanup: StorageVolume | None = None
+        deleted_entry: ModelCacheEntry | None = None
+        async with _delete_ownership_lock():
+            entry = self._store.get(entry_id)
+            if entry is None:
+                raise ModelCacheNotFoundError(f"model cache entry not found: {entry_id}")
+            ever_ready = entry.status == ModelCacheEntryStatus.READY or any(
+                progress.status == "ready" for progress in entry.node_progress
+            )
+            volume = get_or_none_volume(entry.storage_volume_id)
+            delete_files = (
+                not keep_files
+                and ever_ready
+                and volume is not None
+                and _files_owned(entry, volume, entries_for_volume=self.list_entries_for_volume)
+            )
+            if not delete_files:
+                # Imported/legacy/shared-source entries and entries with no proven
+                # per-node copy are released from the registry only -- never deleted
+                # from the shared underlying storage.
+                self._store.delete(entry.id)
+                deleted_entry = entry
+                volume_for_job_cleanup = volume
+            elif entry.status == ModelCacheEntryStatus.DELETING:
+                return entry
+            else:
+                entry.status = ModelCacheEntryStatus.DELETING
+                entry.failure_detail = None
+                return _save_if_present(self._store, entry)
+        if volume_for_job_cleanup is not None and deleted_entry is not None:
+            await jobs.delete_jobs_for_entry(deleted_entry, volume=volume_for_job_cleanup)
+        return None
 
     async def provision_delete(self, entry_id: str) -> None:
-        entry = self._store.get(entry_id)
-        if entry is None or entry.status != ModelCacheEntryStatus.DELETING:
-            return
-        volume = get_or_none_volume(entry.storage_volume_id)
-        if volume is None:
-            # Storage volume is already gone; nothing left to clean up on disk.
-            self._store.delete(entry.id)
-            return
-        if not _files_owned(entry, volume, entries_for_volume=self.list_entries_for_volume):
-            # Ownership/sharing changed since request_delete (or this is a legacy
-            # row): keep the files and drop only the registry record.
-            self._store.delete(entry.id)
-            return
+        async with _delete_ownership_lock():
+            entry = self._store.get(entry_id)
+            if entry is None or entry.status != ModelCacheEntryStatus.DELETING:
+                return
+            volume = get_or_none_volume(entry.storage_volume_id)
+            if volume is None:
+                # Storage volume is already gone; nothing left to clean up on disk.
+                self._store.delete(entry.id)
+                return
+            if not _files_owned(entry, volume, entries_for_volume=self.list_entries_for_volume):
+                # Ownership/sharing changed since request_delete (or this is a legacy
+                # row): keep the files and drop only the registry record.
+                self._store.delete(entry.id)
+                return
         try:
             updated = await jobs.start_delete(entry, volume=volume)
             error_detail = None
@@ -721,7 +756,9 @@ class ModelCacheService:
         files first (one entry at a time, waiting for each to finish) before
         the caller (``storage.service.delete``) tears down the volume itself.
         """
-        for entry in self.list_entries_for_volume(storage_volume_id):
+        async with _delete_ownership_lock():
+            entries = self.list_entries_for_volume(storage_volume_id)
+        for entry in entries:
             try:
                 remaining = await self.request_delete(entry.id, keep_files=keep_files)
             except ModelCacheNotFoundError:

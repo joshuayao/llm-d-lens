@@ -2028,3 +2028,213 @@ def test_cleanup_scope_resolves_each_cluster_identity_once(monkeypatch, service)
     service.file_cleanup_targets(target)
 
     assert identity_calls == ["cluster-a"]
+
+
+@pytest.mark.asyncio
+async def test_shared_source_with_deleting_sibling_volume_prevents_file_cleanup(monkeypatch, service):
+    target = _shared_volume(id="vol-del-target")
+    other = _shared_volume(id="vol-del-other", status=StorageVolumeStatus.DELETING)
+    volumes = {target.id: target, other.id: other}
+    monkeypatch.setattr(service_module, "get_or_none_volume", lambda volume_id: volumes.get(volume_id))
+    _patch_storage_volumes(monkeypatch, target, other)
+
+    entry_target = _make_entry(
+        entry_id="model-cache-del-target",
+        volume_id=target.id,
+        repo_id="org/shared",
+        status=ModelCacheEntryStatus.READY,
+        node_progress=[NodeDownloadStatus(node="*", status="ready")],
+    )
+    entry_other = _make_entry(
+        entry_id="model-cache-del-other",
+        volume_id=other.id,
+        repo_id="org/shared",
+        status=ModelCacheEntryStatus.READY,
+        node_progress=[NodeDownloadStatus(node="*", status="ready")],
+    )
+    service._store.create(entry_target)
+    service._store.create(entry_other)
+
+    assert service.file_cleanup_targets(target) == {}
+    assert service.cleanup_preview(target.id)["ownedPaths"] == []
+
+    start_delete_calls = []
+
+    async def fail_start_delete(entry, *, volume):
+        start_delete_calls.append(entry.id)
+        return entry
+
+    monkeypatch.setattr(jobs_module, "start_delete", fail_start_delete)
+    monkeypatch.setattr(jobs_module, "delete_jobs_for_entry", lambda *_a, **_k: _noop())
+
+    # request_delete must release only the record without wiping shared files.
+    result = await service.request_delete(entry_target.id, keep_files=False)
+    assert result is None
+    assert service._store.get(entry_target.id) is None
+    assert service._store.get(entry_other.id) is not None
+    assert start_delete_calls == []
+
+    # provision_delete must also re-check ownership against DELETING siblings with surviving entries.
+    late_entry = _make_entry(
+        entry_id="model-cache-del-late",
+        volume_id=target.id,
+        repo_id="org/shared",
+        status=ModelCacheEntryStatus.DELETING,
+        node_progress=[NodeDownloadStatus(node="*", status="ready")],
+    )
+    service._store.create(late_entry)
+    await service.provision_delete(late_entry.id)
+    assert service._store.get(late_entry.id) is None
+    assert start_delete_calls == []
+
+
+def test_shared_source_ignores_sibling_entry_already_deleting(monkeypatch, service):
+    target = _shared_volume(id="vol-ign-target")
+    other = _shared_volume(id="vol-ign-other", status=StorageVolumeStatus.DELETING)
+    _patch_storage_volumes(monkeypatch, target, other)
+    monkeypatch.setattr(service_module, "get_or_none_volume", lambda _volume_id: target)
+
+    entry_target = _make_entry(
+        entry_id="model-cache-ign-target",
+        volume_id=target.id,
+        repo_id="org/shared",
+        status=ModelCacheEntryStatus.READY,
+        node_progress=[NodeDownloadStatus(node="*", status="ready")],
+    )
+    entry_other = _make_entry(
+        entry_id="model-cache-ign-other",
+        volume_id=other.id,
+        repo_id="org/shared",
+        status=ModelCacheEntryStatus.DELETING,
+        node_progress=[NodeDownloadStatus(node="*", status="downloading")],
+    )
+    service._store.create(entry_target)
+    service._store.create(entry_other)
+
+    assert service.file_cleanup_targets(target) == {"*": [entry_target.cache_path]}
+    assert service.cleanup_preview(target.id)["ownedPaths"] == [entry_target.cache_path]
+
+
+@pytest.mark.asyncio
+async def test_concurrent_shared_volume_deletes_only_wipe_files_once_across_service_instances(monkeypatch, service):
+    vol_a = _shared_volume(id="vol-race-a", status=StorageVolumeStatus.DELETING)
+    vol_b = _shared_volume(id="vol-race-b", status=StorageVolumeStatus.DELETING)
+    volumes = {vol_a.id: vol_a, vol_b.id: vol_b}
+    monkeypatch.setattr(service_module, "get_or_none_volume", lambda volume_id: volumes.get(volume_id))
+    _patch_storage_volumes(monkeypatch, vol_a, vol_b)
+    monkeypatch.setattr(service_module, "_DELETE_WAIT_POLL_SECONDS", 0)
+
+    entry_a = _make_entry(
+        entry_id="model-cache-race-a",
+        volume_id=vol_a.id,
+        repo_id="org/shared-race",
+        status=ModelCacheEntryStatus.READY,
+        node_progress=[NodeDownloadStatus(node="*", status="ready")],
+    )
+    entry_b = _make_entry(
+        entry_id="model-cache-race-b",
+        volume_id=vol_b.id,
+        repo_id="org/shared-race",
+        status=ModelCacheEntryStatus.READY,
+        node_progress=[NodeDownloadStatus(node="*", status="ready")],
+    )
+    service._store.create(entry_a)
+    service._store.create(entry_b)
+
+    started_deletes = []
+    job_cleanups = []
+
+    async def fake_delete_jobs(entry, *, volume):
+        await asyncio.sleep(0)
+        job_cleanups.append(entry.id)
+
+    async def fake_start_delete(entry, *, volume):
+        await asyncio.sleep(0)
+        started_deletes.append(entry.id)
+        entry.node_progress = [NodeDownloadStatus(node="*", status="downloading")]
+        return entry
+
+    async def fake_ensure_delete_started(entry, *, volume):
+        return entry
+
+    async def fake_poll_progress(entry, *, volume, action="download"):
+        entry.node_progress = [NodeDownloadStatus(node="*", status="ready")]
+        return entry
+
+    monkeypatch.setattr(jobs_module, "delete_jobs_for_entry", fake_delete_jobs)
+    monkeypatch.setattr(jobs_module, "start_delete", fake_start_delete)
+    monkeypatch.setattr(jobs_module, "ensure_delete_started", fake_ensure_delete_started)
+    monkeypatch.setattr(jobs_module, "poll_progress", fake_poll_progress)
+
+    svc_a = ModelCacheService(service._store)
+    svc_b = ModelCacheService(service._store)
+    await asyncio.gather(
+        svc_a.delete_entries_for_volume(vol_a.id, keep_files=False),
+        svc_b.delete_entries_for_volume(vol_b.id, keep_files=False),
+    )
+
+    assert service._store.get(entry_a.id) is None
+    assert service._store.get(entry_b.id) is None
+    assert len(started_deletes) == 1
+    assert len(job_cleanups) == 1
+    assert set(started_deletes + job_cleanups) == {entry_a.id, entry_b.id}
+
+
+@pytest.mark.asyncio
+async def test_concurrent_request_delete_on_shared_volumes_releases_first_and_deletes_second(monkeypatch, service):
+    vol_a = _shared_volume(id="vol-req-a")
+    vol_b = _shared_volume(id="vol-req-b")
+    volumes = {vol_a.id: vol_a, vol_b.id: vol_b}
+    monkeypatch.setattr(service_module, "get_or_none_volume", lambda volume_id: volumes.get(volume_id))
+    _patch_storage_volumes(monkeypatch, vol_a, vol_b)
+    monkeypatch.setattr(jobs_module, "delete_jobs_for_entry", lambda *_a, **_k: _noop())
+
+    entry_a = _make_entry(
+        entry_id="model-cache-req-a",
+        volume_id=vol_a.id,
+        repo_id="org/shared-req",
+        status=ModelCacheEntryStatus.READY,
+        node_progress=[NodeDownloadStatus(node="*", status="ready")],
+    )
+    entry_b = _make_entry(
+        entry_id="model-cache-req-b",
+        volume_id=vol_b.id,
+        repo_id="org/shared-req",
+        status=ModelCacheEntryStatus.READY,
+        node_progress=[NodeDownloadStatus(node="*", status="ready")],
+    )
+    service._store.create(entry_a)
+    service._store.create(entry_b)
+
+    svc_a = ModelCacheService(service._store)
+    svc_b = ModelCacheService(service._store)
+    res_a, res_b = await asyncio.gather(
+        svc_a.request_delete(entry_a.id, keep_files=False),
+        svc_b.request_delete(entry_b.id, keep_files=False),
+    )
+
+    results = [res_a, res_b]
+    assert sum(1 for item in results if item is None) == 1
+    deleting = [item for item in results if item is not None]
+    assert len(deleting) == 1
+    assert deleting[0].status == ModelCacheEntryStatus.DELETING
+
+
+def test_delete_ownership_lock_works_across_multiple_event_loops(monkeypatch, service):
+    vol = _shared_volume(id="vol-loops")
+    monkeypatch.setattr(service_module, "get_or_none_volume", lambda _volume_id: vol)
+    _patch_storage_volumes(monkeypatch, vol)
+    monkeypatch.setattr(jobs_module, "delete_jobs_for_entry", lambda *_a, **_k: _noop())
+
+    for idx in range(2):
+        entry = _make_entry(
+            entry_id=f"model-cache-loop-{idx}",
+            volume_id=vol.id,
+            repo_id=f"org/loop-{idx}",
+            status=ModelCacheEntryStatus.READY,
+            node_progress=[NodeDownloadStatus(node="*", status="ready")],
+        )
+        service._store.create(entry)
+        result = asyncio.run(service.request_delete(entry.id, keep_files=False))
+        assert result is not None
+        assert result.status == ModelCacheEntryStatus.DELETING
