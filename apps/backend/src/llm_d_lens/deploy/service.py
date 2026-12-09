@@ -9,7 +9,7 @@ import json
 import logging
 import os
 import threading
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Protocol
@@ -105,7 +105,15 @@ def _execution_storage_volume_id(execution: DeploymentExecution) -> str | None:
     return None
 
 
-async def _release_pool_namespace(execution: DeploymentExecution, *, cleaned_up: bool) -> str | None:
+async def _release_pool_namespace(
+    execution: DeploymentExecution,
+    *,
+    cleaned_up: bool,
+    manifest: str | None = None,
+    helm_releases: Sequence[str] = (),
+    cleanup_diagnostics: dict[str, Any] | None = None,
+    skip_cluster_rbac: bool = False,
+) -> str | None:
     """Delete this deployment's namespace Lease and return a warning when the namespace is not reusable."""
     from llm_d_lens.deploy.namespace_pool import is_pool_namespace, release_after_cleanup
 
@@ -113,12 +121,24 @@ async def _release_pool_namespace(execution: DeploymentExecution, *, cleaned_up:
     if not cluster_id or not is_pool_namespace(execution.namespace):
         return None
     try:
+        extra_kwargs: dict[str, Any] = {}
+        release_sig = inspect.signature(release_after_cleanup)
+        if "manifest" in release_sig.parameters or any(
+            param.kind == inspect.Parameter.VAR_KEYWORD for param in release_sig.parameters.values()
+        ):
+            extra_kwargs = {
+                "manifest": manifest,
+                "helm_releases": helm_releases,
+                "cleanup_diagnostics": cleanup_diagnostics,
+                "skip_cluster_rbac": skip_cluster_rbac,
+            }
         return await release_after_cleanup(
             cluster_id,
             str(execution.namespace),
             cleaned_up=cleaned_up,
             draft_id=(execution.provenance or {}).get("namespace_claim_id") or execution.request_id,
             exclude_execution_id=execution.execution_id,
+            **extra_kwargs,
         )
     except Exception as error:  # the deployment delete must not fail on pool bookkeeping
         logger.warning("Releasing deployment namespace %s failed: %s", execution.namespace, error)
@@ -1102,7 +1122,49 @@ class GuideAdapterDeploymentService:
                         _execution_storage_volume_id(execution),
                     ),
                 }
-        pool_warning = await _release_pool_namespace(execution, cleaned_up=bool(cleanup.get("cleaned_up", False)))
+        router_manifest = provider_execution.get("router_rendered_manifest")
+        router_release = provider_execution.get("router_release_name")
+        helm_releases = [router_release] if isinstance(router_release, str) and router_release else []
+        manifest_text = router_manifest if isinstance(router_manifest, str) else None
+        rbac_already_cleaned = False
+        if cleanup.get("cleaned_up", False) and cluster_id and execution.namespace:
+            # Deleting the deployment namespace does not delete the cluster-scoped
+            # Router EPP RBAC. Remove only objects this deployment provably owns
+            # while this deployment still holds its namespace Lease.
+            from llm_d_lens.deploy.orphans import cleanup_namespace_cluster_rbac  # noqa: PLC0415
+            from llm_d_lens.infrastructure.kubernetes import scoped_runner  # noqa: PLC0415
+
+            try:
+                cleanup = {
+                    **cleanup,
+                    "cluster_rbac": await cleanup_namespace_cluster_rbac(
+                        scoped_runner(cluster_id),
+                        execution.namespace,
+                        manifest=manifest_text,
+                        helm_releases=helm_releases,
+                    ),
+                }
+            except Exception as error:  # noqa: BLE001 - cluster RBAC cleanup must not block record deletion
+                logger.debug("Could not clean deployment cluster RBAC for %s", execution.execution_id, exc_info=True)
+                cleanup = {**cleanup, "cluster_rbac": {"deleted": [], "reason": str(error)}}
+            rbac_already_cleaned = True
+        release_diagnostics: dict[str, Any] = {}
+        release_sig = inspect.signature(_release_pool_namespace)
+        if "manifest" in release_sig.parameters or any(
+            param.kind == inspect.Parameter.VAR_KEYWORD for param in release_sig.parameters.values()
+        ):
+            pool_warning = await _release_pool_namespace(
+                execution,
+                cleaned_up=bool(cleanup.get("cleaned_up", False)),
+                manifest=manifest_text,
+                helm_releases=helm_releases,
+                cleanup_diagnostics=release_diagnostics,
+                skip_cluster_rbac=rbac_already_cleaned,
+            )
+        else:
+            pool_warning = await _release_pool_namespace(execution, cleaned_up=bool(cleanup.get("cleaned_up", False)))
+        if "cluster_rbac" in release_diagnostics:
+            cleanup = {**cleanup, "cluster_rbac": release_diagnostics["cluster_rbac"]}
         if pool_warning:
             cleanup = {**cleanup, "namespace_pool_warning": pool_warning}
         elif pool_namespace and cluster_id and not cleanup.get("cleaned_up", False):
@@ -1118,28 +1180,6 @@ class GuideAdapterDeploymentService:
                     "namespace_kept": True,
                     "namespace_pool_released": True,
                 }
-        router_manifest = provider_execution.get("router_rendered_manifest")
-        router_release = provider_execution.get("router_release_name")
-        helm_releases = [router_release] if isinstance(router_release, str) and router_release else []
-        if cleanup.get("cleaned_up", False) and cluster_id and execution.namespace:
-            # Deleting the deployment namespace does not delete the cluster-scoped
-            # Router EPP RBAC. Remove only objects this deployment provably owns.
-            from llm_d_lens.deploy.orphans import cleanup_namespace_cluster_rbac  # noqa: PLC0415
-            from llm_d_lens.infrastructure.kubernetes import scoped_runner  # noqa: PLC0415
-
-            try:
-                cleanup = {
-                    **cleanup,
-                    "cluster_rbac": await cleanup_namespace_cluster_rbac(
-                        scoped_runner(cluster_id),
-                        execution.namespace,
-                        manifest=router_manifest if isinstance(router_manifest, str) else None,
-                        helm_releases=helm_releases,
-                    ),
-                }
-            except Exception as error:  # noqa: BLE001 - cluster RBAC cleanup must not block record deletion
-                logger.debug("Could not clean deployment cluster RBAC for %s", execution.execution_id, exc_info=True)
-                cleanup = {**cleanup, "cluster_rbac": {"deleted": [], "reason": str(error)}}
         if not cleanup.get("cleaned_up", False):
             from llm_d_lens.cluster.service import _is_forbidden_output, _is_unauthorized_output
             from llm_d_lens.deploy.capabilities import DeploymentClusterAuthError, redact_kubectl_error

@@ -2755,3 +2755,107 @@ async def test_clean_keeps_pool_satellite_pv_but_removes_non_pool_satellite_pv(
     await service.clean(execution)
 
     assert bool(deleted) is expect_satellite_delete
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("adapter_cleaned_up", [True, False])
+async def test_clean_runs_cluster_rbac_cleanup_before_lease_release(monkeypatch, adapter_cleaned_up):
+    from llm_d_lens.deploy import executions as execution_module
+    from llm_d_lens.deploy import namespace_pool, orphans
+    from llm_d_lens.deploy import service as deploy_service
+
+    events: list[tuple[str, dict]] = []
+    lease_held = True
+    manifest_yaml = (
+        "kind: ClusterRoleBinding\nmetadata:\n  name: router-epp-rb\n"
+        "subjects:\n  - kind: ServiceAccount\n    name: epp\n    namespace: lens-deploy-68\n"
+    )
+
+    async def _fake_rbac(runner, namespace, *, manifest=None, helm_releases=()):
+        events.append(
+            (
+                "cluster_rbac",
+                {
+                    "lease_held": lease_held,
+                    "namespace": namespace,
+                    "manifest": manifest,
+                    "helm_releases": list(helm_releases),
+                },
+            )
+        )
+        return {"deleted": [{"kind": "clusterrolebinding", "name": "router-epp-rb"}]}
+
+    async def _fake_clean_resources(_runner, _ns, *, lens_only=False):
+        return {"cleaned_up": True, "deleted": []}
+
+    async def _fake_guard(_runner, _cid, _ns, _draft_id, *, locked_only=False):
+        return SimpleNamespace(acquire_time=None, holder="inst/cluster-1/req"), True, None
+
+    async def _fake_release_guard(_runner, _cid, _ns, _draft_id, _lease):
+        nonlocal lease_held
+        lease_held = False
+        events.append(("release_guard_lease", {}))
+        return True, False
+
+    async def _fake_blockers(_runner, _ns, **_kw):
+        return []
+
+    class _FakeDao:
+        def get(self, _cid, _ns):
+            return None
+
+        def save(self, entry):
+            return entry
+
+    async def _stop(_execution):
+        return None
+
+    monkeypatch.setattr(orphans, "cleanup_namespace_cluster_rbac", _fake_rbac)
+    monkeypatch.setattr(namespace_pool, "clean_namespace_resources", _fake_clean_resources)
+    monkeypatch.setattr(namespace_pool, "_guard_claim_for_cleanup", _fake_guard)
+    monkeypatch.setattr(namespace_pool, "_release_guard_lease", _fake_release_guard)
+    monkeypatch.setattr(namespace_pool, "_checked_blockers", _fake_blockers)
+    monkeypatch.setattr(namespace_pool, "_dao", lambda: _FakeDao())
+    monkeypatch.setattr(namespace_pool, "model_service_reference", lambda _c, _n: None)
+    monkeypatch.setattr(namespace_pool, "deployment_reference", lambda _c, _n, **_kw: None)
+    monkeypatch.setattr(namespace_pool, "pool_managed", lambda _c: True)
+    monkeypatch.setattr(namespace_pool, "_runner_for", lambda _c, runner=None: SimpleNamespace())
+    monkeypatch.setattr(deploy_service, "scoped_runner", lambda _c: SimpleNamespace(), raising=False)
+    monkeypatch.setattr(
+        "llm_d_lens.infrastructure.kubernetes.scoped_runner",
+        lambda _c: SimpleNamespace(),
+    )
+    monkeypatch.setattr(execution_module, "_stop_execution_port_forward", _stop)
+
+    service = deploy_service.GuideAdapterDeploymentService(None, None)
+    service._store = lambda execution: execution  # type: ignore[method-assign]
+    service._archive_snapshot = lambda *_a, **_kw: None  # type: ignore[method-assign]
+
+    class _Adapter:
+        async def diagnostics(self, _provider_execution):
+            return {}
+
+        async def cleanup(self, _provider_execution, _artifact, *, force):
+            if adapter_cleaned_up:
+                return {"cleaned_up": True}
+            return {"cleaned_up": False, "error": 'namespaces "lens-deploy-68" is forbidden'}
+
+    execution = _execution("execution-rbac-order", DeploymentStatus.READY, "lens-deploy-68")
+    service._provider_executions[execution.execution_id] = (
+        _Adapter(),
+        SimpleNamespace(),
+        {"router_rendered_manifest": manifest_yaml, "router_release_name": "router-rel"},
+    )
+
+    cleaned = await service.clean(execution)
+
+    rbac_events = [item for item in events if item[0] == "cluster_rbac"]
+    assert len(rbac_events) == 1
+    assert rbac_events[0][1]["lease_held"] is True
+    assert rbac_events[0][1]["manifest"] == manifest_yaml
+    assert rbac_events[0][1]["helm_releases"] == ["router-rel"]
+    assert events.index(rbac_events[0]) < events.index(("release_guard_lease", {}))
+    assert cleaned.status == DeploymentStatus.CLEANED
+    assert cleaned.diagnostics.value["cleanup"]["cluster_rbac"] == {
+        "deleted": [{"kind": "clusterrolebinding", "name": "router-epp-rb"}]
+    }

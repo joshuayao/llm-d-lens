@@ -41,6 +41,7 @@ from collections.abc import Iterable, Mapping, Sequence
 from datetime import UTC, datetime, timedelta
 from typing import Any
 from uuid import uuid4
+from weakref import WeakValueDictionary
 
 from llm_d_lens.deploy.contracts import DeploymentPoolNamespace, PoolNamespaceState
 from llm_d_lens.infrastructure import yaml_dumps
@@ -79,7 +80,7 @@ _IGNORED_TYPES = frozenset(
 #: Deleted last: their controllers are removed first so nothing recreates them.
 _DELETE_LAST_KINDS = frozenset({"job.batch", "replicaset.apps", "pod", "persistentvolumeclaim"})
 
-_cluster_locks: dict[str, asyncio.Lock] = {}
+_cluster_locks: WeakValueDictionary[str, asyncio.Lock] = WeakValueDictionary()
 _instance_id: str | None = None
 
 
@@ -212,7 +213,8 @@ def claim_holder_prefix(cluster_id: str) -> str:
 def _cluster_lock(cluster_id: str) -> asyncio.Lock:
     lock = _cluster_locks.get(cluster_id)
     if lock is None:
-        lock = _cluster_locks[cluster_id] = asyncio.Lock()
+        lock = asyncio.Lock()
+        _cluster_locks[cluster_id] = lock
     return lock
 
 
@@ -1242,19 +1244,13 @@ async def _create_pool_namespace(
             )
 
 
-async def ensure_pool(
+async def _ensure_pool_locked(
     cluster_id: str,
     *,
     minimum_total: int = INITIAL_POOL_SIZE,
-    runner: Any = None,
+    active: Any,
     include_script: bool = True,
 ) -> dict[str, Any]:
-    """Make the pool cover ``minimum_total`` numbers, creating what the kubeconfig may create.
-
-    Namespaces Lens cannot create or authorize are left ``pending_authorization``
-    and listed in the returned Orchestration administrator script.
-    """
-    active = _runner_for(cluster_id, runner)
     entries = _dao().list(cluster_id)
     numbers = _target_numbers(entries, minimum_total)
     namespaces = [pool_namespace_name(number) for number in numbers]
@@ -1273,17 +1269,42 @@ async def ensure_pool(
     return await pool_status(cluster_id, runner=active, include_script=include_script)
 
 
+async def ensure_pool(
+    cluster_id: str,
+    *,
+    minimum_total: int = INITIAL_POOL_SIZE,
+    runner: Any = None,
+    include_script: bool = True,
+) -> dict[str, Any]:
+    """Make the pool cover ``minimum_total`` numbers, creating what the kubeconfig may create.
+
+    Namespaces Lens cannot create or authorize are left ``pending_authorization``
+    and listed in the returned Orchestration administrator script.
+    """
+    active = _runner_for(cluster_id, runner)
+    async with _cluster_lock(cluster_id):
+        return await _ensure_pool_locked(
+            cluster_id, minimum_total=minimum_total, active=active, include_script=include_script
+        )
+
+
 def _expansion_total(entries: Sequence[DeploymentPoolNamespace]) -> int:
     highest = max((entry.number for entry in entries), default=0)
     return max(highest, INITIAL_POOL_SIZE) + EXPANSION_BATCH_SIZE
 
 
+async def _expand_pool_locked(cluster_id: str, *, active: Any, include_script: bool = True) -> dict[str, Any]:
+    entries = _dao().list(cluster_id)
+    return await _ensure_pool_locked(
+        cluster_id, minimum_total=_expansion_total(entries), active=active, include_script=include_script
+    )
+
+
 async def expand_pool(cluster_id: str, *, runner: Any = None, include_script: bool = True) -> dict[str, Any]:
     """Add the next ten pool numbers (skipping existing non-empty namespaces)."""
-    entries = _dao().list(cluster_id)
-    return await ensure_pool(
-        cluster_id, minimum_total=_expansion_total(entries), runner=runner, include_script=include_script
-    )
+    active = _runner_for(cluster_id, runner)
+    async with _cluster_lock(cluster_id):
+        return await _expand_pool_locked(cluster_id, active=active, include_script=include_script)
 
 
 def _summary(cluster_id: str, entries: Sequence[DeploymentPoolNamespace]) -> dict[str, Any]:
@@ -1945,9 +1966,11 @@ async def acquire(
     skipped = set(exclude)
     async with _cluster_lock(cluster_id):
         if not _dao().list(cluster_id):
-            await ensure_pool(cluster_id, runner=active, include_script=False)
+            await _ensure_pool_locked(cluster_id, active=active, include_script=False)
         types, discovery_error = await discover_namespaced_types(active)
         for attempt in range(3):
+            if attempt > 0 and (discovery_error or not types):
+                types, discovery_error = await discover_namespaced_types(active)
             candidates = [
                 entry
                 for entry in _dao().list(cluster_id)
@@ -1978,7 +2001,7 @@ async def acquire(
                 caps = await _cluster_capabilities(active)
                 if not caps["createNamespaces"]:
                     break
-                await expand_pool(cluster_id, runner=active, include_script=False)
+                await _expand_pool_locked(cluster_id, active=active, include_script=False)
         raise await _exhausted_error(cluster_id, active)
 
 
@@ -2023,7 +2046,7 @@ async def ensure_capacity(cluster_id: str, count: int = 1, *, runner: Any = None
     active = _runner_for(cluster_id, runner)
     async with _cluster_lock(cluster_id):
         if not _dao().list(cluster_id):
-            await ensure_pool(cluster_id, runner=active, include_script=False)
+            await _ensure_pool_locked(cluster_id, active=active, include_script=False)
         if _available_count(cluster_id) >= count:
             return
         await _refresh_pool_locked(cluster_id, active)
@@ -2033,7 +2056,7 @@ async def ensure_capacity(cluster_id: str, count: int = 1, *, runner: Any = None
         for _ in range(max(1, -(-count // EXPANSION_BATCH_SIZE))):
             if not caps["createNamespaces"] or _available_count(cluster_id) >= count:
                 break
-            await expand_pool(cluster_id, runner=active, include_script=False)
+            await _expand_pool_locked(cluster_id, active=active, include_script=False)
         if _available_count(cluster_id) >= count:
             return
         raise await _exhausted_error(cluster_id, active)
@@ -2078,6 +2101,24 @@ async def claim(cluster_id: str, *, owner_user_id: str | None, runner: Any = Non
     )
 
 
+async def _sync_renewed_occupied(
+    cluster_id: str, entry: DeploymentPoolNamespace, draft_id: str
+) -> DeploymentPoolNamespace:
+    async with _cluster_lock(cluster_id):
+        latest = _dao().get(cluster_id, entry.namespace) or entry
+        if latest.holder_draft_id in (None, draft_id):
+            return _dao().save(
+                latest.model_copy(
+                    update={
+                        "state": PoolNamespaceState.OCCUPIED,
+                        "holder_draft_id": draft_id,
+                        "owner_user_id": latest.owner_user_id or entry.owner_user_id,
+                    }
+                )
+            )
+        return latest
+
+
 async def renew(cluster_id: str, draft_id: str, *, owner_user_id: str | None, runner: Any = None) -> dict[str, Any]:
     """Heartbeat: extend the claim, re-lock it, or move it to another namespace when it was lost."""
     active = _runner_for(cluster_id, runner)
@@ -2089,7 +2130,7 @@ async def renew(cluster_id: str, draft_id: str, *, owner_user_id: str | None, ru
         if lease is not None and lease.holder == holder:
             if lease.occupied or await _update_lease(active, entry.namespace, lease):
                 if lease.occupied and entry.state != PoolNamespaceState.OCCUPIED:
-                    entry = _dao().save(entry.model_copy(update={"state": PoolNamespaceState.OCCUPIED}))
+                    entry = await _sync_renewed_occupied(cluster_id, entry, draft_id)
                 return _claim_payload(entry, await read_lease(active, entry.namespace), reallocated=False)
             # Our own occupy or a concurrent renew won the resourceVersion race. As long as the
             # holder is still this draft the claim is ours: extend it or report it, never clear
@@ -2097,26 +2138,34 @@ async def renew(cluster_id: str, draft_id: str, *, owner_user_id: str | None, ru
             lease = await read_lease(active, entry.namespace)
             if lease is not None and lease.holder == holder:
                 if lease.occupied and entry.state != PoolNamespaceState.OCCUPIED:
-                    entry = _dao().save(entry.model_copy(update={"state": PoolNamespaceState.OCCUPIED}))
+                    entry = await _sync_renewed_occupied(cluster_id, entry, draft_id)
                 return _claim_payload(entry, lease, reallocated=False)
         if lease is None or (not lease.occupied and lease.expired()):
             # The Lease disappeared (re-read after a conflict included) or expired: relock this namespace.
-            relocked = await _lock_candidate(
-                active,
-                cluster_id,
-                entry,
-                draft_id=draft_id,
-                owner_user_id=owner_user_id,
-                state=CLAIM_LOCKED,
-                types=None,
-            )
+            async with _cluster_lock(cluster_id):
+                latest = _dao().get(cluster_id, entry.namespace) or entry
+                if latest.holder_draft_id not in (None, draft_id):
+                    relocked = None
+                else:
+                    relocked = await _lock_candidate(
+                        active,
+                        cluster_id,
+                        latest,
+                        draft_id=draft_id,
+                        owner_user_id=owner_user_id,
+                        state=CLAIM_LOCKED,
+                        types=None,
+                    )
             if relocked is not None:
                 return _claim_payload(
                     relocked, await read_lease(active, relocked.namespace), reallocated=False, relocked=True
                 )
     except _ForbiddenError as error:
         raise NamespacePoolError(f"Could not establish ownership of the claim in {entry.namespace}") from error
-    _dao().save(entry.model_copy(update={"holder_draft_id": None, "owner_user_id": None}))
+    async with _cluster_lock(cluster_id):
+        latest = _dao().get(cluster_id, entry.namespace)
+        if latest is not None and latest.holder_draft_id == draft_id:
+            _dao().save(latest.model_copy(update={"holder_draft_id": None, "owner_user_id": None}))
     moved = await acquire(
         cluster_id, draft_id=draft_id, owner_user_id=owner_user_id, runner=active, exclude=[entry.namespace]
     )
@@ -2221,7 +2270,8 @@ async def release_claim(
             payload = {"released": True, "claimId": draft_id, "namespace": entry.namespace, "available": True}
     finally:
         released, taken_over = await _release_guard_lease(active, cluster_id, entry.namespace, draft_id, lease)
-    if taken_over:
+
+    def _taken_over_result() -> dict[str, Any]:
         return {
             "released": False,
             "claimId": draft_id,
@@ -2230,6 +2280,9 @@ async def release_claim(
                 "Another deployment acquired the namespace before cleanup finished; its state was left untouched."
             ),
         }
+
+    if taken_over:
+        return _taken_over_result()
     if not released:
         return {
             "released": False,
@@ -2237,7 +2290,11 @@ async def release_claim(
             "namespace": entry.namespace,
             "detail": "The namespace was cleaned but its claim Lease could not be deleted.",
         }
-    _dao().save(entry.model_copy(update=update))
+    async with _cluster_lock(cluster_id):
+        latest = _dao().get(cluster_id, entry.namespace)
+        if latest is not None and latest.holder_draft_id not in (None, draft_id):
+            return _taken_over_result()
+        _dao().save((latest or entry).model_copy(update=update))
     return payload
 
 
@@ -2271,30 +2328,31 @@ async def occupy(cluster_id: str, namespace: str, *, draft_id: str, runner: Any 
     if runner is None and not pool_managed(cluster_id):
         return
     active = _runner_for(cluster_id, runner)
-    entry = _dao().get(cluster_id, namespace)
     draft = draft_id
-    try:
-        lease = await read_lease(active, namespace)
-        holder = holder_identity(cluster_id, draft)
-        if lease is not None and lease.holder == holder:
-            if lease.occupied or await _update_lease(active, namespace, lease, state=CLAIM_OCCUPIED):
-                _save_occupied(cluster_id, namespace, draft, entry)
-                return
-        elif lease is None or (not lease.occupied and lease.expired()):
-            base = entry or _entry(cluster_id, namespace, PoolNamespaceState.AVAILABLE)
-            relocked = await _lock_candidate(
-                active,
-                cluster_id,
-                base,
-                draft_id=draft,
-                owner_user_id=base.owner_user_id,
-                state=CLAIM_OCCUPIED,
-                types=None,
-            )
-            if relocked is not None:
-                return
-    except _ForbiddenError as error:
-        raise NamespaceClaimLostError(f"The kubeconfig cannot manage the claim Lease in {namespace}.") from error
+    async with _cluster_lock(cluster_id):
+        entry = _dao().get(cluster_id, namespace)
+        try:
+            lease = await read_lease(active, namespace)
+            holder = holder_identity(cluster_id, draft)
+            if lease is not None and lease.holder == holder:
+                if lease.occupied or await _update_lease(active, namespace, lease, state=CLAIM_OCCUPIED):
+                    _save_occupied(cluster_id, namespace, draft, entry)
+                    return
+            elif lease is None or (not lease.occupied and lease.expired()):
+                base = entry or _entry(cluster_id, namespace, PoolNamespaceState.AVAILABLE)
+                relocked = await _lock_candidate(
+                    active,
+                    cluster_id,
+                    base,
+                    draft_id=draft,
+                    owner_user_id=base.owner_user_id,
+                    state=CLAIM_OCCUPIED,
+                    types=None,
+                )
+                if relocked is not None:
+                    return
+        except _ForbiddenError as error:
+            raise NamespaceClaimLostError(f"The kubeconfig cannot manage the claim Lease in {namespace}.") from error
     raise NamespaceClaimLostError(
         f"The lock on namespace {namespace} expired and was taken by another deployment. "
         "Prepare the deployment again to allocate another namespace."
@@ -2344,6 +2402,10 @@ async def release_after_cleanup(
     draft_id: str | None = None,
     exclude_execution_id: str | None = None,
     runner: Any = None,
+    manifest: str | None = None,
+    helm_releases: Sequence[str] = (),
+    cleanup_diagnostics: dict[str, Any] | None = None,
+    skip_cluster_rbac: bool = False,
 ) -> str | None:
     """Clean while holding this Lens's Lease, then delete it and re-check the namespace.
 
@@ -2361,11 +2423,27 @@ async def release_after_cleanup(
     if not held:
         # Someone else holds the namespace now (or the Lease could not be held): cache what the cluster says.
         logger.warning("The claim Lease in %s is held by another holder or could not be held: %s", namespace, reason)
-        observed = _dao().save(await _observe_accessible(cluster_id, namespace, active, types=None, old=None))
+        async with _cluster_lock(cluster_id):
+            latest = _dao().get(cluster_id, namespace)
+            if latest is not None and latest.holder_draft_id not in (None, guard_draft):
+                return (
+                    f"Namespace {namespace} was acquired by another deployment before cleanup finished; "
+                    "its state was left untouched."
+                )
+            observed_entry = await _observe_accessible(cluster_id, namespace, active, types=None, old=latest or entry)
+            latest_after = _dao().get(cluster_id, namespace)
+            if latest_after is not None and latest_after.holder_draft_id not in (None, guard_draft):
+                return (
+                    f"Namespace {namespace} was acquired by another deployment before cleanup finished; "
+                    "its state was left untouched."
+                )
+            observed = _dao().save(observed_entry)
         if observed.state == PoolNamespaceState.AVAILABLE:
             return None
         return f"Namespace {namespace} was not returned to the pool: {observed.detail or observed.state.value}."
     claimed_at = lease.acquire_time if lease is not None else None
+    lease_draft = _draft_from_holder(cluster_id, lease.holder) if lease is not None else None
+    active_draft = guard_draft or lease_draft or None
     # Release means the namespace is no longer owned by a deployment. Remove
     # Lens-labelled storage leftovers first (safe even after a partial cleanup),
     # then run the full non-baseline cleanup when the caller could not.
@@ -2387,7 +2465,11 @@ async def release_after_cleanup(
             except Exception as error:  # noqa: BLE001 - re-check below reports the blockers
                 logger.warning("Could not clean deployment leftovers in %s: %s", namespace, error)
                 cleanup_error = str(error)
-        if cleaned_up:
+        if cleanup_diagnostics is not None:
+            cleanup_diagnostics["cleaned_up"] = cleaned_up
+            if cleanup_error is not None:
+                cleanup_diagnostics["cleanup_error"] = cleanup_error
+        if cleaned_up and not skip_cluster_rbac:
             # Deleting namespace contents and releasing the Lease does not remove
             # cluster-scoped Router/EPP RBAC. Delete only bindings whose subjects
             # live in this namespace; the pool's EPP auth-delegator is kept for
@@ -2397,7 +2479,14 @@ async def release_after_cleanup(
             try:
                 from llm_d_lens.deploy.orphans import cleanup_namespace_cluster_rbac  # noqa: PLC0415
 
-                cluster_rbac = await cleanup_namespace_cluster_rbac(active, namespace)
+                cluster_rbac = await cleanup_namespace_cluster_rbac(
+                    active,
+                    namespace,
+                    manifest=manifest,
+                    helm_releases=helm_releases,
+                )
+                if cleanup_diagnostics is not None:
+                    cleanup_diagnostics["cluster_rbac"] = cluster_rbac
                 if cluster_rbac.get("errors"):
                     logger.warning(
                         "Could not clean cluster-scoped RBAC for %s: %s",
@@ -2406,6 +2495,8 @@ async def release_after_cleanup(
                     )
             except Exception as error:  # noqa: BLE001 - the re-check below reports blockers
                 logger.warning("Could not clean cluster-scoped RBAC for %s: %s", namespace, error)
+                if cleanup_diagnostics is not None:
+                    cleanup_diagnostics["cluster_rbac"] = {"deleted": [], "reason": str(error)}
         failure_state = PoolNamespaceState.UNAVAILABLE
         inventory_error = None
         try:
@@ -2459,7 +2550,25 @@ async def release_after_cleanup(
         )
     if not released:
         return f"Namespace {namespace} was cleaned but its claim Lease could not be deleted."
-    _dao().save(base.model_copy(update=update))
+    async with _cluster_lock(cluster_id):
+        latest = _dao().get(cluster_id, namespace)
+        foreign_takeover = (
+            latest is not None
+            and latest.holder_draft_id is None
+            and latest.state in {PoolNamespaceState.LOCKED, PoolNamespaceState.OCCUPIED}
+            and (
+                active_draft is not None
+                or entry is None
+                or entry.holder_draft_id is not None
+                or entry.state not in {PoolNamespaceState.LOCKED, PoolNamespaceState.OCCUPIED}
+            )
+        )
+        if latest is not None and (latest.holder_draft_id not in (None, active_draft) or foreign_takeover):
+            return (
+                f"Namespace {namespace} was acquired by another deployment before cleanup finished; "
+                "its state was left untouched."
+            )
+        _dao().save((latest or base).model_copy(update=update))
     return warning
 
 

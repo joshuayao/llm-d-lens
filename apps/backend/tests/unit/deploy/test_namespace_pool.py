@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
+import gc
 import json
 import os
 import subprocess
@@ -1900,3 +1902,422 @@ async def test_prepare_rollback_releases_an_owned_claim_through_the_real_pool(mo
     assert entry is not None and entry.state == PoolNamespaceState.AVAILABLE
     assert entry.holder_draft_id is None
     assert await pool.read_lease(cluster, namespace) is None
+
+
+@pytest.mark.asyncio
+async def test_concurrent_expand_pool_serializes_and_adds_two_batches(monkeypatch):
+    cluster = FakeCluster(admin=True)
+    await pool.ensure_pool(CLUSTER, runner=cluster)
+    assert len(pool._dao().list(CLUSTER)) == pool.INITIAL_POOL_SIZE
+
+    first_started = asyncio.Event()
+    allow_first = asyncio.Event()
+    calls = 0
+    original_caps = pool._cluster_capabilities
+
+    async def _gated_caps(runner):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            first_started.set()
+            await allow_first.wait()
+        return await original_caps(runner)
+
+    monkeypatch.setattr(pool, "_cluster_capabilities", _gated_caps)
+
+    first = asyncio.create_task(pool.expand_pool(CLUSTER, runner=cluster))
+    await first_started.wait()
+    # DB still has only the initial 20 entries when the second expand_pool is spawned.
+    assert len(pool._dao().list(CLUSTER)) == pool.INITIAL_POOL_SIZE
+    second = asyncio.create_task(pool.expand_pool(CLUSTER, runner=cluster))
+    await asyncio.sleep(0)
+    await asyncio.sleep(0)
+    # The second expand_pool must wait on the cluster lock rather than reading highest=20 concurrently.
+    assert calls == 1
+
+    allow_first.set()
+    status_first, status_second = await asyncio.gather(first, second)
+
+    expected_total = pool.INITIAL_POOL_SIZE + 2 * pool.EXPANSION_BATCH_SIZE
+    assert len(pool._dao().list(CLUSTER)) == expected_total
+    assert status_second["total"] == expected_total
+    assert {status_first["total"], status_second["total"]} == {
+        pool.INITIAL_POOL_SIZE + pool.EXPANSION_BATCH_SIZE,
+        expected_total,
+    }
+    assert pool.pool_namespace_name(expected_total) in cluster.namespaces
+
+
+@pytest.mark.asyncio
+async def test_concurrent_ensure_and_expand_with_acquire_and_occupy_preserves_owner_and_occupied(monkeypatch):
+    from llm_d_lens.deploy.contracts import PoolNamespaceState
+
+    cluster = FakeCluster(admin=True)
+    await pool.ensure_pool(CLUSTER, runner=cluster)
+
+    # 1. ensure_pool paused inside _observe blocks acquire until ensure_pool releases the cluster lock.
+    observe_paused = asyncio.Event()
+    allow_observe = asyncio.Event()
+    original_observe = pool._observe
+    observe_calls = 0
+    lock_candidate_calls = 0
+    original_lock_candidate = pool._lock_candidate
+
+    async def _gated_observe(cluster_id, namespaces, runner, *, capabilities=None):
+        nonlocal observe_calls
+        observe_calls += 1
+        if observe_calls == 1:
+            observe_paused.set()
+            await allow_observe.wait()
+        return await original_observe(cluster_id, namespaces, runner, capabilities=capabilities)
+
+    async def _tracked_lock_candidate(*args, **kwargs):
+        nonlocal lock_candidate_calls
+        lock_candidate_calls += 1
+        return await original_lock_candidate(*args, **kwargs)
+
+    monkeypatch.setattr(pool, "_observe", _gated_observe)
+    monkeypatch.setattr(pool, "_lock_candidate", _tracked_lock_candidate)
+
+    ensure_task = asyncio.create_task(pool.ensure_pool(CLUSTER, runner=cluster))
+    await observe_paused.wait()
+    acquire_task = asyncio.create_task(pool.acquire(CLUSTER, draft_id="draft-1", owner_user_id="alice", runner=cluster))
+    await asyncio.sleep(0)
+    await asyncio.sleep(0)
+    assert not acquire_task.done()
+    assert lock_candidate_calls == 0
+    allow_observe.set()
+    await ensure_task
+    claimed = await acquire_task
+    assert claimed.owner_user_id == "alice"
+
+    # 2a. occupy paused BEFORE _update_lease (Lease still LOCKED) blocks expand_pool's _observe on the lock.
+    update_paused = asyncio.Event()
+    allow_update = asyncio.Event()
+    original_update_lease = pool._update_lease
+    observe_calls_before_occupy = observe_calls
+
+    async def _gated_update_lease(runner, namespace, lease, *, state=None):
+        if state == pool.CLAIM_OCCUPIED:
+            update_paused.set()
+            await allow_update.wait()
+        return await original_update_lease(runner, namespace, lease, state=state)
+
+    monkeypatch.setattr(pool, "_update_lease", _gated_update_lease)
+
+    occupy_task = asyncio.create_task(pool.occupy(CLUSTER, claimed.namespace, draft_id="draft-1", runner=cluster))
+    await update_paused.wait()
+    expand_task = asyncio.create_task(pool.expand_pool(CLUSTER, runner=cluster))
+    await asyncio.sleep(0)
+    await asyncio.sleep(0)
+    assert observe_calls == observe_calls_before_occupy
+    allow_update.set()
+
+    await asyncio.gather(occupy_task, expand_task)
+
+    entry = pool._dao().get(CLUSTER, claimed.namespace)
+    assert entry is not None
+    assert entry.state == PoolNamespaceState.OCCUPIED
+    assert entry.holder_draft_id == "draft-1"
+    assert entry.owner_user_id == "alice"
+
+    # 2b. Reverse order: expand_pool paused AFTER _observe_accessible read a LOCKED Lease (before dao.save)
+    # blocks occupy until _observe finishes, so stale LOCKED never overwrites OCCUPIED.
+    claimed_2 = await pool.acquire(CLUSTER, draft_id="draft-2", owner_user_id="alice", runner=cluster)
+    monkeypatch.setattr(pool, "_update_lease", original_update_lease)
+
+    stale_snapshot_paused = asyncio.Event()
+    allow_stale_snapshot = asyncio.Event()
+    original_observe_accessible = pool._observe_accessible
+    occupy_update_calls = 0
+
+    async def _gated_observe_accessible(cluster_id, namespace, runner, *, types, discovery_error=None, old):
+        observed_entry = await original_observe_accessible(
+            cluster_id, namespace, runner, types=types, discovery_error=discovery_error, old=old
+        )
+        if namespace == claimed_2.namespace and observed_entry.state == PoolNamespaceState.LOCKED:
+            stale_snapshot_paused.set()
+            await allow_stale_snapshot.wait()
+        return observed_entry
+
+    async def _tracked_update_lease(runner, namespace, lease, *, state=None):
+        nonlocal occupy_update_calls
+        if state == pool.CLAIM_OCCUPIED:
+            occupy_update_calls += 1
+        return await original_update_lease(runner, namespace, lease, state=state)
+
+    monkeypatch.setattr(pool, "_observe_accessible", _gated_observe_accessible)
+    monkeypatch.setattr(pool, "_update_lease", _tracked_update_lease)
+
+    expand_task_2 = asyncio.create_task(pool.expand_pool(CLUSTER, runner=cluster))
+    await stale_snapshot_paused.wait()
+    occupy_task_2 = asyncio.create_task(pool.occupy(CLUSTER, claimed_2.namespace, draft_id="draft-2", runner=cluster))
+    await asyncio.sleep(0)
+    await asyncio.sleep(0)
+    assert occupy_update_calls == 0
+    allow_stale_snapshot.set()
+
+    await asyncio.gather(expand_task_2, occupy_task_2)
+
+    entry_2 = pool._dao().get(CLUSTER, claimed_2.namespace)
+    assert entry_2 is not None
+    assert entry_2.state == PoolNamespaceState.OCCUPIED
+    assert entry_2.holder_draft_id == "draft-2"
+    assert entry_2.owner_user_id == "alice"
+
+
+@pytest.mark.asyncio
+async def test_release_claim_does_not_hold_lock_during_cleanup_and_respects_takeover(monkeypatch):
+    from llm_d_lens.auth.records import UserRecord
+    from llm_d_lens.db.dao.user import UserDao
+    from llm_d_lens.deploy.contracts import PoolNamespaceState
+
+    UserDao().create(UserRecord(id="bob", username="bob"))
+    UserDao().create(UserRecord(id="carol", username="carol"))
+
+    cluster = FakeCluster(admin=True)
+    await pool.ensure_pool(CLUSTER, runner=cluster)
+    first = await pool.acquire(CLUSTER, draft_id="draft-1", owner_user_id="alice", runner=cluster)
+
+    cleanup_started = asyncio.Event()
+    allow_cleanup = asyncio.Event()
+
+    async def _slow_clean(_runner, _ns, *, lens_only=False):
+        cleanup_started.set()
+        await allow_cleanup.wait()
+        return {"cleaned_up": True, "deleted": []}
+
+    monkeypatch.setattr(pool, "clean_namespace_resources", _slow_clean)
+
+    original_release_guard = pool._release_guard_lease
+
+    async def _release_guard_then_takeover(runner, cluster_id, namespace, draft_id, lease):
+        released, taken_over = await original_release_guard(runner, cluster_id, namespace, draft_id, lease)
+        await pool.acquire(cluster_id, draft_id="draft-3", owner_user_id="carol", runner=runner)
+        return released, taken_over
+
+    monkeypatch.setattr(pool, "_release_guard_lease", _release_guard_then_takeover)
+
+    release_task = asyncio.create_task(pool.release_claim(CLUSTER, "draft-1", owner_user_id="alice", runner=cluster))
+    await cleanup_started.wait()
+
+    second = await asyncio.wait_for(
+        pool.acquire(CLUSTER, draft_id="draft-2", owner_user_id="bob", runner=cluster),
+        timeout=1.0,
+    )
+    assert second.namespace != first.namespace
+    assert second.holder_draft_id == "draft-2"
+
+    allow_cleanup.set()
+    result = await release_task
+
+    assert result == {
+        "released": False,
+        "claimId": "draft-1",
+        "namespace": first.namespace,
+        "detail": ("Another deployment acquired the namespace before cleanup finished; its state was left untouched."),
+    }
+    latest = pool._dao().get(CLUSTER, first.namespace)
+    assert latest is not None
+    assert latest.state == PoolNamespaceState.LOCKED
+    assert latest.holder_draft_id == "draft-3"
+    assert latest.owner_user_id == "carol"
+    lease = cluster.lease(first.namespace)
+    assert lease is not None and lease["spec"]["holderIdentity"] == pool.holder_identity(CLUSTER, "draft-3")
+
+
+def test_cluster_locks_drops_unreferenced_locks_after_gc():
+    cluster_id = "ephemeral-gc-cluster"
+    lock = pool._cluster_lock(cluster_id)
+    assert cluster_id in pool._cluster_locks
+    assert pool._cluster_lock(cluster_id) is lock
+
+    del lock
+    gc.collect()
+
+    assert cluster_id not in pool._cluster_locks
+    fresh = pool._cluster_lock(cluster_id)
+    assert isinstance(fresh, asyncio.Lock)
+    pool._cluster_locks.clear()
+    assert cluster_id not in pool._cluster_locks
+
+
+@pytest.mark.asyncio
+async def test_acquire_reruns_discovery_on_retry_after_transient_failure(monkeypatch):
+    cluster = FakeCluster(admin=True)
+    await pool.ensure_pool(CLUSTER, runner=cluster)
+    calls = 0
+    original_discover = pool.discover_namespaced_types
+
+    async def _flaky_discover(runner):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            return None, "Namespaced resource discovery is incomplete: timeout"
+        return await original_discover(runner)
+
+    monkeypatch.setattr(pool, "discover_namespaced_types", _flaky_discover)
+
+    entry = await pool.acquire(CLUSTER, draft_id="draft-retry-discover", owner_user_id="alice", runner=cluster)
+
+    assert calls >= 2
+    assert entry.holder_draft_id == "draft-retry-discover"
+    assert entry.state == pool.PoolNamespaceState.LOCKED
+
+
+@pytest.mark.asyncio
+async def test_renew_locks_dao_saves_and_does_not_deadlock_or_clobber_on_reallocation(monkeypatch):
+    cluster = FakeCluster(admin=True)
+    await pool.ensure_pool(CLUSTER, runner=cluster)
+    claim = await pool.claim(CLUSTER, owner_user_id="alice", runner=cluster)
+    first_ns = claim["namespace"]
+    draft_id = claim["claimId"]
+
+    # When a concurrent acquirer takes the namespace in cluster + DAO before renew's fallback save,
+    # renew must not clobber the new holder's DAO state and must reallocate via acquire without deadlocking.
+    original_read_lease = pool.read_lease
+
+    async def _takeover_on_read(runner, ns):
+        lease = await original_read_lease(runner, ns)
+        if ns == first_ns:
+            cluster.put_lease(ns, "other-instance/other-cluster/winner", state="occupied")
+            existing = pool._dao().get(CLUSTER, ns)
+            pool._dao().save(
+                existing.model_copy(
+                    update={
+                        "state": pool.PoolNamespaceState.OCCUPIED,
+                        "holder_draft_id": "winner-draft",
+                        "owner_user_id": "alice",
+                    }
+                )
+            )
+            return pool.LeaseView(cluster.lease(ns))
+        return lease
+
+    monkeypatch.setattr(pool, "read_lease", _takeover_on_read)
+
+    moved = await asyncio.wait_for(
+        pool.renew(CLUSTER, draft_id, owner_user_id="alice", runner=cluster),
+        timeout=2.0,
+    )
+
+    assert moved["reallocated"] is True
+    assert moved["namespace"] != first_ns
+    preserved = pool._dao().get(CLUSTER, first_ns)
+    assert preserved is not None
+    assert preserved.holder_draft_id == "winner-draft"
+    assert preserved.owner_user_id == "alice"
+
+
+@pytest.mark.asyncio
+async def test_release_after_cleanup_protects_concurrent_acquirer_on_not_held_and_final_save(monkeypatch):
+    from llm_d_lens.auth.records import UserRecord
+    from llm_d_lens.db.dao.user import UserDao
+
+    UserDao().create(UserRecord(id="bob", username="bob"))
+    cluster = FakeCluster(admin=True)
+    await pool.ensure_pool(CLUSTER, runner=cluster)
+
+    # 1. At `not held`: if another holder acquired the namespace in DAO before _observe_accessible saves,
+    # release_after_cleanup must leave the new holder's DAO state (including owner_user_id) intact.
+    claim_1 = await pool.claim(CLUSTER, owner_user_id="alice", runner=cluster)
+    ns_1 = claim_1["namespace"]
+    cluster.put_lease(ns_1, pool.holder_identity(CLUSTER, "draft-bob"), state="locked")
+    entry_1 = pool._dao().get(CLUSTER, ns_1)
+    pool._dao().save(entry_1.model_copy(update={"holder_draft_id": "draft-bob", "owner_user_id": "bob"}))
+
+    warning_1 = await pool.release_after_cleanup(
+        CLUSTER, ns_1, cleaned_up=True, draft_id=claim_1["claimId"], runner=cluster
+    )
+    assert warning_1 and "acquired by another deployment" in warning_1
+    latest_1 = pool._dao().get(CLUSTER, ns_1)
+    assert latest_1 is not None
+    assert latest_1.holder_draft_id == "draft-bob"
+    assert latest_1.owner_user_id == "bob"
+
+    # 2. At final save after _release_guard_lease succeeds (including when draft_id=None / guard_draft=None),
+    # if a concurrent acquire takes the namespace before the final DAO save, it must not be overwritten.
+    ns_2 = "lens-deploy-02"
+    cluster.put_lease(ns_2, f"{INSTANCE}/{CLUSTER}/", state="occupied")
+    original_release_guard = pool._release_guard_lease
+
+    async def _release_then_acquire(runner, cluster_id, ns, draft_id, lease):
+        released, taken_over = await original_release_guard(runner, cluster_id, ns, draft_id, lease)
+        if ns == ns_2:
+            await pool.acquire(cluster_id, draft_id="draft-carol", owner_user_id="bob", runner=runner)
+        return released, taken_over
+
+    monkeypatch.setattr(pool, "_release_guard_lease", _release_then_acquire)
+    # Force acquire to pick ns_2 by marking ns_1 unavailable/locked first.
+    warning_2 = await pool.release_after_cleanup(CLUSTER, ns_2, cleaned_up=True, draft_id=None, runner=cluster)
+
+    assert warning_2 and "acquired by another deployment" in warning_2
+    latest_2 = pool._dao().get(CLUSTER, ns_2)
+    assert latest_2 is not None
+    assert latest_2.holder_draft_id == "draft-carol"
+    assert latest_2.owner_user_id == "bob"
+
+    # 3. At final save, a freshly observed foreign claim (holder_draft_id=None, state=OCCUPIED)
+    # must also be preserved rather than overwritten.
+    ns_3 = "lens-deploy-03"
+    claim_3 = await pool.acquire(CLUSTER, draft_id="draft-erin", owner_user_id="alice", runner=cluster)
+    assert claim_3.namespace == ns_3
+
+    async def _release_then_foreign_observe(runner, cluster_id, ns, draft_id, lease):
+        released, taken_over = await original_release_guard(runner, cluster_id, ns, draft_id, lease)
+        if ns == ns_3:
+            cluster.put_lease(ns_3, "foreign-instance/other-cluster/foreign-draft", state="occupied")
+            existing_3 = pool._dao().get(cluster_id, ns_3)
+            pool._dao().save(
+                existing_3.model_copy(
+                    update={
+                        "state": pool.PoolNamespaceState.OCCUPIED,
+                        "holder_draft_id": None,
+                        "owner_user_id": None,
+                        "detail": "Held by another Lens instance or cluster registration",
+                    }
+                )
+            )
+        return released, taken_over
+
+    monkeypatch.setattr(pool, "_release_guard_lease", _release_then_foreign_observe)
+    warning_3 = await pool.release_after_cleanup(CLUSTER, ns_3, cleaned_up=True, draft_id="draft-erin", runner=cluster)
+    assert warning_3 and "acquired by another deployment" in warning_3
+    latest_3 = pool._dao().get(CLUSTER, ns_3)
+    assert latest_3 is not None
+    assert latest_3.state == pool.PoolNamespaceState.OCCUPIED
+    assert latest_3.holder_draft_id is None
+
+
+@pytest.mark.asyncio
+async def test_renew_restores_holder_draft_id_when_syncing_occupied_from_stale_dao(monkeypatch):
+    cluster = FakeCluster(admin=True)
+    await pool.ensure_pool(CLUSTER, runner=cluster)
+    claim = await pool.claim(CLUSTER, owner_user_id="alice", runner=cluster)
+    ns = claim["namespace"]
+    draft_id = claim["claimId"]
+    cluster.put_lease(ns, pool.holder_identity(CLUSTER, draft_id), state="occupied")
+
+    # Simulate a stale DAO get returning holder_draft_id=None while _claim_entry still found the draft.
+    dao = pool._dao()
+    entry = dao.get(CLUSTER, ns)
+    stale_dao = SimpleNamespace(
+        find_by_draft=dao.find_by_draft,
+        get=lambda cid, namespace: (
+            entry.model_copy(update={"holder_draft_id": None, "state": pool.PoolNamespaceState.LOCKED})
+            if (cid, namespace) == (CLUSTER, ns)
+            else dao.get(cid, namespace)
+        ),
+        save=dao.save,
+    )
+    monkeypatch.setattr(pool, "_dao", lambda: stale_dao)
+
+    renewed = await pool.renew(CLUSTER, draft_id, owner_user_id="alice", runner=cluster)
+
+    assert renewed["claimId"] == draft_id
+    assert renewed["state"] == "occupied"
+    saved = dao.get(CLUSTER, ns)
+    assert saved is not None
+    assert saved.state == pool.PoolNamespaceState.OCCUPIED
+    assert saved.holder_draft_id == draft_id
+    assert saved.owner_user_id == "alice"

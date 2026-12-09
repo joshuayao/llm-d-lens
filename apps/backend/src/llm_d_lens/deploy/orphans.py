@@ -14,12 +14,14 @@ cleaned.
 from __future__ import annotations
 
 import hashlib
+import inspect
 import json
 import re
 import shlex
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
+from uuid import uuid4
 
 import yaml
 
@@ -58,13 +60,26 @@ def namespace_prefix() -> str:
     return POOL_PREFIX
 
 
-def known_namespaces(store: JsonDeploymentRunStore | None = None) -> set[str]:
+def known_namespaces(store: JsonDeploymentRunStore | None = None, *, cluster_id: str | None = None) -> set[str]:
     """Namespaces currently referenced by a Lens deployment execution record."""
     if store is None:
         from llm_d_lens.deploy.run_store import JsonDeploymentRunStore
 
         store = JsonDeploymentRunStore()
-    return {execution.namespace for execution in store.list_executions() if getattr(execution, "namespace", None)}
+    namespaces: set[str] = set()
+    for execution in store.list_executions():
+        namespace = getattr(execution, "namespace", None)
+        if not namespace:
+            continue
+        if cluster_id:
+            provenance = getattr(execution, "provenance", None)
+            exec_cluster = (
+                str(provenance.get("cluster_server_id") or "").strip() if isinstance(provenance, Mapping) else ""
+            )
+            if exec_cluster and exec_cluster != cluster_id:
+                continue
+        namespaces.add(namespace)
+    return namespaces
 
 
 def _redact_error(text: str) -> str:
@@ -134,6 +149,38 @@ async def _engine_instance_namespaces(
     return protected, failed
 
 
+def _orphan_lease_refusal(cluster_id: str, lease: Any) -> str | None:
+    """Return a refusal reason when ``lease`` protects the namespace from orphan cleanup."""
+    from llm_d_lens.deploy import namespace_pool
+
+    if lease is None:
+        return None
+    if not lease.holder.startswith(namespace_pool._holder_prefix(cluster_id)):
+        return "namespace is claimed by another Lens installation"
+    if not lease.occupied and not lease.expired():
+        return "namespace has an active deployment claim"
+    return None
+
+
+def _orphan_reference_refusal(cluster_id: str, namespace: str) -> str | None:
+    """Return a refusal reason when pool DAO state, a model service, or a deployment references ``namespace``."""
+    from llm_d_lens.deploy import namespace_pool
+
+    pool_entry = namespace_pool._dao().get(cluster_id, namespace)
+    if pool_entry is not None and (
+        pool_entry.state in {namespace_pool.PoolNamespaceState.LOCKED, namespace_pool.PoolNamespaceState.OCCUPIED}
+        or bool(pool_entry.holder_draft_id)
+    ):
+        return "namespace has an active deployment claim"
+    model_service_ref = namespace_pool.model_service_reference(cluster_id, namespace)
+    if model_service_ref:
+        return f"namespace is still used by {model_service_ref}"
+    deployment_ref = namespace_pool.deployment_reference(cluster_id, namespace)
+    if deployment_ref:
+        return f"namespace is still referenced by {deployment_ref}"
+    return None
+
+
 async def _foreign_or_empty(cluster_id: str, names: set[str], runner: Any) -> set[str]:
     """Pool namespaces that are not orphans: claimed by another Lens holder, empty, or unreadable."""
     from llm_d_lens.deploy import namespace_pool
@@ -141,12 +188,15 @@ async def _foreign_or_empty(cluster_id: str, names: set[str], runner: Any) -> se
     skip: set[str] = set()
     types = await namespace_pool.namespaced_resource_types(runner)
     for name in names:
+        if _orphan_reference_refusal(cluster_id, name) is not None:
+            skip.add(name)
+            continue
         try:
             lease = await namespace_pool.read_lease(runner, name)
         except Exception:
             skip.add(name)
             continue
-        if lease is not None and not lease.holder.startswith(namespace_pool._holder_prefix(cluster_id)):
+        if _orphan_lease_refusal(cluster_id, lease) is not None:
             skip.add(name)
             continue
         blockers = await namespace_pool.namespace_blockers(runner, name, types=types)
@@ -185,6 +235,8 @@ async def _scan_pool_namespaces_without_cluster_list(
     for name in namespace_pool.known_pool_namespaces(cluster_id):
         if name in known or not is_deletable_deployment_namespace(name, cluster_id=cluster_id):
             continue
+        if _orphan_reference_refusal(cluster_id, name) is not None:
+            continue
         try:
             lease = await namespace_pool.read_lease(runner, name)
         except namespace_pool._ForbiddenError:
@@ -193,7 +245,7 @@ async def _scan_pool_namespaces_without_cluster_list(
         except namespace_pool.NamespacePoolError as error:
             errors.append(f"{name}: {_redact_error(str(error))}")
             continue
-        if lease is not None and not lease.holder.startswith(namespace_pool._holder_prefix(cluster_id)):
+        if _orphan_lease_refusal(cluster_id, lease) is not None:
             continue
         try:
             blockers = await namespace_pool._checked_blockers(runner, name, types=types)
@@ -224,7 +276,7 @@ async def scan_orphan_namespaces(
     cluster_id: str, *, store: JsonDeploymentRunStore | None = None
 ) -> list[OrphanNamespace]:
     """List pool namespaces holding untracked resources of this Lens installation; fail if uncheckable."""
-    known = known_namespaces(store)
+    known = known_namespaces(store, cluster_id=cluster_id)
     runner = scoped_runner(cluster_id)
     try:
         result = await runner.run(["kubectl", "get", "namespaces", "-o", "json"], timeout=30)
@@ -283,7 +335,7 @@ async def clean_orphan_namespaces(
     """
     from llm_d_lens.deploy import namespace_pool
 
-    known = known_namespaces(store)
+    known = known_namespaces(store, cluster_id=cluster_id)
     runner = scoped_runner(cluster_id)
     cleaned: list[str] = []
     failed: list[dict] = []
@@ -314,19 +366,58 @@ async def clean_orphan_namespaces(
         except Exception as error:
             failed.append({"name": name, "error": f"could not read the namespace claim: {_redact_error(str(error))}"})
             continue
-        if lease is not None and not lease.holder.startswith(namespace_pool._holder_prefix(cluster_id)):
-            failed.append({"name": name, "error": "namespace is claimed by another Lens installation"})
+        lease_refusal = _orphan_lease_refusal(cluster_id, lease)
+        if lease_refusal is not None:
+            failed.append({"name": name, "error": lease_refusal})
             continue
-        result = await namespace_pool.clean_namespace_resources(runner, name)
-        warning = await namespace_pool.release_after_cleanup(
-            cluster_id, name, cleaned_up=bool(result.get("cleaned_up")), runner=runner
-        )
-        if result.get("cleaned_up"):
+        ref_refusal = _orphan_reference_refusal(cluster_id, name)
+        if ref_refusal is not None:
+            failed.append({"name": name, "error": ref_refusal})
+            continue
+        if namespace_pool.pool_managed(cluster_id):
+            prefix = namespace_pool._holder_prefix(cluster_id)
+            if lease is not None:
+                parsed_draft = lease.holder[len(prefix) :] if lease.holder.startswith(prefix) else ""
+                guard_draft: str | None = parsed_draft or None
+            else:
+                guard_draft = f"orphan-cleanup-{uuid4()}"
+            details: dict[str, Any] = {}
+            release_sig = inspect.signature(namespace_pool.release_after_cleanup)
+            if "cleanup_diagnostics" in release_sig.parameters:
+                warning = await namespace_pool.release_after_cleanup(
+                    cluster_id,
+                    name,
+                    cleaned_up=False,
+                    draft_id=guard_draft,
+                    runner=runner,
+                    cleanup_diagnostics=details,
+                )
+                was_cleaned = bool(details.get("cleaned_up"))
+                cleanup_error = details.get("cleanup_error")
+            else:
+                result = await namespace_pool.clean_namespace_resources(runner, name)
+                warning = await namespace_pool.release_after_cleanup(
+                    cluster_id,
+                    name,
+                    cleaned_up=bool(result.get("cleaned_up")),
+                    draft_id=guard_draft,
+                    runner=runner,
+                )
+                was_cleaned = bool(result.get("cleaned_up"))
+                cleanup_error = result.get("error")
+        else:
+            result = await namespace_pool.clean_namespace_resources(runner, name)
+            warning = None
+            was_cleaned = bool(result.get("cleaned_up"))
+            cleanup_error = result.get("error")
+        if was_cleaned:
             cleaned.append(name)
             if warning:
                 failed.append({"name": name, "error": warning})
         else:
-            failed.append({"name": name, "error": _redact_error(str(result.get("error") or "cleanup failed"))[:300]})
+            failed.append(
+                {"name": name, "error": _redact_error(str(cleanup_error or warning or "cleanup failed"))[:300]}
+            )
     return cleaned, failed
 
 

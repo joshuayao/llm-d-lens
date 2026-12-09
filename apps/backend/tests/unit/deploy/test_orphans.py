@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 
 import pytest
@@ -669,3 +670,156 @@ def test_cleanup_script_guards_clusterrole_against_referencing_bindings():
     assert "grep -qxF" in payload["script"]
     assert "if kubectl get clusterrolebindings" in payload["script"]
     subprocess.run(["bash", "-n"], input=payload["script"], text=True, check=True)
+
+
+@pytest.mark.asyncio
+async def test_scan_and_clean_scope_known_namespaces_by_cluster_id(monkeypatch):
+    cluster = FakeCluster(admin=True)
+    cluster.add("lens-deploy-01", _object("Deployment", "other-cluster-tracked"))
+    cluster.add("lens-deploy-02", _object("Deployment", "same-cluster-tracked"))
+    cluster.add("lens-deploy-03", _object("Deployment", "legacy-no-cluster"))
+    monkeypatch.setattr(orphans, "scoped_runner", lambda _cid: cluster)
+
+    class _ProvenanceStore:
+        def list_executions(self):
+            return [
+                SimpleNamespace(namespace="lens-deploy-01", provenance={"cluster_server_id": "cluster-other"}),
+                SimpleNamespace(namespace="lens-deploy-02", provenance={"cluster_server_id": CLUSTER}),
+                SimpleNamespace(namespace="lens-deploy-03", provenance={}),
+            ]
+
+    store = _ProvenanceStore()
+    found = await orphans.scan_orphan_namespaces(CLUSTER, store=store)
+    assert [item.name for item in found] == ["lens-deploy-01"]
+
+    cleaned, failed = await orphans.clean_orphan_namespaces(
+        CLUSTER, ["lens-deploy-01", "lens-deploy-02", "lens-deploy-03"], store=store
+    )
+    assert cleaned == ["lens-deploy-01"]
+    assert failed == [
+        {"name": "lens-deploy-02", "error": "namespace is still tracked by a Lens deployment"},
+        {"name": "lens-deploy-03", "error": "namespace is still tracked by a Lens deployment"},
+    ]
+
+
+@pytest.mark.asyncio
+async def test_scan_and_clean_protect_unexpired_locked_lease_and_references(monkeypatch):
+    from llm_d_lens.deploy.contracts import DeploymentPoolNamespace, PoolNamespaceState
+
+    cluster = FakeCluster(admin=True)
+    cluster.add("lens-deploy-01", _object("Deployment", "active-draft"))
+    cluster.put_lease("lens-deploy-01", f"{INSTANCE}/{CLUSTER}/draft-active", state="locked")
+    cluster.add("lens-deploy-02", _object("Deployment", "expired-draft"))
+    cluster.put_lease(
+        "lens-deploy-02",
+        f"{INSTANCE}/{CLUSTER}/draft-expired",
+        state="locked",
+        renewed=datetime.now(UTC) - timedelta(hours=2),
+    )
+    cluster.add("lens-deploy-03", _object("Deployment", "model-service-ns"))
+    cluster.add("lens-deploy-04", _object("Deployment", "deploy-ref-ns"))
+    cluster.add("lens-deploy-05", _object("Deployment", "dao-occupied-ns"))
+    pool._dao().save(
+        DeploymentPoolNamespace(
+            cluster_id=CLUSTER,
+            namespace="lens-deploy-05",
+            number=5,
+            state=PoolNamespaceState.OCCUPIED,
+            holder_draft_id="draft-dao",
+            exists=True,
+        )
+    )
+    cluster.add("lens-deploy-06", _object("Deployment", "foreign-cached-in-dao"))
+    cluster.put_lease("lens-deploy-06", FOREIGN, state="occupied")
+    pool._dao().save(
+        DeploymentPoolNamespace(
+            cluster_id=CLUSTER,
+            namespace="lens-deploy-06",
+            number=6,
+            state=PoolNamespaceState.OCCUPIED,
+            holder_draft_id=None,
+            exists=True,
+        )
+    )
+    monkeypatch.setattr(orphans, "scoped_runner", lambda _cid: cluster)
+    monkeypatch.setattr(
+        pool,
+        "model_service_reference",
+        lambda _cid, ns: "model service member ms-1" if ns == "lens-deploy-03" else None,
+    )
+    monkeypatch.setattr(
+        pool,
+        "deployment_reference",
+        lambda _cid, ns, **_kw: "deployment execution exec-9" if ns == "lens-deploy-04" else None,
+    )
+
+    # Admin cluster-list scan skips active locked Lease, references, active DAO entry, and foreign Lease.
+    found_admin = await orphans.scan_orphan_namespaces(CLUSTER, store=_Store([]))
+    assert [item.name for item in found_admin] == ["lens-deploy-02"]
+
+    # Non-admin namespace-scoped scan enforces the exact same protections.
+    cluster.list_namespaces = False
+    found_non_admin = await orphans.scan_orphan_namespaces(CLUSTER, store=_Store([]))
+    assert [item.name for item in found_non_admin] == ["lens-deploy-02"]
+
+    cleaned, failed = await orphans.clean_orphan_namespaces(
+        CLUSTER,
+        ["lens-deploy-01", "lens-deploy-02", "lens-deploy-03", "lens-deploy-04", "lens-deploy-05", "lens-deploy-06"],
+        store=_Store([]),
+    )
+    assert cleaned == ["lens-deploy-02"]
+    assert failed == [
+        {"name": "lens-deploy-01", "error": "namespace has an active deployment claim"},
+        {"name": "lens-deploy-03", "error": "namespace is still used by model service member ms-1"},
+        {"name": "lens-deploy-04", "error": "namespace is still referenced by deployment execution exec-9"},
+        {"name": "lens-deploy-05", "error": "namespace has an active deployment claim"},
+        {"name": "lens-deploy-06", "error": "namespace is claimed by another Lens installation"},
+    ]
+    assert cluster.lease("lens-deploy-01") is not None
+    assert cluster.lease("lens-deploy-02") is None
+
+
+@pytest.mark.asyncio
+async def test_clean_orphan_namespaces_guards_lease_before_cleanup_and_handles_non_pool_fallback(monkeypatch):
+    cluster = FakeCluster(admin=True)
+    cluster.add("lens-deploy-05", _object("Service", "no-lease"))
+    cluster.add("lens-deploy-06", _object("Service", "raced-ns"))
+    monkeypatch.setattr(orphans, "scoped_runner", lambda _cid: cluster)
+
+    observed_lease_during_clean: list[bool] = []
+    cleaned_namespaces: list[str] = []
+    original_clean = pool.clean_namespace_resources
+    original_guard = pool._guard_claim_for_cleanup
+
+    async def _recording_clean(runner, ns, *, lens_only=False):
+        if not lens_only:
+            observed_lease_during_clean.append(cluster.lease(ns) is not None)
+            cleaned_namespaces.append(ns)
+        return await original_clean(runner, ns, lens_only=lens_only)
+
+    async def _raced_guard(runner, cluster_id, ns, draft_id, *, locked_only=False):
+        if ns == "lens-deploy-06":
+            cluster.put_lease(ns, f"{INSTANCE}/{CLUSTER}/new-winner", state="locked")
+            return None, False, "The pool namespace is held by another Lens claim."
+        return await original_guard(runner, cluster_id, ns, draft_id, locked_only=locked_only)
+
+    monkeypatch.setattr(pool, "clean_namespace_resources", _recording_clean)
+    monkeypatch.setattr(pool, "_guard_claim_for_cleanup", _raced_guard)
+
+    cleaned, failed = await orphans.clean_orphan_namespaces(
+        CLUSTER, ["lens-deploy-05", "lens-deploy-06"], store=_Store([])
+    )
+    assert cleaned == ["lens-deploy-05"]
+    assert observed_lease_during_clean == [True]
+    assert "lens-deploy-06" not in cleaned_namespaces
+    assert len(failed) == 1 and failed[0]["name"] == "lens-deploy-06"
+    assert cluster.lease("lens-deploy-05") is None
+
+    # Fallback when pool_managed(cluster_id) is False runs clean_namespace_resources directly.
+    cluster.add("lens-deploy-07", _object("Service", "unmanaged-orphan"))
+    monkeypatch.setattr(pool, "pool_managed", lambda _cid: False)
+    cleaned_fallback, failed_fallback = await orphans.clean_orphan_namespaces(
+        CLUSTER, ["lens-deploy-07"], store=_Store([])
+    )
+    assert cleaned_fallback == ["lens-deploy-07"]
+    assert failed_fallback == []
