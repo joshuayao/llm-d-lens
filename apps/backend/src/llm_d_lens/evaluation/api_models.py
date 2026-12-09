@@ -177,7 +177,7 @@ class EvaluationDetailsResponse(EvaluationResponse):
 
 class EvaluationCancelResponse(BaseModel):
     id: str
-    status: Literal["cancelled"]
+    status: Literal["cancelled", "already_finalizing"]
 
 
 class EvaluationAIDiagnosisResponse(BaseModel):

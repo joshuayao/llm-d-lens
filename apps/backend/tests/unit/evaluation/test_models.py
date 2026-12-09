@@ -1881,3 +1881,164 @@ async def test_execute_owned_cancellation_saves_cancelled_status_after_finalizat
     assert run["status"] == "cancelled"
     assert "computing" not in run
     assert run["phase"] == "cancelled"
+
+
+def _patch_aiperf_execute_dependencies(monkeypatch, tmp_path, run, *, return_code: int = 0, stderr: str = ""):
+    v100 = tmp_path / "v100"
+    _create_synthetic_benchmark_tree(v100, version="v1.0.0")
+    _patch_execute_owned_dependencies(monkeypatch, tmp_path, run, v100)
+    persisted_states = []
+    monkeypatch.setattr(
+        evaluate_router,
+        "_save",
+        lambda record: persisted_states.append((record.get("status"), record.get("computing"), record.get("phase"))),
+    )
+    observed = []
+
+    async def collect(*_args, **_kwargs):
+        observed.append((run.get("status"), run.get("computing"), run.get("phase")))
+        return {"status": "unavailable", "reason": "test", "window": {}, "summary": {}, "series": []}
+
+    monkeypatch.setattr(evaluate_router, "collect_benchmark_observability", collect)
+    invocations = []
+
+    async def fake_aiperf_invocation(*, workspace, args, **_kwargs):
+        invocations.append((workspace, list(args)))
+        return return_code, "ok" if return_code == 0 else "", stderr
+
+    monkeypatch.setattr(evaluate_router, "_execute_aiperf_invocation", fake_aiperf_invocation)
+    return persisted_states, observed, invocations
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("branch_name", "overrides"),
+    [
+        (
+            "dataset_source",
+            {"dataset_source": {"kind": "sharegpt", "concurrency": 2, "num_requests": 4}},
+        ),
+        (
+            "shared_prefix",
+            {
+                "shared_prefix": {
+                    "num_groups": 2,
+                    "num_prompts_per_group": 2,
+                    "system_prompt_len": 64,
+                    "question_len": 16,
+                    "output_len": 32,
+                    "stages": [{"rate": 2.0, "duration": 5}],
+                }
+            },
+        ),
+        (
+            "matrix",
+            {
+                "matrix": [{"isl": 128, "osl": 32}],
+                "concurrency_stages": [{"concurrency": 2, "num_requests": 4}],
+            },
+        ),
+    ],
+)
+async def test_execute_owned_aiperf_branches_stay_running_while_observability_is_collected(
+    monkeypatch, tmp_path, branch_name, overrides
+):
+    run = _computing_run(f"run-aiperf-{branch_name}")
+    run["harness"] = "aiperf"
+    run.update(overrides)
+    persisted_states, observed, invocations = _patch_aiperf_execute_dependencies(monkeypatch, tmp_path, run)
+
+    await evaluate_router._execute(run["id"])
+
+    assert invocations
+    assert observed == [("running", True, "collecting")]
+    assert ("running", True, "collecting") in persisted_states
+    assert all(status == "running" for status, _computing, _phase in persisted_states[:-1])
+    assert persisted_states[-1] == ("succeeded", None, "succeeded")
+    assert run["status"] == "succeeded", run.get("error")
+    assert run["phase"] == "succeeded"
+    assert "computing" not in run
+    assert run.get("finished_at")
+
+
+@pytest.mark.asyncio
+async def test_execute_owned_aiperf_failure_sets_failed_status_after_observability(monkeypatch, tmp_path):
+    run = _computing_run("run-aiperf-failure")
+    run["harness"] = "aiperf"
+    run["dataset_source"] = {"kind": "sharegpt", "concurrency": 2, "num_requests": 4}
+    persisted_states, observed, invocations = _patch_aiperf_execute_dependencies(
+        monkeypatch, tmp_path, run, return_code=1, stderr="aiperf process failed"
+    )
+
+    await evaluate_router._execute(run["id"])
+
+    assert invocations
+    assert observed == [("running", True, "collecting")]
+    assert persisted_states[-1] == ("failed", None, "failed")
+    assert run["status"] == "failed"
+    assert run["phase"] == "failed"
+    assert "computing" not in run
+    assert run.get("finished_at")
+    assert "aiperf process failed" in (run.get("error") or "")
+
+
+@pytest.mark.asyncio
+async def test_execute_owned_kv_capture_timeout_still_saves_terminal_state(monkeypatch, tmp_path):
+    run = _computing_run("run-kv-timeout")
+    v100 = tmp_path / "v100"
+    _create_synthetic_benchmark_tree(v100, version="v1.0.0")
+    _patch_execute_owned_dependencies(monkeypatch, tmp_path, run, v100)
+    monkeypatch.setattr(evaluate_router, "_KV_CAPTURE_FINISH_TIMEOUT", 0.01)
+
+    async def slow_finish(*_args, **_kwargs):
+        await asyncio.sleep(0.2)
+
+    monkeypatch.setattr(evaluate_router.KVTraceCollector, "finish", slow_finish)
+
+    await evaluate_router._execute(run["id"])
+
+    assert run["status"] == "succeeded"
+    assert "computing" not in run
+    assert any("KV capture finalization timed out" in warning for warning in run.get("warnings", []))
+
+
+@pytest.mark.asyncio
+async def test_execute_owned_enrichment_timeout_still_saves_terminal_state(monkeypatch, tmp_path):
+    run = _computing_run("run-enrich-timeout")
+    v100 = tmp_path / "v100"
+    _create_synthetic_benchmark_tree(v100, version="v1.0.0")
+    _patch_execute_owned_dependencies(monkeypatch, tmp_path, run, v100)
+    monkeypatch.setattr(evaluate_router, "_BENCHMARK_ENRICH_TIMEOUT", 0.01)
+
+    def slow_enrich(_record):
+        import time
+
+        time.sleep(0.2)
+
+    monkeypatch.setattr(evaluate_router, "_enrich_benchmark_result", slow_enrich)
+
+    await evaluate_router._execute(run["id"])
+
+    assert run["status"] == "succeeded"
+    assert "computing" not in run
+    assert any("Benchmark result enrichment timed out" in warning for warning in run.get("warnings", []))
+
+
+@pytest.mark.asyncio
+async def test_execute_owned_verify_timeout_still_saves_terminal_state(monkeypatch, tmp_path):
+    run = _computing_run("run-verify-timeout")
+    v100 = tmp_path / "v100"
+    _create_synthetic_benchmark_tree(v100, version="v1.0.0")
+    _patch_execute_owned_dependencies(monkeypatch, tmp_path, run, v100)
+    monkeypatch.setattr(evaluate_router, "_BENCHMARK_VERIFY_TIMEOUT", 0.01)
+
+    async def slow_verify(_run):
+        await asyncio.sleep(0.2)
+
+    monkeypatch.setattr(evaluate_router, "verify_benchmark_context", slow_verify)
+
+    await evaluate_router._execute(run["id"])
+
+    assert run["status"] == "succeeded"
+    assert "computing" not in run
+    assert any("Benchmark context verification timed out" in warning for warning in run.get("warnings", []))

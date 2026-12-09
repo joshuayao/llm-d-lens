@@ -15329,3 +15329,100 @@ async def test_scrape_readiness_gate_raises_when_cancelled(monkeypatch: pytest.M
         await simulation_service._wait_for_serving_metrics_readiness(
             task, lambda _line: None, timeout_seconds=5.0, cancel_event=cancel_event
         )
+
+
+def _post_run_task(task_id: str):
+    from llm_d_lens.simulation.models import SimulationResult
+
+    task = _make_task(task_id)
+    task.status = "queued"
+    task.result = SimulationResult(
+        run_id=task_id,
+        backend="aiperf",
+        backend_version="0.12.0",
+        summary={},
+        artifacts=[],
+        per_request=[],
+        backend_metrics={},
+        warnings=[],
+    )
+    return task
+
+
+async def _patch_post_run(monkeypatch, task):
+    from llm_d_lens.simulation import benchmark_evidence as evidence
+
+    async def run(*_args, **_kwargs):
+        return task.result
+
+    monkeypatch.setattr(simulation_service, "_ensure_model_service_gateway", AsyncMock())
+    monkeypatch.setattr(simulation_service, "_wait_for_serving_metrics_readiness", AsyncMock())
+    monkeypatch.setattr(evidence, "capture_simulation_context", AsyncMock())
+    monkeypatch.setattr(
+        simulation_service,
+        "_resolve_task_endpoint_url",
+        AsyncMock(
+            return_value=simulation_service.ResolvedTaskEndpoint(
+                url=task.endpoint_url,
+                cluster_id=task.endpoint_cluster_id,
+                namespace=task.endpoint_namespace,
+            )
+        ),
+    )
+    monkeypatch.setattr(
+        simulation_service,
+        "get_backend",
+        lambda _: SimpleNamespace(
+            descriptor=lambda: SimpleNamespace(version="0.12.0"),
+            run=run,
+        ),
+    )
+    return evidence
+
+
+@pytest.mark.asyncio
+async def test_post_run_report_timeout_still_completes_with_warning(monkeypatch, tmp_path):
+    monkeypatch.setenv("LENS_DATA_DIR", str(tmp_path))
+    simulation_service.reset_service_state()
+    task = _post_run_task("aa11bb22")
+    evidence = await _patch_post_run(monkeypatch, task)
+    monkeypatch.setattr(evidence, "verify_simulation_context", AsyncMock())
+    monkeypatch.setattr(simulation_service, "_FINALIZE_REPORT_TIMEOUT_SECONDS", 0.01)
+
+    async def slow_finalize(*_args, **_kwargs):
+        await asyncio.sleep(0.2)
+
+    monkeypatch.setattr(simulation_service, "_finalize_post_run_reporting", slow_finalize)
+
+    await simulation_service._run_task(task)
+
+    assert task.status == "completed"
+    assert task.id not in simulation_service.finalizing_tasks
+    assert any("report generation timed out" in warning for warning in task.result.warnings)
+    simulation_service.reset_service_state()
+
+
+@pytest.mark.asyncio
+async def test_post_run_verify_timeout_still_completes_with_warning(monkeypatch, tmp_path):
+    monkeypatch.setenv("LENS_DATA_DIR", str(tmp_path))
+    simulation_service.reset_service_state()
+    task = _post_run_task("cc33dd44")
+    evidence = await _patch_post_run(monkeypatch, task)
+    monkeypatch.setattr(simulation_service, "_FINALIZE_REPORT_TIMEOUT_SECONDS", 5)
+    monkeypatch.setattr(simulation_service, "_VERIFY_CONTEXT_TIMEOUT_SECONDS", 0.01)
+
+    async def quick_finalize(*_args, **_kwargs):
+        return None
+
+    async def slow_verify(_task):
+        await asyncio.sleep(0.2)
+
+    monkeypatch.setattr(simulation_service, "_finalize_post_run_reporting", quick_finalize)
+    monkeypatch.setattr(evidence, "verify_simulation_context", slow_verify)
+
+    await simulation_service._run_task(task)
+
+    assert task.status == "completed"
+    assert task.id not in simulation_service.finalizing_tasks
+    assert any("context verification timed out" in warning for warning in task.result.warnings)
+    simulation_service.reset_service_state()

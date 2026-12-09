@@ -287,3 +287,49 @@ def test_cancelling_evaluation_does_not_block_its_own_deployment_cleanup(state, 
     asyncio.run(router.cancel_workflow_run(parent["id"]))
     assert cleaned == ["owned"]
     assert router._get("workflow", parent["id"])["status"] == "cancelled"
+
+
+def test_cancel_run_during_collecting_is_a_noop(state):
+    async def check():
+        run = benchmark()
+        run.update(computing=True, phase="collecting")
+        router._save(run)
+        task = Mock()
+        task.done.return_value = False
+        router._tasks[run["id"]] = task
+
+        result = await router.cancel_run(run["id"])
+
+        assert result == {"id": run["id"], "status": "already_finalizing"}
+        task.cancel.assert_not_called()
+        saved = router._get("benchmark", run["id"])
+        assert saved["status"] == "running"
+        assert saved["computing"] is True
+        assert saved["phase"] == "collecting"
+
+    asyncio.run(check())
+
+
+def test_workflow_cancel_does_not_interrupt_a_collecting_linked_run(state):
+    async def check():
+        run = benchmark()
+        run.update(computing=True, phase="collecting")
+        router._save(run)
+        parent = workflow([{"id": "active", "status": "benchmarking", "evaluation_run_id": run["id"]}])
+        run_task = Mock()
+        run_task.done.return_value = False
+        router._tasks[run["id"]] = run_task
+
+        result = await router.cancel_workflow_run(parent["id"])
+
+        assert result == {"id": parent["id"], "status": "already_finalizing"}
+        run_task.cancel.assert_not_called()
+        saved_workflow = router._get("workflow", parent["id"])
+        assert saved_workflow["status"] == "running"
+        assert saved_workflow["cases"][0]["status"] == "benchmarking"
+        assert saved_workflow["cases"][0].get("cancel_requested") is not True
+        saved_run = router._get("benchmark", run["id"])
+        assert saved_run["status"] == "running"
+        assert saved_run["computing"] is True
+
+    asyncio.run(check())

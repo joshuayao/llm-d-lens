@@ -150,6 +150,7 @@ from llm_d_lens.versions import router_chart_version, stack
 
 logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/api/v1/evaluate", tags=["evaluate"])
+
 _store = deployment_run_manager.store
 _application_root = Path(__file__).resolve().parents[2]
 _results_root = storage_path("data", "artifacts", "evaluations")
@@ -166,8 +167,30 @@ _active_workflows: dict[str, dict] = {}
 #: Run-only model access tokens (never persisted) keyed by benchmark run id.
 _run_api_keys: dict[str, str] = {}
 _benchmark_install_lock = asyncio.Lock()
+
+
+def _timeout_from_env(name: str, default: float) -> float:
+    try:
+        value = float(os.environ.get(name, str(default)) or default)
+    except (TypeError, ValueError):
+        return default
+    return value if value > 0 else default
+
+
 _MONITORING_PREPARE_TIMEOUT = 600.0
 _OBSERVABILITY_COLLECT_TIMEOUT = 120.0
+#: Post-run steps that used to be unbounded. Overridable for tests/operators.
+_KV_CAPTURE_FINISH_TIMEOUT = _timeout_from_env("LENS_BENCHMARK_KV_FINISH_TIMEOUT_SECONDS", 120.0)
+_BENCHMARK_ENRICH_TIMEOUT = _timeout_from_env("LENS_BENCHMARK_ENRICH_TIMEOUT_SECONDS", 120.0)
+_BENCHMARK_VERIFY_TIMEOUT = _timeout_from_env("LENS_BENCHMARK_VERIFY_TIMEOUT_SECONDS", 120.0)
+
+
+def _record_benchmark_warning(run: dict, message: str) -> None:
+    warnings = run.setdefault("warnings", [])
+    if message not in warnings:
+        warnings.append(message)
+
+
 _BENCHMARK_REPOSITORY = "https://github.com/llm-d/llm-d-benchmark.git"
 _BENCHMARK_REVISION = stack().llm_d_lensmark
 _BENCHMARK_PLANNER = "git+https://github.com/llm-d-incubation/llm-d-planner.git@v0.1.0"
@@ -2468,6 +2491,12 @@ def _enrich_benchmark_result(record: dict) -> bool:
     return changed
 
 
+def _enriched_benchmark_snapshot(candidate: dict) -> dict:
+    """Enrich an event-loop-owned copy so a timeout cannot race the live record save."""
+    _enrich_benchmark_result(candidate)
+    return candidate
+
+
 def _hydrate_benchmark_context(run: dict) -> bool:
     """Retain deployment facts without transferring deployment lifecycle ownership."""
     execution_id = run.get("deployment_execution_id")
@@ -4156,6 +4185,10 @@ async def _execute_evaluation(workflow_id: str) -> None:
 
 def _now() -> str:
     return datetime.now(UTC).isoformat()
+
+
+def _run_is_collecting(run: Mapping[str, Any] | None) -> bool:
+    return bool(run) and (bool(run.get("computing")) or run.get("phase") == "collecting")
 
 
 def _identifier(value: str) -> str:
@@ -7874,7 +7907,6 @@ async def _execute_aiperf_run(
             run["metrics"] = summarize_aiperf_evaluation_dir(output)
         run["command"] = ["aiperf", "profile", "--model", model_name, "--url", "<deployment-endpoint>"]
         run["output"] = str(output)
-        run.update(status="succeeded", finished_at=_now())
         return
 
     if run.get("shared_prefix"):
@@ -7957,7 +7989,6 @@ async def _execute_aiperf_run(
         run["metrics"] = rate_stages[-1]["metrics"] if rate_stages else {}
         run["command"] = ["aiperf", "profile", "--model", model_name, "--url", "<deployment-endpoint>"]
         run["output"] = str(output)
-        run.update(status="succeeded", finished_at=_now())
         return
 
     raw_points = run.get("matrix") or [{"isl": 512, "osl": 128}]
@@ -8064,7 +8095,6 @@ async def _execute_aiperf_run(
     run["metrics"] = matrix_results[-1]["metrics"] if matrix_results else {}
     run["command"] = ["aiperf", "profile", "--model", model_name, "--url", "<deployment-endpoint>"]
     run["output"] = str(output)
-    run.update(status="succeeded", finished_at=_now())
 
 
 @owned_execution("benchmark")
@@ -8163,6 +8193,7 @@ async def _execute_owned(run_id: str) -> None:
                 cluster_id=run_cluster_id,
                 environment=environment,
             )
+            terminal_status = "succeeded"
             return
         cli, benchmark_root = await _prepare_benchmark_runtime(run.get("benchmark_runtime"))
         try:
@@ -8808,7 +8839,15 @@ async def _execute_owned(run_id: str) -> None:
                     kv_metrics = _metric_summary(kv_workspace)
                 except (OSError, ValueError):
                     kv_metrics = {}  # An interrupted report must not prevent probe shutdown.
-                await kv_capture.finish(kv_workspace, kv_metrics, terminal_status == "succeeded")
+                try:
+                    await asyncio.wait_for(
+                        kv_capture.finish(kv_workspace, kv_metrics, terminal_status == "succeeded"),
+                        timeout=_KV_CAPTURE_FINISH_TIMEOUT,
+                    )
+                except TimeoutError:
+                    message = "KV capture finalization timed out; continuing without its evidence"
+                    logger.warning("Evaluation run %s: %s", run_id, message)
+                    _record_benchmark_warning(run, message)
             # Setup failures must not suppress reads from an already monitored endpoint.
             if observability_started_at:
                 observability_finished_at = terminal_finished_at
@@ -9069,8 +9108,29 @@ async def _execute_owned(run_id: str) -> None:
             run["finished_at"] = terminal_finished_at
             run.pop("computing", None)
             run["phase"] = terminal_status
-            _enrich_benchmark_result(run)
-            await verify_benchmark_context(run)
+            try:
+                # Copy on the event loop; a timed-out worker must never read the
+                # live record while the loop continues mutating/saving it.
+                candidate = deepcopy(run)
+                enriched = await asyncio.wait_for(
+                    asyncio.to_thread(_enriched_benchmark_snapshot, candidate),
+                    timeout=_BENCHMARK_ENRICH_TIMEOUT,
+                )
+                run.clear()
+                run.update(enriched)
+            except TimeoutError:
+                message = "Benchmark result enrichment timed out; saving unenriched evidence"
+                logger.warning("Evaluation run %s: %s", run_id, message)
+                _record_benchmark_warning(run, message)
+            try:
+                await asyncio.wait_for(
+                    verify_benchmark_context(run),
+                    timeout=_BENCHMARK_VERIFY_TIMEOUT,
+                )
+            except TimeoutError:
+                message = "Benchmark context verification timed out; saving the terminal result"
+                logger.warning("Evaluation run %s: %s", run_id, message)
+                _record_benchmark_warning(run, message)
         except asyncio.CancelledError:
             logger.info("Post-run collection was cancelled for evaluation run %s", run_id)
         except Exception:
@@ -9789,6 +9849,12 @@ async def _cancel_evaluation(workflow: dict, case_id: str | None = None) -> dict
         workflow = _active_workflows.get(workflow["id"]) or _get("workflow", workflow["id"]) or workflow
         _restore_deployment_links(workflow)
         targets = _cancel_targets(workflow, case_id)
+        for target_case in targets:
+            run_id = target_case.get("evaluation_run_id")
+            if run_id and _run_is_collecting(_get("benchmark", run_id)):
+                # A linked benchmark is finalizing its own outcome; leave the
+                # workflow and that run untouched, matching simulation.
+                return {"id": case_id or workflow["id"], "status": "already_finalizing"}
         parent = _workflow_tasks.get(workflow["id"])
         interrupt_parent = (
             case_id is None
@@ -10540,6 +10606,9 @@ async def cancel_run(run_id: str) -> dict:
     async with _cancellation_locks.setdefault(f"benchmark:{run_id}", asyncio.Lock()):
         run = _get("benchmark", run_id) or run
         task = _tasks.get(run_id)
+        if _run_is_collecting(run):
+            # Post-run observability owns the outcome now; cancelling cannot change it.
+            return {"id": run_id, "status": "already_finalizing"}
         if run.get("status") == "cancelled":
             return {"id": run_id, "status": "cancelled"}
         if task is None or task.done():

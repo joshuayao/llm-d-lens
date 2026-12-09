@@ -469,6 +469,16 @@ def _positive_environment(name: str, default: int) -> int:
 _SCRAPE_READY_TIMEOUT_ENV = "SIMULATION_SCRAPE_READY_TIMEOUT_SECONDS"
 _DEFAULT_SCRAPE_READY_TIMEOUT_SECONDS = 90
 _SCRAPE_READY_POLL_SECONDS = 2.5
+_FINALIZE_REPORT_TIMEOUT_ENV = "SIMULATION_FINALIZE_REPORT_TIMEOUT_SECONDS"
+_DEFAULT_FINALIZE_REPORT_TIMEOUT_SECONDS = 300
+_VERIFY_CONTEXT_TIMEOUT_ENV = "SIMULATION_VERIFY_CONTEXT_TIMEOUT_SECONDS"
+_DEFAULT_VERIFY_CONTEXT_TIMEOUT_SECONDS = 120
+_FINALIZE_REPORT_TIMEOUT_SECONDS = float(
+    _positive_environment(_FINALIZE_REPORT_TIMEOUT_ENV, _DEFAULT_FINALIZE_REPORT_TIMEOUT_SECONDS)
+)
+_VERIFY_CONTEXT_TIMEOUT_SECONDS = float(
+    _positive_environment(_VERIFY_CONTEXT_TIMEOUT_ENV, _DEFAULT_VERIFY_CONTEXT_TIMEOUT_SECONDS)
+)
 #: Running-request gauges for the model-server runtimes this stack deploys.
 #: There is no engine-metric registry; keep the list explicit and small.
 _SERVING_ENGINE_RUNNING_METRICS = ("vllm:num_requests_running", "sglang:num_running_reqs")
@@ -4259,14 +4269,28 @@ async def _run_task(task: SimulationTask) -> None:
             task.progress_percent = 98
             task.progress_message = "Collecting telemetry and building report"
         finalizing_tasks.add(task.id)
+
+        def record_post_run_warning(message: str) -> None:
+            logger.warning("Simulation task %s: %s", task.id, message)
+            log(message)
+            if task.result is not None and message not in task.result.warnings:
+                task.result.warnings.append(message)
+
         try:
             lock = artifact_locks.setdefault(task.id, asyncio.Lock())
             async with lock:
-                await _finalize_post_run_reporting(
-                    task,
-                    partial=(terminal_status != "completed" or task.artifacts_incomplete),
-                    terminal_status=terminal_status,
+                await asyncio.wait_for(
+                    _finalize_post_run_reporting(
+                        task,
+                        partial=(terminal_status != "completed" or task.artifacts_incomplete),
+                        terminal_status=terminal_status,
+                    ),
+                    timeout=_FINALIZE_REPORT_TIMEOUT_SECONDS,
                 )
+        except TimeoutError:
+            record_post_run_warning(
+                "Post-run telemetry/report generation timed out; persisting the terminal status without full artifacts"
+            )
         except Exception:
             logger.warning(
                 "Post-run finalization failed for task %s; persisting terminal status without full artifacts",
@@ -4279,7 +4303,15 @@ async def _run_task(task: SimulationTask) -> None:
             if terminal_status == "completed":
                 task.progress_percent = 100
                 task.progress_message = "Simulation completed"
-        await verify_simulation_context(task)
+        try:
+            await asyncio.wait_for(
+                verify_simulation_context(task),
+                timeout=_VERIFY_CONTEXT_TIMEOUT_SECONDS,
+            )
+        except TimeoutError:
+            record_post_run_warning("Benchmark context verification timed out after the task completed")
+        except Exception:
+            logger.warning("Simulation context verification failed for task %s", task.id, exc_info=True)
         controllers.pop(task.id, None)
         await save_task(task)
 
