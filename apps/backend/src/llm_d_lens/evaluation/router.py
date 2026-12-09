@@ -8097,6 +8097,9 @@ async def _execute_owned(run_id: str) -> None:
     observability_started_at: str | None = None
     kv_capture = None
     kv_workspace = None
+    # The record stays non-terminal until post-run observability and reporting
+    # have finished; the real outcome is committed in the final ``finally``.
+    terminal_status = "failed"
     try:
         output = _evaluation_output(run_id)
         output.mkdir(parents=True, exist_ok=True)
@@ -8564,7 +8567,7 @@ async def _execute_owned(run_id: str) -> None:
                 _save(run)
             run["command"] = _display_command("--workload-file-path", "<generated-per-matrix-point>")
             run["output"] = str(output)
-            run.update(status="succeeded", finished_at=_now())
+            terminal_status = "succeeded"
         elif run.get("shared_prefix"):
             spec = SharedPrefixWorkloadSpec(**run["shared_prefix"])
             rate_auto_tune = (
@@ -8684,7 +8687,8 @@ async def _execute_owned(run_id: str) -> None:
                     }
                     for stage_index, stage in enumerate(spec.stages)
                 ]
-                run.update(status="succeeded", metrics=_metric_summary(output), finished_at=_now())
+                run.update(metrics=_metric_summary(output))
+                terminal_status = "succeeded"
         elif run.get("dataset_source"):
             dataset_spec = DatasetSourceSpec(**run["dataset_source"])
             workload_path = output / "workload.yaml"
@@ -8722,7 +8726,8 @@ async def _execute_owned(run_id: str) -> None:
             run["stderr"] = stderr.decode(errors="replace")[-12000:]
             if process.returncode:
                 raise RuntimeError(run["stderr"] or run["stdout"] or "llmdbenchmark failed")
-            run.update(status="succeeded", metrics=_metric_summary(output), finished_at=_now())
+            run.update(metrics=_metric_summary(output))
+            terminal_status = "succeeded"
         elif run.get("workload_yaml"):
             workload_path = output / "workload.yaml"
             workload_path.write_text(
@@ -8757,7 +8762,8 @@ async def _execute_owned(run_id: str) -> None:
             run["stderr"] = stderr.decode(errors="replace")[-12000:]
             if process.returncode:
                 raise RuntimeError(run["stderr"] or run["stdout"] or "llmdbenchmark failed")
-            run.update(status="succeeded", metrics=_metric_summary(output), finished_at=_now())
+            run.update(metrics=_metric_summary(output))
+            terminal_status = "succeeded"
         else:
             command = _base_command(output) + ["--workload", run["workload"]]
             process = await asyncio.create_subprocess_exec(
@@ -8781,281 +8787,301 @@ async def _execute_owned(run_id: str) -> None:
             run["stderr"] = stderr.decode(errors="replace")[-12000:]
             if process.returncode:
                 raise RuntimeError(run["stderr"] or run["stdout"] or "llmdbenchmark failed")
-            run.update(status="succeeded", metrics=_metric_summary(output), finished_at=_now())
+            run.update(metrics=_metric_summary(output))
+            terminal_status = "succeeded"
     except asyncio.CancelledError:
         if process is not None and process.returncode is None:
             await _terminate_process_group(process)
-        run.update(status="cancelled", finished_at=_now())
+        terminal_status = "cancelled"
         raise
     except Exception as error:
-        run.update(
-            status="failed",
-            error=_redact_benchmark_error(_benchmark_failure_message(str(error), run)),
-            finished_at=_now(),
-        )
-        _save(run)
+        run["error"] = _redact_benchmark_error(_benchmark_failure_message(str(error), run))
     finally:
-        if kv_capture is not None and kv_capture.session is not None and kv_workspace is not None:
-            try:
-                kv_metrics = _metric_summary(kv_workspace)
-            except (OSError, ValueError):
-                kv_metrics = {}  # An interrupted report must not prevent probe shutdown.
-            await kv_capture.finish(kv_workspace, kv_metrics, run.get("status") == "succeeded")
-        # Setup failures must not suppress reads from an already monitored endpoint.
-        if observability_started_at:
-            observability_finished_at = run.get("finished_at") or _now()
-            try:
-                observability = await asyncio.wait_for(
-                    collect_benchmark_observability(
-                        run["deployment_execution_id"],
-                        observability_started_at,
-                        observability_finished_at,
-                    ),
-                    timeout=_OBSERVABILITY_COLLECT_TIMEOUT,
-                )
-                _attach_rate_stage_observability(run, observability)
-                normalized_metrics = run.setdefault("metrics", {})
-                normalized_metrics["observability"] = observability
-                observability_summary = observability.get("summary") or {}
-                observability_derived = observability.get("derived") or {}
-                router_summary = observability.get("router") or {}
-
-                def router_mean(key: str) -> Any:
-                    return (router_summary.get(key) or {}).get("mean")
-
-                def observed_mean(key: str) -> Any:
-                    return (observability_summary.get(key) or {}).get("mean")
-
-                derived_evidence = observability.get("evidence") or {}
-                role_summary = observability_derived.get("role_summary") or {}
-                prefill_role = role_summary.get("prefill") or {}
-                decode_role = role_summary.get("decode") or {}
-                prefill_pressure = (
-                    (prefill_role.get("waiting_requests") or 0) + (prefill_role.get("running_requests") or 0)
-                    if prefill_role
-                    else None
-                )
-                decode_pressure = (
-                    (decode_role.get("waiting_requests") or 0) + (decode_role.get("running_requests") or 0)
-                    if decode_role
-                    else None
-                )
-                balance_indicator = (
-                    (
-                        "prefill-bound"
-                        if prefill_pressure > decode_pressure
-                        else "decode-bound"
-                        if decode_pressure > prefill_pressure
-                        else "balanced"
+        terminal_finished_at = _now()
+        # Publish an explicit collecting signal while the record remains non-terminal.
+        run["computing"] = True
+        run["phase"] = "collecting"
+        _save(run)
+        try:
+            if kv_capture is not None and kv_capture.session is not None and kv_workspace is not None:
+                try:
+                    kv_metrics = _metric_summary(kv_workspace)
+                except (OSError, ValueError):
+                    kv_metrics = {}  # An interrupted report must not prevent probe shutdown.
+                await kv_capture.finish(kv_workspace, kv_metrics, terminal_status == "succeeded")
+            # Setup failures must not suppress reads from an already monitored endpoint.
+            if observability_started_at:
+                observability_finished_at = terminal_finished_at
+                try:
+                    observability = await asyncio.wait_for(
+                        collect_benchmark_observability(
+                            run["deployment_execution_id"],
+                            observability_started_at,
+                            observability_finished_at,
+                        ),
+                        timeout=_OBSERVABILITY_COLLECT_TIMEOUT,
                     )
-                    if isinstance(prefill_pressure, (int, float)) and isinstance(decode_pressure, (int, float))
-                    else None
-                )
-                mechanism_metrics = {
-                    key: value
-                    for key, value in {
-                        "prefix_cache_hit_rate": (observability_summary.get("prefix_cache_hit_percent") or {}).get(
-                            "mean"
-                        ),
-                        "effective_prefix_hit_rate": next(
-                            (
-                                value
-                                for value in (
-                                    observability_derived.get("avoided_prefill_ratio"),
-                                    (observability_summary.get("external_prefix_cache_hit_percent") or {}).get("mean"),
-                                    (observability_summary.get("prefix_cache_hit_percent") or {}).get("mean"),
-                                )
-                                if isinstance(value, (int, float))
-                            ),
-                            None,
-                        ),
-                        "hbm_hit_rate": observed_mean("prefix_cache_hit_percent"),
-                        "lower_tier_hit_rate": observed_mean("external_prefix_cache_hit_percent"),
-                        "miss_rate": next(
-                            (
-                                100 - value
-                                for value in (
-                                    observability_derived.get("avoided_prefill_ratio"),
-                                    observed_mean("external_prefix_cache_hit_percent"),
-                                    observed_mean("prefix_cache_hit_percent"),
-                                )
-                                if isinstance(value, (int, float))
-                            ),
-                            None,
-                        ),
-                        "effective_cached_prompt_fraction": observability_derived.get("avoided_prefill_ratio"),
-                        "cached_prompt_fraction": observability_derived.get("avoided_prefill_ratio"),
-                        "prefill_recomputation_avoided": observability_derived.get("avoided_prefill_ratio"),
-                        "recomputed_prompt_tokens": observability_derived.get("recomputed_prefill_tokens"),
-                        "recomputed_prefill_tokens": observability_derived.get("recomputed_prefill_tokens"),
-                        "pd_decision_ratio": observability_derived.get("pd_decision_ratio"),
-                        "kv_transfer_success_rate": observability_derived.get("kv_transfer_success_rate"),
-                        "kv_transfer_failure_rate": observed_mean("nixl_failed_transfer_rate_rps"),
-                        "kv_transfer_success_failure": {
-                            key: value
-                            for key, value in {
-                                "success_rate_percent": observability_derived.get("kv_transfer_success_rate"),
-                                "failed_transfers_per_second": observed_mean("nixl_failed_transfer_rate_rps"),
-                                "failed_notifications_per_second": observed_mean("nixl_failed_notification_rate_rps"),
-                            }.items()
-                            if isinstance(value, (int, float))
-                        },
-                        "kv_transfer_timeout_errors": observed_mean("nixl_expired_request_rate_rps"),
-                        "kv_handoff_status": "active · successful transfers observed"
-                        if isinstance(observed_mean("nixl_transfer_rate_rps"), (int, float))
-                        and observed_mean("nixl_transfer_rate_rps") > 0
-                        else None,
-                        "transfer_latency_p50_p95_p99": {
-                            key: value
-                            for key, value in {
-                                "p50_ms": observed_mean("nixl_transfer_latency_p50_ms"),
-                                "p95_ms": observed_mean("nixl_transfer_latency_p95_ms"),
-                                "p99_ms": observed_mean("nixl_transfer_latency_p99_ms"),
-                            }.items()
-                            if isinstance(value, (int, float))
-                        },
-                        "transfer_bandwidth": observed_mean("nixl_transfer_bytes_per_second"),
-                        "prefill_endpoint_distribution": observability_derived.get("prefill_endpoint_distribution"),
-                        "decode_endpoint_distribution": observability_derived.get("decode_endpoint_distribution"),
-                        "index_admissions": router_mean("index_admissions_per_second"),
-                        "index_evictions": router_mean("index_evictions_per_second"),
-                        "index_lookups": router_mean("index_lookups_per_second"),
-                        "matched_blocks_lookup": observability_derived.get("matched_blocks_per_lookup"),
-                        "index_lookup_latency": router_mean("index_lookup_latency_p95_ms"),
-                        "index_entry_count": router_mean("index_entry_count"),
-                        "kv_event_rate": router_mean("kv_event_rate_rps"),
-                        "kv_event_errors": router_mean("kv_event_error_rate_rps"),
-                        "kv_event_subscriber_coverage": observability_derived.get("kv_event_subscriber_coverage"),
-                        "active_subscribers": router_mean("active_subscribers"),
-                        "subscriber_recovery": router_mean("subscriber_reconnect_rate_rps"),
-                        "precise_index_health": (
-                            "healthy · lookup activity observed"
-                            if isinstance(router_mean("index_lookups_per_second"), (int, float))
-                            and router_mean("index_lookups_per_second") > 0
-                            and not (
-                                isinstance(router_mean("kv_event_error_rate_rps"), (int, float))
-                                and router_mean("kv_event_error_rate_rps") > 0
-                            )
-                            else None
-                        ),
-                        "offloaded_bytes": observability_derived.get("offloaded_bytes"),
-                        "restored_bytes": observability_derived.get("restored_bytes"),
-                        "offload_bandwidth": observed_mean("kv_offload_bytes_per_second"),
-                        "restore_bandwidth": observed_mean("kv_restore_bytes_per_second"),
-                        "hbm_cache_utilization": observed_mean("gpu_cache_usage_percent")
-                        or observed_mean("kv_cache_usage_percent"),
-                        "cpu_cache_utilization": observed_mean("cpu_cache_usage_percent"),
-                        "epp_scheduler_latency": router_mean("scheduler_latency_p95_ms"),
-                        "plugin_latency": router_mean("plugin_latency_p95_ms"),
-                    }.items()
-                    if value not in (None, [], {})
-                }
-                system_metrics = {
-                    key: value
-                    for key, value in {
-                        "per_pod_requests_s": observability.get("per_pod"),
-                        "per_pod_output_tokens_s": observability.get("per_pod"),
-                        "in_flight_tokens": observability.get("per_endpoint"),
-                        "recomputed_tokens_s": observability_derived.get("recomputed_token_rate_tps"),
-                        "prefill_accelerator_utilization": prefill_role.get("gpu_utilization_percent"),
-                        "prefill_running_requests": prefill_role.get("running_requests"),
-                        "prefill_queue": prefill_role.get("waiting_requests"),
-                        "prefill_pressure": prefill_pressure,
-                        "decode_accelerator_utilization": decode_role.get("gpu_utilization_percent"),
-                        "decode_active_requests": decode_role.get("running_requests"),
-                        "decode_kv_utilization": decode_role.get("kv_cache_usage_percent"),
-                        "decode_pressure": decode_pressure,
-                        "pd_balance_gap": abs(prefill_pressure - decode_pressure)
+                    _attach_rate_stage_observability(run, observability)
+                    normalized_metrics = run.setdefault("metrics", {})
+                    normalized_metrics["observability"] = observability
+                    observability_summary = observability.get("summary") or {}
+                    observability_derived = observability.get("derived") or {}
+                    router_summary = observability.get("router") or {}
+
+                    def router_mean(key: str) -> Any:
+                        return (router_summary.get(key) or {}).get("mean")
+
+                    def observed_mean(key: str) -> Any:
+                        return (observability_summary.get(key) or {}).get("mean")
+
+                    derived_evidence = observability.get("evidence") or {}
+                    role_summary = observability_derived.get("role_summary") or {}
+                    prefill_role = role_summary.get("prefill") or {}
+                    decode_role = role_summary.get("decode") or {}
+                    prefill_pressure = (
+                        (prefill_role.get("waiting_requests") or 0) + (prefill_role.get("running_requests") or 0)
+                        if prefill_role
+                        else None
+                    )
+                    decode_pressure = (
+                        (decode_role.get("waiting_requests") or 0) + (decode_role.get("running_requests") or 0)
+                        if decode_role
+                        else None
+                    )
+                    balance_indicator = (
+                        (
+                            "prefill-bound"
+                            if prefill_pressure > decode_pressure
+                            else "decode-bound"
+                            if decode_pressure > prefill_pressure
+                            else "balanced"
+                        )
                         if isinstance(prefill_pressure, (int, float)) and isinstance(decode_pressure, (int, float))
-                        else None,
-                        "prefill_bound_decode_bound_indicator": balance_indicator,
-                        "accelerator_utilization": observed_mean("gpu_utilization_percent"),
-                        "hbm_usage": observed_mean("gpu_memory_usage_bytes")
-                        or observed_mean("gpu_framebuffer_used_bytes"),
-                        "cpu_memory_usage": observed_mean("cpu_memory_usage_bytes"),
-                        "cpu_cache_usage": observed_mean("cpu_cache_usage_percent"),
-                        "cpu_utilization": observability.get("per_pod"),
-                        "transfer_bandwidth": observed_mean("nixl_transfer_bytes_per_second"),
-                        "filesystem_read_write_latency": observability.get("per_pod"),
-                        "queue_depth": observed_mean("queue_depth"),
-                        "restore_traffic": observed_mean("kv_restore_bytes_per_second"),
-                    }.items()
-                    if value not in (None, [], {})
-                }
-                normalized_metrics.update(
-                    {
+                        else None
+                    )
+                    mechanism_metrics = {
                         key: value
                         for key, value in {
                             "prefix_cache_hit_rate": (observability_summary.get("prefix_cache_hit_percent") or {}).get(
                                 "mean"
                             ),
-                            "token_load_cv": observability_derived.get("token_load_cv"),
-                            "request_destination_distribution": observability_derived.get(
-                                "request_destination_distribution"
+                            "effective_prefix_hit_rate": next(
+                                (
+                                    value
+                                    for value in (
+                                        observability_derived.get("avoided_prefill_ratio"),
+                                        (observability_summary.get("external_prefix_cache_hit_percent") or {}).get(
+                                            "mean"
+                                        ),
+                                        (observability_summary.get("prefix_cache_hit_percent") or {}).get("mean"),
+                                    )
+                                    if isinstance(value, (int, float))
+                                ),
+                                None,
                             ),
-                            "avoided_prefill_ratio": observability_derived.get("avoided_prefill_ratio"),
+                            "hbm_hit_rate": observed_mean("prefix_cache_hit_percent"),
+                            "lower_tier_hit_rate": observed_mean("external_prefix_cache_hit_percent"),
+                            "miss_rate": next(
+                                (
+                                    100 - value
+                                    for value in (
+                                        observability_derived.get("avoided_prefill_ratio"),
+                                        observed_mean("external_prefix_cache_hit_percent"),
+                                        observed_mean("prefix_cache_hit_percent"),
+                                    )
+                                    if isinstance(value, (int, float))
+                                ),
+                                None,
+                            ),
+                            "effective_cached_prompt_fraction": observability_derived.get("avoided_prefill_ratio"),
+                            "cached_prompt_fraction": observability_derived.get("avoided_prefill_ratio"),
+                            "prefill_recomputation_avoided": observability_derived.get("avoided_prefill_ratio"),
+                            "recomputed_prompt_tokens": observability_derived.get("recomputed_prefill_tokens"),
                             "recomputed_prefill_tokens": observability_derived.get("recomputed_prefill_tokens"),
-                            "per_pod": observability.get("per_pod"),
-                            "per_endpoint": observability.get("per_endpoint"),
-                            "routing_evidence": {
-                                "router": observability.get("router") or {},
-                                "availability": observability.get("availability") or {},
-                                "metric_sources": observability.get("metric_sources") or {},
+                            "pd_decision_ratio": observability_derived.get("pd_decision_ratio"),
+                            "kv_transfer_success_rate": observability_derived.get("kv_transfer_success_rate"),
+                            "kv_transfer_failure_rate": observed_mean("nixl_failed_transfer_rate_rps"),
+                            "kv_transfer_success_failure": {
+                                key: value
+                                for key, value in {
+                                    "success_rate_percent": observability_derived.get("kv_transfer_success_rate"),
+                                    "failed_transfers_per_second": observed_mean("nixl_failed_transfer_rate_rps"),
+                                    "failed_notifications_per_second": observed_mean(
+                                        "nixl_failed_notification_rate_rps"
+                                    ),
+                                }.items()
+                                if isinstance(value, (int, float))
                             },
-                            "evidence_contract": derived_evidence,
-                            "mechanism_metrics": mechanism_metrics,
-                            "system_metrics": system_metrics,
+                            "kv_transfer_timeout_errors": observed_mean("nixl_expired_request_rate_rps"),
+                            "kv_handoff_status": "active · successful transfers observed"
+                            if isinstance(observed_mean("nixl_transfer_rate_rps"), (int, float))
+                            and observed_mean("nixl_transfer_rate_rps") > 0
+                            else None,
+                            "transfer_latency_p50_p95_p99": {
+                                key: value
+                                for key, value in {
+                                    "p50_ms": observed_mean("nixl_transfer_latency_p50_ms"),
+                                    "p95_ms": observed_mean("nixl_transfer_latency_p95_ms"),
+                                    "p99_ms": observed_mean("nixl_transfer_latency_p99_ms"),
+                                }.items()
+                                if isinstance(value, (int, float))
+                            },
+                            "transfer_bandwidth": observed_mean("nixl_transfer_bytes_per_second"),
+                            "prefill_endpoint_distribution": observability_derived.get("prefill_endpoint_distribution"),
+                            "decode_endpoint_distribution": observability_derived.get("decode_endpoint_distribution"),
+                            "index_admissions": router_mean("index_admissions_per_second"),
+                            "index_evictions": router_mean("index_evictions_per_second"),
+                            "index_lookups": router_mean("index_lookups_per_second"),
+                            "matched_blocks_lookup": observability_derived.get("matched_blocks_per_lookup"),
+                            "index_lookup_latency": router_mean("index_lookup_latency_p95_ms"),
+                            "index_entry_count": router_mean("index_entry_count"),
+                            "kv_event_rate": router_mean("kv_event_rate_rps"),
+                            "kv_event_errors": router_mean("kv_event_error_rate_rps"),
+                            "kv_event_subscriber_coverage": observability_derived.get("kv_event_subscriber_coverage"),
+                            "active_subscribers": router_mean("active_subscribers"),
+                            "subscriber_recovery": router_mean("subscriber_reconnect_rate_rps"),
+                            "precise_index_health": (
+                                "healthy · lookup activity observed"
+                                if isinstance(router_mean("index_lookups_per_second"), (int, float))
+                                and router_mean("index_lookups_per_second") > 0
+                                and not (
+                                    isinstance(router_mean("kv_event_error_rate_rps"), (int, float))
+                                    and router_mean("kv_event_error_rate_rps") > 0
+                                )
+                                else None
+                            ),
+                            "offloaded_bytes": observability_derived.get("offloaded_bytes"),
+                            "restored_bytes": observability_derived.get("restored_bytes"),
+                            "offload_bandwidth": observed_mean("kv_offload_bytes_per_second"),
+                            "restore_bandwidth": observed_mean("kv_restore_bytes_per_second"),
+                            "hbm_cache_utilization": observed_mean("gpu_cache_usage_percent")
+                            or observed_mean("kv_cache_usage_percent"),
+                            "cpu_cache_utilization": observed_mean("cpu_cache_usage_percent"),
+                            "epp_scheduler_latency": router_mean("scheduler_latency_p95_ms"),
+                            "plugin_latency": router_mean("plugin_latency_p95_ms"),
                         }.items()
                         if value not in (None, [], {})
                     }
+                    system_metrics = {
+                        key: value
+                        for key, value in {
+                            "per_pod_requests_s": observability.get("per_pod"),
+                            "per_pod_output_tokens_s": observability.get("per_pod"),
+                            "in_flight_tokens": observability.get("per_endpoint"),
+                            "recomputed_tokens_s": observability_derived.get("recomputed_token_rate_tps"),
+                            "prefill_accelerator_utilization": prefill_role.get("gpu_utilization_percent"),
+                            "prefill_running_requests": prefill_role.get("running_requests"),
+                            "prefill_queue": prefill_role.get("waiting_requests"),
+                            "prefill_pressure": prefill_pressure,
+                            "decode_accelerator_utilization": decode_role.get("gpu_utilization_percent"),
+                            "decode_active_requests": decode_role.get("running_requests"),
+                            "decode_kv_utilization": decode_role.get("kv_cache_usage_percent"),
+                            "decode_pressure": decode_pressure,
+                            "pd_balance_gap": abs(prefill_pressure - decode_pressure)
+                            if isinstance(prefill_pressure, (int, float)) and isinstance(decode_pressure, (int, float))
+                            else None,
+                            "prefill_bound_decode_bound_indicator": balance_indicator,
+                            "accelerator_utilization": observed_mean("gpu_utilization_percent"),
+                            "hbm_usage": observed_mean("gpu_memory_usage_bytes")
+                            or observed_mean("gpu_framebuffer_used_bytes"),
+                            "cpu_memory_usage": observed_mean("cpu_memory_usage_bytes"),
+                            "cpu_cache_usage": observed_mean("cpu_cache_usage_percent"),
+                            "cpu_utilization": observability.get("per_pod"),
+                            "transfer_bandwidth": observed_mean("nixl_transfer_bytes_per_second"),
+                            "filesystem_read_write_latency": observability.get("per_pod"),
+                            "queue_depth": observed_mean("queue_depth"),
+                            "restore_traffic": observed_mean("kv_restore_bytes_per_second"),
+                        }.items()
+                        if value not in (None, [], {})
+                    }
+                    normalized_metrics.update(
+                        {
+                            key: value
+                            for key, value in {
+                                "prefix_cache_hit_rate": (
+                                    observability_summary.get("prefix_cache_hit_percent") or {}
+                                ).get("mean"),
+                                "token_load_cv": observability_derived.get("token_load_cv"),
+                                "request_destination_distribution": observability_derived.get(
+                                    "request_destination_distribution"
+                                ),
+                                "avoided_prefill_ratio": observability_derived.get("avoided_prefill_ratio"),
+                                "recomputed_prefill_tokens": observability_derived.get("recomputed_prefill_tokens"),
+                                "per_pod": observability.get("per_pod"),
+                                "per_endpoint": observability.get("per_endpoint"),
+                                "routing_evidence": {
+                                    "router": observability.get("router") or {},
+                                    "availability": observability.get("availability") or {},
+                                    "metric_sources": observability.get("metric_sources") or {},
+                                },
+                                "evidence_contract": derived_evidence,
+                                "mechanism_metrics": mechanism_metrics,
+                                "system_metrics": system_metrics,
+                            }.items()
+                            if value not in (None, [], {})
+                        }
+                    )
+                    run["monitoring"] = {
+                        **run.get("monitoring", {}),
+                        "preparation": dict(run.get("monitoring", {})),
+                        "status": "partial"
+                        if observability["status"] == "available" and observability.get("flow_status") == "unavailable"
+                        else observability["status"],
+                        "window": observability["window"],
+                        "message": observability.get("flow_reason") or observability.get("reason"),
+                    }
+                except Exception as monitoring_error:
+                    run["monitoring"] = {
+                        **run.get("monitoring", {}),
+                        "status": "unavailable",
+                        "message": str(monitoring_error) or "Benchmark observability collection timed out",
+                    }
+            if run.get("monitoring"):
+                run.setdefault("metrics", {}).setdefault(
+                    "observability",
+                    {
+                        "status": "unavailable",
+                        "reason": run["monitoring"].get("message"),
+                        "series": [],
+                        "summary": {},
+                    },
                 )
-                run["monitoring"] = {
-                    **run.get("monitoring", {}),
-                    "preparation": dict(run.get("monitoring", {})),
-                    "status": "partial"
-                    if observability["status"] == "available" and observability.get("flow_status") == "unavailable"
-                    else observability["status"],
-                    "window": observability["window"],
-                    "message": observability.get("flow_reason") or observability.get("reason"),
-                }
-            except Exception as monitoring_error:
-                run["monitoring"] = {
-                    **run.get("monitoring", {}),
-                    "status": "unavailable",
-                    "message": str(monitoring_error) or "Benchmark observability collection timed out",
-                }
-        if run.get("monitoring"):
-            run.setdefault("metrics", {}).setdefault(
-                "observability",
-                {
-                    "status": "unavailable",
-                    "reason": run["monitoring"].get("message"),
-                    "series": [],
-                    "summary": {},
-                },
-            )
-        # Persist historical evidence before releasing any benchmark storage.
-        # Deployment/PVC cleanup failures must not discard collected monitoring.
-        if observability_started_at:
-            snapshot_cluster_id = _resolve_run_cluster_id(run, run.get("deployment_execution_id") or "")
-            if run.get("cluster_session_id") or snapshot_cluster_id:
-                try:
-                    run["resource_snapshot"] = await asyncio.wait_for(
-                        _kubernetes_resource_snapshot(
-                            run.get("cluster_session_id"),
-                            benchmark_namespace,
-                            (run.get("hardware_profile") or {}).get("id"),
-                            cluster_id=snapshot_cluster_id,
-                        ),
-                        timeout=30.0,
-                    )
-                except Exception as snapshot_error:
-                    run["resource_snapshot_error"] = (
-                        _redact_benchmark_error(str(snapshot_error)) or "Resource snapshot timed out"
-                    )
-        _enrich_benchmark_result(run)
-        await verify_benchmark_context(run)
-        _save(run)
+            # Persist historical evidence before releasing any benchmark storage.
+            # Deployment/PVC cleanup failures must not discard collected monitoring.
+            if observability_started_at:
+                snapshot_cluster_id = _resolve_run_cluster_id(run, run.get("deployment_execution_id") or "")
+                if run.get("cluster_session_id") or snapshot_cluster_id:
+                    try:
+                        run["resource_snapshot"] = await asyncio.wait_for(
+                            _kubernetes_resource_snapshot(
+                                run.get("cluster_session_id"),
+                                benchmark_namespace,
+                                (run.get("hardware_profile") or {}).get("id"),
+                                cluster_id=snapshot_cluster_id,
+                            ),
+                            timeout=30.0,
+                        )
+                    except Exception as snapshot_error:
+                        run["resource_snapshot_error"] = (
+                            _redact_benchmark_error(str(snapshot_error)) or "Resource snapshot timed out"
+                        )
+            run["status"] = terminal_status
+            run["finished_at"] = terminal_finished_at
+            run.pop("computing", None)
+            run["phase"] = terminal_status
+            _enrich_benchmark_result(run)
+            await verify_benchmark_context(run)
+        except asyncio.CancelledError:
+            logger.info("Post-run collection was cancelled for evaluation run %s", run_id)
+        except Exception:
+            # Reporting/enrichment failures must not leave the record non-terminal.
+            logger.exception("Post-run finalization failed for evaluation run %s", run_id)
+        finally:
+            run["status"] = terminal_status
+            run["finished_at"] = terminal_finished_at
+            run.pop("computing", None)
+            run["phase"] = terminal_status
+            _save(run)
         if managed_standup_cm and benchmark_namespace and environment:
             await _cleanup_standup_parameters_configmap(benchmark_namespace, environment)
         if benchmark_namespace and environment:
@@ -9991,8 +10017,11 @@ async def reconcile_evaluate_runs() -> None:
             record = _get("benchmark", record["id"])
             if record is None or record.get("status") not in active_statuses:
                 continue
+            interrupted_status = "cancelled" if record.get("status") == "cancelling" else "failed"
+            record.pop("computing", None)
             record.update(
-                status="cancelled" if record.get("status") == "cancelling" else "failed",
+                status=interrupted_status,
+                phase=interrupted_status,
                 error="evaluation process was interrupted by a service restart",
                 process_logs_incomplete=True,
                 finished_at=_now(),

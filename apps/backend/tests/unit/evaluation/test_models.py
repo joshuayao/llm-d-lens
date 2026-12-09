@@ -1,5 +1,6 @@
 """Tests for configurable llm-d-benchmark sources."""
 
+import asyncio
 import importlib
 import json
 import os
@@ -1797,3 +1798,86 @@ def test_evaluation_rejects_empty_or_oversized_parameter_sweep_batches(count):
                 for index in range(count)
             ],
         )
+
+
+def _computing_run(run_id: str) -> dict:
+    return {
+        "kind": "benchmark",
+        "id": run_id,
+        "deployment_execution_id": "exec-1",
+        "specification_file": "guides/optimized-baseline",
+        "harness": "inference-perf",
+        "workload": "sanity_random.yaml",
+        "parallelism": 1,
+        "wait_timeout_seconds": 60,
+        "cluster_session_id": "sess-1",
+    }
+
+
+@pytest.mark.asyncio
+async def test_execute_owned_stays_running_while_observability_is_collected(monkeypatch, tmp_path):
+    run = _computing_run("run-computing")
+    v100 = tmp_path / "v100"
+    _create_synthetic_benchmark_tree(v100, version="v1.0.0")
+    _patch_execute_owned_dependencies(monkeypatch, tmp_path, run, v100)
+    persisted_states = []
+    monkeypatch.setattr(
+        evaluate_router,
+        "_save",
+        lambda record: persisted_states.append((record.get("status"), record.get("computing"))),
+    )
+    observed = []
+
+    async def collect(*_args, **_kwargs):
+        observed.append((run.get("status"), run.get("computing"), run.get("phase")))
+        return {"status": "unavailable", "reason": "test", "window": {}, "summary": {}, "series": []}
+
+    monkeypatch.setattr(evaluate_router, "collect_benchmark_observability", collect)
+
+    await evaluate_router._execute(run["id"])
+
+    assert run["status"] == "succeeded", run.get("error")
+    assert observed == [("running", True, "collecting")]
+    assert ("running", True) in persisted_states
+    assert persisted_states[-1] == ("succeeded", None)
+    assert "computing" not in run
+    assert run["phase"] == "succeeded"
+
+
+@pytest.mark.asyncio
+async def test_execute_owned_observability_failure_still_saves_terminal_status(monkeypatch, tmp_path):
+    run = _computing_run("run-computing-failure")
+    v100 = tmp_path / "v100"
+    _create_synthetic_benchmark_tree(v100, version="v1.0.0")
+    _patch_execute_owned_dependencies(monkeypatch, tmp_path, run, v100)
+
+    async def fail_collect(*_args, **_kwargs):
+        raise RuntimeError("prometheus unavailable")
+
+    monkeypatch.setattr(evaluate_router, "collect_benchmark_observability", fail_collect)
+
+    await evaluate_router._execute(run["id"])
+
+    assert run["status"] == "succeeded"
+    assert run["monitoring"]["status"] == "unavailable"
+    assert "computing" not in run
+
+
+@pytest.mark.asyncio
+async def test_execute_owned_cancellation_saves_cancelled_status_after_finalization(monkeypatch, tmp_path):
+    run = _computing_run("run-computing-cancel")
+    v100 = tmp_path / "v100"
+    _create_synthetic_benchmark_tree(v100, version="v1.0.0")
+    _patch_execute_owned_dependencies(monkeypatch, tmp_path, run, v100)
+
+    async def cancel_before_traffic(_run):
+        raise asyncio.CancelledError()
+
+    monkeypatch.setattr(evaluate_router, "capture_benchmark_context", cancel_before_traffic)
+
+    with pytest.raises(asyncio.CancelledError):
+        await evaluate_router._execute(run["id"])
+
+    assert run["status"] == "cancelled"
+    assert "computing" not in run
+    assert run["phase"] == "cancelled"

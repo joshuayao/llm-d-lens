@@ -136,9 +136,19 @@ async def test_restart_marks_abandoned_logs_incomplete(evidence):
     output = evidence / run_id
     output.mkdir()
     (output / "process.stdout.log").write_text("before restart")
-    router._save({"kind": "benchmark", "id": run_id, "status": "running"})
+    router._save(
+        {
+            "kind": "benchmark",
+            "id": run_id,
+            "status": "running",
+            "computing": True,
+            "phase": "collecting",
+        }
+    )
     await router.reconcile_evaluate_runs()
     saved = router._get("benchmark", run_id)
     files = {item["path"]: item for item in saved["artifact_manifest"]["files"]}
     assert saved["status"] == "failed"
+    assert saved["phase"] == "failed"
+    assert "computing" not in saved
     assert files["process.stdout.log"]["truncated"] is True

@@ -71,6 +71,7 @@ class BenchmarkRunResponse(EvaluationResponse):
     id: str
     status: BenchmarkStatus
     kind: Literal["benchmark"] = "benchmark"
+    computing: bool | None = None
     created_at: str | None = None
     started_at: str | None = None
     finished_at: str | None = None
